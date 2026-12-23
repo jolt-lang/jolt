@@ -33,9 +33,25 @@
       (unless jolt-stdin-port-memo
         (set! jolt-stdin-port-memo (standard-input-port (buffer-mode block))))))
   jolt-stdin-port-memo)
+;; Before a read that takes what PORT, the stdin port, already holds and waits
+;; only when that is nothing.
+(define-syntax jolt-stdin-about-to-read
+  (syntax-rules ()
+    ((_ port)
+     (when (fx=? (binary-port-input-count port) 0)
+       (jolt-show-process-output!)))))
 (define (in-stream-port self)
   (let ((p (vector-ref (jhost-state self) 0)))
-    (if (eq? p 'stdin) (jolt-stdin-binary-port) p)))
+    (if (eq? p 'stdin)
+        (let ((port (jolt-stdin-binary-port)))
+          (jolt-stdin-about-to-read port)
+          port)
+        p)))
+;; SELF, before a read that may wait whatever its port holds: to the end of the
+;; input, or for a count.
+(define (in-stream-reading-on self)
+  (when (eq? (vector-ref (jhost-state self) 0) 'stdin) (jolt-show-process-output!))
+  self)
 ;; state: #(port mark-supported? mark-pos). mark/reset are only honoured for a
 ;; source that declares support, which on the JVM means ByteArrayInputStream
 ;; (and BufferedInputStream) but NOT FileInputStream — a Chez file port is
@@ -420,10 +436,10 @@
                              (n (in-stream-read-some! self port tmp 0 len)))
                         (if (eof-object? n) -1
                             (begin (ja-bv->bytes! tmp 0 buf off n) (->num n))))))))))))
-   (cons "readAllBytes" (lambda (self) (let ((bv (get-bytevector-all (in-stream-live-port self))))
+   (cons "readAllBytes" (lambda (self) (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on self)))))
                                          (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv)))))
    (cons "skip" (lambda (self n)
-                  (let ((port (in-stream-live-port self)) (n (jolt-box-long n)))
+                  (let ((port (in-stream-live-port (in-stream-reading-on self))) (n (jolt-box-long n)))
                     (or (in-stream-skip-on-channel! self port n)
                         (in-stream-skip-by-seek! self port n)
                         (->num (in-stream-skip-by-reading! port n))))))
@@ -460,7 +476,7 @@
            (if (= 1 (length args))
                (let ((len (jolt-box-int (car args))))
                  (when (< len 0) (throw-jvm (quote IllegalArgumentException) "len < 0"))
-                 (let ((bv (get-bytevector-n (in-stream-live-port self) len)))
+                 (let ((bv (get-bytevector-n (in-stream-live-port (in-stream-reading-on self)) len)))
                    (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv))))
                ;; (b off len) -> the count actually read, 0 at EOF (never -1)
                (let* ((buf (car args))
@@ -468,7 +484,7 @@
                       (len (jolt-box-int (caddr args))))
                  (check-from-index-size off len (ja-len buf) #f)
                  (if (eqv? len 0) (->num 0)
-                     (let ((bv (get-bytevector-n (in-stream-live-port self) len)))
+                     (let ((bv (get-bytevector-n (in-stream-live-port (in-stream-reading-on self)) len)))
                        (if (eof-object? bv) (->num 0)
                            (let ((n (bytevector-length bv)))
                              (ja-bv->bytes! bv 0 buf off n)
@@ -476,7 +492,7 @@
    ;; transferTo drains this stream into an OutputStream and answers the count.
    (cons "transferTo"
          (lambda (self out)
-           (let ((bv (get-bytevector-all (in-stream-live-port self))))
+           (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on self)))))
              (if (eof-object? bv) (->num 0)
                  (let ((n (bytevector-length bv)))
                    (if (out-stream? out)
@@ -2586,7 +2602,10 @@
     ;; a port-writer is jolt's process stream and takes text; every other target
     ;; is a byte stream, so encode.
     (if (eq? (ps-kind self) 'process)
-        (display str (port-writer-port t))
+        (let ((p (port-writer-port t)))
+          (if (jolt-terminal-port? p)
+              (begin (display str p) (flush-output-port p))
+              (display str p)))
         ;; through write(byte[],int,int), the overload the JVM's PrintStream
         ;; hands its encoded text to
         (ps-write-bytes self
@@ -2618,8 +2637,11 @@
          (list->cseq (if (and (null? rest) (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
                          (list x (->num 0) (->num (ja-len x)))
                          (cons x rest))))
-       ;; with autoFlush an array flushes, and a byte when it is a newline
-       (when (and (ps-autoflush? self) (or (not (number? x)) (eqv? (jnum->exact x) 10)))
+       ;; with autoFlush an array flushes, and a byte when it is a newline; a
+       ;; terminal shows either
+       (when (or (and (ps-autoflush? self) (or (not (number? x)) (eqv? (jnum->exact x) 10)))
+                 (and (eq? (ps-kind self) 'process)
+                      (jolt-terminal-port? (port-writer-port (ps-target self)))))
          (ps-flush-target self))))))
 ;; Runs once, even when closing the target closes this stream again.
 (define (ps-close self)
@@ -2806,13 +2828,30 @@
       (when (eqv? (lookahead-u8 port) 10) (get-u8 port))
       (set-box! stdin-pending-lf v)))
 
+;; A thunk for the next byte of PORT, the stdin port, after jolt-stdin-about-to-read.
+;; A line can end past what the port holds, so it counts down to the byte that
+;; has to be waited for.
+(define-syntax stdin-byte-getter
+  (syntax-rules ()
+    ((_ port)
+     (let ((held (binary-port-input-count port)))
+       (lambda ()
+         (if (fx=? held 0)
+             (begin
+               (jolt-stdin-about-to-read port)
+               (let ((b (get-u8 port)))
+                 (set! held (binary-port-input-count port))
+                 b))
+             (begin (set! held (fx- held 1)) (get-u8 port))))))))
+
 ;; System/in is an ordinary in-stream, so its bytes come straight off the port.
 ;; The dispatched twin below is the same loop over .read; kept apart because this
 ;; one is the one a piped read-line loop runs a million times, and reading the
 ;; byte through a passed-in procedure instead of inline costs it a quarter.
 (define (stdin-line-from-port v port)
+  (define next (stdin-byte-getter port))
   (jolt-stdin-wait-ready! port)
-  (let loop ((b (stdin-first-byte v (lambda () (get-u8 port))))
+  (let loop ((b (stdin-first-byte v next))
              (buf (make-bytevector stdin-line-cap0))
              (cap stdin-line-cap0)
              (i 0))
@@ -2824,10 +2863,10 @@
        (let ((grown (make-bytevector (fx* cap 2))))
          (bytevector-copy! buf 0 grown 0 cap)
          (bytevector-u8-set! grown i b)
-         (loop (get-u8 port) grown (fx* cap 2) (fx+ i 1))))
+         (loop (next) grown (fx* cap 2) (fx+ i 1))))
       (else
         (bytevector-u8-set! buf i b)
-        (loop (get-u8 port) buf cap (fx+ i 1))))))
+        (loop (next) buf cap (fx+ i 1))))))
 
 ;; Anything else System/setIn was handed — a proxy, a library's stream shim — is
 ;; read through its own .read, so an override is seen. One byte at a time, so the
@@ -2890,7 +2929,7 @@
   (lambda ()
     (let ((v (vector-ref stdin-cell 0)))
       (if (in-stream? v)
-          (stdin-line-from-port v (in-stream-port v))
+          (stdin-line-from-port v (in-stream-live-port v))
           (stdin-line-from-stream v)))))
 
 ;; The characters of System/in that have already arrived, for a .read of *in*:
@@ -2931,9 +2970,9 @@
   (lambda ()
     (let ((v (vector-ref stdin-cell 0)))
       (if (in-stream? v)
-          (let ((port (in-stream-port v)))
+          (let ((port (in-stream-live-port v)))
             (jolt-stdin-wait-ready! port)
-            (stdin-chunk v (lambda () (get-u8 port))
+            (stdin-chunk v (stdin-byte-getter port)
                          (lambda () (and (unbox jolt-stdin-poll-ok)
                                          (eq? (unbox jolt-stdin-poll-port) port)
                                          (input-port-ready? port)))
@@ -3404,6 +3443,7 @@
           (let ((grown (make-bytevector (max (+ held want) (* 2 (bytevector-length log))))))
             (bytevector-copy! log 0 grown 0 held)
             (set! log grown)))
+        (when (eq? src jolt-stdin-port-memo) (jolt-stdin-about-to-read src))
         (let ((n (get-bytevector-some! src log held want)))
           (unless (eof-object? n) (set! end (+ end n))))))
     (define (open-replay-port! src)
@@ -3698,7 +3738,7 @@
             ((reader-adapter? src) (drain-reader src))
             ;; IOFactory's char[]: a CharArrayReader over it
             ((and (jolt-array? src) (eq? (jolt-array-kind src) 'char)) (char-array->string src))
-            ((in-stream? src) (decode-bytevector (let ((bv (get-bytevector-all (in-stream-port src))))
+            ((in-stream? src) (decode-bytevector (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on src)))))
                                                    (if (eof-object? bv) (make-bytevector 0) bv))
                                                  (slurp-encoding opts)))
             ;; a reify/proxy InputStream: its bytes through its own read, as the
@@ -4015,7 +4055,7 @@
 ;; A byte source copies byte-exact to a byte/file destination (no lossy text
 ;; round-trip); otherwise the content is read as text. UTF-8 bridges byte<->char.
 (define (input-bytes input)   ; bytevector for a byte source, else #f
-  (cond ((in-stream? input) (let ((bv (get-bytevector-all (in-stream-port input)))) (if (eof-object? bv) (make-bytevector 0) bv)))
+  (cond ((in-stream? input) (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on input))))) (if (eof-object? bv) (make-bytevector 0) bv)))
         ((user-in-stream? input) (user-in-stream-bytes input))
         ((bytevector? input) input)
         ((and (jolt-array? input) (eq? (jolt-array-kind input) 'byte)) (na-bytearray->bv input))
@@ -4055,7 +4095,7 @@
 ;; through it held 100 MB (test/zip_memory_test.clj, the copy arms).
 (define copy-chunk-bytes 8192)
 (define (stream-source-port input)
-  (cond ((in-stream? input) (values (in-stream-port input) (lambda () #f)))
+  (cond ((in-stream? input) (values (in-stream-live-port (in-stream-reading-on input)) (lambda () #f)))
         ((user-in-stream? input) (values (in-stream-source-port input) (lambda () #f)))
         ((jfile? input) (let ((p (open-file-input-port (path-of input))))
                           (values p (lambda () (close-port p)))))

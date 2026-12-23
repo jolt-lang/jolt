@@ -521,7 +521,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   target fails, is dropped and `checkError` answers true, and a second `close` does
   nothing. Writes after `close` still reached the target, and its exception came out
   of `print`. One made with autoFlush flushes after every text and array write, not
-  only `println`; `System/out` still flushes on `println` alone.
+  only `println`.
+- A prompt written with `(.print System/out "name> ")`, or with `write`, `printf` or
+  `append`, shows before the program waits for the answer. On a terminal `System/out`
+  and `System/err` now show every write at once, and a read of standard input first
+  writes out what a pipe or a file has not been sent yet. The prompt stayed hidden
+  until a newline or a `flush`. Output to a pipe or a file is still buffered.
+- Reading from `System/in` or `*in*` after `System/in` is closed throws
+  `IOException` "Stream closed" from `read-line`, `slurp` and `io/copy` too. They
+  threw a `RuntimeException` with Chez Scheme's message.
 - `(PrintStream. file)` and `(PrintStream. name)` open the file, with a charset too,
   and a `nil` or anything else that is no `OutputStream` is refused.
 - `spit`, `io/copy` of text, `io/writer` and `PrintWriter.` work on a `PrintStream`

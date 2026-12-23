@@ -334,20 +334,33 @@
 ;; block-buffered textual port on the descriptor it writes through, on the first
 ;; write: the port is installed at load, and the buffers (some 10KB a stream) and
 ;; their codec are boot-time allocation a program that never prints does not need.
-;; Answers the port, a thunk that says whether a write has failed, and one that
-;; marks it failed (the byte path writes past the port), or three #f where the
-;; adapter cannot build one.
+;; Answers the port, a thunk that says whether a write has failed, one that marks
+;; it failed (the byte path writes past the port), and one that writes out what is
+;; buffered, or four #f where the adapter cannot build one.
 (define (jolt-make-failsafe-port name open)
-  (let ((mu (make-mutex)) (failed? #f) (inner #f))
+  (let ((mu (make-mutex)) (failed? #f) (inner #f) (pending? #f))
     (define (the-inner)
       (or inner (begin (set! inner (open)) inner)))
     (define (fail!)
       (set! failed? #t)
       (when inner (guard (e (#t #f)) (clear-output-port inner))))
     (define (flush-inner!)
+      (set! pending? #f)
       (when inner (jolt-swallow-io fail! (flush-output-port inner))))
+    ;; For a thread about to wait for input. A writer that keeps the lock is
+    ;; waiting for its reader, which may be waiting for this thread to read, so
+    ;; the lock is only tried.
+    (define (show!)
+      (let try ((n 0))
+        (when pending?
+          (cond ((jolt-lock! mu #f)
+                 (dynamic-wind void
+                   (lambda () (unless failed? (flush-inner!)))
+                   (lambda () (jolt-unlock! mu))))
+                ((fx< n 10) (jolt-pause-ms 1) (try (fx+ n 1)))))))
     (define (put-some! s start count)
       (unless failed?
+        (set! pending? #t)
         (let ((inner (the-inner)) (end (fx+ start count)))
           (let scan ((i start))
             (cond
@@ -358,17 +371,19 @@
               ((char=? (string-ref s i) #\newline)
                (jolt-swallow-io fail!
                  (put-string inner s start count)
-                 (flush-output-port inner)))
+                 (flush-output-port inner)
+                 (set! pending? #f)))
               (else (scan (fx+ i 1))))))))
     (define (put! c)
       (unless failed?
+        (set! pending? #t)
         (let ((inner (the-inner)))
           (if (and (not (char=? c #\newline))
                    (fx< (fx+ (textual-port-output-index inner) 1) (textual-port-output-size inner)))
               (write-char c inner)
               (jolt-swallow-io fail!
                 (write-char c inner)
-                (when (char=? c #\newline) (flush-output-port inner)))))))
+                (when (char=? c #\newline) (flush-output-port inner) (set! pending? #f)))))))
     (let ((p (sa-make-output-port name
                (lambda (c) (jolt-with-mutex mu (put! c)))
                (lambda (s start count) (jolt-with-mutex mu (put-some! s start count)) count)
@@ -378,11 +393,26 @@
                ;; Chez's console ports do
                (lambda () (jolt-with-mutex mu (unless failed? (flush-inner!)))))))
       (if p
-          (values p (lambda () failed?) (lambda () (jolt-with-mutex mu (fail!))))
-          (values #f #f #f)))))
-;; #(port failed? fail!) for each stream once installed, else #f
+          (values p (lambda () failed?) (lambda () (jolt-with-mutex mu (fail!))) show!)
+          (values #f #f #f #f)))))
+;; #(port failed? fail! show!) for each stream once installed, else #f
 (define jolt-stdout-failsafe #f)
 (define jolt-stderr-failsafe #f)
+;; The process streams that are terminals, decided with the above, else #f. Where
+;; the JVM writes System.out and System.err through, these are flushed after a write.
+(define jolt-stdout-terminal #f)
+(define jolt-stderr-terminal #f)
+(define-syntax jolt-terminal-port?
+  (syntax-rules ()
+    ((_ port) (or (eq? port jolt-stdout-terminal) (eq? port jolt-stderr-terminal)))))
+;; Write out what the process streams hold: a prompt has to show before the
+;; program waits for the answer.
+(define (jolt-show-process-output!)
+  (define (show-one! cell terminal)
+    (cond (cell ((vector-ref cell 3)))
+          (terminal (jolt-swallow-io void (flush-output-port terminal)))))
+  (show-one! jolt-stdout-failsafe jolt-stdout-terminal)
+  (show-one! jolt-stderr-failsafe jolt-stderr-terminal))
 (define (jolt-process-stream-cell port)
   (cond ((and jolt-stdout-failsafe (eq? port (vector-ref jolt-stdout-failsafe 0))) jolt-stdout-failsafe)
         ((and jolt-stderr-failsafe (eq? port (vector-ref jolt-stderr-failsafe 0))) jolt-stderr-failsafe)
@@ -406,15 +436,17 @@
          (tx (current-transcoder)))
     (define (install! name fd open set-port!)
       (and (not (jolt-std-fd-terminal? fd))
-           (let-values (((p failed? fail!) (jolt-make-failsafe-port name (lambda () (open (buffer-mode block) tx)))))
+           (let-values (((p failed? fail! show!) (jolt-make-failsafe-port name (lambda () (open (buffer-mode block) tx)))))
              (and p
                   (begin
                     (guard (e (#t #f)) (flush-output-port (if (= fd 1) out0 err0)))
                     (set-port! p)
-                    (vector p failed? fail!))))))
+                    (vector p failed? fail! show!))))))
     (let ((out (install! "stdout" 1 standard-output-port
                          (lambda (p) (current-output-port p) (console-output-port p)))))
-      (when out (set! jolt-stdout-failsafe out))
+      (if out
+          (set! jolt-stdout-failsafe out)
+          (when (jolt-std-fd-terminal? 1) (set! jolt-stdout-terminal out0)))
       (cond
         ((and merged? out)
          (current-error-port (vector-ref out 0))
@@ -423,7 +455,9 @@
         ((not merged?)
          (let ((err (install! "stderr" 2 standard-error-port
                               (lambda (p) (current-error-port p) (console-error-port p)))))
-           (when err (set! jolt-stderr-failsafe err))))))))
+           (if err
+               (set! jolt-stderr-failsafe err)
+               (when (jolt-std-fd-terminal? 2) (set! jolt-stderr-terminal err0)))))))))
 (jolt-install-process-streams!)
 
 ;; --- process-wide exit --------------------------------------------------------
