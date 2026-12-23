@@ -4099,6 +4099,10 @@
   ;; still answers.
   {:suite "date names" :expr "(do (jolt.host/register-extension! :date-names \"de-test\" {:months [\"Januar\" \"Februar\" \"März\" \"April\" \"Mai\" \"Juni\" \"Juli\" \"August\" \"September\" \"Oktober\" \"November\" \"Dezember\"]}) (.format (doto (java.text.SimpleDateFormat. \"MMMM\" 'de-test) (.setTimeZone (java.util.TimeZone/getTimeZone \"GMT\"))) (java.util.Date. 1393632000000)))" :expected "\"März\""}
 
+  ;; core has no Locale, so G is Locale.ROOT's, which the JVM writes CE and BCE; a
+  ;; parse takes English's names too
+  {:suite "date names" :expr "(let [f (doto (java.text.SimpleDateFormat. \"G y\") (.setTimeZone (java.util.TimeZone/getTimeZone \"UTC\"))) p #(.getTime (.parse f %))] [(.format f (java.util.Date. 0)) (.format f (java.util.Date. -99999999999999)) (= (p \"BCE 5\") (p \"BC 5\")) (= (p \"CE 5\") (p \"AD 5\"))])" :expected "[\"CE 1970\" \"BCE 1200\" true true]"}
+
   ;; Time-zone names in a locale arrive through :zone-names the same way: :name
   ;; answers z and zzzz, :match reads them, and a locale with no provider, or one
   ;; that answers nil, reads English's and then the abbreviation core knows.
