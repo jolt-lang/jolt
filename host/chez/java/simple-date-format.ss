@@ -309,7 +309,8 @@
 (define (sdf-own-abbrevs zone)            ; the names ZONE itself goes by this year
   (let* ((id (tz-id zone)) (epoch extension-epoch-n) (c sdf-own-abbrevs-cache)
          (l (if (eqv? (car c) epoch) (cdr c) '())))
-    (cond ((assoc id l) => cdr)
+    (cond ((and (pair? l) (eq? id (caar l))) (cdar l))
+          ((assoc id l) => cdr)
           (else
            (let ((v (sdf-zone-own-abbrevs zone)))
              (set! sdf-own-abbrevs-cache (cons epoch (cons (cons id v) (if (> (length l) 20) '() l))))
@@ -414,7 +415,7 @@
          => (lambda (m)
               (set! spec (cdr m))
               ;; the format takes on a zone it read by name
-              (unless (string=? (cadr m) (tz-id (sdf-zone st)))
+              (unless (let ((id (tz-id (sdf-zone st)))) (or (eq? (cadr m) id) (string=? (cadr m) id)))
                 (vector-set! st 2 (timezone-of (cadr m))))
               (car m)))
         (else (fail i))))
