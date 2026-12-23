@@ -429,9 +429,9 @@
 (register-count-arm! array-deque? dq-size)
 (let ((ctor (lambda args
               (cond ((null? args) (make-array-deque 17))
-                    ((number? (car args)) (let ((n (jnum->exact (car args)))) (make-array-deque (if (fx<? n 1) 1 (fx+ n 1)))))
+                    ((ctor-int-arg? (car args)) (let ((n (sr-int-arg (car args)))) (make-array-deque (if (fx<? n 1) 1 (fx+ n 1)))))
                     ;; ArrayDeque(Collection): a buffer of size+1, filled in order
-                    (else (let* ((xs (seq->list (jolt-seq (car args)))) (n (length xs))
+                    (else (let* ((xs (ctor-collection-elems "java.util.ArrayDeque" (car args) "size")) (n (length xs))
                                  (es (make-vector (fx+ n 1) jolt-nil)))
                             (let loop ((i 0) (xs xs))
                               (unless (null? xs) (dq-npe-if-nil (car xs)) (vector-set! es i (car xs)) (loop (fx+ i 1) (cdr xs))))

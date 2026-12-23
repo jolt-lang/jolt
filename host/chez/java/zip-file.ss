@@ -755,7 +755,7 @@
   (fold-left (lambda (s n) (string-append s (if (string=? s "") "" ".") (number->string n)))
              "" (jhost-state self)))
 (define (runtime-version-parse text)
-  (let ((s (jolt-str-render-one text)))
+  (let ((s (jolt-str-piece text)))
     (let loop ((start 0) (acc '()))
       (let ((dot (let find ((i start))
                    (cond ((>= i (string-length s)) #f)

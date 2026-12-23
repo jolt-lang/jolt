@@ -143,8 +143,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `boolean-array`, and `aset` of either.
   - A string where `re-find`, `re-matches`, `re-seq`, `re-matcher` and
     `clojure.string/split` take a pattern. Use `#","`, or `re-pattern`.
-  - `String.`, `StringBuilder.`, `ArrayList.`, `BigInteger.`, `File.`, `Date.`
-    and `Thread.` with an argument no constructor has.
+  - `String.`, `StringBuilder.`, `BigInteger.`, `File.`, `Date.`, `Thread.`, the
+    atomic arrays and the `java.util` collections with an argument no constructor
+    has.
 
 - `satisfies?` aside, a value that is no protocol is refused as the JVM does:
   `extend` throws `IllegalArgumentException`, `extends?` a
@@ -509,6 +510,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frames between the throw and itself, so a rethrow through 16,000 nested `try`s
   takes under 20 ms where it took over 300 ms, and a delay that derefs itself
   reaches its `StackOverflowError` far sooner (#2408).
+- `spit`, `StringBuilder`, writers, `PrintStream`, `String/valueOf`, `String/join`
+  and the other `java.*` classes show a collection as its `toString`, strings
+  quoted: `(spit f {:a "b"})` wrote `{:a b}`, which does not read back. A `nil`
+  is `null` where Java writes it so. The messages for a duplicate key and a key
+  with no value quote the key too.
+- `PrintStream`'s `print` and `println` of a number write its digits. They wrote
+  the character with that code.
+- `Random` and `SecureRandom` honour the bound of `.nextInt(origin, bound)`, and
+  refuse one that is not above its origin.
+- `.read(buf, off, len)` on every reader and stream checks the region before it
+  reads, so one outside the array no longer writes part of it or takes input. A
+  length of 0 is `0` at the end of input, not `-1`.
+- `StringReader.skip` stops at the ends of the string, takes a negative count, and
+  answers how far it went.
+- `PushbackReader` holds as many characters as it was made for, one by default,
+  and an `unread` past that is an `IOException`, as is any use after `close`.
+- A `PrintWriter` written to after `close` reports it from `checkError`.
+- On macOS a character a charset lacks is written as `?`. The system's iconv
+  substituted a letter like it, so `(.getBytes "đ" "windows-1252")` was `d`.
+  `CharsetEncoder.canEncode` answers for these charsets too, where it was always
+  true.
+- `BigInteger.` has its `(byte[])`, `(byte[], off, len)`, `(signum, byte[], off,
+  len)`, `(numBits, Random)` and `(bitLength, certainty, Random)` constructors.
+- `(Thread. nil f)` and the longer forms with a `nil` group run `f`. They took the
+  `nil` for the target, and the thread did nothing.
+- An interrupt a `ThreadFactory` makes before the thread starts reaches the task of
+  a thread-per-task executor.
+- Constructor arguments the JVM refuses are refused: a negative capacity, a load
+  factor of 0, a `nil`, a map or a number where a collection goes, a cause that is
+  no `Throwable`, `ExceptionInfo` data that is no map, a `Cons` rest that is no
+  seq, an array of the wrong kind for an atomic array, a ratio or a `BigInt` for a
+  `StringBuilder`, and a `nil` thread name. `(.repeat s -1)` throws as well.
+- `Base64` decoders check the padding. `"aGVsbA="`, a lone character and text after
+  the padding decoded to something.
+- `Integer/parseInt` and the other integer parsers read any decimal digit, such as
+  Arabic-Indic, as `Character/digit` does.
+- `slurp` reads a `char[]`.
 
 ## [0.8.35] - 2026-12-16
 

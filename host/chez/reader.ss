@@ -773,7 +773,7 @@
         (when (jolt-truthy? (jolt-contains? seen k))
           (rdr-error-here* "java.lang.IllegalArgumentException"
                            (keyword "read" "duplicate-key")
-                           (string-append "Duplicate key: " (jolt-pr-str k))))
+                           (string-append "Duplicate key: " (java-string-of k))))
         (dupchk (cddr kvs) (pset-conj seen k)))))
   (let ((m (apply jolt-hash-map es)))
     (when (pair? es) (rdr-map-order-set! m es))
@@ -800,7 +800,7 @@
       (when (jolt-truthy? (jolt-contains? seen (car xs)))
         (rdr-error-here* "java.lang.IllegalArgumentException"
                          (keyword "read" "duplicate-key")
-                         (string-append "Duplicate key: " (jolt-pr-str (car xs)))))
+                         (string-append "Duplicate key: " (java-string-of (car xs)))))
       (dupchk (cdr xs) (pset-conj seen (car xs)))))
   (jolt-hash-map rdr-kw-jolt-type rdr-kw-jolt-set
                  rdr-kw-value (apply jolt-vector elems)))
@@ -1850,7 +1850,7 @@
                                                               (jolt-str-render-one o))))
                          (else
                           (rdr-error s (+ i 1) (string-append "Invalid token: ##"
-                                                              (jolt-str-render-one o)))))
+                                                              (jolt-str-piece o)))))
                    j))))
       ((char=? c #\=)                    ; #=form read-eval: evaluate at READ time
        ;; The clojure reader's EvalReader, gated by *read-eval* (clj-uuid
@@ -2531,7 +2531,7 @@
                ;; the real values do not, and the scanner discards these forms anyway.
                (when (and (not (rdr-scan-mode)) (jolt-truthy? (jolt-contains? s v)))
                  (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                                                  (string-append "Duplicate key: " (jolt-pr-str v)))))
+                                                  (string-append "Duplicate key: " (java-string-of v)))))
                (loop (fx+ i 1) (pset-conj s v)))))))
     ((pvec? x)
      (let-values (((items changed) (rdr-conv-each (vector->list (pvec-v x)))))

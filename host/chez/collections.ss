@@ -1877,7 +1877,7 @@
 (define (odd-kvs-error kvs)
   (throw-jvm (quote IllegalArgumentException)
              (string-append "No value supplied for key: "
-                            (jolt-str-render-one (list-ref kvs (fx- (length kvs) 1))))))
+                            (java-string-of (list-ref kvs (fx- (length kvs) 1))))))
 ;; map, in order and with no stack by the element: Chez's map is not a loop.
 (define (map-flat f xs)
   (let loop ((xs xs) (acc '()))
@@ -2142,7 +2142,7 @@
       (if (let scan ((ys (list-tail xs stride)))
             (and (pair? ys) (or (jolt=2 k (car ys)) (scan (list-tail ys stride)))))
           (throw-jvm (quote IllegalArgumentException)
-                     (string-append "Duplicate key: " (jolt-str-render-one k)))
+                     (string-append "Duplicate key: " (java-string-of k)))
           (loop (list-tail xs stride))))))
 (define (kvs->jolt-hash-map-checked kvs)
   (let ((n2 (length kvs)))

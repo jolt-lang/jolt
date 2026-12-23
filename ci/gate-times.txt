@@ -219,6 +219,7 @@ nsscaling 1
 attributioncheck 0
 deps 0
 errnocheck 0
+strrender 0
 flonumdisp 0
 gambitcheck 0
 gambittwins 0

@@ -95,7 +95,7 @@
     (if (string? dest)
         (begin
           (call-with-output-file dest
-            (lambda (p) (display (jolt-str-render-one content) p)))
+            (lambda (p) (display (jolt-str-piece content) p)))
           jolt-nil)
         (jolt-throw
           (jolt-host-throwable "java.lang.IllegalArgumentException"

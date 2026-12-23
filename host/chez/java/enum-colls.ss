@@ -127,7 +127,7 @@
                        (a (ecoll-index! info from)) (b (ecoll-index! info to)))
                   (when (fx>? a b)
                     (throw-jvm 'IllegalArgumentException
-                               (string-append (jolt-str-render-one from) " > " (jolt-str-render-one to))))
+                               (string-append (jolt-str-piece from) " > " (jolt-str-piece to))))
                   (let ((s (eset-of info #f)))
                     (do ((i a (fx+ i 1))) ((fx>? i b) s)
                       (vector-set! (eset-bits s) i #t))))))

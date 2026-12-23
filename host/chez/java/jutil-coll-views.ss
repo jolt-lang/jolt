@@ -640,7 +640,7 @@
   (list name argc (lambda (self . _) (throw-jvm 'UnsupportedOperationException name))))
 (define (abs-elems self) (seq->list (jolt-seq (record-method-dispatch self "iterator" jolt-nil))))
 (define (abs-elem-str self x map?)
-  (cond ((eq? x self) (if map? "(this Map)" "(this Collection)")) ((jolt-nil? x) "null") (else (jolt-str-render-one x))))
+  (cond ((eq? x self) (if map? "(this Map)" "(this Collection)")) (else (java-string-of x))))
 (define (abs-coll-string self)
   (let loop ((xs (abs-elems self)) (acc '()))
     (if (null? xs) (string-append "[" (strings-append (reverse acc)) "]")
