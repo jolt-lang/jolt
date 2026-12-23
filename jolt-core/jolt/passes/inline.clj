@@ -474,22 +474,36 @@
                          (conj seen e))))
         false))))
 
+(defn- splice-size
+  "The node count of a stashed body some call site could take, else nil: it is in
+  budget, closed over its params, and holds no recur targeting the callee's own
+  arity, which has no target once the body leaves it."
+  [stash]
+  (let [body (get stash :body)
+        size (body-size body)]
+    (when (and (<= size inline-budget)
+               (body-closed? body (reduce conj #{} (get stash :params)))
+               (recur-bound? body false))
+      size)))
+
 (defn- spliceable?
   "Can the stashed body of callee f splice at a call with these args?"
   [stash f args ctx]
-  (let [params (get stash :params)
-        body (get stash :body)]
-    (and (= (count params) (count args))
-         (let [size (body-size body)]
-           (and (<= size inline-budget)
-                (growth-fits? (growth-from size args))))
-         (body-closed? body (reduce conj #{} params))
-         ;; a recur targeting the callee's own arity has no target
-         ;; once the body leaves it
-         (recur-bound? body false)
-         ;; cheapest checks first; the graph walk only runs on a
-         ;; stash that would otherwise splice.
-         (not (splice-cycle-member? ctx (get f :ns) (get f :name))))))
+  (and (= (count (get stash :params)) (count args))
+       (let [size (splice-size stash)]
+         (and size (growth-fits? (growth-from size args))))
+       ;; cheapest checks first; the graph walk only runs on a
+       ;; stash that would otherwise splice.
+       (not (splice-cycle-member? ctx (get f :ns) (get f :name)))))
+
+(defn splice-view
+  "All a call to NSN/NM can learn from the callee's stash: the stash, or nil when
+  there is none or no call can splice it. `jolt build` keys a cached emission on
+  this (host/chez/emit-cache.ss)."
+  [ctx nsn nm]
+  (let [stash (inline-ir ctx nsn nm)]
+    (when (and stash (splice-size stash) (not (splice-cycle-member? ctx nsn nm)))
+      stash)))
 
 (defn- builds-closure? [node]
   (or (= :fn (get node :op))

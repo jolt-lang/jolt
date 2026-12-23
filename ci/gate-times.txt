@@ -8,6 +8,7 @@ devbootsmoke 376
 ffi 306
 unit 150
 unituncached 295
+emitcachesmoke 260
 shakelocal 278
 profilebuildsmoke 277
 filelock 274

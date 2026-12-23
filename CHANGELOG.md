@@ -144,6 +144,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **`jolt build` keeps each namespace's emitted code (#2401).** A rebuild
+  analyzes every namespace as before, but runs the compiler's passes and back
+  end only over the ones an edit reaches: the changed namespace, and those that
+  inline from it or are typed by it. The entries are in the build cache, under
+  its size limit, and `JOLT_BUILD_CACHE=0` turns them off with the rest.
+  `JOLT_BUILD_CACHE_VERIFY=1` compiles everything anyway and fails the build if
+  an entry differs.
 - `clojure.data.json/write-str` with a `:key-fn` or `:value-fn` is about 4x
   faster: 200 orders go from 838 to 220 µs with both (#2346).
 - `Double/parseDouble` of a short decimal takes 41 ns, from 214, and

@@ -225,6 +225,15 @@
       (stash-inline! ctx (:ns node) (:name node)
                      (when (:inline-token node) (stash-of node))))))
 
+(defn prepare-and-stash!
+  "The first step of run-passes, and all it leaves for later forms: the node the
+  passes start from, its body stashed for the call sites compiled after it. `jolt
+  build` runs it alone for a form whose emission it takes from its cache."
+  [node ctx]
+  (let [node (prepare-node node ctx)]
+    (stash-def! ctx node)
+    node))
+
 ;; The inference tail both optimizing modes share, over the already-optimized node.
 (defn- infer-optimized [unit opt]
   ;; a top-level def whose params the whole-program fixpoint typed gets
@@ -340,8 +349,7 @@
   ;; they must be the same object, or the record fold + inline fixpoint silently
   ;; degrade. build/emit-image and the gates all publish then pass the same unit.
   (when ir-validate? (report-ir! "analyze" node))
-  (let [node (prepare-node node ctx)]
-    (stash-def! ctx node)
+  (let [node (prepare-and-stash! node ctx)]
     (let [ir (cond
                (inline-enabled? ctx) (optimize-inline node ctx unit)
                (inference-enabled? ctx) (optimize-inference node ctx unit)
