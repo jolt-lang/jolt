@@ -79,12 +79,13 @@ Nix users can run a checkout directly:
 nix run 'git+https://github.com/jolt-lang/jolt.git?submodules=1'
 ```
 
-A source checkout can be run directly without needing a build step, because the bootstrap seed is
-checked in:
+To run from a source checkout, run `make seed` once after cloning. It builds the Chez Scheme jolt
+runs on and generates the bootstrap seed, which isn't checked in:
 
 ```bash
 git clone --recurse-submodules https://github.com/jolt-lang/jolt.git
 cd jolt
+make seed
 bin/jolt -e '(+ 1 2)'        # => 3
 ```
 
