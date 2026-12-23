@@ -4,7 +4,6 @@
   are added with the generic temporal machinery."
   (:require [jolt.time.impl :as impl :refer [civil-from-days]]
             [jolt.time.util :as u]
-            [jolt.time.enums :as e]
             [jolt.time.local :as l]))
 
 (defn- statics! [names members]
