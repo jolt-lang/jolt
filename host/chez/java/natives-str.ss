@@ -1124,7 +1124,9 @@
           (else #f))))
 (define (jolt-str-repeat s n)
   (let ((n (jolt->idx n)))
-    (if (fx<=? n 0) ""
+    (when (fx<? n 0)
+      (throw-jvm 'IllegalArgumentException (string-append "count is negative: " (number->string n))))
+    (if (fx=? n 0) ""
         (let* ((m (string-length s)) (out (make-string (fx* n m))))
           (let rep ((i 0) (at 0))
             (if (fx=? i n)
@@ -1548,7 +1550,7 @@
               (x (if (fx=? (vector-length tail) 1)
                      (sa-uvector-ref tail 0)
                      (pvec-nth-in-range p 0))))
-         (if (string? x) x (jolt-str-piece x))))
+         (jolt-str-piece x)))
       (else
        (let* ((tail (pvec-tail p))
               (tlen (vector-length tail)))
@@ -1725,7 +1727,7 @@
             (let ((f (seq-first s))
                   (r (seq-step s)))
               (cond
-                ((jolt-nil? r) (if (string? f) f (jolt-str-piece f)))
+                ((jolt-nil? r) (jolt-str-piece f))
                 ((jsurr? f) (str-join-units s sep))
                 (else
                  (let ((sf (jolt-str-piece f)))

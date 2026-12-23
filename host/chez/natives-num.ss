@@ -122,11 +122,16 @@
 ;; integer in this radix), 'range (one that does not fit MN..MX). A parsed value
 ;; is never a symbol, so the two are told apart by symbol?. MN #f is the
 ;; unbounded parse.
+;; A digit outside ASCII (Arabic-Indic, fullwidth) is Character.digit's, which the
+;; java layer installs; #f on a host without its tables.
+(define java-other-digit #f)
+(define (set-java-other-digit! f) (set! java-other-digit f))
 (define (java-digit-value c radix)
   (let* ((i (char->integer c))
          (v (cond ((and (fx>=? i 48) (fx<=? i 57))  (fx- i 48))        ; 0-9
                   ((and (fx>=? i 97) (fx<=? i 122)) (fx+ 10 (fx- i 97)))  ; a-z
                   ((and (fx>=? i 65) (fx<=? i 90))  (fx+ 10 (fx- i 65)))  ; A-Z
+                  ((and java-other-digit (fx>=? i 128) (fx<=? i #xFFFF)) (java-other-digit i radix))
                   (else #f))))
     (and v (fx<? v radix) v)))
 

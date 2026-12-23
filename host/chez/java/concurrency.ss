@@ -2391,23 +2391,31 @@
     (vector-set! st 1 #t)
     (jolt-cv-wake! (vector-ref st 3))))
 ;; JVM Thread() is legal: the target is null and run/start are no-ops.
-;; Thread(), Thread(runnable) and Thread(runnable, name) — the name argument used
-;; to be accepted and dropped, so a thread the caller had named answered with a
-;; generated one.
-;; The group forms too — Thread(group, target), Thread(group, target, name),
-;; Thread(group, target, name, stackSize) and Thread(group, name) — and
-;; Thread(String name), whose lone string is the name and not a target.
+;; The rest take [group] [target] [name] in that order, and a stack size and
+;; inheritThreadLocals after all three. The count and the arguments' classes pick
+;; the overload: a nil in the group's place is no group, not the target.
 (define (thread-ctor-args args)            ; -> (group target name)
-  (let* ((group (and (pair? args) (thread-group? (car args)) (car args)))
-         (rest (if group (cdr args) args))
-         (no-ctor (lambda () (throw-no-ctor "java.lang.Thread")))
-         (str-arg (lambda (x) (cond ((jolt-nil? x) #f) ((string? x) x) (else (no-ctor))))))
-    (unless (or (null? rest) (string? (car rest)) (jolt-nil? (car rest)) (thread-runnable? (car rest)))
-      (no-ctor))
-    (cond ((null? rest) (list group #f #f))
-          ((string? (car rest)) (list group #f (car rest)))           ; (name)
-          (else (list group (if (jolt-nil? (car rest)) #f (car rest))
-                      (if (pair? (cdr rest)) (str-arg (cadr rest)) #f))))))
+  (let ((no-ctor (lambda () (throw-no-ctor "java.lang.Thread"))))
+    (define (group x) (cond ((jolt-nil? x) #f) ((thread-group? x) x) (else (no-ctor))))
+    (define (target x) (cond ((jolt-nil? x) #f) ((thread-runnable? x) x) (else (no-ctor))))
+    (define (name x)
+      (cond ((string? x) x)
+            ((jolt-nil? x) (throw-jvm 'NullPointerException "'name' is null"))
+            (else (no-ctor))))
+    (define (target-or-name g x)
+      (if (string? x) (list g #f x) (list g (target x) #f)))
+    (define (full g t n) (let* ((g (group g)) (t (target t))) (list g t (name n))))
+    (apply (case-lambda
+             (() (list #f #f #f))
+             ((x) (target-or-name #f x))
+             ((x y) (if (or (jolt-nil? x) (thread-group? x))
+                        (target-or-name (group x) y)
+                        (list #f (target x) (name y))))
+             ((g t n) (full g t n))
+             ((g t n size) (if (number? size) (full g t n) (no-ctor)))
+             ((g t n size inherit) (if (and (number? size) (boolean? inherit)) (full g t n) (no-ctor)))
+             (_ (no-ctor)))
+           args)))
 ;; Does X fit Thread's Runnable parameter? A fn and any other IFn object do.
 (define (thread-runnable? x)
   (or (procedure? x) (var-cell? x) (keyword? x) (jolt-symbol? x)
@@ -3335,8 +3343,13 @@
                      (jolt-throw (jolt-host-throwable
                                   "java.util.concurrent.RejectedExecutionException" jolt-nil)))
                    t))))
-        (when (and (jhost? t) (jhost-state t))
-          (vector-set! (jhost-state t) 4 ibox))
+        ;; an interrupt the factory made before the start still counts, and a thread
+        ;; already started (which start refuses below) keeps its own box
+        (when (and (jhost? t) (string=? (jhost-tag t) "user-thread"))
+          (let ((ts (jhost-state t)))
+            (unless (vector-ref ts 5)
+              (when (unbox (vector-ref ts 4)) (set-box! ibox #t))
+              (vector-set! ts 4 ibox))))
         (guard (e (#t (finish!) (raise e)))
           (record-method-dispatch t "start" jolt-nil))))))
 ;; newScheduledThreadPool / newSingleThreadScheduledExecutor / the

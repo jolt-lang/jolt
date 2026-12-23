@@ -361,7 +361,17 @@
       (if (and (pair? (cdr rest)) (in-stream-native-null? self))
           (throw-jvm 'NullPointerException jolt-nil)
           (raf-null-array!)))
-    buf))
+    (if (>= (length rest) 3)
+        (let ((off (jolt-box-int (cadr rest))) (len (jolt-box-int (caddr rest))) (n (ja-len buf)))
+          (unless (and (fixnum? off) (fixnum? len) (fx>=? off 0) (fx>=? len 0) (fx<=? (fx+ off len) n))
+            (check-from-index-size off len n (in-stream-bare-range? self)))
+          (values buf off len))
+        (values buf 0 (ja-len buf)))))
+;; FileInputStream's native read and BufferedInputStream's own test give their
+;; IndexOutOfBoundsException no message.
+(define (in-stream-bare-range? self)
+  (or (equal? (stream-class self) "java.io.BufferedInputStream")
+      (and (not (in-stream-pushback self)) (in-stream-native-null? self))))
 (register-host-methods! "in-stream"
   (list
    (cons "read"
@@ -389,12 +399,10 @@
                  ;; arrives after whatever the program does with these bytes.
                  (if (in-stream-ops self)
                      (->num (in-stream-ops-read self (in-stream-ops self) rest))
-                 (let* ((buf (in-stream-read-buf self rest))
-                        (off (if (>= (length rest) 3) (jolt-box-int (cadr rest)) 0))
-                        (len (if (>= (length rest) 3) (jolt-box-int (caddr rest)) (ja-len buf)))
-                        (v (and (jolt-array? buf) (jolt-array-vec buf))))
+                 (let*-values (((buf off len) (in-stream-read-buf self rest))
+                               ((v) (and (jolt-array? buf) (jolt-array-vec buf))))
                    (cond
-                     ((<= len 0) (->num 0))
+                     ((eqv? len 0) (->num 0))
                      ;; STRAIGHT INTO THE ARRAY'S OWN BACKING. A byte array is
                      ;; backed by a bytevector, which is exactly what the port
                      ;; fills, so the read needs no buffer of its own: this used
@@ -403,15 +411,12 @@
                      ;; callback runs once per block for the whole stream, so a
                      ;; large read allocated and copied the entire input a second
                      ;; time on its way through.
-                     ((and (bytevector? v) (fixnum? off) (fixnum? len)
-                           (fx>=? off 0) (fx<=? (fx+ off len) (bytevector-length v)))
+                     ((bytevector? v)
                       (let ((n (in-stream-read-some! self port v off len)))
                         (if (eof-object? n) -1 (->num n))))
-                     ;; a boxed backing (a promoted array, or an older image) or
-                     ;; a range the caller got wrong keeps the buffered path,
-                     ;; where ja-bv->bytes! raises at the offending index
+                     ;; a boxed backing: a promoted array, or an older image
                      (else
-                      (let* ((tmp (make-bytevector (max len 1)))
+                      (let* ((tmp (make-bytevector len))
                              (n (in-stream-read-some! self port tmp 0 len)))
                         (if (eof-object? n) -1
                             (begin (ja-bv->bytes! tmp 0 buf off n) (->num n))))))))))))
@@ -461,9 +466,8 @@
                (let* ((buf (car args))
                       (off (jolt-box-int (cadr args)))
                       (len (jolt-box-int (caddr args))))
-                 (when (or (< off 0) (< len 0) (> (+ off len) (ja-len buf)))
-                   (throw-jvm (quote IndexOutOfBoundsException) "readNBytes range"))
-                 (if (<= len 0) (->num 0)
+                 (check-from-index-size off len (ja-len buf) #f)
+                 (if (eqv? len 0) (->num 0)
                      (let ((bv (get-bytevector-n (in-stream-live-port self) len)))
                        (if (eof-object? bv) (->num 0)
                            (let ((n (bytevector-length bv)))
@@ -967,9 +971,7 @@
          (lambda (self . rest)
            (if (null? rest)
                (let ((c (char-reader-get-char self))) (if (eof-object? c) -1 (->num (char->integer c))))
-               (let* ((buf (if (jolt-nil? (car rest)) (throw-null-array "cbuf") (car rest)))
-                      (off (if (>= (length rest) 3) (jnum->exact (cadr rest)) 0))
-                      (len (if (>= (length rest) 3) (jnum->exact (caddr rest)) (ja-len buf))))
+               (let-values (((buf off len) (reader-read-buf-args rest)))
                  (char-reader-read-block! self buf off len))))))
    (cons "readLine" (lambda (self) (let ((l (char-reader-line self))) (if (eof-object? l) jolt-nil l))))
    (cons "lines" (lambda (self)
@@ -1792,11 +1794,7 @@
 ;; the JDK's Objects.checkFromIndexSize on a byte[]
 (define (data-array-check! arr off len)
   (when (jolt-nil? arr) (raf-null-array!))
-  (when (or (< off 0) (< len 0) (> (+ off len) (ja-len arr)))
-    (throw-jvm 'IndexOutOfBoundsException
-               (string-append "Range [" (number->string off) ", " (number->string off) " + "
-                              (number->string len) ") out of bounds for length "
-                              (number->string (ja-len arr))))))
+  (check-from-index-size off len (ja-len arr) #f))
 ;; exactly N bytes from PORT as a bytevector, or EOFException
 ;; The three operations the readers are built on, as a vector #(read1 fill
 ;; after-cr) of procedures over SELF:
@@ -2394,8 +2392,7 @@
         ((and (pair? args) (pair? (cdr args)) (pair? (cddr args)) (null? (cdddr args)))
          (when (jolt-nil? (car args)) (raf-null-array!))
          (let ((off (jnum->exact (cadr args))) (len (jnum->exact (caddr args))))
-           (when (or (< off 0) (< len 0) (> (+ off len) (ja-len (car args))))
-             (throw-jvm 'IndexOutOfBoundsException jolt-nil))
+           (check-from-index-size off len (ja-len (car args)) #t)
            (values (car args) off len)))
         (else (throw-jvm 'IllegalArgumentException
                          (string-append "No matching method " who " found taking "
@@ -3615,6 +3612,8 @@
           (cond
             ((char-reader? src) (drain-reader src))
             ((reader-adapter? src) (drain-reader src))
+            ;; IOFactory's char[]: a CharArrayReader over it
+            ((and (jolt-array? src) (eq? (jolt-array-kind src) 'char)) (char-array->string src))
             ((in-stream? src) (decode-bytevector (let ((bv (get-bytevector-all (in-stream-port src))))
                                                    (if (eof-object? bv) (make-bytevector 0) bv))
                                                  (slurp-encoding opts)))

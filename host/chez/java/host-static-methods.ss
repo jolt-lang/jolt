@@ -401,6 +401,7 @@
       -1
       (let ((d (or (char-nd-value cp) (char-latin-value cp))))
         (if (and d (fx<? d radix)) d -1))))
+(set-java-other-digit! (lambda (cp radix) (or (char-nd-value cp) (char-latin-value cp))))
 ;; Character.forDigit: the digit's char in the radix (lower-case past 9), or the
 ;; NUL char when the radix is outside 2..36 or the digit outside 0..radix-1.
 (define (char-for-digit digit radix)
@@ -1970,8 +1971,14 @@
 ;; constructor an ISeq deftype's cons method reaches for, as on the JVM.
 (register-class-ctor! "clojure.lang.Cons"
   (case-lambda
-    ((x more) (make-cseq x (jolt-seq more) sk-cons jolt-nil))
-    ((m x more) (make-cseq x (jolt-seq more) sk-cons m))))
+    ((x more) (make-cseq x (jolt-seq (cons-more more)) sk-cons jolt-nil))
+    ((m x more) (make-cseq x (jolt-seq (cons-more more)) sk-cons m))))
+;; the ISeq parameter's cast, which a nil passes
+(define cons-iseq-sym (jolt-symbol #f "clojure.lang.ISeq"))
+(define (cons-more x)
+  (if (or (jolt-nil? x) (cseq? x) (jolt-truthy? (instance-check cons-iseq-sym x)))
+      x
+      (jolt-checkcast-fail x "clojure.lang.ISeq")))
 (register-class-statics! "RT"
   (list (cons "classForName" class-for-name) (cons "classForNameNonLoading" class-for-name)))
 (register-class-statics! "clojure.lang.RT"

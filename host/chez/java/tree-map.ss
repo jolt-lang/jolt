@@ -460,6 +460,7 @@
        ((or (jolt-map? x) (eq? (jutil-coll-kind x) 'map))
         (let ((v (tm-new-map jolt-nil))) (tm-fill-map! v x) v))
        ((tm-comparator-like? x) (tm-new-map x))
+       ((jolt-nil? x) (throw-jvm 'NullPointerException (jolt-null-invoke "java.util.SortedMap.comparator()" "m")))
        (else (tm-ctor-arg-error "java.util.TreeMap"))))))
 (register-class-ctor! "TreeMap" tm-ctor)
 (register-class-ctor! "java.util.TreeMap" tm-ctor)
@@ -484,10 +485,10 @@
           (ts-add-all! v (v-keys x)) v))
        ((tm-comparator-like? x)
         (make-tm-view "treeset" (tm-make-root x) tm-unbounded #f tm-unbounded #f #f))
-       ((jolt-map? x) (tm-ctor-arg-error "java.util.TreeSet"))
+       ((jolt-nil? x) (throw-jvm 'NullPointerException (jolt-null-invoke "java.util.SortedSet.comparator()" "s")))
        (else
         (let ((v (make-tm-view "treeset" (tm-make-root jolt-nil) tm-unbounded #f tm-unbounded #f #f)))
-          (ts-add-all! v (seq->list (jolt-seq x))) v))))))
+          (ts-add-all! v (ctor-collection-elems "java.util.TreeSet" x "size")) v))))))
 (register-class-ctor! "TreeSet" ts-ctor)
 (register-class-ctor! "java.util.TreeSet" ts-ctor)
 

@@ -1231,7 +1231,7 @@
 ;; A permission set is a mutable java.util.Set (like the JVM): callers do
 ;; (.add perms OWNER_WRITE) before setPosixFilePermissions.
 (define (make-perm-set elems)
-  ((hashtable-ref class-ctors-tbl "HashSet" #f) (list->cseq elems)))
+  (make-hs "hashset" elems))
 (define (posix-set->mode s)                    ; a jolt set of PosixFilePermission -> mode int
   (fold-left (lambda (acc p)
                (let ((nm (if (pfp? p) (jhost-state p) (npath-string-of p))))
@@ -4885,7 +4885,7 @@
 (define (acl-entry-perms e) (vector-ref (jhost-state e) 2))
 (define (acl-entry-flags e) (vector-ref (jhost-state e) 3))
 (define (acl-ordinal-sort xs) (list-sort (lambda (a b) (< (cdr (enum-of a)) (cdr (enum-of b)))) xs))
-(define (acl-hash-set xs) ((hashtable-ref class-ctors-tbl "HashSet" #f) (list->cseq xs)))
+(define (acl-hash-set xs) (make-hs "hashset" xs))
 ;; AclEntry.toString: "who:PERM/PERM:FLAG/FLAG:TYPE", the flags part only when
 ;; there are some. With no permissions the JDK's dropped slash takes the colon.
 (define (acl-entry-string e)
@@ -5113,8 +5113,7 @@
                            (win32-set-owner! (nio-xview-fp self) (nio-xview-shown self) (nio-xview-follow? self) owner)
                            jolt-nil))
         (cons "getAcl" (lambda (self)
-                         ((hashtable-ref class-ctors-tbl "ArrayList" #f)
-                          (list->cseq (win32-get-acl (nio-xview-fp self) (nio-xview-shown self) (nio-xview-follow? self))))))
+                         (make-arraylist (win32-get-acl (nio-xview-fp self) (nio-xview-shown self) (nio-xview-follow? self)))))
         (cons "setAcl" (lambda (self acl)
                          (win32-set-acl! (nio-xview-fp self) (nio-xview-shown self) (nio-xview-follow? self) acl)
                          jolt-nil))))

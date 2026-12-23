@@ -1101,6 +1101,17 @@
   (if (jolt-nil? cause)
       (jolt-host-throwable/nil-cause canonical msg)
       (jolt-host-throwable canonical msg cause)))
+;; The cause parameter's cast: a Throwable, or nil.
+(define exc-throwable-sym (jolt-symbol #f "java.lang.Throwable"))
+(define (exc-cause x)
+  (if (or (jolt-nil? x) (ex-info-map? x) (jolt-truthy? (instance-check exc-throwable-sym x)))
+      x
+      (jolt-checkcast-fail x "java.lang.Throwable")))
+(define exc-data-sym (jolt-symbol #f "clojure.lang.IPersistentMap"))
+(define (exc-data x)
+  (if (or (jolt-nil? x) (pmap? x) (jolt-truthy? (instance-check exc-data-sym x)))
+      x
+      (jolt-checkcast-fail x "clojure.lang.IPersistentMap")))
 (define (make-exc-ctor canonical)
   (if (string=? canonical "clojure.lang.ExceptionInfo")
       ;; ExceptionInfo(String msg, IPersistentMap data[, Throwable cause]):
@@ -1117,7 +1128,7 @@
       (lambda args
         (let* ((a0 (if (pair? args) (car args) jolt-nil))
                (rest (if (pair? args) (cdr args) '()))
-               (cause (if (pair? rest) (car rest) jolt-nil)))
+               (cause (if (pair? rest) (exc-cause (car rest)) jolt-nil)))
           (cond
             ;; (E. msg cause enableSuppression writableStackTrace)
             ((and (pair? rest) (pair? (cdr rest)))
@@ -1165,7 +1176,7 @@
                      (if (jolt-nil? msg) "" (string-append ": " (jolt-str-piece msg)))
                      (if (or (jolt-nil? data) (not (equal? class-name "clojure.lang.ExceptionInfo")))
                          ""
-                         (string-append " " (jolt-pr-str data))))))))
+                         (string-append " " (jolt-str-piece data))))))))
 
 ;; ---- java.lang.Throwable: the surface EVERY throwable inherits ---------------
 ;; On the JVM these are declared on Throwable itself, so every exception class has
