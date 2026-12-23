@@ -1782,7 +1782,7 @@ ls_check "(ls-l) a private macro's namespace recompiles, its callers don't" \
 # macro's argument and as code, cached or not (values measured on the JVM). A
 # value with no code of its own is made again by the reader, once per literal.
 ls_new m
-echo '{my/t rd/rt my/s rd/rs my/v rd/rv my/m rd/rm my/i rd/ri}' | ls_src data_readers.clj
+echo '{my/t rd/rt my/s rd/rs my/v rd/rv my/m rd/rm my/i rd/ri my/c rd/rc my/z rd/rz my/o rd/ro}' | ls_src data_readers.clj
 ls_src rd.clj <<'CLJ'
 (ns rd)
 (deftype T [a])
@@ -1791,6 +1791,10 @@ ls_src rd.clj <<'CLJ'
 (defn rv [x] ['(+ 1 2) x])
 (defn rm [x] {:k (java.util.Date. (long x))})
 (defn ri [x] (T. x))
+(def calls (atom 0))
+(defn rc [x] (swap! calls inc) String)
+(defn rz [xs] (map identity (cons '+ xs)))
+(defn ro [x] (case x v #'clojure.core/inc n (the-ns 'clojure.core) r #"a+"))
 CLJ
 ls_src rc.clj <<'CLJ'
 (ns rc)
@@ -1798,6 +1802,11 @@ ls_src rc.clj <<'CLJ'
 (defmacro same [x] x)
 (defn cls [x] (.getSimpleName (class x)))
 (defn one [] #my/i 3)
+(defmacro held [] (list 'quote [String #'clojure.core/dec (the-ns 'clojure.core)]))
+(defn shared []
+  (let [before @rd/calls h (held) c #my/c 1]
+    [c (= [String #'clojure.core/dec (the-ns 'clojure.core)] h) (- @rd/calls before)
+     #my/z [1 2] '#my/z [1 2] (#my/o v 1) '#my/o v (str #my/o n) (str '#my/o n) (re-matches #my/o r "aa")]))
 (def ^{:x #my/t 1} vm 1)
 (defn run []
   [#my/t 5 '#my/t 5 '[a #my/t x] (arg #my/t 5) (#my/s 0 41) #my/v 7 '#my/v 7
@@ -1805,11 +1814,14 @@ ls_src rc.clj <<'CLJ'
    (cls '#my/i 3) (cls (same #my/i 3)) (cls (second '(a #my/i 3))) `(x #my/t 6)
    (:x (meta #'vm)) (meta ^{:x #my/t 2} [#my/t 3])])
 CLJ
-ls_p="(require 'rc) (prn (rc/run))"
+ls_p="(require 'rc) (prn (rc/run)) (prn (rc/shared))"
+ls_want2='[java.lang.String true 0 3 (+ 1 2) 2 #'"'"'clojure.core/inc "clojure.core" "clojure.core" "aa"]'
 ls_want='[[:two 5] [:two 5] [a [:two x]] [true [:two 5]] 42 [3 7] [(+ 1 2) 7] 5 3 true "T" "T" "T" (rc/x [:two 6]) [:two 1] {:x [:two 2]}]'
 ls_1="$(ls_run "$ls_p")"; ls_2="$(ls_run "$ls_p")"
 ls_check "(ls-m) a tagged literal is its reader's value under a quote, in a macro and as code" \
-  "$(ls_out "$ls_1") / $(ls_out "$ls_2") $(ls_hits "$ls_2")" "$ls_want / $ls_want rc rd"
+  "$(ls_out "$ls_1") / $(ls_out "$ls_2") $(ls_hits "$ls_2")" "$ls_want
+$ls_want2 / $ls_want
+$ls_want2 rc rd"
 rm -rf "$ls_root"
 
 echo ""

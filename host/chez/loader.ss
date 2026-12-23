@@ -202,7 +202,9 @@
                     (string-append "data reader " (keyword-t-name tag-kw) " is not a function")
                     (jolt-hash-map (keyword #f "tag") tag-kw)))))
 
-;; Whether the compiler can write X itself: a literal, or a collection of them.
+;; Whether the compiler can write X itself: a literal, or a collection of them. A
+;; class, var or namespace is one object for the whole process, so carrying a call
+;; for it would put the call wherever else a form holds it.
 (define (ldr-code-value? x)
   (cond
     ((pvec? x) (for-all ldr-code-value? (vector->list (pvec-v x))))
@@ -210,7 +212,8 @@
     ((pmap? x) (pmap-fold x (lambda (k v a) (and a (ldr-code-value? k) (ldr-code-value? v))) #t))
     (else (or (symbol-t? x) (keyword? x) (string? x) (number? x) (char? x) (boolean? x)
               (jolt-nil? x) (cseq? x) (empty-list-t? x)
-              (hc-inst-value? x) (hc-uuid-value? x) (hc-bigdec-value? x) (hc-float-value? x)))))
+              (hc-inst-value? x) (hc-uuid-value? x) (hc-bigdec-value? x) (hc-float-value? x)
+              (hc-regex? x) (hc-class-value? x) (hc-var-value? x) (hc-ns-value? x)))))
 
 ;; change-tracking walk: rewrite registered #tag forms, keep everything else
 ;; (and its identity/metadata) intact. Mirrors reader.ss rdr-form->data but keeps
@@ -253,7 +256,11 @@
                  ;; BigDecimal, a Date -- not the set-form and tagged forms the
                  ;; compiler spine keeps (the same conversion read-string's
                  ;; rdr-construct-tag gives its reader fns)
-                 (let ((result (ldr-invoke-reader (jolt-get x rdr-kw-tag) rfn (rdr-form->data inner))))
+                 (let* ((made (ldr-invoke-reader (jolt-get x rdr-kw-tag) rfn (rdr-form->data inner)))
+                        ;; a lazy seq is code too
+                        (result (if (jolt-lazyseq? made)
+                                    (let ((s (jolt-seq made))) (if (jolt-nil? s) jolt-empty-list s))
+                                    made)))
                    (cond
                      ;; a fn/var reader has no name to call again
                      ((or (not (symbol-t? rdr)) (ldr-code-value? result)) result)

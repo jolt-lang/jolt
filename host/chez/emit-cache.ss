@@ -147,6 +147,7 @@
 ;; Data: a reader form, a type, a constant.
 (define (ec-datum! d x)
   (or (ec-scalar! d x)
+      (ec-reader-value! d x)
       (if (cseq? x)
           (let* ((memo (ec-digest-data d))
                  (h (or (hashtable-ref memo x #f)
@@ -157,6 +158,12 @@
                             h)))))
             (ec-mix-lanes! d (car h) (cdr h)))
           (ec-compound! d x))))
+;; A value a data reader made is emitted as the call that makes it, which is what
+;; counts here, not the value. #f if X is none.
+(define (ec-reader-value! d x)
+  (let ((call (hc-reader-value-call x)))
+    (and (pvec? call)
+         (begin (ec-mix! d 17) (ec-datum! d call) #t))))
 (define (ec-compound! d x)
   (ec-coll-head! d x)
   (ec-each-part x (lambda (p) (ec-datum! d p)))

@@ -225,6 +225,11 @@
     ;; a Class value inside quoted structure (a macro spliced (resolve 'C) under
     ;; a quote) reconstructs through the interner, like #inst/#uuid.
     (form-class-value? form) (str "(jolt-class-for " (chez-str-lit (form-class-value-name form)) ")")
+    ;; ...and so do a Var and a namespace, by name
+    (jolt.host/form-var-value? form)
+    (str "(jolt-var " (chez-str-lit (jolt.host/form-var-value-ns form)) " "
+         (chez-str-lit (jolt.host/form-var-value-name form)) ")")
+    (jolt.host/form-ns-value? form) (str "(intern-ns! " (chez-str-lit (jolt.host/form-ns-value-name form)) ")")
     (form-uuid? form) (str "(jolt-uuid-from-string " (chez-str-lit (form-uuid-source form)) ")")
     ;; ...and a quoted 1.5M builds its BigDecimal the same way (the :bigdec IR
     ;; leaf's emit). Without this arm the raw reader form went out as the datum:
