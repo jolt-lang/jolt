@@ -1,0 +1,7 @@
+{:paths ["src"]
+
+ ;; Member claims whose install namespace throws while loading (jolt#2421):
+ ;; every miss on them says the library failed to load, not that the member
+ ;; is missing.
+ :jolt/provides {provmemberfail.install ["java.util.TimeZone#getPmFailName"
+                                         "java.util.TimeZone#PMFAIL"]}}

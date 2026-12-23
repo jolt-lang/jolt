@@ -1725,6 +1725,40 @@ if [ "$got_psp" != "split: 42" ]; then
   echo "  FAIL: class-scan provider emitted before the dependency the entry loaded — want 'split: 42', got \`$got_psp\`"; exit 1
 fi
 
+# A provider that claims only MEMBERS of a runtime class (jolt#2421): no class
+# reference reaches it, so the scan has to pull it in for a claimed static
+# (java.util.TimeZone/PMSTATIC) and for a claimed method, which it can only
+# recognize by name (.getPmName).
+echo "build smoke: member-claim provider pulled into the binary"
+pmb_app="$(mktemp -d)/pmb-app"
+mkdir -p "$pmb_app/src/pmb" "$pmb_app/lib/src/provmb"
+cat > "$pmb_app/deps.edn" <<'PMB_EOF'
+{:paths ["src"] :deps {local/provmb {:local/root "lib"}}}
+PMB_EOF
+cat > "$pmb_app/lib/deps.edn" <<'PMB_EOF'
+{:paths ["src"] :jolt/provides {provmb.install ["java.util.TimeZone#getPmName"
+                                                "java.util.TimeZone#PMSTATIC"]}}
+PMB_EOF
+cat > "$pmb_app/lib/src/provmb/install.clj" <<'PMB_EOF'
+(ns provmb.install)
+(jolt.host/extend-class! "java.util.TimeZone" {:methods {"getPmName" (fn [tz] (str "pm:" (.getID tz)))}})
+(__register-class-statics! "java.util.TimeZone" {"PMSTATIC" 7})
+PMB_EOF
+cat > "$pmb_app/src/pmb/core.clj" <<'PMB_EOF'
+(ns pmb.core)
+(defn -main [& _]
+  (println "member:" (.getPmName (java.util.TimeZone/getTimeZone "UTC")) java.util.TimeZone/PMSTATIC))
+PMB_EOF
+pmb_out="$(dirname "$out")/pmb-bin"
+if ! JOLT_PWD="$pmb_app" "$jolt" build -m pmb.core -o "$pmb_out" >"$pmb_out.log" 2>&1; then
+  echo "  FAIL: member-claim provider app build exited non-zero"; tail -5 "$pmb_out.log"; exit 1
+fi
+got_pmb="$(cd / && "$pmb_out" 2>&1)"
+rm -rf "$(dirname "$pmb_app")"
+if [ "$got_pmb" != "member: pm:UTC 7" ]; then
+  echo "  FAIL: member-claim provider missing from the binary — want 'member: pm:UTC 7', got \`$got_pmb\`"; exit 1
+fi
+
 # A live VALUE a macro put in its expansion has to reach the BINARY. jolt rebuilds
 # one as code rather than stashing it in a process-local table (jolt-l7tq), and
 # only a built binary proves that: a table would satisfy every in-process check
@@ -2465,4 +2499,4 @@ if [ "$got_ls" != "1" ]; then
 fi
 rm -rf "$ls_d"
 
-echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent + lazy-shim-deps)"
+echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + member-claim-provider + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent + lazy-shim-deps)"

@@ -4,7 +4,7 @@
 # Fixture projects live in test/chez/deps-alias/: `app` selects aliases over two
 # local libs that define the same namespace at different "versions" (liba/libb),
 # a third lib (libc), a stand-in jolt.time lib for the roots-autoload gate, and
-# provclaim/provsquat/provgone/provmember for RFC 0014 provider resolution.
+# provclaim/provsquat/provgone/provmember/provmemberfail for RFC 0014 provider resolution.
 # Asserts the tools.deps alias args-map keys jolt supports — :extra-deps /
 # :extra-paths / :override-deps / :default-deps / :replace-deps / :replace-paths
 # / :main-opts — plus multi-alias combination rules, alias visibility in `path`,
@@ -396,6 +396,12 @@ check "a claimed member of a runtime class loads its library" \
 check "a claimed static of a runtime class loads its library" \
       "provmember-loaded 7 pm:UTC" \
       "$(runall -A:prov4 run -m appprovstatic | tr '\n' ' ' | sed 's/ $//')"
+# A provider that throws while loading: the first call gets its error, and every
+# later miss of its members names the library as failed, as a failed class
+# provider is. Those used to read as members the class doesn't have.
+check "a claimed member's failed provider is reported every time" \
+      "install-error failed-to-load failed-to-load failed-to-load" \
+      "$(runall -A:prov5 run -m appprovmemberfail | tr '\n' ' ' | sed 's/ $//')"
 
 # Off the roots the reference reports that nothing provides the class — and
 # deliberately does NOT name a library (RFC 0014). Which library supplies

@@ -2427,14 +2427,43 @@
 ;; it is the provider loading on this context: its own install namespace has not
 ;; registered the member yet, and a require would only answer 'recursive. A
 ;; provider another context already loaded, or is loading, is waited for.
+;; A provider that raised while loading is reported as that, on every later miss
+;; too, as a failed class provider is (unknown-class-message): an ordinary miss
+;; message would send the caller looking at their own code.
 (define (lib-member-autoload! tags member)
   (let ((p (lib-member-provider tags member)))
     (and p
          (not (eq? p (lib-loading-provider)))
          (find-ns-file (vector-ref p 0))
          (or (lib-load-provider! p)
-             (and (not (eq? (jolt-with-mutex lib-claims-mu (unbox (vector-ref p 3))) 'failed))
-                  (begin (lib-run-install! p) (lib-replay-deferred! p) #t))))))
+             (if (eq? (jolt-with-mutex lib-claims-mu (unbox (vector-ref p 3))) 'failed)
+                 (throw-jvm (quote IllegalArgumentException)
+                   (provider-load-failed-message
+                    (string-append (car tags) "." member)
+                    (or (vector-ref p 1) "declared") (vector-ref p 0)
+                    (jolt-with-mutex lib-claims-mu (hashtable-ref lib-provider-failures p #f))))
+                 (begin (lib-run-install! p) (lib-replay-deferred! p) #t))))))
+
+;; For the build's provider scan (build.ss bld-ns-class-providers*): the install
+;; namespaces whose member claims a reference could reach. "Class/member" is
+;; exact. An instance call names only the method, so any claim on a member of
+;; that name counts; pulling a provider in that the program doesn't need only
+;; costs binary size, and leaving one out breaks the call.
+(define (lib-member-install-nss class name)
+  (if (fx=? (hashtable-size lib-member-claims-tbl) 0)
+      '()
+      (let-values (((ks vs) (jolt-with-mutex lib-claims-mu (hashtable-entries lib-member-claims-tbl))))
+        (let loop ((i 0) (acc '()))
+          (if (fx=? i (vector-length ks))
+              acc
+              (let-values (((c m) (member-claim-split (vector-ref ks i))))
+                (let ((ns (vector-ref (vector-ref vs i) 0)))
+                  (loop (fx+ i 1)
+                        (if (and (string=? m name)
+                                 (or (not class) (string=? c class) (string=? c (short-class-name class)))
+                                 (not (member ns acc)))
+                            (cons ns acc)
+                            acc)))))))))
 
 ;; The instance-method miss (records-dispatch.ss dispatch-miss): the key being
 ;; looked at again, or #f. A miss on the same key during that look is final, so
@@ -2905,7 +2934,8 @@
                   ;; a member a lazy host shim adds to this class (Runtime/getRuntime)
                   ((lazy-shims-static! class member) (host-static-ref* class member autoload?))
                   ;; a static a library adds to a runtime class (TimeZone/SHORT)
-                  ((and autoload? (lib-member-autoload! (list class (or (imported-class-fqn class) class)) member))
+                  ((and autoload? (fx>? (hashtable-size lib-member-claims-tbl) 0)
+                        (lib-member-autoload! (list class (or (imported-class-fqn class) class)) member))
                    (host-static-ref* class member #f))
                   (else (throw-jvm (quote IllegalArgumentException) (string-append "No matching field or method: " class "/" member)))))
               ;; class miss — autoload the provider that declares the class (the
