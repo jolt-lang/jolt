@@ -282,13 +282,16 @@
 ;; java.util.Date / java.sql.Timestamp: #inst's classes. (Date.) = now, (Date. ms)
 ;; or (Date. another-date) -> a jinst (ms-of accepts a number / jinst / instant), so
 ;; .getTime / inst? / instance? Date|Timestamp work.
+(define (date-long? x)
+  (and (number? x) (exact? x) (<= -9223372036854775808 x 9223372036854775807) (integer? x)))
 (define (date-ctor . args)
   (cond
     ((null? args) (make-jinst (now-ms)))
     ((null? (cdr args))
-     ;; Date(long); Date(Date) is jolt's
+     ;; Date(long), and Date(String) beside it: the overload is chosen by class, so
+     ;; a double or a ratio has none. Date(Date) is jolt's
      (let ((x (car args)))
-       (unless (or (number? x) (string? x) (jolt-nil? x) (date-value? x) (jhost? x))
+       (unless (or (date-long? x) (string? x) (jolt-nil? x) (date-value? x) (jhost? x))
          (throw-no-ctor "java.util.Date"))
        (make-jinst (ms->exact (ms-of x)))))
     ;; deprecated (Date. year-1900 month0 date [hrs min sec]): civil fields on
@@ -306,13 +309,19 @@
                                (* 1000 (+ (* (days-from-civil y mo d) 86400) (* hh 3600) (* mm 60) ss))))))))
 (register-class-ctor! "Date" date-ctor)
 (register-class-ctor! "java.util.Date" date-ctor)
+;; The epoch-ms of Timestamp(long) and java.sql.Date(long). Each is the one
+;; constructor of its arity, so the compiler casts the argument to a long, and a
+;; double truncates. A Date there is jolt's.
+(define (sql-ms-arg x) (if (date-value? x) (ms->exact (ms-of x)) (jolt-unbox-long x)))
 ;; (Timestamp. ms), and the deprecated (Timestamp. year-1900 month0 date hrs
 ;; min sec nanos), whose nanos keep their milliseconds here.
-(define (timestamp-ctor . args)
-  (let ((ms (jinst-ms (apply date-ctor (if (> (length args) 6) (list-head args 6) args)))))
-    (make-jts (if (> (length args) 6)
-                  (+ ms (quotient (jnum->exact (list-ref args 6)) 1000000))
-                  ms))))
+(define timestamp-ctor
+  (case-lambda
+    ((ms) (make-jts (sql-ms-arg ms)))
+    ((y mo d h mi s nanos)
+     (make-jts (+ (jinst-ms (date-ctor y mo d h mi s))
+                  (quotient (jnum->exact nanos) 1000000))))
+    (_ (throw-no-ctor "java.sql.Timestamp"))))
 (register-class-ctor! "Timestamp" timestamp-ctor)
 (register-class-ctor! "java.sql.Timestamp" timestamp-ctor)
 ;; Date/from(Instant) is owned by the base java.time (stdlib/jolt/time/instant.clj):
@@ -342,8 +351,9 @@
       (if (and (<= 1 m 12) (<= 1 d 31)) (sql-date-midnight y m d) (bad)))))
 (register-class-ctor! "java.sql.Date"
   (case-lambda
-    ((ms) (mk-sql-date (ms-of ms)))   ; (Date. epoch-ms)
-    ((y m d) (sql-date-midnight (+ 1900 (jnum->exact y)) (+ 1 (jnum->exact m)) (jnum->exact d)))))
+    ((ms) (mk-sql-date (sql-ms-arg ms)))   ; (Date. epoch-ms)
+    ((y m d) (sql-date-midnight (+ 1900 (jnum->exact y)) (+ 1 (jnum->exact m)) (jnum->exact d)))
+    (_ (throw-no-ctor "java.sql.Date"))))
 (register-class-statics! "java.sql.Date"
   (list (cons "valueOf" sql-date-value-of)))
 ;; A java.sql.Date prints as the #inst it is (it is a java.util.Date).

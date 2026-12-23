@@ -517,6 +517,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with no value quote the key too.
 - `PrintStream`'s `print` and `println` of a number write its digits. They wrote
   the character with that code.
+- `(java.util.Date. 5.5)` is refused, as is a ratio or an integer past the long
+  range. `java.sql.Timestamp.` and `java.sql.Date.` cast any number to a long, so
+  5.5 is 5, not 6, and refuse an argument count they have no constructor for.
 - `Random` and `SecureRandom` honour the bound of `.nextInt(origin, bound)`, and
   refuse one that is not above its origin.
 - `.read(buf, off, len)` on every reader and stream checks the region before it
