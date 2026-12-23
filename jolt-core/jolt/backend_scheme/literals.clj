@@ -76,6 +76,28 @@
   (when (> (bounded-count (inc rows-limit) args) rows-limit)
     (when-let [f (get list-ctors ctor)]
       (str "(" f " " (rows-text args) ")"))))
+;; Elements whose evaluation order shows are let*-bound in source order, and Chez
+;; compiles one long let* in time quadratic in its length. So a large literal of
+;; those is cut into rows of ordered-row-size, each a thunk with a let* of its
+;; own that Chez compiles as its own procedure; jolt-run-rows (collections.ss)
+;; calls them in order.
+(def ^:private ordered-row-size 32)
+(defn large-ordered-call
+  "As large-ctor-call, for ARGS evaluated in order. ORDER-ROW takes the start and
+  end index of a row and a fn of its operand texts, and answers the row's text
+  with the operands bound in order."
+  [ctor args order-row]
+  (let [n (count args)]
+    (when (> n rows-limit)
+      (when-let [f (get list-ctors ctor)]
+        (str "(" f " (jolt-run-rows "
+             (rows-text (mapv (fn [i]
+                                (str "(lambda () "
+                                     (order-row i (min n (+ i ordered-row-size))
+                                                (fn [strs] (str "(vector " (str/join " " strs) ")")))
+                                     ")"))
+                              (range 0 n ordered-row-size)))
+             "))")))))
 (defn- quoted-call [ctor args]
   (or (large-ctor-call ctor args)
       (str "(" ctor " " (str/join " " args) ")")))

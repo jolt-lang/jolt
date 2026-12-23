@@ -132,6 +132,14 @@
       (str "(let* (" binds ") " (build tmps) ")"))
     (build strs)))
 
+;; ordered-call a row at a time, for a call too long to bind in one let*
+;; (literals.clj large-ordered-call): a fn of a row's start and end index and its
+;; build, or nil when the operands' order does not show. NODES and STRS are vectors.
+(defn row-orderer [nodes strs]
+  (when (needs-order? nodes)
+    (fn [from to build]
+      (ordered-call (subvec nodes from to) (subvec strs from to) build))))
+
 ;; If fnode is a clojure.core (or host) ref to a native-op primitive, return the
 ;; Scheme op string — only at an arity where the Scheme op and the jolt fn agree.
 (defn native-op [fnode nargs]

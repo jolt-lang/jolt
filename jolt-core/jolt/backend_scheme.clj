@@ -40,7 +40,7 @@
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
                      emit-rec-type-check emit-record-ctor flonum-node? emit-seed-callable-invoke
-                     ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
+                     ifn-kind lookup-restore native-op node-inline-chain ordered-call row-orderer emit-open-call defn-self-call defn-linked-self-call host-call-order?
                      plain-call record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
@@ -341,10 +341,13 @@
 ;; locals/consts stays un-wrapped. `nodes` are the item IR nodes (for the
 ;; side-effect check); each is emitted once here.
 (defn- emit-ordered [ctor nodes]
-  (ordered-call nodes (mapv emit nodes)
-    (fn [strs]
-      (or (literals/large-ctor-call ctor strs)
-          (str "(" ctor (if (empty? strs) "" (str " " (str/join " " strs))) ")")))))
+  (let [nodes (vec nodes) strs (mapv emit nodes)]
+    (or (when-let [order-row (row-orderer nodes strs)]
+          (literals/large-ordered-call ctor strs order-row))
+        (ordered-call nodes strs
+          (fn [strs]
+            (or (literals/large-ctor-call ctor strs)
+                (str "(" ctor (if (empty? strs) "" (str " " (str/join " " strs))) ")")))))))
 
 ;; A def's :meta is a jolt map value. Non-empty? (a plain def carries {}).
 (defn- jmeta-nonempty? [m] (and (map? m) (pos? (count m))))
