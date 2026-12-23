@@ -649,19 +649,27 @@
             sub))
         bv)))
 ;; write(String, off, len) over S into SINK. The JDK's writers differ on a bad
-;; region: StringWriter's is an IndexOutOfBoundsException, the others' a
-;; StringIndexOutOfBoundsException, and a BufferedWriter is documented to write
-;; nothing for a len that is not positive, whatever off is. A PrintWriter hands
-;; the call to its target, so the target decides. A region whose end passes the
-;; int range raises too; the JDK's BufferedWriter overflows there and writes
-;; nothing.
+;; region, and a PrintWriter hands the call to its target, so the target decides:
+;; - StringWriter: IndexOutOfBoundsException (its StringBuffer's append check).
+;; - BufferedWriter: nothing at all for a len that is not positive, whatever off
+;;   is, as its javadoc says; else String.getChars's StringIndexOutOfBounds. One
+;;   sits under PrintWriter-on and under a PrintWriter on a PrintStream (as on
+;;   any OutputStream, which make-print-writer wraps in a real one).
+;; - OutputStreamWriter, FileWriter, *out*: the encoder refuses a negative len
+;;   with a plain IndexOutOfBounds, and getChars the rest with the String one.
+;; A region whose end passes the int range raises too; the JDK's BufferedWriter
+;; overflows there and writes nothing.
 (define (string-write-range sink s off len)
-  (let ((t (let loop ((w sink))
-             (if (and (jhost? w) (string=? (jhost-tag w) "print-writer")) (loop (pw-target w)) w))))
-    (if (and (<= len 0) (buffered-char-writer? t))
+  (let* ((t (let loop ((w sink))
+              (if (and (jhost? w) (string=? (jhost-tag w) "print-writer")) (loop (pw-target w)) w)))
+         (tag (and (jhost? t) (jhost-tag t))))
+    (if (and (<= len 0)
+             (or (buffered-char-writer? t)
+                 (equal? tag "print-writer-on")
+                 (equal? tag "print-stream")))
         ""
         (begin
-          (jvm-range-check (if (and (jhost? t) (string=? (jhost-tag t) "writer"))
+          (jvm-range-check (if (or (equal? tag "writer") (< len 0))
                                'IndexOutOfBoundsException
                                'StringIndexOutOfBoundsException)
                            (string-length s) off (+ off len))
