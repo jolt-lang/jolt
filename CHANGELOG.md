@@ -123,6 +123,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `HexFormat.parseHex` accepts an odd-length text when the format has a prefix
+  or suffix, as `(.parseHex (.withPrefix (HexFormat/of) "%") "%20%2f%20")` does on
+  the JDK. Only a format with no delimiter, prefix or suffix needs an even
+  length; this one raised "string length not even".
 - **A `write(buf, off, len)` outside the buffer raises instead of writing part of
   it.** Every Writer, `*out*` and `System/out` clamped the region, so a wrong
   offset or length lost output, or wrote other characters, with no error. They
