@@ -397,20 +397,23 @@
           "JSON error (a key-fn or value-fn returned again after the read went on: a continuation captured in one cannot be resumed)")))
 
 ;; jolt: a key-fn or value-fn is user code, which can capture a continuation,
-;; and the read cannot be resumed: the stream has moved on, or the read has
-;; returned. Each call takes the next number from the read's counter (-read1
-;; puts it in options, and sets it to -1 once the read is done); a call that
-;; returns to find the counter moved on was resumed after the read went on, and
-;; is refused rather than read on from the wrong place. A fiber or go block
-;; resumes its continuation once, in place, and never meets this.
+;; and the read cannot be resumed: the stream has moved on, the read has
+;; returned, or it has thrown. Each call takes the next number from the read's
+;; counter (-read1 puts it in options), and moves the counter on again as it
+;; returns, so a second return of the same call finds the counter moved on,
+;; whatever the read did meanwhile, and is refused rather than read on from the
+;; wrong place. A call that captured and then threw out of the read never
+;; returned, the input has not moved past it, and resuming it carries on as the
+;; read would have. A fiber or go block resumes its continuation once, in place,
+;; and never meets this.
 (defn- guarded-call
   ([options f a]
    (if-let [g (::calls options)]
-     (let [n (vswap! g inc) r (f a)] (when-not (== n @g) (callback-resumed)) r)
+     (let [n (vswap! g inc) r (f a)] (when-not (== n @g) (callback-resumed)) (vswap! g inc) r)
      (f a)))
   ([options f a b]
    (if-let [g (::calls options)]
-     (let [n (vswap! g inc) r (f a b)] (when-not (== n @g) (callback-resumed)) r)
+     (let [n (vswap! g inc) r (f a b)] (when-not (== n @g) (callback-resumed)) (vswap! g inc) r)
      (f a b))))
 
 (defn- read-object [^InternalPBR stream options]
@@ -489,8 +492,7 @@
   [^InternalPBR stream eof-error? eof-value options]
   (let [calls (when (or (:key-fn options) (:value-fn options)) (volatile! 0))
         options (if calls (assoc options ::calls calls) options)
-        val (-read stream eof-error? eof-value options)
-        _ (when calls (vreset! calls -1))]
+        val (-read stream eof-error? eof-value options)]
     (if-let [extra-data-fn (:extra-data-fn options)]
       (if (or eof-error? (not (identical? eof-value val)))
         (let [c (.readChar stream)]

@@ -4349,9 +4349,7 @@
    :expr "(do (defrecord CtorAr [x y]) (try (apply ->CtorAr [1]) (catch clojure.lang.ArityException e [(instance? IllegalArgumentException e) (ex-message e)])))"
    :expected "[true \"Wrong number of args (1) passed to: user/->CtorAr\"]"}
 
-  ;; mapv and group-by are host procedures def'd as jolt.host's first; an arity
-  ;; error and the fn's string still name the clojure.core var, as on the JVM.
-;; A lazy seq whose fn threw partway through a chunk ends at that chunk when
+  ;; A lazy seq whose fn threw partway through a chunk ends at that chunk when
   ;; walked again, on the JVM too: its producers let go of their source as they
   ;; start (jolt.scheme's header, MULTI-SHOT CONTINUATIONS, says the same of a
   ;; continuation that escapes one).
@@ -4359,7 +4357,9 @@
    :expr "(let [boom (atom true) s (map (fn [x] (if (and (= x 6000) @boom) (do (reset! boom false) (throw (ex-info \"escape\" {}))) x)) (range 10000))] [(try (count s) (catch Exception e (ex-message e))) (count s) (last s)])"
    :expected "[\"escape\" 5984 5983]"}
 
-    {:suite "seq" :label "mapv and group-by arity errors name clojure.core"
+  ;; mapv and group-by are host procedures def'd as jolt.host's first; an arity
+  ;; error and the fn's string still name the clojure.core var, as on the JVM.
+  {:suite "seq" :label "mapv and group-by arity errors name clojure.core"
    :expr "(let [m (fn [f] (try (f) (catch clojure.lang.ArityException e (ex-message e))))] [(m #(mapv inc)) (m #(group-by odd?)) (m #(group-by odd? [1] 2)) (subs (str mapv) 0 18) (subs (str group-by) 0 22)])"
    :expected "[\"Wrong number of args (1) passed to: clojure.core/mapv\" \"Wrong number of args (1) passed to: clojure.core/group-by\" \"Wrong number of args (3) passed to: clojure.core/group-by\" \"clojure.core$mapv@\" \"clojure.core$group_by@\"]"}
 
