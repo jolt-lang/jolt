@@ -282,10 +282,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plain calls pass doubles was also called through `#'f`, a resolved `'ns/f`, a
   data reader's form, a macro's expander or namespace metadata (#2331).
 - A release build could answer a double for a long when a fn was also called
-  through a name built at run time, as in `((resolve (symbol "app.core" "hot"))
-  3)`, `ns-resolve`, `ns-publics`, `eval` or `load-string`. A build whose
-  reachable code can do that now infers no param types, and says so, as it
-  already did when it could not analyze a form (#2365).
+  through `resolve`, `ns-resolve`, `ns-publics`, `eval` or `load-string`. Each
+  such call is now decided where it is made. A literal name, such as
+  `(resolve 'app.core/hot)` or `(ns-publics 'app.core)`, leaves the fns it can
+  name untyped. A name built at run time, or one of these fns passed as a
+  value, turns off param inference for the whole build, with a note saying
+  which call did it (#2365).
 - A binary whose only `eval` was in a def's metadata, as in
   `(def ^{:v (eval form)} x 1)`, was built without the compiler and died at
   startup (#2331).

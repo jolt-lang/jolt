@@ -304,8 +304,8 @@ run_local_case wp-open-calls-app app.core "" ""
 run_local_case wp-computed-name-app app.core "" "" bail
 for b in plain shake; do
   if [ -f "$tmp/wp-computed-name-app-$b-out" ] \
-     && ! grep -q '^jolt build: note: whole-program inference is off: app.core/-main reaches' "$tmp/wp-computed-name-app-$b-out" \
-     && ! grep -q '^jolt build: note: whole-program inference is off: app.core/-main reaches' "$tmp/wp-computed-name-app-$b-err" 2>/dev/null; then
+     && ! grep -q '^jolt build: note: whole-program inference is off: app.core/-main calls' "$tmp/wp-computed-name-app-$b-out" \
+     && ! grep -q '^jolt build: note: whole-program inference is off: app.core/-main calls' "$tmp/wp-computed-name-app-$b-err" 2>/dev/null; then
     echo "  - wp-computed-name-app: FAIL (the $b build did not say inference is off)"; fail=1
   fi
 done

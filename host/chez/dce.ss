@@ -863,18 +863,125 @@
           (fold-right (lambda (n r acc) (if (dce-rec-reached? r runs) (cons n acc) acc))
                       '() nodes records)))))
 
-;; The first (def . ref) by which code the program can run resolves a var, or
-;; loads or evaluates code, by a name the graph cannot read; #f when none does.
-;; Such a call can reach any fn with any argument, so the whole-program fixpoint,
-;; which types a param from the calls it sees, has no sound answer (jolt#2365):
-;; ((resolve (symbol "app.core" "hot")) 3) passed a long to a fn its seen calls
-;; typed for doubles. No :allow-dynamic vouch spares it: a vouch says the site
-;; names only what the build baked, which is no promise about argument types.
-(define (dce-wp-open-world nodes ns-records core-records entry-main)
-  (let ((all (append core-records ns-records (dce-wp-node-records nodes))))
-    (let*-values (((runs kept) (dce-live-sets all entry-main))
-                  ((bail why hint needs-compiler compile-why) (dce-bail-scan all runs '())))
-      (and bail (pair? why) (car why)))))
+;; --- calls by name, for whole-program inference (jolt#2365) -------------------
+;; The fixpoint types a fn's params from the calls it can see. A call through a
+;; name it cannot read, ((resolve (symbol "app.core" "hot")) 3), passed a long to
+;; a fn the build had compiled for doubles. So each call that hands out a var or
+;; runs code by name is decided where it is made:
+;;   - a literal name: the fns it can name escape (their params stay untyped);
+;;   - a name built at run time, or code from outside the build: nothing is
+;;     seeded at all, as for a form the build could not analyze;
+;;   - an image restore: nothing, since jolt.image restores code only into the
+;;     build that wrote it, whose calls the fixpoint has seen;
+;;   - all-ns and ns-aliases hand out no var, so nothing either.
+;; Any of these fns as a value, (map resolve syms), is a name built at run time.
+;; resolve and requiring-resolve take the name last; ns-resolve and intern take
+;; the namespace first and the name second.
+(define dce-wp-by-name-fns
+  '(("clojure.core/resolve" . name) ("clojure.core/requiring-resolve" . name)
+    ("clojure.core/find-var" . name) ("clojure.core/ns-resolve" . ns-name)
+    ("clojure.core/intern" . ns-name)
+    ("clojure.core/ns-publics" . ns) ("clojure.core/ns-interns" . ns)
+    ("clojure.core/ns-map" . open) ("clojure.core/ns-refers" . open)
+    ("clojure.core/eval" . code) ("clojure.core/load-string" . code-string)
+    ("clojure.core/load-file" . open) ("clojure.core/load-reader" . open)
+    ("clojure.core/load" . open) ("jolt.host/eval-string" . code-string)))
+(define (dce-sym-ns v)
+  (let ((n (symbol-t-ns v))) (and n (not (jolt-nil? n)) n)))
+;; The literal symbol of an argument node (a quote of a symbol), or #f.
+(define (dce-quoted-sym a)
+  (and (eq? (jolt-get a dce-kw-op) dce-kw-quote)
+       (let ((v (jolt-get a dce-kw-form))) (and (symbol-t? v) v))))
+;; Every symbol in a constant form: what code built from it can name.
+(define (dce-form-syms v acc)
+  (cond ((symbol-t? v) (cons v acc))
+        ((or (string? v) (keyword-t? v) (number? v) (char? v) (boolean? v) (jolt-nil? v)) acc)
+        (else
+         (let ((s (guard (e (#t jolt-nil)) (jolt-seq v))))
+           (if (jolt-nil? s) acc
+               (fold-left (lambda (a x) (dce-form-syms x a)) acc (seq->list s)))))))
+;; One call site's verdict: 'open, or a list of names, each "ns/name" or
+;; (any . "name") for a def of that name in any namespace, or (ns . "ns").
+(define (dce-wp-site-names kind args)
+  (define (nth-arg k) (and (> (length args) k) (list-ref args k)))
+  (define (sym-names v) (if (dce-sym-ns v)
+                            (list (string-append (dce-sym-ns v) "/" (symbol-t-name v)))
+                            (list (cons 'any (symbol-t-name v)))))
+  (case kind
+    ((name) (let ((v (and (pair? args) (dce-quoted-sym (car (last-pair args))))))
+              (if v (sym-names v) 'open)))
+    ((ns-name) (let ((n (and (nth-arg 0) (dce-quoted-sym (nth-arg 0))))
+                     (v (and (nth-arg 1) (dce-quoted-sym (nth-arg 1)))))
+                 (cond ((not v) 'open)
+                       ((dce-sym-ns v) (sym-names v))
+                       (n (list (string-append (symbol-t-name n) "/" (symbol-t-name v))))
+                       (else (sym-names v)))))
+    ((ns) (let ((n (and (nth-arg 0) (dce-quoted-sym (nth-arg 0)))))
+            (if n (list (cons 'ns (symbol-t-name n))) 'open)))
+    ((code) (let ((a (nth-arg 0)))
+              (if (and a (= (length args) 1) (eq? (jolt-get a dce-kw-op) dce-kw-quote))
+                  (apply append (map sym-names (dce-form-syms (jolt-get a dce-kw-form) '())))
+                  'open)))
+    ((code-string)
+     (let* ((a (nth-arg 0))
+            (src (and a (= (length args) 1) (eq? (jolt-get a dce-kw-op) dce-kw-const)
+                      (string? (jolt-get a (keyword #f "val"))) (jolt-get a (keyword #f "val"))))
+            (forms (and src (guard (e (#t #f)) (jolt-ce-read (string-append "[" src "\n]"))))))
+       (if forms (apply append (map sym-names (dce-form-syms forms '()))) 'open)))
+    (else 'open)))
+;; NODE's sites, folded into (open-why . names): open-why the first fqn that made
+;; the program open, or #f.
+(define (dce-wp-sites node acc)
+  (let* ((op (jolt-get node dce-kw-op))
+         (fqn-of (lambda (n) (string-append (jolt-get n dce-kw-ns) "/" (jolt-get n dce-kw-name))))
+         (open (lambda (acc fqn) (if (car acc) acc (cons fqn (cdr acc))))))
+    (cond
+      ((and (eq? op dce-kw-invoke)
+            (let ((f (jolt-get node dce-kw-fn)))
+              (and (not (jolt-nil? f))
+                   (memq (jolt-get f dce-kw-op) (list dce-kw-var dce-kw-the-var))
+                   (assoc (fqn-of f) dce-wp-by-name-fns))))
+       => (lambda (e)
+            (let* ((args (let ((s (jolt-seq (jolt-get node dce-kw-args))))
+                           (if (jolt-nil? s) '() (seq->list s))))
+                   (v (dce-wp-site-names (cdr e) args))
+                   (acc (if (eq? v 'open) (open acc (car e)) (cons (car acc) (append v (cdr acc))))))
+              (fold-left (lambda (a x) (dce-wp-sites x a)) acc args))))
+      ((and (memq op (list dce-kw-var dce-kw-the-var)) (assoc (fqn-of node) dce-wp-by-name-fns))
+       (open acc (fqn-of node)))
+      ((and (eq? op dce-kw-invoke) (dce-dynamic-load? node))
+       (dce-reduce-children (lambda (a x) (dce-wp-sites x a)) (open acc (dce-invoke-fqn node)) node))
+      (else (dce-reduce-children (lambda (a x) (dce-wp-sites x a)) acc node)))))
+;; What the program's reachable calls by name mean for inference:
+;; (values open escapes). OPEN is (def . fqn) for the first site that makes the
+;; program open, or #f; ESCAPES the def keys of NODES some literal name can reach.
+;; A def that only the shake drops is not reached, so a library fn nothing calls
+;; costs nothing.
+(define (dce-wp-by-name nodes ns-records core-records entry-main)
+  (let* ((records (dce-wp-node-records nodes))
+         (all (append core-records ns-records records))
+         (keys (filter (lambda (k) k) (map dce-def-fqn nodes))))
+    (let-values (((runs kept) (dce-live-sets all entry-main)))
+      (let loop ((ns nodes) (rs records) (open #f) (names '()))
+        (if (null? ns)
+            (values open
+                    (filter (lambda (k)
+                              (let* ((i (let scan ((j (- (string-length k) 1)))
+                                          (if (char=? (string-ref k j) #\/) j (scan (- j 1)))))
+                                     (kns (substring k 0 i))
+                                     (kname (substring k (+ i 1) (string-length k))))
+                                (exists (lambda (n)
+                                          (cond ((string? n) (string=? n k))
+                                                ((eq? (car n) 'any) (string=? (cdr n) kname))
+                                                (else (string=? (cdr n) kns))))
+                                        names)))
+                            keys))
+            (if (dce-rec-reached? (car rs) runs)
+                (let ((v (dce-wp-sites (car ns) (cons #f '()))))
+                  (loop (cdr ns) (cdr rs)
+                        (or open (and (car v) (cons (dce-rec-label (car rs)) (car v))))
+                        (append (cdr v) names)))
+                (loop (cdr ns) (cdr rs) open names)))))))
 
 ;; Did WP-NODES, a filtered input, hold every app def the emitted program can
 ;; run? Every non-def form is always in it.

@@ -1353,6 +1353,9 @@
 ;; all of them, or what a tree-shaken binary keeps. REPORT!, when not #f, takes the
 ;; text saying how each param and field was typed (JOLT_WP_EXPLAIN). DONE! takes
 ;; whether the fixpoint converged, each time it runs.
+;; The def keys a literal call by name reaches (dce-wp-by-name), set by the
+;; build's SELECT: they escape, so the fixpoint types none of their params.
+(define bld-wp-escapes '())
 (define (bld-wp-infer! ordered select report! done!)
   ;; the build's compilation unit (ei-unit) is created + published by the build setup
   ;; before any flag is set, so the whole-program seeds set here — and the mode flags —
@@ -1441,7 +1444,11 @@
           (lambda ()
             (let* ((program (apply jolt-vector selected))
                    (cap (bld-wp-max-rounds))
-                   (opts (and cap (jolt-hash-map (keyword #f "max-rounds") cap))))
+                   (escapes (keyword #f "escapes"))
+                   (opts (if cap
+                             (jolt-hash-map (keyword #f "max-rounds") cap
+                                            escapes (apply jolt-vector bld-wp-escapes))
+                             (jolt-hash-map escapes (apply jolt-vector bld-wp-escapes)))))
               (if report!
                   (report! (jolt-wp-explain! (ei-unit) program opts))
                   (jolt-wp-infer! (ei-unit) program opts))
@@ -3240,13 +3247,15 @@
           (map dce-ns-ref (hashtable-ref bld-ns-required ns '())))
         (define (ns-records)
           (map (lambda (nf) (dce-rec #t #f (ns-require-refs (car nf)) "")) ordered))
-        ;; #f, with a note, when the program resolves names the graph cannot read
+        ;; #f, with a note, when the program calls by a name the build cannot
+        ;; read; else #t, with the fns literal names reach in bld-wp-escapes
         (define (wp-closed? nodes)
-          (let ((open (dce-wp-open-world nodes (ns-records) core-records entry-main)))
+          (let-values (((open escapes) (dce-wp-by-name nodes (ns-records) core-records entry-main)))
+            (set! bld-wp-escapes escapes)
             (when open
               (display (string-append "jolt build: note: whole-program inference is off: "
-                                      (car open) " reaches " (cdr open)
-                                      ", which can call any fn by a name built at run time\n")
+                                      (car open) " calls " (cdr open)
+                                      " with a name built at run time\n")
                        (current-error-port)))
             (not open)))
         (define (select-wp-nodes nodes)
