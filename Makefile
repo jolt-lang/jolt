@@ -1356,7 +1356,9 @@ $(MIR-SO): $(MIR-SRC-STAMP) host/chez/stub/jolt_mir.c
 # result, exception and input mutation, match the plain Clojure body where it
 # means the same and test/native/golden.edn where it does not, and leave no
 # live block or bad free; the rejected programs must fail to compile. Needs cc.
+# Then the regions whose compile once never ended, under a time limit.
 native: mirlib
+	@sh test/chez/native-terminates-smoke.sh
 	@bin/jolt run test/chez/native-test.clj
 
 # The native gate with cc's regions built under AddressSanitizer and UBSan, and

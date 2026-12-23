@@ -36,6 +36,18 @@
   (native [^long n]
     (loop [i 0 s 0.0] (if (< i n) (recur (inc i) (+ s (Math/sqrt (double i)))) s))))
 
+(defn hash-of [n k]
+  (native [^long n ^long k]
+    (loop [i 0 s 0] (if (< i k) (recur (inc i) (bit-xor s (* n n))) s))))
+
+(defnative poke [a i] (do (aset a i 1.0) 0))
+(defn poked
+  "The helper's aset fails on its index with the array still the region's to free."
+  [i]
+  (native [^long i] (let [a (double-array 1000)] (poke a i) (aget a 0))))
+
+(defn message [f] (try (f) (catch Exception e (.getMessage e))))
+
 (defn gc-during-region
   "A pinned region lets other threads collect while it runs: a collection forced
   while one spins finishes before it does. A ^:hold-gc one would hold it."
@@ -59,5 +71,7 @@
   (println (vec (squares 4)))
   (println (sq-hold-gc 3.0))
   (println (mapv #(spec-add % 1) [0 1 2 0 2.0]))
+  (println (hash-of 3 3) (message #(hash-of 4294967296 3)))
+  (println (mapv (fn [i] (message #(poked i))) [0 1000 3000000000]))
   (println "gc during region" (gc-during-region))
   (println "linked" (sort (distinct (vals (linked-regions))))))
