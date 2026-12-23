@@ -908,7 +908,7 @@
                             (list (string-append (dce-sym-ns v) "/" (symbol-t-name v)))
                             (list (cons 'any (symbol-t-name v)))))
   (case kind
-    ((name) (let ((v (and (pair? args) (dce-quoted-sym (car (last-pair args))))))
+    ((name) (let ((v (and (pair? args) (dce-quoted-sym (list-ref args (- (length args) 1))))))
               (if v (sym-names v) 'open)))
     ((ns-name) (let ((n (and (nth-arg 0) (dce-quoted-sym (nth-arg 0))))
                      (v (and (nth-arg 1) (dce-quoted-sym (nth-arg 1)))))
