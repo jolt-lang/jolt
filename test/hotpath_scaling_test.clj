@@ -158,7 +158,8 @@
   ;; Shallow on purpose. When each throw walks everything open, the cost per
   ;; level stops climbing somewhere past 4000 deep, so 4000 vs 16000 read under 2
   ;; with the bug in place, and a correct build drifted over 2 on CI. At 500 vs
-  ;; 2000 a correct build reads ~1 and the bug 6 or more.
+  ;; 2000 a correct build reads ~1, and the bug ~3 on x86_64 Linux and 6 or more on
+  ;; an M-series Mac.
   (let [n1 500]
     (judge-scaling "rethrow" #(message-of rethrow-out n1) #(message-of rethrow-out (* 4 n1)) 8 2.0
            "a catch is walking every open try again (sa-unwind-to!, scheme-adapter-runtime.ss)")
