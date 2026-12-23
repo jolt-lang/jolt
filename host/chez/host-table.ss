@@ -36,15 +36,16 @@
 (define (kw->key k)
   (let ((ns (keyword-t-ns k)))
     (if (and ns (not (jolt-nil? ns))) (kw-ns->key k ns) (keyword-t-name k))))
-;; The last qualified keyword and its key: one pair in one slot. Every java.time
-;; value is asked for its :jolt.time/type.
-(define kw-key-last (cons #f ""))
+;; Qualified keywords and their keys, a pair per slot by the keyword's hash. Every
+;; java.time value is asked for its :jolt.time/type. A slot is written on a miss
+;; only, so threads asking for the same few keywords do not write at all.
+(define kw-keys (make-vector 256 (cons #f "")))
 (define (kw-ns->key k ns)
-  (let ((c kw-key-last))
+  (let* ((i (fxand 255 (keyword-t-khash k))) (c (vector-ref kw-keys i)))
     (if (eq? k (car c))
         (cdr c)
         (let ((key (string-append ns "/" (keyword-t-name k))))
-          (set! kw-key-last (cons k key))
+          (vector-set! kw-keys i (jolt-published (cons k key)))
           key))))
 (define (jolt-tagged-table tag)
   (let ((h (make-hashtable string-hash string=?)))

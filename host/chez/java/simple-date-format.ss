@@ -173,7 +173,7 @@
     (if (eq? (vector-ref c 0) names)
         c
         (let ((c (vector names (sdf-by-letter (sdf-month-table names)) (sdf-by-letter (sdf-day-table names)))))
-          (set! sdf-tables-cache c)
+          (set! sdf-tables-cache (jolt-published c))
           c))))
 ;; An alist split by its names' first character, for sdf-match-name to look in one part.
 (define (sdf-letter c) (fxand (char->integer c) 63))
@@ -313,7 +313,7 @@
           ((assoc id l) => cdr)
           (else
            (let ((v (sdf-zone-own-abbrevs zone)))
-             (set! sdf-own-abbrevs-cache (cons epoch (cons (cons id v) (if (> (length l) 20) '() l))))
+             (set! sdf-own-abbrevs-cache (jolt-published (cons epoch (cons (cons id v) (if (> (length l) 20) '() l)))))
              v)))))
 (define (sdf-zone-own-abbrevs zone)
   (let* ((id (tz-id zone))
@@ -341,7 +341,7 @@
     (if (and (eqv? (vector-ref c 0) epoch) (equal? (vector-ref c 1) loc))
         (vector-ref c 2)
         (let ((yes? (and (zone-names-fn kw-zone-match loc) #t)))
-          (set! sdf-zone-matcher-last (vector epoch loc yes?))
+          (set! sdf-zone-matcher-last (jolt-published (vector epoch loc yes?)))
           yes?))))
 
 ;; Whether every field that was read is the one LOCAL has, which is what a format

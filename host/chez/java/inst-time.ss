@@ -504,7 +504,7 @@
         (vector-ref p 2)
         (let* ((stretch (tz-offset-stretch id sec))
                (off (if stretch (vector-ref stretch 2) (tz-offset-seconds id sec))))
-          (vector-set! st 1
+          (vector-set! st 1 (jolt-published
             (cond
               (stretch stretch)
               ((and p (eqv? off (vector-ref p 2))
@@ -519,7 +519,7 @@
                  (vector (if (eqv? off (tz-offset-seconds id behind)) behind sec)
                          (vector-ref p 1)
                          off)))
-              (else (vector sec sec off))))
+              (else (vector sec sec off)))))
           off))))
 (define (tz-offset-ms tz ms)
   (let ((sec (inst-floor-div (ms->exact ms) 1000)))
@@ -756,7 +756,7 @@
         (vector-ref c 4)
         (let* ((y (car (inst-fields local))) (off (named-zone-offset-in id kind y))
                (start (lambda (y) (* 86400000 (days-from-civil y 1 1)))))
-          (set! named-zone-last (vector id kind (start y) (start (+ y 1)) off))
+          (set! named-zone-last (jolt-published (vector id kind (start y) (start (+ y 1)) off)))
           off))))
 (define (named-zone-offset-in id kind y)
   (let* ((secs (lambda (sec) (tz-offset-seconds id sec)))
@@ -828,7 +828,7 @@
         (if (eq? id (car e))
             (make-jhost "timezone" (vector (cdr e) #f #f))
             (let ((e (tz-ask id)))
-              (vector-set! tz-asked-last (fxand 63 (string-length id)) (if (eq? id (car e)) e (cons id (cdr e))))
+              (vector-set! tz-asked-last (fxand 63 (string-length id)) (if (eq? id (car e)) e (jolt-published (cons id (cdr e)))))
               (timezone-of (cdr e)))))
       (if (jolt-nil? id)
           (throw-jvm 'NullPointerException jolt-nil)
@@ -837,7 +837,7 @@
   (let* ((k (tz-asked-slot id)) (e (vector-ref tz-asked k)))
     (if (string=? id (car e))
         e
-        (let ((e (cons id (tz-java-id id))))
+        (let ((e (jolt-published (cons id (tz-java-id id)))))
           (vector-set! tz-asked k e)
           e))))
 ;; getTimeZone(ZoneId): the TimeZone id a ZoneId's id stands for. An offset, bare
@@ -1336,7 +1336,7 @@
     (if hit
         (cdr hit)
         (let ((names (sdf-date-names (or loc ""))))
-          (set! date-names-cache (cons epoch (cons (cons loc names) (if (> (length l) 20) '() l))))
+          (set! date-names-cache (jolt-published (cons epoch (cons (cons loc names) (if (> (length l) 20) '() l)))))
           names))))
 (define (sdf-date-names id)
   (let* ((data (jolt-extension-value (keyword #f "date-names") id))
