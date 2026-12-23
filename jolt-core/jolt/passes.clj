@@ -349,17 +349,17 @@
   ;; they must be the same object, or the record fold + inline fixpoint silently
   ;; degrade. build/emit-image and the gates all publish then pass the same unit.
   (when ir-validate? (report-ir! "analyze" node))
-  (let [node (prepare-and-stash! node ctx)]
-    (let [ir (cond
-               (inline-enabled? ctx) (optimize-inline node ctx unit)
-               (inference-enabled? ctx) (optimize-inference node ctx unit)
-               (guarded-inline? ctx) (pt :inline (fn [] (optimize-guarded node ctx unit)))
-               ;; Dev/normal: const-fold + string loops + numeric only
-               :else (pt :fold (fn [] (lower-string-loops (const-fold node) unit))))
-          result (pt :numeric (fn [] (numeric/annotate ir)))
-          ;; the open-world spine numbers protocol sites for the runtime
-          ;; specializer (#1861, jolt.passes.inline number-psites); last, so
-          ;; a site a splice copied in is numbered where it landed
-          result (if (guarded-inline? ctx) (number-psites result ctx) result)]
-      (when ir-validate? (report-ir! "passes" result))
-      result))))
+  (let [node (prepare-and-stash! node ctx)
+        ir (cond
+             (inline-enabled? ctx) (optimize-inline node ctx unit)
+             (inference-enabled? ctx) (optimize-inference node ctx unit)
+             (guarded-inline? ctx) (pt :inline (fn [] (optimize-guarded node ctx unit)))
+             ;; Dev/normal: const-fold + string loops + numeric only
+             :else (pt :fold (fn [] (lower-string-loops (const-fold node) unit))))
+        result (pt :numeric (fn [] (numeric/annotate ir)))
+        ;; the open-world spine numbers protocol sites for the runtime
+        ;; specializer (#1861, jolt.passes.inline number-psites); last, so
+        ;; a site a splice copied in is numbered where it landed
+        result (if (guarded-inline? ctx) (number-psites result ctx) result)]
+    (when ir-validate? (report-ir! "passes" result))
+    result)))

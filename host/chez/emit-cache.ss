@@ -46,20 +46,41 @@
 (define-record-type ec-digest
   (fields (mutable a) (mutable b) (mutable refs) (mutable roots) seen data)
   (nongenerative jolt-ec-digest-v1))
+;; Two tables a digest needs only while it is made, and an eq table costs every
+;; collection it lives through: a digest that is kept goes without.
+(define (ec-kept d)
+  (make-ec-digest (ec-digest-a d) (ec-digest-b d) (ec-digest-refs d) (ec-digest-roots d) #f #f))
 (define (ec-new-digest)
   (make-ec-digest 2166136261 1540483477 '() '() (make-hashtable string-hash string=?)
                   (make-eq-hashtable)))
-(define ec-mask #xFFFFFFFFF)
+(define-syntax ec-mix-a (syntax-rules () ((_ a v) (fxlogand (fx* (fxlogxor a (fxsrl a 19) v) 16777213) #xFFFFFFFFF))))
+(define-syntax ec-mix-b (syntax-rules () ((_ b v) (fxlogand (fx+ (fx* (fxlogxor b (fxsrl b 15)) #x5bd1e9) v) #xFFFFFFFFF))))
 (define (ec-mix! d v)                    ; 0 <= v < 2^36
   (let ((a (ec-digest-a d)) (b (ec-digest-b d)))
-    (ec-digest-a-set! d (fxlogand (fx* (fxlogxor a (fxsrl a 19) v) 16777213) ec-mask))
-    (ec-digest-b-set! d (fxlogand (fx+ (fx* (fxlogxor b (fxsrl b 15)) #x5bd1e9) v) ec-mask))))
+    (ec-digest-a-set! d (ec-mix-a a v))
+    (ec-digest-b-set! d (ec-mix-b b v))))
 (define (ec-mix-lanes! d a b) (ec-mix! d a) (ec-mix! d b))
 (define (ec-string! d s)
   (let ((n (string-length s)))
     (ec-mix! d 1)
     (ec-mix! d n)
-    (do ((i 0 (fx+ i 1))) ((fx=? i n)) (ec-mix! d (char->integer (string-ref s i))))))
+    ;; the lanes stay out of the record for the length of the string, and take
+    ;; its characters, 21 bits at most, one at a time
+    (let loop ((i 0) (a (ec-digest-a d)) (b (ec-digest-b d)))
+      (if (fx=? i n)
+          (begin (ec-digest-a-set! d a) (ec-digest-b-set! d b))
+          (let ((c (char->integer (string-ref s i))))
+            (loop (fx+ i 1) (ec-mix-a a c) (ec-mix-b b c)))))))
+;; A keyword's digest, kept: a build's IR has a few dozen of them, over and over.
+(define ec-keywords (make-weak-eq-hashtable))
+(define (ec-keyword! d k)
+  (let ((h (or (eq-hashtable-ref ec-keywords k #f)
+               (let ((sub (make-ec-digest 2166136261 1540483477 '() '() #f #f)))
+                 (ec-named! sub 7 (keyword-t-ns k) (keyword-t-name k))
+                 (let ((h (cons (ec-digest-a sub) (ec-digest-b sub))))
+                   (eq-hashtable-set! ec-keywords k h)
+                   h)))))
+    (ec-mix-lanes! d (car h) (cdr h))))
 (define (ec-string-or-none! d s) (if (string? s) (ec-string! d s) (ec-mix! d 0)))
 (define (ec-flag! d x) (ec-mix! d (if x 3 2)))
 (define (ec-hex d)
@@ -77,7 +98,7 @@
   (for-each (lambda (s) (ec-string-or-none! d s)) names))
 ;; Digest X if it is no collection; #f if it is one.
 (define (ec-scalar! d x)
-  (cond ((keyword? x) (ec-named! d 7 (keyword-t-ns x) (keyword-t-name x)) #t)
+  (cond ((keyword? x) (ec-keyword! d x) #t)
         ((string? x) (ec-string! d x) #t)
         ((boolean? x) (ec-flag! d x) #t)
         ((jolt-nil? x) (ec-mix! d 8) #t)
@@ -314,8 +335,9 @@
       (let ((sub (or (hashtable-ref (ec-session-stashes s) stash #f)
                      (let ((sub (ec-new-digest)))
                        (ec-node! sub stash)
-                       (hashtable-set! (ec-session-stashes s) stash sub)
-                       sub))))
+                       (let ((sub (ec-kept sub)))
+                         (hashtable-set! (ec-session-stashes s) stash sub)
+                         sub)))))
         (ec-include! d sub)))))
 ;; SUB's digest, and the vars and forms it met, into D
 (define (ec-include! d sub)
@@ -333,7 +355,7 @@
           (ec-row! d s ns nm)
           (unless (or (hashtable-contains? (ec-session-pending s) ns)
                       (hashtable-contains? (ec-session-outside s) fqn))
-            (hashtable-set! (ec-session-rows s) fqn d))
+            (hashtable-set! (ec-session-rows s) fqn (ec-kept d)))
           d))))
 (define (ec-in-base? s ref)
   (and (hc-seed-ns? (vector-ref ref 1))
@@ -350,7 +372,8 @@
                   refs)
         (loop)))))
 
-;; The key of NS, whose analyzed FORMS are about to be emitted, or #f.
+;; What the emission of NS's analyzed FORMS depends on, as a digest whose ec-hex is
+;; the key; #f if there is none.
 (define (ec-key s ns forms)
   (guard (e ((eq? e ec-unkeyed-token)
              (ec-session-unkeyed-set! s (cons ns (ec-session-unkeyed s)))
@@ -367,27 +390,34 @@
         forms)
       (ec-rows! d s)
       (ec-sharing! d (reverse (ec-digest-roots d)))
-      (ec-hex d))))
+      d)))
 
 ;; --- what an emission leaves behind ---------------------------------------------
 ;; An emission as an entry holds it: #(RECORDS DEFINED FNS SPLICED), the DCE
 ;; records, the names added to the unit's direct-link sets and the callees whose
 ;; bodies were spliced.
-(define (ec-names-added before after)
-  (if (fx=? (pset-count before) (pset-count after))
-      '()
-      (sort string<? (pset-fold after (lambda (x acc) (if (pset-contains? before x) acc (cons x acc))) '()))))
-;; Run EMIT, watching what it adds. inline-spliced-set is emptied for the length
-;; of it, so that a callee an earlier namespace spliced too is still seen.
-(define (ec-watch s emit)
+;; What AFTER has that BEFORE does not. The names an emission adds are among NAMED,
+;; those its digest met; if they do not account for them all, look at the whole set.
+(define (ec-names-added before after named)
+  (let* ((new? (lambda (x) (and (pset-contains? after x) (not (pset-contains? before x)))))
+         (found (filter new? named)))
+    (sort string<?
+          (if (fx=? (length found) (fx- (pset-count after) (pset-count before)))
+              found
+              (pset-fold after (lambda (x acc) (if (new? x) (cons x acc) acc)) '())))))
+;; Run EMIT, watching what it adds; D is the namespace's digest or #f.
+;; inline-spliced-set is emptied for the length of it, so that a callee an earlier
+;; namespace spliced too is still seen.
+(define (ec-watch s d emit)
   (let* ((names (lambda () (map (lambda (t) (ec-unit-ref s t)) ec-unit-names)))
          (before (names)) (spliced (inline-spliced-fqns)))
     (ec-spliced-reset!)
-    (let ((records (emit)))
-      (let ((new (sort string<? (inline-spliced-fqns))) (after (names)))
-        (ec-mark-spliced! spliced)
-        (vector records (ec-names-added (car before) (car after))
-                (ec-names-added (cadr before) (cadr after)) new)))))
+    (let* ((records (emit)) (after (names))
+           (new (sort string<? (inline-spliced-fqns)))
+           (named (if d (vector->list (hashtable-keys (ec-digest-seen d))) '())))
+      (ec-mark-spliced! spliced)
+      (vector records (ec-names-added (car before) (car after) named)
+              (ec-names-added (cadr before) (cadr after) named) new))))
 (define (ec-spliced-reset!)
   (jolt-with-mutex inline-stash-mu (hashtable-clear! inline-spliced-set)))
 (define (ec-mark-spliced! fqns)
@@ -429,9 +459,17 @@
 ;; <key>.emit in the build cache: a digest of the rest, a newline, and the
 ;; emission as fasl. An entry that does not match its digest is a miss.
 (define (ec-path key) (string-append (bld-build-cache-dir) "/" key ".emit"))
+;; The records' text goes in as UTF-8, which fasl copies; a string it writes a
+;; character at a time.
+(define (ec-with-text made f)
+  (let ((v (vector-copy made)))
+    (vector-set! v 0
+      (map (lambda (r) (let ((r (vector-copy r))) (vector-set! r 3 (f (vector-ref r 3))) r))
+           (vector-ref made 0)))
+    v))
 (define (ec-entry-bytes made)
   (let-values (((p get) (open-bytevector-output-port)))
-    (sa-fasl-write made p)
+    (sa-fasl-write (ec-with-text made string->utf8) p)
     (let* ((body (get)) (head (string->utf8 (string-append (bld-bytes-key body) "\n"))))
       (let-values (((p get) (open-bytevector-output-port)))
         (put-bytevector p head)
@@ -448,7 +486,7 @@
            (body (and head (get-bytevector-all p))))
       (and (bytevector? body) (string=? head (bld-bytes-key body))
            (let ((made (sa-fasl-read (open-bytevector-input-port body))))
-             (and (vector? made) (fx=? (vector-length made) 4) made))))))
+             (ec-with-text made utf8->string))))))
 (define (ec-fetch key)
   (let ((bv (bld-cache-read (ec-path key)))) (and bv (ec-bytes-entry bv))))
 (define (ec-store! key made)
@@ -461,18 +499,19 @@
 ;; NS's records: from the cache, or by EMIT over its analyzed FORMS
 ;; (emit-image.ss ei-emit-cache).
 (define (ec-emit s ns forms emit)
-  (let* ((key (ei-timed "emit: cache key" (lambda () (ec-key s ns forms))))
+  (let* ((d (ei-timed "emit: cache key" (lambda () (ec-key s ns forms))))
+         (key (and d (ec-hex d)))
          (entry (and key (ei-timed "emit: cache read" (lambda () (ec-fetch key)))))
          (made (cond ((and entry (not (ec-verify?)))
                       (ei-timed "emit: replay" (lambda () (ec-replay! s forms entry)))
                       entry)
-                     (else (ec-watch s emit)))))
+                     (else (ec-watch s d emit)))))
     (cond (entry
            (unless (equal? entry made)
              (error 'jolt-build (string-append "the cached emission of " ns " differs from a fresh one (" key ")")))
            (ec-session-reused-set! s (fx+ 1 (ec-session-reused s))))
           (else
-           (when key (ec-store! key made))
+           (when key (ei-timed "emit: cache write" (lambda () (ec-store! key made))))
            (ec-session-emitted-set! s (cons ns (ec-session-emitted s)))))
     (ec-settle! s ns forms made)
     (vector-ref made 0)))

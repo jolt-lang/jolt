@@ -60,6 +60,8 @@
    :why "var-deref'd from host/chez/compile-eval.ss as the check's raise hook"}
   {:path "jolt-core/jolt/passes/inline.clj" :name "specialize-sites"
    :why "var-deref'd from host/chez/specialize.ss by the runtime specializer's recompile"}
+  {:path "jolt-core/jolt/passes/inline.clj" :name "splice-view"
+   :why "var-deref'd from host/chez/emit-cache.ss for a build's emission keys"}
   ;; Named by excluded vendor/ code jolt-metrics doesn't read; to come off once
   ;; it resolves them.
   {:path "stdlib/clojure/sci/io_stubs.clj" :name "print-simple"
