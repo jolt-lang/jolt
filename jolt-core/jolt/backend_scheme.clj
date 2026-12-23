@@ -40,7 +40,7 @@
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
                      emit-rec-type-check emit-record-ctor flonum-node? emit-seed-callable-invoke
-                     ifn-kind lookup-restore native-op node-inline-chain ordered-call row-orderer emit-open-call defn-self-call defn-linked-self-call host-call-order?
+                     ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
                      plain-call record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
@@ -336,18 +336,12 @@
 ;; procedure-argument evaluation order is unspecified (in practice right-to-left),
 ;; but Clojure evaluates collection-literal elements left to right, so a literal
 ;; like [(read r) (read r)] over side-effecting reads must bind in source order.
-;; Delegates to ordered-call (needs-order?): wrap in a let* of fresh temps only
-;; when two or more operands could have observable effects, so a literal over
-;; locals/consts stays un-wrapped. `nodes` are the item IR nodes (for the
+;; literals/ordered-literal does it through ordered-call (needs-order?): wrap in
+;; a let* of fresh temps only when two or more operands could have observable
+;; effects, so a literal over locals/consts stays un-wrapped. `nodes` are the item IR nodes (for the
 ;; side-effect check); each is emitted once here.
 (defn- emit-ordered [ctor nodes]
-  (let [nodes (vec nodes) strs (mapv emit nodes)]
-    (or (when-let [order-row (row-orderer nodes strs)]
-          (literals/large-ordered-call ctor strs order-row))
-        (ordered-call nodes strs
-          (fn [strs]
-            (or (literals/large-ctor-call ctor strs)
-                (str "(" ctor (if (empty? strs) "" (str " " (str/join " " strs))) ")")))))))
+  (literals/ordered-literal ctor (vec nodes) (mapv emit nodes)))
 
 ;; A def's :meta is a jolt map value. Non-empty? (a plain def carries {}).
 (defn- jmeta-nonempty? [m] (and (map? m) (pos? (count m))))
