@@ -169,6 +169,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed `aset` in a `defnative` helper no longer aborts the process.** When
+  its index did not fit an int, the helper freed the array its caller had lent
+  it, and the caller freed it again. It throws "integer overflow", as an `aset`
+  in the region itself did.
+- **Under `jolt run` and in the REPL, a native region checks every long
+  operation for overflow, as a built binary does.** The JIT dropped the check
+  from an operation a loop repeats on the same values, so `(* n n)` inside a
+  `loop` wrapped. On arm64 a `*` with about ten values live got the check wrong
+  both ways: `5 * -3` could throw and `2^32 * 2^32` could answer. And `(* x 1)`
+  could throw "integer overflow".
+- **Two kinds of loop no longer hang a native region's compile:** one whose
+  variable climbs and then steps back, `(recur (if (> x 100) (dec x) (+ x 10))
+  ...)`, under `jolt run` and `jolt build`, and one behind a test that is always
+  false, under `jolt run`, where a `:specialize` value can make it so.
 - **Native regions compile in time that follows their size, not their nesting.**
   Each further level of nested loops made a `native` region take about five
   times longer to compile, ten with a long accumulator per level; seven nested
