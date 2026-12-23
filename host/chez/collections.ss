@@ -464,6 +464,18 @@
 ;; 210 KB of leaves and took 1 ms; this is ~12 bytes per element. vec, (apply
 ;; vector …), mapv, into [] (persistent! hands its buffer here) and
 ;; jolt-vector with many arguments all end in this call.
+;; The branches over a vector of full leaves -> (values root shift).
+(define (pv-build-branches leaves)
+  (let loop ((nodes leaves) (shift pv-bits))
+    (if (fx<=? (vector-length nodes) pv-width)
+        (values nodes shift)
+        (let* ((m (vector-length nodes))
+               (k (fxsra (fx+ m pv-mask) pv-bits))
+               (parents (make-vector k)))
+          (do ((j 0 (fx+ j 1))) ((fx=? j k))
+            (vector-set! parents j
+              (vec-copy-range nodes (fxsll j pv-bits) (fxmin m (fxsll (fx+ j 1) pv-bits)))))
+          (loop parents (fx+ shift pv-bits))))))
 (define (pv-build-trie v n)          ; n > pv-width -> (values root shift tail)
   (let* ((tail-len (fx+ 1 (fxand (fx- n 1) pv-mask)))
          (trie-n (fx- n tail-len))
@@ -472,16 +484,8 @@
          (leaves (make-vector nleaves)))
     (do ((i 0 (fx+ i 1))) ((fx=? i nleaves))
       (vector-set! leaves i (vec-copy-range v (fxsll i pv-bits) (fxsll (fx+ i 1) pv-bits))))
-    (let loop ((nodes leaves) (shift pv-bits))
-      (if (fx<=? (vector-length nodes) pv-width)
-          (values nodes shift tail)
-          (let* ((m (vector-length nodes))
-                 (k (fxsra (fx+ m pv-mask) pv-bits))
-                 (parents (make-vector k)))
-            (do ((j 0 (fx+ j 1))) ((fx=? j k))
-              (vector-set! parents j
-                (vec-copy-range nodes (fxsll j pv-bits) (fxmin m (fxsll (fx+ j 1) pv-bits)))))
-            (loop parents (fx+ shift pv-bits)))))))
+    (let-values (((root shift) (pv-build-branches leaves)))
+      (values root shift tail))))
 (define make-pvec
   (case-lambda
     ((v) (make-pvec v #f))
@@ -2515,7 +2519,7 @@
                                                                                   " out of bounds for length "
                                                                                   (number->string (string-length coll)))))))
               ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #f jolt-nil))
-              ((rec-coll-method coll "nth") => (lambda (m) (jolt-invoke m coll i)))
+              ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i)))
               ;; RT.nth reads a CharSequence by charAt once Indexed has missed —
               ;; jrec-charseq-method (records.ss) resolves at call time.
               ((jrec-charseq-method coll "charAt") => (lambda (m) (jolt-invoke m coll i)))
@@ -2523,8 +2527,9 @@
               ((jolt-host-entry coll)
                => (lambda (kv) (case i ((0) (car kv)) ((1) (cdr kv))
                                  (else (throw-jvm 'IndexOutOfBoundsException jolt-nil)))))
-              ;; RT.nthFrom walks the seq of any other Sequential (a queue)
-              ((jolt-sequential? coll) (seq-nth coll i #f jolt-nil))
+              ;; RT.nthFrom walks the seq of any other Sequential (a queue, an
+              ;; eduction)
+              ((or (jolt-sequential? coll) (self-sequential? coll)) (seq-nth coll i #f jolt-nil))
               (else (unsupported-on-type "nth" coll)))))
     ((coll i0 d)
      (let ((i (->idx i0)))
@@ -2535,16 +2540,16 @@
              ;; so is a negative index on anything but an Indexed type, before
              ;; RT.nthFrom looks at the type: (nth {:a 1} -1 :nf) is :nf, and a
              ;; lazy seq is not realized
-             ((and (fx<? i 0) (not (rec-coll-method coll "nth"))) d)
+             ((and (fx<? i 0) (not (iface-method coll "nth" #f))) d)
              ((string? coll) (if (and (fx>=? i 0) (fx<? i (string-length coll))) (string-ref coll i) d))
              ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #t d))
-             ((rec-coll-method coll "nth") => (lambda (m) (jolt-invoke m coll i d)))
+             ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i d)))
              ((jrec-charseq-method coll "charAt")
               => (lambda (m) (let ((n (jolt-count coll)))
                                (if (and (fx>=? i 0) (fx<? i n)) (jolt-invoke m coll i) d))))
              ((jolt-host-entry coll)
               => (lambda (kv) (case i ((0) (car kv)) ((1) (cdr kv)) (else d))))
-             ((jolt-sequential? coll) (seq-nth coll i #t d))
+             ((or (jolt-sequential? coll) (self-sequential? coll)) (seq-nth coll i #t d))
              ;; NOT (else d). RT.nth's notFound answers an out-of-range INDEX on a
              ;; type that HAS nth; a type with no nth raises here exactly as it does
              ;; in the two-arity above. Returning d instead turned "you cannot index

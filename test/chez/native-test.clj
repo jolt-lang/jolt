@@ -8,7 +8,9 @@
 ;; region's own C: the body run as plain Clojure (rows marked :raw, where Jolt
 ;; means the same thing), and test/native/golden.edn, which holds what each row
 ;; answered when regions still had a Jolt fallback (overflow, the JVM's
-;; exceptions, and the rest Jolt's own arithmetic does differently).
+;; exceptions, and the rest Jolt's own arithmetic does differently). Programs
+;; over longs are also checked against an interpreter over exact integers (see
+;; check-ref), which knows what neither oracle can say for a random program.
 ;; Rejected programs must fail to compile with the expected message.
 ;; Needs cc and the JIT (make mirlib). Run: bin/jolt run test/chez/native-test.clj
 ;; NATIVE_GOLDEN=write adds the cc answers of rows golden.edn lacks (after
@@ -2190,6 +2192,291 @@
 
 (fuzz!)
 
+;; --- the reference interpreter --------------------------------------------------
+;; What a region over longs means, written a second time as plain Clojure over
+;; exact integers: each operation is the exact one (+' and the rest) and then a
+;; range check, so nothing here shares the C's overflow builtins, the range
+;; facts or either compiler. ref-xl rewrites a body to call these; an outcome is
+;; compared by value, exception class and what the borrowed arrays hold after.
+
+(def ^:dynamic *ref-borrowed* "The arrays the caller lent, whose elements are fixnums." nil)
+(defn- arith [msg] (throw (ArithmeticException. ^String msg)))
+(defn ref-long [x] (if (<= Long/MIN_VALUE x Long/MAX_VALUE) x (arith "integer overflow")))
+(defn ref-add [& xs] (reduce #(ref-long (+' %1 %2)) xs))
+(defn ref-sub ([a] (ref-long (-' a))) ([a & xs] (reduce #(ref-long (-' %1 %2)) a xs)))
+(defn ref-mul [& xs] (reduce #(ref-long (*' %1 %2)) xs))
+(defn ref-inc [a] (ref-add a 1))
+(defn ref-dec [a] (ref-sub a 1))
+(defn ref-quot [a b]
+  (cond (zero? b) (arith "/ by zero")
+        (= b -1) (if (= a Long/MIN_VALUE) a (- a))
+        :else (quot a b)))
+(defn ref-rem [a b] (cond (zero? b) (arith "/ by zero") (= b -1) 0 :else (rem a b)))
+(defn ref-mod [a b] (cond (zero? b) (arith "Divide by zero") (= b -1) 0 :else (mod a b)))
+(defn ref-abs [a] (if (neg? a) (ref-sub a) a))
+(defn ref-math-abs [a] (if (= a Long/MIN_VALUE) a (ref-abs a)))
+(defn- ref-index [a i]
+  (when-not (<= Integer/MIN_VALUE i Integer/MAX_VALUE) (arith "integer overflow"))
+  (when-not (< -1 i (alength a))
+    (throw (ArrayIndexOutOfBoundsException. (str "Index " i " out of bounds for length " (alength a)))))
+  i)
+(defn ref-aget [a i] (aget a (ref-index a i)))
+(defn ref-aset
+  "I is cast to an int before V runs, and checked against the length after."
+  [a i v-thunk]
+  (when-not (<= Integer/MIN_VALUE i Integer/MAX_VALUE) (arith "integer overflow"))
+  (let [v (v-thunk) i (ref-index a i)]
+    (when (and (some #(identical? a %) *ref-borrowed*)
+               (not (<= -1152921504606846976 v 1152921504606846975)))
+      (throw (IllegalArgumentException. "not a fixnum")))
+    (aset a i v)
+    v))
+(defn ref-long-array [n] (if (neg? n) (throw (NegativeArraySizeException. (str n))) (long-array n)))
+
+(def ref-ops
+  '{+ native-test/ref-add, - native-test/ref-sub, * native-test/ref-mul
+    inc native-test/ref-inc, dec native-test/ref-dec
+    quot native-test/ref-quot, rem native-test/ref-rem, mod native-test/ref-mod
+    abs native-test/ref-abs, Math/abs native-test/ref-math-abs
+    Math/max max, Math/min min
+    aget native-test/ref-aget, long-array native-test/ref-long-array
+    gen-get native-test/ref-gen-get, gen-put native-test/ref-gen-put
+    gen-put-at native-test/ref-gen-put-at, gen-sum native-test/ref-gen-sum
+    gen-gcd native-test/ref-gen-gcd, gen-ramp native-test/ref-gen-ramp})
+(defn ref-xl [f]
+  (cond
+    (and (seq? f) (= 'aset (first f)))
+    (let [[_ a i v] f] (list 'native-test/ref-aset (ref-xl a) (ref-xl i) (list 'fn [] (ref-xl v))))
+    (seq? f) (apply list (map ref-xl f))
+    (vector? f) (mapv ref-xl f)
+    :else (get ref-ops f f)))
+
+(defmacro def-gen-helper
+  "NM as a defnative and ref-NM as the same body for the interpreter."
+  [nm ps & body]
+  `(do (defnative ~nm ~ps ~@body)
+       (defn ~(symbol (str "ref-" nm)) ~ps ~@(map ref-xl body))))
+(def-gen-helper gen-get [a i] (aget a i))
+;; the two aset helpers fail with the array still its caller's to free: on the
+;; bounds check, and before that on the index's cast to an int
+(def-gen-helper gen-put [a i v] (do (aset a (+ i 1) v) (alength a)))
+(def-gen-helper gen-put-at [a i v] (do (aset a i v) i))
+(def-gen-helper gen-sum [a i] (if (< i (alength a)) (+ (aget a i) (gen-sum a (inc i))) 0))
+(def-gen-helper gen-gcd [a b] (if (zero? b) a (gen-gcd b (rem a b))))
+(def-gen-helper gen-ramp [n x] (let [a (long-array n)] (dotimes [j (alength a)] (aset a j (+ x j))) a))
+
+(def ref-count (atom {:value 0 :throw 0}))
+(defn check-ref
+  "Run a region over longs as the JIT's C, and as cc's too unless :jit-only, and
+  compare each with the interpreter; no live block or bad free may be left.
+  :verify puts back every check a range fact dropped (JN_VERIFY_FACTS), which
+  the cc build otherwise does only under make nativesan."
+  [label params body arg-vecs & {:keys [jit-only verify]}]
+  (try
+    (let [r (mem/check-region (ast/analyze-region params body))
+          sym (str "jn_t" (swap! counter inc))
+          src (str (when verify "#define JN_VERIFY_FACTS 1\n") (tracker sym) (emit/emit-region r sym))
+          _ (dump-emit! params body src)
+          hows (cond-> [["JIT" (caller r sym (jit-compile sym src))]]
+                 (not jit-only) (conj ["cc" (caller r sym (cc-compile sym src))]))
+          ref-f (eval (list* 'fn (vec params) (map ref-xl body)))]
+      (doseq [args arg-vecs]
+        (let [ra (copy-args args)
+              label (str label " " (pr-str (mapv #(if (instance? longs-class %) (list 'long-array (vec %)) %) args)))
+              want (binding [*ref-borrowed* (vec (filter #(instance? longs-class %) ra))]
+                     (outcome #(apply ref-f %) ra))]
+          (swap! ref-count update (if (:throw want) :throw :value) inc)
+          (doseq [[how h] hows]
+            (let [ca (copy-args args)
+                  got (outcome #(apply (checked r (:call h)) %) ca)
+                  live ((:live h)) bad ((:bad h))]
+              (when-not (and (= (:throw got) (:throw want)) (same? (:value got) (:value want)))
+                (fail! (str label ": " how " " (pr-str got) " vs the interpreter " (pr-str want))))
+              (when-not (every? true? (map same? ca ra))
+                (fail! (str label ": inputs after " how " and the interpreter differ")))
+              (when-not (zero? live) (fail! (str label ": " how " leaked " live " block(s)")))
+              (when-not (zero? bad) (fail! (str label ": " how " bad free"))))))))
+    (catch Throwable e (fail! (str label ": " (.getMessage e))))))
+
+(def edge-longs [0 1 -1 3 5 4294967296 -4294967296 4611686018427387904
+                 9223372036854775806 Long/MAX_VALUE (inc Long/MIN_VALUE) Long/MIN_VALUE])
+
+;; MIR hoisted an overflow-checking insn out of its loop and left the branch
+;; that reads its flags behind (host/chez/mir-patches/0001)
+(doseq [e '[(* n n) (+ n 1) (- n 5) (- n) (* n 3) (abs n)]]
+  (check-ref (str "an overflow check on a loop-invariant " (pr-str e)) '[^long n ^long k]
+             [(list 'loop '[i 0 s 0] (list 'if '(< i k) (list 'recur '(inc i) (list 'bit-xor 's e)) 's))]
+             (for [n edge-longs k [0 1 3]] [n k])))
+
+;; MIR turned an overflow-checking multiply by 1 into a move, which sets no
+;; flags (0002)
+(check-ref "a multiply by 1 never overflows" '[^longs ls ^long n ^long m]
+           '((if (not (= n 6)) (aset ls (bit-and (* m 1) 7) 1) n))
+           (for [n [0 6 Long/MIN_VALUE] m edge-longs] [(long-array 7) n m]))
+(check-ref "a multiply by 1 after a compare" '[^long n ^long m]
+           '((if (< n m) (* n 1) (* 1 m))) (for [n edge-longs m edge-longs] [n m]))
+
+;; On AArch64 a checked multiply whose result got the register its pattern keeps
+;; the high half in tested the wrong value (0003): enough values live at once
+;; reach every allocatable register
+(defn many-live [k e]
+  (let [vs (map #(symbol (str "w" %)) (range k))]
+    (list 'let (into (vec (mapcat (fn [v i] [v (list 'bit-xor 'n i)]) vs (range))) ['p e])
+          (list* 'bit-xor 'p vs))))
+(doseq [k (range 2 36)]
+  (check-ref (str "a checked multiply with " k " values live") '[^long n ^long m] [(many-live k '(* n m))]
+             [[5 -3] [4294967296 4294967296] [Long/MAX_VALUE 1] [Long/MIN_VALUE -1] [-7 0] [3037000500 3037000500]]
+             :jit-only true))
+
+;; A helper's aset that fails on its index, before or after the cast to an int,
+;; freed the array its caller had only lent it
+(doseq [helper '[gen-put gen-put-at]]
+  (check-ref (str "an aset in " helper " that fails leaves the array to its caller") '[^long i]
+             [(list 'let '[a (long-array 100)] (list helper 'a 'i 7) '(aget a 1))]
+             (map vector (concat [99 100 2147483647 3000000000] edge-longs)))
+  (check-ref (str "an aset in " helper " on a borrowed array") '[^longs ls ^long i]
+             [(list helper 'ls 'i 7)] (map #(vector (long-array [1 2 3]) %) (concat [2 3000000000] edge-longs))))
+
+;; --- random programs over longs, against the interpreter --------------------------
+;; The generator above checks ownership; this one arithmetic. It reaches for
+;; what broke a compiler: overflow checks on loop invariants, multiplies by 1,
+;; bit operations, several loop variables stepped by different amounts, many
+;; values live at once, and arrays written through a helper at any index.
+;; NATIVE_REF_SEED and NATIVE_REF_N reproduce or widen a run.
+
+(def ref-seed (or (some-> (System/getenv "NATIVE_REF_SEED") parse-long) 20261223))
+(def ref-n (or (some-> (System/getenv "NATIVE_REF_N") parse-long) 400))
+(def ref-names (atom 0))
+(defn- ref-name [p] (symbol (str p (swap! ref-names inc))))
+(declare gen-rl gen-rb)
+
+(defn- gen-const []
+  (if (chance 80)
+    (- (rnd 12) 3)
+    (pick [100 255 2147483647 -2147483648 2147483648 4294967296 1152921504606846975
+           4611686018427387904 9223372036854775800 Long/MAX_VALUE Long/MIN_VALUE])))
+
+;; e: {:ls the longs in scope, :arrs the arrays}
+(defn- gen-place
+  "[array index], the index in bounds more often than not."
+  [e d]
+  (let [a (pick (:arrs e)) v (pick (:ls e))]
+    [a (case (rnd 9)
+         (0 1) v
+         2 (list '+ v (gen-const))
+         3 (list 'bit-and (gen-rl e (dec d)) (pick [1 3 7]))
+         4 (list '- (list 'alength a) (rnd 4))
+         5 (list 'mod (gen-rl e (dec d)) (list 'alength a))
+         6 (list '- v (rnd 3))
+         7 (rnd 5)
+         (gen-rl e (dec d)))]))
+
+(defn- gen-step [e d v]
+  (case (rnd 8)
+    0 (list 'inc v)
+    1 (list '+ v (rnd 5))
+    2 (list 'dec v)
+    3 v
+    4 (list '- v (gen-const))
+    5 (list '+ v (gen-rl e (dec d)))
+    6 (list 'bit-xor v (gen-rl e (dec d)))
+    (gen-rl e (dec d))))
+
+(defn- gen-tail
+  "A loop body's tail: recur, an exit, or a form with tails of its own."
+  [e d {:keys [vars counter] :as lp}]
+  (case (if (<= d 0) (rnd 3) (rnd 8))
+    (0 1) (list* 'recur counter (mapv #(gen-step e d %) vars))
+    2 (gen-rl e (dec d))
+    (3 4 5) (list 'if (gen-rb e (dec d)) (gen-tail e (dec d) lp) (gen-tail e (dec d) lp))
+    6 (let [v (ref-name "v")]
+        (list 'let [v (gen-rl e (dec d))] (gen-tail (update e :ls conj v) (dec d) lp)))
+    7 (let [[a i] (gen-place e d)]
+        (list 'do (list 'aset a i (gen-rl e (dec d))) (gen-tail e (dec d) lp)))))
+
+(defn- gen-rloop
+  "A loop of one to three variables beside a counter that ends it."
+  [e d]
+  (let [k (ref-name "k") up (chance 50) n (inc (rnd 9))
+        vs (vec (repeatedly (inc (rnd 3)) #(ref-name "i")))
+        inits (mapv (fn [_] (if (chance 60) (gen-const) (gen-rl e (dec d)))) vs)
+        in (update e :ls into (if up (conj vs k) vs))
+        v (first vs)
+        test (case (rnd 6)
+               0 (list '< v (list 'alength (pick (:arrs e))))
+               1 (list '<= v (gen-rl in 1))
+               2 (list '< v (pick (:ls e)))
+               3 (list '>= v (gen-const))
+               4 true
+               (gen-rb in 1))]
+    (list 'loop (into [k (if up 0 n)] (interleave vs inits))
+          (list 'if (list 'and (if up (list '< k n) (list '> k 0)) test)
+                (gen-tail in (dec d) {:vars vs :counter (list (if up 'inc 'dec) k)})
+                (gen-rl in (dec d))))))
+
+(defn- gen-rl [e d]
+  (if (<= d 0)
+    (if (chance 30) (gen-const) (pick (:ls e)))
+    (let [sub #(gen-rl e (dec d))]
+      (case (rnd 26)
+        (0 1 2) (list (pick '[+ - *]) (sub) (sub))
+        3 (list (pick '[+ - *]) (sub) (gen-const))
+        4 (list (pick '[quot rem mod]) (sub) (if (chance 60) (pick [1 2 3 -1 -7 16 1024]) (sub)))
+        5 (list (pick '[inc dec - abs Math/abs]) (sub))
+        6 (list (pick '[max min Math/max Math/min]) (sub) (sub))
+        7 (list (pick '[bit-and bit-or bit-xor]) (sub) (if (chance 60) (pick [1 7 255 4095 -8]) (sub)))
+        8 (list (pick '[bit-shift-left bit-shift-right unsigned-bit-shift-right])
+                (sub) (if (chance 70) (pick [0 1 2 31 32 58 62 63 64 65 -1]) (sub)))
+        9 (list 'alength (pick (:arrs e)))
+        (10 11) (let [[a i] (gen-place e d)] (list (pick '[aget aget gen-get]) a i))
+        12 (list 'if (gen-rb e (dec d)) (sub) (sub))
+        (13 14) (let [v (ref-name "v")] (list 'let [v (sub)] (gen-rl (update e :ls conj v) (dec d))))
+        15 (let [v (ref-name "a")]
+             (list 'let [v (case (rnd 4)
+                             0 (list 'long-array (list 'bit-and (sub) 7))
+                             1 (list 'aclone (pick (:arrs e)))
+                             2 (list 'gen-ramp (rnd 6) (sub))
+                             (list 'long-array (rnd 6)))]
+                   (gen-rl (update e :arrs conj v) (dec d))))
+        (16 17 18 19) (gen-rloop e d)
+        20 (let [[a i] (gen-place e d)] (list 'do (list 'aset a i (sub)) (sub)))
+        21 (let [[a i] (gen-place e d)] (list (pick '[gen-put gen-put-at]) a i (sub)))
+        22 (list 'gen-sum (pick (:arrs e)) (rnd 3))
+        23 (list 'gen-gcd (sub) (sub))
+        24 (list '* (pick (:ls e)) 1)
+        ;; many values live across one more expression
+        25 (let [vs (vec (repeatedly (+ 6 (rnd 14)) #(ref-name "w")))]
+             (list 'let (vec (mapcat (fn [v] [v (list (pick '[bit-xor bit-and bit-or]) (pick (:ls e)) (rnd 64))]) vs))
+                   (list* 'bit-xor (gen-rl (update e :ls conj (first vs)) (dec d)) vs)))))))
+
+(defn- gen-rb [e d]
+  (if (or (<= d 0) (chance 70))
+    (list (pick '[< <= > >= = == not=]) (pick (:ls e)) (if (chance 40) (gen-const) (gen-rl e (dec d))))
+    (case (rnd 4)
+      0 (list 'not (gen-rb e (dec d)))
+      (1 2) (list (pick '[and or]) (gen-rb e (dec d)) (gen-rb e (dec d)))
+      (list (pick '[zero? pos? neg?]) (gen-rl e (dec d))))))
+
+(def ref-inputs [[(la 1 2 3 4 5) (la 9 -8 7) 2 3]
+                 [(la) (la 1152921504606846975 -3) 0 -1]
+                 [(la 5 5 -5 100 7 8 9) (la 1) Long/MAX_VALUE 7]
+                 [(la 1 0 1) (la 2 4 6 8 10) Long/MIN_VALUE 9223372036854775806]
+                 [(la 3 2) (la 2 4 6 8 10 1 1 1) 4294967296 4294967296]])
+
+(defn ref-fuzz! []
+  (doseq [k (range ref-n)]
+    (let [seed (+ ref-seed (* 7919 k))
+          before (count @failures)
+          _ (reset! ref-names 0)
+          body (binding [*rng* (atom seed)] (gen-rl '{:ls [n m] :arrs [ls lt]} 4))]
+      (when (System/getenv "NATIVE_FUZZ_TRACE")
+        (binding [*out* *err*] (println "ref seed" seed (pr-str body)) (flush)))
+      ;; the JIT for each, cc for one in ten (a cc run costs 20 of the JIT's)
+      (check-ref (str "ref fuzz seed=" seed) '[^longs ls ^longs lt ^long n ^long m] [body] ref-inputs
+                 :jit-only (pos? (mod k 10)) :verify (odd? k))
+      (when (> (count @failures) before) (println "  program:" (pr-str body)))))
+  (println "ref fuzz:" ref-n "programs from seed" ref-seed "-- outcomes" (pr-str @ref-count)))
+(ref-fuzz!)
 
 (def golden-unseen
   ;; only meaningful for the default fuzz run, which is what golden.edn records

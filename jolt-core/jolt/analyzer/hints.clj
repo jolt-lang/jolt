@@ -139,7 +139,7 @@
 ;; :coerce an inlined typed param gets: a test and no call for a value already
 ;; of the kind). The body's arithmetic over the param is unchecked on the
 ;; strength of that entry coercion, so a recur that rebound it to anything else
-;; ran fl ops on a fixnum: a ClassCastException on Tier-0, an invalid memory
+;; ran fl ops on a fixnum: a ClassCastException interpreted, an invalid memory
 ;; reference once the fn was compiled. A literal of the kind needs no test.
 (defn recur-prim-args [ctx env args]
   (check-recur-prims! ctx env args)

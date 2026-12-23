@@ -327,7 +327,7 @@
     ;; built stands in for the JVM's transient when the reduce answers something
     ;; else.
     ((iface-method coll "reduce" 3)
-     (let* ((fm (make-fun-mat fun-items->pvec empty-pvec #f))
+     (let* ((fm (make-fun-mat fun-items->pvec empty-pvec #f #f))
             (step (fun-step fm into-fun-identity jolt-conj!))
             (init (make-fun-pending fm))
             (last init)
@@ -336,7 +336,8 @@
         (cond ((fun-transient? r) r)
               ((and (jolt-reduced? r) (fun-transient? (jolt-reduced-val r))) (jolt-reduced-val r))
               (else last)))))
-    ((or (cseq? coll) (jolt-lazyseq? coll)) (make-pvec (list->vector (seq->list coll))))
+    ((cseqn? coll) (make-pvec (cseqn->vector coll)))
+    ((or (cseq? coll) (jolt-lazyseq? coll)) (runs->pvec (seq-gather-runs (jolt-seq coll))))
     (else (check-to-array coll) (make-pvec (list->vector (seq->list coll))))))
 ;; RT.toArray's refusal, which vec and to-array make of a value they cannot walk.
 (define (check-to-array coll)
