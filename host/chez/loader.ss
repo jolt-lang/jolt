@@ -1470,16 +1470,22 @@
 ;; The context (ldr-load-ctx) running a namespace load. A thread started inside
 ;; one inherits the value and is not it.
 (define ldr-loading-ctx (make-thread-parameter #f))
+;; The last (namespace . mark): a loop of alter-var-roots or defs asks only this.
+(define aot-last-edit '(#f . #f))
 (define (aot-note-edit! ns kind)
-  (let ((was (hashtable-ref aot-live-edits ns #f)))
-    (unless (if (eq? kind 'removed) (not was) (or (eq? was 'def) (eq? was kind)))
-      (unless (and (not (eq? kind 'removed))
-                   (let ((ctx (ldr-loading-ctx))) (and ctx (eqv? ctx (ldr-load-ctx)))))
-        (jolt-with-mutex ldr-tbl-mu
+  (unless (and (not (eq? kind 'removed))
+               (or (let ((l aot-last-edit)) (and (eq? ns (car l)) (or (eq? (cdr l) 'def) (eq? (cdr l) kind))))
+                   (let ((ctx (ldr-loading-ctx))) (and ctx (eqv? ctx (ldr-load-ctx))))))
+    (jolt-with-mutex ldr-tbl-mu
+      (let ((was (hashtable-ref aot-live-edits ns #f)))
+        (set! aot-last-edit '(#f . #f))
+        (unless (if (eq? kind 'removed) (not was) (or (eq? was 'def) (eq? was kind)))
           (if (eq? kind 'removed)
               (hashtable-delete! aot-live-edits ns)
               (hashtable-set! aot-live-edits ns kind))
-          (set! aot-any-live-edit (list 'unknown)))))))
+          (set! aot-any-live-edit (list 'unknown)))
+        (unless (eq? kind 'removed)
+          (set! aot-last-edit (cons ns (hashtable-ref aot-live-edits ns kind))))))))
 ;; Whether an edited namespace is one a key can cover: the runtime's own defs at
 ;; boot, and a script's or the REPL's namespace, are in the table too.
 ;; #t, #f, or a fresh pair per edit until asked
@@ -2302,7 +2308,7 @@
     ;; in force; a missing sidecar reads as "unknown" and stays conservative.
     ;; The .cti records the direct deps whose key contribution was the inert
     ;; constant, so a later run whose dep flags are missing again can make the
-    ;; same assumption and then VERIFY it after a hit (aot-assumptions-hold?).
+    ;; same assumption, to be checked on a hit (aot-check-assumed!).
     (when (aot-narrow?)
       (aot-write-ct! obase (aot-ct-relevant? name) (aot-ns-surface name))
       (aot-write-cti! obase
