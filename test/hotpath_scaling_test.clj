@@ -153,10 +153,18 @@
     (judge-scaling "deque" #(deque-drain n1) #(deque-drain (* 4 n1)) 4 2.0
            "ArrayDeque front ops are shifting the backing vector again (host-static-classes.ss)")
     (judge-scaling "tokenizer" #(tok-drain n1) #(tok-drain (* 4 n1)) 4 2.0
-           "StringTokenizer is scanning its token list per token again (host-static-classes.ss)")
-    (judge-scaling "rethrow" #(message-of rethrow-out n1) #(message-of rethrow-out (* 4 n1)) 2 2.0
+           "StringTokenizer is scanning its token list per token again (host-static-classes.ss)"))
+  ;; The nested rows are one drain of 4000 deep against four of 1000. A
+  ;; collection copies the live stack, so one that lands in a sample costs the
+  ;; big arm four times what it costs the small one: at 4000 against 16000 the
+  ;; samples outgrew the nursery and the delays row read 2.0-2.7 in CI on linear
+  ;; code. At this size neither arm reaches the nursery floor and both rows read
+  ;; about 1, or 1.5 with the nursery pinned at 4MB; the quadratic walk of 0.8.35
+  ;; reads 4 (rethrow) and 7 (delays).
+  (let [n1 1000]
+    (judge-scaling "rethrow" #(message-of rethrow-out n1) #(message-of rethrow-out (* 4 n1)) 1 2.0
            "a catch is walking every open try again (sa-unwind-to!, scheme-adapter-runtime.ss)")
-    (judge-scaling "delays" #(message-of delay-out n1) #(message-of delay-out (* 4 n1)) 2 2.0
+    (judge-scaling "delays" #(message-of delay-out n1) #(message-of delay-out (* 4 n1)) 1 2.0
            "a throwing delay is walking every open delay again (jolt-delay-force-slow, concurrency.ss)"))
 
   ;; timeout arming: a plain 1-vs-4 row, not a balanced one. Arming is not
