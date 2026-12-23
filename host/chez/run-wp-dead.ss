@@ -98,4 +98,86 @@
 (gate-check "a ^:redef fn's does not" (use-seeded? "(def ^:redef r (fn [x] (* x 1.5)))") #f)
 (gate-check "a ^:dynamic fn's does not" (use-seeded? "(def ^:dynamic r (fn [x] (* x 1.5)))") #f)
 
+;; --- calls by name (jolt#2365) ---------------------------------------------------
+;; A literal name escapes the fns it can name; a name built at run time, code run
+;; from data, or the fn as a value seeds nothing; a call in a def nothing reaches
+;; counts for neither.
+(define (by-name main-src . more)
+  (let ((nodes (append (list (anode "(def hot (fn [x] (* x x)))")
+                             (anode "(def cool (fn [x] (* x 2)))")
+                             (anode main-src))
+                       (map anode more))))
+    (let-values (((open escapes) (dce-wp-by-name nodes '() '() "user/-main")))
+      (list (and open #t) (list-sort string<? escapes)))))
+(gate-check "by-name: a name built at run time opens the program"
+            (by-name "(def -main (fn [] ((resolve (symbol \"user\" \"hot\")) 3)))") '(#t ()))
+(gate-check "by-name: a literal qualified name escapes that fn"
+            (by-name "(def -main (fn [] ((resolve 'user/hot) 3)))") '(#f ("user/hot")))
+(gate-check "by-name: ns-resolve of a literal ns and name"
+            (by-name "(def -main (fn [] ((ns-resolve 'user 'hot) 3)))") '(#f ("user/hot")))
+(gate-check "by-name: an unqualified literal escapes every fn of that name"
+            (by-name "(def -main (fn [] ((resolve 'cool) 3)))") '(#f ("user/cool")))
+(gate-check "by-name: ns-publics of a literal ns escapes its fns"
+            (by-name "(def -main (fn [] (ns-publics 'user)))") '(#f ("user/-main" "user/cool" "user/hot")))
+(gate-check "by-name: ns-publics of another ns escapes none of these"
+            (by-name "(def -main (fn [] (ns-publics 'clojure.string)))") '(#f ()))
+(gate-check "by-name: eval opens the program, whatever the code"
+            (by-name "(def -main (fn [] (eval '(user/hot 3))))") '(#t ()))
+(gate-check "by-name: so does load-string"
+            (by-name "(def -main (fn [] (load-string \"(user/hot 3)\")))") '(#t ()))
+(gate-check "by-name: and Compiler/eval"
+            (by-name "(def -main (fn [f] (clojure.lang.Compiler/eval f)))") '(#t ()))
+(gate-check "by-name: Var/find is find-var"
+            (list (by-name "(def -main (fn [s] (clojure.lang.Var/find s)))")
+                  (by-name "(def -main (fn [] (clojure.lang.Var/find 'user/hot)))"))
+            '((#t ()) (#f ("user/hot"))))
+(gate-check "by-name: .findInternedVar is ns-resolve"
+            (list (by-name "(def -main (fn [n s] (.findInternedVar n s)))")
+                  (by-name "(def -main (fn [n] (.findInternedVar n 'hot)))"))
+            '((#t ()) (#f ("user/hot"))))
+(gate-check "by-name: ns-resolve needs only the name to be literal"
+            (by-name "(def -main (fn [n] ((ns-resolve n 'hot) 3)))") '(#f ("user/hot")))
+(gate-check "by-name: a require of a computed name opens the program"
+            (list (by-name "(def -main (fn [s] (require s)))")
+                  (by-name "(def -main (fn [s] (apply require s)))")
+                  (by-name "(def -main (fn [] (require 'clojure.set)))"))
+            '((#t ()) (#t ()) (#f ())))
+;; A qualifier may be an alias, and a bare name a :rename.
+(chez-register-alias! "some.ns" "al" "user")
+(chez-register-refer! "some.ns" "warm" "user" "hot" #t)
+(gate-check "by-name: an aliased name escapes the fn it stands for"
+            (by-name "(def -main (fn [] ((resolve 'al/hot) 3)))") '(#f ("user/hot")))
+(gate-check "by-name: a qualifier the build does not know matches on the name"
+            (by-name "(def -main (fn [] ((resolve 'made.later/hot) 3)))") '(#f ("user/hot")))
+(gate-check "by-name: another namespace's fn of that name is not this one"
+            (by-name "(def -main (fn [] ((resolve 'clojure.string/hot) 3)))") '(#f ()))
+(gate-check "by-name: a renamed refer escapes the fn it stands for"
+            (by-name "(def -main (fn [] ((resolve 'warm) 3)))") '(#f ("user/hot")))
+(gate-check "by-name: a def inside a do is one too"
+            (by-name "(def -main (fn [] ((resolve 'inner) 3)))" "(do (def inner (fn [x] x)))")
+            '(#f ("user/inner")))
+;; A def only a literal name reaches runs, so its own calls count.
+(gate-check "by-name: a computed resolve in a fn reached by name opens the program"
+            (by-name "(def -main (fn [] ((resolve 'go) \"hot\")))"
+                     "(def go (fn [s] ((resolve (symbol s)) 3)))") '(#t ()))
+(gate-check "by-name: a literal one in it escapes what it names"
+            (by-name "(def -main (fn [] ((resolve 'go))))"
+                     "(def go (fn [] ((resolve 'hot) 3)))") '(#f ("user/go" "user/hot")))
+(gate-check "by-name: a prelude def that runs code opens the program"
+            (let-values (((open escapes)
+                          (dce-wp-by-name (list (anode "(def -main (fn [] (clojure.main/repl)))")) '()
+                                          (list (dce-rec #f "clojure.main/repl" '("clojure.core/eval") ""))
+                                          "user/-main")))
+              open)
+            '("clojure.main/repl" . "clojure.core/eval"))
+(gate-check "by-name: every bail ref is decided"
+            (filter (lambda (r) (not (dce-wp-by-name-kind r))) dce-bail-refs) '())
+(gate-check "by-name: resolve as a value opens the program"
+            (by-name "(def -main (fn [] (map resolve ['user/hot])))") '(#t ()))
+(gate-check "by-name: all-ns hands out no var"
+            (by-name "(def -main (fn [] (count (all-ns))))") '(#f ()))
+(gate-check "by-name: a dead def's computed resolve counts for nothing"
+            (by-name "(def -main (fn [] (hot 3.0)))"
+                     "(def dead (fn [s] ((resolve s) 3)))") '(#f ()))
+
 (gate-summary "wp-dead")

@@ -173,7 +173,9 @@
 ;; wait-ready is the last thing io_poller.clj defines, so it is bound once all of
 ;; it is. cancel! and forget! are bound well before that, and one called by a
 ;; second carrier mid-load reached a fn the file had only declared. Until it is
-;; loaded the poller holds no fd, so there is nothing to cancel or forget.
+;; loaded the poller holds no fd, so there is nothing to cancel or forget. A
+;; tree-shaken build keeps cancel! and forget! whenever it keeps any of the
+;; poller (dce-runtime-gated-roots in dce.ss).
 (define (proc-poller-loaded?)
   (not (jolt-var-unbound? (var-deref "jolt.io-poller" "wait-ready"))))
 

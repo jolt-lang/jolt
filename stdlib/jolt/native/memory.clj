@@ -218,7 +218,7 @@
   (assoc node :args (mapv (fn [a] (let [v (visit a)] (unmanage! v) v)) (:args node))))
 
 (def ^:private fallible-prims
-  #{:+ :- :* :neg :inc :dec :quot :rem :mod :to-long})
+  #{:+ :- :* :neg :inc :dec :quot :rem :mod :abs :to-long})
 
 (defn visit [node]
   (case (:op node)

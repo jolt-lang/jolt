@@ -715,6 +715,20 @@
            '((let [if 2] (if (pos? n) if 0)))
            [[1] [-1]] :raw true)
 
+;; A namespace that excludes a builtin's clojure.core name and defines its own
+;; means its own: a helper is called, a plain fn refused.
+(ns native-own-names
+  (:refer-clojure :exclude [max min])
+  (:require [jolt.native :refer [defnative]]))
+(defnative max [a b] (+ a b))
+(defn min [a b] (- a b))
+(ns native-test)
+(binding [*ns* (the-ns 'native-own-names)]
+  (check-run "a helper named like a builtin is the helper" '[^long a ^long b]
+             '((max a (clojure.core/max a b))) [[2 3] [5 1]] :raw true)
+  (check-reject "a fn named like a builtin is not the builtin" '[^long a ^long b]
+                '((min a b)) #"not allowed in a native region: native-own-names/min"))
+
 ;; The region registry is keyed by a hash of the C: a second region that
 ;; arrives with the name and different C raises instead of running the first.
 (check-eq "a region name registered with other C raises"
@@ -952,6 +966,52 @@
   (let [f (checked (:region c) (:call c))]
     (check-eq "C Math/pow 1.0 ##NaN" (Double/isNaN (f 1.0 ##NaN)) true)
     (check-eq "C Math/pow -1.0 ##Inf" (Double/isNaN (f -1.0 ##Inf)) true)))
+;; max, min and abs (#2427), in both spellings, over one type. Each answers as
+;; the same call outside a region, signed zeros and NaN included: max and min
+;; over ^double as Chez's flmax and flmin, Math/max and Math/min as Java's. The
+;; one exception is (abs Long/MIN_VALUE), a bignum outside a region, which
+;; overflows here as (- Long/MIN_VALUE) does.
+(check-run "max, min and abs over longs" '[^long a ^long b ^long c]
+           '((+ (* 1000000 (max a b c)) (* 1000 (min a b)) (abs c)))
+           [[1 5 3] [9 -5 -3] [-7 -7 0] [0 0 -400]] :raw true)
+(check-run "Math/max, Math/min and Math/abs over longs" '[^long a ^long b]
+           '((- (* 1000 (Math/max a b)) (* 10 (Math/min a b)) (Math/abs b)))
+           [[1 5] [9 -5] [-7 -7]] :raw true)
+(check-run "max, min and abs over doubles" '[^double a ^double b]
+           '((+ (max a b) (min a b 4.0) (abs a)))
+           [[1.5 2.5] [2.5 -1.5] [##NaN 1.0] [1.0 ##NaN] [##-Inf 3.0] [-0.0 7.0]] :raw true)
+(check-run "Math/max, Math/min and Math/abs over doubles" '[^double a ^double b]
+           '((* (Math/max a b) (Math/min a b) (Math/abs a)))
+           [[1.5 2.5] [-2.5 -1.5] [##NaN 1.0] [1.0 ##NaN] [##Inf 3.0]] :raw true)
+(check-run "a clamped index and an abs index are in bounds" '[^doubles xs ^long i]
+           '((+ (aget xs (max 0 (min i 2))) (aget xs (abs (rem i 3)))))
+           [[(da 1.0 2.0 4.0) -5] [(da 1.0 2.0 4.0) 1] [(da 1.0 2.0 4.0) 7] [(da 1.0 2.0 4.0) Long/MIN_VALUE]]
+           :raw true)
+(def signed-zeros [[0.0 -0.0] [-0.0 0.0] [-0.0 -0.0] [0.0 0.0] [##NaN -0.0] [-0.0 ##NaN]])
+(check-run "max of signed zeros" '[^double a ^double b] '((max a b)) signed-zeros :raw true)
+(check-run "min of signed zeros" '[^double a ^double b] '((min a b)) signed-zeros :raw true)
+(check-run "max of three with a signed zero" '[^double a ^double b ^double c]
+           '((max a b c)) [[-0.0 0.0 -0.0] [0.0 -0.0 0.0] [-1.0 -0.0 0.0]] :raw true)
+(check-run "Math/max of signed zeros" '[^double a ^double b] '((Math/max a b)) signed-zeros :raw true)
+(check-run "Math/min of signed zeros" '[^double a ^double b] '((Math/min a b)) signed-zeros :raw true)
+(check-run "abs of a signed zero" '[^double a] '((abs a)) [[-0.0] [0.0]] :raw true)
+(check-run "Math/abs of Long/MIN_VALUE wraps" '[^long a] '((Math/abs a)) [[Long/MIN_VALUE] [-3]] :raw true)
+(when-let [c (check-run "abs of Long/MIN_VALUE overflows" '[^long a] '((abs a)) [[Long/MIN_VALUE] [-3]])]
+  (let [f (checked (:region c) (:call c))]
+    (check-eq "C abs Long/MIN_VALUE" (try (f Long/MIN_VALUE) :no-throw
+                                          (catch ArithmeticException e (.getMessage e)))
+              "integer overflow")
+    (check-eq "C abs -3" (f -3) 3)))
+(check-run "abs of literals and of a nested abs" '[^long a]
+           '((+ (abs -5) (abs (abs a)) (Math/abs (Math/abs (Math/abs a))) (bit-and 7 (Math/abs -9223372036854775807))))
+           [[-3] [4]] :raw true)
+(check-run "abs of the least long, a literal" '[^long a] '((+ a (abs -9223372036854775808))) [[1]])
+(check-run "Math/abs of signed zeros and NaN" '[^double a] '((Math/abs a)) [[-0.0] [0.0] [##NaN] [##-Inf]] :raw true)
+(check-reject "max over a long and a double" '[^long a ^double b] '((max a b)) #"all longs or all doubles")
+(check-reject "Math/min over a long and a double" '[^long a ^double b] '((Math/min a b)) #"all longs or all doubles")
+(check-reject "Math/max takes two" '[^double a] '((Math/max a)) #"takes two arguments")
+(check-reject "abs takes one" '[^long a ^long b] '((abs a b)) #"takes one argument")
+(check-reject "max needs an argument" '[^long a] '((max)) #"needs at least one argument")
 ;; quot and rem over longs are Java's / and %, "/ by zero"; mod is a Clojure fn
 ;; over Objects, "Divide by zero", as the same body outside a region says
 (check-run "quot by zero is / by zero" '[^long a ^long b] '((quot a b)) [[7 0] [7 2]] :raw true)
