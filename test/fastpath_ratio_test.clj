@@ -360,6 +360,10 @@
 ;;                      Object are keyed (1.0, and ~1.2 now that a primitive
 ;;                      array's kind is read at the site).
 ;;
+;;   reduce-extended    once a program extended CollReduce to any host class, each
+;;                      reduce resolved its own source's class against the protocol,
+;;                      3.5x a small list's whole reduce.
+;;
 ;;   array-instance-hit (instance? java.io.Serializable bytes) built the array's
 ;;                      class name and walked the class graph on every call,
 ;;                      ~4x a String hit. The site reads a primitive array's kind
@@ -367,7 +371,8 @@
 ;;                      (~1.3).
 ;;
 (ns fastpath-ratio-test
-  (:require [clojure.string :as str]))
+  (:require [clojure.core.protocols :as p]
+            [clojure.string :as str]))
 
 (def ^:private samples 3)
 
@@ -528,6 +533,9 @@
 (def ^:private source-text
   (str "(ns bench.sample\n  \"Namespace docstring.\"\n  (:require [clojure.string :as str]))\n"
        (apply str (repeat 60 one-form))))
+
+(def ^:private gate-list (list 1 2 3))
+(def ^:private gate-list-vec [1 2 3])
 
 (def ^:private line
   (str "{\"role\":\"assistant\",\"content\":\"" (apply str (repeat 40 "abcdefghij")) "\"}"))
@@ -1280,7 +1288,15 @@
           ;; 1.24 after, 2.1-2.45 before
           1.8)
 
-  ;; Last, since the library check it registers stays for the rest of the process.
+  ;; These two last, since what they register stays for the rest of the process.
+  ;; Once a program extends CollReduce to any class of the host's, a reduce asks
+  ;; whether its own source's class has an impl: once per class, not per call.
+  (extend java.util.LinkedList p/CollReduce {:coll-reduce (fn ([c f] c) ([c f init] c))})
+  (judge! "reduce-extended"
+          #(dotimes [_ dispatch-n] (reduce + 0 gate-list-vec))
+          #(dotimes [_ dispatch-n] (reduce + 0 gate-list))
+          ;; 1.3 after, 3.5 before
+          2.4)
   (clojure.core/__register-instance-check! (fn [_ _] nil))
   (judge! "lib-instance-miss"
           #(dotimes [_ 200000] (instance? String gate-inst-s))

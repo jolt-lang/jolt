@@ -1438,7 +1438,10 @@
          ((string=? proto "clojure.core.protocols/IKVReduce") (set! jolt-reduce-kv-ext kv-reduce-ext))
          (else
           (when (string=? proto "clojure.core.protocols/InternalReduce") (set! reduce-internal-ext? #t))
-          (set! jolt-reduce-ext coll-reduce-ext)))))))
+          (set! jolt-reduce-ext coll-reduce-ext)))
+       ;; after the flags above, which a verdict is made from
+       (set! coll-reduce-verdicts (make-vector reduce-kinds #f))
+       (set! kv-reduce-verdicts (make-vector reduce-kinds #f))))))
 (def-var! "clojure.core" "__core-reduce-impls-done!"
   (lambda () (set! reduce-core-loading? #f) jolt-nil))
 ;; The impl of PROTO's METHOD to weigh for V: the one V's own type or reify gives,
@@ -1456,7 +1459,44 @@
                   (reify-method-ref v method)))
             (else #f))
       (and any? (protocol-resolve proto method v))))
-(define (coll-reduce-ext coll)
+;; Once a program extends one to a class of the host's, every reduce asks. For
+;; core's own collections the answer is a function of the class alone, so it is
+;; kept per kind, as (epochs . impl or #f), stamped with the two epochs that can
+;; change it, both of which only rise (resolve-memo above). Read and written
+;; unlocked: a racing write stores the same answer, or one under a stale stamp.
+(define reduce-kinds (fx+ 7 sk-count))
+(define coll-reduce-verdicts (make-vector reduce-kinds #f))
+(define kv-reduce-verdicts (make-vector reduce-kinds #f))
+(define-syntax reduce-kind
+  (syntax-rules ()
+    ((_ x) (cond ((cseq? x) (fx+ 7 (cseq-kind x)))
+                 ((pmap? x) (if (pmap-array? x) 0 1))
+                 ((pset? x) 2)
+                 ((jolt-lazyseq? x) 3)
+                 ((string? x) 4)
+                 ((empty-list-t? x) 5)
+                 ((jolt-nil? x) 6)
+                 (else #f)))))
+(define-syntax reduce-verdict
+  (syntax-rules ()
+    ((_ verdicts resolve coll)
+     ;; the table is read once: an impl registered while one resolves replaces it
+     (let ((k (reduce-kind coll)) (vs verdicts) (epochs (fx+ jolt-proto-epoch jch-graph-epoch)))
+       (if (not k)
+           (resolve coll)
+           (let ((e (vector-ref vs k)))
+             (if (and e (fx=? (car e) epochs))
+                 (cdr e)
+                 (reduce-verdict-add! vs k epochs (resolve coll)))))))))
+(define (reduce-verdict-add! vs k epochs m)
+  (let ((e (cons epochs m)))
+    ;; the pair's contents must be visible before the pointer to it is
+    (when jolt-mt? (memory-order-release))
+    (vector-set! vs k e)
+    m))
+(define (coll-reduce-ext coll) (reduce-verdict coll-reduce-verdicts coll-reduce-resolve coll))
+(define (kv-reduce-ext coll) (reduce-verdict kv-reduce-verdicts kv-reduce-resolve coll))
+(define (coll-reduce-resolve coll)
   (and (not (pvec? coll))
        (let ((m (reduce-impl-for "clojure.core.protocols/CollReduce" "coll-reduce" coll
                                  (or reduce-host-ext? (and reduce-internal-ext? (or (jrec? coll) (jreify? coll)))))))
@@ -1473,7 +1513,7 @@
        (let ((s (jolt-seq coll)))
          (if (jolt-nil? s) (jolt-invoke f) (run (jolt-seq (seq-more s)) f (seq-first s)))))
       ((coll f init) (run (jolt-seq coll) f init)))))
-(define (kv-reduce-ext coll)
+(define (kv-reduce-resolve coll)
   (and (not (pmap? coll)) (not (pvec? coll))
        (let ((m (reduce-impl-for "clojure.core.protocols/IKVReduce" "kv-reduce" coll reduce-host-ext?)))
          (and (not (memq m reduce-core-impls)) m))))
