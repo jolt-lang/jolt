@@ -483,6 +483,42 @@ out="$(JOLT_PWD="$tmp/slowprov" JOLT_QUIET=1 "$JOLT" "$tmp/slowprov/probe.clj" 2
 check "concurrent first use of a provided class waits for its provider" \
       '{"slow-clock" 8} ("Unknown class provslow.Missing")' \
       "$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ $//')"
+# ...and they wait for the registrations held against the provider's claim too,
+# when the class only arrives through those. provheld.extend registers
+# provheld.Clock before its provider loads, so the registrations are held and
+# replayed when the claim settles. The waiters used to wake when the install
+# namespace finished, find the held list already taken by the claimer, and look
+# again while it was still replaying: seven of eight missed. jolt-lang/time
+# reaches java.time.Instant this way.
+mkdir -p "$tmp/heldprov"
+cat > "$tmp/heldprov/probe.clj" <<EOF
+((requiring-resolve 'jolt.deps/add-deps) '{:deps {local/provheld {:local/root "$root/test/chez/deps-alias/provheld"}}})
+(require 'provheld.extend)
+(def started (java.util.concurrent.CountDownLatch. 8))
+(let [fs (doall (for [_ (range 8)] (future (.countDown started) (try (provheld.Clock/now) (catch Throwable e :miss)))))]
+  (prn (frequencies (map deref fs))))
+(shutdown-agents)
+EOF
+check "concurrent first use of a class only held registrations supply waits for their replay" \
+      '{"held-clock" 8}' \
+      "$(JOLT_PWD="$tmp/heldprov" JOLT_QUIET=1 "$JOLT" "$tmp/heldprov/probe.clj" 2>&1 | tail -1)"
+# ...and when a plain require loaded the install namespace before the first use,
+# so there is no load to wait on. The claimer replays, and the others used to
+# find the held list taken and look again at once: they missed the class, or
+# found it holding the fillers but not now yet ("No matching field or method").
+mkdir -p "$tmp/heldprov2"
+cat > "$tmp/heldprov2/probe.clj" <<EOF
+((requiring-resolve 'jolt.deps/add-deps) '{:deps {local/provheld {:local/root "$root/test/chez/deps-alias/provheld"}}})
+(require 'provheld.extend)
+(require 'provheld.install)
+(def started (java.util.concurrent.CountDownLatch. 8))
+(let [fs (doall (for [_ (range 8)] (future (.countDown started) (.await started) (try (provheld.Clock/now) (catch Throwable e :miss)))))]
+  (prn (frequencies (map deref fs))))
+(shutdown-agents)
+EOF
+check "concurrent first use after a plain require of the install namespace waits for the replay" \
+      '{"held-clock" 8}' \
+      "$(JOLT_PWD="$tmp/heldprov2" JOLT_QUIET=1 "$JOLT" "$tmp/heldprov2/probe.clj" 2>&1 | tail -1)"
 # An install namespace that fails while several threads wait on its load runs
 # once: the threads that waited get the provider's failure, not a run of the
 # namespace each (the loader's rollback left it free to load again, and every
