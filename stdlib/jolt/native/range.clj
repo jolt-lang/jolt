@@ -27,6 +27,10 @@
   Intervals are over exact integers (+' and *'): [lo hi], or nil for a value
   that is not a long. Loop variables reach a fixpoint, widened to the long
   range after a few rounds; a comparison narrows its locals in each branch.
+  The rounds evaluate only what a recur's arguments need, and the body is then
+  walked once, with the intervals final, to record its facts: a round that
+  walked the whole body would repeat every inner loop's rounds, and the work
+  would multiply with each level of nesting.
   The rules are proved in test/native/proofs/range-*.smt2."
   (:require [jolt.native.ast :as ast]))
 
@@ -49,11 +53,12 @@
 
 ;; --- analysis state ----------------------------------------------------------
 
-;; facts: {node-id fact}; the last visit of a node wins, and the last visit is
-;; the one made with every enclosing loop at its fixpoint
+;; facts: {node-id fact}, recorded by the one walk made with every enclosing
+;; loop at its fixpoint. nil while a loop's rounds run: a walk then only wants
+;; the interval of a long, and skips what cannot change it
 (def ^:dynamic *facts* nil)
-;; recur ranges per loop id, for the round under way
-(def ^:dynamic *recurs* nil)
+;; how many loops' rounds the walk is inside
+(def ^:dynamic *settling* 0)
 ;; {param-id max-index}: the length each array parameter must exceed
 (def ^:dynamic *needs* nil)
 ;; array parameter ids, whose lengths the guard bounds
@@ -62,14 +67,19 @@
 (def ^:dynamic *scalars* nil)
 ;; #{[array-id base k]}: base + k must be below the array's length
 (def ^:dynamic *rels* nil)
-;; loop-id -> [binding-id]: the variables a recur rebinds
-(def ^:dynamic *loopvars* nil)
+
+;; A loop whose value an outer loop's rounds need (a long accumulator per
+;; level) settles again on each of those rounds. Inside this many it is not
+;; settled at all: its variables are taken as any long, which is always true
+;; and costs one walk. Only the outer loops' view of that value is coarser;
+;; the walk that records the inner loop's own facts settles it in full.
+(def max-settling 3)
 
 ;; a symbolic bound's constant stays small, so base + k never leaves the long
 ;; range in the guard's C
 (def max-offset 1048576)
 
-(defn- fact! [id f] (swap! *facts* assoc id f))
+(defn- fact! [id f] (when *facts* (swap! *facts* assoc id f)))
 
 ;; env: {:r {local-id interval} :ub {local-id #{[base k]}}
 ;;       :len-of {local-id array-local-id} :alen {array-local-id interval}}
@@ -81,68 +91,62 @@
   [env node]
   (or (when-let [id (local-id node)] (get-in env [:alen id])) int-len))
 
-(declare rng long-prim-rng)
+(declare rng)
+
+(defn- rngs [nodes env] (mapv #(rng % env) nodes))
 
 (defn- fold-arith
   "A left fold of + - *: each pair's interval, and whether it stays a long."
-  [node env]
-  (let [rs (mapv #(rng % env) (:args node))]
-    (if (some nil? rs)
-      nil
-      (let [op (case (:prim node) :+ r-add :- r-sub :* r-mul)
-            [acc oks] (reduce (fn [[acc oks] r]
-                                (let [x (op acc r)]
-                                  [(clamp x) (conj oks (fits? x full))]))
-                              [(first rs) []] (rest rs))]
-        (fact! (:id node) {:no-ov oks})
-        acc))))
+  [node rs]
+  (when-not (some nil? rs)
+    (let [op (case (:prim node) :+ r-add :- r-sub :* r-mul)
+          [acc oks] (reduce (fn [[acc oks] r]
+                              (let [x (op acc r)]
+                                [(clamp x) (conj oks (fits? x full))]))
+                            [(first rs) []] (rest rs))]
+      (fact! (:id node) {:no-ov oks})
+      acc)))
 
-(defn- one-step [node env f]
-  (when-let [r (rng (first (:args node)) env)]
+(defn- one-step [node r f]
+  (when r
     (let [x (f r)]
       (fact! (:id node) {:no-ov [(fits? x full)]})
       (clamp x))))
 
-(defn- divide [node env]
-  (let [[a b] (map #(rng % env) (:args node))]
-    (when (and a b)
-      (let [am (max (-' (a 0)) (a 1))]
-        ;; rem and mod only over a divisor proven positive (range-rem.smt2,
-        ;; range-mod.smt2); |quot| <= |a| (range-quot.smt2)
-        (case (:prim node)
-          :quot (clamp [(-' am) am])
-          :rem (if (pos? (b 0)) [(if (neg? (a 0)) (- 1 (b 1)) 0) (dec (b 1))] full)
-          :mod (if (pos? (b 0)) [0 (dec (b 1))] full))))))
+(defn- divide [node [a b]]
+  (when (and a b)
+    (let [am (max (-' (a 0)) (a 1))]
+      ;; rem and mod only over a divisor proven positive (range-rem.smt2,
+      ;; range-mod.smt2); |quot| <= |a| (range-quot.smt2)
+      (case (:prim node)
+        :quot (clamp [(-' am) am])
+        :rem (if (pos? (b 0)) [(if (neg? (a 0)) (- 1 (b 1)) 0) (dec (b 1))] full)
+        :mod (if (pos? (b 0)) [0 (dec (b 1))] full)))))
 
-(defn- prim-rng [node env]
-  (if (and (not= :long (:type node)) (#{:+ :- :* :neg :inc :dec} (:prim node)))
-    ;; double arithmetic: no interval, but its operands still carry facts
-    (do (run! #(rng % env) (:args node)) nil)
-    (long-prim-rng node env)))
-
-(defn- long-prim-rng [node env]
-  (case (:prim node)
-    (:+ :- :*) (fold-arith node env)
-    :neg (one-step node env (fn [[a b]] [(-' b) (-' a)]))
-    :inc (one-step node env (fn [r] (r-add r [1 1])))
-    :dec (one-step node env (fn [r] (r-sub r [1 1])))
-    (:quot :rem :mod) (do (run! #(rng % env) (:args node)) (divide node env))
-    :to-long (let [r (rng (first (:args node)) env)]
-               (if (= :long (:type (first (:args node)))) r full))
-    ;; a mask with a known non-negative operand bounds the result by it, which
-    ;; is what lets (aget xs (bit-and i 255)) be proven in bounds
-    :bit-and (let [rs (mapv #(rng % env) (:args node))
-                   nonneg (keep (fn [r] (when (and r (>= (r 0) 0)) (r 1))) rs)]
-               (if (seq nonneg) [0 (apply min nonneg)] full))
-    :unsigned-bit-shift-right
-    (let [[_ rk] (mapv #(rng % env) (:args node))]
-      (if (and rk (= (rk 0) (rk 1)) (< 0 (rk 0) 64))
-        ;; 2^(64-k) - 1, without forming 2^63 (k = 1), which would overflow
-        [0 (bit-shift-right Long/MAX_VALUE (dec (rk 0)))]
-        full))
-    (:bit-or :bit-xor :bit-not :bit-shift-left :bit-shift-right)
-    (do (run! #(rng % env) (:args node)) full)
-    (do (run! #(rng % env) (:args node)) nil)))
+(defn- prim-rng
+  "A prim's interval from its operands' (rs), which the caller walked once."
+  [node rs]
+  ;; double arithmetic and comparisons have no interval
+  (when (= :long (:type node))
+    (case (:prim node)
+      (:+ :- :*) (fold-arith node rs)
+      :neg (one-step node (first rs) (fn [[a b]] [(-' b) (-' a)]))
+      :inc (one-step node (first rs) (fn [r] (r-add r [1 1])))
+      :dec (one-step node (first rs) (fn [r] (r-sub r [1 1])))
+      (:quot :rem :mod) (divide node rs)
+      :to-long (if (= :long (:type (first (:args node)))) (first rs) full)
+      ;; a mask with a known non-negative operand bounds the result by it, which
+      ;; is what lets (aget xs (bit-and i 255)) be proven in bounds
+      :bit-and (let [nonneg (keep (fn [r] (when (and r (>= (r 0) 0)) (r 1))) rs)]
+                 (if (seq nonneg) [0 (apply min nonneg)] full))
+      :unsigned-bit-shift-right
+      (let [rk (second rs)]
+        (if (and rk (= (rk 0) (rk 1)) (< 0 (rk 0) 64))
+          ;; 2^(64-k) - 1, without forming 2^63 (k = 1), which would overflow
+          [0 (bit-shift-right Long/MAX_VALUE (dec (rk 0)))]
+          full))
+      (:bit-or :bit-xor :bit-not :bit-shift-left :bit-shift-right) full
+      nil)))
 
 ;; --- comparisons narrow their locals ------------------------------------------
 
@@ -309,16 +313,15 @@
       (assoc-in env [:alen id] (value-alen env init))
       env)))
 
-(defn- let-rng [node env]
-  (let [env (reduce (fn [env {:keys [id init]}] (bind env id init (rng init env)))
-                    env (:bindings node))]
-    (rng (:body node) env)))
+(defn- bind-all [env bindings]
+  (reduce (fn [env {:keys [id init]}] (bind env id init (rng init env))) env bindings))
 
 (defn- step
   "What a recur's argument adds to loop variable id: an interval, when the
   argument is id itself, (inc id), (dec id), (+ id e), (+ e id) or (- id e)
-  for a long e; nil otherwise."
-  [env arg id]
+  for a long e; nil otherwise. rs: the argument's operands' intervals, when it
+  is a prim."
+  [arg id rs]
   (let [self? (fn [n] (= id (local-id n)))
         [x y :as args] (:args arg)]
     (cond
@@ -328,10 +331,31 @@
               :inc (when (self? x) [1 1])
               :dec (when (self? x) [-1 -1])
               :+ (when (= 2 (count args))
-                   (cond (self? x) (rng y env) (self? y) (rng x env)))
+                   (cond (self? x) (rs 1) (self? y) (rs 0)))
               :- (when (and (= 2 (count args)) (self? x))
-                   (when-let [[a b] (rng y env)] [(-' b) (-' a)]))
+                   (when-let [[a b] (rs 1)] [(-' b) (-' a)]))
               nil))))
+
+(defn- recurs-of
+  "What each recur to the loop with variables ids passes, under body's tail
+  paths: [{:r intervals :len array ids :step steps :at the variables' own
+  intervals there}]. A statement, a test or an inner loop holds no recur to
+  this one, so none of them is walked."
+  [node env ids]
+  (case (:op node)
+    :let (recurs-of (:body node) (bind-all env (:bindings node)) ids)
+    :do (recurs-of (:ret node) env ids)
+    :if (into (recurs-of (:then node) (narrow env (:test node) true) ids)
+              (recurs-of (:else node) (narrow env (:test node) false) ids))
+    :recur (let [args (:args node)
+                 ;; an argument's operands are walked once, for its interval
+                 ;; and its step both
+                 rss (mapv #(when (= :prim (:op %)) (rngs (:args %) env)) args)]
+             [{:r (mapv (fn [a rs] (if rs (prim-rng a rs) (rng a env))) args rss)
+               :len (mapv #(len-of env %) args)
+               :step (mapv step args ids rss)
+               :at (mapv #(get-in env [:r %]) ids)}])
+    []))
 
 (defn- trip-bounds
   "Intervals for the loop variables an iteration advances by a bounded step,
@@ -367,48 +391,36 @@
     new
     [(if (< (new 0) (cur 0)) lmin (new 0)) (if (> (new 1) (cur 1)) lmax (new 1))]))
 
-(defn- loop-rng
+(defn- loop-env
+  "env inside a loop whose variables have intervals rs and stand for the
+  lengths of the arrays lens."
+  [env bindings rs lens]
+  (reduce (fn [e [{:keys [id]} r a]]
+            (-> e (assoc-in [:r id] r) (assoc-in [:ub id] #{})
+                (update :alen dissoc id)
+                (update :len-of #(if a (assoc % id a) (dissoc % id)))))
+          env (map vector bindings rs lens)))
+
+(defn- settle
   "Loop variables start at their inits and take every recur's values: iterate
-  the body until their intervals stop changing. The round that changes nothing
-  ran with the final intervals, so the facts it recorded are the ones kept.
-  A loop variable stays \"the length of a\" only while every recur passes the
-  length of that same array a, and a is not itself a loop variable that recur
-  can rebind."
-  [node env]
+  until their intervals stop changing. Answers [intervals lens]. A loop
+  variable stays \"the length of a\" only while every recur passes the length
+  of that same array a, and a is not itself a loop variable that recur can
+  rebind."
+  [node env inits]
   (let [bs (:bindings node)
-        ids (set (map :id bs))
-        long? (fn [b] (= :long (:type (:init b))))
-        [env inits] (reduce (fn [[env rs] {:keys [id init] :as b}]
-                              (let [r (when (long? b) (rng init env))]
-                                [(bind env id init r) (conj rs r)]))
-                            [env []] bs)
-        lens0 (mapv (fn [b] (let [a (get-in env [:len-of (:id b)])]
-                              (when-not (contains? ids a) a)))
-                    bs)
-        lid (:loop-id node)
-        needs0 @*needs*
-        rels0 @*rels*]
-    (swap! *loopvars* assoc lid (mapv :id bs))
+        ids (mapv :id bs)
+        lens0 (mapv (fn [id] (let [a (get-in env [:len-of id])]
+                               (when-not (some #{a} ids) a)))
+                    ids)]
     (loop [round 0 cur inits lens lens0]
-      (swap! *recurs* assoc lid [])
-      ;; the guard's needs and relations come from the final round only, as
-      ;; the facts do: an early round's narrower intervals ask for less of
-      ;; one check and more of another (x.len > 3 from i in 0..3)
-      (reset! *needs* needs0)
-      (reset! *rels* rels0)
-      (let [env' (reduce (fn [e [b r a]]
-                           (-> e (assoc-in [:r (:id b)] r) (assoc-in [:ub (:id b)] #{})
-                               (update :alen dissoc (:id b))
-                               (update :len-of #(if a (assoc % (:id b) a) (dissoc % (:id b))))))
-                         env (map vector bs cur lens))
-            out (rng (:body node) env')
-            seen (get @*recurs* lid)
+      (let [seen (recurs-of (:body node) (loop-env env bs cur lens) ids)
             ;; a trip bound can depend on a step that depends on the bound;
             ;; after a few rounds the plain widening decides, which ends
             tb (when (< round 8) (trip-bounds inits seen))
             new (vec (map-indexed
                       (fn [j b]
-                        (when (long? b)
+                        (when (= :long (:type (:init b)))
                           (or (get tb j)
                               (widen round (cur j)
                                      (reduce join (inits j) (map #(nth (:r %) j) seen))))))
@@ -416,46 +428,53 @@
             lens' (vec (map-indexed
                         (fn [j a] (when (and a (every? #(= a (nth (:len %) j)) seen)) a))
                         lens))]
-        (if (and (= new cur) (= lens' lens)) out (recur (inc round) new lens'))))))
+        (if (and (= new cur) (= lens' lens)) [cur lens] (recur (inc round) new lens'))))))
+
+(defn- loop-rng
+  "Settle the loop's variables, then walk its body once with them."
+  [node env]
+  (let [bs (:bindings node)
+        env (bind-all env bs)
+        inits (mapv #(get-in env [:r (:id %)]) bs)
+        [rs lens] (if (>= *settling* max-settling)
+                    [(mapv #(when (= :long (:type (:init %))) full) bs) (mapv (constantly nil) bs)]
+                    (binding [*facts* nil *settling* (inc *settling*)]
+                      (settle node env inits)))]
+    (rng (:body node) (loop-env env bs rs lens))))
 
 (defn rng
-  "The interval of a long-valued node in env (nil otherwise), recording facts."
+  "The interval of a long-valued node in env (nil otherwise), recording facts
+  unless a loop is being settled, when only a long's interval is of use."
   [node env]
-  (case (:op node)
-    :const (simple-rng env node)
-    :local (simple-rng env node)
-    :let (let-rng node env)
-    :do (do (run! #(rng % env) (:statements node)) (rng (:ret node) env))
-    :if (let [{:keys [test then else]} node
-              _ (rng test env)
-              rt (rng then (narrow env test true))
-              re (rng else (narrow env test false))]
-          (when (= :long (:type node))
-            (join (when-not (= :never (:type then)) rt) (when-not (= :never (:type else)) re))))
-    :loop (loop-rng node env)
-    :recur (let [ids (get @*loopvars* (:loop-id node))]
-             (swap! *recurs* update (:loop-id node) conj
-                    {:r (mapv #(rng % env) (:args node))
-                     :len (mapv #(len-of env %) (:args node))
-                     :step (mapv #(step env %1 %2) (:args node) ids)
-                     :at (mapv #(get-in env [:r %]) ids)})
-             nil)
-    :prim (prim-rng node env)
-    :math (do (run! #(rng % env) (:args node)) nil)
-    :extern (do (run! #(rng % env) (:args node)) (when (= :long (:type node)) full))
-    :alength (do (rng (:arr node) env) (alen env (:arr node)))
-    :aget (do (rng (:arr node) env)
-              (index-facts! node env (rng (:idx node) env))
-              (elem-rng node))
-    :aset (let [_ (rng (:arr node) env)
-                ri (rng (:idx node) env)
-                rv (rng (:val node) env)]
-            (index-facts! node env ri)
-            (when (= :long (:type node)) rv))
-    :call (do (run! #(rng % env) (:args node)) (when (= :long (:type node)) full))
-    :new-array (do (rng (:len node) env) nil)
-    :aclone (do (rng (:arr node) env) nil)
-    nil))
+  (when (or *facts* (= :long (:type node)))
+    (case (:op node)
+      :const (simple-rng env node)
+      :local (simple-rng env node)
+      :let (rng (:body node) (bind-all env (:bindings node)))
+      :do (do (when *facts* (rngs (:statements node) env)) (rng (:ret node) env))
+      :if (let [{:keys [test then else]} node
+                _ (rng test env)
+                rt (rng then (narrow env test true))
+                re (rng else (narrow env test false))]
+            (when (= :long (:type node))
+              (join (when-not (= :never (:type then)) rt) (when-not (= :never (:type else)) re))))
+      :loop (loop-rng node env)
+      :recur (do (rngs (:args node) env) nil)
+      :prim (prim-rng node (rngs (:args node) env))
+      :math (do (rngs (:args node) env) nil)
+      (:extern :call) (do (when *facts* (rngs (:args node) env)) (when (= :long (:type node)) full))
+      :alength (do (rng (:arr node) env) (alen env (:arr node)))
+      :aget (do (when *facts*
+                  (rng (:arr node) env)
+                  (index-facts! node env (rng (:idx node) env)))
+                (elem-rng node))
+      :aset (do (when *facts*
+                  (rng (:arr node) env)
+                  (index-facts! node env (rng (:idx node) env)))
+                (let [rv (rng (:val node) env)] (when (= :long (:type node)) rv)))
+      :new-array (do (rng (:len node) env) nil)
+      :aclone (do (rng (:arr node) env) nil)
+      nil)))
 
 (defn analyze-fn
   "Facts for one function (the region's entry or a helper instance) with these
@@ -465,8 +484,7 @@
   array's length."
   [params body]
   (let [arrays (mapv :id (filter #(ast/array-type? (:type %)) params))]
-    (binding [*facts* (atom {}) *recurs* (atom {}) *needs* (atom {}) *rels* (atom #{})
-              *loopvars* (atom {})
+    (binding [*facts* (atom {}) *needs* (atom {}) *rels* (atom #{})
               *params* (set arrays)
               *scalars* (set (map :id (filter #(= :long (:type %)) params)))]
       (rng body {:r {} :ub {} :len-of {} :alen {}})

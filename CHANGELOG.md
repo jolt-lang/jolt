@@ -123,6 +123,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Native regions compile in time that follows their size, not their nesting.**
+  Each further level of nested loops made a `native` region take about five
+  times longer to compile, ten with a long accumulator per level; seven nested
+  `dotimes` took 9 s and now take 10 ms. `quot` of `quot`, a `let` inside a
+  `let`'s init and a chain of recursive `defnative` helpers doubled per level,
+  and no longer do. A region with many arrays also compiles faster and in less
+  memory: its checks share the code that frees them, where each had its own
+  copy. A 14,000 character kernel goes from 25 s to 1.1 s (#2441).
 - **A literal of millions of elements compiles under the default stack limit.**
   `eval` of a quoted list, vector, set, map or `java.util` collection, or of a
   constant collection literal, used stack for each element and threw

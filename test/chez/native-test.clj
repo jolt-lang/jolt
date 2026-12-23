@@ -535,8 +535,9 @@
 ;; symbolic bounds: an index bounded by a long parameter, by another array's
 ;; length, or by a length minus a constant (scriptc's bytes-loop-versions). The
 ;; guard compares the bound with the array's length once, at the entry.
-(defn- fast-of [params body]
-  (fast-copy (emit/emit-region (mem/check-region (ast/analyze-region params body)) "jn_x")))
+(defn- c-of [params body]
+  (emit/emit-region (mem/check-region (ast/analyze-region params body)) "jn_x"))
+(defn- fast-of [params body] (fast-copy (c-of params body)))
 (defn- no-checks [label params body]
   (let [fast (fast-of params body)]
     (check-eq (str label ": a guard picks a fast copy") (some? fast) true)
@@ -638,6 +639,83 @@
            '((sum3 xs))
            [[(da 1 2 3)] [(da 1 2)] [(da 1 2 3 4)]])
 
+;; Compile time grows with a region's size, not with how deep it nests (#2441).
+;; An analysis that repeats a level's work multiplies per level, so at these
+;; depths it would run for years: a row that finishes at all is linear enough,
+;; and no time ratio is measured. Each shape repeats through its own path.
+(defn- nested [k leaf level] (reduce (fn [in i] (level in i)) leaf (range k)))
+(defn- jn [i] (symbol (str "j" i)))
+(def nested-params '[^long n ^doubles a ^bytes b])
+(def nested-shapes
+  {"dotimes" (fn [k] (nested k '(aset a (+ (* j0 n) (rem j1 n)) 1.0)
+                             (fn [in i] (list 'dotimes [(jn i) 'n] in))))
+   "a long accumulator per level"
+   (fn [k] (nested k '(aget b (rem j0 7))
+                   (fn [in i] (list 'loop [(jn i) 0 's 0]
+                                    (list 'if (list '< (jn i) 'n)
+                                          (list 'recur (list 'inc (jn i)) (list '+ 's in)) 's)))))
+   "one long accumulator through triangular loops"
+   (fn [k] (nested k '(+ s (aget b (rem j0 7)))
+                   (fn [in i] (let [top (= i (dec k))]
+                                (list 'loop [(jn i) (if top 0 (list 'inc (jn (inc i)))) 's (if top 0 's)]
+                                      (list 'if (list '< (jn i) 'n)
+                                            (list 'recur (list 'inc (jn i)) in) 's))))))
+   "a loop on another's exit path"
+   (fn [k] (nested k 1 (fn [in i] (list 'loop [(jn i) 0]
+                                        (list 'if (list '< (jn i) 'n) (list 'recur (list 'inc (jn i))) in)))))
+   "a loop in a loop's init"
+   (fn [k] (nested k 1 (fn [in i] (list 'loop [(jn i) in]
+                                        (list 'if (list '< (jn i) 'n) (list 'recur (list 'inc (jn i))) (jn i))))))
+   "quot of quot" (fn [k] (nested k 'n (fn [in _] (list 'quot in 3))))
+   "let in a let's init" (fn [k] (nested k 'n (fn [in _] (list 'let ['x in] '(bit-xor x 1)))))})
+(doseq [[label shape] nested-shapes]
+  (check-eq (str "nested 40 deep compiles: " label)
+            (deref (future (string? (c-of nested-params [(shape 40)]))) 60000 :timed-out)
+            true))
+
+;; skipping the inner loops while an outer one settles loses no fact
+(no-checks "five nested loops over a parameter's length" '[^doubles xs]
+           '((let [n (alength xs)]
+               (dotimes [i n] (dotimes [j n] (dotimes [k n] (dotimes [l n] (dotimes [m n]
+                 (aset xs i (+ (aget xs j) (* (aget xs k) (aget xs l) (aget xs m)))))))))
+               0.0)))
+(no-checks "a byte sum over three nested loops" '[^bytes bs]
+           '((loop [i 0 s 0]
+               (if (< i 10)
+                 (recur (inc i) (+ s (loop [j 0 t 0]
+                                       (if (< j 10)
+                                         (recur (inc j) (+ t (loop [k 0 u 0]
+                                                               (if (< k (alength bs)) (recur (inc k) (+ u (aget bs k))) u))))
+                                         t))))
+                 (double s)))))
+;; the code in a loop variable's init has facts too, whatever its type
+(no-checks "a loop inside a double loop variable's init" '[^doubles xs]
+           '((loop [i 0 t (loop [j 0 s 0.0] (if (< j (alength xs)) (recur (inc j) (+ s (aget xs j))) s))]
+               (if (< i 3) (recur (inc i) (* t 2.0)) t))))
+;; past the depth the analysis follows a loop's value, it assumes any long
+(let [body '((loop [i 0 s 0]
+               (if (< i n)
+                 (recur (inc i)
+                        (loop [j i s s]
+                          (if (< j n)
+                            (recur (inc j)
+                                   (loop [k j s s]
+                                     (if (< k n)
+                                       (recur (inc k)
+                                              (loop [l k s s]
+                                                (if (< l n)
+                                                  (recur (inc l)
+                                                         (loop [m l s s]
+                                                           (if (< m n)
+                                                             (recur (inc m) (+ s (* m x)))
+                                                             s)))
+                                                  s)))
+                                       s)))
+                            s)))
+                 s)))]
+  (check-run "one accumulator through five triangular loops" '[^long n ^long x] body
+             [[0 1] [4 3] [6 1] [5 4611686018427387904]]))
+
 ;; a user macro expands inside the region; its syntax-quoted output names
 ;; clojure.core/let and clojure.core/* which the region reads unqualified
 (defmacro sq [x] `(let [v# ~x] (* v# v#)))
@@ -728,6 +806,26 @@
 (defnative even-steps [n] (if (zero? n) 0 (odd-steps (dec n))))
 (defnative odd-steps [n] (if (zero? n) 1 (even-steps (dec n))))
 (check-run "a hinted recursive helper still checks" '[^double x] '((halve-to x 1.0)) [[10.0] [0.5]] :raw true)
+;; each helper's result type is solved by re-analyzing its body; the helpers it
+;; calls are not redone with it, or a chain of these would double per link (#2441)
+(defnative chain0 [n] (if (< n 2) n (chain0 (- n 1))))
+(defmacro def-chain [k]
+  `(do ~@(for [i (range 1 (inc k))]
+           (let [self (symbol (str "chain" i)) below (symbol (str "chain" (dec i)))]
+             (list `defnative self '[n]
+                   (list 'if '(< n 1) 1 (list '+ (list self '(- n 1)) (list below '(- n 1)))))))))
+(def-chain 40)
+(check-eq "a chain of 40 recursive helpers compiles"
+          (deref (future (string? (c-of '[^long n] '((chain40 n))))) 60000 :timed-out) true)
+(check-run "a chain of recursive helpers" '[^long n] '((chain3 n)) [[0] [1] [5]] :raw true)
+;; a helper typed while its caller's type was still a guess is redone with it
+(declare ring-b ring-c)
+(defnative ring-a [n] (if (zero? n) 0.5 (ring-b (dec n))))
+(defnative ring-b [n] (if (zero? n) 1.5 (+ (ring-c (dec n)) (chain0 n))))
+(defnative ring-c [n] (if (< n 1) 2.5 (if (= 0 (rem n 2)) (ring-a (dec n)) (ring-b (dec n)))))
+(check-run "a ring of helpers beside a chain" '[^long n]
+           '((+ (ring-a n) (ring-c (+ n 1)) (chain2 n))) [[0] [1] [6]] :raw true)
+
 (check-run "mutual recursion between helpers is inferred" '[^long n] '((+ (even-steps n) (odd-steps n))) [[0] [7]] :raw true)
 
 ;; recursion deeper than the thread's C stack raises StackOverflowError, as the
@@ -1009,9 +1107,6 @@
 ;; (jolt.native.stack) live in a frame buffer: no calloc, no free. The tracker
 ;; would count a free of one as a bad free.
 
-(defn- c-of [params body]
-  (emit/emit-region (mem/check-region (ast/analyze-region params body)) "jn_x"))
-
 (defn- stack-arrays [src] (count (re-seq #"_buf\[" src)))
 
 (check-eq "a temporary per iteration is not heap-allocated"
@@ -1038,6 +1133,18 @@
           (stack-arrays (c-of '[^doubles xs ^boolean c]
                               '((let [a (if c (double-array 3) (aclone xs))] (aget a 0)))))
           0)
+;; the frees a failing check owes are written once per array, at the function's
+;; end: inlined at each check they made the C of a real kernel 1.3 MB (#2441)
+(let [names (mapv #(symbol (str "a" %)) (range 30))
+      body [(list 'let (vec (mapcat (fn [a] [a '(double-array n)]) names))
+                  (cons 'do (map (fn [a] (list 'aset a 'k 1.0)) names))
+                  (list '+ (list 'aget 'a0 'k) (list 'aget 'a29 'k)))]
+      entry (let [src (c-of '[^long n ^long k] body)] (subs src (str/index-of src "double jn_x(")))]
+  ;; the frees on the way out, and one shared exit per array
+  (check-eq "thirty arrays and their checks share their failure exits"
+            (count (re-seq #"JN_FREE\(" entry)) 60)
+  (check-run "a failure frees the arrays made so far" '[^long n ^long k] body
+             [[3 1] [3 3] [3 -1] [-1 0] [0 0]]))
 (check-eq "a size past the cap stays on the heap"
           (stack-arrays (c-of '[] '((let [a (double-array 300)] (aget a 0))))) 0)
 
