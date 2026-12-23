@@ -908,6 +908,18 @@
   `(do ~@(for [i (range 1 (inc k))]
            (list `defnative (symbol (str "take" i)) '[a] (list (symbol (str "take" (dec i))) 'a)))))
 (def-takes 80)
+;; a docstring before the parameters, as defn takes one
+(defnative ^double doc-half "Half of x." [x] (/ x 2.0))
+(defnative doc-on "One body per platform." [x] (on :default (* x 3)))
+(defnative no-doc [x y] "a string body is not a docstring" (+ x y))
+(check-eq "defnative's docstring and arglists are the var's"
+          (mapv (comp (juxt :doc :arglists) meta) [#'doc-half #'doc-on #'no-doc])
+          '[["Half of x." ([x])] ["One body per platform." ([x])] [nil ([x y])]])
+(check-run "documented helpers" '[^double x ^long n] '((+ (doc-half x) (doc-on n))) [[3.0 2]] :raw true)
+(check-eq "defnative without a parameter vector is refused"
+          (try (macroexpand-1 '(jolt.native/defnative nope "Doc only.")) :accepted
+               (catch Throwable e (boolean (re-find #"nope: expected a parameter vector" (str (.getMessage e) (some-> (.getCause e) .getMessage))))))
+          true)
 (check-run "an array taken through 80 helpers" '[^long n] '((alength (take80 (double-array n)))) [[4]] :raw true)
 
 (check-run "mutual recursion between helpers is inferred" '[^long n] '((+ (even-steps n) (odd-steps n))) [[0] [7]] :raw true)
