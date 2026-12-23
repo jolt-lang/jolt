@@ -1,0 +1,55 @@
+name: rerun unacquired
+
+# When GitHub's macOS pool is short, a queued job is dropped after ~15 minutes
+# with "The job was not acquired by Runner of type hosted even after multiple
+# attempts", having run no step, and its run fails. That was 23 of the 24 flake
+# failures in the 100 runs before this was added. This reruns such a job, and
+# only such a job: one that got a runner and failed is left alone.
+on:
+  workflow_run:
+    workflows: [flake, tests]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  rerun:
+    name: Rerun a job that never got a runner
+    # A run a newer push superseded concludes as cancelled, not failure. The
+    # first attempt and three reruns.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Find the job and rerun it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          job=""
+          for id in $(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+                        --jq '.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0) | .id'); do
+            n=$(gh api "repos/$REPO/check-runs/$id/annotations" \
+                  --jq '[.[] | select(.message | startswith("The job was not acquired by Runner"))] | length')
+            if [ "$n" -gt 0 ]; then job=$id; break; fi
+          done
+          if [ -z "$job" ]; then echo "every job in run $RUN_ID got a runner"; exit 0; fi
+
+          # A rerun joins its workflow's concurrency group, where one for an old
+          # commit would cancel the run of a newer one. The newer run covers it.
+          head=$(gh api "repos/$HEAD_REPO/git/ref/heads/$HEAD_BRANCH" --jq .object.sha || true)
+          if [ "$head" != "$HEAD_SHA" ]; then
+            echo "$HEAD_BRANCH has moved past $HEAD_SHA, not rerunning"; exit 0
+          fi
+          # One at a time: another job in the same state is found when this
+          # attempt completes.
+          echo "rerunning job $job of run $RUN_ID"
+          gh api -X POST "repos/$REPO/actions/jobs/$job/rerun"
