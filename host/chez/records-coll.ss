@@ -843,6 +843,15 @@
          (or (reify-declares-class? (jreify-protos x) "clojure.lang.ISeq")
              (reify-class-isa? x "clojure.lang.ISeq")))
         (else #f)))
+;; A deftype, record or reify that is clojure.lang.Sequential: what nth and a
+;; destructure walk by its seq, and sequential?'s answer for one.
+(define (self-sequential? x)
+  (cond ((jrec? x) (and (jrec-type-isa? x "clojure.lang.Sequential") #t))
+        ((jreify? x)
+         (and (or (reify-declares-class? (jreify-protos x) "clojure.lang.Sequential")
+                  (reify-class-isa? x "clojure.lang.Sequential"))
+              #t))
+        (else #f)))
 (define (self-iseq-abstract-first x)
   (if (jrec? x)
       (jrec-abstract-method-error x "first")
