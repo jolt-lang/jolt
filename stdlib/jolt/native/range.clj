@@ -140,6 +140,21 @@
         ;; 2^(64-k) - 1, without forming 2^63 (k = 1), which would overflow
         [0 (bit-shift-right Long/MAX_VALUE (dec (rk 0)))]
         full))
+    ;; monotone in every operand: the bounds of the bounds
+    (:max :min :jmax :jmin)
+    (let [rs (mapv #(rng % env) (:args node))]
+      (cond (not= :long (:type node)) nil
+            (some nil? rs) full
+            :else (let [f (if (#{:max :jmax} (:prim node)) max min)]
+                    [(apply f (map first rs)) (apply f (map second rs))])))
+    ;; Long/MIN_VALUE wraps to itself under Math/abs (and overflows under abs),
+    ;; so only an operand proven above it is bounded
+    (:abs :jabs) (let [r (rng (first (:args node)) env)]
+           (cond (not= :long (:type node)) nil
+                 (or (nil? r) (= lmin (r 0))) full
+                 (>= (r 0) 0) r
+                 (<= (r 1) 0) [(- (r 1)) (- (r 0))]
+                 :else [0 (max (- (r 0)) (r 1))]))
     (:bit-or :bit-xor :bit-not :bit-shift-left :bit-shift-right)
     (do (run! #(rng % env) (:args node)) full)
     (do (run! #(rng % env) (:args node)) nil)))

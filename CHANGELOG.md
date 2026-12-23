@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AtomicReferenceArray`, `Thread/holdsLock`, `Executors/newThreadPerTaskExecutor`,
   `Properties.load` from a Reader or an InputStream, and `new clojure.lang.Cons`
   (#2386-#2389).
+- Native regions take `max`, `min` and `abs`, and `Math/max`, `Math/min` and
+  `Math/abs`, over longs or over doubles. Each answers as the same call does
+  outside a region, signed zeros and NaN included. `(abs Long/MIN_VALUE)`, a
+  bignum outside a region, throws "integer overflow" in one, as `(-
+  Long/MIN_VALUE)` does there (#2427).
 - `clojure.java.basis` reports the basis jolt resolved from deps.edn, and
   `clojure.repl.deps` loads, with `add-lib`/`add-libs`/`sync-deps` throwing that
   runtime dependency addition is unsupported (#2390).
