@@ -5,7 +5,16 @@ name: rerun unacquired
 # attempts", having run no step, and its run fails. That was 23 of the 24 flake
 # failures in the 100 runs before this was added. This reruns such a job, and
 # only such a job: one that got a runner and failed is left alone.
+#
+# Two passes, which never see the same run at the same time. A run that fails is
+# looked at as it completes, for its first three attempts; those reruns are back
+# to back, so a shortage of an hour takes them all. After that the hourly pass has
+# it: every run of the last two days that is on its fourth attempt or later and
+# still the newest for main or an open PR.
 on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
   workflow_run:
     workflows: [flake, tests]
     types: [completed]
@@ -14,42 +23,76 @@ permissions:
   actions: write
   checks: read
   contents: read
+  pull-requests: read
 
 jobs:
   rerun:
     name: Rerun a job that never got a runner
     # A run a newer push superseded concludes as cancelled, not failure. The
-    # first attempt and three reruns.
-    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 4
+    # first attempt and three reruns; the hourly pass takes it from there.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 4)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Find the job and rerun it
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          MAIN: ${{ github.event.repository.default_branch || 'main' }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          job=""
-          for id in $(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
-                        --jq '.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0) | .id'); do
-            n=$(gh api "repos/$REPO/check-runs/$id/annotations" \
-                  --jq '[.[] | select(.message | startswith("The job was not acquired by Runner"))] | length')
-            if [ "$n" -gt 0 ]; then job=$id; break; fi
-          done
-          if [ -z "$job" ]; then echo "every job in run $RUN_ID got a runner"; exit 0; fi
+          # One job of a run at a time: another in the same state is found when
+          # this attempt completes, or an hour later.
+          rerun_unacquired() {
+            # set -e is off in a function called with ||, so each call says so
+            local run=$1 ids id n
+            ids=$(gh api --paginate "repos/$REPO/actions/runs/$run/jobs?per_page=100" \
+                    --jq '.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0) | .id') || return 1
+            for id in $ids; do
+              n=$(gh api "repos/$REPO/check-runs/$id/annotations" \
+                    --jq '[.[] | select(.message | startswith("The job was not acquired by Runner"))] | length') || return 1
+              if [ "$n" -gt 0 ]; then
+                echo "rerunning job $id of run $run"
+                gh api -X POST "repos/$REPO/actions/jobs/$id/rerun"
+                return
+              fi
+            done
+            echo "every job in run $run got a runner"
+          }
 
           # A rerun joins its workflow's concurrency group, where one for an old
           # commit would cancel the run of a newer one. The newer run covers it.
-          head=$(gh api "repos/$HEAD_REPO/git/ref/heads/$HEAD_BRANCH" --jq .object.sha || true)
-          if [ "$head" != "$HEAD_SHA" ]; then
-            echo "$HEAD_BRANCH has moved past $HEAD_SHA, not rerunning"; exit 0
+          if [ -n "$RUN_ID" ]; then
+            head=$(gh api "repos/$HEAD_REPO/git/ref/heads/$HEAD_BRANCH" --jq .object.sha || true)
+            if [ "$head" != "$HEAD_SHA" ]; then
+              echo "$HEAD_BRANCH has moved past $HEAD_SHA, not rerunning"; exit 0
+            fi
+            rerun_unacquired "$RUN_ID"
+            exit 0
           fi
-          # One at a time: another job in the same state is found when this
-          # attempt completes.
-          echo "rerunning job $job of run $RUN_ID"
-          gh api -X POST "repos/$REPO/actions/jobs/$job/rerun"
+
+          # The commits still worth a runner: main's head and each open PR's.
+          live=$(gh api "repos/$REPO/git/ref/heads/$MAIN" --jq .object.sha
+                 gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.sha')
+          since=$(date -u -d '2 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          status=0
+          for workflow in flake.yml tests.yml; do
+            # The API lists the newest run first, so the first one for a commit
+            # is its latest. GitHub refuses a run's 51st attempt.
+            runs=$(gh api --paginate "repos/$REPO/actions/workflows/$workflow/runs?created=>=$since&per_page=100" \
+                     --jq '.workflow_runs[] | "\(.head_sha) \(.id) \(.run_attempt) \(.conclusion)"' \
+                   | awk '!seen[$1]++')
+            while read -r sha run attempt conclusion; do
+              [ "$conclusion" = failure ] && [ "$attempt" -ge 4 ] && [ "$attempt" -lt 50 ] || continue
+              grep -qxF "$sha" <<<"$live" || continue
+              # one run that cannot be rerun does not keep the others from it
+              rerun_unacquired "$run" || { echo "::warning::could not rerun run $run"; status=1; }
+            done <<<"$runs"
+          done
+          exit $status
