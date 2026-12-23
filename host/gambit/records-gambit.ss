@@ -1909,6 +1909,18 @@
          (reify-class-isa? x "clojure.lang.ISeq")))
     (else #f)))
 
+(define (self-sequential? x)
+  (cond
+    ((jrec? x)
+     (and (jrec-type-isa? x "clojure.lang.Sequential") #t))
+    ((jreify? x)
+     (and (or (reify-declares-class?
+                (jreify-protos x)
+                "clojure.lang.Sequential")
+              (reify-class-isa? x "clojure.lang.Sequential"))
+          #t))
+    (else #f)))
+
 (define (self-iseq-abstract-first x)
   (if (jrec? x)
       (jrec-abstract-method-error x "first")
@@ -3247,7 +3259,9 @@
                   proto
                   "clojure.core.protocols/InternalReduce")
             (set! reduce-internal-ext? #t))
-          (set! jolt-reduce-ext coll-reduce-ext)))))))
+          (set! jolt-reduce-ext coll-reduce-ext)))
+       (set! coll-reduce-verdicts (make-vector reduce-kinds #f))
+       (set! kv-reduce-verdicts (make-vector reduce-kinds #f))))))
 
 (def-var!
   "clojure.core"
@@ -3271,7 +3285,54 @@
         (else #f))
       (and any? (protocol-resolve proto method v))))
 
+(define reduce-kinds (fx+ 7 sk-count))
+
+(define coll-reduce-verdicts (make-vector reduce-kinds #f))
+
+(define kv-reduce-verdicts (make-vector reduce-kinds #f))
+
+(define-syntax reduce-kind
+  (syntax-rules ()
+    ((_ x)
+     (cond
+       ((cseq? x) (fx+ 7 (cseq-kind x)))
+       ((pmap? x) (if (pmap-array? x) 0 1))
+       ((pset? x) 2)
+       ((jolt-lazyseq? x) 3)
+       ((string? x) 4)
+       ((empty-list-t? x) 5)
+       ((jolt-nil? x) 6)
+       (else #f)))))
+
+(define-syntax reduce-verdict
+  (syntax-rules ()
+    ((_ verdicts resolve coll)
+     (let ((k (reduce-kind coll))
+           (vs verdicts)
+           (epochs (fx+ jolt-proto-epoch jch-graph-epoch)))
+       (if (not k)
+           (resolve coll)
+           (let ((e (vector-ref vs k)))
+             (if (and e (fx=? (car e) epochs))
+                 (cdr e)
+                 (reduce-verdict-add! vs k epochs (resolve coll)))))))))
+
+(define (reduce-verdict-add! vs k epochs m)
+  (let ((e (cons epochs m)))
+    (when jolt-mt? (memory-order-release))
+    (vector-set! vs k e)
+    m))
+
 (define (coll-reduce-ext coll)
+  (reduce-verdict
+    coll-reduce-verdicts
+    coll-reduce-resolve
+    coll))
+
+(define (kv-reduce-ext coll)
+  (reduce-verdict kv-reduce-verdicts kv-reduce-resolve coll))
+
+(define (coll-reduce-resolve coll)
   (and (not (pvec? coll))
        (let ((m (reduce-impl-for
                   "clojure.core.protocols/CollReduce"
@@ -3304,7 +3365,7 @@
              (run (jolt-seq (seq-more s)) f (seq-first s)))))
       ((coll f init) (run (jolt-seq coll) f init)))))
 
-(define (kv-reduce-ext coll)
+(define (kv-reduce-resolve coll)
   (and (not (pmap? coll))
        (not (pvec? coll))
        (let ((m (reduce-impl-for

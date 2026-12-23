@@ -478,8 +478,7 @@
             ((jolt-queue? x) #t)
             ;; a deftype or reify is sequential? only as it is Sequential, which
             ;; ISeq is not: the overlay's (seq? x) arm would say a seq type is
-            ((jrec? x) (and (not (jrec-record? x)) (jrec-type-isa? x "clojure.lang.Sequential") #t))
-            ((jreify? x) (reify-iface-pred? x "clojure.lang.Sequential"))
+            ((or (jrec? x) (jreify? x)) (self-sequential? x))
             ((or (pmap? x) (pset? x) (string? x) (symbol-t? x) (keyword-t? x)
                  (number? x) (char? x) (boolean? x) (jolt-nil? x) (procedure? x))
              #f)

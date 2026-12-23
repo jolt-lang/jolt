@@ -72,6 +72,26 @@
            :jvm "\"user$evalN$fn__N$G__N__N\""
            :jolt "\"user$kd_pfc\""}
    :note "Every other fn's class follows the JVM's Compiler naming; only the counters differ there (the :prose entry on generated class names)."}
+  ;; jolt's subvec is a slice of the same trie, so a transient over one is the
+  ;; vector's own.
+  {:category :permissive
+   :behavior "(transient (subvec v i)), and what builds through one"
+   :jvm "throws: APersistentVector$SubVector is no IEditableCollection"
+   :jolt "a transient vector over the slice"
+   :check {:expr "(persistent! (conj! (transient (subvec [1 2 3] 1)) 4))"
+           :jvm "throws ClassCastException"
+           :jolt "[2 3 4]"}
+   :note "update-vals over a subvec still answers a map, as on the JVM."}
+  ;; map's step over an unchunked seq that threw. The JVM's LazySeq has dropped
+  ;; its fn by then, so realizing it again ends the seq there; jolt keeps the fn
+  ;; and runs it again, so the failure shows every time rather than once.
+  {:category :strictness
+   :behavior "realizing a map over a list again after its fn threw partway"
+   :jvm "the seq ends before the element that threw"
+   :jolt "the fn runs again, and throws again"
+   :check {:expr "(let [n (atom 0) s (map (fn [x] (swap! n inc) (if (= x 3) (throw (ex-info \"x\" {})) x)) (list 0 1 2 3 4)) go (fn [] (try (vec (doall s)) (catch Exception _ :threw)))] [(go) (go) @n])"
+           :jvm "[:threw [0 1 2] 4]"
+           :jolt "[:threw :threw 5]"}}
   ;; A namespace-qualified constructor head. Compiler.macroexpand1 desugars
   ;; (Name. …) from the symbol's NAME alone, so (other.ns/Name. 1) becomes
   ;; (new Name 1) and the namespace is dropped. jolt reads that head as the
