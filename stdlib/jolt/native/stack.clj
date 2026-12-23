@@ -83,11 +83,6 @@
        (= :const (:op (:len node)))
        (<= 0 (:val (:len node)) max-elems)))
 
-(defn- nodes [node]
-  (tree-seq map? (fn [n] (filter map? (concat (vals n) (mapcat #(when (sequential? %) %) (vals n))
-                                              (keep :init (:bindings n)))))
-            node))
-
 (defn- settle
   "Drop a stack site from every holder that also holds a heap one, until none
   does: a name is freed or not as a whole."
@@ -107,7 +102,7 @@
   can be plain C locals. Anything else that reads the array (a helper call,
   aclone) needs it in memory."
   [body srcs sites]
-  (let [uses (for [n (nodes body)
+  (let [uses (for [n (ast/nodes body)
                    :let [op (:op n)]
                    arr (case op
                          (:aget :aset :alength :aclone) [(:arr n)]
@@ -136,7 +131,7 @@
     ;; twice: a loop variable's sources include what its recurs pass, which the
     ;; first walk only learns after the uses that read it
     (dotimes [_ 3] (escape! (walk body)))
-    (let [cands (into {} (map (fn [n] [(:id n) (:val (:len n))])) (filter candidate? (nodes body)))
+    (let [cands (into {} (map (fn [n] [(:id n) (:val (:len n))])) (filter candidate? (ast/nodes body)))
           stack (loop [st (settle (apply disj (set (keys cands)) @*escapes*) @*srcs*)]
                   ;; over the frame budget: the largest site goes to the heap
                   (if (> (reduce + 0 (map cands st)) max-frame-elems)
@@ -158,7 +153,7 @@
   (let [calls (into {} (for [inst instances]
                          [(:iid inst)
                           (set (keep #(when (= :call (:op %)) (:instance %))
-                                     (mapcat nodes (cons (:body inst) (map :body (:variants inst))))))]))
+                                     (mapcat ast/nodes (cons (:body inst) (map :body (:variants inst))))))]))
         reach (fn [iid] (loop [seen #{} todo (vec (calls iid))]
                           (if-let [x (peek todo)]
                             (if (seen x) (recur seen (pop todo))

@@ -351,13 +351,16 @@
   body, the owned values to free before it returns."
   [region]
   (let [[insts takes]
-        (loop [takes {} n 0]
-          (let [checked (binding [*takes* takes] (mapv check-instance (:instances region)))
-                takes' (into {} (map (fn [[i t]] [(:iid i) t]) checked))]
-            (cond
-              (= takes' takes) [(mapv first checked) takes']
-              (> n 64) (throw (ex-info "native: which arguments the helpers take did not settle after 64 rounds"
-                                       {:instances (count (:instances region))}))
-              :else (recur takes' (inc n)))))
+        ;; callees come after their callers, so checking last first settles
+        ;; most regions in one round. An argument once taken stays taken, so
+        ;; the rounds end.
+        (loop [takes {}]
+          (let [[insts takes'] (reduce (fn [[insts takes] inst]
+                                         (let [[i t] (binding [*takes* takes] (check-instance inst))]
+                                           [(cons i insts) (assoc takes (:iid i) t)]))
+                                       [() takes] (rseq (:instances region)))]
+            (if (= (update-vals takes' :positions) (update-vals takes :positions))
+              [(vec insts) takes']
+              (recur takes'))))
         [body delete] (binding [*takes* takes] (check-body (:body region) nil))]
     (assoc region :body body :delete delete :instances insts :takes takes)))
