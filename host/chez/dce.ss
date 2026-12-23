@@ -354,6 +354,19 @@
     ;; through inst-ms, so fs/set-last-modified-time with an Instant needs it
     "clojure.core/inst-ms"))
 
+;; Defs of other namespaces that the runtime .ss shims call by name, per
+;; namespace. Such a namespace is not in every program, so its defs are not
+;; roots of every shake: dce-build-graph gates them on the namespace, and once
+;; it is live (dce-reach) they are roots. process.ss's poller bridges take
+;; jolt.io-poller as loaded once wait-ready is bound, then call cancel! and
+;; forget!; a shake that kept wait-ready (jolt.socket calls it) and dropped
+;; cancel! made each close of a child's pipe raise "Attempting to call unbound
+;; fn". run-dce-refs.ss checks that each shim reference into a namespace listed
+;; here is listed.
+(define dce-runtime-gated-roots
+  '(("jolt.io-poller"
+     "jolt.io-poller/wait-ready" "jolt.io-poller/cancel!" "jolt.io-poller/forget!")))
+
 ;; --- reading a minted blob (prelude.ss) into records ------------------------
 ;; The prelude is a flat list of (guard CLAUSE (def-var! "ns" "name" V)) forms (+ the
 ;; occasional side-effecting init). Read each with Chez `read` so it joins the graph
@@ -668,12 +681,15 @@
 ;; load-time var lookups still find every def they name.
 ;; inline-spliced-fqns is host-contract.ss; loaded well before build.ss loads this.
 ;; A gated record's refs are not roots here: they go into GATED, ns -> refs,
-;; for dce-reach to add once the namespace is live.
+;; for dce-reach to add once the namespace is live. dce-runtime-gated-roots
+;; start GATED the same way.
 (define (dce-build-graph records entry-main)
   (let ((edges (make-hashtable string-hash string=?))
         (gated (make-hashtable string-hash string=?))
         (roots (append (dce-data-reader-roots)
                        (cons entry-main dce-runtime-core-roots))))
+    (for-each (lambda (e) (hashtable-set! gated (car e) (cdr e)))
+              dce-runtime-gated-roots)
     (for-each (lambda (r)
                 (cond
                   ((dce-rec-gate-ns r)

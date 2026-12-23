@@ -627,5 +627,49 @@
   (gate-check "init-runs: a fn in it only binds" (runs? "(def ^{:test (fn [] (eval 1))} y 1)") #f)
   (gate-check "init-runs: nor does a type tag" (runs? "(def ^String y (fn [] 1))") #f))
 
+;; --- dce-runtime-gated-roots ----------------------------------------------------
+;; The dce-runtime-core-roots guard, for the namespaces dce-runtime-gated-roots
+;; lists: a shim reference into one of them must be one of its listed roots.
+(let ((rooted (make-hashtable string-hash string=?)))
+  (for-each (lambda (e) (for-each (lambda (r) (hashtable-set! rooted r #t)) (cdr e)))
+            dce-runtime-gated-roots)
+  (for-each
+    (lambda (file)
+      (for-each
+        (lambda (ref)
+          (when (assoc (or (dce-fqn-ns ref) "") dce-runtime-gated-roots)
+            (gate-check (string-append "gated-root: " ref " (" file ")")
+                        (hashtable-ref rooted ref #f) #t)))
+        (dce-shim-core-fn-refs file)))
+    (dce-shim-files)))
+
+;; A program that reaches only wait-ready (as jolt.socket does) keeps cancel!,
+;; forget! and what they call, since process.ss calls them by name once
+;; wait-ready is bound. A program that never reaches the poller keeps none of it.
+(let* ((rec (lambda (fqn refs) (dce-rec #f fqn refs (string-append "(" fqn ")"))))
+       (poller (list (rec "jolt.io-poller/wait-ready" '())
+                     (rec "jolt.io-poller/cancel!" '("jolt.io-poller/cancel-table!"))
+                     (rec "jolt.io-poller/cancel-table!" '())
+                     (rec "jolt.io-poller/forget!" '())
+                     (rec "jolt.io-poller/unused" '())))
+       (kept (lambda (main-refs)
+               (let-values (((core-strs app-strs dc)
+                             (dce-shake '() (cons (rec "gate.app/-main" main-refs) poller)
+                                        "gate.app/-main" '())))
+                 app-strs)))
+       (kept? (lambda (strs fqn) (and (member (string-append "(" fqn ")") strs) #t))))
+  (let ((strs (kept '("jolt.io-poller/wait-ready"))))
+    (gate-check "gated-root: reaching wait-ready keeps cancel!"
+                (kept? strs "jolt.io-poller/cancel!") #t)
+    (gate-check "gated-root: ...and what cancel! calls"
+                (kept? strs "jolt.io-poller/cancel-table!") #t)
+    (gate-check "gated-root: ...and forget!"
+                (kept? strs "jolt.io-poller/forget!") #t)
+    (gate-check "gated-root: ...but not a poller def nothing names"
+                (kept? strs "jolt.io-poller/unused") #f))
+  (gate-check "gated-root: a program that never reaches the poller keeps none of it"
+              (kept? (kept '()) "jolt.io-poller/cancel!") #f))
+
+
 (gate-summary "dce-refs")
 
