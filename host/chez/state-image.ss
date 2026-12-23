@@ -543,6 +543,15 @@
                          (string=? (substring n 0 9) "chez-jrec"))))))))
 (define (legacy-ref-val x)
   ((record-accessor (record-rtd x) 0) x))
+;; The producer an image names, or its refusal: a seq left holding the name would
+;; fail only when something walked it.
+(define (image-lazy-producer name)
+  (and (symbol? name)
+       (or (lazy-src-proc-of name)
+           (jolt-throw (jolt-ex-info (string-append "image: no lazy seq producer " (symbol->string name)
+                                                    " in this jolt")
+                                     empty-pmap)))))
+
 ;; A throwable from a format <= 16 image: the v1 layout (class-name message cause
 ;; data error-offset, format <= 8) or v2 (the same and a capture). Their uids
 ;; are retired, so the fasl materializes the old rtd and the instance answers #f
@@ -1586,7 +1595,7 @@
                              ;; run (jolt-a6k2).
                              ((and (lazy-src? x)
                                    (if restore?
-                                       (lazy-src-proc-of (lazy-src-fn x))
+                                       (image-lazy-producer (lazy-src-fn x))
                                        (lazy-src-name-of (lazy-src-fn x))))
                               => (lambda (swapped)
                                    (if rebuild?

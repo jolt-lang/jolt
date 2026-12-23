@@ -38,6 +38,18 @@
 ;; so every run of this file picked the identical name and two concurrent runs
 ;; deleted each other's image ("image: no such file", from whichever lost).
 (define tmp (string-append (host-temp-dir) "/jolt-image-test-" (number->string (get-process-id)) ".jimg"))
+
+;; An image names the producer of an unwalked lazy seq, so a name once released
+;; keeps answering. These are 0.8.35's; add a release's new ones, drop none.
+(for-each (lambda (name) (ok (format "lazy producer ~a still resolves" name) (procedure? (lazy-src-proc-of name))))
+  '(array-seq concat concat-inner concat-more concat2 cons-tail cycle drop drop-while empty filter filter-chunk filter-more hamt-chunk hamt-chunk-resume indexed-rseq iterate map-chunk map-more map1 mapN mapN-more mapcat mapcat-seq partition partition-more queue-walk range range-from remove remove-chunk remove-more repeat repeat-val rest sorted-walk sqcat-tail str-seq take take-walk take-while take-while-top vec-rseq))
+(ok "a lazy producer this jolt lacks is refused by name"
+  (guard (e (#t (string=? "image: no lazy seq producer nope in this jolt"
+                          (jolt-invoke1 (var-deref "clojure.core" "ex-message") (jolt-unwrap-throw e)))))
+    (image-lazy-producer 'nope) #f))
+(ok "a 0.8.35 partition tail starts from the partition before it"
+  (equal? '((3 4) (5 6))
+          (map seq->list (seq->list ((lazy-src-proc-of 'partition-more) '(2 2 #f #f) (list->cseq '(1 2 3 4 5 6)))))))
 (define refstub-tmp (string-append (host-temp-dir) "/jolt-image-refstub-" (number->string (get-process-id)) ".txt"))
 (define (cleanup!) (when (file-exists? tmp) (delete-file tmp)))
 

@@ -446,6 +446,12 @@
   (register-lazy-src! 'partition-next
     (lambda (shape s)
       (partition-walk (car shape) (cadr shape) (caddr shape) (cadddr shape) s))))
+;; What an image from 0.8.35 or before names: S is the partition's start, not yet
+;; advanced.
+(register-lazy-src! 'partition-more
+  (lambda (shape s)
+    (partition-walk (car shape) (cadr shape) (caddr shape) (cadddr shape)
+                    (jolt-seq (advance-by (cadr shape) s)))))
 (define jolt-partition
   (case-lambda
     ((n coll) (partition-src n n #f #f coll))
