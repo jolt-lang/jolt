@@ -159,7 +159,7 @@
         ((jolt-truthy? (instance-check sym x)) x)
         (else (throw-no-ctor fqn))))
 (define (ctor-collection? x)
-  (or (pvec? x) (cseq? x) (jolt-lazyseq? x) (pset? x)
+  (or (pvec? x) (cseq? x) (jolt-lazyseq? x) (pset? x) (al-family? x)
       (let ((k (jutil-coll-kind x)))
         (if k
             (not (eq? k 'map))
