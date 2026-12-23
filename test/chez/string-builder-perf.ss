@@ -107,29 +107,42 @@
 
 ;; Building costs a copy of each char, not three. Chez strings are four bytes a
 ;; char, and a buffer that copied each piece in, grew by copying and copied out at
-;; toString took 2.4x a join of the same pieces (100 40-char pieces, built 2000
-;; times: 140ms against 58ms). The builder joins its pending pieces once at
-;; toString. Measured against clojure.string/join over the same pieces (whose seq
-;; walk and per-element render are most of its cost), a build reads ~0.49x and the
-;; copying buffer read ~0.92x, so the bar sits between them. A ratio in one
-;; process, so a loaded machine moves both sides.
-(define medium-piece "\"0123456789012345678901234567890123456789\"")
+;; toString moved every char three times. The builder joins its pending pieces once
+;; at toString. The reference is that one copy written out here, over the same
+;; pieces, so the ratio moves only with the builder: it used to be
+;; clojure.string/join, and when join became a pre-sized copy itself (a189a44f4,
+;; v0.8.34) the ratio went from 0.5 to 1.3 with the builder no slower. A build reads
+;; ~1.9x and the copying buffer ~4.0x, so the bar sits between them. A ratio in
+;; one process, so a loaded machine moves both sides.
+(define medium-piece "0123456789012345678901234567890123456789")
 (define (medium-build-expr n)
   (string-append "(dotimes [_ " (number->string n) "]"
                  "  (let [sb (StringBuilder.)]"
-                 "    (dotimes [_ 100] (.append sb " medium-piece "))"
+                 "    (dotimes [_ 100] (.append sb \"" medium-piece "\"))"
                  "    (.toString sb)))"))
-(define (medium-join-expr n)
-  (string-append "(let [ps (vec (repeat 100 " medium-piece "))]"
-                 "  (dotimes [_ " (number->string n) "] (clojure.string/join ps)))"))
-(jolt-compile-eval "(require 'clojure.string)" "user")
+(define medium-pieces (make-list 100 medium-piece))
+(define (one-copy pieces)
+  (let ((out (make-string (fold-left (lambda (n p) (fx+ n (string-length p))) 0 pieces))))
+    (let loop ((ps pieces) (at 0))
+      (if (null? ps)
+          out
+          (let ((n (string-length (car ps))))
+            (string-copy! (car ps) 0 out at n)
+            (loop (cdr ps) (fx+ at n)))))))
+(define (best-copy-ms n)
+  (let loop ((i 0) (best +inf.0))
+    (if (fx>= i runs)
+        best
+        (let ((t0 (now-ms)))
+          (do ((j 0 (fx+ j 1))) ((fx= j n)) (one-copy medium-pieces))
+          (loop (fx+ i 1) (min best (- (now-ms) t0)))))))
 (jolt-compile-eval (medium-build-expr 200) "user")
-(jolt-compile-eval (medium-join-expr 200) "user")
+(best-copy-ms 200)
 (let* ((build (best-ms (medium-build-expr 2000)))
-       (join (best-ms (medium-join-expr 2000)))
-       (ratio (/ build (max join 0.001))))
-  (printf "medium pieces: a build costs ~ax a join of the same pieces\n"
+       (copy (best-copy-ms 2000))
+       (ratio (/ build (max copy 0.001))))
+  (printf "medium pieces: a build costs ~ax one copy of the same pieces\n"
           (/ (round (* 100 ratio)) 100.0))
-  (when (> ratio 0.7) (fail! "building copies each char more than once")))
+  (when (> ratio 3.0) (fail! "building copies each char more than once")))
 
 (if failed? (exit 1) (begin (printf "PASS\n") (exit 0)))
