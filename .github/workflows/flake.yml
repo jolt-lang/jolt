@@ -71,7 +71,13 @@ jobs:
 
       - name: Check the flake and formatting
         run: |
-          nix flake check --no-build --no-write-lock-file
+          # it downloads the flake's inputs, and GitHub's API has timed out here
+          for i in 1 2 3 4 5; do
+            nix flake check --no-build --no-write-lock-file && break
+            [ "$i" -lt 5 ] || exit 1
+            echo "nix flake check failed (attempt $i of 5), retrying"
+            sleep $((i * 10))
+          done
           nix build .#formatter.${{ matrix.system }} --no-write-lock-file
           ./result/bin/nixfmt --check flake.nix
 
@@ -141,12 +147,23 @@ jobs:
           (defn -main []
             (println (+ gitdep/answer (count (combo/combinations [1 2 3] 2)))))
           EOF
-          (
+          run_app() {
             cd "$app"
             env -i HOME="$tmp/home" XDG_CACHE_HOME="$tmp/cache" \
               JOLT_MAVEN_REPOSITORY="$tmp/m2" JOLT_GITLIBS_DIR="$tmp/gitlibs" \
               PATH=/usr/bin:/bin "$out/bin/jolt" run -m app.core
-          ) | grep -Fx '42'
+          }
+          # Maven Central answers a busy runner's address with HTTP 429. Only a
+          # failed fetch is tried again; any other failure is jolt's.
+          for i in 1 2 3 4 5; do
+            if (run_app) >"$tmp/app.out" 2>"$tmp/app.err"; then break; fi
+            cat "$tmp/app.out" "$tmp/app.err"
+            grep -q 'could not be fetched: .* HTTP \(429\|5[0-9][0-9]\)' "$tmp/app.out" "$tmp/app.err" || exit 1
+            [ "$i" -lt 5 ] || exit 1
+            echo "Maven Central refused the fetch (attempt $i of 5), retrying"
+            sleep $((i * 15))
+          done
+          grep -Fx '42' "$tmp/app.out"
 
       - name: Verify the development shell does not bootstrap Makes from Git
         run: |
