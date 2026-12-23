@@ -5304,7 +5304,7 @@
 (register-class-arm!
   (lambda (x) (and (jolt-transient? x) #t))
   (lambda (x)
-    (case (jolt-transient-kind x)
+    (case (jolt-transient-shape x)
       ((vec) "clojure.lang.PersistentVector$TransientVector")
       ;; a transient over an array-mode map carries its insertion order
       ((map) (if (jolt-transient-array-map? x)
@@ -5355,11 +5355,11 @@
             ((string=? short "ITransientCollection")
              (if (jolt-transient? val) #t 'pass))
             ((string=? short "ITransientVector")
-             (if (and (jolt-transient? val) (eq? 'vec (jolt-transient-kind val))) #t 'pass))
+             (if (and (jolt-transient? val) (eq? 'vec (jolt-transient-shape val))) #t 'pass))
             ((or (string=? short "ITransientMap") (string=? short "ITransientAssociative"))
-             (if (and (jolt-transient? val) (eq? 'map (jolt-transient-kind val))) #t 'pass))
+             (if (and (jolt-transient? val) (eq? 'map (jolt-transient-shape val))) #t 'pass))
             ((string=? short "ITransientSet")
-             (if (and (jolt-transient? val) (eq? 'set (jolt-transient-kind val))) #t 'pass))
+             (if (and (jolt-transient? val) (eq? 'set (jolt-transient-shape val))) #t 'pass))
             (else 'pass)))
         'pass)))
 ;; (seq a-HashMap) walks its entrySet, like RT.seqFrom over a java.util.Map: the

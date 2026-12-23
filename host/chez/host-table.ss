@@ -779,19 +779,20 @@
              (finish (jolt-reduce step to from))))
           ((into-inert-source? from)
            (sorted-into-batch to (lambda (f buf) (jolt-reduce f buf from))))
-          ;; A source that can run user code mid-fold (a lazy seq's fn, its own
-          ;; reduce) is gathered first onto into-acc's immutable list (seq.ss),
-          ;; which a resumed continuation sees as it was; the batch then folds
-          ;; the gathered list, which runs none. Its answer is reduce's, as the
-          ;; buffer's is.
+          ;; A source driving its own reduce is handed the accumulator, and the
+          ;; JVM's into hands it the coll itself (a sorted coll is not
+          ;; IEditableCollection): conj after conj, persistent, which a resumed
+          ;; continuation sees as it was.
+          ((self-reducing? from)
+           (let-values (((step finish) (into-conj-step to from)))
+             (finish (jolt-reduce step to from))))
+          ;; Any other source that can run user code mid-fold (a lazy seq's fn)
+          ;; is gathered first (seq.ss into-gather), which a resumed continuation
+          ;; sees as it was, and the batch folds what was gathered, which runs no
+          ;; user code.
           (else
-           (let* ((r (jolt-reduce into-acc-conj into-acc-empty from))
-                  (gathered (lambda (acc)
-                              (sorted-into-batch to (lambda (f buf) (reduce-list f buf (reverse (into-acc-items acc))))))))
-             (cond ((into-acc? r) (gathered r))
-                   ((and (jolt-reduced? r) (into-acc? (jolt-reduced-val r)))
-                    (make-jolt-reduced (gathered (jolt-reduced-val r))))
-                   (else r))))))))
+           (let ((runs (into-gather from)))
+             (sorted-into-batch to (lambda (f buf) (runs-reduce f buf runs)))))))))
 ;; into is reduce's answer (seq.ss jolt-into), and the buffer stands in for the
 ;; coll the JVM's conj would have built. conj! answers the transient it is
 ;; handed, so the fold's answer is the buffer, or the buffer wrapped by a source

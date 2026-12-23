@@ -132,7 +132,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   self-reducing source, now fold such a source onto an immutable list and build
   the target at the end. A resumed continuation sees the output as it was when
   it was captured. A realized source, such as a collection or a seq over a vector
-  or list, still folds straight onto a transient.
+  or list, still folds straight onto a transient. `mapv`, `set`, `group-by`,
+  `frequencies`, a sorted map's many-entry `conj` and `clojure.edn`'s `:readers`
+  walk are now resumable the same way. The rework makes `mapv` up to 1.7x faster,
+  and `group-by` and `into` from a lazy seq 10-25% faster.
 - **A fn whose body calls lazytest's `expect` with one argument no longer runs
   out of memory as it loads** (a regression in 0.8.35). `(expect x)` expands to
   `(expect x nil)`, which hands its own `&form` on, so the expansion holds the

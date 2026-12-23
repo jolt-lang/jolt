@@ -598,14 +598,14 @@
                   (if (tvec-in-bounds? coll idx)
                       (tvec-ref coll idx)
                       (begin (index-int-check! idx) (throw-jvm 'IndexOutOfBoundsException jolt-nil))))
-                (%r-jolt-nth (jolt-transient-buf coll) i)))
+                (%r-jolt-nth (if (eq? (jolt-transient-kind coll) 'fun) (fun-coll! coll) (jolt-transient-buf coll)) i)))
           (%r-jolt-nth coll i)))
     ((coll i d)
      (if (jolt-transient? coll)
          (if (eq? (jolt-transient-kind coll) 'vec)
              (let ((idx (->idx i)))
                (if (tvec-in-bounds? coll idx) (tvec-ref coll idx) (begin (index-int-check! idx) d)))
-             (%r-jolt-nth (jolt-transient-buf coll) i d))
+             (%r-jolt-nth (if (eq? (jolt-transient-kind coll) 'fun) (fun-coll! coll) (jolt-transient-buf coll)) i d))
          (%r-jolt-nth coll i d)))))
 ;; assoc: replacing a declared field copies the record with that one slot
 ;; changed; any other key grows the extension map (the fields are shared).

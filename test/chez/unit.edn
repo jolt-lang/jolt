@@ -4349,6 +4349,12 @@
    :expr "(do (defrecord CtorAr [x y]) (try (apply ->CtorAr [1]) (catch clojure.lang.ArityException e [(instance? IllegalArgumentException e) (ex-message e)])))"
    :expected "[true \"Wrong number of args (1) passed to: user/->CtorAr\"]"}
 
+  ;; mapv and group-by are host procedures def'd as jolt.host's first; an arity
+  ;; error and the fn's string still name the clojure.core var, as on the JVM.
+  {:suite "seq" :label "mapv and group-by arity errors name clojure.core"
+   :expr "(let [m (fn [f] (try (f) (catch clojure.lang.ArityException e (ex-message e))))] [(m #(mapv inc)) (m #(group-by odd?)) (m #(group-by odd? [1] 2)) (subs (str mapv) 0 18) (subs (str group-by) 0 22)])"
+   :expected "[\"Wrong number of args (1) passed to: clojure.core/mapv\" \"Wrong number of args (1) passed to: clojure.core/group-by\" \"Wrong number of args (3) passed to: clojure.core/group-by\" \"clojure.core$mapv@\" \"clojure.core$group_by@\"]"}
+
   ;; A vector-backed seq answers count and drop from its backing vector instead
   ;; of walking it — PersistentVector$ChunkedSeq is Counted and IDrop on the JVM.
   ;; (count (seq 1M-vector)) was 18.8ms against the reference's 166ns.
