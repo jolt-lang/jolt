@@ -101,17 +101,24 @@
 (ok "...and its name resolves to a registration" (vector? (image-fn-form-lookup pn)))
 
 
-;; a macro can splice a LIVE value (here the namespace object) into a fn body;
-;; emit-quoted has no rendering for it, so the literal compiles UNREGISTERED
-;; instead of failing the compilation (the Selmer regression)
-(jolt-eval "(defmacro spliced-ns-fn [] (list 'fn '[x] (list 'str 'x *ns*)))" "app")
+;; a macro can splice a LIVE value into a fn body. A namespace or a var has a
+;; rendering, by name, so the literal is registered...
+(jolt-eval "(defmacro spliced-ns-fn [] (list 'fn '[x] (list 'str 'x *ns* (var clojure.core/inc))))" "app")
 (jolt-eval "(def spliced {:f (spliced-ns-fn)})" "app")
-(define spl (var-deref "app" "spliced"))
-(define spl-f (jolt-get spl (keyword #f "f") jolt-nil))
-(ok "spliced-live-value literal compiles and runs"
-    (string? (jolt-invoke spl-f "pfx")))
-(ok "spliced-live-value literal is unregistered (skipped, not fatal)"
+(define spl-f (jolt-get (var-deref "app" "spliced") (keyword #f "f") jolt-nil))
+(ok "a spliced namespace and var compile and run"
+    (equal? (jolt-invoke spl-f "pfx ") "pfx app#'clojure.core/inc"))
+(ok "...and their literal is registered"
     (let ((nm (closure-name spl-f)))
+      (and nm (vector? (image-fn-form-lookup nm)))))
+;; ...where emit-quoted has none for a fn, so that literal compiles UNREGISTERED
+;; instead of failing the compilation (the Selmer regression)
+(jolt-eval "(defmacro spliced-fn-fn [] (list 'fn '[x] (list inc 'x)))" "app")
+(jolt-eval "(def spliced2 {:f (spliced-fn-fn)})" "app")
+(define spl2-f (jolt-get (var-deref "app" "spliced2") (keyword #f "f") jolt-nil))
+(ok "spliced-live-value literal compiles and runs" (eqv? (jolt-invoke spl2-f 1) 2))
+(ok "spliced-live-value literal is unregistered (skipped, not fatal)"
+    (let ((nm (closure-name spl2-f)))
       (or (not nm) (not (image-fn-form-lookup nm)))))
 
 ;; --- registrations are SOURCE TEXT, parsed on the first lookup -------------
