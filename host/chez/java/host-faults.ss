@@ -235,8 +235,8 @@
 ;; error-help takes only #f, a string or a symbol there, so what is raised is
 ;; its complaint about the who, "invalid who argument ~s (message = ~s,
 ;; irritants = ~s)", with the real message and irritants as the last two
-;; irritants: (.getName ^Keyword k) on nil was a NullPointerException on Tier-0
-;; and a RuntimeException quoting $record-oops once the fn was compiled. The
+;; irritants: (.getName ^Keyword k) on nil in a compiled fn was a
+;; RuntimeException quoting $record-oops, not a NullPointerException. The
 ;; fault is the one the accessor meant, so it is classified and worded as that.
 (define fault-invalid-who-template
   "invalid who argument ~s (message = ~s, irritants = ~s)")
