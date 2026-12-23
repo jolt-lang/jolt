@@ -4,42 +4,10 @@
   param and instantiated at each direct call, plus the requirements its body
   provably places on them. The inference walk calls in here; nothing here
   recurses into it except through the infer fn it is handed."
-  (:require [jolt.ir :as ir]
-            [jolt.op-registry :as op-registry]
+  (:require [jolt.op-registry :as op-registry]
             [jolt.passes.types.check :refer [type-name not-number?]]
             [jolt.passes.types.constraint :as c]
             [jolt.passes.types.lattice :refer [join erase-decl]]))
-
-(defn- ty [r] (nth r 0))
-(defn- nd [r] (nth r 1))
-(defn- nds [orig rs] (ir/keep-mapped orig rs nd))
-
-(defn infer-seeded
-  "Infer a fn literal with params seeded by index (seeds: param-index -> type),
-  other params :any, captured locals from tenv. Returns [ret-type node'], ret the
-  join of the arities' tail types. A seeded :double param becomes a ^double
-  nhint (a reduce accumulator over 0.0) so the numeric pass unboxes it."
-  [infer node seeds tenv env]
-  (let [res (mapv (fn [a]
-                    (let [params (get a :params)
-                          pe (reduce (fn [e i]
-                                       (assoc e (nth params i)
-                                              (let [s (get seeds i)] (if s s :any))))
-                                     tenv (range (count params)))
-                          pe (if (get a :rest) (assoc pe (get a :rest) :any) pe)
-                          nh (reduce (fn [h i]
-                                       (let [s (get seeds i)]
-                                         (if (= s :double) (assoc h (nth params i) :double) h)))
-                                     {} (range (count params)))
-                          br (infer (get a :body) pe env)
-                          ret-ty (ty br)]
-                      [ret-ty (ir/ann-ir (ir/assoc-ir a :body (nd br)) :nhints
-                                (let [existing (into {} (get a :nhints))]
-                                  (if (= ret-ty :double) (merge nh existing) existing)))]))
-                  (get node :arities))
-        rets (mapv (fn [r] (erase-decl (ty r))) res)
-        ret (if (empty? rets) :any (reduce join (first rets) (rest rets)))]
-    [ret (ir/assoc-ir node :arities (nds (get node :arities) res))]))
 
 ;; A requirement is an argument a numeric op of the body is handed on every run
 ;; of the body that returns or throws past it: the op is not under a branch, a
@@ -125,22 +93,19 @@
 
 (defn build
   "{:summary s :node node'} for an eligible fn literal NODE, or nil. The body is
-  inferred with a fresh type variable per param, as a fn body of its own: the
-  enclosing fn's self/loop context and branch state do not reach it (infer-fn)."
+  inferred with a fresh type variable per param; INFER-FN gives a param that a
+  recur or self-call rebinds none, so nothing is said of it."
   ([infer-fn node tenv env] (build infer-fn node tenv env false))
   ([infer-fn node tenv env allow-named?]
    (when (eligible-fn? node allow-named?)
      (let [params (get (first (get node :arities)) :params)
            state (get env :cstate)
            vars (mapv (fn [_] (c/fresh-var state)) params)
-           seeds (into {} (map-indexed (fn [i t] [i t]) vars))
            param-pos (into {} (map-indexed (fn [i t] [(:var t) i]) vars))
            requirements (atom [])
            sub (assoc env :summary? true :summary-conditional? false
-                      :summary-params param-pos :requirements requirements
-                      :self-name nil :self-key nil :self-params nil
-                      :in-loop? false :loop-recurs nil)
-           result (infer-fn node seeds tenv sub)
+                      :summary-params param-pos :requirements requirements)
+           result (infer-fn node {:seeds vars :runs? true} tenv sub)
            generalized (c/generalize state tenv
                                      {:arrow vars :ret (nth result 0)
                                       :requires @requirements})

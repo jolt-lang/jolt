@@ -782,7 +782,8 @@
 ;; value at :k and drop the allocation. Two forms:
 ;;   (a) direct:    (:k {:k a ..})            -> a
 ;;   (b) let-bound: (let [m {:k a ..}] .. (:k m) ..) -> .. a ..   (m non-escaping)
-;; Both require the dropped sibling values to be pure (we duplicate/discard them).
+;; Both require the values to be pure, since we move them; one that may throw is
+;; bound first, never dropped.
 ;; ---------------------------------------------------------------------------
 
 ;; Pure = no side effects AND total (never throws), so a fold may duplicate or
@@ -817,7 +818,7 @@
 ;; forward ref: a record ctor (allocating an immutable struct from its args) is
 ;; side-effect-free, so pure? treats (->Rec pure-args..) as pure — which lets a
 ;; nested record (a Ray holding a Vec3) fold bottom-up.
-(declare ctor-shape)
+(declare ctor-shape ctor-casts-held?)
 
 (defn- pure?
   "Conservative: true only for expressions with no side effects that are safe to
@@ -863,14 +864,14 @@
 (defn- total?
   "Stronger than pure?: no side effects AND never throws, so the expression is safe
   to DISCARD entirely (a merely-pure expression that throws would swallow the
-  exception if dropped). A record ctor is total when its args are — the alloc
-  itself doesn't throw."
+  exception if dropped). A record ctor is total when its args are and no field
+  casts what it is given; a cast throws on a value it can't take."
   [node]
   (let [op (get node :op)]
     (cond
       ;; :throw always throws — discarding it swallows the exception.
-      (= op :throw) false
-      (= op :invoke) (and (or (total-fn? (get node :fn)) (ctor-shape node))
+      (contains? #{:throw :coerce} op) false
+      (= op :invoke) (and (or (total-fn? (get node :fn)) (ctor-casts-held? node))
                           (invoke-arity-ok? node)
                           (every? total? (get node :args)))
       (safe-op? op) (and (case op
@@ -885,10 +886,8 @@
     (and (> (count prs) 0)
          (distinct-scalar-keys? (map first prs)))))
 
-;; total variant — for a map whose unread values would be DISCARDED when the map
-;; binding is dropped, so they must not throw.
-(defn- all-vals-total? [node]
-  (every? (fn [pr] (total? (nth pr 1))) (get node :pairs)))
+(defn- all-vals-pure? [node]
+  (every? (fn [pr] (pure? (nth pr 1))) (get node :pairs)))
 
 ;; The field value V standing where a lookup read it. The lookup answered an
 ;; Object on the JVM, so a flonum there is a boxed one: (/ (:x (->P 1.5)) 0)
@@ -1016,7 +1015,7 @@
               (local-escapes? (get node :else) nm))
       :do (or (any-escapes? (get node :statements) nm)
               (local-escapes? (get node :ret) nm))
-      :throw (local-escapes? (get node :expr) nm)
+      (:throw :coerce) (local-escapes? (get node :expr) nm)
       :invoke (or (local-escapes? (get node :fn) nm)
                   (any-escapes? (get node :args) nm))
       (:vector :set) (any-escapes? (get node :items) nm)
@@ -1068,9 +1067,31 @@
     (if (get rs :record) rs nil)))
 
 (defn- ctor-all-args-pure? [node] (every? pure? (get node :args)))
-;; total variant — for the (:k (->Rec …)) fold, where every arg EXCEPT the one at k
-;; is discarded, so a discarded sibling must not throw.
-(defn- ctor-all-args-total? [node] (every? total? (get node :args)))
+
+(defn- field-casts
+  "The [kind arg] of each arg of a ctor of shape rs, kind the cast its field makes
+  of it (ir/field-cast-kinds). nil for no cast, or for a literal that is already
+  that kind."
+  [rs args]
+  (let [tags (vec (get rs :tags))]
+    (mapv (fn [i]
+            (let [v (nth args i) kind (ir/field-cast-kinds (nth tags i nil))]
+              [(when-not (and (= :const (get v :op))
+                              ((if (= :double kind) float? int?) (get v :val)))
+                 kind)
+               v]))
+          (range (count args)))))
+
+(defn- ctor-casts-held?
+  "Is node a record ctor call none of whose fields casts its arg?"
+  [node]
+  (when-let [rs (ctor-shape node)]
+    (not-any? first (field-casts rs (get node :args)))))
+
+(defn- field-vals
+  "The args of a ctor of shape rs as its fields hold them."
+  [rs args]
+  (mapv (fn [[kind v]] (if kind (coerce-node kind v) v)) (field-casts rs args)))
 
 (defn- field-index
   "Index of scalar key k in the declared field tuple fields, or nil."
@@ -1082,15 +1103,10 @@
         nil))))
 
 (defn- ctor-val
-  "The positional arg IR at declared field k of record ctor node (shape rs). Only
-  called for a key known to be a field, so the index is always present. A
-  ^double field holds what its constructor widened the argument to."
+  "The value at declared field k of record ctor node (shape rs). Only called for
+  a key known to be a field, so the index is always present."
   [ctor rs k]
-  (let [i (field-index (get rs :fields) k) v (nth (get ctor :args) i)]
-    (read-val (if (and (= "double" (nth (vec (get rs :tags)) i nil))
-                       (not (and (= :const (get v :op)) (float? (get v :val)))))
-                (coerce-node :double v)
-                v))))
+  (read-val (nth (field-vals rs (get ctor :args)) (field-index (get rs :fields) k))))
 
 (defn- collect-keys!
   "Accumulate (into atom acc) every constant-keyword lookup key applied to local
@@ -1162,19 +1178,21 @@
   [src]
   (if (= :map (get src :op))
     (mapv (fn [pr] [(get (nth pr 0) :val) (nth pr 1)]) (get src :pairs))
-    (let [fields (get (ctor-shape src) :fields) args (get src :args)]
-      (mapv (fn [i] [(nth fields i) (nth args i)]) (range (count args))))))
+    (let [rs (ctor-shape src)]
+      (mapv vector (get rs :fields) (field-vals rs (get src :args))))))
 
-(defn- hoist-allocating
-  "[bindings hoisted]: a fresh binding for each field of src that is read (in
-  nodes) and whose value allocates, in source order, and the map from its key to
-  the :local that reads it."
+(defn- hoist-field-vals
+  "[bindings hoisted]: a fresh binding, in source order, for each field of src
+  whose value can't move to its reads, and the map from its key to the :local
+  that reads it. Those are a value that may throw, since the struct threw whether
+  or not the field was read, and one that allocates and is read (in nodes)."
   [src nm nodes]
   (let [acc (atom #{})]
     (reduce (fn [_ n] (collect-keys! n nm acc) nil) nil nodes)
     (reduce (fn [r e]
               (let [k (nth e 0) v (nth e 1)]
-                (if (and (contains? @acc k) (not (get (nth r 1) k)) (allocates? v))
+                (if (and (not (get (nth r 1) k))
+                         (or (not (total? v)) (and (contains? @acc k) (allocates? v))))
                   (let [f (fresh nm)]
                     [(conj (nth r 0) [f v]) (assoc (nth r 1) k {:op :local :name f})])
                   r)))
@@ -1222,21 +1240,31 @@
       true
       :else (reduce-ir-children (fn [acc c] (or acc (relocation-blocked? c nm fv))) false node))))
 
+(defn- foldable-source?
+  "Is node a const-key map or defrecord ctor whose values are all pure? What may
+  throw among them is kept (hoist-field-vals)."
+  [node]
+  (if (= :map (get node :op))
+    (and (const-key-map? node) (all-vals-pure? node))
+    (boolean (and (rec-ctor-shape node) (ctor-all-args-pure? node)))))
+
 (defn- fold-kw-literal
   "(a) (:k <source>) -> the value at k. <source> is a const-key pure map
-  ((:k {:k a ..}) -> a) or a pure record ctor ((:k (->Rec a ..)) -> the arg for
-  field k). Siblings are duplicated/discarded, so all must be pure; a record
-  lookup folds only for a declared field."
+  ((:k {:k a ..}) -> a) or a pure record ctor ((:k (->Rec a ..)) -> what field k
+  holds). A source that is not total is bound first, for elim-let-structs to take
+  apart with what may throw kept. A record lookup folds only for a declared field."
   [node]
   (let [f (get node :fn) args (get node :args)]
     (if (and (kw-callee? f) (= 1 (count args)))
       (let [m (nth args 0) k (get f :val)]
-        (if (and (= :map (get m :op)) (const-key-map? m) (all-vals-total? m))
-          (do (mark!) (map-val m k))
-          (let [rs (rec-ctor-shape m)]
-            (if (and rs (ctor-all-args-total? m) (field-index (get rs :fields) k))
-              (do (mark!) (ctor-val m rs k))
-              node))))
+        (cond
+          (not (foldable-source? m)) node
+          (not (or (= :map (get m :op)) (field-index (get (ctor-shape m) :fields) k))) node
+          (total? m) (do (mark!) (src-val m k))
+          :else (let [nm (fresh "src")]
+                  (mark!)
+                  {:op :let :bindings [[nm m]]
+                   :body (assoc node :args [{:op :local :name nm}])})))
       node)))
 
 (defn- relocatable?
@@ -1253,22 +1281,16 @@
   "Is binding b — followed by the bindings in tail, then body — a non-escaping
   foldable struct source that elim-let-structs can drop?"
   [b tail body]
-  (let [nm (nth b 0) init (nth b 1)
-        ;; a map's unread values are DISCARDED when the binding is dropped (must
-        ;; be total); a record requires every field be read (lookups-all-fields?
-        ;; below), so its args are all relocated, not discarded — pure is enough.
-        ismap (and (= :map (get init :op)) (const-key-map? init) (all-vals-total? init))
-        rs (when (not ismap) (rec-ctor-shape init))
-        isrec (and rs (ctor-all-args-pure? init))]
-    (and (or ismap isrec)
+  (let [nm (nth b 0) init (nth b 1)]
+    (and (foldable-source? init)
          (not (any-binding-named? tail nm))
          (not (inits-escape? tail nm))
          (not (local-escapes? body nm))
          (relocatable? init nm tail body)
-         (or ismap
+         (or (= :map (get init :op))
              (lookups-all-fields?
                (conj (mapv (fn [bb] (nth bb 1)) tail) body)
-               nm (get rs :fields))))))
+               nm (get (ctor-shape init) :fields))))))
 
 (defn- elim-struct-binding
   "Drop binding i of node's let, substituting its field reads into the later
@@ -1277,7 +1299,7 @@
   (let [binds (get node :bindings) n (count binds) body (get node :body)
         b (nth binds i) nm (nth b 0) init (nth b 1)
         tail0 (subvec binds (inc i) n)
-        hz (hoist-allocating init nm (conj (mapv (fn [bb] (nth bb 1)) tail0) body))
+        hz (hoist-field-vals init nm (conj (mapv (fn [bb] (nth bb 1)) tail0) body))
         hoisted (nth hz 1)
         head (reduce conj (subvec binds 0 i) (nth hz 0))
         tail (mapv (fn [bb] [(nth bb 0) (subst-lookup (nth bb 1) nm init hoisted)])

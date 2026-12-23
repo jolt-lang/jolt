@@ -61,7 +61,7 @@
     (cond
       (:fields test)
       (binding [session/*proven-recs* (assoc session/*proven-recs* (munge-name (:name recv))
-                                             {:fields (:fields test) :dbl (:dbl test)})]
+                                             {:fields (:fields test) :casts (:casts test)})]
         (emit then))
       self
       (str "(let (" (nth self 2) ") "

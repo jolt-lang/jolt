@@ -298,7 +298,7 @@
 (define spec-kw-desc (keyword #f "desc"))
 (define spec-kw-k (keyword #f "k"))
 (define spec-kw-fields (keyword #f "fields"))
-(define spec-kw-dbl (keyword #f "dbl"))
+(define spec-kw-casts (keyword #f "casts"))
 (define spec-kw-fqn (keyword #f "fqn"))
 
 ;; The name a backtrace gives a method the specializer recompiled or inlined:
@@ -334,19 +334,19 @@
              (jolt-register-source! procname ns nm (or file jolt-nil) line))
            (string-append ns "/" nm)))))
 
-;; The sampled type's field keys in slot order, and which are ^double -- the
+;; The sampled type's field keys in slot order, and which a hint casts -- the
 ;; layout an inlined body's field reads and writes are checked against, once,
 ;; here: past the guard the receiver is of exactly this type, so a read or write
 ;; the layout puts where the body puts it needs no test (backend_scheme
-;; emit-specialized-then). The ^double flags only for the type's current
+;; emit-specialized-then). The flags only for the type's current
 ;; descriptor, whose registration they are; nil leaves every write checked.
 (define (spec-desc-fields d) (apply jolt-vector (vector->list (jrdesc-fkeys d))))
-(define (spec-desc-dbl d)
+(define (spec-desc-casts d)
   (let* ((tag (jrdesc-tag d))
          (flags (and (eq? (hashtable-ref chez-tag-desc tag #f) d)
-                     (hashtable-ref chez-record-dbl-tbl tag #f))))
+                     (hashtable-ref chez-record-prim-tbl tag #f))))
     (if (and (vector? flags) (fx= (vector-length flags) (vector-length (jrdesc-fkeys d))))
-        (apply jolt-vector (vector->list flags))
+        (apply jolt-vector (map (lambda (k) (and k #t)) (vector->list flags)))
         jolt-nil)))
 
 ;; FORM rebuilt with each list form's reader position from POS ((file . table),
@@ -457,7 +457,7 @@
                              spec-kw-desc (spec-const-id! (cdr s))
                              spec-kw-k (spec-const-id! (car s))
                              spec-kw-fields (spec-desc-fields (cdr s))
-                             spec-kw-dbl (spec-desc-dbl (cdr s)))))))))
+                             spec-kw-casts (spec-desc-casts (cdr s)))))))))
 
 ;; Each recompile's literals are named under a def of their own
 ;; (jfn$<ns>/jolt$spec<N>$<i>), never off the namespace's counter: a namespace

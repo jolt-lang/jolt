@@ -575,6 +575,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Integer/parseInt` and the other integer parsers read any decimal digit, such as
   Arabic-Indic, as `Character/digit` does.
 - `slurp` reads a `char[]`.
+- **A `^long` record or deftype field holds a long.** `(->R 1.5)`, `assoc`,
+  `into`, `map->R` and `set!` of such a field stored what they were given, and
+  now cast it as they do for a `^double` field: 1.5 is 1, and nil or a string
+  throws.
+- **`+`, `-` and `*` of three or more operands stay exact up to the first
+  double.** `(- 9007199254740993 9007199254740992 0.5)` was -0.5 when the types
+  were known, and is 0.5. `<` and the other comparisons compare two integers as
+  integers there too.
+- **A built program no longer trusts a type its code has changed.** `jolt build`
+  typed a closure passed to `mapv`, `reduce` and the like by the collection's
+  elements even when the closure called itself or `recur`red with something
+  else, or hinted the param `^long`; a protocol call by the impls written in
+  `defrecord` and `extend-type`, leaving out `reify`, `extend` and other
+  arities; a fn with a second `def` inside a `let` or `when` by the first one;
+  the params of `-main` by the program's own calls of it; and a record field
+  without counting `assoc` reached through `resolve` or `ns-publics`. Such a
+  program could give a wrong answer, hang or crash.
+- **A built program no longer drops an error from a field it doesn't read.**
+  `(let [p (->P (+ 1 x) 2)] (:b p))` gave 2 with a string for `x`, and
+  `(:b (->P x 2))` did where the first field is `^double`. Both throw, as they do
+  under `jolt run`.
 
 ## [0.8.35] - 2026-12-16
 

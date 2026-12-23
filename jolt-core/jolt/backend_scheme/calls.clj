@@ -544,6 +544,12 @@
            (and (= :double (:num-kind node))
                 (not (contains? comparison-ops (:name (:fn node))))))))
 
+;; ...and one that can only answer a long?
+(defn- long-node? [node]
+  (or (and (= :const (:op node)) (int? (:val node)))
+      (and (= :long (:num-kind node))
+           (not (contains? comparison-ops (:name (:fn node)))))))
+
 ;; A record's positional constructor, inlined: the native per-arity ctor
 ;; (make-jrecN) applied to the descriptor (a per-site cell after warmup), no
 ;; extension map, and one inline slot per field — no var deref, no rest list, no
@@ -553,8 +559,8 @@
 ;; same record.
 (defn emit-record-ctor [s arg-nodes args]
   (let [tag (:type s)
-        ;; A ^double field is widened on the way in, exactly as the dispatched
-        ;; ctor does it (make-deftype-ctor's build calls the same jolt-rec-dbl).
+        ;; A ^double or ^long field is cast on the way in, exactly as the dispatched
+        ;; ctor does it (records.ss jrec-prim-coerce).
         ;; This used to disqualify the whole inline path — which meant a
         ;; coordinate record, the shape the ^double machinery exists for, always
         ;; paid the slow ctor: jolt-invoke, var-deref, rest-list, ctor call,
@@ -580,8 +586,13 @@
         ;; question about the value. Named field-tag, not tag, because `tag`
         ;; in this scope is the record's TYPE tag, bound above.
         coerce-arg (fn [field-tag nd a]
-                     (if (and (= "double" field-tag) (not (flonum-node? nd)))
-                       (str "(jolt-rec-dbl " a ")") a))
+                     (case (ir/field-cast-kinds field-tag)
+                       :double (if (flonum-node? nd) a (str "(jolt-rec-dbl " a ")"))
+                       :long (if (long-node? nd)
+                               a
+                               (let [t (fresh-label "_rl$")]
+                                 (str "(let ((" t " " a ")) (if (fixnum? " t ") " t " (jolt->fx " t ")))")))
+                       a))
         cached-desc (cached-tag-desc tag)]
     (ordered-call arg-nodes args (fn [as]
                   (let [n (count as)
