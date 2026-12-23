@@ -465,6 +465,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `into`, `map->R` and `set!` of such a field stored what they were given, and
   now cast it as they do for a `^double` field: 1.5 is 1, and nil or a string
   throws.
+- **`+`, `-` and `*` of three or more operands stay exact up to the first
+  double.** `(- 9007199254740993 9007199254740992 0.5)` was -0.5 when the types
+  were known, and is 0.5. `<` and the other comparisons compare two integers as
+  integers there too.
 
 
 ## [0.8.35] - 2026-12-16

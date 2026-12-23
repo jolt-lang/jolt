@@ -12,7 +12,7 @@
             [jolt.host :refer [protocol-method-var?]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data]]
             [jolt.op-registry :as op-registry]
-            [jolt.passes.fold :refer [scalar-const? kw-callee? get-callee?]]
+            [jolt.passes.fold :refer [const-fold scalar-const? kw-callee? get-callee?]]
             [jolt.passes.types.annotations :refer [annotate-numeric-read str-prim-op]]
             [jolt.passes.types.check :refer
              [check-invoke check-callee register-user-fn!]]
@@ -751,6 +751,17 @@
                   :else (nd r))))
         ares args))
 
+;; The operands of a call dbl-arith? proves :double, coerced. (+ a b x) is
+;; (+ (+ a b) x), so the operands before the first double, when more than one, stay
+;; a call of their own: exact, as the JVM computes it, and coerced as one.
+(defn- dbl-operand-nodes [node ares args]
+  (let [k (count (take-while (fn [r] (not= :double (ty r))) ares))]
+    (if (< k 2)
+      (keep-mapped (get node :args) (coerce-dbl-args ares args))
+      (let [inner (const-fold (assoc (select-keys node [:op :fn :pos :inline-chain])
+                                     :args (mapv nd (subvec ares 0 k))))]
+        (coerce-dbl-args (into [[:num inner]] (subvec ares k)) (into [inner] (subvec args k)))))))
+
 ;; stamp the rewritten call with what the back end reads: a :double read, the
 ;; devirt target, and the string primitive a proven-string call lowers to.
 (defn- annotate-call-node [c ares node rt maybe-dbl devirt]
@@ -808,7 +819,7 @@
           ;; (dl-link), whose type is that procedure's.
           sm (when-not (or maybe-dbl dl-link) (callee-summary tenv env fnode))
           rt (if sm (summary/call-result sm (mapv ty ares) env (get node :pos) fnode rt0) rt0)
-          base* (if maybe-dbl (assoc-ir base :args (keep-mapped (get base :args) (coerce-dbl-args ares args))) base)
+          base* (if maybe-dbl (assoc-ir base :args (dbl-operand-nodes base ares args)) base)
           base* (if dl-link (ann-ir base* :dl-link dl-link) base*)
           ;; a devirt site whose contagion clone returns :double types its
           ;; return :double per-site — so a caller accumulator add over it

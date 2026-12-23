@@ -23,7 +23,7 @@
   the passes off), so it stays out of the self-host fixpoint and benefits open and
   closed builds alike."
   (:require [jolt.ir :refer [map-ir-children reduce-ir-children once-captures thread-bindings coerce-node]]
-            [jolt.passes.fold :refer [test-facts]]))
+            [jolt.passes.fold :refer [const-fold test-facts]]))
 
 ;; java.lang.Math members that ALWAYS return a double on the JVM and have a native
 ;; Chez flonum op. When every operand is a proven flonum, the Math call lowers to
@@ -693,6 +693,44 @@
     [:double (assoc node1 :boxed-arith true)]
     :else (mixed-dbl-result node1 cls argnodes)))
 
+;; (+ a b x) is (+ (+ a b) x): how many operands come before the first flonum, when
+;; that is two or more. The steps over them are exact, and can overflow, where a sum
+;; of their double values is neither.
+(defn- exact-prefix [nm cls]
+  (when (and (contains? #{"+" "-" "*"} nm) (> (count cls) 2))
+    (let [k (count (take-while (fn [c] (not (flonum-class? c))) cls))]
+      (when (and (> k 1) (< k (count cls))) k))))
+
+;; (< a b x) compares a with b as they are, so the fl op, over their double values,
+;; needs a flonum in each pair, or a literal no other integer shares a double with.
+(def ^:private max-exact-int 9007199254740992)
+(defn- fl-comparable-pairs? [nm cls argnodes]
+  (or (< (count cls) 3) (not (contains? #{"<" ">" "<=" ">=" "=="} nm))
+      (let [ok? (mapv (fn [c nd] (or (flonum-class? c)
+                                     (and (= c :wild) (< (- max-exact-int) (get nd :val) max-exact-int))))
+                      cls argnodes)]
+        (every? (fn [i] (or (nth ok? i) (nth ok? (inc i)))) (range (dec (count cls)))))))
+
+(declare arith-invoke)
+(defn- nest-exact-prefix
+  "NODE1, an n-ary + - or *, with its first K operands as a call of their own."
+  [nm k node1 ars tenv]
+  (let [inner (const-fold (assoc (select-keys node1 [:op :fn :pos :inline-chain])
+                                 :args (mapv (fn [r] (nth r 1)) (subvec ars 0 k))))
+        ir (if (= :const (get inner :op))
+             [nil inner]
+             (arith-invoke nm k inner (subvec ars 0 k) (get inner :args) tenv))
+        ars (into [ir] (subvec ars k))
+        args (mapv (fn [r] (nth r 1)) ars)]
+    (arith-invoke nm (count ars) (assoc node1 :args args) ars args tenv)))
+
+(defn- dbl-arith-invoke [ds nm node1 ars argnodes tenv]
+  (let [cls (mapv operand-class ars) prefix (exact-prefix nm cls)]
+    (cond
+      prefix (nest-exact-prefix nm prefix node1 ars tenv)
+      (= nm "/") (dbl-div-invoke ds node1 cls argnodes)
+      :else (dbl-invoke ds node1 cls argnodes))))
+
 (defn- arith-invoke
   "Specialize a clojure.core arithmetic/comparison call to the one kind every
   operand shares (:double, :long or :bigdec)."
@@ -702,10 +740,8 @@
         ls (lng-spec nm n)
         bs (bd-spec nm n)]
     (cond
-      (and ds (pos? n) (dbl-operands? nm cls argnodes))
-      (if (= nm "/")
-        (dbl-div-invoke ds node1 cls argnodes)
-        (dbl-invoke ds node1 cls argnodes))
+      (and ds (dbl-operands? nm cls argnodes) (fl-comparable-pairs? nm cls argnodes))
+      (dbl-arith-invoke ds nm node1 ars argnodes tenv)
       (and ls (pos? n) (or (long-operands? cls) (literal-long-division? nm cls)))
       [(propagate ls) (assoc node1 :num-kind :long)]
       ;; bigdec: every operand a bigdec (integer literals allowed, coerced at
