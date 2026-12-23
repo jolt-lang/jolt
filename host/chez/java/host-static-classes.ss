@@ -1761,7 +1761,7 @@
                 (when (or (jolt-nil? k) (jolt-nil? v)) (chm-npe!))
                 (with-chm self (chm-await-key! self k) (chm-store! self k v))))
             (if (hm-hashmap? m)
-                (map (lambda (kv) (make-map-entry (car kv) (cdr kv))) (hm-pairs-ordered m))
+                (map-flat (lambda (kv) (make-map-entry (car kv) (cdr kv))) (hm-pairs-ordered m))
                 (seq->list (jolt-seq m)))))
 ;; hashmap's methods, refusing a null key or value as ConcurrentHashMap does;
 ;; fixed arities, so a call allocates nothing for the check
@@ -2203,7 +2203,7 @@
 ;; prints as #object over its toString.
 ;; the entries =, hash and print walk, which see only keys and values
 (define (hm-entries self)
-  (map (lambda (kv) (make-map-entry (car kv) (cdr kv))) (hm-pairs-ordered self)))
+  (map-flat (lambda (kv) (make-map-entry (car kv) (cdr kv))) (hm-pairs-ordered self)))
 ;; A Map seqs through its entrySet's iterator on the JVM (RT.seq), so a seq
 ;; yields the map's own live entries (HashMap$Node, ConcurrentHashMap$MapEntry
 ;; ...), as a LinkedHashMap's already does, not detached MapEntry pairs

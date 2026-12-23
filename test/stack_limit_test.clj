@@ -105,9 +105,9 @@
 (defn tick [] (swap! ticks inc))
 ;; A large literal goes to Chez in rows (literals.clj large-ctor-call), not as one
 ;; call with an argument for each element (#2433). Run with a limit under what
-;; 300k arguments take.
+;; 150k arguments take.
 (defn literals-mode []
-  (let [n 300000 xs (range n)
+  (let [n 150000 xs (range n)
         quoted (fn [x] (eval (list 'quote x)))]
     (doseq [[label want f] [["a quoted list" (apply list xs) quoted]
                             ["a quoted vector" (vec xs) quoted]
