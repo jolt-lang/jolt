@@ -82,6 +82,17 @@
                               (and (pair? args) (pair? (cdr args)) (jolt-locale-key (cadr args)))
                               zone (sdf-elements-of pat) #t #f))))
 
+;; An image from 0.8.35 or before has #(pattern locale-id zone), and could hold a
+;; pattern that is none.
+(register-image-read-check! '("sdf")
+  (lambda (x)
+    (let ((st (jhost-state x)))
+      (and (fx=? (vector-length st) 3)
+           (let ((elts (guard (e (#t #f)) (sdf-elements-of (sdf-pattern st)))))
+             (if elts
+                 (begin (jhost-state-set! x (vector (sdf-pattern st) (sdf-locale st) (sdf-zone st) elts #t #f)) #f)
+                 (string-append "its pattern is not one SimpleDateFormat takes: " (sdf-pattern st))))))))
+
 ;; The names a format prints and reads, off the :date-names point.
 (define (sdf-names st) (date-names-for (sdf-locale st)))
 

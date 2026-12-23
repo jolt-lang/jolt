@@ -2044,5 +2044,20 @@
           "   (contains? hs k1) (contains? hs k2)])")
         "[true true true true true 10 20 10 20 true true]")))
 
+;; a Calendar and a SimpleDateFormat as 0.8.35 laid them out
+(let ((zone (timezone-of "UTC")))
+  (cleanup!)
+  (def-var! "user" "legacy-dates"
+    (jolt-vector (make-jhost "calendar" (vector 5 #f zone))
+                 (make-jhost "calendar" (vector #f (vector 2024 0 32 10 11 12 5) zone))
+                 (make-jhost "sdf" (vector "yyyy-MM-dd HH:mm" #f zone))))
+  (ev (string-append "(jolt.host/image-write! \"" tmp "\" legacy-dates)"))
+  (ok "older Calendar and SimpleDateFormat layouts restore"
+    (equal? (ev (string-append
+                  "(let [[a b f] (jolt.host/image-read \"" tmp "\")]"
+                  "  (.add a java.util.Calendar/DATE 1)"
+                  "  (pr-str [(.getTimeInMillis a) (.getTimeInMillis b) (.format f (.getTime b)) (.getTime (.parse f \"1970-01-01 00:01\"))]))"))
+            "[86400005 1706782272005 \"2024-02-01 10:11\" 60000]")))
+
 (printf "~a/~a state-image assertions passed\n" (- total fails) total)
 (when (> fails 0) (exit 1))

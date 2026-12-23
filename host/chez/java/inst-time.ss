@@ -957,6 +957,21 @@
   (apply (lambda (y mo d hh mm ss frac dow) (vector y (- mo 1) d hh mm ss frac))
          (inst-fields (+ ms (tz-offset-ms zone ms)))))
 
+;; An image from 0.8.35 or before has #(instant-ms|#f civil|#f zone), one of the two set.
+(register-image-read-check! '("calendar")
+  (lambda (c)
+    (let ((st (jhost-state c)))
+      (when (fx=? (vector-length st) 3)
+        (let ((ms (vector-ref st 0)) (f (vector-ref st 1)) (zone (vector-ref st 2)))
+          (jhost-state-set! c
+            (vector (or ms
+                        (local->utc zone
+                          (+ (* 86400000 (days-from-month (vector-ref f 0) (vector-ref f 1) (vector-ref f 2)))
+                             (* 3600000 (vector-ref f 3)) (* 60000 (vector-ref f 4))
+                             (* 1000 (vector-ref f 5)) (vector-ref f 6))))
+                    #f zone #f #f))))
+      #f)))
+
 (define (cal-pending-ms p zone)
   (let* ((v (vector-ref p 0)) (t (vector-ref p 1)) (era (vector-ref v cal-ERA)))
     (unless (memv era '(#f 0 1)) (throw-jvm 'IllegalArgumentException "Invalid era"))

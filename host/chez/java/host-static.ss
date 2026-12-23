@@ -1462,7 +1462,8 @@
         (else #f)))
 ;; A layout an older image may hold that this process cannot take: CHECK sees
 ;; the value as read, before anything is rebuilt from it, and answers why it
-;; cannot be read (the image read then fails naming it) or #f.
+;; cannot be read (the image read then fails naming it) or #f. One that can be
+;; brought up to date is given its present state there.
 (define image-read-check-by-tag (make-hashtable string-hash string=?))
 (define (register-image-read-check! tags check)
   (jolt-with-mutex host-registry-mu
