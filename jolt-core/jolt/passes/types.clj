@@ -1280,7 +1280,10 @@
   (non-nil), def vars carry their inferred init type."
   [unit m] (swap! (:config unit) assoc :vtypes (or m {})))
 
-(defn reset-escapes! [unit] (reset! (:escapes unit) #{}))
+;; Fns a call by a literal name can reach (the build's dce-wp-by-name): they
+;; escape from the first pass on, as a #'f in the program would make them.
+(def ^:dynamic *forced-escapes* #{})
+(defn reset-escapes! [unit] (reset! (:escapes unit) *forced-escapes*))
 (defn collected-escapes [unit] (vec @(:escapes unit)))
 
 (defn check-form
@@ -1779,7 +1782,8 @@
   ;; the walk reads the unit's lean field types (reset per round below) for untagged
   ;; record fields; the box is the atom, so a reset each round is seen by the reads.
   (binding [*field-type-box* (:field-types unit)
-            *wp-round-cap* (round-cap-opt opts)]
+            *wp-round-cap* (round-cap-opt opts)
+            *forced-escapes* (set (get opts :escapes))]
     ;; what an earlier run on this unit derived is no input to this one: its
     ;; return types and field types would type the pm-rets walk below
     (set-rtenv! unit {})

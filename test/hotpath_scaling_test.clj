@@ -156,7 +156,10 @@
            "StringTokenizer is scanning its token list per token again (host-static-classes.ss)")
     (judge-scaling "rethrow" #(message-of rethrow-out n1) #(message-of rethrow-out (* 4 n1)) 2 2.0
            "a catch is walking every open try again (sa-unwind-to!, scheme-adapter-runtime.ss)")
-    (judge-scaling "delays" #(message-of delay-out n1) #(message-of delay-out (* 4 n1)) 2 2.0
+    ;; 4.0, not 2.0: the big arm's stack is 4x deeper, and a collection copies the
+    ;; live stack, which reads 2.1-2.7 on a CI runner though the cost per level is
+    ;; flat. The quadratic escape reads ~20.
+    (judge-scaling "delays" #(message-of delay-out n1) #(message-of delay-out (* 4 n1)) 2 4.0
            "a throwing delay is walking every open delay again (jolt-delay-force-slow, concurrency.ss)"))
 
   ;; timeout arming: a plain 1-vs-4 row, not a balanced one. Arming is not
