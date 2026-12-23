@@ -294,6 +294,9 @@ if [ -d "$wpdead" ]; then
     fi
   done
 fi
+# A child process with the IO poller in the binary: closing its pipes calls the
+# poller's cancel! and forget! by name, from the process shim (jolt#2360).
+run_local_case shake-poller-process-app app.core "" ""
 # Calls the fixpoint has to see or allow for, each of which gave a wrong answer
 # or crashed: from a macro's expander, ns metadata, a #tag's form, through #'f,
 # and to a ^:redef fn. The printed answers are the interpreter's.

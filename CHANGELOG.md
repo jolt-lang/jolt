@@ -176,6 +176,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(expect x nil)`, which hands its own `&form` on, so the expansion holds the
   call it came from. Tier-0 followed that cycle without end as it stored a
   fn's expansions for a later compile. The compiler that replaced it does not.
+- **A tree-shaken binary no longer throws when it closes a child process's
+  pipe** (a regression in 0.8.35). A program that reached the IO poller's
+  `wait-ready`, as `jolt.socket` does, and started processes kept `wait-ready`
+  but dropped `cancel!`, which the process shim calls by name. So closing a
+  child's output, as `sh` does, threw "Attempting to call unbound fn:
+  #'jolt.io-poller/cancel!". The shake now keeps `cancel!` and `forget!`
+  whenever it keeps any of the poller (#2360).
 
 - **String case conversion honours its `Locale`.** `(.toUpperCase s locale)` and
   `(.toLowerCase s locale)` dropped the argument. Turkish and Azeri now map
