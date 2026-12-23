@@ -37,6 +37,9 @@
   ;; A stale claim: provstale declares java.util.zip.CRC32, which the runtime
   ;; provides since java.util.zip moved in, alongside a class only it provides.
   :prov3  {:extra-deps {local/provstale {:local/root "../provstale"}}}
+  ;; Members a dependency adds to java.util.TimeZone, a runtime class
+  ;; (jolt#2421): provmember declares them as Class#member.
+  :prov4  {:extra-deps {local/provmember {:local/root "../provmember"}}}
   ;; a dep directory with NO deps.edn defaults to its src path
   :noedn  {:extra-deps {local/libnoedn {:local/root "../libnoedn"}}}
   ;; -X / -T exec fixtures
