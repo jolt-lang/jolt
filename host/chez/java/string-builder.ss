@@ -315,7 +315,7 @@
   (cond ((null? args) (make-sb-state "" 16))
         ((jolt-nil? (car args)) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")))
         ((and (integer? (car args)) (exact? (car args)) (not (jolt-bigint-print? (car args))))
-         (let ((cap (sr-int-arg (car args))))
+         (let ((cap (jolt-unchecked-int (car args))))
            (when (< cap 0) (throw-jvm 'NegativeArraySizeException (number->string cap)))
            (make-sb-state "" cap)))
         ;; StringBuilder(String) and StringBuilder(CharSequence)
