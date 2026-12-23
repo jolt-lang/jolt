@@ -2853,7 +2853,9 @@
          => (lambda (use)
               (for-each
                 (lambda (f)
-                  (let ((tag (guard (e (#t (error 'jolt-build (string-append "--profile-use: " f " is not a profile a --profile-gen binary wrote"))))
+                  (let ((tag (guard (e (#t (error 'jolt-build
+                                          (string-append "--profile-use: " f " is not a profile a --profile-gen binary wrote ("
+                                                         (call-with-string-output-port (lambda (p) (display-condition e p))) ")"))))
                                (sa-block-profile-tag f))))
                     (unless (equal? tag mode)
                       (error 'jolt-build

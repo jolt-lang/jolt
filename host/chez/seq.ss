@@ -627,10 +627,19 @@
 ;; …with every cell of the chain carrying one flavor. A collection's seq view is
 ;; the same class all the way down on the JVM ((next (keys m)) is another KeySeq),
 ;; so the kind goes on the whole chain and not just its head.
+;; Recursion spares a short list the reversed copy; past list->cseq-depth the
+;; copy is made, or a flat list of a few million elements would be a stack that
+;; deep and pass the limit (rt.ss jolt-install-stack-limit!).
+(define list->cseq-depth 1000)
 (define (list->cseq/k xs kind)
-  (if (null? xs) jolt-nil
-      (let ((t (list->cseq/k (cdr xs) kind)))
-        (make-cseqn (car xs) t kind jolt-nil (if (jolt-nil? t) 1 (fx+ (cseqn-cnt t) 1))))))
+  (define (cell x t)
+    (make-cseqn x t kind jolt-nil (if (jolt-nil? t) 1 (fx+ (cseqn-cnt t) 1))))
+  (let rec ((xs xs) (room list->cseq-depth))
+    (cond ((null? xs) jolt-nil)
+          ((fx=? room 0)
+           (let loop ((r (reverse xs)) (t jolt-nil))
+             (if (null? r) t (loop (cdr r) (cell (car r) t)))))
+          (else (let ((t (rec (cdr xs) (fx- room 1)))) (cell (car xs) t))))))
 
 ;; ---- variadic rest: passing a LAZY tail through a Chez rest parameter --------
 ;; A Chez rest parameter must be a proper list, so `apply` would have to realize

@@ -123,6 +123,21 @@
 ;; answers with one inline type test.
 (define-syntax str-unit?
   (syntax-rules () ((_ x) (let ((v x)) (and (not (string? v)) (jsurr? v))))))
+;; The strings of a list as one. string-append takes them as arguments, on the
+;; stack, and works through them recursively: a few million, from (apply str xs) or
+;; a str/replace with as many matches, passed the stack limit (rt.ss
+;; jolt-install-stack-limit!). A long list is copied piece by piece instead.
+(define (strings-append strs)
+  (let count ((l strs) (n 0) (len 0))
+    (cond ((pair? l) (count (cdr l) (fx+ n 1) (fx+ len (string-length (car l)))))
+          ((fx<? n 1000) (apply string-append strs))
+          (else (let ((out (make-string len)))
+                  (let copy ((l strs) (at 0))
+                    (if (null? l)
+                        out
+                        (let ((m (string-length (car l))))
+                          (sa-string-copy-range! out at (car l) 0 m)
+                          (copy (cdr l) (fx+ at m))))))))))
 (define jolt-str
   (case-lambda
     (() "")
@@ -145,7 +160,7 @@
          (jolt-str-units (cons a (cons b (cons c rest))))
          (let loop ((xs rest) (acc (list (jolt-str-piece c) (jolt-str-piece b) (jolt-str-piece a))))
            (cond
-             ((null? xs) (apply string-append (reverse acc)))
+             ((null? xs) (strings-append (reverse acc)))
              ((str-unit? (car xs)) (jolt-str-units (cons a (cons b (cons c rest)))))
              (else (loop (cdr xs) (cons (jolt-str-piece (car xs)) acc)))))))))
 ;; str over arguments among which are surrogate units: a high unit directly
@@ -154,7 +169,7 @@
 (define (jolt-str-units xs)
   (let loop ((xs xs) (acc '()))
     (cond
-      ((null? xs) (apply string-append (reverse acc)))
+      ((null? xs) (strings-append (reverse acc)))
       ((and (jsurr-high? (car xs)) (pair? (cdr xs)) (jsurr-low? (cadr xs)))
        (loop (cddr xs)
              (cons (string (surrogates->char (jsurr-unit (car xs)) (jsurr-unit (cadr xs)))) acc)))
@@ -237,7 +252,7 @@
           (if (null? pieces)
               (string-copy s)
               (let ((parts (reverse (save-span start n pieces))))
-                (if (for-all string? parts) (apply string-append parts) (jolt-str-units parts))))
+                (if (for-all string? parts) (strings-append parts) (jolt-str-units parts))))
           (let ((rep (jolt-invoke1 cmap (string-ref s i))) (next (fx+ i 1)))
             (if (jolt-truthy? rep)
                 (loop next next (cons rep (save-span start i pieces)))

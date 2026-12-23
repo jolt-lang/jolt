@@ -317,6 +317,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never a partition's count, as on the JVM.
 - `vswap!` refuses a value that is no volatile, `(unchecked-char \a)` is `\a`,
   and `(unchecked-float nil)` names the method the JVM does.
+- **Runaway recursion stops at 64MB of stack by default**, or at 80% of the heap
+  ceiling where that is less. The default was the 80% alone, which grew with the
+  machine: 6.8GB on a 32GB one, for each thread. 64MB is up to about 8 million
+  of the smallest frames, 2-3 million of a typical function's, or 20 thousand
+  nested `try`s. `JOLT_STACK_LIMIT` still sets it or turns it off (#2408).
+- `apply list` and `list*`, reading a list, `apply str`, `str/replace` and
+  `String.repeat` no longer use stack for each element or match, which for a few million of them is more than the
+  limit. Nor does `jolt build --profile-use` reading a profile (#2408).
+- The stack limit counts all a deep stack holds. A recursion through `try`,
+  `binding` or a delay read as a small part of its size, so it met the heap
+  ceiling first, as an `OutOfMemoryError`, or ran on for minutes. The collector
+  also keeps its nursery small while a stack is deep, so a stack no longer passes
+  its limit by hundreds of megabytes unseen (#2408).
+- `bin/jolt` in source mode has a heap ceiling, as the built `jolt` does. It
+  ignored `JOLT_MAX_HEAP` and grew until the kernel killed it (#2408).
+- A caught `OutOfMemoryError` no longer keeps the stack it was thrown from, which
+  made the handler's next allocation run out again.
 - An exception caught under many open `try`s, `finally`s or forcing delays no
   longer costs time in proportion to how many are open. A catch leaves only the
   frames between the throw and itself, so a rethrow through 16,000 nested `try`s
