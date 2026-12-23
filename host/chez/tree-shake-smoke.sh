@@ -343,11 +343,24 @@ if [ -f "$tmp/wp-retry-app-shake-err" ] \
   echo "  - wp-retry-app: FAIL (want one whole-program inference report on stderr)"; fail=1
   head -20 "$tmp/wp-retry-app-shake-err" | sed 's/^/      /'
 fi
+# Values that reach a typed param, call result or field other than by the call
+# that typed it: a recur, a self-call, an impl no body of which can be read.
+JOLT_WP_TRACE=1 run_local_case wp-unseen-values-app app.core "" ""
+if grep -qs 'whole-program inference is off' "$tmp/wp-unseen-values-app-plain-out" "$tmp/wp-unseen-values-app-shake-err"; then
+  echo "  - wp-unseen-values-app: FAIL (inference is off, so nothing here is typed)"; fail=1
+fi
+# The launcher hands -main strings, whatever else calls it.
+run_local_case wp-main-args-app app.core "9" ""
+b="$tmp/wp-main-args-app-shake"
+if [ -x "$b" ] && [ "$("$b" 9 2>&1 | tr '\n' ' ')" != "string 10 number 8081 " ]; then
+  echo "  - wp-main-args-app: FAIL (got '$("$b" 9 2>&1 | head -5)')"; fail=1
+fi
 for c in "wp-open-calls-app:9.0 9 [1 4] 16 3.0 6" "wp-computed-name-app:9.0 9 9 9 9 9 9 9" \
-         "wp-named-calls-app:9.0 9.0 9.0 9.0 9.0 9.0 9 9 9 9 9" \
+         "wp-named-calls-app:9.0 9.0 9.0 9.0 9.0 9.0 9 9 9 9 9 9" \
          "shake-async-port-app:true 1 true 2 nil" \
          "wp-retry-app:threw 3 9.0" \
          "wp-typed-values-app:ok" \
+         "wp-unseen-values-app:ok" \
          "wp-open-writes-app:3.0 6.0 ClassCastException NullPointerException ClassCastException"; do
   b="$tmp/${c%%:*}-shake"
   if [ -x "$b" ] && [ "$("$b" 2>&1 | tr '\n' ' ' | sed 's/ $//')" != "${c#*:}" ]; then

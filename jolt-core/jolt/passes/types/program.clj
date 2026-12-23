@@ -5,39 +5,24 @@
   walk here; jolt.passes.types drives it and folds each walk's outputs in."
   (:require [jolt.ir :refer [reduce-ir-children]]
             [jolt.host :refer [dl-mark]]
-            [jolt.passes.types.lattice :refer [join]]))
+            [jolt.passes.types.lattice :refer [join]]
+            [jolt.passes.types.params :refer [bound-in]]))
 
 (defn var-key
   "\"ns/name\" of a :var, :the-var or :def node."
   [node]
   (str (get node :ns) "/" (get node :name)))
 
-;; the keys more than one top-level def gives a value: which definition a call
-;; reaches depends on when it runs, so no one body types them.
+;; the keys more than one def gives a value, wherever the def sits: which
+;; definition a call reaches depends on when it runs, so no one body types them.
 (defn- wp-redefined [nodes]
-  (second (reduce (fn [[seen dup] d]
-                    (if (and (= :def (get d :op)) (get d :init))
-                      (let [k (var-key d)]
-                        (if (contains? seen k) [seen (conj dup k)] [(conj seen k) dup]))
-                      [seen dup]))
-                  [#{} #{}] nodes)))
-
-(defn- node-binds
-  "The local names NODE itself binds."
-  [node]
-  (case (get node :op)
-    (:let :loop) (map first (get node :bindings))
-    :let-values (get node :names)
-    :fn (cons (get node :name)
-              (mapcat (fn [a] (cons (get a :rest) (get a :params))) (get node :arities)))
-    :try [(get node :catch-sym)]
-    nil))
-
-(defn- bound-in
-  "Every local name bound anywhere in NODE."
-  [node]
-  (letfn [(walk [acc n] (reduce-ir-children walk (into acc (node-binds n)) n))]
-    (disj (walk #{} node) nil)))
+  (letfn [(walk [acc n]
+            (let [k (when (and (= :def (get n :op)) (get n :init)) (var-key n))
+                  acc (cond (nil? k) acc
+                            (contains? (nth acc 0) k) (update acc 1 conj k)
+                            :else (update acc 0 conj k))]
+              (reduce-ir-children walk acc n)))]
+    (nth (reduce walk [#{} #{}] nodes) 1)))
 
 (defn- untyped-reason
   "Why NODE, a def of a fn, gets no param types from its callers, or nil when it

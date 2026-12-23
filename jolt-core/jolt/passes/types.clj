@@ -30,6 +30,8 @@
             [jolt.passes.types.program :refer
              [var-key wp-specializable wp-empty-ptypes wp-find-entry self-env dl-call-mark
               wp-contribute wp-memo-entry wp-pick-seeds]]
+            [jolt.passes.types.params :refer [rebound-params param-types arity-ret nhint-seeded-doubles]]
+            [jolt.passes.types.impls :refer [method-impls register-impl-invoke?]]
             [jolt.passes.types.narrow :refer
              [fold-preds defrec-tag-fn pure-node? if-narrow]]
             [jolt.passes.types.constraint :as c]
@@ -68,7 +70,7 @@
 ;;                     precede its call (the closed-world ordering RFC 0005 assumes).
 ;;   :last-diags       diagnostics from the last checking run, for take-diags! to drain.
 ;;   :check-mode       {:on :strict} — whether run-inference also checks, and strictly.
-;;   :pm-rets          "Proto/method"->join of its impls' return types, so a protocol-
+;;   :pm-rets          "Proto/method"->arg count->join of its impls' return types, so a protocol-
 ;;                     method call types as that record when every impl returns the same
 ;;                     one (monomorphic). A disagreeing impl widens it to :any.
 ;;   :wp-seeds         per-def structural param seeds param-seeds-for reads.
@@ -241,15 +243,15 @@
       (if (contains? string-ns-ret-fns nm) :str :any)
       :any)))
 
-;; a protocol-method call types as its impls' joined return
+;; a protocol-method call of N args types as its impls' joined return
 ;; (monomorphic): so (:ray (scatter m ..)) reads off a Ray. nil when unknown.
-(defn- protocol-ret-type [fnode env]
+(defn- protocol-ret-type [fnode n env]
   (let [pm (protocol-method-of env fnode)
-        pmr (when pm (get @(:pm-rets (:unit env)) (str (nth pm 0) "/" (nth pm 1))))]
+        pmr (when pm (get (get @(:pm-rets (:unit env)) (str (nth pm 0) "/" (nth pm 1))) n))]
     (when (and pmr (not= pmr :any)) pmr)))
 
 ;; a user fn whose return type the fixpoint has estimated
-(defn- var-call-ret-type [fnode env]
+(defn- var-call-ret-type [fnode n env]
   (let [shapes (get env :record-shapes)
         rs (var-entry shapes fnode)
         r (when-not rs (var-entry (get env :rtenv) fnode))]
@@ -260,7 +262,7 @@
       ;; declared hints so nested records stay typed
       rs (record-type-from-entry rs (var-key fnode) type-depth shapes)
       r r
-      :else (let [pr (protocol-ret-type fnode env)]
+      :else (let [pr (protocol-ret-type fnode n env)]
               (if pr pr (library-ret-type fnode))))))
 
 ;; Is NODE the local a fn literal's own name binds, in the def being typed for the
@@ -270,10 +272,10 @@
   (and (= :local (get node :op)) (some? (get env :own-name))
        (= (get node :name) (get env :own-name))))
 
-(defn- call-ret-type [fnode env]
+(defn- call-ret-type [fnode n env]
   (let [op (get fnode :op)]
     (cond
-      (= op :var) (var-call-ret-type fnode env)
+      (= op :var) (var-call-ret-type fnode n env)
       (= op :host) (let [nm (get fnode :name)]
                     (cond (contains? num-ret-fns nm) :num
                            (contains? vector-ret-fns nm) (mk-vec :any)
@@ -373,13 +375,7 @@
 ;; also takes an accumulator).
 (def ^:private hof-table op-registry/hof-table)
 
-(defn- infer-fn-seeded
-  "Infer a fn-literal passed to a HOF, seeding the given params to element/accum
-  types (seeds: param-index -> type), other params :any, captured locals from
-  tenv. Returns [ret-type node'] — ret is the lub of arity tail types, used to
-  type the HOF result (e.g. reduce's accumulator, mapv's element)."
-  [node seeds tenv env]
-  (summary/infer-seeded infer node seeds tenv env))
+(declare infer-fn-seeded)
 
 ;; --- :invoke call patterns ---------------------------------------------------
 ;; infer's :invoke arm splits the callee/args once, then dispatches by callee
@@ -395,7 +391,7 @@
         v (pred-on cn (ty ar) (defrec-tag-fn env))]
     (if (and (not (nil? v)) (pure-node? (nd ar)))
       [:any {:op :const :val v}]
-      [(call-ret-type fnode env) (assoc-ir node :args (nds args [ar]))])))
+      [(call-ret-type fnode 1 env) (assoc-ir node :args (nds args [ar]))])))
 
 ;; A declared-record guard whose every tested value inference already proves is
 ;; that record answers true at compile time; const-fold then keeps only the
@@ -550,7 +546,7 @@
             r (loop [seed start rounds reduce-acc-rounds]
                 (if (or (= seed :any) (= rounds 0))
                   :any
-                  (let [next (join seed (ty (infer-fn-seeded fnode {0 seed 1 et} tenv sub)))]
+                  (let [next (join seed (ty (infer-fn-seeded fnode {:seeds {0 seed 1 et}} tenv sub)))]
                     (if (= next seed) seed (recur next (- rounds 1))))))]
         (when memo (swap! memo assoc fnode [ctx r]))
         r))))
@@ -570,7 +566,7 @@
         acc-t (reduce-acc-type (nth args 0) init-t et tenv env)]
     (if (get env :acc-probe?)
       [acc-t node]
-      (let [fn-r (infer-fn-seeded (nth args 0) {0 acc-t 1 et} tenv (assoc env :caught? true))]
+      (let [fn-r (infer-fn-seeded (nth args 0) {:seeds {0 acc-t 1 et}} tenv (assoc env :caught? true))]
         [(join acc-t (ty fn-r))
          (assoc-ir node :args (keep-mapped args (if three
                                            [(nd fn-r) (nd init-r) (nd coll-r)]
@@ -587,7 +583,7 @@
   [node cn args tenv env]
   (let [coll-rs (mapv (fn [a] (infer a tenv env)) (rest args))
         et (let [ct (ty (nth coll-rs 0))] (if (vec-type? ct) (velem ct) :any))
-        fn-r (infer-fn-seeded (nth args 0) {(get (get hof-table cn) :epos) et} tenv (assoc env :caught? true))
+        fn-r (infer-fn-seeded (nth args 0) {:seeds {(get (get hof-table cn) :epos) et}} tenv (assoc env :caught? true))
         rt (cond (= cn "mapv") (mk-vec (ty fn-r))
                  (= cn "filterv") (mk-vec et)
                  :else :any)]
@@ -628,7 +624,7 @@
              (mk-vec (reduce join (velem base) rest-ts))
              (and (= cn "into") (vec-type? base) (= 2 n) (vec-type? (nth rest-ts 0)))
              (mk-vec (join (velem base) (velem (nth rest-ts 0))))
-             :else (call-ret-type fnode env))]
+             :else (call-ret-type fnode n env))]
     [rt (assoc-ir node :args (nds args ares))]))
 
 ;; A parameter carrying a primitive tag jolt acts on nowhere (analyzer
@@ -735,7 +731,7 @@
       ;; (+ x), (min x) …: the argument itself (op-registry arg1-identity-ops)
       (and cn (= 1 (:n c)) (contains? op-registry/arg1-identity-ops cn))
       [(ty (nth ares 0)) nil]
-      :else (let [t (call-ret-type (:fnode c) env)
+      :else (let [t (call-ret-type (:fnode c) (:n c) env)
                   m (when (= t :any) (dl-call-mark c env))]
               (if m [(nth m 1) (nth m 0)] [t nil])))))
 
@@ -1004,7 +1000,12 @@
 
 (defn- infer-do [node tenv env]
   (let [ss (get node :statements)
-        stmts (keep-mapped ss (mapv (fn [s] (nth (infer s tenv env) 1)) ss))
+        ;; what follows a throw does not run
+        after (if (get env :summary?) (assoc env :summary-conditional? true) env)
+        [stmts env] (reduce (fn [[acc e] s]
+                              [(conj acc (nth (infer s tenv e) 1)) (if (= :throw (get s :op)) after e)])
+                            [[] env] ss)
+        stmts (keep-mapped ss stmts)
         r (infer (get node :ret) tenv env)]
     [(nth r 0) (assoc-ir node :statements stmts :ret (nth r 1))]))
 
@@ -1058,41 +1059,35 @@
               (get node :pos)]))
     [:any (assoc-ir node :args (nds (get node :args) ares))]))
 
-;; one arity of a fn literal: its params shadow the enclosing tenv (see infer-fn).
-(defn- infer-fn-arity [a node self tenv env fenv]
-  (let [shapes (get env :record-shapes)
-        phm (reduce (fn [m pr] (assoc m (nth pr 0) (nth pr 1)))
-                    {} (get a :phints))
-        pe (reduce (fn [e p]
-                     (assoc e p
-                            (let [ent (get shapes (get phm p))]
-                              (if ent (record-type-from-entry ent (get phm p) type-depth shapes) :any))))
-                   tenv (get a :params))
+(defn- infer-fn-arity [a node seeds rebound tenv env]
+  (let [ptypes (param-types a seeds rebound (get env :record-shapes))
+        ;; a (fn f [] …) self-reference shadows a same-named outer local; a fn's
+        ;; own type is opaque to the lattice
+        pe (into (if (get node :name) (assoc tenv (get node :name) :any) tenv) ptypes)
         pe (if (get a :rest) (assoc pe (get a :rest) :any) pe)
-        ;; a (fn f [] …) self-reference shadows any
-        ;; same-named outer local — bind it :any (a fn's
-        ;; own type is opaque to the lattice), else it
-        ;; inherits the outer local's type.
-        pe (if self (assoc pe self :any) pe)
-        _ (when (get env :checking?) (report-dead-hints! a node env))]
-    (assoc-ir a :body (nth (infer (get a :body) pe fenv) 1))))
+        _ (when (get env :checking?) (report-dead-hints! a node env))
+        br (infer (get a :body) pe env)
+        ret (arity-ret a (ty br))]
+    [ret (nhint-seeded-doubles (assoc-ir a :body (nd br)) seeds ptypes ret)]))
 
-;; a closure inherits the enclosing tenv so CAPTURED locals keep their
-;; types (e.g. a reduce closure that calls (f captured-struct ...)). Its own
-;; params shadow to :any UNLESS a param carries a ^Record declared hint
-;; (:phints, name -> ctor-key) — then seed it to that record type so field
-;; reads off it bare-index per-form, not only under whole-program. This is
-;; what makes a protocol method's `this` (hinted by defrecord/extend-type)
-;; read its fields without the runtime tag guard.
-(defn- infer-fn [node tenv env]
+;; A closure inherits the enclosing tenv, so captured locals keep their types (a
+;; reduce closure that calls (f captured-struct ...)); its own params shadow it.
+(defn- infer-fn-seeded
+  "Infer fn literal NODE, answering [ret-type node'], ret the join of its arities'
+  types. OPTS :seeds gives the types of the params a caller passes, by index (a
+  HOF's element or accumulator, a summary's type variables), of which a param the
+  body rebinds takes none; :runs? says the body runs whenever the enclosing one
+  does, as a summary's own body does."
+  [node {:keys [seeds runs?]} tenv env]
   ;; a nested closure resets the self/loop context: its own recur/self-call
   ;; targets IT, not the enclosing whole-program def, so it must not collect
   ;; into that def's param key.
   (let [fenv (cond-> (assoc env :self-name nil :self-key nil :self-params nil :in-loop? false
                                   :loop-recurs nil)
                ;; a closure's body runs when it is called, if ever
-               (get env :summary?) (assoc :summary-conditional? true))
-        self (get node :name)
+               (and (get env :summary?) (not runs?)) (assoc :summary-conditional? true))
+        rebound (when (some (fn [s] (and s (not= s :any))) (if (map? seeds) (vals seeds) seeds))
+                  (rebound-params node))
         ;; A ^:once fn (a lazy-seq thunk) gives up its captures as it runs --
         ;; the JVM nulls them, and the back end empties the closure's box --
         ;; so a body that threw and runs again sees them nil. Whatever their
@@ -1102,11 +1097,13 @@
         tenv (if (get node :once)
                (reduce (fn [e k] (if (contains? e k) (assoc e k (join-t :nil (get e k))) e))
                        tenv (or (once-captures node) (keys tenv)))
-               tenv)]
-    [:any (assoc-ir node :arities
-               (keep-mapped (get node :arities)
-                          (mapv (fn [a] (infer-fn-arity a node self tenv env fenv))
-                                (get node :arities))))]))
+               tenv)
+        arities (get node :arities)
+        res (vec (map-indexed (fn [i a] (infer-fn-arity a node seeds (get rebound i) tenv fenv)) arities))]
+    [(if (seq res) (reduce join (mapv (fn [r] (erase-decl (ty r))) res)) :any)
+     (assoc-ir node :arities (nds arities res))]))
+
+(defn- infer-fn [node tenv env] [:any (nd (infer-fn-seeded node nil tenv env))])
 
 ;; Strict mode is the only reader of the user-fn registry, and the registry
 ;; lives on the unit: on the always-on compile check's long-lived unit,
@@ -1355,49 +1352,42 @@
        [(erase-decl (nth r 0)) (nth r 1) @(get env :calls)]))))
 
 ;; --- protocol-method return types -------------------------------------------
-;; An impl is emitted as (register-(inline-)method TAG "Proto" "method" (fn ...)).
-;; Its fn body's return type is one impl's contribution to the method's return; the
-;; join over every impl is the method's return type (monomorphic when all agree).
+;; An impl's body's return type is one contribution to what a call of the method
+;; with that many args answers; the join over every impl of the method
+;; (jolt.passes.types.impls) is the call's type (monomorphic when all agree).
 
-(defn register-impl-invoke?
-  "Recognize a register-inline-method / register-method invoke node whose first
-  three args are const strings and whose fn arg is a fn literal. Returns
-  [type-name proto method fn-node] or nil. The one shared predicate — the
-  backend and both inference paths use it so the checks can't drift."
-  [node]
-  (let [f (:fn node) a (:args node)]
-    (when (and (= :var (:op f)) (= "clojure.core" (:ns f))
-               (#{"register-inline-method" "register-method"} (:name f))
-               (= 4 (count a)))
-      (let [[tc pc mc fc] a]
-        (when (and (= :const (:op tc)) (string? (:val tc))
-                   (= :const (:op pc)) (string? (:val pc))
-                   (= :const (:op mc)) (string? (:val mc))
-                   (= :fn (:op fc)))
-          [(:val tc) (:val pc) (:val mc) fc])))))
+(defn- impl-param-types
+  "tenv for arity I of impl fn FNN: param 0, the receiver, is RTYPE unless the body
+  rebinds it (REBOUND: rebound-params of the fn)."
+  [fnn i rtype rebound]
+  (let [p (first (get (nth (get fnn :arities) i) :params))]
+    (if (and rtype p (not (contains? (nth rebound i) 0))) {p rtype} {})))
 
-(defn- impl-reg-ret [unit node]
-  (when-some [[type-name proto method fnn] (register-impl-invoke? node)]
-    (when (seq (get fnn :arities))
-      (let [arity (first (get fnn :arities))
-            rtype (inline-impl-receiver-type unit type-name (get arity :params))
-            tenv (if rtype {(first (get arity :params)) rtype} {})]
-        [(str proto "/" method)
-         (nth (infer-body unit (get arity :body) tenv) 0)]))))
-
-(defn- walk-pm-rets [unit node acc]
-  (let [kr (impl-reg-ret unit node)
-        acc (if kr (update acc (nth kr 0) (fn [t] (if t (join t (nth kr 1)) (nth kr 1)))) acc)]
-    (reduce-ir-children (fn [a c] (walk-pm-rets unit c a)) acc node)))
+(defn- impl-rets
+  "{arg count -> return type} of one impl of a method, or :any for a variadic one."
+  [unit [type-name fnn]]
+  (let [arities (get fnn :arities) rebound (rebound-params fnn)]
+    (if (some :rest arities)
+      :any
+      (reduce-kv (fn [m i a]
+                   (let [params (get a :params)
+                         rtype (inline-impl-receiver-type unit type-name params)
+                         tenv (impl-param-types fnn i rtype rebound)]
+                     (assoc m (count params) (arity-ret a (nth (infer-body unit (get a :body) tenv) 0)))))
+                 {} arities))))
 
 (defn collect-pm-rets!
-  "Scan the unit's nodes for protocol-method impl registrations and stash each
-  method's joined impl-return type (record-shapes must already be installed)."
+  "Scan the unit's nodes for protocol-method impls and stash each method's joined
+  impl-return type by arg count (record-shapes must already be installed)."
   [unit nodes]
-  ;; walk-pm-rets -> impl-reg-ret reads field types (inline-impl-receiver-type /
-  ;; infer-body); self-bind so this public entry is correct off any caller.
+  ;; the impls' bodies read field types (inline-impl-receiver-type / infer-body);
+  ;; self-bind so this public entry is correct off any caller.
   (binding [*field-type-box* (:field-types unit)]
-    (reset! (:pm-rets unit) (reduce (fn [acc n] (walk-pm-rets unit n acc)) {} nodes))))
+    (reset! (:pm-rets unit)
+            (reduce-kv (fn [m k impls]
+                         (let [rets (mapv (fn [im] (impl-rets unit im)) impls)]
+                           (if (some #{:any} rets) m (assoc m k (apply merge-with join rets)))))
+                       {} (method-impls nodes)))))
 
 ;; --- inline method body receiver typing ------------------------------------
 ;; A defrecord/deftype inline method body reads its fields via (get this :field).
@@ -1432,17 +1422,16 @@
     (when (seq (get fnn :arities))
       (let [rtype (inline-impl-receiver-type unit type-name
                      (get (first (get fnn :arities)) :params))
+            rebound (rebound-params fnn)
             env (mk-env unit false false)
             args (:args n)]
         (when rtype
           ;; re-infer every arity with param 0 seeded as record type
-          (let [annotated (mapv (fn [arity]
-                                  (let [params (get arity :params)
-                                        tenv (if (seq params)
-                                               {(first params) rtype} {})]
-                                    (assoc arity :body
-                                           (nth (infer (get arity :body) tenv env) 1))))
-                                (get fnn :arities))]
+          (let [annotated (vec (map-indexed
+                                 (fn [i arity]
+                                   (assoc arity :body
+                                          (nth (infer (get arity :body) (impl-param-types fnn i rtype rebound) env) 1)))
+                                 (get fnn :arities)))]
             (assoc n :args (assoc args 3 (assoc fnn :arities annotated)))))))))
 
 (defn reinfer-inline-method-bodies
@@ -1495,18 +1484,20 @@
   ;; built under the rich box so its :num fields surface for dbl-arith? contagion.
   (binding [*field-type-box* (:field-types unit)]
     (let [params (get arity :params)
+          fnn {:op :fn :arities [arity]}
+          tenv-of (fn [rtype] (impl-param-types fnn 0 rtype (rebound-params fnn)))
           body (get arity :body)
           rich-rtype (binding [*field-type-box* (:rich-field-types unit)]
                        (inline-impl-receiver-type unit type-name params))]
       (if (not rich-rtype)
         [arity false false]
         (let [env (mk-env unit false false)
-              rich-res (infer body (if (seq params) {(first params) rich-rtype} {}) env)
+              rich-res (infer body (tenv-of rich-rtype) env)
               rich-body (nth rich-res 1)
               rich-ret (nth rich-res 0)
               lean-rtype (inline-impl-receiver-type unit type-name params)
               lean-body (if lean-rtype
-                          (nth (infer body (if (seq params) {(first params) lean-rtype} {}) env) 1)
+                          (nth (infer body (tenv-of lean-rtype) env) 1)
                           body)]
           (if (> (count-coerce-double rich-body) (count-coerce-double lean-body))
             [(assoc arity :body rich-body) true (= :double rich-ret)]

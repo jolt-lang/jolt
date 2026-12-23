@@ -205,4 +205,15 @@
                        ":double")
             #t)
 
+;; Which of two defs of one name a call reaches depends on when it runs, wherever
+;; the second sits.
+(define (twice-seeded? second-def)
+  (wp-infer! U (jolt-vector (anode "(def tw (fn [x] (* x 2.0)))")
+                            (anode "(def use-tw (fn [] (tw 3.0)))") (anode second-def)))
+  (gate-sub? (pr-str ((var-deref "jolt.passes.types" "param-num-seeds-for") U "user/tw")) ":double"))
+(for-each (lambda (n) (declare-var! "user" n)) (list "tw" "use-tw" "tw2"))
+(gate-check "a fn defined once is typed" (twice-seeded? "(when (rand) (def tw2 (fn [x] x)))") #t)
+(gate-check "a second def under a when counts" (twice-seeded? "(when (rand) (def tw (fn [x] x)))") #f)
+(gate-check "...and one under a let" (twice-seeded? "(let [c 3] (def tw (fn [x] c)))") #f)
+
 (gate-summary "wp")

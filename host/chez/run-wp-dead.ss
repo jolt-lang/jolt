@@ -101,14 +101,14 @@
 ;; --- calls by name (jolt#2365) ---------------------------------------------------
 ;; A literal name escapes the fns it can name; a name built at run time, code run
 ;; from data, or the fn as a value seeds nothing; a call in a def nothing reaches
-;; counts for neither.
+;; counts for neither. -main escapes from every program, so BY-NAME leaves it out.
 (define (by-name main-src . more)
   (let ((nodes (append (list (anode "(def hot (fn [x] (* x x)))")
                              (anode "(def cool (fn [x] (* x 2)))")
                              (anode main-src))
                        (map anode more))))
     (let-values (((open escapes) (dce-wp-by-name nodes '() '() "user/-main")))
-      (list (and open #t) (list-sort string<? escapes)))))
+      (list (and open #t) (list-sort string<? (filter (lambda (e) (not (string=? e "user/-main"))) escapes))))))
 (gate-check "by-name: a name built at run time opens the program"
             (by-name "(def -main (fn [] ((resolve (symbol \"user\" \"hot\")) 3)))") '(#t ()))
 (gate-check "by-name: a literal qualified name escapes that fn"
@@ -118,7 +118,7 @@
 (gate-check "by-name: an unqualified literal escapes every fn of that name"
             (by-name "(def -main (fn [] ((resolve 'cool) 3)))") '(#f ("user/cool")))
 (gate-check "by-name: ns-publics of a literal ns escapes its fns"
-            (by-name "(def -main (fn [] (ns-publics 'user)))") '(#f ("user/-main" "user/cool" "user/hot")))
+            (by-name "(def -main (fn [] (ns-publics 'user)))") '(#f ("user/cool" "user/hot")))
 (gate-check "by-name: ns-publics of another ns escapes none of these"
             (by-name "(def -main (fn [] (ns-publics 'clojure.string)))") '(#f ()))
 (gate-check "by-name: eval opens the program, whatever the code"
@@ -142,6 +142,13 @@
                   (by-name "(def -main (fn [s] (apply require s)))")
                   (by-name "(def -main (fn [] (require 'clojure.set)))"))
             '((#t ()) (#t ()) (#f ())))
+(gate-check "by-name: a call of what .findInternedVar answers is judged by its name"
+            (by-name "(def -main (fn [n] ((.findInternedVar n 'hot) 3)))") '(#f ("user/hot")))
+;; The launcher calls -main with the argv, whatever else does.
+(gate-check "by-name: the entry -main escapes"
+            (let-values (((open escapes) (dce-wp-by-name (list hot main1) '() '() "user/-main")))
+              (list open escapes))
+            '(#f ("user/-main")))
 ;; A qualifier may be an alias, and a bare name a :rename.
 (chez-register-alias! "some.ns" "al" "user")
 (chez-register-refer! "some.ns" "warm" "user" "hot" #t)

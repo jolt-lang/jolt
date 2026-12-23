@@ -469,6 +469,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   double.** `(- 9007199254740993 9007199254740992 0.5)` was -0.5 when the types
   were known, and is 0.5. `<` and the other comparisons compare two integers as
   integers there too.
+- **A built program no longer trusts a type its code has changed.** `jolt build`
+  typed a closure passed to `mapv`, `reduce` and the like by the collection's
+  elements even when the closure called itself or `recur`red with something
+  else, or hinted the param `^long`; a protocol call by the impls written in
+  `defrecord` and `extend-type`, leaving out `reify`, `extend` and other
+  arities; a fn with a second `def` inside a `let` or `when` by the first one;
+  the params of `-main` by the program's own calls of it; and a record field
+  without counting `assoc` reached through `resolve` or `ns-publics`. Such a
+  program could give a wrong answer, hang or crash.
 
 
 ## [0.8.35] - 2026-12-16
