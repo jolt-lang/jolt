@@ -49,15 +49,16 @@ for p in host/chez/mir-patches/*.patch; do
   files=$(sed -n 's,^+++ b/,,p' "$p")
   [ -n "$files" ] || fail "$name changes no file"
   for f in $files; do cp "$tmp/$f" "$tmp/$f.before" || fail "$name: MIR has no $f"; done
-  # patch(1), or git where there is none (Termux, MSYS2). git is told not to
-  # look above the copy for a repository: inside jolt's it would skip every
-  # file and answer 0.
-  if command -v patch >/dev/null 2>&1; then
-    patch -d "$tmp" -p1 -N -f -s -F0 < "$p" >&2 || fail "$name does not apply to vendor/mir"
-  else
+  # git, or patch(1) where there is none (a Nix sandbox). Not patch first: on
+  # Windows the one on PATH can be Strawberry Perl's 2.5.9, which dies on a good
+  # patch ("Assertion failed: hunk"). git is told not to look above the copy for a
+  # repository: inside jolt's it would skip every file and answer 0.
+  if command -v git >/dev/null 2>&1; then
     (cd "$tmp" && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE &&
-      GIT_CEILING_DIRECTORIES="$root/target/mir-src" git apply "$root/$p") >&2 ||
+      GIT_CEILING_DIRECTORIES="$root/target/mir-src" git -c core.autocrlf=false apply - ) < "$p" >&2 ||
       fail "$name does not apply to vendor/mir"
+  else
+    patch -d "$tmp" -p1 -N -f -s -F0 < "$p" >&2 || fail "$name does not apply to vendor/mir"
   fi
   for f in $files; do
     if cmp -s "$tmp/$f" "$tmp/$f.before"; then fail "$name left $f unchanged"; fi
