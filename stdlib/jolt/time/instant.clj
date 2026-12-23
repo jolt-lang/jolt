@@ -177,7 +177,9 @@
 
 ;; the deferred LocalDateTime.toInstant: now that Instant exists
 (__register-class-methods! :jolt.time/local-date-time
-  {"toInstant" (fn [x off] (instant (l/ldt->nanos x off)))})
+  {"toInstant" (fn ([x off] (instant (l/ldt->nanos x off)))
+                   ;; not a method of the JVM's; jolt-lang/time reads it as UTC
+                   ([x] (instant (* (l/ldt->ms x) 1000000))))})
 
 (a/register-nanos! :jolt.time/instant inst-nanos)
 
