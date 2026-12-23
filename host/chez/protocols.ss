@@ -737,7 +737,10 @@
   (syntax-rules ()
     ((_ mk desc co slow (a ...) (i ...))
      (case-lambda
-       ((a ...) (mk desc jolt-nil 0 jolt-nil (jrec-prim-coerce (and co (vector-ref co i)) a) ...))
+       ((a ...)
+        (if (or (not co) (and (jrec-prim-fits? (vector-ref co i) a) ...))
+            (mk desc jolt-nil 0 jolt-nil a ...)
+            (mk desc jolt-nil 0 jolt-nil (jrec-prim-coerce (vector-ref co i) a) ...)))
        (args (slow args))))))
 (define (make-deftype-ctor name-sym field-kws . rest-args)
   (let* ((tag (string-append (chez-current-ns) "." (symbol-t-name name-sym)))

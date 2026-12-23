@@ -4,6 +4,33 @@
 ;; define-jrec-family transformer is expansion-phase-hostile on Gambit;
 ;; its uses are pre-expanded here.
 
+(define-syntax jrec-prim-coerce
+  (syntax-rules ()
+    ((_ kind v)
+     (let ((k kind))
+       (cond
+         ((not k) v)
+         ((eq? k #t) (jolt-rec-dbl v))
+         ((fixnum? v) v)
+         (else (jolt->fx v)))))))
+
+(define-syntax jrec-prim-fits?
+  (syntax-rules ()
+    ((_ kind v)
+     (let ((k kind))
+       (cond
+         ((not k) #t)
+         ((eq? k #t) (flonum? v))
+         (else (fixnum? v)))))))
+
+(define-syntax jrec-flag-coerce
+  (syntax-rules ()
+    ((_ flags i v)
+     (let ((fs flags))
+       (jrec-prim-coerce
+         (and fs (fx< i (vector-length fs)) (vector-ref fs i))
+         v)))))
+
 (define-record-type (jrdesc make-jrdesc-rec jrdesc?)
   (fields tag fkeys index (mutable ptable))
   (nongenerative chez-jrdesc-v3))
@@ -575,24 +602,6 @@
   (let ((e (chez-type-field cls nm))) (and e (cadddr e))))
 
 (define (jolt-rec-dbl a) (if (flonum? a) a (jolt->fl a)))
-
-(define-syntax jrec-prim-coerce
-  (syntax-rules ()
-    ((_ kind v)
-     (let ((k kind))
-       (cond
-         ((not k) v)
-         ((eq? k #t) (jolt-rec-dbl v))
-         ((fixnum? v) v)
-         (else (jolt->fx v)))))))
-
-(define-syntax jrec-flag-coerce
-  (syntax-rules ()
-    ((_ flags i v)
-     (let ((fs flags))
-       (jrec-prim-coerce
-         (and fs (fx< i (vector-length fs)) (vector-ref fs i))
-         v)))))
 
 (define chez-record-fields-tbl
   (make-hashtable string-hash string=?))
@@ -2582,8 +2591,11 @@
     ((_ mk desc co slow (a ...) (i ...))
      (case-lambda
        ((a ...)
-        (mk desc jolt-nil 0 jolt-nil
-            (jrec-prim-coerce (and co (vector-ref co i)) a) ...))
+        (if (or (not co)
+                (and (jrec-prim-fits? (vector-ref co i) a) ...))
+            (mk desc jolt-nil 0 jolt-nil a ...)
+            (mk desc jolt-nil 0 jolt-nil
+                (jrec-prim-coerce (vector-ref co i) a) ...)))
        (args (slow args))))))
 
 (define (make-deftype-ctor name-sym field-kws . rest-args)

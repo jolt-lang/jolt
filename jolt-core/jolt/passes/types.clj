@@ -288,8 +288,8 @@
       ;; constructor like (defn make-tree [d] ... (->Node (make-tree ..) ..)) fed
       ;; :any into its own ctor args, so the record's field types never resolved.
       ;; A `def` + anonymous `fn` was unaffected, which is why this stayed hidden.
-      (and (get env :self-key) (own-name? fnode env))
-      (let [r (get (get env :rtenv) (get env :self-key))] (if r r :any))
+      (and (get env :own-key) (own-name? fnode env))
+      (let [r (get (get env :rtenv) (get env :own-key))] (if r r :any))
       :else :any)))
 
 

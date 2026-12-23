@@ -21,6 +21,29 @@
 ;; Loaded after collections/seq/values/converters/printing/transients/multimethods
 ;; (the dispatchers the arms wrap + chez-current-ns).
 
+;; Defined above the jrec family, whose wide constructor uses them.
+;; V as a field of KIND (chez-field-prim-kind) holds it. A ^long field takes
+;; RT.longCast, as a ^long parameter does.
+(define-syntax jrec-prim-coerce
+  (syntax-rules ()
+    ((_ kind v)
+     (let ((k kind))
+       (cond ((not k) v)
+             ((eq? k #t) (jolt-rec-dbl v))
+             ((fixnum? v) v)
+             (else (jolt->fx v)))))))
+;; Whether V is already what a field of KIND holds.
+(define-syntax jrec-prim-fits?
+  (syntax-rules ()
+    ((_ kind v)
+     (let ((k kind))
+       (cond ((not k) #t) ((eq? k #t) (flonum? v)) (else (fixnum? v)))))))
+(define-syntax jrec-flag-coerce
+  (syntax-rules ()
+    ((_ flags i v)
+     (let ((fs flags))
+       (jrec-prim-coerce (and fs (fx< i (vector-length fs)) (vector-ref fs i)) v)))))
+
 ;; The per-type descriptor: built once at deftype/defrecord definition and shared
 ;; by every instance. Holds the tag, the field keywords in declared order, an
 ;; eq?-keyed keyword->index table (field keys are interned, so identity lookup),
@@ -308,16 +331,19 @@
                                                     (vector->list vals))))))))
           ;; jrec-wide-ctor: the positional constructor of a type of N > MN
           ;; fields, as make-deftype-ctor's jrec-fixed-ctor is for the declared
-          ;; family: one allocation at the positional arity, a ^double or ^long
-          ;; field cast when CO flags it, every other arity to SLOW. #f past WIDE-N,
+          ;; family: one allocation at the positional arity. A value a ^double or
+          ;; ^long field (CO) has to cast goes to SLOW, as does every other arity. #f past WIDE-N,
           ;; where the variadic path builds the record.
           (define (widector-clause k)
             (let ((as (map asym (range 0 (- k 1)))))
               `((,k)
                 (let ((rtd ,(if gambit? #f `(jrec-wide-rtd ,k))))
                   (case-lambda
-                    (,as ,(wide-alloc k 'rtd 'desc 'jolt-nil 0 'jolt-nil
-                                      (lambda (j) `(jrec-prim-coerce (and co (vector-ref co ,j)) ,(asym j)))))
+                    (,as (if (or (not co)
+                                 (and ,@(map (lambda (j) `(jrec-prim-fits? (vector-ref co ,j) ,(asym j)))
+                                             (range 0 (- k 1)))))
+                             ,(wide-alloc k 'rtd 'desc 'jolt-nil 0 'jolt-nil asym)
+                             (slow (list ,@as))))
                     (args (slow args)))))))
           (define widector-def
             `(define (jrec-wide-ctor n desc co slow)
@@ -589,21 +615,6 @@
 ;; The "jolt-" prefix keeps munge-name from letting a user local shadow it.
 (define (jolt-rec-dbl a)
   (if (flonum? a) a (jolt->fl a)))
-;; V as a field of KIND (chez-field-prim-kind) holds it. A ^long field takes
-;; RT.longCast, as a ^long parameter does.
-(define-syntax jrec-prim-coerce
-  (syntax-rules ()
-    ((_ kind v)
-     (let ((k kind))
-       (cond ((not k) v)
-             ((eq? k #t) (jolt-rec-dbl v))
-             ((fixnum? v) v)
-             (else (jolt->fx v)))))))
-(define-syntax jrec-flag-coerce
-  (syntax-rules ()
-    ((_ flags i v)
-     (let ((fs flags))
-       (jrec-prim-coerce (and fs (fx< i (vector-length fs)) (vector-ref fs i)) v)))))
 
 ;; type-tag "ns.Name" -> the declared field keywords, in order. The shapes table
 ;; above is keyed by ctor-key, which the reflection surface does not have: it is

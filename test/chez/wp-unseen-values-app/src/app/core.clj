@@ -97,6 +97,7 @@
 ;; --- a ^long field holds a long ------------------------------------------------
 (defrecord Longs [^long a b])
 (deftype LongsT [^long a])
+(defrecord LongsWide [a b c d e f g h ^long i j])
 (defprotocol PLongs (p-longs [this]))
 (defrecord Longs1 [^long a] PLongs (p-longs [_] (* a 2)))
 
@@ -107,6 +108,7 @@
                                  [(:a r) (:a (Longs. 1.5 2)) (:a (assoc r :a 1/2)) (:a (into r {:a 2.5}))]))
   (check :long-field-computed 1 (:a (->Longs (* 1.5 @n) 2)))
   (check :long-field-type 1 (.-a (LongsT. 1.5)))
+  (check :long-field-wide [9 1] (let [r (->LongsWide 1 2 3 4 5 6 7 8 9.5 10)] [(:i r) (:i (assoc r :i 1.5))]))
   (check :long-field-method 2 (p-longs (->Longs1 1.5)))
   (check :long-field-nil 'NullPointerException (->Longs (when (neg? @n) 1) 2))
   (check :long-field-string 'ClassCastException (assoc (->Longs 1 2) :a "s")))
