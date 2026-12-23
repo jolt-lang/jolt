@@ -93,6 +93,14 @@ suites. A checkout missing them needs to run:
 
 `git submodule update --init --recursive`.
 
+A full clone downloads several hundred megabytes, because the history holds many
+old versions of the generated seed files. A partial clone is much smaller. It
+still has every commit, and git fetches old file contents when it needs them:
+
+```bash
+git clone --filter=blob:none --recurse-submodules https://github.com/jolt-lang/jolt.git
+```
+
 ## Differences from Clojure
 
 Most portable Clojure runs unchanged, and all the standard features behave the same as they do on the JVM. There are a few differences that matter however:
