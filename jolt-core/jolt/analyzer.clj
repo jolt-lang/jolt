@@ -11,7 +11,7 @@
   host handle threaded to the contract fns; the analyzer never inspects it.
 
   Unsupported forms throw an ex-info carrying :jolt.error/kind and a position
-  so the caller falls back to the interpreter (the hybrid contract).
+  the caller reports.
 
   `env` carries lexical state: {:locals #{names} :recur recur-target-name|nil}.
   Definitions are ordered so only `analyze` (mutually recursive) is forward
@@ -618,7 +618,7 @@
 ;; The named local fns are MUTUALLY recursive, so bind every name into the env
 ;; BEFORE analyzing any fn form — each then resolves its siblings (and itself) as
 ;; locals. Emitted as a :let flagged :letrec so the back end lowers it to
-;; `letrec*`; the interpreter's shared mutable env gives the same semantics.
+;; `letrec*`.
 (defn- analyze-letfn* [ctx form items env]
   (let [env   (if (wraps? (:here env) :letfn) (wrapper-env ctx form env) env)
         bvec  (binding-vector items)
@@ -692,7 +692,7 @@
       (analysis-error :analyze/invalid-def "Too many arguments to def")))
   (let [name-sym (nth items 1)]
     ;; ^{:map} metadata reads as (def (with-meta name m) v): the metadata is a
-    ;; runtime expression, so the interpreter evaluates the whole def.
+    ;; runtime expression, which a def's name can't be.
     (when-not (form-sym? name-sym)
       ;; :arg 1 — the name is the second element of the def form. A keyword or a
       ;; number carries no reader metadata, so its position cannot come from the
@@ -711,8 +711,8 @@
         ;; its root is set (the backend emits set-var-meta! beside declare-var!).
         {:op :def :ns cur :name nm :no-init true
          :meta (or (form-sym-meta name-sym) {})})
-      ;; (def name docstring value): docstring is form 2, value form 3 — matching
-      ;; the interpreter, else the docstring is taken as the value.
+      ;; (def name docstring value): docstring is form 2, value form 3, else the
+      ;; docstring is taken as the value.
       (let [nm (form-sym-name name-sym)
             cur (compile-ns ctx)
             has-doc (and (> (count items) 3) (string? (nth items 2)))
@@ -1204,8 +1204,8 @@
 ;; A macro referenced in VALUE position — a bare reference or an argument, never
 ;; the head of a call (a macro head macroexpands in analyze-list before this is
 ;; reached) — is a real compile error on the JVM: "Can't take value of a macro:
-;; #'ns/name". Plain throw (not uncompilable) so it surfaces rather than punting
-;; to an interpreter fallback. #'foo and (var foo) of a macro are handled in
+;; #'ns/name". A plain throw, so it surfaces as the program's own error.
+;; #'foo and (var foo) of a macro are handled in
 ;; `analyze` (form-var-value?) and analyze-special ("var") and never reach here.
 (defn- deny-macro-value [ctx form r]
   (when (form-macro? ctx form)

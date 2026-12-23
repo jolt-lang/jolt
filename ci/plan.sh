@@ -78,9 +78,9 @@ emit tier pr
 emit gate true
 
 # The ratio gates a pull request skips (Makefile PR-SKIP-GATES), kept when it
-# touches what they measure: the eval tiers, the back end and its passes,
-# protocol dispatch and the specializer. Tier-0 (#2158) made three of them fail
-# on main with every PR green, because no PR ran them.
+# touches what they measure: on-demand analysis, the back end and its passes,
+# protocol dispatch and the specializer. #2158 made three of them fail on main
+# with every PR green, because no PR ran them.
 if touches 'host/chez/ondemand.ss' 'host/chez/compile-eval.ss' 'host/chez/specialize.ss' \
            'host/chez/protocols.ss' 'host/chez/records*.ss' 'host/chez/rt.ss' \
            'jolt-core/jolt/backend_scheme*' 'jolt-core/jolt/passes*' 'jolt-core/jolt/analyzer*' \
