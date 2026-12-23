@@ -52,6 +52,14 @@ cleanup() {
 trap cleanup EXIT
 CC_BIN="${CC:-cc}"
 
+# Every row needs a collection to start while the main thread is parked, and the
+# rows allocate ~100MB. The nursery is adaptive: a bin/jolt that loads from
+# source (its dev boot cache stale, as devbootsmoke makes it beside this gate)
+# has grown it to 128MB before the row runs, so nothing collected, nothing
+# stalled, and the report rows failed while the silent ones passed unasked.
+# Pinned at the size a cached start has.
+export JOLT_GC_TRIP_BYTES=16777216
+
 case "$(uname -s)" in
   Darwin) "$CC_BIN" -dynamiclib -o "$SO" "$C" -lpthread ;;
   *)      "$CC_BIN" -shared -fPIC -o "$SO" "$C" -lpthread ;;

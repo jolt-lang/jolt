@@ -4429,6 +4429,13 @@
                obj
                method-name
                (apply jolt-vector args)))
+            ((lib-method-autoload-key obj method-name) =>
+             (lambda (key)
+               (parameterize ((lib-member-retrying key))
+                 (record-method-dispatch
+                   obj
+                   method-name
+                   (apply jolt-vector args)))))
             ((and (not (jolt-nil? obj))
                   (object-method-fallback method-name)) =>
              (lambda (m) (apply m obj args)))

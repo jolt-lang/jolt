@@ -2205,7 +2205,8 @@
 ;; at boot before any second thread exists.
 (define (lib-claim-pending! p)
   (for-each (lambda (c) (hashtable-set! lib-pending-claims-tbl c p)) (vector-ref p 2))
-  (set! lib-any-pending-claims? #t))
+  ;; a provider of members only (lib-member-claims-tbl) has no class to pend
+  (when (pair? (vector-ref p 2)) (set! lib-any-pending-claims? #t)))
 (define (lib-claim-settled! p)
   (for-each (lambda (c)
               (hashtable-delete! lib-pending-claims-tbl c)
@@ -2380,8 +2381,10 @@
 ;; isa?/instance? answer correctly, while the implementation is jolt-lang/time's
 ;; to install. Checking the hierarchy rejected every provider for the classes it
 ;; exists to provide.
-(define (register-class-provider! install-ns coordinate classes)
-  (let* ((cs (class-spellings classes))
+(define (register-class-provider! install-ns coordinate entries)
+  (let* ((members (filter lib-member-claim? entries))
+         (classes (filter (lambda (c) (not (lib-member-claim? c))) entries))
+         (cs (class-spellings classes))
          ;; the live tables, and runtime-provides-spelling? for a class a host shim
          ;; registers when it loads (lazy-shims.ss), which may not have happened
          ;; yet: whether the claim stands must not depend on that
@@ -2401,11 +2404,121 @@
                (if coordinate (jolt-str-render-one coordinate) "the library")))
     ;; add-deps declares providers at run time, while other threads may be
     ;; claiming and settling
-    (when (pair? kept)
+    (when (or (pair? kept) (pair? members))
       (let ((p (vector install-ns coordinate kept (box #f))))
         (jolt-with-mutex lib-claims-mu
           (set! lib-class-providers (append lib-class-providers (list p)))
-          (lib-claim-pending! p))))))
+          (lib-claim-pending! p)
+          (for-each (lambda (k)
+                      (unless (hashtable-ref lib-member-claims-tbl k #f)
+                        (hashtable-set! lib-member-claims-tbl k p)))
+                    (member-claim-spellings members)))))))
+
+;; ---- members a library adds to a runtime class -----------------------------
+;; A :jolt/provides entry written Class#member, "java.util.TimeZone#getDisplayName",
+;; claims one member, a method or a static, of a class the runtime already has.
+;; A class claim cannot do that: register-class-provider! drops one on a runtime
+;; class, so referring to the class never loads the library. core's TimeZone has
+;; no display names, since they come from jolt-lang/time's zone data (jolt#2421).
+;; A miss on a claimed member loads the provider and looks again once
+;; (lib-member-autoload!). An older jolt reads the entry as a class that nothing
+;; names, so declaring one is harmless there.
+(define lib-member-claims-tbl (make-hashtable string-hash string=?))
+(define (lib-member-claim? c)
+  (let loop ((i 0))
+    (and (< i (string-length c))
+         (or (char=? (string-ref c i) #\#) (loop (+ i 1))))))
+(define (member-claim-split c)
+  (let loop ((i 0))
+    (if (char=? (string-ref c i) #\#)
+        (values (substring c 0 i) (substring c (+ i 1) (string-length c)))
+        (loop (+ i 1)))))
+;; both spellings of the class, as a class claim has
+(define (member-claim-spellings members)
+  (apply append
+         (map (lambda (m)
+                (let-values (((cls mem) (member-claim-split m)))
+                  (map (lambda (c) (string-append c "#" mem)) (class-spellings (list cls)))))
+              members)))
+(define (lib-member-provider tags member)
+  (and (fx>? (hashtable-size lib-member-claims-tbl) 0)
+       (jolt-with-mutex lib-claims-mu
+         (let loop ((ts tags))
+           (cond ((null? ts) #f)
+                 ((hashtable-ref lib-member-claims-tbl (string-append (car ts) "#" member) #f)
+                  => values)
+                 (else (loop (cdr ts))))))))
+
+;; Load the provider that claims MEMBER of a class among TAGS (most specific
+;; first), so the caller can look once more. #f when nothing claims it, or when
+;; it is the provider loading on this context: its own install namespace has not
+;; registered the member yet, and a require would only answer 'recursive. A
+;; provider another context already loaded, or is loading, is waited for.
+;; A provider that raised while loading is reported as that, on every later miss
+;; too, as a failed class provider is (unknown-class-message): an ordinary miss
+;; message would send the caller looking at their own code.
+(define (lib-member-autoload! tags member)
+  (let ((p (lib-member-provider tags member)))
+    (and p
+         (not (eq? p (lib-loading-provider)))
+         (find-ns-file (vector-ref p 0))
+         (begin
+           ;; the claimer loads it; anyone else waits for that load, and may
+           ;; wake to find it failed, so the latch is read after the wait
+           (unless (lib-load-provider! p)
+             (lib-run-install! p)
+             (lib-replay-deferred! p))
+           (let ((failure (jolt-with-mutex lib-claims-mu
+                            (and (eq? (unbox (vector-ref p 3)) 'failed)
+                                 (list (hashtable-ref lib-provider-failures p #f))))))
+             (when failure
+               (throw-jvm (quote IllegalArgumentException)
+                 (provider-load-failed-message
+                   (string-append (car tags) "." member)
+                   (or (vector-ref p 1) "declared") (vector-ref p 0) (car failure)))))
+           #t))))
+
+;; The static-member miss (host-static-ref*). CLASS is as the code wrote it; a
+;; simple name the namespace imported is the class its :import names, not
+;; another package's class of that name.
+(define (lib-static-autoload! class member)
+  (and (fx>? (hashtable-size lib-member-claims-tbl) 0)
+       (lib-member-autoload! (list (or (imported-class-fqn class) class)) member)))
+
+;; For the build's provider scan (build.ss bld-ns-class-providers*): the install
+;; namespaces whose member claims a reference could reach. "Class/member" is
+;; exact. An instance call names only the method, so any claim on a member of
+;; that name counts; pulling a provider in that the program doesn't need only
+;; costs binary size, and leaving one out breaks the call.
+(define (lib-member-install-nss class name)
+  (if (fx=? (hashtable-size lib-member-claims-tbl) 0)
+      '()
+      (let-values (((ks vs) (jolt-with-mutex lib-claims-mu (hashtable-entries lib-member-claims-tbl))))
+        (let loop ((i 0) (acc '()))
+          (if (fx=? i (vector-length ks))
+              acc
+              (let-values (((c m) (member-claim-split (vector-ref ks i))))
+                (let ((ns (vector-ref (vector-ref vs i) 0)))
+                  (loop (fx+ i 1)
+                        (if (and (string=? m name)
+                                 (or (not class) (string=? c class) (string=? c (short-class-name class)))
+                                 (not (member ns acc)))
+                            (cons ns acc)
+                            acc)))))))))
+
+;; The instance-method miss (records-dispatch.ss dispatch-miss): the key being
+;; looked at again, or #f. A miss on the same key during that look is final, so
+;; a provider that declares a method and never registers it ends in the ordinary
+;; message instead of a loop.
+(define lib-member-retrying (make-thread-parameter #f))
+(define (lib-method-autoload-key obj method-name)
+  (and (fx>? (hashtable-size lib-member-claims-tbl) 0)
+       (let ((cn (jolt-class-name obj)))
+         (and (string? cn)
+              (let ((key (string-append cn "#" method-name)))
+                (and (not (equal? key (lib-member-retrying)))
+                     (lib-member-autoload! (jch-tags cn) method-name)
+                     key))))))
 
 ;; The Clojure-facing seam. jolt.deps calls this once per declared provider after
 ;; it resolves the dependency graph, before any user code compiles — which is the
@@ -2852,9 +2965,11 @@
                 winner))))))
 (define (static-value v) (if (static-deferred? v) (static-deferred-force v) v))
 (define (host-static-ref class member) (host-static-ref* class member #t))
-;; AUTOLOAD? is #f on the one look again after a miss autoloaded: a class the
-;; autoload did not register misses then for good, and a provider settled
-;; earlier would otherwise be waited on and answered #t on every retry.
+;; AUTOLOAD? says what a miss may still load: #t, the provider of the class and
+;; then the one claiming the member; 'member, only the second, once the first has
+;; had its look; #f, nothing. Each gets one look again: what it did not register
+;; misses then for good, and a provider settled earlier would otherwise be waited
+;; on and answered #t on every retry.
 (define (host-static-ref* class member autoload?)
   (let ((cell (mutable-static-cell class member #f)))
     (if cell
@@ -2870,16 +2985,23 @@
                   ;; the registrations held against its claim still replaying:
                   ;; the class lands with its first member and the rest follow.
                   ;; Wait for both, as for a class miss, and look again once.
-                  ((and autoload? (lib-await-provider-load! class))
+                  ((and (eq? autoload? #t) (lib-await-provider-load! class))
+                   (host-static-ref* class member 'member))
+                  ((and autoload? (lib-static-autoload! class member))
                    (host-static-ref* class member #f))
                   (else (throw-jvm (quote IllegalArgumentException) (string-append "No matching field or method: " class "/" member)))))
               ;; class miss — autoload the provider that declares the class (the
               ;; java.time base, jolt.socket, or a library that installs it) and
               ;; retry once. A claimed class cannot be a hit before its claimer
               ;; has loaded, so the miss is where resolution belongs (jolt#914).
-              (if (and autoload? (lib-try-autoload! class))
-                  (host-static-ref* class member #f)
-                  (throw-jvm (quote IllegalArgumentException) (static-miss-message class member))))))))
+              (cond
+                ((and (eq? autoload? #t) (lib-try-autoload! class))
+                 (host-static-ref* class member 'member))
+                ;; a runtime class with no statics of its own (StringBuilder)
+                ;; misses here, and a library may claim one on it
+                ((and autoload? (lib-static-autoload! class member))
+                 (host-static-ref* class member #f))
+                (else (throw-jvm (quote IllegalArgumentException) (static-miss-message class member)))))))))
 
 (define (host-static-call class member . args)
   ;; the registry's one rule: a procedure is a method to call, anything else is

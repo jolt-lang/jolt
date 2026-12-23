@@ -117,6 +117,8 @@
 
 (defn provides-entries
   "A deps.edn :jolt/provides map as provider-table rows: [install-ns lib class ...].
+  A class is a class name, or Class#member for one member the library adds to a
+  class the runtime already has; the rows treat both as opaque names.
   lib is the declaring dependency's coordinate, or nil for the project's own."
   [edn lib]
   ;; Both names are stringified here: the coordinate is a symbol in deps.edn and

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A library can claim members it adds to a class jolt already provides
+  (#2421).** A `:jolt/provides` entry written `"java.util.TimeZone#getDisplayName"`
+  makes a miss on that method load the library and look again, and a static is
+  claimed the same way. A claim on the class itself is dropped, so a program
+  that only named `TimeZone` never loaded jolt-lang/time, and
+  `.getDisplayName` was missing. An older jolt reads the entry as a class name
+  nothing refers to, so a library can declare one without raising its minimum
+  jolt.
 - **`defnative` takes a docstring** before its parameters, as `defn` does, and
   sets the var's `:arglists`, so `doc` shows both.
 - **Return types for direct-linked code compiled at runtime (#2401).** A form compiled

@@ -1020,6 +1020,12 @@
             ;; already here (lazy-shims.ss): load it and dispatch again
             ((lazy-shims-method! method-name)
              (record-method-dispatch obj method-name (apply jolt-vector args)))
+            ;; one a library adds to a runtime class, :jolt/provides
+            ;; "java.util.TimeZone#getDisplayName" (host-static.ss)
+            ((lib-method-autoload-key obj method-name)
+             => (lambda (key)
+                  (parameterize ((lib-member-retrying key))
+                    (record-method-dispatch obj method-name (apply jolt-vector args)))))
             ((and (not (jolt-nil? obj)) (object-method-fallback method-name))
              => (lambda (m) (apply m obj args)))
             (else (no-method-throw method-name obj (length args))))))))

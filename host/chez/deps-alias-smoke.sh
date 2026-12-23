@@ -4,7 +4,7 @@
 # Fixture projects live in test/chez/deps-alias/: `app` selects aliases over two
 # local libs that define the same namespace at different "versions" (liba/libb),
 # a third lib (libc), a stand-in jolt.time lib for the roots-autoload gate, and
-# provclaim/provsquat/provgone for RFC 0014 provider resolution.
+# provclaim/provsquat/provgone/provmember/provmemberfail for RFC 0014 provider resolution.
 # Asserts the tools.deps alias args-map keys jolt supports — :extra-deps /
 # :extra-paths / :override-deps / :default-deps / :replace-deps / :replace-paths
 # / :main-opts — plus multi-alias combination rules, alias visibility in `path`,
@@ -382,6 +382,33 @@ esac
 # program's stderr, and the program still runs the same.
 out="$(runfull -A:prov3 run -m appprovstale)"
 check "a stale claim says nothing without JOLT_WARNINGS" "crc:891568578 stale-skf:x" "$out"
+
+# A library can't claim a class the runtime provides, but it can claim members
+# it adds to one, as Class#member (jolt#2421: jolt-lang/time adds
+# TimeZone.getDisplayName to core's TimeZone). A miss on a claimed method, with
+# or without a hint, or on a claimed static loads the library and looks again.
+# A claimed member it never registers is still an ordinary miss, the second
+# time as well, and member claims raise no stale-claim warning.
+out="$(runwarn -A:prov4 run -m appprovmember)"
+check "a claimed member of a runtime class loads its library" \
+      "provmember-loaded pm:UTC pm:UTC! 7 No matching field found: getNeverName for class java.util.TimeZone No matching field found: getNeverName for class java.util.TimeZone" \
+      "$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ $//')"
+check "a claimed static of a runtime class loads its library" \
+      "provmember-loaded 7 pm:UTC" \
+      "$(runall -A:prov4 run -m appprovstatic | tr '\n' ' ' | sed 's/ $//')"
+check "a claimed static of a runtime class with no statics loads its library" \
+      "provmember-loaded 8" \
+      "$(runall -A:prov4 run -m appprovbare | tr '\n' ' ' | sed 's/ $//')"
+check "a claimed static of a class another library provides loads its library" \
+      "9" "$(runall -A:prov6 run -m appprovshared | tail -1)"
+# A provider that throws while loading: the first call gets its error, and every
+# later miss of its members names the library as failed, as a failed class
+# provider is. Those used to read as members the class doesn't have.
+check "a claimed member's failed provider is reported every time" \
+      "install-error failed-to-load failed-to-load failed-to-load" \
+      "$(runall -A:prov5 run -m appprovmemberfail | tr '\n' ' ' | sed 's/ $//')"
+check "threads that waited on a claimed member's failed provider are told" \
+      "0 ordinary misses" "$(runall -A:prov5 run -m appprovmemberwait | tail -1)"
 
 # Off the roots the reference reports that nothing provides the class — and
 # deliberately does NOT name a library (RFC 0014). Which library supplies
