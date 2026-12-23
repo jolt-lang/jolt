@@ -20,3 +20,8 @@
 (defn total [xs k]
   (loop [xs (seq xs) acc 0]
     (if xs (recur (next xs) (+ acc (* k (first xs)))) acc)))
+
+;; what callers in other namespaces pass decides how these read a record's
+;; fields and multiply
+(defn field-sum [p n] (if (pos? n) (field-sum p (dec n)) (+ (:x p) (:y p))))
+(defn half [x n] (if (pos? n) (half x (dec n)) (* x 0.5)))

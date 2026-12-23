@@ -177,8 +177,8 @@ step "edit of a fn a macro calls" "*"
 undo help
 # the same forms, no longer the same objects: a quoted object is one constant
 # however often the expansion names it
-edit macros "s/~form '~form\\]/~form '~(with-meta (apply list form) (meta form))]/"
-step "a macro that copies its argument" "*"
+edit macros 's/ b a\]/ b (apply list form)]/'
+step "a macro that copies its argument" "macros mid core"
 undo macros
 
 edit hub 's/defn knob/defn ^:redef knob/'
@@ -186,9 +186,17 @@ step "^:redef added" "*"
 undo hub
 step "^:redef removed" ""
 
-edit help 's/^;; run/(alter-meta! (var clojure.core\/update) assoc :redef true) ;; run/'
+edit help 's/^;; run/(alter-meta! (var clojure.core\/vary-meta) assoc :redef true) ;; run/'
 step "a core var opted out of linking" "*"
 undo help
+
+# hub is as it was, but what it is passed is not: its emission has to follow
+edit core 's/(warn\/caught)/(hub\/field-sum {:x n :y 2} 1)/'
+step "a caller passing a map where all passed a record" "*"
+undo core
+edit core 's/(warn\/caught)/(hub\/half n 1)/'
+step "a caller passing an integer where all passed a double" "hub mid core"
+undo core
 
 # a namespace with a new caller of hub/total and a new Shape
 cat >"$app/src/ec/extra.clj" <<'X'

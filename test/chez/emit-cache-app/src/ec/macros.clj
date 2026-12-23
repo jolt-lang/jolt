@@ -3,5 +3,7 @@
 
 (defmacro step [x] (help/step-form x))
 
-(defmacro twice "Both results of FORM." [form]
-  `[~form ~form '~form])
+;; the two quoted forms are one object, so one constant
+(defmacro twice "Both results of FORM, and FORM twice." [form]
+  (let [a (apply list form) b a]
+    `[~form ~form '~a '~b]))

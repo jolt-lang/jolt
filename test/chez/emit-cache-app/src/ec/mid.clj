@@ -12,3 +12,5 @@
 (defn use-core [m] (update m :k + 1))
 (defn use-walk [n] (count (hub/walk n)))
 (defn quoted [n] (m/twice (vector n 'a {:k [n]})))
+(defn use-sum [n] (hub/field-sum (hub/->Pt 1.5 2.0) n))
+(defn use-half [n] (hub/half 3.0 n))
