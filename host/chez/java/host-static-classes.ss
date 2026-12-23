@@ -158,21 +158,26 @@
                                    param "\" is null")))
         ((jolt-truthy? (instance-check sym x)) x)
         (else (throw-no-ctor fqn))))
+(define (ctor-collection? x)
+  (or (pvec? x) (cseq? x) (jolt-lazyseq? x) (pset? x)
+      (let ((k (jutil-coll-kind x)))
+        (if k
+            (not (eq? k 'map))
+            (jolt-truthy? (instance-check ctor-collection-sym x))))))
 (define (ctor-collection-elems fqn x first)
-  (unless (or (pvec? x) (cseq? x) (jolt-lazyseq? x) (pset? x) (al-family? x))
-    (ctor-arg-check fqn x ctor-collection-sym "c" first))
+  (unless (ctor-collection? x) (ctor-arg-check fqn x ctor-collection-sym "c" first))
   (seq->list (jolt-seq x)))
 ;; ...where that is the one overload with an argument, so another class is the cast's
 (define (ctor-only-collection-elems fqn x)
-  (unless (or (jolt-nil? x) (jolt-truthy? (instance-check ctor-collection-sym x)))
-    (jolt-checkcast-fail x "java.util.Collection"))
-  (ctor-collection-elems fqn x "toArray"))
+  (if (or (jolt-nil? x) (ctor-collection? x))
+      (ctor-collection-elems fqn x "toArray")
+      (jolt-checkcast-fail x "java.util.Collection")))
 (define (ctor-map fqn x)
-  (if (pmap? x) x (ctor-arg-check fqn x ctor-map-sym "m" "size")))
+  (if (or (pmap? x) (eq? (jutil-coll-kind x) 'map)) x (ctor-arg-check fqn x ctor-map-sym "m" "size")))
 ;; does X go to an int parameter? (a double or a ratio does not)
 (define (ctor-int-arg? x) (and (number? x) (exact? x) (integer? x)))
 (define (ctor-capacity x what)
-  (let ((n (sr-int-arg x)))
+  (let ((n (if (and (fixnum? x) (fx<=? 0 x #x7FFFFFFF)) x (sr-int-arg x))))
     (when (< n 0)
       (throw-jvm 'IllegalArgumentException (string-append "Illegal " what ": " (number->string n))))
     n))
@@ -2549,8 +2554,8 @@
     (throw-jvm 'java.io.IOException "Stream closed")))
 ;; Room for N more characters above what is pushed back, or the JDK's IOException.
 (define (pbr-room! st n)
-  (pbr-open! st)
-  (when (fx>? (vector-length st) 10)
+  (when (fx>? (vector-length st) 11)
+    (when (vector-ref st 11) (pbr-open! st))
     (let loop ((left (- (vector-ref st 10) n)) (l (vector-ref st 1)))
       (cond ((< left 0) (throw-jvm 'java.io.IOException "Pushback buffer overflow"))
             ((pair? l) (loop (- left 1) (cdr l)))))))
@@ -2656,25 +2661,26 @@
         (cons "ready" pbr-ready?)
         (cons "unread"
           (lambda (self ch . rest)
-            ;; unread(char[]) is the whole array
-            (let ((rest (if (and (null? rest) (char-array-arg? ch)) (list 0 (ja-len ch)) rest)))
-            (pbr-room! (jhost-state self) (if (null? rest) 1 (jnum->exact (cadr rest))))
-            (vector-set! (jhost-state self) 6 (vector-ref (jhost-state self) 7))
-            (if (null? rest)
-                ;; unread(int|char) — push one code unit back, and step the column
-                ;; back over it (only this arity is LineNumberingPushbackReader's
-                ;; own; the char[] one below is PushbackReader's and leaves it)
-                (begin
-                  (vector-set! (jhost-state self) 4 (- (vector-ref (jhost-state self) 4) 1))
-                  (vector-set! (jhost-state self) 1
-                    (cons (if (char? ch) (->num (char->integer ch)) ch) (vector-ref (jhost-state self) 1))))
+            (let ((st (jhost-state self)))
+              (define (push-chars! off len)
+                (pbr-room! st len)
+                (let loop ((i (- (+ off len) 1)) (acc (vector-ref st 1)))
+                  (if (< i off)
+                      (vector-set! st 1 acc)
+                      (loop (- i 1) (cons (->num (char->integer (ja-ref ch i))) acc)))))
+              (cond
                 ;; unread(char[] cbuf, off, len) — push cbuf[off,off+len) so cbuf[off]
                 ;; reads back first (the list head).
-                (let ((off (jnum->exact (car rest))) (len (jnum->exact (cadr rest))))
-                  (let loop ((i (- (+ off len) 1)) (acc (vector-ref (jhost-state self) 1)))
-                    (if (< i off)
-                        (vector-set! (jhost-state self) 1 acc)
-                        (loop (- i 1) (cons (->num (char->integer (ja-ref ch i))) acc)))))))
+                ((pair? rest) (push-chars! (jnum->exact (car rest)) (jnum->exact (cadr rest))))
+                ((and (not (number? ch)) (char-array-arg? ch)) (push-chars! 0 (ja-len ch)))
+                ;; unread(int|char) — push one code unit back, and step the column
+                ;; back over it (only this arity is LineNumberingPushbackReader's
+                ;; own; the char[] ones are PushbackReader's and leave it)
+                (else
+                 (pbr-room! st 1)
+                 (vector-set! st 4 (- (vector-ref st 4) 1))
+                 (vector-set! st 1 (cons (if (char? ch) (->num (char->integer ch)) ch) (vector-ref st 1)))))
+              (vector-set! st 6 (vector-ref st 7)))
             jolt-nil))
         ;; java.io.PushbackReader.close() is `in.close()` — it closes the reader it
         ;; WRAPS, and a no-op here leaked every one of them (jolt-lang/jolt#1109).

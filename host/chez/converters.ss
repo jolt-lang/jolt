@@ -119,7 +119,8 @@
 ;; renders a value through this or jolt-str-piece ("" for nil), never through
 ;; jolt-str-render-one, whose collections print as print does, strings bare
 ;; (the strrender gate).
-(define (java-string-of v) (if (jolt-nil? v) "null" (jolt-str-piece v)))
+(define (java-string-of v)
+  (cond ((string? v) v) ((fixnum? v) (jolt-fixnum->string v)) ((jolt-nil? v) "null") (else (jolt-str-one v))))
 ;; Fixed entries for two and three arguments — the arities library code
 ;; actually writes — build the result in one string-append with no rest list,
 ;; no accumulator and no reverse. The variadic entry keeps its shape. Measured
