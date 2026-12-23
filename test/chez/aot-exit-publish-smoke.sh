@@ -1,6 +1,6 @@
 #!/bin/sh
-# The Windows job calls this by its old worker-test name. Namespace compilation
-# is synchronous now. Check publication at process exit and reuse on the next run.
+# A cold run has published every namespace it compiled by the time it exits, and
+# the next run loads them. The Windows job runs it on a real Windows filesystem.
 set -eu
 jolt="${JOLT_BIN:-target/release/jolt}"
 tmp="$(mktemp -d)"

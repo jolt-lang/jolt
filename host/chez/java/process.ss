@@ -382,10 +382,9 @@
 ;; What a spawn runs: the program path, its argv, its environment (an alist),
 ;; the directory to start in (or #f), and whether stderr is stdout (dup2 1 2).
 ;; proc-spawn-spec fills in the last two from the builder: what a failure to
-;; start says it could not run, and whether the child leads a process group of
-;; its own.
+;; start says it could not run.
 (define (make-proc-spawn-spec path argv env dir merge? files)
-  (vector path argv env dir merge? files "" #f))
+  (vector path argv env dir merge? files ""))
 (define (proc-spec-path s) (vector-ref s 0))
 (define (proc-spec-argv s) (vector-ref s 1))
 (define (proc-spec-env s)  (vector-ref s 2))
@@ -396,7 +395,6 @@
 (define (proc-spec-files s) (vector-ref s 5))
 ;; `Cannot run program "x" (in directory "d")`, the head of every start() failure
 (define (proc-spec-what s) (vector-ref s 6))
-(define (proc-spec-new-pgroup? s) (vector-ref s 7))
 
 ;; The file redirects go in here too, though the command line redirects as well:
 ;; the parent opening them is what makes an unopenable target throw from start()
@@ -493,7 +491,6 @@
 (define (proc-spawn-spec st)
   (let ((spec (or (proc-direct-spec st) (proc-shell-spec st))))
     (vector-set! spec 6 (proc-cannot-run-what st))
-    (vector-set! spec 7 (proc-pb-new-pgroup? st))
     spec))
 ;; The JDK's head for a start() that fails (ProcessBuilder.start): the program
 ;; as given, and the directory as given when one was set. The cause follows it
@@ -630,11 +627,9 @@
         (cons "containsKey" (lambda (self k) (and (hashtable-contains? (jhost-state self) (jolt-str-render-one k)) #t)))))
 
 ;; --- java.lang.ProcessBuilder ------------------------------------------------
-;; state: #(cmd env-map dir redir-in redir-out redir-err merge-err? new-pgroup?)
-;; new-pgroup? has no ProcessBuilder method: only the runtime's own workers set
-;; it (proc-spawn-worker).
+;; state: #(cmd env-map dir redir-in redir-out redir-err merge-err?)
 (define (make-proc-builder cmd)
-  (make-jhost "process-builder" (vector cmd #f #f #f #f #f #f #f)))
+  (make-jhost "process-builder" (vector cmd #f #f #f #f #f #f)))
 (define (proc-pb-cmd st)         (vector-ref (jhost-state st) 0))
 (define (proc-pb-env st)         (vector-ref (jhost-state st) 1))
 (define (proc-pb-dir st)         (vector-ref (jhost-state st) 2))
@@ -642,8 +637,6 @@
 (define (proc-pb-redir-out st)   (vector-ref (jhost-state st) 4))
 (define (proc-pb-redir-err st)   (vector-ref (jhost-state st) 5))
 (define (proc-pb-merge-err? st)  (vector-ref (jhost-state st) 6))
-(define (proc-pb-new-pgroup? st)
-  (let ((v (jhost-state st))) (and (> (vector-length v) 7) (vector-ref v 7))))
 (define (proc-pb-set! st i v)    (vector-set! (jhost-state st) i v))
 
 ;; the ProcessBuilder ctor: (java.lang.ProcessBuilder. cmd) where cmd is a jolt
@@ -837,18 +830,6 @@
 (define (proc-sigmask-attr-ok?)
   (and proc-attr-init proc-attr-setflags proc-attr-destroy proc-attr-setsigmask
        proc-c-sigemptyset #t))
-
-;; A child in a process group of its own, which the terminal's ^C (SIGINT to the
-;; foreground group) does not reach. Only the runtime's workers ask for it: an
-;; AOT worker outlives the run it serves and cleans up after itself, so a ^C that
-;; killed it with the run left its manifest and partial fasl behind for good.
-;; POSIX_SPAWN_SETPGROUP is 2 on every host that spawns here, and pgroup 0 means
-;; the child's own pid.
-(define proc-attr-setpgroup
-  (jolt-foreign-proc-safe "posix_spawnattr_setpgroup" '(void* int) 'int))
-(define proc-POSIX-SPAWN-SETPGROUP #x02)
-(define (proc-pgroup-attr-ok?)
-  (and proc-attr-init proc-attr-setflags proc-attr-destroy proc-attr-setpgroup #t))
 
 ;; What posix_spawn-with-pipes needs, and nothing more. The R8 fiber-parking
 ;; extension's own bindings (fcntl, errno) are gated separately by
@@ -1375,8 +1356,7 @@
              (cloexec? (proc-cloexec-default?))
              (sigdef? (proc-sigdefault-ok?))
              (sigmask? (proc-sigmask-attr-ok?))
-             (pgroup? (and (proc-spec-new-pgroup? spec) (proc-pgroup-attr-ok?)))
-             (attr (and (or cloexec? sigdef? sigmask? pgroup?) (sa-foreign-alloc proc-attr-bytes)))
+             (attr (and (or cloexec? sigdef? sigmask?) (sa-foreign-alloc proc-attr-bytes)))
              (pidbuf (sa-foreign-alloc 8)))
         (proc-fa-init fa)
         (when attr
@@ -1384,9 +1364,7 @@
           (proc-attr-setflags attr
             (fxior (if cloexec? proc-POSIX-SPAWN-CLOEXEC-DEFAULT 0)
                    (if sigdef? proc-POSIX-SPAWN-SETSIGDEF 0)
-                   (if sigmask? proc-POSIX-SPAWN-SETSIGMASK 0)
-                   (if pgroup? proc-POSIX-SPAWN-SETPGROUP 0)))
-          (when pgroup? (proc-attr-setpgroup attr 0))
+                   (if sigmask? proc-POSIX-SPAWN-SETSIGMASK 0)))
           (when sigmask?
             (let ((set (sa-foreign-alloc proc-sigset-bytes)))
               (proc-c-sigemptyset set)
@@ -1744,7 +1722,6 @@
 ;; --- Win32 constants ---------------------------------------------------------
 (define proc-win-STARTF-USESTDHANDLES       #x100)
 (define proc-win-CREATE-NO-WINDOW           #x08000000)
-(define proc-win-CREATE-NEW-PROCESS-GROUP   #x00000200)
 (define proc-win-CREATE-UNICODE-ENVIRONMENT #x00000400)
 (define proc-win-HANDLE-FLAG-INHERIT        1)
 (define proc-win-STD-INPUT-HANDLE  -10)
@@ -2286,9 +2263,6 @@
                        (and g (proc-win-handle-ok? (g)))))
            (flags (bitwise-ior
                    proc-win-CREATE-UNICODE-ENVIRONMENT
-                   ;; a worker's group of its own: Ctrl+C is off in it, as SIGINT
-                   ;; does not reach one on POSIX (proc-attr-setpgroup)
-                   (if (proc-pb-new-pgroup? st) proc-win-CREATE-NEW-PROCESS-GROUP 0)
                    (if hlist proc-win-EXTENDED-STARTUPINFO-PRESENT 0)
                    (if (and console? (or (inherit? rin) (inherit? rout) (inherit? rerr)))
                        0
@@ -2968,80 +2942,6 @@
         (or (= 0 rc) (= err proc-EPERM)))
       #t)))
 
-;; --- liveness locks ------------------------------------------------------------
-;; A process says it is alive by holding a lock on a file, and another asks
-;; whether anyone holds it. The OS drops the lock when the holder dies, however
-;; it dies, so unlike a pid probe the answer cannot be fooled by a pid that was
-;; reused (Wine hands every top-level process the same one). POSIX: flock(2)
-;; on a descriptor opened O_CLOEXEC, so no child inherits the lock. Windows: the
-;; file held open with no sharing, which a second open fails with
-;; ERROR_SHARING_VIOLATION; a CreateFileW handle is not inheritable.
-(define proc-c-flock (jolt-foreign-proc-safe "flock" '(int int) 'int))
-(define proc-LOCK-SH 1)
-(define proc-LOCK-EX 2)
-(define proc-LOCK-NB 4)
-(define proc-win-ERROR-FILE-NOT-FOUND 2)
-(define proc-win-ERROR-PATH-NOT-FOUND 3)
-(define proc-win-ERROR-SHARING-VIOLATION 32)
-(define proc-win-FILE-SHARE-DELETE #x00000004)
-
-;; Take the lock on PATH (created if missing) and keep it. -> a token for
-;; proc-lock-release!, or #f when it could not be taken.
-(define proc-lock-hold!
-  (if proc-win?
-      (lambda (path)
-        (let ((open (proc-win-create-file)))
-          (and open
-               (let ((h (win32-with-path-wstr path
-                          (lambda (w) (open w proc-win-GENERIC-WRITE 0 0 proc-win-OPEN-ALWAYS
-                                            proc-win-FILE-ATTRIBUTE-NORMAL 0)))))
-                 (and (proc-win-handle-ok? h) h)))))
-      (lambda (path)
-        (and proc-c-flock proc-c-open
-             (let ((fd (proc-c-open path (proc-open-flags 'append) #o666)))
-               (and (>= fd 0)
-                    (if (= 0 (proc-c-flock fd (fxior proc-LOCK-EX proc-LOCK-NB)))
-                        fd
-                        (begin (proc-c-close fd) #f))))))))
-(define proc-lock-release!
-  (if proc-win?
-      (lambda (token) ((proc-win-close-handle) token))
-      (lambda (token) (proc-c-close token))))
-;; -> 'held, 'free (the file is there and nobody holds it), 'missing, or
-;; 'unknown (the host could not say: no flock, a filesystem without locks).
-(define proc-lock-state
-  (if proc-win?
-      (lambda (path)
-        (let ((open (proc-win-create-file)) (err (proc-win-last-error)))
-          (if (not (and open err))
-              'unknown
-              (let ((h (win32-with-path-wstr path
-                         (lambda (w)
-                           (open w proc-win-GENERIC-READ
-                                 (bitwise-ior proc-win-FILE-SHARE-READ proc-win-FILE-SHARE-WRITE
-                                              proc-win-FILE-SHARE-DELETE)
-                                 0 proc-win-OPEN-EXISTING proc-win-FILE-ATTRIBUTE-NORMAL 0)))))
-                (if (proc-win-handle-ok? h)
-                    (begin ((proc-win-close-handle) h) 'free)
-                    (let ((e (err)))
-                      (cond ((= e proc-win-ERROR-SHARING-VIOLATION) 'held)
-                            ((memv e (list proc-win-ERROR-FILE-NOT-FOUND proc-win-ERROR-PATH-NOT-FOUND))
-                             'missing)
-                            (else 'unknown))))))))
-      (lambda (path)
-        (cond
-          ((not (file-exists? path)) 'missing)
-          ((not (and proc-c-flock proc-c-open)) 'unknown)
-          (else
-           (let ((fd (proc-c-open path (proc-open-flags 'read) 0)))
-             (if (< fd 0)
-                 (if (file-exists? path) 'unknown 'missing)
-                 (let-values (((r err) (io-call+errno (proc-c-flock fd (fxior proc-LOCK-SH proc-LOCK-NB)))))
-                   (proc-c-close fd)
-                   (cond ((= r 0) 'free)
-                         ((= err proc-EAGAIN) 'held)   ; EWOULDBLOCK is EAGAIN on both
-                         (else 'unknown))))))))))
-
 ;; --- ProcessHandle.parent / ProcessHandle.info ----------------------------------
 ;; What the OS says about a pid, read fresh on every call as the JVM's
 ;; ProcessHandleImpl does. proc-os-info answers #f when nothing can be read (the
@@ -3558,15 +3458,12 @@
               (seq->list (jolt-seq envp)))
     (make-jhost "jolt-env-map" h)))
 
-;; A copy of jolt doing work for this one (the AOT cache's worker, `jolt build`'s
-;; compile workers): ARGV run directly, stdin the null device, stdout and stderr
+;; A copy of jolt doing work for this one (`jolt build`'s compile workers): ARGV run directly, stdin the null device, stdout and stderr
 ;; written to LOG (truncated first). It runs where this process runs and with
 ;; its whole environment, JOLT_PWD included: it is the runtime's child, not a
 ;; user program's, so neither the user directory nor proc-child-env-pairs
-;; applies. DETACHED? puts it in a process group of its own, for a worker that
-;; outlives its parent: a ^C at the terminal then stops the run and not it.
-;; -> the Process; waitFor it (proc-wait-blocking) or let it run on.
-(define (proc-spawn-worker argv log detached?)
+;; applies. -> the Process; waitFor it (proc-wait-blocking).
+(define (proc-spawn-worker argv log)
   (let ((pb (make-proc-builder argv))
         (env (make-hashtable string-hash string=?)))
     (for-each (lambda (p) (hashtable-set! env (car p) (cdr p))) (all-env-pairs))
@@ -3577,7 +3474,6 @@
     ;; the reader of it expects
     (proc-pb-set! pb 4 (make-proc-redirect 'write log))
     (proc-pb-set! pb 6 #t)
-    (proc-pb-set! pb 7 (and detached? #t))
     (proc-pb-start pb)))
 
 ;; ARGV run directly in this process's directory and environment, stdin the null
