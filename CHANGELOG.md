@@ -191,6 +191,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StackOverflowError` past about a million (#2433).
 - A collection literal of thousands of calls, `[(f) (f) ...]`, compiles in time
   close to linear in its length, where it was quadratic.
+- `(in-ns 'x)` in a `future` or an agent action throws `Can't set!: *ns* from
+  non-binding thread`, as `set!` does. It changed the caller's namespace.
 - An agent action sees the bindings of the `send` it came from. One queued behind
   another saw those of the send that had started the agent's worker.
 - `(File/createTempFile prefix suffix nil)` uses the default temp directory. It
