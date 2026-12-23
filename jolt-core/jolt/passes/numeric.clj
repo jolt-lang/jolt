@@ -23,7 +23,7 @@
   the passes off), so it stays out of the self-host fixpoint and benefits open and
   closed builds alike."
   (:require [jolt.ir :refer [map-ir-children reduce-ir-children once-captures thread-bindings coerce-node]]
-            [jolt.passes.fold :refer [truthy-type-tests]]))
+            [jolt.passes.fold :refer [test-facts]]))
 
 ;; java.lang.Math members that ALWAYS return a double on the JVM and have a native
 ;; Chez flonum op. When every operand is a proven flonum, the Math call lowers to
@@ -204,8 +204,7 @@
 (declare an rebind-boxed boxed-operand? jvm-long-expr? rebind-jvm-long)
 
 ;; The envs of an `if`'s branches, with what the test proves of a local there
-;; (case-based narrowing; jolt.passes.fold/truthy-type-tests also reads `and`
-;; chains). (double? x) makes an untyped local a flonum, so its arithmetic takes
+;; (case-based narrowing; jolt.passes.fold/test-facts also reads `and` chains). (double? x) makes an untyped local a flonum, so its arithmetic takes
 ;; the fl ops. A :double? local holds a flonum or nil (a read :num-nilable marks),
 ;; so any test nil fails makes it one: (if x ..), some?, the else of nil?, or a
 ;; type test. Until then it is no operand of a known kind.
@@ -225,11 +224,11 @@
                (= 1 (count (get test :args))) (= :local (get a :op)))
       (get a :name))))
 (defn- then-env [test tenv]
-  (let [te (reduce-kv (fn [te nm pred]
-                        (if (and (= pred "double?") (nil? (get te nm)))
-                          (narrow-to-double te nm)
-                          (narrow-nonnil te nm)))
-                      tenv (truthy-type-tests test))
+  (let [te (reduce (fn [te [nm pred held?]]
+                     (cond (not held?) te
+                           (and (= pred "double?") (nil? (get te nm))) (narrow-to-double te nm)
+                           :else (narrow-nonnil te nm)))
+                   tenv (test-facts test true))
         nm (if (= :local (get test :op)) (get test :name) (tested-local test "some?"))]
     (if nm (narrow-nonnil te nm) te)))
 (defn- else-env [test tenv]

@@ -303,7 +303,7 @@
    "some?"    {:call "jolt-some?"  :value "jolt-some?-fn"  :arity #(= % 1) :bool? true :pure? true}
    ;; double? is flonum? (host/chez/predicates.ss). Native, like nil?/some?, because
    ;; the numeric pass narrows a local it tests to :double and runs unsafe fl ops
-   ;; on it in the guarded branch (jolt.passes.fold/truthy-type-tests): the test
+   ;; on it in the guarded branch (jolt.passes.fold/test-facts): the test
    ;; must be the host predicate, not whatever the var holds.
    "double?"  {:call "jolt-double?" :arity #(= % 1) :bool? true :pure? true}
    ;; the reference inlines identical? (:inline -> Util/identical); a var call
