@@ -286,6 +286,39 @@
       :bit-shift-right (str "(" (ffirst args) " >> (" (first (second args)) " & 63))")
       :unsigned-bit-shift-right
       (str "((int64_t)((uint64_t)" (ffirst args) " >> (" (first (second args)) " & 63)))")
+      ;; a left fold, as clojure.core's reduce1; a long step through a temp, so
+      ;; neither operand's text is repeated in the next one
+      (:max :min :jmax :jmin)
+      (let [gt? (#{:max :jmax} p)]
+        (if (= t :long)
+          (first (reduce (fn [[a _] [b _]]
+                           (let [r (fresh! :long)]
+                             (line! r " = (" a (if gt? " > " " < ") b ") ? " a " : " b ";")
+                             [r :long]))
+                         args))
+          (first (reduce (fn [[a at] [b bt]]
+                           [(str (case p :max "jn_flmax(" :min "jn_flmin(" :jmax "jn_fmax(" :jmin "jn_fmin(")
+                                 (as-double a at) ", " (as-double b bt) ")")
+                            :double])
+                         args))))
+      :abs (if (= t :long)
+             ;; the operand in a temp: gcc refuses -(INT64_MIN) of a literal
+             ;; under -Werror even behind the guard
+             (let [a (fresh! :long) r (fresh! :long)]
+               (line! a " = " (first one) ";")
+               (if (first (proven? node :no-ov))
+                 (verify! node (str a " == INT64_MIN"))
+                 (line! "if (" a " == INT64_MIN) " (raise! node :overflow)))
+               (line! r " = (" a " < 0) ? -" a " : " a ";")
+               r)
+             (str "fabs(" (first one) ")"))
+      ;; Math.abs(long) wraps: Long/MIN_VALUE is its own absolute value
+      :jabs (if (= t :long)
+              (let [a (fresh! :long) r (fresh! :long)]
+                (line! a " = " (first one) ";")
+                (line! r " = (" a " < 0) ? (int64_t)(0ULL - (uint64_t)" a ") : " a ";")
+                r)
+              (str "fabs(" (first one) ")"))
       :to-double (as-double (first one) (second one))
       :to-long (if (= :long (second one))
                  (first one)
@@ -667,6 +700,32 @@ __attribute__((unused)) static inline uintptr_t jn_stack_limit(void) {
 static inline JN_UNUSED double jn_pow(double x, double y) {
   if (JN_ISNAN(y) || (JN_ISINF(y) && fabs(x) == 1.0)) return JN_NAN;
   return pow(x, y);
+}
+/* max and min over doubles, as Chez's flmax and flmin answer them (and so
+   jolt's ^double max outside a region): NaN if either operand is, else the
+   first operand unless the second is strictly past it */
+static inline JN_UNUSED double jn_flmax(double a, double b) {
+  if (JN_ISNAN(a) || JN_ISNAN(b)) return JN_NAN;
+  return b > a ? b : a;
+}
+static inline JN_UNUSED double jn_flmin(double a, double b) {
+  if (JN_ISNAN(a) || JN_ISNAN(b)) return JN_NAN;
+  return a < b ? a : b;
+}
+/* Math.max and Math.min, not C's fmax and fmin: a NaN operand wins where C's
+   answers the other one, and -0.0 is below 0.0 */
+static inline JN_UNUSED int jn_negzero(double x) {
+  union { double d; uint64_t u; } b; b.d = x; return b.u == 0x8000000000000000ULL;
+}
+static inline JN_UNUSED double jn_fmax(double a, double b) {
+  if (JN_ISNAN(a)) return a;
+  if (a == 0.0 && b == 0.0 && jn_negzero(a)) return b;
+  return a >= b ? a : b;
+}
+static inline JN_UNUSED double jn_fmin(double a, double b) {
+  if (JN_ISNAN(a)) return a;
+  if (a == 0.0 && b == 0.0 && jn_negzero(b)) return b;
+  return a <= b ? a : b;
 }
 #endif
 /* allocation hooks: the test build defines these to track every live block */

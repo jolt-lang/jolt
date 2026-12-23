@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AtomicReferenceArray`, `Thread/holdsLock`, `Executors/newThreadPerTaskExecutor`,
   `Properties.load` from a Reader or an InputStream, and `new clojure.lang.Cons`
   (#2386-#2389).
+- Native regions take `max`, `min` and `abs`, and `Math/max`, `Math/min` and
+  `Math/abs`, over longs or over doubles. Each answers as the same call does
+  outside a region, signed zeros and NaN included. `(abs Long/MIN_VALUE)`, a
+  bignum outside a region, throws "integer overflow" in one, as `(-
+  Long/MIN_VALUE)` does there (#2427).
 - `clojure.java.basis` reports the basis jolt resolved from deps.edn, and
   `clojure.repl.deps` loads, with `add-lib`/`add-libs`/`sync-deps` throwing that
   runtime dependency addition is unsupported (#2390).
@@ -179,6 +184,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(expect x nil)`, which hands its own `&form` on, so the expansion holds the
   call it came from. Tier-0 followed that cycle without end as it stored a
   fn's expansions for a later compile. The compiler that replaced it does not.
+- **A tree-shaken binary no longer throws when it closes a child process's
+  pipe** (a regression in 0.8.35). A program that reached the IO poller's
+  `wait-ready`, as `jolt.socket` does, and started processes kept `wait-ready`
+  but dropped `cancel!`, which the process shim calls by name. So closing a
+  child's output, as `sh` does, threw "Attempting to call unbound fn:
+  #'jolt.io-poller/cancel!". The shake now keeps `cancel!` and `forget!`
+  whenever it keeps any of the poller (#2360). A `clojure.core.async` port of a
+  program's own had the same fault: `>!!`, `take!` and the other channel ops on
+  one threw in a tree-shaken binary.
 
 - **String case conversion honours its `Locale`.** `(.toUpperCase s locale)` and
   `(.toLowerCase s locale)` dropped the argument. Turkish and Azeri now map
@@ -329,6 +343,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A release build could answer a double for a long, or fail, when a fn its
   plain calls pass doubles was also called through `#'f`, a resolved `'ns/f`, a
   data reader's form, a macro's expander or namespace metadata (#2331).
+- A release build could answer a double for a long when a fn was also called
+  through `resolve`, `ns-resolve`, `ns-publics`, `eval` or `load-string`. Each
+  such call is now decided where it is made. A literal name, such as
+  `(resolve 'app.core/hot)` or `(ns-publics 'app.core)`, leaves the fns it can
+  name untyped, through an alias or a `:rename` too. A name built at run time,
+  code run from data (`eval`, `load-string`), or one of these fns passed as a
+  value, turns off param inference for the whole build, with a note saying
+  which call did it (#2365).
+- A built binary whose only `eval` was `clojure.lang.Compiler/eval` was built
+  without the compiler and died at the call. `--tree-shake` also missed
+  `Var/find`, `Var/intern` and `.findInternedVar`, which find a var by name as
+  `resolve` does.
+- A `:refer` with `:rename` or `:exclude` was registered in a built binary under
+  the original names, so `(resolve 'new-name)` answered nil there.
+- A native region took a call to a builtin's name for the builtin when the
+  namespace excluded it from clojure.core and defined its own: a `defnative max`
+  was never called.
 - A binary whose only `eval` was in a def's metadata, as in
   `(def ^{:v (eval form)} x 1)`, was built without the compiler and died at
   startup (#2331).
