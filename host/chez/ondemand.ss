@@ -755,7 +755,7 @@
     ((empty-list-t? form) form)
     ((or (cseq? form) (jolt-lazyseq? form))
      (let* ((xs (seq->list form))
-            (res (apply jolt-list (map (lambda (x) (od-quoted cctx x)) xs)))
+            (res (list->jolt-list (map-flat (lambda (x) (od-quoted cctx x)) xs)))
             (m (hc-coll-meta form)))
        (if (pmap? m)
            (let ((m2 (jolt-dissoc m od-kw-file)))
@@ -2782,7 +2782,7 @@
                            (let* ((rk ((vector-ref kvec i) frame))
                                   (rv ((vector-ref vvec i) frame)))
                              (loop (fx+ i 1) (cons rv (cons rk kvs))))
-                           (apply jolt-hash-map-checked (reverse kvs)))))))))))
+                           (kvs->jolt-hash-map-checked (reverse kvs)))))))))))
     (od-wrap-coll-meta form base-fn cctx env next-slot max-box)))
 
 (define (od-compile-set form cctx env next-slot max-box)
@@ -2800,7 +2800,7 @@
                   (let loop ((i 0) (xs '()))
                     (if (fx<? i n)
                         (loop (fx+ i 1) (cons ((vector-ref avec i) frame) xs))
-                        (apply jolt-hash-set-checked (reverse xs)))))))))
+                        (list->jolt-hash-set-checked (reverse xs)))))))))
     (od-wrap-coll-meta form base-fn cctx env next-slot max-box)))
 
 ;; --- numeric kinds the compiler would prove ----------------------------------

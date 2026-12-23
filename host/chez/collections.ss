@@ -518,6 +518,7 @@
     ((a b c) (make-pvec (vector a b c)))
     ((a b c d) (make-pvec (vector a b c d)))
     (xs (make-pvec (list->vector xs)))))
+(define (list->jolt-vector xs) (if (null? xs) empty-pvec (make-pvec (list->vector xs))))
 (define (make-map-entry k v) (make-pvec (vector k v) #t))
 (define (jolt-map-entry? x) (and (pvec? x) (eq? (pvec-ent x) #t)))
 ;; A HOST java.util.Map$Entry (a TreeMap$Entry, an AbstractMap$SimpleImmutableEntry)
@@ -1873,6 +1874,27 @@
   (throw-jvm (quote IllegalArgumentException)
              (string-append "No value supplied for key: "
                             (jolt-str-render-one (list-ref kvs (fx- (length kvs) 1))))))
+;; map, in order and with no stack by the element: Chez's map is not a loop.
+(define (map-flat f xs)
+  (let loop ((xs xs) (acc '()))
+    (if (null? xs) (reverse acc) (loop (cdr xs) (cons (f (car xs)) acc)))))
+;; The elements of a large literal, as a list: the back end renders one as TREE,
+;; vectors of rows DEPTH levels above the rows of elements, so that no call has an
+;; argument for every element (literals.clj rows-text). The constructors that take
+;; the list are the list->jolt-... and kvs->jolt-... ones. Stack by the depth only.
+(define (jolt-rows depth tree)
+  (let walk ((d depth) (row tree) (acc '()))
+    (let loop ((i (fx- (vector-length row) 1)) (acc acc))
+      (cond ((fx<? i 0) acc)
+            ((fx=? d 0) (loop (fx- i 1) (cons (vector-ref row i) acc)))
+            (else (loop (fx- i 1) (walk (fx- d 1) (vector-ref row i) acc)))))))
+(define (kvs->jolt-hash-map kvs)
+  (let ((n2 (length kvs)))
+    (when (fxodd? n2) (odd-kvs-error kvs))
+    (let ((n (fxsra n2 1)))
+      (if (pam-literal-kvs? kvs n)
+          (amap-slots->pmap (amap-from-kvs kvs n))
+          (hash-from-kvs kvs)))))
 ;; The one- and two-entry shapes are fixed arities so a dynamic literal of that
 ;; size ({:a x :b y}, the commonest) builds without a rest list.
 (define jolt-hash-map
@@ -1881,13 +1903,7 @@
     ((k v) (make-pmap (vector k v) 1))
     ((k1 v1 k2 v2)
      (if (jolt=2 k1 k2) (make-pmap (vector k1 v2) 1) (make-pmap (vector k1 v1 k2 v2) 2)))
-    (kvs
-     (let ((n2 (length kvs)))
-       (when (fxodd? n2) (odd-kvs-error kvs))
-       (let ((n (fxsra n2 1)))
-         (if (pam-literal-kvs? kvs n)
-             (amap-slots->pmap (amap-from-kvs kvs n))
-             (hash-from-kvs kvs)))))))
+    (kvs (kvs->jolt-hash-map kvs))))
 ;; array-map ctor: insertion-ordered (PersistentArrayMap, createAsIfByAssoc).
 ;; Never promotes — an explicit array-map stays an array map at any size.
 (define (jolt-array-map-build kvs)
@@ -1953,7 +1969,8 @@
 (define (pset-fold-pairs s proc acc) (pmap-fold (pset-m s) proc acc))
 (define (pset-from-pairs pairs)   ; pairs: list of (key . lookup-value)
   (make-pset (fold-left (lambda (m p) (pmap-put-hash m (car p) (cdr p))) empty-pmap-hash pairs)))
-(define (jolt-hash-set . xs) (let loop ((s empty-pset) (xs xs)) (if (null? xs) s (loop (pset-conj s (car xs)) (cdr xs)))))
+(define (jolt-hash-set . xs) (list->jolt-hash-set xs))
+(define (list->jolt-hash-set xs) (let loop ((s empty-pset) (xs xs)) (if (null? xs) s (loop (pset-conj s (car xs)) (cdr xs)))))
 
 ;; Trie subtraction is valid only after both maps are proved stable. Pointer
 ;; identity is no proof of membership for a NaN or collection holding one.
@@ -2113,21 +2130,23 @@
           (throw-jvm (quote IllegalArgumentException)
                      (string-append "Duplicate key: " (jolt-str-render-one k)))
           (loop (list-tail xs stride))))))
+(define (kvs->jolt-hash-map-checked kvs)
+  (let ((n2 (length kvs)))
+    (when (fxodd? n2) (odd-kvs-error kvs))
+    (let* ((n (fxsra n2 1))
+           (m (if (pam-literal-kvs? kvs n)
+                  (amap-slots->pmap (amap-from-kvs kvs n))
+                  (hash-from-kvs kvs))))
+      (if (fx=? (pmap-cnt m) n) m (literal-duplicate-key kvs 2)))))
 (define jolt-hash-map-checked
   (case-lambda
     ((k1 v1 k2 v2)
      (if (jolt=2 k1 k2)
          (literal-duplicate-key (list k1 v1 k2 v2) 2)
          (make-pmap (vector k1 v1 k2 v2) 2)))
-    (kvs
-     (let ((n2 (length kvs)))
-       (when (fxodd? n2) (odd-kvs-error kvs))
-       (let* ((n (fxsra n2 1))
-              (m (if (pam-literal-kvs? kvs n)
-                     (amap-slots->pmap (amap-from-kvs kvs n))
-                     (hash-from-kvs kvs))))
-         (if (fx=? (pmap-cnt m) n) m (literal-duplicate-key kvs 2)))))))
-(define (jolt-hash-set-checked . xs)
+    (kvs (kvs->jolt-hash-map-checked kvs))))
+(define (jolt-hash-set-checked . xs) (list->jolt-hash-set-checked xs))
+(define (list->jolt-hash-set-checked xs)
   (let loop ((s empty-pset) (ys xs) (n 0))
     (if (null? ys)
         (if (fx=? (pset-count s) n) s (literal-duplicate-key xs 1))

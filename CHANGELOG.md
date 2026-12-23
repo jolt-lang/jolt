@@ -123,6 +123,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A literal of millions of elements compiles under the default stack limit.**
+  `eval` of a quoted list, vector, set, map or `java.util` collection, or of a
+  constant collection literal, used stack for each element and threw
+  `StackOverflowError` past about a million (#2433).
 - `HexFormat.parseHex` accepts an odd-length text when the format has a prefix
   or suffix, as `(.parseHex (.withPrefix (HexFormat/of) "%") "%20%2f%20")` does on
   the JDK. Only a format with no delimiter, prefix or suffix needs an even

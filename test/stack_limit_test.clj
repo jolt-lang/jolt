@@ -101,6 +101,47 @@
            (let [l (apply list (range 5000))]
              (and (list? l) (= 5000 (count l)) (= l (range 5000)) (= 4990 (count (drop 10 l))) (list? (rest l)))))))
 
+(def ticks (atom 0))
+(defn tick [] (swap! ticks inc))
+;; A large literal goes to Chez in rows (literals.clj large-ctor-call), not as one
+;; call with an argument for each element (#2433). Run with a limit under what
+;; 150k arguments take.
+(defn literals-mode []
+  (let [n 150000 xs (range n)
+        quoted (fn [x] (eval (list 'quote x)))]
+    (doseq [[label want f] [["a quoted list" (apply list xs) quoted]
+                            ["a quoted vector" (vec xs) quoted]
+                            ["a quoted set" (set xs) quoted]
+                            ["a quoted map" (zipmap xs xs) quoted]
+                            ["a quoted ArrayList" (java.util.ArrayList. (vec xs)) quoted]
+                            ["a quoted HashMap" (java.util.HashMap. (zipmap xs xs)) quoted]
+                            ["a vector" (vec xs) eval]
+                            ["a set" (set xs) eval]
+                            ["a map" (zipmap xs xs) eval]]]
+      (let [r (try (f want) (catch Throwable e (class e)))]
+        (check (str label " of " n " elements") (= want r))))
+    ;; both sides of a row's size, and of a row of rows'
+    (doseq [n [511 512 513 1024 1025 (inc (* 512 512))]]
+      (let [xs (range n) l (apply list xs)]
+        (check (str "a quoted list of " n)
+               (let [r (quoted l)] (and (list? r) (= n (count r)) (= l r))))
+        (check (str "a quoted vector of " n)
+               (let [r (quoted (vec xs))] (and (vector? r) (= n (count r)) (= (vec xs) r))))))
+    (check "nested, with metadata on the large collection and inside it"
+           (let [v (with-meta (mapv #(with-meta [% (str %)] {:i %}) (range 2000)) {:big true})
+                 r (quoted v)]
+             (and (= v r) (= {:big true} (meta r)) (= {:i 1999} (meta (peek r))))))
+    (check "a large list keeps the reader's position, as a small one does"
+           (let [pos (fn [n] (meta (load-string (str "(quote (" (str/join " " (range n)) "))"))))]
+             (and (:line (pos 1000)) (= (pos 3) (pos 1000)))))
+    (check "elements with effects evaluate in order"
+           (do (reset! ticks 0)
+               (= (range 1 601) (eval (vec (repeat 600 (list `tick)))))))
+    (check "a duplicate key is still refused"
+           (= IllegalArgumentException
+              (try (eval (list 'let '[x 1] (into #{'x} (range 600)))) :built
+                   (catch Throwable e (class e)))))))
+
 ;; Out of heap with the stack holding all of it: the caught Error must not, or the
 ;; first thing after the catch runs out again.
 (defn oom-mode []
@@ -118,6 +159,7 @@
     "runaway" (runaway-mode)
     "shapes" (shapes-mode)
     "flat" (flat-mode)
+    "literals" (literals-mode)
     "oom" (oom-mode)
     ;; the effective limit: bytes, or nil when disabled
     "limit" (prn (jolt.host/stack-limit))

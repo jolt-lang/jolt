@@ -1242,7 +1242,7 @@
 (define (hc-java-coll-value-class x) (or (jutil-rebuild-class x) jolt-nil))
 (define (hc-java-coll-value-map? x) (eq? (jutil-coll-kind x) 'map))
 ;; Its elements in iteration order, a map's as key, value, key, value.
-(define (hc-java-coll-value-items x) (apply jolt-vector (jutil-rebuild-items x)))
+(define (hc-java-coll-value-items x) (list->jolt-vector (jutil-rebuild-items x)))
 ;; The field values of a deftype instance, in declaration order, as a vector.
 (define (hc-deftype-value-fields x)
   (let ((n (jrdesc-nfields (jrec-desc x))))

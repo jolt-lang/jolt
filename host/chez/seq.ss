@@ -1124,7 +1124,8 @@
       (make-cseq x (jolt-seq coll) sk-cons jolt-nil)))
 ;; Scheme list -> a jolt PersistentList. For (list …) and quoted list literals
 ;; (the emitter lowers '(a b) to (jolt-list a b)).
-(define (jolt-list . xs)
+(define (jolt-list . xs) (list->jolt-list xs))
+(define (list->jolt-list xs)
   (if (null? xs) jolt-empty-list (cseq-list (car xs) (list->cseq/k (cdr xs) sk-list))))
 ;; reverse yields a list (seed: (list? (reverse coll)) is always true). The chain
 ;; is built list-flavored as it goes, so the head needs no second cell to re-mark

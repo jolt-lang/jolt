@@ -342,7 +342,9 @@
 ;; side-effect check); each is emitted once here.
 (defn- emit-ordered [ctor nodes]
   (ordered-call nodes (mapv emit nodes)
-    (fn [strs] (str "(" ctor (if (empty? strs) "" (str " " (str/join " " strs))) ")"))))
+    (fn [strs]
+      (or (literals/large-ctor-call ctor strs)
+          (str "(" ctor (if (empty? strs) "" (str " " (str/join " " strs))) ")")))))
 
 ;; A def's :meta is a jolt map value. Non-empty? (a plain def carries {}).
 (defn- jmeta-nonempty? [m] (and (map? m) (pos? (count m))))

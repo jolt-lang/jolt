@@ -41,6 +41,10 @@ printf '%s\n' "$out" | grep '^shape ' | sed 's/^/stacklimit: /'
 # 1c. Large flat collections use no stack by the element.
 expect "flat data" '^flat ok$' flat JOLT_STACK_LIMIT=16m JOLT_GC_TRIP_BYTES=8m JOLT_MAX_HEAP=2g
 
+# 1c'. Nor do large literals, compiled or through the on-demand analyzer.
+expect "large literals" '^literals ok$' literals JOLT_STACK_LIMIT=4m JOLT_GC_TRIP_BYTES=8m JOLT_MAX_HEAP=2g
+expect "large literals, on demand" '^literals ok$' literals JOLT_ON_DEMAND=1 JOLT_STACK_LIMIT=4m JOLT_GC_TRIP_BYTES=8m JOLT_MAX_HEAP=2g
+
 # 1d. The heap ceiling's own Error gives its memory back once caught.
 expect "a caught OutOfMemoryError" '^oom ok$' oom JOLT_MAX_HEAP=256m JOLT_STACK_LIMIT=off
 

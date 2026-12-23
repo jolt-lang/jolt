@@ -305,6 +305,10 @@
                   "jrec1?" "jrec2?" "jrec3?" "jrec4?" "jrec5?" "jrec6?" "jrec7?" "jrec8?"
                   "keyword-t?" "mark-macro!" "set-var-meta!" "throw-jvm"
                   "def-var-linked!" "amap-slots->pmap"
+                  ;; large literals (literals.clj large-ctor-call)
+                  "jolt-rows" "list->jolt-list" "list->jolt-vector" "kvs->jolt-hash-map"
+                  "kvs->jolt-hash-map-checked" "list->jolt-hash-set" "list->jolt-hash-set-checked"
+                  "jolt-java-map-fill-kvs!"
                   ;; the per-arity record slot accessors and their setters,
                   ;; built by name at deftype field sites
                   ;; (emit-deftype-slot-read/-write) and record field reads
