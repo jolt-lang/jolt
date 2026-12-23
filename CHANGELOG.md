@@ -136,6 +136,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and no longer do. A region with many arrays also compiles faster and in less
   memory: its checks share the code that frees them, where each had its own
   copy. A 14,000 character kernel goes from 25 s to 1.1 s (#2441).
+- **Recursive `defnative` helpers are typed without guessing.** A helper that
+  used its own result before its type was known could be refused: in arithmetic
+  beside a double base case, `(if (< n 1) 1.5 (+ 1 (f (- n 1))))`, or in `not`,
+  a test, a `recur` argument, a loop's init, a `dotimes` count or an array op.
+  So was one whose only base case is in the helper that calls it. All of these
+  compile without a return hint. A group of mutually recursive helpers no longer
+  takes twice as long per member, and an array may be handed down through more
+  than 64 helpers (#2443).
 - **A literal of millions of elements compiles under the default stack limit.**
   `eval` of a quoted list, vector, set, map or `java.util` collection, or of a
   constant collection literal, used stack for each element and threw
