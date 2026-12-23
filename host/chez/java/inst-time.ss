@@ -444,6 +444,14 @@
 (define (tz-offset-seconds id epoch-secs)
   (or (tz-custom-offset id) (tzp-tz-offset (tz-region id) epoch-secs) 0))
 
+;; #(from to offset): the seconds around EPOCH-SECS that have its offset, as far as
+;; the zone's data tells, or #f.
+(define (tz-offset-stretch id epoch-secs)
+  (let ((custom (tz-custom-offset id)))
+    (if custom
+        (vector tzp-always-from tzp-always-to custom)
+        (tzp-tz-stretch (tz-region id) epoch-secs))))
+
 ;; The JVM's raw offset is standard time. DST only ever adds, so the smaller of a
 ;; midwinter and a midsummer probe is standard time in either hemisphere.
 ;; Morocco, Western Sahara and Namibia sit on what the JDK's data calls daylight
@@ -473,7 +481,9 @@
 ;; than per instant. The period is one immutable vector written in one slot,
 ;; so a reader on another thread sees a whole period or the previous one.
 ;;
-;; It only grows from what was asked. A lookup outside it probes libc once, as
+;; Where the zone's own data has the steps on either side, the period is all that
+;; lies between them. Elsewhere it only grows from what was asked. A lookup
+;; outside it probes libc once, as
 ;; it would anyway; when that instant lies within six days of the period and
 ;; has its offset, the stretch between them is the same offset too, since no
 ;; zone in tzdata changes offset twice in that time (the closest pair is a
@@ -492,9 +502,11 @@
          (p (vector-ref st 1)))
     (if (and p (<= (vector-ref p 0) sec) (<= sec (vector-ref p 1)))
         (vector-ref p 2)
-        (let ((off (tz-offset-seconds id sec)))
+        (let* ((stretch (tz-offset-stretch id sec))
+               (off (if stretch (vector-ref stretch 2) (tz-offset-seconds id sec))))
           (vector-set! st 1
             (cond
+              (stretch stretch)
               ((and p (eqv? off (vector-ref p 2))
                     (> sec (vector-ref p 1)) (<= (- sec (vector-ref p 1)) tz-period-reach))
                (let ((ahead (+ sec tz-period-reach)))
@@ -731,17 +743,20 @@
 ;; The instant a local reading names in a zone called by its standard or its
 ;; daylight name, whichever the zone keeps on that date.
 (define (named-zone-local->utc zone kind local)
-  (let ((off (and (not (eq? kind 'either)) (named-zone-offset (tz-id zone) kind (car (inst-fields local))))))
+  (let ((off (and (not (eq? kind 'either)) (named-zone-offset (tz-id zone) kind local))))
     (if off (- local (* 1000 off)) (local->utc zone local))))
-;; The offset ID keeps under that name in the year Y, or #f where it has no daylight
-;; time to name. The last one asked for is one immutable value in one slot.
-(define named-zone-last '#("" #f 0 #f))
-(define (named-zone-offset id kind y)
+;; The offset ID keeps under that name in LOCAL's year, or #f where it has no daylight
+;; time to name. The last answer, with the year's first ms and the next one's, is one
+;; immutable value in one slot.
+(define named-zone-last '#("" #f 0 0 #f))
+(define (named-zone-offset id kind local)
   (let ((c named-zone-last))
-    (if (and (eqv? y (vector-ref c 2)) (eq? kind (vector-ref c 1)) (string=? id (vector-ref c 0)))
-        (vector-ref c 3)
-        (let ((off (named-zone-offset-in id kind y)))
-          (set! named-zone-last (vector id kind y off))
+    (if (and (eq? kind (vector-ref c 1)) (<= (vector-ref c 2) local) (< local (vector-ref c 3))
+             (or (eq? id (vector-ref c 0)) (string=? id (vector-ref c 0))))
+        (vector-ref c 4)
+        (let* ((y (car (inst-fields local))) (off (named-zone-offset-in id kind y))
+               (start (lambda (y) (* 86400000 (days-from-civil y 1 1)))))
+          (set! named-zone-last (vector id kind (start y) (start (+ y 1)) off))
           off))))
 (define (named-zone-offset-in id kind y)
   (let* ((secs (lambda (sec) (tz-offset-seconds id sec)))
@@ -792,23 +807,39 @@
            (or (tzp-tzif-lookup-entry id) (tzp-listed-zone? id)
                (not (tzp-tzif-lookup-entry "America/New_York")))
            #t)))
-;; The last id asked for and what it came to, one immutable pair in one slot, so
-;; a format in a loop does not work its zone's id out again each time.
+;; The ids asked for and what each came to, an immutable pair per slot, so a zone
+;; asked for in a loop is not worked out again each time: by the string object in
+;; tz-asked-last, a slot per length, then by the text in tz-asked. An id that lands
+;; in another's slot replaces it.
 ;;
 ;; An argument that is not a string is a ZoneId, whose own spellings
 ;; getTimeZone(String) does not take: see tz-zone-id-spelling.
-(define tz-last-get '("UTC" . "UTC"))
+(define tz-asked-last (make-vector 64 '("UTC" . "UTC")))
+(define tz-asked (make-vector 256 '("UTC" . "UTC")))
+(define (tz-asked-slot id)
+  (let ((n (string-length id)))
+    (if (fx=? n 0)
+        0
+        (fxand 255 (fx+ (fx* 7 n) (fx* 5 (char->integer (string-ref id (fx- n 1))))
+                        (fx* 3 (char->integer (string-ref id (fxsrl n 1)))))))))
 (define (timezone-get id)
-  (let ((id (cond ((string? id) id)
-                  ((jolt-nil? id) (throw-jvm 'NullPointerException jolt-nil))
-                  (else (tz-zone-id-spelling (jolt-str-render-one id)))))
-        (last tz-last-get))
-    (if (string=? id (car last))
-        (timezone-of (cdr last))
-        (let ((known (tz-java-id id)))
-          ;; a StringBuilder's string may change under the pair: keep a copy
-          (set! tz-last-get (cons (string-copy id) known))
-          (timezone-of known)))))
+  (if (string? id)
+      (let ((e (vector-ref tz-asked-last (fxand 63 (string-length id)))))
+        (if (eq? id (car e))
+            (make-jhost "timezone" (vector (cdr e) #f #f))
+            (let ((e (tz-ask id)))
+              (vector-set! tz-asked-last (fxand 63 (string-length id)) (if (eq? id (car e)) e (cons id (cdr e))))
+              (timezone-of (cdr e)))))
+      (if (jolt-nil? id)
+          (throw-jvm 'NullPointerException jolt-nil)
+          (timezone-of (cdr (tz-ask (tz-zone-id-spelling (jolt-str-render-one id))))))))
+(define (tz-ask id)                       ; -> (id . the id getTimeZone answers with)
+  (let* ((k (tz-asked-slot id)) (e (vector-ref tz-asked k)))
+    (if (string=? id (car e))
+        e
+        (let ((e (cons id (tz-java-id id))))
+          (vector-set! tz-asked k e)
+          e))))
 ;; getTimeZone(ZoneId): the TimeZone id a ZoneId's id stands for. An offset, bare
 ;; or after UTC, UT or GMT, is a GMT custom id, and Z is UTC; a region is itself.
 (define (tz-zone-id-spelling id)

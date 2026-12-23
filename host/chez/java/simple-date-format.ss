@@ -185,8 +185,8 @@
                     (vector-set! parts k (cons e (vector-ref parts k))))))
               alist)
     parts))
-;; The longest entry of ALIST, or of one split by letter, (name . value) with the name sdf-folded, that TEXT has
-;; at I whatever its case: (end . value) | #f
+;; The longest entry of ALIST, or of one split by letter, (name . value) with the name
+;; sdf-folded, that TEXT has at I whatever its case: (end . value) | #f
 (define (sdf-fold-char c)
   (if (char<? c #\x80)
       (if (and (char<=? #\A c) (char<=? c #\Z)) (integer->char (+ (char->integer c) 32)) c)
@@ -284,26 +284,27 @@
 ;; a provider at the :zone-names point that decides them all, full names included.
 (define sdf-zone-abbrevs
   (let ((e (lambda (name id kind) (cons (sdf-fold name) (cons id kind)))))
-    (list (e "UTC" "UTC" 'either)
-          (e "EST" "America/New_York" 'standard) (e "EDT" "America/New_York" 'daylight)
-          (e "CST" "America/Chicago" 'standard) (e "CDT" "America/Chicago" 'daylight)
-          (e "MST" "America/Denver" 'standard) (e "MDT" "America/Denver" 'daylight)
-          (e "PST" "America/Los_Angeles" 'standard) (e "PDT" "America/Los_Angeles" 'daylight)
-          (e "AKST" "America/Anchorage" 'standard) (e "AKDT" "America/Anchorage" 'daylight)
-          (e "HST" "Pacific/Honolulu" 'standard)
-          (e "AST" "America/Halifax" 'standard) (e "ADT" "America/Halifax" 'daylight)
-          (e "NST" "America/St_Johns" 'standard) (e "NDT" "America/St_Johns" 'daylight)
-          (e "CET" "Europe/Paris" 'standard) (e "CEST" "Europe/Paris" 'daylight)
-          (e "EET" "Europe/Bucharest" 'standard) (e "EEST" "Europe/Bucharest" 'daylight)
-          (e "WET" "Europe/Lisbon" 'standard) (e "WEST" "Europe/Lisbon" 'daylight)
-          (e "BST" "Europe/London" 'daylight) (e "MSK" "Europe/Moscow" 'standard)
-          (e "IST" "Asia/Jerusalem" 'standard) (e "IDT" "Asia/Jerusalem" 'daylight)
-          (e "JST" "Asia/Tokyo" 'either) (e "KST" "Asia/Seoul" 'either)
-          (e "HKT" "Asia/Hong_Kong" 'either) (e "SGT" "Asia/Singapore" 'either)
-          (e "AEST" "Australia/Sydney" 'standard) (e "AEDT" "Australia/Sydney" 'daylight)
-          (e "ACST" "Australia/Darwin" 'standard) (e "AWST" "Australia/Perth" 'either)
-          (e "NZST" "Pacific/Auckland" 'standard) (e "NZDT" "Pacific/Auckland" 'daylight)
-          (e "SAST" "Africa/Johannesburg" 'either))))
+    (sdf-by-letter
+     (list (e "UTC" "UTC" 'either)
+           (e "EST" "America/New_York" 'standard) (e "EDT" "America/New_York" 'daylight)
+           (e "CST" "America/Chicago" 'standard) (e "CDT" "America/Chicago" 'daylight)
+           (e "MST" "America/Denver" 'standard) (e "MDT" "America/Denver" 'daylight)
+           (e "PST" "America/Los_Angeles" 'standard) (e "PDT" "America/Los_Angeles" 'daylight)
+           (e "AKST" "America/Anchorage" 'standard) (e "AKDT" "America/Anchorage" 'daylight)
+           (e "HST" "Pacific/Honolulu" 'standard)
+           (e "AST" "America/Halifax" 'standard) (e "ADT" "America/Halifax" 'daylight)
+           (e "NST" "America/St_Johns" 'standard) (e "NDT" "America/St_Johns" 'daylight)
+           (e "CET" "Europe/Paris" 'standard) (e "CEST" "Europe/Paris" 'daylight)
+           (e "EET" "Europe/Bucharest" 'standard) (e "EEST" "Europe/Bucharest" 'daylight)
+           (e "WET" "Europe/Lisbon" 'standard) (e "WEST" "Europe/Lisbon" 'daylight)
+           (e "BST" "Europe/London" 'daylight) (e "MSK" "Europe/Moscow" 'standard)
+           (e "IST" "Asia/Jerusalem" 'standard) (e "IDT" "Asia/Jerusalem" 'daylight)
+           (e "JST" "Asia/Tokyo" 'either) (e "KST" "Asia/Seoul" 'either)
+           (e "HKT" "Asia/Hong_Kong" 'either) (e "SGT" "Asia/Singapore" 'either)
+           (e "AEST" "Australia/Sydney" 'standard) (e "AEDT" "Australia/Sydney" 'daylight)
+           (e "ACST" "Australia/Darwin" 'standard) (e "AWST" "Australia/Perth" 'either)
+           (e "NZST" "Pacific/Auckland" 'standard) (e "NZDT" "Pacific/Auckland" 'daylight)
+           (e "SAST" "Africa/Johannesburg" 'either)))))
 (define sdf-own-abbrevs-cache (cons -1 '()))   ; as date-names-cache
 (define (sdf-own-abbrevs zone)            ; the names ZONE itself goes by this year
   (let* ((id (tz-id zone)) (epoch extension-epoch-n) (c sdf-own-abbrevs-cache)

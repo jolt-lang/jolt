@@ -455,6 +455,23 @@
                (consider! s2 #t)))
          best-dst?)))))
 
+;; The part of `epoch`'s year around it that has one offset, from FROM on, for the
+;; dates tzp-posix-is-dst? takes its fast path on; #f for others.
+(define (tzp-posix-stretch rule epoch from)
+  (let* ((std-off (vector-ref rule 1)) (dst-off (vector-ref rule 3))
+         (year (tzp-utc-year epoch)) (y-days (tzp-days-from-year year)) (y-leap (tzp-leap-year? year))
+         (y-start (* y-days 86400)) (y-end (* (+ y-days (if y-leap 366 365)) 86400))
+         (s (tzp-posix-trans-utc (vector-ref rule 5) y-days y-leap std-off))
+         (e (tzp-posix-trans-utc (vector-ref rule 6) y-days y-leap dst-off))
+         (lo (+ y-start 777600)) (hi (- y-end 777600))
+         (a (min s e)) (b (max s e)))
+    (and (< a b) (<= lo a) (< b hi) (<= lo epoch) (< epoch hi)
+         (let* ((inside? (and (<= a epoch) (< epoch b)))
+                (dst? (if (< s e) inside? (not inside?))))
+           (vector (max from (cond (inside? a) ((< epoch a) lo) (else b)))
+                   (- (cond (inside? b) ((< epoch a) a) (else hi)) 1)
+                   (if dst? dst-off std-off))))))
+
 ;; The slots of a parsed zone (below) that have a value per transition.
 (define tzp-entry-offs 1)
 (define tzp-entry-abbrevs 2)
@@ -1181,6 +1198,32 @@
 
 (define (tzp-tz-offset zone epoch)
   (and tzp-tz-usable? (tzp-offset-raw zone epoch)))
+
+;; #(from to offset), both ends included: the stretch around `epoch` between two steps
+;; of the zone's TZif data. #f with no data, and near a new year under a footer rule.
+(define tzp-always-from (- (expt 2 58)))
+(define tzp-always-to (expt 2 58))
+(define (tzp-tz-stretch zone epoch)
+  (let ((entry (and tzp-tz-usable? (fixnum? epoch) (< tzp-always-from epoch tzp-always-to)
+                    (tzp-tzif-lookup-entry zone))))
+    (and entry
+         (let* ((trans (vector-ref entry 0)) (offs (vector-ref entry tzp-entry-offs))
+                (n (vector-length trans)) (rule (vector-ref entry 5)))
+           (cond
+             ((and (fx>? n 0) (< epoch (vector-ref trans 0)))
+              (vector tzp-always-from (- (vector-ref trans 0) 1) (vector-ref entry 3)))
+             ((or (fx=? n 0) (>= epoch (vector-ref trans (fx- n 1))))
+              (let ((from (if (fx=? n 0) tzp-always-from (vector-ref trans (fx- n 1)))))
+                (cond
+                  ((not (vector? rule)) #f)
+                  ((eq? (vector-ref rule 0) 'fixed) (vector from tzp-always-to (vector-ref rule 1)))
+                  (else (tzp-posix-stretch rule epoch from)))))
+             (else
+              (let loop ((lo 0) (hi (fx- n 1)))
+                (if (fx=? (fx+ lo 1) hi)
+                    (vector (vector-ref trans lo) (- (vector-ref trans hi) 1) (vector-ref offs lo))
+                    (let ((mid (fxarithmetic-shift-right (fx+ lo hi) 1)))
+                      (if (< epoch (vector-ref trans mid)) (loop lo mid) (loop mid hi)))))))))))
 
 ;; The zone's abbreviation at an instant ("EST", "BST", "JST"): direct TZif
 ;; lookup when available, falling back to strftime %Z under tzp-in-zone.

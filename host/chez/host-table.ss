@@ -35,7 +35,17 @@
 (define (make-htable h) (make-htable* h #f))
 (define (kw->key k)
   (let ((ns (keyword-t-ns k)))
-    (if (and ns (not (jolt-nil? ns))) (string-append ns "/" (keyword-t-name k)) (keyword-t-name k))))
+    (if (and ns (not (jolt-nil? ns))) (kw-ns->key k ns) (keyword-t-name k))))
+;; The last qualified keyword and its key: one pair in one slot. Every java.time
+;; value is asked for its :jolt.time/type.
+(define kw-key-last (cons #f ""))
+(define (kw-ns->key k ns)
+  (let ((c kw-key-last))
+    (if (eq? k (car c))
+        (cdr c)
+        (let ((key (string-append ns "/" (keyword-t-name k))))
+          (set! kw-key-last (cons k key))
+          key))))
 (define (jolt-tagged-table tag)
   (let ((h (make-hashtable string-hash string=?)))
     (hashtable-set! h "jolt/type" tag)
