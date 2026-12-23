@@ -58,6 +58,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `(TimeZone/getAvailableIDs)` lists the JDK's 632 ids, and with a raw offset the
   ids that have it.
+- `Collections/newSetFromMap`, `ReentrantLock.newCondition` with `Condition`,
+  `FileChannel` from `getChannel` on file streams and `RandomAccessFile`, and
+  the range overloads of `Objects/checkIndex`'s family (#2371-#2381).
+- `jolt build` warns when whole-program inference stops before it settles.
+  `JOLT_WP_REQUIRE_CONVERGENCE=1` fails the build instead, and
+  `JOLT_WP_MAX_ROUNDS` sets the cap (#2334).
 
 ### Changed
 
@@ -136,6 +142,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NullPointerException`, and `extenders` answers nil. `extends?` takes no
   string for a type.
 
+### Performance
+
+- `clojure.data.json/write-str` with a `:key-fn` or `:value-fn` is about 4x
+  faster: 200 orders go from 838 to 220 µs with both (#2346).
+- `Double/parseDouble` of a short decimal takes 41 ns, from 214, and
+  `Long/parseLong` 24 ns, from 42 (#2347, #2343).
+- `str` of a deftype or reify that overrides `toString` is 2-3.5x faster (#2342).
+- `String.replace` of a single character is about 2x faster, and so is HTML
+  escaping with it (#2344).
+- `find` on a transient map is about 6x faster (#2335). Hashing a boolean no
+  longer walks the hash extensions, so a vector of nine hashes about 10x faster
+  (#2374).
+- `jolt build` types a call by the arguments it passes, so one helper used on
+  numbers in one place and strings in another keeps its result type in each
+  (#2341).
+
 ### Fixed
 
 - **Native regions compile in time that follows their size, not their nesting.**
@@ -160,6 +182,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StackOverflowError` past about a million (#2433).
 - A collection literal of thousands of calls, `[(f) (f) ...]`, compiles in time
   close to linear in its length, where it was quadratic.
+- `(File/createTempFile prefix suffix nil)` uses the default temp directory. It
+  threw "Permission denied" (#2382).
+- `File.isFile` is true only of a regular file, a class symbol nothing defines
+  is a `ClassNotFoundException`, and a proxy of `ExceptionInfo`,
+  `FilterInputStream` or `FilterOutputStream` keeps the base class's behaviour
+  (#2371-#2381).
 - `HexFormat.parseHex` accepts an odd-length text when the format has a prefix
   or suffix, as `(.parseHex (.withPrefix (HexFormat/of) "%") "%20%2f%20")` does on
   the JDK. Only a format with no delimiter, prefix or suffix needs an even
