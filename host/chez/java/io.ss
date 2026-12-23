@@ -2161,7 +2161,7 @@
       (let* ((base (cond ((url-jhost? context) (url-spec context))
                          ((embedded-res? context) (embedded-res-url context))
                          (else (throw-jvm 'ClassCastException
-                                          (string-append "class " (jolt-class-name context)
+                                          (string-append "class " (jolt-class-label context)
                                                          " cannot be cast to class java.net.URL")))))
              (hash (url-char-index spec #\# 0))
              (ref (and hash (substring spec (+ hash 1) (string-length spec))))
@@ -2437,6 +2437,66 @@
       (guard (e (#t jolt-nil)) (produce))
       jolt-nil))
 
+;; The filter argument of File.list(FilenameFilter) and of listFiles(FileFilter)
+;; / listFiles(FilenameFilter): a procedure of a child's name and its File, #f
+;; for no filter (no argument, or the null that accepts everything), or 'none
+;; when X fits no overload. A Clojure fn is adapted to the interface, and to
+;; FileFilter where both overloads would take it, as the JVM's reflector picks.
+;; DIR is the receiver itself, which is what the JDK hands accept.
+(define (jfile-list-filter dir name args)
+  (define (by-name f) (lambda (nm child) (jfile-filter-accepts? f dir nm)))
+  (define (by-file f) (lambda (nm child) (jfile-filter-accepts? f child)))
+  (cond
+    ((null? args) #f)
+    ((pair? (cdr args)) 'none)
+    ((jolt-nil? (car args)) #f)
+    ((string=? name "list")
+     (let ((x (car args)))
+       (if (or (rd-instance-of? "java.io.FilenameFilter" x) (rd-ifn? x))
+           (by-name x)
+           (jolt-reflect-cast-fail x "java.io.FilenameFilter"))))
+    (else
+     (let ((x (car args)))
+       (cond ((rd-instance-of? "java.io.FileFilter" x) (by-file x))
+             ((rd-instance-of? "java.io.FilenameFilter" x) (by-name x))
+             ((rd-ifn? x) (by-file x))
+             (else 'none))))))
+;; accept's answer counts by truthiness, as a reify's does and as the reflector's
+;; adapter around a plain fn converts it (RT.booleanCast). A call the JVM compiles
+;; against a hinted receiver unboxes a fn's answer instead and throws on a
+;; non-boolean; the runtime cannot see the hint, and takes the wider rule.
+(define (jfile-filter-accepts? f . args)
+  (jolt-truthy? (apply jolt-fi-call f "accept" args)))
+;; list and listFiles with their optional filter -> boxed result, or #f when the
+;; arguments fit no overload. The filter runs outside jfile-listing's guard: what
+;; it throws is the caller's, not an unreadable directory.
+(define (jfile-filtered-listing f p fp name args)
+  (let ((keep? (jfile-list-filter f name args))
+        (files? (string=? name "listFiles")))
+    (and (not (eq? keep? 'none))
+         ;; a File's children are built from the path AS GIVEN (new File(this,
+         ;; name) on the JVM), so a relative path lists relative children
+         (let ((all (jfile-listing fp (lambda ()
+                                        (if files?
+                                            (map make-jfile (jolt-list-dir p))
+                                            (os-directory-list fp))))))
+           (list (if (jolt-nil? all)
+                     jolt-nil
+                     (jolt-ref-array
+                       (if keep?
+                           (let loop ((xs all) (acc '()))
+                             (if (null? xs)
+                                 (reverse acc)
+                                 (let ((x (car xs)))
+                                   (loop (cdr xs)
+                                         (if (if files?
+                                                 (keep? (path-last-segment (jfile-path x)) x)
+                                                 (keep? x #f))
+                                             (cons x acc)
+                                             acc)))))
+                           all)
+                       (if files? "java.io.File" "java.lang.String"))))))))
+
 ;; File.setReadable/setWritable/setExecutable(enable [, ownerOnly]) and
 ;; setReadOnly, as the JDK's UnixFileSystem.setPermission does them: BIT is the
 ;; permission's "other" bit, widened to the owner's alone (ownerOnly, the
@@ -2483,9 +2543,9 @@
        (list (->num (jfile-compare-for (win32?) p (jfile-path (car args))))))
       ((string=? name "equals")         (list (and (jfile? (car args)) (string=? p (jfile-path (car args))))))
       ((string=? name "hashCode")       (list (jfile-hashcode f)))
-      (else (jfile-resolved-method p name args)))))
+      (else (jfile-resolved-method f p name args)))))
 
-(define (jfile-resolved-method p name args)
+(define (jfile-resolved-method f p name args)
   (let ((fp (project-relative p)))
     (cond
       ((string=? name "getAbsolutePath")(list (path-native (jolt-path-normalize (jfile-abs fp)))))
@@ -2498,15 +2558,9 @@
       ((string=? name "exists")         (list (if (file-exists? fp) #t #f)))
       ((string=? name "isDirectory")    (list (if (file-directory? fp) #t #f)))
       ((string=? name "isFile")         (list (if (file-regular? fp) #t #f)))
-      ;; listFiles builds each child from the path AS GIVEN (new File(this, name)
-      ;; on the JVM), so a File made from a relative path lists relative children.
-      ((string=? name "listFiles")
-       (list (jfile-listing fp (lambda () (jolt-ref-array (map make-jfile (jolt-list-dir p))
-                                                           "java.io.File")))))
-      ;; .list -> the child NAMES (a String[]), nil if not a readable directory.
-      ((string=? name "list")
-       (list (jfile-listing fp (lambda () (jolt-ref-array (os-directory-list fp)
-                                                           "java.lang.String")))))
+      ;; nil if not a readable directory; .list -> the child NAMES (a String[])
+      ((or (string=? name "listFiles") (string=? name "list"))
+       (jfile-filtered-listing f p fp name args))
       ((string=? name "length")         (list (->num (file-byte-size fp))))
       ((string=? name "lastModified")   (list (->num (file-mtime-millis fp))))
       ((string=? name "canRead")        (list (file-accessible? fp access-r-ok)))
@@ -3306,7 +3360,7 @@
 ;; and (spit {} "x") say "as an InputStream." / "as an OutputStream.".
 (define (io-cannot-open x reader?)
   (throw-jvm (quote IllegalArgumentException)
-             (string-append "Cannot open <" (jolt-pr-str x) "> as "
+             (string-append "Cannot open <" (jolt-pr-readable x) "> as "
                             (cond ((and reader? (jolt-nil? x)) "a Reader.")
                                   (reader? "an InputStream.")
                                   ((jolt-nil? x) "a Writer.")
@@ -3484,7 +3538,8 @@
      (let ((closef (jolt-get x io-kw-close jolt-nil)))
        (if (and (not (jolt-nil? closef)) (procedure? closef))
            (begin (jolt-invoke closef) jolt-nil)
-           (throw-jvm (quote IllegalArgumentException) "with-open: no .close method on value"))))))
+           (throw-jvm (quote IllegalArgumentException)
+                      (string-append "No matching field found: close for class " (jolt-class-label x))))))))
 (def-var! "clojure.core" "__close" jolt-close)
 
 ;; --- clojure.java.io/reader: an in-memory java.io.Reader over the source. An
@@ -3492,7 +3547,7 @@
 ;; any seq) becomes a reader over (apply str …). Mirrors io.clj's reader. Returns
 ;; a StringReader (host-static.ss jhost) so .read/.mark/.reset and slurp work.
 (define (seq-source->string x)
-  (apply string-append (map jolt-str-render-one (seq->list x))))
+  (strings-append (map jolt-str-render-one (seq->list x))))
 ;; io/reader returns an in-memory StringReader (the full Reader contract incl.
 ;; (read), mark/reset and pushback). The streaming java.io.FileReader /
 ;; BufferedReader classes (io-streams.ss) read a Chez port directly when a caller
@@ -4150,7 +4205,8 @@
   (cond ((pair? rest) (jolt-make-file (jolt-file-join a (car rest))))
         ((jolt-nil? a) (throw-jvm (quote NullPointerException) jolt-nil))
         ((uri-jhost? a) (make-jfile (uri->file-path a)))
-        (else (jolt-make-file a))))
+        ((or (string? a) (jfile? a)) (jolt-make-file a))
+        (else (throw-no-ctor "java.io.File"))))
 (register-class-ctor! "File" jolt-file-ctor)
 ;; File statics: the platform separators plus createTempFile / listRoots.
 (define (file-create-temp prefix suffix . dir)
@@ -4497,7 +4553,7 @@
           (and (char=? (string-ref x i) #\%) (not (and in? keep-scope-id?))))
         (let loop ((i 0) (in? #f))
           (cond
-            ((>= i n) (apply string-append (reverse out)))
+            ((>= i n) (strings-append (reverse out)))
             ;; a RUN of escapes is one UTF-8 sequence, so it decodes as one
             ((escape-at? i in?)
              (let run ((j i) (bytes '()))
@@ -4819,7 +4875,7 @@
   (let ((n (string-length s)))
     (let loop ((i 0) (acc '()))
       (if (>= i n)
-          (apply string-append (reverse acc))
+          (strings-append (reverse acc))
           (let ((c (string-ref s i)))
             (loop (+ i 1)
                   (cons (if (or (ok? c)
@@ -4883,7 +4939,7 @@
           (when path (emit! (uri-quote path uri-path-char?)))
           (when query (emit! "?" (uri-quote query uri-uric?)))))
     (when fragment (emit! "#" (uri-quote fragment uri-uric?)))
-    (apply string-append (reverse out))))
+    (strings-append (reverse out))))
 ;; A scheme makes the URI absolute, and an absolute URI's path must be rooted —
 ;; the JDK's checkPath, which catches (URI. "https" "x.example" "a" nil) before
 ;; the parser turns the missing "/" into a nonsense authority.

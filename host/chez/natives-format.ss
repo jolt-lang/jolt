@@ -268,7 +268,7 @@
 ;; the lower-case conversion: %,E is "Conversion = e", %X of 1.5 "x != …".
 (define (fmt-conversion-throw d a)
   (fmt-jvm-throw "java.util.IllegalFormatConversionException"
-                 (string-append (string (char-downcase d)) " != " (jolt-class-name a))))
+                 (string-append (string (char-downcase d)) " != " (jolt-class-label a))))
 (define (fmt-precision-throw p)
   (fmt-jvm-throw "java.util.IllegalFormatPrecisionException" (number->string p)))
 (define (fmt-width-throw w)
@@ -627,7 +627,8 @@
 ;; write those pieces separately, as the JDK's do; format and String/format pass
 ;; #f and get the one string.
 (define (jolt-format* sink fmt args)
-  (let* ((fmt (jolt-need-string fmt))
+  (let* ((fmt (if (string? fmt) fmt
+                  (jolt-cast-throw fmt "java.lang.String" (jolt-null-invoke "String.length()" "s"))))
          (pieces (fmt-parse fmt (string-length fmt)))
          (argv (list->vector args))
          (nargs (vector-length argv))

@@ -269,17 +269,9 @@
 ;; procedure name to the protocol method it implements, so a tail call to the
 ;; protocol fn lands below the impl's live frame. A host without one keeps none.
 (define protocol-impl-hook (lambda (proto method fn) #f))
-;; Has a record or deftype type (a tag with a descriptor, so not the Object
-;; and nil defaults clojure.core.protocols extends) had a coll-reduce or
-;; kv-reduce impl filed? Until one has, jolt-user-reduce-impl answers #f for a
-;; record without the lookup, which would otherwise cost every reduce over a
-;; record two string-keyed misses. A reify's impls are its own, never filed.
-(define user-reduce-impls? #f)
 (define (register-protocol-method type-tag proto method fn)
   (protocol-impl-hook proto method fn)
-  (when (and (not user-reduce-impls?) (member method '("coll-reduce" "kv-reduce"))
-             (hashtable-ref chez-tag-desc type-tag #f))
-    (set! user-reduce-impls? #t))
+  (note-reduce-impl! type-tag proto fn)
   ;; the epoch bump, the two check-then-creates and the impl write are ONE step:
   ;; split, two threads extending the same type each build their own inner table
   ;; and the second overwrite drops the first's impl entirely.
@@ -1346,7 +1338,7 @@
                             " found for class: "
                             (if (jolt-nil? obj)
                                 "nil"
-                                (let ((n (guard (e (#t #f)) (jolt-class-name obj))))
+                                (let ((n (guard (e (#t #f)) (jolt-class-label obj))))
                                   (if (string? n) n "?"))))))
 
 ;; protocol-resolve's walk over a plain value's host tags, memoized per
@@ -1414,23 +1406,88 @@
                       ((find-protocol-method (car tags) proto-name method-name))
                       (else (loop (cdr tags))))))))
     (else (resolve-by-host-tags proto-name method-name obj (value-host-tags obj)))))
-;; A user type's own impl of a protocol method, declared or extended, never a
-;; default the protocol extends to Object: reduce and reduce-kv (seq.ss) ask it
-;; for clojure.core.protocols' CollReduce and IKVReduce before their own folds.
-(define (user-type-impl proto method obj)
-  (cond ((jrec? obj)
-         (let ((desc (jrec-desc obj)))
-           (or (find-protocol-method-desc desc proto method)
-               (find-protocol-method (jrdesc-rtag desc) proto method))))
-        ((jreify? obj)
-         (and (member proto (jreify-protos obj))
-              (not (reify-proto-retired? obj proto))
-              (reify-method-ref obj method)))
-        (else #f)))
-(set! jolt-user-reduce-impl
-  (lambda (qualified bare method obj)
-    (and (or user-reduce-impls? (jreify? obj))
-         (or (user-type-impl qualified method obj) (user-type-impl bare method obj)))))
+;; --- reduce over a type with its own CollReduce / InternalReduce / IKVReduce --
+;; clojure.core.protocols extends the three to everything core reduces itself,
+;; with fns that run core's own reduction. Until something else registers an impl
+;; there is none for reduce to find, so seq.ss's hooks stay #f; the first one sets
+;; the hook it concerns. An impl registered while that namespace loads is core's
+;; and is kept here, so a resolved impl can be told from a program's: the
+;; CollReduce ones that reduce a seq, and so ask InternalReduce, and the rest.
+(define reduce-internal-ext? #f)
+;; has a program extended one of them to a class of the host's, rather than to
+;; types of its own? Only then can a value of core's have such an impl.
+(define reduce-host-ext? #f)
+(define reduce-core-loading? #t)
+(define reduce-seq-impls '())
+(define reduce-core-impls '())
+(define reduce-protocols
+  '("clojure.core.protocols/CollReduce" "clojure.core.protocols/InternalReduce" "clojure.core.protocols/IKVReduce"))
+;; TYPE-TAG is #f for a reify's method
+(define (note-reduce-impl! type-tag proto fn)
+  (when (member proto reduce-protocols)
+    (cond
+      (reduce-core-loading?
+       (if (and (string=? proto "clojure.core.protocols/CollReduce")
+                (member type-tag '("Object" "ASeq" "LazySeq" "PersistentVector")))
+           (set! reduce-seq-impls (cons fn reduce-seq-impls))
+           (set! reduce-core-impls (cons fn reduce-core-impls))))
+      (else
+       (when (and type-tag (not (hashtable-ref chez-deftype-tag-set type-tag #f)))
+         (set! reduce-host-ext? #t))
+       (cond
+         ((string=? proto "clojure.core.protocols/IKVReduce") (set! jolt-reduce-kv-ext kv-reduce-ext))
+         (else
+          (when (string=? proto "clojure.core.protocols/InternalReduce") (set! reduce-internal-ext? #t))
+          (set! jolt-reduce-ext coll-reduce-ext)))))))
+(def-var! "clojure.core" "__core-reduce-impls-done!"
+  (lambda () (set! reduce-core-loading? #f) jolt-nil))
+;; The impl of PROTO's METHOD to weigh for V: the one V's own type or reify gives,
+;; else, when ANY? says one may matter, whatever the protocol resolves to. A
+;; record with no method of that name at all is settled by jrec-method's cache.
+(define (reduce-impl-for proto method v any?)
+  (or (cond ((jrec? v)
+             (and (jrec-method v method)
+                  (let ((desc (jrec-desc v)))
+                    (or (find-protocol-method-desc desc proto method)
+                        (find-protocol-method (jrdesc-rtag desc) proto method)))))
+            ((jreify? v)
+             (and (member proto (jreify-protos v))
+                  (not (reify-proto-retired? v proto))
+                  (reify-method-ref v method)))
+            (else #f))
+      (and any? (protocol-resolve proto method v))))
+(define (coll-reduce-ext coll)
+  (and (not (pvec? coll))
+       (let ((m (reduce-impl-for "clojure.core.protocols/CollReduce" "coll-reduce" coll
+                                 (or reduce-host-ext? (and reduce-internal-ext? (or (jrec? coll) (jreify? coll)))))))
+         (cond ((memq m reduce-seq-impls) (and reduce-internal-ext? seq-reduce-internal))
+               ((memq m reduce-core-impls) #f)
+               (else m)))))
+;; coll-reduce over a seq: InternalReduce is asked once, of the seq the reduction
+;; starts from.
+(define seq-reduce-internal
+  (let ((run (lambda (s f init)
+               (jolt-invoke (protocol-resolve "clojure.core.protocols/InternalReduce" "internal-reduce" s) s f init))))
+    (case-lambda
+      ((coll f)
+       (let ((s (jolt-seq coll)))
+         (if (jolt-nil? s) (jolt-invoke f) (run (jolt-seq (seq-more s)) f (seq-first s)))))
+      ((coll f init) (run (jolt-seq coll) f init)))))
+(define (kv-reduce-ext coll)
+  (and (not (pmap? coll)) (not (pvec? coll))
+       (let ((m (reduce-impl-for "clojure.core.protocols/IKVReduce" "kv-reduce" coll reduce-host-ext?)))
+         (and (not (memq m reduce-core-impls)) m))))
+;; InternalReduce's impl for core's seqs: the walk, asking no protocol
+(def-var! "clojure.core" "__reduce-seq" (lambda (f init s) (reduce-seq f init (jolt-seq s))))
+(def-var! "clojure.core" "__reduce1" jolt-reduce1)
+(def-var! "clojure.core" "__reduce-kv1" jolt-reduce-kv1)
+(def-var! "clojure.core" "__seq-reduce"
+  (case-lambda
+    ((coll f) (if reduce-internal-ext? (seq-reduce-internal coll f) (jolt-reduce1 f coll)))
+    ((coll f init) (if reduce-internal-ext? (seq-reduce-internal coll f init) (jolt-reduce1 f init coll)))))
+;; Does reduce hand COLL to an impl of its own type, rather than walk it?
+(def-var! "clojure.core" "__reduces-itself?"
+  (lambda (coll) (and (or (iface-method coll "reduce" 3) (user-coll-reduce coll)) #t)))
 ;; Fixed-arity entry points the protocol-method shims call: no rest-list, no seq
 ;; round-trip — apply the resolved impl directly. defprotocol emits one clause per
 ;; declared arity that calls the matching dispatchN.

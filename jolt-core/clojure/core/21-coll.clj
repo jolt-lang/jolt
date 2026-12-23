@@ -15,7 +15,8 @@
 (defn shuffle [coll]
   ;; Collections/shuffle wants a java.util.Collection — a map is not one
   (when (or (not (coll? coll)) (map? coll))
-    (throw (ex-info (str "shuffle requires a collection, got: " coll) {})))
+    (jolt.host/cast-throw coll "java.util.Collection"
+                          "Cannot invoke \"java.util.Collection.toArray()\" because \"c\" is null"))
   (loop [v (vec coll) i (dec (count v))]
     (if (pos? i)
       (let [j (rand-int (inc i))
@@ -403,6 +404,7 @@
 ;; ancestry (jolt.host/class-supers) so reflective checks like
 ;; (ancestors (class f)) answer like the JVM.
 (defn supers [x]
+  (when (string? x) (jolt.host/cast-throw x "java.lang.Class"))
   (let [s (set (jolt.host/class-supers x))]
     (if (seq s) s nil)))
 

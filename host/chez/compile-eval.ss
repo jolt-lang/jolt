@@ -1426,6 +1426,8 @@
 ;; each entry with jolt.host/eval-string, the same loop without the binding,
 ;; reading *ns* afterwards.
 (define (jolt-load-string s . source)
+  (unless (string? s)
+    (jolt-cast-throw s "java.lang.String" (jolt-null-invoke "String.length()" "s")))
   (jolt-with-ns-bound
     (lambda ()
       (parameterize ((jolt-load-wrap (vector (and (pair? source) (string? (car source)) (car source)))))

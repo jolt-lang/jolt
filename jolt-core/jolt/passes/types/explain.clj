@@ -7,6 +7,7 @@
             [jolt.passes.types.lattice :refer
              [join nilable? strip-nilable union-type? umembers
               vec-type? velem set-type? selem struct-type? sfields]]
+            [jolt.passes.types.fields :refer [every-record]]
             [jolt.passes.types.program :refer [var-key fn-defs]]
             [jolt.passes.types.records :refer [map-ctor-key record-t?]]))
 
@@ -102,6 +103,10 @@
       ["a constructor fn is used as a value, so not every construction is known"]
       (contains? demotes ck) (demote-reason (get demotes ck) "may write any field of the record")
       (contains? demotes fw) (demote-reason (get demotes fw) "writes the key to a value not known to be a record")
+      (contains? demotes every-record)
+      (demote-reason (get demotes every-record) "may write any field of any record")
+      (contains? (:written sol) every-record)
+      ["the program evaluates or rewrites data as it runs, or uses a fn such as assoc as a value, which may write any field of any record"]
       (contains? (:written sol) fw) [(str "the program uses " fw " as a value, which may be a key to write")]
       (empty? sites) ["nothing constructs the record"]
       :else (join-reason sites))))

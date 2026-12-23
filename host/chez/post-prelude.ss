@@ -159,7 +159,7 @@
         ((or (cseq? x) (empty-list-t? x) (jolt-java-future? x))
          (jolt-throw (jolt-host-throwable
                       "java.lang.ClassCastException"
-                      (string-append "class " (guard (e (#t "?")) (jolt-class-name x))
+                      (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
                                      " cannot be cast to class clojure.lang.IPending"))))
         (else (jolt-invoke overlay-realized? x))))))
 ;; clojure.edn/read over a reader: one form off a jhost reader (io.ss
@@ -343,10 +343,16 @@
 ;; shim set lives in java/host-static-classes.ss (jhost-seqable-shim?) and the
 ;; declared-interface half in records-dispatch.ss (iface-seqable?, which reads
 ;; the same probes the seq arms read) — do not duplicate either list here.
+;; Any other host object is asked by its class: Iterable or CharSequence.
+(define (jhost-seqable-class? x)
+  (and (jhost? x)
+       (let ((c (jolt-class-name x)))
+         (and (string? c)
+              (or (jch-isa? c "java.lang.Iterable") (jch-isa? c "java.lang.CharSequence"))))))
 (let ((prev (var-deref "clojure.core" "seqable?")))
   (def-var! "clojure.core" "seqable?"
     (lambda (x)
-      (if (or (jhost-seqable-shim? x) (iface-seqable? x))
+      (if (or (jhost-seqable-shim? x) (iface-seqable? x) (jhost-seqable-class? x))
           #t
           (jolt-invoke1 prev x)))))
 ;; transients are IFn on the JVM (invoke = lookup); the queue is a full
@@ -497,6 +503,11 @@
 ;; forgets is caught rather than discovered by an image that will not write.
 (for-each (lambda (p) (register-proc-name! (cdr p) "clojure.core" (car p)))
           (list (cons "seq" jolt-seq)
+                  ;; def-var!'d as jolt.host's (natives-seq.ss), which names
+                  ;; them first; the clojure.core vars hold the same procedures,
+                  ;; and an arity error or (str mapv) names those
+                  (cons "mapv" core-mapv)
+                  (cons "group-by" core-group-by)
                   ;; the op registry's alength (natives-array.ss): value-position
                   ;; alength compiles to it, so an image needs its name
                   (cons "alength" jolt-alength)

@@ -92,7 +92,7 @@
                      (vector-set! v i (cast (ja-ref x i))))))
                 (else
                  (throw-jvm 'ClassCastException
-                            (string-append "class " (jolt-class-name x) " cannot be cast to class "
+                            (string-append "class " (jolt-class-label x) " cannot be cast to class "
                                            (case kind
                                              ((long) "[J")
                                              ((reference) "[Ljava.lang.Object;")
@@ -139,7 +139,7 @@
   (let ((v (aa-vec self)) (ref? (eq? (aa-kind self) 'reference)))
     (let loop ((i 0) (acc '()))
       (if (fx= i (vector-length v))
-          (string-append "[" (apply string-append (reverse acc)) "]")
+          (string-append "[" (strings-append (reverse acc)) "]")
           (let ((e (vector-ref v i)))
             (loop (fx+ i 1)
                   (cons (string-append (if (fx= i 0) "" ", ")

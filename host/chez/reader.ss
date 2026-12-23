@@ -2645,7 +2645,9 @@
 (define rdr-kw-eof (keyword #f "eof"))
 (define jolt-read-string
   (case-lambda
-    ((s) (let ((form (jolt-read-form-raw s)))
+    ((s) (let ((form (jolt-read-form-raw
+                       (if (string? s) s
+                           (jolt-cast-throw s "java.lang.String" (jolt-null-invoke "String.length()" "s"))))))
            (if (jolt-nil? form) form (rdr-form->data form))))
     ((opts s)
      (let ((form (if (jolt-nil? s) rdr-eof

@@ -157,6 +157,49 @@
               (fixnum? (car irr)) (procedure? (cadr irr))
               (string-append "Wrong number of args (" (jvm-arity-count (car irr))
                              ") passed to: " (jolt-proc-arity-name (cadr irr)))))))
+;; A value of the wrong type reaching a host primitive. Chez raises "~s is not a
+;; fixnum" (a string, a real number, of type ~s) with the value and, for a record
+;; accessor, the record type; the class that stands for what was wanted makes it
+;; the JVM's cast message. A value jolt has no class for, and a number refused as
+;; a fixnum, keep Chez's own words: those are the runtime's mistake, not a cast.
+(define fault-wanted-classes
+  '((" is not a fixnum" . "java.lang.Number") (" is not a real number" . "java.lang.Number")
+    (" is not a number" . "java.lang.Number") (" is not a flonum" . "java.lang.Number")
+    (" is not an exact integer" . "java.lang.Number") (" is not an integer" . "java.lang.Number")
+    (" is not a string" . "java.lang.String") (" is not a character" . "java.lang.Character")))
+(define fault-record-classes
+  '((jolt-agent . "clojure.lang.Agent") (jolt-ref . "clojure.lang.Ref")
+    (matcher-t . "java.util.regex.Matcher") (regex-t . "java.util.regex.Pattern")
+    (symbol-t . "clojure.lang.Symbol") (keyword-t . "clojure.lang.Keyword") (var-cell . "clojure.lang.Var")
+    (pvec . "clojure.lang.IPersistentVector") (pmap . "clojure.lang.IPersistentMap")
+    (pset . "clojure.lang.IPersistentSet")))
+(define (fault-wanted-class m irr)
+  (if (and (fx=? (length irr) 2) (string=? m "~s is not of type ~s"))
+      (let ((rtd (cadr irr)))
+        (and (record-type-descriptor? rtd)
+             (let ((e (assq (record-type-name rtd) fault-record-classes))) (and e (cdr e)))))
+      (and (fx=? (length irr) 1)
+           (let loop ((es fault-wanted-classes))
+             (cond ((null? es) #f)
+                   ((string=? m (string-append "~s" (caar es))) (cdar es))
+                   (else (loop (cdr es))))))))
+(define (wrong-type-fault-message c)
+  (and (message-condition? c) (irritants-condition? c)
+       (let ((m (condition-message c)) (irr (condition-irritants c)))
+         (and (string? m) (list? irr) (pair? irr)
+              (let ((to (fault-wanted-class m irr)) (x (car irr)))
+                (cond ((not to) #f)
+                      ((jolt-nil? x)
+                       ;; the arithmetic a count or an index meets first asks a
+                       ;; null its class
+                       (and (string=? to "java.lang.Number") (jolt-null-invoke "Object.getClass()" "x")))
+                      ((number? x) (and (not (string=? to "java.lang.Number")) (wrong-type-cast-message x to)))
+                      ((or (pair? x) (null? x) (vector? x) (symbol? x)) #f)
+                      (else (wrong-type-cast-message x to))))))))
+(define (wrong-type-cast-message x to)
+  (let ((n (jolt-class-label x)))
+    (and (string? n) (not (string=? n "java.lang.Object"))
+         (string-append "class " n " cannot be cast to class " to))))
 ;; A reference to a Scheme top-level variable that has no value: Chez raises
 ;; "variable ~:s is not bound" with the symbol. The generic rendering prints the
 ;; irritant through jolt's printer, where a raw Scheme symbol is just an
@@ -183,6 +226,7 @@
         (array-cast-miss-fault-message c)
         (port-errno-fault-message c)
         (unbound-variable-fault-message c)
+        (wrong-type-fault-message c)
         (condition->message-string c))))
 
 ;; A record accessor Chez inlines into compiled code (cp0, through the

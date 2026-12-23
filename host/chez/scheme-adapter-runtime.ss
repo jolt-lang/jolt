@@ -1599,6 +1599,11 @@
 ;; With none, no file is written: code compiled without counters has nothing to
 ;; say. Contract: PATH holds what sa-block-profile-load-unit! reads.
 ;; Degradation: 0.
+;; A unit's counts are written a row of sa-block-profile-row triples at a time:
+;; Chez's read recurses on each element of a vector, and the runtime's million
+;; blocks as one took more stack than the limit allows (rt.ss
+;; jolt-install-stack-limit!).
+(define sa-block-profile-row 4096)
 (define (sa-block-profile-dump! path tag)
   ;; by name and checksum, not by descriptor: one unit's code carries several
   ;; descriptor objects that are equal but not eq
@@ -1621,8 +1626,12 @@
         (let-values (((keys lists) (hashtable-entries by-sfd)))
           (vector-for-each
             (lambda (k l)
-              (put-datum op (list (car k) (cdr k) (list->vector (reverse l))))
-              (newline op))
+              (let* ((v (list->vector (reverse l))) (len (vector-length v)) (row (fx* 3 sa-block-profile-row)))
+                (do ((i 0 (fx+ i row))) ((fx>=? i len))
+                  (let* ((m (fxmin row (fx- len i))) (part (make-vector m)))
+                    (do ((j 0 (fx+ j 1))) ((fx=? j m)) (vector-set! part j (vector-ref v (fx+ i j))))
+                    (put-datum op (list (car k) (cdr k) part))
+                    (newline op)))))
             keys lists))
         (close-port op)))
     n))
@@ -1641,11 +1650,12 @@
         (let loop ()
           (let ((x (read ip)))
             (unless (eof-object? x)
-              (hashtable-update! h (cons (car x) (cadr x))
-                (lambda (v) (if v (vector-append v (caddr x)) (caddr x)))
-                #f)
+              (hashtable-update! h (cons (car x) (cadr x)) (lambda (rows) (cons (caddr x) rows)) '())
               (loop))))
         (close-port ip)
+        (vector-for-each
+          (lambda (k) (hashtable-update! h k (lambda (rows) (apply vector-append (reverse rows))) '()))
+          (hashtable-keys h))
         (let ((r (cons (caddr head) h)))
           (hashtable-set! sa-block-profile-cache path r)
           r))))
@@ -2127,14 +2137,29 @@
            #t))))
 
 ;; (sa-current-stack-bytes) -> exact integer | #f
-;; How much stack the calling thread holds: the frames of every segment below
-;; the one it is running on. Chez starts a thread on a 64KB segment and, when a
+;; How much stack the calling thread holds: every segment below the one it is
+;; running on. Chez starts a thread on a 64KB segment and, when a
 ;; call would overflow it, moves the frames below into a continuation object on
 ;; the heap and carries on in a fresh segment (S_overflow, c/schsig.c), so a
-;; deep stack is a chain of those, linked from the thread's stack link, each
-;; with the length of the frames it holds. The segment being run on is left
-;; out: it is at most a few segments' worth, and reading its fill needs the
-;; frame pointer.
+;; deep stack is a chain of those, linked from the thread's stack link. The
+;; segment being run on is left out: it is at most a few segments' worth, and
+;; reading its fill needs the frame pointer.
+;;
+;; A segment counts as the memory it holds, not the frames in it. call/1cc
+;; leaves the segment it captures ~3KB of headroom to go on running in
+;; (one-shot-headroom, s/cmacros.ss), its length, against the clength of its
+;; frames; every try and every forcing delay captures one. Counting clength, a
+;; recursion through a try read about a hundredth of what it held, and met the
+;; heap ceiling long before the stack limit (#2408). A length can also be a
+;; flag below the clength (0 opportunistic, negative once shot), so the larger
+;; of the two is the size.
+;;
+;; And each segment counts sa-segment-overhead bytes besides: the continuation
+;; object, and the handler, winder and closures of the try that captured it. A
+;; call/cc anywhere at depth (any throw) takes the headroom away from every
+;; segment below, leaving a try's frames at ~30 bytes a level beside ~190 of
+;; those; counting only the frames, two million levels and 450MB of heap read as
+;; 64MB.
 ;;
 ;; The chain only changes at the top -- a segment is pushed, or popped when a
 ;; return underflows into it -- so the walk stops at the segment it reached
@@ -2147,13 +2172,22 @@
 ;; normally is parked in the thread's cached-frame and the next call/1cc reuses
 ;; the object with a new link and length (reify-cc-help, s/cpnanopass.ss), so a
 ;; letcc at depth then one near the bottom would add the old depth to the new.
-;; The memo also keeps the segment's link (weakly) and length, and a segment
-;; that no longer has both is walked past.
-;; Contract: the calling thread's stack depth in bytes, monotone in depth,
+;; The memo also keeps the segment's link (weakly), clength and size, and a
+;; segment that no longer has all three is walked past. The size is what notices
+;; a call/cc (every throw makes one) turning the one-shots below it into
+;; ordinary continuations without headroom: that runs down the chain to the
+;; first that already is one, so a memo segment that was not changed has nothing
+;; changed under it.
+;; Contract: the memory the calling thread's stack holds in bytes, monotone in depth,
 ;; within a few segments. Degradation: #f (cannot measure); the caller then
 ;; enforces nothing.
-(define sa-stack-memo (make-thread-parameter #f))   ; weak (segment . #(words link-box length))
+(define sa-stack-memo (make-thread-parameter #f))   ; weak (segment . #(words link-box clength size))
 (define sa-ptr-bytes (foreign-sizeof 'ptr))
+;; the memory segment K holds, in words
+(define sa-segment-overhead-words (quotient 192 sa-ptr-bytes))
+(define (sa-segment-words k)
+  (+ sa-segment-overhead-words
+     (max (#%$continuation-stack-length k) (#%$continuation-stack-clength k))))
 (define (sa-current-stack-bytes)
   (let ((top (#%$current-stack-link))
         (bottom #%$null-continuation)
@@ -2163,7 +2197,8 @@
         (and (#%$continuation? top) (not (eq? top bottom))
              (weak-cons top (vector words
                                     (weak-cons (#%$continuation-link top) #f)
-                                    (#%$continuation-stack-clength top))))))
+                                    (#%$continuation-stack-clength top)
+                                    (sa-segment-words top))))))
     (let loop ((k top) (words 0))
       (cond
         ((or (eq? k bottom) (not (#%$continuation? k)))
@@ -2173,13 +2208,14 @@
               (eq? k (car memo))
               (let ((v (cdr memo)))
                 (and (eq? (#%$continuation-link k) (car (vector-ref v 1)))
-                     (eqv? (#%$continuation-stack-clength k) (vector-ref v 2)))))
+                     (eqv? (#%$continuation-stack-clength k) (vector-ref v 2))
+                     (eqv? (sa-segment-words k) (vector-ref v 3)))))
          (let ((words (+ words (vector-ref (cdr memo) 0))))
            (remember! words)
            (* words sa-ptr-bytes)))
         (else
          (loop (#%$continuation-link k)
-               (+ words (#%$continuation-stack-clength k))))))))
+               (+ words (sa-segment-words k))))))))
 
 ;; (sa-fasl-write obj port [externals-pred]) -> void
 ;; fasl-serialize OBJ to PORT, optionally under the externals predicate
@@ -2339,6 +2375,61 @@
   (and sa-winder-rtd (record-constructor (make-record-constructor-descriptor sa-winder-rtd #f #f))))
 (define-syntax sa-make-winder
   (syntax-rules () ((_ in out) (sa-winder-make in out (#%$current-attachments)))))
+;; (sa-unwind-to! target): leave every winder above TARGET, innermost first, as
+;; an escape to a continuation whose winders are TARGET would. A try's handler
+;; calls it before it escapes to the try (rt.ss jolt-guard-enter!), so the escape
+;; finds the chain already at the continuation's and has nothing to wind.
+;; Chez's own unwinding ($do-wind) takes the length of both whole chains to
+;; find their common tail, so each escape cost as much as the number of trys
+;; and finallys open on the stack; an exception rethrown through N nested trys
+;; took N^2. This walks only the winders it leaves, and leaves each the way
+;; $do-wind does (s/4.ss):
+;;
+;;   - a plain winder comes off the chain and then its `out` runs;
+;;   - a critical one (parameterize, with-mutex, and the winder `raise` itself
+;;     pushes, so there is one on nearly every throw) runs its `out` with
+;;     interrupts disabled, under a winder that enables them again should the
+;;     `out` escape. critical-winder is a SUBTYPE of winder, so record? against
+;;     sa-winder-rtd answers #t for both and cannot tell them apart.
+;;
+;; It does nothing when TARGET is not on the chain, and leaves that escape to
+;; Chez.
+(define sa-winder-out-ref
+  (and sa-winder-rtd (record-accessor sa-winder-rtd 1)))
+(define sa-winder-attachments-ref
+  (and sa-winder-rtd (record-accessor sa-winder-rtd 2)))
+(define sa-critical-winder-rtd
+  (guard (e (#t #f))
+    (dynamic-wind #t
+                  (lambda () #f)
+                  (lambda () (record-rtd (car (#%$current-winders))))
+                  (lambda () #f))))
+(define sa-interrupts-off-winder
+  (and sa-winder-make (sa-winder-make disable-interrupts enable-interrupts '())))
+(define (sa-unwind-to! target)
+  (let ((cur (#%$current-winders)))
+    (when (and sa-winder-rtd
+               sa-critical-winder-rtd
+               (let scan ((w cur))
+                 (cond ((eq? w target) #t)
+                       ((null? w) #f)
+                       (else (scan (cdr w))))))
+      (let pop ((ws cur))
+        (unless (eq? ws target)
+          (let ((w (car ws)) (rest (cdr ws)))
+            (if (record? w sa-critical-winder-rtd)
+                (begin
+                  (disable-interrupts)
+                  (#%$current-winders (cons sa-interrupts-off-winder rest))
+                  (#%$current-attachments (sa-winder-attachments-ref w))
+                  ((sa-winder-out-ref w))
+                  (#%$current-winders rest)
+                  (enable-interrupts))
+                (begin
+                  (#%$current-winders rest)
+                  (#%$current-attachments (sa-winder-attachments-ref w))
+                  ((sa-winder-out-ref w))))
+            (pop rest)))))))
 
 ;; (sa-record-cas! r i old new): compare-and-swap field i (0-based) of record r,
 ;; answering whether it swapped. What lets a lazy cell be claimed for forcing

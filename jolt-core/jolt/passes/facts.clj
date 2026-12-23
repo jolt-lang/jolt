@@ -134,15 +134,15 @@
       origins)))
 
 (defn- once-body-env [node env]
-  ;; Match the emitter's capture box, including the spliced-closure exception.
+  ;; Match the emitter's capture box.
   ;; On a retry a slot may have been cleared to nil. Keep both the binder and
   ;; the original possibility, which can still flow out on the first call.
-  (if (and (:once node) (nil? (:live-names node)))
+  (if (:once node)
     (reduce (fn [env name]
               (if-let [[binder origins owner] (get env name)]
                 (assoc env name [binder (if origins (join-origins origins unknown) unknown) owner])
                 env))
-            env (:free-names node))
+            env (ir/once-captures node))
     env))
 
 (defn- walk-fn [state node path env]

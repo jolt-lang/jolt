@@ -34,19 +34,24 @@
     ("" . #f) ("abc" . #f) ("0m" . #f) ("-2" . #f) ("-1m" . #f)
     ("1.5g" . #f) ("12x" . #f) ("m" . #f) ("2gb" . #f) (" 2g" . #f) ("offf" . #f)))
 
-;; --- 2. the default: 80% of the heap ceiling, else of the memory limit -------
+;; --- 2. the default: 64MB, or 80% of the heap ceiling or memory limit if less --
 (printf "== 2. default precedence ==\n")
-(define gib (* 1024 1024 1024))
+;; bases under the cap (jolt-stack-limit-cap), so which one was read shows
+(define gib (* 8 1024 1024))
+(ok "2-. the cap is 64MB, whatever the machine"
+    (and (= jolt-stack-limit-cap (* 64 1024 1024))
+         (= (jolt-stack-limit-default (expt 2 33) #f #f (expt 2 35)) jolt-stack-limit-cap)
+         (= (jolt-stack-limit-default #f #f #f (expt 2 35)) jolt-stack-limit-cap)))
 (ok "2a. a heap ceiling wins over every rlimit and RAM"
     (= (jolt-stack-limit-default (* 2 gib) (* 8 gib) (* 4 gib) (* 64 gib)) (quotient (* 2 gib 4) 5)))
 (ok "2b. no ceiling: RLIMIT_AS wins over RLIMIT_DATA and RAM"
-    (= (jolt-stack-limit-default #f (* 8 gib) (* 4 gib) (* 64 gib)) (quotient (* 8 gib 4) 5)))
+    (= (jolt-stack-limit-default #f (* 6 gib) (* 4 gib) (* 64 gib)) (quotient (* 6 gib 4) 5)))
 (ok "2c. RLIMIT_DATA when RLIMIT_AS is unlimited"
     (= (jolt-stack-limit-default #f #f (* 4 gib) (* 64 gib)) (quotient (* 4 gib 4) 5)))
 (ok "2d. physical RAM when neither rlimit is set"
-    (= (jolt-stack-limit-default #f #f #f (* 64 gib)) (quotient (* 64 gib 4) 5)))
-(ok "2e. nothing readable: no limit rather than a guess"
-    (not (jolt-stack-limit-default #f #f #f #f)))
+    (= (jolt-stack-limit-default #f #f #f (* 6 gib)) (quotient (* 6 gib 4) 5)))
+(ok "2e. nothing readable: the cap alone"
+    (= (jolt-stack-limit-default #f #f #f #f) jolt-stack-limit-cap))
 (ok "2e'. an exact integer, floored"
     (eqv? (jolt-stack-limit-default 1001 #f #f #f) 800))
 
@@ -59,9 +64,10 @@
 ;; would get, never physical RAM
 (set! jolt-gc-policy-installed? #f)
 (jolt-stack-limit-install-default!)
-(ok (format "2l. no policy installed: 80% of the default ceiling (~a)" (jolt-stack-limit))
+(ok (format "2l. no policy installed: from the default ceiling (~a)" (jolt-stack-limit))
     (equal? (jolt-stack-limit)
-            (let ((c (heap-ceiling-wanted))) (and c (quotient (* c 4) 5)))))
+            (let ((c (heap-ceiling-wanted)))
+              (if c (min jolt-stack-limit-cap (quotient (* c 4) 5)) jolt-stack-limit-cap))))
 (set! jolt-gc-policy-installed? #t)
 (set! jolt-heap-ceiling-bytes #f)
 (jolt-stack-limit-install-default!)
@@ -116,10 +122,34 @@
            (lambda (k)
              (let ((top (#%$current-stack-link)))
                (sa-stack-memo (weak-cons top (vector 1000000000 (weak-cons 'elsewhere #f)
-                                                     (#%$continuation-stack-clength top))))
+                                                     (#%$continuation-stack-clength top)
+                                                     (sa-segment-words top))))
                (sa-current-stack-bytes))))))
   (ok (format "3d. a memo whose segment was relinked is not trusted (~a)" m)
       (< m (* 1024 1024))))
+
+;; A try's call/1cc reserves headroom, then loses it to a call/cc at depth: both
+;; count for what they hold, not for the few bytes of frames in them.
+(define probe-k #f)                      ; k has to escape, or Chez drops the call/cc
+(define (try-probe n at-bottom)
+  (if (= n 0)
+      (at-bottom)
+      (let ((r (call/1cc (lambda (k) (jolt-guard-body k (try-probe (- n 1) at-bottom)))))) r)))
+(let* ((base (sa-current-stack-bytes))
+       (roomy (- (try-probe 10000 sa-current-stack-bytes) base))
+       (bare (- (try-probe 10000 (lambda () (call/cc (lambda (k) (set! probe-k k) (sa-current-stack-bytes))))) base))
+       ;; the memo was made while the headroom was there
+       (memo (- (try-probe 10000 (lambda ()
+                                   (sa-current-stack-bytes)
+                                   (call/cc (lambda (k) (set! probe-k k) (sa-current-stack-bytes)))))
+                base)))
+  (set! probe-k #f)
+  (ok (format "3e. nested trys count their headroom (~a bytes a level)" (quotient roomy 10000))
+      (> roomy (* 10000 2000)))
+  (ok (format "3f. ...and without it their continuations and handlers (~a)" (quotient bare 10000))
+      (< (* 10000 192) bare (* 10000 1000)))
+  (ok (format "3g. a memo from before the headroom went is not trusted (~a against ~a)" memo bare)
+      (< (abs (- memo bare)) (* 64 1024))))
 
 ;; --- 4. enforcement, in process -------------------------------------------------
 (printf "== 4. enforcement ==\n")

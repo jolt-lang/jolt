@@ -1348,15 +1348,48 @@ else
   fails=$((fails + 1))
 fi
 
-# clojure.core.protocols' reduce protocols called directly: not corpus rows,
-# for datafy's reason, and the namespace is not in the corpus image. The file
-# runs unchanged on reference Clojure and prints the same CORE-PROTOCOLS OK there.
+# clojure.core.protocols' reduce protocols called directly. The file runs
+# unchanged on reference Clojure and prints the same CORE-PROTOCOLS OK there.
 cp_out="$($jolt run test/chez/core-protocols-test.clj 2>/dev/null)"
 if printf '%s' "$cp_out" | grep -q 'CORE-PROTOCOLS OK'; then
   pass=$((pass + 1))
 else
   echo "  FAIL: clojure.core.protocols"
   printf '%s' "$cp_out" | grep 'core-protocols FAIL' | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# into and vec resumed by a continuation a mapping fn or a source's reduce
+# captured: jolt.scheme's call/cc, so a file rather than corpus rows.
+ir_out="$($jolt run test/chez/into-reentry-test.clj 2>&1)"
+if printf '%s' "$ir_out" | grep -q 'INTO-REENTRY OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: into/vec continuation re-entry"
+  printf '%s\n' "$ir_out" | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# A long lazy source of few keys into a map or set holds no more than the target
+# and a bounded batch, as the JVM's transient fold does.
+irt_out="$($jolt run test/chez/into-retention-test.clj 2>&1)"
+if printf '%s' "$irt_out" | grep -q 'INTO-RETENTION OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: into/set/frequencies retention over a long lazy source"
+  printf '%s\n' "$irt_out" | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# A multi-shot continuation resumed after the I/O it was captured in moved on:
+# data.json refuses a resumed key-fn/value-fn, and a lazy seq ends at a chunk
+# whose realization was escaped, as the JVM's does after a throw.
+cio_out="$($jolt run test/chez/continuation-io-test.clj 2>&1)"
+if printf '%s' "$cio_out" | grep -q 'CONTINUATION-IO OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: continuation re-entry across I/O and lazy seq realization"
+  printf '%s\n' "$cio_out" | sed 's/^/    /'
   fails=$((fails + 1))
 fi
 

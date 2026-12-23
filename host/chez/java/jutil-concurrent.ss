@@ -664,7 +664,7 @@
 (define (bs-string b)
   (let loop ((xs (bs-set-bits b)) (acc '()))
     (if (null? xs)
-        (string-append "{" (apply string-append (reverse acc)) "}")
+        (string-append "{" (strings-append (reverse acc)) "}")
         (loop (cdr xs) (cons (string-append (if (null? acc) "" ", ") (number->string (car xs))) acc)))))
 (define (bs-signed64 x)
   (let ((m (bitwise-and x #xFFFFFFFFFFFFFFFF))) (if (>= m #x8000000000000000) (- m #x10000000000000000) m)))

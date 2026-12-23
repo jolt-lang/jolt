@@ -486,6 +486,24 @@
         (json-parse-error "JSON error (missing `:` in object)"))
       (set! pos (sa-ufx+ pos 1)))
 
+    ;; A key-fn or value-fn is user code, which can capture a continuation, and
+    ;; the parse cannot be resumed: POS has moved on past what the callback was
+    ;; handed, or the parse has returned. No callback moves POS, so one that
+    ;; comes back with POS elsewhere was resumed after the parse went on, and it
+    ;; is refused here rather than parsed on from the wrong place. A fiber or go
+    ;; block resumes its continuation once, in place, and never meets this.
+    (define (json-callback-resumed)
+      (throw-jvm (quote IllegalStateException)
+                 "JSON error (a key-fn or value-fn returned again after the read went on: a continuation captured in one cannot be resumed)"))
+    (define (call-key-fn raw)
+      (let* ((p pos) (r (jolt-invoke1 key-fn raw)))
+        (unless (fx=? p pos) (json-callback-resumed))
+        r))
+    (define (call-value-fn k v)
+      (let* ((p pos) (r (jolt-invoke2 value-fn k v)))
+        (unless (fx=? p pos) (json-callback-resumed))
+        r))
+
     ;; Read an object key and the colon after it; pos sits just after the
     ;; key's opening quote. A key-fn runs only once the colon is seen: data.json
     ;; checks it inside read-key, and Jackson before it yields the field name,
@@ -493,7 +511,7 @@
     (define (parse-key-colon)
       (let ((raw (parse-key)))
         (consume-object-colon!)
-        (if (eq? key-mode 'fn) (jolt-invoke1 key-fn raw) raw)))
+        (if (eq? key-mode 'fn) (call-key-fn raw) raw)))
 
     ;; Parse a data.json object with callbacks, in input order. A key callback
     ;; runs after the colon, before descending into its value. A value callback
@@ -513,7 +531,7 @@
                             (let ((raw (parse-string))) (consume-object-colon!) raw)
                             (parse-key-colon))))
                  (let* ((v (parse-value))
-                        (out (jolt-invoke2 value-fn k v)))
+                        (out (call-value-fn k v)))
                    (unless (jolt=2 value-fn out)
                      (tmap-put! result k out))))
                (skip-ws!)

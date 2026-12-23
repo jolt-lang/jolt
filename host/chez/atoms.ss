@@ -71,7 +71,7 @@
            (unless (jolt-map? m)
              (jolt-throw (jolt-host-throwable
                           "java.lang.ClassCastException"
-                          (string-append "class " (jolt-class-name m)
+                          (string-append "class " (jolt-class-label m)
                                          " cannot be cast to class clojure.lang.IPersistentMap"))))
            (meta-table-set! a m))
          a))
@@ -103,8 +103,21 @@
           (if (jrec? a)
               (jrec-abstract-method-error a method)
               (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
-                            (string-append "Method " (jolt-class-name a) "/" method "() is abstract")))))
-      (jolt-cast-throw a iface)))
+                            (string-append "Method " (jolt-class-label a) "/" method "() is abstract")))))
+      (jolt-cast-throw a iface (ref-iface-npe iface method nargs))))
+;; What a null reference was asked for, as the reference's helpful message spells it.
+(define (ref-iface-npe iface method nargs)
+  (define swap-params '(#f #f "clojure.lang.IFn" "clojure.lang.IFn, Object" "clojure.lang.IFn, Object, Object"
+                        "clojure.lang.IFn, Object, Object, clojure.lang.ISeq"))
+  (let* ((row (assoc method '(("reset" "Object" "atom") ("compareAndSet" "Object, Object" "atom")
+                              ("resetVals" "Object" "atom")
+                              ("addWatch" "Object, clojure.lang.IFn" "reference")
+                              ("removeWatch" "Object" "reference")
+                              ("setValidator" "clojure.lang.IFn" "iref") ("getValidator" "" "iref")
+                              ("alterMeta" "clojure.lang.IFn, clojure.lang.ISeq" "iref")
+                              ("resetMeta" "clojure.lang.IPersistentMap" "iref"))))
+         (params (if row (cadr row) (list-ref swap-params (fxmin nargs 5)))))
+    (jolt-null-invoke (string-append iface "." method "(" params ")") (if row (caddr row) "atom"))))
 ;; (.compareAndSet a o n) is a boolean method: an impl answering anything else is
 ;; the JVM's failed cast of its return value.
 (define (jolt-iface-boolean r)
@@ -130,7 +143,8 @@
     ((jolt-atom? x) (jolt-atom-val x))
     ((jolt-reduced? x) (jolt-reduced-val x))
     ;; the reference's last resort is a Future cast: nil is a NullPointerException
-    (else (jolt-cast-throw x "java.util.concurrent.Future"))))
+    (else (jolt-cast-throw x "java.util.concurrent.Future"
+                           (jolt-null-invoke "java.util.concurrent.Future.get()" "fut")))))
 
 ;; CAS the val from `old` to `nv` by identity (eq?), atomically. Returns #t on
 ;; success. The compute step (f) runs outside this; a loser recomputes.

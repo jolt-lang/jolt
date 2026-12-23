@@ -255,7 +255,12 @@
              (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
                            (string-append "For input string: \""
                                           (jolt-str-render-one x) "\"")))))
-        (else (inexact->exact (truncate x)))))
+        ((number? x) (inexact->exact (truncate x)))
+        ;; (BigInteger. x) is what clojure.core/bigint falls through to, and a
+        ;; null is taken as the String it might be
+        ((jolt-nil? x) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "val")))
+        (else (throw-jvm 'IllegalArgumentException
+                         "No matching ctor found for class java.math.BigInteger"))))
 (def-var! "clojure.core" "bigint" jolt-bigint)
 (def-var! "clojure.core" "biginteger" jolt-bigint)
 

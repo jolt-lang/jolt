@@ -351,7 +351,11 @@
         irx)))
 
 (define (jolt-regex? x) (regex-t? x))
-(define (jolt-re-pattern x) (if (regex-t? x) x (jolt-regex x)))
+(define (jolt-re-pattern x)
+  (cond ((regex-t? x) x)
+        ((string? x) (jolt-regex x))
+        (else (jolt-cast-throw x "java.lang.String"
+                               (jolt-null-invoke "String.isEmpty()" "this.pattern")))))
 
 ;; Group N's text of match M, or #f for a group that took no part (#1713). A
 ;; match over a plain string carries irregex's string chunker, whose chunk is
@@ -425,8 +429,18 @@
 ;; re-matches, re-find and re-seq answer nil for a nil string, as the
 ;; clojure.string searches do (nil-punning; the JVM throws
 ;; NullPointerException, a :permissive divergence). A nil pattern still throws.
+;; re-matcher casts its pattern: a string there is re-pattern's to compile.
+(define (rx-check-pattern re)
+  (unless (regex-t? re)
+    (jolt-cast-throw re "java.util.regex.Pattern"
+                     (jolt-null-invoke "java.util.regex.Pattern.matcher(java.lang.CharSequence)" "re"))))
+(define (rx-check-matcher m method)
+  (unless (matcher-t? m)
+    (jolt-cast-throw m "java.util.regex.Matcher"
+                     (jolt-null-invoke (string-append "java.util.regex.Matcher." method) "m"))))
 (define (jolt-re-matches re s)
-  (if (jolt-nil? s) (begin (jolt-re-pattern re) jolt-nil) (jolt-re-matches* re s)))
+  (rx-check-pattern re)
+  (if (jolt-nil? s) jolt-nil (jolt-re-matches* re s)))
 (define (jolt-re-matches* re s)
   (let* ((s (rx-charseq->string s))
          (m (irregex-match (regex-t-irx (jolt-re-pattern re)) s)))
@@ -517,8 +531,10 @@
   (cond ((string? s) s)
         ((and (jrec? s) (jrec-charseq->string s)))
         ((rx-host-charseq->string s))
-        (else (jolt-need-str s))))
+        (else (jolt-cast-throw s "java.lang.CharSequence"
+                               (jolt-null-invoke "java.lang.CharSequence.length()" "this.text")))))
 (define (jolt-re-matcher re s)
+  (rx-check-pattern re)
   (let ((s (rx-charseq->string s)))
     (make-matcher-t (regex-t-irx (jolt-re-pattern re)) s 0 #f 0 (string-length s) #f #f)))
 (define (jolt-matcher? x) (matcher-t? x))
@@ -553,12 +569,14 @@
 (define jolt-re-find
   (case-lambda
     ((re s)
+     (rx-check-pattern re)
      (if (jolt-nil? s)
-         (begin (jolt-re-pattern re) jolt-nil)
-         (let* ((pat (if (regex-t? re) re (jolt-re-pattern re)))
+         jolt-nil
+         (let* ((pat re)
                 (str (if (string? s) s (rx-charseq->string s))))
            (rx-find-with-plan (regex-t-search-plan pat) str))))
     ((m)
+     (rx-check-matcher m "find()")
      (let* ((end (matcher-t-rend m))
             (start (matcher-t-pos m))
             (mm (and (<= start end) (matcher-search! m start))))
@@ -576,6 +594,7 @@
 ;; match has succeeded, Clojure's IllegalStateException "No match found" from
 ;; the .group it calls.
 (define (jolt-re-groups m)
+  (rx-check-matcher m "groupCount()")
   (let ((last (matcher-t-last m)))
     (if last (irx-result last) (jolt-matcher-no-match))))
 
@@ -624,11 +643,10 @@
 (set! jolt-nth
   (case-lambda
     ((coll i) (if (matcher-t? coll)
-                  (begin (jolt-nth-nil-idx! i) (jolt-matcher-group coll (->idx i)))
+                  (jolt-matcher-group coll (->idx i))
                   (%rx-nth coll i)))
     ((coll i d) (if (matcher-t? coll)
                     (begin
-                      (jolt-nth-nil-idx! i)
                       (let ((i (->idx i)))
                         (if (and (fixnum? i) (fx>=? i 0) (fx<=? i (jolt-matcher-group-count coll)))
                             (jolt-matcher-group coll i)
@@ -785,7 +803,8 @@
 ;; one on a zero-width match). nil when there are no matches (Clojure: seq-able as
 ;; nil, so (if-let [m (re-seq ...)] ...) works).
 (define (jolt-re-seq re s)
-  (if (jolt-nil? s) (begin (jolt-re-pattern re) jolt-nil) (jolt-re-seq* re s)))
+  (rx-check-pattern re)
+  (if (jolt-nil? s) jolt-nil (jolt-re-seq* re s)))
 (define (jolt-re-seq* re s)
   (let* ((pat (if (regex-t? re) re (jolt-re-pattern re)))
          (str (if (string? s) s (rx-charseq->string s))))
@@ -2314,7 +2333,7 @@
   (let ((len (string-length repl)))
     (let loop ((i 0) (acc '()))
       (if (fx>=? i len)
-          (apply string-append (reverse acc))
+          (strings-append (reverse acc))
           (let ((c (string-ref repl i)))
             (cond
               ((char=? c #\\)
@@ -2357,7 +2376,7 @@
     (let loop ((start 0) (last 0) (acc '()) (prev #f))
       (let ((m (and (fx<=? start len) (irx-search-from irx s start prev))))
         (if (not m)
-            (apply string-append (reverse (cons (substring s last len) acc)))
+            (strings-append (reverse (cons (substring s last len) acc)))
             (let ((ms (irregex-match-start-index m 0))
                   (me (irregex-match-end-index m 0)))
               (let ((acc2 (cons (replacement-text replacement m)
@@ -2367,7 +2386,7 @@
                 ;; rule re-seq and the matcher's .find use.
                 (if all?
                     (loop (if (fx=? me ms) (fx+ me 1) me) me acc2 me)
-                    (apply string-append (reverse (cons (substring s me len) acc2)))))))))))
+                    (strings-append (reverse (cons (substring s me len) acc2)))))))))))
 
 ;; Matcher.replaceAll / .replaceFirst: substitute every match in the region (or
 ;; just the first), expanding $N in the replacement, then leave the matcher
@@ -2384,7 +2403,7 @@
         (if (not mm)
             (begin
               (matcher-reset! m)
-              (apply string-append (reverse (cons (substring s last len) acc))))
+              (strings-append (reverse (cons (substring s last len) acc))))
             (let ((ms (irregex-match-start-index mm 0))
                   (me (irregex-match-end-index mm 0)))
               (let ((acc2 (cons (expand-dollar replacement mm)
@@ -2394,7 +2413,7 @@
                     (loop (if (fx=? me ms) (fx+ me 1) me) me acc2 me)
                     (begin
                       (matcher-reset! m)
-                      (apply string-append (reverse (cons (substring s me len) acc2))))))))))))
+                      (strings-append (reverse (cons (substring s me len) acc2))))))))))))
 
 ;; A regex that is really a literal, replaced by a string that is really a
 ;; literal, is a plain search-and-replace — the same recognition split uses.

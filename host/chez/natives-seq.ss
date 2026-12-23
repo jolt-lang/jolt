@@ -200,40 +200,98 @@
 ;; (into to xform from): transduce `from` through `xform` with conj as the rf.
 (define (into-xform to xform from)
   (if (htable-sorted? to) (sorted-into to xform from) (into-xform-conj to xform from)))
-;; What (into to xform from) folds onto for an editable target: the elements
-;; kept so far, newest first, in an immutable list. A step of the xform can
-;; capture a continuation, and resuming it must see the output as it was at
-;; capture time, even after completion (trace-smoke.sh re-entry), so the fold
-;; cannot write into a transient the way the JVM's rf does. The list costs one
-;; cons and one of these per element, against a pvec-conj copying the vector's
-;; tail; the target is built once, through a transient, in the completion.
-(define-record-type into-acc (fields items) (nongenerative jolt-into-acc-v1))
-(define into-acc-empty (make-into-acc '()))
-(define (into-acc-conj acc x) (make-into-acc (cons x (into-acc-items acc))))
-(define (into-acc-build to acc)
-  (let ((t (jolt-transient-new to)))
-    (let loop ((xs (reverse (into-acc-items acc))))
-      (if (pair? xs) (begin (jolt-conj! t (car xs)) (loop (cdr xs)))))
-    (meta-carry to (jolt-persistent! t))))
 (define (into-xform-conj to xform from)
   ;; The JVM's is (transduce xform rf to from) and answers as transduce does.
   ;; Its rf for an editable target conj!s onto a transient and completes with
   ;; persistent! and to's meta, so a value a self-reducing source answers in
   ;; place of the transient (a Reduced included) is persistent!'s
-  ;; ClassCastException. Here the fold for an editable target is into-acc's,
-  ;; with the same completion. For anything else it is conj, whose completion
+  ;; ClassCastException. Here the fold for an editable target is onto a fun
+  ;; transient (seq.ss), which the xform's steps can use as the JVM's, and
+  ;; which a resumed step sees as it was, with the same completion. For anything else it is conj, whose completion
   ;; is identity: that folds with into's conj (seq.ss into-conj-step) and
   ;; finishes in the completion. Either way the meta goes on in the
   ;; COMPLETION, so a value that skips it (halt-when's) comes back untouched.
   (let*-values (((editable?) (or (pvec? to) (pmap? to) (pset? to)))
+                ((fm) (and editable? (into-fun-mat to)))
                 ((step finish)
                  (if editable?
-                     (values into-acc-conj
-                             (lambda (c) (if (into-acc? c) (into-acc-build to c) (jolt-persistent! c))))
+                     (values (fun-step fm into-fun-identity jolt-conj!) jolt-persistent!)
                      (into-conj-step to from)))
                 ((conj-rf) (case-lambda ((c) (finish c)) ((c x) (step c x)))))
     (let ((xrf (jolt-invoke xform conj-rf)))
-      (jolt-invoke xrf (jolt-reduce xrf (if editable? into-acc-empty to) from)))))
+      (jolt-invoke xrf (jolt-reduce xrf (if editable? (make-fun-pending fm) to) from)))))
+
+;; clojure.core's transient folds that call a user fn per element: mapv's
+;; one-collection arity and group-by's key pass. The fn can capture a
+;; continuation, so they gather onto an immutable list and build the result
+;; after the fold, as into does: a resumed fold sees the output as it was.
+;; Both are the clojure.core vars' own procedures (00-kernel.clj, 20-coll.clj),
+;; with the fold in their own body, not in a tail call: a sample or a trace
+;; taken in f reads the frame as clojure.core/mapv (sample-test.clj). Not
+;; jolt- names: source-registry.ss drops a jolt-* frame as plumbing.
+;; One collection: a source driving its own reduce is handed the accumulator, so
+;; it folds onto a fun transient (seq.ss), pushing (f o), and as the JVM's does,
+;; (conj! v (f o)), once the reduce has touched it; persistent! finishes. Any other source's fold is jolt's own, which
+;; no user code sees, so it is a bare list (transient-test.ss pins mapv's bytes).
+;; More collections: (into [] (map f ...)), whose fold is into's.
+;; What reduce1 folds of COLL: its seq for a type extended to CollReduce alone,
+;; which reduce1 walks as one, else COLL. set folds it with into.
+(def-var! "jolt.host" "reduce1-source"
+  (lambda (coll)
+    (if (and (user-coll-reduce coll) (not (iface-method coll "reduce" 3))) (jolt-seq coll) coll)))
+(define mapv-fun-mat (make-fun-mat fun-items->pvec empty-pvec #f))
+(define core-mapv
+  (case-lambda
+    ((f coll)
+     (if (self-reducing? coll)
+         (fun-fold coll mapv-fun-mat (lambda (x) (jolt-invoke1 f x))
+                   (lambda (acc x) (jolt-conj! acc (jolt-invoke1 f x))))
+         (newest-first->pvec
+          (jolt-reduce (if (procedure? f)
+                           (lambda (acc x) (cons (jolt-site-kept (f x)) acc))
+                           (lambda (acc x) (cons (jolt-invoke1 f x) acc)))
+                       '() coll))))
+    ((f c1 c2) (jolt-into empty-pvec (jolt-map f c1 c2)))
+    ((f c1 c2 c3) (jolt-into empty-pvec (jolt-map f c1 c2 c3)))
+    ((f c1 c2 c3 . colls) (jolt-into empty-pvec (apply jolt-map f c1 c2 c3 colls)))))
+(def-var! "jolt.host" "mapv" core-mapv)
+;; group-by: the fold gathers each element with its key, (f x) . x, and the
+;; map is built after, from what was gathered, running no user code but the
+;; keys' own hash and equality. A key's first element is a persistent [x]; a
+;; second turns it into a group-bucket, the elements newest first, frozen into
+;; a vector at the end. A key not equal to itself (##NaN) misses on every
+;; lookup, so each occurrence gets its own [x] entry, as on the JVM, and the
+;; freeze misses it too. A source driving its own reduce is handed the
+;; accumulator, so it folds onto a fun transient (seq.ss), pushing (f x) . x,
+;; and as the JVM's does, (assoc! ret k (conj (get ret k []) x)), once the
+;; reduce has touched it; persistent! finishes.
+(define-record-type group-bucket (fields (mutable items)) (nongenerative jolt-group-bucket-v1))
+(define group-miss (list 'group-miss))
+(define (group-by-build pairs)
+  (let ((t (jolt-transient-new empty-pmap)))
+    (let loop ((ps pairs) (ks '()))
+      (if (pair? ps)
+          (let* ((k (caar ps)) (x (cdar ps)) (b (jolt-get t k group-miss)))
+            (cond ((eq? b group-miss) (tmap-put! t k (make-pvec (vector x))) (loop (cdr ps) (cons k ks)))
+                  ((group-bucket? b) (group-bucket-items-set! b (cons x (group-bucket-items b))) (loop (cdr ps) ks))
+                  (else (tmap-put! t k (make-group-bucket (list x (pvec-nth-in-range b 0))))
+                        (loop (cdr ps) ks))))
+          (for-each (lambda (k)
+                      (let ((b (jolt-get t k group-miss)))
+                        (when (group-bucket? b)
+                          (tmap-put! t k (newest-first->pvec (group-bucket-items b))))))
+                    ks)))
+    (jolt-persistent! t)))
+(define group-by-fun-mat (make-fun-mat (lambda (base pairs) (group-by-build (reverse pairs))) empty-pmap #f))
+(define (core-group-by f coll)
+  (if (self-reducing? coll)
+      (fun-fold coll group-by-fun-mat (lambda (x) (cons (jolt-invoke1 f x) x))
+                (lambda (acc x)
+                  (let ((k (jolt-invoke1 f x)))
+                    (jolt-assoc! acc k (jolt-conj1 (jolt-get acc k empty-pvec) x)))))
+      (group-by-build
+       (reverse (jolt-reduce (lambda (acc x) (cons (cons (jolt-invoke1 f x) x) acc)) '() coll)))))
+(def-var! "jolt.host" "group-by" core-group-by)
 
 ;; A native vector (including an RRB slice tagged as a SubVector) has its
 ;; own logical count and leaves. Only the predicate and mapper call out.
@@ -336,9 +394,28 @@
                       (jolt-seq (advance-by (cadr shape) s))))))
 (define jolt-partition
   (case-lambda
-    ((n coll) (jolt-make-lazy-src lz-partition (list (->idx n) (->idx n) #f #f) coll))
-    ((n step coll) (jolt-make-lazy-src lz-partition (list (->idx n) (->idx step) #f #f) coll))
-    ((n step pad coll) (jolt-make-lazy-src lz-partition (list (->idx n) (->idx step) #t pad) coll))))
+    ((n coll) (partition-src n n #f #f coll))
+    ((n step coll) (partition-src n step #f #f coll))
+    ((n step pad coll) (partition-src n step #t pad coll))))
+(define (partition-src n step has-pad pad coll)
+  (jolt-make-lazy-src (if (and (fixnum? n) (fixnum? step)) lz-partition lz-partition-any)
+                      (list n step has-pad pad) coll))
+;; A size or step that is no fixnum is the reference's definition as written:
+;; nothing is refused until a partition is asked for, and a partition is full when
+;; its count is = to n, which no count is to 2.0 or 1.5.
+(define lz-partition-any
+  (register-lazy-src! 'partition-any
+    (lambda (shape coll)
+      (let ((n (car shape)) (step (cadr shape)) (has-pad (caddr shape)) (pad (cadddr shape)) (s (jolt-seq coll)))
+        (if (jolt-nil? s) jolt-empty-list
+            (let* ((part (seq->list (jolt-seq (jolt-take n s)))) (p (if (null? part) jolt-empty-list (list->cseq part))))
+              (cond
+                ((jolt=2 n (length part))
+                 (cseq-lazy p (make-lazy-src lz-partition-any shape (jolt-nthrest s step))))
+                (has-pad
+                 (cseq-lazy (jolt-take n (list->cseq (append part (seq->list (jolt-seq pad)))))
+                            (make-lazy-src lz-empty #f #f)))
+                (else jolt-empty-list))))))))
 (define (take-n n s)               ; -> (values list-of-first-n remaining-seq taken-count)
   (let loop ((n n) (s s) (acc '()))
     (if (or (fx<=? n 0) (jolt-nil? s))
@@ -393,6 +470,9 @@
     ((procedure? cmp) (lambda (a b) (jolt-site-kept (cmp a b))))
     ((or (iface-method cmp "compare" #f) (jhost-compare-method? cmp))
      (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b))))
+    ((not (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "ifn?") cmp)))
+     (jolt-cast-throw cmp "java.util.Comparator"
+                      (jolt-null-invoke "java.util.Comparator.compare(Object, Object)" "comp")))
     (else (lambda (a b) (jolt-invoke2 cmp a b)))))
 (def-var! "clojure.core" "__comparator-fn" jolt-comparator-fn)
 ;; AFunction.compare's reading of an answer that is not a boolean: it casts it
@@ -407,7 +487,7 @@
                        "Cannot invoke \"java.lang.Number.intValue()\" because \"n\" is null")))
         (else
          (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                       (string-append "class " (guard (e (#t "?")) (jolt-class-name r))
+                       (string-append "class " (guard (e (#t "?")) (jolt-class-label r))
                                       " cannot be cast to class java.lang.Number"))))))
 ;; A comparator as a 3-way procedure, with AFunction.compare's reading of its
 ;; answer: a boolean is a less-than predicate (true is -1, else ask the other
@@ -495,7 +575,8 @@
 (define jolt-sort
   (case-lambda
     ((coll) (jolt-sort* jolt-compare-less? coll))
-    ((cmp coll) (jolt-sort* (cmp->less cmp) coll))))
+    ;; Arrays.sort reads a null comparator as the natural order
+    ((cmp coll) (jolt-sort* (if (jolt-nil? cmp) jolt-compare-less? (cmp->less cmp)) coll))))
 (define (jolt-sort* less? coll)
   (jolt-sort-coll coll
     (lambda (v) (when (fx>? (vector-length v) 1) (vector-sort! less? v)))))

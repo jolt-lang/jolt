@@ -73,6 +73,10 @@ jobs:
           done
           echo "no baseline report from main; the report runs without one"
       - name: Run jolt-metrics
+        env:
+          # the search for abstractions outgrew the default, a quarter of the
+          # runner's 16 GB
+          JOLT_MAX_HEAP: 10g
         run: |
           jolt-metrics . metrics-report.md --top 50 ${METRICS_BASELINE:+--baseline "$METRICS_BASELINE"}
           {

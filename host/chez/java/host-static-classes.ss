@@ -128,7 +128,7 @@
            (when (string? kind)
              (for-each (lambda (x)
                          (unless (na-ref-storable? kind x)
-                           (throw-jvm 'ArrayStoreException (jolt-class-name x))))
+                           (throw-jvm 'ArrayStoreException (jolt-class-label x))))
                        elems))
            (if (fx<? cap n)
                ;; toArray(T[]) answers an array of the argument's own runtime
@@ -146,16 +146,12 @@
       (else
        (throw-jvm 'IllegalArgumentException
                   "Collection.toArray expects zero or one argument")))))
-(register-class-ctor! "ArrayList"
-  (lambda args
-    (cond ((null? args) (make-arraylist '()))
-          ((number? (car args)) (make-arraylist '()))   ; initial capacity, ignored
-          (else (make-arraylist (seq->list (jolt-seq (car args))))))))
-(register-class-ctor! "java.util.ArrayList"
-  (lambda args
-    (cond ((null? args) (make-arraylist '()))
-          ((number? (car args)) (make-arraylist '()))
-          (else (make-arraylist (seq->list (jolt-seq (car args))))))))
+(define (arraylist-ctor . args)
+  (cond ((or (null? args) (fixnum? (car args))) (make-arraylist '()))   ; initial capacity, ignored
+        ((or (string? (car args)) (number? (car args))) (throw-no-ctor "java.util.ArrayList"))
+        (else (make-arraylist (seq->list (jolt-seq (car args)))))))
+(register-class-ctor! "ArrayList" arraylist-ctor)
+(register-class-ctor! "java.util.ArrayList" arraylist-ctor)
 ;; toString / equals / hashCode of the collection shims come from the shared
 ;; java.util registry (java/jutil-colls.ss); each shim registers below.
 
@@ -2289,7 +2285,7 @@
   (lambda (src . _)
     (make-jhost "string-reader"
       (vector (cond ((string? src) src)
-                    ((jolt-array? src) (apply string-append (map jolt-str-render-one (seq->list (jolt-seq src)))))
+                    ((jolt-array? src) (strings-append (map jolt-str-render-one (seq->list (jolt-seq src)))))
                     (else (jolt-str-render-one src)))
               0 0 #f))))
 ;; Slot 3 is set on the string-reader io/reader hands back over an in-memory
@@ -3020,8 +3016,10 @@
                     ((eq? k 'char) (string-from-char-array x 0 (ja-len x)))
                     ((eq? k 'int)
                      (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.lang.String"))
-                    (else (jolt-str-render-one x)))))
-           (else (jolt-str-render-one x))))
+                    (else (throw-no-ctor "java.lang.String")))))
+           ;; String(StringBuilder) and String(StringBuffer)
+           ((sb-jhost? x) (jolt-str-render-one x))
+           (else (throw-no-ctor "java.lang.String"))))
     ((x a)
      (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
            ((or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
@@ -3070,6 +3068,7 @@
           (loop (fx+ i 1)
                 (+ (* acc 256) (bitwise-and (jnum->exact (ja-ref bytes i)) #xFF)))))))
 (define (bigint-ctor v . r)
+  (unless (or (string? v) (jolt-nil? v) (pair? r) (jolt-array? v)) (throw-no-ctor "java.math.BigInteger"))
   (if (and (pair? r) (jolt-array? (car r)))
       (bigint-from-magnitude v (car r))
       (parse-int-or-throw v (if (null? r) 10 (jnum->exact (car r))) "big")))
@@ -3398,7 +3397,7 @@
         s
         (let loop ((i 0) (out '()))
           (if (>= i len)
-              (apply string-append (reverse out))
+              (strings-append (reverse out))
               (let ((j (min len (+ i width))))
                 (loop j (cons (substring s i j) (if (null? out) out (cons sep out))))))))))
 (define (b64-decode x alphabet mime?)
@@ -4009,9 +4008,10 @@
                             tags))))))
 
 ;; values that carry metadata (mirrors jolt-with-meta's set in natives-meta.ss).
+;; A deftype is one only by declaring the interface, which its tags answer for.
 (define (hsc-imeta? x)
   (or (pvec? x) (pmap? x) (pset? x) (cseq? x) (empty-list-t? x)
-      (jolt-lazyseq? x) (jrec? x) (jreify? x) (procedure? x) (symbol-t? x)))
+      (jolt-lazyseq? x) (jrec-record? x) (jreify? x) (procedure? x) (symbol-t? x)))
 (register-instance-check-arm!
   (lambda (type-sym val)
     (let ((iface (hsc-last-segment (symbol-t-name type-sym))))
@@ -4818,7 +4818,7 @@
         ;; worked at all. The JVM seeds this instance from nanoTime mixed with a
         ;; uniquifier; jolt-random is already seeded per process and per thread, so
         ;; drawing the 48-bit seed from it gives distinct instances the same way.
-        (let ((given (if (pair? args) (car args) (jolt-random 281474976710656))))
+        (let ((given (if (pair? args) (jnum->exact (car args)) (jolt-random 281474976710656))))
           ;; #(seed have-next-next-gaussian? next-next-gaussian)
           (make-jhost "random" (vector (random-init-seed given) #f 0.0))))))
   '("Random" "java.util.Random"))
@@ -5342,7 +5342,7 @@
 (register-class-arm!
   (lambda (x) (and (jolt-transient? x) #t))
   (lambda (x)
-    (case (jolt-transient-kind x)
+    (case (jolt-transient-shape x)
       ((vec) "clojure.lang.PersistentVector$TransientVector")
       ;; a transient over an array-mode map carries its insertion order
       ((map) (if (jolt-transient-array-map? x)
@@ -5393,11 +5393,11 @@
             ((string=? short "ITransientCollection")
              (if (jolt-transient? val) #t 'pass))
             ((string=? short "ITransientVector")
-             (if (and (jolt-transient? val) (eq? 'vec (jolt-transient-kind val))) #t 'pass))
+             (if (and (jolt-transient? val) (eq? 'vec (jolt-transient-shape val))) #t 'pass))
             ((or (string=? short "ITransientMap") (string=? short "ITransientAssociative"))
-             (if (and (jolt-transient? val) (eq? 'map (jolt-transient-kind val))) #t 'pass))
+             (if (and (jolt-transient? val) (eq? 'map (jolt-transient-shape val))) #t 'pass))
             ((string=? short "ITransientSet")
-             (if (and (jolt-transient? val) (eq? 'set (jolt-transient-kind val))) #t 'pass))
+             (if (and (jolt-transient? val) (eq? 'set (jolt-transient-shape val))) #t 'pass))
             (else 'pass)))
         'pass)))
 ;; (seq a-HashMap) walks its entrySet, like RT.seqFrom over a java.util.Map: the

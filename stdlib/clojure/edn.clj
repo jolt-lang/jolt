@@ -56,8 +56,10 @@
           (get opts :default) ((get opts :default) tag-sym v)
           :else (__read-tagged tag v)))
     (map? x)
-      (with-meta-of (persistent! (reduce-kv (fn [m k v] (assoc! m (edn->value opts k) (edn->value opts v)))
-                                            (transient {}) x))
+      ;; persistent assoc, not a transient: edn->value runs :readers fns,
+      ;; which can capture a continuation and resume the fold
+      (with-meta-of (reduce-kv (fn [m k v] (assoc m (edn->value opts k) (edn->value opts v)))
+                               {} x)
                     opts x)
     (vector? x) (with-meta-of (mapv (fn [v] (edn->value opts v)) x) opts x)
     ;; a constructed set: recurse into its elements too, so a tagged literal
