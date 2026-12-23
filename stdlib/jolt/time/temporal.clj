@@ -538,7 +538,7 @@
                   "java.lang.Comparable" "Comparable" "java.lang.Enum" "Enum"}})
     (__register-class-methods! kind
       (merge {"name" nm-of "toString" (fn [x] (label (nm-of x))) "ordinal" (fn [x] (ordinal (nm-of x)))
-              "compareTo" compare "equals" (fn [a b] (identical? a b)) "hashCode" (fn [x] (hash (nm-of x)))
+              "compareTo" impl/compare-to "equals" (fn [a b] (identical? a b)) "hashCode" (fn [x] (hash (nm-of x)))
               "isDateBased" (fn [_] true) "isTimeBased" (fn [_] false)}
              methods))))
 

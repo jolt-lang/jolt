@@ -23,13 +23,6 @@
 (defn- epoch-millis [x] (u/exact (u/floor-div (inst-nanos x) 1000000)))
 (defn inst? [x] (= :jolt.time/instant (impl/type-of x)))
 
-;; epoch nanos of ANY instant-like value. The #inst/Date layer keeps its own
-;; instant representation, and tick converts a java.util.Date to one; comparing a
-;; library instant against it must still work, at millisecond granularity.
-(defn- o-nanos [o]
-  (if (inst? o) (inst-nanos o)
-    (try (* (.toEpochMilli o) 1000000) (catch Throwable _ (inst-nanos o)))))
-
 (defn- iso-instant-str [en]
   (let [secs (u/floor-div en nps) nano (u/floor-mod en nps)
         ed (u/floor-div secs 86400) sod (u/floor-mod secs 86400)]
@@ -116,9 +109,9 @@
      "minusSeconds" (fn [x n] (bounded (- (inst-nanos x) (* (u/->long n) nps))))
      "plusNanos"   (fn [x n] (bounded (+ (inst-nanos x) (u/->long n))))
      "minusNanos"  (fn [x n] (bounded (- (inst-nanos x) (u/->long n))))
-     "isBefore"    (fn [x o] (< (inst-nanos x) (o-nanos o)))
-     "isAfter"     (fn [x o] (> (inst-nanos x) (o-nanos o)))
-     "compareTo"   compare
+     "isBefore"    (fn [x o] (< (inst-nanos x) (inst-nanos (impl/peer inst? x o))))
+     "isAfter"     (fn [x o] (> (inst-nanos x) (inst-nanos (impl/peer inst? x o))))
+     "compareTo"   impl/compare-to
      "equals"      (fn [x o] (and (inst? o) (= (inst-nanos x) (inst-nanos o))))
      "hashCode"    (fn [x] (inst-nanos x))
      "truncatedTo" (fn [x unit] (let [d (l/truncation-nanos unit)] (instant (* (u/floor-div (inst-nanos x) d) d))))
@@ -195,7 +188,15 @@
 ;; millisecond-resolution on jolt, so the sub-millisecond digits truncate as they
 ;; do in clojure.instant's read-instant-timestamp.
 (statics! ["java.sql.Timestamp" "Timestamp"]
-  {"from" (fn [i] (java.sql.Timestamp. (u/floor-div (inst-nanos i) 1000000)))})
+  {"from" (fn [i]
+             (let [n (inst-nanos i) ms (u/floor-div n 1000000)]
+               (java.sql.Timestamp.
+                 (if (<= -1000000000000000000 ms 1000000000000000000)
+                   ms
+                   ;; the JDK's constructor wraps a count of ms past a long, at
+                   ;; the whole second and again with the fraction
+                   (let [s (u/wrap-long (* (u/floor-div n nps) 1000))]
+                     (u/wrap-long (+ (- s (u/floor-mod s 1000)) (u/floor-mod ms 1000))))))))})
 
 ;; make the #inst/Date layer's Date.toInstant etc. yield THIS instant, so a Date
 ;; and a library instant compare and print as one representation. The hook is

@@ -184,7 +184,7 @@
    "withNanos" (fn [d na] (normalize (dur-secs d) (u/->long na)))
    "isZero" (fn [d] (and (zero? (dur-secs d)) (zero? (dur-nanos d))))
    "isNegative" (fn [d] (neg? (dur-total-nanos d)))
-   "compareTo" compare
+   "compareTo" impl/compare-to
    "equals" (fn [d o] (boolean (and (impl/jt? o) (dur? o) (= (dur-total-nanos d) (dur-total-nanos o)))))
    "hashCode" (fn [d] (hash (dur-total-nanos d)))
    "toString" (fn [d] (dur->string (dur-secs d) (dur-nanos d)))})
@@ -232,17 +232,38 @@
                         :else [months days])]
     (period (quot months 12) (rem months 12) days)))
 
-(defn- parse-iso-period [s]
-  (let [len (count s)
+(defn- parse-iso-period [^String s]
+  (let [len (.length s)
         fail (fn [] (parse-amount-fail! s "Period"))
-        [neg i] (or (amount-start s len) (fail))
-        [y m w d i] (scan-parts s i len [\Y \M \W \D])]
-    (when-not (and (= i len) (or y m w d)) (fail))
-    (let [int? (fn [n] (and (<= Integer/MIN_VALUE n) (<= n Integer/MAX_VALUE)))
-          part (fn [n]
-                 (let [n (or n 0) signed (if neg (-' n) n)]
-                   (if (and (int? n) (int? signed)) signed (fail))))]
-      (period (part y) (part m) (+ (part d) (u/exact-int (* 7 (part w))))))))
+        i (if (sign-at? s 0 len) 1 0)
+        neg (and (= i 1) (= \- (.charAt s 0)))]
+    (when-not (letter-at? s i len \P) (fail))
+    ;; one pass: PART is how many of Y, M, W and D are behind, V the digits read, -1
+    ;; before any, and SIGN theirs, 0 with none. V stops growing once past an int.
+    (loop [i (inc i) part 0 y 0 m 0 w 0 d 0 v -1 sign 0]
+      (if (>= i len)
+        (if (and (pos? part) (neg? v) (zero? sign))
+          (period y m (+ d (u/exact-int (* 7 w))))
+          (fail))
+        (let [c (int (.charAt s i)) j (inc i)]
+          (cond
+            (and (<= 48 c) (<= c 57))
+            (recur j part y m w d
+                   (cond (neg? v) (- c 48) (<= v 2147483648) (+ (* v 10) (- c 48)) :else v) sign)
+            (neg? v)
+            (if (and (zero? sign) (or (= c 43) (= c 45)))
+              (recur j part y m w d v (if (= c 45) -1 1))
+              (fail))
+            :else
+            (let [n (if (neg? sign) (- v) v)
+                  n2 (if neg (- n) n)
+                  at (case c (89 121) 1 (77 109) 2 (87 119) 3 (68 100) 4 0)]
+              (when-not (and (< part at) (<= -2147483648 n) (<= n 2147483647) (<= n2 2147483647)) (fail))
+              (case at
+                1 (recur j 1 n2 m w d -1 0)
+                2 (recur j 2 y n2 w d -1 0)
+                3 (recur j 3 y m n2 d -1 0)
+                (recur j 4 y m w n2 -1 0)))))))))
 
 (impl/register-type! :jolt.time/period
   {:eq   (fn [a b] (and (= (per-years a) (per-years b)) (= (per-months a) (per-months b)) (= (per-days a) (per-days b))))

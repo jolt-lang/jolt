@@ -383,6 +383,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hold. The results were BigInts.
 - `LocalDate/parse` and the other ISO parsers refuse the year `-0000`, and
   `Instant.compareTo` a value that is no `Instant`.
+- `isBefore`, `isAfter`, `isEqual` and `compareTo` of the java.time types take a
+  value of their own class only: another is a `ClassCastException` and nil a
+  `NullPointerException`. A `LocalDate` compared itself with a `LocalDateTime`.
 - `Calendar/WEEK_OF_YEAR`, `WEEK_OF_MONTH` and `DAY_OF_WEEK_IN_MONTH` read as 0.
 - A zone that tzdata has no abbreviation for prints as `GMT+04:00`, not `+04`, in
   `Date`'s string, `%tZ` and `z`.

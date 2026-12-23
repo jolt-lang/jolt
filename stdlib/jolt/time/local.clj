@@ -162,10 +162,10 @@
    "withMonth"      (fn [d v] (ld-with d :month (u/->long v)))
    "withDayOfMonth" (fn [d v] (ld-with d :day (u/->long v)))
    "withDayOfYear"  (fn [d v] (ld-with d :doy (u/->long v)))
-   "isBefore"       (fn [d o] (< (ld-epoch-day d) (ld-epoch-day o)))
-   "isAfter"        (fn [d o] (> (ld-epoch-day d) (ld-epoch-day o)))
-   "isEqual"        (fn [d o] (= (ld-epoch-day d) (ld-epoch-day o)))
-   "compareTo"      compare
+   "isBefore"       (fn [d o] (< (ld-epoch-day d) (ld-epoch-day (impl/peer ld? d o))))
+   "isAfter"        (fn [d o] (> (ld-epoch-day d) (ld-epoch-day (impl/peer ld? d o))))
+   "isEqual"        (fn [d o] (= (ld-epoch-day d) (ld-epoch-day (impl/peer ld? d o))))
+   "compareTo"      impl/compare-to
    "equals"         (fn [d o] (boolean (and (impl/jt? o) (ld? o) (= (ld-epoch-day d) (ld-epoch-day o)))))
    "hashCode"       (fn [d] (ld-epoch-day d))
    "atStartOfDay"   (fn [d & _] (local-dt (ld-epoch-day d) 0))
@@ -265,9 +265,9 @@
    "withSecond"  (fn [t v] (lt-with t :second (u/->long v)))
    "withNano"    (fn [t v] (lt-with t :nano (u/->long v)))
    "truncatedTo" (fn [t u] (local-time (lt-truncate (lt-nano-of-day t) u)))
-   "isBefore"    (fn [t o] (< (lt-nano-of-day t) (lt-nano-of-day o)))
-   "isAfter"     (fn [t o] (> (lt-nano-of-day t) (lt-nano-of-day o)))
-   "compareTo"   compare
+   "isBefore"    (fn [t o] (< (lt-nano-of-day t) (lt-nano-of-day (impl/peer lt? t o))))
+   "isAfter"     (fn [t o] (> (lt-nano-of-day t) (lt-nano-of-day (impl/peer lt? t o))))
+   "compareTo"   impl/compare-to
    "equals"      (fn [t o] (boolean (and (impl/jt? o) (lt? o) (= (lt-nano-of-day t) (lt-nano-of-day o)))))
    "hashCode"    (fn [t] (lt-nano-of-day t))
    "atDate"      (fn [t d] (local-dt (ld-epoch-day d) (lt-nano-of-day t)))
@@ -366,10 +366,10 @@
    "withSecond"    (fn [x v] (ldt-combine (ldt-date x) (lt-with (ldt-time x) :second (u/->long v))))
    "withNano"      (fn [x v] (ldt-combine (ldt-date x) (lt-with (ldt-time x) :nano (u/->long v))))
    "truncatedTo"   (fn [x u] (ldt-combine (ldt-date x) (local-time (lt-truncate (ldt-nod x) u))))
-   "isBefore"      (fn [x o] (neg? (ldt-cmp x o)))
-   "isAfter"       (fn [x o] (pos? (ldt-cmp x o)))
-   "isEqual"       (fn [x o] (= (ldt-key x) (ldt-key o)))
-   "compareTo"     compare
+   "isBefore"      (fn [x o] (neg? (ldt-cmp x (impl/peer ldt? x o))))
+   "isAfter"       (fn [x o] (pos? (ldt-cmp x (impl/peer ldt? x o))))
+   "isEqual"       (fn [x o] (= (ldt-key x) (ldt-key (impl/peer ldt? x o))))
+   "compareTo"     impl/compare-to
    "equals"        (fn [x o] (boolean (and (impl/jt? o) (ldt? o) (= (ldt-key x) (ldt-key o)))))
    "hashCode"      (fn [x] (+ (* (ldt-epoch-day x) 31) (ldt-nod x)))
    "toString"      (fn [x] (iso-datetime-str (ldt-epoch-day x) (ldt-nod x)))})
