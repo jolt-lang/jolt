@@ -730,6 +730,11 @@
 ;; the root-write hook host-contract.ss installs (chez rt.ss var-root-write-hook)
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
+;; the namespace cache's notes (chez rt.ss var-edit-hook); no cache here
+(define var-edit-hook #f)
+(define compile-input-hook #f)
+(define (note-var-edit! ns kind) (when var-edit-hook (var-edit-hook ns kind)))
+(define (note-compile-input! ns) (when compile-input-hook (compile-input-hook ns)))
 ;; chez rt.ss jolt-resolve-epoch: ns.ss bumps it; only the Chez specializer reads it
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))

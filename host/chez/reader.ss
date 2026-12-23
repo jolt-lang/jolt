@@ -1862,6 +1862,7 @@
          (rdr-error s i "EvalReader not allowed when *read-eval* is false."))
        (let-values (((form j) (rdr-read-form s (+ i 1) end)))
          (when (rdr-eof? form) (rdr-eof-error s i "EOF while reading"))
+         (note-compile-input! #f)
          (values (rdr-mark-eval-result (jolt-compile-eval-form form (chez-current-ns))) j)))
       ;; #?(...) / #?@(...) reader conditional. One with no branch for this
       ;; platform reads as nothing, so the read goes on to the next form, as #_

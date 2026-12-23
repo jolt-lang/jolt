@@ -8,7 +8,7 @@
                                allow-unresolved-vars? compile-ns invoke-rewriter
                                form-sym? form-sym-name form-sym-ns form-sym-meta
                                deftype-ctor-class]]
-            [jolt.analyzer.diagnostics :refer [analysis-error deny-private]]))
+            [jolt.analyzer.diagnostics :refer [analysis-error as-analysis-diagnostic deny-private]]))
 
 ;; A `.-field` head: `(.-field target)` is field access (the dash signals field
 ;; access to the host-call dispatcher). analyze-set! and analyze-list both read
@@ -251,6 +251,15 @@
     (list 'throw evar)
     (reverse catches)))
 
+;; What an :inline or :inline-arities fn threw, as the diagnostic the analyzer
+;; would make of it, naming the call's head as written: the reference compiles
+;; the inlining as part of the call, so its CompilerException does.
+(defn- inline-fault [head e]
+  (let [d (as-analysis-diagnostic e)]
+    (if (identical? d e)
+      e
+      (ex-info (ex-message d) (assoc (ex-data d) :clojure.error/symbol head) (ex-cause d)))))
+
 (defn inline-expansion
   "[form]: the expansion of a direct call through a var carrying :inline
   metadata, boxed so a nil expansion still inlines (as Compiler.isInline's
@@ -265,5 +274,7 @@
         (when-let [inline-fn (:inline r)]
           (let [arities (:inline-arities r)
                 nargs (dec (count items))]
-            (when (or (nil? arities) (arities nargs))
-              [(apply inline-fn (rest items))])))))))
+            (try
+              (when (or (nil? arities) (arities nargs))
+                [(apply inline-fn (rest items))])
+              (catch Throwable e (throw (inline-fault head e))))))))))

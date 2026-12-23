@@ -210,6 +210,24 @@ undo core
 rm "$app/src/ec/extra.clj"
 step "namespace removed" ""
 
+# a value a data reader made is emitted as the call that makes it, so two readers
+# that answer the same value are two emissions
+echo '{ec/a ec.extra/a ec/b ec.extra/b}' >"$app/src/data_readers.clj"
+cat >"$app/src/ec/extra.clj" <<'X'
+(ns ec.extra)
+(deftype T [x])
+(def one (T. 1))
+(defn a [_] one)
+(defn b [_] one)
+X
+edit core 's/\[ec.warn :as warn\]/[ec.warn :as warn] [ec.extra :as extra]/;s/(prn (report 3))/(prn (report 3) (.-x #ec\/a 1))/'
+step "a data reader's value" "*"
+step "a data reader's value, unchanged" ""
+edit core 's/#ec\/a 1/#ec\/b 1/'
+step "another data reader with the same value" "core"
+undo core
+rm "$app/src/ec/extra.clj" "$app/src/data_readers.clj"
+
 # every mode against the one cache: its first build may share nothing with
 # another mode's, its second emits nothing
 for m in $modes; do

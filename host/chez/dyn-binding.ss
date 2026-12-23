@@ -504,6 +504,7 @@
         (iref-validate v new)
         (var-root-set! v new)
         (var-cell-defined?-set! v #t)
+        (note-var-edit! (var-cell-ns v) 'root)
         (iref-notify v old new)
         new))))
 

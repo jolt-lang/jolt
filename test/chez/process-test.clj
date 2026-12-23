@@ -318,39 +318,21 @@
 
 ;; The runtime's workers (spawn.ss): a log per spawn, truncated rather than
 ;; appended to, since `jolt build` reuses its builddir and reads each worker's
-;; log; and the AOT cache's detached worker leads a process group of its own, so
-;; the terminal's ^C (SIGINT to the foreground group) ends the run without
-;; killing the worker before it has cleaned up.
+;; log; and a worker stays in the run's process group, so the terminal's ^C
+;; (SIGINT to the foreground group) ends it with the run.
 (let [d (str (fs/create-temp-dir {:prefix "jp-worker-"}))
       log (str d "/w.log")
-      run (fn [spawn cmd]
-            (scm/eval-string (str "(jolt-wait-worker (" spawn " (list \"sh\" \"-c\" " (pr-str cmd) ") "
+      run (fn [cmd]
+            (scm/eval-string (str "(jolt-wait-worker (jolt-spawn-worker (list \"sh\" \"-c\" " (pr-str cmd) ") "
                                   (pr-str log) "))")))
       pgid-of-self "echo $$ $(ps -o pgid= -p $$)"]
-  (run "jolt-spawn-worker" "echo first")
-  (run "jolt-spawn-worker" "echo second")
+  (run "echo first")
+  (run "echo second")
   (check-eq "a worker log is truncated per spawn" (slurp log) "second\n")
-  (run "jolt-spawn-detached-worker" pgid-of-self)
-  (check-eq "a detached worker leads its own process group"
-            (let [[pid pgid] (str/split (str/trim (slurp log)) #"\s+")] (= pid pgid))
-            true)
-  (run "jolt-spawn-worker" pgid-of-self)
+  (run pgid-of-self)
   (check-eq "a waited-on worker stays in the run's process group"
             (let [[pid pgid] (str/split (str/trim (slurp log)) #"\s+")] (= pid pgid))
             false)
-  (fs/delete-tree d))
-
-;; Liveness locks remain held across probes and release explicitly.
-(let [d (str (fs/create-temp-dir {:prefix "jp-lock-"}))
-      lock-state (fn [f] (scm/eval-string (str "(symbol->string (jolt-lock-state " (pr-str f) "))")))
-      hold! (fn [f] (scm/eval-string (str "(jolt-lock-hold! " (pr-str f) ")")))
-      lockf (str d "/probe.lock")]
-  (check-eq "a lock file nobody made is missing" (lock-state lockf) "missing")
-  (let [tok (hold! lockf)]
-    (check-eq "a held lock reads held" [(boolean tok) (lock-state lockf)] [true "held"])
-    (check-eq "a second hold fails while it is held" (hold! lockf) false)
-    (scm/eval-string (str "(jolt-lock-release! " tok ")"))
-    (check-eq "a released lock reads free" (lock-state lockf) "free"))
   (fs/delete-tree d))
 
 ;; A child that cannot be waited on must still produce an answer. With SIGCHLD set

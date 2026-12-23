@@ -29,7 +29,7 @@ on:
       - 'host/chez/loader.ss'
       - 'host/chez/spawn.ss'
       - 'host/chez/java/process.ss'
-      - 'test/chez/aot-worker-cleanup-smoke.sh'
+      - 'test/chez/aot-exit-publish-smoke.sh'
       - 'test/chez/file-lock-smoke.sh'
       - 'test/chez/nio-views-smoke.clj'
       - 'test/chez/delete-on-close-smoke.clj'
@@ -57,7 +57,7 @@ on:
       - 'host/chez/loader.ss'
       - 'host/chez/spawn.ss'
       - 'host/chez/java/process.ss'
-      - 'test/chez/aot-worker-cleanup-smoke.sh'
+      - 'test/chez/aot-exit-publish-smoke.sh'
       - 'test/chez/file-lock-smoke.sh'
       - 'test/chez/nio-views-smoke.clj'
       - 'test/chez/delete-on-close-smoke.clj'
@@ -155,22 +155,20 @@ jobs:
       - name: Build jolt.exe
         run: make jolt-release
 
-      # The AOT cache's worker on a real Windows process table (Wine cannot say:
-      # it hands every top-level process the same pid). A cold-cache run hands
-      # its compiles to a detached copy of jolt.exe, which must finish them and
-      # then remove its manifest, log and locks; what a killed worker left is
-      # swept by the next run. From MSYS2's shell, then from PowerShell, whose
-      # console is the arrangement a Windows user runs jolt in.
-      - name: AOT worker cleans up after itself (MSYS2)
+      # The AOT cache on a real Windows filesystem: a cold run has published its
+      # namespaces, and left no temp files, by the time it exits. From MSYS2's
+      # shell, then from PowerShell, whose console is the arrangement a Windows
+      # user runs jolt in.
+      - name: AOT cache is published at exit (MSYS2)
         if: ${{ !cancelled() }}
-        run: JOLT_BIN=target/release/jolt.exe sh test/chez/aot-worker-cleanup-smoke.sh
+        run: JOLT_BIN=target/release/jolt.exe sh test/chez/aot-exit-publish-smoke.sh
 
-      - name: AOT worker cleans up after itself (PowerShell)
+      - name: AOT cache is published at exit (PowerShell)
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $jolt = Join-Path $env:GITHUB_WORKSPACE 'target\release\jolt.exe'
-          $root = Join-Path $env:RUNNER_TEMP 'aot-worker-ps'
+          $root = Join-Path $env:RUNNER_TEMP 'aot-publish-ps'
           $src = Join-Path $root 'proj\src\mylib'
           $cache = Join-Path $root 'cache'
           New-Item -ItemType Directory -Force -Path $src, $cache | Out-Null
@@ -179,7 +177,6 @@ jobs:
               -Value "(ns mylib.n$i) (defn f [] $i)"
           }
           $env:JOLT_AOT_CACHE = '1'
-          # the cold run publishes, so its worker has jobs to clean up after
           $env:JOLT_CACHE_DIR = $cache
           $env:JOLT_PROJ = (Join-Path $root 'proj') -replace '\\','/'
           # no string literals in the argument: Windows PowerShell 5.1 strips
@@ -188,16 +185,11 @@ jobs:
           $out = (& $jolt -e $prog 2>&1 | Out-String).Trim()
           Write-Host "run: $out"
           if ($out -ne '6') { throw "the cold run printed '$out'" }
-          $deadline = (Get-Date).AddSeconds(120)
-          while ((Get-ChildItem -Recurse -Path $cache -Filter 'aot-jobs-*.edn').Count -gt 0 -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 500
-          }
-          Start-Sleep -Seconds 1
           Get-ChildItem -Recurse -Path $cache | ForEach-Object { Write-Host $_.FullName }
-          $left = @(Get-ChildItem -Recurse -Path $cache -Filter 'aot-jobs-*')
+          $left = @(Get-ChildItem -Recurse -Path $cache -Filter '*.part*')
           $sos = @(Get-ChildItem -Recurse -Path $cache -Filter 'mylib.n*.so')
           foreach ($f in $left) { Write-Host "== $($f.FullName)"; Get-Content $f.FullName }
-          if ($left.Count -ne 0) { throw "the worker left $($left.Count) file(s) behind" }
+          if ($left.Count -ne 0) { throw "the run left $($left.Count) file(s) behind" }
           if ($sos.Count -lt 3) { throw "only $($sos.Count) of 3 namespaces were compiled" }
 
       # FileChannel.lock/tryLock between real Windows processes: LockFileEx on

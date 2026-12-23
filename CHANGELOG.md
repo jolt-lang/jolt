@@ -177,6 +177,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An edit to code a macro calls reaches the namespaces that use the macro.**
+  The AOT cache skips recompiling a namespace when only a function body changed
+  below it. It did so even when a macro, an `:inline` fn, a data reader, an
+  `assert-expr` method or a `^:const` init had called that function while the
+  namespace compiled, so the old expansion ran until the namespace itself was
+  edited. Such a namespace now depends on everything it requires, directly or
+  not. Others still skip the recompile.
+- **A changed return hint reaches cached callers.** With `^double` removed from
+  `f`, a cached `(/ (f 1) 0)` still answered `##Inf` instead of throwing. The
+  same went for a var's own type hint, `^:dynamic` and `^:redef`, and for a
+  dependency whose macros defined other vars than before.
+- **Code compiled against a var redefined at the REPL is not cached.** After an
+  `alter-var-root`, a `def` or an `ns-unmap` from outside a file load, requiring
+  a namespace that could see the change wrote it to the AOT cache, or loaded a
+  file compiled without it, and a later run got the wrong one.
+- **A tagged literal is the value its reader returned wherever it appears.**
+  Under a quote, or as a macro's argument, a loaded file had the call that would
+  make the value instead: `'#my/t 5` was `(my.ns/read-t (quote 5))`. A symbol or
+  collection a reader returns is now compiled as code, as on the JVM, a value
+  such as a date is made once per literal rather than on each evaluation, and
+  readers apply inside metadata, where `(def ^{:x #my/t 1} y 2)` did not compile.
+- Processes in containers that share an AOT cache directory no longer write to the
+  same temporary file, and temporary files a killed process left there are
+  removed after a day.
+- Namespaces loaded on two threads at once no longer mix up which file and form
+  each is loading.
 - **A failed `aset` in a `defnative` helper no longer aborts the process.** When
   its index did not fit an int, the helper freed the array its caller had lent
   it, and the caller freed it again. It throws "integer overflow", as an `aset`

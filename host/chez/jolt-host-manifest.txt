@@ -250,6 +250,7 @@ mutex-allocations
 name-frame-next!
 namespace-for
 note-resource-probe!
+note-user-code!
 ns-shaped-name?
 ns-source
 park-until-interrupt
@@ -283,6 +284,7 @@ rbt-present-tree
 rbt-present?
 rbt-without
 read-all-stdin
+reader-value-call
 real-nanos
 rec-type?
 record-ctor-key
@@ -387,6 +389,7 @@ unmark-loaded!
 update-vals
 var-dynamic?
 var-linked?
+var-of
 var-redefined?
 var-root-callable?
 volatile-deref

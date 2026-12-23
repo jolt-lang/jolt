@@ -225,6 +225,11 @@
     ;; a Class value inside quoted structure (a macro spliced (resolve 'C) under
     ;; a quote) reconstructs through the interner, like #inst/#uuid.
     (form-class-value? form) (str "(jolt-class-for " (chez-str-lit (form-class-value-name form)) ")")
+    ;; ...and so do a Var and a namespace, by name
+    (jolt.host/form-var-value? form)
+    (str "(jolt-var " (chez-str-lit (jolt.host/form-var-value-ns form)) " "
+         (chez-str-lit (jolt.host/form-var-value-name form)) ")")
+    (jolt.host/form-ns-value? form) (str "(intern-ns! " (chez-str-lit (jolt.host/form-ns-value-name form)) ")")
     (form-uuid? form) (str "(jolt-uuid-from-string " (chez-str-lit (form-uuid-source form)) ")")
     ;; ...and a quoted 1.5M builds its BigDecimal the same way (the :bigdec IR
     ;; leaf's emit). Without this arm the raw reader form went out as the datum:
@@ -277,6 +282,13 @@
                    (chez-str-lit (str "->" (subs tag (inc i)))) ")"
                    (apply str (map #(str " " (emit-quoted %)) (jolt.host/deftype-value-fields form)))
                    ")"))))
+
+;; A value a data reader made is made again by calling the reader on the form it
+;; was given.
+(defn- emit-quoted-reader-value [form]
+  (when-let [[rns rname inner] (jolt.host/reader-value-call form)]
+    (q-intern (str "((var-deref " (chez-str-lit rns) " " (chez-str-lit rname) ") "
+                   (emit-quoted inner) ")"))))
 
 ;; A java.util collection is a new one of its class holding the same elements,
 ;; which is what the JVM compiler makes of one: it embeds the object as its
@@ -392,7 +404,7 @@
         (q-intern (quoted-ctor-text form "jolt-list" (form-elements form))))
     (form-vec? form) (q-intern (quoted-ctor-text form "jolt-vector" (form-vec-items form)))
     (form-map? form) (with-quoted-meta form (emit-quoted-map (form-map-pairs form)))
-    :else (or (emit-quoted-sourced form) (emit-quoted-value form))))
+    :else (or (emit-quoted-reader-value form) (emit-quoted-sourced form) (emit-quoted-value form))))
 
 
 ;; Whether A and B quote to the same construction: (= (emit-quoted a)

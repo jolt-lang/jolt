@@ -927,6 +927,12 @@
     (pmap-fold (jolt-ns-interns desig)
                (lambda (k v acc) (jolt-assoc acc k v)) m)))
 
+;; What resolve, ns-resolve and find-var answer for the cell a name led to. A
+;; macro holding the var can call it or read its metadata.
+(define (ns-answer-var c)
+  (if (and c (var-cell-defined? c))
+      (begin (note-compile-input! (var-cell-ns c)) c)
+      jolt-nil))
 ;; resolve: an unqualified symbol resolves in the current ns then clojure.core; a
 ;; qualified one in its own ns. Returns the var iff genuinely defined, else nil —
 ;; never interns an empty cell (var-cell-lookup is non-creating).
@@ -949,7 +955,7 @@
                     ;; the implicit clojure.core refer — blocked by a :refer-clojure
                     ;; exclusion or an ns-unmap tombstone
                     (chez-core-refer-cell cns nm)))))
-    (if (and c (var-cell-defined? c)) c jolt-nil)))
+    (ns-answer-var c)))
 ;; (resolve sym) resolves globally; (resolve &env sym) additionally answers nil
 ;; when sym names a local in env (the &env map's keys) — a macro's resolve avoids
 ;; mistaking a local binding for a global var. schema's macros use the 2-arity.
@@ -973,7 +979,7 @@
           ((not (chez-ns-exists? sns))
            (throw-jvm (quote IllegalArgumentException) (string-append "No such namespace: " sns)))
           (else
-           (let ((c (var-cell-lookup sns nm))) (if (and c (var-cell-defined? c)) c jolt-nil))))))
+           (ns-answer-var (var-cell-lookup sns nm))))))
 
 ;; ns-unmap: clear the mapping — drop defined? and reset the root to unbound, so a
 ;; later resolve returns nil. Also records an 'unmapped tombstone in the refer table
@@ -985,6 +991,7 @@
     (when c (var-cell-defined?-set! c #f)
             (var-root-set! c (make-jolt-var-unbound (var-cell-ns c) (var-cell-name c))))
     (jolt-ns-resolve-bump! cns)
+    (note-var-edit! cns 'def)
     ;; tombstone: block resolution of this name in this ns via refers/all
     (jolt-with-mutex ns-map-mu
       (hashtable-set! (ns-sub-table/locked ns-refer-table cns) nm 'unmapped)))
@@ -1007,7 +1014,7 @@
                     (let ((ref (chez-resolve-refer cns nm)))
                       (and ref (var-cell-lookup (car ref) (cdr ref))))
                     (chez-core-refer-cell cns nm)))))
-    (if (and c (var-cell-defined? c)) c jolt-nil)))
+    (ns-answer-var c)))
 
 ;; remove-ns: drop the namespace from the registry AND its vars, so find-ns
 ;; (which also derives existence from the var-table) returns nil afterward.
@@ -1033,6 +1040,7 @@
                         ;; table is strong (rt.ss), and a re-def makes a new cell
                         (jolt-with-mutex var-linked-mu (hashtable-delete! var-linked-tbl c)))))
         (hashtable-keys var-table)))
+    (note-var-edit! nm 'removed)
     n))
 
 ;; --- Namespace.checkReplacement ---------------------------------------------
@@ -1549,6 +1557,7 @@
                 (new (apply jolt-invoke f cur args)))
            (check-meta-map new)
            (var-cell-meta-set! ref new)
+           (note-var-edit! (var-cell-ns ref) 'def)
            (var-meta-sync-macro! ref new)
            new))))
     ((jolt-builtin-ireference? ref)
@@ -1569,6 +1578,7 @@
      (jolt-with-meta-monitor ref
        (lambda ()
          (var-cell-meta-set! ref m)
+         (note-var-edit! (var-cell-ns ref) 'def)
          (var-meta-sync-macro! ref m)
          m)))
     ((jolt-builtin-ireference? ref)
@@ -1675,6 +1685,11 @@
       (if (and c (var-cell-defined? c)
                (not (jolt-var-unbound? (var-cell-root c))))
           c jolt-nil))))
+;; The analyzer's lookup: the var, bound or not, else nil.
+(def-var! "jolt.host" "var-of"
+  (lambda (ns name)
+    (let ((c (var-cell-lookup ns name)))
+      (if (and c (var-cell-defined? c)) c jolt-nil))))
 
 ;; --- printer patches ----------------------------------------------------------
 ;; A Namespace has no printer of its own on the JVM, so pr and print write

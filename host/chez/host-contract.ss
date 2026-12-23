@@ -696,7 +696,8 @@
          (items (seq->list nform))
          (head (car items))
          (args (cdr items))
-         (expander (hc-macro-root (hc-resolve-cell ctx head)))
+         (cell (hc-resolve-cell ctx head))
+         (expander (hc-macro-root cell))
          (amp-env (if (pair? maybe-env) (car maybe-env) (jolt-hash-map))))
     ;; A macro's two implicit parameters are invisible to its caller, so an arity
     ;; error names the DECLARED count: (m 1 2) on a one-param macro is (2), not
@@ -709,6 +710,7 @@
     (when (and (procedure? expander)
                (not (proc-accepts? expander (fx+ 2 (length args)))))
       (jolt-arity-error-name (jolt-proc-arity-name expander) (length args)))
+    (when cell (note-compile-input! (var-cell-ns cell)))
     (apply jolt-invoke expander (hc-form-sans-file nform) amp-env args)))
 
 ;; Classify a global (non-local) symbol reference against the var registry:
@@ -936,20 +938,23 @@
                (base (if (and (not nr) (hc-cell-jvm-long-ret? cell))
                          (jolt-assoc base hc-kw-jvm-long-ret #t)
                          base))
-               (base (if (hc-cell-inline-const? cell)
+               (const? (hc-cell-inline-const? cell))
+               (base (if const?
                          (jolt-assoc base hc-kw-const-val (var-cell-root cell))
                          base))
                ;; :inline / :inline-arities metadata, read live from the cell so
                ;; alter-meta! applied before the next caller compiles reaches it.
                (vm (var-cell-meta cell))
-               (inl (and vm (not (jolt-nil? vm)) (jolt-get vm hc-kw-inline jolt-nil)))
+               (inl (if (pmap? vm) (jolt-get vm hc-kw-inline jolt-nil) jolt-nil))
                (base (if (not (jolt-nil? inl))
                          (jolt-assoc base hc-kw-inline inl)
                          base))
-               (iar (and vm (not (jolt-nil? vm)) (jolt-get vm hc-kw-inline-arities jolt-nil)))
+               (iar (if (pmap? vm) (jolt-get vm hc-kw-inline-arities jolt-nil) jolt-nil))
                (base (if (not (jolt-nil? iar))
                          (jolt-assoc base hc-kw-inline-arities iar)
                          base)))
+          ;; both were computed by running CELL's namespace
+          (when (or const? (not (jolt-nil? inl))) (note-compile-input! (var-cell-ns cell)))
           ;; :private — a ^:private var of ANOTHER namespace, which the analyzer
           ;; refuses to reference ("var: a/hidden is not public"), as the JVM's
           ;; Compiler.resolveIn / isMacro do. (var a/hidden) still takes it.
@@ -1237,6 +1242,20 @@
                   jolt-nil))
             jolt-nil))
       jolt-nil))
+;; Values data readers made that have no code of their own, each with the reader's
+;; symbol and the form it was given: reader-value-call answers [ns name form],
+;; the call that makes the value again, or nil.
+(define hc-reader-values (make-weak-eq-hashtable))
+(define hc-reader-values-mu (make-mutex))
+(define hc-any-reader-value? #f)
+(define (hc-carry-reader-value! v rdr inner)
+  (jolt-with-mutex hc-reader-values-mu
+    (hashtable-set! hc-reader-values v (jolt-vector (symbol-t-ns rdr) (symbol-t-name rdr) inner)))
+  (set! hc-any-reader-value? #t))
+(define (hc-reader-value-call x)
+  (if hc-any-reader-value?
+      (jolt-with-mutex hc-reader-values-mu (hashtable-ref hc-reader-values x jolt-nil))
+      jolt-nil))
 ;; A java.util collection in a form, embedded by eval or a macro, answers the
 ;; class whose constructor rebuilds it (java/jutil-colls.ss); anything else nil.
 (define (hc-java-coll-value-class x) (or (jutil-rebuild-class x) jolt-nil))
@@ -1489,7 +1508,7 @@
 ;; A build emits each def once and caches a namespace's compiled unit on its
 ;; text, so its ids are the def's name and the literal's position: "". The
 ;; runtime spine can compile the same def again in one process (a REPL re-eval)
-;; and replays code an earlier process compiled (the AOT and per-form caches),
+;; and replays code an earlier process compiled (the AOT cache),
 ;; so a splice's guard must fail against any other body of the var: the salt is
 ;; a 60-bit digest of the node as printed. A redefinition with another body, or
 ;; the same source expanding differently because a macro changed, gets another
@@ -1789,6 +1808,7 @@
   (def-var! "jolt.host" "deftype-value-tag" hc-deftype-value-tag)
   (def-var! "jolt.host" "deftype-value-fields" hc-deftype-value-fields)
   (def-var! "jolt.host" "java-coll-value-class" hc-java-coll-value-class)
+  (def-var! "jolt.host" "reader-value-call" hc-reader-value-call)
   (def-var! "jolt.host" "java-coll-value-map?" hc-java-coll-value-map?)
   (def-var! "jolt.host" "java-coll-value-items" hc-java-coll-value-items)
   (def-var! "jolt.host" "record-ctor-key" hc-record-ctor-key)

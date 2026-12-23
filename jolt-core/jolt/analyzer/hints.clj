@@ -52,11 +52,10 @@
         (char? v) "java.lang.Character"
         :else nil))
 
-;; The var a :var node names, or nil: a namespace a state image restored has vars
-;; and no registry entry, which find-var refuses.
-(defn- node-var [node]
-  (let [ns (symbol (str (:ns node)))]
-    (when (find-ns ns) (find-var (symbol (name ns) (str (:name node)))))))
+;; The var a :var node names, or nil. What is read off it is in the namespace
+;; cache's surface (loader.ss aot-var-types): find-var would count as a program's
+;; own compile-time read.
+(defn- node-var [node] (jolt.host/var-of (str (:ns node)) (str (:name node))))
 (defn- var-meta [node] (meta (node-var node)))
 ;; a call to a var that does not inline to a primitive: an Object, or the
 ;; var's :tag

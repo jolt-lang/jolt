@@ -1,6 +1,6 @@
 ;; clojure.core — syntax tier. The control macros the compiler and every later
 ;; tier depend on (when/cond/and/or/...), expressed as defmacro. Loaded FIRST
-;; (before 00-kernel), interpreted, so the macros exist before any code that uses
+;; (before 00-kernel), so the macros exist before any code that uses
 ;; them is compiled — including the kernel tier, the self-hosted analyzer, and the
 ;; seq/coll tiers.
 ;;
@@ -10,9 +10,9 @@
 ;; anything defined later — those don't exist yet when this tier loads. Raw
 ;; fn*/let* (no destructuring) and no when/cond/and/or above their defmacros.
 ;;
-;; This tier's defns load interpreted and are recompiled by the staged pass
-;; (backend/recompile-defns!) once the analyzer is alive — same lifecycle as
-;; the defmacro expanders.
+;; The seed mint compiles this tier with the image's own analyzer
+;; (host/chez/bootstrap.ss), so an edit here takes effect in the image the
+;; mint writes, not in the one that compiled it.
 
 ;; zero?, pos? and neg? are the host's procedures (float.ss binds the vars before
 ;; any tier loads, on Chez and Gambit alike), so empty? below and the analyzer can
@@ -127,9 +127,9 @@
         (recur threaded (next forms)))
       x)))
 
-;; Forward declaration interns unbound vars (Clojure semantics). The interpreter
-;; resolves forward refs lazily either way, but the COMPILER classifies globals at
-;; compile time: without the var, a declared name that collides with a host root
+;; Forward declaration interns unbound vars (Clojure semantics). The analyzer
+;; classifies globals as it compiles each form:
+;; without the var, a declared name that collides with a host root
 ;; binding (parse, hash, …) would compile to the host fn instead of the var.
 (defmacro declare [& syms]
   `(do ~@(map (fn* [s] `(def ~(with-meta s (assoc (meta s) :declared true)))) syms)))
@@ -527,8 +527,8 @@
 
 ;; let desugars destructuring patterns to plain bindings (via destructure) so the
 ;; COMPILER sees only plain symbols — analyze-bindings rejects patterns as
-;; uncompilable, relying on this macro to have expanded them. (The interpreter
-;; could destructure let* directly, but the compiler can't.) let* is sequential, so
+;; uncompilable, relying on this macro to have expanded them.
+;; let* is sequential, so
 ;; a later init can reference an earlier destructured name. Splice via [~@..] so the
 ;; binding vector is a tuple form (destructure returns a pvec), not a pvec literal.
 (defmacro let [bindings & body]

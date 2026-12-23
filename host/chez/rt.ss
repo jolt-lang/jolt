@@ -2829,6 +2829,16 @@
 ;; not splice the old body. #f until then, so a root write pays one test.
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
+;; Two notes for the namespace cache (loader.ss, "what an artifact is good for"),
+;; which installs the hooks. note-var-edit!: a var of NS was given a new root ('root) or
+;; defined, unmapped, removed or given metadata ('def). note-compile-input!: a
+;; compile ran code of namespace NS, or read something that code computed; #f
+;; when whose code it was isn't known.
+(define var-edit-hook #f)
+(define compile-input-hook #f)
+(define (set-aot-hooks! edit input) (set! var-edit-hook edit) (set! compile-input-hook input))
+(define (note-var-edit! ns kind) (when var-edit-hook (var-edit-hook ns kind)))
+(define (note-compile-input! ns) (when compile-input-hook (compile-input-hook ns)))
 ;; Bumped when what a symbol in already-compiled source would expand or resolve
 ;; to changes: a macro's expander is replaced, a name is unmapped, a refer
 ;; points a name at another var or a def replaces one, a protocol or a type is
@@ -2947,7 +2957,9 @@
     (when (not (jolt-var-unbound? (var-cell-root c)))
       (jolt-with-mutex var-table-mu
         (hashtable-set! var-redefined-set (string-append ns "/" name) #t)))
-    (var-root-set! c v) (var-cell-defined?-set! c #t) c))
+    (var-root-set! c v) (var-cell-defined?-set! c #t)
+    (note-var-edit! ns 'def)
+    c))
 ;; A def whose form declared NO metadata. Same as def-var!, plus the half of the
 ;; :dynamic assignment def-var-with-meta! does from the other side: a def ASSIGNS
 ;; the flag from what it declared, so a plain (def *x* 2) over a
@@ -3037,7 +3049,9 @@
 ;; aot-replay-def-ordinals!): a build's pass 1 may then load from the cache and
 ;; still hand the emit walk a stamped program. #f, or #(file stamps) collecting
 ;; (ns name ord) for stamps against FILE.
-(define jolt-def-ordinal-sink (make-parameter #f))
+;; Per thread, like every parameter a load binds: namespaces load in parallel, and
+;; a parameter they shared was left holding whichever load restored it last.
+(define jolt-def-ordinal-sink (make-thread-parameter #f))
 (define (var-def-ordinal-stamp1! file ns name ord)
   (let ((sink (jolt-def-ordinal-sink)))
     (when (and sink (equal? file (vector-ref sink 0)))
@@ -3069,7 +3083,7 @@
 ;; whether that var was already defined before the load's first def of it. Only
 ;; NS is recorded — a require nested in the load defines another namespace's
 ;; vars for real, and the recompile will not load that namespace again.
-(define jolt-def-capture (make-parameter #f))
+(define jolt-def-capture (make-thread-parameter #f))
 (define (jolt-def-capture-note! cap ns name)
   (when (string=? ns (vector-ref cap 0))
     (let ((k (string-append ns "/" name)) (t (vector-ref cap 1)))
@@ -3112,14 +3126,14 @@
 (define (load-frame-file f) (vector-ref f 0))
 (define (load-frame-ord f) (vector-ref f 1))
 (define (load-frame-ns f) (vector-ref f 2))
-(define jolt-load-frames (make-parameter '()))
-(define jolt-form-ordinal (make-parameter #f))
+(define jolt-load-frames (make-thread-parameter '()))
+(define jolt-form-ordinal (make-thread-parameter #f))
 ;; While a build walk visits a loaded file: #(file ordinal settled later) for each
 ;; enclosing file's form that loaded it. A var the enclosing file defines after that
 ;; form was not visible to the loaded file, whatever the loaded file's own counter
 ;; says. A var that form itself defined has one ordinal however many files it named,
 ;; so those are told apart by file: SETTLED ran by now, LATER had not.
-(define jolt-form-outer-frames (make-parameter '()))
+(define jolt-form-outer-frames (make-thread-parameter '()))
 (define (var-def-visible-in-outer-frames? ns name)
   (let ((frames (jolt-form-outer-frames)))
     (or (null? frames)
@@ -3414,6 +3428,7 @@
   ;; first-def ordinal like def-var! does, so a build's emit walk replays the
   ;; same visibility window (see var-def-ordinals, above).
   (var-def-ordinal-set! ns name)
+  (note-var-edit! ns 'def)
   (let* ((k (string-append ns "/" name))
          (c (hashtable-ref var-table k #f)))
     (if c
@@ -4328,18 +4343,23 @@
 (define (jolt-dl-mark-of c)
   (jolt-with-mutex jolt-dl-marks-mu (hashtable-ref jolt-dl-marks c #f)))
 ;; The procedure the def stamped TOKEN made. A caller is compiled against it only
-;; while that def is the var's latest, and its cache key covers the callee's
-;; source, so a miss means the callee was redefined in this process after the
-;; caller was typed (on another thread, mid-compile) or before a cached caller
-;; first loaded: nothing it could call would be the fn it was typed against.
+;; while that def's procedure is the var's root, and its cache key covers the
+;; callee's source, so a miss means the callee was replaced in this process
+;; after the caller was typed (on another thread, mid-compile) or before a
+;; cached caller first loaded: nothing it could call would be the fn it was
+;; typed against. The cached one is recompiled (aot-stale-hook, loader.ss).
+(define aot-stale-hook #f)
+(define (set-aot-stale-hook! f) (set! aot-stale-hook f))
 (define (jolt-dl-root c token)
   (let ((e (jolt-dl-mark-of c)))
-    (if (and e (string=? (vector-ref e 0) token))
+    (if (and e (string=? (vector-ref e 0) token) (eq? (vector-ref e 1) (var-cell-root c)))
         (vector-ref e 1)
-        (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException"
+        (begin
+          (when aot-stale-hook (aot-stale-hook))
+          (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException"
                       (string-append "direct-linked code was compiled against a definition of "
                                      (var-cell-ns c) "/" (var-cell-name c)
-                                     " that has since been replaced; reload the namespace that calls it"))))))
+                                     " that has since been replaced; reload the namespace that calls it")))))))
 ;; The protocol PIC's receiver descriptor, open-coded (#1713): a record of the
 ;; jrec family -- a deftype or defrecord instance, whose exact type is one of the
 ;; per-arity children (records.ss define-jrec-family) or the zero-field base --
