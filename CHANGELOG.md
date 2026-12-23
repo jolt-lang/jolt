@@ -347,6 +347,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A local time that a daylight-saving change skips or repeats is the instant the
   JVM takes it for, in `SimpleDateFormat`, `GregorianCalendar` and `Date`: the
   later one when the clock went back, and moved on when it went forward.
+- **`Calendar` sets and reads its fields as the JVM's does.** Every field can be
+  set, where most did nothing, and the ones set last decide when they disagree.
+  `YEAR` counts in its era. Calendars compare, are equal by value and print as
+  `#inst`.
+- `TimeZone.inDaylightTime` is right for a zone whose standard offset changed,
+  and for Dublin and Casablanca, whose tz data counts winter as the change.
+- `(Date. y m d)` and `java.sql.Date` take a month outside 0-11 and carry it into
+  the year.
+- **`Period/between` with a negative or a borrowed day.** `2024-01-31` to
+  `2024-03-01` was `P1M-1D` for `P1M1D`, and a period of years going back mixed
+  signs. `Period.normalized` truncates toward zero.
+- **`LocalDateTime.toInstant`, `toEpochSecond` and `ofEpochSecond` use the offset
+  they are given.** They took every one for UTC, and `toInstant` dropped what is
+  below a millisecond.
+- **`Duration` and `Period` parse and print what the JDK's do.** A leading sign,
+  lower case, a comma and a fraction of up to nine digits are read, and a text
+  that does not match is a `DateTimeParseException`. `Duration.plus` and `minus`
+  take a unit, `dividedBy` takes a `Duration`, and a unit of estimated length is
+  refused.
+- `Duration/between` reads its end as the start's type and refuses a date.
+- **java.time arithmetic past a long or an int throws `ArithmeticException`**, as
+  `Instant.toEpochMilli` and `Date/from` do for an instant milliseconds cannot
+  hold. The results were BigInts.
+- `LocalDate/parse` and the other ISO parsers refuse the year `-0000`, and
+  `Instant.compareTo` a value that is no `Instant`.
 - `Calendar/WEEK_OF_YEAR`, `WEEK_OF_MONTH` and `DAY_OF_WEEK_IN_MONTH` read as 0.
 - A zone that tzdata has no abbreviation for prints as `GMT+04:00`, not `+04`, in
   `Date`'s string, `%tZ` and `z`.
