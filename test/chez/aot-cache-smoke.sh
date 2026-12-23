@@ -847,7 +847,7 @@ rm -rf "$cache_e" "$elib"
 # — while the consumer still reads the new value through the dep's var. A dep
 # that GAINS a macro is the case the assumption has to catch: the consumer's
 # cached artifact was compiled against an inert dep, so the hit is discarded and
-# recompiled after the dep loads (loader.ss aot-assumptions-hold?).
+# recompiled after the dep loads (loader.ss aot-check-assumed!).
 xlib="$(mktemp -d)"; mkdir -p "$xlib/src/xlib" "$xlib/src/xapp"
 printf '{:paths ["src"]}\n' > "$xlib/deps.edn"
 printf '(ns xlib.core)\n(defn v [] 1)\n' > "$xlib/src/xlib/core.clj"
