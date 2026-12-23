@@ -251,8 +251,7 @@
   (if (vector-ref (jhost-state self) 4) (sb-guarded (st self) (%sb-char-at st i)) (sb-char-at self i)))
 
 (define (render-piece x)
-  (cond ((jolt-nil? x) "null") ((char? x) (string x)) ((string? x) x)
-        (else (jolt-str-render-one x))))
+  (cond ((string? x) x) ((char? x) (string x)) (else (java-string-of x))))
 
 ;; Appendable.append text: append(x) renders x; append(csq,start,end) appends the
 ;; subsequence csq[start,end) (data.json's writer appends string runs this way).
@@ -260,9 +259,11 @@
 ;; csq.subSequence, whose range error is the StringIndexOutOfBounds; a builder's
 ;; append and insert check it themselves and raise the plain IndexOutOfBounds.
 (define (csq-range x start end who)
-  (let ((s (render-piece x)) (start (jnum->exact start)) (end (jnum->exact end)))
-    (jvm-range-check who (string-length s) start end)
-    (jolt-substr s start end)))
+  (if (and (string? x) (fixnum? start) (fixnum? end) (fx<=? 0 start end (string-length x)))
+      (jolt-substr x start end)
+      (let ((s (render-piece x)) (start (jnum->exact start)) (end (jnum->exact end)))
+        (jvm-range-check who (string-length s) start end)
+        (jolt-substr s start end))))
 (define (append-text x rest)
   (if (null? rest)
       (if (jsurr? x) x (render-piece x))   ; a unit, for the sink to pair
@@ -285,7 +286,7 @@
         ((char-array-arg? x) (char-array->string x))
         (else (render-piece x))))
 (define (sb-piece-range x a b who)
-  (if (char-array-arg? x)
+  (if (and (not (string? x)) (char-array-arg? x))
       (char-array-chunk x (jnum->exact a) (jnum->exact b) who)
       (csq-range x a b 'IndexOutOfBoundsException)))
 
@@ -313,8 +314,8 @@
 (define (sb-new-state args class)
   (cond ((null? args) (make-sb-state "" 16))
         ((jolt-nil? (car args)) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")))
-        ((and (number? (car args)) (exact? (car args)))
-         (let ((cap (jnum->exact (car args))))
+        ((and (integer? (car args)) (exact? (car args)) (not (jolt-bigint-print? (car args))))
+         (let ((cap (jolt-unchecked-int (car args))))
            (when (< cap 0) (throw-jvm 'NegativeArraySizeException (number->string cap)))
            (make-sb-state "" cap)))
         ;; StringBuilder(String) and StringBuilder(CharSequence)

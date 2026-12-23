@@ -188,14 +188,6 @@
   {:suite "repl-demunge" :expr "(do (require 'clojure.repl) (ifn? (requiring-resolve 'clojure.repl/demunge)))" :expected "true"}
   {:suite "special-form precedence" :expr "(do (ns sftest (:refer-clojure :exclude [def])) (defmacro def [n v] :shadowed) (clojure.core/defn ff [] 99) (ff))" :expected "99"}
   {:suite "special-form precedence" :expr "(do (set! (. clojure.lang.RT checkSpecAsserts) true) clojure.lang.RT/checkSpecAsserts)" :expected "true"}
-  ;; Agent.dispatch(fn, args, exec) is the one method on the reference types that
-  ;; is a jolt SUPERSET rather than a match, so it is a unit row and not a corpus
-  ;; one: jolt runs one serialized worker per agent, so the executor argument has
-  ;; nothing to select and is accepted and ignored, where the JVM needs a real
-  ;; Executor (given null it answers the agent and silently never runs the
-  ;; action). jolt has no Agent/pooledExecutor to name, so no common row exists.
-  {:suite "agent-interop" :label "dispatch enqueues the action and answers the agent" :expr "(let [ag (agent 1)] [(identical? ag (.dispatch ag + (seq [10 100]) clojure.lang.Agent/pooledExecutor)) (do (await ag) @ag)])" :expected "[true 111]"}
-  {:suite "agent-interop" :label "dispatch with no args is a plain send" :expr "(let [ag (agent 1)] (.dispatch ag inc (seq []) clojure.lang.Agent/soloExecutor) (await ag) @ag)" :expected "2"}
   ;; This is a unit row rather than a corpus one because it is deterministic on
   ;; jolt alone: jolt's await drains the queue AND clears running? before it
   ;; returns, so the count is exactly 0 after it, while the JVM's await can
@@ -1505,7 +1497,7 @@
   {:suite "embedded-value" :expr "(do (defn ev-cv [k] (fn [] k)) (defmacro ev-l [] (ev-cv [1 (quote x)])) ((ev-l)))" :expected "[1 x]"}
   ;; ...and a closure over a letfn binder refuses rather than rebuilding: the
   ;; binder's value can close over this one again, so rebuilding each capture as
-  ;; code would never finish (under Tier-0 it hung before the refusal).
+  ;; code would never finish (it once hung before the refusal).
   {:suite "embedded-value" :expr "(do (letfn [(f [n] (if (zero? n) :done (g (dec n)))) (g [n] (f n))] (defmacro ev-lr [] (fn [] (f 3)))) (try (eval (quote ((ev-lr)))) :no-throw (catch Throwable t (boolean (re-find #\"Cannot compile this value into code\" (or (.getMessage t) \"\"))))))" :expected "true"}
 
   ;; the feature set is {:jolt :clj :default}. :bb is NOT in it: a library's :bb

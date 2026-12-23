@@ -20,7 +20,7 @@
 ;; with a jhost arm that dispatches through host-tagged-methods.
 ;;
 ;; Loaded from rt.ss LAST (after natives-str.ss / records.ss): it extends
-;; record-method-dispatch and reuses jolt-str-render-one / jolt-re-pattern.
+;; record-method-dispatch and reuses jolt-str-piece / jolt-re-pattern.
 
 ;; ---- registries -------------------------------------------------------------
 (define class-statics-tbl (make-hashtable string-hash string=?))   ; "Class" -> (member-ht)
@@ -1711,8 +1711,7 @@
                        (loop (cdr xs)
                              (string-append acc (if first? "" ", ")
                                             (cond ((eq? (car xs) self) "(this Collection)")
-                                                  ((jolt-nil? (car xs)) "null")
-                                                  (else (jolt-str-render-one (car xs)))))
+                                                  (else (java-string-of (car xs)))))
                              #f)))
                  "]"))
 
@@ -2038,7 +2037,7 @@
      ;; Double.toString spells the non-finite values Infinity and NaN; the
      ;; ##Inf spelling is the reader's, which jolt-num->string renders for pr.
      ;; cl-format's ~f reads its digits off this.
-     (cond ((and (null? args) (flonum? n) (not (finite? n))) (jolt-str-render-one n))
+     (cond ((and (null? args) (flonum? n) (not (finite? n))) (jolt-str-piece n))
            ((null? args) (jolt-num->string n))
            ((and (exact? n) (integer? n))
             (let ((radix (jnum->exact (car args))))
@@ -2402,7 +2401,7 @@
                (fold-left (lambda (a c) (if (string=? a "") c (string-append a ", " c))) "" stale)
                (if (null? (cdr stale)) "class answers" "classes answer")
                (if (null? (cdr stale)) "claim is" "claims are")
-               (if coordinate (jolt-str-render-one coordinate) "the library")))
+               (if coordinate (jolt-str-piece coordinate) "the library")))
     ;; add-deps declares providers at run time, while other threads may be
     ;; claiming and settling
     (when (or (pair? kept) (pair? members))
@@ -2797,7 +2796,7 @@
   (define (message-of v)
     (cond ((jolt-ex-info-record? v)
            (let ((m (jolt-ex-info-record-message v)))
-             (and (not (jolt-nil? m)) (first-line (jolt-str-render-one m)))))
+             (and (not (jolt-nil? m)) (first-line (jolt-str-piece m)))))
           ((condition? v) (first-line (condition->message-string v)))
           (else #f)))
   (define (trim-period s)

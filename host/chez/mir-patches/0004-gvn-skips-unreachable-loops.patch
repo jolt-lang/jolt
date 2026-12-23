@@ -1,0 +1,48 @@
+GVN: skip a loop that removing a constant branch made unreachable.
+
+The pass drops a block once it has no input edges, but a loop header behind a
+removed branch still has its back edge. Its phis are then one-input copies, so
+r = r + c defines itself, and combining it with its own definition inserted
+insns for ever. Once an edge is removed, ask whether the entry still reaches
+the block.
+
+--- a/mir-gen.c
++++ b/mir-gen.c
+@@ -4346,6 +4346,7 @@
+   bb_insn_t bb_insn, mem_bb_insn, new_bb_insn, new_bb_insn2, next_bb_insn, expr_bb_insn;
+   MIR_reg_t temp_reg;
+   long gvn_insns_num = 0, ccp_insns_num = 0, deleted_branches_num = 0;
++  int edge_deleted_p = FALSE;
+   bitmap_t curr_available_mem = temp_bitmap, removed_mem = temp_bitmap3;
+   MIR_func_t func = curr_func_item->u.func;
+ 
+@@ -4357,7 +4358,20 @@
+   while (VARR_LENGTH (bb_t, worklist) != 0) {
+     bb = VARR_POP (bb_t, worklist);
+     DEBUG (2, { fprintf (debug_file, "  BB%lu:\n", (unsigned long) bb->index); });
+-    if (bb->index > 2 && DLIST_HEAD (in_edge_t, bb->in_edges) == NULL) {
++    int unreachable_p = bb->index > 2 && DLIST_HEAD (in_edge_t, bb->in_edges) == NULL;
++    if (!unreachable_p && bb->index > 2 && edge_deleted_p) {
++      /* An unreachable loop still has the back edge of its header. BBs come in reverse post order
++         and an unreachable one has lost its output edges, so an edge from an earlier BB is enough
++         and only a BB without one needs the search: */
++      edge_t e = DLIST_HEAD (in_edge_t, bb->in_edges);
++      while (e != NULL && e->src->rpost >= bb->rpost) e = DLIST_NEXT (in_edge_t, e);
++      if (e == NULL) {
++        bitmap_clear (temp_bitmap2);
++        unreachable_p
++          = !reachable_without_visiting_bb_p (gen_ctx, DLIST_HEAD (bb_t, curr_cfg->bbs), bb, NULL);
++      }
++    }
++    if (unreachable_p) {
+       /* Unreachable bb because of branch transformation: remove output edges
+          recursively as it shorten phis in successors and this creates more opportunity for
+          optimizations. But don't remove insns as their output can be used in unreachable loops
+@@ -4788,6 +4802,7 @@
+         print_bb_insn_value (gen_ctx, bb_insn);
+         if (MIR_any_branch_code_p (insn->code)) {
+           gen_assert (insn->code != MIR_SWITCH);
++          edge_deleted_p = TRUE;
+           if (val == 0) {
+             DEBUG (2, {
+               fprintf (debug_file, "  removing branch insn ");

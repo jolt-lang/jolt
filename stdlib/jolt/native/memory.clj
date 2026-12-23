@@ -291,11 +291,12 @@
                  n)))
 
 (defn- strip-ids
-  "Remove ids from every :live set in a checked body: parameters a helper only
-  borrowed are its caller's to free, even on the helper's error paths."
+  "Remove ids from every set of blocks to free in a checked body, :live and
+  :live-idx (an aset's failed index): parameters a helper only borrowed are its
+  caller's to free, even on the helper's error paths."
   [node ids]
   (cond
-    (map? node) (into {} (map (fn [[k v]] [k (if (= k :live) (set/difference v ids) (strip-ids v ids))]) node))
+    (map? node) (into {} (map (fn [[k v]] [k (if (#{:live :live-idx} k) (set/difference v ids) (strip-ids v ids))]) node))
     (vector? node) (mapv #(strip-ids % ids) node)
     :else node))
 

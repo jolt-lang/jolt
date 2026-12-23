@@ -4,3 +4,5 @@ test/chez/fixtures/zip/** -text
 # Chez kernel patches (ci/apply-chez-patches.sh): applied to LF sources, so
 # the bytes as written, on every platform
 host/chez/chez-patches/*.patch -text
+# MIR patches (host/chez/mir-source.sh): the same
+host/chez/mir-patches/*.patch -text

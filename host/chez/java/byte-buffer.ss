@@ -303,10 +303,10 @@
 ;; String is its own text; anything else is asked for its text at each read
 ;; (a StringBuilder's is its cached string, so that is no copy per read).
 (define (nb-live-char store k)
-  (let ((s (if (string? store) store (jolt-str-render-one store))))
+  (let ((s (jolt-str-piece store)))
     (if (fx<? k (string-length s)) (string-ref s k) (nb-ioobe))))
 (define (nb-live-substring store from to)
-  (let ((s (if (string? store) store (jolt-str-render-one store))))
+  (let ((s (jolt-str-piece store)))
     (if (fx<=? to (string-length s)) (substring s from to) (nb-ioobe))))
 (define (nb-ref b i)
   (let ((kind (nb-kind b)) (mode (nb-mode b)))
@@ -482,7 +482,7 @@
 (define (nb-char-seq-len x)
   (cond ((nb-host-array? x 'char) (nb-host-array-len x))
         ((string? x) (string-length x))
-        (else (string-length (jolt-str-render-one x)))))
+        (else (string-length (jolt-str-piece x)))))
 (register-class-statics! "java.nio.CharBuffer"
   (list
     (cons "allocate" nb-char-allocate)
@@ -1030,7 +1030,7 @@
       (cons "append" (lambda (b x)
                        (if (char? x)
                            (nb-put b x)
-                           (let ((s (jolt-str-render-one x))) (nb-put-string! b s 0 (string-length s))))))
+                           (let ((s (jolt-str-piece x))) (nb-put-string! b s 0 (string-length s))))))
       (cons "get" (case-lambda
                     ((b) (nb-char-get1 b))
                     ((b x) (nb-get b x))

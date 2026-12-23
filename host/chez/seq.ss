@@ -2073,9 +2073,15 @@
     ((pset? f) (let ((n (length args)))
                  (jolt-check-arity-1 (jolt-class-label f) n)
                  (apply jolt-get f args)))
-    ((jolt-transient? f) (let ((n (length args)))
-                           (jolt-check-arity-1or2 (jolt-class-label f) n)
-                           (apply jolt-get f args)))             ; a transient vec/map/set is callable on the JVM
+    ;; a transient invokes as its collection does: a vector as nth with exactly
+    ;; one arg, a map or set as get with 1 or 2
+    ((jolt-transient? f)
+     (let ((n (length args)))
+       (if (eq? (jolt-transient-shape f) 'vec)
+           (begin (jolt-check-arity-1 (jolt-class-label f) n)
+                  (jolt-nth f (pvec-key-index! (car args))))
+           (begin (jolt-check-arity-1or2 (jolt-class-label f) n)
+                  (apply jolt-get f args)))))
     ;; a record/reify implementing clojure.lang.IFn is callable: dispatch to its
     ;; inline `invoke` method with the value itself as the leading `this`.
     ((and (jrec? f) (find-method-any-protocol (jrec-rtag f) "invoke"))
@@ -2676,38 +2682,147 @@
 ;; behaves the same, and each resumed branch holds its own.
 ;;
 ;; Two states. Pending (N > 0): BUF holds the N-1 things the fold's own step
-;; pushed so far, newest first, and ORD a fun-mat. Its PROC builds the value
-;; from a base coll and that list, and its INIT is the first base, an empty coll
-;; of the value's shape (or into's target): a push is a cons, so a fold nobody
-;; else touches costs that. Built (N 0): BUF holds a persistent coll and ORD #f.
-;; Any op or read (a conj! included) builds a pending one in place first
+;; pushed so far as a runs list (below), newest first, and ORD a fun-mat. Its
+;; PROC builds the value from a base coll and that list, and its INIT is the
+;; first base, an empty coll of the value's shape (or into's target): a push is
+;; a cons, so a fold nobody else touches costs that. Built (N 0): BUF holds a
+;; persistent coll and ORD #f. Any op or read (a conj! included) builds a pending one in place first
 ;; (fun-coll!): both states hold the same value, so every holder still sees what
 ;; it saw, and from then on the fold steps as the JVM's does, on that coll.
 ;; persistent! never closes one, so a resumed branch can finish again.
 ;;
 ;; A map or set can come out far smaller than its source (a long lazy seq of few
 ;; keys), and the JVM's fold holds no more than the value. So a fun-mat with a
-;; BATCH flushes: once more than BATCH things are pending, and more than the
-;; base so far holds, the next push builds the base with PROC, which makes and
-;; closes a transient of its own and runs no user code but the keys' hash and
-;; equality, and starts a new list on it. A flush path-copies the base, so
-;; waiting for it to double keeps that copying in proportion to the elements,
-;; and what is pending is never more than the value or a batch. A
-;; pending transient keeps that base in its ACTIVE field (#t while it is INIT),
-;; which is truthy either way, as an active transient's is. The flush makes a
-;; new transient and changes no other, so a resumed branch still holds its own.
-(define fun-batch 4096)
-(define-record-type fun-mat (fields proc init batch) (nongenerative jolt-fun-mat-v2))
+;; BATCH flushes: once more things are pending than fun-limit allows, the
+;; next push builds the base with PROC, which makes and closes a transient of
+;; its own and runs no user code but the keys' hash and equality, and starts a
+;; new list on it. A pending transient keeps that base in its ACTIVE field (#t
+;; while it is INIT), which is truthy either way, as an active transient's is.
+;; The flush makes a new transient and changes no other, so a resumed branch
+;; still holds its own.
+;;
+;; What a fold gathers is a RUNS list, newest first: elements, and seq-runs, V
+;; from index I to its end. An element is a cons as it arrives, and every 32
+;; become a leaf-run, a fresh leaf that never changes (seal-run), so what is held
+;; is a vector's leaves rather than a cons an element, and an empty vector
+;; target takes those leaves as they are. A source's chunk is copied: resuming a
+;; continuation captured as map filled it fills it again. A map's fold packs its
+;; runs (pack-pairs) as k0 v0 k1 v1 ..., which lets the entries go.
+(define-record-type seq-run (fields v i) (nongenerative jolt-seq-run-v3))
+(define-record-type leaf-run (fields v) (nongenerative jolt-leaf-run-v1))
+(define-record-type pair-run (fields kvs) (nongenerative jolt-pair-run-v1))
+;; the first N of XS, newest first, as a vector oldest first
+(define (elems->vector xs n)
+  (let ((v (make-vector n)))
+    (let loop ((xs xs) (i (fx- n 1)))
+      (if (fx<? i 0)
+          v
+          (begin (vector-set! v i (car xs)) (loop (cdr xs) (fx- i 1)))))))
+;; RUNS with its first 32, all elements, as one run
+(define (seal-run runs pack)
+  (cons (pack-run pack (make-leaf-run (elems->vector runs pv-width))) (list-tail runs pv-width)))
+(define (pack-run pack r) (if pack (pack r) r))
+(define (run-count r)
+  (cond ((seq-run? r) (fx- (pvec-cnt (seq-run-v r)) (seq-run-i r)))
+        ((leaf-run? r) pv-width)
+        (else 1)))
+;; The leaf R is, a full one (or, with SHORT?, one of any length), for a vector
+;; to keep, or #f.
+(define (run-leaf r short?)
+  (cond ((leaf-run? r) (leaf-run-v r))
+        ((seq-run? r)
+         (let* ((v (seq-run-v r)) (n (pvec-cnt v)) (leaf (pvec-tail v)))
+           (and (fx=? (seq-run-i r) 0) (fx=? n (vector-length leaf))
+                (or short? (fx=? n pv-width))
+                (sa-vector-copy leaf))))
+        (else #f)))
+;; R, or its elements as a pair-run when each is an entry as [k v] is one
+(define (pack-pairs r)
+  (let ((v (cond ((leaf-run? r) (leaf-run-v r))
+                 ((and (fx=? (seq-run-i r) 0)
+                       (fx=? (pvec-cnt (seq-run-v r)) (vector-length (pvec-tail (seq-run-v r)))))
+                  (pvec-tail (seq-run-v r)))
+                 (else #f))))
+    (if (not v)
+        r
+        (let* ((n (vector-length v)) (kvs (make-vector (fx* 2 n))))
+          (let loop ((i 0))
+            (if (fx=? i n)
+                (make-pair-run kvs)
+                (let ((x (vector-ref v i)))
+                  (if (and (pvec? x) (fx=? (pvec-cnt x) 2) (fx=? (vector-length (pvec-tail x)) 2))
+                      (begin (vector-set! kvs (fx* 2 i) (vector-ref (pvec-tail x) 0))
+                             (vector-set! kvs (fx+ (fx* 2 i) 1) (vector-ref (pvec-tail x) 1))
+                             (loop (fx+ i 1)))
+                      r))))))))
+(define (pairs-put! t kvs)
+  (let ((n (vector-length kvs)))
+    (let loop ((i 0))
+      (when (fx<? i n)
+        (tmap-put! t (vector-ref kvs i) (vector-ref kvs (fx+ i 1)))
+        (loop (fx+ i 2))))))
+;; RUNS, newest first, as one flat vector, filled from the back.
+(define (runs->vector runs)
+  (let* ((n (fold-left (lambda (n r) (fx+ n (run-count r))) 0 runs))
+         (out (make-vector n)))
+    (let loop ((rs runs) (end n))
+      (if (null? rs)
+          out
+          (let ((r (car rs)))
+            (cond
+              ((seq-run? r)
+               (let* ((v (seq-run-v r)) (cnt (pvec-cnt v)) (at (fx- end (run-count r))))
+                 (let copy ((i (seq-run-i r)) (at at))
+                   (when (fx<? i cnt)
+                     (let-values (((leaf off) (pv-leaf-for v i)))
+                       (let ((m (fxmin (fx- (vector-length leaf) off) (fx- cnt i))))
+                         (sa-vector-copy-range! out at leaf off (fx+ off m))
+                         (copy (fx+ i m) (fx+ at m))))))
+                 (loop (cdr rs) at)))
+              ((leaf-run? r)
+               (let ((at (fx- end pv-width)))
+                 (sa-vector-copy-range! out at (leaf-run-v r) 0 pv-width)
+                 (loop (cdr rs) at)))
+              (else (vector-set! out (fx- end 1) r)
+                    (loop (cdr rs) (fx- end 1)))))))))
+;; RUNS, newest first, as a fresh vector, made after the fold, so a resumed fold
+;; builds its own. Runs that are all full leaves but the newest go in as the
+;; trie's own leaves; any others are copied flat and cut up again.
+(define (runs->pvec runs)
+  (let elems ((rs runs) (k 0))
+    (cond
+      ((and (pair? rs) (fx<? k pv-width) (not (leaf-run? (car rs))) (not (seq-run? (car rs)))) (elems (cdr rs) (fx+ k 1)))
+      (else
+       (let* ((run-tail (and (fx=? k 0) (pair? rs) (run-leaf (car rs) #t))))
+         (let loop ((rs (if run-tail (cdr rs) rs)) (leaves '()) (n 0))
+           (cond
+             ((null? rs)
+              (let* ((tail (or run-tail (elems->vector runs k))) (n (fx+ n (vector-length tail))))
+                (cond ((null? leaves) (mk-pvec n pv-bits pv-empty-node tail #f))
+                      ;; elements that ended on a leaf boundary: that leaf is the tail
+                      ((fx=? 0 (vector-length tail)) (make-pvec (runs->vector runs)))
+                      (else (let-values (((root shift) (pv-build-branches (list->vector leaves))))
+                              (mk-pvec n shift root tail #f))))))
+             ((run-leaf (car rs) #f)
+              => (lambda (leaf) (loop (cdr rs) (cons leaf leaves) (fx+ n pv-width))))
+             (else (make-pvec (runs->vector runs))))))))))
+;; How many elements may be pending over BASE. A flush copies what it touches of
+;; the base, for scattered keys all of it, so one costs up to a build of the
+;; base's size: at 4096 and a doubling base, set over 10k distinct elements was
+;; 1.4x a single build. The first waits for a batch, and the next ones for eight
+;; times the base.
+(define fun-batch 32768)
+(define (fun-limit base) (fxmax fun-batch (fx* 8 (jolt-count base))))
+(define-record-type fun-mat (fields proc init batch pack) (nongenerative jolt-fun-mat-v3))
 (define (make-fun-transient coll) (make-jolt-transient 'fun coll 0 #t #f))
 (define (make-fun-pending fm) (make-jolt-transient 'fun '() 1 #t fm))
 (define (fun-transient? t) (and (jolt-transient? t) (eq? (jolt-transient-kind t) 'fun)))
 (define (fun-pending? t) (fx>? (jolt-transient-n t) 0))
 (define (fun-pending-value t)
-  (let ((fm (jolt-transient-ord t)) (base (jolt-transient-active t)))
-    ((fun-mat-proc fm) (if (eq? base #t) (fun-mat-init fm) base) (jolt-transient-buf t))))
-(define (fun-pending-base-count t)
+  ((fun-mat-proc (jolt-transient-ord t)) (fun-pending-base t) (jolt-transient-buf t)))
+(define (fun-pending-base t)
   (let ((base (jolt-transient-active t)))
-    (jolt-count (if (eq? base #t) (fun-mat-init (jolt-transient-ord t)) base))))
+    (if (eq? base #t) (fun-mat-init (jolt-transient-ord t)) base)))
 (define (fun-coll! t)
   (if (fun-pending? t)
       (let ((c (fun-pending-value t)))
@@ -2732,78 +2847,70 @@
 ;; something that is none, which SLOW's own op refuses as the JVM's does).
 ;; (A built one's ORD is #f, so ORD being FM says it is pending on FM.)
 (define (fun-step fm push slow)
-  (let ((batch (fun-mat-batch fm)))
+  (let ((batch (fun-mat-batch fm)) (pack (fun-mat-pack fm)))
     (lambda (acc x)
-      (if (and (jolt-transient? acc) (eq? (jolt-transient-kind acc) 'fun)
-               (eq? (jolt-transient-ord acc) fm))
+      (if (and (jolt-transient? acc) (eq? (jolt-transient-ord acc) fm))
           (let ((n (jolt-transient-n acc)))
-            (if (and batch (fx>? n batch) (fx>? n (fun-pending-base-count acc)))
+            (if (and batch (fx>? n batch) (fx>? n (fun-limit (fun-pending-base acc))))
                 (make-jolt-transient 'fun (list (push x)) 2 (fun-pending-value acc) fm)
-                (make-jolt-transient 'fun (cons (push x) (jolt-transient-buf acc)) (fx+ n 1)
-                                     (jolt-transient-active acc) fm)))
+                (let ((runs (cons (push x) (jolt-transient-buf acc))))
+                  (make-jolt-transient 'fun (if (fx=? (fxand n pv-mask) 0) (seal-run runs pack) runs) (fx+ n 1)
+                                       (jolt-transient-active acc) fm))))
           (slow acc x)))))
 ;; Fold FROM so, and answer persistent! of what the fold answers: the JVM's
 ;; finish, which is its ClassCastException for a Reduced or any other answer a
 ;; source's own reduce gives.
 (define (fun-fold from fm push slow)
   (jolt-persistent! (jolt-reduce (fun-step fm push slow) (make-fun-pending fm) from)))
-;; A list, newest first, as a fresh vector oldest first, filled from the back
-;; with no reversed copy: what vec builds from a seq. The vector is made after
-;; the fold, so a resumed fold builds its own.
-(define (newest-first->pvec xs)
-  (let* ((n (length xs)) (v (make-vector n)))
-    (let loop ((xs xs) (i (fx- n 1)))
-      (when (pair? xs)
-        (vector-set! v i (car xs))
-        (loop (cdr xs) (fx- i 1))))
-    (make-pvec v)))
-;; TO with ITEMS (newest first) conj'ed on, built once: an empty vector target is
-;; the vector with to's meta, any other goes through a real transient, made now,
-;; when no user code is left to run.
-(define (into-items-build to items)
-  (if (and (pvec? to) (fx=? (pvec-count to) 0))
-      (meta-carry to (newest-first->pvec items))
-      (let ((t (jolt-transient-new to)))
-        (let loop ((xs (reverse items)))
-          (if (pair? xs) (begin (jolt-conj! t (car xs)) (loop (cdr xs)))))
-        (meta-carry to (jolt-persistent! t)))))
+;; A list of elements, newest first, as a fresh vector.
+(define (newest-first->pvec xs) (make-pvec (elems->vector xs (length xs))))
+;; TO with RUNS (newest first) conj'ed on, built once, when no user code is left
+;; to run: a vector as persistent! of a transient over TO builds it, a plain one.
+(define (into-items-build to runs)
+  (meta-carry to
+    (cond ((not (pvec? to)) (into-runs-fold to (reverse runs)))
+          ((fx=? (pvec-cnt to) 0) (runs->pvec runs))
+          (else (let ((v (runs->vector runs))) (pvec-append-plain to v (vector-length v)))))))
 ;; into's: the value is TO with the pushed elements conj'ed on, and the step for
 ;; a touched accumulator is conj!, as the JVM's rf. persistent! of it is into's
 ;; answer, to's meta included.
 (define (into-fun-mat to)
-  (make-fun-mat into-items-build to (and (or (pmap? to) (pset? to)) fun-batch)))
+  (make-fun-mat into-items-build to (and (or (pmap? to) (pset? to)) fun-batch) (and (pmap? to) pack-pairs)))
 (define (into-fun-identity x) x)
-;; A vector's PROC: the pushed list as a vector (BASE is the empty INIT; a
+;; A vector's PROC: the pushed runs as a vector (BASE is the empty INIT; a
 ;; vector keeps every element, so its fun-mat never flushes).
-(define (fun-items->pvec base items) (newest-first->pvec items))
-;; Does X drive its own reduce (IReduceInit, or a CollReduce impl of its own)?
+(define (fun-items->pvec base runs) (runs->pvec runs))
+;; Does X drive its own reduce (IReduceInit, or a program's CollReduce impl)?
 ;; Then that reduce, user code, is handed the accumulator, and so gets a fun
 ;; transient; any other source's fold is jolt's own, which never shows the
 ;; accumulator to user code, so it can gather onto a bare list.
 (define (self-reducing? x)
-  (and (or (jrec? x) (jreify? x))
-       (not (and (jrec? x) (jrec-plain? x)))
-       (or (iface-method x "reduce" 3) (user-coll-reduce x))
-       #t))
-;; A fold, newest first, onto a bare list: only for a source that does not
-;; drive its own reduce, so no user code sees the list.
-(define (gather-list from) (jolt-reduce (lambda (acc x) (cons x acc)) '() from))
-;; A seq runs user code only as it realizes (a lazy cell's thunk, the next
-;; chunk), never in an element already realized, and a realized chunk does not
-;; change. So a seq is gathered as its runs: each chunk (or the vector a vector
-;; seq walks) as one seq-run, V from index I to its end, and any other cell's
-;; element as itself, newest first. That costs a cons a chunk where gathering
-;; element by element costs one an element, and the runs are replayed after, when no
-;; user code is left to run. Resuming a continuation captured in a thunk carries
-;; on with the list as it was then.
-(define-record-type seq-run (fields v i) (nongenerative jolt-seq-run-v1))
+  (or (and (or (jrec? x) (jreify? x))
+           (not (and (jrec? x) (jrec-plain? x)))
+           (iface-method x "reduce" 3)
+           #t)
+      (and (user-coll-reduce x) #t)))
+;; Gather FROM, a source that does not drive its own reduce (so no user code
+;; sees the list), as runs, newest first. A seq runs user code only as it
+;; realizes (a lazy cell's thunk, the next chunk), never in an element already
+;; realized, and a realized chunk does not change, so a chunk (or the vector a
+;; vector seq walks) is a run as it stands. Resuming a continuation captured in
+;; a thunk carries on with the list as it was then.
+(define (gather-runs from)
+  (if (seq-source? from)
+      (seq-gather-runs (jolt-seq from))
+      (jolt-reduce (lambda (acc x) (cons x acc)) '() from)))
 (define (seq-gather-runs s)
-  (let loop ((s s) (acc '()))
+  (let loop ((s s) (acc '()) (k 1))         ; k: the next element's place in its leaf
     (cond ((jolt-nil? s) acc)
           ((and (cseq? s) (cseq-cvec s))
            (let ((acc (cons (make-seq-run (cseq-cvec s) (cseq-ci s)) acc)) (cr (cseq-crest s)))
-             (if cr (loop (jolt-seq cr) acc) acc)))
-          (else (loop (seq-step s) (cons (seq-first s) acc))))))
+             (if cr (loop (jolt-seq cr) acc 1) acc)))
+          (else
+           (let ((acc (cons (seq-first s) acc)))
+             (if (fx=? k pv-width)
+                 (loop (seq-step s) (seal-run acc #f) 1)
+                 (loop (seq-step s) acc (fx+ k 1))))))))
 ;; Fold F over RUNS, oldest first: elements, and seq-runs a chunk at a time.
 ;; F is a conj that never answers a Reduced.
 (define (runs-reduce f acc runs)
@@ -2812,49 +2919,68 @@
         acc
         (let ((r (car rs)))
           (loop (cdr rs)
-                (cond ((not (seq-run? r)) (f acc r))
+                (cond ((leaf-run? r) (jolt-reduce f acc (make-pvec (leaf-run-v r))))
+                      ((not (seq-run? r)) (f acc r))
                       ((fx=? (seq-run-i r) 0) (jolt-reduce f acc (seq-run-v r)))
                       (else (vec-reduce f acc (seq-run-v r) (seq-run-i r)))))))))
+(define (runs-for-each f runs)
+  (unless (null? runs)
+    (let ((r (car runs)))
+      (define (leaf-each leaf off end)
+        (do ((j off (fx+ j 1))) ((fx>=? j end)) (f (vector-ref leaf j))))
+      (cond
+        ((seq-run? r)
+         (let* ((v (seq-run-v r)) (n (pvec-cnt v)))
+           (let outer ((i (seq-run-i r)))
+             (when (fx<? i n)
+               (let-values (((leaf off) (pv-leaf-for v i)))
+                 (let ((m (fxmin (fx- (vector-length leaf) off) (fx- n i))))
+                   (leaf-each leaf off (fx+ off m))
+                   (outer (fx+ i m))))))))
+        ((leaf-run? r) (leaf-each (leaf-run-v r) 0 pv-width))
+        (else (f r))))
+    (runs-for-each f (cdr runs))))
 (define (seq-source? x) (or (cseq? x) (jolt-lazyseq? x) (lazy-src? x)))
-;; Gather FROM, a source that does not drive its own reduce, for a build after
-;; the fold: its elements oldest first, as a runs list (a seq's runs).
-(define (into-gather from)
-  (reverse (if (seq-source? from) (seq-gather-runs (jolt-seq from)) (gather-list from))))
 ;; Gather FROM so for a value that can be far smaller than it (a map or a set),
-;; and answer (FOLD base runs): whenever fun-batch elements are pending, and as
-;; many as BASE holds (so the copying a flush does is amortized over BASE
-;; doubling), FOLD builds the next BASE from the last and those runs, oldest
-;; first, through a
+;; each run through PACK if it is not #f, and answer (FOLD base runs): whenever (LIMIT base) elements are pending, FOLD
+;; builds the next BASE from the last and those runs, oldest first, through a
 ;; transient it makes and closes, running no user code but the keys' hash and
-;; equality, so the gather holds no more than the value and a batch, as the
-;; JVM's transient fold does. The loop's state is immutable, so a resumed
-;; continuation carries on from the base and runs it captured.
-(define (gather-limit base) (fxmax fun-batch (jolt-count base)))
-(define (gather-fold from base fold)
+;; equality. The loop's state is immutable, so a resumed continuation carries on
+;; from the base and runs it captured.
+(define (gather-fold from base limit-of pack fold)
   (if (seq-source? from)
-      (let loop ((s (jolt-seq from)) (acc '()) (n 0) (base base) (limit (gather-limit base)))
+      (let loop ((s (jolt-seq from)) (acc '()) (n 0) (k 1) (base base) (limit (limit-of base)))
         (cond ((fx>=? n limit)
-               (let ((base (fold base (reverse acc)))) (loop s '() 0 base (gather-limit base))))
+               (let ((base (fold base (reverse acc)))) (loop s '() 0 1 base (limit-of base))))
               ((jolt-nil? s) (fold base (reverse acc)))
               ((and (cseq? s) (cseq-cvec s))
                (let* ((v (cseq-cvec s)) (i (cseq-ci s))
-                      (acc (cons (make-seq-run v i) acc))
+                      (acc (cons (pack-run pack (make-seq-run v i)) acc))
                       (n (fx+ n (fx- (pvec-cnt v) i)))
                       (cr (cseq-crest s)))
-                 (if cr (loop (jolt-seq cr) acc n base limit) (fold base (reverse acc)))))
-              (else (loop (seq-step s) (cons (seq-first s) acc) (fx+ n 1) base limit))))
+                 (if cr (loop (jolt-seq cr) acc n 1 base limit) (fold base (reverse acc)))))
+              (else
+               (let ((acc (cons (seq-first s) acc)))
+                 (if (fx=? k pv-width)
+                     (loop (seq-step s) (seal-run acc pack) (fx+ n 1) 1 base limit)
+                     (loop (seq-step s) acc (fx+ n 1) (fx+ k 1) base limit))))))
       (let ((g (jolt-reduce (lambda (g x)
-                              (if (fx>=? (gather-n g) (gather-limit-of g))
+                              (if (fx>=? (gather-n g) (gather-limit-n g))
                                   (let ((base (fold (gather-base g) (reverse (gather-items g)))))
-                                    (make-gather (list x) 1 base (gather-limit base)))
+                                    (make-gather (list x) 1 base (limit-of base)))
                                   (make-gather (cons x (gather-items g)) (fx+ (gather-n g) 1)
-                                               (gather-base g) (gather-limit-of g))))
-                            (make-gather '() 0 base (gather-limit base)) from)))
+                                               (gather-base g) (gather-limit-n g))))
+                            (make-gather '() 0 base (limit-of base)) from)))
         (fold (gather-base g) (reverse (gather-items g))))))
-(define-record-type gather (fields items n base limit-of) (nongenerative jolt-gather-v2))
-;; into's FOLD for a map or set: the runs conj'ed onto BASE.
+(define-record-type gather (fields items n base limit-n) (nongenerative jolt-gather-v2))
+;; into's FOLD for a map or set: the runs conj'ed onto BASE, through a transient
+;; no one else can reach, so each write skips conj!'s checks.
 (define (into-runs-fold base runs)
-  (jolt-persistent! (runs-reduce jolt-conj! (jolt-transient-new base) runs)))
+  (let ((t (jolt-transient-new base)))
+    (if (pmap? base)
+        (runs-for-each (lambda (x) (if (pair-run? x) (pairs-put! t (pair-run-kvs x)) (tmap-conj-entry! t x))) runs)
+        (runs-for-each (lambda (x) (tset-put! t x)) runs))
+    (jolt-persistent! t)))
 ;; A source whose fold runs no code but the conj!: a realized collection held
 ;; in place, or a seq over one -- a vector's (a cseqv with no chunk rest after
 ;; it) or one that knows its count (a cseqn: a list, an array's, a string's,
@@ -2865,6 +2991,13 @@
   (or (pvec? from) (pmap? from) (pset? from) (string? from) (jolt-nil? from)
       (empty-list-t? from) (cseqn? from)
       (and (cseqv? from) (not (cseqv-crest from)))))
+;; the elements of a seq that knows its count
+(define (cseqn->vector s)
+  (let* ((n (cseqn-cnt s)) (v (make-vector n)))
+    (let loop ((i 0) (s s))
+      (if (fx<? i n)
+          (begin (vector-set! v i (seq-first s)) (loop (fx+ i 1) (seq-step s)))
+          v))))
 (define (jolt-into to from)
   (cond
     ;; a plain vector taking a source that is all tail (<= 32 elements): copy
@@ -2900,14 +3033,19 @@
     ;; only an editable collection is built through a transient; anything else
     ;; (PersistentQueue, sorted colls, seqs) folds through conj, like RT's
     ;; instanceof IEditableCollection split. A source that can run user code
-    ;; mid-fold is gathered first (into-gather; in batches, gather-fold, for a
+    ;; mid-fold is gathered first (gather-runs; in batches, gather-fold, for a
     ;; map or set), or one driving its own reduce folds onto a fun transient.
     ((or (pvec? to) (pmap? to) (pset? to))
-     (if (into-inert-source? from)
-         (meta-carry to (jolt-persistent! (jolt-reduce jolt-conj! (jolt-transient-new to) from)))
-         (cond ((self-reducing? from) (fun-fold from (into-fun-mat to) into-fun-identity jolt-conj!))
-               ((pvec? to) (meta-carry to (into-runs-fold to (into-gather from))))
-               (else (meta-carry to (gather-fold from to into-runs-fold))))))
+     (cond ((self-reducing? from) (fun-fold from (into-fun-mat to) into-fun-identity jolt-conj!))
+           ;; a seq that knows its count, onto a vector: its elements in one
+           ;; vector of that length
+           ((and (pvec? to) (cseqn? from))
+            (let ((v (cseqn->vector from)))
+              (meta-carry to (if (fx=? (pvec-cnt to) 0) (make-pvec v) (pvec-append-plain to v (vector-length v))))))
+           ((into-inert-source? from)
+            (meta-carry to (jolt-persistent! (jolt-reduce jolt-conj! (jolt-transient-new to) from))))
+           ((pvec? to) (into-items-build to (gather-runs from)))
+           (else (meta-carry to (gather-fold from to fun-limit (and (pmap? to) pack-pairs) into-runs-fold)))))
     ;; a sorted coll takes the whole source in one :conj call, which sorts and
     ;; bulk-loads it (host-table.ss "many entries at once") instead of walking
     ;; the tree once per element; the result is the same as conj after conj
@@ -2921,21 +3059,38 @@
 ;; entries, promoted to a hash map by the 9th distinct key whatever the key
 ;; type — and so does this, through the same transient (transients.ss, bound by
 ;; call time). Duplicate keys keep their first position with the later value.
+;; Keys or values that can run user code as they realize are gathered first and
+;; built in batches, as gather-fold does for one source.
 (define (jolt-zipmap ks vs)
-  (let ((t (jolt-transient-new empty-pmap)))
-    (if (and (pvec? ks) (pvec? vs))
-        ;; two vectors index straight into their tries — no seq cell per step
-        (let ((n (fxmin (pvec-count ks) (pvec-count vs))))
-          (let loop ((i 0))
-            (when (fx<? i n)
-              (tmap-put! t (pvec-nth-d ks i jolt-nil) (pvec-nth-d vs i jolt-nil))
-              (loop (fx+ i 1)))))
-        (let loop ((ks (jolt-seq ks)) (vs (jolt-seq vs)))
-          (unless (or (jolt-nil? ks) (jolt-nil? vs))
-            (tmap-put! t (seq-first ks) (seq-first vs))
-            (loop (seq-step ks) (seq-step vs)))))
-    (jolt-persistent! t)))
-
+  (define (direct walk!) (let ((t (jolt-transient-new empty-pmap))) (walk! t) (jolt-persistent! t)))
+  (cond
+    ((and (pvec? ks) (pvec? vs))
+     ;; two vectors index straight into their tries — no seq cell per step
+     (direct
+       (lambda (t)
+         (let ((n (fxmin (pvec-count ks) (pvec-count vs))))
+           (let loop ((i 0))
+             (when (fx<? i n)
+               (tmap-put! t (pvec-nth-d ks i jolt-nil) (pvec-nth-d vs i jolt-nil))
+               (loop (fx+ i 1))))))))
+    ((and (into-inert-source? ks) (into-inert-source? vs))
+     (direct
+       (lambda (t)
+         (let loop ((ks (jolt-seq ks)) (vs (jolt-seq vs)))
+           (unless (or (jolt-nil? ks) (jolt-nil? vs))
+             (tmap-put! t (seq-first ks) (seq-first vs))
+             (loop (seq-step ks) (seq-step vs)))))))
+    (else
+     ;; RUNS: pair-runs, newest first; KVS: J pairs since, v k v k ..., newest first
+     (let loop ((ks (jolt-seq ks)) (vs (jolt-seq vs)) (kvs '()) (j 0) (runs '()) (n 0) (base empty-pmap) (limit fun-batch))
+       (define (close) (if (fx=? j 0) runs (cons (make-pair-run (elems->vector kvs (fx* 2 j))) runs)))
+       (cond ((or (jolt-nil? ks) (jolt-nil? vs)) (into-runs-fold base (reverse (close))))
+             ((fx=? j pv-width) (loop ks vs '() 0 (close) (fx+ n j) base limit))
+             ((fx>=? n limit)
+              (let ((base (into-runs-fold base (reverse runs)))) (loop ks vs kvs j '() 0 base (fun-limit base))))
+             (else
+              (let ((kvs (cons (seq-first vs) (cons (seq-first ks) kvs))))
+                (loop (seq-step ks) (seq-step vs) kvs (fx+ j 1) runs n base limit))))))))
 ;; reduce-kv — the JVM's IKVReduce. A map folds its entries in place (no entry
 ;; objects, no seq cells) and a vector its index/element pairs; `reduced` stops
 ;; either. A deftype/reify declaring clojure.lang.IKVReduce drives its own
@@ -2994,6 +3149,37 @@
                                         (let ((r (step acc (caar al) (cdar al))))
                                           (if (jolt-reduced? r) r (cl (cdr al) r))))))))
                       (if (jolt-reduced? r) r (loop (hamt-uxor rem low) di (fx- ni 1) r))))))))))
+;; M with its values replaced by VALS, in the walk's order (update-vals): the
+;; same nodes and keys, so nothing is hashed.
+(define (pmap-with-vals m vals)
+  (define (next!) (let ((v (car vals))) (set! vals (cdr vals)) v))
+  (define (node-vals node)
+    (let* ((dm (hnode-dmap node)) (nm (hnode-nmap node)) (arr (vector-copy (hnode-arr node))))
+      (let loop ((rem (hamt-ior dm nm)) (di 0) (ni (fx- (vector-length arr) 1)))
+        (if (hamt-u=? 0 rem)
+            (make-hnode dm nm arr)
+            (let ((low (hamt-ulow-bit rem)))
+              (cond ((hamt-uentry? dm low)
+                     (vector-set! arr (fx+ di 1) (next!))
+                     (loop (hamt-uxor rem low) (fx+ di 2) ni))
+                    (else
+                     (let ((b (vector-ref arr ni)))
+                       (vector-set! arr ni
+                         (if (hnode? b)
+                             (node-vals b)
+                             (make-hcoll (hcoll-hash b)
+                               (let cl ((al (hcoll-alist b)))
+                                 (if (null? al) '() (let ((e (cons (caar al) (next!)))) (cons e (cl (cdr al)))))))))
+                       (loop (hamt-uxor rem low) di (fx- ni 1))))))))))
+  (let ((root (pmap-root m)))
+    (make-pmap (if (hnode? root)
+                   (node-vals root)
+                   (let ((v (vector-copy root)))
+                     (let loop ((i 1))
+                       (if (fx<? i (vector-length v))
+                           (begin (vector-set! v i (next!)) (loop (fx+ i 2)))
+                           v))))
+               (pmap-cnt m))))
 ;; partial, as pmap-kv-reduce
 (define (vec-kv-reduce v f init)
   (let ((step (kv-step f)) (n (pvec-count v)))
@@ -3038,6 +3224,8 @@
     ;; the JVM's Object arm is a reduce over the entries, so a CollReduce impl
     ;; drives it, its answer reduce-kv's; core's maps reduce themselves
     ((and (not (pmap? coll)) (not (htable-sorted-map? coll)) (user-coll-reduce coll)) => (lambda (m) (jolt-invoke m coll (entry-kv-step f) init)))
+    ;; and so does a type's own reduce (IReduceInit)
+    ((iface-method coll "reduce" 3) => (lambda (m) (jolt-invoke m coll (entry-kv-step f) init)))
     (else (jolt-reduce-kv-fold f init coll))))
 ;; f over a source's elements as entries: a java.util.Map$Entry's key and value,
 ;; or the ClassCastException of that cast for anything else (a vector included).
@@ -3052,6 +3240,8 @@
 (define (jolt-reduce-kv-fold f init coll)
   (cond
     ((pmap? coll) (reduce-finish (fx=? 0 (pmap-cnt coll)) init (pmap-kv-reduce coll f init)))
+    ;; a map entry is no IKVReduce: its key and value are reduced as entries
+    ((jolt-map-entry? coll) (jolt-reduce (entry-kv-step f) init coll))
     ((pvec? coll) (reduce-finish (fx=? 0 (pvec-count coll)) init (vec-kv-reduce coll f init)))
     ((jolt-nil? coll) init)
     ;; a plain defrecord folds its slots, then its extension map, with

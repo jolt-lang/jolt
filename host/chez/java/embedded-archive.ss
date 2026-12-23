@@ -10,14 +10,14 @@
 ;; "jar:file:jolt-embedded-resources.jar" with or without a "!/..." tail names it;
 ;; any other URI is another archive, which no provider here serves.
 (define (embedded-file-system-key uri)
-  (let ((s (jolt-str-render-one uri)))
+  (let ((s (jolt-str-piece uri)))
     (and (or (string=? s embedded-file-system-uri)
              (embedded-string-prefix? (string-append embedded-file-system-uri "!/") s))
          embedded-file-system-uri)))
 (define (embedded-file-system-key! uri)
   (or (embedded-file-system-key uri)
       (zip-throw "java.nio.file.ProviderNotFoundException"
-                 (string-append "Provider not installed for " (jolt-str-render-one uri)))))
+                 (string-append "Provider not installed for " (jolt-str-piece uri)))))
 
 (define (embedded-file-system-ensure-open fs)
   (unless (vector-ref (jhost-state fs) 0)
@@ -90,7 +90,7 @@
   (uri-ctor (string-append embedded-file-system-uri "!" (embedded-uri-encode (embedded-nio-key path)))))
 (define (embedded-uri->path uri)
   (let* ((fs (embedded-file-system-get uri))
-         (s (jolt-str-render-one uri))
+         (s (jolt-str-piece uri))
          (bang (let find ((i 0))
                  (cond ((>= i (string-length s)) #f)
                        ((char=? (string-ref s i) #\!) i)
