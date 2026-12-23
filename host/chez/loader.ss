@@ -173,6 +173,7 @@
                                          (if orig-msg (string-append ": " orig-msg) ""))))
                 (jolt-throw
                   (jolt-ex-info msg (jolt-hash-map (keyword #f "tag") tag-kw) orig)))))
+    (note-compile-input! #f)
     (jolt-invoke rfn inner)))
 
 ;; The reader FUNCTION for a *data-readers* value: a fn as-is, a var's root, or a
@@ -1148,6 +1149,19 @@
   (when (getenv "JOLT_DEBUG")
     (display (string-append "[jolt.aot] " msg "\n") (current-error-port))))
 
+;; --- what an artifact is good for ----------------------------------------------
+;; The key covers everything whose behaviour the compile could have observed, and
+;; an artifact is published or served only while the live namespaces it was, or
+;; would be, compiled against match their sources. Three parts:
+;;   - a compile that ran user code (a macro, an :inline fn, a data reader, #=) or
+;;     read a value one computed (^:const) can have observed anything loaded, so
+;;     its key folds its whole dependency closure (aot-note-user-code!);
+;;   - any other compile saw only its deps' compile-time surface, so an edit to a
+;;     body below it leaves its key alone (narrowing, below);
+;;   - a namespace edited from outside a namespace load, at a REPL say, matches no
+;;     source: consumers that could see the edit are compiled for this process
+;;     and not cached (aot-note-edit!).
+;;
 ;; --- compile-time relevance (AOT key narrowing) -------------------------------
 ;; A namespace's fasl bakes in what its DEPENDENCIES contributed at COMPILE
 ;; time: macro expansions, record/protocol registrations, and the files a macro
@@ -1179,15 +1193,17 @@
 ;; edited dependency has no `.ct` for its new source hash yet — the moment the
 ;; narrowing would help most, the flag is unknown. The consumer's own sidecar
 ;; (`<base-for-own>.cti`) records which of its direct deps were folded by surface
-;; when it was compiled, and the surface each had. A dep with a missing flag that
+;; when it was compiled, and the surface each had, or that its compile ran user
+;; code and folds them all whole ("#full"). A dep with a missing flag that
 ;; appears there is assumed to have that surface still (the key stays stable
-;; across the edit), and a HIT is then verified after the artifact's own
-;; requires have loaded the deps: every assumed dep must now be inert with the
-;; recorded surface, or the artifact was compiled against a dependency whose
-;; compile-time surface has since moved (gained/lost a var, macro, record, …)
-;; and is discarded and recompiled from source. So an edit to an inert namespace
-;; recompiles that namespace alone; an edit that changes a compile-time surface
-;; invalidates its consumers exactly as before.
+;; across the edit). A flag that is there can be out of date too: a dep's macros
+;; can define other vars than they did, with its own source untouched. So a HIT
+;; checks every dep folded by surface once the artifact's own requires have
+;; loaded it and before the artifact runs anything else (aot-check-assumed!):
+;; one whose compile-time surface has moved (gained/lost a var, macro, record,
+;; …) has the artifact discarded and recompiled from source. So an edit to an
+;; inert namespace recompiles that namespace alone; an edit that changes a
+;; compile-time surface invalidates its consumers exactly as before.
 ;;
 ;; The one compile-time state a namespace can change that is NOT local to it is a
 ;; data reader: the fn runs while READING a source, so its code is baked into the
@@ -1205,28 +1221,85 @@
        (not (hc-compiler-direct-linking?))
        (not (ldr-build-aot-cache?))))
 (define (aot-ct-sidecar base) (string-append base ".ct"))
-;; The var names a namespace interns, with the private flag (a consumer's
-;; reference to a private var does not compile), as one hex digest. Asked after
-;; the capture load, so it is what the namespace's top levels defined.
+;; The var names a namespace interns, with what a caller's compile reads off each:
+;; whether it is private, dynamic or ^:redef, and the types it declares. One hex
+;; digest, asked after the capture load, so it is what the top levels defined.
+;; the var's own :tag and :jolt/num-ret, and each tagged arglist's arity and tag
+(define aot-kw-arglists (keyword #f "arglists"))
+(define aot-kw-tag (keyword #f "tag"))
+(define aot-kw-num-ret (keyword "jolt" "num-ret"))
+(define (aot-var-types c)
+  (define (tag-text m k)
+    (let ((t (if (pmap? m) (jolt-get m k jolt-nil) jolt-nil)))
+      (if (jolt-nil? t) "" (string-append " " (jolt-pr-str t)))))
+  (let* ((m (var-cell-meta c))
+         (al (if (pmap? m) (jolt-get m aot-kw-arglists jolt-nil) jolt-nil)))
+    (string-append
+      (tag-text m aot-kw-tag) (tag-text m aot-kw-num-ret)
+      (if (or (jolt-nil? al) (not (jolt-sequential? al)))
+          ""
+          (apply string-append
+                 (map (lambda (v)
+                        (let ((t (tag-text (jolt-meta v) aot-kw-tag)))
+                          (if (string=? t "") "" (string-append " /" (number->string (jolt-count v)) t))))
+                      (seq->list al)))))))
 (define (aot-ns-surface name)
   (let ((names (sort string<?
                      (fold-left (lambda (acc c)
                                   (if (var-cell-defined? c)
                                       (cons (string-append (var-cell-name c)
-                                                           (if (var-private? c) " p" ""))
+                                                           (if (var-private? c) " p" "")
+                                                           (if (hc-var-opted-out? c) " d" "")
+                                                           (aot-var-types c))
                                             acc)
                                       acc))
                                 '() (ns-cells-list name)))))
     (number->string
       (fold-left (lambda (h n) (aot-hash-mix h (aot-content-hash n))) 19 names)
       16)))
+;; A temp name no other writer picks. The pid alone isn't enough: containers
+;; sharing a cache directory each have a pid 1.
+(define aot-temp-count 0)
+(define (aot-temp-name path)
+  (let ((t (current-time 'time-utc))
+        (n (jolt-with-mutex ldr-tbl-mu (set! aot-temp-count (fx+ aot-temp-count 1)) aot-temp-count)))
+    (string-append path ".part" (number->string (get-process-id)) "-"
+                   (number->string (time-second t) 36) (number->string (time-nanosecond t) 36) "-"
+                   (number->string n))))
+;; Drop the temp files writers left behind when they were killed. A writer holds
+;; one for well under a second, but whether it is alive can't be asked of a pid
+;; from another container, so only one untouched for a day is taken as abandoned.
+;; A directory is scanned once per process, when it first publishes there.
+(define aot-part-abandoned-seconds 86400)
+(define aot-parts-swept '())
+(define (aot-sweep-parts! dir)
+  (unless (member dir aot-parts-swept)
+    (jolt-with-mutex ldr-tbl-mu (set! aot-parts-swept (cons dir aot-parts-swept)))
+    (guard (e (else #f))
+      (let ((now (time-second (current-time 'time-utc))))
+        (for-each
+          (lambda (f)
+            (when (aot-part-name? f)
+              (let ((p (string-append dir "/" f)))
+                (when (> (- now (aot-file-seconds p)) aot-part-abandoned-seconds)
+                  (delete-file p #f)))))
+          (directory-list dir))))))
+;; "<file>.part<digit>…"
+(define (aot-part-name? f)
+  (let ((n (string-length f)))
+    (let loop ((i (fx- n 6)))
+      (cond ((fx<? i 0) #f)
+            ((and (char=? (string-ref f i) #\.)
+                  (string=? (substring f i (fx+ i 5)) ".part")
+                  (char-numeric? (string-ref f (fx+ i 5)))) #t)
+            (else (loop (fx- i 1)))))))
 ;; A sidecar written whole or not at all: to a file of this process's own, then
 ;; renamed over the sidecar, so another process reading it sees the old file or
 ;; the new one. Writing in place ('replace deletes the file first) let a reader
 ;; that had just seen the file exist find it gone, and two processes compiling
 ;; the same namespace ended one of them with a FileNotFoundException.
 (define (aot-write-sidecar! path write!)
-  (let ((tmp (string-append path ".part" (number->string (get-process-id)))))
+  (let ((tmp (aot-temp-name path)))
     (guard (e (else (guard (e2 (#t #f)) (delete-file tmp #f)) #f))
       (let ((out (open-output-file tmp 'replace)))
         ;; closed on a failed write too, or the .part stays open (and, on
@@ -1275,22 +1348,22 @@
                (and (fx>? e 2) (substring s 2 e))
                (loop (fx+ e 1)))))))
 ;; The direct deps a compiled namespace folded by surface, each with the surface
-;; it folded ("<dep> <surface>" lines), recorded for the next run (when their
-;; flag may be missing again). Named by the namespace's own hash, like the other
-;; sidecars.
+;; it folded ("<dep> <surface>" lines), or "#full" when its compile ran user
+;; code. Named by the namespace's own hash, like the other sidecars.
 (define (aot-cti-sidecar base) (string-append base ".cti"))
 (define (aot-write-cti! base pairs)
   (aot-write-sidecar! (aot-cti-sidecar base)
     (lambda (out)
-      (for-each (lambda (pr)
+      (if (eq? pairs 'full) (put-string out "#full\n") (for-each (lambda (pr)
                   (put-string out (car pr)) (put-string out " ")
                   (put-string out (cdr pr)) (put-string out "\n"))
-                (sort (lambda (a b) (string<? (car a) (car b))) pairs)))))
-;; The recorded .cti as an alist dep → surface.
+                (sort (lambda (a b) (string<? (car a) (car b))) pairs))))))
+;; The recorded .cti: an alist dep → surface, or 'full.
 (define aot-assumed-memo (make-hashtable string-hash string=?))
 (define (aot-assumed-inert name own)
   (or (hashtable-ref aot-assumed-memo (aot-memo-key name) #f)
-      (let ((v (fold-right
+      (let* ((lines (aot-read-dep-list (aot-cti-sidecar (aot-base-for-own name own))))
+             (v (if (equal? lines '("#full")) 'full (fold-right
                  (lambda (line acc)
                    (let ((sp (let loop ((i 0))
                                (cond ((fx=? i (string-length line)) #f)
@@ -1301,35 +1374,125 @@
                                      (substring line (fx+ sp 1) (string-length line)))
                                acc)
                          acc)))
-                 '()
-                 (aot-read-dep-list (aot-cti-sidecar (aot-base-for-own name own))))))
+                 '() lines))))
         (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-assumed-memo (aot-memo-key name) v))
         v)))
 ;; The surface DEP contributes to a key computed with ASSUMED (the recorded
 ;; alist of the namespace being keyed) in force, or #f when it contributes its
 ;; whole digest.
 (define (aot-dep-surface dep assumed)
-  (and (aot-narrow?)
+  (and (not (eq? assumed 'full))
+       (aot-narrow?)
        (let ((st (aot-ct-state dep)))
          (cond ((string? st) st)
                ((eq? st 'relevant) #f)
                (else (let ((a (assoc dep assumed))) (and a (cdr a))))))))
 ;; The digest a consumer folds for one dependency. An inert dependency
-;; contributes its surface; everything else keeps its whole compiled contribution.
+;; contributes its surface; everything else keeps its whole compiled
+;; contribution, which below a consumer that ran user code is the whole closure.
 (define (aot-dep-contribution dep assumed)
   (let ((sf (aot-dep-surface dep assumed)))
     (if sf
         (aot-hash-mix 17 (aot-content-hash sf))
-        (aot-ns-digest dep))))
-;; After a HIT, the artifact's own requires have loaded its deps: every dep the
-;; key ASSUMED (dep . surface) must now read inert with that same surface, or the
-;; artifact predates a change to that dep's compile-time surface. 'unknown still
-;; means the dep never loaded — equally untrustworthy.
-(define (aot-assumptions-hold? assumed-now)
-  (let loop ((ds assumed-now))
-    (cond ((null? ds) #t)
-          ((equal? (aot-ct-state (caar ds)) (cdar ds)) (loop (cdr ds)))
-          (else #f))))
+        (aot-ns-digest dep (eq? assumed 'full)))))
+;; The (dep . surface) pairs the loading artifact's key rests on and that are
+;; still to be checked, in a box; #f outside a cached load.
+(define aot-loading-assumed (make-thread-parameter #f))
+(define (aot-assumption-holds? a) (equal? (aot-ct-state (car a)) (cdr a)))
+;; Between two forms of the artifact: every dep that has finished loading must
+;; read inert with the surface folded for it.
+(define (aot-check-assumed!)
+  (let ((b (aot-loading-assumed)))
+    (when (and b (pair? (unbox b)))
+      (set-box! b (filter (lambda (a)
+                            (cond ((or (not (hashtable-ref loaded-ns (car a) #f))
+                                       (hashtable-ref ldr-loading (car a) #f)) #t)
+                                  ((aot-assumption-holds? a) #f)
+                                  (else (aot-raise-stale!))))
+                          (unbox b))))))
+;; The loading artifact was compiled against something this process doesn't have:
+;; aot-safe-load-or-recompile compiles the namespace instead. Not a condition, so
+;; nothing on the way takes it for the program's own error.
+(define-record-type aot-stale (fields) (nongenerative))
+(define (aot-stale-signal? e)
+  (or (aot-stale? e) (and (jolt-throw-condition? e) (aot-stale? (jolt-unwrap-throw e)))))
+(define (aot-raise-stale!) (raise (make-aot-stale)))
+(set-aot-stale-hook! (lambda () (when (aot-loading-file) (aot-raise-stale!))))
+
+;; --- user code at compile time ------------------------------------------------
+;; NS is the runtime's own: its code is in the generation's fingerprint. The
+;; image is asked first, since a project with org.clojure/clojure on its classpath
+;; has a clojure/core.clj that is not what runs.
+(define aot-runtime-ns-memo (make-hashtable string-hash string=?))
+(define (aot-runtime-ns? ns)
+  (let ((m (hashtable-ref aot-runtime-ns-memo ns 'miss)))
+    (if (not (eq? m 'miss))
+        m
+        (let ((v (or (and (hashtable-ref ldr-runtime-image-ns ns #f) (not (ldr-ns-replaced? ns)))
+                     (let ((f (find-ns-file ns))) (and f (ldr-install-file? f) #t)))))
+          (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-runtime-ns-memo ns v))
+          v))))
+;; rt.ss note-compile-input!. Slot 3 of the sink says the compile ran user code,
+;; slot 4 that it ran code of a namespace edited by hand.
+(define (aot-note-user-code! ns)
+  (let ((sink (aot-dep-sink)))
+    (when (vector? sink)
+      (unless (and ns (aot-runtime-ns? ns))
+        (vector-set! sink 3 #t)
+        (when (and ns (hashtable-ref aot-live-edits ns #f)) (vector-set! sink 4 #t))))))
+
+;; --- namespaces edited by hand ------------------------------------------------
+;; NS -> 'root (only var roots were replaced, by alter-var-root) or 'def (a def, a
+;; declare, an unmap, or metadata), for edits made outside a namespace load. What
+;; a load does is described by the sources loaded. Removing the namespace clears
+;; it: what comes back is what its source says.
+(define aot-live-edits (make-hashtable string-hash string=?))
+;; The context (ldr-load-ctx) running a namespace load. A thread started inside
+;; one inherits the value and is not it.
+(define ldr-loading-ctx (make-thread-parameter #f))
+(define (aot-note-edit! ns kind)
+  (let ((was (hashtable-ref aot-live-edits ns #f)))
+    (unless (if (eq? kind 'removed) (not was) (or (eq? was 'def) (eq? was kind)))
+      (unless (and (not (eq? kind 'removed))
+                   (let ((ctx (ldr-loading-ctx))) (and ctx (eqv? ctx (ldr-load-ctx)))))
+        (jolt-with-mutex ldr-tbl-mu
+          (if (eq? kind 'removed)
+              (hashtable-delete! aot-live-edits ns)
+              (hashtable-set! aot-live-edits ns kind))
+          (set! aot-any-live-edit (list 'unknown)))))))
+;; Whether an edited namespace is one a key can cover: the runtime's own defs at
+;; boot, and a script's or the REPL's namespace, are in the table too.
+;; #t, #f, or a fresh pair per edit until asked
+(define aot-any-live-edit (list 'unknown))
+(define (aot-any-live-edit?)
+  (let ((m aot-any-live-edit))
+    (if (not (pair? m))
+        m
+        (let* ((nss (jolt-with-mutex ldr-tbl-mu (hashtable-keys aot-live-edits)))
+               (v (and (exists aot-cacheable-file (vector->list nss)) #t)))
+          (jolt-with-mutex ldr-tbl-mu
+            (when (eq? m aot-any-live-edit) (set! aot-any-live-edit v)))
+          v))))
+;; Whether a compile of NAME against DEPS sees only what their sources say. One
+;; that can run or splice their code (FULL?) sees any edit below it; another sees
+;; which vars its deps have and their metadata.
+(define (aot-live-matches? name deps full?)
+  (or (not (aot-any-live-edit?))
+      (and (not (eq? 'def (hashtable-ref aot-live-edits name #f)))
+           (if full?
+               (let ((seen (make-hashtable string-hash string=?)))
+                 (let walk ((ds deps))
+                   (for-all (lambda (d)
+                              (or (hashtable-ref seen d #f)
+                                  (begin
+                                    (hashtable-set! seen d #t)
+                                    (and (not (hashtable-ref aot-live-edits d #f))
+                                         (let ((own (aot-own-key d)))
+                                           (or (not own) (walk (aot-dep-list d own))))))))
+                            ds)))
+               (not (exists (lambda (d) (eq? 'def (hashtable-ref aot-live-edits d #f))) deps))))))
+(define (aot-sees-all? assumed) (or (eq? assumed 'full) (not (aot-narrow?))))
+(set-aot-hooks! aot-note-edit! aot-note-user-code!)
 
 (define (aot-cstring bv)
   (let loop ((i 0))
@@ -1382,7 +1545,8 @@
 (define aot-dep-sink (make-thread-parameter #f))
 ;; A namespace's sidecars describe a graph compiled with one set of
 ;; options. Record edges that cross a binding here, even on a deduped require.
-(define (aot-new-dep-sink) (vector '() (aot-linkage-tag) '()))
+;; Slots 3 and 4: aot-note-user-code!.
+(define (aot-new-dep-sink) (vector '() (aot-linkage-tag) '() #f #f))
 ;; Called from the require/use load step for every target, whether or not the
 ;; target was already loaded — a dedup'd require is still a dependency.
 (define (aot-record-dep! name)
@@ -1587,7 +1751,8 @@
             (hashtable-set! tbl (cdr je) lh)
             (guard (e (else #f))
               (aot-mkdir-p (path-parent path))
-              (let* ((tmp (string-append path ".tmp" (number->string (get-process-id))))
+              (aot-sweep-parts! (path-parent path))
+              (let* ((tmp (aot-temp-name path))
                      (out (open-output-file tmp 'replace)))
                 (let-values (((ks vs) (hashtable-entries tbl)))
                   (vector-for-each
@@ -1702,6 +1867,7 @@
 ;; caller holds ldr-tbl-mu
 (define (aot-drop-derived-memos!)
   (hashtable-clear! aot-dep-digest-memo)
+  (hashtable-clear! aot-dep-list-memo)
   (hashtable-clear! aot-res-digest-memo)
   (hashtable-clear! aot-ct-state-memo)
   (hashtable-clear! aot-assumed-memo)
@@ -1772,8 +1938,16 @@
                                                    (aot-cache-sanitize name)
                                                    (aot-linkage-tag)
                                                    "-" own))
+;; NAME's recorded deps, read once per own key.
+(define aot-dep-list-memo (make-hashtable string-hash string=?))
+(define (aot-dep-list name own)
+  (or (hashtable-ref aot-dep-list-memo (aot-memo-key name) #f)
+      (let ((v (sort string<? (aot-read-dep-list (aot-dep-sidecar (aot-base-for-own name own))))))
+        (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-dep-list-memo (aot-memo-key name) v))
+        v)))
 ;; Fold the dep keys into one integer. Sorted, so the digest doesn't depend on the
-;; order requires happened to be recorded in.
+;; order requires happened to be recorded in. FULL? folds the whole closure,
+;; whatever each namespace's own key narrowed to.
 (define aot-dep-digest-memo (make-hashtable string-hash string=?))
 ;; The in-flight set is one walk's recursion stack — it exists only to stop
 ;; aot-dep-digest recursing forever on a require cycle — so it is keyed by THREAD
@@ -1786,11 +1960,13 @@
 ;; stack gave out. Nothing is shared between the walks, so there is nothing here
 ;; two threads need to agree on.
 (define aot-dep-inflight (make-hashtable string-hash string=?))
+(define (aot-digest-memo-key name full?)
+  (if full? (string-append (aot-memo-key name) "\x0;full") (aot-memo-key name)))
 (define (aot-inflight-key name)
   (string-append (number->string (get-thread-id)) "\x0;" name))
 ;; The digest of every namespace a registered data reader lives in, folded into
-;; every key: a reader runs while READING a source, so its code is baked into the
-;; forms the read produced, not just into a macro expansion. The registry is
+;; every key: a reader runs while READING a source, so its code, and whatever it
+;; calls, is baked into the forms the read produced. The registry is
 ;; small and changes rarely, so noticing WHICH tags a source used is not worth a
 ;; read-time hook; folding all of them over-invalidates on a reader edit, never
 ;; under-invalidates. Memoized per process (a merge resets it), with 'computing
@@ -1801,12 +1977,12 @@
     ((eq? aot-readers-digest-memo 'unset)
      (set! aot-readers-digest-memo 'computing)
      (let* ((names (sort string<? (aot-reader-namespaces)))
-            (d (fold-left (lambda (h ns) (aot-hash-mix h (aot-ns-digest ns))) 17 names)))
+            (d (fold-left (lambda (h ns) (aot-hash-mix h (aot-ns-digest ns #t))) 17 names)))
        (set! aot-readers-digest-memo d)
        d))
     ((eq? aot-readers-digest-memo 'computing) 17)
     (else aot-readers-digest-memo)))
-(define (aot-ns-digest name)
+(define (aot-ns-digest name full?)
   ;; a namespace's whole contribution: its own hash, the files its compile read,
   ;; its deps', and the project's data readers. All four so a change anywhere
   ;; below reaches every consumer.
@@ -1814,10 +1990,10 @@
     (if (not own)
         0
         (aot-hash-mix (aot-hash-mix (aot-hash-mix (equal-hash own) (aot-res-digest name own))
-                                    (aot-dep-digest name own))
+                                    (aot-dep-digest name own full?))
                       (aot-readers-digest)))))
-(define (aot-dep-digest name own)
-  (or (hashtable-ref aot-dep-digest-memo (aot-memo-key name) #f)
+(define (aot-dep-digest name own full?)
+  (or (hashtable-ref aot-dep-digest-memo (aot-digest-memo-key name full?) #f)
       (let ((ik (aot-inflight-key name)))
         (if (hashtable-ref aot-dep-inflight ik #f)
             ;; a require cycle: stop at the namespace's own hash. Every namespace on
@@ -1825,13 +2001,12 @@
             (equal-hash own)
             (begin
               (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-dep-inflight ik #t))
-              (let* ((assumed (aot-assumed-inert name own))
-                     (deps (sort string<? (aot-read-dep-list
-                                            (aot-dep-sidecar (aot-base-for-own name own)))))
-                     (d (fold-left (lambda (h dep) (aot-hash-mix h (aot-dep-contribution dep assumed))) 17 deps)))
+              (let* ((assumed (if full? 'full (aot-assumed-inert name own)))
+                     (d (fold-left (lambda (h dep) (aot-hash-mix h (aot-dep-contribution dep assumed)))
+                                   17 (aot-dep-list name own))))
                 (jolt-with-mutex ldr-tbl-mu
                   (hashtable-delete! aot-dep-inflight ik)
-                  (hashtable-set! aot-dep-digest-memo (aot-memo-key name) d))
+                  (hashtable-set! aot-dep-digest-memo (aot-digest-memo-key name full?) d))
                 d))))))
 ;; The full cache base: own hash, then the dep digest folded with the digest of
 ;; the files this compile read, then the data readers. A namespace with no
@@ -1938,12 +2113,18 @@
 ;; the namespace's own bucket in rt.ss's ns-cells-index: O(vars in ns), where the
 ;; var-table prefix scan this replaced was O(every var in the image) per compile.
 ;; A ^:const var the analyzer writes in at each reference (host-contract.ss
-;; hc-cell-inline-const?) is baked into its consumers the same way.
+;; hc-cell-inline-const?) is baked into its consumers the same way, and so is what
+;; a var's :inline fn returns. A private var counts for none of these: the
+;; analyzer refuses another namespace's reference to one.
 (define (aot-ns-has-macro-var? ns)
   (let loop ((cs (ns-cells-list ns)))
     (cond ((null? cs) #f)
+          ((var-private? (car cs)) (loop (cdr cs)))
           ((macro-var? (car cs)) #t)
           ((hc-cell-inline-const? (car cs)) #t)
+          ((let ((m (var-cell-meta (car cs))))
+             (and (pmap? m) (var-cell-defined? (car cs))
+                  (not (jolt-nil? (jolt-get m hc-kw-inline jolt-nil))))) #t)
           (else (loop (cdr cs))))))
 
 ;; The namespace part of a "<ns>/<name>" table key: ns names hold no '/', so the
@@ -2066,9 +2247,11 @@
                (deps (filter aot-cacheable-file (vector-ref sink 0)))
                (res (vector-ref res-sink 0)))
           (if (and (aot-compatible-deps? deps)
-                   (not (exists (lambda (d) (member d deps)) (vector-ref sink 2))))
+                   (not (exists (lambda (d) (member d deps)) (vector-ref sink 2)))
+                   (not (vector-ref sink 4))
+                   (aot-live-matches? name deps (or (vector-ref sink 3) (not (aot-narrow?)))))
               (begin
-                (aot-write-sidecars! name own (aot-base-for-own name own) deps res)
+                (aot-write-sidecars! name own (aot-base-for-own name own) deps res (vector-ref sink 3))
                 (aot-publish-when-readers-settle!
                   name (lambda ()
                          ;; A data reader can settle outside the binding.
@@ -2076,17 +2259,19 @@
                            (aot-publish-artifact! name own deps res captured stamps)))))
               (begin
                 (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-own-loaded name 'mixed))
-                (aot-info (string-append "skipping mixed compiler settings for " name))))
+                (aot-info (string-append "not caching " name
+                                         ": mixed compiler settings or a namespace edited by hand"))))
           ;; with or without sidecars this namespace's digest is final now, so
           ;; what waited on it goes ahead either way
           (aot-settle! name)))
       (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-open-compiles name)))))
 ;; Everything a later run reads back BEFORE it can compute the full key: the
 ;; sidecars are named by the own hash (and the .res by read context too).
-(define (aot-write-sidecars! name own obase deps res)
+(define (aot-write-sidecars! name own obase deps res ran-user-code?)
   ;; the dep list this namespace assumed inert when its key was computed (or when
   ;; its previous artifact was written), which the .cti below records
-  (let ((assumed (aot-assumed-inert name own)))
+  (let* ((was (aot-assumed-inert name own))
+         (assumed (if (eq? was 'full) '() was)))
     ;; best effort like the writes below: a read-only generation (no v1 yet)
     ;; only means nothing is cached this run
     (guard (e (else #f)) (aot-mkdir-p (path-parent obase)))
@@ -2101,18 +2286,23 @@
     (when (aot-narrow?)
       (aot-write-ct! obase (aot-ct-relevant? name) (aot-ns-surface name))
       (aot-write-cti! obase
-                      (fold-right (lambda (d acc)
-                                    (let ((sf (aot-dep-surface d assumed)))
-                                      (if sf (cons (cons d sf) acc) acc)))
-                                  '() deps)))
+                      (if ran-user-code?
+                          'full
+                          (fold-right (lambda (d acc)
+                                        (let ((sf (aot-dep-surface d assumed)))
+                                          (if sf (cons (cons d sf) acc) acc)))
+                                      '() deps))))
     ;; this run already computed digests for `name` from the OLD sidecars; drop
     ;; them so the base, and a later require in the same process, see the new
     ;; ones. The readers digest folds namespace digests too — `name` may be a
     ;; data reader's namespace, or below one — and every key folds it. Memoized
     ;; from before these sidecars existed, it keyed every artifact this run wrote
     ;; on a value the next run can't reproduce.
+    ;; A digest above `name` folded them too, and a consumer that hits doesn't
+    ;; come through here to drop its own.
     (jolt-with-mutex ldr-tbl-mu
-      (hashtable-delete! aot-dep-digest-memo (aot-memo-key name))
+      (hashtable-clear! aot-dep-digest-memo)
+      (hashtable-delete! aot-dep-list-memo (aot-memo-key name))
       (hashtable-delete! aot-res-digest-memo (aot-memo-key name))
       (hashtable-delete! aot-ct-state-memo (aot-memo-key name))
       (hashtable-delete! aot-assumed-memo (aot-memo-key name))
@@ -2123,7 +2313,8 @@
 ;; The code has already run, so a failed write only costs a future miss.
 (define (aot-publish-artifact! name own deps res captured stamps)
   (let* ((so (string-append (aot-base-full name own deps res) ".so"))
-         (tmp (string-append so ".part" (number->string (get-process-id)))))
+         (tmp (aot-temp-name so)))
+    (aot-sweep-parts! (path-parent so))
     (guard (e (else
                 (guard (_ (else #f)) (delete-file tmp #f))
                 (aot-info (string-append "could not cache " name (ldr-condition-suffix e)))))
@@ -2188,7 +2379,7 @@
     (if m (string-append " (" m ")") "")))
 
 ;; The file a cached artifact is being loaded for, while it loads.
-(define aot-loading-file (make-parameter #f))
+(define aot-loading-file (make-thread-parameter #f))
 ;; Replay the first-def stamps a source load of the artifact's file made (rt.ss
 ;; var-def-ordinals): a cached load runs compiled defs outside the reader walk
 ;; that stamps them, and a build's pass 1 loading from the cache would otherwise
@@ -2241,6 +2432,7 @@
 (define (aot-enter-unit! base col site)
   (jolt-unit-line-base-set! base)
   (when (aot-loading-file)
+    (aot-check-assumed!)
     (jolt-eval-site-in site)
     (jolt-current-source
       (jolt-hash-map hc-kw-file (aot-loading-file) hc-kw-line (or base 1) hc-kw-column col))))
@@ -2294,21 +2486,23 @@
       (aot-undo-captured-defs! defs)
       (let ((ks (force source)))
         (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks))))))
-    (let ((state (guard (e ((jolt-throw-condition? e) (raise e))
+    ;; A form that required a dep and then failed on its new surface fails for
+    ;; the artifact's reason. A dep that never loaded is the program's failure.
+    (define (moved? a) (let ((s (aot-ct-state (car a)))) (not (or (eq? s 'unknown) (equal? s (cdr a))))))
+    (let ((state (guard (e ((aot-stale-signal? e) 'stale)
+                           ((jolt-throw-condition? e) (if (exists moved? assumed-now) 'stale (raise e)))
                            (else 'corrupt))
                    (aot-complete-reset! name)
-                   (parameterize ((jolt-def-capture defs))
+                   (parameterize ((jolt-def-capture defs) (aot-loading-assumed (box assumed-now)))
                      (ldr-with-compiled-ns-vars file (lambda () (aot-load-compiled file so))))
                    (if (aot-complete? name) 'ok 'incomplete))))
       (case state
-        ;; loaded — but if the key was computed with an inert ASSUMPTION for a dep
-        ;; whose flag was missing then, the artifact's own requires have now loaded
-        ;; (and recompiled) those deps: each must have turned out inert. Otherwise
-        ;; this artifact was compiled against a dependency whose compile-time
-        ;; surface has since moved, and it must be recompiled from source.
-        ((ok) (if (aot-assumptions-hold? assumed-now)
+        ;; loaded; the last form's own requires are still to be checked, and a dep
+        ;; that never loaded is no better than one that moved
+        ((ok) (if (for-all aot-assumption-holds? assumed-now)
                   (aot-complete-reset! name)     ; done with the entry
                   (recover! "stale-assumption")))
+        ((stale) (recover! "stale-assumption"))
         ((incomplete) (recover! "incomplete"))
         (else (recover! "corrupt"))))))
 ;; Load an embedded compiled fasl for `name` if one was baked into this binary.
@@ -2401,20 +2595,19 @@
      ;; this namespace's own sidecars.
      (let*-values (((own source) (aot-load-key name file)))
       (let* ((obase (aot-base-for-own name own))
-            (deps (aot-read-dep-list (aot-dep-sidecar obase)))
+            (deps (aot-dep-list name own))
             (assumed (aot-assumed-inert name own))
             (base (aot-base-full name own deps (aot-read-dep-list (aot-res-sidecar obase (aot-res-ctx name)))))
             (so (string-append base ".so"))
-            ;; deps the key is folding as a constant only because their current flag
-            ;; is missing and the recorded assumption says inert — the ones a HIT
-            ;; has to verify after the artifact's requires have loaded them.
+            ;; the deps the key folds by surface, for a hit to check once loaded
             (assumed-now (fold-right
                            (lambda (d acc)
-                             (let ((a (and (eq? (aot-ct-state d) 'unknown) (assoc d assumed))))
-                               (if a (cons a acc) acc)))
+                             (let ((sf (aot-dep-surface d assumed)))
+                               (if sf (cons (cons d sf) acc) acc)))
                            '() deps)))
        (cond
-         ((and (aot-compatible-deps? deps) (file-exists? so))
+         ((and (aot-compatible-deps? deps) (file-exists? so)
+               (aot-live-matches? name deps (aot-sees-all? assumed)))
           (aot-info (string-append "hit " name))
           (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
             (aot-safe-load-or-recompile name file source base assumed-now)))
@@ -2625,7 +2818,7 @@
         (dyn-with-frame (list (cons cell #t)) thunk))))
 
 ;; Publish under `dir`, borrowing the AOT cache's discipline: compile to a
-;; pid-unique temp and rename(2) each file into place, .so last, so a concurrent
+;; unique temp and rename(2) each file into place, .so last, so a concurrent
 ;; reader sees a complete artifact or none. The stale .so goes first for the same
 ;; reason — until the new one lands there must be no signal pointing at old .meta.
 ;; The .scm lands at its FINAL name before the compile: compile-file bakes the
@@ -2634,9 +2827,8 @@
 ;; by the rename (same bug as the AOT cache's, fixed alongside it).
 (define (cpath-publish! name dir captured deps)
   (let* ((base (string-append dir "/" (ns-name->rel name)))
-         (pid (number->string (get-process-id)))
-         (tmp-scm (string-append base ".tmp" pid ".scm"))
-         (tmp-so  (string-append base ".tmp" pid ".so")))
+         (tmp-scm (aot-temp-name (cpath-scm-file base)))
+         (tmp-so  (aot-temp-name (cpath-so-file base))))
     (aot-mkdir-p (path-parent base))
     (guard (e (else (delete-file tmp-scm #f) (delete-file tmp-so #f) (raise e)))
       (let ((out (open-output-file tmp-scm 'replace)))
@@ -2697,7 +2889,8 @@
          (saved (chez-current-ns))
          (base (guard (e (else (set-chez-ns! saved) (raise e)))
                  (cpath-with-compile-files
-                   (lambda () (cpath-compile-load name file dir))))))
+                   (lambda ()
+                     (parameterize ((ldr-loading-ctx (ldr-load-ctx))) (cpath-compile-load name file dir)))))))
     (set-chez-ns! saved)
     (unless (or (ns-has-vars? name) (hashtable-ref ns-registry name #f))
       (throw-jvm 'java.lang.Exception
@@ -3271,7 +3464,8 @@
             (when (or (not run?) (run?))
               (call-with-zipdir-read-scope
                 (lambda ()
-                  (lib-with-install-ns-mark name (lambda () (ldr-load-body name force? was-loaded?))))))
+                  (parameterize ((ldr-loading-ctx (ldr-load-ctx)))
+                    (lib-with-install-ns-mark name (lambda () (ldr-load-body name force? was-loaded?)))))))
             (set! finished? #t)))
         (jolt-masked-cleanup lv
           (unless (jolt-park-unwinding?)
@@ -3741,6 +3935,8 @@
         jolt-nil)))
 ;; Compile-time state every private artifact shares with the host's: the data
 ;; readers (their fns run while the source is read) and the linkage posture.
+;; clojure.test runs a program's own assert-expr methods while `is` expands
+(def-var! "jolt.host" "note-user-code!" (lambda () (note-compile-input! #f) jolt-nil))
 (def-var! "jolt.host" "loader-cache-salt"
   (lambda ()
     (string-append (number->string (aot-readers-digest) 16) (aot-linkage-tag)
@@ -3751,13 +3947,15 @@
 ;; What a HOST namespace contributes to a consumer's key: the host cache's own
 ;; transitive digest for a namespace on the source roots, "rt" for one the
 ;; runtime owns (covered by the generation), and nil for one with no source to
-;; key — defined at a REPL, say — which a consumer cannot be cached against.
+;; key, or one edited at a REPL since, which a consumer cannot be cached against.
 (def-var! "jolt.host" "host-ns-digest"
   (lambda (n)
     (let* ((name (jolt-str-render-one n))
            (f (find-ns-file name)))
       (cond ((and f (ldr-install-file? f)) "rt")
-            (f (number->string (aot-ns-digest name) 16))
+            ((and f (not (aot-live-matches? name (let ((own (aot-own-key name))) (if own (aot-dep-list name own) '())) #t)))
+             jolt-nil)
+            (f (number->string (aot-ns-digest name #t) 16))
             ((hashtable-ref ldr-runtime-image-ns name #f) "rt")
             (else jolt-nil)))))
 ;; The digest of the files a compile read (the host's .res fold): name and
@@ -3801,12 +3999,12 @@
     (let* ((base (jolt-str-render-one base))
            (scm (string-append base ".scm"))
            (so (string-append base ".so"))
-           (pid (number->string (get-process-id)))
-           (tmp-scm (string-append base ".tmp" pid ".scm"))
-           (tmp-so (string-append base ".tmp" pid ".so")))
+           (tmp-scm (aot-temp-name scm))
+           (tmp-so (aot-temp-name so)))
       (guard (e (else (aot-info (string-append "could not cache " base (ldr-condition-suffix e)))
                       (delete-file tmp-scm #f) (delete-file tmp-so #f)))
         (aot-mkdir-p (path-parent base))
+        (aot-sweep-parts! (path-parent base))
         (let ((out (open-output-file tmp-scm 'replace)))
           (put-string out captured)
           (put-string out (format "\n(aot-mark-complete! ~s)\n" (jolt-str-render-one token)))

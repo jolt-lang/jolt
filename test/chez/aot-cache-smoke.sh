@@ -1536,13 +1536,15 @@ fi
 
 # (t0-h) Dependency narrowing survives cache misses. An inert dep's body edit
 # (no macro/record/protocol, same var names) misses the dep alone; its
-# consumer keeps its key and hits. A dep that defines a macro is not inert,
-# so editing it misses the consumer as well.
+# consumer keeps its key and hits, unless it expands a macro of the program's
+# own, which could have called the dep. A dep that defines a macro is not
+# inert, so editing it misses the consumer as well.
 t0h="$t0_root/t0h"; mkdir -p "$t0h/src/t0h" "$t0h/cache"
 printf '{:paths ["src"]}\n' > "$t0h/deps.edn"
 printf '(ns t0h.dep)\n(defn d [] 10)\n' > "$t0h/src/t0h/dep.clj"
 printf '(ns t0h.mac)\n(defmacro m [] 1)\n' > "$t0h/src/t0h/mac.clj"
-printf '(ns t0h.top (:require [t0h.dep :as d] [t0h.mac :as k]))\n(defn t [] (+ (d/d) (k/m) 31))\n' > "$t0h/src/t0h/top.clj"
+printf '(ns t0h.plain (:require [t0h.dep :as d]))\n(defn p [] (let [x (d/d)] x))\n' > "$t0h/src/t0h/plain.clj"
+printf '(ns t0h.top (:require [t0h.dep :as d] [t0h.mac :as k] [t0h.plain]))\n(defn t [] (+ (d/d) (k/m) 31))\n' > "$t0h/src/t0h/top.clj"
 t0h_prog="(require 't0h.top) (println (t0h.top/t))"
 t0_run "$t0h" t0h "$t0h_prog" >/dev/null
 t0h_warm="$(t0_run "$t0h" t0h "$t0h_prog")"
@@ -1556,12 +1558,14 @@ t0h_macro="$(t0_run "$t0h" t0h "$t0h_prog")"
 if printf '%s\n' "$t0h_warm" | grep -q '^42$' && printf '%s\n' "$t0h_warm" | grep -q 'hit t0h.top' \
    && printf '%s\n' "$t0h_inert" | grep -q '^52$' \
    && printf '%s\n' "$t0h_inert" | grep -q 'miss t0h.dep' \
-   && printf '%s\n' "$t0h_inert" | grep -q 'hit t0h.top' \
+   && printf '%s\n' "$t0h_inert" | grep -q 'hit t0h.plain' \
+   && printf '%s\n' "$t0h_inert" | grep -q 'miss t0h.top' \
    && printf '%s\n' "$t0h_inert2" | grep -q 'hit t0h.dep' \
    && printf '%s\n' "$t0h_macro" | grep -q '^53$' \
    && printf '%s\n' "$t0h_macro" | grep -q 'miss t0h.mac' \
+   && printf '%s\n' "$t0h_macro" | grep -q 'hit t0h.plain' \
    && printf '%s\n' "$t0h_macro" | grep -q 'miss t0h.top'; then
-  echo "PASS: (t0-h) narrowing: inert dep edit misses the dep alone; macro dep edit misses its consumer"; pass=$((pass+1)); : > "$errlog"
+  echo "PASS: (t0-h) narrowing: an inert dep edit misses the dep and its macro-expanding consumer; a macro edit misses its user"; pass=$((pass+1)); : > "$errlog"
 else
   echo "FAIL: (t0-h) narrowing under cache misses"
   printf '  inert:\n%s\n  inert2:\n%s\n  macro:\n%s\n' "$t0h_inert" "$t0h_inert2" "$t0h_macro" | grep -E 'hit|miss|^[0-9]|^  ' | sed 's/^/    /'
@@ -1595,6 +1599,186 @@ fi
 chmod -R u+w "$t0i/cache"
 
 rm -rf "$t0_root"
+
+# --- Artifacts against live state --------------------------------------------
+# An artifact is keyed on everything its compile could have observed, and is
+# published or served only while the live namespaces match their sources.
+ls_root="$(mktemp -d)"
+# ls_new NAME: a fresh project; ls_src FILE: its source from stdin
+ls_new() {
+  ls_d="$ls_root/$1"; mkdir -p "$ls_d/src" "$ls_d/cache"
+  printf '{:paths ["src"]}\n' > "$ls_d/deps.edn"
+}
+ls_src() { cat > "$ls_d/src/$1"; }
+ls_run() { t0_run "$ls_d" lv "$1" 2>&1 || true; }
+ls_out() { printf '%s\n' "$1" | grep -v '^\[jolt\.aot\]' | tr '\n' ' ' | sed 's/ *$//'; }
+ls_check() { # LABEL GOT WANT
+  if [ "$2" = "$3" ]; then echo "PASS: $1"; pass=$((pass+1)); : > "$errlog"
+  else echo "FAIL: $1: got '$2' (want '$3')"; fails=$((fails+1)); show_stderr; fi
+}
+ls_hits() { printf '%s\n' "$1" | sed -n 's/^\[jolt\.aot\] hit //p' | sort | tr '\n' ' ' | sed 's/ $//'; }
+
+# (ls-a) a fn called while a macro expands, behind the macro's namespace
+ls_new a
+echo '(ns la) (defn gen [] 1)' | ls_src la.clj
+echo '(ns lb (:require [la])) (defmacro m [] (la/gen))' | ls_src lb.clj
+echo '(ns lc (:require [lb])) (def v (lb/m))' | ls_src lc.clj
+echo '(ns ld (:require [lc])) (defn v [] lc/v)' | ls_src ld.clj
+ls_p="(require 'ld) (println (ld/v))"
+ls_run "$ls_p" >/dev/null; ls_run "$ls_p" >/dev/null
+echo '(ns la) (defn gen [] 2)' | ls_src la.clj
+ls_1="$(ls_run "$ls_p")"; ls_2="$(ls_run "$ls_p")"
+ls_check "(ls-a) an edit to a fn a macro calls reaches the macro's users, and only them" \
+  "$(ls_out "$ls_1") $(ls_out "$ls_2") / $(ls_hits "$ls_1") / $(ls_hits "$ls_2")" "2 2 / lb ld / la lb lc ld"
+
+# (ls-b) ...called by the namespace's own macro, by a ^:const init, and by a
+# macro that reads what another required namespace registered
+ls_new b
+echo '(ns la) (defn gen [] 1)' | ls_src la.clj
+echo '(ns lb (:require [la])) (defmacro m [] (la/gen)) (def own (m)) (def ^:const k (la/gen))' | ls_src lb.clj
+echo '(ns lc (:require [lb])) (defn k [] lb/k)' | ls_src lc.clj
+echo '(ns reg) (def r (atom {})) (defmacro look [k] (get @r k))' | ls_src reg.clj
+echo '(ns lp (:require [reg])) (swap! reg/r assoc :x 1)' | ls_src lp.clj
+echo '(ns lq (:require [lp] [reg])) (def v (reg/look :x))' | ls_src lq.clj
+ls_p="(require 'lc 'lq) (println lb/own (lc/k) lq/v)"
+ls_run "$ls_p" >/dev/null
+echo '(ns la) (defn gen [] 2)' | ls_src la.clj
+echo '(ns lp (:require [reg])) (swap! reg/r assoc :x 2)' | ls_src lp.clj
+ls_check "(ls-b) own macros, ^:const inits and registries read by a macro" \
+  "$(ls_out "$(ls_run "$ls_p")") $(ls_out "$(ls_run "$ls_p")")" "2 2 2 2 2 2"
+
+# (ls-c) user code clojure.test runs in the expansion of `is`
+ls_new c
+printf '%s\n' '(ns la (:require [clojure.test :as t]))' \
+  "(defmethod t/assert-expr 'odd [msg form] \`(t/do-report {:type :pass :message 1}))" | ls_src la.clj
+echo "(ns lb (:require [la] [clojure.test :as t])) (defn go [] (binding [t/report (fn [m] (println (:message m)))] (t/is (odd 1))))" | ls_src lb.clj
+ls_p="(require 'lb) (lb/go)"
+ls_run "$ls_p" >/dev/null
+sed 's/:message 1/:message 2/' "$ls_d/src/la.clj" > "$ls_d/la.new" && mv "$ls_d/la.new" "$ls_d/src/la.clj"
+ls_check "(ls-c) an edit to an assert-expr method reaches the tests that use it" "$(ls_out "$(ls_run "$ls_p")")" "2"
+
+# (ls-d) a dep whose var names come from code below it: its own source, and so
+# its recorded surface, does not change
+ls_new d
+echo "(ns la) (def names '[foo])" | ls_src la.clj
+echo '(ns lb (:refer-clojure :exclude [inc]) (:require [la])) (defmacro mk [] (cons (quote do) (map (fn [n] (list (quote def) n (list (quote fn) [(quote x)] :shadowed))) la/names))) (mk)' | ls_src lb.clj
+echo '(ns lc (:require [lb])) (doseq [[n v] (ns-publics (quote lb)) :when (not (:macro (meta v)))] (intern (quote lc) n @v))' | ls_src lc.clj
+echo '(ns le (:require [lc :refer :all])) (def v (inc 1))' | ls_src le.clj
+ls_p="(require 'le) (println le/v)"
+ls_run "$ls_p" >/dev/null
+echo "(ns la) (def names '[foo inc])" | ls_src la.clj
+ls_check "(ls-d) a dep whose surface moved without its source" "$(ls_out "$(ls_run "$ls_p" | grep -v WARNING)")" ":shadowed"
+
+# (ls-e) a dep's fn becomes a macro: the consumer's artifact is given up before
+# its forms run, so nothing runs twice or against the wrong surface
+ls_new e
+echo '(ns la) (defn w [x] (+ x 1))' | ls_src la.clj
+echo '(ns lb (:require [la])) (println "fx") (def r (la/w 1))' | ls_src lb.clj
+ls_p="(println (try (require 'lb) @(resolve 'lb/r) (catch Throwable t (.getMessage t))))"
+ls_run "$ls_p" >/dev/null
+echo '(ns la) (defmacro w [x] `(+ ~x 100))' | ls_src la.clj
+ls_check "(ls-e) a dep's fn becoming a macro recompiles its caller before any of it runs" \
+  "$(ls_out "$(ls_run "$ls_p")")" "fx 101"
+
+# (ls-f) direct linking: a callee redefined before a cached caller loads
+ls_new f
+echo '(ns la) (defmacro same [x] x) (defn area ^double [^double x] (loop [i 0 a x] (if (< i 2) (recur (inc i) (+ a 1.0)) a))) (defn small [x] x)' | ls_src la.clj
+echo '(ns lb (:require [la])) (defn go [x] [(la/area x) (la/small x)])' | ls_src lb.clj
+ls_req="(println (try (binding [*compiler-options* {:direct-linking true}] (require 'lb)) ((resolve 'lb/go) 1.0) (catch Throwable t (.getMessage t))))"
+ls_a="(binding [*compiler-options* {:direct-linking true}] (require 'la))"
+ls_run "$ls_a $ls_req" >/dev/null
+ls_1="$(ls_out "$(ls_run "$ls_a (alter-var-root #'la/area (constantly (fn [x] 100.0))) $ls_req")")"
+ls_2="$(ls_out "$(ls_run "$ls_a (binding [*ns* (the-ns 'la)] (eval '(defn area [x] 200.0)) (eval '(defn small [x] :new))) $ls_req")")"
+ls_3="$(ls_out "$(ls_run "$ls_a (binding [*ns* (the-ns 'la) *compiler-options* {:direct-linking true}] (eval '(defn area [x] 300.0))) $ls_req")")"
+ls_4="$(ls_run "$ls_a $ls_req")"
+ls_check "(ls-f) a cached direct-linked caller of a redefined callee is recompiled" \
+  "$ls_1 $ls_2 $ls_3 $(ls_out "$ls_4") / $(ls_hits "$ls_4")" "[100.0 1.0] [200.0 :new] [300.0 1.0] [3.0 1.0] / la lb"
+
+# (ls-g) :inline metadata, gained and then edited
+ls_new g
+echo '(ns la) (defn h [x] [:call x])' | ls_src la.clj
+echo '(ns lb (:require [la])) (defn go [] (la/h 1))' | ls_src lb.clj
+ls_p="(require 'lb) (println (lb/go))"
+ls_run "$ls_p" >/dev/null
+echo '(ns la) (defn h {:inline (fn [x] `[:one ~x])} [x] [:call x])' | ls_src la.clj
+ls_1="$(ls_out "$(ls_run "$ls_p")")"
+echo '(ns la) (defn h {:inline (fn [x] `[:two ~x])} [x] [:call x])' | ls_src la.clj
+ls_check "(ls-g) :inline metadata gained, then edited, reaches cached callers" "$ls_1 $(ls_out "$(ls_run "$ls_p")")" "[:one 1] [:two 1]"
+
+# (ls-h) a REPL edit reaches a namespace required after it, cached or not, and
+# nothing compiled against it is published
+ls_new h
+echo '(ns la) (defn gen [] 1)' | ls_src la.clj
+echo '(ns lb (:require [la])) (defmacro m [] (la/gen))' | ls_src lb.clj
+echo '(ns lc (:require [lb])) (def v (lb/m))' | ls_src lc.clj
+echo '(ns ld (:require [lc])) (defn v [] lc/v)' | ls_src ld.clj
+ls_p="(require 'ld) (println (ld/v))"
+ls_m="(require 'lb) (binding [*ns* (the-ns 'lb)] (eval '(defmacro m [] 7)))"
+ls_g="(require 'lb) (alter-var-root #'la/gen (constantly (fn [] 8)))"
+ls_1="$(ls_out "$(ls_run "$ls_m $ls_p")") $(ls_out "$(ls_run "$ls_p")")"
+ls_2="$(ls_out "$(ls_run "$ls_m $ls_p")") $(ls_out "$(ls_run "$ls_g $ls_p")")"
+ls_3="$(ls_run "$ls_p")"
+ls_check "(ls-h) a macro or a fn it calls redefined at the REPL" \
+  "$ls_1 $ls_2 $(ls_out "$ls_3") / $(ls_hits "$ls_3")" "7 1 7 8 1 / la lb lc ld"
+# ...while a reload from source, a namespace removed and required again, and a
+# root changed under a namespace that only calls it leave the cache in use
+ls_4="$(ls_run "(require 'lb) (require 'lb :reload) $ls_p")"
+ls_5="$(ls_run "$ls_m (remove-ns 'lb) (dosync (alter @#'clojure.core/*loaded-libs* disj 'lb)) $ls_p")"
+echo '(ns le (:require [la])) (defn v [] (la/gen))' | ls_src le.clj
+ls_run "(require 'le)" >/dev/null
+ls_6="$(ls_run "(require 'la) (alter-var-root #'la/gen (constantly (fn [] 8))) (require 'le) (println (le/v))")"
+ls_check "(ls-h2) reloads, removals and open-world root changes keep hitting" \
+  "$(ls_out "$ls_4") $(ls_hits "$ls_4") / $(ls_out "$ls_5") $(ls_hits "$ls_5") / $(ls_out "$ls_6") $(ls_hits "$ls_6")" \
+  "1 la lb lc ld / 1 la lb lb lc ld / 8 la le"
+
+# (ls-i) temp files: a day-old one was abandoned and goes with the next publish;
+# a recent one may still be being written, whichever pid it names
+ls_new i
+echo '(ns la) (defn v [] 1)' | ls_src la.clj
+ls_run "(require 'la)" >/dev/null
+ls_v1="$(find "$ls_d/cache" -type d -name v1)"
+: > "$ls_v1/old.so.part123"; touch -t 200101010000 "$ls_v1/old.so.part123"
+: > "$ls_v1/new.so.part123"
+echo '(ns la) (defn v [] 2)' | ls_src la.clj
+ls_run "(require 'la)" >/dev/null
+ls_check "(ls-i) abandoned temp files are swept, recent ones kept" \
+  "$(ls "$ls_v1" | grep -F .part | tr '\n' ' ')" "new.so.part123 "
+# (ls-j) two namespaces loading at once on two threads, the second outliving the
+# first: neither leaves its load's state behind
+ls_new j
+echo '(ns sy) (def a-in (promise)) (def b-in (promise)) (def a-done (promise))' | ls_src sy.clj
+echo '(ns pa (:require [sy])) (deliver sy/a-in 1) @sy/b-in' | ls_src pa.clj
+echo '(ns pb (:require [sy])) (deliver sy/b-in 1) @sy/a-done (def file *file*)' | ls_src pb.clj
+ls_p="(require 'sy) (let [a (future (require 'pa)) _ @@(resolve 'sy/a-in) b (future (require 'pb))] @a (deliver @(resolve 'sy/a-done) 1) @b)
+ (println (map (fn [p] (jolt.host/scheme-eval-string (str \"(let ((v (\" p \"))) (if (or (not v) (null? v)) 0 1))\"))) [\"jolt-load-frames\" \"jolt-form-ordinal\" \"jolt-def-ordinal-sink\" \"jolt-def-capture\" \"aot-loading-file\"])) (shutdown-agents)"
+ls_check "(ls-j) loads overlapping on two threads leave no load state behind" \
+  "$(ls_out "$(ls_run "$ls_p")") $(ls_out "$(ls_run "$ls_p")")" "(0 0 0 0 0) (0 0 0 0 0)"
+# (ls-k) the types a caller reads off its callee's var: a changed return hint
+# reaches cached callers, and reading them doesn't cost the caller its narrowing
+ls_new k
+echo '(ns lb) (defn f ^double [x] (double x)) (defn g [x] x)' | ls_src lb.clj
+echo '(ns lc (:require [lb])) (defn r [n] (if (pos? n) (r (dec n)) n)) (defn q [] (let [a (lb/g 1)] (try (/ (lb/f a) 0) (catch ArithmeticException _ :div))))' | ls_src lc.clj
+ls_p="(require 'lc) (println (lc/q))"
+ls_run "$ls_p" >/dev/null
+echo '(ns lb) (defn f ^double [x] (double x)) (defn g [y] (identity y))' | ls_src lb.clj
+ls_1="$(ls_run "$ls_p")"
+echo '(ns lb) (defn f [x] (long x)) (defn g [y] (identity y))' | ls_src lb.clj
+ls_2="$(ls_run "$ls_p")"
+ls_check "(ls-k) a changed return hint reaches cached callers, a changed body doesn't touch them" \
+  "$(ls_out "$ls_1") $(ls_hits "$ls_1") / $(ls_out "$ls_2")" "##Inf lc / :div"
+# (ls-l) only a namespace's own code can use its private macros, so they don't
+# tie its callers to what it requires
+ls_new l
+echo '(ns la) (defn gen [] 1)' | ls_src la.clj
+echo '(ns lb (:require [la])) (defmacro ^:private m [] (la/gen)) (defn v [] (m))' | ls_src lb.clj
+echo '(ns lc (:require [lb])) (defn w [] (lb/v))' | ls_src lc.clj
+ls_p="(require 'lc) (println (lc/w))"
+ls_run "$ls_p" >/dev/null
+echo '(ns la) (defn gen [] 2)' | ls_src la.clj
+ls_1="$(ls_run "$ls_p")"
+ls_check "(ls-l) a private macro's namespace recompiles, its callers don't" \
+  "$(ls_out "$ls_1") $(ls_hits "$ls_1")" "2 lc"
+rm -rf "$ls_root"
 
 echo ""
 echo "aot-cache smoke: $pass passed, $fails failed"

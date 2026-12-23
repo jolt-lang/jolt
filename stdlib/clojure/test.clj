@@ -339,7 +339,7 @@
      ;; `p/thrown?` must not be captured by the by-name thrown? path below.
      (and (seq? form) (symbol? (first form))
           (contains? (methods clojure.test/assert-expr) (first form)))
-     (clojure.test/assert-expr msg form)
+     (do (jolt.host/note-user-code!) (clojure.test/assert-expr msg form))
 
       ;; (is (thrown? Class body...))
       (thrown-form? form "thrown?")

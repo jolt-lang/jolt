@@ -250,6 +250,7 @@ mutex-allocations
 name-frame-next!
 namespace-for
 note-resource-probe!
+note-user-code!
 ns-shaped-name?
 ns-source
 park-until-interrupt
@@ -386,6 +387,7 @@ unchecked-math?
 unmark-loaded!
 var-dynamic?
 var-linked?
+var-of
 var-redefined?
 var-root-callable?
 volatile-deref

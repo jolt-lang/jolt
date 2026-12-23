@@ -696,7 +696,8 @@
          (items (seq->list nform))
          (head (car items))
          (args (cdr items))
-         (expander (hc-macro-root (hc-resolve-cell ctx head)))
+         (cell (hc-resolve-cell ctx head))
+         (expander (hc-macro-root cell))
          (amp-env (if (pair? maybe-env) (car maybe-env) (jolt-hash-map))))
     ;; A macro's two implicit parameters are invisible to its caller, so an arity
     ;; error names the DECLARED count: (m 1 2) on a one-param macro is (2), not
@@ -709,6 +710,7 @@
     (when (and (procedure? expander)
                (not (proc-accepts? expander (fx+ 2 (length args)))))
       (jolt-arity-error-name (jolt-proc-arity-name expander) (length args)))
+    (when cell (note-compile-input! (var-cell-ns cell)))
     (apply jolt-invoke expander (hc-form-sans-file nform) amp-env args)))
 
 ;; Classify a global (non-local) symbol reference against the var registry:
@@ -936,20 +938,23 @@
                (base (if (and (not nr) (hc-cell-jvm-long-ret? cell))
                          (jolt-assoc base hc-kw-jvm-long-ret #t)
                          base))
-               (base (if (hc-cell-inline-const? cell)
+               (const? (hc-cell-inline-const? cell))
+               (base (if const?
                          (jolt-assoc base hc-kw-const-val (var-cell-root cell))
                          base))
                ;; :inline / :inline-arities metadata, read live from the cell so
                ;; alter-meta! applied before the next caller compiles reaches it.
                (vm (var-cell-meta cell))
-               (inl (and vm (not (jolt-nil? vm)) (jolt-get vm hc-kw-inline jolt-nil)))
+               (inl (if (pmap? vm) (jolt-get vm hc-kw-inline jolt-nil) jolt-nil))
                (base (if (not (jolt-nil? inl))
                          (jolt-assoc base hc-kw-inline inl)
                          base))
-               (iar (and vm (not (jolt-nil? vm)) (jolt-get vm hc-kw-inline-arities jolt-nil)))
+               (iar (if (pmap? vm) (jolt-get vm hc-kw-inline-arities jolt-nil) jolt-nil))
                (base (if (not (jolt-nil? iar))
                          (jolt-assoc base hc-kw-inline-arities iar)
                          base)))
+          ;; both were computed by running CELL's namespace
+          (when (or const? (not (jolt-nil? inl))) (note-compile-input! (var-cell-ns cell)))
           ;; :private — a ^:private var of ANOTHER namespace, which the analyzer
           ;; refuses to reference ("var: a/hidden is not public"), as the JVM's
           ;; Compiler.resolveIn / isMacro do. (var a/hidden) still takes it.
@@ -1489,7 +1494,7 @@
 ;; A build emits each def once and caches a namespace's compiled unit on its
 ;; text, so its ids are the def's name and the literal's position: "". The
 ;; runtime spine can compile the same def again in one process (a REPL re-eval)
-;; and replays code an earlier process compiled (the AOT and per-form caches),
+;; and replays code an earlier process compiled (the AOT cache),
 ;; so a splice's guard must fail against any other body of the var: the salt is
 ;; a 60-bit digest of the node as printed. A redefinition with another body, or
 ;; the same source expanding differently because a macro changed, gets another
