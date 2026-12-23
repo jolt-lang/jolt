@@ -478,7 +478,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the params of `-main` by the program's own calls of it; and a record field
   without counting `assoc` reached through `resolve` or `ns-publics`. Such a
   program could give a wrong answer, hang or crash.
-
+- **A built program no longer drops an error from a field it doesn't read.**
+  `(let [p (->P (+ 1 x) 2)] (:b p))` gave 2 with a string for `x`, and
+  `(:b (->P x 2))` did where the first field is `^double`. Both throw, as they do
+  under `jolt run`.
 
 ## [0.8.35] - 2026-12-16
 
