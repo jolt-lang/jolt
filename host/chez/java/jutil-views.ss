@@ -567,7 +567,7 @@
   (if (and (= 1 (length args)) (jolt-array? (car args)) (na-ref-kind? (jolt-array-kind (car args))))
       (ja->list (car args))
       args))
-(define (jx-str x) (if (string? x) x (jolt-str-render-one x)))
+(define (jx-str x) (jolt-str-piece x))
 
 ;; lists: state #(vector)
 (define (jxl-vec l) (vector-ref (jhost-state l) 0))

@@ -641,7 +641,7 @@
    (cons "size" out-stream-size)
    (cons "reset" out-stream-reset!)
    (cons "toString" (lambda (self . cs) (decode-bytevector (baos-bytes self)
-                                          (if (pair? cs) (list (jolt-str-render-one (car cs))) '()))))))
+                                          (if (pair? cs) (list (jolt-str-piece (car cs))) '()))))))
 ;; (str baos) is its toString — the collected bytes as text — as str is on the
 ;; JVM. It rendered as #object[java.io.OutputStream]; transit clients read the
 ;; payload back with (str baos).
@@ -1871,7 +1871,7 @@
   (when (jolt-nil? x)
     (throw-jvm 'NullPointerException
                (string-append "Cannot invoke \"String.length()\" because \"" param "\" is null")))
-  (if (string? x) x (jolt-str-render-one x)))
+  (jolt-str-piece x))
 
 ;; writeUTF: modified UTF-8, a two-byte length and then the bytes. U+0000 is C0 80
 ;; and an astral character is two three-byte surrogate units.
@@ -2404,7 +2404,7 @@
         ((and (string? mode) (string=? mode "r")) 'r)
         ((and (string? mode) (member mode '("rw" "rws" "rwd"))) 'rw)
         (else (throw-jvm 'IllegalArgumentException
-                         (string-append "Illegal mode \"" (jolt-str-render-one mode)
+                         (string-append "Illegal mode \"" (jolt-str-piece mode)
                                         "\" must be one of \"r\", \"rw\", \"rws\", or \"rwd\"")))))
 (define (raf-null-array!) (throw-null-array "b"))
 ;; (buf) or (buf off len) -> buf, off, len; a range outside the array is the
@@ -2575,9 +2575,9 @@
   jolt-nil)
 (register-host-methods! "print-stream"
   (list
-   (cons "print" (lambda (self x) (ps-emit self (sink-text self (writer-piece x)))))
+   (cons "print" (lambda (self x) (ps-emit self (sink-text self (print-piece x)))))
    (cons "println" (lambda (self . xs)
-                     (ps-emit-line self (string-append (sink-text self (if (null? xs) "" (writer-piece (car xs))))
+                     (ps-emit-line self (string-append (sink-text self (if (null? xs) "" (print-piece (car xs))))
                                                        "\n"))))
    ;; printf and format are the same call, and both answer the stream
    (cons "printf" (lambda (self a . rest)
@@ -2823,7 +2823,7 @@
                               (fx+ i 1))))
             (else (loop (fx+ i 1))))))))
 (def-var! "clojure.core" "__string-line-from"
-  (lambda (s from) (string-line-from (jolt-str-render-one s) (jnum->exact from))))
+  (lambda (s from) (string-line-from (jolt-str-piece s) (jnum->exact from))))
 
 ;; The next line of System/in, its terminator stripped, or nil at end of input.
 ;; Without this seam (read-line) and the REPL call nil.
@@ -3670,24 +3670,24 @@
           (cond
             ((out-stream? target)
              (out-stream-write-bytes! target
-                                      (string->utf8 (jolt-str-render-one content)))
+                                      (string->utf8 (jolt-str-piece content)))
              (jolt-close target) jolt-nil)
             ((char-writer? target)
-             (put-string (char-writer-port target) (jolt-str-render-one content))
+             (put-string (char-writer-port target) (jolt-str-piece content))
              (jolt-close target) jolt-nil)
             ;; the StringWriter / PrintWriter family (io.ss) accumulates through
             ;; its own .write method.
             ((and (jhost? target) (text-sink-tag? (jhost-tag target)))
-             (record-method-dispatch target "write" (jolt-list (jolt-str-render-one content)))
+             (record-method-dispatch target "write" (jolt-list (jolt-str-piece content)))
              (jolt-close target) jolt-nil)
             ;; a reify/proxy OutputStream takes the UTF-8 bytes through its
             ;; write(byte[],int,int), the way the JVM's OutputStreamWriter hands
             ;; them over; a reify/proxy Writer takes the text
             ((user-out-stream? target)
-             (user-out-stream-write! target (string->utf8 (jolt-str-render-one content)))
+             (user-out-stream-write! target (string->utf8 (jolt-str-piece content)))
              (jolt-close target) jolt-nil)
             ((user-writer? target)
-             (record-method-dispatch target "write" (jolt-list (jolt-str-render-one content)))
+             (record-method-dispatch target "write" (jolt-list (jolt-str-piece content)))
              (jolt-close target) jolt-nil)
             ;; a type extended with IOFactory: spit writes through io/writer on
             ;; the JVM, so through the extension's writer, which the writer arms
@@ -3979,7 +3979,7 @@
           ((char-array-arg? input) (char-array->string input))
           ((jfile? input) (apply jolt-slurp input (if (null? enc) '() (list io-kw-encoding (car enc)))))
           ((input-bytes input) => (lambda (bv) (decode-bytevector bv enc)))
-          (else (jolt-str-render-one input)))))
+          (else (jolt-str-piece input)))))
 ;; INPUT's text encoded under ENC: what a char source becomes on its way to a
 ;; byte sink, io/copy's (copy reader out-stream :encoding enc).
 (define (input-text-bytes input enc)

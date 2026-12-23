@@ -486,7 +486,7 @@
     (when (mm-prefers? mf dval-b dval-a)
       (throw-jvm (quote IllegalStateException)
                  (string-append "Preference conflict in multimethod '" (jolt-multifn-name mf)
-                                "': " (jolt-pr-str dval-b) " is already preferred to " (jolt-pr-str dval-a))))
+                                "': " (jolt-str-piece dval-b) " is already preferred to " (jolt-str-piece dval-a))))
     (jolt-with-mutex mm-tbl-mu
       ;; the sub-table lookup and its insert are one step: two threads preferring
       ;; different pairs under the same dval-a would otherwise each build a fresh

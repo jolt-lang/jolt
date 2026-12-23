@@ -144,7 +144,7 @@
             (loop (fx+ i 1)
                   (cons (string-append (if (fx= i 0) "" ", ")
                                        (if ref?
-                                           (if (jolt-nil? e) "null" (jolt-str-render-one e))
+                                           (java-string-of e)
                                            (number->string e)))
                         acc)))))))
 

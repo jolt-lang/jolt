@@ -183,7 +183,7 @@ CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaud
   hasheq narrowhash stringloops opfacts instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
   fnform ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
-  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck irvalidate seeddefs devbootsmoke \
+  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
   gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild
@@ -200,7 +200,7 @@ TEST-GATES := submodules selfhost ci
 # `seed` would demand a provisioned Chez just to print its skip line.
 seed: | submodules $(JOLT-CHEZ)
 	@sh host/chez/remint.sh --if-stale
-SEED-FREE := submodules seed remint shelloutcheck attributioncheck noticecheck readmecheck portcheck lockcheck \
+SEED-FREE := submodules seed remint shelloutcheck strrender attributioncheck noticecheck readmecheck portcheck lockcheck \
   gambit-seed-fresh gambitcheck gambitkernel gambitgencheck gambitboot gambiteval gambitunbound gambitvars \
   gambitstatics gambittwins gambitprofile gambitweb gambitwebcheck gambithashjs
 SEED-USERS := $(filter-out $(SEED-FREE),$(sort $(JOLT-TARGETS-NEEDING-DEPS) $(CI-GATES) $(TEST-GATES) gambitseed \
@@ -2233,6 +2233,11 @@ shelloutcheck:
 # syscall, and branch on the value. See the script for what asking twice cost.
 errnocheck:
 	@sh host/chez/errno-check.sh
+
+# A java class shows a value as String.valueOf or str does, not as print does,
+# whose collections leave their strings unquoted.
+strrender:
+	@sh host/chez/java-render-check.sh
 
 # Makefile dependency selection: explicit Chez overrides must bypass local
 # Makes provisioning so release jobs retain their chosen compiler and libc.

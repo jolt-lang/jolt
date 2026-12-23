@@ -1320,7 +1320,7 @@
     ;; CharSequence content equality — the same characters, whatever the receiver's
     ;; concrete type (a StringBuilder compares equal to the String it holds).
     ((string=? method "contentEquals")
-     (string=? s (jolt-str-render-one (arg 0))))
+     (string=? s (jolt-str-piece (arg 0))))
     ;; (.regionMatches s toffset other ooffset len), plus the leading-boolean
     ;; ignore-case overload the JVM also has.
     ((string=? method "regionMatches")

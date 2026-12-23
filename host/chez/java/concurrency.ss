@@ -249,7 +249,7 @@
 (define (task-execution-exception e)
   (let ((cause (jolt-unwrap-throw e)))
     (jolt-host-throwable "java.util.concurrent.ExecutionException"
-                         (jolt-str-render-one cause)
+                         (jolt-str-piece cause)
                          cause)))
 
 ;; Final value of a settled future (called OUTSIDE the lock): wrap a captured
@@ -4729,11 +4729,11 @@
                            (case (vector-ref st 0)
                              ((done) (if (vector-ref st 4)
                                          (string-append "Completed exceptionally: "
-                                                        (jolt-str-render-one (vector-ref st 4)))
+                                                        (jolt-str-piece (vector-ref st 4)))
                                          "Completed normally"))
                              ((cancelled) "Cancelled")
                              (else (string-append "Not completed, task = "
-                                                  (jolt-str-render-one (vector-ref st 8)))))
+                                                  (jolt-str-piece (vector-ref st 8)))))
                            "]"))))))
 ;; submit/execute above route a FutureTask through its own run (a Runnable on
 ;; the JVM), and a reify or deftype implementing Callable or Runnable through its
@@ -5405,7 +5405,7 @@
 
 ;; new CompletionException(x): the message is x.toString(), as Throwable(cause) makes it.
 (define (cf-completion-exception x)
-  (jolt-host-throwable "java.util.concurrent.CompletionException" (jolt-str-render-one x) x))
+  (jolt-host-throwable "java.util.concurrent.CompletionException" (jolt-str-piece x) x))
 (define (cf-new-cancellation)
   (jolt-host-throwable "java.util.concurrent.CancellationException" jolt-nil))
 ;; encodeThrowable(x): a failure a dependent stage stores.
@@ -5505,7 +5505,7 @@
             (jolt-throw x)
             (let ((x (if (and (cf-completion? x) (not (jolt-nil? (cf-cause x)))) (cf-cause x) x)))
               (jolt-throw (jolt-host-throwable "java.util.concurrent.ExecutionException"
-                                               (jolt-str-render-one x) x)))))
+                                               (jolt-str-piece x) x)))))
       r))
 (define (cf-report-join r)
   (if (cf-alt? r)
@@ -5790,7 +5790,7 @@
              (if (fx=? n 0)
                  "[Not completed]"
                  (string-append "[Not completed, " (number->string n) " dependents]")))
-            ((cf-alt? r) (string-append "[Completed exceptionally: " (jolt-str-render-one (cf-alt-ex r)) "]"))
+            ((cf-alt? r) (string-append "[Completed exceptionally: " (jolt-str-piece (cf-alt-ex r)) "]"))
             (else "[Completed normally]")))))
 (register-str-render! cf? cf-to-string)
 
@@ -6138,7 +6138,7 @@
 (define (rlock-owner-name owner)
   (cond
     ((jolt-fiber? owner)
-     (jolt-str-render-one (record-method-dispatch (fiber-thread-object owner) "getName" jolt-nil)))
+     (jolt-str-piece (record-method-dispatch (fiber-thread-object owner) "getName" jolt-nil)))
     ((let-values (((ids boxes) (jolt-with-mutex thread-boxes-mu (hashtable-entries thread-boxes-by-id))))
        (let loop ((i 0))
          (cond ((fx= i (vector-length ids)) #f)
@@ -7218,7 +7218,7 @@
 
 (define (jolt-signal-ctor name)
   (when (jolt-nil? name) (throw-jvm 'NullPointerException "name"))
-  (let* ((nm (jolt-str-render-one name)) (n (jolt-signal-number nm)))
+  (let* ((nm (jolt-str-piece name)) (n (jolt-signal-number nm)))
     (unless n (throw-jvm 'IllegalArgumentException (string-append "Unknown signal: " nm)))
     (make-jolt-signal nm n)))
 

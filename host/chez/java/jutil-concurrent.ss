@@ -517,7 +517,7 @@
         ((number? (car args))
          (let ((c (jnum->exact (car args))) (lf (inexact (cadr args))))
            (when (< c 0) (throw-jvm 'IllegalArgumentException (string-append "Illegal Capacity: " (number->string c))))
-           (when (or (<= lf 0) (nan? lf)) (throw-jvm 'IllegalArgumentException (string-append "Illegal Load: " (jolt-str-render-one (inexact (cadr args))))))
+           (when (or (<= lf 0) (nan? lf)) (throw-jvm 'IllegalArgumentException (string-append "Illegal Load: " (jolt-str-piece (inexact (cadr args))))))
            (make-jx-hashtable c lf)))
         (else
          (let* ((es (jxc-elems (car args)))

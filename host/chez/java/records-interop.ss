@@ -640,7 +640,7 @@
                          (jolt-int-overflow-throw))
                         (else (throw-jvm 'IllegalArgumentException
                                          (string-append "Value out of range for long: "
-                                                        (jolt-str-render-one x)))))))))
+                                                        (jolt-str-piece x)))))))))
         ((or (number? x) (jfloat? x) (jbigdec? x)) (jolt-int-cast x))
         (else (jolt-checkcast-fail x "java.lang.Number"))))
 (define (jolt-unbox-char x)
@@ -1108,9 +1108,9 @@
       (lambda args
         (let* ((a0 (if (pair? args) (car args) jolt-nil))
                (rest (if (pair? args) (cdr args) '()))
-               (data (if (pair? rest) (car rest) jolt-nil))
-               (cause (if (and (pair? rest) (pair? (cdr rest))) (cadr rest) jolt-nil))
-               (msg (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-render-one a0))))
+               (data (if (pair? rest) (exc-data (car rest)) (throw-no-ctor canonical)))
+               (cause (if (and (pair? rest) (pair? (cdr rest))) (exc-cause (cadr rest)) jolt-nil))
+               (msg (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-piece a0))))
           (if (jolt-nil? cause)
               (jolt-ex-info msg data)
               (jolt-ex-info msg data cause))))
@@ -1121,7 +1121,7 @@
           (cond
             ;; (E. msg cause enableSuppression writableStackTrace)
             ((and (pair? rest) (pair? (cdr rest)))
-             (let ((t (throwable-given canonical (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-render-one a0)) cause)))
+             (let ((t (throwable-given canonical (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-piece a0)) cause)))
                (when (and (pair? (cddr rest)) (null? (cdddr rest)) (not (jolt-truthy? (cadr rest))))
                  (throwable-disable-suppression! t))
                t))
@@ -1136,8 +1136,8 @@
             ;; (ExecutionException. (IllegalStateException. "bad")) has the message
             ;; "java.lang.IllegalStateException: bad", not nil.
             ((and (null? rest) (ex-info-map? a0))
-             (jolt-host-throwable canonical (jolt-str-render-one a0) a0))
-            (else (jolt-host-throwable canonical (jolt-str-render-one a0) cause)))))))
+             (jolt-host-throwable canonical (jolt-str-piece a0) a0))
+            (else (jolt-host-throwable canonical (jolt-str-piece a0) cause)))))))
 
 ;; toString (str/print) for throwable records: Throwable's "ClassName: message",
 ;; the ": message" dropped when there is none. Only ExceptionInfo's own toString
@@ -1154,15 +1154,15 @@
            (data (jolt-ex-info-record-data x)))
       (if (equal? class-name "clojure.lang.Compiler$CompilerException")
           (let ((c (jolt-ex-info-record-cause x)))
-            (string-append (if (jolt-nil? msg) "" (jolt-str-render-one msg))
+            (string-append (if (jolt-nil? msg) "" (jolt-str-piece msg))
                            (if (and (jolt-ex-info-record? c)
                                     (member (jolt-ex-info-record-class-name c)
                                             '("clojure.lang.ExceptionInfo" "clojure.lang.Compiler$CompilerException")))
                                (string-append "\n" (let ((m (jolt-ex-info-record-message c)))
-                                                      (if (jolt-nil? m) "null" (jolt-str-render-one m))))
+                                                      (java-string-of m)))
                                "")))
       (string-append class-name
-                     (if (jolt-nil? msg) "" (string-append ": " (jolt-str-render-one msg)))
+                     (if (jolt-nil? msg) "" (string-append ": " (jolt-str-piece msg)))
                      (if (or (jolt-nil? data) (not (equal? class-name "clojure.lang.ExceptionInfo")))
                          ""
                          (string-append " " (jolt-pr-str data))))))))
@@ -1188,11 +1188,11 @@
         ((condition? v) (condition->message-string v))
         (else jolt-nil)))
 
-;; "class: message", the JVM Throwable.toString. jolt-str-render-one already
+;; "class: message", the JVM Throwable.toString. jolt-str-piece already
 ;; renders an ex-info record that way (source-registry.ss); a raw condition has no
 ;; class of its own, so its message stands alone.
 (define (jolt-throwable-tostring v)
-  (if (condition? v) (condition->message-string v) (jolt-str-render-one v)))
+  (if (condition? v) (condition->message-string v) (jolt-str-piece v)))
 
 ;; Suppressed throwables live beside the throwable, not in it: a table from the
 ;; throwable to its list, newest first. The record has no slot for them, and a

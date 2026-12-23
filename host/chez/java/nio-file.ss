@@ -309,7 +309,7 @@
 (define (npath-string-of x)
   (cond ((nio-path? x) (nio-path-str x))
         ((jfile? x) (jfile-path x))
-        (else (jolt-str-render-one x))))
+        (else (jolt-str-piece x))))
 
 ;; The ROOTS must match, not merely the absoluteness: "C:/a" does not start with
 ;; "D:/", and both are rooted. Comparing the roots also makes the answer
@@ -548,7 +548,7 @@
          (provider (and (string? scheme) (hashtable-ref nio-scheme-providers scheme #f))))
     (or provider
         (zip-throw "java.nio.file.ProviderNotFoundException"
-                   (string-append "Provider \"" (if (string? scheme) scheme (jolt-str-render-one uri))
+                   (string-append "Provider \"" (if (string? scheme) scheme (jolt-str-piece uri))
                                   "\" not found")))))
 ;; newFileSystem(Path ...): the zip filesystem's, once zipfs.ss is loaded; no
 ;; provider here opens a file as a filesystem.
@@ -737,7 +737,7 @@
     (lambda (out)
       (let loop ((s (jolt-seq data)))
         (unless (jolt-nil? s)
-          (put-string out (jolt-str-render-one (jolt-first s)))
+          (put-string out (jolt-str-piece (jolt-first s)))
           (put-char out #\newline)
           (loop (jolt-next s)))))))
 (define (nio-output-data->bv data)
@@ -2133,7 +2133,7 @@
             (else (throw-jvm 'UnsupportedOperationException (unknown-msg o)))))
     '() opts))
 (define (fc-posix-unknown-option o)
-  (string-append (if (link-option? o) "NOFOLLOW_LINKS" (jolt-str-render-one o)) " not supported"))
+  (string-append (if (link-option? o) "NOFOLLOW_LINKS" (jolt-str-piece o)) " not supported"))
 ;; newFileChannel's defaults and checks, before anything touches the disk: with
 ;; neither READ nor WRITE a channel reads, or writes when APPEND is given; READ
 ;; with APPEND, and APPEND with TRUNCATE_EXISTING, are IllegalArgumentException.
@@ -4892,7 +4892,7 @@
   (define (joined xs) (let loop ((xs xs) (acc ""))
                         (if (null? xs) acc
                             (loop (cdr xs) (string-append acc (enum-name (car xs)) "/")))))
-  (let* ((s (string-append (jolt-str-render-one (record-method-dispatch (acl-entry-who e) "getName" (jolt-vector)))
+  (let* ((s (string-append (jolt-str-piece (record-method-dispatch (acl-entry-who e) "getName" (jolt-vector)))
                            ":" (joined (acl-entry-perms e))))
          (s (string-append (substring s 0 (- (string-length s) 1)) ":"))
          (s (if (null? (acl-entry-flags e))
@@ -5491,7 +5491,7 @@
                       (apply nio-files-call "newOutputStream" p (nio-after-charset args))
                       (record-method-dispatch (charset-for-name (nio-charset-name args)) "newEncoder" jolt-nil))))
 (define (nio-files-write-string p text . args)
-  (let ((bytes (charset-encode-report (jolt-str-render-one text) (nio-charset-name args))))
+  (let ((bytes (charset-encode-report (jolt-str-piece text) (nio-charset-name args))))
     (apply nio-files-call "write" p (na-bv->bytearray bytes) (nio-after-charset args))))
 (define (nio-files-mismatch a b)
   (let* ((x (nio-path-bytes a)) (y (nio-path-bytes b))

@@ -136,7 +136,7 @@
     ;; URLConnection.toString: the implementation class and the URL
     ((string=? name "toString")
      (list (string-append "sun.net.www.protocol.jar.JarURLConnection:"
-                          (jolt-str-render-one (embedded-connection-resource self)))))
+                          (jolt-str-piece (embedded-connection-resource self)))))
     ((string=? name "setDoInput") (list (embedded-connection-set! self 4 (car args))))
     ((string=? name "getDoInput") (list (embedded-connection-get self 4)))
     ((string=? name "setDoOutput") (list (embedded-connection-set! self 5 (car args))))

@@ -156,7 +156,7 @@
               (lambda (n)
                 (when (< (jnum->exact n) 0)
                   (throw-jvm 'IllegalArgumentException
-                             (string-append "Negative number of mappings: " (jolt-str-render-one n))))
+                             (string-append "Negative number of mappings: " (jolt-str-piece n))))
                 (make-lhm #f)))))
 
 (define (lh-fi f method . args) (apply jolt-fi-call f method args))
@@ -360,7 +360,7 @@
               (lambda (n)
                 (when (< (jnum->exact n) 0)
                   (throw-jvm 'IllegalArgumentException
-                             (string-append "Negative number of elements: " (jolt-str-render-one n))))
+                             (string-append "Negative number of elements: " (jolt-str-piece n))))
                 (make-lhs)))))
 (define (lhs-chain-of s) (if (lhs? s) (jhost-state s) (jhost-state (jhost-state s))))
 (define (lhs-rev? s) (not (lhs? s)))

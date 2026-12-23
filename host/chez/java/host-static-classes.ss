@@ -624,6 +624,12 @@
              (set! sink-pending-live (fx+ sink-pending-live 1))
              (if hi jolt-replacement-string ""))
             (hi (string (surrogates->char hi (jsurr-unit p))))
+;; What print(x) and println(x) put out: String.valueOf, so a number is its
+;; digits where write(int)'s is a character.
+(define (print-piece x)
+  (cond ((char-array-arg? x) (char-array->string x))
+        ((jsurr? x) x)
+        (else (render-piece x))))
             (else jolt-replacement-string))))))
 ;; A port-writer's sink is its live port, so stdout and a with-out-str capture
 ;; never pair with each other; core print's own writes to the port (printing.ss)
@@ -793,10 +799,10 @@
                         jolt-nil))
         (cons "append" (lambda (self x . rest)
                          (let ((p (port-writer-port self))) (display (sink-text p (append-text x rest)) p)) self))
-        (cons "print" (lambda (self x) (let ((p (port-writer-port self))) (display (sink-text p (writer-piece x)) p)) jolt-nil))
+        (cons "print" (lambda (self x) (let ((p (port-writer-port self))) (display (sink-text p (print-piece x)) p)) jolt-nil))
         (cons "println" (lambda (self . xs)
                           (let ((p (port-writer-port self)))
-                            (display (sink-text p (if (null? xs) "" (writer-piece (car xs)))) p)
+                            (display (sink-text p (if (null? xs) "" (print-piece (car xs)))) p)
                             (display "\n" p))
                           jolt-nil))
         (cons "flush" (lambda (self) (flush-output-port (port-writer-port self)) jolt-nil))
@@ -894,9 +900,7 @@
         (record-method-dispatch t "write" (jolt-list "\n"))
         (pw-emit-text t "\n"))))
 (define (pw-print! self x)              ; print(char) too is text: write(s, 0, 1)
-  (cond ((char-array-arg? x) (pw-text! self (char-array->string x)))
-        ((jsurr? x) (pw-text! self x))
-        (else (pw-text! self (render-piece x)))))
+  (pw-text! self (print-piece x)))
 (define (pw-pass! self name)              ; flush / close, when the target has one
   (let ((t (pw-target self)))
     (when (or (and (jhost? t) (host-method-ref (jhost-tag t) name))
@@ -1470,7 +1474,7 @@
   (hm-note-key! self k)
   (hashtable-set! (hm-tbl self) k v)
   (let ((wt (props-writethrough self)))
-    (when wt (jolt-with-mutex sys-prop-mu (hashtable-set! wt k (if (string? v) v (jolt-str-render-one v)))))))
+    (when wt (jolt-with-mutex sys-prop-mu (hashtable-set! wt k (jolt-str-piece v))))))
 ;; --- Properties.load ---------------------------------------------------------
 ;; The JDK's .properties line format (Properties.load0 / LineReader / loadConvert):
 ;; blank lines and lines whose first non-whitespace char is # or ! are skipped;
@@ -1626,7 +1630,7 @@
       ;; previous value and never the one it was shadowing in the defaults.
       (cons "setProperty" (lambda (self k v)
                             (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
-                              (props-put! self k (if (string? v) v (jolt-str-render-one v)))
+                              (props-put! self k (jolt-str-piece v))
                               old)))
       (cons "put" (lambda (self k v)
                     (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
@@ -2067,7 +2071,7 @@
               (jolt-unchecked-int (unbox (atomic-box self)))
               (jnum->exact (unbox (atomic-box self))))))
         (cons "longValue" (lambda (self) (jnum->exact (unbox (atomic-box self)))))
-        (cons "toString" (lambda (self) (jolt-str-render-one (unbox (atomic-box self))))))))
+        (cons "toString" (lambda (self) (java-string-of (unbox (atomic-box self))))))))
   (for-each (lambda (t) (register-host-methods! t atomic-methods))
             (cons atomic-legacy-tag atomic-tags)))
 ;; java.util.Collections/unmodifiable* and synchronized*, and the empty and
@@ -2118,7 +2122,7 @@
   (lambda (n)
     (when (< (jnum->exact n) 0)
       (throw-jvm 'IllegalArgumentException
-                 (string-append "Negative number of " what ": " (jolt-str-render-one n))))
+                 (string-append "Negative number of " what ": " (jolt-str-piece n))))
     (make)))
 (register-class-statics! "java.util.HashMap"
   (list (cons "newHashMap" (hm-sized-new "mappings" (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash hm-key=?) '())))))))
@@ -2285,8 +2289,8 @@
   (lambda (src . _)
     (make-jhost "string-reader"
       (vector (cond ((string? src) src)
-                    ((jolt-array? src) (strings-append (map jolt-str-render-one (seq->list (jolt-seq src)))))
-                    (else (jolt-str-render-one src)))
+                    ((jolt-array? src) (strings-append (map jolt-str-piece (seq->list (jolt-seq src)))))
+                    (else (jolt-str-piece src)))
               0 0 #f))))
 ;; Slot 3 is set on the string-reader io/reader hands back over an in-memory
 ;; source (a jar entry, a baked resource): that one is a BufferedReader on the
@@ -2626,7 +2630,7 @@
 (register-class-ctor! "StringTokenizer"
   (lambda (s . delims) (make-jhost "string-tokenizer"
     (vector (list->vector
-             (tokenize (if (string? s) s (jolt-str-render-one s))
+             (tokenize (jolt-str-piece s)
                        (if (null? delims) " \t\n\r\f" (car delims)))) 0))))
 (register-host-methods! "string-tokenizer"
   (list (cons "hasMoreTokens" st-more?)
@@ -2646,7 +2650,7 @@
 ;; apply over a list as long as the edit script.
 ;; empty-value is #f until setEmptyValue; until then an empty joiner renders
 ;; prefix+suffix, as the JDK does.
-(define (sj-arg x) (if (string? x) x (if (eq? x jolt-nil) "null" (jolt-str-render-one x))))
+(define (sj-arg x) (java-string-of x))
 ;; a constructor or setEmptyValue argument: Objects.requireNonNull's NPE for nil
 (define (sj-required x what)
   (if (eq? x jolt-nil)
@@ -2997,7 +3001,7 @@
              (string-from-code-points x (jnum->exact (car rest)) (jnum->exact (cadr rest)))
              (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.lang.String")))
         ((string? x) (string-copy x))
-        (else (jolt-str-render-one x))))
+        (else (jolt-str-piece x))))
 ;; Fixed-arity case-lambda avoids rest-list allocation and `apply` on every
 ;; (String. ...) call, and decodes byte[]/bytevector slices directly from the
 ;; backing bytevector with no intermediate bytevector copy.
@@ -3018,7 +3022,7 @@
                      (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.lang.String"))
                     (else (throw-no-ctor "java.lang.String")))))
            ;; String(StringBuilder) and String(StringBuffer)
-           ((sb-jhost? x) (jolt-str-render-one x))
+           ((sb-jhost? x) (jolt-str-piece x))
            (else (throw-no-ctor "java.lang.String"))))
     ((x a)
      (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
@@ -3109,12 +3113,12 @@
   (lambda (actual name . _)
     (jolt-host-throwable "clojure.lang.ArityException"
       (string-append "Wrong number of args (" (jvm-arity-count actual)
-                     ") passed to: " (if (string? name) name (jolt-str-render-one name))))))
+                     ") passed to: " (jolt-str-piece name)))))
 (register-class-ctor! "clojure.lang.ArityException"
   (lambda (actual name . _)
     (jolt-host-throwable "clojure.lang.ArityException"
       (string-append "Wrong number of args (" (jvm-arity-count actual)
-                     ") passed to: " (if (string? name) name (jolt-str-render-one name))))))
+                     ") passed to: " (jolt-str-piece name)))))
 
 ;; java.text.ParseException(String s, int errorOffset): unlike the exceptions
 ;; above, its second ctor arg is an int offset (getErrorOffset), not a cause.
@@ -3124,7 +3128,7 @@
 ;; caller wrote them) and the message is built from them as getMessage builds it.
 (define (make-fs-exc-ctor canonical)
   (lambda args
-    (let* ((str-arg (lambda (x) (and (not (jolt-nil? x)) (jolt-str-render-one x))))
+    (let* ((str-arg (lambda (x) (and (not (jolt-nil? x)) (jolt-str-piece x))))
            (nth-arg (lambda (n) (and (> (length args) n) (str-arg (list-ref args n)))))
            (file (nth-arg 0)) (other (nth-arg 1)) (reason (nth-arg 2)))
       (jolt-host-throwable/detail canonical
@@ -3164,7 +3168,7 @@
        (lambda args
          (let* ((a0 (if (pair? args) (car args) jolt-nil))
                 (off (if (and (pair? args) (pair? (cdr args))) (cadr args) 0))
-                (msg (if (string? a0) a0 (jolt-str-render-one a0)))
+                (msg (jolt-str-piece a0))
                 (rec (jolt-host-throwable "java.text.ParseException" msg)))
            (jolt-ex-info-record-error-offset-set! rec off)
            rec))))
@@ -3200,9 +3204,9 @@
                (code (if (and (pair? rest) (pair? (cdr rest))) (cadr rest) 0))
                (msg (cond (given? (if (or (string? reason) (jolt-nil? reason))
                                       reason
-                                      (jolt-str-render-one reason)))
+                                      (jolt-str-piece reason)))
                           ((jolt-nil? cause) jolt-nil)
-                          (else (jolt-str-render-one cause))))
+                          (else (jolt-str-piece cause))))
                (t (jolt-host-throwable canonical msg cause)))
           (jolt-ex-info-record-error-offset-set! t
             (vector state code (if counts
@@ -3267,7 +3271,7 @@
   (let ((name (charset-arg-name cs)))
     (if (or (charset-lookup name) (iconv-known? name)) cs (unsupported-encoding-throw name))))
 (define (url-encode s . rest)
-  (let* ((str (if (string? s) s (jolt-str-render-one s)))
+  (let* ((str (jolt-str-piece s))
          (cs (url-charset (if (null? rest) "UTF-8" (car rest))))
          (n (string-length str))
          (out '()))
@@ -3298,7 +3302,7 @@
         ((and (char<=? #\a c) (char<=? c #\f)) (- (char->integer c) 87))
          (else (throw-jvm 'IllegalArgumentException "URLDecoder: illegal hex escape"))))
 (define (url-decode s . rest)
-  (let* ((str (if (string? s) s (jolt-str-render-one s)))
+  (let* ((str (jolt-str-piece s))
          (cs (list (url-charset (if (null? rest) "UTF-8" (car rest)))))
          (n (string-length str))
          (out '()))
@@ -3369,7 +3373,7 @@
         ((jolt-nil? x) (throw-null-array "src"))
         ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) (na-bytearray->bv x))
         ((string? x) (string->utf8 x))
-        (else (string->utf8 (jolt-str-render-one x)))))
+        (else (string->utf8 (jolt-str-piece x)))))
 (define (b64-encode x alphabet pad?)
   (let* ((bs (->bytevector x)) (n (bytevector-length bs)) (out '()))
     (let loop ((i 0))
@@ -3572,7 +3576,7 @@
 ;; Pattern/compile returns a jolt-regex value (regex-t), so str/replace, re-find,
 ;; .split etc. accept it transparently.
 (define (pattern-quote s)
-  (let ((meta "\\.[]{}()*+-?^$|&") (s (if (string? s) s (jolt-str-render-one s))) (out '()))
+  (let ((meta "\\.[]{}()*+-?^$|&") (s (jolt-str-piece s)) (out '()))
     (let loop ((i 0))
       (if (= i (string-length s)) (list->string (reverse out))
           (let ((c (string-ref s i)))
@@ -3732,7 +3736,7 @@
   (if (keyword-t? tag)
       (let ((ns (keyword-t-ns tag)))
         (if (and ns (not (jolt-nil? ns))) (string-append ns "/" (keyword-t-name tag)) (keyword-t-name tag)))
-      (jolt-str-render-one tag)))
+      (jolt-str-piece tag)))
 ;; hsc-mu (java/class-model.ss) covers this registry too: it is reachable from
 ;; Clojure as clojure.core/__register-class-methods!, so from a namespace load,
 ;; which is now parallel. Single-key reads stay unlocked — strong hashtables,
@@ -4206,7 +4210,7 @@
         ((and (pair? args) (null? (cdr args)) (jolt-nil? (car args))) '())
         (else args)))
 (define (reflect-construct cls . args)
-  (apply host-new (if (jclass? cls) (jclass-name cls) (jolt-str-render-one cls)) args))
+  (apply host-new (if (jclass? cls) (jclass-name cls) (jolt-str-piece cls)) args))
 ;; clojure.lang.Var / Symbol / Keyword statics — all four used to raise "No
 ;; dependency provides", and typedclojure gensyms every fresh type variable
 ;; through Symbol/intern. Var.find is find-var, missing-namespace error
@@ -4247,11 +4251,11 @@
               (lambda (cls args) (apply reflect-construct cls (reflect-args args))))
         (cons "invokeStaticMethod"
               (lambda (cls method args)
-                (apply host-static-call (if (jclass? cls) (jclass-name cls) (jolt-str-render-one cls))
-                       (jolt-str-render-one method) (reflect-args args))))
+                (apply host-static-call (if (jclass? cls) (jclass-name cls) (jolt-str-piece cls))
+                       (jolt-str-piece method) (reflect-args args))))
         (cons "invokeInstanceMethod"
               (lambda (target method args)
-                (record-method-dispatch target (jolt-str-render-one method)
+                (record-method-dispatch target (jolt-str-piece method)
                                         (list->cseq (reflect-args args)))))
         ;; The two companions a reflective caller reaching a member through
         ;; getMethods (java/natives-array.ss) needs. prepRet unboxes a primitive
@@ -4521,7 +4525,7 @@
 (define (arrays-to-string a)
   (if (jolt-nil? a) "null"
       (arrays-join-strings
-       (map (lambda (x) (if (jolt-nil? x) "null" (jolt-str-render-one x))) (ja->list a)))))
+       (map java-string-of (ja->list a)))))
 ;; deepToString descends into nested arrays: a reference array as deepToString,
 ;; a primitive one as toString, and an array already being rendered (one that
 ;; contains itself) as "[...]".
@@ -4531,7 +4535,7 @@
         (arrays-join-strings
          (map (lambda (x)
                 (cond ((jolt-nil? x) "null")
-                      ((not (jolt-array? x)) (jolt-str-render-one x))
+                      ((not (jolt-array? x)) (jolt-str-piece x))
                       ((not (na-ref-kind? (jolt-array-kind x))) (arrays-to-string x))
                       ((memq x seen) "[...]")
                       (else (walk x (cons a seen)))))
@@ -4725,8 +4729,8 @@
                                      xs)))))
          (cons "toString"
                (case-lambda
-                 ((o) (if (jolt-nil? o) "null" (jolt-str-render-one o)))
-                 ((o d) (if (jolt-nil? o) d (jolt-str-render-one o)))))
+                 ((o) (java-string-of o))
+                 ((o d) (if (jolt-nil? o) d (jolt-str-piece o)))))
          (cons "isNull" (lambda (o) (jolt-nil? o)))
          (cons "nonNull" (lambda (o) (not (jolt-nil? o))))
          ;; the message is a String, or a Supplier of one asked only on failure
@@ -5289,7 +5293,7 @@
         (cons "equals" (lambda (o x) (jolt=2 o x)))
         (cons "hashCode" (lambda (o) (opt-hashcode o)))
         (cons "toString" (lambda (o) (if (opt-present? o)
-                                         (string-append "Optional[" (jolt-str-render-one (opt-value o)) "]")
+                                         (string-append "Optional[" (jolt-str-piece (opt-value o)) "]")
                                          "Optional.empty")))))
 (register-eq-arm! (lambda (a b) (or (opt? a) (opt? b)))
                   (lambda (a b) (and (opt? a) (opt? b) (eq? (opt-present? a) (opt-present? b))
@@ -5436,7 +5440,7 @@
 ;; global hierarchy, which is how the multifn record spells "none of my own".
 (let ((multifn-ctor
        (lambda (name dispatch default hierarchy)
-         (make-multifn (jolt-str-render-one name) dispatch default
+         (make-multifn (jolt-str-piece name) dispatch default
                        (if (jolt-nil? hierarchy) #f hierarchy)))))
   (register-class-ctor! "MultiFn" multifn-ctor)
   (register-class-ctor! "clojure.lang.MultiFn" multifn-ctor))
@@ -5568,7 +5572,7 @@
   (let ((hit (charset-lookup s)))
     (ascii-string-down (if hit (car hit) s))))
 (define (charset-for-name s)
-  (let ((s (jolt-str-render-one s)))
+  (let ((s (jolt-str-piece s)))
     (if (not (charset-legal-name? s))
         (throw-jvm 'java.nio.charset.IllegalCharsetNameException s)
         (let ((hit (charset-lookup s)))
@@ -5582,7 +5586,7 @@
 (define (charset-name c) (vector-ref (jhost-state c) 0))
 (define (charset-encode-max c) (vector-ref (jhost-state c) 1))
 ;; One charset ARGUMENT — a name string or a Charset object — as its name string.
-;; A Charset jhost does not render to its name (jolt-str-render-one gives
+;; A Charset jhost does not render to its name (jolt-str-piece gives
 ;; "#object[java.nio.charset.Charset]"), so encoding through an object used to
 ;; match no arm and fall through to the UTF-8 default: (.getBytes "õ" (Charset/
 ;; forName "ISO-8859-1")) returned the UTF-8 bytes [195 181] instead of [245].
@@ -5590,7 +5594,7 @@
 (define (charset-arg-name c)
   (cond ((string? c) c)
         ((and (jhost? c) (string=? (jhost-tag c) "charset")) (charset-name c))
-        (else (jolt-str-render-one c))))
+        (else (jolt-str-piece c))))
 ;; Charset.availableCharsets: a SortedMap from each charset's canonical name to
 ;; the Charset, over the table above. muuntaja reads its keySet at load to know
 ;; which charsets a request may name. The system iconv decodes more than these,
@@ -5605,7 +5609,7 @@
   (list (cons "forName" charset-for-name)
         (cons "availableCharsets" charset-available)
         (cons "defaultCharset" (lambda () (make-jhost "charset" (vector "UTF-8" #x10FFFF))))
-        (cons "isSupported" (lambda (s) (if (charset-lookup (jolt-str-render-one s)) #t #f)))))
+        (cons "isSupported" (lambda (s) (if (charset-lookup (jolt-str-piece s)) #t #f)))))
 (register-host-methods! "charset"
   (list (cons "name" (lambda (c) (charset-name c)))
         (cons "displayName" (lambda (c) (charset-name c)))

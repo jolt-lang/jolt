@@ -298,7 +298,7 @@
     (if (null? xs) s
         (let ((e (car xs)))
           (if (jolt-truthy? (jolt-contains? s e))
-              (throw-jvm (quote IllegalArgumentException) (string-append "Duplicate key: " (jolt-str-render-one e)))
+              (throw-jvm (quote IllegalArgumentException) (string-append "Duplicate key: " (jolt-str-piece e)))
               (loop (cdr xs) (jolt-conj1 s e)))))))
 (register-class-statics! "PersistentHashSet" (list (cons "createWithCheck" phs-create-with-check)))
 (register-class-statics! "clojure.lang.PersistentHashSet" (list (cons "createWithCheck" phs-create-with-check)))
@@ -323,7 +323,7 @@
           (cond ((null? xs) m)
                 ((null? (cdr xs)) (throw-jvm (quote IllegalArgumentException)
                                              (string-append "No value supplied for key: "
-                                                            (jolt-str-render-one (car xs)))))
+                                                            (jolt-str-piece (car xs)))))
                 (else (loop (cddr xs) (assoc m (car xs) (cadr xs)))))))))
 (define (coll-create-into empty x)
   (jolt-invoke (var-deref "clojure.core" "into") empty x))
@@ -981,7 +981,7 @@
 ;; parses at the radix
 (define (parse-int-range s b e radix type)
   (when (jolt-nil? s) (throw-jvm 'NullPointerException jolt-nil))
-  (let* ((str (if (string? s) s (jolt-str-render-one s)))
+  (let* ((str (jolt-str-piece s))
          (b (jolt-unbox-int b)) (e (jolt-unbox-int e)) (radix (jolt-unbox-int radix))
          (len (string-length str)))
     (unless (and (<= 0 b) (<= b e) (<= e len))
@@ -1133,7 +1133,7 @@
 (register-class-statics! "Boolean"
   (list (cons "TYPE" "boolean")
         ;; null and any text but "true" (in any case) are false
-        (cons "parseBoolean" (lambda (s) (jolt-parse-boolean (if (or (string? s) (jolt-nil? s)) s (jolt-str-render-one s)))))
+        (cons "parseBoolean" (lambda (s) (jolt-parse-boolean (if (or (string? s) (jolt-nil? s)) s (jolt-str-piece s)))))
         ;; Boolean.valueOf(boolean) and valueOf(String); there is no other overload
         (cons "valueOf" (lambda (x)
                           (cond ((boolean? x) x)
@@ -1269,7 +1269,7 @@
         (cons "valueOf(reflect)" jolt-reflect-double-value-of)
         ;; a Float argument widens, as the double parameter takes it:
         ;; (Double/toString (float 0.1)) is "0.10000000149011612"
-        (cons "toString" (lambda (x) (jolt-str-render-one (jolt-unbox-double x))))
+        (cons "toString" (lambda (x) (jolt-str-piece (jolt-unbox-double x))))
         ;; isNaN(double) and its kin have one overload, which the JVM compiler
         ;; resolves whatever the argument: a Float widens, a long converts, nil
         ;; fails unboxing and a String is no Number
@@ -1388,7 +1388,7 @@
                          (if (and (jsurr-high? c) (< (+ idx 1) (ja-len s)) (jsurr-low? (ja-ref s (+ idx 1))))
                              (char->integer (surrogates->char (jsurr-unit c) (jsurr-unit (ja-ref s (+ idx 1)))))
                              (char->cp c))))
-                      (jolt-str-code-point-at (jolt-str-render-one s) idx)))))
+                      (jolt-str-code-point-at (jolt-str-piece s) idx)))))
         ;; codePointOf, getName and the Unicode properties Chez has no data for
         ;; (directionality, mirroring, emoji, the Unicode identifier rules) are
         ;; char-props.ss and char-names.ss, which load on first reference.
@@ -1470,7 +1470,7 @@
 (define (char-seq-text x npe)
   (cond ((string? x) x)
         ((jolt-nil? x) (throw-jvm 'NullPointerException npe))
-        ((jch-isa? (jolt-cast-class-name x) "java.lang.CharSequence") (jolt-str-render-one x))
+        ((jch-isa? (jolt-cast-class-name x) "java.lang.CharSequence") (jolt-str-piece x))
         (else #f)))
 ;; ...and of an overload the compiler resolves, where anything else fails the cast
 (define (char-seq-cast x npe)
@@ -1618,7 +1618,7 @@
 ;; Core has no Locale class, so it reads the rendering (RFC 0008); the points
 ;; narrow a missed key to its language.
 (define (jolt-locale-key l)
-  (let* ((s (jolt-str-render-one l))
+  (let* ((s (jolt-str-piece l))
          (h (let loop ((i 0)) (cond ((fx>=? (fx+ i 1) (string-length s)) #f)
                                     ((and (char=? (string-ref s i) #\_) (char=? (string-ref s (fx+ i 1)) #\#)) i)
                                     (else (loop (fx+ i 1))))))
@@ -1656,9 +1656,7 @@
 ;; file and resolved at call time.
 (define string-value-of
   (case-lambda
-    ((x) (cond ((jolt-nil? x) "null")
-               ((char-array-arg? x) (char-array->string x))
-               (else (jolt-str-render-one x))))
+    ((x) (if (char-array-arg? x) (char-array->string x) (java-string-of x)))
     ((x offset count)
      (string-chars-null-check x)
      (unless (char-array-arg? x)
@@ -1690,8 +1688,8 @@
                                              (not (string? (car parts))))
                                         (seq->list (jolt-seq (car parts)))
                                         parts)))
-                         (str-join-strs (map jolt-str-render-one items)
-                                        (jolt-str-render-one delim)))))
+                         (str-join-strs (map java-string-of items)
+                                        (jolt-str-piece delim)))))
         ;; String.format([Locale] fmt, Object...): jvm-format-string below
         ;; a nil first argument is the format, not a Locale, unless a format
         ;; string follows it
@@ -1791,7 +1789,7 @@
 ;; jolt-lang/time owns java.util.Locale and registers the rest (RFC 0008).
 ;;
 ;; The key is a locale ID STRING, not a Locale: core has no Locale class, and
-;; rendering the argument through jolt-str-render-one reaches the library's Locale
+;; rendering the argument through jolt-str-piece reaches the library's Locale
 ;; (registered with a :str yielding its id) without core naming the class.
 (let ((kw (lambda (n) (keyword #f n))))
   (jolt-register-extension-point! (kw "currency-data")
@@ -1853,7 +1851,7 @@
 ;; only come from jolt code that built one by hand, so it names itself in the
 ;; message rather than reading as a missing method.
 (define (normalizer-form-index form)
-  (let ((nm (if (normalizer-form? form) (normalizer-form-name form) (jolt-str-render-one form))))
+  (let ((nm (if (normalizer-form? form) (normalizer-form-name form) (jolt-str-piece form))))
     (cond ((string=? nm "NFC")  0)
           ((string=? nm "NFD")  1)
           ((string=? nm "NFKC") 2)
@@ -1866,12 +1864,12 @@
 ;; at the first character that disagrees instead of normalizing the whole string
 ;; to compare it (gh-1066).
 (define (normalizer-normalize s form)
-  (jtn-normalize (jolt-str-render-one s) (normalizer-form-index form)))
+  (jtn-normalize (jolt-str-piece s) (normalizer-form-index form)))
 (register-class-statics! "java.text.Normalizer"
   (list (cons "normalize" normalizer-normalize)
         (cons "isNormalized"
               (lambda (s form)
-                (jtn-normalized? (jolt-str-render-one s) (normalizer-form-index form))))))
+                (jtn-normalized? (jolt-str-piece s) (normalizer-form-index form))))))
 
 ;; Class.forName: an array descriptor ("[C") is its own class token; a class Jolt
 ;; can back (registered statics/ctor, or a java.*/clojure.* core class) yields a
@@ -2192,7 +2190,7 @@
 (define (sys-set-property k v)
   (jolt-with-mutex sys-prop-mu
     (let ((prev (hashtable-ref sys-prop-table k jolt-nil)))
-      (hashtable-set! sys-prop-table k (if (string? v) v (jolt-str-render-one v)))
+      (hashtable-set! sys-prop-table k (jolt-str-piece v))
       prev)))
 (define (sys-clear-property k)
   (jolt-with-mutex sys-prop-mu
@@ -2366,7 +2364,7 @@
 (register-host-methods! "object"
   (list (cons "hashCode" (lambda (o) (jolt-hasheq o)))
         (cons "equals" (lambda (o x) (eq? o x)))
-        (cons "toString" (lambda (o) (jolt-str-render-one o)))))
+        (cons "toString" (lambda (o) (jolt-str-piece o)))))
 
 ;; ---- clojure.lang.LispReader$StringReader -----------------------------------
 ;; The JVM reader's string-literal handler. It is package-private, but a library

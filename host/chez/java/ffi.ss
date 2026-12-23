@@ -12,7 +12,7 @@
 ;; foreign-fn calls and these helpers transparently.
 
 ;; --- a jolt value used AS a string -------------------------------------------
-;; jolt-str-render-one is the `str` coercion, and it renders nil as "". That is
+;; jolt-str-piece is the `str` coercion, and it renders nil as "". That is
 ;; right for str and it is right where the boundary copies a VALUE — string->ptr
 ;; and with-c-string document exactly that. It is wrong wherever the string names
 ;; something, because an absent name silently became an empty one: dlopen(""), a
@@ -27,7 +27,7 @@
   (if (jolt-nil? x)
       (throw-jvm 'IllegalArgumentException
                  (string-append "jolt.ffi: " what " must be a string, got nil"))
-      (jolt-str-render-one x)))
+      (jolt-str-piece x)))
 
 ;; --- loading shared objects --------------------------------------------------
 ;; (jolt.ffi/load-library name) loads a .so/.dylib by name (resolved by the OS
@@ -79,7 +79,7 @@
 (define (ffi-candidate-list name)
   (if (or (pvec? name) (jolt-seq? name) (jolt-lazyseq? name))
       (map (lambda (c) (ffi-str-arg "library candidate" c)) (seq->list (jolt-seq name)))
-      (list (jolt-str-render-one name))))
+      (list (jolt-str-piece name))))
 
 ;; Try each candidate in order; answer the one that loaded.
 ;;
@@ -1275,12 +1275,12 @@
 ;;
 ;; nil answers NULL, allocating nothing, so it round-trips against ptr->string
 ;; above — which has always read NULL back as nil. Before this the pair lost the
-;; distinction in one direction: nil went through jolt-str-render-one, which
+;; distinction in one direction: nil went through jolt-str-piece, which
 ;; renders it "", so it came back as "" and an absent string was indistinguishable
 ;; from a present empty one. "" itself still allocates its one NUL byte and still
 ;; reads back as "", which is what keeps the two answers apart.
 ;;
-;; Every value that is not nil keeps going through jolt-str-render-one, the `str`
+;; Every value that is not nil keeps going through jolt-str-piece, the `str`
 ;; coercion: with-c-string documents "Copy VALUE", not "copy a string", and
 ;; with-c-string-array maps over arbitrary values. Only nil is special, for the
 ;; same reason it is special in a :string position — it is what jolt spells
@@ -1298,7 +1298,7 @@
       (let* ((n (ja-len s)) (bv (make-bytevector n)))
         (ja-bytes->bv! s 0 bv 0 n)
         bv)
-      (string->utf8 (jolt-str-render-one s))))
+      (string->utf8 (jolt-str-piece s))))
 
 (define (ffi-string->ptr s)
   (if (jolt-nil? s)

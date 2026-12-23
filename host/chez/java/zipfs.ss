@@ -150,7 +150,7 @@
 
 ;; "jar:<file uri>[!/entry]": the archive's host path, and the entry ("/" if none)
 (define (zipfs-uri-parts uri)
-  (let* ((s (jolt-str-render-one uri))
+  (let* ((s (jolt-str-piece uri))
          (spec (if (and (>= (string-length s) 4) (string-ci=? (substring s 0 4) "jar:"))
                    (substring s 4 (string-length s))
                    s))
@@ -419,7 +419,7 @@
          (bv (if lines?
                  (let ((sep (if (nio-windows?) "\r\n" "\n")))
                    (charset-encode-report
-                    (strings-append (map (lambda (l) (string-append (jolt-str-render-one l) sep))
+                    (strings-append (map (lambda (l) (string-append (jolt-str-piece l) sep))
                                               (seq->list data)))
                     (nio-charset-name rest)))
                  (na-bytearray->bv data)))
@@ -655,7 +655,7 @@
      (cons "toUri" (lambda (path)
                      (let ((z (zpath-zfs path)))
                        (uri-ctor (string-append "jar:"
-                                                (jolt-str-render-one (nio-path->uri (nio-windows?) (zipfs-fp z)))
+                                                (jolt-str-piece (nio-path->uri (nio-windows?) (zipfs-fp z)))
                                                 "!" (embedded-uri-encode (zname-shown (zpath-name path))))))))
      (cons "register" (lambda (path . args) (throw-jvm 'UnsupportedOperationException jolt-nil)))))
    zipfs-uri->path
