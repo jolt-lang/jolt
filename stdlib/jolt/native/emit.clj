@@ -277,14 +277,22 @@
                             :double])
                          args))))
       :abs (if (= t :long)
-             (let [r (fresh! :long)]
-               (line! "if (" (first one) " == INT64_MIN) " (raise! node :overflow))
-               (line! r " = (" (first one) " < 0) ? -(" (first one) ") : " (first one) ";")
+             ;; the operand in a temp: gcc refuses -(INT64_MIN) of a literal
+             ;; under -Werror even behind the guard
+             (let [a (fresh! :long) r (fresh! :long)]
+               (line! a " = " (first one) ";")
+               (if (first (proven? node :no-ov))
+                 (verify! node (str a " == INT64_MIN"))
+                 (line! "if (" a " == INT64_MIN) " (raise! node :overflow)))
+               (line! r " = (" a " < 0) ? -" a " : " a ";")
                r)
              (str "fabs(" (first one) ")"))
       ;; Math.abs(long) wraps: Long/MIN_VALUE is its own absolute value
       :jabs (if (= t :long)
-              (str "((" (first one) " < 0) ? (int64_t)(0ULL - (uint64_t)" (first one) ") : " (first one) ")")
+              (let [a (fresh! :long) r (fresh! :long)]
+                (line! a " = " (first one) ";")
+                (line! r " = (" a " < 0) ? (int64_t)(0ULL - (uint64_t)" a ") : " a ";")
+                r)
               (str "fabs(" (first one) ")"))
       :to-double (as-double (first one) (second one))
       :to-long (if (= :long (second one))

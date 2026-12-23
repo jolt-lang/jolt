@@ -532,10 +532,18 @@
   '#{if do recur let* loop*})
 
 (defn- norm-head
-  "A clojure.core-qualified head (what a syntax-quoting macro emits) read as
-  the unqualified name the region language uses."
+  "The head as the region language names it: a clojure.core-qualified one (what a
+  syntax-quoting macro emits) unqualified, and a builtin's name the namespace
+  gives its own var, (:refer-clojure :exclude [max]), qualified, so that var's
+  helper or macro is meant and never the builtin."
   [op]
-  (if (and (symbol? op) (= "clojure.core" (namespace op))) (symbol (name op)) op))
+  (cond
+    (not (symbol? op)) op
+    (= "clojure.core" (namespace op)) (symbol (name op))
+    (and (nil? (namespace op)) (not (clojure-specials op)) (or (builtins op) (special-heads op)))
+    (let [v (resolve op) own (when (var? v) (str (:ns (meta v))))]
+      (if (or (nil? own) (= "clojure.core" own)) op (symbol own (str (:name (meta v))))))
+    :else op))
 
 (defn- user-macro?
   "A head that names a macro, not a region local, builtin or special form: the

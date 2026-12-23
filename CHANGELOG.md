@@ -182,7 +182,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   but dropped `cancel!`, which the process shim calls by name. So closing a
   child's output, as `sh` does, threw "Attempting to call unbound fn:
   #'jolt.io-poller/cancel!". The shake now keeps `cancel!` and `forget!`
-  whenever it keeps any of the poller (#2360).
+  whenever it keeps any of the poller (#2360). A `clojure.core.async` port of a
+  program's own had the same fault: `>!!`, `take!` and the other channel ops on
+  one threw in a tree-shaken binary.
 
 - **String case conversion honours its `Locale`.** `(.toUpperCase s locale)` and
   `(.toLowerCase s locale)` dropped the argument. Turkish and Azeri now map
@@ -337,9 +339,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through `resolve`, `ns-resolve`, `ns-publics`, `eval` or `load-string`. Each
   such call is now decided where it is made. A literal name, such as
   `(resolve 'app.core/hot)` or `(ns-publics 'app.core)`, leaves the fns it can
-  name untyped. A name built at run time, or one of these fns passed as a
+  name untyped, through an alias or a `:rename` too. A name built at run time,
+  code run from data (`eval`, `load-string`), or one of these fns passed as a
   value, turns off param inference for the whole build, with a note saying
   which call did it (#2365).
+- A built binary whose only `eval` was `clojure.lang.Compiler/eval` was built
+  without the compiler and died at the call. `--tree-shake` also missed
+  `Var/find`, `Var/intern` and `.findInternedVar`, which find a var by name as
+  `resolve` does.
+- A `:refer` with `:rename` or `:exclude` was registered in a built binary under
+  the original names, so `(resolve 'new-name)` answered nil there.
+- A native region took a call to a builtin's name for the builtin when the
+  namespace excluded it from clojure.core and defined its own: a `defnative max`
+  was never called.
 - A binary whose only `eval` was in a def's metadata, as in
   `(def ^{:v (eval form)} x 1)`, was built without the compiler and died at
   startup (#2331).

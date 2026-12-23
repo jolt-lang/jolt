@@ -715,6 +715,20 @@
            '((let [if 2] (if (pos? n) if 0)))
            [[1] [-1]] :raw true)
 
+;; A namespace that excludes a builtin's clojure.core name and defines its own
+;; means its own: a helper is called, a plain fn refused.
+(ns native-own-names
+  (:refer-clojure :exclude [max min])
+  (:require [jolt.native :refer [defnative]]))
+(defnative max [a b] (+ a b))
+(defn min [a b] (- a b))
+(ns native-test)
+(binding [*ns* (the-ns 'native-own-names)]
+  (check-run "a helper named like a builtin is the helper" '[^long a ^long b]
+             '((max a (clojure.core/max a b))) [[2 3] [5 1]] :raw true)
+  (check-reject "a fn named like a builtin is not the builtin" '[^long a ^long b]
+                '((min a b)) #"not allowed in a native region: native-own-names/min"))
+
 ;; The region registry is keyed by a hash of the C: a second region that
 ;; arrives with the name and different C raises instead of running the first.
 (check-eq "a region name registered with other C raises"
@@ -988,6 +1002,11 @@
                                           (catch ArithmeticException e (.getMessage e)))
               "integer overflow")
     (check-eq "C abs -3" (f -3) 3)))
+(check-run "abs of literals and of a nested abs" '[^long a]
+           '((+ (abs -5) (abs (abs a)) (Math/abs (Math/abs (Math/abs a))) (bit-and 7 (Math/abs -9223372036854775807))))
+           [[-3] [4]] :raw true)
+(check-run "abs of the least long, a literal" '[^long a] '((+ a (abs -9223372036854775808))) [[1]])
+(check-run "Math/abs of signed zeros and NaN" '[^double a] '((Math/abs a)) [[-0.0] [0.0] [##NaN] [##-Inf]] :raw true)
 (check-reject "max over a long and a double" '[^long a ^double b] '((max a b)) #"all longs or all doubles")
 (check-reject "Math/min over a long and a double" '[^long a ^double b] '((Math/min a b)) #"all longs or all doubles")
 (check-reject "Math/max takes two" '[^double a] '((Math/max a)) #"takes two arguments")

@@ -1349,13 +1349,12 @@
                n
                (error 'jolt-build "JOLT_WP_MAX_ROUNDS must be a non-negative integer" s))))))
 
-;; SELECT answers the nodes to type the program from, given every analyzed one:
-;; all of them, or what a tree-shaken binary keeps. REPORT!, when not #f, takes the
+;; SELECT, given every analyzed node, answers (values NODES ESCAPES): the ones to
+;; type the program from, all of them or what a tree-shaken binary keeps, and the
+;; defs called where the fixpoint cannot see it, whose params stay untyped. NODES
+;; is #f when any def can be: then nothing is seeded. REPORT!, when not #f, takes the
 ;; text saying how each param and field was typed (JOLT_WP_EXPLAIN). DONE! takes
 ;; whether the fixpoint converged, each time it runs.
-;; The def keys a literal call by name reaches (dce-wp-by-name), set by the
-;; build's SELECT: they escape, so the fixpoint types none of their params.
-(define bld-wp-escapes '())
 (define (bld-wp-infer! ordered select report! done!)
   ;; the build's compilation unit (ei-unit) is created + published by the build setup
   ;; before any flag is set, so the whole-program seeds set here — and the mode flags —
@@ -1432,10 +1431,9 @@
     ;; The fixpoint types a param from every call in the program, so one form it
     ;; has not seen can pass anything anywhere: then nothing is seeded, and the
     ;; emit falls back to per-form inference.
-    ;; SELECT answers #f when the program can call a fn the fixpoint cannot see
-    ;; called: then nothing is seeded either.
+    ;; So too when SELECT says the program can call a def it cannot see called.
     (unless skipped?
-      (let* ((all (reverse nodes)) (selected (select all)))
+      (let*-values (((all) (reverse nodes)) ((selected escapes) (select all)))
        (when selected
         (when (getenv "JOLT_WP_TRACE")
           (display (string-append "[wp] typing from " (number->string (length selected))
@@ -1444,11 +1442,8 @@
           (lambda ()
             (let* ((program (apply jolt-vector selected))
                    (cap (bld-wp-max-rounds))
-                   (escapes (keyword #f "escapes"))
-                   (opts (if cap
-                             (jolt-hash-map (keyword #f "max-rounds") cap
-                                            escapes (apply jolt-vector bld-wp-escapes))
-                             (jolt-hash-map escapes (apply jolt-vector bld-wp-escapes)))))
+                   (opts (jolt-hash-map (keyword #f "max-rounds") (or cap jolt-nil)
+                                        (keyword #f "escapes") (apply jolt-vector escapes))))
               (if report!
                   (report! (jolt-wp-explain! (ei-unit) program opts))
                   (jolt-wp-infer! (ei-unit) program opts))
@@ -1478,7 +1473,25 @@
                      ((cseq? spec) (seq->list spec))
                      (else '()))))
     (when (and (pair? items) (symbol-t? (car items)))
-      (let ((target (symbol-t-name (car items))))
+      (let* ((target (symbol-t-name (car items)))
+             (opt (lambda (name)
+                    (let loop ((xs (cdr items)))
+                      (and (pair? xs) (pair? (cdr xs))
+                           (if (and (keyword? (car xs)) (string=? (keyword-t-name (car xs)) name))
+                               (cadr xs)
+                               (loop (cddr xs)))))))
+             (sym-names (lambda (v)
+                          (if (or (pvec? v) (cseq? v))
+                              (map symbol-t-name (filter symbol-t? (seq->list v)))
+                              '())))
+             (excl (sym-names (opt "exclude")))
+             (rename (let ((r (opt "rename"))) (and r (pmap? r) r)))
+             (refer! (lambda (nm)
+                       (let* ((r (and rename (jolt-get rename (jolt-symbol #f nm))))
+                              (local (if (symbol-t? r) (symbol-t-name r) nm)))
+                         (emit! (string-append "(chez-register-refer! " (ei-str-lit ns-name)
+                                               " " (ei-str-lit local) " " (ei-str-lit target)
+                                               " " (ei-str-lit nm) ")"))))))
         (let loop ((xs (cdr items)))
           (when (and (pair? xs) (pair? (cdr xs)))
             (let ((k (car xs)) (v (cadr xs)))
@@ -1493,19 +1506,27 @@
                                          " " (ei-str-lit (symbol-t-name v))
                                          " " (ei-str-lit target) ")")))
                   ;; :refer [a b] / :refer :all — a defmethod on a referred multifn
-                  ;; resolves the bare name through the refer table at runtime.
+                  ;; resolves the bare name through the refer table at runtime, under
+                  ;; the name :rename gives it, as the loader registers it (ns.ss).
                   ((or (string=? (keyword-t-name k) "refer") (string=? (keyword-t-name k) "only"))
                    (cond
                      ((and (keyword? v) (string=? (keyword-t-name v) "all"))
-                      (emit! (string-append "(chez-register-refer-all! " (ei-str-lit ns-name)
-                                            " " (ei-str-lit target) ")")))
-                     ((or (pvec? v) (cseq? v))
-                      (for-each (lambda (n)
-                                  (when (symbol-t? n)
-                                    (emit! (string-append "(chez-register-refer! " (ei-str-lit ns-name)
-                                                          " " (ei-str-lit (symbol-t-name n))
-                                                          " " (ei-str-lit target) ")"))))
-                                (seq->list v))))))))
+                      (let ((renamed (if rename
+                                         (map symbol-t-name (filter symbol-t? (seq->list (jolt-keys rename))))
+                                         '())))
+                        (emit! (string-append "(chez-register-refer-all! " (ei-str-lit ns-name)
+                                              " " (ei-str-lit target) ")"))
+                        (when (pair? (append excl renamed))
+                          (emit! (string-append "(chez-register-refer-all-excludes! " (ei-str-lit ns-name)
+                                                " " (ei-str-lit target) " (list"
+                                                (apply string-append
+                                                       (map (lambda (n) (string-append " " (ei-str-lit n)))
+                                                            (append excl renamed)))
+                                                "))")))
+                        (for-each refer! renamed)))
+                     (else
+                      (for-each (lambda (nm) (unless (member nm excl) (refer! nm)))
+                                (sym-names v))))))))
             (loop (cddr xs))))))))
 
 ;; --- deferring the app's top-level forms out of the boot ---------------------
@@ -3249,25 +3270,24 @@
           (map dce-ns-ref (hashtable-ref bld-ns-required ns '())))
         (define (ns-records)
           (map (lambda (nf) (dce-rec #t #f (ns-require-refs (car nf)) "")) ordered))
-        ;; #f, with a note, when the program calls by a name the build cannot
-        ;; read; else #t, with the fns literal names reach in bld-wp-escapes
-        (define (wp-closed? nodes)
-          (let-values (((open escapes) (dce-wp-by-name nodes (ns-records) core-records entry-main)))
-            (set! bld-wp-escapes escapes)
-            (when open
-              (display (string-append "jolt build: note: whole-program inference is off: "
-                                      (car open) " calls " (cdr open)
-                                      " with a name built at run time\n")
-                       (current-error-port)))
-            (not open)))
-        (define (select-wp-nodes nodes)
-          (and (wp-closed? nodes)
-               (let ((live (dce-wp-reachable-nodes nodes (ns-records)
-                             core-records entry-main allow-dynamic)))
-                 (unless (eq? live nodes) (set! wp-filtered live))
-                 live)))
-        (define (select-all-wp-nodes nodes)
-          (and (wp-closed? nodes) nodes))
+        ;; A SELECT for bld-wp-infer!: what KEEP leaves of NODES, and the defs
+        ;; literal names reach; #f, with a note, when the program calls by a
+        ;; name the build cannot read.
+        (define (wp-select keep)
+          (lambda (nodes)
+            (let-values (((open escapes) (dce-wp-by-name nodes (ns-records) core-records entry-main)))
+              (when open
+                (display (string-append "jolt build: note: whole-program inference is off: "
+                                        (car open) " calls " (cdr open)
+                                        ", which can reach a fn by a name the build cannot read\n")
+                         (current-error-port)))
+              (values (and (not open) (keep nodes)) escapes))))
+        (define (live-wp-nodes nodes)
+          (let ((live (dce-wp-reachable-nodes nodes (ns-records)
+                        core-records entry-main allow-dynamic)))
+            (unless (eq? live nodes) (set! wp-filtered live))
+            live))
+        (define (all-wp-nodes nodes) nodes)
         ;; Emit every app namespace as DCE records, typed from what SELECT keeps.
         (define (emit-app-records select)
             (let ((saved-unit (ei-save-unit)) (bld-guarded-inline-was hc-guarded-inline-on))
@@ -3425,14 +3445,14 @@
                 ;; whose flags are all off (var-cache, source registration).
                 (ei-restore-unit! saved-unit))))))
         (define (app-records)
-          (let ((records (emit-app-records (if tree-shake? select-wp-nodes select-all-wp-nodes))))
+          (let ((records (emit-app-records (wp-select (if tree-shake? live-wp-nodes all-wp-nodes)))))
             (if (or (not wp-filtered)
                     (dce-wp-covers? wp-filtered core-records records entry-main allow-dynamic))
                 records
                 (begin
                   (when (getenv "JOLT_WP_TRACE")
                     (display "[wp] the emitted program runs a def left out of inference; emitting again with every form\n"))
-                  (emit-app-records select-all-wp-nodes)))))
+                  (emit-app-records (wp-select all-wp-nodes))))))
       (let-values
           (((core-strs app-strs drop-compiler?)
             (let ((records (app-records)))

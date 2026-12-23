@@ -22,12 +22,11 @@
   subset of Clojure: let, if, when, do, loop/recur, dotimes, and/or/not,
   arithmetic and comparisons, quot/rem/mod, bit-and/bit-or/bit-xor/bit-not and
   the three shifts, long/double, aget/aset/alength,
-  double-array/long-array/aclone (arrays the region owns), max/min/abs (and
-  their Math/ spellings, over longs or over doubles, each answering as the same
-  call outside a region does), and Math/sqrt, sin, cos, tan, exp, log, floor, ceil, pow, atan2.
-  It returns a long, double,
-  boolean, nil, or an array it owns, which arrives as a fresh double-array or
-  long-array.
+  double-array/long-array/aclone (arrays the region owns), max/min/abs and
+  Math/max, min, abs (over longs or over doubles, each answering as the same
+  call outside a region does), and Math/sqrt, sin, cos, tan, exp, log, floor,
+  ceil, pow, atan2. It returns a long, double, boolean, nil, or an array it
+  owns, which arrives as a fresh double-array or long-array.
 
   The region is checked when it is compiled — in the REPL too — and a program
   that would use an array after giving it away, or let one escape, is a compile

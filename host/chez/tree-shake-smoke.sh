@@ -297,6 +297,9 @@ fi
 # A child process with the IO poller in the binary: closing its pipes calls the
 # poller's cancel! and forget! by name, from the process shim (jolt#2360).
 run_local_case shake-poller-process-app app.core "" ""
+# A core.async port of the program's own: the native channel ops call the
+# overlay's fns for one by name.
+run_local_case shake-async-port-app app.core "" ""
 # Calls the fixpoint has to see or allow for, each of which gave a wrong answer
 # or crashed: from a macro's expander, ns metadata, a #tag's form, through #'f,
 # and to a ^:redef fn. The printed answers are the interpreter's.
@@ -312,6 +315,12 @@ for b in plain shake; do
     echo "  - wp-computed-name-app: FAIL (the $b build did not say inference is off)"; fail=1
   fi
 done
+# Calls through literal names, an alias's and a :rename's too: the build reads
+# them, so inference stays on and only the fns they name go untyped.
+run_local_case wp-named-calls-app app.core "" "" bail
+if grep -qs 'whole-program inference is off' "$tmp/wp-named-calls-app-plain-out" "$tmp/wp-named-calls-app-shake-err"; then
+  echo "  - wp-named-calls-app: FAIL (literal names turned inference off)"; fail=1
+fi
 # Values the inference types: every way to write a record field, a field that
 # may be nil, an element that is not there, a lazy body run again. A wrong type
 # crashes the binary.
@@ -334,7 +343,9 @@ if [ -f "$tmp/wp-retry-app-shake-err" ] \
   echo "  - wp-retry-app: FAIL (want one whole-program inference report on stderr)"; fail=1
   head -20 "$tmp/wp-retry-app-shake-err" | sed 's/^/      /'
 fi
-for c in "wp-open-calls-app:9.0 9 [1 4] 16 3.0 6" "wp-computed-name-app:9.0 9 9 9 9 9" \
+for c in "wp-open-calls-app:9.0 9 [1 4] 16 3.0 6" "wp-computed-name-app:9.0 9 9 9 9 9 9 9" \
+         "wp-named-calls-app:9.0 9.0 9.0 9.0 9.0 9.0 9 9 9 9 9" \
+         "shake-async-port-app:true 1 true 2 nil" \
          "wp-retry-app:threw 3 9.0" \
          "wp-typed-values-app:ok" \
          "wp-open-writes-app:3.0 6.0 ClassCastException NullPointerException ClassCastException"; do

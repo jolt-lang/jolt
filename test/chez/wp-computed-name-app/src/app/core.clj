@@ -11,4 +11,6 @@
   (println ((ns-resolve 'app.core (symbol (nm))) 3))
   (println ((get (ns-publics 'app.core) (symbol (nm))) 3))
   (println (eval (list (symbol "app.core" (nm)) 3)))
-  (println (load-string (str "(app.core/" (nm) " 3)"))))
+  (println (load-string (str "(app.core/" (nm) " 3)")))
+  (println (clojure.lang.Compiler/eval (list (symbol "app.core" (nm)) 3)))
+  (println ((clojure.lang.Var/find (symbol "app.core" (nm))) 3)))
