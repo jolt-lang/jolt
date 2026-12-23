@@ -58,6 +58,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `(TimeZone/getAvailableIDs)` lists the JDK's 632 ids, and with a raw offset the
   ids that have it.
+- **`set-agent-send-executor!`, `set-agent-send-off-executor!` and `send-via` use
+  the executor they are given (#591).** All three ignored it. With
+  `(Executors/newVirtualThreadPerTaskExecutor)` in both setters, `send`,
+  `send-off`, `future`, `pmap`, `pcalls` and `pvalues` run on virtual threads.
+  `clojure.lang.Agent/pooledExecutor` and `soloExecutor` answer the current ones,
+  to put back later.
+- The notes a build prints when `--tree-shake` is skipped, or inference is off,
+  say where each call is: `app.core/-main -> clojure.core/resolve
+  (app/core.clj:12:5)` (#590).
 - `Collections/newSetFromMap`, `ReentrantLock.newCondition` with `Condition`,
   `FileChannel` from `getChannel` on file streams and `RandomAccessFile`, and
   the range overloads of `Objects/checkIndex`'s family (#2371-#2381).
@@ -186,6 +195,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removed after a day.
 - Namespaces loaded on two threads at once no longer mix up which file and form
   each is loading.
+- **A failed `aset` in a `defnative` helper no longer aborts the process.** When
+  its index did not fit an int, the helper freed the array its caller had lent
+  it, and the caller freed it again. It throws "integer overflow", as an `aset`
+  in the region itself did.
+- **Under `jolt run` and in the REPL, a native region checks every long
+  operation for overflow, as a built binary does.** The JIT dropped the check
+  from an operation a loop repeats on the same values, so `(* n n)` inside a
+  `loop` wrapped. On arm64 a `*` with about ten values live got the check wrong
+  both ways: `5 * -3` could throw and `2^32 * 2^32` could answer. And `(* x 1)`
+  could throw "integer overflow".
+- **Two kinds of loop no longer hang a native region's compile:** one whose
+  variable climbs and then steps back, `(recur (if (> x 100) (dec x) (+ x 10))
+  ...)`, under `jolt run` and `jolt build`, and one behind a test that is always
+  false, under `jolt run`, where a `:specialize` value can make it so.
 - **Native regions compile in time that follows their size, not their nesting.**
   Each further level of nested loops made a `native` region take about five
   times longer to compile, ten with a long accumulator per level; seven nested
@@ -208,6 +231,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StackOverflowError` past about a million (#2433).
 - A collection literal of thousands of calls, `[(f) (f) ...]`, compiles in time
   close to linear in its length, where it was quadratic.
+- `(in-ns 'x)` in a `future` or an agent action throws `Can't set!: *ns* from
+  non-binding thread`, as `set!` does. It changed the caller's namespace.
+- An agent action sees the bindings of the `send` it came from. One queued behind
+  another saw those of the send that had started the agent's worker.
 - `(File/createTempFile prefix suffix nil)` uses the default temp directory. It
   threw "Permission denied" (#2382).
 - `File.isFile` is true only of a regular file, a class symbol nothing defines

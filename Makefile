@@ -617,6 +617,7 @@ documented-record:
 TESTBIN-INPUTS := host/chez jolt-core stdlib compatibility vendor/fs/src vendor/process/src vendor/cli/src vendor/grenadine/src vendor/grenadine-generated vendor/irregex vendor/mir
 testbin:
 	@if [ -n "$${JOLT_FORCE_TESTBIN:-}" ] || [ ! -x target/release/jolt ] || \
+	   [ host/chez/mir-patches -nt target/release/jolt ] || \
 	   [ -n "$$(find $(TESTBIN-INPUTS) -type f -newer target/release/jolt -print -quit 2>/dev/null)" ]; then \
 	  $(CHEZ) --script host/chez/build-jolt.ss release target/release/jolt; \
 	else \
@@ -1327,17 +1328,27 @@ transient:
 # (host/chez/stub/jolt_mir.c) as one shared object, which bin/jolt loads the
 # first time a region's call site does (host/chez/java/natives-array.ss). A
 # built jolt links the same objects in (build-jolt.ss) and needs none of this.
-MIR-SRCS := vendor/mir/mir.c vendor/mir/mir-gen.c vendor/mir/c2mir/c2mir.c host/chez/stub/jolt_mir.c
+#
+# The sources are vendor/mir with host/chez/mir-patches applied, in a directory
+# mir-source.sh names by their hash. MIR-SRC-STAMP holds that name and changes
+# only when it does, so an edited, added or removed patch rebuilds the library.
+MIR-SRC-STAMP := target/mir/source-dir
 MIR-CC = $(or $(JOLT_CC),cc)
 MIR-SO := target/mir/libjoltmir$(if $(filter Darwin,$(shell uname -s)),.dylib,.so)
-mirlib: $(MIR-SO)
-$(MIR-SO): $(MIR-SRCS) $(wildcard vendor/mir/*.h vendor/mir/c2mir/*.h vendor/mir/*/*.c vendor/mir/*/*.h)
-	@test -f vendor/mir/c2mir/c2mir.c || { echo "mirlib: vendor/mir is empty: git submodule update --init vendor/mir"; exit 1; }
+.PHONY: mir-source
+mir-source:
+$(MIR-SRC-STAMP): mir-source
 	@mkdir -p target/mir
-	@for f in $(MIR-SRCS); do \
-	  $(MIR-CC) -O2 -DNDEBUG -std=gnu11 -fsigned-char -fPIC -w -Wno-psabi -Ivendor/mir -c $$f -o target/mir/$$(basename $$f .c).o || exit 1; \
-	done
-	@$(MIR-CC) -shared -o $@ $(patsubst %.c,target/mir/%.o,$(notdir $(MIR-SRCS))) -lm -lpthread $(if $(filter Linux,$(shell uname -s)),-ldl)
+	@d=$$(sh host/chez/mir-source.sh) || exit 1; \
+	  [ "$$(cat $@ 2>/dev/null)" = "$$d" ] || echo "$$d" > $@
+mirlib: $(MIR-SO)
+$(MIR-SO): $(MIR-SRC-STAMP) host/chez/stub/jolt_mir.c
+	@d=$$(cat $(MIR-SRC-STAMP)); objs=; \
+	for f in $$d/mir.c $$d/mir-gen.c $$d/c2mir/c2mir.c host/chez/stub/jolt_mir.c; do \
+	  o=target/mir/$$(basename $$f .c).o; objs="$$objs $$o"; \
+	  $(MIR-CC) -O2 -DNDEBUG -std=gnu11 -fsigned-char -fPIC -w -Wno-psabi -I$$d -c $$f -o $$o || exit 1; \
+	done; \
+	$(MIR-CC) -shared -o $@ $$objs -lm -lpthread $(if $(filter Linux,$(shell uname -s)),-ldl)
 	@echo "mirlib: wrote $@"
 
 # Native regions (stdlib/jolt/native): every accepted program compiled with a
@@ -1345,7 +1356,9 @@ $(MIR-SO): $(MIR-SRCS) $(wildcard vendor/mir/*.h vendor/mir/c2mir/*.h vendor/mir
 # result, exception and input mutation, match the plain Clojure body where it
 # means the same and test/native/golden.edn where it does not, and leave no
 # live block or bad free; the rejected programs must fail to compile. Needs cc.
+# Then the regions whose compile once never ended, under a time limit.
 native: mirlib
+	@sh test/chez/native-terminates-smoke.sh
 	@bin/jolt run test/chez/native-test.clj
 
 # The native gate with cc's regions built under AddressSanitizer and UBSan, and
@@ -1414,6 +1427,11 @@ stateimage:
 # gates don't exercise).
 infer:
 	@$(CHEZ) --script host/chez/run-infer.ss
+
+# The type variables and unification inference runs on
+# (jolt.passes.types.constraint), driven directly.
+typeconstraint:
+	@$(CHEZ) --script host/chez/run-type-constraint.ss
 
 # The optimizing passes stay polynomial in nesting depth: nested loops (the
 # loop-var fixpoint and numeric loop-kinds) and nested ^Record-hinted fns

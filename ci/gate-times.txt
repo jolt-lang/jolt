@@ -236,3 +236,19 @@ vfaslbignums 0
 vfaslselfclosure 0
 vfaslstrings 0
 iridentity 10
+# Gates that had no line, the mean of runs 51374044119 and 51394692083
+# (2026-12-23, ubuntu-latest). typeconstraint had not run in CI by then: infer's
+# cost there, which it matches on one machine.
+cleaner 100
+stringloops 26
+typeconstraint 21
+constinline 20
+opfacts 20
+faultcontext 8
+loadtables 8
+aotcacheenvsmoke 6
+sentinelthrow 4
+instancemiss 1
+dirtycard 0
+hostdce 0
+inspectorsexpr 0

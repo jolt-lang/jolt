@@ -686,6 +686,10 @@
   (let* ((nm (ns-desig->name desig)) (_ (ns-undefer! nm)) (n (intern-ns! nm)))
     ;; set the THREAD-LOCAL current ns; *ns* reads derive from it (dyn-binding.ss),
     ;; so this is per-thread — concurrent nREPL sessions don't clobber each other.
+    ;; A binding conveyed from another thread is that thread's own, and in-ns is a
+    ;; set! of it.
+    (let ((f (and star-ns-cell (dyn-find-binding-frame star-ns-cell))))
+      (when f (dyn-check-owner f star-ns-cell)))
     (set-chez-ns! nm)
     (ns-entered-hook nm)
     n))
