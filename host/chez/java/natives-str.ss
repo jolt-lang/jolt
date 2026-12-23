@@ -981,31 +981,34 @@
 ;; nearly always; otherwise each character on its own, and UNMAPPABLE (a
 ;; procedure of the character) answers the bytes for one that does not -- the
 ;; charset's replacement for String.getBytes, a raise for a reporting encoder.
-;; Apple's ISO-8859-2 and -3 tables go further: they substitute a spelling
-;; ("gal." for 日) and still report the conversion exact. In a one-byte charset
-;; that shows as more bytes than characters, which is checked instead.
-(define (charset-one-byte? name)
-  (let ((cs (charset-canonical-down name)))
-    (exists (lambda (prefix)
-              (and (>= (string-length cs) (string-length prefix))
-                   (string=? (substring cs 0 (string-length prefix)) prefix)))
-            '("iso-8859-" "windows-125" "koi8-"))))
+;; Apple's iconv also substitutes a letter like the one it lacks, or a spelling
+;; ("gal." for 日), and still reports the conversion exact, so what it wrote is
+;; read back and compared. It never does so to ASCII.
+(define iconv-substitutes? (eq? (sa-os-family) 'macos))
+(define (ascii-string? s)
+  (let ((n (string-length s)))
+    (let loop ((i 0)) (or (fx=? i n) (and (char<? (string-ref s i) #\x80) (loop (fx+ i 1)))))))
+(define (iconv-exact-bytes s name)
+  (let* ((u (string->utf8 s)) (r (iconv-convert u "UTF-8" name)))
+    (and r (cdr r)
+         (or (not iconv-substitutes?)
+             (ascii-string? s)
+             (let ((back (iconv-convert (car r) name "UTF-8")))
+               (and back (bytevector=? (car back) u))))
+         (car r))))
 (define (charset-encode-iconv s name unmappable)
-  ;; the name is only looked at when the byte count is not the character count
-  (let* ((exact (lambda (r n) (and r (cdr r) (or (= (bytevector-length (car r)) n)
-                                                  (not (charset-one-byte? name))))))
-         (whole (iconv-convert (string->utf8 s) "UTF-8" name)))
-    (cond
-      ((exact whole (string-length s)) (car whole))
-      ((not (iconv-known? name)) (unsupported-encoding-throw name))
-      (else
-       (let-values (((out extract) (open-bytevector-output-port)))
-         (string-for-each
-          (lambda (c)
-            (let ((one (iconv-convert (string->utf8 (string c)) "UTF-8" name)))
-              (put-bytevector out (if (exact one 1) (car one) (unmappable c)))))
-          s)
-         (extract))))))
+  (cond
+    ((iconv-exact-bytes s name))
+    ((not (iconv-known? name)) (unsupported-encoding-throw name))
+    (else
+     (let-values (((out extract) (open-bytevector-output-port)))
+       (string-for-each
+        (lambda (c) (put-bytevector out (or (iconv-exact-bytes (string c) name) (unmappable c))))
+        s)
+       (extract)))))
+(define (iconv-can-encode? s name)
+  (or (and (iconv-exact-bytes s name) #t)
+      (if (iconv-known? name) #f (unsupported-encoding-throw name))))
 
 ;; (Object.hashCode parity — jolt-s32, java-string-hash, java-symbol-hash — lives
 ;; in natives-misc.ss: records-dispatch.ss's keyword/symbol .hashCode arms read

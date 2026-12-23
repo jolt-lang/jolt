@@ -5625,12 +5625,14 @@
                                           (string=? (charset-name c) (charset-name o)))))
         (cons "hashCode" (lambda (c) (java-string-hashcode (charset-name c))))))
 ;; CharsetEncoder.canEncode: over a string, every char must fit; over a char the
-;; char itself. A char is a Scheme char in jolt; a string a string.
+;; char itself. An iconv charset has no top character, so it is asked.
 (register-host-methods! "charset-encoder"
   (list (cons "canEncode"
               (lambda (e x)
-                (let ((lim (charset-encode-max (vector-ref (jhost-state e) 0))))
-                  (cond ((char? x) (if (<= (char->integer x) lim) #t #f))
+                (let* ((cs (vector-ref (jhost-state e) 0)) (lim (charset-encode-max cs)))
+                  (cond ((and (or (char? x) (string? x)) (not (charset-own? (charset-name cs))))
+                         (iconv-can-encode? (if (char? x) (string x) x) (charset-name cs)))
+                        ((char? x) (if (<= (char->integer x) lim) #t #f))
                         ((string? x) (let loop ((i 0))
                                        (cond ((= i (string-length x)) #t)
                                              ((> (char->integer (string-ref x i)) lim) #f)
@@ -5816,5 +5818,10 @@
 ;; report it as a var. Without this the class tokens above are public vars of
 ;; clojure.core, every namespace refers them, and the refer shadows the very
 ;; ns-imports entry this section just built ((ns-map 'user) answered the token var
+;; does jolt encode NAME itself, not through iconv?
+(define (charset-own? name)
+  (and (member (charset-canonical-down name)
+               '("utf-8" "iso-8859-1" "us-ascii" "utf-16" "utf-16be" "utf-16le" "utf-32" "utf-32be" "utf-32le"))
+       #t))
 ;; for String where the JVM answers the class).
 (set! ns-cell-class-mapping? (lambda (c) (and (hsc-ns-import-class c) #t)))
