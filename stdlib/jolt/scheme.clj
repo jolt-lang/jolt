@@ -15,6 +15,31 @@
 ;; And names resolve at RUN time, so a tree-shaken binary only finds what the
 ;; kept runtime still carries: a shaken-out binding is a catchable
 ;; "no top-level Scheme binding" error, never a silent nil.
+;;
+;; MULTI-SHOT CONTINUATIONS. (proc "call/cc") is Chez's own: a continuation
+;; that can be resumed after its capture returned, and more than once, which
+;; jolt.continuations deliberately is not. Resuming one replays what it
+;; captured, so what is safe is what is a value:
+;;
+;; - A fold over values replays. into, vec, mapv, set, group-by, frequencies
+;;   and reduce fold what user code produces onto immutable state, so a
+;;   continuation captured in their user code and resumed later (after the call
+;;   returned, or partway through it again) sees the output as it was at
+;;   capture time, and the first answer is left as it was.
+;; - I/O does not replay. A reader, stream or socket has moved on, and a
+;;   resumed computation reads from where it is now. clojure.data.json's read
+;;   and read-str refuse a key-fn or value-fn that returns again after the read
+;;   went on (IllegalStateException), rather than parse on from the wrong
+;;   place; other readers (edn, line-seq, a socket) make no such check.
+;; - A lazy seq whose realization was cut short ends there. Escaping from a
+;;   fn a lazy seq is running to realize its next chunk (map's f, say), then
+;;   resuming a continuation captured earlier in the walk, meets that chunk
+;;   abandoned, and the seq ends at it, as the JVM's does when the fn throws
+;;   and the seq is walked again: clojure.core's producers let go of their
+;;   source as they start, so there is nothing to run a second time.
+;;
+;; A fiber park, a go block and the blocking ops resume their continuation
+;; once, in place, and none of this applies to them.
 (ns jolt.scheme)
 
 (defn proc

@@ -123,6 +123,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`clojure.data.json` refuses a callback resumed after the read moved on.**
+  A `key-fn` or `value-fn` that captured a continuation with `jolt.scheme`'s
+  `call/cc`, resumed after the read had gone on, parsed on from wherever the
+  input then was: it answered wrong data, or failed with an unrelated EOF or
+  "transient used after persistent!" error. `read` and `read-str` now throw an
+  `IllegalStateException` saying the continuation cannot be resumed. A read
+  that resumes nothing is unaffected, as is a fiber or go block parking inside a
+  callback. `jolt.scheme`'s docs now say what a multi-shot continuation can
+  replay: folds over values can, I/O can't, and a lazy seq whose realization
+  was escaped ends at that chunk, as the JVM's does after the fn throws.
 - **`into` and `vec` can be resumed by a continuation.** When a lazy seq's
   mapping fn, or a source's own `reduce`, captured a continuation with
   `jolt.scheme`'s `call/cc`, resuming it after `into` returned failed with

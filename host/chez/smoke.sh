@@ -1381,6 +1381,18 @@ else
   fails=$((fails + 1))
 fi
 
+# A multi-shot continuation resumed after the I/O it was captured in moved on:
+# data.json refuses a resumed key-fn/value-fn, and a lazy seq ends at a chunk
+# whose realization was escaped, as the JVM's does after a throw.
+cio_out="$($jolt run test/chez/continuation-io-test.clj 2>&1)"
+if printf '%s' "$cio_out" | grep -q 'CONTINUATION-IO OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: continuation re-entry across I/O and lazy seq realization"
+  printf '%s\n' "$cio_out" | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # jsonista.core (compatibility/): a file rather than corpus rows, so the
 # functions it calls have a caller code readers can see.
 jsn_test_out="$($jolt run test/chez/jsonista-test.clj 2>/dev/null)"
