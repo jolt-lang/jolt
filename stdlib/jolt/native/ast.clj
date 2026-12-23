@@ -435,7 +435,9 @@
           (doseq [a args] (long-arg form a (str f)))
           (prim :long (keyword (str f))))
       ;; clojure.core's are variadic, Math's take two; either way over one type,
-      ;; since (max 3 2.0) answers whichever operand wins, a long or a double
+      ;; since (max 3 2.0) answers whichever operand wins, a long or a double.
+      ;; Each answers as the same call outside a region: max and min over doubles
+      ;; as Chez's flmax and flmin (jolt's ^double max), Math's as Java's.
       (max min Math/max Math/min)
       (do (if (= "Math" (namespace f))
             (when-not (= 2 n) (fail form (str f " takes two arguments")))
@@ -446,10 +448,13 @@
               (fail form (str f " takes all longs or all doubles here, got "
                               (clojure.string/join " and " (map pr-str ts))
                               " (use (double x) to compare across types)"))))
-          (prim (contagion args) (if (#{'max 'Math/max} f) :max :min)))
+          (prim (contagion args) (case f max :max min :min Math/max :jmax Math/min :jmin)))
+      ;; outside a region (abs Long/MIN_VALUE) promotes to a bignum, which a region
+      ;; cannot answer, so it overflows as (- Long/MIN_VALUE) does here; Math/abs
+      ;; wraps on both
       (abs Math/abs) (do (when-not (= 1 n) (fail form (str f " takes one argument")))
                          (check-num form args (str f))
-                         (prim (:type (first args)) :abs))
+                         (prim (:type (first args)) (if (= f 'abs) :abs :jabs)))
       not (do (when-not (and (= 1 n) (= :bool (:type (first args))))
                 (fail form "not takes one boolean"))
               (prim :bool :not))

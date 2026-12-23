@@ -952,10 +952,11 @@
   (let [f (checked (:region c) (:call c))]
     (check-eq "C Math/pow 1.0 ##NaN" (Double/isNaN (f 1.0 ##NaN)) true)
     (check-eq "C Math/pow -1.0 ##Inf" (Double/isNaN (f -1.0 ##Inf)) true)))
-;; max, min and abs (#2427), in both spellings, over one type. Signed zeros and
-;; Long/MIN_VALUE are checked against what the JVM answers for primitives, not
-;; the body as plain Jolt, which answers -0.0 for (max -0.0 0.0) on ^double
-;; locals and a bignum for (abs Long/MIN_VALUE).
+;; max, min and abs (#2427), in both spellings, over one type. Each answers as
+;; the same call outside a region, signed zeros and NaN included: max and min
+;; over ^double as Chez's flmax and flmin, Math/max and Math/min as Java's. The
+;; one exception is (abs Long/MIN_VALUE), a bignum outside a region, which
+;; overflows here as (- Long/MIN_VALUE) does.
 (check-run "max, min and abs over longs" '[^long a ^long b ^long c]
            '((+ (* 1000000 (max a b c)) (* 1000 (min a b)) (abs c)))
            [[1 5 3] [9 -5 -3] [-7 -7 0] [0 0 -400]] :raw true)
@@ -972,20 +973,21 @@
            '((+ (aget xs (max 0 (min i 2))) (aget xs (abs (rem i 3)))))
            [[(da 1.0 2.0 4.0) -5] [(da 1.0 2.0 4.0) 1] [(da 1.0 2.0 4.0) 7] [(da 1.0 2.0 4.0) Long/MIN_VALUE]]
            :raw true)
-(doseq [[label params body cases]
-        [["max" '[^double a ^double b] '((max a b)) [[0.0 -0.0 0.0] [-0.0 0.0 0.0] [-0.0 -0.0 -0.0]]]
-         ["min" '[^double a ^double b] '((min a b)) [[0.0 -0.0 -0.0] [-0.0 0.0 -0.0] [0.0 0.0 0.0]]]
-         ["Math/max" '[^double a ^double b] '((Math/max a b)) [[0.0 -0.0 0.0] [-0.0 0.0 0.0]]]
-         ["Math/min" '[^double a ^double b] '((Math/min a b)) [[0.0 -0.0 -0.0] [-0.0 0.0 -0.0]]]
-         ["abs" '[^double a] '((abs a)) [[-0.0 0.0]]]]]
-  (when-let [c (check-run (str label " of signed zeros") params body (mapv pop cases))]
-    (doseq [cs cases]
-      (let [f (checked (:region c) (:call c)) want (peek cs) got (apply f (pop cs))]
-        (check-eq (str "C " label " " (pr-str (pop cs))) (same-double? got want) true)))))
-(doseq [[label body] [["abs" '((abs a))] ["Math/abs" '((Math/abs a))]]]
-  (when-let [c (check-run (str label " of Long/MIN_VALUE") '[^long a] body [[Long/MIN_VALUE] [-3]])]
-    (check-eq (str "C " label " Long/MIN_VALUE") ((checked (:region c) (:call c)) Long/MIN_VALUE)
-              Long/MIN_VALUE)))
+(def signed-zeros [[0.0 -0.0] [-0.0 0.0] [-0.0 -0.0] [0.0 0.0] [##NaN -0.0] [-0.0 ##NaN]])
+(check-run "max of signed zeros" '[^double a ^double b] '((max a b)) signed-zeros :raw true)
+(check-run "min of signed zeros" '[^double a ^double b] '((min a b)) signed-zeros :raw true)
+(check-run "max of three with a signed zero" '[^double a ^double b ^double c]
+           '((max a b c)) [[-0.0 0.0 -0.0] [0.0 -0.0 0.0] [-1.0 -0.0 0.0]] :raw true)
+(check-run "Math/max of signed zeros" '[^double a ^double b] '((Math/max a b)) signed-zeros :raw true)
+(check-run "Math/min of signed zeros" '[^double a ^double b] '((Math/min a b)) signed-zeros :raw true)
+(check-run "abs of a signed zero" '[^double a] '((abs a)) [[-0.0] [0.0]] :raw true)
+(check-run "Math/abs of Long/MIN_VALUE wraps" '[^long a] '((Math/abs a)) [[Long/MIN_VALUE] [-3]] :raw true)
+(when-let [c (check-run "abs of Long/MIN_VALUE overflows" '[^long a] '((abs a)) [[Long/MIN_VALUE] [-3]])]
+  (let [f (checked (:region c) (:call c))]
+    (check-eq "C abs Long/MIN_VALUE" (try (f Long/MIN_VALUE) :no-throw
+                                          (catch ArithmeticException e (.getMessage e)))
+              "integer overflow")
+    (check-eq "C abs -3" (f -3) 3)))
 (check-reject "max over a long and a double" '[^long a ^double b] '((max a b)) #"all longs or all doubles")
 (check-reject "Math/min over a long and a double" '[^long a ^double b] '((Math/min a b)) #"all longs or all doubles")
 (check-reject "Math/max takes two" '[^double a] '((Math/max a)) #"takes two arguments")

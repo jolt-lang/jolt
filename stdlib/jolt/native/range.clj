@@ -141,15 +141,15 @@
         [0 (bit-shift-right Long/MAX_VALUE (dec (rk 0)))]
         full))
     ;; monotone in every operand: the bounds of the bounds
-    (:max :min)
+    (:max :min :jmax :jmin)
     (let [rs (mapv #(rng % env) (:args node))]
       (cond (not= :long (:type node)) nil
             (some nil? rs) full
-            :else (let [f (if (= :max (:prim node)) max min)]
+            :else (let [f (if (#{:max :jmax} (:prim node)) max min)]
                     [(apply f (map first rs)) (apply f (map second rs))])))
-    ;; Long/MIN_VALUE wraps to itself, so only an operand proven above it is
-    ;; bounded
-    :abs (let [r (rng (first (:args node)) env)]
+    ;; Long/MIN_VALUE wraps to itself under Math/abs (and overflows under abs),
+    ;; so only an operand proven above it is bounded
+    (:abs :jabs) (let [r (rng (first (:args node)) env)]
            (cond (not= :long (:type node)) nil
                  (or (nil? r) (= lmin (r 0))) full
                  (>= (r 0) 0) r

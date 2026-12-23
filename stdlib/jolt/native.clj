@@ -23,8 +23,8 @@
   arithmetic and comparisons, quot/rem/mod, bit-and/bit-or/bit-xor/bit-not and
   the three shifts, long/double, aget/aset/alength,
   double-array/long-array/aclone (arrays the region owns), max/min/abs (and
-  their Math/ spellings, over longs or over doubles, as the JVM answers them for
-  primitives), and Math/sqrt, sin, cos, tan, exp, log, floor, ceil, pow, atan2.
+  their Math/ spellings, over longs or over doubles, each answering as the same
+  call outside a region does), and Math/sqrt, sin, cos, tan, exp, log, floor, ceil, pow, atan2.
   It returns a long, double,
   boolean, nil, or an array it owns, which arrives as a fresh double-array or
   long-array.
