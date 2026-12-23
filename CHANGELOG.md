@@ -104,7 +104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Compile on first load ([#2313](https://github.com/jolt-lang/jolt/issues/2313)).**
   `jolt run`, the REPL, nREPL and watch compile each form before running it.
   The first cacheable require publishes its compiled namespace before exit.
-  The compiler now lives in the boot image, outside the user heap limit.
+  The compiler now lives in the boot image, outside the user heap limit, so
+  every `jolt` command starts about 17 ms later and holds 15 MB more memory
+  ([#2448](https://github.com/jolt-lang/jolt/issues/2448)).
   Cold loads and large reloads can take substantially longer. Use `jolt script`
   for startup-sensitive programs that can defer analysis. The Tier-0 interpreter,
   background cache worker and per-form disk cache have been removed.
