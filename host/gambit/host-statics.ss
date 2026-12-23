@@ -228,13 +228,13 @@
 (register-class-statics! "Character"
   (list (cons "valueOf" (lambda (ch) (if (or (char? ch) (jsurr? ch)) ch (jolt-char ch))))))
 (register-class-statics! "String"
-  (list (cons "valueOf" (lambda (x) (if (jolt-nil? x) "null" (jolt-str-render-one x))))
+  (list (cons "valueOf" java-string-of)
         ;; the char[] overload a nil literal resolves to (records-interop.ss)
         (cons "valueOf([C)" (lambda (x)
                               (if (jolt-nil? x)
                                   (throw-jvm (quote NullPointerException)
                                              "Cannot read the array length because \"value\" is null")
-                                  (jolt-str-render-one x))))))
+                                  (jolt-str-piece x))))))
 (register-class-statics! "java.util.UUID"
   (list (cons "randomUUID" (lambda () (jolt-random-uuid)))
         (cons "fromString" uuid-from-string-jvm)))
@@ -277,8 +277,8 @@
                                              (not (string? (car parts))))
                                         (seq->list (jolt-seq (car parts)))
                                         parts)))
-                         (jolt-str-join-strs (map jolt-str-render-one items)
-                                             (jolt-str-render-one delim)))))))
+                         (jolt-str-join-strs (map java-string-of items)
+                                             (jolt-str-piece delim)))))))
 (let ((util-statics
        (list (cons "hash" (lambda (x) (if (jolt-nil? x) 0 (record-method-dispatch x "hashCode" jolt-nil))))
              (cons "hasheq" (lambda (x) (jolt-hash x)))

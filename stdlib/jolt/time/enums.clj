@@ -90,7 +90,7 @@
    "firstDayOfYear" (fn [e leap] (inc (- (impl/days-from-civil (if leap 4 1) (month-val e) 1)
                                          (impl/days-from-civil (if leap 4 1) 1 1))))
    "firstMonthOfQuarter" (fn [e] (month (inc (* 3 (quot (dec (month-val e)) 3)))))
-   "compareTo" compare
+   "compareTo" impl/compare-to
    "equals"    (fn [e o] (boolean (and (impl/jt? o) (= :jolt.time/month (impl/type-of o))
                                         (= (month-val e) (month-val o)))))
    "hashCode"  (fn [e] (month-val e))})
@@ -127,7 +127,7 @@
    "getDisplayName" (fn [e style l] (text-name :days (dec (dow-val e)) style l))
    "plus"      (fn [e n] (dow (inc (u/floor-mod (+ (dec (dow-val e)) (u/->long n)) 7))))
    "minus"     (fn [e n] (dow (inc (u/floor-mod (- (dec (dow-val e)) (u/->long n)) 7))))
-   "compareTo" compare
+   "compareTo" impl/compare-to
    "equals"    (fn [e o] (boolean (and (impl/jt? o) (= :jolt.time/day-of-week (impl/type-of o))
                                         (= (dow-val e) (dow-val o)))))
    "hashCode"  (fn [e] (dow-val e))})
@@ -163,7 +163,7 @@
   {"name"       cu-name
    "toString"   (fn [u] (u/camel-name (cu-name u)))
    "ordinal"    (fn [u] (u/chrono-unit-index (cu-name u)))
-   "compareTo"  compare
+   "compareTo"  impl/compare-to
    "isTimeBased" (fn [u] (contains? time-based-units (cu-name u)))
    "isDateBased" (fn [u] (contains? #{"DAYS" "WEEKS" "MONTHS" "YEARS" "DECADES"
                                       "CENTURIES" "MILLENNIA" "ERAS"} (cu-name u)))
@@ -270,7 +270,7 @@
   {"name"      cf-name
    "toString"  cf-display
    "ordinal"   (fn [f] (u/chrono-field-index (cf-name f)))
-   "compareTo" compare
+   "compareTo" impl/compare-to
    ;; CLDR names some fields per locale (DAY_OF_WEEK, MONTH_OF_YEAR, …); the
    ;; rest are their toString in every locale
    "getDisplayName" (fn [f l] (get (:names (jolt.host/extension-value :field-names (locale-id l)))

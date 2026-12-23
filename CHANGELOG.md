@@ -143,8 +143,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `boolean-array`, and `aset` of either.
   - A string where `re-find`, `re-matches`, `re-seq`, `re-matcher` and
     `clojure.string/split` take a pattern. Use `#","`, or `re-pattern`.
-  - `String.`, `StringBuilder.`, `ArrayList.`, `BigInteger.`, `File.`, `Date.`
-    and `Thread.` with an argument no constructor has.
+  - `String.`, `StringBuilder.`, `BigInteger.`, `File.`, `Date.`, `Thread.`, the
+    atomic arrays and the `java.util` collections with an argument no constructor
+    has.
 
 - `satisfies?` aside, a value that is no protocol is refused as the JVM does:
   `extend` throws `IllegalArgumentException`, `extends?` a
@@ -153,6 +154,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **`jolt build` keeps each namespace's emitted code (#2401).** A rebuild
+  analyzes every namespace as before, but runs the compiler's passes and back
+  end only over the ones an edit reaches: the changed namespace, and those that
+  inline from it or are typed by it. The entries are in the build cache, under
+  its size limit, and `JOLT_BUILD_CACHE=0` turns them off with the rest.
+  `JOLT_BUILD_CACHE_VERIFY=1` compiles everything anyway and fails the build if
+  an entry differs.
 - `clojure.data.json/write-str` with a `:key-fn` or `:value-fn` is about 4x
   faster: 200 orders go from 838 to 220 µs with both (#2346).
 - `Double/parseDouble` of a short decimal takes 41 ns, from 214, and
@@ -401,6 +409,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A local time that a daylight-saving change skips or repeats is the instant the
   JVM takes it for, in `SimpleDateFormat`, `GregorianCalendar` and `Date`: the
   later one when the clock went back, and moved on when it went forward.
+- **`Calendar` sets and reads its fields as the JVM's does.** Every field can be
+  set, where most did nothing, and the ones set last decide when they disagree.
+  `YEAR` counts in its era. Calendars compare, are equal by value and print as
+  `#inst`.
+- `TimeZone.inDaylightTime` is right for a zone whose standard offset changed,
+  and for Dublin and Casablanca, whose tz data counts winter as the change.
+- `(Date. y m d)` and `java.sql.Date` take a month outside 0-11 and carry it into
+  the year.
+- **`Period/between` with a negative or a borrowed day.** `2024-01-31` to
+  `2024-03-01` was `P1M-1D` for `P1M1D`, and a period of years going back mixed
+  signs. `Period.normalized` truncates toward zero.
+- **`LocalDateTime.toInstant`, `toEpochSecond` and `ofEpochSecond` use the offset
+  they are given.** They took every one for UTC, and `toInstant` dropped what is
+  below a millisecond.
+- **`Duration` and `Period` parse and print what the JDK's do.** A leading sign,
+  lower case, a comma and a fraction of up to nine digits are read, and a text
+  that does not match is a `DateTimeParseException`. `Duration.plus` and `minus`
+  take a unit, `dividedBy` takes a `Duration`, and a unit of estimated length is
+  refused.
+- `Duration/between` reads its end as the start's type and refuses a date.
+- **java.time arithmetic past a long or an int throws `ArithmeticException`**, as
+  `Instant.toEpochMilli` and `Date/from` do for an instant milliseconds cannot
+  hold. The results were BigInts.
+- `LocalDate/parse` and the other ISO parsers refuse the year `-0000`, and
+  `Instant.compareTo` a value that is no `Instant`.
+- `isBefore`, `isAfter`, `isEqual` and `compareTo` of the java.time types take a
+  value of their own class only: another is a `ClassCastException` and nil a
+  `NullPointerException`. A `LocalDate` compared itself with a `LocalDateTime`.
 - `Calendar/WEEK_OF_YEAR`, `WEEK_OF_MONTH` and `DAY_OF_WEEK_IN_MONTH` read as 0.
 - A zone that tzdata has no abbreviation for prints as `GMT+04:00`, not `+04`, in
   `Date`'s string, `%tZ` and `z`.
@@ -535,6 +571,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frames between the throw and itself, so a rethrow through 16,000 nested `try`s
   takes under 20 ms where it took over 300 ms, and a delay that derefs itself
   reaches its `StackOverflowError` far sooner (#2408).
+- `spit`, `StringBuilder`, writers, `PrintStream`, `String/valueOf`, `String/join`
+  and the other `java.*` classes show a collection as its `toString`, strings
+  quoted: `(spit f {:a "b"})` wrote `{:a b}`, which does not read back. A `nil`
+  is `null` where Java writes it so. The messages for a duplicate key and a key
+  with no value quote the key too.
+- `PrintStream`'s `print` and `println` of a number write its digits. They wrote
+  the character with that code.
+- `Random` and `SecureRandom` honour the bound of `.nextInt(origin, bound)`, and
+  refuse one that is not above its origin.
+- `.read(buf, off, len)` on every reader and stream checks the region before it
+  reads, so one outside the array no longer writes part of it or takes input. A
+  length of 0 is `0` at the end of input, not `-1`.
+- `StringReader.skip` stops at the ends of the string, takes a negative count, and
+  answers how far it went.
+- `PushbackReader` holds as many characters as it was made for, one by default,
+  and an `unread` past that is an `IOException`, as is any use after `close`.
+- A `PrintWriter` written to after `close` reports it from `checkError`.
+- On macOS a character a charset lacks is written as `?`. The system's iconv
+  substituted a letter like it, so `(.getBytes "đ" "windows-1252")` was `d`.
+  `CharsetEncoder.canEncode` answers for these charsets too, where it was always
+  true.
+- `BigInteger.` has its `(byte[])`, `(byte[], off, len)`, `(signum, byte[], off,
+  len)`, `(numBits, Random)` and `(bitLength, certainty, Random)` constructors.
+- `(Thread. nil f)` and the longer forms with a `nil` group run `f`. They took the
+  `nil` for the target, and the thread did nothing.
+- An interrupt a `ThreadFactory` makes before the thread starts reaches the task of
+  a thread-per-task executor.
+- Constructor arguments the JVM refuses are refused: a negative capacity, a load
+  factor of 0, a `nil`, a map or a number where a collection goes, a cause that is
+  no `Throwable`, `ExceptionInfo` data that is no map, a `Cons` rest that is no
+  seq, an array of the wrong kind for an atomic array, a ratio or a `BigInt` for a
+  `StringBuilder`, and a `nil` thread name. `(.repeat s -1)` throws as well.
+- `Base64` decoders check the padding. `"aGVsbA="`, a lone character and text after
+  the padding decoded to something.
+- `Integer/parseInt` and the other integer parsers read any decimal digit, such as
+  Arabic-Indic, as `Character/digit` does.
+- `slurp` reads a `char[]`.
+- **A `^long` record or deftype field holds a long.** `(->R 1.5)`, `assoc`,
+  `into`, `map->R` and `set!` of such a field stored what they were given, and
+  now cast it as they do for a `^double` field: 1.5 is 1, and nil or a string
+  throws.
+- **`+`, `-` and `*` of three or more operands stay exact up to the first
+  double.** `(- 9007199254740993 9007199254740992 0.5)` was -0.5 when the types
+  were known, and is 0.5. `<` and the other comparisons compare two integers as
+  integers there too.
+- **A built program no longer trusts a type its code has changed.** `jolt build`
+  typed a closure passed to `mapv`, `reduce` and the like by the collection's
+  elements even when the closure called itself or `recur`red with something
+  else, or hinted the param `^long`; a protocol call by the impls written in
+  `defrecord` and `extend-type`, leaving out `reify`, `extend` and other
+  arities; a fn with a second `def` inside a `let` or `when` by the first one;
+  the params of `-main` by the program's own calls of it; and a record field
+  without counting `assoc` reached through `resolve` or `ns-publics`. Such a
+  program could give a wrong answer, hang or crash.
+- **A built program no longer drops an error from a field it doesn't read.**
+  `(let [p (->P (+ 1 x) 2)] (:b p))` gave 2 with a string for `x`, and
+  `(:b (->P x 2))` did where the first field is `^double`. Both throw, as they do
+  under `jolt run`.
 
 ## [0.8.35] - 2026-12-16
 

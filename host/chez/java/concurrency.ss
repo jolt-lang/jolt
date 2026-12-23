@@ -282,7 +282,7 @@
 (define (task-execution-exception e)
   (let ((cause (jolt-unwrap-throw e)))
     (jolt-host-throwable "java.util.concurrent.ExecutionException"
-                         (jolt-str-render-one cause)
+                         (jolt-str-piece cause)
                          cause)))
 
 ;; Final value of a settled future (called OUTSIDE the lock): wrap a captured
@@ -2513,23 +2513,31 @@
     (vector-set! st 1 #t)
     (jolt-cv-wake! (vector-ref st 3))))
 ;; JVM Thread() is legal: the target is null and run/start are no-ops.
-;; Thread(), Thread(runnable) and Thread(runnable, name) — the name argument used
-;; to be accepted and dropped, so a thread the caller had named answered with a
-;; generated one.
-;; The group forms too — Thread(group, target), Thread(group, target, name),
-;; Thread(group, target, name, stackSize) and Thread(group, name) — and
-;; Thread(String name), whose lone string is the name and not a target.
+;; The rest take [group] [target] [name] in that order, and a stack size and
+;; inheritThreadLocals after all three. The count and the arguments' classes pick
+;; the overload: a nil in the group's place is no group, not the target.
 (define (thread-ctor-args args)            ; -> (group target name)
-  (let* ((group (and (pair? args) (thread-group? (car args)) (car args)))
-         (rest (if group (cdr args) args))
-         (no-ctor (lambda () (throw-no-ctor "java.lang.Thread")))
-         (str-arg (lambda (x) (cond ((jolt-nil? x) #f) ((string? x) x) (else (no-ctor))))))
-    (unless (or (null? rest) (string? (car rest)) (jolt-nil? (car rest)) (thread-runnable? (car rest)))
-      (no-ctor))
-    (cond ((null? rest) (list group #f #f))
-          ((string? (car rest)) (list group #f (car rest)))           ; (name)
-          (else (list group (if (jolt-nil? (car rest)) #f (car rest))
-                      (if (pair? (cdr rest)) (str-arg (cadr rest)) #f))))))
+  (let ((no-ctor (lambda () (throw-no-ctor "java.lang.Thread"))))
+    (define (group x) (cond ((jolt-nil? x) #f) ((thread-group? x) x) (else (no-ctor))))
+    (define (target x) (cond ((jolt-nil? x) #f) ((thread-runnable? x) x) (else (no-ctor))))
+    (define (name x)
+      (cond ((string? x) x)
+            ((jolt-nil? x) (throw-jvm 'NullPointerException "'name' is null"))
+            (else (no-ctor))))
+    (define (target-or-name g x)
+      (if (string? x) (list g #f x) (list g (target x) #f)))
+    (define (full g t n) (let* ((g (group g)) (t (target t))) (list g t (name n))))
+    (apply (case-lambda
+             (() (list #f #f #f))
+             ((x) (target-or-name #f x))
+             ((x y) (if (or (jolt-nil? x) (thread-group? x))
+                        (target-or-name (group x) y)
+                        (list #f (target x) (name y))))
+             ((g t n) (full g t n))
+             ((g t n size) (if (number? size) (full g t n) (no-ctor)))
+             ((g t n size inherit) (if (and (number? size) (boolean? inherit)) (full g t n) (no-ctor)))
+             (_ (no-ctor)))
+           args)))
 ;; Does X fit Thread's Runnable parameter? A fn and any other IFn object do.
 (define (thread-runnable? x)
   (or (procedure? x) (var-cell? x) (keyword? x) (jolt-symbol? x)
@@ -3457,8 +3465,13 @@
                      (jolt-throw (jolt-host-throwable
                                   "java.util.concurrent.RejectedExecutionException" jolt-nil)))
                    t))))
-        (when (and (jhost? t) (jhost-state t))
-          (vector-set! (jhost-state t) 4 ibox))
+        ;; an interrupt the factory made before the start still counts, and a thread
+        ;; already started (which start refuses below) keeps its own box
+        (when (and (jhost? t) (string=? (jhost-tag t) "user-thread"))
+          (let ((ts (jhost-state t)))
+            (unless (vector-ref ts 5)
+              (when (unbox (vector-ref ts 4)) (set-box! ibox #t))
+              (vector-set! ts 4 ibox))))
         (guard (e (#t (finish!) (raise e)))
           (record-method-dispatch t "start" jolt-nil))))))
 ;; newScheduledThreadPool / newSingleThreadScheduledExecutor / the
@@ -4851,11 +4864,11 @@
                            (case (vector-ref st 0)
                              ((done) (if (vector-ref st 4)
                                          (string-append "Completed exceptionally: "
-                                                        (jolt-str-render-one (vector-ref st 4)))
+                                                        (jolt-str-piece (vector-ref st 4)))
                                          "Completed normally"))
                              ((cancelled) "Cancelled")
                              (else (string-append "Not completed, task = "
-                                                  (jolt-str-render-one (vector-ref st 8)))))
+                                                  (jolt-str-piece (vector-ref st 8)))))
                            "]"))))))
 ;; submit/execute above route a FutureTask through its own run (a Runnable on
 ;; the JVM), and a reify or deftype implementing Callable or Runnable through its
@@ -5527,7 +5540,7 @@
 
 ;; new CompletionException(x): the message is x.toString(), as Throwable(cause) makes it.
 (define (cf-completion-exception x)
-  (jolt-host-throwable "java.util.concurrent.CompletionException" (jolt-str-render-one x) x))
+  (jolt-host-throwable "java.util.concurrent.CompletionException" (jolt-str-piece x) x))
 (define (cf-new-cancellation)
   (jolt-host-throwable "java.util.concurrent.CancellationException" jolt-nil))
 ;; encodeThrowable(x): a failure a dependent stage stores.
@@ -5627,7 +5640,7 @@
             (jolt-throw x)
             (let ((x (if (and (cf-completion? x) (not (jolt-nil? (cf-cause x)))) (cf-cause x) x)))
               (jolt-throw (jolt-host-throwable "java.util.concurrent.ExecutionException"
-                                               (jolt-str-render-one x) x)))))
+                                               (jolt-str-piece x) x)))))
       r))
 (define (cf-report-join r)
   (if (cf-alt? r)
@@ -5912,7 +5925,7 @@
              (if (fx=? n 0)
                  "[Not completed]"
                  (string-append "[Not completed, " (number->string n) " dependents]")))
-            ((cf-alt? r) (string-append "[Completed exceptionally: " (jolt-str-render-one (cf-alt-ex r)) "]"))
+            ((cf-alt? r) (string-append "[Completed exceptionally: " (jolt-str-piece (cf-alt-ex r)) "]"))
             (else "[Completed normally]")))))
 (register-str-render! cf? cf-to-string)
 
@@ -6260,7 +6273,7 @@
 (define (rlock-owner-name owner)
   (cond
     ((jolt-fiber? owner)
-     (jolt-str-render-one (record-method-dispatch (fiber-thread-object owner) "getName" jolt-nil)))
+     (jolt-str-piece (record-method-dispatch (fiber-thread-object owner) "getName" jolt-nil)))
     ((let-values (((ids boxes) (jolt-with-mutex thread-boxes-mu (hashtable-entries thread-boxes-by-id))))
        (let loop ((i 0))
          (cond ((fx= i (vector-length ids)) #f)
@@ -7340,7 +7353,7 @@
 
 (define (jolt-signal-ctor name)
   (when (jolt-nil? name) (throw-jvm 'NullPointerException "name"))
-  (let* ((nm (jolt-str-render-one name)) (n (jolt-signal-number nm)))
+  (let* ((nm (jolt-str-piece name)) (n (jolt-signal-number nm)))
     (unless n (throw-jvm 'IllegalArgumentException (string-append "Unknown signal: " nm)))
     (make-jolt-signal nm n)))
 

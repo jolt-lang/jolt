@@ -45,7 +45,7 @@
     ((and (jolt-ex-info-record? obj) (throwable-method obj name args)) => values)
     ;; getMessage/toString on a plain map: legacy exception-as-map interop, kept
     ;; because a non-record map reaches this table too.
-    ((string=? name "getMessage") (list (jolt-str-render-one obj)))
+    ((string=? name "getMessage") (list (jolt-str-piece obj)))
     ((string=? name "getCause")  (list jolt-nil))
     ((string=? name "getNextException") (list jolt-nil))
     ((string=? name "getStackTrace") (list (jolt-ref-array '() "java.lang.StackTraceElement")))

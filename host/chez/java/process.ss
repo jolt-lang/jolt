@@ -254,7 +254,7 @@
 
 ;; --- shell command construction ----------------------------------------------
 (define (proc-sh-quote s)      ; single-quote a token for /bin/sh
-  (let ((s (if (string? s) s (jolt-str-render-one s))))
+  (let ((s (jolt-str-piece s)))
     (string-append "'"
       (apply string-append
         (map (lambda (c) (if (char=? c #\') "'\\''" (string c))) (string->list s)))
@@ -377,7 +377,7 @@
                       ;; found but not exec'able as an image: the shell decides
                       ((file-exists? p) #f)
                       (else (loop (cdr dirs)))))))))))
-(define (proc-render-arg s) (if (string? s) s (jolt-str-render-one s)))
+(define (proc-render-arg s) (jolt-str-piece s))
 
 ;; What a spawn runs: the program path, its argv, its environment (an alist),
 ;; the directory to start in (or #f), and whether stderr is stdout (dup2 1 2).
@@ -585,7 +585,7 @@
         ((nio-path? x) (make-proc-redirect kind (nio-path-str x)))
         (else (throw-jvm (quote IllegalArgumentException)
                 (string-append "ProcessBuilder." who ": expected a ProcessBuilder$Redirect or a File, got "
-                               (jolt-str-render-one x))))))
+                               (jolt-str-piece x))))))
 
 ;; --- environment map (ProcessBuilder.environment()) --------------------------
 ;; A live mutable Map<String,String>, seeded from the parent environment. jolt's
@@ -613,18 +613,18 @@
   (let ((h (jhost-state em)))
     (unless (jolt-nil? m)
       (for-each (lambda (e)
-                  (hashtable-set! h (jolt-str-render-one (jolt-nth e 0))
-                                    (jolt-str-render-one (jolt-nth e 1))))
+                  (hashtable-set! h (jolt-str-piece (jolt-nth e 0))
+                                    (jolt-str-piece (jolt-nth e 1))))
                 (seq->list (jolt-seq m))))))
 (register-host-methods! "jolt-env-map"
   (list (cons "clear"  (lambda (self) (hashtable-clear! (jhost-state self)) jolt-nil))
         (cons "putAll" (lambda (self m) (proc-env-put-all! self m) jolt-nil))
         (cons "put"    (lambda (self k v)
-                         (hashtable-set! (jhost-state self) (jolt-str-render-one k) (jolt-str-render-one v)) jolt-nil))
+                         (hashtable-set! (jhost-state self) (jolt-str-piece k) (jolt-str-piece v)) jolt-nil))
         (cons "get"    (lambda (self k)
-                         (let ((v (hashtable-ref (jhost-state self) (jolt-str-render-one k) #f))) (or v jolt-nil))))
-        (cons "remove" (lambda (self k) (hashtable-delete! (jhost-state self) (jolt-str-render-one k)) jolt-nil))
-        (cons "containsKey" (lambda (self k) (and (hashtable-contains? (jhost-state self) (jolt-str-render-one k)) #t)))))
+                         (let ((v (hashtable-ref (jhost-state self) (jolt-str-piece k) #f))) (or v jolt-nil))))
+        (cons "remove" (lambda (self k) (hashtable-delete! (jhost-state self) (jolt-str-piece k)) jolt-nil))
+        (cons "containsKey" (lambda (self k) (and (hashtable-contains? (jhost-state self) (jolt-str-piece k)) #t)))))
 
 ;; --- java.lang.ProcessBuilder ------------------------------------------------
 ;; state: #(cmd env-map dir redir-in redir-out redir-err merge-err?)
@@ -645,8 +645,8 @@
   (let ((cmd (cond ((null? args) '())
                    ((and (null? (cdr args)) (not (string? (car args))) (not (jolt-nil? (car args))))
                     ;; a single collection argument -> its elements
-                    (map jolt-str-render-one (seq->list (jolt-seq (car args)))))
-                   (else (map jolt-str-render-one args)))))
+                    (map jolt-str-piece (seq->list (jolt-seq (car args)))))
+                   (else (map jolt-str-piece args)))))
     (make-proc-builder cmd)))
 (register-class-ctor! "java.lang.ProcessBuilder" proc-builder-ctor)
 (register-class-ctor! "ProcessBuilder" proc-builder-ctor)
@@ -655,7 +655,7 @@
   (list (cons "command" (lambda (self . args)
           (if (null? args)
               (apply jolt-vector (proc-pb-cmd self))               ; getter
-              (begin (proc-pb-set! self 0 (map jolt-str-render-one (seq->list (jolt-seq (car args))))) self))))
+              (begin (proc-pb-set! self 0 (map jolt-str-piece (seq->list (jolt-seq (car args))))) self))))
         ;; directory(null) is the default again (this process's directory), and
         ;; directory() reads it back, null when unset. A nil used to be
         ;; rendered as "" and fail the start.
@@ -1625,7 +1625,7 @@
       (else (proc-on-path-found windows? pathext (getenv "PATH") prog proc-which-candidate?)))))
 
 (define (proc-program-resolvable? prog effective-dir)
-  (let ((prog (if (string? prog) prog (jolt-str-render-one prog))))
+  (let ((prog (jolt-str-piece prog)))
     (proc-program-resolvable-for?
      (eq? (sa-os-family) 'windows) (getenv "PATHEXT") (getenv "PATH")
      (or effective-dir (getenv "JOLT_PWD") ".") prog file-exists?)))
@@ -1880,7 +1880,7 @@
   (list->string (map (lambda (c) (if (char=? c #\/) #\\ c)) (string->list s))))
 
 (define (proc-win-command-line cmd)
-  (let* ((argv (map (lambda (x) (if (string? x) x (jolt-str-render-one x))) cmd))
+  (let* ((argv (map (lambda (x) (jolt-str-piece x)) cmd))
          (exe  (proc-win-program-spelling (car argv)))
          (head (if (proc-win-needs-escaping? exe) (proc-win-quote-program exe) exe)))
     (let loop ((rest (cdr argv)) (acc head))
@@ -2225,7 +2225,7 @@
            (unless h
              (fail! (string-append "ProcessBuilder: cannot open redirect target "
                                    (if (proc-redirect-file redir)
-                                       (jolt-str-render-one (proc-redirect-file redir))
+                                       (jolt-str-piece (proc-redirect-file redir))
                                        "NUL"))))
            (keep-child! h)
            (cons h #f)))
@@ -3342,8 +3342,8 @@
                     (list (and u (string-append "user: Optional[" u "]"))
                           (and c (string-append "cmd: " c))
                           (and a (pair? a) (string-append "args: [" (proc-join ", " a) "]"))
-                          (and i (string-append "startTime: Optional[" (jolt-str-render-one i) "]"))
-                          (and d (string-append "totalTime: Optional[" (jolt-str-render-one d) "]")))))
+                          (and i (string-append "startTime: Optional[" (jolt-str-piece i) "]"))
+                          (and d (string-append "totalTime: Optional[" (jolt-str-piece d) "]")))))
                 "]"))))))
 
 ;; ProcessHandleImpl.destroyProcess refuses the caller's own process: a handle is
@@ -3443,13 +3443,13 @@
   (if (string? x)
       (filter (lambda (s) (> (string-length s) 0))
               (str-literal-split x " "))
-      (map jolt-str-render-one (seq->list (jolt-seq x)))))
+      (map jolt-str-piece (seq->list (jolt-seq x)))))
 ;; envp: a String[] of "K=V" -> a fully-specified env-map (no parent seed), so it
 ;; reproduces exactly the given environment (Runtime.exec envp semantics).
 (define (make-proc-env-from-strings envp)
   (let ((h (make-hashtable string-hash string=?)))
     (for-each (lambda (kv)
-                (let* ((s (jolt-str-render-one kv))
+                (let* ((s (jolt-str-piece kv))
                        (eq (let scan ((i 0))
                              (cond ((= i (string-length s)) #f)
                                    ((char=? (string-ref s i) #\=) i)

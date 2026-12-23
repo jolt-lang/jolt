@@ -216,7 +216,7 @@
 (define lru (at "lru-cache"))
 (bld-mkdir-p lru)
 (for-each (lambda (f) (delete-file (string-append lru "/" f))) (directory-list lru))
-(define lru-a (string-append lru "/a.so")) (define lru-b (string-append lru "/b.so"))
+(define lru-a (string-append lru "/a.so")) (define lru-b (string-append lru "/b.emit"))
 (write-text! lru-a (make-string 1000 #\a))
 (write-text! lru-b (make-string 1000 #\b))
 (set-file-mtime-millis! lru-a 1000000000000)      ; a: created long ago

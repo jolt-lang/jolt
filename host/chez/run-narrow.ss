@@ -36,7 +36,7 @@
 (define nb (anode "(defrecord B [v] P (m [x] (if (< (:v x) 0) (->R 2.0) nil)))"))
 ;; guarded read: inside (some? s), s narrows to non-nil R -> (:k s) bare-indexes + unboxes
 (define f (anode "(def f (fn [a] (let [s (m a)] (if (some? s) (* (:k s) 2.0) 0.0))))"))
-(wp-infer! U (jolt-vector na nb f))
+(wp-infer! U (jolt-vector (anode "(defprotocol P (m [x]))") na nb f))
 (define fe (emit (run-passes f (make-analyze-ctx "user") U)))
 (gate-check "guarded nullable read direct-accesses" (gate-sub? fe "jrec1-f0") #t)
 (gate-check "guarded nullable read unboxes to fl*" (gate-sub? fe "fl*") #t)

@@ -1064,7 +1064,11 @@
           (if m (cons (car acc) (cons m (cdr acc))) (opened fqn acc)))))
   (let* ((op (jolt-get node dce-kw-op))
          (f (and (eq? op dce-kw-invoke) (jolt-get node dce-kw-fn)))
-         (fqn (if f (and (not (jolt-nil? f)) (named f)) (named node)))
+         ;; ((.findInternedVar ns 'x) 3): what the outer call calls is what the
+         ;; host call answers, so its arguments name nothing
+         (fqn (cond ((not f) (named node))
+                    ((or (jolt-nil? f) (eq? (jolt-get f dce-kw-op) dce-kw-host-call)) #f)
+                    (else (named f))))
          (kind (and fqn (dce-wp-by-name-kind fqn))))
     (cond
       ;; the callee is judged with its arguments, so only they are walked
@@ -1092,7 +1096,7 @@
 ;; What the calls by name the program can run mean for inference: (values OPEN
 ;; ESCAPES). OPEN is (def . fqn) for the first call that can reach any fn, or #f;
 ;; ESCAPES the defs of NODES called where the fixpoint cannot see it: by a literal
-;; name, or by a runtime shim. A def only a literal name reaches runs as well, so
+;; name, by a runtime shim, or, ENTRY-MAIN, by the launcher with the argv. A def only a literal name reaches runs as well, so
 ;; its own calls count, to a fixpoint; a def nothing reaches counts for nothing. A
 ;; prelude def is opaque here: one that runs code (clojure.main/repl) is open, and
 ;; those that only look a name up (clojure.repl/dir-fn) call nothing they find.
@@ -1130,7 +1134,9 @@
                                    (exists (lambda (m) (m ns name)) matchers)))
                                keys)))
               (if (= (length now) (length named))
-                  (values #f (append (filter (lambda (k) (hashtable-ref dce-shim-called k #f)) keys)
+                  (values #f (append (filter (lambda (k) (or (equal? k entry-main)
+                                                             (hashtable-ref dce-shim-called k #f)))
+                                             keys)
                                      now))
                   (loop now))))))))
 (define (dce-wp-opens? fqn) (eq? (dce-wp-by-name-kind fqn) 'open))

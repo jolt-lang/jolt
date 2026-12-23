@@ -238,7 +238,7 @@
 
 (defn- walk-record [state path shape args]
   (let [stored (mapv (fn [i origins]
-                       (if (= "double" (nth (:tags shape) i nil))
+                       (if (ir/field-cast-kinds (nth (:tags shape) i nil))
                          (join-origins origins unknown)
                          origins))
                      (range (count args)) args)

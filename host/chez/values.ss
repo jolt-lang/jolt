@@ -68,6 +68,11 @@
 ;; because seq.ss and natives-meta.ss load long before lazy-bridge.ss and read
 ;; it as soon as they run.
 (define jolt-mt? #f)
+;; X, a value just built, ready to be put in a slot other threads read without a
+;; lock: what it holds is visible before the slot can answer it.
+(define (jolt-published x)
+  (when jolt-mt? (memory-order-release))
+  x)
 (define (jolt-mark-mt!) (set! jolt-mt? #t))
 
 ;; A fixnum's decimal text. Chez's number->string is (format "~d" x): the

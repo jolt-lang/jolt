@@ -187,16 +187,16 @@
 (define (collector? x) (and (jhost? x) (string=? (jhost-tag x) "stream-collector")))
 (define (collector-finish c xs) ((jhost-state c) xs))
 (define (joining . args)
-  (let ((sep (if (pair? args) (jolt-str-render-one (car args)) ""))
-        (pre (if (and (pair? args) (pair? (cdr args))) (jolt-str-render-one (cadr args)) ""))
-        (suf (if (and (pair? args) (pair? (cdr args))) (jolt-str-render-one (caddr args)) "")))
+  (let ((sep (if (pair? args) (jolt-str-piece (car args)) ""))
+        (pre (if (and (pair? args) (pair? (cdr args))) (jolt-str-piece (cadr args)) ""))
+        (suf (if (and (pair? args) (pair? (cdr args))) (jolt-str-piece (caddr args)) "")))
     (make-collector
      (lambda (xs)
        (string-append
         pre
         (if (null? xs) ""
-            (fold-left (lambda (a x) (string-append a sep (jolt-str-render-one x)))
-                       (jolt-str-render-one (car xs)) (cdr xs)))
+            (fold-left (lambda (a x) (string-append a sep (jolt-str-piece x)))
+                       (jolt-str-piece (car xs)) (cdr xs)))
         suf)))))
 (define (collector-to-list) (make-collector (lambda (xs) (make-arraylist xs))))
 (define (st-put! m k v) (record-method-dispatch m "put" (list->cseq (list k v))))
@@ -255,10 +255,10 @@
                      (if merge
                          (st-put! m k (jolt-fi-call merge "apply" old v))
                          (throw-jvm 'IllegalStateException
-                                    (string-append "Duplicate key " (jolt-str-render-one k)
+                                    (string-append "Duplicate key " (jolt-str-piece k)
                                                    " (attempted merging values "
-                                                   (jolt-str-render-one old) " and "
-                                                   (jolt-str-render-one v) ")"))))
+                                                   (jolt-str-piece old) " and "
+                                                   (jolt-str-piece v) ")"))))
                    (st-put! m k v))))
            xs)
           m))))))

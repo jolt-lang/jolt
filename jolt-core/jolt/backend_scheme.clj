@@ -15,6 +15,7 @@
   (:require [clojure.string :as str]
             [jolt.host :refer [protocol-call-key form-char? form-literal?]]
             [jolt.passes.types :as types]
+            [jolt.passes.types.impls :as impls]
             [jolt.passes.numeric :as numeric]
             [jolt.op-registry :as op-registry]
             [jolt.ir :as ir]
@@ -1185,7 +1186,7 @@
 ;; fn arg is a single-arity impl literal. Returns [type-name proto method fn-node] or
 ;; nil — the seed of a contagion-specialized clone.
 (defn- register-impl-invoke [node]
-  (types/register-impl-invoke? node))
+  (impls/register-impl-invoke? node))
 
 ;; Emit a contagion-specialized clone of an impl alongside its registration, when the
 ;; impl body has a :num field beside a proven :double operand. Re-specializes on the

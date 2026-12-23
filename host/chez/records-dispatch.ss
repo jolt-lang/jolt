@@ -1523,24 +1523,24 @@
   (if (jrec-own-slot-layout? obj k i n)
       (begin (set-box! site (jrec-desc obj)) (jrec-field-ref obj i))
       (jrec-field obj k)))
-;; The write's site holds the bare descriptor only for a field that is not
-;; ^double. A ^double field stays a flonum across set! (jolt-set-field!'s
-;; coercion), which the open-coded store does not do, so its site holds
-;; (desc . #t) instead -- never eq? to a descriptor -- and every write lands here
-;; and is coerced and stored by slot.
+;; The write's site holds the bare descriptor only for a field no hint casts. A
+;; ^double or ^long field stays one across set! (jolt-set-field!'s coercion),
+;; which the open-coded store does not do, so its site holds (desc . kind)
+;; instead -- never eq? to a descriptor -- and every write lands here and is
+;; coerced and stored by slot.
 (define (jrec-own-slot-set-miss! site obj k i n v)
   (let ((c (unbox site)))
     (cond
       ((and (pair? c) (jrec? obj) (eq? (jrec-desc obj) (car c)))
-       (jrec-own-slot-store! obj i #t v))
+       (jrec-own-slot-store! obj i (cdr c) v))
       ((jrec-own-slot-layout? obj k i n)
        (let* ((flags (vector-ref (jrdesc-ifc-of obj) 15))
-              (dbl? (and flags (fx< i (vector-length flags)) (vector-ref flags i) #t)))
-         (set-box! site (if dbl? (cons (jrec-desc obj) #t) (jrec-desc obj)))
-         (jrec-own-slot-store! obj i dbl? v)))
+              (kind (and flags (fx< i (vector-length flags)) (vector-ref flags i))))
+         (set-box! site (if kind (cons (jrec-desc obj) kind) (jrec-desc obj)))
+         (jrec-own-slot-store! obj i kind v)))
       (else (jolt-set-field! obj k v)))))
-(define (jrec-own-slot-store! obj i dbl? v)
-  (let ((v2 (if dbl? (jolt-rec-dbl v) v)))
+(define (jrec-own-slot-store! obj i kind v)
+  (let ((v2 (jrec-prim-coerce kind v)))
     (jrec-field-set! obj i v2)
     v2))
 ;; What clojure.core/__deftype-slot, __deftype-mutable-slot and

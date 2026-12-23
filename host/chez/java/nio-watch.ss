@@ -329,7 +329,7 @@
                                (watch-key-state-events-set! ks '())
                                (hashtable-clear! (watch-key-state-last-modify ks))
                                evs))))
-                  ((hashtable-ref class-ctors-tbl "ArrayList" #f) (list->cseq evs)))))
+                  (make-arraylist evs))))
         (cons "reset"
               (lambda (k)
                 (jolt-with-mutex (wkey-mu k)

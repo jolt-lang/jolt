@@ -65,6 +65,14 @@
                                 (number->string n))))
     i))
 
+;; An int[], a long[], or any array of references.
+(define (atomic-array-source? kind x)
+  (let ((k (jolt-array-kind x)))
+    (case kind
+      ((long) (eq? k 'long))
+      ((reference) (not (memq k '(int long double float short byte char boolean))))
+      (else (eq? k 'int)))))
+
 ;; AtomicIntegerArray(int length) | AtomicIntegerArray(int[] array), the long
 ;; pair, and AtomicReferenceArray(int length) | AtomicReferenceArray(T[] array):
 ;; a fresh array of zeros/nils, or a copy of the given one.
@@ -86,17 +94,13 @@
                    (when (< n 0) (throw-jvm 'NegativeArraySizeException (number->string n)))
                    (make-vector n init)))
                 ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
-                ((jolt-array? x)
+                ((and (jolt-array? x) (atomic-array-source? kind x))
                  (let* ((n (ja-len x)) (v (make-vector n init)))
                    (do ((i 0 (fx+ i 1))) ((fx= i n) v)
                      (vector-set! v i (cast (ja-ref x i))))))
                 (else
-                 (throw-jvm 'ClassCastException
-                            (string-append "class " (jolt-class-label x) " cannot be cast to class "
-                                           (case kind
-                                             ((long) "[J")
-                                             ((reference) "[Ljava.lang.Object;")
-                                             (else "[I"))))))))
+                 (throw-no-ctor (string-append "java.util.concurrent.atomic."
+                                               (atomic-array-class-name kind)))))))
       (make-jhost (atomic-array-tag kind) (vector v (make-mutex) kind)))))
 
 ;; Under the mutex: element I becomes (F old), and the answer is old or new.
@@ -144,7 +148,7 @@
             (loop (fx+ i 1)
                   (cons (string-append (if (fx= i 0) "" ", ")
                                        (if ref?
-                                           (if (jolt-nil? e) "null" (jolt-str-render-one e))
+                                           (java-string-of e)
                                            (number->string e)))
                         acc)))))))
 

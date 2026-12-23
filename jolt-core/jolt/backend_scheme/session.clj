@@ -314,7 +314,7 @@
 (def ^:dynamic *psite-owner* nil)
 ;; Locals a specialized site's guard proved to be a record of one exact type
 ;; (jolt.passes.specialize, backend emit-specialized-then): munged name ->
-;; {:fields [field keys in slot order] :dbl [^double flags] or nil}. A field read
+;; {:fields [field keys in slot order] :casts [a hint casts it?] or nil}. A field read
 ;; or write the layout puts where the deftype macro put it is a bare slot access.
 (def ^:dynamic *proven-recs* {})
 ;; When set (in the :def emit path), the def's direct named init is emitted with
