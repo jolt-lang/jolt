@@ -1,0 +1,32 @@
+AArch64: let MULO and UMULO put their result in r11.
+
+The pattern keeps the high half of the product in r11 while it writes the low
+half to Rd. r11 is allocatable, and as an early clobber it is kept away from
+the operands but not from the result: with Rd = r11 the low half overwrote the
+high half and the overflow test compared the wrong value, so with ten or so
+values live 5 * -3 raised and 2^32 * 2^32 did not. Multiply into r10, which is
+never allocated, and move it to Rd after the compare (a move sets no flags).
+
+--- a/mir-gen-aarch64.c
++++ b/mir-gen-aarch64.c
+@@ -1854,14 +1854,14 @@
+    "6b80001f:ffe0001f hna rm0 i1f"},
+   /* UMULOS:umull Rd,Wn,Wm; cmp xzr,Rd,lsr 32 */
+   {MIR_UMULOS, "r r r", "9ba07c00:ffe0fc00 rd0 rn1 rm2; eb40001f:ffe0001f hn1f rm0 i20"},
+-  /* MULO:smulh h11,Rn,Rm; mul Rd,Rn,Rm; cmp h11,Rd,asr 63 (r11 is a scratch reg) */
++  /* MULO:smulh h11,Rn,Rm; mul h10,Rn,Rm; cmp h11,h10,asr 63; mov Rd,h10 (Rd can be r11) */
+   {MIR_MULO, "r r r",
+-   "9b407c00:ffe0fc00 hdb rn1 rm2; 9b007c00:ffe0fc00 rd0 rn1 rm2; "
+-   "eb80001f:ffe0001f hnb rm0 i3f"},
+-  /* UMULO:umulh h11,Rn,Rm; mul Rd,Rn,Rm; cmp xzr,h11 (r11 is a scratch reg) */
++   "9b407c00:ffe0fc00 hdb rn1 rm2; 9b007c00:ffe0fc00 hda rn1 rm2; "
++   "eb80001f:ffe0001f hnb hma i3f; aa0003e0:ffe0ffe0 rd0 hma"},
++  /* UMULO:umulh h11,Rn,Rm; mul h10,Rn,Rm; cmp xzr,h11; mov Rd,h10 (Rd can be r11) */
+   {MIR_UMULO, "r r r",
+-   "9bc07c00:ffe0fc00 hdb rn1 rm2; 9b007c00:ffe0fc00 rd0 rn1 rm2; "
+-   "eb00001f:ff20001f hn1f hmb"},
++   "9bc07c00:ffe0fc00 hdb rn1 rm2; 9b007c00:ffe0fc00 hda rn1 rm2; "
++   "eb00001f:ff20001f hn1f hmb; aa0003e0:ffe0ffe0 rd0 hma"},
+ 
+   /* [u]mulo[s] insns uses zero flag to check overflow: */
+   {MUL_BO, "l", BNE},  /* b.ne */

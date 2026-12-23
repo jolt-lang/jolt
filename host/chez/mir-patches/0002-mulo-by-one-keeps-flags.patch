@@ -1,0 +1,16 @@
+Do not simplify an overflow-checking multiply by 1 to a move.
+
+A move sets no flags, and the BO after the MULO was left in place, so (* x 1)
+raised "integer overflow" or not depending on the insn before it.
+
+--- a/mir.c
++++ b/mir.c
+@@ -3763,7 +3763,7 @@
+         && skip_labels (next_insn, insn->ops[0].u.label) == insn->ops[0].u.label) {
+       /* BR L|JMP L; <labels>L: => <labels>L: Also Remember signaling NAN*/
+       MIR_remove_insn (ctx, func_item, insn);
+-    } else if (((code == MIR_MUL || code == MIR_MULS || code == MIR_MULO || code == MIR_MULOS
++    } else if (((code == MIR_MUL || code == MIR_MULS
+                  || code == MIR_DIV || code == MIR_DIVS)
+                 && insn->ops[2].mode == MIR_OP_INT && insn->ops[2].u.i == 1)
+                || ((code == MIR_ADD || code == MIR_ADDS || code == MIR_SUB || code == MIR_SUBS

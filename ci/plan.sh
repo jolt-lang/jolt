@@ -98,6 +98,7 @@ fi
 # differently. java/math.ss wraps the host libm, whose last-ulp answers bionic's
 # differs on (#2199 went red there and nothing ran it).
 if touches '*.c' '*.h' 'build/*' 'host/chez/provision-chez.sh' 'host/chez/chez-patches/*' \
+           'host/chez/mir-*' 'vendor/mir' \
            'host/chez/build*.ss' 'host/chez/cap.sh' 'host/chez/spawn.ss' 'host/chez/thread-probe.ss' \
            'host/chez/terminal.ss' 'host/chez/java/ffi.ss' 'host/chez/java/process.ss' \
            'host/chez/java/charset*' 'host/chez/java/zlib.ss' 'host/chez/java/io*.ss' \
@@ -117,6 +118,7 @@ if touches '*win*' '*Win*' 'host/chez/spawn.ss' 'host/chez/loader.ss' 'host/chez
            'host/chez/java/nio-file.ss' 'host/chez/java/streams.ss' 'host/chez/java/ffi.ss' \
            'host/chez/java/zlib.ss' 'host/chez/java/zip-*' 'host/chez/java/concurrency*.ss' \
            'host/chez/https-fetch-smoke.sh' 'host/chez/chez-patches/*' \
+           'host/chez/mir-*' 'vendor/mir' \
            'jolt-core/jolt/deps*' 'jolt-core/clojurestar/deps*' 'stdlib/jolt/mvn_http.clj' \
            'stdlib/jolt/winsock.clj' 'stdlib/jolt/socket*' 'stdlib/babashka/*' \
            'host/chez/deps-*' 'vendor/process' 'vendor/fs' 'build/*' 'Makefile'; then
@@ -127,7 +129,7 @@ fi
 
 # macOS with a provisioned Chez: the provisioning path and the build it feeds.
 if touches 'host/chez/provision-chez.sh' 'host/chez/chez-patches/*' 'ci/apply-chez-patches.sh' \
-           'host/chez/build*.ss' 'Makefile' '*.c' '*.h'; then
+           'host/chez/mir-*' 'vendor/mir' 'host/chez/build*.ss' 'Makefile' '*.c' '*.h'; then
   emit macos true
 else
   emit macos false
