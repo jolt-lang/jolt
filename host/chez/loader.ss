@@ -202,6 +202,16 @@
                     (string-append "data reader " (keyword-t-name tag-kw) " is not a function")
                     (jolt-hash-map (keyword #f "tag") tag-kw)))))
 
+;; Whether the compiler can write X itself: a literal, or a collection of them.
+(define (ldr-code-value? x)
+  (cond
+    ((pvec? x) (for-all ldr-code-value? (vector->list (pvec-v x))))
+    ((pset? x) (for-all ldr-code-value? (seq->list (jolt-seq x))))
+    ((pmap? x) (pmap-fold x (lambda (k v a) (and a (ldr-code-value? k) (ldr-code-value? v))) #t))
+    (else (or (symbol-t? x) (keyword? x) (string? x) (number? x) (char? x) (boolean? x)
+              (jolt-nil? x) (cseq? x) (empty-list-t? x)
+              (hc-inst-value? x) (hc-uuid-value? x) (hc-bigdec-value? x) (hc-float-value? x)))))
+
 ;; change-tracking walk: rewrite registered #tag forms, keep everything else
 ;; (and its identity/metadata) intact. Mirrors reader.ss rdr-form->data but keeps
 ;; set FORMS for the compiler spine instead of building real sets.
@@ -210,7 +220,16 @@
     (if (null? xs) (values (reverse acc) changed)
         (let ((c (ldr-apply-readers (car xs))))
           (loop (cdr xs) (cons c acc) (or changed (not (eq? c (car xs)))))))))
+;; ...and in the metadata it carries, which nearly always is just a position
 (define (ldr-apply-readers x)
+  (let* ((y (ldr-apply-readers* x))
+         (m (if (rdr-meta-carrier? x) (jolt-meta x) jolt-nil)))
+    (if (and (pmap? m)
+             (pmap-fold m (lambda (k v a) (or a (pmap? v) (pvec? v) (cseq? v))) #f))
+        (let ((m2 (ldr-apply-readers* m)))
+          (if (eq? m2 m) y (jolt-with-meta y m2)))
+        y)))
+(define (ldr-apply-readers* x)
   (cond
     ((and (pmap? x) (eq? (jolt-get x rdr-kw-jolt-type) rdr-kw-jolt-tagged))
      (let ((rdr (data-reader-symbol (jolt-get x rdr-kw-tag)))
@@ -220,11 +239,11 @@
            ;; Clojure applies a data reader at read time and substitutes its result
            ;; as code. A reader that returns a FORM (a list — e.g. borkdude.html's
            ;; #html expands to (->Html (str …))) must be compiled, so splice it in.
-           ;; A reader NAMED BY A SYMBOL that returns a VALUE (time-literals
-           ;; #time/date -> a Date) is left as a runtime call (reader-fn 'inner):
-           ;; the value rebuilds at startup, which also keeps a non-serializable
-           ;; constant out of an AOT build. A fn/var reader has no name to call,
-           ;; so its value is spliced in. The reader runs at load time only when
+           ;; So is a VALUE, which a quote or a macro then sees, as on the JVM.
+           ;; One with no code of its own (time-literals #time/date -> a Date)
+           ;; carries the call that makes it again (host-contract.ss
+           ;; hc-carry-reader-value!): the emitter writes that call, which
+           ;; rebuilds it at startup. The reader runs at load time only when
            ;; it RESOLVES — a reader whose ns isn't loaded yet falls back to the
            ;; runtime call. A resolved reader that throws surfaces (the prior
            ;; catch-all guard silently downgraded every reader bug to a call).
@@ -236,12 +255,13 @@
                  ;; rdr-construct-tag gives its reader fns)
                  (let ((result (ldr-invoke-reader (jolt-get x rdr-kw-tag) rfn (rdr-form->data inner))))
                    (cond
-                     ((cseq? result) result)
-                     ;; a SYMBOL reader has a name to call at runtime
-                     ((symbol-t? rdr) (ldr-reader-call (jolt-get x rdr-kw-tag) rdr inner))
-                     ;; a fn/var reader has no name to defer to, so splice the value
-                     ;; it just produced — what the read-string path does anyway
-                     (else result)))
+                     ;; a fn/var reader has no name to call again
+                     ((or (not (symbol-t? rdr)) (ldr-code-value? result)) result)
+                     ;; a collection holding a value of that kind: the call itself,
+                     ;; since only the whole can be made again
+                     ((or (pvec? result) (pmap? result) (pset? result))
+                      (ldr-reader-call (jolt-get x rdr-kw-tag) rdr inner))
+                     (else (hc-carry-reader-value! result rdr inner) result)))
                  ;; unresolved reader (ns not loaded yet): runtime-call fallback
                  (ldr-reader-call (jolt-get x rdr-kw-tag) rdr inner))))
          ((eq? inner (jolt-get x rdr-kw-form)) x)

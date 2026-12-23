@@ -1749,6 +1749,9 @@
 ;; compiler builds a leaf for, or a live value a macro put in its expansion.
 (defn- analyze-leaf [ctx form env]
   (cond
+    ;; a value a data reader made, which the quoted-data emitter makes again by
+    ;; calling the reader
+    (jolt.host/reader-value-call form) (quote-node form)
     ;; regex literal #"…" -> a :regex IR node (leaf). The Chez back end emits a
     ;; jolt-regex value over the vendored irregex.
     (form-regex? form) {:op :regex :source (form-regex-source form)}

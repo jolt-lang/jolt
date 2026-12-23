@@ -175,6 +175,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `alter-var-root`, a `def` or an `ns-unmap` from outside a file load, requiring
   a namespace that could see the change wrote it to the AOT cache, or loaded a
   file compiled without it, and a later run got the wrong one.
+- **A tagged literal is the value its reader returned wherever it appears.**
+  Under a quote, or as a macro's argument, a loaded file had the call that would
+  make the value instead: `'#my/t 5` was `(my.ns/read-t (quote 5))`. A symbol or
+  collection a reader returns is now compiled as code, as on the JVM, a value
+  such as a date is made once per literal rather than on each evaluation, and
+  readers apply inside metadata, where `(def ^{:x #my/t 1} y 2)` did not compile.
 - Processes in containers that share an AOT cache directory no longer write to the
   same temporary file, and temporary files a killed process left there are
   removed after a day.

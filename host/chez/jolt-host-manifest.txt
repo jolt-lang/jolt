@@ -284,6 +284,7 @@ rbt-present-tree
 rbt-present?
 rbt-without
 read-all-stdin
+reader-value-call
 real-nanos
 rec-type?
 record-ctor-key

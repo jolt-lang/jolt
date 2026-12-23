@@ -278,6 +278,13 @@
                    (apply str (map #(str " " (emit-quoted %)) (jolt.host/deftype-value-fields form)))
                    ")"))))
 
+;; A value a data reader made is made again by calling the reader on the form it
+;; was given.
+(defn- emit-quoted-reader-value [form]
+  (when-let [[rns rname inner] (jolt.host/reader-value-call form)]
+    (q-intern (str "((var-deref " (chez-str-lit rns) " " (chez-str-lit rname) ") "
+                   (emit-quoted inner) ")"))))
+
 ;; A java.util collection is a new one of its class holding the same elements,
 ;; which is what the JVM compiler makes of one: it embeds the object as its
 ;; print-dup text, #=(java.util.ArrayList. [1 2]). The text names no live object,
@@ -392,7 +399,7 @@
         (q-intern (quoted-ctor-text form "jolt-list" (form-elements form))))
     (form-vec? form) (q-intern (quoted-ctor-text form "jolt-vector" (form-vec-items form)))
     (form-map? form) (with-quoted-meta form (emit-quoted-map (form-map-pairs form)))
-    :else (or (emit-quoted-sourced form) (emit-quoted-value form))))
+    :else (or (emit-quoted-reader-value form) (emit-quoted-sourced form) (emit-quoted-value form))))
 
 
 ;; Whether A and B quote to the same construction: (= (emit-quoted a)

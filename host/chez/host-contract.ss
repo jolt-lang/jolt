@@ -1242,6 +1242,20 @@
                   jolt-nil))
             jolt-nil))
       jolt-nil))
+;; Values data readers made that have no code of their own, each with the reader's
+;; symbol and the form it was given: reader-value-call answers [ns name form],
+;; the call that makes the value again, or nil.
+(define hc-reader-values (make-weak-eq-hashtable))
+(define hc-reader-values-mu (make-mutex))
+(define hc-any-reader-value? #f)
+(define (hc-carry-reader-value! v rdr inner)
+  (jolt-with-mutex hc-reader-values-mu
+    (hashtable-set! hc-reader-values v (jolt-vector (symbol-t-ns rdr) (symbol-t-name rdr) inner)))
+  (set! hc-any-reader-value? #t))
+(define (hc-reader-value-call x)
+  (if hc-any-reader-value?
+      (jolt-with-mutex hc-reader-values-mu (hashtable-ref hc-reader-values x jolt-nil))
+      jolt-nil))
 ;; A java.util collection in a form, embedded by eval or a macro, answers the
 ;; class whose constructor rebuilds it (java/jutil-colls.ss); anything else nil.
 (define (hc-java-coll-value-class x) (or (jutil-rebuild-class x) jolt-nil))
@@ -1794,6 +1808,7 @@
   (def-var! "jolt.host" "deftype-value-tag" hc-deftype-value-tag)
   (def-var! "jolt.host" "deftype-value-fields" hc-deftype-value-fields)
   (def-var! "jolt.host" "java-coll-value-class" hc-java-coll-value-class)
+  (def-var! "jolt.host" "reader-value-call" hc-reader-value-call)
   (def-var! "jolt.host" "java-coll-value-map?" hc-java-coll-value-map?)
   (def-var! "jolt.host" "java-coll-value-items" hc-java-coll-value-items)
   (def-var! "jolt.host" "record-ctor-key" hc-record-ctor-key)
