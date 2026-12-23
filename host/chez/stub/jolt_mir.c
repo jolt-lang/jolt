@@ -36,6 +36,9 @@
 #include "mir.h"
 #include "mir-gen.h"
 #include "c2mir/c2mir.h"
+#ifndef JOLT_MIR_PATCHES
+#error "compile MIR from the patched copy host/chez/mir-source.sh prints, not vendor/mir"
+#endif
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
 #endif

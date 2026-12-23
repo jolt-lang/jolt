@@ -86,6 +86,8 @@ held "a cached pool's idle worker lingers" \
 # daemons, and so are the fibers it runs its tasks on
 ends "a virtual-thread executor never shut down does not hold the process" 0 ":x" \
   '(let [ex (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor)] (.get (.submit ex ^Callable (fn [] 1))) (println :x))'
+ends "agents and futures on a virtual-thread executor do not hold the process" 0 "\[1 true true\]" \
+  '(let [e (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor) v (fn [& _] (.isVirtual (Thread/currentThread)))] (set-agent-send-executor! e) (set-agent-send-off-executor! e) (let [a (agent 0) b (agent 0)] (send a inc) (send-off b v) (await a b) (println [@a @b @(future (v))])))'
 ends_without "a virtual-thread executor's pending task is abandoned" ":done" \
   '(.submit (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor) ^Runnable (fn [] (Thread/sleep 3000) (println :done)))'
 held "a non-daemon thread blocked forever hangs" '(.start (Thread. (fn [] @(promise))))'

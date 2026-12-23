@@ -662,7 +662,10 @@
                         (ei-timed "emit: emit-top" (lambda () (jolt-ce-emit-top ir)))))
                (fqn (if (eq? kind 'macro) (string-append ns "/" nm) (dce-def-fqn ir)))
                (refs (ei-timed "emit: dce-refs" (lambda () (dce-app-refs ir str)))))
-          (set! acc (cons (if fqn (dce-rec #f fqn refs str (dce-def-init-runs? ir)) (dce-rec-kept-in refs str ns)) acc)))))
+          (set! acc (cons (dce-rec-with-sites
+                            (if fqn (dce-rec #f fqn refs str (dce-def-init-runs? ir)) (dce-rec-kept-in refs str ns))
+                            (dce-diagnostic-sites ir refs))
+                          acc)))))
     (reverse acc)))
 
 ;; Scheme string literal for a ns/name — uses the runtime's own writer

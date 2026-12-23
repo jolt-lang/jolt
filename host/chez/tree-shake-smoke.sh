@@ -315,6 +315,14 @@ for b in plain shake; do
     echo "  - wp-computed-name-app: FAIL (the $b build did not say inference is off)"; fail=1
   fi
 done
+# Each diagnostic says where the call is (jolt#590).
+for want in '-main calls clojure.core/resolve (app/core.clj:10:' \
+            'app.core/-main -> clojure.core/load-string (app/core.clj:14:'; do
+  if [ -f "$tmp/wp-computed-name-app-shake-out" ] \
+     && ! grep -qF -- "$want" "$tmp/wp-computed-name-app-shake-out" "$tmp/wp-computed-name-app-shake-err" 2>/dev/null; then
+    echo "  - wp-computed-name-app: FAIL (no \"$want\" in the shake build's output)"; fail=1
+  fi
+done
 # Calls through literal names, an alias's and a :rename's too: the build reads
 # them, so inference stays on and only the fns they name go untyped.
 run_local_case wp-named-calls-app app.core "" "" bail
