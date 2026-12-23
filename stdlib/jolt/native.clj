@@ -215,16 +215,24 @@
   them, through defextern.
 
   Outside a region, name is an ordinary fn over the same body (the :default
-  one, or the first), with Jolt's own semantics."
-  [name params & body]
-  (let [variants (on-variants name body)
+  one, or the first), with Jolt's own semantics. As with defn, a docstring may
+  come before the parameters."
+  {:arglists '([name doc-string? params & body])}
+  [name & more]
+  (let [[doc [params & body]] (if (string? (first more)) [(first more) (rest more)] [nil more])
+        _ (when-not (vector? params)
+            (throw (ex-info (str "defnative " name ": expected a parameter vector, got " (pr-str params))
+                            ast/error-data)))
+        variants (on-variants name body)
         default (or (first (filter #(= :default (:guard %)) variants)) (first variants))
         helper (cond-> {:params (mapv #(with-meta % nil) params)
                         :body (if variants (:body default) (vec body))
                         :ns (ns-name *ns*)
                         :ret (:tag (meta name))}
                  variants (assoc :variants variants))]
-    `(def ~(vary-meta name assoc :jolt.native/helper (list 'quote helper))
+    `(def ~(vary-meta name #(cond-> (merge {:arglists (list 'quote (list params))} %
+                                           {:jolt.native/helper (list 'quote helper)})
+                              doc (assoc :doc doc)))
        (fn ~(mapv #(with-meta % nil) params) ~@(:body helper)))))
 
 (def ^:private extern-types {'long :long 'double :double 'boolean :bool})

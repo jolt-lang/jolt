@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`defnative` takes a docstring** before its parameters, as `defn` does, and
+  sets the var's `:arglists`, so `doc` shows both.
 - **Return types for direct-linked code compiled at runtime (#2401).** A form compiled
   under `(binding [*compiler-options* {:direct-linking true}] ...)` now knows the
   return type an earlier direct-linked fn's body proves, so `(* 2.0 (area r))`
