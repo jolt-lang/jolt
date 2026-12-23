@@ -841,6 +841,75 @@
 (check-run "a ring of helpers beside a chain" '[^long n]
            '((+ (ring-a n) (ring-c (+ n 1)) (chain2 n))) [[0] [1] [6]] :raw true)
 
+;; what needs the value of a call whose type is not solved yet has none itself:
+;; it is not typed, checked or passed on until the type is known
+(defnative self-plus [n] (if (< n 1) 1.5 (+ 1 (self-plus (- n 1)))))
+(defnative self-not [n] (if (= n 0) true (not (self-not (- n 1)))))
+(defnative self-test [n] (if (= n 0) true (if (self-test (- n 1)) false true)))
+(defnative self-recur [n]
+  (if (= n 0) 7 (loop [i 0 s 0] (if (< i 3) (recur (inc i) (self-recur (- n 1))) s))))
+(defnative self-init [n]
+  (if (= n 0) 7 (loop [i 0 s (self-init (- n 1))] (if (< i 3) (recur (inc i) (+ s 1)) s))))
+(defnative self-count [n]
+  (if (< n 1) 2 (loop [i 0 s 0] (if (< i (self-count (- n 1))) (recur (inc i) (+ s 2)) s))))
+(defnative self-dotimes [n]
+  (if (< n 1) 2 (let [a (long-array 1)]
+                  (dotimes [i (self-dotimes (- n 1))] (aset a 0 (+ i (aget a 0))))
+                  (+ 1 (aget a 0)))))
+(defnative self-array [n]
+  (if (= n 0) (double-array 3) (let [a (self-array (- n 1))] (aset a 0 (+ 1.0 (aget a 0))) a)))
+(defnative self-mc [n] (if (> n 100) (- n 10) (self-mc (self-mc (+ n 11)))))
+(doseq [[label body] '{"an operand" (self-plus n)
+                       "not's argument" (if (self-not n) 1 0)
+                       "a test" (if (self-test n) 1 0)
+                       "a recur argument" (self-recur n)
+                       "a loop init" (self-init n)
+                       "a loop's bound" (self-count n)
+                       "a dotimes count" (self-dotimes n)
+                       "an array" (aget (self-array n) 0)
+                       "its own argument" (self-mc n)}]
+  (check-run (str "a recursive helper's call as " label) '[^long n] [body] [[0] [1] [4]] :raw true))
+;; a helper with no base case of its own, typed while its caller's is a guess
+(declare self-b)
+(defnative self-a [n] (if (< n 1) 1 (self-b (- n 1))))
+(defnative self-b [n] (if (= 0 (rem n 2)) (self-b (- n 1)) (self-a (- n 1))))
+(check-run "a helper whose only base case is its caller's" '[^long n] '((self-a n)) [[0] [2] [5]] :raw true)
+(defnative self-never [n] (if (< n 0) (+ 1 (self-never n)) (self-never n)))
+(check-reject "a helper whose every path calls itself" '[^long n] '((self-never n)) #"never returns")
+;; an attempt that guessed wrong leaves no instance behind
+(defnative twice [x] (+ x x))
+(defnative self-twice [n] (if (< n 1) 1.5 (twice (self-twice (- n 1)))))
+(check-eq "only the instances a region calls are emitted"
+          (sort (map (juxt :sym :types) (:instances (ast/analyze-region '[^long n] '((self-twice n))))))
+          '([native-test/self-twice [:long]] [native-test/twice [:double]]))
+(check-run "a recursive helper's call passed to a helper" '[^long n] '((self-twice n)) [[0] [3]] :raw true)
+;; code after a call that never returns is dropped, whatever types it has
+(defnative spin [n] (loop [i n] (recur (rem (+ i 1) 7))))
+(check-run "the values of a call that never returns" '[^long n]
+           '((if (< n 0) (aget (double-array 1) (spin n)) 1.0)
+             (if (< n 0) (loop [a (double-array 1)] (recur (spin n))) 1.0)
+             (if (< n 0) (alength (spin n)) 2)) [[3]])
+;; a group of mutually recursive helpers: re-solving each from scratch at every
+;; attempt of the one before it would take 2^30 analyses
+(defmacro def-ring [k]
+  (let [nm (fn [i] (symbol (str "loop" i)))]
+    `(do (declare ~@(map nm (range k)))
+         ~@(for [i (range k)]
+             (list `defnative (nm i) '[n]
+                   (list 'if '(< n 1) i (list '+ (list (nm i) '(- n 1)) (list (nm (mod (inc i) k)) '(- n 1))
+                                              '(loop0 (- n 2)))))))))
+(def-ring 30)
+(check-eq "30 mutually recursive helpers compile"
+          (deref (future (string? (c-of '[^long n] '((loop0 n))))) 60000 :timed-out) true)
+(check-run "mutually recursive helpers that also call themselves" '[^long n] '((loop0 n)) [[0] [4]] :raw true)
+;; an array handed down more helpers than the ownership pass once had rounds
+(defnative take0 [a] a)
+(defmacro def-takes [k]
+  `(do ~@(for [i (range 1 (inc k))]
+           (list `defnative (symbol (str "take" i)) '[a] (list (symbol (str "take" (dec i))) 'a)))))
+(def-takes 80)
+(check-run "an array taken through 80 helpers" '[^long n] '((alength (take80 (double-array n)))) [[4]] :raw true)
+
 (check-run "mutual recursion between helpers is inferred" '[^long n] '((+ (even-steps n) (odd-steps n))) [[0] [7]] :raw true)
 
 ;; recursion deeper than the thread's C stack raises StackOverflowError, as the
