@@ -20,6 +20,11 @@
 ;; native helper instances analyzed for the current region, [helper-sym param-types]
 ;; -> {:iid :ret :params :body}; Carp's Concretize: one instance per call-site types
 (def ^:dynamic *instances* nil)
+;; keys of the instances still being analyzed that the one under way called,
+;; directly or through finished ones: what its result was typed from
+(def ^:dynamic *reads* nil)
+;; key -> the result type its last fixpoint settled on, where a redo starts
+(def ^:dynamic *guesses* nil)
 (defn- next-id [] (swap! *ids* inc))
 
 (def error-data
@@ -57,6 +62,20 @@
 (defn- node [op type form & {:as kvs}]
   (merge {:op op :type type :id (next-id) :form form} kvs))
 
+;; the keys a node keeps its child nodes under; :bindings holds {:init node}
+(def ^:private child-keys
+  [:test :then :else :statements :ret :body :args :arr :idx :val :len])
+
+(defn nodes
+  "Every node of an IR tree, each once, parents first."
+  [node]
+  (tree-seq (constantly true)
+            (fn [n] (concat (keep :init (:bindings n))
+                            (mapcat (fn [k] (let [v (get n k)]
+                                              (cond (:op v) [v] (vector? v) v)))
+                                    child-keys)))
+            node))
+
 ;; --- parameters ------------------------------------------------------------
 
 (def ^:private hint-types
@@ -86,20 +105,31 @@
                 ret (analyze env (last forms) tail)]
             (node :do (:type ret) form :statements stmts :ret ret))))
 
-;; :never as an operand is a recursive helper call whose result type is still
-;; being solved (instantiate! iterates from it to a fixpoint): it is "no type
-;; yet", which every check lets through and contagion ignores
-(defn- unknown? [t] (= t :never))
+;; :never is the type of code that does not produce a value: a recur, a call
+;; that never returns, or a recursive helper call whose result type is still
+;; being solved (instantiate! iterates from it to a fixpoint). Whatever needs
+;; the value of such an operand does not produce one either, so it is not typed
+;; or checked at all: guessing its type would refuse (if c 1.5 (+ 1 (self))),
+;; whose + is a double one.
+(defn- never? [n] (= :never (:type n)))
+
+(defn- stuck
+  "nodes are evaluated in order for an op that needs all their values: when one
+  is :never, the node that stands for the op, evaluating up to that one; else
+  nil."
+  [form nodes]
+  (let [[before [n]] (split-with (complement never?) nodes)]
+    (cond (nil? n) nil
+          (empty? before) n
+          :else (node :do :never form :statements (vec before) :ret n))))
 
 (defn- check-num [form args what]
   (doseq [a args]
-    (when-not (or (numeric? (:type a)) (unknown? (:type a)))
+    (when-not (numeric? (:type a))
       (fail form (str what " takes numbers, got " (pr-str (:type a)))))))
 
 (defn- contagion [args]
-  (cond (some #(= :double (:type %)) args) :double
-        (some #(= :long (:type %)) args) :long
-        :else :never))
+  (if (some #(= :double (:type %)) args) :double :long))
 
 (defn- bindings-of [form v what]
   (when-not (and (vector? v) (even? (count v)))
@@ -117,9 +147,10 @@
                                  id (next-id)]
                              [(assoc env n {:id id :type (:type init) :name n})
                               (conj bs {:name n :id id :init init})]))
-                         [env []] (bindings-of form bv "let"))
-        body (analyze-body env body tail form)]
-    (node :let (:type body) form :bindings bs :body body)))
+                         [env []] (bindings-of form bv "let"))]
+    (or (stuck form (map :init bs))
+        (let [body (analyze-body env body tail form)]
+          (node :let (:type body) form :bindings bs :body body)))))
 
 ;; --- a value beside nil ------------------------------------------------------
 ;; (if c x nil) joins x's type with nil's and is nil-typed: a region has no
@@ -164,7 +195,7 @@
 
 (defn- analyze-test [env test-form form]
   (let [t (require-value! (analyze env test-form false))]
-    (when-not (= :bool (:type t))
+    (when-not (or (never? t) (= :bool (:type t)))
       (fail form (str "a test must be a boolean, got " (pr-str (:type t))
                       " (every non-nil, non-false value is truthy in Clojure)")))
     t))
@@ -189,15 +220,16 @@
   (case (const-test env c)
     :then (analyze env t tail)
     :else (if (= 4 (count form)) (analyze env e tail) (node :const :unit form :val nil))
-    (let [c (analyze-test env c form)
-          t (analyze env t tail)
-          e (if (= 4 (count form)) (analyze env e tail) (node :const :unit form :val nil))
-          ty (unify-branches form t e)
-          value? (fn [b] (not (#{:unit :never} (:type b))))
-          nil-side (cond (and (= :unit (:type e)) (value? t)) e
-                         (and (= :unit (:type t)) (value? e)) t)]
-      (cond-> (node :if ty form :test c :then t :else e)
-        nil-side (assoc :drops (or (dropped-value nil-side) {:form form :line *line*}))))))
+    (let [c (analyze-test env c form)]
+      (or (stuck form [c])
+          (let [t (analyze env t tail)
+                e (if (= 4 (count form)) (analyze env e tail) (node :const :unit form :val nil))
+                ty (unify-branches form t e)
+                value? (fn [b] (not (#{:unit :never} (:type b))))
+                nil-side (cond (and (= :unit (:type e)) (value? t)) e
+                               (and (= :unit (:type t)) (value? e)) t)]
+            (cond-> (node :if ty form :test c :then t :else e)
+              nil-side (assoc :drops (or (dropped-value nil-side) {:form form :line *line*}))))))))
 
 (defn- analyze-loop [env [_ bv & body :as form]]
   (let [loop-id (next-id)
@@ -208,10 +240,11 @@
                                (fail form (str "loop binding " n " has no value")))
                              [(assoc env n {:id id :type (:type init) :name n})
                               (conj bs {:name n :id id :init init})]))
-                         [env []] (bindings-of form bv "loop"))
-        env (assoc env ::loop {:id loop-id :bindings bs})
-        body (analyze-body env body true form)]
-    (node :loop (:type body) form :loop-id loop-id :bindings bs :body body)))
+                         [env []] (bindings-of form bv "loop"))]
+    (or (stuck form (map :init bs))
+        (let [env (assoc env ::loop {:id loop-id :bindings bs})
+              body (analyze-body env body true form)]
+          (node :loop (:type body) form :loop-id loop-id :bindings bs :body body)))))
 
 (defn- analyze-recur [env [_ & args :as form] tail]
   (let [lp (::loop env)]
@@ -222,12 +255,13 @@
     (let [args (mapv #(require-value! (analyze env % false)) args)]
       (doseq [[b a] (map vector (:bindings lp) args)]
         (let [want (:type (:init b))]
-          (when-not (or (= want (:type a)) (and (= want :double) (= :long (:type a))))
+          (when-not (or (never? a) (= want (:type a)) (and (= want :double) (= :long (:type a))))
             (fail form (str "recur passes " (pr-str (:type a)) " for loop var " (:name b)
                             ", which its init made " (pr-str want)
                             (when (and (= want :long) (= :double (:type a)))
                               " (initialize it with a double, e.g. 0.0)"))))))
-      (node :recur :never form :loop-id (:id lp) :args args))))
+      (or (stuck form args)
+          (node :recur :never form :loop-id (:id lp) :args args)))))
 
 (defn- analyze-dotimes [env [_ bv & body :as form] tail]
   (when-not (and (vector? bv) (= 2 (count bv)) (local-sym? (first bv)))
@@ -247,8 +281,9 @@
                      (meta form))
                    tail)]
     ;; clojure.core/dotimes counts to (long n): 2.5 runs twice, where (< i 2.5)
-    ;; would run three times. Ask for the cast rather than guess it.
-    (when-not (= :long (-> r :bindings first :init :type))
+    ;; would run three times. Ask for the cast rather than guess it. (Not a let:
+    ;; the count is :never.)
+    (when-not (or (not= :let (:op r)) (= :long (-> r :bindings first :init :type)))
       (fail form "dotimes takes a long count; use (long n) for a double"))
     r))
 
@@ -262,7 +297,7 @@
   a)
 
 (defn- long-arg [form a what]
-  (when-not (or (= :long (:type a)) (unknown? (:type a)))
+  (when-not (= :long (:type a))
     (fail form (str what " takes a long here, got " (pr-str (:type a)))))
   a)
 
@@ -295,30 +330,52 @@
 
 (declare attempt-instance)
 
+(defn- settle-instance!
+  "key's result type is final: what read it now rests on whatever inst itself
+  still reads."
+  [key inst]
+  (swap! *instances* update-vals
+         (fn [i] (if (contains? (:reads i) key)
+                   (update i :reads #(into (disj % key) (:reads inst)))
+                   i)))
+  inst)
+
+(defn- retry-instances
+  "The instances to keep when key's assumed type changed: those before the
+  attempt (snap), and those the attempt finished that read nothing unfinished.
+  Redoing the latter would double the work at each level of a chain of
+  recursive helpers."
+  [snap key]
+  (into snap (remove (fn [[k i]] (or (= k key) (:pending i) (seq (:reads i))))) @*instances*))
+
 (defn- instantiate!
   "Analyze helper h's body for these parameter types, once per types. A
   recursive helper's result type is solved by iteration: its own calls are
   first typed :never (no type yet), the base case gives the body a type, and
   the body is re-analyzed assuming that type until it stops changing. Instances
-  analyzed under an assumption that then changed are dropped and redone."
+  analyzed under an assumption that then changed are dropped and redone
+  (retry-instances), each from the type it last settled on: from :never, a
+  group of n mutually recursive helpers would take 2^n analyses."
   [h key ptypes form]
   (let [hint (when-let [tag (:ret h)] (or (ret-hints (if (string? tag) (symbol tag) tag))
                                           (fail form (str "bad return hint on " (:sym h)))))]
     (if hint
-      (attempt-instance h key ptypes form hint true (atom false))
-      (loop [assumed :never n 0]
+      (settle-instance! key (attempt-instance h key ptypes form hint true (atom false)))
+      (loop [assumed (get @*guesses* key :never) n 0]
         (let [snap @*instances*
               recursed (atom false)
               inst (attempt-instance h key ptypes form assumed false recursed)
               t (:ret inst)]
           (cond
-            (not @recursed) inst
+            (not @recursed) (settle-instance! key inst)
             (= t assumed)
-            (if (= t :never)
+            ;; no type while it rests on a helper still being solved is not
+            ;; final: that one's type changes, and this is redone
+            (if (and (= t :never) (empty? (:reads inst)))
               (fail form (str "native helper " (:sym h) " never returns: every path calls itself"))
-              inst)
+              (do (swap! *guesses* assoc key t) (settle-instance! key inst)))
             (> n 4) (fail form (str "native helper " (:sym h) "'s result type does not settle; give it a return type hint"))
-            :else (do (reset! *instances* snap) (recur t (inc n)))))))))
+            :else (do (reset! *instances* (retry-instances snap key)) (recur t (inc n)))))))))
 
 (defn- variant-type
   "The result type of a helper's bodies, which must agree (a body that never
@@ -335,7 +392,8 @@
   when hinted? (then binding), else the current guess of instantiate!'s
   fixpoint."
   [h key ptypes form assumed hinted? recursed]
-  (let [iid (next-id)]
+  (let [iid (next-id)
+        reads (atom #{})]
     (swap! *instances* assoc key {:iid iid :ret assumed :pending true :recursed recursed})
     ;; an array the region owns arrives typed as owned: whether the helper takes
     ;; it (gives it away on some path) or only borrows it is inferred by the
@@ -346,7 +404,7 @@
                               :candidate (= :loan (first-or-nil t))})
                    (:params h) ptypes)
           env (into {} (map (fn [p] [(:name p) p]) ps))
-          analyze-in (fn [forms] (binding [*ns* (the-ns (:ns h)) *line* (:line h)]
+          analyze-in (fn [forms] (binding [*ns* (the-ns (:ns h)) *line* (:line h) *reads* reads]
                                          (analyze-body env forms false form)))
           variants (when (:variants h)
                      (mapv (fn [v] (assoc v :body (analyze-in (:body v)))) (:variants h)))
@@ -361,7 +419,7 @@
       (when (and hinted? (not= assumed t) (not= :never t))
         (fail form (str "native helper " (:sym h) " is hinted " (pr-str assumed) " but returns " (pr-str t))))
       (let [drops (some dropped-value (if variants (map :body variants) [body]))
-            inst (cond-> {:iid iid :ret (if hinted? assumed t) :params ps :body body :sym (:sym h) :types ptypes}
+            inst (cond-> {:iid iid :ret (if hinted? assumed t) :reads (disj @reads key) :params ps :body body :sym (:sym h) :types ptypes}
                    variants (assoc :variants variants)
                    drops (assoc :drops drops))]
         (swap! *instances* assoc key inst)
@@ -376,17 +434,25 @@
         key [(:sym h) ptypes]
         inst (or (get @*instances* key) (instantiate! h key ptypes form))]
     (when (:pending inst) (reset! (:recursed inst) true))
+    (when *reads* (swap! *reads* into (if (:pending inst) [key] (:reads inst))))
     (cond-> (node :call (:ret inst) form :instance (:iid inst) :args args :helper-sym (:sym h))
       (:drops inst) (assoc :drops (:drops inst)))))
 
 (declare builtins)
 
-(defn- analyze-call [env [f & raw :as form] tail]
+(declare analyze-op)
+
+(defn- analyze-call [env [f & raw :as form]]
   ;; the head first: an unsupported call is the error, not its arguments
   (when-not (or (builtins f) (math-fns f) (helper-of env f) (extern-of env f))
     (fail form (str "not allowed in a native region: " (pr-str f))))
-  (let [args (mapv #(require-value! (analyze env % false)) raw)
-        n (count args)
+  (let [args (mapv #(require-value! (analyze env % false)) raw)]
+    (or (stuck form args) (analyze-op env f args form))))
+
+(defn- analyze-op
+  "A call of f to analyzed args, each of which has a value."
+  [env f args form]
+  (let [n (count args)
         prim (fn [t p] (node :prim t form :prim p :args args))]
     (case f
       (+ *) (do (check-num form args (str f))
@@ -414,8 +480,7 @@
                          (prim :bool (keyword (str (if (= f '==) "num=" f)))))
       (= not=) (do (when-not (= 2 n) (fail form (str f " takes two arguments here")))
                    (let [[a b] args]
-                     (when-not (or (unknown? (:type a)) (unknown? (:type b))
-                                   (and (= (:type a) (:type b)) (#{:long :double :bool} (:type a))))
+                     (when-not (and (= (:type a) (:type b)) (#{:long :double :bool} (:type a)))
                        (fail form (str f " compares two values of the same scalar type, got "
                                        (pr-str (:type a)) " and " (pr-str (:type b))
                                        " (use == to compare numbers across types)"))))
@@ -443,7 +508,7 @@
             (when-not (= 2 n) (fail form (str f " takes two arguments")))
             (when (zero? n) (fail form (str f " needs at least one argument"))))
           (check-num form args (str f))
-          (let [ts (distinct (remove unknown? (map :type args)))]
+          (let [ts (distinct (map :type args))]
             (when (< 1 (count ts))
               (fail form (str f " takes all longs or all doubles here, got "
                               (clojure.string/join " and " (map pr-str ts))
@@ -472,7 +537,7 @@
                (when (byte-array-type? (:type (args 0)))
                  (fail form "a region reads a ^bytes parameter but cannot write it"))
                (let [et (elem-type (:type (args 0))) vt (:type (args 2))]
-                 (when-not (or (= et vt) (and (= et :double) (= vt :long)) (unknown? vt))
+                 (when-not (or (= et vt) (and (= et :double) (= vt :long)))
                    (fail form (str "aset stores " (pr-str et) " into this array, got " (pr-str vt)))))
                (node :aset (elem-type (:type (args 0))) form
                      :arr (args 0) :idx (args 1) :val (args 2)))
@@ -499,7 +564,7 @@
 (defn- extern-arg-ok? [want t]
   (if (vector? want)
     (and (array-type? t) (= (elem-type want) (elem-type t)))
-    (or (= want t) (and (= want :double) (= :long t)) (unknown? t))))
+    (or (= want t) (and (= want :double) (= :long t)))))
 
 (defn- analyze-extern-call
   "A call to a declared C function: scalars and arrays in (an array as its
@@ -599,14 +664,29 @@
                             (reduce (fn [acc x] (with-meta (list 'if x true acc) (meta form)))
                                     (reverse more)))
                     tail)
-        (analyze-call env form tail)))
+        (analyze-call env form)))
     :else (fail form (str "not allowed in a native region: " (pr-str form)))))
+
+(defn- called-instances
+  "The helper instances body calls, directly or through others. An attempt at a
+  recursive helper's type can leave ones only it called."
+  [body]
+  (let [by-iid (into {} (map (juxt :iid identity)) (vals @*instances*))
+        calls (fn [b] (keep :instance (nodes b)))]
+    (loop [seen #{} todo (vec (calls body))]
+      (if-let [iid (peek todo)]
+        (if (seen iid)
+          (recur seen (pop todo))
+          (let [i (by-iid iid)]
+            (recur (conj seen iid)
+                   (into (pop todo) (mapcat calls) (cons (:body i) (map :body (:variants i)))))))
+        (mapv by-iid (sort seen))))))
 
 (defn analyze-region
   "Analyze (native [params...] body...) given as params + body forms. Answers
   {:params [{:name :id :type}] :body node :type t}."
   [params body]
-  (binding [*ids* (atom 0) *instances* (atom {})]
+  (binding [*ids* (atom 0) *instances* (atom {}) *guesses* (atom {})]
     (let [ps (mapv (fn [p]
                      (when-not (local-sym? p) (fail p "region parameters are plain symbols"))
                      {:name p :id (next-id) :type (param-type p)})
@@ -617,4 +697,4 @@
       (when (borrowed? t)
         (fail (:form body) "a region cannot return an array it borrowed; return (aclone it)"))
       {:params ps :body body :type t
-       :instances (vec (sort-by :iid (vals @*instances*)))})))
+       :instances (called-instances body)})))
