@@ -4103,6 +4103,9 @@
   ;; parse takes English's names too
   {:suite "date names" :expr "(let [f (doto (java.text.SimpleDateFormat. \"G y\") (.setTimeZone (java.util.TimeZone/getTimeZone \"UTC\"))) p #(.getTime (.parse f %))] [(.format f (java.util.Date. 0)) (.format f (java.util.Date. -99999999999999)) (= (p \"BCE 5\") (p \"BC 5\")) (= (p \"CE 5\") (p \"AD 5\"))])" :expected "[\"CE 1970\" \"BCE 1200\" true true]"}
 
+  ;; ZoneOffset is jolt-lang/time's, so a stand-in is the offset here
+  {:suite "java.time offsets" :expr "(do (defprotocol OffStub (getTotalSeconds [_])) (let [off (reify OffStub (getTotalSeconds [_] 7200)) t (java.time.LocalDateTime/of 2024 1 31 10 11 12 123456789)] [(str (.toInstant t off)) (.toEpochSecond t off) (str (java.time.LocalDateTime/ofEpochSecond 1706688672 5 off)) (try (java.time.LocalDateTime/ofEpochSecond 0 1000000000 off) (catch java.time.DateTimeException e (.getMessage e)))]))" :expected "[\"2024-01-31T08:11:12.123456789Z\" 1706688672 \"2024-01-31T10:11:12.000000005\" \"Invalid value for NanoOfSecond (valid values 0 - 999999999): 1000000000\"]"}
+
   ;; Time-zone names in a locale arrive through :zone-names the same way: :name
   ;; answers z and zzzz, :match reads them, and a locale with no provider, or one
   ;; that answers nil, reads English's and then the abbreviation core knows.

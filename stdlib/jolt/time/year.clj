@@ -10,7 +10,8 @@
 
 ;; --- Year --------------------------------------------------------------------
 
-(defn- check-year [y] (u/check-field "Year" -999999999 999999999 y))
+(defn- check-year [y]
+  (if (and (<= -999999999 y) (<= y 999999999)) y (u/check-field "Year" -999999999 999999999 (u/wrap-long y))))
 (defn year [y] (check-year y) (impl/value :jolt.time/year {:value y}))
 (defn year-val [y] (impl/field y :value))
 (defn year? [y] (= :jolt.time/year (impl/type-of y)))
@@ -96,7 +97,8 @@
 (defn year-month
   "Construct a normalized YearMonth (month overflow rolls into the year)."
   [y m]
-  (let [ym (+ (* y 12) (dec m)) y (check-year (u/floor-div ym 12))]
+  (check-year y)
+  (let [ym (u/wrap-long (+ (* y 12) (dec m))) y (check-year (u/floor-div ym 12))]
     (impl/value :jolt.time/year-month {:year y :month (inc (u/floor-mod ym 12))})))
 (defn ym-of
   "YearMonth.of: both fields checked, nothing rolled over."

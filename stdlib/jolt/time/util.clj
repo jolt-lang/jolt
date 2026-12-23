@@ -40,6 +40,24 @@
 ;; an exact integer is left as-is so large counts keep arbitrary precision.
 (defn ->long [n] (if (integer? n) n (long n)))
 
+;; Counts here do not wrap or overflow by themselves; the JDK's are longs and ints.
+(defn exact
+  "N, or Math.addExact's exception when a long cannot hold it."
+  [n]
+  ;; the inner bounds are fixnums, the ends of a long are not
+  (if (or (and (<= -1000000000000000000 n) (<= n 1000000000000000000)) (<= Long/MIN_VALUE n Long/MAX_VALUE))
+    n
+    (throw (ArithmeticException. "long overflow"))))
+(defn exact-int
+  "N, or Math.toIntExact's exception when an int cannot hold it."
+  [n]
+  (if (and (<= Integer/MIN_VALUE n) (<= n Integer/MAX_VALUE)) n (throw (ArithmeticException. "integer overflow"))))
+(defn wrap-long
+  "The long that adding up to N with + leaves on the JVM."
+  [n]
+  (if (or (and (<= -1000000000000000000 n) (<= n 1000000000000000000)) (<= Long/MIN_VALUE n Long/MAX_VALUE)) n
+    (- (floor-mod (+ n 9223372036854775808) 18446744073709551616) 9223372036854775808)))
+
 (defn len-of-month [y m]
   (cond (= m 2) (if (leap? y) 29 28)
         (#{4 6 9 11} m) 30
@@ -251,6 +269,7 @@
         ny (- y1 y0)]
     (when (or (< ny 4) (and (nil? sign) (> ny 4)) (and (= sign \+) (<= ny 4))) (parse-fail-at s i))
     (let [y (parse-long (subs s y0 y1))]
+      (when (and (= sign \-) (zero? y)) (parse-fail-at s i))
       [(if (= sign \-) (- y) y) y1])))
 
 (defn scan-iso-date

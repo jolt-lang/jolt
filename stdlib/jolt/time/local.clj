@@ -92,17 +92,20 @@
 
 ;; A year past the JDK's is refused wherever arithmetic can reach one; a day count
 ;; names the field LocalDate.plusDays does, the year when it only steps into January.
-(defn- check-year [y] (if (and (<= -999999999 y) (<= y 999999999)) y (u/check-field "Year" -999999999 999999999 y)))
-(defn ld-plus-days [d n]
-  (let [ed (ld-epoch-day d) v (+ ed n)]
+(defn- check-year [y]
+  (if (and (<= -999999999 y) (<= y 999999999)) y (u/check-field "Year" -999999999 999999999 (u/wrap-long y))))
+(defn epoch-day-plus "The epoch day N days after ED, when a LocalDate has it." [ed n]
+  (let [v (+ ed n)]
     (when-not (and (<= -365243219162 v) (<= v 365241780471))
+      (u/exact v)
       (let [[y _ dom] (civil-from-days ed)]
         (when (<= 1 (+ dom n) 59) (check-year (inc y)))
         (u/check-field "EpochDay" -365243219162 365241780471 v)))
-    (local-date v)))
+    v))
+(defn ld-plus-days [d n] (local-date (epoch-day-plus (ld-epoch-day d) n)))
 (defn ld-plus-months [d n]
   (let [[y m dom] (civil-from-days (ld-epoch-day d))
-        ym (+ (* y 12) (dec m) n)
+        ym (u/wrap-long (+ (* y 12) (dec m) n))
         y2 (check-year (u/floor-div ym 12)) m2 (inc (u/floor-mod ym 12))]
     (local-date (days-from-civil y2 m2 (min dom (u/len-of-month y2 m2))))))
 (defn ld-plus-years [d n]
@@ -300,13 +303,17 @@
 (defn ldt-date [x] (local-date (ldt-epoch-day x)))
 (defn ldt-time [x] (local-time (ldt-nod x)))
 (defn ldt-combine [d t] (local-dt (ld-epoch-day d) (lt-nano-of-day t)))
-(defn ldt-plus-days [x n] (local-dt (ld-epoch-day (ld-plus-days (ldt-date x) n)) (ldt-nod x)))
+(defn ldt-plus-days [x n] (local-dt (epoch-day-plus (ldt-epoch-day x) n) (ldt-nod x)))
 (defn ldt-plus-nanos [x nanos]
   (let [total (+ (ldt-nod x) nanos) days (u/floor-div total npd)]
-    (local-dt (if (zero? days) (ldt-epoch-day x) (ld-epoch-day (ld-plus-days (ldt-date x) days)))
-              (u/floor-mod total npd))))
+    (local-dt (epoch-day-plus (ldt-epoch-day x) days) (- total (* days npd)))))
 (defn ldt->ms [x] (+ (* (ldt-epoch-day x) 86400000) (quot (ldt-nod x) 1000000)))
 (defn ldt->epoch-second [x] (+ (* (ldt-epoch-day x) 86400) (quot (ldt-nod x) nps)))
+(defn- offset-seconds "A ZoneOffset's seconds; the class is the library's." [off]
+  (when (nil? off) (throw (NullPointerException. "offset")))
+  (.getTotalSeconds off))
+(defn ldt->nanos "The epoch nanos of X on the clock of a ZoneOffset." [x off]
+  (+ (* (- (* (ldt-epoch-day x) 86400) (offset-seconds off)) nps) (ldt-nod x)))
 
 (impl/register-type! :jolt.time/local-date-time
   {:eq   (fn [a b] (= (ldt-key a) (ldt-key b)))
@@ -333,7 +340,7 @@
    "getNano"       (fn [x] (lt-nano (ldt-nod x)))
    "toLocalDate"   (fn [x] (ldt-date x))
    "toLocalTime"   (fn [x] (ldt-time x))
-   "toEpochSecond" (fn [x & _] (ldt->epoch-second x))
+   "toEpochSecond" (fn [x off] (- (ldt->epoch-second x) (offset-seconds off)))
    "plusDays"      (fn [x n] (ldt-plus-days x (u/->long n)))
    "minusDays"     (fn [x n] (ldt-plus-days x (- (u/->long n))))
    "plusWeeks"     (fn [x n] (ldt-plus-days x (* 7 (u/->long n))))
@@ -372,9 +379,11 @@
                 ([y mo d h mi] (local-dt (ed-checked y mo d) (nod-of-checked h mi 0 0)))
                 ([y mo d h mi s] (local-dt (ed-checked y mo d) (nod-of-checked h mi s 0)))
                 ([y mo d h mi s nano] (local-dt (ed-checked y mo d) (nod-of-checked h mi s nano))))
-   "ofEpochSecond" (fn [secs nano _off]
-                     (let [es (u/->long secs)]
-                       (local-dt (u/floor-div es 86400) (+ (* (u/floor-mod es 86400) nps) (u/->long nano)))))
+   "ofEpochSecond" (fn [secs nano off]
+                     (let [nano (e/check-value "NANO_OF_SECOND" (u/->long nano))
+                           es (+ (u/->long secs) (offset-seconds off))]
+                       (local-dt (e/check-value "EPOCH_DAY" (u/floor-div es 86400))
+                                 (+ (* (u/floor-mod es 86400) nps) nano))))
    ;; the JDK's LocalDate.from then LocalTime.from, the first miss as the cause
    "from"    (fn [x] (cond (ldt? x) x
                            (nil? x) (from-dte! "LocalDateTime" x)
