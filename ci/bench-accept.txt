@@ -1,0 +1,12 @@
+# Rows ci/bench-gate.sh holds to a wider ceiling against ONE named baseline
+# release: a slowdown that was decided on, not one that slipped in. A line only
+# applies while the baseline is the version it names, so it stops counting as
+# soon as the next release is the baseline; delete it then.
+#
+#   <baseline version> <row> <max ratio> <why>
+#
+# #2313: jolt run, eval and load-string compile each form before running it. 0.8.35
+# interpreted it, so both rows compare compiling with not compiling. A build of
+# 1500 defns, which compiles on both sides, retires 2% more instructions.
+v0.8.35 compile-forms 13 compile on first load (#2313)
+v0.8.35 compile 7 compile on first load (#2313)
