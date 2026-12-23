@@ -129,6 +129,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StackOverflowError` past about a million (#2433).
 - A collection literal of thousands of calls, `[(f) (f) ...]`, compiles in time
   close to linear in its length, where it was quadratic.
+- `HexFormat.parseHex` accepts an odd-length text when the format has a prefix
+  or suffix, as `(.parseHex (.withPrefix (HexFormat/of) "%") "%20%2f%20")` does on
+  the JDK. Only a format with no delimiter, prefix or suffix needs an even
+  length; this one raised "string length not even".
+- **A `write(buf, off, len)` outside the buffer raises instead of writing part of
+  it.** Every Writer, `*out*` and `System/out` clamped the region, so a wrong
+  offset or length lost output, or wrote other characters, with no error. They
+  now throw `IndexOutOfBoundsException` (`StringIndexOutOfBoundsException` for a
+  String where the JDK's does) and write nothing, as on the JVM.
+- `PrintWriter-on` flushes on `close`, so text written after the last flush
+  reaches `flush-fn`; it no longer calls `flush-fn` with an empty string, or
+  `close-fn` twice.
+- Closing a writer or `PrintStream` whose last write was a lone high surrogate
+  writes the replacement character rather than dropping it.
 - **`clojure.data.json` refuses a callback resumed after the read moved on.**
   A `key-fn` or `value-fn` that captured a continuation with `jolt.scheme`'s
   `call/cc`, resumed after the read had gone on, parsed on from wherever the
@@ -294,6 +308,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `checkValidValue` and `checkValidIntValue`. `Instant/MIN` and `Instant/MAX`
   are the JDK's.
 - `SimpleDateFormat` formats milliseconds (`S`).
+- Threads that reach a provided class while its provider autoloads now also wait
+  for the registrations held against the provider's claim. With jolt-lang/time,
+  futures resolving `java.time.Instant` at once got one value and "No
+  dependency provides java.time.Instant" for the rest (#2429). They also wait
+  when a plain `require` loaded the install namespace first, and a thread that
+  finds the class before all its members are in waits for the rest rather than
+  failing with "No matching field or method".
 - In a release build, redefining a `^:redef` fn (or binding a `^:dynamic` one)
   to return another type could crash its callers, which had been compiled for
   the original's inferred return type (#2331).

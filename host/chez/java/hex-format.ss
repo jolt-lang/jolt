@@ -126,7 +126,7 @@
          (to (if (pair? range) (jnum->exact (cadr range)) (string-length s)))
          (n (begin (hexf-check-from-to from to (string-length s)) (- to from)))
          (delim (hexf-delim f)) (pre (hexf-prefix f)) (suf (hexf-suffix f)))
-    (when (and (odd? n) (string=? delim ""))
+    (when (and (odd? n) (string=? delim "") (string=? pre "") (string=? suf ""))
       (throw-jvm 'IllegalArgumentException (string-append "string length not even: " (number->string n))))
     (if (= n 0)
         (na-bv->bytearray (make-bytevector 0))

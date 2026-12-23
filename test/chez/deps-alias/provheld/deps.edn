@@ -1,0 +1,6 @@
+{:paths ["src"]
+
+ ;; A provider that declares provheld.Clock and registers nothing for it: the
+ ;; class reaches the registry only through a registration somebody else made
+ ;; before the claim settled, held until then and replayed (lib-replay-deferred!).
+ :jolt/provides {provheld.install ["provheld.Clock"]}}

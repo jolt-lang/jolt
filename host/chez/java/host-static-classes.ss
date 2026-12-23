@@ -600,7 +600,8 @@
 ;; for its low one, so it waits here, keyed by the sink. sink-text is what a
 ;; piece puts out now: a string as it is; a high unit nothing yet; a low one
 ;; after its high unit the character the two spell; a unit with no partner
-;; U+FFFD. The count is read unlocked as the "nothing waits anywhere" test,
+;; U+FFFD. Closing a sink writes (sink-text sink ""), so a high unit that came
+;; last is not dropped with it. The count is read unlocked as the "nothing waits anywhere" test,
 ;; so a plain string write takes no lock.
 (define sink-pending (make-weak-eq-hashtable))
 (define sink-pending-mu (make-mutex))
@@ -629,19 +630,46 @@
 ;; key by it too, so print of each half of a pair puts out the character.
 (set-jolt-port-text! sink-text)
 ;; The bytes a byte[] .write argument carries, with the JVM's 3-arg (off len)
-;; region applied. Out-of-range ends clamp rather than raise: a stream write is
-;; not the place to turn a caller's off-by-one into a crash mid-output.
+;; region applied. A region outside the array raises before anything is written,
+;; as every JDK stream does. It used to clamp, which wrote part of what the
+;; caller asked for, or other bytes than it asked for, and reported success.
+;; Raising loses nothing already written: exit flushes the process streams.
 (define (byte-array-range x rest)
   (let ((bv (na-bytearray->bv x)))
     (if (and (pair? rest) (pair? (cdr rest)))
-        (let* ((off (max 0 (jnum->exact (car rest))))
-               (len (max 0 (jnum->exact (cadr rest))))
-               (start (min off (bytevector-length bv)))
-               (end (min (bytevector-length bv) (+ start len)))
-               (sub (make-bytevector (- end start))))
-          (bytevector-copy! bv start sub 0 (- end start))
-          sub)
+        (let* ((off (jnum->exact (car rest)))
+               (len (jnum->exact (cadr rest))))
+          (jvm-range-check 'IndexOutOfBoundsException (bytevector-length bv) off (+ off len))
+          (let ((sub (make-bytevector len)))
+            (bytevector-copy! bv off sub 0 len)
+            sub))
         bv)))
+;; write(String, off, len) over S into SINK. The JDK's writers differ on a bad
+;; region, and a PrintWriter hands the call to its target, so the target decides:
+;; - StringWriter: IndexOutOfBoundsException (its StringBuffer's append check).
+;; - BufferedWriter: nothing at all for a len that is not positive, whatever off
+;;   is, as its javadoc says; else String.getChars's StringIndexOutOfBounds. One
+;;   sits under PrintWriter-on and under a PrintWriter on a PrintStream (as on
+;;   any OutputStream, which make-print-writer wraps in a real one).
+;; - OutputStreamWriter, FileWriter, *out*: the encoder refuses a negative len
+;;   with a plain IndexOutOfBounds, and getChars the rest with the String one.
+;; A region whose end passes the int range raises too; the JDK's BufferedWriter
+;; overflows there and writes nothing.
+(define (string-write-range sink s off len)
+  (let* ((t (let loop ((w sink))
+              (if (and (jhost? w) (string=? (jhost-tag w) "print-writer")) (loop (pw-target w)) w)))
+         (tag (and (jhost? t) (jhost-tag t))))
+    (if (and (<= len 0)
+             (or (buffered-char-writer? t)
+                 (equal? tag "print-writer-on")
+                 (equal? tag "print-stream")))
+        ""
+        (begin
+          (jvm-range-check (if (or (equal? tag "writer") (< len 0))
+                               'IndexOutOfBoundsException
+                               'StringIndexOutOfBoundsException)
+                           (string-length s) off (+ off len))
+          (substring s off (+ off len))))))
 ;; What a .write argument puts into a TEXT sink: writer-piece, plus the byte[]
 ;; whose CONTENT write is defined to emit — (.write w (.getBytes s)) is how
 ;; ported code writes raw output, and it used to put "#object[[B …]" in the
@@ -649,26 +677,21 @@
 ;; before decoding, since the offsets are byte offsets and cutting the decoded
 ;; string would land in the middle of a multi-byte character. A sink with a real
 ;; descriptor under it takes the bytes themselves — see pw-write-bytes! below.
-(define (writer-piece-range x rest)
+(define (writer-piece-range sink x rest)
   (cond
     ;; Writer.write(String) / write(char[]) of nil reads its length: an NPE
     ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
     ((byte-array-arg? x) (utf8-bytes->string (byte-array-range x rest)))
     ;; a char[] region is (off, len) over the array's own units
     ((and (pair? rest) (pair? (cdr rest)) (char-array-arg? x))
-     (let* ((n (ja-len x))
-            (start (min (max 0 (jnum->exact (car rest))) n))
-            (end (min n (+ start (max 0 (jnum->exact (cadr rest)))))))
-       (char-array-region x start (- end start))))
+     (char-array-chunk x (jnum->exact (car rest)) (jnum->exact (cadr rest))
+                       'IndexOutOfBoundsException))
     ;; and a String's is over its characters
     ((and (pair? rest) (pair? (cdr rest)))
-     (let* ((s (writer-piece x))
-            (n (if (string? s) (string-length s) 1))
-            (off (max 0 (jnum->exact (car rest))))
-            (len (max 0 (jnum->exact (cadr rest))))
-            (start (min off n))
-            (end (min n (+ start len))))
-       (if (string? s) (substring s start end) s)))
+     (let ((s (writer-piece x)))
+       (if (string? s)
+           (string-write-range sink s (jnum->exact (car rest)) (jnum->exact (cadr rest)))
+           s)))
     (else (writer-piece x))))
 ;; Same accumulator as StringBuilder, and for the same reason: writing to a
 ;; StringWriter a piece at a time — which is what printStackTrace and every
@@ -683,7 +706,7 @@
         (make-locked-sb "string-buffer" st)
         (make-jhost "writer" st)))))
 (register-host-methods! "writer"
-  (list (cons "write" (lambda (self x . rest) (sb-append*! self (writer-piece-range x rest)) jolt-nil))
+  (list (cons "write" (lambda (self x . rest) (sb-append*! self (writer-piece-range self x rest)) jolt-nil))
         (cons "append" (lambda (self x . rest) (sb-append*! self (append-text x rest)) self))
         (cons "flush" (lambda (self) jolt-nil))
         (cons "close" (lambda (self) jolt-nil))
@@ -766,7 +789,7 @@
   (list (cons "write" (lambda (self x . rest)
                         (unless (and (byte-array-arg? x)
                                      (pw-write-bytes! self (byte-array-range x rest)))
-                          (let ((p (port-writer-port self))) (display (sink-text p (writer-piece-range x rest)) p)))
+                          (let ((p (port-writer-port self))) (display (sink-text p (writer-piece-range self x rest)) p)))
                         jolt-nil))
         (cons "append" (lambda (self x . rest)
                          (let ((p (port-writer-port self))) (display (sink-text p (append-text x rest)) p)) self))
@@ -953,7 +976,7 @@
                           (lambda ()
                             (if (and (null? rest) (number? x))
                                 (pw-char! self (jnum->exact x))
-                                (pw-text! self (writer-piece-range x rest)))))
+                                (pw-text! self (writer-piece-range self x rest)))))
                         jolt-nil))
         (cons "print" (lambda (self x) (pw-guarded self (lambda () (pw-print! self x))) jolt-nil))
         (cons "println" (lambda (self . xs)
@@ -995,26 +1018,41 @@
         (cons "toString" host-object-tostring)))
 
 ;; PrintWriter-on — a writer that accumulates writes and, on flush, hands the
-;; accumulated string to flush-fn and clears it; close calls close-fn if given.
+;; accumulated string to flush-fn and clears it, unless there is none. close
+;; flushes, then calls close-fn if given; a second close does nothing.
 ;; (binding [*out* (PrintWriter-on f nil)] …) routes print/pr through it because
 ;; they write via the jhost's "write" method.
+;; State is #(buffer flush-fn close-fn closed?).
 (define (pwo-buf self) (vector-ref (jhost-state self) 0))
 (define (pwo-flush-fn self) (vector-ref (jhost-state self) 1))
 (define (pwo-close-fn self) (vector-ref (jhost-state self) 2))
+(define (pwo-closed? self) (vector-ref (jhost-state self) 3))
+(define (pwo-add! self s)
+  (set-box! (pwo-buf self) (string-append (unbox (pwo-buf self)) s)))
+(define (pwo-flush! self)
+  (let ((b (pwo-buf self)) (ff (pwo-flush-fn self)))
+    (unless (or (pwo-closed? self) (string=? (unbox b) ""))
+      (unless (jolt-nil? ff) (jolt-invoke ff (unbox b)))
+      (set-box! b ""))
+    jolt-nil))
 (define (jolt-print-writer-on flush-fn close-fn)
-  (make-jhost "print-writer-on" (vector (box "") flush-fn close-fn)))
+  (make-jhost "print-writer-on" (vector (box "") flush-fn close-fn #f)))
 (register-host-methods! "print-writer-on"
-  (list (cons "write" (lambda (self x . rest) (set-box! (pwo-buf self)
-                                  (string-append (unbox (pwo-buf self)) (sink-text self (writer-piece-range x rest)))) jolt-nil))
-        (cons "append" (lambda (self x . rest) (set-box! (pwo-buf self)
-                                  (string-append (unbox (pwo-buf self)) (sink-text self (append-text x rest)))) self))
-        (cons "flush" (lambda (self)
-                        (let ((b (pwo-buf self)) (ff (pwo-flush-fn self)))
-                          (unless (jolt-nil? ff) (jolt-invoke ff (unbox b)))
-                          (set-box! b "") jolt-nil)))
+  (list (cons "write" (lambda (self x . rest)
+                        (pwo-add! self (sink-text self (writer-piece-range self x rest)))
+                        jolt-nil))
+        (cons "append" (lambda (self x . rest)
+                         (pwo-add! self (sink-text self (append-text x rest)))
+                         self))
+        (cons "flush" pwo-flush!)
         (cons "close" (lambda (self)
-                        (let ((cf (pwo-close-fn self)))
-                          (unless (jolt-nil? cf) (jolt-invoke cf)) jolt-nil)))
+                        (unless (pwo-closed? self)
+                          (pwo-add! self (sink-text self ""))
+                          (pwo-flush! self)
+                          (vector-set! (jhost-state self) 3 #t)
+                          (let ((cf (pwo-close-fn self)))
+                            (unless (jolt-nil? cf) (jolt-invoke cf))))
+                        jolt-nil))
         (cons "toString" (lambda (self) (unbox (pwo-buf self))))))
 (def-var! "clojure.core" "PrintWriter-on" jolt-print-writer-on)
 
