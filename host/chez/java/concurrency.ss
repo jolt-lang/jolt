@@ -734,13 +734,13 @@
 ;; Enqueue an action and start running the queue if the agent is idle. No
 ;; precondition checks — used by the direct send path (after checks), by
 ;; nested-send release, and by restart resuming a held queue. A queue entry is
-;; (pool f . args): pool is send or send-off, jolt's own, or an Executor. An
+;; (pool env f . args): env is its sender's (sender-env); pool is send or send-off, jolt's own, or an Executor. An
 ;; action that reaches send's fixed pool holds the process up for good, as that
 ;; pool's worker does.
-(define (jolt-agent-enqueue! a pool f args)
+(define (jolt-agent-enqueue! a pool env f args)
   (when (eq? pool 'send) (exit-hold-pooled!))
   (when (jolt-with-mutex (jolt-agent-mu a)
-          (jagent-q-push! a (cons* pool f args))
+          (jagent-q-push! a (cons* pool env f args))
           (and (not (jolt-agent-running? a))
                (begin (jolt-agent-running?-set! a #t) #t)))
     (jolt-agent-run-queue! a))
@@ -780,7 +780,10 @@
                (lambda ()
                  (*txn* #f)
                  (rdr-default-modes!)
-                 (jolt-agent-run-action! a (jolt-with-mutex (jolt-agent-mu a) (jagent-q-pop! a)))
+                 (let ((own (dyn-binding-stack)) (own-ns (chez-current-ns-param)))
+                   (jolt-agent-run-action! a (jolt-with-mutex (jolt-agent-mu a) (jagent-q-pop! a)))
+                   (dyn-binding-stack own)
+                   (chez-current-ns-param own-ns))
                  (jolt-agent-run-queue! a)
                  jolt-nil)))
            #f)))
@@ -799,7 +802,7 @@
         0
         (let ((sends (unbox nested)))
           (set-box! nested '())
-          (for-each (lambda (e) (jolt-agent-enqueue! (car e) (cadr e) (caddr e) (cdddr e)))
+          (for-each (lambda (e) (jolt-agent-enqueue! (car e) (cadr e) (caddr e) (cadddr e) (cddddr e)))
                     (reverse sends))
           (length sends)))))
 
@@ -811,17 +814,31 @@
       (parameterize ((*agent-nested* #f))
         (guard (_ (#t #f)) (jolt-invoke handler a err))))))
 
+;; What an action runs under: the binding stack and *ns* of the send that queued
+;; it, as binding-conveyor-fn conveys them; a queue's actions come from different
+;; senders. Install leaves it in place for the next action, which nearly always
+;; has the same one: writing the two thread parameters around every action cost a
+;; quarter of it.
+(define (sender-env) (cons (dyn-binding-stack) (chez-current-ns-param)))
+(define (install-env! env)
+  (let ((s (dyn-binding-stack)))
+    (unless (and (pair? s) (eq? (cdr s) (car env)) (eq? (dyn-frame-owner (car s)) 'conveyed))
+      (dyn-binding-stack (dyn-conveyed (car env)))))
+  (unless (eq? (chez-current-ns-param) (cdr env))
+    (chez-current-ns-param (cdr env))))
+
 ;; Apply one action (f state arg*) outside the lock (an action may send/deref the
 ;; same agent). A successful action flushes any nested sends it accumulated; a
 ;; thrown one tells the error handler and then either continues (:continue, state
 ;; left untouched) or fails the agent (:fail, error stored, queue halted).
 (define (jolt-agent-run-action! a act)
   (parameterize ((*agent-nested* (box '())))
+    (install-env! (cadr act))
     (let ((err #f))
       (guard (e (#t (set! err (jolt-unwrap-throw e))))
         (let* ((old (jolt-agent-state a))
                (nv (with-agent-binding a
-                     (lambda () (apply jolt-invoke (cadr act) old (cddr act))))))
+                     (lambda () (apply jolt-invoke (caddr act) old (cdddr act))))))
           (jolt-validate-with (jolt-agent-validator a) nv)
           (jolt-agent-state-set! a nv)
           (iref-notify a old nv)))
@@ -875,20 +892,10 @@
 ;; executor and holds nothing of the agent system's.
 ;; The fixed pool gains a worker only once an action reaches it (jolt-agent-enqueue!):
 ;; a send that throws (a failed agent) or is rejected holds nothing up.
-;; Each conveys the sender's bindings, with *agent* bound, to its own action, as
-;; binding-conveyor-fn does: a queue's actions come from different senders.
-(define (agent-conveyed a f)
-  (let ((snap (with-agent-binding a dyn-binding-stack)) (ns (chez-current-ns-param)))
-    (lambda (state . args)
-      (let ((r (call-conveyed snap ns (lambda () (apply jolt-invoke f state args)))))
-        (if (car r) (cdr r) (raise (cdr r)))))))
-(define (jolt-agent-send-via pool a f . args)
-  (agent-op-check a agent-dispatch-method)
-  (apply jolt-agent-dispatch pool a (agent-conveyed a f) args))
 (define (jolt-agent-send a f . args)
-  (apply jolt-agent-send-via agent-send-executor a f args))
+  (jolt-agent-dispatch agent-send-executor a (sender-env) f args))
 (define (jolt-agent-send-off a f . args)
-  (apply jolt-agent-send-via agent-send-off-executor a f args))
+  (jolt-agent-dispatch agent-send-off-executor a (sender-env) f args))
 ;; A send inside a transaction is held as a thunk the commit runs (refs.ss).
 ;; The clojure.core agent fns hint their receiver ^clojure.lang.Agent.
 (define (agent-op-check a method)
@@ -897,7 +904,7 @@
                      (jolt-null-invoke (string-append "clojure.lang.Agent." method) "a"))))
 (define agent-dispatch-method
   "dispatch(clojure.lang.IFn, clojure.lang.ISeq, java.util.concurrent.Executor)")
-(define (jolt-agent-dispatch pool a f . args)
+(define (jolt-agent-dispatch pool a env f args)
   (agent-op-check a agent-dispatch-method)
   (cond
     ((and (symbol? pool) (jolt-agents-shutdown?))
@@ -909,12 +916,12 @@
     ((*txn*)
      (let ((txn (*txn*)))
        (jolt-txn-pending-sends-set! txn
-         (cons (lambda () (apply jolt-agent-dispatch pool a f args))
+         (cons (lambda () (jolt-agent-dispatch pool a env f args))
                (jolt-txn-pending-sends txn)))))
     ((jolt-in-agent-action?)
      (let ((nested (*agent-nested*)))
-       (set-box! nested (cons (cons* a pool f args) (unbox nested)))))
-    (else (jolt-agent-enqueue! a pool f args)))
+       (set-box! nested (cons (cons* a pool env f args) (unbox nested)))))
+    (else (jolt-agent-enqueue! a pool env f args)))
   a)
 
 ;; (await & agents) / (await-for ms & agents): block until each agent's queue has
@@ -1027,7 +1034,7 @@
 (define (jagent-restart-2 a new-state clear?)
   (jolt-agent-restart a new-state (keyword #f "clear-actions") (jolt-truthy? clear?)))
 (define (jagent-dispatch-3 a f args exec)
-  (apply jolt-agent-dispatch (agent-executor exec) a f (rd-args->list args)))
+  (jolt-agent-dispatch (agent-executor exec) a (cons '() (chez-current-ns-param)) f (rd-args->list args)))
 (define (jagent-method name argc)
   (cond ((string=? name "getError")        (and (fx=? argc 0) jolt-agent-error))
         ((string=? name "getErrorMode")    (and (fx=? argc 0) jolt-agent-get-error-mode))
@@ -1473,7 +1480,7 @@
 (agent-static-set! "pooledExecutor" agent-pooled-static)
 (agent-static-set! "soloExecutor" agent-solo-static)
 (def-var! "clojure.core" "send-via"
-  (lambda (exec a f . args) (apply jolt-agent-send-via (agent-executor exec) a f args)))
+  (lambda (exec a f . args) (jolt-agent-dispatch (agent-executor exec) a (sender-env) f args)))
 (def-var! "clojure.core" "set-agent-send-executor!"
   (lambda (e)
     (set! agent-send-executor (agent-executor e))
