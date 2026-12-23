@@ -308,8 +308,8 @@
                                                     (vector->list vals))))))))
           ;; jrec-wide-ctor: the positional constructor of a type of N > MN
           ;; fields, as make-deftype-ctor's jrec-fixed-ctor is for the declared
-          ;; family: one allocation at the positional arity, a ^double field
-          ;; widened when CO flags it, every other arity to SLOW. #f past WIDE-N,
+          ;; family: one allocation at the positional arity, a ^double or ^long
+          ;; field cast when CO flags it, every other arity to SLOW. #f past WIDE-N,
           ;; where the variadic path builds the record.
           (define (widector-clause k)
             (let ((as (map asym (range 0 (- k 1)))))
@@ -317,8 +317,7 @@
                 (let ((rtd ,(if gambit? #f `(jrec-wide-rtd ,k))))
                   (case-lambda
                     (,as ,(wide-alloc k 'rtd 'desc 'jolt-nil 0 'jolt-nil
-                                      (lambda (j) `(if (and co (vector-ref co ,j))
-                                                       (jolt-rec-dbl ,(asym j)) ,(asym j)))))
+                                      (lambda (j) `(jrec-prim-coerce (and co (vector-ref co ,j)) ,(asym j)))))
                     (args (slow args)))))))
           (define widector-def
             `(define (jrec-wide-ctor n desc co slow)
@@ -535,11 +534,14 @@
 (define chez-record-shapes-tbl (make-hashtable string-hash string=?))
 ;; method var-key "ns/method" -> (cons proto-name method-name).
 (define chez-protocol-methods-tbl (make-hashtable string-hash string=?))
-;; type-tag "ns.Name" -> #(bool ...) marking which fields are ^double, so the ctor
-;; and set! coerce them to flonums (JVM primitive-field semantics, and what makes
-;; reading the field back as :double sound for fl-ops).
-(define chez-record-dbl-tbl (make-hashtable string-hash string=?))
-(define (chez-double-tag? t) (and (string? t) (string=? t "double")))
+;; type-tag "ns.Name" -> #(kind ...), the cast each field's hint asks of a value
+;; stored in it (jrec-prim-coerce): #t for ^double, long for ^long, #f for none.
+;; The ctor, assoc and set! apply it (JVM primitive-field semantics, and what makes
+;; reading the field back as :double or :num sound).
+(define chez-record-prim-tbl (make-hashtable string-hash string=?))
+(define (chez-field-prim-kind t)
+  (and (string? t)
+       (cond ((string=? t "double") #t) ((string=? t "long") 'long) (else #f))))
 ;; What the compiler knows of a type's fields, type-tag "ns.Name" -> a list of
 ;; (field-name prim method? final?), one per field. prim is its primitive hint or
 ;; #f: on the JVM such a field is a primitive field, so the compiler types a read
@@ -587,6 +589,21 @@
 ;; The "jolt-" prefix keeps munge-name from letting a user local shadow it.
 (define (jolt-rec-dbl a)
   (if (flonum? a) a (jolt->fl a)))
+;; V as a field of KIND (chez-field-prim-kind) holds it. A ^long field takes
+;; RT.longCast, as a ^long parameter does.
+(define-syntax jrec-prim-coerce
+  (syntax-rules ()
+    ((_ kind v)
+     (let ((k kind))
+       (cond ((not k) v)
+             ((eq? k #t) (jolt-rec-dbl v))
+             ((fixnum? v) v)
+             (else (jolt->fx v)))))))
+(define-syntax jrec-flag-coerce
+  (syntax-rules ()
+    ((_ flags i v)
+     (let ((fs flags))
+       (jrec-prim-coerce (and fs (fx< i (vector-length fs)) (vector-ref fs i)) v)))))
 
 ;; type-tag "ns.Name" -> the declared field keywords, in order. The shapes table
 ;; above is keyed by ctor-key, which the reflection surface does not have: it is
@@ -658,8 +675,8 @@
     (hashtable-set! chez-record-shapes-tbl ctor-key
                     (vector field-kws field-tags type-tag))
     (hashtable-set! chez-record-fields-tbl type-tag field-kws)
-    (hashtable-set! chez-record-dbl-tbl type-tag
-                    (list->vector (map chez-double-tag? field-tags)))
+    (hashtable-set! chez-record-prim-tbl type-tag
+                    (list->vector (map chez-field-prim-kind field-tags)))
     (when (hashtable-ref chez-record-type-tbl type-tag #f)
       (chez-record-field-kws-add! field-kws)))
   (chez-infer-registry-bump!))
@@ -689,11 +706,10 @@
         ;; ahead of the record-name lookup below, so a record that happens to be
         ;; named String cannot shadow the scalar reading.
         ;;
-        ;; ^long reads back "num" rather than a long of its own: the lattice has no
-        ;; :long scalar, and :num is the honest answer — the field holds a number,
-        ;; which is what the checker and the flonum contagion need. Giving ^long the
-        ;; fx arithmetic path needs a new lattice scalar; see the follow-up bead.
-        ((string=? tag "long") "num")
+        ;; The passes type a ^long field :num (jolt.passes.types.records): the
+        ;; lattice has no :long scalar. The tag stays "long" because the inlined
+        ;; ctor casts by it.
+        ((string=? tag "long") "long")
         ((or (string=? tag "String") (string=? tag "java.lang.String")) "str")
         ((or (string=? tag "Keyword") (string=? tag "clojure.lang.Keyword")) "kw")
         (else (let* ((simple (chez-shape-simple-name tag))
@@ -994,12 +1010,8 @@
                            (or (cadr (chez-type-field (jrec-rtag inst) (keyword-t-name k))) "java.lang.Object")
                            " field " (jolt-class-label inst) "." (class-munge-name (keyword-t-name k)) " to "
                            (if (jolt-nil? v) "null value" (jolt-class-label v)))))
-        ;; slot 15 of the descriptor's derived vector caches the chez-record-dbl-tbl entry
-        (if i (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
-                     ;; a ^double field stays a flonum across set!, like the ctor —
-                     ;; keeps a later field read sound to unbox.
-                     (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i))
-                             (jolt-rec-dbl v) v)))
+        ;; slot 15 of the descriptor's derived vector caches the chez-record-prim-tbl entry
+        (if i (let ((v2 (jrec-flag-coerce (vector-ref (jrdesc-ifc-of inst) 15) i v)))
                 (jrec-field-set! inst i v2) v2)
             (throw-jvm (quote IllegalArgumentException) (string-append "set! of an unknown field: " (jolt-final-str k)))))
       ;; (set! (.__methodImplCache f) …) on a plain fn: jolt has no protocol-method
@@ -1011,15 +1023,13 @@
           (throw-jvm (quote IllegalArgumentException) "set! of a field on a non-record"))))
 ;; (set! field v) with a per-site cache: the slot jolt-set-field! resolved, keyed
 ;; on the descriptor (its field keys never change; each deftype evaluation makes
-;; a new one). The ^double coercion is still read per call. Any other receiver
+;; a new one). The field's cast is still read per call. Any other receiver
 ;; takes jolt-set-field!, which also owns every error.
 (define (jolt-set-own-field! site inst k v)
   (let ((c (unbox site)))
     (if (and c (jrec? inst) (eq? (jrec-desc inst) (car c)))
         (let* ((i (cdr c))
-               (flags (vector-ref (jrdesc-ifc-of inst) 15))
-               (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i))
-                             (jolt-rec-dbl v) v)))
+               (v2 (jrec-flag-coerce (vector-ref (jrdesc-ifc-of inst) 15) i v)))
           (jrec-field-set! inst i v2) v2)
         (let ((r (jolt-set-field! inst k v)))
           ;; it returned, so inst is a jrec and k named a slot

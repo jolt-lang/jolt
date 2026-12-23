@@ -461,6 +461,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frames between the throw and itself, so a rethrow through 16,000 nested `try`s
   takes under 20 ms where it took over 300 ms, and a delay that derefs itself
   reaches its `StackOverflowError` far sooner (#2408).
+- **A `^long` record or deftype field holds a long.** `(->R 1.5)`, `assoc`,
+  `into`, `map->R` and `set!` of such a field stored what they were given, and
+  now cast it as they do for a `^double` field: 1.5 is 1, and nil or a string
+  throws.
+
 
 ## [0.8.35] - 2026-12-16
 

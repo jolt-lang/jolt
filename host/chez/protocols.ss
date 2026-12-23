@@ -726,27 +726,27 @@
 ;; The tag is baked at definition time in the type's ns (chez-current-ns).
 ;; A record's constructor, at its positional arity: one native allocation
 ;; (make-jrecN — desc, no extension map, the hasheq slot unset, then the fields
-;; inline), with a ^double field widened as the field vector path does it. Every
+;; inline), with a ^double or ^long field cast as the field vector path does it. Every
 ;; other arity — the JVM's second (fields, __meta, __extmap) constructor, or a
 ;; wrong count — goes to SLOW. The variadic ctor this replaces consed a rest
 ;; list, measured its length, filled a field vector and applied a per-arity ctor
 ;; to it, so (R. …) and the ->R factory outside an optimized build cost 4x the
-;; allocation they exist to perform. CO is a per-field ^double flag vector, or #f
+;; allocation they exist to perform. CO is a per-field cast vector (chez-field-prim-kind), or #f
 ;; when the type declares none, so an untagged record tests nothing per field.
 (define-syntax jrec-fixed-ctor
   (syntax-rules ()
     ((_ mk desc co slow (a ...) (i ...))
      (case-lambda
-       ((a ...) (mk desc jolt-nil 0 jolt-nil (if (and co (vector-ref co i)) (jolt-rec-dbl a) a) ...))
+       ((a ...) (mk desc jolt-nil 0 jolt-nil (jrec-prim-coerce (and co (vector-ref co i)) a) ...))
        (args (slow args))))))
 (define (make-deftype-ctor name-sym field-kws . rest-args)
   (let* ((tag (string-append (chez-current-ns) "." (symbol-t-name name-sym)))
          (kws (seq->list field-kws))
          (field-tags (if (pair? rest-args) (seq->list (car rest-args)) '()))
-         ;; which fields are ^double — coerced to a flonum on construction (JVM
-         ;; primitive-field parity), so reading them back is a genuine flonum.
-         (dbl-flags (list->vector (map chez-double-tag? field-tags)))
-         (ndbl (vector-length dbl-flags))
+         ;; the cast each ^double or ^long field gives a value on construction
+         ;; (JVM primitive-field parity), so reading it back is that primitive.
+         (prim-flags (list->vector (map chez-field-prim-kind field-tags)))
+         (nprim (vector-length prim-flags))
           (desc (make-jrdesc tag kws))
           ;; index the descriptor so register-protocol-method can mirror impls
           ;; onto its ptable (protocol-resolve's record fast path). A re-def of
@@ -768,9 +768,7 @@
                       (let loop ((as args) (i 0))
                         (if (or (null? as) (fx=? i nf)) (make-jrec desc v jolt-nil)
                             (let ((a (car as)))
-                             (vector-set! v i
-                                          (if (and (fx< i ndbl) (vector-ref dbl-flags i))
-                                              (jolt-rec-dbl a) a))
+                             (vector-set! v i (jrec-flag-coerce prim-flags i a))
                              (loop (cdr as) (+ i 1))))))))
            (slow (lambda (args)
                    (let ((n (length args)))
@@ -793,10 +791,10 @@
                                          ") passed to: " ctor-name)))))))
            ;; the positional arity, straight to the native per-field-count ctor —
            ;; see jrec-fixed-ctor
-           (co (and (exists (lambda (x) x) (vector->list dbl-flags))
+           (co (and (exists (lambda (x) x) (vector->list prim-flags))
                     (let ((v (make-vector nf #f)))
-                      (do ((i 0 (fx+ i 1))) ((fx=? i (fxmin nf ndbl)) v)
-                        (vector-set! v i (vector-ref dbl-flags i))))))
+                      (do ((i 0 (fx+ i 1))) ((fx=? i (fxmin nf nprim)) v)
+                        (vector-set! v i (vector-ref prim-flags i))))))
            (ctor (case nf
                    ;; not a case-lambda: a 0-arity clause beside a bare rest clause is the
                    ;; pair Gambit's expander drops the rest parameter of

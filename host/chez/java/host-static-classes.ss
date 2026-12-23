@@ -4134,10 +4134,10 @@
 (define (class-constructor-list cls)
   (lazy-shims-class! (jclass-name cls))
   (let* ((nm (jclass-name cls))
-         (dbl (hashtable-ref chez-record-dbl-tbl nm #f)))
+         (prims (hashtable-ref chez-record-prim-tbl nm #f)))
     (cond
       ;; a deftype or defrecord: its fields ARE its signature
-      (dbl (let ((n (vector-length dbl)))
+      (prims (let ((n (vector-length prims)))
              (if (hashtable-ref chez-record-type-tbl nm #f)
                  (jolt-vector (ctor-obj cls n) (ctor-obj cls (+ n 2)))
                  (jolt-vector (ctor-obj cls n)))))

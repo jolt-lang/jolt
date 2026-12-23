@@ -4343,6 +4343,15 @@
             (fx<? k (sa-record-slot v 0)))))))
 (define-syntax jrec-slot/u
   (syntax-rules () ((_ o i) (sa-record-slot o (fx+ 4 i)))))
+;; Does a write site's cached value S (records-dispatch.ss jrec-own-slot-set-miss!)
+;; let V be stored in a record of descriptor D as it is? S is D, or (D . kind) for
+;; a field a hint casts, whose cast changes no value already of that kind.
+(define-syntax jrec-slot-set-hit?
+  (syntax-rules ()
+    ((_ s d v)
+     (or (eq? s d)
+         (and (pair? s) (eq? (car s) d)
+              (if (eq? (cdr s) 'long) (fixnum? v) (flonum? v)))))))
 (define-syntax jrec-slot-set!/u
   (syntax-rules () ((_ o i v) (sa-record-slot-set! o (fx+ 4 i) v))))
 ;; (jrec-wide/i n desc a ...): a record of a type of N > 8 fields, built by the

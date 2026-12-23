@@ -1084,13 +1084,12 @@
 (defn- ctor-val
   "The positional arg IR at declared field k of record ctor node (shape rs). Only
   called for a key known to be a field, so the index is always present. A
-  ^double field holds what its constructor widened the argument to."
+  ^double or ^long field holds what its constructor cast the argument to."
   [ctor rs k]
-  (let [i (field-index (get rs :fields) k) v (nth (get ctor :args) i)]
-    (read-val (if (and (= "double" (nth (vec (get rs :tags)) i nil))
-                       (not (and (= :const (get v :op)) (float? (get v :val)))))
-                (coerce-node :double v)
-                v))))
+  (let [i (field-index (get rs :fields) k) v (nth (get ctor :args) i)
+        kind (ir/field-cast-kinds (nth (vec (get rs :tags)) i nil))
+        held? (and (= :const (get v :op)) ((if (= :double kind) float? int?) (get v :val)))]
+    (read-val (if (and kind (not held?)) (coerce-node kind v) v))))
 
 (defn- collect-keys!
   "Accumulate (into atom acc) every constant-keyword lookup key applied to local

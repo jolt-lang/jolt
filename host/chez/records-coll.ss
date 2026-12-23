@@ -277,10 +277,10 @@
                  (not (jch-isa? tag "java.lang.CharSequence"))
                  (not (exists (lambda (nm) (find-method-any-protocol rtag nm))
                               jrec-map-method-names)))
-            ;; slot 15: the type's ^double field flags (chez-record-dbl-tbl), or
-            ;; #f — what assoc widens a replaced field by, read here rather than
+            ;; slot 15: the type's field casts (chez-record-prim-tbl), or
+            ;; #f — what assoc casts a replaced field by, read here rather than
             ;; through a string-keyed lookup on every assoc
-            (hashtable-ref chez-record-dbl-tbl tag #f)
+            (hashtable-ref chez-record-prim-tbl tag #f)
             ;; slot 16: the type's own IObj, as (meta-impl . withMeta-impl), or
             ;; #f when it declares neither -- what meta and with-meta ask on
             ;; every call (natives-meta.ss, through jrec-iobj/i), so a record that keeps its
@@ -622,9 +622,7 @@
               (else
                (let ((i (and (keyword? k) (jrec-field-index coll k))))
                  (if i
-                     (let ((v2 (let ((flags (vector-ref ifc 15)))
-                                 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i))
-                                     (jolt-rec-dbl v) v))))
+                     (let ((v2 (jrec-flag-coerce (vector-ref ifc 15) i v)))
                        (make-jrec-from-existing coll i v2 (jrec-ext coll)))
                      (let ((ext (jrec-ext coll)))
                        (make-jrec-from-existing coll #f #f

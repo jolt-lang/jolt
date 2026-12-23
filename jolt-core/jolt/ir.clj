@@ -112,6 +112,10 @@
   ([kind expr] {:op :coerce :kind kind :expr expr})
   ([kind expr cast-fn] {:op :coerce :kind kind :expr expr :cast-fn cast-fn}))
 
+;; The kind a record field's declared tag (the shape registry's :tags) casts what
+;; is stored in it to, or nil: records.ss jrec-prim-coerce's compile-time twin.
+(def field-cast-kinds {"double" :double "long" :long})
+
 ;; A :fn node with exactly one fixed (non-variadic) arity — the shape several
 ;; passes gate on (inline eligibility, whole-program param specialization, the
 ;; success-checker's user-fn registry). Single-sourced here so those tests can't
