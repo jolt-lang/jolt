@@ -117,7 +117,7 @@
 
 (defn filterv [pred coll]
   (if (clojure.core/__reduces-itself? coll)
-    (persistent! (reduce (fn [v o] (if (pred o) (conj! v o) v)) (transient []) coll))
+    (into [] (filter pred) coll)
     (vec (filter pred coll))))
 
 ;; Greatest/least x by (k x). Canonical Clojure multi-arity: the first pair uses
@@ -636,13 +636,17 @@
   ([n coll] (dorun n coll) coll))
 
 ;; spread: (spread [1 2 [3 4]]) => (1 2 3 4) — list*'s variadic helper
-;; (private in Clojure). A loop: (apply list* xs) hands it as many as xs has.
+;; (private in Clojure). (apply list* xs) hands it as many as xs has, so past a
+;; few it is a loop.
 (defn- spread [arglist]
-  (loop [xs arglist acc nil]
-    (cond
-      (nil? xs) nil
-      (nil? (next xs)) (reduce (fn* [tail x] (cons x tail)) (seq (first xs)) acc)
-      :else (recur (next xs) (cons (first xs) acc)))))
+  (cond
+    (nil? arglist) nil
+    (nil? (next arglist)) (seq (first arglist))
+    (< (count arglist) 32) (cons (first arglist) (spread (next arglist)))
+    :else (loop [xs arglist acc nil]
+            (if (nil? (next xs))
+              (reduce (fn* [tail x] (cons x tail)) (seq (first xs)) acc)
+              (recur (next xs) (cons (first xs) acc))))))
 
 ;; list*: cons the leading args onto the final seq argument.
 (defn list*

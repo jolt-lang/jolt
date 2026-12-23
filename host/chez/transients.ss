@@ -173,7 +173,10 @@
 (define (tmap-array? t)
   (let ((b (jolt-transient-buf t))) (not (or (enode? b) (hnode? b)))))
 (define (jolt-transient-array-map? t)
-  (and (eq? (jolt-transient-kind t) 'map) (tmap-array? t)))
+  (case (jolt-transient-kind t)
+    ((map) (tmap-array? t))
+    ((fun) (let ((c (fun-coll! t))) (and (pmap? c) (pmap-array? c))))
+    (else #f)))
 ;; the used slots of an array-mode buffer -> an editable root; `n` stays the
 ;; entry count, the keys are distinct already
 (define (tmap-promote! t)
@@ -264,7 +267,8 @@
 (define (jolt-persistent! t)
   (cond
     ;; a fun transient (seq.ss) is never closed: a resumed fold can finish again
-    ((and (jolt-transient? t) (eq? (jolt-transient-kind t) 'fun)) (fun-coll! t))
+    ((and (jolt-transient? t) (eq? (jolt-transient-kind t) 'fun))
+     (if (fun-pending? t) (fun-pending-value t) (jolt-transient-buf t)))
     ((jolt-transient? t)
      (let ((active (jolt-transient-active t)))
        (unless active
@@ -279,8 +283,7 @@
               ;; plain vector without the source's metadata or kind (the JVM's
               ;; persistent() builds a fresh PersistentVector, meta null)
               (base
-               (let ((p (pvec-append-flat base buf (fx- cnt (pvec-cnt base)))))
-                 (%mk-pvec (pvec-cnt p) (pvec-shift p) (pvec-root p) (pvec-tail p) #f 0 jolt-nil)))
+               (pvec-append-plain base buf (fx- cnt (pvec-cnt base))))
               ;; exact fit: hand off the buffer (no other reference exists, and the
               ;; transient is now inactive so it can't mutate it). Else trim to size —
               ;; a pvec's backing length must equal its count.
@@ -375,6 +378,10 @@
                 (loop (mk-pvec (fx+ (pvec-cnt p) m) (pvec-shift p) (pvec-root p) nt (pv-derived-ent p))
                       (fx+ i m)))
               (loop (pvec-conj p (vector-ref buf i)) (fx+ i 1)))))))
+;; ...as a plain vector, without P's kind or metadata
+(define (pvec-append-plain p buf k)
+  (let ((p (pvec-append-flat p buf k)))
+    (%mk-pvec (pvec-cnt p) (pvec-shift p) (pvec-root p) (pvec-tail p) #f 0 jolt-nil)))
 ;; conj! onto a transient map: a [k v] pair (vector/map-entry), a whole map, or
 ;; anything that seqs into entries.
 (define (tmap-conj-entry! t x)
@@ -464,7 +471,7 @@
      (case (jolt-transient-kind t)
        ((map) (tmap-put! t k v) t)
        ((vec) (tvec-assoc1! t k v) t)
-       ((fun) (make-fun-transient (jolt-assoc (fun-coll! t) k v)))
+       ((fun) (fun-shape-check t "assoc!" 'map 'vec) (make-fun-transient (jolt-assoc (fun-coll! t) k v)))
        (else (jolt-trans-cast-throw t "assoc!"))))
     ((jrec-trans-method t "assoc") => (lambda (m) (jolt-invoke m t k v)))
     (else (jolt-trans-check t "assoc!") t)))
@@ -491,8 +498,12 @@
           (case (jolt-transient-kind t)
             ((map) (let lp ((xs kvs)) (unless (null? xs) (tmap-put! t (car xs) (cadr xs)) (lp (cddr xs)))) t)
             ((vec) (let lp ((xs kvs)) (unless (null? xs) (tvec-assoc1! t (car xs) (cadr xs)) (lp (cddr xs)))) t)
-            ((fun) (make-fun-transient (apply jolt-assoc (fun-coll! t) kvs)))
+            ((fun) (fun-shape-check t "assoc!" 'map 'vec) (make-fun-transient (apply jolt-assoc (fun-coll! t) kvs)))
             (else (jolt-trans-cast-throw t "assoc!")))))))))
+;; A fun transient's op builds its coll, so one its shape has no such op for is
+;; refused first, naming the transient's class as the JVM's cast does.
+(define (fun-shape-check t who . shapes)
+  (unless (memq (jolt-transient-shape t) shapes) (jolt-trans-cast-throw t who)))
 (define (jolt-dissoc! t . ks)
   (cond
     ((jrec-trans-method t "without")
@@ -501,7 +512,7 @@
   (jolt-trans-check t "dissoc!")
   (case (jolt-transient-kind t)
     ((map) (for-each (lambda (k) (tmap-del! t k)) ks) t)
-    ((fun) (make-fun-transient (apply jolt-dissoc (fun-coll! t) ks)))
+    ((fun) (fun-shape-check t "dissoc!" 'map) (make-fun-transient (apply jolt-dissoc (fun-coll! t) ks)))
     (else (jolt-trans-cast-throw t "dissoc!"))))))
 (define (jolt-disj! t . xs)
   (cond
@@ -511,7 +522,7 @@
   (jolt-trans-check t "disj!")
   (case (jolt-transient-kind t)
     ((set) (for-each (lambda (x) (thash-del! t x)) xs) t)
-    ((fun) (make-fun-transient (apply jolt-disj (fun-coll! t) xs)))
+    ((fun) (fun-shape-check t "disj!" 'set) (make-fun-transient (apply jolt-disj (fun-coll! t) xs)))
     (else (jolt-trans-cast-throw t "disj!"))))))
 (define (jolt-pop! t)
   (cond
@@ -520,7 +531,7 @@
   (jolt-trans-check t "pop!")
   (case (jolt-transient-kind t)
     ((vec) (tvec-pop1! t) t)
-    ((fun) (make-fun-transient (jolt-pop (fun-coll! t))))
+    ((fun) (fun-shape-check t "pop!" 'vec) (make-fun-transient (jolt-pop (fun-coll! t))))
     (else (jolt-trans-cast-throw t "pop!"))))))
 
 ;; persistent disj over sets (pset-disj already exists in collections.ss).
@@ -636,7 +647,7 @@
                 (outer (fx+ i run)))))))))
 
 ;; A lazy source runs user code as it realizes, which can capture a
-;; continuation, so it is gathered first (seq.ss into-gather) and counted
+;; continuation, so it is gathered first (seq.ss gather-fold) and counted
 ;; after, into a transient of the count's own: one made before the fold would be
 ;; the same object to a resumed fold, after persistent! closed it.
 ;; It is gathered in batches (gather-fold), each counted onto the counts so far,
@@ -652,18 +663,15 @@
 (define (frequencies-runs-fold counts runs)
   (let ((t (freq-transient counts)))
     (for-each (lambda (r)
-                (if (seq-run? r)
-                    (freq-pvec! t (seq-run-v r) (seq-run-i r) (pvec-cnt (seq-run-v r)))
-                    (tmap-freq-inc! t r)))
+                (cond ((seq-run? r) (freq-pvec! t (seq-run-v r) (seq-run-i r) (pvec-cnt (seq-run-v r))))
+                      ((leaf-run? r) (freq-leaf! t (leaf-run-v r) 0 pv-width))
+                      (else (tmap-freq-inc! t r))))
               runs)
     (jolt-persistent! t)))
-(define (frequencies-gathered coll) (gather-fold coll empty-pmap frequencies-runs-fold))
+(define (frequencies-gathered coll) (gather-fold coll empty-pmap fun-limit #f frequencies-runs-fold))
 (define frequencies-fun-mat
-  (make-fun-mat (lambda (counts xs)
-                  (let ((t (freq-transient counts)))
-                    (for-each (lambda (x) (tmap-freq-inc! t x)) (reverse xs))
-                    (jolt-persistent! t)))
-                empty-pmap fun-batch))
+  (make-fun-mat (lambda (counts runs) (frequencies-runs-fold counts (reverse runs)))
+                empty-pmap fun-batch #f))
 (define (jolt-frequencies coll)
   (if (jolt-nil? coll)
       (fresh-empty-pmap)

@@ -137,7 +137,7 @@
   (if (small? xs batch-min)
     (reduce sm-conj-1 sm xs)
     ;; vec first: a lazy xs runs user code as it realizes, which must not
-    ;; happen while the transient buffer is open (seq.ss into-gather)
+    ;; happen while the transient buffer is open (seq.ss gather-fold)
     (assoc-all sm (persistent! (reduce conj-kvs (transient []) (vec xs))) false)))
 
 ;; --- sorted-set ops (elements stored as keys, nil value) --------------------
