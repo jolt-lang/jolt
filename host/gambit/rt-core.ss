@@ -1789,6 +1789,10 @@
 ;; (host-static.ss); Gambit has neither, so an unknown class stays unknown.
 (define (lib-try-autoload! name) #f)
 (define (lib-provider-declares? name) #f)
+;; ...and a library's claim on a member of a runtime class (records-gambit.ss
+;; dispatch-miss), so a missing member stays missing.
+(define (lib-method-autoload-key obj method-name) #f)
+(define lib-member-retrying (make-parameter #f))
 ;; On Chez the two differ in whether the class is also recorded as one the host
 ;; provides (java/host-static.ss); there is no such registry here, so a deftype's
 ;; ctor takes the same write under the name protocols.ss calls.
