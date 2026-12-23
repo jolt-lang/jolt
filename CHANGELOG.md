@@ -517,6 +517,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with no value quote the key too.
 - `PrintStream`'s `print` and `println` of a number write its digits. They wrote
   the character with that code.
+- A `PrintStream` never throws an `IOException`. A write after `close`, or one its
+  target fails, is dropped and `checkError` answers true, and a second `close` does
+  nothing. Writes after `close` still reached the target, and its exception came out
+  of `print`. One made with autoFlush flushes after every text and array write, not
+  only `println`; `System/out` still flushes on `println` alone.
+- `(PrintStream. file)` and `(PrintStream. name)` open the file, with a charset too,
+  and a `nil` or anything else that is no `OutputStream` is refused.
+- `spit`, `io/copy` of text, `io/writer` and `PrintWriter.` work on a `PrintStream`
+  over a stream of your own. They threw.
 - `(java.util.Date. 5.5)` is refused, as is a ratio or an integer past the long
   range. `java.sql.Timestamp.` and `java.sql.Date.` cast any number to a long, so
   5.5 is 5, not 6, and refuse an argument count they have no constructor for.
