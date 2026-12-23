@@ -396,12 +396,19 @@ check "a claimed member of a runtime class loads its library" \
 check "a claimed static of a runtime class loads its library" \
       "provmember-loaded 7 pm:UTC" \
       "$(runall -A:prov4 run -m appprovstatic | tr '\n' ' ' | sed 's/ $//')"
+check "a claimed static of a runtime class with no statics loads its library" \
+      "provmember-loaded 8" \
+      "$(runall -A:prov4 run -m appprovbare | tr '\n' ' ' | sed 's/ $//')"
+check "a claimed static of a class another library provides loads its library" \
+      "9" "$(runall -A:prov6 run -m appprovshared | tail -1)"
 # A provider that throws while loading: the first call gets its error, and every
 # later miss of its members names the library as failed, as a failed class
 # provider is. Those used to read as members the class doesn't have.
 check "a claimed member's failed provider is reported every time" \
       "install-error failed-to-load failed-to-load failed-to-load" \
       "$(runall -A:prov5 run -m appprovmemberfail | tr '\n' ' ' | sed 's/ $//')"
+check "threads that waited on a claimed member's failed provider are told" \
+      "0 ordinary misses" "$(runall -A:prov5 run -m appprovmemberwait | tail -1)"
 
 # Off the roots the reference reports that nothing provides the class — and
 # deliberately does NOT name a library (RFC 0014). Which library supplies

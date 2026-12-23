@@ -3,7 +3,11 @@
  ;; Members of a class the runtime provides (jolt#2421). A claim on the class
  ;; itself is dropped, so naming java.util.TimeZone never loads this library;
  ;; Class#member claims make a miss on those members load it. getNeverName is
- ;; claimed and never registered, so its miss stays a miss.
+ ;; claimed and never registered, so its miss stays a miss. StringBuilder is a
+ ;; runtime class with no statics at all, and SecretKeyFactory is one another
+ ;; library (provstale) provides.
  :jolt/provides {provmember.install ["java.util.TimeZone#getProvmemberName"
                                      "java.util.TimeZone#PROVMEMBER"
-                                     "java.util.TimeZone#getNeverName"]}}
+                                     "java.util.TimeZone#getNeverName"
+                                     "java.lang.StringBuilder#PMSB"
+                                     "javax.crypto.SecretKeyFactory#PMSKF"]}}

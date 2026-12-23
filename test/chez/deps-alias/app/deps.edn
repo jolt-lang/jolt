@@ -40,6 +40,9 @@
   ;; Members a dependency adds to java.util.TimeZone, a runtime class
   ;; (jolt#2421): provmember declares them as Class#member.
   :prov4  {:extra-deps {local/provmember {:local/root "../provmember"}}}
+  ;; ...one of them on a class provstale provides
+  :prov6  {:extra-deps {local/provmember {:local/root "../provmember"}
+                        local/provstale {:local/root "../provstale"}}}
   ;; ...and provmemberfail's install namespace throws.
   :prov5  {:extra-deps {local/provmemberfail {:local/root "../provmemberfail"}}}
   ;; a dep directory with NO deps.edn defaults to its src path

@@ -1728,7 +1728,8 @@ fi
 # A provider that claims only MEMBERS of a runtime class (jolt#2421): no class
 # reference reaches it, so the scan has to pull it in for a claimed static
 # (java.util.TimeZone/PMSTATIC) and for a claimed method, which it can only
-# recognize by name (.getPmName).
+# recognize by name (.getPmName, or java.util.TimeZone/.getPmQual). Three
+# providers, so that each spelling has to pull in its own.
 echo "build smoke: member-claim provider pulled into the binary"
 pmb_app="$(mktemp -d)/pmb-app"
 mkdir -p "$pmb_app/src/pmb" "$pmb_app/lib/src/provmb"
@@ -1736,18 +1737,27 @@ cat > "$pmb_app/deps.edn" <<'PMB_EOF'
 {:paths ["src"] :deps {local/provmb {:local/root "lib"}}}
 PMB_EOF
 cat > "$pmb_app/lib/deps.edn" <<'PMB_EOF'
-{:paths ["src"] :jolt/provides {provmb.install ["java.util.TimeZone#getPmName"
-                                                "java.util.TimeZone#PMSTATIC"]}}
+{:paths ["src"] :jolt/provides {provmb.method ["java.util.TimeZone#getPmName"]
+                                provmb.static ["java.util.TimeZone#PMSTATIC"]
+                                provmb.qual ["java.util.TimeZone#getPmQual"]}}
 PMB_EOF
-cat > "$pmb_app/lib/src/provmb/install.clj" <<'PMB_EOF'
-(ns provmb.install)
+cat > "$pmb_app/lib/src/provmb/method.clj" <<'PMB_EOF'
+(ns provmb.method)
 (jolt.host/extend-class! "java.util.TimeZone" {:methods {"getPmName" (fn [tz] (str "pm:" (.getID tz)))}})
+PMB_EOF
+cat > "$pmb_app/lib/src/provmb/static.clj" <<'PMB_EOF'
+(ns provmb.static)
 (__register-class-statics! "java.util.TimeZone" {"PMSTATIC" 7})
+PMB_EOF
+cat > "$pmb_app/lib/src/provmb/qual.clj" <<'PMB_EOF'
+(ns provmb.qual)
+(jolt.host/extend-class! "java.util.TimeZone" {:methods {"getPmQual" (fn [tz] (str "pq:" (.getID tz)))}})
 PMB_EOF
 cat > "$pmb_app/src/pmb/core.clj" <<'PMB_EOF'
 (ns pmb.core)
 (defn -main [& _]
-  (println "member:" (.getPmName (java.util.TimeZone/getTimeZone "UTC")) java.util.TimeZone/PMSTATIC))
+  (let [tz (java.util.TimeZone/getTimeZone "UTC")]
+    (println "member:" (.getPmName tz) java.util.TimeZone/PMSTATIC (java.util.TimeZone/.getPmQual tz))))
 PMB_EOF
 pmb_out="$(dirname "$out")/pmb-bin"
 if ! JOLT_PWD="$pmb_app" "$jolt" build -m pmb.core -o "$pmb_out" >"$pmb_out.log" 2>&1; then
@@ -1755,8 +1765,8 @@ if ! JOLT_PWD="$pmb_app" "$jolt" build -m pmb.core -o "$pmb_out" >"$pmb_out.log"
 fi
 got_pmb="$(cd / && "$pmb_out" 2>&1)"
 rm -rf "$(dirname "$pmb_app")"
-if [ "$got_pmb" != "member: pm:UTC 7" ]; then
-  echo "  FAIL: member-claim provider missing from the binary — want 'member: pm:UTC 7', got \`$got_pmb\`"; exit 1
+if [ "$got_pmb" != "member: pm:UTC 7 pq:UTC" ]; then
+  echo "  FAIL: member-claim provider missing from the binary — want 'member: pm:UTC 7 pq:UTC', got \`$got_pmb\`"; exit 1
 fi
 
 # A live VALUE a macro put in its expansion has to reach the BINARY. jolt rebuilds

@@ -2733,27 +2733,28 @@
                         (else #f))))
         (when (and cand (not (member cand cands)))
           (set! cands (cons cand cands)))))
-    (define (add-ns! cand)
-      (unless (member cand cands) (set! cands (cons cand cands))))
+    (define (add-members! class name)
+      (for-each (lambda (cand)
+                  (unless (member cand cands) (set! cands (cons cand cands))))
+                (lib-member-install-nss class name)))
+    ;; a method is written .getDisplayName, or getDisplayName in (. tz getDisplayName)
+    (define (dotted? nm)
+      (and (fx>? (string-length nm) 1) (char=? (string-ref nm 0) #\.)))
+    (define (undotted nm)
+      (if (dotted? nm) (substring nm 1 (string-length nm)) nm))
     (define (walk x)
       (cond ((symbol-t? x)
              (let ((ns (symbol-t-ns x)) (nm (symbol-t-name x)))
                ;; two reference shapes: java.util.Locale/US (the ns segment IS the
                ;; class) and a bare java.time.ZonedDateTime (no slash — the whole
                ;; name is the class, namespace is nil).
-               (if (and ns (not (jolt-nil? ns)))
-                   (begin (add! ns)
-                          ;; a static a library claims on a runtime class
-                          (for-each add-ns! (lib-member-install-nss ns nm)))
-                   (begin (add! nm)
-                          ;; a method one claims: .getDisplayName, or the
-                          ;; getDisplayName of (. tz getDisplayName)
-                          (for-each add-ns!
-                                    (lib-member-install-nss
-                                     #f (if (and (fx>? (string-length nm) 1)
-                                                 (char=? (string-ref nm 0) #\.))
-                                            (substring nm 1 (string-length nm))
-                                            nm)))))))
+               (cond
+                 ((or (not ns) (jolt-nil? ns)) (add! nm) (add-members! #f (undotted nm)))
+                 ;; Class/.method: the class is only a hint, and the claim may
+                 ;; be on a superclass of it, so it goes by name as .method does
+                 ((dotted? nm) (add! ns) (add-members! #f (undotted nm)))
+                 ;; a static a library claims on a runtime class
+                 (else (add! ns) (add-members! ns nm)))))
             ((cseq? x) (for-each walk (seq->list x)))
             ((pvec? x) (for-each walk (seq->list x)))
             ((pmap? x) (pmap-fold x (lambda (k v a) (walk k) (walk v) #f) #f))))
