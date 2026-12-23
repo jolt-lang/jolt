@@ -123,6 +123,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `HexFormat.parseHex` accepts an odd-length text when the format has a prefix
+  or suffix, as `(.parseHex (.withPrefix (HexFormat/of) "%") "%20%2f%20")` does on
+  the JDK. Only a format with no delimiter, prefix or suffix needs an even
+  length; this one raised "string length not even".
 - **`into` and `vec` can be resumed by a continuation.** When a lazy seq's
   mapping fn, or a source's own `reduce`, captured a continuation with
   `jolt.scheme`'s `call/cc`, resuming it after `into` returned failed with
