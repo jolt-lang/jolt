@@ -216,4 +216,14 @@
 (gate-check "a second def under a when counts" (twice-seeded? "(when (rand) (def tw (fn [x] x)))") #f)
 (gate-check "...and one under a let" (twice-seeded? "(let [c 3] (def tw (fn [x] c)))") #f)
 
+;; A self-call by the literal's own name returns what the fn does.
+(for-each (lambda (n) (declare-var! "user" n)) (list "halve" "use-half" "run-half"))
+(wp-infer! U (jolt-vector (anode "(def halve (fn halve [n] (if (= n 0) 1.5 (do (use-half (halve (- n 1))) 2.5))))")
+                          (anode "(def use-half (fn [x] (+ x 1.0)))")
+                          (anode "(def run-half (fn [] (halve 3)))")))
+(gate-check "a self-call has its own fn's return type"
+            (gate-sub? (pr-str ((var-deref "jolt.passes.types" "param-num-seeds-for") U "user/use-half"))
+                       ":double")
+            #t)
+
 (gate-summary "wp")
