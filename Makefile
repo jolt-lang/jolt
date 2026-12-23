@@ -1428,6 +1428,11 @@ stateimage:
 infer:
 	@$(CHEZ) --script host/chez/run-infer.ss
 
+# The type variables and unification inference runs on
+# (jolt.passes.types.constraint), driven directly.
+typeconstraint:
+	@$(CHEZ) --script host/chez/run-type-constraint.ss
+
 # The optimizing passes stay polynomial in nesting depth: nested loops (the
 # loop-var fixpoint and numeric loop-kinds) and nested ^Record-hinted fns
 # (guard-declared-records). Ratios of depth n+3 to depth n inside one process.
