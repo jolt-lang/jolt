@@ -66,8 +66,6 @@
     (when (and (member m vec-structural-if-changed) (jolt-truthy? r)) (vec-mod! v))
     r))
 (define (vec-remove-range! v from n) (vec-mod! v) (al-remove-range! (vec-al v) from n))
-(register-range-remover! "jx-vector" vec-remove-range!)
-(register-range-remover! "jx-stack" vec-remove-range!)
 (define-syntax with-vec
   (syntax-rules () ((_ v e ...) (jolt-call-with-monitor (vec-mu v) (lambda () e ...)))))
 ;; the ArrayList members a Vector answers as they are, under its lock
@@ -245,6 +243,8 @@
 (register-modcount! "jx-vector" vec-mod)
 (register-modcount! "jx-stack" vec-mod)
 (register-host-methods! "jx-stack" (append vector-methods stack-methods))
+(register-range-remover! "jx-vector" vec-remove-range!)
+(register-range-remover! "jx-stack" vec-remove-range!)
 (for-each (lambda (t) (jx-register! t 'ralist vec-list (lambda (v) (with-vec v (vec-size v))) #f #f))
           '("jx-vector" "jx-stack"))
 (jch-register-supers! "java.util.EmptyStackException" '("java.lang.RuntimeException"))

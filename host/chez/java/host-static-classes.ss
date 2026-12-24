@@ -295,14 +295,8 @@
 ;; stable, as the JDK's is.
 (define (jcoll-sorted elems cmp)
   (list-sort (cmp->less (if (jolt-nil? cmp) tm-natural-compare cmp)) elems))
-;; Replace the contents: a structural change (sort, removeIf); al-fill! writes
-;; the same number of elements back in place, which is not one (a LinkedList's
-;; sort and replaceAll go element by element through set on the JDK).
-(define (al-reset! self xs)
-  (al-bump! self)
-  (vector-set! (jhost-state self) 0 (make-vector (fxmax al-min-cap (length xs)) jolt-nil))
-  (al-cnt! self 0) (al-head! self 0)
-  (for-each (lambda (x) (al-ensure-tail! self) (al-set! self (al-cnt self) x) (al-cnt! self (fx+ (al-cnt self) 1))) xs))
+;; Write the same number of elements back in place, which is not a structural change
+;; (a LinkedList's sort and replaceAll go element by element through set on the JDK).
 (define (al-fill! self xs)
   (let loop ((i 0) (xs xs)) (unless (null? xs) (al-set! self i (car xs)) (loop (fx+ i 1) (cdr xs)))))
 (define (al-clear! self)

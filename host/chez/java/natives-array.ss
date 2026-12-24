@@ -478,7 +478,7 @@
         (cond ((flvector? buf) (flvector-copy! buf 0 b 0 m))
               ((fxvector? buf) (fxvector-copy! buf 0 b 0 m))
               ((bytevector? buf) (bytevector-copy! buf 0 b 0 m))
-              (else (string-copy! buf 0 b 0 m)))
+              (else (sa-string-copy-range! b 0 buf 0 m)))
         b))
     (define (store! x)
       (cond ((flvector? buf) (flvector-set! buf i x) #t)

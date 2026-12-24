@@ -140,7 +140,9 @@
   (if (= n 0)
       (at-bottom)
       (let ((r (call/1cc (lambda (k) (jolt-guard-body k (try-probe (- n 1) at-bottom)))))) r)))
-(let* ((base (sa-current-stack-bytes))
+;; no collection meanwhile: one takes the headroom from the trys already there
+(parameterize ((collect-request-handler void))
+ (let* ((base (sa-current-stack-bytes))
        (roomy (- (try-probe 10000 sa-current-stack-bytes) base))
        (bare (- (try-probe 10000 (lambda () (call/cc (lambda (k) (set! probe-k k) (sa-current-stack-bytes))))) base))
        ;; the memo was made while the headroom was there
@@ -154,7 +156,7 @@
   (ok (format "3f. ...and without it their continuations and handlers (~a)" (quotient bare 10000))
       (< (* 10000 192) bare (* 10000 1000)))
   (ok (format "3g. a memo from before the headroom went is not trusted (~a against ~a)" memo bare)
-      (< (abs (- memo bare)) (* 64 1024))))
+      (< (abs (- memo bare)) (* 64 1024)))))
 
 ;; --- 4. enforcement, in process -------------------------------------------------
 (printf "== 4. enforcement ==\n")
