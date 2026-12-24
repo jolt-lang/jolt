@@ -214,6 +214,8 @@
 ;;     future, agent): its class name, from ref-kind-key below. Their classes
 ;;     come from class arms, not the (class x) fast path, so a library class arm
 ;;     is refused for these too (host-class.ss ref-kind-probes)
+;;   - a transient: its class name, one string per class
+;;   - a throwable: its class name, as one string per name (throwable-kind-key)
 ;; A proxy is excluded: its answer consults the delegate.
 ;;
 ;; The LIBRARY arm is never memoized. The chain is split at it: the builtin arms
@@ -221,6 +223,35 @@
 ;; taxonomy — the same order, and so the same answer, as the walk. The verdict is
 ;; stamped with instance-kind-epoch, read BEFORE it is computed so a racing
 ;; registration can only understamp.
+;; A transient's class, which the class arm answers too (host-static-classes.ss).
+(define (transient-class-name x)
+  (case (jolt-transient-shape x)
+    ((vec) "clojure.lang.PersistentVector$TransientVector")
+    ;; a transient over an array-mode map carries its insertion order
+    ((map) (if (jolt-transient-array-map? x)
+               "clojure.lang.PersistentArrayMap$TransientArrayMap"
+               "clojure.lang.PersistentHashMap$TransientHashMap"))
+    ((set) "clojure.lang.PersistentHashSet$TransientHashSet")
+    (else "clojure.lang.ATransientCollection")))
+;; The memo is keyed by eq, and a throwable's class name is nearly always one of
+;; a few literals; one built at run time or read back from an image is an equal
+;; string of its own. throwable-kind-names holds one string per name, and
+;; throwable-kind-keys finds it from the string a throwable carries without
+;; hashing the characters. Read unlocked, written under the memo's lock.
+(define throwable-kind-names (make-hashtable string-hash string=?))
+(define throwable-kind-keys (make-weak-eq-hashtable))
+(define (throwable-kind-key val)
+  (let ((cn (jolt-ex-info-record-class-name val)))
+    (and (string? cn)
+         (or (hashtable-ref throwable-kind-keys cn #f)
+             (jolt-with-mutex instance-kind-mu
+               (let ((key (or (hashtable-ref throwable-kind-names cn #f)
+                              ;; a copy: an entry must not hold its own weak key
+                              (let ((key (string-copy cn)))
+                                (hashtable-set! throwable-kind-names key key)
+                                key))))
+                 (hashtable-set! throwable-kind-keys cn key)
+                 key))))))
 (define (instance-kind-key val)
   (cond ((jrec? val) (jrec-desc val))
         ;; Protocol retirement has its own verdict path (retired-own-class?).
@@ -228,6 +259,8 @@
                             (or (not (unbox reify-retired-box)) (null? (reify-retired-protos val)))
                             (car (jreify-methods val))))
         ((class-fast-name val))
+        ((jolt-transient? val) (transient-class-name val))
+        ((jolt-ex-info-record? val) (throwable-kind-key val))
         ((ref-kind-key val))
         (else (instance-kind-extra-key val))))
 ;; Arrays and a bare (Object.) live in Chez-only files that load after this one,
@@ -247,7 +280,7 @@
   (set! instance-kind-extra? kind?))
 ;; A value no library's instance check is asked about. A library models its
 ;; classes with tagged tables, records or reifies; none makes a number, a
-;; string, a character, a boolean, nil, a persistent collection, a seq, an array
+;; string, a character, a boolean, nil, a collection, persistent or transient, a seq, an array
 ;; or a bare Object an instance of a class it defines, just as no library class
 ;; arm may claim one (host-class.ss class-fast-value?, register-class-arm-
 ;; checked!). Asking anyway cost every instance? miss on such a value a call into
@@ -257,6 +290,7 @@
 ;; token of its class, and the seam's contract lets it claim one.
 (define (library-instance-exempt? val)
   (or (and (class-fast-value? val) (not (keyword? val)) (not (symbol-t? val)))
+      (jolt-transient? val)
       (instance-kind-extra? val)))
 ;; Without a key every (instance? IRef an-atom) walked the arms and the taxonomy,
 ;; 20-45x a record's check (#1299). future / promise / agent / delay live in

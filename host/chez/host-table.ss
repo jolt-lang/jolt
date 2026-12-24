@@ -166,14 +166,23 @@
 ;; with no var deref in front of it. Everything else is the type taxonomy, which
 ;; belongs with the rest of it in the core overlay: hand off to find-other there.
 ;; :inline-only?, so a value-position `find` still resolves to the overlay var.
+(define find-other-cell #f)   ; the var's cell, looked up by name the first time
 (define (jolt-find2 m k)
-  (if (pmap? m)
-      (let ((p (pmap-entry-at m k)))
-        (if p (make-map-entry (car p) (cdr p)) jolt-nil))
-      (let ((cell (var-cell-lookup "clojure.core" "find-other")))
-        (if (and cell (var-cell-defined? cell))
-            (jolt-invoke (var-cell-root cell) m k)
-            jolt-nil))))
+  (cond
+    ((pmap? m)
+     (let ((p (pmap-entry-at m k)))
+       (if p (make-map-entry (car p) (cdr p)) jolt-nil)))
+    ;; find-other's transient clause, ahead of the questions it asks first: a
+    ;; transient keeps no key object of its own to hand back, so the entry is
+    ;; made from K (TransientHashMap.entryAt does the same)
+    ((and (jolt-transient? m) (memq (jolt-transient-shape m) '(map vec)))
+     (if (jolt-contains? m k) (make-map-entry k (jolt-get m k)) jolt-nil))
+    (else
+     (let ((cell (or find-other-cell (var-cell-lookup "clojure.core" "find-other"))))
+       (unless find-other-cell (set! find-other-cell cell))
+       (if (and cell (var-cell-defined? cell))
+           (jolt-invoke (var-cell-root cell) m k)
+           jolt-nil)))))
 
 ;; --- sorted-coll recognition + ops access ------------------------------------
 (define kw-jtype (keyword "jolt" "type"))

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Reading through a `PushbackReader` is 5x faster**, and `clojure.data.csv`'s
+  `read-csv` 3.7x. The reader under it was looked up by name for every
+  character. `==` held as a value, as `(condp == x ...)` holds it, no longer
+  builds an argument list per call.
+- **`clojure.data.json/write-str` with a `:value-fn` is 4x faster**, and 13x on
+  lazy seqs, which are now written natively too. A fn compared with a number, a
+  string or a collection answers at once.
+- **`core.match` backtracks in a third of the time**, and throwing and catching an
+  exception takes half as long.
+- **`instance?` on a transient or a throwable, and `find` on a transient**,
+  answer from a cache: 1080 to 40 ns and 224 to 70 ns.
+
 ### Fixed
 
 - **`MonthDay/from` and `YearMonth/from` check the fields they read.** From a
