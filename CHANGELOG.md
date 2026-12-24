@@ -22,6 +22,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchanged: it uses an image if `make gateboot` built one. A shard also
   stops building the dev boot cache a second time for the timing gates it
   runs last, which took 30-46 s at the end of three of those four shards.
+- **The unit gate loads `jolt.deps` and `clojure.core.async` once
+  (contributors only).** The reset between rows prunes a namespace a row
+  loaded, so each of the 32 rows that require `jolt.deps` compiled it from
+  source again, 3.8 s a time, and each of the 126 core.async rows did the same
+  for it. They are part of the gate's base world now, as jolt.time already
+  was. The rows take 95 s where they took 249 s, and the gate runs three
+  times a run (`unit`, `unittraced`, `unituncached`).
+
+### Fixed
+
+- `(.repeat "" n)` answers at once. It copied nothing `n` times, so a count of
+  a billion took 7 s.
 
 ## [0.8.36] - 2026-12-24
 
