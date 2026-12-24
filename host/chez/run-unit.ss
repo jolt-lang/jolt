@@ -36,6 +36,16 @@
 ;; a Scheme-level arm — would leave them dangling and break later cases. (Cold
 ;; autoload is covered per-process by the smoke gate.)
 (load-namespace "jolt.time.base")
+;; jolt.deps and clojure.core.async, for time rather than correctness. zj-reset!
+;; prunes a namespace a row loaded, so each of the 32 rows that require jolt.deps
+;; compiled it from source again (3.8 s a time) and each of the 126 core.async
+;; rows did the same for it (about 0.5 s). Loaded once here they are part of the
+;; base: the rows took 249 s before and 95 s after, with the same 3327 passing.
+;; The CLI's image holds jolt.deps already (make-devboot.ss), and loading either
+;; from source is the smoke gate's question, as it is for jolt.time above.
+(load-namespace "jolt.deps")
+(load-namespace "jolt.deps.ext")
+(load-namespace "clojure.core.async")
 
 (load "host/chez/gate-private-tmpdir.ss")
 
