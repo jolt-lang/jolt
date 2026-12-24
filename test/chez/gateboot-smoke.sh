@@ -87,6 +87,10 @@ check "a bare-path list from an older build is not fresh" \
 # case instead of failing it.
 "$CHEZ" --script host/chez/make-gateboot.ss --if-stale >/dev/null 2>&1
 if [ "$(probe target/dev/gate.so target/dev/gate.inputs)" = "#t" ]; then
+  # another Chez, or this one rebuilt, has to read as stale: no jolt source
+  # changes with it, so nothing else in the list would say so
+  check "the input list names the Chez boot files" "2" \
+    "$(grep -cE '/(petite|scheme)\.boot$' target/dev/gate.inputs)"
   out="$(JOLT_GATEBOOT=1 "$CHEZ" --script host/chez/run-infer.ss 2>&1)"
   case "$out" in
     *"gateboot: using target/dev/gate.so"*) pass=$((pass+1)) ;;

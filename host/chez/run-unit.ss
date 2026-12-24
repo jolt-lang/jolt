@@ -43,9 +43,17 @@
 ;; base: the rows took 249 s before and 95 s after, with the same 3327 passing.
 ;; The CLI's image holds jolt.deps already (make-devboot.ss), and loading either
 ;; from source is the smoke gate's question, as it is for jolt.time above.
+;; A row still gets them as they were loaded: zj-reset! puts back the atoms of
+;; zj-stateful-nses, which are every namespace these three brought in.
+(define zj-loaded-before (vector->list (hashtable-keys loaded-ns)))
 (load-namespace "jolt.deps")
 (load-namespace "jolt.deps.ext")
 (load-namespace "clojure.core.async")
+(define zj-stateful-nses
+  (let ((before (make-hashtable string-hash string=?)))
+    (for-each (lambda (n) (hashtable-set! before n #t)) zj-loaded-before)
+    (filter (lambda (n) (not (hashtable-contains? before n)))
+            (vector->list (hashtable-keys loaded-ns)))))
 
 (load "host/chez/gate-private-tmpdir.ss")
 
