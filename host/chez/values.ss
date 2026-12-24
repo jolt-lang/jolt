@@ -540,7 +540,22 @@
 ;; the same immutable string, so the loser's store is a no-op — the same benign-race
 ;; argument as khash below, and the reason the memo needs no lock while the
 ;; identity-conferring string slot does.
-(define symbol-string-pool (make-hashtable string-hash string=?))
+;;
+;; The pool is an EPHEMERON table keyed by the canonical string itself, so an
+;; entry lasts exactly as long as something outside the pool holds that string:
+;; a symbol (its name slot, and its ncell, whose car is the key), or a caller
+;; that kept (name sym). While one does, every symbol built from that name gets
+;; the same string and cell, so identity is what it was with a strong table.
+;; Once none does, no one can compare against the old string, and the next
+;; symbol of that name pools a fresh one and re-memos its hash. A strong table
+;; kept every name a process ever hashed: each gensym added an entry for good,
+;; which is unbounded growth for a program that keeps evaluating generated code.
+;; Ephemeron rather than weak, because the value (the cell) points at the key.
+;; The table compares a collected entry's key, #!bwp, as well, so the hash and
+;; the equivalence take any object.
+(define (symbol-pool-hash s) (if (string? s) (string-hash s) 0))
+(define (symbol-pool=? a b) (and (string? a) (string? b) (string=? a b)))
+(define symbol-string-pool (make-ephemeron-hashtable symbol-pool-hash symbol-pool=?))
 (define symbol-string-pool-mu (make-mutex))
 (define (make-symstr s) (cons s #f))
 (define (symstr-str c) (car c))

@@ -308,7 +308,7 @@
 ;; (jolt.passes.inline spec-splice). The fqn, or #f for a literal no dispatch
 ;; vector holds under one name.
 (define (spec-frame-name! owner procname)
-  (let ((reg (hashtable-ref fn-form-tbl owner #f))
+  (let ((reg (fn-form-ref owner))
         (targets (spec-install-targets owner)))
     (and reg (pair? targets)
          (let* ((t (car targets))
