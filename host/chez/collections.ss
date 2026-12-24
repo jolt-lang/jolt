@@ -2138,30 +2138,34 @@
 
 ;; A literal whose keys or elements are not all distinct constants is built
 ;; through these: the JVM builds it with createWithCheck, so keys that turn out
-;; equal at run time throw IllegalArgumentException naming the first of them.
+;; equal at run time throw IllegalArgumentException naming one of them. An array
+;; map takes each key and looks for it further on, so it names the first key that
+;; comes again; a set or a hash map adds them in turn (LATER? #t), so it names
+;; the first element an earlier one equals: [a b b a] is a for one, b for the other.
 ;; ((let [x 1 y 1] #{x y}) is "Duplicate key: 1".) The check is a count compare;
 ;; only a literal that did collapse pays for finding the key.
-(define (literal-duplicate-key xs stride)
-  (let loop ((xs xs))
-    (let ((k (car xs)))
-      (if (let scan ((ys (list-tail xs stride)))
-            (and (pair? ys) (or (jolt=2 k (car ys)) (scan (list-tail ys stride)))))
-          (throw-jvm (quote IllegalArgumentException)
-                     (string-append "Duplicate key: " (java-string-of k)))
-          (loop (list-tail xs stride))))))
+(define (literal-duplicate-key xs stride later?)
+  (define (in? k ys stop)
+    (and (not (eq? ys stop)) (or (jolt=2 k (car ys)) (in? k (list-tail ys stride) stop))))
+  (let loop ((ys xs))
+    (if (if later? (in? (car ys) xs ys) (in? (car ys) (list-tail ys stride) '()))
+        (throw-jvm (quote IllegalArgumentException)
+                   (string-append "Duplicate key: " (java-string-of (car ys))))
+        (loop (list-tail ys stride)))))
 (define (kvs->jolt-hash-map-checked kvs)
   (let ((n2 (length kvs)))
     (when (fxodd? n2) (odd-kvs-error kvs))
     (let* ((n (fxsra n2 1))
-           (m (if (pam-literal-kvs? kvs n)
+           (array? (pam-literal-kvs? kvs n))
+           (m (if array?
                   (amap-slots->pmap (amap-from-kvs kvs n))
                   (hash-from-kvs kvs))))
-      (if (fx=? (pmap-cnt m) n) m (literal-duplicate-key kvs 2)))))
+      (if (fx=? (pmap-cnt m) n) m (literal-duplicate-key kvs 2 (not array?))))))
 (define jolt-hash-map-checked
   (case-lambda
     ((k1 v1 k2 v2)
      (if (jolt=2 k1 k2)
-         (literal-duplicate-key (list k1 v1 k2 v2) 2)
+         (literal-duplicate-key (list k1 v1 k2 v2) 2 #f)
          (make-pmap (vector k1 v1 k2 v2) 2)))
     (kvs (kvs->jolt-hash-map-checked kvs))))
 (define (jolt-hash-set-checked . xs) (list->jolt-hash-set-checked xs))
@@ -2190,7 +2194,7 @@
         (make-proved-pset (make-pmap root (hamt-popcount (hnode-dmap root))) #t)
         (let loop ((s empty-pset) (ys xs) (n 0))
           (if (null? ys)
-              (if (fx=? (pset-count s) n) s (literal-duplicate-key xs 1))
+              (if (fx=? (pset-count s) n) s (literal-duplicate-key xs 1 #t))
               (loop (pset-conj s (car ys)) (cdr ys) (fx+ n 1)))))))
 
 ;; ============================================================================
@@ -2277,6 +2281,8 @@
         (else (let loop ((as jolt-conj1-arms))
                 (cond ((null? as)
                        (cond ((rec-coll-method coll "cons") => (lambda (m) (jolt-invoke m coll x)))
+                             ((reify-coll-method coll "clojure.lang.IPersistentCollection" "cons")
+                              => (lambda (m) (jolt-invoke m coll x)))
                              (else (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
                                                 (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                                                " cannot be cast to class clojure.lang.IPersistentCollection"))))))
@@ -2672,6 +2678,7 @@
         ((pvec? coll) (pvec-assoc coll (pvec-key-index! k) v))
         ((jolt-nil? coll) (pmap-assoc empty-pmap k v))
         ((rec-coll-method coll "assoc") => (lambda (m) (jolt-invoke m coll k v)))
+        ((reify-coll-method coll "clojure.lang.Associative" "assoc") => (lambda (m) (jolt-invoke m coll k v)))
         (else (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
                            (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                           " cannot be cast to class clojure.lang.Associative"))))))
@@ -2992,6 +2999,12 @@
   (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
                 (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                " cannot be cast to class clojure.lang.IPersistentMap"))))
+;; dissoc of a receiver that is no native map: a reify of IPersistentMap
+;; answers through its own without, a key at a time, and the rest is the cast.
+(define (jolt-dissoc-other coll ks)
+  (cond ((reify-coll-method coll "clojure.lang.IPersistentMap" "without")
+         => (lambda (m) (fold-left jolt-dissoc2 (jolt-invoke m coll (car ks)) (cdr ks))))
+        (else (jolt-dissoc-throw coll))))
 ;; Multi-key dissoc (2..4 keys, the common multi-key call shapes) takes
 ;; a single-allocation order-preserving block-copy fast path on array-mode pmaps
 ;; with callback-free keys (keyword, fixnum, char). Duplicate keys in a batch
@@ -3044,7 +3057,7 @@
                            (%mk-pmap out (fx- cnt hits) 0 (pmap-meta coll))))))))
               (meta-carry coll fallback))))
        ((jolt-nil? coll) jolt-nil)
-       (else (jolt-dissoc-throw coll))))))
+       (else (jolt-dissoc-other coll (list k ...)))))))
 (define jolt-dissoc
   (case-lambda
     ((coll k1 k2)
@@ -3057,15 +3070,12 @@
     ((coll k)
      (cond ((pmap? coll) (meta-carry coll (pmap-dissoc coll k)))
            ((jolt-nil? coll) jolt-nil)
-           (else (jolt-dissoc-throw coll))))
-    ((coll)
-     (cond ((pmap? coll) coll)
-           ((jolt-nil? coll) jolt-nil)
-           (else (jolt-dissoc-throw coll))))
+           (else (jolt-dissoc-other coll (list k)))))
+    ((coll) coll)   ; whatever it is: ([map] map)
     ((coll . ks)
      (cond ((jolt-nil? coll) jolt-nil)
            ((pmap? coll) (meta-carry coll (fold-left pmap-dissoc coll ks)))
-           (else (jolt-dissoc-throw coll))))))
+           (else (jolt-dissoc-other coll ks))))))
 ;; (dissoc-override mine? handle next): the jolt-dissoc an override layer
 ;; (host-table.ss, records-coll.ss) installs. A receiver MINE? accepts is
 ;; answered by (HANDLE coll keys), keys a list; any other goes to NEXT, the
@@ -3089,7 +3099,7 @@
 (define jolt-dissoc2 (lambda (coll k)
   (cond ((jolt-nil? coll) jolt-nil)
         ((pmap? coll) (meta-carry coll (pmap-dissoc coll k)))
-        (else (jolt-dissoc-throw coll)))))
+        (else (jolt-dissoc-other coll (list k))))))
 
 (define (jolt-contains? coll k)
   (cond ((pmap? coll) (pmap-contains? coll k))
@@ -3119,10 +3129,13 @@
         ;; associative: throw like the eager-seq branch above, not a silent false.
         (else (let loop ((as jolt-contains-arms))
                 (cond ((null? as)
-                       (jolt-throw (jolt-host-throwable
-                         "java.lang.IllegalArgumentException"
-                         (string-append "contains? not supported on type: "
-                                        (guard (e (#t "?")) (jolt-class-label coll))))))
+                       (let ((m (reify-contains-method coll)))
+                         (if m
+                             (jolt-truthy? (jolt-invoke m coll k))
+                             (jolt-throw (jolt-host-throwable
+                               "java.lang.IllegalArgumentException"
+                               (string-append "contains? not supported on type: "
+                                              (guard (e (#t "?")) (jolt-class-label coll))))))))
                       (((caar as) coll) ((cdar as) coll k))
                       (else (loop (cdr as))))))))
 
@@ -3190,6 +3203,7 @@
         ((and (cseq? coll) (cseq-list? coll)) (jolt-first coll))
         ((empty-list-t? coll) (jolt-first coll))
         ((jolt-nil? coll) jolt-nil)
+        ((reify-coll-method coll "clojure.lang.IPersistentStack" "peek") => (lambda (m) (jolt-invoke m coll)))
         (else (jolt-stack-throw coll))))
 (define (jolt-pop coll)
   (cond ((jolt-nil? coll) jolt-nil)                                 ; RT.pop(nil) is nil
@@ -3200,6 +3214,7 @@
         ((and (cseq? coll) (cseq-list? coll))
          (let ((r (jolt-rest coll))) (if (empty-list-t? r) (meta-carry coll r) r)))
         ((empty-list-t? coll) (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException" "Can't pop empty list")))
+        ((reify-coll-method coll "clojure.lang.IPersistentStack" "pop") => (lambda (m) (jolt-invoke m coll)))
         (else (jolt-stack-throw coll))))
 
 ;; O(log n) structural slice [start, end) whose result carries the kind `ent`

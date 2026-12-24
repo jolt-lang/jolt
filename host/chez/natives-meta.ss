@@ -193,7 +193,7 @@
        (if (macro-var? x)
            (jolt-assoc base jolt-kw-var-macro #t)
            base)))
-    ((jreify? x) (jreify-meta x))
+    ((jreify? x) (if (jreify-proxy? x) (proxy-meta x) (jreify-meta x)))
     ;; everything else (fns, atoms/agents and any reference type)
     ;; reads the identity side-table; a value with no entry is nil meta.
     ;; no such metadata anywhere: skip the table entirely
@@ -284,6 +284,19 @@
 ;; that, in place of a map literal per list).
 (define (jolt-with-pos x l c)
   (jolt-with-meta x (jolt-hash-map jolt-with-pos-kw-line (jolt-unit-line l) jolt-with-pos-kw-column c)))
+;; A proxy holds no metadata of its own: it is an instance of its supers alone,
+;; so one that is an IMeta answers through the meta it writes or its base's, and
+;; one that is an IObj makes its copy in withMeta. A method the body leaves out
+;; raises what the class proxy generates raises.
+(define (proxy-meta x)
+  (cond ((not (reify-class-isa? x "clojure.lang.IMeta")) jolt-nil)
+        ((reify-method-ref x "meta") => (lambda (f) (jolt-invoke f x)))
+        ((jreify-delegate x) => jolt-meta)
+        (else (throw-jvm 'UnsupportedOperationException "meta"))))
+(define (proxy-with-meta x m)
+  (cond ((not (reify-class-isa? x "clojure.lang.IObj")) (with-meta-cast-throw x))
+        ((reify-method-ref x "withMeta") => (lambda (f) (check-meta-map m) (jolt-invoke f x m)))
+        (else (throw-jvm 'UnsupportedOperationException "withMeta"))))
 (define (jreify-with-meta x m)
   (if (eq? (jreify-meta x) m) x
       (make-jreify (jreify-methods x) (jreify-protos x) (jreify-delegate x) (jreify-cname x) m)))
@@ -308,10 +321,9 @@
     ((coll-meta x) => (lambda (cur) (if (eq? cur m) x (begin (unless (pmap? m) (check-meta-map m)) (coll-with-meta x m)))))
     ;; a proxy is an instance of its supers alone, where every reify is an IObj
     ((jreify? x)
-     (when (and (jreify-delegate x) (not (reify-class-isa? x "clojure.lang.IObj")))
-       (with-meta-cast-throw x))
-     (check-meta-map m)
-     (jreify-with-meta x m))
+     (if (jreify-proxy? x)
+         (proxy-with-meta x m)
+         (begin (check-meta-map m) (jreify-with-meta x m))))
     ((procedure? x)
      (check-meta-map m)
      (if (eq? (jolt-meta x) m)
@@ -378,7 +390,8 @@
         ((jolt-lazyseq? src) (slot-carry (jolt-lazyseq-meta src) dst))
         ((empty-list-t? src) (slot-carry (empty-list-t-meta src) dst))
         ((jrec? src) (slot-carry (jrec-meta src) dst))
-        ((jreify? src) (slot-carry (jreify-meta src) dst))
+        ;; a reify's op is its own method, and its answer is taken as it is
+        ((jreify? src) dst)
         ((meta-table-empty?) dst)
         (else (let ((m (meta-table-get src))) (if m (meta-attach dst m) dst)))))
 (define (meta-attach dst m)
@@ -388,7 +401,8 @@
           ;; usually already eq?) -- or one it handed back unchanged, which is why
           ;; this copies rather than writing the slot of a value others may hold
           ((jrec? dst) (if (eq? (jrec-meta dst) m) dst (jrec-with-meta dst m)))
-          ((jreify? dst) (jreify-with-meta dst m))
+          ;; a reify or proxy is its author's value, not a copy an op built
+          ((jreify? dst) dst)
           ;; a scalar holds no meta (with-meta refuses one), and the table is
           ;; keyed by identity: a number, character or interned keyword written
           ;; there would wear the meta everywhere it appears

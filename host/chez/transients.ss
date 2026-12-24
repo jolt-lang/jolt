@@ -548,6 +548,10 @@
         ;; refs to records.ss (loaded after this file, bound by call time).
         ((and (jrec? s) (jrec-cl s "disjoin"))
          => (lambda (m) (meta-carry s (fold-left (lambda (acc x) (jolt-invoke m acc x)) s xs))))
+        ;; ...and a reify of it; what its disjoin answers takes the next key
+        ((null? xs) s)
+        ((reify-coll-method s "clojure.lang.IPersistentSet" "disjoin")
+         => (lambda (m) (fold-left (lambda (acc x) (jolt-disj acc x)) (jolt-invoke m s (car xs)) (cdr xs))))
         (else
          (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
                        (string-append "class " (guard (e (#t "?")) (jolt-class-label s))

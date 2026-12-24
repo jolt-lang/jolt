@@ -1683,6 +1683,14 @@
                      (hashtable-ref slots name #f))))
          (and i (vector-ref (cdr m) i)))))
 (define (reify-delegate obj) (and (jreify? obj) (jreify-delegate obj)))
+;; Is X a proxy? One over a class jolt constructs has the base as its delegate;
+;; one over interfaces alone is known by its class (java/proxy.ss). A reify
+;; form's methods are a pair-slotted layout, so the common case is one test.
+(define (jreify-proxy? x)
+  (and (jreify? x)
+       (or (and (jreify-delegate x) #t)
+           (and (not (pair? (car (jreify-methods x))))
+                (reify-class-isa? x "clojure.lang.IProxy")))))
 ;; A reify's declared hasheq / hashCode is its hash, as a deftype's is, ahead of
 ;; the identity hash the hasheq fallback gives a record. Registered here, where
 ;; jreify? is defined: hasheq.ss loads first and may not name a record op.
@@ -1724,6 +1732,15 @@
       (cond ;; RT.get calls valAt(k) for (get x k): a nil default takes the
             ;; 2-arity when there is one (records.ss jrec-call-valat, same rule)
             (m (if (and (jolt-nil? d) (proc-accepts? m 2)) (jolt-invoke m coll k) (jolt-invoke m coll k d)))
+            ;; a reify of IPersistentSet: RT.get asks its contains, when there is
+            ;; a default to give, and its get
+            ((and (reify-method-ref coll "get")
+                  (or (reify-declares-class? (jreify-protos coll) "clojure.lang.IPersistentSet")
+                      (reify-class-isa? coll "clojure.lang.IPersistentSet")))
+             (if (or (jolt-nil? d)
+                     (jolt-truthy? (jolt-invoke (reify-coll-method coll "clojure.lang.IPersistentSet" "contains") coll k)))
+                 (jolt-invoke (reify-method-ref coll "get") coll k)
+                 d))
             ;; a reify of java.util.Map: RT.get reads it through its get, the
             ;; default when containsKey says the key is absent
             ((and (reify-method-ref coll "get") (reify-declares-class? (jreify-protos coll) "java.util.Map"))

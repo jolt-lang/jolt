@@ -32,6 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   temporal of another library's, or a `reify`, February 30 was taken and month
   13 rolled into the next year. Both are a `DateTimeException`, as on the JVM.
 
+- **`conj`, `assoc`, `dissoc`, `disj`, `contains?`, `find`, `peek`, `pop` and
+  `rseq` work on a `reify` or `proxy` of a persistent collection interface.**
+  They call its methods, as on the JVM. All were refused with a cast error.
+
+- **`meta` and `with-meta` on a `proxy` call the methods it writes.** `meta` was
+  nil, and a proxy that is no `IObj` took metadata where the JVM throws a
+  `ClassCastException`.
+
+- The "Duplicate key" error of a set literal, or of a map literal large enough to
+  be a hash map, names the element the JVM names.
+
 ## [0.8.36] - 2026-12-24
 
 `jolt run` and the REPL compile code the first time it loads instead of
