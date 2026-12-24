@@ -8,7 +8,7 @@
             [jolt.passes.types.lattice :refer
              [union-type? umembers nilable? strip-nilable decl-of type-depth
               subtract-type]]
-            [jolt.passes.fold :refer [type-test-preds]]
+            [jolt.passes.fold :refer [type-test-preds test-facts]]
             [jolt.passes.types.constraint :refer [var-type?]]
             [jolt.passes.types.records :refer [record-type-from-entry record-t?]]))
 
@@ -110,69 +110,22 @@
     (narrowable? cur target) target
     :else cur))
 
-(defn- core-call? [node name n]
-  (and (= :invoke (get node :op))
-       (= :var (get (get node :fn) :op))
-       (= "clojure.core" (get (get node :fn) :ns))
-       (= name (get (get node :fn) :name))
-       (= n (count (get node :args)))))
-
-;; An `and`/`or` the macro expanded: (let* [g a] (if g b g)) is (and a b), and
-;; (let* [g a] (if g g b)) is (or a b).
-(defn- boolean-let [node]
-  (when (and (= :let (get node :op))
-             (= 1 (count (get node :bindings)))
-             (= :if (get (get node :body) :op)))
-    (let [binding (first (get node :bindings))
-          temp (nth binding 0)
-          body (get node :body)
-          local-temp? (fn [n] (and (= :local (get n :op))
-                                   (= temp (get n :name))))]
-      (when (local-temp? (get body :test))
-        (cond
-          (local-temp? (get body :else))
-          {:kind :and :first (nth binding 1) :second (get body :then)}
-          (local-temp? (get body :then))
-          {:kind :or :first (nth binding 1) :second (get body :else)})))))
-
-;; TENV refined by knowing TEST came out TRUTHY? (true or false): a type test on
-;; a local narrows it, positively (positive-type) or by removing the tested type
-;; from it (subtract-type); `not` flips; a true `and` and a false `or` hold each
-;; of their parts. nil when that outcome is impossible: the test is one the
-;; predicate fold settles (pred-on) the other way, so the branch never runs.
+;; TENV refined by knowing TEST came out TRUTHY? (true or false): each type test
+;; that says of a local (fold/test-facts) narrows it, positively (positive-type) or
+;; by removing the tested type from it (subtract-type). nil when that outcome is
+;; impossible: the test is one the predicate fold settles (pred-on) the other way,
+;; so the branch never runs.
 (defn- refine-test [test tenv truthy?]
-  (let [pname (when (and (= :invoke (get test :op))
-                         (= :var (get (get test :fn) :op))
-                         (= "clojure.core" (get (get test :fn) :ns))
-                         (contains? type-test-preds (get (get test :fn) :name)))
-                (get (get test :fn) :name))
-        local (when (and pname (= 1 (count (get test :args)))
-                         (= :local (get (first (get test :args)) :op)))
-                (get (first (get test :args)) :name))]
-    (cond
-      (nil? tenv) nil
-
-      local
-      (let [cur (get tenv local)
-            target (get type-test-preds pname)
-            settled (pred-on pname cur (constantly false))
-            t (if truthy? (positive-type cur pname target) (subtract-type cur target))]
-        (cond (and (some? settled) (not= settled truthy?)) nil
-              (= t cur) tenv
-              :else (assoc tenv local t)))
-
-      (core-call? test "not" 1)
-      (refine-test (first (get test :args)) tenv (not truthy?))
-
-      :else
-      (if-let [{:keys [kind first second]} (boolean-let test)]
-        (cond
-          (and (= kind :and) truthy?)
-          (refine-test second (refine-test first tenv true) true)
-          (and (= kind :or) (not truthy?))
-          (refine-test second (refine-test first tenv false) false)
-          :else tenv)
-        tenv))))
+  (reduce (fn [te [local pname held?]]
+            (when te
+              (let [cur (get te local)
+                    target (get type-test-preds pname)
+                    settled (pred-on pname cur (constantly false))
+                    t (if held? (positive-type cur pname target) (subtract-type cur target))]
+                (cond (and (some? settled) (not= settled held?)) nil
+                      (= t cur) te
+                      :else (assoc te local t)))))
+          tenv (test-facts test truthy?)))
 
 (defn- narrow-nonnil [tenv nm]
   (let [t (get tenv nm)] (if (nilable? t) (assoc tenv nm (strip-nilable t)) tenv)))

@@ -674,8 +674,6 @@
        (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))
     (else (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit))))))
 
-(define ce-preanalyzed (make-thread-parameter #f))
-
 (define (ce-analyze-form form ns armed)
   (let* ((ctx (make-analyze-ctx ns))
          ;; the form runs as soon as it compiles (hc-late-bound-namespace?)
@@ -722,17 +720,8 @@
 (define (jolt-analyze-emit-form form ns)
   (ce-with-fresh-emit-state (lambda () (jolt-analyze-emit-form/fresh form ns))))
 (define (jolt-analyze-emit-form/fresh form ns)
-  (let* ((slot (ce-preanalyzed))
-         (pre (and slot (unbox slot))))
-    (if (and pre (eq? form (vector-ref pre 0)) (eq? ns (vector-ref pre 1)))
-        (begin
-          (set-box! slot #f)
-          (parameterize ((ce-preanalyzed #f)
-                         (jolt-name-frame (vector-ref pre 2))
-                         (jolt-eval-site-armed #f))
-            (ce-emit-node (vector-ref pre 3) (vector-ref pre 4) (vector-ref pre 5))))
-        (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
-          (jolt-analyze-emit-form* form ns)))))
+  (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
+    (jolt-analyze-emit-form* form ns)))
 ;; Snapshot of the default jolt-analyze-emit-form so ondemand.ss can detect a
 ;; monkey-patched emit hook (e.g. run-emit-stable.ss) and punt cleanly to it.
 (define ce-default-analyze-emit-form jolt-analyze-emit-form)

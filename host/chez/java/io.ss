@@ -156,7 +156,7 @@
 (define (jolt-file? x) (jfile? x))
 
 ;; path string of any value: a jfile -> its path, else its str rendering.
-(define (file-path-of x) (if (jfile? x) (jfile-path x) (jolt-str-render-one x)))
+(define (file-path-of x) (if (jfile? x) (jfile-path x) (jolt-str-piece x)))
 
 ;; Resources baked into a standalone binary by `jolt build` (deps.edn
 ;; :jolt/build :embed). The build emits a register-public-embedded-resource! per
@@ -2309,19 +2309,19 @@
     ((null? args) (throw-jvm (quote IllegalArgumentException) "URL: no arguments"))
     ;; (URL. protocol host file) — first arg a string means the protocol form
     ((and (= (length args) 3) (string? (car args)) (not (url-jhost? (car args))))
-     (let ((proto (jolt-str-render-one (car args)))
-           (host (jolt-str-render-one (cadr args)))
-           (file (jolt-str-render-one (caddr args))))
+     (let ((proto (jolt-str-piece (car args)))
+           (host (jolt-str-piece (cadr args)))
+           (file (jolt-str-piece (caddr args))))
        (make-url (url-canonical (string-append proto "://" host file)))))
     ((= (length args) 1)
-     (let ((spec (jolt-str-render-one (car args))))
+     (let ((spec (jolt-str-piece (car args))))
        ;; a URL into the image's own archive is the resource it names
        (or (embedded-jar-path-res spec)
            (make-url (url-canonical spec)))))
     ;; (URL. context spec [handler])
     (else
      (let* ((context (car args))
-            (spec (jolt-str-render-one (cadr args)))
+            (spec (jolt-str-piece (cadr args)))
             (handler (and (>= (length args) 3) (caddr args)))
             (resolved (url-resolve-spec context spec)))
        ;; a URL into the image's own archive is the resource it names, as the
@@ -3247,7 +3247,7 @@
 (define (chez-line-seq rdr)
   (cond ((string? rdr) (list->cseq (chez-lines rdr)))
         ((reader-jhost? rdr) (chez-line-seq-lazy rdr))
-        (else (list->cseq (chez-lines (jolt-str-render-one rdr))))))
+        (else (list->cseq (chez-lines (jolt-str-piece rdr))))))
 
 ;; The keyword options slurp, spit and the clojure.java.io openers take:
 ;; (io/writer f :append true :encoding "UTF-8"). Clojure reads them as
@@ -3260,7 +3260,7 @@
     (when (odd? n)
       (throw-jvm (quote IllegalArgumentException)
                  (string-append "No value supplied for key: "
-                                (jolt-str-render-one (list-ref opts (- n 1))))))))
+                                (jolt-str-piece (list-ref opts (- n 1))))))))
 (define (io-opt opts kw)   ; the value under KW, or nil
   (let loop ((o opts) (hit jolt-nil))
     (cond ((or (null? o) (null? (cdr o))) hit)
@@ -3336,7 +3336,7 @@
              (user-in-stream? s))
          (utf8-bytes->string (na-bytearray->bv
                               (record-method-dispatch s "readAllBytes" jolt-nil))))
-        (else (jolt-str-render-one s))))
+        (else (jolt-str-piece s))))
 ;; slurp over a clojure.core/IReader (what *in* and with-in-str hand out). The
 ;; protocol is line-based — -read-line, -read-form, -read+string, no char read —
 ;; and -read-line drops the delimiter, so whether the input ended with a newline
@@ -3430,7 +3430,7 @@
                                           (file-options no-fail))
                                       (buffer-mode none)))))
                     (io-check-encoding! enc))
-                  (charset-encode-bv (jolt-str-render-one content) enc))))
+                  (charset-encode-bv (jolt-str-piece content) enc))))
     ;; The JVM opens the TARGET, so a target it cannot open fails here and names
     ;; itself. This wrote its temp file first and only discovered the target at
     ;; the rename, which came back as Chez's "cannot rename ..." inside a plain
@@ -3547,7 +3547,7 @@
 ;; any seq) becomes a reader over (apply str …). Mirrors io.clj's reader. Returns
 ;; a StringReader (host-static.ss jhost) so .read/.mark/.reset and slurp work.
 (define (seq-source->string x)
-  (strings-append (map jolt-str-render-one (seq->list x))))
+  (strings-append (map-flat jolt-str-piece (seq->list x))))
 ;; io/reader returns an in-memory StringReader (the full Reader contract incl.
 ;; (read), mark/reset and pushback). The streaming java.io.FileReader /
 ;; BufferedReader classes (io-streams.ss) read a Chez port directly when a caller
@@ -3709,7 +3709,7 @@
 ;; resource name from ClassLoader.getResource / getResources /
 ;; getResourceAsStream and Class.getResource alike (probed directly), and
 ;; clojure.java.io/resource is a bare .getResource, so it throws too. jolt sent
-;; the name through jolt-str-render-one, the `str` coercion, which renders nil as
+;; the name through jolt-str-piece, the `str` coercion, which renders nil as
 ;; "" — and "" is a DIFFERENT question with a real answer, since the empty name is
 ;; the classpath root. (io/resource nil) therefore handed back a URL for the first
 ;; source root: a caller whose name came from a missing config key or an absent
@@ -3719,7 +3719,7 @@
 (define (resource-name-arg name)
   (if (jolt-nil? name)
       (throw-jvm (quote NullPointerException) "resource name is nil")
-      (jolt-str-render-one name)))
+      (jolt-str-piece name)))
 
 ;; This is THE resource resolver: clojure.java.io/resource and every ClassLoader
 ;; method in the java.lang.ClassLoader section below (getResource / getResources /
@@ -3812,7 +3812,7 @@
   (lambda (x)
     (cond ((and (jhost? x) (string=? (jhost-tag x) "url")) x)
           ((htable? x) x)
-          (else (let ((spec (if (jfile? x) (jfile->uri-spec (jfile-fs x)) (jolt-str-render-one x)))
+          (else (let ((spec (if (jfile? x) (jfile->uri-spec (jfile-fs x)) (jolt-str-piece x)))
                       (ctor (lookup-class class-ctors-tbl "URL")))
                   (if ctor (ctor spec) (make-url spec)))))))
 
@@ -4214,20 +4214,20 @@
     (throw-jvm (quote NullPointerException) "Cannot invoke \"String.length()\" because \"prefix\" is null"))
   ;; the JVM rejects a prefix under three characters, so a caller that works here
   ;; works there too
-  (when (< (string-length (jolt-str-render-one prefix)) 3)
+  (when (< (string-length (jolt-str-piece prefix)) 3)
     (throw-jvm (quote IllegalArgumentException)
-               (string-append "Prefix string \"" (jolt-str-render-one prefix)
+               (string-append "Prefix string \"" (jolt-str-piece prefix)
                               "\" too short: length must be at least 3")))
   ;; a nil directory is the default temporary directory, as on the JVM
   (let* ((d (cond ((and (pair? dir) (not (jolt-nil? (car dir)))) (file-path-of (car dir)))
                   (else (host-temp-dir))))
-         (sfx (if (or (null? (list suffix)) (jolt-nil? suffix)) ".tmp" (jolt-str-render-one suffix))))
+         (sfx (if (or (null? (list suffix)) (jolt-nil? suffix)) ".tmp" (jolt-str-piece suffix))))
     ;; an exclusive create: the truncating open this replaced handed two
     ;; processes that drew the same name one shared file, and told neither. The
     ;; mode is the JDK's here too, 0666 under the umask: only Files/createTemp*
     ;; is owner-only. The prefix is only its last segment, as TempDirectory has it.
     (make-jfile (io-create-temp (string-append d "/")
-                                (path-last-segment (jolt-str-render-one prefix)) sfx
+                                (path-last-segment (jolt-str-piece prefix)) sfx
                                 (lambda (p) (io-create-exclusive p #o666))
                                 (lambda (p err)
                                   (throw-jvm 'IOException (or (and c-strerror (c-strerror err))
@@ -4949,7 +4949,7 @@
                   (string-append "Relative path in absolute URI: " composed)
                   (vector composed "Relative path in absolute URI" -1)))))
 ;; a nil component is absent, not the string "nil"
-(define (uri-arg x) (if (or (jolt-nil? x) (not x)) #f (jolt-str-render-one x)))
+(define (uri-arg x) (if (or (jolt-nil? x) (not x)) #f (jolt-str-piece x)))
 (define (uri-port-arg x) (if (jolt-nil? x) -1 (jnum->exact x)))
 ;; (scheme ssp fragment)
 (define (uri-of-ssp scheme ssp fragment)
@@ -4970,7 +4970,7 @@
 (define (uri-ctor . args)
   (let ((a (lambda (i) (uri-arg (list-ref args i)))))
     (case (length args)
-      ((1) (uri-parse (jolt-str-render-one (car args))))
+      ((1) (uri-parse (jolt-str-piece (car args))))
       ((3) (uri-of-ssp (a 0) (a 1) (a 2)))
       ((4) (uri-of-host (a 0) #f (a 1) -1 (a 2) #f (a 3)))
       ((5) (uri-of-authority (a 0) (a 1) (a 2) (a 3) (a 4)))
@@ -4991,7 +4991,7 @@
   (list (cons "create" (lambda (s)
                          (when (jolt-nil? s)
                            (throw-jvm (quote NullPointerException) "Cannot invoke \"String.length()\" because \"this.input\" is null"))
-                         (uri-create (jolt-str-render-one s))))))
+                         (uri-create (jolt-str-piece s))))))
 (register-host-methods! "uri"
   ;; The getX / getRawX pairs answer DIFFERENT strings: raw is the substring the
   ;; parse produced, getX is that percent-decoded. They used to share one field,
@@ -5040,7 +5040,7 @@
        (let ((ssp (uri-field u 'ssp)))
          (or (= (string-length ssp) 0) (not (char=? (string-ref ssp 0) #\/))))))
 (define (uri-nil->f x) (if (jolt-nil? x) #f x))
-(define (uri-arg->uri x) (if (uri-jhost? x) x (uri-create (jolt-str-render-one x))))
+(define (uri-arg->uri x) (if (uri-jhost? x) x (uri-create (jolt-str-piece x))))
 (define (uri-from-parts scheme authority path query fragment)
   (uri-parse (string-append (if scheme (string-append scheme ":") "")
                             (if authority (string-append "//" authority) "")

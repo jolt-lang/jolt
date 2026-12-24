@@ -430,6 +430,13 @@
                 (hashtable-set! tbox-tbl p b)
                 b))))))
 
+;; Refuse a write to V's binding in the frame F unless this thread (or fiber)
+;; pushed F: TBox.thread's check.
+(define (dyn-check-owner f v)
+  (unless (eqv? (dyn-frame-owner f) (dyn-owner))
+    (throw-jvm (quote IllegalStateException)
+               (string-append "Can't set!: " (var-cell-name v) " from non-binding thread"))))
+
 ;; jolt-set-var!: Var.set — the ONE write path behind both the set! special form
 ;; and clojure.core/var-set, which is `(. x (set val))` and nothing else. It
 ;; writes the innermost thread binding; with no binding it throws, because
@@ -457,11 +464,7 @@
                  (throw-jvm (quote IllegalStateException)
                             (string-append "Can't change/establish root binding of: "
                                            (var-cell-name v) " with set")))
-                ((not (eqv? (dyn-frame-owner f) (dyn-owner)))
-                 (throw-jvm (quote IllegalStateException)
-                            (string-append "Can't set!: " (var-cell-name v)
-                                           " from non-binding thread")))
-                (else (set-cdr! (assq v (dyn-frame-alist f)) val) val))))
+                (else (dyn-check-owner f v) (set-cdr! (assq v (dyn-frame-alist f)) val) val))))
       (jolt-cast-throw v "clojure.lang.Var" (jolt-null-invoke "clojure.lang.Var.set(Object)" "x"))))
 
 ;; alter-var-root: apply f to the current root plus args, atomically.
@@ -501,6 +504,7 @@
         (iref-validate v new)
         (var-root-set! v new)
         (var-cell-defined?-set! v #t)
+        (note-var-edit! (var-cell-ns v) 'root)
         (iref-notify v old new)
         new))))
 

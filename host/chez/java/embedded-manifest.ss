@@ -9,7 +9,7 @@
 
 (define-jhost-tag-pred (attributes-name? t) (string=? t "attributes-name"))
 (define (attributes-name-ctor name)
-  (let* ((s (jolt-str-render-one name)) (n (string-length s)))
+  (let* ((s (jolt-str-piece name)) (n (string-length s)))
     (when (or (= n 0) (> n 70))
       (throw-jvm 'IllegalArgumentException "attribute name must have 1-70 characters"))
     (let loop ((i 0))
@@ -100,7 +100,7 @@
    (list
     (cons "getValue" jar-attributes-value)
     (cons "putValue" (lambda (self key value)
-                       (jar-attributes-put! self (attributes-name-ctor key) (jolt-str-render-one value))))
+                       (jar-attributes-put! self (attributes-name-ctor key) (jolt-str-piece value))))
     (cons "put" (lambda (self key value)
                   (unless (attributes-name? key) (jolt-checkcast-fail key "java.util.jar.Attributes$Name"))
                   (unless (or (string? value) (jolt-nil? value)) (jolt-checkcast-fail value "java.lang.String"))
@@ -281,7 +281,7 @@
 (define (manifest-write-attributes out attrs skip)
   (for-each (lambda (p)
               (unless (and skip (string-ci=? (jhost-state (car p)) skip))
-                (manifest-println72 out (string-append (jhost-state (car p)) ": " (jolt-str-render-one (cdr p))))))
+                (manifest-println72 out (string-append (jhost-state (car p)) ": " (jolt-str-piece (cdr p))))))
             (jar-attributes-pairs attrs))
   (manifest-write-raw out (string->utf8 "\r\n")))
 (define (manifest-write self out)

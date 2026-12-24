@@ -35,12 +35,13 @@
 
 (def served (atom []))
 
-;; The handler allocates the way a handler does — build a response, walk the
-;; path, intern some strings. Enough of it to reach a collect trip point, which
-;; is the half of the round trip that needs the world stopped.
+;; The handler collects, which is the half of the round trip that needs the world
+;; stopped. It asks for the collection: allocating towards a trip point only
+;; reaches one if the nursery is small enough, and the nursery grows with load.
 (defn handle [request]
   (let [path (req-path request)]
-    (dotimes [_ 200] (dorun (map str (range 2000))))
+    (dorun (map str (range 2000)))
+    (System/gc)
     (swap! served conj path)
     200))
 

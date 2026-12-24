@@ -16,4 +16,5 @@
            ((ns-resolve 'app.core 'referred) 3)
            ((ns-resolve 'app.core 'local) 3)
            ((clojure.lang.Var/find 'app.core/found) 3)
+           ((.findInternedVar (the-ns 'app.core) 'found) 3)
            ((resolve 'app.core/go))))

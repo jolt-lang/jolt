@@ -31,7 +31,7 @@
   (cond ((symbol-t? p) (symbol-t-name p))
         ((keyword? p) (keyword-t-name p))
         ((string? p) p)
-        (else (jolt-str-render-one p))))
+        (else (jolt-str-piece p))))
 
 ;; (make-proxy {method fn} [ctor-args] Super Iface...) — the shape clojure.core's
 ;; proxy macro expands to. The base is built from the FIRST super when that names

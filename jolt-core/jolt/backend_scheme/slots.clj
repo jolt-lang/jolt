@@ -9,7 +9,7 @@
 
 ;; [i n] when the slot access's receiver is a local a specialized site proved
 ;; (session *proven-recs*) and its type's layout puts the field at PLACE, the
-;; [i n] the access names; for a write, also not ^double (a set! coerces one).
+;; [i n] the access names; for a write, also not one a hint casts (:casts).
 ;; Else nil.
 (defn proven-slot [arg-nodes place write?]
   (let [o0 (first arg-nodes)
@@ -19,9 +19,9 @@
       (let [[i n] place
             k (:val (second arg-nodes))
             fields (:fields pr)
-            dbl (:dbl pr)]
+            casts (:casts pr)]
         (when (and (= n (count fields)) (< -1 i n) (= k (nth fields i))
-                   (or (not write?) (and (some? dbl) (= n (count dbl)) (not (nth dbl i)))))
+                   (or (not write?) (and (some? casts) (= n (count casts)) (not (nth casts i)))))
           [i n])))))
 
 ;; Chez only (the proof comes from the record-shape inference the Gambit build
@@ -88,7 +88,11 @@
     (order-args
      (fn [as]
        (str "(let ((" o " " (first as) ") (" v " " (nth as 4) "))"
-            " (if (and (jrec? " o ") (eq? (jrec-desc " o ") (unbox " site ")))"
+            " (if (and (jrec? " o ") "
+            (if (= :gambit (session/target))
+              (str "(eq? (jrec-desc " o ") (unbox " site "))")
+              (str "(let ((s$ (unbox " site "))) (jrec-slot-set-hit? s$ (jrec-desc " o ") " v "))"))
+            ")"
             (cond
               (not= :gambit (session/target)) (str " (begin (jrec-slot-set!/u " o " " i " " v ") " v ")")
               (<= n 8) (str " (begin (" (slot-accessor n i) "-set! " o " " v ") " v ")")

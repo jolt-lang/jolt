@@ -1,12 +1,13 @@
 ;; A continuation captured by user code running inside into, vec, mapv, set,
 ;; group-by, frequencies or a sorted map's conj (a mapping fn, a lazy seq's fn,
-;; a self-reducing source's reduce, an edn :readers fn) and resumed later sees
+;; a self-reducing source's reduce, a sort-by key fn, zipmap's lazy keys or
+;; values, update-vals' fn, an edn :readers fn) and resumed later sees
 ;; the output as it was at capture time: after the call returned, and from
 ;; further along the same fold. These fold onto an immutable list whenever user
 ;; code can run, and build the result after (seq.ss into-gather, gather-fold, or
 ;; a fun transient).
 ;; Transducer into is covered by trace-smoke.sh's re-entry builds.
-(ns into-reentry-test (:require [jolt.scheme :as scheme] [clojure.edn :as edn]))
+(ns into-reentry-test (:require [clojure.core.protocols :as p] [jolt.scheme :as scheme] [clojure.edn :as edn]))
 
 (def capture (scheme/proc "call/cc"))
 (def fails (atom 0))
@@ -54,6 +55,14 @@
          ["group-by key fn" (fn [f] (group-by f src))            {1 [1] 2 [2] 3 [3] 4 [4] 5 [5]} {1 [1] 20 [2] 3 [3] 4 [4] 5 [5]}]
          ["frequencies"     #(frequencies (map % src))           {1 1 2 1 3 1 4 1 5 1} {1 1 20 1 3 1 4 1 5 1}]
          ["frequencies eduction" #(frequencies (eduction (map %) src)) {1 1 2 1 3 1 4 1 5 1} {1 1 20 1 3 1 4 1 5 1}]
+         ["filterv eduction" #(filterv pos? (eduction (map %) src)) [1 2 3 4 5] [1 20 3 4 5]]
+         ["filterv lazy"    #(filterv pos? (map % src))          [1 2 3 4 5] [1 20 3 4 5]]
+         ["sort-by"         (fn [f] (sort-by f src))     [1 2 3 4 5] [1 3 4 5 2]]
+         ["sort-by comparator" (fn [f] (sort-by f > [1 2 3 4 5])) [5 4 3 2 1] [2 5 4 3 1]]
+         ["zipmap vals"     #(zipmap src (map % src))            {1 1 2 2 3 3 4 4 5 5} {1 1 2 20 3 3 4 4 5 5}]
+         ["zipmap keys"     #(zipmap (map % src) src)            {1 1 2 2 3 3 4 4 5 5} {1 1 20 2 3 3 4 4 5 5}]
+         ["update-vals"     #(update-vals {:a 1 :b 2 :c 3 :d 4} %) {:a 1 :b 2 :c 3 :d 4} {:a 1 :b 20 :c 3 :d 4}]
+         ["update-vals vector" #(update-vals src %)              [1 2 3 4 5] [1 20 3 4 5]]
          ["conj sorted-map"  (fn [f] (apply conj (sorted-map) (long-kv f))) (long-want 2) (long-want 20)]
          ["edn :readers"    (fn [f] (edn/read-string {:readers {'n (fn [x] (f x))}}
                                                      "{:a #n 1 :b #n 2 :c #n 3 :d #n 4 :e #n 5}"))
@@ -120,6 +129,24 @@
       (check (str label ", mid-fold") second
              (try (big-mid-fold build) (catch Throwable e [:threw (ex-message e)]))))))
 
+;; Elements gather into leaves of 32 as they go: a continuation captured in one
+;; leaf and resumed from a later one sees the leaves it had.
+(defn step-src [f n] ((fn src [i] (lazy-seq (when (< i n) (cons (f i) (src (inc i)))))) 0))
+(let [mid-fold-at (fn [build]
+                    (let [saved (atom nil) resumed (atom false)]
+                      (build (fn [x] (cond (= x 40) (capture (fn [k] (reset! saved k) x))
+                                           (and (= x 200) (compare-and-set! resumed false true)) (@saved :again)
+                                           :else x)))))
+      want (assoc (vec (range 300)) 40 :again)]
+  (doseq [[label build want] [["into [] xform"    #(into [] (map %) (range 300)) want]
+                              ["into [0] xform"   #(into [0] (map %) (range 300)) (into [0] want)]
+                              ["vec eduction"     #(vec (eduction (map %) (range 300))) want]
+                              ["into sorted-map eduction" #(into (sorted-map) (eduction (map (fn [x] [x (% x)])) (range 300)))
+                               (into (sorted-map) (map-indexed vector want))]
+                              ["group-by"         #(group-by % (range 300)) (group-by want (range 300))]
+                              ["group-by unchunked" #(group-by % (step-src identity 300)) (group-by want (range 300))]]]
+    (check (str label " across leaves") want (try (mid-fold-at build) (catch Throwable e [:threw (ex-message e)])))))
+
 ;; frequencies counts each batch onto the counts so far, a hash map past 8 keys:
 ;; a resumed fold counts again from the counts it captured, and the first
 ;; answer is left as it was.
@@ -132,5 +159,21 @@
          (assoc want 2 (dec (want 2)) 0 (inc (want 0)))
          (try (big-mid-fold #(frequencies (eduction (map (fn [x] (mod (% x) 20))) (range big))))
               (catch Throwable e [:threw (ex-message e)]))))
+
+;; A program's CollReduce for a class of the host's drives these folds too, and
+;; is handed a transient. Last: the extension stays for the process.
+(let [calls (atom 0)
+      ext {:coll-reduce (fn ([c f] (reduce f (vec c))) ([c f init] (swap! calls inc) (reduce f (f init :first) (vec c))))}]
+  (extend clojure.lang.LazySeq p/CollReduce ext)
+  (extend clojure.lang.PersistentList p/CollReduce ext)
+  (doseq [[label want f] [["into []" [:first 1 2] #(into [] %)]
+                          ["into #{}" #{:first 1 2} #(into #{} %)]
+                          ["mapv" [:first 1 2] #(mapv identity %)]
+                          ["frequencies" {:first 1 1 1 2 1} frequencies]
+                          ["group-by" {:first [:first] 1 [1] 2 [2]} #(group-by identity %)]
+                          ["reduce" [:first 1 2] #(reduce conj [] %)]]
+          [src-label src] [["a lazy seq" #(map identity [1 2])] ["a list" #(list 1 2)]]]
+    (reset! calls 0)
+    (check (str label " over " src-label " whose class has a CollReduce") [want 1] [(f (src)) @calls])))
 
 (when (zero? @fails) (println "INTO-REENTRY OK"))

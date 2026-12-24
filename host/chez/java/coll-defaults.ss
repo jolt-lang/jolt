@@ -242,6 +242,24 @@
   (let ((p (cds-parent s)) (o (cds-off s)))
     (let loop ((i (fx- (cds-n s) 1)) (acc '()))
       (if (fx<? i 0) acc (loop (fx- i 1) (cons (cd-get p (fx+ o i)) acc))))))
+;; AbstractList.removeRange for the lists that move their tail once for it, by tag:
+;; (remove! list from n). Any other list has its elements removed one at a time.
+(define cds-range-removers (list (cons "arraylist" al-remove-range!) (cons "linkedlist" al-remove-range!)))
+(define (register-range-remover! tag remove!)
+  (set! cds-range-removers (cons (cons tag remove!) cds-range-removers)))
+(define (cds-add-all! s i c)
+  (unless (and (fx>=? i 0) (fx<=? i (cds-n s)))
+    (throw-jvm 'IndexOutOfBoundsException
+               (string-append "Index: " (number->string i) ", Size: " (number->string (cds-n s)))))
+  (let ((xs (cd-elems c)))
+    (cds-check! s)
+    (and (pair? xs)
+         (begin
+           (cd-call (cds-parent s) "addAll" (->num (fx+ (cds-off s) i)) (list->cseq xs))
+           (cds-moved! s (length xs))
+           #t))))
+(define (cds-range-remover lst)
+  (let ((r (and (jhost? lst) (assoc (jhost-tag lst) cds-range-removers)))) (and r (cdr r))))
 (define cd-sublist-methods
   (list
     (cons "size" (lambda (self) (cds-check! self) (->num (cds-n self))))
@@ -274,11 +292,16 @@
                            (if (fx<? i 0) #f
                                (begin (cd-call (cds-parent self) "remove" (->num (fx+ (cds-off self) i)))
                                       (cds-moved! self -1) #t))))))
+    (cons "addAll" (case-lambda ((self c) (cds-add-all! self (cds-n self) c))
+                                ((self i c) (cds-add-all! self (jnum->exact i) c))))
     (cons "clear" (lambda (self)
                     (cds-check! self)
                     (let ((n (cds-n self)))
-                      (do ((k 0 (fx+ k 1))) ((fx=? k n))
-                        (cd-call (cds-parent self) "remove" (->num (cds-off self))))
+                      (cond ((fx=? n 0) #f)
+                            ((cds-range-remover (cds-parent self))
+                             => (lambda (remove!) (remove! (cds-parent self) (cds-off self) n)))
+                            (else (do ((k 0 (fx+ k 1))) ((fx=? k n))
+                                    (cd-call (cds-parent self) "remove" (->num (cds-off self))))))
                       (cds-moved! self (fx- 0 n)))
                     jolt-nil))
     ;; made without a check: the window inside reports a change on first use

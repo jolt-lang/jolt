@@ -421,14 +421,18 @@
         0
         (let ((nbits (integer-length mag)))
           (let* ((nlimbs (fx+ (fxquotient (fx- nbits 1) 32) 1))
-                 (shift0 (fx* (fx- nlimbs 1) 32)))
-            (let loop ((i 0) (h 0) (shift shift0))
-              (if (fx>=? i nlimbs)
-                  (i32 (* signum h))
-                  (let ((limb (u32 (bitwise-arithmetic-shift-right mag shift))))
-                    (loop (fx+ i 1)
-                          (i32 (+ (* 31 h) limb))
-                          (fx- shift 32))))))))))
+                 (h (let walk ((mag mag) (n nlimbs) (h 0))
+                      (if (fx>? n 16)
+                          ;; by halves: a limb out of MAG copies all of it
+                          (let* ((lo (fxquotient n 2)) (bits (fx* lo 32)))
+                            (walk (bitwise-bit-field mag 0 bits) lo
+                                  (walk (bitwise-arithmetic-shift-right mag bits) (fx- n lo) h)))
+                          (let loop ((shift (fx* (fx- n 1) 32)) (h h))
+                            (if (fx<? shift 0)
+                                h
+                                (loop (fx- shift 32)
+                                      (i32 (+ (* 31 h) (u32 (bitwise-arithmetic-shift-right mag shift)))))))))))
+            (i32 (* signum h)))))))
 
 ;; ============================================================================
 ;; Double.hasheq — exact port of Numbers.hasheq for Double.class

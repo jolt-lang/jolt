@@ -639,31 +639,72 @@
 ;; runtime in an AOT build. Refs come from dce-app-refs (IR walk UNIONED with a text
 ;; scan of the emitted Scheme) so a var-deref the back end emits outside a :var node
 ;; still roots its target.
+;;
+;; In two steps: analyze every form, then emit what the analyzer made of them. The
+;; build puts its cache between the two (ei-emit-cache, emit-cache.ss).
+
+;; An analyzed form: its node, the name when it is a macro's expander, the macro's
+;; derived metadata or #f, its analyze ctx, and the source position errors about it
+;; are reported at.
+(define-record-type ei-form
+  (fields node macro meta ctx source) (nongenerative jolt-ei-form-v1))
+;; (ns-name forms emit) -> records, where EMIT is a thunk that makes them.
+(define ei-emit-cache (make-parameter (lambda (ns-name forms emit) (emit))))
+
 (define (ei-emit-ns-records ns-name src)
   (ei-publish-unit!)
+  (let ((forms (ei-analyze-ns ns-name src)))
+    ((ei-emit-cache) ns-name forms (lambda () (ei-emit-forms ns-name forms)))))
+
+;; The build's success-type check and its warnings run here: every app form passes
+;; on every build (compile-eval.ss). A form that is broken does not hide an error
+;; in emitting one before it.
+(define (ei-analyze-ns ns-name src)
   (let ((acc '()))
-    (ei-for-each-form ns-name src
-      (lambda (ns kind nm f)
-        (let* ((form (if (eq? kind 'macro) (car f) f))
-               (ctx (make-analyze-ctx ns))
-               (cached (ei-next-cached ns))
-               (analyzed (or cached
+    (with-exception-handler
+      (lambda (e)
+        (unless (and (condition? e) (not (serious-condition? e)))
+          (let ((source (jolt-current-source)) (before (reverse acc)))
+            (set! acc '())
+            (ei-emit-forms ns-name before)
+            (jolt-current-source source)))
+        (raise-continuable e))
+      (lambda ()
+        (ei-for-each-form ns-name src
+          (lambda (ns kind nm f)
+            (let* ((macro? (eq? kind 'macro))
+                   (ctx (make-analyze-ctx ns))
+                   (node (or (ei-next-cached ns)
                              (ei-timed "emit: analyze (uncached)"
-                               (lambda () (jolt-ce-analyze ctx form)))))
-               ;; the build's success-type check and its warnings: every app
-               ;; form passes here on every build (compile-eval.ss)
-               (_ (jolt-check-build-node! analyzed))
-               (ir (ei-timed "emit: run-passes"
-                     (lambda () (jolt-ce-run-passes analyzed ctx (ei-unit)))))
-               (str (if (eq? kind 'macro)
-                        (ei-macro-string ns nm
-                          (ei-timed "emit: emit-macro" (lambda () (ei-emit-top ir nm)))
-                          (ei-emit-meta ns (cdr f) #f) #f)
-                        (ei-timed "emit: emit-top" (lambda () (jolt-ce-emit-top ir)))))
-               (fqn (if (eq? kind 'macro) (string-append ns "/" nm) (dce-def-fqn ir)))
-               (refs (ei-timed "emit: dce-refs" (lambda () (dce-app-refs ir str)))))
-          (set! acc (cons (if fqn (dce-rec #f fqn refs str (dce-def-init-runs? ir)) (dce-rec-kept-in refs str ns)) acc)))))
+                               (lambda () (jolt-ce-analyze ctx (if macro? (car f) f)))))))
+              (jolt-check-build-node! node)
+              (set! acc (cons (make-ei-form node (and macro? nm) (and macro? (cdr f)) ctx
+                                            (jolt-current-source))
+                              acc)))))))
     (reverse acc)))
+
+(define (ei-emit-forms ns-name forms)
+  (let loop ((forms forms) (acc '()))
+    (if (null? forms)
+        (reverse acc)
+        (loop (cdr forms) (cons (ei-form-record ns-name (car forms)) acc)))))
+(define (ei-form-record ns f)
+  (jolt-current-source (ei-form-source f))
+  (let* ((macro (ei-form-macro f))
+         (ir (ei-timed "emit: run-passes"
+               (lambda () (jolt-ce-run-passes (ei-form-node f) (ei-form-ctx f) (ei-unit)))))
+         (str (if macro
+                  (ei-macro-string ns macro
+                    (ei-timed "emit: emit-macro" (lambda () (ei-emit-top ir macro)))
+                    (ei-emit-meta ns (ei-form-meta f) #f) #f)
+                  (ei-timed "emit: emit-top" (lambda () (jolt-ce-emit-top ir)))))
+         (fqn (if macro (string-append ns "/" macro) (dce-def-fqn ir)))
+         (refs (ei-timed "emit: dce-refs" (lambda () (dce-app-refs ir str)))))
+    (dce-rec-with-sites
+      (if fqn
+          (dce-rec #f fqn refs str (dce-def-init-runs? ir))
+          (dce-rec-kept-in refs str ns))
+      (dce-diagnostic-sites ir refs))))
 
 ;; Scheme string literal for a ns/name — uses the runtime's own writer
 ;; (printable ASCII identifiers only here).
@@ -704,7 +745,9 @@
         (cons "jolt.passes.types.annotations" "jolt-core/jolt/passes/types/annotations.clj")
         (cons "jolt.passes.types.check" "jolt-core/jolt/passes/types/check.clj")
         (cons "jolt.passes.types.records" "jolt-core/jolt/passes/types/records.clj")
+        (cons "jolt.passes.types.params" "jolt-core/jolt/passes/types/params.clj")
         (cons "jolt.passes.types.program" "jolt-core/jolt/passes/types/program.clj")
+        (cons "jolt.passes.types.impls" "jolt-core/jolt/passes/types/impls.clj")
         (cons "jolt.passes.types.fields" "jolt-core/jolt/passes/types/fields.clj")
         (cons "jolt.passes.types.explain" "jolt-core/jolt/passes/types/explain.clj")
         (cons "jolt.passes.types.narrow" "jolt-core/jolt/passes/types/narrow.clj")

@@ -773,7 +773,7 @@
         (when (jolt-truthy? (jolt-contains? seen k))
           (rdr-error-here* "java.lang.IllegalArgumentException"
                            (keyword "read" "duplicate-key")
-                           (string-append "Duplicate key: " (jolt-pr-str k))))
+                           (string-append "Duplicate key: " (java-string-of k))))
         (dupchk (cddr kvs) (pset-conj seen k)))))
   (let ((m (apply jolt-hash-map es)))
     (when (pair? es) (rdr-map-order-set! m es))
@@ -800,7 +800,7 @@
       (when (jolt-truthy? (jolt-contains? seen (car xs)))
         (rdr-error-here* "java.lang.IllegalArgumentException"
                          (keyword "read" "duplicate-key")
-                         (string-append "Duplicate key: " (jolt-pr-str (car xs)))))
+                         (string-append "Duplicate key: " (java-string-of (car xs)))))
       (dupchk (cdr xs) (pset-conj seen (car xs)))))
   (jolt-hash-map rdr-kw-jolt-type rdr-kw-jolt-set
                  rdr-kw-value (apply jolt-vector elems)))
@@ -1363,11 +1363,11 @@
    ((pvec? v)
     (apply jolt-list
            (jolt-symbol "clojure.core" "vector")
-           (map rdr-datafy (vector->list (pvec-v v)))))
+           (map-flat rdr-datafy (vector->list (pvec-v v)))))
    ((or (cseq? v) (empty-list-t? v))
     (apply jolt-list
            (jolt-symbol "clojure.core" "list")
-           (map rdr-datafy (seq->list v))))
+           (map-flat rdr-datafy (seq->list v))))
    ((or (keyword? v) (string? v) (number? v) (boolean? v) (jolt-nil? v) (char? v))
     v)                                   ; self-evaluating — as-is
    (else
@@ -1406,15 +1406,15 @@
                 => (lambda (mapf)
                      (if (pmap? form)
                          (list (mapf (rdr-form->data form)))
-                         (and ctor (list (apply ctor (map rdr-form->data (vector->list (pvec-v form)))))))))
+                         (and ctor (list (apply ctor (map-flat rdr-form->data (vector->list (pvec-v form)))))))))
                ((and ctor (pvec? form)
                      (hashtable-ref chez-deftype-tag-set (string-append ns "." simple) #f))
-                (list (apply ctor (map rdr-form->data (vector->list (pvec-v form))))))
+                (list (apply ctor (map-flat rdr-form->data (vector->list (pvec-v form))))))
                ;; No record or deftype by that name, but a host class: CtorReader
                ;; calls any class's constructor, so #java.util.Date[0] is a Date.
                ((and (not ctor) (pvec? form) (host-class-known? (string-append ns "." simple)))
                 (list (apply host-new (string-append ns "." simple)
-                             (map rdr-form->data (vector->list (pvec-v form))))))
+                             (map-flat rdr-form->data (vector->list (pvec-v form))))))
                (else #f)))))
 
 ;; A record literal's keys are keywords: CtorReader refuses any other key
@@ -1452,7 +1452,7 @@
       ((pvec? form)
        (rdr-mark-ctor-form
         (apply jolt-list (jolt-symbol ns (string-append "->" simple))
-               (map rdr-datafy (vector->list (pvec-v form))))))
+               (map-flat rdr-datafy (vector->list (pvec-v form))))))
       (else (jolt-throw (jolt-ex-info
                          (string-append "Unreadable constructor form: #" tok)
                          empty-pmap))))))
@@ -1850,7 +1850,7 @@
                                                               (jolt-str-render-one o))))
                          (else
                           (rdr-error s (+ i 1) (string-append "Invalid token: ##"
-                                                              (jolt-str-render-one o)))))
+                                                              (jolt-str-piece o)))))
                    j))))
       ((char=? c #\=)                    ; #=form read-eval: evaluate at READ time
        ;; The clojure reader's EvalReader, gated by *read-eval* (clj-uuid
@@ -1862,6 +1862,7 @@
          (rdr-error s i "EvalReader not allowed when *read-eval* is false."))
        (let-values (((form j) (rdr-read-form s (+ i 1) end)))
          (when (rdr-eof? form) (rdr-eof-error s i "EOF while reading"))
+         (note-compile-input! #f)
          (values (rdr-mark-eval-result (jolt-compile-eval-form form (chez-current-ns))) j)))
       ;; #?(...) / #?@(...) reader conditional. One with no branch for this
       ;; platform reads as nothing, so the read goes on to the next form, as #_
@@ -2531,7 +2532,7 @@
                ;; the real values do not, and the scanner discards these forms anyway.
                (when (and (not (rdr-scan-mode)) (jolt-truthy? (jolt-contains? s v)))
                  (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                                                  (string-append "Duplicate key: " (jolt-pr-str v)))))
+                                                  (string-append "Duplicate key: " (java-string-of v)))))
                (loop (fx+ i 1) (pset-conj s v)))))))
     ((pvec? x)
      (let-values (((items changed) (rdr-conv-each (vector->list (pvec-v x)))))

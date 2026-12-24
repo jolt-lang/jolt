@@ -52,11 +52,10 @@
         (char? v) "java.lang.Character"
         :else nil))
 
-;; The var a :var node names, or nil: a namespace a state image restored has vars
-;; and no registry entry, which find-var refuses.
-(defn- node-var [node]
-  (let [ns (symbol (str (:ns node)))]
-    (when (find-ns ns) (find-var (symbol (name ns) (str (:name node)))))))
+;; The var a :var node names, or nil. What is read off it is in the namespace
+;; cache's surface (loader.ss aot-var-types): find-var would count as a program's
+;; own compile-time read.
+(defn- node-var [node] (jolt.host/var-of (str (:ns node)) (str (:name node))))
 (defn- var-meta [node] (meta (node-var node)))
 ;; a call to a var that does not inline to a primitive: an Object, or the
 ;; var's :tag
@@ -139,7 +138,7 @@
 ;; :coerce an inlined typed param gets: a test and no call for a value already
 ;; of the kind). The body's arithmetic over the param is unchecked on the
 ;; strength of that entry coercion, so a recur that rebound it to anything else
-;; ran fl ops on a fixnum: a ClassCastException on Tier-0, an invalid memory
+;; ran fl ops on a fixnum: a ClassCastException interpreted, an invalid memory
 ;; reference once the fn was compiled. A literal of the kind needs no test.
 (defn recur-prim-args [ctx env args]
   (check-recur-prims! ctx env args)

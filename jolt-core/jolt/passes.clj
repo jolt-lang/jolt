@@ -225,6 +225,15 @@
       (stash-inline! ctx (:ns node) (:name node)
                      (when (:inline-token node) (stash-of node))))))
 
+(defn prepare-and-stash!
+  "The first step of run-passes, and all it leaves for later forms: the node the
+  passes start from, its body stashed for the call sites compiled after it. `jolt
+  build` runs it alone for a form whose emission it takes from its cache."
+  [node ctx]
+  (let [node (prepare-node node ctx)]
+    (stash-def! ctx node)
+    node))
+
 ;; The inference tail both optimizing modes share, over the already-optimized node.
 (defn- infer-optimized [unit opt]
   ;; a top-level def whose params the whole-program fixpoint typed gets
@@ -340,18 +349,17 @@
   ;; they must be the same object, or the record fold + inline fixpoint silently
   ;; degrade. build/emit-image and the gates all publish then pass the same unit.
   (when ir-validate? (report-ir! "analyze" node))
-  (let [node (prepare-node node ctx)]
-    (stash-def! ctx node)
-    (let [ir (cond
-               (inline-enabled? ctx) (optimize-inline node ctx unit)
-               (inference-enabled? ctx) (optimize-inference node ctx unit)
-               (guarded-inline? ctx) (pt :inline (fn [] (optimize-guarded node ctx unit)))
-               ;; Dev/normal: const-fold + string loops + numeric only
-               :else (pt :fold (fn [] (lower-string-loops (const-fold node) unit))))
-          result (pt :numeric (fn [] (numeric/annotate ir)))
-          ;; the open-world spine numbers protocol sites for the runtime
-          ;; specializer (#1861, jolt.passes.inline number-psites); last, so
-          ;; a site a splice copied in is numbered where it landed
-          result (if (guarded-inline? ctx) (number-psites result ctx) result)]
-      (when ir-validate? (report-ir! "passes" result))
-      result))))
+  (let [node (prepare-and-stash! node ctx)
+        ir (cond
+             (inline-enabled? ctx) (optimize-inline node ctx unit)
+             (inference-enabled? ctx) (optimize-inference node ctx unit)
+             (guarded-inline? ctx) (pt :inline (fn [] (optimize-guarded node ctx unit)))
+             ;; Dev/normal: const-fold + string loops + numeric only
+             :else (pt :fold (fn [] (lower-string-loops (const-fold node) unit))))
+        result (pt :numeric (fn [] (numeric/annotate ir)))
+        ;; the open-world spine numbers protocol sites for the runtime
+        ;; specializer (#1861, jolt.passes.inline number-psites); last, so
+        ;; a site a splice copied in is numbered where it landed
+        result (if (guarded-inline? ctx) (number-psites result ctx) result)]
+    (when ir-validate? (report-ir! "passes" result))
+    result)))

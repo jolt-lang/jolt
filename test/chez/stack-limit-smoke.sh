@@ -71,12 +71,12 @@ for v in abc -2 1.5g 12x offf; do
   if [ "$rc" != 0 ] && printf '%s' "$out" | grep -q "JOLT_STACK_LIMIT=$v is not valid"; then ok; else bad "invalid $v refused"; fi
 done
 
-# 6. The default is 64MB whatever the machine and with no heap ceiling, or 80% of
-#    the ceiling where that is less. The fallbacks under it (rlimits, RAM) are
+# 6. The default is an eighth of the heap ceiling, from 64MB to 1GB, and under 80%
+#    of a ceiling smaller than that. The fallbacks under it (rlimits, RAM) are
 #    pinned in stack-limit-test.ss.
-CAPB=67108864
-expect "JOLT_MAX_HEAP=1g -> 64MB" "^\\[$CAPB 1073741824\\]\$" limits JOLT_MAX_HEAP=1g
-expect "JOLT_MAX_HEAP=off -> 64MB" "^$CAPB\$" limit JOLT_MAX_HEAP=off
+expect "JOLT_MAX_HEAP=16g -> 1GB" '^\[1073741824 17179869184\]$' limits JOLT_MAX_HEAP=16g
+expect "JOLT_MAX_HEAP=4g -> 512MB" '^\[536870912 4294967296\]$' limits JOLT_MAX_HEAP=4g
+expect "JOLT_MAX_HEAP=384m -> 64MB" '^\[67108864 402653184\]$' limits JOLT_MAX_HEAP=384m
 expect "JOLT_MAX_HEAP=64m -> 80% of it" '^\[53687091 67108864\]$' limits JOLT_MAX_HEAP=64m
 expect "an explicit limit ignores the ceiling" '^\[134217728 1073741824\]$' limits JOLT_MAX_HEAP=1g JOLT_STACK_LIMIT=128m
 
@@ -84,7 +84,7 @@ expect "an explicit limit ignores the ceiling" '^\[134217728 1073741824\]$' limi
 #    policy, so JOLT_MAX_HEAP was ignored and a runaway grew until the kernel
 #    killed it (#2408).
 J=bin/jolt
-expect "source mode: the ceiling and the limit" "^\\[$CAPB 536870912\\]\$" limits JOLT_NO_DEVCACHE=1 JOLT_MAX_HEAP=512m
+expect "source mode: the ceiling and the limit" '^\[67108864 536870912\]$' limits JOLT_NO_DEVCACHE=1 JOLT_MAX_HEAP=512m
 expect "source mode: out of heap" '^oom ok$' oom JOLT_NO_DEVCACHE=1 JOLT_MAX_HEAP=512m JOLT_STACK_LIMIT=off
 
 echo "stacklimit: $pass passed, $fail failed"

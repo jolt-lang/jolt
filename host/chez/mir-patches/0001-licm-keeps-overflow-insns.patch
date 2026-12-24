@@ -1,0 +1,20 @@
+Do not hoist an overflow-checking insn out of its loop.
+
+ADDO, SUBO, MULO and the rest set the flags that the BO or BNO right after them
+reads. Loop-invariant code motion moved the insn to the preheader and left the
+branch in the loop, where it read whatever flags the insn before it had set, so
+(* n n) in a loop wrapped instead of raising "integer overflow".
+
+--- a/mir-gen.c
++++ b/mir-gen.c
+@@ -5355,7 +5355,9 @@
+       /* possible exception insns: */
+       || insn->code == MIR_DIV || insn->code == MIR_DIVS || insn->code == MIR_UDIV
+       || insn->code == MIR_UDIVS || insn->code == MIR_MOD || insn->code == MIR_MODS
+-      || insn->code == MIR_UMOD || insn->code == MIR_UMODS)
++      || insn->code == MIR_UMOD || insn->code == MIR_UMODS
++      /* the branch on overflow after the insn reads its flags: */
++      || MIR_overflow_insn_code_p (insn->code))
+     return FALSE;
+   for (size_t i = 0; i < insn->nops; i++) {
+     if (insn->ops[i].mode == MIR_OP_VAR_MEM) return FALSE;

@@ -27,6 +27,8 @@ on:
       - 'host/chez/remint.sh'
       - 'host/chez/chez-patches/**'
       - 'ci/apply-chez-patches.sh'
+      - 'host/chez/mir-patches/**'
+      - 'host/chez/mir-source.sh'
       - 'build/**'
       - '.gitmodules'
       - 'vendor/**'

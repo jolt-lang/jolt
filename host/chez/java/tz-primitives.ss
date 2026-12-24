@@ -455,15 +455,70 @@
                (consider! s2 #t)))
          best-dst?)))))
 
-(define (tzp-posix-eval rule epoch want-abbrev?)
-  (if (eq? (vector-ref rule 0) 'fixed)
-      (vector-ref rule (if want-abbrev? 2 1))
-      (if (tzp-posix-is-dst? rule epoch)
-          (vector-ref rule (if want-abbrev? 4 3))
-          (vector-ref rule (if want-abbrev? 2 1)))))
+;; The part of `epoch`'s year around it that has one offset, from FROM on, for the
+;; dates tzp-posix-is-dst? takes its fast path on; #f for others.
+(define (tzp-posix-stretch rule epoch from)
+  (let* ((std-off (vector-ref rule 1)) (dst-off (vector-ref rule 3))
+         (year (tzp-utc-year epoch)) (y-days (tzp-days-from-year year)) (y-leap (tzp-leap-year? year))
+         (y-start (* y-days 86400)) (y-end (* (+ y-days (if y-leap 366 365)) 86400))
+         (s (tzp-posix-trans-utc (vector-ref rule 5) y-days y-leap std-off))
+         (e (tzp-posix-trans-utc (vector-ref rule 6) y-days y-leap dst-off))
+         (lo (+ y-start 777600)) (hi (- y-end 777600))
+         (a (min s e)) (b (max s e)))
+    (and (< a b) (<= lo a) (< b hi) (<= lo epoch) (< epoch hi)
+         (let* ((inside? (and (<= a epoch) (< epoch b)))
+                (dst? (if (< s e) inside? (not inside?))))
+           (vector (max from (cond (inside? a) ((< epoch a) lo) (else b)))
+                   (- (cond (inside? b) ((< epoch a) a) (else hi)) 1)
+                   (if dst? dst-off std-off))))))
 
-;; Binary TZif parser. Returns #(trans t-offs t-abbrevs init-off init-abbrev posix-rule)
-;; or #f if the bytevector is not a supported, well-formed TZif file.
+;; The slots of a parsed zone (below) that have a value per transition.
+(define tzp-entry-offs 1)
+(define tzp-entry-abbrevs 2)
+(define tzp-entry-saves 6)
+(define (tzp-posix-eval rule epoch slot)  ; SLOT: an entry's, as tzp-tzif-query's
+  (let ((dst? (and (not (eq? (vector-ref rule 0) 'fixed)) (tzp-posix-is-dst? rule epoch))))
+    (cond ((fx=? slot tzp-entry-offs) (vector-ref rule (if dst? 3 1)))
+          ((fx=? slot tzp-entry-abbrevs) (vector-ref rule (if dst? 4 2)))
+          ((eq? (vector-ref rule 0) 'fixed) 0)
+          ;; Dublin's daylight time is the winter, an hour behind its standard
+          ;; time; the JDK has it the usual way round
+          (else (let ((saved (- (vector-ref rule 3) (vector-ref rule 1))))
+                  (if dst? (max 0 saved) (max 0 (- saved))))))))
+
+;; How much of each stretch's offset is daylight time, from TZif's flag for it: what
+;; the offset has over the standard time before it or, where that changed too and it
+;; makes an hour, after it. A stretch flagged daylight that is behind its neighbours
+;; (Dublin's and Prague's winters, Morocco's Ramadan) is standard time to the JDK, and
+;; the neighbours are daylight time.
+(define (tzp-daylight-saves trans offs dst? init-off init-dst?)
+  (let* ((n (vector-length trans)) (saves (make-vector n 0)))
+    (define (before i)                    ; the standard offset last kept | #f
+      (cond ((fx<? i 0) (and (not init-dst?) init-off))
+            ((vector-ref dst? i) (before (fx- i 1)))
+            (else (vector-ref offs i))))
+    (define (after i)
+      (cond ((fx=? i n) #f)
+            ((vector-ref dst? i) (after (fx+ i 1)))
+            (else (vector-ref offs i))))
+    (define (neighbour! i off)
+      (when (and (fx>=? i 0) (fx<? (fx+ i 1) n) (not (vector-ref dst? i))
+                 (> (vector-ref offs i) off))
+        (vector-set! saves i (- (vector-ref offs i) off))))
+    (do ((i 0 (fx+ i 1))) ((fx=? i n) saves)
+      (when (vector-ref dst? i)
+        (let* ((off (vector-ref offs i)) (b (before (fx- i 1))) (a (after (fx+ i 1))))
+          (cond ((and a (= (- off a) 3600)) (vector-set! saves i 3600))
+                ((and b (> off b)) (vector-set! saves i (- off b)))
+                ((and a (> off a)) (vector-set! saves i (- off a)))
+                ((or (and b (< off b)) (and a (< off a)))
+                 (neighbour! (fx- i 1) off)
+                 (neighbour! (fx+ i 1) off))))))))
+
+;; Binary TZif parser. Returns
+;;   #(trans t-offs t-abbrevs init-off init-abbrev posix-rule t-saves init-save)
+;; or #f if the bytevector is not a supported, well-formed TZif file. A save is
+;; how much of the offset is daylight time.
 (define (tzp-tzif-magic? bv off)
   (and (fx=? (bytevector-u8-ref bv off) #x54)
        (fx=? (bytevector-u8-ref bv (fx+ off 1)) #x5A)
@@ -501,6 +556,7 @@
                 (<= block-end len)
                 (let ((type-offs   (make-vector typecnt 0))
                       (type-abbrevs (make-vector typecnt ""))
+                      (type-dst? (make-vector typecnt #f))
                       (first-std-idx #f))
                   ;; Parse ttinfo table and NUL-terminated abbreviations.
                   (let tloop ((k 0))
@@ -511,11 +567,15 @@
                               (init-ab  (vector-ref type-abbrevs init-idx))
                               (trans    (make-vector timecnt 0))
                               (t-offs   (make-vector timecnt 0))
-                              (t-abs    (make-vector timecnt "")))
+                              (t-abs    (make-vector timecnt ""))
+                              (t-dst?   (make-vector timecnt #f)))
                          (let xloop ((i 0))
                            (cond
                              ((fx=? i timecnt)
-                              (vector trans t-offs t-abs init-off init-ab footer-rule))
+                              (vector trans t-offs t-abs init-off init-ab footer-rule
+                                      (tzp-daylight-saves trans t-offs t-dst? init-off
+                                                          (vector-ref type-dst? init-idx))
+                                      0))
                              (else
                               (let ((t (if wide?
                                            (tzp-tzif-s64 bv (+ trans-off (* i 8)))
@@ -527,6 +587,7 @@
                                        (vector-set! trans i t)
                                        (vector-set! t-offs i (vector-ref type-offs ti))
                                        (vector-set! t-abs i (vector-ref type-abbrevs ti))
+                                       (vector-set! t-dst? i (vector-ref type-dst? ti))
                                        (xloop (fx+ i 1))))))))))
                       (else
                        (let* ((base (+ tt-off (* k 6)))
@@ -544,6 +605,7 @@
                                             (sbv (make-bytevector slen)))
                                        (bytevector-copy! bv start sbv 0 slen)
                                        (vector-set! type-offs k utoff)
+                                       (vector-set! type-dst? k (not (fx=? isdst 0)))
                                        (vector-set! type-abbrevs k (utf8->string sbv))
                                        (when (and (not first-std-idx) (fx=? isdst 0))
                                          (set! first-std-idx k))
@@ -985,7 +1047,7 @@
          => (lambda (z) (tzp-fixed-entry (tzp-parse-posix-tz (cdr z)))))
         (else (tzp-systemv-entry zone))))
 (define (tzp-fixed-entry rule)
-  (vector '#() '#() '#() (vector-ref rule 1) (vector-ref rule 2) rule))
+  (vector '#() '#() '#() (vector-ref rule 1) (vector-ref rule 2) rule '#() 0))
 ;; No host has a file for a SystemV zone: System V's rules, from 1900 on, for the
 ;; hours and letters in the name (SystemV/EST5EDT). Daylight time ran from the last
 ;; Sunday of April to the last of October but for the two years the US moved it.
@@ -998,9 +1060,10 @@
               (off (vector-ref usual 1)) (ab (vector-ref usual 2)))
          (if (not daylight?)
              (tzp-fixed-entry usual)
-             (let loop ((y 1975) (trans '()) (offs '()) (abs '()))
+             (let loop ((y 1975) (trans '()) (offs '()) (abs '()) (saves '()))
                (if (fx<? y 1900)
-                   (vector (list->vector trans) (list->vector offs) (list->vector abs) off ab usual)
+                   (vector (list->vector trans) (list->vector offs) (list->vector abs) off ab usual
+                           (list->vector saves) 0)
                    (let ((r (case y ((1974) (rule "M1.1.0,M11.5.0")) ((1975) (rule "M2.5.0,M10.5.0")) (else usual)))
                          (days (tzp-days-from-year y)) (leap? (tzp-leap-year? y))
                          (dst (vector-ref usual 3)))
@@ -1008,7 +1071,8 @@
                            (cons* (tzp-posix-trans-utc (vector-ref r 5) days leap? off)
                                   (tzp-posix-trans-utc (vector-ref r 6) days leap? dst) trans)
                            (cons* dst off offs)
-                           (cons* (vector-ref usual 4) ab abs)))))))))
+                           (cons* (vector-ref usual 4) ab abs)
+                           (cons* (- dst off) 0 saves)))))))))
 
 (define (tzp-tzif-lookup-entry zone)
   (and (string? zone)
@@ -1056,48 +1120,27 @@
                          (set! tzp-tzif-snap next))
                        #f)))))))))))
 
-;; Evaluate a parsed TZif entry at exact integer `epoch`.
-;; When want-abbrev? is #f, returns integer offset (seconds east of UTC) or #f.
-;; When want-abbrev? is #t, returns non-empty abbreviation string or #f.
-(define (tzp-tzif-query entry epoch want-abbrev?)
+;; What a parsed TZif entry has in SLOT (tzp-entry-offs, -abbrevs or -saves) at
+;; exact integer `epoch`, or #f where only the unparseable footer would say.
+(define (tzp-tzif-query entry epoch slot)
   (let* ((trans (vector-ref entry 0))
          (n     (vector-length trans))
          (rule  (vector-ref entry 5)))
-    (define (post-result fallback-idx)
-      (cond
-        ((vector? rule)
-         (let ((res (tzp-posix-eval rule epoch want-abbrev?)))
-           (if want-abbrev?
-               (and (string? res) (fx>? (string-length res) 0) res)
-               res)))
-        ((eq? rule 'unsupported) #f)
-        (fallback-idx
-         (let ((res (vector-ref (vector-ref entry (if want-abbrev? 2 1)) fallback-idx)))
-           (if want-abbrev?
-               (and (string? res) (fx>? (string-length res) 0) res)
-               res)))
-        (else
-         (let ((res (vector-ref entry (if want-abbrev? 4 3))))
-           (if want-abbrev?
-               (and (string? res) (fx>? (string-length res) 0) res)
-               res)))))
+    (define (initial)
+      (vector-ref entry (cond ((fx=? slot tzp-entry-offs) 3) ((fx=? slot tzp-entry-abbrevs) 4) (else 7))))
     (cond
-      ((fx=? n 0) (post-result #f))
-      ((< epoch (vector-ref trans 0))
-       (let ((res (vector-ref entry (if want-abbrev? 4 3))))
-         (if want-abbrev?
-             (and (string? res) (fx>? (string-length res) 0) res)
-             res)))
-      ((>= epoch (vector-ref trans (fx- n 1)))
-       (post-result (fx- n 1)))
+      ((and (fx>? n 0) (< epoch (vector-ref trans 0))) (initial))
+      ((or (fx=? n 0) (>= epoch (vector-ref trans (fx- n 1))))
+       (cond
+         ((vector? rule) (tzp-posix-eval rule epoch slot))
+         ((eq? rule 'unsupported) #f)
+         ((fx=? n 0) (initial))
+         (else (vector-ref (vector-ref entry slot) (fx- n 1)))))
       (else
        ;; Binary search: invariant trans[lo] <= epoch < trans[hi], lo < hi.
        (let loop ((lo 0) (hi (fx- n 1)))
          (if (fx=? (fx+ lo 1) hi)
-             (let ((res (vector-ref (vector-ref entry (if want-abbrev? 2 1)) lo)))
-               (if want-abbrev?
-                   (and (string? res) (fx>? (string-length res) 0) res)
-                   res))
+             (vector-ref (vector-ref entry slot) lo)
              (let ((mid (fxarithmetic-shift-right (fx+ lo hi) 1)))
                (if (< epoch (vector-ref trans mid))
                    (loop lo mid)
@@ -1106,12 +1149,20 @@
 (define (tzp-tzif-offset zone epoch)
   (and (integer? epoch) (exact? epoch)
        (let ((entry (tzp-tzif-lookup-entry zone)))
-         (and entry (tzp-tzif-query entry epoch #f)))))
+         (and entry (tzp-tzif-query entry epoch tzp-entry-offs)))))
 
 (define (tzp-tzif-abbrev zone epoch)
   (and (integer? epoch) (exact? epoch)
        (let ((entry (tzp-tzif-lookup-entry zone)))
-         (and entry (tzp-tzif-query entry epoch #t)))))
+         (and entry
+              (let ((a (tzp-tzif-query entry epoch tzp-entry-abbrevs)))
+                (and (string? a) (fx>? (string-length a) 0) a))))))
+
+;; The seconds of daylight time in the zone's offset at `epoch`, or #f with no TZif
+;; data for it.
+(define (tzp-tz-save zone epoch)
+  (let ((entry (tzp-tzif-lookup-entry zone)))
+    (and entry (tzp-tzif-query entry epoch tzp-entry-saves))))
 
 ;; Memo over the libc fallback probe (used only when no TZif file is available,
 ;; e.g. custom POSIX TZ strings or systems without /usr/share/zoneinfo).
@@ -1147,6 +1198,32 @@
 
 (define (tzp-tz-offset zone epoch)
   (and tzp-tz-usable? (tzp-offset-raw zone epoch)))
+
+;; #(from to offset), both ends included: the stretch around `epoch` between two steps
+;; of the zone's TZif data. #f with no data, and near a new year under a footer rule.
+(define tzp-always-from (- (expt 2 58)))
+(define tzp-always-to (expt 2 58))
+(define (tzp-tz-stretch zone epoch)
+  (let ((entry (and tzp-tz-usable? (fixnum? epoch) (< tzp-always-from epoch tzp-always-to)
+                    (tzp-tzif-lookup-entry zone))))
+    (and entry
+         (let* ((trans (vector-ref entry 0)) (offs (vector-ref entry tzp-entry-offs))
+                (n (vector-length trans)) (rule (vector-ref entry 5)))
+           (cond
+             ((and (fx>? n 0) (< epoch (vector-ref trans 0)))
+              (vector tzp-always-from (- (vector-ref trans 0) 1) (vector-ref entry 3)))
+             ((or (fx=? n 0) (>= epoch (vector-ref trans (fx- n 1))))
+              (let ((from (if (fx=? n 0) tzp-always-from (vector-ref trans (fx- n 1)))))
+                (cond
+                  ((not (vector? rule)) #f)
+                  ((eq? (vector-ref rule 0) 'fixed) (vector from tzp-always-to (vector-ref rule 1)))
+                  (else (tzp-posix-stretch rule epoch from)))))
+             (else
+              (let loop ((lo 0) (hi (fx- n 1)))
+                (if (fx=? (fx+ lo 1) hi)
+                    (vector (vector-ref trans lo) (- (vector-ref trans hi) 1) (vector-ref offs lo))
+                    (let ((mid (fxarithmetic-shift-right (fx+ lo hi) 1)))
+                      (if (< epoch (vector-ref trans mid)) (loop lo mid) (loop mid hi)))))))))))
 
 ;; The zone's abbreviation at an instant ("EST", "BST", "JST"): direct TZif
 ;; lookup when available, falling back to strftime %Z under tzp-in-zone.

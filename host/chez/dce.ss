@@ -40,6 +40,17 @@
       (let ((ns (dce-rec-origin-ns r)))
         (if ns (string-append "<a top-level form in " ns ">") "<form>"))))
 (define (dce-rec-gate-ns r) (vector-ref r 5))
+;; R with SITES, where its form makes the refs a diagnostic names: an alist of
+;; ref to "file:line:col" (dce-diagnostic-sites).
+(define (dce-rec-with-sites r sites)
+  (if (null? sites)
+      r
+      (vector (dce-rec-keep? r) (dce-rec-fqn r) (dce-rec-refs r) (dce-rec-str r)
+              (dce-rec-init-runs? r) (dce-rec-gate-ns r) (dce-rec-origin-ns r) sites)))
+;; REF as a diagnostic about R shows it, with its position when that is known.
+(define (dce-rec-show-ref r ref)
+  (let ((site (and (fx> (vector-length r) 7) (assoc ref (vector-ref r 7)))))
+    (if site (string-append ref " (" (cdr site) ")") ref)))
 (define (dce-rec-init-runs? r) (vector-ref r 4))
 (define (dce-rec-keep? r) (vector-ref r 0))
 (define (dce-rec-fqn r)   (vector-ref r 1))
@@ -884,7 +895,7 @@
                           (when (and (hashtable-ref bail-ht ref #f)
                                      (or (not allowed?) (blocks? ref)))
                             (set! bail #t)
-                            (let ((pair (cons (dce-rec-label r) ref)))
+                            (let ((pair (cons (dce-rec-label r) (dce-rec-show-ref r ref))))
                               (when (and (< (length why) 6) (not (member pair why)))
                                 (set! why (cons pair why))))
                             (when (and hintable? (not (member fqn hint)))
@@ -898,12 +909,44 @@
                                      (not (and allowed? (string=? ref dce-dynamic-load-ref))))
                             (set! needs-compiler #t)
                             ;; named in the shake's diagnostic, like a bail's why
-                            (let ((pair (cons (dce-rec-label r) ref)))
+                            (let ((pair (cons (dce-rec-label r) (dce-rec-show-ref r ref))))
                               (when (and (< (length compile-why) 6) (not (member pair compile-why)))
                                 (set! compile-why (cons pair compile-why))))))
                         refs)))))
       records)
     (values bail (reverse why) (reverse hint) needs-compiler (reverse compile-why))))
+
+;; Where NODE references REF: the position of the innermost node around the first
+;; reference that has one, as "file:line:col", else OUTER.
+(define dce-kw-pos    (keyword #f "pos"))
+(define dce-kw-file   (keyword #f "file"))
+(define dce-kw-line   (keyword #f "line"))
+(define dce-kw-column (keyword #f "column"))
+(define (dce-show-pos pos)
+  (let ((line (jolt-get pos dce-kw-line)) (col (jolt-get pos dce-kw-column))
+        (file (jolt-get pos dce-kw-file)))
+    (and (number? line) (string? file)
+         (string-append file ":" (number->string line)
+                        (if (number? col) (string-append ":" (number->string col)) "")))))
+(define (dce-ref-site node ref outer)
+  (let ((here (or (dce-show-pos (jolt-get node dce-kw-pos)) outer))
+        (child (dce-reduce-children
+                 (lambda (found c)
+                   (or found (and (member ref (dce-collect-refs '() c)) c)))
+                 #f node)))
+    (if child (dce-ref-site child ref here) here)))
+;; The sites of the refs a diagnostic can name, among REFS of the form NODE.
+(define dce-diagnostic-refs
+  (let ((ht (make-hashtable string-hash string=?)))
+    (for-each (lambda (r) (hashtable-set! ht r #t)) (append dce-bail-refs dce-compile-refs))
+    ht))
+(define (dce-diagnostic-sites node refs)
+  (fold-left (lambda (acc ref)
+               (let ((site (and (hashtable-ref dce-diagnostic-refs ref #f)
+                                (not (assoc ref acc))
+                                (dce-ref-site node ref #f))))
+                 (if site (cons (cons ref site) acc) acc)))
+             '() refs))
 
 ;; --- whole-program inference input -------------------------------------------
 ;; A --tree-shake build drops the defs nothing reaches, so their calls must not
@@ -1021,7 +1064,11 @@
           (if m (cons (car acc) (cons m (cdr acc))) (opened fqn acc)))))
   (let* ((op (jolt-get node dce-kw-op))
          (f (and (eq? op dce-kw-invoke) (jolt-get node dce-kw-fn)))
-         (fqn (if f (and (not (jolt-nil? f)) (named f)) (named node)))
+         ;; ((.findInternedVar ns 'x) 3): what the outer call calls is what the
+         ;; host call answers, so its arguments name nothing
+         (fqn (cond ((not f) (named node))
+                    ((or (jolt-nil? f) (eq? (jolt-get f dce-kw-op) dce-kw-host-call)) #f)
+                    (else (named f))))
          (kind (and fqn (dce-wp-by-name-kind fqn))))
     (cond
       ;; the callee is judged with its arguments, so only they are walked
@@ -1049,7 +1096,7 @@
 ;; What the calls by name the program can run mean for inference: (values OPEN
 ;; ESCAPES). OPEN is (def . fqn) for the first call that can reach any fn, or #f;
 ;; ESCAPES the defs of NODES called where the fixpoint cannot see it: by a literal
-;; name, or by a runtime shim. A def only a literal name reaches runs as well, so
+;; name, by a runtime shim, or, ENTRY-MAIN, by the launcher with the argv. A def only a literal name reaches runs as well, so
 ;; its own calls count, to a fixpoint; a def nothing reaches counts for nothing. A
 ;; prelude def is opaque here: one that runs code (clojure.main/repl) is open, and
 ;; those that only look a name up (clojure.repl/dir-fn) call nothing they find.
@@ -1068,7 +1115,12 @@
                     ((dce-rec-reached? (car rs) runs)
                      (let ((v (dce-wp-sites (cons #f matchers) (car ns))))
                        (if (car v)
-                           (values (cons (dce-rec-label (car rs)) (car v)) '())
+                           (values (cons (dce-rec-label (car rs))
+                                         (dce-rec-show-ref
+                                           (dce-rec-with-sites (car rs)
+                                             (dce-diagnostic-sites (car ns) (list (car v))))
+                                           (car v)))
+                                   '())
                            (loop (cdr ns) (cdr rs) (cdr v)))))
                     (else (loop (cdr ns) (cdr rs) matchers)))))))
     (let loop ((named '()))
@@ -1082,7 +1134,9 @@
                                    (exists (lambda (m) (m ns name)) matchers)))
                                keys)))
               (if (= (length now) (length named))
-                  (values #f (append (filter (lambda (k) (hashtable-ref dce-shim-called k #f)) keys)
+                  (values #f (append (filter (lambda (k) (or (equal? k entry-main)
+                                                             (hashtable-ref dce-shim-called k #f)))
+                                             keys)
                                      now))
                   (loop now))))))))
 (define (dce-wp-opens? fqn) (eq? (dce-wp-by-name-kind fqn) 'open))

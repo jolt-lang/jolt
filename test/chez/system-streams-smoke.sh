@@ -354,6 +354,130 @@ if command -v python3 >/dev/null 2>&1 && ptyrun '' sh -c 'test -t 0 && test -t 1
 else
   echo "SKIP: (t3-t8) no python3 pty to run System/console under a terminal"
 fi
+
+# --- (u) a prompt shows before the program waits ------------------------------
+# System/out writes through on the JVM, so (.print System/out "name> ") is on
+# the screen while the program reads the answer. jolt kept it in the buffer until
+# a newline or a flush. Now a terminal shows each write at once, and a read of
+# standard input first writes out what a pipe or file has not been sent.
+#
+# dialog.py <pty|pipe> <expect=reply>... -- <cmd...> runs cmd and waits for each
+# expected text in turn, replying on its stdin, or by making a file for a reply
+# written @path; one ending in \c is sent without its newline. It answers "ok", or the first text that never came: the program
+# is still waiting for the reply then, so what it holds back cannot arrive late.
+# The 30 s only bounds the failing case.
+cat > "$pty_dir/dialog.py" <<'PY'
+import os, pty, select, signal, subprocess, sys, time
+mode, sep = sys.argv[1], sys.argv.index('--')
+steps, cmd = [s.split('=', 1) for s in sys.argv[2:sep]], sys.argv[sep + 1:]
+if mode == 'pty':
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp(cmd[0], cmd)
+    outs, inp = [fd], fd
+else:
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    pid, outs, inp = p.pid, [p.stdout.fileno(), p.stderr.fileno()], p.stdin.fileno()
+out, verdict = b'', 'ok'
+for text, reply in steps:
+    deadline = time.time() + 30
+    while text.encode() not in out and time.time() < deadline and outs:
+        for r in select.select(outs, [], [], 0.2)[0]:
+            try:
+                b = os.read(r, 4096)
+            except OSError:
+                b = b''
+            if not b:
+                outs.remove(r)
+            out += b
+    if text.encode() not in out:
+        verdict = 'held: ' + text
+        break
+    out = out.split(text.encode(), 1)[1]
+    if reply.startswith('@'):
+        open(reply[1:], 'w').close()
+    elif reply:
+        os.write(inp, reply[:-2].encode() if reply.endswith('\\c') else reply.encode() + b'\n')
+if verdict != 'ok':
+    os.kill(pid, signal.SIGKILL)
+print(verdict)
+PY
+dialog() { JOLT_QUIET=1 python3 -I "$pty_dir/dialog.py" "$@" 2>/dev/null; }
+# Each write is followed by a wait for a file, never by a read of stdin.
+cat > "$pty_dir/writes.clj" <<'CLJ'
+(let [dir (first *command-line-args*)
+      shown (fn [k] (while (not (.exists (java.io.File. (str dir "/" k)))) (Thread/sleep 5)))]
+  (.print System/out "<print>") (shown "a")
+  (.write System/out "<write>") (shown "b")
+  (.printf System/out "<%s>" (object-array ["printf"])) (shown "c")
+  (.append System/out "<append>") (shown "d")
+  (.write System/out 35) (shown "e")
+  (.print System/err "<err>") (shown "f")
+  (.append System/err "<err-append>") (shown "g")
+  ;; past a capture, and through System/setOut and back
+  (with-out-str (.print System/out "<captured>") (shown "h"))
+  (let [out System/out b (java.io.ByteArrayOutputStream.)]
+    (System/setOut (java.io.PrintStream. b))
+    (.print System/out "elsewhere")
+    (System/setOut out)
+    (.print System/out (str "<" b ">")) (shown "i"))
+  (binding [*out* *err*] (.print System/out "<bound>") (shown "j")))
+CLJ
+# Every way in to standard input, each after a prompt on System/out.
+cat > "$pty_dir/reads.clj" <<'CLJ'
+(defn ask [q] (.print System/out q))
+(ask "read-line>") (read-line)
+(ask "in-read>") (while (not= 10 (.read System/in)))
+(ask "region>") (.read System/in (byte-array 64))
+(let [r (java.io.BufferedReader. (java.io.InputStreamReader. System/in))]
+  (ask "reader>") (.readLine r))
+(ask "*in*>") (while (not= 10 (.read *in*)))
+(let [b (java.io.BufferedInputStream. System/in)]
+  (.mark b 8)
+  (ask "buffered>") (.read b (byte-array 64))
+  (ask "marked>") (.read b (byte-array 64)))
+(ask "bytes>") (.readNBytes System/in 4)
+(.print System/err "err>") (read-line)
+(ask "future>") @(future (read-line))
+(ask "end>") (slurp System/in)
+CLJ
+if command -v python3 >/dev/null 2>&1; then
+  reads="read-line>=a in-read>=b region>=c reader>=d *in*>=e buffered>=f marked>=g bytes>=hij err>=k future>=l end>="
+  if ptyrun '' sh -c 'test -t 0 && test -t 1 && echo pty-ok' | grep -q pty-ok; then
+    check u1 "$(dialog pty "<print>=@$pty_dir/a" "<write>=@$pty_dir/b" "<printf>=@$pty_dir/c" \
+      "<append>=@$pty_dir/d" "#=@$pty_dir/e" "<err>=@$pty_dir/f" "<err-append>=@$pty_dir/g" \
+      "<captured>=@$pty_dir/h" "<elsewhere>=@$pty_dir/i" "<bound>=@$pty_dir/j" \
+      -- "$jolt" "$pty_dir/writes.clj" "$pty_dir")" "ok"
+    set -f
+    check u2 "$(dialog pty $reads -- "$jolt" "$pty_dir/reads.clj")" "ok"
+    set +f
+    # a write shows while another thread, then a fiber, waits in a read
+    check u7 "$(dialog pty "late>=x" "fiber>=y" -- "$jolt" -e "(do (require '[jolt.fibers :as f])
+      (future (Thread/sleep 300) (.print System/out \"late>\")) (read-line)
+      (let [r (f/spawn (fn [] (read-line)))]
+        (f/spawn (fn [] (Thread/sleep 300) (.print System/out \"fiber>\"))) (f/join r)))")" "ok"
+  else
+    echo "SKIP: (u1-u2, u7) no python3 pty to run a prompt under a terminal"
+  fi
+  set -f
+  check u3 "$(dialog pipe $reads -- "$jolt" "$pty_dir/reads.clj")" "ok"
+  set +f
+  # the prompt goes out even when part of what is read has already arrived
+  check u4 "$(dialog pipe 'one>=xy\c' 'two>=zxy\c' 'three>=z' -- "$jolt" -e '(do (.print System/out "one>") (.read System/in) (.print System/out "two>") (.read System/in) (.read System/in) (.read System/in) (.print System/out "three>") (.readNBytes System/in 3))')" "ok"
+else
+  echo "SKIP: (u1-u4) no python3 to hold a dialog with a program"
+fi
+# A thread stuck writing to a full pipe holds stdout's lock. A read of standard
+# input must not wait for it: here the reader of the pipe drains it only once the
+# program has read its line.
+printf 'line\n' | JOLT_QUIET=1 "$jolt" -e "(do (future (.print System/out (apply str (repeat 300000 \\x))))
+  (Thread/sleep 500) (read-line) (spit \"$pty_dir/read\" \"\") (System/exit 0))" 2>/dev/null |
+  { i=0; while [ ! -e "$pty_dir/read" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+    [ -e "$pty_dir/read" ] && echo ok > "$pty_dir/stuck"; cat >/dev/null; } || true
+check u5 "$(cat "$pty_dir/stuck" 2>/dev/null)" "ok"
+# System/in closed is the JVM's IOException, by every way in
+check u6 "$(run '(do (.close System/in) (println (pr-str (mapv (fn [f] (try (f) (catch java.io.IOException e (.getMessage e)))) [read-line #(.read *in*) #(slurp System/in) #(clojure.java.io/copy System/in (java.io.ByteArrayOutputStream.))]))))' 'x')" \
+  '["Stream closed" "Stream closed" "Stream closed" "Stream closed"]'
 rm -rf "$pty_dir"
 
 # --- (io/reader path) streams the file, it does not slurp it (jolt-0nk) -------

@@ -127,7 +127,11 @@
                 ;; run-script! is the one that loads a FILE (a script, a `run
                 ;; FILE`, an alias's :main-opts), so it sits directly under the
                 ;; program's own frames on every script trace.
-                "cmd-run" "run-script!" "load-jolt-file*" "jolt-cli-run"))
+                "cmd-run" "run-script!" "load-jolt-file*" "jolt-cli-run"
+                ;; the namespace cache's, between a namespace and its requirer
+                "aot-compile-namespace" "aot-safe-load-or-recompile"
+                "aot-load-compiled" "aot-replay-forms" "ldr-load-body"
+                "ns-require+use" "do-load-binary"))
     h))
 ;; The `jolt-` prefix rule is also what BOUNDS A FIBER BACKTRACE, which is not
 ;; obvious from here. A throw inside a go body has the whole scheduler below it
@@ -153,8 +157,7 @@
   (or (hashtable-ref srcreg-plumbing-names nm #f)
       (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\$))
       (and (fx>=? (string-length nm) 5) (string=? (substring nm 0 5) "jolt-"))
-      (and (fx>=? (string-length nm) 4) (string=? (substring nm 0 4) "rdr-"))
-      (and (fx>=? (string-length nm) 3) (string=? (substring nm 0 3) "t0-"))))
+      (and (fx>=? (string-length nm) 4) (string=? (substring nm 0 4) "rdr-"))))
 
 ;; An inspector message that may return ZERO values (e.g. 'source-path when a
 ;; frame carries no source) — read it as one value or #f. `guard` alone cannot

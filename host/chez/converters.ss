@@ -115,6 +115,12 @@
 ;; that hook only ever answers for a record, so a string can skip
 ;; it and the type cond behind it: strings are most of what str is handed.
 (define (jolt-str-piece v) (if (string? v) v (jolt-str-one v)))
+;; String.valueOf(Object): "null" for nil, else its toString. The java layer
+;; renders a value through this or jolt-str-piece ("" for nil), never through
+;; jolt-str-render-one, whose collections print as print does, strings bare
+;; (the strrender gate).
+(define (java-string-of v)
+  (cond ((string? v) v) ((fixnum? v) (jolt-fixnum->string v)) ((jolt-nil? v) "null") (else (jolt-str-one v))))
 ;; Fixed entries for two and three arguments — the arities library code
 ;; actually writes — build the result in one string-append with no rest list,
 ;; no accumulator and no reverse. The variadic entry keeps its shape. Measured
@@ -321,7 +327,7 @@
     ;; built stands in for the JVM's transient when the reduce answers something
     ;; else.
     ((iface-method coll "reduce" 3)
-     (let* ((fm (make-fun-mat fun-items->pvec empty-pvec #f))
+     (let* ((fm (make-fun-mat fun-items->pvec empty-pvec #f #f))
             (step (fun-step fm into-fun-identity jolt-conj!))
             (init (make-fun-pending fm))
             (last init)
@@ -330,7 +336,8 @@
         (cond ((fun-transient? r) r)
               ((and (jolt-reduced? r) (fun-transient? (jolt-reduced-val r))) (jolt-reduced-val r))
               (else last)))))
-    ((or (cseq? coll) (jolt-lazyseq? coll)) (make-pvec (list->vector (seq->list coll))))
+    ((cseqn? coll) (make-pvec (cseqn->vector coll)))
+    ((or (cseq? coll) (jolt-lazyseq? coll)) (runs->pvec (seq-gather-runs (jolt-seq coll))))
     (else (check-to-array coll) (make-pvec (list->vector (seq->list coll))))))
 ;; RT.toArray's refusal, which vec and to-array make of a value they cannot walk.
 (define (check-to-array coll)

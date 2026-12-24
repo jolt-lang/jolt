@@ -56,13 +56,13 @@
 ;; back as Vec3 — not :any — which is what lets nested-record code prove its reads.
 ;; Depth-bounded so a self/cyclic-referencing record type can't loop.
 (declare record-type-from-entry)
-;; the type a field reads back as. A declared coercible ^double hint always wins
-;; (the ctor coerces the arg to a flonum). A declared ^Record hint recurses. An
+;; the type a field reads back as. A declared ^double or ^long hint always wins
+;; (the ctor casts the arg). A declared ^Record hint recurses. An
 ;; UNTAGGED field takes the inferred ctor-arg join from the unit lean field types (or :any).
 ;;
 ;; The scalar tags arrive already normalized by chez-resolve-field-tag
-;; (host/chez/records.ss): "double", "num" (which is also where ^long lands),
-;; "str" and "kw". A tag that is none of those is a record type name to recurse
+;; (host/chez/records.ss): "double", "long" (:num, the lattice having no long),
+;; "num", "str" and "kw". A tag that is none of those is a record type name to recurse
 ;; into. The point of "str"/"kw" is that a field read now carries its declared
 ;; type to the interop path — (.length (:nm p)) on a ^String field emits the
 ;; string native with no runtime string? test. Declared, not proven: the
@@ -71,7 +71,7 @@
   (cond
     (<= depth 0) :any
     (= tag "double") :double
-    (= tag "num") :num
+    (or (= tag "num") (= tag "long")) :num
     (= tag "str") (decl :str)
     (= tag "kw") (decl :kw)
     (some? tag) (let [e (get shapes tag)]

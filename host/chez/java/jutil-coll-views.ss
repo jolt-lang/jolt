@@ -402,7 +402,7 @@
   ;; (k . v) pairs of any map value
   (if (hm-hashmap? x)
       (hm-pairs-ordered x)
-      (map (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (seq->list (jolt-seq x)))))
+      (map-flat (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (seq->list (jolt-seq x)))))
 (define (map-value? x) (or (hm-hashmap? x) (jolt-map? x) (eq? (jutil-coll-kind x) 'map)))
 (define (ihm-equals? m o)
   (or (eq? m o)
@@ -640,7 +640,7 @@
   (list name argc (lambda (self . _) (throw-jvm 'UnsupportedOperationException name))))
 (define (abs-elems self) (seq->list (jolt-seq (record-method-dispatch self "iterator" jolt-nil))))
 (define (abs-elem-str self x map?)
-  (cond ((eq? x self) (if map? "(this Map)" "(this Collection)")) ((jolt-nil? x) "null") (else (jolt-str-render-one x))))
+  (cond ((eq? x self) (if map? "(this Map)" "(this Collection)")) (else (java-string-of x))))
 (define (abs-coll-string self)
   (let loop ((xs (abs-elems self)) (acc '()))
     (if (null? xs) (string-append "[" (strings-append (reverse acc)) "]")

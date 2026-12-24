@@ -161,7 +161,7 @@
   (check= "java.time value as an instance-method argument" true
           (sci/eval-string* ctx "(.isAfter (LocalDate/of 2021 1 1) (LocalDate/of 2020 1 1))"))
   (check= "java.time values as static-method arguments" "PT24H"
-          (sci/eval-string* ctx "(str (Duration/between (LocalDate/of 2020 1 1) (LocalDate/of 2020 1 2)))"))
+          (sci/eval-string* ctx "(str (Duration/between (.atStartOfDay (LocalDate/of 2020 1 1)) (.atStartOfDay (LocalDate/of 2020 1 2))))"))
   (check= "a java.time value is an Object" true
           (sci/eval-string* ctx "(instance? java.lang.Object (LocalDate/of 2020 3 5))")))
 

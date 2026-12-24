@@ -20,6 +20,7 @@
 (load "host/chez/emit-image.ss")
 (load "host/chez/dce.ss")
 (load "host/chez/host-dce.ss")
+(load "host/chez/emit-cache.ss")
 ;; The build's own subprocesses that need no shell: PATH lookups and fixed-argv
 ;; tools (jolt-which, jolt-run-capture), and the compile workers.
 (load "host/chez/spawn.ss")
@@ -3394,6 +3395,7 @@
                 ;; out-of-order cells). The named let runs strictly in
                 ;; `ordered` order (deps first), matching the loader.
                 (let ((per-ns '()))
+                 (ec-call-with-session (map car ordered) (ei-unit) (lambda ()
                   (let loopfe ((rest ordered))
                     (unless (null? rest)
                       (let* ((nf (car rest))
@@ -3421,7 +3423,7 @@
                                       (dce-rec #t #f '() "(jolt-ns-load-vars-pop!)")
                                       (dce-rec #t #f '() profile-form)))
                                   per-ns)))
-                      (loopfe (cdr rest)))))
+                      (loopfe (cdr rest)))))))
                   (set! app-ns-sizes
                     (map (lambda (nf recs) (cons (car nf) (length recs)))
                          ordered (reverse per-ns)))
@@ -4023,36 +4025,42 @@
 (define (bld-clear-output! out-path)
   (when (file-exists? out-path) (delete-file out-path)))
 
-(define (bld-copy-file! from to)
-  (let ((bs (read-file-bytes from)))
-    (let ((out (open-file-output-port to (file-options no-fail))))
-      (put-bytevector out bs)
-      (close-port out))))
+(define (bld-write-bytes! to bytes)
+  (let ((out (open-file-output-port to (file-options no-fail))))
+    (put-bytevector out bytes)
+    (close-port out)))
+(define (bld-copy-file! from to) (bld-write-bytes! to (read-file-bytes from)))
 
 ;; Write a shared cache entry so no reader ever sees it half written: another
 ;; build may be reading the same key right now. Never raises (an unwritable
 ;; cache must not fail the build) and leaves no temp file behind.
-(define (bld-cache-put! from to)
+(define (bld-cache-write! to write)        ; WRITE makes the file it is given
   (let ((tmp (string-append to ".tmp" (number->string (get-process-id)))))
     (guard (e (#t (guard (e2 (#t #f)) (when (file-exists? tmp) (delete-file tmp))) #f))
-      (bld-copy-file! from tmp)
+      (write tmp)
       (rename-file tmp to)
       #t)))
-;; Copy a cache entry to TO; #f when there is none. Another build's prune can
+(define (bld-cache-put! from to)
+  (bld-cache-write! to (lambda (tmp) (bld-copy-file! from tmp))))
+;; A cache entry's bytes; #f when there is none. Another build's prune can
 ;; delete the entry between the existence check and the read, which is a miss.
 ;; A hit moves the entry's mtime to now: the prunes evict oldest mtime first, so
 ;; the mtime has to say when the entry was last USED, or an entry every build
 ;; reads goes first merely for having been created first.
-(define (bld-cache-fetch! cache to)
+(define (bld-cache-read cache)
   (guard (e (#t #f))
     (and (file-exists? cache)
-         (begin
-           (bld-copy-file! cache to)
+         (let ((bytes (read-file-bytes cache)))
            (guard (e (#t #f))           ; a cache we cannot mark is still a hit
              (let ((t (current-time)))
                (set-file-mtime-millis! cache (+ (* (time-second t) 1000)
                                                 (quotient (time-nanosecond t) 1000000)))))
-           #t))))
+           bytes))))
+;; Copy a cache entry to TO; #f when there is none.
+(define (bld-cache-fetch! cache to)
+  (guard (e (#t #f))
+    (let ((bytes (bld-cache-read cache)))
+      (and bytes (begin (bld-write-bytes! to bytes) #t)))))
 
 ;; Compile the runtime half under the runtime profile, reusing a cached fasl
 ;; when one matches. CACHE? is #f for a shaken core: its text is per-app, so a
@@ -4411,7 +4419,7 @@
            (fs (sort (lambda (a b) (> (cadr a) (cadr b)))
                      (map (lambda (f) (let ((p (string-append dir "/" f)))
                                         (list p (sa-file-mtime-ms p) (sa-file-size p))))
-                          (filter (lambda (f) (or (bld-suffix? f ".so") (bld-suffix? f ".vfasl")))
+                          (filter (lambda (f) (exists (lambda (s) (bld-suffix? f s)) '(".so" ".vfasl" ".emit")))
                                   (directory-list dir))))))
       (let loop ((fs fs) (total 0))
         (unless (null? fs)

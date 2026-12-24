@@ -42,7 +42,7 @@
 (define cdef (anode "(defrecord Circle [r] Sh (area [s] (* 3.14159 (:r s))))"))
 (define mk   (anode "(def mk (fn [] (->Circle 1.0)))"))
 (define sum  (anode "(def sum (fn [cs] (reduce (fn [acc c] (+ acc (area c))) 0.0 cs)))"))
-(wp-infer! U (jolt-vector cdef mk sum))
+(wp-infer! U (jolt-vector (anode "(defprotocol Sh (area [s]))") cdef mk sum))
 ;; the impl body reads :r; once :r proves :double the (* 3.14159 (:r s)) unboxes.
 (define cdef-e (emit (run-passes cdef (make-analyze-ctx "user") U)))
 (gate-check "(a) impl body unboxes :r to fl*" (gate-sub? cdef-e "fl*") #t)
@@ -215,6 +215,15 @@
     (#f "(read-string x)")
     ;; ...and onto what is no record, or with a key that names no field
     (#t "(defprotocol Wq (wgone [s]))")
+    ;; a writer the program looks up by name
+    (#f "((resolve 'clojure.core/assoc) x ks 3)")
+    (#f "((ns-resolve 'clojure.core 'assoc) x ks 3)")
+    (#f "((get (ns-publics 'clojure.core) 'assoc) x ks 3)")
+    (#f "((clojure.lang.Var/find 'clojure.core/assoc) x ks 3)")
+    (#f "((.findInternedVar (the-ns 'clojure.core) 'assoc) x ks 3)")
+    (#f "(clojure.lang.Reflector/invokeInstanceMethod x \"assoc\" ks)")
+    (#t "((resolve 'clojure.core/str) x)")
+    (#t "(= x 'assoc)")
     (#t "(swap! x assoc :a ks :b 1)")
     (#t "(swap! x update :a str)")
     (#t "(swap! x update :a assoc :b ks)")

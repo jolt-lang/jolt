@@ -148,14 +148,14 @@
     (case kind
       ((entry) (jutil-entry-string-of x))
       ((map) (string-append "{"
-               (jolt-str-join-comma (map (lambda (e) (jutil-entry-string x e)) ((vector-ref te 1) x)))
+               (jolt-str-join-comma (map-flat (lambda (e) (jutil-entry-string x e)) ((vector-ref te 1) x)))
                "}"))
       (else (string-append "["
               (jolt-str-join-comma
-                (map (if (eq? kind 'entries)
-                         (lambda (e) (jutil-entry-string x e))
-                         (lambda (e) (jutil-elem-string x e)))
-                     ((vector-ref te 1) x)))
+                (map-flat (if (eq? kind 'entries)
+                              (lambda (e) (jutil-entry-string x e))
+                              (lambda (e) (jutil-elem-string x e)))
+                          ((vector-ref te 1) x)))
               "]")))))
 (register-str-render! jutil-any-kind jutil-to-string)
 

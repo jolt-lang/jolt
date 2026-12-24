@@ -248,12 +248,12 @@
 ;; Clojure 1.11 map transformers. An empty-map base keeps insertion order;
 ;; transformed keys canonicalize via assoc (collisions: last entry in seq order
 ;; wins, matching the reference). The result carries m's metadata, as the
-;; reference's does.
+;; reference's does. update-vals is native (natives-seq.ss core-update-vals).
 (defn update-keys [m f]
   (with-meta (reduce-kv (fn [acc k v] (assoc acc (f k) v)) {} m) (meta m)))
 
 (defn update-vals [m f]
-  (with-meta (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m) (meta m)))
+  (jolt.host/update-vals m f))
 
 ;; partitionv / partitionv-all / splitv-at (1.12) live in 40-lazy, beside
 ;; partition-all, whose transducer partitionv-all's one-arity form is.

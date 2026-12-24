@@ -60,6 +60,26 @@ build() {  # build <jolt> <ns> <out>
 # One timed run -> milliseconds, off the bench's own `mean:` line.
 timed() { "$1" "$2" 2>/dev/null | awk '/^mean:/{print $2}'; }
 
+# The ceiling for one row: ci/bench-accept.txt's when it names this baseline and
+# this row, else the default passed in.
+base_version="$("$base" --version 2>/dev/null | awk '{print $NF}')"
+accept="$root/ci/bench-accept.txt"
+ceiling() {  # ceiling <row> <default>
+  awk -v b="$base_version" -v r="$1" -v d="$2" \
+    '$1 == b && $2 == r { d = $3 } END { print d }' "$accept"
+}
+
+# N more alternating runs of $ns, folded into the best of each side so far.
+measure() {  # measure <n>
+  i=0
+  while [ "$i" -lt "$1" ]; do
+    i=$((i + 1))
+    b="$(timed "$work/$ns.base" "$arg")"; c="$(timed "$work/$ns.cand" "$arg")"
+    bmin="$(awk "BEGIN{m=\"$bmin\"+0; v=\"$b\"+0; if (v>0 && (m==0 || v<m)) m=v; print m}")"
+    cmin="$(awk "BEGIN{m=\"$cmin\"+0; v=\"$c\"+0; if (v>0 && (m==0 || v<m)) m=v; print m}")"
+  done
+}
+
 fails=0; rows=0; skipped=0
 printf '%-16s %10s %10s %8s\n' bench baseline candidate ratio
 
@@ -83,13 +103,7 @@ for spec in $(sh "$root/bench/run.sh" --list); do
   timed "$work/$ns.base" "$arg" >/dev/null || true
   timed "$work/$ns.cand" "$arg" >/dev/null || true
   bmin=""; cmin=""
-  i=0
-  while [ "$i" -lt "$rounds" ]; do
-    i=$((i + 1))
-    b="$(timed "$work/$ns.base" "$arg")"; c="$(timed "$work/$ns.cand" "$arg")"
-    bmin="$(awk "BEGIN{m=\"$bmin\"+0; v=\"$b\"+0; if (v>0 && (m==0 || v<m)) m=v; print m}")"
-    cmin="$(awk "BEGIN{m=\"$cmin\"+0; v=\"$c\"+0; if (v>0 && (m==0 || v<m)) m=v; print m}")"
-  done
+  measure "$rounds"
   # A baseline that builds a bench but cannot RUN it — a bench that exercises
   # something the older release lacks, `printing`'s format flags on 0.8.5 —
   # is not a regression; the candidate failing to run one is.
@@ -104,10 +118,24 @@ for spec in $(sh "$root/bench/run.sh" --list); do
     fails=$((fails + 1)); continue
   fi
   ratio="$(awk "BEGIN{printf \"%.2f\", (\"$cmin\"+0)/(\"$bmin\"+0)}")"
-  over="$(awk "BEGIN{print (\"$ratio\"+0 > \"$max\"+0)}")"
+  rmax="$(ceiling "$ns" "$max")"
+  over="$(awk "BEGIN{print (\"$ratio\"+0 > \"$rmax\"+0)}")"
   rows=$((rows + 1))
-  printf '%-16s %10.1f %10.1f %7sx%s\n' "$ns" "$bmin" "$cmin" "$ratio" \
-    "$([ "$over" = 1 ] && echo '  <-- REGRESSED' || true)"
+  note=""
+  # A row over its ceiling is measured again, four times as long. cst-format's mean
+  # is one of two values ~1.5x apart, by whether a major collection falls in its
+  # runs, and three rounds can catch a different one on each side: 0.8.36's dry runs
+  # read 1.34x, 1.62x and 0.99x. A slowdown in the code is still there after 15.
+  if [ "$over" = 1 ]; then
+    first="$ratio"
+    measure $((rounds * 4))
+    ratio="$(awk "BEGIN{printf \"%.2f\", (\"$cmin\"+0)/(\"$bmin\"+0)}")"
+    over="$(awk "BEGIN{print (\"$ratio\"+0 > \"$rmax\"+0)}")"
+    [ "$over" = 1 ] || note="  (${first}x over the first $rounds rounds)"
+  fi
+  [ "$rmax" = "$max" ] || note="$note  (accepted up to ${rmax}x, ci/bench-accept.txt)"
+  [ "$over" = 1 ] && note="  <-- REGRESSED (ceiling ${rmax}x)"
+  printf '%-16s %10.1f %10.1f %7sx%s\n' "$ns" "$bmin" "$cmin" "$ratio" "$note"
   [ "$over" = 1 ] && fails=$((fails + 1)) || true
 done
 
@@ -167,7 +195,13 @@ fi
 # trace-instrumentation regression on its own -- #1645 moved this row ~1.10x --
 # which the per-PR gate `make tracecompilecost` measures exactly.
 if [ -z "$only" ] || { for o in $only; do [ "$o" = compile ] && break; done; [ "$o" = compile ]; }; then
-  cmax="${BENCH_GATE_COMPILE_MAX:-1.15}"
+  cmax="$(ceiling compile "${BENCH_GATE_COMPILE_MAX:-1.15}")"
+  # The corpus is this checkout's, so a file that is missing is a broken checkout
+  # (vendor/ is submodules), not an older baseline. It read as a SKIP for as long
+  # as the release job checked out without them.
+  for f in stdlib/clojure/pprint.clj stdlib/clojure/test.clj vendor/cli/src/babashka/cli.cljc; do
+    [ -f "$root/$f" ] || { echo "  FAIL compile: $f is missing (submodules not checked out?)"; exit 1; }
+  done
   corpus='(load-file "stdlib/clojure/pprint.clj") (load-file "stdlib/clojure/test.clj") (load-file "vendor/cli/src/babashka/cli.cljc")'
   load_ms() {   # wall clock of one cold source load in ms, 0 if it failed
     t0=$(perl -MTime::HiRes=time -e 'printf "%d", time()*1000')

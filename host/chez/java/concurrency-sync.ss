@@ -386,7 +386,7 @@
     (string-append (host-object-tostring self)
                    (if owner
                        (string-append "[Locked by thread "
-                                      (jolt-str-render-one (record-method-dispatch owner "getName" jolt-nil))
+                                      (jolt-str-piece (record-method-dispatch owner "getName" jolt-nil))
                                       "]")
                        "[Unlocked]"))))
 

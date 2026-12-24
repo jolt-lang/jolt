@@ -10,7 +10,8 @@
 
 ;; --- Year --------------------------------------------------------------------
 
-(defn- check-year [y] (u/check-field "Year" -999999999 999999999 y))
+(defn- check-year [y]
+  (if (and (<= -999999999 y) (<= y 999999999)) y (u/check-field "Year" -999999999 999999999 (u/wrap-long y))))
 (defn year [y] (check-year y) (impl/value :jolt.time/year {:value y}))
 (defn year-val [y] (impl/field y :value))
 (defn year? [y] (= :jolt.time/year (impl/type-of y)))
@@ -38,9 +39,9 @@
    "atDay"      (fn [y doy] (l/ld-of-year-day (year-val y) (u/->long doy)))
    "atMonthDay" (fn [y md] (.atYear md (year-val y)))
    "isValidMonthDay" (fn [y md] (and (some? md) (.isValidYear md (year-val y))))
-   "isBefore"   (fn [y o] (< (year-val y) (year-val o)))
-   "isAfter"    (fn [y o] (> (year-val y) (year-val o)))
-   "compareTo"  compare
+   "isBefore"   (fn [y o] (< (year-val y) (year-val (impl/peer year? y o))))
+   "isAfter"    (fn [y o] (> (year-val y) (year-val (impl/peer year? y o))))
+   "compareTo"  impl/compare-to
    "equals"     (fn [y o] (boolean (and (impl/jt? o) (year? o) (= (year-val y) (year-val o)))))
    "hashCode"   year-val
    "toString"   (fn [y] (str (year-val y)))})
@@ -96,7 +97,8 @@
 (defn year-month
   "Construct a normalized YearMonth (month overflow rolls into the year)."
   [y m]
-  (let [ym (+ (* y 12) (dec m)) y (check-year (u/floor-div ym 12))]
+  (check-year y)
+  (let [ym (u/wrap-long (+ (* y 12) (dec m))) y (check-year (u/floor-div ym 12))]
     (impl/value :jolt.time/year-month {:year y :month (inc (u/floor-mod ym 12))})))
 (defn ym-of
   "YearMonth.of: both fields checked, nothing rolled over."
@@ -143,9 +145,9 @@
    "atDay"         (fn [x d] (LocalDate/of (ym-year x) (ym-month x) d))
    "atEndOfMonth"  (fn [x] (l/local-date (days-from-civil (ym-year x) (ym-month x) (u/len-of-month (ym-year x) (ym-month x)))))
    "isValidDay"    (fn [x d] (let [dd (u/->long d)] (and (>= dd 1) (<= dd (u/len-of-month (ym-year x) (ym-month x))))))
-   "isBefore"      (fn [x o] (neg? (ym-cmp x o)))
-   "isAfter"       (fn [x o] (pos? (ym-cmp x o)))
-   "compareTo"     compare
+   "isBefore"      (fn [x o] (neg? (ym-cmp x (impl/peer ym? x o))))
+   "isAfter"       (fn [x o] (pos? (ym-cmp x (impl/peer ym? x o))))
+   "compareTo"     impl/compare-to
    "equals"        (fn [x o] (boolean (and (impl/jt? o) (ym? o) (= (ym-key x) (ym-key o)))))
    "hashCode"      (fn [x] (+ (* (ym-year x) 13) (ym-month x)))
    "toString"      ym->string})
@@ -190,10 +192,10 @@
                            (month-day m (min (md-day x) (u/len-of-month 2000 m)))))
    "with" (fn [x m] (month-day (e/month-val m) (min (md-day x) (u/len-of-month 2000 (e/month-val m)))))
    "withDayOfMonth" (fn [x d] (md-of (md-month x) (u/->long d)))
-   "isBefore" (fn [x o] (neg? (compare x o)))
-   "isAfter" (fn [x o] (pos? (compare x o)))
+   "isBefore" (fn [x o] (neg? (impl/compare-to x o)))
+   "isAfter" (fn [x o] (pos? (impl/compare-to x o)))
    "isValidYear" (fn [x y] (<= (md-day x) (u/len-of-month (u/->long y) (md-month x))))
-   "compareTo" compare
+   "compareTo" impl/compare-to
    "equals" (fn [x o] (boolean (and (impl/jt? o) (md? o) (= (md-month x) (md-month o)) (= (md-day x) (md-day o)))))
    "hashCode" (fn [x] (+ (* (md-month x) 100) (md-day x))) "toString" md->string})
 
