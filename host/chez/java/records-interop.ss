@@ -280,7 +280,7 @@
   (set! instance-kind-extra? kind?))
 ;; A value no library's instance check is asked about. A library models its
 ;; classes with tagged tables, records or reifies; none makes a number, a
-;; string, a character, a boolean, nil, a collection, persistent or transient, a seq, an array
+;; string, a character, a boolean, nil, a persistent collection, a seq, an array
 ;; or a bare Object an instance of a class it defines, just as no library class
 ;; arm may claim one (host-class.ss class-fast-value?, register-class-arm-
 ;; checked!). Asking anyway cost every instance? miss on such a value a call into
@@ -290,7 +290,6 @@
 ;; token of its class, and the seam's contract lets it claim one.
 (define (library-instance-exempt? val)
   (or (and (class-fast-value? val) (not (keyword? val)) (not (symbol-t? val)))
-      (jolt-transient? val)
       (instance-kind-extra? val)))
 ;; Without a key every (instance? IRef an-atom) walked the arms and the taxonomy,
 ;; 20-45x a record's check (#1299). future / promise / agent / delay live in
