@@ -469,9 +469,9 @@
 (doseq [n ["Year" "java.time.Year"]]
   (__register-class-statics! n {"from" (fields-from "Year" :jolt.time/year ["YEAR"] y/year)}))
 (doseq [n ["YearMonth" "java.time.YearMonth"]]
-  (__register-class-statics! n {"from" (fields-from "YearMonth" :jolt.time/year-month ["YEAR" "MONTH_OF_YEAR"] y/year-month)}))
+  (__register-class-statics! n {"from" (fields-from "YearMonth" :jolt.time/year-month ["YEAR" "MONTH_OF_YEAR"] y/ym-of)}))
 (doseq [n ["MonthDay" "java.time.MonthDay"]]
-  (__register-class-statics! n {"from" (fields-from "MonthDay" :jolt.time/month-day ["MONTH_OF_YEAR" "DAY_OF_MONTH"] y/month-day)}))
+  (__register-class-statics! n {"from" (fields-from "MonthDay" :jolt.time/month-day ["MONTH_OF_YEAR" "DAY_OF_MONTH"] y/md-of)}))
 
 (doseq [n ["Month" "java.time.Month"]]
   (__register-class-statics! n {"from" (enum-from "Month" :jolt.time/month "MONTH_OF_YEAR" e/month)}))
