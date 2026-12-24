@@ -3241,6 +3241,76 @@
           (let ((n (guard (e (#t #f)) (jolt-class-label obj))))
             (if (string? n) n "?"))))))
 
+(define proto-host-kind-count (fx+ 16 sk-count))
+
+(define-syntax proto-host-kind
+  (syntax-rules ()
+    ((_ x)
+     (let ((v x))
+       (cond
+         ((string? v) 0)
+         ((pvec? v)
+          (cond
+            ((jolt-map-entry? v) 2)
+            ((jolt-subvec-view? v) 3)
+            (else 4)))
+         ((cseq? v) (fx+ 16 (cseq-kind v)))
+         ((keyword? v) 1)
+         ((jolt-nil? v) 10)
+         ((pmap? v) (if (pmap-array? v) 5 6))
+         ((jolt-lazyseq? v) 8)
+         ((fixnum? v) 13)
+         ((jolt-symbol? v) 11)
+         ((boolean? v) 12)
+         ((empty-list-t? v) 9)
+         ((pset? v) 7)
+         ((flonum? v) 14)
+         ((char? v) 15)
+         (else #f))))))
+
+(define proto-host-vtables (make-vector 64 #f))
+
+(define (proto-host-vtable-ref pm-key obj)
+  (let ((hk (proto-host-kind obj)))
+    (and hk
+         (let ((tbl proto-host-vtables))
+           (and (fx< pm-key (vector-length tbl))
+                (let ((e (vector-ref tbl pm-key)))
+                  (and e
+                       (fx= (car e) (fx+ jolt-proto-epoch jch-graph-epoch))
+                       (vector-ref (cdr e) hk))))))))
+
+(define (proto-host-vtable-set! pm-key hk pe ge f)
+  (when (procedure? f)
+    (jolt-with-mutex
+      jch-cache-mutex
+      (when (and (fx= pe jolt-proto-epoch)
+                 (fx= ge jch-graph-epoch))
+        (let* ((tbl proto-host-vtables)
+               (len (vector-length tbl))
+               (tbl (if (fx< pm-key len)
+                        tbl
+                        (let* ((nlen (fxmax (fx+ pm-key 16) (fx+ len len)))
+                               (nv (make-vector nlen #f)))
+                          (let loop ((i 0))
+                            (when (fx< i len)
+                              (vector-set! nv i (vector-ref tbl i))
+                              (loop (fx+ i 1))))
+                          (when jolt-mt? (memory-order-release))
+                          (set! proto-host-vtables nv)
+                          nv)))
+               (epochs (fx+ pe ge))
+               (e (vector-ref tbl pm-key)))
+          (if (and e (fx= (car e) epochs))
+              (begin
+                (when jolt-mt? (memory-order-release))
+                (vector-set! (cdr e) hk f))
+              (let ((v (make-vector proto-host-kind-count #f)))
+                (vector-set! v hk f)
+                (let ((ne (cons epochs v)))
+                  (when jolt-mt? (memory-order-release))
+                  (vector-set! tbl pm-key ne)))))))))
+
 (define resolve-memo (make-eq-hashtable))
 
 (define (resolve-by-host-tags proto-name method-name obj
@@ -3251,7 +3321,11 @@
     (if (and e
              (fx= (vector-ref e 0) jolt-proto-epoch)
              (fx= (vector-ref e 1) jch-graph-epoch))
-        (vector-ref e 2)
+        (let ((f (vector-ref e 2)) (hk (proto-host-kind obj)))
+          (when hk
+            (proto-host-vtable-set! k hk (vector-ref e 0)
+              (vector-ref e 1) f))
+          f)
         (let* ((pe jolt-proto-epoch)
                (ge jch-graph-epoch)
                (f (let loop ((ts tags))
@@ -3263,6 +3337,8 @@
                          method-name))
                       (else (loop (cdr ts)))))))
           (unless f (protocol-miss-throw proto-name method-name obj))
+          (let ((hk (proto-host-kind obj)))
+            (when hk (proto-host-vtable-set! k hk pe ge f)))
           (when (graph-owned-tags? tags)
             (jolt-with-mutex
               jch-cache-mutex
@@ -3299,11 +3375,13 @@
                ((find-protocol-method (car tags) proto-name method-name))
                (else (loop (cdr tags))))))))
     (else
-     (resolve-by-host-tags
-       proto-name
-       method-name
-       obj
-       (value-host-tags obj)))))
+     (let ((k (intern-pm-key proto-name method-name)))
+       (or (proto-host-vtable-ref k obj)
+           (resolve-by-host-tags
+             proto-name
+             method-name
+             obj
+             (value-host-tags obj)))))))
 
 (define reduce-internal-ext? #f)
 
@@ -3620,9 +3698,23 @@
   (nongenerative jolt-iterator-v1))
 
 (define (rd-collection-iterator obj)
-  (make-jiterator (jolt-seq obj)))
+  (if (and (pvec? obj) (not (jolt-subvec-view? obj)))
+      (let ((n (pvec-cnt obj)))
+        (if (fx> n 0)
+            (make-jiterator (cons 0 obj))
+            (make-jiterator jolt-nil)))
+      (make-jiterator (jolt-seq obj))))
 
-(register-seq-arm! jiterator? jiterator-cur)
+(define (jiterator-as-seq obj)
+  (let ((c (jiterator-cur obj)))
+    (if (pair? c)
+        (let ((i (car c)) (v (cdr c)))
+          (if (fx< i (pvec-cnt v))
+              (cseq-vec (pvec-nth-in-range v i) v i sk-chunked-seq)
+              jolt-nil))
+        (jolt-seq c))))
+
+(register-seq-arm! jiterator? jiterator-as-seq)
 
 (define iterator-seq-fills '())
 
@@ -3647,7 +3739,7 @@
 
 (define (jolt-iterator-seq it)
   (cond
-    ((jiterator? it) (jolt-seq (jiterator-cur it)))
+    ((jiterator? it) (jiterator-as-seq it))
     ((not (or (jhost? it) (jreify? it) (jrec? it)))
      (jolt-seq it))
     (else
@@ -4097,15 +4189,49 @@
       (else (dispatch-miss obj method-name rest)))))
 
 (define (rd-iterator-has-next? obj)
-  (not (jolt-nil? (jolt-seq (jiterator-cur obj)))))
+  (let ((c (jiterator-cur obj)))
+    (cond
+      ((pair? c) (fx< (car c) (pvec-cnt (cdr c))))
+      ((cseq? c) #t)
+      ((or (jolt-nil? c) (empty-list-t? c)) #f)
+      (else
+       (let ((s (jolt-seq c)))
+         (jiterator-cur-set! obj s)
+         (not (jolt-nil? s)))))))
 
 (define (rd-iterator-next obj)
-  (let ((s (jolt-seq (jiterator-cur obj))))
-    (if (jolt-nil? s)
-        (throw-jvm 'NoSuchElementException "iterator exhausted")
-        (let ((v (jolt-first s)))
-          (jiterator-cur-set! obj (jolt-rest s))
-          v))))
+  (let ((c (jiterator-cur obj)))
+    (cond
+      ((pair? c)
+       (let ((i (car c)) (v (cdr c)))
+         (if (fx< i (pvec-cnt v))
+             (let ((el (pvec-nth-in-range v i)))
+               (set-car! c (fx+ i 1))
+               el)
+             (throw-jvm 'NoSuchElementException "iterator exhausted"))))
+      ((cseq? c)
+       (let ((v (cseq-first c)) (t (cseq-tail c)))
+         (jiterator-cur-set!
+           obj
+           (cond
+             ((cseq? t) t)
+             ((jolt-nil? t) jolt-nil)
+             ((jolt-lazyseq? t) t)
+             ((empty-list-t? t) jolt-nil)
+             ((cseq-cvec c) (cseq-cvec-more c #f))
+             (else (jolt-rest c))))
+         v))
+      ((or (jolt-nil? c) (empty-list-t? c))
+       (throw-jvm 'NoSuchElementException "iterator exhausted"))
+      (else
+       (let ((s (jolt-seq c)))
+         (if (jolt-nil? s)
+             (begin
+               (jiterator-cur-set! obj jolt-nil)
+               (throw-jvm 'NoSuchElementException "iterator exhausted"))
+             (let ((v (jolt-first s)))
+               (jiterator-cur-set! obj (jolt-rest s))
+               v)))))))
 
 (define (rd-iterator-method obj method-name rest)
   (cond
@@ -4114,14 +4240,13 @@
     ((string=? method-name "next") (rd-iterator-next obj))
     ((and (string=? method-name "forEachRemaining")
           (pair? rest))
-     (let loop ()
-       (let ((s (jolt-seq (jiterator-cur obj))))
-         (if (jolt-nil? s)
-             jolt-nil
+     (let ((f (car rest)))
+       (let loop ()
+         (if (rd-iterator-has-next? obj)
              (begin
-               (jiterator-cur-set! obj (jolt-rest s))
-               (jolt-fi-call (car rest) "accept" (jolt-first s))
-               (loop))))))
+               (jolt-fi-call f "accept" (rd-iterator-next obj))
+               (loop))
+             jolt-nil))))
     (else (dispatch-miss obj method-name rest))))
 
 (define (rd-keyword-method obj method-name rest)

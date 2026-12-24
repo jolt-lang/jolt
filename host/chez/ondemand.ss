@@ -300,7 +300,9 @@
           (if evm?
               vf
               (let* ((d (jrec-pic-desc/i v0))
-                     (f (and d (jrdesc-vtable-ref d pm-key))))
+                     (f (if d
+                            (jrdesc-vtable-ref d pm-key)
+                            (proto-host-vtable-ref pm-key v0))))
                 (or f vf)))
           (let ((g (if shim
                        (protocol-direct-impl/site proto method v0 shim)
