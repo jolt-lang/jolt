@@ -706,8 +706,8 @@
   ;; size-box: optional arity-owned box for growing the arity frame when a lazy
   ;; branch compiles.
   ;; tier-ctx-box: optional box holding #(exp-box consts-box lazy-branches-box
-  ;; refuse-box) while tier-up is still undecided; cleared to #f once decided so
-  ;; lazy branches release all tier-up metadata.
+  ;; refuse-box const-forms-box) while tier-up is still undecided; cleared to #f
+  ;; once decided so lazy branches release all tier-up metadata.
   ;; call-head?: #t while compiling a collection in call-head position (whose
   ;; identity cannot escape).
   (fields punt-k cenv actx (mutable ltvs) exp-box (mutable pending-def)
@@ -720,15 +720,37 @@
                 ((punt-k cenv actx ltvs exp-box size-box tier-ctx-box)
                  (new punt-k cenv actx ltvs exp-box #f size-box tier-ctx-box #f))))))
 
+;; Mark a tier-ctx-box ineligible for tier-up with REASON (first reason wins).
+(define (od-refuse-tier-box! tcb reason)
+  (when tcb
+    (jolt-with-mutex od-lazy-mu
+      (let ((tc (unbox tcb)))
+        (when tc
+          (let ((rb (vector-ref tc 3)))
+            (unless (unbox rb) (set-box! rb reason))))))))
+
 ;; Mark the enclosing arity ineligible for tier-up with REASON (first reason wins).
 (define (od-refuse-tier! cctx reason)
+  (od-refuse-tier-box! (od-cctx-tier-ctx-box cctx) reason))
+
+;; Record a non-empty constant collection/quoted form and its materialized
+;; runtime value so tier-up can preserve its exact object identity via a
+;; synthetic closure parameter. If the exact same `eq?` form is compiled again
+;; with a distinct value (e.g., macro argument duplication), refuse tier-up
+;; rather than collapsing two distinct identities.
+(define (od-record-tier-const-form! cctx form val)
   (let ((tcb (od-cctx-tier-ctx-box cctx)))
     (when tcb
       (jolt-with-mutex od-lazy-mu
         (let ((tc (unbox tcb)))
           (when tc
-            (let ((rb (vector-ref tc 3)))
-              (unless (unbox rb) (set-box! rb reason)))))))))
+            (let* ((cfb (vector-ref tc 4))
+                   (hit (assq form (unbox cfb))))
+              (if hit
+                  (unless (eq? (cdr hit) val)
+                    (let ((rb (vector-ref tc 3)))
+                      (unless (unbox rb) (set-box! rb 'const-coll-dup))))
+                  (set-box! cfb (cons (cons form val) (unbox cfb)))))))))))
 
 (define (od-cctx-ns cctx)
   (od-compile-env-ns (od-cctx-cenv cctx)))
@@ -1080,7 +1102,7 @@
           (mutable fast-proc)
           ;; tier-up state: #f (eligible), 'compiling, 'done, proc0 (0-cap), or (cons factory outer-env)
           (mutable tier-state)
-          ;; #f or #(pvec raw-body outer-env exp-box consts-box lazy-branches-box)
+          ;; #f or #(pvec raw-body outer-env tier-ctx-box)
           (mutable tier-info)
           ;; countdown to tier-up across all instances of this arity
           (mutable calls-left))
@@ -1095,8 +1117,10 @@
           is-fn-macro?
           ;; the JVM class name (class f) reports, or #f; see od-fn-class-name
           class-name
-          (mutable class-token))
-  (nongenerative jolt-od-lazy-fn-spec-v3))
+          (mutable class-token)
+          ;; var name for single-arity defn self-call emission on tier-up, or #f
+          defn-name)
+  (nongenerative jolt-od-lazy-fn-spec-v4))
 
 ;; Report the class name of a lazy fn so
 ;; (class f), (str f) and ArityException messages name it as the compiled path
@@ -1326,18 +1350,55 @@
 (define (od-rest-args rs)
   (if (jolt-nil? rs) '() (list (make-lazy-rest rs))))
 
+;; Return the var name for single-arity non-dynamic defn self-call emission
+;; when safe, else #f.
+(define (od-defn-self-name spec ns outer-env)
+  (let* ((dn (od-lazy-fn-spec-defn-name spec))
+         (cell (and dn (od-lazy-fn-spec-single? spec) (null? outer-env)
+                    (var-cell-lookup ns dn))))
+    (and cell (not (var-cell-dynamic? cell)) dn)))
+
+;; Wrap BODY in nested `(fn* [sym0 ...] ...)` chunks (at most od-max-params per fn*)
+;; to bind synthetic constant-collection parameters outside outer-env.
+(define (od-wrap-const-syms syms body)
+  (if (null? syms)
+      body
+      (let ((p (od-split-at syms od-max-params)))
+        (jolt-list od-sym-fn* (make-pvec (list->vector (car p)))
+                   (if (null? (cdr p)) body (od-wrap-const-syms (cdr p) body))))))
+
+;; Apply the chunked constant-collection factory PROC to VALS.
+(define (od-apply-const-vals proc vals)
+  (let loop ((p proc) (vs vals))
+    (if (null? vs)
+        p
+        (let ((sp (od-split-at vs od-max-params)))
+          (if (null? (cdr sp))
+              (apply p vs)
+              (loop (apply p (car sp)) (cdr sp)))))))
+
 ;; Build the fallback/tier-up fn* form for an arity, preserving the arity's
 ;; enclosing class name (:jolt/objx on pvec) and top-level line base (:line on
 ;; the outer form) so nested fns compile with identical class names.
-(define (od-wrap-arity-for-fallback spec cenv pvec raw-body outer-env)
+;; When DEFN-SELF-NAME is non-#f, emit `^:jolt/defn` on the fn* name so the
+;; compiler emits the fast defn-self-call guard while :jolt/objx on pvec still
+;; controls the class name. When CONST-SYMS is non-empty, wrap them outside
+;; OUTER-ENV so the returned factory can be immediately applied to const-vals.
+(define (od-wrap-arity-for-fallback spec cenv pvec raw-body outer-env defn-self-name const-syms)
   (let* ((cls (od-lazy-fn-spec-class-name spec))
          (pvec* (if (string? cls)
                     (let ((m (jolt-meta pvec)))
                       (jolt-with-meta pvec
                         (jolt-assoc1 (if (pmap? m) m empty-pmap) od-kw-jolt-objx cls)))
                     pvec))
-         (fn-form (apply jolt-list (cons od-sym-fn* (cons pvec* raw-body))))
-         (wrapped0 (if (null? outer-env) fn-form (od-capture-fn outer-env fn-form)))
+         (fn-form
+          (if defn-self-name
+              (let ((self-sym (jolt-symbol/meta #f defn-self-name
+                                                (jolt-assoc1 empty-pmap od-kw-jolt-defn #t))))
+                (apply jolt-list (cons od-sym-fn* (cons self-sym (cons pvec* raw-body)))))
+              (apply jolt-list (cons od-sym-fn* (cons pvec* raw-body)))))
+         (wrapped1 (if (null? outer-env) fn-form (od-capture-fn outer-env fn-form)))
+         (wrapped0 (if (null? const-syms) wrapped1 (od-wrap-const-syms const-syms wrapped1)))
          (lb (od-compile-env-line-base cenv)))
     (if (and (fixnum? lb) (fx>? lb 0))
         (let ((m (jolt-meta wrapped0)))
@@ -1393,8 +1454,9 @@
                          (consts-box (and tier-eligible? (box '())))
                          (lazy-branches-box (and tier-eligible? (box '())))
                          (refuse-box (and tier-eligible? (box #f)))
+                         (const-forms-box (and tier-eligible? (box '())))
                          (tier-ctx-box (and tier-eligible?
-                                            (box (vector exp-box consts-box lazy-branches-box refuse-box))))
+                                            (box (vector exp-box consts-box lazy-branches-box refuse-box const-forms-box))))
                          (body-cell (box #f))
                          (rtarget (make-od-recur-target pbase nparams body-cell #f))
                          (res
@@ -1418,7 +1480,9 @@
                         ;; arities rather than only this single arity.
                         (let* ((_ (od-record-punt! (cdr res)))
                                (_ (when tier-ctx-box (set-box! tier-ctx-box #f)))
-                               (wrapped (od-wrap-arity-for-fallback spec cenv pvec raw-body outer-env))
+                               (defn-self-name (od-defn-self-name spec ns outer-env))
+                               (wrapped (od-wrap-arity-for-fallback spec cenv pvec raw-body outer-env
+                                                                    defn-self-name '()))
                                (proc0 (od-fallback-eval wrapped ns #f exp-box))
                                (direct (if (null? outer-env)
                                            proc0
@@ -1474,6 +1538,242 @@
                                     (od-lazy-arity-tier-state-set! arity 'done))))
                             (od-lazy-arity-compiled arity)))))))))))))
 
+;; Pure non-mutating rewriter that substitutes recorded constant collection and
+;; quoted-collection forms with unique synthetic closure parameters across
+;; RAW-BODY and EXPS-SNAP expansions while keeping every macro-call `orig` key
+;; in EXPS-SNAP `eq?`-intact for `hc-replay-pop!`.
+;; Returns (values ok? raw-body' exps-snap' used-syms used-vals).
+;; If any recorded entry in CONST-FORMS-SNAP is not matched, returns
+;; (values #f #f #f #f #f) so tier-up refuses cleanly.
+(define (od-subst-const-forms pvec raw-body outer-env exps-snap const-forms-snap defn-self-name)
+  (define prefix "__od_const_")
+  (define prefix-len (string-length prefix))
+  (define (prefixed? s)
+    (and (string? s)
+         (fx>=? (string-length s) prefix-len)
+         (string=? (substring s 0 prefix-len) prefix)))
+  ;; Collect any existing symbol names starting with "__od_const_" to guarantee uniqueness.
+  (let ((taken '()))
+    (define (note-name! nm)
+      (when (and (prefixed? nm) (not (member nm taken)))
+        (set! taken (cons nm taken))))
+    (for-each (lambda (l) (note-name! (od-local-name l))) outer-env)
+    (when defn-self-name (note-name! defn-self-name))
+    (let scan-names ((f (list pvec raw-body exps-snap)))
+      (cond
+        ((symbol-t? f) (note-name! (symbol-t-name f)))
+        ((pair? f) (scan-names (car f)) (scan-names (cdr f)))
+        ((vector? f)
+         (let ((n (vector-length f)))
+           (let loop ((i 0))
+             (when (fx<? i n) (scan-names (vector-ref f i)) (loop (fx+ i 1))))))
+        ((pvec? f)
+         (let ((n (pvec-count f)))
+           (let loop ((i 0))
+             (when (fx<? i n) (scan-names (pvec-nth-d f i jolt-nil)) (loop (fx+ i 1))))))
+        ((hc-set? f)
+         (scan-names (hc-set-items f)))
+        ((hc-map? f)
+         (pmap-fold f (lambda (k v _) (scan-names k) (scan-names v) #f) #f))
+        ((or (cseq? f) (jolt-lazyseq? f))
+         (unless (empty-list-t? f)
+           (for-each scan-names (seq->list f))))
+        (else #f)))
+    ;; Allocate synthetic symbols and populate match-tbl: form -> #(sym matched?-box used?-box val)
+    (let* ((cf-list (reverse const-forms-snap))
+           (match-tbl (make-eq-hashtable))
+           (orig-tbl (make-eq-hashtable))
+           (entries
+            (let loop ((xs cf-list) (idx 0) (acc '()))
+              (if (null? xs)
+                  (reverse acc)
+                  (let next-id ((i idx))
+                    (let ((nm (string-append prefix (number->string i) "__")))
+                      (if (member nm taken)
+                          (next-id (fx+ i 1))
+                          (let* ((sym (jolt-symbol #f nm))
+                                 (ent (vector sym (box #f) (box #f) (cdar xs))))
+                            (hashtable-set! match-tbl (caar xs) ent)
+                            (loop (cdr xs) (fx+ i 1) (cons ent acc)))))))))
+           (_ (for-each (lambda (e) (hashtable-set! orig-tbl (vector-ref e 0) #t)) exps-snap)))
+      ;; Recursively mark any nested recorded constant forms inside a matched outer form.
+      (define (mark-nested-children! f)
+        (define (visit x)
+          (let ((e (hashtable-ref match-tbl x #f)))
+            (when e (set-box! (vector-ref e 1) #t)))
+          (mark-nested-children! x))
+        (cond
+          ((pvec? f)
+           (let ((n (pvec-count f)))
+             (let loop ((i 0))
+               (when (fx<? i n) (visit (pvec-nth-d f i jolt-nil)) (loop (fx+ i 1))))))
+          ((hc-set? f)
+           (let* ((items (hc-set-items f))
+                  (n (pvec-count items)))
+             (let loop ((i 0))
+               (when (fx<? i n) (visit (pvec-nth-d items i jolt-nil)) (loop (fx+ i 1))))))
+          ((hc-map? f)
+           (let* ((pairs (hc-map-pairs f))
+                  (n (pvec-count pairs)))
+             (let loop ((i 0))
+               (when (fx<? i n)
+                 (let ((pr (pvec-nth-d pairs i jolt-nil)))
+                   (visit (pvec-nth-d pr 0 jolt-nil))
+                   (visit (pvec-nth-d pr 1 jolt-nil)))
+                 (loop (fx+ i 1))))))
+          ((or (cseq? f) (jolt-lazyseq? f))
+           (unless (empty-list-t? f)
+             (for-each visit (seq->list f))))
+          ((pair? f)
+           (visit (car f))
+           (visit (cdr f)))
+          (else #f)))
+      (define (walk-list xs)
+        (let loop ((xs xs) (acc '()) (changed? #f))
+          (if (null? xs)
+              (values (reverse acc) changed?)
+              (let ((y (walk (car xs))))
+                (loop (cdr xs) (cons y acc) (or changed? (not (eq? y (car xs)))))))))
+      (define (walk-bvec bvec)
+        (let* ((n (pvec-count bvec))
+               (v (make-vector n))
+               (changed? #f))
+          (let loop ((i 0))
+            (when (fx<? i n)
+              (let ((el (pvec-nth-d bvec i jolt-nil)))
+                (if (fxzero? (fxand i 1))
+                    (vector-set! v i el)
+                    (let ((y (walk el)))
+                      (unless (eq? y el) (set! changed? #t))
+                      (vector-set! v i y))))
+              (loop (fx+ i 1))))
+          (if changed? (hc-keep-identity bvec (make-pvec v)) bvec)))
+      (define (rebuild-list orig items)
+        (let ((new (hc-keep-identity orig (apply jolt-list items))))
+          (when (and (cseq? orig) (rdr-ctor-call? orig))
+            (rdr-mark-ctor-form new))
+          new))
+      (define (walk f)
+        (cond
+          ;; CRITICAL replay invariant: keep macro-call orig keys eq?-intact!
+          ((hashtable-ref orig-tbl f #f) f)
+          ;; Direct match in recorded constant forms
+          ((hashtable-ref match-tbl f #f)
+           => (lambda (ent)
+                (set-box! (vector-ref ent 1) #t)
+                (set-box! (vector-ref ent 2) #t)
+                (mark-nested-children! f)
+                (vector-ref ent 0)))
+          ((or (hc-literal? f) (symbol-t? f) (empty-list-t? f)) f)
+          ((pair? f)
+           (let ((a (walk (car f))) (d (walk (cdr f))))
+             (if (and (eq? a (car f)) (eq? d (cdr f))) f (cons a d))))
+          ((pvec? f)
+           (let* ((n (pvec-count f))
+                  (v (make-vector n))
+                  (changed? #f))
+             (let loop ((i 0))
+               (when (fx<? i n)
+                 (let* ((el (pvec-nth-d f i jolt-nil))
+                        (y (walk el)))
+                   (unless (eq? y el) (set! changed? #t))
+                   (vector-set! v i y))
+                 (loop (fx+ i 1))))
+             (if changed? (hc-keep-identity f (make-pvec v)) f)))
+          ((hc-set? f)
+           (if (pset? f)
+               (let-values (((items changed?) (walk-list (pset-fold f cons '()))))
+                 (if changed? (hc-keep-identity f (apply jolt-hash-set items)) f))
+               (let* ((v (jolt-get f hc-kw-value))
+                      (nv (walk v)))
+                 (if (eq? nv v) f (hc-keep-identity f (jolt-assoc f hc-kw-value nv))))))
+          ((hc-map? f)
+           (let ((order (rdr-map-order-ref f)))
+             (if order
+                 (let-values (((kvs changed?) (walk-list order)))
+                   (if changed? (hc-keep-identity f (rdr-make-map kvs)) f))
+                 (let-values (((kvs changed?)
+                               (walk-list (pmap-fold f (lambda (k v a) (cons k (cons v a))) '()))))
+                   (if changed? (hc-keep-identity f (apply jolt-hash-map kvs)) f)))))
+          ((or (cseq? f) (jolt-lazyseq? f))
+           (let ((items (seq->list f)))
+             (if (null? items)
+                 f
+                 (let* ((h (car items))
+                        (hname (and (symbol-t? h) (symbol-t-name h)))
+                        (hns (and (symbol-t? h) (hc-sym-ns h)))
+                        (core-or-bare? (and hname (or (jolt-nil? hns)
+                                                      (and (string? hns) (string=? hns "clojure.core"))))))
+                   (cond
+                     ;; Non-expression or opaque subtrees: never descend
+                     ((and core-or-bare?
+                           (or (string=? hname "quote")
+                               (string=? hname "var")
+                               (string=? hname "fn*")
+                               (string=? hname "fn")
+                               (string=? hname "defmacro")
+                               (string=? hname "syntax-quote")))
+                      f)
+                     ((and hname (string? hns) (string=? hns "jolt.host")
+                           (string=? hname "load-time-value"))
+                      f)
+                     ;; Binding forms: skip even binding-target indices, rewrite odd init indices + body
+                     ((and core-or-bare?
+                           (or (string=? hname "let*")
+                               (string=? hname "let")
+                               (string=? hname "loop*")
+                               (string=? hname "loop")
+                               (string=? hname "letfn*"))
+                           (pair? (cdr items))
+                           (od-plain-bvec? (cadr items)))
+                      (let* ((bv0 (cadr items))
+                             (bv1 (walk-bvec bv0)))
+                        (let-values (((body1 body-ch?) (walk-list (cddr items))))
+                          (if (and (eq? bv1 bv0) (not body-ch?))
+                              f
+                              (rebuild-list f (cons h (cons bv1 body1)))))))
+                     ;; (def name ...) : skip name
+                     ((and core-or-bare?
+                           (string=? hname "def")
+                           (pair? (cdr items))
+                           (symbol-t? (cadr items)))
+                      (let-values (((rest1 ch?) (walk-list (cddr items))))
+                        (if (not ch?) f (rebuild-list f (cons h (cons (cadr items) rest1))))))
+                     ;; (catch Cls e body...) : skip Cls and e
+                     ((and hname (jolt-nil? hns)
+                           (string=? hname "catch")
+                           (fx>=? (length items) 3)
+                           (symbol-t? (cadr items))
+                           (symbol-t? (caddr items)))
+                      (let-values (((body1 ch?) (walk-list (cdddr items))))
+                        (if (not ch?)
+                            f
+                            (rebuild-list f (cons h (cons (cadr items) (cons (caddr items) body1)))))))
+                     ;; General expression list
+                     (else
+                      (let-values (((items1 ch?) (walk-list items)))
+                        (if (not ch?) f (rebuild-list f items1)))))))))
+          (else f)))
+      (let* ((body1 (walk raw-body))
+             (exps1 (map (lambda (e)
+                           (let* ((exp0 (vector-ref e 2))
+                                  (exp1 (walk exp0)))
+                             (if (eq? exp1 exp0)
+                                 e
+                                 (vector (vector-ref e 0) (vector-ref e 1) exp1))))
+                         exps-snap)))
+        (if (for-all (lambda (ent) (unbox (vector-ref ent 1))) entries)
+            (let loop ((es entries) (syms '()) (vals '()))
+              (if (null? es)
+                  (values #t body1 exps1 (reverse syms) (reverse vals))
+                  (let ((ent (car es)))
+                    (if (unbox (vector-ref ent 2))
+                        (loop (cdr es)
+                              (cons (vector-ref ent 0) syms)
+                              (cons (vector-ref ent 3) vals))
+                        (loop (cdr es) syms vals)))))
+            (values #f #f #f #f #f))))))
+
 ;; Attempt to tier up a hot on-demand arity to Jolt's native compiler.
 ;; Runs AT MOST ONCE per arity; any refusal or compile error silently leaves
 ;; the arity on its on-demand closure and releases tier-ctx-box.
@@ -1508,6 +1808,7 @@
                             (consts-box (vector-ref tc 1))
                             (lazy-branches-box (vector-ref tc 2))
                             (refuse-box (vector-ref tc 3))
+                            (const-forms-box (vector-ref tc 4))
                             (cenv (let ((c (od-lazy-fn-spec-cenv spec))
                                         (cls (od-lazy-fn-spec-class-name spec)))
                                     (if cls (od-cenv-in-class c cls) c)))
@@ -1531,14 +1832,32 @@
                                                  branches-snap)))
                                   (if (not uncompiled-ok?)
                                       (set! refuse-reason 'foreign-macro)
-                                      (let* ((wrapped (od-wrap-arity-for-fallback spec cenv pvec raw-body outer-env))
-                                             (exps-snap (jolt-with-mutex od-lazy-mu (unbox exp-box)))
-                                             (proc0 (od-fallback-eval wrapped ns #f (box exps-snap))))
-                                        (if (procedure? proc0)
-                                            (set! result (if (null? outer-env)
-                                                             proc0
-                                                             (cons proc0 outer-env)))
-                                            (set! failed? #t))))))))))
+                                      (let-values (((ref2 exps-snap cf-snap)
+                                                    (jolt-with-mutex od-lazy-mu
+                                                      (values (unbox refuse-box)
+                                                              (unbox exp-box)
+                                                              (unbox const-forms-box)))))
+                                        (if ref2
+                                            (set! refuse-reason ref2)
+                                            (let ((defn-self-name (od-defn-self-name spec ns outer-env)))
+                                              (let-values (((ok? body* exps* csyms cvals)
+                                                            (if (null? cf-snap)
+                                                                (values #t raw-body exps-snap '() '())
+                                                                (od-subst-const-forms pvec raw-body outer-env
+                                                                                      exps-snap cf-snap defn-self-name))))
+                                                (if (not ok?)
+                                                    (set! refuse-reason 'const-coll-unmatched)
+                                                    (let* ((wrapped (od-wrap-arity-for-fallback spec cenv pvec body*
+                                                                                                outer-env defn-self-name csyms))
+                                                           (proc1 (od-fallback-eval wrapped ns #f (box exps*)))
+                                                           (proc0 (if (and (procedure? proc1) (pair? cvals))
+                                                                      (od-apply-const-vals proc1 cvals)
+                                                                      proc1)))
+                                                      (if (procedure? proc0)
+                                                          (set! result (if (null? outer-env)
+                                                                           proc0
+                                                                           (cons proc0 outer-env)))
+                                                          (set! failed? #t)))))))))))))))
                        ;; Release all tier-up metadata so lazy branches drop references immediately
                        (jolt-with-mutex od-lazy-mu
                          (set-box! tier-ctx-box #f))))))
@@ -1899,7 +2218,7 @@
 
 ;; Build an `od-lazy-fn-spec` from raw fn clauses WITHOUT analyzing any body.
 ;; `rest-items` is either `([params] body...)` or `(([p1] b1...) ([p2] b2...) ...)`.
-(define (od-make-lazy-fn-spec cenv fn-name rest-items env nc is-fn-macro? cctx class-name)
+(define (od-make-lazy-fn-spec cenv fn-name rest-items env nc is-fn-macro? cctx class-name defn-name)
   (when (null? rest-items)
     (od-punt! cctx 'invalid-fn))
   (let* ((first0 (od-strip-arglist-meta (car rest-items)))
@@ -1959,7 +2278,7 @@
         (set! od-stat-fns-created (+ od-stat-fns-created 1)))
       (make-od-lazy-fn-spec cenv fn-name nc env mask vfixed single?
                             (and single? (car arities)) fvec var-ar
-                            is-fn-macro? class-name #f))))
+                            is-fn-macro? class-name #f defn-name))))
 
 (define (od-own-meta? form)
   (let ((m (hc-coll-meta form)))
@@ -2056,10 +2375,12 @@
                    (not (od-mentions-any? (map od-local-name env) rest-items)))))
          (cap-env (if captures-none? '() env))
          (cap-nc (if captures-none? 0 next-slot))
+         (defn-self? (and named? (od-defn-self-name? (car rest0))))
          (spec (od-make-lazy-fn-spec cenv
-                                     (and named? (not (od-defn-self-name? (car rest0))) fn-name)
+                                     (and named? (not defn-self?) fn-name)
                                      rest-items
-                                     cap-env cap-nc is-fn-macro? cctx cls)))
+                                     cap-env cap-nc is-fn-macro? cctx cls
+                                     (and defn-self? fn-name))))
     (od-prescan-spec-defs! (od-cctx-actx cctx) (od-cctx-ns cctx) spec)
     (if (fxzero? cap-nc)
         (lambda (frame) (od-instantiate-lazy-fn spec od-empty-frame))
@@ -2350,6 +2671,11 @@
                                  (if (and (pair? res) (eq? (car res) 'punt))
                                      (begin
                                        (od-record-punt! (cdr res))
+                                       (when (and tier-ctx-box
+                                                  (or (od-mentions-tier-const? actx branch-form)
+                                                      (exists (lambda (e) (od-mentions-tier-const? actx (vector-ref e 2)))
+                                                              (unbox exp-box))))
+                                         (od-refuse-tier-box! tier-ctx-box 'punted-const))
                                        (od-fallback-compile-expr cenv branch-form env exp-box))
                                      (let ((needed (unbox local-max)))
                                        (when (and arity-size-box (fx>? needed (unbox arity-size-box)))
@@ -2596,6 +2922,11 @@
                                               (if (and (pair? res) (eq? (car res) 'punt))
                                                   (begin
                                                     (od-record-punt! (cdr res))
+                                                    (when (and tier-ctx-box
+                                                               (or (od-mentions-tier-const? actx bodyf)
+                                                                   (exists (lambda (e) (od-mentions-tier-const? actx (vector-ref e 2)))
+                                                                           (unbox exp-box))))
+                                                      (od-refuse-tier-box! tier-ctx-box 'punted-const))
                                                     (if (null? bodyf)
                                                         (lambda (fr) jolt-nil)
                                                         (let ((bexpr (if (null? (cdr bodyf))
@@ -2824,7 +3155,8 @@
          (macro-arities (ce-macro-arities after-meta)))
     (hc-intern! actx ns nm)
     (let* ((spec (od-make-lazy-fn-spec (od-cctx-cenv cctx) #f macro-arities env next-slot #t cctx
-                                       (od-fn-class-name (od-cctx-cenv cctx) form 'def nm)))
+                                       (od-fn-class-name (od-cctx-cenv cctx) form 'def nm)
+                                       #f))
            (_ (od-prescan-spec-defs! actx ns spec))
            (fn-fn (if (fxzero? next-slot)
                       (lambda (frame) (od-instantiate-lazy-fn spec od-empty-frame))
@@ -2866,9 +3198,11 @@
                                (let* ((cenv (od-capture-compile-env ns form 'ns-level))
                                       (cctx (make-od-cctx punt-k cenv actx '() exp-box))
                                       ;; unnamed, as the compiled defn's fn is: a
-                                      ;; self-call goes through the var
+                                      ;; self-call goes through the var; pass nm as
+                                      ;; defn-name for single-arity defn-self-call on tier-up.
                                       (spec (od-make-lazy-fn-spec cenv #f after-meta '() 0 #t cctx
-                                                                  (od-fn-class-name cenv form 'def nm)))
+                                                                  (od-fn-class-name cenv form 'def nm)
+                                                                  nm))
                                       (base0 (let ((sm (hc-sym-meta name-sym))) (if (pmap? sm) sm empty-pmap)))
                                       (base1 (if private? (jolt-assoc1 base0 od-kw-private #t) base0))
                                       (base2 (jolt-assoc1 base1 od-kw-arglists arglists))
@@ -3335,12 +3669,12 @@
         (if (od-constant-form? form)
             (let ((v (base-fn od-empty-frame)))
               ;; Non-empty constant collections in value position have observable
-              ;; object identity (identical?); refuse tier-up so identity cannot
-              ;; flip across promotion. Call-head collections (e.g. (#{:a :b} x))
-              ;; never escape.
+              ;; object identity (identical?); record (form . v) so tier-up can
+              ;; bind the exact same object via a synthetic closure parameter.
+              ;; Call-head collections (e.g. (#{:a :b} x)) never escape.
               (when (and (not (od-cctx-call-head? cctx))
                          (fx>? (jolt-count v) 0))
-                (od-refuse-tier! cctx 'const-coll))
+                (od-record-tier-const-form! cctx form v))
               (lambda (frame) v))
             base-fn)
         (let ((mfn (od-compile m cctx env next-slot max-box #f #f)))
@@ -3679,7 +4013,7 @@
                                  (and (pmap? v) (fx>? (pmap-cnt v) 0))
                                  (and (pset? v) (fx>? (jolt-count v) 0))
                                  (cseq? v)))
-                    (od-refuse-tier! cctx 'const-coll))
+                    (od-record-tier-const-form! cctx form v))
                   (lambda (frame) v)))
                ((string=? sf "if")
                 (let ((n (length items)))

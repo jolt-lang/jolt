@@ -182,3 +182,197 @@
          (append-char-arr)
          (catch-err (value-of-nil))
          (value-of-char-arr))
+
+;; 7. Constant collection preservation across tier-up (3a)
+(defn const-vec-fn [] [:a 1])
+(defn const-nested-vec-fn [] [:a [:b 2]])
+(defn const-map-fn [] {:k :v})
+(defn const-set-fn [] #{:a :b})
+(defn const-quote-list-fn [] '(1 2))
+(defn const-mixed-colls [x]
+  {:vec [x [:nv 1]] :map {:a [:nm 2] :x x} :set #{x [:ns 3]}})
+
+(def const-macro-runs (atom 0))
+(defmacro wrap-const-macro [x]
+  (swap! const-macro-runs inc)
+  `(cond
+     (= ~x 0) [:m0 0]
+     (= ~x 1) [:m1 1]
+     :else [:me 2]))
+(defn const-in-macro [x] (wrap-const-macro x))
+
+(defn const-lazy-branches [flag]
+  (if flag [:taken 1] [:untaken 2]))
+
+(defn make-const-capture [k]
+  (fn [x]
+    (let [v [:cap-const 42]]
+      [v (+ k x)])))
+
+(defn const-over-20 [i]
+  (let [c0  [:c 0]  c1  [:c 1]  c2  [:c 2]  c3  [:c 3]  c4  [:c 4]
+        c5  [:c 5]  c6  [:c 6]  c7  [:c 7]  c8  [:c 8]  c9  [:c 9]
+        c10 [:c 10] c11 [:c 11] c12 [:c 12] c13 [:c 13] c14 [:c 14]
+        c15 [:c 15] c16 [:c 16] c17 [:c 17] c18 [:c 18] c19 [:c 19]
+        c20 [:c 20] c21 [:c 21] c22 [:c 22] c23 [:c 23] c24 [:c 24]]
+    (nth [c0 c1 c2 c3 c4 c5 c6 c7 c8 c9
+          c10 c11 c12 c13 c14 c15 c16 c17 c18 c19
+          c20 c21 c22 c23 c24]
+         i)))
+
+(defn const-name-collision [__od_const_0__]
+  [__od_const_0__ [:coll 9]])
+
+(let [check-id (fn [f]
+                 (let [a (f)]
+                   (dotimes [_ 100] (f))
+                   (identical? a (f))))
+      nv1 (const-nested-vec-fn)
+      _   (dotimes [_ 100] (const-nested-vec-fn))
+      nv2 (const-nested-vec-fn)
+      mx1 (const-mixed-colls 1)
+      _   (dotimes [i 100] (const-mixed-colls i))
+      mx2 (const-mixed-colls 2)
+      cm0 (const-in-macro 0)
+      cm1 (const-in-macro 1)
+      _   (dotimes [i 100] (const-in-macro (mod i 2)))
+      cm0b (const-in-macro 0)
+      cm1b (const-in-macro 1)
+      cme1 (const-in-macro 2)
+      cme2 (const-in-macro 2)
+      lb1 (const-lazy-branches true)
+      _   (dotimes [_ 100] (const-lazy-branches true))
+      lb2 (const-lazy-branches true)
+      lbu1 (const-lazy-branches false)
+      lbu2 (const-lazy-branches false)
+      capf (make-const-capture 10)
+      [cv1 cr1] (capf 5)
+      _   (dotimes [i 100] (capf i))
+      [cv2 cr2] (capf 6)
+      o0a (const-over-20 0)
+      o24a (const-over-20 24)
+      _   (dotimes [i 100] (const-over-20 (mod i 25)))
+      o0b (const-over-20 0)
+      o24b (const-over-20 24)
+      [ncv1 ncc1] (const-name-collision :arg1)
+      _   (dotimes [i 100] (const-name-collision i))
+      [ncv2 ncc2] (const-name-collision :arg2)]
+  (println "const-tier"
+           (check-id const-vec-fn)
+           (identical? nv1 nv2)
+           (identical? (second nv1) (second nv2))
+           (check-id const-map-fn)
+           (check-id const-set-fn)
+           (check-id const-quote-list-fn)
+           (identical? (second (:vec mx1)) (second (:vec mx2)))
+           (identical? (:a (:map mx1)) (:a (:map mx2)))
+           (identical? cm0 cm0b)
+           (identical? cm1 cm1b)
+           (identical? cme1 cme2)
+           @const-macro-runs
+           (identical? lb1 lb2)
+           (identical? lbu1 lbu2)
+           (identical? cv1 cv2)
+           cr1 cr2
+           (identical? o0a o0b)
+           (identical? o24a o24b)
+           ncv1 ncv2 (identical? ncc1 ncc2)))
+
+;; 8. Single-arity recursive defn self-call optimization (3b)
+(defn fib [n]
+  (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+
+;; Also exercise the macro-expanded defn -> od-compile-fn ^:jolt/defn path
+(let [_ 0]
+  (defn macro-path-rec [n]
+    (if (<= n 0) 0 (+ n (macro-path-rec (dec n))))))
+
+(def fib-memo-calls (atom 0))
+(defn fib-memo [n]
+  (swap! fib-memo-calls inc)
+  (if (< n 2) n (+ (fib-memo (- n 1)) (fib-memo (- n 2)))))
+
+(defn ^:dynamic dyn-rec [n]
+  (if (<= n 0) 0 (+ n (dyn-rec (dec n)))))
+
+(defn shadowed-self [shadowed-self]
+  (shadowed-self 41))
+
+(defn rec-with-nested [n]
+  (let [g (fn [x] (+ x n))]
+    (if (<= n 0) g (rec-with-nested (dec n)))))
+
+(let [f10 (fib 10)
+      _   (dotimes [_ 80] (fib 6))
+      f12 (fib 12)
+      f-redef (with-redefs [fib (constantly 100)] (fib 10))
+      ;; Macro-expanded defn path
+      mr-sum (reduce + (for [_ (range 80)] (macro-path-rec 5)))
+      mr-redef (with-redefs [macro-path-rec (constantly 50)] (macro-path-rec 5))
+      ;; Warm fib-memo past tier-up, then memoize via alter-var-root
+      _   (dotimes [_ 80] (fib-memo 4))
+      _   (reset! fib-memo-calls 0)
+      _   (alter-var-root #'fib-memo memoize)
+      fm20 (fib-memo 20)
+      fm-calls @fib-memo-calls
+      ;; Dynamic recursive defn: warm past tier-up, then bind
+      d-before (reduce + (for [_ (range 80)] (dyn-rec 4)))
+      d-bound  (binding [dyn-rec (fn [k] (+ k 1000))] (dyn-rec 5))
+      ;; Shadowed param
+      sh-res   (reduce + (for [_ (range 80)] (shadowed-self inc)))
+      ;; Nested fn class name parity before/after tier-up on recursive defn
+      nc1 (class (rec-with-nested 0))
+      _   (dotimes [_ 80] (rec-with-nested 3))
+      nc2 (class (rec-with-nested 1))]
+  (println "defn-self-tier"
+           f10 f12 f-redef
+           mr-sum mr-redef
+           fm20 fm-calls
+           d-before d-bound
+           sh-res
+           (= nc1 nc2)))
+
+;; 9. Punted lazy branch & catch body containing constant colls / ^:const (3c)
+(def ^:const PUNT_BRANCH_K 11)
+(defn punted-branch-const [flag x]
+  (if flag
+    (do (let [^long y x] y) [:pb 1])
+    x))
+(defn punted-branch-k [flag x]
+  (if flag
+    (do (let [^long y x] y) PUNT_BRANCH_K)
+    x))
+
+(def ^:const PUNT_CATCH_K 23)
+(defn punted-catch-const [x]
+  (try
+    (throw (ex-info "p" {}))
+    (catch Exception _
+      (let [^long y x] y)
+      [:pc 1])))
+(defn punted-catch-k [x]
+  (try
+    (throw (ex-info "p" {}))
+    (catch Exception _
+      (let [^long y x] y)
+      PUNT_CATCH_K)))
+
+(let [pb1 (punted-branch-const true 1)
+      _   (dotimes [i 100] (punted-branch-const true i))
+      pb2 (punted-branch-const true 2)
+      pk1 (punted-branch-k true 1)
+      _   (alter-var-root #'PUNT_BRANCH_K inc)
+      _   (dotimes [i 100] (punted-branch-k true i))
+      pk2 (punted-branch-k true 2)
+      pc1 (punted-catch-const 1)
+      _   (dotimes [i 100] (punted-catch-const i))
+      pc2 (punted-catch-const 2)
+      ck1 (punted-catch-k 1)
+      _   (alter-var-root #'PUNT_CATCH_K inc)
+      _   (dotimes [i 100] (punted-catch-k i))
+      ck2 (punted-catch-k 2)]
+  (println "punted-const-safe"
+           (identical? pb1 pb2)
+           pk1 pk2 @#'PUNT_BRANCH_K
+           (identical? pc1 pc2)
+           ck1 ck2 @#'PUNT_CATCH_K))
