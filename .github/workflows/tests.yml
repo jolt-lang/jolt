@@ -207,6 +207,21 @@ jobs:
         with:
           path: .cache/local
           key: ${{ steps.bionic-chez.outputs.key }}
+      # The seed this job mints, kept between runs like the Linux gate's. With
+      # none it minted from the pinned stage0 on every run: four passes, 1.5 to
+      # 3 minutes before anything else started. The container copies the
+      # workspace, so a restored seed rides in with it, and termux-build.sh
+      # hands the minted one back under target/. The stamp inside it decides
+      # whether make trusts it, so the key only has to be close.
+      - name: Restore bionic seed
+        id: bionic-seed-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            host/chez/seed/*.ss
+            host/chez/seed/.stamp
+          key: seed-bionic-aarch64-${{ hashFiles('host/chez/**', 'jolt-core/**', 'stdlib/**', 'vendor/irregex/**', '!host/chez/seed/**') }}
+          restore-keys: seed-bionic-aarch64-
       - name: Build and gate jolt in Termux (shard ${{ matrix.shard }}/3)
         run: |
           mkdir -p target/release
@@ -226,6 +241,19 @@ jobs:
         with:
           path: .cache/local
           key: ${{ steps.bionic-chez.outputs.key }}
+      - name: Stage bionic seed for the cache
+        if: always() && steps.bionic-seed-cache.outputs.cache-hit != 'true' && hashFiles('target/bionic-seed/.stamp') != ''
+        run: |
+          mkdir -p host/chez/seed
+          cp target/bionic-seed/prelude.ss target/bionic-seed/image.ss target/bionic-seed/.stamp host/chez/seed/
+      - name: Save bionic seed
+        if: always() && steps.bionic-seed-cache.outputs.cache-hit != 'true' && hashFiles('target/bionic-seed/.stamp') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            host/chez/seed/*.ss
+            host/chez/seed/.stamp
+          key: seed-bionic-aarch64-${{ hashFiles('host/chez/**', 'jolt-core/**', 'stdlib/**', 'vendor/irregex/**', '!host/chez/seed/**') }}
 
   # The memory-fault report on bionic x86_64 (chez-patches/0016), whose ucontext
   # the arm64 shards above don't read: bionic names the x86_64 registers in an
@@ -267,6 +295,17 @@ jobs:
         with:
           path: .cache/local
           key: ${{ steps.bionic-chez.outputs.key }}
+      # As in the gate above: this job minted the seed from stage0 for 3 of its
+      # 3.5 minutes.
+      - name: Restore bionic seed
+        id: bionic-seed-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            host/chez/seed/*.ss
+            host/chez/seed/.stamp
+          key: seed-bionic-x86_64-${{ hashFiles('host/chez/**', 'jolt-core/**', 'stdlib/**', 'vendor/irregex/**', '!host/chez/seed/**') }}
+          restore-keys: seed-bionic-x86_64-
       - name: Provision Chez and run faultcontext in Termux
         run: |
           mkdir -p target/release
@@ -286,6 +325,19 @@ jobs:
         with:
           path: .cache/local
           key: ${{ steps.bionic-chez.outputs.key }}
+      - name: Stage bionic seed for the cache
+        if: always() && steps.bionic-seed-cache.outputs.cache-hit != 'true' && hashFiles('target/bionic-seed/.stamp') != ''
+        run: |
+          mkdir -p host/chez/seed
+          cp target/bionic-seed/prelude.ss target/bionic-seed/image.ss target/bionic-seed/.stamp host/chez/seed/
+      - name: Save bionic seed
+        if: always() && steps.bionic-seed-cache.outputs.cache-hit != 'true' && hashFiles('target/bionic-seed/.stamp') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            host/chez/seed/*.ss
+            host/chez/seed/.stamp
+          key: seed-bionic-x86_64-${{ hashFiles('host/chez/**', 'jolt-core/**', 'stdlib/**', 'vendor/irregex/**', '!host/chez/seed/**') }}
 
   android:
     name: Android (bionic)
@@ -322,6 +374,17 @@ jobs:
           for n in chez chezscheme scheme; do
             if command -v "$n"; then echo "::error::$n is on PATH"; exit 1; fi
           done
+      # The seed, kept between runs like the Linux gate's: with none this job
+      # minted it from the pinned stage0 on every run, four passes and about 2
+      # minutes. The stamp inside decides whether make trusts a restored one.
+      - name: Seed cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            host/chez/seed/*.ss
+            host/chez/seed/.stamp
+          key: seed-${{ runner.os }}-${{ hashFiles('host/chez/**', 'jolt-core/**', 'stdlib/**', 'vendor/irregex/**', '!host/chez/seed/**') }}
+          restore-keys: seed-${{ runner.os }}-
       - name: Build
         run: make build
       - name: Run
@@ -464,6 +527,18 @@ jobs:
 
       - name: Show Chez version
         run: chez --version
+
+      # The seed, kept between runs like the Linux gate's: with none this job
+      # minted it from the pinned stage0 on every run, four passes and about 2
+      # minutes. The stamp inside decides whether make trusts a restored one.
+      - name: Seed cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            host/chez/seed/*.ss
+            host/chez/seed/.stamp
+          key: seed-${{ runner.os }}-${{ hashFiles('host/chez/**', 'jolt-core/**', 'stdlib/**', 'vendor/irregex/**', '!host/chez/seed/**') }}
+          restore-keys: seed-${{ runner.os }}-
 
       - name: Gate native dependency paths and Maven resolver
         run: make CHEZ=./chez-install/bin/chez depsunit mvnhttp
