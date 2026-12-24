@@ -69,6 +69,17 @@ ceiling() {  # ceiling <row> <default>
     '$1 == b && $2 == r { d = $3 } END { print d }' "$accept"
 }
 
+# N more alternating runs of $ns, folded into the best of each side so far.
+measure() {  # measure <n>
+  i=0
+  while [ "$i" -lt "$1" ]; do
+    i=$((i + 1))
+    b="$(timed "$work/$ns.base" "$arg")"; c="$(timed "$work/$ns.cand" "$arg")"
+    bmin="$(awk "BEGIN{m=\"$bmin\"+0; v=\"$b\"+0; if (v>0 && (m==0 || v<m)) m=v; print m}")"
+    cmin="$(awk "BEGIN{m=\"$cmin\"+0; v=\"$c\"+0; if (v>0 && (m==0 || v<m)) m=v; print m}")"
+  done
+}
+
 fails=0; rows=0; skipped=0
 printf '%-16s %10s %10s %8s\n' bench baseline candidate ratio
 
@@ -92,13 +103,7 @@ for spec in $(sh "$root/bench/run.sh" --list); do
   timed "$work/$ns.base" "$arg" >/dev/null || true
   timed "$work/$ns.cand" "$arg" >/dev/null || true
   bmin=""; cmin=""
-  i=0
-  while [ "$i" -lt "$rounds" ]; do
-    i=$((i + 1))
-    b="$(timed "$work/$ns.base" "$arg")"; c="$(timed "$work/$ns.cand" "$arg")"
-    bmin="$(awk "BEGIN{m=\"$bmin\"+0; v=\"$b\"+0; if (v>0 && (m==0 || v<m)) m=v; print m}")"
-    cmin="$(awk "BEGIN{m=\"$cmin\"+0; v=\"$c\"+0; if (v>0 && (m==0 || v<m)) m=v; print m}")"
-  done
+  measure "$rounds"
   # A baseline that builds a bench but cannot RUN it — a bench that exercises
   # something the older release lacks, `printing`'s format flags on 0.8.5 —
   # is not a regression; the candidate failing to run one is.
@@ -117,7 +122,18 @@ for spec in $(sh "$root/bench/run.sh" --list); do
   over="$(awk "BEGIN{print (\"$ratio\"+0 > \"$rmax\"+0)}")"
   rows=$((rows + 1))
   note=""
-  [ "$rmax" = "$max" ] || note="  (accepted up to ${rmax}x, ci/bench-accept.txt)"
+  # A row over its ceiling is measured again, four times as long. cst-format's mean
+  # is one of two values ~1.5x apart, by whether a major collection falls in its
+  # runs, and three rounds can catch a different one on each side: 0.8.36's dry runs
+  # read 1.34x, 1.62x and 0.99x. A slowdown in the code is still there after 15.
+  if [ "$over" = 1 ]; then
+    first="$ratio"
+    measure $((rounds * 4))
+    ratio="$(awk "BEGIN{printf \"%.2f\", (\"$cmin\"+0)/(\"$bmin\"+0)}")"
+    over="$(awk "BEGIN{print (\"$ratio\"+0 > \"$rmax\"+0)}")"
+    [ "$over" = 1 ] || note="  (${first}x over the first $rounds rounds)"
+  fi
+  [ "$rmax" = "$max" ] || note="$note  (accepted up to ${rmax}x, ci/bench-accept.txt)"
   [ "$over" = 1 ] && note="  <-- REGRESSED (ceiling ${rmax}x)"
   printf '%-16s %10.1f %10.1f %7sx%s\n' "$ns" "$bmin" "$cmin" "$ratio" "$note"
   [ "$over" = 1 ] && fails=$((fails + 1)) || true
