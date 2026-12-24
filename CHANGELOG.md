@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A process that keeps calling `eval` on generated code no longer grows without
+  bound.** Every symbol name it made, and every fn literal it compiled along with
+  its code, stayed in the runtime's tables for good. They are collected now once
+  nothing holds them (#2453).
 - **`MonthDay/from` and `YearMonth/from` check the fields they read.** From a
   temporal of another library's, or a `reify`, February 30 was taken and month
   13 rolled into the next year. Both are a `DateTimeException`, as on the JVM.

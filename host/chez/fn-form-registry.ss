@@ -62,7 +62,8 @@
 ;; the unit has run. Code loaded from a compiled file carries a copy of its
 ;; name instead, so a load, even one an eval starts, registers strongly as
 ;; before: jolt-with-fn-forms-transient #f is in force around every load.
-;; Lookups by name are unchanged (string=?), they only try both tables.
+;; Lookups by name are unchanged (string=?), they only try both tables
+;; (fn-reg-ref).
 (define fn-forms-transient? (make-thread-parameter #f))
 (define (jolt-with-fn-forms-transient on? thunk)
   (if (eq? (fn-forms-transient?) on?)
@@ -71,9 +72,18 @@
 (define (fn-weak-table) (make-ephemeron-hashtable symbol-pool-hash symbol-pool=?))
 (define fn-form-tbl/w (fn-weak-table))
 (define (fn-transient-key name) (symbol->string (string->symbol name)))
-(define (fn-form-ref name)
-  (or (hashtable-ref fn-form-tbl name #f)
-      (hashtable-ref fn-form-tbl/w name #f)))
+;; NAME's entry in either table, or #f. The strong probe is unlocked, as it
+;; always was. A miss there asks again under the mutex: fn-forms-strong! moves an
+;; entry from one table to the other, so two unlocked probes can straddle the
+;; move and see neither, and an ephemeron table probes an address-hashed one
+;; inside, which another thread's insert may be resizing. The answer has to be
+;; right, not just safe: (class f) memoizes a miss.
+(define (fn-reg-ref strong weak name)
+  (or (hashtable-ref strong name #f)
+      (jolt-with-mutex fn-form-tbl-mu
+        (or (hashtable-ref strong name #f)
+            (hashtable-ref weak name #f)))))
+(define (fn-form-ref name) (fn-reg-ref fn-form-tbl fn-form-tbl/w name))
 (define (fn-form-known? name)
   (or (hashtable-contains? fn-form-tbl name)
       (hashtable-contains? fn-form-tbl/w name)
@@ -84,29 +94,21 @@
 ;; another copy of the name than the later one does, and one key cannot keep
 ;; both alive.
 (define (fn-forms-strong! name)
-  (let ((r (hashtable-ref fn-form-tbl/w name #f)))
-    (when r
-      (hashtable-delete! fn-form-tbl/w name)
-      (hashtable-set! fn-form-tbl name r)))
-  (let ((c (hashtable-ref fn-class-only-tbl/w name #f)))
-    (when c
-      (hashtable-delete! fn-class-only-tbl/w name)
-      (hashtable-set! fn-class-only-tbl name c)))
-  (let ((p (hashtable-ref fn-pos-tbl/w name #f)))
-    (when p
-      (hashtable-delete! fn-pos-tbl/w name)
-      (hashtable-set! fn-pos-tbl name p)))
-  (let ((f (hashtable-ref fn-flags-tbl/w name #f)))
-    (when f
-      (hashtable-delete! fn-flags-tbl/w name)
-      (hashtable-set! fn-flags-tbl name f))))
+  (define (move! weak strong)
+    (let ((v (hashtable-ref weak name #f)))
+      (when v
+        (hashtable-set! strong name v)
+        (hashtable-delete! weak name))))
+  (move! fn-form-tbl/w fn-form-tbl)
+  (move! fn-class-only-tbl/w fn-class-only-tbl)
+  (move! fn-pos-tbl/w fn-pos-tbl)
+  (move! fn-flags-tbl/w fn-flags-tbl))
 ;; The table a registration of NAME goes into, and the key: the transient twin
 ;; for an eval'd literal whose name is new, else the strong table.
 (define (fn-reg-target name strong weak)
   (if (and (fn-forms-transient?) (not (hashtable-contains? fn-name-reused name)))
       (values weak (fn-transient-key name))
       (values strong name)))
-
 
 ;; LIVE-NAMES is the optional fifth argument, and only a SPLICED copy of a
 ;; literal has one. free-names are the names the source form uses, so they are
@@ -202,7 +204,7 @@
               (loop (cons (cons l c) acc))))))))
 ;; (file . #((line . column) ...)) or #f
 (define (fn-pos-lookup name)
-  (let ((e (or (hashtable-ref fn-pos-tbl name #f) (hashtable-ref fn-pos-tbl/w name #f))))
+  (let ((e (fn-reg-ref fn-pos-tbl fn-pos-tbl/w name)))
     (and e
          (begin
            (when (bytevector? (cdr e))
@@ -263,9 +265,7 @@
                 ;; nearly every registration, into a table nearly always empty
                 ((fx>? (hashtable-size t) 0) (hashtable-delete! t k))))))))
 (define (fn-flags-of name)
-  (jolt-with-mutex fn-form-tbl-mu
-    (or (hashtable-ref fn-flags-tbl name #f)
-        (hashtable-ref fn-flags-tbl/w name fn-flags-default))))
+  (or (fn-reg-ref fn-flags-tbl fn-flags-tbl/w name) fn-flags-default))
 ;; The class a registered literal's closures report, from the name its code
 ;; object carries (the literal's unique letrec name), or #f.
 (define (fn-literal-class-of-name nm)
@@ -273,8 +273,7 @@
        (let ((reg (fn-form-ref nm)))
          (if reg
              (and (fx>? (vector-length reg) 6) (vector-ref reg 6))
-             (or (hashtable-ref fn-class-only-tbl nm #f)
-                 (hashtable-ref fn-class-only-tbl/w nm #f))))))
+             (fn-reg-ref fn-class-only-tbl fn-class-only-tbl/w nm)))))
 (define (fn-literal-class p)
   (and (procedure? p) (fn-literal-class-of-name (sa-procedure-code-name p))))
 (set! procedure-class-name-hook fn-literal-class)
