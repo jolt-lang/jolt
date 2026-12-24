@@ -253,7 +253,7 @@ jobs:
           path: |
             host/chez/seed/*.ss
             host/chez/seed/.stamp
-          key: seed-bionic-aarch64-${{ hashFiles('host/chez/**', 'jolt-core/**', 'stdlib/**', 'vendor/irregex/**', '!host/chez/seed/**') }}
+          key: ${{ steps.bionic-seed-cache.outputs.cache-primary-key }}
 
   # The memory-fault report on bionic x86_64 (chez-patches/0016), whose ucontext
   # the arm64 shards above don't read: bionic names the x86_64 registers in an
@@ -337,7 +337,7 @@ jobs:
           path: |
             host/chez/seed/*.ss
             host/chez/seed/.stamp
-          key: seed-bionic-x86_64-${{ hashFiles('host/chez/**', 'jolt-core/**', 'stdlib/**', 'vendor/irregex/**', '!host/chez/seed/**') }}
+          key: ${{ steps.bionic-seed-cache.outputs.cache-primary-key }}
 
   android:
     name: Android (bionic)
