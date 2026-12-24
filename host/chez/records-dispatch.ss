@@ -10,13 +10,30 @@
 ;; dot-dispatch fallback used by emit for (.method record args): find the method
 ;; in ANY protocol the record's type implements.
 ;; java.util.Iterator over a jolt seqable: (.iterator coll) returns a jiterator
-;; holding a mutable cursor over (seq coll); (.hasNext it)/(.next it) walk it.
+;; holding a mutable cursor; (.hasNext it)/(.next it) walk it. Plain persistent
+;; vectors use a (index . pvec) pair cursor to index directly via pvec-nth-in-range
+;; without allocating seq cells (a pair rather than a vector so it never collides
+;; with Gambit's vector-backed records); other seqables hold a seq cursor.
 ;; hiccup/compiler's run! loop iterates collections this way.
 (define-record-type jiterator (fields (mutable cur)) (nongenerative jolt-iterator-v1))
-(define (rd-collection-iterator obj) (make-jiterator (jolt-seq obj)))
-;; (seq an-iterator) / (iterator-seq it): a jiterator wraps the remaining seq in
-;; cur, so seq just yields it — clojure.test's (iterator-seq (.iterator coll)).
-(register-seq-arm! jiterator? jiterator-cur)
+(define (rd-collection-iterator obj)
+  (if (and (pvec? obj) (not (jolt-subvec-view? obj)))
+      (let ((n (pvec-cnt obj)))
+        (if (fx> n 0)
+            (make-jiterator (cons 0 obj))
+            (make-jiterator jolt-nil)))
+      (make-jiterator (jolt-seq obj))))
+;; (seq an-iterator) / (iterator-seq it): materialize the remaining elements
+;; without advancing the iterator cursor — clojure.test's (iterator-seq (.iterator coll)).
+(define (jiterator-as-seq obj)
+  (let ((c (jiterator-cur obj)))
+    (if (pair? c)
+        (let ((i (car c)) (v (cdr c)))
+          (if (fx< i (pvec-cnt v))
+              (cseq-vec (pvec-nth-in-range v i) v i sk-chunked-seq)
+              jolt-nil))
+        (jolt-seq c))))
+(register-seq-arm! jiterator? jiterator-as-seq)
 
 ;; iterator-seq is RT.chunkIteratorSeq: hasNext is asked when the seq is made,
 ;; and each realization pulls up to 32 through next() — hasNext before the
@@ -48,7 +65,7 @@
         (if (fx=? i 0) c (loop (fx- i 1) c))))))
 (define (jolt-iterator-seq it)
   (cond
-    ((jiterator? it) (jolt-seq (jiterator-cur it)))
+    ((jiterator? it) (jiterator-as-seq it))
     ;; anything that cannot be an Iterator — a jolt collection, nil — seqs as
     ;; itself: the documented superset (the JVM raises ClassCastException)
     ((not (or (jhost? it) (jreify? it) (jrec? it))) (jolt-seq it))
@@ -458,28 +475,62 @@
        => (lambda (m) (apply m obj rest)))
       (else (dispatch-miss obj method-name rest)))))
 
-;; java.util.Iterator over a jolt seq.
+;; java.util.Iterator over a jolt seq or vector cursor.
 (define (rd-iterator-has-next? obj)
-  (not (jolt-nil? (jolt-seq (jiterator-cur obj)))))
+  (let ((c (jiterator-cur obj)))
+    (cond
+      ((pair? c) (fx< (car c) (pvec-cnt (cdr c))))
+      ((cseq? c) #t)
+      ((or (jolt-nil? c) (empty-list-t? c)) #f)
+      (else (let ((s (jolt-seq c)))
+              (jiterator-cur-set! obj s)
+              (not (jolt-nil? s)))))))
 (define (rd-iterator-next obj)
-  (let ((s (jolt-seq (jiterator-cur obj))))
-    (if (jolt-nil? s)
-        (throw-jvm (quote NoSuchElementException) "iterator exhausted")
-        (let ((v (jolt-first s)))
-          (jiterator-cur-set! obj (jolt-rest s))
-          v))))
+  (let ((c (jiterator-cur obj)))
+    (cond
+      ((pair? c)
+       (let ((i (car c)) (v (cdr c)))
+         (if (fx< i (pvec-cnt v))
+             (let ((el (pvec-nth-in-range v i)))
+               (set-car! c (fx+ i 1))
+               el)
+             (throw-jvm (quote NoSuchElementException) "iterator exhausted"))))
+      ((cseq? c)
+       (let ((v (cseq-first c))
+             (t (cseq-tail c)))
+         ;; Advance lazily: realized tails and lazyseq tails are read directly
+         ;; without forcing; vector/chunked cells use force?=#f so crossing a
+         ;; chunk boundary never realizes the next lazy chunk ahead of hasNext.
+         (jiterator-cur-set! obj
+           (cond
+             ((cseq? t) t)
+             ((jolt-nil? t) jolt-nil)
+             ((jolt-lazyseq? t) t)
+             ((empty-list-t? t) jolt-nil)
+             ((cseq-cvec c) (cseq-cvec-more c #f))
+             (else (jolt-rest c))))
+         v))
+      ((or (jolt-nil? c) (empty-list-t? c))
+       (throw-jvm (quote NoSuchElementException) "iterator exhausted"))
+      (else
+       (let ((s (jolt-seq c)))
+         (if (jolt-nil? s)
+             (begin (jiterator-cur-set! obj jolt-nil)
+                    (throw-jvm (quote NoSuchElementException) "iterator exhausted"))
+             (let ((v (jolt-first s)))
+               (jiterator-cur-set! obj (jolt-rest s))
+               v)))))))
 (define (rd-iterator-method obj method-name rest)
   (cond ((string=? method-name "hasNext") (rd-iterator-has-next? obj))
         ((string=? method-name "next") (rd-iterator-next obj))
         ;; Iterator.forEachRemaining(Consumer): drains what is left
         ((and (string=? method-name "forEachRemaining") (pair? rest))
-         (let loop ()
-           (let ((s (jolt-seq (jiterator-cur obj))))
-             (if (jolt-nil? s)
-                 jolt-nil
-                 (begin (jiterator-cur-set! obj (jolt-rest s))
-                        (jolt-fi-call (car rest) "accept" (jolt-first s))
-                        (loop))))))
+         (let ((f (car rest)))
+           (let loop ()
+             (if (rd-iterator-has-next? obj)
+                 (begin (jolt-fi-call f "accept" (rd-iterator-next obj))
+                        (loop))
+                 jolt-nil))))
         (else (dispatch-miss obj method-name rest))))
 
 ;; clojure.lang.Keyword interop.

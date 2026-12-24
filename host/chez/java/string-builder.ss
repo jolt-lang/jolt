@@ -56,18 +56,10 @@
 (define-syntax sb-wrote! (syntax-rules () ((_ st) (vector-set! st 3 #f))))
 
 ;; --- operations on the state vector: no locking here ---------------------------
-;; Copy piece[0, pn) into buf at n. A short piece goes char by char: string-copy!
-;; is a library call that checks its arguments, which is most of the cost of a
-;; one-char piece; from about four chars on the call is the faster copy.
-(define (%sb-copy-in! buf n piece pn)
-  (if (fx<? pn 4)
-      (let loop ((i 0))
-        (when (fx<? i pn)
-          (string-set! buf (fx+ n i) (string-ref piece i))
-          (loop (fx+ i 1))))
-      (sa-string-copy-range! buf n piece 0 pn)))
 ;; Copy the pending pieces into dst, ending at `end`: they are newest first, so
-;; each one goes just below the one after it.
+;; each one goes just below the one after it. Short pieces (1..4 chars) copy
+;; inline without calling into sa-string-copy-range! (whose argument checks
+;; dominate for tiny HTML/SQL tokens); 5+ chars take the range copy.
 (define (%sb-copy-pending! dst end pend)
   (let loop ((ps pend) (at end))
     (unless (null? ps)
@@ -77,7 +69,23 @@
               (string-set! dst from p)
               (loop (cdr ps) from))
             (let* ((pn (string-length p)) (from (fx- at pn)))
-              (%sb-copy-in! dst from p pn)
+              (cond
+                ((fx=? pn 1)
+                 (string-set! dst from (string-ref p 0)))
+                ((fx=? pn 2)
+                 (string-set! dst from (string-ref p 0))
+                 (string-set! dst (fx+ from 1) (string-ref p 1)))
+                ((fx=? pn 3)
+                 (string-set! dst from (string-ref p 0))
+                 (string-set! dst (fx+ from 1) (string-ref p 1))
+                 (string-set! dst (fx+ from 2) (string-ref p 2)))
+                ((fx=? pn 4)
+                 (string-set! dst from (string-ref p 0))
+                 (string-set! dst (fx+ from 1) (string-ref p 1))
+                 (string-set! dst (fx+ from 2) (string-ref p 2))
+                 (string-set! dst (fx+ from 3) (string-ref p 3)))
+                (else
+                 (sa-string-copy-range! dst from p 0 pn)))
               (loop (cdr ps) from)))))))
 ;; ensureCapacityInternal's arithmetic on the logical capacity.
 (define (%sb-grow-cap! st min)
@@ -123,16 +131,28 @@
         (let ((out (substring (vector-ref st 0) 0 n)))
           (vector-set! st 3 out)
           out)
-        (let ((out (make-string n #\nul)) (fl (vector-ref st 6)))
-          (sa-string-copy-range! out 0 (vector-ref st 0) 0 fl)
-          (%sb-copy-pending! out n pend)
-          (vector-set! st 3 out)
-          ;; The joined text stands in for everything before it: nothing writes
-          ;; to out, so it is a pending piece like any other, and the next
-          ;; toString copies it as one block instead of walking every piece again.
-          (vector-set! st 5 (list out))
-          (vector-set! st 6 0)
-          out))))
+        (let ((fl (vector-ref st 6)))
+          (if (and (fx=? fl 0) (null? (cdr pend)) (string? (car pend)))
+              ;; Single pending immutable string with nothing flushed in buf:
+              ;; return it directly without allocating a copy. Clear slot 8 so a
+              ;; lone high surrogate cannot retroactively pair with a later low
+              ;; surrogate after toString.
+              (let ((out (car pend)))
+                (vector-set! st 3 out)
+                (vector-set! st 8 #f)
+                out)
+              (let ((out (make-string n #\nul)))
+                (unless (fx=? fl 0)
+                  (sa-string-copy-range! out 0 (vector-ref st 0) 0 fl))
+                (%sb-copy-pending! out n pend)
+                (vector-set! st 3 out)
+                ;; The joined text stands in for everything before it: nothing writes
+                ;; to out, so it is a pending piece like any other, and the next
+                ;; toString copies it as one block instead of walking every piece again.
+                (vector-set! st 5 (list out))
+                (vector-set! st 6 0)
+                (vector-set! st 8 #f)
+                out))))))
 (define-syntax %sb-str
   (syntax-rules () ((_ st) (let ((s st)) (or (vector-ref s 3) (%sb-materialize! s))))))
 ;; Room in buf for one more char after its N, grown to the logical capacity
@@ -151,12 +171,14 @@
           (unless (fx=? n 0) (sa-string-copy-range! nb 0 b 0 n))
           (vector-set! st 0 nb)
           nb))))
-;; A one-char piece appended while nothing is pending (so buf holds the whole
-;; text, flushed = len) is written into buf in place (#1713): a reader appends
-;; a token a char at a time, and a cons per char plus a walk of the list at
-;; toString was most of what its StringBuilder cost. Any other piece, or a
-;; char once something is pending, is consed onto pend. Keep those chars as
-;; immediate values: mixed char and string appends need no one-char strings.
+;; A char appended while nothing is pending (so buf holds the whole text,
+;; flushed = len) is written into buf in place (#1713): a reader appends a token
+;; a char at a time, and a cons per char plus a walk of the list at toString was
+;; most of what its StringBuilder cost. Strings (including 1-char immutable
+;; strings like "<" or " " in HTML/SQL builders) and chars once something is
+;; pending are consed onto pend so string builders never allocate a wasted buf.
+;; Keep pending chars as immediate values: mixed char and string appends need no
+;; one-char strings.
 (define-syntax %sb-push!
   (syntax-rules ()
     ((_ st* piece* pn*)
@@ -164,10 +186,9 @@
        (unless (fx=? pn 0)
          (let* ((n (vector-ref st 1)) (nn (fx+ n pn)))
            (when (fx>? nn (vector-ref st 7)) (%sb-grow-cap! st nn))
-           (if (and (fx=? pn 1) (null? (vector-ref st 5)))
+           (if (and (char? piece) (null? (vector-ref st 5)))
                (begin
-                 (string-set! (%sb-buf-room! st n) n
-                              (if (char? piece) piece (string-ref piece 0)))
+                 (string-set! (%sb-buf-room! st n) n piece)
                  (vector-set! st 6 nn))
                (vector-set! st 5 (cons piece (vector-ref st 5))))
            (vector-set! st 1 nn)
