@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`MonthDay/from` and `YearMonth/from` check the fields they read.** From a
+  temporal of another library's, or a `reify`, February 30 was taken and month
+  13 rolled into the next year. Both are a `DateTimeException`, as on the JVM.
+
 ## [0.8.36] - 2026-12-24
 
 `jolt run` and the REPL compile code the first time it loads instead of
