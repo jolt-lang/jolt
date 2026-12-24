@@ -1420,8 +1420,9 @@
 
 ;; Flat dispatch table for hot builtin receiver kinds, indexed by interned
 ;; protocol-method key (pm-key) and then by proto-host-kind. Each populated
-;; outer slot holds (epochs . vec) where epochs = (fx+ jolt-proto-epoch
-;; jch-graph-epoch) (both rise monotonically) and vec has proto-host-kind-count
+;; outer slot holds #(pe ge vec) where pe = jolt-proto-epoch and ge =
+;; jch-graph-epoch are compared separately (avoiding any theoretical ARM64
+;; sum collision from reordered loads) and vec has proto-host-kind-count
 ;; entries (impl procedure or #f). Read lock-free from protocol-resolve and
 ;; emitted protocol call sites; written under jch-cache-mutex.
 (define proto-host-vtables (make-vector 64 #f))
@@ -1433,8 +1434,9 @@
            (and (fx< pm-key (vector-length tbl))
                 (let ((e (vector-ref tbl pm-key)))
                   (and e
-                       (fx= (car e) (fx+ jolt-proto-epoch jch-graph-epoch))
-                       (vector-ref (cdr e) hk))))))))
+                       (fx= (vector-ref e 0) jolt-proto-epoch)
+                       (fx= (vector-ref e 1) jch-graph-epoch)
+                       (vector-ref (vector-ref e 2) hk))))))))
 
 (define (proto-host-vtable-set! pm-key hk pe ge f)
   (when (procedure? f)
@@ -1453,15 +1455,14 @@
                           (when jolt-mt? (memory-order-release))
                           (set! proto-host-vtables nv)
                           nv)))
-               (epochs (fx+ pe ge))
                (e (vector-ref tbl pm-key)))
-          (if (and e (fx= (car e) epochs))
+          (if (and e (fx= (vector-ref e 0) pe) (fx= (vector-ref e 1) ge))
               (begin
                 (when jolt-mt? (memory-order-release))
-                (vector-set! (cdr e) hk f))
+                (vector-set! (vector-ref e 2) hk f))
               (let ((v (make-vector proto-host-kind-count #f)))
                 (vector-set! v hk f)
-                (let ((ne (cons epochs v)))
+                (let ((ne (vector pe ge v)))
                   (when jolt-mt? (memory-order-release))
                   (vector-set! tbl pm-key ne)))))))))
 

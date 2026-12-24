@@ -3277,8 +3277,9 @@
            (and (fx< pm-key (vector-length tbl))
                 (let ((e (vector-ref tbl pm-key)))
                   (and e
-                       (fx= (car e) (fx+ jolt-proto-epoch jch-graph-epoch))
-                       (vector-ref (cdr e) hk))))))))
+                       (fx= (vector-ref e 0) jolt-proto-epoch)
+                       (fx= (vector-ref e 1) jch-graph-epoch)
+                       (vector-ref (vector-ref e 2) hk))))))))
 
 (define (proto-host-vtable-set! pm-key hk pe ge f)
   (when (procedure? f)
@@ -3299,15 +3300,16 @@
                           (when jolt-mt? (memory-order-release))
                           (set! proto-host-vtables nv)
                           nv)))
-               (epochs (fx+ pe ge))
                (e (vector-ref tbl pm-key)))
-          (if (and e (fx= (car e) epochs))
+          (if (and e
+                   (fx= (vector-ref e 0) pe)
+                   (fx= (vector-ref e 1) ge))
               (begin
                 (when jolt-mt? (memory-order-release))
-                (vector-set! (cdr e) hk f))
+                (vector-set! (vector-ref e 2) hk f))
               (let ((v (make-vector proto-host-kind-count #f)))
                 (vector-set! v hk f)
-                (let ((ne (cons epochs v)))
+                (let ((ne (vector pe ge v)))
                   (when jolt-mt? (memory-order-release))
                   (vector-set! tbl pm-key ne)))))))))
 

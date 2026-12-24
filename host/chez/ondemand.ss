@@ -1798,7 +1798,8 @@
                    (tinfo (od-lazy-arity-tier-info arity))
                    (result 'done)
                    (refuse-reason #f)
-                   (failed? #f))
+                   (failed? #f)
+                   (published? #f))
                (when tinfo
                  (let* ((pvec (vector-ref tinfo 0))
                         (raw-body (vector-ref tinfo 1))
@@ -1814,65 +1815,87 @@
                             (cenv (let ((c (od-lazy-fn-spec-cenv spec))
                                         (cls (od-lazy-fn-spec-class-name spec)))
                                     (if cls (od-cenv-in-class c cls) c)))
-                            (ns (od-compile-env-ns cenv)))
-                       (cond
-                         ((jolt-with-mutex od-lazy-mu (unbox refuse-box))
-                          => (lambda (r) (set! refuse-reason r)))
-                         ((not (for-all (lambda (p) (eq? (var-cell-root (car p)) (cdr p)))
-                                        (jolt-with-mutex od-lazy-mu (unbox consts-box))))
-                          (set! refuse-reason 'const-changed))
-                         (else
-                          (guard (e (#t (set! failed? #t) (set! result 'done)))
-                            (od-with-compile-env cenv
-                              (lambda ()
-                                (let* ((actx0 (make-analyze-ctx ns))
-                                       (branches-snap (jolt-with-mutex od-lazy-mu (unbox lazy-branches-box)))
-                                       (uncompiled-ok?
-                                        (for-all (lambda (p)
-                                                   (or (unbox (car p))
-                                                       (not (od-mentions-foreign-macro? actx0 (cdr p)))))
-                                                 branches-snap)))
-                                  (if (not uncompiled-ok?)
-                                      (set! refuse-reason 'foreign-macro)
-                                      (let-values (((ref2 exps-snap cf-snap)
-                                                    (jolt-with-mutex od-lazy-mu
-                                                      (values (unbox refuse-box)
-                                                              (unbox exp-box)
-                                                              (unbox const-forms-box)))))
-                                        (if ref2
-                                            (set! refuse-reason ref2)
-                                            (let ((defn-self-name (od-defn-self-name spec ns outer-env)))
-                                              (let-values (((ok? body* exps* csyms cvals)
-                                                            (if (null? cf-snap)
-                                                                (values #t raw-body exps-snap '() '())
-                                                                (od-subst-const-forms pvec raw-body outer-env
-                                                                                      exps-snap cf-snap defn-self-name))))
-                                                (if (not ok?)
-                                                    (set! refuse-reason 'const-coll-unmatched)
-                                                    (let* ((wrapped (od-wrap-arity-for-fallback spec cenv pvec body*
-                                                                                                outer-env defn-self-name csyms))
-                                                           (proc1 (od-fallback-eval wrapped ns #f (box exps*)))
-                                                           (proc0 (if (and (procedure? proc1) (pair? cvals))
-                                                                      (od-apply-const-vals proc1 cvals)
-                                                                      proc1)))
-                                                      (if (procedure? proc0)
-                                                          (set! result (if (null? outer-env)
-                                                                           proc0
-                                                                           (cons proc0 outer-env)))
-                                                          (set! failed? #t)))))))))))))))
-                       ;; Release all tier-up metadata so lazy branches drop references immediately
+                            (ns (od-compile-env-ns cenv))
+                            (cand #f)
+                            (snap-exps #f)
+                            (snap-cf #f)
+                            (snap-consts #f))
+                       (let-values (((ref0 exps0 cf0 consts0)
+                                     (jolt-with-mutex od-lazy-mu
+                                       (values (unbox refuse-box)
+                                               (unbox exp-box)
+                                               (unbox const-forms-box)
+                                               (unbox consts-box)))))
+                         (set! snap-exps exps0)
+                         (set! snap-cf cf0)
+                         (set! snap-consts consts0)
+                         (cond
+                           (ref0 (set! refuse-reason ref0))
+                           ((not (for-all (lambda (p) (eq? (var-cell-root (car p)) (cdr p)))
+                                          consts0))
+                            (set! refuse-reason 'const-changed))
+                           (else
+                            (guard (e (#t (set! failed? #t) (set! result 'done)))
+                              (od-with-compile-env cenv
+                                (lambda ()
+                                  (let* ((actx0 (make-analyze-ctx ns))
+                                         (branches-snap (jolt-with-mutex od-lazy-mu (unbox lazy-branches-box)))
+                                         (uncompiled-ok?
+                                          (for-all (lambda (p)
+                                                     (or (unbox (car p))
+                                                         (not (od-mentions-foreign-macro? actx0 (cdr p)))))
+                                                   branches-snap)))
+                                    (if (not uncompiled-ok?)
+                                        (set! refuse-reason 'foreign-macro)
+                                        (let ((defn-self-name (od-defn-self-name spec ns outer-env)))
+                                          (let-values (((ok? body* exps* csyms cvals)
+                                                        (if (null? cf0)
+                                                            (values #t raw-body exps0 '() '())
+                                                            (od-subst-const-forms pvec raw-body outer-env
+                                                                                  exps0 cf0 defn-self-name))))
+                                            (if (not ok?)
+                                                (set! refuse-reason 'const-coll-unmatched)
+                                                (let* ((wrapped (od-wrap-arity-for-fallback spec cenv pvec body*
+                                                                                            outer-env defn-self-name csyms))
+                                                       (proc1 (od-fallback-eval wrapped ns #f (box exps*)))
+                                                       (proc0 (if (and (procedure? proc1) (pair? cvals))
+                                                                  (od-apply-const-vals proc1 cvals)
+                                                                  proc1)))
+                                                  (if (procedure? proc0)
+                                                      (set! cand (if (null? outer-env)
+                                                                     proc0
+                                                                     (cons proc0 outer-env)))
+                                                      (set! failed? #t))))))))))))))
+                       ;; Re-check the snapshot, clear tier-up metadata, and publish
+                       ;; atomically under od-lazy-mu so concurrent lazy-branch compiles
+                       ;; cannot lose a refusal, expansion, or recorded constant.
                        (jolt-with-mutex od-lazy-mu
-                         (set-box! tier-ctx-box #f))))))
+                         (when (or (procedure? cand) (pair? cand))
+                           (if (and (not (unbox refuse-box))
+                                    (eq? (unbox exp-box) snap-exps)
+                                    (eq? (unbox const-forms-box) snap-cf)
+                                    (eq? (unbox consts-box) snap-consts)
+                                    (for-all (lambda (p) (eq? (var-cell-root (car p)) (cdr p)))
+                                             snap-consts))
+                               (set! result cand)
+                               (begin
+                                 (set! result 'done)
+                                 (set! refuse-reason 'tier-raced))))
+                         (set-box! tier-ctx-box #f)
+                         (od-lazy-arity-tier-state-set! arity result)
+                         (od-lazy-arity-tier-info-set! arity #f)
+                         (when (procedure? result)
+                           (od-lazy-arity-fast-proc-set! arity result))
+                         (set! published? #t))))))
+               (unless published?
+                 (jolt-with-mutex od-lazy-mu
+                   (od-lazy-arity-tier-state-set! arity result)
+                   (od-lazy-arity-tier-info-set! arity #f)))
                (let ((dt (- (jolt-mono-nanos) t0)))
                  (cond
                    ((or (procedure? result) (pair? result)) (od-record-tier-ok! dt))
                    (refuse-reason (od-record-tier-refuse! refuse-reason))
                    (failed? (od-record-tier-failed! dt))))
-               (jolt-with-mutex od-lazy-mu
-                 (od-lazy-arity-tier-state-set! arity result)
-                 (od-lazy-arity-tier-info-set! arity #f)
-                 (when (procedure? result)
-                   (od-lazy-arity-fast-proc-set! arity result)))
                (and (or (procedure? result) (pair? result)) result))))))))
 
 ;; A macro that returns a live fn (or splices one out of a var's metadata): the

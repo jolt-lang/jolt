@@ -32,10 +32,13 @@
 ;; buf then grows to the logical capacity, so appends interleaved with charAt stay
 ;; amortized O(1) instead of copying the whole text per read.
 ;;
-;; toString hands out a fresh string, so no String a caller holds ever aliases the
-;; buffer, and it is cached until the next write clears it. A range appended to
-;; an empty builder can fill that cache with the fresh copy made by append.
-;; Pending strings are immutable to jolt code; nothing here writes to one.
+;; Pending strings are immutable to jolt code and nothing here writes to one,
+;; so a builder with nothing flushed and a single pending string hands that
+;; string back directly from toString without copying; otherwise toString joins
+;; buf and pend into a fresh string. Every mutator flushes into buf before
+;; editing, so no String a caller holds ever aliases buf. The result is cached
+;; until the next write clears it. A range appended to an empty builder can
+;; likewise fill that cache with the fresh copy made by append.
 ;;
 ;; A StringBuilder is unsynchronized, as on the JDK, which makes no promise to
 ;; threads that race one (its own can lose a racing append outright). A
