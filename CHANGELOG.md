@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.36] - 2026-12-24
+
+`jolt run` and the REPL compile code the first time it loads instead of
+interpreting it, and rebuilding a changed project is much faster. A runaway
+recursion stops sooner, and edits to large Java collections no longer slow down
+with the square of their size. java.time, `SimpleDateFormat` and the core
+functions refuse more of what the JVM refuses.
+
 ### Added
 
 - **A library can claim members it adds to a class jolt already provides
