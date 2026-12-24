@@ -372,6 +372,7 @@
 ;;
 (ns fastpath-ratio-test
   (:require [clojure.core.protocols :as p]
+            [clojure.data.json :as json]
             [clojure.string :as str]))
 
 (def ^:private samples 3)
@@ -420,6 +421,15 @@
     [(reduce min (map first ps)) (reduce min (map second ps))]))
 
 (def ^:private failures (atom []))
+
+(defn- gate-delims [sep q] #{sep q \return \newline})
+(def ^:private gate-eqv ==)
+(def ^:private gate-tr-map {:a 1})
+(def ^:private gate-tr (transient {:a 1}))
+(def ^:private gate-bt (Exception. "backtrack"))
+(defn- gate-backtrack [t]
+  (try (if t (throw gate-bt) 1)
+       (catch Exception e (if (identical? e gate-bt) 2 (throw e)))))
 
 (defn- judge!
   "Measure SLOW-ARM against FAST-ARM and record a failure when the ratio exceeds
@@ -744,6 +754,82 @@
 (def ^:private gate-inst-s "x")
 (def ^:private gate-inst-n 1)
 (def ^:private gate-inst-bytes (byte-array 1))
+
+;; In a fn of its own: try-deep's reading depends on how much stack -main's frame
+;; takes above it (1.74 -> 2.95 on x86 CI with these rows written there).
+(defn- judge-library-steps! []
+  ;; The rest of what reading a CSV, writing JSON with a value-fn and a
+  ;; core.match backtrack do per character, per entry and per level.
+  ;;
+  ;; A PushbackReader reads from the reader under it by a cached method; looked
+  ;; up by name for every character it was 10x the StringReader's own read.
+  (let [s (apply str (repeat 20000 "abcde"))
+        drain (fn [^java.io.Reader r] (loop [] (when-not (neg? (.read r)) (recur))))]
+    (judge! "pushback-read"
+            #(drain (java.io.StringReader. s))
+            #(drain (java.io.PushbackReader. (java.io.StringReader. s)))
+            ;; 2.3 after, 10.4 before
+            5.0))
+  ;; Malli tags each schema reify with :type. Attaching that metadata should
+  ;; cost about as much as attaching it to a vector of fixed size.
+  (judge! "reify-with-meta"
+          #(let [v gate-meta-vec m gate-meta] (dotimes [_ 200000] (with-meta v m)))
+          #(let [r made-reify m gate-meta] (dotimes [_ 200000] (with-meta r m)))
+          4.0)
+  ;; data.csv constructs this set once per cell. Four successive persistent
+  ;; inserts allocate 736 bytes on 64-bit Chez. Only the final root is needed.
+  (let [per-set (/ (bytes-of #(dotimes [_ 10000] (gate-delims \, \"))) 10000.0)]
+    (check! "set-literal-alloc" (< per-set 450)
+            (format "%.0f bytes per four-character set (ceiling 450)" per-set)))
+  ;; == held as a value, which is how (condp == x ...) calls it.
+  (let [f gate-eqv g identical?]
+    (judge! "num-equiv-value"
+            #(dotimes [_ gate-n] (g 97 44))
+            #(dotimes [_ gate-n] (f 97 44))
+            ;; 1.25 after, 6.1 before
+            3.0))
+  ;; A fn against a number has no equality arm to ask.
+  (let [f gate-fn1 k :a]
+    (judge! "fn-eq"
+            #(dotimes [_ 200000] (= k "s"))
+            #(dotimes [_ 200000] (= f 5))
+            ;; 3.4 after, 104 before
+            12.0))
+  (let [vs (vec (for [i (range 300)] {:id i :name (str "n" i) :tags ["a" "b"]}))
+        ls (doall (map identity vs))
+        vf (fn [_ v] v)]
+    (judge! "json-value-fn"
+            #(json/write-str vs)
+            #(json/write-str vs :value-fn vf)
+            ;; 1.6 after, 6.4 before
+            3.0)
+    (judge! "json-value-fn-lazy"
+            #(json/write-str vs :value-fn vf)
+            #(json/write-str ls :value-fn vf)
+            ;; 1.1 after, 3.6 before
+            2.0))
+  (judge! "transient-instance"
+          #(dotimes [_ 200000] (instance? java.util.Map gate-tr-map))
+          #(dotimes [_ 200000] (instance? java.util.Map gate-tr))
+          ;; 2.4 after, 67 before
+          8.0)
+  (judge! "transient-find"
+          #(dotimes [_ 200000] (get gate-tr :a))
+          #(dotimes [_ 200000] (find gate-tr :a))
+          ;; One lookup reads 1.4, contains? followed by get read 3.8.
+          3.0)
+  ;; A backtrack is a throw the try can jump for: against the same try with
+  ;; nothing thrown.
+  (judge! "sentinel-throw"
+          #(dotimes [_ 200000] (gate-backtrack false))
+          #(dotimes [_ 200000] (gate-backtrack true))
+          ;; 1.2 after, 4.7 before
+          2.5)
+  (judge! "throwable-instance"
+          #(dotimes [_ 200000] (instance? Exception gate-tr-map))
+          #(dotimes [_ 200000] (instance? Exception gate-bt))
+          ;; 2.4 after, 22 before
+          8.0))
 
 (defn -main [& _]
   (spit src-path source-text)
@@ -1281,6 +1367,8 @@
             ;; 4.2 after: the clause still compares two ns and two name strings
             ;; behind the earlier type tests; 44 without it
             8.0))
+
+  (judge-library-steps!)
 
   (judge! "aget-untyped"
           #(dotimes [_ 2000] (gate-scan-hinted gate-scan-bytes))

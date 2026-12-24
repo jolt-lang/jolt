@@ -1892,8 +1892,11 @@
 
 ;; Cleared after a catch handler completes normally so the parked continuation
 ;; (and its captured frames) does not root live data until the next throw.
+;; Read before written: a write to a thread parameter costs ~30 ns against ~2 for
+;; the read, and a backtrack that never raised (sentinel.clj) left both clear.
 (define (jolt-catch-complete!)
-  (jolt-throw-cont #f) (jolt-throw-sitep #f))
+  (when (jolt-throw-cont) (jolt-throw-cont #f))
+  (when (jolt-throw-sitep) (jolt-throw-sitep #f)))
 
 ;; --- tail-frame recovery: compile-time tables + one vreg store (R4) ----------
 ;; TCO erases tail-called frames from the native continuation, so an uncaught
@@ -4221,12 +4224,18 @@
 ;; or hands to its call/1cc escape; jolt-sentinel-exception? checks the fast
 ;; path for `(catch Exception ...)` without full instance? dispatch.
 (define jolt-lex-bt (list 'jolt-lex-bt))
+;; A program throws the same few sentinels, so the last class name that was an
+;; Exception answers by eq?: the string compare was most of a throw's cost, and
+;; core.match throws once per nested pattern. One word, replaced whole and only
+;; ever compared, so threads racing to set it are harmless.
+(define jolt-sentinel-class-name jolt-ex-info-class-name)
 (define (jolt-sentinel-exception? v)
   (and (jolt-ex-info-record? v)
        (let ((cn (jolt-ex-info-record-class-name v)))
-         (or (eq? cn jolt-ex-info-class-name)
-             (and (string? cn) (string=? cn "java.lang.Exception"))
-             (exception-isa? cn "java.lang.Exception")))))
+         (or (eq? cn jolt-sentinel-class-name)
+             (eq? cn jolt-ex-info-class-name)
+             (and (exception-isa? cn "java.lang.Exception")
+                  (begin (set! jolt-sentinel-class-name cn) #t))))))
 ;; (jolt-guard-body k body): BODY run with a handler installed that escapes to
 ;; the one-shot continuation K with the raised value in a jolt-caught; BODY's
 ;; value otherwise. The back end writes the rest around it -- (call/1cc (lambda

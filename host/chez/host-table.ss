@@ -150,30 +150,44 @@
 ;; entry's key is the key the MAP holds, which is jolt= to the one probed with but
 ;; is the only one carrying the element's metadata; clojure.core/find reads it.
 ;;
+;; A reify answers its own entryAt.
 ;; Anything that is not a native map answers `not-mine`, which find distinguishes
 ;; from a real nil (an absent key). That is what keeps find at one traversal for
 ;; the overwhelmingly common case: without the sentinel a miss on a native map
 ;; would have to re-probe through find's slower arms to tell the two apart.
 (def-var! "jolt.host" "entry-at"
   (lambda (m k not-mine)
-    (if (pmap? m)
-        (let ((p (pmap-entry-at m k)))
-          (if p (make-map-entry (car p) (cdr p)) jolt-nil))
-        not-mine)))
+    (cond ((pmap? m)
+           (let ((p (pmap-entry-at m k)))
+             (if p (make-map-entry (car p) (cdr p)) jolt-nil)))
+          ((reify-coll-method m "clojure.lang.Associative" "entryAt") => (lambda (f) (jolt-invoke f m k)))
+          (else not-mine))))
 (def-var! "jolt.host" "try-set-difference" jolt-try-set-difference)
 ;; clojure.core/find's 2-arity call sites lower here (op-registry "find"), so the
 ;; overwhelmingly common case — a native map — costs one traversal and an entry,
-;; with no var deref in front of it. Everything else is the type taxonomy, which
-;; belongs with the rest of it in the core overlay: hand off to find-other there.
+;; with no var deref in front of it. Transient maps and vectors also need just
+;; one lookup. Hand the rest of the type taxonomy to find-other in the overlay.
 ;; :inline-only?, so a value-position `find` still resolves to the overlay var.
+(define find-other-cell #f)   ; the var's cell, looked up by name the first time
 (define (jolt-find2 m k)
-  (if (pmap? m)
-      (let ((p (pmap-entry-at m k)))
-        (if p (make-map-entry (car p) (cdr p)) jolt-nil))
-      (let ((cell (var-cell-lookup "clojure.core" "find-other")))
-        (if (and cell (var-cell-defined? cell))
-            (jolt-invoke (var-cell-root cell) m k)
-            jolt-nil))))
+  (cond
+    ((pmap? m)
+     (let ((p (pmap-entry-at m k)))
+       (if p (make-map-entry (car p) (cdr p)) jolt-nil)))
+    ;; find-other's transient clause, ahead of the questions it asks first: a
+    ;; transient keeps no key object of its own to hand back, so the entry is
+    ;; made from K (TransientHashMap.entryAt does the same)
+    ((and (jolt-transient? m) (memq (jolt-transient-shape m) '(map vec)))
+     ;; One lookup, even for a hit. A stored nil or false is still an entry.
+     (let ((v (t-lookup m k t-absent "contains?")))
+       (if (eq? v t-absent) jolt-nil (make-map-entry k v))))
+    ((reify-coll-method m "clojure.lang.Associative" "entryAt") => (lambda (f) (jolt-invoke f m k)))
+    (else
+     (let ((cell (or find-other-cell (var-cell-lookup "clojure.core" "find-other"))))
+       (unless find-other-cell (set! find-other-cell cell))
+       (if (and cell (var-cell-defined? cell))
+           (jolt-invoke (var-cell-root cell) m k)
+           jolt-nil)))))
 
 ;; --- sorted-coll recognition + ops access ------------------------------------
 (define kw-jtype (keyword "jolt" "type"))

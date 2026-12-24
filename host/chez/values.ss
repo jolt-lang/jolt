@@ -766,7 +766,12 @@
          ;; procedures: fn equality is identity, answered ahead of the walk (a
          ;; collision-bucket compare of fn-keyed map keys paid the whole arm
          ;; walk per entry) — so no arm may claim one.
-         (cons car cdr))
+         (cons car cdr)
+         ;; ...and against a base scalar or jolt's own collections, either order
+         (cons car 0) (cons 1.5 car) (cons car "s") (cons #\a car) (cons car #t)
+         (cons (jolt-symbol #f "a") car) (cons car (jolt-vector 1)) (cons (jolt-vector 1) car)
+         (cons car (jolt-hash-map (keyword #f "a") 1)) (cons (jolt-hash-map (keyword #f "a") 1) car)
+         (cons car (jolt-hash-set 1)) (cons (jolt-hash-set 1) car))
    ;; two jrecs (jolt=2's jrec-pair=? clause). records.ss builds the probe after
    ;; the earliest arms register; those are checked by the dispatch-caches unit
    ;; row after boot instead (probe-if-available).
@@ -931,6 +936,13 @@
         ;; EQUAL case); answering the unequal case here keeps a fn-keyed map's
         ;; bucket scan off the arm walk. The pair is in eq-fast-probes.
         ((and (procedure? a) (procedure? b)) #f)
+        ;; ...and a fn is never equal to a base scalar or to jolt's own vector,
+        ;; map or set: no collection's equiv accepts one. data.json asks
+        ;; (= value-fn v) of every map entry it writes. A class is another
+        ;; matter (a deftype's token is a procedure) and stays below. The pairs
+        ;; are in eq-fast-probes.
+        ((and (procedure? a) (or (base-scalar? b) (pvec? b) (pmap? b) (pset? b))) #f)
+        ((and (procedure? b) (or (base-scalar? a) (pvec? a) (pmap? a) (pset? a))) #f)
         ;; two vars: the same ns and name (vars.ss). Every binding frame is a
         ;; map keyed by vars, so without this an unequal pair paid the arm walk
         ;; in every (binding ...) and in every frame a dynamic read looked

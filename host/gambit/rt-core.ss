@@ -174,7 +174,8 @@
 ;; Cleared after a catch handler completes normally so the parked continuation
 ;; (and its captured frames) does not root live data until the next throw.
 (define (jolt-catch-complete!)
-  (jolt-throw-cont #f) (jolt-throw-sitep #f))
+  (when (jolt-throw-cont) (jolt-throw-cont #f))
+  (when (jolt-throw-sitep) (jolt-throw-sitep #f)))
 
 ;; --- tail-frame recovery: compile-time tables + one vreg store (R4) ----------
 ;; TCO erases tail-called frames from the native continuation, so an uncaught
