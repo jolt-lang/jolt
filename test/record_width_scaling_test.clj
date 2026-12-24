@@ -94,8 +94,9 @@
   (judge "apply ->R 16" 1.8 #(apply ->R8 args8) #(apply ->R16 args16))
   (judge "assoc 16" 1.8 #(assoc r8 :a 0) #(assoc r16 :a 0))
   ;; assoc and = read ~1.55 / ~1.66 at 24 fields inline, and 2.28 / 2.42 with
-  ;; the spill vector, so the ceiling sits between them; at 2.5 the spill passed
-  (judge "assoc 24" 2.0 #(assoc r8 :a 0) #(assoc r24 :a 0))
+  ;; the spill vector, so the ceiling sits between them; at 2.5 the spill passed.
+  ;; assoc's is the higher: inline, it reads 1.91 to 2.07 on the Android runners
+  (judge "assoc 24" 2.2 #(assoc r8 :a 0) #(assoc r24 :a 0))
   ;; equality reads every field of both sides: a field read is a slot read at
   ;; any width, so three times the fields is well under three times the cost
   (judge "= 24" 2.0 #(= r8 r8b) #(= r24 r24b))
