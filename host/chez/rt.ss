@@ -930,15 +930,20 @@
 ;; JVM's, because deep recursion is cheap here (ten million plain frames is ~0.4s
 ;; and ~100MB) and code that relies on it should keep working.
 ;;
-;; The default is 64MB (jolt-stack-limit-cap), or 80% of the memory the process
-;; may use where that is less. It was the 80% alone, Guile's rule, and grew with
-;; the machine: 6.8GB on a 32GB one, for each thread, which a runaway recursion
-;; took a minute and more to fill (#2408). A fixed bound is what other runtimes
-;; with growable stacks have. This one holds up to ~8 million of the smallest
-;; frames, 2-3 million of a typical closure's, or ~20 thousand nested trys at
-;; ~3KB each (sa-current-stack-bytes), and a runaway
-;; peaks at a few hundred MB: the frames, what hangs off them, and the
-;; collector's copy.
+;; A stack is not reserved: it takes segments as it deepens, and the default is
+;; only where that stops. 64MB (jolt-stack-limit-floor) is allowed whatever the
+;; heap; past that a stack may grow to an eighth of the memory the process may use,
+;; up to 1GB (jolt-stack-limit-cap): 1GB under an 8GB ceiling, 512MB under 4GB.
+;; Never past 80% of that memory, which is the tighter in a heap under 80MB.
+;;
+;; An eighth, because a runaway's process peaks at about six times the limit: the
+;; frames, what hangs off them, and the collector's copy. Any larger and it meets
+;; the heap ceiling first, as an OutOfMemoryError. 1GB, because a runaway takes
+;; 1-3s to fill it and time grows with the limit; the 80% alone, Guile's rule, was
+;; 6.8GB on a 32GB machine and took a minute and more (#2408). 64MB alone was too
+;; little: correct programs recurse 8 million frames deep. 1GB holds ~125 million
+;; of the smallest frames, 30-45 million of a typical closure's, or ~320 thousand
+;; nested trys at ~3KB each (sa-current-stack-bytes).
 ;;
 ;; The memory the process may use is the heap ceiling when one is in force
 ;; (JOLT_MAX_HEAP, 25% of RAM or of a cgroup limit by default), since the stack's
@@ -967,9 +972,11 @@
 ;; one nursery's worth of segments before it is seen, so a stack past a quarter of
 ;; its limit holds the nursery to that quarter, or to its floor (gc-deep-stack-trip).
 ;;
-;; On Windows neither getrlimit nor sysconf is there, so the default is the
-;; 64MB alone.
-(define jolt-stack-limit-cap (* 64 1024 1024))
+;; Where none of these can be read (Windows with no heap ceiling has neither
+;; getrlimit nor sysconf) the default is 256MB (jolt-stack-limit-unknown).
+(define jolt-stack-limit-floor (* 64 1024 1024))
+(define jolt-stack-limit-cap (* 1024 1024 1024))
+(define jolt-stack-limit-unknown (* 256 1024 1024))
 (define jolt-stack-limit-bytes #f)       ; #f = no limit (or not installed)
 (define jolt-stack-limit-defaulted? #f)  ; the limit is the default, not the env's
 (define (jolt-stack-limit) jolt-stack-limit-bytes)
@@ -1002,12 +1009,16 @@
     (and v
          (or (jolt-stack-limit-parse v)
              (gc-config-error "JOLT_STACK_LIMIT" v "a size like 512m or 4g, or -1/0/off/none for no limit")))))
-;; jolt-stack-limit-cap, or 80% of the heap ceiling where that is less, else of
-;; the first finite limit among RLIMIT_AS, RLIMIT_DATA and physical RAM. The cap
-;; alone when none can be read.
+;; The default for a heap ceiling, else for the first finite limit among RLIMIT_AS,
+;; RLIMIT_DATA and physical RAM: an eighth of it between the floor and the cap,
+;; and no more than 80% of it.
 (define (jolt-stack-limit-default heap as data phys)
   (let ((base (or heap as data phys)))
-    (if base (min jolt-stack-limit-cap (quotient (* base 4) 5)) jolt-stack-limit-cap)))
+    (if base
+        (min (quotient (* base 4) 5)
+             (max jolt-stack-limit-floor
+                  (min jolt-stack-limit-cap (quotient base 8))))
+        jolt-stack-limit-unknown)))
 ;; getrlimit's soft limit for RESOURCE ('as or 'data) in bytes, #f when it is
 ;; unlimited or unreadable. struct rlimit is two rlim_t: 64-bit on a 64-bit host,
 ;; an unsigned long (32-bit) on 32-bit Linux. The numbers are per kernel:
@@ -3482,20 +3493,20 @@
 ;; quotes), chars as `\c`/`\newline`, collections recursively. NOTE: maps/sets
 ;; render in HAMT-iteration order, which is not a stable insertion order —
 ;; so unordered values are compared via `=` (true/false), not printed form.
-;; One pass through a string port: a right-fold of string-append re-copied the
+;; Measured, then filled: a right-fold of string-append re-copied the
 ;; whole joined suffix per element — O(n*L) on every collection render, and a
 ;; recursion as deep as the list (`make printscaling` gates the shape).
 (define (jolt-str-join-sep strs sep)
   (cond ((null? strs) "") ((null? (cdr strs)) (car strs))
         (else
-         (let-values (((op get) (open-string-output-port)))
-           (put-string op (car strs))
-           (let loop ((r (cdr strs)))
-             (unless (null? r)
-               (put-string op sep)
-               (put-string op (car r))
-               (loop (cdr r))))
-           (get)))))
+         (let* ((m (string-length sep))
+                (out (make-string (let count ((l (cdr strs)) (n (string-length (car strs))))
+                                    (if (null? l) n (count (cdr l) (fx+ n m (string-length (car l)))))))))
+           (define (put! at s n) (sa-string-copy-range! out at s 0 n) (fx+ at n))
+           (let loop ((r (cdr strs)) (at (put! 0 (car strs) (string-length (car strs)))))
+             (if (null? r)
+                 out
+                 (loop (cdr r) (put! (put! at sep m) (car r) (string-length (car r))))))))))
 (define (jolt-str-join strs) (jolt-str-join-sep strs " "))
 ;; map ENTRIES join with ", " like the reference printer: {:a 1, :b 2}
 (define (jolt-str-join-comma strs) (jolt-str-join-sep strs ", "))

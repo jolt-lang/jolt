@@ -104,7 +104,7 @@
   (lambda (t)
     (vector jolt-nil
             (let-values (((ks vs) (hashtable-entries (htable-h t))))
-              (codec-kvs (map cons (vector->list ks) (vector->list vs))))))
+              (codec-kvs (vectors->alist ks vs)))))
   (lambda (h) (make-htable (make-hashtable string-hash string=?)))
   (lambda (t items) (codec-each-kv! items (lambda (k v) (hashtable-set! (htable-h t) k v)))))
 

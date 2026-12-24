@@ -458,27 +458,77 @@
           ((eq? kind 'char) (let ((c (na-char-of init)))
                               (if c (make-string n c) (make-vector n init))))
           (else (make-vector n init)))))
+;; The one way elements become a backing: WALK is called with a PUT that takes one
+;; element and answers #f once LIMIT of them are in (#f: no limit). They go straight
+;; into the kind's own backing, which starts at CAP and doubles, so an array costs
+;; about its own size to build and no stack. It went through three lists of the
+;; elements, the last made by Chez's recursive map: (byte-array (repeat 8388608 b))
+;; took ~400MB and a stack 8 million frames deep. An element the unboxed backing
+;; cannot hold (a bignum among longs, a surrogate among chars) moves the array to a
+;; plain vector, as does a kind with no unboxed backing. With a LIMIT the slots left
+;; over hold DEFAULT.
+(define (na-fill kind limit cap default walk)
+  (let ((coerced? (or (na-coerced-kind? kind) (eq? kind 'char)))
+        (buf (and (or (na-fl-kind? kind) (na-fx-kind? kind) (eq? kind 'byte) (eq? kind 'char))
+                  (na-make-backing (or limit (fxmax cap 1)) kind default)))
+        (boxed '())                     ; newest first, once there is no BUF
+        (i 0))
+    (define (resized n)
+      (let ((b (na-make-backing n kind default)) (m (fxmin i n)))
+        (cond ((flvector? buf) (flvector-copy! buf 0 b 0 m))
+              ((fxvector? buf) (fxvector-copy! buf 0 b 0 m))
+              ((bytevector? buf) (bytevector-copy! buf 0 b 0 m))
+              (else (string-copy! buf 0 b 0 m)))
+        b))
+    (define (store! x)
+      (cond ((flvector? buf) (flvector-set! buf i x) #t)
+            ((fxvector? buf) (and (fixnum? x) (begin (fxvector-set! buf i x) #t)))
+            ;; narrowed on the way in, so the seq of a byte array agrees with what
+            ;; a raw-byte consumer reads out of it
+            ((bytevector? buf) (bytevector-s8-set! buf i (na-byte-of x)) #t)
+            (else (and (char? x) (begin (string-set! buf i x) #t)))))
+    (walk (lambda (x0)
+            (and (not (eqv? i limit))
+                 (let ((x (if coerced? (na-elem-of kind x0) x0)))
+                   (when (and buf (fx=? i (ja-backing-len buf))) (set! buf (resized (fx* 2 i))))
+                   (unless (and buf (store! x))
+                     (when buf
+                       (do ((k 0 (fx+ k 1))) ((fx=? k i))
+                         (set! boxed (cons (ja-backing-ref buf k) boxed)))
+                       (set! buf #f))
+                     (set! boxed (cons x boxed)))
+                   (set! i (fx+ i 1))
+                   #t))))
+    (cond ((not buf)
+           (let ((v (make-vector (or limit i) default)))
+             (do ((k (fx- i 1) (fx- k 1)) (l boxed (cdr l))) ((null? l) v)
+               (vector-set! v k (car l)))))
+          ((or limit (fx=? i (ja-backing-len buf))) buf)
+          (else (resized i)))))
+(define (na-kind-default kind)
+  (cond ((na-fl-kind? kind) 0.0) ((eq? kind 'char) #\nul) ((eq? kind 'boolean) #f)
+        ((na-ref-kind? kind) jolt-nil) (else 0)))
 (define (na-list->backing lst kind)
-  (na-list->backing* (if (na-coerced-kind? kind) (map (lambda (x) (na-elem-of kind x)) lst) lst) kind))
-(define (na-list->backing* lst kind)
-  (cond ((na-fl-kind? kind)
-         (let* ((n (length lst)) (fv (make-flvector n 0.0)))
-           (let loop ((i 0) (l lst))
-             (if (null? l) fv (begin (flvector-set! fv i (car l)) (loop (+ i 1) (cdr l)))))))
-        ((and (na-fx-kind? kind) (for-all fixnum? lst)) (list->fxvector lst))
-        ;; characters, or the array starts boxed: a surrogate is a char no string
-        ;; holds
-        ((eq? kind 'char)
-         (if (for-all char? lst)
-             (list->string lst)
-             (list->vector (map (lambda (c) (na-elem-of 'char c)) lst))))
-        ;; every element narrowed on the way in, so the seq of a byte array
-        ;; agrees with what a raw-byte consumer reads out of it
-        ((eq? kind 'byte)
-         (let* ((n (length lst)) (bv (na-new-bytes n 0)))
-           (let loop ((i 0) (l lst))
-             (if (null? l) bv (begin (bytevector-s8-set! bv i (na-byte-of (car l))) (loop (+ i 1) (cdr l)))))))
-        (else (list->vector lst))))
+  (na-fill kind #f (length lst) (na-kind-default kind) (lambda (put) (for-each put lst))))
+;; Each element of the seqable X to PUT, until it answers #f. A vector's run is
+;; walked in place, as seq->list does.
+(define (na-walk-seq x put)
+  (let loop ((s (jolt-seq x)))
+    (cond ((jolt-nil? s) #t)
+          ((and (cseqv? s) (cseqv-cvec s))
+           (let* ((v (cseqv-cvec s)) (cr (cseqv-crest s)) (n (pvec-count v)))
+             (let run ((i (cseqv-ci s)))
+               (cond ((fx<? i n) (and (put (pvec-nth-in-range v i)) (run (fx+ i 1))))
+                     (cr (loop (jolt-seq cr)))
+                     (else #t)))))
+          (else (and (put (seq-first s)) (loop (seq-step s)))))))
+(define (na-seq->backing x kind)
+  (cond ((na-ref-kind? kind) (list->vector (seq->list x)))
+        ((eq? kind 'boolean)
+         (let ((v (list->vector (seq->list x))))
+           (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length v)) v)
+             (unless (boolean? (vector-ref v i)) (na-elem-refuse kind (vector-ref v i))))))
+        (else (na-fill kind #f 8 (na-kind-default kind) (lambda (put) (na-walk-seq x put))))))
 
 ;; Copy n elements from SRC at soff into DST at doff — the region move behind
 ;; System/arraycopy, a ByteBuffer bulk get/put and a heap slice. Two bytevector
@@ -638,10 +688,19 @@
                        (let ((x (na-elem-of kind e)))
                          (and (fixnum? x) (begin (fxvector-set! xv i x) #t))))
                  xv)))
+         ((eq? kind 'byte)
+          (let ((bv (na-new-bytes n 0)))
+            (walk src (i e) (begin (bytevector-s8-set! bv i (na-byte-of e)) #t))
+            bv))
+         ((eq? kind 'char)
+          (let ((st (make-string n)))
+            (and (walk src (i e)
+                       (let ((c (na-elem-of 'char e))) (and (char? c) (begin (string-set! st i c) #t))))
+                 st)))
          (else #f))))))
 
 (define (na-from-indexed x kind)
-  (and (or (na-fl-kind? kind) (na-fx-kind? kind))
+  (and (or (na-fl-kind? kind) (na-fx-kind? kind) (eq? kind 'byte) (eq? kind 'char))
        (cond
          ((pvec? x) (na-indexed-backing (pvec-count x) kind na-walk-pvec x))
          ((jolt-array? x)
@@ -653,7 +712,7 @@
   ;; pvec-v returns a fresh flat copy, including for tail-only vectors.
   (make-jolt-array (or (and (eq? kind 'object) (pvec? x) (pvec-v x))
                        (na-from-indexed x kind)
-                       (na-list->backing (seq->list (jolt-seq x)) kind))
+                       (na-seq->backing x kind))
                    kind))
 
 ;; (T-array size init) has TWO forms on the JVM, and Numbers.T_array picks between
@@ -674,20 +733,16 @@
         ((eq? kind 'boolean) (boolean? v))
         (else (number? v))))
 
-;; The seq form. Routed through na-list->backing rather than a per-kind store loop
-;; so the prefix is packed by exactly the rule the (T-array coll) constructor packs
-;; by — byte narrowing, the flvector/fxvector choice, and the boxing fallback for
-;; an element the backing cannot hold are all decided in one place.
+;; The seq form. Filled by na-fill, as the (T-array coll) constructor is, so byte
+;; narrowing, the choice of backing and the boxing fallback are decided in one place.
+;; No more than N elements are taken: the init may have no end.
 ;;
 ;; A nil init seqs to nothing, which lands on an all-default array: that is the
 ;; JVM's answer too (RT.seq(null) is null, so its fill loop runs zero times).
 (define (na-init-prefix-backing n kind init default)
-  (let* ((n (let ((n (exact n))) (na-check-length n) n))
-         (taken (let loop ((i 0) (l (seq->list (jolt-seq init))) (acc '()))
-                  (if (or (fx=? i n) (null? l))
-                      (reverse acc)
-                      (loop (fx+ i 1) (cdr l) (cons (car l) acc))))))
-    (na-list->backing (append taken (make-list (- n (length taken)) default)) kind)))
+  (let ((n (exact n)))
+    (na-check-length n)
+    (na-fill kind n n default (lambda (put) (na-walk-seq init put)))))
 
 ;; (T-array size) | (T-array size init) | (T-array seq)
 (define (na-num-array a rest init kind)
@@ -844,10 +899,7 @@
     ;; holding one takes the boxed backing, as ja-set! promotes to for the same
     ;; store.
     (else
-     (let ((cs (map (lambda (c) (na-elem-of 'char c)) (seq->list (jolt-seq a)))))
-       (if (for-all char? cs)
-           (make-jolt-array (list->string cs) 'char)
-           (make-jolt-array (list->vector cs) 'char))))))
+     (na-from-seq a 'char))))
 ;; Chez bytevector -> jolt byte-array. The inbound half of the raw-bytes seam:
 ;; every producer of a byte-array from raw bytes — .getBytes, stream reads,
 ;; Files/readAllBytes, Base64, FFI — funnels through here. One block copy now
@@ -1525,7 +1577,7 @@
           (io-opts-check! opts)
           ;; a BufferedReader over the chars on the JVM
           (let ((r (host-new "StringReader"
-                             (strings-append (map jolt-str-piece (seq->list (jolt-seq x)))))))
+                             (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq x)))))))
             (vector-set! (jhost-state r) 3 #t)
             r))
         (apply jolt-io-reader x opts))))

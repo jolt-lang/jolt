@@ -3547,7 +3547,7 @@
 ;; any seq) becomes a reader over (apply str …). Mirrors io.clj's reader. Returns
 ;; a StringReader (host-static.ss jhost) so .read/.mark/.reset and slurp work.
 (define (seq-source->string x)
-  (strings-append (map jolt-str-piece (seq->list x))))
+  (strings-append (map-flat jolt-str-piece (seq->list x))))
 ;; io/reader returns an in-memory StringReader (the full Reader contract incl.
 ;; (read), mark/reset and pushback). The streaming java.io.FileReader /
 ;; BufferedReader classes (io-streams.ss) read a Chez port directly when a caller

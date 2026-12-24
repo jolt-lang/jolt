@@ -84,19 +84,24 @@
          ;; past 18 characters the JVM takes its non-compact loop, which words
          ;; a stray character differently
          (compact (<= len 18)))
-    (let loop ((off off) (len len) (dot #f) (any #f) (u 0) (scl 0))
+    ;; P is the last K digits, folded into U 17 at a time: into a long U one at a
+    ;; time copies it for each
+    (let loop ((off off) (len len) (dot #f) (any #f) (u 0) (p 0) (k 0) (scl 0))
       (define (finish scl)
         (unless any (nfe "No digits found."))
         (unless (<= -2147483648 scl 2147483647) (nfe "Exponent overflow."))
-        (make-jbigdec (if neg (- u) u) scl))
+        (let ((u (if (eqv? u 0) p (+ (* u (expt 10 k)) p)))) (make-jbigdec (if neg (- u) u) scl)))
       (if (<= len 0)
           (finish scl)
           (let* ((c (at off)) (d (digit c)))
             (cond
-              (d (loop (+ off 1) (- len 1) dot #t (+ (* u 10) d) (if dot (+ scl 1) scl)))
+              (d (let ((p (fx+ (fx* p 10) d)) (off (fx+ off 1)) (len (fx- len 1)) (scl (if dot (fx+ scl 1) scl)))
+                   (if (fx=? k 16)
+                       (loop off len dot #t (+ (* u 100000000000000000) p) 0 0 scl)
+                       (loop off len dot #t u p (fx+ k 1) scl))))
               ((char=? c #\.)
                (when dot (nfe "Character array contains more than one decimal point."))
-               (loop (+ off 1) (- len 1) #t any u scl))
+               (loop (+ off 1) (- len 1) #t any u p k scl))
               ((or (char=? c #\e) (char=? c #\E)) (finish (- scl (parse-exp off len))))
               (compact (nfe (string-append "Character " (string c) jbd-nfe-bad-char-tail)))
               (else (nfe "Character array is missing \"e\" notation exponential mark."))))))))
@@ -583,6 +588,17 @@
 (register-str-render! jbigdec? jbigdec->string)
 (register-pr-arm! jbigdec? (lambda (x) (string-append (jbigdec->string x) "M")))
 
+;; U (not zero) without its trailing zeros, and the scale that leaves. One at a
+;; time past a fixnum copies U for each; here the power of ten that goes doubles.
+(define (jbd-strip u sc)
+  (if (fixnum? u)
+      (let loop ((u u) (sc sc))
+        (if (fx=? 0 (fxremainder u 10)) (loop (fxquotient u 10) (- sc 1)) (values u sc)))
+      (let strip ((u u) (sc sc) (e 1) (p 10))
+        (if (= 0 (remainder u p))
+            (let-values (((u sc) (strip (quotient u p) (- sc e) (* 2 e) (* p p))))
+              (if (= 0 (remainder u p)) (values (quotient u p) (- sc e)) (values u sc)))
+            (values u sc)))))
 ;; hasheq: Clojure Numbers.hasheq(BigDecimal) — strip trailing zeros, then
 ;; strippedUnscaled.hashCode() * 31 + stripped.scale() (int32). Matches JVM so
 ;; bigdec keys collide correctly and (= 1.5M 1.50M) implies equal hashes.
@@ -592,10 +608,8 @@
 (define (jbigdec-hasheq bd)
   (if (= 0 (jbigdec-unscaled bd))
       0
-      (let loop ((u (jbigdec-unscaled bd)) (sc (jbigdec-scale bd)))
-        (if (not (= 0 (modulo u 10)))
-            (i32 (+ (* 31 (big-integer-hashcode u)) sc))
-            (loop (quotient u 10) (- sc 1))))))
+      (let-values (((u sc) (jbd-strip (jbigdec-unscaled bd) (jbigdec-scale bd))))
+        (i32 (+ (* 31 (big-integer-hashcode u)) sc)))))
 (register-hash-arm! jbigdec? jbigdec-hasheq)
 ;; BigDecimal.hashCode and .equals: 31*unscaledValue().hashCode() + scale, and
 ;; the same unscaled value at the same scale. Nothing is stripped, so 10M is
@@ -748,10 +762,9 @@
 ;; lowering the scale past zero when they sit left of the point (Java 8's
 ;; behaviour: 600 -> 6E+2). Zero strips to 0 at scale 0.
 (define (jbd-strip-trailing-zeros bd)
-  (let loop ((u (jbigdec-unscaled bd)) (sc (jbigdec-scale bd)))
-    (cond ((= u 0) (make-jbigdec 0 0))
-          ((= 0 (remainder u 10)) (loop (quotient u 10) (- sc 1)))
-          (else (make-jbigdec u sc)))))
+  (if (= (jbigdec-unscaled bd) 0)
+      (make-jbigdec 0 0)
+      (let-values (((u sc) (jbd-strip (jbigdec-unscaled bd) (jbigdec-scale bd)))) (make-jbigdec u sc))))
 
 ;; toPlainString never uses exponent notation, however extreme the scale.
 (define (jbd->plain-string bd)

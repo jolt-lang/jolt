@@ -1363,11 +1363,11 @@
    ((pvec? v)
     (apply jolt-list
            (jolt-symbol "clojure.core" "vector")
-           (map rdr-datafy (vector->list (pvec-v v)))))
+           (map-flat rdr-datafy (vector->list (pvec-v v)))))
    ((or (cseq? v) (empty-list-t? v))
     (apply jolt-list
            (jolt-symbol "clojure.core" "list")
-           (map rdr-datafy (seq->list v))))
+           (map-flat rdr-datafy (seq->list v))))
    ((or (keyword? v) (string? v) (number? v) (boolean? v) (jolt-nil? v) (char? v))
     v)                                   ; self-evaluating — as-is
    (else
@@ -1406,15 +1406,15 @@
                 => (lambda (mapf)
                      (if (pmap? form)
                          (list (mapf (rdr-form->data form)))
-                         (and ctor (list (apply ctor (map rdr-form->data (vector->list (pvec-v form)))))))))
+                         (and ctor (list (apply ctor (map-flat rdr-form->data (vector->list (pvec-v form)))))))))
                ((and ctor (pvec? form)
                      (hashtable-ref chez-deftype-tag-set (string-append ns "." simple) #f))
-                (list (apply ctor (map rdr-form->data (vector->list (pvec-v form))))))
+                (list (apply ctor (map-flat rdr-form->data (vector->list (pvec-v form))))))
                ;; No record or deftype by that name, but a host class: CtorReader
                ;; calls any class's constructor, so #java.util.Date[0] is a Date.
                ((and (not ctor) (pvec? form) (host-class-known? (string-append ns "." simple)))
                 (list (apply host-new (string-append ns "." simple)
-                             (map rdr-form->data (vector->list (pvec-v form))))))
+                             (map-flat rdr-form->data (vector->list (pvec-v form))))))
                (else #f)))))
 
 ;; A record literal's keys are keywords: CtorReader refuses any other key
@@ -1452,7 +1452,7 @@
       ((pvec? form)
        (rdr-mark-ctor-form
         (apply jolt-list (jolt-symbol ns (string-append "->" simple))
-               (map rdr-datafy (vector->list (pvec-v form))))))
+               (map-flat rdr-datafy (vector->list (pvec-v form))))))
       (else (jolt-throw (jolt-ex-info
                          (string-append "Unreadable constructor form: #" tok)
                          empty-pmap))))))

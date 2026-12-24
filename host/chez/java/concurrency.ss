@@ -4445,17 +4445,34 @@
 ;; Take out the first element that is V itself; #f when it has already gone. The
 ;; members that pick by equals or a predicate choose from a snapshot and then
 ;; remove this way, since user code may park and so cannot run under the mutex.
-(define (abq-remove-eq! self v)
-  (let ((st (jhost-state self)))
-    (jolt-with-mutex (vector-ref st 1)
-      (let* ((q (vector-ref st 3)) (xs (append (car q) (reverse (cdr q)))))
-        (and (memq v xs)
-             (begin
-               (set-car! q (let drop ((xs xs)) (if (eq? (car xs) v) (cdr xs) (cons (car xs) (drop (cdr xs))))))
-               (set-cdr! q '())
-               (vector-set! st 4 (fx- (vector-ref st 4) 1))
-               (jolt-cv-wake! (vector-ref st 2))
-               #t))))))
+(define (abq-remove-eq! self v) ((abq-remover) self v))
+;; abq-remove-eq! for an iterator, which goes on from where its last removal was: the
+;; queue's own cells are cut, after one copy of them no other reader can hold. PREV is
+;; the cell to go on from. It is good while the queue's front is the cell this left
+;; there: a take, a clear and another remover each put another cell in its place.
+(define (abq-remover)
+  (let ((front #f) (prev #f))
+    (lambda (self v)
+      (let* ((st (jhost-state self)) (q (vector-ref st 3)))
+        (define (front! cells) (set-car! q cells) (set! front cells))
+        (jolt-with-mutex (vector-ref st 1)
+          (unless (and (pair? front) (eq? front (car q)))
+            (front! (append (car q) (reverse (cdr q))))
+            (set-cdr! q '())
+            (set! prev #f))
+          (let find ((p prev) (cells (if prev (cdr prev) front)))
+            (cond ((null? cells) #f)
+                  ((not (eq? (car cells) v)) (find cells (cdr cells)))
+                  (else
+                   (if p
+                       (let ((at-front? (eq? p front)))
+                         (set-cdr! p (cdr cells))
+                         (front! (cons (car front) (cdr front)))
+                         (set! prev (if at-front? front p)))
+                       (front! (cdr cells)))
+                   (vector-set! st 4 (fx- (vector-ref st 4) 1))
+                   (jolt-cv-wake! (vector-ref st 2))
+                   #t))))))))
 (define (abq-remove-equal! self v)
   (let loop ()
     (let ((hit (memp (lambda (a) (objects-equals? v a)) (abq-snapshot self))))
@@ -4648,7 +4665,7 @@
                           ((self c n) (abq-drain! self c (jnum->exact n)))))
         (cons "iterator" (lambda (self)
           (make-bq-itr (if (string=? (jhost-tag self) "abq") "jx-abq-itr" "jx-lbq-itr")
-                       self (abq-snapshot self) abq-remove-eq!)))
+                       self (abq-snapshot self) (abq-remover))))
         (cons "toArray" (lambda (self . args) (cd-to-array (abq-snapshot self) args)))
         ;; the tag, not a literal: "lbq" shares this table and must not print as
         ;; an ArrayBlockingQueue.

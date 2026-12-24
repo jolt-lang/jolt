@@ -179,6 +179,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Large collections no longer take time in the square of their size**, or stack
+  for each element. Of a few hundred thousand elements these took seconds to
+  minutes: `ArrayList.addAll` at an index, `removeAll`, `retainAll` and `clear` of
+  a `subList`; `LinkedList.addFirst`, `removeIf`, and adding or removing through
+  its iterator; removing through a `LinkedBlockingQueue`'s iterator;
+  `Arrays/toString`; `Collectors/joining`; a `BitSet` filled or read a bit at a
+  time; `BigInteger` from a byte array; and the hash of a very large integer.
+- Making an array from a seq costs about the array's own size.
+  `(byte-array (repeat 8388608 b))` took 400MB more and a stack 8 million frames
+  deep.
+- `(long-array 3 (range))` takes three elements, as on the JVM. It never returned.
 - **An edit to code a macro calls reaches the namespaces that use the macro.**
   The AOT cache skips recompiling a namespace when only a function body changed
   below it. It did so even when a macro, an `:inline` fn, a data reader, an
@@ -551,11 +562,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never a partition's count, as on the JVM.
 - `vswap!` refuses a value that is no volatile, `(unchecked-char \a)` is `\a`,
   and `(unchecked-float nil)` names the method the JVM does.
-- **Runaway recursion stops at 64MB of stack by default**, or at 80% of the heap
-  ceiling where that is less. The default was the 80% alone, which grew with the
-  machine: 6.8GB on a 32GB one, for each thread. 64MB is up to about 8 million
-  of the smallest frames, 2-3 million of a typical function's, or 20 thousand
-  nested `try`s. `JOLT_STACK_LIMIT` still sets it or turns it off (#2408).
+- **Runaway recursion stops at an eighth of the heap ceiling by default**, and at
+  no less than 64MB or more than 1GB: 1GB on a machine with 32GB or more. The
+  default was 80% of the ceiling, which grew with the machine: 6.8GB on a 32GB
+  one, for each thread. 64MB is up to about 8 million of the smallest frames, 2-3
+  million of a typical function's, or 20 thousand nested `try`s. A stack starts
+  small and grows as it is used. `JOLT_STACK_LIMIT` still sets the limit or turns
+  it off (#2408).
 - `apply list` and `list*`, reading a list, `apply str`, `str/replace` and
   `String.repeat` no longer use stack for each element or match, which for a few million of them is more than the
   limit. Nor does `jolt build --profile-use` reading a profile (#2408).

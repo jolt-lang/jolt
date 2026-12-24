@@ -6,8 +6,8 @@
 ;; Chez grows a stack on the heap without bound, so before the limit a runaway
 ;; non-tail recursion allocated until the kernel killed the process. The JVM
 ;; throws java.lang.StackOverflowError at a few thousand frames; jolt throws the
-;; same Error, but only past a limit of its own (64MB by default, or 80% of the
-;; heap ceiling where that is less), so legitimately deep recursion keeps working.
+;; same Error, but only past a limit of its own (an eighth of the heap ceiling by
+;; default, from 64MB to 1GB), so legitimately deep recursion keeps working.
 (ns stack-limit-test
   (:require [clojure.string :as str]))
 
@@ -94,9 +94,48 @@
                             ["str/replace, a regex" (* 3 n) #(count (str/replace s #"a" "xy"))]
                             ["str/replace, a fn" (* 3 n) #(count (str/replace s #"a" (fn [_] "xy")))]
                             ["str/join" (dec (* 2 n)) #(count (str/join "," (repeat n "a")))]
-                            ["sort" n #(count (sort > v))]]]
+                            ["sort" n #(count (sort > v))]
+                            ;; http-client's test server: a seq of 8M bytes
+                            ["byte-array" n #(count (byte-array (repeat n 65)))]
+                            ["long-array" n #(alength (long-array (map identity v)))]
+                            ["char-array" n #(count (char-array (repeat n \a)))]
+                            ["boolean-array" n #(count (boolean-array (repeat n true)))]
+                            ["long-array of a size" n #(count (long-array n (map identity v)))]
+                            ["Arrays/toString" (* 3 n) #(count (java.util.Arrays/toString (long-array n)))]
+                            ["str of an ArrayList" (* 3 n) #(count (str (java.util.ArrayList. (vec (repeat n 1)))))]
+                            ["removeIf" (quot n 2) #(count (doto (java.util.ArrayList. v) (.removeIf odd?)))]]]
       (let [r (try (f) (catch Throwable e (class e)))]
         (check (str label " of " n " elements, got " r) (= want r))))
+    ;; each moved the rest of the list, or copied the string so far, per element
+    (let [m 200000 al #(java.util.ArrayList. (vec (range m))) t0 (System/currentTimeMillis)]
+      (check "addAll in the middle" (= (concat [0] (range m) (range 1 m)) (doto (al) (.addAll 1 (al)))))
+      (check "retainAll" (= [1 2] (doto (al) (.retainAll #{2 1}))))
+      (check "removeAll" (= (range 2 m) (doto (al) (.removeAll #{0 1}))))
+      (check "Collectors/joining"
+             (= (str/join "," (range m))
+                (.collect (.stream (java.util.ArrayList. (mapv str (range m)))) (java.util.stream.Collectors/joining ","))))
+      (let [drain (fn [^java.util.Collection c]
+                    (let [it (.iterator c)] (while (.hasNext it) (when (odd? (.next it)) (.remove it))) c))
+            linked #(java.util.LinkedList. (vec (range m)))]
+        (check "LinkedList, removing through its iterator" (= (range 0 m 2) (drain (linked))))
+        (check "LinkedList, adding through its iterator"
+               (= (interleave (range m) (repeat m :x))
+                  (let [l (linked) it (.listIterator l)] (while (.hasNext it) (.next it) (.add it :x)) l)))
+        (check "LinkedList, removeIf" (= (range 0 m 2) (doto (linked) (.removeIf odd?))))
+        (check "LinkedList, adding at the front"
+               (= (reverse (range m)) (let [l (java.util.LinkedList.)] (dotimes [i m] (.addFirst l i)) l)))
+        (check "LinkedBlockingQueue, removing through its iterator"
+               (= (range 0 m 2) (seq (drain (java.util.concurrent.LinkedBlockingQueue. (vec (range m))))))))
+      (check "clearing a subList" (= [0 (dec m)] (let [l (al)] (.clear (.subList l 1 (dec m))) l)))
+      (check "BitSet, a bit at a time"
+             (= [m (dec m)] (let [b (java.util.BitSet.)]
+                              (dotimes [i m] (.set b i))
+                              [(loop [i 0 n 0] (if (neg? i) n (recur (.nextSetBit b (inc i)) (inc n)))) (.previousSetBit b m)])))
+      (check "BigInteger from bytes, and its hash"
+             (= (.hashCode (BigInteger. (byte-array (repeat m 1))))
+                (reduce (fn [h _] (unchecked-int (+ (* 31 h) 0x01010101))) 0 (range (quot m 4)))))
+      (let [ms (- (System/currentTimeMillis) t0)]
+        (check (str "and all of them in linear time, " ms "ms") (< ms 20000))))
     (check "a long list's cells are what a short one's are"
            (let [l (apply list (range 5000))]
              (and (list? l) (= 5000 (count l)) (= l (range 5000)) (= 4990 (count (drop 10 l))) (list? (rest l)))))))

@@ -105,7 +105,7 @@
                           (cdr (assoc i jx-iface-methods))))
               ifaces)
     (let-values (((ks vs) (hashtable-entries h)))
-      (map cons (vector->list ks) (vector->list vs)))))
+      (vectors->alist ks vs))))
 (define jx-collection-ifaces '("java.util.Collection"))
 (define jx-seqcoll-ifaces '("java.util.Collection" "java.util.SequencedCollection"))
 (define jx-sortedset-ifaces '("java.util.Collection" "java.util.SequencedCollection" "java.util.SortedSet"))

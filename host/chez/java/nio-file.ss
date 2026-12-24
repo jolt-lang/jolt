@@ -5877,6 +5877,6 @@
                    (hashtable-keys host))
   (for-each (lambda (p) (hashtable-set! nio-files-table (car p) (cdr p))) nio-files-shared)
   (let-values (((ks vs) (hashtable-entries nio-files-table)))
-    (let ((live (map cons (vector->list ks) (vector->list vs))))
+    (let ((live (vectors->alist ks vs)))
       (register-class-statics! "Files" live)
       (register-class-statics! "java.nio.file.Files" live))))

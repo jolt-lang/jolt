@@ -194,9 +194,7 @@
      (lambda (xs)
        (string-append
         pre
-        (if (null? xs) ""
-            (fold-left (lambda (a x) (string-append a sep (jolt-str-piece x)))
-                       (jolt-str-piece (car xs)) (cdr xs)))
+        (jolt-str-join-sep (map-flat jolt-str-piece xs) sep)
         suf)))))
 (define (collector-to-list) (make-collector (lambda (xs) (make-arraylist xs))))
 (define (st-put! m k v) (record-method-dispatch m "put" (list->cseq (list k v))))

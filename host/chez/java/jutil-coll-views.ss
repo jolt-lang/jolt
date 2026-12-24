@@ -402,7 +402,7 @@
   ;; (k . v) pairs of any map value
   (if (hm-hashmap? x)
       (hm-pairs-ordered x)
-      (map (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (seq->list (jolt-seq x)))))
+      (map-flat (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (seq->list (jolt-seq x)))))
 (define (map-value? x) (or (hm-hashmap? x) (jolt-map? x) (eq? (jutil-coll-kind x) 'map)))
 (define (ihm-equals? m o)
   (or (eq? m o)

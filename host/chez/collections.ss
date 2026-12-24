@@ -1882,6 +1882,10 @@
 (define (map-flat f xs)
   (let loop ((xs xs) (acc '()))
     (if (null? xs) (reverse acc) (loop (cdr xs) (cons (f (car xs)) acc)))))
+;; hashtable-entries' two vectors as (key . value) pairs, likewise
+(define (vectors->alist ks vs)
+  (let loop ((i (fx- (vector-length ks) 1)) (acc '()))
+    (if (fx<? i 0) acc (loop (fx- i 1) (cons (cons (vector-ref ks i) (vector-ref vs i)) acc)))))
 ;; The elements of a large literal, as a list: the back end renders one as TREE,
 ;; vectors of rows DEPTH levels above the rows of elements, so that no call has an
 ;; argument for every element (literals.clj rows-text). The constructors that take
