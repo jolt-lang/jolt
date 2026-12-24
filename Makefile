@@ -96,6 +96,13 @@ MAKES-REALCLEAN := \
 
 PREFIX ?= $(if $(IS-ROOT),/usr/local,$(HOME)/.local)
 CHEZ ?= $(JOLT-CHEZ)
+# CHEZ= set but empty (an unset shell variable in CHEZ=$chez) is no Chez, as
+# JOLT-CHEZ above reads it. Left empty, `$(CHEZ) --script FILE` is `--script FILE`,
+# make takes the dashes for its ignore-errors prefix, and script(1) writes a
+# terminal log over FILE.
+ifeq (,$(strip $(CHEZ)))
+override CHEZ := $(JOLT-CHEZ)
+endif
 
 # Hand the selected Chez down to bin/jolt, so the targets that shell out to it
 # run the same interpreter as the ones that call $(CHEZ) directly. When make
