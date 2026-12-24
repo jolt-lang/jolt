@@ -1,0 +1,57 @@
+;; jolt-emb Phase 4 rung: HC-SR04 ultrasonic distance logger with proximity
+;; alarm.
+;;
+;; Phase 4 devices (ultrasonic sensors, digital I2C sensors, LED displays) are
+;; not modelled in QEMU, so the sensor is a HAL mock (strategy 2):
+;; `sensor-distance-cm` returns a deterministic approach/recede curve in cm. On
+;; silicon its body becomes an HC-SR04 trigger/echo GPIO-timing measurement (or
+;; an I2C read for a digital ultrasonic part); the logging + alarm pipeline
+;; around it is identical either way.
+;;
+;; Timestamps come from TIMG0 timer0 (DR_REG_TIMERGROUP0_BASE = 0x3FF5F000),
+;; the same free-running 1µs counter the temp-logger/scope rungs use: a write
+;; to T0UPDATE latches the running counter into the read-only T0LO/T0HI pair.
+;;
+;; The rung logs 8 distance samples and raises an "ALARM" whenever the distance
+;; drops below alarm-cm (50), then reports the total alarm count.
+(ns hcsr04)
+
+(def t0config 0x3FF5F000)
+(def t0lo     0x3FF5F004)
+(def t0hi     0x3FF5F008)
+(def t0update 0x3FF5F00C)
+(def t0cfg-en-up-div80 3221880832)  ;; EN | INCREASE | (80 << 13): 1µs ticks
+(def alarm-cm 50)
+
+;; HAL mock: an object approaches to ~30cm (k=3-4) then recedes. Deterministic
+;; curve in cm: 200,145,90,35,30,80,130,180. Replace with an HC-SR04
+;; trigger/echo measurement on hardware.
+(defn sensor-distance-cm [k]
+  (if (< k 4)
+    (- 200 (* k 55))
+    (+ 30 (* (- k 4) 50))))
+
+;; Free-running microsecond timestamp from TIMG0 timer0 (T0UPDATE latch).
+(defn ts-us []
+  (do
+    (mmio-write t0update 0)
+    (+ (* (mmio-read t0hi) 4294967296) (mmio-read t0lo))))
+
+;; Busy wait so consecutive samples are clearly separated in time.
+(defn burn [n]
+  (loop* [i 0]
+    (if (< i n) (recur (+ i 1)) 0)))
+
+(do
+  ;; TIMG0 timer0: free-running up-counter, 1µs per tick.
+  (mmio-write t0config t0cfg-en-up-div80)
+  (println "hcsr04: TIMG0 timer0 @1MHz, mock ultrasonic, alarm < 50cm")
+  (loop* [k 0 alarms 0]
+    (if (< k 8)
+      (do
+        (println (str "sample " k " t=" (ts-us) " dist=" (sensor-distance-cm k)
+                      (if (< (sensor-distance-cm k) alarm-cm) " ALARM" "")))
+        (burn 100000)
+        (recur (+ k 1) (if (< (sensor-distance-cm k) alarm-cm) (+ alarms 1) alarms)))
+      (println (str "hcsr04: total alarms=" alarms))))
+  (println "hcsr04 done"))

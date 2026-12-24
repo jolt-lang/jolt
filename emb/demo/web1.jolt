@@ -1,0 +1,323 @@
+;; jolt-emb Phase 3 rung: web server — TCP SYN-ACK handshake.
+;;
+;; Builds on web0 (ARP responder). For slirp to deliver the forwarded TCP
+;; connection, the guest must complete the 3-way handshake: answer slirp's SYN
+;; with a SYN-ACK. This rung detects a pure SYN (ethertype 0x0800, TCP flags
+;; SYN without ACK) and replies with a SYN-ACK carrying:
+;;   * Ethernet: dst = slirp's MAC (echoed from the request's src MAC),
+;;     src = the guest MAC 52:54:00:12:34:56.
+;;   * IPv4: 10.0.2.15 -> slirp's IP (echoed), proto TCP, tot_len 40.
+;;   * TCP:  port 80 -> slirp's port (echoed), seq = 1000,
+;;     ack = slirp's seq + 1, flags SYN|ACK, window 8190.
+;; Checksums are left 0 for this increment (testing slirp's leniency); a full
+;; checksum computation and the HTTP responder are the follow-ups.
+;;
+;; Byte order is the crux: network order is big-endian, jolt reads little-endian
+;; 32-bit words, so the seq/ack fields need a 32-bit byte swap (bswap32) and the
+;; echoed MAC/IP/port bytes are re-assembled from the request's words. See
+;; emb/PROJECTS.md for the open_eth descriptor facts.
+;;
+;; NOTE: the emb front end only supports CONSTANT bindings in let*, so this code
+;; uses helper functions in invoke position instead of let*.
+(ns web1)
+
+(def moder    0x3FF69000)
+(def descbase 0x3FF69400)
+(def rxoff    512)
+(def rxframe  0x3FFFC000)
+;; The stack lives at 0x3ffff000-0x40000000 (top of RAM), so the TX frame must
+;; stay well below it — the checksum recursion's call stack overflowed a frame
+;; placed at 0x3FFFE000 and clobbered it. 0x3FFF8000 leaves 28KB of headroom.
+(def txframe  0x3FFF8000)
+
+(def rxd-armed 40960)      ;; RXD_E | RXD_WRAP
+;; A SYN-ACK frame is 54 bytes (14 eth + 20 IP + 20 TCP); the TX descriptor's
+;; len field is bits 16-31, so len_flags = (54 << 16) | TXD_RD = 3538944 |
+;; 32768 = 3571712.
+;; TX len_flags include TXD_WR (0x2000) so the model resets the TX ring pointer
+;; to 0 after each send — without it the pointer advances and a later frame
+;; written to desc[0] is never seen by check_start_xmit.
+(def tx-synack-rd 3584000)   ;; (54 << 16) | TXD_RD | TXD_WR | TXD_PAD
+
+;; Busy wait.
+(defn burn [n] (loop* [i 0] (if (< i n) (recur (+ i 1)) 0)))
+
+;; Read a 32-bit little-endian word from the RX frame buffer.
+(defn fw [off] (mmio-read (+ rxframe off)))
+
+;; 32-bit byte swap (little-endian word <-> big-endian value).
+(defn bswap32 [v]
+  (bit-or (bit-shift-left (bit-and v 255) 24)
+    (bit-or (bit-shift-left (bit-and (bit-shift-right v 8) 255) 16)
+      (bit-or (bit-shift-left (bit-and (bit-shift-right v 16) 255) 8)
+        (bit-and (bit-shift-right v 24) 255)))))
+
+;; 16-bit byte swap: the internet checksum is a big-endian 16-bit value, but
+;; mmio-write stores little-endian words, so a checksum must be byte-swapped
+;; before it lands in a header field.
+(defn bswap16 [v]
+  (bit-or (bit-shift-left (bit-and v 255) 8)
+          (bit-and (bit-shift-right v 8) 255)))
+
+;; Ethertype of the landed frame (bytes 12-13, network/big-endian order). The
+;; little-endian word read puts byte 13 in the low half, so swap the two bytes
+;; to get the true value: 0x0806 ARP = 2054, 0x0800 IPv4 = 2048.
+(defn ethertype []
+  (bit-or (bit-shift-left (bit-and (fw 12) 255) 8)
+          (bit-and (bit-shift-right (fw 12) 8) 255)))
+
+;; Internet checksum: fold 16-bit big-endian words with end-around carry, then
+;; complement. The frame words are little-endian reads, so each contributes its
+;; low and high halves as two big-endian 16-bit words. v is a running accumulator
+;; (already folded, < 2^32); csum-final folds and complements it.
+(defn csum-fold [v w]
+  (+ v (+ (bit-and w 65535) (bit-shift-right w 16))))
+(defn csum-final [v]
+  (bit-and (bit-not (bit-and (+ v (bit-shift-right v 16)) 65535)) 65535))
+;; Byte-level big-endian 16-bit word at frame offset off (works at any
+;; alignment). The emb front end has no mutable accumulator (set! is
+;; unsupported), so checksums thread the running sum through recursion.
+(defn word16 [off]
+  (bit-or (bit-shift-left (bit-and (mmio-read (+ txframe off)) 255) 8)
+          (bit-and (bit-shift-right (mmio-read (+ txframe off)) 8) 255)))
+(defn csum-bytes [off n]
+  (if (= n 0)
+    0
+    (+ (word16 off) (csum-bytes (+ off 2) (- n 1)))))
+
+;; Diagnostic dump: print the 32-bit words at base (offset 0,4,8,...) for
+;; diagnosing the frame construction. DEBUG ONLY — remove before commit.
+(defn dump [base nw]
+  (loop* [i 0]
+    (if (< i nw)
+      (do
+        (println (str "  w" i " @+" (* i 4) " = " (mmio-read (+ base (* i 4)))))
+        (recur (+ i 1)))
+      0)))
+;; ARP opcode low byte (byte 21): 1 = request.
+(defn arp-op [] (bit-and (bit-shift-right (fw 20) 8) 255))
+;; TCP flags byte (byte 47).
+(defn tcp-flags [] (bit-and (bit-shift-right (fw 46) 8) 255))
+;; True if the landed frame is an ARP request.
+(defn arp-request? [] (and (= (ethertype) 2054) (= (arp-op) 1)))
+;; True if it is a pure SYN: IP frame, SYN set, ACK clear. flags & 0x12 == 0x02.
+(defn pure-syn? [] (and (= (ethertype) 2048) (= (bit-and (tcp-flags) 18) 2)))
+
+;; Answer an ARP request (same as web0): build the reply and post it.
+(defn send-arp-reply []
+  (do
+    (mmio-write txframe (bit-or (bit-shift-right (fw 4) 16) (bit-shift-left (bit-and (fw 8) 65535) 16)))
+    (mmio-write (+ txframe 4) (bit-or (bit-or (bit-and (bit-shift-right (fw 8) 16) 255) (bit-shift-left (bit-and (bit-shift-right (fw 8) 24) 255) 256)) 101187584))
+    (mmio-write (+ txframe 8) 1446253056)
+    (mmio-write (+ txframe 12) 16778760)
+    (mmio-write (+ txframe 16) 67502088)
+    (mmio-write (+ txframe 20) 1414660608)
+    (mmio-write (+ txframe 24) 1446253056)
+    (mmio-write (+ txframe 28) 251789322)
+    (mmio-write (+ txframe 32) (bit-or (bit-shift-right (fw 4) 16) (bit-shift-left (bit-and (fw 8) 65535) 16)))
+    (mmio-write (+ txframe 36) (bit-or (bit-or (bit-and (bit-shift-right (fw 8) 16) 255) (bit-shift-left (bit-and (bit-shift-right (fw 8) 24) 255) 256)) (bit-shift-left (bit-and (fw 28) 65535) 16)))
+    (mmio-write (+ txframe 40) (bit-shift-right (fw 28) 16))
+    (mmio-write (+ descbase 4) txframe)
+    (mmio-write descbase 2797568)))   ;; (42 << 16) | TXD_RD | TXD_WR | TXD_PAD
+
+;; Reply to a SYN with a SYN-ACK. Echoes slirp's MAC/IP/port/seq from the
+;; request frame; seq/ack need bswap32 (big-endian seq/ack in little-endian
+;; words). Checksums left 0 for this increment.
+(defn send-syn-ack []
+  (do
+    ;; Ethernet: dst = echoed slirp MAC (copy the request's src MAC word-for-
+    ;; word: dst[0:4] = fw 6, dst[4:6] = low 16 bits of fw 10), src = guest MAC,
+    ;; type 0800.
+    (mmio-write txframe (fw 6))
+    (mmio-write (+ txframe 4)
+      (bit-or (bit-and (fw 10) 65535) 1414676480))
+    (mmio-write (+ txframe 8) 1446253056)
+    (mmio-write (+ txframe 12) 4521992)
+    ;; IPv4: tot_len 40, id 1, DF, ttl 64, proto TCP, cksum 0, src/dst IP.
+    (mmio-write (+ txframe 16) 16787456)
+    (mmio-write (+ txframe 20) 104857664)
+    (mmio-write (+ txframe 24) 655360)
+    ;; dst IP [0:2] echoes the request's src IP low bytes, [2:4] its high bytes
+    ;; (a byte-for-byte copy of fw 26 into the high half — no byte swap).
+    (mmio-write (+ txframe 28)
+      (bit-or 3842 (bit-shift-left (bit-and (fw 26) 65535) 16)))
+    (mmio-write (+ txframe 32)
+      (bit-or (bit-and (bit-shift-right (fw 26) 16) 65535) 1342177280))
+    ;; TCP: the request's port word fw 34 packs sport[0:2] (low 16) then
+    ;; dport[0:2] (high 16). Copying it straight gives the reply sport = the
+    ;; request dport (80) and reply dport = the request sport. seq 1000,
+    ;; ack = slirp seq + 1, SYN|ACK.
+    ;; Ports occupy txframe+36..39, but the 32-bit write there also hits bytes
+    ;; 38-39 = seq[0:2] with the request dport. Zero seq[0:2] with a write at
+    ;; txframe+38 (covers bytes 38-41) BEFORE the seq write at +40 restores
+    ;; seq[2:4] = 0x03E8, giving seq = 0x000003E8 = 1000.
+    (mmio-write (+ txframe 36) (fw 34))
+    (mmio-write (+ txframe 38) 0)
+    (mmio-write (+ txframe 40)
+      (bit-or 59395
+        (bit-shift-left (bit-and (bit-shift-right (+ (bswap32 (fw 38)) 1) 16) 65535) 16)))
+    (mmio-write (+ txframe 44)
+      (bit-or (bit-and (+ (bswap32 (fw 38)) 1) 65535)
+              307232768))
+    (mmio-write (+ txframe 48) 65055)
+    (mmio-write (+ txframe 52) 0)
+    ;; Internet checksums (byte-level, any alignment). IP: fold the 20 header
+    ;; bytes (frame 14..33) and patch the cksum field (frame 24..25, big-endian).
+    ;; TCP: fold the pseudo-header (src IP frame 24..31, dst IP frame 30..33
+    ;; read back from the frame, then 0/proto6/len20) plus the 20 TCP bytes
+    ;; (frame 34..53) and patch the TCP cksum field (frame 50..51).
+    (do
+      ;; IP checksum field = bytes 24-25 = the LOW 16 bits of the word at
+      ;; txframe+24 (the HIGH 16 bits are src IP[0:2], preserved). The checksum
+      ;; is big-endian, so byte-swap it before storing.
+      (mmio-write (+ txframe 24)
+        (bit-or (bit-and (mmio-read (+ txframe 24)) 4294901760)
+                (bswap16 (csum-final (csum-bytes 14 10)))))
+      ;; TCP checksum field = bytes 50-51 = the LOW 16 bits of the word at
+      ;; txframe+50 (the HIGH 16 bits are urg, already 0). Byte-swap too.
+      (mmio-write (+ txframe 50)
+        (bswap16
+          (csum-final
+            (+ (csum-bytes 26 4)                    ;; src IP (4) + dst IP (4)
+               (+ 26                         ;; 0 | (proto 6 << 16) | len 20
+                  (csum-bytes 34 10))))))           ;; TCP header (20 bytes)
+      0)
+    ;; Post the TX descriptor (54-byte frame): buf_ptr first, len_flags last —
+    ;; the model checks start-xmit on every descriptor write, and the len_flags
+    ;; write (TXD_RD) is what kicks the send.
+    (mmio-write (+ descbase 4) txframe)
+    (mmio-write descbase tx-synack-rd)))
+
+;; A GET is an IP frame carrying a TCP payload: the landed frame is longer than
+;; the 54-byte header (eth + IP + TCP), i.e. the RX length field > 54.
+;; A GET is an IP frame with the TCP ACK flag set and a payload (len > 54).
+;; Requiring the ACK flag excludes pure SYNs (flags 0x02, no ACK), which are
+;; only 64 bytes with padding and would otherwise false-match the length test.
+(defn get? []
+  (and (= (ethertype) 2048)
+       (and (> (bit-and (tcp-flags) 16) 0)
+            (> (quot (mmio-read (+ descbase rxoff)) 65536) 54))))
+
+;; IP total length of the landed request (bytes 16-17, big-endian).
+(defn ip-tot-len []
+  (bit-or (bit-shift-left (bit-and (fw 16) 255) 8)
+          (bit-and (bit-shift-right (fw 16) 8) 255)))
+;; GET payload length = IP total length - IP header (20) - TCP header (20).
+;; The HTTP response must ack the whole GET, so the ack is slirp seq + payload.
+(defn get-payload-len [] (- (ip-tot-len) 40))
+
+;; Reply to a GET with a fixed HTTP response: "HTTP/1.0 200 OK" + a 2-byte
+;; body ("OK"), 40 bytes total. Echoes slirp's MAC/IP/port/seq from the request
+;; frame; the TCP ack is request seq + payload length (slirp's seq advanced by
+;; the GET it sent). Flags PSH|ACK. IP/TCP checksums computed over the whole
+;; frame (body included). Frame = 14 eth + 20 IP + 20 TCP + 40 body = 94 bytes.
+(defn send-http-response []
+  (do
+    ;; Ethernet: dst = echoed slirp MAC (word-for-word copy: dst[0:4] = fw 6,
+    ;; dst[4:6] = low 16 bits of fw 10), src = guest MAC, type 0800.
+    (mmio-write txframe (fw 6))
+    (mmio-write (+ txframe 4)
+      (bit-or (bit-and (fw 10) 65535) 1414676480))
+    (mmio-write (+ txframe 8) 1446253056)
+    (mmio-write (+ txframe 12) 4521992)
+    ;; IPv4: tot_len 80 (40+40), id 2, DF, ttl 64, proto TCP, cksum patched later.
+    (mmio-write (+ txframe 16) 1342177349)
+    (mmio-write (+ txframe 20) 4194816)
+    (mmio-write (+ txframe 24) 655360)
+    ;; dst IP [0:2] echoes the request's src IP low bytes, [2:4] its high bytes
+    ;; (a byte-for-byte copy of fw 26 into the high half — no byte swap).
+    (mmio-write (+ txframe 28)
+      (bit-or 3842 (bit-shift-left (bit-and (fw 26) 65535) 16)))
+    (mmio-write (+ txframe 32)
+      (bit-or (bit-and (bit-shift-right (fw 26) 16) 65535) 1342177280))
+    ;; TCP: copy the request's port word fw 34 straight (low 16 = sport -> reply
+    ;; dport, high 16 = dport 80 -> reply sport). The 32-bit write also hits
+    ;; bytes 38-39 = seq[0:2]; zero it with a write at txframe+38 before the
+    ;; seq write at +40 restores seq[2:4] = 0x03E9 (seq = 1001).
+    (mmio-write (+ txframe 36) (fw 34))
+    (mmio-write (+ txframe 38) 0)
+    ;; seq = 1001 (the SYN-ACK consumed seq 1000), ack = slirp seq + the whole
+    ;; GET payload (so slirp does not retransmit an "unacked" GET).
+    (mmio-write (+ txframe 40)
+      (bit-or 59907
+        (bit-shift-left (bit-and (bit-shift-right (+ (bswap32 (fw 38)) (get-payload-len)) 16) 65535) 16)))
+    (mmio-write (+ txframe 44)
+      (bit-or (bit-and (+ (bswap32 (fw 38)) (get-payload-len)) 65535)
+              536746064))
+    (mmio-write (+ txframe 48) 65055)
+    (mmio-write (+ txframe 52) 0)
+    ;; HTTP body: "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nOK" (40 bytes),
+    ;; written as 10 little-endian 32-bit words at frame 54..93.
+    (mmio-write (+ txframe 54) 1347703880)
+    (mmio-write (+ txframe 58) 808333615)
+    (mmio-write (+ txframe 62) 808464928)
+    (mmio-write (+ txframe 66) 223039264)
+    (mmio-write (+ txframe 70) 1852785418)
+    (mmio-write (+ txframe 74) 1953391988)
+    (mmio-write (+ txframe 78) 1852132397)
+    (mmio-write (+ txframe 82) 979924071)
+    (mmio-write (+ txframe 86) 168636960)
+    (mmio-write (+ txframe 90) 1263471117)
+    ;; Internet checksums. IP over the 20 header bytes; TCP over the pseudo-
+    ;; header (src/dst IP read back from the frame) + the 20 TCP bytes + the 40
+    ;; body bytes (tcp length = 60).
+    (do
+      ;; IP checksum: bytes 24-25 = LOW 16 bits of the word at txframe+24 (high
+      ;; 16 bits are src IP[0:2], preserved); big-endian, so byte-swap.
+      (mmio-write (+ txframe 24)
+        (bit-or (bit-and (mmio-read (+ txframe 24)) 4294901760)
+                (bswap16 (csum-final (csum-bytes 14 10)))))
+      ;; TCP checksum: bytes 50-51 = LOW 16 bits of the word at txframe+50;
+      ;; byte-swap. Covers the pseudo-header + TCP header + 40-byte body.
+      (mmio-write (+ txframe 50)
+        (bswap16
+          (csum-final
+            (+ (csum-bytes 26 4)                    ;; src IP (4) + dst IP (4)
+               (+ 66                           ;; 0 | (proto 6 << 16) | tcp len 60
+                  (csum-bytes 34 30))))))           ;; TCP header (20) + body (40)
+      0)
+    ;; Post the TX descriptor (94-byte frame): buf_ptr first, len_flags last.
+    (mmio-write (+ descbase 4) txframe)
+    (mmio-write descbase 6205440)))   ;; (94 << 16) | TXD_RD | TXD_WR | TXD_PAD
+
+;; Handle one landed frame. ARP requests and pure SYNs always get a reply (they
+;; are essential for connectivity); a GET (ACK with payload) gets the HTTP
+;; response; other frames are logged (capped by printed so the serial log does
+;; not run away). The branches are mutually exclusive.
+(defn handle-frame [printed]
+  (do
+    ;; DEBUG: dump the request frame words before replying (remove before commit).
+    (if (< printed 3)
+      (do
+        (println (str "web1: RX frame, len=" (quot (mmio-read (+ descbase rxoff)) 65536)))
+        (dump rxframe 14))
+      0)
+    (if (arp-request?)
+      (do (send-arp-reply) (println "web1: ARP reply sent"))
+      0)
+    (if (pure-syn?)
+      (do (send-syn-ack) (println "web1: SYN-ACK sent") (dump txframe 14))
+      0)
+    (if (get?)
+      (do (send-http-response) (println "web1: HTTP response sent") (dump txframe 24))
+      0)
+    (if (and (< printed 12) (not (arp-request?)) (not (pure-syn?)) (not (get?)))
+      (println (str "web1: frame eth=" (ethertype) " flags=" (tcp-flags) " len="
+                    (quot (mmio-read (+ descbase rxoff)) 65536)))
+      0)
+    0))
+
+(do
+  (mmio-write moder 0)
+  (mmio-write (+ descbase rxoff) rxd-armed)
+  (mmio-write (+ descbase (+ rxoff 4)) rxframe)
+  (mmio-write moder 35)
+  (println "web1: RX ring armed, ARP + SYN-ACK responder live")
+  (loop* [n 0 printed 0]
+    (if (> (mmio-read (+ descbase rxoff)) 65535)
+      (do
+        (handle-frame printed)
+        (mmio-write (+ descbase rxoff) rxd-armed)
+        (recur (+ n 1) (if (< printed 12) (+ printed 1) printed)))
+      (do (burn 100000) (recur (+ n 1) printed))))
+  (println "web1: loop exited"))

@@ -1,0 +1,22 @@
+;; jolt-emb Arduino library test suite — PID rung demo.
+;;
+;; Calls the REAL Arduino-PID-Library (br3ttb, MIT) through the jolt.ffi seam.
+;; The library's C surface is published by pid/ffi.jolt, which this demo simply
+;; imports — there is no FFI machinery here at all. The shim's millis() is a
+;; deterministic virtual clock, one sample period per Compute. The sequence
+;; below is the textbook first-steps case: setpoint 50, input marching
+;; 10 -> 20 -> 30, kp=2 ki=0.5 kd=0.1 at SampleTime=100ms, which works out by
+;; hand to 72, 53.5, 34.5 (P-on-error, ki scaled by 0.1s, kd by 10).
+;; verify-pid.sh triangulates the same library+shim compiled for the host and
+;; asserts the firmware's outputs against it under simavr.
+(ns pid-demo
+  (:require [pid.ffi]))
+
+(pid-configure 2.0 0.5 0.1)
+(def o1 (pid-compute 50.0 10.0))
+(def o2 (pid-compute 50.0 20.0))
+(def o3 (pid-compute 50.0 30.0))
+(prn o1)
+(prn o2)
+(prn o3)
+(println "pid rung done")

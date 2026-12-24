@@ -1,0 +1,37 @@
+;; jolt-emb Phase 1 rung: PWM fade on LEDC channel 0, GPIO2.
+;;
+;; LEDC (esp32 DR_REG_LEDC_BASE = 0x3FF59000): HSTIMER0 CONF=0x140 (duty
+;; resolution in the low 4 bits), HSCH0 CONF0=0x000 (timer select in the low
+;; 2 bits), HSCH0 DUTY=0x008 (duty << 4). The QEMU fork models LEDC natively:
+;; every duty write drives its TYPE_LED child through led_set_intensity, and
+;; the -trace led_set_intensity event prints the resulting percentage — so
+;; tools/emb-verify-pwm.sh verifies the fade from the trace alone. On silicon
+;; the same registers drive the real LEDC peripheral; nothing changes.
+(ns pwm)
+
+(def hstimer0-conf 0x3FF59140)
+(def hsch0-conf0   0x3FF59000)
+(def hsch0-duty    0x3FF59008)
+(def res-bits      10)    ;; duty resolution: 0..1023
+
+(do
+  ;; HSTIMER0: duty resolution 10 bits; HSCH0 bound to timer 0.
+  (mmio-write hstimer0-conf res-bits)
+  (mmio-write hsch0-conf0 0)
+  (println (str "pwm: LEDC ch0, res=" res-bits " bits"))
+  ;; Fade up then down: 8 steps of duty 128/1023 (~12.5% each). The DUTY
+  ;; register takes duty << 4, so the written value is duty * 16.
+  (println (loop* [k 0]
+             (if (< k 8)
+               (do
+                 (mmio-write hsch0-duty (* k 128 16))
+                 (println (str "up " k " duty=" (* k 128)))
+                 (recur (+ k 1)))
+               (loop* [k 0]
+                 (if (< k 8)
+                   (do
+                     (mmio-write hsch0-duty (* (- 7 k) 128 16))
+                     (println (str "dn " k " duty=" (* (- 7 k) 128)))
+                     (recur (+ k 1)))
+                   16)))))
+  (println "pwm done"))

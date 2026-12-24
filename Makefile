@@ -2770,3 +2770,55 @@ sbperf:
 # of the same elements, measured as a ratio in one process. Manual, like sbperf.
 doseqperf:
 	@$(CHEZ) --script test/chez/doseq-perf.ss
+
+# emb-vendor-rtos — fetch the FreeRTOS kernel that the freertos target of
+# emb/demo/rtos links against. Like emb-vendor it is gitignored, never committed,
+# and not run in CI (the kernel is a fetched dependency); this shallow-clones it
+# into emb/demo/rtos/vendor/, idempotently. MIT-licensed; provenance recorded in
+# emb/demo/rtos/README.md.
+#
+#   make emb-vendor-rtos   fetch the FreeRTOS kernel (safe to re-run)
+RTOS_VENDOR_DIR := emb/demo/rtos/vendor
+
+emb-vendor-rtos:
+	@mkdir -p $(RTOS_VENDOR_DIR)
+	@echo "vendor: FreeRTOS-Kernel (MIT)"
+	@[ -d $(RTOS_VENDOR_DIR)/FreeRTOS-Kernel ] || git clone --depth 1 https://github.com/FreeRTOS/FreeRTOS-Kernel.git $(RTOS_VENDOR_DIR)/FreeRTOS-Kernel
+
+.PHONY: emb-vendor-rtos
+
+# emb-vendor — fetch the third-party Arduino libraries that the hardware rungs of
+# emb/demo/libraries link against. They are gitignored (emb/demo/libraries/
+# .gitignore), so a fresh clone and CI never carry them; this shallow-clones each
+# into vendor/, idempotently (a library already present is left alone). Run once
+# to enable the hardware rungs; the zero-friction ffi-host rung needs none of
+# this. Provenance and licenses are recorded in emb/demo/libraries/LIBRARIES.md.
+#
+#   make emb-vendor    fetch the libraries (safe to re-run)
+VENDOR_DIR := emb/demo/libraries/vendor
+
+emb-vendor:
+	@mkdir -p $(VENDOR_DIR)
+	@echo "vendor: Arduino-PID-Library (br3ttb, MIT)"
+	@[ -d $(VENDOR_DIR)/Arduino-PID-Library ] || git clone --depth 1 https://github.com/br3ttb/Arduino-PID-Library.git $(VENDOR_DIR)/Arduino-PID-Library
+	@echo "vendor: TinyGPSPlus (mikalhart, LGPL-2.1+)"
+	@[ -d $(VENDOR_DIR)/TinyGPSPlus ] || git clone --depth 1 https://github.com/mikalhart/TinyGPSPlus.git $(VENDOR_DIR)/TinyGPSPlus
+
+.PHONY: emb-vendor
+
+# emb-libraries — the friendly entrypoint to the jolt-emb Arduino-library test
+# suite (emb/demo/libraries/). It runs each library rung in turn: the
+# zero-friction ffi-host proof (needs only jolt and a C compiler), plus the AVR
+# rungs when the Arduino toolchain and emulator are installed (they skip with a
+# note otherwise — a missing toolchain is never a jolt failure). The summary at
+# the end says how many rungs passed, failed, and skipped.
+#
+#   make emb-libraries              run every rung you have tools for
+#   sh tools/emb-test-libraries.sh  the same, directly (also --help / --list)
+#
+# Prereq: jolt on PATH (the repo's bin/jolt counts). The hardware rungs
+# additionally want:  sudo apt install gcc-avr avr-libc simavr
+emb-libraries:
+	@sh tools/emb-test-libraries.sh
+
+.PHONY: emb-libraries

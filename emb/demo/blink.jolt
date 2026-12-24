@@ -1,0 +1,30 @@
+;; jolt-emb Phase 1 rung: blink GPIO2 — the onboard LED pin on most ESP32
+;; dev boards — and read the pin state back through the GPIO model.
+;;
+;; ESP32 GPIO registers (DR_REG_GPIO_BASE = 0x3FF44000, esp-idf soc/gpio_reg.h):
+;;   OUT=+0x04  OUT_W1TS=+0x08  OUT_W1TC=+0x0C  ENABLE=+0x20  IN=+0x3C
+;; W1TS/W1TC set/clear output bits without read-modify-write. Under QEMU
+;; (espressif fork + the gpio-offsets patch in emb/patches), output-enabled
+;; pins loop back into IN reads, so tools/emb-verify-blink.sh verifies the
+;; blink from serial output alone — the same script is the regression test.
+(ns blink)
+
+(def led-mask 4)          ;; GPIO 2
+(def out-w1ts 0x3FF44008)
+(def out-w1tc 0x3FF4400C)
+(def en-reg   0x3FF44020)
+(def in-reg   0x3FF4403C)
+
+(do
+  (mmio-write en-reg led-mask) ;; enable GPIO2 as output (boot state: en=0)
+  (println "blink: GPIO2 enabled")
+  (println (loop [n 0]
+             (if (< n 10)
+               (do
+                 (mmio-write out-w1ts led-mask)
+                 (println (str "on " n " in=" (mmio-read in-reg)))
+                 (mmio-write out-w1tc led-mask)
+                 (println (str "off " n " in=" (mmio-read in-reg)))
+                 (recur (+ n 1)))
+               n)))
+  (println "blink done"))
