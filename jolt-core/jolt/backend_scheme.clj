@@ -672,9 +672,14 @@
             id (hoist-const (str "(intern-pm-key " (chez-str-lit (nth pk 0)) " " (chez-str-lit (nth pk 1)) ")"))]
         (str "(let* ((" vf " " vf-src ")" binds ")"
              " (if (eq? " vf " " shim ")"
-             " (let* ((" d " (jrec-pic-desc/i " (first ts) ")) (" f " (and " d " (jrdesc-vtable-ref " d " " id "))))"
+             " (let ((" d " (jrec-pic-desc/i " (first ts) ")))"
+             " (if " d
+             " (let ((" f " (jrdesc-vtable-ref " d " " id ")))"
              " (if " f " " (psite-ticked c f d (with-site (:node c) (kept (emit-call tail? f ts (:tl c) (:ich c)))))
              " " (kept (emit-call tail? vf ts (:tl c) (:ich c))) "))"
+             " (let ((" f " (proto-host-vtable-ref " id " " (first ts) ")))"
+             " (if " f " " (with-site (:node c) (kept (emit-call tail? f ts (:tl c) (:ich c))))
+             " " (kept (emit-call tail? vf ts (:tl c) (:ich c))) "))))"
              (slow shim) "))"))
       :else (str "(let* ((" vf " " vf-src ")" binds ")" (slow nil) ")"))))
 

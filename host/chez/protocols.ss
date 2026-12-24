@@ -1393,6 +1393,78 @@
 ;; call on a vector and ~3.5 us on a map, which is what core.logic's unifier
 ;; pays on every term it walks. Read unlocked, written under jch-cache-mutex
 ;; with both epochs re-checked, as satisfies-memo is.
+;; Compact host-kind classifier for hot builtin types, matching value-host-tags
+;; exactly. Ordered with the hottest receiver types first; anything outside this
+;; set (bignums, ratios, jfloat, jsurr, arrays, regexes, jhost, records, reify,
+;; closures, etc.) returns #f and takes the resolve-memo / value-host-tags path.
+(define proto-host-kind-count (fx+ 16 sk-count))
+(define-syntax proto-host-kind
+  (syntax-rules ()
+    ((_ x)
+     (let ((v x))
+       (cond ((string? v) 0)
+             ((pvec? v) (cond ((jolt-map-entry? v) 2) ((jolt-subvec-view? v) 3) (else 4)))
+             ((cseq? v) (fx+ 16 (cseq-kind v)))
+             ((keyword? v) 1)
+             ((jolt-nil? v) 10)
+             ((pmap? v) (if (pmap-array? v) 5 6))
+             ((jolt-lazyseq? v) 8)
+             ((fixnum? v) 13)
+             ((jolt-symbol? v) 11)
+             ((boolean? v) 12)
+             ((empty-list-t? v) 9)
+             ((pset? v) 7)
+             ((flonum? v) 14)
+             ((char? v) 15)
+             (else #f))))))
+
+;; Flat dispatch table for hot builtin receiver kinds, indexed by interned
+;; protocol-method key (pm-key) and then by proto-host-kind. Each populated
+;; outer slot holds (epochs . vec) where epochs = (fx+ jolt-proto-epoch
+;; jch-graph-epoch) (both rise monotonically) and vec has proto-host-kind-count
+;; entries (impl procedure or #f). Read lock-free from protocol-resolve and
+;; emitted protocol call sites; written under jch-cache-mutex.
+(define proto-host-vtables (make-vector 64 #f))
+
+(define (proto-host-vtable-ref pm-key obj)
+  (let ((hk (proto-host-kind obj)))
+    (and hk
+         (let ((tbl proto-host-vtables))
+           (and (fx< pm-key (vector-length tbl))
+                (let ((e (vector-ref tbl pm-key)))
+                  (and e
+                       (fx= (car e) (fx+ jolt-proto-epoch jch-graph-epoch))
+                       (vector-ref (cdr e) hk))))))))
+
+(define (proto-host-vtable-set! pm-key hk pe ge f)
+  (when (procedure? f)
+    (jolt-with-mutex jch-cache-mutex
+      (when (and (fx= pe jolt-proto-epoch) (fx= ge jch-graph-epoch))
+        (let* ((tbl proto-host-vtables)
+               (len (vector-length tbl))
+               (tbl (if (fx< pm-key len)
+                        tbl
+                        (let* ((nlen (fxmax (fx+ pm-key 16) (fx+ len len)))
+                               (nv (make-vector nlen #f)))
+                          (let loop ((i 0))
+                            (when (fx< i len)
+                              (vector-set! nv i (vector-ref tbl i))
+                              (loop (fx+ i 1))))
+                          (when jolt-mt? (memory-order-release))
+                          (set! proto-host-vtables nv)
+                          nv)))
+               (epochs (fx+ pe ge))
+               (e (vector-ref tbl pm-key)))
+          (if (and e (fx= (car e) epochs))
+              (begin
+                (when jolt-mt? (memory-order-release))
+                (vector-set! (cdr e) hk f))
+              (let ((v (make-vector proto-host-kind-count #f)))
+                (vector-set! v hk f)
+                (let ((ne (cons epochs v)))
+                  (when jolt-mt? (memory-order-release))
+                  (vector-set! tbl pm-key ne)))))))))
+
 (define resolve-memo (make-eq-hashtable))
 (define (resolve-by-host-tags proto-name method-name obj tags)
   (let* ((k (intern-pm-key proto-name method-name))
@@ -1401,7 +1473,11 @@
     (if (and e
              (fx= (vector-ref e 0) jolt-proto-epoch)
              (fx= (vector-ref e 1) jch-graph-epoch))
-        (vector-ref e 2)
+        (let ((f (vector-ref e 2))
+              (hk (proto-host-kind obj)))
+          (when hk
+            (proto-host-vtable-set! k hk (vector-ref e 0) (vector-ref e 1) f))
+          f)
         (let* ((pe jolt-proto-epoch)
                (ge jch-graph-epoch)
                (f (let loop ((ts tags))
@@ -1409,6 +1485,9 @@
                           ((find-protocol-method (car ts) proto-name method-name))
                           (else (loop (cdr ts)))))))
           (unless f (protocol-miss-throw proto-name method-name obj))
+          (let ((hk (proto-host-kind obj)))
+            (when hk
+              (proto-host-vtable-set! k hk pe ge f)))
           (when (graph-owned-tags? tags)
             (jolt-with-mutex jch-cache-mutex
               (when (and (fx= pe jolt-proto-epoch) (fx= ge jch-graph-epoch))
@@ -1443,7 +1522,10 @@
                 (cond ((null? tags) (protocol-miss-throw proto-name method-name obj))
                       ((find-protocol-method (car tags) proto-name method-name))
                       (else (loop (cdr tags))))))))
-    (else (resolve-by-host-tags proto-name method-name obj (value-host-tags obj)))))
+    (else
+     (let ((k (intern-pm-key proto-name method-name)))
+       (or (proto-host-vtable-ref k obj)
+           (resolve-by-host-tags proto-name method-name obj (value-host-tags obj)))))))
 ;; --- reduce over a type with its own CollReduce / InternalReduce / IKVReduce --
 ;; clojure.core.protocols extends the three to everything core reduces itself,
 ;; with fns that run core's own reduction. Until something else registers an impl
