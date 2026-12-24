@@ -556,8 +556,9 @@
 ;; --- see-through accessors ---------------------------------------------------
 (define t-absent (list 'transient-absent))   ; unique missing-key sentinel
 (define (tvec-in-bounds? t i) (and (fixnum? i) (fx>=? i 0) (fx<? i (jolt-transient-n t))))
-(define (t-get t k d)
-  (jolt-trans-check t "get")
+(define (t-get t k d) (t-lookup t k d "get"))
+(define (t-lookup t k d who)
+  (jolt-trans-check t who)
   (case (jolt-transient-kind t)
     ((vec) (let ((i (vec-key-index k))) (if (and i (tvec-in-bounds? t i)) (tvec-ref t i) d)))
     ((map) (if (tmap-array? t)

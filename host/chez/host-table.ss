@@ -163,8 +163,8 @@
 (def-var! "jolt.host" "try-set-difference" jolt-try-set-difference)
 ;; clojure.core/find's 2-arity call sites lower here (op-registry "find"), so the
 ;; overwhelmingly common case — a native map — costs one traversal and an entry,
-;; with no var deref in front of it. Everything else is the type taxonomy, which
-;; belongs with the rest of it in the core overlay: hand off to find-other there.
+;; with no var deref in front of it. Transient maps and vectors also need just
+;; one lookup. Hand the rest of the type taxonomy to find-other in the overlay.
 ;; :inline-only?, so a value-position `find` still resolves to the overlay var.
 (define find-other-cell #f)   ; the var's cell, looked up by name the first time
 (define (jolt-find2 m k)
@@ -176,7 +176,9 @@
     ;; transient keeps no key object of its own to hand back, so the entry is
     ;; made from K (TransientHashMap.entryAt does the same)
     ((and (jolt-transient? m) (memq (jolt-transient-shape m) '(map vec)))
-     (if (jolt-contains? m k) (make-map-entry k (jolt-get m k)) jolt-nil))
+     ;; One lookup, even for a hit. A stored nil or false is still an entry.
+     (let ((v (t-lookup m k t-absent "contains?")))
+       (if (eq? v t-absent) jolt-nil (make-map-entry k v))))
     (else
      (let ((cell (or find-other-cell (var-cell-lookup "clojure.core" "find-other"))))
        (unless find-other-cell (set! find-other-cell cell))

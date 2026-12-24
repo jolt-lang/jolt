@@ -5666,4 +5666,13 @@
   {:suite "dispatch-caches" :label "a library instance check is still asked about a transient and a throwable, and its answer is not kept"
    :expr "(let [asked (atom []) ask (jolt.host/scheme-eval-string \"(lambda (tn v) (instance-check (jolt-symbol #f tn) v))\")] (clojure.core/__register-instance-check! (fn [cn v] (when (= cn \"utr.Thing\") (swap! asked conj 1) (when (instance? Throwable v) true)))) [(boolean (ask \"utr.Thing\" (transient {}))) (boolean (ask \"utr.Thing\" (Exception. \"x\"))) (boolean (ask \"utr.Thing\" (Exception. \"x\"))) (count @asked)])"
    :expected "[false true true 3]"}
+  {:suite "reify" :label "reify metadata is local to the copy and methods retain their captured values"
+   :expr "(let [mk (fn [x] ^{:type ::schema} (reify clojure.lang.IDeref (deref [_] x))) a (mk 7) b (mk 8) c (with-meta a {:type ::other}) d (with-meta c nil)] [(mapv #(-> % meta :type) [a b c d]) (mapv deref [a b c d]) (identical? a (with-meta a (meta a))) (identical? a c) (= (class a) (class c)) (try (with-meta a :bad) (catch ClassCastException _ :rejected))])"
+   :expected "[[:user/schema :user/schema :user/other nil] [7 8 7 7] true false true :rejected]"}
+  {:suite "set literals" :label "dynamic members preserve hash order, collisions, and duplicate errors"
+   :expr "(let [mk (fn [a b c d] #{a b c d}) check (fn [xs] (let [s (apply mk xs) ref (apply hash-set xs)] [(= (vec s) (vec ref)) (= (hash s) (hash ref)) (every? s xs) (= (disj s (first xs)) (disj ref (first xs)))]))] [(check [\\, \\\" \\return \\newline]) (check [\\a \\A \\b \\B]) (check [1 :a :b 3]) (check [1 :a :b [3]]) (try (mk 42 1 2 42) (catch IllegalArgumentException e (ex-message e)))])"
+   :expected "[[true true true true] [true true true true] [true true true true] [true true true true] \"Duplicate key: 42\"]"}
+  {:suite "transients" :label "find hashes the probe once on a transient hash map hit, including a false value"
+   :expr "(do (deftype TFindKey [calls] Object (hashCode [_] (swap! calls inc) 13)) (let [calls (atom 0) k (TFindKey. calls) m (transient (assoc (zipmap (range 90) (range 90)) k false)) _ (reset! calls 0) e (find m k)] [(identical? k (key e)) (val e) @calls]))"
+   :expected "[true false 1]"}
 ]

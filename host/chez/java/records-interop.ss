@@ -258,8 +258,8 @@
         ((jreify? val) (and (not (jreify-delegate val))
                             (or (not (unbox reify-retired-box)) (null? (reify-retired-protos val)))
                             (car (jreify-methods val))))
-        ((class-fast-name val))
         ((jolt-transient? val) (transient-class-name val))
+        ((class-fast-name val))
         ((jolt-ex-info-record? val) (throwable-kind-key val))
         ((ref-kind-key val))
         (else (instance-kind-extra-key val))))
@@ -288,6 +288,8 @@
 ;; core.async): ~0.4 us and 32 B where the site cache answers in ~10 ns (#2175).
 ;; Keywords and symbols still reach the checks: a library may use one as a
 ;; token of its class, and the seam's contract lets it claim one.
+;; A library can also claim an individual transient (smoke.sh). Cache only
+;; the builtin verdict for these once a library has registered a check.
 (define (library-instance-exempt? val)
   (or (and (class-fast-value? val) (not (keyword? val)) (not (symbol-t? val)))
       (instance-kind-extra? val)))

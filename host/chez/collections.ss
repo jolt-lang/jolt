@@ -921,6 +921,7 @@
     ((fixnum? k) (murmur3-hash-fixnum-u32 k))
     ((keyword-t? k) (hamt-and (keyword-t-khash k) hmask))
     ((string? k) (hamt-and (string-hasheq k) hmask))
+    ((char? k) (char->integer k))  ; Character.hashCode, also in hash-fast-probes
     (else
      (let ((h (jolt-hasheq k)))
        (if (fixnum? h) (hamt-and h hmask) (bitwise-and h hmask))))))
@@ -2164,11 +2165,33 @@
          (make-pmap (vector k1 v1 k2 v2) 2)))
     (kvs (kvs->jolt-hash-map-checked kvs))))
 (define (jolt-hash-set-checked . xs) (list->jolt-hash-set-checked xs))
+;; A small set literal often fits entirely in the root. In data.csv the
+;; separator and quote are locals, so the writer builds such a set per cell.
+;; Distinct root bits prove distinct keys. Remember each bit on the stack,
+;; then fill the one fresh array in hash order on the way back. Only inspect
+;; keys whose hash cannot call user code, so a retry repeats no effects.
+(define (literal-set-root xs dm)
+  (cond
+    ((null? xs) (make-hnode dm 0 (make-vector (fx* 2 (hamt-popcount dm)))))
+    ((stable-hamt-key? (car xs))
+     (let* ((k (car xs)) (bit (hamt-bitpos (key-hash k) 0)))
+       (and (hamt=? 0 (hamt-and dm bit))
+            (let ((root (literal-set-root (cdr xs) (hamt-ior dm bit))))
+              (when root
+                (let ((arr (hnode-arr root))
+                      (i (fx* 2 (hamt-arr-index (hnode-dmap root) bit))))
+                  (vector-set! arr i k)
+                  (vector-set! arr (fx+ i 1) k)))
+              root))))
+    (else #f)))
 (define (list->jolt-hash-set-checked xs)
-  (let loop ((s empty-pset) (ys xs) (n 0))
-    (if (null? ys)
-        (if (fx=? (pset-count s) n) s (literal-duplicate-key xs 1))
-        (loop (pset-conj s (car ys)) (cdr ys) (fx+ n 1)))))
+  (let ((root (and (pair? xs) (literal-set-root xs 0))))
+    (if root
+        (make-proved-pset (make-pmap root (hamt-popcount (hnode-dmap root))) #t)
+        (let loop ((s empty-pset) (ys xs) (n 0))
+          (if (null? ys)
+              (if (fx=? (pset-count s) n) s (literal-duplicate-key xs 1))
+              (loop (pset-conj s (car ys)) (cdr ys) (fx+ n 1)))))))
 
 ;; ============================================================================
 ;; leaf ops the emitter lowers core/clojure fns to (mirrors native-ops)

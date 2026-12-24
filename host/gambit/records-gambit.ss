@@ -5113,8 +5113,8 @@
       (else #f))))
 
 (define-record-type jreify
-  (fields methods protos delegate (mutable cname))
-  (nongenerative chez-jreify-v3))
+  (fields methods protos delegate (mutable cname) meta)
+  (nongenerative chez-jreify-v4))
 
 (register-code-value! jreify?)
 
@@ -5247,7 +5247,7 @@
             i)
           (vector-set! fns i (jolt-get methods-map p jolt-nil))
           (loop (cdr ks) (fx+ i 1)))))
-    (make-jreify (cons slots fns) protos delegate #f)))
+    (make-jreify (cons slots fns) protos delegate #f jolt-nil)))
 
 (define reify-shape-memo (make-weak-eq-hashtable))
 
@@ -5351,11 +5351,8 @@
             (vector-ref layout 1)))
         (vector-ref layout 4)
         fns))
-    (make-jreify
-      (cons (vector-ref layout 0) (list->vector fns))
-      (vector-ref layout 1)
-      #f
-      (vector-ref layout 2))))
+    (make-jreify (cons (vector-ref layout 0) (list->vector fns))
+      (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil)))
 
 (define reify-protos-table
   (make-hashtable equal-hash equal?))

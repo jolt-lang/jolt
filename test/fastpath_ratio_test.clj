@@ -422,6 +422,7 @@
 
 (def ^:private failures (atom []))
 
+(defn- gate-delims [sep q] #{sep q \return \newline})
 (def ^:private gate-eqv ==)
 (def ^:private gate-tr-map {:a 1})
 (def ^:private gate-tr (transient {:a 1}))
@@ -769,6 +770,17 @@
             #(drain (java.io.PushbackReader. (java.io.StringReader. s)))
             ;; 2.3 after, 10.4 before
             5.0))
+  ;; Malli tags each schema reify with :type. Attaching that metadata should
+  ;; cost about as much as attaching it to a vector of fixed size.
+  (judge! "reify-with-meta"
+          #(let [v gate-meta-vec m gate-meta] (dotimes [_ 200000] (with-meta v m)))
+          #(let [r made-reify m gate-meta] (dotimes [_ 200000] (with-meta r m)))
+          4.0)
+  ;; data.csv constructs this set once per cell. Four successive persistent
+  ;; inserts allocate 736 bytes on 64-bit Chez. Only the final root is needed.
+  (let [per-set (/ (bytes-of #(dotimes [_ 10000] (gate-delims \, \"))) 10000.0)]
+    (check! "set-literal-alloc" (< per-set 450)
+            (format "%.0f bytes per four-character set (ceiling 450)" per-set)))
   ;; == held as a value, which is how (condp == x ...) calls it.
   (let [f gate-eqv g identical?]
     (judge! "num-equiv-value"
@@ -804,8 +816,8 @@
   (judge! "transient-find"
           #(dotimes [_ 200000] (get gate-tr :a))
           #(dotimes [_ 200000] (find gate-tr :a))
-          ;; 3.5 after, 11.9 before
-          6.5)
+          ;; One lookup reads 1.4, contains? followed by get read 3.8.
+          3.0)
   ;; A backtrack is a throw the try can jump for: against the same try with
   ;; nothing thrown.
   (judge! "sentinel-throw"

@@ -18,8 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   string or a collection answers at once.
 - **`core.match` backtracks in under half the time**, and throwing and catching an
   exception takes half as long.
-- **`instance?` on a transient or a throwable, and `find` on a transient**,
-  answer from a cache: 1080 to 40 ns and 224 to 70 ns.
+- **`instance?` on a transient or a throwable** caches builtin answers while
+  still consulting registered library checks. `find` on transient maps and
+  vectors does one lookup, including when the stored value is nil.
+- **Malli builds schemas faster** because each `reify` now stores its own
+  metadata.
+- **Writing CSV** allocates less per cell. Small set literals like the
+  delimiters in `data.csv` can now build their entries in a single array.
 
 ### Fixed
 

@@ -1645,7 +1645,9 @@
 ;; cname: the generated class's name (a reify form's), a #(ns) a proxy's is
 ;; worked out from on first ask (java/proxy.ss), or #f. A reify is a code value,
 ;; refused by images, so this layout is not image surface.
-(define-record-type jreify (fields methods protos delegate (mutable cname)) (nongenerative chez-jreify-v3))
+;; A reify with metadata shares the layout and closures with the original.
+;; Keep the metadata on the copy, out of the locked weak table (natives-meta.ss).
+(define-record-type jreify (fields methods protos delegate (mutable cname) meta) (nongenerative chez-jreify-v4))
 ;; likewise a reify: (def r (reify ...)) is code the restoring build already has.
 (register-code-value! jreify?)
 ;; A reify's methods are a LAYOUT and a vector of fns: (slots . fns), where SLOTS
@@ -1759,7 +1761,7 @@
           (hashtable-set! slots (if (keyword? p) (keyword-t-name p) p) i)
           (vector-set! fns i (jolt-get methods-map p jolt-nil))
           (loop (cdr ks) (fx+ i 1)))))
-    (make-jreify (cons slots fns) protos delegate #f)))
+    (make-jreify (cons slots fns) protos delegate #f jolt-nil)))
 ;; The reify macro's entry: SHAPE is the site's literal [[method-name …]
 ;; [protocol …]], a constant the site's pool binds once, so it is the same object
 ;; for every instance the site builds and its layout is computed once, keyed eq?
@@ -1856,7 +1858,7 @@
       (for-each (lambda (m fn)
                   (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) (vector-ref layout 1)))
                 (vector-ref layout 4) fns))
-    (make-jreify (cons (vector-ref layout 0) (list->vector fns)) (vector-ref layout 1) #f (vector-ref layout 2))))
+    (make-jreify (cons (vector-ref layout 0) (list->vector fns)) (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil)))
 ;; Every reify from one site declares the same protocols, but the names arrive
 ;; as rest args, so each instance got its own fresh list. The questions asked of
 ;; that list — its dispatch tags (jreify-host-tags), instance? against a class

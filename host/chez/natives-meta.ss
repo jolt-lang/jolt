@@ -22,8 +22,8 @@
 ;; (make-jrec-from-existing) keeps the source's. A deftype that implements IObj
 ;; itself keeps its meta where its own methods put it.
 ;;
-;; Everything else that can carry meta — a reify,
-;; a fn, a sorted collection (host-table.ss) — keeps it in the identity-keyed
+;; A reify has an immutable meta slot. Other values that can carry meta —
+;; fns and sorted collections (host-table.ss) — keep it in the identity-keyed
 ;; side table below: with-meta returns a fresh COPY of the value (new identity)
 ;; and records its meta there, so the original is unchanged and a copy made by
 ;; a later op drops it. Symbols carry meta in their own field. meta on a value
@@ -34,7 +34,7 @@
 ;; Weak so a value's metadata is reclaimed with the value.
 ;;
 ;; A Chez hashtable is NOT thread-safe, and this one is written from whatever
-;; thread calls with-meta on a record, reify or fn, or an op that carries such
+;; thread calls with-meta on a fn or sorted collection, or an op that carries such
 ;; meta forward. Unsynchronized mutation corrupts the table's internals, and the
 ;; corruption surfaces later as a SIGSEGV inside the collector (`nonrecoverable
 ;; invalid memory reference`, faulting in S_do_gc) or as a hang — never as an
@@ -193,7 +193,8 @@
        (if (macro-var? x)
            (jolt-assoc base jolt-kw-var-macro #t)
            base)))
-    ;; everything else (fns, reify, atoms/agents and any reference type)
+    ((jreify? x) (jreify-meta x))
+    ;; everything else (fns, atoms/agents and any reference type)
     ;; reads the identity side-table; a value with no entry is nil meta.
     ;; no such metadata anywhere: skip the table entirely
     ((meta-table-empty?) jolt-nil)
@@ -244,10 +245,6 @@
 (define (meta-copy x)
   (cond
     ((jrec? x) (make-jrec-from-existing x #f #f (jrec-ext x)))
-    ;; a reify shares its (read-only) method table + protos but gets a fresh
-    ;; identity, so attaching meta leaves the original's meta untouched. Every
-    ;; Clojure reify implements IObj.
-    ((jreify? x) (make-jreify (jreify-methods x) (jreify-protos x) (jreify-delegate x) (jreify-cname x)))
     ((procedure? x) (fn-meta-wrap x))
     (else x)))
 
@@ -287,6 +284,9 @@
 ;; that, in place of a map literal per list).
 (define (jolt-with-pos x l c)
   (jolt-with-meta x (jolt-hash-map jolt-with-pos-kw-line (jolt-unit-line l) jolt-with-pos-kw-column c)))
+(define (jreify-with-meta x m)
+  (if (eq? (jreify-meta x) m) x
+      (make-jreify (jreify-methods x) (jreify-protos x) (jreify-delegate x) (jreify-cname x) m)))
 (define (jolt-with-meta x m)
   (cond
     ;; a deftype with an explicit clojure.lang.IObj withMeta carries meta in a
@@ -307,9 +307,12 @@
      (with-meta-cast-throw x))
     ((coll-meta x) => (lambda (cur) (if (eq? cur m) x (begin (unless (pmap? m) (check-meta-map m)) (coll-with-meta x m)))))
     ;; a proxy is an instance of its supers alone, where every reify is an IObj
-    ((and (jreify? x) (jreify-delegate x) (not (reify-class-isa? x "clojure.lang.IObj")))
-     (with-meta-cast-throw x))
-    ((or (jreify? x) (procedure? x))
+    ((jreify? x)
+     (when (and (jreify-delegate x) (not (reify-class-isa? x "clojure.lang.IObj")))
+       (with-meta-cast-throw x))
+     (check-meta-map m)
+     (jreify-with-meta x m))
+    ((procedure? x)
      (check-meta-map m)
      (if (eq? (jolt-meta x) m)
          x
@@ -375,6 +378,7 @@
         ((jolt-lazyseq? src) (slot-carry (jolt-lazyseq-meta src) dst))
         ((empty-list-t? src) (slot-carry (empty-list-t-meta src) dst))
         ((jrec? src) (slot-carry (jrec-meta src) dst))
+        ((jreify? src) (slot-carry (jreify-meta src) dst))
         ((meta-table-empty?) dst)
         (else (let ((m (meta-table-get src))) (if m (meta-attach dst m) dst)))))
 (define (meta-attach dst m)
@@ -384,6 +388,7 @@
           ;; usually already eq?) -- or one it handed back unchanged, which is why
           ;; this copies rather than writing the slot of a value others may hold
           ((jrec? dst) (if (eq? (jrec-meta dst) m) dst (jrec-with-meta dst m)))
+          ((jreify? dst) (jreify-with-meta dst m))
           ;; a scalar holds no meta (with-meta refuses one), and the table is
           ;; keyed by identity: a number, character or interned keyword written
           ;; there would wear the meta everywhere it appears
