@@ -1242,6 +1242,12 @@
     ;; Seqable.seq takes no argument; (.seq sorted ascending?) is clojure.lang.Sorted's,
     ;; answered past this table (dot-forms.ss sorted-iface-dispatch)
     ((and (string=? name "seq") (null? args)) (list (jolt-seq obj)))
+    ;; (.iterator coll): a java.util.Iterator over the seq — for a map this is the
+    ;; entry iterator. Without this a map's .iterator falls into the map-as-object
+    ;; branch and is mis-read as a missing :iterator key (nil); libraries such as
+    ;; malli's -vmap iterate maps this way. Placed early because hot loops (e.g.
+    ;; hiccup.compiler/iterate!) call .iterator on every collection node.
+    ((string=? name "iterator") (list (rd-collection-iterator obj)))
     ((string=? name "nth")   (dot-coll-has! obj name args '(vec)) (list (apply jolt-nth obj args)))
     ;; List.get(int) indexes — a vector's too (APersistentVector.get is nth: an
     ;; index past the end throws, a double index is cast); a set's or map's get
@@ -1325,11 +1331,6 @@
     ((and (jolt-map? obj) (string=? name "entrySet") (jrec-record? obj))
      (list (apply jolt-hash-set (seq->list (jolt-seq obj)))))
     ((and (jolt-map? obj) (string=? name "entrySet")) (list (jolt-seq obj)))
-    ;; (.iterator coll): a java.util.Iterator over the seq — for a map this is the
-    ;; entry iterator. Without this a map's .iterator falls into the map-as-object
-    ;; branch and is mis-read as a missing :iterator key (nil). Some libraries
-    ;; (e.g. malli's -vmap) iterate a map this way.
-    ((string=? name "iterator") (list (rd-collection-iterator obj)))
     ;; (.spliterator coll): the host builds it (jutil-coll-views.ss on Chez)
     ((and (string=? name "spliterator") persistent-spliterator-hook) (list (persistent-spliterator-hook obj)))
     ;; (.reduce coll f) is clojure.lang.IReduce's, (.reduce coll f init)

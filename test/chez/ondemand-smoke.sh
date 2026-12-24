@@ -200,6 +200,47 @@ else
   fails=$((fails+1))
 fi
 
+# Unambiguous StringBuilder.append, String/valueOf, and ArrayList.add stay on
+# demand without resolved-method / resolved-static punts; hot-arity tier-up
+# fires (arities-tiered > 0), never fails on an untaken broken branch, and
+# never expands an untaken foreign macro (including in non-head position).
+cat >"$tmp/fast-and-tier.clj" <<'CLJ'
+(require 'jolt.scheme)
+(def untaken-macro-runs (atom 0))
+(defmacro untaken-side-effect
+  ([] (swap! untaken-macro-runs inc) 999)
+  ([x] (swap! untaken-macro-runs inc) `(+ ~x 999)))
+(defn safe-append [x]
+  (let [sb (StringBuilder.)
+        al (java.util.ArrayList.)]
+    (.append sb "<a>")
+    (.append sb (or x ""))
+    (.append sb (str "!"))
+    (.add al (String/valueOf (or x "")))
+    [(.toString sb) (count al)]))
+(defn broken-untaken [flag x]
+  (if flag (no-such-var-ever-xyz x) (+ x 1)))
+(defn foreign-untaken [flag x]
+  (let [v (if flag (untaken-side-effect) (+ x 2))] v))
+(defn threaded-untaken [flag x]
+  (let [v (if flag (-> x untaken-side-effect) (+ x 3))] v))
+(def r1 (safe-append "ok"))
+(def r2 (reduce + (for [i (range 100)] (broken-untaken false i))))
+(def r3 (reduce + (for [i (range 100)] (foreign-untaken false i))))
+(def r4 (reduce + (for [i (range 100)] (threaded-untaken false i))))
+(def hot-r (reduce + (map (fn [x] (+ x 1)) (range 100))))
+(println r1 r2 r3 r4 hot-r @untaken-macro-runs
+         (jolt.scheme/eval-string "(let* ((s (jolt-ondemand-stats)) (rs (cdr (assq 'punt-reasons s)))) (format \"~a ~a\" (+ (cond ((assq 'resolved-method rs) => cdr) (else 0)) (cond ((assq 'resolved-static rs) => cdr) (else 0))) (if (> (cdr (assq 'arities-tiered s)) 0) 1 0)))"))
+CLJ
+fast_tier="$(JOLT_NO_USER_DEPS=1 "$jolt" script "$tmp/fast-and-tier.clj" 2>&1)"
+if [ "$fast_tier" = "[<a>ok! 1] 5050 5150 5250 5050 0 0 1" ]; then
+  echo "PASS: safe host calls stay on demand and tier-up fires safely"
+  pass=$((pass+1))
+else
+  echo "FAIL: safe host calls / tier-up: $fast_tier" >&2
+  fails=$((fails+1))
+fi
+
 # On-demand keeps the AOT cache off, even with JOLT_AOT_CACHE=1: a load the cache
 # captures compiles eagerly, so a macro redefined before a fn's first call would
 # answer 2 on the first run and 1 once cached. Three runs of unchanged source must

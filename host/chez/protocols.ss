@@ -534,6 +534,32 @@
             (hashtable-set! fn-class-tags-tbl cls (cons ge tags)))
           tags))))
 
+;; Cached host tag lists for the fixed builtin types, published as a single
+;; (epoch . vector) pair so unlocked readers never observe a torn epoch/vector
+;; on weakly-ordered CPUs. Slots 0..19 fill lazily on first use (so class-graph
+;; updates during library loading never recompute unused entries); slot 20 holds
+;; a per-cseq-kind vector filled lazily from the same epoch.
+(define vht-cache (cons -1 #f))
+(define (vht-refresh!)
+  (let ((epoch jch-graph-epoch)
+        (v (make-vector 21 #f)))
+    (vector-set! v 20 (make-vector sk-count #f))
+    (jolt-with-mutex jch-cache-mutex
+      (if (fx= epoch jch-graph-epoch)
+          (if (fx= (car vht-cache) epoch)
+              (cdr vht-cache)
+              (begin
+                (set! vht-cache (cons epoch v))
+                v))
+          v))))
+(define-syntax vht-slot
+  (syntax-rules ()
+    ((_ bv idx expr)
+     (or (vector-ref bv idx)
+         (let ((t expr))
+           (vector-set! bv idx t)
+           t)))))
+
 ;; host type-tag candidates for a non-record value (extend-protocol on builtins).
 (define (value-host-tags obj)
   ;; numbers dispatch by actual type (a Double is NOT a Long): flonum -> Double,
@@ -545,55 +571,66 @@
   ;; lists that stopped at Number / CharSequence, so (instance? Comparable 1) was
   ;; false while (isa? Long Comparable) was true — and a protocol extended to an
   ;; interface a number implements never reached one.
-  (cond ((flonum? obj) (jch-tags "java.lang.Double"))
-        ((jfloat? obj) (jch-tags "java.lang.Float"))
-        ((and (number? obj) (exact? obj) (not (integer? obj))) (jch-tags "clojure.lang.Ratio"))
-        ;; exact integers split at the LONG RANGE (issue #627), the same
-        ;; boundary the printer's N suffix uses — NOT the fixnum range: Chez
-        ;; fixnums are 61-bit, so Long/MAX_VALUE is a Chez bignum that must
-        ;; still be a Long (tools.reader asserts it). In range: Long, plus the
-        ;; JVM-int breadth ported code checks for (Integer). Beyond: what the
-        ;; JVM boxes as clojure.lang.BigInt, with the BigInteger tag kept —
-        ;; jolt's one big representation serves both classes, a documented
-        ;; superset. (instance? BigInt 21) is false on the JVM and now here.
-        ((and (number? obj) (exact? obj) (integer? obj))
-         (if (jolt-bigint-print? obj)
-             (jch-tags-plus "clojure.lang.BigInt" '("java.math.BigInteger" "BigInteger"))
-             (jch-tags-plus "java.lang.Long" '("java.lang.Integer" "Integer"))))
-        ((number? obj) (jch-tags "java.lang.Number"))
-        ((string? obj) (jch-tags "java.lang.String"))
-        ((boolean? obj) (jch-tags "java.lang.Boolean"))
-        ((or (char? obj) (jsurr? obj)) (jch-tags "java.lang.Character"))
-        ((keyword? obj) (jch-tags "clojure.lang.Keyword"))
-        ((jolt-symbol? obj) (jch-tags "clojure.lang.Symbol"))
-        ;; a map entry is a flagged pvec — check before plain vectors so its
-        ;; class tags are clojure.lang.MapEntry's (which include APersistentVector,
-        ;; so vector checks still hold) plus java.util.Map$Entry.
-        ((jolt-map-entry? obj) (jch-tags "clojure.lang.MapEntry"))
-        ;; a subvec view dispatches as the JVM's SubVector: through
-        ;; APersistentVector every vector check holds, but an extend-protocol
-        ;; on the concrete PersistentVector does NOT catch it (issue #629)
-        ((jolt-subvec-view? obj) (jch-tags "clojure.lang.APersistentVector$SubVector"))
-        ((pvec? obj) (jch-tags "clojure.lang.PersistentVector"))
-        ((pmap? obj) (if (pmap-array? obj)
-                        (jch-tags "clojure.lang.PersistentArrayMap")
-                        (jch-tags "clojure.lang.PersistentHashMap")))
-        ((pset? obj) (jch-tags "clojure.lang.PersistentHashSet"))
-        ;; A seq dispatches as the concrete class its flavor says it is — the same
-        ;; answer (class …) gives, read from the same table (host-class.ss
-        ;; cseq-class-name, a forward reference resolved at dispatch time). So
-        ;; extend-protocol clojure.lang.IPersistentList (algo.monads' writer monad)
-        ;; catches a real list, and an extend-protocol on the concrete
-        ;; PersistentList no longer also swallows every vector seq and map seq.
-        ((cseq? obj) (jch-tags (cseq-class-name obj)))
-        ((empty-list-t? obj) (jch-tags "clojure.lang.PersistentList$EmptyList"))
-        ;; a lazy seq (map/filter/… result) is clojure.lang.LazySeq: a Sequential
-        ;; ISeq, but not a PersistentList — matching the JVM so extend-protocol /
-        ;; instance? on a deferred seq dispatch like an eager one where they should.
-        ((jolt-lazyseq? obj) (jch-tags "clojure.lang.LazySeq"))
-        ;; a var is clojure.lang.Var (also IDeref / IFn) — reitit's Expand protocol
-        ;; extends to Var so a #'handler route dispatches.
-        ((var-cell? obj) (jch-tags "clojure.lang.Var"))
+  (let* ((c vht-cache)
+         (bv (if (fx= (car c) jch-graph-epoch) (cdr c) (vht-refresh!))))
+    (cond
+      ((flonum? obj) (vht-slot bv 0 (jch-tags "java.lang.Double")))
+      ((jfloat? obj) (vht-slot bv 1 (jch-tags "java.lang.Float")))
+      ((and (number? obj) (exact? obj) (not (integer? obj)))
+       (vht-slot bv 2 (jch-tags "clojure.lang.Ratio")))
+      ;; exact integers split at the LONG RANGE (issue #627), the same
+      ;; boundary the printer's N suffix uses — NOT the fixnum range: Chez
+      ;; fixnums are 61-bit, so Long/MAX_VALUE is a Chez bignum that must
+      ;; still be a Long (tools.reader asserts it). In range: Long, plus the
+      ;; JVM-int breadth ported code checks for (Integer). Beyond: what the
+      ;; JVM boxes as clojure.lang.BigInt, with the BigInteger tag kept —
+      ;; jolt's one big representation serves both classes, a documented
+      ;; superset. (instance? BigInt 21) is false on the JVM and now here.
+      ((and (number? obj) (exact? obj) (integer? obj))
+       (if (jolt-bigint-print? obj)
+           (vht-slot bv 3 (jch-tags-plus "clojure.lang.BigInt" '("java.math.BigInteger" "BigInteger")))
+           (vht-slot bv 4 (jch-tags-plus "java.lang.Long" '("java.lang.Integer" "Integer")))))
+      ((number? obj) (vht-slot bv 5 (jch-tags "java.lang.Number")))
+      ((string? obj) (vht-slot bv 6 (jch-tags "java.lang.String")))
+      ((boolean? obj) (vht-slot bv 7 (jch-tags "java.lang.Boolean")))
+      ((or (char? obj) (jsurr? obj)) (vht-slot bv 8 (jch-tags "java.lang.Character")))
+      ((keyword? obj) (vht-slot bv 9 (jch-tags "clojure.lang.Keyword")))
+      ((jolt-symbol? obj) (vht-slot bv 10 (jch-tags "clojure.lang.Symbol")))
+      ;; a map entry is a flagged pvec — check before plain vectors so its
+      ;; class tags are clojure.lang.MapEntry's (which include APersistentVector,
+      ;; so vector checks still hold) plus java.util.Map$Entry.
+      ((jolt-map-entry? obj) (vht-slot bv 11 (jch-tags "clojure.lang.MapEntry")))
+      ;; a subvec view dispatches as the JVM's SubVector: through
+      ;; APersistentVector every vector check holds, but an extend-protocol
+      ;; on the concrete PersistentVector does NOT catch it (issue #629)
+      ((jolt-subvec-view? obj) (vht-slot bv 12 (jch-tags "clojure.lang.APersistentVector$SubVector")))
+      ((pvec? obj) (vht-slot bv 13 (jch-tags "clojure.lang.PersistentVector")))
+      ((pmap? obj) (if (pmap-array? obj)
+                       (vht-slot bv 14 (jch-tags "clojure.lang.PersistentArrayMap"))
+                       (vht-slot bv 15 (jch-tags "clojure.lang.PersistentHashMap"))))
+      ((pset? obj) (vht-slot bv 16 (jch-tags "clojure.lang.PersistentHashSet")))
+      ;; A seq dispatches as the concrete class its flavor says it is — the same
+      ;; answer (class …) gives, read from the same table (host-class.ss
+      ;; cseq-class-name, a forward reference resolved at dispatch time). So
+      ;; extend-protocol clojure.lang.IPersistentList (algo.monads' writer monad)
+      ;; catches a real list, and an extend-protocol on the concrete
+      ;; PersistentList no longer also swallows every vector seq and map seq.
+      ((cseq? obj)
+       (let* ((k (cseq-kind obj))
+              (cv (vector-ref bv 20))
+              (ts (vector-ref cv k)))
+         (or ts
+             (let ((t (jch-tags (cseq-class-name obj))))
+               (vector-set! cv k t)
+               t))))
+      ((empty-list-t? obj) (vht-slot bv 17 (jch-tags "clojure.lang.PersistentList$EmptyList")))
+      ;; a lazy seq (map/filter/… result) is clojure.lang.LazySeq: a Sequential
+      ;; ISeq, but not a PersistentList — matching the JVM so extend-protocol /
+      ;; instance? on a deferred seq dispatch like an eager one where they should.
+      ((jolt-lazyseq? obj) (vht-slot bv 18 (jch-tags "clojure.lang.LazySeq")))
+      ;; a var is clojure.lang.Var (also IDeref / IFn) — reitit's Expand protocol
+      ;; extends to Var so a #'handler route dispatches.
+      ((var-cell? obj) (vht-slot bv 19 (jch-tags "clojure.lang.Var")))
         ;; a Class VALUE — a modeled host Class (jhost "class") or a deftype/record
         ;; type token (its make-deftype-ctor closure). Both are java.lang.Class on the
         ;; JVM, so a protocol extended to Class dispatches on them (schema extends its
@@ -708,7 +745,7 @@
         ;; runtime shares this file and shims it to answer no class (rt-core.ss).
         ((let ((n (jolt-class-name obj))) (and (string? n) (jch-known-exact? n) n))
          => jch-tags)
-        (else '("Object"))))
+        (else '("Object")))))
 
 
 ;; assoc every entry of a map onto a record — the __extmap of the record
