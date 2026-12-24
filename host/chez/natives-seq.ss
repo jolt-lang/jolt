@@ -793,6 +793,7 @@
     ;; data.priority-map — drives rseq through its own method.
     ((and (jrec? coll) (find-method-any-protocol (jrec-rtag coll) "rseq"))
      => (lambda (f) (jolt-invoke1 f coll)))
+    ((reify-coll-method coll "clojure.lang.Reversible" "rseq") => (lambda (f) (jolt-invoke1 f coll)))
     (else (jolt-cast-throw coll "clojure.lang.Reversible"))))
 (def-var! "clojure.core" "rseq" jolt-rseq)
 

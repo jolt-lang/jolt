@@ -7,11 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Reading through a `PushbackReader` is 5x faster**, and `clojure.data.csv`'s
+  `read-csv` 3.7x. The reader under it was looked up by name for every
+  character. `==` held as a value, as `(condp == x ...)` holds it, no longer
+  builds an argument list per call.
+- **`clojure.data.json/write-str` with a `:value-fn` is 4x faster**, and 13x on
+  lazy seqs, which are now written natively too. A fn compared with a number, a
+  string or a collection answers at once.
+- **`core.match` backtracks in under half the time**, and throwing and catching an
+  exception takes half as long.
+- **`instance?` on a transient or a throwable** caches builtin answers while
+  still consulting registered library checks. `find` on transient maps and
+  vectors does one lookup, including when the stored value is nil.
+- **Malli builds schemas faster** because each `reify` now stores its own
+  metadata.
+- **Writing CSV** allocates less per cell. Small set literals like the
+  delimiters in `data.csv` can now build their entries in a single array.
+
 ### Fixed
 
 - **`MonthDay/from` and `YearMonth/from` check the fields they read.** From a
   temporal of another library's, or a `reify`, February 30 was taken and month
   13 rolled into the next year. Both are a `DateTimeException`, as on the JVM.
+
+- **`conj`, `assoc`, `dissoc`, `disj`, `contains?`, `find`, `peek`, `pop` and
+  `rseq` work on a `reify` or `proxy` of a persistent collection interface.**
+  They call its methods, as on the JVM. All were refused with a cast error.
+
+- **`meta` and `with-meta` on a `proxy` call the methods it writes.** `meta` was
+  nil, and a proxy that is no `IObj` took metadata where the JVM throws a
+  `ClassCastException`.
+
+- The "Duplicate key" error of a set literal, or of a map literal large enough to
+  be a hash map, names the element the JVM names.
 
 ## [0.8.36] - 2026-12-24
 
