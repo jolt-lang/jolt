@@ -20,8 +20,23 @@
 ;; Two-phase like make-devboot: emit gate.ss, then compile it in a FRESH Chez so
 ;; `error` and the other primitives the runtime shadows bind to the kernel
 ;; versions during compile-file.
+;;
+;;   chez --script host/chez/make-gateboot.ss --if-stale
+;;
+;; leaves an image alone when every input still has the content it was built
+;; from, by the predicate the gates themselves trust it with. That is the form a
+;; gate run takes as a prerequisite, where the check costs under a second and
+;; the build most of a minute.
 
 (import (chezscheme))
+
+;; Decided before the runtime loads: the freshness check needs none of it, and
+;; loading it from source is most of what a fresh image saves.
+(when (member "--if-stale" (command-line-arguments))
+  (load "host/chez/gate-boot-fresh.ss")
+  (when (gate-boot-image-fresh? "target/dev/gate.so" "target/dev/gate.inputs")
+    (display "make-gateboot: target/dev/gate.so is fresh\n")
+    (exit 0)))
 
 (load "host/chez/rt.ss")
 (set-chez-ns! "clojure.core")

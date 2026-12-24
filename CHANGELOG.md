@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A gate run builds the gate boot image first (contributors only).** 104 of
+  the `make ci` gates are Chez scripts that boot the runtime, and each loaded
+  it from source: 12.7 s a boot where the precompiled `target/dev/gate.so`
+  takes 0.8 s. Nothing built that image unless the run happened to hold
+  `gatebootsmoke`, so in a four-shard CI run those gates had a median of 1 s
+  in one shard and 19-22 s in the other three. `make test`, `make ci` and
+  `make ci-shard` now build it before their gates start. `make gateboot`
+  leaves an image alone when its inputs still have the content it was built
+  from (`JOLT_FORCE_GATEBOOT=1` rebuilds), and `gatebootsmoke` no longer
+  deletes and rebuilds it in the middle of a run. A gate run by hand is
+  unchanged: it uses an image if `make gateboot` built one. A shard also
+  stops building the dev boot cache a second time for the timing gates it
+  runs last, which took 30-46 s at the end of three of those four shards.
+
 ## [0.8.36] - 2026-12-24
 
 `jolt run` and the REPL compile code the first time it loads instead of

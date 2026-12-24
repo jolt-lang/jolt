@@ -310,8 +310,11 @@ QUIET-GATES := fastpathratio stdlibratio specializeratio pmoverhead gambitunboun
 PR-SKIP-GATES := $(QUIET-GATES)
 # Runs the QUIET-GATES of $(1) one at a time. -j1 takes the sub-make off the
 # jobserver, so nothing else this make started is running beside them.
+# GATE-BOOT-BUILT=1 tells that sub-make the run before it built the dev boot
+# cache: as a second make it would build it again, 30-46 s alone at the end of
+# three of the four shards in the CI run of v0.8.36.
 define run-quiet
-+@$(if $(filter $(QUIET-GATES),$(1)),$(MAKE) --no-print-directory -j1 $(filter $(QUIET-GATES),$(1)),:)
++@$(if $(filter $(QUIET-GATES),$(1)),$(MAKE) --no-print-directory -j1 GATE-BOOT-BUILT=1 $(filter $(QUIET-GATES),$(1)),:)
 endef
 
 # The prerequisite-only targets the wrappers drive. Not meant to be run directly:
@@ -321,6 +324,21 @@ gate-run-ci: $(filter-out $(QUIET-GATES),$(CI-GATES))
 	$(call run-quiet,$(CI-GATES))
 gate-run-bionic-ci: $(filter-out $(QUIET-GATES),$(CI-GATES))
 	$(call run-quiet,$(CI-GATES))
+
+# A gate run builds the gate boot image before any gate starts. 104 of the
+# CI-GATES are Chez scripts that boot the runtime through gate-boot.ss, 119
+# boots between them, and with no fresh target/dev/gate.so each one loads the
+# runtime from source: 12.7 s against 0.8 s (M-series, 2026-12-24). Nothing
+# built the image unless the run held gatebootsmoke, so in the 4-shard CI run
+# of v0.8.36 those gates had a median of 1 s in the shard that held it and
+# 19-22 s in the other three. The build is ~45 s, once per run.
+# Only for a whole run: one gate run by hand boots from source sooner than it
+# could build the image (see gateboot). The SEED-FREE gates stay out, so a
+# static check still asks for no Chez.
+ifneq (,$(filter gate-run-ci gate-run-bionic-ci gate-run-ci-shard,$(MAKECMDGOALS)))
+GATEBOOT-USERS := $(filter-out $(SEED-FREE) gateboot,$(CI-GATES))
+$(GATEBOOT-USERS): | gateboot
+endif
 
 # One shard of a gate, so CI can run a gate as parallel jobs. SHARD-SET is test
 # (selfhost plus CI-GATES) or ci (CI-GATES alone, what bionic-ci runs), and
@@ -363,7 +381,9 @@ SHARD-WEIGHTS := ci/gate-times.txt
 GATE-TIMES := $(CURDIR)/target/gate-times
 ifeq (1,$(GATE-TIMING))
 $(SHARD-GATES): SHELL = /bin/sh $(CURDIR)/tools/gate-timer.sh $@ $(GATE-TIMES)
+ifneq (1,$(GATE-BOOT-BUILT))
 $(filter-out submodules,$(SHARD-GATES)): | devboot
+endif
 endif
 ci-shard:
 	@case '$(SHARD-SET)' in test|ci) ;; *) echo "ci-shard: SHARD-SET must be test or ci, not '$(SHARD-SET)'"; exit 2;; esac
@@ -2654,14 +2674,16 @@ remint:
 devboot: submodules
 	@$(CHEZ) --script host/chez/make-devboot.ss
 
-# Precompile the gate boot preamble to target/dev/gate.so so a pass gate boots in
-# ~0.2s instead of ~1.5s (it spends nearly all of that loading the same six
-# runtime files from Chez source). Opt-in like devboot: gate-boot.ss uses the
-# image when it is present and newer than every input, and loads from source
-# otherwise, so nothing depends on this target and CI is unaffected. Worth it
-# when iterating on one pass gate; `make ci` runs them in parallel anyway.
+# Precompile the gate boot preamble to target/dev/gate.so so a gate script boots
+# in under a second instead of 12-20 s (it spends that loading the same runtime
+# files from Chez source). gate-boot.ss uses the image when every input still
+# has the content it was built from, and loads from source otherwise. A gate
+# run builds it first (GATEBOOT-USERS above); a single gate run by hand does
+# not, since one boot from source is cheaper than the build, so run this
+# before iterating on one gate. An image that is still fresh is left alone;
+# JOLT_FORCE_GATEBOOT=1 rebuilds it anyway.
 gateboot: submodules
-	@$(CHEZ) --script host/chez/make-gateboot.ss
+	@$(CHEZ) --script host/chez/make-gateboot.ss $(if $(JOLT_FORCE_GATEBOOT),,--if-stale)
 
 # Smoke test: the gate boot image's staleness predicate. Drives
 # gate-boot-image-fresh? over synthetic input lists, so it boots no runtime,
