@@ -33,6 +33,8 @@ reprobuildsmoke 92
 gcpolicy 86
 exitwait 80
 native 75
+gpu 75
+gpubuild 90
 tracesmoke 74
 certify 73
 depsunit 62

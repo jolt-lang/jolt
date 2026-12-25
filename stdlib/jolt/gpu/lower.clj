@@ -69,6 +69,45 @@
   [a]
   (both (def! :bool :ige a (i64 ranges/imin)) (def! :bool :ile a (i64 ranges/imax))))
 
+(defn- check-product!
+  "Raise on overflow of a * b. Never by dividing the product back: LLVM turns
+  that into a multiply-with-overflow, which crashes Apple's shader compiler.
+
+  By a constant, a's bounds decide. Otherwise, unless both are small, the
+  magnitudes multiply in 32-bit halves: with both high halves set the product is
+  past 2^64; else the one cross product plus the low product's carry is the
+  high half. (test/native/proofs/gpu-product.smt2)"
+  [a b r]
+  (let [[a b] (if (= :k (first a)) [b a] [a b])
+        c (when (= :k (first b)) (nth b 2))
+        op (fn [o x y] (def! :i64 o x y))
+        hi (fn [x] (op :ushr x (i64 32)))
+        lo (fn [x] (op :iand x (i64 0xffffffff)))
+        some? (fn [x] (def! :bool :ine x zero))
+        magnitude (fn [x] (select :i64 (def! :bool :ilt x zero) (op :isub zero x) x))
+        overflow! (fn [bad] (fail-if! bad :overflow zero zero))]
+    (cond
+      (#{0 1} c) nil
+      (= -1 c) (overflow! (def! :bool :ieq a (i64 ranges/lmin)))
+      c (let [x (quot ranges/lmin c) y (quot ranges/lmax c)]
+          (overflow! (either (def! :bool :ilt a (i64 (min x y))) (def! :bool :igt a (i64 (max x y))))))
+      :else
+      (stmt! [:if (def! :bool :not (both (small? a) (small? b)))
+              (block
+               (let [ma (magnitude a) mb (magnitude b)
+                     cross (op :iadd (op :imul (hi ma) (lo mb)) (op :imul (lo ma) (hi mb)))
+                     high (op :iadd cross (hi (op :imul (lo ma) (lo mb))))
+                     ;; the magnitude is under 2^64 here; 2^63 itself is MIN's
+                     over (both (some? (op :ushr high (i64 31)))
+                                (def! :bool :not (def! :bool :ieq r (i64 ranges/lmin))))
+                     ;; ... and r = MIN is right only for a negative product
+                     wrong-min (both (def! :bool :ieq r (i64 ranges/lmin))
+                                     (def! :bool :ige (op :ixor a b) zero))]
+                 (overflow! (either (both (some? (hi ma)) (some? (hi mb)))
+                                    (either (some? (hi cross))
+                                            (either (some? (hi high)) (either over wrong-min)))))))
+              []]))))
+
 (defn- long-op
   "a op b, raising on overflow unless proven not to."
   [op a b proven]
@@ -81,19 +120,7 @@
                      :overflow zero zero)
         :- (fail-if! (def! :bool :ilt (def! :i64 :iand (def! :i64 :ixor a b) (def! :i64 :ixor a r)) zero)
                      :overflow zero zero)
-        ;; only for operands that are not both small, and by dividing back;
-        ;; b = -1 apart, since MIN / -1 is undefined
-        :* (stmt! [:if (def! :bool :not (both (small? a) (small? b)))
-                   (block
-                    (let [m1 (def! :bool :ieq b (i64 -1))
-                          z (def! :bool :ieq b zero)
-                          d (select :i64 (either m1 z) (i64 1) b)
-                          back (def! :bool :ine (def! :i64 :idiv r d) a)
-                          bad (def! :bool :and (def! :bool :not (either m1 z)) back)
-                          ;; MIN * -1
-                          neg (both m1 (def! :bool :ieq a (i64 ranges/lmin)))]
-                      (fail-if! (either bad neg) :overflow zero zero)))
-                   []])))
+        :* (check-product! a b r)))
     r))
 
 (defn- divide

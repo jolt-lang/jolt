@@ -39,7 +39,8 @@
     not fit an int raises what a native region raises. Checks the range analysis
     can prove needless are left out; what depends on the arguments is checked
     once before the dispatch, and a call that fails it runs a fully checked
-    copy. After a failure the buffers hold whatever the other iterations wrote.
+    copy. When several iterations fail, any one of them is reported, and the
+    buffers hold whatever the others wrote.
   - A closed buffer raises, and one closed during a dispatch is freed after it.
 
   FLOATS are 32 bits wide in a kernel, whatever the hint: a double parameter or
@@ -222,13 +223,18 @@
 (def ^:private pipelines (atom {}))
 (def ^:private pipeline-lock (Object.))
 
-(defn- pipeline-for [kernel variant]
-  (let [k [(:id kernel) variant]]
-    (or (@pipelines k)
+(defn- pipeline-for
+  "The device's compiled copy of a kernel, made at its first dispatch. The id is
+  a hash, so an entry counts only when it was made from the same source."
+  [kernel variant]
+  (let [k [(:id kernel) variant]
+        {:keys [msl] :as code} (variant kernel)
+        cached (fn [] (let [e (@pipelines k)] (when (and e (= msl (:msl e))) (:pipeline e))))]
+    (or (cached)
         (locking pipeline-lock
-          (or (@pipelines k)
-              (let [p ((:pipeline @the-device) (variant kernel))]
-                (swap! pipelines assoc k p)
+          (or (cached)
+              (let [p ((:pipeline @the-device) code)]
+                (swap! pipelines assoc k {:msl msl :pipeline p})
                 p))))))
 
 ;; parameter blocks: one allocation holds a submission's, and is kept for the next
