@@ -25,6 +25,7 @@
 (load "host/chez/loader.ss")
 (set-source-roots! ldr-install-roots)
 (load-namespace "jolt.time.base")
+(define zj-stateful-nses (quote ()))   ; this gate preloads no namespace with state
 (load "host/chez/run-case-isolation.ss")
 
 (define record-mode?

@@ -5696,4 +5696,8 @@
   {:suite "image" :label "a reify written as its var keeps the metadata it carries, and nothing is left in the metadata side table"
    :expr "(do (require (quote [jolt.image :as im])) (def img-meta-reify (with-meta (reify clojure.lang.IDeref (deref [_] 7)) {:a 1})) (let [n (jolt.host/scheme-eval-string \"(lambda () (hashtable-size meta-table))\") f (str (java.io.File/createTempFile \"reify\" \".img\")) before (n) _ (im/dump! f {:x img-meta-reify}) r (:x (im/read-image f))] (.delete (java.io.File. f)) [(identical? r img-meta-reify) (meta r) @r (<= (n) before)]))"
    :expected "[true {:a 1} 7 true]"}
+ ;; the gate preloads jolt.deps (run-unit.ss); what one row leaves in its atoms
+ ;; must not reach the next
+ {:suite "harness" :label "a row may change a preloaded namespace's atom" :expr "(require 'jolt.deps) (count (swap! @#'jolt.deps/installed-provides conj :left-behind))" :expected "1"}
+ {:suite "harness" :label "...and the next row sees it as it loaded" :expr "(require 'jolt.deps) @@#'jolt.deps/installed-provides" :expected "[]"}
 ]

@@ -25,6 +25,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   metadata.
 - **Writing CSV** allocates less per cell. Small set literals like the
   delimiters in `data.csv` can now build their entries in a single array.
+- **A gate run builds the gate boot image first (contributors only).** 104 of
+  the `make ci` gates are Chez scripts that boot the runtime, and each loaded
+  it from source: 12.7 s a boot where the precompiled `target/dev/gate.so`
+  takes 0.8 s. Nothing built that image unless the run happened to hold
+  `gatebootsmoke`, so in a four-shard CI run those gates had a median of 1 s
+  in one shard and 19-22 s in the other three. `make test`, `make ci` and
+  `make ci-shard` now build it before their gates start. `make gateboot`
+  leaves an image alone when its inputs still have the content it was built
+  from (`JOLT_FORCE_GATEBOOT=1` rebuilds), and `gatebootsmoke` no longer
+  deletes and rebuilds it in the middle of a run. A gate run by hand is
+  unchanged: it uses an image if `make gateboot` built one. A shard also
+  stops building the dev boot cache a second time for the timing gates it
+  runs last, which took 30-46 s at the end of three of those four shards.
+- **The unit gate loads `jolt.deps` and `clojure.core.async` once
+  (contributors only).** The reset between rows prunes a namespace a row
+  loaded, so each of the 32 rows that require `jolt.deps` compiled it from
+  source again, 3.8 s a time, and each of the 126 core.async rows did the same
+  for it. They are part of the gate's base world now, as jolt.time already
+  was. The rows take 95 s where they took 249 s, and the gate runs three
+  times a run (`unit`, `unittraced`, `unituncached`).
 
 ### Fixed
 
@@ -46,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The "Duplicate key" error of a set literal, or of a map literal large enough to
   be a hash map, names the element the JVM names.
+
+- `(.repeat "" n)` answers at once. It copied nothing `n` times, so a count of
+  a billion took 7 s.
 
 ## [0.8.36] - 2026-12-24
 

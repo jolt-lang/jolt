@@ -80,15 +80,17 @@ check "a bare-path list from an older build is not fresh" \
 
 # End to end: a gate consults the predicate and actually loads the image.
 #
-# Rebuild it first rather than trusting the one make built: devboot-smoke.sh
-# touches host/chez/rt.ss and seed/prelude.ss to test ITS cache invalidation, and
-# both are inputs here, so under `make -j` the image can go stale between
-# gateboot and this check. That is correct behavior (the gate just falls back to
-# source), but it is not something to assert against. Rebuild, then assert only
-# if the predicate agrees the image is fresh — so a concurrent touch skips this
+# Build it first if the one make built has gone stale, and only then: a gate run
+# boots every other gate off this image, and an unconditional rebuild deleted it
+# for the length of a compile in the middle of the run. Assert only if the
+# predicate agrees the image is fresh, so an input changing underneath skips this
 # case instead of failing it.
-"$CHEZ" --script host/chez/make-gateboot.ss >/dev/null 2>&1
+"$CHEZ" --script host/chez/make-gateboot.ss --if-stale >/dev/null 2>&1
 if [ "$(probe target/dev/gate.so target/dev/gate.inputs)" = "#t" ]; then
+  # another Chez, or this one rebuilt, has to read as stale: no jolt source
+  # changes with it, so nothing else in the list would say so
+  check "the input list names the Chez boot files" "2" \
+    "$(grep -cE '/(petite|scheme)\.boot$' target/dev/gate.inputs)"
   out="$(JOLT_GATEBOOT=1 "$CHEZ" --script host/chez/run-infer.ss 2>&1)"
   case "$out" in
     *"gateboot: using target/dev/gate.so"*) pass=$((pass+1)) ;;

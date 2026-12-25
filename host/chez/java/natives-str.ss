@@ -1126,12 +1126,15 @@
   (let ((n (jolt->idx n)))
     (when (fx<? n 0)
       (throw-jvm 'IllegalArgumentException (string-append "count is negative: " (number->string n))))
-    (if (fx=? n 0) ""
-        (let* ((m (string-length s)) (out (make-string (fx* n m))))
-          (let rep ((i 0) (at 0))
-            (if (fx=? i n)
-                out
-                (begin (sa-string-copy-range! out at s 0 m) (rep (fx+ i 1) (fx+ at m)))))))))
+    ;; an empty string repeats to itself whatever the count: without the test
+    ;; (.repeat "" 1000000000) copied nothing a billion times, 7 s
+    (let ((m (string-length s)))
+      (if (or (fx=? n 0) (fx=? m 0)) ""
+          (let ((out (make-string (fx* n m))))
+            (let rep ((i 0) (at 0))
+              (if (fx=? i n)
+                  out
+                  (begin (sa-string-copy-range! out at s 0 m) (rep (fx+ i 1) (fx+ at m))))))))))
 (define (jolt-str-code-point-at s i)
   (let ((i (jolt->idx i)) (n (string-length s)))
     (unless (and (fixnum? i) (fx>=? i 0) (fx<? i n)) (char-index-oob i n))
