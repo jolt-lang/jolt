@@ -241,6 +241,84 @@ else
   fails=$((fails+1))
 fi
 
+# Constant collections (vector, nested vector, map, set, quoted list, macro
+# expansion, lazy branch, >20 constants, outer capture) preserve object
+# identity across tier-up AND actually tier up (zero const-coll /
+# const-coll-unmatched refusals); punted branches/catches with constants
+# refuse cleanly with punted-const while preserving identity.
+cat >"$tmp/const-tier-stats.clj" <<'CLJ'
+(require 'jolt.scheme)
+(defmacro c-mac [x] `(cond (= ~x 0) [:m0 0] :else [:m1 1]))
+(defn c-vec [] [:a 1])
+(defn c-nested [] [:a [:b 2]])
+(defn c-map [] {:k :v})
+(defn c-set [] #{:a :b})
+(defn c-qlist [] '(1 2))
+(defn c-macro [x] (c-mac x))
+(defn c-branch [f] (if f [:t 1] [:u 2]))
+(defn c-cap [k] (fn [x] [[:cap 1] (+ k x)]))
+(defn c-25 [i]
+  (let [c0  [:v 0]  c1  [:v 1]  c2  [:v 2]  c3  [:v 3]  c4  [:v 4]
+        c5  [:v 5]  c6  [:v 6]  c7  [:v 7]  c8  [:v 8]  c9  [:v 9]
+        c10 [:v 10] c11 [:v 11] c12 [:v 12] c13 [:v 13] c14 [:v 14]
+        c15 [:v 15] c16 [:v 16] c17 [:v 17] c18 [:v 18] c19 [:v 19]
+        c20 [:v 20] c21 [:v 21] c22 [:v 22] c23 [:v 23] c24 [:v 24]]
+    (nth [c0 c1 c2 c3 c4 c5 c6 c7 c8 c9
+          c10 c11 c12 c13 c14 c15 c16 c17 c18 c19
+          c20 c21 c22 c23 c24] i)))
+(defn id-ok [f]
+  (let [a (f)]
+    (dotimes [_ 80] (f))
+    (identical? a (f))))
+(let [ok1 (and (id-ok c-vec) (id-ok c-nested) (id-ok c-map) (id-ok c-set) (id-ok c-qlist))
+      m0 (c-macro 0) _ (dotimes [_ 80] (c-macro 0)) ok2 (identical? m0 (c-macro 0))
+      b0 (c-branch true) _ (dotimes [_ 80] (c-branch true)) ok3 (identical? b0 (c-branch true))
+      cf (c-cap 5) [cv0 _] (cf 1) _ (dotimes [i 80] (cf i)) [cv1 _] (cf 2) ok4 (identical? cv0 cv1)
+      v0 (c-25 0) v24 (c-25 24) _ (dotimes [i 80] (c-25 (mod i 25)))
+      ok5 (and (identical? v0 (c-25 0)) (identical? v24 (c-25 24)))]
+  (println ok1 ok2 ok3 ok4 ok5
+           (jolt.scheme/eval-string
+             "(let* ((s (jolt-ondemand-stats))
+                     (rs (cdr (assq 'tier-refuse-reasons s)))
+                     (ref (lambda (k) (cond ((assq k rs) => cdr) (else 0)))))
+                (format \"~a ~a ~a\"
+                        (if (>= (cdr (assq 'arities-tiered s)) 9) 1 0)
+                        (ref 'const-coll)
+                        (ref 'const-coll-unmatched)))")))
+CLJ
+const_tier_stats="$(JOLT_NO_USER_DEPS=1 "$jolt" script "$tmp/const-tier-stats.clj" 2>&1)"
+if [ "$const_tier_stats" = "true true true true true 1 0 0" ]; then
+  echo "PASS: constant collections preserve identity and tier up without refusal"
+  pass=$((pass+1))
+else
+  echo "FAIL: constant collection tier-up stats: $const_tier_stats" >&2
+  fails=$((fails+1))
+fi
+
+cat >"$tmp/punted-const-stats.clj" <<'CLJ'
+(require 'jolt.scheme)
+(defn pb [flag x]
+  (if flag (do (let [^long y x] y) [:pb 1]) x))
+(defn pc [x]
+  (try (throw (ex-info "e" {}))
+       (catch Exception _ (let [^long y x] y) [:pc 1])))
+(let [a (pb true 1) _ (dotimes [i 80] (pb true i)) ok1 (identical? a (pb true 2))
+      c (pc 1) _ (dotimes [i 80] (pc i)) ok2 (identical? c (pc 2))]
+  (println ok1 ok2
+           (jolt.scheme/eval-string
+             "(let* ((s (jolt-ondemand-stats))
+                     (rs (cdr (assq 'tier-refuse-reasons s))))
+                (cond ((assq 'punted-const rs) => cdr) (else 0)))")))
+CLJ
+punted_const_stats="$(JOLT_NO_USER_DEPS=1 "$jolt" script "$tmp/punted-const-stats.clj" 2>&1)"
+if [ "$punted_const_stats" = "true true 2" ]; then
+  echo "PASS: punted branch/catch constants refuse tier-up cleanly with punted-const"
+  pass=$((pass+1))
+else
+  echo "FAIL: punted branch/catch const stats: $punted_const_stats" >&2
+  fails=$((fails+1))
+fi
+
 # Why a hot arity stays on demand, by reason; an ordinary one does not.
 cat >"$tmp/refuse.clj" <<'CLJ'
 (require 'jolt.scheme)

@@ -253,7 +253,9 @@
             ((eq? old 'absent)
              (unless (hashtable-ref owner k #f) (hashtable-set! owner k path))
              (hashtable-set! last-writer k path))
-            ((not (eq? old (cdr p)))
+            ((not (or (eq? old (cdr p))
+                      ;; the same class name written again, an enum's tag row
+                      (and (string? old) (equal? old (cdr p)))))
              (hashtable-set! last-writer k path)
              (unless (equal? (hashtable-ref owner k path) path)
                (hashtable-set! owner (cons 'override k) (cons path (hashtable-ref owner k #f))))))))

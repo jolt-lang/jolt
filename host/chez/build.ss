@@ -803,11 +803,8 @@
 ;; Tagging keeps the splice/drop decisions off fragile substring matching.
 (define bld-runtime-manifest
   (list
-    ;; The runtime adapter loads FIRST: its sa-* entry points are referenced at
-    ;; top level and inside macros during rt.ss's own load (rt.ss:51, and the
-    ;; java/*.ss files rt.ss loads), so a later slot would resolve them
-    ;; unbound. PSL R5+R6 pinned this order.
-    "(load \"host/chez/scheme-adapter-runtime.ss\")"
+    ;; rt.ss loads the adapter, locks.ss and fibers.ss itself. Listing one here too
+    ;; would put a second copy of it in every built binary.
     "(load \"host/chez/rt.ss\")"
     "(set-chez-ns! \"clojure.core\")"
     'prelude

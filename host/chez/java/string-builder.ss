@@ -20,8 +20,8 @@
 ;;   cap     capacity() — java.lang.AbstractStringBuilder's number, by its rules
 ;;           (16 by default, length + 16 from a String, (max needed (+ (* 2 old) 2))
 ;;           when an edit outgrows it), kept as arithmetic
-;;   hi      a high surrogate unit appended last, as (its U+FFFD piece . unit),
-;;           for a low unit to complete, or #f (see %sb-append-unit!)
+;;   hi      a high surrogate unit appended, as (its index . unit), for a low
+;;           unit appended next to complete, or #f (see %sb-append-unit!)
 ;;
 ;; An append conses its piece onto pend and copies nothing. Chez strings are four
 ;; bytes a char, and a buffer that copied each piece in, grew by copying, and
@@ -32,10 +32,13 @@
 ;; buf then grows to the logical capacity, so appends interleaved with charAt stay
 ;; amortized O(1) instead of copying the whole text per read.
 ;;
-;; toString hands out a fresh string, so no String a caller holds ever aliases the
-;; buffer, and it is cached until the next write clears it. A range appended to
-;; an empty builder can fill that cache with the fresh copy made by append.
-;; Pending strings are immutable to jolt code; nothing here writes to one.
+;; Pending strings are immutable to jolt code and nothing here writes to one,
+;; so a builder with nothing flushed and a single pending string hands that
+;; string back directly from toString without copying; otherwise toString joins
+;; buf and pend into a fresh string. Every mutator flushes into buf before
+;; editing, so no String a caller holds ever aliases buf. The result is cached
+;; until the next write clears it. A range appended to an empty builder can
+;; likewise fill that cache with the fresh copy made by append.
 ;;
 ;; A StringBuilder is unsynchronized, as on the JDK, which makes no promise to
 ;; threads that race one (its own can lose a racing append outright). A
@@ -56,18 +59,10 @@
 (define-syntax sb-wrote! (syntax-rules () ((_ st) (vector-set! st 3 #f))))
 
 ;; --- operations on the state vector: no locking here ---------------------------
-;; Copy piece[0, pn) into buf at n. A short piece goes char by char: string-copy!
-;; is a library call that checks its arguments, which is most of the cost of a
-;; one-char piece; from about four chars on the call is the faster copy.
-(define (%sb-copy-in! buf n piece pn)
-  (if (fx<? pn 4)
-      (let loop ((i 0))
-        (when (fx<? i pn)
-          (string-set! buf (fx+ n i) (string-ref piece i))
-          (loop (fx+ i 1))))
-      (sa-string-copy-range! buf n piece 0 pn)))
 ;; Copy the pending pieces into dst, ending at `end`: they are newest first, so
-;; each one goes just below the one after it.
+;; each one goes just below the one after it. Short pieces (1..4 chars) copy
+;; inline without calling into sa-string-copy-range! (whose argument checks
+;; dominate for tiny HTML/SQL tokens); 5+ chars take the range copy.
 (define (%sb-copy-pending! dst end pend)
   (let loop ((ps pend) (at end))
     (unless (null? ps)
@@ -77,7 +72,23 @@
               (string-set! dst from p)
               (loop (cdr ps) from))
             (let* ((pn (string-length p)) (from (fx- at pn)))
-              (%sb-copy-in! dst from p pn)
+              (cond
+                ((fx=? pn 1)
+                 (string-set! dst from (string-ref p 0)))
+                ((fx=? pn 2)
+                 (string-set! dst from (string-ref p 0))
+                 (string-set! dst (fx+ from 1) (string-ref p 1)))
+                ((fx=? pn 3)
+                 (string-set! dst from (string-ref p 0))
+                 (string-set! dst (fx+ from 1) (string-ref p 1))
+                 (string-set! dst (fx+ from 2) (string-ref p 2)))
+                ((fx=? pn 4)
+                 (string-set! dst from (string-ref p 0))
+                 (string-set! dst (fx+ from 1) (string-ref p 1))
+                 (string-set! dst (fx+ from 2) (string-ref p 2))
+                 (string-set! dst (fx+ from 3) (string-ref p 3)))
+                (else
+                 (sa-string-copy-range! dst from p 0 pn)))
               (loop (cdr ps) from)))))))
 ;; ensureCapacityInternal's arithmetic on the logical capacity.
 (define (%sb-grow-cap! st min)
@@ -97,10 +108,11 @@
       (vector-set! st 6 n))))
 (define-syntax %sb-flushed
   (syntax-rules () ((_ st) (unless (null? (vector-ref st 5)) (%sb-flush! st)))))
-;; The new length after an edit in place, which runs flushed: all of it is in buf.
+;; The length after an edit in place, which runs flushed: all of it is in buf.
 (define (%sb-set-length! st n)
   (vector-set! st 1 n)
   (vector-set! st 6 n)
+  (vector-set! st 8 #f)
   (sb-wrote! st))
 ;; ensureCapacityInternal for an edit in place: flushed, with room for min.
 (define (%sb-ensure! st min)
@@ -123,16 +135,24 @@
         (let ((out (substring (vector-ref st 0) 0 n)))
           (vector-set! st 3 out)
           out)
-        (let ((out (make-string n #\nul)) (fl (vector-ref st 6)))
-          (sa-string-copy-range! out 0 (vector-ref st 0) 0 fl)
-          (%sb-copy-pending! out n pend)
-          (vector-set! st 3 out)
-          ;; The joined text stands in for everything before it: nothing writes
-          ;; to out, so it is a pending piece like any other, and the next
-          ;; toString copies it as one block instead of walking every piece again.
-          (vector-set! st 5 (list out))
-          (vector-set! st 6 0)
-          out))))
+        (let ((fl (vector-ref st 6)))
+          (if (and (fx=? fl 0) (null? (cdr pend)) (string? (car pend)))
+              ;; Single pending immutable string with nothing flushed in buf:
+              ;; return it directly without allocating a copy.
+              (let ((out (car pend)))
+                (vector-set! st 3 out)
+                out)
+              (let ((out (make-string n #\nul)))
+                (unless (fx=? fl 0)
+                  (sa-string-copy-range! out 0 (vector-ref st 0) 0 fl))
+                (%sb-copy-pending! out n pend)
+                (vector-set! st 3 out)
+                ;; The joined text stands in for everything before it: nothing writes
+                ;; to out, so it is a pending piece like any other, and the next
+                ;; toString copies it as one block instead of walking every piece again.
+                (vector-set! st 5 (list out))
+                (vector-set! st 6 0)
+                out))))))
 (define-syntax %sb-str
   (syntax-rules () ((_ st) (let ((s st)) (or (vector-ref s 3) (%sb-materialize! s))))))
 ;; Room in buf for one more char after its N, grown to the logical capacity
@@ -151,12 +171,14 @@
           (unless (fx=? n 0) (sa-string-copy-range! nb 0 b 0 n))
           (vector-set! st 0 nb)
           nb))))
-;; A one-char piece appended while nothing is pending (so buf holds the whole
-;; text, flushed = len) is written into buf in place (#1713): a reader appends
-;; a token a char at a time, and a cons per char plus a walk of the list at
-;; toString was most of what its StringBuilder cost. Any other piece, or a
-;; char once something is pending, is consed onto pend. Keep those chars as
-;; immediate values: mixed char and string appends need no one-char strings.
+;; A char appended while nothing is pending (so buf holds the whole text,
+;; flushed = len) is written into buf in place (#1713): a reader appends a token
+;; a char at a time, and a cons per char plus a walk of the list at toString was
+;; most of what its StringBuilder cost. Strings (including 1-char immutable
+;; strings like "<" or " " in HTML/SQL builders) and chars once something is
+;; pending are consed onto pend so string builders never allocate a wasted buf.
+;; Keep pending chars as immediate values: mixed char and string appends need no
+;; one-char strings.
 (define-syntax %sb-push!
   (syntax-rules ()
     ((_ st* piece* pn*)
@@ -164,10 +186,9 @@
        (unless (fx=? pn 0)
          (let* ((n (vector-ref st 1)) (nn (fx+ n pn)))
            (when (fx>? nn (vector-ref st 7)) (%sb-grow-cap! st nn))
-           (if (and (fx=? pn 1) (null? (vector-ref st 5)))
+           (if (and (char? piece) (null? (vector-ref st 5)))
                (begin
-                 (string-set! (%sb-buf-room! st n) n
-                              (if (char? piece) piece (string-ref piece 0)))
+                 (string-set! (%sb-buf-room! st n) n piece)
                  (vector-set! st 6 nn))
                (vector-set! st 5 (cons piece (vector-ref st 5))))
            (vector-set! st 1 nn)
@@ -181,27 +202,23 @@
        (cond ((string? piece) (%sb-push! st piece (string-length piece)))
              ((char? piece) (%sb-push! st piece 1))
              (else (%sb-append-unit! st piece)))))))
-;; A high unit goes in as U+FFFD, the lone half it is so far, and slot 8 keeps
-;; that one-char piece with the unit. A low unit appended while that piece is
-;; still the newest one (nothing appended, flushed or read out since) replaces
-;; it with the astral character the two spell, as the JVM's builder holds them;
-;; any other unit stays U+FFFD. The builder's text is code points, so its
-;; length counts the pair as one.
+;; A high unit goes in as U+FFFD, the lone half it is so far, and slot 8 keeps its
+;; index with the unit. A low unit appended right after it, whether or not the
+;; text was read out in between, replaces it with the astral character the two
+;; spell, as the JVM's builder holds them; any other unit stays U+FFFD. An append
+;; makes slot 8 stale by the length, an edit in place clears it. The builder's
+;; text is code points, so its length counts the pair as one.
 (define (%sb-append-unit! st u)
-  (let ((h (vector-ref st 8)) (pend (vector-ref st 5)))
-    (vector-set! st 8 #f)
+  (let ((h (vector-ref st 8)) (n (vector-ref st 1)))
     (cond
       ((jsurr-high? u)
-       ;; pending, never in place: a low unit pairs with this piece by finding
-       ;; it at the head of pend
-       (let ((f (string jolt-replacement-char)) (nn (fx+ (vector-ref st 1) 1)))
-         (when (fx>? nn (vector-ref st 7)) (%sb-grow-cap! st nn))
-         (vector-set! st 5 (cons f pend))
-         (vector-set! st 1 nn)
-         (sb-wrote! st)
-         (vector-set! st 8 (cons f (jsurr-unit u)))))
-      ((and h (jsurr-low? u) (pair? pend) (eq? (car pend) (car h)))
-       (set-car! pend (surrogates->char (cdr h) (jsurr-unit u)))
+       (%sb-push! st jolt-replacement-char 1)
+       (vector-set! st 8 (cons n (jsurr-unit u))))
+      ((and h (jsurr-low? u) (fx=? n (fx+ (car h) 1)))
+       ;; in buf, which no String shares
+       (%sb-flushed st)
+       (string-set! (vector-ref st 0) (car h) (surrogates->char (cdr h) (jsurr-unit u)))
+       (vector-set! st 8 #f)
        (sb-wrote! st))
       (else (%sb-push! st jolt-replacement-char 1)))))
 ;; Replace buf[s, e) with piece, in place: the one primitive insert, delete,
@@ -468,7 +485,7 @@
                                 (sb-check-index i (vector-ref st 1))
                                 (%sb-flushed st)
                                 (string-set! (vector-ref st 0) i c)
-                                (sb-wrote! st))))
+                                (%sb-set-length! st (vector-ref st 1)))))
                           jolt-nil))
       (cons "deleteCharAt" (lambda (self i)
                              (guard (st self)
@@ -533,7 +550,7 @@
                                   (string-set! buf i (string-ref buf j))
                                   (string-set! buf j c)
                                   (loop (fx+ i 1) (fx- j 1)))))
-                            (sb-wrote! st)))
+                            (%sb-set-length! st n)))
                         self))))))
 
 (register-class-ctor! "StringBuilder"

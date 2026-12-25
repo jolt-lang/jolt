@@ -39,7 +39,7 @@
                                form-tagged? form-tag-name
                                unchecked-math? allow-unresolved-vars?
                                form-macro? form-expand-1 resolve-global
-                               form-sym-meta form-coll-meta host-intern! form-syntax-quote-lower
+                               form-sym-meta form-coll-meta form-replayed-const host-intern! form-syntax-quote-lower
                                form-syntax-quote-expand
                                deftype-ctor-class form-position form-line
                                resolve-class-hint host-class-name?
@@ -1023,7 +1023,10 @@
 ;; The special forms, by name: each analyzer takes (ctx op form items env). A map
 ;; rather than one case, so the dispatch reads as the table it is.
 (def ^:private special-analyzers
-  {"quote"   (fn [ctx _ _ items env] (analyze-quote ctx items env))
+  {"quote"   (fn [ctx _ form items env]
+               (if-let [made (form-replayed-const form)]
+                 (analyze ctx made env)
+                 (analyze-quote ctx items env)))
    "if"      (fn [ctx _ _ items env] (analyze-if ctx items env))
    "do"      (fn [ctx _ _ items env] (analyze-do ctx items env))
    "throw"   (fn [ctx _ form items env] (analyze-throw ctx form items env))
@@ -1818,6 +1821,21 @@
     ;; fasl and a built binary and does not need a process-local side table.
     :else (embedded-value ctx form env)))
 
+(defn- coll-form? [form] (or (form-vec? form) (form-map? form) (form-set? form)))
+
+;; A vector, map or set literal: the constant an on-demand fn already made of it
+;; (host-contract.ss hc-replay-consts), else its elements.
+(defn- analyze-coll [ctx form env]
+  (if-let [made (form-replayed-const form)]
+    (analyze ctx made env)
+    (with-coll-meta ctx form env
+      (cond
+        (form-vec? form) (vector-node (mapv #(analyze ctx % env) (form-vec-items form)))
+        (form-map? form) (map-node (mapv (fn [p] [(analyze ctx (first p) env)
+                                                  (analyze ctx (second p) env)])
+                                         (form-map-pairs form)))
+        :else (set-node (mapv #(analyze ctx % env) (form-set-items form)))))))
+
 ;; A form written with a ^tag: the JVM compiler types it by the tag, which jolt
 ;; does not model for an argument's type (hints.clj jvm-type takes it as
 ;; :unknown).
@@ -1855,19 +1873,12 @@
    (cond
      (form-literal? form) (const form)
      (form-sym? form) (jtag-node (analyze-symbol ctx form env) (form-sym-meta form))
-     (and (or (:top? env) (:def-name env) (not (contains? #{:expression :eval} (:cx env))))
-          (or (form-vec? form) (form-map? form) (form-set? form)))
+     (and (coll-form? form)
+          (or (:top? env) (:def-name env) (not (contains? #{:expression :eval} (:cx env)))))
      ;; a collection's elements are expressions (:eval under :eval); at top
      ;; level it is compiled as a fn, like any non-def form (child-env)
      (analyze ctx form (assoc (dissoc (if (:top? env) (top-eval-env ctx form env) env) :def-name)
                               :cx (if (and (not (:top? env)) (= :eval (:cx env))) :eval :expression)))
-     (form-vec? form) (with-coll-meta ctx form env
-                        (vector-node (mapv #(analyze ctx % env) (form-vec-items form))))
-     (form-map? form) (with-coll-meta ctx form env
-                        (map-node (mapv (fn [p] [(analyze ctx (first p) env)
-                                                 (analyze ctx (second p) env)])
-                                        (form-map-pairs form))))
-     (form-set? form) (with-coll-meta ctx form env
-                        (set-node (mapv #(analyze ctx % env) (form-set-items form))))
+     (coll-form? form) (analyze-coll ctx form env)
      (form-list? form) (jtag-node (analyze-list ctx form env) (form-coll-meta form))
      :else (analyze-leaf ctx form env))))
