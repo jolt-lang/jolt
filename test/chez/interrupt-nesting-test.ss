@@ -179,6 +179,29 @@
       (eq? 'from-out (catch-through #t (lambda () (raise 'from-out)))))
   (ok "...with interrupts enabled again" (eqv? base (sa-disable-count)))
   (ok "...and the winder chain back where it was" (eq? w (sa-current-winders))))
+
+;; A jolt-throw can call a jolt guard directly. An intervening Chez handler
+;; still gets the wrapped condition first, and a throw from cleanup while
+;; unwinding to the guard replaces the first one.
+(let ((hs (sa-handler-stack)) (w (sa-current-winders)) (log '()))
+  (define (note! x) (set! log (cons x log)))
+  (let ((r (call/1cc
+             (lambda (k)
+               (jolt-guard-body k
+                 (dynamic-wind void
+                   (lambda ()
+                     (with-exception-handler
+                       (lambda (c) (note! (jolt-throw-condition-value c)) (jolt-throw 'second))
+                       (lambda () (jolt-throw 'first))))
+                   (lambda () (note! 'cleanup) (jolt-throw 'replacement))))))))
+    (ok "a host handler gets the condition before the jolt guard"
+        (equal? log '(cleanup first)))
+    (ok "a throw during unwind reaches the same guard"
+        (eq? 'replacement (jolt-unwrap-throw (jolt-caught-val r))))
+    (ok "both chains restored after cleanup throws"
+        (and (eq? hs (sa-handler-stack)) (eq? w (sa-current-winders))))
+    (jolt-catch-complete!)))
+
 ;; A target that is not on the chain leaves the escape to Chez: nothing runs.
 (let ((ran #f))
   (dynamic-wind void
