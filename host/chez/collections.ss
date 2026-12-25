@@ -21,8 +21,8 @@
 ;; 82 for the unchecked loop below and 86 for Chez's vector-copy!, which is
 ;; that same barriered loop. vec-remove2 block-copies the longer surviving side
 ;; with sa-subvector and fills only the shorter side (at most half the slots,
-;; none at the ends); what still copies into a vector made first (the HAMT node
-;; edits) runs the unchecked loop or the checked bulk move. Never a bare
+;; none at the ends). HAMT insertion likewise aligns the longer side with a
+;; bulk copy and only moves the remaining slots individually. Never a bare
 ;; vector-copy: the vendored irregex redefines that name at top level as a
 ;; one-argument loop.
 (define (vec-copy-range v start end) (sa-subvector v start end))
@@ -32,14 +32,17 @@
     (when (sa-ufx<? j n)
       (sa-uvector-set! out j (sa-uvector-ref v j))
       (loop (sa-ufx+ j 1)))))
-;; functional update at index i. A block copy (sa-vector-copy), not make-vector and a copy loop:
-;; it fills a fresh, uninitialized vector in one block move, where the loop paid
-;; the zero fill and a write barrier per slot (82 ns against 19 for a 32-slot
-;; node -- the path copy on every level of every persistent assoc and conj).
+;; A 32-slot node is the common path copy near the root of a large trie.
+;; A fixed-size constructor lets Chez allocate and fill it directly. For
+;; other widths keep the variable-size block copy. Both yield fresh storage.
 (define (vec-set v i x)
-  (let ((out (sa-vector-copy v)))
-    (vector-set! out i x)
-    out))
+  (let-syntax ((copy (syntax-rules () ((_ j ...) (vector (sa-uvector-ref v j) ...)))))
+    (let ((out (if (fx=? (vector-length v) 32)
+                   (copy 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                         16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
+                   (sa-vector-copy v))))
+      (vector-set! out i x)
+      out)))
 ;; Constant read-only pad vectors for sa-vector-append: appending a non-empty
 ;; vector to a pad avoids allocating a throwaway tail vector while keeping
 ;; sa-vector-append's unbarriered block copy. Callers MUST guard (fx=? n 0)
@@ -418,7 +421,8 @@
                       (pv-assoc-trie (pvec-shift p) (pvec-root p) i x) (pvec-tail p) (pv-derived-ent p)))))
       (else (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil))))))
 (define (pvec-peek p)
-  (let ((n (pvec-cnt p))) (if (fx=? n 0) jolt-nil (pvec-nth-d p (fx- n 1) jolt-nil))))
+  (let ((n (pvec-cnt p)))
+    (if (fx=? n 0) jolt-nil (pvec-nth-in-range p (fx- n 1)))))
 ;; pop the last trie chunk back into the tail; #f means the subtree emptied.
 (define (pv-pop-tail cnt level node)
   (let ((subidx (fxand (fxsra (fx- cnt 2) level) pv-mask)))
@@ -941,6 +945,13 @@
 ;; slot of the branch for `bit` in a node array arr with branch map nm
 (define-syntax hamt-branch-slot
   (syntax-rules () ((_ arr nm bit) (fx- (fx- (vector-length arr) 1) (hamt-arr-index nm bit)))))
+;; In a node of 32 branches every chunk is present and there are no
+;; entries. Branches are stored in reverse order, so no popcount is needed.
+(define-syntax hamt-child-slot
+  (syntax-rules ()
+    ((_ arr nm bit h shift)
+     (if (hamt=? nm hmask) (fx- 31 (hamt-chunk h shift)) (hamt-branch-slot arr nm bit)))))
+
 ;; the lowest set bit of a nonzero map
 (define-syntax hamt-low-bit
   (syntax-rules () ((_ bits) (let ((b bits)) (hamt-and b (hamt-sub 0 b))))))
@@ -961,11 +972,10 @@
   (syntax-rules () ((_ dm low) (not (hamt-u=? 0 (hamt-uand dm low))))))
 
 ;; --- node array edits ----------------------------------------------------------
-;; i is a slot index: an entry's key slot (2d) or a branch's slot. Each builds
-;; its result in ONE pass over the source: a vector made to size and filled by
-;; unchecked moves (vec-fill-prefix!'s loop). Sub-vectors appended together copy
-;; every slot twice and allocate the pieces as well, which on a 100k-key build
-;; was a fifth more allocation than the whole old trie's.
+;; i is a slot index: an entry's key slot (2d) or a branch's slot. Each edit
+;; allocates one result vector. A bulk append or slice copies into fresh
+;; storage without a write barrier per slot. Move only the misaligned runs
+;; with vec-move!, whose bounds come from the two node bitmaps.
 (define-syntax vec-move!               ; out[at..] <- v[from, to), unchecked
   (syntax-rules ()
     ((_ out at v from to)
@@ -975,11 +985,20 @@
            (sa-uvector-set! o (sa-ufx+ k d) (sa-uvector-ref src k))
            (loop (sa-ufx+ k 1))))))))
 (define (vec-insert2 v i k x)          ; copy of v with k, x spliced in at i
-  (let* ((n (vector-length v)) (out (make-vector (fx+ n 2))))
-    (vec-move! out 0 v 0 i)
-    (vector-set! out i k) (vector-set! out (fx+ i 1) x)
-    (vec-move! out (fx+ i 2) v i n)
-    out))
+  ;; Copy the longer side at its final offset with the bulk append.
+  ;; A zero-length source must not hand the shared padding back to us.
+  (let ((n (vector-length v)))
+    (if (fx=? n 0)
+        (vector k x)
+        (let* ((front? (fx<? (fx+ i i) n))
+               (out (if front? (sa-vector-append vec-pad-2 v)
+                               (sa-vector-append v vec-pad-2))))
+          (if front?
+              (vec-move! out 0 v 0 i)
+              (vec-move! out (fx+ i 2) v i n))
+          (sa-uvector-set! out i k)
+          (sa-uvector-set! out (sa-ufx+ i 1) x)
+          out))))
 (define (vec-remove1 v j)              ; copy of v with slot j dropped
   (let* ((n (vector-length v)) (out (make-vector (fx- n 1))))
     (vec-move! out 0 v 0 j)
@@ -989,11 +1008,15 @@
 ;; slot j of the ORIGINAL array (i < j): the pair leaves the entry region and b
 ;; joins the branch region
 (define (vec-entry->branch v i j b)
-  (let* ((n (vector-length v)) (out (make-vector (fx- n 1))))
-    (vec-move! out 0 v 0 i)
+  ;; The prefix stays at 0, the suffix moves left one. Bulk-copy the
+  ;; longer of them. Only the middle needs a two-slot shift.
+  (let* ((n (vector-length v)) (prefix? (fx>=? i (fx- n j)))
+         (out (if prefix? (sa-subvector v 0 (fx- n 1)) (sa-subvector v 1 n))))
+    (if prefix?
+        (vec-move! out (fx- j 1) v j n)
+        (vec-move! out 0 v 0 i))
     (vec-move! out i v (fx+ i 2) j)
-    (vector-set! out (fx- j 2) b)
-    (vec-move! out (fx- j 1) v j n)
+    (sa-uvector-set! out (sa-ufx- j 2) b)
     out))
 ;; the branch at slot j becomes the entry k, x at key slot i (i < j)
 (define (vec-branch->entry v j i k x)
@@ -1649,7 +1672,20 @@
     ((_ k0)
      (let ((k k0))
        (or (pmap-fast-key-hash k)
-           (and (or (pvec? k) (pmap? k)) (key-hash k)))))))
+           (cond ((pvec? k)
+                  (let ((h (pvec-hasheq k)))
+                    (hamt-and (if (and (fixnum? h) (not (fx=? h 0))) h (pvec-hasheq-cached k)) hmask)))
+                 ((pmap? k) (hamt-and (pmap-hasheq-cached k) hmask))
+                 (else #f)))))))
+
+;; Both operands are vectors. Reject different cached hashes before looking
+;; at the tails, exactly as for ordinary collection equality.
+(define-syntax pvec-equal?
+  (syntax-rules ()
+    ((_ a b)
+     (and (not (hasheq-rejects? (pvec-hasheq a) (pvec-hasheq b)))
+          (fx=? (pvec-cnt a) (pvec-cnt b))
+          (pvec-contents=? a b (pvec-cnt a))))))
 (define-syntax pmap-fast-key=?
   (syntax-rules ()
     ((_ ck0 k0)
@@ -1658,7 +1694,7 @@
              ((fixnum? ck) (and (fixnum? k) (fx=? ck k)))
              ((string? ck) (and (string? k) (string=? ck k)))
              ((char? ck) (eq? ck k))
-             ((and (pvec? ck) (pvec? k)) (or (eq? ck k) (jolt-coll=? ck k)))
+             ((and (pvec? ck) (pvec? k)) (or (eq? ck k) (pvec-equal? ck k)))
              (else (jolt=2 ck k)))))))
 
 (define (pmap-hash-write-result m root r added)
@@ -1689,7 +1725,7 @@
                                                    (vec-entry->branch arr i (fx+ (hamt-branch-slot arr nm bit) 1) b))
                                        #t)))))
                       ((not (hamt=? 0 (hamt-and nm bit)))
-                       (let* ((j (hamt-branch-slot arr nm bit))
+                       (let* ((j (hamt-child-slot arr nm bit h shift))
                               (b (sa-uvector-ref arr j)))
                          (cond
                            ((hnode? b)
@@ -1789,7 +1825,8 @@
                      (let ((nm (hnode-nmap node)))
                        (if (hamt=? 0 (hamt-and nm bit))
                            d
-                           (let ((b (let ((arr (hnode-arr node))) (vector-ref arr (hamt-branch-slot arr nm bit)))))
+                           (let* ((arr (hnode-arr node))
+                                  (b (sa-uvector-ref arr (hamt-child-slot arr nm bit h shift))))
                              (if (hnode? b)
                                  (lp b (fx+ shift 5))
                                  (let ((p (assoc-jolt k (hcoll-alist b)))) (if p (cdr p) d)))))))))
@@ -1931,10 +1968,18 @@
   (make-pset m))
 (define (pset-conj s e)
   (let ((m (pset-m s)))
-    (if (pmap-contains? m e) s
+    (cond
+      ((fx=? (pmap-cnt m) 0)
+       ;; A singleton's root is just one pair. Still hash twice, as
+       ;; contains? then assoc would, and use the second hash for insertion.
+       (key-hash e)
+       (let ((bit (hamt-bitpos (key-hash e) 0)))
+         (make-proved-pset (make-pmap (make-hnode bit 0 (vector e e)) 1) (stable-hamt-key? e))))
+      ((pmap-contains? m e) s)
+      (else
         (let ((next (pmap-assoc m e e)))
           (if (eq? m next) (make-pset next)
-              (make-proved-pset next (and (stable-set-map? m) (stable-hamt-key? e))))))))
+              (make-proved-pset next (and (stable-set-map? m) (stable-hamt-key? e)))))))))
 ;; a miss answers s itself, as PersistentHashSet.disjoin does (and pset-conj on a
 ;; hit): no allocation, and (identical? s (disj s x)) is how a caller sees the miss
 (define (pset-disj s e)
@@ -1950,7 +1995,10 @@
 ;; read it (farolero's return-from derefs (:on-stack? (meta block))). pset-conj
 ;; stores each element as both key and value, so the backing map's value IS that
 ;; element.
-(define (pset-get s e default) (pmap-get (pset-m s) e default))
+(define (pset-get s e default)
+  (if (fx=? (pmap-cnt (pset-m s)) 0)
+      (begin (key-hash e) default)
+      (pmap-get (pset-m s) e default)))
 (define (pset-count s) (pmap-cnt (pset-m s)))
 (define (pset-fold s proc acc) (pmap-fold (pset-m s) (lambda (k v a) (proc k a)) acc))
 ;; Fold over the stored (element . lookup-value) PAIRS. The two are normally the
@@ -3286,10 +3334,7 @@
 
 (define (jolt-coll=? a b)
   (cond
-    ((and (pvec? a) (pvec? b))
-     (and (not (hasheq-rejects? (pvec-hasheq a) (pvec-hasheq b)))
-          (fx=? (pvec-cnt a) (pvec-cnt b))
-          (pvec-contents=? a b (pvec-cnt a))))
+    ((and (pvec? a) (pvec? b)) (pvec-equal? a b))
     ((and (pmap? a) (pmap? b))
      (if (hasheq-rejects? (pmap-hasheq a) (pmap-hasheq b))
          #f
@@ -3314,15 +3359,20 @@
          (and (fx=? (pset-count a) (pset-count b))
               (pset-fold a (lambda (e ok) (and ok (pset-contains? b e))) #t))))
     (else #f)))
+(define (pmap-entry-hash-sum root)
+  (if (hnode? root)
+      (node-fold root (lambda (k v acc) (add32 acc (entry-hasheq k v))) 0)
+      ;; Match pmap-fold's last-to-first order, including any hash callbacks.
+      (let loop ((i (fx- (vector-length root) 2)) (acc 0))
+        (if (fx<? i 0) acc
+            (loop (fx- i 2) (add32 acc (entry-hasheq (sa-uvector-ref root i)
+                                                      (sa-uvector-ref root (sa-ufx+ i 1)))))))))
 (define (pmap-hasheq-cached x)
-  (or (and (not (= 0 (pmap-hasheq x))) (pmap-hasheq x))
-      ;; the sum alone through the fold (the count is the map's own), so an
-      ;; entry costs its hash and no accumulator pair
-      (let ((h (mix-coll-hash
-                (pmap-fold x (lambda (k v acc) (add32 acc (entry-hasheq k v))) 0)
-                (pmap-cnt x))))
-        (pmap-hasheq-set! x h)
-        h)))
+  (let ((c (pmap-hasheq x)))
+    (if (not (= 0 c)) c
+        (let ((h (mix-coll-hash (pmap-entry-hash-sum (pmap-root x)) (pmap-cnt x))))
+          (pmap-hasheq-set! x h)
+          h))))
 
 (define (jolt-coll-hash x)
   (cond

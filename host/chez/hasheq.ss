@@ -492,13 +492,16 @@
               (hash-fx+ n 1)
               (i32 (hash-fx+ (hash-fx* 31 h) (jolt-hasheq (seq-first xs))))))))
 
-;; jolt-hasheq with its two commonest map keys and values answered inline: a
-;; keyword's cached hash and a fixnum's murmur, ahead of the dispatch cond.
+;; Entry and pair elements that jolt-hasheq answers ahead of the arm
+;; registry. A procedure still gets its usual identity hash on first use.
 (define-syntax hasheq/inline
   (syntax-rules ()
     ((_ x) (let ((v x))
              (cond ((fixnum? v) (i32 (murmur3-hash-fixnum-u32 v)))
                    ((keyword? v) (keyword-t-khash v))
+                   ((pmap? v) (let ((h (pmap-hasheq v)))
+                               (if (and (fixnum? h) (not (fx=? h 0))) h (pmap-hasheq-cached v))))
+                   ((procedure? v) (procedure-hasheq v))
                    (else (jolt-hasheq v)))))))
 ;; Compute hash-ordered of a 2-element sequence [k v] — exactly what
 ;; MapEntry-as-vector yields on the JVM. Inlined to avoid cseq allocs.

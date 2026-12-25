@@ -614,8 +614,47 @@
        (right (list->jolt-vector (iota 20)))
        (joined (pvec-catvec left right))
        (flat (list->jolt-vector (append (iota 25) (iota 20)))))
+  (ok "peek handles the last leaf of a joined vector" (= 19 (pvec-peek joined)))
   (ok "equal vector keys can have different leaf boundaries"
       (= 9 (pmap-fast-get (pmap-assoc empty-pmap-hash joined 9) flat #f))))
+
+;; A zero-length source must never turn the shared padding into a node.
+(let ((a (vec-insert2 '#() 0 1 2)) (b (vec-insert2 '#() 0 3 4)))
+  (ok "first pairs get independent storage"
+      (and (not (eq? a b)) (equal? a '#(1 2)) (equal? b '#(3 4)))))
+
+;; Dense HAMT nodes use reverse branch slots. Compare fresh equal probes
+;; with the generic traversal and keep the original map across all edits.
+(let* ((key (lambda (i) (jolt-vector i (jolt-hash-map "k" (mod i 7)))))
+       (m (fold-left (lambda (m i) (pmap-assoc m (key i) i)) empty-pmap-hash (iota 1024)))
+       (n (fold-left (lambda (m i) (pmap-assoc m (key i) (- i))) m (iota 1024))))
+  (ok "all branch slots exercised" (= hmask (hnode-nmap (pmap-root m))))
+  (ok "dense replacements preserve the old map and agree with node-get"
+      (for-all (lambda (i)
+                 (let ((k (key i)))
+                   (and (= i (pmap-fast-get m k #f) (pmap-get m k #f))
+                        (= (- i) (pmap-fast-get n k #f) (pmap-get n k #f)))))
+               (iota 1024))))
+
+;; Hashing can be observable even with no stored keys to compare. Make
+;; the first hash differ so a singleton inserted using it is unreachable.
+(define-record-type hash-probe (fields id))
+(let ((calls '()) (k (make-hash-probe 1)))
+  (register-hash-arm! hash-probe?
+    (lambda (x)
+      (set! calls (cons (hash-probe-id x) calls))
+      (if (null? (cdr calls)) 7 23)))
+  (let ((s (pset-conj empty-pset k)))
+    (ok "singleton hashes on probe and insertion, and stores by the second hash"
+        (and (equal? calls '(1 1)) (eq? k (jolt-invoke-t1 s k))))
+    (set! calls '())
+    (ok "empty set invocation still hashes its key"
+        (and (eq? jolt-nil (jolt-invoke-t1 empty-pset k)) (equal? calls '(1)))))
+  (let ((m (amap-slots->pmap (vector k (make-hash-probe 2) (make-hash-probe 3) (make-hash-probe 4)))))
+    (set! calls '())
+    (jolt-hasheq m)
+    (ok "array map hashing visits pairs backwards and each key before its value"
+        (equal? (reverse calls) '(3 4 1 2)))))
 
 (printf "values-test: ~a/~a passed\n" (- total fails) total)
 (exit (if (> fails 0) 1 0))
