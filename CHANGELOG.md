@@ -5,7 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.37] - 2026-12-25
+
+`jolt.gpu` runs numeric kernels on the GPU. `jolt script` compiles hot functions
+in full, and protocol calls, JSON, CSV, `core.match` and exceptions are faster. A
+C callback can be made from a var, and a `reify` of a collection interface behaves
+as the collection it declares.
 
 ### Added
 
@@ -27,9 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`JOLT_OD_TIER_THRESHOLD` sets the count, 0 turns it off). A function whose
   recompile could be observed stays as it was: one that would run a macro again
   or resolve a name to another var. Collection constants keep their identity,
-  and a recursive `defn` calls itself as directly as compiled code does. Appending to a
-  `StringBuilder` and `String/valueOf` no longer send the function to the
-  compiler.
+  and a recursive `defn` calls itself as directly as compiled code does.
+  Appending to a `StringBuilder` and `String/valueOf` no longer send the function
+  to the compiler.
 - **Protocol calls on built-in types** look their class tags up once instead of
   hashing the class name per call. hiccup renders in a third less time.
 - **A built binary starts 3-5 ms sooner and is 0.6 MB smaller.** It carried two
@@ -88,48 +93,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`MonthDay/from` and `YearMonth/from` check the fields they read.** From a
   temporal of another library's, or a `reify`, February 30 was taken and month
   13 rolled into the next year. Both are a `DateTimeException`, as on the JVM.
-
 - **`conj`, `assoc`, `dissoc`, `disj`, `contains?`, `find`, `peek`, `pop` and
   `rseq` work on a `reify` or `proxy` of a persistent collection interface.**
   They call its methods, as on the JVM. All were refused with a cast error.
-
 - **`meta` and `with-meta` on a `proxy` call the methods it writes.** `meta` was
   nil, and a proxy that is no `IObj` took metadata where the JVM throws a
   `ClassCastException`.
-
 - The "Duplicate key" error of a set literal, or of a map literal large enough to
   be a hash map, names the element the JVM names.
-
-- **Each `reify` and `fn` form is a class of its own under `jolt run` and at the REPL.**
-  Two in different top-level forms at the same line and column of their form,
+- **Each `reify` and `fn` form is a class of its own under `jolt run` and at the
+  REPL.** Two in different top-level forms at the same line and column of their form,
   such as `(def a (reify ...))` and `(def b (reify ...))`, got one class name, so
   they were `=` by `class` and the second answered `instance?` for what the first
   implements.
-
 - **A `reify` of a persistent collection interface is that collection to
   `vector?`, `map?`, `set?`, `list?`, `sorted?`, `reversible?`, `indexed?`,
   `counted?`, `associative?` and the printer**, and one that is `Sequential` is
   `=` to a vector or seq with the same elements.
-
 - **Calling a dynamic var object calls the thread's binding.**
   `(binding [*f* dec] (#'*f* 1))` called the root value, and so did
   `(apply #'*f* [1])`.
-
 - **`ifn?` of a record is false.** It is a map, and not a function.
-
 - **Under `jolt script`, `(let [y (long x)] (* y y))` overflows as a long does.**
   It answered a bigger integer. A `recur` in the expansion of a macro given to
   `->` compiles, a set literal's elements run in the order `jolt run` runs them
   in, and a throw in the value of a `def` that `eval` or `load-string` runs is a
   `CompilerException` naming the call.
-
 - **A method called on nil through a `^String` hint raises
   `NullPointerException` in all cases.** `.toString` and `.intern` answered nil.
-
 - **`(get x k nil)` and `(:k x nil)` call `valAt` with the nil.** They called the
   arity without a default. `(get p k)` of a proxy over `APersistentMap` calls the
   arity without one; it passed nil.
-
 - `(.repeat "" n)` answers at once. It copied nothing `n` times, so a count of
   a billion took 7 s.
 
