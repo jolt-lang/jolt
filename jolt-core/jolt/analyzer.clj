@@ -737,8 +737,19 @@
                         base0)
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
-        ;; a ^double/^long return hint on the name applies to all arities of the fn.
-        (let [node (def-node cur nm (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic)))) (tag->nkind tag)) node-meta)
+        ;; A ^double/^long hint on a defn's name applies to all arities of its fn,
+        ;; where no class is around the defn: the reference's defn hands the tag to
+        ;; its fn as :rettag, which one inside a let or a fn does not get, nor a
+        ;; plain def.
+        (let [init (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic))))
+              kind (tag->nkind tag)
+              ret (when (and (:defn-var init) (nil? (:objx env))) kind)
+              ;; the hint is then no promise about what a call of it answers
+              ;; (host-contract.ss hc-cell-num-ret)
+              node-meta (if (and kind (nil? ret) (not= :const (:op init)))
+                          (assoc node-meta :jolt/num-ret :none)
+                          node-meta)
+              node (def-node cur nm (with-ret-nhint init ret) node-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 

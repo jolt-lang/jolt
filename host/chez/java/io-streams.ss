@@ -993,7 +993,7 @@
    (cons "lines" (lambda (self)
                    (let loop ((acc '()))
                      (let ((l (char-reader-line self)))
-                       (if (eof-object? l) (list->cseq (reverse acc)) (loop (cons l acc)))))))
+                       (if (eof-object? l) (make-stream 'ref (list->cseq (reverse acc))) (loop (cons l acc)))))))
    (cons "ready" char-reader-ready?)
    (cons "skip" (lambda (self n) (let loop ((i 0) (k (jnum->exact n)))
                                    (if (or (>= i k) (eof-object? (char-reader-get-char self))) (->num i)

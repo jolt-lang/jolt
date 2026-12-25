@@ -105,11 +105,23 @@ as the collection it declares.
   REPL.** Two in different top-level forms at the same line and column of their form,
   such as `(def a (reify ...))` and `(def b (reify ...))`, got one class name, so
   they were `=` by `class` and the second answered `instance?` for what the first
-  implements.
+  implements. Two forms with the same text, and one form evaluated twice, have a
+  class each as well.
+- **`(defn ^long f ...)` inside a `let` or a function no longer coerces what `f`
+  returns**, and nor does a plain `(def ^long f (fn ...))`: the JVM coerces only
+  for a `defn` at the top level.
+- **A method called through a `^String` hint on something that is no string is a
+  `ClassCastException` for every `String` method.** `.substring` with one
+  argument, `.chars` and a few others raised `IllegalArgumentException`.
+- **`String.lines`** is there, and `BufferedReader.lines` answers a stream.
 - **A `reify` of a persistent collection interface is that collection to
   `vector?`, `map?`, `set?`, `list?`, `sorted?`, `reversible?`, `indexed?`,
   `counted?`, `associative?` and the printer**, and one that is `Sequential` is
-  `=` to a vector or seq with the same elements.
+  `=` to a vector or seq with the same elements. A set or map is `=` to a
+  reified `java.util.Set` or `Map` holding the same.
+- **A `proxy` of `APersistentVector` or `APersistentSet` inherits its methods.** One
+  that writes only `count` and `nth` can be called, reduced, reversed, hashed,
+  printed and compared, as on the JVM.
 - **Calling a dynamic var object calls the thread's binding.**
   `(binding [*f* dec] (#'*f* 1))` called the root value, and so did
   `(apply #'*f* [1])`.

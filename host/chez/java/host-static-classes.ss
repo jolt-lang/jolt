@@ -2651,7 +2651,7 @@
         (cons "lines" (lambda (self)
                         (let loop ((acc '()))
                           (let ((l (record-method-dispatch self "readLine" jolt-nil)))
-                            (if (jolt-nil? l) (list->cseq (reverse acc)) (loop (cons l acc)))))))
+                            (if (jolt-nil? l) (make-stream 'ref (list->cseq (reverse acc))) (loop (cons l acc)))))))
         (cons "ready" (lambda (self) (sr-s self) #t))
         (cons "close" (lambda (self) (vector-set! (jhost-state self) 0 #f) jolt-nil))))
 

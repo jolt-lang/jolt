@@ -48,6 +48,7 @@
 (define hc-kw-long (keyword #f "long"))
 (define hc-kw-float (keyword #f "float"))
 (define hc-kw-jolt-num-ret (keyword "jolt" "num-ret"))
+(define hc-kw-none (keyword #f "none"))
 (define hc-kw-jvm-long-ret (keyword #f "jvm-long-ret"))
 (define hc-kw-arglists (keyword #f "arglists"))
 (define hc-kw-const (keyword #f "const"))
@@ -770,14 +771,17 @@
 (define (hc-cell-num-ret cell)
   (let ((m (and cell (var-cell-meta cell))))
     (and m (let ((declared (jolt-get m hc-kw-jolt-num-ret)))
-             (if (memq declared (list hc-kw-double hc-kw-float))
-                 declared
+             (cond
+               ((memq declared (list hc-kw-double hc-kw-float)) declared)
+               ;; a hinted def whose fn does not coerce (analyzer.clj analyze-def)
+               ((eq? declared hc-kw-none) #f)
+               (else
                  (let* ((t (jolt-get m hc-kw-tag))   ; ^double/^long is a symbol; ^"double" a string
                         (s (cond ((symbol-t? t) (symbol-t-name t)) ((string? t) t) (else #f))))
                    (cond ((equal? s "double") hc-kw-double)
                          ((equal? s "long") hc-kw-long)
                          ((hc-cell-arglists-ret? cell "double") hc-kw-double)
-                         (else #f))))))))
+                         (else #f)))))))))
 
 ;; A ^:const var whose value the analyzer writes in at each reference, as the
 ;; JVM's Compiler does: (= CR x) then takes ='s typed fast path, as (= 13 x)

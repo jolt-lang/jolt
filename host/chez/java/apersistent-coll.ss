@@ -103,7 +103,7 @@
                         (if (eqv? c 0) (loop (fx+ i 1)) c))))))))
 (register-inherited-methods! "clojure.lang.APersistentVector"
   (lambda (self . args)
-    (jolt-check-arity-1 (jolt-class-label self) (length args))
+    (jolt-check-arity-1 (compiler-demunge (jolt-class-label self)) (length args))
     (apv-nth self (apv-key (car args))))
   (append
     (list
@@ -177,8 +177,8 @@
 (define (aps-as-set self) (apply jolt-hash-set (seq->list (apc-call self "seq"))))
 (register-inherited-methods! "clojure.lang.APersistentSet"
   (lambda (self . args)
-    (jolt-check-arity-1or2 (jolt-class-label self) (length args))
-    (apply jolt-get (aps-impl self) args))
+    (jolt-check-arity-1 (compiler-demunge (jolt-class-label self)) (length args))
+    (apc-call self "get" (car args)))
   (append
     (list
       (abs-stub "cons" 1) (abs-stub "disjoin" 1) (abs-stub "empty" 0)
@@ -187,8 +187,6 @@
       (list "get" 1 (lambda (self k) (jolt-get (aps-impl self) k)))
       (list "count" 0 (lambda (self) (jolt-count (aps-impl self))))
       (list "seq" 0 aps-keys)
-      (list "valAt" 1 (lambda (self k) (jolt-get (aps-impl self) k)))
-      (list "valAt" 2 (lambda (self k d) (jolt-get (aps-impl self) k d)))
       (list "iterator" 0 (lambda (self) (make-jiterator (aps-keys self))))
       (list "equals" 1 aps-equal?)
       (list "equiv" 1 aps-equal?)

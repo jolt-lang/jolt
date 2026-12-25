@@ -229,6 +229,7 @@
     ((1)
      (cond
        ((string=? m "charAt")              jolt-char-at)
+       ((string=? m "substring")           jolt-str-substring-from)
        ((string=? m "toUpperCase")         jolt-str-upcase-in)
        ((string=? m "toLowerCase")         jolt-str-downcase-in)
        ((string=? m "indexOf")             (lambda (t a) (str-index-of-any t a 0)))
@@ -267,6 +268,15 @@
        (else #f)))
     (else #f)))
 
+;; The String methods the compiler calls by name (interop.clj string-named-methods).
+(define (od-string-named-proc m n)
+  (and (member m (case n
+                   ((0) '("chars" "codePoints" "lines"))
+                   ((1) '("formatted" "contentEquals" "codePointBefore"))
+                   ((2) '("startsWith" "lastIndexOf" "codePointCount" "offsetByCodePoints"))
+                   ((4) '("getChars"))
+                   (else '())))
+       (lambda (t . as) (apply jolt-str-call t m as))))
 (define (od-keyword-direct-proc m n)
   (case n
     ((0)
@@ -1237,6 +1247,9 @@
 ;; -> (values n-fixed variadic? plain-syms?)
 ;; A primitive hint (^long x, ^double [a b]) makes the compiler coerce the
 ;; value; this evaluator does not, so whatever carries one is punted.
+(define (od-tag-name m)
+  (let ((t (if (pmap? m) (jolt-get m od-kw-tag jolt-nil) jolt-nil)))
+    (cond ((symbol-t? t) (symbol-t-name t)) ((string? t) t) (else #f))))
 (define (od-prim-tag? m)
   (and (pmap? m)
        (let ((t (jolt-get m od-kw-tag jolt-nil)))
@@ -2933,8 +2946,21 @@
                   (lambda (frame) (declare-var! ns nm))))
             (let* ((has-doc (and (fx=? n 4) (string? (caddr items))))
                    (val-form (if has-doc (cadddr items) (caddr items)))
+                   ;; a defn outside any class returns the primitive its name
+                   ;; is hinted with (analyzer.clj analyze-def)
+                   (_ (when (and (od-prim-tag? (hc-sym-meta name-sym))
+                                 (not (od-compile-env-objx (od-cctx-cenv cctx)))
+                                 (cseq? val-form)
+                                 (let ((is (seq->list val-form)))
+                                   (and (pair? is) (pair? (cdr is)) (symbol-t? (cadr is))
+                                        (od-defn-self-name? (cadr is)))))
+                        (od-punt! cctx 'prim-return)))
                    (base0 (let ((sm (hc-sym-meta name-sym))) (if (pmap? sm) sm empty-pmap)))
                    (base1 (if has-doc (jolt-assoc1 base0 od-kw-doc (caddr items)) base0))
+                   (base1 (if (and (member (od-tag-name base1) '("long" "double"))
+                                   (or (symbol-t? val-form) (cseq? val-form)))
+                              (jolt-assoc1 base1 hc-kw-jolt-num-ret hc-kw-none)
+                              base1))
                    (init-fn (begin
                               (od-cctx-pending-def-set! cctx (cons val-form nm))
                               (let ((f (od-compile val-form cctx env next-slot max-box #f #f)))
@@ -3187,7 +3213,9 @@
 (define (od-hinted-member cls m n)
   (define (checked direct ok? name)
     (define (recv t)
-      (if (ok? t) t (jolt-cast-throw t cls (jolt-null-invoke (string-append name "." m "()") "target"))))
+      (if (ok? t)
+          t
+          (jolt-cast-throw t cls (jolt-null-invoke (string-append name "." (jolt-str-call-sig m n)) "target"))))
     (and direct
          (case n
            ((0) (lambda (t) (direct (recv t))))
@@ -3196,7 +3224,8 @@
            (else (lambda (t . as) (apply direct (recv t) as))))))
   (cond
     ((not (string? cls)) #f)
-    ((string=? cls "java.lang.String") (checked (od-string-direct-proc m n) string? "String"))
+    ((string=? cls "java.lang.String")
+     (or (checked (od-string-direct-proc m n) string? "String") (od-string-named-proc m n)))
     ((and (string=? cls "clojure.lang.Keyword") (string=? m "equals")) (and (fx=? n 1) jolt-kw-equals?))
     ((string=? cls "clojure.lang.Keyword") (checked (od-keyword-direct-proc m n) keyword-t? "Keyword"))
     ((string=? cls "java.lang.StringBuilder")
