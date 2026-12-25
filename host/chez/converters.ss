@@ -488,6 +488,14 @@
            (vector-set! f slot n)
            n))))
 
+;; The number of the next fn literal in the def KEY ("ns/name"), or #f where
+;; nothing counts them (compile-eval.ss installs the count). A def evaluated again
+;; in one load goes on from the earlier one's numbers: a registration is keyed by
+;; the literal's name, so a second literal of the same name took the first one's
+;; class, and its source in a saved image.
+(define jolt-def-literal-next! (lambda (key) #f))
+(define (set-jolt-def-literal-next! f) (set! jolt-def-literal-next! f))
+
 ;; gensym: per-process counter. The bump and the read are ONE step — a bare
 ;; (set! c (+ c 1)) followed by a read of c is a read-modify-write, and two
 ;; threads that interleave in it draw the same number, which is the one thing

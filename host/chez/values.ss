@@ -1142,14 +1142,21 @@
 ;; sets with a statement written ahead of each one.
 (define jolt-emit-line-base (make-thread-parameter #f))
 (define jolt-unit-line-base (make-thread-parameter #f))
-;; (top-level form . its hash, once asked for) beside jolt-emit-line-base: what
+;; (top-level form . its number, or until that is asked for the load's count) beside jolt-emit-line-base: what
 ;; tells apart the generated classes of two forms that lines counted from their
 ;; own first line do not (jolt.host/emit-form-hash; jolt.analyzer objx-pos-id).
 (define jolt-emit-form (make-thread-parameter #f))
+;; The form's hash and which of the load's equal forms it is, in one number: two
+;; (reify P …) entries alike to the letter are two classes. compile-eval.ss, which
+;; counts them, installs it.
+(define jolt-emit-form-number (lambda (form counts) (jolt-hash form)))
+(define (set-jolt-emit-form-number! f) (set! jolt-emit-form-number f))
 (define (jolt-emit-form-hash)
   (let ((u (jolt-emit-form)))
     (if u
-        (or (cdr u) (let ((h (jolt-hash (car u)))) (set-cdr! u h) h))
+        (begin
+          (unless (number? (cdr u)) (set-cdr! u (jolt-emit-form-number (car u) (cdr u))))
+          (cdr u))
         jolt-nil)))
 ;; A cache file's (jolt-unit-line-base-set! N) statements replace the base for
 ;; the units after them, so whatever loads one must give them a frame to set it

@@ -4054,6 +4054,7 @@
 (def-var! "jolt.host" "identity-hash" (lambda (x) (->num (jolt-identity-hasheq x))))
 ;; the next number from a name-frame slot (converters.ss), nil outside a frame
 (def-var! "jolt.host" "name-frame-next!" (lambda (slot) (or (jolt-name-frame-next! slot) jolt-nil)))
+(def-var! "jolt.host" "def-literal-next!" (lambda (key) (or (jolt-def-literal-next! key) jolt-nil)))
 (def-var! "jolt.host" "emit-line-base" (lambda () (or (jolt-emit-line-base) jolt-nil)))
 (def-var! "jolt.host" "emit-form-hash" jolt-emit-form-hash)
 (load "host/chez/java/records-interop.ss")   ; exception hierarchy + instance-check taxonomy
@@ -4910,6 +4911,8 @@
 ;; (host-new + the ctor table it probes), records-interop.ss (instance-check) and
 ;; io-streams.ss, so a proxy over a stream class finds its constructor.
 (load "host/chez/java/proxy.ss")
+;; proxies over APersistentVector and APersistentSet, after the constructor hook
+(load "host/chez/java/apersistent-coll.ss")
 (lazy-load "host/chez/java/process.ss")
 
 ;; clojure.lang.PersistentQueue: a functional queue + EMPTY static.

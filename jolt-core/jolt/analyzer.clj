@@ -189,7 +189,7 @@
            (map objx-seg-name (rest path)))))
 (defn- top-eval-env [ctx form env]
   (let [pos (form-position form)
-        pos (if (and (map? pos) (unit-line-base)) (assoc pos ::form-hash (hash form)) pos)]
+        pos (unit-pos pos)]
     (-> (dissoc env :top?) (assoc :objx [(compile-ns ctx) [:eval nil pos]]))))
 ;; The env a list form's handler analyzes its parts in: parts are expressions
 ;; unless the handler says otherwise from :here, this form's own context.

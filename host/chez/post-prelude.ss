@@ -387,7 +387,7 @@
 ;; the same question of a reify: what it declares, or what that extends
 (define (reify-iface-pred? x iface)
   (and (jreify? x)
-       (or (reify-declares-class? (jreify-protos x) iface) (reify-class-isa? x iface))
+       (reify-isa? x iface)
        #t))
 (for-each
   (lambda (p)

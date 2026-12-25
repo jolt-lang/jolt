@@ -57,6 +57,7 @@ current-source-position
 debug-call-with-break
 debug-frames
 declare-type-fields!
+def-literal-next!
 defer-natives!
 deftype-ctor-class
 deftype-value-fields

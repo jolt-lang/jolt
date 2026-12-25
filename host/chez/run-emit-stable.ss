@@ -118,7 +118,7 @@
 (define (anon-vars)
   (jolt-compile-eval
    "(sort (filter #(clojure.string/starts-with? % \"anon\") (map str (keys (ns-interns 'es.t)))))" "es.t"))
-(define (load-text! s) (jolt-compile-eval (format "(load-string ~s)" s) "es.t"))
+(define (load-text! s) (jolt-compile-eval (format "(jolt.host/load-string ~s \"es/t.clj\")" s) "es.t"))
 (load-text! "(defanon) (defanon)")
 (let ((after-one (anon-vars)))
   (check! "4. two equal calls in one load make two vars" (= 2 (jolt-count after-one))
@@ -155,7 +155,7 @@
 (define real-emit jolt-analyze-emit-form)
 (set! jolt-analyze-emit-form
       (lambda (form ns) (let ((scm (real-emit form ns))) (set! seen-texts (cons scm seen-texts)) scm)))
-(define (texts-of src) (set! seen-texts '()) (jolt-compile-eval (format "(load-string ~s)" src) "es.t") (reverse seen-texts))
+(define (texts-of src) (set! seen-texts '()) (jolt-compile-eval (format "(jolt.host/load-string ~s \"es/t.clj\")" src) "es.t") (reverse seen-texts))
 (texts-of "(defrecord Q [a b])")
 (let* ((a (texts-of "(defrecord Q [a b])"))
        (_ (jolt-compile-eval "(dotimes [_ 20] (gensym))" "es.t"))

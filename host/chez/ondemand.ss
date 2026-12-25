@@ -533,8 +533,9 @@
   (nongenerative jolt-od-compile-env-v3))
 
 (define (od-capture-compile-env ns . top)
-  ;; TOP: the top-level form, when the env is a top-level form's; then a second
-  ;; argument 'ns-level keeps it at namespace level (a def the fast path makes)
+  ;; TOP: the top-level form, when the env is a top-level form's, and its unit
+  ;; (ce-new-form-unit); then 'ns-level keeps it at namespace level (a def the fast
+  ;; path makes)
   (let* ((cells (od-cenv-cells!))
          (n (vector-length cells))
          (vals (make-vector n jolt-nil)))
@@ -546,8 +547,8 @@
     (let* ((cenv (make-od-compile-env ns cells vals
                                       (and (pair? top) (ce-unit-line-base (car top)))
                                       #f
-                                      (and (pair? top) (cons (car top) #f)))))
-      (if (and (pair? top) (null? (cdr top)) (not (od-def-form? (car top))))
+                                      (and (pair? top) (cadr top)))))
+      (if (and (pair? top) (null? (cddr top)) (not (od-def-form? (car top))))
           (od-cenv-in-class cenv (od-top-eval-class cenv (car top)))
           cenv))))
 
@@ -724,10 +725,13 @@
 ;; Always binds `hc-replay-expansions` (even to #f when empty) so a nested tier-up
 ;; or fallback inside an outer compile never inherits the outer replay list. CONSTS
 ;; is hc-replay-consts for the compile: a tier-up's, else '().
-(define (od-fallback-eval form ns outer exp-box consts)
+;; UNIT: the form's unit (ce-new-form-unit), when it is a top-level form that a
+;; punt gave up on, so the names it takes are the ones already handed out.
+(define (od-fallback-eval form ns outer exp-box consts . unit)
   (let ((exps (and exp-box (unbox exp-box))))
     (parameterize ((hc-replay-expansions (if (pair? exps) (box (reverse exps)) #f))
-                   (hc-replay-consts consts))
+                   (hc-replay-consts consts)
+                   (ce-punted-unit (and (pair? unit) (car unit))))
       (jolt-compile-eval-form-fallback form ns outer))))
 
 ;; --- compile context & helpers ----------------------------------------------
@@ -2998,7 +3002,7 @@
 
 ;; Fast-path top-level (defn name [doc] [attr] arities [trail]) and (defn- ...).
 ;; Avoids running Clojure's `defn` macro AND avoids analyzing any fn body!
-(define (od-eval-defn-fast form items ns actx private? exp-box)
+(define (od-eval-defn-fast form items ns actx private? exp-box unit)
   (let ((n (length items)))
     (if (fx<? n 3)
         od-punt
@@ -3022,7 +3026,7 @@
                     (let ((res
                            (call/1cc
                              (lambda (punt-k)
-                               (let* ((cenv (od-capture-compile-env ns form 'ns-level))
+                               (let* ((cenv (od-capture-compile-env ns form unit 'ns-level))
                                       (cctx (make-od-cctx punt-k cenv actx '() exp-box))
                                       ;; unnamed, as the compiled defn's fn is: a
                                       ;; self-call goes through the var
@@ -4201,7 +4205,7 @@
 ;; Called from host/chez/compile-eval.ss `jolt-compile-eval-form*` when
 ;; JOLT_ON_DEMAND=1. Returns either the evaluated result directly, or `od-punt`
 ;; to fall back cleanly to the standard pipeline.
-(define (od-eval-top-one form ns outer exp-box)
+(define (od-eval-top-one form ns outer exp-box unit)
   (unless (string=? ns (chez-current-ns)) (set-chez-ns! ns))
   (cond
     ((ce-top-do? form)
@@ -4210,11 +4214,12 @@
            result
            (let* ((sub (hc-propagate-pos form (car fs)))
                   (sub-exp-box (box '()))
-                  (r (od-eval-top-one sub cur outer sub-exp-box)))
+                  (sub-unit (ce-new-form-unit sub))
+                  (r (od-eval-top-one sub cur outer sub-exp-box sub-unit)))
              (if (eq? r od-punt)
                  ;; Fall back to full compile-eval for just this subform,
                  ;; replaying any macro expansions OD already ran on it.
-                 (let ((r2 (od-fallback-eval sub cur outer sub-exp-box '())))
+                 (let ((r2 (od-fallback-eval sub cur outer sub-exp-box '() sub-unit)))
                    (loop (cdr fs) r2 (chez-current-ns)))
                  (loop (cdr fs) r (chez-current-ns)))))))
     (else
@@ -4229,7 +4234,7 @@
                           (od-core-sym? actx h "defn-")))))
           (let* ((items (seq->list form))
                  (priv? (string=? (symbol-t-name (car items)) "defn-"))
-                 (r (od-eval-defn-fast form items ns actx priv? exp-box)))
+                 (r (od-eval-defn-fast form items ns actx priv? exp-box unit)))
             (if (eq? r od-punt)
                 (od-record-punt! 'defn-fast-miss)
                 (begin
@@ -4252,15 +4257,16 @@
                      (var-private? cell))
                 (od-record-punt! 'private-macro)
                 (let ((expanded (guard (e (#t od-punt))
-                                  (od-expand-1 actx form '()))))
+                                  (ce-with-form-unit unit
+                                    (lambda () (od-expand-1 actx form '()))))))
                   (if (eq? expanded od-punt)
                       (od-record-punt! 'macro-expand-error)
                       (begin
                         (od-record-expansion! exp-box form expanded)
-                        (od-eval-top-one expanded ns (or outer form) exp-box)))))))
+                        (od-eval-top-one expanded ns (or outer form) exp-box unit)))))))
          ;; Direct compile + execute of one top-level form!
          (else
-          (let* ((cenv (od-capture-compile-env ns form))
+          (let* ((cenv (od-capture-compile-env ns form unit))
                  (max-box (box 0))
                  (ltvs-box (box '()))
                  (res
@@ -4295,10 +4301,11 @@
             (let* ((outer (if (pair? maybe-outer) (car maybe-outer) #f))
                    (exp-box (box '()))
                    (t0 (jolt-mono-nanos))
-                   (r (od-eval-top-one form ns outer exp-box))
+                   (unit (ce-new-form-unit form))
+                   (r (od-eval-top-one form ns outer exp-box unit))
                    (dt (- (jolt-mono-nanos) t0)))
               (jolt-with-mutex od-stats-mu
                 (set! od-time-top-ns (+ od-time-top-ns dt)))
               (if (and (eq? r od-punt) (pair? (unbox exp-box)))
-                  (od-fallback-eval form ns outer exp-box '())
+                  (od-fallback-eval form ns outer exp-box '() unit)
                   r))))))

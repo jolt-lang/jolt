@@ -127,7 +127,7 @@
                  ans)
                hit)))
         ((and (jreify? val) (not (jreify-delegate val)))
-         (or (reify-declares-class? (jreify-protos val) tname) (reify-class-isa? val tname)))
+         (reify-isa? val tname))
         (else #f)))
 ;; A reify's generated class and its ancestors. Keep both yes and no answers
 ;; per class name and graph epoch: a failed test can still reach live instance
@@ -165,13 +165,14 @@
              ;; the class graph: a declared interface's own ancestry answers too
              ;; (IPersistentMap is an Associative is an IPersistentCollection).
              (and (not (retired-own-class? tname val)) (jch-isa? tag tname)))))
-      ((jreify? val) (or (reify-declares-class? (jreify-protos val) tname) (reify-class-isa? val tname)))
+      ((jreify? val) (reify-isa? val tname))
       ((ex-info-map? val) (exception-isa? (ex-info-class val) tname))
       (else (case-string tname val)))))
 
 ;; Does a reify declaring PROTOS answer instance? for class name TNAME? Every
-;; Clojure reify implements IObj/IMeta (it carries metadata); otherwise one of
-;; its declared protocols/interfaces must name the class. A pure function of the
+;; Clojure reify implements IObj/IMeta (it carries metadata), which a proxy does
+;; not, so the answer for those two is 'reify (reify-isa? tells them apart);
+;; otherwise one of its declared protocols/interfaces must name the class. A pure function of the
 ;; two, memoized per interned protocol list (make-reified-delegating) and then
 ;; eq? on the name object (the interned symbol's string, the same each call) — each
 ;; proto-class-match? munges both names, and a reify of seven protocols paid
@@ -182,8 +183,8 @@
          (hit (if inner (hashtable-ref inner tname 'none) 'none)))
     (if (not (eq? hit 'none))
         hit
-        (let ((ans (or (and (member (last-dot tname) '("IObj" "IMeta")) #t)
-                       (and (memp (lambda (p) (proto-class-match? p tname)) protos) #t))))
+        (let ((ans (or (and (memp (lambda (p) (proto-class-match? p tname)) protos) #t)
+                       (and (member (last-dot tname) '("IObj" "IMeta")) 'reify))))
           (jolt-with-mutex jch-cache-mutex
             (let ((t (or (hashtable-ref reify-class-memo protos #f)
                          (let ((t (make-weak-eq-hashtable)))

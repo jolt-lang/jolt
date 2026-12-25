@@ -523,6 +523,9 @@
 (define (rd-iterator-method obj method-name rest)
   (cond ((string=? method-name "hasNext") (rd-iterator-has-next? obj))
         ((string=? method-name "next") (rd-iterator-next obj))
+        ;; no iterator over a persistent collection removes
+        ((and (string=? method-name "remove") (null? rest))
+         (throw-jvm 'UnsupportedOperationException jolt-nil))
         ;; Iterator.forEachRemaining(Consumer): drains what is left
         ((and (string=? method-name "forEachRemaining") (pair? rest))
          (let ((f (car rest)))
@@ -1733,7 +1736,21 @@
                      (let ((i (hashtable-ref (cdr slots) name 'uncached)))
                        (if (eq? i 'uncached) (reify-method-slot-miss slots name) i))
                      (hashtable-ref slots name #f))))
-         (and i (vector-ref (cdr m) i)))))
+         (cond (i (vector-ref (cdr m) i))
+               ;; a reify form's slots are a pair; only a proxy extends a class
+               ((pair? slots) #f)
+               (else (reify-inherited-hook obj name))))))
+;; What a proxy inherits under NAME from an abstract class of clojure.lang, or #f
+;; (java/apersistent-coll.ss; a host that models none answers #f).
+(define reify-inherited-hook (lambda (obj name) #f))
+(define (set-reify-inherited-hook! f) (set! reify-inherited-hook f))
+;; Is reify or proxy X an instance of IFACE: by what it declares, or by what those
+;; extend.
+(define (reify-isa? x iface)
+  (let ((d (reify-declares-class? (jreify-protos x) iface)))
+    (cond ((eq? d #t) #t)
+          ((and d (not (jreify-proxy? x))) #t)
+          (else (reify-class-isa? x iface)))))
 (define (reify-delegate obj) (and (jreify? obj) (jreify-delegate obj)))
 ;; Is X a proxy? One over a class jolt constructs has the base as its delegate;
 ;; one over interfaces alone is known by its class (java/proxy.ss). A reify
@@ -1765,7 +1782,25 @@
 (define (coll-equiv-reify=? c r)
   (if (jrec? c)
       (jrec-equiv=? c r)
-      (and (self-sequential? r) (or (jolt-sequential? c) (jolt-lazyseq? c)) (seq=? c r))))
+      (if (self-sequential? r)
+          (and (or (jolt-sequential? c) (jolt-lazyseq? c)) (seq=? c r))
+          (reify-has-elements? c r))))
+;; APersistentSet.equiv and APersistentMap.equiv ask a java.util.Set or Map for its
+;; size and each of their own elements; a map takes an IPersistentMap only when it
+;; is a MapEquivalence.
+(define (reify-has-elements? c r)
+  (let ((isa? (lambda (iface) (reify-isa? r iface)))
+        (ask (lambda (m . args) (record-method-dispatch r m (if (null? args) jolt-nil (list->cseq args))))))
+    (and (cond ((jolt-set? c) (isa? "java.util.Set"))
+               ((jolt-map? c) (and (isa? "java.util.Map")
+                                   (or (not (isa? "clojure.lang.IPersistentMap")) (isa? "clojure.lang.MapEquivalence"))))
+               (else #f))
+         (eqv? (jnum->exact (ask "size")) (jolt-count c))
+         (for-all (if (jolt-set? c)
+                      (lambda (x) (jolt-truthy? (ask "contains" x)))
+                      (lambda (e) (and (jolt-truthy? (ask "containsKey" (jolt-nth e 0)))
+                                       (jolt=2 (jolt-nth e 1) (ask "get" (jolt-nth e 0))))))
+                  (seq->list (jolt-seq c))))))
 (define (reify-equiv=? a b)
   (cond ((eq? a b) #t)
         ((jolt-nil? a) #f)
@@ -1777,10 +1812,12 @@
         ((jrec? a) (jrec-equiv=? a b))
         (else #f)))
 ;; Claimed only when a side declares something that can answer: a reify that
-;; overrides neither, and is no Sequential, is = only to itself, and leaving it unclaimed keeps it on
+;; overrides neither, and is no Sequential, java.util.Set or Map, is = only to itself, and leaving it unclaimed keeps it on
 ;; the identity hash (jolt-identity-hashed?) instead of the record catch-all.
 (define (reify-declares-eq? x)
-  (and (jreify? x) (or (reify-method-ref x "equals") (reify-method-ref x "equiv") (self-sequential? x)) #t))
+  (and (jreify? x) (or (reify-method-ref x "equals") (reify-method-ref x "equiv") (self-sequential? x)
+                        (reify-isa? x "java.util.Set") (reify-isa? x "java.util.Map"))
+       #t))
 (register-eq-arm! (lambda (a b) (or (reify-declares-eq? a) (reify-declares-eq? b))) reify-equiv=?)
 ;; (get reify k) / (:k reify) routes to a reify's ILookup valAt — clojure.spec.alpha
 ;; reifies fspec/regex specs as clojure.lang.ILookup and reads (:args spec) off them.
@@ -1793,8 +1830,7 @@
             ;; a reify of IPersistentSet: RT.get asks its contains, when there is
             ;; a default to give, and its get
             ((and (reify-method-ref coll "get")
-                  (or (reify-declares-class? (jreify-protos coll) "clojure.lang.IPersistentSet")
-                      (reify-class-isa? coll "clojure.lang.IPersistentSet")))
+                  (reify-isa? coll "clojure.lang.IPersistentSet"))
              (if (or (jolt-nil? d)
                      (jolt-truthy? (jolt-invoke (reify-coll-method coll "clojure.lang.IPersistentSet" "contains") coll k)))
                  (jolt-invoke (reify-method-ref coll "get") coll k)
@@ -1999,7 +2035,7 @@
 ;; jrdesc-derive-ifc); str still routes through its own arm. One that is a
 ;; java.util collection has its arm in java/jutil-coll-views.ss.
 (define (reify-print-shape x)
-  (define (isa? c) (or (reify-declares-class? (jreify-protos x) c) (reify-class-isa? x c)))
+  (define (isa? c) (reify-isa? x c))
   (and (jreify? x)
        (cond ((self-iseq? x) 'seq)
              ((isa? "clojure.lang.IPersistentVector") 'vec)

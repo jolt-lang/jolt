@@ -173,12 +173,15 @@
         (vk-enumerate-extensions pd 0 n ps)
         (boolean (some #(= ext (ffi/ptr->string (+ ps (* 260 %)))) (range cnt)))))))
 
+;; what a driver that is Vulkan over another API lists: MoltenVK
+(def ^:private portability "VK_KHR_portability_subset")
+
 (defn- logical-device [{:keys [pd family]}]
   (ffi/with-arena [a]
     (let [queue (struct! a :u32 2 :ptr 0 :u32 0 :u32 family :u32 1 :ptr (struct! a :f32 1.0))
           bda (struct! a :u32 1000257000 :ptr 0 :u32 1 :u32 0 :u32 0)
           features (ffi/alloc a 220)
-          exts (filterv #(extension? pd %) ["VK_KHR_portability_subset"])]
+          exts (filterv #(extension? pd %) [portability])]
       (ffi/write features :uint32 1 160)
       (out! "vkCreateDevice" :pointer
             #(vk-create-device pd (struct! a :u32 3 :ptr bda :u32 0 :u32 1 :ptr queue :u32 0 :ptr 0
@@ -202,6 +205,40 @@
 (defn- free [dev {:keys [handle memory]}]
   (vk-destroy-buffer dev handle 0)
   (vk-free dev memory 0))
+
+;; MoltenVK has every command buffer use every buffer there is, since a kernel
+;; reaches them by address, so freeing one while any kernel runs loses the device,
+;; whether or not the kernel touches it. There a free waits until nothing runs, and
+;; what is submitted meanwhile waits for the free. Vulkan asks for no such thing,
+;; and other drivers free at once.
+
+(defn- free-waiting!
+  "Free what is waiting, if nothing is running. With the lock held."
+  [{:keys [dev lock running waiting]}]
+  (when (and (zero? @running) (seq @waiting))
+    (run! #(free dev %) @waiting)
+    (reset! waiting [])
+    (.notifyAll ^Object lock)))
+
+(defn- started!
+  "Submit: f makes the call, and what it submitted is running until finished!."
+  [{:keys [lock running waiting]} f]
+  (locking lock
+    (while (seq @waiting) (.wait ^Object lock))
+    (f)
+    (swap! running inc)))
+
+(defn- finished! [{:keys [lock running] :as state}]
+  (locking lock
+    (swap! running dec)
+    (free-waiting! state)))
+
+(defn- release! [{:keys [dev lock waiting portability?] :as state} m]
+  (if portability?
+    (locking lock
+      (swap! waiting conj m)
+      (free-waiting! state))
+    (free dev m)))
 
 (defn- alloc [dev types size]
   (ffi/with-arena [a]
@@ -265,7 +302,7 @@
       (throw (ex-info (str "jolt.gpu: the index range is too large for this device: " [x y z]) {:max-groups max-groups})))
     gs))
 
-(defn- submit [{:keys [dev queue lock idle family layout max-groups]} block items]
+(defn- submit [{:keys [dev queue lock idle family layout max-groups] :as state} block items]
   (let [;; before anything is recorded: a range the device refuses raises here
         sized (mapv #(assoc % :groups (groups (:grid %) (:ndims %) max-groups)) items)
         {:keys [pool cb fence] :as r} (or (locking lock (let [r (peek @idle)] (when r (swap! idle pop)) r))
@@ -293,8 +330,10 @@
             info (struct! a :u32 4 :ptr 0 :u32 0 :ptr 0 :ptr 0 :u32 1 :ptr (struct! a :ptr cb) :u32 0 :ptr 0)]
         (check! "vkResetFences" (vk-reset-fences dev 1 fences))
         ;; a queue takes one caller at a time
-        (check! "vkQueueSubmit" (locking lock (vk-submit queue 1 info fence)))
-        (check! "vkWaitForFences" (vk-wait dev 1 fences 1 0xffffffffffffffff))))
+        (started! state #(check! "vkQueueSubmit" (vk-submit queue 1 info fence)))
+        (try
+          (check! "vkWaitForFences" (vk-wait dev 1 fences 1 0xffffffffffffffff))
+          (finally (finished! state)))))
     (locking lock (swap! idle conj r))
     nil))
 
@@ -314,12 +353,13 @@
                                                          :ptr (struct! a :u32 0x20 :u32 0 :u32 8))
                                             0 %)))
           state {:dev dev :family family :layout layout :max-groups (:max-groups chosen)
-                 :lock (Object.) :idle (atom [])
+                 :lock (Object.) :idle (atom []) :running (atom 0) :waiting (atom [])
+                 :portability? (extension? pd portability)
                  :queue (ffi/with-out [q :pointer] (vk-get-queue dev family 0 q) (ffi/read q :pointer))}
           types (memory-types pd)]
       {:name (:name chosen)
        :backend :vulkan
        :alloc (fn [size] (alloc dev types size))
-       :free (fn [m] (free dev m))
+       :free (fn [m] (release! state m))
        :pipeline (fn [code] (pipeline dev layout code))
        :submit (fn [block items] (submit state block items))})))

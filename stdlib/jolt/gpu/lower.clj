@@ -28,6 +28,8 @@
 (def ^:dynamic *n* nil)         ; name counter
 (def ^:dynamic *facts* nil)     ; range facts, nil for the fully checked copy
 (def ^:dynamic *arrays* nil)    ; array binding id -> [param-index elem]
+(def ^:dynamic *defs* nil)      ; temporary number -> [op arg ...]
+(def ^:dynamic *veil* nil)      ; delay: the atom veil xors with, once asked for
 
 ;; failure codes: jolt.native.rt's where the failure is a region's
 (def codes {:oob 1 :overflow 2 :div-zero 3 :long-range 5 :mod-zero 9 :int-range 20})
@@ -37,7 +39,10 @@
   `(binding [*code* (atom [])] ~@body @*code*))
 (defn- num! [] (swap! *n* inc))
 (defn- def! [t op & args]
-  (let [a [:t (num!) t]] (stmt! (into [:def a op] args)) a))
+  (let [a [:t (num!) t]]
+    (swap! *defs* assoc (second a) (into [op] args))
+    (stmt! (into [:def a op] args))
+    a))
 (defn- var! [t] (let [n (num!)] (swap! *vars* conj [:var n t]) n))
 
 (defn- k [t v] [:k t v])
@@ -339,6 +344,27 @@
             (stmt! [:store arr i v])
             v)))
 
+(defn- veil
+  "What a recur gives long loop variable v, hidden from the shader compiler when
+  v accumulates: v plus something that changes as the loop runs. LLVM replaces
+  the loop that sums its counter with the sum's formula, whose product takes more
+  than 64 bits, and Apple's compiler crashes on that (from Metal's source and from
+  MoltenVK's alike). The zero it is xored with is one only the running kernel
+  knows. A step that is a constant, or was computed before the loop, has a formula
+  that fits and is left as it is: that is the loop's counter."
+  [v a]
+  (letfn [(temp [x] (when (= :t (first x)) (@*defs* (second x))))
+          (v? [x] (= [:load v] (temp x)))
+          ;; the variables are numbered just before the loop's body is
+          (fixed? [x] (or (= :k (first x)) (and (= :t (first x)) (< (second x) v))))
+          (step? [[op x y]] (or (= op :load)
+                                (and (= op :iadd) (or (and (v? x) (fixed? y)) (and (v? y) (fixed? x))))
+                                (and (= op :isub) (v? x) (fixed? y))))
+          (reaches? [x] (and (vector? x) (or (v? x) (and (not (fixed? x)) (boolean (some reaches? (rest (temp x))))))))]
+    (if (or (fixed? a) (step? (temp a)) (not (reaches? a)))
+      a
+      (def! :i64 :ixor a @*veil*))))
+
 (defn- tail
   "Emit node as the rest of a loop's body: a recur sets the loop's variables and
   goes round, a value sets result (when there is one) and leaves."
@@ -349,7 +375,9 @@
     :if (let [c (value (:test node) env)
               branch (fn [n] (block (tail n env vars result)))]
           (stmt! [:if c (branch (:then node)) (branch (:else node))]))
-    :recur (let [as (mapv #(value % env) (:args node))]
+    :recur (let [as (mapv (fn [{:keys [var type]} n]
+                            (let [a (value n env)] (if (= :i64 type) (veil var a) a)))
+                          vars (:args node))]
              ;; every argument is a temporary by now, so the order is free
              (doseq [[{:keys [var type]} a] (map vector vars as)]
                (stmt! [:set var (if (= :f32 type) (as-f32 a) a)]))
@@ -388,7 +416,8 @@
   :arrays [[param-index elem]] :writes :ndims :layout}. fast? leaves out the
   checks the range facts make needless, for calls the guard admits."
   [{:keys [params dims body facts writes]} fast?]
-  (binding [*vars* (atom []) *n* (atom 0) *facts* (when fast? facts)
+  (binding [*vars* (atom []) *n* (atom 0) *facts* (when fast? facts) *defs* (atom {})
+            *veil* (delay [:t (num!) :i64])
             *arrays* (into {} (keep-indexed (fn [i p] (when (ast/array-type? (:type p))
                                                         [(:id p) [i (ast/elem-type (:type p))]])))
                            params)]
@@ -402,5 +431,10 @@
                             (reduce (fn [e [d dim]] (if (:lim dim) (assoc e (:lim dim) (def! :i64 :extent d)) e))
                                     e (map-indexed vector dims)))]
                   (value body env)))]
-      {:vars @*vars* :body code :arrays (vec (sort (vals *arrays*))) :writes writes
-       :ndims (count dims) :layout (block-layout params (count dims))})))
+      {:vars @*vars* :arrays (vec (sort (vals *arrays*))) :writes writes
+       :ndims (count dims) :layout (block-layout params (count dims))
+       ;; an extent is at most Integer/MAX_VALUE, so its top bits are 0
+       :body (if (realized? *veil*)
+               (let [ext [:t (num!) :i64]]
+                 (into [[:def ext :extent 0] [:def @*veil* :shr ext (i64 62)]] code))
+               code)})))
