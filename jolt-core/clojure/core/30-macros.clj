@@ -1383,14 +1383,17 @@
         id (resolve 'jolt.analyzer/objx-pos-id)
         o (when f (f))
         pos (meta form)
+        ;; Its own form tells it apart too: lines count from the top-level
+        ;; form's first (jolt.analyzer/objx-pos-id), so (def a (reify ...)) and
+        ;; (def b (reify ...)) sit at the same position. Two that shared a name
+        ;; would share a class, and its ancestry.
+        hpos (when (map? pos) (assoc pos :jolt.analyzer/form-hash (hash form)))
         nsm (munge (str *ns*))]
     (if (and spell id)
-      ;; a top-level reify's own form tells it apart once lines are relative
-      ;; (jolt.analyzer/objx-pos-id)
-      (str (cond (= o :top) (str nsm "$eval" (id (when (map? pos) (assoc pos :jolt.analyzer/form-hash (hash form)))))
+      (str (cond (= o :top) (str nsm "$eval" (id hpos))
                  (vector? o) (trim-gen-id (spell o))
                  :else nsm)
-           "$reify__" (id pos))
+           "$reify__" (id hpos))
       (str nsm "$reify__" (name (gensym ""))))))
 
 ;; make-reified-at is a fn (clojure.core). The site's SHAPE — its method names and

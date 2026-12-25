@@ -99,6 +99,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The "Duplicate key" error of a set literal, or of a map literal large enough to
   be a hash map, names the element the JVM names.
 
+- **Each `reify` form is a class of its own under `jolt run` and at the REPL.**
+  Two in different top-level forms at the same line and column of their form,
+  such as `(def a (reify ...))` and `(def b (reify ...))`, got one class name, so
+  they were `=` by `class` and the second answered `instance?` for what the first
+  implements.
+
+- **A `reify` of a persistent collection interface is that collection to
+  `vector?`, `map?`, `set?`, `associative?` and the printer**, and one that is
+  `Sequential` is `=` to a vector or seq with the same elements.
+
+- **`ifn?` of a record is false.** It is a map, and not a function.
+
+- **`(get x k nil)` and `(:k x nil)` call `valAt` with the nil.** They called the
+  arity without a default. `(get p k)` of a proxy over `APersistentMap` calls the
+  arity without one; it passed nil.
+
 - `(.repeat "" n)` answers at once. It copied nothing `n` times, so a count of
   a billion took 7 s.
 

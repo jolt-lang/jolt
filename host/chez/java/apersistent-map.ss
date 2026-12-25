@@ -157,8 +157,11 @@
 (define %apm-dissoc2 jolt-dissoc2)
 (set! jolt-dissoc2 (lambda (coll k)
   (if (apm-proxy? coll) (apm-call coll "without" k) (%apm-dissoc2 coll k))))
-;; get is valAt(k, notFound), as RT.get asks an ILookup
-(register-get-arm! apm-proxy? (lambda (x k d) (apm-call x "valAt" k d)))
+;; get is valAt(k), or valAt(k, notFound) given a default, as RT.get asks an
+;; ILookup. An explicit nil default is jolt-get-nil-default's.
+(register-get-arm! apm-proxy?
+  (lambda (x k d)
+    (if (jolt-nil? d) (apm-call x "valAt" k) (apm-call x "valAt" k d))))
 
 ;; (.method proxy …): the proxy's own method, else what APersistentMap writes,
 ;; ahead of the dot-form arm. That arm takes any map? receiver and answers
