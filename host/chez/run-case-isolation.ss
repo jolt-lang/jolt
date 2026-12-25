@@ -21,16 +21,15 @@
                    (when c (set! zj-roots (cons (cons c (var-cell-root c)) zj-roots)))))
                  (hashtable-keys var-table))
 ;; What the atoms of a gate's preloaded namespaces hold (zj-stateful-nses, a list
-;; of namespace names the gate may define). zj-roots puts back which atom a var
+;; of namespace names the gate defines before loading this). zj-roots puts back which atom a var
 ;; names, not what a row left in it: a namespace a row loads is pruned and loads
 ;; fresh for the next one, and a preloaded one has to look the same.
 (define zj-atoms
-  (let ((nses (if (top-level-bound? 'zj-stateful-nses) (top-level-value 'zj-stateful-nses) '())))
-    (fold-left (lambda (acc cr)
-                 (if (and (jolt-atom? (cdr cr)) (member (var-cell-ns (car cr)) nses))
-                     (cons (cons (cdr cr) (jolt-atom-val (cdr cr))) acc)
-                     acc))
-               '() zj-roots)))
+  (fold-left (lambda (acc cr)
+               (if (and (jolt-atom? (cdr cr)) (member (var-cell-ns (car cr)) zj-stateful-nses))
+                   (cons (cons (cdr cr) (jolt-atom-val (cdr cr))) acc)
+                   acc))
+             '() zj-roots))
 (define (zj-snap ht) (let ((h (make-hashtable string-hash string=?)))
   (vector-for-each (lambda (k) (hashtable-set! h k #t)) (hashtable-keys ht)) h))
 (define (zj-prune! ht base) (vector-for-each
