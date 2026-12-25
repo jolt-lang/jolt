@@ -2520,103 +2520,165 @@
             (hashtable-set! fn-class-tags-tbl cls (cons ge tags)))
           tags))))
 
+(define vht-cache (cons -1 #f))
+
+(define (vht-refresh!)
+  (let ((epoch jch-graph-epoch) (v (make-vector 21 #f)))
+    (vector-set! v 20 (make-vector sk-count #f))
+    (jolt-with-mutex
+      jch-cache-mutex
+      (if (fx= epoch jch-graph-epoch)
+          (if (fx= (car vht-cache) epoch)
+              (cdr vht-cache)
+              (begin (set! vht-cache (cons epoch v)) v))
+          v))))
+
+(define-syntax vht-slot
+  (syntax-rules ()
+    ((_ bv idx expr)
+     (or (vector-ref bv idx)
+         (let ((t expr)) (vector-set! bv idx t) t)))))
+
 (define (value-host-tags obj)
-  (cond
-    ((flonum? obj) (jch-tags "java.lang.Double"))
-    ((jfloat? obj) (jch-tags "java.lang.Float"))
-    ((and (number? obj) (exact? obj) (not (integer? obj)))
-     (jch-tags "clojure.lang.Ratio"))
-    ((and (number? obj) (exact? obj) (integer? obj))
-     (if (jolt-bigint-print? obj)
-         (jch-tags-plus
-           "clojure.lang.BigInt"
-           '("java.math.BigInteger" "BigInteger"))
-         (jch-tags-plus
-           "java.lang.Long"
-           '("java.lang.Integer" "Integer"))))
-    ((number? obj) (jch-tags "java.lang.Number"))
-    ((string? obj) (jch-tags "java.lang.String"))
-    ((boolean? obj) (jch-tags "java.lang.Boolean"))
-    ((or (char? obj) (jsurr? obj))
-     (jch-tags "java.lang.Character"))
-    ((keyword? obj) (jch-tags "clojure.lang.Keyword"))
-    ((jolt-symbol? obj) (jch-tags "clojure.lang.Symbol"))
-    ((jolt-map-entry? obj) (jch-tags "clojure.lang.MapEntry"))
-    ((jolt-subvec-view? obj)
-     (jch-tags "clojure.lang.APersistentVector$SubVector"))
-    ((pvec? obj) (jch-tags "clojure.lang.PersistentVector"))
-    ((pmap? obj)
-     (if (pmap-array? obj)
-         (jch-tags "clojure.lang.PersistentArrayMap")
-         (jch-tags "clojure.lang.PersistentHashMap")))
-    ((pset? obj) (jch-tags "clojure.lang.PersistentHashSet"))
-    ((cseq? obj) (jch-tags (cseq-class-name obj)))
-    ((empty-list-t? obj)
-     (jch-tags "clojure.lang.PersistentList$EmptyList"))
-    ((jolt-lazyseq? obj) (jch-tags "clojure.lang.LazySeq"))
-    ((var-cell? obj) (jch-tags "clojure.lang.Var"))
-    ((jclass? obj) '("Class" "java.lang.Class" "Object"))
-    ((and (procedure? obj) (deftype-ctor-tag obj))
-     '("Class" "java.lang.Class" "Object"))
-    ((and (procedure? obj)
-          (or (procedure-class-name-hook obj)
-              (let ((p (hashtable-ref proc-name-tbl obj #f)))
-                (and p (var-fn-class-name (car p) (cdr p)))))) =>
-     fn-class-tags)
-    ((and (jhost? obj) (jhost-value-tags (jhost-tag obj))) =>
-     (lambda (tags) tags))
-    ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'byte))
-     '("[B" "Object"))
-    ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'char))
-     '("[C" "Object"))
-    ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'int))
-     '("[I" "Object"))
-    ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'long))
-     '("[J" "Object"))
-    ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'double))
-     '("[D" "Object"))
-    ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'short))
-     '("[S" "Object"))
-    ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'float))
-     '("[F" "Object"))
-    ((and (jolt-array? obj)
-          (eq? (jolt-array-kind obj) 'boolean))
-     '("[Z" "Object"))
-    ((jolt-array? obj)
-     (let ((k (jolt-array-kind obj)))
-       (if (string? k)
-           (list (na-kind-class-name k) "[Ljava.lang.Object;" "Object")
-           '("[Ljava.lang.Object;" "Object"))))
-    ((regex-t? obj) (jch-tags "java.util.regex.Pattern"))
-    ((matcher-t? obj) (jch-tags "java.util.regex.Matcher"))
-    ((juuid? obj) (jch-tags "java.util.UUID"))
-    ((jinst? obj)
-     (jch-tags
-       (if (jts? obj) "java.sql.Timestamp" "java.util.Date")))
-    ((jbigdec? obj) (jch-tags "java.math.BigDecimal"))
-    ((procedure? obj) (jch-tags "clojure.lang.AFunction"))
-    ((jolt-nil? obj) '("nil"))
-    ((jreify? obj) (jreify-host-tags obj))
-    ((jrec-record? obj)
-     (let* ((tag (jrec-tag obj)) (extra (cddr (jch-tags tag))))
-       (cons
-         (jrec-rtag obj)
-         (if (null? (cdr extra))
-             jrec-record-iface-tags
-             (append
-               (jch-tags-sans-object extra)
-               jrec-record-iface-tags)))))
-    ((jrec? obj)
-     (let ((tag (jrec-tag obj)))
-       (cons (jrec-rtag obj) (cddr (jch-tags tag)))))
-    ((jolt-ex-info-record? obj)
-     (jch-tags (jolt-ex-info-record-class-name obj)))
-    ((jolt-atom? obj) (jch-tags "clojure.lang.Atom"))
-    ((jns? obj) (jch-tags "clojure.lang.Namespace"))
-    ((let ((n (jolt-class-name obj)))
-       (and (string? n) (jch-known-exact? n) n)) =>
-     jch-tags)
-    (else '("Object"))))
+  (let* ((c vht-cache)
+         (bv (if (fx= (car c) jch-graph-epoch)
+                 (cdr c)
+                 (vht-refresh!))))
+    (cond
+      ((flonum? obj)
+       (vht-slot bv 0 (jch-tags "java.lang.Double")))
+      ((jfloat? obj) (vht-slot bv 1 (jch-tags "java.lang.Float")))
+      ((and (number? obj) (exact? obj) (not (integer? obj)))
+       (vht-slot bv 2 (jch-tags "clojure.lang.Ratio")))
+      ((and (number? obj) (exact? obj) (integer? obj))
+       (if (jolt-bigint-print? obj)
+           (vht-slot
+             bv
+             3
+             (jch-tags-plus
+               "clojure.lang.BigInt"
+               '("java.math.BigInteger" "BigInteger")))
+           (vht-slot
+             bv
+             4
+             (jch-tags-plus
+               "java.lang.Long"
+               '("java.lang.Integer" "Integer")))))
+      ((number? obj)
+       (vht-slot bv 5 (jch-tags "java.lang.Number")))
+      ((string? obj)
+       (vht-slot bv 6 (jch-tags "java.lang.String")))
+      ((boolean? obj)
+       (vht-slot bv 7 (jch-tags "java.lang.Boolean")))
+      ((or (char? obj) (jsurr? obj))
+       (vht-slot bv 8 (jch-tags "java.lang.Character")))
+      ((keyword? obj)
+       (vht-slot bv 9 (jch-tags "clojure.lang.Keyword")))
+      ((jolt-symbol? obj)
+       (vht-slot bv 10 (jch-tags "clojure.lang.Symbol")))
+      ((jolt-map-entry? obj)
+       (vht-slot bv 11 (jch-tags "clojure.lang.MapEntry")))
+      ((jolt-subvec-view? obj)
+       (vht-slot
+         bv
+         12
+         (jch-tags "clojure.lang.APersistentVector$SubVector")))
+      ((pvec? obj)
+       (vht-slot bv 13 (jch-tags "clojure.lang.PersistentVector")))
+      ((pmap? obj)
+       (if (pmap-array? obj)
+           (vht-slot
+             bv
+             14
+             (jch-tags "clojure.lang.PersistentArrayMap"))
+           (vht-slot
+             bv
+             15
+             (jch-tags "clojure.lang.PersistentHashMap"))))
+      ((pset? obj)
+       (vht-slot
+         bv
+         16
+         (jch-tags "clojure.lang.PersistentHashSet")))
+      ((cseq? obj)
+       (let* ((k (cseq-kind obj))
+              (cv (vector-ref bv 20))
+              (ts (vector-ref cv k)))
+         (or ts
+             (let ((t (jch-tags (cseq-class-name obj))))
+               (vector-set! cv k t)
+               t))))
+      ((empty-list-t? obj)
+       (vht-slot
+         bv
+         17
+         (jch-tags "clojure.lang.PersistentList$EmptyList")))
+      ((jolt-lazyseq? obj)
+       (vht-slot bv 18 (jch-tags "clojure.lang.LazySeq")))
+      ((var-cell? obj)
+       (vht-slot bv 19 (jch-tags "clojure.lang.Var")))
+      ((jclass? obj) '("Class" "java.lang.Class" "Object"))
+      ((and (procedure? obj) (deftype-ctor-tag obj))
+       '("Class" "java.lang.Class" "Object"))
+      ((and (procedure? obj)
+            (or (procedure-class-name-hook obj)
+                (let ((p (hashtable-ref proc-name-tbl obj #f)))
+                  (and p (var-fn-class-name (car p) (cdr p)))))) =>
+       fn-class-tags)
+      ((and (jhost? obj) (jhost-value-tags (jhost-tag obj))) =>
+       (lambda (tags) tags))
+      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'byte))
+       '("[B" "Object"))
+      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'char))
+       '("[C" "Object"))
+      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'int))
+       '("[I" "Object"))
+      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'long))
+       '("[J" "Object"))
+      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'double))
+       '("[D" "Object"))
+      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'short))
+       '("[S" "Object"))
+      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'float))
+       '("[F" "Object"))
+      ((and (jolt-array? obj)
+            (eq? (jolt-array-kind obj) 'boolean))
+       '("[Z" "Object"))
+      ((jolt-array? obj)
+       (let ((k (jolt-array-kind obj)))
+         (if (string? k)
+             (list (na-kind-class-name k) "[Ljava.lang.Object;" "Object")
+             '("[Ljava.lang.Object;" "Object"))))
+      ((regex-t? obj) (jch-tags "java.util.regex.Pattern"))
+      ((matcher-t? obj) (jch-tags "java.util.regex.Matcher"))
+      ((juuid? obj) (jch-tags "java.util.UUID"))
+      ((jinst? obj)
+       (jch-tags
+         (if (jts? obj) "java.sql.Timestamp" "java.util.Date")))
+      ((jbigdec? obj) (jch-tags "java.math.BigDecimal"))
+      ((procedure? obj) (jch-tags "clojure.lang.AFunction"))
+      ((jolt-nil? obj) '("nil"))
+      ((jreify? obj) (jreify-host-tags obj))
+      ((jrec-record? obj)
+       (let* ((tag (jrec-tag obj)) (extra (cddr (jch-tags tag))))
+         (cons
+           (jrec-rtag obj)
+           (if (null? (cdr extra))
+               jrec-record-iface-tags
+               (append
+                 (jch-tags-sans-object extra)
+                 jrec-record-iface-tags)))))
+      ((jrec? obj)
+       (let ((tag (jrec-tag obj)))
+         (cons (jrec-rtag obj) (cddr (jch-tags tag)))))
+      ((jolt-ex-info-record? obj)
+       (jch-tags (jolt-ex-info-record-class-name obj)))
+      ((jolt-atom? obj) (jch-tags "clojure.lang.Atom"))
+      ((jns? obj) (jch-tags "clojure.lang.Namespace"))
+      ((let ((n (jolt-class-name obj)))
+         (and (string? n) (jch-known-exact? n) n)) =>
+       jch-tags)
+      (else '("Object")))))
 
 (define (jrec-assoc-entries r ext)
   (let loop ((s (jolt-seq ext)) (r r))
@@ -4770,6 +4832,8 @@
     ((string=? name "count") (list (jolt-count obj)))
     ((and (string=? name "seq") (null? args))
      (list (jolt-seq obj)))
+    ((string=? name "iterator")
+     (list (rd-collection-iterator obj)))
     ((string=? name "nth")
      (dot-coll-has! obj name args '(vec))
      (list (apply jolt-nth obj args)))
@@ -4851,8 +4915,6 @@
      (list (apply jolt-hash-set (seq->list (jolt-seq obj)))))
     ((and (jolt-map? obj) (string=? name "entrySet"))
      (list (jolt-seq obj)))
-    ((string=? name "iterator")
-     (list (rd-collection-iterator obj)))
     ((and (string=? name "spliterator")
           persistent-spliterator-hook)
      (list (persistent-spliterator-hook obj)))
