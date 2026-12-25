@@ -5699,6 +5699,21 @@
   {:suite "proxy" :label "a proxied APersistentSet has the set's methods over the map it was given or its own"
    :expr "(let [z (proxy [clojure.lang.APersistentSet] [nil]) s (proxy [clojure.lang.APersistentSet] [nil] (count [] 2) (contains [x] (contains? #{1 2} x)) (seq [] (seq [1 2])) (iterator [] (.iterator [1 2])) (get [x] (when (#{1 2} x) x)))] [(= #{1 2} s) (= s #{1 2}) (= s #{1 3}) (s 1) (s 9) (contains? s 2) (.containsAll s [1 2]) (.size s) (= (hash s) (hash #{1 2})) (set? s) (pr-str s) (instance? clojure.lang.IPersistentSet z)])"
    :expected "[true true false 1 nil true true 2 true true \"#{1 2}\" true]"}
+  {:suite "proxy" :label "APersistentVector caches each inherited hash per instance and walks nth in order"
+   :expr "(let [seen (atom []) make (fn [v] (proxy [clojure.lang.APersistentVector] [] (count [] (count v)) (nth [i] (swap! seen conj i) (nth v i)))) v [1 nil :x] p (make v) q (make [2])] [(= (hash v) (hash p) (.hasheq p) (hash p)) @seen (= (.hashCode v) (.hashCode p) (.hashCode p)) @seen (= (hash q) (hash [2])) (get (hash-map p :ok) v) (get (hash-map v :ok) p)])"
+   :expected "[true [0 1 2] true [0 1 2 0 1 2] true :ok :ok]"}
+  {:suite "proxy" :label "APersistentSet hasheq walks iterator once and hashCode walks seq once"
+   :expr "(let [calls (atom []) it (.iterator [1 2]) s (proxy [clojure.lang.APersistentSet] [nil] (iterator [] (swap! calls conj :iterator) it) (seq [] (swap! calls conj :seq) (seq [7 8])))] [(= (hash #{1 2}) (hash s) (.hasheq s)) (= (.hashCode #{7 8}) (.hashCode s) (.hashCode s)) @calls (.hasNext it)])"
+   :expected "[true true [:iterator :seq] false]"}
+  {:suite "proxy" :label "hash overrides run on every call and leave the other inherited hash alone"
+   :expr "(let [n (atom 0) p (proxy [clojure.lang.APersistentVector] [] (count [] 1) (nth [i] 2) (hashCode [] (swap! n inc))) s (proxy [clojure.lang.APersistentSet] [{3 3}] (hasheq [] (swap! n inc)))] [(= (hash [2]) (hash p)) (.hashCode p) (.hashCode p) (hash s) (.hasheq s) (= (.hashCode #{3}) (.hashCode s))])"
+   :expected "[true 1 2 3 4 true]"}
+  {:suite "proxy" :label "zero is uncached and a cached hash does not decide equality"
+   :expr "(let [x (atom 0) s (proxy [clojure.lang.APersistentSet] [nil] (seq [] (seq [@x]))) p (proxy [clojure.lang.APersistentVector] [] (count [] 1) (nth [i] @x)) h (hash p) z (.hashCode s)] (reset! x 7) [z (.hashCode s) (= h (hash p)) (.hashCode p) (= p [7]) (= [7] p) (= p [0])])"
+   :expected "[0 7 true 38 true true false]"}
+  {:suite "proxy" :label "a failed hash is retried and a set with no backing map needs its own iterator"
+   :expr "(let [n (atom 0) p (proxy [clojure.lang.APersistentVector] [] (count [] 1) (nth [i] (when (= 1 (swap! n inc)) (throw (IllegalStateException.))) 9)) s (proxy [clojure.lang.APersistentSet] [nil] (seq [] (seq [2])))] [(try (hash p) (catch IllegalStateException _ :failed)) (= (hash [9]) (hash p) (hash p)) @n (.hashCode s) (try (hash s) (catch NullPointerException _ :no-map))])"
+   :expected "[:failed true 2 2 :no-map]"}
   {:suite "proxy" :label "an override wins over the inherited method"
    :expr "(let [q (proxy [clojure.lang.APersistentVector clojure.lang.IObj] [] (count [] 2) (nth [i] (inc i)) (meta [] {:m 1}) (withMeta [m] [:wm m]) (toString [] \"Q\") (invoke [& a] (vec a)) (peek [] :top))] [(meta q) (with-meta q {:x 1}) (str q) (q 1 2 3) (peek q) (first q)])"
    :expected "[{:m 1} [:wm {:x 1}] \"Q\" [1 2 3] :top 1]"}
