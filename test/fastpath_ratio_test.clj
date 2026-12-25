@@ -281,7 +281,9 @@
 ;;                      thunk closing over every free variable of the body. The
 ;;                      body runs in place now behind a one-shot escape (rt.ss
 ;;                      jolt-guard-body): 2.59 -> 1.31 for twenty nested tries
-;;                      under 200 frames against the bare recursion.
+;;                      under 200 frames against the bare recursion. The time
+;;                      varies too much by CPU to judge, so it is reported and
+;;                      try-deep-alloc judges the allocation.
 ;;
 ;;   dyn-read-deep      a read of a dynamic var that has ever been bound walked
 ;;                      every binding frame on the thread to its binding, and a
@@ -498,6 +500,15 @@
 ;; out-of-line helper it reaches, what it allocates. These answers do not move
 ;; with the machine, so they need no ceiling slack and no re-measure.
 (def ^:private scheme (fn [s] (jolt.host/scheme-eval-string s)))
+
+(defn- report!
+  "Print the ratio of SLOW-ARM to FAST-ARM without judging it, for a reading
+   that varies by CPU more than a regression would move it. A check! beside it
+   has to hold the property."
+  [label fast-arm slow-arm]
+  (when (judged? label)
+    (let [[f s] (best-of-pair samples fast-arm slow-arm)]
+      (println (format "  %-18s ratio %6.2f  (not judged)" label (/ s (max f 0.05)))))))
 
 (defn- check!
   "Record a failure under LABEL unless OK?. DETAIL says what was seen."
@@ -1218,12 +1229,13 @@
   ;; under a deep stack paid for the stack, and one in a big fn for its free
   ;; variables. Twenty nested tries under 200 frames, against the same
   ;; recursion without them.
-  (judge! "try-deep"
-          #(dotimes [_ 20000] (gate-under 200 (fn [] (gate-rec 20))))
-          #(dotimes [_ 20000] (gate-under 200 (fn [] (gate-rec-try 20))))
-          ;; x86 CI read up to 2.18 (2026-11), so 2.6; guard reads ~4.7 there
-          2.6)
-  ;; ...and by what a try allocates under that stack: ~220 bytes each, where the
+  ;; The time is only reported. An AMD EPYC 9V45 reads 3.4-3.9 with the fast path
+  ;; taken where five other x86 CPUs read 1.7-1.9 (CI, 2026-12-24), and guard
+  ;; reads ~4.7, so no ceiling clears the one and catches the other.
+  (report! "try-deep"
+           #(dotimes [_ 20000] (gate-under 200 (fn [] (gate-rec 20))))
+           #(dotimes [_ 20000] (gate-under 200 (fn [] (gate-rec-try 20)))))
+  ;; What is judged is what a try allocates under that stack: ~220 bytes each, where the
   ;; R6RS guard's continuation took ~4500 (macOS arm64, 2026-11). Read from a
   ;; fresh collection, smallest of three: without the collect the same binary
   ;; read ~970 for a stretch after the earlier rows (stack segments they left).
