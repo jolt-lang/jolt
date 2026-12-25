@@ -241,7 +241,7 @@
          ([x y z & args] (boolean (and (epn x y z)
                                        (every? #(every? % args) ps))))))))
 
-;; Native (natives-seq.ss core-some): direct index walk on pvec, seq walk
+;; Native (natives-seq.ss core-some): index vectors and strings, seq walk
 ;; elsewhere, avoiding an inner closure and reduced box per call.
 (def some jolt.host/some)
 
