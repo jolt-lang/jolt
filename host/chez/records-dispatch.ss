@@ -10,14 +10,14 @@
 ;; dot-dispatch fallback used by emit for (.method record args): find the method
 ;; in ANY protocol the record's type implements.
 ;; java.util.Iterator over a jolt seqable: (.iterator coll) returns a jiterator
-;; holding a mutable cursor; (.hasNext it)/(.next it) walk it. Plain persistent
-;; vectors use a (index . pvec) pair cursor to index directly via pvec-nth-in-range
+;; holding a mutable cursor; (.hasNext it)/(.next it) walk it. Persistent vectors
+;; including subvecs use a (index . pvec) pair cursor to index directly via pvec-nth-in-range
 ;; without allocating seq cells (a pair rather than a vector so it never collides
 ;; with Gambit's vector-backed records); other seqables hold a seq cursor.
 ;; hiccup/compiler's run! loop iterates collections this way.
 (define-record-type jiterator (fields (mutable cur)) (nongenerative jolt-iterator-v1))
 (define (rd-collection-iterator obj)
-  (if (and (pvec? obj) (not (jolt-subvec-view? obj)))
+  (if (pvec? obj)
       (let ((n (pvec-cnt obj)))
         (if (fx> n 0)
             (make-jiterator (cons 0 obj))

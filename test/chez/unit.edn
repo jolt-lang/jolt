@@ -5786,6 +5786,15 @@
   {:suite "checked-map" :label "createWithCheck detects duplicates across wide keyword maps (bloom path) and mixed-key promotion"
    :expr "(let [ks (mapv #(keyword (str \"f\" %)) (range 64)) dup-end (object-array (conj (vec (mapcat (fn [k] [k 1]) ks)) :f0 2)) dup-mid (object-array (mapcat (fn [i] [(keyword (str \"f\" (if (= i 33) 5 i))) i]) (range 40))) mixed-early (object-array (into [:a 1 :b 2 3 :c] (mapcat (fn [i] [(keyword (str \"k\" i)) i]) (range 10)))) mixed-late (object-array (into (vec (mapcat (fn [i] [(keyword (str \"k\" i)) i]) (range 9))) [99 :v]))] [(try (clojure.lang.PersistentArrayMap/createWithCheck dup-end) :ok (catch IllegalArgumentException e (ex-message e))) (try (clojure.lang.PersistentArrayMap/createWithCheck dup-mid) :ok (catch IllegalArgumentException e (ex-message e))) (count (clojure.lang.PersistentArrayMap/createWithCheck mixed-early)) (count (clojure.lang.PersistentArrayMap/createWithCheck mixed-late))])"
    :expected "[\"Duplicate key: :f0\" \"Duplicate key: :f5\" 13 10]"}
+  {:suite "reify" :label "polymorphic instance? site caches 12+ distinct reify kinds and invalidates on protocol redefinition"
+   :expr "(do (defprotocol PInstPoly (pip [this])) (defprotocol PInstOther (pio [this])) (defn check-pip [x] (instance? user.PInstPoly x)) (let [rs [(reify PInstPoly (pip [_] 0)) (reify PInstPoly (pip [_] 1)) (reify PInstPoly (pip [_] 2)) (reify PInstPoly (pip [_] 3)) (reify PInstPoly (pip [_] 4)) (reify PInstPoly (pip [_] 5)) (reify PInstPoly (pip [_] 6)) (reify PInstPoly (pip [_] 7)) (reify PInstPoly (pip [_] 8)) (reify PInstPoly (pip [_] 9)) (reify PInstOther (pio [_] 10)) (reify PInstOther (pio [_] 11)) :kw [1] nil] r1 (mapv check-pip rs) r2 (mapv check-pip rs)] (defprotocol PInstPoly (pip [this])) [(every? true? (subvec r1 0 10)) (every? false? (subvec r1 10)) (= r1 r2) (check-pip (first rs))]))"
+   :expected "[true true true false]"}
+  {:suite "collections" :label "subvec iterator walks elements in order, supports iterator-seq, and handles empty subvecs"
+   :expr "(let [sv (subvec [10 20 30 40 50] 1 4) it (.iterator sv) empty-it (.iterator (subvec [1 2] 1 1)) out (loop [acc []] (if (.hasNext it) (recur (conj acc (.next it))) acc))] [out (.hasNext it) (.hasNext empty-it) (vec (iterator-seq (.iterator sv))) (try (.next empty-it) :ok (catch java.util.NoSuchElementException _ :exhausted))])"
+   :expected "[[20 30 40] false false [20 30 40] :exhausted]"}
+  {:suite "collections" :label "HashMap keyword lookups distinguish unequal keywords and missing keys"
+   :expr "(let [m (java.util.HashMap. 16 0.75)] (doseq [i (range 40)] (.put m (keyword (str \"k\" i)) i)) [(.get m :k0) (.get m :k39) (.get m :missing) (.get m \"k0\") (.size m)])"
+   :expected "[0 39 nil nil 40]"}
  ;; the gate preloads jolt.deps (run-unit.ss); what one row leaves in its atoms
  ;; must not reach the next
  {:suite "harness" :label "a row may change a preloaded namespace's atom" :expr "(require 'jolt.deps) (count (swap! @#'jolt.deps/installed-provides conj :left-behind))" :expected "1"}

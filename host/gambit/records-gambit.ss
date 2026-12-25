@@ -3736,7 +3736,7 @@
   (nongenerative jolt-iterator-v1))
 
 (define (rd-collection-iterator obj)
-  (if (and (pvec? obj) (not (jolt-subvec-view? obj)))
+  (if (pvec? obj)
       (let ((n (pvec-cnt obj)))
         (if (fx> n 0)
             (make-jiterator (cons 0 obj))

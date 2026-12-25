@@ -1277,7 +1277,9 @@
 ;; (replikativ/spindel#489). java.util.Hashtable asks the stored key
 ;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss).
 (define (hm-key=? stored probe)
-  (or (eq? stored probe) (objects-equals? probe stored)))
+  (or (eq? stored probe)
+      (and (not (and (keyword-t? probe) (keyword-t? stored)))
+           (objects-equals? probe stored))))
 (define (hm-tbl self) (vector-ref (jhost-state self) 0))
 ;; insertion order for iteration (seq/keySet/values/entrySet render
 ;; deterministically; the JVM's hash order is arbitrary, insertion order is the
