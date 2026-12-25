@@ -649,6 +649,18 @@
 ;; fallback (zero cost when JOLT_ON_DEMAND is unset) or a box containing a list
 ;; of #(raw-form norm-form-or-#f expansion) entries.
 (define hc-replay-expansions (make-thread-parameter #f))
+;; The constants an on-demand fn already made, while the compiler takes it over
+;; (ondemand.ss od-tier-compile): #(form local used?) for each, where LOCAL names a
+;; parameter the constant is passed in. The analyzer reads FORM, by eq?, as that
+;; local, so compiled code answers the object on-demand code did. '() otherwise.
+(define hc-replay-consts (make-thread-parameter '()))
+(define (hc-replayed-const form)
+  (let loop ((bs (hc-replay-consts)))
+    (cond ((null? bs) jolt-nil)
+          ((eq? (vector-ref (car bs) 0) form)
+           (vector-set! (car bs) 2 #t)
+           (vector-ref (car bs) 1))
+          (else (loop (cdr bs))))))
 (define (hc-replay-pop! rb form)
   (let ((xs0 (unbox rb)))
     (let loop ((xs xs0) (rev '()))
@@ -1736,6 +1748,7 @@
   (def-var! "jolt.host" "form-sym-ns" hc-sym-ns)
   (def-var! "jolt.host" "form-sym-meta" hc-sym-meta)
   (def-var! "jolt.host" "form-coll-meta" hc-coll-meta)
+  (def-var! "jolt.host" "form-replayed-const" hc-replayed-const)
   (def-var! "jolt.host" "form-list?" hc-list?)
   (def-var! "jolt.host" "form-vec?" hc-vec?)
   (def-var! "jolt.host" "form-map?" hc-map?)

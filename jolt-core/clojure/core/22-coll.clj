@@ -33,8 +33,8 @@
       (when (contains? m k) (jolt.host/map-entry k (get m k))))
     ;; a java.util.Map has no Clojure key object to preserve, and neither does a
     ;; transient (the JVM's TransientHashMap.entryAt mints from the probe key too).
-    ;; The transient test goes first: it is a few field reads, while a transient
-    ;; has no instance? kind key, so the Map check walks every arm (~1 us). Either
+    ;; The transient test goes first: it is a few field reads, while the Map check
+    ;; asks a library's instance checks each time once one is registered. Either
     ;; order gives the same answer -- the clauses are or'd and neither throws.
     (or (jolt.host/transient-associative? m)
         (instance-check java.util.Map m))

@@ -1343,9 +1343,14 @@
                         (begin (put-char! #\]) #t)
                         (begin
                           (unless first? (put-char! #\,))
-                          (if (emit-val! (seq-first cur))
-                              (loop (seq-step cur) #f)
-                              #f))))))))
+                          (if write-fallback
+                              ;; the encoder's order: write-array takes the next
+                              ;; cell before it writes this element, and here the
+                              ;; element's callbacks can see which came first
+                              (let* ((x (seq-first cur)) (nxt (seq-step cur)))
+                                (and (emit-val! x) (loop nxt #f)))
+                              (and (emit-val! (seq-first cur))
+                                   (loop (seq-step cur) #f))))))))))
 
         ;; Emit a supported value; returns #t on success or #f on bailout.
         (define (emit-default-val! x)
@@ -1467,8 +1472,7 @@
                   (emit-hooked-val! out-val)))))
 
         ;; Once callbacks run, falling back must continue at the current value.
-        ;; Lazy seqs go through write-array, which realizes next before writing
-        ;; the current element. Protocol extensions can change inside a callback.
+        ;; Protocol extensions can change inside a callback.
         (define (emit-hooked-val! x)
           (cond
             ((and (or (fx=? dw-epoch jolt-proto-epoch)
@@ -1478,7 +1482,6 @@
                          (walk-pmap-kv x emit-hooked-entry! #f)
                          (put-char! #\})
                          #t)
-                        ((or (jolt-lazyseq? x) (cseq? x)) #f)
                         (else (emit-default-val! x))))
              #t)
             (else

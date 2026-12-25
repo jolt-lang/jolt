@@ -20,6 +20,16 @@
 (vector-for-each (lambda (k) (let ((c (hashtable-ref var-table k #f)))
                    (when c (set! zj-roots (cons (cons c (var-cell-root c)) zj-roots)))))
                  (hashtable-keys var-table))
+;; What the atoms of a gate's preloaded namespaces hold (zj-stateful-nses, a list
+;; of namespace names the gate defines before loading this). zj-roots puts back which atom a var
+;; names, not what a row left in it: a namespace a row loads is pruned and loads
+;; fresh for the next one, and a preloaded one has to look the same.
+(define zj-atoms
+  (fold-left (lambda (acc cr)
+               (if (and (jolt-atom? (cdr cr)) (member (var-cell-ns (car cr)) zj-stateful-nses))
+                   (cons (cons (cdr cr) (jolt-atom-val (cdr cr))) acc)
+                   acc))
+             '() zj-roots))
 (define (zj-snap ht) (let ((h (make-hashtable string-hash string=?)))
   (vector-for-each (lambda (k) (hashtable-set! h k #t)) (hashtable-keys ht)) h))
 (define (zj-prune! ht base) (vector-for-each
@@ -42,6 +52,7 @@
   (rebuild-ns-cells-index!)   ; the prune bypassed the ns->cells buckets (rt.ss)
   (for-each (lambda (cr) (unless (eq? (var-cell-root (car cr)) (cdr cr))
                            (var-root-set! (car cr) (cdr cr)))) zj-roots)   ; through the linked setter (rt.ss), or a core fn a case altered stays patched for direct callers
+  (for-each (lambda (av) (jolt-atom-val-set! (car av) (cdr av))) zj-atoms)
   (jolt-with-mutex ns-registry-mu (zj-prune! ns-registry zj-ns-base))  ; same rule as var-table (ns.ss)
   ; the protocol tree AND its by-method index, through the one entry
   ; point that keeps them in step (protocols.ss)

@@ -20,8 +20,8 @@
 ;;   cap     capacity() — java.lang.AbstractStringBuilder's number, by its rules
 ;;           (16 by default, length + 16 from a String, (max needed (+ (* 2 old) 2))
 ;;           when an edit outgrows it), kept as arithmetic
-;;   hi      a high surrogate unit appended last, as (its U+FFFD piece . unit),
-;;           for a low unit to complete, or #f (see %sb-append-unit!)
+;;   hi      a high surrogate unit appended, as (its index . unit), for a low
+;;           unit appended next to complete, or #f (see %sb-append-unit!)
 ;;
 ;; An append conses its piece onto pend and copies nothing. Chez strings are four
 ;; bytes a char, and a buffer that copied each piece in, grew by copying, and
@@ -108,10 +108,11 @@
       (vector-set! st 6 n))))
 (define-syntax %sb-flushed
   (syntax-rules () ((_ st) (unless (null? (vector-ref st 5)) (%sb-flush! st)))))
-;; The new length after an edit in place, which runs flushed: all of it is in buf.
+;; The length after an edit in place, which runs flushed: all of it is in buf.
 (define (%sb-set-length! st n)
   (vector-set! st 1 n)
   (vector-set! st 6 n)
+  (vector-set! st 8 #f)
   (sb-wrote! st))
 ;; ensureCapacityInternal for an edit in place: flushed, with room for min.
 (define (%sb-ensure! st min)
@@ -137,12 +138,9 @@
         (let ((fl (vector-ref st 6)))
           (if (and (fx=? fl 0) (null? (cdr pend)) (string? (car pend)))
               ;; Single pending immutable string with nothing flushed in buf:
-              ;; return it directly without allocating a copy. Clear slot 8 so a
-              ;; lone high surrogate cannot retroactively pair with a later low
-              ;; surrogate after toString.
+              ;; return it directly without allocating a copy.
               (let ((out (car pend)))
                 (vector-set! st 3 out)
-                (vector-set! st 8 #f)
                 out)
               (let ((out (make-string n #\nul)))
                 (unless (fx=? fl 0)
@@ -154,7 +152,6 @@
                 ;; toString copies it as one block instead of walking every piece again.
                 (vector-set! st 5 (list out))
                 (vector-set! st 6 0)
-                (vector-set! st 8 #f)
                 out))))))
 (define-syntax %sb-str
   (syntax-rules () ((_ st) (let ((s st)) (or (vector-ref s 3) (%sb-materialize! s))))))
@@ -205,27 +202,23 @@
        (cond ((string? piece) (%sb-push! st piece (string-length piece)))
              ((char? piece) (%sb-push! st piece 1))
              (else (%sb-append-unit! st piece)))))))
-;; A high unit goes in as U+FFFD, the lone half it is so far, and slot 8 keeps
-;; that one-char piece with the unit. A low unit appended while that piece is
-;; still the newest one (nothing appended, flushed or read out since) replaces
-;; it with the astral character the two spell, as the JVM's builder holds them;
-;; any other unit stays U+FFFD. The builder's text is code points, so its
-;; length counts the pair as one.
+;; A high unit goes in as U+FFFD, the lone half it is so far, and slot 8 keeps its
+;; index with the unit. A low unit appended right after it, whether or not the
+;; text was read out in between, replaces it with the astral character the two
+;; spell, as the JVM's builder holds them; any other unit stays U+FFFD. An append
+;; makes slot 8 stale by the length, an edit in place clears it. The builder's
+;; text is code points, so its length counts the pair as one.
 (define (%sb-append-unit! st u)
-  (let ((h (vector-ref st 8)) (pend (vector-ref st 5)))
-    (vector-set! st 8 #f)
+  (let ((h (vector-ref st 8)) (n (vector-ref st 1)))
     (cond
       ((jsurr-high? u)
-       ;; pending, never in place: a low unit pairs with this piece by finding
-       ;; it at the head of pend
-       (let ((f (string jolt-replacement-char)) (nn (fx+ (vector-ref st 1) 1)))
-         (when (fx>? nn (vector-ref st 7)) (%sb-grow-cap! st nn))
-         (vector-set! st 5 (cons f pend))
-         (vector-set! st 1 nn)
-         (sb-wrote! st)
-         (vector-set! st 8 (cons f (jsurr-unit u)))))
-      ((and h (jsurr-low? u) (pair? pend) (eq? (car pend) (car h)))
-       (set-car! pend (surrogates->char (cdr h) (jsurr-unit u)))
+       (%sb-push! st jolt-replacement-char 1)
+       (vector-set! st 8 (cons n (jsurr-unit u))))
+      ((and h (jsurr-low? u) (fx=? n (fx+ (car h) 1)))
+       ;; in buf, which no String shares
+       (%sb-flushed st)
+       (string-set! (vector-ref st 0) (car h) (surrogates->char (cdr h) (jsurr-unit u)))
+       (vector-set! st 8 #f)
        (sb-wrote! st))
       (else (%sb-push! st jolt-replacement-char 1)))))
 ;; Replace buf[s, e) with piece, in place: the one primitive insert, delete,
@@ -492,7 +485,7 @@
                                 (sb-check-index i (vector-ref st 1))
                                 (%sb-flushed st)
                                 (string-set! (vector-ref st 0) i c)
-                                (sb-wrote! st))))
+                                (%sb-set-length! st (vector-ref st 1)))))
                           jolt-nil))
       (cons "deleteCharAt" (lambda (self i)
                              (guard (st self)
@@ -557,7 +550,7 @@
                                   (string-set! buf i (string-ref buf j))
                                   (string-set! buf j c)
                                   (loop (fx+ i 1) (fx- j 1)))))
-                            (sb-wrote! st)))
+                            (%sb-set-length! st n)))
                         self))))))
 
 (register-class-ctor! "StringBuilder"

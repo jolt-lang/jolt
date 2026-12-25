@@ -105,28 +105,27 @@
   (check-eq "surrogate pair before toString codePointAt" (.codePointAt sb 0) 0x1F600)
   (check-eq "surrogate pair before toString string" (.toString sb) "\uD83D\uDE00"))
 
-;; Lone high surrogate followed by toString, THEN low surrogate: MUST NOT retroactively pair!
+;; ...and across a read of the text in between, as on the JVM, whose builder holds
+;; the two units. A String read before stays as it was; an edit or an append
+;; between the two leaves each a lone half.
 (let [hi (char 0xD83D)
       lo (char 0xDE00)
-      sb (StringBuilder.)]
-  (.append sb hi)
-  (let [s1 (.toString sb)]
-    (check-eq "lone high surrogate toString" s1 "\uFFFD")
-    (.append sb lo)
-    (let [s2 (.toString sb)]
-      (check-eq "lone high then toString then low does NOT pair (length)" (.length sb) 2)
-      (check-eq "lone high then toString then low does NOT pair (string)" s2 "\uFFFD\uFFFD")
-      (check-eq "earlier toString result unchanged" s1 "\uFFFD"))))
-
-;; Lone high surrogate with prefix, then toString, then low surrogate
-(let [hi (char 0xD83D)
-      lo (char 0xDE00)
-      sb (doto (StringBuilder.) (.append "a") (.append hi))
-      s1 (.toString sb)]
-  (check-eq "prefixed lone high surrogate toString" s1 "a\uFFFD")
-  (.append sb lo)
-  (check-eq "prefixed lone high then toString then low does NOT pair"
-            (.toString sb) "a\uFFFD\uFFFD"))
+      run (fn [prefix between]
+            (let [sb (StringBuilder.)]
+              (when prefix (.append sb prefix))
+              (.append sb hi)
+              (let [r (between sb)]
+                (.append sb lo)
+                [r (.toString sb) (.length sb)])))]
+  (check-eq "pair across toString" (run nil #(.toString %)) ["\uFFFD" "\uD83D\uDE00" 1])
+  (check-eq "pair across toString, prefixed" (run "ab" #(.toString %)) ["ab\uFFFD" "ab\uD83D\uDE00" 3])
+  (check-eq "pair across charAt" (run "ab" #(.charAt % 0)) [\a "ab\uD83D\uDE00" 3])
+  (check-eq "pair across two toStrings" (run "a" #(do (.toString %) (.toString %)))
+            ["a\uFFFD" "a\uD83D\uDE00" 2])
+  (check-eq "setCharAt over the high half" (run nil #(.setCharAt % 0 \a)) [nil "a\uFFFD" 2])
+  (check-eq "delete and refill to the same length"
+            (run nil #(do (.setLength % 0) (.append % "x") nil)) [nil "x\uFFFD" 2])
+  (check-eq "append between" (run nil #(do (.append % "x") nil)) [nil "\uFFFDx\uFFFD" 3]))
 
 ;; StringBuffer & StringWriter
 (let [buf (StringBuffer.)]

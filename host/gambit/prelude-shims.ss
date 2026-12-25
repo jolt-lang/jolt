@@ -303,6 +303,11 @@
       (make-table test: eq?)
       (make-jht hash-fn equiv (make-table test: eq?) 0)))
 (define (make-eqv-hashtable . rest) (make-jht eqv?-hash eqv? (make-table test: eq?) 0))
+;; Chez's ephemeron table under a caller's hash and equivalence (values.ss's
+;; symbol-string-pool). jht buckets are strong, so this one keeps its entries:
+;; the pool's names stay pooled for the process here, as they did on Chez
+;; before it went weak.
+(define (make-ephemeron-hashtable hash-fn equiv) (make-hashtable hash-fn equiv))
 
 ;; A caller's hash function may answer a bignum (a 32-bit hash is one on the js
 ;; target's narrower fixnums) or a negative number; the bucket key must be a

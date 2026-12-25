@@ -96,6 +96,13 @@ MAKES-REALCLEAN := \
 
 PREFIX ?= $(if $(IS-ROOT),/usr/local,$(HOME)/.local)
 CHEZ ?= $(JOLT-CHEZ)
+# CHEZ= set but empty (an unset shell variable in CHEZ=$chez) is no Chez, as
+# JOLT-CHEZ above reads it. Left empty, `$(CHEZ) --script FILE` is `--script FILE`,
+# make takes the dashes for its ignore-errors prefix, and script(1) writes a
+# terminal log over FILE.
+ifeq (,$(strip $(CHEZ)))
+override CHEZ := $(JOLT-CHEZ)
+endif
 
 # Hand the selected Chez down to bin/jolt, so the targets that shell out to it
 # run the same interpreter as the ones that call $(CHEZ) directly. When make
@@ -121,7 +128,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
   hostarity hostnilprim enummodel comparablemodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
-  traceemit tracecompilecost vfaslceiling \
+  traceemit tracecompilecost vfaslceiling protohost sbiter \
   shakesmoke smoke sortedcoll staticnativesmoke stateimage test testbin transient unit unitcontext zlibregistersmoke zlibnativesmoke noexecsmoke \
   threadsafety maskedacquire ioerrno values wp ci
 
@@ -183,7 +190,7 @@ CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaud
   hasheq narrowhash stringloops opfacts instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
   fnform ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
-  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
+  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
   gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild
@@ -310,8 +317,11 @@ QUIET-GATES := fastpathratio stdlibratio specializeratio pmoverhead gambitunboun
 PR-SKIP-GATES := $(QUIET-GATES)
 # Runs the QUIET-GATES of $(1) one at a time. -j1 takes the sub-make off the
 # jobserver, so nothing else this make started is running beside them.
+# GATE-BOOT-BUILT=1 tells that sub-make the run before it built the dev boot
+# cache: as a second make it would build it again, 30-46 s alone at the end of
+# three of the four shards in the CI run of v0.8.36.
 define run-quiet
-+@$(if $(filter $(QUIET-GATES),$(1)),$(MAKE) --no-print-directory -j1 $(filter $(QUIET-GATES),$(1)),:)
++@$(if $(filter $(QUIET-GATES),$(1)),$(MAKE) --no-print-directory -j1 GATE-BOOT-BUILT=1 $(filter $(QUIET-GATES),$(1)),:)
 endef
 
 # The prerequisite-only targets the wrappers drive. Not meant to be run directly:
@@ -321,6 +331,21 @@ gate-run-ci: $(filter-out $(QUIET-GATES),$(CI-GATES))
 	$(call run-quiet,$(CI-GATES))
 gate-run-bionic-ci: $(filter-out $(QUIET-GATES),$(CI-GATES))
 	$(call run-quiet,$(CI-GATES))
+
+# A gate run builds the gate boot image before any gate starts. 104 of the
+# CI-GATES are Chez scripts that boot the runtime through gate-boot.ss, 119
+# boots between them, and with no fresh target/dev/gate.so each one loads the
+# runtime from source: 12.7 s against 0.8 s (M-series, 2026-12-24). Nothing
+# built the image unless the run held gatebootsmoke, so in the 4-shard CI run
+# of v0.8.36 those gates had a median of 1 s in the shard that held it and
+# 19-22 s in the other three. The build is ~45 s, once per run.
+# Only for a whole run: one gate run by hand boots from source sooner than it
+# could build the image (see gateboot). The SEED-FREE gates stay out, so a
+# static check still asks for no Chez.
+ifneq (,$(filter gate-run-ci gate-run-bionic-ci gate-run-ci-shard,$(MAKECMDGOALS)))
+GATEBOOT-USERS := $(filter-out $(SEED-FREE) gateboot,$(CI-GATES))
+$(GATEBOOT-USERS): | gateboot
+endif
 
 # One shard of a gate, so CI can run a gate as parallel jobs. SHARD-SET is test
 # (selfhost plus CI-GATES) or ci (CI-GATES alone, what bionic-ci runs), and
@@ -363,7 +388,9 @@ SHARD-WEIGHTS := ci/gate-times.txt
 GATE-TIMES := $(CURDIR)/target/gate-times
 ifeq (1,$(GATE-TIMING))
 $(SHARD-GATES): SHELL = /bin/sh $(CURDIR)/tools/gate-timer.sh $@ $(GATE-TIMES)
+ifneq (1,$(GATE-BOOT-BUILT))
 $(filter-out submodules,$(SHARD-GATES)): | devboot
+endif
 endif
 ci-shard:
 	@case '$(SHARD-SET)' in test|ci) ;; *) echo "ci-shard: SHARD-SET must be test or ci, not '$(SHARD-SET)'"; exit 2;; esac
@@ -1755,6 +1782,18 @@ ondemand: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/ondemand-smoke.sh
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_OD_TIER_THRESHOLD=1 sh test/chez/ondemand-smoke.sh
 
+# Protocol calls on built-in types answer from the flat table (protocols.ss
+# proto-host-vtable-ref) as the tag walk would, across extension, redefinition and
+# class-graph changes. On demand too, where the call site is ondemand.ss's.
+protohost: testbin
+	@for t in 0 1; do JOLT_NO_USER_DEPS=1 JOLT_OD_TIER_THRESHOLD=$$t "$${JOLT_BIN:-target/release/jolt}" script test/chez/protocol-host-vtable.clj || exit 1; done
+	@JOLT_NO_USER_DEPS=1 "$${JOLT_BIN:-target/release/jolt}" run test/chez/protocol-host-vtable.clj
+
+# StringBuilder's pending pieces and the Iterator over each collection.
+sbiter: testbin
+	@JOLT_NO_USER_DEPS=1 "$${JOLT_BIN:-target/release/jolt}" script test/chez/sb-and-iterator-fast-paths.clj
+	@JOLT_NO_USER_DEPS=1 "$${JOLT_BIN:-target/release/jolt}" run test/chez/sb-and-iterator-fast-paths.clj
+
 # A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
 # 200 fibers at the tightest quantum each compile code that uses jolt's macros,
 # exercising the same expansion path as strict evaluation.
@@ -2655,14 +2694,16 @@ remint:
 devboot: submodules
 	@$(CHEZ) --script host/chez/make-devboot.ss
 
-# Precompile the gate boot preamble to target/dev/gate.so so a pass gate boots in
-# ~0.2s instead of ~1.5s (it spends nearly all of that loading the same six
-# runtime files from Chez source). Opt-in like devboot: gate-boot.ss uses the
-# image when it is present and newer than every input, and loads from source
-# otherwise, so nothing depends on this target and CI is unaffected. Worth it
-# when iterating on one pass gate; `make ci` runs them in parallel anyway.
+# Precompile the gate boot preamble to target/dev/gate.so so a gate script boots
+# in under a second instead of 12-20 s (it spends that loading the same runtime
+# files from Chez source). gate-boot.ss uses the image when every input still
+# has the content it was built from, and loads from source otherwise. A gate
+# run builds it first (GATEBOOT-USERS above); a single gate run by hand does
+# not, since one boot from source is cheaper than the build, so run this
+# before iterating on one gate. An image that is still fresh is left alone;
+# JOLT_FORCE_GATEBOOT=1 rebuilds it anyway.
 gateboot: submodules
-	@$(CHEZ) --script host/chez/make-gateboot.ss
+	@$(CHEZ) --script host/chez/make-gateboot.ss $(if $(JOLT_FORCE_GATEBOOT),,--if-stale)
 
 # Smoke test: the gate boot image's staleness predicate. Drives
 # gate-boot-image-fresh? over synthetic input lists, so it boots no runtime,

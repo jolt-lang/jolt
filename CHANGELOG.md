@@ -7,11 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`jolt script` runs hot code 2-3x faster.** A function called 64 times is
+  compiled in full and replaces its on-demand closure
+  (`JOLT_OD_TIER_THRESHOLD` sets the count, 0 turns it off). A function whose
+  recompile could be observed stays as it was: one that would run a macro again
+  or resolve a name to another var. Collection constants keep their identity,
+  and a recursive `defn` calls itself as directly as compiled code does. Appending to a
+  `StringBuilder` and `String/valueOf` no longer send the function to the
+  compiler.
+- **Protocol calls on built-in types** look their class tags up once instead of
+  hashing the class name per call. hiccup renders about 15% faster.
+- **Reading through a `PushbackReader` is 5x faster**, and `clojure.data.csv`'s
+  `read-csv` 3.7x. The reader under it was looked up by name for every
+  character. `==` held as a value, as `(condp == x ...)` holds it, no longer
+  builds an argument list per call.
+- **`clojure.data.json/write-str` with a `:value-fn` is 4x faster**, and 13x on
+  lazy seqs, which are now written natively too. A fn compared with a number, a
+  string or a collection answers at once.
+- **`core.match` backtracks in under half the time**, and throwing and catching an
+  exception takes half as long.
+- **`instance?` on a transient or a throwable** caches builtin answers while
+  still consulting registered library checks. `find` on transient maps and
+  vectors does one lookup, including when the stored value is nil.
+- **Malli builds schemas faster** because each `reify` now stores its own
+  metadata.
+- **Writing CSV** allocates less per cell. Small set literals like the
+  delimiters in `data.csv` can now build their entries in a single array.
+- **A gate run builds the gate boot image first (contributors only).** 104 of
+  the `make ci` gates are Chez scripts that boot the runtime, and each loaded
+  it from source: 12.7 s a boot where the precompiled `target/dev/gate.so`
+  takes 0.8 s. Nothing built that image unless the run happened to hold
+  `gatebootsmoke`, so in a four-shard CI run those gates had a median of 1 s
+  in one shard and 19-22 s in the other three. `make test`, `make ci` and
+  `make ci-shard` now build it before their gates start. `make gateboot`
+  leaves an image alone when its inputs still have the content it was built
+  from (`JOLT_FORCE_GATEBOOT=1` rebuilds), and `gatebootsmoke` no longer
+  deletes and rebuilds it in the middle of a run. A gate run by hand is
+  unchanged: it uses an image if `make gateboot` built one. A shard also
+  stops building the dev boot cache a second time for the timing gates it
+  runs last, which took 30-46 s at the end of three of those four shards.
+- **The unit gate loads `jolt.deps` and `clojure.core.async` once
+  (contributors only).** The reset between rows prunes a namespace a row
+  loaded, so each of the 32 rows that require `jolt.deps` compiled it from
+  source again, 3.8 s a time, and each of the 126 core.async rows did the same
+  for it. They are part of the gate's base world now, as jolt.time already
+  was. The rows take 95 s where they took 249 s, and the gate runs three
+  times a run (`unit`, `unittraced`, `unituncached`).
+
 ### Fixed
 
+- **A process that keeps calling `eval` on generated code no longer grows without
+  bound.** Every symbol name it made, and every fn literal it compiled along with
+  its code, stayed in the runtime's tables for good. They are collected now once
+  nothing holds them (#2453).
 - **`MonthDay/from` and `YearMonth/from` check the fields they read.** From a
   temporal of another library's, or a `reify`, February 30 was taken and month
   13 rolled into the next year. Both are a `DateTimeException`, as on the JVM.
+
+- **`conj`, `assoc`, `dissoc`, `disj`, `contains?`, `find`, `peek`, `pop` and
+  `rseq` work on a `reify` or `proxy` of a persistent collection interface.**
+  They call its methods, as on the JVM. All were refused with a cast error.
+
+- **`meta` and `with-meta` on a `proxy` call the methods it writes.** `meta` was
+  nil, and a proxy that is no `IObj` took metadata where the JVM throws a
+  `ClassCastException`.
+
+- The "Duplicate key" error of a set literal, or of a map literal large enough to
+  be a hash map, names the element the JVM names.
+
+- `(.repeat "" n)` answers at once. It copied nothing `n` times, so a count of
+  a billion took 7 s.
 
 ## [0.8.36] - 2026-12-24
 

@@ -145,6 +145,7 @@ form-ns-value?
 form-position
 form-regex-source
 form-regex?
+form-replayed-const
 form-set-items
 form-set?
 form-special?

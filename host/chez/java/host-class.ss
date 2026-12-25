@@ -97,8 +97,8 @@
 (define (class-arm-reject-fast-type! who pred)
   (reject-fast-type-claim! who pred (class-fast-probes) "the (class x) fast path")
   (reject-fast-type-claim! who pred (ref-kind-probes) "instance?'s per-kind memo"))
-;; The reference and deferred values instance? memoizes by kind
-;; (records-interop.ss ref-kind-key). The runtime's own class arms name their
+;; The reference and deferred values, transients and throwables instance? memoizes
+;; by kind (records-interop.ss instance-kind-key). The runtime's own class arms name their
 ;; classes, one arm per type, so the answer is a function of the kind; a library
 ;; arm could decide from what one holds, and the memo would keep its first answer.
 (define (ref-kind-probes)
@@ -106,6 +106,9 @@
           (probe-if-available (lambda () (jolt-ref-new 0)))
           (probe-if-available (lambda () (make-jvol 0)))
           (probe-if-available (lambda () (jolt-var "clojure.core" "*ns*")))
+          (probe-if-available (lambda () (jolt-transient-new (jolt-vector 1))))
+          (probe-if-available (lambda () (jolt-transient-new (jolt-hash-map (keyword #f "a") 1))))
+          (probe-if-available (lambda () (jolt-host-throwable "java.lang.Exception" "probe")))
           (ref-kind-extra-probes)
           (instance-kind-extra-probes)))
 

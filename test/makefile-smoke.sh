@@ -344,6 +344,17 @@ missing="$(gates_without_recipe "$tmp/probe-no-recipe.mk")"
   exit 1
 }
 
+# an empty CHEZ= falls back to the Chez make would have picked: a recipe that
+# starts with --script runs script(1) over the file it names
+for empty in arg env; do
+  if [ "$empty" = arg ]; then out="$(make -n CHEZ= CHEZSCHEME="$fake_chez" values)"
+  else out="$(CHEZ= make -n CHEZSCHEME="$fake_chez" values)"; fi
+  case "$out" in
+    *"$fake_chez --script test/chez/values-test.ss"*) ;;
+    *) echo "makefile smoke: an empty CHEZ ($empty) left the recipe with no Chez: $out" >&2; exit 1 ;;
+  esac
+done
+
 echo "makefile smoke: explicit Chez overrides bypass local provisioning,"
 echo "                a Chez on PATH is never used: the patched Chez is provisioned,"
 echo "                provisioning pins CC to the provisioned GCC,"

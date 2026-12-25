@@ -39,7 +39,7 @@
                                form-tagged? form-tag-name
                                unchecked-math? allow-unresolved-vars?
                                form-macro? form-expand-1 resolve-global
-                               form-sym-meta form-coll-meta host-intern! form-syntax-quote-lower
+                               form-sym-meta form-coll-meta form-replayed-const host-intern! form-syntax-quote-lower
                                form-syntax-quote-expand
                                deftype-ctor-class form-position form-line
                                resolve-class-hint host-class-name?
@@ -1023,7 +1023,10 @@
 ;; The special forms, by name: each analyzer takes (ctx op form items env). A map
 ;; rather than one case, so the dispatch reads as the table it is.
 (def ^:private special-analyzers
-  {"quote"   (fn [ctx _ _ items env] (analyze-quote ctx items env))
+  {"quote"   (fn [ctx _ form items env]
+               (if-let [made (form-replayed-const form)]
+                 (analyze ctx made env)
+                 (analyze-quote ctx items env)))
    "if"      (fn [ctx _ _ items env] (analyze-if ctx items env))
    "do"      (fn [ctx _ _ items env] (analyze-do ctx items env))
    "throw"   (fn [ctx _ form items env] (analyze-throw ctx form items env))
@@ -1861,6 +1864,8 @@
      ;; level it is compiled as a fn, like any non-def form (child-env)
      (analyze ctx form (assoc (dissoc (if (:top? env) (top-eval-env ctx form env) env) :def-name)
                               :cx (if (and (not (:top? env)) (= :eval (:cx env))) :eval :expression)))
+     (and (or (form-vec? form) (form-map? form) (form-set? form)) (form-replayed-const form))
+     (analyze ctx (form-replayed-const form) env)
      (form-vec? form) (with-coll-meta ctx form env
                         (vector-node (mapv #(analyze ctx % env) (form-vec-items form))))
      (form-map? form) (with-coll-meta ctx form env

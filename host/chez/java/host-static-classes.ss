@@ -2575,10 +2575,12 @@
     (->num n)))
 ;; A reader's "read" method with the CharBuffer overload in front of it.
 (define (with-charbuffer-read read)
-  (lambda (self . rest)
-    (if (and (pair? rest) (null? (cdr rest)) (nb? (car rest)))
-        (reader-read-charbuffer self (car rest))
-        (apply read self rest))))
+  (case-lambda
+    ((self) (read self))
+    ((self x . rest)
+     (if (and (null? rest) (nb? x))
+         (reader-read-charbuffer self x)
+         (apply read self x rest)))))
 
 ;; close drops the string; every read reaches it through sr-s, which then
 ;; raises what a closed java.io.StringReader does.
@@ -2711,8 +2713,39 @@
   (make-jhost "line-numbering-pushback-reader" (make-pbr-state rdr #t '())))
 (register-class-ctor! "LineNumberingPushbackReader" make-lnpbr)
 (register-class-ctor! "clojure.lang.LineNumberingPushbackReader" make-lnpbr)
-(define (read-unit r)        ; read one code unit (flonum) from any reader, -1 at EOF
-  (record-method-dispatch r "read" jolt-nil))
+;; One code unit from any reader, -1 at EOF. A PushbackReader asks for every
+;; character it hands out, and the by-name dispatch cost ten times the read, so a
+;; host reader's method is cached by tag, under the stamps a call site's cache
+;; has (host-static.ss host-site-hit). Held for several tags at once: a program
+;; reading two kinds of reader in turn would otherwise miss on every character.
+;; #(entries arms epoch), an immutable alist of (tag . proc), replaced whole.
+(define read-unit-cache (vector '() #f -1))
+(define (read-unit r)
+  (let ((c read-unit-cache))
+    (cond ((and (jhost? r)
+                (eq? (vector-ref c 1) method-dispatch-arms)
+                (fx=? (vector-ref c 2) host-methods-epoch)
+                (assq (jhost-tag r) (vector-ref c 0)))
+           => (lambda (e) ((cdr e) r)))
+          ((jhost? r) (read-unit-miss r))
+          (else (record-method-dispatch r "read" jolt-nil)))))
+;; host-site-miss reads, and leaves #(tag proc arms epoch) in SITE when the
+;; method is one a site may keep.
+(define (read-unit-miss r)
+  (let* ((site (jolt-host-site-make))
+         (u (host-site-miss site r "read" '()))
+         (s (unbox site)))
+    (when s
+      (let* ((c read-unit-cache)
+             (live? (and (eq? (vector-ref c 1) (vector-ref s 2))
+                         (fx=? (vector-ref c 2) (vector-ref s 3))
+                         (fx<? (length (vector-ref c 0)) 8)))
+             (next (vector (cons (cons (vector-ref s 0) (vector-ref s 1))
+                                 (if live? (vector-ref c 0) '()))
+                           (vector-ref s 2) (vector-ref s 3))))
+        (memory-order-release)
+        (set! read-unit-cache next)))
+    u))
 ;; One character from the wrapped reader, terminators folded to \n: the
 ;; LineNumberReader half, which owns the line count. Pushback sits ABOVE this (as
 ;; it does on the JVM), so an unread \n is handed straight back and does not
@@ -5714,15 +5747,7 @@
 (register-class-arm! htable-sorted-set? (lambda (x) "clojure.lang.PersistentTreeSet"))
 (register-class-arm!
   (lambda (x) (and (jolt-transient? x) #t))
-  (lambda (x)
-    (case (jolt-transient-shape x)
-      ((vec) "clojure.lang.PersistentVector$TransientVector")
-      ;; a transient over an array-mode map carries its insertion order
-      ((map) (if (jolt-transient-array-map? x)
-                 "clojure.lang.PersistentArrayMap$TransientArrayMap"
-                 "clojure.lang.PersistentHashMap$TransientHashMap"))
-      ((set) "clojure.lang.PersistentHashSet$TransientHashSet")
-      (else "clojure.lang.ATransientCollection"))))
+  transient-class-name)
 ;; instance? for these shims derives from the class graph: the value's class name
 ;; (jhost-fqn) walked through jch-isa? answers interface questions —
 ;; (instance? java.util.List an-ArrayList), Deque/Queue/Collection/Iterable chains.
