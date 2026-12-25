@@ -160,17 +160,26 @@
 
 ;; --- floats --------------------------------------------------------------------
 
+(defn- sign-bit?
+  "Whether float a is negative, -0.0 included."
+  [a]
+  (def! :bool :ilt (def! :i64 :fbits a) zero))
+
 (defn- fmath
   "A Math call. GLSL leaves pow undefined for a negative base (or 0 to a power
-  not above 0) and atan2 undefined at the origin, so those are spelled out."
+  not above 0) and atan2 undefined at the origin, so those are spelled out, as
+  is where Java's pow is NaN and C's is 1."
   [f args]
   (let [m (fn [op & as] (apply def! :f32 op as))
-        z (k :f32 0.0) one (k :f32 1.0)]
+        z (k :f32 0.0) one (k :f32 1.0) inf (k :f32 ##Inf)
+        negate-if (fn [c v] (select :f32 c (m :fneg v) v))]
     (case f
       ("sqrt" "sin" "cos" "tan" "exp" "log" "floor" "ceil") (m (keyword f) (first args))
       "atan2" (let [[y x] args
                     origin (both (def! :bool :feq x z) (def! :bool :feq y z))]
-                (select :f32 origin z (m :atan2 y (select :f32 origin one x))))
+                (select :f32 origin
+                        (negate-if (sign-bit? y) (select :f32 (sign-bit? x) (k :f32 Math/PI) z))
+                        (m :atan2 y (select :f32 origin one x))))
       "pow"
       (let [[x y] args
             neg (def! :bool :flt x z)
@@ -179,20 +188,30 @@
             whole (def! :bool :feq (m :floor y) y)
             half (m :fmul y (k :f32 0.5))
             odd (both whole (def! :bool :fne (m :floor half) half))
-            r (m :pow (select :f32 x0 one (m :abs x)) y)
-            signed (select :f32 (both neg odd) (m :fneg r) r)
-            v (select :f32 (both neg (def! :bool :not whole)) (k :f32 ##NaN) signed)
-            at0 (select :f32 (def! :bool :fgt y z) z (k :f32 ##Inf))]
+            ax (m :abs x)
+            r (select :f32 x0
+                      (select :f32 (def! :bool :fgt y z) z inf)
+                      (m :pow (select :f32 x0 one ax) y))
+            nan (either (either (def! :bool :isnan x) (def! :bool :isnan y))
+                        ;; a finite negative base to a fraction, and 1 or -1 to
+                        ;; an infinite power
+                        (either (both (both neg (def! :bool :not whole)) (def! :bool :fne ax inf))
+                                (both (def! :bool :feq ax one) (def! :bool :feq (m :abs y) inf))))]
         (select :f32 y0 one
-                (select :f32 (either (def! :bool :isnan x) (def! :bool :isnan y)) (k :f32 ##NaN)
-                        (select :f32 x0 at0 v)))))))
+                (select :f32 nan (k :f32 ##NaN) (negate-if (both (sign-bit? x) odd) r)))))))
 
 (defn- fextreme
-  "Math.max and min: NaN when either operand is."
+  "Math.max and min: NaN when either operand is, and 0.0 above -0.0."
   [op a b]
-  (select :f32 (def! :bool :isnan a) a
-          (select :f32 (def! :bool :isnan b) b
-                  (select :f32 (def! :bool op a b) a b))))
+  (let [first? (def! :bool op a b)
+        ;; equal operands differ only when they are zeros of two signs
+        first? (if (some #(and (= :k (first %)) (not (zero? (nth % 2)))) [a b])
+                 first?
+                 (let [neg (sign-bit? a)]
+                   (either first? (both (def! :bool :feq a b) (if (= op :fgt) (def! :bool :not neg) neg)))))]
+    (select :f32 (def! :bool :isnan a) a
+            (select :f32 (def! :bool :isnan b) b
+                    (select :f32 first? a b)))))
 
 ;; --- expressions ----------------------------------------------------------------
 

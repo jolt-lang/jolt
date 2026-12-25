@@ -17,8 +17,10 @@
 (ffi/defcfn ^:private send-str "objc_msgSend" [:pointer :pointer :string] :pointer)
 (ffi/defcfn ^:private get-str "objc_msgSend" [:pointer :pointer] :string)
 (ffi/defcfn ^:private send1 "objc_msgSend" [:pointer :pointer :pointer] :pointer)
-(ffi/defcfn ^:private send2 "objc_msgSend" [:pointer :pointer :pointer :pointer] :pointer)
-(ffi/defcfn ^:private send3 "objc_msgSend" [:pointer :pointer :pointer :pointer :pointer] :pointer)
+;; the two that compile a kernel take 0.1 s, in which other threads must be able
+;; to collect garbage
+(ffi/defcfn ^:private send2 "objc_msgSend" [:pointer :pointer :pointer :pointer] :pointer :blocking)
+(ffi/defcfn ^:private send3 "objc_msgSend" [:pointer :pointer :pointer :pointer :pointer] :pointer :blocking)
 (ffi/defcfn ^:private send-bool "objc_msgSend" [:pointer :pointer :uint8] :void)
 (ffi/defcfn ^:private send-new-buffer "objc_msgSend" [:pointer :pointer :size_t :size_t] :pointer)
 (ffi/defcfn ^:private send-set-buffer "objc_msgSend" [:pointer :pointer :pointer :size_t :size_t] :void)
@@ -117,15 +119,16 @@
     (ffi/load-library "/usr/lib/libobjc.A.dylib")
     (ffi/load-library "/System/Library/Frameworks/Foundation.framework/Foundation")
     (ffi/load-library "/System/Library/Frameworks/Metal.framework/Metal")
-    (let [dev (c-device)]
+    (let [dev (pooled c-device)]
       (when-not (ffi/null? dev)
-        (let [queue (send0 dev (sel "newCommandQueue"))]
+        (let [queue (pooled #(send0 dev (sel "newCommandQueue")))]
           {:name (pooled #(get-str (send0 dev (sel "name")) (sel "UTF8String")))
            :backend :metal
            :alloc (fn [size]
                     ;; options 0: storage the CPU and the GPU share
-                    (let [b (send-new-buffer dev (sel "newBufferWithLength:options:") size 0)]
-                      (when-not (ffi/null? b) {:handle b :ptr (send0 b (sel "contents")) :address 0})))
-           :free (fn [{:keys [handle]}] (send0 handle (sel "release")))
+                    (pooled
+                     #(let [b (send-new-buffer dev (sel "newBufferWithLength:options:") size 0)]
+                        (when-not (ffi/null? b) {:handle b :ptr (send0 b (sel "contents")) :address 0}))))
+           :free (fn [{:keys [handle]}] (pooled #(send0 handle (sel "release"))))
            :pipeline (fn [code] (pipeline dev code))
            :submit (fn [block items] (submit queue block items))})))))

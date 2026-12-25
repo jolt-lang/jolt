@@ -15,6 +15,11 @@ want="[0.0 1.0 4.0 9.0 16.0]
 30.0
 out of bounds"
 
+# On macOS, an Objective-C object autoreleased outside a pool (a leak) is printed,
+# and so fails the comparison with want.
+OBJC_DEBUG_MISSING_POOLS=YES
+export OBJC_DEBUG_MISSING_POOLS
+
 cd "$root/test/chez/gpu-app" || exit 1
 ran="$("$jolt" run -m app.main 2>&1)"
 if ! "$jolt" build -m app.main -o "$work/app" >"$work/build.log" 2>&1; then

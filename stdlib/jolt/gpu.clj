@@ -217,7 +217,9 @@
 
 ;; --- running kernels ----------------------------------------------------------------------
 
-;; {:items [dispatch]} of the enclosing batch, in an atom
+;; the dispatches the enclosing batch has collected, in an atom: a vector, or nil
+;; once the batch has ended. A future started in a batch inherits this binding and
+;; can outlive the batch, so a kernel it runs then goes to the device at once
 (def ^:private ^:dynamic *batch* nil)
 
 (def ^:private pipelines (atom {}))
@@ -307,7 +309,8 @@
   (when (seq items)
     (try (run-items! items) (finally (drop-items! items)))))
 
-(defn- take-items! [batch] (first (reset-vals! batch [])))
+(defn- take-items! [batch] (first (swap-vals! batch #(when % []))))
+(defn- end-batch! [batch] (first (reset-vals! batch nil)))
 
 (defn flush!
   "Run what the enclosing batch has collected so far, and wait for it."
@@ -316,13 +319,13 @@
   nil)
 
 (defn __batch [f]
-  (if *batch*
+  (if (and *batch* @*batch*)
     (f)
-    (let [b (atom [])]
-      (binding [*batch* b]
-        (let [r (try (f) (catch Throwable t (drop-items! (take-items! b)) (throw t)))]
-          (flush!)
-          r)))))
+    (let [b (atom [])
+          r (try (binding [*batch* b] (f))
+                 (catch Throwable t (drop-items! (end-batch! b)) (throw t)))]
+      (finish! (end-batch! b))
+      r)))
 
 (defmacro batch
   "Run body, collecting its kernels and sending them to the device together, in
@@ -389,9 +392,9 @@
             held (volatile! [])]
         (try (doseq [a args :when (buffer? a)] (acquire! a) (vswap! held conj a))
              (catch Throwable t (run! let-go! @held) (throw t)))
-        (if *batch*
-          (when (>= (count (swap! *batch* conj item)) max-batch) (flush!))
-          (finish! [item]))))
+        (let [collected (when *batch* (swap! *batch* #(when % (conj % item))))]
+          (cond (nil? collected) (finish! [item])
+                (>= (count collected) max-batch) (flush!)))))
     nil))
 
 ;; --- the macros -------------------------------------------------------------------------------
@@ -417,7 +420,6 @@
       :writes (vec (:writes ck))
       :guard (:guard ck)
       :layout (lower/block-layout (:params ck) (count (:dims ck)))
-      :type (:type (:body ck))
       :fast fast
       ;; nil when no check was left out
       :checked (when (not= fast checked) checked)})))

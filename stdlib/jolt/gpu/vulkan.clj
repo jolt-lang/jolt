@@ -34,7 +34,8 @@
 (defvk vk-create-module "vkCreateShaderModule" [:pointer :pointer :pointer :pointer])
 (defvk-void vk-destroy-module "vkDestroyShaderModule" [:pointer :uint64 :pointer])
 (defvk vk-create-layout "vkCreatePipelineLayout" [:pointer :pointer :pointer :pointer])
-(defvk vk-create-pipelines "vkCreateComputePipelines" [:pointer :uint64 :uint32 :pointer :pointer :pointer])
+;; compiles the kernel, so other threads must be able to collect garbage meanwhile
+(defvk vk-create-pipelines "vkCreateComputePipelines" [:pointer :uint64 :uint32 :pointer :pointer :pointer] :blocking)
 (defvk vk-create-command-pool "vkCreateCommandPool" [:pointer :pointer :pointer :pointer])
 (defvk vk-reset-command-pool "vkResetCommandPool" [:pointer :uint64 :uint32])
 (defvk vk-allocate-commands "vkAllocateCommandBuffers" [:pointer :pointer :pointer])
@@ -187,6 +188,10 @@
       (vec (sort-by (fn [i] [(if (has i 1) 0 1) (if (has i 8) 0 1) i])
                     (filter #(has % 6) (range (count flags))))))))
 
+(defn- free [dev {:keys [handle memory]}]
+  (vk-destroy-buffer dev handle 0)
+  (vk-free dev memory 0))
+
 (defn- alloc [dev types size]
   (ffi/with-arena [a]
     (let [buf (out! "vkCreateBuffer" :uint64
@@ -204,14 +209,12 @@
                     types)]
       (if (nil? mem)
         (do (vk-destroy-buffer dev buf 0) nil)
-        (do (check! "vkBindBufferMemory" (vk-bind dev buf mem 0))
-            (check! "vkMapMemory" (vk-map dev mem 0 0xffffffffffffffff 0 out))
-            {:handle buf :memory mem :ptr (ffi/read out :pointer)
-             :address (vk-buffer-address dev (struct! a :u32 1000244001 :ptr 0 :u64 buf))})))))
-
-(defn- free [dev {:keys [handle memory]}]
-  (vk-destroy-buffer dev handle 0)
-  (vk-free dev memory 0))
+        (try
+          (check! "vkBindBufferMemory" (vk-bind dev buf mem 0))
+          (check! "vkMapMemory" (vk-map dev mem 0 0xffffffffffffffff 0 out))
+          {:handle buf :memory mem :ptr (ffi/read out :pointer)
+           :address (vk-buffer-address dev (struct! a :u32 1000244001 :ptr 0 :u64 buf))}
+          (catch Throwable t (free dev {:handle buf :memory mem}) (throw t)))))))
 
 ;; --- kernels ---------------------------------------------------------------------------
 

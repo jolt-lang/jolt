@@ -202,6 +202,27 @@
     (runs (str f) (compile! (str f) '[^floats a ^floats b ^floats o] '[i (alength a)] (list 'aset 'o 'i (list f '(aget a i) '(aget b i))))
           [[:float xs] [:float ys] [:float (count xs)]]
           (fn [[r [_ _ o]]] (and (nil? r) (near? (map jf xs ys) o tol))))))
+;; where the sign of a zero, or an infinity, decides: exact, zeros' signs included
+(let [vs [0.0 -0.0 1.0 -1.0 0.5 -3.0 3.0 ##Inf ##-Inf ##NaN]
+      ps (for [x vs y vs] [x y])
+      signed (fn [v] (if (zero? v) (if (neg? (/ 1.0 (double v))) :-0 :+0) (if (Double/isNaN v) :nan v)))]
+  (doseq [[f jf ps] [['Math/max #(Math/max (double %1) (double %2)) ps] ['Math/min #(Math/min (double %1) (double %2)) ps]
+                     ['Math/pow #(Math/pow %1 %2) (filter (fn [[x y]] (or (zero? x) (zero? y) (Double/isInfinite x) (Double/isInfinite y)
+                                                                         (Double/isNaN x) (Double/isNaN y) (== 1 (abs x)))) ps)]
+                     ['Math/atan2 #(double (float (Math/atan2 %1 %2))) (filter (fn [[x y]] (and (zero? x) (zero? y))) ps)]]]
+    (runs (str f " at the edges") (compile! (str f) '[^floats a ^floats b ^floats o] '[i (alength a)]
+                                            (list 'aset 'o 'i (list f '(aget a i) '(aget b i))))
+          [[:float (map first ps)] [:float (map second ps)] [:float (count ps)]]
+          (fn [[r [_ _ o]]]
+            (and (nil? r)
+                 (every? true? (map (fn [[x y] got]
+                                      (let [want (signed (jf x y)) got (signed got)]
+                                        (or (= want got) (println f x y "want" want "got" got))))
+                                    ps o)))))))
+(runs "max and min with a constant zero" (compile! "zeros" '[^floats a ^floats o] '[i (alength a)]
+                                                   '(aset o i (/ 1.0 (if (< i 2) (Math/max (aget a i) 0.0) (Math/min (aget a i) -0.0)))))
+      [[:float [0.0 -0.0 0.0 -0.0]] [:float 4]]
+      (fn [[r [_ o]]] (and (nil? r) (= o [##Inf ##Inf ##-Inf ##-Inf]))))
 (doseq [[f jf xs] [['Math/sqrt #(Math/sqrt %) [0.0 2.0 1e10 -1.0]] ['Math/sin #(Math/sin %) [0.0 1.0 -2.5 3.0]]
                    ['Math/cos #(Math/cos %) [0.0 1.0 -2.5 3.0]] ['Math/tan #(Math/tan %) [0.0 1.0 -1.2]]
                    ['Math/exp #(Math/exp %) [0.0 1.0 -3.0 5.0]] ['Math/log #(Math/log %) [1.0 2.5 100.0]]
@@ -281,6 +302,12 @@
     (check= "more than one submission's worth" 3006 (do (gpu/batch (dotimes [_ 3000] (add-one! 0 a))) (first (gpu/read a))))
     (check= "a failure in a batch" 'ArrayIndexOutOfBoundsException
             (with-open [c (gpu/buffer :long 1)] (first (thrown #(gpu/batch (add-one! 0 a) (twice! c b) (add-one! 0 a))))))
+    (check= "a kernel in a future that outlives its batch" [:done 1]
+            (with-open [c (gpu/buffer :long 1)]
+              (let [ended (promise)
+                    f (gpu/batch (future @ended (add-one! 0 c) :done))]
+                (deliver ended true)
+                [@f (first (gpu/read c))])))
     (check= "aliased" '[IllegalArgumentException "jolt.gpu: this kernel writes ys, so it cannot be the same buffer as xs"]
             (thrown #(twice! a a)))
     (check= "wrong kind" 'IllegalArgumentException (with-open [c (gpu/buffer :int 100)] (first (thrown #(twice! c b)))))
