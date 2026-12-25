@@ -492,13 +492,16 @@
               (hash-fx+ n 1)
               (i32 (hash-fx+ (hash-fx* 31 h) (jolt-hasheq (seq-first xs))))))))
 
-;; jolt-hasheq with its two commonest map keys and values answered inline: a
-;; keyword's cached hash and a fixnum's murmur, ahead of the dispatch cond.
+;; Entry and pair elements that jolt-hasheq answers ahead of the arm
+;; registry. A procedure still gets its usual identity hash on first use.
 (define-syntax hasheq/inline
   (syntax-rules ()
     ((_ x) (let ((v x))
              (cond ((fixnum? v) (i32 (murmur3-hash-fixnum-u32 v)))
                    ((keyword? v) (keyword-t-khash v))
+                   ((pmap? v) (let ((h (pmap-hasheq v)))
+                               (if (and (fixnum? h) (not (fx=? h 0))) h (pmap-hasheq-cached v))))
+                   ((procedure? v) (procedure-hasheq v))
                    (else (jolt-hasheq v)))))))
 ;; Compute hash-ordered of a 2-element sequence [k v] — exactly what
 ;; MapEntry-as-vector yields on the JVM. Inlined to avoid cseq allocs.
@@ -795,20 +798,27 @@
   (let ((c (pvec-hasheq p)))
     (if (and (fixnum? c) (not (fx=? c 0)))
         c
-        (let ((n (pvec-count p)))
-          (let loop ((i 0) (h 1))
-            (if (fx=? i n)
-                (let ((r (mix-coll-hash h n)))
-                  (pvec-hasheq-set! p r)
-                  r)
-                (let-values (((leaf off) (pv-leaf-for p i)))
-                  (let ((run (fxmin (fx- (vector-length leaf) off) (fx- n i))))
-                    (let cloop ((j 0) (h h))
-                      (if (fx>=? j run)
-                          (loop (fx+ i run) h)
-                          (cloop (fx+ j 1)
-                                 (i32 (hash-fx+ (hash-fx* 31 h)
-                                              (jolt-hasheq (vector-ref leaf (fx+ off j))))))))))))))))
+        (let* ((n (pvec-cnt p)) (tail (pvec-tail p))
+               ;; A pair hashes exactly like a map entry. Read the tail
+               ;; directly only when it holds the whole vector.
+               (h (if (and (fx=? n 2) (fx=? (vector-length tail) 2))
+                      (entry-hasheq (vector-ref tail 0) (vector-ref tail 1))
+                      (pvec-hasheq-leaves p n))))
+          (pvec-hasheq-set! p h)
+          h))))
+
+(define (pvec-hasheq-leaves p n)
+  (let loop ((i 0) (h 1))
+    (if (fx=? i n)
+        (mix-coll-hash h n)
+        (let-values (((leaf off) (pv-leaf-for p i)))
+          (let ((run (fxmin (fx- (vector-length leaf) off) (fx- n i))))
+            (let cloop ((j 0) (h h))
+              (if (fx>=? j run)
+                  (loop (fx+ i run) h)
+                  (cloop (fx+ j 1)
+                         (i32 (hash-fx+ (hash-fx* 31 h)
+                                      (jolt-hasheq (vector-ref leaf (fx+ off j)))))))))))))
 
 ;; Seq hasheq, cached per HEAD object — the JVM's ASeq._hasheq. A cseq chain is
 ;; memoized-lazy: realized cells never change, so the ordered hash of a given
@@ -864,8 +874,8 @@
     ;; Routing is copied from jolt-hasheq-fallback, so hash VALUES are unchanged.
     ;; pvec before the generic sequential walk: cached field + leaf-run compute.
     ((pvec? x) (pvec-hasheq-cached x))
+    ((pmap? x) (pmap-hasheq-cached x))
     ((jolt-sequential? x) (seq-hasheq-cached x))
-    ((pmap? x) (jolt-hasheq-fallback x))
     ((pset? x) (jolt-hasheq-fallback x))
     ;; jrec ahead of the walk: the hasheq slot answers a repeat hash in one
     ;; read — this is key-hash's path, so a record map key costs a field read.
@@ -918,15 +928,7 @@
     ;; Sequential (vector/list/seq) → hashOrdered (Murmur3.hashOrdered)
     ((jolt-sequential? x) (seq-hasheq-cached x))
     ;; Collections (map/set) → hashUnordered (Murmur3.hashUnordered)
-    ((pmap? x)
-     (or (and (not (= 0 (pmap-hasheq x))) (pmap-hasheq x))
-         ;; the sum alone through the fold (the count is the map's own), so an
-         ;; entry costs its hash and no accumulator pair
-         (let ((h (mix-coll-hash
-                   (pmap-fold x (lambda (k v acc) (add32 acc (entry-hasheq k v))) 0)
-                   (pmap-cnt x))))
-           (pmap-hasheq-set! x h)
-           h)))
+    ((pmap? x) (pmap-hasheq-cached x))
     ((pset? x)
      (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
          (let ((h (mix-coll-hash

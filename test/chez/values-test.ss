@@ -482,6 +482,29 @@
 (ok "count of a string seq's next" (= (- big-n 1) (jolt-count (jolt-next (jolt-seq big-str)))))
 (ok "count of a string seq allocates nothing per element"
     (< (bytes-of (lambda () (jolt-count (jolt-seq big-str)))) 1024))
+(for-each
+  (lambda (n)
+    (let ((src (list->vector (iota n))))
+      (ok (format "vec-set preserves all other slots and the original at width ~a" n)
+          (and (for-all
+                 (lambda (i)
+                   (let ((copy (vec-set src i 'changed)))
+                     (and (not (eq? copy src))
+                          (equal? (vector->list copy)
+                                  (map (lambda (j) (if (= i j) 'changed j)) (iota n))))))
+                 (iota n))
+               (equal? (vector->list src) (iota n))))))
+  '(1 2 3 4 5 31 32 33))
+;; These keyword hashes share their first five bits. Replacing a value
+;; copies both a one-child root and the four-slot leaf beneath it.
+(let* ((k (keyword #f "id")) (q (keyword #f "active"))
+       (a (jolt-hash-map-build (list k "1" q "true")))
+       (b (pmap-assoc a k 1)) (c (pmap-assoc b q #t)))
+  (ok "assoc preserves earlier versions across a shared hash prefix"
+      (and (= (chunk (key-hash k) 0) (chunk (key-hash q) 0))
+           (string=? (pmap-get a k #f) "1")
+           (string=? (pmap-get b q #f) "true")
+           (= (pmap-get c k #f) 1) (eq? (pmap-get c q #f) #t))))
 (define big-vec (apply jolt-vector (iota big-n)))
 (ok "count of an rseq" (= big-n (jolt-count (jolt-rseq big-vec))))
 (ok "count of an rseq's next" (= (- big-n 1) (jolt-count (jolt-next (jolt-rseq big-vec)))))
@@ -575,6 +598,112 @@
       ((jolt-float->int-bits (make-jfloat +nan.0)) . 2143289344)
       ((jolt-hasheq (make-jfloat 1.5)) . 1069547520)
       ((jolt-hasheq (make-jfloat -1.5)) . -1077936128))))
+
+;; Composite HAMT keys. nil and 0 contribute the same hash, so these
+;; unequal vectors share a collision bucket. A list can probe it too.
+(let* ((a (jolt-vector 7 jolt-nil)) (b (jolt-vector 7 0))
+       (m (pmap-assoc (pmap-assoc empty-pmap-hash a 1) b 2))
+       (probe (jolt-vector 7 0))
+       (next (pmap-assoc m probe 3)))
+  (ok "colliding vectors stay distinct"
+      (and (= (key-hash a) (key-hash b)) (= 2 (pmap-cnt next))
+           (= 1 (pmap-fast-get next (jolt-vector 7 jolt-nil) #f))
+           (= 2 (pmap-fast-get m probe #f))
+           (= 3 (pmap-fast-get next (jolt-list 7 0) #f))))
+  (ok "equal vector replacement retains the stored key"
+      (eq? b (car (pmap-entry-at next probe))))
+  (ok "a vector probe can replace a list key"
+      (let* ((l (jolt-list 7 0)) (old (pmap-assoc empty-pmap-hash l 2)))
+        (and (= 2 (pmap-fast-get old probe #f)) (eq? old (pmap-assoc old probe 2))))))
+
+(let* ((v (jolt-vector 17 (jolt-hash-map (keyword #f "k") 1)))
+       (m (pmap-assoc empty-pmap-hash v 42)))
+  (ok "a pair with a nested map hashes like its seq"
+      (= (jolt-hasheq v) (hash-ordered (jolt-seq v))))
+  ;; On a narrow host bitmap arithmetic itself can allocate bignums.
+  (when (fixnum? #xffffffff)
+    (ok "no per-assoc box when reassociating a cached vector key"
+        (< (bytes-of (lambda () (do ((i 0 (+ i 1))) ((= i 1024))
+                                  (pmap-assoc m v 42))))
+           4096))))
+
+(let* ((a (jolt-hash-map "a" 1 "b" 2)) (b (jolt-hash-map "b" 2 "a" 1))
+       (m (pmap-assoc empty-pmap-hash a 7)))
+  (ok "map key lookup and replacement ignore entry order"
+      (and (= 7 (pmap-fast-get m b #f)) (eq? m (pmap-assoc m b 7))
+           (eq? a (car (pmap-entry-at (pmap-assoc m b 8) b))))))
+
+(let* ((left (list->jolt-vector (iota 25)))
+       (right (list->jolt-vector (iota 20)))
+       (joined (pvec-catvec left right))
+       (flat (list->jolt-vector (append (iota 25) (iota 20)))))
+  (ok "peek handles the last leaf of a joined vector" (= 19 (pvec-peek joined)))
+  (ok "equal vector keys can have different leaf boundaries"
+      (= 9 (pmap-fast-get (pmap-assoc empty-pmap-hash joined 9) flat #f))))
+
+;; A zero-length source must never turn the shared padding into a node.
+(let ((a (vec-insert2 '#() 0 1 2)) (b (vec-insert2 '#() 0 3 4)))
+  (ok "first pairs get independent storage"
+      (and (not (eq? a b)) (equal? a '#(1 2)) (equal? b '#(3 4)))))
+
+;; Dense HAMT nodes use reverse branch slots. Compare fresh equal probes
+;; with the generic traversal and keep the original map across all edits.
+(let* ((key (lambda (i) (jolt-vector i (jolt-hash-map "k" (mod i 7)))))
+       (m (fold-left (lambda (m i) (pmap-assoc m (key i) i)) empty-pmap-hash (iota 1024)))
+       (n (fold-left (lambda (m i) (pmap-assoc m (key i) (- i))) m (iota 1024))))
+  (ok "all branch slots exercised" (= hmask (hnode-nmap (pmap-root m))))
+  (ok "dense replacements preserve the old map and agree with node-get"
+      (for-all (lambda (i)
+                 (let ((k (key i)))
+                   (and (= i (pmap-fast-get m k #f) (pmap-get m k #f))
+                        (= (- i) (pmap-fast-get n k #f) (pmap-get n k #f)))))
+               (iota 1024))))
+
+;; Hashing can be observable even with no stored keys to compare. Make
+;; the first hash differ so a singleton inserted using it is unreachable.
+(define-record-type hash-probe (fields id))
+(let ((calls '()) (k (make-hash-probe 1)))
+  (register-hash-arm! hash-probe?
+    (lambda (x)
+      (set! calls (cons (hash-probe-id x) calls))
+      (if (null? (cdr calls)) 7 23)))
+  (let ((s (pset-conj empty-pset k)))
+    (ok "singleton hashes on probe and insertion, and stores by the second hash"
+        (and (equal? calls '(1 1)) (eq? k (jolt-invoke-t1 s k))))
+    (set! calls '())
+    (ok "empty set invocation still hashes its key"
+        (and (eq? jolt-nil (jolt-invoke-t1 empty-pset k)) (equal? calls '(1)))))
+  (let ((m (amap-slots->pmap (vector k (make-hash-probe 2) (make-hash-probe 3) (make-hash-probe 4)))))
+    (set! calls '())
+    (jolt-hasheq m)
+    (ok "array map hashing visits pairs backwards and each key before its value"
+        (equal? (reverse calls) '(3 4 1 2)))))
+
+(ok "atom options still validate the initial value"
+    (raises? (lambda () (jolt-atom-new 1 (keyword #f "validator") (lambda (x) #f)))))
+
+;; Force a lost CAS by changing the value from inside the validator. The
+;; retry must use the new vector's metadata and notify only after commit.
+(let* ((a (jolt-atom-new empty-pvec)) (seen '()) (retry? #t)
+       (mt (jolt-hash-map "m" 1)) (replacement (jolt-with-meta (jolt-vector 7) mt)))
+  (jolt-add-watch a "w" (lambda (k a old new) (set! seen (cons (cons old new) seen))))
+  (jolt-set-validator! a
+    (lambda (v)
+      (when (and retry? (fx=? 1 (pvec-cnt v)))
+        (set! retry? #f)
+        (jolt-reset! a replacement))
+      (fx<=? (pvec-cnt v) 2)))
+  (let ((v (jolt-swap! a jolt-conj 8)))
+    (ok "swap! retries on the watched, metadata-bearing replacement"
+        (and (eq? (jolt-meta v) mt) (jolt=2 v (jolt-vector 7 8))
+             (= 2 (length seen)) (eq? (caar seen) replacement) (eq? (cdar seen) v)))
+    (ok "a rejected conj leaves the value and watches alone"
+        (and (raises? (lambda () (jolt-swap! a jolt-conj 9))) (eq? v (jolt-deref a)) (= 2 (length seen))))
+    (ok "pop retains metadata" (eq? mt (jolt-meta (jolt-swap! a jolt-pop))))))
+(let ((a (jolt-atom-new (jolt-vector 1))))
+  (ok "pop through swap! yields the shared empty vector" (eq? empty-pvec (jolt-swap! a jolt-pop)))
+  (ok "empty pop fails before committing" (and (raises? (lambda () (jolt-swap! a jolt-pop)))
+                                               (eq? empty-pvec (jolt-deref a)))))
 
 (printf "values-test: ~a/~a passed\n" (- total fails) total)
 (exit (if (> fails 0) 1 0))
