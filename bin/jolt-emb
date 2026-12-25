@@ -1,0 +1,493 @@
+#!/usr/bin/env bash
+# jolt-emb — compile a Jolt program to firmware for an embedded target.
+#
+#   jolt-emb build <target> <source.jolt> [out-dir]
+#
+# Compiles <source.jolt> source -> IR (jolt.analyzer) -> C (jolt.backend-c) ->
+# a target binary. The source is real Jolt/Clojure (a (ns ...) form plus
+# top-level defs/exprs); the M1 embedded subset uses only the built-in
+# clojure.core primitives.
+#
+#   jolt-emb run <target> <source.jolt> [out-dir]
+#
+# Builds, then runs the image under the target's emulator, streaming output:
+# host runs natively; arduino under simavr; esp32/esp32s3 under
+# qemu-system-xtensa; uno-r4/teensy4 under qemu-system-arm (semihosting);
+# allwinner under qemu-system-arm (the sunxi UART0 is a real console).
+# Build-only targets (nano-every, nora-w306, rp2040) say so and pass; the
+# baremetal console is swi semihosting, which QEMU's cortex-m machines do not
+# trap — it notes the gdbstub readback path (tools/emb-verify-arm.sh).
+# Firmware that loops forever is a normal ending: it is killed after
+# JOLT_EMB_RUN_TIMEOUT seconds (default 30) with a note; JOLT_EMB_RUN_STRICT=1
+# turns a timeout into exit 124. REPL targets run interactively (no timeout).
+# Emulator overrides: SIMAVR, QEMU_ARM, QEMU_XTENSA.
+#
+# Targets:
+#   host       native cc                       -> prog.elf (runs on this machine)
+#   arduino    avr-gcc (ATmega328P)            -> prog.elf + prog.hex (avrdude/Arduino)
+#   esp32      xtensa-esp-elf-gcc, call0 ABI   -> prog.elf (QEMU esp32 / esptool)
+#   esp32s3    xtensa-esp32s3-elf-gcc, call0   -> prog.elf (QEMU esp32s3 / esptool)
+#   baremetal  arm-none-eabi-gcc (Cortex-M4)   -> prog.elf (QEMU / OpenOCD)
+#   allwinner  arm-none-eabi-gcc (Cortex-A7)   -> prog.elf (QEMU sunxi H3, e.g. Orange Pi PC)
+#   uno-r4     arm-none-eabi-gcc (Cortex-M4)   -> prog.elf (Uno R4 WiFi / RA4M1; QEMU netduinoplus2)
+#   teensy4    arm-none-eabi-gcc (Cortex-M7)   -> prog.elf (Teensy 4.0 / i.MX RT1062; QEMU mps2-an500)
+#   nora-w306  arm-none-eabi-gcc (Cortex-M33)  -> prog.elf (nORA W306 / RTL8720DF; build-only)
+#   rp2040     arm-none-eabi-gcc (Cortex-M0+)  -> prog.elf (RP2040 / Raspberry Pi Pico; build-only — upstream QEMU has no rp2040 machine)
+#   freertos   arm-none-eabi-gcc (Cortex-M4)   -> prog.elf (a jolt program as a FreeRTOS task; runs under QEMU netduinoplus2 — kernel fetched via `make emb-vendor-rtos`)
+#
+# Toolchain locations are environment-configurable (no hardcoded /tmp defaults
+# baked in beyond these overridable defaults):
+#
+#   XTENSA_DIR          Espressif xtensa-esp-elf toolchain root
+#                       (default /tmp/esp/xtensa-esp-elf)
+#   JOLT_EMB_picolibc   call0 picolibc lib dir for the esp32 target, containing
+#                       libc.a + picolibc.ld (default /tmp/picolibc-install/lib).
+#                       Build it once with meson -Dmultilib=false against a cross
+#                       file whose c = ['<xtensa gcc>', '-mabi=call0', '-nostdlib'],
+#                       then ninja && ninja install. The esp32 target uses the
+#                       call0 ABI because the stock xtensa picolibc/libgcc are
+#                       windowed (entry/retw), which faults under QEMU's esp32.
+#   JOLT_EMB_softfp     GCC libgcc/soft-fp source dir for the esp32 target's
+#                       call0 double soft-float (auto-discovered under
+#                       /nix/store/*gcc*-src/libgcc/soft-fp if unset). The stock
+#                       xtensa libgcc soft-float is windowed, so it is recompiled
+#                       call0 from these portable C sources at build time.
+#   JOLT_EMB_esp32_ram_size  ESP32 __ram_size link-time defsym (default
+#                       0x52000). Overridable so CI can pass a wrong size and
+#                       prove the esp32_checks.ld SP link-time assert fires.
+#
+# Examples:
+#   jolt-emb build host emb/demo/hello.jolt
+#   jolt-emb build arduino myprog.jolt out/
+#   XTENSA_DIR=/opt/xtensa JOLT_EMB_picolibc=/opt/picolibc/lib \
+#       jolt-emb build esp32 myprog.jolt
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RT="$ROOT/emb/runtime"
+BSP="$ROOT/emb/bsp"
+
+# Toolchain locations (override via env; defaults are overridable, not fixed).
+XTENSA_DIR="${XTENSA_DIR:-/tmp/esp/xtensa-esp-elf}"
+PICOLIBC="${JOLT_EMB_picolibc:-/tmp/picolibc-install/lib}"
+PICOLIBC_S3="${JOLT_EMB_picolibc_s3:-/tmp/picolibc-s3-install/lib}"
+
+# External library sources linked into the firmware — the seam for the
+# Arduino-library test suite (emb/demo/libraries/): a vendored library's
+# sources plus the C/C++ shim that exposes them to jolt via
+# (jolt.ffi/__cfn ...). Space-separated paths (no spaces in paths):
+#   JOLT_EMB_LIB_SRC   source files (.c/.cpp/.cc/.S)
+#   JOLT_EMB_LIB_INC   include directories (-I)
+# .c/.S compile with the target's C compiler, .cpp/.cc with its C++
+# compiler; the link step switches to the C++ driver when any C++ source
+# is present (LIB_CXX=1). The other targets follow this pattern.
+
+die() { echo "jolt-emb: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing tool: $1"; }
+
+# External library sources (see the JOLT_EMB_LIB_SRC note above).
+LIB_SRC=(${JOLT_EMB_LIB_SRC:-})
+LIB_INC=()
+for _d in ${JOLT_EMB_LIB_INC:-}; do LIB_INC+=(-I"$_d"); done
+
+# Compile each JOLT_EMB_LIB_SRC into $4 as an object: C via $1 (the target
+# C compiler), C++ via $2, with the target's arch flags in $3 (e.g.
+# "-mmcu=atmega328p" — without them avr-g++ defaults to a generic AVR part
+# whose call range differs from the linked MCU, producing link-time stubs
+# that corrupt call targets). Objects accumulate in LIB_OBJS; LIB_CXX=1 when
+# any C++ source was seen, so the link step can switch drivers.
+build_libs() { # build_libs <cc> <cxx> <arch-flags> <outdir>
+  local cc="$1" cxx="$2" arch="$3" out="$4" f o
+  LIB_OBJS=(); LIB_CXX=0
+  [ ${#LIB_SRC[@]} -eq 0 ] && return 0
+  mkdir -p "$out"
+  for f in "${LIB_SRC[@]}"; do
+    [ -f "$f" ] || die "lib source not found: $f"
+    o="$out/$(basename "${f%.*}").o"
+    case "$f" in
+      *.cpp|*.cc|*.cxx)
+        "$cxx" $arch -Os -ffunction-sections -fdata-sections "${LIB_INC[@]}" -c "$f" -o "$o" || die "lib compile failed: $f"
+        LIB_CXX=1 ;;
+      *.c)
+        "$cc" $arch -Os -ffunction-sections -fdata-sections -I"$RT" "${LIB_INC[@]}" -c "$f" -o "$o" || die "lib compile failed: $f" ;;
+      *.S)
+        "$cc" $arch "${LIB_INC[@]}" -c "$f" -o "$o" || die "lib assemble failed: $f" ;;
+      *) die "unknown lib source type: $f" ;;
+    esac
+    LIB_OBJS+=("$o")
+  done
+}
+
+# source -> C for a target, via the jolt.analyzer front end (tools/emb-compile.clj).
+emit_c() {
+  local target="$1" source="$2" out_c="$3"
+  need jolt
+  [ -f "$source" ] || die "source not found: $source"
+  JOLT_EMB_SRC="$source" JOLT_EMB_TARGET="$target" JOLT_EMB_OUT="$out_c" \
+    jolt run "$ROOT/tools/emb-compile.clj" >/dev/null || die "compile failed for $target"
+}
+
+build_host() {
+  local elf="$1" c="$2" f o link
+  need cc
+  build_libs cc c++ "" "$OUT/libs"
+  [ -n "$c" ] || c="$RT/jolt_repl.c"   # no app source: build the REPL image
+  local objs=()
+  for f in "$c" "$RT/jolt_emb.c" "$BSP/bsp_host.c"; do
+    o="$OUT/$(basename "${f%.*}").o"
+    cc -std=c11 -O2 -I"$RT" -c "$f" -o "$o" || die "compile failed: $f"
+    objs+=("$o")
+  done
+  link=cc
+  [ "$LIB_CXX" = 1 ] && link=c++
+  "$link" -O2 "${objs[@]}" "${LIB_OBJS[@]}" -o "$elf" || die "host link failed"
+  echo "built $elf (host)"
+}
+
+# Arduino Nano Every (ATmega4809, AVR 0-series) build-only baseline. avr-gcc
+# builds/links for the 4809 fine, but there is no open-source 0-series simulator
+# (simavr is classic-AVR-only), so this target is verified by compile+link, not
+# execution — see emb/bsp/bsp_avr0.c and the simavr-fork TODO in emb/TODO.md.
+build_nano_every() {
+  local c="$1" elf="$2" hex="$3"
+  need avr-gcc avr-objcopy
+  avr-gcc -mmcu=atmega4809 -Os -ffunction-sections -fdata-sections -I"$RT" \
+    "$c" "$RT/jolt_emb.c" "$BSP/bsp_avr0.c" \
+    -Wl,--gc-sections -o "$elf"
+  avr-objcopy -O ihex -R .eeprom "$elf" "$hex"
+  echo "built $elf + $hex (Arduino Nano Every / ATmega4809, build-only)"
+}
+
+# RP2040 (Cortex-M0+, e.g. the Raspberry Pi Pico) build-only baseline. The M0+
+# is Thumb-only with no FPU, but the runtime is plain C and the vector table /
+# reset handler in startup_cm4.c are core-agnostic, so the same sources compile
+# for -mcpu=cortex-m0plus. No open-source emulator runs an RP2040 image
+# (upstream QEMU has no rp2040 machine), so this target is verified by
+# compile+link — tools/emb-verify-rp2040.sh asserts the image's vector table and
+# symbols; hardware bring-up TODOs are in bsp_rp2040.c.
+build_rp2040() {
+  local c="$1" elf="$2"
+  need arm-none-eabi-gcc
+  arm-none-eabi-gcc -mcpu=cortex-m0plus -mthumb -Os -ffunction-sections -fdata-sections -I"$RT" \
+    --specs=nosys.specs \
+    -T "$BSP/rp2040.ld" \
+    "$c" "$RT/jolt_emb.c" "$BSP/bsp_rp2040.c" "$BSP/bsp_syscalls.c" "$BSP/startup_cm4.c" \
+    -Wl,--gc-sections -o "$elf" || die "rp2040 build failed"
+  echo "built $elf (RP2040 / Cortex-M0+, build-only)"
+  echo "flash (hardware): picotool load $elf   (or openocd; bring-up TODOs in bsp_rp2040.c)"
+}
+
+# FreeRTOS proof: run a jolt program as a FreeRTOS task on bare-metal Cortex-M4,
+# verified under QEMU's netduinoplus2 machine (bkpt semihosting console). The
+# kernel is fetched with `make emb-vendor-rtos` and gitignored; the BSP, config,
+# and startup live in emb/demo/rtos/freertos. The jolt program's main is compiled
+# as jolt_program_entry (-Dmain=...) so the FreeRTOS bootstrap in
+# jolt_freertos_bsp.c owns main and the two never collide. je_alloc is backed by
+# FreeRTOS heap_4; je_halt suspends the task; emb/bsp/bsp_syscalls.c supplies a
+# small bump heap for any libc-internal malloc. Needs arm-none-eabi-gcc + the
+# fetched kernel.
+build_freertos() {
+  local c="$1" elf="$2" f o
+  need arm-none-eabi-gcc
+  local FR="${JOLT_EMB_freertos:-$ROOT/emb/demo/rtos/vendor/FreeRTOS-Kernel}"
+  local FRBSP="$ROOT/emb/demo/rtos/freertos"
+  local FRINC="-I$FR/include -I$FR/portable/GCC/ARM_CM3 -I$FRBSP"
+  [ -d "$FR" ] || die "FreeRTOS-Kernel not found at $FR (run: make emb-vendor-rtos)"
+  local ARCH="-mcpu=cortex-m4 -Os -ffunction-sections -fdata-sections"
+  local objs=()
+  # the jolt app, with main renamed so the FreeRTOS bootstrap owns main
+  arm-none-eabi-gcc $ARCH -Dmain=jolt_program_entry -I"$RT" -c "$c" -o "$OUT/prog-frt.o" || die "freertos app compile failed"
+  objs+=("$OUT/prog-frt.o")
+  # runtime + console BSP + FreeRTOS startup + RTOS BSP (all see the RTOS headers)
+  for f in "$RT/jolt_emb.c" "$BSP/bsp_arm_cm.c" "$FRBSP/startup_freertos.c" "$FRBSP/jolt_freertos_bsp.c"; do
+    o="$OUT/frt_$(basename "${f%.c}").o"
+    arm-none-eabi-gcc $ARCH -I"$RT" $FRINC -c "$f" -o "$o" || die "freertos compile failed: $f"
+    objs+=("$o")
+  done
+  # libc syscalls with a small bump heap (je_alloc uses the FreeRTOS heap)
+  arm-none-eabi-gcc $ARCH -DJE_HEAP_SIZE=8192 -I"$RT" -c "$BSP/bsp_syscalls.c" -o "$OUT/frt_bsp_syscalls.o" || die "bsp_syscalls compile failed"
+  objs+=("$OUT/frt_bsp_syscalls.o")
+  # FreeRTOS kernel + ARM_CM3 portable layer + heap_4
+  for f in tasks.c list.c queue.c timers.c event_groups.c stream_buffer.c; do
+    arm-none-eabi-gcc $ARCH $FRINC -c "$FR/$f" -o "$OUT/frt_k_$(basename "${f%.c}").o" || die "FreeRTOS compile failed: $f"
+    objs+=("$OUT/frt_k_$(basename "${f%.c}").o")
+  done
+  for f in "$FR/portable/GCC/ARM_CM3/port.c" "$FR/portable/MemMang/heap_4.c"; do
+    arm-none-eabi-gcc $ARCH $FRINC -c "$f" -o "$OUT/frt_p_$(basename "${f%.c}").o" || die "FreeRTOS compile failed: $f"
+    objs+=("$OUT/frt_p_$(basename "${f%.c}").o")
+  done
+  arm-none-eabi-gcc $ARCH --specs=nosys.specs -T "$BSP/cm4.ld" \
+    "${objs[@]}" -Wl,--gc-sections -o "$elf" 2>"$elf.linklog" || die "freertos link failed (see $elf.linklog)"
+  echo "built $elf (FreeRTOS / Cortex-M4, runs under QEMU netduinoplus2)"
+  echo "run:  qemu-system-arm -machine netduinoplus2 -nographic -semihosting -bios none -kernel $elf"
+}
+
+build_arduino() {
+  local c="$1" elf="$2" hex="$3" f o link
+  need avr-gcc avr-objcopy
+  build_libs avr-gcc avr-g++ "-mmcu=atmega328p" "$OUT/libs"
+  link=avr-gcc
+  if [ "$LIB_CXX" = 1 ]; then need avr-g++; link=avr-g++; fi
+  local objs=()
+  for f in "$c" "$RT/jolt_emb.c" "$BSP/bsp_avr.c"; do
+    o="$OUT/$(basename "${f%.*}").o"
+    avr-gcc -mmcu=atmega328p -Os -ffunction-sections -fdata-sections -I"$RT" \
+      -c "$f" -o "$o" || die "compile failed: $f"
+    objs+=("$o")
+  done
+  "$link" -mmcu=atmega328p -Os "${objs[@]}" "${LIB_OBJS[@]}" \
+    -Wl,--gc-sections -o "$elf" || die "arduino link failed"
+  avr-objcopy -O ihex -R .eeprom "$elf" "$hex"
+  echo "built $elf + $hex (ATmega328P)"
+  echo "flash: avrdude -c usbasp -p m328p -U flash:w:$hex:i   (or avrdude -c arduino)"
+}
+
+# ---- call0 soft-float (double) -------------------------------------------
+# The stock xtensa-esp-elf libgcc soft-float routines are windowed
+# (entry/retw) and fault under the call0 ABI this firmware uses. Rather than
+# hand-write IEEE arithmetic (error-prone), compile GCC's own portable soft-fp
+# C sources for call0; emb/bsp/sfp-machine.h supplies the Xtensa machine half.
+# The soft-fp source tree is located via $JOLT_EMB_softfp, else auto-discovered
+# under /nix/store.
+softfp_dir() {
+  if [ -n "${JOLT_EMB_softfp:-}" ] && [ -f "$JOLT_EMB_softfp/soft-fp.h" ]; then
+    printf '%s\n' "$JOLT_EMB_softfp"; return 0
+  fi
+  local d
+  for d in /nix/store/*gcc*-src/libgcc/soft-fp; do
+    [ -f "$d/soft-fp.h" ] && { printf '%s\n' "$d"; return 0; }
+  done
+  return 1
+}
+
+# Compile the double soft-float routines the runtime needs into $1 as call0
+# objects (function-sectioned so --gc-sections can drop unused ones); the
+# resulting object paths are appended to the global SOFTFP_OBJS array.
+build_softfp() {
+  local out="$1" gcc="$2" dynconfig="${3:-xtensa_esp32.so}" sf f o
+  sf="$(softfp_dir)" || die "GCC soft-float sources not found; set JOLT_EMB_softfp to a libgcc/soft-fp directory"
+  mkdir -p "$out"
+  for f in adddf3 subdf3 muldf3 divdf3 eqdf2 gedf2 ledf2 unorddf2 negdf2 \
+           fixdfsi fixdfdi floatsidf floatdidf floatunsidf floatundidf; do
+    [ -f "$sf/$f.c" ] || die "soft-float source missing: $sf/$f.c"
+    o="$out/$f.o"
+    "$gcc" -mdynconfig="$dynconfig" -mabi=call0 -Os -ffunction-sections -fdata-sections \
+      -I"$sf" -I"$BSP" -c "$sf/$f.c" -o "$o" || die "soft-float compile failed: $f"
+    SOFTFP_OBJS+=("$o")
+  done
+}
+
+build_esp32() {
+  local elf="$1" c="$2"
+  local gcc="$XTENSA_DIR/bin/xtensa-esp32-elf-gcc"
+  [ -x "$gcc" ] || die "xtensa-esp32-elf-gcc not found at $gcc (set XTENSA_DIR)"
+  [ -f "$PICOLIBC/libc.a" ] || die "call0 picolibc not found at $PICOLIBC/libc.a (set JOLT_EMB_picolibc; see header)"
+  [ -n "$c" ] || c="$RT/jolt_repl.c"   # no app source: build the REPL image
+  # call0 soft-float from GCC's portable soft-fp sources (preempts the windowed
+  # libgcc versions, which would fault under call0).
+  SOFTFP_OBJS=()
+  build_softfp "$OUT/softfp" "$gcc"
+  # call0 ABI: app + runtime + helpers + soft-float + call0 reset vector, against call0 picolibc.
+  "$gcc" -mdynconfig=xtensa_esp32.so -mabi=call0 -Os -ffunction-sections -fdata-sections -I"$RT" \
+    "$c" "$RT/jolt_emb.c" "$BSP/bsp_esp32.c" "$BSP/bsp_syscalls.c" \
+    "$BSP/esp32_helpers.c" "${SOFTFP_OBJS[@]}" "$BSP/startup_esp32_call0.S" \
+    -nostdlib -nostartfiles -e je_esp32_reset \
+    -T "$PICOLIBC/picolibc.ld" -T "$BSP/esp32_checks.ld" "$PICOLIBC/libc.a" \
+    -Wl,--defsym=__flash=0x40080000 -Wl,--defsym=__flash_size=0x40000 \
+    -Wl,--defsym=__ram=0x3ffae000 -Wl,--defsym=__ram_size="${JOLT_EMB_esp32_ram_size:-0x52000}" \
+    -Wl,--gc-sections -Wl,-Map,"${elf%.elf}.map" -o "$elf" 2>"$elf.linklog" || die "esp32 link failed (see $elf.linklog)"
+  echo "built $elf (ESP32, call0)"
+  echo "run:  qemu-system-xtensa -M esp32 -nographic -bios none -kernel $elf"
+  echo "flash: esptool --chip esp32 write_flash 0x10000 $elf"
+}
+
+# ESP32-S3 (Xtensa LX7). Same call0 discipline as the ESP32, but:
+#  - the dedicated xtensa-esp32s3-elf-gcc bakes the esp32s3 dynconfig, so no
+#    -mdynconfig conflict (the esp32 gcc refuses a differing one);
+#  - code links into IRAM (0x40370000), NOT 0x40080000 — the esp32s3 QEMU
+#    machine has no region at 0x40080000 (that was the ESP32's IRAM);
+#  - UART0 is at 0x60000000 (the S3 DR_REG_UART_BASE);
+#  - the S3 call0 picolibc lives in a separate install dir (LX7 vs LX6).
+build_esp32s3() {
+  local elf="$1" c="$2"
+  local gcc="$XTENSA_DIR/bin/xtensa-esp32s3-elf-gcc"
+  [ -x "$gcc" ] || die "xtensa-esp32s3-elf-gcc not found at $gcc (set XTENSA_DIR)"
+  [ -f "$PICOLIBC_S3/libc.a" ] || die "ESP32-S3 call0 picolibc not found at $PICOLIBC_S3/libc.a (set JOLT_EMB_picolibc_s3; see header)"
+  [ -n "$c" ] || c="$RT/jolt_repl.c"   # no app source: build the REPL image
+  SOFTFP_OBJS=()
+  build_softfp "$OUT/softfp-s3" "$gcc" "xtensa_esp32s3.so"
+  "$gcc" -mdynconfig=xtensa_esp32s3.so -mabi=call0 -Os -ffunction-sections -fdata-sections \
+    -DJE_UART_BASE=0x60000000UL -I"$RT" \
+    "$c" "$RT/jolt_emb.c" "$BSP/bsp_esp32.c" "$BSP/bsp_syscalls.c" \
+    "$BSP/esp32_helpers.c" "${SOFTFP_OBJS[@]}" "$BSP/startup_esp32s3_call0.S" \
+    -nostdlib -nostartfiles -e je_esp32_reset \
+    -T "$PICOLIBC_S3/picolibc.ld" -T "$BSP/esp32_checks.ld" "$PICOLIBC_S3/libc.a" \
+    -Wl,--defsym=__flash=0x40370000 -Wl,--defsym=__flash_size=0x80000 \
+    -Wl,--defsym=__ram=0x3FC80000 -Wl,--defsym=__ram_size="${JOLT_EMB_esp32s3_ram_size:-0x70000}" \
+    -Wl,--gc-sections -Wl,-Map,"${elf%.elf}.map" -o "$elf" 2>"$elf.linklog" || die "esp32s3 link failed (see $elf.linklog)"
+  echo "built $elf (ESP32-S3, call0)"
+  echo "run:  qemu-system-xtensa -M esp32s3 -nographic -bios none -kernel $elf"
+  echo "flash: esptool --chip esp32s3 write_flash 0x10000 $elf"
+}
+
+build_baremetal() {
+  local c="$1" elf="$2"
+  need arm-none-eabi-gcc
+  arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -Os -ffunction-sections -fdata-sections -I"$RT" \
+    --specs=nosys.specs \
+    -T "$BSP/cm4.ld" \
+    "$c" "$RT/jolt_emb.c" "$BSP/bsp_arm.c" "$BSP/bsp_syscalls.c" "$BSP/startup_cm4.c" \
+    -Wl,--gc-sections -o "$elf"
+  echo "built $elf (cortex-m4 baremetal)"
+}
+
+# Allwinner (sunxi) SoC — e.g. the H3 on the Orange Pi PC / CubieBoard. The jolt
+# runtime compiled for cortex-a7 in ARM mode, linked into the H3's SDRAM window
+# (awsunxi.ld), printing over the sunxi UART0. Run under qemu-system-arm with
+# `-machine orangepi-pc -kernel <elf>` (do NOT pass -bios none: those machines
+# reject it). Covers the Allwinner H3 family; other sunxi chips reuse this with
+# -DJE_UART_BASE and a matching memory window.
+build_allwinner() {
+  local c="$1" elf="$2"
+  need arm-none-eabi-gcc
+  arm-none-eabi-gcc -mcpu=cortex-a7 -marm -Os -ffunction-sections -fdata-sections -I"$RT" \
+    --specs=nosys.specs -nostartfiles \
+    -T "$BSP/awsunxi.ld" \
+    "$c" "$RT/jolt_emb.c" "$BSP/bsp_awsunxi.c" "$BSP/bsp_syscalls.c" "$BSP/startup_awsunxi.S" \
+    -Wl,--gc-sections -e je_awsunxi_reset -o "$elf"
+  echo "built $elf (Allwinner H3, cortex-a7)"
+  echo "run:  qemu-system-arm -machine orangepi-pc -nographic -kernel $elf"
+}
+
+# ARM Cortex-M board baselines via semihosting (bkpt 0xAB, the Cortex-M trap;
+# the swi-based bsp_arm.c does not trap on QEMU's cortex-m machines). $1 = -mcpu,
+# $2 = elf, $3 = C source, $4 = human label. The jolt runtime + bsp_arm_cm.c +
+# the generic cortex-m startup/linker compile for any Cortex-M; the QEMU machine
+# used to verify each board is per-board (see the verify scripts). cortex-m4
+# (Uno R4) and cortex-m7 (Teensy 4.0) run under QEMU; cortex-m33 (nORA W306) is a
+# build baseline — QEMU's cortex-m33 machines do not execute it.
+build_arm_cm() {
+  local cpu="$1" elf="$2" c="$3" label="$4"
+  need arm-none-eabi-gcc
+  arm-none-eabi-gcc -mcpu="$cpu" -mthumb -Os -ffunction-sections -fdata-sections -I"$RT" \
+    --specs=nosys.specs \
+    -T "$BSP/cm4.ld" \
+    "$c" "$RT/jolt_emb.c" "$BSP/bsp_arm_cm.c" "$BSP/bsp_syscalls.c" "$BSP/startup_cm4.c" \
+    -Wl,--gc-sections -o "$elf"
+  echo "built $elf ($label, $cpu)"
+}
+
+# do_build uses the globals $target/$source/$OUT set from the arguments below.
+do_build() {
+  mkdir -p "$OUT"
+  case "$target" in
+    host)      emit_c host "$source" "$OUT/prog.c";       build_host     "$OUT/prog.elf" "$OUT/prog.c" ;;
+    arduino)   emit_c baremetal "$source" "$OUT/prog.c"; build_arduino  "$OUT/prog.c" "$OUT/prog.elf" "$OUT/prog.hex" ;;
+    nano-every) emit_c baremetal "$source" "$OUT/prog.c"; build_nano_every "$OUT/prog.c" "$OUT/prog.elf" "$OUT/prog.hex" ;;
+    rp2040)    emit_c baremetal "$source" "$OUT/prog.c"; build_rp2040   "$OUT/prog.c" "$OUT/prog.elf" ;;
+    freertos)  emit_c baremetal "$source" "$OUT/prog.c"; build_freertos "$OUT/prog.c" "$OUT/prog.elf" ;;
+    esp32)     emit_c baremetal "$source" "$OUT/prog.c"; build_esp32    "$OUT/prog.elf" "$OUT/prog.c" ;;
+    esp32s3)   emit_c baremetal "$source" "$OUT/prog.c"; build_esp32s3  "$OUT/prog.elf" "$OUT/prog.c" ;;
+    baremetal) emit_c baremetal "$source" "$OUT/prog.c"; build_baremetal "$OUT/prog.c" "$OUT/prog.elf" ;;
+    allwinner) emit_c baremetal "$source" "$OUT/prog.c"; build_allwinner "$OUT/prog.c" "$OUT/prog.elf" ;;
+    uno-r4)    emit_c baremetal "$source" "$OUT/prog.c"; build_arm_cm cortex-m4  "$OUT/prog.elf" "$OUT/prog.c" "Uno R4 WiFi / RA4M1" ;;
+    teensy4)   emit_c baremetal "$source" "$OUT/prog.c"; build_arm_cm cortex-m7  "$OUT/prog.elf" "$OUT/prog.c" "Teensy 4.0 / i.MX RT1062" ;;
+    nora-w306) emit_c baremetal "$source" "$OUT/prog.c"; build_arm_cm cortex-m33 "$OUT/prog.elf" "$OUT/prog.c" "nORA W306 / RTL8720DF" ;;
+    host-repl) build_host     "$OUT/repl.elf" "" ;;
+    esp32-repl) build_esp32   "$OUT/repl.elf" "" ;;
+    *) die "unknown target: $target (host|arduino|esp32|esp32s3|baremetal|allwinner|uno-r4|teensy4|nora-w306|nano-every|rp2040|freertos|host-repl|esp32-repl)" ;;
+  esac
+}
+
+# Emulator locations for `run` (env overrides; the xtensa default matches the
+# verify scripts' — espressif/qemu built from source, overridable via PATH too).
+SIMAVR="${SIMAVR:-simavr}"
+QEMU_ARM="${QEMU_ARM:-qemu-system-arm}"
+QEMU_XTENSA="${QEMU_XTENSA:-/tmp/espressif-qemu-build/qemu/build/qemu-system-xtensa}"
+# Wall-clock cap for `run`: embedded firmware often loops forever by design, so
+# a timeout is a normal ending, not a failure (JOLT_EMB_RUN_STRICT=1 to fail).
+RUN_TIMEOUT="${JOLT_EMB_RUN_TIMEOUT:-30}"
+
+# xtensa_qemu: resolve the xtensa emulator (env/path/default), dying helpfully.
+xtensa_qemu() {
+  if [ ! -x "$QEMU_XTENSA" ]; then
+    QEMU_XTENSA="$(command -v qemu-system-xtensa 2>/dev/null || echo "$QEMU_XTENSA")"
+  fi
+  [ -x "$QEMU_XTENSA" ] || die "qemu-system-xtensa not found at $QEMU_XTENSA (set QEMU_XTENSA, or build espressif/qemu — see the header)"
+}
+
+# run_target <target> <elf>: the build is already done; execute the image under
+# the target's emulator, streaming output. Build-only targets say so and pass.
+run_target() {
+  local target="$1" elf="$2" rc=0 m
+  [ -f "$elf" ] || die "no elf to run: $elf"
+  need timeout
+  case "$target" in
+    host)
+      echo "run: $elf"
+      timeout "$RUN_TIMEOUT" "$elf" || rc=$? ;;
+    host-repl)
+      echo "run: $elf (interactive REPL — Ctrl-C to quit)"
+      "$elf" || rc=$? ;;
+    arduino)
+      need "$SIMAVR"
+      echo "run: $SIMAVR -m atmega328p -f 16000000 $elf   (firmware UART on stderr)"
+      timeout "$RUN_TIMEOUT" "$SIMAVR" -m atmega328p -f 16000000 "$elf" 2>&1 || rc=$? ;;
+    esp32|esp32s3)
+      xtensa_qemu
+      m=esp32
+      if [ "$target" = "esp32s3" ]; then m=esp32s3; fi
+      echo "run: $QEMU_XTENSA -M $m -nographic -bios none -kernel $elf"
+      timeout "$RUN_TIMEOUT" "$QEMU_XTENSA" -M "$m" -nographic -bios none -kernel "$elf" || rc=$? ;;
+    esp32-repl)
+      xtensa_qemu
+      echo "run: $elf (interactive REPL under QEMU — Ctrl-A X to quit)"
+      "$QEMU_XTENSA" -M esp32 -nographic -bios none -kernel "$elf" || rc=$? ;;
+    uno-r4)
+      echo "run: $QEMU_ARM -machine netduinoplus2 -nographic -semihosting -bios none -kernel $elf"
+      timeout "$RUN_TIMEOUT" "$QEMU_ARM" -machine netduinoplus2 -nographic -semihosting -bios none -kernel "$elf" 2>&1 || rc=$? ;;
+    freertos)
+      echo "run: $QEMU_ARM -machine netduinoplus2 -nographic -semihosting -bios none -kernel $elf   (jolt as a FreeRTOS task)"
+      timeout "$RUN_TIMEOUT" "$QEMU_ARM" -machine netduinoplus2 -nographic -semihosting -bios none -kernel "$elf" 2>&1 || rc=$? ;;
+    teensy4)
+      echo "run: $QEMU_ARM -machine mps2-an500 -nographic -semihosting -bios none -kernel $elf"
+      timeout "$RUN_TIMEOUT" "$QEMU_ARM" -machine mps2-an500 -nographic -semihosting -bios none -kernel "$elf" || rc=$? ;;
+    allwinner)
+      # No -bios none (these machines reject it) and no -semihosting: the sunxi
+      # UART0 is a real console on stdout.
+      echo "run: $QEMU_ARM -machine orangepi-pc -nographic -kernel $elf"
+      timeout "$RUN_TIMEOUT" "$QEMU_ARM" -machine orangepi-pc -nographic -kernel "$elf" || rc=$? ;;
+    baremetal)
+      echo "note: the baremetal console is swi semihosting (real hardware/OpenOCD);"
+      echo "      QEMU's cortex-m machines do not trap it. For a QEMU readback, build"
+      echo "      with bsp_arm_qemu.c and use tools/emb-verify-arm.sh (gdbstub)." ;;
+    nano-every|nora-w306|rp2040)
+      echo "note: $target is a build-only baseline — no open emulator runs it."
+      echo "      built $elf (see the build output above)." ;;
+    *) die "unknown target: $target" ;;
+  esac
+  if [ "$rc" -eq 124 ]; then
+    echo "(firmware still running after ${RUN_TIMEOUT}s — killed. Set JOLT_EMB_RUN_TIMEOUT"
+    echo " higher for longer runs, or JOLT_EMB_RUN_STRICT=1 to treat timeout as failure.)"
+    if [ "${JOLT_EMB_RUN_STRICT:-0}" = 1 ]; then exit 124; fi
+    rc=0
+  fi
+  exit "$rc"
+}
+
+cmd="${1:-}"; target="${2:-}"; source="${3:-}"; OUT="${4:-$ROOT/emb/build}"
+case "$cmd" in
+  build)
+    [ -n "$target" ] && { case "$target" in host-repl|esp32-repl) ;; *) [ -n "$source" ] || die "usage: jolt-emb build <target> <source.jolt> [out-dir]" ;; esac; }
+    do_build
+    ;;
+  run)
+    [ -n "$target" ] && { case "$target" in host-repl|esp32-repl) ;; *) [ -n "$source" ] || die "usage: jolt-emb run <target> <source.jolt> [out-dir]" ;; esac; }
+    do_build
+    case "$target" in
+      host-repl|esp32-repl) run_target "$target" "$OUT/repl.elf" ;;
+      *) run_target "$target" "$OUT/prog.elf" ;;
+    esac
+    ;;
+  *) die "usage: jolt-emb build|run <target> <source.jolt> [out-dir]" ;;
+esac

@@ -1,0 +1,12 @@
+;; jolt-emb FreeRTOS proof — a jolt program running as a FreeRTOS task.
+;;
+;; The BSP (jolt_freertos_bsp.c) prints a scheduler marker, then this program
+;; runs under the RTOS scheduler on bare-metal Cortex-M4 (QEMU). It is an
+;; ordinary jolt program — no RTOS awareness — which is the point: the same
+;; jolt source runs bare-metal (emb-verify-arm.sh) and under FreeRTOS.
+;; verify-freertos.sh triangulates the output under qemu-system-arm.
+(ns freertos-demo)
+(println "jolt-on-freertos: program body running")
+(prn 42)
+(prn 55)
+(println "jolt-on-freertos: program done")

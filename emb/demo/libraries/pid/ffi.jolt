@@ -1,0 +1,29 @@
+;; jolt-emb FFI declaration namespace for the PID shim
+;; (emb/demo/libraries/pid/pid_shim.cpp, wrapping the vendored
+;; Arduino-PID-Library).
+;;
+;; This is how a library's C surface is published to jolt: declare the signature
+;; table with (def-ffi ...), bind each entry with (def-ffn ...). A demo then
+;; just imports it —
+;;
+;;     (ns pid-demo
+;;       (:require [pid.ffi]))
+;;     (pid-configure 2.0 0.5 0.1)
+;;     (pid-compute 50.0 10.0)
+;;
+;; The emb front end (tools/emb-compile.clj) resolves [pid.ffi] to this sibling
+;; file, collects the table, and rewrites each (def-ffn ...) into the plain
+;; (def name (jolt.ffi/__cfn ...)) form the analyzer understands. The emitted C
+;; is identical to spelling __cfn out by hand; the machinery is all here, so the
+;; demo never touches it.
+(ns pid.ffi)
+
+(def-ffi '{pid-configure {:c-symbol "je_pid_configure"
+                          :argtypes  [:double :double :double]
+                          :rettype   :void}
+           pid-compute  {:c-symbol "je_pid_compute"
+                          :argtypes  [:double :double]
+                          :rettype   :double}})
+
+(def-ffn pid-configure)
+(def-ffn pid-compute)
