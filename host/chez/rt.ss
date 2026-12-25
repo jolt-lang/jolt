@@ -59,11 +59,10 @@
 ;; The scheme-adapter runtime loads FIRST: top-levels below (and in the
 ;; java/*.ss loads) call sa-* entry points. rt.ss owning this load makes every
 ;; loader of rt.ss — boot scripts, gate harnesses, emitted programs — correct
-;; by construction; a boot file loading it earlier is a harmless re-define.
+;; by construction. It brings in locks.ss, ticks.ss and fibers.ss with it, so
+;; jolt-with-mutex, a macro, is defined before any file that uses it. Load none of
+;; them a second time: each copy is startup and binary size in every program.
 (load "host/chez/scheme-adapter-runtime.ss")
-;; Before everything else that locks: jolt-with-mutex is a MACRO, so it has to be
-;; defined before any file that uses it is loaded. It depends on nothing but Chez.
-(load "host/chez/locks.ss")
 ;; One expansion at a time, under a counted lock. Chez's expander writes shared
 ;; state as it goes, most of all the first time code names a macro, and an
 ;; expansion that another one interleaved with faulted later with an invalid
@@ -4748,7 +4747,7 @@
 (load "host/chez/java/host-static.ss")          ; registries + jhost + the emit entry points
 (load "host/chez/java/enums.ss")                ; the enum model every enum shim declares through
 (load "host/chez/java/string-builder.ss")       ; StringBuilder/StringBuffer over jhost (shared)
-(load "host/chez/java/text-normalize.ss")       ; java.text.Normalizer's quick-check fast paths
+(lazy-load "host/chez/java/text-normalize.ss")       ; java.text.Normalizer's quick-check fast paths
 (load "host/chez/java/host-static-methods.ss")  ; Class/member static methods + fields
 (load "host/chez/java/class-model.ss")          ; java.lang.Class values + the class model core reads (shared)
 (load "host/chez/java/jutil-colls.ss")         ; java.util Map/Set/List shims to =, hash, pr, str (shared)
@@ -4928,8 +4927,8 @@
 ;; thread-local binding stack (dyn-binding.ss) into workers. pmap/pcalls/pvalues
 ;; (overlay, over `future`) light up once future-call exists here.
 (load "host/chez/java/concurrency.ss")
-(load "host/chez/java/references.ss")  ; java.lang.ref references, queues, the collection wakeup
-(load "host/chez/java/cleaner.ss")
+(lazy-load "host/chez/java/references.ss")  ; java.lang.ref references, queues, the collection wakeup
+(lazy-load "host/chez/java/cleaner.ss")
 ;; After concurrency.ss: take and poll wait as BlockingQueue.take does (ms->timeout).
 (lazy-load "host/chez/java/nio-watch.ss")          ; java.nio.file.WatchService (polling)
 ;; After concurrency.ss and over jutil-concurrent.ss's heap: take waits as
@@ -4951,12 +4950,11 @@
 (load "host/chez/java/async-dispatch.ss")
 
 ;; Fibers (R1, jolt-nvpr.2): the fiber primitive + single-carrier scheduler
-;; behind the CONTRACT.txt `coroutines` tier. Also loaded by
-;; scheme-adapter-runtime.ss (which loads first) so the adaptercheck gate sees
-;; the sa-fiber-* names; this second load is a harmless re-define. After
-;; async.ss — the R3/R4 channel path is the first consumer, and fibers.ss
-;; itself needs nothing from the runtime.
-(load "host/chez/fibers.ss")
+;; behind the CONTRACT.txt `coroutines` tier. scheme-adapter-runtime.ss loaded
+;; fibers.ss ahead of the runtime; the pieces of the runtime a park saves and
+;; restores exist now, so hand them over.
+(jolt-fibers-bind-runtime! jolt-finally-in dyn-binding-stack chez-current-ns-param *txn*)
+(set! jolt-park-unwinding?-hook jolt-fiber-park-unwinding?)
 
 ;; Fiber-aware <! / >! (R3, jolt-nvpr.4): the one waiter protocol for threads
 ;; and fibers. After BOTH async.ss (the channel + handler machinery) and
@@ -4969,7 +4967,7 @@
 ;; stdlib/jolt/continuations.clj presents as call-cc / letcc. After fibers.ss —
 ;; the guard that refuses an escape captured on another fiber reads the fiber
 ;; vreg, and refusing is what keeps a cross-fiber invoke from hanging.
-(load "host/chez/continuations.ss")
+(lazy-load "host/chez/continuations.ss")
 
 ;; The cheap park (R7, jolt-nvpr.9): __sm-spawn/__sm-take/__sm-put, the ops a
 ;; CPS'd go body (the pass in clojure.core.async) calls. A

@@ -669,13 +669,13 @@
              (slow shim) "))"))
       pooled?
       (let [shim (hoist-const (str "(protocol-fn-of " (chez-str-lit (:ns fnode)) " " (chez-str-lit (:name fnode)) ")"))
-            id (hoist-const (str "(intern-pm-key " (chez-str-lit (nth pk 0)) " " (chez-str-lit (nth pk 1)) ")"))]
-        (str "(let* ((" vf " " vf-src ")" binds ")"
-             " (if (eq? " vf " " shim ")"
-             " (let* ((" d " (jrec-pic-desc/i " (first ts) ")) (" f " (and " d " (jrdesc-vtable-ref " d " " id "))))"
-             " (if " f " " (psite-ticked c f d (with-site (:node c) (kept (emit-call tail? f ts (:tl c) (:ich c)))))
-             " " (kept (emit-call tail? vf ts (:tl c) (:ich c))) "))"
-             (slow shim) "))"))
+            id (hoist-const (str "(intern-pm-key " (chez-str-lit (nth pk 0)) " " (chez-str-lit (nth pk 1)) ")"))
+            f-call (with-site (:node c) (kept (emit-call tail? f ts (:tl c) (:ich c))))
+            vf-call (kept (emit-call tail? vf ts (:tl c) (:ich c)))]
+        (str "(let* ((" vf " " vf-src ")" binds ") (if (eq? " vf " " shim ")"
+             " (let ((" d " (jrec-pic-desc/i " (first ts) ")))"
+             " (if " d " (let ((" f " (jrdesc-vtable-ref " d " " id "))) (if " f " " (psite-ticked c f d f-call) " " vf-call "))"
+             " (let ((" f " (proto-host-vtable-ref " id " " (first ts) "))) (if " f " " f-call " " vf-call "))))" (slow shim) "))"))
       :else (str "(let* ((" vf " " vf-src ")" binds ")" (slow nil) ")"))))
 
 (defn- emit-jolt-invoke [c]

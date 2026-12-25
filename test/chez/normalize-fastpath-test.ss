@@ -29,7 +29,7 @@
 ;; strings. The fast path must agree with Chez character for character.
 
 (import (chezscheme))
-(load "host/chez/scheme-adapter-runtime.ss")   ; sa-string-copy-range!
+(load "host/chez/rt.ss")   ; the file registers java.text.Normalizer
 (load "host/chez/java/text-normalize.ss")
 
 (define total 0) (define fails 0)

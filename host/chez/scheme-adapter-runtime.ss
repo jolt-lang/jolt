@@ -16,13 +16,11 @@
 ;; (derived from what the callers actually tolerate — see .dirge/specs/
 ;; psl-r3-system-tier.md for the per-site tolerance table).
 ;;
-;; Loaded FIRST in bld-runtime-manifest (before rt.ss) so the sa-* names are
-;; bound before rt.ss's own top level and the java/*.ss files it loads run —
-;; rt.ss:51 and process.ss:338 are MACROS that resolve sa-os-family at
-;; expansion time. PSL R5+R6 pinned this order; the R3 comment claiming
-;; "second, after rt.ss" is obsolete.
+;; Loaded FIRST by rt.ss, so the sa-* names are bound before rt.ss's own top
+;; level and the java/*.ss files it loads run: some of those are MACROS that
+;; resolve sa-os-family at expansion time.
 ;; NO (import (chezscheme)) here: this file is INLINED into the flat runtime
-;; (bld-runtime-manifest, and again via rt.ss's own load) — a mid-program
+;; (through rt.ss's load) — a mid-program
 ;; import re-exposes Chez's error/warning bindings over rt.ss's %chez-error
 ;; shadowing and turned compile warnings fatal in standalone `jolt build`
 ;; (the bare-directory smoke caught it). Runtime files never import; the

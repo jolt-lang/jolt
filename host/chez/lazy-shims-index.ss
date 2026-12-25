@@ -4,7 +4,15 @@
 ;; Regenerate with `chez --script tools/lazy-shims-gen.ss`; `make lazyshims`
 ;; fails while it is stale.
 (lazy-shims-index!
-  '(("host/chez/java/array-deque.ss"
+  '(("host/chez/continuations.ss"
+     (deps)
+     (classes)
+     (statics)
+     (methods)
+     (tags)
+     (vars "jolt.host/call-cc" "jolt.host/escape-fn?")
+     (supers))
+    ("host/chez/java/array-deque.ss"
      (deps)
      (classes "ArrayDeque" "java.util.ArrayDeque")
      (statics)
@@ -56,6 +64,14 @@
      (methods)
      (tags)
      (vars "jolt.host/extend-class!")
+     (supers))
+    ("host/chez/java/cleaner.ss"
+     (deps "host/chez/java/references.ss")
+     (classes "Cleaner" "java.lang.ref.Cleaner")
+     (statics)
+     (methods)
+     (tags "cleanable" "cleaner")
+     (vars)
      (supers))
     ("host/chez/java/concurrency-sync.ss"
      (deps)
@@ -163,6 +179,14 @@
      (tags "jolt-env-map" "jolt-runtime" "process" "process-builder" "process-handle" "process-handle-info" "process-redirect" "process-redirect-type")
      (vars)
      (supers))
+    ("host/chez/java/references.ss"
+     (deps)
+     (classes "Reference" "ReferenceQueue" "SoftReference" "WeakReference" "java.lang.ref.Reference" "java.lang.ref.ReferenceQueue" "java.lang.ref.SoftReference" "java.lang.ref.WeakReference")
+     (statics)
+     (methods)
+     (tags "ref-queue" "soft-ref" "weak-ref")
+     (vars)
+     (supers))
     ("host/chez/java/scanner.ss"
      (deps)
      (classes "Scanner" "java.util.Scanner")
@@ -172,6 +196,14 @@
      (vars)
      (supers
        ("java.util.Scanner" "java.util.Iterator" "java.io.Closeable")))
+    ("host/chez/java/text-normalize.ss"
+     (deps)
+     (classes "Normalizer" "Normalizer$Form" "java.text.Normalizer" "java.text.Normalizer$Form")
+     (statics)
+     (methods)
+     (tags "normalizer-form")
+     (vars)
+     (supers))
     ("host/chez/java/zip-gzip.ss"
      (deps)
      (classes "GZIPInputStream" "GZIPOutputStream" "java.util.zip.GZIPInputStream" "java.util.zip.GZIPOutputStream")
