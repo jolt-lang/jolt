@@ -1184,7 +1184,7 @@
       "}")))
 
 (define (jrec-equiv=? a b)
-  (let ((ia (and (jrec? a) (jrdesc-ifc-of a))))
+  (let ((ia (and (jrec? a) (jrdesc-ifc/i a))))
     (if (and ia (vector-ref ia 14) (jrec? b))
         (and (or (eq? (jrec-desc a) (jrec-desc b)) (jrec-record? b))
              (jrec=? a b))
@@ -1237,13 +1237,15 @@
                           (loop (jolt-next s)))))))
          (else #f))))
     ((vector-ref (vector-ref ix 12) 0) =>
-     (lambda (m) (if (jolt-truthy? (jolt-invoke m x o)) #t #f)))
+     (lambda (m)
+       (if (jolt-truthy? (jolt-site-kept (m x o))) #t #f)))
     (else (jrec-equals x ix o io))))
 
 (define (jrec-equals x ix o io)
   (cond
     ((vector-ref (vector-ref ix 12) 1) =>
-     (lambda (m) (if (jolt-truthy? (jolt-invoke m x o)) #t #f)))
+     (lambda (m)
+       (if (jolt-truthy? (jolt-site-kept (m x o))) #t #f)))
     ((vector-ref ix 3) (and io (vector-ref io 3) (jrec=? x o)))
     (else (eq? x o))))
 
@@ -1290,6 +1292,12 @@
   (syntax-rules ()
     ((_) (fx+ jch-graph-epoch jolt-proto-epoch))))
 
+(define (jrec-equality-method m)
+  (cond
+    ((not m) #f)
+    ((proc-accepts? m 2) m)
+    (else (lambda (x o) (jolt-invoke m x o)))))
+
 (define (jrdesc-derive-ifc d record?)
   (let ((tag (jrdesc-tag d))
         (rtag (jrdesc-rtag d))
@@ -1319,7 +1327,9 @@
       (make-weak-eq-hashtable) (make-weak-eq-hashtable)
       (make-weak-eq-hashtable)
       (let ((equiv (find-method-any-protocol rtag "equiv")))
-        (vector equiv (find-method-any-protocol rtag "equals")
+        (vector (jrec-equality-method equiv)
+          (jrec-equality-method
+            (find-method-any-protocol rtag "equals"))
           (and (or record?
                    equiv
                    (jch-isa? tag "clojure.lang.IPersistentCollection"))
@@ -2060,11 +2070,6 @@
          (not (jrec-plain? coll))
          (not (jrec-cl coll "cons"))))
   jrec-plain-conj)
-
-(register-empty-arm!
-  (lambda (coll)
-    (and (jrec-collection? coll) (not (jrec-plain? coll))))
-  (lambda (coll) (jolt-nil? (jolt-seq coll))))
 
 (define %r-jolt-peek jolt-peek)
 

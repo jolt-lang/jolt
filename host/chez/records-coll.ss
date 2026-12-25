@@ -36,7 +36,7 @@
 ;; slot 5 its declared Sequential, slot 3 whether it is a defrecord — where the
 ;; arm used to look equiv and equals up by name on every compare.
 (define (jrec-equiv=? a b)
-  (let ((ia (and (jrec? a) (jrdesc-ifc-of a))))
+  (let ((ia (and (jrec? a) (jrdesc-ifc/i a))))
     (if (and ia (vector-ref ia 14) (jrec? b))
         ;; what the walk below answers for a plain record on the left — its
         ;; equiv is the generated field-wise one, against a record of the same
@@ -84,12 +84,12 @@
                                   (loop (jolt-next s)))))))
                  (else #f))))
         ((vector-ref (vector-ref ix 12) 0)
-         => (lambda (m) (if (jolt-truthy? (jolt-invoke m x o)) #t #f)))
+         => (lambda (m) (if (jolt-truthy? (jolt-site-kept (m x o))) #t #f)))
         (else (jrec-equals x ix o io))))
 ;; x.equals(o)
 (define (jrec-equals x ix o io)
   (cond ((vector-ref (vector-ref ix 12) 1)
-         => (lambda (m) (if (jolt-truthy? (jolt-invoke m x o)) #t #f)))
+         => (lambda (m) (if (jolt-truthy? (jolt-site-kept (m x o))) #t #f)))
         ((vector-ref ix 3) (and io (vector-ref io 3) (jrec=? x o)))
         (else (eq? x o))))
 (register-eq-arm! (lambda (a b) (not (eq? (jrec? a) (jrec? b)))) jrec-equiv=?)
@@ -176,6 +176,14 @@
 ;; and the call was a third of that hit (9 ns, #1713). Two global reads.
 (define-syntax jrdesc-ifc-epoch
   (syntax-rules () ((_) (fx+ jch-graph-epoch jolt-proto-epoch))))
+;; Equality always passes the receiver and the other value. Check the impl
+;; once per descriptor so each key comparison can call it without building
+;; and counting an argument list. A same-named method of a different arity
+;; or a non-procedure still gets jolt-invoke's normal dispatch and errors.
+(define (jrec-equality-method m)
+  (cond ((not m) #f)
+        ((proc-accepts? m 2) m)
+        (else (lambda (x o) (jolt-invoke m x o)))))
 ;; The shape order is the JVM's print-method precedence, verified against it: ISeq
 ;; outranks IPersistentVector / IPersistentSet / IPersistentMap, and IRecord
 ;; outranks IPersistentMap (prefer-method), so a defrecord has no shape at all.
@@ -260,8 +268,8 @@
             ;; MapEquivalence (APersistentMap.equiv's test — flatland's ordered
             ;; map passes it, a defrecord does not), a java.util.Set.
             (let ((equiv (find-method-any-protocol rtag "equiv")))
-              (vector equiv
-                      (find-method-any-protocol rtag "equals")
+              (vector (jrec-equality-method equiv)
+                      (jrec-equality-method (find-method-any-protocol rtag "equals"))
                       (and (or record? equiv (jch-isa? tag "clojure.lang.IPersistentCollection")) #t)
                       (and (not record?)
                            (or (tag-declares-sequential? rtag) (jch-isa? tag "java.util.List")) #t)
@@ -931,6 +939,8 @@
     (cond ((jolt-nil? r) jolt-nil)
           ((self-iseq? r) r)
           (else (jolt-seq r)))))
+;; This also serves empty? on a deftype. Its fallback already tests
+;; (nil? (seq coll)), so there is no need to look up cons or first here.
 (register-seq-arm! (lambda (x) (jrec-cl x "seq")) self-seq-arm)
 
 (register-conj-arm! (lambda (coll) (jrec-cl coll "cons"))
@@ -944,11 +954,6 @@
   jrec-plain-conj)
 ;; peek/pop on a deftype implementing IPersistentStack (data.priority-map, which
 ;; core.cache's LRU/LU caches lean on) dispatch to its methods.
-;; empty? over a jrec: a map-like deftype is empty iff its entry seq is (data
-;; .priority-map's peek calls (.isEmpty this) -> empty?). jolt-seq is method-first,
-;; so this asks the type's own seq/count rather than counting the jrec's fields.
-(register-empty-arm! (lambda (coll) (and (jrec-collection? coll) (not (jrec-plain? coll))))
-  (lambda (coll) (jolt-nil? (jolt-seq coll))))
 (define %r-jolt-peek jolt-peek)
 (set! jolt-peek (lambda (coll)
   (cond ((jrec-cl coll "peek") => (lambda (m) (jolt-invoke m coll)))

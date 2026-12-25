@@ -68,6 +68,40 @@
 (no-arm-claims "conj" jolt-conj1-arms)
 (no-arm-claims "get" jolt-get-arms)
 
+;; A deftype's empty? needs just the ordinary seq fallback. The collection
+;; marker (cons) must not cause a second dispatch or a shortcut via count.
+(evv "(deftype Bag [items calls]
+        clojure.lang.IPersistentCollection
+        (cons [this x] (swap! items conj x) this)
+        (count [_] (throw (Exception. \"unexpected count\")))
+        (equiv [_ other] (= @items @(.-items ^Bag other)))
+        clojure.lang.Seqable
+        (seq [_] (swap! calls inc) (seq @items))
+        Object (equals [_ other] false))")
+(ok "a collection deftype uses the empty? fallback"
+    (let ((b (evv "(Bag. (atom []) (atom 0))")))
+      (not (exists (lambda (arm) ((car arm) b)) jolt-empty-arms))))
+(is "empty? asks seq once per call and equiv takes precedence over equals"
+    "[true true false false 2]"
+    "(let [calls (atom 0) a (Bag. (atom []) calls) b (Bag. (atom []) calls)
+           empty-before (empty? a) equal-before (= a b)]
+       (conj a 1)
+       [empty-before equal-before (empty? a) (= a b) @calls])")
+(is "a custom equals runs on each probe, including after a change"
+    "[:hit :miss 2]"
+    "(do (deftype Probe [id calls]
+           Object
+           (equals [_ other] (swap! calls inc) (= @id @(.-id ^Probe other))))
+         (let [id (atom 1) calls (atom 0) m {(Probe. id calls) :hit}
+               k (Probe. (atom 1) calls) before (get m k)]
+           (reset! id 2)
+           [before (get m k :miss) @calls]))")
+(is "a same-named protocol method still reports an arity error"
+    ":arity"
+    "(do (defprotocol OddEquality (equiv [x]))
+         (deftype Odd [x] OddEquality (equiv [_] x))
+         (try (= (Odd. 1) (Odd. 2)) (catch clojure.lang.ArityException _ :arity)))")
+
 ;; --- each op answers what the walk did ----------------------------------------
 (is "count" "3" "(count (->P 1 2 3))")
 (is "count with ext" "4" "(count (assoc (->P 1 2 3) :w 4))")
