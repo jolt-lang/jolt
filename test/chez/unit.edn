@@ -5284,6 +5284,36 @@
   {:suite "update-in / assoc-in / fnil" :label "update-in with a nil f is the JVM apply NullPointerException at every arity, raised after the walk and without realizing a lazy tail" :expr "(let [msg (fn [t] (try (t) :no-throw (catch NullPointerException e (second (re-find #\"IFn[.](\\w+)\" (ex-message e))))))] [(msg #(update-in {:a 1} [:a] nil)) (msg #(update-in {:a 1} [:a :b] nil 1)) (msg #(update-in {:a 1} '(:a) nil 1 2)) (msg #(update-in {:a 1} [] nil 1 2 3)) (msg #(update-in {:a 1} [:a] nil 1 2 3 4)) (msg #(apply update-in {} [:a] nil 1 2 3 (range)))])" :expected "[\"applyTo\" \"applyTo\" \"applyTo\" \"applyTo\" \"applyTo\" \"applyTo\"]"}
   {:suite "update-in / assoc-in / fnil" :label "update-in keeps the JVM arglists over its unrolled arities" :expr "[(:arglists (meta #'update-in)) (:arglists (meta #'assoc-in)) (:arglists (meta #'fnil))]" :expected "[([m ks f & args]) ([m [k & ks] v]) ([f x] [f x y] [f x y z])]"}
   {:suite "update-in / assoc-in / fnil" :label "apply of an fnil fn passes a lazy rest at every default count, for fn and non-fn f" :expr "[(take 4 (apply (fnil (fn [a b c & r] (cons a r)) :x) nil 1 2 (range))) (take 4 (apply (fnil (fn [a b c & r] (list* a b r)) :x :y) nil nil 3 (range))) (take 4 (apply (fnil (fn [a b c & r] (list* a b c r)) :x :y :z) nil nil nil (range))) (apply (fnil #'vector :x) nil 1 2 [3 4]) (apply (fnil #'vector :x :y) nil nil 3 [4]) (apply (fnil #'vector :x :y :z) nil nil nil [4 5])]" :expected "[(:x 0 1 2) (:x :y 0 1) (:x :y :z 0) [:x 1 2 3 4] [:x :y 3 4] [:x :y :z 4 5]]"}
+  {:suite "regex-fast-search" :label "a disjoint final class can be empty, but an optional class before a required one may need backtracking"
+   :expr "(let [p #\"(\\p{Lu}+)(\\p{Ll}*)\"]
+            [(jolt.host/regex-search-plan p)
+             (re-seq p \"éAB-ΣδΓ!\")
+             (clojure.string/replace \"aa\" #\"(a+)b*a\" \"[$1]\")])"
+   :expected "[:flat-cset ([\"AB\" \"AB\" \"\"] [\"Σδ\" \"Σ\" \"δ\"] [\"Γ\" \"Γ\" \"\"]) \"[a]\"]"}
+  {:suite "regex-replace" :label "replace runs and grouped matches with Unicode, named and numeric references and escapes"
+   :expr "(let [p #\"(?<head>\\p{Lu}+)(\\p{Ll}*)\"]
+            [(clojure.string/replace \"a💡?? é_2\" #\"[^\\w\\s]+\" \"\")
+             (clojure.string/replace \"--AβZ!Ωπ\" p \"${head}-$2:$0;\")
+             (clojure.string/replace \"a12b3\" #\"(\\d+)\" \"\\\\$1-$12-\\\\\\\\\")
+             (clojure.string/replace \"a12b3\" #\"\\d+\" \"<$0>\")])"
+   :expected "[\"a _2\" \"--A-β:Aβ;Z-:Z;!Ω-π:Ωπ;\" \"a$1-122-\\\\b$1-32-\\\\\" \"a<12>b<3>\"]"}
+  {:suite "regex-replace" :label "replacement errors are deferred until a match"
+   :expr "(let [p #\"(\\d+)\"] [(clojure.string/replace \"abc\" p \"$2\")
+              (try (clojure.string/replace \"x1\" p \"$2\") (catch IndexOutOfBoundsException _ :bad-group))
+              (try (clojure.string/replace \"x1\" p \"$\") (catch IllegalArgumentException _ :bad-ref))])"
+   :expected "[\"abc\" :bad-group :bad-ref]"}
+  {:suite "regex-replace" :label "function results are literal, optional groups and zero-width matches keep engine semantics"
+   :expr "[(clojure.string/replace \"a12b3\" #\"(\\d+)\" (fn [[_ g]] (str \"$\" g)))
+           (clojure.string/replace \"ab a\" #\"a(b)?\" \"[$1]\")
+           (clojure.string/replace \"éé\" #\"(?=é)\" \"!\")
+           (clojure.string/replace-first \"a1b2\" #\"(\\d+)\" \"<$1>\")]"
+   :expected "[\"a$12b$3\" \"[b] []\" \"!é!é\" \"a<1>b2\"]"}
+  {:suite "str-split-fast" :label "Unicode class runs respect split limits, empty input and trailing delimiters"
+   :expr "(let [p #\"[^\\p{L}\\p{N}]+\"]
+            [(mapv #(clojure.string/split \"💡α--β..!\" p %) [-1 0 1 2])
+             (clojure.string/split \"\" p)
+             (clojure.string/split \"--\" p)])"
+   :expected "[[[\"\" \"α\" \"β\" \"\"] [\"\" \"α\" \"β\"] [\"💡α--β..!\"] [\"\" \"α--β..!\"]] [\"\"] []]"}
   ;; Fast regex search plans (literals, flat-segment/pivot scanners, literal &
   ;; first-char prefilters) — exact Clojure/JVM semantics across edge cases.
   {:suite "regex-fast-search" :label "pure literal re-find and re-seq including 1-char, multi-char, escaped, unicode, empty, and nil" :expr "[(re-find #\"a\" \"bba\") (re-find #\"a\" \"bbb\") (re-seq #\"a\" \"abaca\") (re-seq #\"a\" \"bbb\") (re-find #\"ERROR\" \"ok ERROR warn ERROR\") (re-seq #\"ERROR\" \"ok ERROR warn ERROR\") (re-find #\"\\.\" \"a.b\") (re-seq #\"==\" \"a===b==\") (re-find #\"é\" \"café\") (re-seq #\"😀\" \"x😀y😀\") (re-find #\"ERROR\" \"\") (re-find #\"ERROR\" nil) (re-seq #\"ERROR\" nil)]" :expected "[\"a\" nil (\"a\" \"a\" \"a\") nil \"ERROR\" (\"ERROR\" \"ERROR\") \".\" (\"==\" \"==\") \"é\" (\"😀\" \"😀\") nil nil nil]"}
