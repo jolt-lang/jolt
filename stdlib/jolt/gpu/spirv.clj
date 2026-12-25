@@ -253,12 +253,16 @@
       (emit! 56)
       (let [{:keys [next types decorations fn]} @*m*]
         (vec (concat [0x07230203 0x00010500 0 next 0]
-                     ;; Shader, Int64, PhysicalStorageBufferAddresses
-                     (mapcat #(ins 17 [%]) [1 11 5347])
+                     ;; Shader, Int64, PhysicalStorageBufferAddresses,
+                     ;; SignedZeroInfNanPreserve
+                     (mapcat #(ins 17 [%]) [1 11 5347 4466])
                      (ins 11 (into [glsl-set] (string-words "GLSL.std.450")))
                      (ins 14 [5348 1])
                      (ins 15 (concat [5 main] (string-words "kern") [push gid]))
                      (ins 16 (into [main 17] (local-size ndims)))
+                     ;; SignedZeroInfNanPreserve for 32-bit floats: without it a
+                     ;; driver may take (= x x) for true and -0.0 for 0.0
+                     (ins 16 [main 4461 32])
                      decorations types fn))))))
 
 (defn words->hex [ws] (str/join (map #(format "%08x" %) ws)))

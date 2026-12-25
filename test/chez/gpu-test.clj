@@ -57,6 +57,7 @@
 (rejects "four ranges" #"index ranges" '[^long n] '[a n b n c n d n] 'a)
 (rejects "an index twice" #"index ranges" '[^long n] '[i n i n] 'i)
 (rejects "extent of an index" #"cannot depend on another index" '[^long n] '[y n x y] 'x)
+(rejects "31 buffers" #"at most 30 buffers" (mapv #(with-meta (symbol (str "b" %)) {:tag 'longs}) (range 31)) '[i 1] '(aget b0 i))
 (rejects "extent from data" #"long arithmetic over the" '[^longs a] '[i (aget a 0)] 'i)
 (rejects "double extent" #"long count" '[^float n] '[i n] 'i)
 (rejects "ordinary fn" #"not allowed in a native region" '[^long n] '[i n] '(println i))
@@ -231,6 +232,15 @@
   (runs (str f) (compile! (str f) '[^floats a ^floats o] '[i (alength a)] (list 'aset 'o 'i (list f '(aget a i))))
         [[:float xs] [:float (count xs)]] (fn [[r [_ o]]] (and (nil? r) (near? (map jf xs) o 1e-3)))))
 
+;; a comparison of NaN with itself, and the sign of a negated zero
+(runs "NaN is not itself" (compile! "nan" '[^floats a ^floats o] '[i (alength a)]
+                                    '(let [x (aget a i)] (aset o i (if (= x x) 1.0 0.0))))
+      [[:float [##NaN 0.0 ##Inf]] [:float 3]]
+      (fn [[r [_ o]]] (and (nil? r) (= o [0.0 1.0 1.0]))))
+(runs "a negated zero" (compile! "neg" '[^floats a ^floats o] '[i (alength a)] '(aset o i (/ 1.0 (- (aget a i)))))
+      [[:float [0.0 -0.0]] [:float 2]]
+      (fn [[r [_ o]]] (and (nil? r) (= o [##-Inf ##Inf]))))
+
 ;; --- longs against native regions --------------------------------------------------------
 
 (def edge [0 1 -1 2 -2 7 -7 63 64 255 2147483647 -2147483648 2147483648 4294967296 -4294967297 3037000499 3037000500
@@ -288,6 +298,9 @@
 ;; --- the macros, batches and lifetimes ------------------------------------------------------
 
 (defn add-one! [^long unused xs] (gpu/kernel [^longs xs] [i (alength xs)] (aset xs i (inc (aget xs i)))))
+(defn slow! [xs k]
+  (gpu/kernel [^longs xs ^long k] [i (alength xs)]
+    (aset xs i (loop [j 0 s (aget xs i)] (if (< j k) (recur (inc j) (bit-and 1023 (+ (* s 3) j))) 777)))))
 (defn twice! [xs ys] (gpu/kernel [^longs xs ^longs ys] [i (alength ys)] (aset ys i (* 2 (aget xs i)))))
 
 (when device?
@@ -299,6 +312,22 @@
     (check= "write! inside a batch" [6 7] (gpu/batch (add-one! 0 a) (gpu/write! a [5 6]) (add-one! 0 a) (vec (take 2 (gpu/read a)))))
     (check= "a batch that throws sends nothing" [:no 6]
             [(try (gpu/batch (add-one! 0 a) (throw (ex-info "x" {}))) (catch Throwable _ :no)) (first (gpu/read a))])
+    (check= "a nested batch that throws sends nothing, and the outer one the rest" 8
+            (do (gpu/batch (add-one! 0 a)
+                           (try (gpu/batch (add-one! 0 a) (gpu/batch (add-one! 0 a)) (throw (ex-info "x" {})))
+                                (catch Throwable _ nil))
+                           (add-one! 0 a))
+                (let [r (first (gpu/read a))] (gpu/write! a [6]) r)))
+    ;; one thread is waiting for the device when another reads
+    (check= "a read waits for another thread's flush" #{777}
+            (with-open [c (gpu/buffer :long 100000)]
+              (set (for [_ (range 3)]
+                     (do (gpu/write! c (long-array 100000))
+                         (gpu/batch
+                          (slow! c 5000)
+                          (let [f (future (gpu/flush!))
+                                g (future (Thread/sleep 5) (aget (gpu/read c) 99999))]
+                            @f @g)))))))
     (check= "more than one submission's worth" 3006 (do (gpu/batch (dotimes [_ 3000] (add-one! 0 a))) (first (gpu/read a))))
     (check= "a failure in a batch" 'ArrayIndexOutOfBoundsException
             (with-open [c (gpu/buffer :long 1)] (first (thrown #(gpu/batch (add-one! 0 a) (twice! c b) (add-one! 0 a))))))
@@ -342,5 +371,7 @@
     (check= "fold overflow" 'ArithmeticException (first (thrown #(gpu/fold * [^longs ls] [i (alength ls)] (* 100 (aget ls i))))))
     (check= "fold in a batch" 230 (gpu/batch (add-one! 0 ls) (gpu/fold + [^longs ls] [i (alength ls)] (aget ls i))))))
 
+;; the futures' threads would hold the exit for a minute
+(shutdown-agents)
 (println "gpu-test:" @checks "checks," fuzz-n "random programs" (if device? "" "(no device: nothing was run)"))
 (if (zero? @failures) (println "GPU OK") (do (println @failures "gpu-test failure(s)") (System/exit 1)))
