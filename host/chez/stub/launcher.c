@@ -311,5 +311,11 @@ int main(int argc, char *argv[]) {
   Sscheme_deinit();
   startup_profile_mark(startup_profile, startup_started, &startup_last,
                        "Sscheme_deinit");
-  return status;
+  /* _exit, not a return into exit(): exit() runs the C exit handlers, and a
+     native library's handler frees state a still-running thread is using
+     (OpenSSL's does, and an exit during a TLS handshake died with SIGSEGV).
+     System/exit from another thread already ends this way (rt.ss). stdio is
+     the one thing exit() did that a program can see, so it is flushed here. */
+  fflush(NULL);
+  _exit(status);
 }

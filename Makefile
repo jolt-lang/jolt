@@ -184,7 +184,7 @@ install: build
 # naming the covered tree is written ONLY on a complete pass. `make gate-status`
 # answers "is this working tree gated?" — which is not something to remember.
 
-CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
+CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait exitteardown watchsmoke fifofallback completionssmoke depscpcache depsunit \
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke emitcachesmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer typeconstraint inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash stringloops opfacts instancemiss constinline \
@@ -1148,6 +1148,11 @@ scriptsmoke: testbin
 # each case's outcome was measured on JDK 21.
 exitwait: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-wait-smoke.sh
+
+# The process ends with the status it asked for while another thread is inside
+# a native library whose C exit handler tears its state down (OpenSSL's does).
+exitteardown: testbin
+	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-native-teardown-smoke.sh
 
 # `jolt watch`: a running program picks up each edit to the project's sources
 # through jolt.reload, and survives a broken one.

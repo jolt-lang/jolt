@@ -4738,6 +4738,7 @@
   (let ((mc (open-output-file main-c 'replace)))
     (put-string mc
       (string-append
+        "#include <stdio.h>\n#include <stdlib.h>\n#ifndef _WIN32\n#include <unistd.h>\n#endif\n"
         "#include \"scheme.h\"\n#include \"jolt_zlib.h\"\n#include \"boot_data.h\"\n"
         (bld-boot-prefetch-defn)
         "int main(int argc, char *argv[]) {\n"
@@ -4746,7 +4747,9 @@
         "  Sregister_boot_file_bytes(\"jolt\", (void *)jolt_boot, jolt_boot_len);\n"
         "  Sbuild_heap(0, jolt_register_zlib);\n"
         "  int status = Sscheme_start(argc, (const char **)argv);\n"
-        "  Sscheme_deinit();\n  return status;\n}\n"))
+        "  Sscheme_deinit();\n"
+        ;; not a return into exit(): see the end of stub/launcher.c
+        "  fflush(NULL);\n  _exit(status);\n}\n"))
     (close-port mc))
   (bld-write-zlib-header! (path-parent main-c)))
 
