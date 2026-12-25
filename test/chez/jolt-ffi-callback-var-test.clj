@@ -3,7 +3,8 @@
 ;; A callback over a VAR, the way babashka.ffi code writes it so C calls the
 ;; current definition after a redefinition: (ffi/callback arena #'f ...).
 
-(require '[jolt.ffi :as ffi])
+(require '[clojure.string :as str]
+         '[jolt.ffi :as ffi])
 
 (def failures (atom []))
 (defmacro check [label expr]
@@ -39,6 +40,38 @@
        (= 30 (call-int follows 3)))
 (check "a fn callback keeps the function it was given"
        (= 9 (call-int fixed 3)))
+
+;; what is callable without being a fn, and what is not callable at all
+(defmulti sign (fn [x] (neg? x)))
+(defmethod sign true [_] -1)
+(defmethod sign false [_] 1)
+(check "a multimethod" (= [-1 1] (let [p (ffi/callback (ffi/global-arena) sign [:int] :int)] [(call-int p -5) (call-int p 5)])))
+(check "a map" (= 7 (call-int (ffi/callback (ffi/global-arena) {3 7} [:int] :int) 3)))
+(check "a var through export!"
+       (do (ffi/export! "jolt_callback_var_test" #'sq [:int] :int) true))
+
+;; (in atoms, since a literal one is already a compile error)
+(defn message [f] (try (f) nil (catch IllegalArgumentException e (ex-message e))))
+(doseq [[label f] [["callback" #(ffi/callback (ffi/global-arena) @(atom 42) [:int] :int)]
+                   ["foreign-callable" #(ffi/foreign-callable @(atom nil) [:int] :int)]
+                   ["export!" #(ffi/export! "jolt_callback_var_bad" @(atom "f") [:int] :int)]]]
+  (check (str label " over a value that cannot be called raises when it is built")
+         (str/starts-with? (str (message f)) "jolt.ffi: a callback needs a function or a var, got ")))
+(check "an option that is not :collect-safe does not compile"
+       (str/includes? (str (try (eval '(jolt.ffi/foreign-callable inc [:int] :int :collect_safe))
+                                (catch Throwable e (str (ex-message e) (some-> (ex-cause e) ex-message)))))
+                      "only option is :collect-safe"))
+
+;; a callback refused by its arena leaves nothing registered
+(let [arena (ffi/confined-arena)
+      release ffi/free-callable
+      released (atom 0)]
+  ((:close arena))
+  (check "a closed arena refuses a callback and releases its pointer"
+         (with-redefs [ffi/free-callable (fn [p] (swap! released inc) (release p))]
+           (and (str/includes? (str (try (ffi/callback arena sq [:int] :int) (catch Throwable e (ex-message e))))
+                               "the arena is closed")
+                (= 1 @released)))))
 
 (when (seq @failures)
   (binding [*out* *err*]
