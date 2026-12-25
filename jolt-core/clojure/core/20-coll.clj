@@ -241,11 +241,9 @@
          ([x y z & args] (boolean (and (epn x y z)
                                        (every? #(every? % args) ps))))))))
 
-;; Expressed over reduce+reduced (like every?) so a chunked source drives reduce's
-;; index loop. Returns the first truthy (pred x), or nil; reduced short-circuits on
-;; the first match, keeping it lazy over infinite seqs.
-(defn some [pred coll]
-  (reduce (fn [_ x] (let [v (pred x)] (if v (reduced v) nil))) nil coll))
+;; Native (natives-seq.ss core-some): index vectors and strings, seq walk
+;; elsewhere, avoiding an inner closure and reduced box per call.
+(def some jolt.host/some)
 
 ;; The reference's some-fn, arity for arity: each returned fn named
 ;; sp1/sp2/sp3/spn (its class, clojure.core$some_fn$sp1__N), the predicates tested
@@ -293,14 +291,14 @@
 
 (defn split-with [pred coll] [(take-while pred coll) (drop-while pred coll)])
 
-(defn qualified-keyword? [x] (and (keyword? x) (some? (namespace x))))
+(def qualified-keyword? jolt.host/qualified-keyword?)
 (defn simple-keyword? [x] (and (keyword? x) (nil? (namespace x))))
 (defn qualified-symbol? [x] (and (symbol? x) (some? (namespace x))))
 (defn simple-symbol? [x] (and (symbol? x) (nil? (namespace x))))
 
 (defn ident? [x] (or (keyword? x) (symbol? x)))
 
-(defn qualified-ident? [x] (or (qualified-symbol? x) (qualified-keyword? x)))
+(def qualified-ident? jolt.host/qualified-ident?)
 
 (defn simple-ident? [x] (or (simple-symbol? x) (simple-keyword? x)))
 

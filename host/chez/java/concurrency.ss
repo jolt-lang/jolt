@@ -1239,7 +1239,14 @@
 ;; at jolt-delay-force. A per-delay mutex nothing takes would be worse than none.
 (define-record-type jolt-delay (fields thunk (mutable realized?) (mutable value) (mutable exn))
   (nongenerative jolt-delay-v2))
-(define (jolt-make-delay thunk) (make-jolt-delay thunk #f jolt-nil #f))
+;; Keep the original type readable for previously dumped delays. A fresh delay
+;; carries its own thin monitor so the first force avoids the shared weak table.
+;; The image walk gives the restored object a fresh unlocked monitor.
+(define-record-type monitored-delay (parent jolt-delay)
+  (fields monitor) (nongenerative jolt-monitored-delay-v1))
+(define (make-delay-monitor) (vector #f #f 0 #f '() #f #f '()))
+(define (jolt-make-delay thunk)
+  (make-monitored-delay thunk #f jolt-nil #f (make-delay-monitor)))
 ;; realized? is the one word a reader needs: #f, or the answer, (value) or #(exn). The
 ;; loads of two fields can reorder on arm64, so a reader that went by a flag could see
 ;; it set with exn still unset and answer nil for a failed delay. value and exn are
@@ -1319,7 +1326,7 @@
           (let ((gr (call/1cc
                       (lambda (k)
                         (jolt-guard-body k
-                          (let ((v (jolt-invoke (jolt-delay-thunk d))))
+                          (let ((v (jolt-invoke0 (jolt-delay-thunk d))))
                             (jolt-delay-value-set! d v)
                             (jolt-delay-publish! d (list v))))))))
             (when (jolt-caught? gr)
@@ -1415,6 +1422,7 @@
   (case-lambda
     ((x) (cond ((jolt-atom? x) (jolt-atom-val x))
                ((jvol? x) (jvol-v x))
+               ((jolt-delay? x) (jolt-delay-force x))
                (else (%conc-deref-general x))))
     ((x ms val) (%conc-deref-general x ms val))
     ((x . opts) (apply %conc-deref-general x opts))))
@@ -1718,10 +1726,30 @@
   (vector-set! m monitor-i-owner #f))
 
 (define (object-monitor obj)
-  (jolt-with-mutex monitor-table-lock
-    (or (hashtable-ref monitor-table obj #f)
-        (let ((m (make-monitor)))
-          (hashtable-set! monitor-table obj m) m))))
+  (if (monitored-delay? obj)
+      (monitored-delay-monitor obj)
+      (jolt-with-mutex monitor-table-lock
+        (or (hashtable-ref monitor-table obj #f)
+            (let ((m (make-monitor)))
+              (hashtable-set! monitor-table obj m) m)))))
+
+;; A delay normally takes its monitor exactly once, with no contention. Its
+;; owner word, recursive count and release path work as usual, but no OS
+;; synchronization objects are needed until a slow path asks for bk. All
+;; users of either condition take bk first, including Object.wait/notify.
+;; Publish bk last so a racing forcer sees both conditions with it.
+(define (monitor-bk m)
+  (let ((bk (vector-ref m monitor-i-bk)))
+    (if bk
+        (begin (memory-order-acquire) bk)
+        (jolt-with-mutex monitor-table-lock
+          (or (vector-ref m monitor-i-bk)
+              (let ((bk (make-mutex)))
+                (vector-set! m monitor-i-cv (jolt-make-cv))
+                (vector-set! m monitor-i-wcv (jolt-make-cv))
+                (memory-order-release)
+                (vector-set! m monitor-i-bk bk)
+                bk))))))
 
 ;; Who is asking. The FIBER when there is one, and this is the field that decides
 ;; reentrancy, so it is also what stopped a sibling fiber walking into a held
@@ -1788,7 +1816,7 @@
           ;; when this waiter owns the monitor or waits again (monitor-escape-test.ss 3b).
           (call-with-thread-state (thread-enter-state)
             (lambda ()
-              (jolt-condition-wait (vector-ref m monitor-i-cv) (vector-ref m monitor-i-bk))))
+              (jolt-condition-wait (vector-ref m monitor-i-cv) (monitor-bk m))))
           #f))))
 ;; What a thread waiting in monitor-wait! is: BLOCKED for a monitor (locking), and
 ;; WAITING for a ReentrantLock, which parks on the JVM rather than blocking.
@@ -1827,7 +1855,7 @@
   (monitor-enter-masked! m)
   (jolt-locks-exit!))
 (define (monitor-enter-slow! m me)
-  (jolt-lock-wait (vector-ref m monitor-i-bk)
+  (jolt-lock-wait (monitor-bk m)
     (lambda ()
       (let loop ()
         (let ((w (vector-ref m monitor-i-owner)))
@@ -1882,25 +1910,27 @@
 ;; would tell a live thread it holds a lock a dead fiber took. Release is lenient
 ;; because the alternative is leaking the monitor; a query has no such excuse.
 (define (monitor-held-by-self? m)
-  (jolt-with-mutex (vector-ref m monitor-i-bk)
+  (jolt-with-mutex (monitor-bk m)
     (eq? (monitor-owner-id m) (monitor-self))))
 ;; Thread.holdsLock(obj): whether the invoking thread/fiber holds OBJ's object
 ;; monitor. A nil object is the JVM's NullPointerException; an object that has
 ;; never been locked has no monitor entry and answers false without creating one.
 (define (jolt-holds-lock obj)
   (when (jolt-nil? obj) (throw-jvm 'NullPointerException jolt-nil))
-  (let ((m (jolt-with-mutex monitor-table-lock
-             (hashtable-ref monitor-table obj #f))))
+  (let ((m (if (monitored-delay? obj)
+               (monitored-delay-monitor obj)
+               (jolt-with-mutex monitor-table-lock
+                 (hashtable-ref monitor-table obj #f)))))
     (and m (monitor-held-by-self? m) #t)))
 ;; getHoldCount is "holds by the CURRENT thread" on the JVM — 0 for anyone else,
 ;; not the raw depth.
 (define (monitor-self-count m)
-  (jolt-with-mutex (vector-ref m monitor-i-bk)
+  (jolt-with-mutex (monitor-bk m)
     (if (eq? (monitor-owner-id m) (monitor-self))
         (vector-ref m monitor-i-count)
         0)))
 (define (monitor-locked? m)
-  (jolt-with-mutex (vector-ref m monitor-i-bk)
+  (jolt-with-mutex (monitor-bk m)
     (and (vector-ref m monitor-i-owner) #t)))
 
 ;; One round of a POLLED wait — the bounded and interruptible acquires, which
@@ -1959,7 +1989,7 @@
     (when masked? (jolt-locks-exit!))))
 (define (monitor-exit-slow! m me masked?)
   (let ((wake
-         (jolt-with-mutex (vector-ref m monitor-i-bk)
+         (jolt-with-mutex (monitor-bk m)
            (unless (monitor-owner? m me)
              (when masked? (jolt-locks-exit!))
              (jolt-throw (jolt-host-throwable "java.lang.IllegalMonitorStateException"
@@ -2107,7 +2137,7 @@
 ;; default; arbitrary permits fair, and a wait set is short enough that the append
 ;; is not worth a second data structure.
 (define (monitor-wait-enter! m me w)
-  (let ((r (jolt-with-mutex (vector-ref m monitor-i-bk)
+  (let ((r (jolt-with-mutex (monitor-bk m)
              (unless (monitor-owner? m me)
                (jolt-throw (jolt-host-throwable "java.lang.IllegalMonitorStateException"
                                                 "current thread is not owner")))
@@ -2157,7 +2187,7 @@
 ;; able to make progress.
 (define (monitor-wait-exit! m saved w threw?)
   (monitor-enter-masked! m)
-  (jolt-with-mutex (vector-ref m monitor-i-bk)
+  (jolt-with-mutex (monitor-bk m)
     (vector-set! m monitor-i-count saved)
     (let ((ws (vector-ref m monitor-i-waiters)))
       (cond
@@ -2196,7 +2226,7 @@
         (jolt-locks-exit!)
         (guard (e (#t (retake! #t) (raise e)))
           (jolt-cv-wait-interruptibly "Object.wait"
-            (vector-ref m monitor-i-bk) (vector-ref m monitor-i-wcv) deadline
+            (monitor-bk m) (vector-ref m monitor-i-wcv) deadline
             (lambda (timed-out?)
               (cond ((unbox w) #t)
                     ;; the deadline is read by decide, never signalled, so a timeout
@@ -2215,7 +2245,7 @@
 
 (define (monitor-notify! m all?)
   (let ((me (monitor-self)))
-    (jolt-with-mutex (vector-ref m monitor-i-bk)
+    (jolt-with-mutex (monitor-bk m)
       (unless (monitor-owner? m me)
         (jolt-throw (jolt-host-throwable "java.lang.IllegalMonitorStateException"
                                          "current thread is not owner")))

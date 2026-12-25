@@ -498,16 +498,27 @@
 ;; materialize the trie back to a flat Scheme vector (compatibility for callers
 ;; that read the backing array — all one-shot conversions, not hot loops).
 (define (pvec-v p)
-  (let* ((cnt (pvec-cnt p)) (out (make-vector cnt)))
-    (let loop ((i 0))
-      (if (fx<? i cnt)
-          (let-values (((chunk off) (pv-leaf-for p i)))
-            (let ((run (fxmin (fx- (vector-length chunk) off) (fx- cnt i))))
-              (let cloop ((j 0))
-                (if (fx<? j run)
-                    (begin (vector-set! out (fx+ i j) (vector-ref chunk (fx+ off j))) (cloop (fx+ j 1)))
-                    (loop (fx+ i run))))))
-          out))))
+  (let ((cnt (pvec-cnt p)))
+    (cond
+      ((fx=? cnt 0) '#())
+      ((fx=? cnt (vector-length (pvec-tail p)))
+       (let ((t (pvec-tail p)))
+         (case cnt
+           ((1) (vector (sa-uvector-ref t 0)))
+           ((2) (vector (sa-uvector-ref t 0) (sa-uvector-ref t 1)))
+           ((3) (vector (sa-uvector-ref t 0) (sa-uvector-ref t 1) (sa-uvector-ref t 2)))
+           (else (sa-vector-copy t)))))
+      (else
+       (let ((out (make-vector cnt)))
+         (let loop ((i 0))
+           (if (fx<? i cnt)
+               (let-values (((chunk off) (pv-leaf-for p i)))
+                 (let ((run (fxmin (fx- (vector-length chunk) off) (fx- cnt i))))
+                   (let cloop ((j 0))
+                     (if (fx<? j run)
+                         (begin (vector-set! out (fx+ i j) (vector-ref chunk (fx+ off j))) (cloop (fx+ j 1)))
+                         (loop (fx+ i run))))))
+               out)))))))
 ;; The small arities build the backing vector directly: a vector literal with a
 ;; non-constant element ([k v], [x y z]) compiles to a call here, and the
 ;; variadic form paid a rest list, its length and a copy out of it for each one.
@@ -517,10 +528,10 @@
 (define jolt-vector
   (case-lambda
     (() empty-pvec)
-    ((a) (make-pvec (vector a)))
-    ((a b) (make-pvec (vector a b)))
-    ((a b c) (make-pvec (vector a b c)))
-    ((a b c d) (make-pvec (vector a b c d)))
+    ((a) (mk-pvec 1 pv-bits pv-empty-node (vector a) #f))
+    ((a b) (mk-pvec 2 pv-bits pv-empty-node (vector a b) #f))
+    ((a b c) (mk-pvec 3 pv-bits pv-empty-node (vector a b c) #f))
+    ((a b c d) (mk-pvec 4 pv-bits pv-empty-node (vector a b c d) #f))
     (xs (make-pvec (list->vector xs)))))
 (define (list->jolt-vector xs) (if (null? xs) empty-pvec (make-pvec (list->vector xs))))
 (define (make-map-entry k v) (make-pvec (vector k v) #t))

@@ -177,7 +177,7 @@ fi
 sed -n '/^(def op-registry/,/^;; --- derived accessor tables/p' jolt-core/jolt/op_registry.clj \
   | grep -E '^[[:space:]]*\{?"[^"]+"[[:space:]]+\{.*:call' \
   | grep -oE '^[[:space:]]*\{?"[^"]+"' | grep -oE '"[^"]+"' | tr -d '"' \
-  | grep -vxE 'protocol-dispatch[123]' | LC_ALL=C sort -u > "$tmp/native"
+  | grep -vxE 'protocol-dispatch[12345]' | LC_ALL=C sort -u > "$tmp/native"
 sed -n '/declare the hot clojure.core primitives/,/^;; --- install/p' host/chez/host-contract.ss \
   | grep -v 'declare-var!' | grep -oE '"[^"]+"' | tr -d '"' | LC_ALL=C sort -u > "$tmp/declare"
 if ! diff -u "$tmp/native" "$tmp/declare" > "$tmp/nd"; then

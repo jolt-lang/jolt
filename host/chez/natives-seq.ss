@@ -332,6 +332,42 @@
             (loop (seq-step s) groups (cons k ks) (cons x xs) (fx+ n 1)))))))
     (else (group-by-pairs (jolt-reduce (lambda (acc x) (cons (cons (jolt-invoke1 f x) x) acc)) '() coll)))))
 (def-var! "jolt.host" "group-by" core-group-by)
+
+;; some: scan vectors and strings by index, other seqables by first/next.
+;; Return the first truthy (pred x) or nil.
+;; Avoids the inner closure, reduced box, and reduce dispatch on every call.
+(define (core-some pred coll)
+  (cond
+    ((jolt-nil? coll) jolt-nil)
+    ((pvec? coll)
+     (let* ((n (pvec-cnt coll))
+            (t (pvec-tail coll)))
+       (if (fx=? (vector-length t) n)
+           (let loop ((i 0))
+             (if (fx=? i n)
+                 jolt-nil
+                 (let ((v (jolt-invoke1 pred (vector-ref t i))))
+                   (if (jolt-truthy? v) v (loop (fx+ i 1))))))
+           (let loop ((i 0))
+             (if (fx=? i n)
+                 jolt-nil
+                 (let ((v (jolt-invoke1 pred (pvec-nth-in-range coll i))))
+                   (if (jolt-truthy? v) v (loop (fx+ i 1)))))))))
+    ;; Match str->seq's character order without allocating a cell per character.
+    ((string? coll)
+     (let ((n (string-length coll)))
+       (let loop ((i 0))
+         (if (fx=? i n)
+             jolt-nil
+             (let ((v (jolt-invoke1 pred (string-ref coll i))))
+               (if (jolt-truthy? v) v (loop (fx+ i 1))))))))
+    (else
+     (let loop ((s (jolt-seq coll)))
+       (if (jolt-nil? s)
+           jolt-nil
+           (let ((v (jolt-invoke1 pred (jolt-first s))))
+             (if (jolt-truthy? v) v (loop (jolt-next s)))))))))
+(def-var! "jolt.host" "some" core-some)
 ;; update-vals: f's answers gather onto an immutable list, since f can capture a
 ;; continuation, and the result is built after. A map keeps its own shape with
 ;; each value replaced, so its order stays and no key is hashed again; a vector
@@ -603,6 +639,18 @@
     ((jolt-nil? coll) #f)
     ((pvec? coll)
      (if (fx=? (pvec-cnt coll) 0) #f (pvec-v coll)))
+    ;; Array maps already hold their key/value pairs in iteration order.
+    ;; Build the sort buffer directly, keeping the map's slots immutable.
+    ((and (pmap? coll) (pmap-array? coll))
+     (let ((n (pmap-cnt coll)) (a (pmap-root coll)))
+       (case n
+         ((0) #f)
+         ((1) (vector (pmap-seq-pick 0 a 0)))
+         ((2) (vector (pmap-seq-pick 0 a 0) (pmap-seq-pick 0 a 2)))
+         (else
+          (let ((v (make-vector n)))
+            (do ((i 0 (fx+ i 1))) ((fx=? i n) v)
+              (vector-set! v i (pmap-seq-pick 0 a (fx* i 2)))))))))
     (else
      (let ((s (jolt-seq coll)))
        (if (jolt-nil? s) #f (list->vector (seq->list s)))))))
@@ -693,17 +741,25 @@
            (if (fx<=? n 1)
                v
                (let ((less? (cmp->less cmp)))
-                 (if (eq? keyfn jolt-identity-fn)
-                     (begin (vector-sort! less? v) v)
-                     (let* ((dv (sort-by-decorate (keyfn->proc keyfn) v n)))
-                       (if (eq? less? jolt-compare-less?)
-                           (vector-sort! (lambda (a b) (jolt-compare-less? (car a) (car b))) dv)
-                           (vector-sort! (lambda (a b) (less? (car a) (car b))) dv))
-                       (let loop ((i 0))
-                         (when (sa-ufx<? i n)
-                           (sa-uvector-set! dv i (cdr (sa-uvector-ref dv i)))
-                           (loop (sa-ufx+ i 1))))
-                       dv))))))))))
+                 (cond
+                   ((eq? keyfn jolt-identity-fn) (vector-sort! less? v) v)
+                   ;; For two items, compare once and preserve ties. Bind both
+                   ;; keys in order and allocate after the callbacks return.
+                   ((fx=? n 2)
+                    (let* ((kf (keyfn->proc keyfn))
+                           (x (vector-ref v 0)) (y (vector-ref v 1))
+                           (kx (kf x)) (ky (kf y)))
+                      (if (less? ky kx) (vector y x) (vector x y))))
+                   (else
+                    (let ((dv (sort-by-decorate (keyfn->proc keyfn) v n)))
+                      (if (eq? less? jolt-compare-less?)
+                          (vector-sort! (lambda (a b) (jolt-compare-less? (car a) (car b))) dv)
+                          (vector-sort! (lambda (a b) (less? (car a) (car b))) dv))
+                      (let loop ((i 0))
+                        (when (sa-ufx<? i n)
+                          (sa-uvector-set! dv i (cdr (sa-uvector-ref dv i)))
+                          (loop (sa-ufx+ i 1))))
+                      dv)))))))))))
 (def-var! "jolt.host" "sort-by" jolt-sort-by)
 
 ;; identical?: reference identity (Clojure ==). eq? gives pointer identity over

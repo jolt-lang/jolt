@@ -1515,7 +1515,11 @@
             (or f (find-protocol-method (jrdesc-rtag desc) proto-name method-name)))))
     ((jreify? obj)
      => (lambda (_)
-          (or (and (not (reify-proto-retired? obj proto-name)) (reify-method-ref obj method-name))
+          (or (and (not (reify-proto-retired? obj proto-name))
+                   (let ((f (reify-method-ref obj method-name)))
+                     (when (and f (jreify-layout obj) (member proto-name (jreify-protos obj)))
+                       (reify-vtable-set! (jreify-layout obj) (intern-pm-key proto-name method-name) f))
+                     f))
               ;; not implemented on the reify — fall back to the protocol's
               ;; extended impls over the reify's host tags (e.g. an Object/default
               ;; extension). malli reifies some protocols and leans on the default.
@@ -1658,7 +1662,11 @@
   ((protocol-resolve proto-name method-name obj) obj a))
 (define (protocol-dispatch3 proto-name method-name obj a b)
   ((protocol-resolve proto-name method-name obj) obj a b))
-;; the variadic fallback (a declared arity of 4+ args) takes a seqable rest.
+(define (protocol-dispatch4 proto-name method-name obj a b c)
+  ((protocol-resolve proto-name method-name obj) obj a b c))
+(define (protocol-dispatch5 proto-name method-name obj a b c d)
+  ((protocol-resolve proto-name method-name obj) obj a b c d))
+;; the variadic fallback (a declared arity of 6+ args) takes a seqable rest.
 (define (protocol-dispatch proto-name method-name obj rest-args)
   (let ((rest (if (jolt-nil? rest-args) '() (seq->list rest-args))))
     (apply (protocol-resolve proto-name method-name obj) obj rest)))

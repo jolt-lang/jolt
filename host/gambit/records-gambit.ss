@@ -3389,7 +3389,15 @@
     ((jreify? obj) =>
      (lambda (_)
        (or (and (not (reify-proto-retired? obj proto-name))
-                (reify-method-ref obj method-name))
+                (let ((f (reify-method-ref obj method-name)))
+                  (when (and f
+                             (jreify-layout obj)
+                             (member proto-name (jreify-protos obj)))
+                    (reify-vtable-set!
+                      (jreify-layout obj)
+                      (intern-pm-key proto-name method-name)
+                      f))
+                  f))
            (let loop ((tags (value-host-tags obj)))
              (cond
                ((null? tags)
@@ -3599,6 +3607,14 @@
 (define (protocol-dispatch3 proto-name method-name obj a b)
   ((protocol-resolve proto-name method-name obj) obj a b))
 
+(define (protocol-dispatch4 proto-name method-name obj a b
+         c)
+  ((protocol-resolve proto-name method-name obj) obj a b c))
+
+(define (protocol-dispatch5 proto-name method-name obj a b c
+         d)
+  ((protocol-resolve proto-name method-name obj) obj a b c d))
+
 (define (protocol-dispatch proto-name method-name obj
          rest-args)
   (let ((rest (if (jolt-nil? rest-args)
@@ -3720,7 +3736,7 @@
   (nongenerative jolt-iterator-v1))
 
 (define (rd-collection-iterator obj)
-  (if (and (pvec? obj) (not (jolt-subvec-view? obj)))
+  (if (pvec? obj)
       (let ((n (pvec-cnt obj)))
         (if (fx> n 0)
             (make-jiterator (cons 0 obj))
@@ -5324,8 +5340,9 @@
       (else #f))))
 
 (define-record-type jreify
-  (fields methods protos delegate (mutable cname) meta)
-  (nongenerative chez-jreify-v4))
+  (fields methods protos delegate (mutable cname) meta layout
+    env)
+  (nongenerative chez-jreify-v5))
 
 (register-code-value! jreify?)
 
@@ -5552,7 +5569,8 @@
             i)
           (vector-set! fns i (jolt-get methods-map p jolt-nil))
           (loop (cdr ks) (fx+ i 1)))))
-    (make-jreify (cons slots fns) protos delegate #f jolt-nil)))
+    (make-jreify (cons slots fns) protos delegate #f jolt-nil #f
+      #f)))
 
 (define reify-shape-memo (make-weak-eq-hashtable))
 
@@ -5585,6 +5603,8 @@
   (lambda (shape) (reify-shape-layout shape)))
 
 (define reify-site-protos (make-weak-eq-hashtable))
+
+(define reify-site-layouts (make-ephemeron-eq-hashtable))
 
 (define reify-retired-box (box #f))
 
@@ -5624,7 +5644,11 @@
                       (make-weak-eq-hashtable))))
               (let ((cur (hashtable-ref t slots '())))
                 (unless (assoc proto cur)
-                  (hashtable-set! t slots (cons (cons proto gen) cur)))))))
+                  (hashtable-set! t slots (cons (cons proto gen) cur))))
+              (let ((cl (hashtable-ref reify-site-layouts slots #f)))
+                (when cl
+                  (when jolt-mt? (memory-order-release))
+                  (vector-set! cl 6 #f))))))
         (when t (set-box! reify-retired-box t))))))
 
 (define proxy-class-name-hook (lambda (x) #f))
@@ -5657,7 +5681,68 @@
         (vector-ref layout 4)
         fns))
     (make-jreify (cons (vector-ref layout 0) (list->vector fns))
-      (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil)))
+      (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil #f
+      #f)))
+
+(define (reify-site-layout-closed shape shared-fns)
+  (let* ((base (if (vector? shape)
+                   shape
+                   (reify-shape-layout shape)))
+         (slots (vector-ref base 0))
+         (protos (vector-ref base 1))
+         (cname (vector-ref base 2))
+         (names (vector-ref base 4))
+         (clayout (vector slots protos cname #f names
+                    (cons slots shared-fns) #f)))
+    (jolt-with-mutex
+      reify-shape-mu
+      (hashtable-set! reify-site-layouts slots clayout))
+    clayout))
+
+(define (reify-note-impls! layout)
+  (vector-set! layout 3 #t)
+  (let ((fns (cdr (vector-ref layout 5)))
+        (protos (vector-ref layout 1)))
+    (let loop ((ns (vector-ref layout 4)) (i 0))
+      (unless (null? ns)
+        (let ((m (car ns)) (fn (vector-ref fns i)))
+          (for-each
+            (lambda (p)
+              (protocol-impl-hook p m fn)
+              (note-reduce-impl! #f p fn))
+            protos))
+        (loop (cdr ns) (fx+ i 1))))))
+
+(define (make-reified-closed layout env)
+  (unless (vector-ref layout 3) (reify-note-impls! layout))
+  (make-jreify (vector-ref layout 5) (vector-ref layout 1) #f
+    (vector-ref layout 2) jolt-nil layout env))
+
+(define (reify-vtable-set! layout pm-key f)
+  (jolt-with-mutex
+    reify-shape-mu
+    (let ((slots (vector-ref layout 0))
+          (t (unbox reify-retired-box)))
+      (unless (or (and t (pair? (hashtable-ref t slots '())))
+                  (let ((vt (vector-ref layout 6)))
+                    (and vt
+                         (fx<? pm-key (vector-length vt))
+                         (eq? (vector-ref vt pm-key) f))))
+        (let* ((old (or (vector-ref layout 6) '#()))
+               (olen (vector-length old))
+               (new (if (fx<? pm-key olen)
+                        (sa-vector-copy old)
+                        (let ((v (make-vector
+                                   (fxmax (fx+ pm-key 1) (fx+ olen olen))
+                                   #f)))
+                          (let loop ((i 0))
+                            (when (fx<? i olen)
+                              (vector-set! v i (vector-ref old i))
+                              (loop (fx+ i 1))))
+                          v))))
+          (vector-set! new pm-key f)
+          (when jolt-mt? (memory-order-release))
+          (vector-set! layout 6 new))))))
 
 (define reify-protos-table
   (make-hashtable equal-hash equal?))
@@ -6046,6 +6131,18 @@
   "clojure.core"
   "protocol-dispatch3"
   (lambda (pn mn obj a b) (protocol-dispatch3 pn mn obj a b)))
+
+(def-var!
+  "clojure.core"
+  "protocol-dispatch4"
+  (lambda (pn mn obj a b c)
+    (protocol-dispatch4 pn mn obj a b c)))
+
+(def-var!
+  "clojure.core"
+  "protocol-dispatch5"
+  (lambda (pn mn obj a b c d)
+    (protocol-dispatch5 pn mn obj a b c d)))
 
 (def-var!
   "clojure.core"

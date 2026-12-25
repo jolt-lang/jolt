@@ -641,6 +641,27 @@
                  (str "(let* ((" r " " (first as) ")) ("
                       resolver " " (str/join " " (cons r (rest as))) "))")))))
 
+;; The body of a defprotocol method fn (30-macros.clj protocol-dispatch-clause):
+;; (protocol-dispatchN "proto" "method" obj arg ...) with the two names as
+;; literal strings. Each method fn is one such site, so giving the site the
+;; per-site inline cache gives the protocol FN a cache of its own, keyed on the
+;; receiver's type -- what the reference's protocol fns carry as
+;; __methodImplCache. Without it every call re-interned the (proto, method) pair
+;; and looked the impl up in the type's table, for every caller that was not
+;; whole-program inferred (the only other place a call gets a PIC). Gated like
+;; the other site caches so the seed mint stays a byte-fixpoint.
+(def ^:private protocol-dispatch-arity
+  {"protocol-dispatch1" 3 "protocol-dispatch2" 4 "protocol-dispatch3" 5
+   "protocol-dispatch4" 6 "protocol-dispatch5" 7})
+
+(defn protocol-shim-call? [fnode arg-nodes]
+  (and *const-pool* (var-cache?)
+       (= :var (:op fnode)) (= "clojure.core" (:ns fnode))
+       (= (protocol-dispatch-arity (:name fnode)) (count arg-nodes))
+       (let [[p m] arg-nodes]
+         (and (= :const (:op p)) (string? (:val p))
+              (= :const (:op m)) (string? (:val m))))))
+
 ;; A protocol call through a per-site polymorphic inline cache.
 (defn emit-pic-call [node tail? order-args]
   (note-tail-call! tail?)
@@ -697,7 +718,7 @@
                                           " (begin (set! " c " _nv) (" (unsafe-prefix) "vector-ref _nv 1))))")]
                            (str "(let* ((" r " " (first as) ")"
                                 " (" d " (jrec-pic-desc/i " r "))"
-                                " (" f " (and " d " (jrdesc-vtable-ref " d " " id "))))"
+                                " (" f " (if " d " (jrdesc-vtable-ref " d " " id ") (jreify-vtable-ref/i " r " " id "))))"
                                 " (if " f " (" f " " apply-args ")"
                                 " (let* ((" v " (or " c " jolt-pic-empty))"
                                 " (" k " (or " d " (jolt-pic-host-key/i " r "))))"
