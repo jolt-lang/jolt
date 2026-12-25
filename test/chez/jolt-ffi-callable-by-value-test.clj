@@ -10,7 +10,8 @@
 ;; scalars interleaved with structs and with converted positions (:int8,
 ;; :float, :string, :double, :bool), aggregate results (small, large, HFA),
 ;; :collect-safe for arguments and results under a :blocking outbound call,
-;; foreign-callable, callback (arena) and export!, and the refusals (a union,
+;; foreign-callable, callback (arena) and export!, a var in place of the fn
+;; (argument, result, :collect-safe result), and the refusals (a union,
 ;; alone or nested, as an argument or a result).
 (ns jolt-ffi-callable-by-value-test
   (:require [clojure.string :as str]))
@@ -229,6 +230,32 @@
                     [:by-value [:struct [[:year :int32] [:month :uint8] [:day :uint8]]]]
                     :collect-safe)]
   (check ":collect-safe struct result" (= 19990102 (blocking-ret-date cb))))
+
+;; -- a var for the fn ---------------------------------------------------------------
+;; A var gets a fn that makes the call, with one parameter more when the result
+;; is by value: the destination comes ahead of C's arguments.
+
+(defn date-result [dest year]
+  (ffi/write-field dest date-layout :year year)
+  (ffi/write-field dest date-layout :month 6)
+  (ffi/write-field dest date-layout :day 15))
+
+(with-callable [cb (ffi/foreign-callable #'date-score
+                                         [[:by-value [:struct [[:year :int32] [:month :uint8] [:day :uint8]]]]]
+                                         :int64)]
+  (check "a var: struct argument" (= date-expected (drive-date cb))))
+
+(with-callable [cb (ffi/foreign-callable #'date-result
+                                         [:int32]
+                                         [:by-value [:struct [[:year :int32] [:month :uint8] [:day :uint8]]]])]
+  (check "a var: struct result, written through the destination"
+         (= 20270615 (drive-ret-date cb 2027))))
+
+(with-callable [cb (ffi/foreign-callable #'date-result
+                                         [:int32]
+                                         [:by-value [:struct [[:year :int32] [:month :uint8] [:day :uint8]]]]
+                                         :collect-safe)]
+  (check "a var: :collect-safe struct result" (= 19990615 (blocking-ret-date cb))))
 
 ;; -- callback (arena-owned) and export! ------------------------------------------
 

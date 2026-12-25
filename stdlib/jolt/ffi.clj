@@ -2030,12 +2030,54 @@
 ;;   (g-signal-connect button "clicked"
 ;;                     (ffi/foreign-callable on-click [:pointer :pointer] :void :collect-safe)
 ;;                     ffi/null)
+;;
+;; C calls a host procedure, and a var is not one, though (#'f x) works
+;; everywhere else. So a callback over a var, or over anything else that is
+;; callable without being a fn, gets a fn that makes the call. A var is then
+;; looked up on each call, which is what babashka.ffi code passes #'f for: C
+;; calls the current definition after a redefinition. A fn is handed over as
+;; it is, and a literal (fn ...) form is not touched at all. What cannot be
+;; called raises here, where C calling it could only end the process.
+(defn- callable-target
+  "The form __ccallable gets for the function expression f."
+  [f argtypes rettype]
+  (if (or (and (seq? f) (contains? #{'fn 'fn* 'clojure.core/fn} (first f)))
+          (not (vector? argtypes)))
+    f
+    (let [by-value? (and (vector? rettype) (= :by-value (first rettype)))
+          params (vec (repeatedly (cond-> (count argtypes) by-value? inc)
+                                  #(gensym "arg")))
+          target (gensym "callback-fn")]
+      `(let [~target ~f]
+         (cond
+           (fn? ~target) ~target
+           (ifn? ~target) (fn ~params (~target ~@params))
+           :else (jolt.ffi/__not-callable! ~target))))))
+
+(defn __not-callable!
+  "Internal. What a callback macro raises for a value C could not call."
+  [f]
+  (throw (IllegalArgumentException.
+          (str "jolt.ffi: a callback needs a function or a var, got " (pr-str f)))))
+
+(defn- callable-form
+  "The __ccallable form foreign-callable, callback and export! share."
+  [f argtypes rettype opt]
+  (when-not (contains? #{nil :collect-safe} opt)
+    (throw (IllegalArgumentException.
+            (str "jolt.ffi: a callback's only option is :collect-safe, got " (pr-str opt)))))
+  (list* 'jolt.ffi/__ccallable (callable-target f argtypes rettype) argtypes rettype
+         (when opt [opt])))
+
 (defmacro foreign-callable
   "Wrap the jolt fn f as a C function pointer, so C can call back into jolt
   (a signal handler, a qsort comparator). Answers the pointer. argtypes and
   rettype take foreign-fn's type keywords: what C passes arrives as jolt
   values, and f's answer goes back to C. The pointer stays valid until
   free-callable releases it. `callback` makes one its arena releases.
+
+  f may be a var: (foreign-callable #'f ...) calls whatever f is at each
+  call, so C sees a redefinition. A fn is fixed at the one you passed.
 
   Pass :collect-safe last when C can call it on a thread that isn't an active
   jolt thread at that moment: one the runtime never started (a dispatch
@@ -2049,9 +2091,7 @@
   bytes, valid until it returns. A by-value result comes to f as a
   destination pointer, ahead of C's arguments, for f to write the struct to."
   [f argtypes rettype & [opt]]
-  (if (= opt :collect-safe)
-    (list 'jolt.ffi/__ccallable f argtypes rettype :collect-safe)
-    (list 'jolt.ffi/__ccallable f argtypes rettype)))
+  (callable-form f argtypes rettype opt))
 
 (defn on-gc-stall
   "Take the stalled-collection report (see the :collect-safe notes above)
@@ -2085,14 +2125,16 @@
   "Internal. Record an already-built callable entry point as arena-owned, so the
   arena releases it. `callback` expands to this around __ccallable."
   [arena addr]
-  (let [arena (arena-usable! arena "callback")]
+  (let [arena (try (arena-usable! arena "callback")
+                   ;; no arena took the pointer, so nothing else would release it
+                   (catch Throwable t (jolt.ffi/free-callable addr) (throw t)))]
     (arena-add! arena :callables addr (fn [] (jolt.ffi/free-callable addr)))))
 
 ;; A macro for the same reason cfn is.
 (defmacro callback
   "foreign-callable's pointer, owned by arena and released when it closes,
   so there's no free-callable to remember. The other arguments are
-  foreign-callable's.
+  foreign-callable's, so f may be a var here too.
 
   Choose the arena for the thread that calls back. A shared arena lets C call
   it from any thread, including one jolt never started. A confined arena
@@ -2104,10 +2146,7 @@
   CAUTION: C can call the pointer until its arena releases it and not one
   instruction longer. Unregister the callback with the C library first."
   [arena f argtypes rettype & [opt]]
-  (list 'jolt.ffi/__arena-callback arena
-        (if (= opt :collect-safe)
-          (list 'jolt.ffi/__ccallable f argtypes rettype :collect-safe)
-          (list 'jolt.ffi/__ccallable f argtypes rettype))))
+  (list 'jolt.ffi/__arena-callback arena (callable-form f argtypes rettype opt)))
 
 ;; Expands to a register-export of a __ccallable, so the callable is built with
 ;; compile-time-typed argtypes and registered by name.
@@ -2119,10 +2158,7 @@
 
     (export! \"add\" (fn [x y] (+ x y)) [:int :int] :int)"
   [name f argtypes rettype & [opt]]
-  (let [addr (if (= opt :collect-safe)
-               (list 'jolt.ffi/__ccallable f argtypes rettype :collect-safe)
-               (list 'jolt.ffi/__ccallable f argtypes rettype))]
-    (list 'jolt.ffi/register-export name addr)))
+  (list 'jolt.ffi/register-export name (callable-form f argtypes rettype opt)))
 
 ;; -- errno --------------------------------------------------------------------
 ;; errno is a PER-THREAD slot behind a libc function on every platform jolt

@@ -62,6 +62,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`jolt.ffi/callback`, `foreign-callable` and `export!` take a var.**
+  `(ffi/callback arena #'f [:int] :int)` built a pointer and then failed with
+  `attempt to apply non-procedure` when C called it. C now calls whatever `f`
+  is at that moment, so it sees a redefinition (#2462).
+  Passing something that cannot be called, or an option other than
+  `:collect-safe`, now raises when the callback is made.
 - **A process that keeps calling `eval` on generated code no longer grows without
   bound.** Every symbol name it made, and every fn literal it compiled along with
   its code, stayed in the runtime's tables for good. They are collected now once
