@@ -182,3 +182,44 @@
          (append-char-arr)
          (catch-err (value-of-nil))
          (value-of-char-arr))
+
+;; 7. A hinted receiver that is not what its hint says is refused, as compiled
+;; code refuses it: called by name, a map would answer with its own key's value
+(defn hinted-append [^StringBuilder sb] (.append sb "x") (str sb))
+(defn hinted-append-sync [^StringBuffer sb] (.append sb "x") (str sb))
+(defn hinted-concat [^String s] (.concat s "z"))
+(defn err-class [f x] (try (f x) (catch Throwable e (.getSimpleName (class e)))))
+(println "hinted-receivers"
+         (for [f [hinted-append hinted-append-sync hinted-concat]
+               x [nil {:append 1 :concat 2} 1 [1]]]
+           (err-class f x))
+         (hinted-append (StringBuilder. "a")) (hinted-append-sync (StringBuffer. "a"))
+         (hinted-concat "a"))
+
+;; 8. What a name meant when the fn was compiled is what it means after tier-up
+(defn uses-core-second [x] (second x))
+(def second-before (uses-core-second [1 2 3]))
+(defn second [_] :mine)
+(println "name-taken-over" second-before (last (repeatedly 200 #(uses-core-second [1 2 3])))
+         (second [1 2 3]))
+
+;; 9. A macro in a branch the compiler took over runs once, not again at tier-up
+(def branch-macro-count (atom 0))
+(defmacro counted-five [] (swap! branch-macro-count inc) 5)
+(defn punted-branch [c x]
+  (let [r (if c (let [^long y x] (+ y (counted-five))) 0)] r))
+(println "punted-branch-macro" (reduce + (map #(punted-branch true %) (range 200)))
+         @branch-macro-count)
+
+;; 10. A load-time value is computed once, in the fn or in one nested in it
+(defn ltv-obj [] (jolt.host/load-time-value (Object.)))
+(defn ltv-nested [] (fn [] (jolt.host/load-time-value (Object.))))
+(println "load-time-value"
+         (count (into #{} (repeatedly 200 ltv-obj)))
+         (count (into #{} (repeatedly 200 #((ltv-nested))))))
+
+;; 11. A reify site keeps its class
+(defprotocol Tiered (tiered-x [_]))
+(defn mk-reify [x] (reify Tiered (tiered-x [_] x)))
+(println "reify-class" (count (into #{} (map #(class (mk-reify %)) (range 200))))
+         (reduce + (map #(tiered-x (mk-reify %)) (range 200))))

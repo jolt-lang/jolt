@@ -241,6 +241,28 @@ else
   fails=$((fails+1))
 fi
 
+# Why a hot arity stays on demand, by reason; an ordinary one does not.
+cat >"$tmp/refuse.clj" <<'CLJ'
+(require 'jolt.scheme)
+(defmacro five [] 5)
+(defn names [x] (second x))
+(names [1 2])
+(defn second [_] :mine)
+(defn ltv [] (jolt.host/load-time-value (Object.)))
+(defn branch [c x] (let [r (if c (let [^long y x] (+ y (five))) 0)] r))
+(defn plain [x] (if (odd? x) (inc x) x))
+(dotimes [i 200] (names [1 2]) (ltv) (branch true i) (plain i))
+(println (jolt.scheme/eval-string "(let* ((s (jolt-ondemand-stats)) (rs (cdr (assq 'tier-refuse-reasons s))) (n (lambda (k) (cond ((assq k rs) => cdr) (else 0))))) (format \"~a ~a ~a ~a ~a\" (n 'names-changed) (n 'load-time-value) (n 'punted-macro) (cdr (assq 'tier-failed s)) (cdr (assq 'arities-tiered s))))"))
+CLJ
+refuse="$(JOLT_NO_USER_DEPS=1 "$jolt" script "$tmp/refuse.clj" 2>/dev/null)"
+if [ "$refuse" = "1 1 1 0 1" ]; then
+  echo "PASS: tier-up is refused where it would show, and only there"
+  pass=$((pass+1))
+else
+  echo "FAIL: tier-up refusals: got '$refuse', want '1 1 1 0 1'" >&2
+  fails=$((fails+1))
+fi
+
 # On-demand keeps the AOT cache off, even with JOLT_AOT_CACHE=1: a load the cache
 # captures compiles eagerly, so a macro redefined before a fn's first call would
 # answer 2 on the first run and 1 once cached. Three runs of unchanged source must
