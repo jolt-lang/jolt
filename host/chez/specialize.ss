@@ -308,7 +308,7 @@
 ;; (jolt.passes.inline spec-splice). The fqn, or #f for a literal no dispatch
 ;; vector holds under one name.
 (define (spec-frame-name! owner procname)
-  (let ((reg (hashtable-ref fn-form-tbl owner #f))
+  (let ((reg (fn-form-ref owner))
         (targets (spec-install-targets owner)))
     (and reg (pair? targets)
          (let* ((t (car targets))
@@ -484,7 +484,10 @@
                                                                        (number->string spec-compile-count))))))
                            (when (equal? (getenv "JOLT_SPEC_DEBUG") "2")
                              (fprintf (current-error-port) "spec: ~a =>\n~a\n" owner scm))
-                           (eval (read (open-input-string scm)) (interaction-environment))))))))
+                           ;; compiled in memory, so its literals last as long as
+                           ;; its code, like an eval's (fn-form-registry.ss)
+                           (jolt-with-fn-forms-transient #t
+                             (lambda () (jolt-ce-run-datum scm #f #f)))))))))
                 (and (procedure? p)
                      (let ((cn (sa-procedure-code-name p)))
                        (when cn (spec-frame-name! owner cn))

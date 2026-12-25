@@ -3392,7 +3392,13 @@
 (define (def-dynvar! ns name v)
   (def-var-with-meta! ns name v
     (jolt-hash-map (keyword #f "dynamic") #t)))
-(define (jolt-eval-top-form form) (eval form (interaction-environment)))
+;; The datum stays live until its unit has run: the symbols it binds its fn
+;; literals to are what name their code, and a literal an eval registers is
+;; keyed by that name string (fn-form-registry.ss fn-forms-transient?).
+(define (jolt-eval-top-form form)
+  (let ((v (eval form (interaction-environment))))
+    (keep-live form)
+    v))
 
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
 ;; (def ^:dynamic *x*) must be bindable before its root is set).

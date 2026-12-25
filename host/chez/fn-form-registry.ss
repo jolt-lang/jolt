@@ -48,6 +48,67 @@
 (define fn-form-tbl (make-hashtable string-hash string=?))
 (define fn-form-tbl-mu (make-mutex))
 
+;; A literal compiled by a runtime (eval form) registers into the /w twins of
+;; these tables instead. A program that keeps evaluating generated code mints a
+;; fresh name per literal per eval, so a strong table grew by one registration,
+;; and the code its maker holds, for every literal it ever evaluated.
+;;
+;; The twins are ephemeron tables keyed by the name string the literal's code
+;; object carries, so an entry lasts while that code does. Eval'd code is
+;; compiled in memory from a datum, and Chez names a lambda's code with the
+;; name string of the symbol it is bound to: the code holds exactly the string
+;; (symbol->string (string->symbol name)) answers while that symbol lives, and
+;; jolt-eval-top-form (rt.ss) keeps the datum, and so the symbol, alive until
+;; the unit has run. Code loaded from a compiled file carries a copy of its
+;; name instead, so a load, even one an eval starts, registers strongly as
+;; before: jolt-with-fn-forms-transient #f is in force around every load.
+;; Lookups by name are unchanged (string=?), they only try both tables
+;; (fn-reg-ref).
+(define fn-forms-transient? (make-thread-parameter #f))
+(define (jolt-with-fn-forms-transient on? thunk)
+  (if (eq? (fn-forms-transient?) on?)
+      (thunk)
+      (parameterize ((fn-forms-transient? on?)) (thunk))))
+(define (fn-weak-table) (make-ephemeron-hashtable symbol-pool-hash symbol-pool=?))
+(define fn-form-tbl/w (fn-weak-table))
+(define (fn-transient-key name) (symbol->string (string->symbol name)))
+;; NAME's entry in either table, or #f. The strong probe is unlocked, as it
+;; always was. A miss there asks again under the mutex: fn-forms-strong! moves an
+;; entry from one table to the other, so two unlocked probes can straddle the
+;; move and see neither, and an ephemeron table probes an address-hashed one
+;; inside, which another thread's insert may be resizing. The answer has to be
+;; right, not just safe: (class f) memoizes a miss.
+(define (fn-reg-ref strong weak name)
+  (or (hashtable-ref strong name #f)
+      (jolt-with-mutex fn-form-tbl-mu
+        (or (hashtable-ref strong name #f)
+            (hashtable-ref weak name #f)))))
+(define (fn-form-ref name) (fn-reg-ref fn-form-tbl fn-form-tbl/w name))
+(define (fn-form-known? name)
+  (or (hashtable-contains? fn-form-tbl name)
+      (hashtable-contains? fn-form-tbl/w name)
+      (hashtable-contains? fn-class-only-tbl name)
+      (hashtable-contains? fn-class-only-tbl/w name)))
+;; Under fn-form-tbl-mu. A name registered again is a reuse (fn-name-reused),
+;; and its registration moves to the strong tables: the earlier code may carry
+;; another copy of the name than the later one does, and one key cannot keep
+;; both alive.
+(define (fn-forms-strong! name)
+  (define (move! weak strong)
+    (let ((v (hashtable-ref weak name #f)))
+      (when v
+        (hashtable-set! strong name v)
+        (hashtable-delete! weak name))))
+  (move! fn-form-tbl/w fn-form-tbl)
+  (move! fn-class-only-tbl/w fn-class-only-tbl)
+  (move! fn-pos-tbl/w fn-pos-tbl)
+  (move! fn-flags-tbl/w fn-flags-tbl))
+;; The table a registration of NAME goes into, and the key: the transient twin
+;; for an eval'd literal whose name is new, else the strong table.
+(define (fn-reg-target name strong weak)
+  (if (and (fn-forms-transient?) (not (hashtable-contains? fn-name-reused name)))
+      (values weak (fn-transient-key name))
+      (values strong name)))
 
 ;; LIVE-NAMES is the optional fifth argument, and only a SPLICED copy of a
 ;; literal has one. free-names are the names the source form uses, so they are
@@ -84,15 +145,28 @@
                          #f
                          cls)))
         (hashtable-set! fn-form-epoch-tbl reg (jolt-resolve-epoch-in (vector-ref reg 1)))
-        ;; one probe of fn-form-tbl for fn-name-note!'s question and the write:
-        ;; this runs once per literal of every namespace loaded. A new name's
-        ;; cell holds #f until the set-cdr!, which an unlocked lookup takes as
-        ;; unregistered, as it did before the insert.
-        (let ((cell (hashtable-cell fn-form-tbl name #f)))
-          (when (or (cdr cell) (hashtable-contains? fn-class-only-tbl name))
-            (hashtable-set! fn-name-reused name #t))
-          (fn-flags-note! name)
-          (set-cdr! cell reg)))))
+        (if (fn-forms-transient?)
+            ;; an eval'd literal: a name seen before is a reuse and goes strong,
+            ;; a new one into the transient twin under its code's name string
+            (if (fn-form-known? name)
+                (begin (hashtable-set! fn-name-reused name #t)
+                       (fn-forms-strong! name)
+                       (fn-flags-note! name)
+                       (hashtable-set! fn-form-tbl name reg))
+                (begin (fn-flags-note! name)
+                       (hashtable-set! fn-form-tbl/w (fn-transient-key name) reg)))
+            ;; one probe of fn-form-tbl for fn-name-note!'s question and the
+            ;; write: this runs once per literal of every namespace loaded. A new
+            ;; name's cell holds #f until the set-cdr!, which an unlocked lookup
+            ;; takes as unregistered, as it did before the insert.
+            (let ((cell (hashtable-cell fn-form-tbl name #f)))
+              (when (or (cdr cell) (hashtable-contains? fn-class-only-tbl name)
+                        (hashtable-contains? fn-form-tbl/w name)
+                        (hashtable-contains? fn-class-only-tbl/w name))
+                (hashtable-set! fn-name-reused name #t)
+                (fn-forms-strong! name))
+              (fn-flags-note! name)
+              (set-cdr! cell reg))))))
   jolt-nil)
 ;; registration vector -> jolt-resolve-epoch-in its ns (rt.ss) when it was registered: a
 ;; recompile from the source is the load's own compile only while that epoch
@@ -108,8 +182,11 @@
 ;; specializer asks (compile-eval.ss), to recompile a literal with the lines a
 ;; backtrace reports.
 (define fn-pos-tbl (make-hashtable string-hash string=?))
+(define fn-pos-tbl/w (fn-weak-table))
 (define (image-register-fn-pos! name file table)
-  (jolt-with-mutex fn-form-tbl-mu (hashtable-set! fn-pos-tbl name (cons file table)))
+  (jolt-with-mutex fn-form-tbl-mu
+    (let-values (((t k) (fn-reg-target name fn-pos-tbl fn-pos-tbl/w)))
+      (hashtable-set! t k (cons file table))))
   jolt-nil)
 (define (fn-pos-parse s)
   (let ((p (open-input-string s)))
@@ -127,7 +204,7 @@
               (loop (cons (cons l c) acc))))))))
 ;; (file . #((line . column) ...)) or #f
 (define (fn-pos-lookup name)
-  (let ((e (hashtable-ref fn-pos-tbl name #f)))
+  (let ((e (fn-reg-ref fn-pos-tbl fn-pos-tbl/w name)))
     (and e
          (begin
            (when (bytevector? (cdr e))
@@ -140,10 +217,12 @@
 ;; into it) still has its class -- kept apart, so the image writer never meets a
 ;; registration with no form.
 (define fn-class-only-tbl (make-hashtable string-hash string=?))
+(define fn-class-only-tbl/w (fn-weak-table))
 (define (image-register-fn-class! name cls)
   (jolt-with-mutex fn-form-tbl-mu
     (fn-name-note! name)
-    (hashtable-set! fn-class-only-tbl name cls))
+    (let-values (((t k) (fn-reg-target name fn-class-only-tbl fn-class-only-tbl/w)))
+      (hashtable-set! t k cls)))
   jolt-nil)
 
 ;; Names registered more than once. A literal inside a def takes the same name
@@ -156,8 +235,9 @@
 ;; fn-form-tbl-mu.
 (define fn-name-reused (make-hashtable string-hash string=?))
 (define (fn-name-note! name)
-  (when (or (hashtable-contains? fn-form-tbl name) (hashtable-contains? fn-class-only-tbl name))
-    (hashtable-set! fn-name-reused name #t)))
+  (when (fn-form-known? name)
+    (hashtable-set! fn-name-reused name #t)
+    (fn-forms-strong! name)))
 (define (fn-name-reused? name)
   (jolt-with-mutex fn-form-tbl-mu (hashtable-contains? fn-name-reused name)))
 
@@ -167,6 +247,7 @@
 ;; loads, inside that binding. Kept only when either differs from its default,
 ;; so a plain registration costs two derefs. name -> (unchecked-math . assert).
 (define fn-flags-tbl (make-hashtable string-hash string=?))
+(define fn-flags-tbl/w (fn-weak-table))
 (define fn-flag-cells #f)
 (define (fn-flag-cells!)
   (or fn-flag-cells
@@ -179,19 +260,20 @@
     (when cs
       (let ((um (jolt-truthy? (var-cell-deref (car cs))))
             (as (jolt-truthy? (var-cell-deref (cdr cs)))))
-        (cond ((or um (not as)) (hashtable-set! fn-flags-tbl name (cons um as)))
-              ;; nearly every registration, into a table nearly always empty
-              ((fx>? (hashtable-size fn-flags-tbl) 0) (hashtable-delete! fn-flags-tbl name)))))))
+        (let-values (((t k) (fn-reg-target name fn-flags-tbl fn-flags-tbl/w)))
+          (cond ((or um (not as)) (hashtable-set! t k (cons um as)))
+                ;; nearly every registration, into a table nearly always empty
+                ((fx>? (hashtable-size t) 0) (hashtable-delete! t k))))))))
 (define (fn-flags-of name)
-  (jolt-with-mutex fn-form-tbl-mu (hashtable-ref fn-flags-tbl name fn-flags-default)))
+  (or (fn-reg-ref fn-flags-tbl fn-flags-tbl/w name) fn-flags-default))
 ;; The class a registered literal's closures report, from the name its code
 ;; object carries (the literal's unique letrec name), or #f.
 (define (fn-literal-class-of-name nm)
   (and nm
-       (let ((reg (hashtable-ref fn-form-tbl nm #f)))
+       (let ((reg (fn-form-ref nm)))
          (if reg
              (and (fx>? (vector-length reg) 6) (vector-ref reg 6))
-             (hashtable-ref fn-class-only-tbl nm #f)))))
+             (fn-reg-ref fn-class-only-tbl fn-class-only-tbl/w nm)))))
 (define (fn-literal-class p)
   (and (procedure? p) (fn-literal-class-of-name (sa-procedure-code-name p))))
 (set! procedure-class-name-hook fn-literal-class)
@@ -239,7 +321,7 @@
 ;; built where the registration is.
 (define (image-fn-form-maker! name mk)
   (jolt-with-mutex fn-form-tbl-mu
-    (let ((reg (hashtable-ref fn-form-tbl name #f)))
+    (let ((reg (fn-form-ref name)))
       (when (and reg (fx>? (vector-length reg) 4))
         (vector-set! reg 4 mk))))
   jolt-nil)
@@ -254,7 +336,7 @@
 ;; the parse replaces the bytes; under the write mutex, so two dumps racing on
 ;; one site parse it once and see one object.
 (define (image-fn-form-lookup name)
-  (let ((reg (hashtable-ref fn-form-tbl name #f)))
+  (let ((reg (fn-form-ref name)))
     (when (and reg (bytevector? (vector-ref reg 0)))
       (jolt-with-mutex fn-form-tbl-mu
         (when (bytevector? (vector-ref reg 0))

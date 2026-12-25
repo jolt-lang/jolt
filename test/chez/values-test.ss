@@ -85,6 +85,44 @@
 (ok "syms from distinct equal strings are jolt="
     (jolt= (jolt-symbol #f (string-append "ivt-" "four"))
            (jolt-symbol #f (string-append "ivt-" "four"))))
+;; The pool keeps a name only while something holds it. Fresh names (a gensym
+;; per call) built and dropped must not stay pooled, or a process that keeps
+;; minting names grows for good. The front cache pins at most symcell-front-cap
+;; cells per thread, so the bound allows that much.
+(define (vt-full-collect) (collect (collect-maximum-generation)) (collect (collect-maximum-generation)))
+(define (vt-fresh-syms! prefix n)
+  (let lp ((i 0))
+    (when (< i n)
+      (jolt-hasheq (jolt-symbol #f (string-append prefix (number->string i))))
+      (lp (+ i 1)))))
+(ok "pool drops names nothing holds"
+    (begin
+      (vt-fresh-syms! "vt-warm-" 3000)
+      (vt-full-collect)
+      (let ((before (hashtable-size symbol-string-pool)))
+        (vt-fresh-syms! "vt-drop-" 20000)
+        (vt-full-collect)
+        (< (- (hashtable-size symbol-string-pool) before) (+ symcell-front-cap 100)))))
+;; ...and while one is held, its name is still the one string every symbol of
+;; that name gets, after collections and after the front cache has turned over.
+(define vt-held (jolt-symbol #f (string-append "vt-held-" "name")))
+(define vt-held-str (symbol-t-name (jolt-symbol #f (string-append "vt-held-" "str"))))
+(vt-fresh-syms! "vt-churn-" (* 3 symcell-front-cap))
+(vt-full-collect)
+(ok "a held symbol's name stays canonical"
+    (let ((s (jolt-symbol #f (string-append "vt-held-" "name"))))
+      (and (eq? (symbol-t-name s) (symbol-t-name vt-held))
+           (eq? (symbol-t-ncell s) (symbol-t-ncell vt-held))
+           (jolt= s vt-held)
+           (= (jolt-hasheq s) (jolt-hasheq vt-held)))))
+(ok "a held name string stays canonical with its symbol gone"
+    (eq? vt-held-str (symbol-t-name (jolt-symbol #f (string-append "vt-held-" "str")))))
+(ok "a dropped name is pooled again with the same hash"
+    (let* ((h (jolt-hasheq (jolt-symbol #f (string-append "vt-again-" "x")))))
+      (vt-fresh-syms! "vt-churn2-" (* 3 symcell-front-cap))
+      (vt-full-collect)
+      (= h (jolt-hasheq (jolt-symbol #f (string-append "vt-again-" "x"))))))
+
 ;; procedure identity hasheq: distinct fns hash distinct (per-process ids, the
 ;; JVM's Object.hashCode shape), the id is stable for the object — including
 ;; ACROSS a collection, which a raw address hash would break — and equality is

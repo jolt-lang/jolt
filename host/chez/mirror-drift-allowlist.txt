@@ -46,6 +46,7 @@ host/chez/rt.ss::jolt-capture-fault!
 host/chez/rt.ss::jolt-capture-throwable!
 host/chez/rt.ss::jolt-dl-mark!
 host/chez/rt.ss::jolt-dl-mark-of
+host/chez/rt.ss::jolt-eval-top-form
 host/chez/rt.ss::jolt-host-call
 host/chez/rt.ss::jolt-object-repr
 host/chez/rt.ss::jolt-raise-thrown
