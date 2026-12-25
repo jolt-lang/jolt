@@ -1674,8 +1674,10 @@
 
 ;; A deftype's or reify's own method, called with self. hashCode / hasheq go
 ;; through call-declared-hash (hasheq.ss): the JVM narrows their result to int.
+(define (declared-hash-method? name)
+  (or (string=? name "hashCode") (string=? name "hasheq")))
 (define (invoke-declared-method f obj name rest)
-  (if (and (null? rest) (or (string=? name "hashCode") (string=? name "hasheq")))
+  (if (and (null? rest) (declared-hash-method? name))
       (call-declared-hash f obj)
       (apply jolt-invoke f obj rest)))
 
@@ -1685,11 +1687,11 @@
 (set-str-tostring-hook!
   (lambda (v)
     (cond
-      ((and (jrec? v) (find-method-any-protocol-arity (jrec-rtag v) "toString" 1))
+      ((and (jrec? v) (vector-ref (jrdesc-ifc/i v) 18))
        => (lambda (f)
             (if (fx=? (caar method-dispatch-arms) arm-priority-user-override)
                 (record-method-dispatch v "toString" jolt-nil)
-                (jolt-invoke f v))))
+                (f v))))
       (else #f))))
 
 ;; reify: instance-local method table. obj is a jreify carrying a method ht +

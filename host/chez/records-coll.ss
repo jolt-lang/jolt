@@ -297,7 +297,17 @@
             ;; keeps the field form, as jrec-pr prints it. A deftype has no key
             ;; lookup of its own (records.ss jrec-ref). The deftype ctor indexes
             ;; the tag just before jch-set-supers!, whose epoch bump re-derives.
-            (or record? (not (hashtable-ref chez-deftype-tag-set tag #f))))))
+            (or record? (not (hashtable-ref chez-deftype-tag-set tag #f)))
+            ;; slot 18: str asks for toString with just the receiver. Cache the
+            ;; method, never its result: it can read mutable fields.
+            (jrec-nullary-invoker (find-method-any-protocol-arity rtag "toString" 1)))))
+
+;; The arity lookup falls back to any same-named impl. Call a known match
+;; directly and leave a mismatch or non-procedure to jolt-invoke as before.
+(define (jrec-nullary-invoker f)
+  (cond ((not f) #f)
+        ((proc-accepts? f 1) f)
+        (else (lambda (x) (jolt-invoke f x)))))
 ;; The derived vector of the descriptor asked last, as (desc . vector). Every
 ;; record op opens with jrdesc-ifc-of, and a weak-table probe is most of what a
 ;; plain record's count or contains? costs; a loop over one record type asks the

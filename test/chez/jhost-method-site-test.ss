@@ -72,6 +72,37 @@
 (printf "bytes per cached (.size q): ~a\n" size-bytes)
 (ok "a cached 0-arg call allocates nothing beyond the method" (= size-bytes 0))
 
+(printf "\n== declared methods on a deftype ==\n")
+(define node-tag "user.SiteNode")
+(define node-desc (make-jrdesc node-tag (list (keyword #f "label") (keyword #f "cost"))))
+(define node-a (make-jrec2 node-desc jolt-nil 0 jolt-nil "a" 4000000000))
+(define node-b (make-jrec2 node-desc jolt-nil 0 jolt-nil "b" 4294967297))
+(define s-hash (jolt-host-site-make))
+(define s-heq (jolt-host-site-make))
+(define (node-hash x) (jolt-host-site-call0 s-hash x "hashCode"))
+(define (node-heq x) (jolt-host-site-call0 s-heq x "hasheq"))
+(ok "without a declaration hashCode keeps its identity fallback"
+    (and (= (node-hash node-a) (jolt-identity-hasheq node-a)) (not (unbox s-hash))))
+(ok "no toString declaration" (not (str-tostring-hook node-a)))
+(register-protocol-method node-tag "Object" "toString" (lambda (x) (jrec2-f0 x)))
+(register-protocol-method node-tag "Object" "hashCode" (lambda (x) (jrec2-f1 x)))
+(register-protocol-method node-tag "clojure.lang.IHashEq" "hasheq" (lambda (x) (jrec2-f1 x)))
+(register-protocol-method node-tag "Other" "hashCode" (lambda (x arg) arg))
+(ok "a same-named method with arguments keeps its result intact"
+    (= 4000000000 (jolt-host-site-call1 (jolt-host-site-make) node-a "hashCode" 4000000000)))
+(ok "str sees a new declaration and reads each receiver"
+    (and (equal? "a" (jolt-str node-a)) (equal? "b" (jolt-str node-b))))
+(ok "hashCode narrows to int on both fill and hit"
+    (and (= -294967296 (node-hash node-a)) (unbox s-hash) (= 1 (node-hash node-b))))
+(ok "hasheq narrows to int on both fill and hit"
+    (and (= 1 (node-heq node-b)) (unbox s-heq) (= -294967296 (node-heq node-a))))
+(ok "a warm str and hashCode allocate nothing beyond their methods"
+    (zero? (bytes-per (lambda () (jolt-str node-a) (node-hash node-a)))))
+(register-protocol-method node-tag "Object" "toString" (lambda (x) "changed"))
+(register-protocol-method node-tag "Object" "hashCode" (lambda (x) 42))
+(ok "replacing the methods invalidates both caches"
+    (and (equal? "changed" (jolt-str node-a)) (= 42 (node-hash node-a))))
+
 (printf "\n== persistent collection methods ==\n")
 (define s-val (jolt-host-site-make))
 (define k (keyword #f "k"))
@@ -134,9 +165,12 @@
 (jolt-host-site-call0 s-arm lbq "size")
 (register-method-arm! 3
   (lambda (obj name rest)
-    (cond ((and (eq? obj lbq) (string=? name "size")) 'from-arm)
+    (cond ((and (eq? obj node-b) (string=? name "hashCode")) #f)
+          ((and (eq? obj lbq) (string=? name "size")) 'from-arm)
           ((and (pvec? obj) (string=? name "cons") (eqv? (jolt-nth rest 0 #f) 5)) 'from-arm)
           (else 'pass))))
+(ok "a pass on one receiver cannot hide an earlier arm on another of the same type"
+    (and (= 42 (node-hash node-a)) (eq? #f (node-hash node-b))))
 (ok "an arm registered ahead of host-type answers at a filled site"
     (eq? 'from-arm (jolt-host-site-call0 s-arm lbq "size")))
 (ok "ordinary dispatch lets the earlier arm answer vector cons"
