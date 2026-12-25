@@ -45,6 +45,15 @@
   {:suite "aclone" :label "a hinted aclone lowers to jolt-vaclone, which throws on nil; an unhinted one keeps the core call" :expr "(let [emit (fn [form] (jolt.backend-scheme/emit-top-form (jolt.passes.numeric/annotate (jolt.analyzer/analyze (jolt.host/ctx-for-ns \"app.core\") form (@#'jolt.analyzer/empty-env)))))] [(boolean (re-find #\"jolt-vaclone\" (emit (quote (defn f [^longs a] (aclone a)))))) (boolean (re-find #\"jolt-vaclone\" (emit (quote (defn g [a] (aclone a))))))])" :expected "[true false]"}
   {:suite "vec" :label "jolt snapshots even short reference arrays that JVM vec can share" :expr "(mapv (fn [n] (let [a (object-array (range n)) v (vec a)] (aset a 0 :changed) (aset a (dec n) nil) (= v (range n)))) [3 32 33])" :expected "[true true true]"}
   {:suite "vec" :label "createOwning snapshots short and trie-sized reference arrays" :expr "(mapv (fn [n] (let [a (object-array (range n)) v (clojure.lang.LazilyPersistentVector/createOwning a)] (when (pos? n) (aset a 0 nil)) (= v (range n)))) [0 2 32 33 1025])" :expected "[true true true true true]"}
+  {:suite "checked-map" :label "createWithCheck snapshots keys and values and preserves insertion order"
+   :expr "(let [a (object-array [:z nil \"a\" false 1 :one 'b 2]) m (clojure.lang.PersistentArrayMap/createWithCheck a)] (aset a 0 :other) (aset a 7 :changed) [(vec (keys m)) (vec (vals m))])"
+   :expected "[[:z \"a\" 1 b] [nil false :one 2]]"}
+  {:suite "checked-map" :label "createWithCheck promotes at the same entry as repeated assoc"
+   :expr "(let [ks (mapv #(keyword (str \"k\" %)) (range 65))] (every? (fn [xs] (let [pairs (mapv vector xs (range)) m (clojure.lang.PersistentArrayMap/createWithCheck (object-array (mapcat identity pairs))) ref (reduce (fn [m [k v]] (assoc m k v)) {} pairs)] (and (= m ref) (= (class m) (class ref)) (= (keys m) (keys ref))))) [[] (range 8) (range 9) (conj (vec (range 8)) :k) (pop ks) ks]))"
+   :expected "true"}
+  {:suite "checked-map" :label "createWithCheck reports duplicates even across the fallback and before an odd final key"
+   :expr "(mapv (fn [xs] (try (clojure.lang.PersistentArrayMap/createWithCheck (object-array xs)) (catch IllegalArgumentException e (ex-message e)))) [[:a nil :a 2] [:a 1 nil 2 :a 3] [:a 1 :a 2 :b] [:a 1 :b]])"
+   :expected "[\"Duplicate key: :a\" \"Duplicate key: :a\" \"Duplicate key: :a\" \"PersistentArrayMap: odd key/value count\"]"}
   ;; An array's seq is ArraySeq, lazy over the array (#1548): each element read on
   ;; demand, so a seq not yet walked past an index sees a later aset there, and
   ;; its rest is another ArraySeq of the same flavor.
