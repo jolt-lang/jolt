@@ -487,6 +487,16 @@
 (let ((separators (jolt-hash-set #\, #\" #\return #\newline)))
   (ok "some scans a string with a set predicate without per-character allocation"
       (< (bytes-of (lambda () (core-some separators big-str))) 1024)))
+;; Hiccup sorts each element's attributes by name. Count per sort to
+;; catch rebuilding an array map through seq cells and a temporary list.
+(let* ((attrs (jolt-hash-map 3 1 2 1))
+       (kf (lambda (e) (pvec-nth-in-range e 0)))
+       (run (lambda ()
+              (do ((i 0 (fx+ i 1))) ((fx=? i 1000))
+                (jolt-sort-by kf attrs)))))
+  (run)
+  (ok "sorting two array map entries avoids intermediate sequences"
+      (< (quotient (bytes-of run) 1000) 600)))
 (define big-vec (apply jolt-vector (iota big-n)))
 (ok "count of an rseq" (= big-n (jolt-count (jolt-rseq big-vec))))
 (ok "count of an rseq's next" (= (- big-n 1) (jolt-count (jolt-next (jolt-rseq big-vec)))))
