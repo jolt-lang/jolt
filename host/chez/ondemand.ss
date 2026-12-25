@@ -54,6 +54,9 @@
 ;;   - The definition-time `def` pre-scan interns literal `(def name ...)` /
 ;;     `(defmacro name ...)` forms outside `quote` / `syntax-quote` template data
 ;;     (and `comment`), not `def`s that would only appear after macroexpansion.
+;;   - Two threads making an arity's first call at once both compile it, so its
+;;     macros can expand twice. One of them waiting for the other could deadlock:
+;;     expanding runs user code.
 ;;   - A scalar literal (string, symbol, regex, number) a fn returns is another,
 ;;     equal object once the fn has tiered up; only `identical?` can tell.
 
