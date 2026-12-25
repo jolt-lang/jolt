@@ -61,10 +61,10 @@
 ;; (atom init :meta m :validator f) — the ARef ctor contract: the validator runs
 ;; against the initial value (an invalid init never constructs), :meta must be a
 ;; map (anything else is the JVM's IPersistentMap cast failure).
-(define jolt-atom-new
-  (case-lambda
-    ((v) (make-jolt-atom v '() jolt-nil #f))
-    ((v . opts) (jolt-atom-with-opts v opts))))
+(define (jolt-atom-new v . opts)
+  (if (null? opts)
+      (make-jolt-atom v '() jolt-nil #f)
+      (jolt-atom-with-opts v opts)))
 (define (jolt-atom-with-opts v opts)
   (let loop ((o opts) (validator jolt-nil) (m #f))
     (cond

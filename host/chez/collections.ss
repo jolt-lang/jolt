@@ -35,14 +35,16 @@
 ;; A 32-slot node is the common path copy near the root of a large trie.
 ;; A fixed-size constructor lets Chez allocate and fill it directly. For
 ;; other widths keep the variable-size block copy. Both yield fresh storage.
+(define-syntax vec-copy-slots
+  (syntax-rules ()
+    ((_ v j ...) (vector (sa-uvector-ref v j) ...))))
 (define (vec-set v i x)
-  (let-syntax ((copy (syntax-rules () ((_ j ...) (vector (sa-uvector-ref v j) ...)))))
-    (let ((out (if (fx=? (vector-length v) 32)
-                   (copy 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
-                         16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
-                   (sa-vector-copy v))))
-      (vector-set! out i x)
-      out)))
+  (let ((out (if (fx=? (vector-length v) 32)
+                 (vec-copy-slots v 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                                   16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
+                 (sa-vector-copy v))))
+    (vector-set! out i x)
+    out))
 ;; Constant read-only pad vectors for sa-vector-append: appending a non-empty
 ;; vector to a pad avoids allocating a throwaway tail vector while keeping
 ;; sa-vector-append's unbarriered block copy. Callers MUST guard (fx=? n 0)
