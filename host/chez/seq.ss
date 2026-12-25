@@ -2177,11 +2177,11 @@
     ((procedure? f) (f a))
     ((jolt-multifn? f) (multifn-dispatch1 f a))
     ((keyword? f) (jolt-get a f))            ; (:k m) -> (get m :k)
-    ((pmap? f) (jolt-get f a))               ; (m k)  -> (get m k)
+    ((pmap? f) (pmap-fast-get f a jolt-nil)) ; (m k)  -> (get m k)
     ((jolt-symbol? f) (jolt-get a f))        ; ('s m) -> (get m 's)
     ;; (v i) -> nth at (.intValue i); an in-range fixnum is read inline
     ((pvec? f) (pvec-ref-or f a (pvec-nth! f (pvec-key-index! a))))
-    ((pset? f) (jolt-get f a))               ; (s x)  -> (get s x)
+    ((pset? f) (pset-get f a jolt-nil))      ; (s x)  -> (get s x)
     (else (jolt-invoke f a))))
 (define (jolt-invoke-t2 f a b)
   (cond
