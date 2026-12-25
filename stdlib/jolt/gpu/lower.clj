@@ -1,0 +1,360 @@
+(ns jolt.gpu.lower
+  "A checked kernel (jolt.gpu.check) to structured three-address code, which
+  jolt.gpu.msl and jolt.gpu.spirv print. What a kernel means is decided here,
+  once: the bounds and overflow checks, the JVM's long division, casts and
+  comparisons. The two printers only spell the operations.
+
+  An atom is [:t n type] (a temporary, defined once) or [:k type value]; a type
+  is :i64, :f32, :bool, :i32 or :u32. The statements:
+
+    [:def atom op arg ...]    [:var n type]            [:set n atom]
+    [:if atom [then] [else]]  [:loop [body]] (forever) [:break] [:continue]
+    [:fail code a b]          (record the first failure, end the iteration)
+    [:store array u32 value]  (the array by parameter index)
+
+  :break and :continue end their block and mean the innermost loop, which is all
+  loop/recur needs: a recur is in tail position, so it can only name the loop
+  it is directly in."
+  (:require [jolt.native.ast :as ast]
+            [jolt.native.range :as ranges]))
+
+(defn f32-bits
+  "The bits of the 32-bit float nearest v; past its range, an infinity's."
+  [v]
+  (bit-and 0xffffffff (Float/floatToRawIntBits (.floatValue (double v)))))
+
+(def ^:dynamic *code* nil)       ; statements of the block being built
+(def ^:dynamic *vars* nil)      ; every [:var n type], hoisted to the top
+(def ^:dynamic *n* nil)         ; name counter
+(def ^:dynamic *facts* nil)     ; range facts, nil for the fully checked copy
+(def ^:dynamic *arrays* nil)    ; array binding id -> [param-index elem]
+
+;; failure codes: jolt.native.rt's where the failure is a region's
+(def codes {:oob 1 :overflow 2 :div-zero 3 :long-range 5 :mod-zero 9 :int-range 20})
+
+(defn- stmt! [s] (swap! *code* conj s) nil)
+(defmacro ^:private block [& body]
+  `(binding [*code* (atom [])] ~@body @*code*))
+(defn- num! [] (swap! *n* inc))
+(defn- def! [t op & args]
+  (let [a [:t (num!) t]] (stmt! (into [:def a op] args)) a))
+(defn- var! [t] (let [n (num!)] (swap! *vars* conj [:var n t]) n))
+
+(defn- k [t v] [:k t v])
+(defn- i64 [v] (k :i64 v))
+(def ^:private zero (k :i64 0))
+(defn- type-of [t] (case t :long :i64 :double :f32 :bool :bool nil))
+(defn- atype [a] (if (= :t (first a)) (nth a 2) (second a)))
+
+(defn- as-f32 [a]
+  (cond (= :f32 (atype a)) a
+        (= :k (first a)) (k :f32 (double (nth a 2)))
+        :else (def! :f32 :i2f a)))
+
+(defn- fail-if!
+  "Record failure code with operands a and b when c holds."
+  [c code a b]
+  (stmt! [:if c [[:fail (codes code) a b]] []]))
+
+(defn- proven? [node what] (get-in *facts* [(:id node) what]))
+
+;; --- longs ---------------------------------------------------------------------
+
+(defn- both [a b] (def! :bool :and a b))
+(defn- either [a b] (def! :bool :or a b))
+(defn- select [t c a b] (def! t :select c a b))
+
+(defn- small?
+  "Whether a fits 32 bits, where a product cannot overflow."
+  [a]
+  (both (def! :bool :ige a (i64 ranges/imin)) (def! :bool :ile a (i64 ranges/imax))))
+
+(defn- long-op
+  "a op b, raising on overflow unless proven not to."
+  [op a b proven]
+  (let [r (def! :i64 (case op :+ :iadd :- :isub :* :imul) a b)]
+    (when-not proven
+      (case op
+        ;; the sign of r is wrong exactly when it differs from both operands'
+        ;; (for a - b, from a's while a's and b's differ)
+        :+ (fail-if! (def! :bool :ilt (def! :i64 :iand (def! :i64 :ixor a r) (def! :i64 :ixor b r)) zero)
+                     :overflow zero zero)
+        :- (fail-if! (def! :bool :ilt (def! :i64 :iand (def! :i64 :ixor a b) (def! :i64 :ixor a r)) zero)
+                     :overflow zero zero)
+        ;; only for operands that are not both small, and by dividing back;
+        ;; b = -1 apart, since MIN / -1 is undefined
+        :* (stmt! [:if (def! :bool :not (both (small? a) (small? b)))
+                   (block
+                    (let [m1 (def! :bool :ieq b (i64 -1))
+                          z (def! :bool :ieq b zero)
+                          d (select :i64 (either m1 z) (i64 1) b)
+                          back (def! :bool :ine (def! :i64 :idiv r d) a)
+                          bad (def! :bool :and (def! :bool :not (either m1 z)) back)
+                          ;; MIN * -1
+                          neg (both m1 (def! :bool :ieq a (i64 ranges/lmin)))]
+                      (fail-if! (either bad neg) :overflow zero zero)))
+                   []])))
+    r))
+
+(defn- divide
+  "Java's a / b for b not 0: MIN / -1 wraps to MIN."
+  [a b]
+  (let [m1 (def! :bool :ieq b (i64 -1))]
+    (select :i64 m1 (def! :i64 :isub zero a)
+            (def! :i64 :idiv a (select :i64 m1 (i64 1) b)))))
+
+(defn- quot-rem [node a b]
+  (let [p (:prim node)]
+    (fail-if! (def! :bool :ieq b zero) (if (= p :mod) :mod-zero :div-zero) zero zero)
+    (let [q (divide a b)]
+      (if (= p :quot)
+        q
+        ;; from the quotient: Vulkan leaves a remainder of negatives undefined.
+        ;; MIN - (MIN * -1) wraps to 0, which is Java's MIN % -1
+        (let [m (def! :i64 :isub a (def! :i64 :imul q b))]
+          (if (= p :rem)
+            m
+            ;; mod: m, or m + b when m is not 0 and has not b's sign
+            (select :i64 (both (def! :bool :ine m zero) (def! :bool :ilt (def! :i64 :ixor m b) zero))
+                    (def! :i64 :iadd m b) m)))))))
+
+(defn- double->long
+  "RT.longCast: NaN is 0, 2^63 itself is MAX, past either end raises. Every
+  comparison is with a power of two, which a 32-bit float holds exactly."
+  [d]
+  (let [hi (k :f32 9223372036854775808.0) lo (k :f32 -9223372036854775808.0)
+        nan (def! :bool :isnan d)
+        in (both (def! :bool :fge d lo) (def! :bool :flt d hi))
+        top (def! :bool :feq d hi)
+        ok (either nan (either in top))]
+    (fail-if! (def! :bool :not ok) :long-range (def! :i64 :fbits d) zero)
+    (select :i64 in (def! :i64 :f2i (select :f32 in d (k :f32 0.0)))
+            (select :i64 top (i64 ranges/lmax) zero))))
+
+;; --- floats --------------------------------------------------------------------
+
+(defn- fmath
+  "A Math call. GLSL leaves pow undefined for a negative base (or 0 to a power
+  not above 0) and atan2 undefined at the origin, so those are spelled out."
+  [f args]
+  (let [m (fn [op & as] (apply def! :f32 op as))
+        z (k :f32 0.0) one (k :f32 1.0)]
+    (case f
+      ("sqrt" "sin" "cos" "tan" "exp" "log" "floor" "ceil") (m (keyword f) (first args))
+      "atan2" (let [[y x] args
+                    origin (both (def! :bool :feq x z) (def! :bool :feq y z))]
+                (select :f32 origin z (m :atan2 y (select :f32 origin one x))))
+      "pow"
+      (let [[x y] args
+            neg (def! :bool :flt x z)
+            x0 (def! :bool :feq x z)
+            y0 (def! :bool :feq y z)
+            whole (def! :bool :feq (m :floor y) y)
+            half (m :fmul y (k :f32 0.5))
+            odd (both whole (def! :bool :fne (m :floor half) half))
+            r (m :pow (select :f32 x0 one (m :abs x)) y)
+            signed (select :f32 (both neg odd) (m :fneg r) r)
+            v (select :f32 (both neg (def! :bool :not whole)) (k :f32 ##NaN) signed)
+            at0 (select :f32 (def! :bool :fgt y z) z (k :f32 ##Inf))]
+        (select :f32 y0 one
+                (select :f32 (either (def! :bool :isnan x) (def! :bool :isnan y)) (k :f32 ##NaN)
+                        (select :f32 x0 at0 v)))))))
+
+(defn- fextreme
+  "Math.max and min: NaN when either operand is."
+  [op a b]
+  (select :f32 (def! :bool :isnan a) a
+          (select :f32 (def! :bool :isnan b) b
+                  (select :f32 (def! :bool op a b) a b))))
+
+;; --- expressions ----------------------------------------------------------------
+
+(declare value tail)
+
+(defn- compare-op [p t]
+  (case p
+    :< (if (= t :i64) :ilt :flt) :<= (if (= t :i64) :ile :fle)
+    :> (if (= t :i64) :igt :fgt) :>= (if (= t :i64) :ige :fge)
+    :num= (if (= t :i64) :ieq :feq)))
+
+(defn- prim [node args]
+  (let [p (:prim node) long? (= :long (:type node)) [a b] args
+        ok (fn [i] (get (proven? node :no-ov) i))]
+    (case p
+      (:+ :- :*)
+      (if (nil? b)
+        a
+        (first (reduce (fn [[acc i] x]
+                         [(if (and (= :i64 (atype acc)) (= :i64 (atype x)))
+                            (long-op p acc x (ok i))
+                            (def! :f32 (case p :+ :fadd :- :fsub :* :fmul) (as-f32 acc) (as-f32 x)))
+                          (inc i)])
+                       [a 0] (rest args))))
+      :div (let [fs (map as-f32 args)]
+             (reduce #(def! :f32 :fdiv %1 %2) (if (next fs) fs (cons (k :f32 1.0) fs))))
+      :neg (if long?
+             (do (when-not (ok 0) (fail-if! (def! :bool :ieq a (i64 ranges/lmin)) :overflow zero zero))
+                 (def! :i64 :isub zero a))
+             (def! :f32 :fneg a))
+      (:inc :dec) (if long?
+                    (long-op (if (= p :inc) :+ :-) a (i64 1) (ok 0))
+                    (def! :f32 (if (= p :inc) :fadd :fsub) a (k :f32 1.0)))
+      (:quot :rem :mod) (quot-rem node a b)
+      (:< :<= :> :>= :num=)
+      (let [cs (map (fn [[x y]]
+                      (let [t (if (= :i64 (atype x) (atype y)) :i64 :f32)
+                            [x y] (if (= t :i64) [x y] [(as-f32 x) (as-f32 y)])]
+                        (def! :bool (compare-op p t) x y)))
+                    (partition 2 1 args))]
+        (if (empty? cs) (k :bool true) (reduce both cs)))
+      (:eq :ne) (def! :bool (case (atype a) :i64 (if (= p :eq) :ieq :ine) :f32 (if (= p :eq) :feq :fne)
+                                  :bool (if (= p :eq) :beq :bne))
+                      a b)
+      (:zero? :pos? :neg?)
+      (let [t (atype a)]
+        (def! :bool (compare-op (case p :zero? :num= :pos? :> :neg? :<) t) a (k t (if (= t :i64) 0 0.0))))
+      :not (def! :bool :not a)
+      (:bit-and :bit-or :bit-xor)
+      (reduce #(def! :i64 (case p :bit-and :iand :bit-or :ior :bit-xor :ixor) %1 %2) args)
+      :bit-not (def! :i64 :ixor a (i64 -1))
+      (:bit-shift-left :bit-shift-right :unsigned-bit-shift-right)
+      (def! :i64 (case p :bit-shift-left :shl :bit-shift-right :shr :unsigned-bit-shift-right :ushr)
+            a (def! :i64 :iand b (i64 63)))
+      (:max :min :jmax :jmin)
+      (let [gt (#{:max :jmax} p)]
+        (reduce (fn [x y] (if long?
+                            (select :i64 (def! :bool (if gt :igt :ilt) x y) x y)
+                            (fextreme (if gt :fgt :flt) x y)))
+                args))
+      (:abs :jabs)
+      (if long?
+        (do (when (and (= p :abs) (not (ok 0)))
+              (fail-if! (def! :bool :ieq a (i64 ranges/lmin)) :overflow zero zero))
+            (select :i64 (def! :bool :ilt a zero) (def! :i64 :isub zero a) a))
+        (def! :f32 :abs a))
+      :to-double (as-f32 a)
+      :to-long (if (= :i64 (atype a)) a (double->long a)))))
+
+(defn- index!
+  "A checked index into array node arr, as a u32."
+  [node idx]
+  (let [[arr _] (*arrays* (:binding (:arr node)))]
+    (when-not (proven? node :in-bounds)
+      (let [len (def! :i64 :len arr)]
+        ;; one comparison: a negative index is a huge unsigned one
+        (fail-if! (def! :bool :uge idx len) :oob idx len)))
+    [arr (def! :u32 :i2u idx)]))
+
+(defn- bind-value
+  "env with a let or loop initializer bound: a temporary for a let."
+  [env {:keys [id init]}]
+  (assoc env id (value init env)))
+
+(defn- pure-atom? [node] (#{:const :local} (:op node)))
+
+(defn- value
+  "Emit node for its value: an atom, or nil for one that has none."
+  [node env]
+  (case (:op node)
+    :const (when-let [t (type-of (:type node))] (k t (:val node)))
+    :local (let [b (env (:binding node))]
+             (if (:var b) (def! (:type b) :load (:var b)) b))
+    :let (value (:body node) (reduce bind-value env (:bindings node)))
+    :do (do (run! #(value % env) (:statements node)) (value (:ret node) env))
+    :if (let [t (type-of (:type node)) c (value (:test node) env)]
+          (if (and t (pure-atom? (:then node)) (pure-atom? (:else node)))
+            (select t c (value (:then node) env) (value (:else node) env))
+            (let [v (when t (var! t))
+                  branch (fn [n] (block (let [a (value n env)] (when v (stmt! [:set v a])))))]
+              (stmt! [:if c (branch (:then node)) (branch (:else node))])
+              (when v (def! t :load v)))))
+    :loop (let [t (type-of (:type node))
+                v (when t (var! t))
+                inits (reduce bind-value env (:bindings node))
+                vars (mapv (fn [b] {:var (var! (type-of (:type (:init b)))) :type (type-of (:type (:init b)))})
+                           (:bindings node))
+                env (reduce (fn [e [b r]] (assoc e (:id b) r)) env (map vector (:bindings node) vars))]
+            (doseq [[b r] (map vector (:bindings node) vars)]
+              (stmt! [:set (:var r) (inits (:id b))]))
+            (stmt! [:loop (block (tail (:body node) env vars v))])
+            (when v (def! t :load v)))
+    :prim (prim node (mapv #(value % env) (:args node)))
+    :math (fmath (:fn node) (mapv #(as-f32 (value % env)) (:args node)))
+    :alength (def! :i64 :len (first (*arrays* (:binding (:arr node)))))
+    :aget (let [idx (value (:idx node) env)
+                [arr i] (index! node idx)]
+            (def! (type-of (:type node)) :aload arr i))
+    :aset (let [idx (value (:idx node) env)
+                v (value (:val node) env)
+                v (if (= :double (:type node)) (as-f32 v) v)
+                [arr i] (index! node idx)]
+            (when (= :int (second (*arrays* (:binding (:arr node)))))
+              (fail-if! (def! :bool :not (small? v)) :int-range v zero))
+            (stmt! [:store arr i v])
+            v)))
+
+(defn- tail
+  "Emit node as the rest of a loop's body: a recur sets the loop's variables and
+  goes round, a value sets result (when there is one) and leaves."
+  [node env vars result]
+  (case (:op node)
+    :let (tail (:body node) (reduce bind-value env (:bindings node)) vars result)
+    :do (do (run! #(value % env) (:statements node)) (tail (:ret node) env vars result))
+    :if (let [c (value (:test node) env)
+              branch (fn [n] (block (tail n env vars result)))]
+          (stmt! [:if c (branch (:then node)) (branch (:else node))]))
+    :recur (let [as (mapv #(value % env) (:args node))]
+             ;; every argument is a temporary by now, so the order is free
+             (doseq [[{:keys [var type]} a] (map vector vars as)]
+               (stmt! [:set var (if (= :f32 type) (as-f32 a) a)]))
+             (stmt! [:continue]))
+    (let [a (value node env)]
+      (when result (stmt! [:set result a]))
+      (stmt! [:break]))))
+
+;; --- the parameter block ----------------------------------------------------------
+
+(defn block-layout
+  "The parameter block the caller fills for a dispatch, whose head is the
+  dispatch's status: [{:key :type :offset}] and :size. Eight-byte fields first,
+  so every field is aligned.
+
+    :flag u32 (set by the first failure)  :code u32  :a i64  :b i64
+    [:ptr k] the address of array k (Vulkan)   [:len k] its length
+    [:p k] a scalar parameter                  [:ext d] dimension d's extent"
+  [params ndims]
+  (let [idx (map-indexed vector params)
+        arrays (map first (filter (comp ast/array-type? :type second) idx))
+        of (fn [t] (map first (filter #(= t (:type (second %))) idx)))
+        fields (concat [[:flag :u32 4] [:code :u32 4] [:a :i64 8] [:b :i64 8]]
+                       (map (fn [i] [[:ptr i] :ptr 8]) arrays)
+                       (map (fn [i] [[:len i] :i64 8]) arrays)
+                       (map (fn [i] [[:p i] :i64 8]) (of :long))
+                       (map (fn [d] [[:ext d] :i64 8]) (range ndims))
+                       (map (fn [i] [[:p i] :f32 4]) (of :double))
+                       (map (fn [i] [[:p i] :u32 4]) (of :bool)))
+        [out size] (reduce (fn [[out off] [key t n]] [(conj out {:key key :type t :offset off}) (+ off n)])
+                           [[] 0] fields)]
+    {:fields out :size (* 8 (quot (+ size 7) 8))}))
+
+(defn lower
+  "The checked kernel's code: {:vars [[:var n type]] :body [statement]
+  :arrays [[param-index elem]] :writes :ndims :layout}. fast? leaves out the
+  checks the range facts make needless, for calls the guard admits."
+  [{:keys [params dims body facts writes]} fast?]
+  (binding [*vars* (atom []) *n* (atom 0) *facts* (when fast? facts)
+            *arrays* (into {} (keep-indexed (fn [i p] (when (ast/array-type? (:type p))
+                                                        [(:id p) [i (ast/elem-type (:type p))]])))
+                           params)]
+    (let [code (block
+                (let [env (as-> {} e
+                            (reduce (fn [e [i p]]
+                                      (if-let [t (type-of (:type p))] (assoc e (:id p) (def! t :param i)) e))
+                                    e (map-indexed vector params))
+                            (reduce (fn [e [d dim]] (assoc e (:id dim) (def! :i64 :index d)))
+                                    e (map-indexed vector dims))
+                            (reduce (fn [e [d dim]] (if (:lim dim) (assoc e (:lim dim) (def! :i64 :extent d)) e))
+                                    e (map-indexed vector dims)))]
+                  (value body env)))]
+      {:vars @*vars* :body code :arrays (vec (sort (vals *arrays*))) :writes writes
+       :ndims (count dims) :layout (block-layout params (count dims))})))

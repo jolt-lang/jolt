@@ -1,0 +1,311 @@
+(ns jolt.gpu.vulkan
+  "The Vulkan 1.2 device behind jolt.gpu on Linux (and elsewhere, asked for with
+  JOLT_GPU=vulkan). See jolt.gpu/device for what a backend answers.
+
+  Needs the features shaderInt64 and bufferDeviceAddress. Buffers live in
+  coherent memory the CPU has mapped, on the device's own heap where it offers
+  such memory (integrated GPUs, and discrete ones with resizable BAR)."
+  (:require [clojure.string :as str]
+            [jolt.ffi :as ffi]
+            [jolt.gpu.spirv :as spirv]))
+
+(defmacro ^:private defvk [name cname args & more]
+  `(ffi/defcfn ~(vary-meta name assoc :private true) ~cname ~args :int32 ~@more))
+(defmacro ^:private defvk-void [name cname args]
+  `(ffi/defcfn ~(vary-meta name assoc :private true) ~cname ~args :void))
+
+(defvk vk-create-instance "vkCreateInstance" [:pointer :pointer :pointer])
+(defvk vk-enumerate-devices "vkEnumeratePhysicalDevices" [:pointer :pointer :pointer])
+(defvk vk-enumerate-extensions "vkEnumerateDeviceExtensionProperties" [:pointer :pointer :pointer :pointer])
+(defvk-void vk-properties "vkGetPhysicalDeviceProperties" [:pointer :pointer])
+(defvk-void vk-features2 "vkGetPhysicalDeviceFeatures2" [:pointer :pointer])
+(defvk-void vk-memory-properties "vkGetPhysicalDeviceMemoryProperties" [:pointer :pointer])
+(defvk-void vk-queue-families "vkGetPhysicalDeviceQueueFamilyProperties" [:pointer :pointer :pointer])
+(defvk vk-create-device "vkCreateDevice" [:pointer :pointer :pointer :pointer])
+(defvk-void vk-get-queue "vkGetDeviceQueue" [:pointer :uint32 :uint32 :pointer])
+(defvk vk-create-buffer "vkCreateBuffer" [:pointer :pointer :pointer :pointer])
+(defvk-void vk-destroy-buffer "vkDestroyBuffer" [:pointer :uint64 :pointer])
+(defvk-void vk-buffer-requirements "vkGetBufferMemoryRequirements" [:pointer :uint64 :pointer])
+(defvk vk-allocate "vkAllocateMemory" [:pointer :pointer :pointer :pointer])
+(defvk-void vk-free "vkFreeMemory" [:pointer :uint64 :pointer])
+(defvk vk-bind "vkBindBufferMemory" [:pointer :uint64 :uint64 :uint64])
+(defvk vk-map "vkMapMemory" [:pointer :uint64 :uint64 :uint64 :uint32 :pointer])
+(ffi/defcfn ^:private vk-buffer-address "vkGetBufferDeviceAddress" [:pointer :pointer] :uint64)
+(defvk vk-create-module "vkCreateShaderModule" [:pointer :pointer :pointer :pointer])
+(defvk-void vk-destroy-module "vkDestroyShaderModule" [:pointer :uint64 :pointer])
+(defvk vk-create-layout "vkCreatePipelineLayout" [:pointer :pointer :pointer :pointer])
+(defvk vk-create-pipelines "vkCreateComputePipelines" [:pointer :uint64 :uint32 :pointer :pointer :pointer])
+(defvk vk-create-command-pool "vkCreateCommandPool" [:pointer :pointer :pointer :pointer])
+(defvk vk-reset-command-pool "vkResetCommandPool" [:pointer :uint64 :uint32])
+(defvk vk-allocate-commands "vkAllocateCommandBuffers" [:pointer :pointer :pointer])
+(defvk vk-begin "vkBeginCommandBuffer" [:pointer :pointer])
+(defvk vk-end "vkEndCommandBuffer" [:pointer])
+(defvk-void vk-cmd-pipeline "vkCmdBindPipeline" [:pointer :uint32 :uint64])
+(defvk-void vk-cmd-push "vkCmdPushConstants" [:pointer :uint64 :uint32 :uint32 :uint32 :pointer])
+(defvk-void vk-cmd-dispatch "vkCmdDispatch" [:pointer :uint32 :uint32 :uint32])
+(defvk-void vk-cmd-barrier "vkCmdPipelineBarrier"
+  [:pointer :uint32 :uint32 :uint32 :uint32 :pointer :uint32 :pointer :uint32 :pointer])
+(defvk vk-create-fence "vkCreateFence" [:pointer :pointer :pointer :pointer])
+(defvk vk-reset-fences "vkResetFences" [:pointer :uint32 :pointer])
+(defvk vk-submit "vkQueueSubmit" [:pointer :uint32 :pointer :uint64])
+(defvk vk-wait "vkWaitForFences" [:pointer :uint32 :pointer :uint32 :uint64] :blocking)
+
+(defn- check! [what r]
+  (when-not (zero? r)
+    (throw (ex-info (str "jolt.gpu: " what " failed (VkResult " r
+                         (case r -1 ", out of host memory" -2 ", out of device memory" -4 ", the device was lost"
+                               -9 ", no Vulkan driver" "")
+                         ")")
+                    {:vk-result r}))))
+
+(defn- struct!
+  "A C struct in arena a: fields as type and value in turn, laid out with C's
+  natural alignment."
+  [a & fields]
+  (let [width {:u32 4 :ptr 8 :u64 8 :f32 4}
+        ctype {:u32 :uint32 :ptr :pointer :u64 :uint64 :f32 :float}
+        [placed end] (reduce (fn [[out off] [t v]]
+                               (let [w (width t) off (* w (quot (+ off w -1) w))]
+                                 [(conj out [off t v]) (+ off w)]))
+                             [[] 0] (partition 2 fields))
+        p (ffi/alloc a (* 8 (quot (+ end 7) 8)))]
+    (doseq [[off t v] placed] (ffi/write p (ctype t) v off))
+    p))
+
+(defn- strings! [a ss]
+  (let [p (ffi/alloc a (* 8 (max 1 (count ss))))]
+    (dorun (map-indexed (fn [i s] (ffi/write p :pointer (ffi/string->ptr a s) (* 8 i))) ss))
+    p))
+
+(defn- out!
+  "The handle a create call stores through its last argument."
+  [what type f]
+  (ffi/with-out [p type]
+    (check! what (f p))
+    (ffi/read p type)))
+
+(defn- mac? [] (str/starts-with? (str (System/getProperty "os.name")) "Mac"))
+
+;; --- finding a device ------------------------------------------------------------
+
+(defn- instance []
+  (ffi/with-arena [a]
+    (let [app (struct! a :u32 0 :ptr 0 :ptr 0 :u32 0 :ptr 0 :u32 0 :u32 (bit-or (bit-shift-left 1 22) (bit-shift-left 2 12)))
+          ;; MoltenVK is only listed for a program that says it can take a
+          ;; device that is not fully conformant
+          exts (if (mac?) ["VK_KHR_portability_enumeration"] [])]
+      (out! "vkCreateInstance" :pointer
+            #(vk-create-instance
+              (struct! a :u32 1 :ptr 0 :u32 (if (mac?) 1 0) :ptr app :u32 0 :ptr 0
+                       :u32 (count exts) :ptr (strings! a exts))
+              0 %)))))
+
+(defn- describe
+  "A physical device as data, with why it cannot be used when it cannot."
+  [pd]
+  (ffi/with-arena [a]
+    (let [props (ffi/alloc a 824)
+          bda (struct! a :u32 1000257000 :ptr 0 :u32 0 :u32 0 :u32 0)
+          features (ffi/alloc a 240)
+          n (ffi/alloc a 4)]
+      (vk-properties pd props)
+      (let [api (ffi/read props :uint32 0)
+            new? (>= api (bit-or (bit-shift-left 1 22) (bit-shift-left 2 12)))]
+        (when new?
+          (ffi/write features :uint32 1000059000 0)
+          (ffi/write features :pointer bda 8)
+          (vk-features2 pd features))
+        (vk-queue-families pd n 0)
+        (let [cnt (ffi/read n :uint32)
+              qs (ffi/alloc a (* 24 (max 1 cnt)))
+              _ (vk-queue-families pd n qs)
+              family (first (filter #(pos? (bit-and 2 (ffi/read qs :uint32 (* 24 %)))) (range cnt)))]
+          {:pd pd
+           :name (ffi/ptr->string (+ props 20))
+           :type (ffi/read props :uint32 16)
+           :max-groups (mapv #(ffi/read props :uint32 (+ 516 (* 4 %))) (range 3))
+           :family family
+           :lacks (cond (not new?) "Vulkan 1.2"
+                        (zero? (ffi/read features :uint32 (+ 16 160))) "shaderInt64"
+                        (zero? (ffi/read bda :uint32 16)) "bufferDeviceAddress"
+                        (nil? family) "a compute queue")})))))
+
+(defn- physical-devices [inst]
+  (ffi/with-arena [a]
+    (let [n (ffi/alloc a 4)]
+      (check! "vkEnumeratePhysicalDevices" (vk-enumerate-devices inst n 0))
+      (let [cnt (ffi/read n :uint32) ps (ffi/alloc a (* 8 (max 1 cnt)))]
+        (check! "vkEnumeratePhysicalDevices" (vk-enumerate-devices inst n ps))
+        (mapv #(describe (ffi/read ps :pointer (* 8 %))) (range cnt))))))
+
+(defn- choose
+  "The device to use: one JOLT_GPU_DEVICE names a part of, else a discrete GPU,
+  an integrated one, a virtual one, and a CPU emulation last."
+  [devices]
+  (let [want (System/getenv "JOLT_GPU_DEVICE")
+        named (if (str/blank? want)
+                devices
+                (filter #(str/includes? (str/lower-case (:name %)) (str/lower-case want)) devices))]
+    (or (first (sort-by #(get {2 0 1 1 3 2 4 4} (:type %) 3) (remove :lacks named)))
+        (throw (ex-info (str "jolt.gpu: no usable Vulkan device"
+                             (when-not (str/blank? want) (str " named " want))
+                             (when (seq named)
+                               (str ": " (str/join ", " (map #(str (:name %) " lacks " (:lacks %)) named)))))
+                        {:devices (mapv #(select-keys % [:name :lacks]) devices)})))))
+
+(defn- extension? [pd ext]
+  (ffi/with-arena [a]
+    (let [n (ffi/alloc a 4)]
+      (vk-enumerate-extensions pd 0 n 0)
+      (let [cnt (ffi/read n :uint32) ps (ffi/alloc a (* 260 (max 1 cnt)))]
+        (vk-enumerate-extensions pd 0 n ps)
+        (boolean (some #(= ext (ffi/ptr->string (+ ps (* 260 %)))) (range cnt)))))))
+
+(defn- logical-device [{:keys [pd family]}]
+  (ffi/with-arena [a]
+    (let [queue (struct! a :u32 2 :ptr 0 :u32 0 :u32 family :u32 1 :ptr (struct! a :f32 1.0))
+          bda (struct! a :u32 1000257000 :ptr 0 :u32 1 :u32 0 :u32 0)
+          features (ffi/alloc a 220)
+          exts (filterv #(extension? pd %) ["VK_KHR_portability_subset"])]
+      (ffi/write features :uint32 1 160)
+      (out! "vkCreateDevice" :pointer
+            #(vk-create-device pd (struct! a :u32 3 :ptr bda :u32 0 :u32 1 :ptr queue :u32 0 :ptr 0
+                                           :u32 (count exts) :ptr (strings! a exts) :ptr features)
+                               0 %)))))
+
+;; --- memory --------------------------------------------------------------------------
+
+(defn- memory-types
+  "Indexes of the memory types to try, best first: all of them mapped and
+  coherent, those on the device's heap first, then those the CPU caches."
+  [pd]
+  (ffi/with-alloc [p 520]
+    (vk-memory-properties pd p)
+    (let [flags (mapv #(ffi/read p :uint32 (+ 4 (* 8 %))) (range (ffi/read p :uint32)))
+          has (fn [i bits] (= bits (bit-and bits (flags i))))]
+      ;; DEVICE_LOCAL 1, HOST_VISIBLE 2, HOST_COHERENT 4, HOST_CACHED 8
+      (vec (sort-by (fn [i] [(if (has i 1) 0 1) (if (has i 8) 0 1) i])
+                    (filter #(has % 6) (range (count flags))))))))
+
+(defn- alloc [dev types size]
+  (ffi/with-arena [a]
+    (let [buf (out! "vkCreateBuffer" :uint64
+                    ;; STORAGE_BUFFER | SHADER_DEVICE_ADDRESS
+                    #(vk-create-buffer dev (struct! a :u32 12 :ptr 0 :u32 0 :u64 size :u32 0x20020 :u32 0 :u32 0 :ptr 0) 0 %))
+          req (ffi/alloc a 24)
+          _ (vk-buffer-requirements dev buf req)
+          need (ffi/read req :uint64) allowed (ffi/read req :uint32 16)
+          flags (struct! a :u32 1000060000 :ptr 0 :u32 2 :u32 0)
+          out (ffi/alloc a 8)
+          mem (some (fn [t]
+                      (when (and (bit-test allowed t)
+                                 (zero? (vk-allocate dev (struct! a :u32 5 :ptr flags :u64 need :u32 t) 0 out)))
+                        (ffi/read out :uint64)))
+                    types)]
+      (if (nil? mem)
+        (do (vk-destroy-buffer dev buf 0) nil)
+        (do (check! "vkBindBufferMemory" (vk-bind dev buf mem 0))
+            (check! "vkMapMemory" (vk-map dev mem 0 0xffffffffffffffff 0 out))
+            {:handle buf :memory mem :ptr (ffi/read out :pointer)
+             :address (vk-buffer-address dev (struct! a :u32 1000244001 :ptr 0 :u64 buf))})))))
+
+(defn- free [dev {:keys [handle memory]}]
+  (vk-destroy-buffer dev handle 0)
+  (vk-free dev memory 0))
+
+;; --- kernels ---------------------------------------------------------------------------
+
+(defn- pipeline [dev layout {:keys [spirv]}]
+  (ffi/with-arena [a]
+    (let [words (spirv/hex->words spirv)
+          code (ffi/alloc a (* 4 (count words)))
+          _ (dorun (map-indexed (fn [i w] (ffi/write code :uint32 w (* 4 i))) words))
+          module (out! "vkCreateShaderModule" :uint64
+                       #(vk-create-module dev (struct! a :u32 16 :ptr 0 :u32 0 :u64 (* 4 (count words)) :ptr code) 0 %))]
+      (try
+        (let [;; VkPipelineShaderStageCreateInfo sits inside the pipeline's struct
+              ;; at an 8-byte boundary, 48 bytes long; COMPUTE is stage 0x20
+              info (struct! a :u32 29 :ptr 0 :u32 0
+                            :ptr 18 :ptr 0 :u32 0 :u32 0x20 :u64 module :ptr (ffi/string->ptr a "kern") :ptr 0
+                            :u64 layout :u64 0 :u32 0xffffffff)]
+          {:state (out! "vkCreateComputePipelines" :uint64 #(vk-create-pipelines dev 0 1 info 0 %))})
+        (finally (vk-destroy-module dev module 0))))))
+
+(defn- recorder
+  "A command buffer with its pool and fence, reused by one submission at a time."
+  [dev family]
+  (ffi/with-arena [a]
+    (let [pool (out! "vkCreateCommandPool" :uint64 #(vk-create-command-pool dev (struct! a :u32 39 :ptr 0 :u32 0 :u32 family) 0 %))]
+      {:pool pool
+       :cb (out! "vkAllocateCommandBuffers" :pointer #(vk-allocate-commands dev (struct! a :u32 40 :ptr 0 :u64 pool :u32 0 :u32 1) %))
+       :fence (out! "vkCreateFence" :uint64 #(vk-create-fence dev (struct! a :u32 8 :ptr 0 :u32 0) 0 %))})))
+
+(defn- groups [[x y z] ndims max-groups]
+  (let [up (fn [n s] (quot (+ n s -1) s))
+        [lx ly lz] (spirv/local-size ndims)
+        gs (if (= 1 ndims)
+             (let [g (up x lx)]
+               (if (<= g spirv/row-groups) [g 1 1] [spirv/row-groups (up g spirv/row-groups) 1]))
+             [(up x lx) (up y ly) (up z lz)])]
+    (when (some true? (map > gs max-groups))
+      (throw (ex-info (str "jolt.gpu: the index range is too large for this device: " [x y z]) {:max-groups max-groups})))
+    gs))
+
+(defn- submit [{:keys [dev queue lock idle family layout max-groups]} block items]
+  (let [;; before anything is recorded: a range the device refuses raises here
+        sized (mapv #(assoc % :groups (groups (:grid %) (:ndims %) max-groups)) items)
+        {:keys [pool cb fence] :as r} (or (locking lock (let [r (peek @idle)] (when r (swap! idle pop)) r))
+                                          (recorder dev family))]
+    (ffi/with-arena [a]
+      (check! "vkResetCommandPool" (vk-reset-command-pool dev pool 0))
+      ;; ONE_TIME_SUBMIT
+      (check! "vkBeginCommandBuffer" (vk-begin cb (struct! a :u32 42 :ptr 0 :u32 1 :ptr 0)))
+      (let [;; SHADER_WRITE to SHADER_READ | SHADER_WRITE, then to HOST_READ
+            between (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x60)
+            after (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x2000)
+            push (ffi/alloc a 8)]
+        (dorun
+         (map-indexed
+          (fn [i {:keys [pipeline offset groups]}]
+            (when (pos? i) (vk-cmd-barrier cb 0x800 0x800 0 1 between 0 0 0 0))
+            (vk-cmd-pipeline cb 1 (:state pipeline))
+            (ffi/write push :uint64 (+ (:address block) offset))
+            (vk-cmd-push cb layout 0x20 0 8 push)
+            (vk-cmd-dispatch cb (groups 0) (groups 1) (groups 2)))
+          sized))
+        (vk-cmd-barrier cb 0x800 0x4000 0 1 after 0 0 0 0))
+      (check! "vkEndCommandBuffer" (vk-end cb))
+      (let [fences (struct! a :u64 fence)
+            info (struct! a :u32 4 :ptr 0 :u32 0 :ptr 0 :ptr 0 :u32 1 :ptr (struct! a :ptr cb) :u32 0 :ptr 0)]
+        (check! "vkResetFences" (vk-reset-fences dev 1 fences))
+        ;; a queue takes one caller at a time
+        (check! "vkQueueSubmit" (locking lock (vk-submit queue 1 info fence)))
+        (check! "vkWaitForFences" (vk-wait dev 1 fences 1 0xffffffffffffffff))))
+    (locking lock (swap! idle conj r))
+    nil))
+
+(defn open
+  "The Vulkan device to use, or nil where the machine has no Vulkan loader.
+  Raises when it has one but no device that will do."
+  []
+  (when (some (fn [lib] (try (ffi/load-library lib) true (catch Throwable _ false)))
+              (cond (mac?) ["libvulkan.1.dylib" "/opt/homebrew/lib/libvulkan.1.dylib" "/usr/local/lib/libvulkan.1.dylib"]
+                    (str/starts-with? (str (System/getProperty "os.name")) "Windows") ["vulkan-1.dll"]
+                    :else ["libvulkan.so.1" "libvulkan.so"]))
+    (let [{:keys [pd family] :as chosen} (choose (physical-devices (instance)))
+          dev (logical-device chosen)
+          layout (ffi/with-arena [a]
+                   (out! "vkCreatePipelineLayout" :uint64
+                         #(vk-create-layout dev (struct! a :u32 30 :ptr 0 :u32 0 :u32 0 :ptr 0 :u32 1
+                                                         :ptr (struct! a :u32 0x20 :u32 0 :u32 8))
+                                            0 %)))
+          state {:dev dev :family family :layout layout :max-groups (:max-groups chosen)
+                 :lock (Object.) :idle (atom [])
+                 :queue (ffi/with-out [q :pointer] (vk-get-queue dev family 0 q) (ffi/read q :pointer))}
+          types (memory-types pd)]
+      {:name (:name chosen)
+       :backend :vulkan
+       :alloc (fn [size] (alloc dev types size))
+       :free (fn [m] (free dev m))
+       :pipeline (fn [code] (pipeline dev layout code))
+       :submit (fn [block items] (submit state block items))})))

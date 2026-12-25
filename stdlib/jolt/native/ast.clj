@@ -55,9 +55,14 @@
 (defn numeric? [t] (or (= t :long) (= t :double)))
 (defn byte-array-type? [t] (and (vector? t) (= :byte (second t))))
 (defn value-type
-  "The type an element of array type t reads as: a byte is a long."
+  "The type an element of array type t reads as: a byte is a long, and so are
+  the 32- and 64-bit integers of a GPU buffer (jolt.gpu), whose floats read as
+  the kernel's floating type, :double here."
   [t]
-  (let [e (elem-type t)] (if (= :byte e) :long e)))
+  (case (elem-type t)
+    (:byte :int :int64) :long
+    :float :double
+    (elem-type t)))
 
 (defn- node [op type form & {:as kvs}]
   (merge {:op op :type type :id (next-id) :form form} kvs))
@@ -536,10 +541,10 @@
                (arr-arg form (args 0) "aset") (long-arg form (args 1) "aset index")
                (when (byte-array-type? (:type (args 0)))
                  (fail form "a region reads a ^bytes parameter but cannot write it"))
-               (let [et (elem-type (:type (args 0))) vt (:type (args 2))]
+               (let [et (value-type (:type (args 0))) vt (:type (args 2))]
                  (when-not (or (= et vt) (and (= et :double) (= vt :long)))
                    (fail form (str "aset stores " (pr-str et) " into this array, got " (pr-str vt)))))
-               (node :aset (elem-type (:type (args 0))) form
+               (node :aset (value-type (:type (args 0))) form
                      :arr (args 0) :idx (args 1) :val (args 2)))
       alength (do (when-not (= 1 n) (fail form "alength takes an array"))
                   (arr-arg form (args 0) "alength")
