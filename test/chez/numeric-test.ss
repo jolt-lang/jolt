@@ -392,10 +392,13 @@
     (= 100 (jnum->exact (ev "((fn* ([^long start] (loop [acc start] (if (< acc 100) (recur (inc acc)) acc)))) 0)"))))
 
 ;; --- numeric return hints (round 3) ---
-;; a ^double / ^long return hint coerces the fn's value on the way out (the contract).
-(jolt-compile-eval "(def ^double dsq (fn* ([x] (* x x))))" "u")
+;; a ^double / ^long hint on a defn's name coerces the fn's value on the way out
+;; (the contract); on a plain def's it does not.
+(jolt-compile-eval "(def ^double dplain (fn* ([x] x)))" "u")
+(ok "^double on a plain def coerces nothing" (eqv? 3 (ev "(dplain 3)")))
+(jolt-compile-eval "(defn ^double dsq [x] (* x x))" "u")
 (ok "^double return coerces value to a flonum" (flonum? (ev "(dsq 3)")))
-(jolt-compile-eval "(def ^long ldbl (fn* ([x] (+ x x))))" "u")
+(jolt-compile-eval "(defn ^long ldbl [x] (+ x x))" "u")
 (ok "^long return coerces value to a fixnum" (let ((r (ev "(ldbl 5)"))) (and (fixnum? r) (= r 10))))
 ;; the defn macro must carry the name's return hint through to the def.
 (jolt-compile-eval "(defn ^double dnsq [x] (* x x))" "u")
@@ -416,7 +419,7 @@
 ;; stale site raises ClassCastException on a non-number (a stale invokePrim
 ;; site on the JVM raises too) and widens a number, never reading a string as
 ;; a flonum.
-(jolt-compile-eval "(def ^double stale-d (fn* ([] 1.0)))" "u")
+(jolt-compile-eval "(defn ^double stale-d [] 1.0)" "u")
 (jolt-compile-eval "(def stale-user (fn* ([] (+ 0.5 (stale-d)))))" "u")
 (jolt-compile-eval "(def stale-acc (fn* ([] (loop [acc 0.0 i 0] (if (< i 2) (recur (+ acc (stale-d)) (inc i)) acc)))))" "u")
 (jolt-compile-eval "(def stale-let (fn* ([] (let [x (stale-d)] (* x x)))))" "u")

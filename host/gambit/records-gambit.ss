@@ -1924,11 +1924,7 @@
      (and (not (jrec-record? x))
           (jrec-type-isa? x "clojure.lang.ISeq")
           #t))
-    ((jreify? x)
-     (or (reify-declares-class?
-           (jreify-protos x)
-           "clojure.lang.ISeq")
-         (reify-class-isa? x "clojure.lang.ISeq")))
+    ((jreify? x) (reify-isa? x "clojure.lang.ISeq"))
     (else #f)))
 
 (define (self-sequential? x)
@@ -1936,17 +1932,12 @@
     ((jrec? x)
      (and (jrec-type-isa? x "clojure.lang.Sequential") #t))
     ((jreify? x)
-     (and (or (reify-declares-class?
-                (jreify-protos x)
-                "clojure.lang.Sequential")
-              (reify-class-isa? x "clojure.lang.Sequential"))
-          #t))
+     (and (reify-isa? x "clojure.lang.Sequential") #t))
     (else #f)))
 
 (define (reify-coll-method x iface name)
   (and (jreify? x)
-       (or (reify-declares-class? (jreify-protos x) iface)
-           (reify-class-isa? x iface))
+       (reify-isa? x iface)
        (or (reify-method-ref x name)
            (and abstract-class-method-hook
                 (abstract-class-method-hook x name))
@@ -4269,6 +4260,8 @@
     ((string=? method-name "hasNext")
      (rd-iterator-has-next? obj))
     ((string=? method-name "next") (rd-iterator-next obj))
+    ((and (string=? method-name "remove") (null? rest))
+     (throw-jvm 'UnsupportedOperationException jolt-nil))
     ((and (string=? method-name "forEachRemaining")
           (pair? rest))
      (let ((f (car rest)))
@@ -5358,7 +5351,22 @@
                            (reify-method-slot-miss slots name)
                            i))
                      (hashtable-ref slots name #f))))
-         (and i (vector-ref (cdr m) i)))))
+         (cond
+           (i (vector-ref (cdr m) i))
+           ((pair? slots) #f)
+           (else (reify-inherited-hook obj name))))))
+
+(define reify-inherited-hook (lambda (obj name) #f))
+
+(define (set-reify-inherited-hook! f)
+  (set! reify-inherited-hook f))
+
+(define (reify-isa? x iface)
+  (let ((d (reify-declares-class? (jreify-protos x) iface)))
+    (cond
+      ((eq? d #t) #t)
+      ((and d (not (jreify-proxy? x))) #t)
+      (else (reify-class-isa? x iface)))))
 
 (define (reify-delegate obj)
   (and (jreify? obj) (jreify-delegate obj)))
@@ -5384,9 +5392,41 @@
 (define (coll-equiv-reify=? c r)
   (if (jrec? c)
       (jrec-equiv=? c r)
-      (and (self-sequential? r)
-           (or (jolt-sequential? c) (jolt-lazyseq? c))
-           (seq=? c r))))
+      (if (self-sequential? r)
+          (and (or (jolt-sequential? c) (jolt-lazyseq? c))
+               (seq=? c r))
+          (reify-has-elements? c r))))
+
+(define (reify-has-elements? c r)
+  (let ((isa? (lambda (iface) (reify-isa? r iface)))
+        (ask (lambda (m of-base . args)
+               (let ((f (or (reify-method-ref r m)
+                            (and abstract-class-method-hook
+                                 (abstract-class-method-hook r m)))))
+                 (cond
+                   (f (apply jolt-invoke f r args))
+                   ((reify-delegate r) =>
+                    (lambda (d) (apply of-base d args)))
+                   (else (throw-jvm 'AbstractMethodError m)))))))
+    (and (cond
+           ((jolt-set? c) (isa? "java.util.Set"))
+           ((jolt-map? c)
+            (and (isa? "java.util.Map")
+                 (or (not (isa? "clojure.lang.IPersistentMap"))
+                     (isa? "clojure.lang.MapEquivalence"))))
+           (else #f))
+         (eqv? (jnum->exact (ask "size" jolt-count)) (jolt-count c))
+         (for-all
+           (if (jolt-set? c)
+               (lambda (x)
+                 (jolt-truthy? (ask "contains" jolt-contains? x)))
+               (lambda (e)
+                 (and (jolt-truthy?
+                        (ask "containsKey" jolt-contains? (jolt-nth e 0)))
+                      (jolt=2
+                        (jolt-nth e 1)
+                        (ask "get" jolt-get (jolt-nth e 0))))))
+           (seq->list (jolt-seq c))))))
 
 (define (reify-equiv=? a b)
   (cond
@@ -5409,7 +5449,9 @@
   (and (jreify? x)
        (or (reify-method-ref x "equals")
            (reify-method-ref x "equiv")
-           (self-sequential? x))
+           (self-sequential? x)
+           (reify-isa? x "java.util.Set")
+           (reify-isa? x "java.util.Map"))
        #t))
 
 (register-eq-arm!
@@ -5427,10 +5469,7 @@
              (jolt-invoke m coll k)
              (jolt-invoke m coll k d)))
         ((and (reify-method-ref coll "get")
-              (or (reify-declares-class?
-                    (jreify-protos coll)
-                    "clojure.lang.IPersistentSet")
-                  (reify-class-isa? coll "clojure.lang.IPersistentSet")))
+              (reify-isa? coll "clojure.lang.IPersistentSet"))
          (if (or (jolt-nil? d)
                  (jolt-truthy?
                    (jolt-invoke
@@ -5661,9 +5700,7 @@
   self-seq-arm)
 
 (define (reify-print-shape x)
-  (define (isa? c)
-    (or (reify-declares-class? (jreify-protos x) c)
-        (reify-class-isa? x c)))
+  (define (isa? c) (reify-isa? x c))
   (and (jreify? x)
        (cond
          ((self-iseq? x) 'seq)

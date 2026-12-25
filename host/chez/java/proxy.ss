@@ -49,6 +49,9 @@
       (let ((ps (reify-proto-names (map proxy-name->string (seq->list v)))))
         (jolt-with-mutex proxy-site-protos-mu (hashtable-set! proxy-site-protos-memo v ps))
         ps)))
+;; What a class with no constructor here keeps of its constructor's arguments, as
+;; (name . value) entries beside the proxy's methods (apersistent-coll.ss).
+(define proxy-ctor-methods-hook (lambda (names args) '()))
 (define (jolt-make-proxy* methods-map ctor-args proto-names)
   (let* (;; a lone argument may be a COLLECTION of names rather than one name;
          ;; a string is seqable, so exclude it or a single class name unravels
@@ -67,6 +70,10 @@
          (base (and (pair? names)
                     (proxy-class-constructible? (car names))
                     (apply host-new (car names) args)))
+         (methods-map (if base
+                          methods-map
+                          (fold-left (lambda (m e) (jolt-assoc1 m (car e) (cdr e)))
+                                     methods-map (proxy-ctor-methods-hook names args))))
          (p (make-reified-delegating/protos methods-map base names)))
     (proxy-attach! base p)
     p))
@@ -171,8 +178,7 @@
   (lambda (type-sym val)
     (if (proxy-value? val)
         (let ((tname (if (symbol-t? type-sym) (symbol-t-name type-sym) type-sym)))
-          (if (and (string? tname) (or (reify-declares-class? (jreify-protos val) tname)
-                                       (reify-class-isa? val tname)))
+          (if (and (string? tname) (reify-isa? val tname))
               #t
               (if (jolt-truthy? (instance-check type-sym (reify-delegate val))) #t #f)))
         (quote pass))))

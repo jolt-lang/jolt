@@ -2651,7 +2651,7 @@
         (cons "lines" (lambda (self)
                         (let loop ((acc '()))
                           (let ((l (record-method-dispatch self "readLine" jolt-nil)))
-                            (if (jolt-nil? l) (list->cseq (reverse acc)) (loop (cons l acc)))))))
+                            (if (jolt-nil? l) (make-stream 'ref (list->cseq (reverse acc))) (loop (cons l acc)))))))
         (cons "ready" (lambda (self) (sr-s self) #t))
         (cons "close" (lambda (self) (vector-set! (jhost-state self) 0 #f) jolt-nil))))
 
@@ -4408,7 +4408,8 @@
 ;; A deftype is one only by declaring the interface, which its tags answer for.
 (define (hsc-imeta? x)
   (or (pvec? x) (pmap? x) (pset? x) (cseq? x) (empty-list-t? x)
-      (jolt-lazyseq? x) (jrec-record? x) (jreify? x) (procedure? x) (symbol-t? x)))
+      (jolt-lazyseq? x) (jrec-record? x) (and (jreify? x) (not (jreify-proxy? x)))
+      (procedure? x) (symbol-t? x)))
 (register-instance-check-arm!
   (lambda (type-sym val)
     (let ((iface (hsc-last-segment (symbol-t-name type-sym))))

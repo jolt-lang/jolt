@@ -628,19 +628,58 @@
          (occ (cond
                 ((not t) 0)
                 ((eq? t 'process)
-                 (jolt-with-mutex jolt-form-eval-count-mutex
-                   (set! jolt-form-eval-count (+ jolt-form-eval-count 1))
-                   ;; below 0, which is the first count a load gives a form, so
-                   ;; an eval never repeats a load's names for the same form
-                   (- 0 jolt-form-eval-count)))
+                 ;; below 0, which is the first count a load gives a form, so
+                 ;; an eval never repeats a load's names for the same form
+                 (- 0 (jolt-form-eval-count-next!)))
                 (else
-                 (let* ((k (string-append tag ns ":" (number->string h)))
-                        (n (hashtable-ref t k 0)))
-                   (hashtable-set! t k (+ n 1))
-                   n))))
-         (m (modulo (+ (* h 2654435761) (* (jolt-hash ns) 40503) (* occ 2246822519))
+                 (form-count-next! t (string-append tag ns ":" (number->string h)))))))
+    (jolt-form-number h ns occ)))
+(define (jolt-form-number h ns occ)
+  (let ((m (modulo (+ (* h 2654435761) (* (jolt-hash ns) 40503) (* occ 2246822519))
                     (expt 2 39))))
     (+ (expt 2 42) (* m (expt 2 20)))))
+;; What tells apart the generated classes of top-level forms (values.ss
+;; jolt-emit-form). Counted like the names, so a file's classes keep their names
+;; from one load to the next, as its cached code needs. A REPL entry and an eval are
+;; not a file's: evaluating one again makes a new class, so those draw on the
+;; process count, which the table of a load of no file holds (jolt-form-entry-key).
+;; That count wraps here: the class graph keeps a class for good, so a program that
+;; evaluates one reify forever holds this many classes for it and no more.
+(define (form-count-table? t) (and t (not (eq? t 'process))))
+(define jolt-form-entry-key "entry")
+(define jolt-form-class-wrap 1024)
+(set-jolt-emit-form-number!
+  (lambda (form t)
+    (let* ((h (jolt-hash form))
+           (n (cond ((form-count-table? t)
+                     (+ (hashtable-ref t jolt-form-entry-key 0)
+                        (form-count-next! t (string-append "class:" (number->string h)))))
+                    ((eq? t 'process) (jolt-form-eval-count-next!))
+                    (else 0))))
+      (jolt-form-number h "" (modulo n jolt-form-class-wrap)))))
+(define (form-count-next! t key)
+  (let ((n (hashtable-ref t key 0)))
+    (hashtable-set! t key (+ n 1))
+    n))
+;; A def's literals (converters.ss). The numbers an entry or an eval gives start
+;; past any a file's defs reach.
+(define (jolt-form-eval-count-next!)
+  (jolt-with-mutex jolt-form-eval-count-mutex
+    (set! jolt-form-eval-count (+ jolt-form-eval-count 1))
+    jolt-form-eval-count))
+(define jolt-form-eval-stride (expt 2 20))
+(set-jolt-def-literal-next!
+  (lambda (key)
+    (let ((t (jolt-form-occurrences)))
+      (cond ((form-count-table? t)
+             (+ (* jolt-form-eval-stride (hashtable-ref t jolt-form-entry-key 0))
+                (form-count-next! t (string-append "literal:" key))))
+            ((eq? t 'process) (* jolt-form-eval-stride (jolt-form-eval-count-next!)))
+            (else #f)))))
+(define (jolt-form-entry-occurrences)
+  (let ((t (make-hashtable string-hash string=?)))
+    (hashtable-set! t jolt-form-entry-key (jolt-form-eval-count-next!))
+    t))
 ;; Run THUNK with the reader's counters in a frame of their own when the first
 ;; read of a form minted names (a #() literal, a `x# in a syntax-quote): the
 ;; form is read again from its text, src[i,j), with numbers seeded from that
@@ -1020,7 +1059,9 @@
      ;; in it reports the right place, and so a macro the probe below expands
      ;; reads this form's *line*, not the last one's.
      (jolt-enter-form! form)
-     (let ((probe (ce-expand-to-top-do form ns)))
+     (let* ((unit (or (let ((u (ce-punted-unit))) (and u (eq? (car u) form) u))
+                      (ce-new-form-unit form)))
+            (probe (ce-with-form-unit unit (lambda () (ce-expand-to-top-do form ns)))))
        (if (and (pair? probe) (eq? (car probe) 'do))
            (let ((expansion (cdr probe)))
              (jolt-compile-eval-form/outer
@@ -1029,7 +1070,7 @@
                             (map (lambda (c) (hc-propagate-pos form c))
                                  (cdr (seq->list expansion)))))
                ns (or outer form)))
-           (ce-compile-eval-one form ns outer probe))))))
+           (ce-compile-eval-one form ns outer probe unit))))))
 
 ;; The on-demand analyzer handles scripts and JOLT_ON_DEMAND=1.
 (define ce-ondemand-try-eval (sa-baked-global 'jolt-ondemand-try-eval))
@@ -1091,11 +1132,21 @@
     (and (pmap? p)
          (let ((l (jolt-get p hc-kw-line)))
            (and (fixnum? l) (fx>? l 0) l)))))
-(define (ce-compile-eval-one form ns outer probe)
+;; A top-level form's unit, as jolt-emit-form holds it, and THUNK run in it: the
+;; form's own macros expand there as well as the analyzer, so a class one of them
+;; names (reify) is told apart like the rest. ce-punted-unit is the unit of a form
+;; the on-demand compiler started and handed over (ondemand.ss od-fallback-eval).
+(define (ce-new-form-unit form) (cons form (jolt-form-occurrences)))
+(define ce-punted-unit (make-thread-parameter #f))
+(define (ce-with-form-unit unit thunk)
+  (parameterize ((jolt-emit-line-base (ce-unit-line-base (car unit))) (jolt-emit-form unit))
+    (thunk)))
+(define (ce-compile-eval-one form ns outer probe unit)
   (let ((base (ce-unit-line-base form)))
-    (let ((scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base)
-                              (jolt-emit-form (cons form #f)))
-                 (jolt-analyze-emit-form form ns))))
+    (let ((scm (ce-with-form-unit unit
+                 (lambda ()
+                   (parameterize ((hc-probe-expansions probe))
+                     (jolt-analyze-emit-form form ns))))))
       (ce-run-emitted scm form ns outer base))))
 
 ;; Source string -> value (read one form, compile + eval on Chez, in the
@@ -1346,7 +1397,11 @@
                               (else ls-file-cells))
           (lambda ()
             (parameterize ((rdr-source-file path) (jolt-load-wrap #f)
-                           (jolt-form-occurrences (make-hashtable string-hash string=?)))
+                           ;; a text of no file compiles in memory, as an eval
+                           ;; does, and its literals last as long as they are used
+                           (fn-forms-transient? (or (not path) (fn-forms-transient?)))
+                           (jolt-form-occurrences (if path (make-hashtable string-hash string=?)
+                                                       (jolt-form-entry-occurrences))))
              (let ((locate (make-ce-locator s)))
               ;; rdr-read-top, not rdr-read-form: a stray close delimiter is
               ;; "Unmatched delimiter", raised when the read reaches it, after the

@@ -838,16 +838,14 @@
               (jrec-type-isa? x "clojure.lang.ISeq")
               #t))
         ((jreify? x)
-         (or (reify-declares-class? (jreify-protos x) "clojure.lang.ISeq")
-             (reify-class-isa? x "clojure.lang.ISeq")))
+         (reify-isa? x "clojure.lang.ISeq"))
         (else #f)))
 ;; A deftype, record or reify that is clojure.lang.Sequential: what nth and a
 ;; destructure walk by its seq, and sequential?'s answer for one.
 (define (self-sequential? x)
   (cond ((jrec? x) (and (jrec-type-isa? x "clojure.lang.Sequential") #t))
         ((jreify? x)
-         (and (or (reify-declares-class? (jreify-protos x) "clojure.lang.Sequential")
-                  (reify-class-isa? x "clojure.lang.Sequential"))
+         (and (reify-isa? x "clojure.lang.Sequential")
               #t))
         (else #f)))
 ;; The method NAME of a reify or proxy that is an IFACE (a persistent collection
@@ -858,7 +856,7 @@
 ;; Asked last, after every native kind and registered arm.
 (define (reify-coll-method x iface name)
   (and (jreify? x)
-       (or (reify-declares-class? (jreify-protos x) iface) (reify-class-isa? x iface))
+       (reify-isa? x iface)
        (or (reify-method-ref x name)
            (and abstract-class-method-hook (abstract-class-method-hook x name))
            (lambda (self . _)

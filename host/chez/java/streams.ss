@@ -443,6 +443,21 @@
 ;; (natives-str.ss) and the builders' both come here.
 (define (string->int-stream s)
   (make-stream 'int (list->cseq (map char->integer (string->list s)))))
+;; String.lines: the pieces between line terminators (\n, \r or \r\n), with no
+;; empty one after a final terminator.
+(define (string->line-stream s)
+  (let ((n (string-length s)))
+    (let loop ((i 0) (start 0) (acc '()))
+      (cond
+        ((fx=? i n)
+         (make-stream 'ref (list->cseq (reverse (if (fx=? start n) acc (cons (substring s start n) acc))))))
+        ((memv (string-ref s i) '(#\newline #\return))
+         (let ((next (if (and (char=? (string-ref s i) #\return) (fx<? (fx+ i 1) n)
+                              (char=? (string-ref s (fx+ i 1)) #\newline))
+                         (fx+ i 2)
+                         (fx+ i 1))))
+           (loop next next (cons (substring s start i) acc))))
+        (else (loop (fx+ i 1) start acc))))))
 (for-each (lambda (tag)
             (register-host-methods! tag
               (list (cons "chars" (lambda (self) (string->int-stream (sb-str* self))))

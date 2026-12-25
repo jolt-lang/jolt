@@ -1698,6 +1698,7 @@
 ;; by on this target, so fns keep the AFunction stand-in)
 (define (image-register-fn-class! . _) #f)
 ;; ...so whether an eval's literals register weakly is no question here
+(define fn-forms-transient? (make-thread-parameter #f))
 (define (jolt-with-fn-forms-transient on? thunk) (thunk))
 ;; the source text a registration carries is (image-fn-form-src "..."): a
 ;; bytevector constant on chez, an inert argument here

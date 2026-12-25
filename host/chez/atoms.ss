@@ -94,8 +94,7 @@
 ;; java/records-interop.ss, loaded after this file: resolved at call time.
 (define (jolt-ref-iface? a iface)
   (cond ((jrec? a) (jrec-type-isa? a iface))
-        ((jreify? a) (or (reify-declares-class? (jreify-protos a) iface)
-                         (reify-class-isa? a iface)))
+        ((jreify? a) (reify-isa? a iface))
         (else #f)))
 (define (jolt-ref-iface-method a iface method nargs)
   (if (jolt-ref-iface? a iface)

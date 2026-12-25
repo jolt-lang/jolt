@@ -8,6 +8,11 @@
 
 (ns clojure.walk)
 
+;; as Clojure's walk does: a collection with no metadata is not asked to take any,
+;; which one that is no IObj (a proxy) would refuse
+(defn- re-meta [x form]
+  (if-let [m (meta form)] (with-meta x m) x))
+
 (defn walk
   [inner outer form]
   (cond
@@ -26,7 +31,7 @@
     ; survives. Type-dispatched walks depend on it (e.g. integrant resolves
     ; #ig/ref by detecting its Ref record while postwalking the config).
     (record? form) (outer (reduce (fn [r x] (conj r (inner x))) form form))
-    (map? form) (outer (with-meta (into (empty form) (map inner form)) (meta form)))
+    (map? form) (outer (re-meta (into (empty form) (map inner form)) form))
     ; lists rebuild as lists, other seqs (incl. macro/template output: cons/
     ; concat/lazy-seq) walk too — without this, postwalk-replace silently no-op'd
     ; a quoted list, breaking clojure.template/apply-template
@@ -38,7 +43,7 @@
     ; a set, or any other collection, rebuilt from its walked elements as
     ; Clojure's (coll? form) branch does: without it a set was never walked
     ; into, so postwalk-replace left a set's elements alone
-    (coll? form) (outer (with-meta (into (empty form) (map inner form)) (meta form)))
+    (coll? form) (outer (re-meta (into (empty form) (map inner form)) form))
     :else (outer form)))
 
 (defn postwalk

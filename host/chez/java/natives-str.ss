@@ -1151,6 +1151,27 @@
 ;; the methods whose code would answer something for a value that is no string.
 (define (jolt-str-self t)
   (if (string? t) t (jolt-cast-throw t "java.lang.String" (jolt-null-invoke "String.toString()" "s"))))
+;; A String method with no direct form of its own (backend_scheme/interop.clj), on
+;; a receiver the compiler takes for a String: it casts the receiver, as the
+;; JVM's compiled call does, where a call by name would look M up on whatever the
+;; hint lied about.
+(define (jolt-str-call t m . args)
+  (if (string? t)
+      (jolt-string-method m t args)
+      (jolt-cast-throw t "java.lang.String" (jolt-null-invoke (string-append "String." (jolt-str-call-sig m (length args))) "s"))))
+(define (jolt-str-call-sig m n)
+  (string-append m
+    (cond ((fx=? n 0) "()")
+          ((and (fx=? n 1) (member m '("substring" "codePointBefore"))) "(int)")
+          ((and (fx=? n 2) (member m '("codePointCount" "offsetByCodePoints"))) "(int, int)")
+          ((and (fx=? n 2) (string=? m "startsWith")) "(String, int)")
+          ((and (fx=? n 2) (string=? m "lastIndexOf")) "(String, int)")
+          ((string=? m "contentEquals") "(java.lang.CharSequence)")
+          (else "()"))))
+(define (jolt-str-substring-from t start)
+  (if (string? t)
+      (jolt-substr t (jolt->idx start) (string-length t))
+      (jolt-str-call t "substring" start)))
 ;; .equals on a receiver hinted ^Keyword: Object's, so any receiver but nil has it
 (define (jolt-kw-equals? t a)
   (if (jolt-nil? t)
@@ -1230,7 +1251,7 @@
         ("hashCode" 0) ("toLowerCase" 0 1) ("toUpperCase" 0 1) ("trim" 0)
         ("isEmpty" 0) ("isBlank" 0) ("repeat" 1) ("formatted" 1) ("codePointAt" 1)
         ("codePointBefore" 1) ("codePointCount" 2) ("offsetByCodePoints" 2)
-        ("chars" 0) ("codePoints" 0)
+        ("chars" 0) ("codePoints" 0) ("lines" 0)
         ("substring" 1 2) ("lastIndexOf" 1 2) ("endsWith" 1) ("contains" 1)
         ("concat" 1) ("replace" 2) ("equalsIgnoreCase" 1) ("compareTo" 1)
         ("compareToIgnoreCase" 1) ("contentEquals" 1) ("regionMatches" 4 5)
@@ -1311,6 +1332,7 @@
        (when (or (< i 0) (> i n) (< r 0) (> r n)) (throw-jvm 'IndexOutOfBoundsException jolt-nil))
        r))
     ((or (string=? method "chars") (string=? method "codePoints")) (string->int-stream s))
+    ((string=? method "lines") (string->line-stream s))
     ((string=? method "substring")
      (jolt-substr s (jolt->idx (arg 0))
                   (if (fx>? (length rest) 1) (jolt->idx (arg 1)) (string-length s))))

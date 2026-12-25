@@ -592,7 +592,10 @@
       "<top-level-form>"))
 
 (define (ei-emit-ns* ns-name src optimize? guard?)
-  (let ((acc '()))
+  (let ((acc '()) (counts (make-hashtable string-hash string=?)))
+    (define (compile-form ns form fnsrc-def)
+      (parameterize ((jolt-form-occurrences counts))
+        (ei-compile-form (make-analyze-ctx ns) form optimize? fnsrc-def)))
     (ei-for-each-form ns-name src
       (lambda (ns kind nm f)
         (let* ((form (if (eq? kind 'macro) (car f) f))
@@ -611,8 +614,8 @@
                                                      (apply format (condition-message e) (if (irritants-condition? e) (condition-irritants e) '()))
                                                      (guard (_ (#t "?")) (jolt-repl-str (jolt-unwrap-throw e))))))
                                       #f))
-                          (ei-compile-form (make-analyze-ctx ns) form optimize? fnsrc-def))
-                        (ei-compile-form (make-analyze-ctx ns) form optimize? fnsrc-def))))
+                          (compile-form ns form fnsrc-def))
+                        (compile-form ns form fnsrc-def))))
           (if (and guard? (not scm))
               ;; a form the guard swallowed — report it so the drop isn't silent
               (begin
@@ -684,6 +687,9 @@
     (reverse acc)))
 
 (define (ei-emit-forms ns-name forms)
+  (parameterize ((jolt-form-occurrences (make-hashtable string-hash string=?)))
+    (ei-emit-forms* ns-name forms)))
+(define (ei-emit-forms* ns-name forms)
   (let loop ((forms forms) (acc '()))
     (if (null? forms)
         (reverse acc)

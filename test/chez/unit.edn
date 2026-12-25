@@ -5693,6 +5693,39 @@
   {:suite "proxy" :label "meta and with-meta call the proxy's own methods, and a proxy that is no IObj takes no metadata"
    :expr "(let [e (fn [f] (try (f) (catch Throwable t (.getName (class t))))) a (proxy [clojure.lang.IObj] [] (meta [] {:own 1}) (withMeta [m] [:wm m])) b (proxy [clojure.lang.APersistentMap clojure.lang.IObj] [] (meta [] {:own 2}) (withMeta [m] [:wm m])) c (proxy [clojure.lang.IMeta] [] (meta [] {:own 3})) d (proxy [Runnable] [] (run [] 1)) o (proxy [Object] []) u (proxy [clojure.lang.IObj] [])] [(meta a) (with-meta a {:b 1}) (meta b) (with-meta b {:b 1}) (meta c) (e #(with-meta c {})) (meta d) (e #(with-meta d {})) (meta o) (e #(with-meta o nil)) (e #(meta u)) (e #(with-meta u {}))])"
    :expected "[{:own 1} [:wm {:b 1}] {:own 2} [:wm {:b 1}] {:own 3} \"java.lang.ClassCastException\" nil \"java.lang.ClassCastException\" nil \"java.lang.ClassCastException\" \"java.lang.UnsupportedOperationException\" \"java.lang.UnsupportedOperationException\"]"}
+  {:suite "proxy" :label "a proxied APersistentVector has the vector's methods over its own count and nth"
+   :expr "(let [p (proxy [clojure.lang.APersistentVector] [] (count [] 3) (nth [i] (* 10 i))) e (fn [f] (try (f) (catch Throwable t (.getName (class t)))))] [(p 1) (p 2) (first p) (last p) (vec (rseq p)) (reduce + p) (= [0 10 20] p) (= p [0 10 20]) (= (hash p) (hash [0 10 20])) (contains? p 2) (get p 5 :no) (.indexOf p 20) (.contains p 10) (.size p) (pr-str p) (vector? p) (instance? clojure.lang.IObj p) (e (fn [] (p 1 2)))])"
+   :expected "[10 20 0 20 [20 10 0] 30 true true true true :no 2 true 3 \"[0 10 20]\" true false \"clojure.lang.ArityException\"]"}
+  {:suite "proxy" :label "a proxied APersistentSet has the set's methods over the map it was given or its own"
+   :expr "(let [z (proxy [clojure.lang.APersistentSet] [nil]) s (proxy [clojure.lang.APersistentSet] [nil] (count [] 2) (contains [x] (contains? #{1 2} x)) (seq [] (seq [1 2])) (iterator [] (.iterator [1 2])) (get [x] (when (#{1 2} x) x)))] [(= #{1 2} s) (= s #{1 2}) (= s #{1 3}) (s 1) (s 9) (contains? s 2) (.containsAll s [1 2]) (.size s) (= (hash s) (hash #{1 2})) (set? s) (pr-str s) (instance? clojure.lang.IPersistentSet z)])"
+   :expected "[true true false 1 nil true true 2 true true \"#{1 2}\" true]"}
+  {:suite "proxy" :label "an override wins over the inherited method"
+   :expr "(let [q (proxy [clojure.lang.APersistentVector clojure.lang.IObj] [] (count [] 2) (nth [i] (inc i)) (meta [] {:m 1}) (withMeta [m] [:wm m]) (toString [] \"Q\") (invoke [& a] (vec a)) (peek [] :top))] [(meta q) (with-meta q {:x 1}) (str q) (q 1 2 3) (peek q) (first q)])"
+   :expected "[{:m 1} [:wm {:x 1}] \"Q\" [1 2 3] :top 1]"}
+  {:suite "proxy" :label "a proxy of Object is no IObj"
+   :expr "[(instance? clojure.lang.IObj (proxy [Object] [])) (instance? clojure.lang.IMeta (proxy [Runnable] [] (run []))) (instance? clojure.lang.IObj (reify Runnable (run [_])))]"
+   :expected "[false false true]"}
+  {:suite "reify" :label "a set or map equals a reified java.util.Set or Map of the same elements"
+   :expr "(let [js (java.util.HashSet. [1 2]) jm (java.util.HashMap. {:a 1}) rs (reify java.util.Set (size [_] 2) (contains [_ x] (.contains js x)) (iterator [_] (.iterator js))) rm (reify java.util.Map (size [_] 1) (containsKey [_ k] (= k :a)) (get [_ k] (if (= k :a) 1)) (entrySet [_] (.entrySet jm)))] [(= #{1 2} rs) (= #{1 3} rs) (= #{1} rs) (= (sorted-set 1 2) rs) (= {:a 1} rm) (= {:a 2} rm) (= (sorted-map :a 1) rm) (= [1 2] rs) (= {:a 1} rs) (= #{1 2} rm)])"
+   :expected "[true false false true true false true false false false]"}
+  {:suite "iterator" :label "a persistent collection's iterator refuses remove"
+   :expr "(mapv (fn [c] (let [i (.iterator c)] (.next i) (try (.remove i) (catch UnsupportedOperationException _ :unsupported)))) [[1] #{1} {:a 1}])"
+   :expected "[:unsupported :unsupported :unsupported]"}
+  {:suite "reify" :label "each evaluation of a form is a class of its own, though the text is the same"
+   :expr "(do (def twin-a (reify Object)) (def twin-a1 twin-a) (def twin-a (reify Object)) (def twin-b [(fn [])]) (def twin-b1 twin-b) (def twin-b [(fn [])]) [(= (class twin-a) (class twin-a1)) (= (class (twin-b 0)) (class (twin-b1 0))) (= (class (load-string \"(reify Object)\")) (class (load-string \"(reify Object)\"))) (let [e (fn [] (eval '(reify Object)))] (= (class (e)) (class (e)))) (let [f (fn [] (reify Object))] (= (class (f)) (class (f))))])"
+   :expected "[false false false false true]"}
+  {:suite "string" :label "lines splits at each line terminator, with no piece after a final one"
+   :expr "[(mapv (fn [s] (vec (.toArray (.lines s)))) [\"a\\nb\\r\\nc\\rd\" \"\" \"a\\n\" \"\\n\\na\"]) (.count (.lines \"a\\n\\n\")) (instance? java.util.stream.Stream (.lines \"a\")) (.count (.lines (java.io.BufferedReader. (java.io.StringReader. \"a\\nb\"))))]"
+   :expected "[[[\"a\" \"b\" \"c\" \"d\"] [] [\"a\"] [\"\" \"\" \"a\"]] 2 true 2]"}
+  {:suite "string" :label "a call through a ^String hint that lied is a ClassCastException, and a NullPointerException for nil"
+   :expr "(let [e (fn [f x] (try (f x) (catch Throwable t (.getSimpleName (class t))))) fs [(fn [^String s] (.substring s 1)) (fn [^String s] (.substring s 1 2)) (fn [^String s] (.chars s)) (fn [^String s] (.codePoints s)) (fn [^String s] (.lines s)) (fn [^String s] (.lastIndexOf s \"a\" 1)) (fn [^String s] (.startsWith s \"a\" 1)) (fn [^String s] (.contentEquals s \"a\")) (fn [^String s] (.codePointBefore s 1)) (fn [^String s] (.codePointCount s 0 1)) (fn [^String s] (.split s \"a\"))]] [(set (map (fn [f] (e f 5)) fs)) (set (map (fn [f] (e f nil)) fs))])"
+   :expected "[#{\"ClassCastException\"} #{\"NullPointerException\"}]"}
+  {:suite "string" :label "the hinted calls that go by name answer as the unhinted ones"
+   :expr "(let [^String s \"hello\"] [(.substring s 2) (.lastIndexOf s \"l\" 2) (.startsWith s \"l\" 2) (.contentEquals s \"hello\") (.codePointBefore s 1) (.codePointCount s 0 3) (.offsetByCodePoints s 0 2) (.count (.chars s))])"
+   :expected "[\"llo\" 2 true true 104 3 2 5]"}
+  {:suite "numeric hints" :label "a hint on a defn's name coerces its result only where no class is around the defn"
+   :expr "(do (defn ^long rh-top [x] x) (do (defn ^double rh-do [x] x)) (def rh-in-def (do (defn ^long rh-nested [x] x) 1)) (let [] (defn ^long rh-let [x] x)) (let [] (defn ^double rh-dlet [x] x)) (defn rh-mk [] (defn ^long rh-fn [x] x)) (rh-mk) (def ^long rh-def (fn [x] x)) (def ^double rh-ddef (fn [x] x)) (let [] (defn rh-args ^long [x] x)) [(rh-top 1.5) (rh-do 1) (rh-nested 1.5) (rh-let 1.5) (rh-let \"a\") (rh-dlet 1) (rh-fn 1.5) (rh-def 1.5) (rh-ddef 1) (rh-args 1.5)])"
+   :expected "[1 1.0 1 1.5 \"a\" 1 1.5 1.5 1 1]"}
   {:suite "set literals" :label "the duplicate a set or hash map literal names is the later element, an array map's the first key"
    :expr "(let [t (fn [f & xs] (try (apply f xs) (catch IllegalArgumentException e (ex-message e)))) s (fn [a b c d] #{a b c d}) m (fn [a b c d] {a 1 b 2 c 3 d 4}) h (fn [a b c d] {a 1 b 2 c 3 d 4 10 1 11 1 12 1 13 1 14 1 15 1})] (vec (for [f [s m h] xs [[1 2 2 1] [0.0 5 -0.0 6] [[1] 2 (list 1) 3]]] (apply t f xs))))"
    :expected "[\"Duplicate key: 2\" \"Duplicate key: -0.0\" \"Duplicate key: (1)\" \"Duplicate key: 1\" \"Duplicate key: 0.0\" \"Duplicate key: [1]\" \"Duplicate key: 2\" \"Duplicate key: -0.0\" \"Duplicate key: (1)\"]"}

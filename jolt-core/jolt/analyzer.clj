@@ -189,7 +189,7 @@
            (map objx-seg-name (rest path)))))
 (defn- top-eval-env [ctx form env]
   (let [pos (form-position form)
-        pos (if (and (map? pos) (unit-line-base)) (assoc pos ::form-hash (hash form)) pos)]
+        pos (unit-pos pos)]
     (-> (dissoc env :top?) (assoc :objx [(compile-ns ctx) [:eval nil pos]]))))
 ;; The env a list form's handler analyzes its parts in: parts are expressions
 ;; unless the handler says otherwise from :here, this form's own context.
@@ -687,7 +687,8 @@
         node))
     (if pos (assoc node :pos pos) node)))
 
-(defn- analyze-def [ctx items env]
+;; The shape of a (def name docstring? value?) form, checked.
+(defn- check-def-form [items]
   ;; The reference's arity rule: a docstring may sit between name and value, so
   ;; four elements are allowed only when the third is a string.
   (let [n (count items)]
@@ -695,18 +696,33 @@
       (analysis-error :analyze/invalid-def "Too few arguments to def"))
     (when (or (> n 4) (and (= n 4) (not (string? (nth items 2)))))
       (analysis-error :analyze/invalid-def "Too many arguments to def")))
+  ;; ^{:map} metadata reads as (def (with-meta name m) v): the metadata is a
+  ;; runtime expression, which a def's name can't be.
+  (when-not (form-sym? (nth items 1))
+    ;; :arg 1 — the name is the second element of the def form. A keyword or a
+    ;; number carries no reader metadata, so its position cannot come from the
+    ;; form itself; the reporter recovers it by scanning the source, and this
+    ;; says which element to scan to.
+    (analysis-error :analyze/invalid-def
+                    "First argument to def must be a Symbol"
+                    {:jolt.error/arg 1
+                     :jolt.error/note "the name must be a symbol"})))
+
+;; [init node-meta] for a def whose name is hinted TAG. A ^double/^long hint on a
+;; defn's name applies to all arities of its fn, where no class is around the defn:
+;; the reference's defn hands the tag to its fn as :rettag, which one inside a let
+;; or a fn does not get, nor a plain def. The hint is then no promise about what a
+;; call answers (host-contract.ss hc-cell-num-ret).
+(defn- apply-ret-hint [init node-meta tag env]
+  (let [kind (tag->nkind tag)]
+    (cond (nil? kind) [init node-meta]
+          (and (:defn-var init) (nil? (:objx env))) [(with-ret-nhint init kind) node-meta]
+          (= :const (:op init)) [init node-meta]
+          :else [init (assoc node-meta :jolt/num-ret :none)])))
+
+(defn- analyze-def [ctx items env]
+  (check-def-form items)
   (let [name-sym (nth items 1)]
-    ;; ^{:map} metadata reads as (def (with-meta name m) v): the metadata is a
-    ;; runtime expression, which a def's name can't be.
-    (when-not (form-sym? name-sym)
-      ;; :arg 1 — the name is the second element of the def form. A keyword or a
-      ;; number carries no reader metadata, so its position cannot come from the
-      ;; form itself; the reporter recovers it by scanning the source, and this
-      ;; says which element to scan to.
-      (analysis-error :analyze/invalid-def
-                      "First argument to def must be a Symbol"
-                      {:jolt.error/arg 1
-                       :jolt.error/note "the name must be a symbol"}))
     (if (< (count items) 3)
       ;; (def name) with no init (declare): intern + reserve the cell so a forward
       ;; reference resolves; the back end keys on :no-init.
@@ -737,8 +753,9 @@
                         base0)
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
-        ;; a ^double/^long return hint on the name applies to all arities of the fn.
-        (let [node (def-node cur nm (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic)))) (tag->nkind tag)) node-meta)
+        (let [init (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic))))
+              [init node-meta] (apply-ret-hint init node-meta tag env)
+              node (def-node cur nm init node-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 

@@ -49,7 +49,8 @@
    "endsWith"            {1 (fn [t a] (str "(str-ends-with? (jolt-str-self " t ") " a ")"))}
    "contains"            {1 (fn [t a] (str "(fx>=? (str-index-of " t " (str-needle " a ") 0) 0)"))}
    "concat"              {1 (fn [t a] (str "(string-append " t " " a ")"))}
-   "substring"           {2 (fn [t a b] (str "(jolt-substr " t " (jolt->idx " a ") (jolt->idx " b "))"))}
+   "substring"           {1 (fn [t a] (str "(jolt-str-substring-from " t " " a ")"))
+                          2 (fn [t a b] (str "(jolt-substr " t " (jolt->idx " a ") (jolt->idx " b "))"))}
    "replace"             {2 (fn [t a b] (str "(str-replace-literal " t " (str-needle " a ") (str-needle " b "))"))}
    "equals"              {1 (fn [t a] (str "(jolt-str-equals? " t " " a ")"))}
    "equalsIgnoreCase"    {1 (fn [t a] (str "(jolt-str-equals-ci? " t " " a ")"))}
@@ -68,12 +69,23 @@
    "matches"             {1 (fn [t a] (str "(jolt-str-matches? " t " " a ")"))}
    "replaceAll"          {2 (fn [t a b] (str "(jolt-str-replace-all " t " " a " " b ")"))}
    "replaceFirst"        {2 (fn [t a b] (str "(jolt-str-replace-first " t " " a " " b ")"))}
-   "split"               {1 (fn [t a] (str "(jolt-str-split " t " " a " 0)"))
-                          2 (fn [t a b] (str "(jolt-str-split " t " " a " " b ")"))}
+   "split"               {1 (fn [t a] (str "(jolt-str-split (jolt-str-self " t ") " a " 0)"))
+                          2 (fn [t a b] (str "(jolt-str-split (jolt-str-self " t ") " a " " b ")"))}
    "subSequence"         {2 (fn [t a b] (str "(jolt-str-sub-sequence " t " " a " " b ")"))}
    "intern"              {0 (fn [t] (str "(jolt-str-intern " t ")"))}
    "regionMatches"       {4 (fn [t a b c d] (str "(jolt-str-region-matches4 " t " " a " " b " " c " " d ")"))
                           5 (fn [t a b c d e] (str "(jolt-str-region-matches5 " t " " a " " b " " c " " d " " e ")"))}})
+
+;; The String methods with no form above, by argument count: a call through the
+;; method's name, for the cast of the receiver a proven call makes.
+(def ^:private string-named-methods
+  {"chars" #{0} "codePoints" #{0} "lines" #{0}
+   "startsWith" #{2} "lastIndexOf" #{2} "formatted" #{1} "contentEquals" #{1}
+   "codePointBefore" #{1} "codePointCount" #{2} "offsetByCodePoints" #{2} "getChars" #{4}})
+(defn- string-named-emit [m t args]
+  (when (contains? (get string-named-methods m) (count args))
+    (str "(jolt-str-call " t " " (chez-str-lit m)
+         (apply str (map (fn [a] (str " " a)) args)) ")")))
 
 ;; The emitted form for method m applied to target t and the emitted args, from
 ;; one of the tables above; nil when the table has no form for that arity.
@@ -176,7 +188,7 @@
 ;; builder or string buffer (:target-type), or nil.
 (defn- proven-receiver-emit [node m t args]
   (case (:target-type node)
-    :str (string-direct-emit m t args)
+    :str (or (string-direct-emit m t args) (string-named-emit m t args))
     :kw (keyword-direct-emit m t args)
     :sb (sb-direct-emit m (count args) t args false)
     :sbuf (sb-direct-emit m (count args) t args true)

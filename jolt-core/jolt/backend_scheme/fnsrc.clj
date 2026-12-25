@@ -51,7 +51,8 @@
 ;; maker sites were ~9% of the gambit seed and of every web bundle.
 (defn fnsrc-system-ns? [ns] (or (nil? ns) (= :gambit (target))))
 ;; The globally unique letrec name for the next anon literal:
-;; jfn$<ns>/<def>$<counter> (counter per top-level def); literals outside any
+;; jfn$<ns>/<def>$<counter> (counter per def, going on where a load evaluates
+;; the def again); literals outside any
 ;; def use jfn$<ns>/$<counter>, with the counter per NAMESPACE for the life of
 ;; the process. Per top-level form, every deftype method body and every
 ;; defmethod in a namespace started at $0 and their registrations (keyed by
@@ -75,7 +76,8 @@
        (if *fnsrc-def* (munge-chars *fnsrc-def*) "")
        "$"
        (if *fnsrc-def*
-         (let [n @*fnsrc-counter*] (swap! *fnsrc-counter* inc) n)
+         (or (jolt.host/def-literal-next! (str *fnsrc-ns* "/" *fnsrc-def*))
+             (let [n @*fnsrc-counter*] (swap! *fnsrc-counter* inc) n))
          (or (jolt.host/name-frame-next! 5)
              (let [k (str *fnsrc-ns*)
                    n (get @fnsrc-ns-counters k 0)]
