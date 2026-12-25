@@ -570,6 +570,7 @@
 (jolt-fiber-carrier-count-set! 1)
 (jolt-fiber-preempt-ticks-set! #f)
 
+(lazy-shims-class! "ReentrantLock")
 (define (rl-method nm)
   (or (host-method-ref "reentrant-lock" nm)
       (error 'rl-method "no such reentrant-lock method" nm)))

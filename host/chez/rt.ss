@@ -847,7 +847,6 @@
       (thunk)
       (let* ((ceiling #f)
              (outer? #f)
-             (tight? #f)
              (alloc-before 0)
              (total-before 0)
              (ok #f))
@@ -856,18 +855,13 @@
             (jolt-with-mutex gc-runtime-load-mu
               (set! ceiling jolt-heap-ceiling-bytes)
               (set! outer? (fx=? gc-runtime-load-depth 0))
-              (set! tight?
-                (and ceiling
-                     (or (<= ceiling (* 512 1024 1024))
-                         (>= (sa-bytes-allocated) (or gc-heap-soft ceiling)))))
               (when (and outer? ceiling) (sa-gc-defer-cap! #f))
               (set! gc-runtime-load-depth (fx+ gc-runtime-load-depth 1)))
             (when outer?
               ;; Clear uncollected boot garbage before snapshotting alloc-before
-              ;; under tight ceilings so the post-load collection cannot reclaim
-              ;; pre-existing garbage and undercount the loaded unit.
-              (when (and tight?
-                         (not gc-live-measured?)
+              ;; so the post-load collection cannot reclaim pre-existing garbage
+              ;; and undercount the loaded unit.
+              (when (and (not gc-live-measured?)
                          (> (gc-heap-bytes (sa-bytes-allocated)) (* 4 1024 1024)))
                 (sa-gc-collect))
               (set! alloc-before (sa-bytes-allocated))
@@ -877,13 +871,13 @@
               (set! ok #t)
               res))
           (lambda ()
-            (when (and outer? ok tight?)
+            (when (and outer? ok)
               (let ((raw-delta (max 0 (- (sa-bytes-allocated) alloc-before))))
                 ;; Large runtime units (lazy:compiler, lazy:prelude-tools) keep
-                ;; multi-MB live code/tables; under tight ceilings (<= 512m or
-                ;; already near the soft limit), reclaim transient fasl-init
+                ;; multi-MB live code/tables; reclaim transient fasl-init
                 ;; garbage with zero reserve before folding permanent live bytes
-                ;; and segment overhead into gc-boot-bytes / gc-boot-overhead.
+                ;; and segment overhead into gc-boot-bytes / gc-boot-overhead
+                ;; under every ceiling so gc-old-growth-limit stays accurate.
                 (when (> raw-delta (* 8 1024 1024))
                   (sa-gc-reserve-ratio! 0)
                   (sa-gc-collect)

@@ -93,7 +93,9 @@
     (and (equal? (host-tag-parent "reg-cyc1") "reg-cyc2") (not (host-tag-parent "reg-cyc2"))))
 (ok "resolve: terminates on the acyclic chain" (eq? (host-method-ref "reg-cyc1" "y") base-b))
 
-;; the runtime's own derivations
+;; the runtime's own derivations (load lazy host shims first so split shims
+;; such as concurrency-executors.ss are registered before inspecting raw tables)
+(lazy-shims-load-all!)
 (ok "runtime: scheduled-executor derives from executor-service"
     (equal? (host-tag-parent "scheduled-executor") "executor-service"))
 (ok "runtime: scheduled-future derives from j-future"
