@@ -697,7 +697,7 @@
                                           " (begin (set! " c " _nv) (" (unsafe-prefix) "vector-ref _nv 1))))")]
                            (str "(let* ((" r " " (first as) ")"
                                 " (" d " (jrec-pic-desc/i " r "))"
-                                " (" f " (and " d " (jrdesc-vtable-ref " d " " id "))))"
+                                " (" f " (if " d " (jrdesc-vtable-ref " d " " id ") (jreify-vtable-ref/i " r " " id "))))"
                                 " (if " f " (" f " " apply-args ")"
                                 " (let* ((" v " (or " c " jolt-pic-empty))"
                                 " (" k " (or " d " (jolt-pic-host-key/i " r "))))"

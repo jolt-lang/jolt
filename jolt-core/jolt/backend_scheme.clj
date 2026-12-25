@@ -52,7 +52,7 @@
                      *fnsrc-regs* fnsrc-flush]]
             [jolt.backend-scheme.ffi :as ffi :refer [emit-ffi-node]]
             [jolt.backend-scheme.interop :refer [host-call-emit cast-call]]
-            [jolt.backend-scheme.lambda
+            [jolt.backend-scheme.lambda :as lambda
              :refer [emit-fn emit-nhint-coerce]]
             [jolt.backend-scheme.fused :refer [emit-fused-invoke]]
             [jolt.backend-scheme.specialize :as spec :refer [psite-ticked]]
@@ -675,7 +675,8 @@
         (str "(let* ((" vf " " vf-src ")" binds ") (if (eq? " vf " " shim ")"
              " (let ((" d " (jrec-pic-desc/i " (first ts) ")))"
              " (if " d " (let ((" f " (jrdesc-vtable-ref " d " " id "))) (if " f " " (psite-ticked c f d f-call) " " vf-call "))"
-             " (let ((" f " (proto-host-vtable-ref " id " " (first ts) "))) (if " f " " f-call " " vf-call "))))" (slow shim) "))"))
+             " (let ((" f " (jreify-vtable-ref/i " (first ts) " " id "))) (if " f " " f-call
+             " (let ((" f " (proto-host-vtable-ref " id " " (first ts) "))) (if " f " " f-call " " vf-call "))))))" (slow shim) "))"))
       :else (str "(let* ((" vf " " vf-src ")" binds ")" (slow nil) ")"))))
 
 (defn- emit-jolt-invoke [c]
@@ -1120,10 +1121,29 @@
                  (first as) (map vector (:div-prim node) (rest as)))))
        :else (emit-native-invoke c)))))
 
+;; Only the macro's load-time reify shape has a stable method layout. Leave
+;; with-meta around the result as an ordinary call, including under with-redefs.
+(defn- emit-closed-reify [emit node]
+  (let [f (:fn node)]
+    (when (and (= "make-reified-at" (:name f)) (= :var (:op f))
+               (= "clojure.core" (:ns f)) (= :chez (session/target))
+               *const-pool* (var-cache?) (not *dbg-scope*)
+               (not jolt.backend-scheme.once/*once-clears*))
+      (let [[shape & methods] (:args node)
+            site (:fn (:expr shape))]
+        (when (and (= :load-time-value (:op shape))
+                   (= "reify-site-shape" (:name site))
+                   (or (= :host (:op site)) (= "jolt.host" (:ns site)))
+                   (every? (fn [m] (and (= :fn (:op m)) (not (:once m)) (not (:name m))
+                                        (every? #(seq (:params %)) (:arities m))))
+                           methods))
+          (lambda/emit-reify-site emit (emit shape) methods))))))
+
 (defn- emit-invoke [node]
   (let [tail? *tail?*]           ; capture: children below emit non-tail
    (binding [*tail?* false]
     (or (emit-fused-invoke emit node tail?)
+      (emit-closed-reify emit node)
       (let [fnode (:fn node)
             arg-nodes (:args node)
             args (mapv emit arg-nodes)

@@ -4312,6 +4312,18 @@
      (let ((pt (sa-record-slot desc 3)) (id id0))
        (and (vector? pt) (sa-ufx<? id (vector-length pt)) (sa-uvector-ref pt id))))))
 
+;; Closed-method reify env slot (slot 6 of jreify) and per-site protocol vtable
+;; lookup (layout = slot 5 of jreify, vtable = slot 6 of layout).
+(define-syntax jreify-vtable-ref/i
+  (syntax-rules ()
+    ((_ x0 id0)
+     (let ((x x0))
+       (and (record? x (record-type-descriptor jreify))
+            (let ((ly (sa-record-slot x 5)))
+              (and (vector? ly)
+                   (let ((vt (sa-uvector-ref ly 6)) (id id0))
+                     (and (vector? vt) (sa-ufx<? id (vector-length vt)) (sa-uvector-ref vt id))))))))))
+
 ;; C is always a var cell (the emitter only spells this around a cell it bound
 ;; from jolt-var), so its two slots are read unchecked: dyn-bound? is field 6
 ;; and root field 2 of var-cell (define-record-type below). The checked
@@ -4727,7 +4739,10 @@
   (unless (and (eq? (jrec-pic-desc/i r) 'desc) (eq? (jrec-slot/u r 0) 'f0) (eq? (jrec-slot/u r 1) 'f1))
     (fail "jrec desc / inline fields"))
   (unless (and (eq? (jrec-pic-desc/i s) 'desc) (eq? (jrec-slot/u s 0) 'v0) (eq? (jrec-slot/u s 8) 'v8))
-    (fail "wide jrec inline fields")))
+    (fail "wide jrec inline fields"))
+  (let ((rf (make-jreify 'm 'p #f #f 'mt 'ly 'ev)))
+    (unless (and (eq? (sa-record-slot rf 5) 'ly) (eq? (jreify-env rf) 'ev))
+      (fail "jreify layout / env"))))
 
 ;; java.lang.String method interop: jolt-string-method, the
 ;; portable String/CharSequence surface record-method-dispatch falls through to on

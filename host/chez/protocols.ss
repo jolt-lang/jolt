@@ -1515,7 +1515,11 @@
             (or f (find-protocol-method (jrdesc-rtag desc) proto-name method-name)))))
     ((jreify? obj)
      => (lambda (_)
-          (or (and (not (reify-proto-retired? obj proto-name)) (reify-method-ref obj method-name))
+          (or (and (not (reify-proto-retired? obj proto-name))
+                   (let ((f (reify-method-ref obj method-name)))
+                     (when (and f (jreify-layout obj) (member proto-name (jreify-protos obj)))
+                       (reify-vtable-set! (jreify-layout obj) (intern-pm-key proto-name method-name) f))
+                     f))
               ;; not implemented on the reify — fall back to the protocol's
               ;; extended impls over the reify's host tags (e.g. an Object/default
               ;; extension). malli reifies some protocols and leans on the default.

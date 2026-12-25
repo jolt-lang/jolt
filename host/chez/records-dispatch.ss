@@ -1702,7 +1702,7 @@
 ;; refused by images, so this layout is not image surface.
 ;; A reify with metadata shares the layout and closures with the original.
 ;; Keep the metadata on the copy, out of the locked weak table (natives-meta.ss).
-(define-record-type jreify (fields methods protos delegate (mutable cname) meta) (nongenerative chez-jreify-v4))
+(define-record-type jreify (fields methods protos delegate (mutable cname) meta layout env) (nongenerative chez-jreify-v5))
 ;; likewise a reify: (def r (reify ...)) is code the restoring build already has.
 (register-code-value! jreify?)
 ;; A reify's methods are a LAYOUT and a vector of fns: (slots . fns), where SLOTS
@@ -1891,7 +1891,7 @@
           (hashtable-set! slots (if (keyword? p) (keyword-t-name p) p) i)
           (vector-set! fns i (jolt-get methods-map p jolt-nil))
           (loop (cdr ks) (fx+ i 1)))))
-    (make-jreify (cons slots fns) protos delegate #f jolt-nil)))
+    (make-jreify (cons slots fns) protos delegate #f jolt-nil #f #f)))
 ;; The reify macro's entry: SHAPE is the site's literal [[method-name …]
 ;; [protocol …]], a constant the site's pool binds once, so it is the same object
 ;; for every instance the site builds and its layout is computed once, keyed eq?
@@ -1931,6 +1931,9 @@
 ;; literal still is: what a protocol redefinition walks
 ;; (forget-reify-protocol!).
 (define reify-site-protos (make-weak-eq-hashtable))
+;; Closed reify sites (shared closed methods + per-instance env): slots -> clayout,
+;; so forget-reify-protocol! clears their vtables when a protocol is redefined.
+(define reify-site-layouts (make-ephemeron-eq-hashtable))
 ;; A protocol REDEFINED after a reify site was laid out: the site's class was
 ;; compiled against the old protocol interface, so its instances -- those built
 ;; before and those it builds after -- no longer implement the protocol
@@ -1961,7 +1964,11 @@
                             (hashtable-copy (unbox reify-retired-box) #t)
                             (make-weak-eq-hashtable))))
               (let ((cur (hashtable-ref t slots '())))
-                (unless (assoc proto cur) (hashtable-set! t slots (cons (cons proto gen) cur)))))))
+                (unless (assoc proto cur) (hashtable-set! t slots (cons (cons proto gen) cur))))
+              (let ((cl (hashtable-ref reify-site-layouts slots #f)))
+                (when cl
+                  (when jolt-mt? (memory-order-release))
+                  (vector-set! cl 6 #f))))))
         (when t (set-box! reify-retired-box t))))))
 
 ;; A reify form's or a proxy's generated class name, or #f. A proxy's is worked
@@ -1988,7 +1995,57 @@
       (for-each (lambda (m fn)
                   (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) (vector-ref layout 1)))
                 (vector-ref layout 4) fns))
-    (make-jreify (cons (vector-ref layout 0) (list->vector fns)) (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil)))
+    (make-jreify (cons (vector-ref layout 0) (list->vector fns)) (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil #f #f)))
+
+;; Closed-method reify site: methods are compiled once at load time (reading
+;; captured outer locals from `(jreify-env this)`) and shared across every
+;; instance via layout slot 5 `(slots . shared-fns)`. Slot 6 holds the per-site
+;; protocol dispatch vtable (indexed by pm-key), cleared by forget-reify-protocol!.
+(define (reify-site-layout-closed shape shared-fns)
+  (let* ((base (if (vector? shape) shape (reify-shape-layout shape)))
+         (slots (vector-ref base 0))
+         (protos (vector-ref base 1))
+         (cname (vector-ref base 2))
+         (names (vector-ref base 4))
+         (clayout (vector slots protos cname #f names (cons slots shared-fns) #f)))
+    (jolt-with-mutex reify-shape-mu
+      (hashtable-set! reify-site-layouts slots clayout))
+    clayout))
+
+(define (reify-note-impls! layout)
+  (vector-set! layout 3 #t)
+  (let ((fns (cdr (vector-ref layout 5)))
+        (protos (vector-ref layout 1)))
+    (let loop ((ns (vector-ref layout 4)) (i 0))
+      (unless (null? ns)
+        (let ((m (car ns)) (fn (vector-ref fns i)))
+          (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) protos))
+        (loop (cdr ns) (fx+ i 1))))))
+
+(define (make-reified-closed layout env)
+  (unless (vector-ref layout 3) (reify-note-impls! layout))
+  (make-jreify (vector-ref layout 5) (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil layout env))
+
+(define (reify-vtable-set! layout pm-key f)
+  (jolt-with-mutex reify-shape-mu
+    (let ((slots (vector-ref layout 0))
+          (t (unbox reify-retired-box)))
+      (unless (or (and t (pair? (hashtable-ref t slots '())))
+                  (let ((vt (vector-ref layout 6)))
+                    (and vt (fx<? pm-key (vector-length vt)) (eq? (vector-ref vt pm-key) f))))
+        (let* ((old (or (vector-ref layout 6) '#()))
+               (olen (vector-length old))
+               (new (if (fx<? pm-key olen)
+                        (sa-vector-copy old)
+                        (let ((v (make-vector (fxmax (fx+ pm-key 1) (fx+ olen olen)) #f)))
+                          (let loop ((i 0))
+                            (when (fx<? i olen)
+                              (vector-set! v i (vector-ref old i))
+                              (loop (fx+ i 1))))
+                          v))))
+          (vector-set! new pm-key f)
+          (when jolt-mt? (memory-order-release))
+          (vector-set! layout 6 new))))))
 ;; Every reify from one site declares the same protocols, but the names arrive
 ;; as rest args, so each instance got its own fresh list. The questions asked of
 ;; that list — its dispatch tags (jreify-host-tags), instance? against a class
