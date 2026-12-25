@@ -1088,8 +1088,9 @@
 
 ;; Paths already inlined during the current bld-emit-runtime pass, or #f when
 ;; not deduplicating. Prevents files reached by multiple manifest/rt.ss loads
-;; (scheme-adapter-runtime.ss, locks.ss, ticks.ss, fibers.ss) from being spliced
-;; into flat.ss more than once.
+;; (scheme-adapter-runtime.ss, locks.ss, ticks.ss) from being spliced into
+;; flat.ss more than once. (fibers.ss is loaded once by
+;; scheme-adapter-runtime.ss; rt.ss calls jolt-fibers-bind-runtime-hooks!.)
 (define bld-inlined-paths #f)
 
 ;; Emit one line to OUT, recursively inlining a `(load ...)` of a repo file.

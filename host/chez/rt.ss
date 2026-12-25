@@ -845,47 +845,67 @@
 (define (jolt-gc-with-runtime-load! thunk)
   (if (not jolt-gc-policy-installed?)
       (thunk)
-      (jolt-with-mutex gc-runtime-load-mu
-        (let ((outer? (fx=? gc-runtime-load-depth 0))
-              (alloc-before 0)
-              (total-before 0))
-          (dynamic-wind
-            (lambda ()
-              (when outer?
-                (set! alloc-before (sa-bytes-allocated))
-                (set! total-before (sa-total-memory-bytes))
-                (when jolt-heap-ceiling-bytes (sa-gc-defer-cap! #f)))
+      (let* ((ceiling #f)
+             (outer? #f)
+             (tight? #f)
+             (alloc-before 0)
+             (total-before 0)
+             (ok #f))
+        (dynamic-wind
+          (lambda ()
+            (jolt-with-mutex gc-runtime-load-mu
+              (set! ceiling jolt-heap-ceiling-bytes)
+              (set! outer? (fx=? gc-runtime-load-depth 0))
+              (set! tight?
+                (and ceiling
+                     (or (<= ceiling (* 512 1024 1024))
+                         (>= (sa-bytes-allocated) (or gc-heap-soft ceiling)))))
+              (when (and outer? ceiling) (sa-gc-defer-cap! #f))
               (set! gc-runtime-load-depth (fx+ gc-runtime-load-depth 1)))
-            thunk
-            (lambda ()
-              (when outer?
-                (let ((raw-delta (max 0 (- (sa-bytes-allocated) alloc-before)))
-                      (ceiling jolt-heap-ceiling-bytes))
-                  ;; Large runtime units (lazy:compiler, lazy:prelude-tools) keep
-                  ;; multi-MB live code/tables; reclaim transient fasl-init
-                  ;; garbage with zero reserve so only permanent live bytes and
-                  ;; segment overhead are folded into gc-boot-bytes / overhead.
-                  ;; Small lazy host shims (<= 8MB raw, tens of KB live) skip a
-                  ;; full collection so they never disturb old generations or
-                  ;; bake transient fasl buffers into gc-boot-bytes.
-                  (when (> raw-delta (* 8 1024 1024))
-                    (sa-gc-reserve-ratio! 0)
-                    (sa-gc-collect)
-                    (let* ((alloc-delta (max 0 (- (sa-bytes-allocated) alloc-before)))
-                           (total-delta (max 0 (- (sa-total-memory-bytes) total-before))))
+            (when outer?
+              ;; Clear uncollected boot garbage before snapshotting alloc-before
+              ;; under tight ceilings so the post-load collection cannot reclaim
+              ;; pre-existing garbage and undercount the loaded unit.
+              (when (and tight?
+                         (not gc-live-measured?)
+                         (> (gc-heap-bytes (sa-bytes-allocated)) (* 4 1024 1024)))
+                (sa-gc-collect))
+              (set! alloc-before (sa-bytes-allocated))
+              (set! total-before (sa-total-memory-bytes))))
+          (lambda ()
+            (let ((res (thunk)))
+              (set! ok #t)
+              res))
+          (lambda ()
+            (when (and outer? ok tight?)
+              (let ((raw-delta (max 0 (- (sa-bytes-allocated) alloc-before))))
+                ;; Large runtime units (lazy:compiler, lazy:prelude-tools) keep
+                ;; multi-MB live code/tables; under tight ceilings (<= 512m or
+                ;; already near the soft limit), reclaim transient fasl-init
+                ;; garbage with zero reserve before folding permanent live bytes
+                ;; and segment overhead into gc-boot-bytes / gc-boot-overhead.
+                (when (> raw-delta (* 8 1024 1024))
+                  (sa-gc-reserve-ratio! 0)
+                  (sa-gc-collect)
+                  (let* ((now-alloc (sa-bytes-allocated))
+                         (now-total (sa-total-memory-bytes))
+                         (alloc-delta (max 0 (- now-alloc alloc-before)))
+                         (total-delta (max 0 (- now-total total-before))))
+                    (jolt-with-mutex gc-runtime-load-mu
                       (set! gc-boot-bytes (+ gc-boot-bytes alloc-delta))
                       (set! gc-boot-overhead (+ gc-boot-overhead (max 0 (- total-delta alloc-delta))))
-                      (if gc-live-measured?
-                          (set! gc-live-after-full (+ gc-live-after-full alloc-delta))
-                          (set! gc-live-after-full (sa-bytes-allocated)))
-                      (when ceiling
-                        (set! gc-heap-limit (+ ceiling gc-boot-bytes))
-                        (set! gc-heap-soft (+ gc-boot-bytes (exact (floor (* ceiling 3/4))))))
-                      (if gc-heap-limit
-                          (gc-fit-reserve! gc-heap-limit)
-                          (sa-gc-reserve-ratio! 1))))
-                  (when gc-heap-soft (sa-gc-defer-cap! gc-heap-soft))))
-              (set! gc-runtime-load-depth (fx- gc-runtime-load-depth 1))))))))
+                      (set! gc-live-measured? #t)
+                      (set! gc-live-after-full now-alloc)
+                      (when jolt-heap-ceiling-bytes
+                        (set! gc-heap-limit (+ jolt-heap-ceiling-bytes gc-boot-bytes))
+                        (set! gc-heap-soft (+ gc-boot-bytes (exact (floor (* jolt-heap-ceiling-bytes 3/4)))))))
+                    (if gc-heap-limit
+                        (gc-fit-reserve! gc-heap-limit)
+                        (sa-gc-reserve-ratio! 1))))))
+            (jolt-with-mutex gc-runtime-load-mu
+              (set! gc-runtime-load-depth (fx- gc-runtime-load-depth 1))
+              (when (and (fx=? gc-runtime-load-depth 0) gc-heap-soft)
+                (sa-gc-defer-cap! gc-heap-soft))))))))
 ;; The ceiling JOLT_MAX_HEAP asks for, else the default; #f for none.
 (define (heap-ceiling-wanted)
   (let ((env (heap-from-env)))
@@ -4998,13 +5018,11 @@
 ;; bodies (the :mixed pool). async.ss calls into it at run time.
 (load "host/chez/java/async-dispatch.ss")
 
-;; Fibers (R1, jolt-nvpr.2): the fiber primitive + single-carrier scheduler
-;; behind the CONTRACT.txt `coroutines` tier. Also loaded by
-;; scheme-adapter-runtime.ss (which loads first) so the adaptercheck gate sees
-;; the sa-fiber-* names; this second load is a harmless re-define. After
-;; async.ss — the R3/R4 channel path is the first consumer, and fibers.ss
-;; itself needs nothing from the runtime.
-(load "host/chez/fibers.ss")
+;; Fibers (R1, jolt-nvpr.2): scheme-adapter-runtime.ss already loaded
+;; fibers.ss so the adaptercheck gate sees the sa-fiber-* names. Now that
+;; values.ss, dyn-binding.ss, ns.ss, refs.ss and locks.ss are loaded, bind the
+;; runtime hooks that fibers.ss fell back to stubs for on its first load.
+(jolt-fibers-bind-runtime-hooks!)
 
 ;; Fiber-aware <! / >! (R3, jolt-nvpr.4): the one waiter protocol for threads
 ;; and fibers. After BOTH async.ss (the channel + handler machinery) and

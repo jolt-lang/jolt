@@ -19,6 +19,15 @@
     (ensure-lazy-ns-unit! jolt-compiler-unit)))
 (define (jolt-compiler-config! thunk)
   (lazy-ns-unit-config! jolt-compiler-unit thunk))
+;; Mark the compiler unit's namespaces loaded once it loads so a require does
+;; not recompile embedded jolt-core source over the unit. Scoped to "compiler"
+;; so prelude-tools var-misses do not alter (loaded-libs) without a require.
+(when jolt-compiler-unit
+  (jolt-compiler-config!
+    (lambda ()
+      (let ((mark! (sa-baked-global 'ldr-mark-loaded!)))
+        (when (procedure? mark!)
+          (for-each mark! (lazy-ns-unit-namespaces jolt-compiler-unit)))))))
 (def-var! "jolt.host" "compiler-loaded?" (lambda () (jolt-compiler-loaded?)))
 
 ;; A seed being reminted may predate an emitter setting, so only call setters
@@ -33,7 +42,7 @@
   (jolt-ce-configure! "jolt.backend-scheme" "set-source-reg!" on))
 (define jolt-ce-trace-frames-mirror #f)
 (define (jolt-ce-set-trace-frames! on)
-  (set! jolt-ce-trace-frames-mirror (and on #t))
+  (set! jolt-ce-trace-frames-mirror (jolt-truthy? on))
   (jolt-ce-configure! "jolt.backend-scheme" "set-trace-frames!" on))
 
 (define (compiler-fn ns name)

@@ -1095,6 +1095,20 @@
 
 (set! jolt-interrupt-owner-wake jolt-fiber-iwait-wake!)
 
+;; Re-bind the runtime hooks that were unavailable when scheme-adapter-runtime.ss
+;; loaded this file before values.ss, dyn-binding.ss, ns.ss, refs.ss and locks.ss.
+;; Called by rt.ss once those files are loaded, so deduping the second (load
+;; "host/chez/fibers.ss") in built artifacts preserves every runtime binding.
+(define (jolt-fibers-bind-runtime-hooks!)
+  (guard (e (#t #f)) (set! jolt-finally-marker jolt-finally-in))
+  (guard (e (#t #f))
+    (set! jolt-park-unwinding?-hook
+          (lambda () (eqv? 1 (virtual-register jolt-vreg-park-unwinding)))))
+  (guard (e (#t #f)) (set! jolt-slice-stack-param dyn-binding-stack))
+  (guard (e (#t #f)) (set! jolt-slice-ns-param chez-current-ns-param))
+  (guard (e (#t #f)) (set! jolt-slice-txn-param *txn*))
+  (guard (e (#t #f)) (set! jolt-interrupt-owner-wake jolt-fiber-iwait-wake!)))
+
 (define (jolt-fiber-commit-park! f h)
   (let ((mu (jolt-carrier-mu (jolt-fiber-carrier f))))
     (jolt-lock! mu)

@@ -251,15 +251,12 @@
   ;; io.ss's reader of the embedded fasl blob, resolved at the call: this file
   ;; loads before io.ss does. The embedded fasl was compiled from the hoisted
   ;; forms (build-jolt.ss); a source file is hoisted here.
-  (let* ((bv (let ((fetch (sa-baked-global 'jolt-embedded-fasl)))
-               (and fetch (fetch (string-append "lazy:" path)))))
-         (with-rl (sa-baked-global 'jolt-gc-with-runtime-load!))
-         (run (lambda (thunk)
-                (if (procedure? with-rl) (with-rl thunk) (thunk)))))
+  (let ((bv (let ((fetch (sa-baked-global 'jolt-embedded-fasl)))
+              (and fetch (fetch (string-append "lazy:" path))))))
     (cond
-      (bv (run (lambda () (load-compiled-from-port (open-bytevector-input-port bv)))))
+      (bv (load-compiled-from-port (open-bytevector-input-port bv)))
       ((and abs (file-exists? abs))
-       (run (lambda () (for-each (lambda (f) (eval f)) (lazy-shim-hoisted-forms abs)))))
+       (for-each (lambda (f) (eval f)) (lazy-shim-hoisted-forms abs)))
       (else (lazy-shim-absent! path wanted kind)))))
 
 ;; A class the JVM cannot find at run time raises NoClassDefFoundError where code

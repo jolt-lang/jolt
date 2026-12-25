@@ -630,7 +630,7 @@
         (eq? (vector-ref u 1) 'pending)
         (begin
         (vector-set! u 1 'loading)
-        (let ((ok #f))
+        (let ((code-loaded? #f))
           (dynamic-wind
             (lambda () #f)
             (lambda ()
@@ -645,24 +645,21 @@
                          (sa-call-deferring-collections (* 64 1024 1024)
                            (lambda () (lazy-ns-unit-load-code! u))))))
                 (if (procedure? with-rl) (with-rl run-load) (run-load)))
-              ;; drain queued configuration thunks in FIFO order
+              (set! code-loaded? #t)
+              ;; drain queued configuration thunks one at a time in FIFO order;
+              ;; popping only the head keeps remaining thunks if one raises
               (let drain ()
                 (let ((q (reverse (vector-ref u 4))))
                   (unless (null? q)
-                    (vector-set! u 4 '())
-                    (for-each (lambda (th) (th)) q)
-                    (drain))))
-              ;; mark each namespace loaded if the loader is present
-              (let ((mark! (sa-baked-global 'ldr-mark-loaded!)))
-                (when (procedure? mark!)
-                  (for-each mark! (vector-ref u 2))))
-              (set! ok #t))
+                    (vector-set! u 4 (reverse (cdr q)))
+                    ((car q))
+                    (drain)))))
             (lambda ()
-              (if ok
+              (if code-loaded?
                   (begin (memory-order-release) (vector-set! u 1 'loaded))
                   ;; a load that raised stays pending: the next use tries again
                   (vector-set! u 1 'pending))))
-          ok))))))
+          code-loaded?))))))
 ;; NM's unit, loaded if it is pending: #t when that made NM's code available.
 ;; Only a miss pays for it, so a namespace that exists never reaches it.
 (define (ns-lazy-unit-hook nm)
