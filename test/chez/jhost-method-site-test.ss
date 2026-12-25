@@ -130,8 +130,25 @@
          (= 5 (jolt-get (jolt-host-site-call2 s-assoc m "assoc" k 5) k))
          (= 42 (jolt-get m k))
          (unbox s-assoc)))
-(define s-cons (jolt-host-site-make))
 (define v (jolt-vector jolt-nil #f))
+(define s-count (jolt-host-site-make))
+(define s-nth (jolt-host-site-make))
+(define s-nth-default (jolt-host-site-make))
+(define (at obj i) (jolt-host-site-call1 s-nth obj "nth" i))
+(ok "vector count fills the site and reads the current receiver"
+    (and (= 2 (jolt-host-site-call0 s-count v "count")) (unbox s-count)
+         (= 1 (jolt-host-site-call0 s-count (jolt-vector 0) "count"))
+         (= 3 (jolt-host-site-call0 s-count m "count"))))
+(ok "vector nth fills the site and preserves nil and false"
+    (and (jolt-nil? (at v 0)) (unbox s-nth) (eq? #f (at v 1))))
+(ok "cached nth keeps the bounds exception"
+    (guard (e (#t (string=? "java.lang.IndexOutOfBoundsException" (jolt-class-name (jolt-unwrap-throw e)))))
+      (at v 2) #f))
+(ok "nth with a default distinguishes a missing index from a stored nil"
+    (and (= 42 (jolt-host-site-call2 s-nth-default v "nth" 2 42)) (unbox s-nth-default)
+         (jolt-nil? (jolt-host-site-call2 s-nth-default v "nth" 0 42))))
+(ok "a cached vector nth allocates no argument vector" (= 0 (bytes-per (lambda () (at v 1)))))
+(define s-cons (jolt-host-site-make))
 (ok "cons fills the site and appends to the vector"
     (and (jolt= (jolt-host-site-call1 s-cons v "cons" 9) (jolt-vector jolt-nil #f 9))
          (jolt= (jolt-host-site-call1 s-cons v "cons" 5) (jolt-vector jolt-nil #f 5))
