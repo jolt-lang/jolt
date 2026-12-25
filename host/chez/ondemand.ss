@@ -4045,18 +4045,18 @@
                     (avec (od-compile-arg-list args cctx env next-slot max-box)))
                (od-apply-fn fn-fn avec))))))))
 
-;; A collection form, by COMPILE, one of the three above. identical? can tell a
+;; A collection form, by COMPILE-KIND, one of the three above. identical? can tell a
 ;; non-empty constant one from an equal copy, so it is noted for the tier-up to
 ;; keep; what is inside goes with it, and is not. In call-head position, as
 ;; (#{:a :b} x), it cannot escape.
-(define (od-compile-coll compile form cctx env next-slot max-box)
+(define (od-compile-coll compile-kind form cctx env next-slot max-box)
   (if (and (od-cctx-tier-ctx cctx) (od-constant-form? form))
-      (let* ((f (compile form (od-cctx-untiered cctx) env next-slot max-box))
+      (let* ((f (compile-kind form (od-cctx-untiered cctx) env next-slot max-box))
              (v (f od-empty-frame)))
         (unless (or (od-cctx-call-head? cctx) (fxzero? (jolt-count v)))
           (od-note-tier-coll! cctx form v))
         f)
-      (compile form cctx env next-slot max-box)))
+      (compile-kind form cctx env next-slot max-box)))
 
 (define (od-compile form cctx env next-slot max-box recur-target tail?)
   (cond
