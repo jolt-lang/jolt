@@ -1882,20 +1882,38 @@
 ;; thrown value) so an uncaught error can walk the native frames back to a Clojure
 ;; stack trace (source-registry.ss). call/cc is paid only on a throw, never per
 ;; call; the captured k is walked, never invoked.
-(define jolt-throw-cont (make-thread-parameter #f))
-;; The site vreg's ('ns/fn' . line) pair as it stood AT the raise (R2, bead
-;; jolt-knn8). Only tail sites write the vreg, so its live value can be a
-;; returned call's residue — the reporter must see the throw-time snapshot,
-;; validated against the callsite tables, never the live slot.
-(define jolt-throw-sitep (make-thread-parameter #f))
+;;
+;; Keep the continuation, raise-time site and the site a catch is handling
+;; together in the catch-line register. Thread parameters cost a write to save
+;; each slot and another to clear it, and a fork would inherit the parent's
+;; pending throw. A fresh thread starts with 0 and allocates once on demand.
+(define jolt-vreg-throw-state 3)
+(define-record-type jolt-throw-state
+  (fields (mutable cont) (mutable site) (mutable line))
+  (nongenerative jolt-throw-state-v1) (sealed #t))
+(define (jolt-current-throw-state)
+  (let ((s (virtual-register jolt-vreg-throw-state)))
+    (if (eq? s 0)
+        (let ((s (make-jolt-throw-state #f #f #f)))
+          (set-virtual-register! jolt-vreg-throw-state s)
+          s)
+        s)))
+(define jolt-throw-cont
+  (case-lambda
+    (() (jolt-throw-state-cont (jolt-current-throw-state)))
+    ((tc) (jolt-throw-state-cont-set! (jolt-current-throw-state) tc))))
+(define jolt-throw-sitep
+  (case-lambda
+    (() (jolt-throw-state-site (jolt-current-throw-state)))
+    ((site) (jolt-throw-state-site-set! (jolt-current-throw-state) site))))
 
-;; Cleared after a catch handler completes normally so the parked continuation
-;; (and its captured frames) does not root live data until the next throw.
-;; Read before written: a write to a thread parameter costs ~30 ns against ~2 for
-;; the read, and a backtrack that never raised (sentinel.clj) left both clear.
+;; Release the captured frames when a handler completes. A lexical backtrack
+;; can get here on a thread that has never raised anything.
 (define (jolt-catch-complete!)
-  (when (jolt-throw-cont) (jolt-throw-cont #f))
-  (when (jolt-throw-sitep) (jolt-throw-sitep #f)))
+  (let ((s (virtual-register jolt-vreg-throw-state)))
+    (unless (eq? s 0)
+      (jolt-throw-state-cont-set! s #f)
+      (jolt-throw-state-site-set! s #f))))
 
 ;; --- tail-frame recovery: compile-time tables + one vreg store (R4) ----------
 ;; TCO erases tail-called frames from the native continuation, so an uncaught
@@ -1919,8 +1937,8 @@
 ;; ~2.4ns vs ~3.3ns, a smaller but free win.
 ;;
 ;; Virtual registers are a fixed global resource: (virtual-register-count) slots for
-;; the whole process (16 on every platform jolt targets). jolt claims 0-9, listed
-;; here so the assignment is in one place; nothing else in the runtime uses them.
+;; the whole process (16 on every platform jolt targets). The assignments are
+;; listed here so the whole allocation is visible in one place.
 ;; A freshly forked thread starts every slot at fixnum 0, NOT #f, so "unset" means
 ;; fixnum 0 (the site slots hold a site pair or 0). Slot 0 was claimed by R1's
 ;; fibers (jolt-nvpr.2): it holds the current fiber record — a per-switch vreg
@@ -1933,7 +1951,7 @@
 ;; now keeps the callbacks a channel op owes its thread there.
 ;; The surviving slots keep their R2 numbers.
 (define jolt-vreg-site 2)        ; #&('ns/fn' . line) innermost, ('ns/fn' . line) outer, or 0
-(define jolt-vreg-catch-line 3)  ; the site at the throw a catch clause is handling
+;; slot 3: jolt-vreg-throw-state (above)
 (define jolt-vreg-print-readably 4)  ; the print family's *print-readably* override; 0 = unset
 (define jolt-vreg-print-dup 15)  ; #t while this thread prints under *print-dup* (java/io-streams.ss)
 (define jolt-vreg-current-fiber 0)  ; fibers.ss: the running fiber record, or 0 (fixnum) when not on a fiber
@@ -2063,20 +2081,20 @@
 ;; #f when unset. The reporter must validate this against the callsite table
 ;; (jolt-callsite-callee) before trusting the name.
 (define (jolt-throw-site)
-  (let ((c (virtual-register jolt-vreg-catch-line)))
-    (if (pair? c)
-        c
-        (let ((s (jolt-throw-sitep)))
-          (and (or (pair? s) (outer-site? s)) s)))))
+  (let* ((state (jolt-current-throw-state))
+         (c (jolt-throw-state-line state))
+         (s (jolt-throw-state-site state)))
+    (or c (and (or (pair? s) (outer-site? s)) s))))
 ;; Emitted around a catch clause's body: snapshot the throwing site and return the
 ;; previous snapshot, which the paired leave restores. Save/restore rather than a
 ;; bare set so a nested catch cannot leave an inner throw's site behind for an
 ;; outer handler that runs afterwards. Reads the raise-time stash, not the live
 ;; vreg — by handler time the handler's context is what the vreg describes.
 (define (jolt-catch-enter!)
-  (let ((prev (virtual-register jolt-vreg-catch-line))
-        (cur (jolt-throw-sitep)))
-    (set-virtual-register! jolt-vreg-catch-line (if (pair? cur) cur 0))
+  (let* ((s (jolt-current-throw-state))
+         (prev (jolt-throw-state-line s))
+         (cur (jolt-throw-state-site s)))
+    (jolt-throw-state-line-set! s (and (pair? cur) cur))
     prev))
 
 ;; --- compile-time callsite tables (R2 + R4, beads jolt-knn8 / jolt-hm1p) -----
@@ -2223,7 +2241,7 @@
        (let ((v (hashtable-ref jolt-fn-callees-table fqn '())))
          (and (pair? v) v))))
 (define (jolt-catch-leave! prev)
-  (set-virtual-register! jolt-vreg-catch-line (if (pair? prev) prev 0)))
+  (jolt-throw-state-line-set! (jolt-current-throw-state) prev))
 
 
 
@@ -2328,21 +2346,37 @@
   ;; catching fn: the frames between it and the raise are gone, and the report
   ;; would begin at the catch. A handler that completes clears the slot
   ;; (jolt-catch-complete!), so a later throw of the same value is a new throw.
-  (let ((tc (jolt-throw-cont)))
+  (let* ((state (jolt-current-throw-state))
+         (tc (jolt-throw-state-cont state)))
     (if (and (pair? tc) (eq? (car tc) v))
         (jolt-raise-thrown v)
         (call/cc (lambda (k)
-                   (jolt-throw-cont (cons v k))
                    (let ((site (jolt-site-snapshot)))
-                     (jolt-throw-sitep site)
+                     (jolt-throw-state-cont-set! state (cons v k))
+                     (jolt-throw-state-site-set! state site)
                      (jolt-remember-throw! v k site)
                      (jolt-raise-thrown v)))))))
+
+;; Chez raise temporarily removes the handler under a critical winder in
+;; case it raises or returns. Our guard only unwinds and escapes. Its very
+;; first unwind step would undo that removal before any user cleanup ran.
+;; Call it directly when its code object identifies the top handler. Never
+;; look past a host handler, and use raise as usual if the code is unknown.
+(define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
+(define (jolt-guard-handler k old-w)
+  (lambda (c) (sa-unwind-to! old-w) (k (make-jolt-caught c))))
+(define jolt-guard-code (sa-procedure-code (jolt-guard-handler void '())))
 (define (jolt-raise-thrown v)
   (if (jolt-nil? v)
       ;; athrow of null raises the NullPointerException it is
       (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
                                        "Cannot throw exception because \"null\" is null"))
-      (raise (make-jolt-throw-condition (jolt-throw-message v) v))))
+      (let* ((hs (sa-handler-stack))
+             (handler (and (pair? hs) (car hs)))
+             (c (make-jolt-throw-condition (jolt-throw-message v) v)))
+        (if (and jolt-guard-code (eq? (sa-procedure-code handler) jolt-guard-code))
+            (handler c)
+            (raise c)))))
 
 ;; Compiler.load's wrap (compile-eval.ss jolt-load-run-form). load-string,
 ;; load-reader and load-file are Compiler.load, which raises what a top-level
@@ -4218,8 +4252,8 @@
 ;; counted-lock depth (locks.ss), as a finally's edges are, so an interrupt's
 ;; escape cannot land between setting the stack and pushing the winder. The
 ;; caught value travels back in a record of its own type, which the body can
-;; never return.
-(define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
+;; never return (jolt-caught, next to jolt-raise-thrown).
+
 ;; Fast lexical sentinel-throw lowering (backend_scheme/sentinel.clj).
 ;; jolt-lex-bt is a private pair a lexical sentinel throw returns to the guard
 ;; or hands to its call/1cc escape; jolt-sentinel-exception? checks the fast
@@ -4257,7 +4291,7 @@
 (define (jolt-guard-enter! k)
   (let* ((old-hs (sa-handler-stack))
          (old-w (sa-winders))
-         (new-hs (cons (lambda (c) (sa-unwind-to! old-w) (k (make-jolt-caught c))) old-hs))
+         (new-hs (cons (jolt-guard-handler k old-w) old-hs))
          (lv (virtual-register 7)))
     (set-virtual-register! 7 (fx+ lv 1))
     (sa-handler-stack-set! new-hs)
