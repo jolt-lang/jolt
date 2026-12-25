@@ -1183,8 +1183,30 @@
       (jolt-str-join-comma (jolt-limited-list-strs entry-strs))
       "}")))
 
+(define (jrec-same-type=? x y)
+  (let* ((ifc (jrdesc-ifc/i x)) (methods (vector-ref ifc 12)))
+    (cond
+      ((or (vector-ref methods 0) (vector-ref methods 1)) =>
+       (lambda (m)
+         (if (jolt-truthy? (jolt-site-kept (m x y))) #t #f)))
+      (else (and (vector-ref ifc 3) (jrec=? x y))))))
+
+(define (amap-jrec-index arr n k)
+  (let ((d (jrec-desc k)))
+    (let lp ((i 0))
+      (if (fx>=? i n)
+          -1
+          (let ((x (vector-ref arr i)))
+            (cond
+              ((eq? x k) i)
+              ((if (and (jrec? x) (eq? d (jrec-desc x)))
+                   (jrec-same-type=? x k)
+                   (jolt=2 x k))
+               i)
+              (else (lp (fx+ i 2)))))))))
+
 (define (jrec-equiv=? a b)
-  (let ((ia (and (jrec? a) (jrdesc-ifc-of a))))
+  (let ((ia (and (jrec? a) (jrdesc-ifc/i a))))
     (if (and ia (vector-ref ia 14) (jrec? b))
         (and (or (eq? (jrec-desc a) (jrec-desc b)) (jrec-record? b))
              (jrec=? a b))
@@ -1237,13 +1259,15 @@
                           (loop (jolt-next s)))))))
          (else #f))))
     ((vector-ref (vector-ref ix 12) 0) =>
-     (lambda (m) (if (jolt-truthy? (jolt-invoke m x o)) #t #f)))
+     (lambda (m)
+       (if (jolt-truthy? (jolt-site-kept (m x o))) #t #f)))
     (else (jrec-equals x ix o io))))
 
 (define (jrec-equals x ix o io)
   (cond
     ((vector-ref (vector-ref ix 12) 1) =>
-     (lambda (m) (if (jolt-truthy? (jolt-invoke m x o)) #t #f)))
+     (lambda (m)
+       (if (jolt-truthy? (jolt-site-kept (m x o))) #t #f)))
     ((vector-ref ix 3) (and io (vector-ref io 3) (jrec=? x o)))
     (else (eq? x o))))
 
@@ -1252,19 +1276,16 @@
   jrec-equiv=?)
 
 (define (jrec-hasheq-slow x)
-  (cond
-    ((jrec-plain? x)
-     (let ((h (jrec-hash x))) (jrec-hasheq-set! x h) h))
-    ((jrec-cl x "hasheq") =>
-     (lambda (m) (call-declared-hash m x)))
-    ((jrec-cl x "hashCode") =>
-     (lambda (m) (call-declared-hash m x)))
-    ((jrec-record? x)
-     (let ((h (jrec-hash x))) (jrec-hasheq-set! x h) h))
-    (else
-     (let ((h (jolt-identity-hasheq x)))
-       (jrec-hasheq-set! x h)
-       h))))
+  (let ((ifc (jrdesc-ifc/i x)))
+    (cond
+      ((vector-ref (vector-ref ifc 12) 6) =>
+       (lambda (m) (declared-hash-int (jolt-site-kept (m x)))))
+      (else
+       (let ((h (if (vector-ref ifc 3)
+                    (jrec-hash x)
+                    (jolt-identity-hasheq x))))
+         (jrec-hasheq-set! x h)
+         h)))))
 
 (define (jrec-hasheq-fast x)
   (let ((h (jrec-hasheq x)))
@@ -1289,6 +1310,18 @@
 (define-syntax jrdesc-ifc-epoch
   (syntax-rules ()
     ((_) (fx+ jch-graph-epoch jolt-proto-epoch))))
+
+(define (jrec-equality-method m)
+  (cond
+    ((not m) #f)
+    ((proc-accepts? m 2) m)
+    (else (lambda (x o) (jolt-invoke m x o)))))
+
+(define (jrec-unary-method m)
+  (cond
+    ((not m) #f)
+    ((proc-accepts? m 1) m)
+    (else (lambda (x) (jolt-invoke m x)))))
 
 (define (jrdesc-derive-ifc d record?)
   (let ((tag (jrdesc-tag d))
@@ -1319,7 +1352,9 @@
       (make-weak-eq-hashtable) (make-weak-eq-hashtable)
       (make-weak-eq-hashtable)
       (let ((equiv (find-method-any-protocol rtag "equiv")))
-        (vector equiv (find-method-any-protocol rtag "equals")
+        (vector (jrec-equality-method equiv)
+          (jrec-equality-method
+            (find-method-any-protocol rtag "equals"))
           (and (or record?
                    equiv
                    (jch-isa? tag "clojure.lang.IPersistentCollection"))
@@ -1332,7 +1367,18 @@
                (or (not (jch-isa? tag "clojure.lang.IPersistentMap"))
                    (jch-isa? tag "clojure.lang.MapEquivalence"))
                #t)
-          (and (jch-isa? tag "java.util.Set") #t)))
+          (and (jch-isa? tag "java.util.Set") #t)
+          (jrec-unary-method
+            (or (find-method-any-protocol rtag "hasheq")
+                (find-method-any-protocol rtag "hashCode")))
+          (jrec-unary-method (find-method-any-protocol rtag "seq"))
+          (jrec-unary-method (find-method-any-protocol rtag "peek"))
+          (jrec-unary-method (find-method-any-protocol rtag "pop"))
+          (let ((m (find-method-any-protocol rtag "assoc")))
+            (cond
+              ((not m) #f)
+              ((proc-accepts? m 3) m)
+              (else (lambda (x k v) (jolt-invoke m x k v)))))))
       (make-weak-eq-hashtable)
       (and record?
            (not (jch-isa? tag "java.lang.CharSequence"))
@@ -1356,20 +1402,31 @@
 
 (define jrdesc-ifc-last (cons #f #f))
 
+(define jrdesc-ifc-prev jrdesc-ifc-last)
+
 (define (jrdesc-ifc-of x)
-  (let ((d (jrec-desc x)) (l jrdesc-ifc-last))
-    (if (and (eq? (car l) d)
-             (fx=? (vector-ref (cdr l) 0) (jrdesc-ifc-epoch)))
-        (cdr l)
-        (let ((c (jrdesc-ifc d)))
-          (if (and c (fx=? (vector-ref c 0) (jrdesc-ifc-epoch)))
-              (begin (set! jrdesc-ifc-last (cons d c)) c)
-              (let ((fresh (jrdesc-derive-ifc
-                             d
-                             (jrec-record?-uncached x))))
-                (jrdesc-ifc-set! d fresh)
-                (set! jrdesc-ifc-last (cons d fresh))
-                fresh))))))
+  (let ((d (jrec-desc x))
+        (l jrdesc-ifc-last)
+        (p jrdesc-ifc-prev))
+    (cond
+      ((and (eq? (car l) d)
+            (fx=? (vector-ref (cdr l) 0) (jrdesc-ifc-epoch)))
+       (cdr l))
+      ((and (eq? (car p) d)
+            (fx=? (vector-ref (cdr p) 0) (jrdesc-ifc-epoch)))
+       (cdr p))
+      (else
+       (let* ((c (jrdesc-ifc d))
+              (v (if (and c (fx=? (vector-ref c 0) (jrdesc-ifc-epoch)))
+                     c
+                     (let ((fresh (jrdesc-derive-ifc
+                                    d
+                                    (jrec-record?-uncached x))))
+                       (jrdesc-ifc-set! d fresh)
+                       fresh))))
+         (set! jrdesc-ifc-prev l)
+         (set! jrdesc-ifc-last (cons d v))
+         v)))))
 
 (define jrec-map-method-names
   '("count" "containsKey" "contains" "assoc" "assocEx" "without"
@@ -1380,7 +1437,7 @@
     "containsValue" "keySet" "values" "entrySet"))
 
 (define (jrec-plain? x)
-  (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 14)))
+  (and (jrec? x) (vector-ref (jrdesc-ifc/i x) 14)))
 
 (define-syntax jrec-iobj/i
   (syntax-rules ()
@@ -1652,10 +1709,10 @@
 (define %r-jolt-assoc1 jolt-assoc1)
 
 (define (jrec-assoc1 coll k v)
-  (let ((ifc (jrdesc-ifc-of coll)))
+  (let ((ifc (jrdesc-ifc/i coll)))
     (cond
-      ((and (not (vector-ref ifc 14)) (jrec-cl coll "assoc")) =>
-       (lambda (m) (jolt-invoke m coll k v)))
+      ((vector-ref (vector-ref ifc 12) 10) =>
+       (lambda (m) (m coll k v)))
       ((not (jrec-record? coll)) (%r-jolt-assoc1 coll k v))
       (else
        (let ((i (and (keyword? k) (jrec-field-index coll k))))
@@ -2047,15 +2104,17 @@
         (self-iseq-abstract-first x))))
 
 (define (self-seq-arm x)
-  (let ((r (jolt-invoke (self-iseq-method x "seq") x)))
+  (let ((r (if (jrec? x)
+               (jolt-site-kept ((jrec-seq-method x) x))
+               (jolt-invoke (self-iseq-method x "seq") x))))
     (cond
       ((jolt-nil? r) jolt-nil)
       ((self-iseq? r) r)
       (else (jolt-seq r)))))
 
-(register-seq-arm!
-  (lambda (x) (jrec-cl x "seq"))
-  self-seq-arm)
+(define (jrec-seq-method x)
+  (and (jrec? x)
+       (vector-ref (vector-ref (jrdesc-ifc/i x) 12) 7)))
 
 (register-conj-arm!
   (lambda (coll) (jrec-cl coll "cons"))
@@ -2069,17 +2128,14 @@
          (not (jrec-cl coll "cons"))))
   jrec-plain-conj)
 
-(register-empty-arm!
-  (lambda (coll)
-    (and (jrec-collection? coll) (not (jrec-plain? coll))))
-  (lambda (coll) (jolt-nil? (jolt-seq coll))))
-
 (define %r-jolt-peek jolt-peek)
 
 (set! jolt-peek
   (lambda (coll)
     (cond
-      ((jrec-cl coll "peek") => (lambda (m) (jolt-invoke m coll)))
+      ((and (jrec? coll)
+            (vector-ref (vector-ref (jrdesc-ifc/i coll) 12) 8)) =>
+       (lambda (m) (m coll)))
       (else (%r-jolt-peek coll)))))
 
 (define %r-jolt-pop jolt-pop)
@@ -2087,7 +2143,9 @@
 (set! jolt-pop
   (lambda (coll)
     (cond
-      ((jrec-cl coll "pop") => (lambda (m) (jolt-invoke m coll)))
+      ((and (jrec? coll)
+            (vector-ref (vector-ref (jrdesc-ifc/i coll) 12) 9)) =>
+       (lambda (m) (m coll)))
       (else (%r-jolt-pop coll)))))
 
 (define jrec-enum-constant? (lambda (x) #f))

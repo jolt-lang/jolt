@@ -514,7 +514,7 @@
 ;; in the same letrec*, so each fn the form makes has its own.
 (defn- bind-named-fn [node lambda qname fnsrc-nm src-ns reg me]
   (let [m (munge-name (:name node))
-        ret (if reg (str "(jolt-register-variadic! " reg " " m ")") m)
+        ret (if reg (str "(jolt-register-variadic-literal! " reg " " m ")") m)
         mb (if me (str " (" me " #f)") "")]
     (cond
       qname
@@ -551,13 +551,13 @@
   (cond
     (and (not fnsrc-nm) anon-label)
     (str "(let ((" anon-label " " lambda ")) "
-         "(jolt-register-variadic! " variadic-fixed " " anon-label "))")
+         "(jolt-register-variadic-literal! " variadic-fixed " " anon-label "))")
     (not fnsrc-nm) lambda
     :else
     (register-fn-literal node fnsrc-nm src-ns
                          (if variadic-fixed
                            (str "(letrec ((" fnsrc-nm " " lambda ")) "
-                                "(jolt-register-variadic! " variadic-fixed " " fnsrc-nm "))")
+                                "(jolt-register-variadic-literal! " variadic-fixed " " fnsrc-nm "))")
                            (str "(letrec ((" fnsrc-nm " " lambda ")) " fnsrc-nm ")")))))
 
 ;; A lowering that must run one step of a literal's body in a procedure of its
@@ -614,8 +614,8 @@
 ;; unnamed, which silently unmaps its native backtrace frame from the source
 ;; registry (build-smoke's app.core/-main frame). So register AFTER the binding,
 ;; in the letrec body, where the name survives:
-;;   (letrec ((m (lambda …))) (jolt-register-variadic! N m))   name = m
-;;   (letrec ((m (jolt-register-variadic! N (lambda …)))) m)   name = #f
+;;   (letrec ((m (lambda …))) (jolt-register-variadic-literal! N m))   name = m
+;;   (letrec ((m (jolt-register-variadic-literal! N (lambda …)))) m)   name = #f
 ;; An ANONYMOUS fn has no binding of its own — it is emitted bare so the
 ;; enclosing (define jv$ns/name …) names it — so its def registers the sibling
 ;; call instead (emit-def-cached), and *variadic-reg-suppressed?* tells this fn

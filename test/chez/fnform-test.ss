@@ -90,6 +90,41 @@
 (ok "captured calls" (eqv? ((var-deref "app" "captured") 7) 17))
 (ok "shadowed calls" (eqv? ((var-deref "app" "shadowed") 2) 101))
 
+;; A compiled literal has one variadic arity across all its closures. The
+;; mask alone cannot tell [x] + [x y & more] apart from [x & more].
+(jolt-eval "(defn make-rest [v]
+              (fn ([x] (+ x v)) ([x y & more] [v x y (first more)])))" "app")
+(let* ((factory (var-deref "app" "make-rest")) (a (factory 1)) (b (factory 2)))
+  (ok "distinct captures share code, not a closure"
+      (and (not (eq? a b)) (eq? (sa-procedure-code a) (sa-procedure-code b))
+           (not (hashtable-contains? variadic-fixed-arity-tbl a))
+           (not (hashtable-contains? variadic-fixed-arity-tbl b))))
+  (collect)
+  (ok "live closures keep their code's arity through GC"
+      (and (eqv? 2 (variadic-fixed-arity-of a)) (eqv? 2 (variadic-fixed-arity-of b))
+           (eqv? 4 (jolt-apply a (jolt-vector 3)))
+           (equal? '(2 3 4 5) (jvec->list (jolt-apply b (jolt-vector 3 4 5)))))))
+(ok "apply hands the variadic arity a lazy rest"
+    (equal? '(9 1 2 3)
+            (jvec->list
+              (jolt-eval "(apply (make-rest 9) 1 2
+                            (lazy-seq (cons 3 (cons 4 (lazy-seq (throw (Exception. \"too far\")))))))" "app"))))
+(ok "apply passes short and long prefixes in order, with the rest intact"
+    (jolt-eval "(every? #(= [1 2 3 4 5 6] (apply % 1 [2 3 4 5 6]))
+                  [(fn [& r] r)
+                   (fn [x & r] (cons x r))
+                   (fn [x y & r] (concat [x y] r))
+                   (fn [x y z & r] (concat [x y z] r))
+                   (fn [x y z w & r] (concat [x y z w] r))])" "app"))
+;; Hand-written wrappers may have the same code but different fixed counts.
+(let* ((factory (lambda (x) (lambda args (cons x args))))
+       (a (factory 1)) (b (factory 2)) (c (factory 3)))
+  (jolt-register-variadic! 0 a)
+  (jolt-register-variadic! 2 b)
+  (ok "per-instance registrations stay separate"
+      (and (eqv? (variadic-fixed-arity-of a) 0) (eqv? (variadic-fixed-arity-of b) 2)
+           (not (variadic-fixed-arity-of c)))))
+
 ;; --- clojure.core's own literals are registered too ---
 ;; They used to be excluded, so the seed prelude would stay byte-identical across
 ;; a mint -- and the consequence was that a closure core made (partial, comp, a
