@@ -531,6 +531,9 @@
                   ;; and an arity error or (str mapv) names those
                   (cons "mapv" core-mapv)
                   (cons "group-by" core-group-by)
+                  (cons "some" core-some)
+                  (cons "qualified-keyword?" jolt-qualified-keyword?)
+                  (cons "qualified-ident?" jolt-qualified-ident?)
                   ;; the op registry's alength (natives-array.ss): value-position
                   ;; alength compiles to it, so an image needs its name
                   (cons "alength" jolt-alength)

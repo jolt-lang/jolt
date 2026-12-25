@@ -162,7 +162,14 @@
 ;; clojure.lang.LazilyPersistentVector/createOwning: build a vector from an array
 ;; (malli's -vmap fills an object-array then hands it over). jolt has no array
 ;; ownership transfer, so copy the array's elements into a persistent vector.
-(define (lpv-create-owning arr) (jolt-vec arr))
+(define (lpv-create-owning arr)
+  (let ((v (ref-array-backing arr)))
+    (if v
+        (let ((n (vector-length v)))
+          (cond ((fxzero? n) empty-pvec)
+                ((fx<=? n pv-width) (mk-pvec n pv-bits pv-empty-node (sa-vector-copy v) #f))
+                (else (make-pvec v))))
+        (jolt-vec arr))))
 (register-class-statics! "LazilyPersistentVector" (list (cons "createOwning" lpv-create-owning)))
 (register-class-statics! "clojure.lang.LazilyPersistentVector" (list (cons "createOwning" lpv-create-owning)))
 
@@ -182,14 +189,40 @@
       (let loop ((i i) (m (amap-slots->pmap (sa-subvector slots 0 i))))
         (if (fx=? i n) m
             (loop (fx+ i 2) (pam-checked-assoc m (vector-ref slots i) (vector-ref slots (fx+ i 1)))))))
-    (let loop ((i 0))
-      (if (fx=? i n)
-          (amap-slots->pmap slots)
-          (let ((k (vector-ref slots i)))
-            (cond ((not (pmap-array-keep? (fxsra i 1) k)) (finish i))
-                  ((not (or (stable-hamt-key? k) (string? k) (symbol-t? k))) (finish i))
-                  ((fx>=? (amap-index slots i k) 0) (pam-duplicate-key k))
-                  (else (loop (fx+ i 2)))))))))
+    (define (gen-loop i)
+      (let loop ((i i))
+        (if (fx=? i n)
+            (amap-slots->pmap slots)
+            (let ((k (sa-uvector-ref slots i)))
+              (cond ((not (pmap-array-keep? (fxsra i 1) k)) (finish i))
+                    ((not (or (stable-hamt-key? k) (string? k) (symbol-t? k))) (finish i))
+                    ((fx>=? (amap-index slots i k) 0) (pam-duplicate-key k))
+                    (else (loop (fx+ i 2))))))))
+    ;; For > 8 pairs starting with a keyword, avoid O(n^2) amap-index scans
+    ;; using a 512-bit (64-byte) untraced bloom filter over keyword-t-khash.
+    ;; Only a set bloom bit falls back to amap-index for exact duplicate check.
+    (if (and (fx>? n 16) (keyword-t? (sa-uvector-ref slots 0)))
+        (let ((bv (make-bytevector 64 0)))
+          (let loop ((i 0))
+            (if (fx=? i n)
+                (amap-slots->pmap slots)
+                (let ((k (sa-uvector-ref slots i)))
+                  (cond
+                    ((not (keyword-t? k)) (if (fx<? i 16) (gen-loop i) (finish i)))
+                    ((fx>=? (fxsra i 1) array-map-limit-kw) (finish i))
+                    (else
+                     (let* ((h (keyword-t-khash k))
+                            (bi (fxand (fxsrl h 3) 63))
+                            (mask (fxsll 1 (fxand h 7)))
+                            (b (bytevector-u8-ref bv bi)))
+                       (if (not (fxzero? (fxand b mask)))
+                           (if (fx>=? (amap-index slots i k) 0)
+                               (pam-duplicate-key k)
+                               (loop (fx+ i 2)))
+                           (begin
+                             (bytevector-u8-set! bv bi (fxior b mask))
+                             (loop (fx+ i 2)))))))))))
+        (gen-loop 0))))
 (define (pam-create-with-check arr)
   (let ((v (ref-array-backing arr)))
     (cond ((and v (fxzero? (vector-length v))) empty-pmap)

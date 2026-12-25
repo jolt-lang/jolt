@@ -1261,8 +1261,13 @@
 ;; Constructors: () | (capacity) | (capacity load-factor) [sizing args ignored] |
 ;; (Map m) [copy]. Enough of the Map surface for libraries that build a fast lookup
 ;; (malli's fast-registry: (doto (HashMap. 1024 0.25) (.putAll m)) then .get).
-(define (hm-hash k) (let ((h (jolt-hash k)))
-                      (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF)))
+(define (hm-hash k)
+  ;; A keyword already holds its signed 32-bit hasheq. Keep the same
+  ;; nonnegative hash as the general path (also used for iteration order).
+  (if (keyword-t? k)
+      (fxand (fxabs (keyword-t-khash k)) #x3FFFFFFF)
+      (let ((h (jolt-hash k)))
+        (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF))))
 ;; The family's key equality. Chez calls a table's equivalence with the STORED
 ;; key first; the JDK's HashMap, LinkedHashMap, HashSet, WeakHashMap,
 ;; ConcurrentHashMap and Map.of/Set.of all test `k == key || key.equals(k)`,

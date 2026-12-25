@@ -5759,6 +5759,21 @@
   {:suite "delay" :label "concurrent readers see one evaluation and the same cached result"
    :expr "(let [runs (atom 0) started (promise) finish (promise) d (delay (swap! runs inc) (deliver started true) @finish) a (future @d) _ @started b (future @d)] (deliver finish :ok) [@a @b @runs])"
    :expected "[:ok :ok 1]"}
+  {:suite "array-seq" :label "object-array numeric sizes retain signed int narrowing"
+   :expr "[(alength (object-array 4294967297)) (try (object-array 4294967295) :ok (catch NegativeArraySizeException _ :negative))]"
+   :expected "[1 :negative]"}
+  {:suite "array-seq" :label "createOwning snapshots short and multi-leaf reference arrays"
+   :expr "(mapv (fn [n] (let [src (vec (range n)) a (object-array src) v (clojure.lang.LazilyPersistentVector/createOwning a)] (when (pos? n) (aset a (dec n) :changed)) (= src v))) [0 1 2 3 4 31 32 33 65])"
+   :expected "[true true true true true true true true true]"}
+  {:suite "some" :label "some fast path handles nil, short/long pvecs, lazy seqs, lists, and keyword/map predicates"
+   :expr "[(some even? nil) (some even? []) (some even? [1 3 4 5]) (some #{35} (vec (range 50))) (some :a [{:b 1} {:a 7} {:a 9}]) (some (fn [x] (when (> x 3) x)) (range)) (some {:k :hit} (list :a :k :b))]"
+   :expected "[nil nil true 35 7 4 :hit]"}
+  {:suite "qualified-pred" :label "qualified-keyword? and qualified-ident? match keywords, symbols, and non-idents"
+   :expr "[(mapv qualified-keyword? [:a :ns/a 'a 'ns/a \"a\" nil 1]) (mapv qualified-ident? [:a :ns/a 'a 'ns/a \"a\" nil 1])]"
+   :expected "[[false true false false false false false] [false true false true false false false]]"}
+  {:suite "checked-map" :label "createWithCheck detects duplicates across wide keyword maps (bloom path) and mixed-key promotion"
+   :expr "(let [ks (mapv #(keyword (str \"f\" %)) (range 64)) dup-end (object-array (conj (vec (mapcat (fn [k] [k 1]) ks)) :f0 2)) dup-mid (object-array (mapcat (fn [i] [(keyword (str \"f\" (if (= i 33) 5 i))) i]) (range 40))) mixed-early (object-array (into [:a 1 :b 2 3 :c] (mapcat (fn [i] [(keyword (str \"k\" i)) i]) (range 10)))) mixed-late (object-array (into (vec (mapcat (fn [i] [(keyword (str \"k\" i)) i]) (range 9))) [99 :v]))] [(try (clojure.lang.PersistentArrayMap/createWithCheck dup-end) :ok (catch IllegalArgumentException e (ex-message e))) (try (clojure.lang.PersistentArrayMap/createWithCheck dup-mid) :ok (catch IllegalArgumentException e (ex-message e))) (count (clojure.lang.PersistentArrayMap/createWithCheck mixed-early)) (count (clojure.lang.PersistentArrayMap/createWithCheck mixed-late))])"
+   :expected "[\"Duplicate key: :f0\" \"Duplicate key: :f5\" 13 10]"}
  ;; the gate preloads jolt.deps (run-unit.ss); what one row leaves in its atoms
  ;; must not reach the next
  {:suite "harness" :label "a row may change a preloaded namespace's atom" :expr "(require 'jolt.deps) (count (swap! @#'jolt.deps/installed-provides conj :left-behind))" :expected "1"}

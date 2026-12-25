@@ -274,6 +274,8 @@ protocol-methods
 proxy-super-call
 publish-loader-artifact!
 push-binding1!
+qualified-ident?
+qualified-keyword?
 rational-type?
 rbt-assoc
 rbt-assoc-all
@@ -343,6 +345,7 @@ sh
 sh-out
 site-const-salt
 slice
+some
 sort-by
 sorted-cmp
 sorted-cmp-fn

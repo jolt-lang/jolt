@@ -81,6 +81,14 @@
                                          (jolt-null-invoke "clojure.lang.Named.getNamespace()" "x"))))))
     (if (or (jolt-nil? ns) (not ns) (eq? ns '())) jolt-nil ns)))
 
+(define (jolt-qualified-keyword? x) (and (keyword-t? x) (string? (keyword-t-ns x))))
+(define (jolt-qualified-ident? x)
+  (cond ((keyword-t? x) (string? (keyword-t-ns x)))
+        ((symbol-t? x) (string? (symbol-t-ns x)))
+        (else #f)))
+(def-var! "jolt.host" "qualified-keyword?" jolt-qualified-keyword?)
+(def-var! "jolt.host" "qualified-ident?" jolt-qualified-ident?)
+
 (def-var! "clojure.core" "nil?" jolt-nil?-fn)
 (def-var! "clojure.core" "number?" jolt-number?)
 (def-var! "clojure.core" "string?" jolt-string?)
