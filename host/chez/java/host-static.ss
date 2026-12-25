@@ -1779,14 +1779,16 @@
              (let ((r ((cdar as) obj name rest)))
                (if (eq? r 'pass) (loop (cdr as)) r))))))
       (record-method-dispatch obj name (apply jolt-vector argl))))
+(define record-method-resolver-arms #f) ; initialized by rt.ss after loading built-in arms
 ;; A deftype or defrecord receiver: (.m x) on one resolves, once the arms ahead
 ;; of the dot-form arm have passed, to the method its type declares (dot-forms.ss
 ;; dotform-method-arm, jrec-method-arity), so the site keeps that one too: #(desc proc arms epoch),
 ;; hit on the same descriptor, the same arm list and the same type-interface
 ;; epoch (jrdesc-ifc-epoch, which an extension of the type or its protocols
 ;; bumps). It was the full by-name walk, with an argument vector, on every call
-;; (~220 ns for a method the JVM calls through an interface). hashCode and hasheq
-;; keep the walk: invoke-declared-method coerces their answer.
+;; (~220 ns for a method the JVM calls through an interface). For hashCode and
+;; hasheq the site keeps the int conversion with the call, as invoke-declared-method
+;; does. The method in the type's registry is still the original procedure.
 (define-syntax jrec-site-hit
   (syntax-rules ()
     ((_ site obj)
@@ -1797,13 +1799,16 @@
             (fx=? (vector-ref c 3) (jrdesc-ifc-epoch))
             (vector-ref c 1))))))
 (define (jrec-site-miss site obj name argl)
-  (let ((arms method-dispatch-arms) (epoch (jrdesc-ifc-epoch)))
+  (let ((arms method-dispatch-arms) (epoch (jrdesc-ifc-epoch))
+        (hash? (declared-hash-method? name)))
     ;; A dashed name with no arguments is a field read, which dotform-method-arm
     ;; answers ahead of any declared method of that name. The emitter never
     ;; sends one here (interop.clj host-site-emit), but the site must not cache
     ;; a method for it if a caller ever does.
     (if (or (fx=? (caar arms) arm-priority-user-override)
-            (string=? name "hashCode") (string=? name "hasheq")
+            ;; Only the no-arg hash methods narrow. A later arm can answer
+            ;; for one instance and pass on another of the same type.
+            (and hash? (or (pair? argl) (not (eq? arms record-method-resolver-arms))))
             (and (null? argl) (fx>? (string-length name) 1) (char=? (string-ref name 0) #\-)))
         (record-method-dispatch obj name (apply jolt-vector argl))
         (let loop ((as arms))
@@ -1818,8 +1823,12 @@
                   (jrec-method-arity obj name (fx+ 1 (length argl))))
              => (lambda (f)
                   (if (procedure? f)
-                      (begin (set-box! site (vector (jrec-desc obj) f arms epoch))
-                             (apply f obj argl))
+                      (let ((call (if hash?
+                                      (let ((m (jrec-nullary-invoker f)))
+                                        (lambda (x) (declared-hash-int (m x))))
+                                      f)))
+                        (set-box! site (vector (jrec-desc obj) call arms epoch))
+                        (apply call obj argl))
                       (record-method-dispatch obj name (apply jolt-vector argl)))))
             (else
              (let ((r ((cdar as) obj name (apply jolt-vector argl))))
@@ -1833,7 +1842,6 @@
 ;; only the arm list from the end of runtime boot permits a resolver. An arm
 ;; registration also invalidates any existing hit by replacing that list.
 (define record-method-resolvers '())   ; ((rtd . resolver) ...)
-(define record-method-resolver-arms #f) ; initialized by rt.ss after loading built-in arms
 (define (register-record-method-resolver! rtd resolver)
   (set! record-method-resolvers (cons (cons rtd resolver) record-method-resolvers)))
 (define-syntax rec-site-hit
@@ -1927,7 +1935,9 @@
           (else #f))))
 (register-record-method-resolver! (record-type-descriptor pvec)
   (lambda (name n)
-    (cond ((string=? name "iterator") (and (fx=? n 0) rd-collection-iterator))
+    (cond ((string=? name "count") (and (fx=? n 0) jolt-count))
+          ((string=? name "nth") (and (or (fx=? n 1) (fx=? n 2)) jolt-nth))
+          ((string=? name "iterator") (and (fx=? n 0) rd-collection-iterator))
           ((string=? name "cons") (and (fx=? n 1) jolt-conj2))
           (else #f))))
 (let ((iter-resolver (lambda (name n)

@@ -1344,7 +1344,15 @@
             (w (find-method-any-protocol rtag "withMeta")))
         (and (or m w) (cons m w)))
       (or record?
-          (not (hashtable-ref chez-deftype-tag-set tag #f))))))
+          (not (hashtable-ref chez-deftype-tag-set tag #f)))
+      (jrec-nullary-invoker
+        (find-method-any-protocol-arity rtag "toString" 1)))))
+
+(define (jrec-nullary-invoker f)
+  (cond
+    ((not f) #f)
+    ((proc-accepts? f 1) f)
+    (else (lambda (x) (jolt-invoke f x)))))
 
 (define jrdesc-ifc-last (cons #f #f))
 
@@ -5304,23 +5312,24 @@
         (jolt-class obj)
         'pass)))
 
+(define (declared-hash-method? name)
+  (or (string=? name "hashCode") (string=? name "hasheq")))
+
 (define (invoke-declared-method f obj name rest)
-  (if (and (null? rest)
-           (or (string=? name "hashCode") (string=? name "hasheq")))
+  (if (and (null? rest) (declared-hash-method? name))
       (call-declared-hash f obj)
       (apply jolt-invoke f obj rest)))
 
 (set-str-tostring-hook!
   (lambda (v)
     (cond
-      ((and (jrec? v)
-            (find-method-any-protocol-arity (jrec-rtag v) "toString" 1)) =>
+      ((and (jrec? v) (vector-ref (jrdesc-ifc/i v) 18)) =>
        (lambda (f)
          (if (fx=?
                (caar method-dispatch-arms)
                arm-priority-user-override)
              (record-method-dispatch v "toString" jolt-nil)
-             (jolt-invoke f v))))
+             (f v))))
       (else #f))))
 
 (define-record-type jreify
