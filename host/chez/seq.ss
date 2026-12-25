@@ -3717,15 +3717,36 @@
     (if (null? fixed) t (append fixed t))))
 ;; A procedure called with every argument, arity-checked as jolt-invoke does.
 (define (apply-proc-eager f fixed tail)
-  ;; Two arguments in a reference array are common for query predicates.
-  ;; Keep the arity check but skip the ArraySeq and argument list.
-  (let ((a (and (null? fixed) (ref-array-backing tail))))
-    (if (and a (fx=? (vector-length a) 2))
-        (jolt-invoke f (vector-ref a 0) (vector-ref a 1))
-        (let* ((args (apply-arg-list fixed tail)) (n (length args)))
-          (unless (fxlogbit? n (procedure-arity-mask f))
-            (jolt-proc-arity-error f n))
-          (apply f args)))))
+  (cond
+    ;; A short vector is entirely in its tail. Spread it just like a direct
+    ;; call, skipping the argument list and second traversal for its length.
+    ;; Registered variadics with a nonempty rest already took the lazy path.
+    ((and (null? fixed) (pvec? tail) (fx<=? (pvec-cnt tail) 8)
+          (fx=? (pvec-cnt tail) (vector-length (pvec-tail tail))))
+     (let ((n (pvec-cnt tail)) (v (pvec-tail tail)))
+       (define (arg i) (vector-ref v i))
+       (unless (fxlogbit? n (procedure-arity-mask f))
+         (jolt-proc-arity-error f n))
+       (case n
+         ((0) (f))
+         ((1) (f (arg 0)))
+         ((2) (f (arg 0) (arg 1)))
+         ((3) (f (arg 0) (arg 1) (arg 2)))
+         ((4) (f (arg 0) (arg 1) (arg 2) (arg 3)))
+         ((5) (f (arg 0) (arg 1) (arg 2) (arg 3) (arg 4)))
+         ((6) (f (arg 0) (arg 1) (arg 2) (arg 3) (arg 4) (arg 5)))
+         ((7) (f (arg 0) (arg 1) (arg 2) (arg 3) (arg 4) (arg 5) (arg 6)))
+         ((8) (f (arg 0) (arg 1) (arg 2) (arg 3) (arg 4) (arg 5) (arg 6) (arg 7))))))
+    (else
+     ;; Two arguments in a reference array are common for query predicates.
+     ;; Keep the arity check but skip the ArraySeq and argument list.
+     (let ((a (and (null? fixed) (ref-array-backing tail))))
+       (if (and a (fx=? (vector-length a) 2))
+           (jolt-invoke f (vector-ref a 0) (vector-ref a 1))
+           (let* ((args (apply-arg-list fixed tail)) (n (length args)))
+             (unless (fxlogbit? n (procedure-arity-mask f))
+               (jolt-proc-arity-error f n))
+             (apply f args)))))))
 (define (jolt-apply* f fixed tail)
   (let ((v (and (procedure? f) (variadic-fixed-arity-of f))))
     (cond
