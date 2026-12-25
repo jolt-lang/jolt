@@ -46,6 +46,7 @@ class-value?
 comparator->cmp
 compare-refuse
 compile-ns
+compiler-loaded?
 condition-message
 content-key
 counted?

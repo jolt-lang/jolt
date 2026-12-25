@@ -4746,6 +4746,7 @@
   (list (cons "INSTANCE" tm-natural-order)))
 (load "host/chez/java/linked-hash.ss")          ; LinkedHashMap / LinkedHashSet
 (load "host/chez/java/host-static-classes.ss")  ; instantiable host object classes
+(lazy-load "host/chez/java/host-static-classes-extra.ss")
 ;; jolt.host/class-names and all-classes (#1663): reads the tables loaded above.
 (lazy-load "host/chez/java/class-enum.ss")
 ;; clojure.math and the IEEE 754 bit patterns (dbl->bits, flt->bits, ...).
@@ -4836,6 +4837,7 @@
 ;; over Chez ports. After io.ss (extends its slurp/__close/reader-jhost?) and
 ;; natives-array.ss (the byte-array <-> bytevector bridge).
 (load "host/chez/java/io-streams.ss")
+(lazy-load "host/chez/java/io-streams-extra.ss")
 ;; java.util.Scanner, reading through any Reader or InputStream above.
 (lazy-load "host/chez/java/scanner.ss")
 
@@ -4913,6 +4915,7 @@
 ;; thread-local binding stack (dyn-binding.ss) into workers. pmap/pcalls/pvalues
 ;; (overlay, over `future`) light up once future-call exists here.
 (load "host/chez/java/concurrency.ss")
+(lazy-load "host/chez/java/concurrency-executors.ss")
 (lazy-load "host/chez/java/references.ss")  ; java.lang.ref references, queues, the collection wakeup
 (lazy-load "host/chez/java/cleaner.ss")
 ;; After concurrency.ss: take and poll wait as BlockingQueue.take does (ms->timeout).
