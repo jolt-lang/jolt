@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StringBuilder` and `String/valueOf` no longer send the function to the
   compiler.
 - **Protocol calls on built-in types** look their class tags up once instead of
-  hashing the class name per call. hiccup renders about 15% faster.
+  hashing the class name per call. hiccup renders in a third less time.
 - **A built binary starts 3-5 ms sooner and is 0.6 MB smaller.** It carried two
   copies of the host adapter and three of the lock and fiber code. Also,
   `java.text.Normalizer`, `java.lang.ref`, `Cleaner` and `call-cc` now load on
