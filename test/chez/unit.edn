@@ -1346,6 +1346,21 @@
   {:suite "javastatic" :expr "(let [r (java.io.PushbackReader. (java.io.StringReader. \"ab\"))] [(.read r) (.read r)])" :expected "[97 98]"}
   {:suite "javastatic" :expr "(let [r (PushbackReader. (StringReader. \"ab\")) a (.read r)] (.unread r a) [a (.read r) (.read r)])" :expected "[97 97 98]"}
   {:suite "javastatic" :expr "(let [r (PushbackReader. (StringReader. \"a\"))] (.unread r \\x) [(.read r) (.read r)])" :expected "[120 97]"}
+  {:suite "pushback-reader" :label "buffered prefix, split CRLF and a folded tail after a form"
+   :expr "(let [b (java.io.BufferedReader. (java.io.StringReader. \"x\\r\\n  [1\\r2]\\r\\nZ\") 4) r (clojure.lang.LineNumberingPushbackReader. b) pos (fn [] [(.getLineNumber r) (.getColumnNumber r) (.atLineStart r)])] [(.read r) (.read r) (pos) (read+string r) (pos) (.read r) (pos) (.read r) (pos) (.read r) (pos) (.read r) (pos)])"
+   :expected "[120 10 [2 1 true] [[1 2] \"[1\\n2]\"] [3 3 false] 10 [4 1 true] 90 [4 2 false] -1 [5 1 true] -1 [5 1 true]]"}
+  {:suite "pushback-reader" :label "a pushed newline counts once and BufferedReader's readLine can owe an LF"
+   :expr "(let [b (java.io.BufferedReader. (java.io.StringReader. \"a\\r\\n\\r\\n[42] :tail\") 2) a (.readLine b) r (clojure.lang.LineNumberingPushbackReader. b) c (.read r)] (.unread r c) [a c (read r) (.getLineNumber r) (.getColumnNumber r) (read r)])"
+   :expected "[\"a\" 10 [42] 2 5 :tail]"}
+  {:suite "pushback-reader" :label "form reads preserve marks on the inner reader and close it after a refill"
+   :expr "(let [b (java.io.BufferedReader. (java.io.StringReader. \"[42] :tail\") 2) r (clojure.lang.LineNumberingPushbackReader. b)] (.mark b 20) [(read r) (do (.reset b) (.readLine b)) (read r) (do (.close r) (try (.read b) (catch java.io.IOException _ :closed)))])"
+   :expected "[[42] \"[42] :tail\" :tail :closed]"}
+  {:suite "pushback-reader" :label "streamed EDN folds CRLF, handles an unmatched delimiter and keeps the next form"
+   :expr "(do (require 'clojure.edn 'clojure.java.io) (with-open [r (clojure.lang.LineNumberingPushbackReader. (clojure.java.io/reader (.getBytes \"\\r\\n\\\"x\\r\\ny\\rz\\\" ) 7\" \"UTF-8\")))] [(clojure.edn/read r) (.getLineNumber r) (.getColumnNumber r) (try (clojure.edn/read r) (catch Exception _ :bad)) (clojure.edn/read r) (clojure.edn/read {:eof :done} r)]))"
+   :expected "[\"x\\ny\\nz\" 4 3 :bad 7 :done]"}
+  {:suite "pushback-reader" :label "a form after BufferedReader.readLine skips its pending LF and resumes after an error"
+   :expr "(let [b (java.io.BufferedReader. (java.io.StringReader. \"a\\r\\n)\\r\\n  (x)\") 2) a (.readLine b) r (clojure.lang.LineNumberingPushbackReader. b)] [a (try (read r) (catch Exception _ :bad)) (.getLineNumber r) (meta (read r))])"
+   :expected "[\"a\" :bad 1 {:line 2, :column 3}]"}
   ;; PushbackReader.close() is in.close() — it closes the reader it WRAPS
   ;; (jolt-lang/jolt#1109). It was a no-op, so `with-open` over a PushbackReader —
   ;; the normal spelling, and the one clojure.core/read callers use — closed
@@ -5648,6 +5663,9 @@
   {:suite "dispatch-caches" :label "a fn against a scalar or a collection is never =, in either order"
    :expr "(let [f (fn [x] x)] [(= f 1) (= 1 f) (= f \"s\") (= f [1]) (= [1] f) (= {:a 1} f) (= f #{1}) (= f nil) (= f :k) (= f f) (= f 'a) (= f 1.5) (= [f] [f]) (contains? #{f 1} f) (get {f 1 \"f\" 2} f)])"
    :expected "[false false false false false false false false false true false false true true 1]"}
+  {:suite "pushback-reader" :label "a late read override on BufferedReader also supplies a form read"
+   :expr "(let [b (java.io.BufferedReader. (java.io.StringReader. \"X[1]\")) r (clojure.lang.LineNumberingPushbackReader. b) x (.read r) alt (java.io.StringReader. \"[2]\")] (jolt.host/extend-class! \"java.io.BufferedReader\" {:methods {\"read\" (fn [_] (.read alt))} :override true}) [x (read r)])"
+   :expected "[88 [2]]"}
   {:suite "pushback-reader" :label "readers over several kinds of reader, read in turn"
    :expr "(let [mk [#(java.io.StringReader. %) #(java.io.BufferedReader. (java.io.StringReader. %)) #(java.io.InputStreamReader. (java.io.ByteArrayInputStream. (.getBytes ^String % \"UTF-8\"))) #(java.io.PushbackReader. (java.io.StringReader. %)) (fn [_] (proxy [java.io.Reader] [] (read ([] 122) ([c o l] 0)) (close [])))] rs (mapv (fn [m] (java.io.PushbackReader. (m \"ab\"))) mk)] [(vec (for [_ (range 3)] (mapv #(.read ^java.io.PushbackReader %) rs))) (let [s (java.io.StringReader. \"x\") r (java.io.PushbackReader. s)] (.close s) (try (.read r) (catch java.io.IOException e (ex-message e)))) (let [r (java.io.PushbackReader. (java.io.StringReader. \"x\"))] (.close r) (try (.read r) (catch java.io.IOException e (ex-message e))))])"
    :expected "[[[97 97 97 97 122] [98 98 98 98 122] [-1 -1 -1 -1 122]] \"Stream closed\" \"Stream closed\"]"}

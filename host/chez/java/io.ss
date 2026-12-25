@@ -2858,31 +2858,25 @@
         (list->string (reverse acc))
         (loop (cdr ps) (cons (integer->char (jnum->exact (car ps))) acc)))))
 
-;; A line-numbering reader folds \r\n and a lone \r to one \n and counts a line
-;; for each, one character at a time (pbr-read-translated, then the pushback
-;; reader's own column in its read). A bulk drain has to leave exactly the state
-;; that loop would have: same text, same line and column, the same "a \n right
-;; after this \r is already counted" and end-of-input flags, and the same
-;; atLineStart pair. Reaching the end of S is not reading the end of input —
-;; pbr-fold-eof! is that.
-(define (pbr-fold-and-count! st s)
-  (let ((n (string-length s)))
-    (let loop ((i 0) (acc '()) (line (vector-ref st 3)) (col (vector-ref st 4))
-               (skip-lf (vector-ref st 5)) (pending (vector-ref st 9))
-               (als (vector-ref st 6)) (prev (vector-ref st 7)))
-      (if (fx>=? i n)
-          (begin (vector-set! st 3 line) (vector-set! st 4 col) (vector-set! st 5 skip-lf)
-                 (vector-set! st 9 pending) (vector-set! st 6 als) (vector-set! st 7 prev)
-                 (list->string (reverse acc)))
-          (let ((c (string-ref s i)))
-            (cond
-              ((and skip-lf (char=? c #\newline)) (loop (fx+ i 1) acc line col #f pending als prev))
-              ((or (char=? c #\return) (char=? c #\newline))
-               (loop (fx+ i 1) (cons #\newline acc) (fx+ line 1) 1 (char=? c #\return) #f #t als))
-              (else (loop (fx+ i 1) (cons c acc) line (fx+ col 1) #f #t #f als))))))))
+;; The \n after a \r already read belongs to that line ending. Fold CRLF
+;; before lone CR, and keep the input string itself for the usual LF text.
+(define (pbr-fold st s)
+  (let ((s (if (and (vector-ref st 5) (fx>? (string-length s) 0)
+                    (char=? (string-ref s 0) #\newline))
+               (substring s 1 (string-length s))
+               s)))
+    (if (fx<? (str-char-index s #\return 0) 0)
+        s
+        (str-replace-literal (str-replace-literal s "\r\n" "\n") "\r" "\n"))))
 
-;; pbr-fold-and-count!'s counting over s[a, b) with no folded copy built: what
-;; a read that parses the string in place needs, per form.
+;; A drain for slurp advances over the whole raw input. A form read needs
+;; only the folded text up front: it counts the consumed prefix after parsing.
+(define (pbr-fold-and-count! st s)
+  (let ((text (pbr-fold st s)))
+    (pbr-count! st s 0 (string-length s))
+    text))
+
+;; Advance as pbr-read-translated and the column update do over s[a, b).
 (define (pbr-count! st s a b)
   (let loop ((i a) (line (vector-ref st 3)) (col (vector-ref st 4))
              (skip-lf (vector-ref st 5)) (pending (vector-ref st 9))
@@ -3018,29 +3012,30 @@
                   (values (car pr) #t (if (pair? capture) (substring s i j) ""))))))
         (if (pushback-over-user-reader? r)
             (host-reader-read-incremental r edn? cb eof-error?)
-            (host-reader-read-drained r edn? cb eof-error?)))))
+            (host-reader-read-drained r edn? cb eof-error? (pair? capture))))))
 
 ;; The fallback: drain, read from the front, and put back what the read did not
-;; consume. Draining a line-numbering reader counts everything it drains, so the
-;; counters are put back first and then moved over only the consumed text. The
+;; consume. Draining through .read counts everything it drains, so restore the
+;; counters before advancing them over only the consumed text. The
 ;; drained text is already folded (no \r left in it), which is also why skip-lf
 ;; starts over; characters that came out of the pushback buffer were counted when
 ;; they were first read, so they move the column only.
-(define (host-reader-read-drained r edn? cb eof-error?)
+(define (host-reader-read-drained r edn? cb eof-error? capture?)
   (let* ((st (and (jhost? r) (pushback-reader-tag? (jhost-tag r)) (jhost-state r)))
          (lnst (and st (vector-ref st 2) st))
          (snap (and lnst (vector-copy lnst)))
          (npushed (if st (length (vector-ref st 1)) 0))
-         (s (drain-reader r))
+         (s (if (and st (zero? npushed)) (pbr-drain-form r st) (drain-reader r)))
          (end (string-length s)))
     (define (count-through! j)
       (when lnst
         (let ((p (fxmin npushed j)))
-          (let ((line (vector-ref lnst 3)) (pending (vector-ref lnst 9)))
-            (pbr-fold-and-count! lnst (substring s 0 p))
-            (vector-set! lnst 3 line)
-            (vector-set! lnst 9 pending))
-          (pbr-fold-and-count! lnst (substring s p j)))))
+          (when (fx>? p 0)
+            (let ((line (vector-ref lnst 3)) (pending (vector-ref lnst 9)))
+              (pbr-count! lnst s 0 p)
+              (vector-set! lnst 3 line)
+              (vector-set! lnst 9 pending)))
+          (pbr-count! lnst s p j))))
     (define (consume-all!)
       (count-through! end)
       (when lnst (pbr-fold-eof! lnst))
@@ -3063,7 +3058,7 @@
           (let ((j (cdr pr)))
             (count-through! j)
             (reader-refill! r (substring s j end))
-            (values (car pr) #t (substring s 0 j)))))))
+            (values (car pr) #t (if capture? (substring s 0 j) "")))))))
 
 ;; A pushback reader whose wrapped reader is the program's own -- a proxy/reify
 ;; java.io.Reader, or the adapter io/reader puts around one. Such a reader can
