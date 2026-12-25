@@ -267,4 +267,20 @@
   (gate-check "the site's name memo stays within its cap"
               (fx<=? (hashtable-size memo) reify-method-slot-memo-cap) #t))
 
+;; A hot protocol shim reaches the emitter as a bare fn* in script mode.
+;; Two sites using the same receiver type must not share their cache binding.
+(evals "(extend-type String SlotOrder (forward [_] 1) (reverse-order [_] 2))")
+(let* ((set-cache! (var-deref "jolt.backend-scheme" "set-var-cache!"))
+       (src "(fn* [x] [(clojure.core/protocol-dispatch1 \"user/SlotOrder\" \"forward\" x)
+                       (clojure.core/protocol-dispatch1 \"user/SlotOrder\" \"reverse-order\" x)])")
+       (_ (set-cache! #t))
+       (e (emit-top-form (analyze (make-analyze-ctx "user") (jolt-ce-read src))))
+       (f (run-emit e)))
+  (set-cache! #f)
+  (gate-check "bare protocol shim emits a PIC" (gate-sub? e "jolt-pic-add") #t)
+  (gate-check "independent String dispatch sites" (jolt-final-str (f "x")) "[1 2]")
+  (gate-check "warm String dispatch sites" (jolt-final-str (f "y")) "[1 2]")
+  (evals "(extend-type String SlotOrder (forward [_] 3) (reverse-order [_] 4))")
+  (gate-check "bare sites invalidate after extend-type" (jolt-final-str (f "x")) "[3 4]"))
+
 (gate-summary "pic")

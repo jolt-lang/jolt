@@ -673,10 +673,13 @@
                      proto (chez-str-lit (:proto node))
                      method (chez-str-lit (:method node))
                      apply-args (str/join " " (cons r (rest as)))]
-                 (if cells
-                   (let [c (fresh-label "_picv$")
+                 ;; On-demand compilation promotes a hot protocol fn as a bare
+                 ;; fn*, outside its def. It has a constant pool but no cache
+                 ;; cells. Give the PIC a private binding in that pool too.
+                 (if (or cells *const-pool*)
+                   (let [c (if cells (fresh-label "_picv$") (hoist-const-per-site "#f"))
                          scan (pic-scan-clauses v d)]
-                     (swap! cells conj c)
+                     (when cells (swap! cells conj c))
                      ;; hot path inlined: bind the receiver, the site's cache
                      ;; vector and the receiver's desc; then, if the epoch still
                      ;; matches, eq?-scan the cached descs and apply the hit impl
