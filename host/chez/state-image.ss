@@ -179,9 +179,13 @@
 ;; A field read that answers #f rather than escaping: an opaque or uninitialized
 ;; field must not abort a dump that is only trying to find what is in it.
 (define (image-record-field-ref f x)
-  (call/cc (lambda (k)
-             (with-exception-handler (lambda (e) (k #f))
-               (lambda () ((cdr f) x))))))
+  ;; A delay's lock belongs to the current process. An image taken inside
+  ;; locking must not capture the owner's thread or the wait queue.
+  (if (and (eq? (car f) 'monitor) (eq? (record-type-uid (record-rtd x)) 'jolt-monitored-delay-v1))
+      (vector #f #f 0 #f '() #f #f '())
+      (call/cc (lambda (k)
+                 (with-exception-handler (lambda (e) (k #f))
+                   (lambda () ((cdr f) x)))))))
 ;; A jrec's descriptor is its TYPE, not its value: every instance of the type
 ;; shares one, and it rides raw in the fasl (which is why its layout is frozen —
 ;; see make-jrdesc). Walking it would copy it per instance, giving each restored

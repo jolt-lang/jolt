@@ -5753,6 +5753,12 @@
   {:suite "image" :label "a reify written as its var keeps the metadata it carries, and nothing is left in the metadata side table"
    :expr "(do (require (quote [jolt.image :as im])) (def img-meta-reify (with-meta (reify clojure.lang.IDeref (deref [_] 7)) {:a 1})) (let [n (jolt.host/scheme-eval-string \"(lambda () (hashtable-size meta-table))\") f (str (java.io.File/createTempFile \"reify\" \".img\")) before (n) _ (im/dump! f {:x img-meta-reify}) r (:x (im/read-image f))] (.delete (java.io.File. f)) [(identical? r img-meta-reify) (meta r) @r (<= (n) before)]))"
    :expected "[true {:a 1} 7 true]"}
+  {:suite "delay" :label "the delay owns its object monitor while realizing, including before the first other thread"
+   :expr "(let [holder (atom nil) runs (atom 0) d (delay (swap! runs inc) (let [x @holder] [(Thread/holdsLock x) (locking x (.notifyAll x) (Thread/holdsLock x)) (Thread/holdsLock x)]))] (reset! holder d) [(Thread/holdsLock d) @d @d (Thread/holdsLock d) @runs])"
+   :expected "[false [true true true] [true true true] false 1]"}
+  {:suite "delay" :label "concurrent readers see one evaluation and the same cached result"
+   :expr "(let [runs (atom 0) started (promise) finish (promise) d (delay (swap! runs inc) (deliver started true) @finish) a (future @d) _ @started b (future @d)] (deliver finish :ok) [@a @b @runs])"
+   :expected "[:ok :ok 1]"}
  ;; the gate preloads jolt.deps (run-unit.ss); what one row leaves in its atoms
  ;; must not reach the next
  {:suite "harness" :label "a row may change a preloaded namespace's atom" :expr "(require 'jolt.deps) (count (swap! @#'jolt.deps/installed-provides conj :left-behind))" :expected "1"}

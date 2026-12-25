@@ -185,6 +185,13 @@
 (rtu "delay forced"   "(let [d (delay (+ 1 2))] @d d)"
      "[(realized? $rt) (deref $rt)]"                         "[true 3]")
 
+(cleanup!)
+(ev (string-append "(let [d (delay 42)] (locking d (jolt.host/image-write! \"" tmp "\" d)))"))
+(ok "capturing a locked delay leaves the restored monitor unlocked"
+    (equal? (ev (string-append "(let [d (jolt.host/image-read \"" tmp "\")]"
+                               " (pr-str [(Thread/holdsLock d) @d (locking d (Thread/holdsLock d))]))"))
+            "[false 42 true]"))
+
 ;; NOT here: promise, future, agent, and a realized lazy seq. Each carries OS
 ;; synchronisation state that the image copies as data, so what comes back holds
 ;; dead primitives (jolt-ojoh). They get pinned with that fix, not before —
