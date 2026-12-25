@@ -26,7 +26,8 @@
   locals the body reads, each hinted ^long, ^float (or ^double), ^boolean, or
   the buffers ^floats, ^ints, ^longs. An extent is long arithmetic over them.
   The body is the region subset, helpers written with jolt.native/defnative
-  included, except that it creates no arrays, calls no C and does not recurse.
+  included, except that it creates no arrays, calls no C and does not recurse. A
+  kernel takes at most 30 buffers.
 
   SAFETY, all of it without the caller's help:
 
@@ -60,7 +61,9 @@
 
   (device) says what runs the kernels, (available?) whether anything can.
   JOLT_GPU=metal or vulkan picks the backend, JOLT_GPU_DEVICE a Vulkan device by
-  part of its name."
+  part of its name. Vulkan on macOS, through MoltenVK, is for trying a kernel's
+  SPIR-V: it can lose the device when buffers are freed while kernels run, and
+  fail to compile a long loop. Metal is what to use there."
   (:refer-clojure :exclude [read])
   (:require [clojure.string :as str]
             [jolt.ffi :as ffi]
@@ -217,9 +220,15 @@
 
 ;; --- running kernels ----------------------------------------------------------------------
 
-;; the dispatches the enclosing batch has collected, in an atom: a vector, or nil
-;; once the batch has ended. A future started in a batch inherits this binding and
-;; can outlive the batch, so a kernel it runs then goes to the device at once
+;; the enclosing batch, or nil:
+;;   :items   an atom: the dispatches collected, or nil once the batch has ended. A
+;;            future started in a batch inherits this binding and can outlive the
+;;            batch, so a kernel it runs then goes to the device at once
+;;   :lock    held from taking items until the device is done with them. Threads
+;;            of a batch share it, and one that finds nothing to send must still
+;;            wait for what another is running
+;;   :scopes  a token for each batch form around the code running, all of which
+;;            collect into the outermost one's :items
 (def ^:private ^:dynamic *batch* nil)
 
 (def ^:private pipelines (atom {}))
@@ -309,30 +318,43 @@
   (when (seq items)
     (try (run-items! items) (finally (drop-items! items)))))
 
-(defn- take-items! [batch] (first (swap-vals! batch #(when % []))))
-(defn- end-batch! [batch] (first (reset-vals! batch nil)))
+(defn- take-items! [items] (first (swap-vals! items #(when % []))))
+(defn- end-batch! [items] (first (reset-vals! items nil)))
 
 (defn flush!
-  "Run what the enclosing batch has collected so far, and wait for it."
+  "Run what the enclosing batch has collected so far, and wait for it, and for
+  what another thread of the batch is running."
   []
-  (when *batch* (finish! (take-items! *batch*)))
+  (when-let [{:keys [items lock]} *batch*]
+    (locking lock (finish! (take-items! items))))
   nil)
 
+(defn- drop-scope!
+  "Forget the unsent dispatches collected inside a batch form."
+  [items token]
+  (let [in? #(contains? (:scopes %) token)
+        [old _] (swap-vals! items #(when % (into [] (remove in?) %)))]
+    (drop-items! (filter in? old))))
+
 (defn __batch [f]
-  (if (and *batch* @*batch*)
-    (f)
-    (let [b (atom [])
-          r (try (binding [*batch* b] (f))
-                 (catch Throwable t (drop-items! (end-batch! b)) (throw t)))]
-      (finish! (end-batch! b))
-      r)))
+  (let [token (Object.)]
+    (if (some-> *batch* :items deref)
+      (let [{:keys [items] :as outer} *batch*]
+        (try (binding [*batch* (update outer :scopes conj token)] (f))
+             (catch Throwable t (drop-scope! items token) (throw t))))
+      (let [items (atom []) lock (Object.)
+            r (try (binding [*batch* {:items items :lock lock :scopes #{token}}] (f))
+                   (catch Throwable t (drop-items! (end-batch! items)) (throw t)))]
+        (locking lock (finish! (end-batch! items)))
+        r))))
 
 (defmacro batch
   "Run body, collecting its kernels and sending them to the device together, in
   order, when it ends; answers body's value. Each kernel sees what the ones
   before it wrote. read, write! and fold run what was collected before them. A
   failed check is raised once the kernels sent with it are done. If body throws,
-  kernels not yet sent do not run."
+  kernels not yet sent do not run. A batch inside another sends its kernels with
+  the outer one's."
   [& body]
   `(__batch (fn [] ~@body)))
 
@@ -392,9 +414,12 @@
             held (volatile! [])]
         (try (doseq [a args :when (buffer? a)] (acquire! a) (vswap! held conj a))
              (catch Throwable t (run! let-go! @held) (throw t)))
-        (let [collected (when *batch* (swap! *batch* #(when % (conj % item))))]
-          (cond (nil? collected) (finish! [item])
-                (>= (count collected) max-batch) (flush!)))))
+        (let [{:keys [items lock scopes]} *batch*
+              collected (when items (swap! items #(when % (conj % (assoc item :scopes scopes)))))]
+          (cond collected (when (>= (count collected) max-batch) (flush!))
+                ;; the batch has ended, though its last kernels may be running
+                lock (locking lock (finish! [item]))
+                :else (finish! [item])))))
     nil))
 
 ;; --- the macros -------------------------------------------------------------------------------
@@ -475,7 +500,8 @@
   what (reduce op (map (fn [i] expr) (range n))) answers, a long or a double.
   params are a kernel's; expr may only read. Float additions happen in another
   order than that reduce's, so the last digits can differ. + and * over no
-  indexes answer their identity; max and min raise."
+  indexes answer their identity; max and min raise. Long + and * raise when a
+  partial result overflows, which can be one the ordered reduce does not reach."
   [op params ranges expr]
   (binding [ast/*line* (:line (meta &form))]
     (let [op' (if (= "clojure.core" (namespace op)) (symbol (name op)) op)

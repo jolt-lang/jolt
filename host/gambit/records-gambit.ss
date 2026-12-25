@@ -5381,6 +5381,13 @@
   (jolt-truthy?
     (jolt-invoke1 (var-deref "clojure.core" "coll?") x)))
 
+(define (coll-equiv-reify=? c r)
+  (if (jrec? c)
+      (jrec-equiv=? c r)
+      (and (self-sequential? r)
+           (or (jolt-sequential? c) (jolt-lazyseq? c))
+           (seq=? c r))))
+
 (define (reify-equiv=? a b)
   (cond
     ((eq? a b) #t)
@@ -5388,11 +5395,11 @@
     ((reify-method-ref a "equiv") =>
      (lambda (ea) (jolt-truthy? (jolt-invoke ea a b))))
     ((and (not (jreify? a)) (eq-ipc? a))
-     (and (jrec? a) (jrec-equiv=? a b)))
+     (coll-equiv-reify=? a b))
     ((reify-method-ref b "equiv") =>
      (lambda (eb) (jolt-truthy? (jolt-invoke eb b a))))
     ((and (not (jreify? b)) (eq-ipc? b))
-     (and (jrec? b) (jrec-equiv=? b a)))
+     (coll-equiv-reify=? b a))
     ((reify-method-ref a "equals") =>
      (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
     ((jrec? a) (jrec-equiv=? a b))
@@ -5401,7 +5408,8 @@
 (define (reify-declares-eq? x)
   (and (jreify? x)
        (or (reify-method-ref x "equals")
-           (reify-method-ref x "equiv"))
+           (reify-method-ref x "equiv")
+           (self-sequential? x))
        #t))
 
 (register-eq-arm!
@@ -5456,6 +5464,24 @@
                (record-method-dispatch coll "get" (list->cseq (list k)))
                d)))
         (else d)))))
+
+(define (jolt-kw-get-nil-default m k site)
+  (if (or (jreify? m) (and (jrec? m) (not (jrec-record? m))))
+      (jolt-get-nil-default m k)
+      (jolt-kw-get-site* m k site jolt-nil)))
+
+(define (jolt-get-nil-default coll k)
+  (let ((m (cond
+             ((jrec? coll)
+              (let ((va (vector-ref (jrdesc-ifc-of coll) 6)))
+                (and va (car va))))
+             ((jreify? coll)
+              (let ((m (reify-method-ref coll "valAt")))
+                (and m (proc-accepts? m 3) m)))
+             (else #f))))
+    (if m
+        (jolt-invoke m coll k jolt-nil)
+        (jolt-get-dispatch coll k jolt-nil))))
 
 (define (reify-proto-names proto-names)
   (intern-reify-protos
@@ -5634,13 +5660,25 @@
   (lambda (x) (and (jreify? x) (reify-method-ref x "seq") #t))
   self-seq-arm)
 
-(let ((pred (lambda (x) (and (jreify? x) (self-iseq? x)))))
-  (register-pr-str-arm!
-    pred
-    (lambda (x) (jrec-coll-pr x 'seq #f)))
-  (register-pr-readable-arm!
-    pred
-    (lambda (x) (jrec-coll-pr x 'seq #t))))
+(define (reify-print-shape x)
+  (define (isa? c)
+    (or (reify-declares-class? (jreify-protos x) c)
+        (reify-class-isa? x c)))
+  (and (jreify? x)
+       (cond
+         ((self-iseq? x) 'seq)
+         ((isa? "clojure.lang.IPersistentVector") 'vec)
+         ((isa? "clojure.lang.IPersistentSet") 'set)
+         ((isa? "clojure.lang.IPersistentMap") 'map)
+         (else #f))))
+
+(register-pr-str-arm!
+  reify-print-shape
+  (lambda (x) (jrec-coll-pr x (reify-print-shape x) #f)))
+
+(register-pr-readable-arm!
+  reify-print-shape
+  (lambda (x) (jrec-coll-pr x (reify-print-shape x) #t)))
 
 (register-count-arm!
   (lambda (x)

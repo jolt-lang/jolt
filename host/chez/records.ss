@@ -922,12 +922,9 @@
 ;; fields does not re-enter itself.
 ;;
 ;; Which arity: the JVM's RT.get calls valAt(k) for (get x k) and valAt(k, nf)
-;; for (get x k nf), but jolt's get seam hands 2-arg get a nil default and cannot
-;; tell the two apart. A nil default picks the 2-arity when the type declares one,
-;; which is right for every (get x k) and for (:k x); only an explicit
-;; (get x k nil) reaches the 3-arity where the JVM would have called the 2-arity,
-;; and a valAt pair answering those two differently for a nil not-found is
-;; answering the same question twice.
+;; for (get x k nf). A nil D here is (get x k) or (:k x), so it picks the 2-arity
+;; when the type declares one; an explicit (get x k nil) does not come this way
+;; (records-dispatch.ss jolt-get-nil-default).
 (define (jrec-call-valat va coll k d)
   (let ((m3 (car va)) (m2 (cdr va)))
     (if (and m2 (jolt-nil? d))

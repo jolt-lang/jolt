@@ -1381,16 +1381,17 @@
   (let [f (resolve 'jolt.analyzer/current-objx-name)
         spell (resolve 'jolt.analyzer/objx-path-name)
         id (resolve 'jolt.analyzer/objx-pos-id)
+        unit (resolve 'jolt.analyzer/unit-pos)
         o (when f (f))
         pos (meta form)
         nsm (munge (str *ns*))]
-    (if (and spell id)
-      ;; a top-level reify's own form tells it apart once lines are relative
-      ;; (jolt.analyzer/objx-pos-id)
-      (str (cond (= o :top) (str nsm "$eval" (id (when (map? pos) (assoc pos :jolt.analyzer/form-hash (hash form)))))
+    (if (and spell id unit)
+      ;; the top-level form tells it apart when no class around it does: two
+      ;; that shared a name would share a class, and its ancestry
+      (str (cond (= o :top) (str nsm "$eval" (id (unit pos)))
                  (vector? o) (trim-gen-id (spell o))
                  :else nsm)
-           "$reify__" (id pos))
+           "$reify__" (id (if (vector? o) pos (unit pos))))
       (str nsm "$reify__" (name (gensym ""))))))
 
 ;; make-reified-at is a fn (clojure.core). The site's SHAPE — its method names and

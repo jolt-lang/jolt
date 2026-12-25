@@ -26,13 +26,14 @@
 (define %v-deref jolt-deref)
 (set! jolt-deref (lambda (x) (if (var-cell? x) (jolt-var-get x) (%v-deref x))))
 
-;; a var is an IFn — invoking it invokes its root value ((var f) args -> (f args)).
+;; a var is an IFn — invoking it invokes its value ((var f) args -> (f args)), the
+;; thread's binding of a dynamic one, as deref reads it (dyn-binding.ss).
 ;; Folded into jolt-invoke's prefix arms (seq.ss) instead of set!-wrapping it, so a
 ;; dynamic call pays one lambda, one rest-list, no re-apply. (jolt-invoke here is
 ;; the collapsed seq.ss definition: re-entering it with the root value runs the
 ;; raw-procedure fast path.)
 (register-invoke-prefix-arm! var-cell?
-  (lambda (f args) (apply jolt-invoke (var-cell-root f) args)))
+  (lambda (f args) (apply jolt-invoke (var-cell-deref f) args)))
 
 ;; two var cells are = iff same ns/name; jolt=2 answers that pair itself
 ;; (values.ss jolt-var=?, installed by rt.ss). A var against anything else is

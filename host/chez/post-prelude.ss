@@ -360,7 +360,13 @@
 ;; map — pmap?/coll?/seqable?/ifn?/associative? are naturally false.
 (let ((prev (var-deref "clojure.core" "ifn?")))
   (def-var! "clojure.core" "ifn?"
-    (lambda (x) (if (or (jolt-transient? x) (jolt-ref? x)) #t (jolt-invoke1 prev x)))))
+    (lambda (x)
+      (cond ((or (jolt-transient? x) (jolt-ref? x)) #t)
+            ;; IFn is asked of the type itself: no collection interface extends
+            ;; it, so a record or a reified map is a map and not a function
+            ((jrec? x) (or (jrec-type-isa? x "clojure.lang.IFn") (jolt-truthy? (jolt-invoke (var-deref "jolt.host" "jrec-method?") x "invoke"))))
+            ((jreify? x) (or (reify-iface-pred? x "clojure.lang.IFn") (and (reify-method-ref x "invoke") #t)))
+            (else (jolt-invoke1 prev x))))))
 (for-each
   (lambda (nm)
     (let ((prev (var-deref "clojure.core" nm)))
@@ -372,9 +378,9 @@
 (def-var! "clojure.core" "reader-conditional?"
   (lambda (x) (jolt-reader-conditional-record? x)))
 
-;; a deftype implementing a persistent-collection interface answers the
+;; a deftype or reify implementing a persistent-collection interface answers the
 ;; corresponding predicate, like the JVM's instance?-backed map?/vector?/set?
-;; (a bare deftype stays out of all of them; records already answer via
+;; (a bare one stays out of all of them; records already answer via
 ;; jrec-record?).
 (define (jrec-iface-pred? x iface)
   (and (jrec? x) (not (jrec-record? x)) (jrec-type-isa? x iface) #t))
@@ -388,11 +394,27 @@
     (let ((nm (car p)) (iface (cdr p)))
       (let ((prev (var-deref "clojure.core" nm)))
         (def-var! "clojure.core" nm
-          (lambda (x) (if (jrec-iface-pred? x iface) #t (jolt-invoke1 prev x)))))))
+          (lambda (x)
+            (if (or (jrec-iface-pred? x iface) (reify-iface-pred? x iface)) #t (jolt-invoke1 prev x)))))))
   '(("map?" . "clojure.lang.IPersistentMap")
     ("vector?" . "clojure.lang.IPersistentVector")
     ("set?" . "clojure.lang.IPersistentSet")
     ("associative?" . "clojure.lang.Associative")))
+;; These too, but from the interface alone: the overlay's reversible? goes through
+;; sorted?, and Sorted is not Reversible. (jolt's own types answer first-hand, for
+;; the reason counted? below does.) A record is none but counted.
+(for-each
+  (lambda (p)
+    (let ((iface (cadr p)) (native? (caddr p)))
+      (def-var! "clojure.core" (car p)
+        (lambda (x)
+          (cond ((jrec? x) (jrec-iface-pred? x iface))
+                ((jreify? x) (reify-iface-pred? x iface))
+                (else (native? x)))))))
+  (list (list "list?" "clojure.lang.IPersistentList" (lambda (x) (and (jh-list? x) #t)))
+        (list "sorted?" "clojure.lang.Sorted" (lambda (x) (and (htable-sorted? x) #t)))
+        (list "reversible?" "clojure.lang.Reversible" (lambda (x) (or (pvec? x) (and (htable-sorted? x) #t))))
+        (list "indexed?" "clojure.lang.Indexed" pvec?)))
 ;; count of a reify collection with no count of its own walks its seq, as
 ;; RT.countFrom does for an IPersistentCollection that is not Counted. Last in
 ;; the arm walk, so no host collection's count passes through it first.
@@ -453,8 +475,10 @@
             ((or (string? x) (jolt-lazyseq? x) (jolt-nil? x) (number? x)
                  (keyword-t? x) (symbol-t? x) (boolean? x) (char? x) (procedure? x))
              #f)
-            ;; sorted colls, records and deftypes declaring Counted stay with the
-            ;; overlay, which answers them through map?/set?/instance?.
+            ((or (jreify? x) (and (jrec? x) (not (jrec-record? x))))
+             (or (jrec-iface-pred? x "clojure.lang.Counted") (reify-iface-pred? x "clojure.lang.Counted")))
+            ;; sorted colls and records stay with the overlay, which answers them
+            ;; through map?/set?.
             (else (jolt-invoke1 prev x)))))
   (def-var! "clojure.core" "counted?" jolt-counted?))
 

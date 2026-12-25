@@ -70,6 +70,7 @@ dl-mark
 embed-plan
 embedded-resource-names
 embedded-resource?
+emit-form-hash
 emit-line-base
 empty-coll-arm
 enable-trace!

@@ -280,6 +280,9 @@
                    params)
           _ (when-not (or (empty? ps) (apply distinct? (map :name ps)))
               (ast/fail form "kernel parameters must have different names"))
+          ;; Metal binds 31 buffers, and the parameter block is one
+          _ (when (< 30 (count (filter (comp vector? :type) ps)))
+              (ast/fail form "a kernel takes at most 30 buffers (a fold 29, and one for its result)"))
           dims (mapv vec (partition 2 ranges))
           _ (doseq [[i n] dims]
               (when (some (set (map first dims)) (filter symbol? (tree-seq coll? seq n)))

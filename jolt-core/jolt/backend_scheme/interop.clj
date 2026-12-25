@@ -33,7 +33,7 @@
 ;; drift.
 (def ^:private string-direct-forms
   {"length"              {0 (fn [t] (str "(string-length " t ")"))}
-   "toString"            {0 (fn [t] t)}
+   "toString"            {0 (fn [t] (str "(jolt-str-self " t ")"))}
    "isEmpty"             {0 (fn [t] (str "(fx=? (string-length " t ") 0)"))}
    "toUpperCase"         {0 (fn [t] (str "(string-upcase " t ")"))
                           1 (fn [t a] (str "(jolt-str-upcase-in " t " " a ")"))}
@@ -45,8 +45,8 @@
    ;; a literal target becomes a case over its characters (rt.ss str-index-of-any/i)
    "indexOf"             {1 (fn [t a] (str "(str-index-of-any/i " t " " a ")"))
                           2 (fn [t a from] (str "(str-index-of-any " t " " a " (jolt->idx " from "))"))}
-   "startsWith"          {1 (fn [t a] (str "(str-starts-with? " t " " a ")"))}
-   "endsWith"            {1 (fn [t a] (str "(str-ends-with? " t " " a ")"))}
+   "startsWith"          {1 (fn [t a] (str "(str-starts-with? (jolt-str-self " t ") " a ")"))}
+   "endsWith"            {1 (fn [t a] (str "(str-ends-with? (jolt-str-self " t ") " a ")"))}
    "contains"            {1 (fn [t a] (str "(fx>=? (str-index-of " t " (str-needle " a ") 0) 0)"))}
    "concat"              {1 (fn [t a] (str "(string-append " t " " a ")"))}
    "substring"           {2 (fn [t a b] (str "(jolt-substr " t " (jolt->idx " a ") (jolt->idx " b "))"))}
@@ -110,7 +110,7 @@
    "getNamespace" {0 (fn [t] (str "(or (keyword-t-ns " t ") jolt-nil)"))}
    "toString"     {0 (fn [t] (str "(string-append \":\" (if (keyword-t-ns " t ") (string-append (keyword-t-ns " t ") \"/\") \"\") (keyword-t-name " t "))"))}
    "hashCode"     {0 (fn [t] (str "(jolt-s32 (+ (java-symbol-hash (keyword-t-name " t ") (keyword-t-ns " t ")) #x9e3779b9))"))}
-   "equals"       {1 (fn [t a] (str "(eq? " t " " a ")"))}})
+   "equals"       {1 (fn [t a] (str "(jolt-kw-equals? " t " " a ")"))}})
 
 (defn- keyword-direct-emit [m t args]
   (direct-form keyword-direct-forms m t args))

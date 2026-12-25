@@ -1755,26 +1755,32 @@
 ;; asks the left one's equiv when it is one, else the right one's; only when
 ;; neither is does the LEFT operand's equals decide, else identity. So
 ;; (= r [1]) is the vector's answer, false, whatever r's equals says, while
-;; (= r (java.util.ArrayList.)) is r's equals. A jolt collection compares false
-;; against a reify; a record or deftype answers through its own arm's rules
-;; (records-coll.ss jrec-equiv=?). (= 1 r) is Long.equals, false.
+;; (= r (java.util.ArrayList.)) is r's equals. A jolt vector or seq compares
+;; element by element with a reify that is Sequential, as APersistentVector.equiv
+;; and ASeq.equiv do; any other jolt collection compares false against a reify. A
+;; record or deftype answers through its own arm's rules (records-coll.ss
+;; jrec-equiv=?). (= 1 r) is Long.equals, false.
 (define (eq-ipc? x)
   (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "coll?") x)))
+(define (coll-equiv-reify=? c r)
+  (if (jrec? c)
+      (jrec-equiv=? c r)
+      (and (self-sequential? r) (or (jolt-sequential? c) (jolt-lazyseq? c)) (seq=? c r))))
 (define (reify-equiv=? a b)
   (cond ((eq? a b) #t)
         ((jolt-nil? a) #f)
         ((reify-method-ref a "equiv") => (lambda (ea) (jolt-truthy? (jolt-invoke ea a b))))
-        ((and (not (jreify? a)) (eq-ipc? a)) (and (jrec? a) (jrec-equiv=? a b)))
+        ((and (not (jreify? a)) (eq-ipc? a)) (coll-equiv-reify=? a b))
         ((reify-method-ref b "equiv") => (lambda (eb) (jolt-truthy? (jolt-invoke eb b a))))
-        ((and (not (jreify? b)) (eq-ipc? b)) (and (jrec? b) (jrec-equiv=? b a)))
+        ((and (not (jreify? b)) (eq-ipc? b)) (coll-equiv-reify=? b a))
         ((reify-method-ref a "equals") => (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
         ((jrec? a) (jrec-equiv=? a b))
         (else #f)))
 ;; Claimed only when a side declares something that can answer: a reify that
-;; overrides neither is = only to itself, and leaving it unclaimed keeps it on
+;; overrides neither, and is no Sequential, is = only to itself, and leaving it unclaimed keeps it on
 ;; the identity hash (jolt-identity-hashed?) instead of the record catch-all.
 (define (reify-declares-eq? x)
-  (and (jreify? x) (or (reify-method-ref x "equals") (reify-method-ref x "equiv")) #t))
+  (and (jreify? x) (or (reify-method-ref x "equals") (reify-method-ref x "equiv") (self-sequential? x)) #t))
 (register-eq-arm! (lambda (a b) (or (reify-declares-eq? a) (reify-declares-eq? b))) reify-equiv=?)
 ;; (get reify k) / (:k reify) routes to a reify's ILookup valAt — clojure.spec.alpha
 ;; reifies fspec/regex specs as clojure.lang.ILookup and reads (:args spec) off them.
@@ -1809,6 +1815,18 @@
                                  (record-method-dispatch coll "get" (list->cseq (list k)))
                                  d)))
             (else d)))))
+;; (get x k nil) is valAt(k, nil), where (get x k) is valAt(k). A get arm is
+;; handed nil for both, so jolt-get asks here for the explicit one.
+;; (:k x nil), from its site (collections.ss jolt-kw-get-site)
+(define (jolt-kw-get-nil-default m k site)
+  (if (or (jreify? m) (and (jrec? m) (not (jrec-record? m))))
+      (jolt-get-nil-default m k)
+      (jolt-kw-get-site* m k site jolt-nil)))
+(define (jolt-get-nil-default coll k)
+  (let ((m (cond ((jrec? coll) (let ((va (vector-ref (jrdesc-ifc-of coll) 6))) (and va (car va))))
+                 ((jreify? coll) (let ((m (reify-method-ref coll "valAt"))) (and m (proc-accepts? m 3) m)))
+                 (else #f))))
+    (if m (jolt-invoke m coll k jolt-nil) (jolt-get-dispatch coll k jolt-nil))))
 (define (reify-proto-names proto-names)
   (intern-reify-protos
    (map (lambda (p) (if (symbol-t? p) (symbol-t-name p) p))
@@ -1976,11 +1994,20 @@
 ;; RT.seqFrom asks a Seqable for its seq whatever made it, a reify included
 ;; (records-coll.ss self-seq-arm walks one that answers itself, an ISeq)
 (register-seq-arm! (lambda (x) (and (jreify? x) (reify-method-ref x "seq") #t)) self-seq-arm)
-;; A reify that IS a seq prints as a list through its own first/next/more, as
-;; print-method ISeq does on the JVM (str still routes through its own arm).
-(let ((pred (lambda (x) (and (jreify? x) (self-iseq? x)))))
-  (register-pr-str-arm! pred (lambda (x) (jrec-coll-pr x 'seq #f)))
-  (register-pr-readable-arm! pred (lambda (x) (jrec-coll-pr x 'seq #t))))
+;; A reify that IS a seq, vector, set or map prints as one through its own seq,
+;; as print-method does on the JVM, in its order of preference (records-coll.ss
+;; jrdesc-derive-ifc); str still routes through its own arm. One that is a
+;; java.util collection has its arm in java/jutil-coll-views.ss.
+(define (reify-print-shape x)
+  (define (isa? c) (or (reify-declares-class? (jreify-protos x) c) (reify-class-isa? x c)))
+  (and (jreify? x)
+       (cond ((self-iseq? x) 'seq)
+             ((isa? "clojure.lang.IPersistentVector") 'vec)
+             ((isa? "clojure.lang.IPersistentSet") 'set)
+             ((isa? "clojure.lang.IPersistentMap") 'map)
+             (else #f))))
+(register-pr-str-arm! reify-print-shape (lambda (x) (jrec-coll-pr x (reify-print-shape x) #f)))
+(register-pr-readable-arm! reify-print-shape (lambda (x) (jrec-coll-pr x (reify-print-shape x) #t)))
 ;; RT.count asks a Counted for its count, and a reify or proxy that declares
 ;; count (Counted, IPersistentCollection, APersistentMap) answers for itself, as
 ;; a deftype does through jolt-count-base. post-prelude.ss's last arm covers one

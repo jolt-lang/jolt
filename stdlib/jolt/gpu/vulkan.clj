@@ -18,6 +18,7 @@
 (defvk vk-enumerate-devices "vkEnumeratePhysicalDevices" [:pointer :pointer :pointer])
 (defvk vk-enumerate-extensions "vkEnumerateDeviceExtensionProperties" [:pointer :pointer :pointer :pointer])
 (defvk-void vk-properties "vkGetPhysicalDeviceProperties" [:pointer :pointer])
+(defvk-void vk-properties2 "vkGetPhysicalDeviceProperties2" [:pointer :pointer])
 (defvk-void vk-features2 "vkGetPhysicalDeviceFeatures2" [:pointer :pointer])
 (defvk-void vk-memory-properties "vkGetPhysicalDeviceMemoryProperties" [:pointer :pointer])
 (defvk-void vk-queue-families "vkGetPhysicalDeviceQueueFamilyProperties" [:pointer :pointer :pointer])
@@ -108,6 +109,10 @@
     (let [props (ffi/alloc a 824)
           bda (struct! a :u32 1000257000 :ptr 0 :u32 0 :u32 0 :u32 0)
           features (ffi/alloc a 240)
+          ;; VkPhysicalDeviceFloatControlsProperties, 17 fields of 4 bytes after
+          ;; the header, and the properties it is asked for through
+          floats (ffi/alloc a 88)
+          props2 (ffi/alloc a 840)
           n (ffi/alloc a 4)]
       (vk-properties pd props)
       (let [api (ffi/read props :uint32 0)
@@ -115,7 +120,12 @@
         (when new?
           (ffi/write features :uint32 1000059000 0)
           (ffi/write features :pointer bda 8)
-          (vk-features2 pd features))
+          (vk-features2 pd features)
+          (ffi/write floats :uint32 1000197000 0)
+          (ffi/write floats :pointer 0 8)
+          (ffi/write props2 :uint32 1000059001 0)
+          (ffi/write props2 :pointer floats 8)
+          (vk-properties2 pd props2))
         (vk-queue-families pd n 0)
         (let [cnt (ffi/read n :uint32)
               qs (ffi/alloc a (* 24 (max 1 cnt)))
@@ -129,6 +139,7 @@
            :lacks (cond (not new?) "Vulkan 1.2"
                         (zero? (ffi/read features :uint32 (+ 16 160))) "shaderInt64"
                         (zero? (ffi/read bda :uint32 16)) "bufferDeviceAddress"
+                        (zero? (ffi/read floats :uint32 28)) "shaderSignedZeroInfNanPreserveFloat32"
                         (nil? family) "a compute queue")})))))
 
 (defn- physical-devices [inst]
