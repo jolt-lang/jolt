@@ -200,6 +200,97 @@ else
   fails=$((fails+1))
 fi
 
+# Unambiguous StringBuilder.append, String/valueOf, and ArrayList.add stay on
+# demand without resolved-method / resolved-static punts; hot-arity tier-up
+# fires (arities-tiered > 0), never fails on an untaken broken branch, and
+# never expands an untaken foreign macro (including in non-head position).
+cat >"$tmp/fast-and-tier.clj" <<'CLJ'
+(require 'jolt.scheme)
+(def untaken-macro-runs (atom 0))
+(defmacro untaken-side-effect
+  ([] (swap! untaken-macro-runs inc) 999)
+  ([x] (swap! untaken-macro-runs inc) `(+ ~x 999)))
+(defn safe-append [x]
+  (let [sb (StringBuilder.)
+        al (java.util.ArrayList.)]
+    (.append sb "<a>")
+    (.append sb (or x ""))
+    (.append sb (str "!"))
+    (.add al (String/valueOf (or x "")))
+    [(.toString sb) (count al)]))
+(defn broken-untaken [flag x]
+  (if flag (no-such-var-ever-xyz x) (+ x 1)))
+(defn foreign-untaken [flag x]
+  (let [v (if flag (untaken-side-effect) (+ x 2))] v))
+(defn threaded-untaken [flag x]
+  (let [v (if flag (-> x untaken-side-effect) (+ x 3))] v))
+(def r1 (safe-append "ok"))
+(def r2 (reduce + (for [i (range 100)] (broken-untaken false i))))
+(def r3 (reduce + (for [i (range 100)] (foreign-untaken false i))))
+(def r4 (reduce + (for [i (range 100)] (threaded-untaken false i))))
+(def hot-r (reduce + (map (fn [x] (+ x 1)) (range 100))))
+(println r1 r2 r3 r4 hot-r @untaken-macro-runs
+         (jolt.scheme/eval-string "(let* ((s (jolt-ondemand-stats)) (rs (cdr (assq 'punt-reasons s)))) (format \"~a ~a\" (+ (cond ((assq 'resolved-method rs) => cdr) (else 0)) (cond ((assq 'resolved-static rs) => cdr) (else 0))) (if (> (cdr (assq 'arities-tiered s)) 0) 1 0)))"))
+CLJ
+fast_tier="$(JOLT_NO_USER_DEPS=1 "$jolt" script "$tmp/fast-and-tier.clj" 2>&1)"
+if [ "$fast_tier" = "[<a>ok! 1] 5050 5150 5250 5050 0 0 1" ]; then
+  echo "PASS: safe host calls stay on demand and tier-up fires safely"
+  pass=$((pass+1))
+else
+  echo "FAIL: safe host calls / tier-up: $fast_tier" >&2
+  fails=$((fails+1))
+fi
+
+# Why a hot arity stays on demand, by reason; an ordinary one does not.
+cat >"$tmp/refuse.clj" <<'CLJ'
+(require 'jolt.scheme)
+(defmacro five [] 5)
+(defn names [x] (second x))
+(names [1 2])
+(defn second [_] :mine)
+(defn ltv [] (jolt.host/load-time-value (Object.)))
+(defn branch [c x] (let [r (if c (let [^long y x] (+ y (five))) 0)] r))
+(defn plain [x] (if (odd? x) (inc x) x))
+(dotimes [i 200] (names [1 2]) (ltv) (branch true i) (plain i))
+(println (jolt.scheme/eval-string "(let* ((s (jolt-ondemand-stats)) (rs (cdr (assq 'tier-refuse-reasons s))) (n (lambda (k) (cond ((assq k rs) => cdr) (else 0))))) (format \"~a ~a ~a ~a ~a\" (n 'names-changed) (n 'load-time-value) (n 'punted-macro) (cdr (assq 'tier-failed s)) (cdr (assq 'arities-tiered s))))"))
+CLJ
+refuse="$(JOLT_NO_USER_DEPS=1 "$jolt" script "$tmp/refuse.clj" 2>/dev/null)"
+if [ "$refuse" = "1 1 1 0 1" ]; then
+  echo "PASS: tier-up is refused where it would show, and only there"
+  pass=$((pass+1))
+else
+  echo "FAIL: tier-up refusals: got '$refuse', want '1 1 1 0 1'" >&2
+  fails=$((fails+1))
+fi
+
+# An interrupt that reaches a fiber while it tiers an arity up waits for the
+# compile: taken for a compile that failed, it was lost.
+{
+  echo "(require '[jolt.fibers :as fb] 'jolt.scheme)"
+  i=1
+  while [ $i -le 60 ]; do
+    echo "(defn f$i [x] (let [y (+ x 1)] (if (even? y) (let [a (* y 2) b (+ a 1)] (+ a b)) (cond (> y 50) (let [q (- y 1) r (* q 2)] (+ r q)) :else y))))"
+    i=$((i+1))
+  done
+  cat <<'CLJ'
+(def fs (mapv #(deref (resolve (symbol (str "f" %)))) (range 1 61)))
+(defn work [] (reduce (fn [a f] (reduce (fn [a i] (+ a (f i))) a (range 100))) 0 fs))
+(def fibs (mapv (fn [_] (fb/spawn (fn [] (try (work) (work) (catch InterruptedException _ nil))))) (range 40)))
+(doseq [f fibs] (Thread/sleep 1) (fb/interrupt! f (InterruptedException. "stop")))
+(doseq [f fibs] (try (fb/join f) (catch InterruptedException _ nil)))
+(work)
+(println (jolt.scheme/eval-string "(let ((s (jolt-ondemand-stats))) (format \"~a ~a\" (cdr (assq 'tier-failed s)) (if (> (cdr (assq 'arities-tiered s)) 0) 1 0)))"))
+CLJ
+} >"$tmp/interrupt.clj"
+interrupted="$(JOLT_NO_USER_DEPS=1 "$jolt" script "$tmp/interrupt.clj" 2>&1)"
+if [ "$interrupted" = "0 1" ]; then
+  echo "PASS: a fiber interrupt does not fail a tier-up"
+  pass=$((pass+1))
+else
+  echo "FAIL: fiber interrupt during tier-up: got '$interrupted', want '0 1'" >&2
+  fails=$((fails+1))
+fi
+
 # On-demand keeps the AOT cache off, even with JOLT_AOT_CACHE=1: a load the cache
 # captures compiles eagerly, so a macro redefined before a fn's first call would
 # answer 2 on the first run and 1 once cached. Three runs of unchanged source must

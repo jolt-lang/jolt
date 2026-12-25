@@ -1791,6 +1791,7 @@ fnform:
 # stdout and verifying via jolt-ondemand-stats that on-demand executed.
 ondemand: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/ondemand-smoke.sh
+	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_OD_TIER_THRESHOLD=1 sh test/chez/ondemand-smoke.sh
 
 # A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
 # 200 fibers at the tightest quantum each compile code that uses jolt's macros,
