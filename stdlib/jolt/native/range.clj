@@ -312,7 +312,9 @@
 
 (defn- elem-rng [node]
   (when (= :long (:type node))
-    (case (:type (:arr node)) [:ref :long] fixnum [:ref :byte] [-128 127] full)))
+    (case (:type (:arr node)) [:ref :long] fixnum [:ref :byte] [-128 127]
+          ;; a GPU buffer's int32 (jolt.gpu); its int64 is any long
+          [:ref :int] [imin imax] full)))
 
 ;; --- the walk -----------------------------------------------------------------
 
@@ -517,14 +519,16 @@
   parameters: {:facts {node-id fact} :needs {param-id max-index}
   :rels #{[array-id base k]} :arrays [param-id]}, needs being the indexes the
   guard must cover and rels the symbolic bounds base + k it must keep below an
-  array's length."
-  [params body]
-  (let [arrays (mapv :id (filter #(ast/array-type? (:type %)) params))]
-    (binding [*facts* (atom {}) *needs* (atom {}) *rels* (atom #{})
-              *params* (set arrays)
-              *scalars* (set (map :id (filter #(= :long (:type %)) params)))]
-      (rng body {:r {} :ub {} :len-of {} :alen {}})
-      {:facts @*facts* :needs @*needs* :rels @*rels* :arrays arrays})))
+  array's length. assume, {param-id interval}, is what the caller promises of
+  long parameters (jolt.gpu bounds the ones a kernel's extents name)."
+  ([params body] (analyze-fn params body nil))
+  ([params body assume]
+   (let [arrays (mapv :id (filter #(ast/array-type? (:type %)) params))]
+     (binding [*facts* (atom {}) *needs* (atom {}) *rels* (atom #{})
+               *params* (set arrays)
+               *scalars* (set (map :id (filter #(= :long (:type %)) params)))]
+       (rng body {:r (or assume {}) :ub {} :len-of {} :alen {}})
+       {:facts @*facts* :needs @*needs* :rels @*rels* :arrays arrays}))))
 
 (defn analyze-region
   "Facts for a checked region: {:entry analysis, iid analysis ...}."

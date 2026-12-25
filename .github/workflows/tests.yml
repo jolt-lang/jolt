@@ -76,6 +76,14 @@ jobs:
       - name: Set up Chez, Gambit and the certify oracle
         uses: ./.github/actions/setup-chez
 
+      # Mesa's software Vulkan driver, so the gpu gates run their kernels, and
+      # spirv-val, which checks the shaders. GPU_REQUIRE below makes a runner
+      # without a device a failure, not a skip.
+      - name: Vulkan driver
+        run: |
+          sh ci/apt-update.sh
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 spirv-tools
+
       # The gates resolve real Maven deps (sci, tools.reader, the library
       # suites) into ~/.m2. Fetching them fresh on every shard of every run hit
       # repo1.maven.org's rate limit (HTTP 429) and failed scifunctional, so the
@@ -120,6 +128,7 @@ jobs:
           # Same for the gambit gates: with a Gambit built above, a skip is a
           # failure, so they cannot go back to being the no-ops they were.
           JOLT_REQUIRE_GAMBIT: "1"
+          GPU_REQUIRE: "1"
           # Every Chez CI builds carries jolt's kernel patches
           # (ci/apply-chez-patches.sh); a kernel without them is a stale cache
           # or a patch that stopped applying, not a stock install to tolerate.

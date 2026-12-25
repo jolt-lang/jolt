@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`jolt.gpu` runs numeric code on the GPU**, through Metal on macOS and Vulkan
+  1.2 on Linux. `(gpu/kernel [^floats xs ^floats ys] [i (alength xs)] ...)` is the
+  body of a `dotimes`, written in the native region subset and checked when it is
+  compiled: a kernel in which two iterations could touch the same cell does not
+  compile, and an index out of bounds or a long overflow raises as in a region.
+  `gpu/buffer` memory is shared by the CPU and the GPU, `gpu/batch` sends many
+  kernels at once, and `gpu/fold` reduces a range to a number. On an M1 Max an
+  n-body step over 16384 bodies ran 55x faster than a native region (which is one
+  thread, in doubles) with the steps in a batch, and 30 to 40x one at a time. Kernels compile into a `jolt build` binary and need no shader compiler.
+
 ### Changed
 
 - **`jolt script` runs hot code 2-3x faster.** A function called 64 times is

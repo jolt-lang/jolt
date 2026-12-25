@@ -193,7 +193,7 @@ CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaud
   inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
   gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
-  certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild
+  certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild gpu gpubuild
 TEST-GATES := submodules selfhost ci
 
 # The bootstrap seed (host/chez/seed/) is generated, not tracked (#2110). A
@@ -1434,6 +1434,17 @@ nativeemitgate: mirlib
 # run, same output, every region linked in the binary and JIT'd under run.
 nativebuild: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/native-build-smoke.sh
+
+# GPU kernels (stdlib/jolt/gpu): what must not compile, valid SPIR-V (where
+# spirv-val is installed), and, on a machine with Metal or a Vulkan 1.2 driver,
+# every kernel's answers against native regions and plain Clojure. Without a
+# device the rows that need one are skipped; GPU_REQUIRE=1 makes that a failure.
+gpu: mirlib
+	@bin/jolt run test/chez/gpu-test.clj
+
+# A jolt build binary runs its kernels as jolt run does.
+gpubuild: testbin
+	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/gpu-build-smoke.sh
 
 # The ownership and cast rules native regions rely on, proved with z3 (each file
 # must answer unsat). Manual: the CI images do not carry z3.
