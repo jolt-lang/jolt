@@ -84,6 +84,9 @@
 ;;   :pipeline (fn [{:msl :spirv}]) -> what :submit takes as :pipeline
 ;;   :submit   (fn [block-alloc [{:pipeline :offset :buffers :grid :ndims}]])
 ;;             runs them in order, each seeing the last one's writes, and waits
+;;   :fetch    (fn [alloc bytes f]), needed only where :alloc answers :slow? true,
+;;             memory the CPU reads slowly: calls (f cpu-address offset n) with a
+;;             fast copy of each piece in turn, or answers false when it cannot
 
 (def ^:private the-device
   (delay
@@ -178,21 +181,33 @@
     (using b (fn [p] (ffi/write-array p (ctypes kind) arr)))
     b))
 
+;; below this many bytes, reading slow memory costs less than a trip to the device
+(def ^:private fetch-min 16384)
+
+(defn- copy-out! [^Buffer b arr]
+  (using b
+    (fn [p]
+      (let [type (ctypes (.-kind b)) width (widths (.-kind b)) n (.-length b) bytes (* width n)]
+        (when-not (and (:slow? (.-alloc b)) (>= bytes fetch-min)
+                       ((:fetch @the-device) (.-alloc b) bytes
+                        (fn [q offset size] (ffi/read-into! q type arr 0 (quot offset width) (quot size width)))))
+          (ffi/read-into! p type arr 0 0 n)))))
+  arr)
+
 (defn read-into!
   "Copy buffer b into arr, an array of the buffer's length at least. Answers arr."
   [^Buffer b arr]
   (flush!)
   (when (< (count arr) (.-length b))
     (throw (IllegalArgumentException. (str "jolt.gpu: a buffer of " (.-length b) " does not fit an array of " (count arr)))))
-  (using b (fn [p] (ffi/read-into! p (ctypes (.-kind b)) arr 0 0 (.-length b))))
-  arr)
+  (copy-out! b arr))
 
 (defn read
   "A fresh float-array, int-array or long-array with buffer b's elements. Inside a
   batch, the kernels before it run first."
   [^Buffer b]
   (flush!)
-  (using b (fn [p] (ffi/read-array p (ctypes (.-kind b)) (.-length b)))))
+  (copy-out! b (case (.-kind b) :float (float-array (.-length b)) :int (int-array (.-length b)) :long (long-array (.-length b)))))
 
 (defn buffer
   "A buffer of kind :float, :int or :long: of n zeroes, or holding an array's or

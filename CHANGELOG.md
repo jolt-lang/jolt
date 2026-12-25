@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **`gpu/read` and `gpu/read-into!` are up to 22x faster on Vulkan** where the
+  driver maps the device's memory uncached, as RADV does on an integrated Radeon:
+  128 MB takes 27 ms instead of 582 ms. The device copies what is read into
+  memory the CPU caches. Kernels run at the same speed.
+
 ## [0.8.37] - 2026-12-25
 
 `jolt.gpu` runs numeric kernels on the GPU. `jolt script` compiles hot functions
