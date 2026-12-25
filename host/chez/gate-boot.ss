@@ -60,7 +60,6 @@
       (load-compiled-from-port gate-boot-image-port)
       (close-port gate-boot-image-port))
     (begin
-      (load "host/chez/scheme-adapter-runtime.ss")  ; before rt.ss: macros + top-levels in rt.ss/java/*.ss call sa-*
       (load "host/chez/rt.ss")
       (set-chez-ns! "clojure.core")
       (load "host/chez/seed/prelude.ss")

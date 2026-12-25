@@ -167,15 +167,10 @@
 ;; promise that it is self-contained has to keep holding. The fallbacks make the
 ;; filter a no-op rather than an error.
 ;;
-;; The marker is captured the same way this file captures the slice parameters
-;; below: a guarded reference, because scheme-adapter-runtime.ss loads this file
-;; BEFORE values.ss defines jolt-finally-in. That load gets #f here, which makes
-;; the predicate false everywhere and the filter a no-op — exactly the
-;; pre-existing behaviour, which is all the R1 gate needs. rt.ss re-loads this
-;; file after values.ss and re-captures the real procedure, the same harmless
-;; re-define pattern used for jolt-vreg-current-fiber.
-(define jolt-finally-marker
-  (guard (e (#t #f)) jolt-finally-in))
+;; The marker is values.ss's jolt-finally-in, which does not exist yet when this
+;; file loads: rt.ss hands it over (jolt-fibers-bind-runtime! below). Until then
+;; it is #f, which makes the predicate false everywhere and the filter a no-op.
+(define jolt-finally-marker #f)
 (define jolt-sa-winders
   (guard (e (#t (lambda () '()))) sa-current-winders))
 (define jolt-sa-winders-set!
@@ -277,7 +272,7 @@
 ;; frame, on the way out.
 ;;
 ;; It needs no guard anyway. Reading and writing the chain cannot fail, and when
-;; jolt-finally-marker is #f (the adapter-time load, before values.ss)
+;; jolt-finally-marker is #f (a standalone load, with no runtime)
 ;; jolt-finally-winder? is false everywhere, jolt-park-winders returns its
 ;; argument, and no write happens at all — exactly the pre-existing behaviour.
 (define (jolt-park-drop-finallys!)
@@ -291,12 +286,9 @@
         (unless (or (null? w) (eq? w base))
           (let ((kept (jolt-park-winders* w base rtd jolt-winder-in-ref marker)))
             (unless (eq? kept w) (jolt-sa-winders-set! kept))))))))
-;; Installed only when the full runtime is present; a standalone load of this
-;; file (the R1 gate) has no values.ss, and the guard keeps that working — the
-;; same probe pattern this file already uses for the slice parameters.
-(guard (e (#t #f))
-  (set! jolt-park-unwinding?-hook
-        (lambda () (eqv? 1 (virtual-register jolt-vreg-park-unwinding)))))
+;; rt.ss installs this as values.ss's jolt-park-unwinding?-hook.
+(define (jolt-fiber-park-unwinding?)
+  (eqv? 1 (virtual-register jolt-vreg-park-unwinding)))
 
 ;; --- the carrier and the pool ------------------------------------------------
 ;; A carrier is an OS thread running the R4 loop shape: drain its run queue,
@@ -550,25 +542,19 @@
       f)))
 
 ;; The three thread parameters that make up a fiber's dynamic slice live in
-;; other host files (dyn-binding.ss's dyn-binding-stack, multimethods.ss's
-;; chez-current-ns-param, refs.ss's *txn*). The full boot defines all three
-;; BEFORE this file's last load (rt.ss loads fibers.ss last), so these
-;; references capture the real parameters there; a standalone load (the R1
-;; gate, or scheme-adapter-runtime.ss before the rest of rt.ss) sees them
-;; unbound and gets a private fallback parameter instead — behaviorally
-;; identical for the R1 semantics, and rt.ss's later re-load of this file
-;; re-captures the real ones (the harmless re-define pattern this file already
-;; uses for jolt-vreg-current-fiber). The probe is a guard on the reference,
-;; not top-level-bound? (blocklisted: fibers.ss is not a target-owned file).
-(define jolt-slice-stack-param
-  (guard (e (#t (make-thread-parameter '())))
-    dyn-binding-stack))
-(define jolt-slice-ns-param
-  (guard (e (#t (make-thread-parameter "user")))
-    chez-current-ns-param))
-(define jolt-slice-txn-param
-  (guard (e (#t (make-thread-parameter #f)))
-    *txn*))
+;; other host files (dyn-binding.ss's dyn-binding-stack, ns.ss's
+;; chez-current-ns-param, refs.ss's *txn*), all loaded after this one. A
+;; standalone load (the R1 gate) runs on the private parameters here, which
+;; behave the same for the R1 semantics; rt.ss hands over the real ones.
+(define jolt-slice-stack-param (make-thread-parameter '()))
+(define jolt-slice-ns-param (make-thread-parameter "user"))
+(define jolt-slice-txn-param (make-thread-parameter #f))
+;; Called once by rt.ss, before anything can run a fiber.
+(define (jolt-fibers-bind-runtime! finally-marker stack-param ns-param txn-param)
+  (set! jolt-finally-marker finally-marker)
+  (set! jolt-slice-stack-param stack-param)
+  (set! jolt-slice-ns-param ns-param)
+  (set! jolt-slice-txn-param txn-param))
 
 ;; The scheduler's own slice — the caller's dynamic state at drain entry —
 ;; kept per carrier in one mutable record so the per-run capture allocates
