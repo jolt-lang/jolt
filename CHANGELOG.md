@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gpu/buffer` memory is shared by the CPU and the GPU, `gpu/batch` sends many
   kernels at once, and `gpu/fold` reduces a range to a number. On an M1 Max an
   n-body step over 16384 bodies ran 55x faster than a native region (which is one
-  thread, in doubles) with the steps in a batch, and 30 to 40x one at a time. Kernels compile into a `jolt build` binary and need no shader compiler.
+  thread, in doubles) with the steps in a batch, and 30 to 40x one at a time.
+  Kernels compile into a `jolt build` binary and need no shader compiler.
 
 ### Changed
 
@@ -108,6 +109,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A `reify` of a persistent collection interface is that collection to
   `vector?`, `map?`, `set?`, `associative?` and the printer**, and one that is
   `Sequential` is `=` to a vector or seq with the same elements.
+
+- **Calling a dynamic var object calls the thread's binding.**
+  `(binding [*f* dec] (#'*f* 1))` called the root value, and so did
+  `(apply #'*f* [1])`.
 
 - **`ifn?` of a record is false.** It is a map, and not a function.
 

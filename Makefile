@@ -1374,7 +1374,9 @@ $(MIR-SRC-STAMP): mir-source
 	@mkdir -p target/mir
 	@d=$$(sh host/chez/mir-source.sh) || exit 1; \
 	  [ "$$(cat $@ 2>/dev/null)" = "$$d" ] || echo "$$d" > $@
+# The touch tells bin/jolt, which goes by dates, that an unchanged one is current.
 mirlib: $(MIR-SO)
+	@touch -c $(MIR-SO)
 $(MIR-SO): $(MIR-SRC-STAMP) host/chez/stub/jolt_mir.c
 	@d=$$(cat $(MIR-SRC-STAMP)); objs=; \
 	for f in $$d/mir.c $$d/mir-gen.c $$d/c2mir/c2mir.c host/chez/stub/jolt_mir.c; do \
