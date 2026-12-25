@@ -482,6 +482,29 @@
 (ok "count of a string seq's next" (= (- big-n 1) (jolt-count (jolt-next (jolt-seq big-str)))))
 (ok "count of a string seq allocates nothing per element"
     (< (bytes-of (lambda () (jolt-count (jolt-seq big-str)))) 1024))
+(for-each
+  (lambda (n)
+    (let ((src (list->vector (iota n))))
+      (ok (format "vec-set preserves all other slots and the original at width ~a" n)
+          (and (for-all
+                 (lambda (i)
+                   (let ((copy (vec-set src i 'changed)))
+                     (and (not (eq? copy src))
+                          (equal? (vector->list copy)
+                                  (map (lambda (j) (if (= i j) 'changed j)) (iota n))))))
+                 (iota n))
+               (equal? (vector->list src) (iota n))))))
+  '(1 2 3 4 5 31 32 33))
+;; These keyword hashes share their first five bits. Replacing a value
+;; copies both a one-child root and the four-slot leaf beneath it.
+(let* ((k (keyword #f "id")) (q (keyword #f "active"))
+       (a (jolt-hash-map-build (list k "1" q "true")))
+       (b (pmap-assoc a k 1)) (c (pmap-assoc b q #t)))
+  (ok "assoc preserves earlier versions across a shared hash prefix"
+      (and (= (chunk (key-hash k) 0) (chunk (key-hash q) 0))
+           (string=? (pmap-get a k #f) "1")
+           (string=? (pmap-get b q #f) "true")
+           (= (pmap-get c k #f) 1) (eq? (pmap-get c q #f) #t))))
 (define big-vec (apply jolt-vector (iota big-n)))
 (ok "count of an rseq" (= big-n (jolt-count (jolt-rseq big-vec))))
 (ok "count of an rseq's next" (= (- big-n 1) (jolt-count (jolt-next (jolt-rseq big-vec)))))
