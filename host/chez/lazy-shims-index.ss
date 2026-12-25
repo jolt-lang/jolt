@@ -73,6 +73,16 @@
      (tags "cleanable" "cleaner")
      (vars)
      (supers))
+    ("host/chez/java/concurrency-executors.ss"
+     (deps)
+     (classes "ArrayBlockingQueue" "ForkJoinPool" "LinkedBlockingQueue" "ReentrantLock" "ScheduledThreadPoolExecutor" "SynchronousQueue" "Timer" "java.util.Timer" "java.util.concurrent.ArrayBlockingQueue" "java.util.concurrent.ForkJoinPool" "java.util.concurrent.LinkedBlockingQueue" "java.util.concurrent.ScheduledThreadPoolExecutor" "java.util.concurrent.SynchronousQueue" "java.util.concurrent.locks.ReentrantLock")
+     (statics ("Executors" "newCachedThreadPool") ("Executors" "newFixedThreadPool") ("Executors" "newScheduledThreadPool") ("Executors" "newSingleThreadExecutor") ("Executors" "newSingleThreadScheduledExecutor") ("Executors" "newThreadPerTaskExecutor") ("Executors" "newVirtualThreadPerTaskExecutor") ("Executors" "newWorkStealingPool") ("java.util.concurrent.Executors" "newCachedThreadPool") ("java.util.concurrent.Executors" "newFixedThreadPool") ("java.util.concurrent.Executors" "newScheduledThreadPool") ("java.util.concurrent.Executors" "newSingleThreadExecutor") ("java.util.concurrent.Executors" "newSingleThreadScheduledExecutor") ("java.util.concurrent.Executors" "newThreadPerTaskExecutor") ("java.util.concurrent.Executors" "newVirtualThreadPerTaskExecutor") ("java.util.concurrent.Executors" "newWorkStealingPool"))
+     (methods)
+     (tags "abq" "condition" "executor-queue-view" "executor-queue-view-abq" "executor-queue-view-delayed" "executor-queue-view-sync" "fj-default-factory" "forkjoin-pool" "jx-abq-itr" "jx-lbq-itr" "lbq" "reentrant-lock" "scheduled-executor" "scheduled-future" "sync-queue" "timer")
+     (vars)
+     (supers
+       ("java.util.concurrent.ArrayBlockingQueue$Itr" "java.util.Iterator")
+       ("java.util.concurrent.LinkedBlockingQueue$Itr" "java.util.Iterator")))
     ("host/chez/java/concurrency-sync.ss"
      (deps)
      (classes "CyclicBarrier" "ReentrantReadWriteLock" "Semaphore" "java.util.concurrent.CyclicBarrier" "java.util.concurrent.Semaphore" "java.util.concurrent.locks.ReentrantReadWriteLock")
@@ -101,6 +111,23 @@
      (tags "hex-format")
      (vars)
      (supers))
+    ("host/chez/java/host-static-classes-extra.ss"
+     (deps)
+     (classes "Modifier" "SplittableRandom" "StringJoiner" "StringTokenizer" "ThreadLocalRandom" "java.lang.reflect.Modifier" "java.util.SplittableRandom" "java.util.concurrent.ThreadLocalRandom")
+     (statics ("Arrays" "asList") ("Arrays" "binarySearch") ("Arrays" "compare") ("Arrays" "compareUnsigned") ("Arrays" "deepToString") ("Arrays" "mismatch") ("Arrays" "toString") ("java.util.Arrays" "asList") ("java.util.Arrays" "binarySearch") ("java.util.Arrays" "compare") ("java.util.Arrays" "compareUnsigned") ("java.util.Arrays" "deepToString") ("java.util.Arrays" "mismatch") ("java.util.Arrays" "toString"))
+     (methods)
+     (tags "arrays-aslist" "splittable-random" "string-joiner" "string-tokenizer" "thread-local-random")
+     (vars)
+     (supers))
+    ("host/chez/java/io-streams-extra.ss"
+     (deps)
+     (classes "PipedInputStream" "PipedOutputStream" "RandomAccessFile" "java.io.PipedInputStream" "java.io.PipedOutputStream" "java.io.RandomAccessFile")
+     (statics)
+     (methods "connect")
+     (tags "random-access-file")
+     (vars)
+     (supers
+       ("java.io.RandomAccessFile" "java.io.Closeable" "java.io.DataInput" "java.io.DataOutput")))
     ("host/chez/java/jutil-concurrent.ss"
      (deps)
      (classes "BitSet" "ConcurrentLinkedDeque" "ConcurrentLinkedQueue" "ConcurrentSkipListMap" "ConcurrentSkipListSet" "CopyOnWriteArrayList" "CopyOnWriteArraySet" "Hashtable" "PriorityQueue" "Stack" "Vector" "java.util.BitSet" "java.util.Hashtable" "java.util.PriorityQueue" "java.util.Stack" "java.util.Vector" "java.util.concurrent.ConcurrentLinkedDeque" "java.util.concurrent.ConcurrentLinkedQueue" "java.util.concurrent.ConcurrentSkipListMap" "java.util.concurrent.ConcurrentSkipListSet" "java.util.concurrent.CopyOnWriteArrayList" "java.util.concurrent.CopyOnWriteArraySet")
@@ -162,7 +189,7 @@
        ("sun.nio.fs.PollingWatchService" "java.nio.file.WatchService")
        ("sun.nio.fs.PollingWatchService$PollingWatchKey" "java.nio.file.WatchKey")))
     ("host/chez/java/priority-blocking-queue.ss"
-     (deps "host/chez/java/jutil-concurrent.ss")
+     (deps "host/chez/java/concurrency-executors.ss" "host/chez/java/jutil-concurrent.ss")
      (classes "PriorityBlockingQueue" "java.util.concurrent.PriorityBlockingQueue")
      (statics)
      (methods)
