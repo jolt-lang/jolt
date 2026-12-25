@@ -15,9 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compiled: a kernel in which two iterations could touch the same cell does not
   compile, and an index out of bounds or a long overflow raises as in a region.
   `gpu/buffer` memory is shared by the CPU and the GPU, `gpu/batch` sends many
-  kernels at once, and `gpu/fold` reduces a range to a number. An n-body step over
-  16384 bodies ran about 70x faster than the same loop as a native region on an M1
-  Max. Kernels compile into a `jolt build` binary and need no shader compiler.
+  kernels at once, and `gpu/fold` reduces a range to a number. On an M1 Max an
+  n-body step over 16384 bodies ran 55x faster than a native region (which is one
+  thread, in doubles) with the steps in a batch, and 30 to 40x one at a time. Kernels compile into a `jolt build` binary and need no shader compiler.
 
 ### Changed
 

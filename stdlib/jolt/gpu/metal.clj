@@ -68,11 +68,16 @@
           :max (send0 p (sel "maxTotalThreadsPerThreadgroup"))
           :width (send0 p (sel "threadExecutionWidth"))})))))
 
-(defn- group-size [{:keys [max width]} [x _ _] ndims]
-  (case (long ndims)
-    1 [(min max x) 1 1]
-    2 [width (quot max width) 1]
-    (if (>= max (* 16 width)) [width 4 4] [width 1 1])))
+(defn- group-size
+  "The threadgroup for a grid: about 128 iterations. The most a pipeline allows
+  (1024) leaves some of the GPU's cores without a group on grids of a few tens
+  of thousands, which cost an n-body step over 16384 bodies 1.6x."
+  [{:keys [max width]} [x _ _] ndims]
+  (let [room (quot max width)]
+    (case (long ndims)
+      1 [(min max 128 x) 1 1]
+      2 [width (min room 4) 1]
+      (if (>= room 4) [width 2 2] [width 1 1]))))
 
 (defn- write-size! [p [x y z]]
   (ffi/write p :size_t x 0) (ffi/write p :size_t y 8) (ffi/write p :size_t z 16))
