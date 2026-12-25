@@ -700,10 +700,23 @@
               (loop (cdr e) (cons nm seen) (cons (car e) acc)))))))
 
 ;; Record one macro expansion made by OD so a fallback compile replays it once.
+;; The second field is FORM with sets for the reader's set forms, which a core macro
+;; around it would have made, or #f when there is nothing of the kind in it. FORM
+;; may be so already (od-compile-list-form), and the compiler's own equal copy.
 (define (od-record-expansion! exp-box form expanded)
   (when exp-box
-    (let* ((nf (hc-walk-form hc-macro-visit (make-eq-hashtable) form))
-           (nf* (if (eq? nf form) #f nf)))
+    (let* ((made? #f)
+           (nf (hc-walk-form
+                 (lambda (x)
+                   (or (hc-macro-visit x)
+                       (begin
+                         (unless (or (symbol-t? x) (cseq? x) (pvec? x) (pmap? x) (empty-list-t? x)
+                                     (keyword-t? x) (string? x) (fixnum? x) (flonum? x)
+                                     (boolean? x) (char? x) (jolt-nil? x))
+                           (set! made? #t))
+                         #f)))
+                 (make-eq-hashtable) form))
+           (nf* (and (or made? (not (eq? nf form))) nf)))
       (set-box! exp-box (cons (vector form nf* expanded) (unbox exp-box))))))
 
 ;; Run `jolt-compile-eval-form-fallback` with any expansions already recorded in

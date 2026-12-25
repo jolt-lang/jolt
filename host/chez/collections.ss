@@ -2483,8 +2483,8 @@
   (case-lambda
     ((m k site) (jolt-kw-get-site* m k site jolt-nil))
     ((m k site d)
-     (if (and (eq? d jolt-nil) (or (jreify? m) (and (jrec? m) (not (jrec-record? m)))))
-         (jolt-get-nil-default m k)
+     (if (and (eq? d jolt-nil) (not (pmap? m)))
+         (jolt-kw-get-nil-default m k site)
          (jolt-kw-get-site* m k site d)))))
 
 ;; jrec? / jrec-ref live in records.ss (loaded later); these are forward references
@@ -2524,7 +2524,7 @@
     ;; the two was called (records-dispatch.ss)
     ((coll k d)
      (cond ((pmap? coll) (pmap-fast-get coll k d))
-           ((and (eq? d jolt-nil) (or (jrec? coll) (jreify? coll))) (jolt-get-nil-default coll k))
+           ((and (eq? d jolt-nil) (not (pvec? coll))) (jolt-get-nil-default coll k))
            (else (jolt-get-dispatch coll k d))))))
 
 ;; A deftype implementing a clojure.lang collection interface (Indexed/Counted/

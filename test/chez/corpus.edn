@@ -5221,7 +5221,7 @@
   {:suite "host-interop / proven string target" :label "literal target methods" :expected "[5 true \"AB\" 99162322]" :actual "[(.length \"hello\") (.isEmpty \"\") (.toUpperCase \"ab\") (.hashCode \"hello\")]" :portability :common}
   {:suite "host-interop / proven string target" :label "^String param hint routes to the direct natives" :expected "[1 \"-b\" true]" :actual "((fn [^String s] [(.indexOf s 45) (.substring s 1 3) (.endsWith s \"-c\")]) \"a-b-c\")" :portability :common}
   {:suite "host-interop / proven string target" :label "call-site ^String tag on a local" :expected "3" :actual "(let [s \"abc\"] (.length ^String s))" :portability :common}
-  {:suite "host-interop / proven string target" :label "lying ^String hint on .toString returns receiver" :expected "42" :actual "((fn [^String s] (.toString s)) 42)" :portability :jvm}
+  {:suite "host-interop / proven string target" :label "lying ^String hint on .toString throws" :expected :throws :actual "((fn [^String s] (.toString s)) 42)" :portability :jvm}
   {:suite "host-interop / proven string target" :label "lying ^String hint on .length throws" :expected :throws :actual "((fn [^String s] (.length s)) 42)" :portability :jvm}
   {:suite "host-interop / proven string target" :label "literal .startsWith nil throws" :expected :throws :actual "(.startsWith \"abc\" nil)" :portability :jvm}
   {:suite "host-interop / proven string target" :label "literal .endsWith non-string throws" :expected :throws :actual "(.endsWith \"abc\" 5)" :portability :jvm}

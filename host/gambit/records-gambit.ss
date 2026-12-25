@@ -5465,12 +5465,20 @@
                d)))
         (else d)))))
 
+(define (jolt-kw-get-nil-default m k site)
+  (if (or (jreify? m) (and (jrec? m) (not (jrec-record? m))))
+      (jolt-get-nil-default m k)
+      (jolt-kw-get-site* m k site jolt-nil)))
+
 (define (jolt-get-nil-default coll k)
-  (let ((m (if (jrec? coll)
-               (let ((va (vector-ref (jrdesc-ifc-of coll) 6)))
-                 (and va (car va)))
-               (let ((m (reify-method-ref coll "valAt")))
-                 (and m (proc-accepts? m 3) m)))))
+  (let ((m (cond
+             ((jrec? coll)
+              (let ((va (vector-ref (jrdesc-ifc-of coll) 6)))
+                (and va (car va))))
+             ((jreify? coll)
+              (let ((m (reify-method-ref coll "valAt")))
+                (and m (proc-accepts? m 3) m)))
+             (else #f))))
     (if m
         (jolt-invoke m coll k jolt-nil)
         (jolt-get-dispatch coll k jolt-nil))))
