@@ -2757,14 +2757,13 @@
 ;; LineNumberReader half, which owns the line count. Pushback sits ABOVE this (as
 ;; it does on the JVM), so an unread \n is handed straight back and does not
 ;; count a second line.
-(define (pbr-read-translated self)
-  (let* ((st (jhost-state self))
-         (c (read-unit (vector-ref st 0)))
-         (n (and (number? c) (jnum->exact c))))
+(define (pbr-read-translated st)
+  (let* ((c (read-unit (vector-ref st 0)))
+         (n (if (fixnum? c) c (and (number? c) (jnum->exact c)))))
     (cond
       ((and (vector-ref st 5) (eqv? n 10))     ; the \n of a \r\n pair, already counted
        (vector-set! st 5 #f)
-       (pbr-read-translated self))
+       (pbr-read-translated st))
       (else
        (vector-set! st 5 (eqv? n 13))
        (cond
@@ -2801,9 +2800,9 @@
               (let* ((st (jhost-state self)) (pushed (vector-ref st 1))
                      (c (cond
                           ((pair? pushed) (vector-set! st 1 (cdr pushed)) (car pushed))
-                          ((vector-ref st 2) (pbr-read-translated self))
+                          ((vector-ref st 2) (pbr-read-translated st))
                           (else (read-unit (vector-ref st 0)))))
-                     (n (and (number? c) (jnum->exact c))))
+                     (n (if (fixnum? c) c (and (number? c) (jnum->exact c)))))
                 (vector-set! st 7 (vector-ref st 6))
                 (cond ((or (eqv? n 10) (eqv? n -1) (jolt-nil? c))
                        (vector-set! st 6 #t)
