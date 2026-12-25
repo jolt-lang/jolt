@@ -1081,6 +1081,8 @@
       (= n 1) (list ps (list 'clojure.core/protocol-dispatch1 pn mn obj))
       (= n 2) (list ps (list 'clojure.core/protocol-dispatch2 pn mn obj (nth ps 1)))
       (= n 3) (list ps (list 'clojure.core/protocol-dispatch3 pn mn obj (nth ps 1) (nth ps 2)))
+      (= n 4) (list ps (list 'clojure.core/protocol-dispatch4 pn mn obj (nth ps 1) (nth ps 2) (nth ps 3)))
+      (= n 5) (list ps (list 'clojure.core/protocol-dispatch5 pn mn obj (nth ps 1) (nth ps 2) (nth ps 3) (nth ps 4)))
       :else   (list ps (list 'clojure.core/protocol-dispatch pn mn obj (vec (rest ps)))))))
 
 ;; The def of one protocol method sig: its dispatch fn under the var metadata

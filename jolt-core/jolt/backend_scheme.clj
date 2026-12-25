@@ -702,18 +702,22 @@
                 (let [pk (protocol-call-key nil (:ns (:fnode c)) (:name (:fnode c)) n)]
                   (when-not (nil? pk) pk)))]
     (or (defn-self-call c pcell via pk fsrc args callee)
-    (ordered-call (cons (:fnode c) (:arg-nodes c)) (cons fsrc args)
-                  (fn [operands]
-                    (let [cell (and chez? (second (re-find var-cell-deref-re (first operands))))]
-                      (cond
-                        via
-                        (emit-proto-site-call (assoc c :fnode {:op :var :ns (:ns (nth via 0)) :name (:name (nth via 0))})
-                                              (first operands) operands callee (nth via 1) true)
-                        pk
-                        (emit-proto-site-call c (if cell (str "(jolt-var-fn " cell ")") (first operands))
-                                              operands callee pk pooled?)
-                        cell (emit-open-call c (str "(jolt-var-fn " cell ")") operands callee)
-                        :else (emit-call (:tail? c) callee operands (:tl c) (:ich c)))))))))
+        ;; Both open calls already bind the callee, then the arguments in a
+        ;; let*. ordered-call would hide the cell behind a temporary as soon
+        ;; as any argument needs evaluation.
+        (if (and pcell (not via))
+          (let [vf (str "(jolt-var-fn " pcell ")")]
+            (if pk
+              (emit-proto-site-call c vf (cons fsrc args) callee pk pooled?)
+              (emit-open-call c vf (cons fsrc args) callee)))
+          (ordered-call (cons (:fnode c) (:arg-nodes c)) (cons fsrc args)
+                        (fn [operands]
+                          (cond
+                            via
+                            (emit-proto-site-call (assoc c :fnode {:op :var :ns (:ns (nth via 0)) :name (:name (nth via 0))})
+                                                  (first operands) operands callee (nth via 1) true)
+                            pk (emit-proto-site-call c (first operands) operands callee pk pooled?)
+                            :else (emit-call (:tail? c) callee operands (:tl c) (:ich c)))))))))
 
 ;; The default value of a lookup's optional third operand, as spliced text.
 (defn- default-arg-str [as] (if (> (count as) 1) (str " " (nth as 1)) ""))
@@ -948,7 +952,8 @@
 ;; whole-program inferred (the only other place a call gets a PIC). Gated like
 ;; the other site caches so the seed mint stays a byte-fixpoint.
 (def ^:private protocol-dispatch-arity
-  {"protocol-dispatch1" 3 "protocol-dispatch2" 4 "protocol-dispatch3" 5})
+  {"protocol-dispatch1" 3 "protocol-dispatch2" 4 "protocol-dispatch3" 5
+   "protocol-dispatch4" 6 "protocol-dispatch5" 7})
 
 (defn- protocol-shim-call? [fnode arg-nodes]
   (and *const-pool* (var-cache?)

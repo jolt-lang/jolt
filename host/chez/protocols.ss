@@ -1658,7 +1658,11 @@
   ((protocol-resolve proto-name method-name obj) obj a))
 (define (protocol-dispatch3 proto-name method-name obj a b)
   ((protocol-resolve proto-name method-name obj) obj a b))
-;; the variadic fallback (a declared arity of 4+ args) takes a seqable rest.
+(define (protocol-dispatch4 proto-name method-name obj a b c)
+  ((protocol-resolve proto-name method-name obj) obj a b c))
+(define (protocol-dispatch5 proto-name method-name obj a b c d)
+  ((protocol-resolve proto-name method-name obj) obj a b c d))
+;; the variadic fallback (a declared arity of 6+ args) takes a seqable rest.
 (define (protocol-dispatch proto-name method-name obj rest-args)
   (let ((rest (if (jolt-nil? rest-args) '() (seq->list rest-args))))
     (apply (protocol-resolve proto-name method-name obj) obj rest)))
