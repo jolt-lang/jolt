@@ -121,12 +121,12 @@
 ;; Lone high surrogate with prefix, then toString, then low surrogate
 (let [hi (char 0xD83D)
       lo (char 0xDE00)
-      sb (doto (StringBuilder.) (.append "a") (.append hi))]
-  (let [s1 (.toString sb)]
-    (check-eq "prefixed lone high surrogate toString" s1 "a\uFFFD")
-    (.append sb lo)
-    (check-eq "prefixed lone high then toString then low does NOT pair"
-              (.toString sb) "a\uFFFD\uFFFD")))
+      sb (doto (StringBuilder.) (.append "a") (.append hi))
+      s1 (.toString sb)]
+  (check-eq "prefixed lone high surrogate toString" s1 "a\uFFFD")
+  (.append sb lo)
+  (check-eq "prefixed lone high then toString then low does NOT pair"
+            (.toString sb) "a\uFFFD\uFFFD"))
 
 ;; StringBuffer & StringWriter
 (let [buf (StringBuffer.)]
