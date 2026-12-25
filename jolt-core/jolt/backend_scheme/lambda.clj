@@ -6,12 +6,13 @@
   Arity bodies are lowered through the `emit` the back end passes in."
   (:require [clojure.string :as str]
             [jolt.backend-scheme.names :refer [chez-str-lit munge-chars munge-name]]
+            [jolt.analyzer.tree :as tree]
             [jolt.ir :as ir :refer [reduce-ir-children]]
             [jolt.backend-scheme.session
              :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?* site-entry
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
-                     debug-locals? *in-fn?* fresh-label seed-mint? target trace-frames?]]
+                     debug-locals? *in-fn?* fresh-label seed-mint? target trace-frames? var-cache?]]
             [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* hoist-const hoist-const-per-site]]
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses captures-read]]
             [jolt.backend-scheme.fnsrc
@@ -125,6 +126,12 @@
                   " (if (and " d " (eq? " d " (unbox " site "))) #t"
                   " (jrec-self-site-fill! " site " " pm " " layout "))))")]))))))
 
+(defn- lambda-params [params restp]
+  (cond
+    (and restp (empty? params)) restp
+    restp (str "(" (str/join " " params) " . " restp ")")
+    :else (str "(" (str/join " " params) ")")))
+
 (defn- emit-arity-clause [emit a]
   (let [orig (:params a)
         nh (into {} (:nhints a))
@@ -170,10 +177,7 @@
                (str "(let (" (str/join " " (map (fn [[p v k]] (str "(" v " (jolt-array-vec-of " p " " (akind-lit k) "))")) ahoists))
                     ") " body ")")
                body)
-        paramlist (cond
-                    (and restp (empty? params)) restp
-                    restp (str "(" (str/join " " params) " . " restp ")")
-                    :else (str "(" (str/join " " params) ")"))
+        paramlist (lambda-params params restp)
         pbind (map (fn [o p] (str "(" p " " (nhint-init nh o p) ")")) orig params)
         ;; jolt-rest-seq, not list->cseq: it also unwraps the lazy-rest box that
         ;; jolt-apply hands a registered variadic fn, so (apply f infinite-seq)
@@ -182,6 +186,8 @@
                 (concat pbind [(str "(" restp " (jolt-rest-seq " restp "))")])
                 pbind)
         lett (str "(let " label " (" (str/join " " binds) ") " body ")")
+        ;; Bind the captures outside the recur loop, once per method call.
+        lett (if-let [bs (:reify-bindings a)] (str "(let* (" bs ") " lett ")") lett)
         ;; a ^double/^long return hint coerces the arity's value on the way out
         ;; (jolt->fl / jolt->fx), like a JVM primitive return — so a caller's
         ;; arithmetic over the result is sound.
@@ -698,3 +704,67 @@
         lambda (fn-lambda clauses arities id-nm once)
         me (when (and dv ds @(:used ds)) (:me ds))]
     (bind-fn-lambda node lambda qname fnsrc-nm src-ns arities me)))
+
+;; Analyze captures after inlining. Nested functions can still carry the
+;; original source names for image restore, so ignore those cached summaries.
+(defn- without-free-names [node]
+  (ir/map-ir-children without-free-names
+                      (if (= :fn (:op node)) (dissoc node :free-names) node)))
+
+(defn- reify-arity [a]
+  (let [body (without-free-names (:body a))]
+    (assoc a :captures (tree/fn-free-names [(assoc a :body body)] nil))))
+
+(defn- bind-reify-env [index a]
+  (if (empty? (:captures a))
+    a
+    (let [receiver (munge-name (first (:params a)))
+          env (str "(jreify-env " receiver ")")
+          tmp (fresh-label "_re$")
+          binds (if (= 1 (count index))
+                  (str "(" (munge-name (first (:captures a))) " " env ")")
+                  (str "(" tmp " " env ")"
+                       (apply str (map (fn [nm]
+                                         (str " (" (munge-name nm) " (vector-ref " tmp " " (get index nm) "))"))
+                                       (:captures a)))))]
+      (assoc a :reify-bindings binds))))
+
+;; A reify method always receives its instance as the first parameter. Compile
+;; it once with captures read from there. A new instance then needs only the
+;; values, not a vector of freshly allocated method closures.
+(defn- emit-reify-site [emit shape methods]
+  (let [methods (mapv #(update % :arities (fn [as] (mapv reify-arity as))) methods)
+        names (vec (sort (into #{} (mapcat :captures) (mapcat :arities methods))))
+        index (zipmap names (range))
+        procs (binding [*array-vecs* {} *self-recs* {} *known-procs* {} *defn-self* nil
+                        *letrec-binders* #{} *psite-owner* :none *fnsrc-def-init?* false
+                        *sentinel-catches* {} *step-variant* nil]
+                (mapv (fn [m]
+                        (emit-fn emit (assoc m :free-names []
+                                             :arities (mapv #(bind-reify-env index %) (:arities m)))))
+                      methods))
+        layout (hoist-const-per-site
+                 (str "(reify-site-layout-closed " shape " (vector " (str/join " " procs) "))"))
+        env (case (count names)
+              0 "#f"
+              1 (munge-name (first names))
+              (str "(vector " (str/join " " (map munge-name names)) ")"))]
+    (str "(make-reified-closed " layout " " env ")")))
+
+;; Only the macro's load-time reify shape has a stable method layout. Leave
+;; with-meta around the result as an ordinary call, including under with-redefs.
+(defn emit-closed-reify [emit node]
+  (let [f (:fn node)]
+    (when (and (= "make-reified-at" (:name f)) (= :var (:op f))
+               (= "clojure.core" (:ns f)) (= :chez (target))
+               *const-pool* (var-cache?) (not *dbg-scope*)
+               (not *once-clears*))
+      (let [[shape & methods] (:args node)
+            site (:fn (:expr shape))]
+        (when (and (= :load-time-value (:op shape))
+                   (= "reify-site-shape" (:name site))
+                   (or (= :host (:op site)) (= "jolt.host" (:ns site)))
+                   (every? (fn [m] (and (= :fn (:op m)) (not (:once m)) (not (:name m))
+                                        (every? #(seq (:params %)) (:arities m))))
+                           methods))
+          (emit-reify-site emit (emit shape) methods))))))

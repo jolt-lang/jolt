@@ -45,6 +45,15 @@
   {:suite "aclone" :label "a hinted aclone lowers to jolt-vaclone, which throws on nil; an unhinted one keeps the core call" :expr "(let [emit (fn [form] (jolt.backend-scheme/emit-top-form (jolt.passes.numeric/annotate (jolt.analyzer/analyze (jolt.host/ctx-for-ns \"app.core\") form (@#'jolt.analyzer/empty-env)))))] [(boolean (re-find #\"jolt-vaclone\" (emit (quote (defn f [^longs a] (aclone a)))))) (boolean (re-find #\"jolt-vaclone\" (emit (quote (defn g [a] (aclone a))))))])" :expected "[true false]"}
   {:suite "vec" :label "jolt snapshots even short reference arrays that JVM vec can share" :expr "(mapv (fn [n] (let [a (object-array (range n)) v (vec a)] (aset a 0 :changed) (aset a (dec n) nil) (= v (range n)))) [3 32 33])" :expected "[true true true]"}
   {:suite "vec" :label "createOwning snapshots short and trie-sized reference arrays" :expr "(mapv (fn [n] (let [a (object-array (range n)) v (clojure.lang.LazilyPersistentVector/createOwning a)] (when (pos? n) (aset a 0 nil)) (= v (range n)))) [0 2 32 33 1025])" :expected "[true true true true true]"}
+  {:suite "checked-map" :label "createWithCheck snapshots keys and values and preserves insertion order"
+   :expr "(let [a (object-array [:z nil \"a\" false 1 :one 'b 2]) m (clojure.lang.PersistentArrayMap/createWithCheck a)] (aset a 0 :other) (aset a 7 :changed) [(vec (keys m)) (vec (vals m))])"
+   :expected "[[:z \"a\" 1 b] [nil false :one 2]]"}
+  {:suite "checked-map" :label "createWithCheck promotes at the same entry as repeated assoc"
+   :expr "(let [ks (mapv #(keyword (str \"k\" %)) (range 65))] (every? (fn [xs] (let [pairs (mapv vector xs (range)) m (clojure.lang.PersistentArrayMap/createWithCheck (object-array (mapcat identity pairs))) ref (reduce (fn [m [k v]] (assoc m k v)) {} pairs)] (and (= m ref) (= (class m) (class ref)) (= (keys m) (keys ref))))) [[] (range 8) (range 9) (conj (vec (range 8)) :k) (pop ks) ks]))"
+   :expected "true"}
+  {:suite "checked-map" :label "createWithCheck reports duplicates even across the fallback and before an odd final key"
+   :expr "(mapv (fn [xs] (try (clojure.lang.PersistentArrayMap/createWithCheck (object-array xs)) (catch IllegalArgumentException e (ex-message e)))) [[:a nil :a 2] [:a 1 nil 2 :a 3] [:a 1 :a 2 :b] [:a 1 :b]])"
+   :expected "[\"Duplicate key: :a\" \"Duplicate key: :a\" \"Duplicate key: :a\" \"PersistentArrayMap: odd key/value count\"]"}
   ;; An array's seq is ArraySeq, lazy over the array (#1548): each element read on
   ;; demand, so a seq not yet walked past an index sees a later aset there, and
   ;; its rest is another ArraySeq of the same flavor.
@@ -322,6 +331,12 @@
   {:suite "queue" :expr "(= [1 2 3] (into clojure.lang.PersistentQueue/EMPTY [1 2 3]))" :expected "true"}
   {:suite "queue" :expr "(first (into clojure.lang.PersistentQueue/EMPTY [1 2 3]))" :expected "1"}
   {:suite "into" :label "(into) is an empty vector" :expr "(let [r (into)] [r (vector? r)])" :expected "[[] true]"}
+  {:suite "apply" :label "short vector arguments keep their order, fixed arity checks, prefixes and variadic dispatch"
+   :expr "(let [v (vec (range 10)) f (fn ([x y] :fixed) ([x y & xs] (vec xs)))] [(every? (fn [n] (let [a (subvec v 0 n)] (= a (apply vector a)))) (range 11)) (apply f [0 1]) (apply f [0 1 2 3]) (apply - 10 [1 2]) (try (apply inc [0 1]) (catch clojure.lang.ArityException _ :arity))])"
+   :expected "[true :fixed [2 3] 7 :arity]"}
+  {:suite "apply" :label "a full vector tail supplies every record field in order and adjacent widths still check arity"
+   :expr "(do (defrecord ApplyWide [a b c d e f g h i j k l m n o p q r s t u v w x y z aa ab ac ad ae af]) (mapv (fn [n] (try (let [args (vec (range n)) r (apply ->ApplyWide args)] (= args (vec (vals r)))) (catch clojure.lang.ArityException _ :arity))) [31 32 33]))"
+   :expected "[:arity true :arity]"}
   {:suite "apply" :label "two object arguments preserve arity, prefixes and variadic calls" :expr "(let [a (object-array [1 2])] [(apply - a) (apply vector :p a) (apply (fn [x & xs] [x (vec xs)]) a) (try (apply inc a) (catch clojure.lang.ArityException _ :arity))])" :expected "[-1 [:p 1 2] [1 [2]] :arity]"}
   {:suite "into" :label "(into to) is to, meta and all" :expr "(let [m (with-meta {:a 1} {:k 1}) r (into m)] [(identical? m r) (meta r) (into nil) (into '(1 2))])" :expected "[true {:k 1} nil (1 2)]"}
   {:suite "into" :label "0- and 1-arity through apply and as a value" :expr "[(apply into []) (apply into [[1]]) ((identity into)) ((identity into) #{1})]" :expected "[[] [1] [] #{1}]"}
@@ -4763,7 +4778,7 @@
   ;; indexed-invoke). Every other receiver and index keeps nth's own answer.
   ;; deftype methods read and write their fields by slot (records-dispatch.ss
   ;; jrec-own-slot-miss), and a protocol fn carries its own inline cache
-  ;; (backend_scheme.clj protocol-shim-call?) -- the reader-layer costs behind
+  ;; (backend_scheme/calls.clj protocol-shim-call?) -- the reader-layer costs behind
   ;; #1646. An empty java.util List seqs to nil without an iterator.
   {:suite "indexed-read" :label "nth/get/invoke on vectors of every shape: all tail, one trie level, two" :expr "(let [rd (fn [v] (let [n (count v)] (loop [i 0 a [] b [] c []] (if (< i n) (recur (inc i) (conj a (nth v i)) (conj b (get v i)) (conj c (v i))) [(= a b c (vec (range n))) (nth v (dec n)) (get v (dec n)) (v 0)]))))] [(rd (vec (range 1))) (rd (vec (range 32))) (rd (vec (range 33))) (rd (vec (range 1100))) (rd (vec (range 40000)))])" :expected "[[true 0 0 0] [true 31 31 0] [true 32 32 0] [true 1099 1099 0] [true 39999 39999 0]]"}
   {:suite "indexed-read" :label "a relaxed (catvec) vector reads through its size tables" :expr "(do (require '[clojure.core.rrb-vector :as fv]) (let [v (fv/catvec (vec (range 37)) (vec (range 37 1200)) (vec (range 1200 1270))) n (count v)] [(= (vec (range n)) (loop [i 0 a []] (if (< i n) (recur (inc i) (conj a (nth v i))) a))) (nth v 36) (get v 37) (v 1269) (nth v 1199)]))" :expected "[true 36 37 1269 1199]"}
@@ -5759,6 +5774,48 @@
   {:suite "image" :label "a reify written as its var keeps the metadata it carries, and nothing is left in the metadata side table"
    :expr "(do (require (quote [jolt.image :as im])) (def img-meta-reify (with-meta (reify clojure.lang.IDeref (deref [_] 7)) {:a 1})) (let [n (jolt.host/scheme-eval-string \"(lambda () (hashtable-size meta-table))\") f (str (java.io.File/createTempFile \"reify\" \".img\")) before (n) _ (im/dump! f {:x img-meta-reify}) r (:x (im/read-image f))] (.delete (java.io.File. f)) [(identical? r img-meta-reify) (meta r) @r (<= (n) before)]))"
    :expected "[true {:a 1} 7 true]"}
+  {:suite "delay" :label "the delay owns its object monitor while realizing, including before the first other thread"
+   :expr "(let [holder (atom nil) runs (atom 0) d (delay (swap! runs inc) (let [x @holder] [(Thread/holdsLock x) (locking x (.notifyAll x) (Thread/holdsLock x)) (Thread/holdsLock x)]))] (reset! holder d) [(Thread/holdsLock d) @d @d (Thread/holdsLock d) @runs])"
+   :expected "[false [true true true] [true true true] false 1]"}
+  {:suite "delay" :label "concurrent readers see one evaluation and the same cached result"
+   :expr "(let [runs (atom 0) started (promise) finish (promise) d (delay (swap! runs inc) (deliver started true) @finish) a (future @d) _ @started b (future @d)] (deliver finish :ok) [@a @b @runs])"
+   :expected "[:ok :ok 1]"}
+  {:suite "array-seq" :label "object-array numeric sizes retain signed int narrowing"
+   :expr "[(alength (object-array 4294967297)) (try (object-array 4294967295) :ok (catch NegativeArraySizeException _ :negative))]"
+   :expected "[1 :negative]"}
+  {:suite "array-seq" :label "createOwning snapshots short and multi-leaf reference arrays"
+   :expr "(mapv (fn [n] (let [src (vec (range n)) a (object-array src) v (clojure.lang.LazilyPersistentVector/createOwning a)] (when (pos? n) (aset a (dec n) :changed)) (= src v))) [0 1 2 3 4 31 32 33 65])"
+   :expected "[true true true true true true true true true]"}
+  {:suite "reify" :label "a captured method can return fresh closures and with-meta stays a normal var call"
+   :expr "(do (defprotocol Capture (captured [x])) (defn make-cap [x y] (reify Capture (captured [_] (let [f (fn [z] (+ x z))] (fn [] (f y)))))) (let [a (make-cap 1 2) b (make-cap 3 4) f (captured a) g (captured b)] [(f) (g) (f) (identical? f (captured a)) (with-redefs [with-meta (fn [_ m] (:tag m))] (with-meta (reify Capture (captured [_] 9)) {:tag :called}))]))"
+   :expected "[3 7 3 false :called]"}
+  {:suite "open-call" :label "a var call with non-trivial arguments at 5+ arity open-codes through jolt-var-fn and preserves left-to-right order"
+   :expr "(do (def oc-log (atom [])) (defn oc-f [a b c d e f] [a b c d e f]) (def oc-map {:k :val}) (let [r1 (oc-f (do (swap! oc-log conj 1) :a) (do (swap! oc-log conj 2) :b) :c :d :e :f) r2 (oc-map (do (swap! oc-log conj 3) :k)) emit (jolt.backend-scheme/emit-top-form (jolt.passes.numeric/annotate (jolt.analyzer/analyze (jolt.host/ctx-for-ns (str *ns*)) (quote (defn oc-caller [x] (oc-f (inc x) 2 3 4 5 6))) (@#'jolt.analyzer/empty-env))))] [r1 r2 @oc-log (boolean (re-find #\"jolt-var-fn\" emit)) (not (re-find #\"var-cell-deref\" emit))]))"
+   :expected "[[:a :b :c :d :e :f] :val [1 2 3] true true]"}
+  {:suite "protocols" :label "4- and 5-arg protocol methods dispatch positionally for records, reifies, and host types"
+   :expr "(do (defprotocol PWide (pw4 [this a b c]) (pw5 [this a b c d])) (defrecord RWide [x] PWide (pw4 [_ a b c] [:rec x a b c]) (pw5 [_ a b c d] [:rec5 x a b c d])) (extend-protocol PWide String (pw4 [s a b c] [:str s a b c]) (pw5 [s a b c d] [:str5 s a b c d])) (let [rf (reify PWide (pw4 [_ a b c] [:reify a b c]) (pw5 [_ a b c d] [:reify5 a b c d])) r (->RWide 9)] [(pw4 r 1 2 3) (pw5 r 1 2 3 4) (pw4 rf 1 2 3) (pw5 rf 1 2 3 4) (pw4 \"s\" 1 2 3) (pw5 \"s\" 1 2 3 4)]))"
+   :expected "[[:rec 9 1 2 3] [:rec5 9 1 2 3 4] [:reify 1 2 3] [:reify5 1 2 3 4] [:str \"s\" 1 2 3] [:str5 \"s\" 1 2 3 4]]"}
+  {:suite "reify" :label "closed-method reify preserves 0/1/multi captures, loop captures, multi-arity, recur, meta, nested reify, and protocol redefinition"
+   :expr "(do (defprotocol PClosed (pc0 [this]) (pc1 [this x] [this x y]) (pc-def [this])) (extend-protocol PClosed Object (pc-def [_] :obj-default)) (defprotocol PClosedRet (pcr [this])) (defn mk-c0 [] ^{:k 0} (reify PClosed (pc0 [_] :zero))) (defn mk-c1 [a] ^{:k a} (reify PClosed (pc0 [_] a) (pc1 [_ x] (+ a x)) (pc1 [_ x y] (+ a x y)))) (defn mk-cm [a b] ^{:k [a b]} (reify PClosed (pc0 [this] (if (pos? a) (let [f (fn [z] (+ b z))] (f a)) 0)) (pc1 [this n] (if (zero? n) [a b] (recur (dec n)))))) (defn mk-loop [] (loop [i 0 acc []] (if (= i 3) acc (recur (inc i) (conj acc (reify PClosed (pc0 [_] i))))))) (defn mk-nested [a] (reify PClosed (pc0 [_] (let [b (* a 10)] (reify PClosed (pc0 [_] (+ a b))))))) (defn mk-ret [a] (reify PClosedRet (pcr [_] a))) (let [r0 (mk-c0) r1 (mk-c1 5) r1m (with-meta r1 {:m 1}) rm (mk-cm 3 4) rl (mk-loop) rn (pc0 (mk-nested 2)) rret (mk-ret 99) _ [(pc0 r0) (pc0 r1) (pc1 r1 10) (pc1 r1 10 20) (pcr rret)] before [(pc0 r0) (meta r0) (pc0 r1) (pc1 r1 10) (pc1 r1 10 20) (meta r1) (pc0 r1m) (meta r1m) (pc0 rm) (pc1 rm 3) (mapv pc0 rl) (pc0 rn) (pc-def r0) (identical? r0 (mk-c0)) (pcr rret)]] (def rret-holder rret) (defprotocol PClosedRet (pcr [this])) (let [after [(satisfies? PClosedRet rret) (try (eval (quote (pcr rret-holder))) :ok (catch IllegalArgumentException _ :retired)) (try (with-meta (reify clojure.lang.IDeref (deref [_] 1)) 123) :ok (catch ClassCastException _ :cce))]] [before after])))"
+   :expected "[[:zero {:k 0} 5 15 35 {:k 5} 5 {:m 1} 7 [3 4] [0 1 2] 22 :obj-default false 99] [false :retired :cce]]"}
+  {:suite "some" :label "some fast path handles nil, short/long pvecs, lazy seqs, lists, and keyword/map predicates"
+   :expr "[(some even? nil) (some even? []) (some even? [1 3 4 5]) (some #{35} (vec (range 50))) (some :a [{:b 1} {:a 7} {:a 9}]) (some (fn [x] (when (> x 3) x)) (range)) (some {:k :hit} (list :a :k :b))]"
+   :expected "[nil nil true 35 7 4 :hit]"}
+  {:suite "qualified-pred" :label "qualified-keyword? and qualified-ident? match keywords, symbols, and non-idents"
+   :expr "[(mapv qualified-keyword? [:a :ns/a 'a 'ns/a \"a\" nil 1]) (mapv qualified-ident? [:a :ns/a 'a 'ns/a \"a\" nil 1])]"
+   :expected "[[false true false false false false false] [false true false true false false false]]"}
+  {:suite "checked-map" :label "createWithCheck detects duplicates across wide keyword maps (bloom path) and mixed-key promotion"
+   :expr "(let [ks (mapv #(keyword (str \"f\" %)) (range 64)) dup-end (object-array (conj (vec (mapcat (fn [k] [k 1]) ks)) :f0 2)) dup-mid (object-array (mapcat (fn [i] [(keyword (str \"f\" (if (= i 33) 5 i))) i]) (range 40))) mixed-early (object-array (into [:a 1 :b 2 3 :c] (mapcat (fn [i] [(keyword (str \"k\" i)) i]) (range 10)))) mixed-late (object-array (into (vec (mapcat (fn [i] [(keyword (str \"k\" i)) i]) (range 9))) [99 :v]))] [(try (clojure.lang.PersistentArrayMap/createWithCheck dup-end) :ok (catch IllegalArgumentException e (ex-message e))) (try (clojure.lang.PersistentArrayMap/createWithCheck dup-mid) :ok (catch IllegalArgumentException e (ex-message e))) (count (clojure.lang.PersistentArrayMap/createWithCheck mixed-early)) (count (clojure.lang.PersistentArrayMap/createWithCheck mixed-late))])"
+   :expected "[\"Duplicate key: :f0\" \"Duplicate key: :f5\" 13 10]"}
+  {:suite "reify" :label "polymorphic instance? site caches 12+ distinct reify kinds and invalidates on protocol redefinition"
+   :expr "(do (defprotocol PInstPoly (pip [this])) (defprotocol PInstOther (pio [this])) (defn check-pip [x] (instance? user.PInstPoly x)) (let [rs [(reify PInstPoly (pip [_] 0)) (reify PInstPoly (pip [_] 1)) (reify PInstPoly (pip [_] 2)) (reify PInstPoly (pip [_] 3)) (reify PInstPoly (pip [_] 4)) (reify PInstPoly (pip [_] 5)) (reify PInstPoly (pip [_] 6)) (reify PInstPoly (pip [_] 7)) (reify PInstPoly (pip [_] 8)) (reify PInstPoly (pip [_] 9)) (reify PInstOther (pio [_] 10)) (reify PInstOther (pio [_] 11)) :kw [1] nil] r1 (mapv check-pip rs) r2 (mapv check-pip rs)] (defprotocol PInstPoly (pip [this])) [(every? true? (subvec r1 0 10)) (every? false? (subvec r1 10)) (= r1 r2) (check-pip (first rs))]))"
+   :expected "[true true true false]"}
+  {:suite "collections" :label "subvec iterator walks elements in order, supports iterator-seq, and handles empty subvecs"
+   :expr "(let [sv (subvec [10 20 30 40 50] 1 4) it (.iterator sv) empty-it (.iterator (subvec [1 2] 1 1)) out (loop [acc []] (if (.hasNext it) (recur (conj acc (.next it))) acc))] [out (.hasNext it) (.hasNext empty-it) (vec (iterator-seq (.iterator sv))) (try (.next empty-it) :ok (catch java.util.NoSuchElementException _ :exhausted))])"
+   :expected "[[20 30 40] false false [20 30 40] :exhausted]"}
+  {:suite "collections" :label "HashMap keyword lookups distinguish unequal keywords and missing keys"
+   :expr "(let [m (java.util.HashMap. 16 0.75)] (doseq [i (range 40)] (.put m (keyword (str \"k\" i)) i)) [(.get m :k0) (.get m :k39) (.get m :missing) (.get m \"k0\") (.size m)])"
+   :expected "[0 39 nil nil 40]"}
  ;; the gate preloads jolt.deps (run-unit.ss); what one row leaves in its atoms
  ;; must not reach the next
  {:suite "harness" :label "a row may change a preloaded namespace's atom" :expr "(require 'jolt.deps) (count (swap! @#'jolt.deps/installed-provides conj :left-behind))" :expected "1"}
