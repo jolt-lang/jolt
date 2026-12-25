@@ -30,11 +30,26 @@
 ;; eq-fast-probes, so no arm may claim one; this arm owns the MIXED pairs, which
 ;; still walk so a library arm for the other side's type is asked first.
 ;;
-;; What a type contributes is read from its derived-interface vector (IA/IB
-;; below, #f for a side that is not a jrec): slot 12 is #(equiv equals ipc?
-;; list? map? set?),
-;; slot 5 its declared Sequential, slot 3 whether it is a defrecord — where the
-;; arm used to look equiv and equals up by name on every compare.
+;; For two instances of one type the right side cannot contribute an
+;; equiv the left lacks. The caller already ruled out identity. Read the
+;; current descriptor on every comparison: an equals can extend a protocol.
+(define (jrec-same-type=? x y)
+  (let* ((ifc (jrdesc-ifc/i x)) (methods (vector-ref ifc 12)))
+    (cond ((or (vector-ref methods 0) (vector-ref methods 1))
+           => (lambda (m) (if (jolt-truthy? (jolt-site-kept (m x y))) #t #f)))
+          (else (and (vector-ref ifc 3) (jrec=? x y))))))
+;; Array maps compare the stored key on the left, in slot order. Keep
+;; jolt=2 on mixed pairs (including collection equivalence and custom arms).
+(define (amap-jrec-index arr n k)
+  (let ((d (jrec-desc k)))
+    (let lp ((i 0))
+      (if (fx>=? i n) -1
+          (let ((x (vector-ref arr i)))
+            (cond ((eq? x k) i)
+                  ((if (and (jrec? x) (eq? d (jrec-desc x)))
+                       (jrec-same-type=? x k)
+                       (jolt=2 x k)) i)
+                  (else (lp (fx+ i 2)))))))))
 (define (jrec-equiv=? a b)
   (let ((ia (and (jrec? a) (jrdesc-ifc/i a))))
     (if (and ia (vector-ref ia 14) (jrec? b))
@@ -113,14 +128,13 @@
 ;; double store is benign. The slot never travels — the image dump starts it
 ;; unset (state-image.ss), the way the JVM marks __hasheq transient.
 (define (jrec-hasheq-slow x)
-  (cond ((jrec-plain? x)
-         (let ((h (jrec-hash x))) (jrec-hasheq-set! x h) h))
-        ((jrec-cl x "hasheq") => (lambda (m) (call-declared-hash m x)))
-        ((jrec-cl x "hashCode") => (lambda (m) (call-declared-hash m x)))
-        ((jrec-record? x)
-         (let ((h (jrec-hash x))) (jrec-hasheq-set! x h) h))
-        (else
-         (let ((h (jolt-identity-hasheq x))) (jrec-hasheq-set! x h) h))))
+  (let ((ifc (jrdesc-ifc/i x)))
+    (cond ((vector-ref (vector-ref ifc 12) 6)
+           => (lambda (m) (declared-hash-int (jolt-site-kept (m x)))))
+          (else
+           (let ((h (if (vector-ref ifc 3) (jrec-hash x) (jolt-identity-hasheq x))))
+             (jrec-hasheq-set! x h)
+             h)))))
 (define (jrec-hasheq-fast x)
   (let ((h (jrec-hasheq x)))
     (if (eqv? h 0) (jrec-hasheq-slow x) h)))
@@ -184,6 +198,10 @@
   (cond ((not m) #f)
         ((proc-accepts? m 2) m)
         (else (lambda (x o) (jolt-invoke m x o)))))
+(define (jrec-unary-method m)
+  (cond ((not m) #f)
+        ((proc-accepts? m 1) m)
+        (else (lambda (x) (jolt-invoke m x)))))
 ;; The shape order is the JVM's print-method precedence, verified against it: ISeq
 ;; outranks IPersistentVector / IPersistentSet / IPersistentMap, and IRecord
 ;; outranks IPersistentMap (prefer-method), so a defrecord has no shape at all.
@@ -257,12 +275,12 @@
             (make-weak-eq-hashtable)
             ;; slot 11: jrec-type-isa?'s answer per interface NAME
             (make-weak-eq-hashtable)
-            ;; slot 12: what jrec-equiv=? decides equality by — the declared
+            ;; slot 12: collection methods and equality flags. First, the declared
             ;; equiv and equals impls (either #f), and whether the type is an
             ;; IPersistentCollection: a defrecord always is, and so is a type
             ;; with an equiv impl, which an extend-type can add without a
             ;; class-graph edge
-            ;; The last three are what a jolt collection's own equiv asks of the
+            ;; Slots 3-5 are what a jolt collection's own equiv asks of the
             ;; other side (jrec-ipc-equiv): is it a java.util.List or Sequential,
             ;; a java.util.Map that is not an IPersistentMap or also declares
             ;; MapEquivalence (APersistentMap.equiv's test — flatland's ordered
@@ -277,7 +295,19 @@
                            (or (not (jch-isa? tag "clojure.lang.IPersistentMap"))
                                (jch-isa? tag "clojure.lang.MapEquivalence"))
                            #t)
-                      (and (jch-isa? tag "java.util.Set") #t)))
+                      (and (jch-isa? tag "java.util.Set") #t)
+                      ;; 6-10: the value hash, seq, peek, pop and assoc. Keep
+                      ;; only the callable, never a result. All five can read
+                      ;; mutable state. As in jrec-cl, first registration wins.
+                      (jrec-unary-method (or (find-method-any-protocol rtag "hasheq")
+                                             (find-method-any-protocol rtag "hashCode")))
+                      (jrec-unary-method (find-method-any-protocol rtag "seq"))
+                      (jrec-unary-method (find-method-any-protocol rtag "peek"))
+                      (jrec-unary-method (find-method-any-protocol rtag "pop"))
+                      (let ((m (find-method-any-protocol rtag "assoc")))
+                        (cond ((not m) #f)
+                              ((proc-accepts? m 3) m)
+                              (else (lambda (x k v) (jolt-invoke m x k v)))))))
             ;; slot 13: jrec-dash-field-index's answers, "-name" -> slot or #f
             (make-weak-eq-hashtable)
             ;; slot 14: a PLAIN record — see jrec-plain? below
@@ -312,19 +342,24 @@
 ;; same descriptor every time. The pair is replaced whole, never mutated, so a
 ;; racing reader sees either the old pair or the new one, both consistent; the
 ;; epoch is still checked on the vector, so a hit can never outlive a change.
+;; Keep the previous pair too. Alternating between a user collection and
+;; its keys would otherwise allocate a pair on every switch. Both slots
+;; check the epoch, and a hit in the second slot needs no writes.
 (define jrdesc-ifc-last (cons #f #f))
+(define jrdesc-ifc-prev jrdesc-ifc-last)
 (define (jrdesc-ifc-of x)
-  (let ((d (jrec-desc x))
-        (l jrdesc-ifc-last))
-    (if (and (eq? (car l) d) (fx=? (vector-ref (cdr l) 0) (jrdesc-ifc-epoch)))
-        (cdr l)
-        (let ((c (jrdesc-ifc d)))
-          (if (and c (fx=? (vector-ref c 0) (jrdesc-ifc-epoch)))
-              (begin (set! jrdesc-ifc-last (cons d c)) c)
-              (let ((fresh (jrdesc-derive-ifc d (jrec-record?-uncached x))))
-                (jrdesc-ifc-set! d fresh)
-                (set! jrdesc-ifc-last (cons d fresh))
-                fresh))))))
+  (let ((d (jrec-desc x)) (l jrdesc-ifc-last) (p jrdesc-ifc-prev))
+    (cond ((and (eq? (car l) d) (fx=? (vector-ref (cdr l) 0) (jrdesc-ifc-epoch))) (cdr l))
+          ((and (eq? (car p) d) (fx=? (vector-ref (cdr p) 0) (jrdesc-ifc-epoch))) (cdr p))
+          (else
+           (let* ((c (jrdesc-ifc d))
+                  (v (if (and c (fx=? (vector-ref c 0) (jrdesc-ifc-epoch))) c
+                         (let ((fresh (jrdesc-derive-ifc d (jrec-record?-uncached x))))
+                           (jrdesc-ifc-set! d fresh)
+                           fresh))))
+             (set! jrdesc-ifc-prev l)
+             (set! jrdesc-ifc-last (cons d v))
+             v)))))
 ;; A PLAIN record is a defrecord that declares none of the methods the generic
 ;; collection ops consult on a record — no count, containsKey, assoc, seq, valAt,
 ;; equiv, hasheq, kvreduce, reduce, iterator… of its own, under any protocol or
@@ -354,7 +389,7 @@
     "empty" "valAt" "get" "entryAt" "equiv" "equals" "hasheq" "hashCode"
     "kvreduce" "reduce" "coll-reduce" "kv-reduce" "iterator" "nth" "peek" "pop" "first" "next" "more"
     "length" "charAt" "size" "isEmpty" "containsValue" "keySet" "values" "entrySet"))
-(define (jrec-plain? x) (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 14)))
+(define (jrec-plain? x) (and (jrec? x) (vector-ref (jrdesc-ifc/i x) 14)))
 ;; A record's own IObj impls (slot 16): (meta . withMeta), either #f, or #f,
 ;; through records.ss jrdesc-ifc/i, the derived vector's open-coded
 ;; last-descriptor hit (#1713): meta and with-meta ask it for every record.
@@ -622,9 +657,9 @@
 ;; time: this file loads after it), past the wrappers and meta-carry.
 (define %r-jolt-assoc1 jolt-assoc1)
 (define (jrec-assoc1 coll k v)
-      (let ((ifc (jrdesc-ifc-of coll)))
-        (cond ((and (not (vector-ref ifc 14)) (jrec-cl coll "assoc"))
-               => (lambda (m) (jolt-invoke m coll k v)))
+      (let ((ifc (jrdesc-ifc/i coll)))
+        (cond ((vector-ref (vector-ref ifc 12) 10)
+               => (lambda (m) (m coll k v)))
               ;; Lookup on a deftype does not make it an Associative.
               ((not (jrec-record? coll)) (%r-jolt-assoc1 coll k v))
               (else
@@ -814,8 +849,8 @@
 ;; Seqable, whatever its field count. Deciding emptiness from the jrec's own field
 ;; count instead would answer for the WRAPPER rather than the collection: a
 ;; deftype holding a backing map has one field, so it would never read as empty.
-;; Arms dispatch newest-first, so these four are registered in reverse precedence:
-;; a declared seq, then a record's entries, then the characters of a CharSequence,
+;; Arms dispatch newest-first. A declared seq (registered in post-prelude.ss)
+;; wins, then a record's entries, then the characters of a CharSequence,
 ;; then the abstract-method error. That is RT.seqFrom's order — Seqable first,
 ;; CharSequence after it, and everything else an IllegalArgumentException — which
 ;; is why the error arm is registered FIRST and reached LAST. Only the names that
@@ -935,13 +970,15 @@
 ;; ISeq (a fresh view included); nil stays nil; any other seqable is coerced as
 ;; before. Asking jolt-seq on the answer here was the re-entry that hung #2385.
 (define (self-seq-arm x)
-  (let ((r (jolt-invoke (self-iseq-method x "seq") x)))
+  (let ((r (if (jrec? x)
+               (jolt-site-kept ((jrec-seq-method x) x))
+               (jolt-invoke (self-iseq-method x "seq") x))))
     (cond ((jolt-nil? r) jolt-nil)
           ((self-iseq? r) r)
           (else (jolt-seq r)))))
 ;; This also serves empty? on a deftype. Its fallback already tests
 ;; (nil? (seq coll)), so there is no need to look up cons or first here.
-(register-seq-arm! (lambda (x) (jrec-cl x "seq")) self-seq-arm)
+(define (jrec-seq-method x) (and (jrec? x) (vector-ref (vector-ref (jrdesc-ifc/i x) 12) 7)))
 
 (register-conj-arm! (lambda (coll) (jrec-cl coll "cons"))
   (lambda (coll x) (jolt-invoke (jrec-cl coll "cons") coll x)))
@@ -956,11 +993,13 @@
 ;; core.cache's LRU/LU caches lean on) dispatch to its methods.
 (define %r-jolt-peek jolt-peek)
 (set! jolt-peek (lambda (coll)
-  (cond ((jrec-cl coll "peek") => (lambda (m) (jolt-invoke m coll)))
+  (cond ((and (jrec? coll) (vector-ref (vector-ref (jrdesc-ifc/i coll) 12) 8))
+         => (lambda (m) (m coll)))
         (else (%r-jolt-peek coll)))))
 (define %r-jolt-pop jolt-pop)
 (set! jolt-pop (lambda (coll)
-  (cond ((jrec-cl coll "pop") => (lambda (m) (jolt-invoke m coll)))
+  (cond ((and (jrec? coll) (vector-ref (vector-ref (jrdesc-ifc/i coll) 12) 9))
+         => (lambda (m) (m coll)))
         (else (%r-jolt-pop coll)))))
 ;; A record that is an enum constant (java/enums.ss register-enum!) prints as
 ;; the JVM prints an enum constant, through the #object fallback; the enum model
