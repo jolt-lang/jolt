@@ -1008,6 +1008,21 @@
     (else (od-punt! cctx 'embedded-value))))
 
 ;; --- call / apply helpers ---------------------------------------------------
+;; The deftype macro supplies a literal field key, index and width. Even if a
+;; branch with a user macro keeps the method from tiering up, cache its slot
+;; by descriptor. The ordinary field helpers handle a different layout, final
+;; fields and primitive coercion. Dynamic operands still run through the op.
+(define (od-slot-site proc args avec)
+  (and (or (eq? proc jrec-slot-read) (eq? proc jrec-slot-write!))
+       (keyword-t? (cadr args)) (fixnum? (caddr args)) (fixnum? (cadddr args))
+       (let ((site (jrec-field-site-make)) (obj-fn (vector-ref avec 0)) (key (cadr args)))
+         (if (eq? proc jrec-slot-read)
+             (lambda (frame) (jrec-own-field site (obj-fn frame) key))
+             (let ((val-fn (vector-ref avec 4)))
+               (lambda (frame)
+                 (let* ((obj (obj-fn frame)) (v (val-fn frame)))
+                   (jolt-set-own-field! site obj key v))))))))
+
 (define (od-apply-proc proc avec)
   (let ((n (vector-length avec)))
     (case n
@@ -4162,7 +4177,8 @@
                               (if (eq? resolved 'cmp1)
                                   (let ((a0 (vector-ref avec 0)))
                                     (lambda (frame) (a0 frame) #t))
-                                  (od-apply-proc resolved avec))))
+                                  (or (od-slot-site resolved args avec)
+                                      (od-apply-proc resolved avec)))))
                         ;; 8b. Protocol method call fast path!
                         ((and (fx>=? nargs 1)
                               (let ((pk (hc-protocol-call-key #f vns vnm nargs)))
