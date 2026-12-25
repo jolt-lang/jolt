@@ -81,17 +81,30 @@ hand_back_chez() {
   fi
 }
 
+# The seed make minted, handed back the same way so the next run starts from
+# it instead of from stage0 (four passes). Its stamp names the inputs it was
+# minted from, so make re-mints a restored one that no longer matches.
+hand_back_seed() {
+  if [ -w /src/target ] && [ -f host/chez/seed/.stamp ]; then
+    rm -rf /src/target/bionic-seed
+    mkdir -p /src/target/bionic-seed
+    cp host/chez/seed/prelude.ss host/chez/seed/image.ss host/chez/seed/.stamp /src/target/bionic-seed/
+  fi
+}
+
 if [ -n "$chez_only" ]; then
   [ "$#" -gt 0 ] || { echo "termux-build: --chez-only needs gates to run"; exit 1; }
   # handed back even when a gate fails, so the next run starts from it
   status=0
   make -j"$(nproc)" "$@" || status=$?
   hand_back_chez
+  hand_back_seed
   exit "$status"
 fi
 
 make jolt-release
 hand_back_chez
+hand_back_seed
 
 b=target/release/jolt
 {
