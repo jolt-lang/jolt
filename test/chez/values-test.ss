@@ -576,5 +576,46 @@
       ((jolt-hasheq (make-jfloat 1.5)) . 1069547520)
       ((jolt-hasheq (make-jfloat -1.5)) . -1077936128))))
 
+;; Composite HAMT keys. nil and 0 contribute the same hash, so these
+;; unequal vectors share a collision bucket. A list can probe it too.
+(let* ((a (jolt-vector 7 jolt-nil)) (b (jolt-vector 7 0))
+       (m (pmap-assoc (pmap-assoc empty-pmap-hash a 1) b 2))
+       (probe (jolt-vector 7 0))
+       (next (pmap-assoc m probe 3)))
+  (ok "colliding vectors stay distinct"
+      (and (= (key-hash a) (key-hash b)) (= 2 (pmap-cnt next))
+           (= 1 (pmap-fast-get next (jolt-vector 7 jolt-nil) #f))
+           (= 2 (pmap-fast-get m probe #f))
+           (= 3 (pmap-fast-get next (jolt-list 7 0) #f))))
+  (ok "equal vector replacement retains the stored key"
+      (eq? b (car (pmap-entry-at next probe))))
+  (ok "a vector probe can replace a list key"
+      (let* ((l (jolt-list 7 0)) (old (pmap-assoc empty-pmap-hash l 2)))
+        (and (= 2 (pmap-fast-get old probe #f)) (eq? old (pmap-assoc old probe 2))))))
+
+(let* ((v (jolt-vector 17 (jolt-hash-map (keyword #f "k") 1)))
+       (m (pmap-assoc empty-pmap-hash v 42)))
+  (ok "a pair with a nested map hashes like its seq"
+      (= (jolt-hasheq v) (hash-ordered (jolt-seq v))))
+  ;; On a narrow host bitmap arithmetic itself can allocate bignums.
+  (when (fixnum? #xffffffff)
+    (ok "no per-assoc box when reassociating a cached vector key"
+        (< (bytes-of (lambda () (do ((i 0 (+ i 1))) ((= i 1024))
+                                  (pmap-assoc m v 42))))
+           4096))))
+
+(let* ((a (jolt-hash-map "a" 1 "b" 2)) (b (jolt-hash-map "b" 2 "a" 1))
+       (m (pmap-assoc empty-pmap-hash a 7)))
+  (ok "map key lookup and replacement ignore entry order"
+      (and (= 7 (pmap-fast-get m b #f)) (eq? m (pmap-assoc m b 7))
+           (eq? a (car (pmap-entry-at (pmap-assoc m b 8) b))))))
+
+(let* ((left (list->jolt-vector (iota 25)))
+       (right (list->jolt-vector (iota 20)))
+       (joined (pvec-catvec left right))
+       (flat (list->jolt-vector (append (iota 25) (iota 20)))))
+  (ok "equal vector keys can have different leaf boundaries"
+      (= 9 (pmap-fast-get (pmap-assoc empty-pmap-hash joined 9) flat #f))))
+
 (printf "values-test: ~a/~a passed\n" (- total fails) total)
 (exit (if (> fails 0) 1 0))

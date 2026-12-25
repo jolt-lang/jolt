@@ -922,6 +922,8 @@
     ((keyword-t? k) (hamt-and (keyword-t-khash k) hmask))
     ((string? k) (hamt-and (string-hasheq k) hmask))
     ((char? k) (char->integer k))  ; Character.hashCode, also in hash-fast-probes
+    ((pvec? k) (hamt-and (pvec-hasheq-cached k) hmask))
+    ((pmap? k) (hamt-and (pmap-hasheq-cached k) hmask))
     (else
      (let ((h (jolt-hasheq k)))
        (if (fixnum? h) (hamt-and h hmask) (bitwise-and h hmask))))))
@@ -1628,9 +1630,7 @@
 ;; the map may stay in array mode; otherwise the slots become a trie first and
 ;; the key goes in there. Replacing a key keeps its position. Assoc of the value
 ;; already held is the map itself, in both modes.
-;; Fast 32-bit unsigned hash and equality for the five dominant callback-free
-;; key types (same set pmap-fast-get specializes). Returns a fixnum hash, or #f
-;; for exotic keys / non-fixnum hashes (32-bit host) so callers fall back.
+;; Callback-free scalar keys only: pmap-update-step relies on that guarantee.
 (define-syntax pmap-fast-key-hash
   (syntax-rules ()
     ((_ k0)
@@ -1641,6 +1641,15 @@
              ((symbol-t? k) (let ((h (symbol-hasheq k))) (and (fixnum? h) (hamt-and h hmask))))
              ((char? k) (char->integer k))
              (else #f))))))
+;; A vector or map can run user code when hashed or compared. Plain get and assoc
+;; can still use the flattened descent: they do both at the same points as
+;; node-get and node-assoc. Keep update on its two-pass path for such keys.
+(define-syntax pmap-probe-hash
+  (syntax-rules ()
+    ((_ k0)
+     (let ((k k0))
+       (or (pmap-fast-key-hash k)
+           (and (or (pvec? k) (pmap? k)) (key-hash k)))))))
 (define-syntax pmap-fast-key=?
   (syntax-rules ()
     ((_ ck0 k0)
@@ -1649,15 +1658,15 @@
              ((fixnum? ck) (and (fixnum? k) (fx=? ck k)))
              ((string? ck) (and (string? k) (string=? ck k)))
              ((char? ck) (eq? ck k))
+             ((and (pvec? ck) (pvec? k)) (or (eq? ck k) (jolt-coll=? ck k)))
              (else (jolt=2 ck k)))))))
 
 (define (pmap-hash-write-result m root r added)
   (cond ((unbox added) (make-pmap r (fx+ (pmap-cnt m) 1)))
         ((eq? r root) m)
         (else (make-pmap r (pmap-cnt m)))))
-;; Flattened, box-free hash-mode assoc for the dominant key types (keyword,
-;; fixnum, string, symbol, char): returns (values new-node added?) instead of
-;; allocating a box per assoc and compares keys inline without jolt=2 dispatch.
+;; Flattened hash-mode assoc returns (values new-node added?) instead of
+;; allocating a box per assoc.
 (define (pmap-hash-assoc-fast m root h k v)
   (let-values (((r added?)
                 (let lp ((node root) (shift 0))
@@ -1702,7 +1711,7 @@
           ((eq? r root) m)
           (else (make-pmap r (pmap-cnt m))))))
 (define (pmap-hash-assoc m root k v)
-  (let ((h (pmap-fast-key-hash k)))
+  (let ((h (pmap-probe-hash k)))
     (if h
         (pmap-hash-assoc-fast m root h k v)
         (let* ((added (box #f)) (r (node-assoc root 0 (key-hash k) k v added)))
@@ -1750,15 +1759,7 @@
         (amap-get root k default))))
 ;; The lookup the emitter and jolt-get route through. Array mode scans its
 ;; slots — the keyword scan is inline here, being the shape (:k m) lowers to.
-;; Hash mode is flattened for the key types that dominate real lookups
-;; (keyword, fixnum, string, symbol): the layered path costs ~40ns/call —
-;; case-lambda -> dispatch -> pmap? -> pmap-get -> key-hash -> jolt-hasheq cond
-;; -> node-get -> bitpos/chunk/arr-index/popcount -> VARIADIC jolt= (a rest-list
-;; alloc) -> jolt=2 type walk. Everything here is one procedure so cp0 inlines
-;; the local helpers (bitpos/arr-index/popcount) and the record preds/accessors;
-;; the key compare is specialized (keyword eq? / fixnum = / string string=?)
-;; instead of the generic jolt= walk. Anything else (bignum-keyed, symbolic,
-;; heterogeneous hashes) falls to pmap-get. Semantics identical to node-get.
+;; Hash mode shares its key hashing and comparison with pmap-hash-assoc.
 (define (pmap-fast-get m k d)
   (let ((root (pmap-root m)))
     (cond
@@ -1773,51 +1774,25 @@
                      (else (lp (sa-ufx+ i 2))))))
            (amap-get root k d)))
       (else
-       (let ((h (cond ((keyword-t? k) (keyword-t-khash k))
-                      ((fixnum? k) (murmur3-hash-long-flat k))
-                      ((string? k) (string-hasheq k))
-                      ;; A SYMBOL key belongs on this path too. The reference
-                      ;; implementation makes no distinction — Util.equiv/hasheq treat a
-                      ;; Symbol key exactly like a Keyword one, and Symbol caches its
-                      ;; hasheq in a field the way Keyword does — but here a symbol fell
-                      ;; off the fast path entirely and took the generic pmap-get, whose
-                      ;; descent is not type-specialized. symbol-hasheq is already
-                      ;; memoized (on the symbol, and on its name cell), so this is the
-                      ;; same one-field read the keyword arm above is.
-                      ;;
-                      ;; It is a real shape, not a curiosity: code that looks a keyword's
-                      ;; SYMBOL form up in a map does it per lookup. honeysql's clause
-                      ;; walk asks (get m (kw->sym k)) for all 92 clauses on every format.
-                      ((symbol-t? k) (symbol-hasheq k))
-                      ;; Character.hashCode is the char's value, as key-hash
-                      ;; answers; a char key (a scanner's dispatch table) went
-                      ;; through key-hash's chain and node-get (#1713)
-                      ((char? k) (char->integer k))
-                      (else #f))))
-         (if (and h (fixnum? h))
-             (let ((h (hamt-and h hmask)))
-               (let lp ((node root) (shift 0))
-                 (let* ((bit (hamt-sll 1 (hamt-and (hamt-sra h shift) 31)))
-                        (dm (hnode-dmap node)))
-                   (if (not (hamt=? 0 (hamt-and dm bit)))
-                       (let* ((arr (hnode-arr node))
-                              (i (fx* 2 (hamt-popcount (hamt-and dm (hamt-sub bit 1)))))
-                              (ck (vector-ref arr i)))
-                         (if (cond ((keyword-t? ck) (and (keyword-t? k) (eq? ck k)))
-                                   ((fixnum? ck) (and (fixnum? k) (fx=? ck k)))
-                                   ((string? ck) (and (string? k) (string=? ck k)))
-                                   ;; chars are immediates: equal is eq?
-                                   ((char? ck) (eq? ck k))
-                                   (else (jolt=2 ck k)))
-                             (vector-ref arr (fx+ i 1))
-                             d))
-                       (let ((nm (hnode-nmap node)))
-                         (if (hamt=? 0 (hamt-and nm bit))
-                             d
-                             (let ((b (let ((arr (hnode-arr node))) (vector-ref arr (hamt-branch-slot arr nm bit)))))
-                               (if (hnode? b)
-                                   (lp b (fx+ shift 5))
-                                   (let ((p (assoc-jolt k (hcoll-alist b)))) (if p (cdr p) d))))))))))
+       (let ((h (pmap-probe-hash k)))
+         (if h
+             (let lp ((node root) (shift 0))
+               (let* ((bit (hamt-bitpos h shift))
+                      (dm (hnode-dmap node)))
+                 (if (not (hamt=? 0 (hamt-and dm bit)))
+                     (let* ((arr (hnode-arr node))
+                            (i (fx* 2 (hamt-arr-index dm bit)))
+                            (ck (vector-ref arr i)))
+                       (if (pmap-fast-key=? ck k)
+                           (vector-ref arr (fx+ i 1))
+                           d))
+                     (let ((nm (hnode-nmap node)))
+                       (if (hamt=? 0 (hamt-and nm bit))
+                           d
+                           (let ((b (let ((arr (hnode-arr node))) (vector-ref arr (hamt-branch-slot arr nm bit)))))
+                             (if (hnode? b)
+                                 (lp b (fx+ shift 5))
+                                 (let ((p (assoc-jolt k (hcoll-alist b)))) (if p (cdr p) d)))))))))
              (node-get root 0 (key-hash k) k d)))))))
 ;; the stored (key . value) pair, or #f — `find` builds its entry from this so the
 ;; entry's key is the map's own key object, not the equal one probed with.
@@ -3285,29 +3260,36 @@
        (not (fx=? ha 0)) (not (fx=? hb 0))
        (not (fx=? ha hb))))
 
+;; Compare tail-only vectors without two leaf lookups. Relaxed trees can
+;; have partial leaves, so test the storage, not a count threshold.
+(define (pvec-contents=? a b n)
+  (let ((ta (pvec-tail a)) (tb (pvec-tail b)))
+    (if (and (fx=? n (vector-length ta)) (fx=? n (vector-length tb)))
+        (let loop ((i 0))
+          (or (fx=? i n)
+              (and (jolt=2 (vector-ref ta i) (vector-ref tb i))
+                   (loop (fx+ i 1)))))
+        ;; The two leaves need not align. Advance by the shorter run.
+        (let loop ((i 0))
+          (if (fx=? i n) #t
+              (let*-values (((ca oa) (pv-leaf-for a i))
+                            ((cb ob) (pv-leaf-for b i)))
+                (let ((run (fxmin (fx- (vector-length ca) oa)
+                                  (fx- (vector-length cb) ob)
+                                  (fx- n i))))
+                  (let cloop ((j 0))
+                    (if (fx>=? j run) (loop (fx+ i run))
+                        ;; jolt=2, not the variadic jolt=: the latter conses a
+                        ;; rest list on EVERY element compare.
+                        (and (jolt=2 (vector-ref ca (fx+ oa j)) (vector-ref cb (fx+ ob j)))
+                             (cloop (fx+ j 1))))))))))))
+
 (define (jolt-coll=? a b)
   (cond
     ((and (pvec? a) (pvec? b))
-     ;; leaf-run lockstep: a's and b's leaves needn't align (RRB tries have
-     ;; partial leaves), so each stride is the min of both remaining runs.
-     ;; Classic vectors take full-32 strides exactly as before.
-     (if (hasheq-rejects? (pvec-hasheq a) (pvec-hasheq b))
-         #f
-     (let ((na (pvec-count a)))
-       (and (fx=? na (pvec-count b))
-            (let loop ((i 0))
-              (if (fx=? i na) #t
-                  (let*-values (((ca oa) (pv-leaf-for a i))
-                                ((cb ob) (pv-leaf-for b i)))
-                    (let ((run (fxmin (fx- (vector-length ca) oa)
-                                      (fx- (vector-length cb) ob)
-                                      (fx- na i))))
-                      (let cloop ((j 0))
-                        (if (fx>=? j run) (loop (fx+ i run))
-                            ;; jolt=2, not the variadic jolt=: the latter conses a
-                            ;; rest list on EVERY element compare.
-                            (and (jolt=2 (vector-ref ca (fx+ oa j)) (vector-ref cb (fx+ ob j)))
-                                 (cloop (fx+ j 1)))))))))))))
+     (and (not (hasheq-rejects? (pvec-hasheq a) (pvec-hasheq b)))
+          (fx=? (pvec-cnt a) (pvec-cnt b))
+          (pvec-contents=? a b (pvec-cnt a))))
     ((and (pmap? a) (pmap? b))
      (if (hasheq-rejects? (pmap-hasheq a) (pmap-hasheq b))
          #f
@@ -3332,19 +3314,23 @@
          (and (fx=? (pset-count a) (pset-count b))
               (pset-fold a (lambda (e ok) (and ok (pset-contains? b e))) #t))))
     (else #f)))
+(define (pmap-hasheq-cached x)
+  (or (and (not (= 0 (pmap-hasheq x))) (pmap-hasheq x))
+      ;; the sum alone through the fold (the count is the map's own), so an
+      ;; entry costs its hash and no accumulator pair
+      (let ((h (mix-coll-hash
+                (pmap-fold x (lambda (k v acc) (add32 acc (entry-hasheq k v))) 0)
+                (pmap-cnt x))))
+        (pmap-hasheq-set! x h)
+        h)))
+
 (define (jolt-coll-hash x)
   (cond
     ;; cached + leaf-run (hasheq.ss, runtime forward ref like hash-ordered)
     ((pvec? x) (pvec-hasheq-cached x))
     ;; maps hash as hashUnordered of entries; each entry contributes hash-ordered of [k v]
     ;; (APersistentMap.mapHasheq = Murmur3.hashUnordered, MapEntry.hasheq = ordered [k v])
-    ((pmap? x)
-     (or (and (not (= 0 (pmap-hasheq x))) (pmap-hasheq x))
-         (let ((h (mix-coll-hash
-                   (pmap-fold x (lambda (k v acc) (add32 acc (entry-hasheq k v))) 0)
-                   (pmap-cnt x))))
-           (pmap-hasheq-set! x h)
-           h)))
+    ((pmap? x) (pmap-hasheq-cached x))
     ;; sets hash as hashUnordered of elements
     ((pset? x)
      (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
