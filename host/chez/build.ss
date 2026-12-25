@@ -1119,9 +1119,11 @@
        (bld-segment-count! out (+ (string-length line) 1))))))
 
 ;; --- lazy units of the seed (#2196) -------------------------------------------
-;; Keep the compiler in the static boot image. Strict evaluation needs it even
-;; for a small -e, and loading it from a fasl would charge its code against the
-;; user's heap ceiling. Only the prelude tools load on demand (#2196).
+;; Both the prelude tools (clojure.pprint, clojure.repl, clojure.main from
+;; seed/prelude.ss) and the compiler image (all of seed/image.ss, as unit
+;; "compiler") load on demand via register-lazy-ns-unit!. Loading a lazy unit
+;; runs under jolt-gc-with-runtime-load! (rt.ss) so its code and tables are
+;; accounted as runtime boot memory rather than user heap under JOLT_MAX_HEAP.
 ;;
 ;; BLD-SEED-SPLIT-DIR, when set, is where each unit's forms go, as NAME.scm;
 ;; build-jolt.ss compiles them to the embedded fasls "lazy:NAME". #f, the default,
@@ -1158,12 +1160,46 @@
           (if (and i (or (not best) (< i best)))
               (loop (cdr ms) i (bld-text-until text (+ i (string-length (caar ms))) (cdar ms)))
               (loop (cdr ms) best best-ns))))))
+(define bld-create-ns-mark "(var-deref \"clojure.core\" \"create-ns\") (jolt-symbol #f \"")
+(define (bld-image-form-ns text)
+  (let ((ci (bld-image-text-index text bld-create-ns-mark)))
+    (if ci
+        (bld-text-until text (+ ci (string-length bld-create-ns-mark)) #\")
+        (bld-prelude-form-ns text))))
 ;; Does TEXT name namespace NM: a direct-linked global, or NM as a string
 ;; argument (a var by name, a doc attach)?
 (define (bld-text-names-ns? text nm)
   (or (bld-image-text-index text (string-append "jv$" nm "/"))
       (bld-image-text-index text (string-append "\"" nm "\" \""))
       (bld-image-text-index text (string-append "\"" nm "\")"))))
+;; Emit an entire seed file unmodified to NAME.scm and register all of its
+;; namespaces as a single lazy unit loaded on first use.
+(define (bld-emit-whole-lazy-unit! line out name)
+  (let ((path (bld-load-path line))
+        (unit (open-output-file (bld-seed-unit-scm name) 'replace))
+        (st (bld-make-form-state))
+        (form '()) (unit-nses '()))
+    (for-each
+      (lambda (l)
+        (set! form (cons l form))
+        (when (bld-scan-line! st l)
+          (let* ((text (apply string-append (map (lambda (x) (string-append x "\n")) (reverse form))))
+                 (nm (bld-image-form-ns text)))
+            (set! form '())
+            (when (and nm (not (member nm unit-nses)))
+              (set! unit-nses (cons nm unit-nses)))
+            (put-string unit text))))
+      (bld-file-lines path))
+    (close-port unit)
+    (unless (and (null? form) (bld-form-state-clean? st))
+      (error 'jolt-build "lost track of top-level forms emitting lazy unit" path))
+    (when (null? unit-nses)
+      (error 'jolt-build (string-append "no namespaces found for lazy unit " name " in") path))
+    (put-string out (string-append "(register-lazy-ns-unit! " (ei-str-lit name) " '("))
+    (for-each (lambda (nm) (put-string out (ei-str-lit nm)) (put-string out " "))
+              (reverse unit-nses))
+    (put-string out "))\n")
+    (bld-segment-break! out)))
 ;; Keep the tools' definitions and doc attaches together. A boot form that
 ;; defines something else must not refer to a var that has yet to load.
 (define (bld-emit-seed-split! line out name)
@@ -1249,7 +1285,15 @@
                                                        "prelude-tools")
                                  (bld-inline-line (cdr (assq 'prelude bld-tagged-loads)) out 0))
                              #t)))
-                      ((memq entry '(image ondemand compile-eval))
+                      ((eq? entry 'image)
+                       (and (not drop-compiler?)
+                            (begin
+                              (if bld-seed-split-dir
+                                  (bld-emit-whole-lazy-unit! (cdr (assq 'image bld-tagged-loads)) out
+                                                             "compiler")
+                                  (bld-inline-line (cdr (assq 'image bld-tagged-loads)) out 0))
+                              #t)))
+                      ((memq entry '(ondemand compile-eval))
                        (and (not drop-compiler?)
                             (begin (bld-inline-line (cdr (assq entry bld-tagged-loads)) out 0)
                                    #t)))

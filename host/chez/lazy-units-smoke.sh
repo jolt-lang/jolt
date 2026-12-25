@@ -1,8 +1,9 @@
 #!/bin/sh
 # The seed's lazy units load on first use (#2196, ns.ss register-lazy-ns-unit!).
 #
-# The compiler lives in the boot image. clojure.pprint, clojure.repl and
-# clojure.main load together from the embedded prelude-tools fasl.
+# Both the prelude tools (clojure.pprint, clojure.repl, clojure.main -> unit
+# "prelude-tools") and the full compiler image (seed/image.ss -> unit
+# "compiler") load on demand from embedded fasls in the jolt binary.
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
@@ -28,32 +29,87 @@ check() {
   fi
 }
 
-loads() {
-  JOLT_DEBUG_LAZY_UNITS=1 "$jolt" -e "$1" 2>&1 >/dev/null | grep -c 'loading lazy unit prelude-tools' || true
+loads_unit() {
+  unit="$1"; expr="$2"
+  JOLT_DEBUG_LAZY_UNITS=1 "$jolt" -e "$expr" 2>&1 >/dev/null | grep -c "loading lazy unit $unit" || true
 }
 
-# (b) strict evaluation compiles from the first form
+loads() {
+  loads_unit prelude-tools "$1"
+}
+
+# (a) --version loads no lazy units at all
+ver_dbg="$(JOLT_DEBUG_LAZY_UNITS=1 "$jolt" --version 2>&1 >/dev/null)"
+check "(a) --version loads no prelude-tools unit" "0" "$(printf '%s\n' "$ver_dbg" | grep -c 'loading lazy unit prelude-tools' || true)"
+check "(a) --version loads no compiler unit" "0" "$(printf '%s\n' "$ver_dbg" | grep -c 'loading lazy unit compiler' || true)"
+
+# (a2) JOLT_ON_DEMAND=1 script with defn + calls below tier threshold loads 0 lazy units
+expr_od='(defn add1 [x] (+ x 1)) (println (add1 41) (jolt.host/compiler-loaded?))'
+od_err="$(mktemp)"
+od_out="$(JOLT_ON_DEMAND=1 JOLT_DEBUG_LAZY_UNITS=1 "$jolt" -e "$expr_od" 2>"$od_err")"
+check "(a2) on-demand defn below tier threshold answers and keeps compiler unloaded" "42 false" "$od_out"
+check "(a2) on-demand loads no prelude-tools unit" "0" "$(grep -c 'loading lazy unit prelude-tools' "$od_err" || true)"
+check "(a2) on-demand loads no compiler unit" "0" "$(grep -c 'loading lazy unit compiler' "$od_err" || true)"
+rm -f "$od_err"
+
+# (a3) jolt script hot-arity tier-up (70 calls, past default threshold 64) loads compiler once
+tmp_dir="$(mktemp -d)"
+cat >"$tmp_dir/hot.clj" <<'CLJ'
+(defn bump [x] (+ x 1))
+(dotimes [_ 70] (bump 1))
+(println (bump 41) (jolt.host/compiler-loaded?))
+CLJ
+hot_err="$tmp_dir/hot.err"
+hot_out="$(JOLT_NO_USER_DEPS=1 JOLT_DEBUG_LAZY_UNITS=1 "$jolt" script "$tmp_dir/hot.clj" 2>"$hot_err")"
+check "(a3) jolt script hot-arity tier-up answers and loads compiler" "42 true" "$hot_out"
+check "(a3) hot-arity tier-up loads compiler once" "1" "$(grep -c 'loading lazy unit compiler' "$hot_err" || true)"
+
+# (a4) warm AOT cache jolt run loads 0 compiler units on the 2nd run
+mkdir -p "$tmp_dir/src" "$tmp_dir/cache"
+cat >"$tmp_dir/src/warm_mod.clj" <<'CLJ'
+(ns warm-mod)
+(defn greet [x] (+ x 10))
+(defn -main [] (println (greet 32) (jolt.host/compiler-loaded?)))
+CLJ
+run1_out="$(JOLT_NO_USER_DEPS=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$tmp_dir/cache" "$jolt" -Sdeps "{:paths [\"$tmp_dir/src\"]}" run -m warm-mod 2>/dev/null)"
+check "(a4) cold AOT cache jolt run answers" "42 true" "$run1_out"
+warm_err="$tmp_dir/warm.err"
+run2_out="$(JOLT_NO_USER_DEPS=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$tmp_dir/cache" JOLT_DEBUG_LAZY_UNITS=1 "$jolt" -Sdeps "{:paths [\"$tmp_dir/src\"]}" run -m warm-mod 2>"$warm_err")"
+check "(a4) warm AOT cache jolt run answers without loading compiler" "42 false" "$run2_out"
+check "(a4) warm AOT cache jolt run loads 0 compiler units" "0" "$(grep -c 'loading lazy unit compiler' "$warm_err" || true)"
+rm -rf "$tmp_dir"
+
+# (b) strict evaluation compiles from the first form (loads compiler once)
 expr_b='(defn h [n] (loop [i 0 s 0] (if (< i n) (recur (inc i) (+ s i)) s))) (dotimes [_ 50] (h 100000)) (println (h 1000))'
 check "(b) strict evaluation runs the compiled fn" "499500" "$("$jolt" -e "$expr_b" 2>&1)"
+check "(b) strict evaluation loads compiler once" "1" "$(loads_unit compiler "$expr_b")"
 
-# (c) a direct-linked eval always compiles
+# (c) a direct-linked eval always compiles (loads compiler once)
 expr_c='(binding [*compiler-options* {:direct-linking true}] (eval (quote (defn dl [x] (+ x 40))))) (println (dl 2))'
 check "(c) a direct-linked eval answers" "42" "$("$jolt" -e "$expr_c" 2>&1)"
+check "(c) direct-linked eval under on-demand loads compiler once" "1" "$(JOLT_ON_DEMAND=1 loads_unit compiler "$expr_c")"
 
 # (d) the compiler namespaces are available without recompilation
 expr_d='(println (some? (find-ns (quote jolt.passes.inline))))'
 check "(d) find-ns sees a compiler namespace" "true" "$("$jolt" -e "$expr_d" 2>&1)"
+check "(d) find-ns under on-demand loads compiler once" "1" "$(JOLT_ON_DEMAND=1 loads_unit compiler "$expr_d")"
 expr_d2='(require (quote jolt.backend-scheme)) (println (fn? @(resolve (quote jolt.backend-scheme/emit-top-form))))'
 check "(d) require sees the compiler" "true" "$("$jolt" -e "$expr_d2" 2>&1)"
+check "(d) require under on-demand loads compiler once" "1" "$(JOLT_ON_DEMAND=1 loads_unit compiler "$expr_d2")"
 # the binary embeds jolt-core's source: a require must not compile a second
 # copy of a compiler namespace over the image's, and its alias must resolve
 expr_d3='(require (quote [jolt.backend-scheme.hoist :as h])) (println (var? (var h/*const-pool*)) (contains? (loaded-libs) (quote jolt.backend-scheme.hoist)))'
 check "(d) require of a compiler namespace and its alias work" "true true" "$("$jolt" -e "$expr_d3" 2>&1)"
 check "(d) and compile no source for it" "0" "$(JOLT_TRACE_LOAD=1 "$jolt" -e "$expr_d3" 2>&1 | grep -c 'Loading jolt.backend-scheme' || true)"
 
-# (e) concurrent compiles from a script
+# (e) concurrent compiles from a script load compiler once and all answer
 expr_e='(let [fs (mapv (fn [i] (future (binding [*compiler-options* {:direct-linking true}] ((eval (list (quote fn) [] (list (quote +) i 100))))))) (range 8))] (println (mapv deref fs)) (shutdown-agents))'
-check "(e) eight threads compiling at once all answer" "[100 101 102 103 104 105 106 107]" "$(JOLT_ON_DEMAND=1 "$jolt" -e "$expr_e" 2>&1)"
+e_err="$(mktemp)"
+e_out="$(JOLT_ON_DEMAND=1 JOLT_DEBUG_LAZY_UNITS=1 "$jolt" -e "$expr_e" 2>"$e_err")"
+check "(e) eight threads compiling at once all answer" "[100 101 102 103 104 105 106 107]" "$e_out"
+check "(e) eight concurrent threads load compiler once" "1" "$(grep -c 'loading lazy unit compiler' "$e_err" || true)"
+rm -f "$e_err"
+
 # (f) a compiled function's error names its frame
 expr_f='(binding [*compiler-options* {:direct-linking true}] (eval (quote (defn boom [] (throw (ex-info "x" {})))))) (try (boom) (catch Exception e (println (boolean (some #(re-find #"boom" (str %)) (.getStackTrace e))))))'
 check "(f) the trace setting reaches the emitter" "true" "$("$jolt" -e "$expr_f" 2>&1)"
@@ -61,11 +117,13 @@ check "(f) the trace setting reaches the emitter" "true" "$("$jolt" -e "$expr_f"
 # (f2) a qualified var of a compiler namespace, named with no require, resolves
 expr_f2='(println (fn? jolt.backend-scheme/emit-top-form))'
 check "(f2) a qualified compiler var resolves without a require" "true" "$("$jolt" -e "$expr_f2" 2>&1)"
+check "(f2) qualified compiler var under on-demand loads compiler once" "1" "$(JOLT_ON_DEMAND=1 loads_unit compiler "$expr_f2")"
 
 # (g) neither a plain script nor strict evaluation needs the prelude tools
 expr_g='(defn f [x] (* x 2)) (println (f 50))'
-check "(g) an on-demand run loads no lazy unit" "0" "$(JOLT_ON_DEMAND=1 loads "$expr_g")"
-check "(g) strict evaluation loads no lazy unit" "0" "$(loads "$expr_g")"
+check "(g) an on-demand run loads no prelude-tools unit" "0" "$(JOLT_ON_DEMAND=1 loads "$expr_g")"
+check "(g) an on-demand run loads no compiler unit" "0" "$(JOLT_ON_DEMAND=1 loads_unit compiler "$expr_g")"
+check "(g) strict evaluation loads no prelude-tools unit" "0" "$(loads "$expr_g")"
 
 # (h) both ways in
 expr_h='(require (quote clojure.pprint)) (clojure.pprint/pprint {:a [1 2]})'
@@ -88,7 +146,7 @@ check "(j) loading from another namespace interns nothing there" "1
 # it; reading a listed namespace's vars loads it
 expr_k='(println (contains? (set (map ns-name (all-ns))) (quote clojure.pprint)))'
 check "(k) all-ns lists clojure.pprint" "true" "$("$jolt" -e "$expr_k" 2>&1)"
-check "(k) and loads no unit" "0" "$(loads "$expr_k")"
+check "(k) and loads no prelude-tools unit" "0" "$(loads "$expr_k")"
 expr_k2='(let [n (first (filter #(= (quote clojure.pprint) (ns-name %)) (all-ns)))] (println (pos? (count (ns-publics n)))))'
 check "(k) ns-publics of a listed namespace loads it" "true" "$("$jolt" -e "$expr_k2" 2>&1)"
 expr_k3='(println (contains? (ns-publics (quote clojure.pprint)) (quote pprint)))'

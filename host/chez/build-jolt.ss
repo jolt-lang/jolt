@@ -186,8 +186,9 @@
           (loop (cdr ps)
                 (append (reverse (filter values (map bld-lazy-load-path (bld-file-lines (car ps))))) acc))))))
 ;; The seed's lazy units, split out of the inlined seed as flat.ss is emitted
-;; (build.ss bld-emit-seed-split!), compiled beside the lazy shims as "lazy:NAME".
-(define jb-seed-lazy-units '("prelude-tools"))
+;; (build.ss bld-emit-seed-split! / bld-emit-whole-lazy-unit!), compiled beside
+;; the lazy shims as "lazy:NAME".
+(define jb-seed-lazy-units '("prelude-tools" "compiler"))
 (define (jb-lazy-fasl-name path) (string-append "lazy:" path))
 (define (jb-lazy-fasl-name? name)
   (and (> (string-length name) 5) (string=? (substring name 0 5) "lazy:")))
@@ -666,6 +667,8 @@
       "(define (jb-load-build-subsystem!)\n"
       "  (unless jb-build-subsystem-loaded\n"
       "    (set! jb-build-subsystem-loaded #t)\n"
+      ;; build.ss and emit-image.ss deref compiler vars as they load
+      "    (jolt-ensure-compiler!)\n"
       ;; the subsystem source is a blob entry; everything it then reads (the
       ;; runtime .ss closure) is in the same blob, found through the same index.
       "    (let ((jb-build-subsystem-src\n"

@@ -804,7 +804,8 @@
     (if jolt-heap-ceiling-bytes (min t jolt-heap-ceiling-bytes) t)))
 (define (jolt-heap-free-bytes)
   (max 0 (- (jolt-heap-total-bytes)
-            (max 0 (- (sa-bytes-allocated) (sa-static-memory-bytes))))))
+            (max 0 (- (sa-bytes-allocated)
+                      (if jolt-gc-policy-installed? gc-boot-bytes (sa-static-memory-bytes)))))))
 ;; The ceiling bounds the program's heap, not the boot image: -Xmx leaves out
 ;; the JVM's code cache and metaspace, and the boot image (Chez's static
 ;; generation: the compiled runtime and stdlib) is jolt's equivalent. Counting
@@ -829,7 +830,62 @@
 (define (gc-max-total-bytes) (max 0 (- (sa-max-memory-bytes) gc-boot-overhead)))
 (define heap-ceiling-min (* 2 1024 1024))   ; the JVM's: -Xmx1m is refused, 2m starts
 (define gc-heap-limit #f)                ; ceiling + gc-boot-bytes; #f = unbounded
+(define gc-heap-soft #f)                 ; gc-boot-bytes + 3/4 * ceiling; #f = unbounded
+(define gc-runtime-load-mu (make-mutex))
+(define gc-runtime-load-depth 0)
 (define (gc-heap-bytes b) (max 0 (- b gc-boot-bytes)))
+;; Account for a lazy runtime unit (lazy:compiler, lazy:prelude-tools, lazy
+;; host shims) loaded after jolt-install-gc-policy!. Its live objects and OS
+;; overhead belong to the runtime, like the static boot image, not to the
+;; user's JOLT_MAX_HEAP ceiling. While loading, policy enforcement is paused
+;; and the defer cap is lifted so sa-call-deferring-collections is not cut
+;; short under tight ceilings (e.g. 2m). On outer exit, transient fasl-init
+;; garbage from large loads is reclaimed before folding the net live/overhead
+;; deltas into gc-boot-bytes / gc-boot-overhead and updating the limits.
+(define (jolt-gc-with-runtime-load! thunk)
+  (if (not jolt-gc-policy-installed?)
+      (thunk)
+      (jolt-with-mutex gc-runtime-load-mu
+        (let ((outer? (fx=? gc-runtime-load-depth 0))
+              (alloc-before 0)
+              (total-before 0))
+          (dynamic-wind
+            (lambda ()
+              (when outer?
+                (set! alloc-before (sa-bytes-allocated))
+                (set! total-before (sa-total-memory-bytes))
+                (when jolt-heap-ceiling-bytes (sa-gc-defer-cap! #f)))
+              (set! gc-runtime-load-depth (fx+ gc-runtime-load-depth 1)))
+            thunk
+            (lambda ()
+              (when outer?
+                (let ((raw-delta (max 0 (- (sa-bytes-allocated) alloc-before)))
+                      (ceiling jolt-heap-ceiling-bytes))
+                  ;; Large runtime units (lazy:compiler, lazy:prelude-tools) keep
+                  ;; multi-MB live code/tables; reclaim transient fasl-init
+                  ;; garbage with zero reserve so only permanent live bytes and
+                  ;; segment overhead are folded into gc-boot-bytes / overhead.
+                  ;; Small lazy host shims (<= 8MB raw, tens of KB live) skip a
+                  ;; full collection so they never disturb old generations or
+                  ;; bake transient fasl buffers into gc-boot-bytes.
+                  (when (> raw-delta (* 8 1024 1024))
+                    (sa-gc-reserve-ratio! 0)
+                    (sa-gc-collect)
+                    (let* ((alloc-delta (max 0 (- (sa-bytes-allocated) alloc-before)))
+                           (total-delta (max 0 (- (sa-total-memory-bytes) total-before))))
+                      (set! gc-boot-bytes (+ gc-boot-bytes alloc-delta))
+                      (set! gc-boot-overhead (+ gc-boot-overhead (max 0 (- total-delta alloc-delta))))
+                      (if gc-live-measured?
+                          (set! gc-live-after-full (+ gc-live-after-full alloc-delta))
+                          (set! gc-live-after-full (sa-bytes-allocated)))
+                      (when ceiling
+                        (set! gc-heap-limit (+ ceiling gc-boot-bytes))
+                        (set! gc-heap-soft (+ gc-boot-bytes (exact (floor (* ceiling 3/4))))))
+                      (if gc-heap-limit
+                          (gc-fit-reserve! gc-heap-limit)
+                          (sa-gc-reserve-ratio! 1))))
+                  (when gc-heap-soft (sa-gc-defer-cap! gc-heap-soft))))
+              (set! gc-runtime-load-depth (fx- gc-runtime-load-depth 1))))))))
 ;; The ceiling JOLT_MAX_HEAP asks for, else the default; #f for none.
 (define (heap-ceiling-wanted)
   (let ((env (heap-from-env)))
@@ -872,6 +928,7 @@
     (set! gc-boot-overhead (max 0 (- (sa-total-memory-bytes) (sa-bytes-allocated))))
     (set! jolt-heap-ceiling-bytes ceiling)
     (set! gc-heap-limit (and ceiling (+ ceiling gc-boot-bytes)))
+    (set! gc-heap-soft (and ceiling (+ gc-boot-bytes (exact (floor (* ceiling 3/4))))))
     (set! gc-oom-deferred?
       (and ceiling (sa-gc-install-after-rendezvous! jolt-after-collection!)))
     (gc-nursery-setup! ceiling)
@@ -882,18 +939,20 @@
     ;; cannot hook collection answers #f, and then jolt is unbounded as it was
     ;; before 0.8.5, with a fixed nursery — so the ceiling is forgotten rather
     ;; than reported, keeping Runtime.maxMemory honest.
-    (let* ((limit gc-heap-limit)
-           (soft (and ceiling (+ gc-boot-bytes (exact (floor (* ceiling 3/4)))))))
-      ;; a burst that defers collection (sa-call-deferring-collections) stops
-      ;; at the ceiling's soft limit, where the policy starts collecting
-      ;; everything
-      (when soft (sa-gc-defer-cap! soft))
-      ;; a placeholder until the first collection measures it (below)
-      (set! gc-live-after-full (sa-bytes-allocated))
-      (set! gc-log? (jolt-env-flag? "JOLT_GC_LOG"))
-      (jolt-gc-stall-setup!)
-      (unless (sa-gc-install-after-collect!
-                (lambda (collect-full!)
+    ;; a burst that defers collection (sa-call-deferring-collections) stops
+    ;; at the ceiling's soft limit, where the policy starts collecting
+    ;; everything
+    (when gc-heap-soft (sa-gc-defer-cap! gc-heap-soft))
+    ;; a placeholder until the first collection measures it (below)
+    (set! gc-live-after-full (sa-bytes-allocated))
+    (set! gc-log? (jolt-env-flag? "JOLT_GC_LOG"))
+    (jolt-gc-stall-setup!)
+    (unless (sa-gc-install-after-collect!
+              (lambda (collect-full!)
+                (set! gc-full-this-time #f)
+                (set! gc-full-ms-this-time 0)
+                (set! gc-oom-pending #f)
+                (when (fx=? gc-runtime-load-depth 0)
                   ;; The live baseline the nursery bound and the old-generation
                   ;; growth limit are sized from. Read before any collection it
                   ;; counted the boot's garbage (155MB for 62MB live) and both
@@ -902,22 +961,23 @@
                   (unless gc-live-measured?
                     (set! gc-live-measured? #t)
                     (set! gc-live-after-full (sa-bytes-allocated)))
-                  (set! gc-full-this-time #f)
-                  (set! gc-full-ms-this-time 0)
-                  (set! gc-oom-pending #f)
                   (gc-collect-old-when-grown! collect-full!)
-                  (when limit (gc-enforce-ceiling! soft limit collect-full!)))
-                (lambda (gc-ns elapsed-ns)
+                  (when gc-heap-limit
+                    (gc-enforce-ceiling! gc-heap-soft gc-heap-limit collect-full!))))
+              (lambda (gc-ns elapsed-ns)
+                (set! gc-deep-stack-trip #f)
+                (when (fx=? gc-runtime-load-depth 0)
                   ;; the nursery answers for young collections only: a full one
                   ;; the policy forced in the same hook is the old generations'
                   ;; cost (gc-old-factor), and counting it here grew the nursery
                   ;; to 1GB, where a young collection cost 10x one at 256MB
                   (gc-size-nursery! (max 0 (- gc-ns (* gc-full-ms-this-time 1000000))) elapsed-ns)
-                  (set! gc-deep-stack-trip #f)
                   (when gc-log? (gc-log-line gc-ns elapsed-ns))
-                  (when limit (gc-check-overhead! gc-ns elapsed-ns limit))))
-        (set! jolt-heap-ceiling-bytes #f)
-        (set! gc-heap-limit #f))))
+                  (when gc-heap-limit
+                    (gc-check-overhead! gc-ns elapsed-ns gc-heap-limit)))))
+      (set! jolt-heap-ceiling-bytes #f)
+      (set! gc-heap-limit #f)
+      (set! gc-heap-soft #f)))
   ;; the stack limit's default is sized from the ceiling in force
   (jolt-stack-limit-heap-ceiling-changed!))
 

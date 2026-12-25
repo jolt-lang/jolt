@@ -9,26 +9,50 @@
 ;;
 ;; Loaded after host-contract.ss + the compiler image.
 
-;; The compiler is part of the boot image. A seed being reminted may predate
-;; an emitter setting, so only call setters it provides. Keep namespace and
-;; name together at each call so Gambit's browser profile retains the setter.
+;; The compiler image (seed/image.ss) may be registered as the lazy unit
+;; "compiler" in a built jolt binary, or already inlined in a source boot,
+;; Gambit, or an app build (where lazy-ns-unit returns #f and loaded? is #t).
+(define jolt-compiler-unit (lazy-ns-unit "compiler"))
+(define (jolt-compiler-loaded?) (lazy-ns-unit-loaded? jolt-compiler-unit))
+(define (jolt-ensure-compiler!)
+  (when (and jolt-compiler-unit (not (lazy-ns-unit-loaded? jolt-compiler-unit)))
+    (ensure-lazy-ns-unit! jolt-compiler-unit)))
+(define (jolt-compiler-config! thunk)
+  (lazy-ns-unit-config! jolt-compiler-unit thunk))
+(def-var! "jolt.host" "compiler-loaded?" (lambda () (jolt-compiler-loaded?)))
+
+;; A seed being reminted may predate an emitter setting, so only call setters
+;; it provides. Keep namespace and name together at each call so Gambit's
+;; browser profile retains the setter.
 (define (jolt-ce-configure! ns name val)
-  (let ((f (var-deref ns name)))
-    (when (procedure? f) (f val))))
+  (jolt-compiler-config!
+    (lambda ()
+      (let ((f (var-deref ns name)))
+        (when (procedure? f) (f val))))))
 (define (jolt-ce-set-source-reg! on)
   (jolt-ce-configure! "jolt.backend-scheme" "set-source-reg!" on))
+(define jolt-ce-trace-frames-mirror #f)
 (define (jolt-ce-set-trace-frames! on)
+  (set! jolt-ce-trace-frames-mirror (and on #t))
   (jolt-ce-configure! "jolt.backend-scheme" "set-trace-frames!" on))
 
-(define jolt-ce-analyze (var-deref "jolt.analyzer" "analyze"))
-(define jolt-ce-emit (var-deref "jolt.backend-scheme" "emit-top-form"))
+(define (compiler-fn ns name)
+  (let ((f #f))
+    (lambda args
+      (unless f
+        (jolt-ensure-compiler!)
+        (set! f (var-deref ns name)))
+      (apply f args))))
+
+(define jolt-ce-analyze (compiler-fn "jolt.analyzer" "analyze"))
+(define jolt-ce-emit (compiler-fn "jolt.backend-scheme" "emit-top-form"))
 ;; jolt.passes/run-passes: const-fold every analyzed form, plus inline + type
 ;; inference when the unit opted into direct-linking (jolt build --opt). Off that
 ;; path it is a pure const-fold. Loaded from the compiler image (jolt.passes).
 ;; 2-arg run-passes makes its own fresh per-form inference context (this spine never
 ;; optimizes, so it's unused anyway); build/emit-image use the 3-arg form to share the
 ;; whole-program-seeded context across forms.
-(define jolt-ce-run-passes (var-deref "jolt.passes" "run-passes"))
+(define jolt-ce-run-passes (compiler-fn "jolt.passes" "run-passes"))
 ;; The compiler reads source as FORMS (set literals stay {:jolt/type :jolt/set},
 ;; which the analyzer lowers) — the raw reader, not clojure.core/read-string,
 ;; whose data conversion would turn those into real sets.
@@ -334,10 +358,16 @@
                   args)))
     (jolt-enable-trace!)
     args))
-;; Read the emitter's flag at eval time. It can change between forms.
-(define jolt-ce-trace-frames?-fn (var-deref "jolt.backend-scheme" "trace-frames?"))
+;; Read the emitter's flag at eval time. It can change between forms; before
+;; the compiler unit loads, return the host mirror set by jolt-ce-set-trace-frames!.
+(define jolt-ce-trace-frames?-fn #f)
 (define (jolt-ce-trace-frames?)
-  (and (procedure? jolt-ce-trace-frames?-fn) (jolt-ce-trace-frames?-fn) #t))
+  (if (jolt-compiler-loaded?)
+      (begin
+        (unless jolt-ce-trace-frames?-fn
+          (set! jolt-ce-trace-frames?-fn (var-deref "jolt.backend-scheme" "trace-frames?")))
+        (and (procedure? jolt-ce-trace-frames?-fn) (jolt-ce-trace-frames?-fn) #t))
+      jolt-ce-trace-frames-mirror))
 
 ;; One form's emitted text SCM as a datum: read from SCM, and when TRACED?
 ;; annotated with source objects under the marker table NAME.
@@ -487,13 +517,14 @@
 (define jolt-check-form-fn #f)
 (define jolt-check-raise-fn #f)
 (define jolt-check-unit #f)
-(define (jolt-check-form node)
-  ;; jolt.passes.types is in the image's front half (build.ss
-  ;; bld-image-front-keep): every form evaluated is checked
+(define (jolt-check-init!)
   (unless jolt-check-form-fn
+    (jolt-ensure-compiler!)
     (set! jolt-check-form-fn (var-deref "jolt.passes.types" "check-form"))
     (set! jolt-check-raise-fn (var-deref "jolt.passes.types" "raise-check-errors!"))
-    (set! jolt-check-unit ((var-deref "jolt.passes.types" "new-unit"))))
+    (set! jolt-check-unit ((var-deref "jolt.passes.types" "new-unit")))))
+(define (jolt-check-form node)
+  (jolt-check-init!)
   ;; non-strict, on a unit of its own: only the core error domains, over what
   ;; the form itself proves — no var value, return type or caller from anywhere
   ;; else, which a redefinition could make wrong.
@@ -567,6 +598,7 @@
 (define jolt-ce-eval-sites-cell #f)
 (define (jolt-ce-emit-sited node)
   (unless jolt-ce-eval-sites-cell
+    (jolt-ensure-compiler!)
     (set! jolt-ce-eval-sites-cell
       (or (var-cell-lookup "jolt.backend-scheme" "*eval-sites?*") 'none)))
   (if (eq? jolt-ce-eval-sites-cell 'none)
@@ -693,14 +725,16 @@
 (define ce-in-emit-cell #f)
 (define (ce-in-emit-cell*)
   (or ce-in-emit-cell
-      (let ((c (var-cell-lookup "jolt.backend-scheme.session" "*in-emit?*")))
-        (and c (begin (set! ce-in-emit-cell c) c)))))
+      (and (jolt-compiler-loaded?)
+           (let ((c (var-cell-lookup "jolt.backend-scheme.session" "*in-emit?*")))
+             (and c (begin (set! ce-in-emit-cell c) c))))))
 (define ce-fresh-emit-fn #f)
 (define (ce-fresh-emit-fn*)
   (or ce-fresh-emit-fn
-      (let* ((c (var-cell-lookup "jolt.backend-scheme" "with-fresh-emit-state"))
-             (f (and c (var-cell-root c))))
-        (and (procedure? f) (begin (set! ce-fresh-emit-fn f) f)))))
+      (and (jolt-compiler-loaded?)
+           (let* ((c (var-cell-lookup "jolt.backend-scheme" "with-fresh-emit-state"))
+                  (f (and c (var-cell-root c))))
+             (and (procedure? f) (begin (set! ce-fresh-emit-fn f) f))))))
 (define (ce-with-fresh-emit-state thunk)
   (let ((c (ce-in-emit-cell*)))
     (if (and c (jolt-truthy? (jolt-var-get c)))
@@ -712,12 +746,14 @@
 ;; THUNK with a compile marked in progress. The binding primitive is looked up,
 ;; since Gambit relies on emit-top-form's own mark.
 (define (ce-marking-compile thunk)
+  (jolt-ensure-compiler!)
   (let ((c (ce-in-emit-cell*))
         (with-bindings (sa-baked-global 'jolt-with-thread-bindings)))
     (if (and c (procedure? with-bindings))
         (with-bindings (jolt-hash-map c #t) thunk)
         (thunk))))
 (define (jolt-analyze-emit-form form ns)
+  (jolt-ensure-compiler!)
   (ce-with-fresh-emit-state (lambda () (jolt-analyze-emit-form/fresh form ns))))
 (define (jolt-analyze-emit-form/fresh form ns)
   (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
@@ -744,7 +780,7 @@
 ;; invariant). The runtime spine's unit lives for the process, so the set of
 ;; direct-linked defs accumulates across forms the way a build's does across
 ;; namespaces.
-(define jolt-ce-current-unit (var-deref "jolt.backend-scheme" "current-unit"))
+(define jolt-ce-current-unit (compiler-fn "jolt.backend-scheme" "current-unit"))
 (define (jolt-direct-link-emit node ctx emit)
   (parameterize ((hc-form-direct-link #t))
     (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))
@@ -919,6 +955,7 @@
 (define ce-expand-failed (list 'expand-failed))
 (define (ce-expand-1-top ctx f)
   (unless ce-expand-1-top-cell
+    (jolt-ensure-compiler!)
     (set! ce-expand-1-top-cell (var-cell-lookup "jolt.analyzer" "expand-1-top")))
   (guard (e (#t ce-expand-failed))
     (if ce-expand-1-top-cell

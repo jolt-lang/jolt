@@ -541,25 +541,33 @@
 
 ;; --- namespaces whose code loads on demand (#2196) --------------------------
 ;; The jolt binary loads clojure.pprint, clojure.repl and clojure.main together
-;; on first use (unit "prelude-tools"). Each unit is the fasl
-;; "lazy:NAME" in the embedded blob, registered by the build at the point in the
-;; boot where its forms used to run (build.ss bld-emit-seed-split!). Its code
-;; loads the first time anything reaches one of its namespaces: a require
-;; (loader.ss load-namespace**), a namespace lookup (ns-has-vars? below), a var
-;; looked up or interned in it, its vars read (rt.ss var-table-miss-hook,
-;; ns-cells-list). A runtime with no units --
-;; a source boot, an app build, Gambit -- registers none, and a var-table miss
-;; pays one test of a #f hook.
+;; on first use (unit "prelude-tools") and the compiler image on first compile
+;; (unit "compiler"). Each unit is the fasl "lazy:NAME" in the embedded blob,
+;; registered by the build at the point in the boot where its forms used to run
+;; (build.ss bld-emit-seed-split! / bld-emit-whole-lazy-unit!). Its code loads
+;; the first time anything reaches one of its namespaces: a require (loader.ss
+;; load-namespace**), a namespace lookup (ns-has-vars? below), a var looked up
+;; or interned in it, its vars read (rt.ss var-table-miss-hook, ns-cells-list),
+;; or an explicit ensure-lazy-ns-unit!. A runtime with no units -- a source
+;; boot, an app build, Gambit -- registers none, and a var-table miss pays one
+;; test of a #f hook.
 ;;
-;; A unit: #(name state namespaces ns). STATE is pending, loading or loaded.
-;; NS is the namespace current where the unit was registered, which its forms
-;; ran in when they were part of the boot (a defmulti interns into it).
+;; A unit: #(name state namespaces ns config-queue). STATE is pending, loading
+;; or loaded. NS is the namespace current where the unit was registered, which
+;; its forms ran in when they were part of the boot (a defmulti interns into
+;; it). CONFIG-QUEUE holds zero-arg thunks queued before the unit loads (e.g.,
+;; emitter flag setters), drained in FIFO order before 'loaded is published.
 (define lazy-ns-unit-mu (make-mutex))
 (define lazy-ns-unit-by-ns (make-hashtable string-hash string=?))
 (define lazy-ns-units '())
 (define (lazy-ns-unit-namespaces u) (vector-ref u 2))
+(define (lazy-ns-unit name)
+  (let loop ((us lazy-ns-units))
+    (cond ((null? us) #f)
+          ((string=? (vector-ref (car us) 0) name) (car us))
+          (else (loop (cdr us))))))
 (define (register-lazy-ns-unit! name namespaces)
-  (let ((u (vector name 'pending namespaces (chez-current-ns))))
+  (let ((u (vector name 'pending namespaces (chez-current-ns) '())))
     (set! lazy-ns-units (cons u lazy-ns-units))
     (for-each (lambda (nm) (hashtable-set! lazy-ns-unit-by-ns nm u)) namespaces)
     (when (null? (cdr lazy-ns-units))
@@ -570,6 +578,19 @@
 (define (lazy-ns-unit-loaded? u)
   (or (not u)
       (and (eq? (vector-ref u 1) 'loaded) (begin (memory-order-acquire) #t))))
+;; Run THUNK now if U is absent or already loaded; otherwise queue it to run
+;; immediately after U's code loads (before 'loaded is published).
+(define (lazy-ns-unit-config! u thunk)
+  (if (or (not u) (lazy-ns-unit-loaded? u))
+      (thunk)
+      (let ((run-now?
+             (jolt-with-mutex lazy-ns-unit-mu
+               (if (eq? (vector-ref u 1) 'loaded)
+                   #t
+                   (begin
+                     (vector-set! u 4 (cons thunk (vector-ref u 4)))
+                     #f)))))
+        (when run-now? (thunk)))))
 ;; Chez's fasl loader and io.ss's blob reader, found by name: Gambit shares
 ;; this file and registers no units.
 (define (lazy-ns-unit-load-code! u)
@@ -616,9 +637,25 @@
               ;; no collection mid-load (sa-call-deferring-collections): the
               ;; load is a 12-27MB burst made while the program is paused
               ;; wherever it asked, and collections inside it age the
-              ;; program's live objects, not the load's
-              (sa-call-deferring-collections (* 64 1024 1024)
-                (lambda () (lazy-ns-unit-load-code! u)))
+              ;; program's live objects, not the load's. Account for the unit's
+              ;; live bytes as runtime boot memory rather than user heap.
+              (let* ((with-rl (sa-baked-global 'jolt-gc-with-runtime-load!))
+                     (run-load
+                       (lambda ()
+                         (sa-call-deferring-collections (* 64 1024 1024)
+                           (lambda () (lazy-ns-unit-load-code! u))))))
+                (if (procedure? with-rl) (with-rl run-load) (run-load)))
+              ;; drain queued configuration thunks in FIFO order
+              (let drain ()
+                (let ((q (reverse (vector-ref u 4))))
+                  (unless (null? q)
+                    (vector-set! u 4 '())
+                    (for-each (lambda (th) (th)) q)
+                    (drain))))
+              ;; mark each namespace loaded if the loader is present
+              (let ((mark! (sa-baked-global 'ldr-mark-loaded!)))
+                (when (procedure? mark!)
+                  (for-each mark! (vector-ref u 2))))
               (set! ok #t))
             (lambda ()
               (if ok

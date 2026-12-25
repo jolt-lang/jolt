@@ -292,6 +292,7 @@
 ;; form, outside any AOT capture: the recompile is this process's, never cached.
 ;; Looked up when a recompile runs: this file loads ahead of the compiler image.
 (define (spec-specialize-sites ir owner lookup)
+  (jolt-ensure-compiler!)
   ((var-deref "jolt.passes.inline" "specialize-sites") ir owner lookup))
 (define spec-kw-fn (keyword #f "fn"))
 (define spec-kw-ns (keyword #f "ns"))
@@ -468,6 +469,7 @@
 ;; a recompile can start under another form's compile (a sampled protocol call in
 ;; a macro helper), so it gets compile state of its own (compile-eval.ss, #2193)
 (define (spec-compile-owner owner o)
+  (jolt-ensure-compiler!)
   (ce-with-fresh-emit-state (lambda () (spec-compile-owner/fresh owner o))))
 (define (spec-compile-owner/fresh owner o)
   (let ((reg (spec-owner-reg owner)))
