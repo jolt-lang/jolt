@@ -101,7 +101,9 @@
   {:path "compatibility/bencode/core.clj" :name "write-netstring"
    :why "nrepl/bencode's public API, for scripts that call it; nothing in jolt does"}]
  :lints
- [{:path "jolt-core/clojure/core/20-coll.clj" :rule :str-accumulation :count 1
+ [{:path "test/chez/ondemand/tier-up-same-answers.clj" :rule :inline-def :count 1
+   :why "the case under test: a defmacro run inside a fn that has already compiled the call to it"}
+  {:path "jolt-core/clojure/core/20-coll.clj" :rule :str-accumulation :count 1
    :why "pr-str's variadic loop: a StringBuilder measured 5-9% slower for 2-3 args, the usual call (and collecting the pieces for one apply str 60% slower); it only wins past about 6"}
   {:path "stdlib/jolt/parinfer.clj" :rule :str-accumulation :count 1
    :why "vendored upstream code: a port of parinfer.js 3.13.1, kept as it writes it"}
