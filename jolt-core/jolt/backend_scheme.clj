@@ -42,7 +42,7 @@
                      emit-host-static-call emit-numeric emit-pic-call
                      emit-rec-type-check emit-record-ctor flonum-node? emit-seed-callable-invoke
                      ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
-                     plain-call record-ctor-shape site-literal site-restore
+                     plain-call protocol-shim-call? record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
             [jolt.backend-scheme.dl :as dl]
@@ -52,8 +52,8 @@
                      *fnsrc-regs* fnsrc-flush]]
             [jolt.backend-scheme.ffi :as ffi :refer [emit-ffi-node]]
             [jolt.backend-scheme.interop :refer [host-call-emit cast-call]]
-            [jolt.backend-scheme.lambda :as lambda
-             :refer [emit-fn emit-nhint-coerce]]
+            [jolt.backend-scheme.lambda
+             :refer [emit-closed-reify emit-fn emit-nhint-coerce]]
             [jolt.backend-scheme.fused :refer [emit-fused-invoke]]
             [jolt.backend-scheme.specialize :as spec :refer [psite-ticked]]
             [jolt.backend-scheme.sentinel :as sentinel]
@@ -943,27 +943,6 @@
             " (pvec-nth-in-range " v " " k ") "
             (emit-call tail? callee [v k] tl ich) "))")))))
 
-;; The body of a defprotocol method fn (30-macros.clj protocol-dispatch-clause):
-;; (protocol-dispatchN "proto" "method" obj arg ...) with the two names as
-;; literal strings. Each method fn is one such site, so giving the site the
-;; per-site inline cache gives the protocol FN a cache of its own, keyed on the
-;; receiver's type -- what the reference's protocol fns carry as
-;; __methodImplCache. Without it every call re-interned the (proto, method) pair
-;; and looked the impl up in the type's table, for every caller that was not
-;; whole-program inferred (the only other place a call gets a PIC). Gated like
-;; the other site caches so the seed mint stays a byte-fixpoint.
-(def ^:private protocol-dispatch-arity
-  {"protocol-dispatch1" 3 "protocol-dispatch2" 4 "protocol-dispatch3" 5
-   "protocol-dispatch4" 6 "protocol-dispatch5" 7})
-
-(defn- protocol-shim-call? [fnode arg-nodes]
-  (and *const-pool* (var-cache?)
-       (= :var (:op fnode)) (= "clojure.core" (:ns fnode))
-       (= (protocol-dispatch-arity (:name fnode)) (count arg-nodes))
-       (let [[p m] arg-nodes]
-         (and (= :const (:op p)) (string? (:val p))
-              (= :const (:op m)) (string? (:val m))))))
-
 ;; The calls that get a per-site cache of their own (instance?, a deftype's own
 ;; field, class-for, a protocol fn's dispatch), or nil for any other call.
 (defn- emit-site-cache-invoke [c]
@@ -1120,24 +1099,6 @@
                    (str "(" (if prim? "jolt-div2-prim" "jolt-div2") " " acc " " a ")"))
                  (first as) (map vector (:div-prim node) (rest as)))))
        :else (emit-native-invoke c)))))
-
-;; Only the macro's load-time reify shape has a stable method layout. Leave
-;; with-meta around the result as an ordinary call, including under with-redefs.
-(defn- emit-closed-reify [emit node]
-  (let [f (:fn node)]
-    (when (and (= "make-reified-at" (:name f)) (= :var (:op f))
-               (= "clojure.core" (:ns f)) (= :chez (session/target))
-               *const-pool* (var-cache?) (not *dbg-scope*)
-               (not jolt.backend-scheme.once/*once-clears*))
-      (let [[shape & methods] (:args node)
-            site (:fn (:expr shape))]
-        (when (and (= :load-time-value (:op shape))
-                   (= "reify-site-shape" (:name site))
-                   (or (= :host (:op site)) (= "jolt.host" (:ns site)))
-                   (every? (fn [m] (and (= :fn (:op m)) (not (:once m)) (not (:name m))
-                                        (every? #(seq (:params %)) (:arities m))))
-                           methods))
-          (lambda/emit-reify-site emit (emit shape) methods))))))
 
 (defn- emit-invoke [node]
   (let [tail? *tail?*]           ; capture: children below emit non-tail

@@ -4775,7 +4775,7 @@
   ;; indexed-invoke). Every other receiver and index keeps nth's own answer.
   ;; deftype methods read and write their fields by slot (records-dispatch.ss
   ;; jrec-own-slot-miss), and a protocol fn carries its own inline cache
-  ;; (backend_scheme.clj protocol-shim-call?) -- the reader-layer costs behind
+  ;; (backend_scheme/calls.clj protocol-shim-call?) -- the reader-layer costs behind
   ;; #1646. An empty java.util List seqs to nil without an iterator.
   {:suite "indexed-read" :label "nth/get/invoke on vectors of every shape: all tail, one trie level, two" :expr "(let [rd (fn [v] (let [n (count v)] (loop [i 0 a [] b [] c []] (if (< i n) (recur (inc i) (conj a (nth v i)) (conj b (get v i)) (conj c (v i))) [(= a b c (vec (range n))) (nth v (dec n)) (get v (dec n)) (v 0)]))))] [(rd (vec (range 1))) (rd (vec (range 32))) (rd (vec (range 33))) (rd (vec (range 1100))) (rd (vec (range 40000)))])" :expected "[[true 0 0 0] [true 31 31 0] [true 32 32 0] [true 1099 1099 0] [true 39999 39999 0]]"}
   {:suite "indexed-read" :label "a relaxed (catvec) vector reads through its size tables" :expr "(do (require '[clojure.core.rrb-vector :as fv]) (let [v (fv/catvec (vec (range 37)) (vec (range 37 1200)) (vec (range 1200 1270))) n (count v)] [(= (vec (range n)) (loop [i 0 a []] (if (< i n) (recur (inc i) (conj a (nth v i))) a))) (nth v 36) (get v 37) (v 1269) (nth v 1199)]))" :expected "[true 36 37 1269 1199]"}
