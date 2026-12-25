@@ -3715,28 +3715,29 @@
                  (if (fx<? i 0) acc (loop (fx- i 1) (cons (pvec-nth-in-range tail i) acc))))
                (seq->list (jolt-seq tail)))))
     (if (null? fixed) t (append fixed t))))
+;; Generate a direct call for each arity that fits in a vector tail. At
+;; arity k the accumulated indices are 0 through k-1. Stopping at eight
+;; forced wider record constructors to build and then traverse a list.
+(define-syntax apply-vector-tail
+  (syntax-rules ()
+    ((_ f v n (i ...) (arm ...) (k more ...))
+     (apply-vector-tail f v n (i ... k)
+                        (arm ... ((k) (f (vector-ref v i) ...))) (more ...)))
+    ((_ f v n (i ...) (arm ...) ())
+     (case n arm ...))))
 ;; A procedure called with every argument, arity-checked as jolt-invoke does.
 (define (apply-proc-eager f fixed tail)
   (cond
-    ;; A short vector is entirely in its tail. Spread it just like a direct
-    ;; call, skipping the argument list and second traversal for its length.
     ;; Registered variadics with a nonempty rest already took the lazy path.
-    ((and (null? fixed) (pvec? tail) (fx<=? (pvec-cnt tail) 8)
+    ;; A sliced vector can have elements outside its tail even when short.
+    ((and (null? fixed) (pvec? tail) (fx<=? (pvec-cnt tail) 32)
           (fx=? (pvec-cnt tail) (vector-length (pvec-tail tail))))
      (let ((n (pvec-cnt tail)) (v (pvec-tail tail)))
-       (define (arg i) (vector-ref v i))
        (unless (fxlogbit? n (procedure-arity-mask f))
          (jolt-proc-arity-error f n))
-       (case n
-         ((0) (f))
-         ((1) (f (arg 0)))
-         ((2) (f (arg 0) (arg 1)))
-         ((3) (f (arg 0) (arg 1) (arg 2)))
-         ((4) (f (arg 0) (arg 1) (arg 2) (arg 3)))
-         ((5) (f (arg 0) (arg 1) (arg 2) (arg 3) (arg 4)))
-         ((6) (f (arg 0) (arg 1) (arg 2) (arg 3) (arg 4) (arg 5)))
-         ((7) (f (arg 0) (arg 1) (arg 2) (arg 3) (arg 4) (arg 5) (arg 6)))
-         ((8) (f (arg 0) (arg 1) (arg 2) (arg 3) (arg 4) (arg 5) (arg 6) (arg 7))))))
+       (apply-vector-tail f v n () ()
+                          (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                           16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32))))
     (else
      ;; Two arguments in a reference array are common for query predicates.
      ;; Keep the arity check but skip the ArraySeq and argument list.

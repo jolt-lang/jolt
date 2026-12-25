@@ -334,6 +334,9 @@
   {:suite "apply" :label "short vector arguments keep their order, fixed arity checks, prefixes and variadic dispatch"
    :expr "(let [v (vec (range 10)) f (fn ([x y] :fixed) ([x y & xs] (vec xs)))] [(every? (fn [n] (let [a (subvec v 0 n)] (= a (apply vector a)))) (range 11)) (apply f [0 1]) (apply f [0 1 2 3]) (apply - 10 [1 2]) (try (apply inc [0 1]) (catch clojure.lang.ArityException _ :arity))])"
    :expected "[true :fixed [2 3] 7 :arity]"}
+  {:suite "apply" :label "a full vector tail supplies every record field in order and adjacent widths still check arity"
+   :expr "(do (defrecord ApplyWide [a b c d e f g h i j k l m n o p q r s t u v w x y z aa ab ac ad ae af]) (mapv (fn [n] (try (let [args (vec (range n)) r (apply ->ApplyWide args)] (= args (vec (vals r)))) (catch clojure.lang.ArityException _ :arity))) [31 32 33]))"
+   :expected "[:arity true :arity]"}
   {:suite "apply" :label "two object arguments preserve arity, prefixes and variadic calls" :expr "(let [a (object-array [1 2])] [(apply - a) (apply vector :p a) (apply (fn [x & xs] [x (vec xs)]) a) (try (apply inc a) (catch clojure.lang.ArityException _ :arity))])" :expected "[-1 [:p 1 2] [1 [2]] :arity]"}
   {:suite "into" :label "(into to) is to, meta and all" :expr "(let [m (with-meta {:a 1} {:k 1}) r (into m)] [(identical? m r) (meta r) (into nil) (into '(1 2))])" :expected "[true {:k 1} nil (1 2)]"}
   {:suite "into" :label "0- and 1-arity through apply and as a value" :expr "[(apply into []) (apply into [[1]]) ((identity into)) ((identity into) #{1})]" :expected "[[] [1] [] #{1}]"}
