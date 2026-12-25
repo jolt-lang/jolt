@@ -2030,12 +2030,36 @@
 ;;   (g-signal-connect button "clicked"
 ;;                     (ffi/foreign-callable on-click [:pointer :pointer] :void :collect-safe)
 ;;                     ffi/null)
+;; C calls a host procedure, and a var is not one, though (#'f x) works
+;; everywhere else. So a callback over a var, or over anything else that is
+;; callable without being a fn, gets a fn that makes the call. A var is then
+;; looked up on each call, which is what babashka.ffi code passes #'f for: C
+;; calls the current definition after a redefinition. A fn is handed over as
+;; it is, and a literal (fn ...) form is not touched at all.
+(defn- callable-target
+  "The form a callback macro gives __ccallable for the function expression f."
+  [f argtypes rettype]
+  (if (or (and (seq? f) (contains? #{'fn 'fn* 'clojure.core/fn} (first f)))
+          (not (vector? argtypes)))
+    f
+    (let [by-value? (and (vector? rettype) (= :by-value (first rettype)))
+          params (vec (repeatedly (cond-> (count argtypes) by-value? inc)
+                                  #(gensym "arg")))
+          target (gensym "callable")]
+      `(let [~target ~f]
+         (if (or (fn? ~target) (not (ifn? ~target)))
+           ~target
+           (fn ~params (~target ~@params)))))))
+
 (defmacro foreign-callable
   "Wrap the jolt fn f as a C function pointer, so C can call back into jolt
   (a signal handler, a qsort comparator). Answers the pointer. argtypes and
   rettype take foreign-fn's type keywords: what C passes arrives as jolt
   values, and f's answer goes back to C. The pointer stays valid until
   free-callable releases it. `callback` makes one its arena releases.
+
+  f may be a var: (foreign-callable #'f ...) calls whatever f is at each
+  call, so C sees a redefinition. A fn is fixed at the one you passed.
 
   Pass :collect-safe last when C can call it on a thread that isn't an active
   jolt thread at that moment: one the runtime never started (a dispatch
@@ -2049,9 +2073,10 @@
   bytes, valid until it returns. A by-value result comes to f as a
   destination pointer, ahead of C's arguments, for f to write the struct to."
   [f argtypes rettype & [opt]]
-  (if (= opt :collect-safe)
-    (list 'jolt.ffi/__ccallable f argtypes rettype :collect-safe)
-    (list 'jolt.ffi/__ccallable f argtypes rettype)))
+  (let [f (callable-target f argtypes rettype)]
+    (if (= opt :collect-safe)
+      (list 'jolt.ffi/__ccallable f argtypes rettype :collect-safe)
+      (list 'jolt.ffi/__ccallable f argtypes rettype))))
 
 (defn on-gc-stall
   "Take the stalled-collection report (see the :collect-safe notes above)
@@ -2104,10 +2129,11 @@
   CAUTION: C can call the pointer until its arena releases it and not one
   instruction longer. Unregister the callback with the C library first."
   [arena f argtypes rettype & [opt]]
-  (list 'jolt.ffi/__arena-callback arena
-        (if (= opt :collect-safe)
-          (list 'jolt.ffi/__ccallable f argtypes rettype :collect-safe)
-          (list 'jolt.ffi/__ccallable f argtypes rettype))))
+  (let [f (callable-target f argtypes rettype)]
+    (list 'jolt.ffi/__arena-callback arena
+          (if (= opt :collect-safe)
+            (list 'jolt.ffi/__ccallable f argtypes rettype :collect-safe)
+            (list 'jolt.ffi/__ccallable f argtypes rettype)))))
 
 ;; Expands to a register-export of a __ccallable, so the callable is built with
 ;; compile-time-typed argtypes and registered by name.
@@ -2119,7 +2145,8 @@
 
     (export! \"add\" (fn [x y] (+ x y)) [:int :int] :int)"
   [name f argtypes rettype & [opt]]
-  (let [addr (if (= opt :collect-safe)
+  (let [f (callable-target f argtypes rettype)
+        addr (if (= opt :collect-safe)
                (list 'jolt.ffi/__ccallable f argtypes rettype :collect-safe)
                (list 'jolt.ffi/__ccallable f argtypes rettype))]
     (list 'jolt.ffi/register-export name addr)))
