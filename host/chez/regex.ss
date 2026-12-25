@@ -49,7 +49,8 @@
 ;; calls skip re-parsing the pattern source and bypass irregex for common
 ;; splitters (#"\s+", #"\s", #"\r?\n", literals, simple char/class +).
 ;; search-cell caches the pattern's search plan (computed lazily once per
-;; regex-t by regex-t-search-plan) for fast re-find and re-seq execution:
+;; regex-t by regex-t-search-plan) for re-find, re-seq, and character-class
+;; scans in replace and split:
 ;; pure literals, backtracking-free flat-segment/pivot scanners, or literal/
 ;; first-char prefilters over irregex.
 (define-record-type regex-t
@@ -1115,6 +1116,12 @@
                          ((lit)
                           (and (not (cset-contains? raw (string-ref (cdr nop) 0)))
                                (loop (cdr xs))))
+                         ;; A final C* cannot force a retry. Decline if a later
+                         ;; op could still need the preceding run to backtrack
+                         ;; across an empty C*, as in a+b*a on "aa".
+                         ((cset*)
+                          (and (for-all rx-group-op? (cdr ys))
+                               (cset-empty? (cset-intersection raw (vector-ref (cdr nop) 2)))))
                          ((cset1 cset+)
                           (and (cset-empty? (cset-intersection raw (vector-ref (cdr nop) 2)))
                                (loop (cdr xs))))
@@ -1804,6 +1811,32 @@
                                           (cons src 0) src 0 matches)))
            (if m (irx-result m) jolt-nil)))))))
 
+;; Fold over the nonempty matches of cset+ and flat-cset. Capture
+;; boundaries are scratch space for this scan, consumed before the next step.
+(define (rx-fold-cset plan s step seed)
+  (let* ((simple? (eq? (vector-ref plan 0) 'cset+))
+         (cs (vector-ref plan 1))
+         (plus? (or simple? (vector-ref plan 2)))
+         (n (if simple? 0 (vector-ref plan 3)))
+         (pre (and (fx>? n 0) (vector-ref plan 4)))
+         (tail (and (not simple?) (vector-ref plan 5)))
+         (gs (and pre (make-vector (fx+ n 1) 0)))
+         (ge (and pre (make-vector (fx+ n 1) 0)))
+         (len (string-length s)))
+    (let loop ((from 0) (acc seed))
+      (let ((pos (rx-find-cset s cs from len)))
+        (if (fx<? pos 0)
+            acc
+            (let* ((after (if plus? (rx-scan-cset-fwd s cs (fx+ pos 1) len) (fx+ pos 1)))
+                   (me (if tail (rx-exec-flat-ops s tail after len gs ge) after)))
+              (if me
+                  (begin
+                    (when pre (rx-apply-group-ops! pre pos gs ge))
+                    (loop me (step acc pos me n gs ge)))
+                  ;; All later starts inside the same greedy run have the
+                  ;; same tail, and the character at its end is outside cs.
+                  (loop (if plus? (fx+ after 1) after) acc))))))))
+
 ;; ---- re-seq executor over search plan ---------------------------------------
 (define (rx-seq-with-plan plan s)
   (let ((tag (sa-uvector-ref plan 0))
@@ -1940,27 +1973,11 @@
                                      (cons (rx-build-flat-result s ms me ngroups gs ge) acc)))
                              (loop floor (sa-ufx+ eq 1) acc))))))))))
       ((eq? tag 'flat-cset)
-       (let* ((cs1 (sa-uvector-ref plan 1))
-              (plus? (sa-uvector-ref plan 2))
-              (ngroups (sa-uvector-ref plan 3))
-              (pre (sa-uvector-ref plan 4))
-              (tail (sa-uvector-ref plan 5))
-              (gs (if (sa-ufx=? ngroups 0) #f (make-vector (sa-ufx+ ngroups 1) 0)))
-              (ge (if (sa-ufx=? ngroups 0) #f (make-vector (sa-ufx+ ngroups 1) 0))))
-         (let loop ((from 0) (acc '()))
-           (let ((pos (rx-find-cset s cs1 from len)))
-             (if (sa-ufx<? pos 0)
-                 (rx-rev-list->cseq acc)
-                 (let* ((after1 (if plus?
-                                    (rx-scan-cset-fwd s cs1 (sa-ufx+ pos 1) len)
-                                    (sa-ufx+ pos 1)))
-                        (me (rx-exec-flat-ops s tail after1 len gs ge)))
-                   (if me
-                       (begin
-                         (when (and gs (sa-ufx<? 0 (vector-length pre)))
-                           (rx-apply-group-ops! pre pos gs ge))
-                         (loop me (cons (rx-build-flat-result s pos me ngroups gs ge) acc)))
-                       (loop (if plus? (sa-ufx+ after1 1) (sa-ufx+ pos 1)) acc))))))))
+       (rx-rev-list->cseq
+        (rx-fold-cset plan s
+          (lambda (acc ms me n gs ge)
+            (cons (rx-build-flat-result s ms me n gs ge) acc))
+          '())))
       ((eq? tag 'prefilter-lit)
        (let ((irx (sa-uvector-ref plan 1))
              (matcher (sa-uvector-ref plan 2))
@@ -2160,8 +2177,7 @@
 ;;   (cons 'lit str)        multi-char literal
 ;;   (cons 'char+ ch)       1-char literal followed by + (e.g. #" +", #",+")
 ;;   (cons 'cset tbl)       simple positive ASCII [...] class
-;;   (cons 'cset+ tbl)      simple positive ASCII [...]+ class
-;;   'engine                general regex (use irregex)
+;;   'engine                consult the search plan for C+, else use irregex
 (define (regex-classify-split src)
   (let ((n (string-length src)))
     (cond
@@ -2175,15 +2191,9 @@
                 (cons 'lit lit))))
       ((and (fx>=? n 2) (char=? (string-ref src (fx- n 1)) #\+))
        (let ((lit (regex-literal-text-range src 0 (fx- n 1))))
-         (cond
-           ((and lit (fx=? (string-length lit) 1))
-            (cons 'char+ (string-ref lit 0)))
-           ((and (fx>=? n 4)
-                 (char=? (string-ref src 0) #\[)
-                 (char=? (string-ref src (fx- n 2)) #\]))
-            (let ((tbl (regex-ascii-cset src 0 (fx- n 1))))
-              (if tbl (cons 'cset+ tbl) 'engine)))
-           (else 'engine))))
+         (if (and lit (fx=? (string-length lit) 1))
+             (cons 'char+ (string-ref lit 0))
+             'engine)))
       ((and (fx>=? n 3)
             (char=? (string-ref src 0) #\[)
             (char=? (string-ref src (fx- n 1)) #\]))
@@ -2369,6 +2379,42 @@
     ((string? replacement) (expand-dollar replacement m))
     ((procedure? replacement) (jolt-str-render-one (jolt-invoke replacement (irx-result m))))
     (else (jolt-str-render-one replacement))))
+
+;; A flat scan always fills every group. Supply those spans to the same
+;; replacement parser as the engine, sharing one match vector across the scan.
+;; Plain text needs neither that vector nor the compiled irregex.
+(define (rx-replace-cset plan pat s repl)
+  (let* ((len (string-length s))
+         (m (and (or (string-has-char? repl #\$) (string-has-char? repl #\\))
+                 (irregex-new-matches (regex-t-irx pat))))
+         (last 0))
+    (when m
+      (let ((src (list s 0 len)))
+        (irregex-match-chunker-set! m irregex-basic-string-chunker)
+        (do ((i 0 (fx+ i 1))) ((fx>? i (irx-num-submatches m)))
+          (irregex-match-start-chunk-set! m i src)
+          (irregex-match-end-chunk-set! m i src))))
+    (let ((parts
+           (rx-fold-cset plan s
+             (lambda (acc ms me n gs ge)
+               (when m
+                 (irregex-match-start-index-set! m 0 ms)
+                 (irregex-match-end-index-set! m 0 me)
+                 (do ((i 1 (fx+ i 1))) ((fx>? i n))
+                   (irregex-match-start-index-set! m i (vector-ref gs i))
+                   (irregex-match-end-index-set! m i (vector-ref ge i))))
+               (let ((gap (if (fx=? last ms) "" (substring s last ms))))
+                 (set! last me)
+                 (cons (if m (expand-dollar repl m) repl) (cons gap acc))))
+             '())))
+      (if (null? parts) s
+          (strings-append (reverse (cons (substring s last len) parts)))))))
+
+(define (rx-replace-all pat s repl)
+  (let ((plan (and (string? repl) (regex-t-search-plan pat))))
+    (if (and plan (memq (vector-ref plan 0) '(cset+ flat-cset)))
+        (rx-replace-cset plan pat s repl)
+        (re-replace (regex-t-irx pat) s repl #t))))
 
 ;; regex replace, first or all matches.
 (define (re-replace irx s replacement all?)
