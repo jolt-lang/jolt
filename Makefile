@@ -128,7 +128,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
   hostarity hostnilprim enummodel comparablemodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
-  traceemit tracecompilecost vfaslceiling \
+  traceemit tracecompilecost vfaslceiling protohost sbiter \
   shakesmoke smoke sortedcoll staticnativesmoke stateimage test testbin transient unit unitcontext zlibregistersmoke zlibnativesmoke noexecsmoke \
   threadsafety maskedacquire ioerrno values wp ci
 
@@ -190,7 +190,7 @@ CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaud
   hasheq narrowhash stringloops opfacts instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
   fnform ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
-  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
+  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
   gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild
@@ -1781,6 +1781,18 @@ fnform:
 ondemand: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/ondemand-smoke.sh
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_OD_TIER_THRESHOLD=1 sh test/chez/ondemand-smoke.sh
+
+# Protocol calls on built-in types answer from the flat table (protocols.ss
+# proto-host-vtable-ref) as the tag walk would, across extension, redefinition and
+# class-graph changes. On demand too, where the call site is ondemand.ss's.
+protohost: testbin
+	@for t in 0 1; do JOLT_NO_USER_DEPS=1 JOLT_OD_TIER_THRESHOLD=$$t "$${JOLT_BIN:-target/release/jolt}" script test/chez/protocol-host-vtable.clj || exit 1; done
+	@JOLT_NO_USER_DEPS=1 "$${JOLT_BIN:-target/release/jolt}" run test/chez/protocol-host-vtable.clj
+
+# StringBuilder's pending pieces and the Iterator over each collection.
+sbiter: testbin
+	@JOLT_NO_USER_DEPS=1 "$${JOLT_BIN:-target/release/jolt}" script test/chez/sb-and-iterator-fast-paths.clj
+	@JOLT_NO_USER_DEPS=1 "$${JOLT_BIN:-target/release/jolt}" run test/chez/sb-and-iterator-fast-paths.clj
 
 # A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
 # 200 fibers at the tightest quantum each compile code that uses jolt's macros,

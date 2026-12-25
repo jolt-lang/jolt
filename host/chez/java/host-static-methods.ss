@@ -1830,48 +1830,6 @@
   (register-class-statics! "NumberFormat" nf-statics)
   (register-class-statics! "java.text.NumberFormat" nf-statics))
 
-;; ---- java.text.Normalizer ----------------------------------------------------
-;; Unicode normalization: identifier comparison, path equality on filesystems
-;; that store decomposed accents, and search/fuzzy matching all go through it.
-;; Chez implements all four Unicode normalization forms natively, so the Form
-;; constant only has to pick one of them; java/text-normalize.ss is what stands
-;; between that and the call, so text that needs no normalizing does not get
-;; rebuilt character by character to prove it.
-;;
-;; Form is an enum (java/enums.ss): each constant a jhost carrying its name,
-;; declared under the binary name (Normalizer$Form), which is how the analyzer
-;; spells a nested class.
-(define (normalizer-form? x) (and (jhost? x) (string=? (jhost-tag x) "normalizer-form")))
-(define (normalizer-form-name f) (vector-ref (jhost-state f) 0))
-(define normalizer-form-constants
-  (map (lambda (nm) (cons nm (make-jhost "normalizer-form" (vector nm))))
-       '("NFD" "NFC" "NFKD" "NFKC")))
-(register-enum-class! "java.text.Normalizer$Form" normalizer-form-constants)
-;; The JVM's normalize(CharSequence, Form) rejects a null form with an NPE and
-;; has no other failure mode. A form that is not one of the four constants can
-;; only come from jolt code that built one by hand, so it names itself in the
-;; message rather than reading as a missing method.
-(define (normalizer-form-index form)
-  (let ((nm (if (normalizer-form? form) (normalizer-form-name form) (jolt-str-piece form))))
-    (cond ((string=? nm "NFC")  0)
-          ((string=? nm "NFD")  1)
-          ((string=? nm "NFKC") 2)
-          ((string=? nm "NFKD") 3)
-          (else (throw-jvm (quote IllegalArgumentException)
-                           (string-append "Normalizer/normalize: not a Normalizer.Form: " nm))))))
-;; Both entry points run over java/text-normalize.ss's per-character
-;; classification rather than straight at Chez: text that is already normalized
-;; is recognized by a scan and returned as it came in, and isNormalized answers
-;; at the first character that disagrees instead of normalizing the whole string
-;; to compare it (gh-1066).
-(define (normalizer-normalize s form)
-  (jtn-normalize (jolt-str-piece s) (normalizer-form-index form)))
-(register-class-statics! "java.text.Normalizer"
-  (list (cons "normalize" normalizer-normalize)
-        (cons "isNormalized"
-              (lambda (s form)
-                (jtn-normalized? (jolt-str-piece s) (normalizer-form-index form))))))
-
 ;; Class.forName: an array descriptor ("[C") is its own class token; a class Jolt
 ;; can back (registered statics/ctor, or a java.*/clojure.* core class) yields a
 ;; class object; anything else throws a catchable ClassNotFoundException, like the

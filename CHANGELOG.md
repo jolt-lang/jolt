@@ -12,12 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`jolt script` runs hot code 2-3x faster.** A function called 64 times is
   compiled in full and replaces its on-demand closure
   (`JOLT_OD_TIER_THRESHOLD` sets the count, 0 turns it off). A function whose
-  recompile could be observed stays as it was: one that would run a macro again,
-  resolve a name to another var, or copy a collection constant. Appending to a
+  recompile could be observed stays as it was: one that would run a macro again
+  or resolve a name to another var. Collection constants keep their identity,
+  and a recursive `defn` calls itself as directly as compiled code does. Appending to a
   `StringBuilder` and `String/valueOf` no longer send the function to the
   compiler.
 - **Protocol calls on built-in types** look their class tags up once instead of
-  hashing the class name per call. hiccup renders about 15% faster.
+  hashing the class name per call. hiccup renders in a third less time.
+- **A built binary starts 3-5 ms sooner and is 0.6 MB smaller.** It carried two
+  copies of the host adapter and three of the lock and fiber code. Also,
+  `java.text.Normalizer`, `java.lang.ref`, `Cleaner` and `call-cc` now load on
+  first use.
 - **Reading through a `PushbackReader` is 5x faster**, and `clojure.data.csv`'s
   `read-csv` 3.7x. The reader under it was looked up by name for every
   character. `==` held as a value, as `(condp == x ...)` holds it, no longer

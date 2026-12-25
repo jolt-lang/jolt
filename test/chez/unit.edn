@@ -827,8 +827,8 @@
   ;; used to count a thread blocked in <!! as room for ANY number of puts, so two
   ;; offers in a row both answered true and the second value sat in the channel
   ;; for whoever took next. JVM core.async answers [true nil 1 nil].
-  {:suite "core.async / rendezvous" :expr "(do (require (quote [clojure.core.async :as a])) (let [c (a/chan) t (a/thread (a/<!! c))] (Thread/sleep 50) [(a/offer! c 1) (a/offer! c 2) (a/<!! t) (a/poll! c)]))" :expected "[true nil 1 nil]"}
-  {:suite "core.async / rendezvous" :expr "(do (require (quote [clojure.core.async :as a])) (binding [a/*go-backend* :fiber] (let [c (a/chan) t (a/go (a/<! c))] (Thread/sleep 50) [(a/offer! c 1) (a/offer! c 2) (a/<!! t) (a/poll! c)])))" :expected "[true nil 1 nil]"}
+  {:suite "core.async / rendezvous" :expr "(do (require (quote [clojure.core.async :as a])) (let [c (a/chan) t (a/thread (a/<!! c))] [(loop [] (or (a/offer! c 1) (do (Thread/sleep 1) (recur)))) (a/offer! c 2) (a/<!! t) (a/poll! c)]))" :expected "[true nil 1 nil]"}
+  {:suite "core.async / rendezvous" :expr "(do (require (quote [clojure.core.async :as a])) (binding [a/*go-backend* :fiber] (let [c (a/chan) t (a/go (a/<! c))] [(loop [] (or (a/offer! c 1) (do (Thread/sleep 1) (recur)))) (a/offer! c 2) (a/<!! t) (a/poll! c)])))" :expected "[true nil 1 nil]"}
   ;; A parked putter and a parked taker are paired by claiming BOTH handlers
   ;; together, and a handler is never paired with itself: an alts!! that takes
   ;; from and puts to the same empty channel waits for a partner (here the
