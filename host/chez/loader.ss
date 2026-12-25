@@ -745,7 +745,10 @@
                           (else (loop (- i 1)))))))
         (list (cons ldr-file-cell (ldr-source-name path))
               (cons ldr-spath-cell name)))))
-(define (ldr-with-file-vars path thunk)
+;; A file's literals register strongly even when an eval loads it
+;; (fn-form-registry.ss fn-forms-transient?); so do a compiled file's, below.
+(define (ldr-with-file-vars path thunk0)
+  (define (thunk) (jolt-with-fn-forms-transient #f thunk0))
   (if (not (ldr-file-cells-ready?))
       (thunk)
       (dyn-with-frame
@@ -2109,7 +2112,7 @@
                (put-bytevector out chunk)
                (put-bytevector out leave)
                (lambda ()
-                 (parameterize ((aot-loading-file #f))
+                 (parameterize ((aot-loading-file #f) (fn-forms-transient? #f))
                    (with-unit-line-base-frame
                      (load-compiled-from-port (open-bytevector-input-port chunk)))))))))))
     (parameterize ((jolt-aot-capture capture) (jolt-aot-capture-file file))
@@ -2398,7 +2401,7 @@
 ;; ce-compile-eval-one); scoped here, so a require one of its units makes hands
 ;; the base back as it was.
 (define (ldr-with-compiled-ns-vars file thunk)
-  (parameterize ((jolt-eval-site-cell #f))
+  (parameterize ((jolt-eval-site-cell #f) (fn-forms-transient? #f))
     (with-unit-line-base-frame
       (dyn-with-frame (append (ldr-file-name-pairs file) (jolt-ns-load-var-pairs))
                       thunk))))
@@ -4057,7 +4060,7 @@
       (aot-complete-reset! token)
       ;; the artifact sets each unit's line base as it replays them
       (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
-                     (jolt-aot-capture #f))
+                     (jolt-aot-capture #f) (fn-forms-transient? #f))
         (with-unit-line-base-frame (load (jolt-str-render-one so))))
       (let ((ok (aot-complete? token)))
         (aot-complete-reset! token)

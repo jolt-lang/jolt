@@ -850,6 +850,29 @@
                   (reify-class-isa? x "clojure.lang.Sequential"))
               #t))
         (else #f)))
+;; The method NAME of a reify or proxy that is an IFACE (a persistent collection
+;; interface), for the core fn that calls it on one: conj asks cons, assoc assoc,
+;; and so on. #f for anything that is no IFACE, which the caller refuses. One
+;; that is an IFACE and does not write NAME answers what an abstract class it
+;; extends supplies, else a fn raising the JVM's error for the missing method.
+;; Asked last, after every native kind and registered arm.
+(define (reify-coll-method x iface name)
+  (and (jreify? x)
+       (or (reify-declares-class? (jreify-protos x) iface) (reify-class-isa? x iface))
+       (or (reify-method-ref x name)
+           (and abstract-class-method-hook (abstract-class-method-hook x name))
+           (lambda (self . _)
+             (if (jreify-proxy? self)
+                 (throw-jvm 'UnsupportedOperationException name)
+                 (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
+                               (string-append "Method " (jolt-class-label self) "/" name "() is abstract"))))))))
+;; RT.contains: an Associative, then a set, then a java.util.Map.
+(define (reify-contains-method x)
+  (and (jreify? x)
+       (or (reify-coll-method x "clojure.lang.Associative" "containsKey")
+           (reify-coll-method x "clojure.lang.IPersistentSet" "contains")
+           (reify-coll-method x "java.util.Set" "contains")
+           (reify-coll-method x "java.util.Map" "containsKey"))))
 (define (self-iseq-abstract-first x)
   (if (jrec? x)
       (jrec-abstract-method-error x "first")

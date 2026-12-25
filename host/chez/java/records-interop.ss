@@ -214,6 +214,8 @@
 ;;     future, agent): its class name, from ref-kind-key below. Their classes
 ;;     come from class arms, not the (class x) fast path, so a library class arm
 ;;     is refused for these too (host-class.ss ref-kind-probes)
+;;   - a transient: its class name, one string per class
+;;   - a throwable: its class name, as one string per name (throwable-kind-key)
 ;; A proxy is excluded: its answer consults the delegate.
 ;;
 ;; The LIBRARY arm is never memoized. The chain is split at it: the builtin arms
@@ -221,13 +223,44 @@
 ;; taxonomy — the same order, and so the same answer, as the walk. The verdict is
 ;; stamped with instance-kind-epoch, read BEFORE it is computed so a racing
 ;; registration can only understamp.
+;; A transient's class, which the class arm answers too (host-static-classes.ss).
+(define (transient-class-name x)
+  (case (jolt-transient-shape x)
+    ((vec) "clojure.lang.PersistentVector$TransientVector")
+    ;; a transient over an array-mode map carries its insertion order
+    ((map) (if (jolt-transient-array-map? x)
+               "clojure.lang.PersistentArrayMap$TransientArrayMap"
+               "clojure.lang.PersistentHashMap$TransientHashMap"))
+    ((set) "clojure.lang.PersistentHashSet$TransientHashSet")
+    (else "clojure.lang.ATransientCollection")))
+;; The memo is keyed by eq, and a throwable's class name is nearly always one of
+;; a few literals; one built at run time or read back from an image is an equal
+;; string of its own. throwable-kind-names holds one string per name, and
+;; throwable-kind-keys finds it from the string a throwable carries without
+;; hashing the characters. Read unlocked, written under the memo's lock.
+(define throwable-kind-names (make-hashtable string-hash string=?))
+(define throwable-kind-keys (make-weak-eq-hashtable))
+(define (throwable-kind-key val)
+  (let ((cn (jolt-ex-info-record-class-name val)))
+    (and (string? cn)
+         (or (hashtable-ref throwable-kind-keys cn #f)
+             (jolt-with-mutex instance-kind-mu
+               (let ((key (or (hashtable-ref throwable-kind-names cn #f)
+                              ;; a copy: an entry must not hold its own weak key
+                              (let ((key (string-copy cn)))
+                                (hashtable-set! throwable-kind-names key key)
+                                key))))
+                 (hashtable-set! throwable-kind-keys cn key)
+                 key))))))
 (define (instance-kind-key val)
   (cond ((jrec? val) (jrec-desc val))
         ;; Protocol retirement has its own verdict path (retired-own-class?).
         ((jreify? val) (and (not (jreify-delegate val))
                             (or (not (unbox reify-retired-box)) (null? (reify-retired-protos val)))
                             (car (jreify-methods val))))
+        ((jolt-transient? val) (transient-class-name val))
         ((class-fast-name val))
+        ((jolt-ex-info-record? val) (throwable-kind-key val))
         ((ref-kind-key val))
         (else (instance-kind-extra-key val))))
 ;; Arrays and a bare (Object.) live in Chez-only files that load after this one,
@@ -255,6 +288,8 @@
 ;; core.async): ~0.4 us and 32 B where the site cache answers in ~10 ns (#2175).
 ;; Keywords and symbols still reach the checks: a library may use one as a
 ;; token of its class, and the seam's contract lets it claim one.
+;; A library can also claim an individual transient (smoke.sh). Cache only
+;; the builtin verdict for these once a library has registered a check.
 (define (library-instance-exempt? val)
   (or (and (class-fast-value? val) (not (keyword? val)) (not (symbol-t? val)))
       (instance-kind-extra? val)))

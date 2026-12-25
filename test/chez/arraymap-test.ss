@@ -1214,6 +1214,7 @@
            (jolt=2 r2 (evv "{:b 2 :d 4 :e 5}"))
            (jolt=2 r3 (evv "{:c 3 :e 5}"))
            (jolt=2 r4 (evv "{:e 5}")))))
+;; With no keys dissoc answers its argument, whatever it is: ([map] map).
 (is "multi-key dissoc on nil, non-stable keys, value-position callers, and error cases"
     "(pr-str
        (let [m (with-meta {:a 1 \"x\" 2 [1 2] 3 :b 4 :c 5} {:k 1})
@@ -1236,7 +1237,7 @@
           (dissoc m :a \"x\" [1 2] :b) (meta (dissoc m :a \"x\" [1 2] :b))
           (identical? m (dissoc m))
           @a u m5 err2 err0]))"
-    "[nil nil nil nil nil nil {:a 1, [1 2] 3, :c 5} {:k 1} {:a 1, :b 4} {:k 1} {:c 5} {:k 1} true {:f 6} {:sub {:y 2}} {:f 6} :cce :cce]")
+    "[nil nil nil nil nil nil {:a 1, [1 2] 3, :c 5} {:k 1} {:a 1, :b 4} {:k 1} {:c 5} {:k 1} true {:f 6} {:sub {:y 2}} {:f 6} :cce 42]")
 (is "multi-key dissoc on defrecord (declared fields, extmap, mixed, absent, meta)"
     "(do (defrecord DissocRec [a b c])
          (let [r (with-meta (assoc (->DissocRec 1 2 3) :x 10 :y 20 :z 30) {:rm 1})

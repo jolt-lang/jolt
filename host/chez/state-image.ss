@@ -2383,8 +2383,9 @@
                           ;; record's structural hash can embed one through a fn
                           ;; or deftype field. Same rule as the collections.
                           ((jrec? x) (jrec-hasheq-set! x 0)))
-                    ;; a record's meta rides in its slot (format 15)
-                    (unless (or (var-cell? x) (coll-meta x) (jrec? x))
+                    ;; a record's meta rides in its slot (format 15); a reify
+                    ;; travels as the var that holds it, which has its own
+                    (unless (or (var-cell? x) (coll-meta x) (jrec? x) (jreify? x))
                       (let ((m (call/cc (lambda (k)
                                  (with-exception-handler (lambda (e) (k jolt-nil))
                                    (lambda () (jolt-meta x)))))))
@@ -2401,6 +2402,7 @@
   (for-each (lambda (p)
               (cond ((coll-meta (car p)) (coll-meta-set! (car p) (cdr p)))
                     ((jrec? (car p)) (jrec-meta-set! (car p) (cdr p)))
+                    ((jreify? (car p)) (if #f #f))   ; an image from before reifies had a slot
                     (else (meta-table-set! (car p) (cdr p)))))
             pairs))
 

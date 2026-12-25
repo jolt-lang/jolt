@@ -548,6 +548,10 @@
         ;; refs to records.ss (loaded after this file, bound by call time).
         ((and (jrec? s) (jrec-cl s "disjoin"))
          => (lambda (m) (meta-carry s (fold-left (lambda (acc x) (jolt-invoke m acc x)) s xs))))
+        ;; ...and a reify of it; what its disjoin answers takes the next key
+        ((null? xs) s)
+        ((reify-coll-method s "clojure.lang.IPersistentSet" "disjoin")
+         => (lambda (m) (fold-left (lambda (acc x) (jolt-disj acc x)) (jolt-invoke m s (car xs)) (cdr xs))))
         (else
          (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
                        (string-append "class " (guard (e (#t "?")) (jolt-class-label s))
@@ -556,8 +560,9 @@
 ;; --- see-through accessors ---------------------------------------------------
 (define t-absent (list 'transient-absent))   ; unique missing-key sentinel
 (define (tvec-in-bounds? t i) (and (fixnum? i) (fx>=? i 0) (fx<? i (jolt-transient-n t))))
-(define (t-get t k d)
-  (jolt-trans-check t "get")
+(define (t-get t k d) (t-lookup t k d "get"))
+(define (t-lookup t k d who)
+  (jolt-trans-check t who)
   (case (jolt-transient-kind t)
     ((vec) (let ((i (vec-key-index k))) (if (and i (tvec-in-bounds? t i)) (tvec-ref t i) d)))
     ((map) (if (tmap-array? t)

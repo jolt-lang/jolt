@@ -289,6 +289,7 @@ make test                     # the full gate
 make corpus                   # conformance corpus vs the JVM-sourced spec
 make unit                     # host-specific unit cases
 make selfhost                 # bootstrap fixpoint: rebuilt from stage0 == host/chez/seed
+make gateboot                 # once, before iterating on one gate: its script then boots in under a second
 make smoke                    # bin/jolt CLI smoke
 make errorreport              # what a failing program PRINTS, pinned per case
 make sci                      # load borkdude/sci's source through jolt (compat stress)

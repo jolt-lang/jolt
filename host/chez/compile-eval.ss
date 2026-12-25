@@ -655,9 +655,10 @@
                            (jolt-form-name-base (jolt-hash (substring src i j)) ns "r:"))))
             (read))))))
 ;; Bind a fresh occurrence count for one load (a file, an eval-string).
+;; A load registers its literals strongly, eval'd or not (fn-form-registry.ss).
 (define (jolt-with-form-occurrences thunk)
   (parameterize ((jolt-form-occurrences (make-hashtable string-hash string=?)))
-    (thunk)))
+    (jolt-with-fn-forms-transient #f thunk)))
 
 (define (ce-emit-node node ctx armed)
   (ce-emit-node-with node ctx (if armed jolt-ce-emit-sited jolt-ce-emit)))
@@ -1401,10 +1402,13 @@
       (dynamic-wind
         void
         (lambda ()
-          (if (jolt-form-occurrences)
-              (ce-eval-sited (ce-eval-at-enclosing form) (chez-current-ns))
-              (parameterize ((jolt-form-occurrences 'process))
-                (ce-eval-sited (ce-eval-at-enclosing form) (chez-current-ns)))))
+          ;; the literals it compiles register as transient (fn-form-registry.ss)
+          (jolt-with-fn-forms-transient #t
+            (lambda ()
+              (if (jolt-form-occurrences)
+                  (ce-eval-sited (ce-eval-at-enclosing form) (chez-current-ns))
+                  (parameterize ((jolt-form-occurrences 'process))
+                    (ce-eval-sited (ce-eval-at-enclosing form) (chez-current-ns)))))))
         (lambda ()
           (jolt-atom-val-set! compiler-line-cell line)
           (jolt-atom-val-set! compiler-column-cell col))))))

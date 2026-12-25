@@ -1943,6 +1943,35 @@
           #t))
     (else #f)))
 
+(define (reify-coll-method x iface name)
+  (and (jreify? x)
+       (or (reify-declares-class? (jreify-protos x) iface)
+           (reify-class-isa? x iface))
+       (or (reify-method-ref x name)
+           (and abstract-class-method-hook
+                (abstract-class-method-hook x name))
+           (lambda (self . _)
+             (if (jreify-proxy? self)
+                 (throw-jvm 'UnsupportedOperationException name)
+                 (jolt-throw
+                   (jolt-host-throwable
+                     "java.lang.AbstractMethodError"
+                     (string-append "Method " (jolt-class-label self) "/"
+                       name "() is abstract"))))))))
+
+(define (reify-contains-method x)
+  (and (jreify? x)
+       (or (reify-coll-method
+             x
+             "clojure.lang.Associative"
+             "containsKey")
+           (reify-coll-method
+             x
+             "clojure.lang.IPersistentSet"
+             "contains")
+           (reify-coll-method x "java.util.Set" "contains")
+           (reify-coll-method x "java.util.Map" "containsKey"))))
+
 (define (self-iseq-abstract-first x)
   (if (jrec? x)
       (jrec-abstract-method-error x "first")
@@ -5175,8 +5204,8 @@
       (else #f))))
 
 (define-record-type jreify
-  (fields methods protos delegate (mutable cname))
-  (nongenerative chez-jreify-v3))
+  (fields methods protos delegate (mutable cname) meta)
+  (nongenerative chez-jreify-v4))
 
 (register-code-value! jreify?)
 
@@ -5206,6 +5235,12 @@
 
 (define (reify-delegate obj)
   (and (jreify? obj) (jreify-delegate obj)))
+
+(define (jreify-proxy? x)
+  (and (jreify? x)
+       (or (and (jreify-delegate x) #t)
+           (and (not (pair? (car (jreify-methods x))))
+                (reify-class-isa? x "clojure.lang.IProxy")))))
 
 (define (reify-declared-hash x)
   (or (reify-method-ref x "hasheq")
@@ -5256,6 +5291,22 @@
          (if (and (jolt-nil? d) (proc-accepts? m 2))
              (jolt-invoke m coll k)
              (jolt-invoke m coll k d)))
+        ((and (reify-method-ref coll "get")
+              (or (reify-declares-class?
+                    (jreify-protos coll)
+                    "clojure.lang.IPersistentSet")
+                  (reify-class-isa? coll "clojure.lang.IPersistentSet")))
+         (if (or (jolt-nil? d)
+                 (jolt-truthy?
+                   (jolt-invoke
+                     (reify-coll-method
+                       coll
+                       "clojure.lang.IPersistentSet"
+                       "contains")
+                     coll
+                     k)))
+             (jolt-invoke (reify-method-ref coll "get") coll k)
+             d))
         ((and (reify-method-ref coll "get")
               (reify-declares-class?
                 (jreify-protos coll)
@@ -5309,7 +5360,7 @@
             i)
           (vector-set! fns i (jolt-get methods-map p jolt-nil))
           (loop (cdr ks) (fx+ i 1)))))
-    (make-jreify (cons slots fns) protos delegate #f)))
+    (make-jreify (cons slots fns) protos delegate #f jolt-nil)))
 
 (define reify-shape-memo (make-weak-eq-hashtable))
 
@@ -5413,11 +5464,8 @@
             (vector-ref layout 1)))
         (vector-ref layout 4)
         fns))
-    (make-jreify
-      (cons (vector-ref layout 0) (list->vector fns))
-      (vector-ref layout 1)
-      #f
-      (vector-ref layout 2))))
+    (make-jreify (cons (vector-ref layout 0) (list->vector fns))
+      (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil)))
 
 (define reify-protos-table
   (make-hashtable equal-hash equal?))

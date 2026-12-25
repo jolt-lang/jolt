@@ -540,7 +540,22 @@
 ;; the same immutable string, so the loser's store is a no-op — the same benign-race
 ;; argument as khash below, and the reason the memo needs no lock while the
 ;; identity-conferring string slot does.
-(define symbol-string-pool (make-hashtable string-hash string=?))
+;;
+;; The pool is an EPHEMERON table keyed by the canonical string itself, so an
+;; entry lasts exactly as long as something outside the pool holds that string:
+;; a symbol (its name slot, and its ncell, whose car is the key), or a caller
+;; that kept (name sym). While one does, every symbol built from that name gets
+;; the same string and cell, so identity is what it was with a strong table.
+;; Once none does, no one can compare against the old string, and the next
+;; symbol of that name pools a fresh one and re-memos its hash. A strong table
+;; kept every name a process ever hashed: each gensym added an entry for good,
+;; which is unbounded growth for a program that keeps evaluating generated code.
+;; Ephemeron rather than weak, because the value (the cell) points at the key.
+;; The table compares a collected entry's key, #!bwp, as well, so the hash and
+;; the equivalence take any object.
+(define (symbol-pool-hash s) (if (string? s) (string-hash s) 0))
+(define (symbol-pool=? a b) (and (string? a) (string? b) (string=? a b)))
+(define symbol-string-pool (make-ephemeron-hashtable symbol-pool-hash symbol-pool=?))
 (define symbol-string-pool-mu (make-mutex))
 (define (make-symstr s) (cons s #f))
 (define (symstr-str c) (car c))
@@ -751,7 +766,12 @@
          ;; procedures: fn equality is identity, answered ahead of the walk (a
          ;; collision-bucket compare of fn-keyed map keys paid the whole arm
          ;; walk per entry) — so no arm may claim one.
-         (cons car cdr))
+         (cons car cdr)
+         ;; ...and against a base scalar or jolt's own collections, either order
+         (cons car 0) (cons 1.5 car) (cons car "s") (cons #\a car) (cons car #t)
+         (cons (jolt-symbol #f "a") car) (cons car (jolt-vector 1)) (cons (jolt-vector 1) car)
+         (cons car (jolt-hash-map (keyword #f "a") 1)) (cons (jolt-hash-map (keyword #f "a") 1) car)
+         (cons car (jolt-hash-set 1)) (cons (jolt-hash-set 1) car))
    ;; two jrecs (jolt=2's jrec-pair=? clause). records.ss builds the probe after
    ;; the earliest arms register; those are checked by the dispatch-caches unit
    ;; row after boot instead (probe-if-available).
@@ -916,6 +936,13 @@
         ;; EQUAL case); answering the unequal case here keeps a fn-keyed map's
         ;; bucket scan off the arm walk. The pair is in eq-fast-probes.
         ((and (procedure? a) (procedure? b)) #f)
+        ;; ...and a fn is never equal to a base scalar or to jolt's own vector,
+        ;; map or set: no collection's equiv accepts one. data.json asks
+        ;; (= value-fn v) of every map entry it writes. A class is another
+        ;; matter (a deftype's token is a procedure) and stays below. The pairs
+        ;; are in eq-fast-probes.
+        ((and (procedure? a) (or (base-scalar? b) (pvec? b) (pmap? b) (pset? b))) #f)
+        ((and (procedure? b) (or (base-scalar? a) (pvec? a) (pmap? a) (pset? a))) #f)
         ;; two vars: the same ns and name (vars.ss). Every binding frame is a
         ;; map keyed by vars, so without this an unequal pair paid the arm walk
         ;; in every (binding ...) and in every frame a dynamic read looked

@@ -4,16 +4,16 @@
 ;;   (load "host/chez/gate-boot.ss")
 ;;   … gate-specific code …
 ;;
-;; Loading the runtime's six preamble files from Chez source costs ~1.3s of a
-;; pass gate's ~1.5s runtime, paid two dozen times over in `make ci` and on every
-;; single-gate run while iterating. `make gateboot` precompiles exactly this
-;; preamble to target/dev/gate.so, which loads in ~0.2s; when that image is
-;; present and newer than every file that went into it, load it instead.
+;; Loading the runtime's preamble files from Chez source costs 12-20 s, paid by
+;; over a hundred gates in `make ci` and on every single-gate run while
+;; iterating. `make gateboot` precompiles exactly this preamble to
+;; target/dev/gate.so, which loads in under a second; when that image is present
+;; and every file that went into it still has the same content, load it instead.
 ;;
 ;; Purely an optimization. With no image, or a stale one, the literal loads below
-;; run and the gate behaves identically — verified byte-identical output across
-;; all 24 gates both ways. Nothing takes gateboot as a prerequisite, so CI is
-;; unaffected unless someone builds it.
+;; run and the gate behaves identically. A gate run (make test, ci, ci-shard)
+;; builds the image before its gates start; a gate run by hand uses one if
+;; `make gateboot` built it.
 ;;
 ;; It cannot reuse target/dev/flat.so (the bin/jolt dev boot cache): that image
 ;; also loads loader.ss, which turns `require` into real file loading, and the

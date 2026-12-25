@@ -174,7 +174,8 @@
 ;; Cleared after a catch handler completes normally so the parked continuation
 ;; (and its captured frames) does not root live data until the next throw.
 (define (jolt-catch-complete!)
-  (jolt-throw-cont #f) (jolt-throw-sitep #f))
+  (when (jolt-throw-cont) (jolt-throw-cont #f))
+  (when (jolt-throw-sitep) (jolt-throw-sitep #f)))
 
 ;; --- tail-frame recovery: compile-time tables + one vreg store (R4) ----------
 ;; TCO erases tail-called frames from the native continuation, so an uncaught
@@ -1696,6 +1697,8 @@
 ;; ...and a literal's class with no form to register (no code names to key it
 ;; by on this target, so fns keep the AFunction stand-in)
 (define (image-register-fn-class! . _) #f)
+;; ...so whether an eval's literals register weakly is no question here
+(define (jolt-with-fn-forms-transient on? thunk) (thunk))
 ;; the source text a registration carries is (image-fn-form-src "..."): a
 ;; bytevector constant on chez, an inert argument here
 (define (image-fn-form-src s) s)

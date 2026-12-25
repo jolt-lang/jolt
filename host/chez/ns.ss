@@ -593,7 +593,10 @@
     (let ((saved (chez-current-ns)))
       (dynamic-wind
         (lambda () (set-chez-ns! (vector-ref u 3)))
-        (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv)))
+        ;; compiled code: its literals register strongly (fn-form-registry.ss)
+        (lambda ()
+          (jolt-with-fn-forms-transient #f
+            (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv)))))
         (lambda () (set-chez-ns! saved))))))
 ;; Load U's code if it is not in. Another thread's load holds the mutex until it
 ;; is done, so taking it waits for that load; this thread's own (a trigger from
