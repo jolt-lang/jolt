@@ -3609,7 +3609,13 @@
     p))
 (def-var! "clojure.java.io" "as-relative-path" jolt-as-relative-path)
 (define (jolt-io-file a . rest)
-  (cond ((pair? rest) (apply jolt-make-file a (map jolt-as-relative-path rest)))
+  (cond ((pair? rest)
+         ;; A bare filename's getParent is nil. File(nil, child) keeps the
+         ;; child alone, while File("", child) resolves it against the root.
+         (let ((children (map jolt-as-relative-path rest)))
+           (if (jolt-nil? a)
+               (apply jolt-make-file children)
+               (apply jolt-make-file a children))))
         ;; one-arg io/file IS as-file, and as-file of nil is nil
         ((jolt-nil? a) a)
         (else (jolt-make-file a))))
