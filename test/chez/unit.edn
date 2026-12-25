@@ -5849,6 +5849,9 @@
   {:suite "some" :label "some fast path handles nil, short/long pvecs, lazy seqs, lists, and keyword/map predicates"
    :expr "[(some even? nil) (some even? []) (some even? [1 3 4 5]) (some #{35} (vec (range 50))) (some :a [{:b 1} {:a 7} {:a 9}]) (some (fn [x] (when (> x 3) x)) (range)) (some {:k :hit} (list :a :k :b))]"
    :expected "[nil nil true 35 7 4 :hit]"}
+  {:suite "some" :label "strings return the first truthy predicate result and stop immediately"
+   :expr "(let [seen (atom []) f (fn [c] (swap! seen conj c) (if (= c \\é) :hit false))] [(some f \"\") (some f \"aéz\") @seen (some #{\\, \\newline} \"plain\") (some #{\\, \\newline} \"a,b\")])"
+   :expected "[nil :hit [\\a \\é] nil \\,]"}
   {:suite "qualified-pred" :label "qualified-keyword? and qualified-ident? match keywords, symbols, and non-idents"
    :expr "[(mapv qualified-keyword? [:a :ns/a 'a 'ns/a \"a\" nil 1]) (mapv qualified-ident? [:a :ns/a 'a 'ns/a \"a\" nil 1])]"
    :expected "[[false true false false false false false] [false true false true false false false]]"}

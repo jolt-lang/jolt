@@ -333,8 +333,8 @@
     (else (group-by-pairs (jolt-reduce (lambda (acc x) (cons (cons (jolt-invoke1 f x) x) acc)) '() coll)))))
 (def-var! "jolt.host" "group-by" core-group-by)
 
-;; some: walk a persistent vector by index (direct tail ref for <= 32 elems) or
-;; any other seqable by first/next, returning the first truthy (pred x) or nil.
+;; some: scan vectors and strings by index, other seqables by first/next.
+;; Return the first truthy (pred x) or nil.
 ;; Avoids the inner closure, reduced box, and reduce dispatch on every call.
 (define (core-some pred coll)
   (cond
@@ -353,6 +353,14 @@
                  jolt-nil
                  (let ((v (jolt-invoke1 pred (pvec-nth-in-range coll i))))
                    (if (jolt-truthy? v) v (loop (fx+ i 1)))))))))
+    ;; Match str->seq's character order without allocating a cell per character.
+    ((string? coll)
+     (let ((n (string-length coll)))
+       (let loop ((i 0))
+         (if (fx=? i n)
+             jolt-nil
+             (let ((v (jolt-invoke1 pred (string-ref coll i))))
+               (if (jolt-truthy? v) v (loop (fx+ i 1))))))))
     (else
      (let loop ((s (jolt-seq coll)))
        (if (jolt-nil? s)
