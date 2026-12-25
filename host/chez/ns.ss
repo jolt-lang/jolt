@@ -647,13 +647,17 @@
                 (if (procedure? with-rl) (with-rl run-load) (run-load)))
               (set! code-loaded? #t)
               ;; drain queued configuration thunks one at a time in FIFO order;
-              ;; popping only the head keeps remaining thunks if one raises
-              (let drain ()
-                (let ((q (reverse (vector-ref u 4))))
-                  (unless (null? q)
-                    (vector-set! u 4 (reverse (cdr q)))
-                    ((car q))
-                    (drain)))))
+              ;; continue past a failing thunk so none are stranded, then
+              ;; re-raise the first error after 'loaded is published
+              (let ((first-err #f))
+                (let drain ()
+                  (let ((q (reverse (vector-ref u 4))))
+                    (unless (null? q)
+                      (vector-set! u 4 (reverse (cdr q)))
+                      (guard (e (#t (unless first-err (set! first-err e))))
+                        ((car q)))
+                      (drain))))
+                (when first-err (raise first-err))))
             (lambda ()
               (if code-loaded?
                   (begin (memory-order-release) (vector-set! u 1 'loaded))
