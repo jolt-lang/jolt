@@ -475,9 +475,10 @@
             ((or (string? x) (jolt-lazyseq? x) (jolt-nil? x) (number? x)
                  (keyword-t? x) (symbol-t? x) (boolean? x) (char? x) (procedure? x))
              #f)
-            ((or (jrec-iface-pred? x "clojure.lang.Counted") (reify-iface-pred? x "clojure.lang.Counted")) #t)
-            ;; sorted colls, records and deftypes declaring Counted stay with the
-            ;; overlay, which answers them through map?/set?/instance?.
+            ((or (jreify? x) (and (jrec? x) (not (jrec-record? x))))
+             (or (jrec-iface-pred? x "clojure.lang.Counted") (reify-iface-pred? x "clojure.lang.Counted")))
+            ;; sorted colls and records stay with the overlay, which answers them
+            ;; through map?/set?.
             (else (jolt-invoke1 prev x)))))
   (def-var! "clojure.core" "counted?" jolt-counted?))
 
