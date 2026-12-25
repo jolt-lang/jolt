@@ -1146,7 +1146,16 @@
   ;; na-char-array reads nil as an empty seq, but the JVM throws NPE here.
   (if (jolt-nil? s)
       (throw-jvm 'NullPointerException "Cannot invoke \"toCharArray\" because the target is null")
-      (na-char-array s)))
+      (na-char-array (jolt-str-self s))))
+;; T, the receiver of a String method the compiler calls directly from a hint. For
+;; the methods whose code would answer something for a value that is no string.
+(define (jolt-str-self t)
+  (if (string? t) t (jolt-cast-throw t "java.lang.String" (jolt-null-invoke "String.toString()" "s"))))
+;; .equals on a receiver hinted ^Keyword: Object's, so any receiver but nil has it
+(define (jolt-kw-equals? t a)
+  (if (jolt-nil? t)
+      (throw-jvm 'NullPointerException (jolt-null-invoke "Object.equals(Object)" "k"))
+      (eq? t a)))
 ;; String.intern: one canonical object per content, the JVM's string pool. An
 ;; ephemeron table, because the entry's value is its own key and an ordinary
 ;; weak table would keep every interned string alive through that value. Lookup
@@ -1160,13 +1169,14 @@
 (define (str-intern=? a b) (and (string? a) (string? b) (string=? a b)))
 (define jolt-str-intern-pool (make-ephemeron-hashtable str-intern-hash str-intern=?))
 (define jolt-str-intern-mu (make-mutex))
-(define (jolt-str-intern s)
+(define (jolt-str-intern s0)
+  (define s (jolt-str-self s0))
   (or (hashtable-ref jolt-str-intern-pool s #f)
       (jolt-with-mutex jolt-str-intern-mu
         (or (hashtable-ref jolt-str-intern-pool s #f)
             (begin (hashtable-set! jolt-str-intern-pool s s) s)))))
 (define (jolt-str-get-bytes s cs) (na-byte-array (charset-encode-bv s cs)))
-(define (jolt-str-matches? s pat) (if (irregex-match (str-irx pat) s) #t #f))
+(define (jolt-str-matches? s pat) (if (irregex-match (str-irx pat) (jolt-str-self s)) #t #f))
 (define (jolt-str-replace-all s pat repl) (re-replace (str-irx pat) s repl #t))
 (define (jolt-str-replace-first s pat repl) (re-replace (str-irx pat) s repl #f))
 ;; re-split, not irregex-split: irregex-split collapses an empty field, so

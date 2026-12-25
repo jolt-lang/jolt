@@ -156,9 +156,13 @@
 ;; *unit-line-base*), so an edit above it does not rename its classes and its
 ;; text, which the per-form compile cache is keyed by, stays the same. Every
 ;; top-level form then starts at line 0, so its own class (:eval) also hashes
-;; the form, which the position no longer tells apart from its neighbours'.
+;; the form, which the position no longer tells apart from its neighbours'. So
+;; does a class with no class around it (unit-pos): the literals of
+;; (def a {:f (fn [x] x)}) and (def b {:f (fn [x] x)}) are at one position.
 (defn- unit-line-base []
   (let [b (jolt.host/emit-line-base)] (when (int? b) b)))
+(defn unit-pos [pos]
+  (if (and (map? pos) (unit-line-base)) (assoc pos ::form-hash (jolt.host/emit-form-hash)) pos))
 (defn objx-pos-id [pos]
   (if (and pos (:line pos))
     (let [b (unit-line-base)
@@ -447,6 +451,7 @@
       (let [nm (when named (form-sym-meta (nth items 1)))
             defn-self? (and (map? nm) (get nm :jolt/defn))
             pos (form-position form)
+            pos (if (:objx env) pos (unit-pos pos))
             seg (cond (and named (not defn-self?)) [:named fn-name pos]
                       dn (if (:objx env) [:def-id dn pos] [:def dn pos])
                       defn-self? [:def fn-name pos]

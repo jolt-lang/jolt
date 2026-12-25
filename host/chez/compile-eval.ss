@@ -1093,7 +1093,8 @@
            (and (fixnum? l) (fx>? l 0) l)))))
 (define (ce-compile-eval-one form ns outer probe)
   (let ((base (ce-unit-line-base form)))
-    (let ((scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base))
+    (let ((scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base)
+                              (jolt-emit-form (cons form #f)))
                  (jolt-analyze-emit-form form ns))))
       (ce-run-emitted scm form ns outer base))))
 

@@ -400,6 +400,21 @@
     ("vector?" . "clojure.lang.IPersistentVector")
     ("set?" . "clojure.lang.IPersistentSet")
     ("associative?" . "clojure.lang.Associative")))
+;; These too, but from the interface alone: the overlay's reversible? goes through
+;; sorted?, and Sorted is not Reversible. (jolt's own types answer first-hand, for
+;; the reason counted? below does.) A record is none but counted.
+(for-each
+  (lambda (p)
+    (let ((iface (cadr p)) (native? (caddr p)))
+      (def-var! "clojure.core" (car p)
+        (lambda (x)
+          (cond ((jrec? x) (jrec-iface-pred? x iface))
+                ((jreify? x) (reify-iface-pred? x iface))
+                (else (native? x)))))))
+  (list (list "list?" "clojure.lang.IPersistentList" (lambda (x) (and (jh-list? x) #t)))
+        (list "sorted?" "clojure.lang.Sorted" (lambda (x) (and (htable-sorted? x) #t)))
+        (list "reversible?" "clojure.lang.Reversible" (lambda (x) (or (pvec? x) (and (htable-sorted? x) #t))))
+        (list "indexed?" "clojure.lang.Indexed" pvec?)))
 ;; count of a reify collection with no count of its own walks its seq, as
 ;; RT.countFrom does for an IPersistentCollection that is not Counted. Last in
 ;; the arm walk, so no host collection's count passes through it first.
@@ -460,6 +475,7 @@
             ((or (string? x) (jolt-lazyseq? x) (jolt-nil? x) (number? x)
                  (keyword-t? x) (symbol-t? x) (boolean? x) (char? x) (procedure? x))
              #f)
+            ((or (jrec-iface-pred? x "clojure.lang.Counted") (reify-iface-pred? x "clojure.lang.Counted")) #t)
             ;; sorted colls, records and deftypes declaring Counted stay with the
             ;; overlay, which answers them through map?/set?/instance?.
             (else (jolt-invoke1 prev x)))))

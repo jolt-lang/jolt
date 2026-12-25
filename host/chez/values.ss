@@ -1142,6 +1142,15 @@
 ;; sets with a statement written ahead of each one.
 (define jolt-emit-line-base (make-thread-parameter #f))
 (define jolt-unit-line-base (make-thread-parameter #f))
+;; (top-level form . its hash, once asked for) beside jolt-emit-line-base: what
+;; tells apart the generated classes of two forms that lines counted from their
+;; own first line do not (jolt.host/emit-form-hash; jolt.analyzer objx-pos-id).
+(define jolt-emit-form (make-thread-parameter #f))
+(define (jolt-emit-form-hash)
+  (let ((u (jolt-emit-form)))
+    (if u
+        (or (cdr u) (let ((h (jolt-hash (car u)))) (set-cdr! u h) h))
+        jolt-nil)))
 ;; A cache file's (jolt-unit-line-base-set! N) statements replace the base for
 ;; the units after them, so whatever loads one must give them a frame to set it
 ;; in, or the base outlives the file and the caller's own relative lines resolve

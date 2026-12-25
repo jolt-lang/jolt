@@ -100,21 +100,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The "Duplicate key" error of a set literal, or of a map literal large enough to
   be a hash map, names the element the JVM names.
 
-- **Each `reify` form is a class of its own under `jolt run` and at the REPL.**
+- **Each `reify` and `fn` form is a class of its own under `jolt run` and at the REPL.**
   Two in different top-level forms at the same line and column of their form,
   such as `(def a (reify ...))` and `(def b (reify ...))`, got one class name, so
   they were `=` by `class` and the second answered `instance?` for what the first
   implements.
 
 - **A `reify` of a persistent collection interface is that collection to
-  `vector?`, `map?`, `set?`, `associative?` and the printer**, and one that is
-  `Sequential` is `=` to a vector or seq with the same elements.
+  `vector?`, `map?`, `set?`, `list?`, `sorted?`, `reversible?`, `indexed?`,
+  `counted?`, `associative?` and the printer**, and one that is `Sequential` is
+  `=` to a vector or seq with the same elements.
 
 - **Calling a dynamic var object calls the thread's binding.**
   `(binding [*f* dec] (#'*f* 1))` called the root value, and so did
   `(apply #'*f* [1])`.
 
 - **`ifn?` of a record is false.** It is a map, and not a function.
+
+- **Under `jolt script`, `(let [y (long x)] (* y y))` overflows as a long does.**
+  It answered a bigger integer. A `recur` in the expansion of a macro given to
+  `->` compiles, a set literal's elements run in the order `jolt run` runs them
+  in, and a throw in the value of a `def` that `eval` or `load-string` runs is a
+  `CompilerException` naming the call.
+
+- **A method called on nil through a `^String` hint raises
+  `NullPointerException` in all cases.** `.toString` and `.intern` answered nil.
 
 - **`(get x k nil)` and `(:k x nil)` call `valAt` with the nil.** They called the
   arity without a default. `(get p k)` of a proxy over `APersistentMap` calls the
