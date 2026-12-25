@@ -4733,7 +4733,7 @@
 (load "host/chez/java/host-static.ss")          ; registries + jhost + the emit entry points
 (load "host/chez/java/enums.ss")                ; the enum model every enum shim declares through
 (load "host/chez/java/string-builder.ss")       ; StringBuilder/StringBuffer over jhost (shared)
-(load "host/chez/java/text-normalize.ss")       ; java.text.Normalizer's quick-check fast paths
+(lazy-load "host/chez/java/text-normalize.ss")       ; java.text.Normalizer + Normalizer$Form
 (load "host/chez/java/host-static-methods.ss")  ; Class/member static methods + fields
 (load "host/chez/java/class-model.ss")          ; java.lang.Class values + the class model core reads (shared)
 (load "host/chez/java/jutil-colls.ss")         ; java.util Map/Set/List shims to =, hash, pr, str (shared)
@@ -4913,8 +4913,8 @@
 ;; thread-local binding stack (dyn-binding.ss) into workers. pmap/pcalls/pvalues
 ;; (overlay, over `future`) light up once future-call exists here.
 (load "host/chez/java/concurrency.ss")
-(load "host/chez/java/references.ss")  ; java.lang.ref references, queues, the collection wakeup
-(load "host/chez/java/cleaner.ss")
+(lazy-load "host/chez/java/references.ss")  ; java.lang.ref references, queues, the collection wakeup
+(lazy-load "host/chez/java/cleaner.ss")
 ;; After concurrency.ss: take and poll wait as BlockingQueue.take does (ms->timeout).
 (lazy-load "host/chez/java/nio-watch.ss")          ; java.nio.file.WatchService (polling)
 ;; After concurrency.ss and over jutil-concurrent.ss's heap: take waits as
@@ -4954,7 +4954,7 @@
 ;; stdlib/jolt/continuations.clj presents as call-cc / letcc. After fibers.ss —
 ;; the guard that refuses an escape captured on another fiber reads the fiber
 ;; vreg, and refusing is what keeps a cross-fiber invoke from hanging.
-(load "host/chez/continuations.ss")
+(lazy-load "host/chez/continuations.ss")
 
 ;; The cheap park (R7, jolt-nvpr.9): __sm-spawn/__sm-take/__sm-put, the ops a
 ;; CPS'd go body (the pass in clojure.core.async) calls. A

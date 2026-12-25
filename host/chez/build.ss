@@ -1086,6 +1086,12 @@
               ((memv c '(#\space #\tab)) (loop (fx+ i 1) depth mode blk last))
               (else (loop (fx+ i 1) depth mode blk c))))))))
 
+;; Paths already inlined during the current bld-emit-runtime pass, or #f when
+;; not deduplicating. Prevents files reached by multiple manifest/rt.ss loads
+;; (scheme-adapter-runtime.ss, locks.ss, ticks.ss, fibers.ss) from being spliced
+;; into flat.ss more than once.
+(define bld-inlined-paths #f)
+
 ;; Emit one line to OUT, recursively inlining a `(load ...)` of a repo file.
 (define (bld-inline-line line out depth)
   (when (> depth 50) (error 'jolt-build "load nesting too deep"))
@@ -1093,19 +1099,21 @@
     (cond
       (lp (bld-emit-lazy-load! lp out depth))
       (p
-       (let ((st (bld-make-form-state)))
-         ;; a full segment ends at the first top-level boundary, not the file's end
-         (for-each (lambda (l)
-                     (bld-inline-line l out (+ depth 1))
-                     (when (bld-scan-line! st l) (bld-segment-break! out)))
-                   (bld-file-lines p))
-         (unless (bld-form-state-clean? st)
-           (error 'jolt-build "lost track of top-level forms (segment breaks) in" p st))
-         (when bld-profile-inline?
-           (bld-emit-startup-profile-mark! out (string-append "inlined " p)))
-         ;; the end of an inlined file is a top-level boundary (the profile
-         ;; mark above relies on the same)
-         (bld-segment-break! out)))
+       (unless (and bld-inlined-paths (hashtable-ref bld-inlined-paths p #f))
+         (when bld-inlined-paths (hashtable-set! bld-inlined-paths p #t))
+         (let ((st (bld-make-form-state)))
+           ;; a full segment ends at the first top-level boundary, not the file's end
+           (for-each (lambda (l)
+                       (bld-inline-line l out (+ depth 1))
+                       (when (bld-scan-line! st l) (bld-segment-break! out)))
+                     (bld-file-lines p))
+           (unless (bld-form-state-clean? st)
+             (error 'jolt-build "lost track of top-level forms (segment breaks) in" p st))
+           (when bld-profile-inline?
+             (bld-emit-startup-profile-mark! out (string-append "inlined " p)))
+           ;; the end of an inlined file is a top-level boundary (the profile
+           ;; mark above relies on the same)
+           (bld-segment-break! out))))
       (else
        (put-string out line) (put-string out "\n")
        (bld-segment-count! out (+ (string-length line) 1))))))
@@ -1212,42 +1220,50 @@
 ;; closed AOT app that never compiles from source) omits 'image +
 ;; 'ondemand + 'compile-eval, the compiler and script evaluator.
 (define (bld-emit-runtime out drop-compiler? core-strs)
-  (set! bld-segment-out out)
-  (set! bld-segment-pending 0)
-  (bld-emit-startup-profile-preamble out)
-  (bld-emit-startup-profile-mark! out "runtime begin")
-  (for-each
-    (lambda (entry)
-      (let ((emitted?
-              (cond
-                ((eq? entry 'prelude)
-                 (if core-strs
-                     (begin
-                       (for-each (lambda (s)
-                                   (put-string out s) (put-string out "\n")
-                                   (bld-segment-count! out (+ (string-length s) 1))
-                                   (bld-segment-break! out))
-                                 core-strs)
-                       #t)
-                     (begin
-                       (if bld-seed-split-dir
-                           (bld-emit-seed-split! (cdr (assq 'prelude bld-tagged-loads)) out
-                                                 "prelude-tools")
-                           (bld-inline-line (cdr (assq 'prelude bld-tagged-loads)) out 0))
-                       #t)))
-                ((memq entry '(image ondemand compile-eval))
-                 (and (not drop-compiler?)
-                      (begin (bld-inline-line (cdr (assq entry bld-tagged-loads)) out 0)
+  (let ((saved-inlined bld-inlined-paths)
+        (seen (make-hashtable string-hash string=?)))
+    (dynamic-wind
+      (lambda ()
+        (set! bld-inlined-paths seen)
+        (set! bld-segment-out out)
+        (set! bld-segment-pending 0))
+      (lambda ()
+        (bld-emit-startup-profile-preamble out)
+        (bld-emit-startup-profile-mark! out "runtime begin")
+        (for-each
+          (lambda (entry)
+            (let ((emitted?
+                    (cond
+                      ((eq? entry 'prelude)
+                       (if core-strs
+                           (begin
+                             (for-each (lambda (s)
+                                         (put-string out s) (put-string out "\n")
+                                         (bld-segment-count! out (+ (string-length s) 1))
+                                         (bld-segment-break! out))
+                                       core-strs)
+                             #t)
+                           (begin
+                             (if bld-seed-split-dir
+                                 (bld-emit-seed-split! (cdr (assq 'prelude bld-tagged-loads)) out
+                                                       "prelude-tools")
+                                 (bld-inline-line (cdr (assq 'prelude bld-tagged-loads)) out 0))
                              #t)))
-                (else
-                 (bld-inline-line entry out 0)
-                 #t))))
-        (when emitted?
-          (bld-emit-startup-profile-mark!
-            out
-            (string-append "runtime " (bld-runtime-entry-label entry))))))
-    bld-runtime-manifest)
-  (set! bld-segment-out #f))
+                      ((memq entry '(image ondemand compile-eval))
+                       (and (not drop-compiler?)
+                            (begin (bld-inline-line (cdr (assq entry bld-tagged-loads)) out 0)
+                                   #t)))
+                      (else
+                       (bld-inline-line entry out 0)
+                       #t))))
+              (when emitted?
+                (bld-emit-startup-profile-mark!
+                  out
+                  (string-append "runtime " (bld-runtime-entry-label entry))))))
+          bld-runtime-manifest))
+      (lambda ()
+        (set! bld-segment-out #f)
+        (set! bld-inlined-paths saved-inlined)))))
 
 ;; --- app emission -----------------------------------------------------------
 ;; Re-emit one app namespace to a list of Scheme strings: run-passes (const-fold +

@@ -99,7 +99,7 @@
        (let ((p (string x #\x334))) (string=? p (string-normalize-nfd p)))))
 
 ;; Form index: 0 NFC, 1 NFD, 2 NFKC, 3 NFKD — what normalizer-form-index maps a
-;; Normalizer.Form constant to (java/host-static-methods.ss).
+;; Normalizer.Form constant to (below).
 (define (jtn-normalize-1 s idx)
   (cond ((fx= idx 0) (string-normalize-nfc s))
         ((fx= idx 1) (string-normalize-nfd s))
@@ -255,3 +255,51 @@
                         (seg (substring s b0 k)))
                    (and (string=? seg (jtn-normalize-1 seg idx))
                         (loop k)))))))))
+
+;; ---- java.text.Normalizer ----------------------------------------------------
+;; Unicode normalization: identifier comparison, path equality on filesystems
+;; that store decomposed accents, and search/fuzzy matching all go through it.
+;; Chez implements all four Unicode normalization forms natively, so the Form
+;; constant only has to pick one of them; the quick-check fast paths above stand
+;; between that and the call, so text that needs no normalizing does not get
+;; rebuilt character by character to prove it.
+;;
+;; Form is an enum (java/enums.ss): each constant a jhost carrying its name,
+;; declared under the binary name (Normalizer$Form), which is how the analyzer
+;; spells a nested class.
+(define (normalizer-form? x) (and (jhost? x) (string=? (jhost-tag x) "normalizer-form")))
+(define (normalizer-form-name f) (vector-ref (jhost-state f) 0))
+;; The JVM's normalize(CharSequence, Form) rejects a null form with an NPE and
+;; has no other failure mode. A form that is not one of the four constants can
+;; only come from jolt code that built one by hand, so it names itself in the
+;; message rather than reading as a missing method.
+(define (normalizer-form-index form)
+  (let ((nm (if (normalizer-form? form) (normalizer-form-name form) (jolt-str-piece form))))
+    (cond ((string=? nm "NFC")  0)
+          ((string=? nm "NFD")  1)
+          ((string=? nm "NFKC") 2)
+          ((string=? nm "NFKD") 3)
+          (else (throw-jvm (quote IllegalArgumentException)
+                           (string-append "Normalizer/normalize: not a Normalizer.Form: " nm))))))
+;; Both entry points run over the per-character classification above rather than
+;; straight at Chez: text that is already normalized is recognized by a scan and
+;; returned as it came in, and isNormalized answers at the first character that
+;; disagrees instead of normalizing the whole string to compare it (gh-1066).
+(define (normalizer-normalize s form)
+  (jtn-normalize (jolt-str-piece s) (normalizer-form-index form)))
+(define (normalizer-register!)
+  (let ((constants (map (lambda (nm) (cons nm (make-jhost "normalizer-form" (vector nm))))
+                        '("NFD" "NFC" "NFKD" "NFKC")))
+        ;; Reuse class-hierarchy.ss's existing tag->fqn string object when present
+        ;; so register-enum-class! does not look like a tag-fqn override to lazy-shims-gen.
+        (form-fqn (or (hashtable-ref jhost-tag->fqn "normalizer-form" #f)
+                      "java.text.Normalizer$Form")))
+    (register-enum-class! form-fqn constants)
+    (register-class-statics! "java.text.Normalizer"
+      (list (cons "normalize" normalizer-normalize)
+            (cons "isNormalized"
+                  (lambda (s form)
+                    (jtn-normalized? (jolt-str-piece s) (normalizer-form-index form))))))))
+;; Guarded so test/chez/normalize-fastpath-test.ss can load this file standalone
+;; without the full runtime.
+(and (top-level-bound? 'register-enum-class!) (normalizer-register!))
