@@ -656,5 +656,31 @@
     (ok "array map hashing visits pairs backwards and each key before its value"
         (equal? (reverse calls) '(3 4 1 2)))))
 
+(ok "atom options still validate the initial value"
+    (raises? (lambda () (jolt-atom-new 1 (keyword #f "validator") (lambda (x) #f)))))
+
+;; Force a lost CAS by changing the value from inside the validator. The
+;; retry must use the new vector's metadata and notify only after commit.
+(let* ((a (jolt-atom-new empty-pvec)) (seen '()) (retry? #t)
+       (mt (jolt-hash-map "m" 1)) (replacement (jolt-with-meta (jolt-vector 7) mt)))
+  (jolt-add-watch a "w" (lambda (k a old new) (set! seen (cons (cons old new) seen))))
+  (jolt-set-validator! a
+    (lambda (v)
+      (when (and retry? (fx=? 1 (pvec-cnt v)))
+        (set! retry? #f)
+        (jolt-reset! a replacement))
+      (fx<=? (pvec-cnt v) 2)))
+  (let ((v (jolt-swap! a jolt-conj 8)))
+    (ok "swap! retries on the watched, metadata-bearing replacement"
+        (and (eq? (jolt-meta v) mt) (jolt=2 v (jolt-vector 7 8))
+             (= 2 (length seen)) (eq? (caar seen) replacement) (eq? (cdar seen) v)))
+    (ok "a rejected conj leaves the value and watches alone"
+        (and (raises? (lambda () (jolt-swap! a jolt-conj 9))) (eq? v (jolt-deref a)) (= 2 (length seen))))
+    (ok "pop retains metadata" (eq? mt (jolt-meta (jolt-swap! a jolt-pop))))))
+(let ((a (jolt-atom-new (jolt-vector 1))))
+  (ok "pop through swap! yields the shared empty vector" (eq? empty-pvec (jolt-swap! a jolt-pop)))
+  (ok "empty pop fails before committing" (and (raises? (lambda () (jolt-swap! a jolt-pop)))
+                                               (eq? empty-pvec (jolt-deref a)))))
+
 (printf "values-test: ~a/~a passed\n" (- total fails) total)
 (exit (if (> fails 0) 1 0))
