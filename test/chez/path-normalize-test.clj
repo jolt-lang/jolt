@@ -152,6 +152,13 @@
 ;; on the .isAbsolute rather than an empty child that quietly joins to nothing.
 (check "(io/as-file nil)" (io/as-file nil) nil)
 (check "(io/file nil)" (io/file nil) nil)
+(let [parent (.getParent (io/file "services.edn"))]
+  (check "a sibling of a bare filename stays relative"
+         (.getPath (io/file parent "routes.edn")) "routes.edn")
+  (check "a nil parent leaves later children relative"
+         (.getPath (io/file parent "config" "routes.edn")) "config/routes.edn")
+  (check "a nil parent still rejects an absolute child"
+         (raises-not-relative? #(io/file parent "/routes.edn")) true))
 (check "(io/file parent nil-child) raises"
        (try (io/file "/a" nil) false (catch NullPointerException _ true)) true)
 (check "(io/as-relative-path nil) raises"
