@@ -33,7 +33,8 @@
 ;; clojure.string/replace with a STRING pattern and STRING replacement is a
 ;; literal replace-all (JVM semantics) — the common "-" -> "_" / quoting case.
 ;; The overlay replace routes through to-str + str-replace-all's pattern-type
-;; dispatch (~400ns); route the literal case straight to the native scan.
+;; dispatch (~400ns). String replacements also pass through the regex wrapper
+;; unchanged. Leave callable replacements there for its IFn and nil checks.
 (define jolt-string-replace
   (let ((ov-replace (var-deref "clojure.string" "replace")))
     (case-lambda
@@ -42,6 +43,8 @@
          ((jolt-nil? s) jolt-nil)
          ((and (string? match) (string? replacement))
           (str-replace-literal (str-coerce s) match replacement))
+         ((and (jolt-regex? match) (string? replacement))
+          (str-replace-all match replacement (str-coerce s)))
          (else (jolt-invoke ov-replace s match replacement)))))))
 (def-var! "clojure.string" "replace" jolt-string-replace)
 ;; clojure.string/split, split-lines, and join: bypass the prelude's Clojure
