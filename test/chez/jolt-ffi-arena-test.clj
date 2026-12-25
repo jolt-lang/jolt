@@ -742,15 +742,17 @@
        (let [real-free ffi/__free
              real-free-callable ffi/free-callable
              frees (atom 0)
-             callables (atom 0)]
+             callables (atom 0)
+             ;; made before anything is counted: making an arena releases the
+             ;; automatic ones an earlier check left for the collector
+             a (ffi/confined-arena)]
          (with-redefs [ffi/__free (fn [p] (swap! frees inc) (real-free p))
                        ffi/free-callable (fn [p] (swap! callables inc) (real-free-callable p))]
-           (let [a (ffi/confined-arena)]
-             (ffi/alloc a 8)
-             (ffi/alloc a 8)
-             (ffi/string->ptr a "x")
-             (ffi/callback a compare-int32 [:pointer :pointer] :int)
-             (ffi/close-arena a)))
+           (ffi/alloc a 8)
+           (ffi/alloc a 8)
+           (ffi/string->ptr a "x")
+           (ffi/callback a compare-int32 [:pointer :pointer] :int)
+           (ffi/close-arena a))
          (= [3 1] [@frees @callables])))
 (check "close releases multiple blocks in reverse allocation order"
        (let [a (ffi/confined-arena)
@@ -764,14 +766,14 @@
          (= (vec (reverse blocks)) @released)))
 (check "a cleanup that raises does not strand the rest of the group"
        (let [real-free ffi/__free
-             frees (atom 0)]
+             frees (atom 0)
+             a (ffi/confined-arena)
+             view (ffi/alloc 8)]
          (with-redefs [ffi/__free (fn [p] (swap! frees inc) (real-free p))]
-           (let [a (ffi/confined-arena)
-                 view (ffi/alloc 8)]
-             (ffi/alloc a 8)
-             (ffi/reinterpret a view 8 (fn [_] (throw (ex-info "cleanup failed" {}))))
-             (rejects? #(ffi/close-arena a))
-             (real-free view)))
+           (ffi/alloc a 8)
+           (ffi/reinterpret a view 8 (fn [_] (throw (ex-info "cleanup failed" {}))))
+           (rejects? #(ffi/close-arena a))
+           (real-free view))
          (= 1 @frees)))
 
 ;; -- errno --------------------------------------------------------------------

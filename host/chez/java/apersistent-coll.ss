@@ -122,7 +122,7 @@
       (list "indexOf" 1 (lambda (self x) (->num (apv-index-of self x 0 1))))
       (list "lastIndexOf" 1 (lambda (self x) (->num (apv-index-of self x (fx- (apc-count self) 1) -1))))
       (list "contains" 1 (lambda (self x) (fx>=? (apv-index-of self x 0 1) 0)))
-      (list "subList" 2 (lambda (self from to) (jolt-invoke (var-deref "clojure.core" "subvec") self from to)))
+      (list "subList" 2 (lambda (self from to) (jolt-subvec self from to)))
       (apc-uoe "set" 2) (apc-uoe "add" 2) (apc-uoe "addAll" 2)
       (list "iterator" 0 (lambda (self) (make-jiterator (apv-seq self 0))))
       (list "peek" 0 (lambda (self)

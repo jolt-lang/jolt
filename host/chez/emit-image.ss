@@ -593,7 +593,7 @@
 
 (define (ei-emit-ns* ns-name src optimize? guard?)
   (let ((acc '()) (counts (make-hashtable string-hash string=?)))
-    (define (compile ns form fnsrc-def)
+    (define (compile-form ns form fnsrc-def)
       (parameterize ((jolt-form-occurrences counts))
         (ei-compile-form (make-analyze-ctx ns) form optimize? fnsrc-def)))
     (ei-for-each-form ns-name src
@@ -614,8 +614,8 @@
                                                      (apply format (condition-message e) (if (irritants-condition? e) (condition-irritants e) '()))
                                                      (guard (_ (#t "?")) (jolt-repl-str (jolt-unwrap-throw e))))))
                                       #f))
-                          (compile ns form fnsrc-def))
-                        (compile ns form fnsrc-def))))
+                          (compile-form ns form fnsrc-def))
+                        (compile-form ns form fnsrc-def))))
           (if (and guard? (not scm))
               ;; a form the guard swallowed — report it so the drop isn't silent
               (begin

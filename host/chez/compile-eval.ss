@@ -645,12 +645,13 @@
 ;; process count, which the table of a load of no file holds (jolt-form-entry-key).
 ;; That count wraps here: the class graph keeps a class for good, so a program that
 ;; evaluates one reify forever holds this many classes for it and no more.
+(define (form-count-table? t) (and t (not (eq? t 'process))))
 (define jolt-form-entry-key "entry")
 (define jolt-form-class-wrap 1024)
 (set-jolt-emit-form-number!
   (lambda (form t)
     (let* ((h (jolt-hash form))
-           (n (cond ((hashtable? t)
+           (n (cond ((form-count-table? t)
                      (+ (hashtable-ref t jolt-form-entry-key 0)
                         (form-count-next! t (string-append "class:" (number->string h)))))
                     ((eq? t 'process) (jolt-form-eval-count-next!))
@@ -670,7 +671,7 @@
 (set-jolt-def-literal-next!
   (lambda (key)
     (let ((t (jolt-form-occurrences)))
-      (cond ((hashtable? t)
+      (cond ((form-count-table? t)
              (+ (* jolt-form-eval-stride (hashtable-ref t jolt-form-entry-key 0))
                 (form-count-next! t (string-append "literal:" key))))
             ((eq? t 'process) (* jolt-form-eval-stride (jolt-form-eval-count-next!)))

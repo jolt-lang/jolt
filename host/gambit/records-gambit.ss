@@ -5399,11 +5399,15 @@
 
 (define (reify-has-elements? c r)
   (let ((isa? (lambda (iface) (reify-isa? r iface)))
-        (ask (lambda (m . args)
-               (record-method-dispatch
-                 r
-                 m
-                 (if (null? args) jolt-nil (list->cseq args))))))
+        (ask (lambda (m of-base . args)
+               (let ((f (or (reify-method-ref r m)
+                            (and abstract-class-method-hook
+                                 (abstract-class-method-hook r m)))))
+                 (cond
+                   (f (apply jolt-invoke f r args))
+                   ((reify-delegate r) =>
+                    (lambda (d) (apply of-base d args)))
+                   (else (throw-jvm 'AbstractMethodError m)))))))
     (and (cond
            ((jolt-set? c) (isa? "java.util.Set"))
            ((jolt-map? c)
@@ -5411,13 +5415,17 @@
                  (or (not (isa? "clojure.lang.IPersistentMap"))
                      (isa? "clojure.lang.MapEquivalence"))))
            (else #f))
-         (eqv? (jnum->exact (ask "size")) (jolt-count c))
+         (eqv? (jnum->exact (ask "size" jolt-count)) (jolt-count c))
          (for-all
            (if (jolt-set? c)
-               (lambda (x) (jolt-truthy? (ask "contains" x)))
+               (lambda (x)
+                 (jolt-truthy? (ask "contains" jolt-contains? x)))
                (lambda (e)
-                 (and (jolt-truthy? (ask "containsKey" (jolt-nth e 0)))
-                      (jolt=2 (jolt-nth e 1) (ask "get" (jolt-nth e 0))))))
+                 (and (jolt-truthy?
+                        (ask "containsKey" jolt-contains? (jolt-nth e 0)))
+                      (jolt=2
+                        (jolt-nth e 1)
+                        (ask "get" jolt-get (jolt-nth e 0))))))
            (seq->list (jolt-seq c))))))
 
 (define (reify-equiv=? a b)
