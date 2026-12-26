@@ -35,8 +35,8 @@
   A constant asks for that extent and _ for any. (alength a) is the first extent.
   A buffer of any shape may also be passed as a plain ^floats, one row after
   another, unless it is a view whose elements are not next to each other (col, a
-  submatrix, diagonal, trans). A buffer the kernel only reads may be given as a Clojure vector, which
-  is copied to the device for the call.
+  submatrix, diagonal, trans). A buffer the kernel only reads may be given as a
+  Clojure vector, which is copied to the device for the call.
 
   In the body a vector literal is a small vector or matrix whose elements are
   variables of the kernel: [x y], [[c (- s)] [s c]]. It can be bound (let takes
@@ -58,11 +58,11 @@
   - Two iterations never touch one cell unless both only read it. In a written
     ^floats [c n m] each index of the kernel must have a dimension to itself, the
     same in every access: c i j over [i n j m], or c i k over [i n] with k
-    whatever the body likes. A flat buffer the
-    kernel writes may be indexed only by the iteration's own index, i, or
-    (+ x (* y w)) over [y h x w], or that times a constant stride plus an offset
-    below the stride. Anything else is a compile error, and passing one buffer
-    both as a written parameter and as another raises.
+    whatever the body likes. A flat buffer the kernel writes may be indexed only
+    by the iteration's own index, i, or (+ x (* y w)) over [y h x w], or that
+    times a constant stride plus an offset below the stride. Anything else is a
+    compile error, and passing one buffer, or two views that share a cell, both
+    as a written parameter and as another raises.
   - An index out of bounds, long overflow, division by zero or a store that does
     not fit an int raises what a native region raises. Checks the range analysis
     can prove needless are left out; what depends on the arguments is checked
@@ -233,10 +233,20 @@
 (defn- outside! [what ^Buffer b]
   (throw (IndexOutOfBoundsException. (str "jolt.gpu: " what " of a buffer of " (str/join "x" (shape b))))))
 
+(defn- whole!
+  "Raise unless where a view starts and how far it goes are whole numbers. The
+  bounds do not see to that: row 15/4 is below 4 rows, and starts at element 15
+  of a 4 by 4 matrix."
+  [what & xs]
+  (doseq [x xs]
+    (when-not (integer? x)
+      (throw (IllegalArgumentException. (str "jolt.gpu: " what " takes whole numbers, got " (pr-str x)))))))
+
 (defn rows
   "Rows from up to, not including, to of matrix b (elements of a flat buffer): a
   view, which copies nothing."
   [^Buffer b from to]
+  (whole! "rows" from to)
   (let [[n & more] (shape b)]
     (when-not (<= 0 from to n) (outside! (str "rows " from " to " to) b))
     (view b (into [(- to from)] more) (.-strides b) (* (first (.-strides b)) from))))
@@ -244,6 +254,7 @@
 (defn row
   "Row i of matrix b, a buffer with one dimension less: a view."
   [^Buffer b i]
+  (whole! "row" i)
   (let [[n & more] (shape b) [stride & strides] (.-strides b)]
     (when-not more (throw (IllegalArgumentException. "jolt.gpu: row takes a matrix, not a flat buffer")))
     (when-not (and (<= 0 i) (< i n)) (outside! (str "row " i) b))
@@ -253,6 +264,7 @@
   "The h rows and w columns of matrix b from row i and column j: a view."
   [^Buffer b i j h w]
   (matrix! "submatrix" b)
+  (whole! "submatrix" i j h w)
   (let [[n m] (shape b) [down across] (.-strides b)]
     (when-not (and (<= 0 i (+ i h) n) (<= 0 j (+ j w) m) (<= 0 h) (<= 0 w))
       (outside! (str h "x" w " at row " i " and column " j) b))
@@ -262,6 +274,7 @@
   "Column j of matrix b, as a flat buffer: a view."
   [^Buffer b j]
   (matrix! "col" b)
+  (whole! "col" j)
   (let [[n m] (shape b) [down across] (.-strides b)]
     (when-not (and (<= 0 j) (< j m)) (outside! (str "column " j) b))
     (view b [n] [down] (* across j))))
@@ -512,7 +525,9 @@
       (case what
         (:flag :code) (ffi/write p :uint32 0 offset)
         (:a :b) (ffi/write p :int64 0 offset)
-        :stride (ffi/write p :uint32 (nth (.-strides ^Buffer (nth args i)) d) offset)
+        ;; an empty buffer's can be past 32 bits, and no access uses them
+        :stride (let [^Buffer b (nth args i)]
+                  (ffi/write p :uint32 (if (zero? (.-length b)) 0 (nth (.-strides b) d)) offset))
         :ptr (ffi/write p :uint64 (:address (.-alloc ^Buffer arg)) offset)
         :len (ffi/write p :int64 (.-length ^Buffer arg) offset)
         :ext (ffi/write p :int64 (nth extents i) offset)

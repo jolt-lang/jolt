@@ -258,6 +258,19 @@
       [[:long [[1 2] [1 2] [1 2] [1 2]]]] [nil [[1 2 -2 1 -1 -2 2 -1]]])
 (runs "a table" (compile! "table" '[^longs o ^long n] '[i n] '(aset o i (+ (nth [10 20 30] (mod i 3)) (* 100 (nth (nth [[1 2] [3 4]] (mod i 2)) 1)) (count [7 7]))))
       [[:long 6] 6] [nil [[212 422 232 412 222 432]]])
+;; what was read before a store is what the cell held then
+(doseq [[kind tag] [[:long 'longs] [:int 'ints] [:float 'floats]]]
+  (let [n (if (= kind :float) double identity)]
+    (runs (str "cells exchanged, " tag)
+          (compile! "cells exchanged" [(with-meta 'x {:tag tag}) (with-meta 'y {:tag tag})] '[i 2]
+                    '(let [a (aget x (* 2 i)) b (aget x (inc (* 2 i))) c (aget y i)]
+                       (aset x (* 2 i) b) (aset x (inc (* 2 i)) c) (aset y i a)))
+          [[kind [1 2 3 4]] [kind [5 6]]] [nil [(mapv n [2 5 4 6]) (mapv n [1 3])]])))
+;; a name for a constant is an index computed in the kernel, whatever it is
+(doseq [[at want] [[1 [nil [[20]]]] [3 '[[ArrayIndexOutOfBoundsException "Index 3 out of bounds for length 3"] [[0]]]]
+                   [-1 '[[ArrayIndexOutOfBoundsException "Index -1 out of bounds for length 3"] [[0]]]]]]
+  (let [what (str "a table at a constant's name, " at)]
+    (runs what (compile! what '[^longs o] '[i 1] (list 'let ['at at] '(aset o i (nth [10 20 30] at)))) [[:long 1]] want)))
 (runs "past a table" (compile! "table 2" '[^longs o ^long n] '[i n] '(aset o i (nth [10 20 30] i)))
       [[:long 4] 4] (refused? 'ArrayIndexOutOfBoundsException #"Index 3 out of bounds for length 3"))
 (runs "an if of vectors" (compile! "if of vectors" '[^floats o] '[i (alength o)]
@@ -489,6 +502,10 @@
       (check= "write! the wrong shape" 'IllegalArgumentException (first (thrown #(gpu/write! a pb))))
       (check= "views" [[[1.0 2.0] [3.0 4.0] [5.0 6.0]] [4.0 5.0 6.0] [[4.0 5.0 6.0]] []]
               [(gpu/->vec (gpu/reshape a 3 2)) (gpu/->vec (gpu/row a 1)) (gpu/->vec (gpu/rows a 1 2)) (gpu/->vec (gpu/rows a 2 2))])
+      ;; 15/4 is below 4 rows, and 4 times it a whole number: a row past the end
+      (check= "a view starts and ends at whole numbers" (repeat 9 'IllegalArgumentException)
+              (mapv (comp first thrown) [#(gpu/row a 5/3) #(gpu/row a 1.0) #(gpu/col a 1/2) #(gpu/rows a 1/2 3/2) #(gpu/rows a 0 1.0)
+                                         #(gpu/submatrix a 0 1/2 1 1) #(gpu/submatrix a 1/3 0 1 1) #(gpu/submatrix a 0 0 1.0 1) #(gpu/submatrix a 0 0 1 nil)]))
       (check= "views out of bounds" '[IllegalArgumentException IndexOutOfBoundsException IndexOutOfBoundsException IllegalArgumentException]
               (mapv (comp first thrown) [#(gpu/reshape a 4 2) #(gpu/row a 2) #(gpu/rows a 1 3) #(gpu/row (gpu/row a 0) 0)]))
       ;; both ways of computing agree, so each checks the other
@@ -518,6 +535,15 @@
                                         ;; past flush!, which read would call
                                         (jolt.ffi/read (:ptr (.-alloc ^jolt.gpu.Buffer o)) :float 4))]
                   [before (second (gpu/read o))])))
+      (check= "a refusal names the operation's own arguments"
+              '["jolt.gpu: this kernel writes c, so it cannot be the same buffer as a"
+                "jolt.gpu: this kernel writes y, so it cannot share memory with x"
+                "jolt.gpu: x must be a :float buffer, got class clojure.lang.PersistentVector: the kernel writes it"]
+              (with-open [q (gpu/buffer :float 2 2)]
+                (mapv (comp second thrown) [#(m/mm! q [[1 2] [3 4]] q) #(m/copy! (gpu/row q 0) (gpu/col q 0)) #(m/scal! 2 [1 2])])))
+      (check= "an empty buffer whose strides pass 32 bits" 0.0
+              (with-open [e (gpu/buffer :float 0 2147483647 2147483647)]
+                (gpu/fold + [^floats [e n m k]] [i 3] (if (< i n) (aget e i 0 0) 0.0))))
       (check= "a vector the kernel writes" 'IllegalArgumentException (first (thrown #(m/mm! a b [[0 0] [0 0]]))))
       (with-open [w (gpu/buffer :float pa)]
         (check= "from one row to another" [[1.0 2.0 3.0] [6.0 9.0 12.0]] (do (m/axpy! 2 (gpu/row w 0) (gpu/row w 1)) (gpu/->vec w)))

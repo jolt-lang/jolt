@@ -14,28 +14,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `^floats [a n k]` names its extents, so the body says `(aget a i p)` instead of
   `(aget a (+ p (* i k)))`. Each index is checked against its own extent, which the
   range analysis can usually prove: a matrix multiply written this way has no
-  checks left in its loop, and on a software Vulkan device runs 11 to 13x faster
-  than one with its indexes flattened by hand. Extents that disagree raise before
-  anything runs. `reshape`, `row`, `rows`, `col`, `submatrix`, `diagonal` and `trans`
-  are views that copy nothing, `->vec` answers nested vectors, and a vector may be
-  passed for a buffer a kernel only reads.
+  checks left in its loop, and runs 1.5 to 1.9x faster on an M1 Max than one with
+  its indexes flattened by hand (11 to 13x on a software Vulkan device). Extents
+  that disagree raise before anything runs. `reshape`, `row`, `rows`, `col`,
+  `submatrix`, `diagonal` and `trans` are views that copy nothing, `->vec` answers
+  nested vectors, and a vector may be passed for a buffer a kernel only reads.
 - **Vector literals in kernels**: `[x y]` and `[[c (- s)] [s c]]` are small vectors
   and matrices kept in the kernel's variables. `let` takes them apart, loops carry
   them and helpers take and return them.
 - **`jolt.gpu.matrix`**: `mm`, `mv`, `rk!`, `axpy`, `scal`, `dot`, `nrm2`, `trans`,
   `rand-normal!` and others, named and ordered as in BLAS and Neanderthal. The ones
   without a `!` also work on plain vectors, and on literals in a kernel. The
-  product works in tiles of 4x4 cells, which on a software Vulkan device is 3.5 to
-  4.4x faster than a cell at a time.
+  product works in tiles of 4x4 cells: two matrices of 2048 take 22 ms on an M1
+  Max, and 57 ms a cell at a time.
 - **`jolt.gpu.linalg`** solves systems of equations: `sv` for any square matrix,
   `psv` for a symmetric positive definite one, `ls` for least squares and `trsv` for
   a triangle, with `trf` and `ptrf` for the LU and Cholesky factors, `trs` to solve
   with them, `det`, and `tri` for the inverse. All take buffers or plain vectors.
+  On an M1 Max `sv` solves 1000 equations in 0.42 s, and in 7 s on plain vectors.
 
 ### Fixed
 
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
   base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
+- `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a
+  cell, stored to it and then used what it had read got the new value.
 
 ## [0.8.37] - 2026-12-25
 

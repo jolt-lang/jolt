@@ -11,9 +11,8 @@
   in half the work, and ls finds the x that comes nearest when a has more rows
   than columns. To solve with one matrix many times keep its factors, from trf
   (LU, with rows exchanged) or ptrf (Cholesky), and pass them to trs. trsv solves
-  with a triangle. det is the
-  determinant and tri the inverse, of a matrix or of its factors. The names are
-  LAPACK's, as Neanderthal has them.
+  with a triangle. det is the determinant and tri the inverse, of a matrix or of
+  its factors. The names are LAPACK's, as Neanderthal has them.
 
   b is a vector, or a matrix with a system in each column, and the answer has its
   shape. None of these changes its arguments. Vectors are computed on here, in
@@ -56,7 +55,7 @@
                           (into [(count x)] (first ds)))
         :else []))
 
-(defn- shown [ds] (apply str (interpose "x" ds)))
+(defn- shown [ds] (if (seq ds) (apply str (interpose "x" ds)) "a number"))
 
 (defn- square! [what a]
   (let [[n k & more :as ds] (shape-of a)]

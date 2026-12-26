@@ -33,7 +33,8 @@
   gaps (gpu/col, gpu/trans) of up to three dimensions.
 
   jolt.gpu.linalg solves systems of equations with these."
-  (:require [jolt.gpu :as gpu]
+  (:require [clojure.walk :as walk]
+            [jolt.gpu :as gpu]
             [jolt.native :refer [defnative]]
             [jolt.native.ast :as ast]))
 
@@ -112,8 +113,8 @@
   and whose columns what they read of a: h + w reads for h * w products."
   [h w beta?]
   (let [cells (for [r (range h) q (range w)] [r q])
-        [a b c n k m alpha beta ti tj i j p s x y]
-        (map gensym '[a b c n k m alpha beta ti tj i j p s x y])
+        ;; plain names, which a refused argument is reported by
+        [a b c n k m alpha beta ti tj i j p s x y] '[a b c n k m alpha beta ti tj i j p s x y]
         floats (fn [v] (with-meta v {:tag 'floats}))
         nth-nth (fn [v [r q]] (list `nth (list `nth v r) q))]
     `(fn [~alpha ~a ~b ~beta ~c]
@@ -135,8 +136,9 @@
                          `(+ (* ~beta (aget ~c (+ ~i ~r) (+ ~j ~q))) (* ~alpha ~(nth-nth s cell)))
                          `(* ~alpha ~(nth-nth s cell))))))))))
 
-;; 4 by 4 keeps 16 sums and 8 factors in registers, which any GPU has room for.
-;; bench/gpu_mm.clj times other sizes
+;; 4 by 4 keeps 16 sums and 8 factors in registers. On an M1 Max matrices of 2048
+;; take 22 ms so, 57 a cell at a time and 129 by 8 by 8. bench/gpu_mm.clj times
+;; these and other sizes
 (def ^:private tile 4)
 (def ^:private tiles-over (tiles 4 4 false))
 (def ^:private tiles-onto (tiles 4 4 true))
@@ -250,19 +252,18 @@
   in which a buffer's name is its element: [out expr ...]. Runs over the elements
   in order, or, when one is a view with gaps, over three dimensions."
   [scalars bufs sets]
-  (let [at (into {} (map (juxt identity #(gensym (name %)))) bufs)
+  (let [element (into {} (map (juxt identity #(gensym (name %)))) bufs)
         outs (partition 2 sets)
         read? (set (filter symbol? (tree-seq coll? seq (map second outs))))
         body (fn [idx]
-               `(let [~@(mapcat (fn [b] [b `(aget ~(at b) ~@idx)]) (filter read? bufs))]
-                  ~@(for [[out expr] outs] `(aset ~(at out) ~@idx ~expr))))
+               `(let [~@(mapcat (fn [b] [(element b) `(aget ~b ~@idx)]) (filter read? bufs))]
+                  ~@(for [[out expr] outs] `(aset ~out ~@idx ~(walk/postwalk-replace element expr)))))
         [i j k d h w] (map gensym '[i j k d h w])
         floats (fn [v] (with-meta v {:tag 'floats}))]
     `(if (and ~@(map (fn [b] `(dense? ~b)) bufs))
-       (let [~@(mapcat (fn [b] [(at b) b]) bufs)]
-         (gpu/kernel [~@scalars ~@(map (comp floats at) bufs)] [~i (alength ~(at (ffirst outs)))] ~(body [i])))
-       (let [~@(mapcat (fn [b] [(at b) `(cube ~b)]) bufs)]
-         (gpu/kernel [~@scalars ~@(map (fn [b] (floats [(at b) d h w])) bufs)] [~i ~d ~j ~h ~k ~w] ~(body [i j k]))))))
+       (gpu/kernel [~@scalars ~@(map floats bufs)] [~i (alength ~(ffirst outs))] ~(body [i]))
+       (let [~@(mapcat (fn [b] [b `(cube ~b)]) bufs)]
+         (gpu/kernel [~@scalars ~@(map (fn [b] (floats [b d h w])) bufs)] [~i ~d ~j ~h ~k ~w] ~(body [i j k]))))))
 
 (defn copy!
   "y := x."
@@ -442,6 +443,7 @@
                                                       (if (= (abs (aget x i)) top) i (alength x)))))
                 :else (count (take-while #(not (== top (abs %))) (flatten x))))]
     (when (< k n) k)))
+
 ;; --- random numbers ---------------------------------------------------------------------------
 ;; element i of a fill is a function of i and the seed alone, so its iterations
 ;; share no generator
@@ -470,8 +472,9 @@
   x)
 
 (defn rand-uniform!
-  "Fill x with random numbers from lower (0 if left out) up to upper (1). The same
-  seed, a long, gives the same numbers. For simulations, not for secrets."
+  "Fill x with random numbers from lower (0 if left out) up to upper (1), which a
+  range that does not start at 0 can round up to. The same seed, a long, gives the
+  same numbers. For simulations, not for secrets."
   ([seed x] (rand-uniform! seed 0.0 1.0 x))
   ([seed lower upper x]
    (filled x (fn [x]

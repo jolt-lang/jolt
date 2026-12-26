@@ -20,7 +20,7 @@
 (doseq [n (or (seq (map parse-long *command-line-args*)) [256 512])]
   (with-open [a (m/rand-uniform! 1 (gpu/buffer :float n n)) b (m/rand-uniform! 2 (gpu/buffer :float n n)) c (gpu/buffer :float n n)]
     (doseq [[size f] (conj kernels ["mm!" (fn [alpha a b _ c] (m/mm! alpha a b c))])]
-      ;; the first call compiles
+      ;; the first call compiles, and an idle GPU takes a few to reach its clock
       (f 1.0 a b 0.0 c)
-      (println n size (format "%.2f ms" (apply min (repeatedly 5 (fn [] (ms #(f 1.0 a b 0.0 c))))))))))
+      (println n size (format "%.2f ms" (apply min (repeatedly 20 (fn [] (ms #(f 1.0 a b 0.0 c))))))))))
 (shutdown-agents)

@@ -348,7 +348,8 @@
              (tmap (fn [b] (if (:var b) (def! (:type b) :load (:var b)) b)) b))
     :tuple (mapv #(value % env) (:args node))
     :tget (let [[v idx] (mapv #(value % env) (:args node))]
-            (if (= :k (first idx))
+            ;; a let's name for a constant past the end fails when it runs
+            (if (and (= :k (first idx)) (< -1 (nth idx 2) (count v)))
               (nth v (nth idx 2))
               (let [n (i64 (count v))]
                 (when-not (proven? node :in-bounds)
