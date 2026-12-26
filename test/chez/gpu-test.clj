@@ -472,7 +472,8 @@
       ;; of neighbours at a time: 20 KB runs, 80 byte ones, and one of two pieces
       (doseq [[n m] [[4 5000] [2 1100000]]]
         (with-open [b (gpu/buffer :int n m)]
-          (gpu/kernel [^ints [b n m]] [i n j m] (aset b i j (+ j (* i m))))
+          ;; flat: a device may refuse a grid of two dimensions this wide
+          (gpu/kernel [^ints b] [i (alength b)] (aset b i i))
           (let [reads? (fn [v at] (let [[h w] (gpu/shape v) r (gpu/read v)]
                                     (loop [k 0] (or (= k (* h w)) (and (= (aget r k) (at (quot k w) (rem k w))) (recur (inc k)))))))]
             (check= (str "slow memory: views of " n "x" m) [true true true true]
