@@ -359,11 +359,11 @@
 (def ^:private staging-size (* 4 1024 1024))
 
 (defn- fetch
-  "Call (f address offset n) with the address of a cached copy of each piece of m's
-  first size bytes in turn: n bytes from offset. Answers false, having called
-  nothing, where there is no cached memory to be had. staging: an atom, nil until
-  the first call."
-  [{:keys [dev types staging] :as state} m size f]
+  "Call (f address offset n) with the address of a cached copy of each piece in turn
+  of m's size bytes starting from byte from: n bytes, offset after the first.
+  Answers false, having called nothing, where there is no cached memory to be had.
+  staging: an atom, nil until the first call."
+  [{:keys [dev types staging] :as state} m from size f]
   ;; one staging buffer, so one read at a time
   (locking staging
     (if-let [s (or @staging (reset! staging (alloc dev (filter :cached? types) staging-size)))]
@@ -374,7 +374,7 @@
               (fn [a cb]
                 ;; SHADER_WRITE to TRANSFER_READ, the copy, TRANSFER_WRITE to HOST_READ
                 (vk-cmd-barrier cb 0x800 0x1000 0 1 (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x800) 0 0 0 0)
-                (vk-cmd-copy cb (:handle m) (:handle s) 1 (struct! a :u64 offset :u64 0 :u64 n))
+                (vk-cmd-copy cb (:handle m) (:handle s) 1 (struct! a :u64 (+ (:offset m 0) from offset) :u64 0 :u64 n))
                 (vk-cmd-barrier cb 0x1000 0x4000 0 1 (struct! a :u32 46 :ptr 0 :u32 0x1000 :u32 0x2000) 0 0 0 0)))
             (f (:ptr s) offset n)
             (recur (+ offset n)))
@@ -407,4 +407,4 @@
        :free (fn [m] (release! state m))
        :pipeline (fn [code] (pipeline dev layout code))
        :submit (fn [block items] (submit state block items))
-       :fetch (fn [m size f] (fetch state m size f))})))
+       :fetch (fn [m from size f] (fetch state m from size f))})))

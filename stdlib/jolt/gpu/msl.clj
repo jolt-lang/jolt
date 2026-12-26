@@ -18,7 +18,7 @@
         (str v)))))
 
 (defn- field [key]
-  (if (keyword? key) (name key) (str (name (first key)) (second key))))
+  (if (keyword? key) (name key) (apply str (name (first key)) (interpose "_" (rest key)))))
 
 (defn- infix [op a b] (str a " " op " " b))
 ;; signed overflow is undefined in MSL and wraps in ulong
@@ -31,6 +31,8 @@
       :param (str "p.p" a)
       :extent (str "p.ext" a)
       :len (str "p.len" a)
+      :stride (str "p.stride" a "_" b)
+      :uadd (infix "+" a b) :umul (infix "*" a b)
       :aload (if (= :int (elems a)) (str "(long)a" a "[" b "]") (str "a" a "[" b "]"))
       :iadd (wrap "+" a b) :isub (wrap "-" a b) :imul (wrap "*" a b)
       :idiv (infix "/" a b)
