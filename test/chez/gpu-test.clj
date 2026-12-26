@@ -10,6 +10,8 @@
   (:require [clojure.string :as str]
             [clojure.java.shell :as sh]
             [jolt.gpu :as gpu]
+            [jolt.gpu.matrix :as m]
+            [jolt.ffi]
             [jolt.gpu.spirv :as spirv]
             [jolt.native :as native :refer [defnative]]))
 
@@ -62,6 +64,32 @@
 (rejects "double extent" #"long count" '[^float n] '[i n] 'i)
 (rejects "ordinary fn" #"not allowed in a native region" '[^long n] '[i n] '(println i))
 (rejects "store a float in ints" #"aset stores" '[^ints a] '[i (alength a)] '(aset a i 1.5))
+;; buffers with a shape
+(rejects "a row for a cell" #"race: this one does not do that for j" '[^floats [a n m]] '[i n j m] '(aset a i 0 1.0))
+(rejects "a diagonal" #"does not do that for i and j" '[^floats [a n m]] '[i n j m] '(aset a (+ i j) (+ i j) 1.0))
+(rejects "two layouts of a shape" #"would race" '[^floats [a n m]] '[i n j n] '(do (aset a i j 1.0) (aset a j i 1.0)))
+(rejects "two strides of a shape" #"would race" '[^floats [a n m] ^long e] '[i e j m] '(do (aset a (* 2 i) j 1.0) (aset a (* 3 i) j 1.0)))
+(rejects "a neighbour's row" #"write to a second buffer" '[^floats [a n m]] '[i n j m] '(aset a i j (if (> i 0) (aget a (dec i) j) 0.0)))
+(rejects "a row of a loop" #"for i" '[^floats [a n m]] '[i n] '(dotimes [j n] (aset a j 0 1.0)))
+(rejects "one index into two dimensions" #"takes 2 index" '[^floats [a n m]] '[i n] '(aget a i))
+(rejects "two into a flat buffer" #"takes an array and an index" '[^floats a] '[i 1] '(aget a i i))
+(rejects "a shape of a scalar" #"has a shape" '[^long [n k]] '[i 1] 'n)
+(rejects "a shape of nothing" #"name or a positive constant" '[^floats [a]] '[i 1] 'i)
+(rejects "an extent of 0" #"name or a positive constant" '[^floats [a 0]] '[i 1] 'i)
+(rejects "an extent that is a float" #"not a long" '[^floats [a n] ^float n] '[i 1] 'i)
+;; vectors in the body
+(rejects "nth past the end" #"index 2 is out of bounds for a vector of 2" '[^long n] '[i n] '(nth [1 2] 2))
+(rejects "a computed index into two types" #"one type" '[^long n] '[i n] '(nth [1 2.0] i))
+(rejects "a number as a vector" #"takes a vector" '[^long n] '[i n] '(first i))
+(rejects "a buffer as a vector" #"with aget" '[^floats a] '[i 1] '(first a))
+(rejects "a buffer in a vector" #"holds numbers" '[^floats a] '[i 1] '(first [a]))
+(rejects "too big a vector" #"at most 256" '[^long n] '[i n] (list 'first (vec (range 257))))
+(rejects "an empty vector" #"cannot be empty" '[^long n] '[i n] '(count []))
+(rejects "branches of two shapes" #"different types" '[^long n] '[i n] '(first (if (= i 0) [1 2] [1])))
+(rejects "a loop that changes a shape" #"recur passes" '[^long n] '[i n] '(loop [v [1 2]] (if (= i 0) (first v) (recur [1]))))
+(rejects "mm of shapes that do not fit" #"mm cannot take 1x2 and 1x2" '[^long n] '[i n] '(first (jolt.gpu.matrix/mm [[1 2]] [[1 2]])))
+(rejects "mm of a buffer" #"not a buffer" '[^floats [a n k]] '[i n] '(first (jolt.gpu.matrix/mm a a)))
+(rejects "mm of three" #"mm cannot take" '[^long n] '[i n] '(first (jolt.gpu.matrix/mm [[1]] [[1]] [[1]])))
 (rejects "same name twice" #"different names" '[^long n ^long n] '[i n] 'n)
 
 ;; --- running kernels held as data ------------------------------------------------------
@@ -177,6 +205,57 @@
       [[:float [1 2 3]] [:float 3]] [nil [[1.0 2.0 3.0] [2.0 5.0 10.0]]])
 (runs "dotimes inside" (compile! "dotimes" '[^longs a ^long k] '[i (alength a)] '(dotimes [j k] (aset a i (+ (aget a i) j))))
       [[:long [1 2]] 5] [nil [[11 12]]])
+
+;; buffers with a shape: each index checked against its own extent
+(defn refused? [c re] (fn [[[k m] _]] (and (= c k) (re-find re (str m)))))
+(def shaped-mm (compile! "shaped mm" '[^longs [a n k] ^longs [b k m] ^longs [c n m]] '[i n j m]
+                         '(aset c i j (loop [p 0 s 0] (if (< p k) (recur (inc p) (+ s (bit-and 65535 (* (aget a i p) (aget b p j))))) s)))))
+(check= "a matrix multiply has no bounds check" false (str/includes? (:msl (:fast shaped-mm)) "FAIL(1"))
+(let [n 5 k 7 m 3 a (vec (for [i (range n)] (vec (for [p (range k)] (- (* 3 i) p))))) b (vec (for [p (range k)] (vec (for [j (range m)] (+ p (* 2 j))))))]
+  (runs "shaped mm" shaped-mm [[:long a] [:long b] [:long (vec (repeat n (vec (repeat m 9))))]]
+        [nil [(vec (flatten a)) (vec (flatten b))
+              (vec (for [i (range n) j (range m)] (reduce + (for [p (range k)] (bit-and 65535 (* (get-in a [i p]) (get-in b [p j])))))))]])
+  (runs "extents that disagree" shaped-mm [[:long a] [:long a] [:long (vec (repeat n (vec (repeat m 9))))]]
+        (refused? 'IllegalArgumentException #"k is 7 in a and 5 in b"))
+  (runs "a flat buffer for a matrix" shaped-mm [[:long a] [:long [1 2]] [:long [1]]]
+        (refused? 'IllegalArgumentException #"b must have 2 dimension")))
+(def smooth (compile! "smooth" '[^longs [a h w] ^longs [b h w]] '[y h x w]
+                      '(aset b y x (if (and (> y 0) (< y (dec h))) (+ (aget a (dec y) x) (aget a (inc y) x)) -1))))
+(check= "a stencil has no bounds check" false (str/includes? (:msl (:fast smooth)) "FAIL(1"))
+(runs "smooth" smooth [[:long [[1 2] [3 4] [5 6]]] [:long [[0 0] [0 0] [0 0]]]] [nil [[1 2 3 4 5 6] [-1 -1 6 8 -1 -1]]])
+(def past (compile! "past a row" '[^longs [a h w] ^longs [o e]] '[y e] '(aset o y (aget a y 2))))
+;; flat, a[0][2] is another row's cell; here it is out of bounds
+(runs "past a row" past [[:long [[1 2] [3 4]]] [:long [0]]] (refused? 'ArrayIndexOutOfBoundsException #"Index 2 out of bounds for length 2"))
+(runs "past the rows" past [[:long [[1 2 3]]] [:long [0 0]]] (refused? 'ArrayIndexOutOfBoundsException #"Index 1 out of bounds for length 1"))
+(runs "a row each" (compile! "a row each" '[^longs [a n m]] '[i n] '(dotimes [j (dec m)] (aset a i (inc j) (+ (aget a i j) i))))
+      [[:long [[1 0 0] [1 0 0] [2 0 0]]]] [nil [[1 1 1 1 2 3 2 4 6]]])
+(runs "a stride of a dimension" (compile! "pairs" '[^longs [a h w] ^long n] '[i n j w] '(do (aset a (* 2 i) j i) (aset a (inc (* 2 i)) j (- i))))
+      [[:long [[9 9] [9 9] [9 9] [9 9]]] 2] [nil [[0 0 0 0 1 1 -1 -1]]])
+(runs "a stride past the extent" (compile! "pairs 2" '[^longs [a h] ^long n] '[i n] '(aset a (* 2 i) i))
+      [[:long [9 9 9]] 3] (refused? 'ArrayIndexOutOfBoundsException #"Index 4 out of bounds for length 3"))
+(runs "constant extents" (compile! "constant extents" '[^floats [r 2 2] ^longs [o n]] '[i n] '(aset o i (long (+ (aget r 1 0) (alength r) n))))
+      [[:float [[1 2] [3 4]]] [:long [0 0]]] [nil [[1.0 2.0 3.0 4.0] [7 7]]])
+(runs "the wrong constant extent" (compile! "constant extents 2" '[^floats [r 2 2] ^longs [o n]] '[i n] '(aset o i (long (aget r 1 0))))
+      [[:float [[1 2 3] [3 4 5]]] [:long [0 0]]] (refused? 'IllegalArgumentException #"dimension 1 of r must be 2, got 3"))
+(runs "three dimensions" (compile! "3d" '[^longs [a d h w]] '[z d y h x w] '(aset a z y x (+ x (* 10 y) (* 100 z))))
+      [[:long (vec (repeat 2 (vec (repeat 3 [0 0 0 0]))))]] [nil [(vec (for [z (range 2) y (range 3) x (range 4)] (+ x (* 10 y) (* 100 z))))]])
+(runs "a shape and a long of one name" (compile! "tied" '[^longs [a n] ^long n] '[i n] '(aset a i n)) [[:long [0 0 0]] 2]
+      (refused? 'IllegalArgumentException #"n is 2 and 3 in a"))
+
+;; vectors in the body
+(defnative rotate [v] (let [x (nth v 0) y (nth v 1)] [(- y) x]))
+(runs "vectors" (compile! "vectors" '[^longs [a n 2]] '[i n]
+                          '(let [[x y] (loop [k 0 v [(aget a i 0) (aget a i 1)]] (if (< k i) (recur (inc k) (gpu-test/rotate v)) v))]
+                             (aset a i 0 x) (aset a i 1 y)))
+      [[:long [[1 2] [1 2] [1 2] [1 2]]]] [nil [[1 2 -2 1 -1 -2 2 -1]]])
+(runs "a table" (compile! "table" '[^longs o ^long n] '[i n] '(aset o i (+ (nth [10 20 30] (mod i 3)) (* 100 (nth (nth [[1 2] [3 4]] (mod i 2)) 1)) (count [7 7]))))
+      [[:long 6] 6] [nil [[212 422 232 412 222 432]]])
+(runs "past a table" (compile! "table 2" '[^longs o ^long n] '[i n] '(aset o i (nth [10 20 30] i)))
+      [[:long 4] 4] (refused? 'ArrayIndexOutOfBoundsException #"Index 3 out of bounds for length 3"))
+(runs "an if of vectors" (compile! "if of vectors" '[^floats o] '[i (alength o)]
+                                   '(let [v (if (= i 1) (let [t (* 2.0 i)] [[t 1.5] true]) [[0.5 7.5] false])]
+                                      (aset o i (if (second v) (get-in v [0 0]) (get (first v) 1)))))
+      [[:float 3]] [nil [[7.5 2.0 7.5]]])
 
 ;; stores and their limits
 (def to-int (compile! "to-int" '[^longs a ^ints b] '[i (alength a)] '(aset b i (aget a i))))
@@ -370,6 +449,86 @@
     (check= "max of nothing" 'IllegalArgumentException (first (thrown #(gpu/fold max [^longs none] [i (alength none)] (aget none i)))))
     (check= "fold overflow" 'ArithmeticException (first (thrown #(gpu/fold * [^longs ls] [i (alength ls)] (* 100 (aget ls i))))))
     (check= "fold in a batch" 230 (gpu/batch (add-one! 0 ls) (gpu/fold + [^longs ls] [i (alength ls)] (aget ls i))))))
+
+;; --- shapes and jolt.gpu.matrix -----------------------------------------------------------------
+
+(def pa [[1 2 3] [4 5 6]]) (def pb [[1 0] [0 1] [2 2]])
+(check= "mm of vectors" [[7 8] [16 17]] (m/mm pa pb))
+(check= "mm of vectors, three" [[15 15] [33 33]] (m/mm pa pb [[1 1] [1 1]]))
+(check= "mm that does not fit" '[IllegalArgumentException "jolt.gpu.matrix: mm cannot take 2x3 and 2x3"] (thrown #(m/mm pa pa)))
+(when device?
+  (letfn [(v [x] (if (gpu/buffer? x) (try (gpu/->vec x) (finally (.close ^java.io.Closeable x))) x))
+          (dbl [x] (if (coll? x) (mapv dbl x) (double x)))]
+    (with-open [a (gpu/buffer :float pa) b (gpu/buffer :float pb)]
+      (check= "->vec" (dbl pa) (gpu/->vec a))
+      (check= "shape" [2 3] (gpu/shape a))
+      (check= "printed" "#<gpu float buffer of 2x3>" (str a))
+      (check= "nested zeroes" [[0 0 0] [0 0 0]] (v (gpu/buffer :int 2 3)))
+      (check= "no columns" [[] []] (v (gpu/buffer :int 2 0)))
+      (check= "ragged" 'IllegalArgumentException (first (thrown #(gpu/buffer :float [[1 2] [3]]))))
+      (check= "half nested" 'IllegalArgumentException (first (thrown #(gpu/buffer :float [[1 2] 3]))))
+      (check= "write! the wrong shape" 'IllegalArgumentException (first (thrown #(gpu/write! a pb))))
+      (check= "views" [[[1.0 2.0] [3.0 4.0] [5.0 6.0]] [4.0 5.0 6.0] [[4.0 5.0 6.0]] []]
+              [(gpu/->vec (gpu/reshape a 3 2)) (gpu/->vec (gpu/row a 1)) (gpu/->vec (gpu/rows a 1 2)) (gpu/->vec (gpu/rows a 2 2))])
+      (check= "views out of bounds" '[IllegalArgumentException IndexOutOfBoundsException IndexOutOfBoundsException IllegalArgumentException]
+              (mapv (comp first thrown) [#(gpu/reshape a 4 2) #(gpu/row a 2) #(gpu/rows a 1 3) #(gpu/row (gpu/row a 0) 0)]))
+      ;; both ways of computing agree, so each checks the other
+      (doseq [[what f args] [["mm" m/mm [pa pb]] ["mm of three" m/mm [pa pb pa]] ["mv" m/mv [pa [1 2 3]]] ["dot" m/dot [pa pa]] ["trans" m/trans [pa]]
+                             ["scal" #(m/scal 3 %) [pa]] ["axpy" #(m/axpy 2 %1 %2) [pa pa]] ["xpy" m/xpy [pa pa]] ["sub" m/sub [pa [[1 1 1] [9 9 9]]]]
+                             ["mul" m/mul [pa pa]] ["sum" m/sum [pa]] ["asum" m/asum [[[-1 2] [3 -4]]]] ["nrm2" m/nrm2 [[3 4]]]
+                             ["amax" m/amax [[[-1 2] [3 -4]]]] ["iamax" m/iamax [[[-1 4] [3 -4]]]]]]
+        (check= (str what " on the GPU") (dbl (apply f args))
+                (dbl (with-open [x (gpu/buffer :float (first args))] (v (apply f x (rest args)))))))
+      (check= "mm with alpha and beta" [[24.0 26.0] [42.0 44.0]] (v (m/mm! 2 a b 10 (gpu/buffer :float [[1 1] [1 1]]))))
+      (check= "without beta, what was there is not read" (dbl (m/mm pa pb)) (v (m/mm! a b (gpu/buffer :float [[##NaN ##NaN] [##NaN ##NaN]]))))
+      (check= "mv with alpha and beta" [22.0 40.0] (v (m/mv! 2 a [1 1 1] 10 (gpu/buffer :float [1 1]))))
+      (check= "rk!" [[2.0 1.0] [3.0 1.0]] (v (m/rk! [1 2] [1 0] (gpu/buffer :float [[1 1] [1 1]]))))
+      (check= "axpby!" (dbl [[5 10 15] [20 25 30]]) (v (m/axpby! 2 a 3 (m/copy a))))
+      (check= "swp! and fill!" [[2.0 2.0] [1.0 1.0]]
+              (with-open [x (gpu/buffer :float [1 1]) y (gpu/buffer :float 2)] (m/fill! 2 y) (m/swp! x y) [(gpu/->vec x) (gpu/->vec y)]))
+      (check= "elementwise of two shapes" 'IllegalArgumentException (first (thrown #(m/axpy! a (gpu/reshape a 3 2)))))
+      (check= "in a batch, with vectors" [[15.0 15.0] [33.0 33.0]]
+              (with-open [t (gpu/buffer :float 2 2) o (gpu/buffer :float 2 2)]
+                (gpu/batch (m/mm! a pb t) (m/mm! t [[1 1] [1 1]] o))
+                (gpu/->vec o)))
+      (check= "a vector does not send the batch it is used in" [0.0 15.0]
+              (with-open [o (gpu/buffer :float 2)]
+                (let [before (gpu/batch (m/fill! 1 o)
+                                        (m/mv! a [1 1 1] o)
+                                        ;; past flush!, which read would call
+                                        (jolt.ffi/read (:ptr (.-alloc ^jolt.gpu.Buffer o)) :float 4))]
+                  [before (second (gpu/read o))])))
+      (check= "a vector the kernel writes" 'IllegalArgumentException (first (thrown #(m/mm! a b [[0 0] [0 0]]))))
+      (with-open [w (gpu/buffer :float pa)]
+        (check= "from one row to another" [[1.0 2.0 3.0] [6.0 9.0 12.0]] (do (m/axpy! 2 (gpu/row w 0) (gpu/row w 1)) (gpu/->vec w)))
+        (check= "rows that overlap" 'IllegalArgumentException (first (thrown #(m/copy! (gpu/reshape w 6) (gpu/reshape w 6)))))
+        (let [r (gpu/row w 0)] (.close ^java.io.Closeable r) (check= "a view's close does nothing" 1.0 (first (gpu/read r)))))
+      (let [w (gpu/buffer :float pa) r (gpu/row w 1)]
+        (.close ^java.io.Closeable w)
+        (check= "a view of a closed buffer" 'IllegalStateException (first (thrown #(gpu/read r)))))
+      (check= "fold over a shape" [32.0 15.0] [(gpu/fold + [^floats [a n k]] [j k] (* (aget a 0 j) (aget a 1 j)))
+                                              (let [x (gpu/row a 1)] (gpu/fold + [^floats [x n]] [i n] (aget x i)))]))
+    ;; in a kernel, each on literals against the same call on vectors
+    (doseq [[form want] (for [f ['(m/mm [[1 2 3] [4 5 6]] [[1 0] [0 1] [2 2]]) '(m/mv [[1 2] [3 4]] [5 6]) '(m/trans [[1 2 3] [4 5 6]]) '(m/scal 3 [1 2])
+                                 '(m/xpy [[1 2]] [[3 4]]) '(m/axpy 2 [1 2] [3 4]) '(m/axpy [1 2] [3 4]) '(m/sub [1 2] [3 5]) '(m/mul [1 2] [3 4])
+                                 '(m/dot [1 2] [3 4]) '(m/sum [[1 2] [3 4]]) '(m/asum [-1 2]) '(m/nrm2 [3 4])]]
+                          [f (binding [*ns* (the-ns 'gpu-test)] (eval f))])]
+      (let [paths ((fn go [x] (if (coll? x) (mapcat (fn [k] (map #(cons k %) (go (nth x k)))) (range (count x))) [[]])) want)
+            k (binding [*ns* (the-ns 'gpu-test)]
+                (compile! (pr-str form) '[^floats o] '[i 1]
+                          (list 'let ['r form] (cons 'do (map-indexed (fn [n p] (list 'aset 'o (list '+ (list '* (count paths) 'i) n)
+                                                                                      (reduce (fn [f i] (list 'nth f i)) 'r p))) paths)))))]
+        (runs (pr-str form) k [[:float (count paths)]] [nil [(mapv double (if (coll? want) (flatten want) [want]))]])))
+    (with-open [x (gpu/buffer :float 200 500) y (gpu/buffer :float 200 500)]
+      (let [mean (fn [x] (/ (m/sum x) 100000)) variance (fn [x] (- (/ (m/dot x x) 100000) (* (mean x) (mean x))))
+            close? (fn [a b] (< (Math/abs (- a b)) 0.02))]
+        (m/rand-uniform! 7 x)
+        (check= "uniform" [true true true] [(close? 0.5 (mean x)) (close? 0.0833 (variance x)) (every? #(and (<= 0.0 %) (< % 1.0)) (gpu/read x))])
+        (check= "seeds" [true false] [(= (vec (gpu/read x)) (vec (gpu/read (m/rand-uniform! 7 y)))) (= (vec (gpu/read x)) (vec (gpu/read (m/rand-uniform! 8 y))))])
+        (check= "two seeds are unrelated" true (close? 0.25 (/ (m/dot x y) 100000)))
+        (check= "neighbours are unrelated" true (close? 0.25 (/ (m/dot (gpu/rows (gpu/reshape x 100000) 0 99999) (gpu/rows (gpu/reshape x 100000) 1 100000)) 100000)))
+        (m/rand-normal! -7 1 2 x)
+        (check= "normal" [true true] [(close? 1.0 (mean x)) (< (Math/abs (- 4.0 (variance x))) 0.1)])))))
 
 ;; the futures' threads would hold the exit for a minute
 (shutdown-agents)

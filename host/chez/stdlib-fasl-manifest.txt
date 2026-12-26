@@ -72,6 +72,7 @@ jolt.fs
 jolt.gpu
 jolt.gpu.check
 jolt.gpu.lower
+jolt.gpu.matrix
 jolt.gpu.metal
 jolt.gpu.msl
 jolt.gpu.spirv

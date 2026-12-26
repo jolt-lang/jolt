@@ -14,7 +14,11 @@
 
   :break and :continue end their block and mean the innermost loop, which is all
   loop/recur needs: a recur is in tail position, so it can only name the loop
-  it is directly in."
+  it is directly in.
+
+  A vector literal has no statement of its own: its value is a vector of its
+  elements' values, each an atom or such a vector again (a tree), and an if or a
+  loop that has one keeps every number in a variable of its own."
   (:require [jolt.native.ast :as ast]
             [jolt.native.range :as ranges]))
 
@@ -30,6 +34,8 @@
 (def ^:dynamic *arrays* nil)    ; array binding id -> [param-index elem]
 (def ^:dynamic *defs* nil)      ; temporary number -> [op arg ...]
 (def ^:dynamic *veil* nil)      ; delay: the atom veil xors with, once asked for
+
+(def ^:dynamic *extents* nil)   ; array binding id -> [atom per dimension]
 
 ;; failure codes: jolt.native.rt's where the failure is a region's
 (def codes {:oob 1 :overflow 2 :div-zero 3 :long-range 5 :mod-zero 9 :int-range 20})
@@ -48,7 +54,18 @@
 (defn- k [t v] [:k t v])
 (defn- i64 [v] (k :i64 v))
 (def ^:private zero (k :i64 0))
-(defn- type-of [t] (case t :long :i64 :double :f32 :bool :bool nil))
+(defn- type-of
+  "The type of a value's atom, or the tree of a vector's; nil for no value."
+  [t]
+  (if (ast/tuple? t) (mapv type-of (rest t)) (case t :long :i64 :double :f32 :bool :bool nil)))
+(defn- tree?
+  "Whether x is a tree of atoms, variables or types rather than one of them."
+  [x]
+  (and (vector? x) (not (#{:t :k} (first x)))))
+(defn- tmap
+  "f over the leaves of trees of one shape."
+  [f x & ys]
+  (if (tree? x) (apply mapv #(apply tmap f %&) x ys) (apply f x ys)))
 (defn- atype [a] (if (= :t (first a)) (nth a 2) (second a)))
 
 (defn- as-f32 [a]
@@ -286,15 +303,32 @@
       :to-double (as-f32 a)
       :to-long (if (= :i64 (atype a)) a (double->long a)))))
 
+(defn- index-values [node env]
+  (if (:args node) (mapv #(value % env) (:args node)) (value (:idx node) env)))
+
 (defn- index!
-  "A checked index into array node arr, as a u32."
+  "A checked index into array node arr, as a u32. With an index per dimension
+  each is checked against its own extent; the cell they name together is then
+  below the array's length, which is at most Integer/MAX_VALUE, so finding it
+  cannot overflow. (test/native/proofs/gpu-axes.smt2)"
   [node idx]
-  (let [[arr _] (*arrays* (:binding (:arr node)))]
-    (when-not (proven? node :in-bounds)
-      (let [len (def! :i64 :len arr)]
+  (let [id (:binding (:arr node)) [arr _] (*arrays* id)
         ;; one comparison: a negative index is a huge unsigned one
-        (fail-if! (def! :bool :uge idx len) :oob idx len)))
-    [arr (def! :u32 :i2u idx)]))
+        check! (fn [idx len] (fail-if! (def! :bool :uge idx len) :oob idx len))]
+    (if-not (:args node)
+      (do (when-not (proven? node :in-bounds) (check! idx (def! :i64 :len arr)))
+          [arr (def! :u32 :i2u idx)])
+      (let [exts (*extents* id) ok (proven? node :axes)]
+        (dorun (map-indexed (fn [d i] (when-not (nth ok d false) (check! i (exts d)))) idx))
+        [arr (def! :u32 :i2u (reduce (fn [acc [i ext]] (def! :i64 :iadd (def! :i64 :imul acc ext) i))
+                                     (first idx) (rest (map vector idx exts))))]))))
+
+;; the variables that hold a value: a tree of {:var n :type t}
+(defn- var-tree [t] (tmap (fn [t] {:var (var! t) :type t}) t))
+(defn- load-vars [v] (tmap (fn [{:keys [var type]}] (def! type :load var)) v))
+(defn- set-vars! [v a]
+  (tmap (fn [{:keys [var type]} a] (stmt! [:set var (if (= :f32 type) (as-f32 a) a)])) v a)
+  nil)
 
 (defn- bind-value
   "env with a let or loop initializer bound: a temporary for a let."
@@ -309,33 +343,42 @@
   (case (:op node)
     :const (when-let [t (type-of (:type node))] (k t (:val node)))
     :local (let [b (env (:binding node))]
-             (if (:var b) (def! (:type b) :load (:var b)) b))
+             (tmap (fn [b] (if (:var b) (def! (:type b) :load (:var b)) b)) b))
+    :tuple (mapv #(value % env) (:args node))
+    :tget (let [[v idx] (mapv #(value % env) (:args node))]
+            (if (= :k (first idx))
+              (nth v (nth idx 2))
+              (let [n (i64 (count v))]
+                (when-not (proven? node :in-bounds)
+                  (fail-if! (def! :bool :uge idx n) :oob idx n))
+                (reduce (fn [acc [j x]]
+                          (let [here (def! :bool :ieq idx (i64 j))]
+                            (tmap (fn [x acc] (select (atype x) here x acc)) x acc)))
+                        (first v) (rest (map-indexed vector v))))))
     :let (value (:body node) (reduce bind-value env (:bindings node)))
     :do (do (run! #(value % env) (:statements node)) (value (:ret node) env))
     :if (let [t (type-of (:type node)) c (value (:test node) env)]
-          (if (and t (pure-atom? (:then node)) (pure-atom? (:else node)))
+          (if (and (keyword? t) (pure-atom? (:then node)) (pure-atom? (:else node)))
             (select t c (value (:then node) env) (value (:else node) env))
-            (let [v (when t (var! t))
-                  branch (fn [n] (block (let [a (value n env)] (when v (stmt! [:set v a])))))]
+            (let [v (when t (var-tree t))
+                  branch (fn [n] (block (let [a (value n env)] (when v (set-vars! v a)))))]
               (stmt! [:if c (branch (:then node)) (branch (:else node))])
-              (when v (def! t :load v)))))
+              (when v (load-vars v)))))
     :loop (let [t (type-of (:type node))
-                v (when t (var! t))
+                v (when t (var-tree t))
                 inits (reduce bind-value env (:bindings node))
-                vars (mapv (fn [b] {:var (var! (type-of (:type (:init b)))) :type (type-of (:type (:init b)))})
-                           (:bindings node))
+                vars (mapv (fn [b] (var-tree (type-of (:type (:init b))))) (:bindings node))
                 env (reduce (fn [e [b r]] (assoc e (:id b) r)) env (map vector (:bindings node) vars))]
             (doseq [[b r] (map vector (:bindings node) vars)]
-              (stmt! [:set (:var r) (inits (:id b))]))
+              (set-vars! r (inits (:id b))))
             (stmt! [:loop (block (tail (:body node) env vars v))])
-            (when v (def! t :load v)))
+            (when v (load-vars v)))
     :prim (prim node (mapv #(value % env) (:args node)))
     :math (fmath (:fn node) (mapv #(as-f32 (value % env)) (:args node)))
     :alength (def! :i64 :len (first (*arrays* (:binding (:arr node)))))
-    :aget (let [idx (value (:idx node) env)
-                [arr i] (index! node idx)]
+    :aget (let [[arr i] (index! node (index-values node env))]
             (def! (type-of (:type node)) :aload arr i))
-    :aset (let [idx (value (:idx node) env)
+    :aset (let [idx (index-values node env)
                 v (value (:val node) env)
                 v (if (= :double (:type node)) (as-f32 v) v)
                 [arr i] (index! node idx)]
@@ -375,15 +418,14 @@
     :if (let [c (value (:test node) env)
               branch (fn [n] (block (tail n env vars result)))]
           (stmt! [:if c (branch (:then node)) (branch (:else node))]))
-    :recur (let [as (mapv (fn [{:keys [var type]} n]
-                            (let [a (value n env)] (if (= :i64 type) (veil var a) a)))
+    :recur (let [as (mapv (fn [v n]
+                            (tmap (fn [{:keys [var type]} a] (if (= :i64 type) (veil var a) a)) v (value n env)))
                           vars (:args node))]
              ;; every argument is a temporary by now, so the order is free
-             (doseq [[{:keys [var type]} a] (map vector vars as)]
-               (stmt! [:set var (if (= :f32 type) (as-f32 a) a)]))
+             (dorun (map set-vars! vars as))
              (stmt! [:continue]))
     (let [a (value node env)]
-      (when result (stmt! [:set result a]))
+      (when result (set-vars! result a))
       (stmt! [:break]))))
 
 ;; --- the parameter block ----------------------------------------------------------
@@ -415,7 +457,7 @@
   "The checked kernel's code: {:vars [[:var n type]] :body [statement]
   :arrays [[param-index elem]] :writes :ndims :layout}. fast? leaves out the
   checks the range facts make needless, for calls the guard admits."
-  [{:keys [params dims body facts writes]} fast?]
+  [{:keys [params dims body facts writes shapes]} fast?]
   (binding [*vars* (atom []) *n* (atom 0) *facts* (when fast? facts) *defs* (atom {})
             *veil* (delay [:t (num!) :i64])
             *arrays* (into {} (keep-indexed (fn [i p] (when (ast/array-type? (:type p))
@@ -430,7 +472,10 @@
                                     e (map-indexed vector dims))
                             (reduce (fn [e [d dim]] (if (:lim dim) (assoc e (:lim dim) (def! :i64 :extent d)) e))
                                     e (map-indexed vector dims)))]
-                  (value body env)))]
+                  (binding [*extents* (into {} (for [[k exts] shapes]
+                                                 [(:id (params k))
+                                                  (mapv #(if (integer? %) (i64 %) (env (:id (params (second %))))) exts)]))]
+                    (value body env))))]
       {:vars @*vars* :arrays (vec (sort (vals *arrays*))) :writes writes
        :ndims (count dims) :layout (block-layout params (count dims))
        ;; an extent is at most Integer/MAX_VALUE, so its top bits are 0

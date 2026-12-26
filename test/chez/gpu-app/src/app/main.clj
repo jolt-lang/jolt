@@ -1,5 +1,6 @@
 (ns app.main
   (:require [jolt.gpu :as gpu]
+            [jolt.gpu.matrix :as m]
             [jolt.native :refer [defnative]]))
 
 (defnative sq [x] (* x x))
@@ -14,4 +15,6 @@
       (squares! xs ys)
       (println (vec (gpu/read ys)))
       (println (gpu/fold + [^floats xs] [i (alength xs)] (sq (aget xs i))))
-      (println (try (squares! xs short) (catch ArrayIndexOutOfBoundsException _ "out of bounds"))))))
+      (println (try (squares! xs short) (catch ArrayIndexOutOfBoundsException _ "out of bounds")))
+      (with-open [a (gpu/buffer :float [[1 2] [3 4]]) c (m/mm a [[0 1] [1 0]])]
+        (println (gpu/->vec c))))))

@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`jolt.gpu` buffers have shapes, and kernels take matrices.**
+  `(gpu/buffer :float [[1 2] [3 4]])` is a 2x2 matrix, and a kernel parameter
+  `^floats [a n k]` names its extents, so the body says `(aget a i p)` instead of
+  `(aget a (+ p (* i k)))`. Each index is checked against its own extent, which the
+  range analysis can usually prove: a matrix multiply written this way has no
+  checks left in its loop, and on a software Vulkan device runs 11 to 13x faster
+  than one with its indexes flattened by hand. Extents that disagree raise before
+  anything runs. `reshape`, `row` and `rows` are views that copy nothing, `->vec`
+  answers nested vectors, and a vector may be passed for a buffer a kernel only
+  reads.
+- **Vector literals in kernels**: `[x y]` and `[[c (- s)] [s c]]` are small vectors
+  and matrices kept in the kernel's variables. `let` takes them apart, loops carry
+  them and helpers take and return them.
+- **`jolt.gpu.matrix`**: `mm`, `mv`, `rk!`, `axpy`, `scal`, `dot`, `nrm2`, `trans`,
+  `rand-normal!` and others, named and ordered as in BLAS and Neanderthal. The ones
+  without a `!` also work on plain vectors, and on literals in a kernel.
+
 ## [0.8.37] - 2026-12-25
 
 `jolt.gpu` runs numeric kernels on the GPU. `jolt script` compiles hot functions

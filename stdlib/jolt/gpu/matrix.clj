@@ -1,0 +1,396 @@
+(ns jolt.gpu.matrix
+  "Linear algebra on jolt.gpu's buffers, on plain vectors, and inside a kernel.
+
+      (require '[jolt.gpu :as gpu] '[jolt.gpu.matrix :as m])
+
+      (with-open [a (gpu/buffer :float [[1 2] [3 4]])
+                  b (gpu/buffer :float [[0 1] [1 0]])
+                  c (m/mm a b)]
+        (gpu/->vec c))                            ; [[2.0 1.0] [4.0 3.0]]
+
+      (m/mm [[1 2] [3 4]] [[0 1] [1 0]])          ; [[2 1] [4 3]], no GPU
+
+      (gpu/kernel [^floats [ps n _] ^float t] [i n] ; turn every point by t
+        (let [c (Math/cos t) s (Math/sin t)
+              [x y] (m/mv [[c (- s)] [s c]] [(aget ps i 0) (aget ps i 1)])]
+          (aset ps i 0 x) (aset ps i 1 y)))
+
+  The names and the order of arguments are BLAS's, as Neanderthal has them.
+  A function whose name ends in ! writes into its last argument, a :float buffer,
+  and answers it; alpha and beta scale what is read, and where there is no beta
+  what the last argument held is not read. Inside gpu/batch these collect like
+  any kernel. The buffer written cannot be one of the others.
+
+  The rest answer something new. Given only vectors (nested, a row each) they
+  compute here and answer vectors or a number; given a buffer they run on the GPU
+  and answer a new :float buffer, which is the caller's to close, or a number.
+  Buffers and vectors mix: a vector is copied to the device for the call. mm, mv,
+  dot, trans, scal, xpy, axpy, sub, mul, sum, asum and nrm2 may also be called in
+  a kernel, on its vectors, and are written out in place.
+
+  Shapes that do not fit raise IllegalArgumentException, or do not compile in a
+  kernel. The elementwise functions take buffers of any one shape."
+  (:require [jolt.gpu :as gpu]
+            [jolt.native :refer [defnative]]
+            [jolt.native.ast :as ast]))
+
+;; --- shapes ----------------------------------------------------------------------
+
+(defn- dims
+  "The shape of a buffer or of nested vectors; [] of a number."
+  [x]
+  (cond (gpu/buffer? x) (gpu/shape x)
+        (sequential? x) (let [ds (distinct (map dims x))]
+                          (when (next ds)
+                            (throw (IllegalArgumentException. "jolt.gpu.matrix: the rows of a matrix must have the same length")))
+                          (into [(count x)] (first ds)))
+        :else []))
+
+(defn- refuse [what & ds]
+  (str what " cannot take " (apply str (interpose " and " (map #(if (= [] %) "a number" (apply str (interpose "x" %))) ds)))))
+
+(defn- fit!
+  "Raise unless ok; what is the operation and xs its operands."
+  [ok what & xs]
+  (when-not ok (throw (IllegalArgumentException. (str "jolt.gpu.matrix: " (apply refuse what (map dims xs)))))))
+
+(defn- on-gpu? [& xs] (some gpu/buffer? xs))
+
+(defn- fresh
+  "A new :float buffer of these extents, given to f, which fills it."
+  [extents f]
+  (let [b (apply gpu/buffer :float extents)]
+    (try (f b) b (catch Throwable t (.close ^java.io.Closeable b) (throw t)))))
+
+(defn- each
+  "f over the numbers of vectors of one shape."
+  [f x & ys]
+  (if (sequential? x) (apply mapv (partial each f) x ys) (apply f x ys)))
+
+;; --- in a kernel -------------------------------------------------------------------
+;; An expander (jolt.native.ast) takes the operands' types and their names, and
+;; answers the form that computes the result, or why there is none.
+
+(defn- tdims
+  "The shape of a vector type; nil when its rows differ."
+  [t]
+  (if (ast/tuple? t)
+    (let [ds (map tdims (rest t))]
+      (when (and (apply = ds) (first ds)) (into [(count ds)] (first ds))))
+    []))
+
+(defn- at [v & path] (reduce (fn [f i] (list 'clojure.core/nth f i)) v path))
+(defn- add [xs] (cons 'clojure.core/+ xs))
+(defn- times [& xs] (cons 'clojure.core/* xs))
+(defn- grid
+  "The form of a vector of shape ds whose element at path is (f path)."
+  [ds f]
+  ((fn go [ds path] (if (seq ds) (mapv #(go (rest ds) (conj path %)) (range (first ds))) (f path))) ds []))
+(defn- elements [ds] (reduce (fn [ps n] (for [p ps i (range n)] (conj p i))) [[]] ds))
+
+(defn- expander [what ok? form]
+  (fn [types names]
+    (let [ds (mapv tdims types)]
+      (cond (some nil? ds) "the rows of a matrix must have the same length"
+            (not (and (try (apply ok? ds) (catch ArityException _ false)))) (apply refuse what ds)
+            :else (form ds names)))))
+
+(defn- elementwise [what f]
+  (expander what (fn [x y] (and (seq x) (= x y)))
+            (fn [[d] [x y]] (grid d #(list f (apply at x %) (apply at y %))))))
+(defn- reducing [what f]
+  (expander what (fn [x] (seq x)) (fn [[d] [x]] (add (map #(f (apply at x %)) (elements d))))))
+
+;; --- level 3: matrix by matrix --------------------------------------------------------
+
+(defn mm!
+  "c := alpha a b + beta c, the matrix product; alpha is 1 and beta 0 if left out."
+  ([a b c] (mm! 1.0 a b 0.0 c))
+  ([alpha a b c] (mm! alpha a b 0.0 c))
+  ([alpha a b beta c]
+   (if (zero? beta)
+     (gpu/kernel [^floats [a n k] ^floats [b k m] ^floats [c n m] ^float alpha] [i n j m]
+       (aset c i j (* alpha (loop [p 0 s 0.0]
+                              (if (< p k) (recur (inc p) (+ s (* (aget a i p) (aget b p j)))) s)))))
+     (gpu/kernel [^floats [a n k] ^floats [b k m] ^floats [c n m] ^float alpha ^float beta] [i n j m]
+       (aset c i j (+ (* beta (aget c i j))
+                      (* alpha (loop [p 0 s 0.0]
+                                 (if (< p k) (recur (inc p) (+ s (* (aget a i p) (aget b p j)))) s)))))))
+   c))
+
+(defn mm
+  "The matrix product a b, or of more from the left."
+  {:jolt.native/expand
+   (expander "mm" (fn [[_ k :as a] [k' _ :as b]] (and (= 2 (count a) (count b)) (= k k')))
+             (fn [[[n k] [_ m]] [a b]]
+               (grid [n m] (fn [[i j]] (add (for [p (range k)] (times (at a i p) (at b p j))))))))}
+  ([a b]
+   (let [[n k :as da] (dims a) [k' m :as db] (dims b)]
+     (fit! (and (= 2 (count da) (count db)) (= k k')) "mm" a b)
+     (if (on-gpu? a b)
+       (fresh [n m] #(mm! a b %))
+       (let [cols (apply mapv vector b)]
+         (mapv (fn [row] (mapv (fn [col] (reduce + (map * row col))) cols)) a)))))
+  ([a b c & more]
+   ;; the products on the way are closed here
+   (first (reduce (fn [[x ours?] y]
+                    (let [r (try (mm x y) (finally (when ours? (.close ^java.io.Closeable x))))]
+                      [r (gpu/buffer? r)]))
+                  [a false] (list* b c more)))))
+
+;; --- level 2: matrix by vector ----------------------------------------------------------
+
+(defn mv!
+  "y := alpha a x + beta y, matrix a by vector x; alpha is 1 and beta 0 if left
+  out."
+  ([a x y] (mv! 1.0 a x 0.0 y))
+  ([alpha a x y] (mv! alpha a x 0.0 y))
+  ([alpha a x beta y]
+   (if (zero? beta)
+     (gpu/kernel [^floats [a n k] ^floats [x k] ^floats [y n] ^float alpha] [i n]
+       (aset y i (* alpha (loop [p 0 s 0.0] (if (< p k) (recur (inc p) (+ s (* (aget a i p) (aget x p)))) s)))))
+     (gpu/kernel [^floats [a n k] ^floats [x k] ^floats [y n] ^float alpha ^float beta] [i n]
+       (aset y i (+ (* beta (aget y i))
+                    (* alpha (loop [p 0 s 0.0] (if (< p k) (recur (inc p) (+ s (* (aget a i p) (aget x p)))) s)))))))
+   y))
+
+(defn mv
+  "Matrix a by vector x."
+  {:jolt.native/expand
+   (expander "mv" (fn [[_ k :as a] x] (and (= 2 (count a)) (= [k] x)))
+             (fn [[[n k]] [a x]] (grid [n] (fn [[i]] (add (for [p (range k)] (times (at a i p) (at x p))))))))}
+  [a x]
+  (let [[n k :as da] (dims a)]
+    (fit! (and (= 2 (count da)) (= [k] (dims x))) "mv" a x)
+    (if (on-gpu? a x)
+      (fresh [n] #(mv! a x %))
+      (mapv (fn [row] (reduce + (map * row x))) a))))
+
+(defn rk!
+  "a := alpha x y^T + a, x being a's rows' vector and y its columns'."
+  ([x y a] (rk! 1.0 x y a))
+  ([alpha x y a]
+   (gpu/kernel [^float alpha ^floats [x n] ^floats [y m] ^floats [a n m]] [i n j m]
+     (aset a i j (+ (aget a i j) (* alpha (aget x i) (aget y j)))))
+   a))
+
+;; --- level 1: elementwise -----------------------------------------------------------------
+
+(defn- same-shape!
+  "The elementwise kernels run over the elements in order, so shapes that differ
+  with the same number of elements are caught here."
+  [what & xs]
+  (apply fit! (apply = (map dims xs)) what xs))
+
+(defn copy!
+  "y := x."
+  [x y]
+  (same-shape! "copy!" x y)
+  (gpu/kernel [^floats x ^floats y] [i (alength y)] (aset y i (aget x i)))
+  y)
+
+(defn fill!
+  "Every element of x := v."
+  [v x]
+  (gpu/kernel [^float v ^floats x] [i (alength x)] (aset x i v))
+  x)
+
+(defn swp!
+  "Exchange the elements of x and y; answers y."
+  [x y]
+  (same-shape! "swp!" x y)
+  (gpu/kernel [^floats x ^floats y] [i (alength y)]
+    (let [v (aget x i)] (aset x i (aget y i)) (aset y i v)))
+  y)
+
+(defn scal!
+  "x := alpha x."
+  [alpha x]
+  (gpu/kernel [^float alpha ^floats x] [i (alength x)] (aset x i (* alpha (aget x i))))
+  x)
+
+(defn axpby!
+  "y := alpha x + beta y."
+  [alpha x beta y]
+  (same-shape! "axpby!" x y)
+  (gpu/kernel [^float alpha ^floats x ^float beta ^floats y] [i (alength y)]
+    (aset y i (+ (* alpha (aget x i)) (* beta (aget y i)))))
+  y)
+
+(defn axpy!
+  "y := alpha x + y; alpha is 1 if left out."
+  ([x y] (axpy! 1.0 x y))
+  ([alpha x y]
+   (same-shape! "axpy!" x y)
+   (gpu/kernel [^float alpha ^floats x ^floats y] [i (alength y)]
+     (aset y i (+ (* alpha (aget x i)) (aget y i))))
+   y))
+
+(defn mul!
+  "z := x times y, element by element."
+  [x y z]
+  (same-shape! "mul!" x y z)
+  (gpu/kernel [^floats x ^floats y ^floats z] [i (alength z)] (aset z i (* (aget x i) (aget y i))))
+  z)
+
+(defn trans!
+  "b := the transpose of a."
+  [a b]
+  (gpu/kernel [^floats [a n m] ^floats [b m n]] [j m i n] (aset b j i (aget a i j)))
+  b)
+
+(defn copy
+  "A new :float buffer with x's elements and shape."
+  [x]
+  (fresh (dims x) #(copy! x %)))
+
+(defn scal
+  "alpha x."
+  {:jolt.native/expand
+   (expander "scal" (fn [s x] (and (= [] s) (seq x)))
+             (fn [[_ d] [s x]] (grid d #(times s (apply at x %)))))}
+  [alpha x]
+  (if (gpu/buffer? x)
+    (fresh (dims x) (fn [y] (gpu/kernel [^float alpha ^floats x ^floats y] [i (alength y)]
+                              (aset y i (* alpha (aget x i))))))
+    (each #(* alpha %) x)))
+
+(defn axpy
+  "alpha x + y; alpha is 1 if left out."
+  {:jolt.native/expand
+   (fn [types names]
+     (let [[types names] (if (= 2 (count types)) [(cons :long types) (cons 1 names)] [types names])]
+       ((expander "axpy" (fn [s x y] (and (= [] s) (seq x) (= x y)))
+                  (fn [[_ d] [s x y]] (grid d #(add [(times s (apply at x %)) (apply at y %)]))))
+        types names)))}
+  ([x y] (axpy 1 x y))
+  ([alpha x y]
+   (same-shape! "axpy" x y)
+   (if (on-gpu? x y)
+     (fresh (dims x) (fn [z] (gpu/kernel [^float alpha ^floats x ^floats y ^floats z] [i (alength z)]
+                               (aset z i (+ (* alpha (aget x i)) (aget y i))))))
+     (each #(+ (* alpha %1) %2) x y))))
+
+(defn xpy
+  "x + y."
+  {:jolt.native/expand (elementwise "xpy" 'clojure.core/+)}
+  [x y]
+  (axpy 1 x y))
+
+(defn sub
+  "x - y."
+  {:jolt.native/expand (elementwise "sub" 'clojure.core/-)}
+  [x y]
+  (same-shape! "sub" x y)
+  (if (on-gpu? x y)
+    (axpy -1 y x)
+    (each - x y)))
+
+(defn mul
+  "x times y, element by element."
+  {:jolt.native/expand (elementwise "mul" 'clojure.core/*)}
+  [x y]
+  (same-shape! "mul" x y)
+  (if (on-gpu? x y) (fresh (dims x) #(mul! x y %)) (each * x y)))
+
+(defn trans
+  "The transpose of matrix a."
+  {:jolt.native/expand
+   (expander "trans" (fn [a] (= 2 (count a)))
+             (fn [[[n m]] [a]] (grid [m n] (fn [[j i]] (at a i j)))))}
+  [a]
+  (let [[n m :as d] (dims a)]
+    (fit! (= 2 (count d)) "trans" a)
+    (if (gpu/buffer? a) (fresh [m n] #(trans! a %)) (mapv (fn [j] (mapv #(nth % j) a)) (range m)))))
+
+;; --- to a number ----------------------------------------------------------------------------
+;; float additions happen in another order than on the CPU, as in gpu/fold
+
+(defn dot
+  "The sum of x times y, element by element."
+  {:jolt.native/expand
+   (expander "dot" (fn [x y] (and (seq x) (= x y)))
+             (fn [[d] [x y]] (add (map #(times (apply at x %) (apply at y %)) (elements d)))))}
+  [x y]
+  (same-shape! "dot" x y)
+  (if (on-gpu? x y)
+    (gpu/fold + [^floats x ^floats y] [i (alength x)] (* (aget x i) (aget y i)))
+    (reduce + (flatten (each * x y)))))
+
+(defn sum
+  "The sum of x's elements."
+  {:jolt.native/expand (reducing "sum" identity)}
+  [x]
+  (if (gpu/buffer? x) (gpu/fold + [^floats x] [i (alength x)] (aget x i)) (reduce + (flatten x))))
+
+(defn asum
+  "The sum of the magnitudes of x's elements."
+  {:jolt.native/expand (reducing "asum" #(list 'clojure.core/abs %))}
+  [x]
+  (if (gpu/buffer? x) (gpu/fold + [^floats x] [i (alength x)] (abs (aget x i))) (reduce + (map abs (flatten x)))))
+
+(defn nrm2
+  "The square root of the sum of the squares of x's elements: a vector's length,
+  a matrix's Frobenius norm. The squares are 32-bit floats on the GPU, so
+  elements past about 1e19 overflow to infinity."
+  {:jolt.native/expand
+   (let [squares (reducing "nrm2" #(times % %))]
+     (fn [types names] (let [f (squares types names)] (if (string? f) f (list 'Math/sqrt f)))))}
+  [x]
+  (Math/sqrt (double (dot x x))))
+
+(defn amax
+  "The largest magnitude among x's elements; 0.0 if there are none."
+  [x]
+  (cond (some zero? (dims x)) 0.0
+        (gpu/buffer? x) (gpu/fold max [^floats x] [i (alength x)] (abs (aget x i)))
+        :else (reduce max (map abs (flatten x)))))
+
+(defn iamax
+  "The index, counting a matrix row by row, of the first element of x with the
+  largest magnitude; nil if there are none, or that is NaN."
+  [x]
+  (let [n (reduce * (dims x)) top (amax x)
+        k (cond (zero? n) 0
+                (gpu/buffer? x) (gpu/fold min [^floats x ^float top] [i (alength x)] (if (= (abs (aget x i)) top) i (alength x)))
+                :else (count (take-while #(not (== top (abs %))) (flatten x))))]
+    (when (< k n) k)))
+;; --- random numbers ---------------------------------------------------------------------------
+;; element i of a fill is a function of i and the seed alone, so its iterations
+;; share no generator
+
+(defnative ^:private mix
+  "Scatter the bits of x, 0 to 2^32 - 1. The multiplier is under 2^31, so the
+  product fits a long."
+  [x]
+  (let [x (bit-and (* (bit-xor x (bit-shift-right x 16)) 0x45d9f3b) 0xffffffff)
+        x (bit-and (* (bit-xor x (bit-shift-right x 16)) 0x45d9f3b) 0xffffffff)]
+    (bit-xor x (bit-shift-right x 16))))
+
+(defnative ^:private rand24
+  "24 random bits for element i of stream k: what a 32-bit float holds exactly."
+  [seed k i]
+  (let [lo (bit-and seed 0xffffffff) hi (unsigned-bit-shift-right seed 32)
+        key (bit-xor (mix (bit-xor lo 0x5bd1e995)) (mix (bit-xor hi (+ k 0x3c6ef372))))]
+    (bit-shift-right (mix (bit-xor (mix (bit-xor i key)) (mix (bit-xor key 0x1b873593)))) 8)))
+
+(defn rand-uniform!
+  "Fill x with random numbers from lower (0 if left out) up to upper (1). The same
+  seed, a long, gives the same numbers. For simulations, not for secrets."
+  ([seed x] (rand-uniform! seed 0.0 1.0 x))
+  ([seed lower upper x]
+   (gpu/kernel [^long seed ^float lower ^float upper ^floats x] [i (alength x)]
+     (aset x i (+ lower (* (- upper lower) (/ (double (rand24 seed 0 i)) 16777216.0)))))
+   x))
+
+(defn rand-normal!
+  "Fill x with normally distributed random numbers, of mean mu (0 if left out) and
+  standard deviation sigma (1). The same seed gives the same numbers."
+  ([seed x] (rand-normal! seed 0.0 1.0 x))
+  ([seed mu sigma x]
+   (gpu/kernel [^long seed ^float mu ^float sigma ^floats x] [i (alength x)]
+     ;; Box and Muller's: the radius from a number above 0, the angle from another
+     (let [r (Math/sqrt (* -2.0 (Math/log (/ (double (inc (rand24 seed 1 i))) 16777216.0))))
+           t (* 6.283185307179586 (/ (double (rand24 seed 2 i)) 16777216.0))]
+       (aset x i (+ mu (* sigma (* r (Math/cos t)))))))
+   x))
