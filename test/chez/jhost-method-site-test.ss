@@ -128,6 +128,27 @@
 (printf "bytes per cached (.valAt m k): ~a\n" val-bytes)
 (ok "a cached keyword lookup allocates nothing" (= val-bytes 0))
 
+(printf "\n== a (.f x) that reads a deftype's field ==\n")
+(define hs-ctor (make-deftype-ctor (jolt-symbol #f "HsT")
+                                   (jolt-vector (keyword #f "e") (keyword #f "f"))
+                                   (jolt-vector jolt-nil jolt-nil)))
+(define hs (jolt-invoke hs-ctor 1 'held))
+(define s-field (jolt-host-site-make))
+(ok "a field read answers the field" (eq? 'held (jolt-host-site-call0 s-field hs "f")))
+(ok "and fills the site" (unbox s-field))
+(define field-walks 0)
+(define walk-base record-method-dispatch-base)
+(set! record-method-dispatch-base
+  (lambda args (set! field-walks (+ 1 field-walks)) (apply walk-base args)))
+(ok "a filled site reads without the by-name walk"
+    (and (eq? 'held (jolt-host-site-call0 s-field hs "f")) (= 0 field-walks)))
+(set! record-method-dispatch-base walk-base)
+(define s-field-bytes (bytes-per (lambda () (jolt-host-site-call0 s-field hs "f"))))
+(ok "and allocates nothing" (= 0 s-field-bytes))
+(ok "a name that is no field still misses"
+    (equal? (failure (lambda () (jolt-host-site-call0 (jolt-host-site-make) hs "zz")))
+            (failure (lambda () (record-method-dispatch hs "zz" jolt-nil)))))
+
 (printf "\n== earlier dispatch arms keep precedence ==\n")
 (define original-method-arms method-dispatch-arms)
 (define s-arm (jolt-host-site-make))

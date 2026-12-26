@@ -591,15 +591,15 @@
 (define chez-prim-field-names-tbl (make-hashtable string-hash string=?))
 (define (chez-prim-field-name-prims nm)
   (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-prim-field-names-tbl nm '())))
-;; The primitive type of CLS's field as MEMBER ("f", or "-f" as (.-f x) spells
-;; it) reads it, or #f: not such a field, or a method answers the read.
-(define (chez-field-read-prim cls member)
+;; CLS's field that MEMBER ("f", or "-f" as (.-f x) spells it) reads, as its
+;; chez-type-fields-tbl entry, or #f: not a field, or a method answers the read.
+(define (chez-field-read cls member)
   (let* ((dash? (and (fx>? (string-length member) 1) (char=? (string-ref member 0) #\-)))
          (nm (if dash? (substring member 1 (string-length member)) member))
          (e (chez-type-field cls nm)))
     (and e
          (or dash? (not (caddr e)))
-         (cadr e))))
+         e)))
 (define (chez-final-field? cls nm)
   (let ((e (chez-type-field cls nm))) (and e (cadddr e))))
 ;; The ^double field coercion, as one procedure: the JVM's field is a primitive
@@ -665,8 +665,8 @@
 ;; Record a type's fields (chez-type-fields-tbl): when its deftype is expanded, for
 ;; the methods compiled with it, and when its constructor is made, for code
 ;; compiled against a type that was loaded rather than expanded. The lists are
-;; parallel, a tag nil for an unhinted field; METHODS names the primitive fields the
-;; type has a no-arg method for.
+;; parallel, a tag nil for an unhinted field; METHODS names the fields the type has
+;; a no-arg method for.
 (define (declare-type-fields! type-tag field-kws field-tags field-muts methods)
   (let ((fields (map (lambda (k t m)
                        (let ((nm (keyword-t-name k)))

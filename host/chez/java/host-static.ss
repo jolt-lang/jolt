@@ -1786,7 +1786,9 @@
 ;; epoch (jrdesc-ifc-epoch, which an extension of the type or its protocols
 ;; bumps). It was the full by-name walk, with an argument vector, on every call
 ;; (~220 ns for a method the JVM calls through an interface). hashCode and hasheq
-;; keep the walk: invoke-declared-method coerces their answer.
+;; keep the walk: invoke-declared-method coerces their answer. A (.f x) that no arm
+;; and no method answers reads field f, and the site keeps a reader of its slot the
+;; same way.
 (define-syntax jrec-site-hit
   (syntax-rules ()
     ((_ site obj)
@@ -1808,7 +1810,16 @@
         (record-method-dispatch obj name (apply jolt-vector argl))
         (let loop ((as arms))
           (cond
-            ((null? as) (record-method-dispatch-base obj name (apply jolt-vector argl)))
+            ((null? as)
+             (let ((k (and (null? argl)
+                           (not (jrec-method-arity obj name 1))
+                           (jrec-member-field obj (keyword #f name)))))
+               (if k
+                   (let* ((i (jrec-field-index obj k))
+                          (f (lambda (o) (jrec-field-ref o i))))
+                     (set-box! site (vector (jrec-desc obj) f arms epoch))
+                     (f obj))
+                   (record-method-dispatch-base obj name (apply jolt-vector argl)))))
             ;; the walk reached the arm that answers a deftype's declared method
             ;; (dot-forms.ss dotform-method-arm): keep that method. The names that
             ;; arm answers otherwise (IFn's invoke/applyTo, a record's __extmap

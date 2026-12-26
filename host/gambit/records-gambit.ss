@@ -589,14 +589,14 @@
     rec-tbl-mu
     (hashtable-ref chez-prim-field-names-tbl nm '())))
 
-(define (chez-field-read-prim cls member)
+(define (chez-field-read cls member)
   (let* ((dash? (and (fx>? (string-length member) 1)
                      (char=? (string-ref member 0) #\-)))
          (nm (if dash?
                  (substring member 1 (string-length member))
                  member))
          (e (chez-type-field cls nm)))
-    (and e (or dash? (not (caddr e))) (cadr e))))
+    (and e (or dash? (not (caddr e))) e)))
 
 (define (chez-final-field? cls nm)
   (let ((e (chez-type-field cls nm))) (and e (cadddr e))))
