@@ -269,12 +269,13 @@
       (unless (> f 0.0)
         (throw-jvm 'IllegalArgumentException (string-append "Illegal load factor: " (jolt-str-piece f)))))))
 (define arraylist-ctor
-  (case-lambda
-    (() (make-arraylist '()))
-    ((x) (if (ctor-int-arg? x)
-             (begin (ctor-capacity x "Capacity") (make-arraylist '()))
-             (make-arraylist (ctor-collection-elems "java.util.ArrayList" x "toArray"))))
-    (_ (throw-no-ctor "java.util.ArrayList"))))
+  (host-arity-of '(0 1) #f
+    (case-lambda
+      (() (make-arraylist '()))
+      ((x) (if (ctor-int-arg? x)
+               (begin (ctor-capacity x "Capacity") (make-arraylist '()))
+               (make-arraylist (ctor-collection-elems "java.util.ArrayList" x "toArray"))))
+      (_ (throw-no-ctor "java.util.ArrayList")))))
 (register-class-ctor! "ArrayList" arraylist-ctor)
 (register-class-ctor! "java.util.ArrayList" arraylist-ctor)
 ;; toString / equals / hashCode of the collection shims come from the shared

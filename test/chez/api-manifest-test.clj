@@ -1,0 +1,47 @@
+(ns api-manifest-test
+  (:require [clojure.test :refer [deftest is run-tests testing]]))
+
+(defn class-entry [inventory fqn]
+  (first (filter #(= fqn (:name %)) (:classes inventory))))
+
+(defn method-entry [class method-name static?]
+  (first (filter #(and (= method-name (:name %))
+                       (= static? (:static? %)))
+                 (:methods class))))
+
+(def inv (jolt.host/java-api-inventory))
+
+(deftest canonical-java-runtime-inventory
+  (testing "String native dispatch"
+    (is (= [1] (:arities (method-entry (class-entry inv "java.lang.String") "charAt" false))))
+    (is (= [0] (:arities (method-entry (class-entry inv "java.lang.String") "lines" false)))))
+  (testing "inherited collection defaults and direct overloads"
+    (is (= [1] (:arities (method-entry (class-entry inv "java.util.ArrayList") "indexOf" false))))
+    (is (= [0 1] (:arities (method-entry (class-entry inv "java.util.ArrayList") "toArray" false))))
+    (is (= [1 2] (:arities (method-entry (class-entry inv "java.util.HashMap") "remove" false)))))
+  (testing "lazy host registration and native BigDecimal dispatch"
+    (is (= [1 2] (:arities (method-entry (class-entry inv "java.lang.StringBuilder") "substring" false))))
+    (is (= [1] (:arities (method-entry (class-entry inv "java.math.BigDecimal") "sqrt" false)))))
+  (testing "statics, constructors, and hierarchy-only types"
+    (is (= [1] (:arities (method-entry (class-entry inv "java.lang.Math") "abs" true))))
+    (is (= [0 1] (-> (class-entry inv "java.util.ArrayList") :constructors first :arities)))
+    (is (= :type-only (:support (class-entry inv "java.io.Serializable"))))
+    (is (some #(and (= "PI" (:name %)) (:static? %))
+              (:fields (class-entry inv "java.lang.Math")))))
+  (testing "public method identities are unique and free of synthetic names"
+    (let [rows (for [class (:classes inv)
+                     method (:methods class)]
+                 [(:name class) (:name method) (:static? method)])]
+      (is (= (count rows) (count (distinct rows)))))
+    (is (not-any? #(re-find #"\(int\)|\(reflect\)|\(d2f" (:name %))
+                  (mapcat :methods (:classes inv)))))
+  (testing "varargs and exact signatures stay distinct"
+    (is (true? (:varargs (method-entry (class-entry inv "java.lang.String") "format" true))))
+    (is (= :signature (:precision (method-entry (class-entry inv "java.lang.Math") "abs" true))))
+    (is (seq (:signatures (method-entry (class-entry inv "java.lang.Math") "abs" true)))))
+  (testing "generation is deterministic"
+    (is (= inv (jolt.host/java-api-inventory)))))
+
+(let [{:keys [fail error]} (run-tests 'api-manifest-test)]
+  (when (pos? (+ fail error))
+    (System/exit 1)))

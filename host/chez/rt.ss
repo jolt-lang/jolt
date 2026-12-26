@@ -4997,6 +4997,7 @@
 ;; After every java shim and after bigdec.ss's class-arm wraps, so the class name
 ;; a lookup resolves against is the final one.
 (lazy-load "host/chez/java/class-extensions.ss")
+(lazy-load "host/chez/java/api-manifest.ss")
 
 ;; Native stack traces: jv$ns/name -> source registry + continuation frame walk +
 ;; uncaught-throwable renderer. After the printers/equality it relies on.
