@@ -17,6 +17,12 @@
 
 (defn local-size [ndims] (local-sizes ndims))
 
+(def first-offset
+  "Where in the push constants the dispatch's first iteration is, after the address
+  of the parameter block: three 32-bit numbers, the grid's x first."
+  16)
+(def push-size (+ first-offset 12))
+
 (def row-groups
   "A one-dimensional kernel's workgroups go in rows of this many, since a device
   may allow no more than 65535 along an axis."
@@ -123,10 +129,13 @@
                        (doseq [{:keys [member offset]} (vals member)] (add! :decorations 72 id member 35 offset))
                        id)
           block-ptr (pointer! Physical block-type)
-          push-type (let [id (id!)]
-                      (add! :types 30 id block-ptr)
+          ;; the parameter block, and the first iteration of this dispatch, one of
+          ;; several when the grid is past what a device allows (push-size bytes)
+          push-type (let [id (id!) uvec3 (type! :uvec3)]
+                      (add! :types 30 id block-ptr uvec3)
                       (decorate! id 2)
                       (add! :decorations 72 id 0 35 0)
+                      (add! :decorations 72 id 1 35 first-offset)
                       id)
           push (let [pt (pointer! 9 push-type) id (id!)] (add! :types 59 pt id 9) id)
           gid (let [pt (pointer! 1 :uvec3) id (id!)] (add! :types 59 pt id 1) id)
@@ -165,7 +174,10 @@
                      (let [pt (pointer! Physical (elem-type (elems k))) id (id!)]
                        (emit! 65 pt id (bases k) (const! :u32 0) i)
                        id))
-          gids (let [v (op! 61 :uvec3 gid)] (mapv #(op! 81 :u32 v %) (range 3)))
+          gids (let [p (id!)
+                     _ (emit! 65 (pointer! 9 :uvec3) p push (const! :u32 1))
+                     v (op! 128 :uvec3 (op! 61 :uvec3 gid) (op! 61 :uvec3 p))]
+                 (mapv #(op! 81 :u32 v %) (range 3)))
           return-if! (fn [c]
                        (let [out (id!) on (id!)]
                          (emit! 247 on 0) (emit! 250 c out on)

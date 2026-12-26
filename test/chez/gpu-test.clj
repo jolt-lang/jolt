@@ -396,6 +396,14 @@
 (dotimes [k fuzz-n]
   (like-native (str "fuzz " k) (gen 4 '[a b]) (vec (repeatedly 40 (fn [] [(pick edge) (pick edge)])))))
 
+;; a grid's pieces are each within the limits, and together are its workgroups, once each
+(doseq [[grid nd limits] [[[640 1 1] 1 [9 9 9]] [[70 33 1] 2 [4 3 1]] [[8 8 1] 2 [1 1 1]] [[17 5 9] 3 [2 2 2]] [[100 1 1] 3 [65535 65535 65535]]]]
+  (let [pieces (#'vulkan/pieces grid nd limits)
+        whole (#'vulkan/groups grid nd)
+        cells (for [[[bx by bz] [x y z]] pieces i (range x) j (range y) k (range z)] [(+ bx i) (+ by j) (+ bz k)])]
+    (check= (str "pieces of " grid) [true (set (for [i (range (whole 0)) j (range (whole 1)) k (range (whole 2))] [i j k])) (apply * whole)]
+            [(every? (fn [[_ gs]] (every? true? (map <= gs limits))) pieces) (set cells) (count cells)])))
+
 ;; --- the macros, batches and lifetimes ------------------------------------------------------
 
 (defn add-one! [^long unused xs] (gpu/kernel [^longs xs] [i (alength xs)] (aset xs i (inc (aget xs i)))))
@@ -490,6 +498,18 @@
                                                   (let [r (gpu/read b)]
                                                     (loop [i 0] (or (= i 600000) (and (= (+ i k) (aget r i)) (recur (inc i)))))))))
                                 (range 6))))))
+  ;; a device may allow 65535 workgroups along an axis, 8 or 4 wide in a grid of two
+  ;; or three dimensions; a wider grid goes in pieces
+  (with-open [a (gpu/buffer :int 2 1100000) b (gpu/buffer :int 1100000 2) c (gpu/buffer :int 1 1 600000)]
+    (gpu/kernel [^ints [a n m]] [i n j m] (aset a i j (+ j (* i m))))
+    (gpu/kernel [^ints [a n m] ^ints [b m n]] [j m i n] (aset b j i (aget a i j)))
+    (gpu/kernel [^ints [c l n m]] [k l i n j m] (aset c k i j (- j)))
+    (check= "a wide grid" true (let [r (gpu/read a)] (loop [i 0] (or (= i 2200000) (and (= i (aget r i)) (recur (inc i)))))))
+    (check= "a tall grid" true (let [r (gpu/read b)] (loop [j 0] (or (= j 1100000) (and (= j (aget r (* 2 j))) (= (+ j 1100000) (aget r (inc (* 2 j)))) (recur (inc j)))))))
+    (check= "a wide grid of three dimensions" true (let [r (gpu/read c)] (loop [j 0] (or (= j 600000) (and (= (- j) (aget r j)) (recur (inc j))))))))
+  (with-open [a (gpu/buffer :float 600000 2) y (gpu/buffer :float 600000)]
+    (m/fill! 3 a)
+    (check= "a long column" 3600000.0 (m/sum (m/axpy! 2 (gpu/col a 0) y))))
   ;; past 32768 workgroups of 64, where a Vulkan dispatch goes to a second row
   (with-open [b (gpu/buffer :int 5000000)]
     (gpu/kernel [^ints b] [i (alength b)] (aset b i i))
