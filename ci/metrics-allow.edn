@@ -52,7 +52,13 @@
  [{:path "jolt-core/clojure/core/22-coll.clj" :name "serialized-require"
    :why "clojure.core's private, kept for code that reaches #'clojure.core/serialized-require"}
   {:path "jolt-core/clojure/core/50-io.clj" :name "lift-ns"
-   :why "clojure.pprint calls #'clojure.core/lift-ns"}]
+   :why "clojure.pprint calls #'clojure.core/lift-ns"}
+  {:path "stdlib/jolt/gpu/matrix.clj" :name "elementwise"
+   :why "used only in the :jolt.native/expand metadata of the operations a kernel can call, which the tool does not read"}
+  {:path "stdlib/jolt/gpu/matrix.clj" :name "reducing"
+   :why "used only in the :jolt.native/expand metadata of the operations a kernel can call, which the tool does not read"}
+  {:path "stdlib/jolt/gpu/matrix.clj" :name "times"
+   :why "used only in the :jolt.native/expand metadata of the operations a kernel can call, which the tool does not read"}]
  :unused-public
  [{:path "jolt-core/jolt/op_registry.clj" :name "verify-op-facts"
    :why "host/chez/run-op-facts.ss calls it through jolt-compile-eval"}

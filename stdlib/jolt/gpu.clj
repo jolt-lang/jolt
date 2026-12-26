@@ -713,6 +713,7 @@
           t (:type (:body probe))
           _ (when-not (#{:long :double} t) (ast/fail &form "gpu/fold's expression must be a number"))
           _ (when (seq (:writes probe)) (ast/fail &form "gpu/fold's expression may only read its buffers"))
+          extent (shift-params (:code (first (:dims probe))) 3)
           i (first ranges)
           [n size out c acc end] (map gensym ["n" "size" "out" "chunk" "acc" "end"])
           hinted (fn [s tag] (with-meta s {:tag tag}))
@@ -731,4 +732,4 @@
                                       (list 'recur (list 'clojure.core/inc i) (list (:step f) acc expr))
                                       acc))))]
              &form)]
-      `(__fold '~op' '~(shift-params (:code (first (:dims probe))) 3) '~k ~(plain params)))))
+      `(__fold '~op' '~extent '~k ~(plain params)))))

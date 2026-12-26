@@ -484,6 +484,7 @@
       (check= "mv with alpha and beta" [22.0 40.0] (v (m/mv! 2 a [1 1 1] 10 (gpu/buffer :float [1 1]))))
       (check= "rk!" [[2.0 1.0] [3.0 1.0]] (v (m/rk! [1 2] [1 0] (gpu/buffer :float [[1 1] [1 1]]))))
       (check= "axpby!" (dbl [[5 10 15] [20 25 30]]) (v (m/axpby! 2 a 3 (m/copy a))))
+      (check= "scal!" (dbl [[3 6 9] [12 15 18]]) (v (m/scal! 3 (m/copy a))))
       (check= "swp! and fill!" [[2.0 2.0] [1.0 1.0]]
               (with-open [x (gpu/buffer :float [1 1]) y (gpu/buffer :float 2)] (m/fill! 2 y) (m/swp! x y) [(gpu/->vec x) (gpu/->vec y)]))
       (check= "elementwise of two shapes" 'IllegalArgumentException (first (thrown #(m/axpy! a (gpu/reshape a 3 2)))))

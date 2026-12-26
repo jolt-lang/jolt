@@ -92,7 +92,7 @@
   (fn [types names]
     (let [ds (mapv tdims types)]
       (cond (some nil? ds) "the rows of a matrix must have the same length"
-            (not (and (try (apply ok? ds) (catch ArityException _ false)))) (apply refuse what ds)
+            (not (try (apply ok? ds) (catch ArityException _ false))) (apply refuse what ds)
             :else (form ds names)))))
 
 (defn- elementwise [what f]
