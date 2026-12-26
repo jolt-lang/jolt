@@ -564,9 +564,14 @@
 (defn- group-by-head [items]
   ;; nil is a valid extension head (extend-protocol P ... nil (m [x] ...)).
   (reduce (fn [acc x]
-            (if (or (symbol? x) (nil? x))
-              (conj acc [x])
-              (conj (pop acc) (conj (peek acc) x))))
+            (cond
+              (or (symbol? x) (nil? x)) (conj acc [x])
+              (and (seq? x) (seq acc)) (conj (pop acc) (conj (peek acc) x))
+              ;; the reference takes any other form for a head, and fails to
+              ;; cast it to a symbol
+              :else (throw (ex-info (str "Expected a protocol or interface name in the type body, got: " (pr-str x))
+                                    {:jolt.error/kind :analyze/invalid-type-body
+                                     :jolt.error/type :analysis-error}))))
           [] items))
 
 ;; deftype, defrecord and reify read their specs as the reference's parse-impls
@@ -641,6 +646,31 @@
 (defn- type-class-file [tname]
   (str (apply str (map (fn [c] (cond (= c \-) \_ (= c \.) \/ :else c)) (str *ns*)))
        "/" (name tname)))
+
+;; The reference's validate-fields, plus the duplicate field its class loader
+;; refuses, all with the JVM's messages. Two fields of one name whose primitive
+;; hints differ have different descriptors, and the JVM loads that class.
+(defn- validate-type-fields [tname fields]
+  (let [fail (fn [msg]
+               (throw (ex-info msg {:jolt.error/kind :analyze/invalid-type-fields
+                                    :jolt.error/type :analysis-error})))]
+    (when-not (vector? fields)
+      (fail "No fields vector given."))
+    (when (some (quote #{__meta __hash __hasheq __extmap}) fields)
+      (fail "The names in #{__hash __meta __hasheq __extmap} cannot be used as field names for types or records."))
+    (let [non-syms (filter (fn [f] (not (symbol? f))) fields)]
+      (when (seq non-syms)
+        (fail (apply str "defrecord and deftype fields must be symbols, " (str *ns*) "." (name tname)
+                     " had: " (interpose ", " non-syms)))))
+    (reduce (fn [seen f]
+              (let [d (method-type-descriptor (:tag (meta f)))
+                    d (if (= 1 (count d)) d (method-type-descriptor nil))
+                    k [(name f) d]]
+                (when (contains? seen k)
+                  (fail (str "Duplicate field name \"" (name f) "\" with signature \"" d
+                             "\" in class file " (type-class-file tname))))
+                (conj seen k)))
+            #{} fields)))
 
 ;; clojure.core/maybe-destructured, for deftype/defrecord method params: a param
 ;; that is not a symbol becomes a gensym, destructured in a let the caller wraps
@@ -964,6 +994,7 @@
 (defmacro deftype [tname fields & body]
   ;; strip ^meta off the type name and fields, so (name …) sees a bare symbol.
   (let [tname (strip-with-meta-form tname)
+        _ (validate-type-fields tname fields)
         fields (map strip-with-meta-form fields)
         arrow (symbol (str "->" (name tname)))
         ;; a seq of field keywords; spliced into a vector LITERAL below ([~@…]) so
@@ -1436,7 +1467,8 @@
       instance)))
 
 (defmacro defrecord [name-sym fields & body]
-  (let [tn (name name-sym)
+  (let [_ (validate-type-fields name-sym fields)
+        tn (name name-sym)
         arrow (symbol (str "->" tn))
         mapf (symbol (str "map->" tn))
         m (fresh-sym)

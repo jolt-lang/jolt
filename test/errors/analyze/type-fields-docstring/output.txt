@@ -1,0 +1,8 @@
+error[analyze/invalid-type-fields]: No fields vector given.
+  --> ./test/errors/analyze/type-fields-docstring/input.clj:3:1
+   |
+ 1 | (ns input)
+ 2 | 
+ 3 | (deftype Point
+   | ^
+exit: 1
