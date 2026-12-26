@@ -298,16 +298,23 @@
        :cb (out! "vkAllocateCommandBuffers" :pointer #(vk-allocate-commands dev (struct! a :u32 40 :ptr 0 :u64 pool :u32 0 :u32 1) %))
        :fence (out! "vkCreateFence" :uint64 #(vk-create-fence dev (struct! a :u32 8 :ptr 0 :u32 0) 0 %))})))
 
-(defn- groups [[x y z] ndims max-groups]
+(defn- groups
+  "The workgroups along each axis that cover a grid."
+  [[x y z] ndims]
   (let [up (fn [n s] (quot (+ n s -1) s))
-        [lx ly lz] (spirv/local-size ndims)
-        gs (if (= 1 ndims)
-             (let [g (up x lx)]
-               (if (<= g spirv/row-groups) [g 1 1] [spirv/row-groups (up g spirv/row-groups) 1]))
-             [(up x lx) (up y ly) (up z lz)])]
-    (when (some true? (map > gs max-groups))
-      (throw (ex-info (str "jolt.gpu: the index range is too large for this device: " [x y z]) {:max-groups max-groups})))
-    gs))
+        [lx ly lz] (spirv/local-size ndims)]
+    (if (= 1 ndims)
+      (let [g (up x lx)]
+        (if (<= g spirv/row-groups) [g 1 1] [spirv/row-groups (up g spirv/row-groups) 1]))
+      [(up x lx) (up y ly) (up z lz)])))
+
+(defn- pieces
+  "A grid's workgroups as dispatches a device takes that allows max-groups along
+  each axis: [[first-group groups]], each three numbers. One, for most grids."
+  [grid ndims max-groups]
+  (reduce (fn [ps [n most]] (for [[from gs] ps at (range 0 n most)] [(conj from at) (conj gs (min most (- n at)))]))
+          [[[] []]]
+          (map vector (groups grid ndims) max-groups)))
 
 (defn- run-commands
   "Submit what (record! arena command-buffer) records, and wait for it."
@@ -332,24 +339,26 @@
     nil))
 
 (defn- submit [{:keys [layout max-groups] :as state} block items]
-  (let [;; before anything is recorded: a range the device refuses raises here
-        sized (mapv #(assoc % :groups (groups (:grid %) (:ndims %) max-groups)) items)]
-    (run-commands state
-      (fn [a cb]
-        (let [;; SHADER_WRITE to SHADER_READ | SHADER_WRITE, then to HOST_READ
-              between (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x60)
-              after (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x2000)
-              push (ffi/alloc a 8)]
-          (dorun
-           (map-indexed
-            (fn [i {:keys [pipeline offset groups]}]
-              (when (pos? i) (vk-cmd-barrier cb 0x800 0x800 0 1 between 0 0 0 0))
-              (vk-cmd-pipeline cb 1 (:state pipeline))
-              (ffi/write push :uint64 (+ (:address block) offset))
-              (vk-cmd-push cb layout 0x20 0 8 push)
-              (vk-cmd-dispatch cb (groups 0) (groups 1) (groups 2)))
-            sized))
-          (vk-cmd-barrier cb 0x800 0x4000 0 1 after 0 0 0 0))))))
+  (run-commands state
+    (fn [a cb]
+      (let [;; SHADER_WRITE to SHADER_READ | SHADER_WRITE, then to HOST_READ
+            between (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x60)
+            after (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x2000)
+            push (ffi/alloc a spirv/push-size)]
+        (dorun
+         (map-indexed
+          (fn [i {:keys [pipeline offset grid ndims]}]
+            (when (pos? i) (vk-cmd-barrier cb 0x800 0x800 0 1 between 0 0 0 0))
+            (vk-cmd-pipeline cb 1 (:state pipeline))
+            (ffi/write push :uint64 (+ (:address block) offset))
+            ;; the pieces of one kernel share no cell, so need no barrier
+            (doseq [[from gs] (pieces grid ndims max-groups)]
+              (dorun (map (fn [k at size] (ffi/write push :uint32 (* at size) (+ spirv/first-offset (* 4 k))))
+                          (range 3) from (spirv/local-size ndims)))
+              (vk-cmd-push cb layout 0x20 0 spirv/push-size push)
+              (vk-cmd-dispatch cb (gs 0) (gs 1) (gs 2))))
+          items))
+        (vk-cmd-barrier cb 0x800 0x4000 0 1 after 0 0 0 0)))))
 
 ;; --- reading back ------------------------------------------------------------------------
 ;; Kernels run fastest over the device's own memory, which a driver may map
@@ -394,7 +403,7 @@
           layout (ffi/with-arena [a]
                    (out! "vkCreatePipelineLayout" :uint64
                          #(vk-create-layout dev (struct! a :u32 30 :ptr 0 :u32 0 :u32 0 :ptr 0 :u32 1
-                                                         :ptr (struct! a :u32 0x20 :u32 0 :u32 8))
+                                                         :ptr (struct! a :u32 0x20 :u32 0 :u32 spirv/push-size))
                                             0 %)))
           types (memory-types pd)
           state {:dev dev :types types :staging (atom nil) :family family :layout layout :max-groups (:max-groups chosen)

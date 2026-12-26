@@ -46,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
 - `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a
   cell, stored to it and then used what it had read got the new value.
+- `jolt.gpu` on Vulkan: a kernel of two or three dimensions was refused when one of
+  its ranges passed what the driver takes in a dispatch, often 524,280 and 262,140.
+  It is sent in pieces.
 
 ## [0.8.37] - 2026-12-25
 
