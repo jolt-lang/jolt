@@ -1074,15 +1074,22 @@
 (define (class-nullary-method? cls nm)
   (or (and (member nm object-nullary-methods) #t)
       (method-sig-registered? cls nm #f 0)))
-;; The primitive a (.f x) or (.-f x) read of a deftype's or defrecord's own field
-;; is typed as, or nil. A no-arg method the class has wins over the field in (.f x),
-;; one it inherits (java.util.Map.size) included.
-(define (field-read-prim cls member)
+;; The field of a deftype or defrecord that (.f x) or (.-f x) reads, as its
+;; chez-type-fields-tbl entry, or #f. A no-arg method the class has wins over the
+;; field in (.f x), one it inherits (java.util.Map.size) included.
+(define (class-field-read cls member)
   (let* ((cls (or (hc-deftype-dotted-tag cls) cls)) ; my_ns.T, as the JVM spells it
-         (p (chez-field-read-prim cls member)))
-    (if (and p (or (char=? (string-ref member 0) #\-)
-                   (not (class-nullary-method? cls member))))
-        p jolt-nil)))
+         (e (chez-field-read cls member)))
+    (and e
+         (or (char=? (string-ref member 0) #\-)
+             (not (class-nullary-method? cls member)))
+         e)))
+(define (field-read? cls member) (and (class-field-read cls member) #t))
+(def-var! "jolt.host" "field-read?" field-read?)
+;; The primitive such a read is typed as, or nil.
+(define (field-read-prim cls member)
+  (let ((e (class-field-read cls member)))
+    (or (and e (cadr e)) jolt-nil)))
 (def-var! "jolt.host" "field-read-prim" field-read-prim)
 ;; Is MEMBER a field of CLS that set! refuses?
 (define (final-field? cls member)

@@ -699,13 +699,13 @@
 (def ^:private record-nullary-methods
   #{"clear" "count" "empty" "entrySet" "hasheq" "isEmpty" "iterator" "keySet" "meta"
     "seq" "size" "spliterator" "values"})
-;; The names of the fields with a primitive hint that the type also has a no-arg
-;; method for, from its SPECS or INHERITED. (.f x) calls the method there, so its
-;; type is not the field's (jolt.host/field-read-prim).
-(defn- prim-field-methods [fields specs inherited]
+;; The names of the fields that the type also has a no-arg method for, from its
+;; SPECS or INHERITED. (.f x) calls the method there and does not read the field
+;; (jolt.host/field-read?).
+(defn- same-named-methods [fields specs inherited]
   (let [nullary (into inherited (map (fn [s] (name (first s)))
                                      (filter (fn [s] (= 1 (count (nth s 1)))) specs)))]
-    (vec (filter nullary (map name (filter prim-field? fields))))))
+    (vec (filter nullary (map name fields)))))
 ;; A method's local over immutable field F: a primitive to the JVM when F's hint
 ;; is one, unlike another hinted local (jolt.analyzer.hints/binding-pcast).
 (defn- field-local [f] (if (prim-field? f) (vary-meta f assoc :jolt/prim-field true) f))
@@ -982,7 +982,7 @@
                          (loop [i 0 fs (seq fields)]
                            (when fs (if (= (first fs) s) [i nf] (recur (inc i) (next fs)))))))
         groups (impl-groups (drop-type-opts body))
-        field-methods (or (field-methods-opt body) (prim-field-methods fields (mapcat rest groups) #{}))
+        field-methods (or (field-methods-opt body) (same-named-methods fields (mapcat rest groups) #{}))
         ;; merge clauses by method NAME across ALL protocols into one multi-arity
         ;; fn, so a name appearing in two interfaces with different arities
         ;; (data.priority-map's seq is in Seqable [this] AND Sorted [this asc])
@@ -1477,7 +1477,7 @@
                           mbody (underscore-rebind (nth spec 1) raw mbody)]
                       (list* hinted (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
         groups (impl-groups (drop-type-opts body))
-        field-methods (prim-field-methods (map strip-with-meta-form fields) (mapcat rest groups)
+        field-methods (same-named-methods (map strip-with-meta-form fields) (mapcat rest groups)
                                           record-nullary-methods)
         ;; merge clauses by name across protocols into one multi-arity fn (see
         ;; deftype's by-name).

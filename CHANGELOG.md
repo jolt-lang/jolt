@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`(.f ^T x)` of a `deftype` field with no primitive hint is a direct read**, as
+  it already was for a `^long` or `^double` field and for `(.-f x)`. It searched
+  for a method by name on every read, about 425 ns against 4. An unhinted
+  `(.f x)`, and one in `jolt script`, keeps the field's slot at the call site too
+  (#2478).
+
 ## [0.8.37] - 2026-12-25
 
 `jolt.gpu` runs numeric kernels on the GPU. `jolt script` compiles hot functions
