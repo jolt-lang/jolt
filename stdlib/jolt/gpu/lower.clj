@@ -36,6 +36,7 @@
 (def ^:dynamic *veil* nil)      ; delay: the atom veil xors with, once asked for
 
 (def ^:dynamic *extents* nil)   ; array binding id -> [atom per dimension]
+(def ^:dynamic *strides* nil)   ; array binding id -> [u32 atom per dimension]
 
 ;; failure codes: jolt.native.rt's where the failure is a region's
 (def codes {:oob 1 :overflow 2 :div-zero 3 :long-range 5 :mod-zero 9 :int-range 20})
@@ -183,9 +184,10 @@
 ;; --- floats --------------------------------------------------------------------
 
 (defn- sign-bit?
-  "Whether float a is negative, -0.0 included."
+  "Whether float a is negative, -0.0 included. By the bit: Mesa's software driver
+  on LLVM 15 answers false for the bits, as a long, being below 0."
   [a]
-  (def! :bool :ilt (def! :i64 :fbits a) zero))
+  (def! :bool :ine (def! :i64 :iand (def! :i64 :fbits a) (i64 0x80000000)) zero))
 
 (defn- fmath
   "A Math call. GLSL leaves pow undefined for a negative base (or 0 to a power
@@ -308,9 +310,9 @@
 
 (defn- index!
   "A checked index into array node arr, as a u32. With an index per dimension
-  each is checked against its own extent; the cell they name together is then
-  below the array's length, which is at most Integer/MAX_VALUE, so finding it
-  cannot overflow. (test/native/proofs/gpu-axes.smt2)"
+  each is checked against its own extent; the cell they name together, the sum of
+  each times its stride, is then one of the buffer's, at most Integer/MAX_VALUE
+  elements in, so 32 bits find it. (test/native/proofs/gpu-axes.smt2)"
   [node idx]
   (let [id (:binding (:arr node)) [arr _] (*arrays* id)
         ;; one comparison: a negative index is a huge unsigned one
@@ -318,10 +320,10 @@
     (if-not (:args node)
       (do (when-not (proven? node :in-bounds) (check! idx (def! :i64 :len arr)))
           [arr (def! :u32 :i2u idx)])
-      (let [exts (*extents* id) ok (proven? node :axes)]
+      (let [exts (*extents* id) ok (proven? node :axes) u32 (fn [op a b] (def! :u32 op a b))]
         (dorun (map-indexed (fn [d i] (when-not (nth ok d false) (check! i (exts d)))) idx))
-        [arr (def! :u32 :i2u (reduce (fn [acc [i ext]] (def! :i64 :iadd (def! :i64 :imul acc ext) i))
-                                     (first idx) (rest (map vector idx exts))))]))))
+        [arr (reduce #(u32 :uadd %1 %2)
+                     (mapv (fn [i stride] (u32 :umul (def! :u32 :i2u i) stride)) idx (*strides* id)))]))))
 
 ;; the variables that hold a value: a tree of {:var n :type t}
 (defn- var-tree [t] (tmap (fn [t] {:var (var! t) :type t}) t))
@@ -437,7 +439,8 @@
 
     :flag u32 (set by the first failure)  :code u32  :a i64  :b i64
     [:ptr k] the address of array k (Vulkan)   [:len k] its length
-    [:p k] a scalar parameter                  [:ext d] dimension d's extent"
+    [:p k] a scalar parameter                  [:ext d] dimension d's extent
+    [:stride k d] how far apart array k's elements along its dimension d are"
   [params ndims]
   (let [idx (map-indexed vector params)
         arrays (map first (filter (comp ast/array-type? :type second) idx))
@@ -448,7 +451,8 @@
                        (map (fn [i] [[:p i] :i64 8]) (of :long))
                        (map (fn [d] [[:ext d] :i64 8]) (range ndims))
                        (map (fn [i] [[:p i] :f32 4]) (of :double))
-                       (map (fn [i] [[:p i] :u32 4]) (of :bool)))
+                       (map (fn [i] [[:p i] :u32 4]) (of :bool))
+                       (for [[i p] idx d (range (or (ast/rank (:type p)) 0))] [[:stride i d] :u32 4]))
         [out size] (reduce (fn [[out off] [key t n]] [(conj out {:key key :type t :offset off}) (+ off n)])
                            [[] 0] fields)]
     {:fields out :size (* 8 (quot (+ size 7) 8))}))
@@ -474,7 +478,10 @@
                                     e (map-indexed vector dims)))]
                   (binding [*extents* (into {} (for [[k exts] shapes]
                                                  [(:id (params k))
-                                                  (mapv #(if (integer? %) (i64 %) (env (:id (params (second %))))) exts)]))]
+                                                  (mapv #(if (integer? %) (i64 %) (env (:id (params (second %))))) exts)]))
+                            ;; read once, up here: a loop would read them again
+                            *strides* (into {} (for [[k exts] shapes]
+                                                 [(:id (params k)) (mapv #(def! :u32 :stride k %) (range (count exts)))]))]
                     (value body env))))]
       {:vars @*vars* :arrays (vec (sort (vals *arrays*))) :writes writes
        :ndims (count dims) :layout (block-layout params (count dims))

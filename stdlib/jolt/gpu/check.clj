@@ -447,5 +447,5 @@
        :guard {:needs (update-keys needs pos)
                :rels (mapv (fn [[a [kind id] k]] [(pos a) [kind (pos id)] k]) (sort-by str rels))
                :cells scales
-               :axes (into #{} (comp (mapcat val) (remove #{nil :static})) axes)
+               :axes (into #{} (comp (mapcat val) (remove #(or (nil? %) (= :static %)))) axes)
                :ranges (into {} (keep-indexed (fn [k p] (when (:range p) [k (:range p)]))) ps)}})))

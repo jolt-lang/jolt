@@ -22,9 +22,9 @@
 
   MATRICES. A buffer has a shape, kept row by row: (buffer :float [[1 2] [3 4]])
   is 2 by 2, (buffer :float 2 3) two rows of three zeroes, and ->vec answers the
-  nested vectors back. shape, reshape, row and rows are free: the last three
-  answer views, buffers over the same memory. A kernel names the shape in its
-  parameter and gives aget and aset an index per dimension:
+  nested vectors back. reshape, row, rows, col, submatrix, diagonal and trans
+  answer views, buffers over the same memory, and copy nothing. A kernel names the
+  shape in its parameter and gives aget and aset an index per dimension:
 
       (gpu/kernel [^floats [a n k] ^floats [b k m] ^floats [c n m]] [i n j m]
         (aset c i j (loop [p 0 s 0.0]
@@ -34,7 +34,8 @@
   comes twice, or is a ^long parameter too, the two must agree or the call raises.
   A constant asks for that extent and _ for any. (alength a) is the first extent.
   A buffer of any shape may also be passed as a plain ^floats, one row after
-  another. A buffer the kernel only reads may be given as a Clojure vector, which
+  another, unless it is a view whose elements are not next to each other (col, a
+  submatrix, diagonal, trans). A buffer the kernel only reads may be given as a Clojure vector, which
   is copied to the device for the call.
 
   In the body a vector literal is a small vector or matrix whose elements are
@@ -149,10 +150,11 @@
     (when (and (:closed new) (zero? (:uses new)) (not= old new))
       ((:free @the-device) (:root alloc alloc)))))
 
-;; shape: the extents, slowest first, whose product is length. A view (view?) is a
+;; shape: the extents, slowest first, whose product is length. strides: how many
+;; elements apart neighbours along each dimension are. A view (view?) is a
 ;; Buffer over part or all of another's memory, sharing its state: its alloc is
 ;; the other's moved along by :offset bytes, with the whole one under :root
-(deftype Buffer [kind shape length alloc state view?]
+(deftype Buffer [kind shape strides length alloc state view?]
   java.io.Closeable
   (close [_] (when (and alloc (not view?)) (release! state alloc true)) nil)
   clojure.lang.Counted
@@ -186,11 +188,22 @@
   [^Buffer b]
   (.-shape b))
 
-(defn- view [^Buffer b shape length offset]
-  (let [a (.-alloc b)
+(defn- row-major
+  "The strides of a buffer of these extents with its rows one after another."
+  [shape]
+  (vec (reverse (reductions * 1 (reverse (rest shape))))))
+
+(defn contiguous?
+  "Whether buffer b's elements lie one after another, as all but some views' do."
+  [^Buffer b]
+  (or (<= (.-length b) 1)
+      (every? true? (map (fn [n s want] (or (= 1 n) (= s want))) (.-shape b) (.-strides b) (row-major (.-shape b))))))
+
+(defn- view [^Buffer b shape strides offset]
+  (let [a (.-alloc b) length (reduce * shape)
         ;; an empty view at the end would start past the memory
         off (if (zero? length) 0 (* offset (widths (.-kind b))))]
-    (Buffer. (.-kind b) shape length
+    (Buffer. (.-kind b) shape strides length
              (assoc a :root (:root a a) :offset (+ off (:offset a 0))
                     :ptr (+ off (:ptr a)) :address (+ off (:address a)))
              (.-state b) true)))
@@ -209,33 +222,110 @@
     (when-not (= (.-length b) (reduce *' dims))
       (throw (IllegalArgumentException.
               (str "jolt.gpu: a buffer of " (str/join "x" (shape b)) " cannot be reshaped to " (str/join "x" dims)))))
-    (view b dims (.-length b) 0)))
+    (when-not (contiguous? b)
+      (throw (IllegalArgumentException. "jolt.gpu: this view's elements are not next to each other, so it cannot be reshaped; copy it first")))
+    (view b dims (row-major dims) 0)))
+
+(defn- matrix! [what ^Buffer b]
+  (when-not (= 2 (count (shape b)))
+    (throw (IllegalArgumentException. (str "jolt.gpu: " what " takes a matrix, got a buffer of " (str/join "x" (shape b)))))))
+
+(defn- outside! [what ^Buffer b]
+  (throw (IndexOutOfBoundsException. (str "jolt.gpu: " what " of a buffer of " (str/join "x" (shape b))))))
 
 (defn rows
   "Rows from up to, not including, to of matrix b (elements of a flat buffer): a
   view, which copies nothing."
   [^Buffer b from to]
-  (let [[n & more] (shape b) width (reduce * more)]
-    (when-not (<= 0 from to n)
-      (throw (IndexOutOfBoundsException. (str "jolt.gpu: rows " from " to " to " of a buffer of " (str/join "x" (shape b))))))
-    (view b (into [(- to from)] more) (* width (- to from)) (* width from))))
+  (let [[n & more] (shape b)]
+    (when-not (<= 0 from to n) (outside! (str "rows " from " to " to) b))
+    (view b (into [(- to from)] more) (.-strides b) (* (first (.-strides b)) from))))
 
 (defn row
   "Row i of matrix b, a buffer with one dimension less: a view."
   [^Buffer b i]
-  (let [[n & more] (shape b) width (reduce * more)]
+  (let [[n & more] (shape b) [stride & strides] (.-strides b)]
     (when-not more (throw (IllegalArgumentException. "jolt.gpu: row takes a matrix, not a flat buffer")))
-    (when-not (and (<= 0 i) (< i n))
-      (throw (IndexOutOfBoundsException. (str "jolt.gpu: row " i " of a buffer of " (str/join "x" (shape b))))))
-    (view b (vec more) width (* width i))))
+    (when-not (and (<= 0 i) (< i n)) (outside! (str "row " i) b))
+    (view b (vec more) (vec strides) (* stride i))))
+
+(defn submatrix
+  "The h rows and w columns of matrix b from row i and column j: a view."
+  [^Buffer b i j h w]
+  (matrix! "submatrix" b)
+  (let [[n m] (shape b) [down across] (.-strides b)]
+    (when-not (and (<= 0 i (+ i h) n) (<= 0 j (+ j w) m) (<= 0 h) (<= 0 w))
+      (outside! (str h "x" w " at row " i " and column " j) b))
+    (view b [h w] [down across] (+ (* down i) (* across j)))))
+
+(defn col
+  "Column j of matrix b, as a flat buffer: a view."
+  [^Buffer b j]
+  (matrix! "col" b)
+  (let [[n m] (shape b) [down across] (.-strides b)]
+    (when-not (and (<= 0 j) (< j m)) (outside! (str "column " j) b))
+    (view b [n] [down] (* across j))))
+
+(defn diagonal
+  "The diagonal of matrix b, from its first element, as a flat buffer: a view."
+  [^Buffer b]
+  (matrix! "diagonal" b)
+  (view b [(apply min (shape b))] [(reduce + (.-strides b))] 0))
+
+(defn trans
+  "The transpose of matrix b: a view, whose element i j is b's j i."
+  [^Buffer b]
+  (matrix! "trans" b)
+  (view b (vec (rseq (shape b))) (vec (rseq (.-strides b))) 0))
+
+(defn __pad
+  "Buffer b with dimensions of 1 before its own, to make n of them: a view."
+  [^Buffer b n]
+  (let [more (- n (count (shape b)))]
+    (when (neg? more) (throw (IllegalArgumentException. (str "jolt.gpu: a view with gaps has at most " n " dimensions here, got "
+                                                             (str/join "x" (shape b))))))
+    (view b (into (vec (repeat more 1)) (shape b)) (into (vec (repeat more 0)) (.-strides b)) 0)))
+
+(defn- span
+  "How many elements from buffer b's first to its last, both included."
+  [^Buffer b]
+  (if (zero? (.-length b)) 0 (inc (reduce + (map #(* (dec %1) %2) (.-shape b) (.-strides b))))))
+
+(defn- meet?
+  "Whether some choice of a number in each [stride lo hi] makes the sum of
+  stride times number d; true, too, once deciding costs too much. The strides of
+  a buffer's dimensions are far apart, so few choices are left at each."
+  [d terms]
+  (let [budget (volatile! 10000)
+        terms (vec (sort-by (comp - first) terms))
+        ;; what the terms from the k-th on can add up to
+        rests (vec (reverse (reductions (fn [[a b] [s lo hi]] [(+ a (* s lo)) (+ b (* s hi))]) [0 0] (rseq terms))))]
+    ((fn go [k d]
+       (if (= k (count terms))
+         (zero? d)
+         (let [[s lo hi] (terms k) [a b] (rests (inc k))]
+           (loop [v (max lo (long (Math/ceil (/ (- d b) (double s)))))]
+             (cond (neg? (vswap! budget dec)) true
+                   (or (> v hi) (< (- d (* s v)) a)) false
+                   (go (inc k) (- d (* s v))) true
+                   :else (recur (inc v)))))))
+     0 d)))
 
 (defn- overlap?
   "Whether two buffers have an element in common."
   [^Buffer a ^Buffer b]
-  (let [end (fn [^Buffer x] (+ (:ptr (.-alloc x)) (* (widths (.-kind x)) (.-length x))))]
+  (let [at (fn [^Buffer x] (:ptr (.-alloc x)))
+        end (fn [^Buffer x] (+ (at x) (* (widths (.-kind x)) (span x))))
+        terms (fn [^Buffer x side] (keep (fn [[n s]] (when (< 1 n) (side s (dec n)))) (map vector (.-shape x) (.-strides x))))]
     (and (identical? (.-state a) (.-state b))
          (pos? (.-length a)) (pos? (.-length b))
-         (< (:ptr (.-alloc a)) (end b)) (< (:ptr (.-alloc b)) (end a)))))
+         (< (at a) (end b)) (< (at b) (end a))
+         (or (and (contiguous? a) (contiguous? b))
+             ;; rows and columns of one matrix interleave without meeting: is a
+             ;; cell of a's one of b's? dimensions of one stride act as one
+             (meet? (quot (- (at b) (at a)) (widths (.-kind a)))
+                    (map (fn [[s ts]] [s (reduce + (map second ts)) (reduce + (map peek ts))])
+                         (group-by first (concat (terms a (fn [s n] [s 0 n])) (terms b (fn [s n] [s (- n) 0]))))))))))
 
 (defn- nested? [x] (or (sequential? x) (and (some? x) (.isArray (class x)))))
 
@@ -268,7 +358,18 @@
         ;; a driver may refuse an empty buffer; the length says it is one
         a (or ((:alloc @the-device) bytes)
               (throw (OutOfMemoryError. (str "jolt.gpu: no memory for a buffer of " bytes " bytes"))))]
-    (Buffer. kind shape n a (atom {:uses 0 :closed false}) false)))
+    (Buffer. kind shape (row-major shape) n a (atom {:uses 0 :closed false}) false)))
+
+(defn- each-run
+  "Call f with where each stretch of neighbouring elements of buffer b starts, in
+  elements from its first, how many came before it, and its length."
+  [^Buffer b f]
+  (let [shape (.-shape b) strides (.-strides b)
+        run (if (= 1 (peek strides)) (peek shape) 1)
+        dims (map vector shape strides) dims (if (= 1 (peek strides)) (butlast dims) dims)]
+    (when (pos? (.-length b))
+      (dorun (map-indexed (fn [k at] (f at (* k run) run))
+                          (reduce (fn [os [n s]] (for [o os i (range n)] (+ o (* i s)))) [0] dims))))))
 
 (defn- fill-from!
   "Copy xs into b, which no kernel still to run may be using."
@@ -284,7 +385,12 @@
                   :else (case kind :float (float-array xs) :int (int-array xs) :long (long-array xs)))]
     (when (< (.-length b) (count arr))
       (throw (IllegalArgumentException. (str "jolt.gpu: " (count arr) " elements do not fit a buffer of " (.-length b)))))
-    (using b (fn [p] (ffi/write-array p (ctypes kind) arr)))
+    (using b (fn [p]
+               (if (contiguous? b)
+                 (ffi/write-array p (ctypes kind) arr)
+                 (each-run b (fn [at k n]
+                               (let [n (min n (- (count arr) k))]
+                                 (when (pos? n) (ffi/write-array p (ctypes kind) arr (* (widths kind) at) k n))))))))
     b))
 
 (defn write!
@@ -300,7 +406,9 @@
   (flush!)
   (when (< (count arr) (.-length b))
     (throw (IllegalArgumentException. (str "jolt.gpu: a buffer of " (.-length b) " does not fit an array of " (count arr)))))
-  (using b (fn [p] (ffi/read-into! p (ctypes (.-kind b)) arr 0 0 (.-length b))))
+  (if (contiguous? b)
+    (using b (fn [p] (ffi/read-into! p (ctypes (.-kind b)) arr 0 0 (.-length b))))
+    (using b (fn [p] (each-run b (fn [at k n] (ffi/read-into! p (ctypes (.-kind b)) arr (* (widths (.-kind b)) at) k n))))))
   arr)
 
 (defn read
@@ -308,7 +416,9 @@
   batch, the kernels before it run first."
   [^Buffer b]
   (flush!)
-  (using b (fn [p] (ffi/read-array p (ctypes (.-kind b)) (.-length b)))))
+  (if (contiguous? b)
+    (using b (fn [p] (ffi/read-array p (ctypes (.-kind b)) (.-length b))))
+    (read-into! b (case (.-kind b) :float (float-array (.-length b)) :int (int-array (.-length b)) :long (long-array (.-length b))))))
 
 (defn ->vec
   "Buffer b's elements as nested vectors of its shape."
@@ -397,11 +507,12 @@
 
 (defn- fill-block! [p {:keys [kernel args extents]}]
   (doseq [{:keys [key type offset]} (:fields (:layout kernel))]
-    (let [[what i] (if (keyword? key) [key] key)
+    (let [[what i d] (if (keyword? key) [key] key)
           arg (when (#{:ptr :len :p} what) (nth args i))]
       (case what
         (:flag :code) (ffi/write p :uint32 0 offset)
         (:a :b) (ffi/write p :int64 0 offset)
+        :stride (ffi/write p :uint32 (nth (.-strides ^Buffer (nth args i)) d) offset)
         :ptr (ffi/write p :uint64 (:address (.-alloc ^Buffer arg)) offset)
         :len (ffi/write p :int64 (.-length ^Buffer arg) offset)
         :ext (ffi/write p :int64 (nth extents i) offset)
@@ -517,6 +628,10 @@
                     args)
         start [(into given (repeat (- (count kinds) nargs) nil)) {}]
         refuse (fn [& msg] (throw (IllegalArgumentException. (apply str "jolt.gpu: " msg))))]
+    (doseq [k (remove (set (map first shapes)) (range (count given)))]
+      (when (and (buffer? (given k)) (not (contiguous? (given k))))
+        (refuse (names k) " is flat, and this view's elements are not next to each other; name its shape in the kernel, ^floats ["
+                (names k) " ...], or copy it")))
     (first
      (reduce (fn [[args from] [k ext d want]]
                (cond

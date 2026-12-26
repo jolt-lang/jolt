@@ -29,7 +29,10 @@
   a kernel, on its vectors, and are written out in place.
 
   Shapes that do not fit raise IllegalArgumentException, or do not compile in a
-  kernel. The elementwise functions take buffers of any one shape."
+  kernel. The elementwise functions take buffers of any one shape, and views with
+  gaps (gpu/col, gpu/trans) of up to three dimensions.
+
+  jolt.gpu.linalg solves systems of equations with these."
   (:require [jolt.gpu :as gpu]
             [jolt.native :refer [defnative]]
             [jolt.native.ast :as ast]))
@@ -103,20 +106,74 @@
 
 ;; --- level 3: matrix by matrix --------------------------------------------------------
 
+(defmacro ^:private tiles
+  "The kernel for the cells of c := alpha a b (+ beta c) that fall in whole
+  h x w tiles. An iteration computes a tile, whose rows share what they read of b
+  and whose columns what they read of a: h + w reads for h * w products."
+  [h w beta?]
+  (let [cells (for [r (range h) q (range w)] [r q])
+        [a b c n k m alpha beta ti tj i j p s x y]
+        (map gensym '[a b c n k m alpha beta ti tj i j p s x y])
+        floats (fn [v] (with-meta v {:tag 'floats}))
+        nth-nth (fn [v [r q]] (list `nth (list `nth v r) q))]
+    `(fn [~alpha ~a ~b ~beta ~c]
+       (gpu/kernel [~(floats [a n k]) ~(floats [b k m]) ~(floats [c n m])
+                    ~(with-meta alpha {:tag 'float}) ~(with-meta beta {:tag 'float})]
+                   [~ti (quot ~n ~h) ~tj (quot ~m ~w)]
+         (let [~i (* ~h ~ti) ~j (* ~w ~tj)
+               ~s (loop [~p 0 ~s ~(vec (repeat h (vec (repeat w 0.0))))]
+                    (if (< ~p ~k)
+                      (let [~x ~(mapv (fn [r] `(aget ~a (+ ~i ~r) ~p)) (range h))
+                            ~y ~(mapv (fn [q] `(aget ~b ~p (+ ~j ~q))) (range w))]
+                        (recur (inc ~p)
+                               ~(mapv (fn [r] (mapv (fn [q] `(+ ~(nth-nth s [r q]) (* (nth ~x ~r) (nth ~y ~q)))) (range w)))
+                                      (range h))))
+                      ~s))]
+           ~@(for [[r q :as cell] cells]
+               `(aset ~c (+ ~i ~r) (+ ~j ~q)
+                      ~(if beta?
+                         `(+ (* ~beta (aget ~c (+ ~i ~r) (+ ~j ~q))) (* ~alpha ~(nth-nth s cell)))
+                         `(* ~alpha ~(nth-nth s cell))))))))))
+
+;; 4 by 4 keeps 16 sums and 8 factors in registers, which any GPU has room for.
+;; bench/gpu_mm.clj times other sizes
+(def ^:private tile 4)
+(def ^:private tiles-over (tiles 4 4 false))
+(def ^:private tiles-onto (tiles 4 4 true))
+(def ^:private cells-over (tiles 1 1 false))
+(def ^:private cells-onto (tiles 1 1 true))
+
+(defn- with-buffers
+  "f of xs with the vectors among them made buffers, which are closed after it: a
+  batch keeps their memory until its kernels are done."
+  [xs f]
+  (let [made (volatile! [])]
+    (try (apply f (mapv #(if (gpu/buffer? %) % (let [b (gpu/buffer :float %)] (vswap! made conj b) b)) xs))
+         (finally (run! (fn [b] (.close ^java.io.Closeable b)) @made)))))
+
 (defn mm!
   "c := alpha a b + beta c, the matrix product; alpha is 1 and beta 0 if left out."
   ([a b c] (mm! 1.0 a b 0.0 c))
   ([alpha a b c] (mm! alpha a b 0.0 c))
   ([alpha a b beta c]
-   (if (zero? beta)
-     (gpu/kernel [^floats [a n k] ^floats [b k m] ^floats [c n m] ^float alpha] [i n j m]
-       (aset c i j (* alpha (loop [p 0 s 0.0]
-                              (if (< p k) (recur (inc p) (+ s (* (aget a i p) (aget b p j)))) s)))))
-     (gpu/kernel [^floats [a n k] ^floats [b k m] ^floats [c n m] ^float alpha ^float beta] [i n j m]
-       (aset c i j (+ (* beta (aget c i j))
-                      (* alpha (loop [p 0 s 0.0]
-                                 (if (< p k) (recur (inc p) (+ s (* (aget a i p) (aget b p j)))) s)))))))
-   c))
+   (let [[n k :as da] (dims a) [k' m :as db] (dims b)]
+     (fit! (and (= 2 (count da) (count db)) (= k k') (= [n m] (dims c))) "mm!" a b c)
+     (when-not (gpu/buffer? c) (throw (IllegalArgumentException. "jolt.gpu.matrix: mm! writes c, so it must be a buffer")))
+     (with-buffers [a b]
+       (fn [a b]
+         (let [cells (if (zero? beta) cells-over cells-onto)
+               n' (* tile (quot n tile)) m' (* tile (quot m tile))
+               part (fn [i j h w]
+                      (when (and (pos? h) (pos? w))
+                        (cells alpha (gpu/rows a i (+ i h)) (gpu/submatrix b 0 j k w) beta (gpu/submatrix c i j h w))))]
+           (if (or (zero? n') (zero? m'))
+             (cells alpha a b beta c)
+             (gpu/batch
+              ((if (zero? beta) tiles-over tiles-onto) alpha a b beta c)
+              ;; the columns right of the tiles, then the rows below them
+              (part 0 m' n' (- m m'))
+              (part n' 0 (- n n') m))))))
+     c)))
 
 (defn mm
   "The matrix product a b, or of more from the left."
@@ -182,39 +239,62 @@
   [what & xs]
   (apply fit! (apply = (map dims xs)) what xs))
 
+(defn- dense? [x] (or (not (gpu/buffer? x)) (gpu/contiguous? x)))
+(defn- cube
+  "x, of three dimensions at most, with three."
+  [x]
+  (if (gpu/buffer? x) (gpu/__pad x 3) (nth (iterate vector x) (- 3 (count (dims x))))))
+
+(defmacro ^:private cells!
+  "For every cell of bufs, buffers of one shape, set out's to the value of expr,
+  in which a buffer's name is its element: [out expr ...]. Runs over the elements
+  in order, or, when one is a view with gaps, over three dimensions."
+  [scalars bufs sets]
+  (let [at (into {} (map (juxt identity #(gensym (name %)))) bufs)
+        outs (partition 2 sets)
+        read? (set (filter symbol? (tree-seq coll? seq (map second outs))))
+        body (fn [idx]
+               `(let [~@(mapcat (fn [b] [b `(aget ~(at b) ~@idx)]) (filter read? bufs))]
+                  ~@(for [[out expr] outs] `(aset ~(at out) ~@idx ~expr))))
+        [i j k d h w] (map gensym '[i j k d h w])
+        floats (fn [v] (with-meta v {:tag 'floats}))]
+    `(if (and ~@(map (fn [b] `(dense? ~b)) bufs))
+       (let [~@(mapcat (fn [b] [(at b) b]) bufs)]
+         (gpu/kernel [~@scalars ~@(map (comp floats at) bufs)] [~i (alength ~(at (ffirst outs)))] ~(body [i])))
+       (let [~@(mapcat (fn [b] [(at b) `(cube ~b)]) bufs)]
+         (gpu/kernel [~@scalars ~@(map (fn [b] (floats [(at b) d h w])) bufs)] [~i ~d ~j ~h ~k ~w] ~(body [i j k]))))))
+
 (defn copy!
   "y := x."
   [x y]
   (same-shape! "copy!" x y)
-  (gpu/kernel [^floats x ^floats y] [i (alength y)] (aset y i (aget x i)))
+  (cells! [] [x y] [y x])
   y)
 
 (defn fill!
   "Every element of x := v."
   [v x]
-  (gpu/kernel [^float v ^floats x] [i (alength x)] (aset x i v))
+  (cells! [^float v] [x] [x v])
   x)
 
 (defn swp!
   "Exchange the elements of x and y; answers y."
   [x y]
   (same-shape! "swp!" x y)
-  (gpu/kernel [^floats x ^floats y] [i (alength y)]
-    (let [v (aget x i)] (aset x i (aget y i)) (aset y i v)))
+  (cells! [] [x y] [x y y x])
   y)
 
 (defn scal!
   "x := alpha x."
   [alpha x]
-  (gpu/kernel [^float alpha ^floats x] [i (alength x)] (aset x i (* alpha (aget x i))))
+  (cells! [^float alpha] [x] [x (* alpha x)])
   x)
 
 (defn axpby!
   "y := alpha x + beta y."
   [alpha x beta y]
   (same-shape! "axpby!" x y)
-  (gpu/kernel [^float alpha ^floats x ^float beta ^floats y] [i (alength y)]
-    (aset y i (+ (* alpha (aget x i)) (* beta (aget y i)))))
+  (cells! [^float alpha ^float beta] [x y] [y (+ (* alpha x) (* beta y))])
   y)
 
 (defn axpy!
@@ -222,15 +302,14 @@
   ([x y] (axpy! 1.0 x y))
   ([alpha x y]
    (same-shape! "axpy!" x y)
-   (gpu/kernel [^float alpha ^floats x ^floats y] [i (alength y)]
-     (aset y i (+ (* alpha (aget x i)) (aget y i))))
+   (cells! [^float alpha] [x y] [y (+ (* alpha x) y)])
    y))
 
 (defn mul!
   "z := x times y, element by element."
   [x y z]
   (same-shape! "mul!" x y z)
-  (gpu/kernel [^floats x ^floats y ^floats z] [i (alength z)] (aset z i (* (aget x i) (aget y i))))
+  (cells! [] [x y z] [z (* x y)])
   z)
 
 (defn trans!
@@ -251,8 +330,7 @@
              (fn [[_ d] [s x]] (grid d #(times s (apply at x %)))))}
   [alpha x]
   (if (gpu/buffer? x)
-    (fresh (dims x) (fn [y] (gpu/kernel [^float alpha ^floats x ^floats y] [i (alength y)]
-                              (aset y i (* alpha (aget x i))))))
+    (fresh (dims x) (fn [y] (cells! [^float alpha] [x y] [y (* alpha x)])))
     (each #(* alpha %) x)))
 
 (defn axpy
@@ -267,8 +345,7 @@
   ([alpha x y]
    (same-shape! "axpy" x y)
    (if (on-gpu? x y)
-     (fresh (dims x) (fn [z] (gpu/kernel [^float alpha ^floats x ^floats y ^floats z] [i (alength z)]
-                               (aset z i (+ (* alpha (aget x i)) (aget y i))))))
+     (fresh (dims x) (fn [z] (cells! [^float alpha] [x y z] [z (+ (* alpha x) y)])))
      (each #(+ (* alpha %1) %2) x y))))
 
 (defn xpy
@@ -294,17 +371,26 @@
   (if (on-gpu? x y) (fresh (dims x) #(mul! x y %)) (each * x y)))
 
 (defn trans
-  "The transpose of matrix a."
+  "The transpose of matrix a. Of a buffer it is a view (gpu/trans), which copies
+  nothing and need not be closed; trans! writes one out."
   {:jolt.native/expand
    (expander "trans" (fn [a] (= 2 (count a)))
              (fn [[[n m]] [a]] (grid [m n] (fn [[j i]] (at a i j)))))}
   [a]
   (let [[n m :as d] (dims a)]
     (fit! (= 2 (count d)) "trans" a)
-    (if (gpu/buffer? a) (fresh [m n] #(trans! a %)) (mapv (fn [j] (mapv #(nth % j) a)) (range m)))))
+    (if (gpu/buffer? a) (gpu/trans a) (mapv (fn [j] (mapv #(nth % j) a)) (range m)))))
 
 ;; --- to a number ----------------------------------------------------------------------------
 ;; float additions happen in another order than on the CPU, as in gpu/fold
+
+(defn- packed
+  "f of xs with each view that has gaps copied to a buffer without them, for the
+  time of the call."
+  [xs f]
+  (let [made (volatile! [])]
+    (try (apply f (mapv #(if (dense? %) % (let [b (copy %)] (vswap! made conj b) b)) xs))
+         (finally (run! (fn [b] (.close ^java.io.Closeable b)) @made)))))
 
 (defn dot
   "The sum of x times y, element by element."
@@ -314,20 +400,20 @@
   [x y]
   (same-shape! "dot" x y)
   (if (on-gpu? x y)
-    (gpu/fold + [^floats x ^floats y] [i (alength x)] (* (aget x i) (aget y i)))
+    (packed [x y] (fn [x y] (gpu/fold + [^floats x ^floats y] [i (alength x)] (* (aget x i) (aget y i)))))
     (reduce + (flatten (each * x y)))))
 
 (defn sum
   "The sum of x's elements."
   {:jolt.native/expand (reducing "sum" identity)}
   [x]
-  (if (gpu/buffer? x) (gpu/fold + [^floats x] [i (alength x)] (aget x i)) (reduce + (flatten x))))
+  (if (gpu/buffer? x) (packed [x] (fn [x] (gpu/fold + [^floats x] [i (alength x)] (aget x i)))) (reduce + (flatten x))))
 
 (defn asum
   "The sum of the magnitudes of x's elements."
   {:jolt.native/expand (reducing "asum" #(list 'clojure.core/abs %))}
   [x]
-  (if (gpu/buffer? x) (gpu/fold + [^floats x] [i (alength x)] (abs (aget x i))) (reduce + (map abs (flatten x)))))
+  (if (gpu/buffer? x) (packed [x] (fn [x] (gpu/fold + [^floats x] [i (alength x)] (abs (aget x i))))) (reduce + (map abs (flatten x)))))
 
 (defn nrm2
   "The square root of the sum of the squares of x's elements: a vector's length,
@@ -343,7 +429,7 @@
   "The largest magnitude among x's elements; 0.0 if there are none."
   [x]
   (cond (some zero? (dims x)) 0.0
-        (gpu/buffer? x) (gpu/fold max [^floats x] [i (alength x)] (abs (aget x i)))
+        (gpu/buffer? x) (packed [x] (fn [x] (gpu/fold max [^floats x] [i (alength x)] (abs (aget x i)))))
         :else (reduce max (map abs (flatten x)))))
 
 (defn iamax
@@ -352,7 +438,8 @@
   [x]
   (let [n (reduce * (dims x)) top (amax x)
         k (cond (zero? n) 0
-                (gpu/buffer? x) (gpu/fold min [^floats x ^float top] [i (alength x)] (if (= (abs (aget x i)) top) i (alength x)))
+                (gpu/buffer? x) (packed [x] (fn [x] (gpu/fold min [^floats x ^float top] [i (alength x)]
+                                                      (if (= (abs (aget x i)) top) i (alength x)))))
                 :else (count (take-while #(not (== top (abs %))) (flatten x))))]
     (when (< k n) k)))
 ;; --- random numbers ---------------------------------------------------------------------------
@@ -374,23 +461,31 @@
         key (bit-xor (mix (bit-xor lo 0x5bd1e995)) (mix (bit-xor hi (+ k 0x3c6ef372))))]
     (bit-shift-right (mix (bit-xor (mix (bit-xor i key)) (mix (bit-xor key 0x1b873593)))) 8)))
 
+(defn- filled
+  "x, once f has filled it, or a buffer to copy to it when x is a view with gaps."
+  [x f]
+  (if (dense? x)
+    (f x)
+    (with-open [y (apply gpu/buffer :float (gpu/shape x))] (f y) (copy! y x)))
+  x)
+
 (defn rand-uniform!
   "Fill x with random numbers from lower (0 if left out) up to upper (1). The same
   seed, a long, gives the same numbers. For simulations, not for secrets."
   ([seed x] (rand-uniform! seed 0.0 1.0 x))
   ([seed lower upper x]
-   (gpu/kernel [^long seed ^float lower ^float upper ^floats x] [i (alength x)]
-     (aset x i (+ lower (* (- upper lower) (/ (double (rand24 seed 0 i)) 16777216.0)))))
-   x))
+   (filled x (fn [x]
+               (gpu/kernel [^long seed ^float lower ^float upper ^floats x] [i (alength x)]
+                 (aset x i (+ lower (* (- upper lower) (/ (double (rand24 seed 0 i)) 16777216.0)))))))))
 
 (defn rand-normal!
   "Fill x with normally distributed random numbers, of mean mu (0 if left out) and
   standard deviation sigma (1). The same seed gives the same numbers."
   ([seed x] (rand-normal! seed 0.0 1.0 x))
   ([seed mu sigma x]
-   (gpu/kernel [^long seed ^float mu ^float sigma ^floats x] [i (alength x)]
-     ;; Box and Muller's: the radius from a number above 0, the angle from another
-     (let [r (Math/sqrt (* -2.0 (Math/log (/ (double (inc (rand24 seed 1 i))) 16777216.0))))
-           t (* 6.283185307179586 (/ (double (rand24 seed 2 i)) 16777216.0))]
-       (aset x i (+ mu (* sigma (* r (Math/cos t)))))))
-   x))
+   (filled x (fn [x]
+               (gpu/kernel [^long seed ^float mu ^float sigma ^floats x] [i (alength x)]
+                 ;; Box and Muller's: the radius from a number above 0, the angle from another
+                 (let [r (Math/sqrt (* -2.0 (Math/log (/ (double (inc (rand24 seed 1 i))) 16777216.0))))
+                       t (* 6.283185307179586 (/ (double (rand24 seed 2 i)) 16777216.0))]
+                   (aset x i (+ mu (* sigma (* r (Math/cos t)))))))))))

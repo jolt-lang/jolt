@@ -10,6 +10,7 @@
   (:require [clojure.string :as str]
             [clojure.java.shell :as sh]
             [jolt.gpu :as gpu]
+            [jolt.gpu.linalg :as la]
             [jolt.gpu.matrix :as m]
             [jolt.ffi]
             [jolt.gpu.spirv :as spirv]
@@ -231,6 +232,13 @@
       [[:long [[1 0 0] [1 0 0] [2 0 0]]]] [nil [[1 1 1 1 2 3 2 4 6]]])
 (runs "a stride of a dimension" (compile! "pairs" '[^longs [a h w] ^long n] '[i n j w] '(do (aset a (* 2 i) j i) (aset a (inc (* 2 i)) j (- i))))
       [[:long [[9 9] [9 9] [9 9] [9 9]]] 2] [nil [[0 0 0 0 1 1 -1 -1]]])
+;; an index the analysis knows nothing of is checked in the fast copy too
+(def gather (compile! "gather" '[^longs [p n] ^longs [a n k] ^longs [b n k]] '[i n j k] '(aset b i j (aget a (aget p i) j))))
+(check= "gather keeps one bounds check" 1 (count (re-seq #"FAIL\(1" (:msl (:fast gather)))))
+(runs "gather" gather [[:long [2 0 1]] [:long [[1 2] [3 4] [5 6]]] [:long (vec (repeat 3 [0 0]))]]
+      [nil [[2 0 1] [1 2 3 4 5 6] [5 6 1 2 3 4]]])
+(runs "gather from outside" gather [[:long [0 -1]] [:long [[1 2] [3 4]]] [:long [[0 0] [0 0]]]]
+      (refused? 'ArrayIndexOutOfBoundsException #"Index -1 out of bounds for length 2"))
 (runs "a stride past the extent" (compile! "pairs 2" '[^longs [a h] ^long n] '[i n] '(aset a (* 2 i) i))
       [[:long [9 9 9]] 3] (refused? 'ArrayIndexOutOfBoundsException #"Index 4 out of bounds for length 3"))
 (runs "constant extents" (compile! "constant extents" '[^floats [r 2 2] ^longs [o n]] '[i n] '(aset o i (long (+ (aget r 1 0) (alength r) n))))
@@ -456,6 +464,17 @@
 (check= "mm of vectors" [[7 8] [16 17]] (m/mm pa pb))
 (check= "mm of vectors, three" [[15 15] [33 33]] (m/mm pa pb [[1 1] [1 1]]))
 (check= "mm that does not fit" '[IllegalArgumentException "jolt.gpu.matrix: mm cannot take 2x3 and 2x3"] (thrown #(m/mm pa pa)))
+;; jolt.gpu.linalg on vectors, in doubles
+(check= "sv" [0.8 1.4] (mapv #(/ (Math/round (* 1e12 %)) 1e12) (la/sv [[2 1] [1 3]] [3 5])))
+(check= "sv that must exchange rows" [[3.0 1.0] [2.0 5.0]] (la/sv [[0 1] [1 0]] [[2 5] [3 1]]))
+(check= "det" [-1.0 0.0 24.0] [(la/det [[0 1] [1 0]]) (la/det [[1 2] [2 4]]) (la/det [[2 9 9] [0 3 9] [0 0 4]])])
+(check= "tri" [[0.0 1.0] [0.5 0.0]] (la/tri [[0 2] [1 0]]))
+(check= "tri of Cholesky factors" [[0.25 0.0] [0.0 1.0]] (la/tri (la/ptrf [[4 0] [0 1]])))
+(check= "trsv" [[1.0 1.0] [1.0 1.0]] [(la/trsv :lower [[2 9] [1 3]] [2 4]) (la/trsv :upper [[2 1] [9 3]] [3 3])])
+(check= "ls" true (near? [1.0 2.0] (la/ls [[1 0] [1 1] [1 2]] [1 3 5]) 1e-12))
+(check= "linalg refuses" '[ArithmeticException ArithmeticException ArithmeticException IllegalArgumentException IllegalArgumentException IllegalArgumentException IllegalArgumentException]
+        (mapv (comp first thrown) [#(la/sv [[1 2] [2 4]] [1 2]) #(la/ptrf [[1 2] [2 1]]) #(la/ls [[1 2] [2 4] [3 6]] [1 2 3])
+                                   #(la/sv [[1 2]] [1]) #(la/sv [[1 2] [3 4]] [1 2 3]) #(la/ls [[1 2 3]] [1]) #(la/trsv :left [[1]] [1])]))
 (when device?
   (letfn [(v [x] (if (gpu/buffer? x) (try (gpu/->vec x) (finally (.close ^java.io.Closeable x))) x))
           (dbl [x] (if (coll? x) (mapv dbl x) (double x)))]
@@ -520,6 +539,96 @@
                           (list 'let ['r form] (cons 'do (map-indexed (fn [n p] (list 'aset 'o (list '+ (list '* (count paths) 'i) n)
                                                                                       (reduce (fn [f i] (list 'nth f i)) 'r p))) paths)))))]
         (runs (pr-str form) k [[:float (count paths)]] [nil [(mapv double (if (coll? want) (flatten want) [want]))]])))
+    ;; views with gaps
+    (with-open [a (gpu/buffer :float [[1 2 3 4] [5 6 7 8] [9 10 11 12]])]
+      (check= "views with gaps" [[2.0 6.0 10.0] [[6.0 7.0] [10.0 11.0]] [1.0 6.0 11.0] [[1.0 5.0 9.0] [2.0 6.0 10.0] [3.0 7.0 11.0] [4.0 8.0 12.0]] [2.0 6.0 10.0] [[7.0 11.0]]]
+              (mapv gpu/->vec [(gpu/col a 1) (gpu/submatrix a 1 1 2 2) (gpu/diagonal a) (gpu/trans a) (gpu/row (gpu/trans a) 1)
+                               (gpu/rows (gpu/trans (gpu/submatrix a 1 1 2 2)) 1 2)]))
+      (check= "which are contiguous" [true true true false false false false true]
+              (mapv gpu/contiguous? [a (gpu/rows a 1 3) (gpu/submatrix a 1 0 2 4) (gpu/submatrix a 0 0 2 2) (gpu/col a 0) (gpu/diagonal a) (gpu/trans a)
+                                     (gpu/submatrix a 1 1 1 2)]))
+      (check= "views outside" (repeat 4 'IndexOutOfBoundsException)
+              (mapv (comp first thrown) [#(gpu/col a 4) #(gpu/submatrix a 0 3 1 2) #(gpu/submatrix a 2 0 2 1) #(gpu/submatrix a 0 -1 1 1)]))
+      (check= "a column as a flat parameter, and reshaped" (repeat 2 'IllegalArgumentException)
+              (mapv (comp first thrown) [#(let [c (gpu/col a 0)] (gpu/fold + [^floats c] [i (alength c)] (aget c i))) #(gpu/reshape (gpu/col a 0) 3 1)]))
+      ;; b := a; column 1 += 2 column 0; column 3 := column 3 times column 2; row 2 filled
+      (check= "elementwise on views" [[1.0 4.0 3.0 12.0] [5.0 16.0 7.0 56.0] [-1.0 -1.0 -1.0 -1.0]]
+              (with-open [b (m/copy a)]
+                (m/axpy! 2 (gpu/col a 0) (gpu/col b 1))
+                (m/mul! (gpu/col a 3) (gpu/col a 2) (gpu/col b 3))
+                (m/fill! -1 (gpu/row b 2))
+                (gpu/->vec b)))
+      (check= "a vector onto a column" [[11.0 2.0] [25.0 6.0] [39.0 10.0]]
+              (with-open [b (m/copy (gpu/submatrix a 0 0 3 2))] (m/axpy! [10 20 30] (gpu/col b 0)) (gpu/->vec b)))
+      (check= "to a number on views" [18.0 18.0 107.0 10.0 2]
+              [(m/sum (gpu/col a 1)) (m/asum (gpu/col a 1)) (m/dot (gpu/col a 0) (gpu/col a 0)) (m/amax (gpu/col a 1)) (m/iamax (gpu/col a 1))])
+      (check= "mv!, rk! and trans! on views" [[[0.0 38.0] [0.0 98.0] [0.0 158.0]] [[2.0 8.0 14.0] [10.0 36.0 62.0] [18.0 64.0 110.0]]]
+              (with-open [b (m/copy (gpu/submatrix a 0 0 3 3)) y (gpu/buffer :float 3 2) t (gpu/buffer :float 3 3)]
+                (m/mv! b [2 3 10] (gpu/col y 1))
+                (m/trans! (gpu/trans b) t)
+                (m/rk! 1 (gpu/col b 0) (gpu/diagonal b) t)
+                [(gpu/->vec y) (gpu/->vec t)]))
+      (check= "random numbers in a column are those of a flat buffer" [true true]
+              (with-open [y (gpu/buffer :float 3 2) z (gpu/buffer :float 3)]
+                (mapv (fn [f] (f 7 z) (f 7 (gpu/col y 1)) (= (vec (gpu/read z)) (vec (gpu/read (gpu/col y 1))))) [m/rand-uniform! m/rand-normal!])))
+      (check= "swp! two columns" [[2.0 1.0 3.0 4.0] [6.0 5.0 7.0 8.0] [10.0 9.0 11.0 12.0]]
+              (with-open [b (m/copy a)] (m/swp! (gpu/col b 0) (gpu/col b 1)) (gpu/->vec b)))
+      (check= "swp! a row and a column that cross" 'IllegalArgumentException
+              (first (thrown #(m/swp! (gpu/submatrix a 0 0 1 3) (gpu/trans (gpu/submatrix a 0 0 3 1))))))
+      (check= "mm of transposes" (dbl (m/mm [[1 5 9] [2 6 10]] [[1 2] [5 6] [9 10]]))
+              (v (m/mm (gpu/trans (gpu/submatrix a 0 0 3 2)) (gpu/submatrix a 0 0 3 2))))
+      (check= "write! to a view" [[0.0 0.0 3.0 4.0] [0.0 0.0 7.0 8.0] [9.0 10.0 11.0 12.0]]
+              (with-open [b (m/copy a)] (gpu/write! (gpu/submatrix b 0 0 2 2) [[0 0] [0 0]]) (gpu/->vec b)))
+      ;; whether two views meet, against their cells
+      (let [cells (fn [^jolt.gpu.Buffer b] (let [at (quot (- (:ptr (.-alloc b)) (:ptr (.-alloc ^jolt.gpu.Buffer a))) 4)]
+                                             (set (reduce (fn [os [n s]] (for [o os i (range n)] (+ o (* i s)))) [at] (map vector (gpu/shape b) (.-strides b))))))
+            part (fn [b] (let [[n m] (gpu/shape b) i (rnd n) j (rnd m)] (gpu/submatrix b i j (inc (rnd (- n i))) (inc (rnd (- m j))))))
+            some-view (fn [] (let [b (part a) b (if (zero? (rnd 2)) (gpu/trans b) b)]
+                               (case (int (rnd 5)) 0 (gpu/diagonal b) 1 (gpu/col b (rnd (second (gpu/shape b)))) 2 (gpu/row b (rnd (first (gpu/shape b)))) 3 (part b) b)))
+            pairs (repeatedly 400 (fn [] [(some-view) (some-view)]))
+            truth (map (fn [[x y]] (boolean (some (cells x) (cells y)))) pairs)]
+        (check= "views meet when they share a cell" truth (map (fn [[x y]] (boolean (#'gpu/overlap? x y))) pairs))
+        (check= "both answers came up" #{true false} (set truth))
+        (check= "a view's cells are distinct and its buffer's" true
+                (every? (fn [b] (let [cs (cells b)] (and (= (count cs) (gpu/length b)) (every? #(< -1 % 12) cs)))) (map first pairs)))))
+    ;; every way the 4 x 4 tiles can fail to cover the product
+    (doseq [[n k m] [[1 1 1] [4 1 4] [3 5 9] [4 4 5] [5 4 4] [8 3 8] [9 2 11] [7 0 6]] beta [0 2]]
+      (let [grid (fn [n m f] (vec (for [i (range n)] (vec (for [j (range m)] (f i j))))))
+            a (grid n k #(- (* 3 %1) %2)) b (grid k m #(+ %1 (* 2 %2) -3)) c (grid n m #(- %1 %2))
+            want (grid n m (fn [i j] (+ (* beta (get-in c [i j])) (* 3 (reduce + (for [p (range k)] (* (get-in a [i p]) (get-in b [p j]))))))))]
+        (with-open [ga (if (pos? k) (gpu/buffer :float a) (gpu/buffer :float n k)) gb (if (pos? k) (gpu/buffer :float b) (gpu/buffer :float k m))
+                    gc (gpu/buffer :float c)]
+          (check= (str "mm! of " n "x" k "x" m " beta " beta) (dbl want) (gpu/->vec (m/mm! 3 ga gb beta gc))))))
+    ;; jolt.gpu.linalg on the GPU: what is left over is as small as a float's error
+    (doseq [n [1 2 31 32 33 65]]
+      (with-open [a (m/rand-normal! n (gpu/buffer :float n n)) b (m/rand-uniform! 3 (gpu/buffer :float n 2)) s (m/mm a (m/trans a))
+                  tall (m/rand-normal! n (gpu/buffer :float (+ n 7) n)) y (m/rand-uniform! 5 (gpu/buffer :float (+ n 7)))]
+        (m/axpy! (vec (repeat n 1)) (gpu/diagonal s))
+        (let [small? (fn [a x b] (with-open [r (if (= 1 (count (gpu/shape x))) (m/mv a x) (m/mm a x))]
+                                   (m/axpy! -1 b r) (< (m/nrm2 r) (* 2e-6 (+ (m/nrm2 b) (* (m/nrm2 a) (m/nrm2 x)))))))]
+          (check= (str "sv, psv and trsv of " n) [true true true]
+                  [(with-open [x (la/sv a b)] (small? a x b)) (with-open [x (la/psv s b)] (small? s x b))
+                   (with-open [f (la/ptrf s) z (m/copy (gpu/col b 0)) x (la/trsv :lower (:l f) z)] (small? (:l f) x z))])
+          (check= (str "l l^T of " n) true
+                  (with-open [f (la/ptrf s) p (m/mm (:l f) (gpu/trans (:l f)))] (m/axpy! -1 s p) (< (m/nrm2 p) (* 2e-6 (m/nrm2 s)))))
+          ;; what is left of least squares is at right angles to every column
+          (check= (str "ls of " n) true
+                  (with-open [x (la/ls tall y) r (m/mv tall x)]
+                    (m/axpy! -1 y r)
+                    (with-open [z (m/mv (gpu/trans tall) r)] (< (m/nrm2 z) (* 1e-5 (m/nrm2 tall) (m/nrm2 y)))))))))
+    (with-open [a (gpu/buffer :float [[0 2] [1 0]]) one (gpu/buffer :float [[1 2] [2 4]])]
+      (check= "det and tri" [-2.0 [[0.0 1.0] [0.5 0.0]] 0.0] [(la/det a) (v (la/tri a)) (la/det one)])
+      (check= "a singular buffer" 'ArithmeticException (first (thrown #(la/sv one [1 2]))))
+      (check= "not positive definite" 'ArithmeticException (first (thrown #(la/psv a [1 2]))))
+      (check= "a right side that is the only buffer" [3.0 0.5] (with-open [b (gpu/buffer :float [1 3])] (v (la/sv [[0 2] [1 0]] b))))
+      (check= "arguments are not changed" [[0.0 2.0] [1.0 0.0]] (gpu/->vec a)))
+    ;; what la makes and closes on the way outlives a caller's batch, and kernels
+    ;; queued before a solve run before it
+    (with-open [a (gpu/buffer :float 40 40) b (gpu/buffer :float 40)]
+      (check= "sv in a batch" (vec (repeat 40 2.0))
+              (let [x (gpu/batch (m/fill! 4 (gpu/diagonal a)) (m/fill! 8 b) (la/sv a b))] (with-open [x x] (v x)))))
+    (with-open [a (gpu/buffer :float [[4 99] [2 5]]) f (la/ptrf a)]
+      (check= "ptrf reads the lower half" [[[2.0 0.0] [1.0 2.0]] [[2.0 0.0] [1.0 2.0]]] [(v (:l f)) (:l (la/ptrf [[4 99] [2 5]]))]))
     (with-open [x (gpu/buffer :float 200 500) y (gpu/buffer :float 200 500)]
       (let [mean (fn [x] (/ (m/sum x) 100000)) variance (fn [x] (- (/ (m/dot x x) 100000) (* (mean x) (mean x))))
             close? (fn [a b] (< (Math/abs (- a b)) 0.02))]

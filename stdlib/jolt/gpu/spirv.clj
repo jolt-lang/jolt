@@ -188,6 +188,8 @@
                 :index (index (first args))
                 :extent (extents (first args))
                 :len (load-field [:len (first args)])
+                :stride (load-field (into [:stride] args))
+                (:uadd :umul) (op! ({:uadd 128 :umul 132} op) :u32 (r 0) (r 1))
                 :aload (let [k (first args) e (elems k)
                              v (op! 61 (elem-type e) (elem-ptr k (r 1)) 2 (if (= e :int64) 8 4))]
                          (if (= e :int) (op! 114 :i64 v) v))

@@ -16,15 +16,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   range analysis can usually prove: a matrix multiply written this way has no
   checks left in its loop, and on a software Vulkan device runs 11 to 13x faster
   than one with its indexes flattened by hand. Extents that disagree raise before
-  anything runs. `reshape`, `row` and `rows` are views that copy nothing, `->vec`
-  answers nested vectors, and a vector may be passed for a buffer a kernel only
-  reads.
+  anything runs. `reshape`, `row`, `rows`, `col`, `submatrix`, `diagonal` and `trans`
+  are views that copy nothing, `->vec` answers nested vectors, and a vector may be
+  passed for a buffer a kernel only reads.
 - **Vector literals in kernels**: `[x y]` and `[[c (- s)] [s c]]` are small vectors
   and matrices kept in the kernel's variables. `let` takes them apart, loops carry
   them and helpers take and return them.
 - **`jolt.gpu.matrix`**: `mm`, `mv`, `rk!`, `axpy`, `scal`, `dot`, `nrm2`, `trans`,
   `rand-normal!` and others, named and ordered as in BLAS and Neanderthal. The ones
-  without a `!` also work on plain vectors, and on literals in a kernel.
+  without a `!` also work on plain vectors, and on literals in a kernel. The
+  product works in tiles of 4x4 cells, which on a software Vulkan device is 3.5 to
+  4.4x faster than a cell at a time.
+- **`jolt.gpu.linalg`** solves systems of equations: `sv` for any square matrix,
+  `psv` for a symmetric positive definite one, `ls` for least squares and `trsv` for
+  a triangle, with `trf` and `ptrf` for the LU and Cholesky factors, `trs` to solve
+  with them, `det`, and `tri` for the inverse. All take buffers or plain vectors.
+
+### Fixed
+
+- `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
+  base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
 
 ## [0.8.37] - 2026-12-25
 
