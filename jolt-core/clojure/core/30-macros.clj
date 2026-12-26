@@ -564,9 +564,14 @@
 (defn- group-by-head [items]
   ;; nil is a valid extension head (extend-protocol P ... nil (m [x] ...)).
   (reduce (fn [acc x]
-            (if (or (symbol? x) (nil? x))
-              (conj acc [x])
-              (conj (pop acc) (conj (peek acc) x))))
+            (cond
+              (or (symbol? x) (nil? x)) (conj acc [x])
+              (and (seq? x) (seq acc)) (conj (pop acc) (conj (peek acc) x))
+              ;; the reference takes any other form for a head, and fails to
+              ;; cast it to a symbol
+              :else (throw (ex-info (str "Expected a protocol or interface name in the type body, got: " (pr-str x))
+                                    {:jolt.error/kind :analyze/invalid-type-body
+                                     :jolt.error/type :analysis-error}))))
           [] items))
 
 ;; deftype, defrecord and reify read their specs as the reference's parse-impls
@@ -641,6 +646,31 @@
 (defn- type-class-file [tname]
   (str (apply str (map (fn [c] (cond (= c \-) \_ (= c \.) \/ :else c)) (str *ns*)))
        "/" (name tname)))
+
+;; The reference's validate-fields, plus the duplicate field its class loader
+;; refuses, all with the JVM's messages. Two fields of one name whose primitive
+;; hints differ have different descriptors, and the JVM loads that class.
+(defn- validate-type-fields [tname fields]
+  (let [fail (fn [msg]
+               (throw (ex-info msg {:jolt.error/kind :analyze/invalid-type-fields
+                                    :jolt.error/type :analysis-error})))]
+    (when-not (vector? fields)
+      (fail "No fields vector given."))
+    (when (some (quote #{__meta __hash __hasheq __extmap}) fields)
+      (fail "The names in #{__hash __meta __hasheq __extmap} cannot be used as field names for types or records."))
+    (let [non-syms (filter (fn [f] (not (symbol? f))) fields)]
+      (when (seq non-syms)
+        (fail (apply str "defrecord and deftype fields must be symbols, " (str *ns*) "." (name tname)
+                     " had: " (interpose ", " non-syms)))))
+    (reduce (fn [seen f]
+              (let [d (method-type-descriptor (:tag (meta f)))
+                    d (if (= 1 (count d)) d (method-type-descriptor nil))
+                    k [(name f) d]]
+                (when (contains? seen k)
+                  (fail (str "Duplicate field name \"" (name f) "\" with signature \"" d
+                             "\" in class file " (type-class-file tname))))
+                (conj seen k)))
+            #{} fields)))
 
 ;; clojure.core/maybe-destructured, for deftype/defrecord method params: a param
 ;; that is not a symbol becomes a gensym, destructured in a let the caller wraps
@@ -881,7 +911,7 @@
 (defn- this-typed [inst tname] (vary-meta inst assoc :jolt/this-type (str *ns* "." (name tname))))
 (defn- deftype-method-clause [tname fields mplace spec]
   ;; fresh-name each _ param so two _ params don't collide on the
-  ;; field binds / live-read instance (see defrecord's mk-clause).
+  ;; field binds / live-read instance (see defrecord-method-clause).
   (let [raw (mapv (fn [p] (if (= p (quote _)) (gensym "_p") p)) (nth spec 1))
         dp (destructured-params raw)
         argv (nth dp 0)
@@ -964,6 +994,7 @@
 (defmacro deftype [tname fields & body]
   ;; strip ^meta off the type name and fields, so (name …) sees a bare symbol.
   (let [tname (strip-with-meta-form tname)
+        _ (validate-type-fields tname fields)
         fields (map strip-with-meta-form fields)
         arrow (symbol (str "->" (name tname)))
         ;; a seq of field keywords; spliced into a vector LITERAL below ([~@…]) so
@@ -1435,53 +1466,52 @@
       `(with-meta ~instance ~m)
       instance)))
 
+;; One clause of a defrecord method, as DATA (see deftype), from its spec. `this`
+;; is hinted with the record type so the inference reads its fields bare-index.
+;; Unlike a hint a user writes, this one is a proof -- dispatch only reaches the
+;; method with an instance of the record -- and :jolt/proven says so (analyzer
+;; parse-params). The body sees the record fields, bound from the instance (the
+;; method's first param), matching Clojure's defrecord method scope.
+(defn- defrecord-method-clause [name-sym fields spec]
+  ;; rename each _ parameter to a fresh symbol so two _ params (the common
+  ;; (m [_ _] …) on a 1-arg protocol method) don't collide — the field binds read
+  ;; (get this :field) off the FIRST param, which an ignored second _ would
+  ;; otherwise shadow.
+  (let [raw (mapv (fn [p] (if (= p (quote _)) (gensym "_p") p)) (nth spec 1))
+        dp (destructured-params raw)
+        argv (nth dp 0)
+        dlets (nth dp 1)
+        inst (first argv)
+        hinted (assoc argv 0 (vary-meta (this-typed inst name-sym) assoc :tag (name name-sym) :jolt/proven true))
+        ;; a method param shadows a same-named field (Clojure semantics), so
+        ;; don't rebind a field the param provides — including a name a
+        ;; destructured param binds, whose let sits inside the field binds.
+        pnames (set (map name (concat argv (mapcat pattern-syms dlets))))
+        used (body-sym-names (drop 2 spec))
+        binds (vec (mapcat (fn [f] [(field-local f) `(get ~inst ~(keyword (name f)))])
+                           (remove (fn [f] (or (contains? pnames (name f))
+                                               (and used (not (contains? used (name f))))))
+                                   fields)))
+        mbody (drop 2 spec)
+        mbody (if (seq dlets) (list (list* 'clojure.core/let dlets mbody)) mbody)
+        mbody (underscore-rebind (nth spec 1) raw mbody)]
+    (list* hinted (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
+
 (defmacro defrecord [name-sym fields & body]
-  (let [tn (name name-sym)
+  (let [_ (validate-type-fields name-sym fields)
+        tn (name name-sym)
         arrow (symbol (str "->" tn))
         mapf (symbol (str "map->" tn))
         m (fresh-sym)
-        ;; each method body sees the record fields, bound from the instance (the
-        ;; method's first param), matching Clojure's defrecord method scope. vec the
-        ;; spliced binding seq so ~@ splices its elements, not the lazy-seq itself.
         ;; inline impls register for dispatch but are NOT extenders of the
         ;; protocol (the JVM compiles them into the class) — register-inline-method,
         ;; not extend-type.
-        ;; one clause from a spec; `this` is hinted with the record type so the
-        ;; inference reads its fields bare-index. Unlike a hint a user writes, this
-        ;; one is a proof -- dispatch only reaches the method with an instance of
-        ;; the record -- and :jolt/proven says so (analyzer parse-params).
-        ;; Clause as DATA (see deftype).
-        mk-clause (fn [spec]
-                    ;; rename each _ parameter to a fresh symbol so two _ params
-                    ;; (the common (m [_ _] …) on a 1-arg protocol method) don't
-                    ;; collide — the field binds read (get this :field) off the
-                    ;; FIRST param, which an ignored second _ would otherwise shadow.
-                    (let [raw (mapv (fn [p] (if (= p (quote _)) (gensym "_p") p)) (nth spec 1))
-                          dp (destructured-params raw)
-                          argv (nth dp 0)
-                          dlets (nth dp 1)
-                          inst (first argv)
-                          hinted (assoc argv 0 (vary-meta (this-typed inst name-sym) assoc :tag (name name-sym) :jolt/proven true))
-                          ;; a method param shadows a same-named field (Clojure
-                          ;; semantics), so don't rebind a field the param provides —
-                          ;; including a name a destructured param binds, whose let
-                          ;; sits inside the field binds.
-                          pnames (set (map name (concat argv (mapcat pattern-syms dlets))))
-                          used (body-sym-names (drop 2 spec))
-                          binds (vec (mapcat (fn [f] [(field-local f) `(get ~inst ~(keyword (name f)))])
-                                             (remove (fn [f] (or (contains? pnames (name f))
-                                                                 (and used (not (contains? used (name f))))))
-                                                     fields)))
-                          mbody (drop 2 spec)
-                          mbody (if (seq dlets) (list (list* 'clojure.core/let dlets mbody)) mbody)
-                          mbody (underscore-rebind (nth spec 1) raw mbody)]
-                      (list* hinted (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
         groups (impl-groups (drop-type-opts body))
         field-methods (prim-field-methods (map strip-with-meta-form fields) (mapcat rest groups)
                                           record-nullary-methods)
         ;; merge clauses by name across protocols into one multi-arity fn (see
         ;; deftype's by-name).
-        by-name (reduce-kv (fn [m nm specs] (assoc m nm (mapv mk-clause specs)))
+        by-name (reduce-kv (fn [m nm specs] (assoc m nm (mapv (fn [spec] (defrecord-method-clause name-sym fields spec)) specs)))
                            {} (merge-method-specs (type-class-file name-sym) (mapcat rest groups)))]
     `(do
        ;; deftype already defines ->name (= the ctor); no (name. …) interop needed,

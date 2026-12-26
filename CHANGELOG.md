@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A malformed `deftype` or `defrecord` says what is wrong with it.** A docstring
+  before the fields failed with `Can't pop empty vector`; it is now `No fields
+  vector given.`, as on the JVM. A list or nil for the fields, a field that is not
+  a symbol, a field declared twice and the reserved names (`__meta`, `__hash`,
+  `__hasheq`, `__extmap`) used to be accepted and are refused with the JVM's
+  messages. A string, a vector or a method where a protocol name belongs is named
+  in the error, in `reify` too (#2477).
+
 ## [0.8.37] - 2026-12-25
 
 `jolt.gpu` runs numeric kernels on the GPU. `jolt script` compiles hot functions

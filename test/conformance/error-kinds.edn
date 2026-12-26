@@ -101,6 +101,16 @@
   name, argument count and parameter type hints, in one protocol or across two.
   The JVM refuses the class with a ClassFormatError; the message is its."
 
+ :analyze/invalid-type-body
+ "A `deftype`, `defrecord` or `reify` body with a form where a protocol or
+  interface name belongs: a string, a vector, or a method before any protocol
+  name. The message shows the form."
+
+ :analyze/invalid-type-fields
+ "A `deftype` or `defrecord` whose fields are not a vector (a docstring there,
+  say), hold something other than a symbol, use a reserved name or declare one
+  field twice. The messages are the JVM's."
+
  :analyze/invalid-if
  "An `if` with fewer than two or more than three arguments."
 
