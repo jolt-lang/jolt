@@ -9,6 +9,9 @@
                        (= static? (:static? %)))
                  (:methods class))))
 
+(defn signature-arities [method]
+  (vec (sort (distinct (map #(count (:params %)) (:signatures method))))))
+
 (def inv (jolt.host/java-api-inventory))
 
 (deftest canonical-java-runtime-inventory
@@ -39,6 +42,22 @@
     (is (true? (:varargs (method-entry (class-entry inv "java.lang.String") "format" true))))
     (is (= :signature (:precision (method-entry (class-entry inv "java.lang.Math") "abs" true))))
     (is (seq (:signatures (method-entry (class-entry inv "java.lang.Math") "abs" true)))))
+  (testing "method precision accounts for every finite exported arity"
+    (let [method (method-entry (class-entry inv "java.lang.String") "toLowerCase" false)]
+      (is (= [0 1] (:arities method)))
+      (is (= [0] (signature-arities method)))
+      (is (= :mixed (:precision method))))
+    (let [method (method-entry (class-entry inv "java.lang.Integer") "parseInt" true)]
+      (is (= [1 2 4] (:arities method)))
+      (is (= [1 2] (signature-arities method)))
+      (is (= :mixed (:precision method))))
+    (let [method (method-entry (class-entry inv "java.math.BigDecimal") "abs" false)]
+      (is (= [0 1] (:arities method)))
+      (is (= [1] (signature-arities method)))
+      (is (= :mixed (:precision method))))
+    (let [method (method-entry (class-entry inv "java.lang.String") "charAt" false)]
+      (is (= :arity (:precision method)))
+      (is (= [] (signature-arities method)))))
   (testing "generation is deterministic"
     (is (= inv (jolt.host/java-api-inventory)))))
 
