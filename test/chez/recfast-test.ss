@@ -68,6 +68,102 @@
 (no-arm-claims "conj" jolt-conj1-arms)
 (no-arm-claims "get" jolt-get-arms)
 
+;; A deftype's empty? needs just the ordinary seq fallback. The collection
+;; marker (cons) must not cause a second dispatch or a shortcut via count.
+(evv "(deftype Bag [items calls]
+        clojure.lang.IPersistentCollection
+        (cons [this x] (swap! items conj x) this)
+        (count [_] (throw (Exception. \"unexpected count\")))
+        (equiv [_ other] (= @items @(.-items ^Bag other)))
+        clojure.lang.Seqable
+        (seq [_] (swap! calls inc) (seq @items))
+        Object (equals [_ other] false))")
+(ok "a collection deftype uses the empty? fallback"
+    (let ((b (evv "(Bag. (atom []) (atom 0))")))
+      (not (exists (lambda (arm) ((car arm) b)) jolt-empty-arms))))
+(is "empty? asks seq once per call and equiv takes precedence over equals"
+    "[true true false false 2]"
+    "(let [calls (atom 0) a (Bag. (atom []) calls) b (Bag. (atom []) calls)
+           empty-before (empty? a) equal-before (= a b)]
+       (conj a 1)
+       [empty-before equal-before (empty? a) (= a b) @calls])")
+(is "a custom equals runs on each probe, including after a change"
+    "[:hit :miss 2]"
+    "(do (deftype Probe [id calls]
+           Object
+           (equals [_ other] (swap! calls inc) (= @id @(.-id ^Probe other))))
+         (let [id (atom 1) calls (atom 0) m {(Probe. id calls) :hit}
+               k (Probe. (atom 1) calls) before (get m k)]
+           (reset! id 2)
+           [before (get m k :miss) @calls]))")
+(is "a same-named protocol method still reports an arity error"
+    ":arity"
+    "(do (defprotocol OddEquality (equiv [x]))
+         (deftype Odd [x] OddEquality (equiv [_] x))
+         (try (= (Odd. 1) (Odd. 2)) (catch clojure.lang.ArityException _ :arity)))")
+
+(is "mutable hasheq runs on every call, before hashCode, with int narrowing"
+    "[1 -1 2]"
+    "(do (deftype ChangingHash [v calls]
+           Object (hashCode [_] 42)
+           clojure.lang.IHashEq (hasheq [_] (swap! calls inc) @v))
+         (let [v (atom 1) calls (atom 0) x (ChangingHash. v calls) a (hash x)]
+           (reset! v 4294967295)
+           [a (hash x) @calls]))")
+(is "stack, assoc and seq see the current receiver, with seq before iterator"
+    "[1 2 3 true nil]"
+    "(do (deftype Stack [v]
+           clojure.lang.IPersistentStack
+           (peek [_] (peek @v))
+           (pop [this] (swap! v pop) this)
+           clojure.lang.Associative
+           (assoc [this k value] (swap! v assoc k value) this)
+           clojure.lang.Seqable (seq [_] (seq @v))
+           java.lang.Iterable (iterator [_] (throw (Exception. \"unexpected iterator\"))))
+         (let [a (Stack. (atom [1])) b (Stack. (atom [2]))]
+           [(peek a) (peek b) (first (seq (assoc a 0 3))) (empty? (pop a)) (peek a)]))")
+(is "same-named methods of other arities take normal invocation errors"
+    "[:arity :arity :arity]"
+    "(do (deftype Wrong [] Object (hashCode [_ y] y)
+           clojure.lang.IPersistentStack (peek [_ y] y)
+           clojure.lang.Associative (assoc [_] nil))
+         (let [x (Wrong.)]
+           [(try (hash x) (catch clojure.lang.ArityException _ :arity))
+            (try (peek x) (catch clojure.lang.ArityException _ :arity))
+            (try (assoc x :a 1) (catch clojure.lang.ArityException _ :arity))]))")
+(is "array map probes preserve identity, receiver order, mixed keys and transient lookup"
+    "[:a :b [:a :b]]"
+    "(do (deftype Seen [id calls]
+           Object (equals [_ o] (swap! calls conj id) (= id (.-id ^Seen o))))
+         (let [calls (atom []) a (Seen. :a calls) b (Seen. :b calls)
+               m (array-map :k 0 a :a b :b)]
+           (reset! calls [])
+           [(get m a) (get (transient m) (Seen. :b calls)) @calls]))")
+(is "array map comparisons observe an extension by the preceding comparison"
+    ":second"
+    "(do (deftype ChangingEq [enabled]
+           Object (equals [_ o]
+                    (when @enabled
+                      (extend-type ChangingEq clojure.lang.IPersistentCollection
+                        (equiv [_ x] true)))
+                    false))
+         (let [on (atom false)
+               m (array-map (ChangingEq. on) :first (ChangingEq. on) :second)]
+           (reset! on true)
+           (get m (ChangingEq. on))))")
+(let ((arms jolt-seq-arms) (x (evv "(Stack. (atom [1]))")))
+  (register-seq-arm! (lambda (o) (eq? x o)) (lambda (o) jolt-nil))
+  (ok "a later seq arm still overrides a declared seq" (jolt-nil? (jolt-seq x)))
+  (set! jolt-seq-arms arms))
+(is "an extension invalidates both cached descriptors"
+    "[1 2 3 4]"
+    "(do (deftype StackA [] clojure.lang.IPersistentStack (peek [_] 1))
+         (deftype StackB [] clojure.lang.IPersistentStack (peek [_] 2))
+         (let [a (StackA.) b (StackB.) x (peek a) y (peek b)]
+           (extend-type StackA clojure.lang.IPersistentStack (peek [_] 3))
+           (extend-type StackB clojure.lang.IPersistentStack (peek [_] 4))
+           [x y (peek a) (peek b)]))")
+
 ;; --- each op answers what the walk did ----------------------------------------
 (is "count" "3" "(count (->P 1 2 3))")
 (is "count with ext" "4" "(count (assoc (->P 1 2 3) :w 4))")

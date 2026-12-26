@@ -663,7 +663,7 @@
 ;; 1, while the variadic arity's real fixed count is 2 — and calling it with one
 ;; real argument plus a box would bind b to the box and r to nil.
 (define-record-type lazy-rest (fields seq) (nongenerative jolt-lazy-rest-v1))
-;; Written on every variadic closure creation and read by jolt-apply, from
+;; Consulted on variadic closure creation and by jolt-apply, from
 ;; whatever threads the program runs — and a Chez hashtable is not thread-safe.
 ;; An unsynchronized write racing a read corrupts the table's internals (a weak
 ;; table's resize relinks the cells a reader is walking), and the damage shows
@@ -671,7 +671,7 @@
 ;; naming this table. Both sides take the lock.
 ;;
 ;; The lock is sa-with-spin-lock, a CAS word with interrupts off (hasheq.ss's
-;; proc-hasheq-lock pattern), not a mutex: the section is one table operation,
+;; proc-hasheq-lock pattern), not a mutex: the section is at most two table operations,
 ;; and a mutex through jolt-with-mutex cost 35 ns of a 45 ns lookup, paid by every
 ;; apply and every variadic closure made.
 (define variadic-fixed-arity-tbl (make-weak-eq-hashtable))
@@ -680,6 +680,18 @@
   (syntax-rules () ((_ e) (sa-with-spin-lock variadic-tbl-mu e))))
 (define (jolt-register-variadic! v proc)
   (with-variadic-tbl (hashtable-set! variadic-fixed-arity-tbl proc v))
+  proc)
+;; A compiled variadic literal always binds the same number of fixed
+;; parameters. All its closures share one code object, even when they
+;; capture different values. Keep just that weak key, not a weak entry per
+;; closure. Interpreter wrappers and native procedures can share code but
+;; differ in arity or how they consume rest arguments: those keep using
+;; jolt-register-variadic! above.
+(define (jolt-register-variadic-literal! v proc)
+  (let ((key (or (sa-procedure-code proc) proc)))
+    (with-variadic-tbl
+      (unless (eqv? (hashtable-ref variadic-fixed-arity-tbl key #f) v)
+        (hashtable-set! variadic-fixed-arity-tbl key v))))
   proc)
 ;; A native factory that mints variadic closures in a hot loop (natives-seq.ss
 ;; jolt-fnil) registers its lambdas once at boot instead of each closure, by the
@@ -696,9 +708,15 @@
     (when (and nm (not (assq nm variadic-code-names)))
       (set! variadic-code-names (cons (cons nm v) variadic-code-names)))))
 (define (variadic-fixed-arity-of proc)
-  (or (with-variadic-tbl (hashtable-ref variadic-fixed-arity-tbl proc #f))
-      (let ((e (assq (sa-procedure-code-name proc) variadic-code-names)))
-        (and e (cdr e)))))
+  ;; A finite arity mask rules out a rest parameter. Its negative counterpart
+  ;; does not tell us the fixed count, so consult the registration as before.
+  (and (negative? (procedure-arity-mask proc))
+       (or (with-variadic-tbl
+             (or (hashtable-ref variadic-fixed-arity-tbl proc #f)
+                 (let ((code (sa-procedure-code proc)))
+                   (and code (hashtable-ref variadic-fixed-arity-tbl code #f)))))
+           (let ((e (assq (sa-procedure-code-name proc) variadic-code-names)))
+             (and e (cdr e))))))
 ;; The rest binding emitted for every variadic arity. A boxed rest is the seq
 ;; itself; anything else is the ordinary Chez rest list.
 (define (jolt-rest-seq xs)
@@ -3753,7 +3771,15 @@
          (if (and p (not (jolt-nil? (cdr p))))
              (begin
                (seq-step (cdr p))
-               (apply f (append (car p) (list (make-lazy-rest (cdr p))))))
+               ;; The common fixed prefixes can pass the box directly without
+               ;; copying the peeled list to append one argument.
+               (let ((r (make-lazy-rest (cdr p))) (xs (car p)))
+                 (case v
+                   ((0) (f r))
+                   ((1) (f (car xs) r))
+                   ((2) (f (car xs) (cadr xs) r))
+                   ((3) (f (car xs) (cadr xs) (caddr xs) r))
+                   (else (apply f (append xs (list r)))))))
              (apply-proc-eager f fixed tail))))
       ((procedure? f) (apply-proc-eager f fixed tail))
       ;; apply of nil reaches IFn.applyTo on a null reference
