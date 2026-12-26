@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with them, `det`, and `tri` for the inverse. All take buffers or plain vectors.
   On an M1 Max `sv` solves 1000 equations in 0.42 s, and in 7 s on plain vectors.
 
+### Changed
+
+- **`gpu/read` and `gpu/read-into!` are up to 22x faster on Vulkan** where the
+  driver maps the device's memory uncached, as RADV does on an integrated Radeon:
+  128 MB takes 27 ms instead of 582 ms. The device copies what is read into
+  memory the CPU caches. Kernels run at the same speed.
+
 ### Fixed
 
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative

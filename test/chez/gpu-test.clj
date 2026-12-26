@@ -14,6 +14,7 @@
             [jolt.gpu.matrix :as m]
             [jolt.ffi]
             [jolt.gpu.spirv :as spirv]
+            [jolt.gpu.vulkan :as vulkan]
             [jolt.native :as native :refer [defnative]]))
 
 (def failures (atom 0))
@@ -450,6 +451,45 @@
     (check= "closed read" 'IllegalStateException (first (thrown #(gpu/read c)))))
   (doseq [n [0 1 2 3 1000 1001 65537 200001]]
     (with-open [b (gpu/buffer :int n)] (check= (str "zeroed " n) true (every? zero? (gpu/read b)))))
+  ;; memory the CPU reads slowly is read through a copy, in pieces of 4 MB. Any
+  ;; Vulkan driver's memory is taken for slow here, so a fast one runs it too
+  (when (= :vulkan (:backend (gpu/device)))
+    (with-redefs [vulkan/slow-to-read? (constantly true)]
+      (doseq [[kind n] [[:int 4095] [:int 4096] [:long 524288] [:long 524289] [:int 2500001] [:float 1048577]]]
+        (with-open [b (gpu/buffer kind n)]
+          (check= "taken for slow" true (:slow? (.-alloc b)))
+          (case kind
+            :int (gpu/kernel [^ints b] [i (alength b)] (aset b i (- i 7)))
+            :long (gpu/kernel [^longs b] [i (alength b)] (aset b i (* i 4294967297)))
+            :float (gpu/kernel [^floats b] [i (alength b)] (aset b i (* 0.5 i))))
+          (let [want (case kind :int #(- % 7) :long #(* % 4294967297) :float #(* 0.5 %))
+                same? (fn [r] (loop [i 0] (or (= i n) (and (== (want i) (aget r i)) (recur (inc i))))))
+                longer (case kind :int (int-array (+ n 2) -1) :long (long-array (+ n 2) -1) :float (float-array (+ n 2) -1))]
+            (check= (str "slow memory: read " kind " " n) true (same? (gpu/read b)))
+            (check= (str "slow memory: read-into! " kind " " n) [true -1 -1]
+                    (do (gpu/read-into! b longer) [(same? longer) (long (aget longer n)) (long (aget longer (inc n)))])))))
+      ;; a view starts inside the memory it shares, and one with gaps is read a run
+      ;; of neighbours at a time: 20 KB runs, 80 byte ones, and one of two pieces
+      (doseq [[n m] [[4 5000] [2 1100000]]]
+        (with-open [b (gpu/buffer :int n m)]
+          ;; flat: a device may refuse a grid of two dimensions this wide
+          (gpu/kernel [^ints b] [i (alength b)] (aset b i i))
+          (let [reads? (fn [v at] (let [[h w] (gpu/shape v) r (gpu/read v)]
+                                    (loop [k 0] (or (= k (* h w)) (and (= (aget r k) (at (quot k w) (rem k w))) (recur (inc k)))))))]
+            (check= (str "slow memory: views of " n "x" m) [true true true true]
+                    [(reads? (gpu/reshape (gpu/row b 1) 1 m) (fn [_ j] (+ j m)))
+                     (reads? (gpu/rows b 1 n) (fn [i j] (+ j (* (inc i) m))))
+                     (reads? (gpu/submatrix b 0 7 n (- m 9)) (fn [i j] (+ j 7 (* i m))))
+                     (reads? (gpu/trans (gpu/submatrix b 0 3 n 20)) (fn [i j] (+ i 3 (* j m))))]))))
+      ;; 7693 partial results, 60 KB
+      (with-open [b (gpu/buffer :long (range 100000))]
+        (check= "slow memory: fold" 4999950000 (gpu/fold + [^longs b] [i (alength b)] (aget b i))))
+      (check= "slow memory: reads from several threads" (repeat 6 true)
+              (mapv deref (mapv (fn [k] (future (with-open [b (gpu/buffer :long 600000)]
+                                                  (gpu/kernel [^longs b ^long k] [i (alength b)] (aset b i (+ i k)))
+                                                  (let [r (gpu/read b)]
+                                                    (loop [i 0] (or (= i 600000) (and (= (+ i k) (aget r i)) (recur (inc i)))))))))
+                                (range 6))))))
   ;; past 32768 workgroups of 64, where a Vulkan dispatch goes to a second row
   (with-open [b (gpu/buffer :int 5000000)]
     (gpu/kernel [^ints b] [i (alength b)] (aset b i i))

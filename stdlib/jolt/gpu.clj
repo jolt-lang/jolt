@@ -111,6 +111,11 @@
 ;;   :pipeline (fn [{:msl :spirv}]) -> what :submit takes as :pipeline
 ;;   :submit   (fn [block-alloc [{:pipeline :offset :buffers :grid :ndims}]])
 ;;             runs them in order, each seeing the last one's writes, and waits
+;;   :fetch    (fn [alloc from bytes f]), needed only where :alloc answers :slow?
+;;             true, memory the CPU reads slowly: calls (f cpu-address offset n)
+;;             with a fast copy of each piece in turn of the bytes starting from
+;;             byte from of alloc, or answers false when it cannot. A view's alloc
+;;             has where it starts in the whole buffer's memory under :offset
 
 (def ^:private the-device
   (delay
@@ -375,12 +380,16 @@
 
 (defn- each-run
   "Call f with where each stretch of neighbouring elements of buffer b starts, in
-  elements from its first, how many came before it, and its length."
+  elements from its first, how many came before it, and its length: one stretch
+  when b is contiguous."
   [^Buffer b f]
-  (let [shape (.-shape b) strides (.-strides b)
-        run (if (= 1 (peek strides)) (peek shape) 1)
-        dims (map vector shape strides) dims (if (= 1 (peek strides)) (butlast dims) dims)]
-    (when (pos? (.-length b))
+  (cond
+    (zero? (.-length b)) nil
+    (contiguous? b) (f 0 0 (.-length b))
+    :else
+    (let [shape (.-shape b) strides (.-strides b)
+          run (if (= 1 (peek strides)) (peek shape) 1)
+          dims (map vector shape strides) dims (if (= 1 (peek strides)) (butlast dims) dims)]
       (dorun (map-indexed (fn [k at] (f at (* k run) run))
                           (reduce (fn [os [n s]] (for [o os i (range n)] (+ o (* i s)))) [0] dims))))))
 
@@ -399,11 +408,9 @@
     (when (< (.-length b) (count arr))
       (throw (IllegalArgumentException. (str "jolt.gpu: " (count arr) " elements do not fit a buffer of " (.-length b)))))
     (using b (fn [p]
-               (if (contiguous? b)
-                 (ffi/write-array p (ctypes kind) arr)
-                 (each-run b (fn [at k n]
-                               (let [n (min n (- (count arr) k))]
-                                 (when (pos? n) (ffi/write-array p (ctypes kind) arr (* (widths kind) at) k n))))))))
+               (each-run b (fn [at k n]
+                             (let [n (min n (- (count arr) k))]
+                               (when (pos? n) (ffi/write-array p (ctypes kind) arr (* (widths kind) at) k n)))))))
     b))
 
 (defn write!
@@ -413,25 +420,36 @@
   (flush!)
   (fill-from! b xs))
 
+;; below this many bytes, reading slow memory costs less than a trip to the device
+(def ^:private fetch-min 16384)
+
+(defn- copy-out! [^Buffer b arr]
+  (let [type (ctypes (.-kind b)) width (widths (.-kind b)) {:keys [slow?] :as alloc} (.-alloc b)]
+    (using b (fn [p]
+               (each-run b (fn [at k n]
+                             (let [from (* width at) bytes (* width n)]
+                               (when-not (and slow? (>= bytes fetch-min)
+                                              ((:fetch @the-device) alloc from bytes
+                                               (fn [q offset size] (ffi/read-into! q type arr 0 (+ k (quot offset width)) (quot size width)))))
+                                 (ffi/read-into! p type arr from k n))))))))
+  arr)
+
 (defn read-into!
   "Copy buffer b into arr, an array of the buffer's length at least. Answers arr."
   [^Buffer b arr]
   (flush!)
   (when (< (count arr) (.-length b))
     (throw (IllegalArgumentException. (str "jolt.gpu: a buffer of " (.-length b) " does not fit an array of " (count arr)))))
-  (if (contiguous? b)
-    (using b (fn [p] (ffi/read-into! p (ctypes (.-kind b)) arr 0 0 (.-length b))))
-    (using b (fn [p] (each-run b (fn [at k n] (ffi/read-into! p (ctypes (.-kind b)) arr (* (widths (.-kind b)) at) k n))))))
-  arr)
+  (copy-out! b arr))
 
 (defn read
   "A fresh float-array, int-array or long-array with buffer b's elements. Inside a
   batch, the kernels before it run first."
   [^Buffer b]
   (flush!)
-  (if (contiguous? b)
-    (using b (fn [p] (ffi/read-array p (ctypes (.-kind b)) (.-length b))))
-    (read-into! b (case (.-kind b) :float (float-array (.-length b)) :int (int-array (.-length b)) :long (long-array (.-length b))))))
+  (if (or (:slow? (.-alloc b)) (not (contiguous? b)))
+    (copy-out! b (case (.-kind b) :float (float-array (.-length b)) :int (int-array (.-length b)) :long (long-array (.-length b))))
+    (using b (fn [p] (ffi/read-array p (ctypes (.-kind b)) (.-length b))))))
 
 (defn ->vec
   "Buffer b's elements as nested vectors of its shape."
