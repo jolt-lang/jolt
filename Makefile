@@ -1439,10 +1439,12 @@ nativebuild: testbin
 
 # GPU kernels (stdlib/jolt/gpu): what must not compile, valid SPIR-V (where
 # spirv-val is installed), and, on a machine with Metal or a Vulkan 1.2 driver,
-# every kernel's answers against native regions and plain Clojure. Without a
+# every kernel's answers against native regions and plain Clojure, then random
+# kernels over random views against a model of the buffer's cells. Without a
 # device the rows that need one are skipped; GPU_REQUIRE=1 makes that a failure.
 gpu: mirlib
 	@bin/jolt run test/chez/gpu-test.clj
+	@bin/jolt run test/chez/gpu-views-test.clj
 
 # A jolt build binary runs its kernels as jolt run does.
 gpubuild: testbin

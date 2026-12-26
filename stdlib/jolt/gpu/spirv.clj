@@ -135,6 +135,12 @@
           _ (do (emit! 54 (type! :void) main 0 mtype) (emit! 248 entry-label))
           var-ids (into {} (for [[_ n t] vars]
                              (let [pt (pointer! Function t) id (id!)] (emit! 59 pt id Function) [n [id t]])))
+          ;; what is read from an array the kernel also writes goes through a
+          ;; variable of its type. MoltenVK puts the read where its value is used,
+          ;; which may be after a store to that cell; a variable it reads at once
+          value-type (fn [k] (if (= :float (elems k)) :f32 :i64))
+          read-vars (into {} (for [t (sort (distinct (map value-type (filter writes (keys elems)))))]
+                               (let [id (id!)] (emit! 59 (pointer! Function t) id Function) [t id])))
           block (let [pp (pointer! 9 block-ptr) a (id!) b (id!)]
                   (emit! 65 pp a push (const! :u32 0))
                   (emit! 61 block-ptr b a)
@@ -188,9 +194,14 @@
                 :index (index (first args))
                 :extent (extents (first args))
                 :len (load-field [:len (first args)])
+                :stride (load-field (into [:stride] args))
+                (:uadd :umul) (op! ({:uadd 128 :umul 132} op) :u32 (r 0) (r 1))
                 :aload (let [k (first args) e (elems k)
-                             v (op! 61 (elem-type e) (elem-ptr k (r 1)) 2 (if (= e :int64) 8 4))]
-                         (if (= e :int) (op! 114 :i64 v) v))
+                             v (op! 61 (elem-type e) (elem-ptr k (r 1)) 2 (if (= e :int64) 8 4))
+                             v (if (= e :int) (op! 114 :i64 v) v)]
+                         (if (contains? writes k)
+                           (let [held (read-vars t)] (emit! 62 held v) (op! 61 t held))
+                           v))
                 (:fadd :fsub :fmul :fdiv) (float-op! (binary op) (r 0) (r 1))
                 (:shl :shr :ushr :iadd :isub :imul :idiv :iand :ior :ixor) (op! (binary op) :i64 (r 0) (r 1))
                 (:ilt :ile :igt :ige :ieq :ine :uge :flt :fle :fgt :fge :feq :fne :and :or :beq :bne)
