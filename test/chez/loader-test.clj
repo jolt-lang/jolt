@@ -247,6 +247,27 @@
             (= "Could not locate scriptns__init.class, scriptns.clj or scriptns.cljc on classpath."
                (ex-message e)))))
 
+;; --- (13) docstrings keep brace-shaped source examples as text --------------
+;; The odd-shaped `{count * step}` is string data, not a map for the reader. The
+;; same file exercises case's short boolean chain during a namespace compile.
+(spit (str root "/brace_doc.clj")
+      (str "(ns brace-doc\n"
+           "  \"A namespace example: `{count * step}`.\")\n"
+           "(defn classify\n"
+           "  \"A function example: `{count * step}`; booleans still dispatch.\"\n"
+           "  [x]\n"
+           "  (case x true :true false :false :other))\n"
+           "(def answers (mapv classify [true false nil :x]))\n"))
+(require 'brace-doc)
+(chk "file-case: true and false constants match during a namespace compile"
+     (= [:true :false :other :other] (vof 'brace-doc 'answers)))
+(chk "docstring-braces: the namespace docstring is preserved"
+     (= "A namespace example: `{count * step}`."
+        (:doc (meta (find-ns 'brace-doc)))))
+(chk "docstring-braces: the function docstring is preserved"
+     (= "A function example: `{count * step}`; booleans still dispatch."
+        (:doc (meta (ns-resolve 'brace-doc 'classify)))))
+
 (if (empty? @failures)
   (println "LOADER OK")
   (doseq [f @failures] (println "FAIL:" f)))
