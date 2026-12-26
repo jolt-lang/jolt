@@ -50,7 +50,7 @@
 ;; order below matters and the interrupt state does not: commit under pm, release,
 ;; then switch.
 
-(ns jolt.io-poller
+(ns ^{:jolt.api/internal true} jolt.io-poller
   (:require [jolt.ffi :as ffi]
             [jolt.socket.native :as native]
             [clojure.string :as str]))

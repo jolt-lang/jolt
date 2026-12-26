@@ -1,4 +1,4 @@
-(ns jolt.native.ast
+(ns ^{:jolt.api/internal true} jolt.native.ast
   "Analyzer for native regions: a Clojure-subset body plus its typed bindings in,
   a typed IR tree out. Every node carries :op, :type and a unique :id, so the
   ownership pass (jolt.native.memory) can name the value each node produces the

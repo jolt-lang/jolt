@@ -2,7 +2,7 @@
 ;;   src/Memory.hs, Copyright (c) Erik Svedäng and contributors.
 ;;   Apache License 2.0 (licenses/Apache-2.0.txt).
 
-(ns jolt.native.memory
+(ns ^{:jolt.api/internal true} jolt.native.memory
   "Ownership checking for native regions, ported from Carp's Memory.hs.
 
   The state is the set of live owned values (Carp's memStateDeleters), each

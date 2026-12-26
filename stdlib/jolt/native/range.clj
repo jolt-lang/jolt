@@ -1,4 +1,4 @@
-(ns jolt.native.range
+(ns ^{:jolt.api/internal true} jolt.native.range
   "Range facts for a checked region: which long arithmetic cannot overflow, which
   index already fits an int, and which array access is in bounds, so the C
   emitter can leave those checks out of a fast copy of the function.

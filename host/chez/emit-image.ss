@@ -797,6 +797,7 @@
           (cons "clojure.pprint" "stdlib/clojure/pprint.clj")
           (cons "clojure.repl" "stdlib/clojure/repl.clj")
           (cons "clojure.main" "stdlib/clojure/main.clj")
+          (cons "jolt.host" "stdlib/jolt/host.clj")
           ;; LAST: the generated :doc/:arglists shards fill what the sources
           ;; above did not declare, for every image ns (tools/gen-core-docs.sh).
           ;; 90-docs defines attach-core-doc-meta!, so it leads; the generator
