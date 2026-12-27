@@ -96,14 +96,15 @@
          (mapv (fn [[_ candidates]]
                  (first (sort-by (juxt :root-order :ext-order :path) candidates)))))))
 
-(defn- source-map [m]
+(defn- source-map [m root]
   (cond-> {}
     (:file m) (assoc :file (:file m))
+    (and root (:file m)) (assoc :repo-file (str root "/" (:file m)))
     (:line m) (assoc :line (:line m))))
 
-(defn- var-entry [[sym var]]
+(defn- var-entry [root [sym var]]
   (let [m (meta var)
-        source (source-map m)]
+        source (source-map m root)]
     (cond-> {:name (str sym)
              :macro (boolean (:macro m))
              :dynamic (boolean (:dynamic m))}
@@ -111,12 +112,12 @@
       (:arglists m) (assoc :arglists (:arglists m))
       (seq source) (assoc :source source))))
 
-(defn- namespace-entry [{:keys [name ns-symbol ns-meta path line]}]
+(defn- namespace-entry [{:keys [name ns-symbol ns-meta root path line]}]
   (let [m (merge ns-meta (meta (find-ns ns-symbol)))
         vars (->> (ns-publics ns-symbol)
                   (filter #(public-var? m (val %)))
                   (sort-by (comp str key))
-                  (mapv var-entry))]
+                  (mapv #(var-entry root %)))]
     (cond-> {:name name :vars vars}
       (:doc m) (assoc :doc (:doc m))
       path (assoc :source (cond-> {:file path}
