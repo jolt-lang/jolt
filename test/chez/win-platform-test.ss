@@ -958,6 +958,23 @@
               (string-append "C:\\x" (apply string-append (make-list 130 "\\.")) "\\file")))
       (same "off Windows a long path is passed as it is" (wide long) long)))
 
+;; --- os.arch --------------------------------------------------------------------
+;; The spelling is a function of what the adapter answers, so the rows for a
+;; machine no gate runs on are pinned here. OpenJDK's own names, from its build's
+;; OPENJDK_TARGET_CPU_OSARCH.
+(for-each
+  (lambda (r)
+    (same (format "os.arch ~s" (car r)) (apply sys-os-arch-for (car r)) (cdr r)))
+  '(((arm64 "arm64" "tarm64osx") . "aarch64")
+    ((arm64 "iPhone18,1" "tpb64l") . "aarch64")
+    ((x86-64 "x86_64" "ta6le") . "amd64")
+    ((i386 "i686" "ti3le") . "x86")
+    ((other "riscv64" "trv64le") . "riscv64")
+    ((other "riscv64" "tpb64l") . "riscv64")
+    ((other "loongarch64" "tla64le") . "loongarch64")
+    ((other "armv7l" "tarm32le") . "arm")
+    ((other #f "tpb64l") . "tpb64l")))
+
 ;; --- the running executable, asked of Windows -----------------------------------
 ;; A built jolt.exe re-invokes itself (babashka.tasks/jolt, the natives builder)
 ;; through this. It answered #f on Windows, so a task fell back to `jolt` on PATH.

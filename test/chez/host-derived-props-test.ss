@@ -45,6 +45,10 @@
 (row "ta6le"     'linux   'x86-64 'little)
 (row "arm64le"   'linux   'arm64  'little)
 (row "i3le"      'linux   'i386   'little)
+;; LoongArch's tag contains "a6", and answered x86-64. It and RISC-V have no
+;; symbol of their own: sa-machine-name carries the name.
+(row "tla64le"   'linux   'other  'little)
+(row "trv64le"   'linux   'other  'little)
 (row "a6ob"      'linux   'x86-64 #f)   ; unrecognized OS still degrades to linux
 
 ;; iOS is Darwin, and its tags say so without saying "osx". Chez has four of
@@ -120,6 +124,19 @@
   '(("iPhone18,1" . #t) ("iPad16,3" . #t) ("iPod9,1" . #t) ("AppleTV14,1" . #t)
     ("arm64" . #f) ("x86_64" . #f) ("" . #f) (#f . #f)))
 (ok "this host is not an iOS device" (not (sa-ios-device?)))
+;; Where a pb tag leaves the architecture to uname, a model name has to answer it
+;; too, or os.arch is the tag.
+(for-each
+  (lambda (r)
+    (ok (format "uname machine ~s -> arch ~a" (car r) (cdr r))
+        (eq? (sa-arch-name->symbol (car r)) (cdr r))))
+  '(("iPhone18,1" . arm64) ("iPad16,3" . arm64) ("arm64" . arm64)
+    ("x86_64" . x86-64) ("riscv64" . #f) (#f . #f)))
+
+;; os.arch reports this where sa-arch is 'other, so it has to be a name here.
+(ok (format "the machine has a name (~s)" (sa-machine-name))
+    (or (eq? (sa-os-family) 'windows)
+        (and (string? (sa-machine-name)) (> (string-length (sa-machine-name)) 0))))
 
 ;; A pb build resolves all three, which is the end state #796 and #798 are
 ;; between them for: nothing about a bytecode tag may leave a property unknown

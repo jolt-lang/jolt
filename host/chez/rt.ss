@@ -468,11 +468,12 @@
 ;;
 ;; The boot thread keeps the normal path, exit handlers and all, including the
 ;; stdout/stderr flush cli-core installs as one. Any other thread flushes those
-;; same two ports by hand and calls libc _exit. _exit rather than exit: the C exit
-;; runs atexit handlers and flushes C stdio from a thread the C runtime is not
-;; expecting it from, and jolt's buffered output is Chez's, not stdio's, so the
-;; handlers buy nothing here and can deadlock. Skipping the unwind is right on its
-;; own terms too — the JVM does not run finally blocks on System.exit either.
+;; same two ports by hand and calls jolt-c-exit. In a built binary that is the
+;; jolt_exe_end every main ends in too (stub/jolt_exe.h): C stdio is flushed and
+;; the C exit handlers are not run. Where a binary has none (script mode,
+;; Windows, a library in a host's process) it is libc's _exit, which flushes
+;; nothing: jolt's own output is Chez's, not stdio's. Skipping the unwind is right
+;; on its own terms too — the JVM does not run finally blocks on System.exit either.
 ;;
 ;; The shutdown hooks and deleteOnExit paths run first on that path too, as the
 ;; JVM runs them for System.exit from any thread: the boot thread's exit reaches
@@ -487,7 +488,9 @@
 ;; on. Nothing depends on the hard path existing, so a host without _exit degrades
 ;; rather than failing to boot.
 (define jolt-boot-thread-id (get-thread-id))
-(define jolt-c-exit (jolt-foreign-proc-safe "_exit" '(int) 'void))
+(define jolt-c-exit
+  (or (jolt-foreign-proc-safe "jolt_exe_end" '(int) 'void)
+      (jolt-foreign-proc-safe "_exit" '(int) 'void)))
 (define jolt-exit-shutdown-runner (box #f))
 (define (jolt-exit-process code)
   (if (or (eqv? (get-thread-id) jolt-boot-thread-id) (not jolt-c-exit))

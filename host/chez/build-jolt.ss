@@ -235,6 +235,7 @@
         (\"csv/libz.a\" \"jolt_libz_a\" \"jolt_libz_a_len\")
         (\"stub/launcher.c\" \"jolt_launcher_c\" \"jolt_launcher_c_len\")
         (\"host/chez/stub/jolt_zlib.h\" \"jolt_zlib_h\" \"jolt_zlib_h_len\")
+        (\"host/chez/stub/jolt_exe.h\" \"jolt_exe_h\" \"jolt_exe_h_len\")
         (\"host/chez/stub/jolt_code_region.h\" \"jolt_code_region_h\" \"jolt_code_region_h_len\")
         (\"host/chez/stub/jolt_host_faults.h\" \"jolt_host_faults_h\" \"jolt_host_faults_h_len\")))))
 
@@ -1007,13 +1008,13 @@
           (jb-empty-c-array header sym))))
   '("lz4" "z"))
 (jb-c-array "host/chez/stub/launcher.c" (string-append jb-build "/launcherc_data.h") "jolt_launcher_c")
-;; The zlib registration header, for the C files `jolt build` generates or
-;; relinks from this binary with no checkout on disk (build.ss
-;; bld-write-zlib-header!).
+;; The stub headers, for the C files `jolt build` generates or relinks from this
+;; binary with no checkout on disk (build.ss bld-write-stub-headers!): the zlib
+;; registration, an executable's start and end, and the library stub's code
+;; region and host fault handling.
 (jb-c-array "host/chez/stub/jolt_zlib.h" (string-append jb-build "/joltzlibh_data.h") "jolt_zlib_h")
-;; The library stub's code-region header (build.ss bld-write-code-region-header!).
+(jb-c-array "host/chez/stub/jolt_exe.h" (string-append jb-build "/joltexeh_data.h") "jolt_exe_h")
 (jb-c-array "host/chez/stub/jolt_code_region.h" (string-append jb-build "/joltcoderegionh_data.h") "jolt_code_region_h")
-;; The library stub's host-fault header (build.ss bld-write-host-faults-header!).
 (jb-c-array "host/chez/stub/jolt_host_faults.h" (string-append jb-build "/jolthostfaultsh_data.h") "jolt_host_faults_h")
 ;; The embedded stdlib fasl blob (one concatenated .so per install-owned ns).
 ;; jb-emit-stdlib-fasls! wrote it during flat.ss emission; it is absent only when
@@ -1084,7 +1085,7 @@
   (put-string mc
     (string-append
       "#include \"scheme.h\"\n"
-      "#include \"jolt_zlib.h\"\n"
+      "#include \"jolt_exe.h\"\n"
       "#include \"boot_data.h\"\n"
       "#include \"petite_data.h\"\n"
       "#include \"scheme_data.h\"\n"
@@ -1095,6 +1096,7 @@
       "#include \"z_data.h\"\n"
       "#include \"launcherc_data.h\"\n"
       "#include \"joltzlibh_data.h\"\n"
+      "#include \"joltexeh_data.h\"\n"
       "#include \"joltcoderegionh_data.h\"\n"
       "#include \"jolthostfaultsh_data.h\"\n"
       "#include \"stdlib_fasls_data.h\"\n"
@@ -1106,9 +1108,10 @@
       (bld-boot-prefetch-call)
       "  Sscheme_init(0);\n"
       "  Sregister_boot_file_bytes(\"jolt\", (void *)jolt_boot, jolt_boot_len);\n"
-      "  Sbuild_heap(0, jolt_register_zlib);\n"
+      "  Sbuild_heap(0, jolt_exe_init);\n"
       "  int status = Sscheme_start(argc, (const char **)argv);\n"
-      "  Sscheme_deinit();\n  return status;\n}\n"))
+      "  Sscheme_deinit();\n"
+      "  jolt_exe_end(status);\n}\n"))
   (close-port mc))
 
 ;; -rdynamic puts the embedded jolt_* boot/stub symbols in the dynamic symbol

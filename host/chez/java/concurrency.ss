@@ -6408,7 +6408,7 @@
         (unless enq (jolt-invoke thunk))
         jolt-nil)))
 
-;; (exit …) rather than calling _exit: the exit handler runs the hooks, so ^C
+;; (exit …) rather than calling jolt-c-exit: the exit handler runs the hooks, so ^C
 ;; while parked reaches exactly the same cleanup every other exit path does.
 ;; 130 = 128+SIGINT, the status a shell reports for a process killed by ^C and
 ;; what the shutdown watcher exits with — the two ^C paths must not disagree on
@@ -7106,9 +7106,8 @@
        (let ((sig (sa-foreign-ref 'int sigbuf 0)))
          (and (jolt-watched-signal? sig) sig))))
 ;; The watcher cannot leave through Chez's (exit): called off the main thread it
-;; never returns. It has already run the hooks and flushed by then, so _exit is
-;; the whole of what is left to do.
-(define c-underscore-exit (jolt-foreign-proc-safe "_exit" '(int) 'void))
+;; never returns. It has already run the hooks and flushed by then, so jolt-c-exit
+;; (rt.ss) is the whole of what is left to do.
 
 ;; ^C during a REPL evaluation interrupts the evaluation instead of the process.
 ;; While a target is installed here, SIGINT trips it and the process carries on;
@@ -7177,7 +7176,7 @@
 ;; flag).
 (define (jolt-arm-shutdown!)
   (jolt-install-exit-handler!)
-  (when (and jolt-sigmask-ok? jolt-shutdown-sigset c-sigwait c-underscore-exit)
+  (when (and jolt-sigmask-ok? jolt-shutdown-sigset c-sigwait jolt-c-exit)
     (let ((start? (jolt-with-mutex jolt-shutdown-mutex
                     (and (not (unbox jolt-shutdown-armed))
                          (begin (set-box! jolt-shutdown-armed #t) #t))))
@@ -7226,7 +7225,7 @@
                             (guard (_ (#t #f)) (flush-output-port (current-error-port)))
                             ;; 128+signal is the status a shell reports for a process
                             ;; killed by that signal, and what the JVM exits with here.
-                            (c-underscore-exit (+ 128 sig)))))
+                            (jolt-c-exit (+ 128 sig)))))
                     (loop))))))))) ; an error number, or 0 with no signal of ours — ask again
   jolt-nil)
 

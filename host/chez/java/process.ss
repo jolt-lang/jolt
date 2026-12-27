@@ -3545,7 +3545,7 @@
           (guard (_ (#t #f)) (flush-output-port (current-output-port)))
           (guard (_ (#t #f)) (flush-output-port (current-error-port)))
           (let ((n (jnum->exact code)))
-            (if c-underscore-exit (c-underscore-exit n) (exit n)))))))
+            (if jolt-c-exit (jolt-c-exit n) (exit n)))))))
 (register-class-statics! "java.lang.Runtime" (list (cons "getRuntime" (lambda () the-jolt-runtime))))
 
 ;; instance? and (class x) for the ProcessBuilder / Process / Redirect shims are

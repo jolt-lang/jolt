@@ -4733,22 +4733,23 @@
     (close-port p)))
 
 ;; The cc-linked executable's main: boot the C-array image and start it. Writes
-;; jolt_zlib.h beside it, which it includes.
+;; the headers it includes beside it.
 (define (bld-write-exe-main! main-c)
   (let ((mc (open-output-file main-c 'replace)))
     (put-string mc
       (string-append
-        "#include \"scheme.h\"\n#include \"jolt_zlib.h\"\n#include \"boot_data.h\"\n"
+        "#include \"scheme.h\"\n#include \"jolt_exe.h\"\n#include \"boot_data.h\"\n"
         (bld-boot-prefetch-defn)
         "int main(int argc, char *argv[]) {\n"
         (bld-boot-prefetch-call)
         "  Sscheme_init(0);\n"
         "  Sregister_boot_file_bytes(\"jolt\", (void *)jolt_boot, jolt_boot_len);\n"
-        "  Sbuild_heap(0, jolt_register_zlib);\n"
+        "  Sbuild_heap(0, jolt_exe_init);\n"
         "  int status = Sscheme_start(argc, (const char **)argv);\n"
-        "  Sscheme_deinit();\n  return status;\n}\n"))
+        "  Sscheme_deinit();\n"
+        "  jolt_exe_end(status);\n}\n"))
     (close-port mc))
-  (bld-write-zlib-header! (path-parent main-c)))
+  (bld-write-stub-headers! (path-parent main-c) bld-exe-headers))
 
 ;; Compile UNITS and make the app's boot IN THIS PROCESS from the Chez boots this
 ;; jolt carries, answering the boot to embed (the vfasl image when conversion
@@ -4855,7 +4856,7 @@
     (jolt-spill-embedded! "csv/scheme.h" h)
     (jolt-spill-embedded! "csv/libkernel.a" lk)
     (jolt-spill-embedded! "stub/launcher.c" lc)
-    (bld-write-zlib-header! builddir)
+    (bld-write-stub-headers! builddir bld-exe-headers)
     (display "jolt build: relinking launcher stub with static native libraries\n")
     (parameterize ((bld-bundled-archives archives))
       ;; bld-link-executable, not bld-system: the kernel spilled just above is
@@ -4989,29 +4990,23 @@
           ((char=? (string-ref p i) #\/) (substring p (fx+ i 1) (string-length p)))
           (else (loop (fx- i 1))))))
 
-;; Write host/chez/stub/jolt_zlib.h into DIR, beside a generated or spilled C
-;; file that #includes it. bld-source-string reads the binary's embedded copy
-;; (build-jolt.ss registers it) and falls back to the checkout on disk.
-(define (bld-write-zlib-header! dir)
-  (let ((p (open-output-file (string-append dir "/jolt_zlib.h") 'replace)))
-    (put-string p (bld-source-string "host/chez/stub/jolt_zlib.h"))
-    (close-port p)))
-
-;; Write host/chez/stub/jolt_code_region.h into DIR, beside the library stub that
-;; #includes it: on macOS arm64 it keeps the library's code in one aligned region
-;; (jolt#1246). Embedded and read the same way as jolt_zlib.h.
-(define (bld-write-code-region-header! dir)
-  (let ((p (open-output-file (string-append dir "/jolt_code_region.h") 'replace)))
-    (put-string p (bld-source-string "host/chez/stub/jolt_code_region.h"))
-    (close-port p)))
-
-;; Write host/chez/stub/jolt_host_faults.h into DIR, beside the library stub that
-;; #includes it: it keeps a host's own SIGSEGV/SIGBUS/SIGFPE/SIGILL handling
-;; (jolt#1277). Embedded and read the same way as jolt_zlib.h.
-(define (bld-write-host-faults-header! dir)
-  (let ((p (open-output-file (string-append dir "/jolt_host_faults.h") 'replace)))
-    (put-string p (bld-source-string "host/chez/stub/jolt_host_faults.h"))
-    (close-port p)))
+;; Write the named host/chez/stub headers into DIR, beside a generated or spilled
+;; C file that #includes them. bld-source-string reads the binary's embedded copy
+;; (build-jolt.ss registers each) and falls back to the checkout on disk.
+(define (bld-write-stub-headers! dir names)
+  (for-each
+    (lambda (name)
+      (let ((p (open-output-file (string-append dir "/" name) 'replace)))
+        (put-string p (bld-source-string (string-append "host/chez/stub/" name)))
+        (close-port p)))
+    names))
+;; What an executable's main includes: its start and end, and the zlib
+;; registration under them.
+(define bld-exe-headers '("jolt_exe.h" "jolt_zlib.h"))
+;; What the library stub includes: the zlib registration; on macOS arm64, the
+;; library's code in one aligned region (jolt#1246); and a host's own
+;; SIGSEGV/SIGBUS/SIGFPE/SIGILL handling, kept (jolt#1277).
+(define bld-library-headers '("jolt_zlib.h" "jolt_code_region.h" "jolt_host_faults.h"))
 
 (define (bld-library-stub)
   (string-append
@@ -5094,9 +5089,7 @@
       (put-string p (bld-library-stub))
       (close-port p))
     (bld-clear-output! out-path)
-    (bld-write-zlib-header! builddir)
-    (bld-write-code-region-header! builddir)
-    (bld-write-host-faults-header! builddir)
+    (bld-write-stub-headers! builddir bld-library-headers)
     (bld-system (string-append
       (bld-cc) " " (bld-arch-flag) " -O2 -fPIC "
       ;; -install_name @rpath/<base> so a binary that link-edits against the dylib

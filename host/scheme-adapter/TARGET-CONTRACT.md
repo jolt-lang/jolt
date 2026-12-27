@@ -136,6 +136,10 @@ find out, never merely that its identifier did not say.
 on both. `sa-ios-device?` is for the few places where the two differ in where an
 app may write. A port that does not run there answers #f.
 
+`sa-machine-name` is what the OS calls the machine (`uname -m`). Like the tag it
+is for NAMES only: `os.arch` reports it where `sa-arch` answers `'other`. #f is
+allowed, and the tag is reported instead.
+
 ## Target-owned files
 
 The lint's allowlist may only name these; everything else routes through the
