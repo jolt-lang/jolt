@@ -32,6 +32,7 @@ taskssmoke 93
 reprobuildsmoke 92
 gcpolicy 86
 exitwait 80
+exitteardown 60
 native 75
 gpu 75
 gpubuild 90

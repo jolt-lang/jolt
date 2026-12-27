@@ -1149,8 +1149,9 @@ scriptsmoke: testbin
 exitwait: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-wait-smoke.sh
 
-# The process ends with the status it asked for while another thread is inside
-# a native library whose C exit handler tears its state down (OpenSSL's does).
+# How a process ends around native code: with the status it asked for while
+# another thread is inside a library whose C exit handler tears its state down
+# (OpenSSL's does) or holds a C stream, and with C stdio flushed on every path.
 exitteardown: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-native-teardown-smoke.sh
 
@@ -2053,11 +2054,11 @@ adaptercheck:
 	@$(CHEZ) --script host/scheme-adapter/chez.ss
 
 # The derived host properties (sa-os-family / sa-arch / sa-endian, and
-# sa-ios-device? where iOS and a Mac differ) are all
-# host logic may ask about the platform, so one wrong row is a wrong SIGCHLD,
-# LC_TIME and struct-stat offset at once. The row that broke in #796 — a
-# portable-bytecode tag, which names no OS — is only reachable from a host we do
-# not build on, so the table is pinned per tag rather than per running machine.
+# sa-ios-device? where iOS and a Mac differ) are all host logic may ask about
+# the platform, so one wrong row is a wrong SIGCHLD, LC_TIME and struct-stat
+# offset at once. The row that broke in #796 — a portable-bytecode tag, which
+# names no OS — is only reachable from a host we do not build on, so the table is
+# pinned per tag rather than per running machine.
 hostprops:
 	@$(CHEZ) --script test/chez/host-derived-props-test.ss
 

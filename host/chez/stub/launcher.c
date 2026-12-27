@@ -22,7 +22,7 @@
  * machine-type), like a native compiler.
  */
 #include "scheme.h"
-#include "jolt_zlib.h"
+#include "jolt_exe.h"
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -300,7 +300,7 @@ int main(int argc, char *argv[]) {
   }
   startup_profile_mark(startup_profile, startup_started, &startup_last,
                        "register boot payload");
-  Sbuild_heap(0, jolt_register_zlib);
+  Sbuild_heap(0, jolt_exe_init);
   /* the heap holds copies of everything; nothing points into the boot now */
   unmap_boot_region(map_base, map_len);
   startup_profile_mark(startup_profile, startup_started, &startup_last,
@@ -311,11 +311,5 @@ int main(int argc, char *argv[]) {
   Sscheme_deinit();
   startup_profile_mark(startup_profile, startup_started, &startup_last,
                        "Sscheme_deinit");
-  /* _exit, not a return into exit(): exit() runs the C exit handlers, and a
-     native library's handler frees state a still-running thread is using
-     (OpenSSL's does, and an exit during a TLS handshake died with SIGSEGV).
-     System/exit from another thread already ends this way (rt.ss). stdio is
-     the one thing exit() did that a program can see, so it is flushed here. */
-  fflush(NULL);
-  _exit(status);
+  jolt_exe_end(status);
 }
