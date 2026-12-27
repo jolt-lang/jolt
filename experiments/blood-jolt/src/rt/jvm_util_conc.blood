@@ -335,9 +335,12 @@ pub fn dispatch_date_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
     if method == "toInstant" && args.is_empty() {
         let secs = std.i64.div_floor(d.millis, 1000)
         let rem_ns = if d.sql_kind == 2u8 { d.nanos.to_i64() } else { std.i64.rem_floor(d.millis, 1000) * 1_000_000 }
+        let n32 = rem_ns.to_i32()
         let ip = store.instants.len().to_u32()
-        store.instants.push(jolt.rt.jvm_nio_util.InstantData { epoch_sec: secs, nano: rem_ns.to_i32() })
-        return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_INSTANT, jolt.rt.jvm_nio_util.JVM_KIND_INSTANT, ip))
+        store.instants.push(jolt.rt.jvm_nio_util.InstantData { epoch_sec: secs, nano: n32 })
+        let v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_INSTANT, jolt.rt.jvm_nio_util.JVM_KIND_INSTANT, ip)
+        jolt.vm.heap.set_jvm_val_identity(mut heap, v, jolt.rt.jvm_nio_util.JVM_KIND_INSTANT, "$secs:$n32", jolt.rt.jvm_nio_util.instant_hash_code(secs, n32))
+        return .Ok(v)
     }
     if method == "equals" && args.len() == 1 {
         if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, op)) {
@@ -4160,6 +4163,9 @@ pub fn dispatch_concurrent_map_method(mut heap: jolt.vm.heap.Heap, mut store: jo
     if method == "clear" && args.is_empty() { return jolt.rt.jvm_nio_util.hash_map_clear(heap, mut store, recv) }
     if method == "equals" && args.len() == 1 {
         return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, recv, args[0])))
+    }
+    if method == "hashCode" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.jvm_hash_code(heap, store, recv).to_i64()))
     }
     .Err("NoSuchMethodError: ConcurrentHashMap.$method")
 }

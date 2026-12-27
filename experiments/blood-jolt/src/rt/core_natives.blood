@@ -4697,6 +4697,45 @@ priv fn dispatch_rt_internal(
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     let nil_v = jolt.vm.value.JVal.nil()
+    if name == "apply-eq-lazy" {
+        if args.len() != 5 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "apply-eq-lazy expects 5 args")) }
+        let eq_mode = jolt.vm.value.is_truthy(args[0])
+        if !equiv_with_host(mut vm, mut rt, args[1], args[2])? {
+            return .Ok(jolt.vm.value.JVal.bool_val(!eq_mode))
+        }
+        let prev = args[2]
+        let rf = args[3]
+        while !jolt.vm.eval.is_realized_empty_seq(vm.heap, rf) {
+            let el = jolt.vm.ops.seq_first(mut vm.heap, rf)
+            if !equiv_with_host(mut vm, mut rt, prev, el)? {
+                return .Ok(jolt.vm.value.JVal.bool_val(!eq_mode))
+            }
+            prev = el
+            rf = jolt.vm.ops.seq_rest(mut vm.heap, rf)
+        }
+        let cur = args[4]
+        loop {
+            loop {
+                if !cur.is_obj() { break }
+                let cu = cur.as_obj_id().to_u64()
+                if cu >= vm.heap.objs.len() || !vm.heap.objs[cu].alive { break }
+                if vm.heap.objs[cu].obj is .LazySeq { .. } {
+                    cur = force_lazy_step_host(mut vm, mut rt, cur)?
+                } else {
+                    break
+                }
+            }
+            if jolt.vm.eval.is_realized_empty_seq(vm.heap, cur) { break }
+            let sv = jolt.vm.eval.vm_record_seq_val(mut vm, cur)
+            let el = jolt.vm.ops.seq_first(mut vm.heap, sv)
+            if !equiv_with_host(mut vm, mut rt, prev, el)? {
+                return .Ok(jolt.vm.value.JVal.bool_val(!eq_mode))
+            }
+            prev = el
+            cur = jolt.vm.ops.seq_rest(mut vm.heap, sv)
+        }
+        return .Ok(jolt.vm.value.JVal.bool_val(eq_mode))
+    }
     if name == "delay-make" {
         if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "delay expects thunk")) }
         return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Delay { fn_val: args[0], val: nil_v, err: nil_v, realized: false }))
@@ -9160,6 +9199,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core.async", "poll!", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_CHAN_POLL))
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core.async", "close!", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_CHAN_CLOSE))
     let h_alts_def = jolt.vm.eval.register_host_fn(mut vm, "__rt/alts-extract-default")
+    let _ = jolt.vm.eval.register_host_fn(mut vm, "__rt/apply-eq-lazy")
     let pb_alts = jolt.rt.seq_transduce.ProtoBuilder.new("alts!!", "clojure.core.async", 8u16)
     pb_alts.add_arity(1u16, false) // r0=ports
     pb_alts.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
@@ -9283,7 +9323,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "try-alter-meta",
         "set-var-root", "mm-parts", "mm-resolve",
         "ex-info", "push-thread-bindings", "get-thread-bindings",
-        "proto-mark-meta!", "alts-extract-default"
+        "proto-mark-meta!", "alts-extract-default", "apply-eq-lazy"
     ]
     for nm in rt_internal {
         let _ = jolt.vm.eval.register_host_fn(mut vm, "__rt/$nm")

@@ -68,7 +68,9 @@ pub fn duration_alloc(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_ut
     let (s, n) = normalize_sec_nano(secs, nano_adj)
     let pidx = store.durations.len().to_u32()
     store.durations.push(jolt.rt.jvm_nio_util.DurationData { secs: s, nanos: n })
-    jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_DURATION, jolt.rt.jvm_nio_util.JVM_KIND_DURATION, pidx)
+    let v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_DURATION, jolt.rt.jvm_nio_util.JVM_KIND_DURATION, pidx)
+    jolt.vm.heap.set_jvm_val_identity(mut heap, v, jolt.rt.jvm_nio_util.JVM_KIND_DURATION, "$s:$n", jolt.rt.jvm_nio_util.duration_hash_code(s, n))
+    v
 }
 
 pub fn duration_of_seconds(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, secs: i64, nano_adj: i64) -> jolt.vm.value.JVal {
@@ -208,7 +210,9 @@ pub fn instant_alloc(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_uti
     let (s, n) = normalize_sec_nano(epoch_sec, nano_adj)
     let pidx = store.instants.len().to_u32()
     store.instants.push(jolt.rt.jvm_nio_util.InstantData { epoch_sec: s, nano: n })
-    jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_INSTANT, jolt.rt.jvm_nio_util.JVM_KIND_INSTANT, pidx)
+    let v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_INSTANT, jolt.rt.jvm_nio_util.JVM_KIND_INSTANT, pidx)
+    jolt.vm.heap.set_jvm_val_identity(mut heap, v, jolt.rt.jvm_nio_util.JVM_KIND_INSTANT, "$s:$n", jolt.rt.jvm_nio_util.instant_hash_code(s, n))
+    v
 }
 
 pub fn instant_of_epoch_second(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, secs: i64, nano_adj: i64) -> jolt.vm.value.JVal {
@@ -2353,9 +2357,7 @@ pub fn dispatch_jvm_new(
         } else {
             return .Err("ArityException: File constructor expects 1 or 2 args")
         }
-        let pidx = store.files.len().to_u32()
-        store.files.push(move p)
-        return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE, jolt.rt.jvm_nio_util.JVM_KIND_FILE, pidx))
+        return .Ok(jolt.rt.jvm_nio_util.alloc_file_jvm_obj(mut heap, mut store, p))
     }
     if jolt.rt.jvm_classes.is_assignable_from(reg, cid, jolt.rt.jvm_classes.CLS_THROWABLE) {
         let vm_cid = jolt.rt.jvm_classes.to_var_ns_throwable_id(cid) ?? jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION
@@ -2617,6 +2619,7 @@ pub fn dispatch_jvm_method(
             if method == "clear" && args.is_empty() { return jolt.rt.jvm_nio_util.array_list_clear(heap, mut store, recv) }
             if method == "toArray" && args.is_empty() { return jolt.rt.jvm_nio_util.array_list_to_array(mut heap, mut store, recv) }
             if method == "equals" && args.len() == 1 { return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, recv, args[0]))) }
+            if method == "hashCode" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.jvm_hash_code(heap, store, recv).to_i64())) }
             return .Err("NoSuchMethodError: ArrayList.$method")
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP {
@@ -2630,6 +2633,7 @@ pub fn dispatch_jvm_method(
             if method == "values" && args.is_empty() { return jolt.rt.jvm_nio_util.hash_map_values(mut heap, mut store, recv) }
             if method == "clear" && args.is_empty() { return jolt.rt.jvm_nio_util.hash_map_clear(heap, mut store, recv) }
             if method == "equals" && args.len() == 1 { return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, recv, args[0]))) }
+            if method == "hashCode" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.jvm_hash_code(heap, store, recv).to_i64())) }
             return .Err("NoSuchMethodError: HashMap.$method")
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_SET {
@@ -2640,6 +2644,7 @@ pub fn dispatch_jvm_method(
             if method == "isEmpty" && args.is_empty() { return jolt.rt.jvm_nio_util.hash_set_is_empty(heap, store, recv) }
             if method == "clear" && args.is_empty() { return jolt.rt.jvm_nio_util.hash_set_clear(heap, mut store, recv) }
             if method == "equals" && args.len() == 1 { return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, recv, args[0]))) }
+            if method == "hashCode" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.jvm_hash_code(heap, store, recv).to_i64())) }
             return .Err("NoSuchMethodError: HashSet.$method")
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_UUID {
@@ -2647,6 +2652,7 @@ pub fn dispatch_jvm_method(
             if method == "getLeastSignificantBits" && args.is_empty() { return jolt.rt.jvm_nio_util.uuid_get_lsb(mut heap, store, recv) }
             if method == "toString" && args.is_empty() { return jolt.rt.jvm_nio_util.uuid_to_string(mut heap, store, recv) }
             if method == "equals" && args.len() == 1 { return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, recv, args[0]))) }
+            if method == "hashCode" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.jvm_hash_code(heap, store, recv).to_i64())) }
             return .Err("NoSuchMethodError: UUID.$method")
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_ATOMIC_LONG
@@ -2793,6 +2799,11 @@ pub fn dispatch_jvm_method(
             return jolt.rt.jvm_io_zip_net.dispatch_gzip_out_method(heap, mut store, pidx, method, args)
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_URI {
+            if method == "parseServerAuthority" && args.is_empty() && pidx.to_u64() < store.uris.len() {
+                if store.uris[pidx.to_u64()].host.is_some() || store.uris[pidx.to_u64()].authority.is_none() {
+                    return .Ok(recv)
+                }
+            }
             return jolt.rt.jvm_io_zip_net.dispatch_uri_method(mut heap, mut store, pidx, method, args)
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_URL {

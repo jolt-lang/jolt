@@ -1276,10 +1276,7 @@ test "jolt_rt_reg4d_h11_pure_fs_case_insensitive_jar_uri_and_uri_encoding" {
             zip_path: "data/rel archive.zip", entries: move rel_entries, dirs: move rel_dirs, dirty: false, closed: false
         })
         let rel_fid = 1u32 + rel_zidx
-        let rel_pidx = rt.jvm.paths.len().to_u32()
-        rt.jvm.paths.push("/sub.txt")
-        rt.jvm.path_fs_ids.insert(rel_pidx, rel_fid)
-        let rel_path_v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_PATH, jolt.rt.jvm_nio_util.JVM_KIND_PATH, rel_pidx)
+        let rel_path_v = jolt.rt.jvm_nio_util.alloc_path_jvm_obj(mut vm.heap, mut rt.jvm, "/sub.txt", .Some(rel_fid))
         let rel_uri = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, rel_path_v, "toUri", []))
         let rel_uri_s = expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, rel_uri, "toString", [])))
         assert rel_uri_s == "jar:file:data/rel%20archive.zip!/sub.txt"
@@ -1942,5 +1939,105 @@ test "jolt_rt_reg4i_ipv4_host_scope_gc_url_and_hashmap" {
         assert expect_i64(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, hm, "get", [ua_bad]))) == 2
         assert expect_i64(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, hm, "get", [ub_bad]))) == 3
         assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, hm, "get", [uA_bad])).is_nil()
+    }
+}
+
+priv fn eval_clj_ok_reg4j(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> jolt.vm.value.JVal {
+    let sv = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]) {
+        .Ok(v) => v
+        .Err(e) => {
+            let msg = jolt.vm.eval.throwable_message(vm.heap, e)
+            dbg("unexpected Clojure err for '$src': $msg")
+            assert false
+            jolt.vm.value.JVal.nil()
+        }
+    }
+}
+
+test "jolt_rt_reg4j_uri_equality_lazy_apply_and_jvm_colls" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        // 1. Finding #1: lazy short-circuiting of apply = and apply not= (ints, URIs, ArrayLists).
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(apply = 1 2 (cons 3 (cons 4 (lazy-seq (throw (Exception. \"tail\"))))))")) == false
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(apply = 1 1 (cons 1 (cons 2 (lazy-seq (throw (Exception. \"tail\"))))))")) == false
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(apply not= 1 2 (cons 3 (lazy-seq (throw (Exception. \"tail\")))))")) == true
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(apply = (java.net.URI. \"http://1A/x\") (java.net.URI. \"http://1a/x\") (cons (java.net.URI. \"http://1B/x\") (lazy-seq (throw (Exception. \"tail\")))))")) == false
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(apply = (doto (java.util.ArrayList.) (.add 1)) (doto (java.util.ArrayList.) (.add 2)) (lazy-seq (throw (Exception. \"tail\"))))")) == false
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(apply = (doto (java.util.ArrayList.) (.add 1)) (doto (java.util.ArrayList.) (.add 1)) (cons (doto (java.util.ArrayList.) (.add 2)) (lazy-seq (throw (Exception. \"tail\")))))")) == false
+
+        // 2. Finding #2: structural HashMap / ConcurrentHashMap / HashSet hashing and cycle-safe equality/hashing.
+        let hm_check = eval_clj_ok_reg4j(mut vm, mut rt, "(let [m1 (doto (java.util.HashMap.) (.put \"a\" 1) (.put \"b\" 2)) m2 (doto (java.util.HashMap.) (.put \"b\" 2) (.put \"a\" 1))] (and (= m1 m2) (= (.hashCode m1) (.hashCode m2)) (= (hash m1) (hash m2)) (= (hash m1) (.hashCode m1) 192)))")
+        assert expect_bool(hm_check)
+        let chm_check = eval_clj_ok_reg4j(mut vm, mut rt, "(let [m1 (doto (java.util.HashMap.) (.put \"a\" 1) (.put \"b\" 2)) c1 (doto (java.util.concurrent.ConcurrentHashMap.) (.put \"b\" 2) (.put \"a\" 1))] (and (= m1 c1) (= c1 m1) (= (.hashCode c1) 192) (= (hash c1) 192)))")
+        assert expect_bool(chm_check)
+        let hs_check = eval_clj_ok_reg4j(mut vm, mut rt, "(let [s1 (doto (java.util.HashSet.) (.add \"a\") (.add \"b\")) s2 (doto (java.util.HashSet.) (.add \"b\") (.add \"a\"))] (and (= s1 s2) (= (.hashCode s1) (.hashCode s2)) (= (hash s1) (hash s2)) (= (hash s1) (.hashCode s1) 195)))")
+        assert expect_bool(hs_check)
+        let cyc_al_self = eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (java.util.ArrayList.)] (.add a a) (and (= a a) (.equals a a) (integer? (hash a)) (integer? (.hashCode a))))")
+        assert expect_bool(cyc_al_self)
+        let cyc_al_pair = eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (java.util.ArrayList.) b (java.util.ArrayList.)] (.add a a) (.add b b) (and (= a b) (= (hash a) (hash b))))")
+        assert expect_bool(cyc_al_pair)
+        let cyc_al_neq = eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (java.util.ArrayList.) b (java.util.ArrayList.)] (.add a a) (.add a 1) (.add b b) (.add b 2) (= a b))")
+        assert !expect_bool(cyc_al_neq)
+        let cyc_hm_self = eval_clj_ok_reg4j(mut vm, mut rt, "(let [m (java.util.HashMap.)] (.put m \"self\" m) (and (= m m) (integer? (hash m)) (integer? (.hashCode m))))")
+        assert expect_bool(cyc_hm_self)
+
+        // 3. Finding #3: nested Clojure collections with URI, File, and UUID value semantics + HAMT.
+        let nested_uri = eval_clj_ok_reg4j(mut vm, mut rt, "(let [u1 (java.net.URI. \"http://1A/x\") u2 (java.net.URI. \"http://1a/x\") bad1 (java.net.URI. \"http://1_A/x\") bad2 (java.net.URI. \"http://1_a/x\")] (and (= [u1] [u2]) (not (= [bad1] [bad2])) (= :hit (get {u1 :hit} u2)) (= :b (get {bad1 :a bad2 :b} bad2)) (contains? #{u1} u2) (not (contains? #{bad1} bad2)) (= (hash [u1]) (hash [u2])) (= (hash {u1 1}) (hash {u2 1}))))")
+        assert expect_bool(nested_uri)
+        let hamt_uri = eval_clj_ok_reg4j(mut vm, mut rt, "(let [u1 (java.net.URI. \"http://1A/x\") u2 (java.net.URI. \"http://1a/x\") m (into {u1 :hamt-hit} (for [i (range 12)] [(java.net.URI. (str \"http://h\" i \".example/p\")) i]))] (= :hamt-hit (get m u2)))")
+        assert expect_bool(hamt_uri)
+        let file_uuid = eval_clj_ok_reg4j(mut vm, mut rt, "(let [f1 (java.io.File. \"/tmp/a\") f2 (java.io.File. \"/tmp/a\") id1 (java.util.UUID/fromString \"00000000-0000-0000-0000-000000000001\") id2 (java.util.UUID/fromString \"00000000-0000-0000-0000-000000000001\")] (and (= [f1] [f2]) (= :u (get {id1 :u} id2))))")
+        assert expect_bool(file_uuid)
+
+        // GC survival & sweep check on heap.jvm_val_ids.
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        let base_ids = vm.heap.jvm_val_ids.len()
+        let _unrooted_u = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://gc-check.example/x")]))
+        assert vm.heap.jvm_val_ids.len() == base_ids + 1
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert vm.heap.jvm_val_ids.len() == base_ids
+
+        let rooted_u1 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://ROOT.example/x")]))
+        let rooted_u2 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://root.example/x")]))
+        vm.heap.host_roots.push(rooted_u1)
+        vm.heap.host_roots.push(rooted_u2)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert vm.heap.jvm_val_ids.len() == base_ids + 2
+        let v1 = jolt.vm.ops.vec_from_slice(mut vm.heap, [rooted_u1])
+        let v2 = jolt.vm.ops.vec_from_slice(mut vm.heap, [rooted_u2])
+        assert jolt.vm.ops.equiv(vm.heap, v1, v2)
+        vm.heap.host_roots.truncate(vm.heap.host_roots.len() - 2)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert vm.heap.jvm_val_ids.len() == base_ids
+
+        // 4. Both pre-existing JDK URI discrepancies.
+        let auth_user_v6 = eval_clj_ok_reg4j(mut vm, mut rt, "(let [u (java.net.URI. \"http\" \"user@[fe80::1%eth0]:8080\" \"/x\" nil nil)] (and (= \"http://user@[fe80::1%25eth0]:8080/x\" (str u)) (= \"[fe80::1%25eth0]\" (.getHost u)) (= 8080 (.getPort u))))")
+        assert expect_bool(auth_user_v6)
+        let auth_bare_v6 = eval_clj_ok_reg4j(mut vm, mut rt, "(= \"http://[fe80::1%eth0]:8080/x\" (str (java.net.URI. \"http\" \"[fe80::1%eth0]:8080\" \"/x\" nil nil)))")
+        assert expect_bool(auth_bare_v6)
+        let port_max = eval_clj_ok_reg4j(mut vm, mut rt, "(= 2147483647 (.getPort (java.net.URI. \"http://[::1]:2147483647/x\")))")
+        assert expect_bool(port_max)
+        let port_lz = eval_clj_ok_reg4j(mut vm, mut rt, "(= 1 (.getPort (java.net.URI. \"http://[::1]:0000000000000000000001/x\")))")
+        assert expect_bool(port_lz)
+        let port_ov1 = eval_clj_ok_reg4j(mut vm, mut rt, "(try (java.net.URI. \"http://[::1]:99999999999/x\") false (catch java.net.URISyntaxException e (and (= \"Malformed port number\" (.getReason e)) (= 13 (.getIndex e)))))")
+        assert expect_bool(port_ov1)
+        let port_ov2 = eval_clj_ok_reg4j(mut vm, mut rt, "(try (java.net.URI. \"http://[::1]:2147483648/x\") false (catch java.net.URISyntaxException e (and (= \"Malformed port number\" (.getReason e)) (= 13 (.getIndex e)))))")
+        assert expect_bool(port_ov2)
+        let port_bad_ch = eval_clj_ok_reg4j(mut vm, mut rt, "(try (java.net.URI. \"http://[::1]:99999999999a/x\") false (catch java.net.URISyntaxException e (and (= \"Illegal character in port number\" (.getReason e)) (= 24 (.getIndex e)))))")
+        assert expect_bool(port_bad_ch)
+        let port_psa = eval_clj_ok_reg4j(mut vm, mut rt, "(try (.parseServerAuthority (java.net.URI. \"http://example.com:99999999999/x\")) false (catch java.net.URISyntaxException e (and (= \"Malformed port number\" (.getReason e)) (= 19 (.getIndex e)))))")
+        assert expect_bool(port_psa)
+        let psa_id = eval_clj_ok_reg4j(mut vm, mut rt, "(let [u (java.net.URI. \"http://example.com:80/x\")] (identical? u (.parseServerAuthority u)))")
+        assert expect_bool(psa_id)
+        let uuid_hc = eval_clj_ok_reg4j(mut vm, mut rt, "(let [id (java.util.UUID/fromString \"00000000-0000-0000-0000-000000000001\")] (= (hash id) (.hashCode id)))")
+        assert expect_bool(uuid_hc)
     }
 }

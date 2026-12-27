@@ -1752,6 +1752,24 @@ priv fn set_contains_jvm(heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: j
     }
 }
 
+priv fn jvm_obj_val_equals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
+    let ua = a.as_obj_id().to_u64()
+    let ub = b.as_obj_id().to_u64()
+    if heap.objs[ua].obj is .JvmObj { kind: ka, .. } {
+        if heap.objs[ub].obj is .JvmObj { kind: kb, .. } {
+            if ka != kb { return false }
+            let gka = jolt.vm.heap.heap_obj_gen_key(a.as_obj_id(), heap.objs[ua].gen)
+            let gkb = jolt.vm.heap.heap_obj_gen_key(b.as_obj_id(), heap.objs[ub].gen)
+            if heap.jvm_val_ids.get_view(gka) is .Some(ia) {
+                if heap.jvm_val_ids.get_view(gkb) is .Some(ib) {
+                    return ia.kind == ib.kind && ia.hash_code == ib.hash_code && ia.eq_key == ib.eq_key
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn jvm_equals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
     if a.is_float32() || b.is_float32() {
         if a.is_float32() && b.is_float32() {
@@ -1847,6 +1865,9 @@ pub fn jvm_equals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.val
         let ua = a.as_obj_id().to_u64()
         let ub = b.as_obj_id().to_u64()
         if ua < heap.objs.len() && ub < heap.objs.len() && heap.objs[ua].alive && heap.objs[ub].alive {
+            if jvm_obj_val_equals(heap, a, b) {
+                return true
+            }
             if heap.objs[ua].obj is .RecordInstance { type_id: ta, fields: fa, ext_map: ea, .. } {
                 if heap.objs[ub].obj is .RecordInstance { type_id: tb, fields: fb, ext_map: eb, .. } {
                     if ta != tb || fa.len() != fb.len() {
@@ -2119,6 +2140,9 @@ pub fn equiv_lazy(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm
         let ua = a.as_obj_id().to_u64()
         let ub = b.as_obj_id().to_u64()
         if ua < heap.objs.len() && ub < heap.objs.len() && heap.objs[ua].alive && heap.objs[ub].alive {
+            if jvm_obj_val_equals(heap, a, b) {
+                return .True
+            }
             if heap.objs[ua].obj is .RecordInstance { type_id: ta, fields: fa, ext_map: ea, .. } {
                 if heap.objs[ub].obj is .RecordInstance { type_id: tb, fields: fb, ext_map: eb, .. } {
                     if ta != tb || fa.len() != fb.len() {
@@ -2249,6 +2273,9 @@ pub fn equiv(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JV
         let ua = a.as_obj_id().to_u64()
         let ub = b.as_obj_id().to_u64()
         if ua < heap.objs.len() && ub < heap.objs.len() && heap.objs[ua].alive && heap.objs[ub].alive {
+            if jvm_obj_val_equals(heap, a, b) {
+                return true
+            }
             if heap.objs[ua].obj is .RecordInstance { type_id: ta, fields: fa, ext_map: ea, .. } {
                 if heap.objs[ub].obj is .RecordInstance { type_id: tb, fields: fb, ext_map: eb, .. } {
                     if ta != tb || fa.len() != fb.len() {
@@ -3007,6 +3034,13 @@ priv fn hasheq_impl(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, for_hamt_rou
                     hasheq_impl(heap, ext_map, for_hamt_routing)
                 }
                 return jolt.vm.intern.hash_combine(fh, ext_h)
+            }
+            .JvmObj { .. } => {
+                let gk = jolt.vm.heap.heap_obj_gen_key(v.as_obj_id(), heap.objs[u].gen)
+                if heap.jvm_val_ids.get_view(gk) is .Some(id) {
+                    return id.hash_code
+                }
+                return jolt.vm.intern.hash_int64(u.to_i64()) & 0x7fff_ffff
             }
             _ => {
                 return jolt.vm.intern.hash_int64(u.to_i64()) & 0x7fff_ffff

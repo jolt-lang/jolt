@@ -1826,6 +1826,106 @@ pub fn uri_data_equals(a: UriData, b: UriData) -> bool {
     }
 }
 
+priv fn uri_push_len_str(mut out: str, s: str) {
+    out.push("${s.len()}:")
+    out.push(s)
+}
+
+priv fn uri_push_opt_norm(mut out: str, opt: Option<str>) {
+    match opt {
+        .Some(s) => {
+            let n = uri_normalize_pct_hex_upper(s)
+            out.push("+${n.len()}:")
+            out.push(n)
+        }
+        .None => out.push("-")
+    }
+}
+
+pub fn uri_data_eq_key(d: UriData) -> str {
+    let out = ""
+    let sc = match d.scheme { .Some(s) => uri_lower_ascii(s), .None => "" }
+    uri_push_len_str(mut out, sc)
+    out.push(if d.opaque { "1" } else { "0" })
+    if d.opaque {
+        uri_push_opt_norm(mut out, d.fragment)
+        uri_push_len_str(mut out, uri_normalize_pct_hex_upper(d.ssp))
+    } else {
+        match d.host {
+            .Some(hv) => {
+                out.push("S")
+                uri_push_opt_norm(mut out, d.user_info)
+                uri_push_len_str(mut out, uri_lower_ascii(hv))
+                out.push(":${d.port}:")
+            }
+            .None => {
+                out.push("R")
+                uri_push_opt_norm(mut out, d.authority)
+            }
+        }
+        uri_push_len_str(mut out, uri_normalize_pct_hex_upper(d.path))
+        uri_push_opt_norm(mut out, d.query)
+        uri_push_opt_norm(mut out, d.fragment)
+    }
+    move out
+}
+
+@overflow(wrap)
+pub fn uuid_hash_code(msb: i64, lsb: i64) -> i32 {
+    let hilo = msb ^ lsb
+    let hu = hilo.to_u64()
+    ((hu ^ (hu >> 32u64)) & 0xffff_ffffu64).to_i32()
+}
+
+@overflow(wrap)
+pub fn duration_hash_code(secs: i64, nanos: i32) -> i32 {
+    let su = secs.to_u64()
+    let sh = ((su ^ (su >> 32u64)) & 0xffff_ffffu64).to_u32()
+    (sh + (51u32 * nanos.to_u32())).to_i32()
+}
+
+@overflow(wrap)
+pub fn instant_hash_code(epoch_sec: i64, nano: i32) -> i32 {
+    let su = epoch_sec.to_u64()
+    let sh = ((su ^ (su >> 32u64)) & 0xffff_ffffu64).to_u32()
+    (sh + (51u32 * nano.to_u32())).to_i32()
+}
+
+pub fn file_hash_code(p: str) -> i32 {
+    jolt.vm.intern.hash_utf8_as_utf16_java(p) ^ 1234321i32
+}
+
+pub fn path_hash_code(p: str, fs_opt: Option<u32>) -> i32 {
+    let h = jolt.vm.intern.hash_utf8_as_utf16_java(p)
+    let fs_tag = match fs_opt { .Some(fid) => fid.to_i32(), .None => 0i32 }
+    uri_hash_combine(h, fs_tag)
+}
+
+pub fn alloc_file_jvm_obj(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, p: str) -> jolt.vm.value.JVal {
+    let pidx = store.files.len().to_u32()
+    let h = file_hash_code(p)
+    store.files.push(p.clone())
+    let v = alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE, JVM_KIND_FILE, pidx)
+    jolt.vm.heap.set_jvm_val_identity(mut heap, v, JVM_KIND_FILE, p, h)
+    v
+}
+
+pub fn alloc_path_jvm_obj(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, p: str, fs_opt: Option<u32>) -> jolt.vm.value.JVal {
+    let pidx = store.paths.len().to_u32()
+    let h = path_hash_code(p, fs_opt)
+    let eq_key = match fs_opt {
+        .Some(fid) => {
+            store.path_fs_ids.insert(pidx, fid)
+            "+$fid:$p"
+        }
+        .None => "-:$p"
+    }
+    store.paths.push(p.clone())
+    let v = alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PATH, JVM_KIND_PATH, pidx)
+    jolt.vm.heap.set_jvm_val_identity(mut heap, v, JVM_KIND_PATH, eq_key, h)
+    v
+}
+
 pub fn uri_data_hash_code(d: UriData) -> i32 {
     let s = match d.scheme { .Some(sc) => uri_lower_ascii(sc), .None => "" }
     let h = jolt.vm.intern.hash_utf8_as_utf16_java(s)
@@ -1865,8 +1965,24 @@ pub fn uri_data_hash_code(d: UriData) -> i32 {
     h
 }
 
+priv fn visiting_contains(visiting: [u64], w: u64) -> bool {
+    for x in visiting {
+        if x == w { return true }
+    }
+    false
+}
+
+priv fn seen_pairs_contains(seen: [(u64, u64)], a: u64, b: u64) -> bool {
+    for p in seen {
+        if (p.0 == a && p.1 == b) || (p.0 == b && p.1 == a) {
+            return true
+        }
+    }
+    false
+}
+
 @overflow(wrap)
-pub fn jvm_hash_code(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> i32 {
+priv fn jvm_hash_code_rec(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal, mut visiting: Vec<u64>, depth: u32) -> i32 {
     if v.is_nil() {
         return 0
     }
@@ -1900,45 +2016,87 @@ pub fn jvm_hash_code(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.
     if get_jvm_obj(heap, v) is .Some((_, kind, pidx)) {
         if kind == JVM_KIND_UUID && pidx.to_u64() < store.uuids.len() {
             let u = store.uuids[pidx.to_u64()]
-            let hilo = u.msb ^ u.lsb
-            let hu = hilo.to_u64()
-            return ((hu ^ (hu >> 32u64)) & 0xffff_ffffu64).to_i32()
+            return uuid_hash_code(u.msb, u.lsb)
         }
         if kind == JVM_KIND_ARRAY_LIST && pidx.to_u64() < store.array_lists.len() {
-            let acc: u32 = 1
-            for item in store.array_lists[pidx.to_u64()] {
-                acc = (acc * 31u32) + jvm_hash_code(heap, store, item).to_u32()
+            if visiting_contains(visiting, v.word) || depth >= 64u32 {
+                return 0i32
             }
+            visiting.push(v.word)
+            let acc: u32 = 1u32
+            for item in store.array_lists[pidx.to_u64()] {
+                acc = (acc * 31u32) + jvm_hash_code_rec(heap, store, item, mut visiting, depth + 1u32).to_u32()
+            }
+            visiting.truncate(visiting.len() - 1)
+            return acc.to_i32()
+        }
+        if (kind == JVM_KIND_HASH_MAP || kind == JVM_KIND_CONCURRENT_MAP) && pidx.to_u64() < store.hash_maps.len() {
+            if visiting_contains(visiting, v.word) || depth >= 64u32 {
+                return 0i32
+            }
+            visiting.push(v.word)
+            let acc: u32 = 0u32
+            for bucket in store.hash_maps[pidx.to_u64()].buckets {
+                for entry in bucket {
+                    let kh = jvm_hash_code_rec(heap, store, entry.key, mut visiting, depth + 1u32).to_u32()
+                    let vh = jvm_hash_code_rec(heap, store, entry.val, mut visiting, depth + 1u32).to_u32()
+                    acc = acc + (kh ^ vh)
+                }
+            }
+            visiting.truncate(visiting.len() - 1)
+            return acc.to_i32()
+        }
+        if kind == JVM_KIND_HASH_SET && pidx.to_u64() < store.hash_sets.len() {
+            if visiting_contains(visiting, v.word) || depth >= 64u32 {
+                return 0i32
+            }
+            visiting.push(v.word)
+            let acc: u32 = 0u32
+            for bucket in store.hash_sets[pidx.to_u64()].buckets {
+                for entry in bucket {
+                    acc = acc + jvm_hash_code_rec(heap, store, entry.item, mut visiting, depth + 1u32).to_u32()
+                }
+            }
+            visiting.truncate(visiting.len() - 1)
             return acc.to_i32()
         }
         if kind == JVM_KIND_DURATION && pidx.to_u64() < store.durations.len() {
             let d = store.durations[pidx.to_u64()]
-            let su = d.secs.to_u64()
-            let sh = ((su ^ (su >> 32u64)) & 0xffff_ffffu64).to_u32()
-            return (sh + (51u32 * d.nanos.to_u32())).to_i32()
+            return duration_hash_code(d.secs, d.nanos)
         }
         if kind == JVM_KIND_INSTANT && pidx.to_u64() < store.instants.len() {
             let ins = store.instants[pidx.to_u64()]
-            let su = ins.epoch_sec.to_u64()
-            let sh = ((su ^ (su >> 32u64)) & 0xffff_ffffu64).to_u32()
-            return (sh + (51u32 * ins.nano.to_u32())).to_i32()
+            return instant_hash_code(ins.epoch_sec, ins.nano)
         }
         if kind == JVM_KIND_URI && pidx.to_u64() < store.uris.len() {
             return uri_data_hash_code(store.uris[pidx.to_u64()])
         }
         if kind == JVM_KIND_FILE && pidx.to_u64() < store.files.len() {
-            return jolt.vm.intern.hash_utf8_as_utf16_java(store.files[pidx.to_u64()]) ^ 1234321i32
+            return file_hash_code(store.files[pidx.to_u64()])
         }
         if kind == JVM_KIND_PATH && pidx.to_u64() < store.paths.len() {
-            let h = jolt.vm.intern.hash_utf8_as_utf16_java(store.paths[pidx.to_u64()])
-            let fs_tag = match store.path_fs_ids.lookup(pidx) { .Some(fid) => fid.to_i32(), .None => 0i32 }
-            return uri_hash_combine(h, fs_tag)
+            return path_hash_code(store.paths[pidx.to_u64()], store.path_fs_ids.lookup(pidx))
         }
     }
     jolt.vm.ops.hasheq_ro(heap, v)
 }
 
-pub fn jvm_obj_equals(heap: jolt.vm.heap.Heap, store: JvmStore, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
+pub fn jvm_hash_code(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> i32 {
+    let visiting: Vec<u64> = []
+    jvm_hash_code_rec(heap, store, v, mut visiting, 0u32)
+}
+
+priv fn jvm_obj_equals_rec(
+    heap: jolt.vm.heap.Heap,
+    store: JvmStore,
+    a: jolt.vm.value.JVal,
+    b: jolt.vm.value.JVal,
+    mut seen: Vec<(u64, u64)>,
+    depth: u32
+) -> bool {
+    if a.word == b.word {
+        return true
+    }
     if get_jvm_obj(heap, a) is .Some((_, ka, pa)) {
         if ka == JVM_KIND_UUID && pa.to_u64() < store.uuids.len() {
             if get_jvm_obj(heap, b) is .Some((_, kb, pb)) {
@@ -1996,29 +2154,37 @@ pub fn jvm_obj_equals(heap: jolt.vm.heap.Heap, store: JvmStore, a: jolt.vm.value
             return false
         }
         if ka == JVM_KIND_ARRAY_LIST && pa.to_u64() < store.array_lists.len() {
-            return array_list_equals(heap, store, pa, b)
+            return array_list_equals_rec(heap, store, a, pa, b, mut seen, depth)
         }
-        if ka == JVM_KIND_HASH_MAP && pa.to_u64() < store.hash_maps.len() {
-            return hash_map_equals(heap, store, pa, b)
+        if (ka == JVM_KIND_HASH_MAP || ka == JVM_KIND_CONCURRENT_MAP) && pa.to_u64() < store.hash_maps.len() {
+            return hash_map_equals_rec(heap, store, a, pa, b, mut seen, depth)
         }
         if ka == JVM_KIND_HASH_SET && pa.to_u64() < store.hash_sets.len() {
-            return hash_set_equals(heap, store, pa, b)
+            return hash_set_equals_rec(heap, store, a, pa, b, mut seen, depth)
         }
-        return a.word == b.word
+        return false
     }
     if get_jvm_obj(heap, b) is .Some((_, kb, pb)) {
         if kb == JVM_KIND_ARRAY_LIST && pb.to_u64() < store.array_lists.len() {
-            return array_list_equals(heap, store, pb, a)
+            return array_list_equals_rec(heap, store, b, pb, a, mut seen, depth)
         }
-        if kb == JVM_KIND_HASH_MAP && pb.to_u64() < store.hash_maps.len() {
-            return hash_map_equals(heap, store, pb, a)
+        if (kb == JVM_KIND_HASH_MAP || kb == JVM_KIND_CONCURRENT_MAP) && pb.to_u64() < store.hash_maps.len() {
+            return hash_map_equals_rec(heap, store, b, pb, a, mut seen, depth)
         }
         if kb == JVM_KIND_HASH_SET && pb.to_u64() < store.hash_sets.len() {
-            return hash_set_equals(heap, store, pb, a)
+            return hash_set_equals_rec(heap, store, b, pb, a, mut seen, depth)
         }
-        return a.word == b.word
+        return false
     }
     jolt.vm.ops.jvm_equals(heap, a, b)
+}
+
+pub fn jvm_obj_equals(heap: jolt.vm.heap.Heap, store: JvmStore, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
+    if a.word == b.word {
+        return true
+    }
+    let seen: Vec<(u64, u64)> = []
+    jvm_obj_equals_rec(heap, store, a, b, mut seen, 0u32)
 }
 
 // ============================================================================
@@ -4720,20 +4886,41 @@ pub fn array_list_to_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, al_
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY, JVM_KIND_OBJ_ARRAY, pidx))
 }
 
-priv fn array_list_equals(heap: jolt.vm.heap.Heap, store: JvmStore, al_idx: u32, other: jolt.vm.value.JVal) -> bool {
+priv fn array_list_equals_rec(
+    heap: jolt.vm.heap.Heap,
+    store: JvmStore,
+    al_val: jolt.vm.value.JVal,
+    al_idx: u32,
+    other: jolt.vm.value.JVal,
+    mut seen: Vec<(u64, u64)>,
+    depth: u32
+) -> bool {
+    if al_val.word == other.word {
+        return true
+    }
+    if seen_pairs_contains(seen, al_val.word, other.word) || depth >= 64u32 {
+        return true
+    }
     let u = al_idx.to_u64()
     if get_jvm_obj(heap, other) is .Some((_, okind, opidx)) {
         if okind == JVM_KIND_ARRAY_LIST && opidx.to_u64() < store.array_lists.len() {
             let ou = opidx.to_u64()
+            if u == ou {
+                return true
+            }
             if store.array_lists[u].len() != store.array_lists[ou].len() {
                 return false
             }
-            for i in 0..store.array_lists[u].len() {
-                if !jvm_obj_equals(heap, store, store.array_lists[u][i], store.array_lists[ou][i]) {
-                    return false
+            seen.push((al_val.word, other.word))
+            let res = for i in 0..store.array_lists[u].len() {
+                if !jvm_obj_equals_rec(heap, store, store.array_lists[u][i], store.array_lists[ou][i], mut seen, depth + 1u32) {
+                    break false
                 }
+            } else {
+                true
             }
-            return true
+            seen.truncate(seen.len() - 1)
+            return res
         }
         return false
     }
@@ -4746,13 +4933,17 @@ priv fn array_list_equals(heap: jolt.vm.heap.Heap, store: JvmStore, al_idx: u32,
                 if n != store.array_lists[u].len() {
                     return false
                 }
-                for i in 0..n {
+                seen.push((al_val.word, other.word))
+                let res = for i in 0..n {
                     let item = jolt.vm.ops.coll_nth(heap, other, i.to_u32()).ok() ?? jolt.vm.value.JVal.nil()
-                    if !jvm_obj_equals(heap, store, store.array_lists[u][i], item) {
-                        return false
+                    if !jvm_obj_equals_rec(heap, store, store.array_lists[u][i], item, mut seen, depth + 1u32) {
+                        break false
                     }
+                } else {
+                    true
                 }
-                return true
+                seen.truncate(seen.len() - 1)
+                return res
             }
         }
     }
@@ -4944,32 +5135,56 @@ pub fn hash_map_values(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val:
     .Ok(array_list_from_slice(mut heap, mut store, vals))
 }
 
-priv fn hash_map_equals(heap: jolt.vm.heap.Heap, store: JvmStore, hm_idx: u32, other: jolt.vm.value.JVal) -> bool {
+priv fn hash_map_equals_rec(
+    heap: jolt.vm.heap.Heap,
+    store: JvmStore,
+    hm_val: jolt.vm.value.JVal,
+    hm_idx: u32,
+    other: jolt.vm.value.JVal,
+    mut seen: Vec<(u64, u64)>,
+    depth: u32
+) -> bool {
+    if hm_val.word == other.word {
+        return true
+    }
+    if seen_pairs_contains(seen, hm_val.word, other.word) || depth >= 64u32 {
+        return true
+    }
     let u = hm_idx.to_u64()
     if get_jvm_obj(heap, other) is .Some((_, okind, opidx)) {
-        if okind == JVM_KIND_HASH_MAP && opidx.to_u64() < store.hash_maps.len() {
+        if (okind == JVM_KIND_HASH_MAP || okind == JVM_KIND_CONCURRENT_MAP) && opidx.to_u64() < store.hash_maps.len() {
             let ou = opidx.to_u64()
+            if u == ou {
+                return true
+            }
             if store.hash_maps[u].count != store.hash_maps[ou].count {
                 return false
             }
+            seen.push((hm_val.word, other.word))
+            let res = true
             for bucket in store.hash_maps[u].buckets {
                 for entry in bucket {
                     let bidx = bucket_index(entry.hash, store.hash_maps[ou].buckets.len())
                     let matched = false
                     for oe in store.hash_maps[ou].buckets[bidx] {
-                        if oe.hash == entry.hash && jvm_obj_equals(heap, store, oe.key, entry.key) {
-                            if jvm_obj_equals(heap, store, oe.val, entry.val) {
+                        if oe.hash == entry.hash && jvm_obj_equals_rec(heap, store, oe.key, entry.key, mut seen, depth + 1u32) {
+                            if jvm_obj_equals_rec(heap, store, oe.val, entry.val, mut seen, depth + 1u32) {
                                 matched = true
                             }
                             break
                         }
                     }
                     if !matched {
-                        return false
+                        res = false
+                        break
                     }
                 }
+                if !res {
+                    break
+                }
             }
-            return true
+            seen.truncate(seen.len() - 1)
+            return res
         }
         return false
     }
@@ -4981,24 +5196,31 @@ priv fn hash_map_equals(heap: jolt.vm.heap.Heap, store: JvmStore, hm_idx: u32, o
                 if jolt.vm.ops.map_count(heap, other) != store.hash_maps[u].count {
                     return false
                 }
+                seen.push((hm_val.word, other.word))
+                let res = true
                 let other_entries = jolt.vm.ops.map_entries_raw(heap, other)
                 for bucket in store.hash_maps[u].buckets {
                     for entry in bucket {
                         let matched = false
                         for pair in other_entries {
-                            if jvm_obj_equals(heap, store, pair.0, entry.key) {
-                                if jvm_obj_equals(heap, store, pair.1, entry.val) {
+                            if jvm_obj_equals_rec(heap, store, pair.0, entry.key, mut seen, depth + 1u32) {
+                                if jvm_obj_equals_rec(heap, store, pair.1, entry.val, mut seen, depth + 1u32) {
                                     matched = true
                                 }
                                 break
                             }
                         }
                         if !matched {
-                            return false
+                            res = false
+                            break
                         }
                     }
+                    if !res {
+                        break
+                    }
                 }
-                return true
+                seen.truncate(seen.len() - 1)
+                return res
             }
         }
     }
@@ -5114,30 +5336,54 @@ pub fn hash_set_clear(heap: jolt.vm.heap.Heap, mut store: JvmStore, hs_val: jolt
     .Ok(jolt.vm.value.JVal.nil())
 }
 
-priv fn hash_set_equals(heap: jolt.vm.heap.Heap, store: JvmStore, hs_idx: u32, other: jolt.vm.value.JVal) -> bool {
+priv fn hash_set_equals_rec(
+    heap: jolt.vm.heap.Heap,
+    store: JvmStore,
+    hs_val: jolt.vm.value.JVal,
+    hs_idx: u32,
+    other: jolt.vm.value.JVal,
+    mut seen: Vec<(u64, u64)>,
+    depth: u32
+) -> bool {
+    if hs_val.word == other.word {
+        return true
+    }
+    if seen_pairs_contains(seen, hs_val.word, other.word) || depth >= 64u32 {
+        return true
+    }
     let u = hs_idx.to_u64()
     if get_jvm_obj(heap, other) is .Some((_, okind, opidx)) {
         if okind == JVM_KIND_HASH_SET && opidx.to_u64() < store.hash_sets.len() {
             let ou = opidx.to_u64()
+            if u == ou {
+                return true
+            }
             if store.hash_sets[u].count != store.hash_sets[ou].count {
                 return false
             }
+            seen.push((hs_val.word, other.word))
+            let res = true
             for bucket in store.hash_sets[u].buckets {
                 for entry in bucket {
                     let bidx = bucket_index(entry.hash, store.hash_sets[ou].buckets.len())
                     let found = for oe in store.hash_sets[ou].buckets[bidx] {
-                        if oe.hash == entry.hash && jvm_obj_equals(heap, store, oe.item, entry.item) {
+                        if oe.hash == entry.hash && jvm_obj_equals_rec(heap, store, oe.item, entry.item, mut seen, depth + 1u32) {
                             break true
                         }
                     } else {
                         false
                     }
                     if !found {
-                        return false
+                        res = false
+                        break
                     }
                 }
+                if !res {
+                    break
+                }
             }
-            return true
+            seen.truncate(seen.len() - 1)
+            return res
         }
     }
     false
@@ -5204,7 +5450,9 @@ priv fn parse_hex_field(s: str, max_digits: u64) -> Result<u64, str> {
 pub fn uuid_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, msb: i64, lsb: i64) -> jolt.vm.value.JVal {
     let pidx = store.uuids.len().to_u32()
     store.uuids.push(UuidData { msb, lsb })
-    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_UUID, JVM_KIND_UUID, pidx)
+    let v = alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_UUID, JVM_KIND_UUID, pidx)
+    jolt.vm.heap.set_jvm_val_identity(mut heap, v, JVM_KIND_UUID, "$msb:$lsb", uuid_hash_code(msb, lsb))
+    v
 }
 
 @overflow(wrap)

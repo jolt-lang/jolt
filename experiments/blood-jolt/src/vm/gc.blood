@@ -412,6 +412,9 @@ pub fn sweep_heap(mut heap: jolt.vm.heap.Heap) -> GcStats {
             if heap.objs[i].marked {
                 heap.objs[i].marked = false
             } else {
+                if heap.objs[i].obj is .JvmObj { .. } {
+                    let _ = heap.jvm_val_ids.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), heap.objs[i].gen))
+                }
                 heap.objs[i].alive = false
                 heap.objs[i].marked = false
                 heap.objs[i].gen += 1u32

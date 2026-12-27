@@ -3413,6 +3413,7 @@ priv fn thaw_vm_inner(
             strings: move strings
         }
         host_roots: move hm.host_roots
+        jvm_val_ids: Map.new()
         next_edit_id: hm.next_edit_id
         next_gc_threshold: hm.next_gc_threshold
         gc_collections: 0

@@ -658,9 +658,7 @@ pub fn dispatch_fs_jvm(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_u
         }
         store.vfs_tmp_counter += 1u64
         let created = create_temp_dir(pfx, dir, store.vfs_tmp_counter)?
-        let pidx = store.paths.len().to_u32()
-        store.paths.push(created)
-        return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PATH, jolt.rt.jvm_nio_util.JVM_KIND_PATH, pidx))
+        return .Ok(jolt.rt.jvm_nio_util.alloc_path_jvm_obj(mut heap, mut store, created, .None))
     }
     let conv: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
     for a in args {

@@ -1159,24 +1159,15 @@ pub fn dispatch_fis_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
 // ============================================================================
 
 priv fn path_alloc(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, p: str) -> jolt.vm.value.JVal {
-    let pidx = store.paths.len().to_u32()
-    store.paths.push(p.clone())
-    jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PATH, jolt.rt.jvm_nio_util.JVM_KIND_PATH, pidx)
+    jolt.rt.jvm_nio_util.alloc_path_jvm_obj(mut heap, mut store, p, .None)
 }
 
 priv fn path_alloc_in_fs(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, p: str, fs_opt: Option<u32>) -> jolt.vm.value.JVal {
-    let pidx = store.paths.len().to_u32()
-    store.paths.push(p.clone())
-    if fs_opt is .Some(fid) {
-        store.path_fs_ids.insert(pidx, fid)
-    }
-    jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PATH, jolt.rt.jvm_nio_util.JVM_KIND_PATH, pidx)
+    jolt.rt.jvm_nio_util.alloc_path_jvm_obj(mut heap, mut store, p, fs_opt)
 }
 
 priv fn file_alloc(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, p: str) -> jolt.vm.value.JVal {
-    let pidx = store.files.len().to_u32()
-    store.files.push(p.clone())
-    jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE, jolt.rt.jvm_nio_util.JVM_KIND_FILE, pidx)
+    jolt.rt.jvm_nio_util.alloc_file_jvm_obj(mut heap, mut store, p)
 }
 
 priv fn join_path_args_for_fs(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal], target_fs: Option<u32>) -> Result<str, str> {
@@ -2560,7 +2551,7 @@ priv fn quote_uri_component(s: str, mode: u8) -> str {
                 0u8 => common || auth_delims || b == '/' || b == '@'
                 1u8 => common || auth_delims || b == '/' || b == '@' || b == '?' || b == '[' || b == ']'
                 2u8 => common || auth_delims
-                _ => common || auth_delims || b == '@'
+                _ => common || auth_delims || b == '@' || b == '[' || b == ']'
             }
             if safe {
                 out.push(b)
@@ -2585,22 +2576,6 @@ priv fn quote_authority_preserving_ipv6(auth: str) -> str {
                     let tail_v: view str = auth[(end + 1)..auth.len()]
                     let tail_q = quote_uri_component(tail_v.to_owned(), 3u8)
                     return "${head_v.to_owned()}$tail_q"
-                }
-            }
-        }
-    } else if find_char(auth, '@', 0) is .Some(at_idx) {
-        let bs = std.bytes.of_str(auth)
-        if at_idx + 1 < bs.len() && bs[at_idx + 1] == '[' {
-            if find_char(auth, ']', at_idx + 2) is .Some(end) {
-                if find_char(auth, ':', at_idx + 2) is .Some(ci) {
-                    if ci < end {
-                        let ui_v: view str = auth[0..at_idx]
-                        let ip_v: view str = auth[(at_idx + 1)..(end + 1)]
-                        let tail_v: view str = auth[(end + 1)..auth.len()]
-                        let ui_q = quote_uri_component(ui_v.to_owned(), 2u8)
-                        let tail_q = quote_uri_component(tail_v.to_owned(), 3u8)
-                        return "$ui_q@${ip_v.to_owned()}$tail_q"
-                    }
                 }
             }
         }
@@ -2671,18 +2646,6 @@ priv fn decode_pct_uri_preserving_brackets(s: str) -> str {
         i += 1
     }
     std.text.from_utf8_lossy(out)
-}
-
-priv fn first_non_digit_byte(s: str) -> u64 {
-    let bs = std.bytes.of_str(s)
-    let i: u64 = 0
-    while i < bs.len() {
-        if !is_ascii_digit(bs[i]) {
-            return i
-        }
-        i += 1
-    }
-    0
 }
 
 priv fn utf16_index_of_byte(s: str, byte_idx: u64) -> i32 {
@@ -3004,17 +2967,31 @@ priv fn encode_uri_to_ascii(raw: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-priv fn parse_strict_port(s: str) -> Option<i32> {
+@derive(Copy)
+priv enum PortParseResult {
+    Valid(i32)
+    IllegalChar(u64)
+    Malformed
+}
+
+priv fn parse_strict_port(s: str) -> PortParseResult {
     let bs = std.bytes.of_str(s)
-    if bs.is_empty() { return .None }
+    if bs.is_empty() { return .Malformed }
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b < '0' || b > '9' {
+            return .IllegalChar(i)
+        }
+    }
+    let acc: i64 = 0i64
     for b in bs {
-        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_i64()
+        if acc > 214748364i64 || (acc == 214748364i64 && d > 7i64) {
+            return .Malformed
+        }
+        acc = acc * 10i64 + d
     }
-    let r: Option<i64> = try std.num.parse_i64(s)
-    match r {
-        .Some(p) => if p >= 0i64 && p <= 2147483647i64 { .Some(p.to_i32()) } else { .None }
-        .None => .None
-    }
+    .Valid(acc.to_i32())
 }
 
 priv fn build_host_authority(user_info: Option<str>, host: Option<str>, port: i64) -> str {
@@ -3196,12 +3173,13 @@ priv fn parse_uri_data(raw_in: str, require_server_auth: bool) -> Result<jolt.rt
                             host = .Some(hv.to_owned())
                             port = -1i32
                         } else {
-                            match parse_strict_port(ptv_s.clone()) {
-                                .Some(p) => {
+                            match parse_strict_port(ptv_s) {
+                                .Valid(p) => {
                                     host = .Some(hv.to_owned())
                                     port = p
                                 }
-                                .None => return .Err(uri_syntax_data(raw_in, "Illegal character in port number", utf16_index_of_byte(raw_in, hp_byte_off + bi + 2 + first_non_digit_byte(ptv_s))))
+                                .IllegalChar(off) => return .Err(uri_syntax_data(raw_in, "Illegal character in port number", utf16_index_of_byte(raw_in, hp_byte_off + bi + 2 + off)))
+                                .Malformed => return .Err(uri_syntax_data(raw_in, "Malformed port number", utf16_index_of_byte(raw_in, hp_byte_off + bi + 2)))
                             }
                         }
                     }
@@ -3211,20 +3189,21 @@ priv fn parse_uri_data(raw_in: str, require_server_auth: bool) -> Result<jolt.rt
                         .Some(pci) => { let hv: view str = hostport[0..pci]; hv.to_owned() }
                         .None => hostport.clone()
                     }
-                    let (parsed_port, port_ok) = match colon_opt {
+                    let port_res: PortParseResult = match colon_opt {
                         .Some(pci) => {
                             let ptv: view str = hostport[(pci + 1)..hostport.len()]
                             let ptv_s = ptv.to_owned()
                             if ptv_s.is_empty() {
-                                (-1i32, true)
+                                .Valid(-1i32)
                             } else {
-                                match parse_strict_port(ptv_s) {
-                                    .Some(p) => (p, true)
-                                    .None => (-1i32, false)
-                                }
+                                parse_strict_port(ptv_s)
                             }
                         }
-                        .None => (-1i32, true)
+                        .None => .Valid(-1i32)
+                    }
+                    let (parsed_port, port_ok) = match port_res {
+                        .Valid(p) => (p, true)
+                        _ => (-1i32, false)
                     }
                     let valid_host = !hv_s.is_empty() && (is_valid_ipv4(hv_s) || is_valid_hostname(hv_s))
                     if valid_host && port_ok {
@@ -3239,14 +3218,10 @@ priv fn parse_uri_data(raw_in: str, require_server_auth: bool) -> Result<jolt.rt
                             return .Err(uri_syntax_data(raw_in, "Illegal character in hostname", utf16_index_of_byte(raw_in, hp_byte_off + bad_off)))
                         }
                         let port_off = match colon_opt { .Some(pci) => pci + 1, .None => 0 }
-                        let bad_p = match colon_opt {
-                            .Some(pci) => {
-                                let ptv: view str = hostport[(pci + 1)..hostport.len()]
-                                first_non_digit_byte(ptv.to_owned())
-                            }
-                            .None => 0
+                        match port_res {
+                            .IllegalChar(off) => return .Err(uri_syntax_data(raw_in, "Illegal character in port number", utf16_index_of_byte(raw_in, hp_byte_off + port_off + off)))
+                            _ => return .Err(uri_syntax_data(raw_in, "Malformed port number", utf16_index_of_byte(raw_in, hp_byte_off + port_off)))
                         }
-                        return .Err(uri_syntax_data(raw_in, "Illegal character in port number", utf16_index_of_byte(raw_in, hp_byte_off + port_off + bad_p)))
                     } else {
                         user_info = .None
                         host = .None
@@ -3271,9 +3246,13 @@ priv fn uri_from_str_inner(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
             return .Err(msg)
         }
     }
+    let eq_key = jolt.rt.jvm_nio_util.uri_data_eq_key(data)
+    let h = jolt.rt.jvm_nio_util.uri_data_hash_code(data)
     let pidx = store.uris.len().to_u32()
     store.uris.push(move data)
-    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_URI, jolt.rt.jvm_nio_util.JVM_KIND_URI, pidx))
+    let v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_URI, jolt.rt.jvm_nio_util.JVM_KIND_URI, pidx)
+    jolt.vm.heap.set_jvm_val_identity(mut heap, v, jolt.rt.jvm_nio_util.JVM_KIND_URI, eq_key, h)
+    .Ok(v)
 }
 
 pub fn uri_from_str(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, s: str) -> Result<jolt.vm.value.JVal, str> {
@@ -3403,6 +3382,10 @@ pub fn dispatch_uri_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
     }
     if method == "hashCode" && args.is_empty() {
         return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.uri_data_hash_code(d).to_i64()))
+    }
+    if method == "parseServerAuthority" && args.is_empty() {
+        let raw_s = d.raw.clone()
+        return uri_from_str_inner(mut heap, mut store, raw_s, true)
     }
     .Err("NoSuchMethodError: URI.$method")
 }

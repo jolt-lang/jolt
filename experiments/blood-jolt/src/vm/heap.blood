@@ -268,6 +268,12 @@ pub struct HeapSlot {
     pub obj: HeapObj
 }
 
+pub struct JvmValIdentity {
+    pub kind: u32
+    pub eq_key: str
+    pub hash_code: i32
+}
+
 pub struct Heap {
     pub objs: Vec<HeapSlot>
     pub free_objs: Vec<u32>
@@ -283,6 +289,7 @@ pub struct Heap {
 
     pub intern: jolt.vm.intern.InternTables
     pub host_roots: Vec<jolt.vm.value.JVal>
+    pub jvm_val_ids: Map<u64, JvmValIdentity>
 
     pub next_edit_id: u64
     pub next_gc_threshold: u64
@@ -308,6 +315,7 @@ pub fn Heap.new() -> Heap {
         live_hamt_nodes: 0
         intern: jolt.vm.intern.InternTables.new()
         host_roots: []
+        jvm_val_ids: Map.new()
         next_edit_id: 1
         next_gc_threshold: GC_MIN_THRESHOLD
         gc_collections: 0
@@ -346,6 +354,21 @@ pub fn Heap.new() -> Heap {
     h.empty_set_val = empty_set
     h.empty_list_val = empty_list
     move h
+}
+
+@overflow(wrap)
+pub fn heap_obj_gen_key(oid: u32, gen: u32) -> u64 {
+    (oid.to_u64() << 32u64) | gen.to_u64()
+}
+
+pub fn set_jvm_val_identity(mut heap: Heap, v: jolt.vm.value.JVal, kind: u32, eq_key: str, hash_code: i32) {
+    if !v.is_obj() { return }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        let gk = heap_obj_gen_key(oid, heap.objs[u].gen)
+        heap.jvm_val_ids.insert(gk, JvmValIdentity { kind, eq_key: eq_key.clone(), hash_code })
+    }
 }
 
 // ============================================================================

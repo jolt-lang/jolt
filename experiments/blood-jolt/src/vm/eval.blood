@@ -2404,7 +2404,7 @@ priv fn vm_record_to_entries(vm: Vm, rec: jolt.vm.value.JVal) -> Vec<(jolt.vm.va
     move out
 }
 
-priv fn vm_record_seq_val(mut vm: Vm, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+pub fn vm_record_seq_val(mut vm: Vm, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     if !v.is_obj() { return v }
     let u = v.as_obj_id().to_u64()
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return v }
@@ -3657,13 +3657,26 @@ priv fn fast_is_deftype(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool 
     u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .DeftypeInstance { .. })
 }
 
-priv fn both_jvm_objs(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
+priv fn has_jvm_val_id(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return false }
+    let gk = jolt.vm.heap.heap_obj_gen_key(oid, heap.objs[u].gen)
+    heap.jvm_val_ids.get_view(gk).is_some()
+}
+
+priv fn needs_host_jvm_eq(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
+    if a.word == b.word { return false }
     if !a.is_obj() || !b.is_obj() { return false }
     let lu = a.as_obj_id().to_u64()
     let ru = b.as_obj_id().to_u64()
     if lu >= heap.objs.len() || ru >= heap.objs.len() { return false }
     if !heap.objs[lu].alive || !heap.objs[ru].alive { return false }
-    (heap.objs[lu].obj is .JvmObj { .. }) && (heap.objs[ru].obj is .JvmObj { .. })
+    if (heap.objs[lu].obj is .JvmObj { .. }) && (heap.objs[ru].obj is .JvmObj { .. }) {
+        return !has_jvm_val_id(heap, a) && !has_jvm_val_id(heap, b)
+    }
+    false
 }
 
 priv fn fast_eval_small(
@@ -4277,7 +4290,7 @@ priv fn fast_eval_small(
         HFN_CORE_EQ => {
             if argc < 2u64 { return .Some(.Ok(b_t)) }
             if argc >= 2u64 {
-                if both_jvm_objs(vm.heap, a0, a1) { return .None }
+                if needs_host_jvm_eq(vm.heap, a0, a1) { return .None }
                 match eval_equiv_lazy(mut vm, a0, a1) {
                     .True => ()
                     .False => return .Some(.Ok(b_f))
@@ -4285,7 +4298,7 @@ priv fn fast_eval_small(
                 }
             }
             if argc >= 3u64 {
-                if both_jvm_objs(vm.heap, a1, a2) { return .None }
+                if needs_host_jvm_eq(vm.heap, a1, a2) { return .None }
                 match eval_equiv_lazy(mut vm, a1, a2) {
                     .True => ()
                     .False => return .Some(.Ok(b_f))
@@ -4293,7 +4306,7 @@ priv fn fast_eval_small(
                 }
             }
             if argc >= 4u64 {
-                if both_jvm_objs(vm.heap, a2, a3) { return .None }
+                if needs_host_jvm_eq(vm.heap, a2, a3) { return .None }
                 match eval_equiv_lazy(mut vm, a2, a3) {
                     .True => ()
                     .False => return .Some(.Ok(b_f))
@@ -4305,7 +4318,7 @@ priv fn fast_eval_small(
         HFN_CORE_NOT_EQ => {
             if argc < 2u64 { return .Some(.Ok(b_f)) }
             if argc >= 2u64 {
-                if both_jvm_objs(vm.heap, a0, a1) { return .None }
+                if needs_host_jvm_eq(vm.heap, a0, a1) { return .None }
                 match eval_equiv_lazy(mut vm, a0, a1) {
                     .True => ()
                     .False => return .Some(.Ok(b_t))
@@ -4313,7 +4326,7 @@ priv fn fast_eval_small(
                 }
             }
             if argc >= 3u64 {
-                if both_jvm_objs(vm.heap, a1, a2) { return .None }
+                if needs_host_jvm_eq(vm.heap, a1, a2) { return .None }
                 match eval_equiv_lazy(mut vm, a1, a2) {
                     .True => ()
                     .False => return .Some(.Ok(b_t))
@@ -4321,7 +4334,7 @@ priv fn fast_eval_small(
                 }
             }
             if argc >= 4u64 {
-                if both_jvm_objs(vm.heap, a2, a3) { return .None }
+                if needs_host_jvm_eq(vm.heap, a2, a3) { return .None }
                 match eval_equiv_lazy(mut vm, a2, a3) {
                     .True => ()
                     .False => return .Some(.Ok(b_t))
@@ -4453,9 +4466,14 @@ priv fn fast_eval_small(
         HFN_CORE_HASH => {
             if argc != 1u64 { return .None }
             if a0.is_obj() {
-                let u = a0.as_obj_id().to_u64()
+                let oid = a0.as_obj_id()
+                let u = oid.to_u64()
                 if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
                     if vm.heap.objs[u].obj is .JvmObj { .. } {
+                        let gk = jolt.vm.heap.heap_obj_gen_key(oid, vm.heap.objs[u].gen)
+                        if vm.heap.jvm_val_ids.get_view(gk) is .Some(id) {
+                            return .Some(.Ok(jolt.vm.value.JVal.fixnum(id.hash_code.to_i64())))
+                        }
                         return .None
                     }
                 }
@@ -4688,7 +4706,7 @@ priv fn invoke_fast_builtin_regs(
                 _ => [(a0, a1), (a1, a2), (a2, a3)]
             }
             let any_jvm = for p in pairs {
-                if both_jvm_objs(vm.heap, p.0, p.1) { break true }
+                if needs_host_jvm_eq(vm.heap, p.0, p.1) { break true }
             } else { false }
             if any_jvm {
                 return make_external_host_regs(vm.fibers[su].regs, arg_base, argc, host_fn_id, ret_reg, is_tail)
@@ -5766,7 +5784,7 @@ priv fn to_apply_rest_seq(mut vm: Vm, v: jolt.vm.value.JVal) -> jolt.vm.value.JV
     if items.is_empty() { nil_v } else { jolt.vm.ops.list_from_slice(mut vm.heap, items) }
 }
 
-priv fn is_realized_empty_seq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+pub fn is_realized_empty_seq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     let cur = fast_lazy_unwrap(heap, v)
     if cur.is_nil() { return true }
     if cur.is_string() { return jolt.vm.intern.codepoint_len(heap.intern.strings, cur.as_string_id()) == 0u32 }
@@ -5794,16 +5812,18 @@ priv fn streaming_hfn_is_supported(hid: u32) -> bool {
     match hid {
         HFN_CORE_ADD | HFN_CORE_SUB | HFN_CORE_MUL | HFN_CORE_MAX | HFN_CORE_MIN
         | HFN_CORE_LT | HFN_CORE_LE | HFN_CORE_GT | HFN_CORE_GE
-        | HFN_CORE_NUM_EQ
+        | HFN_CORE_EQ | HFN_CORE_NOT_EQ | HFN_CORE_NUM_EQ
         | HFN_CORE_BIT_AND | HFN_CORE_BIT_OR | HFN_CORE_BIT_XOR => true
         _ => false
     }
 }
 
+@derive(Copy)
 enum StreamApplyStep {
     Cont(jolt.vm.value.JVal)
     Done(jolt.vm.value.JVal)
     NeedRealize(jolt.vm.value.JVal)
+    NeedHost
     Failed(jolt.vm.value.JVal)
 }
 
@@ -5888,6 +5908,7 @@ priv fn streaming_hfn_step(
             if !ok { .Done(jolt.vm.value.JVal.false_val()) } else { .Cont(x) }
         }
         HFN_CORE_EQ => {
+            if needs_host_jvm_eq(vm.heap, acc, x) { return .NeedHost }
             match eval_equiv_lazy(mut vm, acc, x) {
                 .True => .Cont(x)
                 .False => .Done(jolt.vm.value.JVal.false_val())
@@ -5895,6 +5916,7 @@ priv fn streaming_hfn_step(
             }
         }
         HFN_CORE_NOT_EQ => {
+            if needs_host_jvm_eq(vm.heap, acc, x) { return .NeedHost }
             match eval_equiv_lazy(mut vm, acc, x) {
                 .True => .Cont(x)
                 .False => .Done(jolt.vm.value.JVal.true_val())
@@ -5951,6 +5973,37 @@ priv fn finish_streaming_apply(mut vm: Vm, slot: u32, ret_reg: u16, val: jolt.vm
     .Continue
 }
 
+priv fn list_from_slice_range(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal], start: u64) -> jolt.vm.value.JVal {
+    if start >= items.len() { return jolt.vm.value.JVal.nil() }
+    let acc = heap.empty_list_val
+    let i = items.len()
+    while i > start {
+        i -= 1
+        acc = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: items[i], more: acc, meta: jolt.vm.value.JVal.nil() })
+    }
+    acc
+}
+
+priv fn dispatch_lazy_eq_host_fallback(
+    mut vm: Vm,
+    hid: u32,
+    acc: jolt.vm.value.JVal,
+    x: jolt.vm.value.JVal,
+    rem_fixed: jolt.vm.value.JVal,
+    rest_tail: jolt.vm.value.JVal,
+    ret_reg: u16
+) -> Option<DispatchResult> {
+    if vm.host_fn_by_name.get_view("__rt/apply-eq-lazy") is .Some(h) {
+        return .Some(make_external_host_slice(
+            [jolt.vm.value.JVal.bool_val(hid == HFN_CORE_EQ), acc, x, rem_fixed, rest_tail],
+            h.to_owned(),
+            ret_reg,
+            false
+        ))
+    }
+    .None
+}
+
 priv fn exec_streaming_host_fn_apply(
     mut vm: Vm,
     slot: u32,
@@ -5973,6 +6026,10 @@ priv fn exec_streaming_host_fn_apply(
                 .Cont(v) => { acc = v; count += 1u64 }
                 .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
                 .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+                .NeedHost => {
+                    let rem = list_from_slice_range(mut vm.heap, fixed_args, i + 1)
+                    return dispatch_lazy_eq_host_fallback(mut vm, hid, acc, fixed_args[i], rem, tail_seq, ret_reg)
+                }
                 .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
             }
         }
@@ -6002,6 +6059,7 @@ priv fn exec_streaming_host_fn_apply(
                                     .Cont(v) => { acc = v; count += 1u64 }
                                     .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
                                     .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+                                    .NeedHost => return .None
                                     .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
                                 }
                             }
@@ -6026,6 +6084,14 @@ priv fn exec_streaming_host_fn_apply(
                                 .Cont(v) => { acc = v; count += 1u64 }
                                 .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
                                 .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+                                .NeedHost => {
+                                    let rem_vec: Vec<jolt.vm.value.JVal> = []
+                                    for vj in (vi + 1u32)..vn {
+                                        rem_vec.push(jolt.vm.ops.coll_nth(vm.heap, cur, vj).ok() ?? jolt.vm.value.JVal.nil())
+                                    }
+                                    let rem = if rem_vec.is_empty() { jolt.vm.value.JVal.nil() } else { jolt.vm.ops.list_from_slice(mut vm.heap, rem_vec) }
+                                    return dispatch_lazy_eq_host_fallback(mut vm, hid, acc, el, rem, jolt.vm.value.JVal.nil(), ret_reg)
+                                }
                                 .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
                             }
                         }
@@ -6045,6 +6111,10 @@ priv fn exec_streaming_host_fn_apply(
                 .Cont(v) => { acc = v; count += 1u64 }
                 .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
                 .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+                .NeedHost => {
+                    let rest_t = jolt.vm.ops.seq_rest(mut vm.heap, sv)
+                    return dispatch_lazy_eq_host_fallback(mut vm, hid, acc, el, jolt.vm.value.JVal.nil(), rest_t, ret_reg)
+                }
                 .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
             }
         }
@@ -6777,7 +6847,7 @@ priv fn exec_inner_op(
                 vm.fibers[su].regs[au] = jolt.vm.value.JVal.true_val()
                 return .Continue
             }
-            if both_jvm_objs(vm.heap, lhs, rhs) {
+            if needs_host_jvm_eq(vm.heap, lhs, rhs) {
                 if vm.host_fn_by_name.get_view("clojure.core/=") is .Some(eq_hid) {
                     return make_external_host_slice([lhs, rhs], eq_hid.to_owned(), a.to_u16(), false)
                 }
