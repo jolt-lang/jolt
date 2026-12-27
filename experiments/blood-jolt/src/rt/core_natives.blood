@@ -22,6 +22,8 @@ pub struct RuntimeHost {
     pub out_buf: str
     pub capture_io: bool
     pub stdout_lines: Vec<str>
+    pub stdin_buf: std.bytes.Bytes
+    pub stdin_pos: u64
 
     // Internal host state (GC-rooted or type/proto handles)
     pub gensym_counter: u64
@@ -49,6 +51,8 @@ pub fn RuntimeHost.new() -> RuntimeHost {
         out_buf: ""
         capture_io: false
         stdout_lines: []
+        stdin_buf: std.bytes.Bytes.new()
+        stdin_pos: 0
         gensym_counter: 1
         rand_state: 0x9e37_79b9_7f4a_7c15u64
         scheme_cells: []
@@ -266,24 +270,137 @@ priv fn emit_output_io(mut rt: RuntimeHost, text: str, newline: bool) needs { st
         emit_output(mut rt, text, newline)
         return
     }
-    let bytes = std.bytes.of_str(text)
+    let buf = if newline {
+        let b = std.bytes.Bytes.with_capacity(text.len() + 1)
+        b.push_str(text)
+        b.push_byte(10u8)
+        move b
+    } else {
+        let b = std.bytes.Bytes.with_capacity(text.len())
+        b.push_str(text)
+        move b
+    }
     let _wrote: bool = try {
-        std.sys.Stdio.write_out(bytes)?
+        std.sys.Stdio.write_out(buf.view_of())?
         true
     } catch { std.sys.IoError { .. } => false }
-    if newline {
-        let nl = std.bytes.of_str("\n")
-        let _wrote_nl: bool = try {
-            std.sys.Stdio.write_out(nl)?
-            true
-        } catch { std.sys.IoError { .. } => false }
-    }
 }
 
 priv fn flush_output(mut rt: RuntimeHost) {
     if rt.capture_io && !rt.out_buf.is_empty() {
         let line = std.mem.take(mut rt.out_buf)
         rt.stdout_lines.push(move line)
+    }
+}
+
+pub fn flush_output_io(mut rt: RuntimeHost) needs { std.sys.Stdio } {
+    if rt.capture_io {
+        flush_output(mut rt)
+        return
+    }
+    if !rt.out_buf.is_empty() {
+        let pending = std.mem.take(mut rt.out_buf)
+        let bytes = std.bytes.of_str(pending)
+        let _wrote: bool = try {
+            std.sys.Stdio.write_out(bytes)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+pub fn read_stdin_line(mut rt: RuntimeHost) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let view_b = rt.stdin_buf.view_of()
+        let blen = view_b.len()
+        let nl_opt: Option<u64> = .None
+        let i = rt.stdin_pos
+        while i < blen {
+            if view_b[i] == 10u8 {
+                nl_opt = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if nl_opt is .Some(nl_idx) {
+            let end_idx = if nl_idx > rt.stdin_pos && view_b[nl_idx - 1] == 13u8 { nl_idx - 1 } else { nl_idx }
+            let line = std.text.from_utf8_slice(view_b[rt.stdin_pos..end_idx]) catch { std.Malformed { .. } => "" }
+            rt.stdin_pos = nl_idx + 1
+            if rt.stdin_pos >= blen {
+                rt.stdin_buf.clear()
+                rt.stdin_pos = 0
+            }
+            return .Some(move line)
+        }
+        if rt.stdin_pos > 0 {
+            let compact = std.bytes.Bytes.with_capacity(blen - rt.stdin_pos)
+            compact.push_bytes(view_b[rt.stdin_pos..blen])
+            rt.stdin_buf = move compact
+            rt.stdin_pos = 0
+        }
+        let n = std.sys.Stdio.read_in(mut rt.stdin_buf) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 {
+            if rt.stdin_buf.len() > rt.stdin_pos {
+                let tail_view = rt.stdin_buf.view_of()
+                let tlen = tail_view.len()
+                let end_idx = if tlen > rt.stdin_pos && tail_view[tlen - 1] == 13u8 { tlen - 1 } else { tlen }
+                let line = std.text.from_utf8_slice(tail_view[rt.stdin_pos..end_idx]) catch { std.Malformed { .. } => "" }
+                rt.stdin_buf.clear()
+                rt.stdin_pos = 0
+                return .Some(move line)
+            }
+            rt.stdin_buf.clear()
+            rt.stdin_pos = 0
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn push_runtime_roots(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost) -> u64 {
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, rt.hierarchy)
+    for v in rt.scheme_env.values_view() {
+        jolt.vm.heap.push_root(mut vm.heap, v)
+    }
+    for v in rt.scheme_cells {
+        jolt.vm.heap.push_root(mut vm.heap, v)
+    }
+    let jvm_roots: Vec<jolt.vm.value.JVal> = []
+    jolt.rt.jvm_nio_util.gc_visit_jvm_store(rt.jvm, mut jvm_roots)
+    for v in jvm_roots {
+        jolt.vm.heap.push_root(mut vm.heap, v)
+    }
+    saved
+}
+
+pub fn set_command_line_args(mut vm: jolt.vm.eval.Vm, args: [str]) {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*command-line-args*") else {
+        return
+    }
+    if args.is_empty() {
+        jolt.vm.var_ns.set_var_root(mut vm.env, vid, jolt.vm.value.JVal.nil())
+        return
+    }
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
+    for a in args {
+        let sv = jolt.vm.heap.alloc_string(mut vm.heap, a)
+        jolt.vm.heap.push_root(mut vm.heap, sv)
+        vals.push(sv)
+    }
+    let lst = jolt.vm.ops.list_from_slice(mut vm.heap, vals)
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid, lst)
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+}
+
+pub fn run_vm_io(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    jolt.vm.eval.run_scheduler_with_gc(mut vm) { mut vm2, is_gc, hid, args =>
+        if is_gc {
+            let _ = gc_collect(mut vm2, mut rt)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            dispatch_host_io(mut vm2, mut rt, hid, args)
+        }
     }
 }
 
@@ -1412,6 +1529,15 @@ pub fn dispatch_host(
         let sub: view str = full[5..full.len()]
         return dispatch_rt_internal(mut vm, mut rt, sub.to_owned(), args)
     }
+    // 9. Compiler / interop host helpers (`jolt.comp/*`, `jolt.interop/*`)
+    if full.starts_with("jolt.comp/") || full.starts_with("jolt.interop/") {
+        return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
+    }
+    // 10. Direct `System/*` static bindings (pure subset)
+    if full.starts_with("System/") {
+        let sub: view str = full[7..full.len()]
+        return map_str_err(mut vm, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut vm.heap, mut rt.jvm, rt.classes, "System", sub.to_owned(), args))
+    }
     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "unhandled host fn: $full"))
 }
 
@@ -1431,12 +1557,75 @@ pub fn dispatch_host_io(
         let sub: view str = full[12..full.len()]
         return map_str_err(mut vm, jolt.rt.babashka_fs.dispatch_fs(mut vm.heap, sub.to_owned(), args))
     }
+    if full.starts_with("System/") {
+        let sub: view str = full[7..full.len()]
+        return map_str_err(mut vm, jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "System", sub.to_owned(), args))
+    }
     if full == "clojure.core/__jvm_static" && args.len() >= 2 {
         let cname = get_name_str(vm.heap, args[0]).ok() ?? ""
         let member = get_name_str(vm.heap, args[1]).ok() ?? ""
         let rest: Vec<jolt.vm.value.JVal> = []
         for i in 2..args.len() { rest.push(args[i]) }
         return map_str_err(mut vm, jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, cname, member, rest))
+    }
+    if full == "jolt.interop/invoke-static" && args.len() >= 2 {
+        let cname = get_name_str(vm.heap, args[0]).ok() ?? ""
+        let member = get_name_str(vm.heap, args[1]).ok() ?? ""
+        let rest: Vec<jolt.vm.value.JVal> = []
+        for i in 2..args.len() { rest.push(args[i]) }
+        match jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, cname, member, rest) {
+            .Ok(v) => return .Ok(v)
+            .Err(m) => {
+                if m.starts_with("ClassNotFoundException") || m.starts_with("NoSuchMethodError") {
+                    return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
+                }
+                return .Err(err_val(mut vm, err_str_to_class(m), m))
+            }
+        }
+    }
+    if full == "jolt.interop/new-instance" && !args.is_empty() {
+        let cname = get_name_str(vm.heap, args[0]).ok() ?? ""
+        let rest: Vec<jolt.vm.value.JVal> = []
+        for i in 1..args.len() { rest.push(args[i]) }
+        match jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, cname, rest) {
+            .Ok(v) => return .Ok(v)
+            .Err(m) => {
+                if m.starts_with("ClassNotFoundException") || m.starts_with("Unsupported") || m.starts_with("NoSuchMethodError") {
+                    return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
+                }
+                return .Err(err_val(mut vm, err_str_to_class(m), m))
+            }
+        }
+    }
+    if full == "jolt.interop/invoke-method" && args.len() >= 2 {
+        let mname = get_name_str(vm.heap, args[1]).ok() ?? ""
+        let rest: Vec<jolt.vm.value.JVal> = []
+        for i in 2..args.len() { rest.push(args[i]) }
+        match jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, args[0], mname, rest) {
+            .Ok(v) => return .Ok(v)
+            .Err(m) => {
+                if m.starts_with("Unsupported") || m.starts_with("NoSuchMethodError") || m.starts_with("ClassCastException") {
+                    return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
+                }
+                return .Err(err_val(mut vm, err_str_to_class(m), m))
+            }
+        }
+    }
+    if full.starts_with("jolt.comp/") || full == "jolt.interop/is-builtin-type" {
+        return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
+    }
+    if full == "clojure.core/flush" {
+        flush_output_io(mut rt)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if full == "clojure.core/read-line" {
+        if rt.capture_io {
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        return match read_stdin_line(mut rt) {
+            .Some(line) => .Ok(jolt.vm.heap.alloc_string(mut vm.heap, line))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
     }
     if !rt.capture_io && (full == "clojure.core/pr" || full == "clojure.core/prn" || full == "clojure.core/print" || full == "clojure.core/println" || full == "clojure.core/newline") {
         let opts = get_print_opts_from_vm(vm, rt)
@@ -2482,10 +2671,22 @@ priv fn dispatch_clojure_core(
     if name == "satisfies?" {
         if args.len() != 2 || !args[0].is_obj() { return .Ok(b_f) }
         let pu = args[0].as_obj_id().to_u64()
-        let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, args[1])
-        if tid == jolt.vm.value.NO_ID { return .Ok(b_f) }
         if vm.heap.objs[pu].obj is .Protocol { impls, .. } {
+            let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, args[1])
+            if tid == jolt.vm.value.NO_ID { return .Ok(b_f) }
             return .Ok(jolt.vm.value.JVal.bool_val(impls.contains(tid)))
+        }
+        if vm.heap.objs[pu].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } {
+            let sat_hid: Option<u32> = .None
+            for hi in 0..vm.host_fns.len() {
+                if vm.host_fns[hi].name == "jolt.comp/satisfies?" {
+                    sat_hid = .Some(hi.to_u32())
+                    break
+                }
+            }
+            if sat_hid is .Some(hid) {
+                return jolt.comp.compiler.dispatch_compiler_host(mut vm, hid, args)
+            }
         }
         return .Ok(b_f)
     }
@@ -2784,6 +2985,9 @@ priv fn dispatch_clojure_core(
     }
 
     // --- Misc ---
+    if name == "require" || name == "use" || name == "load-file" || name == "load-string" || name == "requiring-resolve" {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "$name requires an active loader"))
+    }
     if name == "eval" {
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "eval requires Wave 3B compiler"))
     }
@@ -3308,9 +3512,14 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         "make-array", "aget", "aset", "alength", "aclone",
         "object-array", "long-array", "int-array", "short-array", "double-array", "float-array", "byte-array", "char-array", "boolean-array",
         "into-array", "to-array",
+        "require", "use", "load-file", "load-string", "requiring-resolve",
         "eval", "rand", "rand-int"
     ]
     for nm in core_names { let _ = reg_core(mut vm, nm) }
+    if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "read-string") is .Some(rs_vid) {
+        let rs_val = vm.env.vars[rs_vid.to_u64()].root
+        let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.edn", "read-string", rs_val)
+    }
 
     // Register under `__rt/*` to avoid colliding with `Vm.new()` built-in host fn IDs.
     let h_ex_info = jolt.vm.eval.register_host_fn(mut vm, "__rt/ex-info")
@@ -3433,4 +3642,244 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         "exists?", "directory?", "regular-file?", "cwd", "canonicalize"
     ]
     for nm in fs_names { let _ = reg_ns_fn(mut vm, "babashka.fs", nm) }
+
+    // 15. `System/*` & `java.lang.System/*` static bindings + safe java.lang.* imports in `user`
+    let sys_names: Vec<str> = ["nanoTime", "currentTimeMillis", "getenv", "getProperty", "lineSeparator"]
+    for nm in sys_names {
+        let hid = reg_ns_fn(mut vm, "System", nm)
+        let _ = jolt.rt.seq_transduce.bind_var(mut vm, "java.lang.System", nm, jolt.vm.value.JVal.host_fn_id(hid))
+    }
+    let user_u = vm.env.user_ns_id.to_u64()
+    if user_u < vm.env.namespaces.len() {
+        let imports_list: [(str, u32)] = [
+            ("System", jolt.rt.jvm_classes.CLS_SYSTEM),
+            ("java.lang.System", jolt.rt.jvm_classes.CLS_SYSTEM),
+            ("Math", jolt.rt.jvm_classes.CLS_MATH),
+            ("java.lang.Math", jolt.rt.jvm_classes.CLS_MATH),
+            ("String", jolt.rt.jvm_classes.CLS_STRING),
+            ("java.lang.String", jolt.rt.jvm_classes.CLS_STRING),
+            ("Long", jolt.rt.jvm_classes.CLS_LONG),
+            ("java.lang.Long", jolt.rt.jvm_classes.CLS_LONG),
+            ("Double", jolt.rt.jvm_classes.CLS_DOUBLE),
+            ("java.lang.Double", jolt.rt.jvm_classes.CLS_DOUBLE),
+            ("Float", jolt.rt.jvm_classes.CLS_FLOAT),
+            ("java.lang.Float", jolt.rt.jvm_classes.CLS_FLOAT),
+            ("Integer", jolt.rt.jvm_classes.CLS_INTEGER),
+            ("java.lang.Integer", jolt.rt.jvm_classes.CLS_INTEGER),
+            ("Short", jolt.rt.jvm_classes.CLS_SHORT),
+            ("java.lang.Short", jolt.rt.jvm_classes.CLS_SHORT),
+            ("Byte", jolt.rt.jvm_classes.CLS_BYTE),
+            ("java.lang.Byte", jolt.rt.jvm_classes.CLS_BYTE),
+            ("Character", jolt.rt.jvm_classes.CLS_CHARACTER),
+            ("java.lang.Character", jolt.rt.jvm_classes.CLS_CHARACTER),
+            ("Boolean", jolt.rt.jvm_classes.CLS_BOOLEAN),
+            ("java.lang.Boolean", jolt.rt.jvm_classes.CLS_BOOLEAN),
+            ("Number", jolt.rt.jvm_classes.CLS_NUMBER),
+            ("java.lang.Number", jolt.rt.jvm_classes.CLS_NUMBER),
+            ("StringBuilder", jolt.rt.jvm_classes.CLS_STRING_BUILDER),
+            ("java.lang.StringBuilder", jolt.rt.jvm_classes.CLS_STRING_BUILDER),
+            ("StringBuffer", jolt.rt.jvm_classes.CLS_STRING_BUFFER),
+            ("java.lang.StringBuffer", jolt.rt.jvm_classes.CLS_STRING_BUFFER),
+            ("BigInteger", jolt.rt.jvm_classes.CLS_BIG_INTEGER),
+            ("java.math.BigInteger", jolt.rt.jvm_classes.CLS_BIG_INTEGER),
+            ("BigDecimal", jolt.rt.jvm_classes.CLS_BIG_DECIMAL),
+            ("java.math.BigDecimal", jolt.rt.jvm_classes.CLS_BIG_DECIMAL),
+            ("Thread", jolt.rt.jvm_classes.CLS_THREAD),
+            ("java.lang.Thread", jolt.rt.jvm_classes.CLS_THREAD)
+        ]
+        for pair in imports_list {
+            if pair.1 < jolt.vm.var_ns.CLASS_USER_BASE {
+                vm.env.namespaces[user_u].imports.insert(pair.0.clone(), pair.1)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// JIMG v1 Core Image Host Registration & Rehydration
+// ============================================================================
+
+pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
+    // 1. seq_transduce internal `__st/*`
+    let st_internal: [str] = [
+        "seq-step", "lazy-extract", "lazy-commit", "make-lazy", "make-cons",
+        "make-eduction", "eduction-parts", "is-vector", "is-counted", "reduced?",
+        "is-eduction", "vec-conj", "list-from-vec", "set-from-vec",
+        "reduce-kv-entries", "vec-slice-drop-last", "vec-slice-take-last",
+        "map-vec-swap", "vec-concat", "sort-default", "throw-iae"
+    ]
+    for nm in st_internal {
+        let _ = jolt.vm.eval.register_host_fn(mut vm, "__st/$nm")
+    }
+    // 2. seq_transduce bound `clojure.core/*` (host fn name is `__st/$nm`)
+    let st_core: [str] = [
+        "seqable?", "counted?", "sequential?", "coll?", "vector?", "list?",
+        "map?", "set?", "seq?", "record?", "associative?", "indexed?",
+        "reversible?", "reduced?", "reduced", "unreduced", "ensure-reduced",
+        "cons", "conj", "empty", "get", "get-in", "contains?", "find",
+        "key", "val", "keys", "vals", "peek", "pop", "assoc", "assoc-in",
+        "dissoc", "disj", "select-keys", "merge", "zipmap", "rseq", "subvec",
+        "list", "list*", "vector", "hash-map", "array-map", "sorted-map",
+        "hash-set", "sorted-set", "transient", "persistent!", "conj!", "assoc!",
+        "dissoc!", "disj!", "pop!", "range", "flatten"
+    ]
+    for nm in st_core {
+        let _ = jolt.vm.eval.register_host_fn(mut vm, "__st/$nm")
+    }
+    // 3. scheme_interop (note: `__scheme_proc/*` are registered lazily on demand)
+    let _ = jolt.vm.eval.register_host_fn(mut vm, "__scheme/apply-lambda")
+    let scheme_ns_fns: [str] = [
+        "jolt.scheme/proc", "jolt.scheme/call", "jolt.scheme/eval-string",
+        "jolt.host/scheme-proc", "jolt.host/scheme-eval-string"
+    ]
+    for nm in scheme_ns_fns {
+        let _ = jolt.vm.eval.register_host_fn(mut vm, nm)
+    }
+    // 4. core_natives internal `__rt/*`
+    let rt_internal: [str] = [
+        "delay-make", "delay-check", "delay-commit",
+        "atom-parts", "atom-set-val", "atom-alloc",
+        "set-var-root", "mm-parts", "mm-resolve",
+        "ex-info", "push-thread-bindings", "get-thread-bindings",
+        "alts-extract-default"
+    ]
+    for nm in rt_internal {
+        let _ = jolt.vm.eval.register_host_fn(mut vm, "__rt/$nm")
+    }
+    // 5. `clojure.core/*`
+    let core_names: [str] = [
+        "+", "-", "*", "/", "+'", "-'", "*'",
+        "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-dec",
+        "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs",
+        "=", "not=", "==", "<", "<=", ">", ">=", "compare", "identical?", "not", "hash",
+        "nil?", "some?", "true?", "false?", "boolean?", "number?", "integer?", "int?", "pos-int?", "neg-int?", "nat-int?",
+        "float?", "double?", "ratio?", "decimal?", "string?", "char?", "keyword?", "symbol?", "fn?", "ifn?", "var?", "class?", "instance?",
+        "zero?", "pos?", "neg?", "even?", "odd?",
+        "bit-and", "bit-or", "bit-xor", "bit-not", "bit-and-not", "bit-shift-left", "bit-shift-right", "unsigned-bit-shift-right",
+        "bit-set", "bit-clear", "bit-flip", "bit-test",
+        "byte", "short", "int", "long", "float", "double", "char", "boolean", "bigint", "bigdec",
+        "unchecked-byte", "unchecked-short", "unchecked-int", "unchecked-long", "unchecked-float", "unchecked-double", "unchecked-char",
+        "str", "subs", "parse-long", "parse-double", "parse-boolean", "parse-uuid", "name", "namespace", "keyword", "symbol", "gensym",
+        "format", "pr-str", "prn-str", "print-str", "println-str", "pr", "prn", "print", "println", "newline", "flush", "read-line", "read-string",
+        "re-pattern", "re-find", "re-matches", "re-seq", "re-matcher", "re-groups",
+        "volatile?", "meta", "with-meta", "reset-meta!", "add-watch", "remove-watch", "set-validator!", "get-validator",
+        "ex-cause",
+        "find-var", "ns-name", "ns-map", "ns-publics", "ns-aliases", "in-ns", "create-ns", "find-ns", "the-ns",
+        "make-hierarchy", "derive", "underive", "isa?", "parents", "ancestors", "descendants",
+        "satisfies?", "extends?", "extenders", "__extend_protocol",
+        "__defmulti", "__defmethod", "__multimethod_dispatch", "methods", "get-method", "remove-method", "prefer-method", "prefers",
+        "class", "type", "bases", "supers", "__jvm_static", "__jvm_new", "__jvm_method", "__jvm_instanceof",
+        "make-array", "aget", "aset", "alength", "aclone",
+        "object-array", "long-array", "int-array", "short-array", "double-array", "float-array", "byte-array", "char-array", "boolean-array",
+        "into-array", "to-array",
+        "require", "use", "load-file", "load-string", "requiring-resolve",
+        "eval", "rand", "rand-int"
+    ]
+    for nm in core_names {
+        let _ = jolt.vm.eval.register_host_fn(mut vm, "clojure.core/$nm")
+    }
+    // 6. `clojure.string/*`, `clojure.set/*`, `clojure.walk/*`
+    let str_names: [str] = [
+        "join", "split", "split-lines", "replace", "replace-first",
+        "starts-with?", "ends-with?", "includes?", "index-of", "last-index-of",
+        "trim", "triml", "trimr", "trim-newline", "lower-case", "upper-case",
+        "capitalize", "reverse", "blank?", "escape", "re-quote-replacement"
+    ]
+    for nm in str_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "clojure.string/$nm") }
+    let set_names: [str] = [
+        "union", "intersection", "difference", "select", "subset?", "superset?",
+        "rename-keys", "rename", "map-invert", "project", "index", "join"
+    ]
+    for nm in set_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "clojure.set/$nm") }
+    let walk_names: [str] = [
+        "walk", "prewalk", "postwalk", "prewalk-replace", "postwalk-replace",
+        "keywordize-keys", "stringify-keys"
+    ]
+    for nm in walk_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "clojure.walk/$nm") }
+    // 7. `jolt.fibers/*`, `clojure.core.async/*`, `babashka.fs/*`, `System/*`
+    let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.fibers/fiber?")
+    let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.fibers/carrier-count")
+    let async_names: [str] = ["chan", "buffer", "dropping-buffer", "sliding-buffer", "timeout", "go-thunk"]
+    for nm in async_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "clojure.core.async/$nm") }
+    let fs_names: [str] = [
+        "file-name", "parent", "extension", "strip-ext", "split-ext",
+        "normalize", "path", "join", "components", "absolute?", "relative?",
+        "exists?", "directory?", "regular-file?", "cwd", "canonicalize"
+    ]
+    for nm in fs_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "babashka.fs/$nm") }
+    let sys_names: [str] = ["nanoTime", "currentTimeMillis", "getenv", "getProperty", "lineSeparator"]
+    for nm in sys_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "System/$nm") }
+    // 8. Compiler / interop host fns (exact 28 registered by `ensure_compiler_runtime`)
+    let comp_names: [str] = [
+        "jolt.comp/record-get", "jolt.comp/record-assoc",
+        "jolt.comp/deftype-get-field", "jolt.comp/deftype-set-field",
+        "jolt.comp/map-to-record", "jolt.comp/extend-proto",
+        "jolt.comp/proto-lookup", "jolt.comp/satisfies?",
+        "jolt.comp/mm-make", "jolt.comp/mm-add-method", "jolt.comp/mm-resolve",
+        "jolt.comp/derive", "jolt.comp/isa?",
+        "jolt.comp/delay-make", "jolt.comp/delay-deref",
+        "jolt.comp/lazy-seq-make", "jolt.comp/lazy-seq-force",
+        "jolt.comp/make-error", "jolt.comp/meta", "jolt.comp/with-meta",
+        "jolt.comp/def-meta!", "jolt.comp/var-macro-set!",
+        "jolt.comp/var-dyn-set!", "jolt.comp/var-priv-set!",
+        "jolt.interop/new-instance", "jolt.interop/invoke-static",
+        "jolt.interop/invoke-method", "jolt.interop/is-builtin-type"
+    ]
+    for nm in comp_names { let _ = jolt.vm.eval.register_host_fn(mut vm, nm) }
+}
+
+priv fn find_type_id(env: jolt.vm.var_ns.VmEnv, ns_name: str, name: str) -> Option<u32> {
+    for i in 0..env.types.len() {
+        if env.types[i].ns_name == ns_name && env.types[i].name == name {
+            return .Some(env.types[i].id)
+        }
+    }
+    .None
+}
+
+priv fn find_proto_id(vm: jolt.vm.eval.Vm, ns_name: str, name: str) -> Option<u32> {
+    let found: Option<u32> = .None
+    for i in 0..vm.protos.len() {
+        if vm.protos[i].ns_name == ns_name && vm.protos[i].name == name {
+            found = .Some(vm.protos[i].id)
+        }
+    }
+    found
+}
+
+pub fn rehydrate_runtime_host(vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> Result<(), str> {
+    let .Some(ed_id) = find_type_id(vm.env, "__jolt.rt", "Eduction") else {
+        return .Err("missing __jolt.rt/Eduction in core image")
+    }
+    let .Some(ab_id) = find_type_id(vm.env, "__jolt.rt", "AsyncBuffer") else {
+        return .Err("missing __jolt.rt/AsyncBuffer in core image")
+    }
+    let .Some(mt_id) = find_type_id(vm.env, "__jolt.rt", "RegexMatcher") else {
+        return .Err("missing __jolt.rt/RegexMatcher in core image")
+    }
+    let .Some(ns_id) = find_type_id(vm.env, "__jolt.rt", "Namespace") else {
+        return .Err("missing __jolt.rt/Namespace in core image")
+    }
+    let .Some(hv_id) = jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*global-hierarchy*") else {
+        return .Err("missing __jolt.rt/*global-hierarchy* in core image")
+    }
+    let .Some(tr_id) = find_proto_id(vm, "jolt.rt", "__rt_apply_tramp__") else {
+        return .Err("missing jolt.rt/__rt_apply_tramp__ in core image")
+    }
+    let .Some(mm_id) = find_proto_id(vm, "jolt.rt", "__rt_mm_call__") else {
+        return .Err("missing jolt.rt/__rt_mm_call__ in core image")
+    }
+    let .Some(sl_id) = find_proto_id(vm, "jolt.scheme", "__scheme_lambda__") else {
+        return .Err("missing jolt.scheme/__scheme_lambda__ in core image")
+    }
+    rt.eduction_type_id = ed_id
+    rt.async_buf_type_id = ab_id
+    rt.matcher_type_id = mt_id
+    rt.ns_type_id = ns_id
+    rt.hierarchy_var_id = hv_id
+    rt.hierarchy = vm.env.vars[hv_id.to_u64()].root
+    rt.tramp_proto_id = tr_id
+    rt.mm_call_proto_id = mm_id
+    rt.scheme_lambda_proto_id = sl_id
+    .Ok(())
 }
