@@ -1,0 +1,1467 @@
+namespace jolt.rt.scheme_interop
+
+// `jolt.scheme` interop runtime matching `stdlib/jolt/scheme.clj` and
+// `test/chez/jolt-scheme-test.clj`.
+//
+// Contract: RAW value sharing — numbers, strings, booleans, and chars cross
+// untouched; Scheme vectors (`HeapObj.SchemeVec`) and pairs (`HeapObj.SchemePair`)
+// are opaque host values distinct from Jolt vectors/lists; `call/cc` binds
+// directly to the VM's multi-shot `HFN_CALL_CC_MULTISHOT` primitive.
+
+// ============================================================================
+// R6RS S-expression AST (no Box needed — recursive solely via Vec<SExpr>)
+// ============================================================================
+
+pub enum SExpr {
+    Bool(bool)
+    Int(i64)
+    BigIntStr(str)
+    Float(f64)
+    Ratio(str, str)
+    Char(u32)
+    Str(str)
+    Sym(str)
+    List(Vec<SExpr>)
+    Dotted(Vec<SExpr>) // items[0..len-1] are head elems, items[len-1] is cdr tail
+    Vector(Vec<SExpr>)
+}
+
+// Scheme lexical closure stored on RuntimeHost, wrapped as a first-class VM Closure.
+pub struct SchemeClosureData {
+    pub params: Vec<str>
+    pub rest_param: Option<str>
+    pub body: Vec<SExpr>
+    pub env_keys: Vec<str>
+    pub env_cells: Vec<u32>
+}
+
+priv struct Reader {
+    src: str
+    bytes: Vec<u8>
+    pos: u64
+}
+
+priv fn Reader.new(src: str) -> Reader {
+    let raw = std.bytes.of_str(src)
+    Reader {
+        src: src.clone()
+        bytes: move raw
+        pos: 0
+    }
+}
+
+priv fn Reader.eof(r: Reader) -> bool {
+    r.pos >= r.bytes.len()
+}
+
+priv fn Reader.peek(r: Reader) -> u8 {
+    if r.pos < r.bytes.len() { r.bytes[r.pos] } else { 0u8 }
+}
+
+priv fn Reader.peek_at(r: Reader, off: u64) -> u8 {
+    let idx = r.pos + off
+    if idx < r.bytes.len() { r.bytes[idx] } else { 0u8 }
+}
+
+priv fn Reader.next(mut r: Reader) -> u8 {
+    let b = r.bytes[r.pos]
+    r.pos += 1
+    b
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0cu8 || b == 0x0bu8
+}
+
+priv fn is_delim(b: u8) -> bool {
+    b == 0u8 || is_ws(b) || b == '(' || b == ')' || b == '[' || b == ']' || b == '"' || b == ';' || b == '\'' || b == '`'
+}
+
+priv fn skip_ws_and_comments(mut r: Reader) -> Result<(), str> {
+    while !r.eof() {
+        let b = r.peek()
+        if is_ws(b) {
+            r.pos += 1
+            continue
+        }
+        if b == ';' {
+            while !r.eof() && r.peek() != '\n' {
+                r.pos += 1
+            }
+            continue
+        }
+        if b == '#' && r.peek_at(1) == '|' {
+            // Nested block comment #| ... |#
+            r.pos += 2
+            let depth: u64 = 1
+            while !r.eof() && depth > 0 {
+                if r.peek() == '#' && r.peek_at(1) == '|' {
+                    depth += 1
+                    r.pos += 2
+                } else if r.peek() == '|' && r.peek_at(1) == '#' {
+                    depth -= 1
+                    r.pos += 2
+                } else {
+                    r.pos += 1
+                }
+            }
+            if depth != 0 {
+                return .Err("unterminated #| block comment")
+            }
+            continue
+        }
+        if b == '#' && r.peek_at(1) == ';' {
+            r.pos += 2
+            let _ = read_datum(mut r)?
+            continue
+        }
+        break
+    }
+    .Ok(())
+}
+
+priv fn parse_hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10u8).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10u8).to_u32()) }
+    .None
+}
+
+priv fn read_string_lit(mut r: Reader) -> Result<SExpr, str> {
+    r.pos += 1 // consume opening '"'
+    let out = std.bytes.Bytes.new()
+    while !r.eof() {
+        let b = r.next()
+        if b == '"' {
+            return .Ok(.Str(out.to_str() ?? ""))
+        }
+        if b == '\\' {
+            if r.eof() { return .Err("unterminated string escape") }
+            let esc = r.next()
+            match esc {
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                'a' => out.push_byte(0x07u8)
+                'b' => out.push_byte(0x08u8)
+                'f' => out.push_byte(0x0cu8)
+                'v' => out.push_byte(0x0bu8)
+                '\\' => out.push_byte('\\')
+                '"' => out.push_byte('"')
+                'x' => {
+                    let cp: u32 = 0u32
+                    let saw = false
+                    while !r.eof() && r.peek() != ';' {
+                        let .Some(d) = parse_hex_digit(r.peek()) else {
+                            return .Err("invalid hex escape in string")
+                        }
+                        cp = (cp << 4u32) | d
+                        r.pos += 1
+                        saw = true
+                    }
+                    if !saw || r.eof() { return .Err("unterminated \\x escape in string") }
+                    r.pos += 1 // consume ';'
+                    let tmp = ""
+                    std.text.push_scalar(mut tmp, cp)
+                    out.push_str(tmp)
+                }
+                other => out.push_byte(other)
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    .Err("unterminated string literal")
+}
+
+priv fn read_token(mut r: Reader) -> str {
+    let start = r.pos
+    while !r.eof() && !is_delim(r.peek()) {
+        r.pos += 1
+    }
+    let s: view str = r.src[start..r.pos]
+    s.to_owned()
+}
+
+priv fn parse_radix_i64(s: str, radix: i64) -> Option<i64> {
+    let bs = std.bytes.of_str(s)
+    if bs.is_empty() { return .None }
+    let i: u64 = 0
+    let neg = false
+    if bs[0] == '-' { neg = true; i = 1 } else if bs[0] == '+' { i = 1 }
+    if i >= bs.len() { return .None }
+    let acc: i64 = 0
+    while i < bs.len() {
+        let dig_opt: Option<i64> = if bs[i] >= '0' && bs[i] <= '9' {
+            .Some((bs[i] - '0').to_i64())
+        } else if bs[i] >= 'a' && bs[i] <= 'f' {
+            .Some((bs[i] - 'a' + 10u8).to_i64())
+        } else if bs[i] >= 'A' && bs[i] <= 'F' {
+            .Some((bs[i] - 'A' + 10u8).to_i64())
+        } else { .None }
+        let .Some(d) = dig_opt else { return .None }
+        if d >= radix { return .None }
+        acc = (try { Option.Some(acc.checked_mul(radix)?) } catch { std.Overflow { .. } => .None }) ?? return .None
+        acc = (try { Option.Some(acc.checked_add(d)?) } catch { std.Overflow { .. } => .None }) ?? return .None
+        i += 1
+    }
+    if neg { try { Option.Some(acc.checked_mul(-1)?) } catch { std.Overflow { .. } => .None } } else { .Some(acc) }
+}
+
+priv fn is_all_digits_from(s: str, start: u64) -> bool {
+    let bs = std.bytes.of_str(s)
+    if start >= bs.len() { return false }
+    for i in start..bs.len() {
+        if bs[i] < '0' || bs[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn parse_atom_token(tok: str) -> SExpr {
+    // Check ratio a/b
+    if (try { Option.Some(tok.find("/")?) } catch { NotFound { .. } => .None }) is .Some(slash) {
+        if slash > 0 && slash + 1 < tok.len() {
+            let num_s: view str = tok[0..slash]
+            let den_s: view str = tok[(slash + 1)..tok.len()]
+            let nstart: u64 = if num_s.starts_with("-") || num_s.starts_with("+") { 1 } else { 0 }
+            if is_all_digits_from(num_s.to_owned(), nstart) && is_all_digits_from(den_s.to_owned(), 0) {
+                return .Ratio(num_s.to_owned(), den_s.to_owned())
+            }
+        }
+    }
+    // Check integer
+    if (try { Option.Some(std.num.parse_i64(tok)?) } catch { Malformed { .. } => .None, std.Overflow { .. } => .None }) is .Some(n) {
+        return .Int(n)
+    }
+    let start: u64 = if tok.starts_with("-") || tok.starts_with("+") { 1 } else { 0 }
+    if is_all_digits_from(tok, start) {
+        return .BigIntStr(tok.clone())
+    }
+    // Check float
+    if tok.contains(".") || tok.contains("e") || tok.contains("E") {
+        let bs = std.bytes.of_str(tok)
+        if !bs.is_empty() && ((bs[0] >= '0' && bs[0] <= '9') || bs[0] == '-' || bs[0] == '+' || bs[0] == '.') {
+            if (try { Option.Some(std.num.parse_f64(tok)?) } catch { Malformed { .. } => .None }) is .Some(f) {
+                return .Float(f)
+            }
+        }
+    }
+    .Sym(tok.clone())
+}
+
+priv fn read_hash(mut r: Reader) -> Result<SExpr, str> {
+    r.pos += 1 // consume '#'
+    if r.eof() { return .Err("unexpected EOF after #") }
+    let b = r.peek()
+    if b == '(' {
+        // Vector literal #(...)
+        let list_expr = read_list(mut r, ')')?
+        return match move list_expr {
+            .List(items) => .Ok(.Vector(move items))
+            _ => .Err("invalid dotted vector literal")
+        }
+    }
+    if b == '\\' {
+        r.pos += 1
+        if r.eof() { return .Err("unexpected EOF after #\\") }
+        let start = r.pos
+        if !is_delim(r.peek()) {
+            while !r.eof() && !is_delim(r.peek()) { r.pos += 1 }
+        } else {
+            r.pos += 1
+        }
+        let name: view str = r.src[start..r.pos]
+        let ns = name.to_owned()
+        if ns == "space" { return .Ok(.Char(32u32)) }
+        if ns == "newline" { return .Ok(.Char(10u32)) }
+        if ns == "tab" { return .Ok(.Char(9u32)) }
+        if ns == "return" { return .Ok(.Char(13u32)) }
+        if ns == "backspace" { return .Ok(.Char(8u32)) }
+        if ns == "page" || ns == "formfeed" { return .Ok(.Char(12u32)) }
+        if ns == "nul" { return .Ok(.Char(0u32)) }
+        if ns == "alarm" { return .Ok(.Char(7u32)) }
+        if ns == "esc" { return .Ok(.Char(27u32)) }
+        if ns == "delete" { return .Ok(.Char(127u32)) }
+        if ns.starts_with("x") && ns.len() > 1 {
+            let hex: view str = ns[1..ns.len()]
+            if parse_radix_i64(hex.to_owned(), 16) is .Some(cp) {
+                return .Ok(.Char(cp.to_u32()))
+            }
+        }
+        let dec = std.text.decode_char(ns, 0)
+        let cp: u32 = dec.c
+        return .Ok(.Char(cp))
+    }
+    let tok = read_token(mut r)
+    if tok == "t" || tok == "true" { return .Ok(.Bool(true)) }
+    if tok == "f" || tok == "false" { return .Ok(.Bool(false)) }
+    if tok.starts_with("x") || tok.starts_with("X") {
+        let rest: view str = tok[1..tok.len()]
+        if parse_radix_i64(rest.to_owned(), 16) is .Some(n) { return .Ok(.Int(n)) }
+    }
+    if tok.starts_with("o") || tok.starts_with("O") {
+        let rest: view str = tok[1..tok.len()]
+        if parse_radix_i64(rest.to_owned(), 8) is .Some(n) { return .Ok(.Int(n)) }
+    }
+    if tok.starts_with("b") || tok.starts_with("B") {
+        let rest: view str = tok[1..tok.len()]
+        if parse_radix_i64(rest.to_owned(), 2) is .Some(n) { return .Ok(.Int(n)) }
+    }
+    .Err("unsupported Scheme # syntax: #$tok")
+}
+
+priv fn read_list(mut r: Reader, close: u8) -> Result<SExpr, str> {
+    r.pos += 1 // consume '(' or '['
+    let items: Vec<SExpr> = []
+    loop {
+        skip_ws_and_comments(mut r)?
+        if r.eof() { return .Err("unterminated list") }
+        if r.peek() == close {
+            r.pos += 1
+            return .Ok(.List(move items))
+        }
+        if r.peek() == '.' && is_delim(r.peek_at(1)) {
+            if items.is_empty() { return .Err("unexpected dot at start of list") }
+            r.pos += 1
+            let tail = read_datum(mut r)?
+            skip_ws_and_comments(mut r)?
+            if r.eof() || r.peek() != close { return .Err("expected closing paren after dotted tail") }
+            r.pos += 1
+            items.push(move tail)
+            return .Ok(.Dotted(move items))
+        }
+        let d = read_datum(mut r)?
+        items.push(move d)
+    }
+}
+
+priv fn wrap_quote(head: str, move inner: SExpr) -> SExpr {
+    .List([.Sym(head.clone()), move inner])
+}
+
+priv fn read_datum(mut r: Reader) -> Result<SExpr, str> {
+    skip_ws_and_comments(mut r)?
+    if r.eof() { return .Err("unexpected EOF in Scheme source") }
+    let b = r.peek()
+    if b == '(' { return read_list(mut r, ')') }
+    if b == '[' { return read_list(mut r, ']') }
+    if b == '"' { return read_string_lit(mut r) }
+    if b == '#' { return read_hash(mut r) }
+    if b == '\'' {
+        r.pos += 1
+        return .Ok(wrap_quote("quote", read_datum(mut r)?))
+    }
+    if b == '`' {
+        r.pos += 1
+        return .Ok(wrap_quote("quasiquote", read_datum(mut r)?))
+    }
+    if b == ',' {
+        r.pos += 1
+        if r.peek() == '@' {
+            r.pos += 1
+            return .Ok(wrap_quote("unquote-splicing", read_datum(mut r)?))
+        }
+        return .Ok(wrap_quote("unquote", read_datum(mut r)?))
+    }
+    if b == ')' || b == ']' {
+        return .Err("unexpected closing delimiter in Scheme source")
+    }
+    let tok = read_token(mut r)
+    .Ok(parse_atom_token(tok))
+}
+
+pub fn read_scheme_forms(src: str) -> Result<Vec<SExpr>, str> {
+    let r = Reader.new(src)
+    let out: Vec<SExpr> = []
+    loop {
+        skip_ws_and_comments(mut r)?
+        if r.eof() { break }
+        out.push(read_datum(mut r)?)
+    }
+    .Ok(move out)
+}
+
+// ============================================================================
+// Scheme value & predicate helpers
+// ============================================================================
+
+priv fn err_val(mut vm: jolt.vm.eval.Vm, class_id: u32, msg: str) -> jolt.vm.value.JVal {
+    jolt.vm.eval.make_throwable(mut vm, class_id, msg, jolt.vm.value.JVal.nil())
+}
+
+priv fn is_scheme_vec(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .SchemeVec { .. })
+}
+
+priv fn is_scheme_pair(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .SchemePair { .. })
+}
+
+priv fn is_scheme_null(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .EmptyList { .. })
+}
+
+priv fn is_scheme_truthy(v: jolt.vm.value.JVal) -> bool {
+    // In Scheme, ONLY `#f` is falsy! (`nil`, `'()`, `0` are truthy.)
+    !v.is_false()
+}
+
+priv fn scheme_list_from_slice(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    let cur = heap.empty_list_val
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        cur = jolt.vm.heap.alloc_obj(mut heap, .SchemePair { car: items[i], cdr: cur })
+    }
+    cur
+}
+
+priv fn scheme_list_to_vec(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<Vec<jolt.vm.value.JVal>, str> {
+    let out: Vec<jolt.vm.value.JVal> = []
+    let cur = v
+    loop {
+        if is_scheme_null(heap, cur) {
+            return .Ok(move out)
+        }
+        if is_scheme_pair(heap, cur) {
+            match heap.objs[cur.as_obj_id().to_u64()].obj {
+                .SchemePair { car, cdr } => {
+                    out.push(car)
+                    cur = cdr
+                }
+                _ => return .Err("not a proper list")
+            }
+            continue
+        }
+        // Also tolerate Jolt lists/vectors passed into apply/length
+        if cur.is_obj() {
+            let u = cur.as_obj_id().to_u64()
+            if heap.objs[u].obj is .List { first, rest, .. } {
+                out.push(first)
+                cur = rest
+                continue
+            }
+        }
+        return .Err("expected proper Scheme list")
+    }
+}
+
+priv fn scheme_equal(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
+    if a.word == b.word { return true }
+    if is_scheme_pair(heap, a) && is_scheme_pair(heap, b) {
+        let (ac, ad) = match heap.objs[a.as_obj_id().to_u64()].obj { .SchemePair { car, cdr } => (car, cdr), _ => return false }
+        let (bc, bd) = match heap.objs[b.as_obj_id().to_u64()].obj { .SchemePair { car, cdr } => (car, cdr), _ => return false }
+        return scheme_equal(heap, ac, bc) && scheme_equal(heap, ad, bd)
+    }
+    if is_scheme_vec(heap, a) && is_scheme_vec(heap, b) {
+        let al = match heap.objs[a.as_obj_id().to_u64()].obj { .SchemeVec { items } => items.len(), _ => return false }
+        let bl = match heap.objs[b.as_obj_id().to_u64()].obj { .SchemeVec { items } => items.len(), _ => return false }
+        if al != bl { return false }
+        for i in 0..al {
+            let av = match heap.objs[a.as_obj_id().to_u64()].obj { .SchemeVec { items } => items[i], _ => return false }
+            let bv = match heap.objs[b.as_obj_id().to_u64()].obj { .SchemeVec { items } => items[i], _ => return false }
+            if !scheme_equal(heap, av, bv) { return false }
+        }
+        return true
+    }
+    jolt.vm.ops.equiv(heap, a, b)
+}
+
+priv fn parse_bigint_from_str(s: str) -> bbp.vm.integer.BigInt {
+    let bytes = std.bytes.of_str(s)
+    let units: Vec<u16> = Vec.with_capacity(bytes.len())
+    for b in bytes { units.push(b.to_u16()) }
+    bbp.vm.bigint_core.parse_bigint_u16(units) ?? bbp.vm.integer.BigInt.zero()
+}
+
+priv fn expt_i64(mut heap: jolt.vm.heap.Heap, base_v: jolt.vm.value.JVal, exp_v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if jolt.vm.ops.as_i64_exact(heap, base_v) is .Some(b) {
+        if jolt.vm.ops.as_i64_exact(heap, exp_v) is .Some(e) {
+            if e >= 0 {
+                if e == 0 { return .Ok(jolt.vm.value.JVal.fixnum(1)) }
+                let acc = jolt.vm.ops.bigint_from_i64(1)
+                let cur = jolt.vm.ops.bigint_from_i64(b)
+                let p = e.to_u64()
+                while p > 0 {
+                    if (p & 1u64) != 0u64 {
+                        let tmp = bbp.vm.integer.BigInt.zero()
+                        bbp.vm.integer.multiply(mut tmp, acc, cur)
+                        bbp.vm.integer.copy_from(mut acc, tmp)
+                    }
+                    p >>= 1u64
+                    if p > 0 {
+                        let sq = bbp.vm.integer.BigInt.zero()
+                        bbp.vm.integer.multiply(mut sq, cur, cur)
+                        bbp.vm.integer.copy_from(mut cur, sq)
+                    }
+                }
+                return .Ok(jolt.vm.ops.make_int_from_bigint(mut heap, move acc))
+            }
+        }
+    }
+    let .Some(bf) = jolt.vm.ops.num_to_f64(heap, base_v) else { return .Err("expt: expected number") }
+    let .Some(ef) = jolt.vm.ops.num_to_f64(heap, exp_v) else { return .Err("expt: expected number") }
+    .Ok(jolt.vm.ops.make_double(mut heap, std.f64.pow(bf, ef)))
+}
+
+// ============================================================================
+// Built-in Scheme procedure registry & dispatch
+// ============================================================================
+
+priv fn is_builtin_scheme_proc(name: str) -> bool {
+    name == "call/cc" || name == "+" || name == "-" || name == "*" || name == "/"
+        || name == "=" || name == "<" || name == ">" || name == "<=" || name == ">="
+        || name == "expt" || name == "max" || name == "min" || name == "abs"
+        || name == "even?" || name == "odd?" || name == "zero?" || name == "positive?" || name == "negative?"
+        || name == "not" || name == "eq?" || name == "eqv?" || name == "equal?"
+        || name == "string-append" || name == "string-length" || name == "string?"
+        || name == "char-upcase" || name == "char-downcase" || name == "char?"
+        || name == "vector" || name == "vector?" || name == "vector-ref" || name == "vector-set!" || name == "vector-length"
+        || name == "car" || name == "cdr" || name == "cons" || name == "pair?" || name == "null?"
+        || name == "list" || name == "length" || name == "map" || name == "apply"
+        || name == "boolean?" || name == "number?" || name == "integer?" || name == "symbol?"
+}
+
+pub fn scheme_proc(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    name: str
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if name == "call/cc" {
+        return .Ok(jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_CALL_CC_MULTISHOT))
+    }
+    if rt.scheme_env.get_view(name) is .Some(v) {
+        return .Ok(v.to_owned())
+    }
+    if is_builtin_scheme_proc(name) {
+        let hid = jolt.vm.eval.register_host_fn(mut vm, "__scheme_proc/$name")
+        return .Ok(jolt.vm.value.JVal.host_fn_id(hid))
+    }
+    .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "no top-level Scheme binding: $name"))
+}
+
+priv fn apply_scheme_builtin(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    name: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let b_t = jolt.vm.value.JVal.true_val()
+    let b_f = jolt.vm.value.JVal.false_val()
+
+    if name == "+" {
+        let acc = jolt.vm.value.JVal.fixnum(0)
+        for a in args {
+            match jolt.vm.ops.add_promote(mut vm.heap, acc, a) {
+                .Ok(v) => acc = v
+                .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m))
+            }
+        }
+        return .Ok(acc)
+    }
+    if name == "-" {
+        if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "- requires at least 1 arg")) }
+        if args.len() == 1 {
+            return match jolt.vm.ops.neg_promote(mut vm.heap, args[0]) {
+                .Ok(v) => .Ok(v)
+                .Err(m) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m))
+            }
+        }
+        let acc = args[0]
+        for i in 1..args.len() {
+            match jolt.vm.ops.sub_promote(mut vm.heap, acc, args[i]) {
+                .Ok(v) => acc = v
+                .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m))
+            }
+        }
+        return .Ok(acc)
+    }
+    if name == "*" {
+        let acc = jolt.vm.value.JVal.fixnum(1)
+        for a in args {
+            match jolt.vm.ops.mul_promote(mut vm.heap, acc, a) {
+                .Ok(v) => acc = v
+                .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m))
+            }
+        }
+        return .Ok(acc)
+    }
+    if name == "/" {
+        if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "/ requires at least 1 arg")) }
+        if args.len() == 1 {
+            return match jolt.vm.ops.div_exact(mut vm.heap, jolt.vm.value.JVal.fixnum(1), args[0]) {
+                .Ok(v) => .Ok(v)
+                .Err(m) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m))
+            }
+        }
+        let acc = args[0]
+        for i in 1..args.len() {
+            match jolt.vm.ops.div_exact(mut vm.heap, acc, args[i]) {
+                .Ok(v) => acc = v
+                .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m))
+            }
+        }
+        return .Ok(acc)
+    }
+    if name == "=" {
+        if args.len() < 2 { return .Ok(b_t) }
+        for i in 1..args.len() {
+            if !jolt.vm.ops.num_equiv(vm.heap, args[i - 1], args[i]) { return .Ok(b_f) }
+        }
+        return .Ok(b_t)
+    }
+    if name == "<" || name == ">" || name == "<=" || name == ">=" {
+        if args.len() < 2 { return .Ok(b_t) }
+        for i in 1..args.len() {
+            let cmp = match jolt.vm.ops.compare_vals(vm.heap, args[i - 1], args[i]) {
+                .Ok(c) => c
+                .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, m))
+            }
+            let ok = if name == "<" { cmp < 0 } else if name == ">" { cmp > 0 } else if name == "<=" { cmp <= 0 } else { cmp >= 0 }
+            if !ok { return .Ok(b_f) }
+        }
+        return .Ok(b_t)
+    }
+    if name == "expt" {
+        if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "expt expects 2 args")) }
+        return match expt_i64(mut vm.heap, args[0], args[1]) {
+            .Ok(v) => .Ok(v)
+            .Err(m) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m))
+        }
+    }
+    if name == "max" || name == "min" {
+        if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name requires at least 1 arg")) }
+        let best = args[0]
+        for i in 1..args.len() {
+            let cmp = match jolt.vm.ops.compare_vals(vm.heap, args[i], best) {
+                .Ok(c) => c
+                .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, m))
+            }
+            if (name == "max" && cmp > 0) || (name == "min" && cmp < 0) { best = args[i] }
+        }
+        return .Ok(best)
+    }
+    if name == "abs" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "abs expects 1 arg")) }
+        let cmp = jolt.vm.ops.compare_vals(vm.heap, args[0], jolt.vm.value.JVal.fixnum(0)).ok() ?? 0
+        if cmp < 0 {
+            return match jolt.vm.ops.neg_promote(mut vm.heap, args[0]) {
+                .Ok(v) => .Ok(v)
+                .Err(m) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m))
+            }
+        }
+        return .Ok(args[0])
+    }
+    if name == "even?" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "even? expects 1 arg")) }
+        let .Some(n) = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) else {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "even?: expected integer"))
+        }
+        return .Ok(jolt.vm.value.JVal.bool_val(n % 2 == 0))
+    }
+    if name == "odd?" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "odd? expects 1 arg")) }
+        let .Some(n) = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) else {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "odd?: expected integer"))
+        }
+        return .Ok(jolt.vm.value.JVal.bool_val(n % 2 != 0))
+    }
+    if name == "zero?" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "zero? expects 1 arg")) }
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.num_equiv(vm.heap, args[0], jolt.vm.value.JVal.fixnum(0))))
+    }
+    if name == "positive?" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "positive? expects 1 arg")) }
+        let cmp = jolt.vm.ops.compare_vals(vm.heap, args[0], jolt.vm.value.JVal.fixnum(0)).ok() ?? 0
+        return .Ok(jolt.vm.value.JVal.bool_val(cmp > 0))
+    }
+    if name == "negative?" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "negative? expects 1 arg")) }
+        let cmp = jolt.vm.ops.compare_vals(vm.heap, args[0], jolt.vm.value.JVal.fixnum(0)).ok() ?? 0
+        return .Ok(jolt.vm.value.JVal.bool_val(cmp < 0))
+    }
+    if name == "not" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "not expects 1 arg")) }
+        return .Ok(jolt.vm.value.JVal.bool_val(args[0].is_false()))
+    }
+    if name == "eq?" || name == "eqv?" {
+        if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects 2 args")) }
+        if name == "eqv?" {
+            return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.identical(args[0], args[1]) || jolt.vm.ops.equiv(vm.heap, args[0], args[1])))
+        }
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.identical(args[0], args[1])))
+    }
+    if name == "equal?" {
+        if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "equal? expects 2 args")) }
+        return .Ok(jolt.vm.value.JVal.bool_val(scheme_equal(vm.heap, args[0], args[1])))
+    }
+    if name == "string-append" {
+        let out = ""
+        for a in args {
+            if !a.is_string() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "string-append: expected string")) }
+            out.push(jolt.vm.intern.get_str_view(vm.heap.intern.strings, a.as_string_id()))
+        }
+        return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, out))
+    }
+    if name == "string-length" {
+        if args.len() != 1 || !args[0].is_string() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "string-length: expected string")) }
+        let n = jolt.vm.intern.codepoint_len(vm.heap.intern.strings, args[0].as_string_id())
+        return .Ok(jolt.vm.value.JVal.fixnum(n.to_i64()))
+    }
+    if name == "string?" { return .Ok(jolt.vm.value.JVal.bool_val(args.len() == 1 && args[0].is_string())) }
+    if name == "char?" { return .Ok(jolt.vm.value.JVal.bool_val(args.len() == 1 && args[0].is_char())) }
+    if name == "char-upcase" {
+        if args.len() != 1 || !args[0].is_char() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "char-upcase: expected char")) }
+        let cp = args[0].as_char()
+        if std.text.Char.check(cp) is .Some(ch) {
+            let u: u32 = std.text.upper_char(ch)
+            return .Ok(jolt.vm.value.JVal.char_val(u))
+        }
+        return .Ok(args[0])
+    }
+    if name == "char-downcase" {
+        if args.len() != 1 || !args[0].is_char() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "char-downcase: expected char")) }
+        let cp = args[0].as_char()
+        if std.text.Char.check(cp) is .Some(ch) {
+            let u: u32 = std.text.lower_char(ch)
+            return .Ok(jolt.vm.value.JVal.char_val(u))
+        }
+        return .Ok(args[0])
+    }
+    if name == "vector" {
+        let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
+        for a in args { items.push(a) }
+        return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SchemeVec { items: move items }))
+    }
+    if name == "vector?" {
+        return .Ok(jolt.vm.value.JVal.bool_val(args.len() == 1 && is_scheme_vec(vm.heap, args[0])))
+    }
+    if name == "vector-length" {
+        if args.len() != 1 || !is_scheme_vec(vm.heap, args[0]) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "vector-length: expected Scheme vector"))
+        }
+        let n = match vm.heap.objs[args[0].as_obj_id().to_u64()].obj { .SchemeVec { items } => items.len(), _ => 0 }
+        return .Ok(jolt.vm.value.JVal.fixnum(n.to_i64()))
+    }
+    if name == "vector-ref" {
+        if args.len() != 2 || !is_scheme_vec(vm.heap, args[0]) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "vector-ref: expected Scheme vector and index"))
+        }
+        let .Some(idx) = jolt.vm.ops.as_i64_exact(vm.heap, args[1]) else {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "vector-ref: invalid index"))
+        }
+        return match vm.heap.objs[args[0].as_obj_id().to_u64()].obj {
+            .SchemeVec { items } => {
+                if idx < 0 || idx.to_u64() >= items.len() {
+                    .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "vector-ref: index out of range"))
+                } else {
+                    .Ok(items[idx.to_u64()])
+                }
+            }
+            _ => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "vector-ref: not a Scheme vector"))
+        }
+    }
+    if name == "vector-set!" {
+        if args.len() != 3 || !is_scheme_vec(vm.heap, args[0]) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "vector-set!: expected Scheme vector, index, value"))
+        }
+        let .Some(idx) = jolt.vm.ops.as_i64_exact(vm.heap, args[1]) else {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "vector-set!: invalid index"))
+        }
+        let u = args[0].as_obj_id().to_u64()
+        let old = std.mem.replace(mut vm.heap.objs[u].obj, .Free)
+        let ok = true
+        vm.heap.objs[u].obj = match move old {
+            .SchemeVec { items } => {
+                if idx < 0 || idx.to_u64() >= items.len() {
+                    ok = false
+                } else {
+                    items[idx.to_u64()] = args[2]
+                }
+                .SchemeVec { items: move items }
+            }
+            other => { ok = false; move other }
+        }
+        if !ok { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "vector-set!: index out of range")) }
+        return .Ok(nil_v)
+    }
+    if name == "car" {
+        if args.len() != 1 || !is_scheme_pair(vm.heap, args[0]) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "car: expected pair"))
+        }
+        return match vm.heap.objs[args[0].as_obj_id().to_u64()].obj {
+            .SchemePair { car, .. } => .Ok(car)
+            _ => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "car: expected pair"))
+        }
+    }
+    if name == "cdr" {
+        if args.len() != 1 || !is_scheme_pair(vm.heap, args[0]) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "cdr: expected pair"))
+        }
+        return match vm.heap.objs[args[0].as_obj_id().to_u64()].obj {
+            .SchemePair { cdr, .. } => .Ok(cdr)
+            _ => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "cdr: expected pair"))
+        }
+    }
+    if name == "cons" {
+        if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "cons expects 2 args")) }
+        return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SchemePair { car: args[0], cdr: args[1] }))
+    }
+    if name == "pair?" { return .Ok(jolt.vm.value.JVal.bool_val(args.len() == 1 && is_scheme_pair(vm.heap, args[0]))) }
+    if name == "null?" { return .Ok(jolt.vm.value.JVal.bool_val(args.len() == 1 && is_scheme_null(vm.heap, args[0]))) }
+    if name == "list" { return .Ok(scheme_list_from_slice(mut vm.heap, args)) }
+    if name == "length" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "length expects 1 arg")) }
+        return match scheme_list_to_vec(vm.heap, args[0]) {
+            .Ok(xs) => .Ok(jolt.vm.value.JVal.fixnum(xs.len().to_i64()))
+            .Err(m) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m))
+        }
+    }
+    if name == "map" {
+        if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "map expects proc and list")) }
+        let proc = args[0]
+        let lists: Vec<Vec<jolt.vm.value.JVal>> = []
+        let min_len: u64 = 1_000_000
+        for i in 1..args.len() {
+            let xs = match scheme_list_to_vec(vm.heap, args[i]) {
+                .Ok(v) => move v
+                .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m))
+            }
+            if xs.len() < min_len { min_len = xs.len() }
+            lists.push(move xs)
+        }
+        let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(min_len)
+        for j in 0..min_len {
+            let call_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(lists.len())
+            for li in 0..lists.len() { call_args.push(lists[li][j]) }
+            out.push(jolt.rt.core_natives.call_with_host(mut vm, mut rt, proc, call_args)?)
+        }
+        return .Ok(scheme_list_from_slice(mut vm.heap, out))
+    }
+    if name == "apply" {
+        if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "apply expects proc and args")) }
+        let call_args: Vec<jolt.vm.value.JVal> = []
+        for i in 1..(args.len() - 1) { call_args.push(args[i]) }
+        let tail = match scheme_list_to_vec(vm.heap, args[args.len() - 1]) {
+            .Ok(v) => move v
+            .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m))
+        }
+        for t in tail { call_args.push(t) }
+        return jolt.rt.core_natives.call_with_host(mut vm, mut rt, args[0], call_args)
+    }
+    if name == "boolean?" { return .Ok(jolt.vm.value.JVal.bool_val(args.len() == 1 && args[0].is_bool())) }
+    if name == "number?" { return .Ok(jolt.vm.value.JVal.bool_val(args.len() == 1 && jolt.vm.ops.is_number(vm.heap, args[0]))) }
+    if name == "integer?" {
+        if args.len() != 1 { return .Ok(b_f) }
+        if jolt.vm.ops.is_exact_int(vm.heap, args[0]) { return .Ok(b_t) }
+        if jolt.vm.ops.as_floating_f64(vm.heap, args[0]) is .Some(f) {
+            return .Ok(jolt.vm.value.JVal.bool_val(f.is_finite() && std.f64.trunc(f) == f))
+        }
+        return .Ok(b_f)
+    }
+    if name == "symbol?" {
+        if args.len() != 1 { return .Ok(b_f) }
+        let v = args[0]
+        if v.is_sym_spelling() { return .Ok(b_t) }
+        if v.is_obj() && (vm.heap.objs[v.as_obj_id().to_u64()].obj is .Symbol { .. }) { return .Ok(b_t) }
+        return .Ok(b_f)
+    }
+    .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "no top-level Scheme binding: $name"))
+}
+
+// ============================================================================
+// R6RS Evaluator with persistent `rt.scheme_env` and mutable lexical cells
+// ============================================================================
+
+priv struct LexicalEnv {
+    keys: Vec<str>
+    cells: Vec<u32> // indices into rt.scheme_cells
+}
+
+priv fn LexicalEnv.empty() -> LexicalEnv {
+    LexicalEnv { keys: [], cells: [] }
+}
+
+priv fn LexicalEnv.clone_env(env: LexicalEnv) -> LexicalEnv {
+    let ks: Vec<str> = Vec.with_capacity(env.keys.len())
+    for k in env.keys { ks.push(k.clone()) }
+    let cs: Vec<u32> = Vec.with_capacity(env.cells.len())
+    Vec.append_copy(mut cs, env.cells)
+    LexicalEnv { keys: move ks, cells: move cs }
+}
+
+priv fn LexicalEnv.lookup(env: LexicalEnv, name: str) -> Option<u32> {
+    let i = env.keys.len()
+    while i > 0 {
+        i -= 1
+        if env.keys[i] == name {
+            return .Some(env.cells[i])
+        }
+    }
+    .None
+}
+
+priv fn LexicalEnv.bind(mut env: LexicalEnv, mut rt: jolt.rt.core_natives.RuntimeHost, name: str, val: jolt.vm.value.JVal) {
+    let cid = rt.scheme_cells.len().to_u32()
+    rt.scheme_cells.push(val)
+    env.keys.push(name.clone())
+    env.cells.push(cid)
+}
+
+priv fn quote_sexpr(mut vm: jolt.vm.eval.Vm, expr: SExpr) -> jolt.vm.value.JVal {
+    match expr {
+        .Bool(b) => jolt.vm.value.JVal.bool_val(b)
+        .Int(n) => jolt.vm.ops.make_long(mut vm.heap, n)
+        .BigIntStr(s) => jolt.vm.ops.alloc_bigint(mut vm.heap, parse_bigint_from_str(s))
+        .Float(f) => jolt.vm.ops.make_double(mut vm.heap, f)
+        .Ratio(ns, ds) => {
+            let nb = parse_bigint_from_str(ns)
+            let db = parse_bigint_from_str(ds)
+            jolt.vm.ops.make_ratio_bigints(mut vm.heap, nb, db).ok() ?? jolt.vm.value.JVal.nil()
+        }
+        .Char(cp) => jolt.vm.value.JVal.char_val(cp)
+        .Str(s) => jolt.vm.heap.alloc_string(mut vm.heap, s)
+        .Sym(s) => jolt.vm.heap.alloc_symbol(mut vm.heap, .None, s)
+        .List(items) => {
+            let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+            for it in items { vals.push(quote_sexpr(mut vm, it)) }
+            scheme_list_from_slice(mut vm.heap, vals)
+        }
+        .Dotted(items) => {
+            if items.is_empty() { return vm.heap.empty_list_val }
+            let acc = quote_sexpr(mut vm, items[items.len() - 1])
+            let i = items.len() - 1
+            while i > 0 {
+                i -= 1
+                let head = quote_sexpr(mut vm, items[i])
+                acc = jolt.vm.heap.alloc_obj(mut vm.heap, .SchemePair { car: head, cdr: acc })
+            }
+            acc
+        }
+        .Vector(items) => {
+            let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+            for it in items { vals.push(quote_sexpr(mut vm, it)) }
+            jolt.vm.heap.alloc_obj(mut vm.heap, .SchemeVec { items: move vals })
+        }
+    }
+}
+
+priv fn make_scheme_closure(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    env: LexicalEnv,
+    move params: Vec<str>,
+    move rest_param: Option<str>,
+    move body: Vec<SExpr>
+) -> jolt.vm.value.JVal {
+    let cid = rt.scheme_closures.len().to_u32()
+    let env_c = LexicalEnv.clone_env(env)
+    rt.scheme_closures.push(SchemeClosureData {
+        params: move params
+        rest_param: move rest_param
+        body: move body
+        env_keys: move env_c.keys
+        env_cells: move env_c.cells
+    })
+    jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: rt.scheme_lambda_proto_id
+        upvalues: [jolt.vm.value.JVal.fixnum(cid.to_i64())]
+        meta: jolt.vm.value.JVal.nil()
+    })
+}
+
+priv fn parse_lambda_formals(formal: SExpr) -> Result<(Vec<str>, Option<str>), str> {
+    match formal {
+        .Sym(name) => .Ok(([], .Some(name.clone())))
+        .List(items) => {
+            let ps: Vec<str> = Vec.with_capacity(items.len())
+            for it in items {
+                let .Sym(nm) = it else { return .Err("lambda parameter must be symbol") }
+                ps.push(nm.clone())
+            }
+            .Ok((move ps, .None))
+        }
+        .Dotted(items) => {
+            if items.len() < 2 { return .Err("invalid dotted lambda formals") }
+            let ps: Vec<str> = Vec.with_capacity(items.len() - 1)
+            for i in 0..(items.len() - 1) {
+                let .Sym(nm) = items[i] else { return .Err("lambda parameter must be symbol") }
+                ps.push(nm.clone())
+            }
+            let .Sym(rn) = items[items.len() - 1] else { return .Err("lambda rest parameter must be symbol") }
+            .Ok((move ps, .Some(rn.clone())))
+        }
+        _ => .Err("invalid lambda formals")
+    }
+}
+
+priv fn eval_begin(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut env: LexicalEnv,
+    forms: [SExpr],
+    is_top: bool
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let last = jolt.vm.value.JVal.nil()
+    for f in forms {
+        last = eval_expr(mut vm, mut rt, mut env, f, is_top)?
+    }
+    .Ok(last)
+}
+
+priv fn eval_quasiquote(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut env: LexicalEnv,
+    expr: SExpr,
+    depth: u64
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    match expr {
+        .List(items) => {
+            if items.len() == 2 {
+                if items[0] is .Sym(h) {
+                    if h == "unquote" {
+                        if depth == 0 {
+                            return eval_expr(mut vm, mut rt, mut env, items[1], false)
+                        }
+                        let inner = eval_quasiquote(mut vm, mut rt, mut env, items[1], depth - 1)?
+                        return .Ok(scheme_list_from_slice(mut vm.heap, [jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "unquote"), inner]))
+                    }
+                    if h == "quasiquote" {
+                        let inner = eval_quasiquote(mut vm, mut rt, mut env, items[1], depth + 1)?
+                        return .Ok(scheme_list_from_slice(mut vm.heap, [jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "quasiquote"), inner]))
+                    }
+                }
+            }
+            let acc: Vec<jolt.vm.value.JVal> = []
+            for it in items {
+                if depth == 0 && (it is .List(sub)) && sub.len() == 2 {
+                    if sub[0] is .Sym(sh) && sh == "unquote-splicing" {
+                        let sv = eval_expr(mut vm, mut rt, mut env, sub[1], false)?
+                        let xs = match scheme_list_to_vec(vm.heap, sv) {
+                            .Ok(v) => move v
+                            .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m))
+                        }
+                        for x in xs { acc.push(x) }
+                        continue
+                    }
+                }
+                acc.push(eval_quasiquote(mut vm, mut rt, mut env, it, depth)?)
+            }
+            .Ok(scheme_list_from_slice(mut vm.heap, acc))
+        }
+        other => .Ok(quote_sexpr(mut vm, other))
+    }
+}
+
+priv fn eval_expr(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut env: LexicalEnv,
+    expr: SExpr,
+    is_top: bool
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    match expr {
+        .Bool(b) => .Ok(jolt.vm.value.JVal.bool_val(b))
+        .Int(n) => .Ok(jolt.vm.ops.make_long(mut vm.heap, n))
+        .BigIntStr(s) => .Ok(jolt.vm.ops.alloc_bigint(mut vm.heap, parse_bigint_from_str(s)))
+        .Float(f) => .Ok(jolt.vm.ops.make_double(mut vm.heap, f))
+        .Ratio(ns, ds) => {
+            let nb = parse_bigint_from_str(ns)
+            let db = parse_bigint_from_str(ds)
+            match jolt.vm.ops.make_ratio_bigints(mut vm.heap, nb, db) {
+                .Ok(v) => .Ok(v)
+                .Err(m) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m))
+            }
+        }
+        .Char(cp) => .Ok(jolt.vm.value.JVal.char_val(cp))
+        .Str(s) => .Ok(jolt.vm.heap.alloc_string(mut vm.heap, s))
+        .Vector(items) => {
+            // In R6RS, literal vector datum evaluates to itself
+            let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+            for it in items { vals.push(quote_sexpr(mut vm, it)) }
+            .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SchemeVec { items: move vals }))
+        }
+        .Dotted(_) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "cannot evaluate dotted pair"))
+        .Sym(name) => {
+            if name == "jolt-nil" { return .Ok(nil_v) }
+            if env.lookup(name) is .Some(cid) {
+                return .Ok(rt.scheme_cells[cid.to_u64()])
+            }
+            scheme_proc(mut vm, mut rt, name)
+        }
+        .List(items) => {
+            if items.is_empty() { return .Ok(vm.heap.empty_list_val) }
+            if items[0] is .Sym(head) {
+                if head == "quote" {
+                    if items.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "quote expects 1 arg")) }
+                    return .Ok(quote_sexpr(mut vm, items[1]))
+                }
+                if head == "quasiquote" {
+                    if items.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "quasiquote expects 1 arg")) }
+                    return eval_quasiquote(mut vm, mut rt, mut env, items[1], 0)
+                }
+                if head == "if" {
+                    if items.len() < 3 || items.len() > 4 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "if expects 2 or 3 args")) }
+                    let cond = eval_expr(mut vm, mut rt, mut env, items[1], false)?
+                    if is_scheme_truthy(cond) {
+                        return eval_expr(mut vm, mut rt, mut env, items[2], false)
+                    }
+                    if items.len() == 4 {
+                        return eval_expr(mut vm, mut rt, mut env, items[3], false)
+                    }
+                    return .Ok(nil_v)
+                }
+                if head == "begin" {
+                    let body: Vec<SExpr> = []
+                    for i in 1..items.len() { body.push(items[i].clone()) }
+                    return eval_begin(mut vm, mut rt, mut env, body, is_top)
+                }
+                if head == "and" {
+                    let res = jolt.vm.value.JVal.true_val()
+                    for i in 1..items.len() {
+                        res = eval_expr(mut vm, mut rt, mut env, items[i], false)?
+                        if !is_scheme_truthy(res) { return .Ok(res) }
+                    }
+                    return .Ok(res)
+                }
+                if head == "or" {
+                    for i in 1..items.len() {
+                        let v = eval_expr(mut vm, mut rt, mut env, items[i], false)?
+                        if is_scheme_truthy(v) { return .Ok(v) }
+                    }
+                    return .Ok(jolt.vm.value.JVal.false_val())
+                }
+                if head == "when" {
+                    if items.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "when expects test and body")) }
+                    let cond = eval_expr(mut vm, mut rt, mut env, items[1], false)?
+                    if is_scheme_truthy(cond) {
+                        let body: Vec<SExpr> = []
+                        for i in 2..items.len() { body.push(items[i].clone()) }
+                        return eval_begin(mut vm, mut rt, mut env, body, false)
+                    }
+                    return .Ok(nil_v)
+                }
+                if head == "unless" {
+                    if items.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "unless expects test and body")) }
+                    let cond = eval_expr(mut vm, mut rt, mut env, items[1], false)?
+                    if !is_scheme_truthy(cond) {
+                        let body: Vec<SExpr> = []
+                        for i in 2..items.len() { body.push(items[i].clone()) }
+                        return eval_begin(mut vm, mut rt, mut env, body, false)
+                    }
+                    return .Ok(nil_v)
+                }
+                if head == "cond" {
+                    for i in 1..items.len() {
+                        let .List(clause) = items[i] else {
+                            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "cond clause must be list"))
+                        }
+                        if clause.is_empty() { continue }
+                        if clause[0] is .Sym(ts) && ts == "else" {
+                            let body: Vec<SExpr> = []
+                            for j in 1..clause.len() { body.push(clause[j].clone()) }
+                            return eval_begin(mut vm, mut rt, mut env, body, false)
+                        }
+                        let tv = eval_expr(mut vm, mut rt, mut env, clause[0], false)?
+                        if is_scheme_truthy(tv) {
+                            if clause.len() == 1 { return .Ok(tv) }
+                            if clause.len() == 3 && (clause[1] is .Sym(arrow)) && arrow == "=>" {
+                                let proc = eval_expr(mut vm, mut rt, mut env, clause[2], false)?
+                                return jolt.rt.core_natives.call_with_host(mut vm, mut rt, proc, [tv])
+                            }
+                            let body: Vec<SExpr> = []
+                            for j in 1..clause.len() { body.push(clause[j].clone()) }
+                            return eval_begin(mut vm, mut rt, mut env, body, false)
+                        }
+                    }
+                    return .Ok(nil_v)
+                }
+                if head == "let" {
+                    if items.len() < 3 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "let expects bindings and body")) }
+                    let loop_name: Option<str> = .None
+                    let bind_idx: u64 = 1
+                    if items[1] is .Sym(ln) {
+                        loop_name = .Some(ln.clone())
+                        bind_idx = 2
+                        if items.len() < 4 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "named let expects bindings and body")) }
+                    }
+                    let .List(bindings) = items[bind_idx] else {
+                        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "let bindings must be list"))
+                    }
+                    let names: Vec<str> = []
+                    let vals: Vec<jolt.vm.value.JVal> = []
+                    for b in bindings {
+                        let .List(pair) = b else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "let binding must be pair")) }
+                        if pair.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "let binding must have 2 elements")) }
+                        let .Sym(vn) = pair[0] else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "let name must be symbol")) }
+                        names.push(vn.clone())
+                        vals.push(eval_expr(mut vm, mut rt, mut env, pair[1], false)?)
+                    }
+                    let body: Vec<SExpr> = []
+                    for i in (bind_idx + 1)..items.len() { body.push(items[i].clone()) }
+                    let inner = LexicalEnv.clone_env(env)
+                    if loop_name is .Some(ln) {
+                        inner.bind(mut rt, ln, nil_v)
+                        let loop_cell = inner.cells[inner.cells.len() - 1]
+                        let cl = make_scheme_closure(mut vm, mut rt, inner, names, .None, body)
+                        rt.scheme_cells[loop_cell.to_u64()] = cl
+                        return jolt.rt.core_natives.call_with_host(mut vm, mut rt, cl, vals)
+                    }
+                    for i in 0..names.len() { inner.bind(mut rt, names[i], vals[i]) }
+                    return eval_begin(mut vm, mut rt, mut inner, body, false)
+                }
+                if head == "let*" {
+                    if items.len() < 3 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "let* expects bindings and body")) }
+                    let .List(bindings) = items[1] else {
+                        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "let* bindings must be list"))
+                    }
+                    let inner = LexicalEnv.clone_env(env)
+                    for b in bindings {
+                        let .List(pair) = b else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "let* binding must be pair")) }
+                        if pair.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "let* binding must have 2 elements")) }
+                        let .Sym(vn) = pair[0] else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "let* name must be symbol")) }
+                        let v = eval_expr(mut vm, mut rt, mut inner, pair[1], false)?
+                        inner.bind(mut rt, vn, v)
+                    }
+                    let body: Vec<SExpr> = []
+                    for i in 2..items.len() { body.push(items[i].clone()) }
+                    return eval_begin(mut vm, mut rt, mut inner, body, false)
+                }
+                if head == "letrec" || head == "letrec*" {
+                    if items.len() < 3 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$head expects bindings and body")) }
+                    let .List(bindings) = items[1] else {
+                        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "$head bindings must be list"))
+                    }
+                    let inner = LexicalEnv.clone_env(env)
+                    let cells: Vec<u32> = []
+                    for b in bindings {
+                        let .List(pair) = b else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "$head binding must be pair")) }
+                        let .Sym(vn) = pair[0] else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "$head name must be symbol")) }
+                        inner.bind(mut rt, vn, nil_v)
+                        cells.push(inner.cells[inner.cells.len() - 1])
+                    }
+                    for i in 0..bindings.len() {
+                        let .List(pair) = bindings[i] else { continue }
+                        let v = eval_expr(mut vm, mut rt, mut inner, pair[1], false)?
+                        rt.scheme_cells[cells[i].to_u64()] = v
+                    }
+                    let body: Vec<SExpr> = []
+                    for i in 2..items.len() { body.push(items[i].clone()) }
+                    return eval_begin(mut vm, mut rt, mut inner, body, false)
+                }
+                if head == "lambda" {
+                    if items.len() < 3 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "lambda expects formals and body")) }
+                    let (params, rest_p) = match parse_lambda_formals(items[1]) {
+                        .Ok(r) => move r
+                        .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m))
+                    }
+                    let body: Vec<SExpr> = []
+                    for i in 2..items.len() { body.push(items[i].clone()) }
+                    return .Ok(make_scheme_closure(mut vm, mut rt, env, move params, move rest_p, move body))
+                }
+                if head == "define" {
+                    if items.len() < 3 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "define expects name and value")) }
+                    let (def_name, val) = match items[1] {
+                        .Sym(nm) => {
+                            let v = eval_expr(mut vm, mut rt, mut env, items[2], false)?
+                            (nm.clone(), v)
+                        }
+                        .List(sig) => {
+                            if sig.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "empty define signature")) }
+                            let .Sym(nm) = sig[0] else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "define name must be symbol")) }
+                            let ps: Vec<str> = []
+                            for i in 1..sig.len() {
+                                let .Sym(pn) = sig[i] else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "param must be symbol")) }
+                                ps.push(pn.clone())
+                            }
+                            let body: Vec<SExpr> = []
+                            for i in 2..items.len() { body.push(items[i].clone()) }
+                            let inner = LexicalEnv.clone_env(env)
+                            if !is_top { inner.bind(mut rt, nm, nil_v) }
+                            let cl = make_scheme_closure(mut vm, mut rt, inner, move ps, .None, move body)
+                            (nm.clone(), cl)
+                        }
+                        .Dotted(sig) => {
+                            if sig.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "invalid dotted define signature")) }
+                            let .Sym(nm) = sig[0] else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "define name must be symbol")) }
+                            let ps: Vec<str> = []
+                            for i in 1..(sig.len() - 1) {
+                                let .Sym(pn) = sig[i] else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "param must be symbol")) }
+                                ps.push(pn.clone())
+                            }
+                            let .Sym(rn) = sig[sig.len() - 1] else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "rest param must be symbol")) }
+                            let body: Vec<SExpr> = []
+                            for i in 2..items.len() { body.push(items[i].clone()) }
+                            let cl = make_scheme_closure(mut vm, mut rt, env, move ps, .Some(rn.clone()), move body)
+                            (nm.clone(), cl)
+                        }
+                        _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "invalid define target"))
+                    }
+                    if is_top {
+                        rt.scheme_env.insert(def_name.clone(), val)
+                    } else {
+                        env.bind(mut rt, def_name, val)
+                    }
+                    return .Ok(nil_v)
+                }
+                if head == "set!" {
+                    if items.len() != 3 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "set! expects name and value")) }
+                    let .Sym(nm) = items[1] else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "set! target must be symbol")) }
+                    let v = eval_expr(mut vm, mut rt, mut env, items[2], false)?
+                    if env.lookup(nm) is .Some(cid) {
+                        rt.scheme_cells[cid.to_u64()] = v
+                        return .Ok(nil_v)
+                    }
+                    if rt.scheme_env.contains(nm) {
+                        rt.scheme_env.insert(nm.clone(), v)
+                        return .Ok(nil_v)
+                    }
+                    return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "set!: unbound variable $nm"))
+                }
+            }
+            // Procedure application
+            let proc = eval_expr(mut vm, mut rt, mut env, items[0], false)?
+            let call_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len() - 1)
+            for i in 1..items.len() {
+                call_args.push(eval_expr(mut vm, mut rt, mut env, items[i], false)?)
+            }
+            jolt.rt.core_natives.call_with_host(mut vm, mut rt, proc, call_args)
+        }
+    }
+}
+
+pub fn apply_scheme_lambda(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    closure_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let cu = closure_id.to_u64()
+    if cu >= rt.scheme_closures.len() {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "invalid Scheme closure id"))
+    }
+    let ks: Vec<str> = []
+    for k in rt.scheme_closures[cu].env_keys { ks.push(k.clone()) }
+    let cs: Vec<u32> = []
+    Vec.append_copy(mut cs, rt.scheme_closures[cu].env_cells)
+    let ps: Vec<str> = []
+    for p in rt.scheme_closures[cu].params { ps.push(p.clone()) }
+    let rest_p: Option<str> = match rt.scheme_closures[cu].rest_param {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let body: Vec<SExpr> = []
+    for b in rt.scheme_closures[cu].body { body.push(b.clone()) }
+
+    if rest_p.is_none() && args.len() != ps.len() {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Scheme lambda expected ${ps.len()} args, got ${args.len()}"))
+    }
+    if rest_p.is_some() && args.len() < ps.len() {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Scheme lambda expected at least ${ps.len()} args, got ${args.len()}"))
+    }
+    let env = LexicalEnv { keys: move ks, cells: move cs }
+    for i in 0..ps.len() {
+        env.bind(mut rt, ps[i], args[i])
+    }
+    if rest_p is .Some(rn) {
+        let rest_vals: Vec<jolt.vm.value.JVal> = []
+        for i in ps.len()..args.len() { rest_vals.push(args[i]) }
+        let lst = scheme_list_from_slice(mut vm.heap, rest_vals)
+        env.bind(mut rt, rn, lst)
+    }
+    eval_begin(mut vm, mut rt, mut env, body, false)
+}
+
+pub fn scheme_eval_string(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let forms = match read_scheme_forms(src) {
+        .Ok(fs) => move fs
+        .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "Scheme read error: $m"))
+    }
+    let env = LexicalEnv.empty()
+    eval_begin(mut vm, mut rt, mut env, forms, true)
+}
+
+// ============================================================================
+// Installer & host dispatch hooks
+// ============================================================================
+
+pub fn install_scheme_interop(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost) {
+    // Build the lambda trampoline proto: upval[0] = closure_id; r0 = args (variadic)
+    let apply_lambda_hid = jolt.vm.eval.register_host_fn(mut vm, "__scheme/apply-lambda")
+    let pb = jolt.rt.seq_transduce.ProtoBuilder.new("__scheme_lambda__", "jolt.scheme", 6u16)
+    pb.add_upval(true, 0u16)
+    pb.add_arity(0u16, true) // r0 = args list
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16) // r2 = closure_id
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)  // r3 = args
+    pb.emit_call_host(1u16, apply_lambda_hid, 2u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    rt.scheme_lambda_proto_id = pb.finish(mut vm)
+
+    // Register jolt.scheme/{proc, call, eval-string} & jolt.host/{scheme-proc, scheme-eval-string}
+    let _ = jolt.rt.seq_transduce.reg_bind_host(mut vm, "jolt.scheme", "proc")
+    let _ = jolt.rt.seq_transduce.reg_bind_host(mut vm, "jolt.scheme", "call")
+    let _ = jolt.rt.seq_transduce.reg_bind_host(mut vm, "jolt.scheme", "eval-string")
+    let _ = jolt.rt.seq_transduce.reg_bind_host(mut vm, "jolt.host", "scheme-proc")
+    let _ = jolt.rt.seq_transduce.reg_bind_host(mut vm, "jolt.host", "scheme-eval-string")
+}
+
+pub fn dispatch_scheme_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    full_name: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> {
+    if full_name.starts_with("__scheme_proc/") {
+        let pname: view str = full_name[14..full_name.len()]
+        return .Some(apply_scheme_builtin(mut vm, mut rt, pname.to_owned(), args))
+    }
+    if full_name == "__scheme/apply-lambda" {
+        if args.len() != 2 {
+            return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "apply-lambda expects id and args")))
+        }
+        let cid = (jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0).to_u32()
+        let xs = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[1])
+        return .Some(apply_scheme_lambda(mut vm, mut rt, cid, xs))
+    }
+    if full_name == "jolt.scheme/proc" || full_name == "jolt.host/scheme-proc" {
+        if args.len() != 1 || !args[0].is_string() {
+            return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "scheme/proc expects string name")))
+        }
+        let nm = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
+        return .Some(scheme_proc(mut vm, mut rt, nm))
+    }
+    if full_name == "jolt.scheme/call" {
+        if args.is_empty() || !args[0].is_string() {
+            return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "scheme/call expects string name")))
+        }
+        let nm = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
+        let proc = match scheme_proc(mut vm, mut rt, nm) {
+            .Ok(p) => p
+            .Err(e) => return .Some(.Err(e))
+        }
+        let call_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() - 1)
+        for i in 1..args.len() { call_args.push(args[i]) }
+        return .Some(jolt.rt.core_natives.call_with_host(mut vm, mut rt, proc, call_args))
+    }
+    if full_name == "jolt.scheme/eval-string" || full_name == "jolt.host/scheme-eval-string" {
+        if args.len() != 1 || !args[0].is_string() {
+            return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "scheme/eval-string expects string")))
+        }
+        let src = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
+        return .Some(scheme_eval_string(mut vm, mut rt, src))
+    }
+    .None
+}
