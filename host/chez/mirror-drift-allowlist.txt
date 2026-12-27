@@ -44,6 +44,9 @@ host/chez/rt.ss::jolt->fx
 host/chez/rt.ss::jolt-available-processors
 host/chez/rt.ss::jolt-capture-fault!
 host/chez/rt.ss::jolt-capture-throwable!
+host/chez/rt.ss::jolt-catch-complete!
+host/chez/rt.ss::jolt-catch-enter!
+host/chez/rt.ss::jolt-catch-leave!
 host/chez/rt.ss::jolt-dl-mark!
 host/chez/rt.ss::jolt-dl-mark-of
 host/chez/rt.ss::jolt-eval-top-form
@@ -57,6 +60,7 @@ host/chez/rt.ss::jolt-site-snapshot
 host/chez/rt.ss::jolt-str-join-sep
 host/chez/rt.ss::jolt-table-add!
 host/chez/rt.ss::jolt-throw
+host/chez/rt.ss::jolt-throw-site
 host/chez/rt.ss::jolt-unwrap-throw
 host/chez/rt.ss::mark-macro!
 host/chez/rt.ss::register-code-value!
