@@ -83,6 +83,7 @@ test "jolt_cli_e2e_eval_expr_and_nil_suppression" {
         let (ch, oh, _) = run_captured(["--help"], tmp.path(), env_cfg, "")
         assert ch == 0
         assert_msg(oh.contains("usage: jolt"), "got help='$oh'")
+        assert_msg(!oh.contains("script FILE"), "script should not be listed as a separate mode in help: '$oh'")
 
         let _ = try tmp.close()
     }
@@ -111,9 +112,16 @@ test "jolt_cli_e2e_run_file_and_command_line_args" {
         assert_msg(c2 == 0, "stderr=$e2")
         assert_msg(o2 == "nil\n", "got '$o2'")
 
-        let (c3, o3, e3) = run_captured([script, "solo"], tmp.path(), env_cfg, "")
+        let (c3, o3, e3) = run_captured([script.clone(), "solo"], tmp.path(), env_cfg, "")
         assert_msg(c3 == 0, "stderr=$e3")
         assert_msg(o3 == "(\"solo\")\n", "got '$o3'")
+
+        let (c3s, o3s, e3s) = run_captured(["script", script, "p", "q"], tmp.path(), env_cfg, "")
+        assert_msg(c3s == 0, "stderr=$e3s")
+        assert_msg(o3s == o1, "script alias stdout '$o3s' != run stdout '$o1'")
+
+        let (c3m, _, _) = run_captured(["script"], tmp.path(), env_cfg, "")
+        assert_msg(c3m == 2, "expected exit 2 for bare script, got $c3m")
 
         let (c4, o4, e4) = run_captured(["-", "a", "b"], tmp.path(), env_cfg, "(println \"stdin:\" *command-line-args*)\n")
         assert_msg(c4 == 0, "stderr=$e4")
@@ -182,6 +190,13 @@ test "jolt_cli_e2e_main_ns_deps_require_and_jbc1_warm_hit" {
         assert_msg(o2 == "42 (x y)\n", "warm stdout='$o2' stderr='$e2'")
         assert_msg(e2.contains("core_img=hit"), "expected core_img=hit in '$e2'")
         assert_msg(!e2.contains("cache_hits=0"), "expected cache_hits>0 in '$e2'")
+
+        // `script` alias uses the same JBC1 bytecode cache as `run`
+        let (c3, o3, e3) = run_captured(["script", "-m", "demo.app", "x", "y"], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "script alias stderr=$e3")
+        assert_msg(o3 == "42 (x y)\n", "script alias stdout='$o3' stderr='$e3'")
+        assert_msg(e3.contains("core_img=hit"), "expected core_img=hit for script alias in '$e3'")
+        assert_msg(!e3.contains("cache_hits=0"), "expected cache_hits>0 for script alias in '$e3'")
 
         let _ = try tmp.close()
     }

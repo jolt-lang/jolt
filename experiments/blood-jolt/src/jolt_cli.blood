@@ -85,7 +85,6 @@ pub struct ParsedCli {
     pub source_paths: Vec<str>
     pub deps_file: Option<str>
     pub no_deps: bool
-    pub disable_aot_cache: bool
     pub has_source_paths_flag: bool
 }
 
@@ -151,7 +150,6 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
         source_paths: []
         deps_file: .None
         no_deps: false
-        disable_aot_cache: false
         has_source_paths_flag: false
     }
     if args.is_empty() {
@@ -187,21 +185,12 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                 parsed.mode = .Repl
                 return move parsed
             }
-            if !in_subcmd && tok == "run" {
+            // `script` is kept strictly as a backwards-compatibility alias for `run`.
+            if !in_subcmd && (tok == "run" || tok == "script") {
                 in_subcmd = true
                 i += 1
                 if i >= args.len() {
-                    parsed.mode = .Error { message: "missing file or -m NS after 'run'" }
-                    return move parsed
-                }
-                continue
-            }
-            if !in_subcmd && tok == "script" {
-                in_subcmd = true
-                parsed.disable_aot_cache = true
-                i += 1
-                if i >= args.len() {
-                    parsed.mode = .Error { message: "missing file or -m NS after 'script'" }
+                    parsed.mode = .Error { message: "missing file or -m NS after '$tok'" }
                     return move parsed
                 }
                 continue
@@ -361,7 +350,6 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("Subcommands:\n")
     text.push("  run FILE [args...]      Run a Clojure source file\n")
     text.push("  run -m NS [args...]     Load NS and invoke -main with args\n")
-    text.push("  script FILE [args...]   Run a file with AOT cache disabled\n")
     text.push("  repl                    Start an interactive line-oriented REPL\n")
     text.push("  path                    Print resolved source roots from deps.edn\n")
     text.push("  -e EXPR [args...]       Evaluate an expression and print result\n")
@@ -633,8 +621,8 @@ pub fn make_cli_loader(cfg: CliLoaderConfig) -> jolt.comp.loader.Loader {
     move loader
 }
 
-priv fn make_cache_cfg(env_cfg: CliEnvConfig, parsed: ParsedCli) -> jolt.comp.cache.CacheConfig {
-    if !env_cfg.aot_cache_enabled || parsed.disable_aot_cache {
+priv fn make_cache_cfg(env_cfg: CliEnvConfig) -> jolt.comp.cache.CacheConfig {
+    if !env_cfg.aot_cache_enabled {
         return jolt.comp.cache.CacheConfig.disabled()
     }
     jolt.comp.cache.CacheConfig.at(env_cfg.cache_dir)
@@ -2269,7 +2257,7 @@ pub fn run_jolt_cli_in_dir(
     }
 
     let roots = resolve_roots_for_cli(project_dir, parsed)
-    let cache_cfg = make_cache_cfg(env_cfg, parsed)
+    let cache_cfg = make_cache_cfg(env_cfg)
     let env_map = std.sys.Env.snapshot()
     let cfg = CliLoaderConfig {
         roots: move roots
