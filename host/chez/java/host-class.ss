@@ -432,7 +432,12 @@
               (equal? ca (jolt-class-name b))
               (jch-isa? ca "java.lang.Comparable"))
          (jnum->exact (record-method-dispatch a "compareTo" (jolt-list b))))
-        ((abstract-method? a "compareTo" 1) (abstract-method-throw a "compareTo"))
+        ;; a type's own compareTo answers for any other value; a deftype's was
+        ;; asked before this
+        ((or (declares-iface? a "java.lang.Comparable")
+             (and (jrec-record? a) (jrec-type-isa? a "java.lang.Comparable")))
+         (let ((m (iface-method a "compareTo" 2)))
+           (if m (jnum->exact (jolt-invoke m a b)) (abstract-method-throw a "compareTo"))))
         (else (jolt-compare-incomparable a b))))))
 
 ;; What the refusal names (converters.ss jolt-compare-incomparable).

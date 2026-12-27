@@ -946,7 +946,7 @@
             ((find-method-any-protocol (jrec-rtag coll) "get") =>
              (lambda (m)
                (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
-            ((abstract-method? coll "valAt" 1)
+            ((declares-iface? coll "clojure.lang.ILookup")
              (abstract-method-throw coll "valAt"))
             (else d)))
         v)))
@@ -3351,6 +3351,17 @@
             argc)))
     (else #f)))
 
+(define (declares-iface? obj iface)
+  (cond
+    ((jrec? obj)
+     (and (not (jrec-record? obj))
+          (if (jrec-retired? obj)
+              (jrec-declares-class? (jrec-rtag obj) iface)
+              (jrec-type-isa? obj iface))))
+    ((jreify? obj)
+     (and (reify-isa? obj iface) (not (jreify-proxy? obj))))
+    (else #f)))
+
 (define (declares-protocol? obj key)
   (cond
     ((jrec? obj)
@@ -5632,7 +5643,7 @@
            (if (jolt-truthy? (ck coll k))
                (record-method-dispatch coll "get" (list->cseq (list k)))
                d)))
-        ((abstract-method? coll "valAt" 1)
+        ((declares-iface? coll "clojure.lang.ILookup")
          (abstract-method-throw coll "valAt"))
         (else d)))))
 

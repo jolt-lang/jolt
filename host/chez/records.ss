@@ -992,8 +992,9 @@
                 ;; membership lookup, so (get an-ordered-set k) works.
                 ((find-method-any-protocol (jrec-rtag coll) "get")
                  => (lambda (m) (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
-                ;; an ILookup that does not define it
-                ((abstract-method? coll "valAt" 1) (abstract-method-throw coll "valAt"))
+                ;; an ILookup that does not define it (jrec-type-isa? keeps its
+                ;; answer per type: a miss on any deftype asks)
+                ((declares-iface? coll "clojure.lang.ILookup") (abstract-method-throw coll "valAt"))
                 (else d)))
         v)))
 

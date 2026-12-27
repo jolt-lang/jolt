@@ -340,6 +340,7 @@
 (define (cd-map-entries self) (cd-elems (cd-call self "entrySet")))
 (define (cd-ek e) (jolt-nth e 0))
 (define (cd-ev e) (jolt-nth e 1))
+(define (cd-iterable-map? x) (and (not (jhost? x)) (rd-instance-of? "java.lang.Iterable" x)))
 (define cd-map-defaults
   (list
     (list "isEmpty" 0 (lambda (self) (fx=? 0 (cd-size self))))
@@ -388,18 +389,28 @@
                         (if (jolt-nil? nv)
                             (begin (cd-call self "remove" k) jolt-nil)
                             (begin (cd-call self "put" k nv) nv)))))
+    ;; A type that is Iterable too, as a defrecord is, has two one-argument
+    ;; forEach methods: what fits a Consumer takes Iterable's, as for a jolt map
+    ;; (records-dispatch.ss dot-coll-method).
     (list "forEach" 1 (lambda (self f)
                         (cd-non-nil! f)
-                        (unless (or (rd-ifn? f) (rd-instance-of? "java.util.function.BiConsumer" f))
-                          (jolt-reflect-cast-fail f "java.util.function.BiConsumer"))
-                        (for-each (lambda (e) (jolt-fi-call f "accept" (cd-ek e) (cd-ev e))) (cd-map-entries self))
-                        jolt-nil))
+                        (cond
+                          ((and (rd-consumer-arg? f) (cd-iterable-map? self))
+                           (car (rd-for-each-elements self f)))
+                          ((or (rd-ifn? f) (rd-instance-of? "java.util.function.BiConsumer" f))
+                           (for-each (lambda (e) (jolt-fi-call f "accept" (cd-ek e) (cd-ev e))) (cd-map-entries self))
+                           jolt-nil)
+                          ((cd-iterable-map? self) (no-method-throw "forEach" self 1))
+                          (else (jolt-reflect-cast-fail f "java.util.function.BiConsumer")))))
     (list "replaceAll" 1 (lambda (self f)
                            ;; a shim's put of a key it has; the entry's setValue
-                           ;; elsewhere, since a Map someone wrote may refuse put
+                           ;; elsewhere, since a Map someone wrote may refuse put.
+                           ;; A clojure.lang.MapEntry's setValue refuses.
                            (for-each (lambda (e)
                                        (let ((v (jolt-fi-call f "apply" (cd-ek e) (cd-ev e))))
-                                         (if (jhost? self) (cd-call self "put" (cd-ek e) v) (cd-call e "setValue" v))))
+                                         (cond ((jhost? self) (cd-call self "put" (cd-ek e) v))
+                                               ((pvec? e) (throw-jvm 'UnsupportedOperationException jolt-nil))
+                                               (else (cd-call e "setValue" v)))))
                                      (cd-map-entries self))
                            jolt-nil))))
 

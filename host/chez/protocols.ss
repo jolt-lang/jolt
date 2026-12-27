@@ -1428,6 +1428,18 @@
               (abstract-in-any? (filter (lambda (p) (not (reify-proto-retired? obj p))) (jreify-protos obj))
                                 name argc)))
         (else #f)))
+;; The same question for a core fn that calls one method of one interface (get
+;; and ILookup.valAt): only that interface makes the type one it calls, whatever a
+;; protocol of the program's names its methods. An instance of a type since
+;; redefined goes by its own body: the class graph's row is the new definition's.
+(define (declares-iface? obj iface)
+  (cond ((jrec? obj)
+         (and (not (jrec-record? obj))
+              (if (jrec-retired? obj)
+                  (jrec-declares-class? (jrec-rtag obj) iface)
+                  (jrec-type-isa? obj iface))))
+        ((jreify? obj) (and (reify-isa? obj iface) (not (jreify-proxy? obj))))
+        (else #f)))
 (define (declares-protocol? obj key)
   (cond ((jrec? obj) (and (member key (tag-declared-ifaces (jrec-rtag obj))) #t))
         ((jreify? obj) (and (not (jreify-proxy? obj))

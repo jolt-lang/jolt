@@ -2541,7 +2541,8 @@
 ;; the way jolt-class-name below it already is. A type that declares the interface
 ;; (Counted, Indexed) without the method WHO is called on it, abstract.
 (define (unsupported-on-type who coll)
-  (when (abstract-method? coll who (if (string=? who "count") 0 1)) (abstract-method-throw coll who))
+  (when (declares-iface? coll (if (string=? who "count") "clojure.lang.Counted" "clojure.lang.Indexed"))
+    (abstract-method-throw coll who))
   (throw-jvm (quote UnsupportedOperationException)
              (string-append who " not supported on this type: "
                             (simple-class-name (jolt-class-label coll)))))

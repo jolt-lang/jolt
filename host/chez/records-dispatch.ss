@@ -1872,7 +1872,7 @@
              => (lambda (ck) (if (jolt-truthy? (ck coll k))
                                  (record-method-dispatch coll "get" (list->cseq (list k)))
                                  d)))
-            ((abstract-method? coll "valAt" 1) (abstract-method-throw coll "valAt"))
+            ((declares-iface? coll "clojure.lang.ILookup") (abstract-method-throw coll "valAt"))
             (else d)))))
 ;; (get x k nil) is valAt(k, nil), where (get x k) is valAt(k). A get arm is
 ;; handed nil for both, so jolt-get asks here for the explicit one.
