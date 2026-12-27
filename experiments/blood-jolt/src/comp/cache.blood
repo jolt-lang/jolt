@@ -782,7 +782,7 @@ priv fn intern_str_ref(mut tab: EncodeSymTab, heap: jolt.vm.heap.Heap, str_id: u
 }
 
 priv fn is_valid_builtin_class_id(class_id: u32) -> bool {
-    class_id <= jolt.vm.var_ns.CLASS_NO_SUCH_FILE || class_id == jolt.vm.var_ns.CLASS_SYSTEM_EXIT
+    class_id <= jolt.vm.var_ns.CLASS_FILE_SYSTEM_NOT_FOUND || class_id == jolt.vm.var_ns.CLASS_SYSTEM_EXIT
 }
 
 priv fn intern_class_ref(mut tab: EncodeSymTab, env: jolt.vm.var_ns.VmEnv, class_id: u32) -> Result<u32, str> {

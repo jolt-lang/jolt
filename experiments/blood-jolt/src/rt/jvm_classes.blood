@@ -329,6 +329,7 @@ pub const CLS_DIRECTORY_STREAM: u32 = 297
 pub const CLS_NO_SUCH_FILE_EXCEPTION: u32 = 298
 pub const CLS_VAR_UNBOUND: u32 = 299
 pub const CLS_VAR_TBOX: u32 = 300
+pub const CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION: u32 = 301
 
 pub struct ClassDesc {
     pub id: u32
@@ -780,6 +781,7 @@ pub fn ClassRegistry.new() -> ClassRegistry {
     reg_pre(mut reg, CLS_NO_SUCH_FILE_EXCEPTION, "java.nio.file.NoSuchFileException", false, [CLS_IO_EXCEPTION])
     reg_pre(mut reg, CLS_VAR_UNBOUND, "clojure.lang.Var$$Unbound", false, [CLS_OBJECT])
     reg_pre(mut reg, CLS_VAR_TBOX, "clojure.lang.Var$$TBox", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION, "java.nio.file.FileSystemNotFoundException", false, [CLS_RUNTIME_EXCEPTION])
 
     // Patch ancestry of pre-registered classes/interfaces (NOTE: ISeq does NOT extend Sequential!)
     add_parent_with_ancestors(mut reg, CLS_THREAD, CLS_RUNNABLE)
@@ -1329,6 +1331,7 @@ pub fn std_class_fqcn_by_id(id: u32) -> Option<str> {
         CLS_NO_SUCH_FILE_EXCEPTION => .Some("java.nio.file.NoSuchFileException")
         CLS_VAR_UNBOUND => .Some("clojure.lang.Var$$Unbound")
         CLS_VAR_TBOX => .Some("clojure.lang.Var$$TBox")
+        CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION => .Some("java.nio.file.FileSystemNotFoundException")
         _ => .None
     }
 }
@@ -1636,6 +1639,7 @@ pub fn std_class_id_by_name(name: str) -> Option<u32> {
         "NoSuchFileException" | "java.nio.file.NoSuchFileException" => .Some(CLS_NO_SUCH_FILE_EXCEPTION)
         "clojure.lang.Var$$Unbound" => .Some(CLS_VAR_UNBOUND)
         "clojure.lang.Var$$TBox" => .Some(CLS_VAR_TBOX)
+        "FileSystemNotFoundException" | "java.nio.file.FileSystemNotFoundException" => .Some(CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION)
         _ => .None
     }
 }
@@ -1705,6 +1709,7 @@ pub fn from_var_ns_throwable_id(vm_cid: u32) -> u32 {
         jolt.vm.var_ns.CLASS_NO_SUCH_FIELD_ERROR => CLS_NO_SUCH_FIELD_ERROR
         jolt.vm.var_ns.CLASS_REJECTED_EXECUTION => CLS_REJECTED_EXECUTION_EXCEPTION
         jolt.vm.var_ns.CLASS_NO_SUCH_FILE => CLS_NO_SUCH_FILE_EXCEPTION
+        jolt.vm.var_ns.CLASS_FILE_SYSTEM_NOT_FOUND => CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION
         _ => if vm_cid >= CLS_THROWABLE { vm_cid } else { CLS_RUNTIME_EXCEPTION }
     }
 }
@@ -1766,6 +1771,7 @@ pub fn to_var_ns_throwable_id(cls_id: u32) -> Option<u32> {
         CLS_NO_SUCH_FIELD_ERROR => .Some(jolt.vm.var_ns.CLASS_NO_SUCH_FIELD_ERROR)
         CLS_REJECTED_EXECUTION_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_REJECTED_EXECUTION)
         CLS_NO_SUCH_FILE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_NO_SUCH_FILE)
+        CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_FILE_SYSTEM_NOT_FOUND)
         _ => .None
     }
 }

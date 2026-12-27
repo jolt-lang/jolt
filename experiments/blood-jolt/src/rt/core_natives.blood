@@ -182,6 +182,7 @@ priv fn err_str_to_class(msg: str) -> u32 {
     if msg.starts_with("ArrayStoreException") { return jolt.vm.var_ns.CLASS_ARRAY_STORE }
     if msg.starts_with("IllegalAccessException") { return jolt.vm.var_ns.CLASS_ILLEGAL_ACCESS }
     if msg.starts_with("NoSuchFileException") || msg.starts_with("java.nio.file.NoSuchFileException") { return jolt.vm.var_ns.CLASS_NO_SUCH_FILE }
+    if msg.starts_with("FileSystemNotFoundException") || msg.starts_with("java.nio.file.FileSystemNotFoundException") { return jolt.vm.var_ns.CLASS_FILE_SYSTEM_NOT_FOUND }
     if msg.starts_with("FileNotFoundException") { return jolt.vm.var_ns.CLASS_FILE_NOT_FOUND }
     if msg.starts_with("RejectedExecutionException") || msg.starts_with("java.util.concurrent.RejectedExecutionException") { return jolt.vm.var_ns.CLASS_REJECTED_EXECUTION }
     if msg.starts_with("MalformedURLException") { return jolt.vm.var_ns.CLASS_MALFORMED_URL }

@@ -435,6 +435,40 @@ pub fn decode_pct_uri(s: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
+pub fn decode_pct_uri_checked(s: str, reject_nul: bool) -> Result<str, str> {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == '%' {
+            if i + 2 >= bs.len() {
+                return .Err("IllegalArgumentException: Malformed escape pair")
+            }
+            let hi = match hex_val(bs[i + 1]) {
+                .Some(v) => v
+                .None => return .Err("IllegalArgumentException: Malformed escape pair")
+            }
+            let lo = match hex_val(bs[i + 2]) {
+                .Some(v) => v
+                .None => return .Err("IllegalArgumentException: Malformed escape pair")
+            }
+            let dec = (hi << 4u8) | lo
+            if reject_nul && dec == 0u8 {
+                return .Err("IllegalArgumentException: Nul character not allowed")
+            }
+            out.push(dec)
+            i += 3
+            continue
+        }
+        if reject_nul && bs[i] == 0u8 {
+            return .Err("IllegalArgumentException: Nul character not allowed")
+        }
+        out.push(bs[i])
+        i += 1
+    }
+    .Ok(std.text.from_utf8_lossy(out))
+}
+
 priv fn eq_ascii_ci_str(s: str, target_lower: str) -> bool {
     let sb = std.bytes.of_str(s)
     let tb = std.bytes.of_str(target_lower)
@@ -475,7 +509,38 @@ pub fn file_uri_to_local_path(ud: jolt.rt.jvm_nio_util.UriData) -> Result<str, s
     if ud.path.is_empty() {
         return .Err("IllegalArgumentException: URI path component is empty")
     }
-    .Ok(strip_trailing_slashes(decode_pct_uri(ud.path)))
+    let decoded = decode_pct_uri_checked(ud.path, true)?
+    .Ok(strip_trailing_slashes(decoded))
+}
+
+pub fn file_uri_to_java_file_path(ud: jolt.rt.jvm_nio_util.UriData) -> Result<str, str> {
+    if is_jar_uri_data(ud) {
+        return .Err("UnsupportedOperationException: java.io.File does not support ZipFileSystem Path/URI")
+    }
+    let sch = match ud.scheme {
+        .Some(s) => s
+        .None => return .Err("IllegalArgumentException: URI is not absolute")
+    }
+    if ud.opaque {
+        return .Err("IllegalArgumentException: URI is not hierarchical")
+    }
+    if !eq_ascii_ci_str(sch, "file") {
+        return .Err("IllegalArgumentException: URI scheme is not \"file\"")
+    }
+    if ud.authority.is_some() {
+        return .Err("IllegalArgumentException: URI has an authority component")
+    }
+    if ud.fragment.is_some() {
+        return .Err("IllegalArgumentException: URI has a fragment component")
+    }
+    if ud.query.is_some() {
+        return .Err("IllegalArgumentException: URI has a query component")
+    }
+    if ud.path.is_empty() {
+        return .Err("IllegalArgumentException: URI path component is empty")
+    }
+    let decoded = decode_pct_uri_checked(ud.path, false)?
+    .Ok(strip_trailing_slashes(decoded))
 }
 
 pub fn jval_to_path_str_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<str, str> {

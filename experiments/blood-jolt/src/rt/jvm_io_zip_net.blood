@@ -2419,33 +2419,32 @@ pub fn dispatch_gzip_out_method(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
 
 priv fn normalize_pct_hex_upper(s: str) -> str {
     let bytes = std.bytes.of_str(s)
-    let out = ""
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
     let i: u64 = 0
     while i < bytes.len() {
         if bytes[i] == '%' && i + 2 < bytes.len() {
-            std.text.push_byte(mut out, '%')
+            out.push('%')
             let h1 = bytes[i + 1]
             let h2 = bytes[i + 2]
-            std.text.push_byte(mut out, (if h1 >= 'a' && h1 <= 'f' { h1 - 32u8 } else { h1 }) & 127u8)
-            std.text.push_byte(mut out, (if h2 >= 'a' && h2 <= 'f' { h2 - 32u8 } else { h2 }) & 127u8)
+            out.push(if h1 >= 'a' && h1 <= 'f' { h1 - 32u8 } else { h1 })
+            out.push(if h2 >= 'a' && h2 <= 'f' { h2 - 32u8 } else { h2 })
             i += 3
         } else {
-            let b = bytes[i]
-            if b < 128u8 { std.text.push_byte(mut out, b) }
+            out.push(bytes[i])
             i += 1
         }
     }
-    move out
+    std.text.from_utf8_lossy(out)
 }
 
 priv fn lower_ascii(s: str) -> str {
     let bytes = std.bytes.of_str(s)
-    let out = ""
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
     for b in bytes {
         let nb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-        if nb < 128u8 { std.text.push_byte(mut out, nb) }
+        out.push(nb)
     }
-    move out
+    std.text.from_utf8_lossy(out)
 }
 
 priv fn eq_ascii_ci(s: str, target_lower: str) -> bool {
@@ -2494,11 +2493,189 @@ priv fn parse_port_str(s: str) -> i32 {
     }
 }
 
+priv fn is_hex_ascii(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_unicode_space_or_control(cp: u32) -> bool {
+    cp <= 0x20u32
+        || (cp >= 0x7fu32 && cp <= 0x9fu32)
+        || cp == 0x00A0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+priv fn push_pct_byte(mut out: Vec<u8>, b: u8) {
+    let hex = std.bytes.of_str("0123456789ABCDEF")
+    out.push('%')
+    out.push(hex[((b >> 4u8) & 0x0fu8).to_u64()])
+    out.push(hex[(b & 0x0fu8).to_u64()])
+}
+
+priv fn push_utf8_cp(mut out: Vec<u8>, u: u32) {
+    if u < 0x80u32 {
+        out.push(u.to_u8())
+    } else if u < 0x800u32 {
+        out.push((0xC0u32 | (u >> 6u32)).to_u8())
+        out.push((0x80u32 | (u & 0x3Fu32)).to_u8())
+    } else if u < 0x10000u32 {
+        out.push((0xE0u32 | (u >> 12u32)).to_u8())
+        out.push((0x80u32 | ((u >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (u & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (u >> 18u32)).to_u8())
+        out.push((0x80u32 | ((u >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((u >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (u & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn push_pct_utf8_cp(mut out: Vec<u8>, u: u32) {
+    let tmp: Vec<u8> = []
+    push_utf8_cp(mut tmp, u)
+    for b in tmp {
+        push_pct_byte(mut out, b)
+    }
+}
+
+priv fn quote_uri_component(s: str, mode: u8) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for cp in s.chars() {
+        let u: u32 = cp
+        if u < 0x80u32 {
+            let b = u.to_u8()
+            let common = (b >= 'A' && b <= 'Z')
+                || (b >= 'a' && b <= 'z')
+                || (b >= '0' && b <= '9')
+                || b == '-' || b == '.' || b == '_' || b == '~'
+                || b == '!' || b == '\'' || b == '(' || b == ')' || b == '*'
+            let auth_delims = b == ':' || b == '&' || b == '=' || b == '+'
+                || b == '$' || b == ',' || b == ';'
+            let safe = match mode {
+                0u8 => common || auth_delims || b == '/' || b == '@'
+                1u8 => common || auth_delims || b == '/' || b == '@' || b == '?'
+                2u8 => common || auth_delims
+                _ => common || auth_delims || b == '@'
+            }
+            if safe {
+                out.push(b)
+            } else {
+                push_pct_byte(mut out, b)
+            }
+        } else if is_unicode_space_or_control(u) {
+            push_pct_utf8_cp(mut out, u)
+        } else {
+            push_utf8_cp(mut out, u)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn quote_authority_preserving_ipv6(auth: str) -> str {
+    if auth.starts_with("[") {
+        if find_char(auth, ']', 1) is .Some(end) {
+            if find_char(auth, ':', 1) is .Some(ci) {
+                if ci < end {
+                    let head_v: view str = auth[0..(end + 1)]
+                    let tail_v: view str = auth[(end + 1)..auth.len()]
+                    let tail_q = quote_uri_component(tail_v.to_owned(), 3u8)
+                    return "${head_v.to_owned()}$tail_q"
+                }
+            }
+        }
+    } else if find_char(auth, '@', 0) is .Some(at_idx) {
+        let bs = std.bytes.of_str(auth)
+        if at_idx + 1 < bs.len() && bs[at_idx + 1] == '[' {
+            if find_char(auth, ']', at_idx + 2) is .Some(end) {
+                if find_char(auth, ':', at_idx + 2) is .Some(ci) {
+                    if ci < end {
+                        let ui_v: view str = auth[0..at_idx]
+                        let ip_v: view str = auth[(at_idx + 1)..(end + 1)]
+                        let tail_v: view str = auth[(end + 1)..auth.len()]
+                        let ui_q = quote_uri_component(ui_v.to_owned(), 2u8)
+                        let tail_q = quote_uri_component(tail_v.to_owned(), 3u8)
+                        return "$ui_q@${ip_v.to_owned()}$tail_q"
+                    }
+                }
+            }
+        }
+    }
+    quote_uri_component(auth, 3u8)
+}
+
+priv fn encode_uri_to_ascii(raw: str) -> str {
+    let bs = std.bytes.of_str(raw)
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for b in bs {
+        if b < 128u8 {
+            out.push(b)
+        } else {
+            push_pct_byte(mut out, b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn parse_strict_port(s: str) -> Option<i32> {
+    let bs = std.bytes.of_str(s)
+    if bs.is_empty() { return .None }
+    for b in bs {
+        if b < '0' || b > '9' { return .None }
+    }
+    let r: Option<i64> = try std.num.parse_i64(s)
+    match r {
+        .Some(p) => if p >= 0i64 && p <= 2147483647i64 { .Some(p.to_i32()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn build_host_authority(user_info: Option<str>, host: Option<str>, port: i64) -> Result<str, str> {
+    let h = match host {
+        .Some(hv) => hv
+        .None => return .Ok("")
+    }
+    if port < -1i64 {
+        return .Err("URISyntaxException: Illegal character in port number")
+    }
+    let ui_part = match user_info {
+        .Some(ui) => "${quote_uri_component(ui, 2u8)}@"
+        .None => ""
+    }
+    let has_colon = find_char(h, ':', 0).is_some()
+    let need_brackets = has_colon && !h.starts_with("[") && !h.ends_with("]")
+    let host_part = if need_brackets {
+        "[$h]"
+    } else if h.starts_with("[") {
+        h.clone()
+    } else {
+        quote_uri_component(h, 2u8)
+    }
+    let port_part = if port >= 0i64 { ":$port" } else { "" }
+    .Ok("//$ui_part$host_part$port_part")
+}
+
 priv fn parse_uri_data(raw_in: str) -> Result<jolt.rt.jvm_nio_util.UriData, str> {
+    for cp in raw_in.chars() {
+        let u: u32 = cp
+        if is_unicode_space_or_control(u) {
+            return .Err("URISyntaxException: Illegal character in URI: $raw_in")
+        }
+    }
     let bytes = std.bytes.of_str(raw_in)
-    for i in 0..bytes.len() {
-        if bytes[i] <= 0x20u8 {
-            return .Err("URISyntaxException: Illegal character in authority at index $i: $raw_in")
+    let pi: u64 = 0
+    while pi < bytes.len() {
+        if bytes[pi] == '%' {
+            if pi + 2 >= bytes.len() || !is_hex_ascii(bytes[pi + 1]) || !is_hex_ascii(bytes[pi + 2]) {
+                return .Err("URISyntaxException: Malformed escape pair at index $pi: $raw_in")
+            }
+            pi += 3
+        } else {
+            pi += 1
         }
     }
     let frag: Option<str> = .None
@@ -2522,6 +2699,9 @@ priv fn parse_uri_data(raw_in: str) -> Result<jolt.rt.jvm_nio_util.UriData, str>
             rest = rv.to_owned()
         }
     }
+    if scheme.is_some() && rest.is_empty() {
+        return .Err("URISyntaxException: Expected scheme-specific part: $raw_in")
+    }
     let ssp = rest.clone()
     let opaque = scheme.is_some() && !rest.starts_with("/")
     let query: Option<str> = .None
@@ -2541,6 +2721,9 @@ priv fn parse_uri_data(raw_in: str) -> Result<jolt.rt.jvm_nio_util.UriData, str>
         if path.starts_with("//") {
             let after_slashes: view str = path[2..path.len()]
             let as_s = after_slashes.to_owned()
+            if as_s.is_empty() && query.is_none() && frag.is_none() {
+                return .Err("URISyntaxException: Expected authority at index ${raw_in.len()}: $raw_in")
+            }
             let (auth_raw, path_raw) = match find_char(as_s, '/', 0) {
                 .Some(si) => {
                     let av: view str = as_s[0..si]
@@ -2558,13 +2741,49 @@ priv fn parse_uri_data(raw_in: str) -> Result<jolt.rt.jvm_nio_util.UriData, str>
                     user_info = .Some(uiv.to_owned())
                     hostport = hpv.to_owned()
                 }
-                if find_char(hostport, ':', 0) is .Some(pci) {
+                if hostport.starts_with("[") {
+                    let bi = match find_char(hostport, ']', 1) {
+                        .Some(idx) => idx
+                        .None => return .Err("URISyntaxException: Expected closing bracket for IPv6 address: $raw_in")
+                    }
+                    let hv: view str = hostport[0..(bi + 1)]
+                    if bi + 1 == hostport.len() {
+                        host = .Some(hv.to_owned())
+                        port = -1i32
+                    } else if std.bytes.of_str(hostport)[bi + 1] != ':' {
+                        return .Err("URISyntaxException: Expected port number: $raw_in")
+                    } else {
+                        let ptv: view str = hostport[(bi + 2)..hostport.len()]
+                        if ptv.is_empty() {
+                            host = .Some(hv.to_owned())
+                            port = -1i32
+                        } else {
+                            match parse_strict_port(ptv.to_owned()) {
+                                .Some(p) => {
+                                    host = .Some(hv.to_owned())
+                                    port = p
+                                }
+                                .None => return .Err("URISyntaxException: Illegal character in port number: $raw_in")
+                            }
+                        }
+                    }
+                } else if find_char(hostport, ':', 0) is .Some(pci) {
                     let hv: view str = hostport[0..pci]
                     let ptv: view str = hostport[(pci + 1)..hostport.len()]
-                    host = .Some(hv.to_owned())
-                    port = parse_port_str(ptv.to_owned())
+                    if ptv.is_empty() {
+                        host = if hv.is_empty() { .None } else { .Some(hv.to_owned()) }
+                        port = -1i32
+                    } else if parse_strict_port(ptv.to_owned()) is .Some(p) {
+                        host = if hv.is_empty() { .None } else { .Some(hv.to_owned()) }
+                        port = p
+                    } else {
+                        user_info = .None
+                        host = .None
+                        port = -1i32
+                    }
                 } else {
-                    host = .Some(hostport)
+                    host = if hostport.is_empty() { .None } else { .Some(hostport) }
+                    port = -1i32
                 }
             }
             path = path_raw
@@ -2589,41 +2808,51 @@ pub fn uri_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmS
     }
     if args.len() == 3 {
         let sch = if args[0].is_nil() { "" } else { "${arg_str(heap, store, args[0])?}:" }
-        let ssp = if args[1].is_nil() { "" } else { encode_pct_uri_query_frag(arg_str(heap, store, args[1])?) }
-        let frag = if args[2].is_nil() { "" } else { "#${encode_pct_uri_query_frag(arg_str(heap, store, args[2])?)}" }
+        let ssp = if args[1].is_nil() { "" } else { quote_uri_component(arg_str(heap, store, args[1])?, 1u8) }
+        let frag = if args[2].is_nil() { "" } else { "#${quote_uri_component(arg_str(heap, store, args[2])?, 1u8)}" }
         return uri_from_str(mut heap, mut store, "$sch$ssp$frag")
     }
     if args.len() == 4 {
         let sch = if args[0].is_nil() { "" } else { "${arg_str(heap, store, args[0])?}:" }
-        let host = if args[1].is_nil() { "" } else { "//${encode_pct_uri_authority(arg_str(heap, store, args[1])?, false)}" }
-        let path = if args[2].is_nil() { "" } else { encode_pct_uri_path(arg_str(heap, store, args[2])?, false) }
-        let frag = if args[3].is_nil() { "" } else { "#${encode_pct_uri_query_frag(arg_str(heap, store, args[3])?)}" }
-        return uri_from_str(mut heap, mut store, "$sch$host$path$frag")
+        let host_opt: Option<str> = if args[1].is_nil() { .None } else { .Some(arg_str(heap, store, args[1])?) }
+        let auth = build_host_authority(.None, host_opt, -1i64)?
+        let raw_path_in = if args[2].is_nil() { "" } else { arg_str(heap, store, args[2])? }
+        let path = if raw_path_in.is_empty() { "" } else { quote_uri_component(raw_path_in, 0u8) }
+        let frag = if args[3].is_nil() { "" } else { "#${quote_uri_component(arg_str(heap, store, args[3])?, 1u8)}" }
+        let assembled = "$sch$auth$path$frag"
+        if !args[0].is_nil() && !raw_path_in.is_empty() && !raw_path_in.starts_with("/") {
+            return .Err("URISyntaxException: Relative path in absolute URI: $assembled")
+        }
+        return uri_from_str(mut heap, mut store, assembled)
     }
     if args.len() == 5 {
         let sch = if args[0].is_nil() { "" } else { "${arg_str(heap, store, args[0])?}:" }
-        let auth = if args[1].is_nil() { "" } else { "//${encode_pct_uri_authority(arg_str(heap, store, args[1])?, true)}" }
-        let path = if args[2].is_nil() { "" } else { encode_pct_uri_path(arg_str(heap, store, args[2])?, false) }
-        let query = if args[3].is_nil() { "" } else { "?${encode_pct_uri_query_frag(arg_str(heap, store, args[3])?)}" }
-        let frag = if args[4].is_nil() { "" } else { "#${encode_pct_uri_query_frag(arg_str(heap, store, args[4])?)}" }
-        return uri_from_str(mut heap, mut store, "$sch$auth$path$query$frag")
+        let auth = if args[1].is_nil() { "" } else { "//${quote_authority_preserving_ipv6(arg_str(heap, store, args[1])?)}" }
+        let raw_path_in = if args[2].is_nil() { "" } else { arg_str(heap, store, args[2])? }
+        let path = if raw_path_in.is_empty() { "" } else { quote_uri_component(raw_path_in, 0u8) }
+        let query = if args[3].is_nil() { "" } else { "?${quote_uri_component(arg_str(heap, store, args[3])?, 1u8)}" }
+        let frag = if args[4].is_nil() { "" } else { "#${quote_uri_component(arg_str(heap, store, args[4])?, 1u8)}" }
+        let assembled = "$sch$auth$path$query$frag"
+        if !args[0].is_nil() && !raw_path_in.is_empty() && !raw_path_in.starts_with("/") {
+            return .Err("URISyntaxException: Relative path in absolute URI: $assembled")
+        }
+        return uri_from_str(mut heap, mut store, assembled)
     }
     if args.len() == 7 {
         let sch = if args[0].is_nil() { "" } else { "${arg_str(heap, store, args[0])?}:" }
+        let ui_opt: Option<str> = if args[1].is_nil() { .None } else { .Some(arg_str(heap, store, args[1])?) }
+        let host_opt: Option<str> = if args[2].is_nil() { .None } else { .Some(arg_str(heap, store, args[2])?) }
         let port_n = if args[3].is_nil() { -1i64 } else { arg_i64(heap, args[3])? }
-        let has_auth = !args[1].is_nil() || !args[2].is_nil() || port_n >= 0
-        let auth = if has_auth {
-            let ui = if args[1].is_nil() { "" } else { "${encode_pct_uri_authority(arg_str(heap, store, args[1])?, false)}@" }
-            let h = if args[2].is_nil() { "" } else { encode_pct_uri_authority(arg_str(heap, store, args[2])?, false) }
-            let pt = if port_n >= 0 { ":$port_n" } else { "" }
-            "//$ui$h$pt"
-        } else {
-            ""
+        let auth = build_host_authority(ui_opt, host_opt, port_n)?
+        let raw_path_in = if args[4].is_nil() { "" } else { arg_str(heap, store, args[4])? }
+        let path = if raw_path_in.is_empty() { "" } else { quote_uri_component(raw_path_in, 0u8) }
+        let query = if args[5].is_nil() { "" } else { "?${quote_uri_component(arg_str(heap, store, args[5])?, 1u8)}" }
+        let frag = if args[6].is_nil() { "" } else { "#${quote_uri_component(arg_str(heap, store, args[6])?, 1u8)}" }
+        let assembled = "$sch$auth$path$query$frag"
+        if !args[0].is_nil() && !raw_path_in.is_empty() && !raw_path_in.starts_with("/") {
+            return .Err("URISyntaxException: Relative path in absolute URI: $assembled")
         }
-        let path = if args[4].is_nil() { "" } else { encode_pct_uri_path(arg_str(heap, store, args[4])?, false) }
-        let query = if args[5].is_nil() { "" } else { "?${encode_pct_uri_query_frag(arg_str(heap, store, args[5])?)}" }
-        let frag = if args[6].is_nil() { "" } else { "#${encode_pct_uri_query_frag(arg_str(heap, store, args[6])?)}" }
-        return uri_from_str(mut heap, mut store, "$sch$auth$path$query$frag")
+        return uri_from_str(mut heap, mut store, assembled)
     }
     .Err("ArityException: unsupported URI constructor")
 }
@@ -2662,7 +2891,8 @@ priv fn uri_equal(a: jolt.rt.jvm_nio_util.UriData, b: jolt.rt.jvm_nio_util.UriDa
 pub fn dispatch_uri_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     let u = pidx.to_u64()
     let d = store.uris[u]
-    if (method == "toString" || method == "toASCIIString") && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.raw)) }
+    if method == "toString" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.raw)) }
+    if method == "toASCIIString" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, encode_uri_to_ascii(d.raw))) }
     if method == "getScheme" && args.is_empty() { return .Ok(match d.scheme { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
     if (method == "getHost") && args.is_empty() { return .Ok(match d.host { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
     if method == "getRawAuthority" && args.is_empty() { return .Ok(match d.authority { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
@@ -3767,60 +3997,6 @@ priv fn encode_pct_uri_path(s: str, escape_bang: bool) -> str {
             || b == ',' || b == ';' || b == '\''
             || b == '(' || b == ')' || b == '*'
             || (!escape_bang && b == '!')
-        if is_safe && b < 128u8 {
-            std.text.push_byte(mut out, b)
-        } else {
-            let hi = hex[((b >> 4u8) & 0x0fu8).to_u64()] & 127u8
-            let lo = hex[(b & 0x0fu8).to_u64()] & 127u8
-            std.text.push_byte(mut out, '%')
-            std.text.push_byte(mut out, hi)
-            std.text.push_byte(mut out, lo)
-        }
-    }
-    move out
-}
-
-priv fn encode_pct_uri_query_frag(s: str) -> str {
-    let hex = std.bytes.of_str("0123456789ABCDEF")
-    let bs = std.bytes.of_str(s)
-    let out = ""
-    for b in bs {
-        let is_safe = (b >= 'A' && b <= 'Z')
-            || (b >= 'a' && b <= 'z')
-            || (b >= '0' && b <= '9')
-            || b == '-' || b == '.' || b == '_' || b == '~'
-            || b == '/' || b == ':' || b == '@'
-            || b == '&' || b == '=' || b == '+' || b == '$'
-            || b == ',' || b == ';' || b == '\''
-            || b == '(' || b == ')' || b == '*'
-            || b == '!' || b == '?'
-        if is_safe && b < 128u8 {
-            std.text.push_byte(mut out, b)
-        } else {
-            let hi = hex[((b >> 4u8) & 0x0fu8).to_u64()] & 127u8
-            let lo = hex[(b & 0x0fu8).to_u64()] & 127u8
-            std.text.push_byte(mut out, '%')
-            std.text.push_byte(mut out, hi)
-            std.text.push_byte(mut out, lo)
-        }
-    }
-    move out
-}
-
-priv fn encode_pct_uri_authority(s: str, allow_at: bool) -> str {
-    let hex = std.bytes.of_str("0123456789ABCDEF")
-    let bs = std.bytes.of_str(s)
-    let out = ""
-    for b in bs {
-        let is_safe = (b >= 'A' && b <= 'Z')
-            || (b >= 'a' && b <= 'z')
-            || (b >= '0' && b <= '9')
-            || b == '-' || b == '.' || b == '_' || b == '~'
-            || b == ':' || b == '&' || b == '=' || b == '+' || b == '$'
-            || b == ',' || b == ';' || b == '\''
-            || b == '(' || b == ')' || b == '*'
-            || b == '!'
-            || (allow_at && b == '@')
         if is_safe && b < 128u8 {
             std.text.push_byte(mut out, b)
         } else {

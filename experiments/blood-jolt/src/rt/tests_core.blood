@@ -2560,3 +2560,59 @@ test "jolt_rt_reg4d_h02_terminal_gc_cleaner_preserves_done_dead_state" {
         }
     }
 }
+
+test "jolt_rt_reg4g_uri_exceptions_file_and_unicode_e2e" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    assert jolt.vm.var_ns.resolve_builtin_class_id("java.nio.file.FileSystemNotFoundException") == .Some(jolt.vm.var_ns.CLASS_FILE_SYSTEM_NOT_FOUND)
+    assert jolt.rt.jvm_classes.to_var_ns_throwable_id(jolt.rt.jvm_classes.CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION) == .Some(jolt.vm.var_ns.CLASS_FILE_SYSTEM_NOT_FOUND)
+    assert jolt.rt.jvm_classes.from_var_ns_throwable_id(jolt.vm.var_ns.CLASS_FILE_SYSTEM_NOT_FOUND) == jolt.rt.jvm_classes.CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION
+
+    // unit.edn:3153 + catch FileSystemNotFoundException + NUL rejection
+    let paths_src = """
+    [(mapv (fn [s] (try (java.nio.file.Paths/get (java.net.URI. s)) (catch Exception e [(.getName (class e)) (ex-message e)]))) ["http://example.com/x" "/abs/x" "file://localhost/x" "file:x"])
+     (try (java.nio.file.Paths/get (java.net.URI. "http://example.com/x")) (catch java.nio.file.FileSystemNotFoundException e (ex-message e)))
+     (try (java.nio.file.Paths/get (java.net.URI. "file:///tmp/a%00b")) (catch Exception e [(.getName (class e)) (ex-message e)]))]
+    """
+    let paths_res = core(mut vm, mut rt, "load-string", [sv(mut vm, paths_src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [paths_res]),
+        "[[[\"java.nio.file.FileSystemNotFoundException\" \"Provider \\\"http\\\" not installed\"] [\"java.lang.IllegalArgumentException\" \"Missing scheme\"] [\"java.lang.IllegalArgumentException\" \"URI has an authority component\"] [\"java.lang.IllegalArgumentException\" \"URI is not hierarchical\"]] \"Provider \\\"http\\\" not installed\" [\"java.lang.IllegalArgumentException\" \"Nul character not allowed\"]]"
+    )
+
+    // unit.edn:3150-3151 File(URI) valid & error cases
+    let file_ok_src = """
+    (mapv (fn [s] (let [f (java.io.File. (java.net.URI. s))] [(.getPath f) (.getName f) (.isAbsolute f)])) ["file:///data/tmp/a%20b" "file:/data/tmp/a%20b" "file:///a/b/" "file:///a%25b" "file:///"])
+    """
+    let file_ok_res = core(mut vm, mut rt, "load-string", [sv(mut vm, file_ok_src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [file_ok_res]),
+        "[[\"/data/tmp/a b\" \"a b\" true] [\"/data/tmp/a b\" \"a b\" true] [\"/a/b\" \"b\" true] [\"/a%b\" \"a%b\" true] [\"/\" \"\" true]]"
+    )
+
+    let file_bad_src = """
+    (mapv (fn [s] (try (java.io.File. (java.net.URI. s)) (catch Exception e [(.getName (class e)) (ex-message e)]))) ["file://localhost/x" "http://example.com/x" "file:///x?q=1" "file:///x#f" "file:x" "/abs/x"])
+    """
+    let file_bad_res = core(mut vm, mut rt, "load-string", [sv(mut vm, file_bad_src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [file_bad_res]),
+        "[[\"java.lang.IllegalArgumentException\" \"URI has an authority component\"] [\"java.lang.IllegalArgumentException\" \"URI scheme is not \\\"file\\\"\"] [\"java.lang.IllegalArgumentException\" \"URI has a query component\"] [\"java.lang.IllegalArgumentException\" \"URI has a fragment component\"] [\"java.lang.IllegalArgumentException\" \"URI is not hierarchical\"] [\"java.lang.IllegalArgumentException\" \"URI is not absolute\"]]"
+    )
+
+    // unit.edn:3346 URI Unicode str vs toASCIIString
+    let uni_src = """
+    (mapv #(vector (str %) (.toASCIIString %)) [(java.net.URI. "file" nil "/x/ünï cödé.clj" nil) (java.net.URI. "http" nil "/päth" "qüery=ü" "frägment") (java.net.URI. "http://exämple.com/päth?q=ü#frä")])
+    """
+    let uni_res = core(mut vm, mut rt, "load-string", [sv(mut vm, uni_src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [uni_res]),
+        "[[\"file:/x/ünï%20cödé.clj\" \"file:/x/%C3%BCn%C3%AF%20c%C3%B6d%C3%A9.clj\"] [\"http:/päth?qüery=ü#frägment\" \"http:/p%C3%A4th?q%C3%BCery=%C3%BC#fr%C3%A4gment\"] [\"http://exämple.com/päth?q=ü#frä\" \"http://ex%C3%A4mple.com/p%C3%A4th?q=%C3%BC#fr%C3%A4\"]]"
+    )
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
