@@ -85,6 +85,46 @@ pub enum PlanOp {
     Switch { key: u16, switch_idx: u32 }
     Recur { src_base: u16, argc: u16, target_pc: u32 }
     Return { src: u16 }
+    // Sparkplug Tier 1 operations (emitted only when `sparkplug_mode == true`).
+    GetVarRaw { dst: u16, var_id: u32 }
+    GetVarIcRaw { dst: u16, ic_idx: u32 }
+    Call { ret_reg: u16, fn_reg: u16, argc: u16 }
+    TailCall { fn_reg: u16, argc: u16 }
+    CallHost { base_reg: u16, host_fn_id: u32, argc: u16 }
+    MakeClosure { dst: u16, child_proto_id: u32 }
+    Count { dst: u16, src: u16 }
+    SeqOp { dst: u16, src: u16, skind: u8 }
+    Nth { dst: u16, coll: u16, idx: u16 }
+    NthDefault { dst: u16, coll: u16, idx_base: u16 }
+    Get { dst: u16, coll: u16, key: u16 }
+    GetDefault { dst: u16, coll: u16, key_base: u16 }
+    Assoc { dst: u16, coll: u16, key_base: u16 }
+    Conj { dst: u16, coll: u16, item: u16 }
+    MakeVec { dst: u16, src_base: u16, cnt: u16 }
+    MakeMap { dst: u16, src_base: u16, cnt: u16 }
+    MakeSet { dst: u16, src_base: u16, cnt: u16 }
+    MakeList { dst: u16, src_base: u16, cnt: u16 }
+    GetKeywordIc { dst: u16, obj: u16, ic_idx: u32 }
+    GetFieldIc { dst: u16, obj: u16, ic_idx: u32 }
+    SetFieldIc { obj: u16, val: u16, ic_idx: u32 }
+    CallDirectIc { base_reg: u16, ic_idx: u32, argc: u16 }
+    ProtocolCallIc { base_reg: u16, ic_idx: u32, argc: u16 }
+    NewRecord { base_reg: u16, type_id: u32, argc: u16 }
+    NewDeftype { base_reg: u16, type_id: u32, argc: u16 }
+    InstanceOf { dst: u16, obj: u16, cls: u16 }
+    Deref { dst: u16, src: u16 }
+    MakeMutCell { dst: u16, src: u16 }
+    LoadMutCell { dst: u16, src: u16 }
+    StoreMutCell { cell: u16, val: u16 }
+    Apply { ret_reg: u16, base_reg: u16, argc: u16 }
+    Div { dst: u16, lhs: u16, rhs: u16 }
+    SwitchSlow { key: u16, orig_switch_idx: u32 }
+    PushHandler { handler_idx: u32 }
+    PopHandler
+    Throw { exc: u16 }
+    EndFinally
+    PushBinding { base_reg: u16, count: u16 }
+    PopBindings
     BailoutBoundary { orig_op: u8 }
 }
 
@@ -118,6 +158,15 @@ pub struct JitPlan {
     pub fast_op_count: u32
     pub bail_boundary_count: u32
     pub loop_header_count: u32
+    // Sparkplug effect & arity metadata (C-01, H-01).
+    pub arities: Vec<jolt.vm.bytecode.FnArity>
+    pub handler_pcs: Vec<u32>
+    pub sparkplug_mode: bool
+    pub may_call: bool
+    pub may_allocate: bool
+    pub may_mutate: bool
+    pub may_suspend: bool
+    pub restartable: bool
 }
 
 priv fn intern_u32_slot(mut items: Vec<u32>, mut index: Map<u32, u32>, val: u32) -> u32 {
@@ -157,6 +206,7 @@ priv fn decode_inner_op(
     bx: u32,
     sbx: i64,
     is_wide: bool,
+    sparkplug_mode: bool,
     var_index: Map<u32, u32>,
     var_ic_index: Map<u32, u32>,
     var_count: u32,
@@ -179,21 +229,30 @@ priv fn decode_inner_op(
         }
         jolt.vm.bytecode.OP_MOVE => .Ok(.Move { dst: a, src: b })
         jolt.vm.bytecode.OP_GET_VAR => {
-            let .Some(slot) = var_index.get_view(bx) else {
-                return .Err("jit.plan pc=$pc: missing var_id $bx slot")
+            if sparkplug_mode {
+                .Ok(.GetVarRaw { dst: a, var_id: bx })
+            } else {
+                let .Some(slot) = var_index.get_view(bx) else {
+                    return .Err("jit.plan pc=$pc: missing var_id $bx slot")
+                }
+                .Ok(.GetVarSlot { dst: a, var_slot: slot.to_owned() })
             }
-            .Ok(.GetVarSlot { dst: a, var_slot: slot.to_owned() })
         }
         jolt.vm.bytecode.OP_GET_VAR_IC => {
-            let .Some(slot) = var_ic_index.get_view(bx) else {
-                return .Err("jit.plan pc=$pc: missing var_ic slot $bx")
+            if sparkplug_mode {
+                .Ok(.GetVarIcRaw { dst: a, ic_idx: bx })
+            } else {
+                let .Some(slot) = var_ic_index.get_view(bx) else {
+                    return .Err("jit.plan pc=$pc: missing var_ic slot $bx")
+                }
+                .Ok(.GetVarSlot { dst: a, var_slot: var_count + slot.to_owned() })
             }
-            .Ok(.GetVarSlot { dst: a, var_slot: var_count + slot.to_owned() })
         }
         jolt.vm.bytecode.OP_GET_UPVAL => .Ok(.GetUpval { dst: a, idx: bx })
         jolt.vm.bytecode.OP_ADD | jolt.vm.bytecode.OP_ADD_PROMOTE => .Ok(.Add { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_SUB | jolt.vm.bytecode.OP_SUB_PROMOTE => .Ok(.Sub { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_MUL | jolt.vm.bytecode.OP_MUL_PROMOTE => .Ok(.Mul { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_DIV if sparkplug_mode => .Ok(.Div { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_QUOT => .Ok(.Quot { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_REM => .Ok(.Rem { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_MOD => .Ok(.Mod { dst: a, lhs: b, rhs: c })
@@ -297,10 +356,18 @@ priv fn decode_inner_op(
                     })
                     .Ok(.Switch { key: a, switch_idx: sidx })
                 } else {
-                    .Ok(.BailoutBoundary { orig_op: op })
+                    if sparkplug_mode {
+                        .Ok(.SwitchSlow { key: a, orig_switch_idx: bx })
+                    } else {
+                        .Ok(.BailoutBoundary { orig_op: op })
+                    }
                 }
             } else {
-                .Ok(.BailoutBoundary { orig_op: op })
+                if sparkplug_mode {
+                    .Ok(.SwitchSlow { key: a, orig_switch_idx: bx })
+                } else {
+                    .Ok(.BailoutBoundary { orig_op: op })
+                }
             }
         }
         jolt.vm.bytecode.OP_RECUR => {
@@ -308,6 +375,50 @@ priv fn decode_inner_op(
             .Ok(.Recur { src_base: a, argc: b, target_pc })
         }
         jolt.vm.bytecode.OP_RETURN => .Ok(.Return { src: a })
+        jolt.vm.bytecode.OP_CALL if sparkplug_mode => .Ok(.Call { ret_reg: a, fn_reg: b, argc: c })
+        jolt.vm.bytecode.OP_TAIL_CALL if sparkplug_mode => .Ok(.TailCall { fn_reg: b, argc: c })
+        jolt.vm.bytecode.OP_CALL_HOST if sparkplug_mode => {
+            let hid = if is_wide { b.to_u32() } else { b.to_u32() }
+            .Ok(.CallHost { base_reg: a, host_fn_id: hid, argc: c })
+        }
+        jolt.vm.bytecode.OP_MAKE_CLOSURE if sparkplug_mode => .Ok(.MakeClosure { dst: a, child_proto_id: bx })
+        jolt.vm.bytecode.OP_COUNT if sparkplug_mode => .Ok(.Count { dst: a, src: b })
+        jolt.vm.bytecode.OP_SEQ if sparkplug_mode => .Ok(.SeqOp { dst: a, src: b, skind: 0u8 })
+        jolt.vm.bytecode.OP_FIRST if sparkplug_mode => .Ok(.SeqOp { dst: a, src: b, skind: 1u8 })
+        jolt.vm.bytecode.OP_REST if sparkplug_mode => .Ok(.SeqOp { dst: a, src: b, skind: 2u8 })
+        jolt.vm.bytecode.OP_NEXT if sparkplug_mode => .Ok(.SeqOp { dst: a, src: b, skind: 3u8 })
+        jolt.vm.bytecode.OP_NTH if sparkplug_mode => .Ok(.Nth { dst: a, coll: b, idx: c })
+        jolt.vm.bytecode.OP_NTH_DEFAULT if sparkplug_mode => .Ok(.NthDefault { dst: a, coll: b, idx_base: c })
+        jolt.vm.bytecode.OP_GET if sparkplug_mode => .Ok(.Get { dst: a, coll: b, key: c })
+        jolt.vm.bytecode.OP_GET_DEFAULT if sparkplug_mode => .Ok(.GetDefault { dst: a, coll: b, key_base: c })
+        jolt.vm.bytecode.OP_ASSOC if sparkplug_mode => .Ok(.Assoc { dst: a, coll: b, key_base: c })
+        jolt.vm.bytecode.OP_CONJ if sparkplug_mode => .Ok(.Conj { dst: a, coll: b, item: c })
+        jolt.vm.bytecode.OP_MAKE_VEC if sparkplug_mode => .Ok(.MakeVec { dst: a, src_base: b, cnt: c })
+        jolt.vm.bytecode.OP_MAKE_MAP if sparkplug_mode => .Ok(.MakeMap { dst: a, src_base: b, cnt: c })
+        jolt.vm.bytecode.OP_MAKE_SET if sparkplug_mode => .Ok(.MakeSet { dst: a, src_base: b, cnt: c })
+        jolt.vm.bytecode.OP_MAKE_LIST if sparkplug_mode => .Ok(.MakeList { dst: a, src_base: b, cnt: c })
+        jolt.vm.bytecode.OP_GET_KEYWORD_IC if sparkplug_mode => .Ok(.GetKeywordIc { dst: a, obj: b, ic_idx: c.to_u32() })
+        jolt.vm.bytecode.OP_GET_FIELD_IC if sparkplug_mode => .Ok(.GetFieldIc { dst: a, obj: b, ic_idx: c.to_u32() })
+        jolt.vm.bytecode.OP_SET_FIELD_IC if sparkplug_mode => .Ok(.SetFieldIc { obj: a, val: b, ic_idx: c.to_u32() })
+        jolt.vm.bytecode.OP_CALL_DIRECT_IC if sparkplug_mode => .Ok(.CallDirectIc { base_reg: a, ic_idx: b.to_u32(), argc: c })
+        jolt.vm.bytecode.OP_PROTOCOL_CALL_IC if sparkplug_mode => .Ok(.ProtocolCallIc { base_reg: a, ic_idx: b.to_u32(), argc: c })
+        jolt.vm.bytecode.OP_NEW_RECORD if sparkplug_mode => .Ok(.NewRecord { base_reg: a, type_id: b.to_u32(), argc: c })
+        jolt.vm.bytecode.OP_NEW_DEFTYPE if sparkplug_mode => .Ok(.NewDeftype { base_reg: a, type_id: b.to_u32(), argc: c })
+        jolt.vm.bytecode.OP_INSTANCE_OF if sparkplug_mode => .Ok(.InstanceOf { dst: a, obj: b, cls: c })
+        jolt.vm.bytecode.OP_DEREF if sparkplug_mode => .Ok(.Deref { dst: a, src: b })
+        jolt.vm.bytecode.OP_MAKE_MUT_CELL if sparkplug_mode => .Ok(.MakeMutCell { dst: a, src: b })
+        jolt.vm.bytecode.OP_LOAD_MUT_CELL if sparkplug_mode => .Ok(.LoadMutCell { dst: a, src: b })
+        jolt.vm.bytecode.OP_STORE_MUT_CELL if sparkplug_mode => .Ok(.StoreMutCell { cell: a, val: b })
+        jolt.vm.bytecode.OP_APPLY if sparkplug_mode => .Ok(.Apply { ret_reg: a, base_reg: b, argc: c })
+        jolt.vm.bytecode.OP_NEW_INSTANCE | jolt.vm.bytecode.OP_INVOKE_STATIC | jolt.vm.bytecode.OP_INVOKE_METHOD_IC if sparkplug_mode => {
+            .Ok(.CallHost { base_reg: a, host_fn_id: b.to_u32(), argc: c })
+        }
+        jolt.vm.bytecode.OP_PUSH_HANDLER if sparkplug_mode => .Ok(.PushHandler { handler_idx: bx })
+        jolt.vm.bytecode.OP_POP_HANDLER if sparkplug_mode => .Ok(.PopHandler)
+        jolt.vm.bytecode.OP_THROW if sparkplug_mode => .Ok(.Throw { exc: a })
+        jolt.vm.bytecode.OP_END_FINALLY if sparkplug_mode => .Ok(.EndFinally)
+        jolt.vm.bytecode.OP_PUSH_BINDING if sparkplug_mode => .Ok(.PushBinding { base_reg: a, count: b })
+        jolt.vm.bytecode.OP_POP_BINDINGS if sparkplug_mode => .Ok(.PopBindings)
         _ => .Ok(.BailoutBoundary { orig_op: op })
     }
 }
@@ -344,7 +455,7 @@ priv fn collect_var_refs(
     }
 }
 
-priv fn record_loop_header(pc: u32, op: PlanOp, plan_switches: [PlanSwitch], mut loop_headers: Set<u32>) {
+priv fn record_loop_header(proto: jolt.vm.bytecode.FnProto, pc: u32, op: PlanOp, plan_switches: [PlanSwitch], mut loop_headers: Set<u32>) {
     match op {
         .Jump { target_pc, is_backedge } => {
             if is_backedge {
@@ -363,6 +474,25 @@ priv fn record_loop_header(pc: u32, op: PlanOp, plan_switches: [PlanSwitch], mut
         }
         .Switch { switch_idx, .. } => {
             let sw = plan_switches[switch_idx.to_u64()]
+            if sw.default_pc <= pc {
+                let _ = loop_headers.insert(sw.default_pc)
+            }
+            if sw.is_int_dense {
+                for k in 0..sw.dense_targets.len() {
+                    if sw.dense_targets[k] <= pc {
+                        let _ = loop_headers.insert(sw.dense_targets[k])
+                    }
+                }
+            } else {
+                for k in 0..sw.targets.len() {
+                    if sw.targets[k] <= pc {
+                        let _ = loop_headers.insert(sw.targets[k])
+                    }
+                }
+            }
+        }
+        .SwitchSlow { orig_switch_idx, .. } => {
+            let sw = proto.switches[orig_switch_idx.to_u64()]
             if sw.default_pc <= pc {
                 let _ = loop_headers.insert(sw.default_pc)
             }
@@ -464,10 +594,82 @@ priv fn note_op_regs(
         .Return { src } => {
             update_max_reg(src, mut max_seen, mut any_seen)
         }
+        .Throw { exc } => {
+            update_max_reg(exc, mut max_seen, mut any_seen)
+        }
+        .PushBinding { base_reg, count } => {
+            if count > 0u16 {
+                update_max_reg((base_reg.to_u64() + count.to_u64() * 2u64 - 1u64).to_u16(), mut max_seen, mut any_seen)
+            }
+        }
+        _ => ()
     }
 }
 
-pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
+priv fn plan_op_ends_block(op: PlanOp) -> bool {
+    match op {
+        .Jump { .. } | .JumpIfFalsy { .. } | .JumpIfTruthy { .. }
+        | .JumpIfNil { .. } | .JumpIfNotNil { .. }
+        | .JumpIfLt { .. } | .JumpIfEq { .. }
+        | .Switch { .. } | .Recur { .. } | .Return { .. }
+        | .BailoutBoundary { .. }
+        | .Call { .. } | .TailCall { .. } | .CallHost { .. }
+        | .CallDirectIc { .. } | .ProtocolCallIc { .. } | .Apply { .. }
+        | .MakeClosure { .. } | .GetVarRaw { .. } | .GetVarIcRaw { .. } | .GetUpval { .. }
+        | .Count { .. } | .SeqOp { .. } | .Nth { .. } | .NthDefault { .. }
+        | .Get { .. } | .GetDefault { .. } | .Assoc { .. } | .Conj { .. }
+        | .MakeVec { .. } | .MakeMap { .. } | .MakeSet { .. } | .MakeList { .. }
+        | .GetKeywordIc { .. } | .GetFieldIc { .. } | .SetFieldIc { .. }
+        | .NewRecord { .. } | .NewDeftype { .. } | .InstanceOf { .. }
+        | .Deref { .. } | .MakeMutCell { .. } | .LoadMutCell { .. } | .StoreMutCell { .. }
+        | .Eq { .. } | .Div { .. } | .SwitchSlow { .. }
+        | .PushHandler { .. } | .PopHandler | .Throw { .. } | .EndFinally
+        | .PushBinding { .. } | .PopBindings => true
+        _ => false
+    }
+}
+
+priv fn accumulate_effects(
+    op: PlanOp,
+    mut may_call: bool,
+    mut may_allocate: bool,
+    mut may_mutate: bool,
+    mut may_suspend: bool
+) {
+    match op {
+        .Call { .. } | .TailCall { .. } | .CallDirectIc { .. } | .ProtocolCallIc { .. }
+        | .Apply { .. } | .CallHost { .. } => {
+            may_call = true
+            may_allocate = true
+            may_mutate = true
+            may_suspend = true
+        }
+        .MakeClosure { .. } | .MakeVec { .. } | .MakeMap { .. } | .MakeSet { .. }
+        | .MakeList { .. } | .MakeMutCell { .. } | .NewRecord { .. } | .NewDeftype { .. }
+        | .Assoc { .. } | .Conj { .. } | .SeqOp { .. } | .Div { .. } => {
+            may_allocate = true
+        }
+        .StoreMutCell { .. } | .SetFieldIc { .. } => {
+            may_mutate = true
+        }
+        .Count { .. } | .Nth { .. } | .NthDefault { .. } | .Get { .. } | .GetDefault { .. }
+        | .GetKeywordIc { .. } | .GetFieldIc { .. } | .Deref { .. } | .InstanceOf { .. } => {
+            may_allocate = true
+            may_call = true
+        }
+        .BailoutBoundary { .. }
+        | .PushHandler { .. } | .PopHandler | .Throw { .. } | .EndFinally
+        | .PushBinding { .. } | .PopBindings => {
+            may_call = true
+            may_allocate = true
+            may_mutate = true
+            may_suspend = true
+        }
+        _ => ()
+    }
+}
+
+priv fn build_plan_impl(proto: jolt.vm.bytecode.FnProto, sparkplug_mode: bool) -> Result<JitPlan, str> {
     jolt.vm.bytecode.verify_proto(proto)?
 
     let code_len = proto.code.len()
@@ -493,6 +695,10 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
     let uses_upvals = false
     let max_upval_idx: u32 = 0u32
     let has_recur = false
+    let may_call = false
+    let may_allocate = false
+    let may_mutate = false
+    let may_suspend = false
 
     let pc: u64 = 0
     while pc < code_len {
@@ -536,6 +742,7 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
                     w2,
                     w2.to_i32().to_i64(),
                     true,
+                    sparkplug_mode,
                     var_index,
                     var_ic_index,
                     var_count,
@@ -544,13 +751,24 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
             }
             jolt.vm.bytecode.OP_WIDE_ARG => {
                 let kind = jolt.vm.bytecode.dec_a(word)
+                let ret_reg = jolt.vm.bytecode.enc_wide_ret_reg(word)
+                let w1 = proto.code[pc + 1]
+                let base_reg = jolt.vm.bytecode.dec_u16_hi(w1)
+                let argc = jolt.vm.bytecode.dec_u16_lo(w1)
                 if kind == jolt.vm.bytecode.WIDE_ARG_RECUR {
-                    let arity_idx = jolt.vm.bytecode.enc_wide_ret_reg(word)
-                    let w1 = proto.code[pc + 1]
-                    let base_reg = jolt.vm.bytecode.dec_u16_hi(w1)
-                    let argc = jolt.vm.bytecode.dec_u16_lo(w1)
-                    let target_pc = proto.arities[arity_idx.to_u64()].entry_pc
+                    let target_pc = proto.arities[ret_reg.to_u64()].entry_pc
                     .Recur { src_base: base_reg, argc, target_pc }
+                } else if sparkplug_mode {
+                    match kind {
+                        jolt.vm.bytecode.WIDE_ARG_CALL => .Call { ret_reg, fn_reg: base_reg, argc }
+                        jolt.vm.bytecode.WIDE_ARG_TAIL_CALL => .TailCall { fn_reg: base_reg, argc }
+                        jolt.vm.bytecode.WIDE_ARG_APPLY => .Apply { ret_reg, base_reg, argc }
+                        jolt.vm.bytecode.WIDE_ARG_MAKE_VEC => .MakeVec { dst: ret_reg, src_base: base_reg, cnt: argc }
+                        jolt.vm.bytecode.WIDE_ARG_MAKE_MAP => .MakeMap { dst: ret_reg, src_base: base_reg, cnt: argc }
+                        jolt.vm.bytecode.WIDE_ARG_MAKE_SET => .MakeSet { dst: ret_reg, src_base: base_reg, cnt: argc }
+                        jolt.vm.bytecode.WIDE_ARG_MAKE_LIST => .MakeList { dst: ret_reg, src_base: base_reg, cnt: argc }
+                        _ => .BailoutBoundary { orig_op: op }
+                    }
                 } else {
                     .BailoutBoundary { orig_op: op }
                 }
@@ -566,6 +784,7 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
                     jolt.vm.bytecode.dec_bx(word).to_u32(),
                     jolt.vm.bytecode.dec_sbx(word).to_i64(),
                     false,
+                    sparkplug_mode,
                     var_index,
                     var_ic_index,
                     var_count,
@@ -574,8 +793,9 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
             }
         }
 
-        record_loop_header(pc32, decoded, plan_switches, mut loop_headers)
+        record_loop_header(proto, pc32, decoded, plan_switches, mut loop_headers)
         note_op_regs(decoded, mut max_seen, mut any_seen, mut uses_upvals, mut max_upval_idx, mut has_recur)
+        accumulate_effects(decoded, mut may_call, mut may_allocate, mut may_mutate, mut may_suspend)
         pc_to_insn[pc] = insns.len().to_i32()
         insns.push(PlanInsn {
             pc: pc32
@@ -593,6 +813,21 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
         let epc = proto.arities[i].entry_pc
         if seen_arity_pcs.insert(epc) {
             arity_entry_pcs.push(epc)
+        }
+    }
+
+    // Collect unique handler catch/finally PCs for Sparkplug resume points.
+    let handler_pcs: Vec<u32> = []
+    if sparkplug_mode {
+        let seen_handler_pcs: Set<u32> = Set.new()
+        for i in 0..proto.handlers.len() {
+            let h = proto.handlers[i]
+            if h.has_catch && seen_handler_pcs.insert(h.catch_pc) {
+                handler_pcs.push(h.catch_pc)
+            }
+            if h.has_finally && seen_handler_pcs.insert(h.finally_pc) {
+                handler_pcs.push(h.finally_pc)
+            }
         }
     }
 
@@ -644,6 +879,9 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
             }
         }
     }
+    for i in 0..handler_pcs.len() {
+        mark_leader(handler_pcs[i], pc_to_insn, mut is_leader)
+    }
     for i in 0..osr_entries.len() {
         let opc = osr_entries[i].0.to_u64()
         if opc < pc_to_insn.len() {
@@ -684,12 +922,32 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
                     is_leader[i + 1] = true
                 }
             }
+            .SwitchSlow { orig_switch_idx, .. } => {
+                let sw = proto.switches[orig_switch_idx.to_u64()]
+                mark_leader(sw.default_pc, pc_to_insn, mut is_leader)
+                if sw.is_int_dense {
+                    for k in 0..sw.dense_targets.len() {
+                        mark_leader(sw.dense_targets[k], pc_to_insn, mut is_leader)
+                    }
+                } else {
+                    for k in 0..sw.targets.len() {
+                        mark_leader(sw.targets[k], pc_to_insn, mut is_leader)
+                    }
+                }
+                if i + 1 < n {
+                    is_leader[i + 1] = true
+                }
+            }
             .Return { .. } | .BailoutBoundary { .. } => {
                 if i + 1 < n {
                     is_leader[i + 1] = true
                 }
             }
-            _ => ()
+            other => {
+                if sparkplug_mode && plan_op_ends_block(other) && i + 1 < n {
+                    is_leader[i + 1] = true
+                }
+            }
         }
     }
 
@@ -706,7 +964,7 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
         cur_off += 1u32
     }
 
-    let active_regs: u16 = if has_recur {
+    let active_regs: u16 = if sparkplug_mode || has_recur {
         proto.max_regs
     } else if any_seen {
         let next = max_seen.to_u64() + 1u64
@@ -714,6 +972,12 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
     } else {
         0u16
     }
+
+    let arities_copy: Vec<jolt.vm.bytecode.FnArity> = Vec.with_capacity(proto.arities.len())
+    for i in 0..proto.arities.len() {
+        arities_copy.push(proto.arities[i])
+    }
+    let restartable = !may_call && !may_allocate && !may_mutate && !may_suspend && bail_boundary_count == 0u32
 
     .Ok(JitPlan {
         proto_id: proto.id
@@ -737,7 +1001,54 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
         fast_op_count
         bail_boundary_count
         loop_header_count
+        arities: move arities_copy
+        handler_pcs: move handler_pcs
+        sparkplug_mode
+        may_call
+        may_allocate
+        may_mutate
+        may_suspend
+        restartable
     })
+}
+
+pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
+    build_plan_impl(proto, false)
+}
+
+pub fn build_sparkplug_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
+    build_plan_impl(proto, true)
+}
+
+/// Profitability check for Sparkplug Tier 1: admits any arity/OSR entry that doesn't
+/// immediately hit a hard Tier C `BailoutBoundary` on its first instruction.
+pub fn compute_sparkplug_profitable_entry_pcs(plan: JitPlan) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if plan.insns.is_empty() || plan.fast_op_count == 0u32 {
+        return move out
+    }
+    let seen: Set<u32> = Set.new()
+    let cands: Vec<u32> = [plan.entry_pc]
+    for i in 0..plan.arity_entry_pcs.len() {
+        cands.push(plan.arity_entry_pcs[i])
+    }
+    for i in 0..plan.osr_entries.len() {
+        cands.push(plan.osr_entries[i].0)
+    }
+    for i in 0..cands.len() {
+        let cpc = cands[i]
+        if !seen.insert(cpc) {
+            continue
+        }
+        let cu = cpc.to_u64()
+        if cu < plan.pc_to_insn.len() {
+            let idx = plan.pc_to_insn[cu]
+            if idx >= 0 && can_step_natively(plan.insns[idx.to_u64()]) {
+                out.push(cpc)
+            }
+        }
+    }
+    move out
 }
 
 priv fn can_step_natively(insn: PlanInsn) -> bool {

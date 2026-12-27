@@ -1340,6 +1340,7 @@ priv fn add_root_counters(mut vm: jolt.vm.eval.Vm, summary: jolt.vm.value.JVal) 
             }
         }
         vm.heap.objs[u].obj = .Atom { val: nv, meta, validator, watches }
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
     }
 }
 
@@ -1374,6 +1375,7 @@ priv fn bump_counter(mut vm: jolt.vm.eval.Vm, key: str) {
         let cur = jolt.vm.ops.as_i64_exact(vm.heap, jolt.vm.ops.map_get(vm.heap, val, kw, jolt.vm.value.JVal.fixnum(0))) ?? 0
         let nv = jolt.vm.ops.map_assoc(mut vm.heap, val, kw, jolt.vm.value.JVal.fixnum(cur + 1)).ok() ?? val
         vm.heap.objs[u].obj = .Atom { val: nv, meta, validator, watches }
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
         return
     }
     let dt_opt: Option<(u32, jolt.vm.value.JVal, Vec<jolt.vm.value.JVal>)> = match vm.heap.objs[u].obj {
@@ -2402,6 +2404,7 @@ priv fn dispatch_test(
             }
             if !replaced { out.push(entry) }
             vm.heap.objs[u].obj = .Atom { val: mk_vec(mut vm.heap, out), meta, validator, watches }
+            jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
         }
         return .Ok(entry)
     }
@@ -4037,6 +4040,7 @@ pub fn install_stdlib_extra(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_native
             let vu = vid.to_u64()
             vm.env.vars[vu].is_macro = true
             vm.env.vars[vu].is_bound = false
+            vm.env.dirty_vars.push(vid)
             let sym = mk_sym(mut vm.heap, .None, mn)
             vm.env.vars[vu].meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [
                 (k_macro, jolt.vm.value.JVal.true_val()),

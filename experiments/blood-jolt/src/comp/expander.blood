@@ -2439,6 +2439,9 @@ priv fn force_lazy_node(
             match res {
                 .Ok(next_v) => {
                     vm.heap.objs[u].obj = .LazySeq { thunk: nil_v, seq_val: next_v, realized: true, meta }
+                    if vm.heap.mirror_tracking {
+                        vm.heap.dirty_objs.push(u.to_u32())
+                    }
                     cur = next_v
                     steps += 1u32
                     continue

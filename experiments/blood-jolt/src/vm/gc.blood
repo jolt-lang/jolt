@@ -482,6 +482,11 @@ pub fn sweep_heap(mut heap: jolt.vm.heap.Heap) -> GcStats {
         }
     }
 
+    if freed_objs > 0u64 {
+        heap.mirror_gen += 1u64
+        heap.dirty_objs.clear()
+    }
+
     let total_live = jolt.vm.heap.total_live_count(heap)
     let doubled = total_live * 2
     heap.next_gc_threshold = if doubled > jolt.vm.heap.GC_MIN_THRESHOLD {

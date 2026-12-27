@@ -3060,6 +3060,8 @@ pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
             vm.env.vars[vu].meta = vs.meta
         }
     }
+    vm.env.var_mirror_gen += 1u64
+    vm.env.dirty_vars.clear()
 
     // Roll back interned keywords and symbol spellings.
     let kw_i = tx.orig_keywords_len

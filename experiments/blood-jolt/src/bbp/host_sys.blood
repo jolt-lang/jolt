@@ -17,6 +17,8 @@ pub shareable extern service BbpHostSys {
     @indirect fn call_i_i(fp: u64, a: i64) -> i64;
     @indirect fn call_enter(fp: u64, data: u64, limit: i64) -> i64;
     @indirect fn call_jit(fp: u64, bank: u64, nodes: u64, values: u64, constants: u64, node_count: i64, value_count: i64) -> i64;
+    @indirect fn ptr_of_u64(fp: u64, @ptr xs: [u64]) -> u64;
+    @indirect fn ptr_of_u8(fp: u64, @ptr xs: [u8]) -> u64;
 }
 
 pub const PROT_READ: i32 = 1

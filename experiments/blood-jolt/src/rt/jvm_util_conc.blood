@@ -2768,8 +2768,10 @@ priv fn sync_deftype_matcher_cells(mut heap: jolt.vm.heap.Heap, store: jolt.rt.j
         _ => return
     }
     heap.objs[pos_c.as_obj_id().to_u64()].obj = .MutCell { val: jolt.vm.value.JVal.fixnum(store.matchers[mu].search_pos.to_i64()) }
+    jolt.vm.heap.mark_obj_dirty(mut heap, pos_c.as_obj_id())
     if !store.matchers[mu].matched {
         heap.objs[match_c.as_obj_id().to_u64()].obj = .MutCell { val: jolt.vm.value.JVal.nil() }
+        jolt.vm.heap.mark_obj_dirty(mut heap, match_c.as_obj_id())
         return
     }
     let res = if store.matchers[mu].groups.len() <= 1 {
@@ -2786,6 +2788,7 @@ priv fn sync_deftype_matcher_cells(mut heap: jolt.vm.heap.Heap, store: jolt.rt.j
         jolt.vm.ops.vec_from_slice(mut heap, gs)
     }
     heap.objs[match_c.as_obj_id().to_u64()].obj = .MutCell { val: res }
+    jolt.vm.heap.mark_obj_dirty(mut heap, match_c.as_obj_id())
 }
 
 priv fn slice_cps(s: str, start_cp: u64, end_cp: u64) -> str {

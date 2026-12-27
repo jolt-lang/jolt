@@ -794,13 +794,47 @@ pub fn dispatch_cli_host_leaf(
     host_fn_id: u32,
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
-    if !host_fn_needs_io(vm, host_fn_id) {
+    let hu = host_fn_id.to_u64()
+    if hu >= vm.host_fns.len() {
         return jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args)
     }
-    let need_env = host_fn_needs_env(vm, host_fn_id)
+    if hu >= rt.cli_io_cache.len() {
+        let old_len = rt.cli_io_cache.len()
+        let new_len = vm.host_fns.len()
+        rt.cli_io_cache.reserve(new_len - old_len)
+        for _ in old_len..new_len {
+            rt.cli_io_cache.push(0u8)
+        }
+    }
+    let io_tag = rt.cli_io_cache[hu]
+    if io_tag == 0u8 {
+        io_tag = if !host_fn_needs_io(vm, host_fn_id) {
+            1u8
+        } else if host_fn_needs_env(vm, host_fn_id) {
+            3u8
+        } else {
+            let nm: view str = vm.host_fns[hu].name
+            if nm == "jolt.interop/invoke-method" { 4u8 } else { 2u8 }
+        }
+        rt.cli_io_cache[hu] = io_tag
+    }
+    if io_tag == 1u8 {
+        return jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args)
+    }
+    if io_tag == 4u8 {
+        if !args.is_empty() {
+            let a0 = args[0]
+            if a0.is_string() || a0.is_fixnum() || jolt.vm.value.is_inline_f64_bits(a0.word) || a0.is_float32() || a0.is_bool() || a0.is_char() || a0.is_keyword() {
+                return jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args)
+            }
+        }
+        return provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+            jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, host_fn_id, args)
+        }
+    }
+    let need_env = io_tag == 3u8
     if need_env {
-        let hu = host_fn_id.to_u64()
-        let is_static_host = hu < vm.host_fns.len() && {
+        let is_static_host = {
             let nm: view str = vm.host_fns[hu].name
             nm == "clojure.core/__jvm_static" || nm == "jolt.interop/invoke-static"
         }
@@ -2281,8 +2315,9 @@ pub fn run_jolt_cli_in_dir(
     }
     jit_engine.profile_timing = env_cfg.profile_boot
     if !env_cfg.no_jit {
-        jit_engine.hot_threshold = 32
+        jit_engine.hot_threshold = 1
         jit_engine.immutable_protos = true
+        jit_engine.sparkplug_enabled = true
     }
     defer { jit_engine.destroy() }
 
