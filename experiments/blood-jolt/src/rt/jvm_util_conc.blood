@@ -2215,7 +2215,7 @@ pub fn dispatch_linked_hash_map_method(mut heap: jolt.vm.heap.Heap, mut store: j
             let eid = jolt.rt.jvm_nio_util.next_jvm_entry_id(mut store)
             entries.push(jolt.rt.jvm_nio_util.JvmLhmEntry { key: e.key, val: e.val, entry_id: eid })
         }
-        let table_allocated = !entries.is_empty()
+        let table_allocated = store.linked_hash_maps[u].table_allocated
         let p = store.linked_hash_maps.len().to_u32()
         store.linked_hash_maps.push(jolt.rt.jvm_nio_util.LinkedHashMapData { entries, access_order: false, table_allocated })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_LINKED_HASH_MAP, jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP, p))

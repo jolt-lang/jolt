@@ -1452,8 +1452,8 @@ priv fn hash_map_put_host(
     if matched is .Some((_, _, mval, live_loc)) {
         if live_loc is .Some((lb, lp)) {
             rt.jvm.hash_maps[u].buckets[lb][lp].val = val
-            return .Ok(mval)
         }
+        return .Ok(mval)
     }
     let eid = jolt.rt.jvm_nio_util.next_jvm_entry_id(mut rt.jvm)
     let nb = rt.jvm.hash_maps[u].buckets.len()
@@ -1616,7 +1616,7 @@ priv fn hash_set_add_host(
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
     let (h, matched) = find_r?
     rt.jvm.hash_sets[u].table_allocated = true
-    if matched is .Some((_, _, .Some(_))) {
+    if matched is .Some(_) {
         return .Ok(false)
     }
     let eid = jolt.rt.jvm_nio_util.next_jvm_entry_id(mut rt.jvm)
@@ -1876,8 +1876,10 @@ priv fn new_jvm_coll_host(
             rt.jvm.linked_hash_maps[u].table_allocated = true
             match lhm_find_idx_host(mut vm, mut rt, u, pair.0, true) {
                 .Ok(matched) => {
-                    if matched is .Some((_, _, .Some(idx))) {
-                        rt.jvm.linked_hash_maps[u].entries[idx].val = pair.1
+                    if matched is .Some((_, _, live_idx)) {
+                        if live_idx is .Some(idx) {
+                            rt.jvm.linked_hash_maps[u].entries[idx].val = pair.1
+                        }
                     } else {
                         let eid = jolt.rt.jvm_nio_util.next_jvm_entry_id(mut rt.jvm)
                         rt.jvm.linked_hash_maps[u].entries.push(jolt.rt.jvm_nio_util.JvmLhmEntry { key: pair.0, val: pair.1, entry_id: eid })
@@ -2142,132 +2144,99 @@ priv fn dispatch_arrays_collections_static_host(
             jolt.vm.heap.push_root(mut vm.heap, rest[0])
             jolt.vm.heap.push_root(mut vm.heap, rest[1])
             let res: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = .Ok(jolt.vm.value.JVal.true_val())
-            if is_set_1 || is_set_2 {
-                let (contains_coll, iterate_coll) = if is_set_1 {
-                    (rest[0], rest[1])
-                } else {
-                    (rest[1], rest[0])
-                }
-                let contains_is_jvm = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, contains_coll).is_some()
-                match realize_coll_items_host(mut vm, mut rt, contains_coll) {
-                    .Ok(mat_items) => {
-                        push_roots_vec(mut vm.heap, mat_items)
-                        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, iterate_coll).is_some() {
-                            match realize_coll_items_host(mut vm, mut rt, iterate_coll) {
-                                .Ok(b_items) => {
-                                    push_roots_vec(mut vm.heap, b_items)
-                                    for y in b_items {
-                                        let found = for x in mat_items {
-                                            let eq_r = if contains_is_jvm {
-                                                jvm_obj_equals_host(mut vm, mut rt, x, y)
-                                            } else {
-                                                equiv_with_host(mut vm, mut rt, x, y)
-                                            }
-                                            match eq_r {
-                                                .Ok(eq) => if eq { break true }
-                                                .Err(e) => { res = .Err(e); break true }
-                                            }
-                                        } else {
-                                            false
-                                        }
-                                        if found {
-                                            if res is .Ok(_) { res = .Ok(jolt.vm.value.JVal.false_val()) }
-                                            break
-                                        }
-                                    }
-                                }
-                                .Err(e) => { res = .Err(e) }
-                            }
-                        } else {
-                            let cur = iterate_coll
-                            let seen_seq: Set<u64> = Set.new()
-                            loop {
-                                match unwrap_lazy_chain_host(mut vm, mut rt, cur) {
-                                    .Ok(.Val(v)) => { cur = v }
-                                    .Ok(.Cycle(_)) => break
-                                    .Err(e) => { res = .Err(e); break }
-                                }
-                                cur = jolt.vm.ops.seq_of(mut vm.heap, cur)
-                                if cur.is_nil() || jolt.vm.eval.is_realized_empty_seq(vm.heap, cur) { break }
-                                let sv = jolt.vm.eval.vm_record_seq_val(mut vm, cur)
-                                if is_seq_spine_obj(vm.heap, sv) {
-                                    if seen_seq.contains(sv.word) { break }
-                                    let _ = seen_seq.insert(sv.word)
-                                }
-                                let y = jolt.vm.ops.seq_first(mut vm.heap, sv)
-                                let step_rm = jolt.vm.heap.root_mark(vm.heap)
-                                jolt.vm.heap.push_root(mut vm.heap, sv)
-                                jolt.vm.heap.push_root(mut vm.heap, y)
-                                let matched = for x in mat_items {
-                                    let eq_r = if contains_is_jvm {
-                                        jvm_obj_equals_host(mut vm, mut rt, x, y)
-                                    } else {
-                                        equiv_with_host(mut vm, mut rt, x, y)
-                                    }
-                                    match eq_r {
-                                        .Ok(eq) => if eq { break true }
-                                        .Err(e) => { res = .Err(e); break true }
-                                    }
-                                } else {
-                                    false
-                                }
-                                let rest_r: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = if matched {
-                                    .Ok(jolt.vm.value.JVal.nil())
-                                } else {
-                                    map_str_err(mut vm, jolt.vm.ops.seq_rest_checked(mut vm.heap, sv))
-                                }
-                                jolt.vm.heap.pop_roots(mut vm.heap, step_rm)
-                                if matched {
-                                    if res is .Ok(_) { res = .Ok(jolt.vm.value.JVal.false_val()) }
-                                    break
-                                }
-                                match rest_r {
-                                    .Ok(nv) => { cur = nv }
-                                    .Err(e) => { res = .Err(e); break }
-                                }
-                            }
-                        }
-                    }
-                    .Err(e) => { res = .Err(e) }
-                }
+            let pick_done = false
+            let contains_coll = rest[0]
+            let iterate_coll = rest[1]
+            if is_set_1 {
+                contains_coll = rest[0]
+                iterate_coll = rest[1]
+            } else if is_set_2 {
+                contains_coll = rest[1]
+                iterate_coll = rest[0]
             } else {
-                match realize_coll_items_host(mut vm, mut rt, rest[0]) {
-                    .Ok(items_1) => {
-                        push_roots_vec(mut vm.heap, items_1)
-                        match realize_coll_items_host(mut vm, mut rt, rest[1]) {
-                            .Ok(items_2) => {
-                                push_roots_vec(mut vm.heap, items_2)
-                                if !items_1.is_empty() && !items_2.is_empty() {
-                                    let (contains_is_jvm, contains_items, iter_items) = if items_1.len() > items_2.len() {
-                                        (jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, rest[0]).is_some(), items_1, items_2)
-                                    } else {
-                                        (jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, rest[1]).is_some(), items_2, items_1)
-                                    }
-                                    for y in iter_items {
-                                        let found = for x in contains_items {
-                                            let eq_r = if contains_is_jvm {
-                                                jvm_obj_equals_host(mut vm, mut rt, x, y)
-                                            } else {
-                                                equiv_with_host(mut vm, mut rt, x, y)
-                                            }
-                                            match eq_r {
-                                                .Ok(eq) => if eq { break true }
-                                                .Err(e) => { res = .Err(e); break true }
-                                            }
-                                        } else {
-                                            false
-                                        }
+                match coll_count_host(mut vm, mut rt, rest[0]) {
+                    .Ok(sz1) => {
+                        match coll_count_host(mut vm, mut rt, rest[1]) {
+                            .Ok(sz2) => {
+                                if sz1 == 0u64 || sz2 == 0u64 {
+                                    pick_done = true
+                                } else if sz1 > sz2 {
+                                    contains_coll = rest[0]
+                                    iterate_coll = rest[1]
+                                } else {
+                                    contains_coll = rest[1]
+                                    iterate_coll = rest[0]
+                                }
+                            }
+                            .Err(e) => { res = .Err(e); pick_done = true }
+                        }
+                    }
+                    .Err(e) => { res = .Err(e); pick_done = true }
+                }
+            }
+            if !pick_done {
+                if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, iterate_coll).is_some() {
+                    match realize_coll_items_host(mut vm, mut rt, iterate_coll) {
+                        .Ok(b_items) => {
+                            push_roots_vec(mut vm.heap, b_items)
+                            for y in b_items {
+                                match coll_contains_host(mut vm, mut rt, contains_coll, y) {
+                                    .Ok(found) => {
                                         if found {
-                                            if res is .Ok(_) { res = .Ok(jolt.vm.value.JVal.false_val()) }
+                                            res = .Ok(jolt.vm.value.JVal.false_val())
                                             break
                                         }
                                     }
+                                    .Err(e) => { res = .Err(e); break }
                                 }
                             }
-                            .Err(e) => { res = .Err(e) }
+                        }
+                        .Err(e) => { res = .Err(e) }
+                    }
+                } else {
+                    let cur = iterate_coll
+                    let seen_seq: Set<u64> = Set.new()
+                    loop {
+                        match unwrap_lazy_chain_host(mut vm, mut rt, cur) {
+                            .Ok(.Val(v)) => { cur = v }
+                            .Ok(.Cycle(_)) => break
+                            .Err(e) => { res = .Err(e); break }
+                        }
+                        cur = jolt.vm.ops.seq_of(mut vm.heap, cur)
+                        if cur.is_nil() || jolt.vm.eval.is_realized_empty_seq(vm.heap, cur) { break }
+                        let sv = jolt.vm.eval.vm_record_seq_val(mut vm, cur)
+                        if is_seq_spine_obj(vm.heap, sv) {
+                            if seen_seq.contains(sv.word) { break }
+                            let _ = seen_seq.insert(sv.word)
+                        }
+                        let y = jolt.vm.ops.seq_first(mut vm.heap, sv)
+                        let step_rm = jolt.vm.heap.root_mark(vm.heap)
+                        jolt.vm.heap.push_root(mut vm.heap, sv)
+                        jolt.vm.heap.push_root(mut vm.heap, y)
+                        let found_r = coll_contains_host(mut vm, mut rt, contains_coll, y)
+                        let matched = match found_r {
+                            .Ok(f) => f
+                            .Err(e) => {
+                                jolt.vm.heap.pop_roots(mut vm.heap, step_rm)
+                                res = .Err(e)
+                                break
+                            }
+                        }
+                        let rest_r: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = if matched {
+                            .Ok(jolt.vm.value.JVal.nil())
+                        } else {
+                            map_str_err_rt(mut vm, mut rt, jolt.vm.ops.seq_rest_checked(mut vm.heap, sv))
+                        }
+                        jolt.vm.heap.pop_roots(mut vm.heap, step_rm)
+                        if matched {
+                            res = .Ok(jolt.vm.value.JVal.false_val())
+                            break
+                        }
+                        match rest_r {
+                            .Ok(nv) => { cur = nv }
+                            .Err(e) => { res = .Err(e); break }
                         }
                     }
-                    .Err(e) => { res = .Err(e) }
                 }
             }
             jolt.vm.heap.pop_roots(mut vm.heap, rm)
@@ -2285,6 +2254,244 @@ priv fn is_set_like_host(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool
             || kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_SET
     }
     false
+}
+
+priv fn coll_count_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    coll: jolt.vm.value.JVal
+) -> Result<u64, jolt.vm.value.JVal> {
+    if coll.is_nil() { return .Ok(0u64) }
+    if coll.is_string() {
+        return .Ok(jolt.vm.intern.codepoint_len(vm.heap.intern.strings, coll.as_string_id()).to_u64())
+    }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, coll) is .Some((_, kind, pidx)) {
+        let u = pidx.to_u64()
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST && u < rt.jvm.array_lists.len() { return .Ok(rt.jvm.array_lists[u].len()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE && u < rt.jvm.array_deques.len() { return .Ok(rt.jvm.array_deques[u].count) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_LIST && u < rt.jvm.linked_lists.len() { return .Ok(rt.jvm.linked_lists[u].len()) }
+        if (kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP || kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP) && u < rt.jvm.hash_maps.len() { return .Ok(rt.jvm.hash_maps[u].count.to_u64()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_SET && u < rt.jvm.hash_sets.len() { return .Ok(rt.jvm.hash_sets[u].count.to_u64()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP && u < rt.jvm.linked_hash_maps.len() { return .Ok(rt.jvm.linked_hash_maps[u].entries.len()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_TREE_MAP && u < rt.jvm.tree_maps.len() { return .Ok(rt.jvm.tree_maps[u].entries.len()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_TREE_SET && u < rt.jvm.tree_sets.len() { return .Ok(rt.jvm.tree_sets[u].items.len()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_LIST && u < rt.jvm.unmod_lists.len() { return .Ok(rt.jvm.unmod_lists[u].len()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_SET && u < rt.jvm.unmod_sets.len() { return .Ok(rt.jvm.unmod_sets[u].len()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_MAP && u < rt.jvm.unmod_maps.len() { return .Ok(rt.jvm.unmod_maps[u].len()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE && u < rt.jvm.blocking_queues.len() { return .Ok(rt.jvm.blocking_queues[u].items.len()) }
+        return .Ok(0u64)
+    }
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+    let cur = coll
+    let seen_seq: Set<u64> = Set.new()
+    let acc: u64 = 0u64
+    let res: Result<u64, jolt.vm.value.JVal> = .Ok(0u64)
+    loop {
+        if cur.is_nil() {
+            res = .Ok(acc)
+            break
+        }
+        if cur.is_string() {
+            res = .Ok(acc + jolt.vm.intern.codepoint_len(vm.heap.intern.strings, cur.as_string_id()).to_u64())
+            break
+        }
+        if !cur.is_obj() {
+            res = .Err(err_from_str_rt(mut vm, mut rt, "UnsupportedOperationException: count not supported on this type"))
+            break
+        }
+        let step_rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, cur)
+        let unwrapped = unwrap_lazy_chain_host(mut vm, mut rt, cur)
+        jolt.vm.heap.pop_roots(mut vm.heap, step_rm)
+        match unwrapped {
+            .Ok(.Val(v)) => { cur = v }
+            .Ok(.Cycle(_)) => { res = .Ok(acc); break }
+            .Err(e) => { res = .Err(e); break }
+        }
+        if cur.is_nil() {
+            res = .Ok(acc)
+            break
+        }
+        if cur.is_string() {
+            res = .Ok(acc + jolt.vm.intern.codepoint_len(vm.heap.intern.strings, cur.as_string_id()).to_u64())
+            break
+        }
+        if !cur.is_obj() {
+            res = .Ok(acc)
+            break
+        }
+        let cu = cur.as_obj_id().to_u64()
+        if cu >= vm.heap.objs.len() || !vm.heap.objs[cu].alive {
+            res = .Ok(acc)
+            break
+        }
+        if is_seq_spine_obj(vm.heap, cur) {
+            if seen_seq.contains(cur.word) {
+                res = .Ok(acc)
+                break
+            }
+            let _ = seen_seq.insert(cur.word)
+        }
+        match vm.heap.objs[cu].obj {
+            .Cons { more, .. } => {
+                acc += 1u64
+                cur = more
+            }
+            .ChunkedSeq { chunk, offset, more, .. } => {
+                if offset.to_u64() < chunk.len() {
+                    acc += chunk.len() - offset.to_u64()
+                }
+                cur = more
+            }
+            .Range { .. } => {
+                match jolt.vm.ops.coll_count_checked(vm.heap, cur) {
+                    .Ok(n) => { res = .Ok(acc + n.to_u64()) }
+                    .Err(m) => { res = .Err(err_from_str_rt(mut vm, mut rt, m)) }
+                }
+                break
+            }
+            _ => {
+                match jolt.vm.ops.coll_count_checked(vm.heap, cur) {
+                    .Ok(n) => { res = .Ok(acc + n.to_u64()) }
+                    .Err(m) => { res = .Err(err_from_str_rt(mut vm, mut rt, m)) }
+                }
+                break
+            }
+        }
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    move res
+}
+
+priv fn coll_contains_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    coll: jolt.vm.value.JVal,
+    elem: jolt.vm.value.JVal
+) -> Result<bool, jolt.vm.value.JVal> {
+    if coll.is_nil() { return .Ok(false) }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, coll) is .Some((_, kind, _)) {
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_SET {
+            return hash_set_contains_host(mut vm, mut rt, coll, elem)
+        }
+        let items = realize_coll_items_host(mut vm, mut rt, coll)?
+        let rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, elem)
+        push_roots_vec(mut vm.heap, items)
+        let res: Result<bool, jolt.vm.value.JVal> = .Ok(false)
+        for x in items {
+            match jvm_obj_equals_host(mut vm, mut rt, x, elem) {
+                .Ok(eq) => if eq { res = .Ok(true); break }
+                .Err(e) => { res = .Err(e); break }
+            }
+        }
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+        return move res
+    }
+    if coll.is_obj() {
+        let cu = coll.as_obj_id().to_u64()
+        if cu < vm.heap.objs.len() && vm.heap.objs[cu].alive {
+            if vm.heap.objs[cu].obj is .SortedSet { smap_val, .. } {
+                if smap_val.is_obj() {
+                    let su = smap_val.as_obj_id().to_u64()
+                    if su < vm.heap.objs.len() && vm.heap.objs[su].alive {
+                        if vm.heap.objs[su].obj is .SortedMap { comparator, entries, .. } {
+                            let snap: Vec<jolt.vm.value.JVal> = []
+                            for p in entries { snap.push(p.0) }
+                            let rm = jolt.vm.heap.root_mark(vm.heap)
+                            jolt.vm.heap.push_root(mut vm.heap, elem)
+                            jolt.vm.heap.push_root(mut vm.heap, comparator)
+                            push_roots_vec(mut vm.heap, snap)
+                            let res: Result<bool, jolt.vm.value.JVal> = .Ok(false)
+                            for k in snap {
+                                if comparator.is_nil() {
+                                    match jolt.vm.ops.compare_vals(vm.heap, k, elem) {
+                                        .Ok(c) => if c == 0i32 { res = .Ok(true); break }
+                                        .Err(m) => { res = .Err(err_from_str_rt(mut vm, mut rt, m)); break }
+                                    }
+                                } else {
+                                    match call_with_host(mut vm, mut rt, comparator, [k, elem]) {
+                                        .Ok(cv) => {
+                                            if jolt.vm.ops.as_i64_exact(vm.heap, cv) is .Some(ci) {
+                                                if ci == 0i64 { res = .Ok(true); break }
+                                            }
+                                        }
+                                        .Err(e) => { res = .Err(e); break }
+                                    }
+                                }
+                            }
+                            jolt.vm.heap.pop_roots(mut vm.heap, rm)
+                            return move res
+                        }
+                    }
+                }
+                return .Ok(false)
+            }
+            if vm.heap.objs[cu].obj is .HashSet { map_val, .. } {
+                let entries = jolt.vm.ops.map_entries_raw(vm.heap, map_val)
+                let rm = jolt.vm.heap.root_mark(vm.heap)
+                jolt.vm.heap.push_root(mut vm.heap, elem)
+                push_roots_pairs(mut vm.heap, entries)
+                let res: Result<bool, jolt.vm.value.JVal> = .Ok(false)
+                for p in entries {
+                    match equiv_with_host(mut vm, mut rt, p.0, elem) {
+                        .Ok(eq) => if eq { res = .Ok(true); break }
+                        .Err(e) => { res = .Err(e); break }
+                    }
+                }
+                jolt.vm.heap.pop_roots(mut vm.heap, rm)
+                return move res
+            }
+        }
+    }
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, elem)
+    let cur = coll
+    let seen_seq: Set<u64> = Set.new()
+    let res: Result<bool, jolt.vm.value.JVal> = .Ok(false)
+    loop {
+        match unwrap_lazy_chain_host(mut vm, mut rt, cur) {
+            .Ok(.Val(v)) => { cur = v }
+            .Ok(.Cycle(_)) => break
+            .Err(e) => { res = .Err(e); break }
+        }
+        cur = jolt.vm.ops.seq_of(mut vm.heap, cur)
+        if cur.is_nil() || jolt.vm.eval.is_realized_empty_seq(vm.heap, cur) { break }
+        let sv = jolt.vm.eval.vm_record_seq_val(mut vm, cur)
+        if is_seq_spine_obj(vm.heap, sv) {
+            if seen_seq.contains(sv.word) { break }
+            let _ = seen_seq.insert(sv.word)
+        }
+        let x = jolt.vm.ops.seq_first(mut vm.heap, sv)
+        let step_rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, sv)
+        jolt.vm.heap.push_root(mut vm.heap, x)
+        let eq_r = equiv_with_host(mut vm, mut rt, x, elem)
+        let matched = match eq_r {
+            .Ok(eq) => eq
+            .Err(e) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, step_rm)
+                res = .Err(e)
+                break
+            }
+        }
+        let rest_r: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = if matched {
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            map_str_err_rt(mut vm, mut rt, jolt.vm.ops.seq_rest_checked(mut vm.heap, sv))
+        }
+        jolt.vm.heap.pop_roots(mut vm.heap, step_rm)
+        if matched {
+            res = .Ok(true)
+            break
+        }
+        match rest_r {
+            .Ok(nv) => { cur = nv }
+            .Err(e) => { res = .Err(e); break }
+        }
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    move res
 }
 
 priv fn lhm_relocate_entry_id(
@@ -5937,13 +6144,16 @@ priv fn dispatch_rt_internal(
                 let _ = seen_seq.insert(sv.word)
             }
             let el = jolt.vm.ops.seq_first(mut vm.heap, sv)
+            let rn = map_str_err(mut vm, jolt.vm.ops.seq_rest_checked(mut vm.heap, sv))?
+            let next_unwrapped = match unwrap_lazy_chain_host(mut vm, mut rt, rn)? {
+                .Val(v) => v
+                .Cycle(_) => nil_v
+            }
             if !equiv_with_host(mut vm, mut rt, prev, el)? {
-                let rn = map_str_err(mut vm, jolt.vm.ops.seq_rest_checked(mut vm.heap, sv))?
-                let _ = unwrap_lazy_chain_host(mut vm, mut rt, rn)?
                 return .Ok(jolt.vm.value.JVal.bool_val(!eq_mode))
             }
             prev = el
-            cur = map_str_err(mut vm, jolt.vm.ops.seq_rest_checked(mut vm.heap, sv))?
+            cur = next_unwrapped
         }
         return .Ok(jolt.vm.value.JVal.bool_val(eq_mode))
     }
@@ -6513,24 +6723,25 @@ priv fn invoke_method_rt(
                 jolt.vm.heap.push_root(mut vm.heap, rest[1])
                 let find_r = hash_map_find_host(mut vm, mut rt, u, rest[0], true)
                 let out_r: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match find_r {
-                    .Ok((_, matched)) => {
+                    .Ok((h, matched)) => {
+                        rt.jvm.hash_maps[u].table_allocated = true
                         if matched is .Some((_, _, mval, live_loc)) {
-                            if !mval.is_nil() {
-                                .Ok(mval)
-                            } else if live_loc is .Some((lb, lp)) {
-                                rt.jvm.hash_maps[u].buckets[lb][lp].val = rest[1]
-                                .Ok(jolt.vm.value.JVal.nil())
-                            } else {
-                                match hash_map_put_host(mut vm, mut rt, recv, rest[0], rest[1], is_conc) {
-                                    .Ok(_) => .Ok(jolt.vm.value.JVal.nil())
-                                    .Err(e) => .Err(e)
+                            if mval.is_nil() {
+                                if live_loc is .Some((lb, lp)) {
+                                    rt.jvm.hash_maps[u].buckets[lb][lp].val = rest[1]
                                 }
                             }
+                            .Ok(mval)
                         } else {
-                            match hash_map_put_host(mut vm, mut rt, recv, rest[0], rest[1], is_conc) {
-                                .Ok(_) => .Ok(jolt.vm.value.JVal.nil())
-                                .Err(e) => .Err(e)
+                            let eid = jolt.rt.jvm_nio_util.next_jvm_entry_id(mut rt.jvm)
+                            let nb = rt.jvm.hash_maps[u].buckets.len()
+                            let bidx = jolt.rt.jvm_nio_util.bucket_index(h, nb)
+                            rt.jvm.hash_maps[u].buckets[bidx].push(jolt.rt.jvm_nio_util.JvmMapEntry { hash: h, key: rest[0], val: rest[1], entry_id: eid })
+                            rt.jvm.hash_maps[u].count += 1u32
+                            if rt.jvm.hash_maps[u].count.to_u64() * 4 >= nb * 3 {
+                                jolt.rt.jvm_nio_util.hash_map_rehash(mut rt.jvm.hash_maps[u])
                             }
+                            .Ok(jolt.vm.value.JVal.nil())
                         }
                     }
                     .Err(e) => .Err(e)
@@ -6862,8 +7073,8 @@ priv fn invoke_method_rt(
                     if live_idx is .Some(idx) {
                         rt.jvm.linked_hash_maps[u].entries[idx].val = rest[1]
                         if rt.jvm.linked_hash_maps[u].access_order { lhm_move_to_tail_host(mut rt, u, idx) }
-                        return .Ok(mval)
                     }
+                    return .Ok(mval)
                 }
                 let eid = jolt.rt.jvm_nio_util.next_jvm_entry_id(mut rt.jvm)
                 rt.jvm.linked_hash_maps[u].entries.push(jolt.rt.jvm_nio_util.JvmLhmEntry { key: rest[0], val: rest[1], entry_id: eid })
@@ -7174,6 +7385,9 @@ priv fn invoke_method_rt(
         }
         if mname == "equiv" && rest.len() == 1 {
             return .Ok(jolt.vm.value.JVal.bool_val(equiv_with_host(mut vm, mut rt, recv, rest[0])?))
+        }
+        if mname == "count" && rest.is_empty() {
+            return .Ok(jolt.vm.ops.make_long(mut vm.heap, coll_count_host(mut vm, mut rt, recv)?.to_i64()))
         }
         if mname == "deref" && rest.is_empty() && recv.is_obj() {
             let du = recv.as_obj_id().to_u64()

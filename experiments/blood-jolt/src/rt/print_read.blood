@@ -389,6 +389,8 @@ priv fn write_seq_tail(
     mut shown: u64
 ) {
     let cur = start_val
+    let tortoise = start_val
+    let advance_t = false
     while !cur.is_nil() {
         if !cur.is_obj() {
             if length_exceeded(opts, shown) {
@@ -408,6 +410,7 @@ priv fn write_seq_tail(
         if u >= heap.objs.len() || !heap.objs[u].alive {
             return
         }
+        let emitted = false
         match heap.objs[u].obj {
             .EmptyList { .. } => return
             .List { first, rest, .. } => {
@@ -423,6 +426,7 @@ priv fn write_seq_tail(
                 }
                 write_val(mut out, heap, first, opts, depth + 1)
                 shown += 1
+                emitted = true
                 cur = rest
             }
             .Cons { first, more, .. } => {
@@ -438,6 +442,7 @@ priv fn write_seq_tail(
                 }
                 write_val(mut out, heap, first, opts, depth + 1)
                 shown += 1
+                emitted = true
                 cur = more
             }
             .LazySeq { seq_val, realized, .. } => {
@@ -446,6 +451,9 @@ priv fn write_seq_tail(
                         out.push_byte(' ')
                     }
                     out.push_str("...")
+                    return
+                }
+                if seq_val.word == cur.word {
                     return
                 }
                 cur = seq_val
@@ -465,6 +473,10 @@ priv fn write_seq_tail(
                     }
                     write_val(mut out, heap, chunk[i], opts, depth + 1)
                     shown += 1
+                    emitted = true
+                }
+                if !emitted && more.word == cur.word {
+                    return
                 }
                 cur = more
             }
@@ -585,6 +597,20 @@ priv fn write_seq_tail(
                     out.push_byte(' ')
                 }
                 write_val(mut out, heap, cur, opts, depth + 1)
+                return
+            }
+        }
+        if emitted {
+            tortoise = cur
+            advance_t = false
+        } else {
+            if advance_t {
+                if jolt.vm.ops.spine_step_ro(heap, tortoise) is .Some(tv) {
+                    tortoise = tv
+                }
+            }
+            advance_t = !advance_t
+            if cur.word == tortoise.word {
                 return
             }
         }

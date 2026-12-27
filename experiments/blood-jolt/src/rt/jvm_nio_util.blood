@@ -3386,6 +3386,15 @@ priv fn jvm_hash_code_step_with_cache(
                                 }
                                 continue
                             }
+                            if eff_mode == .EquivRouting && type_id.to_u64() < types.len() {
+                                frames.push(.FinishMapHasheq(vals.len(), v.word, .EquivRouting))
+                                let entries = collect_map_entries_any_with_types(heap, store, types, v)
+                                for pair in entries {
+                                    frames.push(.Eval(pair.1, .EquivRouting))
+                                    frames.push(.Eval(pair.0, .EquivRouting))
+                                }
+                                continue
+                            }
                             let has_ext = !(ext_map.is_nil() || (jolt.vm.ops.is_map_val(heap, ext_map) && jolt.vm.ops.map_count(heap, ext_map) == 0u32))
                             if eff_mode != .JavaHash {
                                 frames.push(.FinishRecordHasheq { base: vals.len(), type_id, has_ext, owner_word: v.word, elem_mode: eff_mode })
@@ -3443,6 +3452,19 @@ pub fn jvm_hasheq_step_with_types(
     let hasheq_cache: Map<u64, i32> = Map.new()
     let routing_cache: Map<u64, i32> = Map.new()
     jvm_hash_code_step_with_cache(heap, store, types, v, .ClojureHasheq, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
+}
+
+pub fn jvm_equiv_routing_hash_step_with_types(
+    heap: jolt.vm.heap.Heap,
+    store: JvmStore,
+    types: [jolt.vm.var_ns.TypeDef],
+    v: jolt.vm.value.JVal
+) -> JvmHashStep {
+    let known_acyclic: Set<u64> = Set.new()
+    let java_cache: Map<u64, i32> = Map.new()
+    let hasheq_cache: Map<u64, i32> = Map.new()
+    let routing_cache: Map<u64, i32> = Map.new()
+    jvm_hash_code_step_with_cache(heap, store, types, v, .EquivRouting, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
 }
 
 pub fn jvm_hash_code(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> i32 {

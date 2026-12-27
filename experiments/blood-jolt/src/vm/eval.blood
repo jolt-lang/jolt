@@ -3289,7 +3289,7 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
             }
             .ChunkedSeq { chunk, offset, more, .. } => {
                 if offset.to_u64() < chunk.len() { return 5 }
-                if more.word == cur.word { return 7 }
+                if more.word == cur.word { return 0 }
                 cur = more
             }
             .Queue { count, .. } => return if count == 0u32 { 0 } else { 5 }
@@ -3303,7 +3303,7 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
             }
         }
         advance_t = !advance_t
-        if cur.word == tortoise.word { return 7 }
+        if cur.word == tortoise.word { return 0 }
     }
 }
 
@@ -6286,38 +6286,45 @@ priv fn exec_streaming_host_fn_apply(
         }
         let sv = vm_record_seq_val(mut vm, cur)
         let el = jolt.vm.ops.seq_first(mut vm.heap, sv)
+        let pre_next: Option<jolt.vm.value.JVal> = if count > 0u64 && (hid == HFN_CORE_EQ || hid == HFN_CORE_NOT_EQ) {
+            let rn = match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
+                .Ok(r) => r
+                .Err(m) => return .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
+            }
+            if find_unrealized_lazy_head(vm.heap, rn) is .Some(lz) {
+                return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+            }
+            .Some(rn)
+        } else {
+            .None
+        }
         if count == 0u64 {
             acc = el
             count = 1u64
         } else {
             match streaming_hfn_step(mut vm, hid, acc, el) {
                 .Cont(v) => { acc = v; count += 1u64 }
-                .Done(v) => {
-                    if hid == HFN_CORE_EQ || hid == HFN_CORE_NOT_EQ {
-                        let rn = match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
+                .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
+                .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+                .NeedHost => {
+                    let rest_t = match pre_next {
+                        .Some(rn) => rn
+                        .None => match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
                             .Ok(r) => r
                             .Err(m) => return .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
                         }
-                        if find_unrealized_lazy_head(vm.heap, rn) is .Some(lz) {
-                            return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
-                        }
-                    }
-                    return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
-                }
-                .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
-                .NeedHost => {
-                    let rest_t = match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
-                        .Ok(r) => r
-                        .Err(m) => return .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
                     }
                     return dispatch_lazy_eq_host_fallback(mut vm, hid, acc, el, jolt.vm.value.JVal.nil(), rest_t, ret_reg)
                 }
                 .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
             }
         }
-        let next_s = match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
-            .Ok(r) => r
-            .Err(m) => return .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
+        let next_s = match pre_next {
+            .Some(rn) => rn
+            .None => match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
+                .Ok(r) => r
+                .Err(m) => return .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
+            }
         }
         cur = fast_lazy_unwrap(vm.heap, next_s)
     }

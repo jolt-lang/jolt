@@ -6556,18 +6556,19 @@ pub fn coll_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Res
         if u >= heap.objs.len() || !heap.objs[u].alive {
             return .Err("IndexOutOfBoundsException")
         }
+        let consumed = false
         match heap.objs[u].obj {
             .EmptyList { .. } => return .Err("IndexOutOfBoundsException")
             .List { first, rest, .. } => {
                 if rem == 0u64 { return .Ok(first) }
                 rem -= 1u64
-                if rest.word == cur.word { return .Err("IndexOutOfBoundsException") }
+                consumed = true
                 cur = rest
             }
             .Cons { first, more, .. } => {
                 if rem == 0u64 { return .Ok(first) }
                 rem -= 1u64
-                if more.word == cur.word { return .Err("IndexOutOfBoundsException") }
+                consumed = true
                 cur = more
             }
             .LazySeq { seq_val, realized, .. } => {
@@ -6579,8 +6580,12 @@ pub fn coll_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Res
                 if rem < avail {
                     return .Ok(chunk[offset.to_u64() + rem])
                 }
-                rem -= avail
-                if more.word == cur.word { return .Err("IndexOutOfBoundsException") }
+                if avail > 0u64 {
+                    rem -= avail
+                    consumed = true
+                } else if more.word == cur.word {
+                    return .Err("IndexOutOfBoundsException")
+                }
                 cur = more
             }
             .StringSeq { str_val, idx: sidx } => {
@@ -6604,14 +6609,19 @@ pub fn coll_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Res
                 return .Ok(items[rem])
             }
         }
-        if advance_t {
-            if spine_step_ro(heap, tortoise) is .Some(tv) {
-                tortoise = tv
+        if consumed {
+            tortoise = cur
+            advance_t = false
+        } else {
+            if advance_t {
+                if spine_step_ro(heap, tortoise) is .Some(tv) {
+                    tortoise = tv
+                }
             }
-        }
-        advance_t = !advance_t
-        if cur.word == tortoise.word {
-            return .Err("IndexOutOfBoundsException")
+            advance_t = !advance_t
+            if cur.word == tortoise.word {
+                return .Err("IndexOutOfBoundsException")
+            }
         }
     }
 }
@@ -6647,18 +6657,19 @@ pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u
         if u >= heap.objs.len() || !heap.objs[u].alive {
             return .Err("IndexOutOfBoundsException")
         }
+        let consumed = false
         match heap.objs[u].obj {
             .EmptyList { .. } => return .Err("IndexOutOfBoundsException")
             .List { first, rest, .. } => {
                 if rem == 0u64 { return .Ok(first) }
                 rem -= 1u64
-                if rest.word == cur.word { return .Err("IndexOutOfBoundsException") }
+                consumed = true
                 cur = rest
             }
             .Cons { first, more, .. } => {
                 if rem == 0u64 { return .Ok(first) }
                 rem -= 1u64
-                if more.word == cur.word { return .Err("IndexOutOfBoundsException") }
+                consumed = true
                 cur = more
             }
             .LazySeq { seq_val, realized, .. } => {
@@ -6670,8 +6681,12 @@ pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u
                 if rem < avail {
                     return .Ok(chunk[offset.to_u64() + rem])
                 }
-                rem -= avail
-                if more.word == cur.word { return .Err("IndexOutOfBoundsException") }
+                if avail > 0u64 {
+                    rem -= avail
+                    consumed = true
+                } else if more.word == cur.word {
+                    return .Err("IndexOutOfBoundsException")
+                }
                 cur = more
             }
             .StringSeq { str_val, idx: sidx } => {
@@ -6703,6 +6718,7 @@ pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u
                     return .Ok(start)
                 }
                 rem -= 1u64
+                consumed = true
                 cur = seq_rest_checked(mut heap, cur)?
             }
             _ => {
@@ -6713,14 +6729,19 @@ pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u
                 return .Ok(items[rem])
             }
         }
-        if advance_t {
-            if spine_step_ro(heap, tortoise) is .Some(tv) {
-                tortoise = tv
+        if consumed {
+            tortoise = cur
+            advance_t = false
+        } else {
+            if advance_t {
+                if spine_step_ro(heap, tortoise) is .Some(tv) {
+                    tortoise = tv
+                }
             }
-        }
-        advance_t = !advance_t
-        if cur.word == tortoise.word {
-            return .Err("IndexOutOfBoundsException")
+            advance_t = !advance_t
+            if cur.word == tortoise.word {
+                return .Err("IndexOutOfBoundsException")
+            }
         }
     }
 }
