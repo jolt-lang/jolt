@@ -195,7 +195,7 @@ priv fn emit_to_f64_or_bail(
     a.bind_label(done)
 }
 
-/// Branch to `not_imm_label` unless `gp_val` is in `{Fixnum, nil, false, true}`.
+/// Branch to `not_imm_label` unless `gp_val` is in `{Fixnum, non-Float32 0xFFF9 immediate}`.
 priv fn emit_check_eq_imm(mut a: jolt.jit.x64_asm.AsmBuf, gp_val: u8, scratch1: u8, scratch2: u8, not_imm_label: u64) {
     let ok = a.new_label()
 
@@ -204,11 +204,13 @@ priv fn emit_check_eq_imm(mut a: jolt.jit.x64_asm.AsmBuf, gp_val: u8, scratch1: 
     a.cmp_ri32(scratch1, 0xFFF8)
     let _ = a.jcc(jolt.jit.x64_asm.CC_E, ok)
 
+    a.cmp_ri32(scratch1, 0xFFF9)
+    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, not_imm_label)
     a.mov_rr(scratch1, gp_val)
-    a.mov_ri64(scratch2, jolt.jit.host.JVAL_NIL)
-    a.sub_rr(scratch1, scratch2)
-    a.cmp_ri32(scratch1, 2)
-    let _ = a.jcc(jolt.jit.x64_asm.CC_A, not_imm_label)
+    a.shr_ri(scratch1, 32)
+    a.mov_ri64(scratch2, jolt.jit.host.JVAL_TAG32_FLOAT32)
+    a.cmp_rr(scratch1, scratch2)
+    let _ = a.jcc(jolt.jit.x64_asm.CC_E, not_imm_label)
 
     a.bind_label(ok)
 }
@@ -266,11 +268,50 @@ priv fn emit_eq_branch(
     let _ = a.jmp(false_lbl)
 
     a.bind_label(check_eq_imm)
+    let not_same_word = a.new_label()
+    a.cmp_rr(lhs_r, rhs_r)
+    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, not_same_word)
+    // Identical StringId is always equal under Clojure `=`.
+    a.mov_rr(jolt.jit.x64_asm.R10, lhs_r)
+    a.shr_ri(jolt.jit.x64_asm.R10, 48)
+    a.cmp_ri32(jolt.jit.x64_asm.R10, 0xFFFA)
+    let _ = a.jcc(jolt.jit.x64_asm.CC_E, true_lbl)
+    a.bind_label(not_same_word)
     emit_check_eq_imm(mut a, lhs_r, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11, bail_type)
     emit_check_eq_imm(mut a, rhs_r, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11, bail_type)
     a.cmp_rr(lhs_r, rhs_r)
     let _ = a.jcc(jolt.jit.x64_asm.CC_E, true_lbl)
     let _ = a.jmp(false_lbl)
+}
+
+priv fn emit_switch_dispatch_range(
+    mut a: jolt.jit.x64_asm.AsmBuf,
+    idx_reg: u8,
+    lo: u64,
+    hi: u64,
+    arm_labels: [u64],
+    def_lbl: u64
+) {
+    let count = hi - lo
+    if count == 0 {
+        let _ = a.jmp(def_lbl)
+        return
+    }
+    if count <= 8 {
+        for k in lo..hi {
+            a.cmp_ri32(idx_reg, k.to_i32())
+            let _ = a.jcc(jolt.jit.x64_asm.CC_E, arm_labels[k])
+        }
+        let _ = a.jmp(def_lbl)
+        return
+    }
+    let mid = lo + (count / 2)
+    let ge_lbl = a.new_label()
+    a.cmp_ri32(idx_reg, mid.to_i32())
+    let _ = a.jcc(jolt.jit.x64_asm.CC_AE, ge_lbl)
+    emit_switch_dispatch_range(mut a, idx_reg, lo, mid, arm_labels, def_lbl)
+    a.bind_label(ge_lbl)
+    emit_switch_dispatch_range(mut a, idx_reg, mid, hi, arm_labels, def_lbl)
 }
 
 priv fn emit_jump_target(
@@ -627,6 +668,22 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> Result<CompiledX64, str> {
                 a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
                 if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
+            .GetUpval { dst, idx } => {
+                let bail_slow = get_bail_label(
+                    mut a,
+                    mut stubs,
+                    pc,
+                    jolt.jit.host.BAIL_CALL_SLOW,
+                    jolt.jit.host.BAIL_PHASE_BEFORE_INSN,
+                    off
+                )
+                a.load_r_mem(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.REG_CTX, ctx_disp(jolt.jit.host.CTX_UPVALS_PTR))
+                a.test_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R10)
+                let _ = a.jcc(jolt.jit.x64_asm.CC_E, bail_slow)
+                a.load_r_mem(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R10, slot_disp(idx))
+                a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
             .LoadTrue { dst } => {
                 a.mov_ri64(jolt.jit.x64_asm.RAX, jolt.jit.host.JVAL_TRUE)
                 a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
@@ -930,6 +987,107 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> Result<CompiledX64, str> {
                 emit_jump_target(mut a, mut stubs, target_pc, target_lbl, is_backedge, exit_len)
                 a.bind_label(fall)
                 emit_sub_steps(mut a, exit_len)
+            }
+            .Switch { key, switch_idx } => {
+                let sw = plan.switches[switch_idx.to_u64()]
+                let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, off)
+                let def_target_lbl = insn_labels[plan.pc_to_insn[sw.default_pc.to_u64()].to_u64()]
+                let any_backedge = sw.default_pc <= pc
+                if sw.is_int_dense {
+                    for k in 0..sw.dense_targets.len() {
+                        if sw.dense_targets[k] <= pc {
+                            any_backedge = true
+                        }
+                    }
+                } else {
+                    for k in 0..sw.targets.len() {
+                        if sw.targets[k] <= pc {
+                            any_backedge = true
+                        }
+                    }
+                }
+
+                a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.REG_REGS, reg_disp(key))
+                if sw.is_int_dense {
+                    let def_lbl = if any_backedge { a.new_label() } else { def_target_lbl }
+                    // Heap object (Long64 / BigInt) must bail so Tier 0 matches exact ints.
+                    a.mov_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R8)
+                    a.shr_ri(jolt.jit.x64_asm.R10, 48)
+                    a.cmp_ri32(jolt.jit.x64_asm.R10, 0xFFFB)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, bail_type)
+                    a.cmp_ri32(jolt.jit.x64_asm.R10, 0xFFF8)
+                    if !any_backedge {
+                        let not_fix = a.new_label()
+                        let _ = a.jcc(jolt.jit.x64_asm.CC_NE, not_fix)
+                        a.emit_unbox_fixnum(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R8)
+                        a.mov_ri64(jolt.jit.x64_asm.R10, sw.min_int.to_u64())
+                        a.sub_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R10)
+                        let arm_labels: Vec<u64> = Vec.with_capacity(sw.dense_targets.len())
+                        for k in 0..sw.dense_targets.len() {
+                            arm_labels.push(insn_labels[plan.pc_to_insn[sw.dense_targets[k].to_u64()].to_u64()])
+                        }
+                        emit_sub_steps(mut a, exit_len)
+                        a.cmp_ri32(jolt.jit.x64_asm.RAX, sw.dense_targets.len().to_i32())
+                        let _ = a.jcc(jolt.jit.x64_asm.CC_AE, def_target_lbl)
+                        emit_switch_dispatch_range(mut a, jolt.jit.x64_asm.RAX, 0, sw.dense_targets.len(), arm_labels, def_target_lbl)
+                        a.bind_label(not_fix)
+                        emit_sub_steps(mut a, exit_len)
+                        let _ = a.jmp(def_target_lbl)
+                    } else {
+                        let _ = a.jcc(jolt.jit.x64_asm.CC_NE, def_lbl)
+                        a.emit_unbox_fixnum(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R8)
+                        a.mov_ri64(jolt.jit.x64_asm.R10, sw.min_int.to_u64())
+                        a.sub_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R10)
+                        a.cmp_ri32(jolt.jit.x64_asm.RAX, sw.dense_targets.len().to_i32())
+                        let _ = a.jcc(jolt.jit.x64_asm.CC_AE, def_lbl)
+                        let arm_labels: Vec<u64> = Vec.with_capacity(sw.dense_targets.len())
+                        for _ in 0..sw.dense_targets.len() {
+                            arm_labels.push(a.new_label())
+                        }
+                        emit_switch_dispatch_range(mut a, jolt.jit.x64_asm.RAX, 0, sw.dense_targets.len(), arm_labels, def_lbl)
+                        for k in 0..sw.dense_targets.len() {
+                            a.bind_label(arm_labels[k])
+                            let tpc = sw.dense_targets[k]
+                            let tlbl = insn_labels[plan.pc_to_insn[tpc.to_u64()].to_u64()]
+                            emit_jump_target(mut a, mut stubs, tpc, tlbl, tpc <= pc, exit_len)
+                        }
+                        a.bind_label(def_lbl)
+                        emit_jump_target(mut a, mut stubs, sw.default_pc, def_target_lbl, sw.default_pc <= pc, exit_len)
+                    }
+                } else {
+                    if sw.has_fixnum_key {
+                        a.mov_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R8)
+                        a.shr_ri(jolt.jit.x64_asm.R10, 48)
+                        a.cmp_ri32(jolt.jit.x64_asm.R10, 0xFFFB)
+                        let _ = a.jcc(jolt.jit.x64_asm.CC_E, bail_type)
+                    }
+                    if !any_backedge {
+                        emit_sub_steps(mut a, exit_len)
+                        for k in 0..sw.keys.len() {
+                            let tlbl = insn_labels[plan.pc_to_insn[sw.targets[k].to_u64()].to_u64()]
+                            a.mov_ri64(jolt.jit.x64_asm.R10, sw.keys[k])
+                            a.cmp_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10)
+                            let _ = a.jcc(jolt.jit.x64_asm.CC_E, tlbl)
+                        }
+                        let _ = a.jmp(def_target_lbl)
+                    } else {
+                        let arm_labels: Vec<u64> = Vec.with_capacity(sw.keys.len())
+                        for k in 0..sw.keys.len() {
+                            let hl = a.new_label()
+                            arm_labels.push(hl)
+                            a.mov_ri64(jolt.jit.x64_asm.R10, sw.keys[k])
+                            a.cmp_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10)
+                            let _ = a.jcc(jolt.jit.x64_asm.CC_E, hl)
+                        }
+                        emit_jump_target(mut a, mut stubs, sw.default_pc, def_target_lbl, sw.default_pc <= pc, exit_len)
+                        for k in 0..sw.keys.len() {
+                            a.bind_label(arm_labels[k])
+                            let tpc = sw.targets[k]
+                            let tlbl = insn_labels[plan.pc_to_insn[tpc.to_u64()].to_u64()]
+                            emit_jump_target(mut a, mut stubs, tpc, tlbl, tpc <= pc, exit_len)
+                        }
+                    }
+                }
             }
             .Recur { src_base, argc, target_pc } => {
                 let bail_ext = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_CALL_SLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, off)

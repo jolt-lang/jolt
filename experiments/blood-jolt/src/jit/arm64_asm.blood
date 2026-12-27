@@ -96,13 +96,16 @@ priv struct BranchFixup {
     kind: BranchKind
     cond_or_rt: u8
     patched: bool
+    next_fixup: i32
 }
 
 pub struct AsmBuf {
     pub code: Vec<u8>
     pub range_overflow: bool
     labels: Vec<i64>
+    label_head: Vec<i32>
     fixups: Vec<BranchFixup>
+    unresolved_count: u64
 }
 
 pub fn AsmBuf.new() -> AsmBuf {
@@ -110,7 +113,9 @@ pub fn AsmBuf.new() -> AsmBuf {
         code: []
         range_overflow: false
         labels: []
+        label_head: []
         fixups: []
+        unresolved_count: 0u64
     }
 }
 
@@ -201,6 +206,7 @@ priv fn encode_branch_word(kind: BranchKind, cond_or_rt: u8, delta_bytes: i64) -
 pub fn AsmBuf.new_label(mut a: AsmBuf) -> u64 {
     let id = a.labels.len()
     a.labels.push(-1)
+    a.label_head.push(-1i32)
     id
 }
 
@@ -209,23 +215,31 @@ pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
     assert a.labels[label] < 0
     let target = a.code.len().to_i64()
     a.labels[label] = target
-    for i in 0..a.fixups.len() {
-        let f = a.fixups[i]
-        if !f.patched && f.label == label {
+    let cur = a.label_head[label]
+    while cur >= 0i32 {
+        let idx = cur.to_u64()
+        let f = a.fixups[idx]
+        if !f.patched {
             let delta = target - f.offset.to_i64()
             match encode_branch_word(f.kind, f.cond_or_rt, delta) {
                 .Some(word) => write_u32_at(mut a.code, f.offset, word)
                 .None => a.range_overflow = true
             }
-            a.fixups[i] = BranchFixup {
+            a.fixups[idx] = BranchFixup {
                 offset: f.offset
                 label: f.label
                 kind: f.kind
                 cond_or_rt: f.cond_or_rt
                 patched: true
+                next_fixup: -1i32
+            }
+            if a.unresolved_count > 0u64 {
+                a.unresolved_count -= 1u64
             }
         }
+        cur = f.next_fixup
     }
+    a.label_head[label] = -1i32
 }
 
 /// Patch a branch instruction emitted at `branch_offset` (B, B.cond, CBZ, or CBNZ)
@@ -259,19 +273,15 @@ pub fn AsmBuf.try_finish(mut a: AsmBuf) -> Result<Vec<u8>, str> {
     if a.range_overflow {
         return .Err("arm64_asm: branch displacement out of range")
     }
-    for i in 0..a.fixups.len() {
-        if !a.fixups[i].patched {
-            return .Err("arm64_asm: unresolved branch fixup")
-        }
+    if a.unresolved_count != 0u64 {
+        return .Err("arm64_asm: unresolved branch fixup")
     }
     .Ok(a.code.clone())
 }
 
 pub fn AsmBuf.finish(mut a: AsmBuf) -> Vec<u8> {
     assert !a.range_overflow
-    for i in 0..a.fixups.len() {
-        assert a.fixups[i].patched
-    }
+    assert a.unresolved_count == 0u64
     let out = a.code.clone()
     out
 }
@@ -774,13 +784,18 @@ priv fn emit_branch_to_label(mut a: AsmBuf, kind: BranchKind, cond_or_rt: u8, la
     } else {
         let placeholder = encode_branch_word(kind, cond_or_rt, 0) ?? 0xD503_201Fu32
         a.emit_u32(placeholder)
+        let fidx = a.fixups.len().to_i32()
+        let prev_head = a.label_head[label]
         a.fixups.push(BranchFixup {
             offset: off
             label
             kind
             cond_or_rt
             patched: false
+            next_fixup: prev_head
         })
+        a.label_head[label] = fidx
+        a.unresolved_count += 1u64
     }
     off
 }
