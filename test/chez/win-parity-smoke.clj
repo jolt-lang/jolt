@@ -77,6 +77,48 @@
          (str/trim (:out r)))
        (if windows? "\"a b\"" "a b"))
 
+;; --- a child's standard streams redirected to and from files --------------------
+;; Each kind of redirect opens its file through CreateFileW. From v0.8.36 none
+;; could, on Windows alone, and the first a user met was git's: resolving a
+;; :git/tag dependency runs it with a redirected stdin and stderr.
+(let [d    (under "redirect")
+      f    (fn [n] (io/file d n))
+      sh   (fn [win posix] (if windows? ["cmd" "/c" win] ["sh" "-c" posix]))
+      run  (fn [argv redirect]
+             (let [pb (ProcessBuilder. ^java.util.List argv)]
+               (redirect pb)
+               (let [p (.start pb), out (slurp (.getInputStream p))]
+                 [(.waitFor p) (str/trim out)])))
+      text (fn [n] (mapv str/trim (str/split-lines (slurp (f n)))))]
+  (fs/create-dirs d)
+  (check "redirectOutput to a file"
+         [(run echo-argv #(.redirectOutput % (f "out"))) (text "out")] [[0 ""] ["hi"]])
+  (check "redirectOutput to a file replaces what it held"
+         [(run echo-argv #(.redirectOutput % (f "out"))) (text "out")] [[0 ""] ["hi"]])
+  (check "redirectOutput appending"
+         [(run echo-argv #(.redirectOutput % (java.lang.ProcessBuilder$Redirect/appendTo (f "out")))) (text "out")]
+         [[0 ""] ["hi" "hi"]])
+  (check "redirectError to a file"
+         [(run (sh "echo oops 1>&2" "echo oops 1>&2") #(.redirectError % (f "err"))) (text "err")]
+         [[0 ""] ["oops"]])
+  (spit (f "in") "from a file\n")
+  (check "redirectInput from a file"
+         (run (sh "findstr file" "grep file") #(.redirectInput % (f "in"))) [0 "from a file"])
+  (check "redirectOutput to DISCARD"
+         (run echo-argv #(.redirectOutput % java.lang.ProcessBuilder$Redirect/DISCARD)) [0 ""])
+  (check "the redirected files delete" (do (fs/delete-tree d) (gone? d)) true))
+(require 'jolt.deps.io 'jolt.deps.git)
+(check "the dependency resolver runs a program"
+       (select-keys ((resolve 'jolt.deps.io/sh-out*) echo-argv) [:exit :out]) {:exit 0 :out "hi"})
+;; what `jolt nrepl-server` does first in a project with a :git/tag dependency
+(let [repo (under "tagged")
+      git  (fn [& args] (:exit (apply sh/sh "git" "-C" repo "-c" "user.name=t" "-c" "user.email=t@example.com" args)))]
+  (fs/create-dirs repo)
+  (check "a git repository with a tag"
+         (mapv #(apply git %) [["init" "-q"] ["commit" "-q" "--allow-empty" "-m" "one"] ["tag" "v1"]]) [0 0 0])
+  (check "a :git/tag is listed"
+         (boolean (re-find #"refs/tags/v1" ((resolve 'jolt.deps.git/ls-remote-tag) repo "v1"))) true))
+
 ;; --- #1109: PushbackReader.close closes the wrapped reader ---------------------
 (let [f (under "close-only.clj")]
   (spit f "(ns dep)")
