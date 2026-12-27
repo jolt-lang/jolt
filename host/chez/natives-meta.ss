@@ -299,7 +299,8 @@
         (else (throw-jvm 'UnsupportedOperationException "withMeta"))))
 (define (jreify-with-meta x m)
   (if (eq? (jreify-meta x) m) x
-      (make-jreify (jreify-methods x) (jreify-protos x) (jreify-delegate x) (jreify-cname x) m)))
+      (make-jreify (jreify-methods x) (jreify-protos x) (jreify-delegate x) (jreify-cname x) m
+                   (jreify-layout x) (jreify-env x))))
 (define (jolt-with-meta x m)
   (cond
     ;; a deftype with an explicit clojure.lang.IObj withMeta carries meta in a

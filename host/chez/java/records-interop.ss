@@ -367,10 +367,11 @@
 ;;     object, so the site re-normalizes.
 ;;   - ts/tname: t normalized exactly as instance-check normalizes it.
 ;;   - kind/answer: the first receiver kind and its answer.
-;;   - epoch/others: the current generation and an alist of up to seven other
+;;   - epoch/others: the current generation and an alist of up to fifteen other
 ;;     kinds at this site. Edamame tests numbers, symbols, keywords, vectors and
 ;;     seqs at the same sites in parse-next. A single entry made each kind evict
-;;     the previous one, so mixed forms repeatedly rebuilt the cache.
+;;     the previous one, so mixed forms repeatedly rebuilt the cache. Malli
+;;     also checks a dozen distinct reify sites against the same protocol.
 ;; A monomorphic hit still takes two eq?s and a fixnum compare. Once full, the
 ;; site keeps its entries and answers other kinds via the existing memo without
 ;; allocating another state. An answer is cached only when the LIBRARY arm cannot
@@ -438,7 +439,7 @@
         (begin
           (if (and same-t (fx=? epoch (vector-ref st 5)))
               (let ((others (vector-ref st 6)))
-                (when (fx<? (length others) 7)
+                (when (fx<? (length others) 15)
                   (let ((next (vector t ts tname (vector-ref st 3) (vector-ref st 4)
                                       epoch (cons (cons k ans) others))))
                     (memory-order-release)

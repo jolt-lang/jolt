@@ -26,7 +26,7 @@
 ;; changes no layout; every reader below takes a non-primitive kind to be a
 ;; reference array, which is what a typed reference array is on the JVM.
 (define na-prim-kinds '(int long short double float boolean byte char))
-(define (na-ref-kind? k) (not (memq k na-prim-kinds)))
+(define (na-ref-kind? k) (or (eq? k 'object) (string? k)))
 ;; A String[]'s kind. The constructors hand out this one string (na-name-kind is
 ;; seeded with it, na-head-kind answers it), so the store check's common case is
 ;; an eq?; a kind spelled elsewhere still matches by string=?.
@@ -231,7 +231,9 @@
 ;; jolt-alength does, and an array of another kind or a non-array is the
 ;; ClassCastException.
 (define (jolt-valength a h)
-  (with-array-cast (a h 'length) (ja-len a)))
+  (with-array-cast (a h 'length)
+    (let ((v (jolt-array-vec a)))
+      (if (vector? v) (vector-length v) (ja-len a)))))
 ;; An out-of-range index on the generic aget/aset path throws the typed JVM
 ;; exception with the JVM message. The proven ^doubles fast path (jolt-flaget/
 ;; jolt-flaset below) and the unboxed jolt-vaget/jolt-vaset skip this pre-check —
@@ -862,7 +864,14 @@
         (else (na-elem-refuse kind v))))
 
 ;; --- constructors -----------------------------------------------------------
-(define (na-object-array a . rest)  (na-num-array a rest jolt-nil 'object))
+(define na-object-array
+  (case-lambda
+    ((a)
+     (cond ;; The generic path narrows larger numeric sizes through Number.intValue.
+     ((and (fixnum? a) (fx<=? 0 a 2147483647)) (%make-jolt-array (make-vector a jolt-nil) 'object))
+           ((pvec? a) (%make-jolt-array (pvec-v a) 'object))
+           (else (na-num-array a '() jolt-nil 'object))))
+    ((a . rest) (na-num-array a rest jolt-nil 'object))))
 ;; integer kinds default to exact 0 (JVM int/long/short 0 -> "0", not "0.0").
 (define (na-int-array a . rest)     (na-num-array a rest 0 'int))
 (define (na-long-array a . rest)    (na-num-array a rest 0 'long))
@@ -1439,17 +1448,20 @@
 ;; trade. It is on the boxed arm only, so ^longs/^bytes/^doubles pay nothing.
 (define (jolt-vaget a i h)
   (with-array-cast (a h 'load)
-    (let ((v (jolt-array-vec a)) (j (if (fixnum? i) i (exact (na-idx i)))))
-      (cond ((fxvector? v) (fxvector-ref v j))
-            ((vector? v) (if (and (fixnum? j) (fx<? -1 j (vector-length v)))
-                             (vector-ref v j)
-                             (na-oob-throw j (vector-length v))))
-            ((bytevector? v) (bytevector-s8-ref v j))
-            ;; A char array has a STRING backing. Take the checked generic path
-            ;; rather than a raw string-ref, whose range condition host-faults.ss
-            ;; cannot tell from any other string operation's.
-            ((string? v) (ja-ref a j))
-            (else (flvector-ref v j))))))
+    (let ((v (jolt-array-vec a)))
+      (if (and (vector? v) (fixnum? i) (fx<? -1 i (vector-length v)))
+          (sa-uvector-ref v i)
+          (let ((j (if (fixnum? i) i (exact (na-idx i)))))
+            (cond ((fxvector? v) (fxvector-ref v j))
+                  ((vector? v) (if (and (fixnum? j) (fx<? -1 j (vector-length v)))
+                                   (vector-ref v j)
+                                   (na-oob-throw j (vector-length v))))
+                  ((bytevector? v) (bytevector-s8-ref v j))
+                  ;; A char array has a STRING backing. Take the checked generic path
+                  ;; rather than a raw string-ref, whose range condition host-faults.ss
+                  ;; cannot tell from any other string operation's.
+                  ((string? v) (ja-ref a j))
+                  (else (flvector-ref v j))))))))
 ;; The store narrows to the array's kind first, as the untyped aset does
 ;; (na-elem-of): an ^ints store of 3000000000 keeps its low 32 bits and an
 ;; ^longs store of 1.5 is 1, rather than the hint letting the raw value in. It
@@ -1458,13 +1470,15 @@
 ;; in; an fxvector backs only long, int and short.
 (define (jolt-vaset a i v h)
   (with-array-cast (a h 'store)
-    (let ((bk (jolt-array-vec a)))
-      (if (and (fixnum? v) (fxvector? bk) (fixnum? i)
-               (let ((k (jolt-array-kind a)))
-                 (or (eq? k 'long)
-                     (if (eq? k 'int) (fx<=? -2147483648 v 2147483647) (fx<=? -32768 v 32767)))))
-          (begin (fxvector-set! bk i v) v)
-          (jolt-vaset-coerce a bk i v)))))
+    (let ((bk (jolt-array-vec a)) (k (jolt-array-kind a)))
+      (cond
+        ((and (eq? k 'object) (fixnum? i) (fx<? -1 i (vector-length bk)))
+         (sa-uvector-set! bk i v) v)
+        ((and (fixnum? v) (fxvector? bk) (fixnum? i)
+              (or (eq? k 'long)
+                  (if (eq? k 'int) (fx<=? -2147483648 v 2147483647) (fx<=? -32768 v 32767))))
+         (fxvector-set! bk i v) v)
+        (else (jolt-vaset-coerce a bk i v))))))
 (define (jolt-vaset-coerce a bk i v)
   (let* ((j (if (fixnum? i) i (exact (na-idx i))))
          (kind (jolt-array-kind a))

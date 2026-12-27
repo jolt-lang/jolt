@@ -535,6 +535,7 @@
                   ;; and an arity error or (str mapv) names those
                   (cons "mapv" core-mapv)
                   (cons "group-by" core-group-by)
+                  (cons "some" core-some)
                   ;; the op registry's alength (natives-array.ss): value-position
                   ;; alength compiles to it, so an image needs its name
                   (cons "alength" jolt-alength)
@@ -563,4 +564,6 @@
                   ;; roots and a value built from one is as unwritable as any
                   (cons "protocol-dispatch1" protocol-dispatch1)
                   (cons "protocol-dispatch2" protocol-dispatch2)
-                (cons "protocol-dispatch3" protocol-dispatch3)))
+                  (cons "protocol-dispatch3" protocol-dispatch3)
+                  (cons "protocol-dispatch4" protocol-dispatch4)
+                  (cons "protocol-dispatch5" protocol-dispatch5)))

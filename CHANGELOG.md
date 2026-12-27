@@ -56,6 +56,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Vector and map keys are hashed and compared without a detour through the general
   path: looking one up in a map takes half the time. So does `=` of short vectors
   and `conj` to an empty set, which hashes the element once, as the JVM does.
+- A `reify` allocates its captured values and shares its methods, so making one takes
+  under half the time and calling a protocol method on one a third. `delay` is four
+  times faster, `some` up to 2.5, `apply` of a vector to a fixed arity 2, and
+  `PersistentArrayMap/createWithCheck` 7 on a 40-key map.
 - `jolt script` reads a deftype's fields and calls protocol methods through the same
   site caches as `jolt run`. Parsers run 18 to 30% faster there.
 
