@@ -2,8 +2,8 @@
 ;; and sa-endian answer for each Chez machine tag. Run:
 ;;   chez --script test/chez/host-derived-props-test.ss
 ;;
-;; These three are the ONLY things host logic may ask about the platform — the
-;; tag itself is naming-only — so a wrong row here is a wrong SIGCHLD, EAGAIN,
+;; These (and sa-ios-device?, below) are the ONLY things host logic may ask about
+;; the platform — the tag itself is naming-only — so a wrong row here is a wrong SIGCHLD, EAGAIN,
 ;; O_NONBLOCK, LC_TIME, struct-stat offset, chmod fallback and link library, on
 ;; every caller at once. #796 was exactly that: portable-bytecode tags carry no
 ;; OS, so the else-branch called every bytecode build Linux, including one

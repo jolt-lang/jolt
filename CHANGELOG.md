@@ -44,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `user.home` in an app on an iOS device is `HOME`, the app's own container. It was
   `/var/mobile` from the passwd entry, where no app may write.
+- `defmulti` puts its docstring and attr-map on the var, so `(:doc (meta #'m))` and
+  `doc` answer them. Both were dropped. An unknown option, or a single stray one, is
+  refused as on the JVM instead of being ignored.
+- `Files/probeContentType` looks for `.mime.types` under `user.home`, as the JDK
+  does. It read `HOME`, so a `HOME` set elsewhere moved it and an unset one lost it.
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
   base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
 - `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a

@@ -30,14 +30,22 @@
 ;; clojure.core fns) so they compile as plain invokes. name/mm are passed quoted;
 ;; the dispatch fn, options, and dispatch value evaluate normally, and the method
 ;; body becomes a compiled (fn …).
-;; Clojure allows (defmulti name docstring? attr-map? dispatch-fn & options);
-;; drop a leading docstring and/or attr-map so the dispatch fn isn't mistaken for
-;; one (migratus's multimethods carry docstrings).
+;; Clojure allows (defmulti name docstring? attr-map? dispatch-fn & options). The
+;; docstring and attr-map join the name's own metadata on the def, as the JVM merges
+;; them: the docstring over the attr-map's :doc, both over what is on the name.
 (defmacro defmulti [name & args]
-  (let [args (if (string? (first args)) (rest args) args)
-        args (if (and (map? (first args)) (not (symbol? (first args)))) (rest args) args)
+  (let [docstring (when (string? (first args)) (first args))
+        args (if docstring (rest args) args)
+        attr-map (when (and (map? (first args)) (not (symbol? (first args)))) (first args))
+        args (if attr-map (rest args) args)
+        m (if docstring (assoc (or attr-map {}) :doc docstring) attr-map)
+        name (if m (with-meta name (conj (or (meta name) {}) m)) name)
         dispatch (first args)
         opts (rest args)
+        _ (when (= 1 (count opts))
+            (throw (Exception. "The syntax for defmulti has changed. Example: (defmulti name dispatch-fn :default dispatch-value)")))
+        _ (when-not (every? #{:default :hierarchy} (keys (apply hash-map opts)))
+            (throw (IllegalArgumentException. "Only these options are valid: :default, :hierarchy")))
         ;; qualify with the EXPANSION ns: a defmulti deferred inside a fn (a
         ;; deftest body) must still define in the ns it was written in.
         qname (symbol (str (clojure.core/ns-name clojure.core/*ns*))

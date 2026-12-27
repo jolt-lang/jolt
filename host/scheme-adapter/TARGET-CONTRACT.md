@@ -113,11 +113,11 @@ misbehavior, not a crash.
 ## Platform identity
 
 Logic branches on derived properties only: `sa-os-family` ('macos | 'windows
-| 'linux), `sa-arch`, `sa-endian`. The raw `sa-host-tag` string appears in
+| 'linux), `sa-arch`, `sa-endian`, `sa-ios-device?`. The raw `sa-host-tag` string appears in
 NAMES only (release dirs, image headers, telemetry) — a port chooses any
 stable identifier; nothing parses it except target-owned build machinery.
 
-The derived three answer for the process that is RUNNING, not for the build
+These answer for the process that is RUNNING, not for the build
 that produced it. Chez's native machine tag happens to answer both, which is
 why the adapter reads it; its portable-bytecode tags name no OS at all, and
 deriving one from them called every bytecode build Linux (#796) while leaving
@@ -131,6 +131,10 @@ cached, since none can change while the process runs.
 so a port answers it rather than declining. `sa-arch` may still answer `'other`,
 which callers read as "unverified" — but `'other` must mean the port could not
 find out, never merely that its identifier did not say.
+
+`sa-os-family` calls iOS `'macos`, because every constant it selects is Darwin's
+on both. `sa-ios-device?` is for the few places where the two differ in where an
+app may write. A port that does not run there answers #f.
 
 ## Target-owned files
 

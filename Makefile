@@ -2047,7 +2047,8 @@ census:
 adaptercheck:
 	@$(CHEZ) --script host/scheme-adapter/chez.ss
 
-# The three derived host properties (sa-os-family / sa-arch / sa-endian) are all
+# The derived host properties (sa-os-family / sa-arch / sa-endian, and
+# sa-ios-device? where iOS and a Mac differ) are all
 # host logic may ask about the platform, so one wrong row is a wrong SIGCHLD,
 # LC_TIME and struct-stat offset at once. The row that broke in #796 — a
 # portable-bytecode tag, which names no OS — is only reachable from a host we do

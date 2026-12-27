@@ -5732,12 +5732,15 @@
              (let ((ext (substring s (+ dot 1) (string-length s))))
                (or (hashtable-ref h ext #f) (loop ext))))))))
 
+;; The user's file is under user.home, as in the JDK, so HOME set to some other
+;; directory does not move it and an unset HOME does not lose it. The JDK reads the
+;; property as it was at startup (-Duser.home); System/setProperty is how a jolt
+;; program says the same, so a set value counts.
 (define (nio-mime-files)
-  (let ((home (getenv "HOME")))
-    (append (if (and home (not (string=? home ""))) (list (string-append home "/.mime.types")) '())
-            (case (sa-os-family)
-              ((macos windows) '())
-              (else '("/etc/mime.types"))))))
+  (cons (string-append (sys-get-property "user.home") "/.mime.types")
+        (case (sa-os-family)
+          ((macos windows) '())
+          (else '("/etc/mime.types")))))
 
 ;; AbstractFileTypeDetector.parse: type/subtype, lower-cased, each an RFC 2045
 ;; token; anything else is no answer at all (it does not fall through).

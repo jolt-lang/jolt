@@ -342,6 +342,33 @@
 ;; an empty value is not a value
 (same "an empty TMPDIR is ignored" (host-temp-dir-for #f (env-from '(("TMPDIR" . "")))) "/tmp")
 
+;; --- user.home ---------------------------------------------------------------
+;; The passwd entry wins except on Android and an iOS device, whose entry is not
+;; the app's home (/data, /var/mobile): HOME comes first there.
+(define (user-home family home-first? home dir)
+  (let ((no (lambda () (error 'user-home "asked a source this platform does not read"))))
+    (if (eq? family 'windows)
+        (sys-user-home-for family home-first? home (lambda () dir) no)
+        (sys-user-home-for family home-first? home no (lambda () dir)))))
+(same "a Mac ignores HOME"         (user-home 'macos #f "/elsewhere" "/Users/me") "/Users/me")
+(same "Linux ignores HOME"         (user-home 'linux #f "/elsewhere" "/home/me") "/home/me")
+(same "an iOS device reads HOME"   (user-home 'macos #t "/var/mobile/Containers/x" "/var/mobile")
+      "/var/mobile/Containers/x")
+(same "Android reads HOME"         (user-home 'linux #t "/data/data/app/files" "/data") "/data/data/app/files")
+(same "a device with no HOME"      (user-home 'macos #t #f "/var/mobile") "/var/mobile")
+(same "a device with an empty HOME" (user-home 'macos #t "" "/var/mobile") "/var/mobile")
+(same "no passwd entry: HOME"      (user-home 'macos #f "/h" #f) "/h")
+(same "a passwd entry of /: HOME"  (user-home 'linux #f "/h" "/") "/h")
+(same "neither"                    (user-home 'linux #f "" #f) "?")
+(same "Windows reads the profile"  (user-home 'windows #f "C:/msys/home" "C:/Users/me") "C:/Users/me")
+(same "Windows with no profile: HOME" (user-home 'windows #f "C:/h" #f) "C:/h")
+
+;; --- ~/.mime.types -----------------------------------------------------------
+;; The JDK looks for it under user.home, not HOME.
+(let ((prev (sys-set-property "user.home" "/uh")))
+  (same "~/.mime.types is under user.home" (car (nio-mime-files)) "/uh/.mime.types")
+  (if (jolt-nil? prev) (sys-clear-property "user.home") (sys-set-property "user.home" prev)))
+
 ;; --- File's trailing-separator normalization ---------------------------------
 ;; Every java.io.File is built through jolt-path-normalize, which drops a
 ;; trailing separator — except the one that IS the root. "/" was already
