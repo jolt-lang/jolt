@@ -208,6 +208,7 @@ interrupt-on-sigint!
 interrupted?
 invoke-rewriter
 jar-entry-string
+java-api-inventory
 java-coll-value-class
 java-coll-value-items
 java-coll-value-map?
