@@ -231,11 +231,16 @@
     :signature
     :missing))
 
-(defn- coverage-row [class-name official support]
-  (assoc official
-         :class class-name
-         :support support
-         :review :unreviewed))
+(defn- coverage-row [class-name official support policy]
+  (let [entry (get policy [class-name (:kind official) (:name official)
+                           (:params official)])
+        review (if (and (= :candidate (:review entry))
+                        (not= :missing support))
+                 :reviewed
+                 (or (:review entry) :unreviewed))]
+    (-> (assoc official :class class-name :support support)
+        (merge (select-keys entry [:reason :evidence]))
+        (assoc :review review))))
 
 (defn- validate-exact-signatures! [class-name members official-members]
   (let [official-signatures (into #{} (map official-signature) official-members)
@@ -305,7 +310,7 @@
                            (update :signatures sort-signatures)))
                      (sort-by (juxt :name :static?) %)))))
 
-(defn- enrich-class [class]
+(defn- enrich-class [class policy]
   (when-let [official (jdk-api (:name class))]
     (let [class (canonical-class class)
           class-name (:name class)
@@ -319,15 +324,18 @@
           constructor-exact-signatures (complete-exact-signatures
                                          class-name constructors)
           method-coverage (map #(coverage-row class-name %
-                                               (method-support % methods exact-signatures))
+                                               (method-support % methods exact-signatures)
+                                               policy)
                                (:methods official))
           constructor-coverage (map #(coverage-row class-name %
                                                     (constructor-support
                                                       % constructors
-                                                      constructor-exact-signatures))
+                                                      constructor-exact-signatures)
+                                                    policy)
                                     (:constructors official))
           field-coverage (map #(coverage-row class-name %
-                                              (field-support % fields))
+                                              (field-support % fields)
+                                              policy)
                               (:fields official))
           extensions (concat (keep #(method-extension (:methods official) %) methods)
                              (keep #(field-extension (:fields official) %) fields)
@@ -486,9 +494,9 @@
 
 (declare validate-manifest!)
 
-(defn enrich-fragments [fragments _policy]
+(defn enrich-fragments [fragments policy]
   (let [fragment (merge-runtime-fragments fragments)
-        enriched (into [] (keep enrich-class) (:classes fragment))
+        enriched (into [] (keep #(enrich-class % policy)) (:classes fragment))
         manifest {:schema 1
                   :jolt (assoc (:jolt fragment) :jdk-baseline 21)
                   :namespaces (mapv canonical-namespace

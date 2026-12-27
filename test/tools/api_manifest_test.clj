@@ -1,5 +1,7 @@
 (ns api-manifest-test
   (:require [api-manifest :as api]
+            [clojure.edn :as edn]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests testing]]))
 
 (defn runtime-method
@@ -60,8 +62,10 @@
 (defn available-on? [entry target]
   (or (= :all (:targets entry)) (contains? (:targets entry) target)))
 
-(defn enriched [classes]
-  (api/enrich-fragments [(fragment classes)] {}))
+(defn enriched
+  ([classes] (enriched classes {}))
+  ([classes policy]
+   (api/enrich-fragments [(fragment classes)] policy)))
 
 (defn coverage-row [manifest class-name method-name params]
   (first (filter #(and (= class-name (:class %))
@@ -362,6 +366,110 @@
                  (runtime-class "java.lang.String"
                                 [(runtime-method "charAt" [1])])]]
     (is (= (enriched classes) (enriched classes)))))
+
+(def clone-candidate-policy
+  {["java.util.ArrayList" :method "clone" []]
+   {:review :candidate
+    :reason "Match cloning support on sibling collection classes."
+    :evidence ["Collection coherence review"]}})
+
+(deftest unmentioned-official-signatures-default-to-unreviewed
+  (let [manifest (enriched [(runtime-class "java.util.ArrayList" [])]
+                           clone-candidate-policy)
+        row (coverage-row manifest "java.util.ArrayList" "ensureCapacity" ["int"])]
+    (is (= {:support :missing :review :unreviewed}
+           (select-keys row [:support :review])))
+    (is (not (contains? row :reason)))
+    (is (not (contains? row :evidence)))))
+
+(deftest missing-candidates-retain-their-disposition-and-rationale
+  (let [manifest (enriched [(runtime-class "java.util.ArrayList" [])]
+                           clone-candidate-policy)
+        row (coverage-row manifest "java.util.ArrayList" "clone" [])]
+    (is (= {:support :missing
+            :review :candidate
+            :reason "Match cloning support on sibling collection classes."
+            :evidence ["Collection coherence review"]}
+           (select-keys row [:support :review :reason :evidence])))))
+
+(deftest implemented-candidates-normalize-to-reviewed
+  (let [signature {:declaring-class "java.util.ArrayList"
+                   :params []
+                   :return "java.lang.Object"}]
+    (doseq [[support method] [[:arity (runtime-method "clone" [0])]
+                              [:signature (runtime-method "clone" false [0]
+                                                         [signature])]]]
+      (let [manifest (enriched [(runtime-class "java.util.ArrayList" [method])]
+                               clone-candidate-policy)
+            row (coverage-row manifest "java.util.ArrayList" "clone" [])]
+        (is (= support (:support row)))
+        (is (= {:review :reviewed
+                :reason "Match cloning support on sibling collection classes."
+                :evidence ["Collection coherence review"]}
+               (select-keys row [:review :reason :evidence])))))))
+
+(deftest exclusions-are-scoped-to-one-official-signature
+  (let [reason "The conditional removal contract needs separate semantic review."
+        policy {["java.util.ArrayList" :method "remove" ["java.lang.Object"]]
+                {:review :excluded :reason reason}}
+        manifest (enriched [(runtime-class "java.util.ArrayList"
+                                           [(runtime-method "remove" [1])])]
+                           policy)
+        excluded (coverage-row manifest "java.util.ArrayList" "remove"
+                               ["java.lang.Object"])
+        other (coverage-row manifest "java.util.ArrayList" "remove" ["int"])]
+    (is (= {:support :arity :review :excluded :reason reason}
+           (select-keys excluded [:support :review :reason])))
+    (is (= {:support :arity :review :unreviewed}
+           (select-keys other [:support :review])))))
+
+(deftest exact-and-arity-support-remain-separate-without-jdk-percentages
+  (let [signature {:declaring-class "java.util.ArrayList"
+                   :params []
+                   :return "java.lang.Object"}
+        methods [(runtime-method "clone" false [0] [signature])
+                 (runtime-method "remove" [1])]
+        manifest (enriched [(runtime-class "java.util.ArrayList" methods)])
+        rows (filter #(contains? #{"clone" "remove"} (:name %))
+                     (:coverage manifest))]
+    (is (= {:signature 1 :arity 2}
+           (frequencies (map :support rows))))
+    (is (not-any? #(re-find #"percent" (name %)) (keys manifest)))))
+
+(deftest seeded-policy-contains-only-reviewed-initial-candidates
+  (let [policy (edn/read-string (slurp "tools/api-coverage-policy.edn"))
+        expected-keys
+        #{["java.util.ArrayList" :method "clone" []]
+          ["java.util.ArrayList" :method "toArray"
+           ["java.util.function.IntFunction"]]
+          ["java.util.Optional" :method "map" ["java.util.function.Function"]]
+          ["java.util.Optional" :method "filter" ["java.util.function.Predicate"]]
+          ["java.util.Optional" :method "flatMap" ["java.util.function.Function"]]
+          ["java.util.Optional" :method "ifPresentOrElse"
+           ["java.util.function.Consumer" "java.lang.Runnable"]]
+          ["java.util.Optional" :method "or" ["java.util.function.Supplier"]]
+          ["java.util.Optional" :method "orElseThrow" []]
+          ["java.util.Optional" :method "orElseThrow"
+           ["java.util.function.Supplier"]]
+          ["java.util.Optional" :method "stream" []]
+          ["java.lang.String" :method "transform" ["java.util.function.Function"]]
+          ["java.lang.String" :method "indent" ["int"]]
+          ["java.lang.String" :method "stripIndent" []]
+          ["java.lang.String" :method "translateEscapes" []]
+          ["java.lang.StringBuilder" :method "repeat" ["int" "int"]]
+          ["java.lang.StringBuilder" :method "repeat"
+           ["java.lang.CharSequence" "int"]]}]
+    (is (= expected-keys (set (keys policy))))
+    (doseq [[[class-name kind method-name params :as key] entry] policy]
+      (is (= :candidate (:review entry)) (pr-str key))
+      (is (string? (:reason entry)) (pr-str key))
+      (is (not (str/blank? (:reason entry))) (pr-str key))
+      (is (empty? (dissoc entry :review :reason :evidence)) (pr-str key))
+      (is (some #(and (= kind (:kind %))
+                      (= method-name (:name %))
+                      (= params (:params %)))
+                (:methods (api/jdk-api class-name)))
+          (pr-str key)))))
 
 (let [{:keys [fail error]} (run-tests 'api-manifest-test)]
   (when (pos? (+ fail error))
