@@ -2067,3 +2067,144 @@ test "jolt_phase6b3b_core_runtime_and_stdlib" {
     assert jolt.vm.var_ns.find_ns(vm.env, "jolt.host").is_some()
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_phase6b4_compat_and_stdlib_regressions" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    // 1. Exception class-ID bijection & stripped ex-message (no duplicate class prefix)
+    assert jolt.vm.var_ns.resolve_builtin_class_id("java.lang.NullPointerException") == .Some(jolt.vm.var_ns.CLASS_NULL_POINTER)
+    assert jolt.vm.var_ns.resolve_builtin_class_id("java.io.IOException") == .Some(jolt.vm.var_ns.CLASS_IO)
+    assert jolt.vm.var_ns.resolve_builtin_class_id("java.nio.file.NoSuchFileException") == .Some(jolt.vm.var_ns.CLASS_NO_SUCH_FILE)
+    assert jolt.vm.var_ns.resolve_builtin_class_id("java.util.concurrent.RejectedExecutionException") == .Some(jolt.vm.var_ns.CLASS_REJECTED_EXECUTION)
+    assert jolt.vm.var_ns.resolve_builtin_class_id("java.util.UnknownFormatConversionException") == .Some(jolt.vm.var_ns.CLASS_UNKNOWN_FORMAT_CONVERSION)
+    assert jolt.vm.var_ns.resolve_builtin_class_id("java.util.FormatFlagsConversionMismatchException") == .Some(jolt.vm.var_ns.CLASS_FORMAT_FLAGS_CONVERSION_MISMATCH)
+    assert jolt.vm.var_ns.resolve_builtin_class_id("java.util.IllegalFormatConversionException") == .Some(jolt.vm.var_ns.CLASS_ILLEGAL_FORMAT_CONVERSION)
+    assert jolt.rt.jvm_classes.to_var_ns_throwable_id(jolt.rt.jvm_classes.CLS_NO_SUCH_FILE_EXCEPTION) == .Some(jolt.vm.var_ns.CLASS_NO_SUCH_FILE)
+    assert jolt.rt.jvm_classes.to_var_ns_throwable_id(jolt.rt.jvm_classes.CLS_REJECTED_EXECUTION_EXCEPTION) == .Some(jolt.vm.var_ns.CLASS_REJECTED_EXECUTION)
+    assert jolt.rt.jvm_classes.from_var_ns_throwable_id(jolt.vm.var_ns.CLASS_NO_SUCH_FILE) == jolt.rt.jvm_classes.CLS_NO_SUCH_FILE_EXCEPTION
+    assert jolt.rt.jvm_classes.from_var_ns_throwable_id(jolt.vm.var_ns.CLASS_REJECTED_EXECUTION) == jolt.rt.jvm_classes.CLS_REJECTED_EXECUTION_EXCEPTION
+
+    let exc_src = """
+    [(try (format "%q" 1) (catch java.util.UnknownFormatConversionException _ :ufc))
+     (try (format "%#s" "a") (catch java.util.FormatFlagsConversionMismatchException _ :ffcm))
+     (try (format "%d" "a") (catch java.util.IllegalFormatConversionException _ :ifc))
+     (try (.getName (var +)) (catch IllegalArgumentException e (ex-message e)))]
+    """
+    let exc_res = core(mut vm, mut rt, "load-string", [sv(mut vm, exc_src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [exc_res]), "[:ufc :ffcm :ifc \"No matching field found: getName for class clojure.lang.Var\"]")
+
+    // 2. bytes?, inst-ms, Date pr-str/print-str, (var when) macro metadata
+    let misc_src = """
+    [(bytes? (byte-array 2))
+     (bytes? [1 2])
+     (inst-ms (java.util.Date. 0))
+     (pr-str (java.util.Date. 0))
+     (print-str (java.util.Date. 0))
+     (boolean (:macro (meta (var when))))
+     (clojure.test/function? (quote when))
+     (clojure.test/function? (quote inc))]
+    """
+    let misc_res = core(mut vm, mut rt, "load-string", [sv(mut vm, misc_src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [misc_res]), "[true false 0 \"#inst \\\"1970-01-01T00:00:00.000-00:00\\\"\" \"#inst \\\"1970-01-01T00:00:00.000-00:00\\\"\" true false true]")
+
+    // 3. Var.{fn,ns,set} and Thread binding non-conveyance (start, startVirtualThread, Builder.start)
+    let var_thread_src = """
+    (def ^:dynamic *p6b4-dyn* :root)
+    (def p6b4-num 7)
+    [(fn? (.fn (var +)))
+     (try (.fn (var p6b4-num)) (catch ClassCastException e (clojure.string/includes? (ex-message e) "clojure.lang.IFn")))
+     (= (ns-name (.ns (var p6b4-num))) (quote user))
+     (try (.set (var *p6b4-dyn*) :bad) (catch IllegalStateException e (clojure.string/includes? (ex-message e) "root binding")))
+     (let [a (atom nil)
+           b (atom nil)
+           c (atom nil)]
+       (binding [*p6b4-dyn* :bound]
+         (let [t (Thread. (fn [] (reset! a *p6b4-dyn*)))] (.start t))
+         (Thread/startVirtualThread (fn [] (reset! b *p6b4-dyn*)))
+         (.start (Thread/ofVirtual) (fn [] (reset! c *p6b4-dyn*))))
+       [@a @b @c *p6b4-dyn*])]
+    """
+    let vt_res = core(mut vm, mut rt, "load-string", [sv(mut vm, var_thread_src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [vt_res]), "[true true true true [:root :root :root :root]]")
+
+    // 4. apply streaming > 65535 args
+    let apply_src = "[(apply + (range 70000)) (count (apply str (repeat 70000 \"a\")))]"
+    let apply_res = core(mut vm, mut rt, "load-string", [sv(mut vm, apply_src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [apply_res]), "[2449965000 70000]")
+
+    // 5. StringTokenizer & ArrayDeque circular ring buffer wraparound
+    let coll_src = """
+    (let [st (java.util.StringTokenizer. "a,b,,c" ",")
+          toks (loop [acc []] (if (.hasMoreTokens st) (recur (conj acc (.nextToken st))) acc))
+          dq (java.util.ArrayDeque.)]
+      (.addLast dq 1) (.addLast dq 2) (.addFirst dq 0)
+      (let [p0 (.removeFirst dq)
+            _ (.addLast dq 3)
+            _ (.addLast dq 4)
+            p1 (.removeLast dq)]
+        [toks p0 p1 (.size dq)]))
+    """
+    let coll_res = core(mut vm, mut rt, "load-string", [sv(mut vm, coll_src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [coll_res]), "[[\"a\" \"b\" \"c\"] 0 4 3]")
+
+    // 6. clojure.stacktrace, clojure.pprint/cl-format, clojure.test, clojure.core.async/go-loop
+    let st_src = """
+    [(with-out-str (clojure.stacktrace/print-throwable (ex-info "boom" {:a 1})))
+     (with-out-str (clojure.stacktrace/print-throwable (Exception.)))
+     (clojure.pprint/cl-format nil "~5,'0D ~:D ~,2f ~@R ~:(~A~)" 42 1234567 3.14159 3429 "DON'T!")
+     (clojure.pprint/cl-format nil "~20<~A~;~A~;~A~>" (quote foo) (quote bar) (quote baz))
+     (binding [clojure.test/*load-tests* false]
+       (eval (quote (do (clojure.test/deftest p6b4-skip (clojure.test/is false)) (some? (resolve (quote p6b4-skip)))))))
+     (try (clojure.test/run-tests (quote p6b4.no.such.ns)) (catch Exception e (ex-message e)))]
+    """
+    let st_res = core(mut vm, mut rt, "load-string", [sv(mut vm, st_src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [st_res]), "[\"clojure.lang.ExceptionInfo: boom\\n{:a 1}\" \"java.lang.Exception: null\" \"00042 1,234,567 3.14 MMMCDXXIX Don'T!\" \"foo      bar     baz\" false \"No namespace: p6b4.no.such.ns found\"]")
+
+    // 7. RegexMatcher & IoWriter (__jolt.rt.* deftype method fallthrough)
+    let rt_src = """
+    (let [m (re-matcher #"[a-z]+" "012abc789")]
+      (.region m 3 6)
+      [(.find m) (.group m) (.start m) (.end m)])
+    """
+    let rt_res = core(mut vm, mut rt, "load-string", [sv(mut vm, rt_src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [rt_res]), "[true \"abc\" 3 6]")
+
+    // 8. go-loop
+    let gl_src = """
+    (let [ch (clojure.core.async/go-loop [i 0 acc 0]
+               (if (< i 5) (recur (inc i) (+ acc i)) acc))]
+      (clojure.core.async/<!! ch))
+    """
+    let gl_res = core(mut vm, mut rt, "load-string", [sv(mut vm, gl_src)])
+    expect_i64(vm, gl_res, 10)
+
+    // 9. Agents: await on failed throws, restart-agent on healthy throws, nested send held & release-pending-sends, shutdown-agents
+    let ag_src = """
+    (let [errs (atom [])
+          a (agent 0 :error-mode :fail :error-handler (fn [_ e] (swap! errs conj (class e))))
+          healthy-err (try (restart-agent a 1) :no (catch IllegalStateException e (ex-message e)))
+          held (atom 0)
+          _ (send a (fn [x]
+                      (send a + 10)
+                      (reset! held (release-pending-sends))
+                      (inc x)))
+          _ (await a)
+          after-nested @a
+          _ (send a (fn [_] (throw (ex-info "fail" {}))))
+          await-err (try (await a) :no (catch RuntimeException e (ex-message e)))
+          _ (restart-agent a 5)
+          _ (shutdown-agents)
+          _ (send a inc)]
+      [(clojure.string/includes? healthy-err "restart")
+       @held
+       after-nested
+       (clojure.string/includes? await-err "needs restart")
+       @a
+       (count @errs)])
+    """
+    let ag_res = core(mut vm, mut rt, "load-string", [sv(mut vm, ag_src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [ag_res]), "[true 1 11 true 5 2]")
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}

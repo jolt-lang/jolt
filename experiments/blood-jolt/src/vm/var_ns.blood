@@ -57,6 +57,8 @@ pub const CLASS_STACK_OVERFLOW_ERROR: u32 = 50
 pub const CLASS_OUT_OF_MEMORY_ERROR: u32 = 51
 pub const CLASS_NO_SUCH_METHOD_ERROR: u32 = 52
 pub const CLASS_NO_SUCH_FIELD_ERROR: u32 = 53
+pub const CLASS_REJECTED_EXECUTION: u32 = 54
+pub const CLASS_NO_SUCH_FILE: u32 = 55
 // Synthetic uncatchable sentinel for System/exit (never a subclass of Throwable/Object)
 pub const CLASS_SYSTEM_EXIT: u32 = 63
 pub const CLASS_USER_BASE: u32 = 1024
@@ -118,8 +120,79 @@ pub fn class_name(class_id: u32) -> str {
         CLASS_OUT_OF_MEMORY_ERROR => "java.lang.OutOfMemoryError"
         CLASS_NO_SUCH_METHOD_ERROR => "java.lang.NoSuchMethodError"
         CLASS_NO_SUCH_FIELD_ERROR => "java.lang.NoSuchFieldError"
+        CLASS_REJECTED_EXECUTION => "java.util.concurrent.RejectedExecutionException"
+        CLASS_NO_SUCH_FILE => "java.nio.file.NoSuchFileException"
         CLASS_SYSTEM_EXIT => "jolt.SystemExit"
         _ => "user.Type_$class_id"
+    }
+}
+
+pub fn resolve_builtin_class_id(name: str) -> Option<u32> {
+    match name {
+        "Object" | "java.lang.Object" => .Some(CLASS_OBJECT)
+        "Throwable" | "java.lang.Throwable" => .Some(CLASS_THROWABLE)
+        "Exception" | "java.lang.Exception" => .Some(CLASS_EXCEPTION)
+        "RuntimeException" | "java.lang.RuntimeException" => .Some(CLASS_RUNTIME_EXCEPTION)
+        "IllegalStateException" | "java.lang.IllegalStateException" => .Some(CLASS_ILLEGAL_STATE)
+        "IllegalArgumentException" | "java.lang.IllegalArgumentException" => .Some(CLASS_ILLEGAL_ARGUMENT)
+        "ArithmeticException" | "java.lang.ArithmeticException" => .Some(CLASS_ARITHMETIC)
+        "ClassCastException" | "java.lang.ClassCastException" => .Some(CLASS_CLASS_CAST)
+        "IndexOutOfBoundsException" | "java.lang.IndexOutOfBoundsException" => .Some(CLASS_INDEX_OUT_OF_BOUNDS)
+        "ArityException" | "clojure.lang.ArityException" => .Some(CLASS_ARITY)
+        "ExceptionInfo" | "clojure.lang.ExceptionInfo" => .Some(CLASS_EXCEPTION_INFO)
+        "AssertionError" | "java.lang.AssertionError" => .Some(CLASS_ASSERTION_ERROR)
+        "Error" | "java.lang.Error" => .Some(CLASS_ERROR)
+        "InterruptedException" | "java.lang.InterruptedException" => .Some(CLASS_INTERRUPTED)
+        "NumberFormatException" | "java.lang.NumberFormatException" => .Some(CLASS_NUMBER_FORMAT)
+        "NullPointerException" | "java.lang.NullPointerException" => .Some(CLASS_NULL_POINTER)
+        "ArrayIndexOutOfBoundsException" | "java.lang.ArrayIndexOutOfBoundsException" => .Some(CLASS_ARRAY_INDEX_OUT_OF_BOUNDS)
+        "StringIndexOutOfBoundsException" | "java.lang.StringIndexOutOfBoundsException" => .Some(CLASS_STRING_INDEX_OUT_OF_BOUNDS)
+        "UnsupportedOperationException" | "java.lang.UnsupportedOperationException" => .Some(CLASS_UNSUPPORTED_OPERATION)
+        "ArrayStoreException" | "java.lang.ArrayStoreException" => .Some(CLASS_ARRAY_STORE)
+        "IllegalAccessException" | "java.lang.IllegalAccessException" => .Some(CLASS_ILLEGAL_ACCESS)
+        "IOException" | "java.io.IOException" => .Some(CLASS_IO)
+        "ParseException" | "java.text.ParseException" => .Some(CLASS_PARSE)
+        "NegativeArraySizeException" | "java.lang.NegativeArraySizeException" => .Some(CLASS_NEGATIVE_ARRAY_SIZE)
+        "NoSuchElementException" | "java.util.NoSuchElementException" => .Some(CLASS_NO_SUCH_ELEMENT)
+        "InputMismatchException" | "java.util.InputMismatchException" => .Some(CLASS_INPUT_MISMATCH)
+        "IllegalFormatException" | "java.util.IllegalFormatException"
+            | "IllegalFormatArgumentIndexException" | "java.util.IllegalFormatArgumentIndexException"
+            | "IllegalFormatFlagsException" | "java.util.IllegalFormatFlagsException"
+            | "IllegalFormatPrecisionException" | "java.util.IllegalFormatPrecisionException"
+            | "IllegalFormatWidthException" | "java.util.IllegalFormatWidthException"
+            | "DuplicateFormatFlagsException" | "java.util.DuplicateFormatFlagsException"
+            | "MissingFormatArgumentException" | "java.util.MissingFormatArgumentException"
+            | "MissingFormatWidthException" | "java.util.MissingFormatWidthException" => .Some(CLASS_ILLEGAL_FORMAT)
+        "FormatFlagsConversionMismatchException" | "java.util.FormatFlagsConversionMismatchException" => .Some(CLASS_FORMAT_FLAGS_CONVERSION_MISMATCH)
+        "IllegalFormatConversionException" | "java.util.IllegalFormatConversionException" => .Some(CLASS_ILLEGAL_FORMAT_CONVERSION)
+        "UnknownFormatConversionException" | "java.util.UnknownFormatConversionException" => .Some(CLASS_UNKNOWN_FORMAT_CONVERSION)
+        "SQLException" | "java.sql.SQLException" => .Some(CLASS_SQL)
+        "URISyntaxException" | "java.net.URISyntaxException" => .Some(CLASS_URI_SYNTAX)
+        "MalformedURLException" | "java.net.MalformedURLException" => .Some(CLASS_MALFORMED_URL)
+        "FileNotFoundException" | "java.io.FileNotFoundException" => .Some(CLASS_FILE_NOT_FOUND)
+        "EOFException" | "java.io.EOFException" => .Some(CLASS_EOF)
+        "ZipException" | "java.util.zip.ZipException" => .Some(CLASS_ZIP)
+        "DataFormatException" | "java.util.zip.DataFormatException" => .Some(CLASS_DATA_FORMAT)
+        "BufferUnderflowException" | "java.nio.BufferUnderflowException" => .Some(CLASS_BUFFER_UNDERFLOW)
+        "BufferOverflowException" | "java.nio.BufferOverflowException" => .Some(CLASS_BUFFER_OVERFLOW)
+        "ReadOnlyBufferException" | "java.nio.ReadOnlyBufferException" => .Some(CLASS_READ_ONLY_BUFFER)
+        "CompletionException" | "java.util.concurrent.CompletionException" => .Some(CLASS_COMPLETION)
+        "ExecutionException" | "java.util.concurrent.ExecutionException" => .Some(CLASS_EXECUTION)
+        "CancellationException" | "java.util.concurrent.CancellationException" => .Some(CLASS_CANCELLATION)
+        "TimeoutException" | "java.util.concurrent.TimeoutException" => .Some(CLASS_TIMEOUT)
+        "BrokenBarrierException" | "java.util.concurrent.BrokenBarrierException" => .Some(CLASS_BROKEN_BARRIER)
+        "ClassNotFoundException" | "java.lang.ClassNotFoundException" => .Some(CLASS_CLASS_NOT_FOUND)
+        "PatternSyntaxException" | "java.util.regex.PatternSyntaxException" => .Some(CLASS_PATTERN_SYNTAX)
+        "IllegalMonitorStateException" | "java.lang.IllegalMonitorStateException" => .Some(CLASS_ILLEGAL_MONITOR_STATE)
+        "IllegalThreadStateException" | "java.lang.IllegalThreadStateException" => .Some(CLASS_ILLEGAL_THREAD_STATE)
+        "VirtualMachineError" | "java.lang.VirtualMachineError" => .Some(CLASS_VIRTUAL_MACHINE_ERROR)
+        "StackOverflowError" | "java.lang.StackOverflowError" => .Some(CLASS_STACK_OVERFLOW_ERROR)
+        "OutOfMemoryError" | "java.lang.OutOfMemoryError" => .Some(CLASS_OUT_OF_MEMORY_ERROR)
+        "NoSuchMethodError" | "java.lang.NoSuchMethodError" => .Some(CLASS_NO_SUCH_METHOD_ERROR)
+        "NoSuchFieldError" | "java.lang.NoSuchFieldError" => .Some(CLASS_NO_SUCH_FIELD_ERROR)
+        "RejectedExecutionException" | "java.util.concurrent.RejectedExecutionException" => .Some(CLASS_REJECTED_EXECUTION)
+        "NoSuchFileException" | "java.nio.file.NoSuchFileException" => .Some(CLASS_NO_SUCH_FILE)
+        _ => .None
     }
 }
 
@@ -136,14 +209,15 @@ priv fn builtin_class_parent(cid: u32) -> Option<u32> {
             | CLASS_NULL_POINTER | CLASS_UNSUPPORTED_OPERATION | CLASS_ARRAY_STORE
             | CLASS_NEGATIVE_ARRAY_SIZE | CLASS_NO_SUCH_ELEMENT
             | CLASS_BUFFER_UNDERFLOW | CLASS_BUFFER_OVERFLOW | CLASS_COMPLETION
-            | CLASS_ILLEGAL_MONITOR_STATE => .Some(CLASS_RUNTIME_EXCEPTION)
+            | CLASS_ILLEGAL_MONITOR_STATE | CLASS_REJECTED_EXECUTION => .Some(CLASS_RUNTIME_EXCEPTION)
         CLASS_ARITY | CLASS_NUMBER_FORMAT | CLASS_ILLEGAL_FORMAT
             | CLASS_PATTERN_SYNTAX | CLASS_ILLEGAL_THREAD_STATE => .Some(CLASS_ILLEGAL_ARGUMENT)
         CLASS_ARRAY_INDEX_OUT_OF_BOUNDS | CLASS_STRING_INDEX_OUT_OF_BOUNDS => .Some(CLASS_INDEX_OUT_OF_BOUNDS)
         CLASS_INPUT_MISMATCH => .Some(CLASS_NO_SUCH_ELEMENT)
         CLASS_FORMAT_FLAGS_CONVERSION_MISMATCH | CLASS_ILLEGAL_FORMAT_CONVERSION
             | CLASS_UNKNOWN_FORMAT_CONVERSION => .Some(CLASS_ILLEGAL_FORMAT)
-        CLASS_MALFORMED_URL | CLASS_FILE_NOT_FOUND | CLASS_EOF | CLASS_ZIP => .Some(CLASS_IO)
+        CLASS_MALFORMED_URL | CLASS_FILE_NOT_FOUND | CLASS_EOF | CLASS_ZIP
+            | CLASS_NO_SUCH_FILE => .Some(CLASS_IO)
         CLASS_READ_ONLY_BUFFER => .Some(CLASS_UNSUPPORTED_OPERATION)
         CLASS_CANCELLATION => .Some(CLASS_ILLEGAL_STATE)
         CLASS_ASSERTION_ERROR | CLASS_VIRTUAL_MACHINE_ERROR

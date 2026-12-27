@@ -1318,23 +1318,10 @@ priv fn write_val(
 }
 
 priv fn throwable_class_name(class_id: u32) -> str {
-    match class_id {
-        0u32 => "java.lang.Object"
-        1u32 => "java.lang.Throwable"
-        2u32 => "java.lang.Exception"
-        3u32 => "java.lang.RuntimeException"
-        4u32 => "java.lang.IllegalStateException"
-        5u32 => "java.lang.IllegalArgumentException"
-        6u32 => "java.lang.ArithmeticException"
-        7u32 => "java.lang.ClassCastException"
-        8u32 => "java.lang.IndexOutOfBoundsException"
-        9u32 => "clojure.lang.ArityException"
-        10u32 => "clojure.lang.ExceptionInfo"
-        11u32 => "java.lang.AssertionError"
-        12u32 => "java.lang.Error"
-        13u32 => "java.lang.InterruptedException"
-        _ => jolt.rt.jvm_classes.std_class_fqcn_by_id(class_id) ?? "java.lang.Throwable"
+    if class_id < jolt.vm.var_ns.CLASS_USER_BASE {
+        return jolt.vm.var_ns.class_name(class_id)
     }
+    jolt.rt.jvm_classes.std_class_fqcn_by_id(class_id) ?? jolt.vm.var_ns.class_name(class_id)
 }
 
 priv fn ideref_str(cls_name: str, oid: u32) -> str {

@@ -1757,7 +1757,7 @@ pub fn dispatch_jvm_static_pure(
     if cid == jolt.rt.jvm_classes.CLS_FILE {
         return jolt.rt.jvm_io_zip_net.dispatch_file_static_pure(mut heap, mut store, member, args)
     }
-    if cid == jolt.rt.jvm_classes.CLS_PATHS {
+    if cid == jolt.rt.jvm_classes.CLS_PATHS || cid == jolt.rt.jvm_classes.CLS_PATH {
         return jolt.rt.jvm_io_zip_net.dispatch_paths_static(mut heap, mut store, member, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_FILE_SYSTEMS {
@@ -1765,6 +1765,9 @@ pub fn dispatch_jvm_static_pure(
     }
     if cid == jolt.rt.jvm_classes.CLS_FILES {
         return jolt.rt.jvm_io_zip_net.dispatch_files_static_pure(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_STANDARD_COPY_OPTION {
+        return jolt.rt.jvm_io_zip_net.dispatch_std_copy_option_static(mut heap, mut store, member, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_DEFLATER && args.is_empty() {
         return jolt.rt.jvm_io_zip_net.dispatch_deflater_static(member)
@@ -2040,6 +2043,12 @@ pub fn dispatch_jvm_static_io(
     if cid == jolt.rt.jvm_classes.CLS_FILE {
         return jolt.rt.jvm_io_zip_net.dispatch_file_static_io(mut heap, mut store, member, args)
     }
+    if cid == jolt.rt.jvm_classes.CLS_FILES {
+        return jolt.rt.jvm_io_zip_net.dispatch_files_static_io(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_FILE_SYSTEMS {
+        return jolt.rt.jvm_io_zip_net.dispatch_file_systems_static_io(mut heap, mut store, member, args)
+    }
     dispatch_jvm_static(mut heap, mut store, reg, class_name, member, args)
 }
 
@@ -2296,6 +2305,26 @@ pub fn dispatch_jvm_new(
         store.string_writers.push("")
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_STRING_WRITER, jolt.rt.jvm_nio_util.JVM_KIND_STRING_WRITER, pidx))
     }
+    if cid == jolt.rt.jvm_classes.CLS_STRING_TOKENIZER {
+        if args.is_empty() || args.len() > 3 {
+            return .Err("ArityException: StringTokenizer expects 1..3 args")
+        }
+        if args[0].is_nil() { return .Err("NullPointerException") }
+        let text = arg_str(heap, args[0])?
+        let delims = if args.len() >= 2 {
+            if args[1].is_nil() { return .Err("NullPointerException") }
+            arg_str(heap, args[1])?
+        } else {
+            { let d = " \t\n\r"; std.text.push_byte(mut d, 12u8); move d }
+        }
+        let ret_delims = args.len() == 3 && jolt.vm.value.is_truthy(args[2])
+        let len = text.len()
+        let pidx = store.string_tokenizers.len().to_u32()
+        store.string_tokenizers.push(jolt.rt.jvm_nio_util.StringTokenizerData {
+            text: move text, delims: move delims, ret_delims, pos: 0, len
+        })
+        return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_STRING_TOKENIZER, jolt.rt.jvm_nio_util.JVM_KIND_STRING_TOKENIZER, pidx))
+    }
     if cid == jolt.rt.jvm_classes.CLS_FILE {
         let p = if args.len() == 1 {
             arg_str(heap, args[0])?
@@ -2335,6 +2364,9 @@ pub fn dispatch_jvm_new_io(
     let cid = resolve_canonical_class_id(reg, class_name)?
     if cid == jolt.rt.jvm_classes.CLS_FILE_INPUT_STREAM {
         return jolt.rt.jvm_io_zip_net.fis_new_io(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_FILE_OUTPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.fos_new_io(mut heap, mut store, args)
     }
     dispatch_jvm_new(mut heap, mut store, reg, class_name, args)
 }
@@ -2661,6 +2693,15 @@ pub fn dispatch_jvm_method(
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_PATH {
             return jolt.rt.jvm_io_zip_net.dispatch_path_method(mut heap, mut store, pidx, method, args)
         }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_DIRECTORY_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_dir_stream_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_LIST_ITERATOR {
+            return jolt.rt.jvm_io_zip_net.dispatch_list_iter_method(mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_TOKENIZER {
+            return dispatch_string_tokenizer_method(mut heap, mut store, pidx, method, args)
+        }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_SYSTEM {
             let u = pidx.to_u64()
             if method == "getSeparator" && args.is_empty() {
@@ -2939,6 +2980,82 @@ pub fn dispatch_jvm_method(
     .Err("NoSuchMethodError: .$method")
 }
 
+priv fn st_is_delim(delims: [u8], b: u8) -> bool {
+    for d in delims {
+        if d == b { return true }
+    }
+    false
+}
+
+priv fn dispatch_string_tokenizer_method(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    pidx: u32,
+    method: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if u >= store.string_tokenizers.len() { return .Err("NoSuchElementException") }
+    if (method == "hasMoreTokens" || method == "hasMoreElements") && args.is_empty() {
+        let bs: [u8] = store.string_tokenizers[u].text
+        let dbs: [u8] = store.string_tokenizers[u].delims
+        let p = store.string_tokenizers[u].pos
+        let n = store.string_tokenizers[u].len
+        if !store.string_tokenizers[u].ret_delims {
+            while p < n && st_is_delim(dbs, bs[p]) { p += 1 }
+            store.string_tokenizers[u].pos = p
+        }
+        return .Ok(jolt.vm.value.JVal.bool_val(p < n))
+    }
+    if (method == "nextToken" || method == "nextElement") && args.is_empty() {
+        let bs: [u8] = store.string_tokenizers[u].text
+        let dbs: [u8] = store.string_tokenizers[u].delims
+        let p = store.string_tokenizers[u].pos
+        let n = store.string_tokenizers[u].len
+        if !store.string_tokenizers[u].ret_delims {
+            while p < n && st_is_delim(dbs, bs[p]) { p += 1 }
+        }
+        if p >= n { return .Err("NoSuchElementException") }
+        let start = p
+        if store.string_tokenizers[u].ret_delims && st_is_delim(dbs, bs[p]) {
+            p += 1
+        } else {
+            while p < n && !st_is_delim(dbs, bs[p]) { p += 1 }
+        }
+        let tok: view str = store.string_tokenizers[u].text[start..p]
+        let owned = tok.to_owned()
+        store.string_tokenizers[u].pos = p
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, owned))
+    }
+    if method == "nextToken" && args.len() == 1 {
+        if args[0].is_nil() { return .Err("NullPointerException") }
+        store.string_tokenizers[u].delims = arg_str(heap, args[0])?
+        return dispatch_string_tokenizer_method(mut heap, mut store, pidx, "nextToken", [])
+    }
+    if method == "countTokens" && args.is_empty() {
+        let bs: [u8] = store.string_tokenizers[u].text
+        let dbs: [u8] = store.string_tokenizers[u].delims
+        let p = store.string_tokenizers[u].pos
+        let n = store.string_tokenizers[u].len
+        let ret_d = store.string_tokenizers[u].ret_delims
+        let count: i64 = 0
+        while p < n {
+            if !ret_d {
+                while p < n && st_is_delim(dbs, bs[p]) { p += 1 }
+                if p >= n { break }
+            }
+            if ret_d && st_is_delim(dbs, bs[p]) {
+                p += 1
+            } else {
+                while p < n && !st_is_delim(dbs, bs[p]) { p += 1 }
+            }
+            count += 1
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(count))
+    }
+    .Err("NoSuchMethodError: StringTokenizer.$method")
+}
+
 pub fn dispatch_jvm_method_io(
     mut heap: jolt.vm.heap.Heap,
     mut store: jolt.rt.jvm_nio_util.JvmStore,
@@ -2951,16 +3068,24 @@ pub fn dispatch_jvm_method_io(
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE {
             return jolt.rt.jvm_io_zip_net.dispatch_file_method_io(mut heap, mut store, pidx, method, args)
         }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_SYSTEM {
+            return jolt.rt.jvm_io_zip_net.dispatch_file_system_method_io(mut heap, mut store, pidx, method, args)
+        }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD_MX_BEAN {
             let ns = std.sys.Clock.now().to_i64()
             return jolt.rt.jvm_util_conc.dispatch_thread_mx_bean_method(mut heap, mut store, method, args, .Some(ns))
         }
-        if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM && (method == "flush" || method == "close") && args.is_empty() {
-            let r = dispatch_jvm_method(mut heap, mut store, reg, recv, method, args)
-            if r is .Ok(_) {
-                jolt.rt.jvm_io_zip_net.flush_fos_io(store, pidx)?
-            }
-            return move r
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_fos_method_io(heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_fis_method_io(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM || kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_inflater_stream_method_io(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_OUTPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_gzip_out_method_io(heap, mut store, pidx, method, args)
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_ZIP_OUTPUT_STREAM && (method == "finish" || method == "close") && args.is_empty() {
             let r = dispatch_jvm_method(mut heap, mut store, reg, recv, method, args)
@@ -2968,7 +3093,18 @@ pub fn dispatch_jvm_method_io(
                 let dst = store.zip_out_streams[pidx.to_u64()].dst_val
                 if jolt.rt.jvm_nio_util.get_jvm_obj(heap, dst) is .Some((_, dk, dp)) {
                     if dk == jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM {
-                        jolt.rt.jvm_io_zip_net.flush_fos_io(store, dp)?
+                        let du = dp.to_u64()
+                        if du < store.fos_list.len() && store.fos_list[du].raw_fd >= 0i32 {
+                            if !store.fos_list[du].bytes.is_empty() {
+                                let pending = std.mem.replace(mut store.fos_list[du].bytes, [])
+                                jolt.rt.jvm_io_zip_net.fos_write_io(mut store, du, pending)?
+                            }
+                            if method == "close" {
+                                jolt.rt.jvm_io_zip_net.fos_close_io(mut store, du)
+                            }
+                        } else {
+                            jolt.rt.jvm_io_zip_net.flush_fos_io(store, dp)?
+                        }
                     }
                 }
             }

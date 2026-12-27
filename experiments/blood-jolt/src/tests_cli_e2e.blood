@@ -33,7 +33,7 @@ priv fn run_captured(
     project_dir: str,
     env_cfg: jolt.jolt_cli.CliEnvConfig,
     stdin_text: str
-) -> (u8, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> (u8, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     provide { std.sys.Stdio.Capture } {
         if !stdin_text.is_empty() {
             std.sys.Stdio.Capture.feed_text(stdin_text)
@@ -47,7 +47,7 @@ priv fn run_captured(
 
 test "jolt_cli_e2e_eval_expr_and_nil_suppression" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_cli_eval_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -91,7 +91,7 @@ test "jolt_cli_e2e_eval_expr_and_nil_suppression" {
 
 test "jolt_cli_e2e_run_file_and_command_line_args" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_cli_run_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -126,7 +126,7 @@ test "jolt_cli_e2e_run_file_and_command_line_args" {
 
 test "jolt_cli_e2e_main_ns_deps_require_and_jbc1_warm_hit" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_cli_main_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -190,7 +190,7 @@ test "jolt_cli_e2e_main_ns_deps_require_and_jbc1_warm_hit" {
 
 test "jolt_cli_e2e_runtime_loader_hooks" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_cli_hooks_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -244,7 +244,7 @@ test "jolt_cli_e2e_runtime_loader_hooks" {
 
 test "jolt_cli_e2e_jimg_core_image_completeness_roundtrip_and_corruption" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         // 1. Exact host fn completeness check: register_core_host_fns == install_core_runtime + ensure_compiler_runtime
         let vm_full = jolt.vm.eval.Vm.new()
         let rt_full = jolt.rt.core_natives.RuntimeHost.new()
@@ -330,7 +330,7 @@ test "jolt_cli_e2e_jimg_core_image_completeness_roundtrip_and_corruption" {
 
 test "jolt_cli_e2e_pipe_readline_flush_nanotime_and_repl" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_cli_pipe_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -356,7 +356,7 @@ test "jolt_cli_e2e_pipe_readline_flush_nanotime_and_repl" {
 
 test "jolt_phase4a_continuations_ns_require" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_cont_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -375,7 +375,7 @@ test "jolt_phase4a_continuations_ns_require" {
 
 test "jolt_phase4a_jvm_std_classes_and_imports" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_jvm_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -394,7 +394,7 @@ test "jolt_phase4a_jvm_std_classes_and_imports" {
 
 test "jolt_phase4a_macro_lazy_seq_and_delay_body" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_mac_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -413,7 +413,7 @@ test "jolt_phase4a_macro_lazy_seq_and_delay_body" {
 
 test "jolt_phase4a_record_ops_and_core_fns" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_rec_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -432,7 +432,7 @@ test "jolt_phase4a_record_ops_and_core_fns" {
 
 test "jolt_phase4a_multimethod_global_hierarchy" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_mm_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -451,7 +451,7 @@ test "jolt_phase4a_multimethod_global_hierarchy" {
 
 test "jolt_phase4a_kw_destructuring_and_run_bang" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_dest_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -470,7 +470,7 @@ test "jolt_phase4a_kw_destructuring_and_run_bang" {
 
 test "jolt_phase5b_cli_jit_parity_and_profile_stats" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p5b_jit_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -519,7 +519,7 @@ test "jolt_phase5b_cli_jit_parity_and_profile_stats" {
 
 test "jolt_phase6b2a_cascade_load_string_and_refer_clojure" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p6b2a_cas_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -553,7 +553,7 @@ test "jolt_phase6b2a_cascade_load_string_and_refer_clojure" {
 
 test "jolt_phase6b2a_lazy_seqs_no_sync_suspend_and_strictness" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p6b2a_lz_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -587,7 +587,7 @@ test "jolt_phase6b2a_lazy_seqs_no_sync_suspend_and_strictness" {
 
 test "jolt_phase6b2a_protocols_stdlibs_and_io" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p6b2a_proto_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -622,7 +622,7 @@ test "jolt_phase6b2a_protocols_stdlibs_and_io" {
 
 test "jolt_phase6b3b_cli_system_shell_eval_deftype" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p6b3b_cli_")
         let .Ok(tmp) = move td else {
             dbg("TempDir failed")
@@ -638,9 +638,9 @@ test "jolt_phase6b3b_cli_system_shell_eval_deftype" {
         let (c2, _o2, e2) = run_captured(["-e", "(try (System/exit 7) (catch Throwable _ 99))"], tmp.path(), env_cfg, "")
         assert_msg(c2 == 7 && e2.is_empty(), "exit c=$c2 e='$e2'")
 
-        // clojure.java.shell bindings & deferred CLI SystemProcess error
-        let (c3, o3, e3) = run_captured(["-e", "(do (require '[clojure.java.shell :as sh]) [(sh/with-sh-dir \"/tmp\" sh/*sh-dir*) (sh/with-sh-env {\"A\" \"1\"} sh/*sh-env*) (try (sh/sh \"/bin/echo\" \"hi\") (catch Exception e (boolean (re-find #\"std\\.sys\\.Process\" (ex-message e)))))])"], tmp.path(), env_cfg, "")
-        assert_msg(c3 == 0 && o3 == "[\"/tmp\" {\"A\" \"1\"} true]\n", "sh c=$c3 o='$o3' e='$e3'")
+        // clojure.java.shell bindings & live SystemProcess execution
+        let (c3, o3, e3) = run_captured(["-e", "(do (require '[clojure.java.shell :as sh]) [(sh/with-sh-dir \"/tmp\" sh/*sh-dir*) (sh/with-sh-env {\"A\" \"1\"} sh/*sh-env*) (sh/sh \"/bin/echo\" \"hi\")])"], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0 && o3 == "[\"/tmp\" {\"A\" \"1\"} {:exit 0, :out \"hi\\n\", :err \"\"}]\n", "sh c=$c3 o='$o3' e='$e3'")
 
         // Dynamic *ns* eval preserving exception class
         let (c4, o4, e4) = run_captured(["-e", "(try (eval '(throw (ex-info \"boom\" {:k 9}))) (catch clojure.lang.ExceptionInfo e [(:k (ex-data e)) (ex-message e)]))"], tmp.path(), env_cfg, "")

@@ -1526,3 +1526,37 @@ test "jolt_comp_phase6b3a_prim_hints_and_recur" {
     let .Err(e5) = bad5 else { assert false; return }
     assert e5.message == " recur arg for primitive local: x is not matching primitive, had: java.lang.Boolean, needed: boolean"
 }
+
+test "jolt_phase6b4_rt_deftype_fallthrough_and_vector_import" {
+    let vm = make_vm_bootstrapped()
+
+    // Vector import resolves package-grouped classes (ReferenceQueue, WeakReference)
+    let imp_src = "(import (quote [java.lang.ref ReferenceQueue WeakReference]))"
+    let r_imp = jolt.comp.compiler.eval_source_with(mut vm, "user", imp_src, "imp.clj", test_host_dispatch)
+    assert r_imp.is_ok()
+    let user_nid = jolt.vm.var_ns.find_ns(vm.env, "user") ?? 0u32
+    assert vm.env.namespaces[user_nid.to_u64()].imports.contains("ReferenceQueue")
+    assert vm.env.namespaces[user_nid.to_u64()].imports.contains("WeakReference")
+
+    // Deftype in __jolt.rt.* falls through try-type-field-or-err to runtime method dispatch
+    let tid = vm.env.types.len().to_u32()
+    vm.env.types.push(jolt.vm.var_ns.TypeDef {
+        id: tid
+        name: "FakeRtBox"
+        ns_name: "__jolt.rt"
+        is_record: false
+        fields: ["x"]
+        field_kw_ids: [0u32]
+        mutable_fields: [false]
+        class_id: jolt.vm.var_ns.CLASS_USER_BASE + tid
+        proto_impls: Map.new()
+    })
+    let box_val = jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+        type_id: tid
+        fields: [jolt.vm.value.JVal.fixnum(42)]
+    })
+    let bvid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "p6b4-rt-box")
+    jolt.vm.var_ns.set_var_root(mut vm.env, bvid, box_val)
+    let r_comp = jolt.comp.compiler.eval_source_with(mut vm, "user", "(fn [] (.unknownRtMethod p6b4-rt-box 1))", "rt_fall.clj", test_host_dispatch)
+    assert r_comp.is_ok()
+}

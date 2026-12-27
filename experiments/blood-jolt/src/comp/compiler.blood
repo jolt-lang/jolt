@@ -868,23 +868,10 @@ priv fn val_jvm_class_name(vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> str {
 }
 
 priv fn throwable_class_name_for_comp(class_id: u32) -> str {
-    match class_id {
-        0u32 => "java.lang.Object"
-        1u32 => "java.lang.Throwable"
-        2u32 => "java.lang.Exception"
-        3u32 => "java.lang.RuntimeException"
-        4u32 => "java.lang.IllegalStateException"
-        5u32 => "java.lang.IllegalArgumentException"
-        6u32 => "java.lang.ArithmeticException"
-        7u32 => "java.lang.ClassCastException"
-        8u32 => "java.lang.IndexOutOfBoundsException"
-        9u32 => "clojure.lang.ArityException"
-        10u32 => "clojure.lang.ExceptionInfo"
-        11u32 => "java.lang.AssertionError"
-        12u32 => "java.lang.Error"
-        13u32 => "java.lang.InterruptedException"
-        _ => jolt.rt.jvm_classes.std_class_fqcn_by_id(class_id) ?? "java.lang.Throwable"
+    if class_id < jolt.vm.var_ns.CLASS_USER_BASE {
+        return jolt.vm.var_ns.class_name(class_id)
     }
+    jolt.rt.jvm_classes.std_class_fqcn_by_id(class_id) ?? jolt.vm.var_ns.class_name(class_id)
 }
 
 priv fn closure_supports_arity(vm: jolt.vm.eval.Vm, cl: jolt.vm.value.JVal, needed_params: u16) -> bool {
@@ -924,31 +911,32 @@ priv fn exc_matches_name(vm: jolt.vm.eval.Vm, exc: jolt.vm.value.JVal, cls_name:
         .Throwable { class_id, message, .. } => (class_id, message)
         _ => return false
     }
+    if cid == jolt.vm.var_ns.CLASS_SYSTEM_EXIT {
+        return false
+    }
+    if jolt.vm.var_ns.resolve_builtin_class_id(cls_name) is .Some(target_cid) {
+        if jolt.vm.var_ns.class_is_subclass(cid, target_cid) {
+            return true
+        }
+    }
+    if jolt.rt.jvm_classes.std_class_id_by_name(cls_name) is .Some(scid) {
+        if jolt.rt.jvm_classes.to_var_ns_throwable_id(scid) is .Some(target_cid) {
+            if jolt.vm.var_ns.class_is_subclass(cid, target_cid) {
+                return true
+            }
+        }
+    }
     let msg_s = if msg_v.is_string() {
         jolt.vm.intern.get_str(vm.heap.intern.strings, msg_v.as_string_id())
     } else {
         ""
     }
-    match cls_name {
-        "NullPointerException" | "java.lang.NullPointerException" => {
-            (cid == jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION && msg_s.starts_with("NullPointerException"))
-                || cid == jolt.rt.jvm_classes.CLS_NULL_POINTER_EXCEPTION
-        }
-        "NumberFormatException" | "java.lang.NumberFormatException" => {
-            msg_s.contains("NumberFormatException")
-        }
-        "UnsupportedOperationException" | "java.lang.UnsupportedOperationException" => {
-            msg_s.contains("UnsupportedOperationException")
-                || cid == jolt.rt.jvm_classes.CLS_UNSUPPORTED_OPERATION_EXCEPTION
-        }
-        _ => {
-            let actual = throwable_class_name_for_comp(cid)
-            actual == cls_name
-                || actual.ends_with(".$cls_name")
-                || msg_s.starts_with(cls_name)
-                || msg_s.starts_with("$cls_name:")
-        }
+    let actual = throwable_class_name_for_comp(cid)
+    if actual == cls_name || actual.ends_with(".$cls_name") {
+        return true
     }
+    cid == jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION
+        && (msg_s.starts_with("$cls_name:") || msg_s == cls_name)
 }
 
 pub fn dispatch_compiler_host(
@@ -986,7 +974,7 @@ pub fn dispatch_compiler_host(
             let fname = jolt.vm.intern.get_str(vm.heap.intern.strings, args[1].as_string_id())
             let mreq = munge_name(fname)
             if args[0].is_nil() {
-                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "NullPointerException: Cannot read field \"$mreq\" because target is null", nil_v))
+                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "Cannot read field \"$mreq\" because target is null", nil_v))
             }
             if args[0].is_obj() {
                 let u = args[0].as_obj_id().to_u64()
@@ -1127,7 +1115,9 @@ pub fn dispatch_compiler_host(
                     }
                 }
             }
-            if is_std_type_runtime_method(mname) {
+            if is_std_type_runtime_method(mname)
+                || (tid.to_u64() < vm.env.types.len() && vm.env.types[tid.to_u64()].ns_name == "__jolt.rt")
+            {
                 return .Ok(jolt.vm.value.JVal.not_found())
             }
             let cls = val_jvm_class_name(vm, args[0])
@@ -1138,7 +1128,7 @@ pub fn dispatch_compiler_host(
         }
         "jolt.comp/coerce-long-param" => {
             if args.is_empty() || args[0].is_nil() {
-                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "NullPointerException: Cannot invoke \"java.lang.Number.longValue()\" because \"x\" is null", nil_v))
+                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "Cannot invoke \"java.lang.Number.longValue()\" because \"x\" is null", nil_v))
             }
             match jolt.vm.ops.cast_long(mut vm.heap, args[0]) {
                 .Ok(lv) => .Ok(lv)
@@ -1150,11 +1140,11 @@ pub fn dispatch_compiler_host(
         }
         "jolt.comp/coerce-long-return" => {
             if args.is_empty() || args[0].is_nil() {
-                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "NullPointerException: Cannot invoke \"java.lang.Number.longValue()\" because return value is null", nil_v))
+                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "Cannot invoke \"java.lang.Number.longValue()\" because return value is null", nil_v))
             }
             let v = args[0]
             if v.is_char() {
-                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ClassCastException: class java.lang.Character cannot be cast to class java.lang.Number", nil_v))
+                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "class java.lang.Character cannot be cast to class java.lang.Number", nil_v))
             }
             if jolt.vm.ops.as_i64_exact(vm.heap, v) is .Some(n) {
                 return .Ok(jolt.vm.ops.make_long(mut vm.heap, n))
@@ -1178,7 +1168,7 @@ pub fn dispatch_compiler_host(
         }
         "jolt.comp/coerce-double" => {
             if args.is_empty() || args[0].is_nil() {
-                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "NullPointerException: Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null", nil_v))
+                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null", nil_v))
             }
             match jolt.vm.ops.cast_double(mut vm.heap, args[0]) {
                 .Ok(dv) => .Ok(dv)
@@ -2212,30 +2202,22 @@ priv fn resolve_var_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, ns_opt: Option<st
 }
 
 priv fn resolve_jvm_class_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) -> Option<u32> {
-    match name {
-        "Object" | "java.lang.Object" => return .Some(jolt.vm.var_ns.CLASS_OBJECT)
-        "Throwable" | "java.lang.Throwable" => return .Some(jolt.vm.var_ns.CLASS_THROWABLE)
-        "Exception" | "java.lang.Exception" => return .Some(jolt.vm.var_ns.CLASS_EXCEPTION)
-        "RuntimeException" | "java.lang.RuntimeException" => return .Some(jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION)
-        "IllegalStateException" | "java.lang.IllegalStateException" => return .Some(jolt.vm.var_ns.CLASS_ILLEGAL_STATE)
-        "IllegalArgumentException" | "java.lang.IllegalArgumentException" => return .Some(jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT)
-        "ArithmeticException" | "java.lang.ArithmeticException" => return .Some(jolt.vm.var_ns.CLASS_ARITHMETIC)
-        "ClassCastException" | "java.lang.ClassCastException" => return .Some(jolt.vm.var_ns.CLASS_CLASS_CAST)
-        "IndexOutOfBoundsException" | "java.lang.IndexOutOfBoundsException" => return .Some(jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS)
-        "ArityException" | "clojure.lang.ArityException" => return .Some(jolt.vm.var_ns.CLASS_ARITY)
-        "ExceptionInfo" | "clojure.lang.ExceptionInfo" => return .Some(jolt.vm.var_ns.CLASS_EXCEPTION_INFO)
-        "AssertionError" | "java.lang.AssertionError" => return .Some(jolt.vm.var_ns.CLASS_ASSERTION_ERROR)
-        "Error" | "java.lang.Error" => return .Some(jolt.vm.var_ns.CLASS_ERROR)
-        "InterruptedException" | "java.lang.InterruptedException" => return .Some(jolt.vm.var_ns.CLASS_INTERRUPTED)
-        _ => ()
+    if jolt.vm.var_ns.resolve_builtin_class_id(name) is .Some(cid) {
+        return .Some(cid)
     }
     if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(cnid) {
         if env.namespaces[cnid.to_u64()].imports.get_view(name) is .Some(cid_v) {
             let cid = cid_v.to_owned()
-            if cid <= jolt.vm.var_ns.CLASS_INTERRUPTED
+            if cid < jolt.vm.var_ns.CLASS_SYSTEM_EXIT
                 || (cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE)
             {
                 return .Some(cid)
+            }
+            if cid >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+                let scid = cid - jolt.vm.var_ns.STD_JVM_IMPORT_BASE
+                if jolt.rt.jvm_classes.to_var_ns_throwable_id(scid) is .Some(vcid) {
+                    return .Some(vcid)
+                }
             }
         }
     }
@@ -5523,6 +5505,25 @@ priv fn compile_import_star(
             let sitems = jolt.comp.form.seq_items(vm.heap, item)
             if sitems.len() >= 2 && is_bare_sym(vm.heap, sitems[0], "quote") {
                 item = sitems[1]
+            }
+        }
+        // Package-grouped import list/vector: [java.lang.ref ReferenceQueue WeakReference]
+        if jolt.comp.form.is_vector(vm.heap, item) || jolt.comp.form.is_list(vm.heap, item) {
+            let gitems = jolt.comp.form.seq_items(vm.heap, item)
+            if gitems.len() >= 2 {
+                if jolt.comp.form.symbol_parts(vm.heap, gitems[0]) is .Some((.None, pkg)) {
+                    for gi in 1..gitems.len() {
+                        if jolt.comp.form.symbol_parts(vm.heap, gitems[gi]) is .Some((.None, cls_short)) {
+                            let fq = "$pkg.$cls_short"
+                            if resolve_jvm_class_id(vm.env, cs.exp.current_ns, fq) is .Some(cid) {
+                                vm.env.namespaces[ns_id.to_u64()].imports.insert(cls_short.clone(), cid)
+                            } else if jolt.rt.jvm_classes.std_class_id_by_name(fq) is .Some(scid) {
+                                vm.env.namespaces[ns_id.to_u64()].imports.insert(cls_short.clone(), jolt.vm.var_ns.STD_JVM_IMPORT_BASE + scid)
+                            }
+                        }
+                    }
+                    continue
+                }
             }
         }
         if jolt.comp.form.symbol_parts(vm.heap, item) is .Some((sn, nm)) {

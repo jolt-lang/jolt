@@ -5682,6 +5682,278 @@ priv fn is_realized_empty_seq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) ->
     }
 }
 
+priv fn streaming_hfn_is_supported(hid: u32) -> bool {
+    match hid {
+        HFN_CORE_ADD | HFN_CORE_SUB | HFN_CORE_MUL | HFN_CORE_MAX | HFN_CORE_MIN
+        | HFN_CORE_LT | HFN_CORE_LE | HFN_CORE_GT | HFN_CORE_GE
+        | HFN_CORE_EQ | HFN_CORE_NOT_EQ | HFN_CORE_NUM_EQ
+        | HFN_CORE_BIT_AND | HFN_CORE_BIT_OR | HFN_CORE_BIT_XOR => true
+        _ => false
+    }
+}
+
+enum StreamApplyStep {
+    Cont(jolt.vm.value.JVal)
+    Done(jolt.vm.value.JVal)
+    NeedRealize(jolt.vm.value.JVal)
+    Failed(jolt.vm.value.JVal)
+}
+
+priv fn streaming_hfn_step(
+    mut vm: Vm,
+    hid: u32,
+    acc: jolt.vm.value.JVal,
+    x: jolt.vm.value.JVal
+) -> StreamApplyStep {
+    let nil_v = jolt.vm.value.JVal.nil()
+    match hid {
+        HFN_CORE_ADD => {
+            if acc.is_fixnum() && x.is_fixnum() {
+                return .Cont(jolt.vm.ops.make_long(mut vm.heap, acc.as_fixnum() + x.as_fixnum()))
+            }
+            match jolt.vm.ops.add_checked(mut vm.heap, acc, x) {
+                .Ok(v) => .Cont(v)
+                .Err(m) => .Failed(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, nil_v))
+            }
+        }
+        HFN_CORE_SUB => {
+            if acc.is_fixnum() && x.is_fixnum() {
+                return .Cont(jolt.vm.ops.make_long(mut vm.heap, acc.as_fixnum() - x.as_fixnum()))
+            }
+            match jolt.vm.ops.sub_checked(mut vm.heap, acc, x) {
+                .Ok(v) => .Cont(v)
+                .Err(m) => .Failed(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, nil_v))
+            }
+        }
+        HFN_CORE_MUL => {
+            if acc.is_fixnum() && x.is_fixnum() {
+                let lx = acc.as_fixnum()
+                let rx = x.as_fixnum()
+                if lx == 0 || rx == 0 { return .Cont(jolt.vm.value.JVal.fixnum(0)) }
+                if lx >= -8388608 && lx <= 8388607 && rx >= -8388608 && rx <= 8388607 {
+                    return .Cont(jolt.vm.value.JVal.fixnum(lx * rx))
+                }
+            }
+            match jolt.vm.ops.mul_checked(mut vm.heap, acc, x) {
+                .Ok(v) => .Cont(v)
+                .Err(m) => .Failed(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, nil_v))
+            }
+        }
+        HFN_CORE_MAX | HFN_CORE_MIN => {
+            if jolt.vm.ops.as_floating_f64(vm.heap, acc) is .Some(af) { if af.is_nan() { return .Cont(acc) } }
+            if jolt.vm.ops.as_floating_f64(vm.heap, x) is .Some(xf) { if xf.is_nan() { return .Cont(x) } }
+            let cmp = match jolt.vm.ops.compare_vals(vm.heap, acc, x) {
+                .Ok(c) => c
+                .Err(m) => return .Failed(make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, m, nil_v))
+            }
+            let keep_acc = if hid == HFN_CORE_MAX { cmp >= 0 } else { cmp <= 0 }
+            .Cont(if keep_acc { acc } else { x })
+        }
+        HFN_CORE_LT | HFN_CORE_LE | HFN_CORE_GT | HFN_CORE_GE => {
+            if jolt.vm.ops.as_floating_f64(vm.heap, acc) is .Some(af) {
+                if af.is_nan() { return .Done(jolt.vm.value.JVal.false_val()) }
+            }
+            if jolt.vm.ops.as_floating_f64(vm.heap, x) is .Some(xf) {
+                if xf.is_nan() { return .Done(jolt.vm.value.JVal.false_val()) }
+            }
+            let ok = if acc.is_fixnum() && x.is_fixnum() {
+                let lx = acc.as_fixnum()
+                let rx = x.as_fixnum()
+                match hid {
+                    HFN_CORE_LT => lx < rx
+                    HFN_CORE_LE => lx <= rx
+                    HFN_CORE_GT => lx > rx
+                    _ => lx >= rx
+                }
+            } else {
+                let cmp = match jolt.vm.ops.compare_vals(vm.heap, acc, x) {
+                    .Ok(c) => c
+                    .Err(m) => return .Failed(make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, m, nil_v))
+                }
+                match hid {
+                    HFN_CORE_LT => cmp < 0
+                    HFN_CORE_LE => cmp <= 0
+                    HFN_CORE_GT => cmp > 0
+                    _ => cmp >= 0
+                }
+            }
+            if !ok { .Done(jolt.vm.value.JVal.false_val()) } else { .Cont(x) }
+        }
+        HFN_CORE_EQ => {
+            match eval_equiv_lazy(mut vm, acc, x) {
+                .True => .Cont(x)
+                .False => .Done(jolt.vm.value.JVal.false_val())
+                .NeedRealize(lz) => .NeedRealize(lz)
+            }
+        }
+        HFN_CORE_NOT_EQ => {
+            match eval_equiv_lazy(mut vm, acc, x) {
+                .True => .Cont(x)
+                .False => .Done(jolt.vm.value.JVal.true_val())
+                .NeedRealize(lz) => .NeedRealize(lz)
+            }
+        }
+        HFN_CORE_NUM_EQ => {
+            if !jolt.vm.ops.num_equiv(vm.heap, acc, x) {
+                .Done(jolt.vm.value.JVal.false_val())
+            } else {
+                .Cont(x)
+            }
+        }
+        HFN_CORE_BIT_AND => {
+            if jolt.vm.ops.as_i64_exact(vm.heap, acc) is .Some(a) && jolt.vm.ops.as_i64_exact(vm.heap, x) is .Some(b) {
+                .Cont(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.bit_and(a, b)))
+            } else {
+                .Failed(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "bit-and expects integers", nil_v))
+            }
+        }
+        HFN_CORE_BIT_OR => {
+            if jolt.vm.ops.as_i64_exact(vm.heap, acc) is .Some(a) && jolt.vm.ops.as_i64_exact(vm.heap, x) is .Some(b) {
+                .Cont(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.bit_or(a, b)))
+            } else {
+                .Failed(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "bit-or expects integers", nil_v))
+            }
+        }
+        _ => {
+            if jolt.vm.ops.as_i64_exact(vm.heap, acc) is .Some(a) && jolt.vm.ops.as_i64_exact(vm.heap, x) is .Some(b) {
+                .Cont(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.bit_xor(a, b)))
+            } else {
+                .Failed(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "bit-xor expects integers", nil_v))
+            }
+        }
+    }
+}
+
+priv fn streaming_hfn_finish(hid: u32, count: u64, acc: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    match hid {
+        HFN_CORE_LT | HFN_CORE_LE | HFN_CORE_GT | HFN_CORE_GE
+        | HFN_CORE_EQ | HFN_CORE_NUM_EQ => jolt.vm.value.JVal.true_val()
+        HFN_CORE_NOT_EQ => jolt.vm.value.JVal.false_val()
+        HFN_CORE_SUB => if count == 1u64 { acc } else { acc }
+        _ => acc
+    }
+}
+
+priv fn finish_streaming_apply(mut vm: Vm, slot: u32, ret_reg: u16, val: jolt.vm.value.JVal) -> DispatchResult {
+    let su = slot.to_u64()
+    let fidx = vm.fibers[su].frames.len() - 1
+    let abs_r = vm.fibers[su].frames[fidx].base.to_u64() + ret_reg.to_u64()
+    jolt.vm.stack.ensure_regs(mut vm.fibers[su], abs_r + 1)
+    vm.fibers[su].regs[abs_r] = val
+    .Continue
+}
+
+priv fn exec_streaming_host_fn_apply(
+    mut vm: Vm,
+    slot: u32,
+    hid: u32,
+    fixed_args: [jolt.vm.value.JVal],
+    tail_seq: jolt.vm.value.JVal,
+    ret_reg: u16,
+    cur_pc: u32
+) -> Option<DispatchResult> {
+    if !streaming_hfn_is_supported(hid) { return .None }
+    let has_any = !fixed_args.is_empty()
+    let acc = jolt.vm.value.JVal.nil()
+    let count: u64 = 0u64
+
+    if has_any {
+        acc = fixed_args[0]
+        count = 1u64
+        for i in 1..fixed_args.len() {
+            match streaming_hfn_step(mut vm, hid, acc, fixed_args[i]) {
+                .Cont(v) => { acc = v; count += 1u64 }
+                .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
+                .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+                .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
+            }
+        }
+    }
+
+    let cur = fast_lazy_unwrap(vm.heap, tail_seq)
+    while !is_realized_empty_seq(vm.heap, cur) {
+        if cur.is_obj() {
+            let cu = cur.as_obj_id().to_u64()
+            if cu < vm.heap.objs.len() && vm.heap.objs[cu].alive {
+                if vm.heap.objs[cu].obj is .LazySeq { thunk, .. } {
+                    if !thunk.is_nil() {
+                        return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, cur))
+                    }
+                }
+                if vm.heap.objs[cu].obj is .Range { is_long, cur_i64, end_i64, step_i64, .. } {
+                    if is_long {
+                        let rcur = cur_i64
+                        while (step_i64 > 0 && rcur < end_i64) || (step_i64 < 0 && rcur > end_i64) {
+                            let rv = jolt.vm.ops.make_long(mut vm.heap, rcur)
+                            if count == 0u64 {
+                                acc = rv
+                                count = 1u64
+                            } else {
+                                match streaming_hfn_step(mut vm, hid, acc, rv) {
+                                    .Cont(v) => { acc = v; count += 1u64 }
+                                    .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
+                                    .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+                                    .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
+                                }
+                            }
+                            rcur += step_i64
+                        }
+                        cur = jolt.vm.value.JVal.nil()
+                        break
+                    }
+                }
+                if vm.heap.objs[cu].obj is .Vector { .. } | .SubVec { .. } {
+                    let vn = jolt.vm.ops.coll_count(vm.heap, cur)
+                    for vi in 0..vn {
+                        let el = jolt.vm.ops.coll_nth(vm.heap, cur, vi).ok() ?? jolt.vm.value.JVal.nil()
+                        if count == 0u64 {
+                            acc = el
+                            count = 1u64
+                        } else {
+                            match streaming_hfn_step(mut vm, hid, acc, el) {
+                                .Cont(v) => { acc = v; count += 1u64 }
+                                .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
+                                .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+                                .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
+                            }
+                        }
+                    }
+                    cur = jolt.vm.value.JVal.nil()
+                    break
+                }
+            }
+        }
+        let sv = vm_record_seq_val(mut vm, cur)
+        let el = jolt.vm.ops.seq_first(mut vm.heap, sv)
+        if count == 0u64 {
+            acc = el
+            count = 1u64
+        } else {
+            match streaming_hfn_step(mut vm, hid, acc, el) {
+                .Cont(v) => { acc = v; count += 1u64 }
+                .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
+                .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+                .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
+            }
+        }
+        cur = fast_lazy_unwrap(vm.heap, jolt.vm.ops.seq_rest(mut vm.heap, sv))
+    }
+
+    if count == 0u64 {
+        return .None
+    }
+    if count == 1u64 && hid == HFN_CORE_SUB {
+        return match jolt.vm.ops.neg_checked(mut vm.heap, acc) {
+            .Ok(v) => .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
+            .Err(m) => .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
+        }
+    }
+    if count == 1u64 && (hid == HFN_CORE_BIT_AND || hid == HFN_CORE_BIT_OR || hid == HFN_CORE_BIT_XOR) {
+        return .None
+    }
+    .Some(finish_streaming_apply(mut vm, slot, ret_reg, streaming_hfn_finish(hid, count, acc)))
+}
+
 priv fn exec_apply_op(
     mut vm: Vm,
     slot: u32,
@@ -5707,6 +5979,12 @@ priv fn exec_apply_op(
             return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Attempting to call unbound fn: $vn", nil_v))
         }
         callee = rv
+    }
+
+    if callee.is_host_fn() {
+        if exec_streaming_host_fn_apply(mut vm, slot, callee.as_host_fn_id(), fixed_args, tail_seq, ret_reg, cur_pc) is .Some(res) {
+            return move res
+        }
     }
 
     // Lazy variadic rest optimization matching Clojure RestFn.applyTo boundedLength(P - fixed).
@@ -5776,7 +6054,7 @@ priv fn exec_apply_op(
     let args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fixed_args.len())
     for a in fixed_args { args.push(a) }
     let tail_items = jolt.vm.ops.seq_to_vec_alloc(mut vm.heap, fast_lazy_unwrap(vm.heap, tail_seq))
-    if args.len() + tail_items.len() > 65535 {
+    if !callee.is_host_fn() && args.len() + tail_items.len() > 65535 {
         return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Too many arguments passed to apply", nil_v))
     }
     for item in tail_items {

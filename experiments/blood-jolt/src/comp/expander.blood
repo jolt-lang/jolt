@@ -2311,10 +2311,15 @@ priv fn invoke_macro_with(
     for i in 0..args.len() {
         jolt.vm.heap.push_root(mut vm.heap, args[i])
     }
+    let caller_bf = if saved_cur != jolt.vm.value.NO_ID && saved_cur.to_u64() < vm.fibers.len() {
+        vm.fibers[saved_cur.to_u64()].binding_frame_obj
+    } else {
+        jolt.vm.value.NO_ID
+    }
     let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
         mut vm,
         cur_ns_id,
-        jolt.vm.value.NO_ID,
+        caller_bf,
         0u32,
         1u64,
         true

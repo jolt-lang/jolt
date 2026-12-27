@@ -320,6 +320,15 @@ pub const CLS_CONSUMER: u32 = 289
 pub const CLS_SUPPLIER: u32 = 290
 pub const CLS_CONCURRENT_HASH_MAP: u32 = 291
 pub const CLS_MULTI_FN: u32 = 292
+// Phase 6B-4 extensions
+pub const CLS_REJECTED_EXECUTION_EXCEPTION: u32 = 293
+pub const CLS_STRING_TOKENIZER: u32 = 294
+pub const CLS_COPY_OPTION: u32 = 295
+pub const CLS_STANDARD_COPY_OPTION: u32 = 296
+pub const CLS_DIRECTORY_STREAM: u32 = 297
+pub const CLS_NO_SUCH_FILE_EXCEPTION: u32 = 298
+pub const CLS_VAR_UNBOUND: u32 = 299
+pub const CLS_VAR_TBOX: u32 = 300
 
 pub struct ClassDesc {
     pub id: u32
@@ -762,6 +771,15 @@ pub fn ClassRegistry.new() -> ClassRegistry {
     reg_pre(mut reg, CLS_SUPPLIER, "java.util.function.Supplier", true, [CLS_OBJECT])
     reg_pre(mut reg, CLS_CONCURRENT_HASH_MAP, "java.util.concurrent.ConcurrentHashMap", false, [CLS_OBJECT, CLS_MAP, CLS_SERIALIZABLE])
     reg_pre(mut reg, CLS_MULTI_FN, "clojure.lang.MultiFn", false, [CLS_OBJECT, CLS_IFN, CLS_IREFERENCE])
+    // Phase 6B-4 extensions
+    reg_pre(mut reg, CLS_REJECTED_EXECUTION_EXCEPTION, "java.util.concurrent.RejectedExecutionException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_STRING_TOKENIZER, "java.util.StringTokenizer", false, [CLS_OBJECT, CLS_ITERATOR])
+    reg_pre(mut reg, CLS_COPY_OPTION, "java.nio.file.CopyOption", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_STANDARD_COPY_OPTION, "java.nio.file.StandardCopyOption", false, [CLS_OBJECT, CLS_COPY_OPTION])
+    reg_pre(mut reg, CLS_DIRECTORY_STREAM, "java.nio.file.DirectoryStream", true, [CLS_OBJECT, CLS_CLOSEABLE])
+    reg_pre(mut reg, CLS_NO_SUCH_FILE_EXCEPTION, "java.nio.file.NoSuchFileException", false, [CLS_IO_EXCEPTION])
+    reg_pre(mut reg, CLS_VAR_UNBOUND, "clojure.lang.Var$$Unbound", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_VAR_TBOX, "clojure.lang.Var$$TBox", false, [CLS_OBJECT])
 
     // Patch ancestry of pre-registered classes/interfaces (NOTE: ISeq does NOT extend Sequential!)
     add_parent_with_ancestors(mut reg, CLS_THREAD, CLS_RUNNABLE)
@@ -1303,6 +1321,14 @@ pub fn std_class_fqcn_by_id(id: u32) -> Option<str> {
         CLS_SUPPLIER => .Some("java.util.function.Supplier")
         CLS_CONCURRENT_HASH_MAP => .Some("java.util.concurrent.ConcurrentHashMap")
         CLS_MULTI_FN => .Some("clojure.lang.MultiFn")
+        CLS_REJECTED_EXECUTION_EXCEPTION => .Some("java.util.concurrent.RejectedExecutionException")
+        CLS_STRING_TOKENIZER => .Some("java.util.StringTokenizer")
+        CLS_COPY_OPTION => .Some("java.nio.file.CopyOption")
+        CLS_STANDARD_COPY_OPTION => .Some("java.nio.file.StandardCopyOption")
+        CLS_DIRECTORY_STREAM => .Some("java.nio.file.DirectoryStream")
+        CLS_NO_SUCH_FILE_EXCEPTION => .Some("java.nio.file.NoSuchFileException")
+        CLS_VAR_UNBOUND => .Some("clojure.lang.Var$$Unbound")
+        CLS_VAR_TBOX => .Some("clojure.lang.Var$$TBox")
         _ => .None
     }
 }
@@ -1602,6 +1628,14 @@ pub fn std_class_id_by_name(name: str) -> Option<u32> {
         "java.util.function.Supplier" => .Some(CLS_SUPPLIER)
         "java.util.concurrent.ConcurrentHashMap" => .Some(CLS_CONCURRENT_HASH_MAP)
         "MultiFn" | "clojure.lang.MultiFn" => .Some(CLS_MULTI_FN)
+        "RejectedExecutionException" | "java.util.concurrent.RejectedExecutionException" => .Some(CLS_REJECTED_EXECUTION_EXCEPTION)
+        "java.util.StringTokenizer" => .Some(CLS_STRING_TOKENIZER)
+        "java.nio.file.CopyOption" => .Some(CLS_COPY_OPTION)
+        "java.nio.file.StandardCopyOption" => .Some(CLS_STANDARD_COPY_OPTION)
+        "java.nio.file.DirectoryStream" => .Some(CLS_DIRECTORY_STREAM)
+        "NoSuchFileException" | "java.nio.file.NoSuchFileException" => .Some(CLS_NO_SUCH_FILE_EXCEPTION)
+        "clojure.lang.Var$$Unbound" => .Some(CLS_VAR_UNBOUND)
+        "clojure.lang.Var$$TBox" => .Some(CLS_VAR_TBOX)
         _ => .None
     }
 }
@@ -1669,6 +1703,8 @@ pub fn from_var_ns_throwable_id(vm_cid: u32) -> u32 {
         jolt.vm.var_ns.CLASS_OUT_OF_MEMORY_ERROR => CLS_OUT_OF_MEMORY_ERROR
         jolt.vm.var_ns.CLASS_NO_SUCH_METHOD_ERROR => CLS_NO_SUCH_METHOD_ERROR
         jolt.vm.var_ns.CLASS_NO_SUCH_FIELD_ERROR => CLS_NO_SUCH_FIELD_ERROR
+        jolt.vm.var_ns.CLASS_REJECTED_EXECUTION => CLS_REJECTED_EXECUTION_EXCEPTION
+        jolt.vm.var_ns.CLASS_NO_SUCH_FILE => CLS_NO_SUCH_FILE_EXCEPTION
         _ => if vm_cid >= CLS_THROWABLE { vm_cid } else { CLS_RUNTIME_EXCEPTION }
     }
 }
@@ -1728,6 +1764,8 @@ pub fn to_var_ns_throwable_id(cls_id: u32) -> Option<u32> {
         CLS_OUT_OF_MEMORY_ERROR => .Some(jolt.vm.var_ns.CLASS_OUT_OF_MEMORY_ERROR)
         CLS_NO_SUCH_METHOD_ERROR => .Some(jolt.vm.var_ns.CLASS_NO_SUCH_METHOD_ERROR)
         CLS_NO_SUCH_FIELD_ERROR => .Some(jolt.vm.var_ns.CLASS_NO_SUCH_FIELD_ERROR)
+        CLS_REJECTED_EXECUTION_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_REJECTED_EXECUTION)
+        CLS_NO_SUCH_FILE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_NO_SUCH_FILE)
         _ => .None
     }
 }
