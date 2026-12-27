@@ -11,6 +11,7 @@ namespace jolt.rt.regex
 const FLAG_I: u8 = 1
 const FLAG_M: u8 = 2
 const FLAG_S: u8 = 4
+const FLAG_X: u8 = 8
 
 // ============================================================================
 // Compiled pattern cache & match result structures
@@ -190,8 +191,11 @@ priv struct GroupModState {
 }
 
 priv fn push_mod_open(mut out: std.bytes.Bytes, base_flags: u8, cur_flags: u8) -> bool {
-    let to_enable = cur_flags & (0xffu8 ^ base_flags)
-    let to_disable = base_flags & (0xffu8 ^ cur_flags)
+    let mask: u8 = FLAG_I | FLAG_M | FLAG_S
+    let bf = base_flags & mask
+    let cf = cur_flags & mask
+    let to_enable = cf & (0xffu8 ^ bf)
+    let to_disable = bf & (0xffu8 ^ cf)
     if to_enable == 0u8 && to_disable == 0u8 {
         return false
     }
@@ -257,7 +261,8 @@ priv fn parse_java_flag_bits(
             'i' => FLAG_I
             'm' => FLAG_M
             's' => FLAG_S
-            'u' | 'U' | 'd' | 'x' => 0u8
+            'x' => FLAG_X
+            'u' | 'U' | 'd' => 0u8
             _ => return .Err("Invalid inline regex flag")
         }
         if bit != 0u8 {
@@ -273,6 +278,440 @@ priv fn parse_java_flag_bits(
     .Ok((enable, disable))
 }
 
+priv fn is_x_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0cu8 || b == 0x0bu8
+}
+
+priv fn push_cp_escape(mut out: std.bytes.Bytes, cp: u32) {
+    if cp == '\\' || cp == ']' || cp == '-' || cp == '^' || cp == '[' {
+        out.push_byte('\\')
+        out.push_byte(cp.to_u8())
+    } else if cp >= 0x20u32 && cp <= 0x7eu32 {
+        out.push_byte(cp.to_u8())
+    } else {
+        out.push_str("\\u{")
+        let hex: [u8] = "0123456789abcdef"
+        let started = false
+        for s in 0..8 {
+            let sh = ((7 - s) * 4).to_u32()
+            let nib = ((cp >> sh) & 0xfu32).to_u64()
+            if nib != 0 || started || s == 7 {
+                out.push_byte(hex[nib])
+                started = true
+            }
+        }
+        out.push_byte('}')
+    }
+}
+
+priv fn push_ranges_body(mut out: std.bytes.Bytes, ranges: [(u32, u32)]) {
+    for i in 0..ranges.len() {
+        let lo = ranges[i].0
+        let hi = ranges[i].1
+        push_cp_escape(mut out, lo)
+        if hi > lo {
+            out.push_byte('-')
+            push_cp_escape(mut out, hi)
+        }
+    }
+}
+
+priv fn complement_ranges(ranges: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let next: u32 = 0u32
+    for i in 0..ranges.len() {
+        let lo = ranges[i].0
+        let hi = ranges[i].1
+        if lo > next {
+            out.push((next, lo - 1u32))
+        }
+        if hi >= 0x10_ffffu32 {
+            return move out
+        }
+        if hi + 1u32 > next {
+            next = hi + 1u32
+        }
+    }
+    if next <= 0x10_ffffu32 {
+        out.push((next, 0x10_ffffu32))
+    }
+    move out
+}
+
+priv fn push_codepoint_ranges(
+    mut out: std.bytes.Bytes,
+    ranges: [(u32, u32)],
+    invert: bool,
+    in_class: bool
+) {
+    if !in_class {
+        out.push_byte('[')
+        if invert {
+            out.push_byte('^')
+        }
+        push_ranges_body(mut out, ranges)
+        out.push_byte(']')
+    } else if !invert {
+        push_ranges_body(mut out, ranges)
+    } else {
+        let comp = complement_ranges(ranges)
+        push_ranges_body(mut out, comp.view_of())
+    }
+}
+
+priv fn prop_find_idx(
+    key: [u8],
+    allow_bin: bool,
+    allow_cat: bool,
+    allow_script: bool,
+    allow_scx: bool
+) -> Option<u64> {
+    let pcount = bbp.tables.regexp_properties.PROPERTY_COUNT
+    for idx in 0..pcount {
+        let g = bbp.tables.regexp_properties.property_group(idx)
+        let ok = match g {
+            .Binary => allow_bin
+            .Category => allow_cat
+            .Script => allow_script
+            .ScriptExtensions => allow_scx
+        }
+        if !ok { continue }
+        if bbp.tables.regexp_properties.property_aliases_eq_at(idx, key) {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn prop_canonical_alias(idx: u64) -> str {
+    let (start, end) = bbp.tables.regexp_properties.property_alias_range(idx)
+    let buf = std.bytes.Bytes.new()
+    let pos = start
+    while pos < end && bbp.tables.regexp_properties.PROPERTY_ALIAS_BYTES[pos] != ',' {
+        buf.push_byte(bbp.tables.regexp_properties.PROPERTY_ALIAS_BYTES[pos])
+        pos += 1
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn append_prop_ranges(idx: u64, mut out: Vec<(u32, u32)>) {
+    let r_start = bbp.tables.regexp_properties.PROPERTY_STARTS[idx]
+    let r_count = bbp.tables.regexp_properties.PROPERTY_COUNTS[idx]
+    let pair_count = (r_count / 2).to_u64()
+    for i in 0..pair_count {
+        let j = r_start.to_u64() + 2 * i
+        let lo = bbp.tables.regexp_properties.RANGES[j]
+        let hi = bbp.tables.regexp_properties.RANGES[j + 1]
+        out.push((lo, hi))
+    }
+}
+
+priv fn merge_sorted_ranges(move ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if ranges.len() <= 1 {
+        return move ranges
+    }
+    ranges.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    }
+    let out: Vec<(u32, u32)> = [ranges[0]]
+    for i in 1..ranges.len() {
+        let cur = ranges[i]
+        let last_i = out.len() - 1
+        let prev = out[last_i]
+        if cur.0 <= prev.1 || (prev.1 < 0x10_ffffu32 && cur.0 == prev.1 + 1u32) {
+            if cur.1 > prev.1 {
+                out[last_i] = (prev.0, cur.1)
+            }
+        } else {
+            out.push(cur)
+        }
+    }
+    move out
+}
+
+priv fn emit_union_props(
+    mut out: std.bytes.Bytes,
+    p1: str,
+    p2: str,
+    invert: bool,
+    in_class: bool
+) {
+    if !in_class {
+        if invert {
+            out.push_str("[^\\p{$p1}\\p{$p2}]")
+        } else {
+            out.push_str("[\\p{$p1}\\p{$p2}]")
+        }
+    } else if !invert {
+        out.push_str("\\p{$p1}\\p{$p2}")
+    } else {
+        let raw: Vec<(u32, u32)> = []
+        let b1: [u8] = p1
+        let b2: [u8] = p2
+        if prop_find_idx(b1, true, true, false, false) is .Some(i1) {
+            append_prop_ranges(i1, mut raw)
+        }
+        if prop_find_idx(b2, true, true, false, false) is .Some(i2) {
+            append_prop_ranges(i2, mut raw)
+        }
+        let merged = merge_sorted_ranges(move raw)
+        let comp = complement_ranges(merged.view_of())
+        push_ranges_body(mut out, comp.view_of())
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn emit_bbp_prop(mut out: std.bytes.Bytes, prop_expr: str, invert: bool) {
+    if invert {
+        out.push_str("\\P{$prop_expr}")
+    } else {
+        out.push_str("\\p{$prop_expr}")
+    }
+}
+
+priv fn translate_unicode_property(
+    bs: [u8],
+    i: u64,
+    in_class: bool,
+    comments_mode: bool,
+    mut out: std.bytes.Bytes
+) -> Result<u64, str> {
+    let n = bs.len()
+    let invert = bs[i + 1] == 'P'
+    let pos = i + 2
+    if pos >= n {
+        return .Err("PatternSyntaxException: Expected character family")
+    }
+    if bs[pos] != '{' {
+        let ch = bs[pos]
+        if ch == 'L' || ch == 'M' || ch == 'N' || ch == 'P' || ch == 'S' || ch == 'Z' || ch == 'C' {
+            out.push_str(if invert { "\\P{" } else { "\\p{" })
+            out.push_byte(ch)
+            out.push_byte('}')
+            return .Ok(pos + 1)
+        }
+        return .Err("PatternSyntaxException: Unknown character property")
+    }
+    pos += 1
+    let name_buf = std.bytes.Bytes.new()
+    let found_close = false
+    while pos < n {
+        let c = bs[pos]
+        if c == '}' {
+            found_close = true
+            pos += 1
+            break
+        }
+        if is_x_ws(c) {
+            if comments_mode {
+                pos += 1
+                continue
+            }
+            return .Err("PatternSyntaxException: Invalid Unicode property escape")
+        }
+        if c >= 0x80u8 {
+            return .Err("PatternSyntaxException: Invalid Unicode property escape")
+        }
+        name_buf.push_byte(c)
+        pos += 1
+    }
+    if !found_close {
+        return .Err("PatternSyntaxException: Unterminated Unicode property escape")
+    }
+    let name = name_buf.to_str() ?? ""
+    if name.is_empty() {
+        return .Err("PatternSyntaxException: Empty Unicode property escape")
+    }
+    // key=value form (case-insensitive key, case-sensitive value)
+    let nb: [u8] = name
+    if std.bytes.find_byte_opt(nb, '=') is .Some(eq_pos) {
+        let key_v: view str = name[0..eq_pos]
+        let val_v: view str = name[(eq_pos + 1)..name.len()]
+        let key_low = ascii_lower_str(key_v.to_owned())
+        let val_s = val_v.to_owned()
+        let val_b: [u8] = val_s
+        if key_low == "gc" || key_low == "general_category" {
+            if prop_find_idx(val_b, false, true, false, false).is_some() {
+                emit_bbp_prop(mut out, "gc=$val_s", invert)
+                return .Ok(pos)
+            }
+            return .Err("PatternSyntaxException: Unknown Unicode property: $name")
+        }
+        if key_low == "sc" || key_low == "script" {
+            if prop_find_idx(val_b, false, false, true, false).is_some() {
+                emit_bbp_prop(mut out, "sc=$val_s", invert)
+                return .Ok(pos)
+            }
+            return .Err("PatternSyntaxException: Unknown Unicode property: $name")
+        }
+        if key_low == "scx" || key_low == "script_extensions" {
+            if prop_find_idx(val_b, false, false, false, true).is_some() {
+                emit_bbp_prop(mut out, "scx=$val_s", invert)
+                return .Ok(pos)
+            }
+            return .Err("PatternSyntaxException: Unknown Unicode property: $name")
+        }
+        return .Err("PatternSyntaxException: Unknown Unicode property: $name")
+    }
+    // ASCII POSIX classes (Java Pattern defaults to ASCII)
+    match name {
+        "Lower" => {
+            push_codepoint_ranges(mut out, [(0x61u32, 0x7au32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "Upper" => {
+            push_codepoint_ranges(mut out, [(0x41u32, 0x5au32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "ASCII" => {
+            push_codepoint_ranges(mut out, [(0x00u32, 0x7fu32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "Alpha" => {
+            push_codepoint_ranges(mut out, [(0x41u32, 0x5au32), (0x61u32, 0x7au32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "Digit" => {
+            push_codepoint_ranges(mut out, [(0x30u32, 0x39u32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "Alnum" => {
+            push_codepoint_ranges(mut out, [(0x30u32, 0x39u32), (0x41u32, 0x5au32), (0x61u32, 0x7au32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "Punct" => {
+            push_codepoint_ranges(mut out, [(0x21u32, 0x2fu32), (0x3au32, 0x40u32), (0x5bu32, 0x60u32), (0x7bu32, 0x7eu32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "Graph" => {
+            push_codepoint_ranges(mut out, [(0x21u32, 0x7eu32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "Print" => {
+            push_codepoint_ranges(mut out, [(0x20u32, 0x7eu32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "Blank" => {
+            push_codepoint_ranges(mut out, [(0x09u32, 0x09u32), (0x20u32, 0x20u32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "Cntrl" => {
+            push_codepoint_ranges(mut out, [(0x00u32, 0x1fu32), (0x7fu32, 0x7fu32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "XDigit" => {
+            push_codepoint_ranges(mut out, [(0x30u32, 0x39u32), (0x41u32, 0x46u32), (0x61u32, 0x66u32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "Space" => {
+            push_codepoint_ranges(mut out, [(0x09u32, 0x0du32), (0x20u32, 0x20u32)], invert, in_class)
+            return .Ok(pos)
+        }
+        // java.lang.Character predicate classes
+        "javaLowerCase" => {
+            emit_bbp_prop(mut out, "Lowercase", invert)
+            return .Ok(pos)
+        }
+        "javaUpperCase" => {
+            emit_bbp_prop(mut out, "Uppercase", invert)
+            return .Ok(pos)
+        }
+        "javaWhitespace" => {
+            push_codepoint_ranges(mut out, [
+                (0x09u32, 0x0du32), (0x1cu32, 0x1fu32), (0x20u32, 0x20u32),
+                (0x1680u32, 0x1680u32), (0x2000u32, 0x2006u32), (0x2008u32, 0x200au32),
+                (0x2028u32, 0x2029u32), (0x205fu32, 0x205fu32), (0x3000u32, 0x3000u32)
+            ], invert, in_class)
+            return .Ok(pos)
+        }
+        "javaMirrored" => {
+            emit_bbp_prop(mut out, "Bidi_Mirrored", invert)
+            return .Ok(pos)
+        }
+        "javaDigit" => {
+            emit_bbp_prop(mut out, "Nd", invert)
+            return .Ok(pos)
+        }
+        "javaLetter" => {
+            emit_bbp_prop(mut out, "L", invert)
+            return .Ok(pos)
+        }
+        "javaLetterOrDigit" => {
+            emit_union_props(mut out, "L", "Nd", invert, in_class)
+            return .Ok(pos)
+        }
+        "javaSpaceChar" => {
+            emit_bbp_prop(mut out, "Z", invert)
+            return .Ok(pos)
+        }
+        "javaTitleCase" => {
+            emit_bbp_prop(mut out, "Lt", invert)
+            return .Ok(pos)
+        }
+        "javaISOControl" => {
+            push_codepoint_ranges(mut out, [(0x00u32, 0x1fu32), (0x7fu32, 0x9fu32)], invert, in_class)
+            return .Ok(pos)
+        }
+        "javaAlphabetic" => {
+            emit_bbp_prop(mut out, "Alphabetic", invert)
+            return .Ok(pos)
+        }
+        "javaIdeographic" => {
+            emit_bbp_prop(mut out, "Ideographic", invert)
+            return .Ok(pos)
+        }
+        "javaDefined" => {
+            emit_bbp_prop(mut out, "Cn", !invert)
+            return .Ok(pos)
+        }
+        _ => ()
+    }
+    // Is<Name> prefix (including Java IsHex_Digit = Nd U Hex_Digit)
+    if name.starts_with("Is") && name.len() > 2 {
+        let rest_v: view str = name[2..name.len()]
+        let rest = rest_v.to_owned()
+        let rest_low = ascii_lower_str(rest)
+        if rest_low == "hex_digit" || rest_low == "hexdigit" {
+            emit_union_props(mut out, "Nd", "Hex_Digit", invert, in_class)
+            return .Ok(pos)
+        }
+        let rest_b: [u8] = rest
+        if prop_find_idx(rest_b, true, true, true, false) is .Some(idx) {
+            let g = bbp.tables.regexp_properties.property_group(idx)
+            let canon = prop_canonical_alias(idx)
+            if g is .Script {
+                emit_bbp_prop(mut out, "sc=$canon", invert)
+            } else {
+                emit_bbp_prop(mut out, canon, invert)
+            }
+            return .Ok(pos)
+        }
+        return .Err("PatternSyntaxException: Unknown Unicode property: $name")
+    }
+    // Direct Binary/Category property name lookup
+    if prop_find_idx(nb, true, true, false, false).is_some() {
+        emit_bbp_prop(mut out, name, invert)
+        return .Ok(pos)
+    }
+    .Err("PatternSyntaxException: Unknown Unicode property: $name")
+}
+
 priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
     let bs: [u8] = pattern
     let n = bs.len()
@@ -282,6 +721,7 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
     ]
     let in_class = false
     let class_start_pos: u64 = 0
+    let after_class_shorthand = false
     let i: u64 = 0
     while i < n {
         let b = bs[i]
@@ -293,6 +733,7 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
             let next = bs[i + 1]
             // \Q...\E literal quoting
             if next == 'Q' {
+                after_class_shorthand = false
                 i += 2
                 while i < n {
                     if bs[i] == '\\' && i + 1 < n && bs[i + 1] == 'E' {
@@ -308,8 +749,11 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
                 i += 2
                 continue
             }
+            if in_class && (next == 'b' || next == 'R') {
+                return .Err("PatternSyntaxException: Illegal escape inside character class")
+            }
             if !in_class {
-                // Java anchors \A, \z, \Z
+                // Java anchors \A, \z, \Z and linebreak \R
                 if next == 'A' {
                     out.push_str("(?-m:^)")
                     i += 2
@@ -325,34 +769,50 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
                     i += 2
                     continue
                 }
+                if next == 'R' {
+                    out.push_str("(?:\\r\\n|[\\n\\x0b\\f\\r\\x85\\u2028\\u2029])")
+                    i += 2
+                    continue
+                }
             }
             if next == 'a' {
+                after_class_shorthand = false
                 out.push_str("\\x07")
                 i += 2
                 continue
             }
             if next == 'e' {
+                after_class_shorthand = false
                 out.push_str("\\x1b")
                 i += 2
                 continue
             }
+            if next == 'd' || next == 'D' || next == 'w' || next == 'W' || next == 's' || next == 'S' {
+                after_class_shorthand = in_class
+                out.push_byte('\\')
+                out.push_byte(next)
+                i += 2
+                continue
+            }
             // Standard escapes supported directly by BBP in unicode mode
-            if next == 'd' || next == 'D' || next == 'w' || next == 'W'
-                || next == 's' || next == 'S' || next == 'b' || next == 'B'
+            if next == 'b' || next == 'B'
                 || next == 'n' || next == 'r' || next == 't' || next == 'f'
                 || next == 'v' || next == '0' || next == 'c'
             {
+                after_class_shorthand = false
                 out.push_byte('\\')
                 out.push_byte(next)
                 i += 2
                 continue
             }
             if next == 'p' || next == 'P' {
-                out.push_byte('\\')
-                out.push_byte(next)
-                i += 2
+                let top_p = stack.len() - 1
+                let x_mode = (stack[top_p].cur_flags & FLAG_X) != 0u8
+                i = translate_unicode_property(bs, i, in_class, x_mode, mut out)?
+                after_class_shorthand = in_class
                 continue
             }
+            after_class_shorthand = false
             if next == 'x' {
                 // \xHH or \x{...}
                 if i + 2 < n && bs[i + 2] == '{' {
@@ -416,21 +876,44 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
             if b == ']' {
                 // In Java, a `]` immediately at class start (`[]a]` or `[^]a]`) is literal.
                 if i == class_start_pos {
+                    after_class_shorthand = false
                     out.push_str("\\]")
                     i += 1
                     continue
                 }
                 in_class = false
+                after_class_shorthand = false
                 out.push_byte(']')
                 i += 1
                 continue
             }
+            if b == '-' && after_class_shorthand {
+                after_class_shorthand = false
+                out.push_str("\\-")
+                i += 1
+                continue
+            }
+            after_class_shorthand = false
             out.push_byte(b)
             i += 1
             continue
         }
+        let top_x = stack.len() - 1
+        if (stack[top_x].cur_flags & FLAG_X) != 0u8 {
+            if is_x_ws(b) {
+                i += 1
+                continue
+            }
+            if b == '#' {
+                while i < n && bs[i] != '\n' {
+                    i += 1
+                }
+                continue
+            }
+        }
         if b == '[' {
             in_class = true
+            after_class_shorthand = false
             out.push_byte('[')
             i += 1
             if i < n && bs[i] == '^' {

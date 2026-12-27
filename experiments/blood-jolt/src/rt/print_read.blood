@@ -1339,61 +1339,36 @@ pub fn str_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
 // Exact decimal extraction & rounding for `format_str` (%f, %e, %E, %g, %G)
 // ============================================================================
 
-priv fn bigint_pow5(exp: u64) -> bbp.vm.integer.BigInt {
-    let result = jolt.vm.ops.bigint_from_i64(1)
-    let base = jolt.vm.ops.bigint_from_i64(5)
-    let e = exp
-    while e > 0 {
-        if (e & 1u64) != 0u64 {
-            let tmp = bbp.vm.integer.BigInt.zero()
-            bbp.vm.integer.multiply(mut tmp, result, base)
-            bbp.vm.integer.copy_from(mut result, tmp)
-        }
-        e >>= 1u64
-        if e > 0 {
-            let sq = bbp.vm.integer.BigInt.zero()
-            bbp.vm.integer.multiply(mut sq, base, base)
-            bbp.vm.integer.copy_from(mut base, sq)
-        }
+// Extract shortest round-trip decimal digits of positive finite `x` (x > 0.0),
+// matching Java Formatter / Double.toString digit selection.
+// Returns `(digits, point)` where value = 0.digits * 10^point.
+priv fn shortest_pos_f64_digits(x: f64) -> (Vec<u8>, i64) {
+    let digits: Vec<u8> = Vec.with_capacity(20)
+    let (_, point) = bbp.rt.fmt.f64_digits(x, mut digits)
+    if digits.is_empty() {
+        digits.push('0')
+        return (move digits, 1)
     }
-    move result
+    (move digits, point)
 }
 
-// Extract exact decimal digits of positive finite `x` (x > 0.0).
-// Returns `(digits, point)` where value = 0.digits * 10^point.
 @overflow(wrap)
-priv fn exact_pos_f64_digits(x: f64) -> (Vec<u8>, i64) {
-    let b = x.to_bits()
-    let biased = ((b >> 52u64) & 0x7ffu64).to_i64()
-    let frac = b & 0x000f_ffff_ffff_ffffu64
-    let mant: u64 = if biased == 0 { frac } else { frac | 0x0010_0000_0000_0000u64 }
-    let exp2: i64 = (if biased == 0 { 1 } else { biased }) - 1075
-    while exp2 < 0 && (mant & 1u64) == 0u64 {
-        mant >>= 1u64
-        exp2 += 1
+priv fn shortest_pos_f32_digits(x: f32) -> (Vec<u8>, i64) {
+    let b = x.to_bits().to_u64()
+    let bexp = ((b >> 23) & 0xff).to_i32()
+    let frac = b & 0x7fffff
+    let f = if bexp != 0 { frac | (1u64 << 23) } else { frac }
+    let e = (if bexp != 0 { bexp - 1 } else { 0 }) - 149
+    let fd = bbp.rt.fmt.float_digits(f, e, 24, -149)
+    let digits: Vec<u8> = Vec.with_capacity(fd.len + 1)
+    for i in 0..fd.len {
+        digits.push(fd.buf[i])
     }
-    let big = jolt.vm.ops.bigint_from_u64(mant)
-    let scale10: i64 = 0
-    if exp2 > 0 {
-        let shifted = bbp.vm.integer.BigInt.zero()
-        bbp.vm.integer.shift(mut shifted, big, exp2, true)
-        bbp.vm.integer.copy_from(mut big, shifted)
-    } else if exp2 < 0 {
-        scale10 = 0 - exp2
-        let p5 = bigint_pow5(scale10.to_u64())
-        let prod = bbp.vm.integer.BigInt.zero()
-        bbp.vm.integer.multiply(mut prod, big, p5)
-        bbp.vm.integer.copy_from(mut big, prod)
+    if digits.is_empty() {
+        digits.push('0')
+        return (move digits, 1)
     }
-    let buf = std.bytes.Bytes.new()
-    bbp.vm.integer.format_digits(mut big, 10, mut buf)
-    let raw = buf.view_of()
-    let digits: Vec<u8> = Vec.with_capacity(raw.len())
-    for byte in raw {
-        digits.push(byte)
-    }
-    let point = digits.len().to_i64() - scale10
-    (move digits, point)
+    (move digits, fd.point.to_i64())
 }
 
 // Round `digits` (with decimal point `point`) to `keep` significant digits using
@@ -1442,14 +1417,22 @@ priv fn push_fixed_digits(
     digits: [u8],
     point: i64,
     places: u64,
-    alt_form: bool
+    alt_form: bool,
+    grouping: bool
 ) {
+    let int_buf = std.bytes.Bytes.new()
     if point <= 0 {
-        out.push_byte('0')
+        int_buf.push_byte('0')
     } else {
         for i in 0..point.to_u64() {
-            out.push_byte(if i < digits.len() { digits[i] } else { '0' })
+            int_buf.push_byte(if i < digits.len() { digits[i] } else { '0' })
         }
+    }
+    let int_s = int_buf.to_str() ?? "0"
+    if grouping {
+        out.push_str(add_grouping_commas(int_s))
+    } else {
+        out.push_str(int_s)
     }
     if places > 0 || alt_form {
         out.push_byte('.')
@@ -1555,24 +1538,27 @@ priv fn push_padded_text(
     }
 }
 
-priv fn push_padded_numeric(
+priv fn push_padded_numeric_full(
     mut out: std.bytes.Bytes,
     prefix: str,
     body: str,
+    suffix: str,
     width: u64,
     left_align: bool,
     zero_pad: bool
 ) {
-    let total_len = prefix.len() + body.len()
+    let total_len = prefix.len() + body.len() + suffix.len()
     if width <= total_len {
         out.push_str(prefix)
         out.push_str(body)
+        out.push_str(suffix)
         return
     }
     let pad = width - total_len
     if left_align {
         out.push_str(prefix)
         out.push_str(body)
+        out.push_str(suffix)
         for _ in 0..pad {
             out.push_byte(' ')
         }
@@ -1582,13 +1568,26 @@ priv fn push_padded_numeric(
             out.push_byte('0')
         }
         out.push_str(body)
+        out.push_str(suffix)
     } else {
         for _ in 0..pad {
             out.push_byte(' ')
         }
         out.push_str(prefix)
         out.push_str(body)
+        out.push_str(suffix)
     }
+}
+
+priv fn push_padded_numeric(
+    mut out: std.bytes.Bytes,
+    prefix: str,
+    body: str,
+    width: u64,
+    left_align: bool,
+    zero_pad: bool
+) {
+    push_padded_numeric_full(mut out, prefix, body, "", width, left_align, zero_pad)
 }
 
 priv fn add_grouping_commas(digits: str) -> str {
@@ -1607,9 +1606,66 @@ priv fn add_grouping_commas(digits: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn format_float_conv(
+@overflow(wrap)
+priv fn java_hash_code(heap: jolt.vm.heap.Heap, arg: jolt.vm.value.JVal) -> i32 {
+    if arg.is_bool() {
+        return if arg.is_true() { 1231i32 } else { 1237i32 }
+    }
+    if arg.is_char() {
+        return arg.as_char().to_i32()
+    }
+    if arg.is_float32() {
+        return jolt.vm.intern.hash_float32_bits_java(arg.as_float32().to_bits())
+    }
+    if arg.is_inline_double() {
+        return jolt.vm.intern.hash_double_bits_java(arg.as_inline_f64().to_bits())
+    }
+    if arg.is_fixnum() {
+        let n = arg.as_fixnum().to_u64()
+        return (n ^ (n >> 32u64)).to_i32()
+    }
+    if arg.is_string() {
+        let s = jolt.vm.intern.get_str(heap.intern.strings, arg.as_string_id())
+        let h: u32 = 0u32
+        for cp in s.chars() {
+            if cp < 0x1_0000u32 {
+                h = h * 31u32 + cp
+            } else {
+                let adj = cp - 0x1_0000u32
+                let hi = 0xd800u32 | (adj >> 10u32)
+                let lo = 0xdc00u32 | (adj & 0x03ffu32)
+                h = h * 31u32 + hi
+                h = h * 31u32 + lo
+            }
+        }
+        return h.to_i32()
+    }
+    if arg.is_obj() {
+        let u = arg.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            match heap.objs[u].obj {
+                .Long64(n) => {
+                    let nu = n.to_u64()
+                    return (nu ^ (nu >> 32u64)).to_i32()
+                }
+                .RawDouble { bits, .. } => {
+                    return jolt.vm.intern.hash_double_bits_java(bits)
+                }
+                _ => ()
+            }
+        }
+    }
+    jolt.vm.ops.hasheq_ro(heap, arg)
+}
+
+priv fn format_decimal_digits_conv(
     mut out: std.bytes.Bytes,
-    x: f64,
+    neg: bool,
+    is_zero: bool,
+    digits_in: [u8],
+    point_in: i64,
+    is_bigdec: bool,
+    bigdec_scale: i32,
     conv: u8,
     width: u64,
     prec_opt: Option<u64>,
@@ -1617,11 +1673,201 @@ priv fn format_float_conv(
     plus_sign: bool,
     space_sign: bool,
     zero_pad: bool,
-    alt_form: bool
+    alt_form: bool,
+    grouping: bool,
+    paren_neg: bool
+) {
+    let upper = conv == 'E' || conv == 'G'
+    let prefix: str = if neg {
+        if paren_neg { "(" } else { "-" }
+    } else if plus_sign {
+        "+"
+    } else if space_sign {
+        " "
+    } else {
+        ""
+    }
+    let suffix: str = if neg && paren_neg { ")" } else { "" }
+    let prec = prec_opt ?? 6u64
+    let body_buf = std.bytes.Bytes.new()
+    if conv == 'f' {
+        if is_zero {
+            push_fixed_digits(mut body_buf, "0", 1, prec, alt_form, grouping)
+        } else {
+            let digits: Vec<u8> = Vec.with_capacity(digits_in.len())
+            for d in digits_in { digits.push(d) }
+            let keep = point_in + prec.to_i64()
+            let rpoint = round_decimal_digits(mut digits, point_in, keep)
+            let final_point = if keep < 0 { 1 } else { rpoint }
+            push_fixed_digits(mut body_buf, digits.view_of(), final_point, prec, alt_form, grouping)
+        }
+    } else if conv == 'e' || conv == 'E' {
+        if is_zero {
+            let zp = if is_bigdec { 1 - bigdec_scale.to_i64() } else { 1 }
+            push_sci_digits(mut body_buf, "0", zp, prec, upper, alt_form)
+        } else {
+            let digits: Vec<u8> = Vec.with_capacity(digits_in.len())
+            for d in digits_in { digits.push(d) }
+            let keep = (prec + 1).to_i64()
+            let rpoint = round_decimal_digits(mut digits, point_in, keep)
+            push_sci_digits(mut body_buf, digits.view_of(), rpoint, prec, upper, alt_form)
+        }
+    } else {
+        let sig = if prec == 0 { 1u64 } else { prec }
+        if is_zero {
+            if is_bigdec && bigdec_scale != 0 {
+                let zp = 1 - bigdec_scale.to_i64()
+                push_sci_digits(mut body_buf, "0", zp, sig - 1, upper, alt_form)
+            } else {
+                push_fixed_digits(mut body_buf, "0", 1, sig - 1, alt_form, grouping)
+            }
+        } else {
+            let digits: Vec<u8> = Vec.with_capacity(digits_in.len())
+            for d in digits_in { digits.push(d) }
+            let rpoint = round_decimal_digits(mut digits, point_in, sig.to_i64())
+            let exp = rpoint - 1
+            if exp >= -4 && exp < sig.to_i64() {
+                let frac_places = (sig.to_i64() - 1 - exp).to_u64()
+                push_fixed_digits(mut body_buf, digits.view_of(), rpoint, frac_places, alt_form, grouping)
+            } else {
+                push_sci_digits(mut body_buf, digits.view_of(), rpoint, sig - 1, upper, alt_form)
+            }
+        }
+    }
+    let body = body_buf.to_str() ?? ""
+    push_padded_numeric_full(mut out, prefix, body, suffix, width, left_align, zero_pad)
+}
+
+priv fn format_float_conv(
+    mut out: std.bytes.Bytes,
+    x: f64,
+    is_f32: bool,
+    f32_val: f32,
+    conv: u8,
+    width: u64,
+    prec_opt: Option<u64>,
+    left_align: bool,
+    plus_sign: bool,
+    space_sign: bool,
+    zero_pad: bool,
+    alt_form: bool,
+    grouping: bool,
+    paren_neg: bool
 ) {
     let bits = x.to_bits()
     let neg = (bits >> 63u64) != 0u64
     let upper = conv == 'E' || conv == 'G'
+    if x.is_nan() {
+        let s = if upper { "NAN" } else { "NaN" }
+        push_padded_text(mut out, s, width, left_align)
+        return
+    }
+    let prefix: str = if neg {
+        if paren_neg { "(" } else { "-" }
+    } else if plus_sign {
+        "+"
+    } else if space_sign {
+        " "
+    } else {
+        ""
+    }
+    let suffix: str = if neg && paren_neg { ")" } else { "" }
+    if x.is_infinite() {
+        let inf_body = if upper { "INFINITY" } else { "Infinity" }
+        let combined = "$prefix$inf_body$suffix"
+        push_padded_text(mut out, combined, width, left_align)
+        return
+    }
+    let mag = if neg { -x } else { x }
+    if mag == 0.0 {
+        format_decimal_digits_conv(
+            mut out, neg, true, "0", 1, false, 0, conv, width, prec_opt,
+            left_align, plus_sign, space_sign, zero_pad, alt_form, grouping, paren_neg
+        )
+        return
+    }
+    let (digits, point) = if is_f32 {
+        let fmag = if neg { -f32_val } else { f32_val }
+        shortest_pos_f32_digits(fmag)
+    } else {
+        shortest_pos_f64_digits(mag)
+    }
+    format_decimal_digits_conv(
+        mut out, neg, false, digits.view_of(), point, false, 0, conv, width, prec_opt,
+        left_align, plus_sign, space_sign, zero_pad, alt_form, grouping, paren_neg
+    )
+}
+
+priv fn format_bigdec_conv(
+    mut out: std.bytes.Bytes,
+    heap: jolt.vm.heap.Heap,
+    unscaled: jolt.vm.value.JVal,
+    scale: i32,
+    conv: u8,
+    width: u64,
+    prec_opt: Option<u64>,
+    left_align: bool,
+    plus_sign: bool,
+    space_sign: bool,
+    zero_pad: bool,
+    alt_form: bool,
+    grouping: bool,
+    paren_neg: bool
+) {
+    let neg = false
+    let buf = std.bytes.Bytes.new()
+    if jolt.vm.ops.as_i64_exact(heap, unscaled) is .Some(n_i64) {
+        if n_i64 == 0 {
+            format_decimal_digits_conv(
+                mut out, false, true, "0", 1 - scale.to_i64(), true, scale, conv, width, prec_opt,
+                left_align, plus_sign, space_sign, zero_pad, alt_form, grouping, paren_neg
+            )
+            return
+        }
+        if n_i64 < 0 {
+            neg = true
+            buf.push_u64(n_i64.unsigned_abs())
+        } else {
+            buf.push_u64(n_i64.to_u64())
+        }
+    } else if jolt.vm.ops.as_bigint_copy(heap, unscaled) is .Some(bi) {
+        if bi.d.is_empty() {
+            format_decimal_digits_conv(
+                mut out, false, true, "0", 1 - scale.to_i64(), true, scale, conv, width, prec_opt,
+                left_align, plus_sign, space_sign, zero_pad, alt_form, grouping, paren_neg
+            )
+            return
+        }
+        neg = bi.negative
+        bi.negative = false
+        bbp.vm.integer.format_digits(mut bi, 10, mut buf)
+    } else {
+        buf.push_byte('0')
+    }
+    let raw = buf.view_of()
+    let digits: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw { digits.push(b) }
+    let point = digits.len().to_i64() - scale.to_i64()
+    format_decimal_digits_conv(
+        mut out, neg, false, digits.view_of(), point, true, scale, conv, width, prec_opt,
+        left_align, plus_sign, space_sign, zero_pad, alt_form, grouping, paren_neg
+    )
+}
+
+@overflow(wrap)
+priv fn format_hex_float(
+    mut out: std.bytes.Bytes,
+    x: f64,
+    upper: bool,
+    width: u64,
+    prec_opt: Option<u64>,
+    left_align: bool,
+    plus_sign: bool,
+    space_sign: bool,
+    zero_pad: bool
+) {
+    let bits = x.to_bits()
+    let neg = (bits >> 63u64) != 0u64
     if x.is_nan() {
         let s = if upper { "NAN" } else { "NaN" }
         push_padded_text(mut out, s, width, left_align)
@@ -1638,51 +1884,102 @@ priv fn format_float_conv(
     }
     if x.is_infinite() {
         let inf_body = if upper { "INFINITY" } else { "Infinity" }
-        let combined = "$sign_str$inf_body"
-        push_padded_text(mut out, combined, width, left_align)
+        push_padded_text(mut out, "$sign_str$inf_body", width, left_align)
         return
     }
-    let mag = if neg { -x } else { x }
-    let prec = prec_opt ?? 6u64
+    let hex_prefix = if upper { "${sign_str}0X" } else { "${sign_str}0x" }
+    let biased = ((bits >> 52u64) & 0x7ffu64).to_i64()
+    let frac = bits & 0x000f_ffff_ffff_ffffu64
+    if biased == 0 && frac == 0u64 {
+        let body_buf = std.bytes.Bytes.new()
+        body_buf.push_str("0.")
+        let zeros: u64 = match prec_opt {
+            .Some(p) => if p == 0 { 1u64 } else { p }
+            .None => 1u64
+        }
+        for _ in 0..zeros { body_buf.push_byte('0') }
+        body_buf.push_byte(if upper { 'P' } else { 'p' })
+        body_buf.push_byte('0')
+        let body = body_buf.to_str() ?? "0.0p0"
+        push_padded_numeric_full(mut out, hex_prefix, body, "", width, left_align, zero_pad)
+        return
+    }
+    let lead: u8 = '1'
+    let exp2: i64 = biased - 1023
+    let frac52: u64 = frac
+    if biased == 0 {
+        if prec_opt.is_none() {
+            lead = '0'
+            exp2 = -1022
+            frac52 = frac
+        } else {
+            exp2 = -1022
+            let mant = frac
+            while (mant & 0x0010_0000_0000_0000u64) == 0u64 {
+                mant <<= 1u64
+                exp2 -= 1
+            }
+            lead = '1'
+            frac52 = mant & 0x000f_ffff_ffff_ffffu64
+        }
+    }
     let body_buf = std.bytes.Bytes.new()
-    if conv == 'f' {
-        if mag == 0.0 {
-            push_fixed_digits(mut body_buf, "0", 1, prec, alt_form)
-        } else {
-            let (digits, point) = exact_pos_f64_digits(mag)
-            let keep = point + prec.to_i64()
-            let rpoint = round_decimal_digits(mut digits, point, keep)
-            let final_point = if keep < 0 { 1 } else { rpoint }
-            push_fixed_digits(mut body_buf, digits.view_of(), final_point, prec, alt_form)
+    body_buf.push_byte(lead)
+    body_buf.push_byte('.')
+    let hex_chars: [u8] = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    match prec_opt {
+        .None => {
+            let last_nz: u64 = 1
+            let nibs: [u8; 13] = [0; 13]
+            for j in 0..13 {
+                let sh = (12 - j) * 4
+                let nib = (frac52 >> sh) & 0xfu64
+                nibs[j] = hex_chars[nib]
+                if nib != 0u64 {
+                    last_nz = j + 1
+                }
+            }
+            for j in 0..last_nz {
+                body_buf.push_byte(nibs[j])
+            }
         }
-    } else if conv == 'e' || conv == 'E' {
-        if mag == 0.0 {
-            push_sci_digits(mut body_buf, "0", 1, prec, upper, alt_form)
-        } else {
-            let (digits, point) = exact_pos_f64_digits(mag)
-            let keep = (prec + 1).to_i64()
-            let rpoint = round_decimal_digits(mut digits, point, keep)
-            push_sci_digits(mut body_buf, digits.view_of(), rpoint, prec, upper, alt_form)
-        }
-    } else {
-        // %g / %G: Java Formatter semantics (precision 0 treated as 1).
-        let sig = if prec == 0 { 1u64 } else { prec }
-        if mag == 0.0 {
-            push_fixed_digits(mut body_buf, "0", 1, sig - 1, alt_form)
-        } else {
-            let (digits, point) = exact_pos_f64_digits(mag)
-            let rpoint = round_decimal_digits(mut digits, point, sig.to_i64())
-            let exp = rpoint - 1
-            if exp >= -4 && exp < sig.to_i64() {
-                let frac_places = (sig.to_i64() - 1 - exp).to_u64()
-                push_fixed_digits(mut body_buf, digits.view_of(), rpoint, frac_places, alt_form)
+        .Some(raw_p) => {
+            let eff_p = if raw_p == 0 { 1u64 } else { raw_p }
+            if eff_p < 13 {
+                let shift = (13 - eff_p) * 4
+                let kept = frac52 >> shift
+                let mask = (1u64 << shift) - 1u64
+                let rem = frac52 & mask
+                let half = 1u64 << (shift - 1)
+                if rem > half || (rem == half && (kept & 1u64) != 0u64) {
+                    kept += 1u64
+                    let lim = 1u64 << (eff_p * 4)
+                    if kept >= lim {
+                        kept = 0u64
+                        exp2 += 1
+                    }
+                }
+                for j in 0..eff_p {
+                    let sh = ((eff_p - 1 - j) * 4)
+                    let nib = (kept >> sh) & 0xfu64
+                    body_buf.push_byte(hex_chars[nib])
+                }
             } else {
-                push_sci_digits(mut body_buf, digits.view_of(), rpoint, sig - 1, upper, alt_form)
+                for j in 0..13 {
+                    let sh = (12 - j) * 4
+                    let nib = (frac52 >> sh) & 0xfu64
+                    body_buf.push_byte(hex_chars[nib])
+                }
+                for _ in 13..eff_p {
+                    body_buf.push_byte('0')
+                }
             }
         }
     }
+    body_buf.push_byte(if upper { 'P' } else { 'p' })
+    body_buf.push_i64(exp2)
     let body = body_buf.to_str() ?? ""
-    push_padded_numeric(mut out, sign_str, body, width, left_align, zero_pad)
+    push_padded_numeric_full(mut out, hex_prefix, body, "", width, left_align, zero_pad)
 }
 
 pub fn format_str(
@@ -1726,10 +2023,16 @@ pub fn format_str(
             let scan = i
             let idx_val: u64 = 0
             while scan < n && bs[scan] >= '0' && bs[scan] <= '9' {
+                if idx_val > 2_147_483_647u64 {
+                    return .Err("IllegalFormatWidthException: argument index overflow")
+                }
                 idx_val = idx_val * 10u64 + (bs[scan] - '0').to_u64()
                 scan += 1
             }
             if scan < n && bs[scan] == '$' {
+                if idx_val == 0 || idx_val > 2_147_483_647u64 {
+                    return .Err("IllegalFormatArgumentIndexException: invalid argument index")
+                }
                 explicit_arg = .Some(idx_val - 1)
                 i = scan + 1
             }
@@ -1741,6 +2044,7 @@ pub fn format_str(
         let zero_pad = false
         let alt_form = false
         let grouping = false
+        let paren_neg = false
         while i < n {
             match bs[i] {
                 '-' => left_align = true
@@ -1749,15 +2053,24 @@ pub fn format_str(
                 '0' => zero_pad = true
                 '#' => alt_form = true
                 ',' => grouping = true
+                '(' => paren_neg = true
                 '<' => reuse_prev = true
                 _ => break
             }
             i += 1
         }
         // Width
+        let has_width = false
         let width: u64 = 0
         while i < n && bs[i] >= '0' && bs[i] <= '9' {
+            has_width = true
+            if width > 2_147_483_647u64 {
+                return .Err("IllegalFormatWidthException: width overflow")
+            }
             width = width * 10u64 + (bs[i] - '0').to_u64()
+            if width > 2_147_483_647u64 {
+                return .Err("IllegalFormatWidthException: width overflow")
+            }
             i += 1
         }
         // Precision
@@ -1769,7 +2082,13 @@ pub fn format_str(
             }
             let pval: u64 = 0
             while i < n && bs[i] >= '0' && bs[i] <= '9' {
+                if pval > 2_147_483_647u64 {
+                    return .Err("IllegalFormatPrecisionException: precision overflow")
+                }
                 pval = pval * 10u64 + (bs[i] - '0').to_u64()
+                if pval > 2_147_483_647u64 {
+                    return .Err("IllegalFormatPrecisionException: precision overflow")
+                }
                 i += 1
             }
             prec_opt = .Some(pval)
@@ -1780,12 +2099,28 @@ pub fn format_str(
         let conv = bs[i]
         i += 1
         if conv == '%' {
+            if plus_sign || space_sign || zero_pad || alt_form || grouping || paren_neg || prec_opt.is_some() {
+                return .Err("IllegalFormatFlagsException: invalid flags or precision for %%")
+            }
             out.push_byte('%')
             continue
         }
         if conv == 'n' {
+            if left_align || plus_sign || space_sign || zero_pad || alt_form || grouping || paren_neg || has_width || prec_opt.is_some() {
+                return .Err("IllegalFormatFlagsException: flags, width, or precision not allowed for %n")
+            }
             out.push_byte('\n')
             continue
+        }
+        // Flag mismatch validation matching java.util.Formatter
+        if grouping && (conv == 'e' || conv == 'E' || conv == 'a' || conv == 'A' || conv == 'x' || conv == 'X' || conv == 'o' || conv == 's' || conv == 'S' || conv == 'h' || conv == 'H' || conv == 'b' || conv == 'B' || conv == 'c' || conv == 'C') {
+            return .Err("FormatFlagsConversionMismatchException: Conversion = ${conv.to_u64()}, Flags = ,")
+        }
+        if alt_form && (conv == 'd' || conv == 's' || conv == 'S' || conv == 'h' || conv == 'H' || conv == 'b' || conv == 'B' || conv == 'c' || conv == 'C' || conv == 'g' || conv == 'G') {
+            return .Err("FormatFlagsConversionMismatchException: Conversion = ${conv.to_u64()}, Flags = #")
+        }
+        if paren_neg && (conv == 'a' || conv == 'A' || conv == 's' || conv == 'S' || conv == 'h' || conv == 'H' || conv == 'b' || conv == 'B' || conv == 'c' || conv == 'C') {
+            return .Err("FormatFlagsConversionMismatchException: Conversion = ${conv.to_u64()}, Flags = (")
         }
         // Resolve argument index
         let arg_idx: u64 = if reuse_prev {
@@ -1818,6 +2153,22 @@ pub fn format_str(
                 let final_s = if conv == 'S' { ascii_upper_str(trimmed) } else { move trimmed }
                 push_padded_text(mut out, final_s, width, left_align)
             }
+            'h' | 'H' => {
+                let raw = if arg.is_nil() {
+                    "null"
+                } else {
+                    let h = java_hash_code(heap, arg)
+                    let hbuf = std.bytes.Bytes.new()
+                    push_u64_radix(mut hbuf, h.to_u32().to_u64(), 16u64, conv == 'H')
+                    hbuf.to_str() ?? "0"
+                }
+                let trimmed = match prec_opt {
+                    .Some(p) => truncate_codepoints(raw, p)
+                    .None => move raw
+                }
+                let final_s = if conv == 'H' { ascii_upper_str(trimmed) } else { move trimmed }
+                push_padded_text(mut out, final_s, width, left_align)
+            }
             'b' | 'B' => {
                 let btext = if jolt.vm.value.is_truthy(arg) {
                     if conv == 'B' { "TRUE" } else { "true" }
@@ -1831,6 +2182,11 @@ pub fn format_str(
                 push_padded_text(mut out, trimmed, width, left_align)
             }
             'c' | 'C' => {
+                if arg.is_nil() {
+                    let ns = if conv == 'C' { "NULL" } else { "null" }
+                    push_padded_text(mut out, ns, width, left_align)
+                    continue
+                }
                 let cp: u32 = if arg.is_char() {
                     arg.as_char()
                 } else if jolt.vm.ops.as_i64_exact(heap, arg) is .Some(n_i64) {
@@ -1851,6 +2207,10 @@ pub fn format_str(
                 if prec_opt.is_some() {
                     return .Err("IllegalFormatPrecisionException: precision not allowed for %d")
                 }
+                if arg.is_nil() {
+                    push_padded_text(mut out, "null", width, left_align)
+                    continue
+                }
                 let neg = false
                 let digits_buf = std.bytes.Bytes.new()
                 if jolt.vm.ops.as_i64_exact(heap, arg) is .Some(n_i64) {
@@ -1869,8 +2229,8 @@ pub fn format_str(
                 }
                 let raw_digits = digits_buf.to_str() ?? "0"
                 let body = if grouping { add_grouping_commas(raw_digits) } else { move raw_digits }
-                let sign_str: str = if neg {
-                    "-"
+                let prefix: str = if neg {
+                    if paren_neg { "(" } else { "-" }
                 } else if plus_sign {
                     "+"
                 } else if space_sign {
@@ -1878,16 +2238,23 @@ pub fn format_str(
                 } else {
                     ""
                 }
-                push_padded_numeric(mut out, sign_str, body, width, left_align, zero_pad)
+                let suffix: str = if neg && paren_neg { ")" } else { "" }
+                push_padded_numeric_full(mut out, prefix, body, suffix, width, left_align, zero_pad)
             }
             'x' | 'X' | 'o' => {
                 if prec_opt.is_some() {
                     return .Err("IllegalFormatPrecisionException: precision not allowed for radix integer")
                 }
+                if arg.is_nil() {
+                    let ns = if conv == 'X' { "NULL" } else { "null" }
+                    push_padded_text(mut out, ns, width, left_align)
+                    continue
+                }
                 let radix: u64 = if conv == 'o' { 8u64 } else { 16u64 }
                 let upper = conv == 'X'
                 let prefix = std.bytes.Bytes.new()
                 let digits_buf = std.bytes.Bytes.new()
+                let suffix: str = ""
                 if jolt.vm.ops.as_i64_exact(heap, arg) is .Some(n_i64) {
                     if alt_form {
                         if conv == 'o' {
@@ -1901,7 +2268,12 @@ pub fn format_str(
                     push_u64_radix(mut digits_buf, n_i64.to_u64(), radix, upper)
                 } else if jolt.vm.ops.as_bigint_copy(heap, arg) is .Some(bi) {
                     if bi.negative && !bi.d.is_empty() {
-                        prefix.push_byte('-')
+                        if paren_neg {
+                            prefix.push_byte('(')
+                            suffix = ")"
+                        } else {
+                            prefix.push_byte('-')
+                        }
                     } else if plus_sign {
                         prefix.push_byte('+')
                     } else if space_sign {
@@ -1928,16 +2300,81 @@ pub fn format_str(
                 }
                 let pfx = prefix.to_str() ?? ""
                 let body = digits_buf.to_str() ?? "0"
-                push_padded_numeric(mut out, pfx, body, width, left_align, zero_pad)
+                push_padded_numeric_full(mut out, pfx, body, suffix, width, left_align, zero_pad)
+            }
+            'a' | 'A' => {
+                if arg.is_nil() {
+                    let ns = if conv == 'A' { "NULL" } else { "null" }
+                    push_padded_text(mut out, ns, width, left_align)
+                    continue
+                }
+                let fv: f64 = if arg.is_float32() {
+                    arg.as_float32().to_f64()
+                } else if arg.is_inline_double() {
+                    arg.as_inline_f64()
+                } else if arg.is_obj() {
+                    let u = arg.as_obj_id().to_u64()
+                    if u < heap.objs.len() && heap.objs[u].alive {
+                        match heap.objs[u].obj {
+                            .RawDouble { bits, .. } => f64.from_bits(bits)
+                            _ => return .Err("IllegalFormatConversionException: a/A requires floating-point number")
+                        }
+                    } else {
+                        return .Err("IllegalFormatConversionException: a/A requires floating-point number")
+                    }
+                } else {
+                    return .Err("IllegalFormatConversionException: a/A requires floating-point number")
+                }
+                format_hex_float(mut out, fv, conv == 'A', width, prec_opt, left_align, plus_sign, space_sign, zero_pad)
             }
             'f' | 'e' | 'E' | 'g' | 'G' => {
-                let .Some(fv) = jolt.vm.ops.num_to_f64(heap, arg) else {
-                    return .Err("IllegalFormatConversionException: floating format requires number")
+                if arg.is_nil() {
+                    let raw_n = if conv == 'E' || conv == 'G' { "NULL" } else { "null" }
+                    let trimmed = match prec_opt {
+                        .Some(p) => truncate_codepoints(raw_n, p)
+                        .None => raw_n.clone()
+                    }
+                    push_padded_text(mut out, trimmed, width, left_align)
+                    continue
                 }
-                format_float_conv(
-                    mut out, fv, conv, width, prec_opt,
-                    left_align, plus_sign, space_sign, zero_pad, alt_form
-                )
+                if arg.is_float32() {
+                    let f32v = arg.as_float32()
+                    format_float_conv(
+                        mut out, f32v.to_f64(), true, f32v, conv, width, prec_opt,
+                        left_align, plus_sign, space_sign, zero_pad, alt_form, grouping, paren_neg
+                    )
+                    continue
+                }
+                if arg.is_inline_double() {
+                    format_float_conv(
+                        mut out, arg.as_inline_f64(), false, 0.0f32, conv, width, prec_opt,
+                        left_align, plus_sign, space_sign, zero_pad, alt_form, grouping, paren_neg
+                    )
+                    continue
+                }
+                if arg.is_obj() {
+                    let u = arg.as_obj_id().to_u64()
+                    if u < heap.objs.len() && heap.objs[u].alive {
+                        match heap.objs[u].obj {
+                            .RawDouble { bits, .. } => {
+                                format_float_conv(
+                                    mut out, f64.from_bits(bits), false, 0.0f32, conv, width, prec_opt,
+                                    left_align, plus_sign, space_sign, zero_pad, alt_form, grouping, paren_neg
+                                )
+                                continue
+                            }
+                            .BigDecimal { unscaled, scale } => {
+                                format_bigdec_conv(
+                                    mut out, heap, unscaled, scale, conv, width, prec_opt,
+                                    left_align, plus_sign, space_sign, zero_pad, alt_form, grouping, paren_neg
+                                )
+                                continue
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                return .Err("IllegalFormatConversionException: floating format requires Float, Double, or BigDecimal")
             }
             _ => return .Err("UnknownFormatConversionException: unsupported conversion")
         }

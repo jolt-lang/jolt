@@ -195,6 +195,13 @@ priv fn test_host_dispatch(
         "test.core/keyword?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && args[0].is_keyword()))
         "test.core/string?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && args[0].is_string()))
         "test.core/number?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && jolt.vm.ops.is_number(vm.heap, args[0])))
+        "test.core/long" => {
+            if args.is_empty() { return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "long requires 1 arg", nil_v)) }
+            match jolt.vm.ops.cast_long(mut vm.heap, args[0]) {
+                .Ok(v) => .Ok(v)
+                .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, msg, nil_v))
+            }
+        }
         "test.core/fn?" => {
             let ok = !args.is_empty() && (args[0].is_host_fn() || (args[0].is_obj() && (vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .Closure { .. })))
             .Ok(jolt.vm.value.JVal.bool_val(ok))
@@ -283,6 +290,7 @@ priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
     def_core_host(mut vm, "keyword?")
     def_core_host(mut vm, "string?")
     def_core_host(mut vm, "number?")
+    def_core_host(mut vm, "long")
     def_core_host(mut vm, "fn?")
     def_core_host(mut vm, "deref")
 
@@ -1207,4 +1215,146 @@ test "jolt_comp_emit_edge_cases_finally_fields_reify_and_core_redef" {
         .Ok(v) => assert jolt.vm.ops.as_i64_exact(vm.heap, v) == .Some(42)
         .Err(_) => assert false
     }
+}
+
+test "jolt_comp_phase6b1_meta_wildcard_and_recur" {
+    let vm = make_vm_bootstrapped()
+
+    // Cluster 6: literal metadata evaluation & def metadata
+    let r_meta_vec = jolt.comp.compiler.eval_source_with(mut vm, "user", "(meta ^{:a (+ 1 2)} [1])", "m.clj", test_host_dispatch)
+    let .Ok(mv) = r_meta_vec else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, mv) == "{:a 3}"
+
+    let r_meta_def = jolt.comp.compiler.eval_source_with(mut vm, "user", "(do (def ^{:a 1 :doc \"m\" :k (+ 2 3)} mv1 \"d\" 1) (let [m (meta (var mv1))] [(:a m) (:doc m) (:k m)]))", "m2.clj", test_host_dispatch)
+    let .Ok(md) = r_meta_def else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, md) == "[1 \"d\" 5]"
+
+    let r_meta_tag = jolt.comp.compiler.eval_source_with(mut vm, "user", "(do (def ^long dl 1) (:tag (meta (var dl))))", "m3.clj", test_host_dispatch)
+    let .Ok(mt) = r_meta_tag else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, mt) == "long"
+
+    // Cluster 9: wildcard _ bindings & dotimes coercion
+    expect_i64(mut vm, "(let [_ 1] _)", 1)
+    expect_i64(mut vm, "(let [_ 1 _ 2] _)", 2)
+    expect_i64(mut vm, "(loop [_ 42] _)", 42)
+    expect_i64(mut vm, "((fn [_] _) 42)", 42)
+    expect_i64(mut vm, "((fn [_ _] _) 1 42)", 42)
+    let r_destr_u = jolt.comp.compiler.eval_source_with(mut vm, "user", "(let [[a _ b] [1 2 3]] [a _ b])", "du.clj", test_host_dispatch)
+    let .Ok(du) = r_destr_u else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, du) == "[1 2 3]"
+
+    let r_dotimes = jolt.comp.compiler.eval_source_with(mut vm, "user", "(let [a (atom [])] (dotimes [i 2.5] (swap! a conj i)) @a)", "dt.clj", test_host_dispatch)
+    let .Ok(dt) = r_dotimes else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, dt) == "[0 1]"
+    let r_dotimes_u = jolt.comp.compiler.eval_source_with(mut vm, "user", "(dotimes [_ 3] nil)", "dtu.clj", test_host_dispatch)
+    let .Ok(dtu) = r_dotimes_u else { assert false; return }
+    assert dtu.is_nil()
+
+    // Cluster 9: all 6 non-tail recur timeouts rejected at compile time
+    let bad_recurs: [str] = [
+        "(loop [i 0] (+ 1 (recur (inc i))))",
+        "(loop [i 0] [(recur (inc i))])",
+        "(loop [i 0] (do (recur (inc i)) :x))",
+        "(loop [i 0] (let [x (recur (inc i))] x))",
+        "(loop [i 0] (if (recur (inc i)) 1 2))",
+        "(loop [i 0] (str (recur (inc i))))"
+    ]
+    for br in bad_recurs {
+        let rr = jolt.comp.compiler.eval_source_with(mut vm, "user", br, "bad_recur.clj", test_host_dispatch)
+        let .Err(d) = rr else { assert false; return }
+        assert d.message == "Can only recur from tail position"
+    }
+    // recur across bare try / binding rejected; loop inside non-tail & try succeeds
+    let rr_try = jolt.comp.compiler.eval_source_with(mut vm, "user", "(loop [i 0] (try (recur (inc i))))", "rt.clj", test_host_dispatch)
+    let .Err(dt_err) = rr_try else { assert false; return }
+    assert dt_err.message == "Cannot recur across try"
+    expect_i64(mut vm, "(+ 1 (loop [i 0] (if (< i 5) (recur (inc i)) i)))", 6)
+    expect_i64(mut vm, "(try (loop [i 0] (if (< i 5) (recur (inc i)) i)))", 5)
+    expect_i64(mut vm, "(case 1 1 (loop [i 0] (if (< i 3) (recur (inc i)) i)) 0)", 3)
+}
+
+test "jolt_comp_phase6b1_defn_fn_case_methods_and_private" {
+    let vm = make_vm_bootstrapped()
+
+    // Cluster 11: defn attr-maps, :doc override, :arglists, and self-call through var (with-redefs)
+    let defn_meta_src = """
+    (defn f1 "pos-doc" {:doc "map-doc" :x 1} ([a] a) ([a b] (+ a b)) {:y 2})
+    (let [m (meta (var f1))] [(:doc m) (:x m) (:y m) (:arglists m)])
+    """
+    let r_dm = jolt.comp.compiler.eval_source_with(mut vm, "user", defn_meta_src, "dm.clj", test_host_dispatch)
+    let .Ok(dm) = r_dm else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, dm) == "[\"map-doc\" 1 2 ([a] [a b])]"
+
+    let self_redef_src = """
+    (defn sc [n] (if (= n 0) :base (sc (dec n))))
+    (with-redefs [sc (fn [_] :redef)] (sc 1))
+    """
+    let r_sr = jolt.comp.compiler.eval_source_with(mut vm, "user", self_redef_src, "sr.clj", test_host_dispatch)
+    let .Ok(sr) = r_sr else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, sr) == ":redef"
+
+    // fn* validation
+    let r_f1 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(fn* [1] 1)", "f1.clj", test_host_dispatch)
+    let .Err(df1) = r_f1 else { assert false; return }
+    assert df1.message == "Bad parameter, expected symbol"
+    let r_f2 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(fn* [a & 1] 1)", "f2.clj", test_host_dispatch)
+    let .Err(df2) = r_f2 else { assert false; return }
+    assert df2.message == "Bad rest parameter, expected symbol"
+    let r_f3 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(fn* ([a b] 1) ([& xs] 2) ([x & ys] 3))", "f3.clj", test_host_dispatch)
+    let .Err(df3) = r_f3 else { assert false; return }
+    assert df3.message == "Can't have more than 1 variadic overload"
+    let r_f4 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(fn* ([a] 1) ([b] 2))", "f4.clj", test_host_dispatch)
+    let .Err(df4) = r_f4 else { assert false; return }
+    assert df4.message == "Can't have 2 overloads with same arity"
+    let r_f5 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(fn* ([a b] 1) ([& xs] 2))", "f5.clj", test_host_dispatch)
+    let .Err(df5) = r_f5 else { assert false; return }
+    assert df5.message == "Can't have fixed arity function with more params than variadic function"
+
+    // Duplicate case keys (direct and across or-groups)
+    let r_c1 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(case 1 1 :one 1 :dup :default)", "c1.clj", test_host_dispatch)
+    let .Err(dc1) = r_c1 else { assert false; return }
+    assert dc1.message == "Duplicate case test constant: 1"
+    let r_c2 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(case 2 (1 2) :a (2 3) :b :default)", "c2.clj", test_host_dispatch)
+    let .Err(dc2) = r_c2 else { assert false; return }
+    assert dc2.message == "Duplicate case test constant: 2"
+
+    // deftype/reify method param destructuring
+    let destr_m_src = """
+    (defprotocol IP (mkd [this p]) (mkm [this m]))
+    (defrecord R [n]
+      IP
+      (mkd [this [k v]] [n k v])
+      (mkm [this {:keys [a]}] [n a]))
+    [(mkd (->R 1) [2 3]) (mkm (->R 4) {:a 5}) (mkd (reify IP (mkd [_ [x y]] (+ x y)) (mkm [_ _] 0)) [10 20])]
+    """
+    let r_md = jolt.comp.compiler.eval_source_with(mut vm, "user", destr_m_src, "md.clj", test_host_dispatch)
+    let .Ok(md) = r_md else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, md) == "[[1 2 3] [4 5] 30]"
+
+    // Cluster 8C: private var access error messages & unresolved symbol message
+    let priv_setup = """
+    (ns rcp-a)
+    (defn- hidden [] :secret)
+    (def ^:private pv 7)
+    (defmacro ^:private pm [] :mac)
+    (ns rcp-b (:require [rcp-a :as al]))
+    """
+    let rp0 = jolt.comp.compiler.eval_source_with(mut vm, "user", priv_setup, "priv.clj", test_host_dispatch)
+    assert rp0.is_ok()
+
+    let rp1 = jolt.comp.compiler.eval_source_with(mut vm, "rcp-b", "(rcp-a/hidden)", "p1.clj", test_host_dispatch)
+    let .Err(ep1) = rp1 else { assert false; return }
+    assert ep1.message == "var: #'rcp-a/hidden is not public"
+    let rp2 = jolt.comp.compiler.eval_source_with(mut vm, "rcp-b", "al/pv", "p2.clj", test_host_dispatch)
+    let .Err(ep2) = rp2 else { assert false; return }
+    assert ep2.message == "var: al/pv is not public"
+    let rp3 = jolt.comp.compiler.eval_source_with(mut vm, "rcp-b", "rcp-a/hidden", "p3.clj", test_host_dispatch)
+    let .Err(ep3) = rp3 else { assert false; return }
+    assert ep3.message == "var: rcp-a/hidden is not public"
+    let rp4 = jolt.comp.compiler.eval_source_with(mut vm, "rcp-b", "(rcp-a/pm)", "p4.clj", test_host_dispatch)
+    let .Err(ep4) = rp4 else { assert false; return }
+    assert ep4.message == "var: #'rcp-a/pm is not public"
+    let rp5 = jolt.comp.compiler.eval_source_with(mut vm, "rcp-b", "no-such-sym", "p5.clj", test_host_dispatch)
+    let .Err(ep5) = rp5 else { assert false; return }
+    assert ep5.message == "Unable to resolve symbol: no-such-sym in this context"
 }
