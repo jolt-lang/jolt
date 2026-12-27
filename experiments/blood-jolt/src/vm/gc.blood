@@ -11,6 +11,47 @@ namespace jolt.vm.gc
 // Uses explicit worklists and scratch buffers so deep persistent structures
 // never overflow the host stack and no heap slot borrow crosses a mutation.
 
+@derive(Copy, Eq, Show)
+pub struct GcProfileStats {
+    pub pre_telemetry_ns: u64
+    pub ic_inval_ns: u64
+    pub root_mark_ns: u64
+    pub trace_ns: u64
+    pub weak_ns: u64
+    pub vm_side_sweep_ns: u64
+    pub heap_sweep_ns: u64
+    pub sweep_objs_ns: u64
+    pub sweep_strings_ns: u64
+    pub sweep_vec_ns: u64
+    pub sweep_hamt_ns: u64
+    pub jvm_sweep_ns: u64
+    pub post_telemetry_ns: u64
+    pub total_gc_ns: u64
+    pub max_gc_ns: u64
+    pub last_gc_ns: u64
+}
+
+pub fn GcProfileStats.empty() -> GcProfileStats {
+    GcProfileStats {
+        pre_telemetry_ns: 0u64
+        ic_inval_ns: 0u64
+        root_mark_ns: 0u64
+        trace_ns: 0u64
+        weak_ns: 0u64
+        vm_side_sweep_ns: 0u64
+        heap_sweep_ns: 0u64
+        sweep_objs_ns: 0u64
+        sweep_strings_ns: 0u64
+        sweep_vec_ns: 0u64
+        sweep_hamt_ns: 0u64
+        jvm_sweep_ns: 0u64
+        post_telemetry_ns: 0u64
+        total_gc_ns: 0u64
+        max_gc_ns: 0u64
+        last_gc_ns: 0u64
+    }
+}
+
 @derive(Eq, Show)
 pub struct GcStats {
     pub live_objs: u64
@@ -26,15 +67,36 @@ pub struct GcStats {
     pub next_threshold: u64
 }
 
+pub struct SweepDeadList {
+    pub dead_jvm_objs: Vec<(u32, u32)>
+    pub dead_throwables: Vec<(u32, u32)>
+    pub dead_deftypes: Vec<(u32, u32)>
+}
+
+pub fn SweepDeadList.new() -> SweepDeadList {
+    SweepDeadList {
+        dead_jvm_objs: []
+        dead_throwables: []
+        dead_deftypes: []
+    }
+}
+
+pub fn SweepDeadList.clear(mut d: SweepDeadList) {
+    d.dead_jvm_objs.clear()
+    d.dead_throwables.clear()
+    d.dead_deftypes.clear()
+}
+
 pub struct GcState {
     pub obj_worklist: Vec<u32>
     pub vec_node_worklist: Vec<u32>
     pub hamt_node_worklist: Vec<u32>
     pub btree_node_worklist: Vec<u32>
-    pub pending_vals: Vec<jolt.vm.value.JVal>
-    pub pending_vec_nodes: Vec<u32>
-    pub pending_hamt_nodes: Vec<u32>
-    pub pending_btree_nodes: Vec<u32>
+    pub obj_marked_bits: Vec<u64>
+    pub str_marked_bits: Vec<u64>
+    pub vec_marked_bits: Vec<u64>
+    pub hamt_marked_bits: Vec<u64>
+    pub btree_marked_bits: Vec<u64>
 }
 
 pub fn GcState.new() -> GcState {
@@ -43,96 +105,117 @@ pub fn GcState.new() -> GcState {
         vec_node_worklist: Vec.with_capacity(256)
         hamt_node_worklist: Vec.with_capacity(256)
         btree_node_worklist: Vec.with_capacity(256)
-        pending_vals: Vec.with_capacity(64)
-        pending_vec_nodes: Vec.with_capacity(32)
-        pending_hamt_nodes: Vec.with_capacity(32)
-        pending_btree_nodes: Vec.with_capacity(32)
+        obj_marked_bits: []
+        str_marked_bits: []
+        vec_marked_bits: []
+        hamt_marked_bits: []
+        btree_marked_bits: []
     }
 }
 
-pub fn mark_value(mut gc: GcState, mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
+pub fn begin_mark(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
+    gc.obj_marked_bits = std.mem.take(mut heap.obj_marked_bits)
+    gc.str_marked_bits = std.mem.take(mut heap.intern.strings.marked_bits)
+    gc.vec_marked_bits = std.mem.take(mut heap.vec_marked_bits)
+    gc.hamt_marked_bits = std.mem.take(mut heap.hamt_marked_bits)
+    gc.btree_marked_bits = std.mem.take(mut heap.btree_marked_bits)
+    jolt.vm.intern.bits_ensure_words(mut gc.obj_marked_bits, heap.objs.len())
+    jolt.vm.intern.bits_ensure_words(mut gc.str_marked_bits, heap.intern.strings.entries.len())
+    jolt.vm.intern.bits_ensure_words(mut gc.vec_marked_bits, heap.vec_nodes.len())
+    jolt.vm.intern.bits_ensure_words(mut gc.hamt_marked_bits, heap.hamt_nodes.len())
+    jolt.vm.intern.bits_ensure_words(mut gc.btree_marked_bits, heap.btree_nodes.len())
+    jolt.vm.intern.bits_clear_all(mut gc.obj_marked_bits)
+    jolt.vm.intern.bits_clear_all(mut gc.str_marked_bits)
+    jolt.vm.intern.bits_clear_all(mut gc.vec_marked_bits)
+    jolt.vm.intern.bits_clear_all(mut gc.hamt_marked_bits)
+    jolt.vm.intern.bits_clear_all(mut gc.btree_marked_bits)
+}
+
+pub fn finish_mark(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
+    heap.obj_marked_bits = std.mem.take(mut gc.obj_marked_bits)
+    heap.intern.strings.marked_bits = std.mem.take(mut gc.str_marked_bits)
+    heap.vec_marked_bits = std.mem.take(mut gc.vec_marked_bits)
+    heap.hamt_marked_bits = std.mem.take(mut gc.hamt_marked_bits)
+    heap.btree_marked_bits = std.mem.take(mut gc.btree_marked_bits)
+}
+
+@overflow(wrap)
+pub fn mark_value(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
     if v.is_obj() {
         let id = v.as_obj_id()
         let u = id.to_u64()
-        if u < heap.objs.len() && heap.objs[u].alive && !heap.objs[u].marked {
-            heap.objs[u].marked = true
-            gc.obj_worklist.push(id)
+        let w = u >> 6u64
+        if w < heap.obj_alive_bits.len() && w < gc.obj_marked_bits.len() {
+            let mask = 1u64 << (u & 63u64)
+            if (heap.obj_alive_bits[w] & mask) != 0u64 && (gc.obj_marked_bits[w] & mask) == 0u64 {
+                gc.obj_marked_bits[w] = gc.obj_marked_bits[w] | mask
+                gc.obj_worklist.push(id)
+            }
         }
         return
     }
     if v.is_string() {
         let sid = v.as_string_id()
         let u = sid.to_u64()
-        if u < heap.intern.strings.entries.len() && heap.intern.strings.entries[u].alive {
-            heap.intern.strings.entries[u].marked = true
+        let w = u >> 6u64
+        if w < heap.intern.strings.alive_bits.len() && w < gc.str_marked_bits.len() {
+            let mask = 1u64 << (u & 63u64)
+            if (heap.intern.strings.alive_bits[w] & mask) != 0u64 {
+                gc.str_marked_bits[w] = gc.str_marked_bits[w] | mask
+            }
         }
     }
 }
 
-pub fn mark_vec_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u32) {
+@overflow(wrap)
+pub fn mark_vec_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) {
     if node_id == jolt.vm.value.NO_ID {
         return
     }
     let u = node_id.to_u64()
-    if u < heap.vec_nodes.len() && heap.vec_nodes[u].alive && !heap.vec_nodes[u].marked {
-        heap.vec_nodes[u].marked = true
-        gc.vec_node_worklist.push(node_id)
+    let w = u >> 6u64
+    if w < heap.vec_alive_bits.len() && w < gc.vec_marked_bits.len() {
+        let mask = 1u64 << (u & 63u64)
+        if (heap.vec_alive_bits[w] & mask) != 0u64 && (gc.vec_marked_bits[w] & mask) == 0u64 {
+            gc.vec_marked_bits[w] = gc.vec_marked_bits[w] | mask
+            gc.vec_node_worklist.push(node_id)
+        }
     }
 }
 
-pub fn mark_hamt_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u32) {
+@overflow(wrap)
+pub fn mark_hamt_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) {
     if node_id == jolt.vm.value.NO_ID {
         return
     }
     let u = node_id.to_u64()
-    if u < heap.hamt_nodes.len() && heap.hamt_nodes[u].alive && !heap.hamt_nodes[u].marked {
-        heap.hamt_nodes[u].marked = true
-        gc.hamt_node_worklist.push(node_id)
+    let w = u >> 6u64
+    if w < heap.hamt_alive_bits.len() && w < gc.hamt_marked_bits.len() {
+        let mask = 1u64 << (u & 63u64)
+        if (heap.hamt_alive_bits[w] & mask) != 0u64 && (gc.hamt_marked_bits[w] & mask) == 0u64 {
+            gc.hamt_marked_bits[w] = gc.hamt_marked_bits[w] | mask
+            gc.hamt_node_worklist.push(node_id)
+        }
     }
 }
 
-pub fn mark_btree_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u32) {
+@overflow(wrap)
+pub fn mark_btree_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) {
     if node_id == jolt.vm.value.NO_ID {
         return
     }
     let u = node_id.to_u64()
-    if u < heap.btree_nodes.len() && heap.btree_nodes[u].alive && !heap.btree_nodes[u].marked {
-        heap.btree_nodes[u].marked = true
-        gc.btree_node_worklist.push(node_id)
+    let w = u >> 6u64
+    if w < heap.btree_alive_bits.len() && w < gc.btree_marked_bits.len() {
+        let mask = 1u64 << (u & 63u64)
+        if (heap.btree_alive_bits[w] & mask) != 0u64 && (gc.btree_marked_bits[w] & mask) == 0u64 {
+            gc.btree_marked_bits[w] = gc.btree_marked_bits[w] | mask
+            gc.btree_node_worklist.push(node_id)
+        }
     }
 }
 
-priv fn drain_pending(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
-    let i: u64 = 0
-    while i < gc.pending_vals.len() {
-        mark_value(mut gc, mut heap, gc.pending_vals[i])
-        i += 1
-    }
-    gc.pending_vals.clear()
-
-    let j: u64 = 0
-    while j < gc.pending_vec_nodes.len() {
-        mark_vec_node(mut gc, mut heap, gc.pending_vec_nodes[j])
-        j += 1
-    }
-    gc.pending_vec_nodes.clear()
-
-    let k: u64 = 0
-    while k < gc.pending_hamt_nodes.len() {
-        mark_hamt_node(mut gc, mut heap, gc.pending_hamt_nodes[k])
-        k += 1
-    }
-    gc.pending_hamt_nodes.clear()
-
-    let b: u64 = 0
-    while b < gc.pending_btree_nodes.len() {
-        mark_btree_node(mut gc, mut heap, gc.pending_btree_nodes[b])
-        b += 1
-    }
-    gc.pending_btree_nodes.clear()
-}
-
-pub fn trace_heap_obj(mut gc: GcState, mut heap: jolt.vm.heap.Heap, obj_id: u32) {
+pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
     let u = obj_id.to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return
@@ -143,214 +226,215 @@ pub fn trace_heap_obj(mut gc: GcState, mut heap: jolt.vm.heap.Heap, obj_id: u32)
         | .RegexObj { .. } | .JvmObj { .. } | .SchemeProc { .. } => ()
 
         .Ratio { num, den } => {
-            gc.pending_vals.push(num)
-            gc.pending_vals.push(den)
+            mark_value(mut gc, heap, num)
+            mark_value(mut gc, heap, den)
         }
         .BigDecimal { unscaled, .. } => {
-            gc.pending_vals.push(unscaled)
+            mark_value(mut gc, heap, unscaled)
         }
         .Symbol { meta, .. } => {
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, meta)
         }
         .EmptyList { meta } => {
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, meta)
         }
         .List { first, rest, meta, .. } => {
-            gc.pending_vals.push(first)
-            gc.pending_vals.push(rest)
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, first)
+            mark_value(mut gc, heap, rest)
+            mark_value(mut gc, heap, meta)
         }
         .Cons { first, more, meta } => {
-            gc.pending_vals.push(first)
-            gc.pending_vals.push(more)
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, first)
+            mark_value(mut gc, heap, more)
+            mark_value(mut gc, heap, meta)
         }
         .Vector { root, tail, meta, .. } => {
-            gc.pending_vec_nodes.push(root)
+            mark_vec_node(mut gc, heap, root)
             for item in tail {
-                gc.pending_vals.push(item)
+                mark_value(mut gc, heap, item)
             }
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, meta)
         }
         .SubVec { vec_val, meta, .. } => {
-            gc.pending_vals.push(vec_val)
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, vec_val)
+            mark_value(mut gc, heap, meta)
         }
         .TransientVector { root, tail, .. } => {
-            gc.pending_vec_nodes.push(root)
+            mark_vec_node(mut gc, heap, root)
             for item in tail {
-                gc.pending_vals.push(item)
+                mark_value(mut gc, heap, item)
             }
         }
-        .ArrayMap { keys, vals, meta, .. } => {
-            for kv in keys {
-                gc.pending_vals.push(kv)
+        .ArrayMap { entries, meta, .. } => {
+            for pair in entries {
+                mark_value(mut gc, heap, pair.0)
+                mark_value(mut gc, heap, pair.1)
             }
-            for vv in vals {
-                gc.pending_vals.push(vv)
-            }
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, meta)
         }
         .HashMap { root, has_null, null_val, meta, .. } => {
-            gc.pending_hamt_nodes.push(root)
+            mark_hamt_node(mut gc, heap, root)
             if has_null {
-                gc.pending_vals.push(null_val)
+                mark_value(mut gc, heap, null_val)
             }
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, meta)
         }
         .TransientMap { root, has_null, null_val, .. } => {
-            gc.pending_hamt_nodes.push(root)
+            mark_hamt_node(mut gc, heap, root)
             if has_null {
-                gc.pending_vals.push(null_val)
+                mark_value(mut gc, heap, null_val)
             }
         }
         .MapEntry { key, val } => {
-            gc.pending_vals.push(key)
-            gc.pending_vals.push(val)
+            mark_value(mut gc, heap, key)
+            mark_value(mut gc, heap, val)
         }
         .SortedMap { comparator, root, meta, .. } => {
-            gc.pending_vals.push(comparator)
-            gc.pending_btree_nodes.push(root)
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, comparator)
+            mark_btree_node(mut gc, heap, root)
+            mark_value(mut gc, heap, meta)
         }
         .HashSet { map_val, meta } => {
-            gc.pending_vals.push(map_val)
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, map_val)
+            mark_value(mut gc, heap, meta)
         }
         .TransientSet { tmap_val, .. } => {
-            gc.pending_vals.push(tmap_val)
+            mark_value(mut gc, heap, tmap_val)
         }
         .SortedSet { smap_val, meta, .. } => {
-            gc.pending_vals.push(smap_val)
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, smap_val)
+            mark_value(mut gc, heap, meta)
         }
-        .BTreeSeq { nodes, meta, .. } => {
-            for nid in nodes {
-                gc.pending_btree_nodes.push(nid)
+        .BTreeSeq { stack, meta, .. } => {
+            for frame in stack {
+                mark_btree_node(mut gc, heap, frame.0)
             }
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, meta)
         }
         .VecSeq { vec_val, meta, .. } => {
-            gc.pending_vals.push(vec_val)
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, vec_val)
+            mark_value(mut gc, heap, meta)
         }
         .Queue { front, rear, meta, .. } => {
-            gc.pending_vals.push(front)
-            gc.pending_vals.push(rear)
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, front)
+            mark_value(mut gc, heap, rear)
+            mark_value(mut gc, heap, meta)
         }
         .LazySeq { thunk, seq_val, meta, .. } => {
-            gc.pending_vals.push(thunk)
-            gc.pending_vals.push(seq_val)
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, thunk)
+            mark_value(mut gc, heap, seq_val)
+            mark_value(mut gc, heap, meta)
         }
-        .Range { start, end, step, meta, .. } => {
-            gc.pending_vals.push(start)
-            gc.pending_vals.push(end)
-            gc.pending_vals.push(step)
-            gc.pending_vals.push(meta)
+        .LongRange { meta, .. } => {
+            mark_value(mut gc, heap, meta)
+        }
+        .Range { start, end, step, meta } => {
+            mark_value(mut gc, heap, start)
+            mark_value(mut gc, heap, end)
+            mark_value(mut gc, heap, step)
+            mark_value(mut gc, heap, meta)
         }
         .ChunkedSeq { chunk, more, meta, .. } => {
             for item in chunk {
-                gc.pending_vals.push(item)
+                mark_value(mut gc, heap, item)
             }
-            gc.pending_vals.push(more)
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, more)
+            mark_value(mut gc, heap, meta)
         }
         .ArrayChunk { items, .. } => {
             for item in items {
-                gc.pending_vals.push(item)
+                mark_value(mut gc, heap, item)
             }
         }
         .StringSeq { str_val, .. } => {
-            gc.pending_vals.push(str_val)
+            mark_value(mut gc, heap, str_val)
         }
         .Reduced(v) => {
-            gc.pending_vals.push(v)
+            mark_value(mut gc, heap, v)
         }
         .Closure { upvalues, meta, .. } => {
             for uv in upvalues {
-                gc.pending_vals.push(uv)
+                mark_value(mut gc, heap, uv)
             }
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, meta)
         }
         .MutCell { val } => {
-            gc.pending_vals.push(val)
+            mark_value(mut gc, heap, val)
         }
         .BindingCell { val, .. } => {
-            gc.pending_vals.push(val)
+            mark_value(mut gc, heap, val)
         }
-        .BindingFrame { parent, cell_objs, .. } => {
-            gc.pending_vals.push(parent)
-            for cid in cell_objs {
-                if cid != jolt.vm.value.NO_ID {
-                    gc.pending_vals.push(jolt.vm.value.JVal.obj_id(cid))
+        .BindingFrame { parent, entries, .. } => {
+            mark_value(mut gc, heap, parent)
+            for pair in entries {
+                if pair.1 != jolt.vm.value.NO_ID {
+                    mark_value(mut gc, heap, jolt.vm.value.JVal.obj_id(pair.1))
                 }
             }
         }
         .Atom { val, meta, validator, watches } => {
-            gc.pending_vals.push(val)
-            gc.pending_vals.push(meta)
-            gc.pending_vals.push(validator)
-            gc.pending_vals.push(watches)
+            mark_value(mut gc, heap, val)
+            mark_value(mut gc, heap, meta)
+            mark_value(mut gc, heap, validator)
+            mark_value(mut gc, heap, watches)
         }
         .Volatile { val } => {
-            gc.pending_vals.push(val)
+            mark_value(mut gc, heap, val)
         }
         .Delay { fn_val, val, err, .. } => {
-            gc.pending_vals.push(fn_val)
-            gc.pending_vals.push(val)
-            gc.pending_vals.push(err)
+            mark_value(mut gc, heap, fn_val)
+            mark_value(mut gc, heap, val)
+            mark_value(mut gc, heap, err)
         }
         .Promise { val, .. } => {
-            gc.pending_vals.push(val)
+            mark_value(mut gc, heap, val)
         }
         .Protocol(pb) => {
             for method_vec in pb.view().impls.values_view() {
                 for mv in method_vec {
-                    gc.pending_vals.push(mv)
+                    mark_value(mut gc, heap, mv)
                 }
             }
         }
-        .Multimethod { dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, .. } => {
-            gc.pending_vals.push(dispatch_fn)
-            gc.pending_vals.push(default_val)
-            gc.pending_vals.push(hierarchy_var)
-            gc.pending_vals.push(method_table)
-            gc.pending_vals.push(prefer_table)
+        .Multimethod(mb) => {
+            let m = mb.view()
+            mark_value(mut gc, heap, m.dispatch_fn)
+            mark_value(mut gc, heap, m.default_val)
+            mark_value(mut gc, heap, m.hierarchy_var)
+            mark_value(mut gc, heap, m.method_table)
+            mark_value(mut gc, heap, m.prefer_table)
         }
         .RecordInstance { fields, ext_map, meta, .. } => {
             for fv in fields {
-                gc.pending_vals.push(fv)
+                mark_value(mut gc, heap, fv)
             }
-            gc.pending_vals.push(ext_map)
-            gc.pending_vals.push(meta)
+            mark_value(mut gc, heap, ext_map)
+            mark_value(mut gc, heap, meta)
         }
         .DeftypeInstance { fields, .. } => {
             for fv in fields {
-                gc.pending_vals.push(fv)
+                mark_value(mut gc, heap, fv)
             }
         }
         .Throwable { message, data, cause, stack_trace, .. } => {
-            gc.pending_vals.push(message)
-            gc.pending_vals.push(data)
-            gc.pending_vals.push(cause)
-            gc.pending_vals.push(stack_trace)
+            mark_value(mut gc, heap, message)
+            mark_value(mut gc, heap, data)
+            mark_value(mut gc, heap, cause)
+            mark_value(mut gc, heap, stack_trace)
         }
         .SchemePair { car, cdr } => {
-            gc.pending_vals.push(car)
-            gc.pending_vals.push(cdr)
+            mark_value(mut gc, heap, car)
+            mark_value(mut gc, heap, cdr)
         }
         .SchemeVec { items } => {
             for item in items {
-                gc.pending_vals.push(item)
+                mark_value(mut gc, heap, item)
             }
         }
     }
-    drain_pending(mut gc, mut heap)
 }
 
-priv fn trace_vec_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u32) {
+priv fn trace_vec_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) {
     let u = node_id.to_u64()
     if u >= heap.vec_nodes.len() || !heap.vec_nodes[u].alive {
         return
@@ -359,19 +443,18 @@ priv fn trace_vec_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u3
         .Free => ()
         .Internal { children } | .RrbBranch { children, .. } => {
             for cid in children {
-                gc.pending_vec_nodes.push(cid)
+                mark_vec_node(mut gc, heap, cid)
             }
         }
         .Leaf { items } => {
             for item in items {
-                gc.pending_vals.push(item)
+                mark_value(mut gc, heap, item)
             }
         }
     }
-    drain_pending(mut gc, mut heap)
 }
 
-priv fn trace_hamt_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u32) {
+priv fn trace_hamt_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) {
     let u = node_id.to_u64()
     if u >= heap.hamt_nodes.len() || !heap.hamt_nodes[u].alive {
         return
@@ -382,28 +465,27 @@ priv fn trace_hamt_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u
             for entry in entries {
                 match entry {
                     .Kv { key, val } => {
-                        gc.pending_vals.push(key)
-                        gc.pending_vals.push(val)
+                        mark_value(mut gc, heap, key)
+                        mark_value(mut gc, heap, val)
                     }
                     .SubNode { node_id: cid } => {
-                        gc.pending_hamt_nodes.push(cid)
+                        mark_hamt_node(mut gc, heap, cid)
                     }
                 }
             }
         }
         .Collision { keys, vals, .. } => {
             for kv in keys {
-                gc.pending_vals.push(kv)
+                mark_value(mut gc, heap, kv)
             }
             for vv in vals {
-                gc.pending_vals.push(vv)
+                mark_value(mut gc, heap, vv)
             }
         }
     }
-    drain_pending(mut gc, mut heap)
 }
 
-priv fn trace_btree_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u32) {
+priv fn trace_btree_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) {
     let u = node_id.to_u64()
     if u >= heap.btree_nodes.len() || !heap.btree_nodes[u].alive {
         return
@@ -412,25 +494,24 @@ priv fn trace_btree_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: 
         .Free => ()
         .Leaf { keys, vals } => {
             for kv in keys {
-                gc.pending_vals.push(kv)
+                mark_value(mut gc, heap, kv)
             }
             for vv in vals {
-                gc.pending_vals.push(vv)
+                mark_value(mut gc, heap, vv)
             }
         }
         .Inner { max_keys, children } => {
             for mk in max_keys {
-                gc.pending_vals.push(mk)
+                mark_value(mut gc, heap, mk)
             }
             for cid in children {
-                gc.pending_btree_nodes.push(cid)
+                mark_btree_node(mut gc, heap, cid)
             }
         }
     }
-    drain_pending(mut gc, mut heap)
 }
 
-pub fn drain_trie_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
+pub fn drain_trie_worklists(mut gc: GcState, heap: jolt.vm.heap.Heap) {
     while !gc.vec_node_worklist.is_empty()
         || !gc.hamt_node_worklist.is_empty()
         || !gc.btree_node_worklist.is_empty()
@@ -439,24 +520,24 @@ pub fn drain_trie_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
             let last = gc.vec_node_worklist.len() - 1
             let vid = gc.vec_node_worklist[last]
             gc.vec_node_worklist.truncate(last)
-            trace_vec_node(mut gc, mut heap, vid)
+            trace_vec_node(mut gc, heap, vid)
         }
         while !gc.hamt_node_worklist.is_empty() {
             let last = gc.hamt_node_worklist.len() - 1
             let hid = gc.hamt_node_worklist[last]
             gc.hamt_node_worklist.truncate(last)
-            trace_hamt_node(mut gc, mut heap, hid)
+            trace_hamt_node(mut gc, heap, hid)
         }
         while !gc.btree_node_worklist.is_empty() {
             let last = gc.btree_node_worklist.len() - 1
             let bid = gc.btree_node_worklist[last]
             gc.btree_node_worklist.truncate(last)
-            trace_btree_node(mut gc, mut heap, bid)
+            trace_btree_node(mut gc, heap, bid)
         }
     }
 }
 
-priv fn drain_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
+priv fn drain_worklists(mut gc: GcState, heap: jolt.vm.heap.Heap) {
     while !gc.obj_worklist.is_empty()
         || !gc.vec_node_worklist.is_empty()
         || !gc.hamt_node_worklist.is_empty()
@@ -466,114 +547,227 @@ priv fn drain_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
             let last = gc.obj_worklist.len() - 1
             let oid = gc.obj_worklist[last]
             gc.obj_worklist.truncate(last)
-            trace_heap_obj(mut gc, mut heap, oid)
+            trace_heap_obj(mut gc, heap, oid)
         }
-        drain_trie_worklists(mut gc, mut heap)
+        drain_trie_worklists(mut gc, heap)
     }
 }
 
 @overflow(wrap)
-pub fn sweep_heap(mut heap: jolt.vm.heap.Heap) -> GcStats {
+pub fn sweep_heap_with_dead(
+    mut heap: jolt.vm.heap.Heap,
+    mut dead_out: SweepDeadList,
+    collect_dead: bool
+) -> GcStats {
+    let has_jvm_ids = !heap.jvm_val_ids.is_empty()
     let freed_objs: u64 = 0
-    for i in 0..heap.objs.len() {
-        if heap.objs[i].alive {
-            if heap.objs[i].marked {
-                heap.objs[i].marked = false
-            } else {
-                if heap.objs[i].obj is .JvmObj { .. } {
-                    let _ = heap.jvm_val_ids.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), heap.objs[i].gen))
+    let w = heap.obj_alive_bits.len()
+    while w > 0u64 {
+        w -= 1u64
+        let alive_w = heap.obj_alive_bits[w]
+        let marked_w = if w < heap.obj_marked_bits.len() { heap.obj_marked_bits[w] } else { 0u64 }
+        if w < heap.obj_marked_bits.len() && marked_w != 0u64 {
+            heap.obj_marked_bits[w] = 0u64
+        }
+        let dead = alive_w & (marked_w ^ std.u64.MAX)
+        if dead != 0u64 {
+            let base = w * 64u64
+            let cur = dead
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < heap.objs.len() && heap.objs[i].alive {
+                    let old_gen = heap.objs[i].gen
+                    if has_jvm_ids || collect_dead {
+                        match heap.objs[i].obj {
+                            .JvmObj { kind, payload_idx, .. } => {
+                                if has_jvm_ids {
+                                    let _ = heap.jvm_val_ids.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), old_gen))
+                                }
+                                if collect_dead {
+                                    dead_out.dead_jvm_objs.push((kind, payload_idx))
+                                }
+                            }
+                            .Throwable { .. } => {
+                                if collect_dead {
+                                    dead_out.dead_throwables.push((i.to_u32(), old_gen))
+                                }
+                            }
+                            .DeftypeInstance { .. } => {
+                                if collect_dead {
+                                    dead_out.dead_deftypes.push((i.to_u32(), old_gen))
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                    heap.objs[i].alive = false
+                    heap.objs[i].gen = old_gen + 1u32
+                    heap.objs[i].obj = .Free
+                    heap.free_objs.push(i.to_u32())
+                    heap.live_objs -= 1
+                    freed_objs += 1
                 }
-                heap.objs[i].alive = false
-                heap.objs[i].marked = false
-                heap.objs[i].gen += 1u32
-                heap.objs[i].obj = .Free
-                heap.free_objs.push(i.to_u32())
-                heap.live_objs -= 1
-                freed_objs += 1
             }
+            heap.obj_alive_bits[w] = alive_w
         }
     }
 
     let freed_strings: u64 = 0
-    for i in 0..heap.intern.strings.entries.len() {
-        if heap.intern.strings.entries[i].alive {
-            if heap.intern.strings.entries[i].marked {
-                heap.intern.strings.entries[i].marked = false
-            } else {
-                heap.intern.strings.entries[i].alive = false
-                heap.intern.strings.entries[i].marked = false
-                heap.intern.strings.entries[i].gen += 1u32
-                heap.intern.strings.entries[i].text = ""
-                heap.intern.strings.entries[i].cp_len = 0
-                heap.intern.strings.entries[i].java_hash = 0
-                heap.intern.strings.entries[i].hasheq = 0
-                heap.intern.strings.free_ids.push(i.to_u32())
-                heap.intern.strings.live_count -= 1
-                freed_strings += 1
+    let sw = heap.intern.strings.alive_bits.len()
+    while sw > 0u64 {
+        sw -= 1u64
+        let alive_w = heap.intern.strings.alive_bits[sw]
+        let marked_w = if sw < heap.intern.strings.marked_bits.len() { heap.intern.strings.marked_bits[sw] } else { 0u64 }
+        if sw < heap.intern.strings.marked_bits.len() && marked_w != 0u64 {
+            heap.intern.strings.marked_bits[sw] = 0u64
+        }
+        let dead = alive_w & (marked_w ^ std.u64.MAX)
+        if dead != 0u64 {
+            let base = sw * 64u64
+            let cur = dead
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < heap.intern.strings.entries.len() && heap.intern.strings.entries[i].alive {
+                    heap.intern.strings.entries[i].alive = false
+                    heap.intern.strings.entries[i].gen += 1u32
+                    heap.intern.strings.entries[i].text = ""
+                    heap.intern.strings.entries[i].cp_len = 0
+                    heap.intern.strings.entries[i].java_hash = 0
+                    heap.intern.strings.entries[i].hasheq = 0
+                    heap.intern.strings.free_ids.push(i.to_u32())
+                    heap.intern.strings.live_count -= 1
+                    freed_strings += 1
+                }
             }
+            heap.intern.strings.alive_bits[sw] = alive_w
         }
     }
 
     let freed_vec_nodes: u64 = 0
-    for i in 0..heap.vec_nodes.len() {
-        if heap.vec_nodes[i].alive {
-            if heap.vec_nodes[i].marked {
-                heap.vec_nodes[i].marked = false
-            } else {
-                heap.vec_nodes[i].alive = false
-                heap.vec_nodes[i].marked = false
-                heap.vec_nodes[i].gen += 1u32
-                heap.vec_nodes[i].edit_id = 0
-                heap.vec_nodes[i].kind = .Free
-                heap.free_vec_nodes.push(i.to_u32())
-                heap.live_vec_nodes -= 1
-                freed_vec_nodes += 1
+    let vw = heap.vec_alive_bits.len()
+    while vw > 0u64 {
+        vw -= 1u64
+        let alive_w = heap.vec_alive_bits[vw]
+        let marked_w = if vw < heap.vec_marked_bits.len() { heap.vec_marked_bits[vw] } else { 0u64 }
+        if vw < heap.vec_marked_bits.len() && marked_w != 0u64 {
+            heap.vec_marked_bits[vw] = 0u64
+        }
+        let dead = alive_w & (marked_w ^ std.u64.MAX)
+        if dead != 0u64 {
+            let base = vw * 64u64
+            let cur = dead
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < heap.vec_nodes.len() && heap.vec_nodes[i].alive {
+                    heap.vec_nodes[i].alive = false
+                    heap.vec_nodes[i].gen += 1u32
+                    heap.vec_nodes[i].edit_id = 0
+                    heap.vec_nodes[i].kind = .Free
+                    heap.free_vec_nodes.push(i.to_u32())
+                    heap.live_vec_nodes -= 1
+                    freed_vec_nodes += 1
+                }
             }
+            heap.vec_alive_bits[vw] = alive_w
         }
     }
 
     let freed_hamt_nodes: u64 = 0
-    for i in 0..heap.hamt_nodes.len() {
-        if heap.hamt_nodes[i].alive {
-            if heap.hamt_nodes[i].marked {
-                heap.hamt_nodes[i].marked = false
-            } else {
-                heap.hamt_nodes[i].alive = false
-                heap.hamt_nodes[i].marked = false
-                heap.hamt_nodes[i].gen += 1u32
-                heap.hamt_nodes[i].edit_id = 0
-                heap.hamt_nodes[i].kind = .Free
-                heap.free_hamt_nodes.push(i.to_u32())
-                heap.live_hamt_nodes -= 1
-                freed_hamt_nodes += 1
+    let hw = heap.hamt_alive_bits.len()
+    while hw > 0u64 {
+        hw -= 1u64
+        let alive_w = heap.hamt_alive_bits[hw]
+        let marked_w = if hw < heap.hamt_marked_bits.len() { heap.hamt_marked_bits[hw] } else { 0u64 }
+        if hw < heap.hamt_marked_bits.len() && marked_w != 0u64 {
+            heap.hamt_marked_bits[hw] = 0u64
+        }
+        let dead = alive_w & (marked_w ^ std.u64.MAX)
+        if dead != 0u64 {
+            let base = hw * 64u64
+            let cur = dead
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < heap.hamt_nodes.len() && heap.hamt_nodes[i].alive {
+                    heap.hamt_nodes[i].alive = false
+                    heap.hamt_nodes[i].gen += 1u32
+                    heap.hamt_nodes[i].edit_id = 0
+                    heap.hamt_nodes[i].kind = .Free
+                    heap.free_hamt_nodes.push(i.to_u32())
+                    heap.live_hamt_nodes -= 1
+                    freed_hamt_nodes += 1
+                }
             }
+            heap.hamt_alive_bits[hw] = alive_w
         }
     }
 
     let freed_btree_nodes: u64 = 0
-    for i in 0..heap.btree_nodes.len() {
-        if heap.btree_nodes[i].alive {
-            if heap.btree_nodes[i].marked {
-                heap.btree_nodes[i].marked = false
-            } else {
-                heap.btree_nodes[i].alive = false
-                heap.btree_nodes[i].marked = false
-                heap.btree_nodes[i].gen += 1u32
-                heap.btree_nodes[i].kind = .Free
-                heap.free_btree_nodes.push(i.to_u32())
-                heap.live_btree_nodes -= 1
-                freed_btree_nodes += 1
+    let bw = heap.btree_alive_bits.len()
+    while bw > 0u64 {
+        bw -= 1u64
+        let alive_w = heap.btree_alive_bits[bw]
+        let marked_w = if bw < heap.btree_marked_bits.len() { heap.btree_marked_bits[bw] } else { 0u64 }
+        if bw < heap.btree_marked_bits.len() && marked_w != 0u64 {
+            heap.btree_marked_bits[bw] = 0u64
+        }
+        let dead = alive_w & (marked_w ^ std.u64.MAX)
+        if dead != 0u64 {
+            let base = bw * 64u64
+            let cur = dead
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < heap.btree_nodes.len() && heap.btree_nodes[i].alive {
+                    heap.btree_nodes[i].alive = false
+                    heap.btree_nodes[i].gen += 1u32
+                    heap.btree_nodes[i].kind = .Free
+                    heap.free_btree_nodes.push(i.to_u32())
+                    heap.live_btree_nodes -= 1
+                    freed_btree_nodes += 1
+                }
             }
+            heap.btree_alive_bits[bw] = alive_w
         }
     }
 
     let total_live = jolt.vm.heap.total_live_count(heap)
-    let doubled = total_live * 2
-    heap.next_gc_threshold = if doubled > jolt.vm.heap.GC_MIN_THRESHOLD {
-        doubled
+    heap.next_gc_threshold = if heap.gc_adaptive {
+        let headroom = if heap.gc_headroom_min > total_live {
+            heap.gc_headroom_min
+        } else {
+            total_live
+        }
+        let next = total_live + headroom
+        if next > jolt.vm.heap.GC_MIN_THRESHOLD { next } else { jolt.vm.heap.GC_MIN_THRESHOLD }
     } else {
-        jolt.vm.heap.GC_MIN_THRESHOLD
+        let doubled = total_live * 2
+        if doubled > jolt.vm.heap.GC_MIN_THRESHOLD {
+            doubled
+        } else {
+            jolt.vm.heap.GC_MIN_THRESHOLD
+        }
     }
+    heap.alloc_bytes_since_gc = 0u64
+    heap.intern.strings.alloc_bytes_since_gc = 0u64
     heap.gc_collections += 1
 
     GcStats {
@@ -591,24 +785,31 @@ pub fn sweep_heap(mut heap: jolt.vm.heap.Heap) -> GcStats {
     }
 }
 
+pub fn sweep_heap(mut heap: jolt.vm.heap.Heap) -> GcStats {
+    let empty_dead = SweepDeadList.new()
+    sweep_heap_with_dead(mut heap, mut empty_dead, false)
+}
+
 pub fn collect_with_roots(mut heap: jolt.vm.heap.Heap, external_roots: [jolt.vm.value.JVal]) -> GcStats {
     let gc = GcState.new()
-    mark_value(mut gc, mut heap, heap.empty_vec_val)
-    mark_value(mut gc, mut heap, heap.empty_map_val)
-    mark_value(mut gc, mut heap, heap.empty_set_val)
-    mark_value(mut gc, mut heap, heap.empty_list_val)
+    begin_mark(mut gc, mut heap)
+    mark_value(mut gc, heap, heap.empty_vec_val)
+    mark_value(mut gc, heap, heap.empty_map_val)
+    mark_value(mut gc, heap, heap.empty_set_val)
+    mark_value(mut gc, heap, heap.empty_list_val)
 
     let hi: u64 = 0
     while hi < heap.host_roots.len() {
         let rv = heap.host_roots[hi]
-        mark_value(mut gc, mut heap, rv)
+        mark_value(mut gc, heap, rv)
         hi += 1
     }
 
     for rv in external_roots {
-        mark_value(mut gc, mut heap, rv)
+        mark_value(mut gc, heap, rv)
     }
 
-    drain_worklists(mut gc, mut heap)
+    drain_worklists(mut gc, heap)
+    finish_mark(mut gc, mut heap)
     sweep_heap(mut heap)
 }

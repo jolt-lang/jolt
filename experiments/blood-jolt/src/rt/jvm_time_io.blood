@@ -66,8 +66,7 @@ priv fn normalize_sec_nano(secs: i64, nano_adj: i64) -> (i64, i32) {
 
 pub fn duration_alloc(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, secs: i64, nano_adj: i64) -> jolt.vm.value.JVal {
     let (s, n) = normalize_sec_nano(secs, nano_adj)
-    let pidx = store.durations.len().to_u32()
-    store.durations.push(jolt.rt.jvm_nio_util.DurationData { secs: s, nanos: n })
+    let pidx = jolt.rt.jvm_nio_util.alloc_duration_slot(mut store, jolt.rt.jvm_nio_util.DurationData { secs: s, nanos: n })
     let v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_DURATION, jolt.rt.jvm_nio_util.JVM_KIND_DURATION, pidx)
     jolt.vm.heap.set_jvm_val_identity(mut heap, v, jolt.rt.jvm_nio_util.JVM_KIND_DURATION, "$s:$n", jolt.rt.jvm_nio_util.duration_hash_code(s, n))
     v
@@ -208,8 +207,7 @@ pub fn dispatch_duration_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.
 
 pub fn instant_alloc(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, epoch_sec: i64, nano_adj: i64) -> jolt.vm.value.JVal {
     let (s, n) = normalize_sec_nano(epoch_sec, nano_adj)
-    let pidx = store.instants.len().to_u32()
-    store.instants.push(jolt.rt.jvm_nio_util.InstantData { epoch_sec: s, nano: n })
+    let pidx = jolt.rt.jvm_nio_util.alloc_instant_slot(mut store, jolt.rt.jvm_nio_util.InstantData { epoch_sec: s, nano: n })
     let v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_INSTANT, jolt.rt.jvm_nio_util.JVM_KIND_INSTANT, pidx)
     jolt.vm.heap.set_jvm_val_identity(mut heap, v, jolt.rt.jvm_nio_util.JVM_KIND_INSTANT, "$s:$n", jolt.rt.jvm_nio_util.instant_hash_code(s, n))
     v
@@ -2308,8 +2306,7 @@ pub fn dispatch_jvm_new(
         return .Ok(jolt.vm.ops.make_double_raw(mut heap, bits, true))
     }
     if cid == jolt.rt.jvm_classes.CLS_STRING_WRITER {
-        let pidx = store.string_writers.len().to_u32()
-        store.string_writers.push("")
+        let pidx = jolt.rt.jvm_nio_util.alloc_string_writer_slot(mut store, "")
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_STRING_WRITER, jolt.rt.jvm_nio_util.JVM_KIND_STRING_WRITER, pidx))
     }
     if cid == jolt.rt.jvm_classes.CLS_STRING_TOKENIZER {
@@ -2326,8 +2323,7 @@ pub fn dispatch_jvm_new(
         }
         let ret_delims = args.len() == 3 && jolt.vm.value.is_truthy(args[2])
         let len = text.len()
-        let pidx = store.string_tokenizers.len().to_u32()
-        store.string_tokenizers.push(jolt.rt.jvm_nio_util.StringTokenizerData {
+        let pidx = jolt.rt.jvm_nio_util.alloc_string_tokenizer_slot(mut store, jolt.rt.jvm_nio_util.StringTokenizerData {
             text: move text, delims: move delims, ret_delims, pos: 0, len
         })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_STRING_TOKENIZER, jolt.rt.jvm_nio_util.JVM_KIND_STRING_TOKENIZER, pidx))

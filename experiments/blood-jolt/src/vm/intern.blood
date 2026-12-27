@@ -473,12 +473,72 @@ pub fn intern_sym_spelling(mut tbl: SymSpellingTable, ns: Option<str>, name: str
 }
 
 // ============================================================================
+// Dense u64 Bitset Helpers (shared across StringPool, Heap, GC, JvmStore)
+// ============================================================================
+
+@overflow(wrap)
+pub fn bit_get(bits: [u64], idx: u64) -> bool {
+    let w = idx >> 6u64
+    if w >= bits.len() {
+        return false
+    }
+    let mask = 1u64 << (idx & 63u64)
+    (bits[w] & mask) != 0u64
+}
+
+@overflow(wrap)
+pub fn bits_ensure_words(mut bits: Vec<u64>, slot_count: u64) {
+    let need = (slot_count + 63u64) >> 6u64
+    while bits.len() < need {
+        bits.push(0u64)
+    }
+}
+
+@overflow(wrap)
+pub fn bit_set(mut bits: Vec<u64>, idx: u64) {
+    let w = idx >> 6u64
+    while bits.len() <= w {
+        bits.push(0u64)
+    }
+    bits[w] = bits[w] | (1u64 << (idx & 63u64))
+}
+
+@overflow(wrap)
+pub fn bit_clear(mut bits: Vec<u64>, idx: u64) {
+    let w = idx >> 6u64
+    if w < bits.len() {
+        bits[w] = bits[w] & ((1u64 << (idx & 63u64)) ^ std.u64.MAX)
+    }
+}
+
+@overflow(wrap)
+pub fn bits_clear_all(mut bits: Vec<u64>) {
+    let i: u64 = 0u64
+    while i < bits.len() {
+        bits[i] = 0u64
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn bits_truncate(mut bits: Vec<u64>, new_len: u64) {
+    let words = (new_len + 63u64) >> 6u64
+    if bits.len() > words {
+        bits.truncate(words)
+    }
+    let rem = new_len & 63u64
+    if rem != 0u64 && words > 0u64 && bits.len() == words {
+        let keep_mask = (1u64 << rem) - 1u64
+        bits[words - 1u64] = bits[words - 1u64] & keep_mask
+    }
+}
+
+// ============================================================================
 // GC-managed stable-ID String Pool (codepoint-indexed with JVM-exact hashes)
 // ============================================================================
 
 pub struct StringEntry {
     pub alive: bool
-    pub marked: bool
     pub gen: u32
     pub text: str
     pub cp_len: u32
@@ -490,6 +550,11 @@ pub struct StringPool {
     pub entries: Vec<StringEntry>
     pub free_ids: Vec<u32>
     pub live_count: u64
+    pub alive_bits: Vec<u64>
+    pub marked_bits: Vec<u64>
+    pub alloc_bytes_since_gc: u64
+    pub tx_recording: bool
+    pub tx_reused_ids: Vec<u32>
 }
 
 pub fn StringPool.new() -> StringPool {
@@ -497,6 +562,11 @@ pub fn StringPool.new() -> StringPool {
         entries: []
         free_ids: []
         live_count: 0
+        alive_bits: []
+        marked_bits: []
+        alloc_bytes_since_gc: 0u64
+        tx_recording: false
+        tx_reused_ids: []
     }
 }
 
@@ -507,10 +577,12 @@ pub fn alloc_string(mut pool: StringPool, s: str) -> jolt.vm.value.JVal {
         let last = pool.free_ids.len() - 1
         let reused = pool.free_ids[last]
         pool.free_ids.truncate(last)
+        if pool.tx_recording {
+            pool.tx_reused_ids.push(reused)
+        }
         let prev_gen = pool.entries[reused.to_u64()].gen
         pool.entries[reused.to_u64()] = StringEntry {
             alive: true
-            marked: false
             gen: prev_gen
             text: s.clone()
             cp_len
@@ -523,7 +595,6 @@ pub fn alloc_string(mut pool: StringPool, s: str) -> jolt.vm.value.JVal {
         assert next_id != jolt.vm.value.NO_ID
         pool.entries.push(StringEntry {
             alive: true
-            marked: false
             gen: 0
             text: s.clone()
             cp_len
@@ -532,7 +603,9 @@ pub fn alloc_string(mut pool: StringPool, s: str) -> jolt.vm.value.JVal {
         })
         next_id
     }
+    bit_set(mut pool.alive_bits, entry_id.to_u64())
     pool.live_count += 1
+    pool.alloc_bytes_since_gc += 48u64 + s.len()
     jolt.vm.value.JVal.string_id(entry_id)
 }
 

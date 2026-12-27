@@ -1531,7 +1531,7 @@ priv fn is_sequential_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> boo
     }
     heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. }
         | .Vector { .. } | .SubVec { .. } | .MapEntry { .. } | .Queue { .. }
-        | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. }
+        | .LazySeq { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. }
         | .BTreeSeq { .. } | .VecSeq { .. }
 }
 
@@ -1741,10 +1741,10 @@ priv fn map_get_jvm_opt(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jol
         return .None
     }
     match heap.objs[u].obj {
-        .ArrayMap { keys, vals, .. } => {
-            for i in 0..keys.len() {
-                if jvm_equals(heap, keys[i], key) {
-                    return .Some(vals[i])
+        .ArrayMap { entries, .. } => {
+            for pair in entries {
+                if jvm_equals(heap, pair.0, key) {
+                    return .Some(pair.1)
                 }
             }
             .None
@@ -2059,16 +2059,16 @@ priv fn seq_cursor_next(mut heap: jolt.vm.heap.Heap, c: SeqCursor) -> SeqCurRes 
                 }
                 return .End
             }
-            .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
-                if is_long {
-                    let cnt = range_long_count(cur_i64, end_i64, step_i64)
-                    if idx >= cnt {
-                        return .End
-                    }
-                    let n = cur_i64.wrapping_add(idx.to_i64().wrapping_mul(step_i64))
-                    let elem = make_long(mut heap, n)
-                    return .Next(elem, SeqCursor { val: cur, idx: idx + 1u64, done: false })
+            .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+                let cnt = range_long_count(cur_i64, end_i64, step_i64)
+                if idx >= cnt {
+                    return .End
                 }
+                let n = cur_i64.wrapping_add(idx.to_i64().wrapping_mul(step_i64))
+                let elem = make_long(mut heap, n)
+                return .Next(elem, SeqCursor { val: cur, idx: idx + 1u64, done: false })
+            }
+            .Range { start, end, step, .. } => {
                 if range_is_empty(heap, cur) {
                     return .End
                 }
@@ -2136,7 +2136,7 @@ priv fn is_inf_nonempty_range(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) ->
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
     match heap.objs[u].obj {
-        .Range { end, is_long, .. } => !is_long && end.is_nil() && !range_is_empty(heap, v)
+        .Range { end, .. } => end.is_nil() && !range_is_empty(heap, v)
         _ => false
     }
 }
@@ -2487,10 +2487,10 @@ pub fn range_is_empty(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
         return true
     }
     match heap.objs[u].obj {
-        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
-            if is_long {
-                return range_long_count(cur_i64, end_i64, step_i64) == 0
-            }
+        .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+            return range_long_count(cur_i64, end_i64, step_i64) == 0
+        }
+        .Range { start, end, step, .. } => {
             if end.is_nil() {
                 return match num_cmp_ieee(heap, step, jolt.vm.value.JVal.fixnum(0)) {
                     .Ok(.Some(sdir)) => sdir == 0
@@ -2600,17 +2600,17 @@ pub fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqEl
                 }
                 break
             }
-            .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
-                if is_long {
-                    let n = range_long_count(cur_i64, end_i64, step_i64)
-                    let x = cur_i64
-                    for _ in 0..n {
-                        out.push(.LongVal(x))
-                        x += step_i64
-                    }
-                } else {
-                    range_nonlong_to_elems(heap, start, end, step, mut out)
+            .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+                let n = range_long_count(cur_i64, end_i64, step_i64)
+                let x = cur_i64
+                for _ in 0..n {
+                    out.push(.LongVal(x))
+                    x += step_i64
                 }
+                break
+            }
+            .Range { start, end, step, .. } => {
+                range_nonlong_to_elems(heap, start, end, step, mut out)
                 break
             }
             .Vector { count, .. } => {
@@ -2651,11 +2651,13 @@ pub fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqEl
                 }
                 break
             }
-            .BTreeSeq { nodes, idxs, ascending, mode, .. } => {
-                let sn: Vec<u32> = Vec.with_capacity(nodes.len())
-                let si: Vec<u32> = Vec.with_capacity(idxs.len())
-                Vec.append_copy(mut sn, nodes)
-                Vec.append_copy(mut si, idxs)
+            .BTreeSeq { stack, ascending, mode, .. } => {
+                let sn: Vec<u32> = Vec.with_capacity(stack.len())
+                let si: Vec<u32> = Vec.with_capacity(stack.len())
+                for fr in stack {
+                    sn.push(fr.0)
+                    si.push(fr.1)
+                }
                 btree_stack_collect_elems(heap, mut sn, mut si, ascending, mode, mut out)
                 break
             }
@@ -3179,30 +3181,29 @@ pub fn exact_num_in_bounds(cur: ExactNum, end_opt: Option<ExactNum>, step_dir: i
 priv fn range_count_u32(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
     let u = v.as_obj_id().to_u64()
     match heap.objs[u].obj {
-        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
-            if is_long {
-                range_long_count(cur_i64, end_i64, step_i64).to_u32()
-            } else {
-                if end.is_nil() || range_is_empty(heap, v) {
-                    return 0u32
-                }
-                let .Some(cur) = exact_num_from_jval(heap, start) else { return 0u32 }
-                let .Some(end_n) = exact_num_from_jval(heap, end) else { return 0u32 }
-                let .Some(step_n) = exact_num_from_jval(heap, step) else { return 0u32 }
-                let sdir = exact_num_step_dir(step_n)
-                if sdir == 0 {
-                    return 0u32
-                }
-                let cnt: u32 = 0u32
-                while exact_num_in_bounds(cur, .Some(exact_num_clone(end_n)), sdir) {
-                    cnt += 1u32
-                    match exact_num_add(cur, exact_num_clone(step_n)) {
-                        .Ok(nxt) => { cur = move nxt }
-                        .Err(_) => break
-                    }
-                }
-                cnt
+        .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+            range_long_count(cur_i64, end_i64, step_i64).to_u32()
+        }
+        .Range { start, end, step, .. } => {
+            if end.is_nil() || range_is_empty(heap, v) {
+                return 0u32
             }
+            let .Some(cur) = exact_num_from_jval(heap, start) else { return 0u32 }
+            let .Some(end_n) = exact_num_from_jval(heap, end) else { return 0u32 }
+            let .Some(step_n) = exact_num_from_jval(heap, step) else { return 0u32 }
+            let sdir = exact_num_step_dir(step_n)
+            if sdir == 0 {
+                return 0u32
+            }
+            let cnt: u32 = 0u32
+            while exact_num_in_bounds(cur, .Some(exact_num_clone(end_n)), sdir) {
+                cnt += 1u32
+                match exact_num_add(cur, exact_num_clone(step_n)) {
+                    .Ok(nxt) => { cur = move nxt }
+                    .Err(_) => break
+                }
+            }
+            cnt
         }
         _ => 0u32
     }
@@ -3211,30 +3212,29 @@ priv fn range_count_u32(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
 priv fn range_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u32, str> {
     let u = v.as_obj_id().to_u64()
     match heap.objs[u].obj {
-        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
-            if is_long {
-                .Ok(range_long_count(cur_i64, end_i64, step_i64).to_u32())
-            } else {
-                if end.is_nil() || range_is_empty(heap, v) {
-                    return .Ok(0u32)
-                }
-                let .Some(cur) = exact_num_from_jval(heap, start) else { return .Ok(0u32) }
-                let .Some(end_n) = exact_num_from_jval(heap, end) else { return .Ok(0u32) }
-                let .Some(step_n) = exact_num_from_jval(heap, step) else { return .Ok(0u32) }
-                let sdir = exact_num_step_dir(step_n)
-                if sdir == 0 {
-                    return .Ok(0u32)
-                }
-                let cnt: u32 = 0u32
-                while exact_num_in_bounds(cur, .Some(exact_num_clone(end_n)), sdir) {
-                    cnt += 1u32
-                    match exact_num_add(cur, exact_num_clone(step_n)) {
-                        .Ok(nxt) => { cur = move nxt }
-                        .Err(e) => return .Err(move e)
-                    }
-                }
-                .Ok(cnt)
+        .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+            .Ok(range_long_count(cur_i64, end_i64, step_i64).to_u32())
+        }
+        .Range { start, end, step, .. } => {
+            if end.is_nil() || range_is_empty(heap, v) {
+                return .Ok(0u32)
             }
+            let .Some(cur) = exact_num_from_jval(heap, start) else { return .Ok(0u32) }
+            let .Some(end_n) = exact_num_from_jval(heap, end) else { return .Ok(0u32) }
+            let .Some(step_n) = exact_num_from_jval(heap, step) else { return .Ok(0u32) }
+            let sdir = exact_num_step_dir(step_n)
+            if sdir == 0 {
+                return .Ok(0u32)
+            }
+            let cnt: u32 = 0u32
+            while exact_num_in_bounds(cur, .Some(exact_num_clone(end_n)), sdir) {
+                cnt += 1u32
+                match exact_num_add(cur, exact_num_clone(step_n)) {
+                    .Ok(nxt) => { cur = move nxt }
+                    .Err(e) => return .Err(move e)
+                }
+            }
+            .Ok(cnt)
         }
         _ => .Ok(0u32)
     }
@@ -3289,12 +3289,15 @@ pub fn seq_first(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.
                     .None => jolt.vm.value.JVal.nil()
                 }
             }
-            .Range { start, is_long, cur_i64, .. } => {
+            .LongRange { cur: cur_i64, .. } => {
                 if range_is_empty(heap, cur) {
                     return jolt.vm.value.JVal.nil()
                 }
-                if is_long {
-                    return make_long(mut heap, cur_i64)
+                return make_long(mut heap, cur_i64)
+            }
+            .Range { start, .. } => {
+                if range_is_empty(heap, cur) {
+                    return jolt.vm.value.JVal.nil()
                 }
                 return start
             }
@@ -3428,24 +3431,19 @@ pub fn seq_rest_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> R
                 }
                 return .Ok(jolt.vm.heap.alloc_obj(mut heap, .StringSeq { str_val, idx: idx + 1u32 }))
             }
-            .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
-                if is_long {
-                    if range_long_count(cur_i64, end_i64, step_i64) <= 1 {
-                        return .Ok(heap.empty_list_val)
-                    }
-                    let next_i = cur_i64 + step_i64
-                    let next_start = make_long(mut heap, next_i)
-                    return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Range {
-                        start: next_start
-                        end
-                        step
-                        is_long: true
-                        cur_i64: next_i
-                        end_i64
-                        step_i64
-                        meta: jolt.vm.value.JVal.nil()
-                    }))
+            .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+                if range_long_count(cur_i64, end_i64, step_i64) <= 1 {
+                    return .Ok(heap.empty_list_val)
                 }
+                let next_i = cur_i64 + step_i64
+                return .Ok(jolt.vm.heap.alloc_obj(mut heap, .LongRange {
+                    cur: next_i
+                    end: end_i64
+                    step: step_i64
+                    meta: jolt.vm.value.JVal.nil()
+                }))
+            }
+            .Range { start, end, step, .. } => {
                 if range_is_empty(heap, cur) {
                     return .Ok(heap.empty_list_val)
                 }
@@ -3454,10 +3452,6 @@ pub fn seq_rest_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> R
                     start: next_start
                     end
                     step
-                    is_long: false
-                    cur_i64: 0
-                    end_i64: 0
-                    step_i64: 0
                     meta: jolt.vm.value.JVal.nil()
                 })
                 if !end.is_nil() && range_is_empty(heap, next_r) {
@@ -3609,7 +3603,7 @@ pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.val
                 let n = jolt.vm.intern.codepoint_len(heap.intern.strings, str_val.as_string_id())
                 return if idx >= n { jolt.vm.value.JVal.nil() } else { cur }
             }
-            .Range { .. } => return if range_is_empty(heap, cur) { jolt.vm.value.JVal.nil() } else { cur }
+            .LongRange { .. } | .Range { .. } => return if range_is_empty(heap, cur) { jolt.vm.value.JVal.nil() } else { cur }
             .Vector { count, .. } => {
                 if count == 0u32 { return jolt.vm.value.JVal.nil() }
                 return vec_seq_new(mut heap, cur, 0u32, count, false)
@@ -3619,7 +3613,7 @@ pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.val
                 return vec_seq_new(mut heap, vec_val, start, end, false)
             }
             .VecSeq { idx, end, .. } => return if idx >= end { jolt.vm.value.JVal.nil() } else { cur }
-            .BTreeSeq { nodes, .. } => return if nodes.is_empty() { jolt.vm.value.JVal.nil() } else { cur }
+            .BTreeSeq { stack, .. } => return if stack.is_empty() { jolt.vm.value.JVal.nil() } else { cur }
             .MapEntry { .. } => return cur
             .Queue { count, .. } => return if count == 0u32 { jolt.vm.value.JVal.nil() } else { cur }
             .SortedMap { root, count, .. } => {
@@ -3775,17 +3769,17 @@ priv fn hasheq_impl(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, for_hamt_rou
                 }
                 return jolt.vm.intern.hash_ordered(hashes)
             }
-            .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
-                if is_long {
-                    let n = range_long_count(cur_i64, end_i64, step_i64)
-                    let hashes: Vec<i32> = Vec.with_capacity(n)
-                    let x = cur_i64
-                    for _ in 0..n {
-                        hashes.push(jolt.vm.intern.hash_int64(x))
-                        x += step_i64
-                    }
-                    return jolt.vm.intern.hash_ordered(hashes)
+            .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+                let n = range_long_count(cur_i64, end_i64, step_i64)
+                let hashes: Vec<i32> = Vec.with_capacity(n)
+                let x = cur_i64
+                for _ in 0..n {
+                    hashes.push(jolt.vm.intern.hash_int64(x))
+                    x += step_i64
                 }
+                return jolt.vm.intern.hash_ordered(hashes)
+            }
+            .Range { start, end, step, .. } => {
                 if end.is_nil() {
                     if range_is_empty(heap, v) {
                         return jolt.vm.intern.mix_coll_hash(1, 0u32)
@@ -3952,17 +3946,17 @@ priv fn hasheq_checked_depth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, dep
             }
             .Ok(jolt.vm.intern.hash_ordered(hashes))
         }
-        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
-            if is_long {
-                let n = range_long_count(cur_i64, end_i64, step_i64)
-                let hashes: Vec<i32> = Vec.with_capacity(n)
-                let x = cur_i64
-                for _ in 0..n {
-                    hashes.push(jolt.vm.intern.hash_int64(x))
-                    x += step_i64
-                }
-                return .Ok(jolt.vm.intern.hash_ordered(hashes))
+        .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+            let n = range_long_count(cur_i64, end_i64, step_i64)
+            let hashes: Vec<i32> = Vec.with_capacity(n)
+            let x = cur_i64
+            for _ in 0..n {
+                hashes.push(jolt.vm.intern.hash_int64(x))
+                x += step_i64
             }
+            return .Ok(jolt.vm.intern.hash_ordered(hashes))
+        }
+        .Range { start, end, step, .. } => {
             if end.is_nil() {
                 if range_is_empty(heap, v) {
                     return .Ok(jolt.vm.intern.mix_coll_hash(1, 0u32))
@@ -4073,8 +4067,8 @@ priv fn obj_set_hash_cache(mut heap: jolt.vm.heap.Heap, u: u64, h: i32) {
         .Vector { count, shift, root, tail, meta, .. } => {
             .Vector { count, shift, root, tail: move tail, meta, hash_cache: h, has_hash: true }
         }
-        .ArrayMap { keys, vals, meta, .. } => {
-            .ArrayMap { keys: move keys, vals: move vals, meta, hash_cache: h, has_hash: true }
+        .ArrayMap { entries, meta, .. } => {
+            .ArrayMap { entries: move entries, meta, hash_cache: h, has_hash: true }
         }
         .HashMap { count, root, has_null, null_val, meta, .. } => {
             .HashMap { count, root, has_null, null_val, meta, hash_cache: h, has_hash: true }
@@ -5119,23 +5113,18 @@ pub fn coll_drop_fast(mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal, n_d
             if next_i >= len { return .Some(jolt.vm.value.JVal.nil()) }
             .Some(jolt.vm.heap.alloc_obj(mut heap, .StringSeq { str_val, idx: next_i.to_u32() }))
         }
-        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
-            if is_long {
-                let cnt = range_long_count(cur_i64, end_i64, step_i64)
-                if n_drop.to_u64() >= cnt { return .Some(jolt.vm.value.JVal.nil()) }
-                let next_cur = cur_i64.wrapping_add(n_drop.wrapping_mul(step_i64))
-                let next_start = make_long(mut heap, next_cur)
-                return .Some(jolt.vm.heap.alloc_obj(mut heap, .Range {
-                    start: next_start
-                    end
-                    step
-                    is_long: true
-                    cur_i64: next_cur
-                    end_i64
-                    step_i64
-                    meta: jolt.vm.value.JVal.nil()
-                }))
-            }
+        .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+            let cnt = range_long_count(cur_i64, end_i64, step_i64)
+            if n_drop.to_u64() >= cnt { return .Some(jolt.vm.value.JVal.nil()) }
+            let next_cur = cur_i64.wrapping_add(n_drop.wrapping_mul(step_i64))
+            .Some(jolt.vm.heap.alloc_obj(mut heap, .LongRange {
+                cur: next_cur
+                end: end_i64
+                step: step_i64
+                meta: jolt.vm.value.JVal.nil()
+            }))
+        }
+        .Range { start, end, step, .. } => {
             if end.is_nil() {
                 if as_i64_exact(heap, start) is .Some(s0) {
                     if as_i64_exact(heap, step) is .Some(st0) {
@@ -5148,10 +5137,6 @@ pub fn coll_drop_fast(mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal, n_d
                                 start: ns_v
                                 end
                                 step
-                                is_long: false
-                                cur_i64: 0
-                                end_i64: 0
-                                step_i64: 0
                                 meta: jolt.vm.value.JVal.nil()
                             }))
                         }
@@ -6330,34 +6315,30 @@ pub fn map_from_pairs_with_meta(mut heap: jolt.vm.heap.Heap, pairs: [(jolt.vm.va
             return heap.empty_map_val
         }
         return jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
-            keys: []
-            vals: []
+            entries: []
             meta
             hash_cache: 0
             has_hash: false
         })
     }
     if pairs.len() <= jolt.vm.heap.ARRAY_MAP_THRESHOLD {
-        let keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
-        let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
+        let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(pairs.len())
         for pair in pairs {
             let found: Option<u64> = .None
-            for j in 0..keys.len() {
-                if key_matches(heap, keys[j], pair.0) {
+            for j in 0..entries.len() {
+                if key_matches(heap, entries[j].0, pair.0) {
                     found = .Some(j)
                     break
                 }
             }
             if found is .Some(j) {
-                vals[j] = pair.1
+                entries[j] = (entries[j].0, pair.1)
             } else {
-                keys.push(pair.0)
-                vals.push(pair.1)
+                entries.push(pair)
             }
         }
         return jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
-            keys: move keys
-            vals: move vals
+            entries: move entries
             meta
             hash_cache: 0
             has_hash: false
@@ -6424,7 +6405,7 @@ pub fn map_count(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> u32 {
         return 0
     }
     match heap.objs[u].obj {
-        .ArrayMap { keys, .. } => keys.len().to_u32()
+        .ArrayMap { entries, .. } => entries.len().to_u32()
         .HashMap { count, .. } => count
         .TransientMap { count, persisted, .. } => if persisted { 0u32 } else { count }
         .SortedMap { count, .. } => count
@@ -6441,10 +6422,10 @@ pub fn map_get_opt(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm.
         return .None
     }
     match heap.objs[u].obj {
-        .ArrayMap { keys, vals, .. } => {
-            for i in 0..keys.len() {
-                if key_matches(heap, keys[i], key) {
-                    return .Some(vals[i])
+        .ArrayMap { entries, .. } => {
+            for pair in entries {
+                if key_matches(heap, pair.0, key) {
+                    return .Some(pair.1)
                 }
             }
             .None
@@ -6514,9 +6495,9 @@ pub fn map_entries_raw(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> Vec<(j
         return move out
     }
     match heap.objs[u].obj {
-        .ArrayMap { keys, vals, .. } => {
-            for i in 0..keys.len() {
-                out.push((keys[i], vals[i]))
+        .ArrayMap { entries, .. } => {
+            for pair in entries {
+                out.push(pair)
             }
         }
         .HashMap { root, has_null, null_val, .. } => {
@@ -6555,17 +6536,17 @@ pub fn map_assoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.v
     }
     if heap.objs[u].obj is .ArrayMap { .. } {
         let (found, same_val, klen, meta) = match heap.objs[u].obj {
-            .ArrayMap { keys, vals, meta, .. } => {
+            .ArrayMap { entries, meta, .. } => {
                 let fi: Option<u64> = .None
                 let sv = false
-                for i in 0..keys.len() {
-                    if key_matches(heap, keys[i], key) {
+                for i in 0..entries.len() {
+                    if key_matches(heap, entries[i].0, key) {
                         fi = .Some(i)
-                        sv = identical(vals[i], val)
+                        sv = identical(entries[i].1, val)
                         break
                     }
                 }
-                (fi, sv, keys.len(), meta)
+                (fi, sv, entries.len(), meta)
             }
             _ => (Option<u64>.None, false, 0u64, jolt.vm.value.JVal.nil())
         }
@@ -6573,39 +6554,32 @@ pub fn map_assoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.v
             if same_val {
                 return .Ok(m)
             }
-            let nk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(klen)
-            let nv: Vec<jolt.vm.value.JVal> = Vec.with_capacity(klen)
+            let ne: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(klen)
             match heap.objs[u].obj {
-                .ArrayMap { keys, vals, .. } => {
-                    Vec.append_copy(mut nk, keys)
-                    Vec.append_copy(mut nv, vals)
+                .ArrayMap { entries, .. } => {
+                    for pair in entries { ne.push(pair) }
                 }
                 _ => ()
             }
-            nv[fi] = val
+            ne[fi] = (ne[fi].0, val)
             return .Ok(jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
-                keys: move nk
-                vals: move nv
+                entries: move ne
                 meta
                 hash_cache: 0
                 has_hash: false
             }))
         }
         if klen < jolt.vm.heap.ARRAY_MAP_THRESHOLD {
-            let nk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(klen + 1)
-            let nv: Vec<jolt.vm.value.JVal> = Vec.with_capacity(klen + 1)
+            let ne: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(klen + 1)
             match heap.objs[u].obj {
-                .ArrayMap { keys, vals, .. } => {
-                    Vec.append_copy(mut nk, keys)
-                    Vec.append_copy(mut nv, vals)
+                .ArrayMap { entries, .. } => {
+                    for pair in entries { ne.push(pair) }
                 }
                 _ => ()
             }
-            nk.push(key)
-            nv.push(val)
+            ne.push((key, val))
             return .Ok(jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
-                keys: move nk
-                vals: move nv
+                entries: move ne
                 meta
                 hash_cache: 0
                 has_hash: false
@@ -6716,15 +6690,15 @@ pub fn map_dissoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.
     }
     if heap.objs[u].obj is .ArrayMap { .. } {
         let (found, klen, meta) = match heap.objs[u].obj {
-            .ArrayMap { keys, meta, .. } => {
+            .ArrayMap { entries, meta, .. } => {
                 let fi: Option<u64> = .None
-                for i in 0..keys.len() {
-                    if key_matches(heap, keys[i], key) {
+                for i in 0..entries.len() {
+                    if key_matches(heap, entries[i].0, key) {
                         fi = .Some(i)
                         break
                     }
                 }
-                (fi, keys.len(), meta)
+                (fi, entries.len(), meta)
             }
             _ => (Option<u64>.None, 0u64, jolt.vm.value.JVal.nil())
         }
@@ -6734,22 +6708,19 @@ pub fn map_dissoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.
         if klen == 1 {
             return coll_with_meta(mut heap, heap.empty_map_val, meta)
         }
-        let nk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(klen - 1)
-        let nv: Vec<jolt.vm.value.JVal> = Vec.with_capacity(klen - 1)
+        let ne: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(klen - 1)
         match heap.objs[u].obj {
-            .ArrayMap { keys, vals, .. } => {
-                for i in 0..keys.len() {
+            .ArrayMap { entries, .. } => {
+                for i in 0..entries.len() {
                     if i != fi {
-                        nk.push(keys[i])
-                        nv.push(vals[i])
+                        ne.push(entries[i])
                     }
                 }
             }
             _ => ()
         }
         return .Ok(jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
-            keys: move nk
-            vals: move nv
+            entries: move ne
             meta
             hash_cache: 0
             has_hash: false
@@ -7666,9 +7637,12 @@ pub fn btree_seq_from_stack(mut heap: jolt.vm.heap.Heap, move nodes: Vec<u32>, m
     if nodes.is_empty() {
         return jolt.vm.value.JVal.nil()
     }
+    let stack: Vec<(u32, u32)> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        stack.push((nodes[i], idxs[i]))
+    }
     jolt.vm.heap.alloc_obj(mut heap, .BTreeSeq {
-        nodes: move nodes
-        idxs: move idxs
+        stack: move stack
         ascending
         mode
         meta: jolt.vm.value.JVal.nil()
@@ -7690,10 +7664,10 @@ pub fn btree_seq_first(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> jo
     let u = s.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return jolt.vm.value.JVal.nil() }
     let (leaf, lidx, mode) = match heap.objs[u].obj {
-        .BTreeSeq { nodes, idxs, mode, .. } => {
-            if nodes.is_empty() { return jolt.vm.value.JVal.nil() }
-            let top = nodes.len() - 1
-            (nodes[top], idxs[top].to_u64(), mode)
+        .BTreeSeq { stack, mode, .. } => {
+            if stack.is_empty() { return jolt.vm.value.JVal.nil() }
+            let fr = stack[stack.len() - 1]
+            (fr.0, fr.1.to_u64(), mode)
         }
         _ => return jolt.vm.value.JVal.nil()
     }
@@ -7711,9 +7685,11 @@ pub fn btree_seq_next(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> jol
     let nodes: Vec<u32> = []
     let idxs: Vec<u32> = []
     let (asc, mode) = match heap.objs[u].obj {
-        .BTreeSeq { nodes: sn, idxs: si, ascending, mode, .. } => {
-            Vec.append_copy(mut nodes, sn)
-            Vec.append_copy(mut idxs, si)
+        .BTreeSeq { stack, ascending, mode, .. } => {
+            for fr in stack {
+                nodes.push(fr.0)
+                idxs.push(fr.1)
+            }
             (ascending, mode)
         }
         _ => return jolt.vm.value.JVal.nil()
@@ -8376,7 +8352,7 @@ pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Res
                 | .StringSeq { .. } | .BTreeSeq { .. } => {
                     return .Ok(coll_count(heap, v))
                 }
-                .Cons { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .Range { .. } => {
+                .Cons { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .LongRange { .. } | .Range { .. } => {
                     let cur = v
                     let tortoise = v
                     let advance_t = false
@@ -8414,7 +8390,7 @@ pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Res
                                 }
                                 cur = seq_val
                             }
-                            .Range { .. } => {
+                            .LongRange { .. } | .Range { .. } => {
                                 return .Ok(acc + range_count_checked(heap, cur)?)
                             }
                             _ => return .Ok(acc + coll_count(heap, cur))
@@ -8462,11 +8438,13 @@ pub fn coll_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
             .Vector { count, .. } => return acc + count
             .SubVec { start, end, .. } => return acc + (end - start)
             .VecSeq { idx, end, .. } => return acc + (if end > idx { end - idx } else { 0u32 })
-            .BTreeSeq { nodes, idxs, ascending, .. } => {
-                let sn: Vec<u32> = Vec.with_capacity(nodes.len())
-                let si: Vec<u32> = Vec.with_capacity(idxs.len())
-                Vec.append_copy(mut sn, nodes)
-                Vec.append_copy(mut si, idxs)
+            .BTreeSeq { stack, ascending, .. } => {
+                let sn: Vec<u32> = Vec.with_capacity(stack.len())
+                let si: Vec<u32> = Vec.with_capacity(stack.len())
+                for fr in stack {
+                    sn.push(fr.0)
+                    si.push(fr.1)
+                }
                 let cnt: u32 = 0u32
                 while !sn.is_empty() {
                     let top = sn.len() - 1
@@ -8487,7 +8465,7 @@ pub fn coll_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
                 return acc + cnt
             }
             .TransientVector { count, persisted, .. } => return if persisted { acc } else { acc + count }
-            .ArrayMap { keys, .. } => return acc + keys.len().to_u32()
+            .ArrayMap { entries, .. } => return acc + entries.len().to_u32()
             .HashMap { count, .. } => return acc + count
             .TransientMap { count, persisted, .. } => return if persisted { acc } else { acc + count }
             .SortedMap { count, .. } => return acc + count
@@ -8518,7 +8496,7 @@ pub fn coll_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
                 }
                 cur = seq_val
             }
-            .Range { .. } => return acc + range_count_u32(heap, cur)
+            .LongRange { .. } | .Range { .. } => return acc + range_count_u32(heap, cur)
             .StringSeq { str_val, idx } => {
                 if !str_val.is_string() {
                     return acc
@@ -8729,15 +8707,15 @@ pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u
                 let pos = if rev { end - 1u32 - rem.to_u32() } else { vidx + rem.to_u32() }
                 return vec_nth(heap, vec_val, pos)
             }
-            .Range { start, is_long, cur_i64, end_i64, step_i64, .. } => {
-                if is_long {
-                    let cnt = range_long_count(cur_i64, end_i64, step_i64)
-                    if rem >= cnt {
-                        return .Err("IndexOutOfBoundsException")
-                    }
-                    let val = cur_i64.wrapping_add(rem.to_i64().wrapping_mul(step_i64))
-                    return .Ok(make_long(mut heap, val))
+            .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+                let cnt = range_long_count(cur_i64, end_i64, step_i64)
+                if rem >= cnt {
+                    return .Err("IndexOutOfBoundsException")
                 }
+                let val = cur_i64.wrapping_add(rem.to_i64().wrapping_mul(step_i64))
+                return .Ok(make_long(mut heap, val))
+            }
+            .Range { start, .. } => {
                 if range_is_empty(heap, cur) {
                     return .Err("IndexOutOfBoundsException")
                 }
@@ -8931,7 +8909,7 @@ pub fn coll_meta(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.valu
         .VecSeq { meta, .. } => meta
         .Queue { meta, .. } => meta
         .LazySeq { meta, .. } => meta
-        .Range { meta, .. } => meta
+        .LongRange { meta, .. } | .Range { meta, .. } => meta
         .ChunkedSeq { meta, .. } => meta
         .Closure { meta, .. } => meta
         .Atom { meta, .. } => meta
@@ -8972,12 +8950,10 @@ pub fn coll_with_meta(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, meta: 
         .SubVec { vec_val, start, end, .. } => {
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .SubVec { vec_val, start, end, meta }))
         }
-        .ArrayMap { keys, vals, hash_cache, has_hash, .. } => {
-            let ck: Vec<jolt.vm.value.JVal> = []
-            let cv: Vec<jolt.vm.value.JVal> = []
-            Vec.append_copy(mut ck, keys)
-            Vec.append_copy(mut cv, vals)
-            .Ok(jolt.vm.heap.alloc_obj(mut heap, .ArrayMap { keys: move ck, vals: move cv, meta, hash_cache, has_hash }))
+        .ArrayMap { entries, hash_cache, has_hash, .. } => {
+            let ce: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(entries.len())
+            for pair in entries { ce.push(pair) }
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .ArrayMap { entries: move ce, meta, hash_cache, has_hash }))
         }
         .HashMap { count, root, has_null, null_val, hash_cache, has_hash, .. } => {
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .HashMap { count, root, has_null, null_val, meta, hash_cache, has_hash }))
@@ -8991,12 +8967,12 @@ pub fn coll_with_meta(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, meta: 
         .SortedSet { smap_val, hash_cache, has_hash, .. } => {
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedSet { smap_val, meta, hash_cache, has_hash }))
         }
-        .BTreeSeq { nodes, idxs, ascending, mode, .. } => {
-            let cn: Vec<u32> = Vec.with_capacity(nodes.len())
-            let ci: Vec<u32> = Vec.with_capacity(idxs.len())
-            Vec.append_copy(mut cn, nodes)
-            Vec.append_copy(mut ci, idxs)
-            .Ok(jolt.vm.heap.alloc_obj(mut heap, .BTreeSeq { nodes: move cn, idxs: move ci, ascending, mode, meta }))
+        .BTreeSeq { stack, ascending, mode, .. } => {
+            let cs: Vec<(u32, u32)> = Vec.with_capacity(stack.len())
+            for fr in stack {
+                cs.push(fr)
+            }
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .BTreeSeq { stack: move cs, ascending, mode, meta }))
         }
         .VecSeq { vec_val, idx, end, rev, .. } => {
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .VecSeq { vec_val, idx, end, rev, meta }))
@@ -9007,8 +8983,11 @@ pub fn coll_with_meta(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, meta: 
         .LazySeq { thunk, seq_val, realized, .. } => {
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk, seq_val, realized, meta }))
         }
-        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
-            .Ok(jolt.vm.heap.alloc_obj(mut heap, .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, meta }))
+        .LongRange { cur, end, step, .. } => {
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .LongRange { cur, end, step, meta }))
+        }
+        .Range { start, end, step, .. } => {
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .Range { start, end, step, meta }))
         }
         .ChunkedSeq { chunk, offset, more, .. } => {
             let cc: Vec<jolt.vm.value.JVal> = []

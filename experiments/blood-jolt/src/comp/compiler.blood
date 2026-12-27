@@ -574,7 +574,10 @@ priv fn mm_resolve_impl(vm: jolt.vm.eval.Vm, mm_obj: u32, dval: jolt.vm.value.JV
         return .Err("Invalid multimethod")
     }
     let (mtbl, def_v, name) = match vm.heap.objs[mu].obj {
-        .Multimethod { name, method_table, default_val, .. } => (method_table, default_val, name.clone())
+        .Multimethod(mb) => {
+            let m = mb.view()
+            (m.method_table, m.default_val, m.name.clone())
+        }
         _ => return .Err("Expected multimethod")
     }
     let exact = jolt.vm.ops.map_get(vm.heap, mtbl, dval, jolt.vm.value.JVal.not_found())
@@ -1241,7 +1244,7 @@ pub fn dispatch_compiler_host(
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "mm-make requires name, dispatch, default", nil_v))
             }
             let mname = if args[0].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id()) } else { "" }
-            let oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod {
+            let oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
                 name: move mname
                 dispatch_fn: args[1]
                 default_val: args[2]
@@ -1249,7 +1252,7 @@ pub fn dispatch_compiler_host(
                 method_table: vm.heap.empty_map_val
                 prefer_table: vm.heap.empty_map_val
                 version: 1
-            })
+            })))
             vm.env.multimethods.push(oid)
             vm.env.multimethod_version += 1
             .Ok(jolt.vm.value.JVal.fixnum(oid.to_i64()))
@@ -1263,22 +1266,23 @@ pub fn dispatch_compiler_host(
             }
             let mu = mm_oid.to_u64()
             let cur_tbl = match vm.heap.objs[mu].obj {
-                .Multimethod { method_table, .. } => method_table
+                .Multimethod(mb) => mb.view().method_table
                 _ => vm.heap.empty_map_val
             }
             let new_tbl = jolt.vm.ops.map_assoc(mut vm.heap, cur_tbl, args[1], args[2]).ok() ?? cur_tbl
             let old = std.mem.replace(mut vm.heap.objs[mu].obj, .Free)
             vm.heap.objs[mu].obj = match move old {
-                .Multimethod { name, dispatch_fn, default_val, hierarchy_var, prefer_table, version, .. } => {
-                    .Multimethod {
-                        name: move name
-                        dispatch_fn
-                        default_val
-                        hierarchy_var
+                .Multimethod(mb) => {
+                    let m = mb.take()
+                    .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+                        name: move m.name
+                        dispatch_fn: m.dispatch_fn
+                        default_val: m.default_val
+                        hierarchy_var: m.hierarchy_var
                         method_table: new_tbl
-                        prefer_table
-                        version: version + 1
-                    }
+                        prefer_table: m.prefer_table
+                        version: m.version + 1
+                    }))
                 }
                 other => move other
             }
@@ -2371,9 +2375,9 @@ priv fn has_user_meta(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if m.is_obj() {
         let u = m.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
-            if heap.objs[u].obj is .ArrayMap { keys, .. } {
-                for i in 0..keys.len() {
-                    let k = keys[i]
+            if heap.objs[u].obj is .ArrayMap { entries, .. } {
+                for i in 0..entries.len() {
+                    let k = entries[i].0
                     if jolt.comp.form.is_bare_kw_eq(heap, k, "line")
                         || jolt.comp.form.is_bare_kw_eq(heap, k, "column")
                         || jolt.comp.form.is_bare_kw_eq(heap, k, "file")

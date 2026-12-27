@@ -1269,10 +1269,9 @@ test "jolt_rt_reg4d_h11_pure_fs_case_insensitive_jar_uri_and_uri_encoding" {
         assert copy_res.is_err()
 
         // 3. Relative archive zip_path produces jar:file:data/rel%20archive.zip!/sub.txt (no bogus leading /data/...).
-        let rel_zidx = rt.jvm.zip_filesystems.len().to_u32()
         let rel_entries: Map<str, Vec<u8>> = Map.new()
         let rel_dirs: Map<str, Set<str>> = Map.new()
-        rt.jvm.zip_filesystems.push(jolt.rt.jvm_nio_util.ZipFsData {
+        let rel_zidx = jolt.rt.jvm_nio_util.alloc_zip_fs_slot(mut rt.jvm, jolt.rt.jvm_nio_util.ZipFsData {
             zip_path: "data/rel archive.zip", entries: move rel_entries, dirs: move rel_dirs, dirty: false, closed: false
         })
         let rel_fid = 1u32 + rel_zidx
@@ -2543,5 +2542,189 @@ test "jolt_rt_qw2_java_io_and_bb_process_parity" {
         assert jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, jolt.vm.ops.map_get(vm.heap, sh_res, k_out, jolt.vm.value.JVal.nil())).trim() == "ok-qw2"
 
         let _ = jolt.rt.babashka_fs.delete_tree_fs(root)
+    }
+}
+
+test "jolt_rt_gc_jvm_ownership_aliasing_aba_and_freelist_churn" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        // 1. All 5 typed NIO views survive parent ByteBuffer death across multiple GCs.
+        let bb = expect_ok(jolt.rt.jvm_nio_util.bb_allocate(mut vm.heap, mut rt.jvm, 32))
+        let _ = expect_ok(jolt.rt.jvm_nio_util.bb_put_int_abs(vm.heap, mut rt.jvm, bb, 0, jolt.vm.value.JVal.fixnum(0x12345678)))
+        let v_f = expect_ok(jolt.rt.jvm_nio_util.bb_as_float_buffer(mut vm.heap, mut rt.jvm, bb))
+        let v_i = expect_ok(jolt.rt.jvm_nio_util.bb_as_int_buffer(mut vm.heap, mut rt.jvm, bb))
+        let v_s = expect_ok(jolt.rt.jvm_nio_util.bb_as_short_buffer(mut vm.heap, mut rt.jvm, bb))
+        let v_l = expect_ok(jolt.rt.jvm_nio_util.bb_as_long_buffer(mut vm.heap, mut rt.jvm, bb))
+        let v_d = expect_ok(jolt.rt.jvm_nio_util.bb_as_double_buffer(mut vm.heap, mut rt.jvm, bb))
+        let m1 = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, v_f)
+        jolt.vm.heap.push_root(mut vm.heap, v_i)
+        jolt.vm.heap.push_root(mut vm.heap, v_s)
+        jolt.vm.heap.push_root(mut vm.heap, v_l)
+        jolt.vm.heap.push_root(mut vm.heap, v_d)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert expect_ok(jolt.rt.jvm_nio_util.dispatch_typed_buf_method(mut vm.heap, mut rt.jvm, jolt.rt.jvm_nio_util.JVM_KIND_INT_BUFFER, v_i, "get", [jolt.vm.value.JVal.fixnum(0)])) == jolt.vm.value.JVal.fixnum(0x12345678)
+        jolt.vm.heap.pop_roots(mut vm.heap, m1)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert !rt.jvm.free_byte_buffers.is_empty()
+
+        // 2. ByteBuffer.array() and CharBuffer.wrap/slice/.array() survive wrapper death.
+        let bb2 = expect_ok(jolt.rt.jvm_nio_util.bb_allocate(mut vm.heap, mut rt.jvm, 8))
+        let _ = expect_ok(jolt.rt.jvm_nio_util.bb_put_byte_abs(vm.heap, mut rt.jvm, bb2, 0, jolt.vm.value.JVal.fixnum(77)))
+        let ba2 = expect_ok(jolt.rt.jvm_nio_util.bb_array(mut vm.heap, mut rt.jvm, bb2))
+        let cb2 = expect_ok(jolt.rt.jvm_nio_util.cb_allocate(mut vm.heap, mut rt.jvm, 4))
+        let _ = expect_ok(jolt.rt.jvm_nio_util.dispatch_char_buf_method(mut vm.heap, mut rt.jvm, cb2, "put", [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.char_val(65u32)]))
+        let cb_sl = expect_ok(jolt.rt.jvm_nio_util.dispatch_char_buf_method(mut vm.heap, mut rt.jvm, cb2, "slice", []))
+        let ca2 = expect_ok(jolt.rt.jvm_nio_util.dispatch_char_buf_method(mut vm.heap, mut rt.jvm, cb2, "array", []))
+        let m2 = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, ba2)
+        jolt.vm.heap.push_root(mut vm.heap, cb_sl)
+        jolt.vm.heap.push_root(mut vm.heap, ca2)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert expect_ok(jolt.rt.jvm_nio_util.dispatch_char_buf_method(mut vm.heap, mut rt.jvm, cb_sl, "get", [jolt.vm.value.JVal.fixnum(1)])) == jolt.vm.value.JVal.char_val(65u32)
+        let .Some((_, _, ba2p)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, ba2) else { assert false; return }
+        assert rt.jvm.byte_arrays[ba2p.to_u64()][0] == 77u8
+        jolt.vm.heap.pop_roots(mut vm.heap, m2)
+
+        // 3. Piped streams ctor & connect() rebind: orphan slot reclaimed, live pair survives.
+        let pi_r = expect_ok(jolt.rt.jvm_io_zip_net.piped_in_new(mut vm.heap, mut rt.jvm, []))
+        let po_r = expect_ok(jolt.rt.jvm_io_zip_net.piped_out_new(mut vm.heap, mut rt.jvm, []))
+        let _ = expect_ok(jolt.rt.jvm_io_zip_net.dispatch_piped_in_method(mut vm.heap, mut rt.jvm, pi_r, 0u32, "connect", [po_r]))
+        let m3 = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, pi_r)
+        jolt.vm.heap.push_root(mut vm.heap, po_r)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert !rt.jvm.free_piped_streams.is_empty()
+        let .Some((_, _, pip)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, pi_r) else { assert false; return }
+        let _ = expect_ok(jolt.rt.jvm_io_zip_net.dispatch_piped_out_method(mut vm.heap, mut rt.jvm, po_r, pip, "write", [jolt.vm.value.JVal.fixnum(55)]))
+        assert expect_ok(jolt.rt.jvm_io_zip_net.dispatch_piped_in_method(mut vm.heap, mut rt.jvm, pi_r, pip, "read", [])) == jolt.vm.value.JVal.fixnum(55)
+        jolt.vm.heap.pop_roots(mut vm.heap, m3)
+
+        // 4. ZipFileSystem Path survives FileSystem wrapper death; reclaimed once both die.
+        let z_entries: Map<str, Vec<u8>> = Map.new()
+        z_entries.insert("/hello.txt", [104u8, 105u8])
+        let z_dirs: Map<str, Set<str>> = Map.new()
+        let zidx = jolt.rt.jvm_nio_util.alloc_zip_fs_slot(mut rt.jvm, jolt.rt.jvm_nio_util.ZipFsData {
+            zip_path: "mem.zip", entries: move z_entries, dirs: move z_dirs, dirty: false, closed: false
+        })
+        let zfid = 1u32 + zidx
+        let z_wrap = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_FILE_SYSTEM, jolt.rt.jvm_nio_util.JVM_KIND_FILE_SYSTEM, zfid)
+        let z_path = jolt.rt.jvm_nio_util.alloc_path_jvm_obj(mut vm.heap, mut rt.jvm, "/hello.txt", .Some(zfid))
+        let _ = z_wrap
+        let m4 = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, z_path)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert jolt.vm.intern.bit_get(rt.jvm.zip_fs_alloc_bits.view_of(), zidx.to_u64())
+        assert rt.jvm.zip_filesystems[zidx.to_u64()].entries.len() == 1u64
+        jolt.vm.heap.pop_roots(mut vm.heap, m4)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert !jolt.vm.intern.bit_get(rt.jvm.zip_fs_alloc_bits.view_of(), zidx.to_u64())
+
+        // 5. RefQueue reuse ABA safety (queue_gen rejects stale enqueue).
+        let rq1 = expect_ok(jolt.rt.jvm_util_conc.ref_queue_new(mut vm.heap, mut rt.jvm, []))
+        let .Some((_, _, rq1_idx)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, rq1) else { assert false; return }
+        let tgt = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.fixnum(1) })
+        let wr_stale = expect_ok(jolt.rt.jvm_util_conc.weak_ref_new(mut vm.heap, mut rt.jvm, [tgt, rq1]))
+        let _ = rq1
+        let m5 = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, wr_stale)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        let rq2 = expect_ok(jolt.rt.jvm_util_conc.ref_queue_new(mut vm.heap, mut rt.jvm, []))
+        let .Some((_, _, rq2_idx)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, rq2) else { assert false; return }
+        assert rq2_idx == rq1_idx
+        let .Some((_, _, wrp)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, wr_stale) else { assert false; return }
+        assert expect_ok(jolt.rt.jvm_util_conc.dispatch_weak_ref_method(vm.heap, mut rt.jvm, wrp, "enqueue", [])) == jolt.vm.value.JVal.false_val()
+        assert rt.jvm.ref_queues[rq2_idx.to_u64()].items.is_empty()
+        jolt.vm.heap.pop_roots(mut vm.heap, m5)
+
+        // 6. Active Cleaner survives Cleanable wrapper loss until referent dies; nested GC safe.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [c (java.lang.ref.Cleaner/create) flag (atom 0)] ((fn [] (.register c (Object.) (fn [] (System/gc) (reset! flag 99))))) (System/gc) (System/gc) (= 99 @flag))"))
+
+        // 7. System/gc deferred while gc_inhibit > 0 and runs once uninhibited.
+        let gc_before = rt.jvm.gc_count
+        vm.gc_inhibit = 1u32
+        jolt.rt.core_natives.request_or_run_gc(mut vm, mut rt)
+        assert rt.jvm.gc_count == gc_before
+        assert vm.gc_requested
+        vm.gc_inhibit = 0u32
+        jolt.rt.core_natives.request_or_run_gc(mut vm, mut rt)
+        assert rt.jvm.gc_count == gc_before + 1u64
+        assert !vm.gc_requested
+
+        // 8. matcher_ext DeftypeInstance ObjId reuse safety & suppressed_map/uri_syntax_map/jvm_val_ids cleanup.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [m (re-matcher #\"(a)(b)\" \"ab\")] (.find m) (and (= \"a\" (.group m 1)) (= \"b\" (.group m 2))))"))
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert rt.jvm.matcher_ext.is_empty()
+        assert !rt.jvm.free_matchers.is_empty()
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [m (re-matcher #\"(x)(y)\" \"xy\")] (.find m) (and (= \"x\" (.group m 1)) (= \"y\" (.group m 2))))"))
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert rt.jvm.matcher_ext.is_empty()
+
+        let ex_sup = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "outer", jolt.vm.value.JVal.nil())
+        let ex_key = jolt.rt.jvm_nio_util.obj_gen_key(ex_sup.as_obj_id(), vm.heap.objs[ex_sup.as_obj_id().to_u64()].gen)
+        rt.jvm.suppressed_map.insert(ex_key, [jolt.vm.value.JVal.fixnum(1)])
+        rt.jvm.uri_syntax_map.insert(ex_key, jolt.rt.jvm_nio_util.UriSyntaxExcData { input: "bad", reason: "r", index: 0i32 })
+        let _ = ex_sup
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert rt.jvm.suppressed_map.is_empty()
+        assert rt.jvm.uri_syntax_map.is_empty()
+        assert vm.heap.jvm_val_ids.is_empty()
+
+        // 9. Freelist reuse keeps JvmStore pool lengths bounded across 500 churn iterations.
+        for _ in 0..500 {
+            let _ = jolt.rt.jvm_nio_util.sb_new(mut vm.heap, mut rt.jvm, "abc", false)
+            let _ = jolt.rt.jvm_nio_util.make_byte_array_from(mut vm.heap, mut rt.jvm, [1u8, 2u8])
+            let _ = jolt.rt.jvm_nio_util.array_list_new(mut vm.heap, mut rt.jvm)
+            let _ = jolt.rt.jvm_nio_util.hash_map_new(mut vm.heap, mut rt.jvm)
+            let _ = jolt.rt.jvm_nio_util.alloc_path_jvm_obj(mut vm.heap, mut rt.jvm, "/tmp/churn", .None)
+            let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        }
+        assert rt.jvm.paths.len() < 16
+        assert rt.jvm.byte_arrays.len() < 16
+        assert rt.jvm.array_lists.len() < 16
+        assert rt.jvm.hash_maps.len() < 16
+        assert rt.jvm.string_builders.len() < 16
+        assert vm.heap.jvm_val_ids.is_empty()
+    }
+}
+
+priv fn run_gc_deferred_fd_close(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let path_s = std.path.join(dir, "sample.txt")
+    std.sys.Fs.write(path_s, [65u8, 66u8, 67u8]) catch { std.sys.IoError { .. } => return .Err("write failed") }
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    let pv = jolt.vm.heap.alloc_string(mut vm.heap, path_s)
+    let fis = jolt.rt.jvm_io_zip_net.fis_new_io(mut vm.heap, mut rt.jvm, [pv])?
+    let fos = jolt.rt.jvm_io_zip_net.fos_new_io(mut vm.heap, mut rt.jvm, [pv, jolt.vm.value.JVal.true_val()])?
+    let .Some((_, _, fi)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, fis) else { return .Err("bad fis") }
+    let .Some((_, _, fo)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, fos) else { return .Err("bad fos") }
+    assert rt.jvm.fis_list[fi.to_u64()].raw_fd >= 0i32
+    assert rt.jvm.fos_list[fo.to_u64()].raw_fd >= 0i32
+    let _ = fis
+    let _ = fos
+    let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    assert rt.jvm.fis_list[fi.to_u64()].raw_fd == -1i32
+    assert rt.jvm.fos_list[fo.to_u64()].raw_fd == -1i32
+    assert rt.jvm.deferred_close_fds.len() == 2u64
+    jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
+    assert rt.jvm.deferred_close_fds.is_empty()
+    .Ok(())
+}
+
+test "jolt_rt_gc_deferred_fd_close" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-gc-fd")?
+        let r = run_gc_deferred_fd_close(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
     }
 }

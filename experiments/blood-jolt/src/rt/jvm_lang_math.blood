@@ -1326,8 +1326,7 @@ pub fn dispatch_character_static_ext(mut heap: jolt.vm.heap.Heap, mut store: jol
             [0xd800u32 | (adj >> 10u32), 0xdc00u32 | (adj & 0x3ffu32)]
         }
         if args.len() == 1 {
-            let pidx = store.char_arrays.len().to_u32()
-            store.char_arrays.push(move units)
+            let pidx = jolt.rt.jvm_nio_util.alloc_char_array_slot(mut store, move units)
             return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CHAR_ARRAY, jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY, pidx))
         }
         let dst_idx = arg_i32_int_value(heap, args[2])?.to_i64()
@@ -1685,8 +1684,7 @@ pub fn system_arraycopy(
 
 pub fn get_sys_out(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
     if store.sys_out_val.is_nil() {
-        let pidx = store.print_streams.len().to_u32()
-        store.print_streams.push(jolt.rt.jvm_nio_util.PrintStreamData { is_err: false, buf: "" })
+        let pidx = jolt.rt.jvm_nio_util.alloc_print_stream_slot(mut store, jolt.rt.jvm_nio_util.PrintStreamData { is_err: false, buf: "" })
         store.sys_out_val = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PRINT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_PRINT_STREAM, pidx)
     }
     store.sys_out_val
@@ -1694,8 +1692,7 @@ pub fn get_sys_out(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.
 
 pub fn get_sys_err(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
     if store.sys_err_val.is_nil() {
-        let pidx = store.print_streams.len().to_u32()
-        store.print_streams.push(jolt.rt.jvm_nio_util.PrintStreamData { is_err: true, buf: "" })
+        let pidx = jolt.rt.jvm_nio_util.alloc_print_stream_slot(mut store, jolt.rt.jvm_nio_util.PrintStreamData { is_err: true, buf: "" })
         store.sys_err_val = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PRINT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_PRINT_STREAM, pidx)
     }
     store.sys_err_val
@@ -1718,58 +1715,29 @@ pub fn dispatch_runtime_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.j
 }
 
 pub fn approx_heap_live_bytes(heap: jolt.vm.heap.Heap) -> i64 {
-    let live: u64 = 0
-    for slot in heap.objs {
-        if slot.alive {
-            live += 64u64
-        }
-    }
-    live.to_i64()
+    (heap.live_objs * 64u64).to_i64()
 }
 
 pub fn approx_heap_live_bytes_with_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore) -> i64 {
-    let live: u64 = 0
-    let seen_ba: Set<u32> = Set.new()
-    for slot in heap.objs {
-        if !slot.alive { continue }
-        live += 64u64
-        if slot.obj is .JvmObj { kind, payload_idx, .. } {
-            let u = payload_idx.to_u64()
-            if kind == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && u < store.byte_arrays.len() {
-                if seen_ba.insert(payload_idx) {
-                    live += store.byte_arrays[u].len()
-                }
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && u < store.long_arrays.len() {
-                live += store.long_arrays[u].len() * 8u64
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_INT_ARRAY && u < store.int_arrays.len() {
-                live += store.int_arrays[u].len() * 4u64
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_DOUBLE_ARRAY && u < store.double_arrays.len() {
-                live += store.double_arrays[u].len() * 8u64
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_FLOAT_ARRAY && u < store.float_arrays.len() {
-                live += store.float_arrays[u].len() * 4u64
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_SHORT_ARRAY && u < store.short_arrays.len() {
-                live += store.short_arrays[u].len() * 2u64
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY && u < store.char_arrays.len() {
-                live += store.char_arrays[u].len() * 4u64
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_BOOL_ARRAY && u < store.bool_arrays.len() {
-                live += store.bool_arrays[u].len()
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && u < store.obj_arrays.len() {
-                live += store.obj_arrays[u].len() * 8u64
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_OUTPUT_STREAM && u < store.baos_list.len() {
-                live += store.baos_list[u].bytes.len()
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM && u < store.fos_list.len() {
-                live += store.fos_list[u].bytes.len()
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM && u < store.fis_list.len() {
-                live += store.fis_list[u].bytes.len()
-            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_OUTPUT_STREAM && u < store.gzip_out_streams.len() {
-                live += store.gzip_out_streams[u].buf.len()
-            } else if (kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM || kind == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM) && u < store.inflater_streams.len() {
-                live += store.inflater_streams[u].raw_input.len() + store.inflater_streams[u].decoded.len()
-            }
-        }
+    let live = heap.live_objs * 64u64 + heap.live_vec_nodes * 256u64
+    if !jolt.rt.jvm_nio_util.has_any_tracked_pool(store) {
+        return live.to_i64()
     }
-    for vn in heap.vec_nodes {
-        if vn.alive { live += 256u64 }
+    for i in 0..store.byte_arrays.len() { live += store.byte_arrays[i].len() }
+    for i in 0..store.long_arrays.len() { live += store.long_arrays[i].len() * 8u64 }
+    for i in 0..store.int_arrays.len() { live += store.int_arrays[i].len() * 4u64 }
+    for i in 0..store.double_arrays.len() { live += store.double_arrays[i].len() * 8u64 }
+    for i in 0..store.float_arrays.len() { live += store.float_arrays[i].len() * 4u64 }
+    for i in 0..store.short_arrays.len() { live += store.short_arrays[i].len() * 2u64 }
+    for i in 0..store.char_arrays.len() { live += store.char_arrays[i].len() * 4u64 }
+    for i in 0..store.bool_arrays.len() { live += store.bool_arrays[i].len() }
+    for i in 0..store.obj_arrays.len() { live += store.obj_arrays[i].len() * 8u64 }
+    for i in 0..store.baos_list.len() { live += store.baos_list[i].bytes.len() }
+    for i in 0..store.fos_list.len() { live += store.fos_list[i].bytes.len() }
+    for i in 0..store.fis_list.len() { live += store.fis_list[i].bytes.len() }
+    for i in 0..store.gzip_out_streams.len() { live += store.gzip_out_streams[i].buf.len() }
+    for i in 0..store.inflater_streams.len() {
+        live += store.inflater_streams[i].raw_input.len() + store.inflater_streams[i].decoded.len()
     }
     live.to_i64()
 }
@@ -1959,8 +1927,7 @@ pub fn ste_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmS
     } else {
         return .Err("ArityException: StackTraceElement expects 4 or 7 args")
     }
-    let pidx = store.stack_trace_elems.len().to_u32()
-    store.stack_trace_elems.push(jolt.rt.jvm_nio_util.StackTraceElemData {
+    let pidx = jolt.rt.jvm_nio_util.alloc_stack_trace_elem_slot(mut store, jolt.rt.jvm_nio_util.StackTraceElemData {
         class_name: move cls_n
         method_name: move meth_n
         file_name: move file_opt

@@ -198,7 +198,7 @@ pub fn convey_binding_frame_excluding_txn(mut vm: jolt.vm.eval.Vm, parent_frame_
     }
 
     // Collect frames from innermost to outermost.
-    let chain: Vec<(u64, Vec<u32>, Vec<u32>)> = []
+    let chain: Vec<(u64, Vec<(u32, u32)>)> = []
     let seen_vars: Set<u32> = Set.new()
     seen_vars.insert(txn_id)
 
@@ -208,28 +208,25 @@ pub fn convey_binding_frame_excluding_txn(mut vm: jolt.vm.eval.Vm, parent_frame_
         if cu >= vm.heap.objs.len() || !vm.heap.objs[cu].alive {
             break
         }
-        let (owner_id, parent_val, vids, cids) = match vm.heap.objs[cu].obj {
-            .BindingFrame { owner_id, parent, var_ids, cell_objs } => {
-                let cv: Vec<u32> = Vec.with_capacity(var_ids.len())
-                Vec.append_copy(mut cv, var_ids)
-                let cc: Vec<u32> = Vec.with_capacity(cell_objs.len())
-                Vec.append_copy(mut cc, cell_objs)
-                (owner_id, parent, move cv, move cc)
+        let (owner_id, parent_val, ents) = match vm.heap.objs[cu].obj {
+            .BindingFrame { owner_id, parent, entries } => {
+                let ce: Vec<(u32, u32)> = Vec.with_capacity(entries.len())
+                for pair in entries {
+                    ce.push(pair)
+                }
+                (owner_id, parent, move ce)
             }
             _ => break
         }
-        let kept_v: Vec<u32> = []
-        let kept_c: Vec<u32> = []
-        for i in 0..vids.len() {
-            let vid = vids[i]
-            if !seen_vars.contains(vid) {
-                seen_vars.insert(vid)
-                kept_v.push(vid)
-                kept_c.push(cids[i])
+        let kept: Vec<(u32, u32)> = []
+        for pair in ents {
+            if !seen_vars.contains(pair.0) {
+                seen_vars.insert(pair.0)
+                kept.push(pair)
             }
         }
-        if !kept_v.is_empty() {
-            chain.push((owner_id, move kept_v, move kept_c))
+        if !kept.is_empty() {
+            chain.push((owner_id, move kept))
         }
         cur = if parent_val.is_obj() { parent_val.as_obj_id() } else { jolt.vm.value.NO_ID }
     }
@@ -240,15 +237,14 @@ pub fn convey_binding_frame_excluding_txn(mut vm: jolt.vm.eval.Vm, parent_frame_
     while idx > 0 {
         idx -= 1
         let frame_owner = chain[idx].0
-        let fv: Vec<u32> = []
-        let fc: Vec<u32> = []
-        Vec.append_copy(mut fv, chain[idx].1)
-        Vec.append_copy(mut fc, chain[idx].2)
+        let fe: Vec<(u32, u32)> = Vec.with_capacity(chain[idx].1.len())
+        for pair in chain[idx].1 {
+            fe.push(pair)
+        }
         let next_obj = jolt.vm.heap.alloc_obj_id(mut vm.heap, .BindingFrame {
             owner_id: frame_owner
             parent: rebuilt
-            var_ids: move fv
-            cell_objs: move fc
+            entries: move fe
         })
         rebuilt = jolt.vm.value.JVal.obj_id(next_obj)
     }
@@ -257,8 +253,7 @@ pub fn convey_binding_frame_excluding_txn(mut vm: jolt.vm.eval.Vm, parent_frame_
     let floor_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .BindingFrame {
         owner_id: jolt.vm.stack.CONVEYED_FLOOR_OWNER
         parent: rebuilt
-        var_ids: []
-        cell_objs: []
+        entries: []
     })
     jolt.vm.heap.pop_roots(mut vm.heap, saved_root)
     floor_id
@@ -532,7 +527,7 @@ pub fn safepoint_poll(mut vm: jolt.vm.eval.Vm) {
     if restore_running {
         vm.fibers[slot.to_u64()].mutator_state = .AtSafepoint
     }
-    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+    if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
         let _ = jolt.vm.eval.collect_vm_gc(mut vm)
     }
     if restore_running

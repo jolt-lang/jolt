@@ -250,8 +250,11 @@ pub struct Vm {
     pub mask_wrap_proto_id: u32
     pub unmask_wrap_proto_id: u32
     pub gc_inhibit: u32
+    pub gc_requested: bool
     pub min_gc_threshold: u64
     pub external_gc_driver: bool
+    pub gc_profile_enabled: bool
+    pub gc_profile: jolt.vm.gc.GcProfileStats
     pub saved_ready_queues: Vec<Vec<u32>>
     pub switch_caches: Map<u64, Map<i32, Vec<u32>>>
 }
@@ -536,8 +539,11 @@ pub fn Vm.new() -> Vm {
         mask_wrap_proto_id: 2
         unmask_wrap_proto_id: 3
         gc_inhibit: 0u32
+        gc_requested: false
         min_gc_threshold: 0u64
         external_gc_driver: false
+        gc_profile_enabled: false
+        gc_profile: jolt.vm.gc.GcProfileStats.empty()
         saved_ready_queues: []
         switch_caches: Map.new()
     }
@@ -987,11 +993,11 @@ pub fn find_binding_cell(vm: Vm, binding_frame_obj: u32, var_id: u32) -> Option<
             break
         }
         let (owner_id, parent_val, found_cell) = match vm.heap.objs[cu].obj {
-            .BindingFrame { owner_id, parent, var_ids, cell_objs } => {
+            .BindingFrame { owner_id, parent, entries } => {
                 let found = jolt.vm.value.NO_ID
-                for i in 0..var_ids.len() {
-                    if var_ids[i] == var_id {
-                        found = cell_objs[i]
+                for pair in entries {
+                    if pair.0 == var_id {
+                        found = pair.1
                         break
                     }
                 }
@@ -1174,11 +1180,14 @@ priv fn alloc_and_link_binding_frame(
     } else {
         jolt.vm.value.JVal.nil()
     }
+    let entries: Vec<(u32, u32)> = Vec.with_capacity(var_ids.len())
+    for i in 0..var_ids.len() {
+        entries.push((var_ids[i], cell_objs[i]))
+    }
     let new_bf = jolt.vm.heap.alloc_obj_id(mut vm.heap, .BindingFrame {
         owner_id
         parent: parent_val
-        var_ids: move var_ids
-        cell_objs: move cell_objs
+        entries: move entries
     })
     jolt.vm.heap.pop_roots(mut vm.heap, saved)
     vm.fibers[su].binding_frame_obj = new_bf
@@ -3411,15 +3420,15 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
             }
             .Vector { count, .. } => return if count == 0u32 { 0 } else { 1 }
             .SubVec { start, end, .. } => return if start >= end { 0 } else { 1 }
-            .Range { is_long, cur_i64, end_i64, step_i64, .. } => {
-                if is_long {
-                    return if jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64) == 0u64 { 0 } else { 2 }
-                }
+            .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+                return if jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64) == 0u64 { 0 } else { 2 }
+            }
+            .LongRange { .. } | .Range { .. } => {
                 return if jolt.vm.ops.range_is_empty(heap, cur) { 0 } else { 5 }
             }
             .List { count, .. } => return if count == 0u32 { 0 } else { 3 }
             .Cons { .. } => return 3
-            .ArrayMap { keys, .. } => return if keys.is_empty() { 0 } else { 4 }
+            .ArrayMap { entries, .. } => return if entries.is_empty() { 0 } else { 4 }
             .HashMap { count, .. } => return if count == 0u32 { 0 } else { 4 }
             .SortedMap { count, .. } => return if count == 0u32 { 0 } else { 4 }
             .HashSet { map_val, .. } => return if jolt.vm.ops.map_count(heap, map_val) == 0u32 { 0 } else { 4 }
@@ -3431,7 +3440,7 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
                 return if idx >= n { 0 } else { 5 }
             }
             .VecSeq { idx, end, .. } => return if idx >= end { 0 } else { 5 }
-            .BTreeSeq { nodes, .. } => return if nodes.is_empty() { 0 } else { 5 }
+            .BTreeSeq { stack, .. } => return if stack.is_empty() { 0 } else { 5 }
             .ChunkedSeq { chunk, offset, more, .. } => {
                 if offset.to_u64() < chunk.len() { return 5 }
                 if more.word == cur.word { return 0 }
@@ -3476,7 +3485,7 @@ priv fn fast_is_seq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. }
+    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .LazySeq { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. }
 }
 
 priv fn fast_is_record(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
@@ -3497,14 +3506,14 @@ priv fn fast_is_sequential(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bo
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .Queue { .. } | .MapEntry { .. }
+    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. } | .LazySeq { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .Queue { .. } | .MapEntry { .. }
 }
 
 priv fn fast_is_coll(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .Queue { .. } | .MapEntry { .. } | .RecordInstance { .. }
+    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .LazySeq { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .Queue { .. } | .MapEntry { .. } | .RecordInstance { .. }
 }
 
 priv fn fast_can_eager_into(heap: jolt.vm.heap.Heap, to: jolt.vm.value.JVal, from: jolt.vm.value.JVal) -> bool {
@@ -3518,8 +3527,8 @@ priv fn fast_can_eager_into(heap: jolt.vm.heap.Heap, to: jolt.vm.value.JVal, fro
                 }
             }
             if heap.objs[tu].obj is .SortedSet { smap_val, .. } {
-                if heap.objs[fu].obj is .Range { is_long, step_i64, .. } {
-                    if is_long && step_i64 != 0 && jolt.vm.ops.map_count(heap, smap_val) == 0u32 && !jolt.vm.ops.is_custom_sorted(heap, to) {
+                if heap.objs[fu].obj is .LongRange { step: step_i64, .. } {
+                    if step_i64 != 0 && jolt.vm.ops.map_count(heap, smap_val) == 0u32 && !jolt.vm.ops.is_custom_sorted(heap, to) {
                         return true
                     }
                 }
@@ -3558,7 +3567,8 @@ priv fn fast_can_eager_into(heap: jolt.vm.heap.Heap, to: jolt.vm.value.JVal, fro
             | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
             | .HashSet { .. } | .SortedSet { .. } | .Queue { .. }
             | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .RecordInstance { .. } => return true
-            .Range { is_long, .. } => return is_long
+            .LongRange { .. } => return true
+            .Range { .. } => return false
             .List { rest, .. } => {
                 if rest.word == cur.word { return false }
                 cur = rest
@@ -3652,8 +3662,7 @@ priv fn fast_push_eager_items(mut vm: Vm, from: jolt.vm.value.JVal, mut out: Vec
                 }
                 return true
             }
-            .Range { is_long, cur_i64, end_i64, step_i64, .. } => {
-                if !is_long { return false }
+            .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
                 let cnt = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
                 let v = cur_i64
                 for _ in 0..cnt {
@@ -3662,6 +3671,7 @@ priv fn fast_push_eager_items(mut vm: Vm, from: jolt.vm.value.JVal, mut out: Vec
                 }
                 return true
             }
+            .LongRange { .. } | .Range { .. } => return false
             .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
                 let entries = jolt.vm.ops.map_entries_raw(vm.heap, cur)
                 for p in entries {
@@ -3722,8 +3732,8 @@ priv fn fast_eager_into(mut vm: Vm, to: jolt.vm.value.JVal, from: jolt.vm.value.
             }
             // O(n) bulk-load fast path for `(into (sorted-set) (range ...))` on natural empty SortedSet.
             if vm.heap.objs[tu].obj is .SortedSet { smap_val, meta: ss_meta, .. } {
-                if vm.heap.objs[fu].obj is .Range { is_long, cur_i64, end_i64, step_i64, .. } {
-                    if is_long && step_i64 != 0 && jolt.vm.ops.map_count(vm.heap, smap_val) == 0u32 && !jolt.vm.ops.is_custom_sorted(vm.heap, to) {
+                if vm.heap.objs[fu].obj is .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } {
+                    if step_i64 != 0 && jolt.vm.ops.map_count(vm.heap, smap_val) == 0u32 && !jolt.vm.ops.is_custom_sorted(vm.heap, to) {
                         let cnt = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
                         if cnt == 0u64 { return .Some(.Ok(to)) }
                         let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(cnt)
@@ -3795,19 +3805,17 @@ priv fn fast_eager_into(mut vm: Vm, to: jolt.vm.value.JVal, from: jolt.vm.value.
         // Vector target using internal transient (zero user callbacks -> C3 safe!).
         if from.is_obj() {
             let fu = from.as_obj_id().to_u64()
-            if vm.heap.objs[fu].obj is .Range { is_long, cur_i64, end_i64, step_i64, .. } {
-                if is_long {
-                    let cnt = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
-                    if cnt == 0u64 { return .Some(.Ok(to)) }
-                    let tv = jolt.vm.ops.vec_transient(mut vm.heap, to)
-                    let v = cur_i64
-                    for _ in 0..cnt {
-                        let lv = jolt.vm.ops.make_long(mut vm.heap, v)
-                        let _ = jolt.vm.ops.tvec_conj(mut vm.heap, tv, lv)
-                        v = v.wrapping_add(step_i64)
-                    }
-                    return .Some(fast_map_err(mut vm, jolt.vm.ops.tvec_persistent(mut vm.heap, tv)))
+            if vm.heap.objs[fu].obj is .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } {
+                let cnt = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
+                if cnt == 0u64 { return .Some(.Ok(to)) }
+                let tv = jolt.vm.ops.vec_transient(mut vm.heap, to)
+                let v = cur_i64
+                for _ in 0..cnt {
+                    let lv = jolt.vm.ops.make_long(mut vm.heap, v)
+                    let _ = jolt.vm.ops.tvec_conj(mut vm.heap, tv, lv)
+                    v = v.wrapping_add(step_i64)
                 }
+                return .Some(fast_map_err(mut vm, jolt.vm.ops.tvec_persistent(mut vm.heap, tv)))
             }
         }
         let items: Vec<jolt.vm.value.JVal> = []
@@ -3931,10 +3939,6 @@ priv fn fast_make_range(mut vm: Vm, argc: u64, a0: jolt.vm.value.JVal, a1: jolt.
             start: jolt.vm.value.JVal.fixnum(0)
             end: nil_v
             step: jolt.vm.value.JVal.fixnum(1)
-            is_long: false
-            cur_i64: 0
-            end_i64: 0
-            step_i64: 0
             meta: nil_v
         }))
     }
@@ -3946,12 +3950,12 @@ priv fn fast_make_range(mut vm: Vm, argc: u64, a0: jolt.vm.value.JVal, a1: jolt.
             if st == 0 || (st > 0 && s >= e) || (st < 0 && s <= e) {
                 return .Ok(vm.heap.empty_list_val)
             }
-            .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-                start, end, step, is_long: true, cur_i64: s, end_i64: e, step_i64: st, meta: nil_v
+            .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange {
+                cur: s, end: e, step: st, meta: nil_v
             }))
         }
         _ => .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-            start, end, step, is_long: false, cur_i64: 0, end_i64: 0, step_i64: 0, meta: nil_v
+            start, end, step, meta: nil_v
         }))
     }
 }
@@ -3978,7 +3982,7 @@ priv fn is_coll_for_jvm_eq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bo
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
     match heap.objs[u].obj {
         .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. }
-        | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .Range { .. } | .Queue { .. } | .MapEntry { .. }
+        | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .LongRange { .. } | .Range { .. } | .Queue { .. } | .MapEntry { .. }
         | .LazySeq { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
         | .HashSet { .. } | .SortedSet { .. } => true
         _ => false
@@ -4024,27 +4028,29 @@ priv fn fast_eval_small(
         }
         HFN_ST_RANGE_START => {
             if argc >= 1u64 && a0.is_obj() {
-                if vm.heap.objs[a0.as_obj_id().to_u64()].obj is .Range { is_long, cur_i64, start, .. } {
-                    return .Some(.Ok(if is_long { jolt.vm.ops.make_long(mut vm.heap, cur_i64) } else { start }))
+                match vm.heap.objs[a0.as_obj_id().to_u64()].obj {
+                    .LongRange { cur: cur_i64, .. } => return .Some(.Ok(jolt.vm.ops.make_long(mut vm.heap, cur_i64)))
+                    .Range { start, .. } => return .Some(.Ok(start))
+                    _ => ()
                 }
             }
             .Some(.Ok(nil_v))
         }
         HFN_ST_RANGE_STEP => {
             if argc >= 1u64 && a0.is_obj() {
-                if vm.heap.objs[a0.as_obj_id().to_u64()].obj is .Range { is_long, step_i64, step, .. } {
-                    return .Some(.Ok(if is_long { jolt.vm.ops.make_long(mut vm.heap, step_i64) } else { step }))
+                match vm.heap.objs[a0.as_obj_id().to_u64()].obj {
+                    .LongRange { step: step_i64, .. } => return .Some(.Ok(jolt.vm.ops.make_long(mut vm.heap, step_i64)))
+                    .Range { step, .. } => return .Some(.Ok(step))
+                    _ => ()
                 }
             }
             .Some(.Ok(nil_v))
         }
         HFN_ST_RANGE_COUNT => {
             if argc >= 1u64 && a0.is_obj() {
-                if vm.heap.objs[a0.as_obj_id().to_u64()].obj is .Range { is_long, cur_i64, end_i64, step_i64, .. } {
-                    if is_long {
-                        let cnt = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
-                        return .Some(.Ok(jolt.vm.ops.make_long(mut vm.heap, cnt.to_i64())))
-                    }
+                if vm.heap.objs[a0.as_obj_id().to_u64()].obj is .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } {
+                    let cnt = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
+                    return .Some(.Ok(jolt.vm.ops.make_long(mut vm.heap, cnt.to_i64())))
                 }
             }
             .Some(.Ok(jolt.vm.value.JVal.fixnum(0)))
@@ -4394,16 +4400,16 @@ priv fn fast_eval_small(
             if argc == 0u64 { return .Some(.Ok(vm.heap.empty_map_val)) }
             if argc == 2u64 {
                 return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayMap {
-                    keys: [a0], vals: [a1], meta: nil_v, hash_cache: 0, has_hash: false
+                    entries: [(a0, a1)], meta: nil_v, hash_cache: 0, has_hash: false
                 })))
             }
             if jolt.vm.ops.key_matches(vm.heap, a0, a2) {
                 return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayMap {
-                    keys: [a0], vals: [a3], meta: nil_v, hash_cache: 0, has_hash: false
+                    entries: [(a0, a3)], meta: nil_v, hash_cache: 0, has_hash: false
                 })))
             }
             .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayMap {
-                keys: [a0, a2], vals: [a1, a3], meta: nil_v, hash_cache: 0, has_hash: false
+                entries: [(a0, a1), (a2, a3)], meta: nil_v, hash_cache: 0, has_hash: false
             })))
         }
         HFN_ST_HASH_SET => {
@@ -5869,21 +5875,19 @@ priv fn invoke_host_fn(
                 if cu >= vm.heap.objs.len() || !vm.heap.objs[cu].alive {
                     break
                 }
-                let (parent_val, vids, cids) = match vm.heap.objs[cu].obj {
-                    .BindingFrame { parent, var_ids, cell_objs, .. } => {
-                        let cv: Vec<u32> = []
-                        Vec.append_copy(mut cv, var_ids)
-                        let cc: Vec<u32> = []
-                        Vec.append_copy(mut cc, cell_objs)
-                        (parent, move cv, move cc)
+                let (parent_val, ents) = match vm.heap.objs[cu].obj {
+                    .BindingFrame { parent, entries, .. } => {
+                        let ce: Vec<(u32, u32)> = []
+                        for pair in entries { ce.push(pair) }
+                        (parent, move ce)
                     }
                     _ => break
                 }
-                for i in 0..vids.len() {
-                    let vid = vids[i]
+                for pair in ents {
+                    let vid = pair.0
                     if !seen.contains(vid) {
                         seen.insert(vid)
-                        let cou = cids[i].to_u64()
+                        let cou = pair.1.to_u64()
                         if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
                             if vm.heap.objs[cou].obj is .BindingCell { val, .. } {
                                 pairs.push((jolt.vm.value.JVal.var_id(vid), val))
@@ -6311,7 +6315,7 @@ priv fn to_apply_rest_seq(mut vm: Vm, v: jolt.vm.value.JVal) -> jolt.vm.value.JV
         let u = cur.as_obj_id().to_u64()
         if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
             let keep = match vm.heap.objs[u].obj {
-                .List { .. } | .Cons { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } => true
+                .List { .. } | .Cons { .. } | .LazySeq { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } => true
                 _ => false
             }
             if keep {
@@ -6334,17 +6338,17 @@ pub fn is_realized_empty_seq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> 
         .EmptyList { .. } => true
         .Vector { count, .. } => count == 0u32
         .SubVec { start, end, .. } => start >= end
-        .ArrayMap { keys, .. } => keys.is_empty()
+        .ArrayMap { entries, .. } => entries.is_empty()
         .HashMap { count, .. } => count == 0u32
         .SortedMap { count, .. } => count == 0u32
         .HashSet { map_val, .. } => jolt.vm.ops.map_count(heap, map_val) == 0u32
         .SortedSet { smap_val, .. } => jolt.vm.ops.map_count(heap, smap_val) == 0u32
         .Queue { count, .. } => count == 0u32
         .VecSeq { idx, end, .. } => idx >= end
-        .BTreeSeq { nodes, .. } => nodes.is_empty()
+        .BTreeSeq { stack, .. } => stack.is_empty()
         .ChunkedSeq { chunk, offset, more, .. } => offset.to_u64() >= chunk.len() && is_realized_empty_seq(heap, more)
         .StringSeq { str_val, idx } => !str_val.is_string() || idx >= jolt.vm.intern.codepoint_len(heap.intern.strings, str_val.as_string_id())
-        .Range { .. } => jolt.vm.ops.range_is_empty(heap, cur)
+        .LongRange { .. } | .Range { .. } => jolt.vm.ops.range_is_empty(heap, cur)
         _ => false
     }
 }
@@ -6620,32 +6624,30 @@ priv fn exec_streaming_host_fn_apply(
                         return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, cur))
                     }
                 }
-                if vm.heap.objs[cu].obj is .Range { is_long, cur_i64, end_i64, step_i64, .. } {
-                    if is_long {
-                        let rem = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
-                        let rcur = cur_i64
-                        while rem > 0u64 {
-                            let rv = jolt.vm.ops.make_long(mut vm.heap, rcur)
-                            if count == 0u64 {
-                                acc = rv
-                                count = 1u64
-                            } else {
-                                match streaming_hfn_step(mut vm, hid, acc, rv) {
-                                    .Cont(v) => { acc = v; count += 1u64 }
-                                    .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
-                                    .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
-                                    .NeedHost => return .None
-                                    .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
-                                }
-                            }
-                            rem -= 1u64
-                            if rem > 0u64 {
-                                rcur += step_i64
+                if vm.heap.objs[cu].obj is .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } {
+                    let rem = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
+                    let rcur = cur_i64
+                    while rem > 0u64 {
+                        let rv = jolt.vm.ops.make_long(mut vm.heap, rcur)
+                        if count == 0u64 {
+                            acc = rv
+                            count = 1u64
+                        } else {
+                            match streaming_hfn_step(mut vm, hid, acc, rv) {
+                                .Cont(v) => { acc = v; count += 1u64 }
+                                .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
+                                .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+                                .NeedHost => return .None
+                                .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
                             }
                         }
-                        cur = jolt.vm.value.JVal.nil()
-                        break
+                        rem -= 1u64
+                        if rem > 0u64 {
+                            rcur += step_i64
+                        }
                     }
+                    cur = jolt.vm.value.JVal.nil()
+                    break
                 }
                 if vm.heap.objs[cu].obj is .Vector { .. } | .SubVec { .. } {
                     let vn = jolt.vm.ops.coll_count(vm.heap, cur)
@@ -7744,28 +7746,25 @@ priv fn exec_inner_op(
             if cnt == 0 {
                 vm.fibers[su].regs[au] = vm.heap.empty_map_val
             } else if cnt <= jolt.vm.heap.ARRAY_MAP_THRESHOLD {
-                let keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
-                let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
+                let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(cnt)
                 for i in 0..cnt {
                     let k = vm.fibers[su].regs[bu + i * 2]
                     let v = vm.fibers[su].regs[bu + i * 2 + 1]
                     let found: Option<u64> = .None
-                    for j in 0..keys.len() {
-                        if jolt.vm.ops.key_matches(vm.heap, keys[j], k) {
+                    for j in 0..entries.len() {
+                        if jolt.vm.ops.key_matches(vm.heap, entries[j].0, k) {
                             found = .Some(j)
                             break
                         }
                     }
                     if found is .Some(j) {
-                        vals[j] = v
+                        entries[j] = (entries[j].0, v)
                     } else {
-                        keys.push(k)
-                        vals.push(v)
+                        entries.push((k, v))
                     }
                 }
                 vm.fibers[su].regs[au] = jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayMap {
-                    keys: move keys
-                    vals: move vals
+                    entries: move entries
                     meta: nil_v
                     hash_cache: 0
                     has_hash: false
@@ -8664,7 +8663,7 @@ pub fn run_current_fiber_jit_slice(mut vm: Vm, jit_hot_threshold: u64, max_ticks
         if !(step_res is .Continue) {
             return (move step_res, ticks)
         }
-        if (vm.step_count & 255u64) == 0u64 && vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+        if (vm.step_count & 255u64) == 0u64 && vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
             if vm.external_gc_driver {
                 vm.fibers[su].mutator_state = .AtSafepoint
                 return (.GcSafepoint, ticks)
@@ -8713,7 +8712,7 @@ priv fn poll_vm_gc_at_boundary(
     if vm.step_count >= next_gc_poll_step {
         next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
     }
-    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+    if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
         let restore_running = jolt.vm.fiber.can_resume_fiber(vm, su.to_u32())
         if restore_running {
             vm.fibers[su].mutator_state = .AtSafepoint
@@ -8732,7 +8731,7 @@ priv fn poll_vm_internal_gc_at_boundary(mut vm: Vm, mut next_gc_poll_step: u64) 
     if vm.step_count >= next_gc_poll_step {
         next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
     }
-    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+    if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
         jolt.vm.fiber.safepoint_poll(mut vm)
         if vm.step_count >= next_gc_poll_step {
             next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
@@ -8768,14 +8767,14 @@ pub fn run_scheduler(mut vm: Vm) {
                 .Continue | .JitRequest { .. } | .Yield | .Park => break
                 .FinishDone(v) => {
                     jolt.vm.fiber.finish_fiber(mut vm, slot, false, v)
-                    if !vm.external_gc_driver && slice_budget == 0u64 && vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                    if !vm.external_gc_driver && slice_budget == 0u64 && vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
                         jolt.vm.fiber.safepoint_poll(mut vm)
                     }
                     break
                 }
                 .FinishDead(e) => {
                     jolt.vm.fiber.finish_fiber(mut vm, slot, true, e)
-                    if !vm.external_gc_driver && slice_budget == 0u64 && vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                    if !vm.external_gc_driver && slice_budget == 0u64 && vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
                         jolt.vm.fiber.safepoint_poll(mut vm)
                     }
                     break
@@ -8786,7 +8785,7 @@ pub fn run_scheduler(mut vm: Vm) {
                     match move ur {
                         .Continue => {
                             if slice_budget == 0u64 {
-                                if !vm.external_gc_driver && vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                                if !vm.external_gc_driver && vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
                                     jolt.vm.fiber.safepoint_poll(mut vm)
                                 }
                                 if jolt.vm.fiber.can_resume_fiber(vm, slot) {
@@ -8797,14 +8796,14 @@ pub fn run_scheduler(mut vm: Vm) {
                         }
                         .FinishDone(v) => {
                             jolt.vm.fiber.finish_fiber(mut vm, slot, false, v)
-                            if !vm.external_gc_driver && slice_budget == 0u64 && vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                            if !vm.external_gc_driver && slice_budget == 0u64 && vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
                                 jolt.vm.fiber.safepoint_poll(mut vm)
                             }
                             break
                         }
                         .FinishDead(e) => {
                             jolt.vm.fiber.finish_fiber(mut vm, slot, true, e)
-                            if !vm.external_gc_driver && slice_budget == 0u64 && vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                            if !vm.external_gc_driver && slice_budget == 0u64 && vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
                                 jolt.vm.fiber.safepoint_poll(mut vm)
                             }
                             break
@@ -9147,7 +9146,7 @@ priv fn mark_snap_id(mut swl: Vec<u32>, mut conts: Vec<jolt.vm.stack.MultiShotSn
 
 priv fn trace_fiber_contents(
     mut gc: jolt.vm.gc.GcState,
-    mut heap: jolt.vm.heap.Heap,
+    heap: jolt.vm.heap.Heap,
     protos: [jolt.vm.bytecode.FnProto],
     mut f: jolt.vm.stack.Fiber
 ) {
@@ -9164,52 +9163,52 @@ priv fn trace_fiber_contents(
         f.regs.len()
     }
     for i in 0..live_regs {
-        jolt.vm.gc.mark_value(mut gc, mut heap, f.regs[i])
+        jolt.vm.gc.mark_value(mut gc, heap, f.regs[i])
     }
     for i in 0..f.frames.len() {
-        jolt.vm.gc.mark_value(mut gc, mut heap, f.frames[i].closure_val)
+        jolt.vm.gc.mark_value(mut gc, heap, f.frames[i].closure_val)
     }
     for i in 0..f.extents.len() {
         match f.extents[i] {
-            .Handler { catch_class, .. } => jolt.vm.gc.mark_value(mut gc, mut heap, catch_class)
+            .Handler { catch_class, .. } => jolt.vm.gc.mark_value(mut gc, heap, catch_class)
             .Binding { prev_binding_frame_obj, new_binding_frame_obj, .. } => {
                 if prev_binding_frame_obj != jolt.vm.value.NO_ID {
-                    jolt.vm.gc.mark_value(mut gc, mut heap, jolt.vm.value.JVal.obj_id(prev_binding_frame_obj))
+                    jolt.vm.gc.mark_value(mut gc, heap, jolt.vm.value.JVal.obj_id(prev_binding_frame_obj))
                 }
                 if new_binding_frame_obj != jolt.vm.value.NO_ID {
-                    jolt.vm.gc.mark_value(mut gc, mut heap, jolt.vm.value.JVal.obj_id(new_binding_frame_obj))
+                    jolt.vm.gc.mark_value(mut gc, heap, jolt.vm.value.JVal.obj_id(new_binding_frame_obj))
                 }
             }
             .EscapeMarker { token_obj, .. } => {
                 if token_obj != jolt.vm.value.NO_ID {
-                    jolt.vm.gc.mark_value(mut gc, mut heap, jolt.vm.value.JVal.obj_id(token_obj))
+                    jolt.vm.gc.mark_value(mut gc, heap, jolt.vm.value.JVal.obj_id(token_obj))
                 }
             }
             .MaskBoundary { .. } => ()
         }
     }
     for i in 0..f.unwind_stack.len() {
-        jolt.vm.gc.mark_value(mut gc, mut heap, f.unwind_stack[i].payload)
+        jolt.vm.gc.mark_value(mut gc, heap, f.unwind_stack[i].payload)
     }
     if f.binding_frame_obj != jolt.vm.value.NO_ID {
-        jolt.vm.gc.mark_value(mut gc, mut heap, jolt.vm.value.JVal.obj_id(f.binding_frame_obj))
+        jolt.vm.gc.mark_value(mut gc, heap, jolt.vm.value.JVal.obj_id(f.binding_frame_obj))
     }
     if f.pending_interrupt is .Some(v) {
-        jolt.vm.gc.mark_value(mut gc, mut heap, v)
+        jolt.vm.gc.mark_value(mut gc, heap, v)
     }
     if f.pending_kill is .Some(v) {
-        jolt.vm.gc.mark_value(mut gc, mut heap, v)
+        jolt.vm.gc.mark_value(mut gc, heap, v)
     }
-    jolt.vm.gc.mark_value(mut gc, mut heap, f.park_timeout_val)
-    jolt.vm.gc.mark_value(mut gc, mut heap, f.park_resume_val)
-    jolt.vm.gc.mark_value(mut gc, mut heap, f.result)
-    jolt.vm.gc.mark_value(mut gc, mut heap, f.error)
+    jolt.vm.gc.mark_value(mut gc, heap, f.park_timeout_val)
+    jolt.vm.gc.mark_value(mut gc, heap, f.park_resume_val)
+    jolt.vm.gc.mark_value(mut gc, heap, f.result)
+    jolt.vm.gc.mark_value(mut gc, heap, f.error)
     for i in 0..f.monitors.len() {
-        jolt.vm.gc.mark_value(mut gc, mut heap, f.monitors[i])
+        jolt.vm.gc.mark_value(mut gc, heap, f.monitors[i])
     }
     // C-02: mark this fiber's canonical FiberHandle while keeping live_fiber_slots weak!
     if f.handle_obj_id != jolt.vm.value.NO_ID {
-        jolt.vm.gc.mark_value(mut gc, mut heap, jolt.vm.value.JVal.obj_id(f.handle_obj_id))
+        jolt.vm.gc.mark_value(mut gc, heap, jolt.vm.value.JVal.obj_id(f.handle_obj_id))
     }
 }
 
@@ -9225,46 +9224,51 @@ priv fn is_join_waiter_live(fibers: [jolt.vm.stack.Fiber], w: jolt.vm.stack.Join
 
 priv fn trace_snap_contents(
     mut gc: jolt.vm.gc.GcState,
-    mut heap: jolt.vm.heap.Heap,
+    heap: jolt.vm.heap.Heap,
     s: jolt.vm.stack.MultiShotSnapshot
 ) {
     for i in 0..s.regs.len() {
-        jolt.vm.gc.mark_value(mut gc, mut heap, s.regs[i])
+        jolt.vm.gc.mark_value(mut gc, heap, s.regs[i])
     }
     for i in 0..s.frames.len() {
-        jolt.vm.gc.mark_value(mut gc, mut heap, s.frames[i].closure_val)
+        jolt.vm.gc.mark_value(mut gc, heap, s.frames[i].closure_val)
     }
     for i in 0..s.extents.len() {
         match s.extents[i] {
-            .Handler { catch_class, .. } => jolt.vm.gc.mark_value(mut gc, mut heap, catch_class)
+            .Handler { catch_class, .. } => jolt.vm.gc.mark_value(mut gc, heap, catch_class)
             .Binding { prev_binding_frame_obj, new_binding_frame_obj, .. } => {
                 if prev_binding_frame_obj != jolt.vm.value.NO_ID {
-                    jolt.vm.gc.mark_value(mut gc, mut heap, jolt.vm.value.JVal.obj_id(prev_binding_frame_obj))
+                    jolt.vm.gc.mark_value(mut gc, heap, jolt.vm.value.JVal.obj_id(prev_binding_frame_obj))
                 }
                 if new_binding_frame_obj != jolt.vm.value.NO_ID {
-                    jolt.vm.gc.mark_value(mut gc, mut heap, jolt.vm.value.JVal.obj_id(new_binding_frame_obj))
+                    jolt.vm.gc.mark_value(mut gc, heap, jolt.vm.value.JVal.obj_id(new_binding_frame_obj))
                 }
             }
             .EscapeMarker { token_obj, .. } => {
                 if token_obj != jolt.vm.value.NO_ID {
-                    jolt.vm.gc.mark_value(mut gc, mut heap, jolt.vm.value.JVal.obj_id(token_obj))
+                    jolt.vm.gc.mark_value(mut gc, heap, jolt.vm.value.JVal.obj_id(token_obj))
                 }
             }
             .MaskBoundary { .. } => ()
         }
     }
     for i in 0..s.unwind_stack.len() {
-        jolt.vm.gc.mark_value(mut gc, mut heap, s.unwind_stack[i].payload)
+        jolt.vm.gc.mark_value(mut gc, heap, s.unwind_stack[i].payload)
     }
     if s.binding_frame_obj != jolt.vm.value.NO_ID {
-        jolt.vm.gc.mark_value(mut gc, mut heap, jolt.vm.value.JVal.obj_id(s.binding_frame_obj))
+        jolt.vm.gc.mark_value(mut gc, heap, jolt.vm.value.JVal.obj_id(s.binding_frame_obj))
     }
 }
 
-pub fn collect_vm_gc_with_hooks(
+pub fn collect_vm_gc_with_hooks_and_dead(
     mut vm: Vm,
+    mut dead_out: jolt.vm.gc.SweepDeadList,
+    collect_dead: bool,
     hook: (jolt.vm.heap.Heap, bool, u32, mut Vec<jolt.vm.value.JVal>) -> ()
 ) -> jolt.vm.gc.GcStats {
+    vm.gc_requested = false
+    let prof = vm.gc_profile_enabled
+    let t_ic: u64 = if prof { std.perf.now_ns() } else { 0u64 }
     // 1. Invalidate stale GetVar / CallDirect / ProtocolCall IC entries before tracing.
     for i in 0..vm.ics.get_var.len() {
         let ic = vm.ics.get_var[i]
@@ -9302,72 +9306,78 @@ pub fn collect_vm_gc_with_hooks(
         }
     }
 
+    if prof {
+        vm.gc_profile.ic_inval_ns += std.perf.now_ns() - t_ic
+    }
+    let t_root: u64 = if prof { std.perf.now_ns() } else { 0u64 }
+
     let gc = jolt.vm.gc.GcState.new()
+    jolt.vm.gc.begin_mark(mut gc, mut vm.heap)
     let fiber_wl: Vec<u32> = []
     let chan_wl: Vec<u32> = []
     let snap_wl: Vec<u32> = []
 
     // 2. Mark canonical empties and host_roots.
-    jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.heap.empty_vec_val)
-    jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.heap.empty_map_val)
-    jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.heap.empty_set_val)
-    jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.heap.empty_list_val)
+    jolt.vm.gc.mark_value(mut gc, vm.heap, vm.heap.empty_vec_val)
+    jolt.vm.gc.mark_value(mut gc, vm.heap, vm.heap.empty_map_val)
+    jolt.vm.gc.mark_value(mut gc, vm.heap, vm.heap.empty_set_val)
+    jolt.vm.gc.mark_value(mut gc, vm.heap, vm.heap.empty_list_val)
     for i in 0..vm.heap.host_roots.len() {
-        jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.heap.host_roots[i])
+        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.heap.host_roots[i])
     }
 
     // 3. Mark VmEnv roots (Vars, Namespaces, TypeDefs, Protocols, Multimethods).
     for i in 0..vm.env.vars.len() {
-        jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.env.vars[i].root)
-        jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.env.vars[i].meta)
-        jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.env.vars[i].validator)
-        jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.env.vars[i].watches)
+        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.vars[i].root)
+        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.vars[i].meta)
+        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.vars[i].validator)
+        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.vars[i].watches)
     }
     for i in 0..vm.env.namespaces.len() {
-        jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.env.namespaces[i].meta)
-        jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.env.namespaces[i].name_val)
+        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.namespaces[i].meta)
+        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.namespaces[i].name_val)
     }
     for i in 0..vm.env.types.len() {
         for mv in vm.env.types[i].proto_impls.values_view() {
             for j in 0..mv.len() {
-                jolt.vm.gc.mark_value(mut gc, mut vm.heap, mv[j])
+                jolt.vm.gc.mark_value(mut gc, vm.heap, mv[j])
             }
         }
     }
     for i in 0..vm.env.protocols.len() {
-        jolt.vm.gc.mark_value(mut gc, mut vm.heap, jolt.vm.value.JVal.obj_id(vm.env.protocols[i]))
+        jolt.vm.gc.mark_value(mut gc, vm.heap, jolt.vm.value.JVal.obj_id(vm.env.protocols[i]))
     }
     for i in 0..vm.env.multimethods.len() {
-        jolt.vm.gc.mark_value(mut gc, mut vm.heap, jolt.vm.value.JVal.obj_id(vm.env.multimethods[i]))
+        jolt.vm.gc.mark_value(mut gc, vm.heap, jolt.vm.value.JVal.obj_id(vm.env.multimethods[i]))
     }
 
     // 4. Mark FnProto constants & switch keys + valid IC cached values.
     for i in 0..vm.protos.len() {
         for j in 0..vm.protos[i].consts.len() {
-            jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.protos[i].consts[j])
+            jolt.vm.gc.mark_value(mut gc, vm.heap, vm.protos[i].consts[j])
         }
         for j in 0..vm.protos[i].switches.len() {
             for k in 0..vm.protos[i].switches[j].keys.len() {
-                jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.protos[i].switches[j].keys[k])
+                jolt.vm.gc.mark_value(mut gc, vm.heap, vm.protos[i].switches[j].keys[k])
             }
         }
         for j in 0..vm.protos[i].handlers.len() {
-            jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.protos[i].handlers[j].catch_class)
+            jolt.vm.gc.mark_value(mut gc, vm.heap, vm.protos[i].handlers[j].catch_class)
         }
     }
     for i in 0..vm.ics.get_var.len() {
         if vm.ics.get_var[i].root_version != 0 {
-            jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.ics.get_var[i].cached_val)
+            jolt.vm.gc.mark_value(mut gc, vm.heap, vm.ics.get_var[i].cached_val)
         }
     }
     for i in 0..vm.ics.call_direct.len() {
         if vm.ics.call_direct[i].root_version != 0 {
-            jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.ics.call_direct[i].callee)
+            jolt.vm.gc.mark_value(mut gc, vm.heap, vm.ics.call_direct[i].callee)
         }
     }
     for i in 0..vm.ics.protocol_call.len() {
         if vm.ics.protocol_call[i].version != 0 {
-            jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.ics.protocol_call[i].method_fn)
+            jolt.vm.gc.mark_value(mut gc, vm.heap, vm.ics.protocol_call[i].method_fn)
         }
     }
 
@@ -9389,6 +9399,11 @@ pub fn collect_vm_gc_with_hooks(
             mark_fiber_slot(mut fiber_wl, mut vm.fibers, i.to_u32())
         }
     }
+
+    if prof {
+        vm.gc_profile.root_mark_ns += std.perf.now_ns() - t_root
+    }
+    let t_trace: u64 = if prof { std.perf.now_ns() } else { 0u64 }
 
     // 6. Unified fixpoint trace across HeapObjs, trie nodes, fibers, channels, and snapshots.
     let extra_vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(32)
@@ -9422,29 +9437,29 @@ pub fn collect_vm_gc_with_hooks(
                     .JvmObj { .. } => {
                         hook(vm.heap, false, oid, mut extra_vals)
                         for ev in extra_vals {
-                            jolt.vm.gc.mark_value(mut gc, mut vm.heap, ev)
+                            jolt.vm.gc.mark_value(mut gc, vm.heap, ev)
                         }
                         extra_vals.clear()
                     }
                     .Throwable { .. } => {
-                        jolt.vm.gc.trace_heap_obj(mut gc, mut vm.heap, oid)
+                        jolt.vm.gc.trace_heap_obj(mut gc, vm.heap, oid)
                         hook(vm.heap, false, oid, mut extra_vals)
                         for ev in extra_vals {
-                            jolt.vm.gc.mark_value(mut gc, mut vm.heap, ev)
+                            jolt.vm.gc.mark_value(mut gc, vm.heap, ev)
                         }
                         extra_vals.clear()
                     }
-                    _ => jolt.vm.gc.trace_heap_obj(mut gc, mut vm.heap, oid)
+                    _ => jolt.vm.gc.trace_heap_obj(mut gc, vm.heap, oid)
                 }
             }
         }
-        jolt.vm.gc.drain_trie_worklists(mut gc, mut vm.heap)
+        jolt.vm.gc.drain_trie_worklists(mut gc, vm.heap)
 
         while !fiber_wl.is_empty() {
             let last = fiber_wl.len() - 1
             let fslot = fiber_wl[last]
             fiber_wl.truncate(last)
-            trace_fiber_contents(mut gc, mut vm.heap, vm.protos, mut vm.fibers[fslot.to_u64()])
+            trace_fiber_contents(mut gc, vm.heap, vm.protos, mut vm.fibers[fslot.to_u64()])
             // Also trace any snapshot referenced by PendingUnwind.
             for i in 0..vm.fibers[fslot.to_u64()].unwind_stack.len() {
                 let tsid = vm.fibers[fslot.to_u64()].unwind_stack[i].target_snap_id
@@ -9472,14 +9487,14 @@ pub fn collect_vm_gc_with_hooks(
             chan_wl.truncate(last)
             let cu = cid.to_u64()
             for i in vm.channels[cu].buf_head..vm.channels[cu].buf.len() {
-                jolt.vm.gc.mark_value(mut gc, mut vm.heap, vm.channels[cu].buf[i])
+                jolt.vm.gc.mark_value(mut gc, vm.heap, vm.channels[cu].buf[i])
             }
             // M-06: reuse full waiter-liveness predicate and prune stale/claimed waiters.
             let kept_takes: Vec<jolt.vm.channel.ChanWaiter> = []
             for i in vm.channels[cu].takes_head..vm.channels[cu].takes.len() {
                 let w = vm.channels[cu].takes[i]
                 if jolt.vm.channel.is_waiter_live(vm.fibers, w) {
-                    jolt.vm.gc.mark_value(mut gc, mut vm.heap, w.alts_chan_val)
+                    jolt.vm.gc.mark_value(mut gc, vm.heap, w.alts_chan_val)
                     mark_fiber_slot(mut fiber_wl, mut vm.fibers, w.fiber_slot)
                     kept_takes.push(w)
                 }
@@ -9490,8 +9505,8 @@ pub fn collect_vm_gc_with_hooks(
             for i in vm.channels[cu].puts_head..vm.channels[cu].puts.len() {
                 let w = vm.channels[cu].puts[i]
                 if jolt.vm.channel.is_waiter_live(vm.fibers, w) {
-                    jolt.vm.gc.mark_value(mut gc, mut vm.heap, w.val)
-                    jolt.vm.gc.mark_value(mut gc, mut vm.heap, w.alts_chan_val)
+                    jolt.vm.gc.mark_value(mut gc, vm.heap, w.val)
+                    jolt.vm.gc.mark_value(mut gc, vm.heap, w.alts_chan_val)
                     mark_fiber_slot(mut fiber_wl, mut vm.fibers, w.fiber_slot)
                     kept_puts.push(w)
                 }
@@ -9504,7 +9519,7 @@ pub fn collect_vm_gc_with_hooks(
             let last = snap_wl.len() - 1
             let sid = snap_wl[last]
             snap_wl.truncate(last)
-            trace_snap_contents(mut gc, mut vm.heap, vm.conts[sid.to_u64()])
+            trace_snap_contents(mut gc, vm.heap, vm.conts[sid.to_u64()])
             for i in 0..vm.conts[sid.to_u64()].unwind_stack.len() {
                 let tsid = vm.conts[sid.to_u64()].unwind_stack[i].target_snap_id
                 if tsid != jolt.vm.value.NO_ID {
@@ -9514,9 +9529,21 @@ pub fn collect_vm_gc_with_hooks(
         }
     }
 
+    jolt.vm.gc.finish_mark(mut gc, mut vm.heap)
+
+    if prof {
+        vm.gc_profile.trace_ns += std.perf.now_ns() - t_trace
+    }
+    let t_weak: u64 = if prof { std.perf.now_ns() } else { 0u64 }
+
     // 6b. Run weak-reference & cleanable processing while mark bits are intact (before sweep).
     hook(vm.heap, true, 0u32, mut extra_vals)
     extra_vals.clear()
+
+    if prof {
+        vm.gc_profile.weak_ns += std.perf.now_ns() - t_weak
+    }
+    let t_side: u64 = if prof { std.perf.now_ns() } else { 0u64 }
 
     // 7. Sweep unmarked fibers, channels, snapshots, and heap pools!
     for i in 0..vm.fibers.len() {
@@ -9563,13 +9590,29 @@ pub fn collect_vm_gc_with_hooks(
         }
     }
 
-    let stats = jolt.vm.gc.sweep_heap(mut vm.heap)
+    if prof {
+        vm.gc_profile.vm_side_sweep_ns += std.perf.now_ns() - t_side
+    }
+    let t_sweep: u64 = if prof { std.perf.now_ns() } else { 0u64 }
+
+    let stats = jolt.vm.gc.sweep_heap_with_dead(mut vm.heap, mut dead_out, collect_dead)
+    if prof {
+        vm.gc_profile.heap_sweep_ns += std.perf.now_ns() - t_sweep
+    }
     if vm.heap.next_gc_threshold < vm.min_gc_threshold {
         vm.heap.next_gc_threshold = vm.min_gc_threshold
         stats.next_threshold = vm.heap.next_gc_threshold
     }
     vm.gc_stats = stats.clone()
     stats
+}
+
+pub fn collect_vm_gc_with_hooks(
+    mut vm: Vm,
+    hook: (jolt.vm.heap.Heap, bool, u32, mut Vec<jolt.vm.value.JVal>) -> ()
+) -> jolt.vm.gc.GcStats {
+    let empty_dead = jolt.vm.gc.SweepDeadList.new()
+    collect_vm_gc_with_hooks_and_dead(mut vm, mut empty_dead, false, hook)
 }
 
 pub fn collect_vm_gc(mut vm: Vm) -> jolt.vm.gc.GcStats {

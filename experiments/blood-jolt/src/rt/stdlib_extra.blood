@@ -1795,8 +1795,7 @@ priv fn lookup_io_resource(
 ) -> jolt.vm.value.JVal {
     if jolt.comp.embedded_stdlib.lookup_embedded_resource(name) is .Some(_) {
         let norm = normalize_embedded_resource_path(name)
-        let pidx = rt.jvm.urls.len().to_u32()
-        rt.jvm.urls.push(jolt.rt.jvm_nio_util.UrlData {
+        let pidx = jolt.rt.jvm_nio_util.alloc_url_slot(mut rt.jvm, jolt.rt.jvm_nio_util.UrlData {
             protocol: "jolt-embedded"
             authority: ""
             user_info: .None
@@ -2749,7 +2748,7 @@ priv fn make_mm_closure(
     name: str,
     dispatch_fn: jolt.vm.value.JVal
 ) -> (u32, jolt.vm.value.JVal) {
-    let mm_oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod {
+    let mm_oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
         name: name.clone()
         dispatch_fn
         default_val: mk_kw(mut vm.heap, .None, "default")
@@ -2757,7 +2756,7 @@ priv fn make_mm_closure(
         method_table: vm.heap.empty_map_val
         prefer_table: vm.heap.empty_map_val
         version: 1
-    })
+    })))
     vm.env.multimethods.push(mm_oid)
     vm.env.multimethod_version += 1
     let k_jmm = mk_kw(mut vm.heap, .Some("jolt"), "multimethod")
@@ -2773,16 +2772,17 @@ priv fn make_mm_closure(
 priv fn mm_add_direct(mut vm: jolt.vm.eval.Vm, mm_oid: u32, dval: jolt.vm.value.JVal, fval: jolt.vm.value.JVal) {
     let mu = mm_oid.to_u64()
     let info_opt: Option<(str, jolt.vm.value.JVal, jolt.vm.value.JVal, jolt.vm.value.JVal, jolt.vm.value.JVal, jolt.vm.value.JVal, u64)> = match vm.heap.objs[mu].obj {
-        .Multimethod { name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => {
-            .Some((name.clone(), dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version))
+        .Multimethod(mb) => {
+            let m = mb.view()
+            .Some((m.name.clone(), m.dispatch_fn, m.default_val, m.hierarchy_var, m.method_table, m.prefer_table, m.version))
         }
         _ => .None
     }
     if info_opt is .Some((name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version)) {
         let mt = jolt.vm.ops.map_assoc(mut vm.heap, method_table, dval, fval).ok() ?? method_table
-        vm.heap.objs[mu].obj = .Multimethod {
+        vm.heap.objs[mu].obj = .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
             name: move name, dispatch_fn, default_val, hierarchy_var, method_table: mt, prefer_table, version: version + 1
-        }
+        }))
         vm.env.multimethod_version += 1
     }
 }
@@ -3859,10 +3859,10 @@ priv fn dispatch_test(
                 return .Ok(jolt.vm.value.JVal.false_val())
             }
             let vval = vm.env.vars[vi].root
-            let ok = vval.is_host_fn() || (vval.is_obj() && (vm.heap.objs[vval.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod { .. }))
+            let ok = vval.is_host_fn() || (vval.is_obj() && (vm.heap.objs[vval.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod(_)))
             return .Ok(jolt.vm.value.JVal.bool_val(ok))
         }
-        let ok = x.is_host_fn() || (x.is_obj() && (vm.heap.objs[x.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod { .. }))
+        let ok = x.is_host_fn() || (x.is_obj() && (vm.heap.objs[x.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod(_)))
         return .Ok(jolt.vm.value.JVal.bool_val(ok))
     }
     if sub == "test-var" || sub == "run-test-var" {

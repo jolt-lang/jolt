@@ -2836,29 +2836,23 @@ pub struct EnvInstallTx {
     pub orig_sym_spellings_len: u64
     pub orig_strings_len: u64
     pub orig_strings_live: u64
-    pub orig_strings_free_ids: Vec<u32>
+    pub orig_strings_alloc_bytes: u64
+    pub orig_tx_reused_str_len: u64
     pub orig_objs_len: u64
     pub orig_live_objs: u64
-    pub orig_free_objs: Vec<u32>
+    pub orig_tx_reused_objs_len: u64
     pub orig_vec_nodes_len: u64
     pub orig_live_vec_nodes: u64
-    pub orig_free_vec_nodes: Vec<u32>
+    pub orig_tx_reused_vec_len: u64
     pub orig_hamt_nodes_len: u64
     pub orig_live_hamt_nodes: u64
-    pub orig_free_hamt_nodes: Vec<u32>
+    pub orig_tx_reused_hamt_len: u64
+    pub orig_alloc_bytes_since_gc: u64
     pub orig_total_allocs: u64
     pub orig_next_edit_id: u64
     pub orig_host_roots_len: u64
     pub ns_snaps: Vec<NsSnapshot>
     pub var_snaps: Vec<VarSnapshot>
-}
-
-priv fn clone_u32_vec(src: [u32]) -> Vec<u32> {
-    let out: Vec<u32> = Vec.with_capacity(src.len())
-    for i in 0..src.len() {
-        out.push(src[i])
-    }
-    move out
 }
 
 priv fn clone_str_u32_map(m: Map<str, u32>) -> Map<str, u32> {
@@ -2945,7 +2939,7 @@ priv fn maybe_snapshot_var(
     })
 }
 
-pub fn begin_install_tx(vm: jolt.vm.eval.Vm, entry: CachedNsEntry) -> EnvInstallTx {
+pub fn begin_install_tx(mut vm: jolt.vm.eval.Vm, entry: CachedNsEntry) -> EnvInstallTx {
     let seen_ns: Set<u32> = Set.new()
     let ns_snaps: Vec<NsSnapshot> = []
     maybe_snapshot_ns(vm.env, entry.ns_spec.name, mut seen_ns, mut ns_snaps)
@@ -2975,6 +2969,15 @@ pub fn begin_install_tx(vm: jolt.vm.eval.Vm, entry: CachedNsEntry) -> EnvInstall
         }
     }
 
+    vm.gc_inhibit += 1u32
+    let orig_tx_reused_str_len = vm.heap.intern.strings.tx_reused_ids.len()
+    let orig_tx_reused_objs_len = vm.heap.tx_reused_objs.len()
+    let orig_tx_reused_vec_len = vm.heap.tx_reused_vec_nodes.len()
+    let orig_tx_reused_hamt_len = vm.heap.tx_reused_hamt_nodes.len()
+    vm.heap.intern.strings.tx_recording = true
+    vm.heap.tx_recording = true
+    vm.heap.tx_depth += 1u32
+
     EnvInstallTx {
         orig_vars_len: vm.env.vars.len()
         orig_ns_len: vm.env.namespaces.len()
@@ -2987,21 +2990,40 @@ pub fn begin_install_tx(vm: jolt.vm.eval.Vm, entry: CachedNsEntry) -> EnvInstall
         orig_sym_spellings_len: vm.heap.intern.sym_spellings.entries.len()
         orig_strings_len: vm.heap.intern.strings.entries.len()
         orig_strings_live: vm.heap.intern.strings.live_count
-        orig_strings_free_ids: clone_u32_vec(vm.heap.intern.strings.free_ids.view_of())
+        orig_strings_alloc_bytes: vm.heap.intern.strings.alloc_bytes_since_gc
+        orig_tx_reused_str_len
         orig_objs_len: vm.heap.objs.len()
         orig_live_objs: vm.heap.live_objs
-        orig_free_objs: clone_u32_vec(vm.heap.free_objs.view_of())
+        orig_tx_reused_objs_len
         orig_vec_nodes_len: vm.heap.vec_nodes.len()
         orig_live_vec_nodes: vm.heap.live_vec_nodes
-        orig_free_vec_nodes: clone_u32_vec(vm.heap.free_vec_nodes.view_of())
+        orig_tx_reused_vec_len
         orig_hamt_nodes_len: vm.heap.hamt_nodes.len()
         orig_live_hamt_nodes: vm.heap.live_hamt_nodes
-        orig_free_hamt_nodes: clone_u32_vec(vm.heap.free_hamt_nodes.view_of())
+        orig_tx_reused_hamt_len
+        orig_alloc_bytes_since_gc: vm.heap.alloc_bytes_since_gc
         orig_total_allocs: vm.heap.total_allocs
         orig_next_edit_id: vm.heap.next_edit_id
         orig_host_roots_len: vm.heap.host_roots.len()
         ns_snaps: move ns_snaps
         var_snaps: move var_snaps
+    }
+}
+
+pub fn commit_install_tx(mut vm: jolt.vm.eval.Vm, move _tx: EnvInstallTx) {
+    if vm.heap.tx_depth > 0u32 {
+        vm.heap.tx_depth -= 1u32
+    }
+    if vm.heap.tx_depth == 0u32 {
+        vm.heap.tx_recording = false
+        vm.heap.intern.strings.tx_recording = false
+        vm.heap.tx_reused_objs.clear()
+        vm.heap.tx_reused_vec_nodes.clear()
+        vm.heap.tx_reused_hamt_nodes.clear()
+        vm.heap.intern.strings.tx_reused_ids.clear()
+    }
+    if vm.gc_inhibit > 0u32 {
+        vm.gc_inhibit -= 1u32
     }
 }
 
@@ -3098,89 +3120,118 @@ pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
     }
     vm.heap.intern.sym_spellings.entries.truncate(tx.orig_sym_spellings_len)
 
-    // Roll back string pool allocations (including reused freelist slots).
-    let s_cur_free = vm.heap.intern.strings.free_ids.len()
-    let s_orig_free = tx.orig_strings_free_ids.len()
-    let s_scan_start: u64 = if s_cur_free <= s_orig_free { s_cur_free } else { 0 }
-    for fi in s_scan_start..s_orig_free {
-        let id = tx.orig_strings_free_ids[fi].to_u64()
-        if id < tx.orig_strings_len && id < vm.heap.intern.strings.entries.len() && vm.heap.intern.strings.entries[id].alive {
+    // Roll back string pool allocations (including reused freelist slots) via tx log.
+    let s_ri = vm.heap.intern.strings.tx_reused_ids.len()
+    while s_ri > tx.orig_tx_reused_str_len {
+        s_ri -= 1u64
+        let rid = vm.heap.intern.strings.tx_reused_ids[s_ri]
+        let id = rid.to_u64()
+        if id < tx.orig_strings_len && id < vm.heap.intern.strings.entries.len() {
             let prev_gen = vm.heap.intern.strings.entries[id].gen
             vm.heap.intern.strings.entries[id] = jolt.vm.intern.StringEntry {
                 alive: false
-                marked: false
                 gen: prev_gen
                 text: ""
                 cp_len: 0u32
                 java_hash: 0i32
                 hasheq: 0i32
             }
+            jolt.vm.intern.bit_clear(mut vm.heap.intern.strings.alive_bits, id)
         }
+        vm.heap.intern.strings.free_ids.push(rid)
     }
+    vm.heap.intern.strings.tx_reused_ids.truncate(tx.orig_tx_reused_str_len)
     vm.heap.intern.strings.entries.truncate(tx.orig_strings_len)
-    vm.heap.intern.strings.free_ids = move tx.orig_strings_free_ids
+    jolt.vm.intern.bits_truncate(mut vm.heap.intern.strings.alive_bits, tx.orig_strings_len)
+    jolt.vm.intern.bits_truncate(mut vm.heap.intern.strings.marked_bits, tx.orig_strings_len)
     vm.heap.intern.strings.live_count = tx.orig_strings_live
+    vm.heap.intern.strings.alloc_bytes_since_gc = tx.orig_strings_alloc_bytes
 
-    // Roll back heap objects, vector trie nodes, and HAMT nodes (including reused freelist slots).
-    let o_cur_free = vm.heap.free_objs.len()
-    let o_orig_free = tx.orig_free_objs.len()
-    let o_scan_start: u64 = if o_cur_free <= o_orig_free { o_cur_free } else { 0 }
-    for fi in o_scan_start..o_orig_free {
-        let id = tx.orig_free_objs[fi].to_u64()
-        if id < tx.orig_objs_len && id < vm.heap.objs.len() && vm.heap.objs[id].alive {
+    // Roll back heap objects, vector trie nodes, and HAMT nodes via tx log.
+    let o_ri = vm.heap.tx_reused_objs.len()
+    while o_ri > tx.orig_tx_reused_objs_len {
+        o_ri -= 1u64
+        let rid = vm.heap.tx_reused_objs[o_ri]
+        let id = rid.to_u64()
+        if id < tx.orig_objs_len && id < vm.heap.objs.len() {
             let prev_gen = vm.heap.objs[id].gen
             vm.heap.objs[id] = jolt.vm.heap.HeapSlot {
                 alive: false
-                marked: false
                 gen: prev_gen
                 obj: .Free
             }
+            jolt.vm.intern.bit_clear(mut vm.heap.obj_alive_bits, id)
         }
+        vm.heap.free_objs.push(rid)
     }
+    vm.heap.tx_reused_objs.truncate(tx.orig_tx_reused_objs_len)
     vm.heap.objs.truncate(tx.orig_objs_len)
-    vm.heap.free_objs = move tx.orig_free_objs
+    jolt.vm.intern.bits_truncate(mut vm.heap.obj_alive_bits, tx.orig_objs_len)
+    jolt.vm.intern.bits_truncate(mut vm.heap.obj_marked_bits, tx.orig_objs_len)
     vm.heap.live_objs = tx.orig_live_objs
 
-    let v_cur_free = vm.heap.free_vec_nodes.len()
-    let v_orig_free = tx.orig_free_vec_nodes.len()
-    let v_scan_start: u64 = if v_cur_free <= v_orig_free { v_cur_free } else { 0 }
-    for fi in v_scan_start..v_orig_free {
-        let id = tx.orig_free_vec_nodes[fi].to_u64()
-        if id < tx.orig_vec_nodes_len && id < vm.heap.vec_nodes.len() && vm.heap.vec_nodes[id].alive {
+    let v_ri = vm.heap.tx_reused_vec_nodes.len()
+    while v_ri > tx.orig_tx_reused_vec_len {
+        v_ri -= 1u64
+        let rid = vm.heap.tx_reused_vec_nodes[v_ri]
+        let id = rid.to_u64()
+        if id < tx.orig_vec_nodes_len && id < vm.heap.vec_nodes.len() {
             let prev_gen = vm.heap.vec_nodes[id].gen
             vm.heap.vec_nodes[id] = jolt.vm.heap.VecNodeSlot {
                 alive: false
-                marked: false
                 gen: prev_gen
                 edit_id: 0u64
                 kind: .Free
             }
+            jolt.vm.intern.bit_clear(mut vm.heap.vec_alive_bits, id)
         }
+        vm.heap.free_vec_nodes.push(rid)
     }
+    vm.heap.tx_reused_vec_nodes.truncate(tx.orig_tx_reused_vec_len)
     vm.heap.vec_nodes.truncate(tx.orig_vec_nodes_len)
-    vm.heap.free_vec_nodes = move tx.orig_free_vec_nodes
+    jolt.vm.intern.bits_truncate(mut vm.heap.vec_alive_bits, tx.orig_vec_nodes_len)
+    jolt.vm.intern.bits_truncate(mut vm.heap.vec_marked_bits, tx.orig_vec_nodes_len)
     vm.heap.live_vec_nodes = tx.orig_live_vec_nodes
 
-    let h_cur_free = vm.heap.free_hamt_nodes.len()
-    let h_orig_free = tx.orig_free_hamt_nodes.len()
-    let h_scan_start: u64 = if h_cur_free <= h_orig_free { h_cur_free } else { 0 }
-    for fi in h_scan_start..h_orig_free {
-        let id = tx.orig_free_hamt_nodes[fi].to_u64()
-        if id < tx.orig_hamt_nodes_len && id < vm.heap.hamt_nodes.len() && vm.heap.hamt_nodes[id].alive {
+    let h_ri = vm.heap.tx_reused_hamt_nodes.len()
+    while h_ri > tx.orig_tx_reused_hamt_len {
+        h_ri -= 1u64
+        let rid = vm.heap.tx_reused_hamt_nodes[h_ri]
+        let id = rid.to_u64()
+        if id < tx.orig_hamt_nodes_len && id < vm.heap.hamt_nodes.len() {
             let prev_gen = vm.heap.hamt_nodes[id].gen
             vm.heap.hamt_nodes[id] = jolt.vm.heap.HamtNodeSlot {
                 alive: false
-                marked: false
                 gen: prev_gen
                 edit_id: 0u64
                 kind: .Free
             }
+            jolt.vm.intern.bit_clear(mut vm.heap.hamt_alive_bits, id)
         }
+        vm.heap.free_hamt_nodes.push(rid)
     }
+    vm.heap.tx_reused_hamt_nodes.truncate(tx.orig_tx_reused_hamt_len)
     vm.heap.hamt_nodes.truncate(tx.orig_hamt_nodes_len)
-    vm.heap.free_hamt_nodes = move tx.orig_free_hamt_nodes
+    jolt.vm.intern.bits_truncate(mut vm.heap.hamt_alive_bits, tx.orig_hamt_nodes_len)
+    jolt.vm.intern.bits_truncate(mut vm.heap.hamt_marked_bits, tx.orig_hamt_nodes_len)
     vm.heap.live_hamt_nodes = tx.orig_live_hamt_nodes
 
+    if vm.heap.tx_depth > 0u32 {
+        vm.heap.tx_depth -= 1u32
+    }
+    if vm.heap.tx_depth == 0u32 {
+        vm.heap.tx_recording = false
+        vm.heap.intern.strings.tx_recording = false
+        vm.heap.tx_reused_objs.clear()
+        vm.heap.tx_reused_vec_nodes.clear()
+        vm.heap.tx_reused_hamt_nodes.clear()
+        vm.heap.intern.strings.tx_reused_ids.clear()
+    }
+    if vm.gc_inhibit > 0u32 {
+        vm.gc_inhibit -= 1u32
+    }
+
+    vm.heap.alloc_bytes_since_gc = tx.orig_alloc_bytes_since_gc
     vm.heap.total_allocs = tx.orig_total_allocs
     vm.heap.next_edit_id = tx.orig_next_edit_id
     if tx.orig_host_roots_len <= vm.heap.host_roots.len() {
@@ -3783,10 +3834,13 @@ pub fn install_cached_ns(
     }
 
     // Phase 2: Transactional install (including ensure_compiler_runtime) with full rollback on any failure.
-    let tx = begin_install_tx(vm, entry)
+    let tx = begin_install_tx(mut vm, entry)
     let res = install_cached_ns_under_tx(mut vm, entry)
     match move res {
-        .Ok(pids) => .Ok(move pids)
+        .Ok(pids) => {
+            commit_install_tx(mut vm, move tx)
+            .Ok(move pids)
+        }
         .Err(msg) => {
             rollback_install_tx(mut vm, move tx)
             .Err(move msg)

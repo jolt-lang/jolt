@@ -1659,7 +1659,7 @@ priv fn run_reg_h08(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
         }]
         entry_proto_indices: [0u32]
     }
-    let tx_rb = jolt.comp.cache.begin_install_tx(vm_rb, rb_entry)
+    let tx_rb = jolt.comp.cache.begin_install_tx(mut vm_rb, rb_entry)
     if jolt.comp.cache.install_cached_ns(mut vm_rb, rb_entry).is_err() {
         return .Err("h08d expected rb_entry install to succeed before simulated rollback")
     }
@@ -3280,6 +3280,101 @@ test "jolt_comp_loader_qw1_embedded_stdlib_and_file_bindings" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("jolt-qw1-embed")?
         let r = run_qw1_embed(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+priv fn run_gc_tiny_loader(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = std.path.join(base, "src")
+    let app_dir = std.path.join(src, "app")
+    let cache_dir = std.path.join(base, "cache")
+    std.sys.Fs.make_dir_all(app_dir) catch { std.sys.IoError { .. } => return .Err("mkdir failed") }
+    std.sys.Fs.write(std.path.join(app_dir, "tiny.clj"), std.bytes.of_str("(ns app.tiny)\n(defn f [x] (+ x 1))\n")) catch { std.sys.IoError { .. } => return .Err("write failed") }
+
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    vm.min_gc_threshold = 0u64
+    vm.heap.gc_adaptive = true
+    vm.heap.gc_headroom_min = 16u64
+    vm.heap.next_gc_threshold = 16u64
+
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let loader = jolt.comp.loader.Loader.new([src], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r1 = jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.tiny") { mut vm_b, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm_b, mut rt)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm_b, mut rt, hid, hargs)
+        }
+    }
+    if r1.is_err() {
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+        return .Err("tiny load failed")
+    }
+    let res = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "app.tiny", "f", [jolt.vm.value.JVal.fixnum(41)])
+    if res != .Ok(jolt.vm.value.JVal.fixnum(42)) {
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+        return .Err("tiny call failed")
+    }
+
+    // Nested begin_install_tx + inner commit + outer rollback preserves outer reuse log.
+    let free_before = vm.heap.free_objs.len()
+    let live_before = vm.heap.live_objs
+    let dummy = jolt.comp.cache.CachedNsEntry {
+        source_hash: 0u64
+        dep_macro_hash: 0u64
+        ns_spec: make_empty_ns_spec("app.tx.outer")
+        def_vars: []
+        var_refs: []
+        host_fn_refs: []
+        kw_refs: []
+        sym_spelling_refs: []
+        str_refs: []
+        class_refs: []
+        const_objs: []
+        protos: []
+        entry_proto_indices: []
+    }
+    let dummy_inner = jolt.comp.cache.CachedNsEntry {
+        source_hash: 0u64
+        dep_macro_hash: 0u64
+        ns_spec: make_empty_ns_spec("app.tx.inner")
+        def_vars: []
+        var_refs: []
+        host_fn_refs: []
+        kw_refs: []
+        sym_spelling_refs: []
+        str_refs: []
+        class_refs: []
+        const_objs: []
+        protos: []
+        entry_proto_indices: []
+    }
+    let outer = jolt.comp.cache.begin_install_tx(mut vm, dummy)
+    let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange { cur: 0, end: 3, step: 1, meta: jolt.vm.value.JVal.nil() })
+    let inner = jolt.comp.cache.begin_install_tx(mut vm, dummy_inner)
+    let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange { cur: 1, end: 4, step: 1, meta: jolt.vm.value.JVal.nil() })
+    jolt.comp.cache.commit_install_tx(mut vm, move inner)
+    assert vm.heap.tx_recording
+    jolt.comp.cache.rollback_install_tx(mut vm, move outer)
+    assert !vm.heap.tx_recording
+    assert vm.heap.tx_depth == 0u32
+    assert vm.heap.free_objs.len() == free_before
+    assert vm.heap.live_objs == live_before
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    .Ok(())
+}
+
+test "jolt_comp_loader_tiny_gc_threshold_and_nested_tx_rollback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-gc-loader")?
+        let r = run_gc_tiny_loader(tmp.path())
         tmp.close()?
         match r {
             .Ok(()) => ()

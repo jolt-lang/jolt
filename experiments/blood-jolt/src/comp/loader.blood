@@ -525,10 +525,10 @@ priv fn read_binding_frame_var(
     if bfu >= heap.objs.len() || !heap.objs[bfu].alive {
         return .None
     }
-    if heap.objs[bfu].obj is .BindingFrame { var_ids, cell_objs, .. } {
-        for i in 0..var_ids.len() {
-            if var_ids[i] == var_id && i < cell_objs.len() {
-                let cu = cell_objs[i].to_u64()
+    if heap.objs[bfu].obj is .BindingFrame { entries, .. } {
+        for pair in entries {
+            if pair.0 == var_id {
+                let cu = pair.1.to_u64()
                 if cu < heap.objs.len() && heap.objs[cu].alive {
                     if heap.objs[cu].obj is .BindingCell { val, .. } {
                         return .Some(val)
@@ -1795,6 +1795,15 @@ priv fn eval_requiring_resolve_args(
     }
 }
 
+priv fn poll_loader_gc(
+    mut vm: jolt.vm.eval.Vm,
+    host_dispatch_gc: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) {
+    if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
+        let _ = host_dispatch_gc(mut vm, true, 0u32, [])
+    }
+}
+
 priv fn eval_string_in_ns(
     mut loader: Loader,
     mut vm: jolt.vm.eval.Vm,
@@ -1840,6 +1849,10 @@ priv fn eval_string_in_ns(
         let ev_res = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], mut reloaded_set, host_dispatch_gc)
         jolt.vm.heap.pop_roots(mut vm.heap, form_roots)
         last_v = ev_res?
+        let lv_rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, last_v)
+        poll_loader_gc(mut vm, host_dispatch_gc)
+        jolt.vm.heap.pop_roots(mut vm.heap, lv_rm)
     }
     .Ok(last_v)
 }
@@ -2105,7 +2118,10 @@ priv fn try_eval_loader_directive(
         } else {
             saved_cur_ns_id
         }
+        let ns_rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, saved_ns_root)
         let res = eval_string_in_ns(mut loader, mut vm, mut st, code_str, "<load-string>", mut reloaded_set, host_dispatch_gc)
+        jolt.vm.heap.pop_roots(mut vm.heap, ns_rm)
         st.cur_ns = move saved_cur_ns
         st.cur_ns_id = saved_cur_ns_id
         if vm.env.ns_var_id != jolt.vm.value.NO_ID {
@@ -2391,6 +2407,7 @@ priv fn compile_and_exec_tree(
             jolt.vm.heap.pop_roots(mut vm.heap, file_meta_roots)
             return .Err(move d)
         }
+        poll_loader_gc(mut vm, host_dispatch_gc)
     }
     jolt.vm.heap.pop_roots(mut vm.heap, file_meta_roots)
 
@@ -2464,7 +2481,7 @@ priv fn load_cached_entry_after_deps(
     entry: jolt.comp.cache.CachedNsEntry,
     host_dispatch_gc: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<bool, jolt.comp.compiler.CompileDiag> needs { std.sys.Clock } {
-    let tx = jolt.comp.cache.begin_install_tx(vm, entry)
+    let tx = jolt.comp.cache.begin_install_tx(mut vm, entry)
     let entry_pids = match jolt.comp.cache.install_cached_ns(mut vm, entry) {
         .Ok(pids) => move pids
         .Err(_) => {
@@ -2476,6 +2493,7 @@ priv fn load_cached_entry_after_deps(
         jolt.comp.cache.rollback_install_tx(mut vm, move tx)
         return .Ok(false)
     }
+    jolt.comp.cache.commit_install_tx(mut vm, move tx)
     let cur_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, entry.ns_spec.name)
     init_default_jvm_imports_loader(mut vm.env, cur_ns_id)
     let t_init = std.time.Timer.start()
@@ -2490,6 +2508,7 @@ priv fn load_cached_entry_after_deps(
             }
         }
     }
+    poll_loader_gc(mut vm, host_dispatch_gc)
     loader.stats.init_ms += t_init.elapsed_ms()
     loader.stats.cache_hits += 1
     loader.stats.ns_count += 1
@@ -2899,7 +2918,13 @@ priv fn load_file_body(
         let ev_res = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], mut reloaded, host_dispatch_gc)
         jolt.vm.heap.pop_roots(mut vm.heap, form_roots)
         match move ev_res {
-            .Ok(v) => last_v = v
+            .Ok(v) => {
+                last_v = v
+                let lv_rm = jolt.vm.heap.root_mark(vm.heap)
+                jolt.vm.heap.push_root(mut vm.heap, last_v)
+                poll_loader_gc(mut vm, host_dispatch_gc)
+                jolt.vm.heap.pop_roots(mut vm.heap, lv_rm)
+            }
             .Err(d) => {
                 jolt.vm.heap.pop_roots(mut vm.heap, file_meta_roots)
                 return .Err(move d)

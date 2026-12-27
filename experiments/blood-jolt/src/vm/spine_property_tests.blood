@@ -11,10 +11,8 @@ priv fn finite_spine(mut t: std.Tape) -> bool {
     let step = steps[t.pick(steps.len())]
     let cut = if step > 0 { 1i64 } else { -1i64 }
     let end = if n == 0 { start } else { start + (n.to_i64() - 1) * step + cut }
-    let root = jolt.vm.heap.alloc_obj(mut heap, .Range {
-        start: jolt.vm.value.JVal.fixnum(start), end: jolt.vm.value.JVal.fixnum(end),
-        step: jolt.vm.value.JVal.fixnum(step), is_long: true,
-        cur_i64: start, end_i64: end, step_i64: step, meta: nil
+    let root = jolt.vm.heap.alloc_obj(mut heap, .LongRange {
+        cur: start, end, step, meta: nil
     })
     let expected: Vec<jolt.vm.value.JVal> = []
     // Add one logical item at a time. The first chunk cell is deliberately hidden.

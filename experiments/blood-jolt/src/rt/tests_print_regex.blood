@@ -237,14 +237,10 @@ test "jolt_rt_pr_regex_collections_and_limits" {
     assert jolt.rt.print_read.pr_str(heap, lst) == "(1 2 3)"
     let cons_v = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: k1, more: lst, meta: jolt.vm.value.JVal.nil() })
     assert jolt.rt.print_read.pr_str(heap, cons_v) == "(:a 1 2 3)"
-    let rng = jolt.vm.heap.alloc_obj(mut heap, .Range {
-        start: v1
-        end: jolt.vm.value.JVal.fixnum(5)
-        step: v1
-        is_long: true
-        cur_i64: 1
-        end_i64: 5
-        step_i64: 1
+    let rng = jolt.vm.heap.alloc_obj(mut heap, .LongRange {
+        cur: 1
+        end: 5
+        step: 1
         meta: jolt.vm.value.JVal.nil()
     })
     assert jolt.rt.print_read.pr_str(heap, rng) == "(1 2 3 4)"

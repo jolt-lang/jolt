@@ -2402,9 +2402,13 @@ test "jolt_rt_reg4_m08_suppressed_exception_generation_and_jvm_store_gc" {
         assert !rt.jvm.suppressed_map.contains(old_key)
         // Allocate new Throwables until ex1_oid is reused.
         let reused_ex = jolt.vm.value.JVal.nil()
-        for i in 0..32 {
+        let max_tries = vm.heap.free_objs.len() + 4
+        for i in 0..max_tries {
             let ex_n = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "ex-$i", jolt.vm.value.JVal.nil())
-            if ex_n.as_obj_id() == ex1_oid { reused_ex = ex_n }
+            if ex_n.as_obj_id() == ex1_oid {
+                reused_ex = ex_n
+                break
+            }
         }
         assert !reused_ex.is_nil()
         assert vm.heap.objs[ex1_oid.to_u64()].gen != ex1_gen
@@ -2475,7 +2479,7 @@ test "jolt_rt_reg4d_h02_terminal_gc_cleaner_preserves_done_dead_state" {
             // Register a Cleanable with an unrooted referent so terminal gc_collect runs thunk via call_with_host.
             let unrooted = vec_of(mut vm, [fx(42)])
             let ref_gen = vm.heap.objs[unrooted.as_obj_id().to_u64()].gen
-            rt.jvm.cleanables.push(jolt.rt.jvm_nio_util.CleanableData {
+            let _ = jolt.rt.jvm_nio_util.alloc_cleanable_slot(mut rt.jvm, jolt.rt.jvm_nio_util.CleanableData {
                 referent: unrooted
                 referent_gen: ref_gen
                 thunk
