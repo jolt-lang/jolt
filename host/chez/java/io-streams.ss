@@ -3706,6 +3706,39 @@
                         (fxmin (fx* cap 2) char-reader-block-size)
                         cap))))))))
 
+;; A form read through a pushback reader with nothing pushed back. The
+;; adapter over a StringReader can take its buffered prefix and the remaining
+;; string together. The file reader already has a block drain. In both cases
+;; skip counting the whole input only to restore the counters before parsing.
+;; Keep .read dispatch for overrides and for marks that must record each fill.
+(define pbr-stock-read (host-method-ref "pushback-reader" "read"))
+(define ra-stock-read (host-method-ref "reader-adapter" "read"))
+(define sr-stock-read (host-method-ref "string-reader" "read"))
+(define cr-stock-read (host-method-ref "char-reader" "read"))
+(define (pbr-bulk-source? r w)
+  (and (not (fx=? (caar method-dispatch-arms) arm-priority-user-override))
+       (eq? (host-method-ref (jhost-tag r) "read") pbr-stock-read)
+       (cond
+         ((char-reader? w)
+          (and (not (char-reader-buffered? w))
+               (eq? (host-method-ref "char-reader" "read") cr-stock-read)))
+         ((reader-adapter? w)
+          (let ((inner (reader-adapter-inner w)))
+            (and (< (vector-ref (jhost-state w) 5) 0)
+                 (string-reader-jhost? inner)
+                 (vector-ref (jhost-state inner) 0) ; still open, even if w has buffered text
+                 (eq? (host-method-ref "reader-adapter" "read") ra-stock-read)
+                 (eq? (host-method-ref "string-reader" "read") sr-stock-read))))
+         (else #f))))
+(define (pbr-drain-form r st)
+  (let ((w (vector-ref st 0)))
+    (if (pbr-bulk-source? r w)
+        (begin
+          (pbr-open! st)
+          (let ((s (drain-reader w)))
+            (if (vector-ref st 2) (pbr-fold st s) s)))
+        (drain-reader-by-dispatch r))))
+
 ;; …and route drain-reader through it, for a bare char-reader and for the
 ;; PushbackReader-over-one that (read rdr) actually hands us. The pushback arm
 ;; mirrors io.ss's string-reader arm exactly — pushed characters sit above the
