@@ -213,18 +213,44 @@
                 (= (:static? official) (:static? %)))
           members))
 
-(defn- method-support [official runtime-methods exact-signatures]
-  (let [runtime-methods (matching-runtime-members official runtime-methods)]
+(defn- unique-official-signature? [official official-members]
+  (= 1 (count (filter #(and (= (:name official) (:name %))
+                            (= (:static? official) (:static? %))
+                            (= (count (:params official)) (count (:params %))))
+                      official-members))))
+
+(defn- explicit-arity-signature? [official runtime-members]
+  (boolean
+    (some (fn [member]
+            (some (fn [signature]
+                    (and (= :arity (:support signature))
+                         (= (mapv normalize-type (:params signature))
+                            (:params official))
+                         (or (nil? (:return signature))
+                             (= (normalize-return (:return signature))
+                                (:return official)))))
+                  (:signatures member)))
+          runtime-members)))
+
+(defn- callable-support [official official-members runtime-members exact-signatures]
+  (let [callable? (some #(arity-supported? % (count (:params official)))
+                        runtime-members)]
     (cond
       (contains? exact-signatures (official-signature official)) :signature
-      (some #(arity-supported? % (count (:params official))) runtime-methods) :arity
-      :else :missing)))
+      (not callable?) :missing
+      (explicit-arity-signature? official runtime-members) :arity
+      (unique-official-signature? official official-members) :signature
+      :else :arity)))
 
-(defn- constructor-support [official runtime-constructors exact-signatures]
-  (cond
-    (contains? exact-signatures (official-signature official)) :signature
-    (some #(arity-supported? % (count (:params official))) runtime-constructors) :arity
-    :else :missing))
+(defn- method-support [official official-methods runtime-methods exact-signatures]
+  (callable-support official official-methods
+                    (matching-runtime-members official runtime-methods)
+                    exact-signatures))
+
+(defn- constructor-support [official official-constructors runtime-constructors
+                            exact-signatures]
+  (callable-support official official-constructors runtime-constructors
+                    exact-signatures))
 
 (defn- field-support [official runtime-fields]
   (if (seq (matching-runtime-members official runtime-fields))
@@ -325,12 +351,15 @@
           constructor-exact-signatures (complete-exact-signatures
                                          class-name constructors)
           method-coverage (map #(coverage-row class-name %
-                                               (method-support % methods exact-signatures)
+                                               (method-support
+                                                 % (:methods official)
+                                                 methods exact-signatures)
                                                policy)
                                (:methods official))
           constructor-coverage (map #(coverage-row class-name %
                                                     (constructor-support
-                                                      % constructors
+                                                      % (:constructors official)
+                                                      constructors
                                                       constructor-exact-signatures)
                                                     policy)
                                     (:constructors official))
