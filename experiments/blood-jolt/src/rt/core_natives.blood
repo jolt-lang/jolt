@@ -1175,38 +1175,42 @@ priv fn force_lazy_step_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, lz: j
     .Ok(res)
 }
 
-priv fn realize_lazy_spine_bounded(
+priv fn jvm_obj_equals_host(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
-    seq_v: jolt.vm.value.JVal,
-    max_elems: u64
-) -> Result<(), jolt.vm.value.JVal> {
-    let cur = seq_v
-    let steps: u64 = 0
-    while steps < max_elems && cur.is_obj() {
-        let u = cur.as_obj_id().to_u64()
-        if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { break }
-        match vm.heap.objs[u].obj {
-            .LazySeq { realized, seq_val, .. } => {
-                cur = if realized { seq_val } else { force_lazy_step_host(mut vm, mut rt, cur)? }
+    a: jolt.vm.value.JVal,
+    b: jolt.vm.value.JVal
+) -> Result<bool, jolt.vm.value.JVal> {
+    let guard: u64 = 0
+    while guard < 1_000_000 {
+        guard += 1
+        match jolt.rt.jvm_nio_util.jvm_obj_equals_step(vm.heap, rt.jvm, a, b) {
+            .True => return .Ok(true)
+            .False => return .Ok(false)
+            .NeedRealize(lz) => {
+                let _ = force_lazy_step_host(mut vm, mut rt, lz)?
             }
-            .Cons { more, .. } => {
-                cur = more
-                steps += 1
-            }
-            .List { rest, .. } => {
-                cur = rest
-                steps += 1
-            }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                let rem = if chunk.len() > offset.to_u64() { chunk.len() - offset.to_u64() } else { 0u64 }
-                steps += if rem > 0u64 { rem } else { 1u64 }
-                cur = more
-            }
-            _ => break
         }
     }
-    .Ok(())
+    .Ok(false)
+}
+
+priv fn jvm_hash_code_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    v: jolt.vm.value.JVal
+) -> Result<i32, jolt.vm.value.JVal> {
+    let guard: u64 = 0
+    while guard < 1_000_000 {
+        guard += 1
+        match jolt.rt.jvm_nio_util.jvm_hash_code_step(vm.heap, rt.jvm, v) {
+            .Done(h) => return .Ok(h)
+            .NeedRealize(lz) => {
+                let _ = force_lazy_step_host(mut vm, mut rt, lz)?
+            }
+        }
+    }
+    .Ok(0i32)
 }
 
 priv fn equiv_with_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<bool, jolt.vm.value.JVal> {
@@ -1225,18 +1229,7 @@ priv fn equiv_with_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, a: jolt.vm
     let ja = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, a)
     let jb = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, b)
     if ja.is_some() || jb.is_some() {
-        if ja is .Some((_, ka, pa)) {
-            if ka == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST && pa.to_u64() < rt.jvm.array_lists.len() && jb.is_none() {
-                let lim = rt.jvm.array_lists[pa.to_u64()].len() + 1
-                realize_lazy_spine_bounded(mut vm, mut rt, b, lim)?
-            }
-        } else if jb is .Some((_, kb, pb)) {
-            if kb == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST && pb.to_u64() < rt.jvm.array_lists.len() {
-                let lim = rt.jvm.array_lists[pb.to_u64()].len() + 1
-                realize_lazy_spine_bounded(mut vm, mut rt, a, lim)?
-            }
-        }
-        return .Ok(jolt.rt.jvm_nio_util.jvm_obj_equals(vm.heap, rt.jvm, a, b))
+        return jvm_obj_equals_host(mut vm, mut rt, a, b)
     }
     let guard: u64 = 0
     while guard < 1_000_000 {
@@ -5464,6 +5457,14 @@ priv fn invoke_method_rt(
     if mname == "invoke" && (recv.is_host_fn() || recv.is_keyword() || recv.is_sym_spelling() || (recv.is_obj() && (vm.heap.objs[recv.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod { .. }))) {
         return call_with_host(mut vm, mut rt, recv, rest)
     }
+    if jolt.rt.jvm_nio_util.classify_jvm_coll(vm.heap, recv) != 0u8 {
+        if mname == "equals" && rest.len() == 1 {
+            return .Ok(jolt.vm.value.JVal.bool_val(jvm_obj_equals_host(mut vm, mut rt, recv, rest[0])?))
+        }
+        if mname == "hashCode" && rest.is_empty() {
+            return .Ok(jolt.vm.value.JVal.fixnum(jvm_hash_code_host(mut vm, mut rt, recv)?.to_i64()))
+        }
+    }
     match jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, recv, mname, rest) {
         .Ok(v) => .Ok(v)
         .Err(m) => {
@@ -6049,7 +6050,7 @@ priv fn dispatch_clojure_core(
     if name == "not" { return .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && jolt.vm.value.is_falsy(args[0]))) }
     if name == "hash" {
         if !args.is_empty() && jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]).is_some() {
-            return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.jvm_hash_code(vm.heap, rt.jvm, args[0]).to_i64()))
+            return .Ok(jolt.vm.value.JVal.fixnum(jvm_hash_code_host(mut vm, mut rt, args[0])?.to_i64()))
         }
         return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.hasheq(mut vm.heap, args[0]).to_i64()))
     }

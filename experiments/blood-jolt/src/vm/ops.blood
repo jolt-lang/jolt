@@ -202,21 +202,21 @@ pub fn bigint_to_i64(b: bbp.vm.integer.BigInt) -> Option<i64> {
     }
 }
 
-priv fn bigint_is_zero(b: bbp.vm.integer.BigInt) -> bool {
+pub fn bigint_is_zero(b: bbp.vm.integer.BigInt) -> bool {
     b.d.is_empty()
 }
 
-priv fn bigint_is_one(b: bbp.vm.integer.BigInt) -> bool {
+pub fn bigint_is_one(b: bbp.vm.integer.BigInt) -> bool {
     !b.negative && b.d.len() == 1 && b.d[0] == 1
 }
 
-priv fn bigint_abs(b: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
+pub fn bigint_abs(b: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
     let out = bigint_clone(b)
     out.negative = false
     move out
 }
 
-priv fn bigint_neg(b: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
+pub fn bigint_neg(b: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
     let out = bigint_clone(b)
     if !out.d.is_empty() {
         out.negative = !out.negative
@@ -224,25 +224,25 @@ priv fn bigint_neg(b: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
     move out
 }
 
-priv fn bigint_add(a: bbp.vm.integer.BigInt, b: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
+pub fn bigint_add(a: bbp.vm.integer.BigInt, b: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
     let out = bbp.vm.integer.BigInt.zero()
     bbp.vm.integer.add(mut out, a, b, false)
     move out
 }
 
-priv fn bigint_sub(a: bbp.vm.integer.BigInt, b: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
+pub fn bigint_sub(a: bbp.vm.integer.BigInt, b: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
     let out = bbp.vm.integer.BigInt.zero()
     bbp.vm.integer.add(mut out, a, b, true)
     move out
 }
 
-priv fn bigint_mul(a: bbp.vm.integer.BigInt, b: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
+pub fn bigint_mul(a: bbp.vm.integer.BigInt, b: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
     let out = bbp.vm.integer.BigInt.zero()
     bbp.vm.integer.multiply(mut out, a, b)
     move out
 }
 
-priv fn bigint_div_rem(a: bbp.vm.integer.BigInt, b: bbp.vm.integer.BigInt) -> (bbp.vm.integer.BigInt, bbp.vm.integer.BigInt) {
+pub fn bigint_div_rem(a: bbp.vm.integer.BigInt, b: bbp.vm.integer.BigInt) -> (bbp.vm.integer.BigInt, bbp.vm.integer.BigInt) {
     let q = bbp.vm.integer.BigInt.zero()
     let r = bbp.vm.integer.BigInt.zero()
     bbp.vm.integer.divide(mut q, mut r, a, b)
@@ -320,7 +320,7 @@ pub fn is_bigint_obj(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
 // Ratio & BigDecimal helpers
 // ============================================================================
 
-priv fn get_ratio_parts(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
+pub fn get_ratio_parts(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
     if v.is_obj() {
         let u = v.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
@@ -332,7 +332,7 @@ priv fn get_ratio_parts(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Optio
     .None
 }
 
-priv fn get_bigdec_parts(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(jolt.vm.value.JVal, i32)> {
+pub fn get_bigdec_parts(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(jolt.vm.value.JVal, i32)> {
     if v.is_obj() {
         let u = v.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
@@ -385,7 +385,7 @@ pub fn make_bigdec(mut heap: jolt.vm.heap.Heap, unscaled: jolt.vm.value.JVal, sc
     jolt.vm.heap.alloc_obj(mut heap, .BigDecimal { unscaled, scale })
 }
 
-priv fn strip_bigdec_bigint(u_in: bbp.vm.integer.BigInt, scale: i32) -> (bbp.vm.integer.BigInt, i32) {
+pub fn strip_bigdec_bigint(u_in: bbp.vm.integer.BigInt, scale: i32) -> (bbp.vm.integer.BigInt, i32) {
     if bigint_is_zero(u_in) {
         return (bbp.vm.integer.BigInt.zero(), 0)
     }
@@ -425,7 +425,7 @@ pub fn bigdec_hasheq(heap: jolt.vm.heap.Heap, unscaled: jolt.vm.value.JVal, scal
     ((uh.to_u32() * 31u32) + ssc.to_u32()).to_i32()
 }
 
-priv fn bigdec_align_bigints(ua: bbp.vm.integer.BigInt, sa: i32, ub: bbp.vm.integer.BigInt, sb: i32) -> (bbp.vm.integer.BigInt, bbp.vm.integer.BigInt, i32) {
+pub fn bigdec_align_bigints(ua: bbp.vm.integer.BigInt, sa: i32, ub: bbp.vm.integer.BigInt, sb: i32) -> (bbp.vm.integer.BigInt, bbp.vm.integer.BigInt, i32) {
     if sa == sb {
         return (bigint_clone(ua), bigint_clone(ub), sa)
     }
@@ -2549,6 +2549,330 @@ priv fn seq_elem_hasheq(heap: jolt.vm.heap.Heap, e: SeqElem, for_hamt_routing: b
     }
 }
 
+pub enum ExactNum {
+    Long(i64)
+    Double(f64)
+    BigInt(bbp.vm.integer.BigInt)
+    Ratio(bbp.vm.integer.BigInt, bbp.vm.integer.BigInt)
+    BigDec(bbp.vm.integer.BigInt, i32)
+}
+
+pub fn exact_num_clone(x: ExactNum) -> ExactNum {
+    match x {
+        .Long(n) => .Long(n)
+        .Double(f) => .Double(f)
+        .BigInt(b) => .BigInt(bigint_clone(b))
+        .Ratio(n, d) => .Ratio(bigint_clone(n), bigint_clone(d))
+        .BigDec(u, sc) => .BigDec(bigint_clone(u), sc)
+    }
+}
+
+pub fn exact_num_from_jval(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<ExactNum> {
+    if v.is_fixnum() {
+        return .Some(.Long(v.as_fixnum()))
+    }
+    if v.is_float32() {
+        return .Some(.Double(std.f64.from_bits(jolt.vm.value.f32_bits_to_f64_bits(v.as_float32_bits()))))
+    }
+    if double_raw_bits(heap, v) is .Some(bits) {
+        return .Some(.Double(std.f64.from_bits(bits)))
+    }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            match heap.objs[u].obj {
+                .Long64(n) => return .Some(.Long(n))
+                .BigInt(b) => return .Some(.BigInt(bigint_clone(b)))
+                .Ratio { num, den } => {
+                    let .Some(nb) = as_bigint_copy(heap, num) else { return .None }
+                    let .Some(db) = as_bigint_copy(heap, den) else { return .None }
+                    return .Some(.Ratio(move nb, move db))
+                }
+                .BigDecimal { unscaled, scale } => {
+                    let .Some(ub) = as_bigint_copy(heap, unscaled) else { return .None }
+                    return .Some(.BigDec(move ub, scale))
+                }
+                _ => return .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn exact_num_to_f64(x: ExactNum) -> f64 {
+    match x {
+        .Long(n) => n.to_f64()
+        .Double(f) => f
+        .BigInt(b) => bbp.vm.integer.to_number(b)
+        .Ratio(n, d) => bbp.vm.integer.to_number(n) / bbp.vm.integer.to_number(d)
+        .BigDec(u, sc) => {
+            if bigint_is_zero(u) {
+                return 0.0
+            }
+            let uf = bbp.vm.integer.to_number(u)
+            if sc == 0 {
+                uf
+            } else if sc > 0 {
+                uf / std.f64.pow(10.0, sc.to_f64())
+            } else {
+                uf * std.f64.pow(10.0, (0 - sc.to_i64()).to_f64())
+            }
+        }
+    }
+}
+
+priv fn exact_num_as_bigint(x: ExactNum) -> Option<bbp.vm.integer.BigInt> {
+    match x {
+        .Long(n) => .Some(bigint_from_i64(n))
+        .BigInt(b) => .Some(bigint_clone(b))
+        _ => .None
+    }
+}
+
+priv fn exact_num_as_ratio(x: ExactNum) -> Option<(bbp.vm.integer.BigInt, bbp.vm.integer.BigInt)> {
+    match x {
+        .Long(n) => .Some((bigint_from_i64(n), bigint_from_i64(1)))
+        .BigInt(b) => .Some((bigint_clone(b), bigint_from_i64(1)))
+        .Ratio(n, d) => .Some((bigint_clone(n), bigint_clone(d)))
+        .BigDec(u, sc) => {
+            if sc >= 0 {
+                .Some((bigint_clone(u), bigint_pow10(sc.to_u64())))
+            } else {
+                let p = (0 - sc.to_i64()).to_u64()
+                .Some((bigint_mul(u, bigint_pow10(p)), bigint_from_i64(1)))
+            }
+        }
+        .Double(_) => .None
+    }
+}
+
+priv fn exact_num_as_bigdec(x: ExactNum) -> Option<(bbp.vm.integer.BigInt, i32)> {
+    match x {
+        .BigDec(u, sc) => .Some((bigint_clone(u), sc))
+        .Long(n) => .Some((bigint_from_i64(n), 0))
+        .BigInt(b) => .Some((bigint_clone(b), 0))
+        .Ratio(p, q) => {
+            let d = bigint_clone(q)
+            if bigint_is_zero(d) || d.negative {
+                return .None
+            }
+            let c2: u64 = 0
+            let c5: u64 = 0
+            let two = bigint_from_i64(2)
+            let five = bigint_from_i64(5)
+            while !bigint_is_one(d) {
+                let (q2, r2) = bigint_div_rem(d, two)
+                if bigint_is_zero(r2) {
+                    bbp.vm.integer.copy_from(mut d, q2)
+                    c2 += 1
+                    continue
+                }
+                let (q5, r5) = bigint_div_rem(d, five)
+                if bigint_is_zero(r5) {
+                    bbp.vm.integer.copy_from(mut d, q5)
+                    c5 += 1
+                    continue
+                }
+                return .None
+            }
+            let sc = if c2 > c5 { c2 } else { c5 }
+            let (factor, _) = bigint_div_rem(bigint_pow10(sc), q)
+            .Some((bigint_mul(p, factor), sc.to_i32()))
+        }
+        .Double(_) => .None
+    }
+}
+
+pub fn exact_num_add(a: ExactNum, b: ExactNum) -> Option<ExactNum> {
+    if a is .Double(_) || b is .Double(_) {
+        return .Some(.Double(exact_num_to_f64(a) + exact_num_to_f64(b)))
+    }
+    match (a, b) {
+        (.Long(ai), .Long(bi)) => {
+            return match i64_checked_add_opt(ai, bi) {
+                .Some(sum) => .Some(.Long(sum))
+                .None => .Some(.BigInt(bigint_add(bigint_from_i64(ai), bigint_from_i64(bi))))
+            }
+        }
+        _ => ()
+    }
+    if a is .BigDec(_, _) || b is .BigDec(_, _) {
+        let (ua, sa) = exact_num_as_bigdec(a)?
+        let (ub, sb) = exact_num_as_bigdec(b)?
+        let (xa, xb, sc) = bigdec_align_bigints(ua, sa, ub, sb)
+        return .Some(.BigDec(bigint_add(xa, xb), sc))
+    }
+    if a is .Ratio(_, _) || b is .Ratio(_, _) {
+        let (na, da) = exact_num_as_ratio(a)?
+        let (nb, db) = exact_num_as_ratio(b)?
+        let num_in = bigint_add(bigint_mul(na, db), bigint_mul(nb, da))
+        let den_in = bigint_mul(da, db)
+        if bigint_is_zero(den_in) {
+            return .None
+        }
+        if bigint_is_zero(num_in) {
+            return .Some(.Long(0))
+        }
+        let num = bigint_clone(num_in)
+        let den = bigint_clone(den_in)
+        if den.negative {
+            num.negative = !num.negative
+            den.negative = false
+        }
+        let g = bigint_gcd(num, den)
+        let (rn, _) = bigint_div_rem(num, g)
+        let (rd, _) = bigint_div_rem(den, g)
+        if bigint_is_one(rd) {
+            return match bigint_to_i64(rn) {
+                .Some(n) => .Some(.Long(n))
+                .None => .Some(.BigInt(move rn))
+            }
+        }
+        return .Some(.Ratio(move rn, move rd))
+    }
+    let ab = exact_num_as_bigint(a)?
+    let bb = exact_num_as_bigint(b)?
+    .Some(.BigInt(bigint_add(ab, bb)))
+}
+
+pub fn exact_num_cmp_opt(a: ExactNum, b: ExactNum) -> Option<i32> {
+    if a is .Double(_) || b is .Double(_) {
+        let af = exact_num_to_f64(a)
+        let bf = exact_num_to_f64(b)
+        if af.is_nan() || bf.is_nan() {
+            return .None
+        }
+        return .Some(if af < bf { -1 } else if af > bf { 1 } else { 0 })
+    }
+    match (a, b) {
+        (.Long(ai), .Long(bi)) => return .Some(if ai < bi { -1 } else if ai > bi { 1 } else { 0 }),
+        _ => ()
+    }
+    if (a is .Long(_) | .BigInt(_)) && (b is .Long(_) | .BigInt(_)) {
+        let ab = exact_num_as_bigint(a)?
+        let bb = exact_num_as_bigint(b)?
+        return .Some(bbp.vm.integer.compare(ab, bb).to_i32())
+    }
+    let (p1, q1) = exact_num_as_ratio(a)?
+    let (p2, q2) = exact_num_as_ratio(b)?
+    .Some(bbp.vm.integer.compare(bigint_mul(p1, q2), bigint_mul(p2, q1)).to_i32())
+}
+
+pub fn exact_num_jvm_equals(a: ExactNum, b: ExactNum) -> bool {
+    match (a, b) {
+        (.Long(ai), .Long(bi)) => ai == bi
+        (.Double(af), .Double(bf)) => {
+            jolt.vm.value.double_to_canonical_long_bits(af.to_bits())
+                == jolt.vm.value.double_to_canonical_long_bits(bf.to_bits())
+        }
+        (.BigInt(ab), .BigInt(bb)) => bbp.vm.integer.compare(ab, bb) == 0
+        (.Ratio(na, da), .Ratio(nb, db)) => {
+            bbp.vm.integer.compare(na, nb) == 0 && bbp.vm.integer.compare(da, db) == 0
+        }
+        (.BigDec(ua, sa), .BigDec(ub, sb)) => {
+            sa == sb && bbp.vm.integer.compare(ua, ub) == 0
+        }
+        _ => false
+    }
+}
+
+pub fn exact_num_jvm_equals_jval(heap: jolt.vm.heap.Heap, a: ExactNum, b: jolt.vm.value.JVal) -> bool {
+    match a {
+        .Long(ai) => as_i64_exact(heap, b) == .Some(ai)
+        .Double(af) => match double_raw_bits(heap, b) {
+            .Some(bb) => jolt.vm.value.double_to_canonical_long_bits(af.to_bits())
+                == jolt.vm.value.double_to_canonical_long_bits(bb)
+            .None => false
+        }
+        .BigInt(ab) => {
+            if !is_bigint_obj(heap, b) { return false }
+            match as_bigint_copy(heap, b) {
+                .Some(bb) => bbp.vm.integer.compare(ab, bb) == 0
+                .None => false
+            }
+        }
+        .Ratio(na, da) => match get_ratio_parts(heap, b) {
+            .Some((nbv, dbv)) => {
+                match (as_bigint_copy(heap, nbv), as_bigint_copy(heap, dbv)) {
+                    (.Some(nb), .Some(db)) => bbp.vm.integer.compare(na, nb) == 0 && bbp.vm.integer.compare(da, db) == 0
+                    _ => false
+                }
+            }
+            .None => false
+        }
+        .BigDec(ua, sa) => match get_bigdec_parts(heap, b) {
+            .Some((ubv, sb)) => {
+                if sa != sb { return false }
+                match as_bigint_copy(heap, ubv) {
+                    .Some(ub) => bbp.vm.integer.compare(ua, ub) == 0
+                    .None => false
+                }
+            }
+            .None => false
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn exact_num_java_hash(a: ExactNum) -> i32 {
+    match a {
+        .Long(n) => {
+            let u = n.to_u64()
+            ((u ^ (u >> 32u64)) & 0xffff_ffffu64).to_i32()
+        }
+        .Double(f) => jolt.vm.intern.hash_double_bits_java(f.to_bits())
+        .BigInt(b) => match bigint_to_i64(b) {
+            .Some(n) => {
+                let u = n.to_u64()
+                ((u ^ (u >> 32u64)) & 0xffff_ffffu64).to_i32()
+            }
+            .None => jolt.vm.intern.hash_bigint_java(b)
+        }
+        .Ratio(n, d) => jolt.vm.intern.hash_bigint_java(n) ^ jolt.vm.intern.hash_bigint_java(d)
+        .BigDec(u, sc) => ((jolt.vm.intern.hash_bigint_java(u).to_u32() * 31u32) + sc.to_u32()).to_i32()
+    }
+}
+
+@overflow(wrap)
+pub fn exact_num_hasheq(a: ExactNum) -> i32 {
+    match a {
+        .Long(n) => jolt.vm.intern.hash_int64(n)
+        .Double(f) => jolt.vm.intern.hash_double(f.to_bits())
+        .BigInt(b) => match bigint_to_i64(b) {
+            .Some(n) => jolt.vm.intern.hash_int64(n)
+            .None => jolt.vm.intern.hash_bigint_java(b)
+        }
+        .Ratio(n, d) => jolt.vm.intern.hash_bigint_java(n) ^ jolt.vm.intern.hash_bigint_java(d)
+        .BigDec(u, sc) => {
+            if bigint_is_zero(u) {
+                return 0
+            }
+            let (su, ssc) = strip_bigdec_bigint(u, sc)
+            ((jolt.vm.intern.hash_bigint_java(su).to_u32() * 31u32) + ssc.to_u32()).to_i32()
+        }
+    }
+}
+
+pub fn exact_num_step_dir(step: ExactNum) -> i32 {
+    match exact_num_cmp_opt(step, .Long(0)) {
+        .Some(d) => d
+        .None => 0
+    }
+}
+
+pub fn exact_num_in_bounds(cur: ExactNum, end_opt: Option<ExactNum>, step_dir: i32) -> bool {
+    if step_dir == 0 {
+        return false
+    }
+    match end_opt {
+        .None => true
+        .Some(end_n) => match exact_num_cmp_opt(cur, end_n) {
+            .Some(ord) => if step_dir > 0 { ord < 0 } else { ord > 0 }
+            .None => false
+        }
+    }
+}
+
 priv fn range_count_u32(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
     let u = v.as_obj_id().to_u64()
     match heap.objs[u].obj {
@@ -2556,9 +2880,23 @@ priv fn range_count_u32(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
             if is_long {
                 range_long_count(cur_i64, end_i64, step_i64).to_u32()
             } else {
-                let tmp: Vec<SeqElem> = []
-                range_nonlong_to_elems(heap, start, end, step, mut tmp)
-                tmp.len().to_u32()
+                if end.is_nil() || range_is_empty(heap, v) {
+                    return 0u32
+                }
+                let .Some(cur) = exact_num_from_jval(heap, start) else { return 0u32 }
+                let .Some(end_n) = exact_num_from_jval(heap, end) else { return 0u32 }
+                let .Some(step_n) = exact_num_from_jval(heap, step) else { return 0u32 }
+                let sdir = exact_num_step_dir(step_n)
+                if sdir == 0 {
+                    return 0u32
+                }
+                let cnt: u32 = 0u32
+                while exact_num_in_bounds(cur, .Some(exact_num_clone(end_n)), sdir) {
+                    cnt += 1u32
+                    let .Some(nxt) = exact_num_add(cur, exact_num_clone(step_n)) else { break }
+                    cur = move nxt
+                }
+                cnt
             }
         }
         _ => 0u32
@@ -2729,31 +3067,21 @@ pub fn seq_rest(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.v
                 if range_is_empty(heap, cur) {
                     return heap.empty_list_val
                 }
-                if end.is_nil() {
-                    let next_start = add_promote(mut heap, start, step).ok() ?? start
-                    return jolt.vm.heap.alloc_obj(mut heap, .Range {
-                        start: next_start
-                        end
-                        step
-                        is_long: false
-                        cur_i64: 0
-                        end_i64: 0
-                        step_i64: 0
-                        meta: jolt.vm.value.JVal.nil()
-                    })
-                }
-                let elems: Vec<SeqElem> = []
-                range_nonlong_to_elems(heap, start, end, step, mut elems)
-                if elems.len() <= 1 {
+                let next_start = add_promote(mut heap, start, step).ok() ?? start
+                let next_r = jolt.vm.heap.alloc_obj(mut heap, .Range {
+                    start: next_start
+                    end
+                    step
+                    is_long: false
+                    cur_i64: 0
+                    end_i64: 0
+                    step_i64: 0
+                    meta: jolt.vm.value.JVal.nil()
+                })
+                if !end.is_nil() && range_is_empty(heap, next_r) {
                     return heap.empty_list_val
                 }
-                let tail_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(elems.len() - 1)
-                for i in 1..elems.len() {
-                    if elems[i] is .Val(ev) {
-                        tail_items.push(ev)
-                    }
-                }
-                return list_from_slice(mut heap, tail_items)
+                return next_r
             }
             .Vector { count, .. } => {
                 if count <= 1u32 {
@@ -2975,8 +3303,42 @@ priv fn hasheq_impl(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, for_hamt_rou
                 }
                 return jolt.vm.intern.hash_ordered(hashes)
             }
+            .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
+                if is_long {
+                    let n = range_long_count(cur_i64, end_i64, step_i64)
+                    let hashes: Vec<i32> = Vec.with_capacity(n)
+                    let x = cur_i64
+                    for _ in 0..n {
+                        hashes.push(jolt.vm.intern.hash_int64(x))
+                        x += step_i64
+                    }
+                    return jolt.vm.intern.hash_ordered(hashes)
+                }
+                if end.is_nil() {
+                    if range_is_empty(heap, v) {
+                        return jolt.vm.intern.mix_coll_hash(1, 0u32)
+                    }
+                    let sh = exact_num_from_jval(heap, start).map { move n => exact_num_hasheq(n) } ?? 0
+                    let sth = exact_num_from_jval(heap, step).map { move n => exact_num_hasheq(n) } ?? 0
+                    return jolt.vm.intern.hash_ordered([sh, sth]) ^ 0x5f37_59df
+                }
+                if range_is_empty(heap, v) {
+                    return jolt.vm.intern.mix_coll_hash(1, 0u32)
+                }
+                let .Some(cur) = exact_num_from_jval(heap, start) else { return jolt.vm.intern.mix_coll_hash(1, 0u32) }
+                let .Some(end_n) = exact_num_from_jval(heap, end) else { return jolt.vm.intern.mix_coll_hash(1, 0u32) }
+                let .Some(step_n) = exact_num_from_jval(heap, step) else { return jolt.vm.intern.mix_coll_hash(1, 0u32) }
+                let sdir = exact_num_step_dir(step_n)
+                let hashes: Vec<i32> = []
+                while exact_num_in_bounds(cur, .Some(exact_num_clone(end_n)), sdir) {
+                    hashes.push(exact_num_hasheq(cur))
+                    let .Some(nxt) = exact_num_add(cur, exact_num_clone(step_n)) else { break }
+                    cur = move nxt
+                }
+                return jolt.vm.intern.hash_ordered(hashes)
+            }
             .Cons { .. } | .SubVec { .. } | .Queue { .. }
-            | .Range { .. } | .LazySeq { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => {
+            | .LazySeq { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => {
                 let elems = seq_to_elems(heap, v)
                 let hashes: Vec<i32> = Vec.with_capacity(elems.len())
                 for e in elems {

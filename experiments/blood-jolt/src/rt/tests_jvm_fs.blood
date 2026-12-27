@@ -2074,3 +2074,36 @@ test "jolt_rt_reg4k_interop_hash_cycles_depth_and_hostname_idx" {
         assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(every? (fn [s] (let [u (java.net.URI. s)] (identical? u (.parseServerAuthority u)))) [\"http://123./x\" \"http://a--b/x\"])"))
     }
 }
+
+test "jolt_rt_reg4l_range_lazy_entry_cycle_and_iterative_keys" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        // 1. Finding #1: infinite, non-long, and large finite ranges (exact numeric types, no full materialization).
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (not (= (java.util.ArrayList.) (range))) (not (.equals (java.util.ArrayList.) (range))) (not (= (range) (java.util.ArrayList.))) (not (= [] (range))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al (doto (java.util.ArrayList.) (.add 0M) (.add 1M)) af (doto (java.util.ArrayList.) (.add 0.0) (.add 1.0)) r (range 0M 2M 1M)] (and (= al r) (.equals al r) (= (.hashCode al) (.hashCode r) 992) (not (= af r))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al (doto (java.util.ArrayList.) (.add 0) (.add 1/2) (.add 1) (.add 3/2)) r (range 0 2 1/2)] (and (= al r) (.equals al r) (= (.hashCode al) (.hashCode r) 926436)))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al (doto (java.util.ArrayList.) (.add 0N) (.add 1N)) af (doto (java.util.ArrayList.) (.add 0.0) (.add 1.0)) r (range 0N 2N)] (and (= al r) (.equals al r) (= (.hashCode al) (.hashCode r) 962) (not (= af r))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al (doto (java.util.ArrayList.) (.add 0.0) (.add 0.5)) r (range 0.0 1.0 0.5)] (and (= al r) (.equals al r) (= (.hashCode al) (.hashCode r) 1071645633)))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (not (= (doto (java.util.ArrayList.) (.add 0)) (range 100000000))) (not (.equals (doto (java.util.ArrayList.) (.add 0)) (range 100000000))) (not (= (doto (java.util.ArrayList.) (.add 0.0)) (range 0.0 1e9 1.0))) (not (.equals (doto (java.util.ArrayList.) (.add 0.0)) (range 0.0 1e9 1.0))))"))
+
+        // 2. Finding #2: streaming mixed lazy equality (no forcing past established mismatch or length mismatch).
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al (doto (java.util.ArrayList.) (.add 1))] (and (not (= al (cons 2 (lazy-seq (throw (Exception. \"tail\")))))) (not (.equals al (cons 2 (lazy-seq (throw (Exception. \"tail\")))))) (not (= (cons 2 (lazy-seq (throw (Exception. \"tail\")))) al))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al (doto (java.util.ArrayList.) (.add 1) (.add 2))] (not (= al (cons 1 (cons 3 (lazy-seq (throw (Exception. \"tail\"))))))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al (doto (java.util.ArrayList.) (.add 1))] (and (not (= al (cons 1 (cons 2 (lazy-seq (throw (Exception. \"tail\"))))))) (not (.equals al (cons 1 (cons 2 (lazy-seq (throw (Exception. \"tail\")))))))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(not (= (doto (java.util.ArrayList.) (.add (doto (java.util.ArrayList.) (.add 1)))) [(cons 2 (lazy-seq (throw (Exception. \"tail\"))))]))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (= (java.util.ArrayList.) (lazy-seq nil)) (.equals (java.util.ArrayList.) (lazy-seq nil)) (= (doto (java.util.ArrayList.) (.add 1)) (lazy-seq [1])) (.equals (doto (java.util.ArrayList.) (.add 1)) (lazy-seq [1])) (= (.hashCode (doto (java.util.ArrayList.) (.add 1) (.add 2))) (.hashCode (lazy-seq [1 2])) 994))"))
+
+        // 3. Finding #3: synthetic map entry obeys cycle-membership quotient and hash contract.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (doto (java.util.ArrayList.) (.add 0))] (.add a a) (let [al (doto (java.util.ArrayList.) (.add a)) lz (lazy-seq {0 a})] (and (not (= al lz)) (not (= lz al)) (not (.equals al lz)) (not (.equals lz al)) (not= (.hashCode al) (.hashCode lz)))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (doto (java.util.ArrayList.) (.add 0))] (.add a a) (let [b (doto (java.util.ArrayList.) (.add 0) (.add a)) al2 (doto (java.util.ArrayList.) (.add b)) lz (lazy-seq {0 a})] (and (= al2 lz) (.equals al2 lz) (= (.hashCode al2) (.hashCode lz)))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [b (doto (java.util.ArrayList.) (.add 0) (.add 42)) al (doto (java.util.ArrayList.) (.add b)) lz (lazy-seq {0 42})] (and (= al lz) (.equals al lz) (= (.hashCode al) (.hashCode lz))))"))
+
+        // 4. Finding #4: 100% iterative deep equal map-key and set-member chains (no native stack recursion).
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [wrap-hs (fn [x] (loop [i 0 acc x] (if (= i 200) acc (recur (inc i) (doto (java.util.HashSet.) (.add acc)))))) s1 (wrap-hs 1) s2 (wrap-hs 1) s3 (wrap-hs 2)] (and (= s1 s2) (.equals s1 s2) (= (.hashCode s1) (.hashCode s2)) (not (= s1 s3))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [wrap-hm-k (fn [x] (loop [i 0 acc x] (if (= i 200) acc (recur (inc i) (doto (java.util.HashMap.) (.put acc :v)))))) m1 (wrap-hm-k 1) m2 (wrap-hm-k 1) m3 (wrap-hm-k 2)] (and (= m1 m2) (.equals m1 m2) (= (.hashCode m1) (.hashCode m2)) (not (= m1 m3))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [wrap-hm-j (fn [x] (loop [i 0 acc x] (if (= i 100) acc (recur (inc i) (doto (java.util.HashMap.) (.put acc :v)))))) wrap-hm-p (fn [x] (loop [i 0 acc x] (if (= i 100) acc (recur (inc i) {acc :v})))) wrap-hs-j (fn [x] (loop [i 0 acc x] (if (= i 100) acc (recur (inc i) (doto (java.util.HashSet.) (.add acc)))))) wrap-hs-p (fn [x] (loop [i 0 acc x] (if (= i 100) acc (recur (inc i) #{acc})))) mj (wrap-hm-j 1) mp (wrap-hm-p 1) sj (wrap-hs-j 1) sp (wrap-hs-p 1)] (and (= mj mp) (= (.hashCode mj) (.hashCode mp)) (= sj sp) (= (.hashCode sj) (.hashCode sp))))"))
+    }
+}
