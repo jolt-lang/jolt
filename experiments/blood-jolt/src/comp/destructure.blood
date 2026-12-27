@@ -56,17 +56,11 @@ priv fn call3(
 }
 
 priv fn is_bare_sym(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
-    match jolt.comp.form.symbol_parts(heap, v) {
-        .Some((ns_opt, name)) => ns_opt.is_none() && name == target
-        .None => false
-    }
+    jolt.comp.form.is_bare_sym_eq(heap, v, target)
 }
 
 priv fn is_bare_kw(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
-    match jolt.comp.form.keyword_parts(heap, v) {
-        .Some((ns_opt, name)) => ns_opt.is_none() && name == target
-        .None => false
-    }
+    jolt.comp.form.is_bare_kw_eq(heap, v, target)
 }
 
 // ============================================================================

@@ -713,11 +713,36 @@ priv fn get_mm_obj_id(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<
     if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
     match heap.objs[u].obj {
         .Multimethod { .. } => .Some(v.as_obj_id())
-        .Closure { upvalues, .. } => {
+        .Closure { upvalues, meta, .. } => {
             if !upvalues.is_empty() && upvalues[0].is_obj() {
                 let u0 = upvalues[0].as_obj_id().to_u64()
                 if u0 < heap.objs.len() && heap.objs[u0].alive && (heap.objs[u0].obj is .Multimethod { .. }) {
                     return .Some(upvalues[0].as_obj_id())
+                }
+            }
+            if upvalues.len() >= 2 {
+                if jolt.vm.ops.as_i64_exact(heap, upvalues[1]) is .Some(id) {
+                    if id >= 0 && id.to_u64() < heap.objs.len() && heap.objs[id.to_u64()].alive && (heap.objs[id.to_u64()].obj is .Multimethod { .. }) {
+                        if !meta.is_nil() {
+                            for pair in jolt.vm.ops.map_entries_raw(heap, meta) {
+                                if pair.0.is_keyword() {
+                                    let ki = pair.0.as_keyword_id().to_u64()
+                                    if ki < heap.intern.keywords.entries.len() {
+                                        let ke = heap.intern.keywords.entries[ki]
+                                        if ke.ns is .Some(kns) {
+                                            if kns == "jolt" && ke.name == "multimethod" {
+                                                if jolt.vm.ops.as_i64_exact(heap, pair.1) is .Some(mid) {
+                                                    if mid == id {
+                                                        return .Some(id.to_u32())
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             .None
@@ -741,7 +766,11 @@ priv fn mm_prefers(mut vm: jolt.vm.eval.Vm, h: jolt.vm.value.JVal, prefer_table:
 }
 
 priv fn mm_resolve_method(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, mm_oid: u32, dval: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
-    let (name, default_val, hvar, method_table, prefer_table) = match vm.heap.objs[mm_oid.to_u64()].obj {
+    let mu = mm_oid.to_u64()
+    if mu >= vm.heap.objs.len() || !vm.heap.objs[mu].alive {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid multimethod"))
+    }
+    let (name, default_val, hvar, method_table, prefer_table) = match vm.heap.objs[mu].obj {
         .Multimethod { name, default_val, hierarchy_var, method_table, prefer_table, .. } => {
             (name.clone(), default_val, hierarchy_var, method_table, prefer_table)
         }
@@ -1476,60 +1505,255 @@ pub fn dispatch_host(
     if hu >= vm.host_fns.len() {
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
     }
-    let full = vm.host_fns[hu].name.clone()
-
-    // 1. Sequence / collection helpers (`__st/*`)
-    if full.starts_with("__st/") {
-        let sub: view str = full[5..full.len()]
-        if jolt.rt.seq_transduce.dispatch_seq_host(mut vm, mut rt, sub.to_owned(), args) is .Some(res) {
+    let tag: u8 = {
+        let fv: view str = vm.host_fns[hu].name
+        if fv.starts_with("clojure.core/") { 0u8 }
+        else if fv.starts_with("__st/") { 1u8 }
+        else if fv.starts_with("__scheme") || fv.starts_with("jolt.scheme/") || fv.starts_with("jolt.host/scheme-") { 2u8 }
+        else if fv.starts_with("clojure.string/") { 3u8 }
+        else if fv.starts_with("clojure.set/") { 4u8 }
+        else if fv.starts_with("clojure.walk/") { 5u8 }
+        else if fv.starts_with("babashka.fs/") { 6u8 }
+        else if fv.starts_with("jolt.fibers/") || fv.starts_with("clojure.core.async/") { 7u8 }
+        else if fv.starts_with("__rt/") { 8u8 }
+        else if fv.starts_with("jolt.comp/") || fv.starts_with("jolt.interop/") { 9u8 }
+        else if fv.starts_with("System/") { 10u8 }
+        else { 255u8 }
+    }
+    if tag == 0u8 {
+        let core_fast: u8 = {
+            let fv: view str = vm.host_fns[hu].name
+            let s: view str = fv[13..fv.len()]
+            if s == "+" { 1u8 }
+            else if s == "-" { 2u8 }
+            else if s == "*" { 3u8 }
+            else if s == "mod" { 4u8 }
+            else if s == "inc" { 5u8 }
+            else if s == "dec" { 6u8 }
+            else if s == "=" { 7u8 }
+            else if s == "not=" { 8u8 }
+            else if s == "<" { 9u8 }
+            else if s == "<=" { 10u8 }
+            else if s == ">" { 11u8 }
+            else if s == ">=" { 12u8 }
+            else if s == "not" { 13u8 }
+            else if s == "nil?" { 14u8 }
+            else if s == "even?" { 15u8 }
+            else if s == "odd?" { 16u8 }
+            else if s == "zero?" { 17u8 }
+            else if s == "pos?" { 18u8 }
+            else if s == "neg?" { 19u8 }
+            else if s == "compare" { 20u8 }
+            else { 0u8 }
+        }
+        if core_fast == 1u8 {
+            let acc = jolt.vm.value.JVal.fixnum(0)
+            for a in args { acc = map_str_err(mut vm, jolt.vm.ops.add_checked(mut vm.heap, acc, a))? }
+            return .Ok(acc)
+        }
+        if core_fast == 2u8 {
+            if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "- requires at least 1 arg")) }
+            if args.len() == 1 { return map_str_err(mut vm, jolt.vm.ops.neg_checked(mut vm.heap, args[0])) }
+            let acc = args[0]
+            for i in 1..args.len() { acc = map_str_err(mut vm, jolt.vm.ops.sub_checked(mut vm.heap, acc, args[i]))? }
+            return .Ok(acc)
+        }
+        if core_fast == 3u8 {
+            let acc = jolt.vm.value.JVal.fixnum(1)
+            for a in args { acc = map_str_err(mut vm, jolt.vm.ops.mul_checked(mut vm.heap, acc, a))? }
+            return .Ok(acc)
+        }
+        if core_fast == 4u8 { return map_str_err(mut vm, jolt.vm.ops.mod_op(mut vm.heap, args[0], args[1])) }
+        if core_fast == 5u8 { return map_str_err(mut vm, jolt.vm.ops.inc_checked(mut vm.heap, args[0])) }
+        if core_fast == 6u8 { return map_str_err(mut vm, jolt.vm.ops.dec_checked(mut vm.heap, args[0])) }
+        if core_fast == 7u8 {
+            if args.len() < 2 { return .Ok(jolt.vm.value.JVal.true_val()) }
+            for i in 1..args.len() {
+                if !jolt.vm.ops.equiv(vm.heap, args[i - 1], args[i]) { return .Ok(jolt.vm.value.JVal.false_val()) }
+            }
+            return .Ok(jolt.vm.value.JVal.true_val())
+        }
+        if core_fast == 8u8 {
+            if args.len() < 2 { return .Ok(jolt.vm.value.JVal.false_val()) }
+            for i in 1..args.len() {
+                if !jolt.vm.ops.equiv(vm.heap, args[i - 1], args[i]) { return .Ok(jolt.vm.value.JVal.true_val()) }
+            }
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        if core_fast >= 9u8 && core_fast <= 12u8 {
+            if args.len() < 2 { return .Ok(jolt.vm.value.JVal.true_val()) }
+            for i in 1..args.len() {
+                if jolt.vm.ops.as_floating_f64(vm.heap, args[i - 1]) is .Some(af) { if af.is_nan() { return .Ok(jolt.vm.value.JVal.false_val()) } }
+                if jolt.vm.ops.as_floating_f64(vm.heap, args[i]) is .Some(bf) { if bf.is_nan() { return .Ok(jolt.vm.value.JVal.false_val()) } }
+                let cmp = match jolt.vm.ops.compare_vals(vm.heap, args[i - 1], args[i]) {
+                    .Ok(v) => v
+                    .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, m))
+                }
+                let ok = if core_fast == 9u8 { cmp < 0 } else if core_fast == 10u8 { cmp <= 0 } else if core_fast == 11u8 { cmp > 0 } else { cmp >= 0 }
+                if !ok { return .Ok(jolt.vm.value.JVal.false_val()) }
+            }
+            return .Ok(jolt.vm.value.JVal.true_val())
+        }
+        if core_fast == 13u8 { return .Ok(jolt.vm.value.JVal.bool_val(!jolt.vm.value.is_truthy(args[0]))) }
+        if core_fast == 14u8 { return .Ok(jolt.vm.value.JVal.bool_val(args[0].is_nil())) }
+        if core_fast == 15u8 {
+            let .Some(n) = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "even? requires integer")) }
+            return .Ok(jolt.vm.value.JVal.bool_val((n & 1) == 0))
+        }
+        if core_fast == 16u8 {
+            let .Some(n) = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) else { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "odd? requires integer")) }
+            return .Ok(jolt.vm.value.JVal.bool_val((n & 1) != 0))
+        }
+        if core_fast == 17u8 { return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.num_equiv(vm.heap, args[0], jolt.vm.value.JVal.fixnum(0)))) }
+        if core_fast == 18u8 { return .Ok(jolt.vm.value.JVal.bool_val((jolt.vm.ops.compare_vals(vm.heap, args[0], jolt.vm.value.JVal.fixnum(0)).ok() ?? 0) > 0)) }
+        if core_fast == 19u8 { return .Ok(jolt.vm.value.JVal.bool_val((jolt.vm.ops.compare_vals(vm.heap, args[0], jolt.vm.value.JVal.fixnum(0)).ok() ?? 0) < 0)) }
+        if core_fast == 20u8 {
+            return match jolt.vm.ops.compare_vals(vm.heap, args[0], args[1]) {
+                .Ok(c) => .Ok(jolt.vm.value.JVal.fixnum(c.to_i64()))
+                .Err(m) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, m))
+            }
+        }
+        let sub = {
+            let fv: view str = vm.host_fns[hu].name
+            let s: view str = fv[13..fv.len()]
+            s.to_owned()
+        }
+        return dispatch_clojure_core(mut vm, mut rt, sub, args)
+    }
+    if tag == 1u8 {
+        let sub = {
+            let fv: view str = vm.host_fns[hu].name
+            let s: view str = fv[5..fv.len()]
+            s.to_owned()
+        }
+        if jolt.rt.seq_transduce.dispatch_seq_host(mut vm, mut rt, sub, args) is .Some(res) {
             return move res
         }
     }
-
-    // 2. Scheme interop (`__scheme_proc/*`, `__scheme/*`, `jolt.scheme/*`, `jolt.host/scheme-*`)
-    if jolt.rt.scheme_interop.dispatch_scheme_host(mut vm, mut rt, full, args) is .Some(res) {
-        return move res
+    if tag == 2u8 {
+        let full_s = vm.host_fns[hu].name.clone()
+        if jolt.rt.scheme_interop.dispatch_scheme_host(mut vm, mut rt, full_s, args) is .Some(res) {
+            return move res
+        }
     }
-
-    // 3. `clojure.string/*`
-    if full.starts_with("clojure.string/") {
-        let sub: view str = full[15..full.len()]
-        return dispatch_clojure_string(mut vm, mut rt, sub.to_owned(), args)
+    if tag == 3u8 {
+        let sub = {
+            let fv: view str = vm.host_fns[hu].name
+            let s: view str = fv[15..fv.len()]
+            s.to_owned()
+        }
+        return dispatch_clojure_string(mut vm, mut rt, sub, args)
     }
-
-    // 4. `clojure.set/*`
-    if full.starts_with("clojure.set/") {
-        let sub: view str = full[12..full.len()]
-        return dispatch_clojure_set(mut vm, mut rt, sub.to_owned(), args)
+    if tag == 4u8 {
+        let sub = {
+            let fv: view str = vm.host_fns[hu].name
+            let s: view str = fv[12..fv.len()]
+            s.to_owned()
+        }
+        return dispatch_clojure_set(mut vm, mut rt, sub, args)
     }
-
-    // 5. `clojure.walk/*`
-    if full.starts_with("clojure.walk/") {
-        let sub: view str = full[13..full.len()]
-        return dispatch_clojure_walk(mut vm, mut rt, sub.to_owned(), args)
+    if tag == 5u8 {
+        let sub = {
+            let fv: view str = vm.host_fns[hu].name
+            let s: view str = fv[13..fv.len()]
+            s.to_owned()
+        }
+        return dispatch_clojure_walk(mut vm, mut rt, sub, args)
     }
-
-    // 6. `babashka.fs/*` (pure path ops)
-    if full.starts_with("babashka.fs/") {
-        let sub: view str = full[12..full.len()]
-        return map_str_err(mut vm, jolt.rt.babashka_fs.dispatch_fs_pure(mut vm.heap, sub.to_owned(), args))
+    if tag == 6u8 {
+        let sub = {
+            let fv: view str = vm.host_fns[hu].name
+            let s: view str = fv[12..fv.len()]
+            s.to_owned()
+        }
+        return map_str_err(mut vm, jolt.rt.babashka_fs.dispatch_fs_pure(mut vm.heap, sub, args))
     }
-
-    // 7. `jolt.fibers/*`, `clojure.core.async/*`, `jolt.continuations/*`
-    if full.starts_with("jolt.fibers/") || full.starts_with("clojure.core.async/") {
-        return dispatch_fibers_and_async(mut vm, mut rt, full, args)
+    if tag == 7u8 {
+        let full_s = vm.host_fns[hu].name.clone()
+        return dispatch_fibers_and_async(mut vm, mut rt, full_s, args)
     }
-
-    // 8. `clojure.core/*` & `__jvm_*` / `__rt_*` / `__def*`
-    if full.starts_with("clojure.core/") {
-        let sub: view str = full[13..full.len()]
-        return dispatch_clojure_core(mut vm, mut rt, sub.to_owned(), args)
+    if tag == 8u8 {
+        let sub = {
+            let fv: view str = vm.host_fns[hu].name
+            let s: view str = fv[5..fv.len()]
+            s.to_owned()
+        }
+        return dispatch_rt_internal(mut vm, mut rt, sub, args)
     }
-    if full.starts_with("__rt/") {
-        let sub: view str = full[5..full.len()]
-        return dispatch_rt_internal(mut vm, mut rt, sub.to_owned(), args)
-    }
+    let full = vm.host_fns[hu].name.clone()
     // 9. Compiler / interop host helpers (`jolt.comp/*`, `jolt.interop/*`)
+    if full == "jolt.interop/resolve-class" && !args.is_empty() {
+        let cname = get_name_str(vm.heap, args[0]).ok() ?? ""
+        return match jolt.rt.jvm_classes.resolve_class_name(rt.classes, cname) {
+            .Some(cid) => .Ok(jolt.vm.value.JVal.class_id(cid))
+            .None => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ClassNotFoundException: $cname"))
+        }
+    }
+    if full == "jolt.interop/invoke-static" && args.len() >= 2 {
+        let cname = get_name_str(vm.heap, args[0]).ok() ?? ""
+        let member = get_name_str(vm.heap, args[1]).ok() ?? ""
+        let rest: Vec<jolt.vm.value.JVal> = []
+        for i in 2..args.len() { rest.push(args[i]) }
+        match jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut vm.heap, mut rt.jvm, rt.classes, cname, member, rest) {
+            .Ok(v) => return .Ok(v)
+            .Err(m) => {
+                if m.starts_with("ClassNotFoundException") || m.starts_with("NoSuchMethodError") {
+                    return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
+                }
+                return .Err(err_val(mut vm, err_str_to_class(m), m))
+            }
+        }
+    }
+    if full == "jolt.interop/new-instance" && !args.is_empty() {
+        let cname = get_name_str(vm.heap, args[0]).ok() ?? ""
+        let rest: Vec<jolt.vm.value.JVal> = []
+        for i in 1..args.len() { rest.push(args[i]) }
+        match jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, cname, rest) {
+            .Ok(v) => return .Ok(v)
+            .Err(m) => {
+                if m.starts_with("ClassNotFoundException") || m.starts_with("Unsupported") || m.starts_with("NoSuchMethodError") {
+                    return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
+                }
+                return .Err(err_val(mut vm, err_str_to_class(m), m))
+            }
+        }
+    }
+    if full == "jolt.interop/invoke-method" && args.len() >= 2 {
+        let mname = get_name_str(vm.heap, args[1]).ok() ?? ""
+        let rest: Vec<jolt.vm.value.JVal> = []
+        for i in 2..args.len() { rest.push(args[i]) }
+        match jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, args[0], mname, rest) {
+            .Ok(v) => return .Ok(v)
+            .Err(m) => {
+                if m.starts_with("Unsupported") || m.starts_with("NoSuchMethodError") || m.starts_with("ClassCastException") {
+                    return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
+                }
+                return .Err(err_val(mut vm, err_str_to_class(m), m))
+            }
+        }
+    }
+    if full == "jolt.comp/mm-resolve" {
+        if args.len() < 2 {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "mm-resolve requires mm_oid and dispatch_val"))
+        }
+        let mm_oid = (jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0).to_u32()
+        return mm_resolve_method(mut vm, rt, mm_oid, args[1])
+    }
+    if full == "jolt.comp/derive" {
+        if args.len() < 2 {
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let nh = hier_derive(mut vm, rt.hierarchy, args[0], args[1])?
+        rt.hierarchy = nh
+        jolt.vm.var_ns.set_var_root(mut vm.env, rt.hierarchy_var_id, nh)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if full == "jolt.comp/isa?" {
+        if args.len() < 2 {
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        return .Ok(jolt.vm.value.JVal.bool_val(hier_isa(mut vm, rt.hierarchy, args[0], args[1])))
+    }
     if full.starts_with("jolt.comp/") || full.starts_with("jolt.interop/") {
         return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
     }
@@ -1551,6 +1775,17 @@ pub fn dispatch_host_io(
     let hu = host_fn_id.to_u64()
     if hu >= vm.host_fns.len() {
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
+    }
+    let is_pure = {
+        let fv: view str = vm.host_fns[hu].name
+        fv.starts_with("__st/")
+            || fv.starts_with("jolt.comp/")
+            || fv.starts_with("clojure.string/")
+            || fv.starts_with("clojure.set/")
+            || fv.starts_with("clojure.walk/")
+    }
+    if is_pure {
+        return dispatch_host(mut vm, mut rt, host_fn_id, args)
     }
     let full = vm.host_fns[hu].name.clone()
     if full.starts_with("babashka.fs/") {
@@ -1611,8 +1846,12 @@ pub fn dispatch_host_io(
             }
         }
     }
-    if full.starts_with("jolt.comp/") || full == "jolt.interop/is-builtin-type" {
-        return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
+    if full == "jolt.interop/resolve-class" && !args.is_empty() {
+        let cname = get_name_str(vm.heap, args[0]).ok() ?? ""
+        return match jolt.rt.jvm_classes.resolve_class_name(rt.classes, cname) {
+            .Some(cid) => .Ok(jolt.vm.value.JVal.class_id(cid))
+            .None => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ClassNotFoundException: $cname"))
+        }
     }
     if full == "clojure.core/flush" {
         flush_output_io(mut rt)
@@ -2138,7 +2377,19 @@ priv fn dispatch_clojure_core(
     // --- Strings, printing, reading ---
     if name == "str" {
         let out = ""
-        for a in args { out.push(jolt.rt.print_read.str_val(vm.heap, a)) }
+        for a in args {
+            if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, a) is .Some((_, kind, _)) {
+                if kind == jolt.rt.jvm_nio_util.JVM_KIND_DURATION || kind == jolt.rt.jvm_nio_util.JVM_KIND_INSTANT {
+                    if jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, a, "toString", []) is .Ok(sv) && sv.is_string() {
+                        out.push(jolt.vm.intern.get_str(vm.heap.intern.strings, sv.as_string_id()))
+                        continue
+                    }
+                }
+                out.push(jolt.rt.jvm_nio_util.jval_to_display_str(vm.heap, rt.jvm, a))
+            } else {
+                out.push(jolt.rt.print_read.str_val(vm.heap, a))
+            }
+        }
         return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, out))
     }
     if name == "subs" {
@@ -3688,9 +3939,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
             ("java.lang.Thread", jolt.rt.jvm_classes.CLS_THREAD)
         ]
         for pair in imports_list {
-            if pair.1 < jolt.vm.var_ns.CLASS_USER_BASE {
-                vm.env.namespaces[user_u].imports.insert(pair.0.clone(), pair.1)
-            }
+            vm.env.namespaces[user_u].imports.insert(pair.0.clone(), jolt.vm.var_ns.STD_JVM_IMPORT_BASE + pair.1)
         }
     }
 }
@@ -3809,7 +4058,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
     for nm in fs_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "babashka.fs/$nm") }
     let sys_names: [str] = ["nanoTime", "currentTimeMillis", "getenv", "getProperty", "lineSeparator"]
     for nm in sys_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "System/$nm") }
-    // 8. Compiler / interop host fns (exact 28 registered by `ensure_compiler_runtime`)
+    // 8. Compiler / interop host fns (exact 29 registered by `ensure_compiler_runtime`)
     let comp_names: [str] = [
         "jolt.comp/record-get", "jolt.comp/record-assoc",
         "jolt.comp/deftype-get-field", "jolt.comp/deftype-set-field",
@@ -3823,7 +4072,8 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "jolt.comp/def-meta!", "jolt.comp/var-macro-set!",
         "jolt.comp/var-dyn-set!", "jolt.comp/var-priv-set!",
         "jolt.interop/new-instance", "jolt.interop/invoke-static",
-        "jolt.interop/invoke-method", "jolt.interop/is-builtin-type"
+        "jolt.interop/invoke-method", "jolt.interop/is-builtin-type",
+        "jolt.interop/resolve-class"
     ]
     for nm in comp_names { let _ = jolt.vm.eval.register_host_fn(mut vm, nm) }
 }

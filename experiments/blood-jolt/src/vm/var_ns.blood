@@ -18,6 +18,7 @@ pub const CLASS_ASSERTION_ERROR: u32 = 11
 pub const CLASS_ERROR: u32 = 12
 pub const CLASS_INTERRUPTED: u32 = 13
 pub const CLASS_USER_BASE: u32 = 64
+pub const STD_JVM_IMPORT_BASE: u32 = 0x4000_0000u32
 
 pub fn class_name(class_id: u32) -> str {
     match class_id {

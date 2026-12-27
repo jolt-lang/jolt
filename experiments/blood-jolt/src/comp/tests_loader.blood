@@ -2309,3 +2309,64 @@ test "jolt_comp_loader_reg_l04_cache_write_error_tracked" {
         }
     }
 }
+
+priv fn run_phase4a_loader_ns_reuse_sq(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let app = pjoin(src, "app")
+    let cache_dir = pjoin(base, "cache")
+    mkdir_all(app)
+    write_file(pjoin(app, "dep.clj"), "(ns app.dep)\n(def factor 6)\n")
+    write_file(
+        pjoin(app, "main.clj"),
+        "(ns app.main (:require [app.dep :as d]))\n(def sym `d/factor)\n(defrecord Pair [a b])\n(def total (+ d/factor (:a (->Pair 36 0))))\n"
+    )
+    let cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+    let vm1 = make_loader_vm()
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "app.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("phase4a cold load failed: ${d.message}")
+    }
+    let .Some(sv1) = get_var_root(vm1, "app.main", "sym") else {
+        return .Err("phase4a cold missing sym")
+    }
+    if val_to_str(vm1.heap, sv1) != "app.dep/factor" {
+        return .Err("phase4a cold expected sym app.dep/factor, got ${val_to_str(vm1.heap, sv1)}")
+    }
+    if var_i64(vm1, "app.main", "total") != .Some(42) {
+        return .Err("phase4a cold expected total == 42")
+    }
+
+    let vm2 = make_loader_vm()
+    let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("phase4a warm load failed: ${d.message}")
+    }
+    let .Some(sv2) = get_var_root(vm2, "app.main", "sym") else {
+        return .Err("phase4a warm missing sym")
+    }
+    if val_to_str(vm2.heap, sv2) != "app.dep/factor" {
+        return .Err("phase4a warm expected sym app.dep/factor, got ${val_to_str(vm2.heap, sv2)}")
+    }
+    if var_i64(vm2, "app.main", "total") != .Some(42) {
+        return .Err("phase4a warm expected total == 42")
+    }
+    if l2.stats.cache_hits < 1 {
+        return .Err("phase4a expected at least 1 cache hit on warm reload, got ${l2.stats.cache_hits}")
+    }
+    .Ok(())
+}
+
+test "jolt_phase4a_loader_ns_reuse_and_syntax_quote" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-p4a-ldr")?
+        let r = run_phase4a_loader_ns_reuse_sq(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}

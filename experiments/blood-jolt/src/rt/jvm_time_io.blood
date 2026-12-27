@@ -1733,10 +1733,11 @@ pub fn dispatch_jvm_new(
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE, jolt.rt.jvm_nio_util.JVM_KIND_FILE, pidx))
     }
     if jolt.rt.jvm_classes.is_assignable_from(reg, cid, jolt.rt.jvm_classes.CLS_THROWABLE) {
+        let vm_cid = jolt.rt.jvm_classes.to_var_ns_throwable_id(cid) ?? jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION
         let msg = if !args.is_empty() { args[0] } else { jolt.vm.value.JVal.nil() }
         let cause = if args.len() >= 2 { args[1] } else { jolt.vm.value.JVal.nil() }
         return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Throwable {
-            class_id: cid
+            class_id: vm_cid
             message: msg
             data: jolt.vm.value.JVal.nil()
             cause
