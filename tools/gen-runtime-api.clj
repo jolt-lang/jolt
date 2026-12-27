@@ -28,7 +28,8 @@
          (filter #(.isFile %))
          (keep (fn [file]
                  (when-let [ext-order (extension-order (.getName file))]
-                   {:root-order root-order
+                   {:root root
+                    :root-order root-order
                     :ext-order ext-order
                     :file file
                     :path (.getPath file)})))
@@ -43,20 +44,31 @@
           (and (seq? form) (= 'ns (first form))) form
           :else (recur))))))
 
+(defn- core-overlay-declaration [file-info]
+  (when (and (= "jolt-core" (:root file-info))
+             (str/starts-with? (:path file-info) "jolt-core/clojure/core/")
+             (find-ns 'clojure.core))
+    (assoc file-info
+           :name "clojure.core"
+           :ns-symbol 'clojure.core
+           :ns-meta (meta (find-ns 'clojure.core)))))
+
 (defn- namespace-declaration [file-info]
-  (when-let [form (read-ns-form (:file file-info))]
-    (let [ns-sym (second form)
-          body (drop 2 form)
-          doc (when (string? (first body)) (first body))
-          attr (if doc (second body) (first body))
-          ns-meta (merge (meta ns-sym)
-                         (when (map? attr) attr)
-                         (when doc {:doc doc}))]
-      (assoc file-info
-             :name (str ns-sym)
-             :ns-symbol ns-sym
-             :ns-meta ns-meta
-             :line (:line (meta form))))))
+  (or
+    (when-let [form (read-ns-form (:file file-info))]
+      (let [ns-sym (second form)
+            body (drop 2 form)
+            doc (when (string? (first body)) (first body))
+            attr (if doc (second body) (first body))
+            ns-meta (merge (meta ns-sym)
+                           (when (map? attr) attr)
+                           (when doc {:doc doc}))]
+        (assoc file-info
+               :name (str ns-sym)
+               :ns-symbol ns-sym
+               :ns-meta ns-meta
+               :line (:line (meta form)))))
+    (core-overlay-declaration file-info)))
 
 (defn- unloadable-namespaces []
   (let [manifest (io/file "host/chez/stdlib-fasl-manifest.txt")]

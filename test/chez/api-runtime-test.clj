@@ -27,7 +27,9 @@
 
 (deftest runtime-fragment
   (let [manifest (gen-runtime-api/runtime-manifest "test-target")
-        join (var-entry manifest "clojure.string" "join")]
+        join (var-entry manifest "clojure.string" "join")
+        map-var (var-entry manifest "clojure.core" "map")
+        second-var (var-entry manifest "clojure.core" "second")]
     (is (= 1 (:schema manifest)))
     (is (= "test-target" (:target manifest)))
     (is (= (jolt.host/build-id) (get-in manifest [:jolt :build-id])))
@@ -37,6 +39,12 @@
     (is (= (sort (map :name (:namespaces manifest)))
            (map :name (:namespaces manifest))))
     (is (some? join))
+    (is (some? (namespace-entry manifest "clojure.core")))
+    (is (some? map-var))
+    (is (seq (:arglists map-var)))
+    (is (seq (:doc map-var)))
+    (is (= "clojure/core/00-kernel.clj" (get-in second-var [:source :file])))
+    (is (some-> second-var (get-in [:source :line]) pos?))
     (is (seq (:arglists join)))
     (is (seq (:doc join)))
     (is (seq (get-in join [:source :file])))
@@ -45,6 +53,9 @@
     (is (nil? (var-entry manifest "jolt.host" "scheme-eval-string")))
     (is (nil? (var-entry manifest "jolt.host" "java-api-inventory")))
     (is (nil? (namespace-entry manifest "jolt.native.ast")))
+    (is (nil? (namespace-entry manifest "jolt.analyzer")))
+    (is (nil? (namespace-entry manifest "sci.impl.io")))
+    (is (nil? (namespace-entry manifest "glojure.deps")))
     (is (= manifest (gen-runtime-api/runtime-manifest "test-target")))))
 
 (let [{:keys [fail error]} (run-tests 'api-runtime-test)]
