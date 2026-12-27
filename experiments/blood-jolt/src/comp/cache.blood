@@ -1,0 +1,2972 @@
+namespace jolt.comp.cache
+
+// Checksummed "JBC1" persistent per-namespace bytecode cache for Blood Jolt.
+//
+// Header layout (56 bytes, little-endian):
+//   [0..4]   magic                : "JBC1" (4 bytes)
+//   [4..8]   cache_format_version : u32 = 1
+//   [8..12]  opcode_version       : u32 (from jolt.vm.image.OPCODE_VERSION)
+//   [12..16] value_layout_version : u32 (from jolt.vm.image.VALUE_LAYOUT_VERSION)
+//   [16..20] heap_schema_version  : u32 (from jolt.vm.image.HEAP_SCHEMA_VERSION)
+//   [20..24] host_abi_version     : u32 (from jolt.vm.image.HOST_ABI_VERSION)
+//   [24..32] source_hash          : u64 (FNV-1a 64-bit over source bytes)
+//   [32..40] dep_macro_hash       : u64 (aggregate macro fingerprint of deps)
+//   [40..48] payload_len          : u64
+//   [48..56] checksum             : u64 (FNV-1a 64-bit over payload bytes)
+//
+// Payload sections are framed as [sec_id: u8 | sec_len: u64le | body].
+// All Vars, HostFns, Keywords, Symbol spellings, Strings, Classes, protos,
+// and acyclic literal HeapObjs are symbolically relocated so warm cache hits
+// skip parse, macroexpand, and compile completely.
+
+pub const CACHE_FORMAT_VERSION: u32 = 1
+pub const HEADER_SIZE: u64 = 56
+
+// Framed section tags
+const SEC_NS_SPEC: u8 = 1
+const SEC_DEF_VARS: u8 = 2
+const SEC_SYMTAB: u8 = 3
+const SEC_CONST_OBJS: u8 = 4
+const SEC_PROTOS: u8 = 5
+
+// CachedConstObj tags
+const COBJ_LONG64: u8 = 1
+const COBJ_RAW_DOUBLE: u8 = 2
+const COBJ_BIGINT: u8 = 3
+const COBJ_RATIO: u8 = 4
+const COBJ_BIGDECIMAL: u8 = 5
+const COBJ_SYMBOL: u8 = 6
+const COBJ_EMPTY_LIST: u8 = 7
+const COBJ_LIST: u8 = 8
+const COBJ_CONS: u8 = 9
+const COBJ_VECTOR: u8 = 10
+const COBJ_SUBVEC: u8 = 11
+const COBJ_MAP: u8 = 12
+const COBJ_MAP_ENTRY: u8 = 13
+const COBJ_SET: u8 = 14
+const COBJ_REGEX: u8 = 15
+
+// ============================================================================
+// Configuration & cache keys
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct CacheConfig {
+    pub enabled: bool
+    pub dir: str
+}
+
+pub fn CacheConfig.disabled() -> CacheConfig {
+    CacheConfig { enabled: false, dir: "" }
+}
+
+pub fn CacheConfig.at(dir: str) -> CacheConfig {
+    CacheConfig { enabled: !dir.is_empty(), dir: dir.clone() }
+}
+
+pub fn CacheConfig.from_env(default_dir: str) -> CacheConfig needs { std.sys.Env } {
+    let dir = match std.sys.Env.var("JOLT_CACHE_DIR") {
+        .Some(d) => if !d.is_empty() { move d } else { default_dir.clone() }
+        .None => default_dir.clone()
+    }
+    let enabled = match std.sys.Env.var("JOLT_AOT_CACHE") {
+        .Some(raw) => match raw {
+            "0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO" => false
+            "1" | "true" | "TRUE" | "on" | "ON" | "yes" | "YES" => !dir.is_empty()
+            _ => !dir.is_empty()
+        }
+        .None => !dir.is_empty()
+    }
+    CacheConfig { enabled, dir: move dir }
+}
+
+pub fn hash_source_bytes(bytes: [u8]) -> u64 {
+    jolt.vm.image.fnv1a_64(bytes)
+}
+
+@overflow(wrap)
+priv fn hex_nibble(n: u64) -> u8 {
+    let d = (n & 0xfu64).to_u8()
+    if d < 10u8 { '0' + d } else { 'a' + (d - 10u8) }
+}
+
+@overflow(wrap)
+pub fn hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    let shift: u64 = 60
+    loop {
+        out.push_byte(hex_nibble(v >> shift))
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "0000000000000000"
+    }
+}
+
+priv fn sanitize_ns_stem(ns_name: str) -> str {
+    let nb: [u8] = ns_name
+    let out = std.bytes.Bytes.with_capacity(if nb.len() > 64 { 82 } else { nb.len() + 2 })
+    let limit = if nb.len() > 64 { 64 } else { nb.len() }
+    for i in 0..limit {
+        let b = nb[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    if nb.len() > 64 {
+        out.push_byte('_')
+        out.push_str(hex_u64(jolt.vm.image.fnv1a_64(nb)))
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => hex_u64(jolt.vm.image.fnv1a_64(nb))
+    }
+}
+
+pub fn cache_key(ns_name: str, source_hash: u64, dep_macro_hash: u64) -> str {
+    let stem = sanitize_ns_stem(ns_name)
+    let sh = hex_u64(source_hash)
+    let mh = hex_u64(dep_macro_hash)
+    "${stem}__${sh}__${mh}"
+}
+
+pub fn cache_file_path(cfg: CacheConfig, key: str) -> str {
+    std.path.join_in(std.path.host_flavor(), cfg.dir, "$key.jbc1")
+}
+
+priv fn source_ptr_path(cfg: CacheConfig, ns_name: str, source_hash: u64) -> str {
+    let stem = sanitize_ns_stem(ns_name)
+    let sh = hex_u64(source_hash)
+    std.path.join_in(std.path.host_flavor(), cfg.dir, "${stem}__${sh}.jbcptr")
+}
+
+// ============================================================================
+// Public cached namespace data structures
+// ============================================================================
+
+pub struct CachedRequireSpec {
+    pub ns_name: str
+    pub alias: Option<str>
+    pub as_alias: Option<str>
+    pub refers: Vec<str>
+    pub refer_macros: Vec<str>
+    pub refer_all: bool
+    pub excludes: Vec<str>
+    pub rename: Map<str, str>
+    pub reload: bool
+    pub reload_all: bool
+}
+
+pub struct CachedNsSpec {
+    pub name: str
+    pub doc: Option<str>
+    pub r#requires: Vec<CachedRequireSpec>
+    pub refer_clojure_excludes: Vec<str>
+    pub refer_clojure_renames: Map<str, str>
+    pub imports: Vec<jolt.comp.expander.ImportSpec>
+    pub has_defmacro: bool
+    pub has_top_level_require: bool
+    pub form_count: u64
+}
+
+pub fn clone_cached_require_spec(r: CachedRequireSpec) -> CachedRequireSpec {
+    let refers: Vec<str> = Vec.with_capacity(r.refers.len())
+    for i in 0..r.refers.len() { refers.push(r.refers[i].clone()) }
+    let refer_macros: Vec<str> = Vec.with_capacity(r.refer_macros.len())
+    for i in 0..r.refer_macros.len() { refer_macros.push(r.refer_macros[i].clone()) }
+    let excludes: Vec<str> = Vec.with_capacity(r.excludes.len())
+    for i in 0..r.excludes.len() { excludes.push(r.excludes[i].clone()) }
+    let rename: Map<str, str> = Map.with_capacity(r.rename.len())
+    let rks = r.rename.keys_view()
+    let rvs = r.rename.values_view()
+    for i in 0..rks.len() {
+        rename.insert(rks[i].clone(), rvs[i].clone())
+    }
+    CachedRequireSpec {
+        ns_name: r.ns_name.clone()
+        alias: match r.alias { .Some(s) => .Some(s.clone()), .None => .None }
+        as_alias: match r.as_alias { .Some(s) => .Some(s.clone()), .None => .None }
+        refers: move refers
+        refer_macros: move refer_macros
+        refer_all: r.refer_all
+        excludes: move excludes
+        rename: move rename
+        reload: r.reload
+        reload_all: r.reload_all
+    }
+}
+
+pub fn clone_cached_ns_spec(s: CachedNsSpec) -> CachedNsSpec {
+    let reqs: Vec<CachedRequireSpec> = Vec.with_capacity(s.r#requires.len())
+    for i in 0..s.r#requires.len() {
+        reqs.push(clone_cached_require_spec(s.r#requires[i]))
+    }
+    let excl: Vec<str> = Vec.with_capacity(s.refer_clojure_excludes.len())
+    for i in 0..s.refer_clojure_excludes.len() {
+        excl.push(s.refer_clojure_excludes[i].clone())
+    }
+    let renames: Map<str, str> = Map.with_capacity(s.refer_clojure_renames.len())
+    let ks = s.refer_clojure_renames.keys_view()
+    let vs = s.refer_clojure_renames.values_view()
+    for i in 0..ks.len() {
+        renames.insert(ks[i].clone(), vs[i].clone())
+    }
+    let imps: Vec<jolt.comp.expander.ImportSpec> = Vec.with_capacity(s.imports.len())
+    for i in 0..s.imports.len() {
+        imps.push(jolt.comp.expander.ImportSpec {
+            pkg: s.imports[i].pkg.clone()
+            class_name: s.imports[i].class_name.clone()
+        })
+    }
+    CachedNsSpec {
+        name: s.name.clone()
+        doc: match s.doc { .Some(d) => .Some(d.clone()), .None => .None }
+        r#requires: move reqs
+        refer_clojure_excludes: move excl
+        refer_clojure_renames: move renames
+        imports: move imps
+        has_defmacro: s.has_defmacro
+        has_top_level_require: s.has_top_level_require
+        form_count: s.form_count
+    }
+}
+
+pub fn to_ns_spec(spec: CachedNsSpec) -> jolt.comp.expander.NsSpec {
+    let reqs: Vec<jolt.comp.expander.RequireSpec> = Vec.with_capacity(spec.r#requires.len())
+    for i in 0..spec.r#requires.len() {
+        let r = spec.r#requires[i]
+        let refers: Vec<str> = Vec.with_capacity(r.refers.len() + r.refer_macros.len())
+        for j in 0..r.refers.len() { refers.push(r.refers[j].clone()) }
+        for j in 0..r.refer_macros.len() {
+            let m = r.refer_macros[j]
+            if !refers.contains(m) {
+                refers.push(m.clone())
+            }
+        }
+        let rename: Map<str, str> = Map.with_capacity(r.rename.len())
+        let rks = r.rename.keys_view()
+        let rvs = r.rename.values_view()
+        for j in 0..rks.len() {
+            rename.insert(rks[j].clone(), rvs[j].clone())
+        }
+        reqs.push(jolt.comp.expander.RequireSpec {
+            ns_name: r.ns_name.clone()
+            alias: match r.alias {
+                .Some(a) => .Some(a.clone())
+                .None => match r.as_alias {
+                    .Some(aa) => .Some(aa.clone())
+                    .None => .None
+                }
+            }
+            refers: move refers
+            refer_all: r.refer_all
+            rename: move rename
+        })
+    }
+    let imps: Vec<jolt.comp.expander.ImportSpec> = Vec.with_capacity(spec.imports.len())
+    for i in 0..spec.imports.len() {
+        imps.push(jolt.comp.expander.ImportSpec {
+            pkg: spec.imports[i].pkg.clone()
+            class_name: spec.imports[i].class_name.clone()
+        })
+    }
+    jolt.comp.expander.NsSpec {
+        name: spec.name.clone()
+        doc: match spec.doc { .Some(d) => .Some(d.clone()), .None => .None }
+        r#requires: move reqs
+        imports: move imps
+    }
+}
+
+pub struct CachedVarDecl {
+    pub ns_name: str
+    pub name: str
+    pub is_dynamic: bool
+    pub is_macro: bool
+    pub is_private: bool
+    pub meta_val: jolt.vm.value.JVal
+}
+
+pub struct CachedClassRef {
+    pub is_builtin: bool
+    pub class_id: u32
+    pub type_key: str
+}
+
+pub enum CachedConstObj {
+    Long64(i64)
+    RawDouble { bits: u64, boxed: bool }
+    BigInt { negative: bool, limbs: Vec<u16> }
+    Ratio { num: jolt.vm.value.JVal, den: jolt.vm.value.JVal }
+    BigDecimal { unscaled: jolt.vm.value.JVal, scale: i32 }
+    Symbol { spelling_idx: u32, meta: jolt.vm.value.JVal }
+    EmptyList { meta: jolt.vm.value.JVal }
+    List { first: jolt.vm.value.JVal, rest: jolt.vm.value.JVal, count: u32, meta: jolt.vm.value.JVal }
+    Cons { first: jolt.vm.value.JVal, more: jolt.vm.value.JVal, meta: jolt.vm.value.JVal }
+    Vector { items: Vec<jolt.vm.value.JVal>, meta: jolt.vm.value.JVal }
+    SubVec { vec_val: jolt.vm.value.JVal, start: u32, end: u32, meta: jolt.vm.value.JVal }
+    Map { pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>, meta: jolt.vm.value.JVal }
+    MapEntry { key: jolt.vm.value.JVal, val: jolt.vm.value.JVal }
+    Set { items: Vec<jolt.vm.value.JVal>, meta: jolt.vm.value.JVal }
+    RegexObj { pattern: str, compiled_id: u32 }
+}
+
+pub struct CachedNsEntry {
+    pub source_hash: u64
+    pub dep_macro_hash: u64
+    pub ns_spec: CachedNsSpec
+    pub def_vars: Vec<CachedVarDecl>
+    pub var_refs: Vec<(str, str)>
+    pub host_fn_refs: Vec<str>
+    pub kw_refs: Vec<(Option<str>, str)>
+    pub sym_spelling_refs: Vec<(Option<str>, str)>
+    pub str_refs: Vec<str>
+    pub class_refs: Vec<CachedClassRef>
+    pub const_objs: Vec<CachedConstObj>
+    pub protos: Vec<jolt.vm.bytecode.FnProto>
+    pub entry_proto_indices: Vec<u32>
+}
+
+// ============================================================================
+// Binary LE encoding & decoding helpers (matching jolt.vm.image conventions)
+// ============================================================================
+
+@overflow(wrap)
+priv fn le_u16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+priv fn le_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8u32)
+        | (data[at + 2].to_u32() << 16u32)
+        | (data[at + 3].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn le_u64(data: [u8], at: u64) -> u64 {
+    let lo = le_u32(data, at).to_u64()
+    let hi = le_u32(data, at + 4).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .Some(text) => {
+            out.push_byte(1u8)
+            push_str(mut out, text)
+        }
+        .None => out.push_byte(0u8)
+    }
+}
+
+priv fn push_str_vec(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_u32_le(items.len().to_u32())
+    for s in items {
+        push_str(mut out, s)
+    }
+}
+
+priv fn push_str_str_map(mut out: std.bytes.Bytes, m: Map<str, str>) {
+    let ks = m.keys_view()
+    let vs = m.values_view()
+    out.push_u32_le(ks.len().to_u32())
+    for i in 0..ks.len() {
+        push_str(mut out, ks[i])
+        push_str(mut out, vs[i])
+    }
+}
+
+priv fn push_u32_slice(mut out: std.bytes.Bytes, vals: [u32]) {
+    out.push_u32_le(vals.len().to_u32())
+    for v in vals {
+        out.push_u32_le(v)
+    }
+}
+
+priv fn push_jval_slice(mut out: std.bytes.Bytes, vals: [jolt.vm.value.JVal]) {
+    out.push_u32_le(vals.len().to_u32())
+    for v in vals {
+        out.push_u64_le(v.word)
+    }
+}
+
+priv fn push_section(mut payload: std.bytes.Bytes, sec_id: u8, body: [u8]) {
+    payload.push_byte(sec_id)
+    payload.push_u64_le(body.len())
+    payload.push_bytes(body)
+}
+
+priv fn read_u8(data: [u8], mut at: u64, ctx: str) -> Result<u8, str> {
+    if at >= data.len() {
+        return .Err("truncated JBC1 in $ctx")
+    }
+    let b = data[at]
+    at += 1
+    .Ok(b)
+}
+
+priv fn read_bool(data: [u8], mut at: u64, ctx: str) -> Result<bool, str> {
+    let b = read_u8(data, mut at, ctx)?
+    if b > 1u8 {
+        return .Err("invalid bool byte $b in $ctx")
+    }
+    .Ok(b == 1u8)
+}
+
+priv fn read_u16(data: [u8], mut at: u64, ctx: str) -> Result<u16, str> {
+    if at > data.len() || data.len() - at < 2 {
+        return .Err("truncated u16 in $ctx")
+    }
+    let v = le_u16(data, at)
+    at += 2
+    .Ok(v)
+}
+
+priv fn read_u32(data: [u8], mut at: u64, ctx: str) -> Result<u32, str> {
+    if at > data.len() || data.len() - at < 4 {
+        return .Err("truncated u32 in $ctx")
+    }
+    let v = le_u32(data, at)
+    at += 4
+    .Ok(v)
+}
+
+priv fn read_i32(data: [u8], mut at: u64, ctx: str) -> Result<i32, str> {
+    let v = read_u32(data, mut at, ctx)?
+    .Ok(v.to_i32())
+}
+
+priv fn read_u64(data: [u8], mut at: u64, ctx: str) -> Result<u64, str> {
+    if at > data.len() || data.len() - at < 8 {
+        return .Err("truncated u64 in $ctx")
+    }
+    let v = le_u64(data, at)
+    at += 8
+    .Ok(v)
+}
+
+priv fn read_i64(data: [u8], mut at: u64, ctx: str) -> Result<i64, str> {
+    let v = read_u64(data, mut at, ctx)?
+    .Ok(v.to_i64())
+}
+
+priv fn read_jval(data: [u8], mut at: u64, ctx: str) -> Result<jolt.vm.value.JVal, str> {
+    let word = read_u64(data, mut at, ctx)?
+    .Ok(jolt.vm.value.JVal { word })
+}
+
+priv fn read_str(data: [u8], mut at: u64, ctx: str) -> Result<str, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > data.len() - at {
+        return .Err("truncated string ($n bytes) in $ctx")
+    }
+    let s = std.text.from_utf8_slice(data[at..(at + n)]) catch {
+        std.Malformed { .. } => return .Err("invalid UTF-8 string in $ctx")
+    }
+    at += n
+    .Ok(move s)
+}
+
+priv fn read_opt_str(data: [u8], mut at: u64, ctx: str) -> Result<Option<str>, str> {
+    let present = read_bool(data, mut at, ctx)?
+    if present {
+        .Ok(.Some(read_str(data, mut at, ctx)?))
+    } else {
+        .Ok(.None)
+    }
+}
+
+priv fn read_str_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<str>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 4 {
+        return .Err("truncated str vec ($n items) in $ctx")
+    }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(read_str(data, mut at, ctx)?)
+    }
+    .Ok(move out)
+}
+
+priv fn read_str_str_map(data: [u8], mut at: u64, ctx: str) -> Result<Map<str, str>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 8 {
+        return .Err("truncated str->str map ($n entries) in $ctx")
+    }
+    let out: Map<str, str> = Map.with_capacity(n)
+    for _ in 0..n {
+        let k = read_str(data, mut at, ctx)?
+        let v = read_str(data, mut at, ctx)?
+        out.insert(move k, move v)
+    }
+    .Ok(move out)
+}
+
+@overflow(wrap)
+priv fn read_u16_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<u16>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 2 {
+        return .Err("truncated u16 vec ($n items) in $ctx")
+    }
+    let byte_len = n * 2
+    let s = data[at..(at + byte_len)]
+    let out: Vec<u16> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(le_u16(s, off))
+        off += 2
+    }
+    at += byte_len
+    .Ok(move out)
+}
+
+@overflow(wrap)
+priv fn read_u32_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<u32>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 4 {
+        return .Err("truncated u32 vec ($n items) in $ctx")
+    }
+    let byte_len = n * 4
+    let s = data[at..(at + byte_len)]
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(le_u32(s, off))
+        off += 4
+    }
+    at += byte_len
+    .Ok(move out)
+}
+
+@overflow(wrap)
+priv fn read_jval_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<jolt.vm.value.JVal>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 8 {
+        return .Err("truncated JVal vec ($n items) in $ctx")
+    }
+    let byte_len = n * 8
+    let s = data[at..(at + byte_len)]
+    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(jolt.vm.value.JVal { word: le_u64(s, off) })
+        off += 8
+    }
+    at += byte_len
+    .Ok(move out)
+}
+
+@overflow(wrap)
+priv fn read_jval_pair_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 16 {
+        return .Err("truncated JVal pair vec ($n items) in $ctx")
+    }
+    let byte_len = n * 16
+    let s = data[at..(at + byte_len)]
+    let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let k = jolt.vm.value.JVal { word: le_u64(s, off) }
+        let v = jolt.vm.value.JVal { word: le_u64(s, off + 8) }
+        out.push((k, v))
+        off += 16
+    }
+    at += byte_len
+    .Ok(move out)
+}
+
+priv fn next_section_slice(payload: [u8], mut at: u64, expected_id: u8, name: str) -> Result<(u64, u64), str> {
+    if payload.len() - at < 9 {
+        return .Err("truncated JBC1 section header for $name")
+    }
+    let sec_id = payload[at]
+    if sec_id != expected_id {
+        return .Err("unexpected JBC1 section id $sec_id (expected $expected_id for $name)")
+    }
+    let sec_len = le_u64(payload, at + 1)
+    at += 9
+    if sec_len > payload.len() - at {
+        return .Err("JBC1 section $name length $sec_len exceeds payload bounds")
+    }
+    let start = at
+    let end = at + sec_len
+    at = end
+    .Ok((start, end))
+}
+
+// ============================================================================
+// Symbolic relocation table builder (encode path)
+// ============================================================================
+
+priv struct EncodeSymTab {
+    var_refs: Vec<(str, str)>
+    var_map: Map<str, u32>
+    host_fn_refs: Vec<str>
+    host_map: Map<str, u32>
+    host_id_to_name: Map<u32, str>
+    kw_refs: Vec<(Option<str>, str)>
+    kw_map: Map<str, u32>
+    sym_spelling_refs: Vec<(Option<str>, str)>
+    sym_map: Map<str, u32>
+    str_refs: Vec<str>
+    str_map: Map<str, u32>
+    class_refs: Vec<CachedClassRef>
+    class_map: Map<str, u32>
+    const_objs: Vec<CachedConstObj>
+    obj_map: Map<u32, u32>
+    visiting: Set<u32>
+}
+
+priv fn build_host_id_to_name(vm: jolt.vm.eval.Vm) -> Map<u32, str> {
+    let m: Map<u32, str> = Map.new()
+    for i in 0..vm.host_fns.len() {
+        let entry = vm.host_fns[i]
+        if !entry.name.is_empty() {
+            m.insert(entry.id, entry.name.clone())
+        }
+    }
+    let ks = vm.host_fn_by_name.keys_view()
+    let vs = vm.host_fn_by_name.values_view()
+    for i in 0..ks.len() {
+        let hid = vs[i]
+        if !m.contains(hid) && !ks[i].is_empty() {
+            m.insert(hid, ks[i].clone())
+        }
+    }
+    move m
+}
+
+priv fn EncodeSymTab.new(vm: jolt.vm.eval.Vm) -> EncodeSymTab {
+    EncodeSymTab {
+        var_refs: []
+        var_map: Map.new()
+        host_fn_refs: []
+        host_map: Map.new()
+        host_id_to_name: build_host_id_to_name(vm)
+        kw_refs: []
+        kw_map: Map.new()
+        sym_spelling_refs: []
+        sym_map: Map.new()
+        str_refs: []
+        str_map: Map.new()
+        class_refs: []
+        class_map: Map.new()
+        const_objs: []
+        obj_map: Map.new()
+        visiting: Set.new()
+    }
+}
+
+priv fn opt_key(ns: Option<str>, name: str) -> str {
+    match ns {
+        .Some(s) => "1:${s.len()}:$s/$name"
+        .None => "0:$name"
+    }
+}
+
+priv fn intern_var_ref(mut tab: EncodeSymTab, vm: jolt.vm.eval.Vm, var_id: u32) -> Result<u32, str> {
+    let vu = var_id.to_u64()
+    if vu >= vm.env.vars.len() {
+        return .Err("cannot cache JBC1 referencing out-of-bounds var_id $var_id")
+    }
+    let vc = vm.env.vars[vu]
+    let key = "${vc.ns_name.len()}:${vc.ns_name}/${vc.name}"
+    if tab.var_map.get_view(key) is .Some(idx) {
+        return .Ok(idx.to_owned())
+    }
+    let idx = tab.var_refs.len().to_u32()
+    if idx == jolt.vm.value.NO_ID {
+        return .Err("JBC1 var_refs overflow")
+    }
+    tab.var_refs.push((vc.ns_name.clone(), vc.name.clone()))
+    tab.var_map.insert(move key, idx)
+    .Ok(idx)
+}
+
+priv fn intern_host_ref(mut tab: EncodeSymTab, host_id: u32) -> Result<u32, str> {
+    let .Some(name) = tab.host_id_to_name.get_view(host_id) else {
+        return .Err("cannot cache JBC1 referencing unregistered host_fn_id $host_id")
+    }
+    let hname = name.to_owned()
+    if tab.host_map.get_view(hname) is .Some(idx) {
+        return .Ok(idx.to_owned())
+    }
+    let idx = tab.host_fn_refs.len().to_u32()
+    if idx == jolt.vm.value.NO_ID {
+        return .Err("JBC1 host_fn_refs overflow")
+    }
+    tab.host_fn_refs.push(hname.clone())
+    tab.host_map.insert(move hname, idx)
+    .Ok(idx)
+}
+
+priv fn intern_kw_ref(mut tab: EncodeSymTab, heap: jolt.vm.heap.Heap, kw_id: u32) -> Result<u32, str> {
+    let ku = kw_id.to_u64()
+    if ku >= heap.intern.keywords.entries.len() {
+        return .Err("cannot cache JBC1 referencing out-of-bounds keyword id $kw_id")
+    }
+    let e = heap.intern.keywords.entries[ku]
+    let ns_copy: Option<str> = match e.ns { .Some(s) => .Some(s.clone()), .None => .None }
+    let key = opt_key(ns_copy, e.name)
+    if tab.kw_map.get_view(key) is .Some(idx) {
+        return .Ok(idx.to_owned())
+    }
+    let idx = tab.kw_refs.len().to_u32()
+    if idx == jolt.vm.value.NO_ID {
+        return .Err("JBC1 kw_refs overflow")
+    }
+    tab.kw_refs.push((move ns_copy, e.name.clone()))
+    tab.kw_map.insert(move key, idx)
+    .Ok(idx)
+}
+
+priv fn intern_sym_spelling_ref(mut tab: EncodeSymTab, heap: jolt.vm.heap.Heap, sp_id: u32) -> Result<u32, str> {
+    let su = sp_id.to_u64()
+    if su >= heap.intern.sym_spellings.entries.len() {
+        return .Err("cannot cache JBC1 referencing out-of-bounds sym_spelling id $sp_id")
+    }
+    let e = heap.intern.sym_spellings.entries[su]
+    let ns_copy: Option<str> = match e.ns { .Some(s) => .Some(s.clone()), .None => .None }
+    let key = opt_key(ns_copy, e.name)
+    if tab.sym_map.get_view(key) is .Some(idx) {
+        return .Ok(idx.to_owned())
+    }
+    let idx = tab.sym_spelling_refs.len().to_u32()
+    if idx == jolt.vm.value.NO_ID {
+        return .Err("JBC1 sym_spelling_refs overflow")
+    }
+    tab.sym_spelling_refs.push((move ns_copy, e.name.clone()))
+    tab.sym_map.insert(move key, idx)
+    .Ok(idx)
+}
+
+priv fn intern_str_ref(mut tab: EncodeSymTab, heap: jolt.vm.heap.Heap, str_id: u32) -> Result<u32, str> {
+    let su = str_id.to_u64()
+    if su >= heap.intern.strings.entries.len() || !heap.intern.strings.entries[su].alive {
+        return .Err("cannot cache JBC1 referencing invalid string id $str_id")
+    }
+    let text = jolt.vm.intern.get_str(heap.intern.strings, str_id)
+    if tab.str_map.get_view(text) is .Some(idx) {
+        return .Ok(idx.to_owned())
+    }
+    let idx = tab.str_refs.len().to_u32()
+    if idx == jolt.vm.value.NO_ID {
+        return .Err("JBC1 str_refs overflow")
+    }
+    tab.str_refs.push(text.clone())
+    tab.str_map.insert(move text, idx)
+    .Ok(idx)
+}
+
+priv fn intern_class_ref(mut tab: EncodeSymTab, env: jolt.vm.var_ns.VmEnv, class_id: u32) -> Result<u32, str> {
+    if class_id < jolt.vm.var_ns.CLASS_USER_BASE {
+        let key = "B:$class_id"
+        if tab.class_map.get_view(key) is .Some(idx) {
+            return .Ok(idx.to_owned())
+        }
+        let idx = tab.class_refs.len().to_u32()
+        if idx == jolt.vm.value.NO_ID {
+            return .Err("JBC1 class_refs overflow")
+        }
+        tab.class_refs.push(CachedClassRef { is_builtin: true, class_id, type_key: "" })
+        tab.class_map.insert(move key, idx)
+        return .Ok(idx)
+    }
+    let tid = (class_id - jolt.vm.var_ns.CLASS_USER_BASE).to_u64()
+    if tid >= env.types.len() {
+        return .Err("cannot cache JBC1 referencing unknown class_id $class_id")
+    }
+    let td = env.types[tid]
+    let tkey = "${td.ns_name}/${td.name}"
+    let key = "U:$tkey"
+    if tab.class_map.get_view(key) is .Some(idx) {
+        return .Ok(idx.to_owned())
+    }
+    let idx = tab.class_refs.len().to_u32()
+    if idx == jolt.vm.value.NO_ID {
+        return .Err("JBC1 class_refs overflow")
+    }
+    tab.class_refs.push(CachedClassRef { is_builtin: false, class_id: 0u32, type_key: move tkey })
+    tab.class_map.insert(move key, idx)
+    .Ok(idx)
+}
+
+priv fn relocate_obj_encode(
+    mut tab: EncodeSymTab,
+    vm: jolt.vm.eval.Vm,
+    obj_id: u32
+) -> Result<u32, str> {
+    if tab.obj_map.get_view(obj_id) is .Some(local_idx) {
+        return .Ok(local_idx.to_owned())
+    }
+    if tab.visiting.contains(obj_id) {
+        return .Err("cannot cache JBC1 with cyclic constant heap object $obj_id")
+    }
+    let ou = obj_id.to_u64()
+    if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive {
+        return .Err("cannot cache JBC1 referencing dead/out-of-bounds heap object $obj_id")
+    }
+    let _ = tab.visiting.insert(obj_id)
+    let orig_val = jolt.vm.value.JVal.obj_id(obj_id)
+
+    let encoded: Result<CachedConstObj, str> = match vm.heap.objs[ou].obj {
+        .Long64(n) => .Ok(.Long64(n))
+        .RawDouble { bits, boxed } => .Ok(.RawDouble { bits, boxed })
+        .BigInt(bi) => {
+            let limbs: Vec<u16> = Vec.with_capacity(bi.d.len())
+            for limb in bi.d {
+                limbs.push(limb)
+            }
+            .Ok(.BigInt { negative: bi.negative, limbs: move limbs })
+        }
+        .Ratio { num, den } => {
+            let rn = relocate_jval_encode(mut tab, vm, num)
+            match rn {
+                .Err(e) => .Err(e)
+                .Ok(n2) => match relocate_jval_encode(mut tab, vm, den) {
+                    .Err(e) => .Err(e)
+                    .Ok(d2) => .Ok(.Ratio { num: n2, den: d2 })
+                }
+            }
+        }
+        .BigDecimal { unscaled, scale } => {
+            match relocate_jval_encode(mut tab, vm, unscaled) {
+                .Err(e) => .Err(e)
+                .Ok(u2) => .Ok(.BigDecimal { unscaled: u2, scale })
+            }
+        }
+        .Symbol { spelling_id, meta } => {
+            match intern_sym_spelling_ref(mut tab, vm.heap, spelling_id) {
+                .Err(e) => .Err(e)
+                .Ok(sp_idx) => match relocate_jval_encode(mut tab, vm, meta) {
+                    .Err(e) => .Err(e)
+                    .Ok(m2) => .Ok(.Symbol { spelling_idx: sp_idx, meta: m2 })
+                }
+            }
+        }
+        .EmptyList { meta } => {
+            match relocate_jval_encode(mut tab, vm, meta) {
+                .Err(e) => .Err(e)
+                .Ok(m2) => .Ok(.EmptyList { meta: m2 })
+            }
+        }
+        .List { first, rest, count, meta, .. } => {
+            match relocate_jval_encode(mut tab, vm, first) {
+                .Err(e) => .Err(e)
+                .Ok(f2) => match relocate_jval_encode(mut tab, vm, rest) {
+                    .Err(e) => .Err(e)
+                    .Ok(r2) => match relocate_jval_encode(mut tab, vm, meta) {
+                        .Err(e) => .Err(e)
+                        .Ok(m2) => .Ok(.List { first: f2, rest: r2, count, meta: m2 })
+                    }
+                }
+            }
+        }
+        .Cons { first, more, meta } => {
+            match relocate_jval_encode(mut tab, vm, first) {
+                .Err(e) => .Err(e)
+                .Ok(f2) => match relocate_jval_encode(mut tab, vm, more) {
+                    .Err(e) => .Err(e)
+                    .Ok(mr2) => match relocate_jval_encode(mut tab, vm, meta) {
+                        .Err(e) => .Err(e)
+                        .Ok(m2) => .Ok(.Cons { first: f2, more: mr2, meta: m2 })
+                    }
+                }
+            }
+        }
+        .Vector { meta, .. } => {
+            let raw_items = jolt.comp.form.seq_items(vm.heap, orig_val)
+            let out_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(raw_items.len())
+            let err_opt: Option<str> = .None
+            for item in raw_items {
+                match relocate_jval_encode(mut tab, vm, item) {
+                    .Ok(ri) => out_items.push(ri)
+                    .Err(e) => {
+                        err_opt = .Some(e)
+                        break
+                    }
+                }
+            }
+            if err_opt is .Some(e) {
+                .Err(e)
+            } else {
+                match relocate_jval_encode(mut tab, vm, meta) {
+                    .Err(e) => .Err(e)
+                    .Ok(m2) => .Ok(.Vector { items: move out_items, meta: m2 })
+                }
+            }
+        }
+        .SubVec { vec_val, start, end, meta } => {
+            match relocate_jval_encode(mut tab, vm, vec_val) {
+                .Err(e) => .Err(e)
+                .Ok(vv2) => match relocate_jval_encode(mut tab, vm, meta) {
+                    .Err(e) => .Err(e)
+                    .Ok(m2) => .Ok(.SubVec { vec_val: vv2, start, end, meta: m2 })
+                }
+            }
+        }
+        .ArrayMap { meta, .. } | .HashMap { meta, .. } => {
+            let entries = jolt.vm.ops.map_entries_raw(vm.heap, orig_val)
+            let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(entries.len())
+            let err_opt: Option<str> = .None
+            for pair in entries {
+                match relocate_jval_encode(mut tab, vm, pair.0) {
+                    .Err(e) => {
+                        err_opt = .Some(e)
+                        break
+                    }
+                    .Ok(k2) => match relocate_jval_encode(mut tab, vm, pair.1) {
+                        .Err(e) => {
+                            err_opt = .Some(e)
+                            break
+                        }
+                        .Ok(v2) => pairs.push((k2, v2))
+                    }
+                }
+            }
+            if err_opt is .Some(e) {
+                .Err(e)
+            } else {
+                match relocate_jval_encode(mut tab, vm, meta) {
+                    .Err(e) => .Err(e)
+                    .Ok(m2) => .Ok(.Map { pairs: move pairs, meta: m2 })
+                }
+            }
+        }
+        .MapEntry { key, val } => {
+            match relocate_jval_encode(mut tab, vm, key) {
+                .Err(e) => .Err(e)
+                .Ok(k2) => match relocate_jval_encode(mut tab, vm, val) {
+                    .Err(e) => .Err(e)
+                    .Ok(v2) => .Ok(.MapEntry { key: k2, val: v2 })
+                }
+            }
+        }
+        .HashSet { map_val, meta } => {
+            let entries = jolt.vm.ops.map_entries_raw(vm.heap, map_val)
+            let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(entries.len())
+            let err_opt: Option<str> = .None
+            for pair in entries {
+                match relocate_jval_encode(mut tab, vm, pair.0) {
+                    .Ok(i2) => items.push(i2)
+                    .Err(e) => {
+                        err_opt = .Some(e)
+                        break
+                    }
+                }
+            }
+            if err_opt is .Some(e) {
+                .Err(e)
+            } else {
+                match relocate_jval_encode(mut tab, vm, meta) {
+                    .Err(e) => .Err(e)
+                    .Ok(m2) => .Ok(.Set { items: move items, meta: m2 })
+                }
+            }
+        }
+        .RegexObj { pattern, compiled_id } => {
+            .Ok(.RegexObj { pattern: pattern.clone(), compiled_id })
+        }
+        _ => .Err("non-cacheable heap object in JBC1 constant pool (obj_id=$obj_id)")
+    }
+
+    let _ = tab.visiting.remove(obj_id)
+    let cobj = encoded?
+    let local_idx = tab.const_objs.len().to_u32()
+    if local_idx == jolt.vm.value.NO_ID {
+        return .Err("JBC1 const_objs overflow")
+    }
+    tab.const_objs.push(move cobj)
+    tab.obj_map.insert(obj_id, local_idx)
+    .Ok(local_idx)
+}
+
+priv fn relocate_jval_encode(
+    mut tab: EncodeSymTab,
+    vm: jolt.vm.eval.Vm,
+    v: jolt.vm.value.JVal
+) -> Result<jolt.vm.value.JVal, str> {
+    if !jolt.vm.value.valid_encoding(v) {
+        return .Err("cannot cache JBC1 containing invalid JVal word ${v.word}")
+    }
+    match jolt.vm.value.val_tag(v) {
+        .Double | .Fixnum | .Nil | .Bool | .Char | .Float32 | .Sentinel => .Ok(v)
+        .Keyword => {
+            let idx = intern_kw_ref(mut tab, vm.heap, v.as_keyword_id())?
+            .Ok(jolt.vm.value.JVal.keyword_id(idx))
+        }
+        .SymSpelling => {
+            let idx = intern_sym_spelling_ref(mut tab, vm.heap, v.as_sym_spelling_id())?
+            .Ok(jolt.vm.value.JVal.sym_spelling_id(idx))
+        }
+        .String => {
+            let idx = intern_str_ref(mut tab, vm.heap, v.as_string_id())?
+            .Ok(jolt.vm.value.JVal.string_id(idx))
+        }
+        .Var => {
+            let idx = intern_var_ref(mut tab, vm, v.as_var_id())?
+            .Ok(jolt.vm.value.JVal.var_id(idx))
+        }
+        .HostFn => {
+            let idx = intern_host_ref(mut tab, v.as_host_fn_id())?
+            .Ok(jolt.vm.value.JVal.host_fn_id(idx))
+        }
+        .Class => {
+            let idx = intern_class_ref(mut tab, vm.env, v.as_class_id())?
+            .Ok(jolt.vm.value.JVal.class_id(idx))
+        }
+        .Obj => {
+            let idx = relocate_obj_encode(mut tab, vm, v.as_obj_id())?
+            .Ok(jolt.vm.value.JVal.obj_id(idx))
+        }
+        .Invalid => .Err("cannot cache JBC1 containing invalid JVal tag")
+    }
+}
+
+priv fn collect_reachable_protos(
+    vm: jolt.vm.eval.Vm,
+    entry_proto_ids: [u32]
+) -> Result<(Vec<u32>, Map<u32, u32>, Vec<u32>), str> {
+    let captured: Vec<u32> = []
+    let proto_map: Map<u32, u32> = Map.new()
+    let entry_indices: Vec<u32> = Vec.with_capacity(entry_proto_ids.len())
+
+    for i in 0..entry_proto_ids.len() {
+        let pid = entry_proto_ids[i]
+        if pid.to_u64() >= vm.protos.len() {
+            return .Err("entry proto_id $pid out of bounds")
+        }
+        if proto_map.get_view(pid) is .Some(local_idx) {
+            entry_indices.push(local_idx.to_owned())
+        } else {
+            let local_idx = captured.len().to_u32()
+            captured.push(pid)
+            proto_map.insert(pid, local_idx)
+            entry_indices.push(local_idx)
+        }
+    }
+
+    let head: u64 = 0
+    while head < captured.len() {
+        let cur_pid = captured[head]
+        head += 1
+        let code = vm.protos[cur_pid.to_u64()].code.view_of()
+        let pc: u64 = 0
+        while pc < code.len() {
+            let word = code[pc]
+            let op = jolt.vm.bytecode.dec_op(word)
+            let step = jolt.vm.bytecode.instr_word_len(word).to_u64()
+            if pc + step > code.len() {
+                return .Err("truncated wide instruction at pc=$pc in proto $cur_pid")
+            }
+            if op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+                let child = jolt.vm.bytecode.dec_bx(word).to_u32()
+                if child.to_u64() >= vm.protos.len() {
+                    return .Err("OP_MAKE_CLOSURE child proto $child out of bounds")
+                }
+                if !proto_map.contains(child) {
+                    let local_idx = captured.len().to_u32()
+                    captured.push(child)
+                    proto_map.insert(child, local_idx)
+                }
+            } else if op == jolt.vm.bytecode.OP_WIDE_REG {
+                let inner = jolt.vm.bytecode.dec_a(word)
+                if inner == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+                    let child = code[pc + 2]
+                    if child.to_u64() >= vm.protos.len() {
+                        return .Err("wide OP_MAKE_CLOSURE child proto $child out of bounds")
+                    }
+                    if !proto_map.contains(child) {
+                        let local_idx = captured.len().to_u32()
+                        captured.push(child)
+                        proto_map.insert(child, local_idx)
+                    }
+                }
+            }
+            pc += step
+        }
+    }
+    .Ok((move captured, move proto_map, move entry_indices))
+}
+
+priv fn rewrite_code_encode(
+    vm: jolt.vm.eval.Vm,
+    mut tab: EncodeSymTab,
+    proto_map: Map<u32, u32>,
+    src_code: [u32]
+) -> Result<Vec<u32>, str> {
+    let out: Vec<u32> = Vec.with_capacity(src_code.len())
+    let pc: u64 = 0
+    while pc < src_code.len() {
+        let word = src_code[pc]
+        let op = jolt.vm.bytecode.dec_op(word)
+        match op {
+            jolt.vm.bytecode.OP_WIDE_CONST | jolt.vm.bytecode.OP_WIDE_JUMP | jolt.vm.bytecode.OP_WIDE_ARG => {
+                if pc + 2 > src_code.len() {
+                    return .Err("truncated 2-word wide instruction at pc=$pc")
+                }
+                out.push(word)
+                out.push(src_code[pc + 1])
+                pc += 2
+            }
+            jolt.vm.bytecode.OP_WIDE_REG => {
+                if pc + 3 > src_code.len() {
+                    return .Err("truncated OP_WIDE_REG at pc=$pc")
+                }
+                let inner = jolt.vm.bytecode.dec_a(word)
+                let w1 = src_code[pc + 1]
+                let w2 = src_code[pc + 2]
+                let wa = jolt.vm.bytecode.dec_u16_hi(w1)
+                let wb = jolt.vm.bytecode.dec_u16_lo(w1)
+                match inner {
+                    jolt.vm.bytecode.OP_GET_VAR | jolt.vm.bytecode.OP_SET_VAR
+                    | jolt.vm.bytecode.OP_DEF_VAR | jolt.vm.bytecode.OP_DEF_ONCE => {
+                        let local_vid = intern_var_ref(mut tab, vm, w2)?
+                        out.push(word)
+                        out.push(w1)
+                        out.push(local_vid)
+                    }
+                    jolt.vm.bytecode.OP_GET_VAR_IC => {
+                        let ic_idx = w2.to_u64()
+                        if ic_idx >= vm.ics.get_var.len() {
+                            return .Err("wide OP_GET_VAR_IC slot $ic_idx out of bounds")
+                        }
+                        let vid = vm.ics.get_var[ic_idx].var_id
+                        let local_vid = intern_var_ref(mut tab, vm, vid)?
+                        out.push(word)
+                        out.push(w1)
+                        out.push(local_vid)
+                    }
+                    jolt.vm.bytecode.OP_CALL_DIRECT_IC => {
+                        let ic_idx = wb.to_u64()
+                        if ic_idx >= vm.ics.call_direct.len() {
+                            return .Err("wide OP_CALL_DIRECT_IC slot $ic_idx out of bounds")
+                        }
+                        let vid = vm.ics.call_direct[ic_idx].var_id
+                        let local_vid = intern_var_ref(mut tab, vm, vid)?
+                        if local_vid > 65535u32 {
+                            return .Err("JBC1 local var index overflow for OP_CALL_DIRECT_IC")
+                        }
+                        out.push(word)
+                        out.push(jolt.vm.bytecode.enc_u16_pair(wa, local_vid.to_u16()))
+                        out.push(w2)
+                    }
+                    jolt.vm.bytecode.OP_GET_KEYWORD_IC => {
+                        let ic_idx = w2.to_u64()
+                        if ic_idx >= vm.ics.get_keyword.len() {
+                            return .Err("wide OP_GET_KEYWORD_IC slot $ic_idx out of bounds")
+                        }
+                        let kw_id = vm.ics.get_keyword[ic_idx].kw_id
+                        let local_kw = intern_kw_ref(mut tab, vm.heap, kw_id)?
+                        out.push(word)
+                        out.push(w1)
+                        out.push(local_kw)
+                    }
+                    jolt.vm.bytecode.OP_MAKE_CLOSURE => {
+                        let .Some(local_pid) = proto_map.get_view(w2) else {
+                            return .Err("missing relocated proto for wide OP_MAKE_CLOSURE target $w2")
+                        }
+                        out.push(word)
+                        out.push(w1)
+                        out.push(local_pid.to_owned())
+                    }
+                    jolt.vm.bytecode.OP_CALL_HOST | jolt.vm.bytecode.OP_NEW_INSTANCE
+                    | jolt.vm.bytecode.OP_INVOKE_STATIC | jolt.vm.bytecode.OP_INVOKE_METHOD_IC => {
+                        let local_hid = intern_host_ref(mut tab, wb.to_u32())?
+                        if local_hid > 65535u32 {
+                            return .Err("JBC1 local host_fn index overflow for wide call")
+                        }
+                        out.push(word)
+                        out.push(jolt.vm.bytecode.enc_u16_pair(wa, local_hid.to_u16()))
+                        out.push(w2)
+                    }
+                    jolt.vm.bytecode.OP_GET_FIELD_IC | jolt.vm.bytecode.OP_SET_FIELD_IC
+                    | jolt.vm.bytecode.OP_PROTOCOL_CALL_IC | jolt.vm.bytecode.OP_NEW_RECORD
+                    | jolt.vm.bytecode.OP_NEW_DEFTYPE => {
+                        return .Err("compile-time type/protocol op not cached in JBC1 v1")
+                    }
+                    _ => {
+                        out.push(word)
+                        out.push(w1)
+                        out.push(w2)
+                    }
+                }
+                pc += 3
+            }
+            jolt.vm.bytecode.OP_GET_VAR | jolt.vm.bytecode.OP_SET_VAR
+            | jolt.vm.bytecode.OP_DEF_VAR | jolt.vm.bytecode.OP_DEF_ONCE => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let vid = jolt.vm.bytecode.dec_bx(word).to_u32()
+                let local_vid = intern_var_ref(mut tab, vm, vid)?
+                if local_vid > 65535u32 {
+                    return .Err("JBC1 local var index overflow for narrow op $op")
+                }
+                out.push(jolt.vm.bytecode.enc_abx(op, a, local_vid.to_u16()))
+                pc += 1
+            }
+            jolt.vm.bytecode.OP_GET_VAR_IC => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let ic_idx = jolt.vm.bytecode.dec_bx(word).to_u64()
+                if ic_idx >= vm.ics.get_var.len() {
+                    return .Err("OP_GET_VAR_IC slot $ic_idx out of bounds")
+                }
+                let vid = vm.ics.get_var[ic_idx].var_id
+                let local_vid = intern_var_ref(mut tab, vm, vid)?
+                if local_vid > 65535u32 {
+                    return .Err("JBC1 local var index overflow for OP_GET_VAR_IC")
+                }
+                out.push(jolt.vm.bytecode.enc_abx(op, a, local_vid.to_u16()))
+                pc += 1
+            }
+            jolt.vm.bytecode.OP_CALL_DIRECT_IC => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let ic_idx = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word)
+                if ic_idx >= vm.ics.call_direct.len() {
+                    return .Err("OP_CALL_DIRECT_IC slot $ic_idx out of bounds")
+                }
+                let vid = vm.ics.call_direct[ic_idx].var_id
+                let local_vid = intern_var_ref(mut tab, vm, vid)?
+                if local_vid > 255u32 {
+                    return .Err("JBC1 local var index overflow for narrow OP_CALL_DIRECT_IC")
+                }
+                out.push(jolt.vm.bytecode.enc_abc(op, a, local_vid.to_u8(), c))
+                pc += 1
+            }
+            jolt.vm.bytecode.OP_GET_KEYWORD_IC => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let b = jolt.vm.bytecode.dec_b(word)
+                let ic_idx = jolt.vm.bytecode.dec_c(word).to_u64()
+                if ic_idx >= vm.ics.get_keyword.len() {
+                    return .Err("OP_GET_KEYWORD_IC slot $ic_idx out of bounds")
+                }
+                let kw_id = vm.ics.get_keyword[ic_idx].kw_id
+                let local_kw = intern_kw_ref(mut tab, vm.heap, kw_id)?
+                if local_kw > 255u32 {
+                    return .Err("JBC1 local keyword index overflow for narrow OP_GET_KEYWORD_IC")
+                }
+                out.push(jolt.vm.bytecode.enc_abc(op, a, b, local_kw.to_u8()))
+                pc += 1
+            }
+            jolt.vm.bytecode.OP_MAKE_CLOSURE => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let child = jolt.vm.bytecode.dec_bx(word).to_u32()
+                let .Some(local_pid) = proto_map.get_view(child) else {
+                    return .Err("missing relocated proto for OP_MAKE_CLOSURE target $child")
+                }
+                let lp = local_pid.to_owned()
+                if lp > 65535u32 {
+                    return .Err("JBC1 local proto index overflow for narrow OP_MAKE_CLOSURE")
+                }
+                out.push(jolt.vm.bytecode.enc_abx(op, a, lp.to_u16()))
+                pc += 1
+            }
+            jolt.vm.bytecode.OP_CALL_HOST | jolt.vm.bytecode.OP_NEW_INSTANCE
+            | jolt.vm.bytecode.OP_INVOKE_STATIC | jolt.vm.bytecode.OP_INVOKE_METHOD_IC => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let hid = jolt.vm.bytecode.dec_b(word).to_u32()
+                let c = jolt.vm.bytecode.dec_c(word)
+                let local_hid = intern_host_ref(mut tab, hid)?
+                if local_hid > 255u32 {
+                    return .Err("JBC1 local host_fn index overflow for narrow call")
+                }
+                out.push(jolt.vm.bytecode.enc_abc(op, a, local_hid.to_u8(), c))
+                pc += 1
+            }
+            jolt.vm.bytecode.OP_GET_FIELD_IC | jolt.vm.bytecode.OP_SET_FIELD_IC
+            | jolt.vm.bytecode.OP_PROTOCOL_CALL_IC | jolt.vm.bytecode.OP_NEW_RECORD
+            | jolt.vm.bytecode.OP_NEW_DEFTYPE => {
+                return .Err("compile-time type/protocol op not cached in JBC1 v1")
+            }
+            _ => {
+                out.push(word)
+                pc += 1
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+// ============================================================================
+// Section encoders
+// ============================================================================
+
+priv fn encode_ns_spec(spec: CachedNsSpec) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128)
+    push_str(mut out, spec.name)
+    push_opt_str(mut out, spec.doc)
+    out.push_u32_le(spec.r#requires.len().to_u32())
+    for i in 0..spec.r#requires.len() {
+        let r = spec.r#requires[i]
+        push_str(mut out, r.ns_name)
+        push_opt_str(mut out, r.alias)
+        push_opt_str(mut out, r.as_alias)
+        push_str_vec(mut out, r.refers)
+        push_str_vec(mut out, r.refer_macros)
+        push_bool(mut out, r.refer_all)
+        push_str_vec(mut out, r.excludes)
+        push_str_str_map(mut out, r.rename)
+        push_bool(mut out, r.reload)
+        push_bool(mut out, r.reload_all)
+    }
+    push_str_vec(mut out, spec.refer_clojure_excludes)
+    push_str_str_map(mut out, spec.refer_clojure_renames)
+    out.push_u32_le(spec.imports.len().to_u32())
+    for i in 0..spec.imports.len() {
+        push_str(mut out, spec.imports[i].pkg)
+        push_str(mut out, spec.imports[i].class_name)
+    }
+    push_bool(mut out, spec.has_defmacro)
+    push_bool(mut out, spec.has_top_level_require)
+    out.push_u64_le(spec.form_count)
+    move out
+}
+
+priv fn encode_def_vars(def_vars: [CachedVarDecl]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(def_vars.len() * 32 + 4)
+    out.push_u32_le(def_vars.len().to_u32())
+    for i in 0..def_vars.len() {
+        let d = def_vars[i]
+        push_str(mut out, d.ns_name)
+        push_str(mut out, d.name)
+        let flags: u8 = (if d.is_dynamic { 1u8 } else { 0u8 })
+            | (if d.is_macro { 2u8 } else { 0u8 })
+            | (if d.is_private { 4u8 } else { 0u8 })
+        out.push_byte(flags)
+        out.push_u64_le(d.meta_val.word)
+    }
+    move out
+}
+
+priv fn encode_symtab(tab: EncodeSymTab) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_le(tab.var_refs.len().to_u32())
+    for i in 0..tab.var_refs.len() {
+        push_str(mut out, tab.var_refs[i].0)
+        push_str(mut out, tab.var_refs[i].1)
+    }
+    push_str_vec(mut out, tab.host_fn_refs)
+    out.push_u32_le(tab.kw_refs.len().to_u32())
+    for i in 0..tab.kw_refs.len() {
+        push_opt_str(mut out, tab.kw_refs[i].0)
+        push_str(mut out, tab.kw_refs[i].1)
+    }
+    out.push_u32_le(tab.sym_spelling_refs.len().to_u32())
+    for i in 0..tab.sym_spelling_refs.len() {
+        push_opt_str(mut out, tab.sym_spelling_refs[i].0)
+        push_str(mut out, tab.sym_spelling_refs[i].1)
+    }
+    push_str_vec(mut out, tab.str_refs)
+    out.push_u32_le(tab.class_refs.len().to_u32())
+    for i in 0..tab.class_refs.len() {
+        let cr = tab.class_refs[i]
+        push_bool(mut out, cr.is_builtin)
+        out.push_u32_le(cr.class_id)
+        push_str(mut out, cr.type_key)
+    }
+    move out
+}
+
+priv fn encode_const_objs(objs: [CachedConstObj]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(objs.len() * 24 + 4)
+    out.push_u32_le(objs.len().to_u32())
+    for i in 0..objs.len() {
+        match objs[i] {
+            .Long64(n) => {
+                out.push_byte(COBJ_LONG64)
+                out.push_u64_le(n.to_u64())
+            }
+            .RawDouble { bits, boxed } => {
+                out.push_byte(COBJ_RAW_DOUBLE)
+                out.push_u64_le(bits)
+                push_bool(mut out, boxed)
+            }
+            .BigInt { negative, limbs } => {
+                out.push_byte(COBJ_BIGINT)
+                push_bool(mut out, negative)
+                out.push_u32_le(limbs.len().to_u32())
+                for limb in limbs {
+                    out.push_u16_le(limb)
+                }
+            }
+            .Ratio { num, den } => {
+                out.push_byte(COBJ_RATIO)
+                out.push_u64_le(num.word)
+                out.push_u64_le(den.word)
+            }
+            .BigDecimal { unscaled, scale } => {
+                out.push_byte(COBJ_BIGDECIMAL)
+                out.push_u64_le(unscaled.word)
+                out.push_u32_le(scale.to_u32())
+            }
+            .Symbol { spelling_idx, meta } => {
+                out.push_byte(COBJ_SYMBOL)
+                out.push_u32_le(spelling_idx)
+                out.push_u64_le(meta.word)
+            }
+            .EmptyList { meta } => {
+                out.push_byte(COBJ_EMPTY_LIST)
+                out.push_u64_le(meta.word)
+            }
+            .List { first, rest, count, meta } => {
+                out.push_byte(COBJ_LIST)
+                out.push_u64_le(first.word)
+                out.push_u64_le(rest.word)
+                out.push_u32_le(count)
+                out.push_u64_le(meta.word)
+            }
+            .Cons { first, more, meta } => {
+                out.push_byte(COBJ_CONS)
+                out.push_u64_le(first.word)
+                out.push_u64_le(more.word)
+                out.push_u64_le(meta.word)
+            }
+            .Vector { items, meta } => {
+                out.push_byte(COBJ_VECTOR)
+                push_jval_slice(mut out, items)
+                out.push_u64_le(meta.word)
+            }
+            .SubVec { vec_val, start, end, meta } => {
+                out.push_byte(COBJ_SUBVEC)
+                out.push_u64_le(vec_val.word)
+                out.push_u32_le(start)
+                out.push_u32_le(end)
+                out.push_u64_le(meta.word)
+            }
+            .Map { pairs, meta } => {
+                out.push_byte(COBJ_MAP)
+                out.push_u32_le(pairs.len().to_u32())
+                for pair in pairs {
+                    out.push_u64_le(pair.0.word)
+                    out.push_u64_le(pair.1.word)
+                }
+                out.push_u64_le(meta.word)
+            }
+            .MapEntry { key, val } => {
+                out.push_byte(COBJ_MAP_ENTRY)
+                out.push_u64_le(key.word)
+                out.push_u64_le(val.word)
+            }
+            .Set { items, meta } => {
+                out.push_byte(COBJ_SET)
+                push_jval_slice(mut out, items)
+                out.push_u64_le(meta.word)
+            }
+            .RegexObj { pattern, compiled_id } => {
+                out.push_byte(COBJ_REGEX)
+                push_str(mut out, pattern)
+                out.push_u32_le(compiled_id)
+            }
+        }
+    }
+    move out
+}
+
+priv fn encode_protos(entry_indices: [u32], protos: [jolt.vm.bytecode.FnProto]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(protos.len() * 128 + 16)
+    push_u32_slice(mut out, entry_indices)
+    out.push_u32_le(protos.len().to_u32())
+    for i in 0..protos.len() {
+        let p = protos[i]
+        push_str(mut out, p.name)
+        push_str(mut out, p.ns_name)
+        out.push_u16_le(p.max_regs)
+        push_bool(mut out, p.jit_disabled)
+
+        out.push_u32_le(p.arities.len().to_u32())
+        for ar in p.arities {
+            out.push_u16_le(ar.param_count)
+            push_bool(mut out, ar.is_variadic)
+            out.push_u32_le(ar.entry_pc)
+            out.push_u16_le(ar.max_regs)
+        }
+
+        push_u32_slice(mut out, p.code)
+        push_jval_slice(mut out, p.consts)
+
+        out.push_u32_le(p.upvalues.len().to_u32())
+        for uv in p.upvalues {
+            push_bool(mut out, uv.is_local)
+            out.push_u16_le(uv.index)
+        }
+
+        out.push_u32_le(p.switches.len().to_u32())
+        for j in 0..p.switches.len() {
+            let sw = p.switches[j]
+            push_jval_slice(mut out, sw.keys)
+            push_u32_slice(mut out, sw.targets)
+            out.push_u32_le(sw.default_pc)
+            push_bool(mut out, sw.is_int_dense)
+            out.push_u64_le(sw.min_int.to_u64())
+            push_u32_slice(mut out, sw.dense_targets)
+        }
+
+        out.push_u32_le(p.handlers.len().to_u32())
+        for h in p.handlers {
+            out.push_u64_le(h.catch_class.word)
+            out.push_u32_le(h.catch_pc)
+            out.push_u32_le(h.finally_pc)
+            out.push_u16_le(h.exc_reg)
+            let flags: u8 = (if h.has_catch { 1u8 } else { 0u8 })
+                | (if h.has_finally { 2u8 } else { 0u8 })
+            out.push_byte(flags)
+        }
+
+        push_u32_slice(mut out, p.line_table)
+    }
+    move out
+}
+
+// ============================================================================
+// Public encode API
+// ============================================================================
+
+pub fn encode_cached_ns(
+    vm: jolt.vm.eval.Vm,
+    ns_spec: CachedNsSpec,
+    entry_proto_ids: [u32],
+    def_var_ids: [u32],
+    source_hash: u64,
+    dep_macro_hash: u64
+) -> Result<Vec<u8>, str> {
+    let (captured_pids, proto_map, entry_indices) = collect_reachable_protos(vm, entry_proto_ids)?
+    let tab = EncodeSymTab.new(vm)
+
+    // Relocate declared vars and their metadata.
+    let def_vars: Vec<CachedVarDecl> = Vec.with_capacity(def_var_ids.len())
+    for i in 0..def_var_ids.len() {
+        let vid = def_var_ids[i]
+        let vu = vid.to_u64()
+        if vu >= vm.env.vars.len() {
+            return .Err("def_var_id $vid out of bounds")
+        }
+        let vc = vm.env.vars[vu]
+        let _ = intern_var_ref(mut tab, vm, vid)?
+        let meta_rel = relocate_jval_encode(mut tab, vm, vc.meta)?
+        def_vars.push(CachedVarDecl {
+            ns_name: vc.ns_name.clone()
+            name: vc.name.clone()
+            is_dynamic: vc.is_dynamic
+            is_macro: vc.is_macro
+            is_private: vc.is_private
+            meta_val: meta_rel
+        })
+    }
+
+    // Relocate all reachable FnProtos.
+    let rel_protos: Vec<jolt.vm.bytecode.FnProto> = Vec.with_capacity(captured_pids.len())
+    for i in 0..captured_pids.len() {
+        let orig_pid = captured_pids[i]
+        let orig = vm.protos[orig_pid.to_u64()]
+        let new_code = rewrite_code_encode(vm, mut tab, proto_map, orig.code.view_of())?
+
+        let new_consts: Vec<jolt.vm.value.JVal> = Vec.with_capacity(orig.consts.len())
+        for c in orig.consts {
+            new_consts.push(relocate_jval_encode(mut tab, vm, c)?)
+        }
+
+        let new_arities: Vec<jolt.vm.bytecode.FnArity> = Vec.with_capacity(orig.arities.len())
+        for ar in orig.arities { new_arities.push(ar) }
+
+        let new_upvalues: Vec<jolt.vm.bytecode.UpvalueSpec> = Vec.with_capacity(orig.upvalues.len())
+        for uv in orig.upvalues { new_upvalues.push(uv) }
+
+        let new_switches: Vec<jolt.vm.bytecode.SwitchTableEntry> = Vec.with_capacity(orig.switches.len())
+        for j in 0..orig.switches.len() {
+            let sw = orig.switches[j]
+            let skeys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sw.keys.len())
+            for k in sw.keys {
+                skeys.push(relocate_jval_encode(mut tab, vm, k)?)
+            }
+            let stargets: Vec<u32> = Vec.with_capacity(sw.targets.len())
+            for t in sw.targets { stargets.push(t) }
+            let sdense: Vec<u32> = Vec.with_capacity(sw.dense_targets.len())
+            for t in sw.dense_targets { sdense.push(t) }
+            new_switches.push(jolt.vm.bytecode.SwitchTableEntry {
+                keys: move skeys
+                targets: move stargets
+                default_pc: sw.default_pc
+                is_int_dense: sw.is_int_dense
+                min_int: sw.min_int
+                dense_targets: move sdense
+            })
+        }
+
+        let new_handlers: Vec<jolt.vm.bytecode.HandlerSpec> = Vec.with_capacity(orig.handlers.len())
+        for h in orig.handlers {
+            let cc = relocate_jval_encode(mut tab, vm, h.catch_class)?
+            new_handlers.push(jolt.vm.bytecode.HandlerSpec {
+                catch_class: cc
+                catch_pc: h.catch_pc
+                finally_pc: h.finally_pc
+                exc_reg: h.exc_reg
+                has_catch: h.has_catch
+                has_finally: h.has_finally
+            })
+        }
+
+        let new_lines: Vec<u32> = Vec.with_capacity(orig.line_table.len())
+        for l in orig.line_table { new_lines.push(l) }
+
+        rel_protos.push(jolt.vm.bytecode.FnProto {
+            id: i.to_u32()
+            name: orig.name.clone()
+            ns_name: orig.ns_name.clone()
+            arities: move new_arities
+            max_regs: orig.max_regs
+            code: move new_code
+            consts: move new_consts
+            upvalues: move new_upvalues
+            switches: move new_switches
+            handlers: move new_handlers
+            line_table: move new_lines
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled: orig.jit_disabled
+        })
+    }
+
+    let sec_ns = encode_ns_spec(ns_spec)
+    let sec_vars = encode_def_vars(def_vars)
+    let sec_sym = encode_symtab(tab)
+    let sec_objs = encode_const_objs(tab.const_objs)
+    let sec_protos = encode_protos(entry_indices, rel_protos)
+
+    let payload = std.bytes.Bytes.with_capacity(
+        sec_ns.len() + sec_vars.len() + sec_sym.len() + sec_objs.len() + sec_protos.len() + 64
+    )
+    push_section(mut payload, SEC_NS_SPEC, sec_ns.view_of())
+    push_section(mut payload, SEC_DEF_VARS, sec_vars.view_of())
+    push_section(mut payload, SEC_SYMTAB, sec_sym.view_of())
+    push_section(mut payload, SEC_CONST_OBJS, sec_objs.view_of())
+    push_section(mut payload, SEC_PROTOS, sec_protos.view_of())
+
+    let payload_bytes = payload.view_of()
+    let checksum = jolt.vm.image.fnv1a_64(payload_bytes)
+
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE + payload_bytes.len())
+    out.push_byte('J')
+    out.push_byte('B')
+    out.push_byte('C')
+    out.push_byte('1')
+    out.push_u32_le(CACHE_FORMAT_VERSION)
+    out.push_u32_le(jolt.vm.image.OPCODE_VERSION)
+    out.push_u32_le(jolt.vm.image.VALUE_LAYOUT_VERSION)
+    out.push_u32_le(jolt.vm.image.HEAP_SCHEMA_VERSION)
+    out.push_u32_le(jolt.vm.image.HOST_ABI_VERSION)
+    out.push_u64_le(source_hash)
+    out.push_u64_le(dep_macro_hash)
+    out.push_u64_le(payload_bytes.len())
+    out.push_u64_le(checksum)
+    out.push_bytes(payload_bytes)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+// ============================================================================
+// Section decoders & strict validation
+// ============================================================================
+
+priv fn decode_ns_spec(sec: [u8]) -> Result<CachedNsSpec, str> {
+    let at: u64 = 0
+    let name = read_str(sec, mut at, "ns_spec.name")?
+    let doc = read_opt_str(sec, mut at, "ns_spec.doc")?
+    let n_reqs = read_u32(sec, mut at, "ns_spec.requires.len")?.to_u64()
+    if n_reqs > (sec.len() - at) / 4 {
+        return .Err("truncated ns_spec.requires")
+    }
+    let reqs: Vec<CachedRequireSpec> = Vec.with_capacity(n_reqs)
+    for _ in 0..n_reqs {
+        let rns = read_str(sec, mut at, "req.ns_name")?
+        let alias = read_opt_str(sec, mut at, "req.alias")?
+        let as_alias = read_opt_str(sec, mut at, "req.as_alias")?
+        let refers = read_str_vec(sec, mut at, "req.refers")?
+        let refer_macros = read_str_vec(sec, mut at, "req.refer_macros")?
+        let refer_all = read_bool(sec, mut at, "req.refer_all")?
+        let excludes = read_str_vec(sec, mut at, "req.excludes")?
+        let rename = read_str_str_map(sec, mut at, "req.rename")?
+        let reload = read_bool(sec, mut at, "req.reload")?
+        let reload_all = read_bool(sec, mut at, "req.reload_all")?
+        reqs.push(CachedRequireSpec {
+            ns_name: move rns
+            alias: move alias
+            as_alias: move as_alias
+            refers: move refers
+            refer_macros: move refer_macros
+            refer_all
+            excludes: move excludes
+            rename: move rename
+            reload
+            reload_all
+        })
+    }
+    let rc_excl = read_str_vec(sec, mut at, "ns_spec.refer_clojure_excludes")?
+    let rc_ren = read_str_str_map(sec, mut at, "ns_spec.refer_clojure_renames")?
+    let n_imps = read_u32(sec, mut at, "ns_spec.imports.len")?.to_u64()
+    if n_imps > (sec.len() - at) / 8 {
+        return .Err("truncated ns_spec.imports")
+    }
+    let imps: Vec<jolt.comp.expander.ImportSpec> = Vec.with_capacity(n_imps)
+    for _ in 0..n_imps {
+        let pkg = read_str(sec, mut at, "imp.pkg")?
+        let cls = read_str(sec, mut at, "imp.class_name")?
+        imps.push(jolt.comp.expander.ImportSpec { pkg: move pkg, class_name: move cls })
+    }
+    let has_defmacro = read_bool(sec, mut at, "ns_spec.has_defmacro")?
+    let has_top_level_require = read_bool(sec, mut at, "ns_spec.has_top_level_require")?
+    let form_count = read_u64(sec, mut at, "ns_spec.form_count")?
+    if at != sec.len() {
+        return .Err("trailing bytes in JBC1 ns_spec section")
+    }
+    .Ok(CachedNsSpec {
+        name: move name
+        doc: move doc
+        r#requires: move reqs
+        refer_clojure_excludes: move rc_excl
+        refer_clojure_renames: move rc_ren
+        imports: move imps
+        has_defmacro
+        has_top_level_require
+        form_count
+    })
+}
+
+priv fn decode_def_vars(sec: [u8]) -> Result<Vec<CachedVarDecl>, str> {
+    let at: u64 = 0
+    let n = read_u32(sec, mut at, "def_vars.len")?.to_u64()
+    if n > (sec.len() - at) / 9 {
+        return .Err("truncated def_vars section")
+    }
+    let out: Vec<CachedVarDecl> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let ns_name = read_str(sec, mut at, "def_var.ns_name")?
+        let name = read_str(sec, mut at, "def_var.name")?
+        let flags = read_u8(sec, mut at, "def_var.flags")?
+        if (flags & 0xf8u8) != 0u8 {
+            return .Err("invalid def_var flags $flags in JBC1")
+        }
+        let meta_val = read_jval(sec, mut at, "def_var.meta_val")?
+        out.push(CachedVarDecl {
+            ns_name: move ns_name
+            name: move name
+            is_dynamic: (flags & 1u8) != 0u8
+            is_macro: (flags & 2u8) != 0u8
+            is_private: (flags & 4u8) != 0u8
+            meta_val
+        })
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in JBC1 def_vars section")
+    }
+    .Ok(move out)
+}
+
+priv struct DecodedSymTab {
+    var_refs: Vec<(str, str)>
+    host_fn_refs: Vec<str>
+    kw_refs: Vec<(Option<str>, str)>
+    sym_spelling_refs: Vec<(Option<str>, str)>
+    str_refs: Vec<str>
+    class_refs: Vec<CachedClassRef>
+}
+
+priv fn decode_symtab(sec: [u8]) -> Result<DecodedSymTab, str> {
+    let at: u64 = 0
+    let nv = read_u32(sec, mut at, "symtab.vars.len")?.to_u64()
+    if nv > (sec.len() - at) / 8 {
+        return .Err("truncated symtab.vars")
+    }
+    let var_refs: Vec<(str, str)> = Vec.with_capacity(nv)
+    for _ in 0..nv {
+        let vns = read_str(sec, mut at, "symtab.var.ns")?
+        let vnm = read_str(sec, mut at, "symtab.var.name")?
+        var_refs.push((move vns, move vnm))
+    }
+    let host_fn_refs = read_str_vec(sec, mut at, "symtab.host_fns")?
+    let nkw = read_u32(sec, mut at, "symtab.kws.len")?.to_u64()
+    if nkw > (sec.len() - at) / 5 {
+        return .Err("truncated symtab.kws")
+    }
+    let kw_refs: Vec<(Option<str>, str)> = Vec.with_capacity(nkw)
+    for _ in 0..nkw {
+        let kns = read_opt_str(sec, mut at, "symtab.kw.ns")?
+        let knm = read_str(sec, mut at, "symtab.kw.name")?
+        kw_refs.push((move kns, move knm))
+    }
+    let nsym = read_u32(sec, mut at, "symtab.syms.len")?.to_u64()
+    if nsym > (sec.len() - at) / 5 {
+        return .Err("truncated symtab.syms")
+    }
+    let sym_spelling_refs: Vec<(Option<str>, str)> = Vec.with_capacity(nsym)
+    for _ in 0..nsym {
+        let sns = read_opt_str(sec, mut at, "symtab.sym.ns")?
+        let snm = read_str(sec, mut at, "symtab.sym.name")?
+        sym_spelling_refs.push((move sns, move snm))
+    }
+    let str_refs = read_str_vec(sec, mut at, "symtab.strs")?
+    let ncls = read_u32(sec, mut at, "symtab.classes.len")?.to_u64()
+    if ncls > (sec.len() - at) / 9 {
+        return .Err("truncated symtab.classes")
+    }
+    let class_refs: Vec<CachedClassRef> = Vec.with_capacity(ncls)
+    for _ in 0..ncls {
+        let is_builtin = read_bool(sec, mut at, "symtab.class.is_builtin")?
+        let class_id = read_u32(sec, mut at, "symtab.class.class_id")?
+        let type_key = read_str(sec, mut at, "symtab.class.type_key")?
+        class_refs.push(CachedClassRef { is_builtin, class_id, type_key: move type_key })
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in JBC1 symtab section")
+    }
+    .Ok(DecodedSymTab {
+        var_refs: move var_refs
+        host_fn_refs: move host_fn_refs
+        kw_refs: move kw_refs
+        sym_spelling_refs: move sym_spelling_refs
+        str_refs: move str_refs
+        class_refs: move class_refs
+    })
+}
+
+priv fn decode_const_objs(sec: [u8]) -> Result<Vec<CachedConstObj>, str> {
+    let at: u64 = 0
+    let n = read_u32(sec, mut at, "const_objs.len")?.to_u64()
+    if n > (sec.len() - at) {
+        return .Err("truncated const_objs section")
+    }
+    let out: Vec<CachedConstObj> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let tag = read_u8(sec, mut at, "const_obj.tag")?
+        let obj: CachedConstObj = match tag {
+            COBJ_LONG64 => .Long64(read_i64(sec, mut at, "const_obj.Long64")?)
+            COBJ_RAW_DOUBLE => {
+                let bits = read_u64(sec, mut at, "const_obj.RawDouble.bits")?
+                let boxed = read_bool(sec, mut at, "const_obj.RawDouble.boxed")?
+                .RawDouble { bits, boxed }
+            }
+            COBJ_BIGINT => {
+                let negative = read_bool(sec, mut at, "const_obj.BigInt.neg")?
+                let limbs = read_u16_vec(sec, mut at, "const_obj.BigInt.limbs")?
+                .BigInt { negative, limbs: move limbs }
+            }
+            COBJ_RATIO => {
+                let num = read_jval(sec, mut at, "const_obj.Ratio.num")?
+                let den = read_jval(sec, mut at, "const_obj.Ratio.den")?
+                .Ratio { num, den }
+            }
+            COBJ_BIGDECIMAL => {
+                let unscaled = read_jval(sec, mut at, "const_obj.BigDecimal.unscaled")?
+                let scale = read_i32(sec, mut at, "const_obj.BigDecimal.scale")?
+                .BigDecimal { unscaled, scale }
+            }
+            COBJ_SYMBOL => {
+                let spelling_idx = read_u32(sec, mut at, "const_obj.Symbol.spelling")?
+                let meta = read_jval(sec, mut at, "const_obj.Symbol.meta")?
+                .Symbol { spelling_idx, meta }
+            }
+            COBJ_EMPTY_LIST => {
+                let meta = read_jval(sec, mut at, "const_obj.EmptyList.meta")?
+                .EmptyList { meta }
+            }
+            COBJ_LIST => {
+                let first = read_jval(sec, mut at, "const_obj.List.first")?
+                let rest = read_jval(sec, mut at, "const_obj.List.rest")?
+                let count = read_u32(sec, mut at, "const_obj.List.count")?
+                let meta = read_jval(sec, mut at, "const_obj.List.meta")?
+                .List { first, rest, count, meta }
+            }
+            COBJ_CONS => {
+                let first = read_jval(sec, mut at, "const_obj.Cons.first")?
+                let more = read_jval(sec, mut at, "const_obj.Cons.more")?
+                let meta = read_jval(sec, mut at, "const_obj.Cons.meta")?
+                .Cons { first, more, meta }
+            }
+            COBJ_VECTOR => {
+                let items = read_jval_vec(sec, mut at, "const_obj.Vector.items")?
+                let meta = read_jval(sec, mut at, "const_obj.Vector.meta")?
+                .Vector { items: move items, meta }
+            }
+            COBJ_SUBVEC => {
+                let vec_val = read_jval(sec, mut at, "const_obj.SubVec.vec")?
+                let start = read_u32(sec, mut at, "const_obj.SubVec.start")?
+                let end = read_u32(sec, mut at, "const_obj.SubVec.end")?
+                let meta = read_jval(sec, mut at, "const_obj.SubVec.meta")?
+                .SubVec { vec_val, start, end, meta }
+            }
+            COBJ_MAP => {
+                let pairs = read_jval_pair_vec(sec, mut at, "const_obj.Map.pairs")?
+                let meta = read_jval(sec, mut at, "const_obj.Map.meta")?
+                .Map { pairs: move pairs, meta }
+            }
+            COBJ_MAP_ENTRY => {
+                let key = read_jval(sec, mut at, "const_obj.MapEntry.key")?
+                let val = read_jval(sec, mut at, "const_obj.MapEntry.val")?
+                .MapEntry { key, val }
+            }
+            COBJ_SET => {
+                let items = read_jval_vec(sec, mut at, "const_obj.Set.items")?
+                let meta = read_jval(sec, mut at, "const_obj.Set.meta")?
+                .Set { items: move items, meta }
+            }
+            COBJ_REGEX => {
+                let pattern = read_str(sec, mut at, "const_obj.Regex.pattern")?
+                let compiled_id = read_u32(sec, mut at, "const_obj.Regex.compiled_id")?
+                .RegexObj { pattern: move pattern, compiled_id }
+            }
+            _ => return .Err("unknown JBC1 const_obj tag $tag")
+        }
+        out.push(move obj)
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in JBC1 const_objs section")
+    }
+    .Ok(move out)
+}
+
+priv fn decode_protos(sec: [u8]) -> Result<(Vec<u32>, Vec<jolt.vm.bytecode.FnProto>), str> {
+    let at: u64 = 0
+    let entry_indices = read_u32_vec(sec, mut at, "protos.entry_indices")?
+    let n = read_u32(sec, mut at, "protos.len")?.to_u64()
+    if n > (sec.len() - at) / 11 {
+        return .Err("truncated protos section")
+    }
+    let protos: Vec<jolt.vm.bytecode.FnProto> = Vec.with_capacity(n)
+    for i in 0..n {
+        let name = read_str(sec, mut at, "proto.name")?
+        let ns_name = read_str(sec, mut at, "proto.ns_name")?
+        let max_regs = read_u16(sec, mut at, "proto.max_regs")?
+        let jit_disabled = read_bool(sec, mut at, "proto.jit_disabled")?
+
+        let na = read_u32(sec, mut at, "proto.arities.len")?.to_u64()
+        if na > (sec.len() - at) / 9 {
+            return .Err("truncated proto.arities")
+        }
+        let arities: Vec<jolt.vm.bytecode.FnArity> = Vec.with_capacity(na)
+        for _ in 0..na {
+            let param_count = read_u16(sec, mut at, "arity.param_count")?
+            let is_variadic = read_bool(sec, mut at, "arity.is_variadic")?
+            let entry_pc = read_u32(sec, mut at, "arity.entry_pc")?
+            let amax_regs = read_u16(sec, mut at, "arity.max_regs")?
+            arities.push(jolt.vm.bytecode.FnArity { param_count, is_variadic, entry_pc, max_regs: amax_regs })
+        }
+
+        let code = read_u32_vec(sec, mut at, "proto.code")?
+        let consts = read_jval_vec(sec, mut at, "proto.consts")?
+
+        let nu = read_u32(sec, mut at, "proto.upvalues.len")?.to_u64()
+        if nu > (sec.len() - at) / 3 {
+            return .Err("truncated proto.upvalues")
+        }
+        let upvalues: Vec<jolt.vm.bytecode.UpvalueSpec> = Vec.with_capacity(nu)
+        for _ in 0..nu {
+            let is_local = read_bool(sec, mut at, "upvalue.is_local")?
+            let index = read_u16(sec, mut at, "upvalue.index")?
+            upvalues.push(jolt.vm.bytecode.UpvalueSpec { is_local, index })
+        }
+
+        let ns = read_u32(sec, mut at, "proto.switches.len")?.to_u64()
+        if ns > (sec.len() - at) / 21 {
+            return .Err("truncated proto.switches")
+        }
+        let switches: Vec<jolt.vm.bytecode.SwitchTableEntry> = Vec.with_capacity(ns)
+        for _ in 0..ns {
+            let keys = read_jval_vec(sec, mut at, "switch.keys")?
+            let targets = read_u32_vec(sec, mut at, "switch.targets")?
+            let default_pc = read_u32(sec, mut at, "switch.default_pc")?
+            let is_int_dense = read_bool(sec, mut at, "switch.is_int_dense")?
+            let min_int = read_i64(sec, mut at, "switch.min_int")?
+            let dense_targets = read_u32_vec(sec, mut at, "switch.dense_targets")?
+            switches.push(jolt.vm.bytecode.SwitchTableEntry {
+                keys: move keys
+                targets: move targets
+                default_pc
+                is_int_dense
+                min_int
+                dense_targets: move dense_targets
+            })
+        }
+
+        let nh = read_u32(sec, mut at, "proto.handlers.len")?.to_u64()
+        if nh > (sec.len() - at) / 19 {
+            return .Err("truncated proto.handlers")
+        }
+        let handlers: Vec<jolt.vm.bytecode.HandlerSpec> = Vec.with_capacity(nh)
+        for _ in 0..nh {
+            let catch_class = read_jval(sec, mut at, "handler.catch_class")?
+            let catch_pc = read_u32(sec, mut at, "handler.catch_pc")?
+            let finally_pc = read_u32(sec, mut at, "handler.finally_pc")?
+            let exc_reg = read_u16(sec, mut at, "handler.exc_reg")?
+            let flags = read_u8(sec, mut at, "handler.flags")?
+            if (flags & 0xfcu8) != 0u8 {
+                return .Err("invalid handler flags $flags in JBC1")
+            }
+            handlers.push(jolt.vm.bytecode.HandlerSpec {
+                catch_class
+                catch_pc
+                finally_pc
+                exc_reg
+                has_catch: (flags & 1u8) != 0u8
+                has_finally: (flags & 2u8) != 0u8
+            })
+        }
+
+        let line_table = read_u32_vec(sec, mut at, "proto.line_table")?
+        protos.push(jolt.vm.bytecode.FnProto {
+            id: i.to_u32()
+            name: move name
+            ns_name: move ns_name
+            arities: move arities
+            max_regs
+            code: move code
+            consts: move consts
+            upvalues: move upvalues
+            switches: move switches
+            handlers: move handlers
+            line_table: move line_table
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled
+        })
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in JBC1 protos section")
+    }
+    .Ok((move entry_indices, move protos))
+}
+
+@derive(Copy)
+priv struct LocalBounds {
+    var_len: u64
+    host_len: u64
+    kw_len: u64
+    sym_len: u64
+    str_len: u64
+    class_len: u64
+    obj_limit: u64
+}
+
+priv fn validate_local_jval(v: jolt.vm.value.JVal, b: LocalBounds, ctx: str) -> Result<(), str> {
+    if !jolt.vm.value.valid_encoding(v) {
+        return .Err("invalid JVal encoding in JBC1 $ctx: ${v.word}")
+    }
+    match jolt.vm.value.val_tag(v) {
+        .Double | .Fixnum | .Nil | .Bool | .Char | .Float32 | .Sentinel => .Ok(())
+        .Keyword => if v.as_keyword_id().to_u64() < b.kw_len { .Ok(()) } else { .Err("JBC1 keyword idx out of bounds in $ctx") }
+        .SymSpelling => if v.as_sym_spelling_id().to_u64() < b.sym_len { .Ok(()) } else { .Err("JBC1 sym_spelling idx out of bounds in $ctx") }
+        .String => if v.as_string_id().to_u64() < b.str_len { .Ok(()) } else { .Err("JBC1 string idx out of bounds in $ctx") }
+        .Var => if v.as_var_id().to_u64() < b.var_len { .Ok(()) } else { .Err("JBC1 var idx out of bounds in $ctx") }
+        .HostFn => if v.as_host_fn_id().to_u64() < b.host_len { .Ok(()) } else { .Err("JBC1 host_fn idx out of bounds in $ctx") }
+        .Class => if v.as_class_id().to_u64() < b.class_len { .Ok(()) } else { .Err("JBC1 class idx out of bounds in $ctx") }
+        .Obj => if v.as_obj_id().to_u64() < b.obj_limit { .Ok(()) } else { .Err("JBC1 obj idx out of bounds/cyclic in $ctx") }
+        .Invalid => .Err("invalid JVal tag in JBC1 $ctx")
+    }
+}
+
+pub fn decode_cached_ns(
+    bytes: [u8],
+    expected_source_hash: Option<u64>,
+    expected_dep_macro_hash: Option<u64>
+) -> Result<CachedNsEntry, str> {
+    if bytes.len() < HEADER_SIZE {
+        return .Err("JBC1 entry shorter than header")
+    }
+    if bytes[0] != 'J' || bytes[1] != 'B' || bytes[2] != 'C' || bytes[3] != '1' {
+        return .Err("invalid JBC1 magic bytes")
+    }
+    let fmt_ver = le_u32(bytes, 4)
+    let op_ver = le_u32(bytes, 8)
+    let val_ver = le_u32(bytes, 12)
+    let heap_ver = le_u32(bytes, 16)
+    let abi_ver = le_u32(bytes, 20)
+    if fmt_ver != CACHE_FORMAT_VERSION
+        || op_ver != jolt.vm.image.OPCODE_VERSION
+        || val_ver != jolt.vm.image.VALUE_LAYOUT_VERSION
+        || heap_ver != jolt.vm.image.HEAP_SCHEMA_VERSION
+        || abi_ver != jolt.vm.image.HOST_ABI_VERSION
+    {
+        return .Err("JBC1 version mismatch")
+    }
+    let source_hash = le_u64(bytes, 24)
+    let dep_macro_hash = le_u64(bytes, 32)
+    let payload_len = le_u64(bytes, 40)
+    let stored_checksum = le_u64(bytes, 48)
+    if bytes.len() - HEADER_SIZE != payload_len {
+        return .Err("JBC1 payload length mismatch")
+    }
+    let payload = bytes[HEADER_SIZE..(HEADER_SIZE + payload_len)]
+    let actual_checksum = jolt.vm.image.fnv1a_64(payload)
+    if actual_checksum != stored_checksum {
+        return .Err("JBC1 checksum mismatch")
+    }
+    if expected_source_hash is .Some(want_sh) {
+        if want_sh != source_hash {
+            return .Err("JBC1 source_hash mismatch")
+        }
+    }
+    if expected_dep_macro_hash is .Some(want_mh) {
+        if want_mh != dep_macro_hash {
+            return .Err("JBC1 dep_macro_hash mismatch")
+        }
+    }
+
+    let pat: u64 = 0
+    let (ns_s, ns_e) = next_section_slice(payload, mut pat, SEC_NS_SPEC, "ns_spec")?
+    let (dv_s, dv_e) = next_section_slice(payload, mut pat, SEC_DEF_VARS, "def_vars")?
+    let (st_s, st_e) = next_section_slice(payload, mut pat, SEC_SYMTAB, "symtab")?
+    let (co_s, co_e) = next_section_slice(payload, mut pat, SEC_CONST_OBJS, "const_objs")?
+    let (pr_s, pr_e) = next_section_slice(payload, mut pat, SEC_PROTOS, "protos")?
+    if pat != payload.len() {
+        return .Err("trailing bytes after final JBC1 section")
+    }
+
+    let ns_spec = decode_ns_spec(payload[ns_s..ns_e])?
+    let def_vars = decode_def_vars(payload[dv_s..dv_e])?
+    let symtab = decode_symtab(payload[st_s..st_e])?
+    let const_objs = decode_const_objs(payload[co_s..co_e])?
+    let (entry_proto_indices, protos) = decode_protos(payload[pr_s..pr_e])?
+
+    // Validate strict bounds and post-order acyclicity on const_objs.
+    for i in 0..const_objs.len() {
+        let b = LocalBounds {
+            var_len: symtab.var_refs.len()
+            host_len: symtab.host_fn_refs.len()
+            kw_len: symtab.kw_refs.len()
+            sym_len: symtab.sym_spelling_refs.len()
+            str_len: symtab.str_refs.len()
+            class_len: symtab.class_refs.len()
+            obj_limit: i
+        }
+        match const_objs[i] {
+            .Long64(_) | .RawDouble { .. } | .BigInt { .. } | .RegexObj { .. } => ()
+            .Ratio { num, den } => {
+                validate_local_jval(num, b, "Ratio.num")?
+                validate_local_jval(den, b, "Ratio.den")?
+            }
+            .BigDecimal { unscaled, .. } => validate_local_jval(unscaled, b, "BigDecimal.unscaled")?
+            .Symbol { spelling_idx, meta } => {
+                if spelling_idx.to_u64() >= b.sym_len {
+                    return .Err("JBC1 Symbol spelling_idx out of bounds")
+                }
+                validate_local_jval(meta, b, "Symbol.meta")?
+            }
+            .EmptyList { meta } => validate_local_jval(meta, b, "EmptyList.meta")?
+            .List { first, rest, meta, .. } => {
+                validate_local_jval(first, b, "List.first")?
+                validate_local_jval(rest, b, "List.rest")?
+                validate_local_jval(meta, b, "List.meta")?
+            }
+            .Cons { first, more, meta } => {
+                validate_local_jval(first, b, "Cons.first")?
+                validate_local_jval(more, b, "Cons.more")?
+                validate_local_jval(meta, b, "Cons.meta")?
+            }
+            .Vector { items, meta } => {
+                for item in items { validate_local_jval(item, b, "Vector.item")? }
+                validate_local_jval(meta, b, "Vector.meta")?
+            }
+            .SubVec { vec_val, meta, .. } => {
+                validate_local_jval(vec_val, b, "SubVec.vec")?
+                validate_local_jval(meta, b, "SubVec.meta")?
+            }
+            .Map { pairs, meta } => {
+                for pair in pairs {
+                    validate_local_jval(pair.0, b, "Map.key")?
+                    validate_local_jval(pair.1, b, "Map.val")?
+                }
+                validate_local_jval(meta, b, "Map.meta")?
+            }
+            .MapEntry { key, val } => {
+                validate_local_jval(key, b, "MapEntry.key")?
+                validate_local_jval(val, b, "MapEntry.val")?
+            }
+            .Set { items, meta } => {
+                for item in items { validate_local_jval(item, b, "Set.item")? }
+                validate_local_jval(meta, b, "Set.meta")?
+            }
+        }
+    }
+
+    let full_b = LocalBounds {
+        var_len: symtab.var_refs.len()
+        host_len: symtab.host_fn_refs.len()
+        kw_len: symtab.kw_refs.len()
+        sym_len: symtab.sym_spelling_refs.len()
+        str_len: symtab.str_refs.len()
+        class_len: symtab.class_refs.len()
+        obj_limit: const_objs.len()
+    }
+    for i in 0..def_vars.len() {
+        validate_local_jval(def_vars[i].meta_val, full_b, "def_var.meta_val")?
+    }
+    for idx in entry_proto_indices {
+        if idx.to_u64() >= protos.len() {
+            return .Err("JBC1 entry_proto_index $idx out of bounds")
+        }
+    }
+    for i in 0..protos.len() {
+        let p = protos[i]
+        for c in p.consts { validate_local_jval(c, full_b, "proto.const")? }
+        for j in 0..p.switches.len() {
+            for k in p.switches[j].keys { validate_local_jval(k, full_b, "switch.key")? }
+        }
+        for h in p.handlers { validate_local_jval(h.catch_class, full_b, "handler.catch_class")? }
+        jolt.vm.bytecode.verify_proto(p)?
+    }
+
+    .Ok(CachedNsEntry {
+        source_hash
+        dep_macro_hash
+        ns_spec: move ns_spec
+        def_vars: move def_vars
+        var_refs: move symtab.var_refs
+        host_fn_refs: move symtab.host_fn_refs
+        kw_refs: move symtab.kw_refs
+        sym_spelling_refs: move symtab.sym_spelling_refs
+        str_refs: move symtab.str_refs
+        class_refs: move symtab.class_refs
+        const_objs: move const_objs
+        protos: move protos
+        entry_proto_indices: move entry_proto_indices
+    })
+}
+
+// ============================================================================
+// Symbolically relocating installer (decode -> live VM)
+// ============================================================================
+
+priv fn relocate_jval_install(
+    v: jolt.vm.value.JVal,
+    kw_ids: [u32],
+    sym_ids: [u32],
+    str_vals: [jolt.vm.value.JVal],
+    var_ids: [u32],
+    host_ids: [u32],
+    class_ids: [u32],
+    obj_vals: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if !jolt.vm.value.valid_encoding(v) {
+        return .Err("invalid JVal encoding during JBC1 install")
+    }
+    match jolt.vm.value.val_tag(v) {
+        .Double | .Fixnum | .Nil | .Bool | .Char | .Float32 | .Sentinel => .Ok(v)
+        .Keyword => {
+            let idx = v.as_keyword_id().to_u64()
+            if idx >= kw_ids.len() { return .Err("JBC1 keyword idx out of bounds on install") }
+            .Ok(jolt.vm.value.JVal.keyword_id(kw_ids[idx]))
+        }
+        .SymSpelling => {
+            let idx = v.as_sym_spelling_id().to_u64()
+            if idx >= sym_ids.len() { return .Err("JBC1 sym_spelling idx out of bounds on install") }
+            .Ok(jolt.vm.value.JVal.sym_spelling_id(sym_ids[idx]))
+        }
+        .String => {
+            let idx = v.as_string_id().to_u64()
+            if idx >= str_vals.len() { return .Err("JBC1 string idx out of bounds on install") }
+            .Ok(str_vals[idx])
+        }
+        .Var => {
+            let idx = v.as_var_id().to_u64()
+            if idx >= var_ids.len() { return .Err("JBC1 var idx out of bounds on install") }
+            .Ok(jolt.vm.value.JVal.var_id(var_ids[idx]))
+        }
+        .HostFn => {
+            let idx = v.as_host_fn_id().to_u64()
+            if idx >= host_ids.len() { return .Err("JBC1 host_fn idx out of bounds on install") }
+            .Ok(jolt.vm.value.JVal.host_fn_id(host_ids[idx]))
+        }
+        .Class => {
+            let idx = v.as_class_id().to_u64()
+            if idx >= class_ids.len() { return .Err("JBC1 class idx out of bounds on install") }
+            .Ok(jolt.vm.value.JVal.class_id(class_ids[idx]))
+        }
+        .Obj => {
+            let idx = v.as_obj_id().to_u64()
+            if idx >= obj_vals.len() { return .Err("JBC1 obj idx out of bounds on install") }
+            .Ok(obj_vals[idx])
+        }
+        .Invalid => .Err("invalid JVal tag during JBC1 install")
+    }
+}
+
+priv fn rewrite_code_install(
+    src_code: [u32],
+    var_ids: [u32],
+    host_ids: [u32],
+    kw_ids: [u32],
+    base_proto_id: u32,
+    proto_count: u64,
+    base_get_var_ic: u64,
+    mut staged_get_var_ics: Vec<jolt.vm.bytecode.GetVarIC>,
+    base_call_direct_ic: u64,
+    mut staged_call_direct_ics: Vec<jolt.vm.bytecode.CallDirectIC>,
+    base_get_keyword_ic: u64,
+    mut staged_get_keyword_ics: Vec<jolt.vm.bytecode.GetKeywordIC>
+) -> Result<Vec<u32>, str> {
+    let out: Vec<u32> = Vec.with_capacity(src_code.len())
+    let pc: u64 = 0
+    while pc < src_code.len() {
+        let word = src_code[pc]
+        let op = jolt.vm.bytecode.dec_op(word)
+        match op {
+            jolt.vm.bytecode.OP_WIDE_CONST | jolt.vm.bytecode.OP_WIDE_JUMP | jolt.vm.bytecode.OP_WIDE_ARG => {
+                if pc + 2 > src_code.len() {
+                    return .Err("truncated 2-word wide instruction on JBC1 install")
+                }
+                out.push(word)
+                out.push(src_code[pc + 1])
+                pc += 2
+            }
+            jolt.vm.bytecode.OP_WIDE_REG => {
+                if pc + 3 > src_code.len() {
+                    return .Err("truncated OP_WIDE_REG on JBC1 install")
+                }
+                let inner = jolt.vm.bytecode.dec_a(word)
+                let w1 = src_code[pc + 1]
+                let w2 = src_code[pc + 2]
+                let wa = jolt.vm.bytecode.dec_u16_hi(w1)
+                let wb = jolt.vm.bytecode.dec_u16_lo(w1)
+                match inner {
+                    jolt.vm.bytecode.OP_GET_VAR | jolt.vm.bytecode.OP_SET_VAR
+                    | jolt.vm.bytecode.OP_DEF_VAR | jolt.vm.bytecode.OP_DEF_ONCE => {
+                        if w2.to_u64() >= var_ids.len() { return .Err("JBC1 wide var ref out of bounds") }
+                        out.push(word)
+                        out.push(w1)
+                        out.push(var_ids[w2.to_u64()])
+                    }
+                    jolt.vm.bytecode.OP_GET_VAR_IC => {
+                        if w2.to_u64() >= var_ids.len() { return .Err("JBC1 wide GET_VAR_IC var ref out of bounds") }
+                        let vid = var_ids[w2.to_u64()]
+                        let slot = base_get_var_ic + staged_get_var_ics.len()
+                        if slot <= 65535 {
+                            staged_get_var_ics.push(jolt.vm.bytecode.GetVarIC {
+                                var_id: vid
+                                root_version: 0
+                                cached_val: jolt.vm.value.JVal.unbound()
+                            })
+                            out.push(word)
+                            out.push(w1)
+                            out.push(slot.to_u32())
+                        } else {
+                            let new_w0 = jolt.vm.bytecode.enc_abc(
+                                jolt.vm.bytecode.OP_WIDE_REG,
+                                jolt.vm.bytecode.OP_GET_VAR,
+                                jolt.vm.bytecode.dec_b(word),
+                                0u8
+                            )
+                            out.push(new_w0)
+                            out.push(w1)
+                            out.push(vid)
+                        }
+                    }
+                    jolt.vm.bytecode.OP_CALL_DIRECT_IC => {
+                        if wb.to_u64() >= var_ids.len() { return .Err("JBC1 wide CALL_DIRECT_IC var ref out of bounds") }
+                        let vid = var_ids[wb.to_u64()]
+                        let slot = base_call_direct_ic + staged_call_direct_ics.len()
+                        if slot > 65535 {
+                            return .Err("JBC1 CallDirectIC table overflow")
+                        }
+                        staged_call_direct_ics.push(jolt.vm.bytecode.CallDirectIC {
+                            var_id: vid
+                            root_version: 0
+                            callee: jolt.vm.value.JVal.unbound()
+                        })
+                        out.push(word)
+                        out.push(jolt.vm.bytecode.enc_u16_pair(wa, slot.to_u16()))
+                        out.push(w2)
+                    }
+                    jolt.vm.bytecode.OP_GET_KEYWORD_IC => {
+                        if w2.to_u64() >= kw_ids.len() { return .Err("JBC1 wide GET_KEYWORD_IC kw ref out of bounds") }
+                        let kw_id = kw_ids[w2.to_u64()]
+                        let slot = base_get_keyword_ic + staged_get_keyword_ics.len()
+                        if slot > 65535 {
+                            return .Err("JBC1 GetKeywordIC table overflow")
+                        }
+                        staged_get_keyword_ics.push(jolt.vm.bytecode.GetKeywordIC {
+                            kw_id
+                            type_id: jolt.vm.value.NO_ID
+                            field_idx: 0u16
+                        })
+                        out.push(word)
+                        out.push(w1)
+                        out.push(slot.to_u32())
+                    }
+                    jolt.vm.bytecode.OP_MAKE_CLOSURE => {
+                        if w2.to_u64() >= proto_count { return .Err("JBC1 wide MAKE_CLOSURE proto out of bounds") }
+                        out.push(word)
+                        out.push(w1)
+                        out.push(base_proto_id + w2)
+                    }
+                    jolt.vm.bytecode.OP_CALL_HOST | jolt.vm.bytecode.OP_NEW_INSTANCE
+                    | jolt.vm.bytecode.OP_INVOKE_STATIC | jolt.vm.bytecode.OP_INVOKE_METHOD_IC => {
+                        if wb.to_u64() >= host_ids.len() { return .Err("JBC1 wide host ref out of bounds") }
+                        let hid = host_ids[wb.to_u64()]
+                        if hid > 65535u32 { return .Err("JBC1 host_fn id overflow for wide op") }
+                        out.push(word)
+                        out.push(jolt.vm.bytecode.enc_u16_pair(wa, hid.to_u16()))
+                        out.push(w2)
+                    }
+                    _ => {
+                        out.push(word)
+                        out.push(w1)
+                        out.push(w2)
+                    }
+                }
+                pc += 3
+            }
+            jolt.vm.bytecode.OP_GET_VAR | jolt.vm.bytecode.OP_SET_VAR
+            | jolt.vm.bytecode.OP_DEF_VAR | jolt.vm.bytecode.OP_DEF_ONCE => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let idx = jolt.vm.bytecode.dec_bx(word).to_u64()
+                if idx >= var_ids.len() { return .Err("JBC1 var ref out of bounds") }
+                let vid = var_ids[idx]
+                if vid > 65535u32 { return .Err("JBC1 var_id $vid exceeds narrow ABx limit") }
+                out.push(jolt.vm.bytecode.enc_abx(op, a, vid.to_u16()))
+                pc += 1
+            }
+            jolt.vm.bytecode.OP_GET_VAR_IC => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let idx = jolt.vm.bytecode.dec_bx(word).to_u64()
+                if idx >= var_ids.len() { return .Err("JBC1 GET_VAR_IC var ref out of bounds") }
+                let vid = var_ids[idx]
+                let slot = base_get_var_ic + staged_get_var_ics.len()
+                if slot <= 65535 {
+                    staged_get_var_ics.push(jolt.vm.bytecode.GetVarIC {
+                        var_id: vid
+                        root_version: 0
+                        cached_val: jolt.vm.value.JVal.unbound()
+                    })
+                    out.push(jolt.vm.bytecode.enc_abx(op, a, slot.to_u16()))
+                } else if vid <= 65535u32 {
+                    out.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, a, vid.to_u16()))
+                } else {
+                    return .Err("JBC1 GetVarIC table full and var_id $vid exceeds narrow ABx limit")
+                }
+                pc += 1
+            }
+            jolt.vm.bytecode.OP_CALL_DIRECT_IC => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let idx = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word)
+                if idx >= var_ids.len() { return .Err("JBC1 CALL_DIRECT_IC var ref out of bounds") }
+                let vid = var_ids[idx]
+                let slot = base_call_direct_ic + staged_call_direct_ics.len()
+                if slot > 255 {
+                    return .Err("JBC1 CallDirectIC table exceeds narrow ABC limit")
+                }
+                staged_call_direct_ics.push(jolt.vm.bytecode.CallDirectIC {
+                    var_id: vid
+                    root_version: 0
+                    callee: jolt.vm.value.JVal.unbound()
+                })
+                out.push(jolt.vm.bytecode.enc_abc(op, a, slot.to_u8(), c))
+                pc += 1
+            }
+            jolt.vm.bytecode.OP_GET_KEYWORD_IC => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let b = jolt.vm.bytecode.dec_b(word)
+                let idx = jolt.vm.bytecode.dec_c(word).to_u64()
+                if idx >= kw_ids.len() { return .Err("JBC1 GET_KEYWORD_IC kw ref out of bounds") }
+                let kw_id = kw_ids[idx]
+                let slot = base_get_keyword_ic + staged_get_keyword_ics.len()
+                if slot > 255 {
+                    return .Err("JBC1 GetKeywordIC table exceeds narrow ABC limit")
+                }
+                staged_get_keyword_ics.push(jolt.vm.bytecode.GetKeywordIC {
+                    kw_id
+                    type_id: jolt.vm.value.NO_ID
+                    field_idx: 0u16
+                })
+                out.push(jolt.vm.bytecode.enc_abc(op, a, b, slot.to_u8()))
+                pc += 1
+            }
+            jolt.vm.bytecode.OP_MAKE_CLOSURE => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let local_pid = jolt.vm.bytecode.dec_bx(word).to_u64()
+                if local_pid >= proto_count { return .Err("JBC1 MAKE_CLOSURE proto out of bounds") }
+                let real_pid = base_proto_id + local_pid.to_u32()
+                if real_pid > 65535u32 { return .Err("JBC1 proto_id $real_pid exceeds narrow ABx limit") }
+                out.push(jolt.vm.bytecode.enc_abx(op, a, real_pid.to_u16()))
+                pc += 1
+            }
+            jolt.vm.bytecode.OP_CALL_HOST | jolt.vm.bytecode.OP_NEW_INSTANCE
+            | jolt.vm.bytecode.OP_INVOKE_STATIC | jolt.vm.bytecode.OP_INVOKE_METHOD_IC => {
+                let a = jolt.vm.bytecode.dec_a(word)
+                let idx = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word)
+                if idx >= host_ids.len() { return .Err("JBC1 host ref out of bounds") }
+                let hid = host_ids[idx]
+                if hid > 255u32 { return .Err("JBC1 host_fn id $hid exceeds narrow ABC limit") }
+                out.push(jolt.vm.bytecode.enc_abc(op, a, hid.to_u8(), c))
+                pc += 1
+            }
+            _ => {
+                out.push(word)
+                pc += 1
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn install_cached_ns(
+    mut vm: jolt.vm.eval.Vm,
+    entry: CachedNsEntry
+) -> Result<Vec<u32>, str> {
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+
+    // 1. Validate & resolve ALL host fns before mutating vm.env / vm.protos.
+    let host_ids: Vec<u32> = Vec.with_capacity(entry.host_fn_refs.len())
+    for i in 0..entry.host_fn_refs.len() {
+        let hname = entry.host_fn_refs[i]
+        let .Some(hid) = vm.host_fn_by_name.get_view(hname) else {
+            return .Err("JBC1 references missing host fn: $hname")
+        }
+        host_ids.push(hid.to_owned())
+    }
+
+    // 2. Validate & resolve ALL classes before mutating vm.env / vm.protos.
+    let class_ids: Vec<u32> = Vec.with_capacity(entry.class_refs.len())
+    for i in 0..entry.class_refs.len() {
+        let cr = entry.class_refs[i]
+        if cr.is_builtin {
+            class_ids.push(cr.class_id)
+        } else {
+            let .Some(tid) = vm.env.type_by_name.get_view(cr.type_key) else {
+                return .Err("JBC1 references missing user type: ${cr.type_key}")
+            }
+            let tu = tid.to_owned().to_u64()
+            if tu >= vm.env.types.len() {
+                return .Err("JBC1 user type id out of bounds: ${cr.type_key}")
+            }
+            class_ids.push(vm.env.types[tu].class_id)
+        }
+    }
+
+    // 3. Validate that ALL external vars already exist BEFORE mutating vm.env.
+    let declared_set: Set<str> = Set.new()
+    for i in 0..entry.def_vars.len() {
+        let d = entry.def_vars[i]
+        let key = "${d.ns_name.len()}:${d.ns_name}/${d.name}"
+        let _ = declared_set.insert(move key)
+    }
+    let resolved_var_ids: Vec<u32> = Vec.with_capacity(entry.var_refs.len())
+    for i in 0..entry.var_refs.len() {
+        let vns = entry.var_refs[i].0
+        let vnm = entry.var_refs[i].1
+        let key = "${vns.len()}:$vns/$vnm"
+        if declared_set.contains(key) {
+            resolved_var_ids.push(jolt.vm.value.NO_ID)
+        } else {
+            let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, vns, vnm) else {
+                return .Err("JBC1 references missing external var: $vns/$vnm")
+            }
+            resolved_var_ids.push(vid)
+        }
+    }
+
+    // 4. Intern declared vars (without overwriting existing root/is_bound!).
+    let def_var_ids: Vec<u32> = Vec.with_capacity(entry.def_vars.len())
+    let def_var_map: Map<str, u32> = Map.new()
+    for i in 0..entry.def_vars.len() {
+        let d = entry.def_vars[i]
+        let vid = jolt.vm.var_ns.intern_var(mut vm.env, d.ns_name, d.name)
+        let key = "${d.ns_name.len()}:${d.ns_name}/${d.name}"
+        def_var_ids.push(vid)
+        def_var_map.insert(move key, vid)
+    }
+    for i in 0..entry.var_refs.len() {
+        if resolved_var_ids[i] == jolt.vm.value.NO_ID {
+            let vns = entry.var_refs[i].0
+            let vnm = entry.var_refs[i].1
+            let key = "${vns.len()}:$vns/$vnm"
+            let .Some(vid) = def_var_map.get_view(key) else {
+                return .Err("JBC1 internal var lookup failed for $vns/$vnm")
+            }
+            resolved_var_ids[i] = vid.to_owned()
+        }
+    }
+
+    // 5. Intern keywords, symbol spellings, and allocate strings.
+    let kw_ids: Vec<u32> = Vec.with_capacity(entry.kw_refs.len())
+    for i in 0..entry.kw_refs.len() {
+        let kns: Option<str> = match entry.kw_refs[i].0 { .Some(s) => .Some(s.clone()), .None => .None }
+        kw_ids.push(jolt.vm.intern.intern_keyword(mut vm.heap.intern.keywords, kns, entry.kw_refs[i].1))
+    }
+    let sym_ids: Vec<u32> = Vec.with_capacity(entry.sym_spelling_refs.len())
+    for i in 0..entry.sym_spelling_refs.len() {
+        let sns: Option<str> = match entry.sym_spelling_refs[i].0 { .Some(s) => .Some(s.clone()), .None => .None }
+        sym_ids.push(jolt.vm.intern.intern_sym_spelling(mut vm.heap.intern.sym_spellings, sns, entry.sym_spelling_refs[i].1))
+    }
+    let str_vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(entry.str_refs.len())
+    for i in 0..entry.str_refs.len() {
+        str_vals.push(jolt.vm.heap.alloc_string(mut vm.heap, entry.str_refs[i]))
+    }
+
+    // 6. Rebuild acyclic constant HeapObjs in post-order.
+    let obj_vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(entry.const_objs.len())
+    for i in 0..entry.const_objs.len() {
+        let rebuilt: jolt.vm.value.JVal = match entry.const_objs[i] {
+            .Long64(n) => jolt.vm.heap.alloc_obj(mut vm.heap, .Long64(n))
+            .RawDouble { bits, boxed } => jolt.vm.heap.alloc_obj(mut vm.heap, .RawDouble { bits, boxed })
+            .BigInt { negative, limbs } => {
+                let d: Vec<u16> = Vec.with_capacity(limbs.len())
+                for limb in limbs { d.push(limb) }
+                jolt.vm.heap.alloc_obj(mut vm.heap, .BigInt(bbp.vm.integer.BigInt { negative, d: move d }))
+            }
+            .Ratio { num, den } => {
+                let rn = relocate_jval_install(num, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                let rd = relocate_jval_install(den, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                jolt.vm.heap.alloc_obj(mut vm.heap, .Ratio { num: rn, den: rd })
+            }
+            .BigDecimal { unscaled, scale } => {
+                let ru = relocate_jval_install(unscaled, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                jolt.vm.heap.alloc_obj(mut vm.heap, .BigDecimal { unscaled: ru, scale })
+            }
+            .Symbol { spelling_idx, meta } => {
+                let sp_id = sym_ids[spelling_idx.to_u64()]
+                let rm = relocate_jval_install(meta, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                jolt.vm.heap.alloc_obj(mut vm.heap, .Symbol { spelling_id: sp_id, meta: rm })
+            }
+            .EmptyList { meta } => {
+                let rm = relocate_jval_install(meta, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                if rm.is_nil() {
+                    vm.heap.empty_list_val
+                } else {
+                    jolt.vm.heap.alloc_obj(mut vm.heap, .EmptyList { meta: rm })
+                }
+            }
+            .List { first, rest, count, meta } => {
+                let rf = relocate_jval_install(first, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                let rr = relocate_jval_install(rest, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                let rm = relocate_jval_install(meta, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                jolt.vm.heap.alloc_obj(mut vm.heap, .List { first: rf, rest: rr, count, meta: rm, hash_cache: 0, has_hash: false })
+            }
+            .Cons { first, more, meta } => {
+                let rf = relocate_jval_install(first, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                let rmr = relocate_jval_install(more, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                let rm = relocate_jval_install(meta, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                jolt.vm.heap.alloc_obj(mut vm.heap, .Cons { first: rf, more: rmr, meta: rm })
+            }
+            .Vector { items, meta } => {
+                let r_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+                for item in items {
+                    r_items.push(relocate_jval_install(item, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?)
+                }
+                let base_v = if r_items.is_empty() {
+                    vm.heap.empty_vec_val
+                } else {
+                    jolt.vm.ops.vec_from_slice(mut vm.heap, r_items)
+                }
+                let rm = relocate_jval_install(meta, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                if rm.is_nil() {
+                    base_v
+                } else {
+                    jolt.vm.ops.coll_with_meta(mut vm.heap, base_v, rm)?
+                }
+            }
+            .SubVec { vec_val, start, end, meta } => {
+                let rv = relocate_jval_install(vec_val, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                let rm = relocate_jval_install(meta, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                jolt.vm.heap.alloc_obj(mut vm.heap, .SubVec { vec_val: rv, start, end, meta: rm })
+            }
+            .Map { pairs, meta } => {
+                let r_pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(pairs.len())
+                for pair in pairs {
+                    let rk = relocate_jval_install(pair.0, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                    let rv = relocate_jval_install(pair.1, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                    r_pairs.push((rk, rv))
+                }
+                let base_m = if r_pairs.is_empty() {
+                    vm.heap.empty_map_val
+                } else {
+                    jolt.vm.ops.map_from_pairs(mut vm.heap, r_pairs)
+                }
+                let rm = relocate_jval_install(meta, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                if rm.is_nil() {
+                    base_m
+                } else {
+                    jolt.vm.ops.coll_with_meta(mut vm.heap, base_m, rm)?
+                }
+            }
+            .MapEntry { key, val } => {
+                let rk = relocate_jval_install(key, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                let rv = relocate_jval_install(val, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: rk, val: rv })
+            }
+            .Set { items, meta } => {
+                let r_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+                for item in items {
+                    r_items.push(relocate_jval_install(item, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?)
+                }
+                let base_s = if r_items.is_empty() {
+                    vm.heap.empty_set_val
+                } else {
+                    jolt.vm.ops.set_from_slice(mut vm.heap, r_items)
+                }
+                let rm = relocate_jval_install(meta, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+                if rm.is_nil() {
+                    base_s
+                } else {
+                    jolt.vm.ops.coll_with_meta(mut vm.heap, base_s, rm)?
+                }
+            }
+            .RegexObj { pattern, compiled_id } => {
+                jolt.vm.heap.alloc_obj(mut vm.heap, .RegexObj { pattern: pattern.clone(), compiled_id })
+            }
+        }
+        obj_vals.push(rebuilt)
+    }
+
+    // 7. Apply var flags and metadata (preserving root / is_bound for defonce!).
+    for i in 0..entry.def_vars.len() {
+        let d = entry.def_vars[i]
+        let vu = def_var_ids[i].to_u64()
+        if d.is_dynamic {
+            vm.env.vars[vu].is_dynamic = true
+        }
+        if d.is_macro {
+            vm.env.vars[vu].is_macro = true
+        }
+        if d.is_private {
+            vm.env.vars[vu].is_private = true
+        }
+        let rm = relocate_jval_install(d.meta_val, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+        if !rm.is_nil() {
+            vm.env.vars[vu].meta = rm
+        }
+    }
+
+    // 8. Stage relocated protos and IC entries, verifying EVERY proto before commit.
+    let base_proto_id = vm.protos.len().to_u32()
+    let base_get_var_ic = vm.ics.get_var.len()
+    let base_call_direct_ic = vm.ics.call_direct.len()
+    let base_get_keyword_ic = vm.ics.get_keyword.len()
+    let staged_get_var_ics: Vec<jolt.vm.bytecode.GetVarIC> = []
+    let staged_call_direct_ics: Vec<jolt.vm.bytecode.CallDirectIC> = []
+    let staged_get_keyword_ics: Vec<jolt.vm.bytecode.GetKeywordIC> = []
+    let relocated_protos: Vec<jolt.vm.bytecode.FnProto> = Vec.with_capacity(entry.protos.len())
+
+    for i in 0..entry.protos.len() {
+        let p = entry.protos[i]
+        let new_code = rewrite_code_install(
+            p.code.view_of(),
+            resolved_var_ids,
+            host_ids,
+            kw_ids,
+            base_proto_id,
+            entry.protos.len(),
+            base_get_var_ic,
+            mut staged_get_var_ics,
+            base_call_direct_ic,
+            mut staged_call_direct_ics,
+            base_get_keyword_ic,
+            mut staged_get_keyword_ics
+        )?
+
+        let new_consts: Vec<jolt.vm.value.JVal> = Vec.with_capacity(p.consts.len())
+        for c in p.consts {
+            new_consts.push(relocate_jval_install(c, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?)
+        }
+
+        let new_arities: Vec<jolt.vm.bytecode.FnArity> = Vec.with_capacity(p.arities.len())
+        for ar in p.arities { new_arities.push(ar) }
+
+        let new_upvalues: Vec<jolt.vm.bytecode.UpvalueSpec> = Vec.with_capacity(p.upvalues.len())
+        for uv in p.upvalues { new_upvalues.push(uv) }
+
+        let new_switches: Vec<jolt.vm.bytecode.SwitchTableEntry> = Vec.with_capacity(p.switches.len())
+        for j in 0..p.switches.len() {
+            let sw = p.switches[j]
+            let skeys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sw.keys.len())
+            for k in sw.keys {
+                skeys.push(relocate_jval_install(k, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?)
+            }
+            let stargets: Vec<u32> = Vec.with_capacity(sw.targets.len())
+            for t in sw.targets { stargets.push(t) }
+            let sdense: Vec<u32> = Vec.with_capacity(sw.dense_targets.len())
+            for t in sw.dense_targets { sdense.push(t) }
+            new_switches.push(jolt.vm.bytecode.SwitchTableEntry {
+                keys: move skeys
+                targets: move stargets
+                default_pc: sw.default_pc
+                is_int_dense: sw.is_int_dense
+                min_int: sw.min_int
+                dense_targets: move sdense
+            })
+        }
+
+        let new_handlers: Vec<jolt.vm.bytecode.HandlerSpec> = Vec.with_capacity(p.handlers.len())
+        for h in p.handlers {
+            let cc = relocate_jval_install(h.catch_class, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
+            new_handlers.push(jolt.vm.bytecode.HandlerSpec {
+                catch_class: cc
+                catch_pc: h.catch_pc
+                finally_pc: h.finally_pc
+                exc_reg: h.exc_reg
+                has_catch: h.has_catch
+                has_finally: h.has_finally
+            })
+        }
+
+        let new_lines: Vec<u32> = Vec.with_capacity(p.line_table.len())
+        for l in p.line_table { new_lines.push(l) }
+
+        let rp = jolt.vm.bytecode.FnProto {
+            id: base_proto_id + i.to_u32()
+            name: p.name.clone()
+            ns_name: p.ns_name.clone()
+            arities: move new_arities
+            max_regs: p.max_regs
+            code: move new_code
+            consts: move new_consts
+            upvalues: move new_upvalues
+            switches: move new_switches
+            handlers: move new_handlers
+            line_table: move new_lines
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled: p.jit_disabled
+        }
+        jolt.vm.bytecode.verify_proto(rp)?
+        relocated_protos.push(move rp)
+    }
+
+    // 9. Commit staged ICs & register protos.
+    for ic in staged_get_var_ics {
+        vm.ics.get_var.push(ic)
+    }
+    for ic in staged_call_direct_ics {
+        vm.ics.call_direct.push(ic)
+    }
+    for ic in staged_get_keyword_ics {
+        vm.ics.get_keyword.push(ic)
+    }
+    let idx: u64 = 0
+    while idx < relocated_protos.len() {
+        let placeholder = jolt.vm.bytecode.FnProto {
+            id: 0u32
+            name: ""
+            ns_name: ""
+            arities: []
+            max_regs: 0u16
+            code: []
+            consts: []
+            upvalues: []
+            switches: []
+            handlers: []
+            line_table: []
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled: true
+        }
+        let rp = std.mem.replace(mut relocated_protos[idx], move placeholder)
+        let _ = jolt.vm.eval.register_proto(mut vm, move rp)?
+        idx += 1
+    }
+
+    let entry_pids: Vec<u32> = Vec.with_capacity(entry.entry_proto_indices.len())
+    for lidx in entry.entry_proto_indices {
+        entry_pids.push(base_proto_id + lidx)
+    }
+    .Ok(move entry_pids)
+}
+
+// ============================================================================
+// Filesystem persistence helpers (atomic writes + corrupt-safe reads)
+// ============================================================================
+
+pub fn write_cache_entry(
+    cfg: CacheConfig,
+    ns_name: str,
+    source_hash: u64,
+    dep_macro_hash: u64,
+    bytes: [u8]
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !cfg.enabled || cfg.dir.is_empty() {
+        return .Err("JBC1 cache is disabled")
+    }
+    std.sys.Fs.make_dir_all(cfg.dir) catch {
+        err => return .Err("failed to create cache dir ${err.path}")
+    }
+    let key = cache_key(ns_name, source_hash, dep_macro_hash)
+    let path = cache_file_path(cfg, key)
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        err => return .Err("failed to write JBC1 cache ${err.path}")
+    }
+    if dep_macro_hash != 0u64 {
+        let ptr_path = source_ptr_path(cfg, ns_name, source_hash)
+        let ptr_buf = std.bytes.Bytes.with_capacity(8)
+        ptr_buf.push_u64_le(dep_macro_hash)
+        std.sys.Fs.write_atomic(ptr_path, ptr_buf.view_of()) catch {
+            err => return .Err("failed to write JBC1 ptr ${err.path}")
+        }
+    }
+    .Ok(move path)
+}
+
+pub fn read_cache_entry(
+    cfg: CacheConfig,
+    ns_name: str,
+    source_hash: u64,
+    dep_macro_hash: u64
+) -> Result<CachedNsEntry, str> needs { std.sys.Fs } {
+    if !cfg.enabled || cfg.dir.is_empty() {
+        return .Err("JBC1 cache is disabled")
+    }
+    let key = cache_key(ns_name, source_hash, dep_macro_hash)
+    let path = cache_file_path(cfg, key)
+    let bytes = std.sys.Fs.read(path) catch {
+        err => return .Err("failed to read JBC1 cache ${err.path}")
+    }
+    decode_cached_ns(bytes.view_of(), .Some(source_hash), .Some(dep_macro_hash))
+}
+
+pub fn try_read_cached_for_source(
+    cfg: CacheConfig,
+    ns_name: str,
+    source_hash: u64
+) -> Option<CachedNsEntry> needs { std.sys.Fs } {
+    if !cfg.enabled || cfg.dir.is_empty() {
+        return .None
+    }
+    if read_cache_entry(cfg, ns_name, source_hash, 0u64) is .Ok(entry) {
+        return .Some(move entry)
+    }
+    let ptr_path = source_ptr_path(cfg, ns_name, source_hash)
+    let ptr_bytes = std.sys.Fs.read(ptr_path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if ptr_bytes.len() != 8 {
+        return .None
+    }
+    let hint_dep_hash = le_u64(ptr_bytes.view_of(), 0)
+    match read_cache_entry(cfg, ns_name, source_hash, hint_dep_hash) {
+        .Ok(entry) => .Some(move entry)
+        .Err(_) => .None
+    }
+}
