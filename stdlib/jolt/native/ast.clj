@@ -25,6 +25,9 @@
 (def ^:dynamic *reads* nil)
 ;; key -> the result type its last fixpoint settled on, where a redo starts
 (def ^:dynamic *guesses* nil)
+;; whether vector literals are values: in a GPU kernel (jolt.gpu), which keeps
+;; each element in a variable of its own. A native region has none
+(def ^:dynamic *tuples* false)
 (defn- next-id [] (swap! *ids* inc))
 
 (def error-data
@@ -52,6 +55,16 @@
 (defn borrowed? [t] (and (vector? t) (contains? #{:ref :loan} (first t))))
 (defn array-type? [t] (or (owned? t) (borrowed? t)))
 (defn elem-type [t] (second t))
+;; [:ref e rank] is a borrowed array with a shape (a GPU kernel's ^floats [a n k]),
+;; taking an index per dimension; [:ref e] is flat and takes one
+(defn rank [t] (when (borrowed? t) (nth t 2 nil)))
+;; [:tuple t ...] is a vector literal's type: a fixed number of elements, each of
+;; its own type
+(defn tuple? [t] (and (vector? t) (= :tuple (first t))))
+(defn scalars
+  "How many numbers and booleans a value of type t holds."
+  [t]
+  (if (tuple? t) (reduce + (map scalars (rest t))) 1))
 (defn numeric? [t] (or (= t :long) (= t :double)))
 (defn byte-array-type? [t] (and (vector? t) (= :byte (second t))))
 (defn value-type
@@ -144,8 +157,25 @@
       (fail form (str what " binds plain symbols only (no destructuring), got " (pr-str n)))))
   (partition 2 v))
 
+(defn- unpack
+  "let's bindings with each vector pattern, [[x y] v], as a name for v and one
+  for each element."
+  [form bv]
+  (if-not (and *tuples* (vector? bv) (even? (count bv)) (some vector? (take-nth 2 bv)))
+    bv
+    (letfn [(pair [[n init]]
+              (if-not (vector? n)
+                [n init]
+                (let [v (gensym "v")]
+                  (when (some #(or (keyword? %) (= '& %)) n)
+                    (fail form (str "a pattern in a kernel's let names elements only, got " (pr-str n))))
+                  (into [v init]
+                        (mapcat (fn [k x] (pair [x (list 'clojure.core/nth v k)])) (range) n)))))]
+      (into [] (mapcat pair) (partition 2 bv)))))
+
 (defn- analyze-let [env [_ bv & body :as form] tail]
-  (let [[env bs] (reduce (fn [[env bs] [n init]]
+  (let [bv (unpack form bv)
+        [env bs] (reduce (fn [[env bs] [n init]]
                            (let [init (require-value! (analyze env init false))
                                  _ (when (= :unit (:type init))
                                      (fail form (str "let binding " n " has no value")))
@@ -251,6 +281,14 @@
               body (analyze-body env body true form)]
           (node :loop (:type body) form :loop-id loop-id :bindings bs :body body)))))
 
+(defn- passes?
+  "Whether a recur may pass a value of type t for a loop variable of type want:
+  the same, or a long where a double is wanted."
+  [want t]
+  (cond (= want t) true
+        (and (tuple? want) (tuple? t)) (and (= (count want) (count t)) (every? true? (map passes? (rest want) (rest t))))
+        :else (and (= want :double) (= :long t))))
+
 (defn- analyze-recur [env [_ & args :as form] tail]
   (let [lp (::loop env)]
     (when-not lp (fail form "recur outside a loop"))
@@ -260,7 +298,7 @@
     (let [args (mapv #(require-value! (analyze env % false)) args)]
       (doseq [[b a] (map vector (:bindings lp) args)]
         (let [want (:type (:init b))]
-          (when-not (or (never? a) (= want (:type a)) (and (= want :double) (= :long (:type a))))
+          (when-not (or (never? a) (passes? want (:type a)))
             (fail form (str "recur passes " (pr-str (:type a)) " for loop var " (:name b)
                             ", which its init made " (pr-str want)
                             (when (and (= want :long) (= :double (:type a)))
@@ -447,12 +485,106 @@
 
 (declare analyze-op)
 
+;; --- vector literals (GPU kernels) -------------------------------------------
+
+(def max-scalars
+  "The most numbers one vector literal may hold: each is a variable of the kernel."
+  256)
+
+(defn- analyze-tuple [env form]
+  (when (empty? form) (fail form "a kernel's vector cannot be empty"))
+  (let [xs (mapv #(require-value! (analyze env % false)) form)]
+    (doseq [x xs]
+      (when (or (= :unit (:type x)) (array-type? (:type x)))
+        (fail form (str "a kernel's vector holds numbers, booleans and vectors, got " (pr-str (:type x))))))
+    (or (stuck form xs)
+        (let [t (into [:tuple] (map :type) xs)]
+          (when (< max-scalars (scalars t))
+            (fail form (str "a kernel's vector holds at most " max-scalars " numbers, this one "
+                            (scalars t) "; put them in a buffer")))
+          (node :tuple t form :args xs)))))
+
+(defn- tuple-arg [form a what]
+  (when-not (tuple? (:type a))
+    (fail form (str what " takes a vector, got " (pr-str (:type a))
+                    (when (array-type? (:type a)) " (read a buffer with aget)"))))
+  a)
+
+(defn- element
+  "Element idx of vector v: a constant index picks a variable, any other compares
+  the index with each, so the elements must have one type."
+  [form v idx]
+  (let [ts (vec (rest (:type v)))]
+    (if (= :const (:op idx))
+      (do (when-not (< -1 (:val idx) (count ts))
+            (fail form (str "index " (:val idx) " is out of bounds for a vector of " (count ts))))
+          (node :tget (ts (:val idx)) form :args [v idx]))
+      (do (when-not (apply = ts)
+            (fail form "an index computed in the kernel needs a vector whose elements have one type"))
+          (node :tget (ts 0) form :args [v idx])))))
+
+(def ^:private tuple-ops '#{nth get get-in first second count})
+
+(defn- analyze-tuple-op [f args form]
+  (let [n (count args) arity (if ('#{nth get get-in} f) 2 1)
+        lit (fn [k] (node :const :long form :val k))]
+    (when-not (= arity n) (fail form (str f " takes " arity " argument(s) in a kernel, got " n)))
+    (let [v (tuple-arg form (args 0) (str f))]
+      (case f
+        nth (element form v (long-arg form (args 1) "nth's index"))
+        first (element form v (lit 0))
+        second (element form v (lit 1))
+        count (lit (dec (count (:type v))))
+        get (let [k (long-arg form (args 1) "get's index")]
+              (when-not (= :const (:op k)) (fail form "get takes a constant index in a kernel; use nth"))
+              (element form v k))
+        get-in (let [path (args 1)]
+                 (when-not (and (= :tuple (:op path)) (every? #(= :long (:type %)) (:args path)))
+                   (fail form "get-in takes a literal path of long indexes in a kernel"))
+                 (reduce #(element form (tuple-arg form %1 "get-in") %2) v (:args path)))))))
+
+(defn- expander-of
+  "What writes out a call of f, a function over small matrices
+  (jolt.gpu.matrix): (expander types names) answers a form over names, or a
+  string saying why the types will not do."
+  [env f]
+  (when (and *tuples* (symbol? f) (not (contains? env f)))
+    (when-let [v (resolve f)] (:jolt.native/expand (meta v)))))
+
+(defn- analyze-expanded [env expand f args form]
+  (let [names (mapv (fn [_] (gensym "a")) args)
+        bs (mapv (fn [n a] {:name n :id (next-id) :init a}) names args)
+        out (if (some (comp array-type? :type) args)
+              "in a kernel it takes numbers and vectors, not a buffer"
+              (expand (mapv :type args) names))]
+    (when (string? out) (fail form (str f ": " out)))
+    (let [body (analyze (reduce (fn [e {:keys [name id init]}] (assoc e name {:id id :type (:type init) :name name})) env bs)
+                        out false)]
+      (node :let (:type body) form :bindings bs :body body))))
+
 (defn- analyze-call [env [f & raw :as form]]
   ;; the head first: an unsupported call is the error, not its arguments
-  (when-not (or (builtins f) (math-fns f) (helper-of env f) (extern-of env f))
-    (fail form (str "not allowed in a native region: " (pr-str f))))
-  (let [args (mapv #(require-value! (analyze env % false)) raw)]
-    (or (stuck form args) (analyze-op env f args form))))
+  (let [tuple-op (and *tuples* (tuple-ops f))
+        expand (expander-of env f)]
+    (when-not (or (builtins f) (math-fns f) tuple-op expand (helper-of env f) (extern-of env f))
+      (fail form (str "not allowed in a native region: " (pr-str f))))
+    (let [args (mapv #(require-value! (analyze env % false)) raw)]
+      (cond (stuck form args) (stuck form args)
+            tuple-op (analyze-tuple-op f args form)
+            expand (analyze-expanded env expand f args form)
+            :else (analyze-op env f args form)))))
+
+(defn- indexes
+  "The index operands of an aget or aset, one per dimension of the array."
+  [form what arr idxs]
+  (arr-arg form arr what)
+  (let [r (or (rank (:type arr)) 1)]
+    (when-not (= r (count idxs))
+      (fail form (if (rank (:type arr))
+                   (str what " takes " r " index(es) into an array of " r " dimension(s), got " (count idxs))
+                   (str what " takes an array" (if (= what "aset") ", an index and a value" " and an index")))))
+    (doseq [i idxs] (long-arg form i (str what " index")))
+    (if (rank (:type arr)) {:args idxs} {:idx (first idxs)})))
 
 (defn- analyze-op
   "A call of f to analyzed args, each of which has a value."
@@ -534,18 +666,18 @@
       long (do (when-not (= 1 n) (fail form "long takes one argument"))
                (check-num form args "long")
                (prim :long :to-long))
-      aget (do (when-not (= 2 n) (fail form "aget takes an array and an index"))
-               (arr-arg form (args 0) "aget") (long-arg form (args 1) "aget index")
-               (node :aget (value-type (:type (args 0))) form :arr (args 0) :idx (args 1)))
-      aset (do (when-not (= 3 n) (fail form "aset takes an array, an index and a value"))
-               (arr-arg form (args 0) "aset") (long-arg form (args 1) "aset index")
+      aget (do (when (< n 2) (fail form "aget takes an array and an index"))
+               (merge (node :aget (value-type (:type (arr-arg form (args 0) "aget"))) form :arr (args 0))
+                      (indexes form "aget" (args 0) (subvec args 1))))
+      aset (do (when (< n 3) (fail form "aset takes an array, an index and a value"))
+               (indexes form "aset" (args 0) (subvec args 1 (dec n)))
                (when (byte-array-type? (:type (args 0)))
                  (fail form "a region reads a ^bytes parameter but cannot write it"))
-               (let [et (value-type (:type (args 0))) vt (:type (args 2))]
+               (let [et (value-type (:type (args 0))) vt (:type (peek args))]
                  (when-not (or (= et vt) (and (= et :double) (= vt :long)))
                    (fail form (str "aset stores " (pr-str et) " into this array, got " (pr-str vt)))))
-               (node :aset (value-type (:type (args 0))) form
-                     :arr (args 0) :idx (args 1) :val (args 2)))
+               (merge (node :aset (value-type (:type (args 0))) form :arr (args 0) :val (peek args))
+                      (indexes form "aset" (args 0) (subvec args 1 (dec n)))))
       alength (do (when-not (= 1 n) (fail form "alength takes an array"))
                   (arr-arg form (args 0) "alength")
                   (node :alength :long form :arr (args 0)))
@@ -610,7 +742,7 @@
   (cond
     (not (symbol? op)) op
     (= "clojure.core" (namespace op)) (symbol (name op))
-    (and (nil? (namespace op)) (not (clojure-specials op)) (or (builtins op) (special-heads op)))
+    (and (nil? (namespace op)) (not (clojure-specials op)) (or (builtins op) (tuple-ops op) (special-heads op)))
     (let [v (resolve op) own (when (var? v) (str (:ns (meta v))))]
       (if (or (nil? own) (= "clojure.core" own)) op (symbol own (str (:name (meta v))))))
     :else op))
@@ -670,6 +802,7 @@
                                     (reverse more)))
                     tail)
         (analyze-call env form)))
+    (and *tuples* (vector? form)) (analyze-tuple env form)
     :else (fail form (str "not allowed in a native region: " (pr-str form)))))
 
 (defn- called-instances

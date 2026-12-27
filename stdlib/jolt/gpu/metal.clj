@@ -97,7 +97,7 @@
                   (doseq [{:keys [pipeline offset buffers grid ndims]} items]
                     (send1 enc (sel "setComputePipelineState:") (:state pipeline))
                     (send-set-buffer enc set-buffer (:handle block) offset 0)
-                    (dorun (map-indexed (fn [i b] (send-set-buffer enc set-buffer (:handle b) 0 (inc i))) buffers))
+                    (dorun (map-indexed (fn [i b] (send-set-buffer enc set-buffer (:handle b) (:offset b 0) (inc i))) buffers))
                     (write-size! sizes grid)
                     (write-size! (+ sizes 24) (group-size pipeline grid ndims))
                     (send-dispatch enc (sel "dispatchThreads:threadsPerThreadgroup:") sizes (+ sizes 24))))

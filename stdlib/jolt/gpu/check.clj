@@ -19,8 +19,17 @@
     dimensions), 0 <= c < s; that maps distinct iterations to distinct cells.
     test/native/proofs/gpu-cells.smt2 proves it.
   - Such an access is in bounds when s * (the product of the extents) is at most
-    the array's length, which the caller checks once, before the dispatch."
-  (:require [jolt.native.ast :as ast]
+    the array's length, which the caller checks once, before the dispatch.
+
+  A parameter with a shape, ^floats [a n k], takes an index per dimension. Its
+  extents are long parameters (named here or by the caller) or constants, whose
+  values the buffer gives. Written, each of the kernel's indexes must have a
+  dimension of the array to itself, i or s * i + c with 0 <= c < s, the same in
+  every access; the other dimensions are free, since two iterations already
+  differ in that one. Each index is checked against its own extent, so the
+  range analysis needs no product to show it in bounds."
+  (:require [clojure.string]
+            [jolt.native.ast :as ast]
             [jolt.native.range :as ranges]))
 
 (def ^:private hint-types
@@ -56,16 +65,23 @@
                   [(assoc env id {:id id'}) (conj bs (assoc b :id id' :init init))]))))
           [env []] bindings))
 
+(defn- indexed
+  "An access's index, or its index per dimension, through f."
+  [node f]
+  (if (:args node) {:args (mapv f (:args node))} {:idx (f (:idx node))}))
+
 (defn- inline
   "node with every helper call replaced by the helper's body and every id made
   fresh, so each inlined copy has facts of its own. env: binding id -> {:id new}
   or {:array local-node}."
-  [node env {:keys [instances stack] :as ctx}]
+  [node env {:keys [instances stack extents] :as ctx}]
   (let [ctx (dissoc ctx :loop)
         go #(inline % env ctx)
         node (assoc node :id (fresh))]
     (case (:op node)
       :const node
+      :tuple (assoc node :args (mapv go (:args node)))
+      :tget (assoc node :args (mapv go (:args node)))
       :local (let [{:keys [id array]} (env (:binding node))]
                (if array (assoc array :id (fresh)) (assoc node :binding id)))
       :let (let [[env bs] (inline-bindings (:bindings node) env ctx)
@@ -78,9 +94,13 @@
                 (ast/fail (:form node) "a kernel's array cannot be a loop variable or an if's value"))
               (assoc node :test (go (:test node)) :then (go (:then node)) :else (go (:else node))))
       (:recur :prim :math) (assoc node :args (mapv go (:args node)))
-      :alength (assoc node :arr (go (:arr node)))
-      :aget (assoc node :arr (go (:arr node)) :idx (go (:idx node)))
-      :aset (assoc node :arr (go (:arr node)) :idx (go (:idx node)) :val (go (:val node)))
+      ;; as of an array of arrays: the first extent
+      :alength (let [arr (go (:arr node))]
+                 (if-let [exts (extents (:binding arr))]
+                   (assoc (first exts) :id (fresh))
+                   (assoc node :arr arr)))
+      :aget (merge node {:arr (go (:arr node))} (indexed node go))
+      :aset (merge node {:arr (go (:arr node))} (indexed node go) {:val (go (:val node))})
       :call (let [inst (instances (:instance node))
                   ;; an argument is evaluated in the caller's scope, all of them
                   ;; before any parameter is bound
@@ -180,10 +200,25 @@
                       (when (and r (empty? (dissoc r [])) (<= 0 c) (< c s)) [k s c]))))))
             forms))))
 
+(defn- own-axis
+  "[dim s c] where p is s * i + c, i being kernel index number dim and
+  0 <= c < s, or nil."
+  [p dims]
+  (when p
+    (let [c (get p [] 0) [[m s] & more] (seq (dissoc p []))
+          d (first (keep-indexed (fn [k {:keys [id]}] (when (= m [[:i id]]) k)) dims))]
+      (when (and d (nil? more) (<= 0 c) (< c s)) [d s c]))))
+
 (defn- accesses
-  "Every aget and aset under node with the linear form of its index."
+  "Every aget and aset under node with the linear form of its index, or of each
+  of its indexes (:axes)."
   [node env]
-  (let [kids (fn [ns env] (mapcat #(accesses % env) ns))]
+  (let [kids (fn [ns env] (mapcat #(accesses % env) ns))
+        access (fn [node] (merge {:node node :arr (:binding (:arr node))}
+                                 (if (:args node)
+                                   {:axes (mapv #(poly % env) (:args node))}
+                                   {:poly (poly (:idx node) env)})))
+        idxs (fn [node] (or (:args node) [(:idx node)]))]
     (case (:op node)
       :let (let [[env out] (reduce (fn [[e out] {:keys [id init]}]
                                      [(assoc e id (when (= :long (:type init)) (poly init e)))
@@ -194,11 +229,9 @@
                   (accesses (:body node) (reduce #(dissoc %1 (:id %2)) env (:bindings node))))
       :do (kids (conj (:statements node) (:ret node)) env)
       :if (kids [(:test node) (:then node) (:else node)] env)
-      (:recur :prim :math) (kids (:args node) env)
-      :aget (into [{:node node :arr (:binding (:arr node)) :poly (poly (:idx node) env)}]
-                  (accesses (:idx node) env))
-      :aset (into [{:node node :arr (:binding (:arr node)) :poly (poly (:idx node) env) :write true}]
-                  (kids [(:idx node) (:val node)] env))
+      (:recur :prim :math :tuple :tget) (kids (:args node) env)
+      :aget (into [(access node)] (kids (idxs node) env))
+      :aset (into [(assoc (access node) :write true)] (kids (conj (vec (idxs node)) (:val node)) env))
       [])))
 
 (defn- check-races!
@@ -226,6 +259,33 @@
                            (when-not write "; to read other cells, write to a second buffer")))))))
     (into {} (keep (fn [{:keys [node cell]}] (when cell [(:id node) (cell 1)]))) cells)))
 
+(defn- check-axes!
+  "check-races! for the arrays with a shape: every access to one the kernel
+  writes must give each of the kernel's indexes the same dimension of it, at the
+  same stride. Answers {node-id [own-axis per dimension]}."
+  [accs dims params]
+  (let [accs (mapv (fn [a] (assoc a :own (mapv #(own-axis % dims) (:axes a)))) accs)]
+    (doseq [[arr as] (group-by :arr accs) :when (some :write as)]
+      (let [nm (:name (first (filter #(= arr (:id %)) params)))
+            split (fn [as] (apply mapv (fn [& owns]
+                                         (let [ks (distinct (map #(when % (subvec % 0 2)) owns))]
+                                           (when-not (next ks) (first ks))))
+                                  (map :own as)))
+            missing (fn [as] (let [got (set (map first (remove nil? (split as))))]
+                               (seq (keep-indexed (fn [k d] (when-not (got k) (:name d))) dims))))]
+        (when (missing as)
+          ;; blame the first access that breaks the rule with those before it
+          (let [n (first (filter #(missing (take % as)) (range 1 (inc (count as)))))
+                {:keys [node write]} (nth as (dec n))]
+            (ast/fail (:form node)
+                      (str "this kernel writes " nm ", so " (clojure.string/join " and " (map :name dims))
+                           " must " (when (next dims) "each ") "be an index of it, alone or times a constant"
+                           " stride plus an offset below the stride, the same way in every access to it, or"
+                           " iterations running at the same time would race: this one does not do that for "
+                           (clojure.string/join " and " (missing (take n as)))
+                           (when-not write "; to read other cells, write to a second buffer")))))))
+    (into {} (map (fn [{:keys [node own]}] [(:id node) own])) accs)))
+
 ;; --- extents -------------------------------------------------------------------
 
 (defn- extent-ok? [node]
@@ -250,6 +310,41 @@
                               env (:bindings node)))
     :prim (into [(:prim node)] (map #(extent-code % pos env)) (:args node))))
 
+;; --- parameters ---------------------------------------------------------------
+
+(defn- param
+  "A parameter: ^long n, ^floats xs, or ^floats [a n k], an array with a shape."
+  [p]
+  (let [[nm & shape :as v] (if (vector? p) p [p])
+        t (delay (param-type (if (vector? p) (with-meta nm (meta p)) p)))]
+    (when-not (and (symbol? nm) (nil? (namespace nm)))
+      (ast/fail p "kernel parameters are plain symbols, or [name extent ...] for a buffer with a shape"))
+    (when (vector? p)
+      (when-not (and shape (every? #(or (and (symbol? %) (nil? (namespace %)))
+                                        (and (integer? %) (<= 1 % ranges/imax)))
+                                   shape))
+        (ast/fail p (str "the shape of " nm " is a name or a positive constant for each dimension")))
+      (when-not (vector? @t) (ast/fail p (str nm " has a shape, so it is ^floats, ^ints or ^longs"))))
+    {:name (with-meta nm nil) :id (fresh) :type (if (vector? p) (conj @t (count shape)) @t)
+     :shape (when (vector? p) (mapv #(cond (= '_ %) (gensym "_") (symbol? %) (with-meta % nil) :else %) shape))
+     ;; bounds the caller expects of a long: the guard checks them
+     :range (:jolt.gpu/range (meta p))}))
+
+(defn- dim-params
+  "A long parameter for each name in a shape that is not one already."
+  [ps]
+  (doseq [{:keys [name shape]} ps e shape]
+    (when-let [p (first (filter #(= e (:name %)) ps))]
+      (when-not (= :long (:type p))
+        (ast/fail e (str "the extent " e " of " name " names a parameter that is not a long")))))
+  (for [e (distinct (filter symbol? (mapcat :shape ps))) :when (not-any? #(= e (:name %)) ps)]
+    {:name e :id (fresh) :type :long}))
+
+(defn- dim-ranges
+  "What a buffer's extents are in, whoever passed them."
+  [extents]
+  (into {} (for [es (vals extents) e es :when (= :local (:op e))] [(:binding e) [0 ranges/imax]])))
+
 ;; --- the kernel -----------------------------------------------------------------
 
 (defn- own-facts
@@ -261,23 +356,32 @@
   "Analyze (kernel params ranges body...). Answers
   {:params [{:name :id :type}] :dims [{:id :lim :extent :code}] :body node
    :facts {node-id fact} :writes #{param-index}
+   :nargs how many parameters the caller passes
+   :shapes [[param-index [extent ...]]]
    :guard {:needs {param-index max-index} :rels [[param-index base k]]
-           :cells {param-index scale} :ranges {param-index [lo hi]}}},
-  the facts holding for a call the guard admits."
+           :cells {param-index scale} :ranges {param-index [lo hi]}
+           :axes #{[:lt base k extent] [:above hi extent] [:cell s dim extent]}}},
+  the facts holding for a call the guard admits. An extent is a constant or
+  [:p param-index]; the names a shape gives that are no parameter of the caller's
+  are parameters after them."
   [params ranges body form]
   (when-not (and (vector? ranges) (seq ranges) (even? (count ranges)) (<= (count ranges) 6)
                  (every? #(and (symbol? %) (nil? (namespace %))) (take-nth 2 ranges))
                  (apply distinct? (take-nth 2 ranges)))
     (ast/fail form "kernel takes its index ranges as [i n], [y h x w] or [z d y h x w]"))
   (when (empty? body) (ast/fail form "kernel has no body"))
-  (binding [ast/*ids* (atom 0) ast/*instances* (atom {}) ast/*guesses* (atom {})]
-    (let [ps (mapv (fn [p]
-                     (when-not (and (symbol? p) (nil? (namespace p)))
-                       (ast/fail p "kernel parameters are plain symbols"))
-                     {:name (with-meta p nil) :id (fresh) :type (param-type p)
-                      ;; bounds the caller expects of a long: the guard checks them
-                      :range (:jolt.gpu/range (meta p))})
-                   params)
+  (binding [ast/*ids* (atom 0) ast/*instances* (atom {}) ast/*guesses* (atom {}) ast/*tuples* true]
+    (let [given (mapv param params)
+          ps (into given (dim-params given))
+          by-name (into {} (map (juxt :name identity)) ps)
+          extents (into {} (keep (fn [{:keys [id shape]}]
+                                   (when shape
+                                     [id (mapv (fn [e]
+                                                 (if (symbol? e)
+                                                   {:op :local :type :long :form e :name e :binding (:id (by-name e))}
+                                                   {:op :const :type :long :form e :val e}))
+                                               shape)])))
+                        ps)
           _ (when-not (or (empty? ps) (apply distinct? (map :name ps)))
               (ast/fail form "kernel parameters must have different names"))
           ;; Metal binds 31 buffers, and the parameter block is one
@@ -291,7 +395,7 @@
           typed (ast/analyze env (nest dims body form) false)
           insts (into {} (map (juxt :iid identity)) (vals @ast/*instances*))
           tree (inline typed (into {} (map (fn [{:keys [id]}] [id {:id id}])) ps)
-                       {:instances insts :stack #{}})
+                       {:instances insts :stack #{} :extents extents})
           [ds inner] (peel tree (count dims))
           ds (mapv (fn [d [i _]] (assoc d :name i)) ds dims)
           pos (into {} (map-indexed (fn [k p] [(:id p) k])) ps)
@@ -303,25 +407,45 @@
           long-params (filter #(= :long (:type %)) ps)
           base (as-> (into {} (map (fn [p] [(:id p) {[[:p (:id p)]] 1}])) long-params) e
                  (reduce (fn [e d] (assoc e (:lim d) (poly (:extent d) e) (:id d) {[[:i (:id d)]] 1})) e ds))
-          cells (check-races! (accesses inner base) ds base ps)
+          accs (accesses inner base)
+          cells (check-races! (remove :axes accs) ds base ps)
+          owns (check-axes! (filter :axes accs) ds ps)
           ;; a parameter that is an extent is in 1..Integer/MAX_VALUE in any
           ;; dispatch there is
-          assume (into (into {} (keep (fn [{:keys [extent]}]
+          assume (into (into (dim-ranges extents) (keep (fn [{:keys [extent]}]
                                         (when (= :local (:op extent)) [(:binding extent) [1 ranges/imax]])))
                              ds)
                        (keep (fn [p] (when (:range p) [(:id p) (:range p)])))
                        ps)
-          {:keys [facts needs rels]} (ranges/analyze-fn ps tree assume)
+          {:keys [facts needs rels]} (binding [ranges/*extents* extents]
+                                       (ranges/analyze-fn ps tree assume))
+          ext (fn [e] (if (= :const (:op e)) (:val e) [:p (pos (:binding e))]))
+          ;; what puts each index of an access below its extent: nothing the
+          ;; caller need check, else that the dimension the index has to itself
+          ;; is long enough, else what the range analysis asks for
+          axes (into {} (keep (fn [{:keys [node arr] as :axes}]
+                                (when as
+                                  [(:id node)
+                                   (mapv (fn [e own fact]
+                                           (cond (= :static fact) fact
+                                                 own [:cell (own 1) (own 0) (ext e)]
+                                                 (= :lt (first fact)) (let [[_ [kind id] k] fact] [:lt [kind (pos id)] k (ext e)])
+                                                 fact (conj fact (ext e))))
+                                         (extents arr) (owns (:id node)) (:axes (facts (:id node))))])))
+                     accs)
           own? (set (keys cells))
           scales (reduce (fn [m {:keys [id arr]}]
                            (if (own? id) (update m (pos (:binding arr)) (fnil max 0) (cells id)) m))
                          {} (filter (comp #{:aget :aset} :op) (ast/nodes inner)))]
       {:params ps
+       :nargs (count given)
+       :shapes (vec (keep-indexed (fn [k p] (when-let [es (extents (:id p))] [k (mapv ext es)])) ps))
        :dims (mapv #(assoc % :code (extent-code (:extent %) pos {})) ds)
        :body inner
-       :facts (own-facts facts cells)
+       :facts (reduce (fn [fs [id as]] (assoc fs id {:axes (mapv some? as)})) (own-facts facts cells) axes)
        :writes (into (sorted-set) (map #(pos (:binding (:arr %))) (filter #(= :aset (:op %)) (ast/nodes inner))))
        :guard {:needs (update-keys needs pos)
                :rels (mapv (fn [[a [kind id] k]] [(pos a) [kind (pos id)] k]) (sort-by str rels))
                :cells scales
+               :axes (into #{} (comp (mapcat val) (remove #(or (nil? %) (= :static %)))) axes)
                :ranges (into {} (keep-indexed (fn [k p] (when (:range p) [k (:range p)]))) ps)}})))
