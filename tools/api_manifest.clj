@@ -1,5 +1,6 @@
 (ns api-manifest
-  (:require [clojure.string :as str])
+  (:require [clojure.string :as str]
+            [clojure.walk :as walk])
   (:import [java.lang.module ModuleFinder]
            [java.lang.reflect Modifier]
            [java.net URI]
@@ -133,6 +134,12 @@
       (fail! "Member arities must be non-negative integers"
              class-name member-name {:arity arity}))))
 
+(defn- validate-optional-origin! [class-name member-name member]
+  (when (and (contains? member :origin)
+             (not (contains? allowed-origins (:origin member))))
+    (fail! "Unknown member origin" class-name member-name
+           {:origin (:origin member)})))
+
 (defn- validate-runtime-class! [class]
   (let [class-name (:name class)]
     (when-not (contains? allowed-class-support (:support class))
@@ -141,7 +148,11 @@
     (doseq [constructor (concat (:constructors class)
                                 (filter #(= :constructor (:kind %))
                                         (:extensions class)))]
+      (validate-optional-origin! class-name class-name constructor)
       (validate-arities! class-name class-name constructor))
+    (doseq [field (concat (:fields class)
+                          (filter #(= :field (:kind %)) (:extensions class)))]
+      (validate-optional-origin! class-name (:name field) field))
     (doseq [method (concat (:methods class)
                            (filter #(= :method (:kind %)) (:extensions class)))]
       (let [method-name (:name method)]
@@ -182,8 +193,8 @@
 (defn- normalize-return [return-type]
   (if (nil? return-type) "void" (normalize-type return-type)))
 
-(defn- exact-signature [method signature]
-  [(:name method) (:static? method)
+(defn- exact-signature [class-name member signature]
+  [(or (:name member) class-name) (boolean (:static? member))
    (mapv normalize-type (:params signature))
    (normalize-return (:return signature))])
 
@@ -209,10 +220,11 @@
       (some #(arity-supported? % (count (:params official))) runtime-methods) :arity
       :else :missing)))
 
-(defn- constructor-support [official runtime-constructors]
-  (if (some #(arity-supported? % (count (:params official))) runtime-constructors)
-    :arity
-    :missing))
+(defn- constructor-support [official runtime-constructors exact-signatures]
+  (cond
+    (contains? exact-signatures (official-signature official)) :signature
+    (some #(arity-supported? % (count (:params official))) runtime-constructors) :arity
+    :else :missing))
 
 (defn- field-support [official runtime-fields]
   (if (seq (matching-runtime-members official runtime-fields))
@@ -225,24 +237,34 @@
          :support support
          :review :unreviewed))
 
-(defn- validate-exact-signatures! [class-name methods official-methods]
-  (let [official-signatures (into #{} (map official-signature) official-methods)
+(defn- validate-exact-signatures! [class-name members official-members]
+  (let [official-signatures (into #{} (map official-signature) official-members)
         official-params (into #{}
-                              (map (fn [method]
-                                     [(:name method) (:static? method) (:params method)]))
-                              official-methods)]
-    (doseq [method methods
-            signature (:signatures method)
-            :let [params [(:name method) (:static? method)
+                              (map (fn [member]
+                                     [(:name member) (:static? member) (:params member)]))
+                              official-members)]
+    (doseq [member members
+            signature (:signatures member)
+            :let [member-name (or (:name member) class-name)
+                  params [member-name (boolean (:static? member))
                           (mapv normalize-type (:params signature))]
-                  exact (exact-signature method signature)]]
+                  exact (exact-signature class-name member signature)]]
       (when-not (contains? official-params params)
         (fail! "Exact signature is absent from JDK 21"
-               class-name (:name method) {:signature signature}))
+               class-name member-name {:signature signature}))
       (when (and (some? (:return signature))
                  (not (contains? official-signatures exact)))
         (fail! "Exact signature is absent from JDK 21"
-               class-name (:name method) {:signature signature})))))
+               class-name member-name {:signature signature})))))
+
+(defn- complete-exact-signatures [class-name members]
+  (into #{}
+        (keep (fn [[member signature]]
+                (when (some? (:return signature))
+                  (exact-signature class-name member signature))))
+        (for [member members
+              signature (:signatures member)]
+          [member signature])))
 
 (defn- method-extension [official-methods method]
   (let [official-arities (into #{}
@@ -291,18 +313,18 @@
           constructors (:constructors class)
           fields (:fields class)
           _ (validate-exact-signatures! class-name methods (:methods official))
-          exact-signatures (into #{}
-                                 (keep (fn [[method signature]]
-                                         (when (some? (:return signature))
-                                           (exact-signature method signature))))
-                                 (for [method methods
-                                       signature (:signatures method)]
-                                   [method signature]))
+          _ (validate-exact-signatures! class-name constructors
+                                        (:constructors official))
+          exact-signatures (complete-exact-signatures class-name methods)
+          constructor-exact-signatures (complete-exact-signatures
+                                         class-name constructors)
           method-coverage (map #(coverage-row class-name %
                                                (method-support % methods exact-signatures))
                                (:methods official))
           constructor-coverage (map #(coverage-row class-name %
-                                                    (constructor-support % constructors))
+                                                    (constructor-support
+                                                      % constructors
+                                                      constructor-exact-signatures))
                                     (:constructors official))
           field-coverage (map #(coverage-row class-name %
                                               (field-support % fields))
@@ -319,13 +341,153 @@
 (defn- canonical-namespace [namespace]
   (update namespace :vars #(vec (sort-by :name %))))
 
+(defn- attach-target [target entry]
+  (assoc entry :targets #{target}))
+
+(defn- canonical-target-fragment [fragment]
+  (let [target (:target fragment)]
+    (-> fragment
+        (dissoc :target)
+        (update :namespaces
+                (fn [namespaces]
+                  (mapv (fn [namespace]
+                          (let [namespace (canonical-namespace namespace)]
+                            (attach-target
+                              target
+                              (assoc namespace
+                                     :vars (mapv #(attach-target target %)
+                                                 (:vars namespace))))))
+                        namespaces)))
+        (update :classes
+                (fn [classes]
+                  (mapv (fn [class]
+                          (let [class (canonical-class class)]
+                            (attach-target
+                              target
+                              (assoc class
+                                     :constructors (mapv #(attach-target target %)
+                                                         (:constructors class))
+                                     :fields (mapv #(attach-target target %)
+                                                   (:fields class))
+                                     :methods (mapv #(attach-target target %)
+                                                    (:methods class))))))
+                        classes))))))
+
+(defn- entry-definition [entry]
+  (walk/postwalk #(if (map? %) (dissoc % :targets) %) entry))
+
+(defn- stable-base [group]
+  (first (sort-by (comp pr-str entry-definition) group)))
+
+(defn- merge-entries [entries identity-fn merge-definitions target-count]
+  (mapv (fn [[_ group]]
+          (let [providing-targets (into #{} (mapcat :targets) group)
+                identical? (and (= target-count (count providing-targets))
+                                (apply = (map entry-definition group)))]
+            (assoc (merge-definitions group)
+                   :targets (if identical? :all providing-targets))))
+        (sort-by key (group-by identity-fn entries))))
+
+(def ^:private origin-ranks
+  {:shared-default 0 :native 1 :registry 2 :inherited 3})
+
+(defn- merged-origin [members]
+  (last (sort-by origin-ranks (keep :origin members))))
+
+(defn- merge-call-definitions [group]
+  (let [arities (into #{} (mapcat :arities) group)
+        signatures (into #{} (mapcat :signatures) group)
+        exact-arities (into #{} (map (comp count :params)) signatures)
+        precision (cond
+                    (empty? exact-arities) :arity
+                    (every? exact-arities arities) :signature
+                    :else :mixed)]
+    (assoc (stable-base group)
+           :arities (vec (sort arities))
+           :varargs (boolean (some :varargs group))
+           :precision precision
+           :signatures (sort-signatures (vec signatures)))))
+
+(defn- merge-method-definitions [group]
+  (assoc (merge-call-definitions group) :origin (merged-origin group)))
+
+(defn- merge-constructor-definitions [group]
+  (let [merged (dissoc (merge-call-definitions group) :origin)]
+    (if-let [origin (merged-origin group)]
+      (assoc merged :origin origin)
+      merged)))
+
+(defn- merge-field-definitions [group]
+  (let [merged (dissoc (stable-base group) :origin)]
+    (if-let [origin (merged-origin group)]
+      (assoc merged :origin origin)
+      merged)))
+
+(defn- merge-class-definitions [target-count group]
+  (let [class-name (:name (first group))
+        attributes (map #(dissoc % :support :constructors :fields :methods :targets)
+                        group)]
+    (when-not (apply = attributes)
+      (fail! "Conflicting class metadata" class-name class-name
+             {:targets (mapv :targets group)}))
+    (assoc (stable-base group)
+           :support (if (some #(= :callable (:support %)) group)
+                      :callable
+                      :type-only)
+           :constructors (merge-entries (mapcat :constructors group)
+                                        (constantly :constructor)
+                                        merge-constructor-definitions target-count)
+           :fields (merge-entries (mapcat :fields group)
+                                  (juxt :name :static?)
+                                  merge-field-definitions target-count)
+           :methods (merge-entries (mapcat :methods group)
+                                   (juxt :name :static?)
+                                   merge-method-definitions target-count))))
+
+(defn- merge-var-definitions [namespace-name group]
+  (let [var-name (:name (first group))]
+    (when-not (apply = (map entry-definition group))
+      (throw (ex-info "Conflicting var metadata"
+                      {:namespace namespace-name :var var-name :name var-name})))
+    (stable-base group)))
+
+(defn- merge-namespace-definitions [target-count group]
+  (let [namespace-name (:name (first group))
+        attributes (map #(dissoc % :vars :targets) group)]
+    (when-not (apply = attributes)
+      (throw (ex-info "Conflicting namespace metadata"
+                      {:namespace namespace-name :name namespace-name})))
+    (assoc (stable-base group)
+           :vars (merge-entries (mapcat :vars group) :name
+                                #(merge-var-definitions namespace-name %)
+                                target-count))))
+
+(defn merge-runtime-fragments [fragments]
+  (when-not (seq fragments)
+    (fail! "At least one runtime fragment is required" {:fragment-count 0}))
+  (let [fragments (mapv validate-runtime-fragment! fragments)
+        targets (vec (sort (map :target fragments)))
+        target-count (count targets)]
+    (when-not (= target-count (count (distinct targets)))
+      (fail! "Runtime fragment targets must be unique" {:targets targets}))
+    (when-not (apply = (map :jolt fragments))
+      (fail! "Runtime fragments have conflicting Jolt metadata" {:targets targets}))
+    (let [fragments (mapv canonical-target-fragment
+                          (sort-by :target fragments))]
+      {:schema 1
+       :jolt (:jolt (first fragments))
+       :targets targets
+       :namespaces (merge-entries (mapcat :namespaces fragments) :name
+                                  #(merge-namespace-definitions target-count %)
+                                  target-count)
+       :classes (merge-entries (mapcat :classes fragments) :name
+                               #(merge-class-definitions target-count %)
+                               target-count)})))
+
 (declare validate-manifest!)
 
 (defn enrich-fragments [fragments _policy]
-  (when-not (= 1 (count fragments))
-    (fail! "Task 3 enrichment accepts one runtime fragment"
-           {:fragment-count (count fragments)}))
-  (let [fragment (validate-runtime-fragment! (first fragments))
+  (let [fragment (merge-runtime-fragments fragments)
         enriched (into [] (keep enrich-class) (:classes fragment))
         manifest {:schema 1
                   :jolt (assoc (:jolt fragment) :jdk-baseline 21)
@@ -334,7 +496,7 @@
                   :classes (mapv :class (sort-by (comp :name :class) enriched))
                   :coverage (vec (sort-by (juxt :class :kind :name :static? :params)
                                           (mapcat :coverage enriched)))
-                  :targets [(:target fragment)]}]
+                  :targets (:targets fragment)}]
     (validate-manifest! manifest)))
 
 (defn validate-manifest! [manifest]

@@ -25,6 +25,15 @@
    :fields []
    :methods methods})
 
+(defn runtime-constructor
+  ([arities] (runtime-constructor arities []))
+  ([arities signatures]
+   {:arities arities
+    :varargs false
+    :precision (if (seq signatures) :signature :arity)
+    :signatures signatures
+    :targets :all}))
+
 (defn fragment [classes]
   {:schema 1
    :target "test"
@@ -33,6 +42,23 @@
           :revision "0123456789abcdef"}
    :namespaces []
    :classes classes})
+
+(defn target-fragment [target classes namespaces]
+  (assoc (fragment classes) :target target :namespaces namespaces))
+
+(defn merged [fragments]
+  (if-let [merge-fn (resolve 'api-manifest/merge-runtime-fragments)]
+    (merge-fn fragments)
+    (api/enrich-fragments fragments {})))
+
+(defn class-in [manifest class-name]
+  (first (filter #(= class-name (:name %)) (:classes manifest))))
+
+(defn method-in [class method-name]
+  (first (filter #(= method-name (:name %)) (:methods class))))
+
+(defn available-on? [entry target]
+  (or (= :all (:targets entry)) (contains? (:targets entry) target)))
 
 (defn enriched [classes]
   (api/enrich-fragments [(fragment classes)] {}))
@@ -84,6 +110,32 @@
                                               "remove" ["int"]))))
     (is (= :arity (:support (coverage-row manifest "java.util.ArrayList"
                                           "remove" ["java.lang.Object"]))))))
+
+(deftest constructor-signatures-join-independently
+  (let [signature {:declaring-class "java.util.ArrayList"
+                   :params ["int"]
+                   :return "java.util.ArrayList"}
+        constructor (assoc (runtime-constructor [1] [signature]) :precision :mixed)
+        class (assoc (runtime-class "java.util.ArrayList" [])
+                     :constructors [constructor])
+        manifest (enriched [class])
+        rows (filter #(and (= "java.util.ArrayList" (:class %))
+                           (= :constructor (:kind %)))
+                     (:coverage manifest))]
+    (is (= :signature (:support (first (filter #(= ["int"] (:params %)) rows)))))
+    (is (= :arity (:support (first (filter #(= ["java.util.Collection"]
+                                                 (:params %))
+                                           rows)))))
+    (is (= :missing (:support (first (filter #(= [] (:params %)) rows)))))))
+
+(deftest invalid-constructor-signatures-are-rejected
+  (let [signature {:declaring-class "java.util.ArrayList"
+                   :params ["not.a.RealType"]
+                   :return "java.util.ArrayList"}
+        class (assoc (runtime-class "java.util.ArrayList" [])
+                     :constructors [(runtime-constructor [1] [signature])])]
+    (is (= {:class "java.util.ArrayList" :name "java.util.ArrayList"}
+           (select-keys (thrown-data #(enriched [class])) [:class :name])))))
 
 (deftest hash-map-remove-joins-both-official-signatures
   (let [signature {:declaring-class "java.util.HashMap"
@@ -177,6 +229,22 @@
                                                                         [signature])])]))
                           [:class :name]))))))
 
+(deftest constructor-and-field-origins-are-validated
+  (testing "constructor origin"
+    (let [constructor (assoc (runtime-constructor [0]) :origin :mystery)
+          class (assoc (runtime-class "java.util.ArrayList" [])
+                       :constructors [constructor])]
+      (is (= {:class "java.util.ArrayList" :name "java.util.ArrayList"}
+             (select-keys (thrown-data #(enriched [class])) [:class :name])))))
+  (testing "field origin"
+    (let [field {:name "CASE_INSENSITIVE_ORDER"
+                 :static? true
+                 :origin :mystery
+                 :targets :all}
+          class (assoc (runtime-class "java.lang.String" []) :fields [field])]
+      (is (= {:class "java.lang.String" :name "CASE_INSENSITIVE_ORDER"}
+             (select-keys (thrown-data #(enriched [class])) [:class :name]))))))
+
 (deftest final-schema-validation
   (let [manifest (enriched [(runtime-class "java.lang.String"
                                            [(runtime-method "charAt" [1])])])]
@@ -221,6 +289,72 @@
                  #(api/validate-manifest!
                     (assoc-in manifest [:classes 0 :extensions 0 :arities]
                               [-1])))))))
+
+(deftest merge-tracks-shared-and-platform-only-availability
+  (let [namespace {:name "example.core"
+                   :vars [{:name "join" :doc "Join values" :arglists '([coll])}]}
+        shared (runtime-method "charAt" [1])
+        linux-only (runtime-method "joltOnly" [0])
+        linux (target-fragment "x86_64-linux"
+                               [(runtime-class "java.lang.String" [shared linux-only])]
+                               [namespace])
+        mac (target-fragment "aarch64-macos"
+                             [(runtime-class "java.lang.String" [shared])]
+                             [namespace])
+        windows (target-fragment "x86_64-windows"
+                                 [(runtime-class "java.lang.String" [shared])]
+                                 [namespace])
+        merge-result (merged [linux mac windows])
+        string-class (class-in merge-result "java.lang.String")
+        manifest (api/enrich-fragments [linux mac windows] {})]
+    (is (= ["aarch64-macos" "x86_64-linux" "x86_64-windows"]
+           (:targets merge-result) (:targets manifest)))
+    (is (= :all (:targets (method-in string-class "charAt"))))
+    (is (= #{"x86_64-linux"} (:targets (method-in string-class "joltOnly"))))
+    (is (not (available-on? (method-in string-class "joltOnly") "aarch64-macos")))
+    (is (= :all (get-in merge-result [:namespaces 0 :targets])))
+    (is (= :all (get-in merge-result [:namespaces 0 :vars 0 :targets])))))
+
+(deftest merge-unions-arities-and-exact-rows-deterministically
+  (let [one {:declaring-class "java.util.HashMap"
+             :params ["java.lang.Object"]
+             :return "java.lang.Object"}
+        two {:declaring-class "java.util.HashMap"
+             :params ["java.lang.Object" "java.lang.Object"]
+             :return "boolean"}
+        linux (target-fragment "x86_64-linux"
+                               [(runtime-class "java.util.HashMap"
+                                               [(runtime-method "remove" false [1] [one])])]
+                               [])
+        mac (target-fragment "aarch64-macos"
+                             [(runtime-class "java.util.HashMap"
+                                             [(runtime-method "remove" false [2] [two])])]
+                             [])
+        windows (target-fragment "x86_64-windows"
+                                 [(runtime-class "java.util.HashMap"
+                                                 [(runtime-method "remove" [1 2])])]
+                                 [])
+        fragments [linux mac windows]
+        merge-result (merged fragments)
+        method (method-in (class-in merge-result "java.util.HashMap") "remove")]
+    (is (= [1 2] (:arities method)))
+    (is (= #{one two} (set (:signatures method))))
+    (is (= :signature (:precision method)))
+    (is (= #{"x86_64-linux" "aarch64-macos" "x86_64-windows"}
+           (:targets method)))
+    (is (= merge-result (merged (reverse fragments))))
+    (is (= (pr-str (api/enrich-fragments fragments {}))
+           (pr-str (api/enrich-fragments (reverse fragments) {}))))))
+
+(deftest merge-rejects-conflicting-var-metadata
+  (let [var-with-doc (fn [doc] {:name "example.core"
+                                :vars [{:name "join" :doc doc :arglists '([coll])}]})
+        linux (target-fragment "x86_64-linux" [] [(var-with-doc "Linux doc")])
+        mac (target-fragment "aarch64-macos" [] [(var-with-doc "macOS doc")])
+        windows (target-fragment "x86_64-windows" [] [(var-with-doc "Linux doc")])]
+    (is (= {:namespace "example.core" :var "join" :name "join"}
+           (select-keys (thrown-data #(merged [linux mac windows]))
+                        [:namespace :var :name])))))
 
 (deftest enrichment-is-deterministic
   (let [classes [(runtime-class "java.util.HashMap"
