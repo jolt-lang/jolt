@@ -1,0 +1,2077 @@
+namespace jolt.comp.expander
+
+// Unified Clojure macroexpander and `ns` header extractor for Blood Jolt.
+//
+// Resolution order for a non-empty list `(head args...)`:
+//   1. If `head` is an unqualified symbol shadowed by a local in `ctx.local_env`,
+//      return unchanged (locals ALWAYS shadow macros and core fast-paths).
+//   2. Resolve `head` in `vm.env` (aliases -> target ns for qualified symbols;
+//      current ns mappings -> refers -> clojure.core for unqualified symbols).
+//   3. If resolved to a VarCell with `is_macro && is_bound`, invoke that macro
+//      closure directly with `(&form, &env, args...)`.
+//   4. If resolved to a non-macro VarCell mapped in current_ns (or explicitly
+//      bound in clojure.core), bypass core fast-path expansion.
+//   5. Check host interop sugar (`(.m target ...)`, `(.-f target)`, `(Cls. ...)`,
+//      `(Cls/static ...)`).
+//   6. Run pure-Blood fast-path expanders for unmodified `clojure.core` macros.
+
+// ============================================================================
+// Public types & context helpers
+// ============================================================================
+
+pub struct ExpandCtx {
+    pub current_ns: str
+    pub local_env: Map<str, bool>
+    pub data_readers: Map<str, str>
+    pub gensym_counter: u64
+    pub max_depth: u32
+}
+
+pub fn ExpandCtx.new(ns_name: str) -> ExpandCtx {
+    ExpandCtx {
+        current_ns: ns_name.clone()
+        local_env: Map.new()
+        data_readers: Map.new()
+        gensym_counter: 1
+        max_depth: 512
+    }
+}
+
+pub fn next_gensym(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    prefix: str
+) -> jolt.vm.value.JVal {
+    let id = ctx.gensym_counter
+    ctx.gensym_counter += 1
+    let name = "${prefix}__${id}__auto__"
+    jolt.vm.heap.alloc_symbol(mut heap, .None, name)
+}
+
+pub fn is_local(ctx: ExpandCtx, name: str) -> bool {
+    ctx.local_env.contains(name)
+}
+
+pub fn push_locals(mut ctx: ExpandCtx, names: [str]) -> Vec<(str, Option<bool>)> {
+    let undo: Vec<(str, Option<bool>)> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        let nm = names[i].clone()
+        let prev: Option<bool> = if ctx.local_env.get_view(nm) is .Some(v) {
+            .Some(v.to_owned())
+        } else {
+            .None
+        }
+        undo.push((nm.clone(), prev))
+        ctx.local_env.insert(move nm, true)
+    }
+    move undo
+}
+
+pub fn pop_locals(mut ctx: ExpandCtx, undo: [(str, Option<bool>)]) {
+    let i = undo.len()
+    while i > 0 {
+        i -= 1
+        let nm = undo[i].0
+        match undo[i].1 {
+            .Some(prev) => ctx.local_env.insert(nm.clone(), prev)
+            .None => {
+                let _ = ctx.local_env.remove(nm)
+            }
+        }
+    }
+}
+
+pub fn build_env_map(mut heap: jolt.vm.heap.Heap, ctx: ExpandCtx) -> jolt.vm.value.JVal {
+    let keys = ctx.local_env.keys_view()
+    if keys.is_empty() {
+        return jolt.vm.ops.map_empty(heap)
+    }
+    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let sym = jolt.vm.heap.alloc_symbol(mut heap, .None, keys[i])
+        pairs.push((sym, jolt.vm.value.JVal.true_val()))
+    }
+    jolt.vm.ops.map_from_pairs(mut heap, pairs)
+}
+
+pub struct RequireSpec {
+    pub ns_name: str
+    pub alias: Option<str>
+    pub refers: Vec<str>
+    pub refer_all: bool
+    pub rename: Map<str, str>
+}
+
+pub struct ImportSpec {
+    pub pkg: str
+    pub class_name: str
+}
+
+pub struct NsSpec {
+    pub name: str
+    pub doc: Option<str>
+    pub r#requires: Vec<RequireSpec>
+    pub imports: Vec<ImportSpec>
+}
+
+// ============================================================================
+// Form construction & inspection helpers
+// ============================================================================
+
+priv fn mk_sym(mut heap: jolt.vm.heap.Heap, name: str) -> jolt.vm.value.JVal {
+    jolt.vm.heap.alloc_symbol(mut heap, .None, name)
+}
+
+priv fn mk_core(mut heap: jolt.vm.heap.Heap, name: str) -> jolt.vm.value.JVal {
+    jolt.vm.heap.alloc_symbol(mut heap, .Some("clojure.core"), name)
+}
+
+priv fn mk_qsym(mut heap: jolt.vm.heap.Heap, ns: str, name: str) -> jolt.vm.value.JVal {
+    jolt.vm.heap.alloc_symbol(mut heap, .Some(ns.clone()), name)
+}
+
+priv fn mk_kw(mut heap: jolt.vm.heap.Heap, name: str) -> jolt.vm.value.JVal {
+    jolt.vm.heap.intern_keyword(mut heap, .None, name)
+}
+
+priv fn mk_list(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    jolt.vm.ops.list_from_slice(mut heap, items)
+}
+
+priv fn mk_vec(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    jolt.vm.ops.vec_from_slice(mut heap, items)
+}
+
+priv fn mk_do(mut heap: jolt.vm.heap.Heap, body: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    if body.is_empty() {
+        return jolt.vm.value.JVal.nil()
+    }
+    if body.len() == 1 {
+        return body[0]
+    }
+    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(body.len() + 1)
+    out.push(mk_sym(mut heap, "do"))
+    for i in 0..body.len() {
+        out.push(body[i])
+    }
+    mk_list(mut heap, out)
+}
+
+priv fn is_bare_sym_eq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
+    match jolt.comp.form.symbol_parts(heap, v) {
+        .Some((ns_opt, nm)) => ns_opt.is_none() && nm == target
+        .None => false
+    }
+}
+
+priv fn is_bare_kw_eq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
+    match jolt.comp.form.keyword_parts(heap, v) {
+        .Some((ns_opt, nm)) => ns_opt.is_none() && nm == target
+        .None => false
+    }
+}
+
+priv fn is_core_or_bare(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
+    match jolt.comp.form.symbol_parts(heap, v) {
+        .Some((ns_opt, nm)) => {
+            if nm != target {
+                return false
+            }
+            match ns_opt {
+                .None => true
+                .Some(ns) => ns == "clojure.core"
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn sync_read_ctx(ctx: ExpandCtx) -> jolt.comp.form.ReadContext {
+    let rc = jolt.comp.form.ReadContext.with_ns(ctx.current_ns)
+    rc.gensym_counter = ctx.gensym_counter
+    move rc
+}
+
+priv fn run_destructure_bindings(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    bindings_vec: jolt.vm.value.JVal
+) -> Result<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>, str> {
+    let rc = sync_read_ctx(ctx)
+    let res = jolt.comp.destructure.destructure_bindings(mut heap, mut rc, bindings_vec)
+    ctx.gensym_counter = rc.gensym_counter
+    move res
+}
+
+priv fn run_destructure_pair(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    target: jolt.vm.value.JVal,
+    init_expr: jolt.vm.value.JVal
+) -> Result<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>, str> {
+    let rc = sync_read_ctx(ctx)
+    let res = jolt.comp.destructure.destructure_pair(mut heap, mut rc, target, init_expr)
+    ctx.gensym_counter = rc.gensym_counter
+    move res
+}
+
+priv fn merge_meta(
+    mut heap: jolt.vm.heap.Heap,
+    base: jolt.vm.value.JVal,
+    overlay: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let cur = if base.is_nil() { jolt.vm.ops.map_empty(heap) } else { base }
+    let entries = jolt.vm.ops.map_entries_raw(heap, overlay)
+    for pair in entries {
+        cur = jolt.vm.ops.map_assoc(mut heap, cur, pair.0, pair.1).ok() ?? cur
+    }
+    cur
+}
+
+priv fn attach_kv_meta(
+    mut heap: jolt.vm.heap.Heap,
+    target: jolt.vm.value.JVal,
+    key_name: str,
+    val: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let k = mk_kw(mut heap, key_name)
+    let existing = jolt.vm.ops.coll_meta(heap, target)
+    let base = if existing.is_nil() { jolt.vm.ops.map_empty(heap) } else { existing }
+    let m = jolt.vm.ops.map_assoc(mut heap, base, k, val).ok() ?? base
+    jolt.vm.ops.coll_with_meta(mut heap, target, m).ok() ?? target
+}
+
+priv fn full_sym_str(ns_opt: Option<str>, name: str) -> str {
+    match ns_opt {
+        .Some(ns) => "$ns/$name"
+        .None => name.clone()
+    }
+}
+
+priv fn split_fqcn(fqcn: str) -> (str, str) {
+    let b: [u8] = fqcn
+    let last_dot: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    match last_dot {
+        .Some(pos) => {
+            let pv: view str = fqcn[0..pos]
+            let cv: view str = fqcn[(pos + 1)..fqcn.len()]
+            (pv.to_owned(), cv.to_owned())
+        }
+        .None => ("", fqcn.clone())
+    }
+}
+
+priv fn starts_with_upper_or_has_dot(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let b0 = s.byte(0)
+    (b0 >= 'A' && b0 <= 'Z') || s.contains(".")
+}
+
+priv fn is_known_ns_or_alias(env: jolt.vm.var_ns.VmEnv, cur_ns: str, ns_sym: str) -> bool {
+    if jolt.vm.var_ns.find_ns(env, ns_sym).is_some() {
+        return true
+    }
+    if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(nid) {
+        if env.namespaces[nid.to_u64()].aliases.contains(ns_sym) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_imported_class(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) -> bool {
+    if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(nid) {
+        return env.namespaces[nid.to_u64()].imports.contains(name)
+    }
+    false
+}
+
+// ============================================================================
+// `ns` form extraction
+// ============================================================================
+
+priv fn empty_req(ns_name: str) -> RequireSpec {
+    RequireSpec {
+        ns_name: ns_name.clone()
+        alias: .None
+        refers: []
+        refer_all: false
+        rename: Map.new()
+    }
+}
+
+priv fn parse_libspec(
+    heap: jolt.vm.heap.Heap,
+    spec: jolt.vm.value.JVal,
+    prefix: Option<str>,
+    is_use: bool,
+    mut out: Vec<RequireSpec>
+) -> Result<(), str> {
+    if jolt.comp.form.symbol_parts(heap, spec) is .Some((sn, nm)) {
+        let raw = full_sym_str(sn, nm)
+        let full = match prefix {
+            .Some(p) => "$p.$raw"
+            .None => move raw
+        }
+        let r = empty_req(full)
+        if is_use {
+            r.refer_all = true
+        }
+        out.push(move r)
+        return .Ok(())
+    }
+    if jolt.comp.form.is_vector(heap, spec) {
+        let items = jolt.comp.form.seq_items(heap, spec)
+        if items.is_empty() {
+            return .Err("Empty require vector in ns form")
+        }
+        let .Some((sn, nm)) = jolt.comp.form.symbol_parts(heap, items[0]) else {
+            return .Err("Require vector must start with a namespace symbol")
+        }
+        let raw = full_sym_str(sn, nm)
+        let full = match prefix {
+            .Some(p) => "$p.$raw"
+            .None => move raw
+        }
+        let r = empty_req(full)
+        if is_use {
+            r.refer_all = true
+        }
+        let i: u64 = 1
+        while i < items.len() {
+            let opt = items[i]
+            if is_bare_kw_eq(heap, opt, "as") {
+                if i + 1 >= items.len() {
+                    return .Err(":as requires an alias symbol")
+                }
+                let .Some((ans, anm)) = jolt.comp.form.symbol_parts(heap, items[i + 1]) else {
+                    return .Err(":as target must be a symbol")
+                }
+                r.alias = .Some(full_sym_str(ans, anm))
+                i += 2
+                continue
+            }
+            if is_bare_kw_eq(heap, opt, "refer") || is_bare_kw_eq(heap, opt, "only") {
+                if i + 1 >= items.len() {
+                    return .Err(":refer requires :all or a vector of symbols")
+                }
+                let arg = items[i + 1]
+                if is_bare_kw_eq(heap, arg, "all") {
+                    r.refer_all = true
+                } else if jolt.comp.form.is_vector(heap, arg) || jolt.comp.form.is_list(heap, arg) {
+                    if is_bare_kw_eq(heap, opt, "only") {
+                        r.refer_all = false
+                    }
+                    let syms = jolt.comp.form.seq_items(heap, arg)
+                    for s in syms {
+                        if jolt.comp.form.symbol_name(heap, s) is .Some(rn) {
+                            r.refers.push(move rn)
+                        }
+                    }
+                } else {
+                    return .Err(":refer argument must be :all or a vector")
+                }
+                i += 2
+                continue
+            }
+            if is_bare_kw_eq(heap, opt, "rename") {
+                if i + 1 >= items.len() {
+                    return .Err(":rename requires a map")
+                }
+                let entries = jolt.vm.ops.map_entries_raw(heap, items[i + 1])
+                for pair in entries {
+                    if jolt.comp.form.symbol_name(heap, pair.0) is .Some(from_s) {
+                        if jolt.comp.form.symbol_name(heap, pair.1) is .Some(to_s) {
+                            r.rename.insert(move from_s, move to_s)
+                        }
+                    }
+                }
+                i += 2
+                continue
+            }
+            if i + 1 < items.len() {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        out.push(move r)
+        return .Ok(())
+    }
+    if jolt.comp.form.is_list(heap, spec) {
+        let items = jolt.comp.form.seq_items(heap, spec)
+        if items.is_empty() {
+            return .Ok(())
+        }
+        let .Some((pn, pnm)) = jolt.comp.form.symbol_parts(heap, items[0]) else {
+            return .Err("Prefix list in :require must start with a symbol")
+        }
+        let praw = full_sym_str(pn, pnm)
+        let combined = match prefix {
+            .Some(p) => "$p.$praw"
+            .None => move praw
+        }
+        for i in 1..items.len() {
+            parse_libspec(heap, items[i], .Some(combined.clone()), is_use, mut out)?
+        }
+        return .Ok(())
+    }
+    .Err("Invalid :require spec in ns form")
+}
+
+priv fn parse_import_spec(
+    heap: jolt.vm.heap.Heap,
+    spec: jolt.vm.value.JVal,
+    mut out: Vec<ImportSpec>
+) -> Result<(), str> {
+    if jolt.comp.form.symbol_parts(heap, spec) is .Some((sn, nm)) {
+        let fq = full_sym_str(sn, nm)
+        let (pkg, cls) = split_fqcn(fq)
+        out.push(ImportSpec { pkg: move pkg, class_name: move cls })
+        return .Ok(())
+    }
+    if jolt.comp.form.is_list(heap, spec) || jolt.comp.form.is_vector(heap, spec) {
+        let items = jolt.comp.form.seq_items(heap, spec)
+        if items.is_empty() {
+            return .Ok(())
+        }
+        let .Some((pn, pnm)) = jolt.comp.form.symbol_parts(heap, items[0]) else {
+            return .Err("Import spec must start with package symbol")
+        }
+        let pkg = full_sym_str(pn, pnm)
+        for i in 1..items.len() {
+            if jolt.comp.form.symbol_name(heap, items[i]) is .Some(cls) {
+                out.push(ImportSpec { pkg: pkg.clone(), class_name: move cls })
+            }
+        }
+        return .Ok(())
+    }
+    .Err("Invalid :import spec in ns form")
+}
+
+pub fn expand_ns_form(
+    heap: jolt.vm.heap.Heap,
+    form: jolt.vm.value.JVal
+) -> Result<NsSpec, str> {
+    if !jolt.comp.form.is_list(heap, form) {
+        return .Err("ns form must be a list")
+    }
+    let items = jolt.comp.form.seq_items(heap, form)
+    if items.len() < 2 {
+        return .Err("ns form requires a namespace name")
+    }
+    let .Some((ns_opt, nm)) = jolt.comp.form.symbol_parts(heap, items[1]) else {
+        return .Err("ns name must be a symbol")
+    }
+    let spec = NsSpec {
+        name: full_sym_str(ns_opt, nm)
+        doc: .None
+        r#requires: []
+        imports: []
+    }
+    let idx: u64 = 2
+    if idx < items.len() && items[idx].is_string() {
+        spec.doc = .Some(jolt.vm.intern.get_str(heap.intern.strings, items[idx].as_string_id()))
+        idx += 1
+    }
+    if idx < items.len() && jolt.comp.form.is_map(heap, items[idx]) {
+        idx += 1
+    }
+    while idx < items.len() {
+        let clause = items[idx]
+        idx += 1
+        if !jolt.comp.form.is_list(heap, clause) {
+            continue
+        }
+        let citems = jolt.comp.form.seq_items(heap, clause)
+        if citems.is_empty() {
+            continue
+        }
+        if is_bare_kw_eq(heap, citems[0], "require") {
+            for j in 1..citems.len() {
+                parse_libspec(heap, citems[j], .None, false, mut spec.r#requires)?
+            }
+        } else if is_bare_kw_eq(heap, citems[0], "use") {
+            for j in 1..citems.len() {
+                parse_libspec(heap, citems[j], .None, true, mut spec.r#requires)?
+            }
+        } else if is_bare_kw_eq(heap, citems[0], "import") {
+            for j in 1..citems.len() {
+                parse_import_spec(heap, citems[j], mut spec.imports)?
+            }
+        }
+        // :refer-clojure and :gen-class are accepted cleanly as no-ops here.
+    }
+    .Ok(move spec)
+}
+
+// ============================================================================
+// Var resolution for macro lookup
+// ============================================================================
+
+@derive(Copy)
+priv struct MacroLookup {
+    found_var: bool
+    var_id: u32
+    is_macro: bool
+    is_bound: bool
+    from_current_ns: bool
+    from_core: bool
+}
+
+priv fn lookup_var_for_macro(
+    env: jolt.vm.var_ns.VmEnv,
+    cur_ns: str,
+    sym_ns: Option<str>,
+    sym_name: str
+) -> MacroLookup {
+    let miss = MacroLookup {
+        found_var: false
+        var_id: jolt.vm.value.NO_ID
+        is_macro: false
+        is_bound: false
+        from_current_ns: false
+        from_core: false
+    }
+    match sym_ns {
+        .Some(ns_raw) => {
+            let target_ns = if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(cnid) {
+                if env.namespaces[cnid.to_u64()].aliases.get_view(ns_raw) is .Some(aliased_id) {
+                    let aid = aliased_id.to_owned()
+                    env.namespaces[aid.to_u64()].name.clone()
+                } else {
+                    ns_raw.clone()
+                }
+            } else {
+                ns_raw.clone()
+            }
+            if jolt.vm.var_ns.find_var(env, target_ns, sym_name) is .Some(vid) {
+                let vc = env.vars[vid.to_u64()]
+                return MacroLookup {
+                    found_var: true
+                    var_id: vid
+                    is_macro: vc.is_macro
+                    is_bound: vc.is_bound
+                    from_current_ns: target_ns == cur_ns
+                    from_core: target_ns == "clojure.core"
+                }
+            }
+            miss
+        }
+        .None => {
+            if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(cnid) {
+                let ns_obj = env.namespaces[cnid.to_u64()]
+                if ns_obj.mappings.get_view(sym_name) is .Some(vid_v) {
+                    let vid = vid_v.to_owned()
+                    let vc = env.vars[vid.to_u64()]
+                    return MacroLookup {
+                        found_var: true
+                        var_id: vid
+                        is_macro: vc.is_macro
+                        is_bound: vc.is_bound
+                        from_current_ns: true
+                        from_core: cur_ns == "clojure.core"
+                    }
+                }
+                if ns_obj.refers.get_view(sym_name) is .Some(vid_v) {
+                    let vid = vid_v.to_owned()
+                    let vc = env.vars[vid.to_u64()]
+                    return MacroLookup {
+                        found_var: true
+                        var_id: vid
+                        is_macro: vc.is_macro
+                        is_bound: vc.is_bound
+                        from_current_ns: false
+                        from_core: vc.ns_name == "clojure.core"
+                    }
+                }
+            }
+            if jolt.vm.var_ns.find_var(env, "clojure.core", sym_name) is .Some(vid) {
+                let vc = env.vars[vid.to_u64()]
+                return MacroLookup {
+                    found_var: true
+                    var_id: vid
+                    is_macro: vc.is_macro
+                    is_bound: vc.is_bound
+                    from_current_ns: false
+                    from_core: true
+                }
+            }
+            miss
+        }
+    }
+}
+
+// ============================================================================
+// Pure-Blood fast-path expanders for clojure.core macros
+// ============================================================================
+
+priv fn expand_defn(
+    mut heap: jolt.vm.heap.Heap,
+    args: [jolt.vm.value.JVal],
+    is_private: bool,
+    is_macro: bool
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() < 2 {
+        return .Err("defn/defmacro requires a name and params or arities")
+    }
+    let name_sym = args[0]
+    if !jolt.comp.form.is_symbol(heap, name_sym) {
+        return .Err("defn/defmacro name must be a symbol")
+    }
+    let meta = jolt.vm.ops.coll_meta(heap, name_sym)
+    let cur_meta = if meta.is_nil() { jolt.vm.ops.map_empty(heap) } else { meta }
+    if is_private {
+        let kp = mk_kw(mut heap, "private")
+        cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, kp, jolt.vm.value.JVal.true_val()).ok() ?? cur_meta
+    }
+    if is_macro {
+        let km = mk_kw(mut heap, "macro")
+        cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, km, jolt.vm.value.JVal.true_val()).ok() ?? cur_meta
+    }
+
+    let idx: u64 = 1
+    if idx < args.len() && args[idx].is_string() {
+        let kd = mk_kw(mut heap, "doc")
+        cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, kd, args[idx]).ok() ?? cur_meta
+        idx += 1
+    }
+    if idx < args.len() && jolt.comp.form.is_map(heap, args[idx]) {
+        cur_meta = merge_meta(mut heap, cur_meta, args[idx])
+        idx += 1
+    }
+    if idx >= args.len() {
+        return .Err("defn/defmacro missing parameter vector or arity clauses")
+    }
+
+    let named_sym = jolt.vm.ops.coll_with_meta(mut heap, name_sym, cur_meta).ok() ?? name_sym
+
+    let arities: Vec<jolt.vm.value.JVal> = []
+    if jolt.comp.form.is_vector(heap, args[idx]) {
+        let pvec = args[idx]
+        let final_params = if is_macro {
+            let pitems = jolt.comp.form.seq_items(heap, pvec)
+            let np: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pitems.len() + 2)
+            np.push(mk_sym(mut heap, "&form"))
+            np.push(mk_sym(mut heap, "&env"))
+            for i in 0..pitems.len() {
+                np.push(pitems[i])
+            }
+            mk_vec(mut heap, np)
+        } else {
+            pvec
+        }
+        let clause: Vec<jolt.vm.value.JVal> = [final_params]
+        for i in (idx + 1)..args.len() {
+            clause.push(args[i])
+        }
+        arities.push(mk_list(mut heap, clause))
+    } else {
+        for i in idx..args.len() {
+            let ar = args[i]
+            if jolt.comp.form.is_map(heap, ar) && i + 1 == args.len() {
+                cur_meta = merge_meta(mut heap, cur_meta, ar)
+                named_sym = jolt.vm.ops.coll_with_meta(mut heap, name_sym, cur_meta).ok() ?? name_sym
+                continue
+            }
+            if !jolt.comp.form.is_list(heap, ar) {
+                return .Err("defn/defmacro multi-arity clause must be a list")
+            }
+            let citems = jolt.comp.form.seq_items(heap, ar)
+            if citems.is_empty() || !jolt.comp.form.is_vector(heap, citems[0]) {
+                return .Err("defn/defmacro arity clause must start with parameter vector")
+            }
+            if is_macro {
+                let pitems = jolt.comp.form.seq_items(heap, citems[0])
+                let np: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pitems.len() + 2)
+                np.push(mk_sym(mut heap, "&form"))
+                np.push(mk_sym(mut heap, "&env"))
+                for j in 0..pitems.len() {
+                    np.push(pitems[j])
+                }
+                let clause: Vec<jolt.vm.value.JVal> = [mk_vec(mut heap, np)]
+                for j in 1..citems.len() {
+                    clause.push(citems[j])
+                }
+                arities.push(mk_list(mut heap, clause))
+            } else {
+                arities.push(ar)
+            }
+        }
+    }
+
+    let bare_name = jolt.vm.heap.alloc_symbol(
+        mut heap,
+        jolt.comp.form.symbol_ns(heap, name_sym),
+        jolt.comp.form.symbol_name(heap, name_sym) ?? ""
+    )
+    let fn_form: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "fn"), bare_name]
+    for i in 0..arities.len() {
+        fn_form.push(arities[i])
+    }
+    let def_form: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "def"), named_sym, mk_list(mut heap, fn_form)]
+    .Ok(mk_list(mut heap, def_form))
+}
+
+priv fn expand_let(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || !jolt.comp.form.is_vector(heap, args[0]) {
+        return .Err("let requires a binding vector")
+    }
+    let pairs = run_destructure_bindings(mut heap, mut ctx, args[0])?
+    let flat: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len() * 2)
+    for pair in pairs {
+        flat.push(pair.0)
+        flat.push(pair.1)
+    }
+    let out: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "let*"), mk_vec(mut heap, flat)]
+    for i in 1..args.len() {
+        out.push(args[i])
+    }
+    .Ok(mk_list(mut heap, out))
+}
+
+priv fn expand_fn_arity(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    params_vec: jolt.vm.value.JVal,
+    body_slice: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    let pitems = jolt.comp.form.seq_items(heap, params_vec)
+    let simple_params: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pitems.len())
+    let destruct_binds: Vec<jolt.vm.value.JVal> = []
+    let after_amp = false
+    for i in 0..pitems.len() {
+        let p = pitems[i]
+        if !after_amp && is_bare_sym_eq(heap, p, "&") {
+            simple_params.push(p)
+            after_amp = true
+            continue
+        }
+        if jolt.comp.form.is_symbol(heap, p) && !is_bare_sym_eq(heap, p, "_") {
+            simple_params.push(p)
+        } else {
+            let gs = next_gensym(mut heap, mut ctx, "p")
+            simple_params.push(gs)
+            if !is_bare_sym_eq(heap, p, "_") {
+                destruct_binds.push(p)
+                destruct_binds.push(gs)
+            }
+        }
+    }
+
+    let body_start: u64 = 0
+    let pre_exprs: Vec<jolt.vm.value.JVal> = []
+    let post_exprs: Vec<jolt.vm.value.JVal> = []
+    if body_slice.len() >= 2 && jolt.comp.form.is_map(heap, body_slice[0]) {
+        let cm = body_slice[0]
+        let k_pre = mk_kw(mut heap, "pre")
+        let k_post = mk_kw(mut heap, "post")
+        if jolt.vm.ops.map_contains(heap, cm, k_pre) {
+            let pv = jolt.vm.ops.map_get(heap, cm, k_pre, jolt.vm.value.JVal.nil())
+            let pis = jolt.comp.form.seq_items(heap, pv)
+            for i in 0..pis.len() {
+                pre_exprs.push(pis[i])
+            }
+        }
+        if jolt.vm.ops.map_contains(heap, cm, k_post) {
+            let pv = jolt.vm.ops.map_get(heap, cm, k_post, jolt.vm.value.JVal.nil())
+            let pis = jolt.comp.form.seq_items(heap, pv)
+            for i in 0..pis.len() {
+                post_exprs.push(pis[i])
+            }
+        }
+        body_start = 1
+    }
+
+    let raw_body: Vec<jolt.vm.value.JVal> = []
+    for i in 0..pre_exprs.len() {
+        raw_body.push(mk_list(mut heap, [mk_core(mut heap, "assert"), pre_exprs[i]]))
+    }
+    if post_exprs.is_empty() {
+        for i in body_start..body_slice.len() {
+            raw_body.push(body_slice[i])
+        }
+    } else {
+        let inner_body: Vec<jolt.vm.value.JVal> = []
+        for i in body_start..body_slice.len() {
+            inner_body.push(body_slice[i])
+        }
+        let gres = mk_sym(mut heap, "%")
+        let lbinds: Vec<jolt.vm.value.JVal> = [gres, mk_do(mut heap, inner_body)]
+        let lform: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "let*"), mk_vec(mut heap, lbinds)]
+        for i in 0..post_exprs.len() {
+            lform.push(mk_list(mut heap, [mk_core(mut heap, "assert"), post_exprs[i]]))
+        }
+        lform.push(gres)
+        raw_body.push(mk_list(mut heap, lform))
+    }
+
+    let clause: Vec<jolt.vm.value.JVal> = [mk_vec(mut heap, simple_params)]
+    if destruct_binds.is_empty() {
+        for i in 0..raw_body.len() {
+            clause.push(raw_body[i])
+        }
+    } else {
+        let lform: Vec<jolt.vm.value.JVal> = [mk_core(mut heap, "let"), mk_vec(mut heap, destruct_binds)]
+        for i in 0..raw_body.len() {
+            lform.push(raw_body[i])
+        }
+        clause.push(mk_list(mut heap, lform))
+    }
+    .Ok(mk_list(mut heap, clause))
+}
+
+priv fn expand_fn(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() {
+        return .Err("fn requires parameters or arity clauses")
+    }
+    let idx: u64 = 0
+    let out: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "fn*")]
+    if jolt.comp.form.is_symbol(heap, args[0]) {
+        out.push(args[0])
+        idx = 1
+    }
+    if idx >= args.len() {
+        return .Err("fn requires parameters or arity clauses")
+    }
+    if jolt.comp.form.is_vector(heap, args[idx]) {
+        let body: Vec<jolt.vm.value.JVal> = []
+        for i in (idx + 1)..args.len() {
+            body.push(args[i])
+        }
+        out.push(expand_fn_arity(mut heap, mut ctx, args[idx], body)?)
+    } else {
+        for i in idx..args.len() {
+            if !jolt.comp.form.is_list(heap, args[i]) {
+                return .Err("fn arity clause must be a list")
+            }
+            let citems = jolt.comp.form.seq_items(heap, args[i])
+            if citems.is_empty() || !jolt.comp.form.is_vector(heap, citems[0]) {
+                return .Err("fn arity clause must start with parameter vector")
+            }
+            let body: Vec<jolt.vm.value.JVal> = []
+            for j in 1..citems.len() {
+                body.push(citems[j])
+            }
+            out.push(expand_fn_arity(mut heap, mut ctx, citems[0], body)?)
+        }
+    }
+    .Ok(mk_list(mut heap, out))
+}
+
+priv fn expand_letfn(
+    mut heap: jolt.vm.heap.Heap,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || !jolt.comp.form.is_vector(heap, args[0]) {
+        return .Err("letfn requires a vector of function specs")
+    }
+    let specs = jolt.comp.form.seq_items(heap, args[0])
+    let binds: Vec<jolt.vm.value.JVal> = Vec.with_capacity(specs.len() * 2)
+    for i in 0..specs.len() {
+        if !jolt.comp.form.is_list(heap, specs[i]) {
+            return .Err("letfn spec must be a list (name [params] body...)")
+        }
+        let sitems = jolt.comp.form.seq_items(heap, specs[i])
+        if sitems.len() < 2 || !jolt.comp.form.is_symbol(heap, sitems[0]) {
+            return .Err("letfn spec requires function name and body")
+        }
+        let fn_form: Vec<jolt.vm.value.JVal> = [mk_core(mut heap, "fn")]
+        for j in 0..sitems.len() {
+            fn_form.push(sitems[j])
+        }
+        binds.push(sitems[0])
+        binds.push(mk_list(mut heap, fn_form))
+    }
+    let out: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "letfn*"), mk_vec(mut heap, binds)]
+    for i in 1..args.len() {
+        out.push(args[i])
+    }
+    .Ok(mk_list(mut heap, out))
+}
+
+priv fn expand_loop(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || !jolt.comp.form.is_vector(heap, args[0]) {
+        return .Err("loop requires a binding vector")
+    }
+    let items = jolt.comp.form.seq_items(heap, args[0])
+    if (items.len() & 1) != 0 {
+        return .Err("loop binding vector requires an even number of forms")
+    }
+    let needs_destr = false
+    let i: u64 = 0
+    while i < items.len() {
+        if !jolt.comp.form.is_symbol(heap, items[i]) || is_bare_sym_eq(heap, items[i], "_") {
+            needs_destr = true
+            break
+        }
+        i += 2
+    }
+    if !needs_destr {
+        let out: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "loop*"), args[0]]
+        for j in 1..args.len() {
+            out.push(args[j])
+        }
+        return .Ok(mk_list(mut heap, out))
+    }
+    let outer_binds: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+    let inner_binds: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+    i = 0
+    while i < items.len() {
+        let pat = items[i]
+        let init_e = items[i + 1]
+        if jolt.comp.form.is_symbol(heap, pat) && !is_bare_sym_eq(heap, pat, "_") {
+            outer_binds.push(pat)
+            outer_binds.push(init_e)
+        } else {
+            let gs = next_gensym(mut heap, mut ctx, "loop")
+            outer_binds.push(gs)
+            outer_binds.push(init_e)
+            if !is_bare_sym_eq(heap, pat, "_") {
+                inner_binds.push(pat)
+                inner_binds.push(gs)
+            }
+        }
+        i += 2
+    }
+    let inner_let: Vec<jolt.vm.value.JVal> = [mk_core(mut heap, "let"), mk_vec(mut heap, inner_binds)]
+    for j in 1..args.len() {
+        inner_let.push(args[j])
+    }
+    .Ok(mk_list(mut heap, [mk_sym(mut heap, "loop*"), mk_vec(mut heap, outer_binds), mk_list(mut heap, inner_let)]))
+}
+
+priv fn expand_cond(mut heap: jolt.vm.heap.Heap, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if (args.len() & 1) != 0 {
+        return .Err("cond requires an even number of forms")
+    }
+    let acc = jolt.vm.value.JVal.nil()
+    let i = args.len()
+    while i >= 2 {
+        i -= 2
+        let test_e = args[i]
+        let then_e = args[i + 1]
+        if test_e.is_keyword() || test_e.is_true() {
+            acc = then_e
+        } else {
+            acc = mk_list(mut heap, [mk_sym(mut heap, "if"), test_e, then_e, acc])
+        }
+    }
+    .Ok(acc)
+}
+
+priv fn expand_condp(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() < 2 {
+        return .Err("condp requires predicate and expression")
+    }
+    let pred = args[0]
+    let expr = args[1]
+    let gpred = next_gensym(mut heap, mut ctx, "pred")
+    let gexpr = next_gensym(mut heap, mut ctx, "expr")
+
+    let clauses: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal, bool)> = []
+    let default_opt: Option<jolt.vm.value.JVal> = .None
+    let idx: u64 = 2
+    while idx < args.len() {
+        if idx + 1 == args.len() {
+            default_opt = .Some(args[idx])
+            break
+        }
+        if idx + 2 < args.len() && is_bare_kw_eq(heap, args[idx + 1], ">>") {
+            clauses.push((args[idx], args[idx + 2], true))
+            idx += 3
+        } else {
+            clauses.push((args[idx], args[idx + 1], false))
+            idx += 2
+        }
+    }
+    let acc = match default_opt {
+        .Some(d) => d
+        .None => {
+            let msg = jolt.vm.heap.alloc_string(mut heap, "No matching clause")
+            let ex_call = mk_list(mut heap, [mk_qsym(mut heap, "jolt.comp", "make-error"), jolt.vm.value.JVal.fixnum(jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT.to_i64()), msg, jolt.vm.value.JVal.nil()])
+            mk_list(mut heap, [mk_sym(mut heap, "throw"), ex_call])
+        }
+    }
+    let i = clauses.len()
+    while i > 0 {
+        i -= 1
+        let test_e = clauses[i].0
+        let res_e = clauses[i].1
+        let is_fn_clause = clauses[i].2
+        let gres = next_gensym(mut heap, mut ctx, "res")
+        let cmp = mk_list(mut heap, [gpred, test_e, gexpr])
+        let then_e = if is_fn_clause {
+            mk_list(mut heap, [res_e, gres])
+        } else {
+            res_e
+        }
+        let if_f = mk_list(mut heap, [mk_sym(mut heap, "if"), gres, then_e, acc])
+        acc = mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, [gres, cmp]), if_f])
+    }
+    .Ok(mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, [gpred, pred, gexpr, expr]), acc]))
+}
+
+priv fn expand_thread_first(
+    mut heap: jolt.vm.heap.Heap,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() {
+        return .Err("-> requires an initial expression")
+    }
+    let acc = args[0]
+    for i in 1..args.len() {
+        let form = args[i]
+        if jolt.comp.form.is_list(heap, form) {
+            let items = jolt.comp.form.seq_items(heap, form)
+            if items.is_empty() {
+                acc = mk_list(mut heap, [form, acc])
+            } else {
+                let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len() + 1)
+                out.push(items[0])
+                out.push(acc)
+                for j in 1..items.len() {
+                    out.push(items[j])
+                }
+                acc = mk_list(mut heap, out)
+            }
+        } else {
+            acc = mk_list(mut heap, [form, acc])
+        }
+    }
+    .Ok(acc)
+}
+
+priv fn expand_thread_last(
+    mut heap: jolt.vm.heap.Heap,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() {
+        return .Err("->> requires an initial expression")
+    }
+    let acc = args[0]
+    for i in 1..args.len() {
+        let form = args[i]
+        if jolt.comp.form.is_list(heap, form) {
+            let items = jolt.comp.form.seq_items(heap, form)
+            let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len() + 1)
+            for j in 0..items.len() {
+                out.push(items[j])
+            }
+            out.push(acc)
+            acc = mk_list(mut heap, out)
+        } else {
+            acc = mk_list(mut heap, [form, acc])
+        }
+    }
+    .Ok(acc)
+}
+
+priv fn expand_cond_thread(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal],
+    thread_last: bool
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() {
+        return .Err("cond-> requires an initial expression")
+    }
+    if ((args.len() - 1) & 1) != 0 {
+        return .Err("cond-> requires test/form pairs")
+    }
+    let g = next_gensym(mut heap, mut ctx, "g")
+    let binds: Vec<jolt.vm.value.JVal> = [g, args[0]]
+    let i: u64 = 1
+    while i < args.len() {
+        let test_e = args[i]
+        let step_f = args[i + 1]
+        let threaded = if thread_last {
+            expand_thread_last(mut heap, [g, step_f])?
+        } else {
+            expand_thread_first(mut heap, [g, step_f])?
+        }
+        let next_g = next_gensym(mut heap, mut ctx, "g")
+        binds.push(next_g)
+        binds.push(mk_list(mut heap, [mk_sym(mut heap, "if"), test_e, threaded, g]))
+        g = next_g
+        i += 2
+    }
+    .Ok(mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, binds), g]))
+}
+
+priv fn expand_some_thread(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal],
+    thread_last: bool
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() {
+        return .Err("some-> requires an initial expression")
+    }
+    let g = next_gensym(mut heap, mut ctx, "g")
+    let binds: Vec<jolt.vm.value.JVal> = [g, args[0]]
+    for i in 1..args.len() {
+        let step_f = args[i]
+        let threaded = if thread_last {
+            expand_thread_last(mut heap, [g, step_f])?
+        } else {
+            expand_thread_first(mut heap, [g, step_f])?
+        }
+        let next_g = next_gensym(mut heap, mut ctx, "g")
+        let is_n = mk_list(mut heap, [mk_core(mut heap, "nil?"), g])
+        binds.push(next_g)
+        binds.push(mk_list(mut heap, [mk_sym(mut heap, "if"), is_n, jolt.vm.value.JVal.nil(), threaded]))
+        g = next_g
+    }
+    .Ok(mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, binds), g]))
+}
+
+priv fn expand_or(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.value.JVal {
+    if args.is_empty() {
+        return jolt.vm.value.JVal.nil()
+    }
+    let acc = args[args.len() - 1]
+    let i = args.len() - 1
+    while i > 0 {
+        i -= 1
+        let g = next_gensym(mut heap, mut ctx, "or")
+        let if_f = mk_list(mut heap, [mk_sym(mut heap, "if"), g, g, acc])
+        acc = mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, [g, args[i]]), if_f])
+    }
+    acc
+}
+
+priv fn expand_and(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.value.JVal {
+    if args.is_empty() {
+        return jolt.vm.value.JVal.true_val()
+    }
+    let acc = args[args.len() - 1]
+    let i = args.len() - 1
+    while i > 0 {
+        i -= 1
+        let g = next_gensym(mut heap, mut ctx, "and")
+        let if_f = mk_list(mut heap, [mk_sym(mut heap, "if"), g, acc, g])
+        acc = mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, [g, args[i]]), if_f])
+    }
+    acc
+}
+
+priv fn expand_doseq_or_for(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    seq_exprs: jolt.vm.value.JVal,
+    body_expr: jolt.vm.value.JVal,
+    is_for: bool
+) -> Result<jolt.vm.value.JVal, str> {
+    if !jolt.comp.form.is_vector(heap, seq_exprs) {
+        return .Err("for/doseq requires a binding vector")
+    }
+    let items = jolt.comp.form.seq_items(heap, seq_exprs)
+    if (items.len() & 1) != 0 {
+        return .Err("for/doseq binding vector requires an even number of forms")
+    }
+    let acc_sym = if is_for { next_gensym(mut heap, mut ctx, "for_acc") } else { jolt.vm.value.JVal.nil() }
+
+    let inner = if is_for {
+        let deref_acc = mk_list(mut heap, [mk_core(mut heap, "deref"), acc_sym])
+        let conj_expr = mk_list(mut heap, [mk_core(mut heap, "conj"), deref_acc, body_expr])
+        mk_list(mut heap, [mk_core(mut heap, "vreset!"), acc_sym, conj_expr])
+    } else {
+        body_expr
+    }
+
+    // Build nested loops from right to left.
+    let i = items.len()
+    while i >= 2 {
+        i -= 2
+        let k = items[i]
+        let v = items[i + 1]
+        if is_bare_kw_eq(heap, k, "let") {
+            inner = mk_list(mut heap, [mk_core(mut heap, "let"), v, inner])
+            continue
+        }
+        if is_bare_kw_eq(heap, k, "when") {
+            inner = mk_list(mut heap, [mk_sym(mut heap, "if"), v, inner, jolt.vm.value.JVal.nil()])
+            continue
+        }
+        if is_bare_kw_eq(heap, k, "while") {
+            inner = mk_list(mut heap, [mk_sym(mut heap, "if"), v, inner, jolt.vm.value.JVal.nil()])
+            continue
+        }
+        let gseq = next_gensym(mut heap, mut ctx, "seq")
+        let gelem = next_gensym(mut heap, mut ctx, "elem")
+        let recur_call = mk_list(mut heap, [mk_sym(mut heap, "recur"), mk_list(mut heap, [mk_core(mut heap, "next"), gseq])])
+        let step_body = mk_list(mut heap, [mk_sym(mut heap, "do"), inner, recur_call])
+        let bind_pairs = run_destructure_pair(mut heap, mut ctx, k, gelem)?
+        let lbinds: Vec<jolt.vm.value.JVal> = Vec.with_capacity(bind_pairs.len() * 2 + 2)
+        lbinds.push(gelem)
+        lbinds.push(mk_list(mut heap, [mk_core(mut heap, "first"), gseq]))
+        for pair in bind_pairs {
+            lbinds.push(pair.0)
+            lbinds.push(pair.1)
+        }
+        let let_node = mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, lbinds), step_body])
+        let if_node = mk_list(mut heap, [mk_sym(mut heap, "if"), gseq, let_node, jolt.vm.value.JVal.nil()])
+        let init_seq = mk_list(mut heap, [mk_core(mut heap, "seq"), v])
+        inner = mk_list(mut heap, [mk_sym(mut heap, "loop*"), mk_vec(mut heap, [gseq, init_seq]), if_node])
+    }
+
+    if !is_for {
+        return .Ok(inner)
+    }
+    let init_vol = mk_list(mut heap, [mk_core(mut heap, "volatile!"), mk_vec(mut heap, [])])
+    let ret_seq = mk_list(mut heap, [mk_core(mut heap, "apply"), mk_core(mut heap, "list"), mk_list(mut heap, [mk_core(mut heap, "deref"), acc_sym])])
+    .Ok(mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, [acc_sym, init_vol]), inner, ret_seq]))
+}
+
+priv fn expand_dotimes(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || !jolt.comp.form.is_vector(heap, args[0]) {
+        return .Err("dotimes requires [i n] binding vector")
+    }
+    let b = jolt.comp.form.seq_items(heap, args[0])
+    if b.len() != 2 {
+        return .Err("dotimes binding vector must have exactly 2 elements")
+    }
+    let ivar = b[0]
+    let nexpr = b[1]
+    let gn = next_gensym(mut heap, mut ctx, "n")
+    let body: Vec<jolt.vm.value.JVal> = []
+    for i in 1..args.len() {
+        body.push(args[i])
+    }
+    body.push(mk_list(mut heap, [mk_sym(mut heap, "recur"), mk_list(mut heap, [mk_core(mut heap, "inc"), ivar])]))
+    let cond_e = mk_list(mut heap, [mk_core(mut heap, "<"), ivar, gn])
+    let if_e = mk_list(mut heap, [mk_sym(mut heap, "if"), cond_e, mk_do(mut heap, body), jolt.vm.value.JVal.nil()])
+    .Ok(mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, [gn, nexpr]), mk_list(mut heap, [mk_sym(mut heap, "loop*"), mk_vec(mut heap, [ivar, jolt.vm.value.JVal.fixnum(0)]), if_e])]))
+}
+
+priv fn expand_case(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() {
+        return .Err("case requires an expression")
+    }
+    let expr = args[0]
+    let rem = args.len() - 1
+    let has_default = (rem & 1) == 1
+    let pair_count = rem / 2
+    let ge = next_gensym(mut heap, mut ctx, "case_e")
+    let cvec: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pair_count * 2 + 1)
+    let i: u64 = 0
+    while i < pair_count {
+        cvec.push(args[1 + i * 2])
+        cvec.push(args[2 + i * 2])
+        i += 1
+    }
+    let out: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "case*"), ge]
+    out.push(mk_vec(mut heap, cvec))
+    if has_default {
+        out.push(args[args.len() - 1])
+    }
+    .Ok(mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, [ge, expr]), mk_list(mut heap, out)]))
+}
+
+priv fn expand_binding(
+    mut heap: jolt.vm.heap.Heap,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || !jolt.comp.form.is_vector(heap, args[0]) {
+        return .Err("binding requires a binding vector")
+    }
+    let b = jolt.comp.form.seq_items(heap, args[0])
+    if (b.len() & 1) != 0 {
+        return .Err("binding vector requires an even number of forms")
+    }
+    let pairs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        pairs.push(mk_list(mut heap, [mk_sym(mut heap, "var"), b[i]]))
+        pairs.push(b[i + 1])
+        i += 2
+    }
+    let out: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "binding*"), mk_vec(mut heap, pairs)]
+    for j in 1..args.len() {
+        out.push(args[j])
+    }
+    .Ok(mk_list(mut heap, out))
+}
+
+priv fn expand_with_redefs(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || !jolt.comp.form.is_vector(heap, args[0]) {
+        return .Err("with-redefs requires a binding vector")
+    }
+    let b = jolt.comp.form.seq_items(heap, args[0])
+    if (b.len() & 1) != 0 {
+        return .Err("with-redefs binding vector requires an even number of forms")
+    }
+    let save_binds: Vec<jolt.vm.value.JVal> = []
+    let set_forms: Vec<jolt.vm.value.JVal> = []
+    let restore_forms: Vec<jolt.vm.value.JVal> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let gv = next_gensym(mut heap, mut ctx, "redef_old")
+        let vform = mk_list(mut heap, [mk_sym(mut heap, "var"), b[i]])
+        save_binds.push(gv)
+        save_binds.push(mk_list(mut heap, [mk_core(mut heap, "var-get"), vform]))
+        let new_val = b[i + 1]
+        let const_fn = mk_list(mut heap, [mk_sym(mut heap, "fn*"), mk_vec(mut heap, [mk_sym(mut heap, "_")]), new_val])
+        set_forms.push(mk_list(mut heap, [mk_core(mut heap, "alter-var-root"), vform, const_fn]))
+        let old_fn = mk_list(mut heap, [mk_sym(mut heap, "fn*"), mk_vec(mut heap, [mk_sym(mut heap, "_")]), gv])
+        restore_forms.push(mk_list(mut heap, [mk_core(mut heap, "alter-var-root"), vform, old_fn]))
+        i += 2
+    }
+    let try_items: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "try")]
+    for j in 0..set_forms.len() {
+        try_items.push(set_forms[j])
+    }
+    for j in 1..args.len() {
+        try_items.push(args[j])
+    }
+    let fin_items: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "finally")]
+    for j in 0..restore_forms.len() {
+        fin_items.push(restore_forms[j])
+    }
+    try_items.push(mk_list(mut heap, fin_items))
+    .Ok(mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, save_binds), mk_list(mut heap, try_items)]))
+}
+
+priv fn expand_with_open(
+    mut heap: jolt.vm.heap.Heap,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || !jolt.comp.form.is_vector(heap, args[0]) {
+        return .Err("with-open requires a binding vector")
+    }
+    let b = jolt.comp.form.seq_items(heap, args[0])
+    if (b.len() & 1) != 0 {
+        return .Err("with-open binding vector requires an even number of forms")
+    }
+    let body: Vec<jolt.vm.value.JVal> = []
+    for i in 1..args.len() {
+        body.push(args[i])
+    }
+    let acc = mk_do(mut heap, body)
+    let i = b.len()
+    while i >= 2 {
+        i -= 2
+        let sym = b[i]
+        let init_e = b[i + 1]
+        let close_call = mk_list(mut heap, [mk_sym(mut heap, "."), sym, mk_sym(mut heap, "close")])
+        let try_f = mk_list(mut heap, [mk_sym(mut heap, "try"), acc, mk_list(mut heap, [mk_sym(mut heap, "finally"), close_call])])
+        acc = mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, [sym, init_e]), try_f])
+    }
+    .Ok(acc)
+}
+
+priv fn expand_extend_protocol(
+    mut heap: jolt.vm.heap.Heap,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() {
+        return .Err("extend-protocol requires a protocol symbol")
+    }
+    let proto_sym = args[0]
+    let do_items: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "do")]
+    let i: u64 = 1
+    while i < args.len() {
+        let type_sym = args[i]
+        i += 1
+        let et: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "extend-type*"), type_sym, proto_sym]
+        while i < args.len() && jolt.comp.form.is_list(heap, args[i]) {
+            et.push(args[i])
+            i += 1
+        }
+        do_items.push(mk_list(mut heap, et))
+    }
+    .Ok(mk_list(mut heap, do_items))
+}
+
+priv fn expand_core_fast_path(
+    mut vm: jolt.vm.eval.Vm,
+    mut ctx: ExpandCtx,
+    head_name: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<Option<jolt.vm.value.JVal>, str> {
+    match head_name {
+        "defn" => .Ok(.Some(expand_defn(mut vm.heap, args, false, false)?))
+        "defn-" => .Ok(.Some(expand_defn(mut vm.heap, args, true, false)?))
+        "defmacro" => .Ok(.Some(expand_defn(mut vm.heap, args, false, true)?))
+        "defonce" => {
+            if args.len() != 2 || !jolt.comp.form.is_symbol(vm.heap, args[0]) {
+                return .Err("defonce requires a symbol and init expression")
+            }
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "defonce*"), args[0], args[1]])))
+        }
+        "declare" => {
+            let out: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "do")]
+            for i in 0..args.len() {
+                out.push(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "def"), args[i]]))
+            }
+            .Ok(.Some(mk_list(mut vm.heap, out)))
+        }
+        "ns" => {
+            let full: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "ns*")]
+            for i in 0..args.len() {
+                full.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, full)))
+        }
+        "import" => {
+            let full: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "import*")]
+            for i in 0..args.len() {
+                full.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, full)))
+        }
+        "defprotocol" => {
+            let full: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "defprotocol*")]
+            for i in 0..args.len() {
+                full.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, full)))
+        }
+        "defrecord" => {
+            let full: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "defrecord*")]
+            for i in 0..args.len() {
+                full.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, full)))
+        }
+        "deftype" => {
+            let full: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "deftype*")]
+            for i in 0..args.len() {
+                full.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, full)))
+        }
+        "reify" => {
+            let full: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "reify*")]
+            for i in 0..args.len() {
+                full.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, full)))
+        }
+        "extend-protocol" => .Ok(.Some(expand_extend_protocol(mut vm.heap, args)?))
+        "extend-type" => {
+            let full: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "extend-type*")]
+            for i in 0..args.len() {
+                full.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, full)))
+        }
+        "defmulti" => {
+            let full: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "defmulti*")]
+            for i in 0..args.len() {
+                full.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, full)))
+        }
+        "defmethod" => {
+            let full: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "defmethod*")]
+            for i in 0..args.len() {
+                full.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, full)))
+        }
+        "let" => .Ok(.Some(expand_let(mut vm.heap, mut ctx, args)?))
+        "fn" => .Ok(.Some(expand_fn(mut vm.heap, mut ctx, args)?))
+        "letfn" => .Ok(.Some(expand_letfn(mut vm.heap, args)?))
+        "loop" => .Ok(.Some(expand_loop(mut vm.heap, mut ctx, args)?))
+        "when" => {
+            if args.is_empty() {
+                return .Err("when requires a test expression")
+            }
+            let body: Vec<jolt.vm.value.JVal> = []
+            for i in 1..args.len() {
+                body.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "if"), args[0], mk_do(mut vm.heap, body), jolt.vm.value.JVal.nil()])))
+        }
+        "when-not" => {
+            if args.is_empty() {
+                return .Err("when-not requires a test expression")
+            }
+            let body: Vec<jolt.vm.value.JVal> = []
+            for i in 1..args.len() {
+                body.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "if"), args[0], jolt.vm.value.JVal.nil(), mk_do(mut vm.heap, body)])))
+        }
+        "if-not" => {
+            if args.len() < 2 || args.len() > 3 {
+                return .Err("if-not requires 2 or 3 arguments")
+            }
+            let else_e = if args.len() == 3 { args[2] } else { jolt.vm.value.JVal.nil() }
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "if"), args[0], else_e, args[1]])))
+        }
+        "when-let" => {
+            if args.is_empty() || !jolt.comp.form.is_vector(vm.heap, args[0]) {
+                return .Err("when-let requires [sym expr]")
+            }
+            let b = jolt.comp.form.seq_items(vm.heap, args[0])
+            if b.len() != 2 {
+                return .Err("when-let binding vector requires 2 elements")
+            }
+            let gt = next_gensym(mut vm.heap, mut ctx, "wl")
+            let body: Vec<jolt.vm.value.JVal> = []
+            for i in 1..args.len() {
+                body.push(args[i])
+            }
+            let inner = mk_list(mut vm.heap, [mk_core(mut vm.heap, "let"), mk_vec(mut vm.heap, [b[0], gt]), mk_do(mut vm.heap, body)])
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, [gt, b[1]]), mk_list(mut vm.heap, [mk_sym(mut vm.heap, "if"), gt, inner, jolt.vm.value.JVal.nil()])])))
+        }
+        "when-some" => {
+            if args.is_empty() || !jolt.comp.form.is_vector(vm.heap, args[0]) {
+                return .Err("when-some requires [sym expr]")
+            }
+            let b = jolt.comp.form.seq_items(vm.heap, args[0])
+            if b.len() != 2 {
+                return .Err("when-some binding vector requires 2 elements")
+            }
+            let gt = next_gensym(mut vm.heap, mut ctx, "ws")
+            let body: Vec<jolt.vm.value.JVal> = []
+            for i in 1..args.len() {
+                body.push(args[i])
+            }
+            let inner = mk_list(mut vm.heap, [mk_core(mut vm.heap, "let"), mk_vec(mut vm.heap, [b[0], gt]), mk_do(mut vm.heap, body)])
+            let cond_n = mk_list(mut vm.heap, [mk_core(mut vm.heap, "nil?"), gt])
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, [gt, b[1]]), mk_list(mut vm.heap, [mk_sym(mut vm.heap, "if"), cond_n, jolt.vm.value.JVal.nil(), inner])])))
+        }
+        "when-first" => {
+            if args.is_empty() || !jolt.comp.form.is_vector(vm.heap, args[0]) {
+                return .Err("when-first requires [sym expr]")
+            }
+            let b = jolt.comp.form.seq_items(vm.heap, args[0])
+            if b.len() != 2 {
+                return .Err("when-first binding vector requires 2 elements")
+            }
+            let gs = next_gensym(mut vm.heap, mut ctx, "wf")
+            let body: Vec<jolt.vm.value.JVal> = []
+            for i in 1..args.len() {
+                body.push(args[i])
+            }
+            let inner = mk_list(mut vm.heap, [mk_core(mut vm.heap, "let"), mk_vec(mut vm.heap, [b[0], mk_list(mut vm.heap, [mk_core(mut vm.heap, "first"), gs])]), mk_do(mut vm.heap, body)])
+            let seq_e = mk_list(mut vm.heap, [mk_core(mut vm.heap, "seq"), b[1]])
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, [gs, seq_e]), mk_list(mut vm.heap, [mk_sym(mut vm.heap, "if"), gs, inner, jolt.vm.value.JVal.nil()])])))
+        }
+        "if-let" => {
+            if args.len() < 2 || args.len() > 3 || !jolt.comp.form.is_vector(vm.heap, args[0]) {
+                return .Err("if-let requires [sym expr] then else?")
+            }
+            let b = jolt.comp.form.seq_items(vm.heap, args[0])
+            if b.len() != 2 {
+                return .Err("if-let binding vector requires 2 elements")
+            }
+            let gt = next_gensym(mut vm.heap, mut ctx, "il")
+            let else_e = if args.len() == 3 { args[2] } else { jolt.vm.value.JVal.nil() }
+            let then_e = mk_list(mut vm.heap, [mk_core(mut vm.heap, "let"), mk_vec(mut vm.heap, [b[0], gt]), args[1]])
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, [gt, b[1]]), mk_list(mut vm.heap, [mk_sym(mut vm.heap, "if"), gt, then_e, else_e])])))
+        }
+        "if-some" => {
+            if args.len() < 2 || args.len() > 3 || !jolt.comp.form.is_vector(vm.heap, args[0]) {
+                return .Err("if-some requires [sym expr] then else?")
+            }
+            let b = jolt.comp.form.seq_items(vm.heap, args[0])
+            if b.len() != 2 {
+                return .Err("if-some binding vector requires 2 elements")
+            }
+            let gt = next_gensym(mut vm.heap, mut ctx, "is")
+            let else_e = if args.len() == 3 { args[2] } else { jolt.vm.value.JVal.nil() }
+            let then_e = mk_list(mut vm.heap, [mk_core(mut vm.heap, "let"), mk_vec(mut vm.heap, [b[0], gt]), args[1]])
+            let cond_n = mk_list(mut vm.heap, [mk_core(mut vm.heap, "nil?"), gt])
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, [gt, b[1]]), mk_list(mut vm.heap, [mk_sym(mut vm.heap, "if"), cond_n, else_e, then_e])])))
+        }
+        "cond" => .Ok(.Some(expand_cond(mut vm.heap, args)?))
+        "condp" => .Ok(.Some(expand_condp(mut vm.heap, mut ctx, args)?))
+        "case" => .Ok(.Some(expand_case(mut vm.heap, mut ctx, args)?))
+        "->" => .Ok(.Some(expand_thread_first(mut vm.heap, args)?))
+        "->>" => .Ok(.Some(expand_thread_last(mut vm.heap, args)?))
+        "cond->" => .Ok(.Some(expand_cond_thread(mut vm.heap, mut ctx, args, false)?))
+        "cond->>" => .Ok(.Some(expand_cond_thread(mut vm.heap, mut ctx, args, true)?))
+        "some->" => .Ok(.Some(expand_some_thread(mut vm.heap, mut ctx, args, false)?))
+        "some->>" => .Ok(.Some(expand_some_thread(mut vm.heap, mut ctx, args, true)?))
+        "as->" => {
+            if args.len() < 2 {
+                return .Err("as-> requires expr and name")
+            }
+            let binds: Vec<jolt.vm.value.JVal> = [args[1], args[0]]
+            for i in 2..args.len() {
+                binds.push(args[1])
+                binds.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, binds), args[1]])))
+        }
+        "or" => .Ok(.Some(expand_or(mut vm.heap, mut ctx, args)))
+        "and" => .Ok(.Some(expand_and(mut vm.heap, mut ctx, args)))
+        ".." => {
+            if args.len() < 2 {
+                return .Err(".. requires at least target and one form")
+            }
+            let acc = args[0]
+            for i in 1..args.len() {
+                acc = mk_list(mut vm.heap, [mk_sym(mut vm.heap, "."), acc, args[i]])
+            }
+            .Ok(.Some(acc))
+        }
+        "doto" => {
+            if args.is_empty() {
+                return .Err("doto requires an expression")
+            }
+            let gx = next_gensym(mut vm.heap, mut ctx, "doto")
+            let do_items: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "do")]
+            for i in 1..args.len() {
+                do_items.push(expand_thread_first(mut vm.heap, [gx, args[i]])?)
+            }
+            do_items.push(gx)
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, [gx, args[0]]), mk_list(mut vm.heap, do_items)])))
+        }
+        "dotimes" => .Ok(.Some(expand_dotimes(mut vm.heap, mut ctx, args)?))
+        "doseq" => {
+            if args.is_empty() {
+                return .Err("doseq requires a binding vector")
+            }
+            let body: Vec<jolt.vm.value.JVal> = []
+            for i in 1..args.len() {
+                body.push(args[i])
+            }
+            .Ok(.Some(expand_doseq_or_for(mut vm.heap, mut ctx, args[0], mk_do(mut vm.heap, body), false)?))
+        }
+        "for" => {
+            if args.len() < 2 {
+                return .Err("for requires a binding vector and body expression")
+            }
+            .Ok(.Some(expand_doseq_or_for(mut vm.heap, mut ctx, args[0], args[1], true)?))
+        }
+        "binding" => .Ok(.Some(expand_binding(mut vm.heap, args)?))
+        "with-redefs" => .Ok(.Some(expand_with_redefs(mut vm.heap, mut ctx, args)?))
+        "with-local-vars" => {
+            if args.is_empty() || !jolt.comp.form.is_vector(vm.heap, args[0]) {
+                return .Err("with-local-vars requires a binding vector")
+            }
+            let b = jolt.comp.form.seq_items(vm.heap, args[0])
+            if (b.len() & 1) != 0 {
+                return .Err("with-local-vars binding vector requires an even number of forms")
+            }
+            let let_binds: Vec<jolt.vm.value.JVal> = []
+            let dyn_binds: Vec<jolt.vm.value.JVal> = []
+            let i: u64 = 0
+            while i < b.len() {
+                let gsym = next_gensym(mut vm.heap, mut ctx, "lvar")
+                let dsym = attach_kv_meta(mut vm.heap, gsym, "dynamic", jolt.vm.value.JVal.true_val())
+                let vname = jolt.comp.form.symbol_name(vm.heap, gsym) ?? "lvar"
+                let vid = jolt.vm.var_ns.intern_dyn_var(mut vm.env, ctx.current_ns, vname, jolt.vm.value.JVal.nil())
+                let _ = dsym
+                let vval = jolt.vm.value.JVal.var_id(vid)
+                let_binds.push(b[i])
+                let_binds.push(vval)
+                dyn_binds.push(vval)
+                dyn_binds.push(b[i + 1])
+                i += 2
+            }
+            let bind_call: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "binding*"), mk_vec(mut vm.heap, dyn_binds)]
+            for j in 1..args.len() {
+                bind_call.push(args[j])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, let_binds), mk_list(mut vm.heap, bind_call)])))
+        }
+        "with-open" => .Ok(.Some(expand_with_open(mut vm.heap, args)?))
+        "lazy-seq" => {
+            let fn_form: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "fn*"), mk_vec(mut vm.heap, [])]
+            for i in 0..args.len() {
+                fn_form.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "lazy-seq*"), mk_list(mut vm.heap, fn_form)])))
+        }
+        "delay" => {
+            let fn_form: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "fn*"), mk_vec(mut vm.heap, [])]
+            for i in 0..args.len() {
+                fn_form.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "delay*"), mk_list(mut vm.heap, fn_form)])))
+        }
+        "assert" => {
+            if args.is_empty() || args.len() > 2 {
+                return .Err("assert requires 1 or 2 arguments")
+            }
+            let msg = if args.len() == 2 {
+                args[1]
+            } else {
+                jolt.vm.heap.alloc_string(mut vm.heap, "Assert failed")
+            }
+            let ex = mk_list(mut vm.heap, [
+                mk_qsym(mut vm.heap, "jolt.comp", "make-error"),
+                jolt.vm.value.JVal.fixnum(jolt.vm.var_ns.CLASS_ASSERTION_ERROR.to_i64()),
+                msg,
+                jolt.vm.value.JVal.nil()
+            ])
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "if"), args[0], jolt.vm.value.JVal.nil(), mk_list(mut vm.heap, [mk_sym(mut vm.heap, "throw"), ex])])))
+        }
+        "comment" => .Ok(.Some(jolt.vm.value.JVal.nil()))
+        "time" => {
+            if args.len() != 1 {
+                return .Err("time requires 1 argument")
+            }
+            .Ok(.Some(args[0]))
+        }
+        "locking" => {
+            if args.is_empty() {
+                return .Err("locking requires a lock expression")
+            }
+            let gx = next_gensym(mut vm.heap, mut ctx, "lock")
+            let body: Vec<jolt.vm.value.JVal> = []
+            for i in 1..args.len() {
+                body.push(args[i])
+            }
+            let enter_f = mk_list(mut vm.heap, [mk_sym(mut vm.heap, "monitor-enter"), gx])
+            let exit_f = mk_list(mut vm.heap, [mk_sym(mut vm.heap, "monitor-exit"), gx])
+            let try_f = mk_list(mut vm.heap, [mk_sym(mut vm.heap, "try"), mk_do(mut vm.heap, body), mk_list(mut vm.heap, [mk_sym(mut vm.heap, "finally"), exit_f])])
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, [gx, args[0]]), enter_f, try_f])))
+        }
+        _ => .Ok(.None)
+    }
+}
+
+priv fn expand_interop_sugar(
+    mut vm: jolt.vm.eval.Vm,
+    cur_ns: str,
+    sym_ns: Option<str>,
+    sym_name: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.value.JVal> {
+    if sym_ns is .Some(ns) {
+        if !is_known_ns_or_alias(vm.env, cur_ns, ns)
+            && (starts_with_upper_or_has_dot(ns) || is_imported_class(vm.env, cur_ns, ns))
+        {
+            let cls_sym = mk_sym(mut vm.heap, ns)
+            let m_sym = mk_sym(mut vm.heap, sym_name)
+            let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() + 3)
+            out.push(mk_sym(mut vm.heap, "."))
+            out.push(cls_sym)
+            out.push(m_sym)
+            for i in 0..args.len() {
+                out.push(args[i])
+            }
+            return .Some(mk_list(mut vm.heap, out))
+        }
+        return .None
+    }
+    if sym_name == "." || sym_name == ".." {
+        return .None
+    }
+    if sym_name.starts_with(".-") && sym_name.len() > 2 {
+        if args.len() == 1 {
+            let f_sym = mk_sym(mut vm.heap, sym_name[1..sym_name.len()].clone())
+            return .Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "."), args[0], f_sym]))
+        }
+        return .None
+    }
+    if sym_name.starts_with(".") && sym_name.len() > 1 {
+        if !args.is_empty() {
+            let m_sym = mk_sym(mut vm.heap, sym_name[1..sym_name.len()].clone())
+            let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() + 2)
+            out.push(mk_sym(mut vm.heap, "."))
+            out.push(args[0])
+            out.push(m_sym)
+            for i in 1..args.len() {
+                out.push(args[i])
+            }
+            return .Some(mk_list(mut vm.heap, out))
+        }
+        return .None
+    }
+    if sym_name.ends_with(".") && sym_name.len() > 1 {
+        let cls_name: view str = sym_name[0..(sym_name.len() - 1)]
+        let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() + 2)
+        out.push(mk_sym(mut vm.heap, "new"))
+        out.push(mk_sym(mut vm.heap, cls_name.to_owned()))
+        for i in 0..args.len() {
+            out.push(args[i])
+        }
+        return .Some(mk_list(mut vm.heap, out))
+    }
+    .None
+}
+
+// ============================================================================
+// Macro closure invocation (standard & external-host-aware)
+// ============================================================================
+
+priv fn invoke_macro_with(
+    mut vm: jolt.vm.eval.Vm,
+    macro_fn: jolt.vm.value.JVal,
+    args: [jolt.vm.value.JVal],
+    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let saved_queue = std.mem.take(mut vm.ready_queue)
+    let saved_head = vm.ready_head
+    let saved_cur = vm.cur_fiber_slot
+    vm.ready_head = 0
+
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, macro_fn)
+    for i in 0..args.len() {
+        jolt.vm.heap.push_root(mut vm.heap, args[i])
+    }
+    let (slot, _fid, _h) = jolt.vm.fiber.alloc_fiber_slot(
+        mut vm,
+        vm.env.user_ns_id,
+        jolt.vm.value.NO_ID,
+        0u32,
+        1u64,
+        true
+    )
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+
+    let argc = args.len().to_u16()
+    let max_r = (args.len() + 2).to_u16()
+    let code: Vec<u32> = []
+    if argc <= 255u16 {
+        code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 0u8, argc.to_u8()))
+    } else {
+        jolt.vm.bytecode.push_wide_arg(mut code, jolt.vm.bytecode.WIDE_ARG_CALL, 0u16, 0u16, argc)
+    }
+    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+    let tmp_proto = jolt.vm.bytecode.FnProto {
+        id: 0
+        name: "__macro_call__"
+        ns_name: "jolt.comp"
+        arities: [jolt.vm.bytecode.FnArity {
+            param_count: (argc + 1u16)
+            is_variadic: false
+            entry_pc: 0
+            max_regs: max_r
+        }]
+        max_regs: max_r
+        code: move code
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0
+        backedge_count: 0
+        jit_entry: 0
+        jit_disabled: true
+    }
+    let pid = jolt.vm.eval.register_proto(mut vm, move tmp_proto).ok() ?? vm.boot_proto_id
+
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r.to_u64())
+    regs.push(macro_fn)
+    for i in 0..args.len() {
+        regs.push(args[i])
+    }
+    regs.push(jolt.vm.value.JVal.nil())
+
+    let su = slot.to_u64()
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id: pid
+        closure_val: jolt.vm.value.JVal.nil()
+        pc: 0
+        base: 0
+        ret_reg: 0
+        argc: (argc + 1u16)
+        extent_base: 0
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+    jolt.vm.eval.run_scheduler_with(mut vm, host_dispatch)
+
+    vm.ready_queue = move saved_queue
+    vm.ready_head = saved_head
+    vm.cur_fiber_slot = saved_cur
+    if saved_cur != jolt.vm.value.NO_ID && saved_cur.to_u64() < vm.fibers.len() && vm.fibers[saved_cur.to_u64()].alive {
+        vm.fibers[saved_cur.to_u64()].state = .Running
+    }
+    match vm.fibers[su].state {
+        .Done => .Ok(vm.fibers[su].result)
+        .Dead => .Err(vm.fibers[su].error)
+        _ => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "macro did not terminate", jolt.vm.value.JVal.nil()))
+    }
+}
+
+// ============================================================================
+// Public macroexpand APIs
+// ============================================================================
+
+priv fn noop_host(
+    mut vm: jolt.vm.eval.Vm,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let _ = args
+    .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled host fn $host_fn_id during macroexpansion", jolt.vm.value.JVal.nil()))
+}
+
+priv fn macroexpand_1_inner(
+    mut vm: jolt.vm.eval.Vm,
+    mut ctx: ExpandCtx,
+    form: jolt.vm.value.JVal,
+    use_host: bool,
+    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<(jolt.vm.value.JVal, bool), str> {
+    if !jolt.comp.form.is_list(vm.heap, form) {
+        return .Ok((form, false))
+    }
+    let items = jolt.comp.form.seq_items(vm.heap, form)
+    if items.is_empty() {
+        return .Ok((form, false))
+    }
+    let .Some((sym_ns, sym_name)) = jolt.comp.form.symbol_parts(vm.heap, items[0]) else {
+        return .Ok((form, false))
+    }
+    // 1. Local shadowing ALWAYS bypasses macros and core fast-paths.
+    if sym_ns.is_none() && is_local(ctx, sym_name) {
+        return .Ok((form, false))
+    }
+    // 2. Resolve in vm.env.
+    let lookup = lookup_var_for_macro(vm.env, ctx.current_ns, sym_ns, sym_name)
+    let args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len() - 1)
+    for i in 1..items.len() {
+        args.push(items[i])
+    }
+    // 3. Bound macro Var -> invoke closure with (&form, &env, args...).
+    if lookup.found_var && lookup.is_macro && lookup.is_bound {
+        let macro_fn = vm.env.vars[lookup.var_id.to_u64()].root
+        let env_map = build_env_map(mut vm.heap, ctx)
+        let call_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() + 2)
+        call_args.push(form)
+        call_args.push(env_map)
+        for i in 0..args.len() {
+            call_args.push(args[i])
+        }
+        let res = if use_host {
+            invoke_macro_with(mut vm, macro_fn, call_args, host_dispatch)
+        } else {
+            jolt.vm.eval.call_value(mut vm, macro_fn, call_args)
+        }
+        return match res {
+            .Ok(expanded) => .Ok((expanded, true))
+            .Err(exc) => {
+                let msg = jolt.vm.eval.throwable_message(vm.heap, exc)
+                .Err("Error expanding macro $sym_name: $msg")
+            }
+        }
+    }
+    // 4. Bypass core fast-path if a non-macro Var shadows it in current_ns or redefs clojure.core.
+    if lookup.found_var && !lookup.is_macro && lookup.is_bound && (lookup.from_current_ns || lookup.from_core) {
+        return .Ok((form, false))
+    }
+    // 5. Host interop sugar (only when not shadowed by an existing Var in current_ns).
+    if !lookup.found_var {
+        if expand_interop_sugar(mut vm, ctx.current_ns, sym_ns, sym_name, args) is .Some(sugar) {
+            return .Ok((sugar, true))
+        }
+    }
+    // 6. Pure-Blood fast-path for unmodified clojure.core macros.
+    if is_core_or_bare(vm.heap, items[0], sym_name) {
+        if expand_core_fast_path(mut vm, mut ctx, sym_name, args)? is .Some(expanded) {
+            return .Ok((expanded, true))
+        }
+    }
+    .Ok((form, false))
+}
+
+pub fn macroexpand_1(
+    mut vm: jolt.vm.eval.Vm,
+    mut ctx: ExpandCtx,
+    form: jolt.vm.value.JVal
+) -> Result<(jolt.vm.value.JVal, bool), str> {
+    macroexpand_1_inner(mut vm, mut ctx, form, false, noop_host)
+}
+
+pub fn macroexpand_1_with(
+    mut vm: jolt.vm.eval.Vm,
+    mut ctx: ExpandCtx,
+    form: jolt.vm.value.JVal,
+    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<(jolt.vm.value.JVal, bool), str> {
+    macroexpand_1_inner(mut vm, mut ctx, form, true, host_dispatch)
+}
+
+pub fn macroexpand(
+    mut vm: jolt.vm.eval.Vm,
+    mut ctx: ExpandCtx,
+    form: jolt.vm.value.JVal
+) -> Result<jolt.vm.value.JVal, str> {
+    let cur = form
+    let steps: u32 = 0
+    loop {
+        let (next, changed) = macroexpand_1(mut vm, mut ctx, cur)?
+        if !changed {
+            return .Ok(next)
+        }
+        cur = next
+        steps += 1
+        if steps >= ctx.max_depth {
+            return .Err("Macroexpansion recursion limit exceeded (${ctx.max_depth})")
+        }
+    }
+    .Ok(cur)
+}
+
+pub fn macroexpand_with(
+    mut vm: jolt.vm.eval.Vm,
+    mut ctx: ExpandCtx,
+    form: jolt.vm.value.JVal,
+    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<jolt.vm.value.JVal, str> {
+    let cur = form
+    let steps: u32 = 0
+    loop {
+        let (next, changed) = macroexpand_1_with(mut vm, mut ctx, cur, host_dispatch)?
+        if !changed {
+            return .Ok(next)
+        }
+        cur = next
+        steps += 1
+        if steps >= ctx.max_depth {
+            return .Err("Macroexpansion recursion limit exceeded (${ctx.max_depth})")
+        }
+    }
+    .Ok(cur)
+}

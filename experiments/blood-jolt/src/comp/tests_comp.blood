@@ -1,0 +1,1210 @@
+namespace jolt.comp.tests_comp
+
+// Comprehensive end-to-end tests for `jolt.comp.expander` and `jolt.comp.compiler`
+// executing real Clojure source through:
+//   `jolt.comp.form` -> `jolt.comp.expander` -> `jolt.comp.compiler` -> `jolt.vm.eval.Vm`.
+
+// ============================================================================
+// Minimal test bootstrap for Clojure core Vars + host dispatch wrapper
+// ============================================================================
+
+priv fn def_core_val(mut vm: jolt.vm.eval.Vm, name: str, val: jolt.vm.value.JVal) {
+    let vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", name)
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid, val)
+}
+
+priv fn def_ns_val(mut vm: jolt.vm.eval.Vm, ns_name: str, name: str, val: jolt.vm.value.JVal) {
+    let vid = jolt.vm.var_ns.intern_var(mut vm.env, ns_name, name)
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid, val)
+}
+
+priv fn def_core_host(mut vm: jolt.vm.eval.Vm, name: str) {
+    let hid = jolt.vm.eval.register_host_fn(mut vm, "test.core/$name")
+    def_core_val(mut vm, name, jolt.vm.value.JVal.host_fn_id(hid))
+}
+
+priv fn val_to_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    if v.is_nil() { return "" }
+    if v.is_true() { return "true" }
+    if v.is_false() { return "false" }
+    if v.is_string() { return jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()) }
+    if v.is_fixnum() { return std.text.show(v.as_fixnum()) }
+    if v.is_inline_double() { return std.text.show(v.as_inline_f64()) }
+    if v.is_char() {
+        let b = std.bytes.Bytes.new()
+        let cp = v.as_char()
+        if cp < 128u32 { b.push_byte(cp.to_u8()) }
+        return b.to_str() catch { std.Malformed { .. } => "?" }
+    }
+    if v.is_keyword() {
+        if jolt.comp.form.keyword_parts(heap, v) is .Some((ns_o, nm)) {
+            return match ns_o {
+                .Some(ns) => ":$ns/$nm"
+                .None => ":$nm"
+            }
+        }
+    }
+    if jolt.comp.form.symbol_parts(heap, v) is .Some((ns_o, nm)) {
+        return match ns_o {
+            .Some(ns) => "$ns/$nm"
+            .None => nm
+        }
+    }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            match heap.objs[u].obj {
+                .Long64(n) => return std.text.show(n)
+                .RawDouble { bits, .. } => return std.text.show(std.f64.from_bits(bits))
+                .JvmObj { kind: 1u32, payload_idx, .. } => {
+                    return jolt.vm.intern.get_str(heap.intern.strings, payload_idx)
+                }
+                _ => ()
+            }
+        }
+    }
+    ""
+}
+
+priv fn test_host_dispatch(
+    mut vm: jolt.vm.eval.Vm,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let name = if host_fn_id.to_u64() < vm.host_fns.len() {
+        vm.host_fns[host_fn_id.to_u64()].name.clone()
+    } else {
+        return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn", nil_v))
+    }
+    if name.starts_with("jolt.comp/") || name.starts_with("jolt.interop/") {
+        return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
+    }
+    match name {
+        "test.core/str" => {
+            let out = ""
+            for i in 0..args.len() {
+                out.push(val_to_str(vm.heap, args[i]))
+            }
+            .Ok(jolt.vm.heap.alloc_string(mut vm.heap, out))
+        }
+        "test.core/subs" => {
+            if args.len() < 2 || !args[0].is_string() { return .Ok(nil_v) }
+            let start = (jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0).to_u32()
+            let end = if args.len() >= 3 {
+                (jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0).to_u32()
+            } else {
+                jolt.vm.intern.codepoint_len(vm.heap.intern.strings, args[0].as_string_id())
+            }
+            match jolt.vm.intern.subs_codepoints(vm.heap.intern.strings, args[0].as_string_id(), start, end) {
+                .Ok(s) => .Ok(jolt.vm.heap.alloc_string(mut vm.heap, s))
+                .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, msg, nil_v))
+            }
+        }
+        "test.core/dissoc" => {
+            if args.is_empty() { return .Ok(nil_v) }
+            let cur = args[0]
+            for i in 1..args.len() {
+                cur = jolt.vm.ops.coll_dissoc(mut vm.heap, cur, args[i]).ok() ?? cur
+            }
+            .Ok(cur)
+        }
+        "test.core/disj" => {
+            if args.is_empty() { return .Ok(nil_v) }
+            let cur = args[0]
+            for i in 1..args.len() {
+                cur = jolt.vm.ops.set_disj(mut vm.heap, cur, args[i]).ok() ?? cur
+            }
+            .Ok(cur)
+        }
+        "test.core/keys" => {
+            if args.is_empty() || args[0].is_nil() { return .Ok(nil_v) }
+            let es = jolt.vm.ops.map_entries_raw(vm.heap, args[0])
+            if es.is_empty() { return .Ok(nil_v) }
+            let ks: Vec<jolt.vm.value.JVal> = []
+            for p in es { ks.push(p.0) }
+            .Ok(jolt.vm.ops.list_from_slice(mut vm.heap, ks))
+        }
+        "test.core/vals" => {
+            if args.is_empty() || args[0].is_nil() { return .Ok(nil_v) }
+            let es = jolt.vm.ops.map_entries_raw(vm.heap, args[0])
+            if es.is_empty() { return .Ok(nil_v) }
+            let vs: Vec<jolt.vm.value.JVal> = []
+            for p in es { vs.push(p.1) }
+            .Ok(jolt.vm.ops.list_from_slice(mut vm.heap, vs))
+        }
+        "test.core/symbol" => {
+            if args.len() == 1 && args[0].is_string() {
+                let nm = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
+                return .Ok(jolt.vm.heap.alloc_symbol(mut vm.heap, .None, nm))
+            }
+            if args.len() == 2 && args[0].is_string() && args[1].is_string() {
+                let ns = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
+                let nm = jolt.vm.intern.get_str(vm.heap.intern.strings, args[1].as_string_id())
+                return .Ok(jolt.vm.heap.alloc_symbol(mut vm.heap, .Some(ns), nm))
+            }
+            .Ok(nil_v)
+        }
+        "test.core/keyword" => {
+            if args.len() == 1 {
+                if args[0].is_keyword() { return .Ok(args[0]) }
+                let nm = val_to_str(vm.heap, args[0])
+                return .Ok(jolt.vm.heap.intern_keyword(mut vm.heap, .None, nm))
+            }
+            if args.len() == 2 {
+                let ns = val_to_str(vm.heap, args[0])
+                let nm = val_to_str(vm.heap, args[1])
+                return .Ok(jolt.vm.heap.intern_keyword(mut vm.heap, .Some(ns), nm))
+            }
+            .Ok(nil_v)
+        }
+        "test.core/name" => {
+            if args.is_empty() { return .Ok(nil_v) }
+            if args[0].is_string() { return .Ok(args[0]) }
+            if jolt.comp.form.keyword_parts(vm.heap, args[0]) is .Some((_, nm)) {
+                return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, nm))
+            }
+            if jolt.comp.form.symbol_parts(vm.heap, args[0]) is .Some((_, nm)) {
+                return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, nm))
+            }
+            .Ok(nil_v)
+        }
+        "test.core/namespace" => {
+            if args.is_empty() { return .Ok(nil_v) }
+            if jolt.comp.form.keyword_parts(vm.heap, args[0]) is .Some((.Some(ns), _)) {
+                return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, ns))
+            }
+            if jolt.comp.form.symbol_parts(vm.heap, args[0]) is .Some((.Some(ns), _)) {
+                return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, ns))
+            }
+            .Ok(nil_v)
+        }
+        "test.core/gensym" => {
+            let pfx = if !args.is_empty() && args[0].is_string() {
+                jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
+            } else { "G__" }
+            let n = vm.step_count
+            .Ok(jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "${pfx}__$n"))
+        }
+        "test.core/list?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && jolt.comp.form.is_list(vm.heap, args[0])))
+        "test.core/vector?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && jolt.comp.form.is_vector(vm.heap, args[0])))
+        "test.core/map?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && jolt.comp.form.is_map(vm.heap, args[0])))
+        "test.core/set?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && jolt.comp.form.is_set(vm.heap, args[0])))
+        "test.core/seq?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && jolt.comp.form.is_list(vm.heap, args[0])))
+        "test.core/symbol?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && jolt.comp.form.is_symbol(vm.heap, args[0])))
+        "test.core/keyword?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && args[0].is_keyword()))
+        "test.core/string?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && args[0].is_string()))
+        "test.core/number?" => .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && jolt.vm.ops.is_number(vm.heap, args[0])))
+        "test.core/fn?" => {
+            let ok = !args.is_empty() && (args[0].is_host_fn() || (args[0].is_obj() && (vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .Closure { .. })))
+            .Ok(jolt.vm.value.JVal.bool_val(ok))
+        }
+        "test.core/deref" => {
+            if args.is_empty() { return .Ok(nil_v) }
+            let target = args[0]
+            if target.is_obj() && (vm.heap.objs[target.as_obj_id().to_u64()].obj is .Delay { .. }) {
+                let d_hid = jolt.vm.eval.register_host_fn(mut vm, "jolt.comp/delay-deref")
+                return jolt.comp.compiler.dispatch_compiler_host(mut vm, d_hid, [target])
+            }
+            if target.is_obj() && (vm.heap.objs[target.as_obj_id().to_u64()].obj is .LazySeq { .. }) {
+                let l_hid = jolt.vm.eval.register_host_fn(mut vm, "jolt.comp/lazy-seq-force")
+                return jolt.comp.compiler.dispatch_compiler_host(mut vm, l_hid, [target])
+            }
+            if target.is_var() {
+                return .Ok(jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, target.as_var_id()))
+            }
+            if target.is_obj() {
+                let u = target.as_obj_id().to_u64()
+                match vm.heap.objs[u].obj {
+                    .Atom { val, .. } => return .Ok(val)
+                    .Volatile { val } => return .Ok(val)
+                    .Promise { val, realized, .. } => return .Ok(if realized { val } else { nil_v })
+                    _ => ()
+                }
+            }
+            .Ok(nil_v)
+        }
+        _ => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled test host fn: $name", nil_v))
+    }
+}
+
+priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
+    let vm = jolt.vm.eval.Vm.new()
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+
+    // Wire built-in VM host fns into clojure.core & jolt.fibers.
+    def_core_val(mut vm, "atom", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_ATOM_MAKE))
+    def_core_val(mut vm, "reset!", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_ATOM_RESET))
+    def_core_val(mut vm, "swap!", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_ATOM_SWAP))
+    def_core_val(mut vm, "compare-and-set!", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_ATOM_CAS))
+    def_core_val(mut vm, "volatile!", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_VOLATILE_MAKE))
+    def_core_val(mut vm, "vreset!", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_VOLATILE_RESET))
+    def_core_val(mut vm, "promise", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_PROMISE_MAKE))
+    def_core_val(mut vm, "deliver", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_PROMISE_DELIVER))
+    def_core_val(mut vm, "realized?", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_IS_REALIZED))
+    def_core_val(mut vm, "ex-info", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_EX_INFO))
+    def_core_val(mut vm, "ex-data", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_EX_DATA))
+    def_core_val(mut vm, "ex-message", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_EX_MESSAGE))
+    def_core_val(mut vm, "var-get", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_VAR_GET))
+    def_core_val(mut vm, "var-set", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_VAR_SET))
+    def_core_val(mut vm, "alter-var-root", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_ALTER_VAR_ROOT))
+    def_core_val(mut vm, "bound?", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_VAR_BOUND))
+    def_ns_val(mut vm, "jolt.fibers", "spawn", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_FIBER_SPAWN))
+    def_ns_val(mut vm, "jolt.fibers", "join", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_FIBER_JOIN))
+    def_ns_val(mut vm, "jolt.fibers", "yield", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_FIBER_YIELD))
+
+    // Compiler runtime helpers exposed in clojure.core.
+    def_core_val(mut vm, "isa?", jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "jolt.comp/isa?")))
+    def_core_val(mut vm, "derive", jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "jolt.comp/derive")))
+    def_core_val(mut vm, "satisfies?", jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "jolt.comp/satisfies?")))
+    def_core_val(mut vm, "meta", jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "jolt.comp/meta")))
+    def_core_val(mut vm, "with-meta", jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "jolt.comp/with-meta")))
+    def_core_val(mut vm, "record-get", jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "jolt.comp/record-get")))
+    def_core_val(mut vm, "record-assoc", jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "jolt.comp/record-assoc")))
+
+    // Test-only host helpers.
+    def_core_host(mut vm, "str")
+    def_core_host(mut vm, "subs")
+    def_core_host(mut vm, "dissoc")
+    def_core_host(mut vm, "disj")
+    def_core_host(mut vm, "keys")
+    def_core_host(mut vm, "vals")
+    def_core_host(mut vm, "symbol")
+    def_core_host(mut vm, "keyword")
+    def_core_host(mut vm, "name")
+    def_core_host(mut vm, "namespace")
+    def_core_host(mut vm, "gensym")
+    def_core_host(mut vm, "list?")
+    def_core_host(mut vm, "vector?")
+    def_core_host(mut vm, "map?")
+    def_core_host(mut vm, "set?")
+    def_core_host(mut vm, "seq?")
+    def_core_host(mut vm, "symbol?")
+    def_core_host(mut vm, "keyword?")
+    def_core_host(mut vm, "string?")
+    def_core_host(mut vm, "number?")
+    def_core_host(mut vm, "fn?")
+    def_core_host(mut vm, "deref")
+
+    // Pure VM bytecode core helper protos (callable inside swap!/call_value too!).
+    let p_count = jolt.vm.bytecode.FnProto {
+        id: 0, name: "count", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_COUNT, 1u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let cid_cnt = jolt.vm.eval.register_proto(mut vm, move p_count).ok() ?? 0u32
+    def_core_val(mut vm, "count", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: cid_cnt, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+
+    let p_first = jolt.vm.bytecode.FnProto {
+        id: 0, name: "first", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_FIRST, 1u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "first", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_first).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+
+    let p_next = jolt.vm.bytecode.FnProto {
+        id: 0, name: "next", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NEXT, 1u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "next", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_next).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+
+    let p_rest = jolt.vm.bytecode.FnProto {
+        id: 0, name: "rest", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_REST, 1u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "rest", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_rest).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+
+    let p_seq = jolt.vm.bytecode.FnProto {
+        id: 0, name: "seq", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SEQ, 1u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "seq", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_seq).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+
+    let p_inc = jolt.vm.bytecode.FnProto {
+        id: 0, name: "inc", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "inc", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_inc).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+
+    let p_dec = jolt.vm.bytecode.FnProto {
+        id: 0, name: "dec", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 1u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "dec", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_dec).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+
+    let p_conj = jolt.vm.bytecode.FnProto {
+        id: 0, name: "conj", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 2, is_variadic: false, entry_pc: 0, max_regs: 3 }]
+        max_regs: 3
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CONJ, 2u8, 0u8, 1u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "conj", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_conj).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+
+    let p_get = jolt.vm.bytecode.FnProto {
+        id: 0, name: "get", ns_name: "clojure.core"
+        arities: [
+            jolt.vm.bytecode.FnArity { param_count: 2, is_variadic: false, entry_pc: 0, max_regs: 4 },
+            jolt.vm.bytecode.FnArity { param_count: 3, is_variadic: false, entry_pc: 2, max_regs: 4 }
+        ]
+        max_regs: 4
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 3u8, 0u8, 1u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_DEFAULT, 3u8, 0u8, 1u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "get", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_get).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+
+    let assoc_vm_proto = jolt.vm.bytecode.FnProto {
+        id: 0, name: "assoc-coll", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 3, is_variadic: false, entry_pc: 0, max_regs: 4 }]
+        max_regs: 4
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ASSOC, 3u8, 0u8, 1u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "assoc-coll", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: jolt.vm.eval.register_proto(mut vm, move assoc_vm_proto).ok() ?? 0u32
+        upvalues: [], meta: jolt.vm.value.JVal.nil()
+    }))
+
+    // Bootstrap remaining core functions in pure Clojure!
+    let core_src = """
+    (declare reduce reverse)
+    (defn +
+      ([] 0)
+      ([x] x)
+      ([x y] (clojure.core/+ x y))
+      ([x y & more] (reduce clojure.core/+ (clojure.core/+ x y) more)))
+    (defn -
+      ([x] (clojure.core/- x))
+      ([x y] (clojure.core/- x y))
+      ([x y & more] (reduce clojure.core/- (clojure.core/- x y) more)))
+    (defn *
+      ([] 1)
+      ([x] x)
+      ([x y] (clojure.core/* x y))
+      ([x y & more] (reduce clojure.core/* (clojure.core/* x y) more)))
+    (defn /
+      ([x] (clojure.core// 1 x))
+      ([x y] (clojure.core// x y)))
+    (defn =
+      ([x] true)
+      ([x y] (clojure.core/= x y))
+      ([x y & more] (if (clojure.core/= x y) (if more (apply = y more) true) false)))
+    (defn <
+      ([x] true)
+      ([x y] (clojure.core/< x y)))
+    (defn >
+      ([x] true)
+      ([x y] (clojure.core/> x y)))
+    (defn <=
+      ([x] true)
+      ([x y] (clojure.core/<= x y)))
+    (defn >=
+      ([x] true)
+      ([x y] (clojure.core/>= x y)))
+    (defn quot [a b] (clojure.core/quot a b))
+    (defn rem [a b] (clojure.core/rem a b))
+    (defn mod [a b] (clojure.core/mod a b))
+    (defn not [x] (clojure.core/not x))
+    (defn nil? [x] (clojure.core/nil? x))
+    (defn some? [x] (if (nil? x) false true))
+    (defn true? [x] (identical? x true))
+    (defn false? [x] (identical? x false))
+    (defn zero? [x] (= x 0))
+    (defn pos? [x] (> x 0))
+    (defn neg? [x] (< x 0))
+    (defn even? [x] (= (rem x 2) 0))
+    (defn odd? [x] (not (even? x)))
+    (defn min [a b] (if (<= a b) a b))
+    (defn max [a b] (if (>= a b) a b))
+    (defn list [& items] (if items items (quote ())))
+    (defn vector [& items]
+      (loop [s (seq items) acc []]
+        (if s (recur (next s) (conj acc (first s))) acc)))
+    (defn vec [coll]
+      (loop [s (seq coll) acc []]
+        (if s (recur (next s) (conj acc (first s))) acc)))
+    (defn cons [x s]
+      (loop [r (reverse (if s s (quote ()))) acc (list x)]
+        (if (seq r)
+          (recur (next r) (conj acc (first r)))
+          acc)))
+    (defn reverse [coll]
+      (loop [s (seq coll) acc (quote ())]
+        (if s (recur (next s) (conj acc (first s))) acc)))
+    (defn concat [& colls]
+      (let [flat (loop [cs (seq colls) acc []]
+                   (if cs
+                     (recur (next cs)
+                            (loop [es (seq (first cs)) inner acc]
+                              (if es (recur (next es) (conj inner (first es))) inner)))
+                     acc))]
+        (apply list flat)))
+    (defn second [coll] (first (next coll)))
+    (defn last [coll]
+      (loop [s (seq coll)]
+        (let [n (next s)]
+          (if n (recur n) (first s)))))
+    (defn nth
+      ([coll i] (clojure.core/nth coll i))
+      ([coll i nf] (clojure.core/nth coll i nf)))
+    (defn get
+      ([m k] (record-get m k nil))
+      ([m k nf] (record-get m k nf)))
+    (defn assoc
+      ([m k v] (try (assoc-coll m k v) (catch ClassCastException _ (record-assoc m k v))))
+      ([m k v & more]
+        (let [m2 (assoc m k v)]
+          (if more (apply assoc m2 more) m2))))
+    (defn contains? [coll k]
+      (let [sentinel (quote __not_found__)]
+        (not (identical? (get coll k sentinel) sentinel))))
+    (defn hash-map [& kvs]
+      (loop [s (seq kvs) acc {}]
+        (if s (recur (next (next s)) (assoc acc (first s) (second s))) acc)))
+    (defn hash-set [& items]
+      (loop [s (seq items) acc #{}]
+        (if s (recur (next s) (conj acc (first s))) acc)))
+    (defn seq-to-map-for-destructuring [s]
+      (if (map? s) s (apply hash-map s)))
+    (defn reduce
+      ([f coll]
+        (let [s (seq coll)]
+          (reduce f (first s) (next s))))
+      ([f init coll]
+        (loop [s (seq coll) acc init]
+          (if s (recur (next s) (f acc (first s))) acc))))
+    (defn map [f coll]
+      (loop [s (seq coll) acc []]
+        (if s (recur (next s) (conj acc (f (first s)))) (apply list acc))))
+    (defn filter [pred coll]
+      (loop [s (seq coll) acc []]
+        (if s
+          (let [x (first s)]
+            (recur (next s) (if (pred x) (conj acc x) acc)))
+          (apply list acc))))
+    (defn into [to from]
+      (reduce conj to from))
+    (defn range
+      ([n] (range 0 n 1))
+      ([start end] (range start end 1))
+      ([start end step]
+        (loop [i start acc []]
+          (if (< i end) (recur (+ i step) (conj acc i)) (apply list acc)))))
+    (defn take [n coll]
+      (loop [i 0 s (seq coll) acc []]
+        (if (and (< i n) s)
+          (recur (inc i) (next s) (conj acc (first s)))
+          (apply list acc))))
+    (defn drop [n coll]
+      (loop [i 0 s (seq coll)]
+        (if (and (< i n) s)
+          (recur (inc i) (next s))
+          (if s s (quote ())))))
+    (defn vswap! [v f & args]
+      (vreset! v (apply f @v args)))
+    """
+    let r = jolt.comp.compiler.eval_source_with(mut vm, "clojure.core", core_src, "boot.clj", test_host_dispatch)
+    if r is .Err(d) {
+        let _ = d
+        assert false
+    }
+    move vm
+}
+
+priv fn must_eval(mut vm: jolt.vm.eval.Vm, src: str) -> jolt.vm.value.JVal {
+    match jolt.comp.compiler.eval_source_with(mut vm, "user", src, "test.clj", test_host_dispatch) {
+        .Ok(v) => v
+        .Err(d) => {
+            let _ = d
+            assert false
+            jolt.vm.value.JVal.nil()
+        }
+    }
+}
+
+priv fn expect_i64(mut vm: jolt.vm.eval.Vm, src: str, expected: i64) {
+    let v = must_eval(mut vm, src)
+    assert jolt.vm.ops.as_i64_exact(vm.heap, v) == .Some(expected)
+}
+
+priv fn expect_str(mut vm: jolt.vm.eval.Vm, src: str, expected: str) {
+    let v = must_eval(mut vm, src)
+    assert v.is_string()
+    assert jolt.vm.intern.get_str(vm.heap.intern.strings, v.as_string_id()) == expected
+}
+
+priv fn expect_bool(mut vm: jolt.vm.eval.Vm, src: str, expected: bool) {
+    let v = must_eval(mut vm, src)
+    assert v == jolt.vm.value.JVal.bool_val(expected)
+}
+
+// ============================================================================
+// 1. Literals, def, if, do, let*
+// ============================================================================
+
+test "jolt_comp_emit_literals_def_if_do_let" {
+    let vm = make_vm_bootstrapped()
+    assert must_eval(mut vm, "nil").is_nil()
+    expect_bool(mut vm, "true", true)
+    expect_bool(mut vm, "false", false)
+    expect_i64(mut vm, "42", 42)
+    expect_i64(mut vm, "(+ 10 (* 2 16))", 42)
+    expect_str(mut vm, "\"hello\"", "hello")
+    expect_i64(mut vm, "(def x 19) (def y 23) (+ x y)", 42)
+    expect_i64(mut vm, "(if true 1 2)", 1)
+    expect_i64(mut vm, "(if false 1 2)", 2)
+    expect_i64(mut vm, "(if nil 1 2)", 2)
+    expect_i64(mut vm, "(if 0 1 2)", 1)
+    expect_i64(mut vm, "(do 1 2 3 42)", 42)
+    expect_i64(mut vm, "(let* [a 10 b (+ a 5) c (* b 2)] (+ c 12))", 42)
+    // Dynamic collection literals + quoted literal
+    expect_i64(mut vm, "(let [a 1 b 2] (count [a b 3]))", 3)
+    expect_i64(mut vm, "(let [k :x v 99] (get {k v} :x))", 99)
+    expect_i64(mut vm, "(let [a 7] (count #{a 8 9}))", 3)
+    expect_i64(mut vm, "(count (quote (a b c)))", 3)
+}
+
+// ============================================================================
+// 2. Destructuring in let & fn
+// ============================================================================
+
+test "jolt_comp_emit_destructuring_let_and_fn" {
+    let vm = make_vm_bootstrapped()
+    expect_i64(mut vm, "(let [[a b & more :as all] [10 20 30 40]] (+ a b (count more) (count all)))", 36)
+    expect_i64(mut vm, "(let [{a :a :keys [b] :or {a 1 b 5}} {:a 10}] (+ a b))", 15)
+    expect_i64(mut vm, "(let [{:strs [x] :as m} {\"x\" 7 \"y\" 8}] (+ x (count m)))", 9)
+    expect_i64(mut vm, "(let [[[p q] {:keys [r]}] [[3 4] {:r 5}]] (+ p q r))", 12)
+    expect_i64(mut vm, "((fn [[a b] {:keys [c] :or {c 10}}] (+ a b c)) [1 2] {})", 13)
+    expect_i64(mut vm, "((fn [x & {:keys [k] :or {k 4}}] (+ x k)) 38 :k 4)", 42)
+}
+
+// ============================================================================
+// 3. Multi-arity, variadic fn, closures & nested upvalues
+// ============================================================================
+
+test "jolt_comp_emit_multi_arity_variadic_closures_and_upvalues" {
+    let vm = make_vm_bootstrapped()
+    let src = """
+    (defn multi
+      ([] 10)
+      ([x] (* x 2))
+      ([x y & more] (+ x y (count more))))
+    """
+    let _ = must_eval(mut vm, src)
+    expect_i64(mut vm, "(multi)", 10)
+    expect_i64(mut vm, "(multi 7)", 14)
+    expect_i64(mut vm, "(multi 3 4 99 100)", 9)
+    expect_i64(mut vm, "(apply multi 5 [6 7 8])", 13)
+    // 3-level nested closure upvalue capture
+    expect_i64(mut vm, "((((fn [a] (fn [b] (fn [c] (+ a b c)))) 10) 20) 12)", 42)
+    // Named self-recursive fn*
+    expect_i64(mut vm, "((fn fact [n] (if (<= n 1) 1 (* n (fact (dec n))))) 6)", 720)
+    // Anonymous #(...) literal
+    expect_i64(mut vm, "(#(+ %1 (* %2 2)) 10 16)", 42)
+}
+
+// ============================================================================
+// 4. letfn mutual recursion & 100k TailCall PTC
+// ============================================================================
+
+test "jolt_comp_emit_letfn_mutual_recursion_and_100k_ptc" {
+    let vm = make_vm_bootstrapped()
+    let src = """
+    (defn parity [n]
+      (letfn [(my-even? [x] (if (= x 0) true (my-odd? (dec x))))
+              (my-odd? [x] (if (= x 0) false (my-even? (dec x))))]
+        (my-even? n)))
+    """
+    let _ = must_eval(mut vm, src)
+    expect_bool(mut vm, "(parity 10)", true)
+    expect_bool(mut vm, "(parity 11)", false)
+    // 100,000-depth TailCall PTC!
+    let ptc_src = """
+    (defn countdown [n acc]
+      (if (= n 0)
+        acc
+        (countdown (dec n) (inc acc))))
+    (countdown 100000 0)
+    """
+    expect_i64(mut vm, ptc_src, 100000)
+}
+
+// ============================================================================
+// 5. loop/recur (including parallel-safe swap!) & fn recur
+// ============================================================================
+
+test "jolt_comp_emit_loop_recur_swap_and_fn_recur" {
+    let vm = make_vm_bootstrapped()
+    // Parallel-safe swap: (recur b a) must NOT clobber b!
+    let swap_src = """
+    (loop [a 10 b 20 done false]
+      (if done
+        (+ (* a 100) b)
+        (recur b a true)))
+    """
+    expect_i64(mut vm, swap_src, 2010)
+    // Fibonacci via loop/recur
+    let fib_src = """
+    (loop [n 10 a 0 b 1]
+      (if (= n 0) a (recur (dec n) b (+ a b))))
+    """
+    expect_i64(mut vm, fib_src, 55)
+    // fn* recur
+    expect_i64(mut vm, "((fn [n acc] (if (= n 0) acc (recur (dec n) (+ acc n)))) 10 0)", 55)
+}
+
+// ============================================================================
+// 6. case (dense ints, sparse keywords/strings, grouped keys, default)
+// ============================================================================
+
+test "jolt_comp_emit_case_dense_sparse_grouped_and_default" {
+    let vm = make_vm_bootstrapped()
+    let dense_src = """
+    (defn dense-c [x]
+      (case x
+        0 10
+        1 20
+        2 30
+        (3 4) 99
+        -1))
+    """
+    let _ = must_eval(mut vm, dense_src)
+    expect_i64(mut vm, "(dense-c 0)", 10)
+    expect_i64(mut vm, "(dense-c 2)", 30)
+    expect_i64(mut vm, "(dense-c 3)", 99)
+    expect_i64(mut vm, "(dense-c 4)", 99)
+    expect_i64(mut vm, "(dense-c 7)", -1)
+
+    let sparse_src = """
+    (defn kw-c [k]
+      (case k
+        :alpha 1
+        (:beta :gamma) 2
+        "delta" 3
+        0))
+    """
+    let _ = must_eval(mut vm, sparse_src)
+    expect_i64(mut vm, "(kw-c :alpha)", 1)
+    expect_i64(mut vm, "(kw-c :beta)", 2)
+    expect_i64(mut vm, "(kw-c :gamma)", 2)
+    expect_i64(mut vm, "(kw-c \"delta\")", 3)
+    expect_i64(mut vm, "(kw-c :other)", 0)
+
+    // No default throws IllegalArgumentException
+    let err = jolt.comp.compiler.eval_source_with(mut vm, "user", "(case :nope :a 1)", "t.clj", test_host_dispatch)
+    assert err.is_err()
+}
+
+// ============================================================================
+// 7. Control flow, threading macros & comprehensions
+// ============================================================================
+
+test "jolt_comp_emit_control_threading_and_comprehensions" {
+    let vm = make_vm_bootstrapped()
+    expect_i64(mut vm, "(when true 1 2 42)", 42)
+    assert must_eval(mut vm, "(when false 42)").is_nil()
+    expect_i64(mut vm, "(when-not false 42)", 42)
+    expect_i64(mut vm, "(if-not true 1 2)", 2)
+    expect_i64(mut vm, "(when-let [x 41] (inc x))", 42)
+    expect_i64(mut vm, "(if-some [x false] 99 0)", 99)
+    expect_i64(mut vm, "(when-first [x [42 1 2]] x)", 42)
+    expect_i64(mut vm, "(cond (= 1 2) 1 (= 2 2) 42 :else 0)", 42)
+    expect_i64(mut vm, "(condp = 2 1 10 2 42 99)", 42)
+    expect_i64(mut vm, "(-> 5 (+ 3) (* 5) (+ 2))", 42)
+    expect_i64(mut vm, "(->> [1 2 3 4] (map inc) (reduce + 0))", 14)
+    expect_i64(mut vm, "(cond-> 1 true (+ 10) false (* 99) true (* 2))", 22)
+    expect_i64(mut vm, "(cond->> 1 true (+ 10) true (- 50))", 39)
+    assert must_eval(mut vm, "(some-> {:a nil} :a inc)").is_nil()
+    expect_i64(mut vm, "(some-> {:a 41} :a inc)", 42)
+    expect_i64(mut vm, "(some->> 41 inc)", 42)
+    expect_i64(mut vm, "(as-> 5 x (+ x 1) (* x 7))", 42)
+    expect_i64(mut vm, "(or nil false 42 99)", 42)
+    expect_i64(mut vm, "(and true 1 42)", 42)
+    expect_bool(mut vm, "(and true false 42)", false)
+    // for / doseq / dotimes
+    expect_i64(mut vm, "(reduce + 0 (for [x [1 2 3] y [10 20] :when (odd? x)] (+ x y)))", 68)
+    expect_i64(mut vm, "(let [a (atom 0)] (doseq [x [1 2 3 4]] (swap! a + x)) @a)", 10)
+    expect_i64(mut vm, "(let [a (atom 0)] (dotimes [i 5] (swap! a + i)) @a)", 10)
+}
+
+// ============================================================================
+// 8. try / catch / finally & ex-data
+// ============================================================================
+
+test "jolt_comp_emit_try_catch_finally_and_loop_return" {
+    let vm = make_vm_bootstrapped()
+    let src1 = """
+    (let [hits (volatile! 0)
+          res (try
+                (throw (ex-info "boom" {:val 41}))
+                (catch IllegalArgumentException _ -1)
+                (catch ExceptionInfo e (:val (ex-data e)))
+                (finally (vswap! hits inc)))]
+      (+ res @hits))
+    """
+    expect_i64(mut vm, src1, 42)
+
+    // finally runs on normal path too
+    let src2 = """
+    (let [log (atom 0)
+          v (try 40 (finally (swap! log + 2)))]
+      (+ v @log))
+    """
+    expect_i64(mut vm, src2, 42)
+
+    // uncaught exception propagates out while still running finally!
+    let src3 = """
+    (def fin-flag (atom 0))
+    (try
+      (try
+        (throw (ex-info "up" {:k 7}))
+        (catch IllegalArgumentException _ 0)
+        (finally (reset! fin-flag 1)))
+      (catch ExceptionInfo e (+ @fin-flag (:k (ex-data e)))))
+    """
+    expect_i64(mut vm, src3, 8)
+}
+
+// ============================================================================
+// 9. Dynamic binding + set! + conveyance across spawn
+// ============================================================================
+
+test "jolt_comp_emit_binding_set_and_fiber_conveyance" {
+    let vm = make_vm_bootstrapped()
+    let src = """
+    (def ^:dynamic *w* 1)
+    (let [r1 (binding [*w* 10]
+               (set! *w* 20)
+               (let [f (jolt.fibers/spawn (fn [] (jolt.fibers/yield) (+ *w* 22)))]
+                 (jolt.fibers/join f)))]
+      (+ r1 *w*))
+    """
+    expect_i64(mut vm, src, 43)
+}
+
+// ============================================================================
+// 10. User defmacro (workload.teszu patterns: recursive, gensym, &form, &env,
+//     macro-generating defprotocol/defrecord/defmulti, local shadowing)
+// ============================================================================
+
+test "jolt_comp_emit_user_macros_teszu_and_shadowing" {
+    let vm = make_vm_bootstrapped()
+    let src = """
+    (defmacro pleltrontrir [expr]
+      `(let [v# ~expr] (+ v# v# 5)))
+    (defmacro vouskalpein [x & steps]
+      (if (seq steps)
+        `(vouskalpein (+ (* ~x 3) ~(first steps)) ~@(rest steps))
+        x))
+    (defmacro trunneir [& _]
+      (+ 10 (count &form)))
+    (defmacro pleinnal [sym fallback]
+      (if (contains? &env sym) sym fallback))
+    (defmacro mk-proto [pname mname]
+      `(defprotocol ~pname (~mname [~'this])))
+    (defmacro mk-rec [rname fields & impls]
+      `(defrecord ~rname ~fields ~@impls))
+    (defmacro mk-multi [mname]
+      `(defmulti ~mname (fn [tag# & _#] tag#)))
+    """
+    let _ = must_eval(mut vm, src)
+    // Auto-gensym evaluates expression once
+    expect_i64(mut vm, "(let [c (atom 0)] (let [r (pleltrontrir (do (swap! c inc) 10))] (+ r @c)))", 26)
+    // Recursive macro expansion
+    expect_i64(mut vm, "(vouskalpein 2 1 4)", 25)
+    // &form count: (trunneir a b c) has 4 elements -> 10 + 4 = 14
+    expect_i64(mut vm, "(let [a 1 b 2 c 3] (trunneir a b c))", 14)
+    // &env local detection
+    expect_i64(mut vm, "(let [loc 42] (pleinnal loc 99))", 42)
+    expect_i64(mut vm, "(pleinnal missing 99)", 99)
+    // Macro generating defprotocol / defrecord / defmulti
+    let gen_src = """
+    (mk-proto IVal get-v)
+    (mk-rec Box [v] IVal (get-v [_] (+ v 2)))
+    (mk-multi dispatch-m)
+    (defmethod dispatch-m :box [_ b] (get-v b))
+    (dispatch-m :box (->Box 40))
+    """
+    expect_i64(mut vm, gen_src, 42)
+    // Local shadowing bypasses core fast-path!
+    expect_i64(mut vm, "(let [when (fn [a b] (+ a b))] (when 20 22))", 42)
+    // Infinite macro loop returns diagnostic error cleanly
+    let _ = must_eval(mut vm, "(defmacro spin [] `(spin))")
+    let spin_res = jolt.comp.compiler.eval_source_with(mut vm, "user", "(spin)", "spin.clj", test_host_dispatch)
+    assert spin_res.is_err()
+}
+
+// ============================================================================
+// 11. defprotocol, defrecord, deftype (mutable), reify, extend-protocol
+// ============================================================================
+
+test "jolt_comp_emit_protocols_records_deftype_reify_extend" {
+    let vm = make_vm_bootstrapped()
+    let src = """
+    (defprotocol ICalc
+      (score [this delta])
+      (label [this]))
+    (defrecord Point [x y]
+      ICalc
+      (score [_ delta] (+ x y delta))
+      (label [_] "pt"))
+    (def p1 (->Point 10 20))
+    (def p2 (map->Point {:x 5 :y 7 :extra 100}))
+    (def p3 (assoc p1 :x 100))
+    """
+    let _ = must_eval(mut vm, src)
+    expect_i64(mut vm, "(score p1 12)", 42)
+    expect_str(mut vm, "(label p1)", "pt")
+    expect_i64(mut vm, "(:x p1)", 10)
+    expect_i64(mut vm, "(:extra p2)", 100)
+    expect_i64(mut vm, "(+ (:x p3) (:y p3))", 120)
+    expect_bool(mut vm, "(satisfies? ICalc p1)", true)
+    expect_bool(mut vm, "(satisfies? ICalc 123)", false)
+
+    // deftype with ^:unsynchronized-mutable field & set!
+    let dt_src = """
+    (defprotocol IAcc
+      (bump [this d])
+      (val-of [this]))
+    (deftype Counter [^:unsynchronized-mutable total step]
+      IAcc
+      (bump [this d] (set! total (+ total (* step d))) total)
+      (val-of [_] total))
+    (def c (->Counter 10 3))
+    (bump c 4)
+    (bump c 2)
+    (val-of c)
+    """
+    expect_i64(mut vm, dt_src, 28)
+
+    // reify capturing lexical binding
+    let rf_src = """
+    (let [bias 30]
+      (let [obj (reify ICalc
+                  (score [_ d] (+ bias d))
+                  (label [_] "reified"))]
+        (+ (score obj 12) (if (= (label obj) "reified") 0 999))))
+    """
+    expect_i64(mut vm, rf_src, 42)
+
+    // extend-protocol on built-in types
+    let ext_src = """
+    (extend-protocol ICalc
+      Long
+      (score [n d] (+ n d))
+      (label [_] "num")
+      String
+      (score [s d] (+ (count s) d))
+      (label [s] s))
+    (+ (score 40 2) (score "abc" 1))
+    """
+    expect_i64(mut vm, ext_src, 46)
+}
+
+// ============================================================================
+// 12. defmulti / defmethod / :default / isa? / derive & ns headers
+// ============================================================================
+
+test "jolt_comp_emit_multimethods_isa_derive_and_ns" {
+    let vm = make_vm_bootstrapped()
+    let src = """
+    (derive ::dog ::animal)
+    (derive ::puppy ::dog)
+    (defmulti speak (fn [x & _] x))
+    (defmethod speak ::animal [_ n] (+ n 1))
+    (defmethod speak ::dog [_ n] (+ n 10))
+    (defmethod speak :default [_ n] (+ n 100))
+    """
+    let _ = must_eval(mut vm, src)
+    expect_bool(mut vm, "(isa? ::puppy ::animal)", true)
+    expect_i64(mut vm, "(speak ::dog 5)", 15)
+    expect_i64(mut vm, "(speak ::puppy 5)", 15)
+    expect_i64(mut vm, "(speak ::unknown 5)", 105)
+
+    // ns form extraction + :require / :as / :refer / :import execution
+    let ns_src = """
+    (ns my.lib)
+    (defn twice [x] (* x 2))
+    (ns my.app
+      (:require [my.lib :as lib :refer [twice]])
+      (:import [java.lang StringBuilder]))
+    (+ (lib/twice 10) (twice 11))
+    """
+    expect_i64(mut vm, ns_src, 42)
+}
+
+// ============================================================================
+// 13. Interop sugar & wide instructions (>260 locals verified & executed!)
+// ============================================================================
+
+test "jolt_comp_emit_interop_sugar_and_wide_instructions" {
+    let vm = make_vm_bootstrapped()
+    expect_i64(mut vm, "(Math/abs -42)", 42)
+    expect_i64(mut vm, "(Math/max 10 42)", 42)
+    expect_i64(mut vm, "(Long/parseLong \"42\")", 42)
+    expect_i64(mut vm, "(.length \"hello\")", 5)
+    expect_str(mut vm, "(.toString (.reverse (.append (StringBuilder. \"ol\") \"leh\")))", "hello")
+
+    // Build a single function with 270 local bindings (exceeds 8-bit register limit!)
+    let src = "(let ["
+    for i in 0..270 {
+        src.push("v$i 1 ")
+    }
+    src.push("] (+ v0 (+ v255 (+ v260 v269))))")
+    expect_i64(mut vm, src, 4)
+
+    // Also test a 270-let chained sum where every register > 255 is live and added!
+    let sum_src = "(let [v0 1 "
+    for i in 1..270 {
+        sum_src.push("v$i (+ v${i - 1} 1) ")
+    }
+    sum_src.push("] v269)")
+    expect_i64(mut vm, sum_src, 270)
+
+    // Explicit verify_proto check on wide (>260 locals) compiled proto via compile_form_to_proto!
+    let rctx = jolt.comp.form.ReadContext.for_file("user", "wide_verify.clj")
+    let rr = jolt.comp.form.read_all_forms(mut vm.heap, mut rctx, src)
+    assert rr.diags.is_empty()
+    assert rr.forms.len() == 1
+    let pid = match jolt.comp.compiler.compile_form_to_proto(mut vm, "user", rr.forms[0], "wide_fn") {
+        .Ok(id) => id
+        .Err(_) => {
+            assert false
+            0u32
+        }
+    }
+    let vp = jolt.vm.bytecode.verify_proto(vm.protos[pid.to_u64()])
+    assert vp.is_ok()
+    assert vm.protos[pid.to_u64()].max_regs > 260u16
+}
+
+// ============================================================================
+// 14. defonce, with-redefs, with-local-vars, delay, lazy-seq, condp :>>
+// ============================================================================
+
+test "jolt_comp_emit_defonce_redefs_local_vars_delay_lazy_condp" {
+    let vm = make_vm_bootstrapped()
+    // defonce evaluates init only once
+    let _ = must_eval(mut vm, "(def d-hits (atom 0))")
+    expect_i64(mut vm, "(defonce d-val (do (swap! d-hits inc) 42)) d-val", 42)
+    expect_i64(mut vm, "(defonce d-val (do (swap! d-hits inc) 99)) d-val", 42)
+    expect_i64(mut vm, "@d-hits", 1)
+
+    // with-redefs temporarily overrides root binding and restores it
+    let _ = must_eval(mut vm, "(defn orig-fn [x] (+ x 1))")
+    let redef_src = """
+    (let [inside (with-redefs [orig-fn (fn [x] (* x 10))]
+                   (orig-fn 4))]
+      (+ inside (orig-fn 1)))
+    """
+    expect_i64(mut vm, redef_src, 42)
+
+    // with-local-vars + var-get/var-set
+    let lv_src = """
+    (with-local-vars [acc 10]
+      (var-set acc (+ (var-get acc) 32))
+      (var-get acc))
+    """
+    expect_i64(mut vm, lv_src, 42)
+
+    // delay + realized?
+    let dl_src = """
+    (let [hits (atom 0)
+          d (delay (swap! hits inc) 41)]
+      (let [before (realized? d)
+            v1 @d
+            v2 @d
+            after (realized? d)]
+        (if (and (not before) after (= @hits 1) (= v1 v2))
+          (+ v1 @hits)
+          -1)))
+    """
+    expect_i64(mut vm, dl_src, 42)
+
+    // lazy-seq defers evaluation until forced and caches realized value
+    let ls_src = """
+    (let [hits (atom 0)
+          s (lazy-seq (swap! hits inc) (cons 41 nil))]
+      (let [b @hits
+            f1 (first @s)
+            f2 (first @s)
+            a @hits]
+        (if (and (= b 0) (= a 1) (= f1 f2)) (+ f1 a) -1)))
+    """
+    expect_i64(mut vm, ls_src, 42)
+
+    // condp with :>> result-fn clauses and default
+    let cp_src = """
+    (defn cp-test [m k]
+      (condp get k
+        :nope :>> inc
+        m :>> (fn [v] (+ v 2))
+        -1))
+    """
+    let _ = must_eval(mut vm, cp_src)
+    expect_i64(mut vm, "(cp-test {:a 40} :a)", 42)
+    expect_i64(mut vm, "(cp-test {:a 40} :missing)", -1)
+    expect_i64(mut vm, "(condp = 2 1 10 2 :>> (fn [b] (if b 42 0)) 99)", 42)
+}
+
+// ============================================================================
+// 15. try/finally loop exit, rethrow isolation, deftype mutable/immutable &
+//     nested closure field access, field shadowing, reify capture, core redef
+// ============================================================================
+
+test "jolt_comp_emit_edge_cases_finally_fields_reify_and_core_redef" {
+    let vm = make_vm_bootstrapped()
+
+    // try/finally executes on loop iteration exit and catch rethrow skips sibling catch
+    let fin_loop_src = """
+    (let [hits (atom 0)
+          total (loop [i 0 acc 0]
+                  (if (= i 3)
+                    acc
+                    (let [v (try
+                              (+ i 10)
+                              (finally (swap! hits inc)))]
+                      (recur (inc i) (+ acc v)))))]
+      (+ total (* @hits 3)))
+    """
+    expect_i64(mut vm, fin_loop_src, 42)
+
+    let rethrow_src = """
+    (let [sibling-hit (atom false)
+          fin-hit (atom 0)
+          out (try
+                (try
+                  (throw (ex-info "outer" {:v 41}))
+                  (catch ExceptionInfo e (throw e))
+                  (catch Throwable _ (reset! sibling-hit true) -99)
+                  (finally (swap! fin-hit inc)))
+                (catch ExceptionInfo e (:v (ex-data e))))]
+      (if (not @sibling-hit) (+ out @fin-hit) -1))
+    """
+    expect_i64(mut vm, rethrow_src, 42)
+
+    // deftype with volatile! + vswap! AND ^:unsynchronized-mutable accessed from nested closure
+    let dt_nested_src = """
+    (defprotocol ICell
+      (mutate-fn [this])
+      (read-fn [this])
+      (bump-vol [this d]))
+    (deftype CellBox [^:unsynchronized-mutable count_v vol_v]
+      ICell
+      (mutate-fn [_] (fn [delta] (set! count_v (+ count_v delta)) count_v))
+      (read-fn [_] (fn [] count_v))
+      (bump-vol [_ d] (vswap! vol_v + d)))
+    (def cb (->CellBox 10 (volatile! 5)))
+    (def mf (mutate-fn cb))
+    (def rf (read-fn cb))
+    (mf 12)
+    (let [a (rf) b (bump-vol cb 15)]
+      (+ a b))
+    """
+    expect_i64(mut vm, dt_nested_src, 42)
+
+    // Reject set! on immutable deftype field at compile time
+    let immut_dt = """
+    (defprotocol IBad (clobber [this v]))
+    (deftype ImmBox [x]
+      IBad
+      (clobber [_ v] (set! x v)))
+    """
+    let immut_err = jolt.comp.compiler.eval_source_with(mut vm, "user", immut_dt, "immut_dt.clj", test_host_dispatch)
+    assert immut_err.is_err()
+
+    // Method parameter shadows record field name
+    let shadow_src = """
+    (defprotocol IShadow (pick [this x]))
+    (defrecord SBox [x]
+      IShadow
+      (pick [_ x] x))
+    (pick (->SBox 999) 42)
+    """
+    expect_i64(mut vm, shadow_src, 42)
+
+    // reify captures distinct lexical bindings across instances
+    let reify_src = """
+    (defprotocol IAdd (add-to [this x]))
+    (defn make-adder [k]
+      (reify IAdd
+        (add-to [_ x] (+ k x))))
+    (let [a1 (make-adder 10)
+          a2 (make-adder 20)]
+      (+ (add-to a1 5) (add-to a2 7)))
+    """
+    expect_i64(mut vm, reify_src, 42)
+
+    // Redefined clojure.core macro Var bypasses pure-Blood fast-path
+    let redef_macro_src = """
+    (defmacro when [x & body]
+      `(+ ~x ~(first body)))
+    (when 20 22)
+    """
+    let rr = jolt.comp.compiler.eval_source_with(mut vm, "clojure.core", redef_macro_src, "redef_core.clj", test_host_dispatch)
+    match rr {
+        .Ok(v) => assert jolt.vm.ops.as_i64_exact(vm.heap, v) == .Some(42)
+        .Err(_) => assert false
+    }
+}
