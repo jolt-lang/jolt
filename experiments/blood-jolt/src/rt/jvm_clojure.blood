@@ -1050,7 +1050,7 @@ pub fn is_core_coll_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool 
             | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
             | .HashSet { .. } | .SortedSet { .. } | .Queue { .. }
             | .LazySeq { .. } | .MapEntry { .. } | .Atom { .. }
-            | .Volatile { .. } | .Delay { .. } | .Promise { .. } => true
+            | .Volatile { .. } | .Delay { .. } | .Promise { .. } | .Future(_) => true
         _ => false
     }
 }
@@ -1185,6 +1185,13 @@ pub fn dispatch_coll_method(mut heap: jolt.vm.heap.Heap, recv: jolt.vm.value.JVa
             .Atom { val, .. } => .Ok(val)
             .Volatile { val } => .Ok(val)
             .Promise { val, .. } => .Ok(val)
+            .Future(fb) => {
+                let f = fb.view()
+                if f.cancelled { .Err("CancellationException: future was cancelled") }
+                else if !f.realized { .Err("IllegalStateException: unrealized future") }
+                else if !f.err.is_nil() { .Err(jolt.vm.eval.throwable_message(heap, f.err)) }
+                else { .Ok(f.val) }
+            }
             .Delay { realized, val, err, .. } => {
                 if !realized { .Err("IllegalStateException: unrealized delay") }
                 else if !err.is_nil() { .Err(jolt.vm.eval.throwable_message(heap, err)) }

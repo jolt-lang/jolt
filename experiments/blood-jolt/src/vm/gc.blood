@@ -140,6 +140,30 @@ pub fn finish_mark(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
 }
 
 @overflow(wrap)
+pub fn is_obj_marked(gc: GcState, idx: u64) -> bool {
+    let w = idx >> 6u64
+    w < gc.obj_marked_bits.len() && (gc.obj_marked_bits[w] & (1u64 << (idx & 63u64))) != 0u64
+}
+
+@overflow(wrap)
+pub fn is_str_marked(gc: GcState, idx: u64) -> bool {
+    let w = idx >> 6u64
+    w < gc.str_marked_bits.len() && (gc.str_marked_bits[w] & (1u64 << (idx & 63u64))) != 0u64
+}
+
+@overflow(wrap)
+pub fn is_heap_obj_marked(heap: jolt.vm.heap.Heap, idx: u64) -> bool {
+    let w = idx >> 6u64
+    w < heap.obj_marked_bits.len() && (heap.obj_marked_bits[w] & (1u64 << (idx & 63u64))) != 0u64
+}
+
+@overflow(wrap)
+pub fn is_heap_str_marked(heap: jolt.vm.heap.Heap, idx: u64) -> bool {
+    let w = idx >> 6u64
+    w < heap.intern.strings.marked_bits.len() && (heap.intern.strings.marked_bits[w] & (1u64 << (idx & 63u64))) != 0u64
+}
+
+@overflow(wrap)
 pub fn mark_value(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
     if v.is_obj() {
         let id = v.as_obj_id()
@@ -388,6 +412,11 @@ pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
         }
         .Promise { val, .. } => {
             mark_value(mut gc, heap, val)
+        }
+        .Future(fb) => {
+            let f = fb.view()
+            mark_value(mut gc, heap, f.val)
+            mark_value(mut gc, heap, f.err)
         }
         .Protocol(pb) => {
             for method_vec in pb.view().impls.values_view() {

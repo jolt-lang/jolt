@@ -84,6 +84,16 @@ pub struct BTreeNodeSlot {
 // Native Jolt Heap Objects
 // ============================================================================
 
+pub struct FutureData {
+    pub val: jolt.vm.value.JVal
+    pub err: jolt.vm.value.JVal
+    pub realized: bool
+    pub cancelled: bool
+    pub fiber_slot: u32
+    pub fiber_id: u64
+    pub waiters: Vec<jolt.vm.stack.FiberWaiter>
+}
+
 pub struct ProtocolData {
     pub id: u32
     pub name: str
@@ -269,7 +279,8 @@ pub enum HeapObj {
         err: jolt.vm.value.JVal
         realized: bool
     }
-    Promise { val: jolt.vm.value.JVal, realized: bool, waiters: Vec<u64> }
+    Promise { val: jolt.vm.value.JVal, realized: bool, waiters: Vec<jolt.vm.stack.FiberWaiter> }
+    Future(std.Box<FutureData>)
     Protocol(std.Box<ProtocolData>)
     Multimethod(std.Box<MultimethodData>)
     RecordInstance {

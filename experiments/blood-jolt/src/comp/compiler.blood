@@ -3078,8 +3078,9 @@ priv fn classify_list_head(
                 "import*" => 27u8
                 "delay*" => 28u8
                 "lazy-seq*" => 29u8
-                "monitor-enter" | "monitor-exit" => 30u8
+                "monitor-enter" => 30u8
                 "proxy*" => 31u8
+                "monitor-exit" => 32u8
                 _ => 0u8
             }
             if sp != 0u8 {
@@ -3176,12 +3177,20 @@ priv fn compile_list(
                 return .Ok(())
             }
             31u8 => return compile_proxy(mut vm, mut cs, host_dispatch, form, args, dst)
-            _ => {
+            30u8 => {
                 if args.len() != 1 {
-                    return .Err(mk_diag_from_form(vm.heap, form, cs.file, "monitor op requires 1 arg"))
+                    return .Err(mk_diag_from_form(vm.heap, form, cs.file, "monitor-enter requires 1 arg"))
                 }
                 compile_expr(mut vm, mut cs, host_dispatch, args[0], dst, false, false)?
-                emit_load_nil(mut cs, dst)
+                emit_host_call(mut vm, mut cs, "jolt.vm/monitor-enter", dst, [dst])
+                return .Ok(())
+            }
+            _ => {
+                if args.len() != 1 {
+                    return .Err(mk_diag_from_form(vm.heap, form, cs.file, "monitor-exit requires 1 arg"))
+                }
+                compile_expr(mut vm, mut cs, host_dispatch, args[0], dst, false, false)?
+                emit_host_call(mut vm, mut cs, "jolt.vm/monitor-exit", dst, [dst])
                 return .Ok(())
             }
         }

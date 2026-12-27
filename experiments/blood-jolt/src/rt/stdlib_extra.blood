@@ -5797,7 +5797,7 @@ priv fn se_internal_names() -> Vec<str> {
         "report-dispatch", "report-pass", "report-fail", "report-error", "report-summary", "report-noop",
         "assert-expr-dispatch", "assert-expr-default", "assert-expr-thrown", "assert-expr-thrown-msg", "assert-expr-instance",
         "default-coll-reduce", "default-kv-reduce", "default-internal-reduce", "default-datafy", "default-nav",
-        "kv-reduce-adapter",
+        "kv-reduce-adapter", "json-xform",
         "xml-zip-branch", "xml-zip-children", "xml-zip-make-node",
         "pprint-vector", "pprint-map", "pprint-set", "pprint-seq", "pprint-nil", "pprint-default", "pprint-code-symbol",
         "jolt-host-json-parse-string", "jolt-host-json-generate-string",
@@ -6316,4 +6316,2157 @@ pub fn register_stdlib_extra_host_fns(mut vm: jolt.vm.eval.Vm) {
     let repl_all: [str] = ["doc", "dir", "source", "find-doc", "apropos", "dir-fn", "source-fn", "pst", "demunge", "root-cause", "stack-element-str"]
     for nm in repl_all { let _ = jolt.vm.eval.register_host_fn(mut vm, "clojure.repl/$nm") }
     for nm in bb_fs_extra_host_names() { let _ = jolt.vm.eval.register_host_fn(mut vm, "babashka.fs/$nm") }
+}
+
+// ============================================================================
+// Wave 2.3: Resumable Stdlib Extra Dispatchers & Continuations (RT_CONT_STDLIB_EXTRA_BASE = 100..199)
+// ============================================================================
+
+const SE_CONT_ZIP_DOWN: u32 = 100u32
+const SE_CONT_ZIP_UP: u32 = 101u32
+const SE_CONT_ZIP_EDIT: u32 = 102u32
+const SE_CONT_ZIP_CHILD_MUT: u32 = 103u32
+const SE_CONT_ZIP_REMOVE: u32 = 104u32
+const SE_CONT_ZIP_ROOT: u32 = 105u32
+const SE_CONT_ZIP_NEXT: u32 = 106u32
+const SE_CONT_ZIP_PREV: u32 = 107u32
+const SE_CONT_COLL_REDUCE: u32 = 108u32
+const SE_CONT_KV_REDUCE: u32 = 109u32
+const SE_CONT_INTERNAL_REDUCE: u32 = 110u32
+const SE_CONT_KV_ADAPTER: u32 = 111u32
+const SE_CONT_DATA_DIFF: u32 = 112u32
+const SE_CONT_JSON_XFORM: u32 = 113u32
+const SE_CONT_TEST_TRY_EXPR: u32 = 114u32
+const SE_CONT_TEST_VAR: u32 = 115u32
+const SE_CONT_TEST_VARS: u32 = 116u32
+const SE_CONT_TEST_NS: u32 = 117u32
+const SE_CONT_RUN_TESTS: u32 = 118u32
+const SE_CONT_DISCARD_RET: u32 = 119u32
+
+priv fn tail_print_str(
+    mut vm: jolt.vm.eval.Vm,
+    fn_name: str,
+    s: str
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    if jolt.vm.var_ns.find_var(vm.env, "clojure.core", fn_name) is .Some(vid) {
+        let f = jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid)
+        return .TailCall { callee: f, args: [jolt.vm.heap.alloc_string(mut vm.heap, s)] }
+    }
+    .Return(nil_v)
+}
+
+priv fn step_json_xform(
+    mut vm: jolt.vm.eval.Vm,
+    xform_fn: jolt.vm.value.JVal,
+    key_fn: jolt.vm.value.JVal,
+    val_fn: jolt.vm.value.JVal,
+    node: jolt.vm.value.JVal
+) -> jolt.vm.eval.HostStepResult {
+    if jolt.rt.seq_transduce.is_map_val(vm.heap, node) {
+        let pairs = jolt.vm.ops.map_entries_raw(vm.heap, node)
+        if pairs.is_empty() { return .Return(vm.heap.empty_map_val) }
+        // state_regs = [xform_fn, key_fn, val_fn, acc_map, cur_k, k0, v0, k1, v1, ...]
+        let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(5 + pairs.len() * 2)
+        st.push(xform_fn)
+        st.push(key_fn)
+        st.push(val_fn)
+        st.push(vm.heap.empty_map_val)
+        st.push(pairs[0].0)
+        for p in pairs {
+            st.push(p.0)
+            st.push(p.1)
+        }
+        if !key_fn.is_nil() {
+            return .CallAndResume {
+                cont_kind: SE_CONT_JSON_XFORM
+                step: 0u32 // map: waiting for key_fn(k_i)
+                meta0: 0u64
+                meta1: pairs.len()
+                state_regs: move st
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: key_fn
+                args: [pairs[0].0]
+            }
+        }
+        return .CallAndResume {
+            cont_kind: SE_CONT_JSON_XFORM
+            step: 1u32 // map: waiting for xform_fn(key_fn, val_fn, v_i)
+            meta0: 0u64
+            meta1: pairs.len()
+            state_regs: move st
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: true
+            callee: xform_fn
+            args: [key_fn, val_fn, pairs[0].1]
+        }
+    }
+    if jolt.rt.seq_transduce.is_vector_val(vm.heap, node) {
+        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, node)
+        if items.is_empty() { return .Return(vm.heap.empty_vec_val) }
+        // state_regs = [xform_fn, key_fn, val_fn, acc_vec, items...]
+        let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(4 + items.len())
+        st.push(xform_fn)
+        st.push(key_fn)
+        st.push(val_fn)
+        st.push(vm.heap.empty_vec_val)
+        for x in items { st.push(x) }
+        return .CallAndResume {
+            cont_kind: SE_CONT_JSON_XFORM
+            step: 3u32 // vec: waiting for xform_fn(key_fn, val_fn, items[i])
+            meta0: 0u64
+            meta1: items.len()
+            state_regs: move st
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: true
+            callee: xform_fn
+            args: [key_fn, val_fn, items[0]]
+        }
+    }
+    .Return(node)
+}
+
+priv fn step_zip_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    sub: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    if args.is_empty() { return .None }
+    let loc = args[0]
+    let meta = jolt.vm.ops.coll_meta(vm.heap, loc)
+    let kw_branch = mk_kw(mut vm.heap, .None, "zip/branch?")
+    let kw_children = mk_kw(mut vm.heap, .None, "zip/children")
+    let kw_make_node = mk_kw(mut vm.heap, .None, "zip/make-node")
+    let kw_l = mk_kw(mut vm.heap, .None, "l")
+    let kw_r = mk_kw(mut vm.heap, .None, "r")
+    let kw_pnodes = mk_kw(mut vm.heap, .None, "pnodes")
+    let kw_ppath = mk_kw(mut vm.heap, .None, "ppath")
+    let kw_changed = mk_kw(mut vm.heap, .None, "changed?")
+    let kw_end = mk_kw(mut vm.heap, .None, "end")
+    let node_v = jolt.vm.ops.vec_nth(vm.heap, loc, 0u32).ok() ?? nil_v
+    let path_v = jolt.vm.ops.vec_nth(vm.heap, loc, 1u32).ok() ?? nil_v
+
+    if sub == "branch?" {
+        let bf = jolt.vm.ops.map_get(vm.heap, meta, kw_branch, nil_v)
+        return .Some(.TailCall { callee: bf, args: [node_v] })
+    }
+    if sub == "children" {
+        let cf = jolt.vm.ops.map_get(vm.heap, meta, kw_children, nil_v)
+        return .Some(.TailCall { callee: cf, args: [node_v] })
+    }
+    if sub == "make-node" {
+        if args.len() < 3 { return .Some(.Return(node_v)) }
+        let mf = jolt.vm.ops.map_get(vm.heap, meta, kw_make_node, nil_v)
+        return .Some(.TailCall { callee: mf, args: [args[1], args[2]] })
+    }
+    if sub == "down" {
+        let bf = jolt.vm.ops.map_get(vm.heap, meta, kw_branch, nil_v)
+        return .Some(.CallAndResume {
+            cont_kind: SE_CONT_ZIP_DOWN
+            step: 0u32
+            meta0: 0u64
+            meta1: 0u64
+            state_regs: [loc, node_v, path_v, meta]
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: true
+            callee: bf
+            args: [node_v]
+        })
+    }
+    if sub == "up" {
+        if path_v.is_nil() || jolt.vm.ops.equiv(vm.heap, path_v, kw_end) { return .Some(.Return(nil_v)) }
+        let pnodes = jolt.vm.ops.map_get(vm.heap, path_v, kw_pnodes, vm.heap.empty_vec_val)
+        let pn_cnt = jolt.vm.ops.vec_count(vm.heap, pnodes)
+        let pnode = jolt.vm.ops.vec_nth(vm.heap, pnodes, pn_cnt - 1u32).ok() ?? nil_v
+        let ppath = jolt.vm.ops.map_get(vm.heap, path_v, kw_ppath, nil_v)
+        let changed = jolt.vm.value.is_truthy(jolt.vm.ops.map_get(vm.heap, path_v, kw_changed, jolt.vm.value.JVal.false_val()))
+        if !changed {
+            let nl = zip_make_loc(mut vm, pnode, ppath)
+            return .Some(.Return(jolt.vm.ops.coll_with_meta(mut vm.heap, nl, meta).ok() ?? nl))
+        }
+        let ls = jolt.rt.seq_transduce.seq_items_pure(vm.heap, jolt.vm.ops.map_get(vm.heap, path_v, kw_l, vm.heap.empty_vec_val))
+        let rs = jolt.rt.seq_transduce.seq_items_pure(vm.heap, jolt.vm.ops.map_get(vm.heap, path_v, kw_r, nil_v))
+        let all_c: Vec<jolt.vm.value.JVal> = []
+        for x in ls { all_c.push(x) }
+        all_c.push(node_v)
+        for x in rs { all_c.push(x) }
+        let mf = jolt.vm.ops.map_get(vm.heap, meta, kw_make_node, nil_v)
+        return .Some(.CallAndResume {
+            cont_kind: SE_CONT_ZIP_UP
+            step: 0u32
+            meta0: 0u64
+            meta1: 0u64
+            state_regs: [ppath, meta]
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: true
+            callee: mf
+            args: [pnode, mk_list(mut vm.heap, all_c)]
+        })
+    }
+    if sub == "edit" {
+        if args.len() < 2 { return .Some(.Return(loc)) }
+        let cargs: Vec<jolt.vm.value.JVal> = [node_v]
+        for i in 2..args.len() { cargs.push(args[i]) }
+        return .Some(.CallAndResume {
+            cont_kind: SE_CONT_ZIP_EDIT
+            step: 0u32
+            meta0: 0u64
+            meta1: 0u64
+            state_regs: [path_v, meta]
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: true
+            callee: args[1]
+            args: move cargs
+        })
+    }
+    if sub == "insert-child" || sub == "append-child" {
+        if args.len() < 2 { return .Some(.Return(loc)) }
+        let cf = jolt.vm.ops.map_get(vm.heap, meta, kw_children, nil_v)
+        return .Some(.CallAndResume {
+            cont_kind: SE_CONT_ZIP_CHILD_MUT
+            step: 0u32
+            meta0: if sub == "insert-child" { 0u64 } else { 1u64 }
+            meta1: 0u64
+            state_regs: [loc, node_v, path_v, meta, args[1]]
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: true
+            callee: cf
+            args: [node_v]
+        })
+    }
+    if sub == "remove" {
+        if path_v.is_nil() { return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "Remove at top"))) }
+        let ls = jolt.rt.seq_transduce.seq_items_pure(vm.heap, jolt.vm.ops.map_get(vm.heap, path_v, kw_l, vm.heap.empty_vec_val))
+        if ls.is_empty() {
+            let pnodes = jolt.vm.ops.map_get(vm.heap, path_v, kw_pnodes, vm.heap.empty_vec_val)
+            let pn_cnt = jolt.vm.ops.vec_count(vm.heap, pnodes)
+            let pnode = jolt.vm.ops.vec_nth(vm.heap, pnodes, pn_cnt - 1u32).ok() ?? nil_v
+            let rs = jolt.vm.ops.map_get(vm.heap, path_v, kw_r, nil_v)
+            let mf = jolt.vm.ops.map_get(vm.heap, meta, kw_make_node, nil_v)
+            let ppath = jolt.vm.ops.map_get(vm.heap, path_v, kw_ppath, nil_v)
+            return .Some(.CallAndResume {
+                cont_kind: SE_CONT_ZIP_REMOVE
+                step: 0u32
+                meta0: 0u64
+                meta1: 0u64
+                state_regs: [ppath, meta]
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: mf
+                args: [pnode, rs]
+            })
+        }
+        let new_n = ls[ls.len() - 1]
+        let new_ls: Vec<jolt.vm.value.JVal> = []
+        for i in 0..(ls.len() - 1) { new_ls.push(ls[i]) }
+        let p1 = jolt.vm.ops.map_assoc(mut vm.heap, path_v, kw_l, mk_vec(mut vm.heap, new_ls)).ok() ?? path_v
+        p1 = jolt.vm.ops.map_assoc(mut vm.heap, p1, kw_changed, jolt.vm.value.JVal.true_val()).ok() ?? p1
+        let cur = jolt.vm.ops.coll_with_meta(mut vm.heap, zip_make_loc(mut vm, new_n, p1), meta).ok() ?? zip_make_loc(mut vm, new_n, p1)
+        let down_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.zip/down"))
+        return .Some(.CallAndResume {
+            cont_kind: SE_CONT_ZIP_REMOVE
+            step: 1u32
+            meta0: 0u64
+            meta1: 0u64
+            state_regs: [cur]
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: true
+            callee: down_fn
+            args: [cur]
+        })
+    }
+    if sub == "root" {
+        if path_v.is_nil() || jolt.vm.ops.equiv(vm.heap, path_v, kw_end) {
+            return .Some(.Return(node_v))
+        }
+        let up_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.zip/up"))
+        return .Some(.CallAndResume {
+            cont_kind: SE_CONT_ZIP_ROOT
+            step: 0u32
+            meta0: 0u64
+            meta1: 0u64
+            state_regs: [up_fn]
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: true
+            callee: up_fn
+            args: [loc]
+        })
+    }
+    if sub == "next" {
+        if jolt.vm.ops.equiv(vm.heap, path_v, kw_end) { return .Some(.Return(loc)) }
+        let down_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.zip/down"))
+        return .Some(.CallAndResume {
+            cont_kind: SE_CONT_ZIP_NEXT
+            step: 0u32
+            meta0: 0u64
+            meta1: 0u64
+            state_regs: [loc]
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: true
+            callee: down_fn
+            args: [loc]
+        })
+    }
+    if sub == "prev" {
+        let l = match dispatch_zip(mut vm, mut rt, "left", [loc]) {
+            .Ok(v) => v
+            .Err(e) => return .Some(.Throw(e))
+        }
+        if l.is_nil() {
+            let up_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.zip/up"))
+            return .Some(.TailCall { callee: up_fn, args: [loc] })
+        }
+        let down_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.zip/down"))
+        return .Some(.CallAndResume {
+            cont_kind: SE_CONT_ZIP_PREV
+            step: 0u32
+            meta0: 0u64
+            meta1: 0u64
+            state_regs: [l]
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: true
+            callee: down_fn
+            args: [l]
+        })
+    }
+    .None
+}
+
+priv fn step_default_coll_reduce_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    if args.len() < 2 { return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "coll-reduce expects coll, f [, val]")) }
+    let coll = args[0]
+    let f = args[1]
+    if coll.is_nil() {
+        return if args.len() >= 3 { .Return(args[2]) } else { .TailCall { callee: f, args: [] } }
+    }
+    if jolt.rt.core_natives.is_deftype_of(vm.heap, coll, rt.eduction_type_id) {
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "reduce") is .Some(rvid) {
+            let rfn = jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, rvid)
+            let rargs: Vec<jolt.vm.value.JVal> = if args.len() >= 3 { [f, args[2], coll] } else { [f, coll] }
+            return .TailCall { callee: rfn, args: move rargs }
+        }
+    }
+    let items: Vec<jolt.vm.value.JVal> = if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, coll) is .Some((_, kind, pidx)) {
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST && pidx.to_u64() < rt.jvm.array_lists.len() {
+            let al: Vec<jolt.vm.value.JVal> = []
+            Vec.append_copy(mut al, rt.jvm.array_lists[pidx.to_u64()])
+            move al
+        } else {
+            jolt.rt.seq_transduce.seq_items_pure(vm.heap, coll)
+        }
+    } else if jolt.rt.seq_transduce.is_record_val(vm.heap, coll) {
+        let pairs = jolt.rt.seq_transduce.record_to_entries(mut vm.heap, vm.env, coll)
+        let es: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
+        for p in pairs { es.push(jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: p.0, val: p.1 })) }
+        move es
+    } else if jolt.vm.ops.is_map_val(vm.heap, coll) {
+        let pairs = jolt.vm.ops.map_entries_raw(vm.heap, coll)
+        let es: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
+        for p in pairs { es.push(jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: p.0, val: p.1 })) }
+        move es
+    } else {
+        jolt.rt.seq_transduce.seq_items_pure(vm.heap, coll)
+    }
+    if items.is_empty() {
+        return if args.len() >= 3 { .Return(args[2]) } else { .TailCall { callee: f, args: [] } }
+    }
+    let start_i: u64 = if args.len() >= 3 { 0u64 } else { 1u64 }
+    let acc = if args.len() >= 3 { args[2] } else { items[0] }
+    if start_i >= items.len() {
+        return .Return(acc)
+    }
+    let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(1 + items.len())
+    st.push(f)
+    for x in items { st.push(x) }
+    .CallAndResume {
+        cont_kind: SE_CONT_COLL_REDUCE
+        step: 0u32
+        meta0: start_i
+        meta1: items.len()
+        state_regs: move st
+        catch_throw: false
+        has_cleanup: false
+        replay_safe: true
+        callee: f
+        args: [acc, items[start_i]]
+    }
+}
+
+priv fn step_default_kv_reduce_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    if args.len() < 3 { return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "kv-reduce expects coll, f, val")) }
+    let coll = args[0]
+    let f = args[1]
+    let acc = args[2]
+    if coll.is_nil() { return .Return(acc) }
+    let kvs: Vec<jolt.vm.value.JVal> = []
+    if jolt.rt.seq_transduce.is_record_val(vm.heap, coll) {
+        let pairs = jolt.rt.seq_transduce.record_to_entries(mut vm.heap, vm.env, coll)
+        for p in pairs { kvs.push(p.0); kvs.push(p.1) }
+    } else if jolt.vm.ops.is_map_val(vm.heap, coll) {
+        let pairs = jolt.vm.ops.map_entries_raw(vm.heap, coll)
+        for p in pairs { kvs.push(p.0); kvs.push(p.1) }
+    } else if jolt.rt.seq_transduce.is_vector_val(vm.heap, coll) {
+        let n = jolt.vm.ops.vec_count(vm.heap, coll)
+        for i in 0..n {
+            kvs.push(jolt.vm.value.JVal.fixnum(i.to_i64()))
+            kvs.push(jolt.vm.ops.vec_nth(vm.heap, coll, i).ok() ?? nil_v)
+        }
+    } else {
+        return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "IllegalArgumentException: No implementation of method: :kv-reduce of protocol: clojure.core.protocols/IKVReduce"))
+    }
+    let n_pairs = kvs.len() / 2u64
+    if n_pairs == 0u64 { return .Return(acc) }
+    let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(1 + kvs.len())
+    st.push(f)
+    for x in kvs { st.push(x) }
+    .CallAndResume {
+        cont_kind: SE_CONT_KV_REDUCE
+        step: 0u32
+        meta0: 0u64
+        meta1: n_pairs
+        state_regs: move st
+        catch_throw: false
+        has_cleanup: false
+        replay_safe: true
+        callee: f
+        args: [acc, kvs[0], kvs[1]]
+    }
+}
+
+priv fn step_internal_reduce_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    if args.len() < 3 { return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "internal-reduce expects seq, f, val")) }
+    let s = jolt.vm.ops.seq_of(mut vm.heap, args[0])
+    let f = args[1]
+    let acc = args[2]
+    if jolt.rt.seq_transduce.is_reduced(vm.heap, acc) {
+        return .Return(jolt.rt.seq_transduce.unreduced_val(vm.heap, acc))
+    }
+    if s.is_nil() { return .Return(acc) }
+    let first_fn = match jolt.vm.var_ns.find_var(vm.env, "clojure.core", "first") {
+        .Some(vid) => jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid)
+        .None => return .Return(acc)
+    }
+    .CallAndResume {
+        cont_kind: SE_CONT_INTERNAL_REDUCE
+        step: 0u32
+        meta0: 0u64
+        meta1: 0u64
+        state_regs: [f, acc, s]
+        catch_throw: false
+        has_cleanup: false
+        replay_safe: true
+        callee: first_fn
+        args: [s]
+    }
+}
+
+priv fn test_do_report_callee(vm: jolt.vm.eval.Vm) -> Option<jolt.vm.value.JVal> {
+    if jolt.vm.var_ns.find_var(vm.env, "clojure.test", "report") is .Some(rv) {
+        return .Some(jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, rv))
+    }
+    .None
+}
+
+priv fn start_test_var_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    if args.is_empty() || !args[0].is_var() { return .Return(nil_v) }
+    let vid = args[0].as_var_id()
+    let vi = vid.to_u64()
+    let vmeta = vm.env.vars[vi].meta
+    let tf = jolt.vm.ops.map_get(vm.heap, vmeta, mk_kw(mut vm.heap, .None, "test"), nil_v)
+    if tf.is_nil() { return .Return(nil_v) }
+    let vns_id = vm.env.vars[vi].ns_id.to_u64()
+    let each_fix: Vec<jolt.vm.value.JVal> = if vns_id < vm.env.namespaces.len() {
+        let ef = jolt.vm.ops.map_get(vm.heap, vm.env.namespaces[vns_id].meta, mk_kw(mut vm.heap, .Some("clojure.test"), "each-fixtures"), nil_v)
+        jolt.rt.seq_transduce.seq_items_pure(vm.heap, ef)
+    } else { [] }
+    bump_counter(mut vm, "test")
+    let pushed_tv: u64 = 0u64
+    if vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.test", "*testing-vars*") is .Some(tv_vid) {
+            let cur_tv = jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, tv_vid)
+            let next_tv = jolt.vm.ops.coll_conj(mut vm.heap, cur_tv, args[0]).ok() ?? cur_tv
+            let _ = jolt.vm.eval.push_simple_binding_frame(mut vm, vm.cur_fiber_slot, [(tv_vid, next_tv)])
+            pushed_tv = 1u64
+        }
+    }
+    let joined_opt: jolt.vm.value.JVal = if each_fix.is_empty() {
+        nil_v
+    } else {
+        match dispatch_test(mut vm, mut rt, "join-fixtures", [mk_vec(mut vm.heap, each_fix)]) {
+            .Ok(j) => j
+            .Err(e) => {
+                if pushed_tv != 0u64 && vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+                    let _ = jolt.vm.eval.pop_thread_binding_frame(mut vm, vm.cur_fiber_slot)
+                }
+                return .Throw(e)
+            }
+        }
+    }
+    let begin_ev = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+        (mk_kw(mut vm.heap, .None, "type"), mk_kw(mut vm.heap, .None, "begin-test-var")),
+        (mk_kw(mut vm.heap, .None, "var"), args[0])
+    ])
+    if test_do_report_callee(vm) is .Some(rf) {
+        return .CallAndResume {
+            cont_kind: SE_CONT_TEST_VAR
+            step: 0u32 // after begin-test-var -> invoke tf or joined(tf)
+            meta0: pushed_tv
+            meta1: 0u64
+            state_regs: [args[0], tf, joined_opt]
+            catch_throw: false
+            has_cleanup: pushed_tv != 0u64
+            replay_safe: false
+            callee: rf
+            args: [begin_ev]
+        }
+    }
+    let call_callee = if joined_opt.is_nil() { tf } else { joined_opt }
+    let call_args: Vec<jolt.vm.value.JVal> = if joined_opt.is_nil() { [] } else { [tf] }
+    .CallAndResume {
+        cont_kind: SE_CONT_TEST_VAR
+        step: 1u32 // running test body (catch errors -> report error)
+        meta0: pushed_tv
+        meta1: 0u64
+        state_regs: [args[0], tf, joined_opt]
+        catch_throw: true
+        has_cleanup: pushed_tv != 0u64
+        replay_safe: false
+        callee: call_callee
+        args: move call_args
+    }
+}
+
+priv fn start_test_ns_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    sub: str,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let missing_name = ""
+    let nid_opt: Option<u32> = if args.is_empty() {
+        .Some(jolt.rt.core_natives.active_ns_id(vm, rt))
+    } else if get_ns_name_opt(vm, rt, args[0]) is .Some(nn) {
+        match jolt.vm.var_ns.find_ns(vm.env, nn) {
+            .Some(id) => .Some(id)
+            .None => { missing_name = nn; .None }
+        }
+    } else {
+        missing_name = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, args[0])
+        .None
+    }
+    let .Some(nid) = nid_opt else {
+        return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "No namespace: $missing_name found"))
+    }
+    let nu = nid.to_u64()
+    let is_test_ns = sub == "test-ns"
+    let was_bound: u64 = 0u64
+    let pushed_rc: u64 = 0u64
+    if is_test_ns && vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.test", "*report-counters*") is .Some(rc_vid) {
+            let su = vm.cur_fiber_slot.to_u64()
+            if su < vm.fibers.len() && jolt.vm.eval.find_binding_cell(vm, vm.fibers[su].binding_frame_obj, rc_vid).is_some() {
+                was_bound = 1u64
+            }
+            let init_m = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                (mk_kw(mut vm.heap, .None, "test"), jolt.vm.value.JVal.fixnum(0)),
+                (mk_kw(mut vm.heap, .None, "pass"), jolt.vm.value.JVal.fixnum(0)),
+                (mk_kw(mut vm.heap, .None, "fail"), jolt.vm.value.JVal.fixnum(0)),
+                (mk_kw(mut vm.heap, .None, "error"), jolt.vm.value.JVal.fixnum(0))
+            ])
+            let fresh_atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: init_m, meta: nil_v, validator: nil_v, watches: nil_v })
+            let _ = jolt.vm.eval.push_simple_binding_frame(mut vm, vm.cur_fiber_slot, [(rc_vid, fresh_atom)])
+            pushed_rc = 1u64
+        }
+    }
+    let once_fix: Vec<jolt.vm.value.JVal> = if is_test_ns && nu < vm.env.namespaces.len() {
+        let of = jolt.vm.ops.map_get(vm.heap, vm.env.namespaces[nu].meta, mk_kw(mut vm.heap, .Some("clojure.test"), "once-fixtures"), nil_v)
+        jolt.rt.seq_transduce.seq_items_pure(vm.heap, of)
+    } else { [] }
+    let hook_opt: Option<jolt.vm.value.JVal> = if vm.env.namespaces[nu].mappings.get_view("test-ns-hook") is .Some(hv_v) {
+        let hv = hv_v.to_owned().to_u64()
+        if hv < vm.env.vars.len() && vm.env.vars[hv].is_bound { .Some(vm.env.vars[hv].root) } else { .None }
+    } else { .None }
+    let body_callee = nil_v
+    let body_arg = nil_v
+    let has_body_arg: u64 = 0u64
+    if hook_opt is .Some(hook_fn) {
+        if once_fix.is_empty() {
+            body_callee = hook_fn
+        } else {
+            match dispatch_test(mut vm, mut rt, "join-fixtures", [mk_vec(mut vm.heap, once_fix)]) {
+                .Ok(joined) => { body_callee = joined; body_arg = hook_fn; has_body_arg = 1u64 }
+                .Err(e) => {
+                    if pushed_rc != 0u64 && vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+                        let _ = jolt.vm.eval.pop_thread_binding_frame(mut vm, vm.cur_fiber_slot)
+                    }
+                    return .Throw(e)
+                }
+            }
+        }
+    } else {
+        let vids: Vec<jolt.vm.value.JVal> = []
+        for vv in vm.env.namespaces[nu].mappings.values_view() {
+            if !jolt.vm.ops.map_get(vm.heap, vm.env.vars[vv.to_u64()].meta, mk_kw(mut vm.heap, .None, "test"), nil_v).is_nil() {
+                vids.push(jolt.vm.value.JVal.var_id(vv))
+            }
+        }
+        let vids_vec = mk_vec(mut vm.heap, vids)
+        let tv_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.test/test-vars"))
+        if once_fix.is_empty() {
+            body_callee = tv_fn
+            body_arg = vids_vec
+            has_body_arg = 1u64
+        } else {
+            let tv_vid_opt = jolt.vm.var_ns.find_var(vm.env, "clojure.test", "test-vars")
+            if tv_vid_opt is .Some(tv_vid) {
+                let pb_body = jolt.rt.seq_transduce.ProtoBuilder.new("once-fixture-body", "clojure.test", 4u16)
+                pb_body.add_upval(true, 0u16)
+                pb_body.add_arity(0u16, false)
+                pb_body.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 0u8, tv_vid.to_u16())
+                pb_body.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16)
+                pb_body.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 1u8)
+                let body_pid = pb_body.finish(mut vm)
+                let body_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+                    proto_id: body_pid, upvalues: [vids_vec], meta: nil_v
+                })
+                match dispatch_test(mut vm, mut rt, "join-fixtures", [mk_vec(mut vm.heap, once_fix)]) {
+                    .Ok(joined) => { body_callee = joined; body_arg = body_cl; has_body_arg = 1u64 }
+                    .Err(e) => {
+                        if pushed_rc != 0u64 && vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+                            let _ = jolt.vm.eval.pop_thread_binding_frame(mut vm, vm.cur_fiber_slot)
+                        }
+                        return .Throw(e)
+                    }
+                }
+            } else {
+                body_callee = tv_fn
+                body_arg = vids_vec
+                has_body_arg = 1u64
+            }
+        }
+    }
+    let ns_obj = jolt.rt.core_natives.make_ns_obj(mut vm, rt, nid)
+    // flags in meta0: bit0=is_test_ns, bit1=pushed_rc, bit2=was_bound, bit3=has_body_arg
+    let flags: u64 = (if is_test_ns { 1u64 } else { 0u64 })
+        | (if pushed_rc != 0u64 { 2u64 } else { 0u64 })
+        | (if was_bound != 0u64 { 4u64 } else { 0u64 })
+        | (if has_body_arg != 0u64 { 8u64 } else { 0u64 })
+    if is_test_ns {
+        if test_do_report_callee(vm) is .Some(rf) {
+            let begin_ev = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                (mk_kw(mut vm.heap, .None, "type"), mk_kw(mut vm.heap, .None, "begin-test-ns")),
+                (mk_kw(mut vm.heap, .None, "ns"), ns_obj)
+            ])
+            return .CallAndResume {
+                cont_kind: SE_CONT_TEST_NS
+                step: 0u32
+                meta0: flags
+                meta1: 0u64
+                state_regs: [ns_obj, body_callee, body_arg, nil_v]
+                catch_throw: false
+                has_cleanup: pushed_rc != 0u64
+                replay_safe: false
+                callee: rf
+                args: [begin_ev]
+            }
+        }
+    }
+    let cargs: Vec<jolt.vm.value.JVal> = if has_body_arg != 0u64 { [body_arg] } else { [] }
+    .CallAndResume {
+        cont_kind: SE_CONT_TEST_NS
+        step: 1u32
+        meta0: flags
+        meta1: 0u64
+        state_regs: [ns_obj, body_callee, body_arg, nil_v]
+        catch_throw: true
+        has_cleanup: pushed_rc != 0u64
+        replay_safe: false
+        callee: body_callee
+        args: move cargs
+    }
+}
+
+pub fn dispatch_stdlib_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    full_name: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    if full_name == "__se/json-xform" {
+        if args.len() != 3 { return .Some(.Return(nil_v)) }
+        let self_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "__se/json-xform"))
+        return .Some(step_json_xform(mut vm, self_fn, args[0], args[1], args[2]))
+    }
+    if full_name == "clojure.data.json/read-str" || full_name == "clojure.data.json/read" {
+        if args.is_empty() { return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$full_name expects input"))) }
+        let opts_map = parse_json_opts_map(vm.heap, args, 1)
+        let key_fn = opts_map.get_cloned("key-fn") ?? nil_v
+        let val_fn = opts_map.get_cloned("value-fn") ?? nil_v
+        let extra_fn = opts_map.get_cloned("extra-data-fn") ?? nil_v
+        let has_kf = jolt.vm.value.is_truthy(key_fn)
+        let has_vf = jolt.vm.value.is_truthy(val_fn)
+        let has_extra = jolt.vm.value.is_truthy(extra_fn)
+        if !has_kf && !has_vf && !has_extra {
+            let sub = if full_name == "clojure.data.json/read-str" { "read-str" } else { "read" }
+            return .Some(jolt.rt.core_natives.res_to_step(dispatch_json(mut vm, mut rt, sub, args)))
+        }
+        let eof_error = match opts_map.get_cloned("eof-error?") {
+            .Some(bv) => jolt.vm.value.is_truthy(bv)
+            .None => true
+        }
+        let eof_val = opts_map.get_cloned("eof-value") ?? nil_v
+        let bigdec = match opts_map.get_cloned("bigdec") {
+            .Some(bv) => jolt.vm.value.is_truthy(bv)
+            .None => false
+        }
+        let src = extract_reader_str(vm.heap, rt, args[0])
+        let p = JsonParser { src: src.clone(), pos: 0 }
+        jp_skip_ws(mut p)
+        let sb: [u8] = p.src
+        if p.pos >= sb.len() {
+            if eof_error {
+                return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EOF, "JSON error (end-of-file)")))
+            }
+            return .Some(.Return(eof_val))
+        }
+        let flags: u64 = (if bigdec { 1u64 } else { 0u64 })
+            | (if has_kf { 2u64 } else { 0u64 })
+            | (if has_vf { 4u64 } else { 0u64 })
+            | (if has_extra { 8u64 } else { 0u64 })
+        let src_val = jolt.vm.heap.alloc_string(mut vm.heap, src)
+        let st: Vec<jolt.vm.value.JVal> = [src_val, key_fn, val_fn, extra_fn]
+        return .Some(json_resumable_step(mut vm, mut rt, move st, p.pos, flags, 0u8, nil_v))
+    }
+    if full_name.starts_with("clojure.zip/") {
+        let sub: view str = full_name[12..full_name.len()]
+        return step_zip_resumable(mut vm, mut rt, sub.to_owned(), args)
+    }
+    if full_name == "__se/default-coll-reduce" {
+        return .Some(step_default_coll_reduce_resumable(mut vm, rt, args))
+    }
+    if full_name == "__se/default-kv-reduce" {
+        return .Some(step_default_kv_reduce_resumable(mut vm, args))
+    }
+    if full_name == "__se/default-internal-reduce" || full_name == "clojure.core.protocols/internal-reduce" {
+        return .Some(step_internal_reduce_resumable(mut vm, args))
+    }
+    if full_name == "__se/kv-reduce-adapter" {
+        if args.len() < 3 { return .Some(.Return(if args.len() >= 2 { args[1] } else { nil_v })) }
+        let entry = args[2]
+        if entry.is_obj() && (vm.heap.objs[entry.as_obj_id().to_u64()].obj is .MapEntry { key, val }) {
+            return .Some(.TailCall { callee: args[0], args: [args[1], key, val] })
+        }
+        if jolt.rt.seq_transduce.is_vector_val(vm.heap, entry) && jolt.vm.ops.vec_count(vm.heap, entry) == 2u32 {
+            let k = jolt.vm.ops.vec_nth(vm.heap, entry, 0u32).ok() ?? nil_v
+            let v = jolt.vm.ops.vec_nth(vm.heap, entry, 1u32).ok() ?? nil_v
+            return .Some(.TailCall { callee: args[0], args: [args[1], k, v] })
+        }
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "key") is .Some(kvid) {
+            let kfn = jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, kvid)
+            return .Some(.CallAndResume {
+                cont_kind: SE_CONT_KV_ADAPTER
+                step: 0u32
+                meta0: 0u64
+                meta1: 0u64
+                state_regs: [args[0], args[1], entry]
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: kfn
+                args: [entry]
+            })
+        }
+        return .None
+    }
+    if full_name.starts_with("clojure.core.protocols/") {
+        let sub: view str = full_name[23..full_name.len()]
+        if args.is_empty() { return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$full_name expects target"))) }
+        if sub == "coll-reduce" {
+            if jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.core.protocols", "CollReduce", "coll-reduce", args[0]) is .Some(mfn) {
+                let cargs: Vec<jolt.vm.value.JVal> = []
+                for a in args { cargs.push(a) }
+                return .Some(.TailCall { callee: mfn, args: move cargs })
+            }
+            return .Some(step_default_coll_reduce_resumable(mut vm, rt, args))
+        }
+        if sub == "kv-reduce" {
+            if lookup_user_type_proto_only(vm, rt, "clojure.core.protocols", "IKVReduce", "kv-reduce", args[0]) is .Some(mfn) {
+                let cargs: Vec<jolt.vm.value.JVal> = []
+                for a in args { cargs.push(a) }
+                return .Some(.TailCall { callee: mfn, args: move cargs })
+            }
+            if jolt.rt.seq_transduce.is_record_val(vm.heap, args[0]) && args.len() >= 3 {
+                if lookup_user_type_proto_only(vm, rt, "clojure.core.protocols", "CollReduce", "coll-reduce", args[0]) is .Some(crm) {
+                    let ad_hid = jolt.vm.eval.register_host_fn(mut vm, "__se/kv-reduce-adapter")
+                    let pb_ad = jolt.rt.seq_transduce.ProtoBuilder.new("kv-adapter", "clojure.core.protocols", 6u16)
+                    pb_ad.add_upval(true, 0u16)
+                    pb_ad.add_arity(2u16, false)
+                    pb_ad.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 0u16)
+                    pb_ad.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+                    pb_ad.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+                    pb_ad.emit_call_host(2u16, ad_hid, 3u8)
+                    pb_ad.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+                    let ad_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+                        proto_id: pb_ad.finish(mut vm)
+                        upvalues: [args[1]]
+                        meta: nil_v
+                    })
+                    return .Some(.TailCall { callee: crm, args: [args[0], ad_cl, args[2]] })
+                }
+            }
+            return .Some(step_default_kv_reduce_resumable(mut vm, args))
+        }
+        if sub == "datafy" {
+            if jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.core.protocols", "Datafiable", "datafy", args[0]) is .Some(mfn) {
+                let cargs: Vec<jolt.vm.value.JVal> = []
+                for a in args { cargs.push(a) }
+                return .Some(.TailCall { callee: mfn, args: move cargs })
+            }
+            return .Some(.Return(args[0]))
+        }
+        if sub == "nav" {
+            if jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.core.protocols", "Navigable", "nav", args[0]) is .Some(mfn) {
+                let cargs: Vec<jolt.vm.value.JVal> = []
+                for a in args { cargs.push(a) }
+                return .Some(.TailCall { callee: mfn, args: move cargs })
+            }
+            return .Some(.Return(if args.len() >= 3 { args[2] } else { nil_v }))
+        }
+        return .None
+    }
+    if full_name == "clojure.data/equality-partition" && !args.is_empty() {
+        let x = args[0]
+        if !x.is_nil() {
+            let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, x)
+            if tid != jolt.vm.value.NO_ID {
+                if jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.data", "EqualityPartition", "equality-partition", x) is .Some(mfn) {
+                    return .Some(.TailCall { callee: mfn, args: [x] })
+                }
+            }
+        }
+        return .None
+    }
+    if full_name == "clojure.data/diff-similar" && args.len() == 2 {
+        let a = args[0]
+        let b = args[1]
+        let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, a)
+        if tid != jolt.vm.value.NO_ID {
+            if jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.data", "Diff", "diff-similar", a) is .Some(mfn) {
+                return .Some(.TailCall { callee: mfn, args: [a, b] })
+            }
+        }
+        return .None
+    }
+    if full_name.starts_with("clojure.pprint/") {
+        let sub: view str = full_name[15..full_name.len()]
+        if sub == "pprint" || sub == "write" || sub == "simple-dispatch" || sub == "code-dispatch" {
+            return .None
+        }
+        if sub == "cl-format" {
+            if args.len() < 2 { return .Some(.Return(nil_v)) }
+            let fmt = get_str_opt(vm.heap, args[1]) ?? ""
+            let rest: Vec<jolt.vm.value.JVal> = []
+            for i in 2..args.len() { rest.push(args[i]) }
+            let out = std.bytes.Bytes.new()
+            let arg_idx: u64 = 0
+            let col: u64 = 0
+            if cl_format_exec(mut vm, mut rt, fmt, rest, mut arg_idx, mut out, mut col) is .Err(e) {
+                return .Some(.Throw(e))
+            }
+            let s = out.to_str() ?? ""
+            if args[0].is_nil() { return .Some(.Return(jolt.vm.heap.alloc_string(mut vm.heap, s))) }
+            if jolt.vm.value.is_truthy(args[0]) && args[0].is_bool() {
+                return .Some(tail_print_str(mut vm, "print", s))
+            }
+            if !jolt.rt.core_natives.write_to_writer(mut vm, mut rt, args[0], s, false) {
+                return .Some(tail_print_str(mut vm, "print", s))
+            }
+            return .Some(.Return(nil_v))
+        }
+        if sub == "print-table" {
+            if args.is_empty() { return .Some(.Return(nil_v)) }
+            let s = match jolt.rt.core_natives.format_value_with_rt(mut vm, mut rt, args[args.len() - 1], jolt.rt.print_read.PrintOpts.pr_defaults()) {
+                .Ok(v) => v
+                .Err(e) => return .Some(.Throw(e))
+            }
+            return .Some(tail_print_str(mut vm, "println", s))
+        }
+        return .None
+    }
+    if full_name.starts_with("clojure.stacktrace/") {
+        let sub: view str = full_name[19..full_name.len()]
+        if sub == "print-throwable" {
+            if args.is_empty() { return .Some(.Return(nil_v)) }
+            let s = format_throwable_header(mut vm, mut rt, args[0])
+            return .Some(tail_print_str(mut vm, "print", s))
+        }
+        if sub == "print-stack-trace" {
+            if args.is_empty() { return .Some(.Return(nil_v)) }
+            let s = format_throwable_header(mut vm, mut rt, args[0])
+            s.push("\n    [empty stack trace]\n")
+            return .Some(tail_print_str(mut vm, "print", s))
+        }
+        if sub == "print-cause-trace" || sub == "e" {
+            if args.is_empty() { return .Some(.Return(nil_v)) }
+            let out = ""
+            let cur = args[0]
+            let first = true
+            let steps: u64 = 0
+            while !cur.is_nil() && steps < 64u64 {
+                if !first { out.push("Caused by: ") }
+                out.push(format_throwable_header(mut vm, mut rt, cur))
+                out.push("\n    [empty stack trace]\n")
+                first = false
+                steps += 1
+                if cur.is_obj() && cur.as_obj_id().to_u64() < vm.heap.objs.len() {
+                    if vm.heap.objs[cur.as_obj_id().to_u64()].obj is .Throwable { cause, .. } {
+                        cur = cause
+                    } else { break }
+                } else { break }
+            }
+            return .Some(tail_print_str(mut vm, "print", out))
+        }
+        if sub == "print-trace-element" {
+            if args.is_empty() { return .Some(.Return(nil_v)) }
+            let s = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, args[0])
+            return .Some(tail_print_str(mut vm, "print", s))
+        }
+        return .None
+    }
+    if full_name == "clojure.repl/find-doc" || full_name == "clojure.repl/pst" {
+        if args.is_empty() { return .Some(.Return(nil_v)) }
+        let s = jolt.rt.print_read.str_val(vm.heap, args[0])
+        return .Some(tail_print_str(mut vm, "println", s))
+    }
+    if full_name.starts_with("clojure.test/") {
+        let sub: view str = full_name[13..full_name.len()]
+        if sub == "do-report" {
+            if args.is_empty() { return .Some(.Return(nil_v)) }
+            if test_do_report_callee(vm) is .Some(rf) {
+                return .Some(.TailCall { callee: rf, args: [args[0]] })
+            }
+            return .Some(.Return(nil_v))
+        }
+        if sub == "function?" {
+            if args.is_empty() { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+            let x = args[0]
+            if jolt.comp.form.symbol_parts(vm.heap, x) is .Some((ns_opt, nm)) {
+                let cur_nid = jolt.rt.core_natives.active_ns_id(vm, rt)
+                let resolved_vid: Option<u32> = match ns_opt {
+                    .Some(ns_s) => {
+                        if jolt.vm.var_ns.find_var(vm.env, ns_s, nm) is .Some(vid) {
+                            Option.Some(vid)
+                        } else {
+                            let cu = cur_nid.to_u64()
+                            if cu < vm.env.namespaces.len() && vm.env.namespaces[cu].aliases.get_view(ns_s) is .Some(aid) {
+                                let tname = vm.env.namespaces[aid.to_owned().to_u64()].name.clone()
+                                jolt.vm.var_ns.find_var(vm.env, tname, nm)
+                            } else {
+                                Option.None
+                            }
+                        }
+                    }
+                    .None => {
+                        let nu = cur_nid.to_u64()
+                        if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].mappings.get_view(nm) is .Some(vv) {
+                            Option.Some(vv.to_owned())
+                        } else if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].refers.get_view(nm) is .Some(vv) {
+                            Option.Some(vv.to_owned())
+                        } else if nu < vm.env.namespaces.len() && !vm.env.namespaces[nu].exclusions.contains(nm) {
+                            jolt.vm.var_ns.find_var(vm.env, "clojure.core", nm)
+                        } else {
+                            Option.None
+                        }
+                    }
+                }
+                let ok = if resolved_vid is .Some(vv) {
+                    let vi = vv.to_u64()
+                    if vi < vm.env.vars.len() && !vm.env.vars[vi].is_macro && vm.env.vars[vi].is_bound {
+                        let vval = vm.env.vars[vi].root
+                        vval.is_host_fn() || (vval.is_obj() && (vm.heap.objs[vval.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod(_)))
+                    } else { false }
+                } else { false }
+                return .Some(.Return(jolt.vm.value.JVal.bool_val(ok)))
+            }
+            let ok = x.is_host_fn() || (x.is_obj() && (vm.heap.objs[x.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod(_)))
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(ok)))
+        }
+        if sub == "try-expr" {
+            if args.len() < 4 { return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "try-expr expects msg and form"))) }
+            let msg = args[2]
+            let form = args[3]
+            if jolt.vm.var_ns.find_var(vm.env, "clojure.test", "assert-expr") is .Some(aev) {
+                let ae_fn = jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, aev)
+                return .Some(.CallAndResume {
+                    cont_kind: SE_CONT_TEST_TRY_EXPR
+                    step: 0u32
+                    meta0: 0u64
+                    meta1: 0u64
+                    state_regs: [msg, form]
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: ae_fn
+                    args: [msg, form]
+                })
+            }
+            return .None
+        }
+        if sub == "test-var" || sub == "run-test-var" {
+            return .Some(start_test_var_resumable(mut vm, mut rt, args))
+        }
+        if sub == "test-vars" {
+            if args.is_empty() { return .Some(.Return(nil_v)) }
+            let vars_to_run: Vec<jolt.vm.value.JVal> = []
+            for v in jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0]) {
+                if v.is_var() {
+                    let vi = v.as_var_id().to_u64()
+                    if !jolt.vm.ops.map_get(vm.heap, vm.env.vars[vi].meta, mk_kw(mut vm.heap, .None, "test"), nil_v).is_nil() {
+                        vars_to_run.push(v)
+                    }
+                }
+            }
+            if vars_to_run.is_empty() { return .Some(.Return(nil_v)) }
+            let tv_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.test/test-var"))
+            let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(1 + vars_to_run.len())
+            st.push(tv_fn)
+            for v in vars_to_run { st.push(v) }
+            return .Some(.CallAndResume {
+                cont_kind: SE_CONT_TEST_VARS
+                step: 0u32
+                meta0: 0u64
+                meta1: vars_to_run.len()
+                state_regs: move st
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: false
+                callee: tv_fn
+                args: [vars_to_run[0]]
+            })
+        }
+        if sub == "test-all-vars" || sub == "test-ns" {
+            return .Some(start_test_ns_resumable(mut vm, mut rt, sub.to_owned(), args))
+        }
+        if sub == "run-tests" || sub == "run-all-tests" {
+            let target_nids: Vec<u32> = []
+            if sub == "run-all-tests" {
+                for ns in vm.env.namespaces { target_nids.push(ns.id) }
+            } else if args.is_empty() {
+                target_nids.push(jolt.rt.core_natives.active_ns_id(vm, rt))
+            } else {
+                for a in args {
+                    if get_ns_name_opt(vm, rt, a) is .Some(nn) {
+                        if jolt.vm.var_ns.find_ns(vm.env, nn) is .Some(nid) {
+                            target_nids.push(nid)
+                        } else {
+                            return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "No namespace: $nn found")))
+                        }
+                    } else {
+                        let nn = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, a)
+                        return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "No namespace: $nn found")))
+                    }
+                }
+            }
+            if target_nids.is_empty() {
+                let summary = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                    (mk_kw(mut vm.heap, .None, "type"), mk_kw(mut vm.heap, .None, "summary")),
+                    (mk_kw(mut vm.heap, .None, "test"), jolt.vm.value.JVal.fixnum(0)),
+                    (mk_kw(mut vm.heap, .None, "pass"), jolt.vm.value.JVal.fixnum(0)),
+                    (mk_kw(mut vm.heap, .None, "fail"), jolt.vm.value.JVal.fixnum(0)),
+                    (mk_kw(mut vm.heap, .None, "error"), jolt.vm.value.JVal.fixnum(0))
+                ])
+                if test_do_report_callee(vm) is .Some(rf) {
+                    return .Some(.CallAndResume {
+                        cont_kind: SE_CONT_DISCARD_RET
+                        step: 0u32
+                        meta0: 0u64
+                        meta1: 0u64
+                        state_regs: [summary]
+                        catch_throw: false
+                        has_cleanup: false
+                        replay_safe: false
+                        callee: rf
+                        args: [summary]
+                    })
+                }
+                return .Some(.Return(summary))
+            }
+            let tns_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.test/test-ns"))
+            // state_regs = [tns_fn, t_cnt, p_cnt, f_cnt, e_cnt, ns_obj0, ns_obj1, ...]
+            let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(5 + target_nids.len())
+            st.push(tns_fn)
+            st.push(jolt.vm.value.JVal.fixnum(0))
+            st.push(jolt.vm.value.JVal.fixnum(0))
+            st.push(jolt.vm.value.JVal.fixnum(0))
+            st.push(jolt.vm.value.JVal.fixnum(0))
+            for nid in target_nids {
+                st.push(jolt.rt.core_natives.make_ns_obj(mut vm, rt, nid))
+            }
+            let first_ns = st[5]
+            return .Some(.CallAndResume {
+                cont_kind: SE_CONT_RUN_TESTS
+                step: 0u32
+                meta0: 0u64
+                meta1: target_nids.len()
+                state_regs: move st
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: false
+                callee: tns_fn
+                args: [first_ns]
+            })
+        }
+    }
+    .None
+}
+
+priv fn resume_zip_cont(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ri: jolt.vm.eval.HostResumeInfo,
+    state: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let kw_children = mk_kw(mut vm.heap, .None, "zip/children")
+    let kw_make_node = mk_kw(mut vm.heap, .None, "zip/make-node")
+    let kw_l = mk_kw(mut vm.heap, .None, "l")
+    let kw_r = mk_kw(mut vm.heap, .None, "r")
+    let kw_pnodes = mk_kw(mut vm.heap, .None, "pnodes")
+    let kw_ppath = mk_kw(mut vm.heap, .None, "ppath")
+    let kw_changed = mk_kw(mut vm.heap, .None, "changed?")
+    let kw_end = mk_kw(mut vm.heap, .None, "end")
+
+    match ri.cont_kind {
+        SE_CONT_ZIP_DOWN => {
+            let loc = state[0]
+            let node_v = state[1]
+            let path_v = state[2]
+            let meta = state[3]
+            if ri.step == 0u32 {
+                if jolt.vm.value.is_falsy(ri.val) { return .Return(nil_v) }
+                let cf = jolt.vm.ops.map_get(vm.heap, meta, kw_children, nil_v)
+                return .CallAndResume {
+                    cont_kind: SE_CONT_ZIP_DOWN
+                    step: 1u32
+                    meta0: 0u64
+                    meta1: 0u64
+                    state_regs: [loc, node_v, path_v, meta]
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: cf
+                    args: [node_v]
+                }
+            }
+            let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, ri.val)
+            if items.is_empty() { return .Return(nil_v) }
+            let first_c = items[0]
+            let r_items: Vec<jolt.vm.value.JVal> = []
+            for i in 1..items.len() { r_items.push(items[i]) }
+            let r_list = if r_items.is_empty() { nil_v } else { mk_list(mut vm.heap, r_items) }
+            let pnodes = if path_v.is_nil() {
+                mk_vec(mut vm.heap, [node_v])
+            } else {
+                let prev_pn = jolt.vm.ops.map_get(vm.heap, path_v, kw_pnodes, vm.heap.empty_vec_val)
+                jolt.vm.ops.coll_conj(mut vm.heap, prev_pn, node_v).ok() ?? prev_pn
+            }
+            let npath = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                (kw_l, vm.heap.empty_vec_val),
+                (kw_pnodes, pnodes),
+                (kw_ppath, path_v),
+                (kw_r, r_list)
+            ])
+            let nl = zip_make_loc(mut vm, first_c, npath)
+            .Return(jolt.vm.ops.coll_with_meta(mut vm.heap, nl, meta).ok() ?? nl)
+        }
+        SE_CONT_ZIP_UP => {
+            let ppath = state[0]
+            let meta = state[1]
+            let up_path = if !ppath.is_nil() {
+                jolt.vm.ops.map_assoc(mut vm.heap, ppath, kw_changed, jolt.vm.value.JVal.true_val()).ok() ?? ppath
+            } else { ppath }
+            let nl = zip_make_loc(mut vm, ri.val, up_path)
+            .Return(jolt.vm.ops.coll_with_meta(mut vm.heap, nl, meta).ok() ?? nl)
+        }
+        SE_CONT_ZIP_EDIT => {
+            let path_v = state[0]
+            let meta = state[1]
+            let np = if path_v.is_nil() { nil_v } else { jolt.vm.ops.map_assoc(mut vm.heap, path_v, kw_changed, jolt.vm.value.JVal.true_val()).ok() ?? path_v }
+            let nl = zip_make_loc(mut vm, ri.val, np)
+            .Return(jolt.vm.ops.coll_with_meta(mut vm.heap, nl, meta).ok() ?? nl)
+        }
+        SE_CONT_ZIP_CHILD_MUT => {
+            let loc = state[0]
+            let node_v = state[1]
+            let path_v = state[2]
+            let meta = state[3]
+            let item = state[4]
+            if ri.step == 0u32 {
+                let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, ri.val)
+                let next_c: Vec<jolt.vm.value.JVal> = []
+                if ri.meta0 == 0u64 {
+                    next_c.push(item)
+                    for x in items { next_c.push(x) }
+                } else {
+                    for x in items { next_c.push(x) }
+                    next_c.push(item)
+                }
+                let mf = jolt.vm.ops.map_get(vm.heap, meta, kw_make_node, nil_v)
+                return .CallAndResume {
+                    cont_kind: SE_CONT_ZIP_CHILD_MUT
+                    step: 1u32
+                    meta0: ri.meta0
+                    meta1: 0u64
+                    state_regs: [loc, node_v, path_v, meta, item]
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: mf
+                    args: [node_v, mk_list(mut vm.heap, next_c)]
+                }
+            }
+            let np = if path_v.is_nil() { nil_v } else { jolt.vm.ops.map_assoc(mut vm.heap, path_v, kw_changed, jolt.vm.value.JVal.true_val()).ok() ?? path_v }
+            let nl = zip_make_loc(mut vm, ri.val, np)
+            .Return(jolt.vm.ops.coll_with_meta(mut vm.heap, nl, meta).ok() ?? nl)
+        }
+        SE_CONT_ZIP_REMOVE => {
+            if ri.step == 0u32 {
+                let ppath = state[0]
+                let meta = state[1]
+                let np = if ppath.is_nil() { nil_v } else { jolt.vm.ops.map_assoc(mut vm.heap, ppath, kw_changed, jolt.vm.value.JVal.true_val()).ok() ?? ppath }
+                let nl = zip_make_loc(mut vm, ri.val, np)
+                return .Return(jolt.vm.ops.coll_with_meta(mut vm.heap, nl, meta).ok() ?? nl)
+            }
+            if ri.val.is_nil() { return .Return(state[0]) }
+            let rm_loc = match dispatch_zip(mut vm, mut rt, "rightmost", [ri.val]) {
+                .Ok(v) => v
+                .Err(e) => return .Throw(e)
+            }
+            let down_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.zip/down"))
+            .CallAndResume {
+                cont_kind: SE_CONT_ZIP_REMOVE
+                step: 1u32
+                meta0: 0u64
+                meta1: 0u64
+                state_regs: [rm_loc]
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: down_fn
+                args: [rm_loc]
+            }
+        }
+        SE_CONT_ZIP_ROOT => {
+            let cur = ri.val
+            let p = jolt.vm.ops.vec_nth(vm.heap, cur, 1u32).ok() ?? nil_v
+            if p.is_nil() || jolt.vm.ops.equiv(vm.heap, p, kw_end) {
+                return .Return(jolt.vm.ops.vec_nth(vm.heap, cur, 0u32).ok() ?? nil_v)
+            }
+            .CallAndResume {
+                cont_kind: SE_CONT_ZIP_ROOT
+                step: 0u32
+                meta0: 0u64
+                meta1: 0u64
+                state_regs: [state[0]]
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: state[0]
+                args: [cur]
+            }
+        }
+        SE_CONT_ZIP_NEXT => {
+            let cur = state[0]
+            if ri.step == 0u32 {
+                // Result of down(cur)
+                if !ri.val.is_nil() { return .Return(ri.val) }
+                let r = match dispatch_zip(mut vm, mut rt, "right", [cur]) {
+                    .Ok(v) => v
+                    .Err(e) => return .Throw(e)
+                }
+                if !r.is_nil() { return .Return(r) }
+                let up_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.zip/up"))
+                return .CallAndResume {
+                    cont_kind: SE_CONT_ZIP_NEXT
+                    step: 1u32
+                    meta0: 0u64
+                    meta1: 0u64
+                    state_regs: [cur]
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: up_fn
+                    args: [cur]
+                }
+            }
+            // Result of up(cur)
+            let u = ri.val
+            if u.is_nil() {
+                let meta = jolt.vm.ops.coll_meta(vm.heap, cur)
+                let cur_n = jolt.vm.ops.vec_nth(vm.heap, cur, 0u32).ok() ?? nil_v
+                let nl = zip_make_loc(mut vm, cur_n, kw_end)
+                return .Return(jolt.vm.ops.coll_with_meta(mut vm.heap, nl, meta).ok() ?? nl)
+            }
+            let ur = match dispatch_zip(mut vm, mut rt, "right", [u]) {
+                .Ok(v) => v
+                .Err(e) => return .Throw(e)
+            }
+            if !ur.is_nil() { return .Return(ur) }
+            let up_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.zip/up"))
+            .CallAndResume {
+                cont_kind: SE_CONT_ZIP_NEXT
+                step: 1u32
+                meta0: 0u64
+                meta1: 0u64
+                state_regs: [u]
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: up_fn
+                args: [u]
+            }
+        }
+        SE_CONT_ZIP_PREV => {
+            if ri.val.is_nil() { return .Return(state[0]) }
+            let rm_loc = match dispatch_zip(mut vm, mut rt, "rightmost", [ri.val]) {
+                .Ok(v) => v
+                .Err(e) => return .Throw(e)
+            }
+            let down_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, "clojure.zip/down"))
+            .CallAndResume {
+                cont_kind: SE_CONT_ZIP_PREV
+                step: 0u32
+                meta0: 0u64
+                meta1: 0u64
+                state_regs: [rm_loc]
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: down_fn
+                args: [rm_loc]
+            }
+        }
+        _ => .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown zip continuation ${ri.cont_kind}"))
+    }
+}
+
+priv fn resume_reduce_cont(
+    mut vm: jolt.vm.eval.Vm,
+    ri: jolt.vm.eval.HostResumeInfo,
+    state: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    match ri.cont_kind {
+        SE_CONT_COLL_REDUCE => {
+            let acc = ri.val
+            if jolt.rt.seq_transduce.is_reduced(vm.heap, acc) {
+                return .Return(jolt.rt.seq_transduce.unreduced_val(vm.heap, acc))
+            }
+            let next_i = ri.meta0 + 1u64
+            let total = ri.meta1
+            if next_i >= total { return .Return(acc) }
+            let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+            for x in state { st.push(x) }
+            .CallAndResume {
+                cont_kind: SE_CONT_COLL_REDUCE
+                step: 0u32
+                meta0: next_i
+                meta1: total
+                state_regs: move st
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: state[0]
+                args: [acc, state[1u64 + next_i]]
+            }
+        }
+        SE_CONT_KV_REDUCE => {
+            let acc = ri.val
+            if jolt.rt.seq_transduce.is_reduced(vm.heap, acc) {
+                return .Return(jolt.rt.seq_transduce.unreduced_val(vm.heap, acc))
+            }
+            let next_i = ri.meta0 + 1u64
+            let total = ri.meta1
+            if next_i >= total { return .Return(acc) }
+            let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+            for x in state { st.push(x) }
+            .CallAndResume {
+                cont_kind: SE_CONT_KV_REDUCE
+                step: 0u32
+                meta0: next_i
+                meta1: total
+                state_regs: move st
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: state[0]
+                args: [acc, state[1u64 + next_i * 2u64], state[2u64 + next_i * 2u64]]
+            }
+        }
+        SE_CONT_INTERNAL_REDUCE => {
+            let f = state[0]
+            let acc = state[1]
+            let s = state[2]
+            if ri.step == 0u32 {
+                // Result of first(s)
+                return .CallAndResume {
+                    cont_kind: SE_CONT_INTERNAL_REDUCE
+                    step: 1u32
+                    meta0: 0u64
+                    meta1: 0u64
+                    state_regs: [f, acc, s]
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: f
+                    args: [acc, ri.val]
+                }
+            }
+            if ri.step == 1u32 {
+                // Result of f(acc, item)
+                let new_acc = ri.val
+                if jolt.rt.seq_transduce.is_reduced(vm.heap, new_acc) {
+                    return .Return(jolt.rt.seq_transduce.unreduced_val(vm.heap, new_acc))
+                }
+                let next_fn = match jolt.vm.var_ns.find_var(vm.env, "clojure.core", "next") {
+                    .Some(vid) => jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid)
+                    .None => return .Return(new_acc)
+                }
+                return .CallAndResume {
+                    cont_kind: SE_CONT_INTERNAL_REDUCE
+                    step: 2u32
+                    meta0: 0u64
+                    meta1: 0u64
+                    state_regs: [f, new_acc, s]
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: next_fn
+                    args: [s]
+                }
+            }
+            // Result of next(s)
+            let ns = ri.val
+            if ns.is_nil() { return .Return(acc) }
+            let first_fn = match jolt.vm.var_ns.find_var(vm.env, "clojure.core", "first") {
+                .Some(vid) => jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid)
+                .None => return .Return(acc)
+            }
+            .CallAndResume {
+                cont_kind: SE_CONT_INTERNAL_REDUCE
+                step: 0u32
+                meta0: 0u64
+                meta1: 0u64
+                state_regs: [f, acc, ns]
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: first_fn
+                args: [ns]
+            }
+        }
+        SE_CONT_KV_ADAPTER => {
+            if ri.step == 0u32 {
+                let k = ri.val
+                if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "val") is .Some(vvid) {
+                    let vfn = jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vvid)
+                    return .CallAndResume {
+                        cont_kind: SE_CONT_KV_ADAPTER
+                        step: 1u32
+                        meta0: 0u64
+                        meta1: 0u64
+                        state_regs: [state[0], state[1], k]
+                        catch_throw: false
+                        has_cleanup: false
+                        replay_safe: true
+                        callee: vfn
+                        args: [state[2]]
+                    }
+                }
+                return .TailCall { callee: state[0], args: [state[1], k, nil_v] }
+            }
+            .TailCall { callee: state[0], args: [state[1], state[2], ri.val] }
+        }
+        _ => .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown reduce continuation ${ri.cont_kind}"))
+    }
+}
+
+priv fn json_resumable_step(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    move st: Vec<jolt.vm.value.JVal>,
+    pos: u64,
+    flags: u64,
+    mode_in: u8,
+    cur_val_in: jolt.vm.value.JVal
+) -> jolt.vm.eval.HostStepResult {
+    let mode = mode_in
+    let cur_val = cur_val_in
+    let nil_v = jolt.vm.value.JVal.nil()
+    let bigdec = (flags & 1u64) != 0u64
+    let has_kf = (flags & 2u64) != 0u64
+    let has_vf = (flags & 4u64) != 0u64
+    let has_extra = (flags & 8u64) != 0u64
+    let popts = JsonParseOpts { bigdec, reject_ctrl: false, signed_hex: true, key_true_means_kw: false }
+    let src = jolt.vm.intern.get_str(vm.heap.intern.strings, st[0].as_string_id())
+    let p = JsonParser { src, pos }
+    loop {
+        let sb: [u8] = p.src
+        if mode == 0u8 {
+            jp_skip_ws(mut p)
+            if p.pos >= sb.len() {
+                return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EOF, "JSON error (end-of-file)"))
+            }
+            let c = sb[p.pos]
+            if c == 34u8 {
+                let ks = match jp_parse_string_opts(mut vm, mut p, popts) {
+                    .Ok(s) => s
+                    .Err(e) => return .Throw(e)
+                }
+                cur_val = jolt.vm.heap.alloc_string(mut vm.heap, ks)
+                mode = 1u8
+                continue
+            }
+            if c == 123u8 {
+                p.pos += 1
+                st.push(jolt.vm.value.JVal.fixnum(1))
+                st.push(vm.heap.empty_map_val)
+                st.push(nil_v)
+                mode = 3u8
+                continue
+            }
+            if c == 91u8 {
+                p.pos += 1
+                jp_skip_ws(mut p)
+                if p.pos >= sb.len() {
+                    return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EOF, "JSON error (EOF in array)"))
+                }
+                if sb[p.pos] == 93u8 {
+                    p.pos += 1
+                    cur_val = vm.heap.empty_vec_val
+                    mode = 1u8
+                    continue
+                }
+                if sb[p.pos] == 44u8 {
+                    return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "JSON error (invalid array)"))
+                }
+                st.push(jolt.vm.value.JVal.fixnum(0))
+                st.push(vm.heap.empty_vec_val)
+                mode = 0u8
+                continue
+            }
+            if c == 't' {
+                if p.pos + 4 <= sb.len() && sb[p.pos + 1] == 'r' && sb[p.pos + 2] == 'u' && sb[p.pos + 3] == 'e' {
+                    p.pos += 4
+                    cur_val = jolt.vm.value.JVal.true_val()
+                    mode = 1u8
+                    continue
+                }
+                return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "JSON error (expected true)"))
+            }
+            if c == 'f' {
+                if p.pos + 5 <= sb.len() && sb[p.pos + 1] == 'a' && sb[p.pos + 2] == 'l' && sb[p.pos + 3] == 's' && sb[p.pos + 4] == 'e' {
+                    p.pos += 5
+                    cur_val = jolt.vm.value.JVal.false_val()
+                    mode = 1u8
+                    continue
+                }
+                return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "JSON error (expected false)"))
+            }
+            if c == 'n' {
+                if p.pos + 4 <= sb.len() && sb[p.pos + 1] == 'u' && sb[p.pos + 2] == 'l' && sb[p.pos + 3] == 'l' {
+                    p.pos += 4
+                    cur_val = nil_v
+                    mode = 1u8
+                    continue
+                }
+                return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "JSON error (expected null)"))
+            }
+            if c == '-' || (c >= '0' && c <= '9') {
+                cur_val = match jp_parse_number_strict(mut vm, mut rt, mut p, bigdec) {
+                    .Ok(nv) => nv
+                    .Err(e) => return .Throw(e)
+                }
+                mode = 1u8
+                continue
+            }
+            let bad_ch = std.text.from_utf8_lossy([c])
+            return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "JSON error (unexpected character): $bad_ch"))
+        }
+        if mode == 1u8 {
+            if st.len() == 4u64 {
+                if has_extra && p.pos < sb.len() {
+                    let rem_v: view str = p.src[p.pos..sb.len()]
+                    let rdr = jolt.rt.core_natives.make_string_reader(mut vm, rt, rem_v.to_owned())
+                    return .TailCall { callee: st[3], args: [cur_val, rdr] }
+                }
+                return .Return(cur_val)
+            }
+            // Peek top container kind: array ends with [fixnum(0), acc_vec]; object ends with [fixnum(1), acc_map, cur_k].
+            let is_arr = st.len() >= 6u64 && st[st.len() - 2u64].is_fixnum() && st[st.len() - 2u64].as_fixnum() == 0
+            if is_arr {
+                let top = st.len() - 1u64
+                let acc_vec = jolt.vm.ops.vec_conj(mut vm.heap, st[top], cur_val).ok() ?? st[top]
+                st[top] = acc_vec
+                jp_skip_ws(mut p)
+                if p.pos >= sb.len() {
+                    return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EOF, "JSON error (EOF in array)"))
+                }
+                if sb[p.pos] == 93u8 {
+                    p.pos += 1
+                    st.truncate(st.len() - 2u64)
+                    cur_val = acc_vec
+                    mode = 1u8
+                    continue
+                }
+                if sb[p.pos] != 44u8 {
+                    return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "JSON error (invalid array)"))
+                }
+                p.pos += 1
+                mode = 0u8
+                continue
+            }
+            let cur_k = st[st.len() - 1u64]
+            if has_vf {
+                let val_fn = st[2]
+                return .CallAndResume {
+                    cont_kind: SE_CONT_JSON_XFORM
+                    step: 11u32
+                    meta0: p.pos
+                    meta1: flags
+                    state_regs: move st
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: val_fn
+                    args: [cur_k, cur_val]
+                }
+            }
+            let map_idx = st.len() - 2u64
+            st[map_idx] = jolt.vm.ops.map_assoc(mut vm.heap, st[map_idx], cur_k, cur_val).ok() ?? st[map_idx]
+            mode = 2u8
+            continue
+        }
+        if mode == 2u8 {
+            jp_skip_ws(mut p)
+            if p.pos >= sb.len() {
+                return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EOF, "JSON error (EOF in object)"))
+            }
+            if sb[p.pos] == 125u8 {
+                p.pos += 1
+                let acc_map = st[st.len() - 2u64]
+                st.truncate(st.len() - 3u64)
+                cur_val = acc_map
+                mode = 1u8
+                continue
+            }
+            if sb[p.pos] != 44u8 {
+                return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "JSON error (missing entry in object)"))
+            }
+            p.pos += 1
+            mode = 3u8
+            continue
+        }
+        // mode == 3u8: expect object key or '}'
+        jp_skip_ws(mut p)
+        if p.pos >= sb.len() {
+            return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EOF, "JSON error (EOF in object)"))
+        }
+        if sb[p.pos] == 125u8 {
+            let acc_map = st[st.len() - 2u64]
+            if jolt.vm.ops.map_count(vm.heap, acc_map) == 0u32 {
+                p.pos += 1
+                st.truncate(st.len() - 3u64)
+                cur_val = acc_map
+                mode = 1u8
+                continue
+            }
+            return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "JSON error empty entry in object is not allowed"))
+        }
+        if sb[p.pos] != 34u8 {
+            let bad_ch = std.text.from_utf8_lossy([sb[p.pos]])
+            return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "JSON error (non-string key in object), found `$bad_ch`, expected `\"`"))
+        }
+        let ks = match jp_parse_string_opts(mut vm, mut p, popts) {
+            .Ok(s) => s
+            .Err(e) => return .Throw(e)
+        }
+        jp_skip_ws(mut p)
+        if p.pos >= sb.len() || sb[p.pos] != 58u8 {
+            return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION, "JSON error (missing `:` in object)"))
+        }
+        p.pos += 1
+        // Always allocate a fresh string so callbacks never see identical? keys.
+        let raw_k = jolt.vm.heap.alloc_string(mut vm.heap, ks)
+        if has_kf {
+            let key_fn = st[1]
+            if key_fn.is_true() {
+                return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "class java.lang.Boolean cannot be cast to class clojure.lang.IFn"))
+            }
+            return .CallAndResume {
+                cont_kind: SE_CONT_JSON_XFORM
+                step: 10u32
+                meta0: p.pos
+                meta1: flags
+                state_regs: move st
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: key_fn
+                args: [raw_k]
+            }
+        }
+        let top_k = st.len() - 1u64
+        st[top_k] = raw_k
+        mode = 0u8
+    }
+}
+
+priv fn resume_json_cont(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ri: jolt.vm.eval.HostResumeInfo,
+    state: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    if ri.step == 10u32 {
+        // Streaming JSON key_fn returned transformed k
+        let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+        for x in state { st.push(x) }
+        st[st.len() - 1u64] = ri.val
+        return json_resumable_step(mut vm, mut rt, move st, ri.meta0, ri.meta1, 0u8, jolt.vm.value.JVal.nil())
+    }
+    if ri.step == 11u32 {
+        // Streaming JSON val_fn returned out_v
+        let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+        for x in state { st.push(x) }
+        let val_fn = st[2]
+        let out_v = ri.val
+        let omit = out_v.word == val_fn.word || match equiv_rt(mut vm, mut rt, val_fn, out_v) {
+            .Ok(b) => b
+            .Err(e) => return .Throw(e)
+        }
+        if !omit {
+            let cur_k = st[st.len() - 1u64]
+            let map_idx = st.len() - 2u64
+            st[map_idx] = jolt.vm.ops.map_assoc(mut vm.heap, st[map_idx], cur_k, out_v).ok() ?? st[map_idx]
+        }
+        return json_resumable_step(mut vm, mut rt, move st, ri.meta0, ri.meta1, 2u8, jolt.vm.value.JVal.nil())
+    }
+    let xform_fn = state[0]
+    let key_fn = state[1]
+    let val_fn = state[2]
+    if ri.step == 3u32 {
+                // Vector element returned
+                let acc_vec = jolt.vm.ops.vec_conj(mut vm.heap, state[3], ri.val).ok() ?? state[3]
+                let next_i = ri.meta0 + 1u64
+                if next_i >= ri.meta1 { return .Return(acc_vec) }
+                let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+                st.push(xform_fn)
+                st.push(key_fn)
+                st.push(val_fn)
+                st.push(acc_vec)
+                for k in 4..state.len() { st.push(state[k]) }
+                return .CallAndResume {
+                    cont_kind: SE_CONT_JSON_XFORM
+                    step: 3u32
+                    meta0: next_i
+                    meta1: ri.meta1
+                    state_regs: move st
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: xform_fn
+                    args: [key_fn, val_fn, state[4u64 + next_i]]
+                }
+            }
+            let acc_map = state[3]
+            let idx = ri.meta0
+            let total = ri.meta1
+            if ri.step == 0u32 {
+                // key_fn returned transformed k
+                let tk = ri.val
+                let raw_v = state[5u64 + idx * 2u64 + 1u64]
+                let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+                st.push(xform_fn)
+                st.push(key_fn)
+                st.push(val_fn)
+                st.push(acc_map)
+                st.push(tk)
+                for k in 5..state.len() { st.push(state[k]) }
+                return .CallAndResume {
+                    cont_kind: SE_CONT_JSON_XFORM
+                    step: 1u32
+                    meta0: idx
+                    meta1: total
+                    state_regs: move st
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: xform_fn
+                    args: [key_fn, val_fn, raw_v]
+                }
+            }
+            let cur_k = state[4]
+            if ri.step == 1u32 && !val_fn.is_nil() {
+                // xform_fn(raw_v) returned; now call val_fn(cur_k, xformed_v)
+                let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+                for x in state { st.push(x) }
+                return .CallAndResume {
+                    cont_kind: SE_CONT_JSON_XFORM
+                    step: 2u32
+                    meta0: idx
+                    meta1: total
+                    state_regs: move st
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: val_fn
+                    args: [cur_k, ri.val]
+                }
+            }
+            // Final value for entry `idx`
+            let next_map = jolt.vm.ops.map_assoc(mut vm.heap, acc_map, cur_k, ri.val).ok() ?? acc_map
+            let next_i = idx + 1u64
+            if next_i >= total { return .Return(next_map) }
+            let next_raw_k = state[5u64 + next_i * 2u64]
+            let next_raw_v = state[5u64 + next_i * 2u64 + 1u64]
+            let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+            st.push(xform_fn)
+            st.push(key_fn)
+            st.push(val_fn)
+            st.push(next_map)
+            st.push(next_raw_k)
+            for k in 5..state.len() { st.push(state[k]) }
+            if !key_fn.is_nil() {
+                return .CallAndResume {
+                    cont_kind: SE_CONT_JSON_XFORM
+                    step: 0u32
+                    meta0: next_i
+                    meta1: total
+                    state_regs: move st
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: key_fn
+                    args: [next_raw_k]
+                }
+            }
+            .CallAndResume {
+                cont_kind: SE_CONT_JSON_XFORM
+                step: 1u32
+                meta0: next_i
+                meta1: total
+                state_regs: move st
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: xform_fn
+                args: [key_fn, val_fn, next_raw_v]
+            }
+}
+
+priv fn resume_test_cont(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ri: jolt.vm.eval.HostResumeInfo,
+    state: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    match ri.cont_kind {
+        SE_CONT_TEST_TRY_EXPR => {
+            let msg = state[0]
+            let form = state[1]
+            let expanded = ri.val
+            let e_sym = gensym_v(mut vm, mut rt, "err")
+            let err_report = mk_list(mut vm.heap, [
+                mk_sym(mut vm.heap, .Some("clojure.test"), "do-report"),
+                jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                    (mk_kw(mut vm.heap, .None, "type"), mk_kw(mut vm.heap, .None, "error")),
+                    (mk_kw(mut vm.heap, .None, "message"), msg),
+                    (mk_kw(mut vm.heap, .None, "expected"), mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "quote"), form])),
+                    (mk_kw(mut vm.heap, .None, "actual"), e_sym)
+                ])
+            ])
+            .Return(mk_list(mut vm.heap, [
+                mk_sym(mut vm.heap, .None, "try"),
+                expanded,
+                mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "catch"), mk_sym(mut vm.heap, .None, "Throwable"), e_sym, err_report, nil_v])
+            ]))
+        }
+        SE_CONT_TEST_VAR => {
+            let pushed_tv = ri.meta0 != 0u64
+            if ri.mode is .UnwindCleanup {
+                if pushed_tv && vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+                    let _ = jolt.vm.eval.pop_thread_binding_frame(mut vm, vm.cur_fiber_slot)
+                }
+                return .CleanupDone
+            }
+            let tvar = state[0]
+            let tf = state[1]
+            let joined = state[2]
+            if ri.step == 0u32 {
+                let call_callee = if joined.is_nil() { tf } else { joined }
+                let call_args: Vec<jolt.vm.value.JVal> = if joined.is_nil() { [] } else { [tf] }
+                return .CallAndResume {
+                    cont_kind: SE_CONT_TEST_VAR
+                    step: 1u32
+                    meta0: ri.meta0
+                    meta1: 0u64
+                    state_regs: [tvar, tf, joined]
+                    catch_throw: true
+                    has_cleanup: pushed_tv
+                    replay_safe: false
+                    callee: call_callee
+                    args: move call_args
+                }
+            }
+            if ri.step == 1u32 && (ri.mode is .CatchThrow) {
+                let ev = ri.val
+                if test_do_report_callee(vm) is .Some(rf) {
+                    let err_ev = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                        (mk_kw(mut vm.heap, .None, "type"), mk_kw(mut vm.heap, .None, "error")),
+                        (mk_kw(mut vm.heap, .None, "message"), jolt.vm.heap.alloc_string(mut vm.heap, jolt.rt.print_read.str_val(vm.heap, ev))),
+                        (mk_kw(mut vm.heap, .None, "expected"), nil_v),
+                        (mk_kw(mut vm.heap, .None, "actual"), ev)
+                    ])
+                    return .CallAndResume {
+                        cont_kind: SE_CONT_TEST_VAR
+                        step: 2u32
+                        meta0: ri.meta0
+                        meta1: 0u64
+                        state_regs: [tvar, tf, joined]
+                        catch_throw: false
+                        has_cleanup: pushed_tv
+                        replay_safe: false
+                        callee: rf
+                        args: [err_ev]
+                    }
+                }
+            }
+            if ri.step == 1u32 || ri.step == 2u32 {
+                if test_do_report_callee(vm) is .Some(rf) {
+                    let end_ev = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                        (mk_kw(mut vm.heap, .None, "type"), mk_kw(mut vm.heap, .None, "end-test-var")),
+                        (mk_kw(mut vm.heap, .None, "var"), tvar)
+                    ])
+                    return .CallAndResume {
+                        cont_kind: SE_CONT_TEST_VAR
+                        step: 3u32
+                        meta0: ri.meta0
+                        meta1: 0u64
+                        state_regs: [tvar, tf, joined]
+                        catch_throw: false
+                        has_cleanup: pushed_tv
+                        replay_safe: false
+                        callee: rf
+                        args: [end_ev]
+                    }
+                }
+            }
+            if pushed_tv && vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+                let _ = jolt.vm.eval.pop_thread_binding_frame(mut vm, vm.cur_fiber_slot)
+            }
+            .Return(nil_v)
+        }
+        SE_CONT_TEST_VARS => {
+            let next_i = ri.meta0 + 1u64
+            if next_i >= ri.meta1 { return .Return(nil_v) }
+            let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+            for x in state { st.push(x) }
+            .CallAndResume {
+                cont_kind: SE_CONT_TEST_VARS
+                step: 0u32
+                meta0: next_i
+                meta1: ri.meta1
+                state_regs: move st
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: false
+                callee: state[0]
+                args: [state[1u64 + next_i]]
+            }
+        }
+        SE_CONT_TEST_NS => {
+            let is_test_ns = (ri.meta0 & 1u64) != 0u64
+            let pushed_rc = (ri.meta0 & 2u64) != 0u64
+            let was_bound = (ri.meta0 & 4u64) != 0u64
+            let has_body_arg = (ri.meta0 & 8u64) != 0u64
+            if ri.mode is .UnwindCleanup {
+                if pushed_rc && vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+                    let _ = jolt.vm.eval.pop_thread_binding_frame(mut vm, vm.cur_fiber_slot)
+                }
+                return .CleanupDone
+            }
+            let ns_obj = state[0]
+            let body_callee = state[1]
+            let body_arg = state[2]
+            let saved_err = state[3]
+            if ri.step == 0u32 {
+                let cargs: Vec<jolt.vm.value.JVal> = if has_body_arg { [body_arg] } else { [] }
+                return .CallAndResume {
+                    cont_kind: SE_CONT_TEST_NS
+                    step: 1u32
+                    meta0: ri.meta0
+                    meta1: 0u64
+                    state_regs: [ns_obj, body_callee, body_arg, nil_v]
+                    catch_throw: true
+                    has_cleanup: pushed_rc
+                    replay_safe: false
+                    callee: body_callee
+                    args: move cargs
+                }
+            }
+            if ri.step == 1u32 {
+                let err_to_save = if ri.mode is .CatchThrow { ri.val } else { nil_v }
+                if is_test_ns {
+                    if test_do_report_callee(vm) is .Some(rf) {
+                        let end_ev = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                            (mk_kw(mut vm.heap, .None, "type"), mk_kw(mut vm.heap, .None, "end-test-ns")),
+                            (mk_kw(mut vm.heap, .None, "ns"), ns_obj)
+                        ])
+                        return .CallAndResume {
+                            cont_kind: SE_CONT_TEST_NS
+                            step: 2u32
+                            meta0: ri.meta0
+                            meta1: if ri.mode is .CatchThrow { 1u64 } else { 0u64 }
+                            state_regs: [ns_obj, body_callee, body_arg, err_to_save]
+                            catch_throw: false
+                            has_cleanup: pushed_rc
+                            replay_safe: false
+                            callee: rf
+                            args: [end_ev]
+                        }
+                    }
+                }
+                let summary = get_counters_map(mut vm)
+                if pushed_rc && vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+                    let _ = jolt.vm.eval.pop_thread_binding_frame(mut vm, vm.cur_fiber_slot)
+                    if !was_bound { add_root_counters(mut vm, summary) }
+                }
+                if ri.mode is .CatchThrow { return .Throw(err_to_save) }
+                return .Return(summary)
+            }
+            // step == 2: after end-test-ns report
+            let summary = get_counters_map(mut vm)
+            if pushed_rc && vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+                let _ = jolt.vm.eval.pop_thread_binding_frame(mut vm, vm.cur_fiber_slot)
+                if !was_bound { add_root_counters(mut vm, summary) }
+            }
+            if ri.meta1 != 0u64 { return .Throw(saved_err) }
+            .Return(summary)
+        }
+        SE_CONT_RUN_TESTS => {
+            let s = ri.val
+            let tot_t = (jolt.vm.ops.as_i64_exact(vm.heap, state[1]) ?? 0)
+                + (jolt.vm.ops.as_i64_exact(vm.heap, jolt.vm.ops.map_get(vm.heap, s, mk_kw(mut vm.heap, .None, "test"), jolt.vm.value.JVal.fixnum(0))) ?? 0)
+            let tot_p = (jolt.vm.ops.as_i64_exact(vm.heap, state[2]) ?? 0)
+                + (jolt.vm.ops.as_i64_exact(vm.heap, jolt.vm.ops.map_get(vm.heap, s, mk_kw(mut vm.heap, .None, "pass"), jolt.vm.value.JVal.fixnum(0))) ?? 0)
+            let tot_f = (jolt.vm.ops.as_i64_exact(vm.heap, state[3]) ?? 0)
+                + (jolt.vm.ops.as_i64_exact(vm.heap, jolt.vm.ops.map_get(vm.heap, s, mk_kw(mut vm.heap, .None, "fail"), jolt.vm.value.JVal.fixnum(0))) ?? 0)
+            let tot_e = (jolt.vm.ops.as_i64_exact(vm.heap, state[4]) ?? 0)
+                + (jolt.vm.ops.as_i64_exact(vm.heap, jolt.vm.ops.map_get(vm.heap, s, mk_kw(mut vm.heap, .None, "error"), jolt.vm.value.JVal.fixnum(0))) ?? 0)
+            let next_i = ri.meta0 + 1u64
+            if next_i < ri.meta1 {
+                let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+                st.push(state[0])
+                st.push(jolt.vm.value.JVal.fixnum(tot_t))
+                st.push(jolt.vm.value.JVal.fixnum(tot_p))
+                st.push(jolt.vm.value.JVal.fixnum(tot_f))
+                st.push(jolt.vm.value.JVal.fixnum(tot_e))
+                for k in 5..state.len() { st.push(state[k]) }
+                return .CallAndResume {
+                    cont_kind: SE_CONT_RUN_TESTS
+                    step: 0u32
+                    meta0: next_i
+                    meta1: ri.meta1
+                    state_regs: move st
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: false
+                    callee: state[0]
+                    args: [state[5u64 + next_i]]
+                }
+            }
+            let summary = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                (mk_kw(mut vm.heap, .None, "type"), mk_kw(mut vm.heap, .None, "summary")),
+                (mk_kw(mut vm.heap, .None, "test"), jolt.vm.value.JVal.fixnum(tot_t)),
+                (mk_kw(mut vm.heap, .None, "pass"), jolt.vm.value.JVal.fixnum(tot_p)),
+                (mk_kw(mut vm.heap, .None, "fail"), jolt.vm.value.JVal.fixnum(tot_f)),
+                (mk_kw(mut vm.heap, .None, "error"), jolt.vm.value.JVal.fixnum(tot_e))
+            ])
+            if test_do_report_callee(vm) is .Some(rf) {
+                return .CallAndResume {
+                    cont_kind: SE_CONT_DISCARD_RET
+                    step: 0u32
+                    meta0: 0u64
+                    meta1: 0u64
+                    state_regs: [summary]
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: false
+                    callee: rf
+                    args: [summary]
+                }
+            }
+            .Return(summary)
+        }
+        _ => .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown test continuation ${ri.cont_kind}"))
+    }
+}
+
+pub fn resume_stdlib_cont(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ri: jolt.vm.eval.HostResumeInfo,
+    state: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    if ri.cont_kind == SE_CONT_DISCARD_RET {
+        return .Return(state[0])
+    }
+    if ri.cont_kind >= SE_CONT_ZIP_DOWN && ri.cont_kind <= SE_CONT_ZIP_PREV {
+        return resume_zip_cont(mut vm, mut rt, ri, state)
+    }
+    if ri.cont_kind >= SE_CONT_COLL_REDUCE && ri.cont_kind <= SE_CONT_KV_ADAPTER {
+        return resume_reduce_cont(mut vm, ri, state)
+    }
+    if ri.cont_kind == SE_CONT_JSON_XFORM {
+        return resume_json_cont(mut vm, mut rt, ri, state)
+    }
+    if ri.cont_kind >= SE_CONT_TEST_TRY_EXPR && ri.cont_kind <= SE_CONT_RUN_TESTS {
+        return resume_test_cont(mut vm, mut rt, ri, state)
+    }
+    .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown stdlib_extra continuation ${ri.cont_kind}"))
 }

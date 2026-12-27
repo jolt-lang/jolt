@@ -2204,6 +2204,9 @@ pub fn dispatch_jvm_new(
     if cid == jolt.rt.jvm_classes.CLS_SEMAPHORE {
         return jolt.rt.jvm_util_conc.semaphore_new(mut heap, mut store, args)
     }
+    if cid == jolt.rt.jvm_classes.CLS_COUNT_DOWN_LATCH {
+        return jolt.rt.jvm_util_conc.count_down_latch_new(mut heap, mut store, args)
+    }
     if cid == jolt.rt.jvm_classes.CLS_FUTURE_TASK {
         return jolt.rt.jvm_util_conc.future_task_new(mut heap, mut store, args)
     }

@@ -8931,3 +8931,269 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
         h_sm_make_cmp, h_ss_make_cmp, h_sorted_cmp, h_sorted_entries, h_is_sorted_map, h_sorted_seek
     )
 }
+
+// ============================================================================
+// Resumable dispatch for deftype interface callbacks (conj, assoc, get, contains?, find)
+// ============================================================================
+
+priv fn step_conj_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    acc_in: jolt.vm.value.JVal,
+    items: [jolt.vm.value.JVal],
+    start_idx: u64
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let acc = acc_in
+    let i = start_idx
+    while i < items.len() {
+        let item = items[i]
+        if is_record_val(vm.heap, acc) {
+            if item.is_nil() { i += 1; continue }
+            if jolt.vm.ops.is_map_val(vm.heap, item) {
+                for p in jolt.vm.ops.map_entries_raw(vm.heap, item) {
+                    match assoc_one_with_record(mut vm, acc, p.0, p.1) {
+                        .Ok(nv) => acc = nv
+                        .Err(e) => return .Throw(e)
+                    }
+                }
+                i += 1
+                continue
+            }
+            if is_record_val(vm.heap, item) {
+                for p in record_to_entries(mut vm.heap, vm.env, item) {
+                    match assoc_one_with_record(mut vm, acc, p.0, p.1) {
+                        .Ok(nv) => acc = nv
+                        .Err(e) => return .Throw(e)
+                    }
+                }
+                i += 1
+                continue
+            }
+            if item.is_obj() && (vm.heap.objs[item.as_obj_id().to_u64()].obj is .MapEntry { key, val }) {
+                match assoc_one_with_record(mut vm, acc, key, val) {
+                    .Ok(nv) => acc = nv
+                    .Err(e) => return .Throw(e)
+                }
+                i += 1
+                continue
+            }
+            if is_vector_val(vm.heap, item) && jolt.vm.ops.vec_count(vm.heap, item) == 2u32 {
+                let k = jolt.vm.ops.vec_nth(vm.heap, item, 0u32).ok() ?? nil_v
+                let v = jolt.vm.ops.vec_nth(vm.heap, item, 1u32).ok() ?? nil_v
+                match assoc_one_with_record(mut vm, acc, k, v) {
+                    .Ok(nv) => acc = nv
+                    .Err(e) => return .Throw(e)
+                }
+                i += 1
+                continue
+            }
+            return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "IllegalArgumentException: conj on record requires MapEntry, 2-vector, or map"))
+        }
+        if jolt.vm.ops.is_map_val(vm.heap, acc) && is_record_val(vm.heap, item) {
+            let pairs = record_to_entries(mut vm.heap, vm.env, item)
+            for p in pairs {
+                match jolt.vm.ops.map_assoc(mut vm.heap, acc, p.0, p.1) {
+                    .Ok(nv) => acc = nv
+                    .Err(m) => return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, m))
+                }
+            }
+            i += 1
+            continue
+        }
+        if jolt.rt.core_natives.is_deftype_of(vm.heap, acc, rt.bean_map_type_id) {
+            let target_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[acc.as_obj_id().to_u64()].obj {
+                .DeftypeInstance { fields, .. } => if !fields.is_empty() { .Some(fields[0]) } else { .None }
+                _ => .None
+            }
+            if target_opt is .Some(target) {
+                let m = jolt.rt.core_natives.bean_materialize_map(mut vm, mut rt, target)
+                match jolt.vm.ops.coll_conj(mut vm.heap, m, item) {
+                    .Ok(nv) => { acc = nv; i += 1; continue }
+                    .Err(msg) => return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg))
+                }
+            }
+        }
+        if acc.is_obj() && (vm.heap.objs[acc.as_obj_id().to_u64()].obj is .DeftypeInstance { type_id, .. }) {
+            if jolt.rt.core_natives.lookup_type_iface_method(vm, type_id, "cons") is .Some(cfn) {
+                if i + 1 >= items.len() {
+                    return .TailCall { callee: cfn, args: [acc, item] }
+                }
+                let rem: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len() - (i + 1))
+                for k in (i + 1)..items.len() { rem.push(items[k]) }
+                return .CallAndResume {
+                    cont_kind: jolt.rt.core_natives.RT_CONT_ST_CONJ
+                    step: 0u32
+                    meta0: 0u64
+                    meta1: 0u64
+                    state_regs: move rem
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: cfn
+                    args: [acc, item]
+                }
+            }
+        }
+        if jolt.vm.ops.is_custom_sorted(vm.heap, acc) {
+            if vm.heap.objs[acc.as_obj_id().to_u64()].obj is .SortedMap { .. } {
+                match sorted_map_conj_with_cmp(mut vm, mut rt, acc, item) {
+                    .Ok(nv) => { acc = nv; i += 1; continue }
+                    .Err(e) => return .Throw(e)
+                }
+            }
+            if vm.heap.objs[acc.as_obj_id().to_u64()].obj is .SortedSet { .. } {
+                match sorted_set_conj_with_cmp(mut vm, mut rt, acc, item) {
+                    .Ok(nv) => { acc = nv; i += 1; continue }
+                    .Err(e) => return .Throw(e)
+                }
+            }
+        }
+        match jolt.vm.ops.coll_conj(mut vm.heap, acc, item) {
+            .Ok(nv) => acc = nv
+            .Err(m) => {
+                let cid = if m.contains("IllegalArgument") { jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT } else { jolt.vm.var_ns.CLASS_CLASS_CAST }
+                return .Throw(err_val(mut vm, cid, m))
+            }
+        }
+        i += 1
+    }
+    .Return(acc)
+}
+
+priv fn step_assoc_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    acc_in: jolt.vm.value.JVal,
+    kvs: [jolt.vm.value.JVal],
+    start_idx: u64
+) -> jolt.vm.eval.HostStepResult {
+    let acc = acc_in
+    let i = start_idx
+    while i + 1 < kvs.len() {
+        let k = kvs[i]
+        let v = kvs[i + 1]
+        if is_record_val(vm.heap, acc) {
+            match assoc_one_with_record(mut vm, acc, k, v) {
+                .Ok(nv) => acc = nv
+                .Err(e) => return .Throw(e)
+            }
+        } else if jolt.rt.core_natives.is_deftype_of(vm.heap, acc, rt.bean_map_type_id) {
+            let target_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[acc.as_obj_id().to_u64()].obj {
+                .DeftypeInstance { fields, .. } => if !fields.is_empty() { .Some(fields[0]) } else { .None }
+                _ => .None
+            }
+            if target_opt is .Some(target) {
+                let m = jolt.rt.core_natives.bean_materialize_map(mut vm, mut rt, target)
+                match jolt.vm.ops.map_assoc(mut vm.heap, m, k, v) {
+                    .Ok(nv) => acc = nv
+                    .Err(msg) => return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg))
+                }
+            }
+        } else if acc.is_obj() && (vm.heap.objs[acc.as_obj_id().to_u64()].obj is .DeftypeInstance { type_id, .. }) {
+            if jolt.rt.core_natives.lookup_type_iface_method(vm, type_id, "assoc") is .Some(afn) {
+                if i + 2 >= kvs.len() {
+                    return .TailCall { callee: afn, args: [acc, k, v] }
+                }
+                let rem: Vec<jolt.vm.value.JVal> = Vec.with_capacity(kvs.len() - (i + 2))
+                for m in (i + 2)..kvs.len() { rem.push(kvs[m]) }
+                return .CallAndResume {
+                    cont_kind: jolt.rt.core_natives.RT_CONT_ST_ASSOC
+                    step: 0u32
+                    meta0: 0u64
+                    meta1: 0u64
+                    state_regs: move rem
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee: afn
+                    args: [acc, k, v]
+                }
+            } else {
+                return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "assoc not supported on deftype"))
+            }
+        } else if jolt.vm.ops.is_custom_sorted(vm.heap, acc) {
+            match btree_assoc_with_cmp(mut vm, mut rt, acc, k, v) {
+                .Ok(nv) => acc = nv
+                .Err(e) => return .Throw(e)
+            }
+        } else {
+            match jolt.vm.ops.coll_assoc(mut vm.heap, acc, k, v) {
+                .Ok(nv) => acc = nv
+                .Err(m) => return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, m))
+            }
+        }
+        i += 2
+    }
+    .Return(acc)
+}
+
+pub fn dispatch_seq_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    fn_name: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    if fn_name == "conj" {
+        if args.is_empty() { return .Some(.Return(vm.heap.empty_vec_val)) }
+        if args.len() == 1 { return .Some(.Return(args[0])) }
+        let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() - 1)
+        for i in 1..args.len() { items.push(args[i]) }
+        return .Some(step_conj_resumable(mut vm, mut rt, args[0], items, 0u64))
+    }
+    if fn_name == "assoc" {
+        if args.len() < 3 || ((args.len() - 1) % 2) != 0 {
+            return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "assoc expects coll and key/val pairs")))
+        }
+        let kvs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() - 1)
+        for i in 1..args.len() { kvs.push(args[i]) }
+        return .Some(step_assoc_resumable(mut vm, mut rt, args[0], kvs, 0u64))
+    }
+    if fn_name == "get" && (args.len() == 2 || args.len() == 3) {
+        let c = args[0]
+        if c.is_obj() && !jolt.rt.core_natives.is_deftype_of(vm.heap, c, rt.bean_map_type_id)
+            && (vm.heap.objs[c.as_obj_id().to_u64()].obj is .DeftypeInstance { type_id, .. })
+        {
+            if jolt.rt.core_natives.lookup_type_iface_method(vm, type_id, "valAt") is .Some(vfn) {
+                let vargs: Vec<jolt.vm.value.JVal> = if args.len() == 3 { [c, args[1], args[2]] } else { [c, args[1]] }
+                return .Some(.TailCall { callee: vfn, args: move vargs })
+            }
+        }
+    }
+    if fn_name == "contains?" && args.len() == 2 {
+        let c = args[0]
+        if c.is_obj() && !jolt.rt.core_natives.is_deftype_of(vm.heap, c, rt.bean_map_type_id)
+            && (vm.heap.objs[c.as_obj_id().to_u64()].obj is .DeftypeInstance { type_id, .. })
+        {
+            if jolt.rt.core_natives.lookup_type_iface_method(vm, type_id, "containsKey") is .Some(cfn) {
+                return .Some(.TailCall { callee: cfn, args: [c, args[1]] })
+            }
+        }
+    }
+    if fn_name == "find" && args.len() == 2 {
+        let c = args[0]
+        if c.is_obj() && !jolt.rt.core_natives.is_deftype_of(vm.heap, c, rt.bean_map_type_id)
+            && (vm.heap.objs[c.as_obj_id().to_u64()].obj is .DeftypeInstance { type_id, .. })
+        {
+            if jolt.rt.core_natives.lookup_type_iface_method(vm, type_id, "entryAt") is .Some(efn) {
+                return .Some(.TailCall { callee: efn, args: [c, args[1]] })
+            }
+        }
+    }
+    .None
+}
+
+pub fn resume_seq_cont(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ri: jolt.vm.eval.HostResumeInfo,
+    state: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    if ri.cont_kind == jolt.rt.core_natives.RT_CONT_ST_CONJ {
+        return step_conj_resumable(mut vm, mut rt, ri.val, state, 0u64)
+    }
+    if ri.cont_kind == jolt.rt.core_natives.RT_CONT_ST_ASSOC {
+        return step_assoc_resumable(mut vm, mut rt, ri.val, state, 0u64)
+    }
+    .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown seq continuation ${ri.cont_kind}"))
+}

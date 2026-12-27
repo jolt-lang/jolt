@@ -1,0 +1,634 @@
+namespace jolt.rt.reactor
+
+// Wave 6: Live `std.sys.Poll` Reactor, Offloaded Blocking FFI/I/O Worker Pool,
+// and Wave 6a Foreign Callback RPC Trampoline.
+//
+// Architectural invariants:
+//   - Linear OS resources (`std.sys.Poller`, `std.sys.Waker`, `std.sync.Channel`/`Sink`,
+//     `std.tasks.CancelSource`) live strictly in outer runner-owned `LiveReactor` (NOT in Vm/RuntimeHost).
+//   - Publish-before-wake: workers & foreign callers send into lock-free channels BEFORE calling `Waker.wake()`.
+//   - Drain-until-empty on every wakeup; periodic `DRIVER_EVENT_POLL_NOW` while fibers compute.
+//   - GC-safe buffer pinning: `OffloadEntry.pinned_vals` stay rooted until worker completion arrives,
+//     even if the parked fiber was cancelled/killed; stale results are discarded via H5 `wait_gen`.
+//   - Guaranteed exactly-once reply on every `ForeignCallRequest` across return/throw/kill/shutdown via `close_drain`.
+//   - Owner-thread anti-deadlock guard prevents synchronous foreign callback reentry on the VM owner thread.
+//   - Wave 6a: nested blocking FFI/offload inside a foreign callback fiber fails with a clear deterministic error.
+
+const REACTOR_WAKE_TOKEN_RAW: u64 = 1u64
+
+pub enum OffloadOutcome {
+    OkLong(i64)
+    OkNil
+    ErrMsg(str)
+}
+
+pub struct OffloadCompletion {
+    pub job_id: u64
+    pub outcome: OffloadOutcome
+}
+
+pub linear struct ForeignCallRequest {
+    pub req_id: u64
+    pub target_ns: str
+    pub target_var: str
+    pub args: Vec<jolt.rt.core_natives.ForeignVal>
+    pub reply_sink: std.sync.Sink<jolt.rt.core_natives.ForeignReply>
+}
+
+pub linear struct PendingReplyEntry {
+    pub req_id: u64
+    pub sink: std.sync.Sink<jolt.rt.core_natives.ForeignReply>
+}
+
+pub linear struct ForeignBridge {
+    ingress_sink: std.sync.Sink<ForeignCallRequest>
+    waker: std.sys.Waker
+    owner_job_id: u64
+    next_req_id: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn ForeignBridge.share(b: ForeignBridge) -> ForeignBridge {
+    ForeignBridge {
+        ingress_sink: std.sync.Sink.share(b.ingress_sink)
+        waker: std.sys.Waker.share(b.waker)
+        owner_job_id: b.owner_job_id
+        next_req_id: b.next_req_id.share()
+    }
+}
+
+pub fn ForeignBridge.release(move b: ForeignBridge) {
+    let ForeignBridge { ingress_sink, waker, next_req_id, .. } = move b
+    std.sync.Sink.release(move ingress_sink)
+    std.sys.Waker.release(move waker)
+    std.sync.Shared.release_atomic(move next_req_id)
+}
+
+// Synchronous RPC from a foreign OS/worker thread into the single-owner VM.
+pub fn ForeignBridge.call_sync(
+    b: ForeignBridge,
+    target_ns: str,
+    target_var: str,
+    move args: Vec<jolt.rt.core_natives.ForeignVal>
+) -> jolt.rt.core_natives.ForeignReply {
+    // Anti-deadlock guard: never block the VM owner thread waiting for itself!
+    if std.tasks.job_id() == b.owner_job_id {
+        return .Err("Deadlock prevented: synchronous foreign callback invoked on VM owner thread")
+    }
+    let req_id: u64 = b.next_req_id.with { a => a.fetch_add(1u64, .AcqRel) }
+    let reply_ch: std.sync.Channel<jolt.rt.core_natives.ForeignReply> = std.sync.Channel.new(1u64)
+    let reply_sink = reply_ch.sink()
+    let req = ForeignCallRequest {
+        req_id
+        target_ns: target_ns.clone()
+        target_var: target_var.clone()
+        args: move args
+        reply_sink: move reply_sink
+    }
+    match b.ingress_sink.try_send(move req) {
+        .Ok(()) => {
+            // Publish-before-wake!
+            b.waker.wake()
+            let rep = reply_ch.recv() catch { std.sync.ChannelClosed { .. } => jolt.rt.core_natives.ForeignReply.Err("VM reactor closed before reply") }
+            std.sync.Channel.release(move reply_ch)
+            move rep
+        }
+        .Err(se) => {
+            match move se {
+                .Full { item } | .Closed { item } => {
+                    let ForeignCallRequest { reply_sink, .. } = move item
+                    std.sync.Sink.release(move reply_sink)
+                }
+            }
+            std.sync.Channel.release(move reply_ch)
+            .Err("VM reactor ingress queue closed")
+        }
+    }
+}
+
+pub linear struct LiveReactor {
+    poller: std.sys.Poller
+    waker: std.sys.Waker
+    comp_ch: std.sync.Channel<OffloadCompletion>
+    comp_sink: std.sync.Sink<OffloadCompletion>
+    ingress_ch: std.sync.Channel<ForeignCallRequest>
+    ingress_sink: std.sync.Sink<ForeignCallRequest>
+    pending_replies: Vec<PendingReplyEntry>
+    in_flight_jobs: u64
+    owner_job_id: u64
+    next_req_id: std.sync.Shared<std.sync.Atomic<u64>>
+    events: Vec<std.sys.PollEvent>
+    base_mono_ns: u64
+}
+
+@overflow(wrap)
+priv fn fnv1a_hash_bytes(bs: [u8]) -> i64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for b in bs {
+        h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3u64
+    }
+    (h & 0x0000_7fff_ffff_ffffu64).to_i64()
+}
+
+pub fn LiveReactor.open() -> LiveReactor needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waker = std.sys.Poller.waker(mut poller, std.sys.Token { raw: REACTOR_WAKE_TOKEN_RAW })?
+    let comp_ch: std.sync.Channel<OffloadCompletion> = std.sync.Channel.unbounded()
+    let comp_sink = comp_ch.sink()
+    let ingress_ch: std.sync.Channel<ForeignCallRequest> = std.sync.Channel.unbounded()
+    let ingress_sink = ingress_ch.sink()
+    let now_ns = std.sys.Clock.now()
+    LiveReactor {
+        poller: move poller
+        waker: move waker
+        comp_ch: move comp_ch
+        comp_sink: move comp_sink
+        ingress_ch: move ingress_ch
+        ingress_sink: move ingress_sink
+        pending_replies: Vec.new_linear()
+        in_flight_jobs: 0u64
+        owner_job_id: std.tasks.job_id()
+        next_req_id: std.sync.Shared.new_atomic(1u64)
+        events: Vec.with_capacity(16)
+        base_mono_ns: now_ns
+    }
+}
+
+pub fn reactor_bridge(r: LiveReactor) -> ForeignBridge {
+    ForeignBridge {
+        ingress_sink: std.sync.Sink.share(r.ingress_sink)
+        waker: std.sys.Waker.share(r.waker)
+        owner_job_id: r.owner_job_id
+        next_req_id: r.next_req_id.share()
+    }
+}
+
+priv fn monotonic_elapsed_ms(r: LiveReactor) -> u64 needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    if now_ns <= r.base_mono_ns { 0u64 } else { (now_ns - r.base_mono_ns) / 1_000_000u64 }
+}
+
+priv fn flush_completed_foreign_replies(mut r: LiveReactor, mut rt: jolt.rt.core_natives.RuntimeHost) {
+    if rt.completed_foreign_replies.is_empty() { return }
+    let reps = std.mem.take(mut rt.completed_foreign_replies)
+    for pair in move reps {
+        let target_id = pair.0
+        let rep_opt: Option<jolt.rt.core_natives.ForeignReply> = .Some(move pair.1)
+        let next_pending: Vec<PendingReplyEntry> = Vec.new_linear()
+        let old_pending = std.mem.replace(mut r.pending_replies, Vec.new_linear())
+        old_pending.drain_with { move entry =>
+            let PendingReplyEntry { req_id, sink } = move entry
+            if req_id == target_id && rep_opt.is_some() {
+                if std.mem.replace(mut rep_opt, .None) is .Some(rv) {
+                    let _ = sink.try_send(move rv)
+                }
+                std.sync.Sink.release(move sink)
+            } else {
+                next_pending.push_linear(PendingReplyEntry { req_id, sink: move sink })
+            }
+        }
+        let leftover = std.mem.replace(mut r.pending_replies, move next_pending)
+        leftover.drain_with { move entry =>
+            let PendingReplyEntry { sink, .. } = move entry
+            std.sync.Sink.release(move sink)
+        }
+    }
+}
+
+priv fn drain_offload_completions(
+    mut r: LiveReactor,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost
+) -> u64 {
+    let count: u64 = 0u64
+    loop {
+        match r.comp_ch.try_recv() {
+            .Ok(comp) => {
+                count += 1u64
+                if r.in_flight_jobs > 0u64 { r.in_flight_jobs -= 1u64 }
+                // Locate and remove OffloadEntry (unpinning buffers now that worker is done!).
+                let matched_waiter: Option<(u32, u64, u64, u16)> = .None
+                let old_entries = std.mem.take(mut rt.offload_entries)
+                let kept_entries: Vec<jolt.rt.core_natives.OffloadEntry> = Vec.with_capacity(old_entries.len())
+                for oe in move old_entries {
+                    if oe.job_id == comp.job_id && matched_waiter.is_none() {
+                        matched_waiter = .Some((oe.fiber_slot, oe.fiber_id, oe.wait_gen, oe.result_reg))
+                    } else {
+                        kept_entries.push(move oe)
+                    }
+                }
+                rt.offload_entries = move kept_entries
+                if matched_waiter is .Some((fslot, fid, wg, rreg)) {
+                    // H5 wait_gen claim: if fiber was cancelled/killed/timed out, wake_* returns false and discards result!
+                    match move comp.outcome {
+                        .OkLong(n) => {
+                            let v = jolt.vm.ops.make_long(mut vm.heap, n)
+                            let _ = jolt.vm.fiber.wake_fiber(mut vm, fslot, fid, wg, v, rreg)
+                        }
+                        .OkNil => {
+                            let _ = jolt.vm.fiber.wake_fiber(mut vm, fslot, fid, wg, jolt.vm.value.JVal.nil(), rreg)
+                        }
+                        .ErrMsg(msg) => {
+                            let exc = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, msg, jolt.vm.value.JVal.nil())
+                            let _ = jolt.vm.fiber.wake_fiber_with_throw(mut vm, fslot, fid, wg, exc)
+                        }
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    count
+}
+
+priv fn drain_foreign_ingress(
+    mut r: LiveReactor,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost
+) -> u64 {
+    let count: u64 = 0u64
+    let _ = rt
+    loop {
+        match r.ingress_ch.try_recv() {
+            .Ok(req) => {
+                count += 1u64
+                let ForeignCallRequest { req_id, target_ns, target_var, args: fargs, reply_sink: sink } = move req
+                let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, target_ns, target_var) else {
+                    let _ = sink.try_send(.Err("Var not found: $target_ns/$target_var"))
+                    std.sync.Sink.release(move sink)
+                    continue
+                }
+                let callee = vm.env.vars[vid.to_u64()].root
+                if callee.word == jolt.vm.value.JVal.unbound().word {
+                    let _ = sink.try_send(.Err("Var unbound: $target_ns/$target_var"))
+                    std.sync.Sink.release(move sink)
+                    continue
+                }
+                let rm = jolt.vm.heap.root_mark(vm.heap)
+                jolt.vm.heap.push_root(mut vm.heap, callee)
+                let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(1 + fargs.len())
+                st.push(callee)
+                for fa in fargs {
+                    let jv = jolt.rt.core_natives.foreign_val_to_jval(mut vm.heap, fa)
+                    jolt.vm.heap.push_root(mut vm.heap, jv)
+                    st.push(jv)
+                }
+                let (slot, _fid, _h) = jolt.vm.eval.spawn_host_cont_fiber(
+                    mut vm,
+                    false,
+                    true,
+                    true,
+                    jolt.vm.value.JVal.nil(),
+                    jolt.rt.core_natives.RT_CONT_FOREIGN_CALLBACK,
+                    req_id,
+                    0u64,
+                    st,
+                    true,
+                    true
+                )
+                jolt.vm.heap.pop_roots(mut vm.heap, rm)
+                vm.fibers[slot.to_u64()].in_foreign_callback = true
+                r.pending_replies.push_linear(PendingReplyEntry { req_id, sink: move sink })
+            }
+            .Err(_) => break
+        }
+    }
+    count
+}
+
+priv fn close_reactor(
+    move r: LiveReactor,
+    mut rt: jolt.rt.core_natives.RuntimeHost
+) needs { std.sys.Poll } {
+    flush_completed_foreign_replies(mut r, mut rt)
+    let LiveReactor { poller, waker, comp_ch, comp_sink, ingress_ch, ingress_sink, pending_replies, next_req_id, .. } = move r
+    pending_replies.drain_with { move entry =>
+        let PendingReplyEntry { sink, .. } = move entry
+        let _ = sink.try_send(.Err("VM reactor shut down"))
+        std.sync.Sink.release(move sink)
+    }
+    std.sync.Channel.close_drain(move ingress_ch) { move req =>
+        let ForeignCallRequest { reply_sink, .. } = move req
+        let _ = reply_sink.try_send(.Err("VM reactor shut down"))
+        std.sync.Sink.release(move reply_sink)
+    }
+    std.sync.Sink.release(move ingress_sink)
+    std.sync.Sink.release(move comp_sink)
+    std.sync.Channel.release(move comp_ch)
+    std.sys.Waker.release(move waker)
+    std.sync.Shared.release_atomic(move next_req_id)
+    let closed_ok = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = closed_ok
+}
+
+// Execute the VM scheduler inside a structured `scope` with a real `std.sys.Poll` reactor,
+// monotonic wall-clock timers, offloaded `PoolTasks` worker pool, and live foreign callback ingress!
+pub fn run_vm_with_live_reactor(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    on_bridge_ready: |ForeignBridge| -> () from { on_bridge_ready }
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Poll, std.tasks.Tasks } {
+    let reactor = LiveReactor.open() catch { std.sys.IoError { .. } => return }
+    let prev_mode = vm.clock_mode
+    let prev_auto = vm.auto_advance_manual_clock
+    vm.clock_mode = .Monotonic
+    vm.auto_advance_manual_clock = false
+    vm.clock_ms = 0u64
+
+    let work_ch: std.sync.Channel<jolt.rt.core_natives.OffloadSubmission> = std.sync.Channel.unbounded()
+    let work_sink = work_ch.sink()
+    let worker_comp_sink = std.sync.Sink.share(reactor.comp_sink)
+    let worker_waker = std.sys.Waker.share(reactor.waker)
+
+    let init_bridge = reactor_bridge(reactor)
+    on_bridge_ready(init_bridge)
+    ForeignBridge.release(move init_bridge)
+
+    scope {
+        // Spawn 4 bounded worker tasks on `PoolTasks` draining `work_ch` and waking `Poller` via `Waker`.
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _wi in 0..4 {
+            let wt = fork {
+                let cs = std.sync.Sink.share(worker_comp_sink)
+                let wk = std.sys.Waker.share(worker_waker)
+                loop {
+                    let sub_res = try work_ch.recv()
+                    match move sub_res {
+                        .Ok(sub) => {
+                            let jid = sub.job_id
+                            let out: OffloadOutcome = match move sub.work {
+                                .SleepMs(ms) => {
+                                    if ms > 0u64 {
+                                        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+                                    }
+                                    .OkNil
+                                }
+                                .HashBytes(bs) => {
+                                    .OkLong(fnv1a_hash_bytes(bs))
+                                }
+                            }
+                            // Publish-before-wake (no Mutex held across wake!)
+                            let _ = cs.try_send(OffloadCompletion { job_id: jid, outcome: move out })
+                            wk.wake()
+                        }
+                        .Err(_) => break
+                    }
+                }
+                std.sync.Sink.release(move cs)
+                std.sys.Waker.release(move wk)
+            }
+            workers.push_linear(move wt)
+        }
+
+        jolt.vm.eval.run_scheduler_resumable(mut vm) { mut vm2, ev, hid, args, ri =>
+            if !rt.pending_offload_submissions.is_empty() {
+                let subs = std.mem.take(mut rt.pending_offload_submissions)
+                for sub in move subs {
+                    reactor.in_flight_jobs += 1u64
+                    let _ = work_sink.try_send(move sub)
+                }
+            }
+
+            if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                .Return(jolt.vm.value.JVal.nil())
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+                let step = jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, args)
+                if !rt.pending_offload_submissions.is_empty() {
+                    let subs = std.mem.take(mut rt.pending_offload_submissions)
+                    for sub in move subs {
+                        reactor.in_flight_jobs += 1u64
+                        let _ = work_sink.try_send(move sub)
+                    }
+                }
+                move step
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+                let step = jolt.rt.core_natives.resume_host_cont_io(mut vm2, mut rt, ri, args)
+                flush_completed_foreign_replies(mut reactor, mut rt)
+                move step
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_POLL_NOW {
+                let now_ms = monotonic_elapsed_ms(reactor)
+                let _ = jolt.vm.fiber.fire_due_timers(mut vm2, now_ms)
+                let _ = drain_offload_completions(mut reactor, mut vm2, mut rt)
+                flush_completed_foreign_replies(mut reactor, mut rt)
+                let _ = drain_foreign_ingress(mut reactor, mut vm2, mut rt)
+                .Return(jolt.vm.value.JVal.nil())
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+                let res = jolt.vm.eval.HostStepResult.Return(jolt.vm.value.JVal.nil())
+                loop {
+                    let now_ms = monotonic_elapsed_ms(reactor)
+                    let _ = jolt.vm.fiber.fire_due_timers(mut vm2, now_ms)
+                    let _ = drain_offload_completions(mut reactor, mut vm2, mut rt)
+                    flush_completed_foreign_replies(mut reactor, mut rt)
+                    let _ = drain_foreign_ingress(mut reactor, mut vm2, mut rt)
+                    if vm2.ready_head < vm2.ready_queue.len() {
+                        res = .Yielded
+                        break
+                    }
+                    let has_non_daemon = jolt.vm.fiber.has_live_non_daemon_fiber(vm2)
+                    if !has_non_daemon && reactor.in_flight_jobs == 0u64 && reactor.pending_replies.is_empty() {
+                        break
+                    }
+                    let next_dl = jolt.vm.fiber.next_timer_deadline_ms(mut vm2)
+                    let timeout_ns: Option<u64> = match next_dl {
+                        .Some(dl) => {
+                            let cur_ms = monotonic_elapsed_ms(reactor)
+                            if dl <= cur_ms {
+                                .Some(0u64)
+                            } else {
+                                .Some((dl - cur_ms) * 1_000_000u64)
+                            }
+                        }
+                        .None => {
+                            if reactor.in_flight_jobs > 0u64 || !reactor.pending_replies.is_empty() {
+                                .Some(50_000_000u64)
+                            } else {
+                                // No ready fibers, no timers, no in-flight offloads, no pending foreign calls -> idle/deadlock exit.
+                                break
+                            }
+                        }
+                    }
+                    reactor.events.clear()
+                    let _ = std.sys.Poll.wait(mut reactor.poller, mut reactor.events, timeout_ns) catch { std.sys.IoError { .. } => 0u64 }
+                }
+                move res
+            } else {
+                .Return(jolt.vm.value.JVal.nil())
+            }
+        }
+
+        // Close worker queue and join all 4 workers cleanly before exiting `scope`!
+        std.sync.Sink.close(work_sink)
+        workers.drain_with { move wt => std.tasks.Task.join_ok(move wt) }
+    }
+
+    std.sync.Sink.release(move worker_comp_sink)
+    std.sys.Waker.release(move worker_waker)
+    std.sync.Sink.release(move work_sink)
+    std.sync.Channel.release(move work_ch)
+    vm.clock_mode = prev_mode
+    vm.auto_advance_manual_clock = prev_auto
+    close_reactor(move reactor, mut rt)
+}
+
+// ============================================================================
+// Wave 6 Tests: Live Poll Reactor, Wall-Clock Timers, Offload Pool, Foreign RPC
+// ============================================================================
+
+test "jolt_rt_wave6_live_poll_reactor_timers_offload_and_gc_pinning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+        jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+        let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+        let src = """
+        (let [;; 1. Real wall-clock timer + offload-sleep in parallel
+              p (promise)
+              f1 (future (jolt.host/offload-sleep 25) (deliver p :offloaded))
+              v1 (deref p 500 :timeout)
+              ;; 2. Offload hash with GC triggered while job is in flight (buffer stays pinned!)
+              h-fut (future (jolt.host/offload-hash "hello-blood-jolt-wave6"))
+              _ (System/gc)
+              h-val @h-fut
+              ;; 3. Cancelled/killed offload fiber discards stale worker completion safely (H5 wait_gen)
+              fk (jolt.fibers/spawn (fn [] (jolt.host/offload-sleep 40) :should-not-finish))
+              _ (jolt.fibers/yield)
+              _ (jolt.fibers/kill! fk (ex-info "cancel-offload" {}))
+              fk-state (try (jolt.fibers/join fk) (catch Exception e (ex-message e)))
+              ;; 4. Real monotonic Thread/sleep + core.async/timeout
+              t0 (System/nanoTime)
+              _ (clojure.core.async/<!! (clojure.core.async/timeout 20))
+              elapsed-ms (/ (- (System/nanoTime) t0) 1000000)]
+          [v1 (pos? h-val) fk-state (>= elapsed-ms 10)])
+        """
+        let eval_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "load-string") ?? 0u32
+        let load_fn = vm.env.vars[eval_vid.to_u64()].root
+        let src_v = jolt.vm.heap.alloc_string(mut vm.heap, src)
+        let args_v = jolt.vm.ops.vec_from_slice(mut vm.heap, [src_v])
+        let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+        jolt.vm.heap.push_root(mut vm.heap, hval)
+        vm.fibers[slot.to_u64()].regs = [load_fn, args_v, jolt.vm.value.JVal.nil()]
+        vm.fibers[slot.to_u64()].frames = [jolt.vm.stack.CallFrame {
+            proto_id: rt.tramp_proto_id
+            closure_val: jolt.vm.value.JVal.nil()
+            pc: 0u32
+            base: 0u32
+            ret_reg: 0u16
+            argc: 2u16
+            extent_base: 0u32
+            flags: jolt.vm.stack.FRAME_NONE
+        }]
+        jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+        run_vm_with_live_reactor(mut vm, mut rt) { _br => () }
+
+        assert vm.fibers[slot.to_u64()].state is .Done
+        let res_str = jolt.rt.print_read.pr_str(vm.heap, vm.fibers[slot.to_u64()].result)
+        assert res_str == "[:offloaded true \"cancel-offload\" true]"
+        assert rt.offload_entries.is_empty()
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    }
+}
+
+test "jolt_rt_wave6a_foreign_callback_rpc_errors_antideadlock_and_no_nested_ffi" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+        jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+        let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+        // Define guest callback functions in `user` namespace before starting live reactor.
+        let setup_src = """
+        (do
+          (defn cb-add [x y] (jolt.fibers/yield) (+ x y))
+          (defn cb-throw [msg] (throw (ex-info msg {})))
+          (defn cb-nested-offload [] (jolt.host/offload-sleep 5))
+          (def cb-done (promise)))
+        """
+        let _ = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [jolt.vm.heap.alloc_string(mut vm.heap, setup_src)])
+
+        // Root fiber waits on cb-done (or 200ms timeout) while foreign thread makes RPC calls!
+        let wait_src = "(deref cb-done 200 :done)"
+        let load_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "load-string") ?? 0u32
+        let load_fn = vm.env.vars[load_vid.to_u64()].root
+        let args_v = jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.heap.alloc_string(mut vm.heap, wait_src)])
+        let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+        jolt.vm.heap.push_root(mut vm.heap, hval)
+        vm.fibers[slot.to_u64()].regs = [load_fn, args_v, jolt.vm.value.JVal.nil()]
+        vm.fibers[slot.to_u64()].frames = [jolt.vm.stack.CallFrame {
+            proto_id: rt.tramp_proto_id
+            closure_val: jolt.vm.value.JVal.nil()
+            pc: 0u32
+            base: 0u32
+            ret_reg: 0u16
+            argc: 2u16
+            extent_base: 0u32
+            flags: jolt.vm.stack.FRAME_NONE
+        }]
+        jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+        let owner_guard_ok = std.sync.Atomic.new(false)
+        let rpc_ok = std.sync.Atomic.new(false)
+        let rpc_throw_ok = std.sync.Atomic.new(false)
+        let rpc_nested_blocked = std.sync.Atomic.new(false)
+        let br_ch: std.sync.Channel<ForeignBridge> = std.sync.Channel.new(1u64)
+        let br_sink = br_ch.sink()
+
+        scope {
+            let foreign_task = fork {
+                match try br_ch.recv() {
+                    .Ok(fbr) => {
+                        let r1 = fbr.call_sync("user", "cb-add", [.Long(19), .Long(23)])
+                        if r1 is .Ok(.Long(42)) {
+                            rpc_ok.store(true, .Release)
+                        }
+                        let r2 = fbr.call_sync("user", "cb-throw", [.Str("boom-from-cb")])
+                        if r2 is .Err(msg) && msg.contains("boom-from-cb") {
+                            rpc_throw_ok.store(true, .Release)
+                        }
+                        // 3. Wave 6a: nested blocking offload inside foreign callback fiber MUST fail deterministically!
+                        let r3 = fbr.call_sync("user", "cb-nested-offload", [])
+                        if r3 is .Err(msg) && msg.contains("nested blocking FFI/offload") {
+                            rpc_nested_blocked.store(true, .Release)
+                        }
+                        ForeignBridge.release(move fbr)
+                    }
+                    .Err(_) => ()
+                }
+            }
+
+            run_vm_with_live_reactor(mut vm, mut rt) { br =>
+                // 1. Owner-thread anti-deadlock check (called synchronously on owner thread!)
+                let self_rep = br.call_sync("user", "cb-add", [.Long(1), .Long(2)])
+                if self_rep is .Err(msg) && msg.contains("Deadlock prevented") {
+                    owner_guard_ok.store(true, .Release)
+                }
+                // 2. Hand shared bridge to foreign thread!
+                let fbr = ForeignBridge.share(br)
+                match br_sink.try_send(move fbr) {
+                    .Ok(()) => ()
+                    .Err(se) => {
+                        match move se {
+                            .Full { item } | .Closed { item } => ForeignBridge.release(move item)
+                        }
+                    }
+                }
+            }
+            std.sync.Sink.close(br_sink)
+            std.tasks.Task.join_ok(move foreign_task)
+        }
+        std.sync.Sink.release(move br_sink)
+        std.sync.Channel.close_drain(move br_ch) { move b => ForeignBridge.release(move b) }
+
+        assert owner_guard_ok.load(.Acquire)
+        assert rpc_ok.load(.Acquire)
+        assert rpc_throw_ok.load(.Acquire)
+        assert rpc_nested_blocked.load(.Acquire)
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    }
+}

@@ -2642,8 +2642,8 @@ test "jolt_rt_gc_jvm_ownership_aliasing_aba_and_freelist_churn" {
         assert rt.jvm.ref_queues[rq2_idx.to_u64()].items.is_empty()
         jolt.vm.heap.pop_roots(mut vm.heap, m5)
 
-        // 6. Active Cleaner survives Cleanable wrapper loss until referent dies; nested GC safe.
-        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [c (java.lang.ref.Cleaner/create) flag (atom 0)] ((fn [] (.register c (Object.) (fn [] (System/gc) (reset! flag 99))))) (System/gc) (System/gc) (= 99 @flag))"))
+        // 6. Active Cleaner survives Cleanable wrapper loss until referent dies; non-reentrant until drain-cleaners!; nested GC safe.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [c (java.lang.ref.Cleaner/create) flag (atom 0)] ((fn [] (.register c (Object.) (fn [] (System/gc) (reset! flag 99))))) (System/gc) (let [before @flag] (jolt.host/drain-cleaners!) (and (= 0 before) (= 99 @flag))))"))
 
         // 7. System/gc deferred while gc_inhibit > 0 and runs once uninhibited.
         let gc_before = rt.jvm.gc_count

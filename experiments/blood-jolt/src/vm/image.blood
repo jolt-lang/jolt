@@ -21,7 +21,7 @@ namespace jolt.vm.image
 pub const FORMAT_VERSION: u32 = 1
 pub const VALUE_LAYOUT_VERSION: u32 = 1
 pub const OPCODE_VERSION: u32 = 1
-pub const HEAP_SCHEMA_VERSION: u32 = 4
+pub const HEAP_SCHEMA_VERSION: u32 = 5
 pub const HOST_ABI_VERSION: u32 = 1
 pub const HEADER_SIZE: u64 = 48
 
@@ -98,6 +98,7 @@ const OBJ_SPENT_TRANSIENT_MAP: u8 = 41
 const OBJ_SPENT_TRANSIENT_SET: u8 = 42
 const OBJ_BTREE_SEQ: u8 = 43
 const OBJ_VEC_SEQ: u8 = 44
+const OBJ_FUTURE: u8 = 45
 
 // ============================================================================
 // FNV-1a 64-bit checksum & fast LE primitives (Stage 7Z zero-Option-boxing)
@@ -658,6 +659,14 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
                     return .Err("cannot freeze live Promise with active fiber waiters (slot $i)")
                 }
                 scan_jval_for_freeze(val, id_to_name, mut used)?
+            }
+            .Future(fb) => {
+                let f = fb.view()
+                if !f.realized || !f.waiters.is_empty() {
+                    return .Err("cannot freeze live unrealized Future (slot $i)")
+                }
+                scan_jval_for_freeze(f.val, id_to_name, mut used)?
+                scan_jval_for_freeze(f.err, id_to_name, mut used)?
             }
             .Protocol(pb) => {
                 for mv in pb.view().impls.values_view() {
@@ -1222,6 +1231,15 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 out.push_u32_le(slot.gen)
                 push_jval(mut out, val)
                 push_bool(mut out, realized)
+            }
+            .Future(fb) => {
+                let f = fb.view()
+                out.push_byte(OBJ_FUTURE)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, f.val)
+                push_jval(mut out, f.err)
+                push_bool(mut out, f.realized)
+                push_bool(mut out, f.cancelled)
             }
             .Protocol(pb) => {
                 let p = pb.view()
@@ -2313,6 +2331,28 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
             at += 9
             .Ok(.Promise { val, realized: r == 1u8, waiters: [] })
         }
+        OBJ_FUTURE => {
+            if sec.len() - at < 18 {
+                return .Err("truncated Future at slot $slot_idx")
+            }
+            let val = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let err = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            let r = sec[at + 16]
+            let c = sec[at + 17]
+            if r > 1u8 || c > 1u8 {
+                return .Err("invalid Future flags at slot $slot_idx")
+            }
+            at += 18
+            .Ok(.Future(std.Box.new(jolt.vm.heap.FutureData {
+                val
+                err
+                realized: r == 1u8
+                cancelled: c == 1u8
+                fiber_slot: jolt.vm.value.NO_ID
+                fiber_id: 0u64
+                waiters: []
+            })))
+        }
         OBJ_PROTOCOL => {
             let id = read_u32(sec, mut at, "Protocol.id")?
             let name = read_str(sec, mut at, "Protocol.name")?
@@ -3345,6 +3385,20 @@ priv fn remap_one_heap_obj(
             let rv = validate_and_remap_val_fast(val, str_entries, obj_alive, bounds, host_remap, "Promise.val")?
             .Ok(.Promise { val: rv, realized, waiters: move waiters })
         }
+        .Future(fb) => {
+            let f = fb.take()
+            let rv = validate_and_remap_val_fast(f.val, str_entries, obj_alive, bounds, host_remap, "Future.val")?
+            let re = validate_and_remap_val_fast(f.err, str_entries, obj_alive, bounds, host_remap, "Future.err")?
+            .Ok(.Future(std.Box.new(jolt.vm.heap.FutureData {
+                val: rv
+                err: re
+                realized: f.realized
+                cancelled: f.cancelled
+                fiber_slot: f.fiber_slot
+                fiber_id: f.fiber_id
+                waiters: move f.waiters
+            })))
+        }
         .Protocol(pb) => {
             let p = pb.take()
             let vals_mut = p.impls.values_view_mut()
@@ -3917,6 +3971,7 @@ priv fn thaw_vm_inner(
         cur_fiber_slot: jolt.vm.value.NO_ID
         channels: []
         free_chan_ids: []
+        monitors: Map.new()
         conts: []
         free_snap_ids: []
         host_fns: move host_fns
@@ -3937,6 +3992,12 @@ priv fn thaw_vm_inner(
         preempt_quantum: pq
         step_count: 0
         clock_ms: 0
+        timer_heap: []
+        next_timer_seq: 1u64
+        clock_mode: .Manual
+        auto_advance_manual_clock: false
+        cur_host_ret_reg: 0u16
+        cur_host_is_tail: false
         next_extent_id: 1
         next_fiber_id: 1
         next_wait_gen: 1
@@ -3953,6 +4014,7 @@ priv fn thaw_vm_inner(
         gc_profile: jolt.vm.gc.GcProfileStats.empty()
         saved_ready_queues: []
         switch_caches: Map.new()
+        scheduler_depth: 0u32
     }
     .Ok(move vm)
 }

@@ -494,7 +494,7 @@ priv fn fnv1a_update_u32(h: u64, v: u32) -> u64 {
 
 pub fn compute_core_fingerprint(host_fns: [jolt.vm.eval.HostFnEntry]) -> u64 {
     let h = 0xcbf2_9ce4_8422_2325u64
-    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v10"))
+    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v11"))
     h = fnv1a_update_u32(h, jolt.vm.image.FORMAT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.VALUE_LAYOUT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.OPCODE_VERSION)
@@ -823,6 +823,82 @@ pub fn dispatch_cli_host_leaf(
         provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
             jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, host_fn_id, args)
         }
+    }
+}
+
+pub fn dispatch_cli_host_leaf_resumable(
+    cfg: CliLoaderConfig,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    if !host_fn_needs_io(vm, host_fn_id) {
+        return jolt.rt.core_natives.dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
+    }
+    let need_env = host_fn_needs_env(vm, host_fn_id)
+    if need_env {
+        let hu = host_fn_id.to_u64()
+        let is_static_host = hu < vm.host_fns.len() && {
+            let nm: view str = vm.host_fns[hu].name
+            nm == "clojure.core/__jvm_static" || nm == "jolt.interop/invoke-static"
+        }
+        if is_static_host {
+            need_env = !args.is_empty() && {
+                if args[0].is_string() {
+                    let cn = jolt.vm.intern.get_str_view(vm.heap.intern.strings, args[0].as_string_id())
+                    cn == "System" || cn == "java.lang.System"
+                } else if jolt.comp.form.symbol_parts(vm.heap, args[0]) is .Some((_, cn)) {
+                    cn == "System" || cn == "java.lang.System"
+                } else { false }
+            }
+        }
+    }
+    if need_env {
+        provide { std.sys.Env.Fixed(clone_env_map(cfg.env_map)) } {
+            jolt.rt.core_natives.dispatch_host_io_resumable(mut vm, mut rt, host_fn_id, args)
+        }
+    } else {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+            jolt.rt.core_natives.dispatch_host_io_resumable(mut vm, mut rt, host_fn_id, args)
+        }
+    }
+}
+
+pub fn dispatch_cli_host_resumable(
+    cfg: CliLoaderConfig,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let hu = host_fn_id.to_u64()
+    if hu >= vm.host_fns.len() {
+        return .Throw(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
+    }
+    let full: view str = vm.host_fns[hu].name
+    if full == "clojure.core/require"
+        || full == "clojure.core/use"
+        || full == "clojure.core/refer-clojure"
+        || full == "clojure.core/load-file"
+        || full == "clojure.core/load-string"
+        || full == "clojure.core/requiring-resolve"
+    {
+        return jolt.rt.core_natives.res_to_step(dispatch_cli_host(cfg, mut vm, mut rt, host_fn_id, args))
+    }
+    dispatch_cli_host_leaf_resumable(cfg, mut vm, mut rt, host_fn_id, args)
+}
+
+pub fn resume_cli_host_cont(
+    cfg: CliLoaderConfig,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ri: jolt.vm.eval.HostResumeInfo,
+    state: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    let _ = cfg
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        jolt.rt.core_natives.resume_host_cont_io(mut vm, mut rt, ri, state)
     }
 }
 
@@ -1324,14 +1400,23 @@ priv fn exec_proto_cli(
     vm.saved_ready_queues.push(move suspended_slots)
 
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
-    jolt.jit.runtime.jit_run_scheduler_with_gc(mut jit_engine, mut vm) { mut vm2, is_gc, hid, hargs =>
-        if is_gc {
+    let prev_auto = vm.auto_advance_manual_clock
+    vm.auto_advance_manual_clock = true
+    jolt.jit.runtime.jit_run_scheduler_resumable(mut jit_engine, mut vm) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
             let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
-            .Ok(jolt.vm.value.JVal.nil())
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            dispatch_cli_host_resumable(cfg, mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            resume_cli_host_cont(cfg, mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
         } else {
-            dispatch_cli_host(cfg, mut vm2, mut rt, hid, hargs)
+            .Return(jolt.vm.value.JVal.nil())
         }
     }
+    vm.auto_advance_manual_clock = prev_auto
 
     let sq_len = vm.saved_ready_queues.len()
     if sq_len > 0 {
@@ -1470,14 +1555,23 @@ priv fn exec_proto_leaf(
     vm.saved_ready_queues.push(move suspended_slots)
 
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
-    jolt.vm.eval.run_scheduler_with_gc(mut vm) { mut vm2, is_gc, hid, hargs =>
-        if is_gc {
+    let prev_auto = vm.auto_advance_manual_clock
+    vm.auto_advance_manual_clock = true
+    jolt.vm.eval.run_scheduler_resumable(mut vm) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
             let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
-            .Ok(jolt.vm.value.JVal.nil())
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            dispatch_cli_host_leaf_resumable(cfg, mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            resume_cli_host_cont(cfg, mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
         } else {
-            dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+            .Return(jolt.vm.value.JVal.nil())
         }
     }
+    vm.auto_advance_manual_clock = prev_auto
 
     let sq_len = vm.saved_ready_queues.len()
     if sq_len > 0 {

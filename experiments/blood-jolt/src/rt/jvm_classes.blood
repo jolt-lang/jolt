@@ -330,6 +330,8 @@ pub const CLS_NO_SUCH_FILE_EXCEPTION: u32 = 298
 pub const CLS_VAR_UNBOUND: u32 = 299
 pub const CLS_VAR_TBOX: u32 = 300
 pub const CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION: u32 = 301
+pub const CLS_CONDITION: u32 = 302
+pub const CLS_COUNT_DOWN_LATCH: u32 = 303
 
 pub struct ClassDesc {
     pub id: u32
@@ -782,6 +784,8 @@ pub fn ClassRegistry.new() -> ClassRegistry {
     reg_pre(mut reg, CLS_VAR_UNBOUND, "clojure.lang.Var$$Unbound", false, [CLS_OBJECT])
     reg_pre(mut reg, CLS_VAR_TBOX, "clojure.lang.Var$$TBox", false, [CLS_OBJECT])
     reg_pre(mut reg, CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION, "java.nio.file.FileSystemNotFoundException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_CONDITION, "java.util.concurrent.locks.Condition", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_COUNT_DOWN_LATCH, "java.util.concurrent.CountDownLatch", false, [CLS_OBJECT])
 
     // Patch ancestry of pre-registered classes/interfaces (NOTE: ISeq does NOT extend Sequential!)
     add_parent_with_ancestors(mut reg, CLS_THREAD, CLS_RUNNABLE)
@@ -1009,6 +1013,7 @@ pub fn class_of_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
             .Multimethod(_) => CLS_MULTI_FN
             .Atom { .. } => CLS_ATOM
             .Volatile { .. } | .Delay { .. } | .Promise { .. } => CLS_IDEREF
+            .Future(_) => CLS_FUTURE
             .RecordInstance { type_id, .. } => if type_id != jolt.vm.value.NO_ID { jolt.vm.var_ns.CLASS_USER_BASE + type_id } else { CLS_IRECORD }
             .DeftypeInstance { type_id, .. } => if type_id != jolt.vm.value.NO_ID { jolt.vm.var_ns.CLASS_USER_BASE + type_id } else { CLS_OBJECT }
             .Throwable { class_id, .. } => from_var_ns_throwable_id(class_id)
@@ -1332,6 +1337,8 @@ pub fn std_class_fqcn_by_id(id: u32) -> Option<str> {
         CLS_VAR_UNBOUND => .Some("clojure.lang.Var$$Unbound")
         CLS_VAR_TBOX => .Some("clojure.lang.Var$$TBox")
         CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION => .Some("java.nio.file.FileSystemNotFoundException")
+        CLS_CONDITION => .Some("java.util.concurrent.locks.Condition")
+        CLS_COUNT_DOWN_LATCH => .Some("java.util.concurrent.CountDownLatch")
         _ => .None
     }
 }
@@ -1640,6 +1647,8 @@ pub fn std_class_id_by_name(name: str) -> Option<u32> {
         "clojure.lang.Var$$Unbound" => .Some(CLS_VAR_UNBOUND)
         "clojure.lang.Var$$TBox" => .Some(CLS_VAR_TBOX)
         "FileSystemNotFoundException" | "java.nio.file.FileSystemNotFoundException" => .Some(CLS_FILE_SYSTEM_NOT_FOUND_EXCEPTION)
+        "Condition" | "java.util.concurrent.locks.Condition" => .Some(CLS_CONDITION)
+        "CountDownLatch" | "java.util.concurrent.CountDownLatch" => .Some(CLS_COUNT_DOWN_LATCH)
         _ => .None
     }
 }
