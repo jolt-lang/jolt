@@ -96,11 +96,11 @@
                k (Probe. (atom 1) calls) before (get m k)]
            (reset! id 2)
            [before (get m k :miss) @calls]))")
-(is "a same-named protocol method still reports an arity error"
-    ":arity"
+(is "a protocol method equiv of another arity is not the type's equality"
+    "false"
     "(do (defprotocol OddEquality (equiv [x]))
          (deftype Odd [x] OddEquality (equiv [_] x))
-         (try (= (Odd. 1) (Odd. 2)) (catch clojure.lang.ArityException _ :arity)))")
+         (= (Odd. 1) (Odd. 2)))")
 
 (is "mutable hasheq runs on every call, before hashCode, with int narrowing"
     "[1 -1 2]"
@@ -122,15 +122,15 @@
            java.lang.Iterable (iterator [_] (throw (Exception. \"unexpected iterator\"))))
          (let [a (Stack. (atom [1])) b (Stack. (atom [2]))]
            [(peek a) (peek b) (first (seq (assoc a 0 3))) (empty? (pop a)) (peek a)]))")
-(is "same-named methods of other arities take normal invocation errors"
-    "[:arity :arity :arity]"
+(is "same-named methods of other arities leave the interface's own abstract"
+    "[true :abstract :abstract]"
     "(do (deftype Wrong [] Object (hashCode [_ y] y)
            clojure.lang.IPersistentStack (peek [_ y] y)
            clojure.lang.Associative (assoc [_] nil))
          (let [x (Wrong.)]
-           [(try (hash x) (catch clojure.lang.ArityException _ :arity))
-            (try (peek x) (catch clojure.lang.ArityException _ :arity))
-            (try (assoc x :a 1) (catch clojure.lang.ArityException _ :arity))]))")
+           [(= (hash x) (hash x))
+            (try (peek x) (catch AbstractMethodError _ :abstract))
+            (try (assoc x :a 1) (catch AbstractMethodError _ :abstract))]))")
 (is "array map probes preserve identity, receiver order, mixed keys and transient lookup"
     "[:a :b [:a :b]]"
     "(do (deftype Seen [id calls]

@@ -1984,7 +1984,9 @@
 
 (register-seq-arm!
   (lambda (x)
-    (and (jrec? x) (jrec-type-isa? x "clojure.lang.Seqable")))
+    (and (jrec? x)
+         (not (jrec-record? x))
+         (jrec-type-isa? x "clojure.lang.Seqable")))
   (lambda (x) (abstract-method-throw x "seq")))
 
 (register-seq-arm!

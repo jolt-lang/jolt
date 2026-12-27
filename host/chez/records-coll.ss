@@ -854,7 +854,7 @@
 ;; imply Seqable would beat CharSequence there; Counted or Indexed alone do not,
 ;; and a type with neither a Seqable nor a CharSequence is an
 ;; IllegalArgumentException.
-(register-seq-arm! (lambda (x) (and (jrec? x) (jrec-type-isa? x "clojure.lang.Seqable")))
+(register-seq-arm! (lambda (x) (and (jrec? x) (not (jrec-record? x)) (jrec-type-isa? x "clojure.lang.Seqable")))
   (lambda (x) (abstract-method-throw x "seq")))
 (register-seq-arm! (lambda (x) (jrec-charseq-method x "charAt"))
   (lambda (x) (jrec-charseq->seq x (jrec-charseq-length-method x) (jrec-cl x "charAt"))))
