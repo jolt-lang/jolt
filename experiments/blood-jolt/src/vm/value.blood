@@ -1,0 +1,420 @@
+namespace jolt.vm.value
+
+// Single-source-of-truth NaN-boxed value representation for Blood Jolt.
+//
+// Layout (64-bit word):
+//   word < 0xFFF8_0000_0000_0000 : inline IEEE-754 f64 (Double).
+//     Colliding NaN bit patterns (>= 0xFFF8_0000_0000_0000) and identity-bearing
+//     Double/valueOf boxes MUST be stored in HeapObj.RawDouble — never silently
+//     canonicalized!
+//   (word >> 48) == 0xFFF8       : 48-bit signed Fixnum [-2^47, 2^47 - 1].
+//   (word >> 48) == 0xFFF9       : immediates, validated by exact high-32 subtag:
+//     0xFFF9_0000_0000_0000 : nil
+//     0xFFF9_0000_0000_0001 : false
+//     0xFFF9_0000_0000_0002 : true
+//     0xFFF9_0002_xxxx_xxxx : Char(u32) Unicode scalar (0..=0x10_FFFF)
+//     0xFFF9_0003_xxxx_xxxx : Float32(u32) raw IEEE-754 bits (all u32 valid)
+//     0xFFF9_0004_xxxx_xxxx : KeywordId(u32) (excludes NO_ID)
+//     0xFFF9_0005_xxxx_xxxx : SymSpellingId(u32) (excludes NO_ID)
+//     0xFFF9_0006_xxxx_xxxx : ClassId(u32) (excludes NO_ID)
+//     0xFFF9_0007_xxxx_xxxx : VarId(u32) (excludes NO_ID)
+//     0xFFF9_0008_xxxx_xxxx : HostFnId(u32) (excludes NO_ID)
+//     0xFFF9_0009_xxxx_xxxx : Sentinel (0..=3)
+//   (word >> 32) == 0xFFFA_0000  : StringId(u32) (excludes NO_ID)
+//   (word >> 32) == 0xFFFB_0000  : ObjId(u32) (excludes NO_ID)
+//   0xFFFC..=0xFFFF              : reserved / invalid
+
+pub const NO_ID: u32 = 0xffff_ffff
+
+pub const TAG_NAN_BOX_MIN: u64 = 0xfff8_0000_0000_0000
+
+pub const TAG16_FIXNUM: u64 = 0xfff8
+pub const TAG16_IMM: u64 = 0xfff9
+pub const TAG16_STR: u64 = 0xfffa
+pub const TAG16_OBJ: u64 = 0xfffb
+
+pub const FIXNUM_MIN: i64 = -140_737_488_355_328
+pub const FIXNUM_MAX: i64 = 140_737_488_355_327
+pub const FIXNUM_TAG: u64 = 0xfff8_0000_0000_0000
+pub const FIXNUM_PAYLOAD_MASK: u64 = 0x0000_ffff_ffff_ffff
+
+pub const TAG32_BOOL_NIL: u64 = 0xfff9_0000
+pub const TAG32_CHAR: u64 = 0xfff9_0002
+pub const TAG32_FLOAT32: u64 = 0xfff9_0003
+pub const TAG32_KEYWORD: u64 = 0xfff9_0004
+pub const TAG32_SYM_SPELLING: u64 = 0xfff9_0005
+pub const TAG32_CLASS: u64 = 0xfff9_0006
+pub const TAG32_VAR: u64 = 0xfff9_0007
+pub const TAG32_HOST_FN: u64 = 0xfff9_0008
+pub const TAG32_SENTINEL: u64 = 0xfff9_0009
+pub const TAG32_STRING: u64 = 0xfffa_0000
+pub const TAG32_OBJ: u64 = 0xfffb_0000
+
+pub const VAL_NIL: u64 = 0xfff9_0000_0000_0000
+pub const VAL_FALSE: u64 = 0xfff9_0000_0000_0001
+pub const VAL_TRUE: u64 = 0xfff9_0000_0000_0002
+
+pub const SENTINEL_NOT_FOUND: u32 = 0
+pub const SENTINEL_UNBOUND: u32 = 1
+pub const SENTINEL_EMPTY: u32 = 2
+pub const SENTINEL_RECUR: u32 = 3
+pub const SENTINEL_MAX: u32 = 3
+
+pub const UNICODE_MAX_SCALAR: u32 = 0x0010_ffff
+pub const CANONICAL_F64_NAN_BITS: u64 = 0x7ff8_0000_0000_0000
+pub const CANONICAL_F32_NAN_BITS: u32 = 0x7fc0_0000
+pub const F64_NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000
+pub const F32_NEG_ZERO_BITS: u32 = 0x8000_0000
+
+@derive(Copy, Eq, Show)
+pub struct JVal {
+    pub word: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ValTag {
+    Double
+    Fixnum
+    Nil
+    Bool
+    Char
+    Float32
+    Keyword
+    SymSpelling
+    Class
+    Var
+    HostFn
+    Sentinel
+    String
+    Obj
+    Invalid
+}
+
+// --- Inline double and NaN-bit helpers --------------------------------------
+
+pub fn is_inline_f64_bits(bits: u64) -> bool {
+    bits < TAG_NAN_BOX_MIN
+}
+
+@overflow(wrap)
+pub fn is_f64_nan_bits(bits: u64) -> bool {
+    ((bits >> 52u64) & 0x7ffu64) == 0x7ffu64 && (bits & 0x000f_ffff_ffff_ffffu64) != 0u64
+}
+
+@overflow(wrap)
+pub fn is_f32_nan_bits(bits: u32) -> bool {
+    ((bits >> 23u32) & 0xffu32) == 0xffu32 && (bits & 0x007f_ffffu32) != 0u32
+}
+
+pub fn double_to_canonical_long_bits(bits: u64) -> i64 {
+    if is_f64_nan_bits(bits) {
+        CANONICAL_F64_NAN_BITS.to_i64()
+    } else {
+        bits.to_i64()
+    }
+}
+
+pub fn float_to_canonical_int_bits(bits: u32) -> i32 {
+    if is_f32_nan_bits(bits) {
+        CANONICAL_F32_NAN_BITS.to_i32()
+    } else {
+        bits.to_i32()
+    }
+}
+
+// JVM f2d semantics: preserves NaN sign and payload, quieting signaling NaNs.
+@overflow(wrap)
+pub fn f32_bits_to_f64_bits(bits: u32) -> u64 {
+    if is_f32_nan_bits(bits) {
+        let sign = (bits >> 31u32).to_u64() << 63u64
+        let payload = ((bits & 0x007f_ffffu32).to_u64() | 0x0040_0000u64) << 29u64
+        sign | 0x7ff0_0000_0000_0000u64 | payload
+    } else {
+        std.f32.from_bits(bits).to_f64().to_bits()
+    }
+}
+
+// JVM d2f semantics: preserves NaN sign and top 23 payload bits, quieting sNaNs.
+@overflow(wrap)
+pub fn f64_bits_to_f32_bits(bits: u64) -> u32 {
+    if is_f64_nan_bits(bits) {
+        let sign = (bits >> 63u64).to_u32() << 31u32
+        let shifted = ((bits & 0x000f_ffff_ffff_ffffu64) >> 29u64).to_u32()
+        let payload = (shifted & 0x007f_ffffu32) | 0x0040_0000u32
+        sign | 0x7f80_0000u32 | payload
+    } else {
+        std.f64.from_bits(bits).to_f32().to_bits()
+    }
+}
+
+pub fn fits_fixnum(n: i64) -> bool {
+    n >= FIXNUM_MIN && n <= FIXNUM_MAX
+}
+
+// --- Constructors -----------------------------------------------------------
+
+pub fn JVal.from_inline_f64_bits(bits: u64) -> JVal {
+    assert is_inline_f64_bits(bits)
+    JVal { word: bits }
+}
+
+pub fn JVal.fixnum(n: i64) -> JVal {
+    assert fits_fixnum(n)
+    JVal { word: FIXNUM_TAG | (n.to_u64() & FIXNUM_PAYLOAD_MASK) }
+}
+
+pub fn JVal.nil() -> JVal { JVal { word: VAL_NIL } }
+pub fn JVal.false_val() -> JVal { JVal { word: VAL_FALSE } }
+pub fn JVal.true_val() -> JVal { JVal { word: VAL_TRUE } }
+
+pub fn JVal.bool_val(b: bool) -> JVal {
+    if b { JVal { word: VAL_TRUE } } else { JVal { word: VAL_FALSE } }
+}
+
+@overflow(wrap)
+pub fn JVal.char_val(cp: u32) -> JVal {
+    assert cp <= UNICODE_MAX_SCALAR
+    JVal { word: (TAG32_CHAR << 32u64) | cp.to_u64() }
+}
+
+@overflow(wrap)
+pub fn JVal.float32_bits(bits: u32) -> JVal {
+    JVal { word: (TAG32_FLOAT32 << 32u64) | bits.to_u64() }
+}
+
+pub fn JVal.float32(x: f32) -> JVal {
+    JVal.float32_bits(x.to_bits())
+}
+
+@overflow(wrap)
+pub fn JVal.keyword_id(id: u32) -> JVal {
+    assert id != NO_ID
+    JVal { word: (TAG32_KEYWORD << 32u64) | id.to_u64() }
+}
+
+@overflow(wrap)
+pub fn JVal.sym_spelling_id(id: u32) -> JVal {
+    assert id != NO_ID
+    JVal { word: (TAG32_SYM_SPELLING << 32u64) | id.to_u64() }
+}
+
+@overflow(wrap)
+pub fn JVal.class_id(id: u32) -> JVal {
+    assert id != NO_ID
+    JVal { word: (TAG32_CLASS << 32u64) | id.to_u64() }
+}
+
+@overflow(wrap)
+pub fn JVal.var_id(id: u32) -> JVal {
+    assert id != NO_ID
+    JVal { word: (TAG32_VAR << 32u64) | id.to_u64() }
+}
+
+@overflow(wrap)
+pub fn JVal.host_fn_id(id: u32) -> JVal {
+    assert id != NO_ID
+    JVal { word: (TAG32_HOST_FN << 32u64) | id.to_u64() }
+}
+
+@overflow(wrap)
+pub fn JVal.sentinel(code: u32) -> JVal {
+    assert code <= SENTINEL_MAX
+    JVal { word: (TAG32_SENTINEL << 32u64) | code.to_u64() }
+}
+
+pub fn JVal.not_found() -> JVal { JVal.sentinel(SENTINEL_NOT_FOUND) }
+pub fn JVal.unbound() -> JVal { JVal.sentinel(SENTINEL_UNBOUND) }
+pub fn JVal.empty_sentinel() -> JVal { JVal.sentinel(SENTINEL_EMPTY) }
+pub fn JVal.recur_sentinel() -> JVal { JVal.sentinel(SENTINEL_RECUR) }
+
+@overflow(wrap)
+pub fn JVal.string_id(id: u32) -> JVal {
+    assert id != NO_ID
+    JVal { word: (TAG32_STRING << 32u64) | id.to_u64() }
+}
+
+@overflow(wrap)
+pub fn JVal.obj_id(id: u32) -> JVal {
+    assert id != NO_ID
+    JVal { word: (TAG32_OBJ << 32u64) | id.to_u64() }
+}
+
+// --- Predicates -------------------------------------------------------------
+
+pub fn is_falsy(v: JVal) -> bool {
+    (v.word | 1u64) == VAL_FALSE
+}
+
+pub fn is_truthy(v: JVal) -> bool {
+    !is_falsy(v)
+}
+
+pub fn JVal.is_inline_double(v: JVal) -> bool { v.word < TAG_NAN_BOX_MIN }
+@overflow(wrap)
+pub fn JVal.is_fixnum(v: JVal) -> bool { (v.word >> 48u64) == TAG16_FIXNUM }
+pub fn JVal.is_nil(v: JVal) -> bool { v.word == VAL_NIL }
+pub fn JVal.is_false(v: JVal) -> bool { v.word == VAL_FALSE }
+pub fn JVal.is_true(v: JVal) -> bool { v.word == VAL_TRUE }
+pub fn JVal.is_bool(v: JVal) -> bool { v.word == VAL_FALSE || v.word == VAL_TRUE }
+@overflow(wrap)
+pub fn JVal.is_char(v: JVal) -> bool { (v.word >> 32u64) == TAG32_CHAR }
+@overflow(wrap)
+pub fn JVal.is_float32(v: JVal) -> bool { (v.word >> 32u64) == TAG32_FLOAT32 }
+@overflow(wrap)
+pub fn JVal.is_keyword(v: JVal) -> bool { (v.word >> 32u64) == TAG32_KEYWORD }
+@overflow(wrap)
+pub fn JVal.is_sym_spelling(v: JVal) -> bool { (v.word >> 32u64) == TAG32_SYM_SPELLING }
+@overflow(wrap)
+pub fn JVal.is_class(v: JVal) -> bool { (v.word >> 32u64) == TAG32_CLASS }
+@overflow(wrap)
+pub fn JVal.is_var(v: JVal) -> bool { (v.word >> 32u64) == TAG32_VAR }
+@overflow(wrap)
+pub fn JVal.is_host_fn(v: JVal) -> bool { (v.word >> 32u64) == TAG32_HOST_FN }
+@overflow(wrap)
+pub fn JVal.is_sentinel(v: JVal) -> bool { (v.word >> 32u64) == TAG32_SENTINEL }
+@overflow(wrap)
+pub fn JVal.is_string(v: JVal) -> bool { (v.word >> 32u64) == TAG32_STRING }
+@overflow(wrap)
+pub fn JVal.is_obj(v: JVal) -> bool { (v.word >> 32u64) == TAG32_OBJ }
+
+// --- Extractors -------------------------------------------------------------
+
+pub fn payload_u32(v: JVal) -> u32 {
+    (v.word & 0xffff_ffffu64).to_u32()
+}
+
+pub fn JVal.as_inline_f64_bits(v: JVal) -> u64 {
+    assert v.is_inline_double()
+    v.word
+}
+
+pub fn JVal.as_inline_f64(v: JVal) -> f64 {
+    assert v.is_inline_double()
+    std.f64.from_bits(v.word)
+}
+
+@overflow(wrap)
+pub fn JVal.as_fixnum(v: JVal) -> i64 {
+    assert v.is_fixnum()
+    ((v.word << 16u64).to_i64()) >> 16i64
+}
+
+pub fn JVal.as_bool(v: JVal) -> bool {
+    assert v.is_bool()
+    v.word == VAL_TRUE
+}
+
+pub fn JVal.as_char(v: JVal) -> u32 {
+    assert v.is_char()
+    payload_u32(v)
+}
+
+pub fn JVal.as_float32_bits(v: JVal) -> u32 {
+    assert v.is_float32()
+    payload_u32(v)
+}
+
+pub fn JVal.as_float32(v: JVal) -> f32 {
+    assert v.is_float32()
+    std.f32.from_bits(payload_u32(v))
+}
+
+pub fn JVal.as_keyword_id(v: JVal) -> u32 {
+    assert v.is_keyword()
+    payload_u32(v)
+}
+
+pub fn JVal.as_sym_spelling_id(v: JVal) -> u32 {
+    assert v.is_sym_spelling()
+    payload_u32(v)
+}
+
+pub fn JVal.as_class_id(v: JVal) -> u32 {
+    assert v.is_class()
+    payload_u32(v)
+}
+
+pub fn JVal.as_var_id(v: JVal) -> u32 {
+    assert v.is_var()
+    payload_u32(v)
+}
+
+pub fn JVal.as_host_fn_id(v: JVal) -> u32 {
+    assert v.is_host_fn()
+    payload_u32(v)
+}
+
+pub fn JVal.as_sentinel_code(v: JVal) -> u32 {
+    assert v.is_sentinel()
+    payload_u32(v)
+}
+
+pub fn JVal.as_string_id(v: JVal) -> u32 {
+    assert v.is_string()
+    payload_u32(v)
+}
+
+pub fn JVal.as_obj_id(v: JVal) -> u32 {
+    assert v.is_obj()
+    payload_u32(v)
+}
+
+// --- Tag inspection & validation --------------------------------------------
+
+@overflow(wrap)
+pub fn valid_encoding(v: JVal) -> bool {
+    if v.word < TAG_NAN_BOX_MIN {
+        return true
+    }
+    let hi16 = v.word >> 48u64
+    let hi32 = v.word >> 32u64
+    let lo32 = payload_u32(v)
+    if hi16 == TAG16_FIXNUM {
+        return true
+    }
+    if hi16 == TAG16_IMM {
+        return match hi32 {
+            TAG32_BOOL_NIL => lo32 <= 2
+            TAG32_CHAR => lo32 <= UNICODE_MAX_SCALAR
+            TAG32_FLOAT32 => true
+            TAG32_KEYWORD | TAG32_SYM_SPELLING | TAG32_CLASS | TAG32_VAR | TAG32_HOST_FN => lo32 != NO_ID
+            TAG32_SENTINEL => lo32 <= SENTINEL_MAX
+            _ => false
+        }
+    }
+    if hi16 == TAG16_STR {
+        return hi32 == TAG32_STRING && lo32 != NO_ID
+    }
+    if hi16 == TAG16_OBJ {
+        return hi32 == TAG32_OBJ && lo32 != NO_ID
+    }
+    false
+}
+
+@overflow(wrap)
+pub fn val_tag(v: JVal) -> ValTag {
+    if !valid_encoding(v) {
+        return .Invalid
+    }
+    if v.word < TAG_NAN_BOX_MIN {
+        return .Double
+    }
+    let hi16 = v.word >> 48u64
+    if hi16 == TAG16_FIXNUM {
+        return .Fixnum
+    }
+    match v.word >> 32u64 {
+        TAG32_BOOL_NIL => if v.word == VAL_NIL { .Nil } else { .Bool }
+        TAG32_CHAR => .Char
+        TAG32_FLOAT32 => .Float32
+        TAG32_KEYWORD => .Keyword
+        TAG32_SYM_SPELLING => .SymSpelling
+        TAG32_CLASS => .Class
+        TAG32_VAR => .Var
+        TAG32_HOST_FN => .HostFn
+        TAG32_SENTINEL => .Sentinel
+        TAG32_STRING => .String
+        TAG32_OBJ => .Obj
+        _ => .Invalid
+    }
+}
