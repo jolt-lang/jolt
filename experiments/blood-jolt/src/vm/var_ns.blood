@@ -113,6 +113,7 @@ pub struct Namespace {
     pub imports: Map<str, u32>
     pub refers: Map<str, u32>
     pub meta: jolt.vm.value.JVal
+    pub name_val: jolt.vm.value.JVal
 }
 
 pub struct TypeDef {
@@ -170,6 +171,9 @@ pub fn VmEnv.new(mut heap: jolt.vm.heap.Heap) -> VmEnv {
     let ns_id = intern_var(mut env, "clojure.core", "*ns*")
     set_var_dynamic(mut env, ns_id, true)
     let user_str = jolt.vm.heap.alloc_string(mut heap, "user")
+    let core_str = jolt.vm.heap.alloc_string(mut heap, "clojure.core")
+    env.namespaces[user_id.to_u64()].name_val = user_str
+    env.namespaces[core_id.to_u64()].name_val = core_str
     set_var_root(mut env, ns_id, user_str)
     env.ns_var_id = ns_id
     move env
@@ -189,6 +193,7 @@ pub fn intern_ns(mut env: VmEnv, name: str) -> u32 {
         imports: Map.new()
         refers: Map.new()
         meta: jolt.vm.value.JVal.nil()
+        name_val: jolt.vm.value.JVal.nil()
     })
     env.ns_by_name.insert(name.clone(), id)
     id

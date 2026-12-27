@@ -198,6 +198,17 @@ pub fn hash_float32(bits: u32) -> i32 {
     jolt.vm.value.float_to_canonical_int_bits(bits)
 }
 
+// Equality-consistent HAMT routing hash for Float32: widens to Double so
+// Float32 and its equal Double always land in the same bucket while public
+// hash_float32 / hash_float32_bits_java keep Java Float.hashCode semantics.
+pub fn hash_float32_as_double(bits: u32) -> i32 {
+    if bits == jolt.vm.value.F32_NEG_ZERO_BITS {
+        return 0
+    }
+    let dbits = jolt.vm.value.f32_bits_to_f64_bits(bits)
+    hash_double(dbits)
+}
+
 @overflow(wrap)
 pub fn hash_bigint_java(b: bbp.vm.integer.BigInt) -> i32 {
     if b.d.is_empty() {

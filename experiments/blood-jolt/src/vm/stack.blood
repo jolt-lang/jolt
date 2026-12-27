@@ -51,6 +51,7 @@ pub enum ExtentEntry {
         frame_idx: u32
         target_reg: u16
         token_obj: u32
+        is_tail: bool
     }
     MaskBoundary {
         extent_id: u64
@@ -146,6 +147,7 @@ pub struct MultiShotSnapshot {
     pub owner_fiber_id: u64
     pub owner_fiber_gen: u32
     pub entry_epoch: u64
+    pub tail_return: bool
 }
 
 pub struct Fiber {
@@ -182,6 +184,8 @@ pub struct Fiber {
     pub is_virtual: bool
     pub carrier_thread_id: u64
     pub handle_obj_id: u32
+    pub park_resume_tail_return: bool
+    pub park_resume_val: jolt.vm.value.JVal
 }
 
 pub fn Fiber.new_empty(
@@ -228,6 +232,8 @@ pub fn Fiber.new_empty(
         is_virtual
         carrier_thread_id
         handle_obj_id
+        park_resume_tail_return: false
+        park_resume_val: nil_v
     }
 }
 
@@ -252,7 +258,7 @@ pub fn ensure_regs(mut f: Fiber, needed: u64) {
     }
 }
 
-pub fn clone_snapshot_from_fiber(f: Fiber, ret_reg: u16, resume_pc: u32) -> MultiShotSnapshot {
+pub fn clone_snapshot_from_fiber_tail(f: Fiber, ret_reg: u16, resume_pc: u32, tail_return: bool) -> MultiShotSnapshot {
     let r: Vec<jolt.vm.value.JVal> = Vec.with_capacity(f.regs.len())
     Vec.append_copy(mut r, f.regs)
     let fr: Vec<CallFrame> = Vec.with_capacity(f.frames.len())
@@ -291,7 +297,12 @@ pub fn clone_snapshot_from_fiber(f: Fiber, ret_reg: u16, resume_pc: u32) -> Mult
         owner_fiber_id: f.id
         owner_fiber_gen: f.gen
         entry_epoch: f.entry_epoch
+        tail_return
     }
+}
+
+pub fn clone_snapshot_from_fiber(f: Fiber, ret_reg: u16, resume_pc: u32) -> MultiShotSnapshot {
+    clone_snapshot_from_fiber_tail(f, ret_reg, resume_pc, false)
 }
 
 pub fn install_snapshot_into_fiber(mut f: Fiber, snap: MultiShotSnapshot) {
@@ -341,6 +352,8 @@ pub fn clear_dead_fiber(mut f: Fiber) {
     f.parked_chan_id = jolt.vm.value.NO_ID
     f.has_deadline = false
     f.handle_obj_id = jolt.vm.value.NO_ID
+    f.park_resume_tail_return = false
+    f.park_resume_val = nil_v
 }
 
 pub fn clear_dead_snapshot(mut s: MultiShotSnapshot) {
