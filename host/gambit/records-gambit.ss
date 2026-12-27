@@ -1435,13 +1435,18 @@
          (hit (assv nargs (hashtable-ref t method '()))))
     (if hit
         (cdr hit)
-        (let ((m (if (and (fx=? nargs 1)
-                          (jrec-member-field x (keyword #f method)))
-                     (find-class-nullary-method (jrec-rtag x) method)
-                     (find-method-any-protocol-arity
-                       (jrec-rtag x)
-                       method
-                       nargs))))
+        (let* ((own (if (and (fx=? nargs 1)
+                             (jrec-member-field x (keyword #f method)))
+                        (find-class-nullary-method (jrec-rtag x) method)
+                        (find-method-any-protocol-arity
+                          (jrec-rtag x)
+                          method
+                          nargs)))
+               (m (if (and own (proc-accepts? own nargs))
+                      own
+                      (or (and iface-default-hook
+                               (iface-default-hook x method (fx- nargs 1)))
+                          own))))
           (jolt-with-mutex
             jrdesc-ifc-mutex
             (hashtable-set!
@@ -4295,6 +4300,11 @@
   (let ((f (reify-method-ref obj method-name))
         (d (jreify-delegate obj)))
     (cond
+      ((and f
+            iface-default-hook
+            (not (proc-accepts? f (fx+ 1 (length rest))))
+            (iface-default-hook obj method-name (length rest))) =>
+       (lambda (m) (apply m obj rest)))
       (f (invoke-declared-method f obj method-name rest))
       ((and d (null? rest) (string=? method-name "toString"))
        (let* ((s (record-method-dispatch d method-name rest-args))

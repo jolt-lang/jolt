@@ -407,16 +407,20 @@
 ;; ...and by name AND arity (NARGS counts `this`), for the calls that pick one
 ;; arity of a method a type declares at several — every (.method rec …) interop
 ;; call and iface-method. Same cache, same keying; find-method-any-protocol-arity
-;; decides, including its any-arity fallback.
+;; decides, including its any-arity fallback, which an interface's default method
+;; of that arity comes before (Map.remove(k, v), of a type that writes remove(k)).
 (define (jrec-method-arity x method nargs)
   (let* ((t (vector-ref (jrdesc-ifc-of x) 9))
          (hit (assv nargs (hashtable-ref t method '()))))
     (if hit
         (cdr hit)
         ;; (.f x) reads field f unless the class has a method f
-        (let ((m (if (and (fx=? nargs 1) (jrec-member-field x (keyword #f method)))
-                     (find-class-nullary-method (jrec-rtag x) method)
-                     (find-method-any-protocol-arity (jrec-rtag x) method nargs))))
+        (let* ((own (if (and (fx=? nargs 1) (jrec-member-field x (keyword #f method)))
+                        (find-class-nullary-method (jrec-rtag x) method)
+                        (find-method-any-protocol-arity (jrec-rtag x) method nargs)))
+               (m (if (and own (proc-accepts? own nargs))
+                      own
+                      (or (and iface-default-hook (iface-default-hook x method (fx- nargs 1))) own))))
           (jolt-with-mutex jrdesc-ifc-mutex
             (hashtable-set! t method (cons (cons nargs m) (hashtable-ref t method '()))))
           m))))

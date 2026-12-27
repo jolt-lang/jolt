@@ -447,6 +447,10 @@
   (let ((f (reify-method-ref obj method-name))
         (d (jreify-delegate obj)))
     (cond
+      ;; an interface's default of this arity, where the method written has another
+      ((and f iface-default-hook (not (proc-accepts? f (fx+ 1 (length rest))))
+            (iface-default-hook obj method-name (length rest)))
+       => (lambda (m) (apply m obj rest)))
       (f (invoke-declared-method f obj method-name rest))
       ;; toString the proxy does not override is the base's when the base has
       ;; one of its own, and otherwise Object.toString of the PROXY: its class
