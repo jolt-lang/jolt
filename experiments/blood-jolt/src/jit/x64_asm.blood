@@ -72,6 +72,7 @@ priv struct Rel32Fixup {
 
 pub struct AsmBuf {
     pub code: Vec<u8>
+    pub range_overflow: bool
     labels: Vec<i64>
     fixups: Vec<Rel32Fixup>
 }
@@ -79,6 +80,7 @@ pub struct AsmBuf {
 pub fn AsmBuf.new() -> AsmBuf {
     AsmBuf {
         code: []
+        range_overflow: false
         labels: []
         fixups: []
     }
@@ -165,7 +167,6 @@ pub fn AsmBuf.new_label(mut a: AsmBuf) -> u64 {
     id
 }
 
-@overflow(wrap)
 pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
     assert label < a.labels.len()
     assert a.labels[label] < 0
@@ -175,8 +176,11 @@ pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
         let f = a.fixups[i]
         if !f.patched && f.label == label {
             let rel = target - (f.disp_offset.to_i64() + 4)
-            assert rel >= -2_147_483_648 && rel <= 2_147_483_647
-            write_i32_at(mut a.code, f.disp_offset, rel.to_i32())
+            if rel < -2_147_483_648 || rel > 2_147_483_647 {
+                a.range_overflow = true
+            } else {
+                write_i32_at(mut a.code, f.disp_offset, rel.to_i32())
+            }
             a.fixups[i] = Rel32Fixup {
                 disp_offset: f.disp_offset
                 label: f.label
@@ -188,15 +192,30 @@ pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
 
 /// Patch a `rel32` displacement at `disp_offset` (returned by `jmp_placeholder` /
 /// `jcc_placeholder`) so the jump targets the current end of the buffer.
-@overflow(wrap)
 pub fn AsmBuf.patch_branch_here(mut a: AsmBuf, disp_offset: u64) {
     assert disp_offset + 4 <= a.code.len()
     let rel = a.code.len().to_i64() - (disp_offset.to_i64() + 4)
-    assert rel >= -2_147_483_648 && rel <= 2_147_483_647
+    if rel < -2_147_483_648 || rel > 2_147_483_647 {
+        a.range_overflow = true
+        return
+    }
     write_i32_at(mut a.code, disp_offset, rel.to_i32())
 }
 
+pub fn AsmBuf.try_finish(mut a: AsmBuf) -> Result<Vec<u8>, str> {
+    if a.range_overflow {
+        return .Err("x64_asm: rel32 branch displacement out of range")
+    }
+    for i in 0..a.fixups.len() {
+        if !a.fixups[i].patched {
+            return .Err("x64_asm: unresolved branch fixup")
+        }
+    }
+    .Ok(a.code.clone())
+}
+
 pub fn AsmBuf.finish(mut a: AsmBuf) -> Vec<u8> {
+    assert !a.range_overflow
     for i in 0..a.fixups.len() {
         assert a.fixups[i].patched
     }
@@ -392,6 +411,14 @@ pub fn AsmBuf.sub_ri8(mut a: AsmBuf, dst: u8, imm: i8) {
     a.code.push(imm.to_u8())
 }
 
+pub fn AsmBuf.sub_ri32(mut a: AsmBuf, dst: u8, imm: i32) {
+    assert_valid_gp(dst)
+    a.code.push(rex_byte(true, 0, 0, dst))
+    a.code.push(0x81)
+    a.code.push(modrm_byte(3, 5, dst))
+    emit_u32le(mut a.code, imm.to_u32())
+}
+
 pub fn AsmBuf.or_ri8(mut a: AsmBuf, dst: u8, imm: i8) {
     assert_valid_gp(dst)
     a.code.push(rex_byte(true, 0, 0, dst))
@@ -468,15 +495,18 @@ pub fn AsmBuf.ucomisd(mut a: AsmBuf, lhs: u8, rhs: u8) {
 // Branches & Calls
 // ---------------------------------------------------------------------------
 
-@overflow(wrap)
 priv fn emit_rel32_to_label(mut a: AsmBuf, label: u64) -> u64 {
     assert label < a.labels.len()
     let disp_offset = a.code.len()
     let target = a.labels[label]
     if target >= 0 {
         let rel = target - (disp_offset.to_i64() + 4)
-        assert rel >= -2_147_483_648 && rel <= 2_147_483_647
-        emit_u32le(mut a.code, rel.to_i32().to_u32())
+        if rel < -2_147_483_648 || rel > 2_147_483_647 {
+            a.range_overflow = true
+            emit_u32le(mut a.code, 0)
+        } else {
+            emit_u32le(mut a.code, rel.to_i32().to_u32())
+        }
     } else {
         emit_u32le(mut a.code, 0)
         a.fixups.push(Rel32Fixup {

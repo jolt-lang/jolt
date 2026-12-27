@@ -105,10 +105,22 @@ pub fn JitTarget.from_parts(arch: JitArch, os: JitOs) -> JitTarget {
     }
 }
 
-pub fn detect_target() -> JitTarget {
-    let os = detect_os()
-    let arch = detect_arch()
+/// Resolve executable host JIT target.
+/// Linux ARM64 is intentionally disabled (`.Unsupported`) because `bbp.host.sys.BbpHostSys`
+/// does not provide `__clear_cache` for explicit ARM64 icache synchronization on Linux.
+pub fn resolve_host_target(arch: JitArch, os: JitOs) -> JitTarget {
+    if (os is .Linux) && (arch is .Arm64) {
+        return JitTarget {
+            arch: .Unsupported
+            os
+            abi: .Unsupported
+        }
+    }
     JitTarget.from_parts(arch, os)
+}
+
+pub fn detect_target() -> JitTarget {
+    resolve_host_target(detect_arch(), detect_os())
 }
 
 pub fn JitTarget.is_supported(t: JitTarget) -> bool {
@@ -240,6 +252,7 @@ pub fn CodePoolStats.empty() -> CodePoolStats {
 
 @derive(Copy, Eq, Show)
 pub struct CodeChunk {
+    pub chunk_id: u64
     pub addr: u64
     pub used: u64
     pub size: u64
@@ -252,17 +265,24 @@ pub struct CodePool {
     pub budget_bytes: u64
     pub target: JitTarget
     page_size: u64
+    next_chunk_id: u64
     chunk_emitted: Vec<u64>
     stats_cache: CodePoolStats
 }
 
-@overflow(wrap)
-priv fn align_up(n: u64, align: u64) -> u64 {
+pub fn checked_align_up(n: u64, align: u64) -> Option<u64> {
     if align <= 1 {
-        return n
+        return .Some(n)
     }
     let rem = n % align
-    if rem == 0 { n } else { n + (align - rem) }
+    if rem == 0 {
+        return .Some(n)
+    }
+    let add = align - rem
+    if n > std.u64.MAX - add {
+        return .None
+    }
+    .Some(n + add)
 }
 
 priv fn host_page_size() -> u64 needs { bbp.host.sys.BbpHostSys } {
@@ -274,7 +294,9 @@ priv fn chunk_committed_bytes(used: u64, size: u64, page_size: u64) -> u64 {
     if used == 0 {
         return 0
     }
-    let rounded = align_up(used, page_size)
+    let .Some(rounded) = checked_align_up(used, page_size) else {
+        return size
+    }
     if rounded > size { size } else { rounded }
 }
 
@@ -284,6 +306,7 @@ pub fn CodePool.with_budget(budget_bytes: u64) -> CodePool needs { bbp.host.sys.
         budget_bytes
         target: detect_target()
         page_size: host_page_size()
+        next_chunk_id: 1
         chunk_emitted: []
         stats_cache: CodePoolStats.empty()
     }
@@ -311,16 +334,7 @@ priv fn alloc_macos_jit_arena(size: u64) -> u64 needs { bbp.host.sys.BbpHostSys 
     if p == 0 || p == bbp.host.sys.MAP_FAILED { 0 } else { p }
 }
 
-/// Write code bytes into a macOS `MAP_JIT` chunk.
-/// Always restores `pthread_jit_write_protect_np(1)` before returning, then flushes icache.
-priv fn write_macos_jit_slice(chunk_addr: u64, offset: u64, chunk_size: u64, bytes: [u8]) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    if !(std.os.target() is .MacOs) || chunk_addr == 0 || bytes.is_empty() {
-        return false
-    }
-    if offset > chunk_size || bytes.len() > chunk_size - offset {
-        return false
-    }
-    let dst_addr = chunk_addr + offset
+priv fn copy_into_macos_jit_locked(dst_addr: u64, bytes: [u8]) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let dst = std.ffi.MutPtr.from_raw<u8>(dst_addr)
     bbp.host.sys.BbpHostSys.jit_write_protect(0)
     defer {
@@ -329,16 +343,27 @@ priv fn write_macos_jit_slice(chunk_addr: u64, offset: u64, chunk_size: u64, byt
     for i in 0..bytes.len() {
         dst.write_at(i, bytes[i])
     }
-    bbp.host.sys.BbpHostSys.jit_write_protect(1)
+}
+
+/// Write code bytes into a macOS `MAP_JIT` chunk.
+/// Uses a single scoped helper with one deferred `pthread_jit_write_protect_np(1)` restore,
+/// then flushes icache.
+priv fn write_macos_jit_slice(chunk_addr: u64, offset: u64, chunk_size: u64, bytes: [u8]) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !(std.os.target() is .MacOs) || chunk_addr == 0 || bytes.is_empty() {
+        return false
+    }
+    if offset > chunk_size || bytes.len() > chunk_size - offset {
+        return false
+    }
+    let dst_addr = chunk_addr + offset
+    copy_into_macos_jit_locked(dst_addr, bytes)
     bbp.host.sys.BbpHostSys.icache_invalidate(dst_addr, bytes.len())
     true
 }
 
 /// Publish a Linux W^X region: mmap RW, copy bytes, mprotect RX.
-/// Note on Linux ARM64 icache: `sys_icache_invalidate` is Darwin-only and `BbpHostSys` does not
-/// yet expose libgcc's `__clear_cache`. On Linux x86-64 the icache is coherent; on Linux ARM64
-/// a libc/compiler `__clear_cache` FFI binding should be wired before running native ARM64 code
-/// on Linux.
+/// Only Linux x86-64 is enabled in `resolve_host_target` and `publish_code_with_chunk`;
+/// Linux ARM64 is disabled because `bbp.host.sys.BbpHostSys` does not expose `__clear_cache`.
 priv fn publish_linux_wx(bytes: [u8], size: u64) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if bytes.is_empty() || size < bytes.len() {
         return 0
@@ -361,11 +386,11 @@ priv fn publish_linux_wx(bytes: [u8], size: u64) -> u64 needs { bbp.host.sys.Bbp
     mem
 }
 
-/// Publish executable machine code and return its entry address (0 on failure).
-pub fn CodePool.publish_code(mut pool: CodePool, bytes: [u8]) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+/// Publish executable machine code and return `(entry_addr, chunk_id)` (`(0, 0)` on failure).
+pub fn CodePool.publish_code_with_chunk(mut pool: CodePool, bytes: [u8]) -> (u64, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let len = bytes.len()
     if len == 0 || !pool.target.is_supported() {
-        return 0
+        return (0, 0)
     }
     let ps = pool.page_size
 
@@ -375,44 +400,51 @@ pub fn CodePool.publish_code(mut pool: CodePool, bytes: [u8]) -> u64 needs { bbp
             let last_idx = pool.chunks.len() - 1
             let ch = pool.chunks[last_idx]
             if ch.is_jit_arena && ch.retired_epoch == 0 {
-                let aligned = align_up(ch.used, CODE_SLICE_ALIGN)
-                if aligned <= ch.size && len <= ch.size - aligned {
-                    if write_macos_jit_slice(ch.addr, aligned, ch.size, bytes) {
-                        let old_committed = chunk_committed_bytes(ch.used, ch.size, ps)
-                        let new_used = aligned + len
-                        let new_committed = chunk_committed_bytes(new_used, ch.size, ps)
-                        pool.chunks[last_idx] = CodeChunk {
-                            addr: ch.addr
-                            used: new_used
-                            size: ch.size
-                            is_jit_arena: true
-                            retired_epoch: 0
+                if checked_align_up(ch.used, CODE_SLICE_ALIGN) is .Some(aligned) {
+                    if aligned <= ch.size && len <= ch.size - aligned {
+                        if write_macos_jit_slice(ch.addr, aligned, ch.size, bytes) {
+                            let old_committed = chunk_committed_bytes(ch.used, ch.size, ps)
+                            let new_used = aligned + len
+                            let new_committed = chunk_committed_bytes(new_used, ch.size, ps)
+                            pool.chunks[last_idx] = CodeChunk {
+                                chunk_id: ch.chunk_id
+                                addr: ch.addr
+                                used: new_used
+                                size: ch.size
+                                is_jit_arena: true
+                                retired_epoch: 0
+                            }
+                            pool.chunk_emitted[last_idx] = pool.chunk_emitted[last_idx] + len
+                            pool.stats_cache.committed_bytes += new_committed - old_committed
+                            pool.stats_cache.emitted_bytes += len
+                            return (ch.addr + aligned, ch.chunk_id)
                         }
-                        pool.chunk_emitted[last_idx] = pool.chunk_emitted[last_idx] + len
-                        pool.stats_cache.committed_bytes += new_committed - old_committed
-                        pool.stats_cache.emitted_bytes += len
-                        return ch.addr + aligned
                     }
                 }
             }
         }
 
         // Slow path: reserve a fresh MAP_JIT arena chunk.
-        let rounded = align_up(len, ps)
+        let .Some(rounded) = checked_align_up(len, ps) else {
+            return (0, 0)
+        }
         let want = if rounded > DEFAULT_ARENA_CHUNK_SIZE { rounded } else { DEFAULT_ARENA_CHUNK_SIZE }
         if want > pool.budget_bytes || pool.stats_cache.reserved_bytes > pool.budget_bytes - want {
-            return 0
+            return (0, 0)
         }
         let arena = alloc_macos_jit_arena(want)
         if arena == 0 {
-            return 0
+            return (0, 0)
         }
         if !write_macos_jit_slice(arena, 0, want, bytes) {
             let _ = bbp.host.sys.BbpHostSys.munmap(arena, want)
-            return 0
+            return (0, 0)
         }
+        let cid = pool.next_chunk_id
+        pool.next_chunk_id += 1
         let committed = chunk_committed_bytes(len, want, ps)
         pool.chunks.push(CodeChunk {
+            chunk_id: cid
             addr: arena
             used: len
             size: want
@@ -424,19 +456,28 @@ pub fn CodePool.publish_code(mut pool: CodePool, bytes: [u8]) -> u64 needs { bbp
         pool.stats_cache.committed_bytes += committed
         pool.stats_cache.emitted_bytes += len
         pool.stats_cache.chunk_count += 1
-        return arena
+        return (arena, cid)
     }
 
     if pool.target.os is .Linux {
-        let want = align_up(len, ps)
+        // M-01: Linux ARM64 lacks `__clear_cache` in `BbpHostSys`.
+        if !(pool.target.arch is .X86_64) {
+            return (0, 0)
+        }
+        let .Some(want) = checked_align_up(len, ps) else {
+            return (0, 0)
+        }
         if want > pool.budget_bytes || pool.stats_cache.reserved_bytes > pool.budget_bytes - want {
-            return 0
+            return (0, 0)
         }
         let mem = publish_linux_wx(bytes, want)
         if mem == 0 {
-            return 0
+            return (0, 0)
         }
+        let cid = pool.next_chunk_id
+        pool.next_chunk_id += 1
         pool.chunks.push(CodeChunk {
+            chunk_id: cid
             addr: mem
             used: len
             size: want
@@ -448,10 +489,15 @@ pub fn CodePool.publish_code(mut pool: CodePool, bytes: [u8]) -> u64 needs { bbp
         pool.stats_cache.committed_bytes += want
         pool.stats_cache.emitted_bytes += len
         pool.stats_cache.chunk_count += 1
-        return mem
+        return (mem, cid)
     }
 
-    0
+    (0, 0)
+}
+
+/// Publish executable machine code and return its entry address (0 on failure).
+pub fn CodePool.publish_code(mut pool: CodePool, bytes: [u8]) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    pool.publish_code_with_chunk(bytes).0
 }
 
 /// Mark a chunk as retired at `epoch` (`epoch > 0`). Retired chunks are never
@@ -466,6 +512,7 @@ pub fn CodePool.retire_chunk(mut pool: CodePool, chunk_idx: u64, epoch: u64) -> 
         return false
     }
     pool.chunks[chunk_idx] = CodeChunk {
+        chunk_id: ch.chunk_id
         addr: ch.addr
         used: ch.used
         size: ch.size
@@ -474,6 +521,72 @@ pub fn CodePool.retire_chunk(mut pool: CodePool, chunk_idx: u64, epoch: u64) -> 
     }
     pool.stats_cache.retired_chunks += 1
     true
+}
+
+/// Mark the chunk with stable `chunk_id` as retired at `epoch` (`epoch > 0`).
+pub fn CodePool.retire_chunk_by_id(mut pool: CodePool, chunk_id: u64, epoch: u64) -> bool {
+    if epoch == 0 || chunk_id == 0 {
+        return false
+    }
+    for i in 0..pool.chunks.len() {
+        let ch = pool.chunks[i]
+        if ch.chunk_id == chunk_id && ch.retired_epoch == 0 {
+            pool.chunks[i] = CodeChunk {
+                chunk_id: ch.chunk_id
+                addr: ch.addr
+                used: ch.used
+                size: ch.size
+                is_jit_arena: ch.is_jit_arena
+                retired_epoch: epoch
+            }
+            pool.stats_cache.retired_chunks += 1
+            return true
+        }
+    }
+    false
+}
+
+/// Return true iff `chunk_id` refers to a currently mapped, non-retired chunk.
+pub fn CodePool.is_chunk_active(pool: CodePool, chunk_id: u64) -> bool {
+    if chunk_id == 0 {
+        return false
+    }
+    for i in 0..pool.chunks.len() {
+        let ch = pool.chunks[i]
+        if ch.chunk_id == chunk_id {
+            return ch.retired_epoch == 0 && ch.addr != 0
+        }
+    }
+    false
+}
+
+/// Return `(addr, size)` for the chunk with stable `chunk_id`, if still tracked.
+pub fn CodePool.chunk_bounds(pool: CodePool, chunk_id: u64) -> Option<(u64, u64)> {
+    if chunk_id == 0 {
+        return .None
+    }
+    for i in 0..pool.chunks.len() {
+        let ch = pool.chunks[i]
+        if ch.chunk_id == chunk_id {
+            return .Some((ch.addr, ch.size))
+        }
+    }
+    .None
+}
+
+/// Collect stable chunk IDs that would be unmapped by `reclaim_before_epoch(safe_epoch)`.
+pub fn CodePool.reclaimable_chunk_ids(pool: CodePool, safe_epoch: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if safe_epoch == 0 || pool.stats_cache.retired_chunks == 0 {
+        return move out
+    }
+    for i in 0..pool.chunks.len() {
+        let ch = pool.chunks[i]
+        if ch.retired_epoch != 0 && ch.retired_epoch <= safe_epoch {
+            out.push(ch.chunk_id)
+        }
+    }
+    move out
 }
 
 /// Retire every currently active (non-retired) chunk at `epoch` (`epoch > 0`).
@@ -487,6 +600,7 @@ pub fn CodePool.retire_all_active(mut pool: CodePool, epoch: u64) -> u64 {
         if pool.chunks[i].retired_epoch == 0 {
             let ch = pool.chunks[i]
             pool.chunks[i] = CodeChunk {
+                chunk_id: ch.chunk_id
                 addr: ch.addr
                 used: ch.used
                 size: ch.size
@@ -565,8 +679,14 @@ pub struct RawU64Buf {
 
 pub fn RawU64Buf.alloc(slots: u64) -> Option<RawU64Buf> needs { bbp.host.sys.BbpHostSys } {
     let want_slots = if slots == 0 { 1 } else { slots }
+    if want_slots > std.u64.MAX / 8 {
+        return .None
+    }
+    let byte_len = want_slots * 8
     let ps = host_page_size()
-    let cap_bytes = align_up(want_slots * 8, ps)
+    let .Some(cap_bytes) = checked_align_up(byte_len, ps) else {
+        return .None
+    }
     let prot = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
     let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag()
     let addr = bbp.host.sys.BbpHostSys.mmap(0, cap_bytes, prot, flags, -1, 0)

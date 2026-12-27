@@ -157,7 +157,7 @@ test "jolt_jit_tier1_recur_sum_loop_and_speedup" {
 
                 let engine = jolt.jit.runtime.JitEngine.new()
                 defer { engine.destroy() }
-                assert jolt.jit.runtime.jit_compile_proto(mut engine, vm_jit.protos[pid1.to_u64()])
+                assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm_jit.protos[pid1.to_u64()])
 
                 let args: Vec<jolt.vm.value.JVal> = [
                     jolt.vm.value.JVal.fixnum(100_000),
@@ -181,7 +181,10 @@ test "jolt_jit_tier1_recur_sum_loop_and_speedup" {
                 assert jv.is_fixnum() && jv.as_fixnum() == 5_000_050_000
                 assert engine.stats.entries == 1
                 assert engine.stats.bailouts == 0
-                assert engine.stats.native_steps == 100_000
+                assert engine.stats.native_steps == 500_003
+                assert vm_jit.step_count == vm_interp.step_count
+                assert engine.stats.native_backedges == 100_000
+                assert vm_jit.protos[pid1.to_u64()].backedge_count == 100_000
 
                 let ratio_x10 = if jit_ns > 0 { (interp_ns * 10) / jit_ns } else { 0 }
                 let ratio_whole = ratio_x10 / 10
@@ -386,7 +389,7 @@ test "jolt_jit_tier1_fixnum_overflow_bailout" {
             let one = jolt.vm.value.JVal.fixnum(1)
 
             // Direct bailout check on FIXNUM_MAX + 1.
-            assert jolt.jit.runtime.jit_compile_proto(mut engine, vm1.protos[add1.to_u64()])
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm1.protos[add1.to_u64()])
             let slot = setup_manual_frame(mut vm1, add1, [fmax, one, jolt.vm.value.JVal.fixnum(777)])
             let out = jolt.jit.runtime.jit_execute_frame(mut engine, mut vm1, slot, 100)
             match out {
@@ -511,7 +514,7 @@ test "jolt_jit_tier1_f64_arith_and_colliding_nan_c1" {
 
             // C1: positive inline qNaN 0x7FF8_0000_0000_0001 negated produces 0xFFF8_0000_0000_0001!
             let pos_qnan = jolt.vm.value.JVal.from_inline_f64_bits(0x7FF8_0000_0000_0001)
-            assert jolt.jit.runtime.jit_compile_proto(mut engine, vm1.protos[neg1.to_u64()])
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm1.protos[neg1.to_u64()])
             let slot = setup_manual_frame(mut vm1, neg1, [pos_qnan, jolt.vm.value.JVal.fixnum(999)])
             let out = jolt.jit.runtime.jit_execute_frame(mut engine, mut vm1, slot, 100)
             match out {
@@ -700,22 +703,22 @@ test "jolt_jit_tier1_step_budget_preemption_and_osr" {
 
             let engine = jolt.jit.runtime.JitEngine.new()
             defer { engine.destroy() }
-            assert jolt.jit.runtime.jit_compile_proto(mut engine, vm_tier0_resume.protos[pid_r.to_u64()])
-            assert jolt.jit.runtime.jit_compile_proto(mut engine, vm_osr.protos[pid_o.to_u64()])
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm_tier0_resume.protos[pid_r.to_u64()])
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm_osr.protos[pid_o.to_u64()])
+            assert vm_tier0_resume.protos[pid_r.to_u64()].jit_entry != vm_osr.protos[pid_o.to_u64()].jit_entry
 
             let limit = jolt.vm.value.JVal.fixnum(101)
             let r0 = jolt.vm.eval.exec_proto(mut vm0, pid0, [limit])
             assert (r0.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 5050
+            assert vm0.step_count == 303
 
-            // Case A: Preempt at budget=25, verify exact pc=2, resume via Tier 0 interpreter.
+            // Case A: Preempt at budget=25, verify exact pc=2 and instruction steps_used=26 (2 + 8*3), resume via Tier 0.
             let slot_r = setup_manual_frame(mut vm_tier0_resume, pid_r, [limit])
             let b_out = jolt.jit.runtime.jit_execute_frame(mut engine, mut vm_tier0_resume, slot_r, 25)
             match b_out {
-                .Bailed { pc, reason, phase, steps_used } => {
+                .Preempt { pc, steps_used } => {
                     assert pc == 2u32
-                    assert reason == jolt.jit.host.BAIL_STEPS
-                    assert phase == jolt.jit.host.BAIL_PHASE_BEFORE_INSN
-                    assert steps_used == 25
+                    assert steps_used == 26
                 }
                 _ => assert false
             }
@@ -723,13 +726,15 @@ test "jolt_jit_tier1_step_budget_preemption_and_osr" {
             jolt.vm.fiber.enqueue_ready(mut vm_tier0_resume, slot_r)
             jolt.vm.eval.run_scheduler(mut vm_tier0_resume)
             assert_result_eq(vm0, r0, vm_tier0_resume, .Ok(vm_tier0_resume.fibers[slot_r.to_u64()].result))
+            assert vm_tier0_resume.step_count == vm0.step_count
 
             // Case B: Resume repeatedly via Loop-OSR with preempt_quantum=25 until completion.
             vm_osr.preempt_quantum = 25
             let before_osr = engine.stats.osr_entries
             let r_osr = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm_osr, pid_o, [limit])
             assert_result_eq(vm0, r0, vm_osr, r_osr)
-            assert engine.stats.osr_entries - before_osr >= 3
+            assert engine.stats.osr_entries - before_osr >= 10
+            assert vm_osr.step_count == vm0.step_count
         }
     }
 }
@@ -778,7 +783,7 @@ test "jolt_jit_tier1_bailout_boundary_zero_dup_effects" {
 
             let engine = jolt.jit.runtime.JitEngine.new()
             defer { engine.destroy() }
-            assert jolt.jit.runtime.jit_compile_proto(mut engine, vm1.protos[pid1.to_u64()])
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm1.protos[pid1.to_u64()])
 
             let slot = setup_manual_frame(mut vm1, pid1, [jolt.vm.value.JVal.fixnum(32)])
             let out = jolt.jit.runtime.jit_execute_frame(mut engine, mut vm1, slot, 100)
@@ -807,7 +812,7 @@ test "jolt_jit_tier1_bailout_boundary_zero_dup_effects" {
             // Verify OP_RECUR and OP_RETURN bail cleanly when active dynamic extents exist!
             let rec_p = build_sum_recur_proto()
             let rpid = jolt.vm.eval.register_proto(mut vm1, rec_p).ok() ?? 0u32
-            assert jolt.jit.runtime.jit_compile_proto(mut engine, vm1.protos[rpid.to_u64()])
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm1.protos[rpid.to_u64()])
             let s_ext = setup_manual_frame(mut vm1, rpid, [
                 jolt.vm.value.JVal.fixnum(5),
                 jolt.vm.value.JVal.fixnum(1),
@@ -1086,7 +1091,10 @@ test "jolt_jit_tier1_x64_emitter_verification" {
     assert plan.var_ic_slots.len() == 1
     assert plan.fast_op_count > 35
 
-    let cx = jolt.jit.compiler_x64.compile_plan(plan)
+    let .Ok(cx) = jolt.jit.compiler_x64.compile_plan(plan) else {
+        assert false
+        return
+    }
     assert cx.code.len() > 200
     assert cx.entry_offset == 0
     // Verify System V AMD64 prologue (`push rbp; mov rbp, rsp`) at offset 0.
@@ -1119,4 +1127,732 @@ test "jolt_jit_tier1_x64_emitter_verification" {
         }
     }
     assert has_ret
+}
+
+// ---------------------------------------------------------------------------
+// 10. Codex Review #3 Regression Tests (all 13 findings)
+// ---------------------------------------------------------------------------
+
+priv fn contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        let matched = for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_simple_add_proto(name: str, k: i16) -> jolt.vm.bytecode.FnProto {
+    make_proto(name, 1u16, 2u16, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, k),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 1u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])
+}
+
+test "jolt_jit_reg_c01_retire_reclaim_invalidates_and_recompiles" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm = jolt.vm.eval.Vm.new()
+            let pid = jolt.vm.eval.register_proto(mut vm, make_simple_add_proto("c01_add", 10i16)).ok() ?? 0u32
+            let pu = pid.to_u64()
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm.protos[pu])
+            let old_entry = vm.protos[pu].jit_entry
+            assert old_entry != 0
+            let .Some(cid1) = jolt.jit.runtime.compiled_chunk_id(engine, vm.protos[pu]) else {
+                assert false
+                return
+            }
+
+            let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm, pid, [jolt.vm.value.JVal.fixnum(32)])
+            assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 42
+
+            // Retire and invalidate: jit_entry MUST be cleared and direct dispatch MUST refuse unmapped/retired code.
+            assert jolt.jit.runtime.retire_chunk_and_invalidate(mut engine, mut vm, cid1, 1u64)
+            assert vm.protos[pu].jit_entry == 0
+            assert !engine.compiled.contains(old_entry)
+            assert !engine.pool.is_chunk_active(cid1)
+
+            // Reclaim retired chunk: unmaps cleanly.
+            assert jolt.jit.runtime.reclaim_retired(mut engine, mut vm, 1u64) == 1
+            assert engine.pool.stats().chunk_count == 0
+
+            // Forging the old entry address back onto jit_entry MUST still fail closed with .NotCompiled.
+            vm.protos[pu].jit_entry = old_entry
+            let s_stale = setup_manual_frame(mut vm, pid, [jolt.vm.value.JVal.fixnum(5)])
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm, s_stale, 100) {
+                .NotCompiled => ()
+                _ => assert false
+            }
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.protos[pu].jit_entry = 0
+
+            // Re-invoke via jit_run_to_completion: recompiles into a fresh chunk_id and returns exact result.
+            let r2 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm, pid, [jolt.vm.value.JVal.fixnum(100)])
+            assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 110
+            let .Some(cid2) = jolt.jit.runtime.compiled_chunk_id(engine, vm.protos[pu]) else {
+                assert false
+                return
+            }
+            assert cid2 != cid1
+
+            // Also verify reclaim_retired catches chunks retired directly via CodePool.retire_all_active.
+            assert engine.pool.retire_all_active(2u64) == 1
+            let s_ret = setup_manual_frame(mut vm, pid, [jolt.vm.value.JVal.fixnum(1)])
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm, s_ret, 100) {
+                .NotCompiled => ()
+                _ => assert false
+            }
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            assert jolt.jit.runtime.reclaim_retired(mut engine, mut vm, 2u64) == 1
+            assert vm.protos[pu].jit_entry == 0
+        }
+    }
+}
+
+test "jolt_jit_reg_h01_cross_vm_same_pid_different_method" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm_a = jolt.vm.eval.Vm.new()
+            let vm_b = jolt.vm.eval.Vm.new()
+            let pid_a = jolt.vm.eval.register_proto(mut vm_a, make_simple_add_proto("add_10", 10i16)).ok() ?? 0u32
+            let pid_b = jolt.vm.eval.register_proto(mut vm_b, make_simple_add_proto("add_99", 99i16)).ok() ?? 0u32
+            assert pid_a == pid_b
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm_a.protos[pid_a.to_u64()])
+            let entry_a = vm_a.protos[pid_a.to_u64()].jit_entry
+            assert entry_a != 0
+            assert jolt.jit.runtime.fn_proto_fingerprint(vm_a.protos[pid_a.to_u64()])
+                != jolt.jit.runtime.fn_proto_fingerprint(vm_b.protos[pid_b.to_u64()])
+
+            // VM B has jit_entry == 0: MUST NOT reuse VM A's entry.
+            let sb0 = setup_manual_frame(mut vm_b, pid_b, [jolt.vm.value.JVal.fixnum(1)])
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm_b, sb0, 100) {
+                .NotCompiled => ()
+                _ => assert false
+            }
+            vm_b.cur_fiber_slot = jolt.vm.value.NO_ID
+
+            // Even if VM B's jit_entry is forged to VM A's entry address, fingerprint check MUST reject it.
+            vm_b.protos[pid_b.to_u64()].jit_entry = entry_a
+            let sb1 = setup_manual_frame(mut vm_b, pid_b, [jolt.vm.value.JVal.fixnum(1)])
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm_b, sb1, 100) {
+                .NotCompiled => ()
+                _ => assert false
+            }
+            vm_b.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm_b.protos[pid_b.to_u64()].jit_entry = 0
+
+            // Running both VMs through the shared JitEngine compiles distinct entries and computes exact results.
+            let ra = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm_a, pid_a, [jolt.vm.value.JVal.fixnum(1)])
+            let rb = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm_b, pid_b, [jolt.vm.value.JVal.fixnum(1)])
+            assert (ra.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 11
+            assert (rb.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 100
+            assert vm_b.protos[pid_b.to_u64()].jit_entry != entry_a
+        }
+    }
+}
+
+test "jolt_jit_reg_h02_exact_step_count_parity_vs_tier0" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm0 = jolt.vm.eval.Vm.new()
+            let vm1 = jolt.vm.eval.Vm.new()
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            // 1. Straight-line arithmetic.
+            let sp0 = jolt.vm.eval.register_proto(mut vm0, make_simple_add_proto("sl", 7i16)).ok() ?? 0u32
+            let sp1 = jolt.vm.eval.register_proto(mut vm1, make_simple_add_proto("sl", 7i16)).ok() ?? 0u32
+            let s0_before = vm0.step_count
+            let s1_before = vm1.step_count
+            let r0 = jolt.vm.eval.exec_proto(mut vm0, sp0, [jolt.vm.value.JVal.fixnum(5)])
+            let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, sp1, [jolt.vm.value.JVal.fixnum(5)])
+            assert_result_eq(vm0, r0, vm1, r1)
+            assert vm1.step_count - s1_before == vm0.step_count - s0_before
+            assert vm1.step_count - s1_before == 3
+
+            // 2. Looping method (both step_count and backedge_count match Tier 0 exactly).
+            let lp0 = jolt.vm.eval.register_proto(mut vm0, build_backedge_loop_proto()).ok() ?? 0u32
+            let lp1 = jolt.vm.eval.register_proto(mut vm1, build_backedge_loop_proto()).ok() ?? 0u32
+            let l0_before = vm0.step_count
+            let l1_before = vm1.step_count
+            let lr0 = jolt.vm.eval.exec_proto(mut vm0, lp0, [jolt.vm.value.JVal.fixnum(21)])
+            let lr1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, lp1, [jolt.vm.value.JVal.fixnum(21)])
+            assert_result_eq(vm0, lr0, vm1, lr1)
+            assert vm1.step_count - l1_before == vm0.step_count - l0_before
+            assert vm1.protos[lp1.to_u64()].backedge_count == vm0.protos[lp0.to_u64()].backedge_count
+
+            // 3. Mid-block overflow bailout + Tier 0 completion.
+            let ov0 = jolt.vm.eval.register_proto(mut vm0, make_proto("ovf_mid", 2u16, 4u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 3u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])).ok() ?? 0u32
+            let ov1 = jolt.vm.eval.register_proto(mut vm1, make_proto("ovf_mid", 2u16, 4u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 3u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])).ok() ?? 0u32
+            let o0_before = vm0.step_count
+            let o1_before = vm1.step_count
+            let ov_args: Vec<jolt.vm.value.JVal> = [
+                jolt.vm.value.JVal.fixnum(jolt.vm.value.FIXNUM_MAX),
+                jolt.vm.value.JVal.fixnum(1)
+            ]
+            let or0 = jolt.vm.eval.exec_proto(mut vm0, ov0, ov_args)
+            let or1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, ov1, ov_args)
+            assert_result_eq(vm0, or0, vm1, or1)
+            assert vm1.step_count - o1_before == vm0.step_count - o0_before
+
+            // 4. Mid-block BailoutBoundary.
+            let v0 = jolt.vm.var_ns.intern_var(mut vm0.env, "user", "h02_sv")
+            let v1 = jolt.vm.var_ns.intern_var(mut vm1.env, "user", "h02_sv")
+            let bd0 = jolt.vm.eval.register_proto(mut vm0, make_proto("bd", 1u16, 3u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 10i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 1u8, 0u8, 2u8),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_DEF_VAR, 1u8, v0.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+            ], [])).ok() ?? 0u32
+            let bd1 = jolt.vm.eval.register_proto(mut vm1, make_proto("bd", 1u16, 3u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 10i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 1u8, 0u8, 2u8),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_DEF_VAR, 1u8, v1.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+            ], [])).ok() ?? 0u32
+            let b0_before = vm0.step_count
+            let b1_before = vm1.step_count
+            let br0 = jolt.vm.eval.exec_proto(mut vm0, bd0, [jolt.vm.value.JVal.fixnum(32)])
+            let br1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, bd1, [jolt.vm.value.JVal.fixnum(32)])
+            assert_result_eq(vm0, br0, vm1, br1)
+            assert vm1.step_count - b1_before == vm0.step_count - b0_before
+        }
+    }
+}
+
+test "jolt_jit_reg_h03_two_fiber_preemption_yields" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm = jolt.vm.eval.Vm.new()
+            vm.preempt_quantum = 32
+            let stop_var = jolt.vm.var_ns.intern_var(mut vm.env, "user", "stop_flag")
+            jolt.vm.var_ns.set_var_root(mut vm.env, stop_var, jolt.vm.value.JVal.fixnum(0))
+
+            // Fiber A: polls stop_var in a loop whose OSR header is pc=1 (distinct from entry_pc=0).
+            // 0: r1 = 0
+            // 1: r0 = @stop_var   (LoopHeader / OSR PC)
+            // 2: if r0 == r1 goto 4
+            // 3: return r0
+            // 4: goto 1 (rel = 1 - 5 = -4)
+            let wait_p = make_proto("wait_stop", 0u16, 2u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 0u8, stop_var.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 0u8, 1u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, -4i16)
+            ], [])
+            let wait_pid = jolt.vm.eval.register_proto(mut vm, wait_p).ok() ?? 0u32
+
+            // Fiber B: sets stop_var root = 42 via OP_DEF_VAR and returns 42.
+            let sig_p = make_proto("signal_stop", 0u16, 1u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 42i16),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_DEF_VAR, 0u8, stop_var.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            let sig_pid = jolt.vm.eval.register_proto(mut vm, sig_p).ok() ?? 0u32
+
+            let slot_b = setup_manual_frame(mut vm, sig_pid, [])
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            jolt.vm.fiber.enqueue_ready(mut vm, slot_b)
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            let res = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm, wait_pid, [])
+            assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 42
+            assert vm.fibers[slot_b.to_u64()].state is .Done
+            assert vm.fibers[slot_b.to_u64()].result.as_fixnum() == 42
+            assert engine.stats.osr_entries >= 1
+        }
+    }
+}
+
+test "jolt_jit_reg_h04_external_gc_driver_safepoint" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm = jolt.vm.eval.Vm.new()
+            let pid = jolt.vm.eval.register_proto(mut vm, build_backedge_loop_proto()).ok() ?? 0u32
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm.protos[pid.to_u64()])
+
+            // Force GC pressure.
+            vm.heap.next_gc_threshold = 1
+            vm.external_gc_driver = true
+            let gc_before = vm.heap.gc_collections
+
+            // When external_gc_driver == true && gc_inhibit == 0 && should_gc -> MUST return .GcSafepoint without collecting directly.
+            let slot = setup_manual_frame(mut vm, pid, [jolt.vm.value.JVal.fixnum(101)])
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm, slot, 16) {
+                .GcSafepoint { pc, steps_used } => {
+                    assert pc == 2u32
+                    assert steps_used > 0
+                    assert vm.fibers[slot.to_u64()].mutator_state is .AtSafepoint
+                }
+                _ => assert false
+            }
+            assert vm.heap.gc_collections == gc_before
+
+            // When gc_inhibit > 0 -> MUST return .Preempt instead of .GcSafepoint.
+            vm.gc_inhibit = 1u32
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm, slot, 16) {
+                .Preempt { pc, .. } => assert pc == 2u32
+                _ => assert false
+            }
+            vm.gc_inhibit = 0u32
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+
+            // Verify jit_run_to_completion_with_gc drives external GC and keeps external-only roots alive.
+            vm.preempt_quantum = 20
+            let ext_str = jolt.vm.heap.alloc_string(mut vm.heap, "external-root-alive")
+            let ext_sid = ext_str.as_string_id().to_u64()
+            let driver_calls: u64 = 0
+            let r = jolt.jit.runtime.jit_run_to_completion_with_gc(
+                mut engine,
+                mut vm,
+                pid,
+                [jolt.vm.value.JVal.fixnum(51)]
+            ) { mut vm2 =>
+                driver_calls += 1
+                let saved = jolt.vm.heap.root_mark(vm2.heap)
+                jolt.vm.heap.push_root(mut vm2.heap, ext_str)
+                let _ = jolt.vm.eval.collect_vm_gc(mut vm2)
+                jolt.vm.heap.pop_roots(mut vm2.heap, saved)
+            }
+            assert (r.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 1275
+            assert driver_calls >= 1
+            assert vm.heap.gc_collections > gc_before
+            assert vm.heap.intern.strings.entries[ext_sid].alive
+            assert jolt.vm.intern.get_str(vm.heap.intern.strings, ext_str.as_string_id()) == "external-root-alive"
+            assert vm.external_gc_driver
+        }
+    }
+}
+
+test "jolt_jit_reg_h05_recur_clears_dead_regs_and_x64_encoding" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+
+            // Build two loop protos: one with src_base == 0, one with src_base == 2.
+            // r0 = flag (0 = recur once, 1 = return r0), r1 = dead temp holding heap string.
+            let p_base0 = make_proto("recur_clear_0", 1u16, 4u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 1i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 0u8, 2u8, 2u8),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 1i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RECUR, 0u8, 1u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            let p_base2 = make_proto("recur_clear_2", 1u16, 4u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 1i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 0u8, 3u8, 2u8),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 1i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RECUR, 2u8, 1u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+
+            // x86-64 encoding check: BOTH src_base == 0 and src_base != 0 emit JVAL_NIL stores to dead regs [1, 4).
+            let .Ok(plan0) = jolt.jit.plan.build_plan(p_base0) else { assert false; return }
+            let .Ok(cx0) = jolt.jit.compiler_x64.compile_plan(plan0) else { assert false; return }
+            // mov rax, 0xFFF9_0000_0000_0000
+            assert contains_bytes(cx0.code, [0x48u8, 0xB8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xF9u8, 0xFFu8])
+            // mov [r12 + 8], rax ; mov [r12 + 16], rax ; mov [r12 + 24], rax
+            assert contains_bytes(cx0.code, [0x49u8, 0x89u8, 0x44u8, 0x24u8, 0x08u8])
+            assert contains_bytes(cx0.code, [0x49u8, 0x89u8, 0x44u8, 0x24u8, 0x10u8])
+            assert contains_bytes(cx0.code, [0x49u8, 0x89u8, 0x44u8, 0x24u8, 0x18u8])
+
+            // Live execution check: dead heap strings in r1..r3 are cleared to nil on OP_RECUR and swept by GC.
+            let vm = jolt.vm.eval.Vm.new()
+            let pid0 = jolt.vm.eval.register_proto(mut vm, p_base0).ok() ?? 0u32
+            let pid2 = jolt.vm.eval.register_proto(mut vm, p_base2).ok() ?? 0u32
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm.protos[pid0.to_u64()])
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm.protos[pid2.to_u64()])
+
+            // src_base == 0: preempt after 1 iteration (budget=3 < 4), verify r1..r3 are nil and string swept.
+            let s0 = setup_manual_frame(mut vm, pid0, [jolt.vm.value.JVal.fixnum(0)])
+            let dead0 = jolt.vm.heap.alloc_string(mut vm.heap, "dead-temp-base0")
+            vm.fibers[s0.to_u64()].regs[1] = dead0
+            vm.fibers[s0.to_u64()].regs[3] = dead0
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm, s0, 3) {
+                .Preempt { pc, .. } => assert pc == 0u32
+                _ => assert false
+            }
+            assert vm.fibers[s0.to_u64()].regs[0].as_fixnum() == 1
+            assert vm.fibers[s0.to_u64()].regs[1].is_nil()
+            assert vm.fibers[s0.to_u64()].regs[2].is_nil()
+            assert vm.fibers[s0.to_u64()].regs[3].is_nil()
+            let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+            assert !vm.heap.intern.strings.entries[dead0.as_string_id().to_u64()].alive
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+
+            // src_base == 2: preempt after 1 iteration, verify r1..r3 are nil and string swept.
+            let s2 = setup_manual_frame(mut vm, pid2, [jolt.vm.value.JVal.fixnum(0)])
+            let dead2 = jolt.vm.heap.alloc_string(mut vm.heap, "dead-temp-base2")
+            vm.fibers[s2.to_u64()].regs[1] = dead2
+            vm.fibers[s2.to_u64()].regs[3] = dead2
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm, s2, 3) {
+                .Preempt { pc, .. } => assert pc == 0u32
+                _ => assert false
+            }
+            assert vm.fibers[s2.to_u64()].regs[0].as_fixnum() == 1
+            assert vm.fibers[s2.to_u64()].regs[1].is_nil()
+            assert vm.fibers[s2.to_u64()].regs[2].is_nil()
+            assert vm.fibers[s2.to_u64()].regs[3].is_nil()
+            let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+            assert !vm.heap.intern.strings.entries[dead2.as_string_id().to_u64()].alive
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+        }
+    }
+}
+
+test "jolt_jit_reg_h07_temp_fiber_rooted_across_gc" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm = jolt.vm.eval.Vm.new()
+            vm.preempt_quantum = 16
+            vm.heap.next_gc_threshold = 1
+            let ret_str = jolt.vm.heap.alloc_string(mut vm.heap, "temp-fiber-result")
+            let ret_sid = ret_str.as_string_id().to_u64()
+            // r0 = ret_str, r1 = counter (starts at 10)
+            // 0: r1 = r1 - 1
+            // 1: r2 = 0
+            // 2: if r1 == r2 goto 4
+            // 3: recur(0, 2, arity=0)
+            // 4: return r0
+            let p_main = make_proto("ret_heap_val", 2u16, 3u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 1u8, 1u8, 0u8),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 0i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 1u8, 2u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RECUR, 0u8, 2u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            let pid_main = jolt.vm.eval.register_proto(mut vm, p_main).ok() ?? 0u32
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            let roots_before = vm.heap.host_roots.len()
+            let driver_calls: u64 = 0
+            let res = jolt.jit.runtime.jit_run_to_completion_with_gc(
+                mut engine,
+                mut vm,
+                pid_main,
+                [ret_str, jolt.vm.value.JVal.fixnum(10)]
+            ) { mut vm2 =>
+                driver_calls += 1
+                // Temp fiber handle MUST be rooted in host_roots while GC runs.
+                assert vm2.heap.host_roots.len() > roots_before
+                let _ = jolt.vm.eval.collect_vm_gc(mut vm2)
+            }
+            assert driver_calls >= 1
+            assert vm.heap.host_roots.len() == roots_before
+            let .Ok(out) = res else {
+                assert false
+                return
+            }
+            assert out.is_string()
+            assert vm.heap.intern.strings.entries[ret_sid].alive
+            assert jolt.vm.intern.get_str(vm.heap.intern.strings, out.as_string_id()) == "temp-fiber-result"
+        }
+    }
+}
+
+test "jolt_jit_reg_m01_linux_arm64_disabled" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let lin_arm = jolt.jit.host.resolve_host_target(.Arm64, .Linux)
+            assert lin_arm.arch is .Unsupported
+            assert lin_arm.abi is .Unsupported
+            assert !lin_arm.is_supported()
+
+            let mac_arm = jolt.jit.host.resolve_host_target(.Arm64, .MacOs)
+            assert mac_arm.is_supported() && mac_arm.abi is .Arm64Aapcs
+
+            let lin_x64 = jolt.jit.host.resolve_host_target(.X86_64, .Linux)
+            assert lin_x64.is_supported() && lin_x64.abi is .SysV64
+
+            // Even if CodePool.target is manually set to Linux ARM64, publish_code MUST refuse to emit.
+            let pool = jolt.jit.host.CodePool.new()
+            defer { pool.destroy() }
+            pool.target = jolt.jit.host.JitTarget.from_parts(.Arm64, .Linux)
+            assert pool.publish_code([0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8]) == 0
+        }
+    }
+}
+
+test "jolt_jit_reg_m02_arm64_branch_range_overflow" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            // Part A: unit test on arm64_asm.AsmBuf exceeding 19-bit B.cond range (262,143 words = 1,048,572 bytes).
+            let a = jolt.jit.arm64_asm.AsmBuf.new()
+            let ph = a.b_cond_placeholder(jolt.jit.arm64_asm.COND_EQ)
+            for _ in 0..262_145 {
+                a.emit_u32(0xD503_201Fu32)
+            }
+            a.patch_branch_here(ph)
+            assert a.range_overflow
+            assert a.try_finish().is_err()
+
+            // Part B: end-to-end compilation of a large valid proto (> 1 MiB ARM64 code) fails cleanly
+            // without panicking, sets jit_disabled = true, and falls back to Tier 0 with exact result.
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() || !(target.arch is .Arm64) {
+                return
+            }
+            let n_adds = 8000u64
+            let code: Vec<u32> = Vec.with_capacity(n_adds + 2)
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 1i16))
+            for _ in 0..n_adds {
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 1u8))
+            }
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+
+            let vm = jolt.vm.eval.Vm.new()
+            let pid = jolt.vm.eval.register_proto(mut vm, make_proto("huge_arm64", 1u16, 2u16, move code, [])).ok() ?? 0u32
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            let ok = jolt.jit.runtime.jit_compile_proto(mut engine, mut vm.protos[pid.to_u64()])
+            assert !ok
+            assert vm.protos[pid.to_u64()].jit_disabled
+            assert vm.protos[pid.to_u64()].jit_entry == 0
+
+            let r = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm, pid, [jolt.vm.value.JVal.fixnum(42)])
+            assert (r.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 8042
+        }
+    }
+}
+
+test "jolt_jit_reg_m03_fiber_local_ns_var" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm = jolt.vm.eval.Vm.new()
+            let ns_vid = vm.env.ns_var_id
+            let alt_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, "alt.ns")
+            let alt_ns_str = jolt.vm.heap.alloc_string(mut vm.heap, "alt.ns")
+            vm.env.namespaces[alt_ns_id.to_u64()].name_val = alt_ns_str
+
+            let ic = jolt.vm.bytecode.add_get_var_ic(mut vm.ics, ns_vid)
+            let p_dir = make_proto("get_ns_dir", 0u16, 1u16, [
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 0u8, ns_vid.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            let p_ic = make_proto("get_ns_ic", 0u16, 1u16, [
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 0u8, ic.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            let pid_dir = jolt.vm.eval.register_proto(mut vm, p_dir).ok() ?? 0u32
+            let pid_ic = jolt.vm.eval.register_proto(mut vm, p_ic).ok() ?? 0u32
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm.protos[pid_dir.to_u64()])
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm.protos[pid_ic.to_u64()])
+
+            // Fiber in alt.ns MUST observe "alt.ns" for both OP_GET_VAR and OP_GET_VAR_IC (not root "user").
+            let s1 = setup_manual_frame(mut vm, pid_dir, [])
+            vm.fibers[s1.to_u64()].current_ns_id = alt_ns_id
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm, s1, 100) {
+                .Returned(v) => assert jolt.vm.intern.get_str(vm.heap.intern.strings, v.as_string_id()) == "alt.ns"
+                _ => assert false
+            }
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+
+            let s2 = setup_manual_frame(mut vm, pid_ic, [])
+            vm.fibers[s2.to_u64()].current_ns_id = alt_ns_id
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm, s2, 100) {
+                .Returned(v) => assert jolt.vm.intern.get_str(vm.heap.intern.strings, v.as_string_id()) == "alt.ns"
+                _ => assert false
+            }
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+
+            // Fiber in user namespace still observes "user".
+            let s3 = setup_manual_frame(mut vm, pid_dir, [])
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm, s3, 100) {
+                .Returned(v) => assert jolt.vm.intern.get_str(vm.heap.intern.strings, v.as_string_id()) == "user"
+                _ => assert false
+            }
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+        }
+    }
+}
+
+test "jolt_jit_reg_m04_too_many_args_arity_exception" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let vm = jolt.vm.eval.Vm.new()
+            let p = make_proto("zero_arg", 0u16, 1u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            let pid = jolt.vm.eval.register_proto(mut vm, p).ok() ?? 0u32
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            let many: Vec<jolt.vm.value.JVal> = Vec.with_capacity(65_536)
+            for _ in 0..65_536 {
+                many.push(jolt.vm.value.JVal.nil())
+            }
+            let fibers_before = vm.fibers.len()
+
+            let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm, pid, many)
+            let .Err(e1) = r1 else {
+                assert false
+                return
+            }
+            assert jolt.vm.eval.throwable_class_id(vm.heap, e1) == jolt.vm.var_ns.CLASS_ARITY
+            assert vm.fibers.len() == fibers_before
+
+            let r2 = jolt.jit.runtime.jit_run_to_completion_with_gc(mut engine, mut vm, pid, many) { mut vm2 =>
+                let _ = jolt.vm.eval.collect_vm_gc(mut vm2)
+            }
+            let .Err(e2) = r2 else {
+                assert false
+                return
+            }
+            assert jolt.vm.eval.throwable_class_id(vm.heap, e2) == jolt.vm.var_ns.CLASS_ARITY
+            assert vm.fibers.len() == fibers_before
+        }
+    }
+}
+
+test "jolt_jit_reg_l02_raw_buf_and_align_overflow" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            assert jolt.jit.host.checked_align_up(0, 16) == .Some(0)
+            assert jolt.jit.host.checked_align_up(17, 16) == .Some(32)
+            assert jolt.jit.host.checked_align_up(std.u64.MAX, 16).is_none()
+            assert jolt.jit.host.checked_align_up(std.u64.MAX - 3, 4096).is_none()
+
+            assert jolt.jit.host.RawU64Buf.alloc(std.u64.MAX).is_none()
+            assert jolt.jit.host.RawU64Buf.alloc((std.u64.MAX / 8) + 1).is_none()
+            assert jolt.jit.host.RawU64Buf.alloc(std.u64.MAX / 8).is_none()
+        }
+    }
+}
+
+test "jolt_jit_reg_l03_x64_instruction_encodings" {
+    // 1. Concrete REX/ModRM/SIB checks via x64_asm.
+    let a = jolt.jit.x64_asm.AsmBuf.new()
+    a.emit_prologue()
+    // push r14 (41 56) in prologue, load r12 from [rbx+0] (4C 8B 23), load r13 from [rbx+48] (4C 8B 6B 30).
+    assert contains_bytes(a.code, [0x41u8, 0x56u8])
+    assert contains_bytes(a.code, [0x4Cu8, 0x8Bu8, 0x23u8])
+    assert contains_bytes(a.code, [0x4Cu8, 0x8Bu8, 0x6Bu8, 0x30u8])
+
+    let off_r12_r8 = a.len()
+    a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R12, 0)
+    assert a.code[off_r12_r8] == 0x4Du8 && a.code[off_r12_r8 + 1] == 0x8Bu8
+        && a.code[off_r12_r8 + 2] == 0x04u8 && a.code[off_r12_r8 + 3] == 0x24u8
+
+    let off_r12_r9 = a.len()
+    a.load_r_mem(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.R12, 8)
+    assert a.code[off_r12_r9] == 0x4Du8 && a.code[off_r12_r9 + 1] == 0x8Bu8
+        && a.code[off_r12_r9 + 2] == 0x4Cu8 && a.code[off_r12_r9 + 3] == 0x24u8 && a.code[off_r12_r9 + 4] == 0x08u8
+
+    let off_r13_r15 = a.len()
+    a.load_r_mem(jolt.jit.x64_asm.R15, jolt.jit.x64_asm.R13, 0)
+    assert a.code[off_r13_r15] == 0x4Du8 && a.code[off_r13_r15 + 1] == 0x8Bu8
+        && a.code[off_r13_r15 + 2] == 0x7Du8 && a.code[off_r13_r15 + 3] == 0x00u8
+
+    let off_sub32 = a.len()
+    a.sub_ri32(jolt.jit.x64_asm.REG_STEPS, 200)
+    // sub r13, 200 => 49 81 ED C8 00 00 00
+    assert a.code[off_sub32] == 0x49u8 && a.code[off_sub32 + 1] == 0x81u8
+        && a.code[off_sub32 + 2] == 0xEDu8 && a.code[off_sub32 + 3] == 0xC8u8
+        && a.code[off_sub32 + 4] == 0x00u8 && a.code[off_sub32 + 5] == 0x00u8 && a.code[off_sub32 + 6] == 0x00u8
+
+    a.emit_epilogue()
+    // pop r14 (41 5E)
+    assert contains_bytes(a.code, [0x41u8, 0x5Eu8])
+
+    // 2. Concrete compiler_x64 output checks: imul+jo, ucomisd+jp+jb, OP_RECUR nil-clear, step decrement, backedge inc.
+    let p = make_proto("x64_enc", 2u16, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MUL, 2u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 3u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RECUR, 0u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ], [])
+    let .Ok(plan) = jolt.jit.plan.build_plan(p) else { assert false; return }
+    let .Ok(cx) = jolt.jit.compiler_x64.compile_plan(plan) else { assert false; return }
+
+    // imul rax, rcx (48 0F AF C1) followed immediately by jo rel32 (0F 80)
+    assert contains_bytes(cx.code, [0x48u8, 0x0Fu8, 0xAFu8, 0xC1u8, 0x0Fu8, 0x80u8])
+    // ucomisd xmm0, xmm1 (66 0F 2E C1) followed by jp rel32 (0F 8A)
+    assert contains_bytes(cx.code, [0x66u8, 0x0Fu8, 0x2Eu8, 0xC1u8, 0x0Fu8, 0x8Au8])
+    // jb rel32 (0F 82) for unsigned float <
+    assert contains_bytes(cx.code, [0x0Fu8, 0x82u8])
+    // OP_RECUR dead-reg nil clear: mov rax, JVAL_NIL; mov [r12+16], rax; mov [r12+24], rax
+    assert contains_bytes(cx.code, [0x48u8, 0xB8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xF9u8, 0xFFu8])
+    assert contains_bytes(cx.code, [0x49u8, 0x89u8, 0x44u8, 0x24u8, 0x10u8])
+    assert contains_bytes(cx.code, [0x49u8, 0x89u8, 0x44u8, 0x24u8, 0x18u8])
+    // Backedge counter inc (add r14, 1 => 49 83 C6 01) + step decrement by block length 3 (sub r13, 3 => 49 83 ED 03)
+    assert contains_bytes(cx.code, [0x49u8, 0x83u8, 0xC6u8, 0x01u8])
+    assert contains_bytes(cx.code, [0x49u8, 0x83u8, 0xEDu8, 0x03u8])
 }

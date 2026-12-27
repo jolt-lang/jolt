@@ -10,11 +10,13 @@ namespace jolt.jit.plan
 //   so `jolt.jit.runtime` can materialize flat `var_roots` and `var_ever_bound` tables (H11).
 // - Identifies every backward branch target and `OP_RECUR` target as an OSR `LoopHeader`.
 
-// Extra `JitCtx` slot (slots 0..13 live in `jolt.jit.host`; `CTX_SLOT_COUNT == 16`).
-// Populated with `fiber.extents.len() - frame.extent_base` before native entry so
+// Extra `JitCtx` slots (slots 0..13 live in `jolt.jit.host`; `CTX_SLOT_COUNT == 16`).
+// Slot 14 is populated with `fiber.extents.len() - frame.extent_base` before native entry so
 // `OP_RECUR` and `OP_RETURN` can guard against active dynamic extents (handlers,
 // bindings, escape markers, mask boundaries) and bail cleanly to Tier 0 (C8).
+// Slot 15 stores the native taken-backedge count separately from instruction step accounting (H-02).
 pub const CTX_EXTENT_DEPTH: u64 = 14
+pub const CTX_BACKEDGE_COUNT: u64 = 15
 
 @derive(Copy, Eq, Show)
 pub enum JitOpKind {
@@ -91,6 +93,8 @@ pub struct JitPlan {
     pub var_ic_slots: Vec<u32>
     pub arity_entry_pcs: Vec<u32>
     pub osr_entries: Vec<(u32, u32)>
+    pub block_offset: Vec<u32>
+    pub block_exit_len: Vec<u32>
     pub fast_op_count: u32
     pub bail_boundary_count: u32
     pub loop_header_count: u32
@@ -414,10 +418,87 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
         op_kinds.push(kind)
     }
 
+    // Pass 3: compute basic-block leaders, per-instruction block offset, and block exit lengths (H-02).
+    let n = insns.len()
+    let is_leader: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        is_leader.push(false)
+    }
+    if n > 0 {
+        is_leader[0] = true
+    }
+    let entry_pc = proto.arities[0].entry_pc
+    if entry_pc.to_u64() < pc_to_insn.len() {
+        let eidx = pc_to_insn[entry_pc.to_u64()]
+        if eidx >= 0 {
+            is_leader[eidx.to_u64()] = true
+        }
+    }
+    for i in 0..arity_entry_pcs.len() {
+        let epc = arity_entry_pcs[i].to_u64()
+        if epc < pc_to_insn.len() {
+            let eidx = pc_to_insn[epc]
+            if eidx >= 0 {
+                is_leader[eidx.to_u64()] = true
+            }
+        }
+    }
+    for i in 0..osr_entries.len() {
+        let opc = osr_entries[i].0.to_u64()
+        if opc < pc_to_insn.len() {
+            let oidx = pc_to_insn[opc]
+            if oidx >= 0 {
+                is_leader[oidx.to_u64()] = true
+            }
+        }
+    }
+    for i in 0..n {
+        match insns[i].op {
+            .Jump { target_pc, .. }
+            | .JumpIfFalsy { target_pc, .. }
+            | .JumpIfTruthy { target_pc, .. }
+            | .JumpIfNil { target_pc, .. }
+            | .JumpIfNotNil { target_pc, .. }
+            | .JumpIfLt { target_pc, .. }
+            | .JumpIfEq { target_pc, .. }
+            | .Recur { target_pc, .. } => {
+                let tpc = target_pc.to_u64()
+                if tpc < pc_to_insn.len() {
+                    let tidx = pc_to_insn[tpc]
+                    if tidx >= 0 {
+                        is_leader[tidx.to_u64()] = true
+                    }
+                }
+                if i + 1 < n {
+                    is_leader[i + 1] = true
+                }
+            }
+            .Return { .. } | .BailoutBoundary { .. } => {
+                if i + 1 < n {
+                    is_leader[i + 1] = true
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let block_offset: Vec<u32> = Vec.with_capacity(n)
+    let block_exit_len: Vec<u32> = Vec.with_capacity(n)
+    let cur_off: u32 = 0
+    for i in 0..n {
+        if is_leader[i] {
+            cur_off = 0u32
+        }
+        block_offset.push(cur_off)
+        let is_last = (i + 1 == n) || is_leader[i + 1]
+        block_exit_len.push(if is_last { cur_off + 1u32 } else { 0u32 })
+        cur_off += 1u32
+    }
+
     .Ok(JitPlan {
         proto_id: proto.id
         max_regs: proto.max_regs
-        entry_pc: proto.arities[0].entry_pc
+        entry_pc
         code_words: code_len.to_u32()
         insns: move insns
         pc_to_insn: move pc_to_insn
@@ -426,6 +507,8 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
         var_ic_slots: move var_ic_slots
         arity_entry_pcs: move arity_entry_pcs
         osr_entries: move osr_entries
+        block_offset: move block_offset
+        block_exit_len: move block_exit_len
         fast_op_count
         bail_boundary_count
         loop_header_count
