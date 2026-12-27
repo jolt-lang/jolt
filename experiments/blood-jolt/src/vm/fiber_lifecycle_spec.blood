@@ -1,0 +1,377 @@
+namespace jolt.vm.fiber_lifecycle_spec
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Phase { Ready, Running, Parked, Done, Dead }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MutState { Running, BlockedSafe }
+
+@derive(Copy, Eq, Hash)
+priv struct FiberStateObs {
+    phase: Phase
+    mutator: MutState
+    masked: bool
+    has_deadline: bool
+    pending_interrupt: bool
+    pending_kill: bool
+    wait_claimed: bool
+    has_stale_gen: bool
+    parks_left: u8
+}
+
+@derive(Copy, Eq, Show)
+priv enum FiberAction {
+    Dispatch
+    Park { deadline: bool }
+    WakeCurrent
+    WakeStale
+    AdvanceClock
+    ToggleMask
+    Interrupt
+    Kill
+    SafepointPoll
+    FinishOk
+    FinishDead
+}
+
+priv fn is_term(p: Phase) -> bool {
+    p == .Done || p == .Dead
+}
+
+priv fn init_obs() -> FiberStateObs {
+    FiberStateObs {
+        phase: .Ready
+        mutator: .Running
+        masked: false
+        has_deadline: false
+        pending_interrupt: false
+        pending_kill: false
+        wait_claimed: true
+        has_stale_gen: false
+        parks_left: 2u8
+    }
+}
+
+@derive(Copy)
+priv struct FiberModel {}
+
+impl verify.Model<FiberStateObs, FiberAction> for FiberModel {
+    fn init(_m: Self, mut out: Vec<FiberStateObs>) {
+        out.push(init_obs())
+    }
+
+    fn actions(_m: Self, s: FiberStateObs, mut out: Vec<FiberAction>) {
+        match s.phase {
+            .Ready => out.push(.Dispatch)
+            .Running => {
+                if s.parks_left > 0u8 {
+                    out.push(.Park { deadline: false })
+                    out.push(.Park { deadline: true })
+                }
+                out.push(.ToggleMask)
+                out.push(.FinishOk)
+                out.push(.FinishDead)
+            }
+            .Parked => {
+                out.push(.WakeCurrent)
+                if s.has_deadline { out.push(.AdvanceClock) }
+            }
+            .Done | .Dead => ()
+        }
+        if s.has_stale_gen { out.push(.WakeStale) }
+        out.push(.Interrupt)
+        out.push(.Kill)
+        out.push(.SafepointPoll)
+    }
+
+    fn step(_m: Self, s: FiberStateObs, a: FiberAction) -> Option<FiberStateObs> {
+        let nxt = s
+        match a {
+            .Dispatch => {
+                nxt.phase = .Running
+                nxt.mutator = .Running
+            }
+            .Park { deadline } => {
+                nxt.phase = .Parked
+                nxt.mutator = .BlockedSafe
+                nxt.wait_claimed = false
+                nxt.has_deadline = deadline
+                nxt.parks_left = s.parks_left - 1u8
+            }
+            .WakeCurrent | .AdvanceClock => {
+                nxt.phase = .Ready
+                nxt.wait_claimed = true
+                nxt.has_deadline = false
+                nxt.has_stale_gen = true
+            }
+            .WakeStale => ()
+            .ToggleMask => {
+                nxt.masked = !s.masked
+            }
+            .Interrupt => {
+                if !is_term(s.phase) {
+                    if !s.pending_kill { nxt.pending_interrupt = true }
+                    if s.phase == .Parked && !s.masked {
+                        nxt.phase = .Ready
+                        nxt.wait_claimed = true
+                        nxt.has_deadline = false
+                        nxt.has_stale_gen = true
+                    }
+                }
+            }
+            .Kill => {
+                if !is_term(s.phase) {
+                    nxt.pending_kill = true
+                    if s.phase == .Parked && !s.masked {
+                        nxt.phase = .Ready
+                        nxt.wait_claimed = true
+                        nxt.has_deadline = false
+                        nxt.has_stale_gen = true
+                    }
+                }
+            }
+            .SafepointPoll => ()
+            .FinishOk => {
+                nxt.phase = .Done
+                nxt.mutator = .BlockedSafe
+                nxt.wait_claimed = true
+                nxt.has_deadline = false
+            }
+            .FinishDead => {
+                nxt.phase = .Dead
+                nxt.mutator = .BlockedSafe
+                nxt.wait_claimed = true
+                nxt.has_deadline = false
+            }
+        }
+        .Some(nxt)
+    }
+
+    fn check(_m: Self, s: FiberStateObs, mut broken: Vec<verify.FailureId>) {
+        if is_term(s.phase) && s.mutator == .Running {
+            broken.push(verify.FailureId.invariant("fiber", .Custom("terminal_running_mutator")))
+        }
+        if s.phase == .Parked && s.mutator != .BlockedSafe {
+            broken.push(verify.FailureId.invariant("fiber", .Custom("parked_not_blocked_safe")))
+        }
+    }
+}
+
+impl verify.Named<FiberAction> for FiberModel {
+    fn action_name(_m: Self, a: FiberAction) -> str {
+        match a {
+            .Dispatch => "dispatch"
+            .Park { deadline } => if deadline { "park_deadline" } else { "park" }
+            .WakeCurrent => "wake_current"
+            .WakeStale => "wake_stale"
+            .AdvanceClock => "advance_clock"
+            .ToggleMask => "toggle_mask"
+            .Interrupt => "interrupt"
+            .Kill => "kill"
+            .SafepointPoll => "safepoint_poll"
+            .FinishOk => "finish_ok"
+            .FinishDead => "finish_dead"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TermPred { Terminal }
+
+@derive(Copy, Eq)
+priv enum FairLaw { Scheduler, Waker }
+
+impl verify.Temporal<FiberStateObs, FiberAction, TermPred, FairLaw> for FiberModel {
+    fn holds(_m: Self, _pred: TermPred, s: FiberStateObs) -> bool { is_term(s.phase) }
+    fn law(_m: Self, a: FiberAction) -> Option<FairLaw> {
+        match a {
+            .Dispatch | .FinishOk | .FinishDead => .Some(.Scheduler)
+            .WakeCurrent | .AdvanceClock => .Some(.Waker)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, fair: FairLaw) -> u8 {
+        match fair {
+            .Scheduler => 0
+            .Waker => 1
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<TermPred>>, mut fair: Vec<verify.Fairness<FairLaw>>) {
+        props.push(.Eventually { pred: .Terminal })
+        fair.push(.Weak { law: .Scheduler })
+        fair.push(.Weak { law: .Waker })
+    }
+}
+
+priv struct FiberDriver {
+    vm: jolt.vm.eval.Vm
+    slot: u32
+    fid: u64
+    cur_wait_gen: u64
+    stale_wait_gen: u64
+    has_stale: bool
+    parks_left: u8
+    corrupt_safepoint: bool
+}
+
+priv fn new_driver(corrupt_safepoint: bool) -> FiberDriver {
+    let vm = jolt.vm.eval.Vm.new()
+    let (slot, fid, _h) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+    vm.cur_fiber_slot = slot
+    FiberDriver {
+        vm: move vm
+        slot
+        fid
+        cur_wait_gen: 0
+        stale_wait_gen: 0
+        has_stale: false
+        parks_left: 2u8
+        corrupt_safepoint
+    }
+}
+
+impl verify.Sut<FiberStateObs, FiberAction> for FiberDriver {
+    fn reset(mut d: Self) {
+        d.vm = jolt.vm.eval.Vm.new()
+        let (slot, fid, _h) = jolt.vm.fiber.alloc_fiber_slot(mut d.vm, d.vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+        jolt.vm.fiber.enqueue_ready(mut d.vm, slot)
+        d.vm.cur_fiber_slot = slot
+        d.slot = slot
+        d.fid = fid
+        d.cur_wait_gen = 0
+        d.stale_wait_gen = 0
+        d.has_stale = false
+        d.parks_left = 2u8
+    }
+
+    fn apply(mut d: Self, a: FiberAction) fails { verify.Refused } {
+        let su = d.slot.to_u64()
+        let nil_v = jolt.vm.value.JVal.nil()
+        let was_term = jolt.vm.fiber.is_terminal_state(d.vm.fibers[su].state)
+        let was_parked = d.vm.fibers[su].state is .Parked
+        let was_unmasked = d.vm.fibers[su].mask_depth == 0u32
+        match a {
+            .Dispatch => {
+                let popped = jolt.vm.fiber.pop_ready(mut d.vm)
+                if popped != .Some(d.slot) { fail verify.Refused {} }
+                d.vm.cur_fiber_slot = d.slot
+                d.vm.fibers[su].state = .Running
+                d.vm.fibers[su].mutator_state = .Running
+            }
+            .Park { deadline } => {
+                let (_fid, wg) = jolt.vm.fiber.begin_park(mut d.vm, d.slot, 0u16, jolt.vm.value.NO_ID)
+                d.cur_wait_gen = wg
+                d.parks_left = d.parks_left - 1u8
+                if deadline {
+                    jolt.vm.fiber.set_park_deadline(mut d.vm, d.slot, 10u64, nil_v)
+                }
+            }
+            .WakeCurrent => {
+                let ok = jolt.vm.fiber.wake_fiber(mut d.vm, d.slot, d.fid, d.cur_wait_gen, nil_v, 0u16)
+                if !ok { fail verify.Refused {} }
+                d.stale_wait_gen = d.cur_wait_gen
+                d.has_stale = true
+            }
+            .WakeStale => {
+                let ok = jolt.vm.fiber.wake_fiber(mut d.vm, d.slot, d.fid, d.stale_wait_gen, nil_v, 0u16)
+                if ok { fail verify.Refused {} }
+            }
+            .AdvanceClock => {
+                jolt.vm.fiber.advance_clock_and_wake_deadlines(mut d.vm, 10u64)
+                d.stale_wait_gen = d.cur_wait_gen
+                d.has_stale = true
+            }
+            .ToggleMask => {
+                d.vm.fibers[su].mask_depth = if d.vm.fibers[su].mask_depth == 0u32 { 1u32 } else { 0u32 }
+            }
+            .Interrupt => {
+                let had_kill = d.vm.fibers[su].pending_kill.is_some()
+                let ret = jolt.vm.fiber.interrupt_fiber(mut d.vm, d.slot, jolt.vm.value.JVal.fixnum(1))
+                if ret == was_term { fail verify.Refused {} }
+                if had_kill && d.vm.fibers[su].pending_kill.is_none() { fail verify.Refused {} }
+                if !was_term && was_parked && was_unmasked {
+                    d.stale_wait_gen = d.cur_wait_gen
+                    d.has_stale = true
+                }
+            }
+            .Kill => {
+                let ret = jolt.vm.fiber.kill_fiber(mut d.vm, d.slot, jolt.vm.value.JVal.fixnum(2))
+                if ret == was_term { fail verify.Refused {} }
+                if !was_term && was_parked && was_unmasked {
+                    d.stale_wait_gen = d.cur_wait_gen
+                    d.has_stale = true
+                }
+            }
+            .SafepointPoll => {
+                jolt.vm.fiber.safepoint_poll(mut d.vm)
+                if d.corrupt_safepoint {
+                    d.vm.fibers[su].mutator_state = .Running
+                }
+            }
+            .FinishOk => {
+                jolt.vm.fiber.finish_fiber(mut d.vm, d.slot, false, jolt.vm.value.JVal.fixnum(42))
+            }
+            .FinishDead => {
+                jolt.vm.fiber.finish_fiber(mut d.vm, d.slot, true, jolt.vm.value.JVal.fixnum(99))
+            }
+        }
+        let st = d.vm.fibers[su].state
+        let ms = d.vm.fibers[su].mutator_state
+        let can_r = jolt.vm.fiber.can_resume_fiber(d.vm, d.slot)
+        if (jolt.vm.fiber.is_terminal_state(st) || (st is .Parked) || (ms is .BlockedSafe)) && can_r {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(d: Self) -> FiberStateObs {
+        let f = d.vm.fibers[d.slot.to_u64()]
+        let phase: Phase = match f.state {
+            .Ready => .Ready
+            .Running => .Running
+            .Parked => .Parked
+            .Done => .Done
+            .Dead => .Dead
+        }
+        let mutator: MutState = match f.mutator_state {
+            .Running => .Running
+            .AtSafepoint | .BlockedSafe | .NativeUnsafe => .BlockedSafe
+        }
+        FiberStateObs {
+            phase
+            mutator
+            masked: f.mask_depth > 0u32
+            has_deadline: f.has_deadline
+            pending_interrupt: f.pending_interrupt.is_some()
+            pending_kill: f.pending_kill.is_some()
+            wait_claimed: f.wait_claimed
+            has_stale_gen: d.has_stale
+            parks_left: d.parks_left
+        }
+    }
+}
+
+test "jolt_vm fiber lifecycle satisfies safety, conformance, liveness and detects faults" {
+    let spec = verify.spec<FiberModel, FiberStateObs, FiberAction>(FiberModel {})
+    let space = spec.explore(.{ name: "jolt_fiber_lifecycle", deadlock: true })
+    assert space.states_len() == 124
+    assert space.generated_edges() == 624
+    let drv = new_driver(false)
+    spec.conform(space, mut drv, .{ name: "jolt_fiber_conform" })
+    spec.liveness(space, .{ name: "jolt_fiber_liveness" })
+
+    // Verify dropping Scheduler or Waker fairness yields starvation lassos.
+    let props: Vec<verify.Property<TermPred>> = [.Eventually { pred: .Terminal }]
+    let no_sched: Vec<verify.Fairness<FairLaw>> = [.Weak { law: .Waker }]
+    let starved_sched = spec.try_liveness_of(space, props, no_sched, .{ name: "jolt_fiber_no_sched_fairness" })
+    verify.breaks("starved without scheduler fairness", starved_sched, kind: .Some(.Liveness)).assert_caught()
+
+    let no_waker: Vec<verify.Fairness<FairLaw>> = [.Weak { law: .Scheduler }]
+    let starved_waker = spec.try_liveness_of(space, props, no_waker, .{ name: "jolt_fiber_no_waker_fairness" })
+    verify.breaks("starved without waker fairness", starved_waker, kind: .Some(.Liveness)).assert_caught()
+
+    // Verify a buggy SafepointPoll that restores .Running on terminal/parked fibers is caught.
+    let bad_drv = new_driver(true)
+    let drift = spec.try_conform(space, mut bad_drv, .{ name: "jolt_fiber_corrupt_safepoint" })
+    verify.breaks("corrupt safepoint mutator state", drift, op: .Some("safepoint_poll"), kind: .Some(.ConformDrift)).assert_caught()
+}

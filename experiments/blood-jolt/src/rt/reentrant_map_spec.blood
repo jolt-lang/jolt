@@ -1,0 +1,551 @@
+namespace jolt.rt.reentrant_map_spec
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SlotVal { Absent, NilVal, OldVal, NewVal, OuterVal }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RetVal { Absent, NilVal, OldVal, NewVal, OuterVal, BoolTrue, BoolFalse }
+
+@derive(Copy, Eq, Show)
+priv enum Hook { None, HashClearReinsert, EqClearOnly, EqClearReinsert }
+
+@derive(Copy, Eq, Hash)
+priv struct MapObs {
+    allocated: bool
+    val: SlotVal
+    size: u8
+    last_ret: RetVal
+    last_hashed: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum MapAction {
+    SeedOld
+    SeedNil
+    Put(Hook)
+    PutIfAbsent(Hook)
+    Replace2(Hook)
+    Replace3 { expect_old: bool, hook: Hook }
+    Remove(Hook)
+    Get
+    Clear
+}
+
+priv fn slot_to_ret(v: SlotVal) -> RetVal {
+    match v {
+        .Absent => .NilVal
+        .NilVal => .NilVal
+        .OldVal => .OldVal
+        .NewVal => .NewVal
+        .OuterVal => .OuterVal
+    }
+}
+
+priv fn init_obs() -> MapObs {
+    MapObs { allocated: false, val: .Absent, size: 0u8, last_ret: .Absent, last_hashed: false }
+}
+
+@derive(Copy)
+priv struct ReentrantMapModel {
+    supports_conc_ops: bool
+}
+
+impl verify.Model<MapObs, MapAction> for ReentrantMapModel {
+    fn init(_m: Self, mut out: Vec<MapObs>) {
+        out.push(init_obs())
+    }
+
+    fn actions(m: Self, s: MapObs, mut out: Vec<MapAction>) {
+        out.push(.Get)
+        out.push(.Clear)
+        out.push(.Put(.None))
+        out.push(.Remove(.None))
+        if s.val == .Absent {
+            out.push(.SeedOld)
+            out.push(.SeedNil)
+        }
+        if m.supports_conc_ops {
+            out.push(.PutIfAbsent(.None))
+            out.push(.Replace2(.None))
+            out.push(.Replace3 { expect_old: true, hook: .None })
+            out.push(.Replace3 { expect_old: false, hook: .None })
+        }
+        if s.val != .Absent {
+            out.push(.Put(.HashClearReinsert))
+            out.push(.Put(.EqClearOnly))
+            out.push(.Put(.EqClearReinsert))
+            out.push(.Remove(.HashClearReinsert))
+            out.push(.Remove(.EqClearOnly))
+            out.push(.Remove(.EqClearReinsert))
+            if m.supports_conc_ops {
+                out.push(.PutIfAbsent(.HashClearReinsert))
+                out.push(.PutIfAbsent(.EqClearOnly))
+                out.push(.PutIfAbsent(.EqClearReinsert))
+                out.push(.Replace2(.EqClearOnly))
+                out.push(.Replace2(.EqClearReinsert))
+                out.push(.Replace3 { expect_old: true, hook: .EqClearOnly })
+                out.push(.Replace3 { expect_old: true, hook: .EqClearReinsert })
+                out.push(.Replace3 { expect_old: false, hook: .EqClearReinsert })
+            }
+        }
+    }
+
+    fn step(_m: Self, s: MapObs, a: MapAction) -> Option<MapObs> {
+        let nxt = s
+        match a {
+            .SeedOld => {
+                nxt.allocated = true
+                nxt.val = .OldVal
+                nxt.size = 1u8
+                nxt.last_ret = .NilVal
+                nxt.last_hashed = true
+            }
+            .SeedNil => {
+                nxt.allocated = true
+                nxt.val = .NilVal
+                nxt.size = 1u8
+                nxt.last_ret = .NilVal
+                nxt.last_hashed = true
+            }
+            .Clear => {
+                nxt.val = .Absent
+                nxt.size = 0u8
+                nxt.last_ret = .NilVal
+                nxt.last_hashed = false
+            }
+            .Get => {
+                nxt.last_ret = slot_to_ret(s.val)
+                nxt.last_hashed = s.allocated
+            }
+            .Put(hook) => {
+                nxt.allocated = true
+                nxt.last_hashed = true
+                match hook {
+                    .None => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        nxt.val = .OuterVal
+                        nxt.size = 1u8
+                    }
+                    .HashClearReinsert => {
+                        nxt.last_ret = .NewVal
+                        nxt.val = .OuterVal
+                        nxt.size = 1u8
+                    }
+                    .EqClearOnly => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        nxt.val = .Absent
+                        nxt.size = 0u8
+                    }
+                    .EqClearReinsert => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        nxt.val = .NewVal
+                        nxt.size = 1u8
+                    }
+                }
+            }
+            .PutIfAbsent(hook) => {
+                nxt.allocated = true
+                nxt.last_hashed = true
+                match hook {
+                    .None => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        if s.val == .Absent || s.val == .NilVal {
+                            nxt.val = .OuterVal
+                            nxt.size = 1u8
+                        }
+                    }
+                    .HashClearReinsert => {
+                        nxt.last_ret = .NewVal
+                        nxt.val = .NewVal
+                        nxt.size = 1u8
+                    }
+                    .EqClearOnly => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        nxt.val = .Absent
+                        nxt.size = 0u8
+                    }
+                    .EqClearReinsert => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        nxt.val = .NewVal
+                        nxt.size = 1u8
+                    }
+                }
+            }
+            .Replace2(hook) => {
+                nxt.last_hashed = s.allocated
+                match hook {
+                    .None => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        if s.val != .Absent {
+                            nxt.val = .OuterVal
+                            nxt.size = 1u8
+                        }
+                    }
+                    .HashClearReinsert => {
+                        nxt.last_ret = .NewVal
+                        nxt.val = .OuterVal
+                        nxt.size = 1u8
+                    }
+                    .EqClearOnly => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        nxt.val = .Absent
+                        nxt.size = 0u8
+                    }
+                    .EqClearReinsert => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        nxt.val = .NewVal
+                        nxt.size = 1u8
+                    }
+                }
+            }
+            .Replace3 { expect_old, hook } => {
+                nxt.last_hashed = s.allocated
+                let matched = (expect_old && s.val == .OldVal) || (!expect_old && s.val == .NewVal)
+                match hook {
+                    .None => {
+                        nxt.last_ret = if matched { .BoolTrue } else { .BoolFalse }
+                        if matched {
+                            nxt.val = .OuterVal
+                            nxt.size = 1u8
+                        }
+                    }
+                    .HashClearReinsert => {
+                        nxt.last_ret = if !expect_old { .BoolTrue } else { .BoolFalse }
+                        nxt.val = if !expect_old { .OuterVal } else { .NewVal }
+                        nxt.size = 1u8
+                    }
+                    .EqClearOnly => {
+                        nxt.last_ret = if matched { .BoolTrue } else { .BoolFalse }
+                        nxt.val = .Absent
+                        nxt.size = 0u8
+                    }
+                    .EqClearReinsert => {
+                        nxt.last_ret = if matched { .BoolTrue } else { .BoolFalse }
+                        nxt.val = .NewVal
+                        nxt.size = 1u8
+                    }
+                }
+            }
+            .Remove(hook) => {
+                // JDK 25 HashMap/LinkedHashMap.remove hashes the key without allocating table.
+                // Only HashClearReinsert allocates because its hook executes `.put`.
+                if hook == .HashClearReinsert { nxt.allocated = true }
+                nxt.last_hashed = true
+                match hook {
+                    .None => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        nxt.val = .Absent
+                        nxt.size = 0u8
+                    }
+                    .HashClearReinsert => {
+                        nxt.last_ret = .NewVal
+                        nxt.val = .Absent
+                        nxt.size = 0u8
+                    }
+                    .EqClearOnly => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        nxt.val = .Absent
+                        nxt.size = 0u8
+                    }
+                    .EqClearReinsert => {
+                        nxt.last_ret = slot_to_ret(s.val)
+                        nxt.val = .NewVal
+                        nxt.size = 1u8
+                    }
+                }
+            }
+        }
+        .Some(nxt)
+    }
+
+    fn check(_m: Self, s: MapObs, mut broken: Vec<verify.FailureId>) {
+        if s.size > 1u8 {
+            broken.push(verify.FailureId.invariant("map", .Custom("duplicate_key")))
+        }
+        if (s.size == 0u8) != (s.val == .Absent) {
+            broken.push(verify.FailureId.invariant("map", .Custom("size_val_mismatch")))
+        }
+    }
+}
+
+impl verify.Named<MapAction> for ReentrantMapModel {
+    fn action_name(_m: Self, a: MapAction) -> str {
+        match a {
+            .SeedOld => "seed_old"
+            .SeedNil => "seed_nil"
+            .Put(h) => "put_$h"
+            .PutIfAbsent(h) => "putIfAbsent_$h"
+            .Replace2(h) => "replace2_$h"
+            .Replace3 { expect_old, hook } => "replace3_${expect_old}_$hook"
+            .Remove(h) => "remove_$h"
+            .Get => "get"
+            .Clear => "clear"
+        }
+    }
+}
+
+priv fn decode_slot(vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> SlotVal {
+    if v.is_nil() { return .NilVal }
+    if v.is_keyword() {
+        let nm = vm.heap.intern.keywords.entries[v.as_keyword_id().to_u64()].name
+        if nm == "old" { return .OldVal }
+        if nm == "new" { return .NewVal }
+        if nm == "outer" { return .OuterVal }
+    }
+    .Absent
+}
+
+priv fn decode_ret(vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> RetVal {
+    if v.is_nil() { return .NilVal }
+    if v.is_bool() { return if v.as_bool() { .BoolTrue } else { .BoolFalse } }
+    if v.is_keyword() {
+        let nm = vm.heap.intern.keywords.entries[v.as_keyword_id().to_u64()].name
+        if nm == "old" { return .OldVal }
+        if nm == "new" { return .NewVal }
+        if nm == "outer" { return .OuterVal }
+    }
+    .Absent
+}
+
+priv struct JvmMapDriver {
+    vm: jolt.vm.eval.Vm
+    rt: jolt.rt.core_natives.RuntimeHost
+    is_lhm: bool
+    cur_map: jolt.vm.value.JVal
+    fn_new_hm: jolt.vm.value.JVal
+    fn_new_lhm: jolt.vm.value.JVal
+    fn_step: jolt.vm.value.JVal
+    last_ret: RetVal
+    last_hashed: bool
+}
+
+priv fn hook_code(h: Hook) -> i64 {
+    match h {
+        .None => 0
+        .HashClearReinsert => 1
+        .EqClearOnly => 2
+        .EqClearReinsert => 3
+    }
+}
+
+priv fn eval_clj(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, src: str) -> jolt.vm.value.JVal {
+    let sv = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]) {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = jolt.vm.eval.throwable_message(vm.heap, e)
+            assert false
+            jolt.vm.value.JVal.nil()
+        }
+    }
+}
+
+priv fn new_jvm_map_driver(is_lhm: bool) -> JvmMapDriver {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    let fn_new_hm = eval_clj(mut vm, mut rt, "(fn [] (java.util.HashMap.))")
+    let fn_new_lhm = eval_clj(mut vm, mut rt, "(fn [] (java.util.LinkedHashMap.))")
+    let src = """
+(fn [m op hcode expect-old]
+  (cond
+    (= op 0) (.clear m)
+    (= op 1) (let [k (lazy-seq [[1]])
+                   r (.get m k)]
+               [r (realized? k)])
+    (= op 7) (let [k (lazy-seq [[1]])
+                   r (.put m k :old)]
+               [r (realized? k)])
+    (= op 8) (let [k (lazy-seq [[1]])
+                   r (.put m k nil)]
+               [r (realized? k)])
+    :else
+    (let [k (cond
+              (= hcode 1) (lazy-seq (do (.clear m) (.put m [[1]] :new) [[1]]))
+              (= hcode 0) (lazy-seq [[1]])
+              :else [[1]])]
+      (when (and (or (= hcode 2) (= hcode 3)) (> (.size m) 0))
+        (let [old-v (.get m [[1]])
+              mk (java.util.ArrayList. [[1]])]
+          (.clear m)
+          (.put m mk old-v)
+          (.set mk 0 (lazy-seq (do (.clear m)
+                                   (.set mk 0 [1])
+                                   (when (= hcode 3) (.put m mk :new))
+                                   [1])))))
+      (let [r (cond
+                (= op 2) (.put m k :outer)
+                (= op 3) (.putIfAbsent m k :outer)
+                (= op 4) (.replace m k :outer)
+                (= op 5) (.replace m k (if expect-old :old :new) :outer)
+                (= op 6) (.remove m k)
+                :else nil)]
+        [r (if (or (= hcode 2) (= hcode 3)) true (realized? k))]))))
+"""
+    let fn_step = eval_clj(mut vm, mut rt, src)
+    // Root helper closures in user vars so GC cannot collect them.
+    let _ = eval_clj(mut vm, mut rt, "(def __spec_keep [])")
+    let keep_id = jolt.vm.var_ns.find_var(vm.env, "user", "__spec_keep") ?? 0u32
+    jolt.vm.var_ns.set_var_root(mut vm.env, keep_id, jolt.vm.ops.vec_from_slice(mut vm.heap, [fn_new_hm, fn_new_lhm, fn_step]))
+    let cur_map = jolt.rt.core_natives.call_with_host(mut vm, mut rt, if is_lhm { fn_new_lhm } else { fn_new_hm }, []).ok() ?? jolt.vm.value.JVal.nil()
+    JvmMapDriver {
+        vm: move vm
+        rt: move rt
+        is_lhm
+        cur_map
+        fn_new_hm
+        fn_new_lhm
+        fn_step
+        last_ret: .Absent
+        last_hashed: false
+    }
+}
+
+impl verify.Sut<MapObs, MapAction> for JvmMapDriver {
+    fn reset(mut d: Self) {
+        let ctor = if d.is_lhm { d.fn_new_lhm } else { d.fn_new_hm }
+        d.cur_map = jolt.rt.core_natives.call_with_host(mut d.vm, mut d.rt, ctor, []).ok() ?? jolt.vm.value.JVal.nil()
+        d.last_ret = .Absent
+        d.last_hashed = false
+    }
+
+    fn apply(mut d: Self, a: MapAction) fails { verify.Refused } {
+        let (op, hc, eo): (i64, i64, bool) = match a {
+            .Clear => (0, 0, false)
+            .Get => (1, 0, false)
+            .Put(h) => (2, hook_code(h), false)
+            .PutIfAbsent(h) => (3, hook_code(h), false)
+            .Replace2(h) => (4, hook_code(h), false)
+            .Replace3 { expect_old, hook } => (5, hook_code(hook), expect_old)
+            .Remove(h) => (6, hook_code(h), false)
+            .SeedOld => (7, 0, false)
+            .SeedNil => (8, 0, false)
+        }
+        let args: [jolt.vm.value.JVal; 4] = [
+            d.cur_map,
+            jolt.vm.value.JVal.fixnum(op),
+            jolt.vm.value.JVal.fixnum(hc),
+            jolt.vm.value.JVal.bool_val(eo)
+        ]
+        let res = match jolt.rt.core_natives.call_with_host(mut d.vm, mut d.rt, d.fn_step, args) {
+            .Ok(v) => v
+            .Err(_) => { fail verify.Refused {} }
+        }
+        if op == 0 {
+            d.last_ret = .NilVal
+            d.last_hashed = false
+        } else {
+            let rv = jolt.vm.ops.coll_nth(d.vm.heap, res, 0u32).ok() ?? jolt.vm.value.JVal.nil()
+            let hv = jolt.vm.ops.coll_nth(d.vm.heap, res, 1u32).ok() ?? jolt.vm.value.JVal.false_val()
+            d.last_ret = decode_ret(d.vm, rv)
+            d.last_hashed = jolt.vm.value.is_truthy(hv)
+        }
+    }
+
+    fn observe(d: Self) -> MapObs {
+        let allocated = if d.is_lhm {
+            match jolt.rt.jvm_nio_util.get_jvm_obj(d.vm.heap, d.cur_map) {
+                .Some((_, _, pidx)) => d.rt.jvm.linked_hash_maps[pidx.to_u64()].table_allocated
+                .None => false
+            }
+        } else {
+            match jolt.rt.jvm_nio_util.hash_map_get_idx(d.vm.heap, d.rt.jvm, d.cur_map) {
+                .Ok(u) => d.rt.jvm.hash_maps[u].table_allocated
+                .Err(_) => false
+            }
+        }
+        let sz: u64 = if d.is_lhm {
+            match jolt.rt.jvm_nio_util.get_jvm_obj(d.vm.heap, d.cur_map) {
+                .Some((_, _, pidx)) => d.rt.jvm.linked_hash_maps[pidx.to_u64()].entries.len()
+                .None => 0u64
+            }
+        } else {
+            match jolt.rt.jvm_nio_util.hash_map_get_idx(d.vm.heap, d.rt.jvm, d.cur_map) {
+                .Ok(u) => d.rt.jvm.hash_maps[u].count.to_u64()
+                .Err(_) => 0u64
+            }
+        }
+        let val: SlotVal = if sz == 0u64 {
+            .Absent
+        } else if d.is_lhm {
+            match jolt.rt.jvm_nio_util.get_jvm_obj(d.vm.heap, d.cur_map) {
+                .Some((_, _, pidx)) => decode_slot(d.vm, d.rt.jvm.linked_hash_maps[pidx.to_u64()].entries[0].val)
+                .None => .Absent
+            }
+        } else {
+            let found: SlotVal = .Absent
+            match jolt.rt.jvm_nio_util.hash_map_get_idx(d.vm.heap, d.rt.jvm, d.cur_map) {
+                .Ok(u) => {
+                    for bucket in d.rt.jvm.hash_maps[u].buckets {
+                        for e in bucket {
+                            found = decode_slot(d.vm, e.val)
+                        }
+                    }
+                }
+                .Err(_) => ()
+            }
+            found
+        }
+        MapObs {
+            allocated
+            val
+            size: sz.to_u8()
+            last_ret: d.last_ret
+            last_hashed: d.last_hashed
+        }
+    }
+}
+
+// Negative mutation driver modeling the pre-#4p detached-entry fallthrough bug.
+@derive(Copy)
+priv struct BrokenDetachedDriver {
+    obs: MapObs
+}
+
+impl verify.Sut<MapObs, MapAction> for BrokenDetachedDriver {
+    fn reset(mut d: Self) {
+        d.obs = init_obs()
+    }
+    fn apply(mut d: Self, a: MapAction) fails { verify.Refused } {
+        let model = ReentrantMapModel { supports_conc_ops: true }
+        let .Some(nxt) = verify.Model.step(model, d.obs, a) else { fail verify.Refused {} }
+        d.obs = nxt
+        if a == .Put(.EqClearReinsert) {
+            // Bug: falls through to insert after detached match, duplicating the key.
+            d.obs.size = 2u8
+            d.obs.val = .OuterVal
+        }
+    }
+    fn observe(d: Self) -> MapObs { d.obs }
+}
+
+test "jolt_rt HashMap and LinkedHashMap conform to reentrant entry-identity model" {
+    let hm_model = ReentrantMapModel { supports_conc_ops: true }
+    let hm_spec = verify.spec<ReentrantMapModel, MapObs, MapAction>(hm_model)
+    let hm_space = hm_spec.explore(.{ name: "jolt_hashmap_reentrant", deadlock: true })
+    assert hm_space.states_len() == 28
+    assert hm_space.generated_edges() == 484
+    let hm_drv = new_jvm_map_driver(false)
+    hm_spec.conform(hm_space, mut hm_drv, .{ name: "jolt_hashmap_reentrant_conform" })
+
+    let lhm_model = ReentrantMapModel { supports_conc_ops: false }
+    let lhm_spec = verify.spec<ReentrantMapModel, MapObs, MapAction>(lhm_model)
+    let lhm_space = lhm_spec.explore(.{ name: "jolt_linked_hashmap_reentrant", deadlock: true })
+    assert lhm_space.states_len() == 19
+    assert lhm_space.generated_edges() == 158
+    let lhm_drv = new_jvm_map_driver(true)
+    lhm_spec.conform(lhm_space, mut lhm_drv, .{ name: "jolt_linked_hashmap_reentrant_conform" })
+
+    // Verify LinkedHashMap.reversed() preserves table_allocated after put + clear.
+    let rev_ok = eval_clj(mut lhm_drv.vm, mut lhm_drv.rt, "(= [nil true] (let [m (java.util.LinkedHashMap.) k (lazy-seq [1])] (.put m :z 0) (.clear m) [(.get (.reversed m) k) (realized? k)]))")
+    assert jolt.vm.value.is_truthy(rev_ok)
+
+    // Verify HashSet detached-entry behavior for add and remove under EqClearOnly and EqClearReinsert.
+    let hs_ok = eval_clj(mut hm_drv.vm, mut hm_drv.rt, "(and (= [false 0] (let [s (java.util.HashSet.) k (java.util.ArrayList. [[1]])] (.add s k) (.set k 0 (lazy-seq (do (.clear s) (.set k 0 [1]) [1]))) [(.add s [[1]]) (.size s)])) (= [false 1] (let [s (java.util.HashSet.) k (java.util.ArrayList. [[1]])] (.add s k) (.set k 0 (lazy-seq (do (.clear s) (.set k 0 [1]) (.add s k) [1]))) [(.add s [[1]]) (.size s)])) (= [true 0] (let [s (java.util.HashSet.) k (java.util.ArrayList. [[1]])] (.add s k) (.set k 0 (lazy-seq (do (.clear s) (.set k 0 [1]) [1]))) [(.remove s [[1]]) (.size s)])) (= [true 1] (let [s (java.util.HashSet.) k (java.util.ArrayList. [[1]])] (.add s k) (.set k 0 (lazy-seq (do (.clear s) (.set k 0 [1]) (.add s k) [1]))) [(.remove s [[1]]) (.size s)])))")
+    assert jolt.vm.value.is_truthy(hs_ok)
+
+    // Verify negative mutation (pre-#4p detached fallthrough creating size=2) is caught.
+    let bad = BrokenDetachedDriver { obs: init_obs() }
+    let drift = hm_spec.try_conform(hm_space, mut bad, .{ name: "jolt_broken_detached_fallthrough" })
+    verify.breaks("detached fallthrough creates duplicate key", drift, kind: .Some(.ConformDrift)).assert_caught()
+}

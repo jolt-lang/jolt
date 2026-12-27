@@ -1,0 +1,169 @@
+namespace jolt.vm.spine_property_tests
+
+// A flat vector of immediate values is the oracle. No VM traversal builds it.
+priv fn finite_spine(mut t: std.Tape) -> bool {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil = jolt.vm.value.JVal.nil()
+    let lengths = [0u64, 1, 2, 31, 32, 33, 63, 64, 65]
+    let n = lengths[t.pick(lengths.len())]
+    let start = t.pick(19).to_i64() - 9
+    let steps = [1i64, -1, 3, -3]
+    let step = steps[t.pick(steps.len())]
+    let cut = if step > 0 { 1i64 } else { -1i64 }
+    let end = if n == 0 { start } else { start + (n.to_i64() - 1) * step + cut }
+    let root = jolt.vm.heap.alloc_obj(mut heap, .Range {
+        start: jolt.vm.value.JVal.fixnum(start), end: jolt.vm.value.JVal.fixnum(end),
+        step: jolt.vm.value.JVal.fixnum(step), is_long: true,
+        cur_i64: start, end_i64: end, step_i64: step, meta: nil
+    })
+    let expected: Vec<jolt.vm.value.JVal> = []
+    // Add one logical item at a time. The first chunk cell is deliberately hidden.
+    let prefix = t.pick(9)
+    for i in 0..prefix { expected.push(jolt.vm.value.JVal.fixnum(500 + i.to_i64())) }
+    for i in 0..n { expected.push(jolt.vm.value.JVal.fixnum(start + i.to_i64() * step)) }
+    for i in 0..prefix {
+        let value = expected[prefix - 1 - i]
+        if t.pick(2) == 0 {
+            root = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: value, more: root, meta: nil })
+        } else {
+            root = jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq {
+                chunk: [jolt.vm.value.JVal.fixnum(-999), value], offset: 1u32, more: root, meta: nil
+            })
+        }
+        if t.bool() {
+            root = jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk: nil, seq_val: root, realized: true, meta: nil })
+        }
+    }
+    t.show("shape", "prefix=$prefix start=$start end=$end step=$step")
+    if jolt.vm.ops.coll_count_checked(heap, root) != .Ok(expected.len().to_u32()) {
+        t.show("failure", "count")
+        return false
+    }
+    if jolt.vm.ops.seq_to_vec_alloc(mut heap, root) != expected {
+        t.show("failure", "materialization")
+        return false
+    }
+    for i in 0..expected.len() {
+        if jolt.vm.ops.coll_nth_alloc(mut heap, root, i.to_u32()) != .Ok(expected[i]) {
+            t.show("failure", "nth $i")
+            return false
+        }
+    }
+    jolt.vm.ops.coll_nth_alloc(mut heap, root, expected.len().to_u32()) == .Err("IndexOutOfBoundsException")
+}
+
+test "jolt_vm mixed seq spines agree with a flat reference" {
+    verify.property(name: "jolt_spine", seed: 413, trials: 512) { mut t => finite_spine(mut t) }
+}
+
+// No cells produce values. Give each lasso a finite stem, then link its last
+// realized thunk to the first node of the cycle. Never materialize a cycle.
+test "jolt_vm empty realized lazy cycles terminate with no phantom items" {
+    for stem in 0..4 {
+        for period in 1..=4 {
+            let heap = jolt.vm.heap.Heap.new()
+            let nil = jolt.vm.value.JVal.nil()
+            let nodes: Vec<jolt.vm.value.JVal> = []
+            for _ in 0..(stem + period) {
+                nodes.push(jolt.vm.heap.alloc_obj(mut heap, .LazySeq {
+                    thunk: nil, seq_val: nil, realized: true, meta: nil
+                }))
+            }
+            for i in 0..nodes.len() {
+                let next = if i + 1 == nodes.len() { stem } else { i + 1 }
+                heap.objs[nodes[i].as_obj_id().to_u64()].obj = .LazySeq {
+                    thunk: nil, seq_val: nodes[next], realized: true, meta: nil
+                }
+            }
+            let head = nodes[0]
+            assert jolt.vm.ops.coll_count_checked(heap, head) == .Ok(0u32)
+            assert jolt.vm.ops.seq_first(mut heap, head).is_nil()
+            assert jolt.vm.ops.coll_nth_alloc(mut heap, head, 0u32) == .Err("IndexOutOfBoundsException")
+            assert jolt.rt.print_read.str_val(heap, head) == "()"
+            assert jolt.rt.print_read.pr_str(heap, head) == "()"
+        }
+    }
+}
+
+priv fn productive_cycle_nth(mut t: std.Tape) -> bool {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil = jolt.vm.value.JVal.nil()
+    let stem_len = t.pick(5)
+    let cycle_items_len = t.pick(4) + 1
+    let stem_vals: Vec<jolt.vm.value.JVal> = []
+    for i in 0..stem_len {
+        stem_vals.push(jolt.vm.value.JVal.fixnum(100 + i.to_i64()))
+    }
+    let cycle_vals: Vec<jolt.vm.value.JVal> = []
+    for i in 0..cycle_items_len {
+        cycle_vals.push(jolt.vm.value.JVal.fixnum(200 + i.to_i64()))
+    }
+    let cycle_head = jolt.vm.heap.alloc_obj(mut heap, .LazySeq {
+        thunk: nil, seq_val: nil, realized: true, meta: nil
+    })
+    let cur = cycle_head
+    let i = cycle_items_len
+    while i > 0 {
+        i -= 1
+        let val = cycle_vals[i]
+        if t.pick(2) == 0 {
+            cur = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: val, more: cur, meta: nil })
+        } else {
+            cur = jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq {
+                chunk: [jolt.vm.value.JVal.fixnum(-777), val], offset: 1u32, more: cur, meta: nil
+            })
+        }
+        let wraps = t.pick(3)
+        for _ in 0..wraps {
+            cur = jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk: nil, seq_val: cur, realized: true, meta: nil })
+        }
+    }
+    heap.objs[cycle_head.as_obj_id().to_u64()].obj = .LazySeq {
+        thunk: nil, seq_val: cur, realized: true, meta: nil
+    }
+    let head = cycle_head
+    let s = stem_len
+    while s > 0 {
+        s -= 1
+        let val = stem_vals[s]
+        if t.pick(2) == 0 {
+            head = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: val, more: head, meta: nil })
+        } else {
+            head = jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq {
+                chunk: [jolt.vm.value.JVal.fixnum(-888), val], offset: 1u32, more: head, meta: nil
+            })
+        }
+        if t.bool() {
+            head = jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk: nil, seq_val: head, realized: true, meta: nil })
+        }
+    }
+    t.show("shape", "stem=$stem_len cycle=$cycle_items_len")
+    for k in 0..24u64 {
+        let exp = if k < stem_len {
+            stem_vals[k]
+        } else {
+            cycle_vals[(k - stem_len) % cycle_items_len]
+        }
+        if jolt.vm.ops.coll_nth(heap, head, k.to_u32()) != .Ok(exp) {
+            t.show("failure", "coll_nth $k")
+            return false
+        }
+        if jolt.vm.ops.coll_nth_alloc(mut heap, head, k.to_u32()) != .Ok(exp) {
+            t.show("failure", "coll_nth_alloc $k")
+            return false
+        }
+    }
+    let opts = jolt.rt.print_read.PrintOpts {
+        readably: true, print_meta: false, print_length: .Some(8u64), print_level: .None, dup: false
+    }
+    let printed = jolt.rt.print_read.pr_str_opts(heap, head, opts)
+    if !printed.contains("...") {
+        t.show("failure", "pr_str_opts=$printed")
+        return false
+    }
+    true
+}
+
+test "jolt_vm productive lazy cycles satisfy finite nth without false OOB" {
+    verify.property(name: "jolt_productive_cycle_nth", seed: 709, trials: 256) { mut t => productive_cycle_nth(mut t) }
+}

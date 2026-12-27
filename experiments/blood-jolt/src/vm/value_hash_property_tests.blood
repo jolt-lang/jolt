@@ -1,0 +1,351 @@
+namespace jolt.vm.value_hash_property_tests
+
+priv fn pick_u64(mut t: std.Tape) -> u64 {
+    let hi = t.pick(0x1_0000_0000u64)
+    let lo = t.pick(0x1_0000_0000u64)
+    (hi << 32u64) | lo
+}
+
+@overflow(wrap)
+priv fn check_jval_nanbox(mut t: std.Tape) -> bool {
+    // 1. Nil and Bool constructors + truthiness.
+    let nil_v = jolt.vm.value.JVal.nil()
+    let f_v = jolt.vm.value.JVal.bool_val(false)
+    let t_v = jolt.vm.value.JVal.bool_val(true)
+    if !jolt.vm.value.valid_encoding(nil_v) || !jolt.vm.value.is_falsy(nil_v) || jolt.vm.value.is_truthy(nil_v) {
+        return false
+    }
+    if !jolt.vm.value.valid_encoding(f_v) || !jolt.vm.value.is_falsy(f_v) || jolt.vm.value.is_truthy(f_v) {
+        return false
+    }
+    if !jolt.vm.value.valid_encoding(t_v) || jolt.vm.value.is_falsy(t_v) || !jolt.vm.value.is_truthy(t_v) {
+        return false
+    }
+
+    // 2. Fixnum round-trip (edges + random 48-bit signed).
+    let fx_choices: [i64; 6] = [
+        jolt.vm.value.FIXNUM_MIN,
+        jolt.vm.value.FIXNUM_MIN + 1,
+        -1, 0, 1,
+        jolt.vm.value.FIXNUM_MAX
+    ]
+    let fx: i64 = if t.pick(4) == 0 {
+        fx_choices[t.pick(6)]
+    } else {
+        let raw = pick_u64(mut t) & jolt.vm.value.FIXNUM_PAYLOAD_MASK
+        ((raw << 16u64).to_i64()) >> 16i64
+    }
+    if !jolt.vm.value.fits_fixnum(fx) { return false }
+    let fv = jolt.vm.value.JVal.fixnum(fx)
+    if !jolt.vm.value.valid_encoding(fv) || !fv.is_fixnum() || fv.as_fixnum() != fx { return false }
+    if jolt.vm.value.val_tag(fv) != .Fixnum || !jolt.vm.value.is_truthy(fv) { return false }
+
+    // 3. Inline f64 bits (below TAG_NAN_BOX_MIN) and colliding NaN guard.
+    let dbits = pick_u64(mut t)
+    if jolt.vm.value.is_inline_f64_bits(dbits) {
+        let dv = jolt.vm.value.JVal.from_inline_f64_bits(dbits)
+        if !jolt.vm.value.valid_encoding(dv) || !dv.is_inline_double() || dv.as_inline_f64_bits() != dbits {
+            return false
+        }
+        if jolt.vm.value.val_tag(dv) != .Double || !jolt.vm.value.is_truthy(dv) { return false }
+    } else if dbits < jolt.vm.value.TAG_NAN_BOX_MIN {
+        return false
+    }
+
+    // 4. Float32 preserves all 32-bit payloads (including NaNs and -0.0).
+    let f32bits = t.pick(0x1_0000_0000u64).to_u32()
+    let f32v = jolt.vm.value.JVal.float32_bits(f32bits)
+    if !jolt.vm.value.valid_encoding(f32v) || !f32v.is_float32() || f32v.as_float32_bits() != f32bits {
+        return false
+    }
+    if jolt.vm.value.val_tag(f32v) != .Float32 || !jolt.vm.value.is_truthy(f32v) { return false }
+
+    // 5. Char Unicode scalar range.
+    let cp = t.pick(jolt.vm.value.UNICODE_MAX_SCALAR.to_u64() + 1u64).to_u32()
+    let cv = jolt.vm.value.JVal.char_val(cp)
+    if !jolt.vm.value.valid_encoding(cv) || !cv.is_char() || cv.as_char() != cp { return false }
+    if jolt.vm.value.val_tag(cv) != .Char || !jolt.vm.value.is_truthy(cv) { return false }
+
+    // 6. ID-tagged immediates & pointers (excluding NO_ID).
+    let id = t.pick(jolt.vm.value.NO_ID.to_u64()).to_u32()
+    let kv = jolt.vm.value.JVal.keyword_id(id)
+    let sv = jolt.vm.value.JVal.sym_spelling_id(id)
+    let clv = jolt.vm.value.JVal.class_id(id)
+    let vv = jolt.vm.value.JVal.var_id(id)
+    let hv = jolt.vm.value.JVal.host_fn_id(id)
+    let stv = jolt.vm.value.JVal.string_id(id)
+    let ov = jolt.vm.value.JVal.obj_id(id)
+    if !jolt.vm.value.valid_encoding(kv) || kv.as_keyword_id() != id || jolt.vm.value.val_tag(kv) != .Keyword { return false }
+    if !jolt.vm.value.valid_encoding(sv) || sv.as_sym_spelling_id() != id || jolt.vm.value.val_tag(sv) != .SymSpelling { return false }
+    if !jolt.vm.value.valid_encoding(clv) || clv.as_class_id() != id || jolt.vm.value.val_tag(clv) != .Class { return false }
+    if !jolt.vm.value.valid_encoding(vv) || vv.as_var_id() != id || jolt.vm.value.val_tag(vv) != .Var { return false }
+    if !jolt.vm.value.valid_encoding(hv) || hv.as_host_fn_id() != id || jolt.vm.value.val_tag(hv) != .HostFn { return false }
+    if !jolt.vm.value.valid_encoding(stv) || stv.as_string_id() != id || jolt.vm.value.val_tag(stv) != .String { return false }
+    if !jolt.vm.value.valid_encoding(ov) || ov.as_obj_id() != id || jolt.vm.value.val_tag(ov) != .Obj { return false }
+
+    // 7. Sentinels.
+    let sc = t.pick(jolt.vm.value.SENTINEL_MAX.to_u64() + 1u64).to_u32()
+    let senv = jolt.vm.value.JVal.sentinel(sc)
+    if !jolt.vm.value.valid_encoding(senv) || !senv.is_sentinel() || senv.as_sentinel_code() != sc { return false }
+
+    // 8. Invalid encodings must be rejected.
+    let no_id_u = jolt.vm.value.NO_ID.to_u64()
+    let bad_list: [u64; 10] = [
+        (jolt.vm.value.TAG32_BOOL_NIL << 32u64) | 3u64,
+        (jolt.vm.value.TAG32_CHAR << 32u64) | (jolt.vm.value.UNICODE_MAX_SCALAR.to_u64() + 1u64),
+        (jolt.vm.value.TAG32_KEYWORD << 32u64) | no_id_u,
+        (jolt.vm.value.TAG32_SYM_SPELLING << 32u64) | no_id_u,
+        (jolt.vm.value.TAG32_CLASS << 32u64) | no_id_u,
+        (jolt.vm.value.TAG32_VAR << 32u64) | no_id_u,
+        (jolt.vm.value.TAG32_HOST_FN << 32u64) | no_id_u,
+        (jolt.vm.value.TAG32_SENTINEL << 32u64) | (jolt.vm.value.SENTINEL_MAX.to_u64() + 1u64),
+        (jolt.vm.value.TAG32_STRING << 32u64) | no_id_u,
+        (jolt.vm.value.TAG32_OBJ << 32u64) | no_id_u
+    ]
+    let bad = jolt.vm.value.JVal { word: bad_list[t.pick(10)] }
+    if jolt.vm.value.valid_encoding(bad) || jolt.vm.value.val_tag(bad) != .Invalid { return false }
+    let hi_bad_tag = 0xfffcu64 + t.pick(4u64)
+    let bad_hi = jolt.vm.value.JVal { word: (hi_bad_tag << 48u64) | (pick_u64(mut t) & 0x0000_ffff_ffff_ffffu64) }
+    if jolt.vm.value.valid_encoding(bad_hi) || jolt.vm.value.val_tag(bad_hi) != .Invalid { return false }
+
+    // 9. JVM f2d and d2f NaN sign, payload, and sNaN-quieting invariants.
+    let f2d = jolt.vm.value.f32_bits_to_f64_bits(f32bits)
+    if jolt.vm.value.is_f32_nan_bits(f32bits) {
+        if !jolt.vm.value.is_f64_nan_bits(f2d) { return false }
+        if (f2d >> 63u64) != (f32bits >> 31u32).to_u64() { return false }
+        if (f2d & 0x0008_0000_0000_0000u64) == 0u64 { return false }
+        let exp_payload = ((f32bits & 0x007f_ffffu32).to_u64() | 0x0040_0000u64) << 29u64
+        if (f2d & 0x000f_ffff_ffff_ffffu64) != exp_payload { return false }
+    } else if f2d != std.f32.from_bits(f32bits).to_f64().to_bits() {
+        return false
+    }
+    let d2f = jolt.vm.value.f64_bits_to_f32_bits(dbits)
+    if jolt.vm.value.is_f64_nan_bits(dbits) {
+        if !jolt.vm.value.is_f32_nan_bits(d2f) { return false }
+        if (d2f >> 31u32).to_u64() != (dbits >> 63u64) { return false }
+        if (d2f & 0x0040_0000u32) == 0u32 { return false }
+        let shifted = ((dbits & 0x000f_ffff_ffff_ffffu64) >> 29u64).to_u32()
+        let exp_p = (shifted & 0x007f_ffffu32) | 0x0040_0000u32
+        if (d2f & 0x007f_ffffu32) != exp_p { return false }
+    } else if d2f != std.f64.from_bits(dbits).to_f32().to_bits() {
+        return false
+    }
+    true
+}
+
+test "jolt_vm JVal NaN-boxing constructors and valid_encoding round-trip" {
+    verify.property(name: "jolt_jval_nanbox", seed: 101, trials: 1024) { mut t => check_jval_nanbox(mut t) }
+}
+
+priv fn mk_record_types(mut heap: jolt.vm.heap.Heap) -> Vec<jolt.vm.var_ns.TypeDef> {
+    let kx = jolt.vm.heap.intern_keyword(mut heap, .None, "x").as_keyword_id()
+    [
+        jolt.vm.var_ns.TypeDef {
+            id: 0u32, name: "RecA", ns_name: "user", is_record: true,
+            fields: ["x"], field_kw_ids: [kx], mutable_fields: [false],
+            class_id: jolt.vm.var_ns.CLASS_USER_BASE, proto_impls: Map.new()
+        },
+        jolt.vm.var_ns.TypeDef {
+            id: 1u32, name: "RecB", ns_name: "user", is_record: true,
+            fields: ["x"], field_kw_ids: [kx], mutable_fields: [false],
+            class_id: jolt.vm.var_ns.CLASS_USER_BASE + 1u32, proto_impls: Map.new()
+        }
+    ]
+}
+
+@derive(Copy)
+priv struct SampleVal {
+    val: jolt.vm.value.JVal
+    has_float_or_double: bool
+    has_jvm_obj: bool
+}
+
+priv fn mk_optional(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let p = store.optionals.len().to_u32()
+    store.optionals.push(jolt.rt.jvm_nio_util.OptionalData { present: true, val: v })
+    jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_OPTIONAL, jolt.rt.jvm_nio_util.JVM_KIND_OPTIONAL, p)
+}
+
+priv fn mk_hash_map(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, k: jolt.vm.value.JVal, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let hm = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
+    let _ = jolt.rt.jvm_nio_util.hash_map_put(heap, mut store, hm, k, v)
+    hm
+}
+
+priv fn mk_hash_set(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, x: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let hs = jolt.rt.jvm_nio_util.hash_set_new(mut heap, mut store)
+    let _ = jolt.rt.jvm_nio_util.hash_set_add(heap, mut store, hs, x)
+    hs
+}
+
+priv fn gen_leaf(mut t: std.Tape, mut heap: jolt.vm.heap.Heap) -> SampleVal {
+    let kx = jolt.vm.heap.intern_keyword(mut heap, .None, "x")
+    let symx = jolt.vm.value.JVal.sym_spelling_id(jolt.vm.intern.intern_sym_spelling(mut heap.intern.sym_spellings, .None, "x"))
+    match t.pick(12) {
+        0 => SampleVal { val: jolt.vm.value.JVal.fixnum(0), has_float_or_double: false, has_jvm_obj: false }
+        1 => SampleVal { val: jolt.vm.value.JVal.fixnum(1), has_float_or_double: false, has_jvm_obj: false }
+        2 => SampleVal { val: jolt.vm.ops.make_long(mut heap, 1i64), has_float_or_double: false, has_jvm_obj: false }
+        3 => SampleVal { val: jolt.vm.heap.alloc_obj(mut heap, .BigInt(bbp.vm.integer.BigInt { negative: false, d: [1u16] })), has_float_or_double: false, has_jvm_obj: false }
+        4 => SampleVal { val: jolt.vm.ops.make_double(mut heap, 1.0), has_float_or_double: true, has_jvm_obj: false }
+        5 => SampleVal { val: jolt.vm.ops.make_double(mut heap, -0.0), has_float_or_double: true, has_jvm_obj: false }
+        6 => SampleVal { val: jolt.vm.ops.make_double(mut heap, 0.0), has_float_or_double: true, has_jvm_obj: false }
+        7 => SampleVal { val: jolt.vm.value.JVal.float32(1.0f32), has_float_or_double: true, has_jvm_obj: false }
+        8 => SampleVal { val: jolt.vm.ops.make_bigdec(mut heap, jolt.vm.value.JVal.fixnum(10), 1i32), has_float_or_double: false, has_jvm_obj: false }
+        9 => SampleVal {
+            val: jolt.vm.ops.make_ratio(mut heap, jolt.vm.value.JVal.fixnum(2), jolt.vm.value.JVal.fixnum(2)).ok() ?? jolt.vm.value.JVal.fixnum(1)
+            has_float_or_double: false, has_jvm_obj: false
+        }
+        10 => SampleVal { val: kx, has_float_or_double: false, has_jvm_obj: false }
+        _ => SampleVal { val: symx, has_float_or_double: false, has_jvm_obj: false }
+    }
+}
+
+priv fn gen_sample(mut t: std.Tape, mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, depth: u64) -> SampleVal {
+    if depth == 0 {
+        return gen_leaf(mut t, mut heap)
+    }
+    let kx = jolt.vm.heap.intern_keyword(mut heap, .None, "x")
+    let inner = gen_sample(mut t, mut heap, mut store, depth - 1)
+    match t.pick(12) {
+        0 => inner
+        1 => SampleVal { val: jolt.vm.ops.vec_from_slice(mut heap, [inner.val]), has_float_or_double: inner.has_float_or_double, has_jvm_obj: inner.has_jvm_obj }
+        2 => SampleVal { val: jolt.vm.ops.list_from_slice(mut heap, [inner.val]), has_float_or_double: inner.has_float_or_double, has_jvm_obj: inner.has_jvm_obj }
+        3 => SampleVal { val: jolt.vm.ops.vec_from_slice(mut heap, []), has_float_or_double: false, has_jvm_obj: false }
+        4 => SampleVal {
+            val: jolt.vm.heap.alloc_obj(mut heap, .Range {
+                start: jolt.vm.value.JVal.fixnum(1), end: jolt.vm.value.JVal.fixnum(2), step: jolt.vm.value.JVal.fixnum(1),
+                is_long: true, cur_i64: 1, end_i64: 2, step_i64: 1, meta: jolt.vm.value.JVal.nil()
+            }),
+            has_float_or_double: false, has_jvm_obj: false
+        }
+        5 => SampleVal { val: jolt.vm.ops.map_from_pairs(mut heap, [(kx, inner.val)]), has_float_or_double: inner.has_float_or_double, has_jvm_obj: inner.has_jvm_obj }
+        6 => SampleVal { val: jolt.vm.ops.set_from_slice(mut heap, [inner.val]), has_float_or_double: inner.has_float_or_double, has_jvm_obj: inner.has_jvm_obj }
+        7 => SampleVal {
+            val: jolt.vm.heap.alloc_obj(mut heap, .RecordInstance {
+                type_id: if t.bool() { 0u32 } else { 1u32 },
+                fields: [inner.val], ext_map: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil()
+            }),
+            has_float_or_double: inner.has_float_or_double, has_jvm_obj: inner.has_jvm_obj
+        }
+        8 => SampleVal {
+            val: jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [inner.val]),
+            has_float_or_double: inner.has_float_or_double, has_jvm_obj: true
+        }
+        9 => SampleVal {
+            val: mk_hash_map(mut heap, mut store, kx, inner.val),
+            has_float_or_double: inner.has_float_or_double, has_jvm_obj: true
+        }
+        10 => SampleVal {
+            val: mk_hash_set(mut heap, mut store, inner.val),
+            has_float_or_double: inner.has_float_or_double, has_jvm_obj: true
+        }
+        _ => SampleVal {
+            val: mk_optional(mut heap, mut store, inner.val),
+            has_float_or_double: inner.has_float_or_double, has_jvm_obj: true
+        }
+    }
+}
+
+priv fn check_hash_pair(
+    heap: jolt.vm.heap.Heap,
+    store: jolt.rt.jvm_nio_util.JvmStore,
+    types: [jolt.vm.var_ns.TypeDef],
+    sa: SampleVal,
+    sb: SampleVal,
+    mut t: std.Tape
+) -> bool {
+    let a = sa.val
+    let b = sb.val
+    let jeq_ab = match jolt.rt.jvm_nio_util.jvm_obj_equals_step_with_types(heap, store, types, a, b) {
+        .True => true
+        .False => false
+        _ => return true
+    }
+    let jeq_ba = match jolt.rt.jvm_nio_util.jvm_obj_equals_step_with_types(heap, store, types, b, a) {
+        .True => true
+        .False => false
+        _ => return true
+    }
+    if jeq_ab != jeq_ba {
+        t.show("failure", "java_eq symmetry")
+        return false
+    }
+    let jeq_aa = match jolt.rt.jvm_nio_util.jvm_obj_equals_step_with_types(heap, store, types, a, a) {
+        .True => true
+        .False => false
+        _ => return true
+    }
+    if !jeq_aa {
+        t.show("failure", "java_eq reflexivity")
+        return false
+    }
+    let ceq_ab = match jolt.rt.jvm_nio_util.jvm_equiv_step_with_types(heap, store, types, a, b) {
+        .True => true
+        .False => false
+        _ => return true
+    }
+    let .Done(hj_a) = jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(heap, store, types, a) else { return true }
+    let .Done(hj_b) = jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(heap, store, types, b) else { return true }
+    if jeq_ab && hj_a != hj_b {
+        t.show("failure", "java_hash mismatch: $hj_a != $hj_b")
+        return false
+    }
+    let .Done(hr_a) = jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, a) else { return true }
+    let .Done(hr_b) = jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, b) else { return true }
+    if (jeq_ab || ceq_ab) && hr_a != hr_b {
+        t.show("failure", "routing_hash mismatch: $hr_a != $hr_b (jeq=$jeq_ab ceq=$ceq_ab)")
+        return false
+    }
+    let .Done(hh_a) = jolt.rt.jvm_nio_util.jvm_hasheq_step_with_types(heap, store, types, a) else { return true }
+    let .Done(hh_b) = jolt.rt.jvm_nio_util.jvm_hasheq_step_with_types(heap, store, types, b) else { return true }
+    if ceq_ab && !sa.has_float_or_double && !sb.has_float_or_double && !(sa.has_jvm_obj != sb.has_jvm_obj) && hh_a != hh_b {
+        t.show("failure", "hasheq mismatch: $hh_a != $hh_b")
+        return false
+    }
+    true
+}
+
+priv fn check_three_mode_hashes(mut t: std.Tape) -> bool {
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let types = mk_record_types(mut heap)
+    let depth = t.pick(3)
+    let sa = gen_sample(mut t, mut heap, mut store, depth)
+    let sb = gen_sample(mut t, mut heap, mut store, depth)
+    check_hash_pair(heap, store, types, sa, sb, mut t)
+}
+
+priv fn hash_steps_eq(a: jolt.rt.jvm_nio_util.JvmHashStep, b: jolt.rt.jvm_nio_util.JvmHashStep) -> bool {
+    match (a, b) {
+        (.Done(x), .Done(y)) => x == y
+        _ => false
+    }
+}
+
+test "jolt_rt three-mode hash functions respect Java equals and Clojure equiv" {
+    verify.property(name: "jolt_three_mode_hashes", seed: 202, trials: 512) { mut t => check_three_mode_hashes(mut t) }
+
+    // Explicit edge checks: nested RecordInstance vs Map inside ArrayList, Optional(Vector) vs Optional(ArrayList).
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let types = mk_record_types(mut heap)
+    let kx = jolt.vm.heap.intern_keyword(mut heap, .None, "x")
+    let ra = jolt.vm.heap.alloc_obj(mut heap, .RecordInstance {
+        type_id: 0u32, fields: [jolt.vm.value.JVal.fixnum(1)], ext_map: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil()
+    })
+    let mp = jolt.vm.ops.map_from_pairs(mut heap, [(kx, jolt.vm.value.JVal.fixnum(1))])
+    let al_ra = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [ra])
+    let al_mp = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [mp])
+    assert jolt.rt.jvm_nio_util.jvm_obj_equals_step_with_types(heap, store, types, al_ra, al_mp) is .True
+    let hr1 = jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, al_ra)
+    let hr2 = jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, al_mp)
+    assert hash_steps_eq(hr1, hr2)
+    let v1 = jolt.vm.ops.vec_from_slice(mut heap, [jolt.vm.value.JVal.fixnum(1)])
+    let ov = mk_optional(mut heap, mut store, v1)
+    let al1 = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [jolt.vm.value.JVal.fixnum(1)])
+    let oa = mk_optional(mut heap, mut store, al1)
+    assert jolt.rt.jvm_nio_util.jvm_obj_equals_step_with_types(heap, store, types, ov, oa) is .True
+    assert hash_steps_eq(jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(heap, store, types, ov), jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(heap, store, types, oa))
+    assert hash_steps_eq(jolt.rt.jvm_nio_util.jvm_hasheq_step_with_types(heap, store, types, ov), jolt.rt.jvm_nio_util.jvm_hasheq_step_with_types(heap, store, types, oa))
+    assert hash_steps_eq(jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, ov), jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, oa))
+}

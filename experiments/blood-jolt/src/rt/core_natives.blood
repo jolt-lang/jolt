@@ -1515,7 +1515,7 @@ priv fn hash_map_remove_host(
         return .Ok(jolt.vm.value.JVal.nil())
     }
     let .Some((bidx, pos)) = live_loc else {
-        return .Ok(jolt.vm.value.JVal.nil())
+        return .Ok(mval)
     }
     let next_bucket: Vec<jolt.rt.jvm_nio_util.JvmMapEntry> = []
     let j: u64 = 0
@@ -1653,7 +1653,7 @@ priv fn hash_set_remove_host(
         return .Ok(false)
     }
     let .Some((bidx, pos)) = live_loc else {
-        return .Ok(false)
+        return .Ok(true)
     }
     let next_bucket: Vec<jolt.rt.jvm_nio_util.JvmSetEntry> = []
     let j: u64 = 0
@@ -7097,7 +7097,7 @@ priv fn invoke_method_rt(
             if mname == "remove" && rest.len() == 1 {
                 let matched = lhm_find_idx_host(mut vm, mut rt, u, rest[0], true)?
                 let .Some((_, mval, live_idx)) = matched else { return .Ok(jolt.vm.value.JVal.nil()) }
-                let .Some(idx) = live_idx else { return .Ok(jolt.vm.value.JVal.nil()) }
+                let .Some(idx) = live_idx else { return .Ok(mval) }
                 let next_e: Vec<jolt.rt.jvm_nio_util.JvmLhmEntry> = []
                 for i in 0..rt.jvm.linked_hash_maps[u].entries.len() {
                     if i != idx { next_e.push(rt.jvm.linked_hash_maps[u].entries[i]) }
