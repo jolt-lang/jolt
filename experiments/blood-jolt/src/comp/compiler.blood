@@ -1573,6 +1573,9 @@ priv fn resolve_var_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, ns_opt: Option<st
                 if ns_obj.refers.get_view(name) is .Some(vid) {
                     return .Some(vid.to_owned())
                 }
+                if ns_obj.exclusions.contains(name) {
+                    return .None
+                }
             }
             jolt.vm.var_ns.find_var(env, "clojure.core", name)
         }
@@ -2168,8 +2171,15 @@ priv fn is_unshadowed_in_cur_ns(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: st
         return true
     }
     if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(cnid) {
-        if env.namespaces[cnid.to_u64()].mappings.contains(name) {
+        let ns_obj = env.namespaces[cnid.to_u64()]
+        if ns_obj.mappings.contains(name) || ns_obj.exclusions.contains(name) {
             return false
+        }
+        if ns_obj.refers.get_view(name) is .Some(vid) {
+            let vi = vid.to_owned().to_u64()
+            if vi < env.vars.len() && env.vars[vi].ns_name != "clojure.core" {
+                return false
+            }
         }
     }
     true
@@ -4101,6 +4111,79 @@ priv fn compile_ns_star(
     }
     let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, spec.name)
     cs.exp.current_ns = spec.name.clone()
+    let nsu = ns_id.to_u64()
+    // Apply :refer-clojure exclusions/renames before wiring :require clauses so
+    // explicit (:require [other :refer [name]]) can still refer a same-named var.
+    let cidx: u64 = 1
+    if cidx < args.len() && args[cidx].is_string() {
+        cidx += 1
+    }
+    if cidx < args.len() && jolt.comp.form.is_map(vm.heap, args[cidx]) {
+        cidx += 1
+    }
+    while cidx < args.len() {
+        let clause = args[cidx]
+        cidx += 1
+        if !jolt.comp.form.is_list(vm.heap, clause) {
+            continue
+        }
+        let citems = jolt.comp.form.seq_items(vm.heap, clause)
+        if citems.is_empty() {
+            continue
+        }
+        let is_rc = match jolt.comp.form.keyword_parts(vm.heap, citems[0]) {
+            .Some((kns, knm)) => kns.is_none() && knm == "refer-clojure"
+            .None => false
+        }
+        if !is_rc {
+            continue
+        }
+        let j: u64 = 1
+        while j + 1 < citems.len() {
+            let is_excl = match jolt.comp.form.keyword_parts(vm.heap, citems[j]) {
+                .Some((kns, knm)) => kns.is_none() && knm == "exclude"
+                .None => false
+            }
+            let is_ren = match jolt.comp.form.keyword_parts(vm.heap, citems[j]) {
+                .Some((kns, knm)) => kns.is_none() && knm == "rename"
+                .None => false
+            }
+            if is_excl {
+                if jolt.comp.form.is_vector(vm.heap, citems[j + 1]) || jolt.comp.form.is_list(vm.heap, citems[j + 1]) {
+                    let syms = jolt.comp.form.seq_items(vm.heap, citems[j + 1])
+                    for s in syms {
+                        if jolt.comp.form.symbol_name(vm.heap, s) is .Some(en) {
+                            let _ = vm.env.namespaces[nsu].exclusions.insert(en.clone())
+                            let from_core = match vm.env.namespaces[nsu].refers.get_view(en) {
+                                .Some(vid_v) => {
+                                    let vi = vid_v.to_owned().to_u64()
+                                    vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
+                                }
+                                .None => false
+                            }
+                            if from_core {
+                                let _ = vm.env.namespaces[nsu].refers.remove(en)
+                            }
+                        }
+                    }
+                }
+            } else if is_ren {
+                if jolt.comp.form.is_map(vm.heap, citems[j + 1]) {
+                    let entries = jolt.vm.ops.map_entries_raw(vm.heap, citems[j + 1])
+                    for pair in entries {
+                        if jolt.comp.form.symbol_name(vm.heap, pair.0) is .Some(from_s) {
+                            if jolt.comp.form.symbol_name(vm.heap, pair.1) is .Some(to_s) {
+                                if jolt.vm.var_ns.find_var(vm.env, "clojure.core", from_s) is .Some(vid) {
+                                    vm.env.namespaces[nsu].refers.insert(move to_s, vid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            j += 2
+        }
+    }
     for i in 0..spec.r#requires.len() {
         let req = spec.r#requires[i]
         let req_id = jolt.vm.var_ns.intern_ns(mut vm.env, req.ns_name)
@@ -4374,7 +4457,12 @@ priv fn sync_read_ctx_from_vm(env: jolt.vm.var_ns.VmEnv, ns_name: str, file: str
             } else {
                 false
             }
-            if !mapped_here && !rctx.refers.contains(ck) {
+            let excluded_here = if cur_nid_opt is .Some(nid) {
+                env.namespaces[nid.to_u64()].exclusions.contains(ck)
+            } else {
+                false
+            }
+            if !mapped_here && !excluded_here && !rctx.refers.contains(ck) {
                 rctx.refers.insert(move ck, "clojure.core")
             }
         }
@@ -4397,7 +4485,12 @@ priv fn sync_read_ctx_from_vm(env: jolt.vm.var_ns.VmEnv, ns_name: str, file: str
         } else {
             false
         }
-        if !mapped_here && !rctx.refers.contains(mn) {
+        let excluded_here = if cur_nid_opt is .Some(nid) {
+            env.namespaces[nid.to_u64()].exclusions.contains(mn)
+        } else {
+            false
+        }
+        if !mapped_here && !excluded_here && !rctx.refers.contains(mn) {
             rctx.refers.insert(mn.clone(), "clojure.core")
         }
     }

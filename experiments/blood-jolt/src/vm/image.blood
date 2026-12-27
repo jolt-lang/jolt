@@ -167,6 +167,14 @@ priv fn push_str_u32_map(mut out: std.bytes.Bytes, m: Map<str, u32>) {
     }
 }
 
+priv fn push_str_set(mut out: std.bytes.Bytes, s: Set<str>) {
+    let items = s.items_view()
+    out.push_u32_le(items.len().to_u32())
+    for i in 0..items.len() {
+        push_str(mut out, items[i])
+    }
+}
+
 priv fn push_section(mut payload: std.bytes.Bytes, sec_id: u8, body: [u8]) {
     payload.push_byte(sec_id)
     payload.push_u64_le(body.len())
@@ -333,6 +341,19 @@ priv fn read_str_u32_map(data: [u8], mut at: u64, ctx: str) -> Result<Map<str, u
         m.insert(move k, v)
     }
     .Ok(move m)
+}
+
+priv fn read_str_set(data: [u8], mut at: u64, ctx: str) -> Result<Set<str>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 4 {
+        return .Err("truncated set ($n items) in $ctx")
+    }
+    let s: Set<str> = Set.new()
+    for _ in 0..n {
+        let item = read_str(data, mut at, ctx)?
+        let _ = s.insert(move item)
+    }
+    .Ok(move s)
 }
 
 priv fn next_section_slice(payload: [u8], mut at: u64, expected_id: u8, name: str) -> Result<(u64, u64), str> {
@@ -1341,6 +1362,7 @@ priv fn encode_vm_env(env: jolt.vm.var_ns.VmEnv, preempt_quantum: u64) -> std.by
         push_str_u32_map(mut out, ns.aliases)
         push_str_u32_map(mut out, ns.imports)
         push_str_u32_map(mut out, ns.refers)
+        push_str_set(mut out, ns.exclusions)
         push_jval(mut out, ns.meta)
         push_jval(mut out, ns.name_val)
     }
@@ -2517,6 +2539,7 @@ priv fn decode_vm_env(sec: [u8]) -> Result<(jolt.vm.var_ns.VmEnv, u64), str> {
         let aliases = read_str_u32_map(sec, mut at, "ns.aliases")?
         let imports = read_str_u32_map(sec, mut at, "ns.imports")?
         let refers = read_str_u32_map(sec, mut at, "ns.refers")?
+        let exclusions = read_str_set(sec, mut at, "ns.exclusions")?
         let meta = read_jval(sec, mut at, "ns.meta")?
         let name_val = read_jval(sec, mut at, "ns.name_val")?
         ns_by_name.insert(name.clone(), i.to_u32())
@@ -2527,6 +2550,7 @@ priv fn decode_vm_env(sec: [u8]) -> Result<(jolt.vm.var_ns.VmEnv, u64), str> {
             aliases: move aliases
             imports: move imports
             refers: move refers
+            exclusions: move exclusions
             meta
             name_val
         })
