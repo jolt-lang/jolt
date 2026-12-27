@@ -62,8 +62,7 @@ pub fn canonical_charset_name(name: str) -> Result<str, str> {
 
 pub fn charset_alloc(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, name: str) -> Result<jolt.vm.value.JVal, str> {
     let canon = canonical_charset_name(name)?
-    let pidx = store.charsets.len().to_u32()
-    store.charsets.push(move canon)
+    let pidx = jolt.rt.jvm_nio_util.alloc_charset_slot(mut store, move canon)
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CHARSET, jolt.rt.jvm_nio_util.JVM_KIND_CHARSET, pidx))
 }
 
@@ -395,8 +394,7 @@ pub fn bais_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.Jvm
     } else {
         (0u32, copy.len().to_u32())
     }
-    let pidx = store.bais_list.len().to_u32()
-    store.bais_list.push(jolt.rt.jvm_nio_util.BaisData { bytes: move copy, pos, count, mark: pos, closed: false })
+    let pidx = jolt.rt.jvm_nio_util.alloc_bais_slot(mut store, jolt.rt.jvm_nio_util.BaisData { bytes: move copy, pos, count, mark: pos, closed: false })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_INPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM, pidx))
 }
 
@@ -405,8 +403,7 @@ pub fn baos_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.Jvm
         let cap = arg_i64(heap, args[0])?
         if cap < 0 { return .Err("IllegalArgumentException: Negative initial size: $cap") }
     }
-    let pidx = store.baos_list.len().to_u32()
-    store.baos_list.push(jolt.rt.jvm_nio_util.BaosData { bytes: [], closed: false })
+    let pidx = jolt.rt.jvm_nio_util.alloc_baos_slot(mut store, jolt.rt.jvm_nio_util.BaosData { bytes: [], closed: false })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_OUTPUT_STREAM, pidx))
 }
 
@@ -416,8 +413,7 @@ pub fn string_reader_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio
     let cps: Vec<u32> = []
     for cp in s.chars() { let u: u32 = cp; cps.push(u) }
     let raw_s = s.clone()
-    let pidx = store.string_readers.len().to_u32()
-    store.string_readers.push(jolt.rt.jvm_nio_util.StringReaderData { chars: move cps, pos: 0u32, mark: 0u32, closed: false, raw_str: move raw_s, byte_pos: 0u64 })
+    let pidx = jolt.rt.jvm_nio_util.alloc_string_reader_slot(mut store, jolt.rt.jvm_nio_util.StringReaderData { chars: move cps, pos: 0u32, mark: 0u32, closed: false, raw_str: move raw_s, byte_pos: 0u64 })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_STRING_READER, jolt.rt.jvm_nio_util.JVM_KIND_STRING_READER, pidx))
 }
 
@@ -430,12 +426,24 @@ pub fn fis_new_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util
     let .Some(bytes) = store.vfs_files.lookup(path) else {
         return .Err("FileNotFoundException: $path (No such file or directory)")
     }
-    let pidx = store.fis_list.len().to_u32()
-    store.fis_list.push(jolt.rt.jvm_nio_util.FisData { path, bytes: move bytes, pos: 0, closed: false, raw_fd: -1i32, fd_backed: false })
+    let pidx = jolt.rt.jvm_nio_util.alloc_fis_slot(mut store, jolt.rt.jvm_nio_util.FisData { path, bytes: move bytes, pos: 0, closed: false, raw_fd: -1i32, fd_backed: false })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE_INPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM, pidx))
 }
 
+pub fn drain_deferred_close_fds_io(mut store: jolt.rt.jvm_nio_util.JvmStore) needs { std.sys.Fs } {
+    if store.deferred_close_fds.is_empty() {
+        return
+    }
+    let fds = std.mem.replace(mut store.deferred_close_fds, [])
+    for raw in fds {
+        if raw >= 0i32 {
+            std.sys.Fs.close_quiet(std.os.from_raw(raw))
+        }
+    }
+}
+
 pub fn fis_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+    drain_deferred_close_fds_io(mut store)
     if args.len() != 1 { return .Err("ArityException: FileInputStream expects 1 arg") }
     if path_zip_fs_idx(heap, store, args[0]).is_some() || is_jar_uri(heap, store, args[0]) {
         return .Err("UnsupportedOperationException: cannot open stream on ZipFileSystem Path/URI")
@@ -451,12 +459,12 @@ pub fn fis_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.J
         .Err(e) => return .Err(e)
     }
     let raw_fd = std.os.into_raw(move fd)
-    let pidx = store.fis_list.len().to_u32()
-    store.fis_list.push(jolt.rt.jvm_nio_util.FisData { path, bytes: [], pos: 0, closed: false, raw_fd, fd_backed: true })
+    let pidx = jolt.rt.jvm_nio_util.alloc_fis_slot(mut store, jolt.rt.jvm_nio_util.FisData { path, bytes: [], pos: 0, closed: false, raw_fd, fd_backed: true })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE_INPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM, pidx))
 }
 
 pub fn fos_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+    drain_deferred_close_fds_io(mut store)
     if args.is_empty() || args.len() > 2 { return .Err("ArityException: FileOutputStream expects 1 or 2 args") }
     if path_zip_fs_idx(heap, store, args[0]).is_some() || is_jar_uri(heap, store, args[0]) {
         return .Err("UnsupportedOperationException: cannot open stream on ZipFileSystem Path/URI")
@@ -474,8 +482,7 @@ pub fn fos_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.J
         .Err(e) => return .Err(e)
     }
     let raw_fd = std.os.into_raw(move fd)
-    let pidx = store.fos_list.len().to_u32()
-    store.fos_list.push(jolt.rt.jvm_nio_util.FosData { path, bytes: [], append, closed: false, raw_fd, write_pos: 0u64, fd_backed: true })
+    let pidx = jolt.rt.jvm_nio_util.alloc_fos_slot(mut store, jolt.rt.jvm_nio_util.FosData { path, bytes: [], append, closed: false, raw_fd, write_pos: 0u64, fd_backed: true })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM, pidx))
 }
 
@@ -702,8 +709,7 @@ pub fn fos_new_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util
     let initial: Vec<u8> = if append {
         store.vfs_files.lookup(path) ?? []
     } else { [] }
-    let pidx = store.fos_list.len().to_u32()
-    store.fos_list.push(jolt.rt.jvm_nio_util.FosData { path, bytes: move initial, append, closed: false, raw_fd: -1i32, write_pos: 0u64, fd_backed: false })
+    let pidx = jolt.rt.jvm_nio_util.alloc_fos_slot(mut store, jolt.rt.jvm_nio_util.FosData { path, bytes: move initial, append, closed: false, raw_fd: -1i32, write_pos: 0u64, fd_backed: false })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM, pidx))
 }
 
@@ -1588,8 +1594,7 @@ pub fn dispatch_files_static_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.r
 pub fn deflater_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     let level = if args.len() >= 1 { arg_i64(heap, args[0])?.to_i32() } else { -1i32 }
     let nowrap = args.len() >= 2 && jolt.vm.value.is_truthy(args[1])
-    let pidx = store.deflaters.len().to_u32()
-    store.deflaters.push(jolt.rt.jvm_nio_util.DeflaterData {
+    let pidx = jolt.rt.jvm_nio_util.alloc_deflater_slot(mut store, jolt.rt.jvm_nio_util.DeflaterData {
         level, strategy: 0i32, nowrap, input: [], out_buf: [], out_pos: 0,
         compressed_once: false, finish_called: false, finished: false, ended: false,
         bytes_read: 0, bytes_written: 0, adler: 1u32
@@ -1715,8 +1720,7 @@ pub fn dispatch_deflater_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.
 
 pub fn inflater_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     let nowrap = args.len() >= 1 && jolt.vm.value.is_truthy(args[0])
-    let pidx = store.inflaters.len().to_u32()
-    store.inflaters.push(jolt.rt.jvm_nio_util.InflaterData {
+    let pidx = jolt.rt.jvm_nio_util.alloc_inflater_slot(mut store, jolt.rt.jvm_nio_util.InflaterData {
         nowrap, input: [], in_pos: 0, out_buf: [], out_pos: 0,
         inflated_once: false, finished: false, ended: false, needs_dict: false,
         bytes_read: 0, bytes_written: 0, adler: 1u32
@@ -1835,8 +1839,7 @@ pub fn inflater_stream_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
             k == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER && p.to_u64() < store.inflaters.len() && store.inflaters[p.to_u64()].nowrap
         } else { false }
     } else { false }
-    let pidx = store.inflater_streams.len().to_u32()
-    store.inflater_streams.push(jolt.rt.jvm_nio_util.InflaterStreamData {
+    let pidx = jolt.rt.jvm_nio_util.alloc_inflater_stream_slot(mut store, jolt.rt.jvm_nio_util.InflaterStreamData {
         src_val: args[0], raw_input: [], decoded: [], pos: 0, loaded: false, is_gzip, closed: false, nowrap, gz_dec: .None, src_eof: false
     })
     let cls = if is_gzip { jolt.rt.jvm_classes.CLS_GZIP_INPUT_STREAM } else { jolt.rt.jvm_classes.CLS_INFLATER_INPUT_STREAM }
@@ -1956,8 +1959,7 @@ pub fn dispatch_inflater_stream_method(mut heap: jolt.vm.heap.Heap, mut store: j
 
 pub fn gzip_out_stream_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if args.is_empty() || args[0].is_nil() { return .Err("NullPointerException") }
-    let pidx = store.gzip_out_streams.len().to_u32()
-    store.gzip_out_streams.push(jolt.rt.jvm_nio_util.GzipOutStreamData {
+    let pidx = jolt.rt.jvm_nio_util.alloc_gzip_out_stream_slot(mut store, jolt.rt.jvm_nio_util.GzipOutStreamData {
         dst_val: args[0], buf: [], finished: false, closed: false
     })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_GZIP_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_GZIP_OUTPUT_STREAM, pidx))
@@ -3232,8 +3234,7 @@ priv fn uri_from_str_inner(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
     }
     let eq_key = jolt.rt.jvm_nio_util.uri_data_eq_key(data)
     let h = jolt.rt.jvm_nio_util.uri_data_hash_code(data)
-    let pidx = store.uris.len().to_u32()
-    store.uris.push(move data)
+    let pidx = jolt.rt.jvm_nio_util.alloc_uri_slot(mut store, move data)
     let v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_URI, jolt.rt.jvm_nio_util.JVM_KIND_URI, pidx)
     jolt.vm.heap.set_jvm_val_identity(mut heap, v, jolt.rt.jvm_nio_util.JVM_KIND_URI, eq_key, h)
     .Ok(v)
@@ -3451,8 +3452,7 @@ pub fn url_from_str(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util
         }
         .None => (file.clone(), .None)
     }
-    let pidx = store.urls.len().to_u32()
-    store.urls.push(jolt.rt.jvm_nio_util.UrlData { protocol, authority, user_info, host, port, path, query, ref_part, file })
+    let pidx = jolt.rt.jvm_nio_util.alloc_url_slot(mut store, jolt.rt.jvm_nio_util.UrlData { protocol, authority, user_info, host, port, path, query, ref_part, file })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_URL, jolt.rt.jvm_nio_util.JVM_KIND_URL, pidx))
 }
 
@@ -3538,8 +3538,7 @@ pub fn pushback_reader_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
         let sz = arg_i64(heap, args[1])?
         if sz <= 0 { return .Err("IllegalArgumentException: size <= 0") }
     }
-    let pidx = store.pushback_readers.len().to_u32()
-    store.pushback_readers.push(jolt.rt.jvm_nio_util.PushbackReaderData {
+    let pidx = jolt.rt.jvm_nio_util.alloc_pushback_reader_slot(mut store, jolt.rt.jvm_nio_util.PushbackReaderData {
         src_val: args[0], chars: [], pos: 0, pushback: [], loaded: false, closed: false, raw_str: "", byte_pos: 0u64
     })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PUSHBACK_READER, jolt.rt.jvm_nio_util.JVM_KIND_PUSHBACK_READER, pidx))
@@ -3688,8 +3687,7 @@ pub fn dispatch_pushback_reader_method(mut heap: jolt.vm.heap.Heap, mut store: j
 
 // PipedInputStream / PipedOutputStream (shared PipedStreamData, O(1) amortized queue)
 priv fn piped_slot_new(mut store: jolt.rt.jvm_nio_util.JvmStore, connected: bool) -> u32 {
-    let pidx = store.piped_streams.len().to_u32()
-    store.piped_streams.push(jolt.rt.jvm_nio_util.PipedStreamData {
+    let pidx = jolt.rt.jvm_nio_util.alloc_piped_stream_slot(mut store, jolt.rt.jvm_nio_util.PipedStreamData {
         buf: [], head: 0, connected, closed_in: false, closed_out: false
     })
     pidx
@@ -3887,8 +3885,7 @@ priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
 pub fn zip_entry_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if args.len() != 1 { return .Err("ArityException: ZipEntry expects 1 arg") }
     let nm = arg_str(heap, store, args[0])?
-    let pidx = store.zip_entries.len().to_u32()
-    store.zip_entries.push(jolt.rt.jvm_nio_util.ZipEntryData {
+    let pidx = jolt.rt.jvm_nio_util.alloc_zip_entry_slot(mut store, jolt.rt.jvm_nio_util.ZipEntryData {
         name: nm, method: 8i32, crc: 0u32, size: 0u64, csize: 0u64, time: 0, comment: ""
     })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ZIP_ENTRY, jolt.rt.jvm_nio_util.JVM_KIND_ZIP_ENTRY, pidx))
@@ -3935,8 +3932,7 @@ pub fn dispatch_zip_entry_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt
 
 pub fn zip_out_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if args.is_empty() || args[0].is_nil() { return .Err("NullPointerException") }
-    let pidx = store.zip_out_streams.len().to_u32()
-    store.zip_out_streams.push(jolt.rt.jvm_nio_util.ZipOutStreamData {
+    let pidx = jolt.rt.jvm_nio_util.alloc_zip_out_stream_slot(mut store, jolt.rt.jvm_nio_util.ZipOutStreamData {
         dst_val: args[0], raw_buf: [], cur_entry: .None, cur_buf: [], entries: [], level: 6i32, finished: false, closed: false
     })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ZIP_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_ZIP_OUTPUT_STREAM, pidx))
@@ -4545,8 +4541,7 @@ pub fn dispatch_file_systems_static_io(mut heap: jolt.vm.heap.Heap, mut store: j
             dm.insert("/", Set.new())
             (move em, move dm)
         }
-        let zidx = store.zip_filesystems.len().to_u32()
-        store.zip_filesystems.push(jolt.rt.jvm_nio_util.ZipFsData {
+        let zidx = jolt.rt.jvm_nio_util.alloc_zip_fs_slot(mut store, jolt.rt.jvm_nio_util.ZipFsData {
             zip_path: stored_zpath, entries: move entries, dirs: move dirs, dirty: false, closed: false
         })
         // Reserve id offset >= 1 so default_fs_val uses file_systems[0] while zip fs uses 1 + zidx
@@ -4630,8 +4625,7 @@ pub fn dispatch_dir_stream_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.r
         if u < store.dir_streams.len() {
             for it in store.dir_streams[u].items { copy.push(it) }
         }
-        let li_idx = store.list_iters.len().to_u32()
-        store.list_iters.push(jolt.rt.jvm_nio_util.ListIterData { items: move copy, pos: 0 })
+        let li_idx = jolt.rt.jvm_nio_util.alloc_list_iter_slot(mut store, jolt.rt.jvm_nio_util.ListIterData { items: move copy, pos: 0 })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ITERATOR, jolt.rt.jvm_nio_util.JVM_KIND_LIST_ITERATOR, li_idx))
     }
     .Err("NoSuchMethodError: DirectoryStream.$method")
@@ -4859,8 +4853,7 @@ pub fn dispatch_files_static_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.
                     return .Err("NoSuchFileException: $zp")
                 }
                 let cnt = bs.len().to_u32()
-                let pidx = store.bais_list.len().to_u32()
-                store.bais_list.push(jolt.rt.jvm_nio_util.BaisData { bytes: move bs, pos: 0u32, count: cnt, mark: 0u32, closed: false })
+                let pidx = jolt.rt.jvm_nio_util.alloc_bais_slot(mut store, jolt.rt.jvm_nio_util.BaisData { bytes: move bs, pos: 0u32, count: cnt, mark: 0u32, closed: false })
                 return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_INPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM, pidx))
             }
             if member == "write" && args.len() >= 2 {
@@ -4904,8 +4897,7 @@ pub fn dispatch_files_static_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.
                 for cn in child_names {
                     items.push(path_alloc_in_fs(mut heap, mut store, cn, .Some(fid)))
                 }
-                let ds_idx = store.dir_streams.len().to_u32()
-                store.dir_streams.push(jolt.rt.jvm_nio_util.DirStreamData { items: move items, closed: false })
+                let ds_idx = jolt.rt.jvm_nio_util.alloc_dir_stream_slot(mut store, jolt.rt.jvm_nio_util.DirStreamData { items: move items, closed: false })
                 return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_DIRECTORY_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_DIRECTORY_STREAM, ds_idx))
             }
             if member == "exists" && args.len() >= 1 {
@@ -5036,8 +5028,7 @@ pub fn dispatch_files_static_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.
             let full = jolt.rt.babashka_fs.join(p, nm)
             items.push(path_alloc(mut heap, mut store, full))
         }
-        let ds_idx = store.dir_streams.len().to_u32()
-        store.dir_streams.push(jolt.rt.jvm_nio_util.DirStreamData { items: move items, closed: false })
+        let ds_idx = jolt.rt.jvm_nio_util.alloc_dir_stream_slot(mut store, jolt.rt.jvm_nio_util.DirStreamData { items: move items, closed: false })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_DIRECTORY_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_DIRECTORY_STREAM, ds_idx))
     }
     if member == "copy" && args.len() >= 2 {

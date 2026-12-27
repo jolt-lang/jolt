@@ -480,8 +480,8 @@ priv fn write_seq_tail(
                 }
                 cur = more
             }
-            .Range { is_long, cur_i64, end_i64, step_i64, start, end, step, .. } => {
-                if is_long && step_i64 != 0 {
+            .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+                if step_i64 != 0 {
                     let v = cur_i64
                     while (step_i64 > 0 && v < end_i64) || (step_i64 < 0 && v > end_i64) {
                         if length_exceeded(opts, shown) {
@@ -502,27 +502,29 @@ priv fn write_seq_tail(
                         }
                         v = next_v
                     }
-                } else {
-                    let sf = jolt.vm.ops.num_to_f64(heap, start) ?? 0.0
-                    let ef = jolt.vm.ops.num_to_f64(heap, end) ?? 0.0
-                    let st = jolt.vm.ops.num_to_f64(heap, step) ?? 0.0
-                    if st != 0.0 && !st.is_nan() {
-                        let v = sf
-                        while (st > 0.0 && v < ef) || (st < 0.0 && v > ef) {
-                            if length_exceeded(opts, shown) {
-                                if shown > 0 {
-                                    out.push_byte(' ')
-                                }
-                                out.push_str("...")
-                                return
-                            }
+                }
+                return
+            }
+            .Range { start, end, step, .. } => {
+                let sf = jolt.vm.ops.num_to_f64(heap, start) ?? 0.0
+                let ef = jolt.vm.ops.num_to_f64(heap, end) ?? 0.0
+                let st = jolt.vm.ops.num_to_f64(heap, step) ?? 0.0
+                if st != 0.0 && !st.is_nan() {
+                    let v = sf
+                    while (st > 0.0 && v < ef) || (st < 0.0 && v > ef) {
+                        if length_exceeded(opts, shown) {
                             if shown > 0 {
                                 out.push_byte(' ')
                             }
-                            fmt_java_f64_bits(mut out, v.to_bits())
-                            shown += 1
-                            v += st
+                            out.push_str("...")
+                            return
                         }
+                        if shown > 0 {
+                            out.push_byte(' ')
+                        }
+                        fmt_java_f64_bits(mut out, v.to_bits())
+                        shown += 1
+                        v += st
                     }
                 }
                 return
@@ -764,7 +766,7 @@ priv fn write_obj(
             write_seq_tail(mut out, heap, seq_val, opts, depth, mut shown)
             out.push_byte(')')
         }
-        .Range { meta, .. } => {
+        .LongRange { meta, .. } | .Range { meta, .. } => {
             if depth_exceeded(opts, depth) {
                 out.push_byte('#')
                 return
@@ -867,7 +869,7 @@ priv fn write_obj(
             push_hex_u32(mut out, oid)
             out.push_byte(']')
         }
-        .ArrayMap { keys, vals, meta, .. } => {
+        .ArrayMap { entries, meta, .. } => {
             if depth_exceeded(opts, depth) {
                 out.push_byte('#')
                 return
@@ -875,7 +877,7 @@ priv fn write_obj(
             maybe_print_meta(mut out, heap, meta, opts, depth)
             out.push_byte('{')
             let shown: u64 = 0
-            for i in 0..keys.len() {
+            for pair in entries {
                 if length_exceeded(opts, shown) {
                     if shown > 0 {
                         out.push_str(", ")
@@ -886,9 +888,9 @@ priv fn write_obj(
                 if shown > 0 {
                     out.push_str(", ")
                 }
-                write_val(mut out, heap, keys[i], opts, depth + 1)
+                write_val(mut out, heap, pair.0, opts, depth + 1)
                 out.push_byte(' ')
-                write_val(mut out, heap, vals[i], opts, depth + 1)
+                write_val(mut out, heap, pair.1, opts, depth + 1)
                 shown += 1
             }
             out.push_byte('}')
@@ -1072,11 +1074,11 @@ priv fn write_obj(
             out.push_str(p.name)
             out.push_byte(']')
         }
-        .Multimethod { name, .. } => {
+        .Multimethod(mb) => {
             out.push_str("#object[clojure.lang.MultiFn 0x")
             push_hex_u32(mut out, oid)
             out.push_byte(' ')
-            out.push_str(name)
+            out.push_str(mb.view().name)
             out.push_byte(']')
         }
         .RecordInstance { type_id, fields, ext_map, meta } => {

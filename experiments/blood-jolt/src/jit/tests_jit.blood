@@ -4477,3 +4477,68 @@ test "jolt_jit_reg4e_h02_single_fiber_yield_gc_park_stops" {
         }
     }
 }
+
+test "jolt_jit_gc_reg_trimming_adversarial_deep_to_shallow" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let vm = jolt.vm.eval.Vm.new()
+            let nil_v = jolt.vm.value.JVal.nil()
+            let stale_cell = jolt.vm.heap.alloc_obj_id(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.fixnum(999) })
+            let live_cell = jolt.vm.heap.alloc_obj_id(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.fixnum(42) })
+            let hid_gc = jolt.vm.eval.register_host_fn(mut vm, "adv_gc_cb")
+            // Shallow frame holds live_cell in r0, calls host callback triggering GC.
+            let p_shallow = make_proto("reg_trim_shallow", 1u16, 2u16, [
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 1u8, 1u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [jolt.vm.value.JVal.host_fn_id(hid_gc)])
+            let pid_shallow = jolt.vm.eval.register_proto(mut vm, move p_shallow).ok() ?? 0u32
+            let slot = setup_manual_frame(mut vm, pid_shallow, [jolt.vm.value.JVal.obj_id(live_cell)])
+            let su = slot.to_u64()
+            // Simulate leftover oversized regs vector from an earlier deep frame holding unrooted stale_cell past current frame top.
+            while vm.fibers[su].regs.len() < 32 {
+                vm.fibers[su].regs.push(nil_v)
+            }
+            vm.fibers[su].regs[10] = jolt.vm.value.JVal.obj_id(stale_cell)
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            let gc_ran = false
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.fibers[su].state = .Ready
+            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+            jolt.jit.runtime.jit_run_scheduler_with_gc(mut engine, mut vm) { mut vm2, is_gc, _hid, _hargs =>
+                if is_gc {
+                    let _ = jolt.vm.eval.collect_vm_gc(mut vm2)
+                } else {
+                    gc_ran = true
+                    let _ = jolt.vm.eval.collect_vm_gc(mut vm2)
+                }
+                .Ok(jolt.vm.value.JVal.nil())
+            }
+            assert gc_ran
+            assert vm.heap.objs[live_cell.to_u64()].alive
+            // Stale slot past trimmed frame boundary MUST have been reclaimed!
+            assert !vm.heap.objs[stale_cell.to_u64()].alive
+
+            // Parked fiber with oversized regs holding a stale cell past frame top drops stale cell on GC.
+            let live_park = jolt.vm.heap.alloc_obj_id(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.fixnum(7) })
+            let stale_park = jolt.vm.heap.alloc_obj_id(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.fixnum(8) })
+            let p_park = make_proto("reg_trim_park", 1u16, 2u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            let pid_park = jolt.vm.eval.register_proto(mut vm, move p_park).ok() ?? 0u32
+            let pslot = setup_manual_frame(mut vm, pid_park, [jolt.vm.value.JVal.obj_id(live_park)])
+            let psu = pslot.to_u64()
+            while vm.fibers[psu].regs.len() < 24 {
+                vm.fibers[psu].regs.push(nil_v)
+            }
+            vm.fibers[psu].regs[12] = jolt.vm.value.JVal.obj_id(stale_park)
+            vm.fibers[psu].state = .Parked
+            vm.fibers[psu].has_deadline = true
+            let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+            assert vm.heap.objs[live_park.to_u64()].alive
+            assert !vm.heap.objs[stale_park.to_u64()].alive
+        }
+    }
+}

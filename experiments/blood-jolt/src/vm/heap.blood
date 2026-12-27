@@ -32,7 +32,6 @@ pub enum VecNodeKind {
 
 pub struct VecNodeSlot {
     pub alive: bool
-    pub marked: bool
     pub gen: u32
     pub edit_id: u64
     pub kind: VecNodeKind
@@ -56,7 +55,6 @@ pub enum HamtNodeKind {
 
 pub struct HamtNodeSlot {
     pub alive: bool
-    pub marked: bool
     pub gen: u32
     pub edit_id: u64
     pub kind: HamtNodeKind
@@ -72,6 +70,16 @@ pub struct ProtocolData {
     pub ns_name: str
     pub method_names: Vec<str>
     pub impls: Map<u32, Vec<jolt.vm.value.JVal>>
+    pub version: u64
+}
+
+pub struct MultimethodData {
+    pub name: str
+    pub dispatch_fn: jolt.vm.value.JVal
+    pub default_val: jolt.vm.value.JVal
+    pub hierarchy_var: jolt.vm.value.JVal
+    pub method_table: jolt.vm.value.JVal
+    pub prefer_table: jolt.vm.value.JVal
     pub version: u64
 }
 
@@ -104,12 +112,12 @@ pub enum HeapObj {
         meta: jolt.vm.value.JVal
     }
     Vector {
-        count: u32
-        shift: u8
-        root: u32
         tail: Vec<jolt.vm.value.JVal>
         meta: jolt.vm.value.JVal
+        count: u32
+        root: u32
         hash_cache: i32
+        shift: u8
         has_hash: bool
     }
     SubVec {
@@ -119,16 +127,15 @@ pub enum HeapObj {
         meta: jolt.vm.value.JVal
     }
     TransientVector {
+        tail: Vec<jolt.vm.value.JVal>
         edit_id: u64
         count: u32
-        shift: u8
         root: u32
-        tail: Vec<jolt.vm.value.JVal>
+        shift: u8
         persisted: bool
     }
     ArrayMap {
-        keys: Vec<jolt.vm.value.JVal>
-        vals: Vec<jolt.vm.value.JVal>
+        entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
         meta: jolt.vm.value.JVal
         hash_cache: i32
         has_hash: bool
@@ -171,14 +178,16 @@ pub enum HeapObj {
         realized: bool
         meta: jolt.vm.value.JVal
     }
+    LongRange {
+        cur: i64
+        end: i64
+        step: i64
+        meta: jolt.vm.value.JVal
+    }
     Range {
         start: jolt.vm.value.JVal
         end: jolt.vm.value.JVal
         step: jolt.vm.value.JVal
-        is_long: bool
-        cur_i64: i64
-        end_i64: i64
-        step_i64: i64
         meta: jolt.vm.value.JVal
     }
     ChunkedSeq {
@@ -202,8 +211,7 @@ pub enum HeapObj {
     BindingFrame {
         owner_id: u64
         parent: jolt.vm.value.JVal
-        var_ids: Vec<u32>
-        cell_objs: Vec<u32>
+        entries: Vec<(u32, u32)>
     }
     Atom {
         val: jolt.vm.value.JVal
@@ -220,15 +228,7 @@ pub enum HeapObj {
     }
     Promise { val: jolt.vm.value.JVal, realized: bool, waiters: Vec<u64> }
     Protocol(std.Box<ProtocolData>)
-    Multimethod {
-        name: str
-        dispatch_fn: jolt.vm.value.JVal
-        default_val: jolt.vm.value.JVal
-        hierarchy_var: jolt.vm.value.JVal
-        method_table: jolt.vm.value.JVal
-        prefer_table: jolt.vm.value.JVal
-        version: u64
-    }
+    Multimethod(std.Box<MultimethodData>)
     RecordInstance {
         type_id: u32
         fields: Vec<jolt.vm.value.JVal>
@@ -265,7 +265,6 @@ pub enum HeapObj {
 
 pub struct HeapSlot {
     pub alive: bool
-    pub marked: bool
     pub gen: u32
     pub obj: HeapObj
 }
@@ -280,14 +279,20 @@ pub struct Heap {
     pub objs: Vec<HeapSlot>
     pub free_objs: Vec<u32>
     pub live_objs: u64
+    pub obj_alive_bits: Vec<u64>
+    pub obj_marked_bits: Vec<u64>
 
     pub vec_nodes: Vec<VecNodeSlot>
     pub free_vec_nodes: Vec<u32>
     pub live_vec_nodes: u64
+    pub vec_alive_bits: Vec<u64>
+    pub vec_marked_bits: Vec<u64>
 
     pub hamt_nodes: Vec<HamtNodeSlot>
     pub free_hamt_nodes: Vec<u32>
     pub live_hamt_nodes: u64
+    pub hamt_alive_bits: Vec<u64>
+    pub hamt_marked_bits: Vec<u64>
 
     pub intern: jolt.vm.intern.InternTables
     pub host_roots: Vec<jolt.vm.value.JVal>
@@ -297,6 +302,17 @@ pub struct Heap {
     pub next_gc_threshold: u64
     pub gc_collections: u64
     pub total_allocs: u64
+    pub alloc_bytes_since_gc: u64
+    pub gc_byte_threshold: u64
+    pub gc_adaptive: bool
+    pub gc_headroom_min: u64
+    pub gc_last_pause_ns: u64
+
+    pub tx_recording: bool
+    pub tx_depth: u32
+    pub tx_reused_objs: Vec<u32>
+    pub tx_reused_vec_nodes: Vec<u32>
+    pub tx_reused_hamt_nodes: Vec<u32>
 
     pub empty_vec_val: jolt.vm.value.JVal
     pub empty_map_val: jolt.vm.value.JVal
@@ -309,12 +325,18 @@ pub fn Heap.new() -> Heap {
         objs: []
         free_objs: []
         live_objs: 0
+        obj_alive_bits: []
+        obj_marked_bits: []
         vec_nodes: []
         free_vec_nodes: []
         live_vec_nodes: 0
+        vec_alive_bits: []
+        vec_marked_bits: []
         hamt_nodes: []
         free_hamt_nodes: []
         live_hamt_nodes: 0
+        hamt_alive_bits: []
+        hamt_marked_bits: []
         intern: jolt.vm.intern.InternTables.new()
         host_roots: []
         jvm_val_ids: Map.new()
@@ -322,6 +344,16 @@ pub fn Heap.new() -> Heap {
         next_gc_threshold: GC_MIN_THRESHOLD
         gc_collections: 0
         total_allocs: 0
+        alloc_bytes_since_gc: 0u64
+        gc_byte_threshold: 0u64
+        gc_adaptive: false
+        gc_headroom_min: 0u64
+        gc_last_pause_ns: 0u64
+        tx_recording: false
+        tx_depth: 0u32
+        tx_reused_objs: []
+        tx_reused_vec_nodes: []
+        tx_reused_hamt_nodes: []
         empty_vec_val: jolt.vm.value.JVal.nil()
         empty_map_val: jolt.vm.value.JVal.nil()
         empty_set_val: jolt.vm.value.JVal.nil()
@@ -338,8 +370,7 @@ pub fn Heap.new() -> Heap {
         has_hash: false
     })
     let empty_map = alloc_obj(mut h, .ArrayMap {
-        keys: []
-        vals: []
+        entries: []
         meta: nil_v
         hash_cache: 0
         has_hash: false
@@ -382,10 +413,12 @@ pub fn alloc_obj_id(mut heap: Heap, move obj: HeapObj) -> u32 {
         let last = heap.free_objs.len() - 1
         let reused = heap.free_objs[last]
         heap.free_objs.truncate(last)
+        if heap.tx_recording {
+            heap.tx_reused_objs.push(reused)
+        }
         let prev_gen = heap.objs[reused.to_u64()].gen
         heap.objs[reused.to_u64()] = HeapSlot {
             alive: true
-            marked: false
             gen: prev_gen
             obj: move obj
         }
@@ -395,14 +428,15 @@ pub fn alloc_obj_id(mut heap: Heap, move obj: HeapObj) -> u32 {
         assert next_id != jolt.vm.value.NO_ID
         heap.objs.push(HeapSlot {
             alive: true
-            marked: false
             gen: 0
             obj: move obj
         })
         next_id
     }
+    jolt.vm.intern.bit_set(mut heap.obj_alive_bits, id.to_u64())
     heap.live_objs += 1
     heap.total_allocs += 1
+    heap.alloc_bytes_since_gc += 64u64
     id
 }
 
@@ -415,10 +449,12 @@ pub fn alloc_vec_node(mut heap: Heap, edit_id: u64, move kind: VecNodeKind) -> u
         let last = heap.free_vec_nodes.len() - 1
         let reused = heap.free_vec_nodes[last]
         heap.free_vec_nodes.truncate(last)
+        if heap.tx_recording {
+            heap.tx_reused_vec_nodes.push(reused)
+        }
         let prev_gen = heap.vec_nodes[reused.to_u64()].gen
         heap.vec_nodes[reused.to_u64()] = VecNodeSlot {
             alive: true
-            marked: false
             gen: prev_gen
             edit_id
             kind: move kind
@@ -429,15 +465,16 @@ pub fn alloc_vec_node(mut heap: Heap, edit_id: u64, move kind: VecNodeKind) -> u
         assert next_id != jolt.vm.value.NO_ID
         heap.vec_nodes.push(VecNodeSlot {
             alive: true
-            marked: false
             gen: 0
             edit_id
             kind: move kind
         })
         next_id
     }
+    jolt.vm.intern.bit_set(mut heap.vec_alive_bits, id.to_u64())
     heap.live_vec_nodes += 1
     heap.total_allocs += 1
+    heap.alloc_bytes_since_gc += 48u64
     id
 }
 
@@ -446,10 +483,12 @@ pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) ->
         let last = heap.free_hamt_nodes.len() - 1
         let reused = heap.free_hamt_nodes[last]
         heap.free_hamt_nodes.truncate(last)
+        if heap.tx_recording {
+            heap.tx_reused_hamt_nodes.push(reused)
+        }
         let prev_gen = heap.hamt_nodes[reused.to_u64()].gen
         heap.hamt_nodes[reused.to_u64()] = HamtNodeSlot {
             alive: true
-            marked: false
             gen: prev_gen
             edit_id
             kind: move kind
@@ -460,15 +499,16 @@ pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) ->
         assert next_id != jolt.vm.value.NO_ID
         heap.hamt_nodes.push(HamtNodeSlot {
             alive: true
-            marked: false
             gen: 0
             edit_id
             kind: move kind
         })
         next_id
     }
+    jolt.vm.intern.bit_set(mut heap.hamt_alive_bits, id.to_u64())
     heap.live_hamt_nodes += 1
     heap.total_allocs += 1
+    heap.alloc_bytes_since_gc += 80u64
     id
 }
 
@@ -525,6 +565,11 @@ pub fn total_live_count(heap: Heap) -> u64 {
     heap.live_objs + heap.intern.strings.live_count + heap.live_vec_nodes + heap.live_hamt_nodes
 }
 
+pub fn total_alloc_bytes_since_gc(heap: Heap) -> u64 {
+    heap.alloc_bytes_since_gc + heap.intern.strings.alloc_bytes_since_gc
+}
+
 pub fn should_gc(heap: Heap) -> bool {
     total_live_count(heap) >= heap.next_gc_threshold
+        || (heap.gc_byte_threshold > 0u64 && total_alloc_bytes_since_gc(heap) >= heap.gc_byte_threshold)
 }

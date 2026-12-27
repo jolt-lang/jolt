@@ -868,7 +868,7 @@ priv fn target_proto_tags(vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.
                 .LazySeq { .. } => {
                     out.push("LazySeq"); out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
                 }
-                .Range { .. } => {
+                .LongRange { .. } | .Range { .. } => {
                     out.push("Range"); out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
                 }
                 .ChunkedSeq { .. } | .StringSeq { .. } => {
@@ -877,7 +877,7 @@ priv fn target_proto_tags(vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.
                 .MapEntry { .. } => {
                     out.push("MapEntry"); out.push("Vector"); out.push("IPersistentVector"); out.push("Associative"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("Indexed")
                 }
-                .Closure { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod { .. } => {
+                .Closure { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod(_) => {
                     out.push("Fn"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
                 }
                 .Atom { .. } => { out.push("Atom"); out.push("IDeref"); out.push("IMeta") }
@@ -1868,8 +1868,7 @@ priv fn new_jvm_coll_host(
         let .Some(entries) = extract_map_entries_host(vm.heap, rt.jvm, rest[0]) else {
             return .None
         }
-        let p = rt.jvm.linked_hash_maps.len().to_u32()
-        rt.jvm.linked_hash_maps.push(jolt.rt.jvm_nio_util.LinkedHashMapData { entries: [], access_order: false, table_allocated: false })
+        let p = jolt.rt.jvm_nio_util.alloc_linked_hash_map_slot(mut rt.jvm, jolt.rt.jvm_nio_util.LinkedHashMapData { entries: [], access_order: false, table_allocated: false })
         let lhm = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_LINKED_HASH_MAP, jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP, p)
         let u = p.to_u64()
         let rm = jolt.vm.heap.root_mark(vm.heap)
@@ -1940,8 +1939,7 @@ priv fn new_jvm_coll_host(
             .Ok(v) => move v
             .Err(e) => return .Some(.Err(e))
         }
-        let p = rt.jvm.linked_lists.len().to_u32()
-        rt.jvm.linked_lists.push(move items)
+        let p = jolt.rt.jvm_nio_util.alloc_linked_list_slot(mut rt.jvm, move items)
         return .Some(.Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_LINKED_LIST, jolt.rt.jvm_nio_util.JVM_KIND_LINKED_LIST, p)))
     }
     .None
@@ -2347,7 +2345,7 @@ priv fn coll_count_host(
                 }
                 cur = more
             }
-            .Range { .. } => {
+            .LongRange { .. } | .Range { .. } => {
                 match jolt.vm.ops.coll_count_checked(vm.heap, cur) {
                     .Ok(n) => { res = .Ok(acc + n.to_u64()) }
                     .Err(m) => { res = .Err(err_from_str_rt(mut vm, mut rt, m)) }
@@ -2779,8 +2777,7 @@ pub fn stream_copy_bytes_io(
             .Err(m) => return .Err(err_from_str(mut vm, m))
         }
         let cnt = bs.len().to_u32()
-        let pidx = rt.jvm.bais_list.len().to_u32()
-        rt.jvm.bais_list.push(jolt.rt.jvm_nio_util.BaisData { bytes: move bs, pos: 0u32, count: cnt, mark: 0u32, closed: false })
+        let pidx = jolt.rt.jvm_nio_util.alloc_bais_slot(mut rt.jvm, jolt.rt.jvm_nio_util.BaisData { bytes: move bs, pos: 0u32, count: cnt, mark: 0u32, closed: false })
         (jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_INPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM, pidx), true)
     } else {
         let pstr = str_val_with_rt(vm.heap, rt, src)
@@ -2804,8 +2801,7 @@ pub fn stream_copy_bytes_io(
             }
             return .Err(err_from_str(mut vm, "IOException: ClosedFileSystemException"))
         }
-        let pidx = rt.jvm.baos_list.len().to_u32()
-        rt.jvm.baos_list.push(jolt.rt.jvm_nio_util.BaosData { bytes: [], closed: false })
+        let pidx = jolt.rt.jvm_nio_util.alloc_baos_slot(mut rt.jvm, jolt.rt.jvm_nio_util.BaosData { bytes: [], closed: false })
         dst_baos_idx = .Some(pidx.to_u64())
         (jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_OUTPUT_STREAM, pidx), false)
     } else {
@@ -2877,6 +2873,7 @@ pub fn stream_copy_bytes_io(
         if vm.gc_inhibit == 0u32 && (chunk_idx & 255u64) == 0u64 {
             if jolt.rt.jvm_lang_math.approx_heap_live_bytes_with_jvm(vm.heap, rt.jvm) - start_live >= 4_194_304i64 {
                 let _ = gc_collect(mut vm, mut rt)
+                start_live = jolt.rt.jvm_lang_math.approx_heap_live_bytes_with_jvm(vm.heap, rt.jvm)
             }
         }
     }
@@ -3053,7 +3050,7 @@ priv fn fill_or_copy_array(
     let is_seq = init_v.is_obj() && {
         let u = init_v.as_obj_id().to_u64()
         u < vm.heap.objs.len() && vm.heap.objs[u].alive && match vm.heap.objs[u].obj {
-            .Vector { .. } | .SubVec { .. } | .List { .. } | .Cons { .. } | .EmptyList { .. } | .Range { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .HashSet { .. } | .SortedSet { .. } => true
+            .Vector { .. } | .SubVec { .. } | .List { .. } | .Cons { .. } | .EmptyList { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .HashSet { .. } | .SortedSet { .. } => true
             _ => false
         }
     }
@@ -3131,7 +3128,7 @@ priv fn pm_val_bit(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u64 {
         .Vector { .. } | .SubVec { .. } => 1u64 << 1u64
         .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => 1u64 << 2u64
         .HashSet { .. } | .SortedSet { .. } => 1u64 << 3u64
-        .List { .. } | .Cons { .. } | .EmptyList { .. } | .Range { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .StringSeq { .. } => 1u64 << 4u64
+        .List { .. } | .Cons { .. } | .EmptyList { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .StringSeq { .. } => 1u64 << 4u64
         .Symbol { .. } => 1u64 << 7u64
         .BigInt(_) | .BigDecimal { .. } | .Ratio { .. } | .RawDouble { .. } | .Long64(_) => 1u64 << 8u64
         _ => 0xffff_ffff_ffff_ffffu64
@@ -3148,7 +3145,10 @@ priv fn refresh_pm_cache(vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> Option<u32
     }
     let mu = mm_oid.to_u64()
     let (ver, mt, def_val) = match vm.heap.objs[mu].obj {
-        .Multimethod { version, method_table, default_val, .. } => (version, method_table, default_val)
+        .Multimethod(mb) => {
+            let m = mb.view()
+            (m.version, m.method_table, m.default_val)
+        }
         _ => (0u64, vm.heap.empty_map_val, jolt.vm.value.JVal.nil())
     }
     if ver != rt.pm_cached_ver {
@@ -3370,8 +3370,8 @@ priv fn write_val_with_rt(
             buf.push_byte(']')
             return .Ok(())
         }
-        .ArrayMap { keys, meta, .. } => {
-            let n = keys.len()
+        .ArrayMap { entries, meta, .. } => {
+            let n = entries.len()
             if mm_oid != no_id && (!meta.is_nil() || (pm_mask & (1u64 << 2u64)) != 0u64) {
                 if try_pm_dispatch(mut vm, mut rt, mm_oid, v, meta, mut buf)? {
                     return .Ok(())
@@ -3387,7 +3387,7 @@ priv fn write_val_with_rt(
             for i in 0..lim {
                 if i > 0 { buf.push_str(", ") }
                 let (k, val) = match vm.heap.objs[u].obj {
-                    .ArrayMap { keys, vals, .. } => (keys[i], vals[i])
+                    .ArrayMap { entries, .. } => entries[i]
                     _ => (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil())
                 }
                 write_val_with_rt(mut vm, mut rt, k, opts, depth + 1, mm_oid, pm_mask, mut buf)?
@@ -3604,7 +3604,7 @@ priv fn write_val_with_rt(
             buf.push_str(jolt.rt.print_read.pr_str_opts(vm.heap, v, opts))
             return .Ok(())
         }
-        .List { .. } | .Cons { .. } | .EmptyList { .. } | .Range { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .StringSeq { .. } => {
+        .List { .. } | .Cons { .. } | .EmptyList { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .StringSeq { .. } => {
             let meta = jolt.vm.ops.coll_meta(vm.heap, v)
             if mm_oid != no_id && (!meta.is_nil() || (pm_mask & (1u64 << 4u64)) != 0u64) {
                 if try_pm_dispatch(mut vm, mut rt, mm_oid, v, meta, mut buf)? {
@@ -4249,9 +4249,25 @@ pub fn str_val_with_rt(heap: jolt.vm.heap.Heap, rt: RuntimeHost, v: jolt.vm.valu
     jolt.rt.print_read.str_val(heap, v)
 }
 
+pub fn request_or_run_gc(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
+    if vm.gc_inhibit == 0u32 {
+        vm.gc_requested = false
+        let _ = gc_collect(mut vm, mut rt)
+    } else {
+        vm.gc_requested = true
+    }
+}
+
 pub fn gc_collect(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> jolt.vm.gc.GcStats {
+    vm.gc_requested = false
+    let prof = vm.gc_profile_enabled
+    let t_total: u64 = if prof { std.perf.now_ns() } else { 0u64 }
+    let t_pre: u64 = t_total
     let pre_live = jolt.rt.jvm_lang_math.approx_heap_live_bytes_with_jvm(vm.heap, rt.jvm).to_u64()
     if pre_live > rt.jvm.max_mem_bytes { rt.jvm.max_mem_bytes = pre_live }
+    if prof {
+        vm.gc_profile.pre_telemetry_ns += std.perf.now_ns() - t_pre
+    }
     let saved = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, rt.hierarchy)
     for v in rt.scheme_env.values_view() {
@@ -4275,9 +4291,13 @@ pub fn gc_collect(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> jolt.vm.gc.Gc
     for v in mut_out {
         jolt.vm.heap.push_root(mut vm.heap, v)
     }
+    let dead_list = jolt.vm.gc.SweepDeadList.new()
+    jolt.rt.jvm_nio_util.gc_begin_jvm_mark(mut rt.jvm)
     let cleanables: Vec<jolt.vm.value.JVal> = []
-    let stats = jolt.vm.eval.collect_vm_gc_with_hooks(
+    let stats = jolt.vm.eval.collect_vm_gc_with_hooks_and_dead(
         mut vm,
+        mut dead_list,
+        true,
         { h, is_pre_sweep, oid, mut out =>
             if is_pre_sweep {
                 cleanables = jolt.rt.jvm_nio_util.gc_process_weak_refs_pre_sweep(h, mut rt.jvm)
@@ -4286,7 +4306,7 @@ pub fn gc_collect(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> jolt.vm.gc.Gc
                 if u < h.objs.len() && h.objs[u].alive {
                     match h.objs[u].obj {
                         .JvmObj { kind, payload_idx, .. } => {
-                            jolt.rt.jvm_nio_util.gc_visit_jvm_obj(rt.jvm, kind, payload_idx, mut out)
+                            jolt.rt.jvm_nio_util.gc_visit_jvm_obj(mut rt.jvm, kind, payload_idx, mut out)
                         }
                         .Throwable { .. } => {
                             jolt.rt.jvm_nio_util.gc_visit_throwable_suppressed(h, rt.jvm, oid, mut out)
@@ -4299,9 +4319,24 @@ pub fn gc_collect(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> jolt.vm.gc.Gc
     )
     jolt.vm.heap.pop_roots(mut vm.heap, saved)
     rt.jvm.gc_count += 1u64
-    jolt.rt.jvm_nio_util.gc_sweep_jvm_store(vm.heap, mut rt.jvm)
+    let t_jvm: u64 = if prof { std.perf.now_ns() } else { 0u64 }
+    jolt.rt.jvm_nio_util.gc_sweep_jvm_store(mut rt.jvm, dead_list)
+    if prof {
+        vm.gc_profile.jvm_sweep_ns += std.perf.now_ns() - t_jvm
+    }
+    let t_post: u64 = if prof { std.perf.now_ns() } else { 0u64 }
     let live_b = jolt.rt.jvm_lang_math.approx_heap_live_bytes_with_jvm(vm.heap, rt.jvm).to_u64()
     if live_b > rt.jvm.max_mem_bytes { rt.jvm.max_mem_bytes = live_b }
+    if prof {
+        let now = std.perf.now_ns()
+        vm.gc_profile.post_telemetry_ns += now - t_post
+        let dur = now - t_total
+        vm.gc_profile.total_gc_ns += dur
+        vm.gc_profile.last_gc_ns = dur
+        if dur > vm.gc_profile.max_gc_ns {
+            vm.gc_profile.max_gc_ns = dur
+        }
+    }
     if !cleanables.is_empty() {
         let clean_mark = jolt.vm.heap.root_mark(vm.heap)
         for thunk in cleanables {
@@ -4421,17 +4456,17 @@ priv fn get_mm_obj_id(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
     match heap.objs[u].obj {
-        .Multimethod { .. } => .Some(v.as_obj_id())
+        .Multimethod(_) => .Some(v.as_obj_id())
         .Closure { upvalues, meta, .. } => {
             if !upvalues.is_empty() && upvalues[0].is_obj() {
                 let u0 = upvalues[0].as_obj_id().to_u64()
-                if u0 < heap.objs.len() && heap.objs[u0].alive && (heap.objs[u0].obj is .Multimethod { .. }) {
+                if u0 < heap.objs.len() && heap.objs[u0].alive && (heap.objs[u0].obj is .Multimethod(_)) {
                     return .Some(upvalues[0].as_obj_id())
                 }
             }
             if upvalues.len() >= 2 {
                 if jolt.vm.ops.as_i64_exact(heap, upvalues[1]) is .Some(id) {
-                    if id >= 0 && id.to_u64() < heap.objs.len() && heap.objs[id.to_u64()].alive && (heap.objs[id.to_u64()].obj is .Multimethod { .. }) {
+                    if id >= 0 && id.to_u64() < heap.objs.len() && heap.objs[id.to_u64()].alive && (heap.objs[id.to_u64()].obj is .Multimethod(_)) {
                         if !meta.is_nil() {
                             for pair in jolt.vm.ops.map_entries_raw(heap, meta) {
                                 if pair.0.is_keyword() {
@@ -4480,8 +4515,9 @@ priv fn mm_resolve_method(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, mm_oid: u32,
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid multimethod"))
     }
     let (name, default_val, hvar, method_table, prefer_table) = match vm.heap.objs[mu].obj {
-        .Multimethod { name, default_val, hierarchy_var, method_table, prefer_table, .. } => {
-            (name.clone(), default_val, hierarchy_var, method_table, prefer_table)
+        .Multimethod(mb) => {
+            let m = mb.view()
+            (m.name.clone(), m.default_val, m.hierarchy_var, m.method_table, m.prefer_table)
         }
         _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "not a multimethod"))
     }
@@ -4646,7 +4682,7 @@ priv fn dispatch_clojure_string(
                 }
             }
             let is_callable_r = r_arg.is_host_fn() || r_arg.is_keyword() || r_arg.is_sym_spelling() || r_arg.is_var()
-                || (r_arg.is_obj() && (vm.heap.objs[r_arg.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. }))
+                || (r_arg.is_obj() && (vm.heap.objs[r_arg.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod(_) | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. }))
             if !is_callable_r {
                 let cn = val_class_name_for_err(vm, rt, r_arg)
                 return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ClassCastException: $cn cannot be cast to clojure.lang.IFn"))
@@ -5670,7 +5706,7 @@ pub fn dispatch_host(
     if full.starts_with("System/") {
         let sub: view str = full[7..full.len()]
         if sub == "gc" && args.is_empty() {
-            let _ = gc_collect(mut vm, mut rt)
+            request_or_run_gc(mut vm, mut rt)
             return .Ok(jolt.vm.value.JVal.nil())
         }
         if sub == "exit" {
@@ -5690,6 +5726,9 @@ pub fn dispatch_host_io(
     host_fn_id: u32,
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    if !rt.jvm.deferred_close_fds.is_empty() {
+        jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
+    }
     let hu = host_fn_id.to_u64()
     if hu >= vm.host_fns.len() {
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
@@ -5834,7 +5873,7 @@ pub fn dispatch_host_io(
     if full.starts_with("System/") {
         let sub: view str = full[7..full.len()]
         if sub == "gc" && args.is_empty() {
-            let _ = gc_collect(mut vm, mut rt)
+            request_or_run_gc(mut vm, mut rt)
             return .Ok(jolt.vm.value.JVal.nil())
         }
         if sub == "exit" {
@@ -5851,7 +5890,7 @@ pub fn dispatch_host_io(
         let rest: Vec<jolt.vm.value.JVal> = []
         for i in 2..args.len() { rest.push(args[i]) }
         if (cname == "System" || cname == "java.lang.System") && member == "gc" && rest.is_empty() {
-            let _ = gc_collect(mut vm, mut rt)
+            request_or_run_gc(mut vm, mut rt)
             return .Ok(jolt.vm.value.JVal.nil())
         }
         if (cname == "System" || cname == "java.lang.System") && member == "exit" {
@@ -5867,9 +5906,15 @@ pub fn dispatch_host_io(
             rt.jvm.threads[tp.to_u64()].state = 1u8
             let su = vm.cur_fiber_slot.to_u64()
             let saved_bf = if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj } else { jolt.vm.value.NO_ID }
+            let rm_tv = jolt.vm.heap.root_mark(vm.heap)
+            jolt.vm.heap.push_root(mut vm.heap, tv)
+            if saved_bf != jolt.vm.value.NO_ID {
+                jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(saved_bf))
+            }
             if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj = jolt.vm.value.NO_ID }
             let _ = call_with_host(mut vm, mut rt, rest[0], [])
             if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj = saved_bf }
+            jolt.vm.heap.pop_roots(mut vm.heap, rm_tv)
             rt.jvm.threads[tp.to_u64()].alive = false
             rt.jvm.threads[tp.to_u64()].state = 5u8
         }
@@ -5982,7 +6027,7 @@ pub fn dispatch_host_io(
         let rest: Vec<jolt.vm.value.JVal> = []
         for i in 2..args.len() { rest.push(args[i]) }
         if (cname == "System" || cname == "java.lang.System") && member == "gc" && rest.is_empty() {
-            let _ = gc_collect(mut vm, mut rt)
+            request_or_run_gc(mut vm, mut rt)
             return .Ok(jolt.vm.value.JVal.nil())
         }
         if (cname == "System" || cname == "java.lang.System") && member == "exit" {
@@ -6241,7 +6286,7 @@ priv fn dispatch_rt_internal(
             return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected multimethod"))
         }
         return match vm.heap.objs[mm_oid.to_u64()].obj {
-            .Multimethod { dispatch_fn, .. } => .Ok(dispatch_fn)
+            .Multimethod(mb) => .Ok(mb.view().dispatch_fn)
             _ => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "not multimethod"))
         }
     }
@@ -6490,7 +6535,7 @@ priv fn invoke_static_rt(
     for i in 2..args.len() { rest.push(args[i]) }
     let _ = use_io
     if (cname == "System" || cname == "java.lang.System") && member == "gc" && rest.is_empty() {
-        let _ = gc_collect(mut vm, mut rt)
+        request_or_run_gc(mut vm, mut rt)
         return .Ok(jolt.vm.value.JVal.nil())
     }
     if (cname == "System" || cname == "java.lang.System") && member == "exit" {
@@ -6506,9 +6551,15 @@ priv fn invoke_static_rt(
             rt.jvm.threads[tp.to_u64()].state = 1u8
             let su = vm.cur_fiber_slot.to_u64()
             let saved_bf = if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj } else { jolt.vm.value.NO_ID }
+            let rm_tv = jolt.vm.heap.root_mark(vm.heap)
+            jolt.vm.heap.push_root(mut vm.heap, tv)
+            if saved_bf != jolt.vm.value.NO_ID {
+                jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(saved_bf))
+            }
             if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj = jolt.vm.value.NO_ID }
             let _ = call_with_host(mut vm, mut rt, rest[0], [])
             if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj = saved_bf }
+            jolt.vm.heap.pop_roots(mut vm.heap, rm_tv)
             rt.jvm.threads[tp.to_u64()].alive = false
             rt.jvm.threads[tp.to_u64()].state = 5u8
         }
@@ -6584,7 +6635,7 @@ priv fn invoke_method_rt(
         if mname == "fn" && rest.is_empty() {
             let vval = jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid)
             let is_ifn = vval.is_host_fn() || vval.is_keyword() || vval.is_sym_spelling() || vval.is_var()
-                || (vval.is_obj() && (vm.heap.objs[vval.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. }))
+                || (vval.is_obj() && (vm.heap.objs[vval.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod(_) | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. }))
             if is_ifn { return .Ok(vval) }
             let cls = val_class_name_for_err(vm, rt, vval)
             return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "class $cls cannot be cast to class clojure.lang.IFn"))
@@ -6605,8 +6656,7 @@ priv fn invoke_method_rt(
                 if bf != jolt.vm.value.NO_ID {
                     if jolt.vm.eval.find_binding_cell(vm, bf, vid) is .Some((_, cell_idx)) {
                         if vm.heap.objs[cell_idx.to_u64()].obj is .BindingCell { val, .. } {
-                            let tidx = rt.jvm.tbox_items.len().to_u32()
-                            rt.jvm.tbox_items.push(jolt.rt.jvm_nio_util.TBoxData { thread: jolt.vm.value.JVal.nil(), val })
+                            let tidx = jolt.rt.jvm_nio_util.alloc_tbox_slot(mut rt.jvm, jolt.rt.jvm_nio_util.TBoxData { thread: jolt.vm.value.JVal.nil(), val })
                             return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_VAR_TBOX, jolt.rt.jvm_nio_util.JVM_KIND_VAR_TBOX, tidx))
                         }
                     }
@@ -6652,9 +6702,14 @@ priv fn invoke_method_rt(
             if !target.is_nil() {
                 let su = vm.cur_fiber_slot.to_u64()
                 let saved_bf = if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj } else { jolt.vm.value.NO_ID }
+                let rm_bf = jolt.vm.heap.root_mark(vm.heap)
+                if saved_bf != jolt.vm.value.NO_ID {
+                    jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(saved_bf))
+                }
                 if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj = jolt.vm.value.NO_ID }
                 let _ = call_with_host(mut vm, mut rt, target, [])
                 if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj = saved_bf }
+                jolt.vm.heap.pop_roots(mut vm.heap, rm_bf)
             }
             rt.jvm.threads[tu].alive = false
             rt.jvm.threads[tu].state = 5u8
@@ -6669,16 +6724,22 @@ priv fn invoke_method_rt(
                 rt.jvm.threads[tu].state = 1u8
                 let su = vm.cur_fiber_slot.to_u64()
                 let saved_bf = if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj } else { jolt.vm.value.NO_ID }
+                let rm_tv = jolt.vm.heap.root_mark(vm.heap)
+                jolt.vm.heap.push_root(mut vm.heap, tv)
+                if saved_bf != jolt.vm.value.NO_ID {
+                    jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(saved_bf))
+                }
                 if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj = jolt.vm.value.NO_ID }
                 let _ = call_with_host(mut vm, mut rt, rest[0], [])
                 if su < vm.fibers.len() { vm.fibers[su].binding_frame_obj = saved_bf }
+                jolt.vm.heap.pop_roots(mut vm.heap, rm_tv)
                 rt.jvm.threads[tu].alive = false
                 rt.jvm.threads[tu].state = 5u8
             }
             return .Ok(tv)
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_RUNTIME && mname == "gc" && rest.is_empty() {
-            let _ = gc_collect(mut vm, mut rt)
+            request_or_run_gc(mut vm, mut rt)
             return .Ok(jolt.vm.value.JVal.nil())
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_CLEANABLE && mname == "clean" && rest.is_empty() {
@@ -7261,8 +7322,7 @@ priv fn invoke_method_rt(
                 if err_opt is .Some(e) {
                     return .Err(e)
                 }
-                let p = rt.jvm.unmod_sets.len().to_u32()
-                rt.jvm.unmod_sets.push(move uniq)
+                let p = jolt.rt.jvm_nio_util.alloc_unmod_set_slot(mut rt.jvm, move uniq)
                 return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_SET, jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_SET, p))
             }
         }
@@ -7441,7 +7501,7 @@ priv fn invoke_method_rt(
         }
     }
     // Closure / Multimethod / HostFn .invoke
-    if mname == "invoke" && (recv.is_host_fn() || recv.is_keyword() || recv.is_sym_spelling() || (recv.is_obj() && (vm.heap.objs[recv.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod { .. }))) {
+    if mname == "invoke" && (recv.is_host_fn() || recv.is_keyword() || recv.is_sym_spelling() || (recv.is_obj() && (vm.heap.objs[recv.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod(_)))) {
         return call_with_host(mut vm, mut rt, recv, rest)
     }
     if jolt.rt.jvm_nio_util.classify_jvm_coll(vm.heap, recv) != 0u8 || jolt.rt.jvm_nio_util.is_record_val(vm.heap, recv) {
@@ -8082,13 +8142,13 @@ priv fn dispatch_clojure_core(
         return .Ok(jolt.vm.value.JVal.bool_val(ok))
     }
     if name == "fn?" {
-        let ok = !args.is_empty() && (args[0].is_host_fn() || (args[0].is_obj() && (vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .Closure { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod { .. })))
+        let ok = !args.is_empty() && (args[0].is_host_fn() || (args[0].is_obj() && (vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .Closure { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod(_))))
         return .Ok(jolt.vm.value.JVal.bool_val(ok))
     }
     if name == "ifn?" {
         let v = if args.is_empty() { nil_v } else { args[0] }
         let ok = v.is_host_fn() || v.is_keyword() || v.is_sym_spelling() || v.is_var()
-            || (v.is_obj() && (vm.heap.objs[v.as_obj_id().to_u64()].obj is .Closure { .. } | .Symbol { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. } | .RecordInstance { .. } | .TransientVector { .. } | .TransientMap { .. } | .TransientSet { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod { .. }))
+            || (v.is_obj() && (vm.heap.objs[v.as_obj_id().to_u64()].obj is .Closure { .. } | .Symbol { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. } | .RecordInstance { .. } | .TransientVector { .. } | .TransientMap { .. } | .TransientSet { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod(_)))
             || val_implements_iface(vm, v, "clojure.lang.IFn")
         return .Ok(jolt.vm.value.JVal.bool_val(ok))
     }
@@ -8898,21 +8958,21 @@ priv fn dispatch_clojure_core(
             while cur != jolt.vm.value.NO_ID {
                 let cu = cur.to_u64()
                 if cu >= vm.heap.objs.len() || !vm.heap.objs[cu].alive { break }
-                let (p_val, vids, cids) = match vm.heap.objs[cu].obj {
-                    .BindingFrame { parent, var_ids, cell_objs, .. } => {
-                        let cv: Vec<u32> = []; Vec.append_copy(mut cv, var_ids)
-                        let cc: Vec<u32> = []; Vec.append_copy(mut cc, cell_objs)
-                        (parent, move cv, move cc)
+                let (p_val, ents) = match vm.heap.objs[cu].obj {
+                    .BindingFrame { parent, entries, .. } => {
+                        let ce: Vec<(u32, u32)> = []
+                        for pair in entries { ce.push(pair) }
+                        (parent, move ce)
                     }
                     _ => break
                 }
-                for i in 0..vids.len() {
-                    if !seen.contains(vids[i]) {
-                        seen.insert(vids[i])
-                        let c_u = cids[i].to_u64()
+                for pair in ents {
+                    if !seen.contains(pair.0) {
+                        seen.insert(pair.0)
+                        let c_u = pair.1.to_u64()
                         if c_u < vm.heap.objs.len() && vm.heap.objs[c_u].alive {
                             if vm.heap.objs[c_u].obj is .BindingCell { val, .. } {
-                                out = jolt.vm.ops.map_assoc(mut vm.heap, out, jolt.vm.value.JVal.var_id(vids[i]), val).ok() ?? out
+                                out = jolt.vm.ops.map_assoc(mut vm.heap, out, jolt.vm.value.JVal.var_id(pair.0), val).ok() ?? out
                             }
                         }
                     }
@@ -9134,7 +9194,7 @@ priv fn dispatch_clojure_core(
         if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "__defmulti expects name and dispatch-fn")) }
         let mm_name = str_val_with_rt(vm.heap, rt, args[0])
         let default_v = if args.len() >= 3 { args[2] } else { jolt.vm.heap.intern_keyword(mut vm.heap, .None, "default") }
-        let mm_oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod {
+        let mm_oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
             name: mm_name
             dispatch_fn: args[1]
             default_val: default_v
@@ -9142,7 +9202,7 @@ priv fn dispatch_clojure_core(
             method_table: vm.heap.empty_map_val
             prefer_table: vm.heap.empty_map_val
             version: 1
-        })
+        })))
         vm.env.multimethods.push(mm_oid)
         vm.env.multimethod_version += 1
         let mm_val = jolt.vm.value.JVal.obj_id(mm_oid)
@@ -9160,9 +9220,12 @@ priv fn dispatch_clojure_core(
         let u = mm_oid.to_u64()
         let old = std.mem.replace(mut vm.heap.objs[u].obj, .Free)
         vm.heap.objs[u].obj = match move old {
-            .Multimethod { name: mn, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => {
-                let nmt = jolt.vm.ops.map_assoc(mut vm.heap, method_table, args[1], args[2]).ok() ?? method_table
-                .Multimethod { name: move mn, dispatch_fn, default_val, hierarchy_var, method_table: nmt, prefer_table, version: version + 1 }
+            .Multimethod(mb) => {
+                let m = mb.take()
+                let nmt = jolt.vm.ops.map_assoc(mut vm.heap, m.method_table, args[1], args[2]).ok() ?? m.method_table
+                .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+                    name: move m.name, dispatch_fn: m.dispatch_fn, default_val: m.default_val, hierarchy_var: m.hierarchy_var, method_table: nmt, prefer_table: m.prefer_table, version: m.version + 1
+                }))
             }
             other => move other
         }
@@ -9174,7 +9237,7 @@ priv fn dispatch_clojure_core(
         let .Some(mm_oid) = get_mm_obj_id(vm.heap, args[0]) else {
             return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected multimethod"))
         }
-        let dfn = match vm.heap.objs[mm_oid.to_u64()].obj { .Multimethod { dispatch_fn, .. } => dispatch_fn, _ => nil_v }
+        let dfn = match vm.heap.objs[mm_oid.to_u64()].obj { .Multimethod(mb) => mb.view().dispatch_fn, _ => nil_v }
         let call_args: Vec<jolt.vm.value.JVal> = []
         for i in 1..args.len() { call_args.push(args[i]) }
         let dval = call_with_host(mut vm, mut rt, dfn, call_args)?
@@ -9183,7 +9246,7 @@ priv fn dispatch_clojure_core(
     }
     if name == "methods" {
         let .Some(mm_oid) = get_mm_obj_id(vm.heap, args[0]) else { return .Ok(vm.heap.empty_map_val) }
-        return match vm.heap.objs[mm_oid.to_u64()].obj { .Multimethod { method_table, .. } => .Ok(method_table), _ => .Ok(vm.heap.empty_map_val) }
+        return match vm.heap.objs[mm_oid.to_u64()].obj { .Multimethod(mb) => .Ok(mb.view().method_table), _ => .Ok(vm.heap.empty_map_val) }
     }
     if name == "get-method" {
         let .Some(mm_oid) = get_mm_obj_id(vm.heap, args[0]) else { return .Ok(nil_v) }
@@ -9194,9 +9257,12 @@ priv fn dispatch_clojure_core(
         let u = mm_oid.to_u64()
         let old = std.mem.replace(mut vm.heap.objs[u].obj, .Free)
         vm.heap.objs[u].obj = match move old {
-            .Multimethod { name: mn, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => {
-                let nmt = jolt.vm.ops.map_dissoc(mut vm.heap, method_table, args[1]).ok() ?? method_table
-                .Multimethod { name: move mn, dispatch_fn, default_val, hierarchy_var, method_table: nmt, prefer_table, version: version + 1 }
+            .Multimethod(mb) => {
+                let m = mb.take()
+                let nmt = jolt.vm.ops.map_dissoc(mut vm.heap, m.method_table, args[1]).ok() ?? m.method_table
+                .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+                    name: move m.name, dispatch_fn: m.dispatch_fn, default_val: m.default_val, hierarchy_var: m.hierarchy_var, method_table: nmt, prefer_table: m.prefer_table, version: m.version + 1
+                }))
             }
             other => move other
         }
@@ -9208,9 +9274,12 @@ priv fn dispatch_clojure_core(
         let u = mm_oid.to_u64()
         let old = std.mem.replace(mut vm.heap.objs[u].obj, .Free)
         vm.heap.objs[u].obj = match move old {
-            .Multimethod { name: mn, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => {
-                let npt = hier_set_add(mut vm, prefer_table, args[1], args[2])
-                .Multimethod { name: move mn, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table: npt, version: version + 1 }
+            .Multimethod(mb) => {
+                let m = mb.take()
+                let npt = hier_set_add(mut vm, m.prefer_table, args[1], args[2])
+                .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+                    name: move m.name, dispatch_fn: m.dispatch_fn, default_val: m.default_val, hierarchy_var: m.hierarchy_var, method_table: m.method_table, prefer_table: npt, version: m.version + 1
+                }))
             }
             other => move other
         }
@@ -9218,7 +9287,7 @@ priv fn dispatch_clojure_core(
     }
     if name == "prefers" {
         let .Some(mm_oid) = get_mm_obj_id(vm.heap, args[0]) else { return .Ok(vm.heap.empty_map_val) }
-        return match vm.heap.objs[mm_oid.to_u64()].obj { .Multimethod { prefer_table, .. } => .Ok(prefer_table), _ => .Ok(vm.heap.empty_map_val) }
+        return match vm.heap.objs[mm_oid.to_u64()].obj { .Multimethod(mb) => .Ok(mb.view().prefer_table), _ => .Ok(vm.heap.empty_map_val) }
     }
 
     // --- JVM & arrays ---
@@ -11136,7 +11205,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         pb_pmd.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
         pb_pmd.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 1u8)
         let pm_dfn = jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_pmd.finish(mut vm))
-        let pm_oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod {
+        let pm_oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
             name: "print-method"
             dispatch_fn: pm_dfn
             default_val: jolt.vm.heap.intern_keyword(mut vm.heap, .None, "default")
@@ -11144,7 +11213,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
             method_table: vm.heap.empty_map_val
             prefer_table: vm.heap.empty_map_val
             version: 1
-        })
+        })))
         vm.env.multimethods.push(pm_oid)
         vm.env.multimethod_version += 1
         let k_jmm = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "multimethod")

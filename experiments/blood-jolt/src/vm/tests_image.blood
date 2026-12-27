@@ -162,14 +162,10 @@ test "jolt_vm_image_full_round_trip_populated_vm" {
     let .Ok(q_v) = jolt.vm.ops.queue_conj(mut vm.heap, q_v, jolt.vm.value.JVal.fixnum(101)) else { assert false; return }
     let .Ok(q_v) = jolt.vm.ops.queue_conj(mut vm.heap, q_v, jolt.vm.value.JVal.fixnum(202)) else { assert false; return }
 
-    let range_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-        start: jolt.vm.value.JVal.fixnum(0)
-        end: jolt.vm.value.JVal.fixnum(10)
-        step: jolt.vm.value.JVal.fixnum(2)
-        is_long: true
-        cur_i64: 0
-        end_i64: 10
-        step_i64: 2
+    let range_v = jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange {
+        cur: 0
+        end: 10
+        step: 2
         meta: nil_v
     })
     let chunked_v = jolt.vm.heap.alloc_obj(mut vm.heap, .ChunkedSeq {
@@ -284,7 +280,7 @@ test "jolt_vm_image_full_round_trip_populated_vm" {
         assert false
         return
     }
-    let mm_obj_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod {
+    let mm_obj_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
         name: "app.core/dispatch"
         dispatch_fn: closure_v
         default_val: jolt.vm.heap.intern_keyword(mut vm.heap, .None, "default")
@@ -292,7 +288,7 @@ test "jolt_vm_image_full_round_trip_populated_vm" {
         method_table: jolt.vm.ops.map_empty(vm.heap)
         prefer_table: jolt.vm.ops.map_empty(vm.heap)
         version: 3
-    })
+    })))
     vm.env.multimethods.push(mm_obj_id)
 
     // Cyclic MutCell <-> Atom graph + self-referential Atom!
@@ -831,8 +827,7 @@ test "jolt_vm_image_rejects_live_transient_and_runtime_handles" {
     let _ = jolt.vm.heap.alloc_obj(mut vm5.heap, .BindingFrame {
         owner_id: 1
         parent: jolt.vm.value.JVal.nil()
-        var_ids: []
-        cell_objs: []
+        entries: []
     })
     assert jolt.vm.image.freeze_vm(vm5, TEST_FP).is_err()
 
@@ -1154,4 +1149,47 @@ test "jolt_vm_reg4b_m01_rejects_malformed_force_proto_arity" {
         .Ok(_) => assert false
         .Err(msg) => assert msg.contains("DELAY_FORCE_PROTO_ID")
     }
+}
+
+test "jolt_vm_image_holes_reused_gens_and_64b_variants" {
+    let vm = jolt.vm.eval.Vm.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let ka = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "k")
+    let _dead1 = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.fixnum(1) })
+    let _dead2 = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.fixnum(2) })
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    // Reallocate into freed slots so gen > 0 and holes exist.
+    let lr = jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange { cur: 5, end: 15, step: 5, meta: nil_v })
+    let nr = jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
+        start: jolt.vm.value.JVal.fixnum(0), end: nil_v, step: jolt.vm.value.JVal.fixnum(1), meta: nil_v
+    })
+    let am = jolt.vm.ops.map_from_pairs(mut vm.heap, [(ka, lr), (jolt.vm.value.JVal.fixnum(1), nr)])
+    let mm_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+        name: "img/mm"
+        dispatch_fn: am
+        default_val: ka
+        hierarchy_var: nil_v
+        method_table: vm.heap.empty_map_val
+        prefer_table: vm.heap.empty_map_val
+        version: 7u64
+    })))
+    vm.env.multimethods.push(mm_id)
+    let vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "holder")
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid, jolt.vm.value.JVal.obj_id(mm_id))
+    let img = jolt.vm.image.freeze_vm(vm, TEST_FP).ok() ?? []
+    assert !img.is_empty()
+    let thawed = match jolt.vm.image.thaw_vm(img, TEST_FP, vm.host_fn_by_name) {
+        .Ok(v) => move v
+        .Err(e) => { dbg(e); assert false; jolt.vm.eval.Vm.new() }
+    }
+    let tv = thawed.env.vars[vid.to_u64()].root
+    let .Multimethod(mb) = thawed.heap.objs[tv.as_obj_id().to_u64()].obj else { assert false; return }
+    assert mb.view().name == "img/mm"
+    assert mb.view().version == 7u64
+    let tam = mb.view().dispatch_fn
+    let tlr = jolt.vm.ops.map_get(thawed.heap, tam, ka, nil_v)
+    assert thawed.heap.objs[tlr.as_obj_id().to_u64()].obj is .LongRange { .. }
+    assert jolt.vm.ops.coll_count(thawed.heap, tlr) == 2u32
+    let tnr = jolt.vm.ops.map_get(thawed.heap, tam, jolt.vm.value.JVal.fixnum(1), nil_v)
+    assert thawed.heap.objs[tnr.as_obj_id().to_u64()].obj is .Range { .. }
 }

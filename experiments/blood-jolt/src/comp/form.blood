@@ -1205,8 +1205,7 @@ priv fn make_source_meta(
     let v_col = jolt.vm.value.JVal.fixnum(col.to_i64())
     let nil_v = jolt.vm.value.JVal.nil()
     jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
-        keys: [ctx.k_line, ctx.k_col]
-        vals: [v_line, v_col]
+        entries: [(ctx.k_line, v_line), (ctx.k_col, v_col)]
         meta: nil_v
         hash_cache: 0
         has_hash: false

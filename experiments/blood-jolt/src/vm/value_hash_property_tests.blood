@@ -212,9 +212,8 @@ priv fn gen_sample(mut t: std.Tape, mut heap: jolt.vm.heap.Heap, mut store: jolt
         2 => SampleVal { val: jolt.vm.ops.list_from_slice(mut heap, [inner.val]), has_float_or_double: inner.has_float_or_double, has_jvm_obj: inner.has_jvm_obj }
         3 => SampleVal { val: jolt.vm.ops.vec_from_slice(mut heap, []), has_float_or_double: false, has_jvm_obj: false }
         4 => SampleVal {
-            val: jolt.vm.heap.alloc_obj(mut heap, .Range {
-                start: jolt.vm.value.JVal.fixnum(1), end: jolt.vm.value.JVal.fixnum(2), step: jolt.vm.value.JVal.fixnum(1),
-                is_long: true, cur_i64: 1, end_i64: 2, step_i64: 1, meta: jolt.vm.value.JVal.nil()
+            val: jolt.vm.heap.alloc_obj(mut heap, .LongRange {
+                cur: 1, end: 2, step: 1, meta: jolt.vm.value.JVal.nil()
             }),
             has_float_or_double: false, has_jvm_obj: false
         }

@@ -2475,7 +2475,7 @@ test "jolt_rt_reg4d_h02_terminal_gc_cleaner_preserves_done_dead_state" {
             // Register a Cleanable with an unrooted referent so terminal gc_collect runs thunk via call_with_host.
             let unrooted = vec_of(mut vm, [fx(42)])
             let ref_gen = vm.heap.objs[unrooted.as_obj_id().to_u64()].gen
-            rt.jvm.cleanables.push(jolt.rt.jvm_nio_util.CleanableData {
+            let _ = jolt.rt.jvm_nio_util.alloc_cleanable_slot(mut rt.jvm, jolt.rt.jvm_nio_util.CleanableData {
                 referent: unrooted
                 referent_gen: ref_gen
                 thunk

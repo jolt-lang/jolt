@@ -840,7 +840,7 @@ priv fn run_compiled_native(
     engine.stats.bailouts += 1
 
     if bail_reason == jolt.jit.host.BAIL_STEPS {
-        if vm.external_gc_driver && vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+        if vm.external_gc_driver && vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
             vm.fibers[su].mutator_state = .AtSafepoint
             return .GcSafepoint {
                 pc: bail_pc
@@ -1343,7 +1343,7 @@ priv fn poll_gc_at_boundary(
     if vm.step_count >= next_gc_poll_step {
         next_gc_poll_step = next_gc_poll_target(vm.step_count)
     }
-    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+    if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
         trim_fiber_regs_to_top(mut vm, su)
         let restore_running = jolt.vm.fiber.can_resume_fiber(vm, su.to_u32())
         if restore_running {
@@ -1554,7 +1554,7 @@ priv fn fast_seq_prim_eval(
             let r = jolt.vm.ops.list_from_slice(mut vm.heap, [val])
             return .Some(r)
         }
-        .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .Queue { .. }
+        .LongRange { .. } | .Range { .. } | .LongRange { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .Queue { .. }
         | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
         | .HashSet { .. } | .SortedSet { .. } => ()
         _ => return .None
@@ -1719,7 +1719,7 @@ priv fn fast_op_count(
         .List { count, .. } => count.to_i64()
         .Vector { count, .. } => count.to_i64()
         .SubVec { start, end, .. } => if end > start { (end - start).to_i64() } else { 0i64 }
-        .ArrayMap { keys, .. } => keys.len().to_i64()
+        .ArrayMap { entries, .. } => entries.len().to_i64()
         .HashMap { count, .. } => count.to_i64()
         .SortedMap { entries, .. } => entries.len().to_i64()
         .HashSet { map_val, .. } => jolt.vm.ops.map_count(vm.heap, map_val).to_i64()
@@ -1859,28 +1859,25 @@ priv fn fast_op_make_map(
     }
     let nil_v = jolt.vm.value.JVal.nil()
     if cnt <= jolt.vm.heap.ARRAY_MAP_THRESHOLD {
-        let keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
-        let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
+        let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(cnt)
         for i in 0..cnt {
             let k = rs[src_base + i * 2u64]
             let v = rs[src_base + i * 2u64 + 1u64]
             let found: Option<u64> = .None
-            for j in 0..keys.len() {
-                if jolt.vm.ops.key_matches(vm.heap, keys[j], k) {
+            for j in 0..entries.len() {
+                if jolt.vm.ops.key_matches(vm.heap, entries[j].0, k) {
                     found = .Some(j)
                     break
                 }
             }
             if found is .Some(j) {
-                vals[j] = v
+                entries[j] = (entries[j].0, v)
             } else {
-                keys.push(k)
-                vals.push(v)
+                entries.push((k, v))
             }
         }
         return jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayMap {
-            keys: move keys
-            vals: move vals
+            entries: move entries
             meta: nil_v
             hash_cache: 0
             has_hash: false
@@ -3633,7 +3630,7 @@ priv fn run_jit_fast_slice(
                                 .Vector { count, .. } => .Some(if count == 0u32 { 0i64 } else { 1i64 })
                                 .SubVec { start, end, .. } => .Some(if start >= end { 0i64 } else { 1i64 })
                                 .LazySeq { realized, .. } => if !realized { .Some(6i64) } else { .None }
-                                .ArrayMap { keys, .. } => .Some(if keys.is_empty() { 0i64 } else { 4i64 })
+                                .ArrayMap { entries, .. } => .Some(if entries.is_empty() { 0i64 } else { 4i64 })
                                 .HashMap { count, .. } => .Some(if count == 0u32 { 0i64 } else { 4i64 })
                                 _ => .None
                             }
@@ -3923,7 +3920,7 @@ priv fn run_jit_fast_slice(
             let cur_step = step_start + ticks
             if cur_step >= poll_step {
                 poll_step = next_gc_poll_target(cur_step)
-                if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
                     vm.fibers[su].mutator_state = .AtSafepoint
                     exit_res = .GcSafepoint
                     break
@@ -4153,7 +4150,7 @@ priv fn run_jit_fast_slice(
             let cur_step = step_start + ticks
             if cur_step >= poll_step {
                 poll_step = next_gc_poll_target(cur_step)
-                if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
                     vm.fibers[su].mutator_state = .AtSafepoint
                     exit_res = .GcSafepoint
                     break
@@ -4298,7 +4295,7 @@ pub fn jit_run_scheduler_with_gc(
                                         if vm.step_count >= next_gc_poll_step {
                                             next_gc_poll_step = next_gc_poll_target(vm.step_count)
                                         }
-                                        if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                                        if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
                                             poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
                                         }
                                         if !jolt.vm.fiber.can_resume_fiber(vm, slot) {
@@ -4942,7 +4939,7 @@ pub fn jit_run_to_completion(
                 }
                 .Preempt { .. } => {
                     // H-03 + H-04: poll only when not under an external GC driver, then yield to ready queue.
-                    if !vm.external_gc_driver && vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                    if !vm.external_gc_driver && vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
                         jolt.vm.fiber.safepoint_poll(mut vm)
                     }
                     vm.cur_fiber_slot = jolt.vm.value.NO_ID
@@ -5092,14 +5089,14 @@ pub fn jit_run_to_completion_with_gc(
                     jolt.vm.fiber.finish_fiber(mut vm, cur, false, v)
                     if (ns_delta >= budget || (ns_delta == 0u64 && budget <= 1u64))
                         && vm.gc_inhibit == 0u32
-                        && jolt.vm.heap.should_gc(vm.heap)
+                        && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested)
                     {
                         gc_driver(mut vm)
                     }
                     vm.cur_fiber_slot = jolt.vm.value.NO_ID
                 }
                 .Preempt { .. } => {
-                    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                    if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
                         vm.fibers[cu].mutator_state = .AtSafepoint
                         gc_driver(mut vm)
                         if jolt.vm.fiber.can_resume_fiber(vm, cur) {

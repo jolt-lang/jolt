@@ -995,7 +995,7 @@ pub fn class_of_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
             .BigDecimal { .. } => CLS_BIG_DECIMAL
             .Symbol { .. } => CLS_SYMBOL
             .EmptyList { .. } | .List { .. } => CLS_PERSISTENT_LIST
-            .Cons { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => CLS_CONS
+            .Cons { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => CLS_CONS
             .Vector { .. } | .SubVec { .. } => CLS_PERSISTENT_VECTOR
             .ArrayMap { .. } => CLS_PERSISTENT_ARRAY_MAP
             .HashMap { .. } => CLS_PERSISTENT_MAP
@@ -1006,7 +1006,7 @@ pub fn class_of_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
             .LazySeq { .. } => CLS_LAZY_SEQ
             .MapEntry { .. } => CLS_MAP_ENTRY
             .Closure { .. } => CLS_IFN
-            .Multimethod { .. } => CLS_MULTI_FN
+            .Multimethod(_) => CLS_MULTI_FN
             .Atom { .. } => CLS_ATOM
             .Volatile { .. } | .Delay { .. } | .Promise { .. } => CLS_IDEREF
             .RecordInstance { type_id, .. } => if type_id != jolt.vm.value.NO_ID { jolt.vm.var_ns.CLASS_USER_BASE + type_id } else { CLS_IRECORD }

@@ -544,9 +544,11 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
                 scan_jval_for_freeze(vec_val, id_to_name, mut used)?
                 scan_jval_for_freeze(meta, id_to_name, mut used)?
             }
-            .ArrayMap { keys, vals, meta, .. } => {
-                scan_jval_slice_for_freeze(keys, id_to_name, mut used)?
-                scan_jval_slice_for_freeze(vals, id_to_name, mut used)?
+            .ArrayMap { entries, meta, .. } => {
+                for pair in entries {
+                    scan_jval_for_freeze(pair.0, id_to_name, mut used)?
+                    scan_jval_for_freeze(pair.1, id_to_name, mut used)?
+                }
                 scan_jval_for_freeze(meta, id_to_name, mut used)?
             }
             .HashMap { has_null, null_val, meta, .. } => {
@@ -585,7 +587,10 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
                 scan_jval_for_freeze(seq_val, id_to_name, mut used)?
                 scan_jval_for_freeze(meta, id_to_name, mut used)?
             }
-            .Range { start, end, step, meta, .. } => {
+            .LongRange { meta, .. } => {
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .Range { start, end, step, meta } => {
                 scan_jval_for_freeze(start, id_to_name, mut used)?
                 scan_jval_for_freeze(end, id_to_name, mut used)?
                 scan_jval_for_freeze(step, id_to_name, mut used)?
@@ -637,12 +642,13 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
                     scan_jval_slice_for_freeze(mv, id_to_name, mut used)?
                 }
             }
-            .Multimethod { dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, .. } => {
-                scan_jval_for_freeze(dispatch_fn, id_to_name, mut used)?
-                scan_jval_for_freeze(default_val, id_to_name, mut used)?
-                scan_jval_for_freeze(hierarchy_var, id_to_name, mut used)?
-                scan_jval_for_freeze(method_table, id_to_name, mut used)?
-                scan_jval_for_freeze(prefer_table, id_to_name, mut used)?
+            .Multimethod(mb) => {
+                let m = mb.view()
+                scan_jval_for_freeze(m.dispatch_fn, id_to_name, mut used)?
+                scan_jval_for_freeze(m.default_val, id_to_name, mut used)?
+                scan_jval_for_freeze(m.hierarchy_var, id_to_name, mut used)?
+                scan_jval_for_freeze(m.method_table, id_to_name, mut used)?
+                scan_jval_for_freeze(m.prefer_table, id_to_name, mut used)?
             }
             .RecordInstance { fields, ext_map, meta, .. } => {
                 scan_jval_slice_for_freeze(fields, id_to_name, mut used)?
@@ -986,15 +992,15 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 out.push_u32_le(end)
                 push_jval(mut out, meta)
             }
-            .ArrayMap { keys, vals, meta, hash_cache, has_hash } => {
+            .ArrayMap { entries, meta, hash_cache, has_hash } => {
                 out.push_byte(OBJ_ARRAY_MAP)
                 out.push_u32_le(slot.gen)
-                out.push_u32_le(keys.len().to_u32())
-                for k in keys {
-                    push_jval(mut out, k)
+                out.push_u32_le(entries.len().to_u32())
+                for pair in entries {
+                    push_jval(mut out, pair.0)
                 }
-                for v in vals {
-                    push_jval(mut out, v)
+                for pair in entries {
+                    push_jval(mut out, pair.1)
                 }
                 push_jval(mut out, meta)
                 out.push_u32_le(hash_cache.to_u32())
@@ -1056,16 +1062,29 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 push_bool(mut out, realized)
                 push_jval(mut out, meta)
             }
-            .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, meta } => {
+            .LongRange { cur, end, step, meta } => {
+                let nil_v = jolt.vm.value.JVal.nil()
+                out.push_byte(OBJ_RANGE)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, nil_v)
+                push_jval(mut out, nil_v)
+                push_jval(mut out, nil_v)
+                push_bool(mut out, true)
+                out.push_u64_le(cur.to_u64())
+                out.push_u64_le(end.to_u64())
+                out.push_u64_le(step.to_u64())
+                push_jval(mut out, meta)
+            }
+            .Range { start, end, step, meta } => {
                 out.push_byte(OBJ_RANGE)
                 out.push_u32_le(slot.gen)
                 push_jval(mut out, start)
                 push_jval(mut out, end)
                 push_jval(mut out, step)
-                push_bool(mut out, is_long)
-                out.push_u64_le(cur_i64.to_u64())
-                out.push_u64_le(end_i64.to_u64())
-                out.push_u64_le(step_i64.to_u64())
+                push_bool(mut out, false)
+                out.push_u64_le(0u64)
+                out.push_u64_le(0u64)
+                out.push_u64_le(0u64)
                 push_jval(mut out, meta)
             }
             .ChunkedSeq { chunk, offset, more, meta } => {
@@ -1153,16 +1172,17 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 }
                 out.push_u64_le(p.version)
             }
-            .Multimethod { name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => {
+            .Multimethod(mb) => {
+                let m = mb.view()
                 out.push_byte(OBJ_MULTIMETHOD)
                 out.push_u32_le(slot.gen)
-                push_str(mut out, name)
-                push_jval(mut out, dispatch_fn)
-                push_jval(mut out, default_val)
-                push_jval(mut out, hierarchy_var)
-                push_jval(mut out, method_table)
-                push_jval(mut out, prefer_table)
-                out.push_u64_le(version)
+                push_str(mut out, m.name)
+                push_jval(mut out, m.dispatch_fn)
+                push_jval(mut out, m.default_val)
+                push_jval(mut out, m.hierarchy_var)
+                push_jval(mut out, m.method_table)
+                push_jval(mut out, m.prefer_table)
+                out.push_u64_le(m.version)
             }
             .RecordInstance { type_id, fields, ext_map, meta } => {
                 out.push_byte(OBJ_RECORD)
@@ -1455,6 +1475,7 @@ priv fn decode_strings(sec: [u8]) -> Result<jolt.vm.intern.StringPool, str> {
     }
     let entries: Vec<jolt.vm.intern.StringEntry> = Vec.with_capacity(n)
     let free_ids: Vec<u32> = []
+    let alive_bits: Vec<u64> = []
     let live_count: u64 = 0
     for i in 0..n {
         if sec.len() - at < 5 {
@@ -1480,18 +1501,17 @@ priv fn decode_strings(sec: [u8]) -> Result<jolt.vm.intern.StringPool, str> {
             }
             entries.push(jolt.vm.intern.StringEntry {
                 alive: true
-                marked: false
                 gen
                 text: move text
                 cp_len
                 java_hash
                 hasheq
             })
+            jolt.vm.intern.bit_set(mut alive_bits, i)
             live_count += 1
         } else {
             entries.push(jolt.vm.intern.StringEntry {
                 alive: false
-                marked: false
                 gen
                 text: ""
                 cp_len: 0
@@ -1508,6 +1528,11 @@ priv fn decode_strings(sec: [u8]) -> Result<jolt.vm.intern.StringPool, str> {
         entries: move entries
         free_ids: move free_ids
         live_count
+        alive_bits: move alive_bits
+        marked_bits: []
+        alloc_bytes_since_gc: 0u64
+        tx_recording: false
+        tx_reused_ids: []
     })
 }
 
@@ -1562,7 +1587,6 @@ priv fn decode_vec_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.VecNodeSlot>, Ve
             VEC_NODE_FREE => {
                 slots.push(jolt.vm.heap.VecNodeSlot {
                     alive: false
-                    marked: false
                     gen
                     edit_id: 0
                     kind: .Free
@@ -1574,7 +1598,6 @@ priv fn decode_vec_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.VecNodeSlot>, Ve
                 let children = read_u32_vec(sec, mut at, "vec_nodes.internal.children")?
                 slots.push(jolt.vm.heap.VecNodeSlot {
                     alive: true
-                    marked: false
                     gen
                     edit_id
                     kind: .Internal { children: move children }
@@ -1586,7 +1609,6 @@ priv fn decode_vec_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.VecNodeSlot>, Ve
                 let items = read_jval_vec(sec, mut at, "vec_nodes.leaf.items")?
                 slots.push(jolt.vm.heap.VecNodeSlot {
                     alive: true
-                    marked: false
                     gen
                     edit_id
                     kind: .Leaf { items: move items }
@@ -1622,7 +1644,6 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
             HAMT_NODE_FREE => {
                 slots.push(jolt.vm.heap.HamtNodeSlot {
                     alive: false
-                    marked: false
                     gen
                     edit_id: 0
                     kind: .Free
@@ -1660,7 +1681,6 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
                 }
                 slots.push(jolt.vm.heap.HamtNodeSlot {
                     alive: true
-                    marked: false
                     gen
                     edit_id
                     kind: .Bitmap { bitmap, entries: move entries }
@@ -1696,7 +1716,6 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
                 at += pair_cnt * 8
                 slots.push(jolt.vm.heap.HamtNodeSlot {
                     alive: true
-                    marked: false
                     gen
                     edit_id
                     kind: .Collision { hash, keys: move keys, vals: move vals }
@@ -1757,7 +1776,6 @@ priv fn decode_heap_objs(sec: [u8]) -> Result<DecodedHeapMeta, str> {
         if tag == OBJ_FREE {
             objs.push(jolt.vm.heap.HeapSlot {
                 alive: false
-                marked: false
                 gen
                 obj: .Free
             })
@@ -1767,7 +1785,6 @@ priv fn decode_heap_objs(sec: [u8]) -> Result<DecodedHeapMeta, str> {
         let obj = decode_one_heap_obj(tag, sec, mut at, i)?
         objs.push(jolt.vm.heap.HeapSlot {
             alive: true
-            marked: false
             gen
             obj: move obj
         })
@@ -1907,22 +1924,15 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
             if n > (sec.len() - at) / 16 {
                 return .Err("truncated ArrayMap ($n pairs) at slot $slot_idx")
             }
-            let keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
-            let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
+            let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(n)
             let ks = sec[at..(at + n * 8)]
+            let vs = sec[(at + n * 8)..(at + n * 16)]
             let off: u64 = 0
             for _ in 0..n {
-                keys.push(jolt.vm.value.JVal { word: le_u64(ks, off) })
+                entries.push((jolt.vm.value.JVal { word: le_u64(ks, off) }, jolt.vm.value.JVal { word: le_u64(vs, off) }))
                 off += 8
             }
-            at += n * 8
-            let vs = sec[at..(at + n * 8)]
-            off = 0
-            for _ in 0..n {
-                vals.push(jolt.vm.value.JVal { word: le_u64(vs, off) })
-                off += 8
-            }
-            at += n * 8
+            at += n * 16
             if sec.len() - at < 13 {
                 return .Err("truncated ArrayMap footer at slot $slot_idx")
             }
@@ -1933,7 +1943,7 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
                 return .Err("invalid ArrayMap has_hash at slot $slot_idx")
             }
             at += 13
-            .Ok(.ArrayMap { keys: move keys, vals: move vals, meta, hash_cache, has_hash: hh == 1u8 })
+            .Ok(.ArrayMap { entries: move entries, meta, hash_cache, has_hash: hh == 1u8 })
         }
         OBJ_HASH_MAP => {
             if sec.len() - at < 30 {
@@ -2029,7 +2039,11 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
             let step_i64 = le_u64(sec, at + 41).to_i64()
             let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 49) }
             at += 57
-            .Ok(.Range { start, end, step, is_long: il == 1u8, cur_i64, end_i64, step_i64, meta })
+            if il == 1u8 {
+                .Ok(.LongRange { cur: cur_i64, end: end_i64, step: step_i64, meta })
+            } else {
+                .Ok(.Range { start, end, step, meta })
+            }
         }
         OBJ_CHUNKED_SEQ => {
             let chunk = read_jval_vec(sec, mut at, "ChunkedSeq.chunk")?
@@ -2160,7 +2174,7 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
             let prefer_table = jolt.vm.value.JVal { word: le_u64(sec, at + 32) }
             let version = le_u64(sec, at + 40)
             at += 48
-            .Ok(.Multimethod {
+            .Ok(.Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
                 name: move name
                 dispatch_fn
                 default_val
@@ -2168,7 +2182,7 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
                 method_table
                 prefer_table
                 version
-            })
+            })))
         }
         OBJ_RECORD => {
             let type_id = read_u32(sec, mut at, "Record.type_id")?
@@ -3018,11 +3032,14 @@ priv fn remap_one_heap_obj(
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "SubVec.meta")?
             .Ok(.SubVec { vec_val: rv, start, end, meta: rm })
         }
-        .ArrayMap { keys, vals, meta, hash_cache, has_hash } => {
-            remap_jval_vec_fast(mut keys, str_entries, obj_alive, bounds, host_remap, "ArrayMap.keys")?
-            remap_jval_vec_fast(mut vals, str_entries, obj_alive, bounds, host_remap, "ArrayMap.vals")?
+        .ArrayMap { entries, meta, hash_cache, has_hash } => {
+            for j in 0..entries.len() {
+                let rk = validate_and_remap_val_fast(entries[j].0, str_entries, obj_alive, bounds, host_remap, "ArrayMap.key")?
+                let rv = validate_and_remap_val_fast(entries[j].1, str_entries, obj_alive, bounds, host_remap, "ArrayMap.val")?
+                entries[j] = (rk, rv)
+            }
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "ArrayMap.meta")?
-            .Ok(.ArrayMap { keys: move keys, vals: move vals, meta: rm, hash_cache, has_hash })
+            .Ok(.ArrayMap { entries: move entries, meta: rm, hash_cache, has_hash })
         }
         .HashMap { count, root, has_null, null_val, meta, hash_cache, has_hash } => {
             validate_hamt_node_id(root, hamt_nodes, "HashMap.root")?
@@ -3071,12 +3088,16 @@ priv fn remap_one_heap_obj(
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "LazySeq.meta")?
             .Ok(.LazySeq { thunk: rt, seq_val: rs, realized, meta: rm })
         }
-        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, meta } => {
+        .LongRange { cur, end, step, meta } => {
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "LongRange.meta")?
+            .Ok(.LongRange { cur, end, step, meta: rm })
+        }
+        .Range { start, end, step, meta } => {
             let rs = validate_and_remap_val_fast(start, str_entries, obj_alive, bounds, host_remap, "Range.start")?
             let re = validate_and_remap_val_fast(end, str_entries, obj_alive, bounds, host_remap, "Range.end")?
             let rst = validate_and_remap_val_fast(step, str_entries, obj_alive, bounds, host_remap, "Range.step")?
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Range.meta")?
-            .Ok(.Range { start: rs, end: re, step: rst, is_long, cur_i64, end_i64, step_i64, meta: rm })
+            .Ok(.Range { start: rs, end: re, step: rst, meta: rm })
         }
         .ChunkedSeq { chunk, offset, more, meta } => {
             remap_jval_vec_fast(mut chunk, str_entries, obj_alive, bounds, host_remap, "ChunkedSeq.chunk")?
@@ -3137,21 +3158,22 @@ priv fn remap_one_heap_obj(
             }
             .Ok(.Protocol(std.Box.new(move p)))
         }
-        .Multimethod { name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => {
-            let rd = validate_and_remap_val_fast(dispatch_fn, str_entries, obj_alive, bounds, host_remap, "Multimethod.dispatch_fn")?
-            let rdf = validate_and_remap_val_fast(default_val, str_entries, obj_alive, bounds, host_remap, "Multimethod.default_val")?
-            let rh = validate_and_remap_val_fast(hierarchy_var, str_entries, obj_alive, bounds, host_remap, "Multimethod.hierarchy_var")?
-            let rmt = validate_and_remap_val_fast(method_table, str_entries, obj_alive, bounds, host_remap, "Multimethod.method_table")?
-            let rpt = validate_and_remap_val_fast(prefer_table, str_entries, obj_alive, bounds, host_remap, "Multimethod.prefer_table")?
-            .Ok(.Multimethod {
-                name: move name
+        .Multimethod(mb) => {
+            let m = mb.take()
+            let rd = validate_and_remap_val_fast(m.dispatch_fn, str_entries, obj_alive, bounds, host_remap, "Multimethod.dispatch_fn")?
+            let rdf = validate_and_remap_val_fast(m.default_val, str_entries, obj_alive, bounds, host_remap, "Multimethod.default_val")?
+            let rh = validate_and_remap_val_fast(m.hierarchy_var, str_entries, obj_alive, bounds, host_remap, "Multimethod.hierarchy_var")?
+            let rmt = validate_and_remap_val_fast(m.method_table, str_entries, obj_alive, bounds, host_remap, "Multimethod.method_table")?
+            let rpt = validate_and_remap_val_fast(m.prefer_table, str_entries, obj_alive, bounds, host_remap, "Multimethod.prefer_table")?
+            .Ok(.Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+                name: move m.name
                 dispatch_fn: rd
                 default_val: rdf
                 hierarchy_var: rh
                 method_table: rmt
                 prefer_table: rpt
-                version
-            })
+                version: m.version
+            })))
         }
         .RecordInstance { type_id, fields, ext_map, meta } => {
             if type_id.to_u64() >= bounds.type_len {
@@ -3399,16 +3421,35 @@ priv fn thaw_vm_inner(
     let ics = decode_ics(payload[ic_s..ic_e])?
     let (env, preempt_quantum) = decode_vm_env(payload[env_s..env_e])?
 
+    let obj_alive_bits: Vec<u64> = []
+    for i in 0..hm.objs.len() {
+        if hm.objs[i].alive { jolt.vm.intern.bit_set(mut obj_alive_bits, i) }
+    }
+    let vec_alive_bits: Vec<u64> = []
+    for i in 0..vec_nodes.len() {
+        if vec_nodes[i].alive { jolt.vm.intern.bit_set(mut vec_alive_bits, i) }
+    }
+    let hamt_alive_bits: Vec<u64> = []
+    for i in 0..hamt_nodes.len() {
+        if hamt_nodes[i].alive { jolt.vm.intern.bit_set(mut hamt_alive_bits, i) }
+    }
+
     let heap = jolt.vm.heap.Heap {
         objs: move hm.objs
         free_objs: move hm.free_objs
         live_objs: hm.live_objs
+        obj_alive_bits: move obj_alive_bits
+        obj_marked_bits: []
         vec_nodes: move vec_nodes
         free_vec_nodes: move free_vec_nodes
         live_vec_nodes
+        vec_alive_bits: move vec_alive_bits
+        vec_marked_bits: []
         hamt_nodes: move hamt_nodes
         free_hamt_nodes: move free_hamt_nodes
         live_hamt_nodes
+        hamt_alive_bits: move hamt_alive_bits
+        hamt_marked_bits: []
         intern: jolt.vm.intern.InternTables {
             keywords: move keywords
             sym_spellings: move sym_spellings
@@ -3420,6 +3461,16 @@ priv fn thaw_vm_inner(
         next_gc_threshold: hm.next_gc_threshold
         gc_collections: 0
         total_allocs: 0
+        alloc_bytes_since_gc: 0u64
+        gc_byte_threshold: 0u64
+        gc_adaptive: false
+        gc_headroom_min: 0u64
+        gc_last_pause_ns: 0u64
+        tx_recording: false
+        tx_depth: 0u32
+        tx_reused_objs: []
+        tx_reused_vec_nodes: []
+        tx_reused_hamt_nodes: []
         empty_vec_val: hm.empty_vec_val
         empty_map_val: hm.empty_map_val
         empty_set_val: hm.empty_set_val
@@ -3583,7 +3634,7 @@ priv fn thaw_vm_inner(
     }
     for i in 0..env.multimethods.len() {
         let oid = env.multimethods[i].to_u64()
-        if oid >= bounds.obj_len || !heap.objs[oid].alive || !(heap.objs[oid].obj is .Multimethod { .. }) {
+        if oid >= bounds.obj_len || !heap.objs[oid].alive || !(heap.objs[oid].obj is .Multimethod(_)) {
             return .Err("VmEnv.multimethods[$i] obj_id $oid is not a live Multimethod")
         }
     }
@@ -3635,8 +3686,11 @@ priv fn thaw_vm_inner(
         mask_wrap_proto_id: dp.mask_wrap_proto_id
         unmask_wrap_proto_id: dp.unmask_wrap_proto_id
         gc_inhibit: 0u32
+        gc_requested: false
         min_gc_threshold: 0u64
         external_gc_driver: false
+        gc_profile_enabled: false
+        gc_profile: jolt.vm.gc.GcProfileStats.empty()
         saved_ready_queues: []
     }
     .Ok(move vm)

@@ -1046,7 +1046,7 @@ pub fn is_core_coll_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool 
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
     match heap.objs[u].obj {
         .Vector { .. } | .SubVec { .. } | .List { .. } | .EmptyList { .. }
-            | .Cons { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. }
+            | .Cons { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. }
             | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
             | .HashSet { .. } | .SortedSet { .. } | .Queue { .. }
             | .LazySeq { .. } | .MapEntry { .. } | .Atom { .. }

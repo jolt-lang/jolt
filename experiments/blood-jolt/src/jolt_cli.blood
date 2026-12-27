@@ -837,6 +837,7 @@ priv fn load_ns_leaf(
 ) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let saved = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
     let saved_ns_root = vm.env.vars[vm.env.ns_var_id.to_u64()].root
+    jolt.vm.heap.push_root(mut vm.heap, saved_ns_root)
     let res = if reload || reload_all {
         jolt.comp.loader.load_ns_reload_with_gc(mut loader, mut vm, ns_name, reload_all) { mut vm2, is_gc, hid, args =>
             if is_gc {
@@ -1777,7 +1778,10 @@ pub fn dispatch_cli_host(
         } else {
             jolt.vm.value.JVal.nil()
         }
+        let ns_rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, saved_ns_root)
         let res = eval_source_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, src, "<load-string>")
+        jolt.vm.heap.pop_roots(mut vm.heap, ns_rm)
         if vm.env.ns_var_id != jolt.vm.value.NO_ID {
             jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, saved_ns_root)
         }
@@ -2107,6 +2111,12 @@ pub fn eval_source_cli(
         }
         last_v = eval_top_form_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, rr.forms[0], file)?
         loader.stats.form_count += 1
+        if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
+            let lv_rm = jolt.vm.heap.root_mark(vm.heap)
+            jolt.vm.heap.push_root(mut vm.heap, last_v)
+            let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+            jolt.vm.heap.pop_roots(mut vm.heap, lv_rm)
+        }
     }
     .Ok(last_v)
 }
@@ -2212,7 +2222,8 @@ priv fn print_profile_boot(
     stats: jolt.comp.loader.BootTimingStats,
     core_img_status: str,
     heap: jolt.vm.heap.Heap,
-    jit_stats: jolt.jit.runtime.JitStats
+    jit_stats: jolt.jit.runtime.JitStats,
+    gc_prof: jolt.vm.gc.GcProfileStats
 ) needs { std.sys.Stdio } {
     let conv_ms = stats.convert_ns / 1_000_000u64
     let exp_ms = stats.expand_ns / 1_000_000u64
@@ -2223,6 +2234,22 @@ priv fn print_profile_boot(
     std.sys.Stdio.eprintln(
         "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns}"
     )
+    if heap.gc_collections > 0u64 || gc_prof.total_gc_ns > 0u64 {
+        let pre_us = gc_prof.pre_telemetry_ns / 1_000u64
+        let ic_us = gc_prof.ic_inval_ns / 1_000u64
+        let root_us = gc_prof.root_mark_ns / 1_000u64
+        let trace_us = gc_prof.trace_ns / 1_000u64
+        let weak_us = gc_prof.weak_ns / 1_000u64
+        let side_us = gc_prof.vm_side_sweep_ns / 1_000u64
+        let sweep_us = gc_prof.heap_sweep_ns / 1_000u64
+        let jvm_us = gc_prof.jvm_sweep_ns / 1_000u64
+        let post_us = gc_prof.post_telemetry_ns / 1_000u64
+        let tot_us = gc_prof.total_gc_ns / 1_000u64
+        let max_us = gc_prof.max_gc_ns / 1_000u64
+        std.sys.Stdio.eprintln(
+            "gc_prof(us): total=$tot_us max=$max_us pre_tel=$pre_us ic_inval=$ic_us root_mark=$root_us trace=$trace_us weak=$weak_us side_sweep=$side_us heap_sweep=$sweep_us jvm_sweep=$jvm_us post_tel=$post_us objs_len=${heap.objs.len()} str_len=${heap.intern.strings.entries.len()} vec_len=${heap.vec_nodes.len()} hamt_len=${heap.hamt_nodes.len()}"
+        )
+    }
 }
 
 // ============================================================================
@@ -2267,10 +2294,13 @@ pub fn run_jolt_cli_in_dir(
     let boot = boot_vm(env_cfg)
     let vm = move boot.vm
     let rt = move boot.rt
-    vm.min_gc_threshold = 4_000_000u64
-    if vm.heap.next_gc_threshold < 8_000_000u64 {
-        vm.heap.next_gc_threshold = 8_000_000u64
-    }
+    vm.gc_profile_enabled = env_cfg.profile_boot
+    vm.min_gc_threshold = 0u64
+    vm.heap.gc_adaptive = true
+    vm.heap.gc_headroom_min = 524_288u64
+    let init_live = jolt.vm.heap.total_live_count(vm.heap)
+    vm.heap.next_gc_threshold = init_live + 524_288u64
+    vm.heap.gc_byte_threshold = 64u64 * 1024u64 * 1024u64
     let loader = make_cli_loader(cfg)
     let cur_ns = "user"
     let exit_code: u8 = 0
@@ -2284,7 +2314,10 @@ pub fn run_jolt_cli_in_dir(
         jit_engine.hot_threshold = 32
         jit_engine.immutable_protos = true
     }
-    defer { jit_engine.destroy() }
+    defer {
+        jit_engine.destroy()
+        jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
+    }
 
     match parsed.mode {
         .EvalExpr { expr, script_args } => {
@@ -2457,7 +2490,7 @@ pub fn run_jolt_cli_in_dir(
     }
 
     if env_cfg.profile_boot {
-        print_profile_boot(boot.boot_ms, loader.stats, boot.core_img_status, vm.heap, jit_engine.stats)
+        print_profile_boot(boot.boot_ms, loader.stats, boot.core_img_status, vm.heap, jit_engine.stats, vm.gc_profile)
     }
     if rt.exit_code is .Some(code) { return code }
     exit_code

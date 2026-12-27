@@ -633,6 +633,7 @@ pub struct ZipOutStreamData {
 
 pub struct RefQueueData {
     pub items: Vec<jolt.vm.value.JVal>
+    pub gen: u32
 }
 
 @derive(Copy)
@@ -642,6 +643,7 @@ pub struct WeakRefData {
     pub referent: jolt.vm.value.JVal
     pub referent_gen: u32
     pub queue_idx: Option<u32>
+    pub queue_gen: u32
     pub enqueued: bool
     pub cleared: bool
 }
@@ -739,7 +741,7 @@ pub struct JvmStore {
     pub unmod_maps: Vec<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>>
     pub unmod_sets: Vec<Vec<jolt.vm.value.JVal>>
     pub suppressed_map: Map<u64, Vec<jolt.vm.value.JVal>>
-    pub matcher_ext: Map<u32, u32>
+    pub matcher_ext: Map<u64, u32>
     pub regex_cache: jolt.rt.regex.RegexCache
     pub vfs_files: Map<str, Vec<u8>>
     pub vfs_dirs: Set<str>
@@ -782,6 +784,114 @@ pub struct JvmStore {
     pub var_unbound_val: jolt.vm.value.JVal
     pub tbox_items: Vec<TBoxData>
     pub next_entry_id: u64
+    pub deferred_close_fds: Vec<i32>
+    // Shared/aliased/special-lifetime pool bitsets & freelists (11 pools)
+    pub bb_alloc_bits: Vec<u64>
+    pub bb_mark_bits: Vec<u64>
+    pub free_byte_buffers: Vec<u32>
+    pub ba_alloc_bits: Vec<u64>
+    pub ba_mark_bits: Vec<u64>
+    pub free_byte_arrays: Vec<u32>
+    pub fb_alloc_bits: Vec<u64>
+    pub fb_mark_bits: Vec<u64>
+    pub free_float_buffers: Vec<u32>
+    pub cb_alloc_bits: Vec<u64>
+    pub cb_mark_bits: Vec<u64>
+    pub free_char_buffers: Vec<u32>
+    pub ca_alloc_bits: Vec<u64>
+    pub ca_mark_bits: Vec<u64>
+    pub free_char_arrays: Vec<u32>
+    pub piped_alloc_bits: Vec<u64>
+    pub piped_mark_bits: Vec<u64>
+    pub free_piped_streams: Vec<u32>
+    pub rw_alloc_bits: Vec<u64>
+    pub rw_mark_bits: Vec<u64>
+    pub free_rw_locks: Vec<u32>
+    pub zip_fs_alloc_bits: Vec<u64>
+    pub zip_fs_mark_bits: Vec<u64>
+    pub free_zip_filesystems: Vec<u32>
+    pub ref_queue_alloc_bits: Vec<u64>
+    pub ref_queue_mark_bits: Vec<u64>
+    pub free_ref_queues: Vec<u32>
+    pub weak_ref_alloc_bits: Vec<u64>
+    pub weak_ref_mark_bits: Vec<u64>
+    pub free_weak_refs: Vec<u32>
+    pub cleanable_alloc_bits: Vec<u64>
+    pub cleanable_mark_bits: Vec<u64>
+    pub free_cleanables: Vec<u32>
+    // Unique-owner pool freelists
+    pub free_string_builders: Vec<u32>
+    pub free_array_deques: Vec<u32>
+    pub free_array_lists: Vec<u32>
+    pub free_hash_maps: Vec<u32>
+    pub free_hash_sets: Vec<u32>
+    pub free_uuids: Vec<u32>
+    pub free_atomic_longs: Vec<u32>
+    pub free_atomic_ints: Vec<u32>
+    pub free_atomic_refs: Vec<u32>
+    pub free_atomic_bools: Vec<u32>
+    pub free_crc32s: Vec<u32>
+    pub free_adler32s: Vec<u32>
+    pub free_long_arrays: Vec<u32>
+    pub free_int_arrays: Vec<u32>
+    pub free_short_arrays: Vec<u32>
+    pub free_double_arrays: Vec<u32>
+    pub free_float_arrays: Vec<u32>
+    pub free_bool_arrays: Vec<u32>
+    pub free_obj_arrays: Vec<u32>
+    pub free_durations: Vec<u32>
+    pub free_instants: Vec<u32>
+    pub free_files: Vec<u32>
+    pub free_paths: Vec<u32>
+    pub free_string_writers: Vec<u32>
+    pub free_stack_trace_elems: Vec<u32>
+    pub free_print_streams: Vec<u32>
+    pub free_charsets: Vec<u32>
+    pub free_bais_list: Vec<u32>
+    pub free_baos_list: Vec<u32>
+    pub free_string_readers: Vec<u32>
+    pub free_fis_list: Vec<u32>
+    pub free_fos_list: Vec<u32>
+    pub free_deflaters: Vec<u32>
+    pub free_inflaters: Vec<u32>
+    pub free_inflater_streams: Vec<u32>
+    pub free_gzip_out_streams: Vec<u32>
+    pub free_uris: Vec<u32>
+    pub free_urls: Vec<u32>
+    pub free_time_zones: Vec<u32>
+    pub free_dates: Vec<u32>
+    pub free_base64_codecs: Vec<u32>
+    pub free_base64_in_streams: Vec<u32>
+    pub free_randoms: Vec<u32>
+    pub free_tree_maps: Vec<u32>
+    pub free_tree_sets: Vec<u32>
+    pub free_linked_lists: Vec<u32>
+    pub free_linked_hash_maps: Vec<u32>
+    pub free_optionals: Vec<u32>
+    pub free_comparators: Vec<u32>
+    pub free_string_joiners: Vec<u32>
+    pub free_scanners: Vec<u32>
+    pub free_matchers: Vec<u32>
+    pub free_completable_futures: Vec<u32>
+    pub free_executors: Vec<u32>
+    pub free_cyclic_barriers: Vec<u32>
+    pub free_semaphores: Vec<u32>
+    pub free_future_tasks: Vec<u32>
+    pub free_blocking_queues: Vec<u32>
+    pub free_reentrant_locks: Vec<u32>
+    pub free_threads: Vec<u32>
+    pub free_thread_builders: Vec<u32>
+    pub free_thread_factories: Vec<u32>
+    pub free_unmod_lists: Vec<u32>
+    pub free_unmod_maps: Vec<u32>
+    pub free_unmod_sets: Vec<u32>
+    pub free_pushback_readers: Vec<u32>
+    pub free_zip_entries: Vec<u32>
+    pub free_zip_out_streams: Vec<u32>
+    pub free_dir_streams: Vec<u32>
+    pub free_list_iters: Vec<u32>
+    pub free_string_tokenizers: Vec<u32>
+    pub free_tbox_items: Vec<u32>
 }
 
 @overflow(wrap)
@@ -931,7 +1041,578 @@ pub fn JvmStore.new() -> JvmStore {
         var_unbound_val: nil_v
         tbox_items: []
         next_entry_id: 0u64
+        deferred_close_fds: []
+        bb_alloc_bits: []
+        bb_mark_bits: []
+        free_byte_buffers: []
+        ba_alloc_bits: []
+        ba_mark_bits: []
+        free_byte_arrays: []
+        fb_alloc_bits: []
+        fb_mark_bits: []
+        free_float_buffers: []
+        cb_alloc_bits: []
+        cb_mark_bits: []
+        free_char_buffers: []
+        ca_alloc_bits: []
+        ca_mark_bits: []
+        free_char_arrays: []
+        piped_alloc_bits: []
+        piped_mark_bits: []
+        free_piped_streams: []
+        rw_alloc_bits: []
+        rw_mark_bits: []
+        free_rw_locks: []
+        zip_fs_alloc_bits: []
+        zip_fs_mark_bits: []
+        free_zip_filesystems: []
+        ref_queue_alloc_bits: []
+        ref_queue_mark_bits: []
+        free_ref_queues: []
+        weak_ref_alloc_bits: []
+        weak_ref_mark_bits: []
+        free_weak_refs: []
+        cleanable_alloc_bits: []
+        cleanable_mark_bits: []
+        free_cleanables: []
+        free_string_builders: []
+        free_array_deques: []
+        free_array_lists: []
+        free_hash_maps: []
+        free_hash_sets: []
+        free_uuids: []
+        free_atomic_longs: []
+        free_atomic_ints: []
+        free_atomic_refs: []
+        free_atomic_bools: []
+        free_crc32s: []
+        free_adler32s: []
+        free_long_arrays: []
+        free_int_arrays: []
+        free_short_arrays: []
+        free_double_arrays: []
+        free_float_arrays: []
+        free_bool_arrays: []
+        free_obj_arrays: []
+        free_durations: []
+        free_instants: []
+        free_files: []
+        free_paths: []
+        free_string_writers: []
+        free_stack_trace_elems: []
+        free_print_streams: []
+        free_charsets: []
+        free_bais_list: []
+        free_baos_list: []
+        free_string_readers: []
+        free_fis_list: []
+        free_fos_list: []
+        free_deflaters: []
+        free_inflaters: []
+        free_inflater_streams: []
+        free_gzip_out_streams: []
+        free_uris: []
+        free_urls: []
+        free_time_zones: []
+        free_dates: []
+        free_base64_codecs: []
+        free_base64_in_streams: []
+        free_randoms: []
+        free_tree_maps: []
+        free_tree_sets: []
+        free_linked_lists: []
+        free_linked_hash_maps: []
+        free_optionals: []
+        free_comparators: []
+        free_string_joiners: []
+        free_scanners: []
+        free_matchers: []
+        free_completable_futures: []
+        free_executors: []
+        free_cyclic_barriers: []
+        free_semaphores: []
+        free_future_tasks: []
+        free_blocking_queues: []
+        free_reentrant_locks: []
+        free_threads: []
+        free_thread_builders: []
+        free_thread_factories: []
+        free_unmod_lists: []
+        free_unmod_maps: []
+        free_unmod_sets: []
+        free_pushback_readers: []
+        free_zip_entries: []
+        free_zip_out_streams: []
+        free_dir_streams: []
+        free_list_iters: []
+        free_string_tokenizers: []
+        free_tbox_items: []
     }
+}
+
+priv fn pop_u32(mut v: Vec<u32>) -> Option<u32> {
+    if v.is_empty() {
+        return .None
+    }
+    let last = v.len() - 1
+    let x = v[last]
+    v.truncate(last)
+    .Some(x)
+}
+
+// --- Shared/aliased/special-lifetime slot allocators (11 pools) ---
+pub fn alloc_byte_buffer_slot(mut store: JvmStore, move data: ByteBufData) -> u32 {
+    let idx = if pop_u32(mut store.free_byte_buffers) is .Some(r) {
+        store.byte_buffers[r.to_u64()] = move data
+        r
+    } else {
+        let n = store.byte_buffers.len().to_u32()
+        store.byte_buffers.push(move data)
+        n
+    }
+    jolt.vm.intern.bit_set(mut store.bb_alloc_bits, idx.to_u64())
+    idx
+}
+
+pub fn alloc_byte_array_slot(mut store: JvmStore, move data: Vec<u8>) -> u32 {
+    let idx = if pop_u32(mut store.free_byte_arrays) is .Some(r) {
+        store.byte_arrays[r.to_u64()] = move data
+        r
+    } else {
+        let n = store.byte_arrays.len().to_u32()
+        store.byte_arrays.push(move data)
+        n
+    }
+    jolt.vm.intern.bit_set(mut store.ba_alloc_bits, idx.to_u64())
+    idx
+}
+
+pub fn alloc_float_buffer_slot(mut store: JvmStore, data: FloatBufView) -> u32 {
+    let idx = if pop_u32(mut store.free_float_buffers) is .Some(r) {
+        store.float_buffers[r.to_u64()] = data
+        r
+    } else {
+        let n = store.float_buffers.len().to_u32()
+        store.float_buffers.push(data)
+        n
+    }
+    jolt.vm.intern.bit_set(mut store.fb_alloc_bits, idx.to_u64())
+    idx
+}
+
+pub fn alloc_char_buffer_slot(mut store: JvmStore, move data: CharBufData) -> u32 {
+    let idx = if pop_u32(mut store.free_char_buffers) is .Some(r) {
+        store.char_buffers[r.to_u64()] = move data
+        r
+    } else {
+        let n = store.char_buffers.len().to_u32()
+        store.char_buffers.push(move data)
+        n
+    }
+    jolt.vm.intern.bit_set(mut store.cb_alloc_bits, idx.to_u64())
+    idx
+}
+
+pub fn alloc_char_array_slot(mut store: JvmStore, move data: Vec<u32>) -> u32 {
+    let idx = if pop_u32(mut store.free_char_arrays) is .Some(r) {
+        store.char_arrays[r.to_u64()] = move data
+        r
+    } else {
+        let n = store.char_arrays.len().to_u32()
+        store.char_arrays.push(move data)
+        n
+    }
+    jolt.vm.intern.bit_set(mut store.ca_alloc_bits, idx.to_u64())
+    idx
+}
+
+pub fn alloc_piped_stream_slot(mut store: JvmStore, move data: PipedStreamData) -> u32 {
+    let idx = if pop_u32(mut store.free_piped_streams) is .Some(r) {
+        store.piped_streams[r.to_u64()] = move data
+        r
+    } else {
+        let n = store.piped_streams.len().to_u32()
+        store.piped_streams.push(move data)
+        n
+    }
+    jolt.vm.intern.bit_set(mut store.piped_alloc_bits, idx.to_u64())
+    idx
+}
+
+pub fn alloc_rw_lock_slot(mut store: JvmStore, move data: RwLockData) -> u32 {
+    let idx = if pop_u32(mut store.free_rw_locks) is .Some(r) {
+        store.rw_locks[r.to_u64()] = move data
+        r
+    } else {
+        let n = store.rw_locks.len().to_u32()
+        store.rw_locks.push(move data)
+        n
+    }
+    jolt.vm.intern.bit_set(mut store.rw_alloc_bits, idx.to_u64())
+    idx
+}
+
+pub fn peek_rw_lock_slot(store: JvmStore) -> u32 {
+    if !store.free_rw_locks.is_empty() {
+        store.free_rw_locks[store.free_rw_locks.len() - 1]
+    } else {
+        store.rw_locks.len().to_u32()
+    }
+}
+
+pub fn alloc_zip_fs_slot(mut store: JvmStore, move data: ZipFsData) -> u32 {
+    let idx = if pop_u32(mut store.free_zip_filesystems) is .Some(r) {
+        store.zip_filesystems[r.to_u64()] = move data
+        r
+    } else {
+        let n = store.zip_filesystems.len().to_u32()
+        store.zip_filesystems.push(move data)
+        n
+    }
+    jolt.vm.intern.bit_set(mut store.zip_fs_alloc_bits, idx.to_u64())
+    idx
+}
+
+pub fn alloc_ref_queue_slot(mut store: JvmStore) -> u32 {
+    let idx = if pop_u32(mut store.free_ref_queues) is .Some(r) {
+        let g = store.ref_queues[r.to_u64()].gen
+        store.ref_queues[r.to_u64()] = RefQueueData { items: [], gen: g }
+        r
+    } else {
+        let n = store.ref_queues.len().to_u32()
+        store.ref_queues.push(RefQueueData { items: [], gen: 0u32 })
+        n
+    }
+    jolt.vm.intern.bit_set(mut store.ref_queue_alloc_bits, idx.to_u64())
+    idx
+}
+
+pub fn peek_weak_ref_slot(store: JvmStore) -> u32 {
+    if !store.free_weak_refs.is_empty() {
+        store.free_weak_refs[store.free_weak_refs.len() - 1]
+    } else {
+        store.weak_refs.len().to_u32()
+    }
+}
+
+pub fn alloc_weak_ref_slot(mut store: JvmStore, data: WeakRefData) -> u32 {
+    let idx = if pop_u32(mut store.free_weak_refs) is .Some(r) {
+        store.weak_refs[r.to_u64()] = data
+        r
+    } else {
+        let n = store.weak_refs.len().to_u32()
+        store.weak_refs.push(data)
+        n
+    }
+    jolt.vm.intern.bit_set(mut store.weak_ref_alloc_bits, idx.to_u64())
+    idx
+}
+
+pub fn alloc_cleanable_slot(mut store: JvmStore, data: CleanableData) -> u32 {
+    let idx = if pop_u32(mut store.free_cleanables) is .Some(r) {
+        store.cleanables[r.to_u64()] = data
+        r
+    } else {
+        let n = store.cleanables.len().to_u32()
+        store.cleanables.push(data)
+        n
+    }
+    jolt.vm.intern.bit_set(mut store.cleanable_alloc_bits, idx.to_u64())
+    idx
+}
+
+// --- Unique-owner slot allocators ---
+pub fn alloc_string_builder_slot(mut store: JvmStore, move data: StringBuilderData) -> u32 {
+    if pop_u32(mut store.free_string_builders) is .Some(r) { store.string_builders[r.to_u64()] = move data; return r }
+    let n = store.string_builders.len().to_u32(); store.string_builders.push(move data); n
+}
+pub fn alloc_array_deque_slot(mut store: JvmStore, move data: ArrayDequeData) -> u32 {
+    if pop_u32(mut store.free_array_deques) is .Some(r) { store.array_deques[r.to_u64()] = move data; return r }
+    let n = store.array_deques.len().to_u32(); store.array_deques.push(move data); n
+}
+pub fn alloc_array_list_slot(mut store: JvmStore, move data: Vec<jolt.vm.value.JVal>) -> u32 {
+    if pop_u32(mut store.free_array_lists) is .Some(r) { store.array_lists[r.to_u64()] = move data; return r }
+    let n = store.array_lists.len().to_u32(); store.array_lists.push(move data); n
+}
+pub fn alloc_hash_map_slot(mut store: JvmStore, move data: JvmHashMapData) -> u32 {
+    if pop_u32(mut store.free_hash_maps) is .Some(r) { store.hash_maps[r.to_u64()] = move data; return r }
+    let n = store.hash_maps.len().to_u32(); store.hash_maps.push(move data); n
+}
+pub fn alloc_hash_set_slot(mut store: JvmStore, move data: JvmHashSetData) -> u32 {
+    if pop_u32(mut store.free_hash_sets) is .Some(r) { store.hash_sets[r.to_u64()] = move data; return r }
+    let n = store.hash_sets.len().to_u32(); store.hash_sets.push(move data); n
+}
+pub fn alloc_uuid_slot(mut store: JvmStore, data: UuidData) -> u32 {
+    if pop_u32(mut store.free_uuids) is .Some(r) { store.uuids[r.to_u64()] = data; return r }
+    let n = store.uuids.len().to_u32(); store.uuids.push(data); n
+}
+pub fn alloc_atomic_long_slot(mut store: JvmStore, v: i64) -> u32 {
+    if pop_u32(mut store.free_atomic_longs) is .Some(r) { store.atomic_longs[r.to_u64()] = v; return r }
+    let n = store.atomic_longs.len().to_u32(); store.atomic_longs.push(v); n
+}
+pub fn alloc_atomic_int_slot(mut store: JvmStore, v: i32) -> u32 {
+    if pop_u32(mut store.free_atomic_ints) is .Some(r) { store.atomic_ints[r.to_u64()] = v; return r }
+    let n = store.atomic_ints.len().to_u32(); store.atomic_ints.push(v); n
+}
+pub fn alloc_atomic_ref_slot(mut store: JvmStore, v: jolt.vm.value.JVal) -> u32 {
+    if pop_u32(mut store.free_atomic_refs) is .Some(r) { store.atomic_refs[r.to_u64()] = v; return r }
+    let n = store.atomic_refs.len().to_u32(); store.atomic_refs.push(v); n
+}
+pub fn alloc_atomic_bool_slot(mut store: JvmStore, v: bool) -> u32 {
+    if pop_u32(mut store.free_atomic_bools) is .Some(r) { store.atomic_bools[r.to_u64()] = v; return r }
+    let n = store.atomic_bools.len().to_u32(); store.atomic_bools.push(v); n
+}
+pub fn alloc_crc32_slot(mut store: JvmStore, data: Crc32Data) -> u32 {
+    if pop_u32(mut store.free_crc32s) is .Some(r) { store.crc32s[r.to_u64()] = data; return r }
+    let n = store.crc32s.len().to_u32(); store.crc32s.push(data); n
+}
+pub fn alloc_adler32_slot(mut store: JvmStore, data: Adler32Data) -> u32 {
+    if pop_u32(mut store.free_adler32s) is .Some(r) { store.adler32s[r.to_u64()] = data; return r }
+    let n = store.adler32s.len().to_u32(); store.adler32s.push(data); n
+}
+pub fn alloc_long_array_slot(mut store: JvmStore, move data: Vec<i64>) -> u32 {
+    if pop_u32(mut store.free_long_arrays) is .Some(r) { store.long_arrays[r.to_u64()] = move data; return r }
+    let n = store.long_arrays.len().to_u32(); store.long_arrays.push(move data); n
+}
+pub fn alloc_int_array_slot(mut store: JvmStore, move data: Vec<i32>) -> u32 {
+    if pop_u32(mut store.free_int_arrays) is .Some(r) { store.int_arrays[r.to_u64()] = move data; return r }
+    let n = store.int_arrays.len().to_u32(); store.int_arrays.push(move data); n
+}
+pub fn alloc_short_array_slot(mut store: JvmStore, move data: Vec<i16>) -> u32 {
+    if pop_u32(mut store.free_short_arrays) is .Some(r) { store.short_arrays[r.to_u64()] = move data; return r }
+    let n = store.short_arrays.len().to_u32(); store.short_arrays.push(move data); n
+}
+pub fn alloc_double_array_slot(mut store: JvmStore, move data: Vec<u64>) -> u32 {
+    if pop_u32(mut store.free_double_arrays) is .Some(r) { store.double_arrays[r.to_u64()] = move data; return r }
+    let n = store.double_arrays.len().to_u32(); store.double_arrays.push(move data); n
+}
+pub fn alloc_float_array_slot(mut store: JvmStore, move data: Vec<u32>) -> u32 {
+    if pop_u32(mut store.free_float_arrays) is .Some(r) { store.float_arrays[r.to_u64()] = move data; return r }
+    let n = store.float_arrays.len().to_u32(); store.float_arrays.push(move data); n
+}
+pub fn alloc_bool_array_slot(mut store: JvmStore, move data: Vec<bool>) -> u32 {
+    if pop_u32(mut store.free_bool_arrays) is .Some(r) { store.bool_arrays[r.to_u64()] = move data; return r }
+    let n = store.bool_arrays.len().to_u32(); store.bool_arrays.push(move data); n
+}
+pub fn alloc_obj_array_slot(mut store: JvmStore, move data: Vec<jolt.vm.value.JVal>) -> u32 {
+    if pop_u32(mut store.free_obj_arrays) is .Some(r) { store.obj_arrays[r.to_u64()] = move data; return r }
+    let n = store.obj_arrays.len().to_u32(); store.obj_arrays.push(move data); n
+}
+pub fn alloc_duration_slot(mut store: JvmStore, data: DurationData) -> u32 {
+    if pop_u32(mut store.free_durations) is .Some(r) { store.durations[r.to_u64()] = data; return r }
+    let n = store.durations.len().to_u32(); store.durations.push(data); n
+}
+pub fn alloc_instant_slot(mut store: JvmStore, data: InstantData) -> u32 {
+    if pop_u32(mut store.free_instants) is .Some(r) { store.instants[r.to_u64()] = data; return r }
+    let n = store.instants.len().to_u32(); store.instants.push(data); n
+}
+pub fn alloc_file_slot(mut store: JvmStore, move p: str) -> u32 {
+    if pop_u32(mut store.free_files) is .Some(r) { store.files[r.to_u64()] = move p; return r }
+    let n = store.files.len().to_u32(); store.files.push(move p); n
+}
+pub fn alloc_path_slot(mut store: JvmStore, move p: str) -> u32 {
+    if pop_u32(mut store.free_paths) is .Some(r) {
+        let _ = store.path_fs_ids.remove(r)
+        store.paths[r.to_u64()] = move p
+        return r
+    }
+    let n = store.paths.len().to_u32(); store.paths.push(move p); n
+}
+pub fn alloc_string_writer_slot(mut store: JvmStore, move s: str) -> u32 {
+    if pop_u32(mut store.free_string_writers) is .Some(r) { store.string_writers[r.to_u64()] = move s; return r }
+    let n = store.string_writers.len().to_u32(); store.string_writers.push(move s); n
+}
+pub fn alloc_stack_trace_elem_slot(mut store: JvmStore, move data: StackTraceElemData) -> u32 {
+    if pop_u32(mut store.free_stack_trace_elems) is .Some(r) { store.stack_trace_elems[r.to_u64()] = move data; return r }
+    let n = store.stack_trace_elems.len().to_u32(); store.stack_trace_elems.push(move data); n
+}
+pub fn alloc_print_stream_slot(mut store: JvmStore, move data: PrintStreamData) -> u32 {
+    if pop_u32(mut store.free_print_streams) is .Some(r) { store.print_streams[r.to_u64()] = move data; return r }
+    let n = store.print_streams.len().to_u32(); store.print_streams.push(move data); n
+}
+pub fn alloc_charset_slot(mut store: JvmStore, move s: str) -> u32 {
+    if pop_u32(mut store.free_charsets) is .Some(r) { store.charsets[r.to_u64()] = move s; return r }
+    let n = store.charsets.len().to_u32(); store.charsets.push(move s); n
+}
+pub fn alloc_bais_slot(mut store: JvmStore, move data: BaisData) -> u32 {
+    if pop_u32(mut store.free_bais_list) is .Some(r) { store.bais_list[r.to_u64()] = move data; return r }
+    let n = store.bais_list.len().to_u32(); store.bais_list.push(move data); n
+}
+pub fn alloc_baos_slot(mut store: JvmStore, move data: BaosData) -> u32 {
+    if pop_u32(mut store.free_baos_list) is .Some(r) { store.baos_list[r.to_u64()] = move data; return r }
+    let n = store.baos_list.len().to_u32(); store.baos_list.push(move data); n
+}
+pub fn alloc_string_reader_slot(mut store: JvmStore, move data: StringReaderData) -> u32 {
+    if pop_u32(mut store.free_string_readers) is .Some(r) { store.string_readers[r.to_u64()] = move data; return r }
+    let n = store.string_readers.len().to_u32(); store.string_readers.push(move data); n
+}
+pub fn alloc_fis_slot(mut store: JvmStore, move data: FisData) -> u32 {
+    if pop_u32(mut store.free_fis_list) is .Some(r) { store.fis_list[r.to_u64()] = move data; return r }
+    let n = store.fis_list.len().to_u32(); store.fis_list.push(move data); n
+}
+pub fn alloc_fos_slot(mut store: JvmStore, move data: FosData) -> u32 {
+    if pop_u32(mut store.free_fos_list) is .Some(r) { store.fos_list[r.to_u64()] = move data; return r }
+    let n = store.fos_list.len().to_u32(); store.fos_list.push(move data); n
+}
+pub fn alloc_deflater_slot(mut store: JvmStore, move data: DeflaterData) -> u32 {
+    if pop_u32(mut store.free_deflaters) is .Some(r) { store.deflaters[r.to_u64()] = move data; return r }
+    let n = store.deflaters.len().to_u32(); store.deflaters.push(move data); n
+}
+pub fn alloc_inflater_slot(mut store: JvmStore, move data: InflaterData) -> u32 {
+    if pop_u32(mut store.free_inflaters) is .Some(r) { store.inflaters[r.to_u64()] = move data; return r }
+    let n = store.inflaters.len().to_u32(); store.inflaters.push(move data); n
+}
+pub fn alloc_inflater_stream_slot(mut store: JvmStore, move data: InflaterStreamData) -> u32 {
+    if pop_u32(mut store.free_inflater_streams) is .Some(r) { store.inflater_streams[r.to_u64()] = move data; return r }
+    let n = store.inflater_streams.len().to_u32(); store.inflater_streams.push(move data); n
+}
+pub fn alloc_gzip_out_stream_slot(mut store: JvmStore, move data: GzipOutStreamData) -> u32 {
+    if pop_u32(mut store.free_gzip_out_streams) is .Some(r) { store.gzip_out_streams[r.to_u64()] = move data; return r }
+    let n = store.gzip_out_streams.len().to_u32(); store.gzip_out_streams.push(move data); n
+}
+pub fn alloc_uri_slot(mut store: JvmStore, move data: UriData) -> u32 {
+    if pop_u32(mut store.free_uris) is .Some(r) { store.uris[r.to_u64()] = move data; return r }
+    let n = store.uris.len().to_u32(); store.uris.push(move data); n
+}
+pub fn alloc_url_slot(mut store: JvmStore, move data: UrlData) -> u32 {
+    if pop_u32(mut store.free_urls) is .Some(r) { store.urls[r.to_u64()] = move data; return r }
+    let n = store.urls.len().to_u32(); store.urls.push(move data); n
+}
+pub fn alloc_time_zone_slot(mut store: JvmStore, move data: TimeZoneData) -> u32 {
+    if pop_u32(mut store.free_time_zones) is .Some(r) { store.time_zones[r.to_u64()] = move data; return r }
+    let n = store.time_zones.len().to_u32(); store.time_zones.push(move data); n
+}
+pub fn alloc_date_slot(mut store: JvmStore, data: DateData) -> u32 {
+    if pop_u32(mut store.free_dates) is .Some(r) { store.dates[r.to_u64()] = data; return r }
+    let n = store.dates.len().to_u32(); store.dates.push(data); n
+}
+pub fn alloc_base64_codec_slot(mut store: JvmStore, data: Base64CodecData) -> u32 {
+    if pop_u32(mut store.free_base64_codecs) is .Some(r) { store.base64_codecs[r.to_u64()] = data; return r }
+    let n = store.base64_codecs.len().to_u32(); store.base64_codecs.push(data); n
+}
+pub fn alloc_base64_in_stream_slot(mut store: JvmStore, move data: Base64InStreamData) -> u32 {
+    if pop_u32(mut store.free_base64_in_streams) is .Some(r) { store.base64_in_streams[r.to_u64()] = move data; return r }
+    let n = store.base64_in_streams.len().to_u32(); store.base64_in_streams.push(move data); n
+}
+pub fn alloc_random_slot(mut store: JvmStore, data: RandomData) -> u32 {
+    if pop_u32(mut store.free_randoms) is .Some(r) { store.randoms[r.to_u64()] = data; return r }
+    let n = store.randoms.len().to_u32(); store.randoms.push(data); n
+}
+pub fn alloc_tree_map_slot(mut store: JvmStore, move data: TreeMapData) -> u32 {
+    if pop_u32(mut store.free_tree_maps) is .Some(r) { store.tree_maps[r.to_u64()] = move data; return r }
+    let n = store.tree_maps.len().to_u32(); store.tree_maps.push(move data); n
+}
+pub fn alloc_tree_set_slot(mut store: JvmStore, move data: TreeSetData) -> u32 {
+    if pop_u32(mut store.free_tree_sets) is .Some(r) { store.tree_sets[r.to_u64()] = move data; return r }
+    let n = store.tree_sets.len().to_u32(); store.tree_sets.push(move data); n
+}
+pub fn alloc_linked_list_slot(mut store: JvmStore, move data: Vec<jolt.vm.value.JVal>) -> u32 {
+    if pop_u32(mut store.free_linked_lists) is .Some(r) { store.linked_lists[r.to_u64()] = move data; return r }
+    let n = store.linked_lists.len().to_u32(); store.linked_lists.push(move data); n
+}
+pub fn alloc_linked_hash_map_slot(mut store: JvmStore, move data: LinkedHashMapData) -> u32 {
+    if pop_u32(mut store.free_linked_hash_maps) is .Some(r) { store.linked_hash_maps[r.to_u64()] = move data; return r }
+    let n = store.linked_hash_maps.len().to_u32(); store.linked_hash_maps.push(move data); n
+}
+pub fn alloc_optional_slot(mut store: JvmStore, data: OptionalData) -> u32 {
+    if pop_u32(mut store.free_optionals) is .Some(r) { store.optionals[r.to_u64()] = data; return r }
+    let n = store.optionals.len().to_u32(); store.optionals.push(data); n
+}
+pub fn alloc_comparator_slot(mut store: JvmStore, data: ComparatorData) -> u32 {
+    if pop_u32(mut store.free_comparators) is .Some(r) { store.comparators[r.to_u64()] = data; return r }
+    let n = store.comparators.len().to_u32(); store.comparators.push(data); n
+}
+pub fn alloc_string_joiner_slot(mut store: JvmStore, move data: StringJoinerData) -> u32 {
+    if pop_u32(mut store.free_string_joiners) is .Some(r) { store.string_joiners[r.to_u64()] = move data; return r }
+    let n = store.string_joiners.len().to_u32(); store.string_joiners.push(move data); n
+}
+pub fn alloc_scanner_slot(mut store: JvmStore, move data: ScannerData) -> u32 {
+    if pop_u32(mut store.free_scanners) is .Some(r) { store.scanners[r.to_u64()] = move data; return r }
+    let n = store.scanners.len().to_u32(); store.scanners.push(move data); n
+}
+pub fn alloc_matcher_slot(mut store: JvmStore, move data: MatcherData) -> u32 {
+    if pop_u32(mut store.free_matchers) is .Some(r) { store.matchers[r.to_u64()] = move data; return r }
+    let n = store.matchers.len().to_u32(); store.matchers.push(move data); n
+}
+pub fn alloc_completable_future_slot(mut store: JvmStore, data: CompletableFutureData) -> u32 {
+    if pop_u32(mut store.free_completable_futures) is .Some(r) { store.completable_futures[r.to_u64()] = data; return r }
+    let n = store.completable_futures.len().to_u32(); store.completable_futures.push(data); n
+}
+pub fn alloc_executor_slot(mut store: JvmStore, data: ExecutorData) -> u32 {
+    if pop_u32(mut store.free_executors) is .Some(r) { store.executors[r.to_u64()] = data; return r }
+    let n = store.executors.len().to_u32(); store.executors.push(data); n
+}
+pub fn alloc_cyclic_barrier_slot(mut store: JvmStore, data: CyclicBarrierData) -> u32 {
+    if pop_u32(mut store.free_cyclic_barriers) is .Some(r) { store.cyclic_barriers[r.to_u64()] = data; return r }
+    let n = store.cyclic_barriers.len().to_u32(); store.cyclic_barriers.push(data); n
+}
+pub fn alloc_semaphore_slot(mut store: JvmStore, data: SemaphoreData) -> u32 {
+    if pop_u32(mut store.free_semaphores) is .Some(r) { store.semaphores[r.to_u64()] = data; return r }
+    let n = store.semaphores.len().to_u32(); store.semaphores.push(data); n
+}
+pub fn alloc_future_task_slot(mut store: JvmStore, data: FutureTaskData) -> u32 {
+    if pop_u32(mut store.free_future_tasks) is .Some(r) { store.future_tasks[r.to_u64()] = data; return r }
+    let n = store.future_tasks.len().to_u32(); store.future_tasks.push(data); n
+}
+pub fn alloc_blocking_queue_slot(mut store: JvmStore, move data: BlockingQueueData) -> u32 {
+    if pop_u32(mut store.free_blocking_queues) is .Some(r) { store.blocking_queues[r.to_u64()] = move data; return r }
+    let n = store.blocking_queues.len().to_u32(); store.blocking_queues.push(move data); n
+}
+pub fn alloc_reentrant_lock_slot(mut store: JvmStore, move data: ReentrantLockData) -> u32 {
+    if pop_u32(mut store.free_reentrant_locks) is .Some(r) { store.reentrant_locks[r.to_u64()] = move data; return r }
+    let n = store.reentrant_locks.len().to_u32(); store.reentrant_locks.push(move data); n
+}
+pub fn alloc_thread_slot(mut store: JvmStore, move data: ThreadData) -> u32 {
+    if pop_u32(mut store.free_threads) is .Some(r) { store.threads[r.to_u64()] = move data; return r }
+    let n = store.threads.len().to_u32(); store.threads.push(move data); n
+}
+pub fn alloc_thread_builder_slot(mut store: JvmStore, move data: ThreadBuilderData) -> u32 {
+    if pop_u32(mut store.free_thread_builders) is .Some(r) { store.thread_builders[r.to_u64()] = move data; return r }
+    let n = store.thread_builders.len().to_u32(); store.thread_builders.push(move data); n
+}
+pub fn alloc_thread_factory_slot(mut store: JvmStore, move data: ThreadBuilderData) -> u32 {
+    if pop_u32(mut store.free_thread_factories) is .Some(r) { store.thread_factories[r.to_u64()] = move data; return r }
+    let n = store.thread_factories.len().to_u32(); store.thread_factories.push(move data); n
+}
+pub fn alloc_unmod_list_slot(mut store: JvmStore, move data: Vec<jolt.vm.value.JVal>) -> u32 {
+    if pop_u32(mut store.free_unmod_lists) is .Some(r) { store.unmod_lists[r.to_u64()] = move data; return r }
+    let n = store.unmod_lists.len().to_u32(); store.unmod_lists.push(move data); n
+}
+pub fn alloc_unmod_map_slot(mut store: JvmStore, move data: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>) -> u32 {
+    if pop_u32(mut store.free_unmod_maps) is .Some(r) { store.unmod_maps[r.to_u64()] = move data; return r }
+    let n = store.unmod_maps.len().to_u32(); store.unmod_maps.push(move data); n
+}
+pub fn alloc_unmod_set_slot(mut store: JvmStore, move data: Vec<jolt.vm.value.JVal>) -> u32 {
+    if pop_u32(mut store.free_unmod_sets) is .Some(r) { store.unmod_sets[r.to_u64()] = move data; return r }
+    let n = store.unmod_sets.len().to_u32(); store.unmod_sets.push(move data); n
+}
+pub fn alloc_pushback_reader_slot(mut store: JvmStore, move data: PushbackReaderData) -> u32 {
+    if pop_u32(mut store.free_pushback_readers) is .Some(r) { store.pushback_readers[r.to_u64()] = move data; return r }
+    let n = store.pushback_readers.len().to_u32(); store.pushback_readers.push(move data); n
+}
+pub fn alloc_zip_entry_slot(mut store: JvmStore, move data: ZipEntryData) -> u32 {
+    if pop_u32(mut store.free_zip_entries) is .Some(r) { store.zip_entries[r.to_u64()] = move data; return r }
+    let n = store.zip_entries.len().to_u32(); store.zip_entries.push(move data); n
+}
+pub fn alloc_zip_out_stream_slot(mut store: JvmStore, move data: ZipOutStreamData) -> u32 {
+    if pop_u32(mut store.free_zip_out_streams) is .Some(r) { store.zip_out_streams[r.to_u64()] = move data; return r }
+    let n = store.zip_out_streams.len().to_u32(); store.zip_out_streams.push(move data); n
+}
+pub fn alloc_dir_stream_slot(mut store: JvmStore, move data: DirStreamData) -> u32 {
+    if pop_u32(mut store.free_dir_streams) is .Some(r) { store.dir_streams[r.to_u64()] = move data; return r }
+    let n = store.dir_streams.len().to_u32(); store.dir_streams.push(move data); n
+}
+pub fn alloc_list_iter_slot(mut store: JvmStore, move data: ListIterData) -> u32 {
+    if pop_u32(mut store.free_list_iters) is .Some(r) { store.list_iters[r.to_u64()] = move data; return r }
+    let n = store.list_iters.len().to_u32(); store.list_iters.push(move data); n
+}
+pub fn alloc_string_tokenizer_slot(mut store: JvmStore, move data: StringTokenizerData) -> u32 {
+    if pop_u32(mut store.free_string_tokenizers) is .Some(r) { store.string_tokenizers[r.to_u64()] = move data; return r }
+    let n = store.string_tokenizers.len().to_u32(); store.string_tokenizers.push(move data); n
+}
+pub fn alloc_tbox_slot(mut store: JvmStore, data: TBoxData) -> u32 {
+    if pop_u32(mut store.free_tbox_items) is .Some(r) { store.tbox_items[r.to_u64()] = data; return r }
+    let n = store.tbox_items.len().to_u32(); store.tbox_items.push(data); n
 }
 
 pub fn next_jvm_entry_id(mut store: JvmStore) -> u64 {
@@ -997,24 +1678,154 @@ pub fn is_weak_val_alive(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, expecte
 pub fn is_weak_val_marked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, expected_gen: u32) -> bool {
     if v.is_obj() {
         let u = v.as_obj_id().to_u64()
-        return u < heap.objs.len() && heap.objs[u].alive && heap.objs[u].marked && heap.objs[u].gen == expected_gen
+        return u < heap.objs.len()
+            && heap.objs[u].alive
+            && jolt.vm.intern.bit_get(heap.obj_marked_bits.view_of(), u)
+            && heap.objs[u].gen == expected_gen
     }
     if v.is_string() {
         let u = v.as_string_id().to_u64()
         return u < heap.intern.strings.entries.len()
             && heap.intern.strings.entries[u].alive
-            && heap.intern.strings.entries[u].marked
+            && jolt.vm.intern.bit_get(heap.intern.strings.marked_bits.view_of(), u)
             && heap.intern.strings.entries[u].gen == expected_gen
     }
     true
+}
+
+pub fn has_any_tracked_pool(store: JvmStore) -> bool {
+    !store.byte_arrays.is_empty()
+        || !store.long_arrays.is_empty()
+        || !store.int_arrays.is_empty()
+        || !store.double_arrays.is_empty()
+        || !store.float_arrays.is_empty()
+        || !store.short_arrays.is_empty()
+        || !store.char_arrays.is_empty()
+        || !store.bool_arrays.is_empty()
+        || !store.obj_arrays.is_empty()
+        || !store.baos_list.is_empty()
+        || !store.fos_list.is_empty()
+        || !store.fis_list.is_empty()
+        || !store.gzip_out_streams.is_empty()
+        || !store.inflater_streams.is_empty()
 }
 
 // ============================================================================
 // GC tracing helpers (Phase 1B/3 integration)
 // ============================================================================
 
-pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_roots: Vec<jolt.vm.value.JVal>) {
+priv fn mark_byte_buffer_chain(mut store: JvmStore, start_idx: u32) {
+    let cur_opt: Option<u32> = .Some(start_idx)
+    while cur_opt is .Some(ci) {
+        let cu = ci.to_u64()
+        if cu >= store.byte_buffers.len() {
+            return
+        }
+        if jolt.vm.intern.bit_get(store.bb_mark_bits.view_of(), cu) {
+            return
+        }
+        jolt.vm.intern.bit_set(mut store.bb_mark_bits, cu)
+        if store.byte_buffers[cu].backing_arr_idx is .Some(bai) {
+            let bu = bai.to_u64()
+            if bu < store.byte_arrays.len() {
+                jolt.vm.intern.bit_set(mut store.ba_mark_bits, bu)
+            }
+        }
+        cur_opt = store.byte_buffers[cu].backing_bb_idx
+    }
+}
+
+pub fn gc_begin_jvm_mark(mut store: JvmStore) {
+    if !store.bb_mark_bits.is_empty() { jolt.vm.intern.bits_clear_all(mut store.bb_mark_bits) }
+    if !store.ba_mark_bits.is_empty() { jolt.vm.intern.bits_clear_all(mut store.ba_mark_bits) }
+    if !store.fb_mark_bits.is_empty() { jolt.vm.intern.bits_clear_all(mut store.fb_mark_bits) }
+    if !store.cb_mark_bits.is_empty() { jolt.vm.intern.bits_clear_all(mut store.cb_mark_bits) }
+    if !store.ca_mark_bits.is_empty() { jolt.vm.intern.bits_clear_all(mut store.ca_mark_bits) }
+    if !store.piped_mark_bits.is_empty() { jolt.vm.intern.bits_clear_all(mut store.piped_mark_bits) }
+    if !store.rw_mark_bits.is_empty() { jolt.vm.intern.bits_clear_all(mut store.rw_mark_bits) }
+    if !store.zip_fs_mark_bits.is_empty() { jolt.vm.intern.bits_clear_all(mut store.zip_fs_mark_bits) }
+    if !store.ref_queue_mark_bits.is_empty() { jolt.vm.intern.bits_clear_all(mut store.ref_queue_mark_bits) }
+    if !store.weak_ref_mark_bits.is_empty() { jolt.vm.intern.bits_clear_all(mut store.weak_ref_mark_bits) }
+    if !store.cleanable_mark_bits.is_empty() { jolt.vm.intern.bits_clear_all(mut store.cleanable_mark_bits) }
+}
+
+pub fn gc_visit_jvm_obj(mut store: JvmStore, kind: u32, payload_idx: u32, mut out_roots: Vec<jolt.vm.value.JVal>) {
     let idx = payload_idx.to_u64()
+    if kind == JVM_KIND_BYTE_BUFFER {
+        mark_byte_buffer_chain(mut store, payload_idx)
+        return
+    }
+    if kind == JVM_KIND_FLOAT_BUFFER
+        || kind == JVM_KIND_INT_BUFFER
+        || kind == JVM_KIND_SHORT_BUFFER
+        || kind == JVM_KIND_LONG_BUFFER
+        || kind == JVM_KIND_DOUBLE_BUFFER
+    {
+        if idx < store.float_buffers.len() {
+            jolt.vm.intern.bit_set(mut store.fb_mark_bits, idx)
+            let bbi = store.float_buffers[idx].backing_bb_idx
+            mark_byte_buffer_chain(mut store, bbi)
+        }
+        return
+    }
+    if kind == JVM_KIND_BYTE_ARRAY {
+        if idx < store.byte_arrays.len() {
+            jolt.vm.intern.bit_set(mut store.ba_mark_bits, idx)
+        }
+        return
+    }
+    if kind == JVM_KIND_CHAR_BUFFER {
+        if idx < store.char_buffers.len() {
+            jolt.vm.intern.bit_set(mut store.cb_mark_bits, idx)
+            if store.char_buffers[idx].backing_char_arr_idx is .Some(cai) {
+                let cu = cai.to_u64()
+                if cu < store.char_arrays.len() {
+                    jolt.vm.intern.bit_set(mut store.ca_mark_bits, cu)
+                }
+            }
+        }
+        return
+    }
+    if kind == JVM_KIND_CHAR_ARRAY {
+        if idx < store.char_arrays.len() {
+            jolt.vm.intern.bit_set(mut store.ca_mark_bits, idx)
+        }
+        return
+    }
+    if kind == JVM_KIND_PIPED_INPUT_STREAM || kind == JVM_KIND_PIPED_OUTPUT_STREAM {
+        if idx < store.piped_streams.len() {
+            jolt.vm.intern.bit_set(mut store.piped_mark_bits, idx)
+        }
+        return
+    }
+    if kind == JVM_KIND_FILE_SYSTEM {
+        if payload_idx >= 1u32 {
+            let zu = (payload_idx - 1u32).to_u64()
+            if zu < store.zip_filesystems.len() {
+                jolt.vm.intern.bit_set(mut store.zip_fs_mark_bits, zu)
+            }
+        }
+        return
+    }
+    if kind == JVM_KIND_PATH {
+        if !store.path_fs_ids.is_empty() {
+            if store.path_fs_ids.lookup(payload_idx) is .Some(fid) {
+                if fid >= 1u32 {
+                    let zu = (fid - 1u32).to_u64()
+                    if zu < store.zip_filesystems.len() {
+                        jolt.vm.intern.bit_set(mut store.zip_fs_mark_bits, zu)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if kind == JVM_KIND_WEAK_REF {
+        if idx < store.weak_refs.len() {
+            jolt.vm.intern.bit_set(mut store.weak_ref_mark_bits, idx)
+        }
+        return
+    }
     if kind == JVM_KIND_ARRAY_DEQUE && idx < store.array_deques.len() {
         let cap = store.array_deques[idx].buf.len()
         if cap > 0 {
@@ -1128,6 +1939,7 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
         return
     }
     if (kind == JVM_KIND_RW_LOCK || kind == JVM_KIND_RW_READ_LOCK || kind == JVM_KIND_RW_WRITE_LOCK) && idx < store.rw_locks.len() {
+        jolt.vm.intern.bit_set(mut store.rw_mark_bits, idx)
         out_roots.push(store.rw_locks[idx].read_lock_val)
         out_roots.push(store.rw_locks[idx].write_lock_val)
         return
@@ -1173,6 +1985,7 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
         return
     }
     if kind == JVM_KIND_REF_QUEUE && idx < store.ref_queues.len() {
+        jolt.vm.intern.bit_set(mut store.ref_queue_mark_bits, idx)
         for item in store.ref_queues[idx].items {
             out_roots.push(item)
         }
@@ -1180,6 +1993,7 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
     }
     // WeakRefData.referent and CleanableData.referent are intentionally NOT strongly visited!
     if kind == JVM_KIND_CLEANABLE && idx < store.cleanables.len() {
+        jolt.vm.intern.bit_set(mut store.cleanable_mark_bits, idx)
         if !store.cleanables[idx].cleaned {
             out_roots.push(store.cleanables[idx].thunk)
         }
@@ -1229,8 +2043,19 @@ pub fn gc_visit_jvm_singleton_roots(store: JvmStore, mut out_roots: Vec<jolt.vm.
     for v in store.copy_option_vals { out_roots.push(v) }
     // Keep active cleaner thunks alive through the cycle in which their referent dies;
     // referents themselves are intentionally NOT strongly rooted.
-    for cl in store.cleanables {
-        if !cl.cleaned { out_roots.push(cl.thunk) }
+    let cw: u64 = 0u64
+    while cw < store.cleanable_alloc_bits.len() {
+        let cur = store.cleanable_alloc_bits[cw]
+        let base = cw * 64u64
+        while cur != 0u64 {
+            let bit = 63u64 - std.u64.leading_zeros(cur)
+            cur ^= 1u64 << bit
+            let j = base + bit
+            if j < store.cleanables.len() && !store.cleanables[j].cleaned {
+                out_roots.push(store.cleanables[j].thunk)
+            }
+        }
+        cw += 1u64
     }
 }
 
@@ -1357,408 +2182,914 @@ pub fn gc_visit_jvm_store(store: JvmStore, mut out_roots: Vec<jolt.vm.value.JVal
 }
 
 pub fn gc_process_weak_refs_pre_sweep(heap: jolt.vm.heap.Heap, mut store: JvmStore) -> Vec<jolt.vm.value.JVal> {
-    let i: u64 = 0
-    while i < store.weak_refs.len() {
-        if !is_weak_val_marked(heap, store.weak_refs[i].self_val, store.weak_refs[i].self_gen) {
-            store.weak_refs[i].self_val = jolt.vm.value.JVal.nil()
-            store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
-            store.weak_refs[i].cleared = true
-        } else if !store.weak_refs[i].cleared
-            && !is_weak_val_marked(heap, store.weak_refs[i].referent, store.weak_refs[i].referent_gen)
-        {
-            store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
-            store.weak_refs[i].cleared = true
-            if !store.weak_refs[i].enqueued {
-                if store.weak_refs[i].queue_idx is .Some(qi) {
-                    let qu = qi.to_u64()
-                    if qu < store.ref_queues.len() {
-                        let sv = store.weak_refs[i].self_val
-                        store.ref_queues[qu].items.push(sv)
-                        store.weak_refs[i].enqueued = true
+    let ww: u64 = 0u64
+    while ww < store.weak_ref_alloc_bits.len() {
+        let cur = store.weak_ref_alloc_bits[ww]
+        let base = ww * 64u64
+        while cur != 0u64 {
+            let bit = 63u64 - std.u64.leading_zeros(cur)
+            cur ^= 1u64 << bit
+            let i = base + bit
+            if i >= store.weak_refs.len() { continue }
+            if !is_weak_val_marked(heap, store.weak_refs[i].self_val, store.weak_refs[i].self_gen) {
+                store.weak_refs[i].self_val = jolt.vm.value.JVal.nil()
+                store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
+                store.weak_refs[i].cleared = true
+            } else if !store.weak_refs[i].cleared
+                && !is_weak_val_marked(heap, store.weak_refs[i].referent, store.weak_refs[i].referent_gen)
+            {
+                store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
+                store.weak_refs[i].cleared = true
+                if !store.weak_refs[i].enqueued {
+                    if store.weak_refs[i].queue_idx is .Some(qi) {
+                        let qu = qi.to_u64()
+                        if qu < store.ref_queues.len()
+                            && jolt.vm.intern.bit_get(store.ref_queue_mark_bits.view_of(), qu)
+                            && store.ref_queues[qu].gen == store.weak_refs[i].queue_gen
+                        {
+                            let sv = store.weak_refs[i].self_val
+                            store.ref_queues[qu].items.push(sv)
+                            store.weak_refs[i].enqueued = true
+                        }
                     }
                 }
             }
         }
-        i += 1
+        ww += 1u64
     }
     let pending_thunks: Vec<jolt.vm.value.JVal> = []
-    let j: u64 = 0
-    while j < store.cleanables.len() {
-        if !store.cleanables[j].cleaned
-            && !is_weak_val_marked(heap, store.cleanables[j].referent, store.cleanables[j].referent_gen)
-        {
-            let th = store.cleanables[j].thunk
-            store.cleanables[j].cleaned = true
-            store.cleanables[j].referent = jolt.vm.value.JVal.nil()
-            store.cleanables[j].thunk = jolt.vm.value.JVal.nil()
-            pending_thunks.push(th)
+    let cw: u64 = 0u64
+    while cw < store.cleanable_alloc_bits.len() {
+        let cur = store.cleanable_alloc_bits[cw]
+        let base = cw * 64u64
+        while cur != 0u64 {
+            let bit = 63u64 - std.u64.leading_zeros(cur)
+            cur ^= 1u64 << bit
+            let j = base + bit
+            if j < store.cleanables.len()
+                && !store.cleanables[j].cleaned
+                && !is_weak_val_marked(heap, store.cleanables[j].referent, store.cleanables[j].referent_gen)
+            {
+                let th = store.cleanables[j].thunk
+                store.cleanables[j].cleaned = true
+                store.cleanables[j].referent = jolt.vm.value.JVal.nil()
+                store.cleanables[j].thunk = jolt.vm.value.JVal.nil()
+                pending_thunks.push(th)
+            }
         }
-        j += 1
+        cw += 1u64
     }
     move pending_thunks
 }
 
 pub fn gc_process_weak_refs(heap: jolt.vm.heap.Heap, mut store: JvmStore) -> Vec<jolt.vm.value.JVal> {
-    let i: u64 = 0
-    while i < store.weak_refs.len() {
-        if !is_weak_val_alive(heap, store.weak_refs[i].self_val, store.weak_refs[i].self_gen) {
-            store.weak_refs[i].self_val = jolt.vm.value.JVal.nil()
-            store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
-            store.weak_refs[i].cleared = true
-        } else if !store.weak_refs[i].cleared
-            && !is_weak_val_alive(heap, store.weak_refs[i].referent, store.weak_refs[i].referent_gen)
-        {
-            store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
-            store.weak_refs[i].cleared = true
-            if !store.weak_refs[i].enqueued {
-                if store.weak_refs[i].queue_idx is .Some(qi) {
-                    let qu = qi.to_u64()
-                    if qu < store.ref_queues.len() {
-                        let sv = store.weak_refs[i].self_val
-                        store.ref_queues[qu].items.push(sv)
-                        store.weak_refs[i].enqueued = true
+    let ww: u64 = 0u64
+    while ww < store.weak_ref_alloc_bits.len() {
+        let cur = store.weak_ref_alloc_bits[ww]
+        let base = ww * 64u64
+        while cur != 0u64 {
+            let bit = 63u64 - std.u64.leading_zeros(cur)
+            cur ^= 1u64 << bit
+            let i = base + bit
+            if i >= store.weak_refs.len() { continue }
+            if !is_weak_val_alive(heap, store.weak_refs[i].self_val, store.weak_refs[i].self_gen) {
+                store.weak_refs[i].self_val = jolt.vm.value.JVal.nil()
+                store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
+                store.weak_refs[i].cleared = true
+            } else if !store.weak_refs[i].cleared
+                && !is_weak_val_alive(heap, store.weak_refs[i].referent, store.weak_refs[i].referent_gen)
+            {
+                store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
+                store.weak_refs[i].cleared = true
+                if !store.weak_refs[i].enqueued {
+                    if store.weak_refs[i].queue_idx is .Some(qi) {
+                        let qu = qi.to_u64()
+                        if qu < store.ref_queues.len()
+                            && jolt.vm.intern.bit_get(store.ref_queue_alloc_bits.view_of(), qu)
+                            && store.ref_queues[qu].gen == store.weak_refs[i].queue_gen
+                        {
+                            let sv = store.weak_refs[i].self_val
+                            store.ref_queues[qu].items.push(sv)
+                            store.weak_refs[i].enqueued = true
+                        }
                     }
                 }
             }
         }
-        i += 1
+        ww += 1u64
     }
     let pending_thunks: Vec<jolt.vm.value.JVal> = []
-    let j: u64 = 0
-    while j < store.cleanables.len() {
-        if !store.cleanables[j].cleaned
-            && !is_weak_val_alive(heap, store.cleanables[j].referent, store.cleanables[j].referent_gen)
-        {
-            let th = store.cleanables[j].thunk
-            store.cleanables[j].cleaned = true
-            store.cleanables[j].referent = jolt.vm.value.JVal.nil()
-            store.cleanables[j].thunk = jolt.vm.value.JVal.nil()
-            pending_thunks.push(th)
+    let cw: u64 = 0u64
+    while cw < store.cleanable_alloc_bits.len() {
+        let cur = store.cleanable_alloc_bits[cw]
+        let base = cw * 64u64
+        while cur != 0u64 {
+            let bit = 63u64 - std.u64.leading_zeros(cur)
+            cur ^= 1u64 << bit
+            let j = base + bit
+            if j < store.cleanables.len()
+                && !store.cleanables[j].cleaned
+                && !is_weak_val_alive(heap, store.cleanables[j].referent, store.cleanables[j].referent_gen)
+            {
+                let th = store.cleanables[j].thunk
+                store.cleanables[j].cleaned = true
+                store.cleanables[j].referent = jolt.vm.value.JVal.nil()
+                store.cleanables[j].thunk = jolt.vm.value.JVal.nil()
+                pending_thunks.push(th)
+            }
         }
-        j += 1
+        cw += 1u64
     }
     move pending_thunks
 }
 
-pub fn gc_sweep_jvm_store(heap: jolt.vm.heap.Heap, mut store: JvmStore) {
+priv fn reclaim_matcher_slot(mut store: JvmStore, pidx: u32) {
+    let u = pidx.to_u64()
+    if u >= store.matchers.len() { return }
+    store.matchers[u].pattern = ""
+    store.matchers[u].text = ""
+    store.matchers[u].region_start = 0u64
+    store.matchers[u].region_end = 0u64
+    store.matchers[u].search_pos = 0u64
+    store.matchers[u].matched = false
+    store.matchers[u].match_start = 0u64
+    store.matchers[u].match_end = 0u64
+    let _ = std.mem.replace(mut store.matchers[u].groups, [])
+    let _ = std.mem.replace(mut store.matchers[u].group_starts, [])
+    let _ = std.mem.replace(mut store.matchers[u].group_ends, [])
+    store.free_matchers.push(pidx)
+}
+
+priv fn reclaim_unique_jvm_obj(mut store: JvmStore, kind: u32, payload_idx: u32) {
+    let u = payload_idx.to_u64()
     let nil_v = jolt.vm.value.JVal.nil()
-    // 1. Prune suppressed_map entries whose (ObjId, gen) Throwable is no longer live.
-    if store.suppressed_map.len() > 0 {
-        let kept_sup: Map<u64, Vec<jolt.vm.value.JVal>> = Map.new()
-        let sks = store.suppressed_map.keys_view()
-        let to_keep: Vec<u64> = []
-        for i in 0..sks.len() {
-            let k = sks[i]
-            let oid = (k >> 32u64).to_u32()
-            let gen = (k & 0xffff_ffffu64).to_u32()
-            let ou = oid.to_u64()
-            if ou < heap.objs.len() && heap.objs[ou].alive && heap.objs[ou].gen == gen {
-                to_keep.push(k)
-            }
+    if (kind == JVM_KIND_STRING_BUILDER || kind == JVM_KIND_STRING_BUFFER) && u < store.string_builders.len() {
+        let _ = std.mem.replace(mut store.string_builders[u].chars, [])
+        store.string_builders[u].cap = 0u32
+        store.free_string_builders.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_ARRAY_DEQUE && u < store.array_deques.len() {
+        let _ = std.mem.replace(mut store.array_deques[u].buf, [])
+        store.array_deques[u].head = 0u64
+        store.array_deques[u].count = 0u64
+        store.free_array_deques.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_ARRAY_LIST && u < store.array_lists.len() {
+        let _ = std.mem.replace(mut store.array_lists[u], [])
+        store.free_array_lists.push(payload_idx)
+        return
+    }
+    if (kind == JVM_KIND_HASH_MAP || kind == JVM_KIND_CONCURRENT_MAP) && u < store.hash_maps.len() {
+        let _ = std.mem.replace(mut store.hash_maps[u].buckets, [])
+        store.hash_maps[u].count = 0u32
+        store.hash_maps[u].table_allocated = false
+        store.free_hash_maps.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_HASH_SET && u < store.hash_sets.len() {
+        let _ = std.mem.replace(mut store.hash_sets[u].buckets, [])
+        store.hash_sets[u].count = 0u32
+        store.hash_sets[u].table_allocated = false
+        store.free_hash_sets.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_UUID && u < store.uuids.len() {
+        store.free_uuids.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_ATOMIC_LONG && u < store.atomic_longs.len() {
+        store.atomic_longs[u] = 0i64
+        store.free_atomic_longs.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_ATOMIC_INT && u < store.atomic_ints.len() {
+        store.atomic_ints[u] = 0i32
+        store.free_atomic_ints.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_ATOMIC_REF && u < store.atomic_refs.len() {
+        store.atomic_refs[u] = nil_v
+        store.free_atomic_refs.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_ATOMIC_BOOL && u < store.atomic_bools.len() {
+        store.atomic_bools[u] = false
+        store.free_atomic_bools.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_CRC32 && u < store.crc32s.len() {
+        store.crc32s[u] = Crc32Data { crc: 0u32 }
+        store.free_crc32s.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_ADLER32 && u < store.adler32s.len() {
+        store.adler32s[u] = Adler32Data { a: 1u32, b: 0u32 }
+        store.free_adler32s.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_LONG_ARRAY && u < store.long_arrays.len() {
+        let _ = std.mem.replace(mut store.long_arrays[u], [])
+        store.free_long_arrays.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_INT_ARRAY && u < store.int_arrays.len() {
+        let _ = std.mem.replace(mut store.int_arrays[u], [])
+        store.free_int_arrays.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_SHORT_ARRAY && u < store.short_arrays.len() {
+        let _ = std.mem.replace(mut store.short_arrays[u], [])
+        store.free_short_arrays.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_DOUBLE_ARRAY && u < store.double_arrays.len() {
+        let _ = std.mem.replace(mut store.double_arrays[u], [])
+        store.free_double_arrays.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_FLOAT_ARRAY && u < store.float_arrays.len() {
+        let _ = std.mem.replace(mut store.float_arrays[u], [])
+        store.free_float_arrays.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_BOOL_ARRAY && u < store.bool_arrays.len() {
+        let _ = std.mem.replace(mut store.bool_arrays[u], [])
+        store.free_bool_arrays.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_OBJ_ARRAY && u < store.obj_arrays.len() {
+        let _ = std.mem.replace(mut store.obj_arrays[u], [])
+        store.free_obj_arrays.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_DURATION && u < store.durations.len() {
+        store.free_durations.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_INSTANT && u < store.instants.len() {
+        store.free_instants.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_FILE && u < store.files.len() {
+        store.files[u] = ""
+        store.free_files.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_PATH && u < store.paths.len() {
+        store.paths[u] = ""
+        if !store.path_fs_ids.is_empty() {
+            let _ = store.path_fs_ids.remove(payload_idx)
         }
-        for k in to_keep {
-            if store.suppressed_map.remove(k) is .Some(v) {
-                kept_sup.insert(k, move v)
-            }
+        store.free_paths.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_STRING_WRITER && u < store.string_writers.len() {
+        store.string_writers[u] = ""
+        store.free_string_writers.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_STACK_TRACE_ELEMENT && u < store.stack_trace_elems.len() {
+        store.stack_trace_elems[u].class_name = ""
+        store.stack_trace_elems[u].method_name = ""
+        store.stack_trace_elems[u].file_name = .None
+        store.free_stack_trace_elems.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_PRINT_STREAM && u < store.print_streams.len() {
+        store.print_streams[u].buf = ""
+        store.free_print_streams.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_CHARSET && u < store.charsets.len() {
+        store.charsets[u] = ""
+        store.free_charsets.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_BYTE_ARRAY_INPUT_STREAM && u < store.bais_list.len() {
+        let _ = std.mem.replace(mut store.bais_list[u].bytes, [])
+        store.bais_list[u].pos = 0u32
+        store.bais_list[u].count = 0u32
+        store.bais_list[u].mark = 0u32
+        store.bais_list[u].closed = true
+        store.free_bais_list.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_BYTE_ARRAY_OUTPUT_STREAM && u < store.baos_list.len() {
+        let _ = std.mem.replace(mut store.baos_list[u].bytes, [])
+        store.baos_list[u].closed = true
+        store.free_baos_list.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_STRING_READER && u < store.string_readers.len() {
+        let _ = std.mem.replace(mut store.string_readers[u].chars, [])
+        store.string_readers[u].raw_str = ""
+        store.string_readers[u].pos = 0u32
+        store.string_readers[u].mark = 0u32
+        store.string_readers[u].byte_pos = 0u64
+        store.string_readers[u].closed = true
+        store.free_string_readers.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_FILE_INPUT_STREAM && u < store.fis_list.len() {
+        let raw = store.fis_list[u].raw_fd
+        if raw >= 0i32 {
+            store.deferred_close_fds.push(raw)
         }
-        store.suppressed_map = move kept_sup
+        store.fis_list[u].raw_fd = -1i32
+        store.fis_list[u].fd_backed = false
+        store.fis_list[u].closed = true
+        store.fis_list[u].path = ""
+        let _ = std.mem.replace(mut store.fis_list[u].bytes, [])
+        store.fis_list[u].pos = 0u64
+        store.free_fis_list.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_FILE_OUTPUT_STREAM && u < store.fos_list.len() {
+        let raw = store.fos_list[u].raw_fd
+        if raw >= 0i32 {
+            store.deferred_close_fds.push(raw)
+        }
+        store.fos_list[u].raw_fd = -1i32
+        store.fos_list[u].fd_backed = false
+        store.fos_list[u].closed = true
+        store.fos_list[u].path = ""
+        let _ = std.mem.replace(mut store.fos_list[u].bytes, [])
+        store.fos_list[u].write_pos = 0u64
+        store.free_fos_list.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_DEFLATER && u < store.deflaters.len() {
+        let _ = std.mem.replace(mut store.deflaters[u].input, [])
+        let _ = std.mem.replace(mut store.deflaters[u].out_buf, [])
+        store.deflaters[u].ended = true
+        store.free_deflaters.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_INFLATER && u < store.inflaters.len() {
+        let _ = std.mem.replace(mut store.inflaters[u].input, [])
+        let _ = std.mem.replace(mut store.inflaters[u].out_buf, [])
+        store.inflaters[u].ended = true
+        store.free_inflaters.push(payload_idx)
+        return
+    }
+    if (kind == JVM_KIND_INFLATER_INPUT_STREAM || kind == JVM_KIND_GZIP_INPUT_STREAM) && u < store.inflater_streams.len() {
+        store.inflater_streams[u].src_val = nil_v
+        let _ = std.mem.replace(mut store.inflater_streams[u].raw_input, [])
+        let _ = std.mem.replace(mut store.inflater_streams[u].decoded, [])
+        store.inflater_streams[u].gz_dec = .None
+        store.inflater_streams[u].closed = true
+        store.free_inflater_streams.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_GZIP_OUTPUT_STREAM && u < store.gzip_out_streams.len() {
+        store.gzip_out_streams[u].dst_val = nil_v
+        let _ = std.mem.replace(mut store.gzip_out_streams[u].buf, [])
+        store.gzip_out_streams[u].closed = true
+        store.free_gzip_out_streams.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_URI && u < store.uris.len() {
+        store.uris[u].raw = ""
+        store.uris[u].scheme = .None
+        store.uris[u].authority = .None
+        store.uris[u].user_info = .None
+        store.uris[u].host = .None
+        store.uris[u].path = ""
+        store.uris[u].query = .None
+        store.uris[u].fragment = .None
+        store.uris[u].ssp = ""
+        store.free_uris.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_URL && u < store.urls.len() {
+        store.urls[u].protocol = ""
+        store.urls[u].authority = ""
+        store.urls[u].user_info = .None
+        store.urls[u].host = ""
+        store.urls[u].path = ""
+        store.urls[u].query = .None
+        store.urls[u].ref_part = .None
+        store.urls[u].file = ""
+        store.free_urls.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_TIME_ZONE && u < store.time_zones.len() {
+        store.time_zones[u].id = ""
+        store.free_time_zones.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_DATE && u < store.dates.len() {
+        store.free_dates.push(payload_idx)
+        return
+    }
+    if (kind == JVM_KIND_BASE64_ENCODER || kind == JVM_KIND_BASE64_DECODER) && u < store.base64_codecs.len() {
+        store.free_base64_codecs.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_BASE64_INPUT_STREAM && u < store.base64_in_streams.len() {
+        store.base64_in_streams[u].src_val = nil_v
+        let _ = std.mem.replace(mut store.base64_in_streams[u].decoded, [])
+        store.base64_in_streams[u].closed = true
+        store.free_base64_in_streams.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_RANDOM && u < store.randoms.len() {
+        store.free_randoms.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_TREE_MAP && u < store.tree_maps.len() {
+        let _ = std.mem.replace(mut store.tree_maps[u].entries, [])
+        store.tree_maps[u].comparator = nil_v
+        store.free_tree_maps.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_TREE_SET && u < store.tree_sets.len() {
+        let _ = std.mem.replace(mut store.tree_sets[u].items, [])
+        store.tree_sets[u].comparator = nil_v
+        store.free_tree_sets.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_LINKED_LIST && u < store.linked_lists.len() {
+        let _ = std.mem.replace(mut store.linked_lists[u], [])
+        store.free_linked_lists.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_LINKED_HASH_MAP && u < store.linked_hash_maps.len() {
+        let _ = std.mem.replace(mut store.linked_hash_maps[u].entries, [])
+        store.linked_hash_maps[u].table_allocated = false
+        store.free_linked_hash_maps.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_OPTIONAL && u < store.optionals.len() {
+        store.optionals[u].val = nil_v
+        store.optionals[u].present = false
+        store.free_optionals.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_COMPARATOR && u < store.comparators.len() {
+        store.comparators[u].fn_val = nil_v
+        store.free_comparators.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_STRING_JOINER && u < store.string_joiners.len() {
+        store.string_joiners[u].delim = ""
+        store.string_joiners[u].prefix = ""
+        store.string_joiners[u].suffix = ""
+        store.string_joiners[u].empty_val = .None
+        let _ = std.mem.replace(mut store.string_joiners[u].parts, [])
+        store.free_string_joiners.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_SCANNER && u < store.scanners.len() {
+        store.scanners[u].text = ""
+        store.scanners[u].delim = ""
+        store.scanners[u].closed = true
+        store.free_scanners.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_MATCHER && u < store.matchers.len() {
+        reclaim_matcher_slot(mut store, payload_idx)
+        return
+    }
+    if kind == JVM_KIND_COMPLETABLE_FUTURE && u < store.completable_futures.len() {
+        store.completable_futures[u].val = nil_v
+        store.completable_futures[u].exc = nil_v
+        store.free_completable_futures.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_EXECUTOR && u < store.executors.len() {
+        store.free_executors.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_CYCLIC_BARRIER && u < store.cyclic_barriers.len() {
+        store.cyclic_barriers[u].action = nil_v
+        store.free_cyclic_barriers.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_SEMAPHORE && u < store.semaphores.len() {
+        store.free_semaphores.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_FUTURE_TASK && u < store.future_tasks.len() {
+        store.future_tasks[u].callable = nil_v
+        store.future_tasks[u].result = nil_v
+        store.future_tasks[u].exc = nil_v
+        store.free_future_tasks.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_BLOCKING_QUEUE && u < store.blocking_queues.len() {
+        let _ = std.mem.replace(mut store.blocking_queues[u].items, [])
+        store.free_blocking_queues.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_REENTRANT_LOCK && u < store.reentrant_locks.len() {
+        store.reentrant_locks[u].owner_name = ""
+        store.free_reentrant_locks.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_THREAD && u < store.threads.len() {
+        store.threads[u].name = ""
+        store.threads[u].target = nil_v
+        store.free_threads.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_THREAD_BUILDER && u < store.thread_builders.len() {
+        store.thread_builders[u].prefix = ""
+        store.free_thread_builders.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_THREAD_FACTORY && u < store.thread_factories.len() {
+        store.thread_factories[u].prefix = ""
+        store.free_thread_factories.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_UNMODIFIABLE_LIST && u < store.unmod_lists.len() {
+        let _ = std.mem.replace(mut store.unmod_lists[u], [])
+        store.free_unmod_lists.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_UNMODIFIABLE_MAP && u < store.unmod_maps.len() {
+        let _ = std.mem.replace(mut store.unmod_maps[u], [])
+        store.free_unmod_maps.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_UNMODIFIABLE_SET && u < store.unmod_sets.len() {
+        let _ = std.mem.replace(mut store.unmod_sets[u], [])
+        store.free_unmod_sets.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_PUSHBACK_READER && u < store.pushback_readers.len() {
+        store.pushback_readers[u].src_val = nil_v
+        let _ = std.mem.replace(mut store.pushback_readers[u].chars, [])
+        let _ = std.mem.replace(mut store.pushback_readers[u].pushback, [])
+        store.pushback_readers[u].raw_str = ""
+        store.pushback_readers[u].closed = true
+        store.free_pushback_readers.push(payload_idx)
+        return
+    }
+    if (kind == JVM_KIND_ZIP_ENTRY) && u < store.zip_entries.len() {
+        store.zip_entries[u].name = ""
+        store.zip_entries[u].comment = ""
+        store.free_zip_entries.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_ZIP_OUTPUT_STREAM && u < store.zip_out_streams.len() {
+        store.zip_out_streams[u].dst_val = nil_v
+        let _ = std.mem.replace(mut store.zip_out_streams[u].raw_buf, [])
+        let _ = std.mem.replace(mut store.zip_out_streams[u].cur_buf, [])
+        let _ = std.mem.replace(mut store.zip_out_streams[u].entries, [])
+        store.zip_out_streams[u].cur_entry = .None
+        store.zip_out_streams[u].closed = true
+        store.free_zip_out_streams.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_DIRECTORY_STREAM && u < store.dir_streams.len() {
+        let _ = std.mem.replace(mut store.dir_streams[u].items, [])
+        store.dir_streams[u].closed = true
+        store.free_dir_streams.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_LIST_ITERATOR && u < store.list_iters.len() {
+        let _ = std.mem.replace(mut store.list_iters[u].items, [])
+        store.list_iters[u].pos = 0u64
+        store.free_list_iters.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_STRING_TOKENIZER && u < store.string_tokenizers.len() {
+        store.string_tokenizers[u].text = ""
+        store.string_tokenizers[u].delims = ""
+        store.free_string_tokenizers.push(payload_idx)
+        return
+    }
+    if kind == JVM_KIND_VAR_TBOX && u < store.tbox_items.len() {
+        store.tbox_items[u].thread = nil_v
+        store.tbox_items[u].val = nil_v
+        store.free_tbox_items.push(payload_idx)
+    }
+}
+
+pub fn gc_sweep_jvm_store(mut store: JvmStore, dead: jolt.vm.gc.SweepDeadList) {
+    let nil_v = jolt.vm.value.JVal.nil()
+    // 1. O(dead) Throwable side-map cleanup (guarded by !is_empty).
+    let has_sup = !store.suppressed_map.is_empty()
+    let has_uri = !store.uri_syntax_map.is_empty()
+    if has_sup || has_uri {
+        for pair in dead.dead_throwables {
+            let k = obj_gen_key(pair.0, pair.1)
+            if has_sup { let _ = store.suppressed_map.remove(k) }
+            if has_uri { let _ = store.uri_syntax_map.remove(k) }
+        }
     }
 
-    // 1b. Prune uri_syntax_map entries whose (ObjId, gen) Throwable is no longer live.
-    if store.uri_syntax_map.len() > 0 {
-        let kept_us: Map<u64, UriSyntaxExcData> = Map.new()
-        let uks = store.uri_syntax_map.keys_view()
-        let keep_us: Vec<u64> = []
-        for i in 0..uks.len() {
-            let k = uks[i]
-            let oid = (k >> 32u64).to_u32()
-            let gen = (k & 0xffff_ffffu64).to_u32()
-            let ou = oid.to_u64()
-            if ou < heap.objs.len() && heap.objs[ou].alive && heap.objs[ou].gen == gen {
-                keep_us.push(k)
+    // 2. O(dead) Deftype matcher_ext cleanup (generation-keyed).
+    if !store.matcher_ext.is_empty() {
+        for pair in dead.dead_deftypes {
+            let k = obj_gen_key(pair.0, pair.1)
+            if store.matcher_ext.remove(k) is .Some(pidx) {
+                reclaim_matcher_slot(mut store, pidx)
             }
-        }
-        for k in keep_us {
-            if store.uri_syntax_map.remove(k) is .Some(v) {
-                kept_us.insert(k, move v)
-            }
-        }
-        store.uri_syntax_map = move kept_us
-    }
-
-    // 2. Collect live JvmObj pool indices.
-    let live_ba: Vec<bool> = Vec.with_capacity(store.byte_arrays.len())
-    for _ in 0..store.byte_arrays.len() { live_ba.push(false) }
-    let live_bb: Vec<bool> = Vec.with_capacity(store.byte_buffers.len())
-    for _ in 0..store.byte_buffers.len() { live_bb.push(false) }
-    let live_al: Vec<bool> = Vec.with_capacity(store.array_lists.len())
-    for _ in 0..store.array_lists.len() { live_al.push(false) }
-    let live_dq: Vec<bool> = Vec.with_capacity(store.array_deques.len())
-    for _ in 0..store.array_deques.len() { live_dq.push(false) }
-    let live_hm: Vec<bool> = Vec.with_capacity(store.hash_maps.len())
-    for _ in 0..store.hash_maps.len() { live_hm.push(false) }
-    let live_hs: Vec<bool> = Vec.with_capacity(store.hash_sets.len())
-    for _ in 0..store.hash_sets.len() { live_hs.push(false) }
-    let live_ar: Vec<bool> = Vec.with_capacity(store.atomic_refs.len())
-    for _ in 0..store.atomic_refs.len() { live_ar.push(false) }
-    let live_oa: Vec<bool> = Vec.with_capacity(store.obj_arrays.len())
-    for _ in 0..store.obj_arrays.len() { live_oa.push(false) }
-    let live_tm: Vec<bool> = Vec.with_capacity(store.tree_maps.len())
-    for _ in 0..store.tree_maps.len() { live_tm.push(false) }
-    let live_ts: Vec<bool> = Vec.with_capacity(store.tree_sets.len())
-    for _ in 0..store.tree_sets.len() { live_ts.push(false) }
-    let live_ll: Vec<bool> = Vec.with_capacity(store.linked_lists.len())
-    for _ in 0..store.linked_lists.len() { live_ll.push(false) }
-    let live_lhm: Vec<bool> = Vec.with_capacity(store.linked_hash_maps.len())
-    for _ in 0..store.linked_hash_maps.len() { live_lhm.push(false) }
-    let live_opt: Vec<bool> = Vec.with_capacity(store.optionals.len())
-    for _ in 0..store.optionals.len() { live_opt.push(false) }
-    let live_cmp: Vec<bool> = Vec.with_capacity(store.comparators.len())
-    for _ in 0..store.comparators.len() { live_cmp.push(false) }
-    let live_ins: Vec<bool> = Vec.with_capacity(store.inflater_streams.len())
-    for _ in 0..store.inflater_streams.len() { live_ins.push(false) }
-    let live_gs: Vec<bool> = Vec.with_capacity(store.gzip_out_streams.len())
-    for _ in 0..store.gzip_out_streams.len() { live_gs.push(false) }
-    let live_bs: Vec<bool> = Vec.with_capacity(store.base64_in_streams.len())
-    for _ in 0..store.base64_in_streams.len() { live_bs.push(false) }
-    let live_cf: Vec<bool> = Vec.with_capacity(store.completable_futures.len())
-    for _ in 0..store.completable_futures.len() { live_cf.push(false) }
-    let live_cb: Vec<bool> = Vec.with_capacity(store.cyclic_barriers.len())
-    for _ in 0..store.cyclic_barriers.len() { live_cb.push(false) }
-    let live_ft: Vec<bool> = Vec.with_capacity(store.future_tasks.len())
-    for _ in 0..store.future_tasks.len() { live_ft.push(false) }
-    let live_bq: Vec<bool> = Vec.with_capacity(store.blocking_queues.len())
-    for _ in 0..store.blocking_queues.len() { live_bq.push(false) }
-    let live_rw: Vec<bool> = Vec.with_capacity(store.rw_locks.len())
-    for _ in 0..store.rw_locks.len() { live_rw.push(false) }
-    let live_th: Vec<bool> = Vec.with_capacity(store.threads.len())
-    for _ in 0..store.threads.len() { live_th.push(false) }
-    let live_ul: Vec<bool> = Vec.with_capacity(store.unmod_lists.len())
-    for _ in 0..store.unmod_lists.len() { live_ul.push(false) }
-    let live_um: Vec<bool> = Vec.with_capacity(store.unmod_maps.len())
-    for _ in 0..store.unmod_maps.len() { live_um.push(false) }
-    let live_us: Vec<bool> = Vec.with_capacity(store.unmod_sets.len())
-    for _ in 0..store.unmod_sets.len() { live_us.push(false) }
-    let live_pr: Vec<bool> = Vec.with_capacity(store.pushback_readers.len())
-    for _ in 0..store.pushback_readers.len() { live_pr.push(false) }
-    let live_zs: Vec<bool> = Vec.with_capacity(store.zip_out_streams.len())
-    for _ in 0..store.zip_out_streams.len() { live_zs.push(false) }
-    let live_rq: Vec<bool> = Vec.with_capacity(store.ref_queues.len())
-    for _ in 0..store.ref_queues.len() { live_rq.push(false) }
-    let live_ds: Vec<bool> = Vec.with_capacity(store.dir_streams.len())
-    for _ in 0..store.dir_streams.len() { live_ds.push(false) }
-    let live_li: Vec<bool> = Vec.with_capacity(store.list_iters.len())
-    for _ in 0..store.list_iters.len() { live_li.push(false) }
-    let live_tb: Vec<bool> = Vec.with_capacity(store.tbox_items.len())
-    for _ in 0..store.tbox_items.len() { live_tb.push(false) }
-
-    for slot in heap.objs {
-        if !slot.alive { continue }
-        if slot.obj is .JvmObj { kind, payload_idx, .. } {
-            let idx = payload_idx.to_u64()
-            if kind == JVM_KIND_BYTE_ARRAY && idx < live_ba.len() { live_ba[idx] = true }
-            else if kind == JVM_KIND_BYTE_BUFFER && idx < live_bb.len() { live_bb[idx] = true }
-            else if kind == JVM_KIND_FLOAT_BUFFER && idx < store.float_buffers.len() {
-                let bbi = store.float_buffers[idx].backing_bb_idx.to_u64()
-                if bbi < live_bb.len() { live_bb[bbi] = true }
-            }
-            else if kind == JVM_KIND_ARRAY_LIST && idx < live_al.len() { live_al[idx] = true }
-            else if kind == JVM_KIND_ARRAY_DEQUE && idx < live_dq.len() { live_dq[idx] = true }
-            else if (kind == JVM_KIND_HASH_MAP || kind == JVM_KIND_CONCURRENT_MAP) && idx < live_hm.len() { live_hm[idx] = true }
-            else if kind == JVM_KIND_HASH_SET && idx < live_hs.len() { live_hs[idx] = true }
-            else if kind == JVM_KIND_ATOMIC_REF && idx < live_ar.len() { live_ar[idx] = true }
-            else if kind == JVM_KIND_OBJ_ARRAY && idx < live_oa.len() { live_oa[idx] = true }
-            else if kind == JVM_KIND_TREE_MAP && idx < live_tm.len() { live_tm[idx] = true }
-            else if kind == JVM_KIND_TREE_SET && idx < live_ts.len() { live_ts[idx] = true }
-            else if kind == JVM_KIND_LINKED_LIST && idx < live_ll.len() { live_ll[idx] = true }
-            else if kind == JVM_KIND_LINKED_HASH_MAP && idx < live_lhm.len() { live_lhm[idx] = true }
-            else if kind == JVM_KIND_OPTIONAL && idx < live_opt.len() { live_opt[idx] = true }
-            else if kind == JVM_KIND_COMPARATOR && idx < live_cmp.len() { live_cmp[idx] = true }
-            else if (kind == JVM_KIND_INFLATER_INPUT_STREAM || kind == JVM_KIND_GZIP_INPUT_STREAM) && idx < live_ins.len() { live_ins[idx] = true }
-            else if kind == JVM_KIND_GZIP_OUTPUT_STREAM && idx < live_gs.len() { live_gs[idx] = true }
-            else if kind == JVM_KIND_BASE64_INPUT_STREAM && idx < live_bs.len() { live_bs[idx] = true }
-            else if kind == JVM_KIND_COMPLETABLE_FUTURE && idx < live_cf.len() { live_cf[idx] = true }
-            else if kind == JVM_KIND_CYCLIC_BARRIER && idx < live_cb.len() { live_cb[idx] = true }
-            else if kind == JVM_KIND_FUTURE_TASK && idx < live_ft.len() { live_ft[idx] = true }
-            else if kind == JVM_KIND_BLOCKING_QUEUE && idx < live_bq.len() { live_bq[idx] = true }
-            else if (kind == JVM_KIND_RW_LOCK || kind == JVM_KIND_RW_READ_LOCK || kind == JVM_KIND_RW_WRITE_LOCK) && idx < live_rw.len() { live_rw[idx] = true }
-            else if kind == JVM_KIND_THREAD && idx < live_th.len() { live_th[idx] = true }
-            else if kind == JVM_KIND_UNMODIFIABLE_LIST && idx < live_ul.len() { live_ul[idx] = true }
-            else if kind == JVM_KIND_UNMODIFIABLE_MAP && idx < live_um.len() { live_um[idx] = true }
-            else if kind == JVM_KIND_UNMODIFIABLE_SET && idx < live_us.len() { live_us[idx] = true }
-            else if kind == JVM_KIND_PUSHBACK_READER && idx < live_pr.len() { live_pr[idx] = true }
-            else if kind == JVM_KIND_ZIP_OUTPUT_STREAM && idx < live_zs.len() { live_zs[idx] = true }
-            else if kind == JVM_KIND_REF_QUEUE && idx < live_rq.len() { live_rq[idx] = true }
-            else if kind == JVM_KIND_DIRECTORY_STREAM && idx < live_ds.len() { live_ds[idx] = true }
-            else if kind == JVM_KIND_LIST_ITERATOR && idx < live_li.len() { live_li[idx] = true }
-            else if kind == JVM_KIND_VAR_TBOX && idx < live_tb.len() { live_tb[idx] = true }
         }
     }
 
-    // Follow ByteBuffer backing buffer/array links transitively.
-    let bb_changed = true
-    while bb_changed {
-        bb_changed = false
-        for i in 0..live_bb.len() {
-            if !live_bb[i] { continue }
-            if store.byte_buffers[i].backing_bb_idx is .Some(pbi) {
-                let pbu = pbi.to_u64()
-                if pbu < live_bb.len() && !live_bb[pbu] {
-                    live_bb[pbu] = true
-                    bb_changed = true
+    // 3. O(dead) unique-owner pool reclamation.
+    for pair in dead.dead_jvm_objs {
+        reclaim_unique_jvm_obj(mut store, pair.0, pair.1)
+    }
+
+    // 4. Shared/aliased/special-lifetime pool sweeps (11 pools, dense u64 bitsets, 0 ns when empty).
+    let w: u64 = 0u64
+    while w < store.bb_alloc_bits.len() {
+        let alive_w = store.bb_alloc_bits[w]
+        let marked_w = if w < store.bb_mark_bits.len() { store.bb_mark_bits[w] } else { 0u64 }
+        let d = alive_w & (marked_w ^ std.u64.MAX)
+        if d != 0u64 {
+            let base = w * 64u64
+            let cur = d
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < store.byte_buffers.len() {
+                    let _ = std.mem.replace(mut store.byte_buffers[i].bytes, [])
+                    store.byte_buffers[i].backing_arr_idx = .None
+                    store.byte_buffers[i].backing_bb_idx = .None
+                    store.byte_buffers[i].pos = 0u32
+                    store.byte_buffers[i].limit = 0u32
+                    store.byte_buffers[i].cap = 0u32
+                    store.free_byte_buffers.push(i.to_u32())
                 }
             }
-            if store.byte_buffers[i].backing_arr_idx is .Some(bi) {
-                let bu = bi.to_u64()
-                if bu < live_ba.len() { live_ba[bu] = true }
-            }
+            store.bb_alloc_bits[w] = alive_w
         }
+        w += 1u64
     }
 
-    // 3. Clear dead payload storage so unreachable JVals and byte buffers are released.
-    for i in 0..live_ba.len() {
-        if !live_ba[i] && !store.byte_arrays[i].is_empty() { store.byte_arrays[i].clear() }
-    }
-    for i in 0..live_bb.len() {
-        if !live_bb[i] && !store.byte_buffers[i].bytes.is_empty() { store.byte_buffers[i].bytes.clear() }
-    }
-    for i in 0..live_al.len() {
-        if !live_al[i] && !store.array_lists[i].is_empty() { store.array_lists[i].clear() }
-    }
-    for i in 0..live_dq.len() {
-        if !live_dq[i] && !store.array_deques[i].buf.is_empty() {
-            store.array_deques[i].buf.clear()
-            store.array_deques[i].head = 0
-            store.array_deques[i].count = 0
+    w = 0u64
+    while w < store.ba_alloc_bits.len() {
+        let alive_w = store.ba_alloc_bits[w]
+        let marked_w = if w < store.ba_mark_bits.len() { store.ba_mark_bits[w] } else { 0u64 }
+        let d = alive_w & (marked_w ^ std.u64.MAX)
+        if d != 0u64 {
+            let base = w * 64u64
+            let cur = d
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < store.byte_arrays.len() {
+                    let _ = std.mem.replace(mut store.byte_arrays[i], [])
+                    store.free_byte_arrays.push(i.to_u32())
+                }
+            }
+            store.ba_alloc_bits[w] = alive_w
         }
+        w += 1u64
     }
-    for i in 0..live_hm.len() {
-        if !live_hm[i] && !store.hash_maps[i].buckets.is_empty() {
-            store.hash_maps[i].buckets.clear()
-            store.hash_maps[i].count = 0
+
+    w = 0u64
+    while w < store.fb_alloc_bits.len() {
+        let alive_w = store.fb_alloc_bits[w]
+        let marked_w = if w < store.fb_mark_bits.len() { store.fb_mark_bits[w] } else { 0u64 }
+        let d = alive_w & (marked_w ^ std.u64.MAX)
+        if d != 0u64 {
+            let base = w * 64u64
+            let cur = d
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < store.float_buffers.len() {
+                    store.free_float_buffers.push(i.to_u32())
+                }
+            }
+            store.fb_alloc_bits[w] = alive_w
         }
+        w += 1u64
     }
-    for i in 0..live_hs.len() {
-        if !live_hs[i] && !store.hash_sets[i].buckets.is_empty() {
-            store.hash_sets[i].buckets.clear()
-            store.hash_sets[i].count = 0
+
+    w = 0u64
+    while w < store.cb_alloc_bits.len() {
+        let alive_w = store.cb_alloc_bits[w]
+        let marked_w = if w < store.cb_mark_bits.len() { store.cb_mark_bits[w] } else { 0u64 }
+        let d = alive_w & (marked_w ^ std.u64.MAX)
+        if d != 0u64 {
+            let base = w * 64u64
+            let cur = d
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < store.char_buffers.len() {
+                    let _ = std.mem.replace(mut store.char_buffers[i].chars, [])
+                    store.char_buffers[i].backing_char_arr_idx = .None
+                    store.char_buffers[i].pos = 0u32
+                    store.char_buffers[i].limit = 0u32
+                    store.char_buffers[i].cap = 0u32
+                    store.free_char_buffers.push(i.to_u32())
+                }
+            }
+            store.cb_alloc_bits[w] = alive_w
         }
+        w += 1u64
     }
-    for i in 0..live_ar.len() {
-        if !live_ar[i] { store.atomic_refs[i] = nil_v }
-    }
-    for i in 0..live_oa.len() {
-        if !live_oa[i] && !store.obj_arrays[i].is_empty() { store.obj_arrays[i].clear() }
-    }
-    for i in 0..live_tm.len() {
-        if !live_tm[i] {
-            if !store.tree_maps[i].entries.is_empty() { store.tree_maps[i].entries.clear() }
-            store.tree_maps[i].comparator = nil_v
+
+    w = 0u64
+    while w < store.ca_alloc_bits.len() {
+        let alive_w = store.ca_alloc_bits[w]
+        let marked_w = if w < store.ca_mark_bits.len() { store.ca_mark_bits[w] } else { 0u64 }
+        let d = alive_w & (marked_w ^ std.u64.MAX)
+        if d != 0u64 {
+            let base = w * 64u64
+            let cur = d
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < store.char_arrays.len() {
+                    let _ = std.mem.replace(mut store.char_arrays[i], [])
+                    store.free_char_arrays.push(i.to_u32())
+                }
+            }
+            store.ca_alloc_bits[w] = alive_w
         }
+        w += 1u64
     }
-    for i in 0..live_ts.len() {
-        if !live_ts[i] {
-            if !store.tree_sets[i].items.is_empty() { store.tree_sets[i].items.clear() }
-            store.tree_sets[i].comparator = nil_v
+
+    w = 0u64
+    while w < store.piped_alloc_bits.len() {
+        let alive_w = store.piped_alloc_bits[w]
+        let marked_w = if w < store.piped_mark_bits.len() { store.piped_mark_bits[w] } else { 0u64 }
+        let d = alive_w & (marked_w ^ std.u64.MAX)
+        if d != 0u64 {
+            let base = w * 64u64
+            let cur = d
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < store.piped_streams.len() {
+                    let _ = std.mem.replace(mut store.piped_streams[i].buf, [])
+                    store.piped_streams[i].head = 0u64
+                    store.piped_streams[i].connected = false
+                    store.piped_streams[i].closed_in = true
+                    store.piped_streams[i].closed_out = true
+                    store.free_piped_streams.push(i.to_u32())
+                }
+            }
+            store.piped_alloc_bits[w] = alive_w
         }
+        w += 1u64
     }
-    for i in 0..live_ll.len() {
-        if !live_ll[i] && !store.linked_lists[i].is_empty() { store.linked_lists[i].clear() }
-    }
-    for i in 0..live_lhm.len() {
-        if !live_lhm[i] && !store.linked_hash_maps[i].entries.is_empty() { store.linked_hash_maps[i].entries.clear() }
-    }
-    for i in 0..live_opt.len() {
-        if !live_opt[i] { store.optionals[i].val = nil_v }
-    }
-    for i in 0..live_cmp.len() {
-        if !live_cmp[i] { store.comparators[i].fn_val = nil_v }
-    }
-    for i in 0..live_ins.len() {
-        if !live_ins[i] {
-            store.inflater_streams[i].src_val = nil_v
-            if !store.inflater_streams[i].raw_input.is_empty() { store.inflater_streams[i].raw_input.clear() }
-            if !store.inflater_streams[i].decoded.is_empty() { store.inflater_streams[i].decoded.clear() }
+
+    w = 0u64
+    while w < store.rw_alloc_bits.len() {
+        let alive_w = store.rw_alloc_bits[w]
+        let marked_w = if w < store.rw_mark_bits.len() { store.rw_mark_bits[w] } else { 0u64 }
+        let d = alive_w & (marked_w ^ std.u64.MAX)
+        if d != 0u64 {
+            let base = w * 64u64
+            let cur = d
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < store.rw_locks.len() {
+                    store.rw_locks[i].read_lock_val = nil_v
+                    store.rw_locks[i].write_lock_val = nil_v
+                    store.rw_locks[i].owner_name = ""
+                    store.rw_locks[i].read_holds = 0i32
+                    store.rw_locks[i].write_holds = 0i32
+                    store.free_rw_locks.push(i.to_u32())
+                }
+            }
+            store.rw_alloc_bits[w] = alive_w
         }
+        w += 1u64
     }
-    for i in 0..live_gs.len() {
-        if !live_gs[i] {
-            store.gzip_out_streams[i].dst_val = nil_v
-            if !store.gzip_out_streams[i].buf.is_empty() { store.gzip_out_streams[i].buf.clear() }
+
+    w = 0u64
+    while w < store.zip_fs_alloc_bits.len() {
+        let alive_w = store.zip_fs_alloc_bits[w]
+        let marked_w = if w < store.zip_fs_mark_bits.len() { store.zip_fs_mark_bits[w] } else { 0u64 }
+        let d = alive_w & (marked_w ^ std.u64.MAX)
+        if d != 0u64 {
+            let base = w * 64u64
+            let cur = d
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < store.zip_filesystems.len() {
+                    store.zip_filesystems[i].zip_path = ""
+                    store.zip_filesystems[i].entries = Map.new()
+                    store.zip_filesystems[i].dirs = Map.new()
+                    store.zip_filesystems[i].dirty = false
+                    store.zip_filesystems[i].closed = true
+                    store.free_zip_filesystems.push(i.to_u32())
+                }
+            }
+            store.zip_fs_alloc_bits[w] = alive_w
         }
+        w += 1u64
     }
-    for i in 0..live_bs.len() {
-        if !live_bs[i] {
-            store.base64_in_streams[i].src_val = nil_v
-            if !store.base64_in_streams[i].decoded.is_empty() { store.base64_in_streams[i].decoded.clear() }
+
+    w = 0u64
+    while w < store.ref_queue_alloc_bits.len() {
+        let alive_w = store.ref_queue_alloc_bits[w]
+        let marked_w = if w < store.ref_queue_mark_bits.len() { store.ref_queue_mark_bits[w] } else { 0u64 }
+        let d = alive_w & (marked_w ^ std.u64.MAX)
+        if d != 0u64 {
+            let base = w * 64u64
+            let cur = d
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < store.ref_queues.len() {
+                    let _ = std.mem.replace(mut store.ref_queues[i].items, [])
+                    store.ref_queues[i].gen = store.ref_queues[i].gen.wrapping_add(1u32)
+                    store.free_ref_queues.push(i.to_u32())
+                }
+            }
+            store.ref_queue_alloc_bits[w] = alive_w
         }
+        w += 1u64
     }
-    for i in 0..live_cf.len() {
-        if !live_cf[i] {
-            store.completable_futures[i].val = nil_v
-            store.completable_futures[i].exc = nil_v
+
+    w = 0u64
+    while w < store.weak_ref_alloc_bits.len() {
+        let alive_w = store.weak_ref_alloc_bits[w]
+        let marked_w = if w < store.weak_ref_mark_bits.len() { store.weak_ref_mark_bits[w] } else { 0u64 }
+        let d = alive_w & (marked_w ^ std.u64.MAX)
+        if d != 0u64 {
+            let base = w * 64u64
+            let cur = d
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                alive_w ^= mask
+                if i < store.weak_refs.len() {
+                    store.weak_refs[i].self_val = nil_v
+                    store.weak_refs[i].referent = nil_v
+                    store.weak_refs[i].cleared = true
+                    store.weak_refs[i].enqueued = false
+                    store.weak_refs[i].queue_idx = .None
+                    store.weak_refs[i].queue_gen = 0u32
+                    store.free_weak_refs.push(i.to_u32())
+                }
+            }
+            store.weak_ref_alloc_bits[w] = alive_w
         }
+        w += 1u64
     }
-    for i in 0..live_cb.len() {
-        if !live_cb[i] { store.cyclic_barriers[i].action = nil_v }
-    }
-    for i in 0..live_ft.len() {
-        if !live_ft[i] {
-            store.future_tasks[i].callable = nil_v
-            store.future_tasks[i].result = nil_v
-            store.future_tasks[i].exc = nil_v
+
+    // Independent lifetime rule: only reclaim a Cleanable when both its wrapper is dead
+    // (unmarked) AND cleaned == true!
+    w = 0u64
+    while w < store.cleanable_alloc_bits.len() {
+        let alive_w = store.cleanable_alloc_bits[w]
+        let marked_w = if w < store.cleanable_mark_bits.len() { store.cleanable_mark_bits[w] } else { 0u64 }
+        let d = alive_w & (marked_w ^ std.u64.MAX)
+        if d != 0u64 {
+            let base = w * 64u64
+            let cur = d
+            while cur != 0u64 {
+                let bit = 63u64 - std.u64.leading_zeros(cur)
+                let mask = 1u64 << bit
+                cur ^= mask
+                let i = base + bit
+                if i < store.cleanables.len() && store.cleanables[i].cleaned {
+                    alive_w ^= mask
+                    store.cleanables[i].referent = nil_v
+                    store.cleanables[i].thunk = nil_v
+                    store.free_cleanables.push(i.to_u32())
+                }
+            }
+            store.cleanable_alloc_bits[w] = alive_w
         }
-    }
-    for i in 0..live_bq.len() {
-        if !live_bq[i] && !store.blocking_queues[i].items.is_empty() { store.blocking_queues[i].items.clear() }
-    }
-    for i in 0..live_rw.len() {
-        if !live_rw[i] {
-            store.rw_locks[i].read_lock_val = nil_v
-            store.rw_locks[i].write_lock_val = nil_v
-        }
-    }
-    for i in 0..live_th.len() {
-        if !live_th[i] { store.threads[i].target = nil_v }
-    }
-    for i in 0..live_ul.len() {
-        if !live_ul[i] && !store.unmod_lists[i].is_empty() { store.unmod_lists[i].clear() }
-    }
-    for i in 0..live_um.len() {
-        if !live_um[i] && !store.unmod_maps[i].is_empty() { store.unmod_maps[i].clear() }
-    }
-    for i in 0..live_us.len() {
-        if !live_us[i] && !store.unmod_sets[i].is_empty() { store.unmod_sets[i].clear() }
-    }
-    for i in 0..live_pr.len() {
-        if !live_pr[i] {
-            store.pushback_readers[i].src_val = nil_v
-            if !store.pushback_readers[i].chars.is_empty() { store.pushback_readers[i].chars.clear() }
-            if !store.pushback_readers[i].pushback.is_empty() { store.pushback_readers[i].pushback.clear() }
-            store.pushback_readers[i].raw_str = ""
-        }
-    }
-    for i in 0..live_zs.len() {
-        if !live_zs[i] {
-            store.zip_out_streams[i].dst_val = nil_v
-            if !store.zip_out_streams[i].raw_buf.is_empty() { store.zip_out_streams[i].raw_buf.clear() }
-            if !store.zip_out_streams[i].cur_buf.is_empty() { store.zip_out_streams[i].cur_buf.clear() }
-        }
-    }
-    for i in 0..live_rq.len() {
-        if !live_rq[i] && !store.ref_queues[i].items.is_empty() { store.ref_queues[i].items.clear() }
-    }
-    for i in 0..live_ds.len() {
-        if !live_ds[i] && !store.dir_streams[i].items.is_empty() { store.dir_streams[i].items.clear() }
-    }
-    for i in 0..live_li.len() {
-        if !live_li[i] && !store.list_iters[i].items.is_empty() { store.list_iters[i].items.clear() }
-    }
-    for i in 0..live_tb.len() {
-        if !live_tb[i] {
-            store.tbox_items[i].thread = nil_v
-            store.tbox_items[i].val = nil_v
-        }
+        w += 1u64
     }
 }
 
@@ -1921,17 +3252,16 @@ pub fn path_hash_code(p: str, fs_opt: Option<u32>) -> i32 {
 }
 
 pub fn alloc_file_jvm_obj(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, p: str) -> jolt.vm.value.JVal {
-    let pidx = store.files.len().to_u32()
     let h = file_hash_code(p)
-    store.files.push(p.clone())
+    let pidx = alloc_file_slot(mut store, p.clone())
     let v = alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE, JVM_KIND_FILE, pidx)
     jolt.vm.heap.set_jvm_val_identity(mut heap, v, JVM_KIND_FILE, p, h)
     v
 }
 
 pub fn alloc_path_jvm_obj(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, p: str, fs_opt: Option<u32>) -> jolt.vm.value.JVal {
-    let pidx = store.paths.len().to_u32()
     let h = path_hash_code(p, fs_opt)
+    let pidx = alloc_path_slot(mut store, p.clone())
     let eq_key = match fs_opt {
         .Some(fid) => {
             store.path_fs_ids.insert(pidx, fid)
@@ -1939,7 +3269,6 @@ pub fn alloc_path_jvm_obj(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, p: s
         }
         .None => "-:$p"
     }
-    store.paths.push(p.clone())
     let v = alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PATH, JVM_KIND_PATH, pidx)
     jolt.vm.heap.set_jvm_val_identity(mut heap, v, JVM_KIND_PATH, eq_key, h)
     v
@@ -2241,7 +3570,7 @@ pub fn classify_jvm_coll(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u8 {
             else { 0u8 }
         }
         .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. }
-        | .ChunkedSeq { .. } | .StringSeq { .. } | .Range { .. } | .Queue { .. }
+        | .ChunkedSeq { .. } | .StringSeq { .. } | .LongRange { .. } | .Range { .. } | .Queue { .. }
         | .MapEntry { .. } | .LazySeq { .. } => 1u8
         .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => 2u8
         .HashSet { .. } | .SortedSet { .. } => 3u8
@@ -2372,13 +3701,10 @@ priv fn known_list_len(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.valu
         .SubVec { start, end, .. } => .Some(if end > start { (end - start).to_u64() } else { 0u64 })
         .MapEntry { .. } => .Some(2u64)
         .Queue { count, .. } => .Some(count.to_u64())
-        .Range { is_long, cur_i64, end_i64, step_i64, .. } => {
-            if is_long {
-                .Some(jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64))
-            } else {
-                .None
-            }
+        .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+            .Some(jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64))
         }
+        .LongRange { .. } | .Range { .. } => .None
         _ => .None
     }
 }
@@ -2391,8 +3717,8 @@ priv fn infinite_nonempty_range_parts(
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
     match heap.objs[u].obj {
-        .Range { start, end, step, is_long, .. } => {
-            if is_long || !end.is_nil() || jolt.vm.ops.range_is_empty(heap, v) {
+        .Range { start, end, step, .. } => {
+            if !end.is_nil() || jolt.vm.ops.range_is_empty(heap, v) {
                 return .None
             }
             let .Some(sn) = jolt.vm.ops.exact_num_from_jval(heap, start) else { return .None }
@@ -2463,10 +3789,11 @@ priv fn seq_cursor_ro_init(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
             }
             .QueueCursor { front_cur: front, front_off: 0u32, front_is_tail: false, rear_val, rear_idx, rear_end, in_rear: false }
         }
-        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
-            if is_long {
-                .LongRange { cur: cur_i64, step: step_i64, remaining: jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64) }
-            } else if jolt.vm.ops.range_is_empty(heap, v) {
+        .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+            .LongRange { cur: cur_i64, step: step_i64, remaining: jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64) }
+        }
+        .Range { start, end, step, .. } => {
+            if jolt.vm.ops.range_is_empty(heap, v) {
                 .Done
             } else {
                 let .Some(cur_n) = jolt.vm.ops.exact_num_from_jval(heap, start) else { return .Done }
@@ -3303,30 +4630,28 @@ priv fn jvm_hash_code_step_with_cache(
                     if v.is_obj() {
                         let u = v.as_obj_id().to_u64()
                         if u < heap.objs.len() && heap.objs[u].alive {
-                            if heap.objs[u].obj is .Range { is_long, cur_i64, end_i64, step_i64, .. } {
-                                if is_long {
-                                    let n = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
-                                    let h = if eff_mode != .JavaHash {
-                                        let hs: Vec<i32> = Vec.with_capacity(n)
-                                        let x = cur_i64
-                                        for _ in 0..n {
-                                            hs.push(jolt.vm.intern.hash_int64(x))
-                                            x += step_i64
-                                        }
-                                        jolt.vm.intern.hash_ordered(hs)
-                                    } else {
-                                        let acc: u32 = 1u32
-                                        let x = cur_i64
-                                        for _ in 0..n {
-                                            acc = (acc * 31u32) + java_long_hash(x).to_u32()
-                                            x += step_i64
-                                        }
-                                        acc.to_i32()
+                            if heap.objs[u].obj is .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } {
+                                let n = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
+                                let h = if eff_mode != .JavaHash {
+                                    let hs: Vec<i32> = Vec.with_capacity(n)
+                                    let x = cur_i64
+                                    for _ in 0..n {
+                                        hs.push(jolt.vm.intern.hash_int64(x))
+                                        x += step_i64
                                     }
-                                    hash_cache_insert(eff_mode, v.word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
-                                    vals.push(h)
-                                    continue
+                                    jolt.vm.intern.hash_ordered(hs)
+                                } else {
+                                    let acc: u32 = 1u32
+                                    let x = cur_i64
+                                    for _ in 0..n {
+                                        acc = (acc * 31u32) + java_long_hash(x).to_u32()
+                                        x += step_i64
+                                    }
+                                    acc.to_i32()
                                 }
+                                hash_cache_insert(eff_mode, v.word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
+                                vals.push(h)
+                                continue
                             }
                         }
                     }
@@ -4685,8 +6010,7 @@ pub fn sb_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: str, is_bu
     let chars: Vec<u32> = []
     push_str_codepoints(mut chars, init)
     let cap = (chars.len() + 16).to_u32()
-    let pidx = store.string_builders.len().to_u32()
-    store.string_builders.push(StringBuilderData { chars: move chars, cap })
+    let pidx = alloc_string_builder_slot(mut store, StringBuilderData { chars: move chars, cap })
     let cid = if is_buffer { jolt.rt.jvm_classes.CLS_STRING_BUFFER } else { jolt.rt.jvm_classes.CLS_STRING_BUILDER }
     let kind = if is_buffer { JVM_KIND_STRING_BUFFER } else { JVM_KIND_STRING_BUILDER }
     alloc_jvm_obj(mut heap, cid, kind, pidx)
@@ -4696,8 +6020,7 @@ pub fn sb_new_with_cap(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, cap: i6
     if cap < 0 {
         return .Err("NegativeArraySizeException: $cap")
     }
-    let pidx = store.string_builders.len().to_u32()
-    store.string_builders.push(StringBuilderData { chars: [], cap: cap.to_u32() })
+    let pidx = alloc_string_builder_slot(mut store, StringBuilderData { chars: [], cap: cap.to_u32() })
     let cid = if is_buffer { jolt.rt.jvm_classes.CLS_STRING_BUFFER } else { jolt.rt.jvm_classes.CLS_STRING_BUILDER }
     let kind = if is_buffer { JVM_KIND_STRING_BUFFER } else { JVM_KIND_STRING_BUILDER }
     .Ok(alloc_jvm_obj(mut heap, cid, kind, pidx))
@@ -5102,8 +6425,7 @@ pub fn bb_allocate(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, cap: i64) -
     for _ in 0..n {
         bytes.push(0u8)
     }
-    let pidx = store.byte_buffers.len().to_u32()
-    store.byte_buffers.push(ByteBufData {
+    let pidx = alloc_byte_buffer_slot(mut store, ByteBufData {
         bytes: move bytes
         pos: 0u32
         limit: cap.to_u32()
@@ -5128,8 +6450,7 @@ pub fn bb_allocate_direct(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, cap:
     for _ in 0..n {
         bytes.push(0u8)
     }
-    let pidx = store.byte_buffers.len().to_u32()
-    store.byte_buffers.push(ByteBufData {
+    let pidx = alloc_byte_buffer_slot(mut store, ByteBufData {
         bytes: move bytes
         pos: 0u32
         limit: cap.to_u32()
@@ -5151,8 +6472,7 @@ pub fn bb_wrap_bytes(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, src: [u8]
         bytes.push(b)
     }
     let cap = bytes.len().to_u32()
-    let pidx = store.byte_buffers.len().to_u32()
-    store.byte_buffers.push(ByteBufData {
+    let pidx = alloc_byte_buffer_slot(mut store, ByteBufData {
         bytes: move bytes
         pos: 0u32
         limit: cap
@@ -5179,8 +6499,7 @@ pub fn bb_wrap_val(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, arr_val: jo
         return .Err("ClassCastException: ByteBuffer.wrap expects byte[]")
     }
     let cap = store.byte_arrays[pidx.to_u64()].len().to_u32()
-    let bi = store.byte_buffers.len().to_u32()
-    store.byte_buffers.push(ByteBufData {
+    let bi = alloc_byte_buffer_slot(mut store, ByteBufData {
         bytes: []
         pos: 0u32
         limit: cap
@@ -5210,8 +6529,7 @@ pub fn bb_wrap_val_range(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, arr_v
     if off < 0 || len < 0 || off + len > cap {
         return .Err("IndexOutOfBoundsException: Range [$off, $off + $len) out of bounds for length $cap")
     }
-    let bi = store.byte_buffers.len().to_u32()
-    store.byte_buffers.push(ByteBufData {
+    let bi = alloc_byte_buffer_slot(mut store, ByteBufData {
         bytes: []
         pos: off.to_u32()
         limit: (off + len).to_u32()
@@ -5854,8 +7172,7 @@ pub fn bb_slice(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.v
     let rem = if lim > pos { lim - pos } else { 0u32 }
     let ro = store.byte_buffers[u].is_read_only
     let dir = store.byte_buffers[u].is_direct
-    let pidx = store.byte_buffers.len().to_u32()
-    store.byte_buffers.push(ByteBufData {
+    let pidx = alloc_byte_buffer_slot(mut store, ByteBufData {
         bytes: []
         pos: 0u32
         limit: rem
@@ -5879,8 +7196,7 @@ pub fn bb_slice_range(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: 
     }
     let ro = store.byte_buffers[u].is_read_only
     let dir = store.byte_buffers[u].is_direct
-    let pidx = store.byte_buffers.len().to_u32()
-    store.byte_buffers.push(ByteBufData {
+    let pidx = alloc_byte_buffer_slot(mut store, ByteBufData {
         bytes: []
         pos: 0u32
         limit: len.to_u32()
@@ -5903,8 +7219,7 @@ pub fn bb_duplicate(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jo
     let cap = store.byte_buffers[u].cap
     let ro = store.byte_buffers[u].is_read_only
     let dir = store.byte_buffers[u].is_direct
-    let pidx = store.byte_buffers.len().to_u32()
-    store.byte_buffers.push(ByteBufData {
+    let pidx = alloc_byte_buffer_slot(mut store, ByteBufData {
         bytes: []
         pos
         limit: lim
@@ -5926,8 +7241,7 @@ pub fn bb_as_read_only(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val:
     let lim = store.byte_buffers[u].limit
     let cap = store.byte_buffers[u].cap
     let dir = store.byte_buffers[u].is_direct
-    let pidx = store.byte_buffers.len().to_u32()
-    store.byte_buffers.push(ByteBufData {
+    let pidx = alloc_byte_buffer_slot(mut store, ByteBufData {
         bytes: []
         pos
         limit: lim
@@ -6044,8 +7358,7 @@ pub fn bb_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.v
     for b in store.byte_buffers[root].bytes {
         copy.push(b)
     }
-    let pidx = store.byte_arrays.len().to_u32()
-    store.byte_arrays.push(move copy)
+    let pidx = alloc_byte_array_slot(mut store, move copy)
     store.byte_buffers[root].backing_arr_idx = .Some(pidx)
     store.byte_buffers[root].bytes = []
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY, JVM_KIND_BYTE_ARRAY, pidx))
@@ -6115,8 +7428,7 @@ priv fn bb_as_typed_view(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_va
     let vcap = rem_bytes / elem_bytes
     let be = store.byte_buffers[u].big_endian
     let ro = store.byte_buffers[u].is_read_only
-    let pidx = store.float_buffers.len().to_u32()
-    store.float_buffers.push(FloatBufView {
+    let pidx = alloc_float_buffer_slot(mut store, FloatBufView {
         backing_bb_idx: u.to_u32()
         byte_offset: byte_off
         pos: 0u32
@@ -6160,8 +7472,7 @@ pub fn bb_as_char_buffer(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_va
     for i in 0..ccap.to_u64() {
         chars.push(bb_read_bytes_u16(store, u, byte_off + i * 2, be).to_u32())
     }
-    let pidx = store.char_buffers.len().to_u32()
-    store.char_buffers.push(CharBufData {
+    let pidx = alloc_char_buffer_slot(mut store, CharBufData {
         chars: move chars
         backing_char_arr_idx: .None
         base_offset: 0u32
@@ -6369,10 +7680,8 @@ pub fn cb_allocate(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, cap: i64) -
     if cap < 0 { return .Err("IllegalArgumentException: negative CharBuffer capacity") }
     let data: Vec<u32> = Vec.with_capacity(cap.to_u64())
     for _ in 0..cap.to_u64() { data.push(0u32) }
-    let ca_idx = store.char_arrays.len().to_u32()
-    store.char_arrays.push(move data)
-    let pidx = store.char_buffers.len().to_u32()
-    store.char_buffers.push(CharBufData {
+    let ca_idx = alloc_char_array_slot(mut store, move data)
+    let pidx = alloc_char_buffer_slot(mut store, CharBufData {
         chars: []
         backing_char_arr_idx: .Some(ca_idx)
         base_offset: 0u32
@@ -6400,8 +7709,7 @@ pub fn cb_wrap_val(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, args: [jolt
             } else {
                 (0u32, cap.to_u32())
             }
-            let ci = store.char_buffers.len().to_u32()
-            store.char_buffers.push(CharBufData {
+            let ci = alloc_char_buffer_slot(mut store, CharBufData {
                 chars: []
                 backing_char_arr_idx: .Some(pidx)
                 base_offset: 0u32
@@ -6428,8 +7736,7 @@ pub fn cb_wrap_val(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, args: [jolt
     } else {
         (0u32, cap.to_u32())
     }
-    let ci = store.char_buffers.len().to_u32()
-    store.char_buffers.push(CharBufData {
+    let ci = alloc_char_buffer_slot(mut store, CharBufData {
         chars: move cps
         backing_char_arr_idx: .None
         base_offset: 0u32
@@ -6579,8 +7886,7 @@ pub fn dispatch_char_buf_method(mut heap: jolt.vm.heap.Heap, mut store: JvmStore
         if arr_opt.is_none() {
             for c in store.char_buffers[u].chars { copy_chars.push(c) }
         }
-        let ni = store.char_buffers.len().to_u32()
-        store.char_buffers.push(CharBufData {
+        let ni = alloc_char_buffer_slot(mut store, CharBufData {
             chars: move copy_chars
             backing_char_arr_idx: arr_opt
             base_offset: base_off
@@ -6604,8 +7910,7 @@ pub fn dispatch_char_buf_method(mut heap: jolt.vm.heap.Heap, mut store: JvmStore
         if arr_opt.is_none() {
             for c in store.char_buffers[u].chars { copy_chars.push(c) }
         }
-        let ni = store.char_buffers.len().to_u32()
-        store.char_buffers.push(CharBufData {
+        let ni = alloc_char_buffer_slot(mut store, CharBufData {
             chars: move copy_chars
             backing_char_arr_idx: arr_opt
             base_offset: base_off + start.to_u32()
@@ -6635,8 +7940,7 @@ pub fn dispatch_char_buf_method(mut heap: jolt.vm.heap.Heap, mut store: JvmStore
 // ============================================================================
 
 pub fn deque_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
-    let pidx = store.array_deques.len().to_u32()
-    store.array_deques.push(ArrayDequeData { buf: [], head: 0, count: 0 })
+    let pidx = alloc_array_deque_slot(mut store, ArrayDequeData { buf: [], head: 0, count: 0 })
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ARRAY_DEQUE, JVM_KIND_ARRAY_DEQUE, pidx)
 }
 
@@ -6806,8 +8110,7 @@ pub fn deque_to_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: 
             copy.push(store.array_deques[u].buf[(h + i) % cap])
         }
     }
-    let pidx = store.obj_arrays.len().to_u32()
-    store.obj_arrays.push(move copy)
+    let pidx = alloc_obj_array_slot(mut store, move copy)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY, JVM_KIND_OBJ_ARRAY, pidx))
 }
 
@@ -6816,8 +8119,7 @@ pub fn deque_to_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: 
 // ============================================================================
 
 pub fn array_list_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
-    let pidx = store.array_lists.len().to_u32()
-    store.array_lists.push([])
+    let pidx = alloc_array_list_slot(mut store, [])
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ARRAY_LIST, JVM_KIND_ARRAY_LIST, pidx)
 }
 
@@ -6826,8 +8128,7 @@ pub fn array_list_from_slice(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, i
     for x in items {
         copy.push(x)
     }
-    let pidx = store.array_lists.len().to_u32()
-    store.array_lists.push(move copy)
+    let pidx = alloc_array_list_slot(mut store, move copy)
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ARRAY_LIST, JVM_KIND_ARRAY_LIST, pidx)
 }
 
@@ -6976,8 +8277,7 @@ pub fn array_list_to_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, al_
     for x in store.array_lists[u] {
         copy.push(x)
     }
-    let pidx = store.obj_arrays.len().to_u32()
-    store.obj_arrays.push(move copy)
+    let pidx = alloc_obj_array_slot(mut store, move copy)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY, JVM_KIND_OBJ_ARRAY, pidx))
 }
 
@@ -7011,8 +8311,7 @@ pub fn bucket_index(h: i32, num_buckets: u64) -> u64 {
 }
 
 pub fn hash_map_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
-    let pidx = store.hash_maps.len().to_u32()
-    store.hash_maps.push(JvmHashMapData {
+    let pidx = alloc_hash_map_slot(mut store, JvmHashMapData {
         buckets: make_empty_map_buckets(16)
         count: 0u32
         table_allocated: false
@@ -7174,8 +8473,7 @@ pub fn hash_map_values(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val:
 
 
 pub fn hash_set_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
-    let pidx = store.hash_sets.len().to_u32()
-    store.hash_sets.push(JvmHashSetData {
+    let pidx = alloc_hash_set_slot(mut store, JvmHashSetData {
         buckets: make_empty_set_buckets(16)
         count: 0u32
         table_allocated: false
@@ -7346,8 +8644,7 @@ priv fn parse_hex_field(s: str, max_digits: u64) -> Result<u64, str> {
 }
 
 pub fn uuid_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, msb: i64, lsb: i64) -> jolt.vm.value.JVal {
-    let pidx = store.uuids.len().to_u32()
-    store.uuids.push(UuidData { msb, lsb })
+    let pidx = alloc_uuid_slot(mut store, UuidData { msb, lsb })
     let v = alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_UUID, JVM_KIND_UUID, pidx)
     jolt.vm.heap.set_jvm_val_identity(mut heap, v, JVM_KIND_UUID, "$msb:$lsb", uuid_hash_code(msb, lsb))
     v
@@ -7435,26 +8732,22 @@ pub fn uuid_to_string(mut heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.v
 // ============================================================================
 
 pub fn atomic_long_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: i64) -> jolt.vm.value.JVal {
-    let pidx = store.atomic_longs.len().to_u32()
-    store.atomic_longs.push(init)
+    let pidx = alloc_atomic_long_slot(mut store, init)
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ATOMIC_LONG, JVM_KIND_ATOMIC_LONG, pidx)
 }
 
 pub fn atomic_int_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: i32) -> jolt.vm.value.JVal {
-    let pidx = store.atomic_ints.len().to_u32()
-    store.atomic_ints.push(init)
+    let pidx = alloc_atomic_int_slot(mut store, init)
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ATOMIC_INTEGER, JVM_KIND_ATOMIC_INT, pidx)
 }
 
 pub fn atomic_ref_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
-    let pidx = store.atomic_refs.len().to_u32()
-    store.atomic_refs.push(init)
+    let pidx = alloc_atomic_ref_slot(mut store, init)
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ATOMIC_REFERENCE, JVM_KIND_ATOMIC_REF, pidx)
 }
 
 pub fn atomic_bool_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: bool) -> jolt.vm.value.JVal {
-    let pidx = store.atomic_bools.len().to_u32()
-    store.atomic_bools.push(init)
+    let pidx = alloc_atomic_bool_slot(mut store, init)
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ATOMIC_BOOLEAN, JVM_KIND_ATOMIC_BOOL, pidx)
 }
 
@@ -7624,8 +8917,7 @@ pub fn atomic_dispatch(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, recv: j
 // ============================================================================
 
 pub fn crc32_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
-    let pidx = store.crc32s.len().to_u32()
-    store.crc32s.push(Crc32Data { crc: 0u32 })
+    let pidx = alloc_crc32_slot(mut store, Crc32Data { crc: 0u32 })
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CRC32, JVM_KIND_CRC32, pidx)
 }
 
@@ -7801,8 +9093,7 @@ pub fn crc32_reset(heap: jolt.vm.heap.Heap, mut store: JvmStore, recv: jolt.vm.v
 }
 
 pub fn adler32_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
-    let pidx = store.adler32s.len().to_u32()
-    store.adler32s.push(Adler32Data { a: 1u32, b: 0u32 })
+    let pidx = alloc_adler32_slot(mut store, Adler32Data { a: 1u32, b: 0u32 })
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ADLER32, JVM_KIND_ADLER32, pidx)
 }
 
@@ -7877,8 +9168,7 @@ pub fn make_long_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i6
     let n = len.to_u64()
     let data: Vec<i64> = Vec.with_capacity(n)
     for _ in 0..n { data.push(0) }
-    let pidx = store.long_arrays.len().to_u32()
-    store.long_arrays.push(move data)
+    let pidx = alloc_long_array_slot(mut store, move data)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_LONG_ARRAY, JVM_KIND_LONG_ARRAY, pidx))
 }
 
@@ -7887,8 +9177,7 @@ pub fn make_int_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64
     let n = len.to_u64()
     let data: Vec<i32> = Vec.with_capacity(n)
     for _ in 0..n { data.push(0i32) }
-    let pidx = store.int_arrays.len().to_u32()
-    store.int_arrays.push(move data)
+    let pidx = alloc_int_array_slot(mut store, move data)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_INT_ARRAY, JVM_KIND_INT_ARRAY, pidx))
 }
 
@@ -7897,8 +9186,7 @@ pub fn make_short_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i
     let n = len.to_u64()
     let data: Vec<i16> = Vec.with_capacity(n)
     for _ in 0..n { data.push(0i16) }
-    let pidx = store.short_arrays.len().to_u32()
-    store.short_arrays.push(move data)
+    let pidx = alloc_short_array_slot(mut store, move data)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_SHORT_ARRAY, JVM_KIND_SHORT_ARRAY, pidx))
 }
 
@@ -7907,16 +9195,14 @@ pub fn make_byte_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i6
     let n = len.to_u64()
     let data: Vec<u8> = Vec.with_capacity(n)
     for _ in 0..n { data.push(0u8) }
-    let pidx = store.byte_arrays.len().to_u32()
-    store.byte_arrays.push(move data)
+    let pidx = alloc_byte_array_slot(mut store, move data)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY, JVM_KIND_BYTE_ARRAY, pidx))
 }
 
 pub fn make_byte_array_from(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, src: [u8]) -> jolt.vm.value.JVal {
     let data: Vec<u8> = Vec.with_capacity(src.len())
     for b in src { data.push(b) }
-    let pidx = store.byte_arrays.len().to_u32()
-    store.byte_arrays.push(move data)
+    let pidx = alloc_byte_array_slot(mut store, move data)
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY, JVM_KIND_BYTE_ARRAY, pidx)
 }
 
@@ -7925,8 +9211,7 @@ pub fn make_double_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: 
     let n = len.to_u64()
     let data: Vec<u64> = Vec.with_capacity(n)
     for _ in 0..n { data.push(0u64) }
-    let pidx = store.double_arrays.len().to_u32()
-    store.double_arrays.push(move data)
+    let pidx = alloc_double_array_slot(mut store, move data)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_DOUBLE_ARRAY, JVM_KIND_DOUBLE_ARRAY, pidx))
 }
 
@@ -7935,8 +9220,7 @@ pub fn make_float_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i
     let n = len.to_u64()
     let data: Vec<u32> = Vec.with_capacity(n)
     for _ in 0..n { data.push(0u32) }
-    let pidx = store.float_arrays.len().to_u32()
-    store.float_arrays.push(move data)
+    let pidx = alloc_float_array_slot(mut store, move data)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FLOAT_ARRAY, JVM_KIND_FLOAT_ARRAY, pidx))
 }
 
@@ -7945,8 +9229,7 @@ pub fn make_char_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i6
     let n = len.to_u64()
     let data: Vec<u32> = Vec.with_capacity(n)
     for _ in 0..n { data.push(0u32) }
-    let pidx = store.char_arrays.len().to_u32()
-    store.char_arrays.push(move data)
+    let pidx = alloc_char_array_slot(mut store, move data)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CHAR_ARRAY, JVM_KIND_CHAR_ARRAY, pidx))
 }
 
@@ -7955,8 +9238,7 @@ pub fn make_bool_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i6
     let n = len.to_u64()
     let data: Vec<bool> = Vec.with_capacity(n)
     for _ in 0..n { data.push(false) }
-    let pidx = store.bool_arrays.len().to_u32()
-    store.bool_arrays.push(move data)
+    let pidx = alloc_bool_array_slot(mut store, move data)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BOOL_ARRAY, JVM_KIND_BOOL_ARRAY, pidx))
 }
 
@@ -7965,16 +9247,14 @@ pub fn make_object_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: 
     let n = len.to_u64()
     let data: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
     for _ in 0..n { data.push(jolt.vm.value.JVal.nil()) }
-    let pidx = store.obj_arrays.len().to_u32()
-    store.obj_arrays.push(move data)
+    let pidx = alloc_obj_array_slot(mut store, move data)
     .Ok(alloc_jvm_obj(mut heap, class_id, JVM_KIND_OBJ_ARRAY, pidx))
 }
 
 pub fn make_object_array_from(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, items: [jolt.vm.value.JVal], class_id: u32) -> jolt.vm.value.JVal {
     let data: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
     for item in items { data.push(item) }
-    let pidx = store.obj_arrays.len().to_u32()
-    store.obj_arrays.push(move data)
+    let pidx = alloc_obj_array_slot(mut store, move data)
     alloc_jvm_obj(mut heap, class_id, JVM_KIND_OBJ_ARRAY, pidx)
 }
 
@@ -8116,64 +9396,55 @@ pub fn array_clone(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, arr: jolt.v
         JVM_KIND_LONG_ARRAY => {
             let copy: Vec<i64> = Vec.with_capacity(store.long_arrays[u].len())
             for x in store.long_arrays[u] { copy.push(x) }
-            let np = store.long_arrays.len().to_u32()
-            store.long_arrays.push(move copy)
+            let np = alloc_long_array_slot(mut store, move copy)
             .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
         }
         JVM_KIND_INT_ARRAY => {
             let copy: Vec<i32> = Vec.with_capacity(store.int_arrays[u].len())
             for x in store.int_arrays[u] { copy.push(x) }
-            let np = store.int_arrays.len().to_u32()
-            store.int_arrays.push(move copy)
+            let np = alloc_int_array_slot(mut store, move copy)
             .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
         }
         JVM_KIND_SHORT_ARRAY => {
             let copy: Vec<i16> = Vec.with_capacity(store.short_arrays[u].len())
             for x in store.short_arrays[u] { copy.push(x) }
-            let np = store.short_arrays.len().to_u32()
-            store.short_arrays.push(move copy)
+            let np = alloc_short_array_slot(mut store, move copy)
             .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
         }
         JVM_KIND_BYTE_ARRAY => {
             let copy: Vec<u8> = Vec.with_capacity(store.byte_arrays[u].len())
             for x in store.byte_arrays[u] { copy.push(x) }
-            let np = store.byte_arrays.len().to_u32()
-            store.byte_arrays.push(move copy)
+            let np = alloc_byte_array_slot(mut store, move copy)
             .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
         }
         JVM_KIND_DOUBLE_ARRAY => {
             let copy: Vec<u64> = Vec.with_capacity(store.double_arrays[u].len())
             for x in store.double_arrays[u] { copy.push(x) }
-            let np = store.double_arrays.len().to_u32()
-            store.double_arrays.push(move copy)
+            let np = alloc_double_array_slot(mut store, move copy)
             .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
         }
         JVM_KIND_FLOAT_ARRAY => {
             let copy: Vec<u32> = Vec.with_capacity(store.float_arrays[u].len())
             for x in store.float_arrays[u] { copy.push(x) }
-            let np = store.float_arrays.len().to_u32()
-            store.float_arrays.push(move copy)
+            let np = alloc_float_array_slot(mut store, move copy)
             .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
         }
         JVM_KIND_CHAR_ARRAY => {
             let copy: Vec<u32> = Vec.with_capacity(store.char_arrays[u].len())
             for x in store.char_arrays[u] { copy.push(x) }
-            let np = store.char_arrays.len().to_u32()
-            store.char_arrays.push(move copy)
+            let np = alloc_char_array_slot(mut store, move copy)
             .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
         }
         JVM_KIND_BOOL_ARRAY => {
             let copy: Vec<bool> = Vec.with_capacity(store.bool_arrays[u].len())
             for x in store.bool_arrays[u] { copy.push(x) }
-            let np = store.bool_arrays.len().to_u32()
-            store.bool_arrays.push(move copy)
+            let np = alloc_bool_array_slot(mut store, move copy)
             .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
         }
         JVM_KIND_OBJ_ARRAY => {
             let copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(store.obj_arrays[u].len())
             for x in store.obj_arrays[u] { copy.push(x) }
-            let np = store.obj_arrays.len().to_u32()
-            store.obj_arrays.push(move copy)
+            let np = alloc_obj_array_slot(mut store, move copy)
             .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
         }
         _ => .Err("ClassCastException: not an array")

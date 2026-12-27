@@ -276,7 +276,7 @@ pub fn is_seq_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. }
+    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .LazySeq { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. }
 }
 
 pub fn is_record_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
@@ -289,14 +289,14 @@ pub fn is_sequential_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .Vector { .. } | .SubVec { .. } | .EmptyList { .. } | .List { .. } | .Cons { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .Queue { .. } | .MapEntry { .. }
+    heap.objs[u].obj is .Vector { .. } | .SubVec { .. } | .EmptyList { .. } | .List { .. } | .Cons { .. } | .LazySeq { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .Queue { .. } | .MapEntry { .. }
 }
 
 pub fn is_coll_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .Vector { .. } | .SubVec { .. } | .EmptyList { .. } | .List { .. } | .Cons { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Queue { .. } | .MapEntry { .. } | .RecordInstance { .. }
+    heap.objs[u].obj is .Vector { .. } | .SubVec { .. } | .EmptyList { .. } | .List { .. } | .Cons { .. } | .LazySeq { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Queue { .. } | .MapEntry { .. } | .RecordInstance { .. }
 }
 
 pub fn is_counted_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
@@ -450,8 +450,8 @@ pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jol
                 out.push(val)
                 break
             }
-            .Range { is_long, cur_i64, end_i64, step_i64, .. } => {
-                if is_long && step_i64 != 0 {
+            .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
+                if step_i64 != 0 {
                     let rem = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
                     let c = cur_i64
                     while rem > 0u64 {
@@ -634,22 +634,22 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
             } else { nil_v }
             .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.char_val(cp), rest]))
         }
-        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, meta } => {
-            if is_long {
-                let rem = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
-                if rem == 0u64 {
-                    return .Ok(nil_v)
-                }
-                let f = jolt.vm.ops.make_long(mut vm.heap, cur_i64)
-                let r = if rem <= 1u64 {
-                    nil_v
-                } else {
-                    jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-                        start, end, step, is_long: true, cur_i64: cur_i64 + step_i64, end_i64, step_i64, meta
-                    })
-                }
-                return .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
+        .LongRange { cur: cur_i64, end: end_i64, step: step_i64, meta } => {
+            let rem = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
+            if rem == 0u64 {
+                return .Ok(nil_v)
             }
+            let f = jolt.vm.ops.make_long(mut vm.heap, cur_i64)
+            let r = if rem <= 1u64 {
+                nil_v
+            } else {
+                jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange {
+                    cur: cur_i64 + step_i64, end: end_i64, step: step_i64, meta
+                })
+            }
+            return .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
+        }
+        .Range { start, end, step, meta } => {
             if !end.is_nil() {
                 let cmp = jolt.vm.ops.compare_vals(vm.heap, start, end).ok() ?? 0
                 let pos_step = (jolt.vm.ops.compare_vals(vm.heap, step, jolt.vm.value.JVal.fixnum(0)).ok() ?? 1) > 0
@@ -659,7 +659,7 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
             }
             let nxt = jolt.vm.ops.add_promote(mut vm.heap, start, step)?
             let r = jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-                start: nxt, end, step, is_long: false, cur_i64: 0, end_i64: 0, step_i64: 0, meta
+                start: nxt, end, step, meta
             })
             .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [start, r]))
         }
@@ -749,7 +749,7 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
 priv fn is_lazy_unspec(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
-    u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .LazySeq { .. } | .Cons { .. } | .Range { .. })
+    u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .LazySeq { .. } | .Cons { .. } | .LongRange { .. } | .Range { .. })
 }
 
 // Pure host dispatcher for `__st/*` functions.
@@ -1860,10 +1860,6 @@ pub fn dispatch_seq_host(
                 start: jolt.vm.value.JVal.fixnum(0)
                 end: nil_v
                 step: jolt.vm.value.JVal.fixnum(1)
-                is_long: false
-                cur_i64: 0
-                end_i64: 0
-                step_i64: 0
                 meta: nil_v
             })))
         }
@@ -1875,13 +1871,13 @@ pub fn dispatch_seq_host(
                 if st == 0 || (st > 0 && s >= e) || (st < 0 && s <= e) {
                     return .Some(.Ok(vm.heap.empty_list_val))
                 }
-                return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-                    start, end, step, is_long: true, cur_i64: s, end_i64: e, step_i64: st, meta: nil_v
+                return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange {
+                    cur: s, end: e, step: st, meta: nil_v
                 })))
             }
             _ => {
                 return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-                    start, end, step, is_long: false, cur_i64: 0, end_i64: 0, step_i64: 0, meta: nil_v
+                    start, end, step, meta: nil_v
                 })))
             }
         }
