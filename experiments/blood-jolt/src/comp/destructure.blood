@@ -139,12 +139,7 @@ priv fn destructure_seq(
         for idx in 0..pos_len {
             let pt = pos_targets[idx]
             let need_next = (idx + 1 < pos_len) || has_rest
-            if is_bare_sym(heap, pt, "_") {
-                if need_next {
-                    let next_fn = core_sym(mut heap, "next")
-                    out.push((gseq, call1(mut heap, next_fn, gseq)))
-                }
-            } else if jolt.comp.form.is_symbol(heap, pt) {
+            if jolt.comp.form.is_symbol(heap, pt) {
                 let first_fn = core_sym(mut heap, "first")
                 out.push((pt, call1(mut heap, first_fn, gseq)))
                 if need_next {
@@ -164,16 +159,12 @@ priv fn destructure_seq(
         }
 
         if rest_target is .Some(rt) {
-            if !is_bare_sym(heap, rt, "_") {
-                destructure_pair_into(mut heap, mut ctx, rt, gseq, mut out)?
-            }
+            destructure_pair_into(mut heap, mut ctx, rt, gseq, mut out)?
         }
     }
 
     if as_target is .Some(at) {
-        if !is_bare_sym(heap, at, "_") {
-            out.push((at, gvec))
-        }
+        out.push((at, gvec))
     }
 
     .Ok(())
@@ -259,9 +250,7 @@ priv fn destructure_map(
     out.push((gmap, coerce_expr))
 
     if as_target is .Some(at) {
-        if !is_bare_sym(heap, at, "_") {
-            out.push((at, gmap))
-        }
+        out.push((at, gmap))
     }
 
     for pair in entries {

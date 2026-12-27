@@ -227,22 +227,21 @@ test "jolt_comp_form_keywords_symbols_and_source_meta" {
     assert kw_is(heap, res.forms[3], .Some("clojure.string"), "trim")
     assert kw_is(heap, res.forms[4], .None, "/")
 
-    // Source metadata on list, symbol, vector, map, set
+    // Source metadata on non-empty list only (:line, :column; NO :file and NO meta on sym/vec/map/set)
     let lst = res.forms[5]
     assert meta_get_i64(mut heap, lst, "line") == .Some(2)
     assert meta_get_i64(mut heap, lst, "column") == .Some(3)
     let k_file = jolt.vm.heap.intern_keyword(mut heap, .None, "file")
     let fval = jolt.vm.ops.map_get(heap, jolt.vm.ops.coll_meta(heap, lst), k_file, jolt.vm.value.JVal.nil())
-    assert str_is(heap, fval, "src/my/app.clj")
+    assert fval.is_nil()
 
     let items = jolt.comp.form.seq_items(heap, lst)
     assert items.len() == 4
     assert sym_is(heap, items[0], .None, "sym")
-    assert meta_get_i64(mut heap, items[0], "line") == .Some(2)
-    assert meta_get_i64(mut heap, items[0], "column") == .Some(4)
-    assert meta_get_i64(mut heap, items[1], "line") == .Some(2)
-    assert meta_get_i64(mut heap, items[2], "line") == .Some(2)
-    assert meta_get_i64(mut heap, items[3], "line") == .Some(2)
+    assert jolt.vm.ops.coll_meta(heap, items[0]).is_nil()
+    assert jolt.vm.ops.coll_meta(heap, items[1]).is_nil()
+    assert jolt.vm.ops.coll_meta(heap, items[2]).is_nil()
+    assert jolt.vm.ops.coll_meta(heap, items[3]).is_nil()
 }
 
 test "jolt_comp_form_discards_and_reader_conditionals" {
@@ -293,13 +292,13 @@ test "jolt_comp_form_metadata_prefixes_and_tagged_literals" {
     assert res.diags.is_empty()
     assert res.forms.len() == 8
 
-    // Chained ^meta: outer ^:private overrides inner {:private false} while keeping :doc and :line
+    // Chained ^meta: outer ^:private overrides inner {:private false} while keeping :doc (no :line with ReadContext.new())
     let m0 = jolt.vm.ops.coll_meta(heap, res.forms[0])
     let k_priv = jolt.vm.heap.intern_keyword(mut heap, .None, "private")
     let k_doc = jolt.vm.heap.intern_keyword(mut heap, .None, "doc")
     assert jolt.vm.ops.map_get(heap, m0, k_priv, jolt.vm.value.JVal.nil()).is_true()
     assert str_is(heap, jolt.vm.ops.map_get(heap, m0, k_doc, jolt.vm.value.JVal.nil()), "hi")
-    assert meta_get_i64(mut heap, res.forms[0], "line") == .Some(1)
+    assert meta_get_i64(mut heap, res.forms[0], "line") == .None
 
     // ^Symbol and ^String set :tag
     let k_tag = jolt.vm.heap.intern_keyword(mut heap, .None, "tag")
@@ -551,28 +550,25 @@ test "jolt_comp_form_destructure_sequential" {
     //   1: gseq <- (clojure.core/seq gvec)
     //   2: a <- (clojure.core/first gseq)
     //   3: gseq <- (clojure.core/next gseq)
-    //   4: gseq <- (clojure.core/next gseq)  (_ skipped without binding!)
-    //   5: b <- (clojure.core/first gseq)
-    //   6: gseq <- (clojure.core/next gseq)
-    //   7: more <- gseq
-    //   8: all <- gvec
-    assert p_seq.len() == 9
+    //   4: _ <- (clojure.core/first gseq)
+    //   5: gseq <- (clojure.core/next gseq)
+    //   6: b <- (clojure.core/first gseq)
+    //   7: gseq <- (clojure.core/next gseq)
+    //   8: more <- gseq
+    //   9: all <- gvec
+    assert p_seq.len() == 10
     let gvec = p_seq[0].0
     let gseq = p_seq[1].0
     assert sym_is(heap, p_seq[0].1, .None, "xs")
     assert sym_is(heap, p_seq[2].0, .None, "a")
     assert jolt.vm.ops.equiv(heap, p_seq[3].0, gseq)
-    assert jolt.vm.ops.equiv(heap, p_seq[4].0, gseq)
-    assert sym_is(heap, p_seq[5].0, .None, "b")
-    assert sym_is(heap, p_seq[7].0, .None, "more")
-    assert jolt.vm.ops.equiv(heap, p_seq[7].1, gseq)
-    assert sym_is(heap, p_seq[8].0, .None, "all")
-    assert jolt.vm.ops.equiv(heap, p_seq[8].1, gvec)
-
-    // Verify `_` never appears as a bound target in p_seq
-    for pair in p_seq {
-        assert !sym_is(heap, pair.0, .None, "_")
-    }
+    assert sym_is(heap, p_seq[4].0, .None, "_")
+    assert jolt.vm.ops.equiv(heap, p_seq[5].0, gseq)
+    assert sym_is(heap, p_seq[6].0, .None, "b")
+    assert sym_is(heap, p_seq[8].0, .None, "more")
+    assert jolt.vm.ops.equiv(heap, p_seq[8].1, gseq)
+    assert sym_is(heap, p_seq[9].0, .None, "all")
+    assert jolt.vm.ops.equiv(heap, p_seq[9].1, gvec)
 
     // Nested sequential + rest map destructuring: [[p q] & {:keys [flag]}]
     let b_nested = must_read_one(mut heap, mut ctx, "[[[p q] & {:keys [flag]}] input]")
@@ -723,4 +719,88 @@ test "jolt_comp_form_destructure_associative_and_nested" {
         }
     }
     assert saw_bar && saw_baz && saw_qux
+}
+
+test "jolt_comp_form_phase6b1_no_leaked_meta_and_dup_literals" {
+    let heap = jolt.vm.heap.Heap.new()
+    let ctx = jolt.comp.form.ReadContext.new()
+    let samples: [str] = ["(1 2)", "[1 2]", "{:a 1}", "#{1}", "foo", "()"]
+    for s in samples {
+        let v = must_read_one(mut heap, mut ctx, s)
+        assert jolt.vm.ops.coll_meta(heap, v).is_nil()
+    }
+    let fctx = jolt.comp.form.ReadContext.for_file("user", "t.clj")
+    let ref_v = must_read_one(mut heap, mut fctx, "^:ref [:greeting]")
+    let ref_m = jolt.vm.ops.coll_meta(heap, ref_v)
+    assert jolt.rt.print_read.pr_str(heap, ref_m) == "{:ref true}"
+    let empty_l = must_read_one(mut heap, mut fctx, "()")
+    assert jolt.vm.ops.coll_meta(heap, empty_l).is_nil()
+    let empty_m = must_read_one(mut heap, mut fctx, "^{:foo 1} ()")
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.ops.coll_meta(heap, empty_m)) == "{:foo 1}"
+    let nested_v = must_read_one(mut heap, mut fctx, "[1 ^:x {:a 2}]")
+    let second_m = jolt.vm.ops.coll_meta(heap, jolt.comp.form.seq_items(heap, nested_v)[1])
+    assert jolt.rt.print_read.pr_str(heap, second_m) == "{:x true}"
+
+    // Duplicate literal map/set/namespaced-map/syntax-quote keys
+    let dup_cases: [(str, str)] = [
+        ("{:a 1 :a 2}", "Duplicate key: :a"),
+        ("#{1 1}", "Duplicate key: 1"),
+        ("#{1 1N}", "Duplicate key: 1"),
+        ("#:foo{:a 1 :a 2}", "Duplicate key: :foo/a"),
+        ("`{:a 1 :a 2}", "Duplicate key: :a"),
+        ("`#{1 1N}", "Duplicate key: 1"),
+        ("`{(f) 1 (f) 2}", "Duplicate key: (f)"),
+        ("`{a# 1 a# 2}", "Duplicate key: a#")
+    ]
+    for dc in dup_cases {
+        let r = jolt.comp.form.read_one_form(mut heap, mut ctx, dc.0)
+        let .Err(d) = r else { assert false; return }
+        assert d.message == dc.1
+    }
+}
+
+test "jolt_comp_form_phase6b1_digit_seps_and_syntax_quote" {
+    let heap = jolt.vm.heap.Heap.new()
+    let ctx = jolt.comp.form.ReadContext.with_ns("pkg.ns")
+    ctx.aliases.insert("String", "fake.alias")
+
+    // Valid digit separators
+    assert jolt.vm.ops.as_i64_exact(heap, must_read_one(mut heap, mut ctx, "1_000_000")) == .Some(1000000)
+    assert jolt.vm.ops.as_i64_exact(heap, must_read_one(mut heap, mut ctx, "0xFF_FF")) == .Some(65535)
+    assert jolt.vm.ops.as_i64_exact(heap, must_read_one(mut heap, mut ctx, "0_52")) == .Some(42)
+    assert jolt.vm.ops.as_i64_exact(heap, must_read_one(mut heap, mut ctx, "36rR_Z")) == .Some(1007)
+    assert jolt.vm.ops.as_i64_exact(heap, must_read_one(mut heap, mut ctx, "1__0")) == .Some(10)
+    assert jolt.vm.ops.as_i64_exact(heap, must_read_one(mut heap, mut ctx, "2r1_0")) == .Some(2)
+    assert jolt.vm.ops.as_floating_f64(heap, must_read_one(mut heap, mut ctx, "1_0.5_5")) == .Some(10.55)
+    assert jolt.vm.ops.as_floating_f64(heap, must_read_one(mut heap, mut ctx, "1_0e+1_0")) == .Some(1.0e11)
+    assert jolt.vm.ops.is_bigint_obj(heap, must_read_one(mut heap, mut ctx, "3_000N"))
+    assert jolt.vm.ops.is_bigint_obj(heap, must_read_one(mut heap, mut ctx, "0x5_2N"))
+    assert jolt.vm.ops.is_bigint_obj(heap, must_read_one(mut heap, mut ctx, "0_52N"))
+    assert jolt.rt.print_read.pr_str(heap, must_read_one(mut heap, mut ctx, "1_0/3_0")) == "1/3"
+    assert jolt.rt.print_read.pr_str(heap, must_read_one(mut heap, mut ctx, "1_0M")) == "10M"
+
+    // Invalid digit separators match oracle message verbatim
+    let bad_nums: [str] = [
+        "1_", "0x_52", "0x52_", "1e_5", "1_.5", "0_x52", "1_N",
+        "1._5", "1_e5", "1e+_5", "1_M", "1_/3", "1/_3", "2_r10", "2r_10"
+    ]
+    for bn in bad_nums {
+        let r = jolt.comp.form.read_one_form(mut heap, mut ctx, bn)
+        let .Err(d) = r else { assert false; return }
+        assert d.message == "Invalid number: $bn"
+    }
+
+    // Syntax-quote: `syntax-quote qualifies to current ns, dotted stays bare, java.lang.* beats alias
+    let sq_kw = must_read_one(mut heap, mut ctx, "`syntax-quote")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, sq_kw)[1], .Some("pkg.ns"), "syntax-quote")
+    let sq_dot = must_read_one(mut heap, mut ctx, "`foo.bar")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, sq_dot)[1], .None, "foo.bar")
+    let sq_math = must_read_one(mut heap, mut ctx, "`Math/abs")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, sq_math)[1], .Some("java.lang.Math"), "abs")
+    let sq_str_join = must_read_one(mut heap, mut ctx, "`String/join")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, sq_str_join)[1], .Some("java.lang.String"), "join")
+    let sq_str_ctor = must_read_one(mut heap, mut ctx, "`String.")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, sq_str_ctor)[1], .None, "java.lang.String.")
+    let sq_uuid = must_read_one(mut heap, mut ctx, "`UUID/randomUUID")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, sq_uuid)[1], .Some("UUID"), "randomUUID")
 }

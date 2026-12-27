@@ -645,6 +645,15 @@ priv fn lookup_var_for_macro_unq(
         if env.namespaces[core_u].mappings.get_view(sym_name) is .Some(vid_v) {
             let vid = vid_v.to_owned()
             let vc = env.vars[vid.to_u64()]
+            if vc.is_private {
+                if cnid_opt is .Some(cnid) {
+                    if cnid != env.core_ns_id {
+                        return miss
+                    }
+                } else {
+                    return miss
+                }
+            }
             return MacroLookup {
                 found_var: true
                 var_id: vid
@@ -704,6 +713,28 @@ priv fn check_macro_fast_exit(
 // Pure-Blood fast-path expanders for clojure.core macros
 // ============================================================================
 
+priv fn arglist_param_vec(
+    mut heap: jolt.vm.heap.Heap,
+    pvec: jolt.vm.value.JVal,
+    is_macro: bool
+) -> jolt.vm.value.JVal {
+    if !is_macro {
+        return pvec
+    }
+    let pitems = jolt.comp.form.seq_items(heap, pvec)
+    if pitems.len() >= 2
+        && is_bare_sym_eq(heap, pitems[0], "&form")
+        && is_bare_sym_eq(heap, pitems[1], "&env")
+    {
+        let trimmed: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pitems.len() - 2)
+        for i in 2..pitems.len() {
+            trimmed.push(pitems[i])
+        }
+        return mk_vec(mut heap, trimmed)
+    }
+    pvec
+}
+
 priv fn expand_defn(
     mut heap: jolt.vm.heap.Heap,
     args: [jolt.vm.value.JVal],
@@ -717,36 +748,29 @@ priv fn expand_defn(
     if !jolt.comp.form.is_symbol(heap, name_sym) {
         return .Err("defn/defmacro name must be a symbol")
     }
-    let meta = jolt.vm.ops.coll_meta(heap, name_sym)
-    let cur_meta = if meta.is_nil() { jolt.vm.ops.map_empty(heap) } else { meta }
-    if is_private {
-        let kp = mk_kw(mut heap, "private")
-        cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, kp, jolt.vm.value.JVal.true_val()).ok() ?? cur_meta
-    }
-    if is_macro {
-        let km = mk_kw(mut heap, "macro")
-        cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, km, jolt.vm.value.JVal.true_val()).ok() ?? cur_meta
-    }
+    let name_meta = jolt.vm.ops.coll_meta(heap, name_sym)
+    let doc_opt: Option<jolt.vm.value.JVal> = .None
+    let lead_map_opt: Option<jolt.vm.value.JVal> = .None
+    let trail_map_opt: Option<jolt.vm.value.JVal> = .None
 
     let idx: u64 = 1
     if idx < args.len() && args[idx].is_string() {
-        let kd = mk_kw(mut heap, "doc")
-        cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, kd, args[idx]).ok() ?? cur_meta
+        doc_opt = .Some(args[idx])
         idx += 1
     }
     if idx < args.len() && jolt.comp.form.is_map(heap, args[idx]) {
-        cur_meta = merge_meta(mut heap, cur_meta, args[idx])
+        lead_map_opt = .Some(args[idx])
         idx += 1
     }
     if idx >= args.len() {
         return .Err("defn/defmacro missing parameter vector or arity clauses")
     }
 
-    let named_sym = jolt.vm.ops.coll_with_meta(mut heap, name_sym, cur_meta).ok() ?? name_sym
-
     let arities: Vec<jolt.vm.value.JVal> = []
+    let arglist_vecs: Vec<jolt.vm.value.JVal> = []
     if jolt.comp.form.is_vector(heap, args[idx]) {
         let pvec = args[idx]
+        arglist_vecs.push(arglist_param_vec(mut heap, pvec, is_macro))
         let final_params = if is_macro {
             let pitems = jolt.comp.form.seq_items(heap, pvec)
             let np: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pitems.len() + 2)
@@ -768,8 +792,7 @@ priv fn expand_defn(
         for i in idx..args.len() {
             let ar = args[i]
             if jolt.comp.form.is_map(heap, ar) && i + 1 == args.len() {
-                cur_meta = merge_meta(mut heap, cur_meta, ar)
-                named_sym = jolt.vm.ops.coll_with_meta(mut heap, name_sym, cur_meta).ok() ?? name_sym
+                trail_map_opt = .Some(ar)
                 continue
             }
             if !jolt.comp.form.is_list(heap, ar) {
@@ -779,6 +802,7 @@ priv fn expand_defn(
             if citems.is_empty() || !jolt.comp.form.is_vector(heap, citems[0]) {
                 return .Err("defn/defmacro arity clause must start with parameter vector")
             }
+            arglist_vecs.push(arglist_param_vec(mut heap, citems[0], is_macro))
             if is_macro {
                 let pitems = jolt.comp.form.seq_items(heap, citems[0])
                 let np: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pitems.len() + 2)
@@ -797,13 +821,37 @@ priv fn expand_defn(
             }
         }
     }
+    if arities.is_empty() {
+        return .Err("defn/defmacro missing parameter vector or arity clauses")
+    }
 
-    let bare_name = jolt.vm.heap.alloc_symbol(
-        mut heap,
-        jolt.comp.form.symbol_ns(heap, name_sym),
-        jolt.comp.form.symbol_name(heap, name_sym) ?? ""
-    )
-    let fn_form: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "fn"), bare_name]
+    // Clojure meta merge order: name-meta < derived :arglists < docstring < leading attr-map < trailing attr-map < :private/:macro
+    let cur_meta = if name_meta.is_nil() { jolt.vm.ops.map_empty(heap) } else { name_meta }
+    let k_arglists = mk_kw(mut heap, "arglists")
+    let quoted_arglists = mk_list(mut heap, [mk_sym(mut heap, "quote"), mk_list(mut heap, arglist_vecs)])
+    cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, k_arglists, quoted_arglists).ok() ?? cur_meta
+    if doc_opt is .Some(d) {
+        let kd = mk_kw(mut heap, "doc")
+        cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, kd, d).ok() ?? cur_meta
+    }
+    if lead_map_opt is .Some(lm) {
+        cur_meta = merge_meta(mut heap, cur_meta, lm)
+    }
+    if trail_map_opt is .Some(tm) {
+        cur_meta = merge_meta(mut heap, cur_meta, tm)
+    }
+    if is_private {
+        let kp = mk_kw(mut heap, "private")
+        cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, kp, jolt.vm.value.JVal.true_val()).ok() ?? cur_meta
+    }
+    if is_macro {
+        let km = mk_kw(mut heap, "macro")
+        cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, km, jolt.vm.value.JVal.true_val()).ok() ?? cur_meta
+    }
+    let named_sym = jolt.vm.ops.coll_with_meta(mut heap, name_sym, cur_meta).ok() ?? name_sym
+
+    // Omit bare_name after `fn` so self-calls dispatch through the Var (supporting with-redefs / re-def).
+    let fn_form: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "fn")]
     for i in 0..arities.len() {
         fn_form.push(arities[i])
     }
@@ -832,6 +880,15 @@ priv fn expand_let(
     .Ok(mk_list(mut heap, out))
 }
 
+pub fn expand_method_clause(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    params_vec: jolt.vm.value.JVal,
+    body_slice: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    expand_fn_arity(mut heap, mut ctx, params_vec, body_slice)
+}
+
 priv fn expand_fn_arity(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ExpandCtx,
@@ -849,15 +906,13 @@ priv fn expand_fn_arity(
             after_amp = true
             continue
         }
-        if jolt.comp.form.is_symbol(heap, p) && !is_bare_sym_eq(heap, p, "_") {
+        if jolt.comp.form.is_symbol(heap, p) {
             simple_params.push(p)
         } else {
             let gs = next_gensym(mut heap, mut ctx, "p")
             simple_params.push(gs)
-            if !is_bare_sym_eq(heap, p, "_") {
-                destruct_binds.push(p)
-                destruct_binds.push(gs)
-            }
+            destruct_binds.push(p)
+            destruct_binds.push(gs)
         }
     }
 
@@ -1011,7 +1066,7 @@ priv fn expand_loop(
     let needs_destr = false
     let i: u64 = 0
     while i < items.len() {
-        if !jolt.comp.form.is_symbol(heap, items[i]) || is_bare_sym_eq(heap, items[i], "_") {
+        if !jolt.comp.form.is_symbol(heap, items[i]) {
             needs_destr = true
             break
         }
@@ -1030,17 +1085,15 @@ priv fn expand_loop(
     while i < items.len() {
         let pat = items[i]
         let init_e = items[i + 1]
-        if jolt.comp.form.is_symbol(heap, pat) && !is_bare_sym_eq(heap, pat, "_") {
+        if jolt.comp.form.is_symbol(heap, pat) {
             outer_binds.push(pat)
             outer_binds.push(init_e)
         } else {
             let gs = next_gensym(mut heap, mut ctx, "loop")
             outer_binds.push(gs)
             outer_binds.push(init_e)
-            if !is_bare_sym_eq(heap, pat, "_") {
-                inner_binds.push(pat)
-                inner_binds.push(gs)
-            }
+            inner_binds.push(pat)
+            inner_binds.push(gs)
         }
         i += 2
     }
@@ -1352,7 +1405,8 @@ priv fn expand_doseq_or_for(
 priv fn expand_dotimes(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ExpandCtx,
-    args: [jolt.vm.value.JVal]
+    args: [jolt.vm.value.JVal],
+    has_long: bool
 ) -> Result<jolt.vm.value.JVal, str> {
     if args.is_empty() || !jolt.comp.form.is_vector(heap, args[0]) {
         return .Err("dotimes requires [i n] binding vector")
@@ -1362,7 +1416,11 @@ priv fn expand_dotimes(
         return .Err("dotimes binding vector must have exactly 2 elements")
     }
     let ivar = b[0]
-    let nexpr = b[1]
+    let nexpr = if has_long {
+        mk_list(mut heap, [mk_core(mut heap, "long"), b[1]])
+    } else {
+        b[1]
+    }
     let gn = next_gensym(mut heap, mut ctx, "n")
     let body: Vec<jolt.vm.value.JVal> = []
     for i in 1..args.len() {
@@ -1760,7 +1818,10 @@ priv fn expand_core_fast_path(
             do_items.push(gx)
             .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, [gx, args[0]]), mk_list(mut vm.heap, do_items)])))
         }
-        "dotimes" => .Ok(.Some(expand_dotimes(mut vm.heap, mut ctx, args)?))
+        "dotimes" => {
+            let has_long = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "long").is_some()
+            .Ok(.Some(expand_dotimes(mut vm.heap, mut ctx, args, has_long)?))
+        }
         "doseq" => {
             if args.is_empty() {
                 return .Err("doseq requires a binding vector")
@@ -2251,6 +2312,12 @@ priv fn macroexpand_1_inner(
     let args = items[1..items.len()]
     // 3. Bound macro Var -> invoke closure with (&form, &env, args...).
     if lookup.found_var && lookup.is_macro && lookup.is_bound {
+        if sym_ns.is_some() && !lookup.from_current_ns {
+            let vc = vm.env.vars[lookup.var_id.to_u64()]
+            if vc.is_private {
+                return .Err("var: #'${vc.ns_name}/${vc.name} is not public")
+            }
+        }
         let cur_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, ctx.current_ns)
         ctx.cur_ns_id = cur_ns_id
         let macro_fn = vm.env.vars[lookup.var_id.to_u64()].root
