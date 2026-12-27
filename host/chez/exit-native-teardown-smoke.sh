@@ -178,7 +178,8 @@ handler='(fx-atexit (ffi/foreign-callable (fn [] (println (reduce + (range 10000
 check "a jolt function as an exit handler" 7 4999950000 "$handler (System/exit 7)"
 check "a jolt function as an exit handler, off the main thread" 5 4999950000 \
   "$handler (daemon (fn [] (System/exit 5))) (Thread/sleep 30000)"
-# exit() leaves a stream alone that a thread waiting in fgets has the lock of.
+# exit() flushes every stream, and doesn't wait for one that a thread in fgets has
+# the lock of.
 reader='(daemon (fn [] (fx-read))) (Thread/sleep 200) (fx-say)'
 check "a thread waiting on a C stream" 7 "from-c" "$reader (System/exit 7)"
 check "a thread waiting on a C stream, off the main thread" 5 "from-c" \

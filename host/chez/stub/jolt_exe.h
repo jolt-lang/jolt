@@ -59,6 +59,10 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 #endif
+#ifdef __GLIBC__
+#include <dlfcn.h>
+#include <stdio_ext.h>
+#endif
 
 #define JOLT_EXE_SETTLE_MS 300
 #define JOLT_EXE_HOLD_MS 5000
@@ -240,6 +244,20 @@ static void jolt_exe_stop_threads(void) {
     jolt_exe_nap(50);
   pthread_mutex_unlock(&jolt_exe_threads_mu);}
 
+/* exit() flushes every stream, and from glibc 2.39 takes each one's lock for it. A
+   thread waiting for input in fgets has its stream's, and the exit waited with it.
+   The older glibc, macOS and bionic take none there; so a stream that is locked now
+   is told to do without. The list is glibc's own, exported but in no header. */
+static void jolt_exe_unlock_streams(void) {
+#ifdef __GLIBC__
+  FILE **all = (FILE **)dlsym(NULL, "_IO_list_all"), *f;
+  if (all == NULL) return;
+  for (f = *all; f != NULL; f = f->_chain)
+    if (ftrylockfile(f) == 0) funlockfile(f);
+    else __fsetlocking(f, FSETLOCKING_BYCALLER);
+#endif
+}
+
 /* The thread that took the shutdown signals (concurrency.ss jolt-arm-shutdown!)
    is held with the rest, so they get their default action back, on this thread:
    a teardown that hangs can still be interrupted. An ignored one, nohup's
@@ -274,12 +292,12 @@ static void jolt_exe_end(int status) {
   /* Sscheme_deinit put back the disposition SIGPIPE had, and a reader that has
      gone away must not replace the status. */
   signal(SIGPIPE, SIG_IGN);
-  /* These can take as long as their reader does, so before anything is held.
-     A thread waiting on the stream has its lock, which exit() doesn't take. */
+  /* These can take as long as their reader does, so before anything is held. */
   if (ftrylockfile(stdout) == 0) { fflush(stdout); funlockfile(stdout); }
   if (ftrylockfile(stderr) == 0) { fflush(stderr); funlockfile(stderr); }
 
   jolt_exe_stop_threads();
+  jolt_exe_unlock_streams();
   jolt_exe_default_signals();
 #endif
   exit(status);
