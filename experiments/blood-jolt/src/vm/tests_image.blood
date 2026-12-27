@@ -1048,3 +1048,110 @@ test "jolt_vm_reg4_h07_m01_jimg_field_ic_and_force_proto_roundtrip" {
         .Err(msg) => assert msg.contains("LAZY_FORCE_PROTO_ID")
     }
 }
+
+priv fn find_needle_in_image(bytes: [u8], name: str) -> u64 {
+    let needle = std.bytes.of_str(name)
+    let lim = bytes.len() - needle.len()
+    for off in jolt.vm.image.HEADER_SIZE..=lim {
+        let ok = for k in 0..needle.len() {
+            if bytes[off + k] != needle[k] { break false }
+        } else {
+            true
+        }
+        if ok { return off }
+    }
+    assert false
+    0u64
+}
+
+test "jolt_vm_reg4b_m01_rejects_malformed_force_proto_arity" {
+    let vm = jolt.vm.eval.Vm.new()
+    assert jolt.vm.eval.is_valid_force_proto(vm.protos[jolt.vm.eval.LAZY_FORCE_PROTO_ID.to_u64()], jolt.vm.eval.LAZY_FORCE_PROTO_ID, "__lazy_force__")
+    assert jolt.vm.eval.is_valid_force_proto(vm.protos[jolt.vm.eval.DELAY_FORCE_PROTO_ID.to_u64()], jolt.vm.eval.DELAY_FORCE_PROTO_ID, "__delay_force__")
+
+    // Direct predicate checks for malformed shape fields.
+    let bad_c = vm.protos[jolt.vm.eval.LAZY_FORCE_PROTO_ID.to_u64()]
+    bad_c.consts = [jolt.vm.value.JVal.nil()]
+    assert !jolt.vm.eval.is_valid_force_proto(bad_c, jolt.vm.eval.LAZY_FORCE_PROTO_ID, "__lazy_force__")
+
+    let bad_uv = vm.protos[jolt.vm.eval.LAZY_FORCE_PROTO_ID.to_u64()]
+    bad_uv.upvalues = [jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 }]
+    assert !jolt.vm.eval.is_valid_force_proto(bad_uv, jolt.vm.eval.LAZY_FORCE_PROTO_ID, "__lazy_force__")
+
+    let bad_h = vm.protos[jolt.vm.eval.DELAY_FORCE_PROTO_ID.to_u64()]
+    bad_h.handlers = [jolt.vm.bytecode.HandlerSpec { catch_class: jolt.vm.value.JVal.nil(), catch_pc: 0u32, finally_pc: 0u32, exc_reg: 0u16, has_catch: false, has_finally: false }]
+    assert !jolt.vm.eval.is_valid_force_proto(bad_h, jolt.vm.eval.DELAY_FORCE_PROTO_ID, "__delay_force__")
+
+    let bad_sw = vm.protos[jolt.vm.eval.DELAY_FORCE_PROTO_ID.to_u64()]
+    bad_sw.switches = [jolt.vm.bytecode.SwitchTableEntry { keys: [], targets: [], default_pc: 0u32, is_int_dense: false, min_int: 0i64, dense_targets: [] }]
+    assert !jolt.vm.eval.is_valid_force_proto(bad_sw, jolt.vm.eval.DELAY_FORCE_PROTO_ID, "__delay_force__")
+
+    let bad_ar = vm.protos[jolt.vm.eval.LAZY_FORCE_PROTO_ID.to_u64()]
+    bad_ar.arities = [
+        jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 0u32, max_regs: 3u16 },
+        jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 3u16 }
+    ]
+    assert !jolt.vm.eval.is_valid_force_proto(bad_ar, jolt.vm.eval.LAZY_FORCE_PROTO_ID, "__lazy_force__")
+
+    let bad_jit = vm.protos[jolt.vm.eval.DELAY_FORCE_PROTO_ID.to_u64()]
+    bad_jit.jit_disabled = false
+    assert !jolt.vm.eval.is_valid_force_proto(bad_jit, jolt.vm.eval.DELAY_FORCE_PROTO_ID, "__delay_force__")
+
+    // Frozen image mutation checks (checksum-valid images with mutated arity/entry_pc/max_regs).
+    let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else {
+        assert false
+        return
+    }
+    assert jolt.vm.image.thaw_vm(bytes, TEST_FP, vm.host_fn_by_name).is_ok()
+
+    let lz_off = find_needle_in_image(bytes, "__lazy_force__") + 14u64
+    assert bytes[lz_off + 11u64] == 3u8
+    assert bytes[lz_off + 14u64] == 1u8
+    assert bytes[lz_off + 18u64] == 2u8
+    assert bytes[lz_off + 20u64] == 0u8
+    assert bytes[lz_off + 21u64] == 0u8
+    assert bytes[lz_off + 25u64] == 3u8
+
+    // Mutate LAZY_FORCE_PROTO_ID param_count: 2 -> 1
+    let mut_pc = bytes.clone()
+    mut_pc[lz_off + 18u64] = 1u8
+    recompute_checksum(mut mut_pc)
+    match jolt.vm.image.thaw_vm(mut_pc, TEST_FP, vm.host_fn_by_name) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("LAZY_FORCE_PROTO_ID")
+    }
+
+    // Mutate LAZY_FORCE_PROTO_ID entry_pc: 0 -> 1
+    let mut_epc = bytes.clone()
+    mut_epc[lz_off + 21u64] = 1u8
+    recompute_checksum(mut mut_epc)
+    match jolt.vm.image.thaw_vm(mut_epc, TEST_FP, vm.host_fn_by_name) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("LAZY_FORCE_PROTO_ID")
+    }
+
+    let dl_off = find_needle_in_image(bytes, "__delay_force__") + 15u64
+    assert bytes[dl_off + 11u64] == 3u8
+    assert bytes[dl_off + 18u64] == 2u8
+    assert bytes[dl_off + 20u64] == 0u8
+    assert bytes[dl_off + 25u64] == 3u8
+
+    // Mutate DELAY_FORCE_PROTO_ID is_variadic: 0 -> 1
+    let mut_var = bytes.clone()
+    mut_var[dl_off + 20u64] = 1u8
+    recompute_checksum(mut mut_var)
+    match jolt.vm.image.thaw_vm(mut_var, TEST_FP, vm.host_fn_by_name) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("DELAY_FORCE_PROTO_ID")
+    }
+
+    // Mutate DELAY_FORCE_PROTO_ID max_regs: 3 -> 4 (both proto.max_regs and ar.max_regs)
+    let mut_mr = bytes.clone()
+    mut_mr[dl_off + 11u64] = 4u8
+    mut_mr[dl_off + 25u64] = 4u8
+    recompute_checksum(mut mut_mr)
+    match jolt.vm.image.thaw_vm(mut_mr, TEST_FP, vm.host_fn_by_name) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("DELAY_FORCE_PROTO_ID")
+    }
+}

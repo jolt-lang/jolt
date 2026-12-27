@@ -2751,6 +2751,7 @@ pub fn dispatch_jvm_method(
                 return .Ok(jolt.vm.value.JVal.nil())
             }
             if method == "flush" && args.is_empty() {
+                if store.fos_list[u].closed { return .Err("IOException: Stream Closed") }
                 return .Ok(jolt.vm.value.JVal.nil())
             }
             if method == "write" && args.len() == 1 {
@@ -3084,6 +3085,9 @@ pub fn dispatch_jvm_method_io(
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM || kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM {
             return jolt.rt.jvm_io_zip_net.dispatch_inflater_stream_method_io(mut heap, mut store, pidx, method, args)
         }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_BASE64_INPUT_STREAM {
+            return jolt.rt.jvm_util_conc.dispatch_base64_in_stream_method_io(mut heap, mut store, pidx, method, args)
+        }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_OUTPUT_STREAM {
             return jolt.rt.jvm_io_zip_net.dispatch_gzip_out_method_io(heap, mut store, pidx, method, args)
         }
@@ -3094,16 +3098,21 @@ pub fn dispatch_jvm_method_io(
                 if jolt.rt.jvm_nio_util.get_jvm_obj(heap, dst) is .Some((_, dk, dp)) {
                     if dk == jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM {
                         let du = dp.to_u64()
-                        if du < store.fos_list.len() && store.fos_list[du].raw_fd >= 0i32 {
-                            if !store.fos_list[du].bytes.is_empty() {
-                                let pending = std.mem.replace(mut store.fos_list[du].bytes, [])
-                                jolt.rt.jvm_io_zip_net.fos_write_io(mut store, du, pending)?
+                        if du < store.fos_list.len() && !store.fos_list[du].closed {
+                            if store.fos_list[du].fd_backed {
+                                if !store.fos_list[du].bytes.is_empty() {
+                                    let pending = std.mem.replace(mut store.fos_list[du].bytes, [])
+                                    jolt.rt.jvm_io_zip_net.fos_write_io(mut store, du, pending)?
+                                }
+                                if method == "close" {
+                                    jolt.rt.jvm_io_zip_net.fos_close_io(mut store, du)
+                                }
+                            } else {
+                                jolt.rt.jvm_io_zip_net.flush_fos_io(store, dp)?
+                                if method == "close" {
+                                    store.fos_list[du].closed = true
+                                }
                             }
-                            if method == "close" {
-                                jolt.rt.jvm_io_zip_net.fos_close_io(mut store, du)
-                            }
-                        } else {
-                            jolt.rt.jvm_io_zip_net.flush_fos_io(store, dp)?
                         }
                     }
                 }

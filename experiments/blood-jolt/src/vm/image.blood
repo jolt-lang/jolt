@@ -3471,35 +3471,19 @@ priv fn thaw_vm_inner(
         return .Err("boot proto id out of bounds")
     }
 
-    // M-01: Validate bootstrap force-proto ABI identities & bytecode shape.
-    let expected_call = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 1u8, 0u8)
-    let expected_ret = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    // M-01: Validate bootstrap force-proto ABI identities & exact shape via canonical predicate.
     let lfu = jolt.vm.eval.LAZY_FORCE_PROTO_ID.to_u64()
     if lfu >= bounds.proto_len {
         return .Err("missing LAZY_FORCE_PROTO_ID ($lfu)")
     }
-    if protos[lfu].ns_name != "jolt.vm"
-        || protos[lfu].name != "__lazy_force__"
-        || protos[lfu].max_regs < 3u16
-        || protos[lfu].arities.is_empty()
-        || protos[lfu].code.len() != 2
-        || protos[lfu].code[0] != expected_call
-        || protos[lfu].code[1] != expected_ret
-    {
+    if !jolt.vm.eval.is_valid_force_proto(protos[lfu], jolt.vm.eval.LAZY_FORCE_PROTO_ID, "__lazy_force__") {
         return .Err("invalid LAZY_FORCE_PROTO_ID ABI at proto $lfu")
     }
     let dfu = jolt.vm.eval.DELAY_FORCE_PROTO_ID.to_u64()
     if dfu >= bounds.proto_len {
         return .Err("missing DELAY_FORCE_PROTO_ID ($dfu)")
     }
-    if protos[dfu].ns_name != "jolt.vm"
-        || protos[dfu].name != "__delay_force__"
-        || protos[dfu].max_regs < 3u16
-        || protos[dfu].arities.is_empty()
-        || protos[dfu].code.len() != 2
-        || protos[dfu].code[0] != expected_call
-        || protos[dfu].code[1] != expected_ret
-    {
+    if !jolt.vm.eval.is_valid_force_proto(protos[dfu], jolt.vm.eval.DELAY_FORCE_PROTO_ID, "__delay_force__") {
         return .Err("invalid DELAY_FORCE_PROTO_ID ABI at proto $dfu")
     }
 

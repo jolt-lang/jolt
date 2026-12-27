@@ -432,6 +432,13 @@ pub fn dispatch_fs_pure_jvm(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_
 }
 
 pub fn dispatch_fs_jvm(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, op: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+    for a in args {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, a) is .Some((_, kind, pidx)) {
+            if kind == jolt.rt.jvm_nio_util.JVM_KIND_PATH && store.path_fs_ids.lookup(pidx).is_some() {
+                return .Err("UnsupportedOperationException: babashka.fs/$op does not support ZipFileSystem Path")
+            }
+        }
+    }
     if op == "create-temp-dir" {
         let pfx = "bb-fs-"
         let dir = "/tmp"
@@ -444,7 +451,14 @@ pub fn dispatch_fs_jvm(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_u
                 let vp = jolt.vm.ops.map_get(heap, args[0], kp, jolt.vm.value.JVal.nil())
                 if !vp.is_nil() { pfx = jval_to_path_str_jvm(heap, store, vp)? }
                 let vd = jolt.vm.ops.map_get(heap, args[0], kd, jolt.vm.value.JVal.nil())
-                if !vd.is_nil() { dir = jval_to_path_str_jvm(heap, store, vd)? }
+                if !vd.is_nil() {
+                    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, vd) is .Some((_, kind, pidx)) {
+                        if kind == jolt.rt.jvm_nio_util.JVM_KIND_PATH && store.path_fs_ids.lookup(pidx).is_some() {
+                            return .Err("UnsupportedOperationException: babashka.fs/$op does not support ZipFileSystem Path")
+                        }
+                    }
+                    dir = jval_to_path_str_jvm(heap, store, vd)?
+                }
             }
         }
         store.vfs_tmp_counter += 1u64

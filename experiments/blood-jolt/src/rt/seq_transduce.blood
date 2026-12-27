@@ -416,8 +416,9 @@ pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jol
             }
             .Range { is_long, cur_i64, end_i64, step_i64, .. } => {
                 if is_long && step_i64 != 0 {
+                    let rem = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
                     let c = cur_i64
-                    while (step_i64 > 0 && c < end_i64) || (step_i64 < 0 && c > end_i64) {
+                    while rem > 0u64 {
                         if out.len() >= 1_000_000 { break }
                         let val = if jolt.vm.value.fits_fixnum(c) {
                             jolt.vm.value.JVal.fixnum(c)
@@ -425,7 +426,10 @@ pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jol
                             break
                         }
                         out.push(val)
-                        c = c.wrapping_add(step_i64)
+                        rem -= 1u64
+                        if rem > 0u64 {
+                            c += step_i64
+                        }
                     }
                 }
                 break
@@ -585,17 +589,16 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
         }
         .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, meta } => {
             if is_long {
-                if step_i64 == 0 { return .Ok(nil_v) }
-                if (step_i64 > 0 && cur_i64 >= end_i64) || (step_i64 < 0 && cur_i64 <= end_i64) {
+                let rem = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
+                if rem == 0u64 {
                     return .Ok(nil_v)
                 }
                 let f = jolt.vm.ops.make_long(mut vm.heap, cur_i64)
-                let nxt = cur_i64.wrapping_add(step_i64)
-                let r = if (step_i64 > 0 && nxt >= end_i64) || (step_i64 < 0 && nxt <= end_i64) {
+                let r = if rem <= 1u64 {
                     nil_v
                 } else {
                     jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-                        start, end, step, is_long: true, cur_i64: nxt, end_i64, step_i64, meta
+                        start, end, step, is_long: true, cur_i64: cur_i64 + step_i64, end_i64, step_i64, meta
                     })
                 }
                 return .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))

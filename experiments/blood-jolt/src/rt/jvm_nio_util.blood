@@ -249,6 +249,7 @@ pub struct FisData {
     pub pos: u64
     pub closed: bool
     pub raw_fd: i32
+    pub fd_backed: bool
 }
 
 pub struct FosData {
@@ -258,6 +259,7 @@ pub struct FosData {
     pub closed: bool
     pub raw_fd: i32
     pub write_pos: u64
+    pub fd_backed: bool
 }
 
 pub struct DeflaterData {

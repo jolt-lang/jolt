@@ -543,6 +543,32 @@ pub fn dispatch_base64_in_stream_method(mut heap: jolt.vm.heap.Heap, mut store: 
     .Err("NoSuchMethodError: Base64InputStream.$method")
 }
 
+pub fn dispatch_base64_in_stream_method_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+    let u = pidx.to_u64()
+    if method == "close" && args.is_empty() {
+        store.base64_in_streams[u].closed = true
+        store.base64_in_streams[u].decoded.clear()
+        let src = store.base64_in_streams[u].src_val
+        jolt.rt.jvm_io_zip_net.close_input_stream_io(heap, mut store, src)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if store.base64_in_streams[u].closed {
+        return .Err("IOException: Stream closed")
+    }
+    if !store.base64_in_streams[u].loaded {
+        let src = store.base64_in_streams[u].src_val
+        let raw = jolt.rt.jvm_io_zip_net.read_all_bytes_from_stream_io(heap, mut store, src)?
+        let dec = match b64_decode_bytes(raw, store.base64_in_streams[u].variant) {
+            .Ok(d) => move d
+            .Err(_) => return .Err("IOException: Illegal base64 character")
+        }
+        store.base64_in_streams[u].decoded = move dec
+        store.base64_in_streams[u].pos = 0
+        store.base64_in_streams[u].loaded = true
+    }
+    dispatch_base64_in_stream_method(mut heap, mut store, pidx, method, args)
+}
+
 // ============================================================================
 // 3. java.util.Random (exact Java 48-bit LCG)
 // ============================================================================

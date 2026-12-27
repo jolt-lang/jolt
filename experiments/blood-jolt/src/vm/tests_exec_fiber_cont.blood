@@ -2883,3 +2883,66 @@ test "jolt_phase6b3b_vm_exit_instanceof_deftype_ops" {
     ], [])).ok() ?? 0u32
     expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, run_ops_pid, [box_v]), 185)
 }
+
+test "jolt_vm_reg4b_h13_streaming_apply_range_i64_boundaries" {
+    let vm = jolt.vm.eval.Vm.new()
+    let apply_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("reg4b_h13_apply", 4, 2, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_APPLY, 0u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    let add_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_ADD)
+    let max_fn = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_MAX)
+    let nil_v = jolt.vm.value.JVal.nil()
+
+    // (apply + (range 9223372036854775806 9223372036854775807 2)) -> 9223372036854775806
+    let r1 = jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
+        start: jolt.vm.ops.make_long(mut vm.heap, 9223372036854775806i64)
+        end: jolt.vm.ops.make_long(mut vm.heap, 9223372036854775807i64)
+        step: jolt.vm.value.JVal.fixnum(2)
+        is_long: true, cur_i64: 9223372036854775806i64, end_i64: 9223372036854775807i64, step_i64: 2i64, meta: nil_v
+    })
+    let res1 = jolt.vm.eval.exec_proto(mut vm, apply_pid, [add_fn, r1]).ok() ?? nil_v
+    assert jolt.vm.ops.as_i64_exact(vm.heap, res1) == .Some(9223372036854775806i64)
+
+    // (apply + (range -9223372036854775807 -9223372036854775808 -2)) -> -9223372036854775807
+    let r2 = jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
+        start: jolt.vm.ops.make_long(mut vm.heap, -9223372036854775807i64)
+        end: jolt.vm.ops.make_long(mut vm.heap, std.i64.MIN)
+        step: jolt.vm.value.JVal.fixnum(-2)
+        is_long: true, cur_i64: -9223372036854775807i64, end_i64: std.i64.MIN, step_i64: -2i64, meta: nil_v
+    })
+    let res2 = jolt.vm.eval.exec_proto(mut vm, apply_pid, [add_fn, r2]).ok() ?? nil_v
+    assert jolt.vm.ops.as_i64_exact(vm.heap, res2) == .Some(-9223372036854775807i64)
+
+    // (apply + (range -9223372036854775808 -9223372036854775807 2)) -> -9223372036854775808
+    let r3 = jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
+        start: jolt.vm.ops.make_long(mut vm.heap, std.i64.MIN)
+        end: jolt.vm.ops.make_long(mut vm.heap, -9223372036854775807i64)
+        step: jolt.vm.value.JVal.fixnum(2)
+        is_long: true, cur_i64: std.i64.MIN, end_i64: -9223372036854775807i64, step_i64: 2i64, meta: nil_v
+    })
+    let res3 = jolt.vm.eval.exec_proto(mut vm, apply_pid, [add_fn, r3]).ok() ?? nil_v
+    assert jolt.vm.ops.as_i64_exact(vm.heap, res3) == .Some(std.i64.MIN)
+
+    // (apply max (range -9223372036854775808 0 9223372036854775807)) -> -1
+    let r4 = jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
+        start: jolt.vm.ops.make_long(mut vm.heap, std.i64.MIN)
+        end: jolt.vm.value.JVal.fixnum(0)
+        step: jolt.vm.ops.make_long(mut vm.heap, std.i64.MAX)
+        is_long: true, cur_i64: std.i64.MIN, end_i64: 0i64, step_i64: std.i64.MAX, meta: nil_v
+    })
+    let res4 = jolt.vm.eval.exec_proto(mut vm, apply_pid, [max_fn, r4]).ok() ?? nil_v
+    assert jolt.vm.ops.as_i64_exact(vm.heap, res4) == .Some(-1i64)
+
+    // (apply + (range 0 -9223372036854775808 -9223372036854775808)) -> 0
+    let r5 = jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
+        start: jolt.vm.value.JVal.fixnum(0)
+        end: jolt.vm.ops.make_long(mut vm.heap, std.i64.MIN)
+        step: jolt.vm.ops.make_long(mut vm.heap, std.i64.MIN)
+        is_long: true, cur_i64: 0i64, end_i64: std.i64.MIN, step_i64: std.i64.MIN, meta: nil_v
+    })
+    let res5 = jolt.vm.eval.exec_proto(mut vm, apply_pid, [add_fn, r5]).ok() ?? nil_v
+    assert jolt.vm.ops.as_i64_exact(vm.heap, res5) == .Some(0i64)
+}
