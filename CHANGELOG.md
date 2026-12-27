@@ -63,6 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ArityException.
 - `empty?` of a `clojure.lang.Counted` type asks its count, and `seq` of a type that
   is not Seqable throws IllegalArgumentException. Both threw AbstractMethodError.
+- `peek`, `pop`, `assoc`, `conj`, `dissoc`, `disj` and `contains?` of a type that
+  declares the interface without the method throw AbstractMethodError. They threw
+  ClassCastException, naming an interface the type does have.
 - `(read r)` over `#_x )` answered end of input and threw away the rest of the
   stream. A closing delimiter where a form is required is "Unmatched delimiter" and
   the next read goes on past it, after `#_`, `^`, `'`, `@` and `#'` too.
