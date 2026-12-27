@@ -587,9 +587,11 @@ test "jolt_rt_fs_expanded" {
         assert jolt.rt.babashka_fs.delete_file("/work/a/b/f3.txt")
         assert !jolt.rt.babashka_fs.exists("/work/a/b/f3.txt")
 
-        // FileInputStream via dispatch_jvm_new_io
+        // FileInputStream via dispatch_jvm_new_io + dispatch_jvm_method_io
         let fis = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut heap, mut store, reg, "java.io.FileInputStream", [jolt.vm.heap.alloc_string(mut heap, "/work/a/b/f1.txt")]))
-        assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, fis, "read", []))) == 104
+        provide { std.sys.Clock.Live } {
+            assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut heap, mut store, reg, fis, "read", []))) == 104
+        }
     }
 
     provide { std.sys.Host } {
@@ -680,5 +682,66 @@ test "jolt_phase6b3b_jvm_runtime_pipes_zip_refs_matcher" {
     assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, parsed_inst, "getEpochSecond", []))) == 1577836800
     let parsed_str = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, parsed_inst, "toString", []))
     assert jolt.vm.intern.get_str(heap.intern.strings, parsed_str.as_string_id()) == "2020-01-01T00:00:00Z"
+    }
+}
+
+test "jolt_phase6b4_file_path_str_zipfs_and_stream_copy" {
+    provide { std.sys.Host } {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+    // File & Path stringify to real path (never #object[jolt.JvmObj ...])
+    let fobj = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.io.File", [jolt.vm.heap.alloc_string(mut vm.heap, "/tmp/p6b4-demo.txt")]))
+    let fstr = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, fobj)
+    assert fstr == "/tmp/p6b4-demo.txt"
+    let pobj = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [jolt.vm.heap.alloc_string(mut vm.heap, "/tmp/p6b4-demo.txt")]))
+    let pstr = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, pobj)
+    assert pstr == "/tmp/p6b4-demo.txt"
+
+    // babashka.fs/create-temp-dir (real Host IO) + ZipFS write/read/list + streaming Files/copy
+    let d_res = jolt.rt.babashka_fs.dispatch_fs_jvm(mut vm.heap, mut rt.jvm, "create-temp-dir", [jolt.vm.ops.map_from_pairs(mut vm.heap, [
+        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "prefix"), jolt.vm.heap.alloc_string(mut vm.heap, "jolt-p6b4-"))
+    ])])
+    let d_path = expect_ok(d_res)
+    let ds = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, d_path)
+    assert !ds.contains("#object[jolt.JvmObj")
+    let zpath_s = "$ds/a.zip"
+    let zpath = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [jolt.vm.heap.alloc_string(mut vm.heap, zpath_s)]))
+    let fos = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, "java.io.FileOutputStream", [jolt.vm.heap.alloc_string(mut vm.heap, zpath_s)]))
+    let zos = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.util.zip.ZipOutputStream", [fos]))
+    let ze = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.util.zip.ZipEntry", [jolt.vm.heap.alloc_string(mut vm.heap, "hello.txt")]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos, "putNextEntry", [ze]))
+    let zpayload = jolt.rt.jvm_nio_util.make_byte_array_from(mut vm.heap, mut rt.jvm, std.bytes.of_str("zip-ok"))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos, "write", [zpayload]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos, "closeEntry", []))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zos, "close", []))
+    let zfs = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.FileSystems", "newFileSystem", [zpath]))
+    let root_arr = jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, [], jolt.rt.jvm_classes.CLS_STRING_ARRAY)
+    let root_p = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zfs, "getPath", [jolt.vm.heap.alloc_string(mut vm.heap, "/"), root_arr]))
+    let ds_obj = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Files", "newDirectoryStream", [root_p]))
+    let it_obj = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, ds_obj, "iterator", []))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, it_obj, "hasNext", [])))
+    let entry_p = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, it_obj, "next", []))
+    assert jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, entry_p) == "/hello.txt"
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zfs, "close", []))
+
+    // 8 KiB streaming copy (InputStream -> Path -> OutputStream)
+    let src_p_s = "$ds/src.bin"
+    let src_p = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [jolt.vm.heap.alloc_string(mut vm.heap, src_p_s)]))
+    let big_bytes: Vec<u8> = Vec.with_capacity(20000)
+    for i in 0..20000 { big_bytes.push((i % 127).to_u8()) }
+    let big_arr = jolt.rt.jvm_nio_util.make_byte_array_from(mut vm.heap, mut rt.jvm, big_bytes)
+    let bais = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.io.ByteArrayInputStream", [big_arr]))
+    let copied1 = jolt.rt.core_natives.stream_copy_bytes_io(mut vm, mut rt, bais, src_p)
+    assert (copied1.ok() ?? -1) == 20000
+    let baos = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.io.ByteArrayOutputStream", []))
+    let copied2 = jolt.rt.core_natives.stream_copy_bytes_io(mut vm, mut rt, src_p, baos)
+    assert (copied2.ok() ?? -1) == 20000
+    let out_arr = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, baos, "toByteArray", []))
+    assert expect_i64(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, out_arr, "length", []))) == 20000
+    let _ = jolt.rt.babashka_fs.delete_file(zpath_s)
+    let _ = jolt.rt.babashka_fs.delete_file(src_p_s)
+    let _ = jolt.rt.babashka_fs.delete_file(ds)
     }
 }

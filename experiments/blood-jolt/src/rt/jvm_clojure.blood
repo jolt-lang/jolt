@@ -142,8 +142,13 @@ pub fn jvm_coll_to_vec(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmS
         return .Ok(move out)
     }
     if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE && u < store.array_deques.len() {
-        let out: Vec<jolt.vm.value.JVal> = []
-        for x in store.array_deques[u] { out.push(x) }
+        let cnt = store.array_deques[u].count
+        let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
+        if cnt > 0 {
+            let cap = store.array_deques[u].buf.len()
+            let h = store.array_deques[u].head
+            for i in 0..cnt { out.push(store.array_deques[u].buf[(h + i) % cap]) }
+        }
         return .Ok(move out)
     }
     if kind == jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE && u < store.blocking_queues.len() {
@@ -911,8 +916,8 @@ pub fn dispatch_var_method(mut vm: jolt.vm.eval.Vm, recv: jolt.vm.value.JVal, me
         if fsu < vm.fibers.len() {
             let bf = vm.fibers[fsu].binding_frame_obj
             if bf != jolt.vm.value.NO_ID {
-                if jolt.vm.eval.find_binding_cell(vm, bf, vid) is .Some((cell_idx, _)) {
-                    if vm.heap.objs[cell_idx].obj is .BindingCell { val, .. } {
+                if jolt.vm.eval.find_binding_cell(vm, bf, vid) is .Some((_, cell_idx)) {
+                    if vm.heap.objs[cell_idx.to_u64()].obj is .BindingCell { val, .. } {
                         return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: recv, val }))
                     }
                 }
@@ -925,8 +930,8 @@ pub fn dispatch_var_method(mut vm: jolt.vm.eval.Vm, recv: jolt.vm.value.JVal, me
         if fsu < vm.fibers.len() {
             let bf = vm.fibers[fsu].binding_frame_obj
             if bf != jolt.vm.value.NO_ID {
-                if jolt.vm.eval.find_binding_cell(vm, bf, vid) is .Some((cell_idx, _)) {
-                    if vm.heap.objs[cell_idx].obj is .BindingCell { val, .. } {
+                if jolt.vm.eval.find_binding_cell(vm, bf, vid) is .Some((_, cell_idx)) {
+                    if vm.heap.objs[cell_idx.to_u64()].obj is .BindingCell { val, .. } {
                         return .Ok(val)
                     }
                 }
@@ -938,21 +943,14 @@ pub fn dispatch_var_method(mut vm: jolt.vm.eval.Vm, recv: jolt.vm.value.JVal, me
         return .Ok(vm.env.vars[vu].root)
     }
     if method == "set" && args.len() == 1 {
-        let fsu = vm.cur_fiber_slot.to_u64()
-        if fsu < vm.fibers.len() {
-            let bf = vm.fibers[fsu].binding_frame_obj
-            if bf != jolt.vm.value.NO_ID {
-                if jolt.vm.eval.find_binding_cell(vm, bf, vid) is .Some((cell_idx, _)) {
-                    if vm.heap.objs[cell_idx].obj is .BindingCell { owner_id, .. } {
-                        vm.heap.objs[cell_idx].obj = .BindingCell { val: args[0], owner_id }
-                        return .Ok(args[0])
-                    }
-                }
+        let fsu = vm.cur_fiber_slot
+        return match jolt.vm.eval.set_var_in_fiber(mut vm, fsu, vid, args[0]) {
+            .Ok(v) => .Ok(v)
+            .Err((cid, msg)) => {
+                let cn = jolt.vm.var_ns.class_name(cid)
+                .Err("$cn: $msg")
             }
         }
-        let ns_s = vm.env.vars[vu].ns_name.clone()
-        let nm_s = vm.env.vars[vu].name.clone()
-        return .Err("IllegalStateException: Can't change/establish root binding of: $ns_s/$nm_s with set")
     }
     if method == "meta" && args.is_empty() {
         return .Ok(vm.env.vars[vu].meta)

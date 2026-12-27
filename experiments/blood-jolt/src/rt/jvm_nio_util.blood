@@ -111,6 +111,13 @@ pub const JVM_KIND_LINK_OPTION: u32 = 97
 pub const JVM_KIND_STANDARD_OPEN_OPTION: u32 = 98
 pub const JVM_KIND_MAP_MODE: u32 = 99
 pub const JVM_KIND_CONCURRENT_MAP: u32 = 100
+// Phase 6B-4 extensions
+pub const JVM_KIND_COPY_OPTION: u32 = 101
+pub const JVM_KIND_DIRECTORY_STREAM: u32 = 102
+pub const JVM_KIND_LIST_ITERATOR: u32 = 103
+pub const JVM_KIND_STRING_TOKENIZER: u32 = 104
+pub const JVM_KIND_VAR_UNBOUND: u32 = 105
+pub const JVM_KIND_VAR_TBOX: u32 = 106
 
 pub const BYTE_ORDER_BIG_ENDIAN: u32 = 0
 pub const BYTE_ORDER_LITTLE_ENDIAN: u32 = 1
@@ -198,11 +205,50 @@ pub struct StringReaderData {
     pub byte_pos: u64
 }
 
+pub struct ArrayDequeData {
+    pub buf: Vec<jolt.vm.value.JVal>
+    pub head: u64
+    pub count: u64
+}
+
+pub struct ZipFsData {
+    pub zip_path: str
+    pub entries: Map<str, Vec<u8>>
+    pub dirs: Map<str, Set<str>>
+    pub dirty: bool
+    pub closed: bool
+}
+
+pub struct DirStreamData {
+    pub items: Vec<jolt.vm.value.JVal>
+    pub closed: bool
+}
+
+pub struct ListIterData {
+    pub items: Vec<jolt.vm.value.JVal>
+    pub pos: u64
+}
+
+pub struct StringTokenizerData {
+    pub text: str
+    pub delims: str
+    pub ret_delims: bool
+    pub pos: u64
+    pub len: u64
+}
+
+@derive(Copy)
+pub struct TBoxData {
+    pub thread: jolt.vm.value.JVal
+    pub val: jolt.vm.value.JVal
+}
+
 pub struct FisData {
     pub path: str
     pub bytes: Vec<u8>
     pub pos: u64
     pub closed: bool
+    pub raw_fd: i32
 }
 
 pub struct FosData {
@@ -210,6 +256,8 @@ pub struct FosData {
     pub bytes: Vec<u8>
     pub append: bool
     pub closed: bool
+    pub raw_fd: i32
+    pub write_pos: u64
 }
 
 pub struct DeflaterData {
@@ -252,6 +300,8 @@ pub struct InflaterStreamData {
     pub is_gzip: bool
     pub closed: bool
     pub nowrap: bool
+    pub gz_dec: Option<std.compress.gzip.Decoder>
+    pub src_eof: bool
 }
 
 pub struct GzipOutStreamData {
@@ -597,7 +647,7 @@ pub struct JvmStore {
     pub string_builders: Vec<StringBuilderData>
     pub byte_buffers: Vec<ByteBufData>
     pub float_buffers: Vec<FloatBufView>
-    pub array_deques: Vec<Vec<jolt.vm.value.JVal>>
+    pub array_deques: Vec<ArrayDequeData>
     pub array_lists: Vec<Vec<jolt.vm.value.JVal>>
     pub hash_maps: Vec<JvmHashMapData>
     pub hash_sets: Vec<JvmHashSetData>
@@ -704,6 +754,15 @@ pub struct JvmStore {
     pub link_option_vals: Vec<jolt.vm.value.JVal>
     pub std_open_option_vals: Vec<jolt.vm.value.JVal>
     pub map_mode_vals: Vec<jolt.vm.value.JVal>
+    // Phase 6B-4 pools
+    pub zip_filesystems: Vec<ZipFsData>
+    pub path_fs_ids: Map<u32, u32>
+    pub dir_streams: Vec<DirStreamData>
+    pub list_iters: Vec<ListIterData>
+    pub copy_option_vals: Vec<jolt.vm.value.JVal>
+    pub string_tokenizers: Vec<StringTokenizerData>
+    pub var_unbound_val: jolt.vm.value.JVal
+    pub tbox_items: Vec<TBoxData>
 }
 
 @overflow(wrap)
@@ -843,6 +902,14 @@ pub fn JvmStore.new() -> JvmStore {
         link_option_vals: []
         std_open_option_vals: []
         map_mode_vals: []
+        zip_filesystems: []
+        path_fs_ids: Map.new()
+        dir_streams: []
+        list_iters: []
+        copy_option_vals: []
+        string_tokenizers: []
+        var_unbound_val: nil_v
+        tbox_items: []
     }
 }
 
@@ -871,8 +938,12 @@ pub fn get_jvm_obj(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(u3
 pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_roots: Vec<jolt.vm.value.JVal>) {
     let idx = payload_idx.to_u64()
     if kind == JVM_KIND_ARRAY_DEQUE && idx < store.array_deques.len() {
-        for item in store.array_deques[idx] {
-            out_roots.push(item)
+        let cap = store.array_deques[idx].buf.len()
+        if cap > 0 {
+            let h = store.array_deques[idx].head
+            for i in 0..store.array_deques[idx].count {
+                out_roots.push(store.array_deques[idx].buf[(h + i) % cap])
+            }
         }
         return
     }
@@ -1034,6 +1105,19 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
         if !store.cleanables[idx].cleaned {
             out_roots.push(store.cleanables[idx].thunk)
         }
+        return
+    }
+    if kind == JVM_KIND_DIRECTORY_STREAM && idx < store.dir_streams.len() {
+        for item in store.dir_streams[idx].items { out_roots.push(item) }
+        return
+    }
+    if kind == JVM_KIND_LIST_ITERATOR && idx < store.list_iters.len() {
+        for item in store.list_iters[idx].items { out_roots.push(item) }
+        return
+    }
+    if kind == JVM_KIND_VAR_TBOX && idx < store.tbox_items.len() {
+        out_roots.push(store.tbox_items[idx].thread)
+        out_roots.push(store.tbox_items[idx].val)
     }
 }
 
@@ -1047,7 +1131,10 @@ pub fn gc_visit_jvm_store(store: JvmStore, mut out_roots: Vec<jolt.vm.value.JVal
     if !store.default_fs_val.is_nil() { out_roots.push(store.default_fs_val) }
     for tuv in store.time_unit_vals { out_roots.push(tuv) }
     for dq in store.array_deques {
-        for item in dq { out_roots.push(item) }
+        let cap = dq.buf.len()
+        if cap > 0 {
+            for i in 0..dq.count { out_roots.push(dq.buf[(dq.head + i) % cap]) }
+        }
     }
     for al in store.array_lists {
         for item in al { out_roots.push(item) }
@@ -1141,6 +1228,18 @@ pub fn gc_visit_jvm_store(store: JvmStore, mut out_roots: Vec<jolt.vm.value.JVal
     // WeakRefData.referent and CleanableData.referent are intentionally NOT strongly visited!
     for cl in store.cleanables {
         if !cl.cleaned { out_roots.push(cl.thunk) }
+    }
+    for ds in store.dir_streams {
+        for item in ds.items { out_roots.push(item) }
+    }
+    for li in store.list_iters {
+        for item in li.items { out_roots.push(item) }
+    }
+    for v in store.copy_option_vals { out_roots.push(v) }
+    if !store.var_unbound_val.is_nil() { out_roots.push(store.var_unbound_val) }
+    for tb in store.tbox_items {
+        out_roots.push(tb.thread)
+        out_roots.push(tb.val)
     }
 }
 
@@ -1437,6 +1536,13 @@ pub fn jval_to_display_str(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
         }
         if kind == JVM_KIND_PATH && u < store.paths.len() {
             return store.paths[u].clone()
+        }
+        if kind == JVM_KIND_COPY_OPTION {
+            return match pidx {
+                0u32 => "REPLACE_EXISTING"
+                1u32 => "COPY_ATTRIBUTES"
+                _ => "ATOMIC_MOVE"
+            }
         }
         if kind == JVM_KIND_STRING_WRITER && u < store.string_writers.len() {
             return store.string_writers[u].clone()
@@ -3659,7 +3765,7 @@ pub fn dispatch_char_buf_method(mut heap: jolt.vm.heap.Heap, mut store: JvmStore
 
 pub fn deque_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
     let pidx = store.array_deques.len().to_u32()
-    store.array_deques.push([])
+    store.array_deques.push(ArrayDequeData { buf: [], head: 0, count: 0 })
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ARRAY_DEQUE, JVM_KIND_ARRAY_DEQUE, pidx)
 }
 
@@ -3673,17 +3779,34 @@ priv fn deque_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.
     .Ok(pidx.to_u64())
 }
 
+priv fn deque_grow_if_full(mut dq: ArrayDequeData) {
+    let cap = dq.buf.len()
+    if dq.count < cap { return }
+    let new_cap = if cap == 0 { 8u64 } else { cap * 2u64 }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let next: Vec<jolt.vm.value.JVal> = Vec.with_capacity(new_cap)
+    for i in 0..dq.count {
+        next.push(dq.buf[(dq.head + i) % cap])
+    }
+    while next.len() < new_cap {
+        next.push(nil_v)
+    }
+    dq.buf = move next
+    dq.head = 0
+}
+
 pub fn deque_add_first(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     if item.is_nil() {
         return .Err("NullPointerException")
     }
     let u = deque_get_idx(heap, store, dq_val)?
-    let next: Vec<jolt.vm.value.JVal> = Vec.with_capacity(store.array_deques[u].len() + 1)
-    next.push(item)
-    for x in store.array_deques[u] {
-        next.push(x)
-    }
-    store.array_deques[u] = move next
+    deque_grow_if_full(mut store.array_deques[u])
+    let cap = store.array_deques[u].buf.len()
+    let h = store.array_deques[u].head
+    let nh = if h == 0 { cap - 1 } else { h - 1 }
+    store.array_deques[u].buf[nh] = item
+    store.array_deques[u].head = nh
+    store.array_deques[u].count += 1
     .Ok(jolt.vm.value.JVal.nil())
 }
 
@@ -3692,7 +3815,11 @@ pub fn deque_add_last(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt
         return .Err("NullPointerException")
     }
     let u = deque_get_idx(heap, store, dq_val)?
-    store.array_deques[u].push(item)
+    deque_grow_if_full(mut store.array_deques[u])
+    let cap = store.array_deques[u].buf.len()
+    let idx = (store.array_deques[u].head + store.array_deques[u].count) % cap
+    store.array_deques[u].buf[idx] = item
+    store.array_deques[u].count += 1
     .Ok(jolt.vm.value.JVal.nil())
 }
 
@@ -3703,53 +3830,55 @@ pub fn deque_add(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.v
 
 pub fn deque_remove_first(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = deque_get_idx(heap, store, dq_val)?
-    if store.array_deques[u].is_empty() {
+    if store.array_deques[u].count == 0 {
         return .Err("NoSuchElementException")
     }
-    let first = store.array_deques[u][0]
-    let next: Vec<jolt.vm.value.JVal> = Vec.with_capacity(store.array_deques[u].len() - 1)
-    let i: u64 = 1
-    while i < store.array_deques[u].len() {
-        next.push(store.array_deques[u][i])
-        i += 1
-    }
-    store.array_deques[u] = move next
+    let cap = store.array_deques[u].buf.len()
+    let h = store.array_deques[u].head
+    let first = store.array_deques[u].buf[h]
+    store.array_deques[u].buf[h] = jolt.vm.value.JVal.nil()
+    store.array_deques[u].head = (h + 1) % cap
+    store.array_deques[u].count -= 1
     .Ok(first)
 }
 
 pub fn deque_remove_last(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = deque_get_idx(heap, store, dq_val)?
-    let n = store.array_deques[u].len()
-    if n == 0 {
+    let cnt = store.array_deques[u].count
+    if cnt == 0 {
         return .Err("NoSuchElementException")
     }
-    let last = store.array_deques[u][n - 1]
-    store.array_deques[u].truncate(n - 1)
+    let cap = store.array_deques[u].buf.len()
+    let idx = (store.array_deques[u].head + cnt - 1) % cap
+    let last = store.array_deques[u].buf[idx]
+    store.array_deques[u].buf[idx] = jolt.vm.value.JVal.nil()
+    store.array_deques[u].count = cnt - 1
     .Ok(last)
 }
 
 pub fn deque_peek_first(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = deque_get_idx(heap, store, dq_val)?
-    if store.array_deques[u].is_empty() {
+    if store.array_deques[u].count == 0 {
         .Ok(jolt.vm.value.JVal.nil())
     } else {
-        .Ok(store.array_deques[u][0])
+        .Ok(store.array_deques[u].buf[store.array_deques[u].head])
     }
 }
 
 pub fn deque_peek_last(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = deque_get_idx(heap, store, dq_val)?
-    let n = store.array_deques[u].len()
-    if n == 0 {
+    let cnt = store.array_deques[u].count
+    if cnt == 0 {
         .Ok(jolt.vm.value.JVal.nil())
     } else {
-        .Ok(store.array_deques[u][n - 1])
+        let cap = store.array_deques[u].buf.len()
+        .Ok(store.array_deques[u].buf[(store.array_deques[u].head + cnt - 1) % cap])
     }
 }
 
 pub fn deque_poll_first(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = deque_get_idx(heap, store, dq_val)?
-    if store.array_deques[u].is_empty() {
+    if store.array_deques[u].count == 0 {
         return .Ok(jolt.vm.value.JVal.nil())
     }
     deque_remove_first(heap, mut store, dq_val)
@@ -3757,7 +3886,7 @@ pub fn deque_poll_first(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jo
 
 pub fn deque_poll_last(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = deque_get_idx(heap, store, dq_val)?
-    if store.array_deques[u].is_empty() {
+    if store.array_deques[u].count == 0 {
         return .Ok(jolt.vm.value.JVal.nil())
     }
     deque_remove_last(heap, mut store, dq_val)
@@ -3765,19 +3894,23 @@ pub fn deque_poll_last(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jol
 
 pub fn deque_size(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = deque_get_idx(heap, store, dq_val)?
-    .Ok(jolt.vm.value.JVal.fixnum(store.array_deques[u].len().to_i64()))
+    .Ok(jolt.vm.value.JVal.fixnum(store.array_deques[u].count.to_i64()))
 }
 
 pub fn deque_is_empty(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = deque_get_idx(heap, store, dq_val)?
-    .Ok(jolt.vm.value.JVal.bool_val(store.array_deques[u].is_empty()))
+    .Ok(jolt.vm.value.JVal.bool_val(store.array_deques[u].count == 0))
 }
 
 pub fn deque_contains(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal, target: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = deque_get_idx(heap, store, dq_val)?
-    for x in store.array_deques[u] {
-        if jvm_obj_equals(heap, store, x, target) {
-            return .Ok(jolt.vm.value.JVal.true_val())
+    let cap = store.array_deques[u].buf.len()
+    if cap > 0 {
+        let h = store.array_deques[u].head
+        for i in 0..store.array_deques[u].count {
+            if jvm_obj_equals(heap, store, store.array_deques[u].buf[(h + i) % cap], target) {
+                return .Ok(jolt.vm.value.JVal.true_val())
+            }
         }
     }
     .Ok(jolt.vm.value.JVal.false_val())
@@ -3785,15 +3918,22 @@ pub fn deque_contains(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.
 
 pub fn deque_clear(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = deque_get_idx(heap, store, dq_val)?
-    store.array_deques[u].clear()
+    store.array_deques[u].buf.clear()
+    store.array_deques[u].head = 0
+    store.array_deques[u].count = 0
     .Ok(jolt.vm.value.JVal.nil())
 }
 
 pub fn deque_to_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = deque_get_idx(heap, store, dq_val)?
-    let copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(store.array_deques[u].len())
-    for x in store.array_deques[u] {
-        copy.push(x)
+    let cnt = store.array_deques[u].count
+    let copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
+    if cnt > 0 {
+        let cap = store.array_deques[u].buf.len()
+        let h = store.array_deques[u].head
+        for i in 0..cnt {
+            copy.push(store.array_deques[u].buf[(h + i) % cap])
+        }
     }
     let pidx = store.obj_arrays.len().to_u32()
     store.obj_arrays.push(move copy)

@@ -2412,8 +2412,40 @@ pub fn scanner_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.
     if args.is_empty() { return .Err("ArityException: Scanner expects 1 or 2 args") }
     let text = if args[0].is_string() {
         arg_str(heap, args[0])?
-    } else if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, _)) {
-        if k == jolt.rt.jvm_nio_util.JVM_KIND_STRING_READER || k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM || k == jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM {
+    } else if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, p)) {
+        if k == jolt.rt.jvm_nio_util.JVM_KIND_STRING_READER && p.to_u64() < store.string_readers.len() {
+            let sr_u = p.to_u64()
+            let pos = store.string_readers[sr_u].pos.to_u64()
+            let total = store.string_readers[sr_u].chars.len()
+            let s = if pos == 0u64 {
+                store.string_readers[sr_u].raw_str.clone()
+            } else {
+                let buf = std.bytes.Bytes.new()
+                let i = pos
+                while i < total {
+                    let cp = store.string_readers[sr_u].chars[i]
+                    if cp < 128u32 {
+                        buf.push_byte(cp.to_u8())
+                    } else if cp < 2048u32 {
+                        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+                        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                    } else if cp < 65536u32 {
+                        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+                        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                    } else {
+                        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+                        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+                        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                    }
+                    i += 1
+                }
+                buf.to_str() ?? ""
+            }
+            store.string_readers[sr_u].pos = total.to_u32()
+            move s
+        } else if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM || k == jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM {
             let bs = jolt.rt.jvm_io_zip_net.read_all_bytes_from_stream(heap, mut store, args[0])?
             jolt.rt.jvm_io_zip_net.decode_bytes_charset(bs, "UTF-8")
         } else {
@@ -3726,7 +3758,7 @@ priv fn ensure_main_thread(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
     tv
 }
 
-priv fn alloc_thread(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, name: str, target: jolt.vm.value.JVal, is_virtual: bool) -> jolt.vm.value.JVal {
+pub fn alloc_thread(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, name: str, target: jolt.vm.value.JVal, is_virtual: bool) -> jolt.vm.value.JVal {
     let id = store.next_thread_id
     store.next_thread_id += 1
     let p = store.threads.len().to_u32()

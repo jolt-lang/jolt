@@ -2243,10 +2243,10 @@ test "jolt_comp_loader_reg_m10_decoded_object_and_class_invariants" {
     empty_objs.push_u32_le(0u32)
     let nil_v = jolt.vm.value.JVal.nil()
 
-    // (a) Invalid builtin class IDs: NO_ID and 14.
+    // (a) Invalid builtin class IDs: NO_ID and out-of-range id 99.
     let bad_cls1 = m10_build_jbc1([jolt.comp.cache.CachedClassRef { is_builtin: true, class_id: jolt.vm.value.NO_ID, type_key: "" }], empty_objs.view_of())
     assert jolt.comp.cache.decode_cached_ns(bad_cls1.view_of(), .None, .None).is_err()
-    let bad_cls2 = m10_build_jbc1([jolt.comp.cache.CachedClassRef { is_builtin: true, class_id: 14u32, type_key: "" }], empty_objs.view_of())
+    let bad_cls2 = m10_build_jbc1([jolt.comp.cache.CachedClassRef { is_builtin: true, class_id: 99u32, type_key: "" }], empty_objs.view_of())
     assert jolt.comp.cache.decode_cached_ns(bad_cls2.view_of(), .None, .None).is_err()
 
     // (b1) SubVec with non-vector backing.
@@ -2332,7 +2332,7 @@ test "jolt_comp_loader_reg_m10_decoded_object_and_class_invariants" {
         kw_refs: []
         sym_spelling_refs: []
         str_refs: []
-        class_refs: [jolt.comp.cache.CachedClassRef { is_builtin: true, class_id: 14u32, type_key: "" }]
+        class_refs: [jolt.comp.cache.CachedClassRef { is_builtin: true, class_id: 99u32, type_key: "" }]
         const_objs: []
         protos: []
         entry_proto_indices: []

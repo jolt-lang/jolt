@@ -2,7 +2,7 @@ namespace jolt.cli
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         provide { std.Unsafe } {
             provide { bbp.host.sys.BbpHostSys } {
                 jolt.jolt_cli.run_jolt_cli(args)

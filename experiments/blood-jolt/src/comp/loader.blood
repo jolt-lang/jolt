@@ -341,6 +341,7 @@ priv fn refresh_read_ctx(
 ) {
     rctx.current_ns = ns_name.clone()
     rctx.aliases.clear()
+    rctx.excluded_core.clear()
     let cur_nid_opt = jolt.vm.var_ns.find_ns(env, ns_name)
     if cur_nid_opt is .Some(nid) {
         let ns_obj = env.namespaces[nid.to_u64()]
@@ -370,6 +371,7 @@ priv fn refresh_read_ctx(
             }
         }
     }
+    let is_core_ns_excl = ns_name == "clojure.core"
     if jolt.vm.var_ns.find_ns(env, "clojure.core") is .Some(core_nid) {
         let ckeys = env.namespaces[core_nid.to_u64()].mappings.keys_view()
         for i in 0..ckeys.len() {
@@ -390,15 +392,19 @@ priv fn refresh_read_ctx(
         }
     }
     let core_macros: [str] = [
-        "defn", "defn-", "defmacro", "defonce", "declare", "ns", "import",
-        "defprotocol", "defrecord", "deftype", "reify", "extend-protocol", "extend-type",
-        "defmulti", "defmethod", "let", "fn", "letfn", "loop",
-        "when", "when-not", "when-let", "when-some", "when-first",
-        "if-not", "if-let", "if-some", "cond", "condp", "case",
-        "->", "->>", "cond->", "cond->>", "some->", "some->>", "as->",
-        "or", "and", "..", "for", "doseq", "dotimes", "doto",
-        "binding", "with-redefs", "with-local-vars", "with-open",
-        "lazy-seq", "delay", "assert", "comment", "time", "locking"
+        "let", "loop", "fn", "defn", "defn-", "defmacro", "defonce",
+        "defprotocol", "defrecord", "deftype", "reify", "extend-type", "extend-protocol",
+        "binding", "when", "when-not", "when-let", "when-some", "when-first",
+        "if-not", "if-let", "if-some", "cond", "condp", "case", "and", "or",
+        "->", "->>", "as->", "cond->", "cond->>", "some->", "some->>",
+        "doto", "dotimes", "doseq", "for", "while",
+        "with-open", "with-out-str", "with-in-str", "with-redefs",
+        "with-local-vars", "with-precision", "with-bindings", "with-loading-context",
+        "lazy-seq", "lazy-cat", "delay", "future", "dosync", "sync", "io!",
+        "assert", "comment", "declare", "letfn", "ns", "time", "locking",
+        "import", "refer-clojure", "defmulti", "defmethod", "memfn",
+        "proxy", "proxy-super", "definline", "definterface", "defstruct",
+        "amap", "areduce", "bound-fn", "vswap!", "gen-class", "gen-interface"
     ]
     for i in 0..core_macros.len() {
         let mn = core_macros[i]
@@ -411,6 +417,9 @@ priv fn refresh_read_ctx(
             env.namespaces[nid.to_u64()].exclusions.contains(mn)
         } else {
             false
+        }
+        if excluded_here || (!is_core_ns_excl && mapped_here) {
+            rctx.excluded_core.insert(mn.clone())
         }
         if !mapped_here && !excluded_here && !rctx.refers.contains(mn) {
             rctx.refers.insert(mn.clone(), "clojure.core")
@@ -607,30 +616,22 @@ priv fn set_current_ns_var(mut vm: jolt.vm.eval.Vm, ns_name: str) {
 }
 
 priv fn resolve_jvm_class_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) -> Option<u32> {
-    match name {
-        "Object" | "java.lang.Object" => return .Some(jolt.vm.var_ns.CLASS_OBJECT)
-        "Throwable" | "java.lang.Throwable" => return .Some(jolt.vm.var_ns.CLASS_THROWABLE)
-        "Exception" | "java.lang.Exception" => return .Some(jolt.vm.var_ns.CLASS_EXCEPTION)
-        "RuntimeException" | "java.lang.RuntimeException" => return .Some(jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION)
-        "IllegalStateException" | "java.lang.IllegalStateException" => return .Some(jolt.vm.var_ns.CLASS_ILLEGAL_STATE)
-        "IllegalArgumentException" | "java.lang.IllegalArgumentException" => return .Some(jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT)
-        "ArithmeticException" | "java.lang.ArithmeticException" => return .Some(jolt.vm.var_ns.CLASS_ARITHMETIC)
-        "ClassCastException" | "java.lang.ClassCastException" => return .Some(jolt.vm.var_ns.CLASS_CLASS_CAST)
-        "IndexOutOfBoundsException" | "java.lang.IndexOutOfBoundsException" => return .Some(jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS)
-        "ArityException" | "clojure.lang.ArityException" => return .Some(jolt.vm.var_ns.CLASS_ARITY)
-        "ExceptionInfo" | "clojure.lang.ExceptionInfo" => return .Some(jolt.vm.var_ns.CLASS_EXCEPTION_INFO)
-        "AssertionError" | "java.lang.AssertionError" => return .Some(jolt.vm.var_ns.CLASS_ASSERTION_ERROR)
-        "Error" | "java.lang.Error" => return .Some(jolt.vm.var_ns.CLASS_ERROR)
-        "InterruptedException" | "java.lang.InterruptedException" => return .Some(jolt.vm.var_ns.CLASS_INTERRUPTED)
-        _ => ()
+    if jolt.vm.var_ns.resolve_builtin_class_id(name) is .Some(cid) {
+        return .Some(cid)
     }
     if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(cnid) {
         if env.namespaces[cnid.to_u64()].imports.get_view(name) is .Some(cid_v) {
             let cid = cid_v.to_owned()
-            if cid <= jolt.vm.var_ns.CLASS_INTERRUPTED
+            if cid < jolt.vm.var_ns.CLASS_SYSTEM_EXIT
                 || (cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE)
             {
                 return .Some(cid)
+            }
+            if cid >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+                let scid = cid - jolt.vm.var_ns.STD_JVM_IMPORT_BASE
+                if jolt.rt.jvm_classes.to_var_ns_throwable_id(scid) is .Some(vcid) {
+                    return .Some(vcid)
+                }
             }
         }
     }

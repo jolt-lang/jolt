@@ -393,6 +393,83 @@ priv fn jval_to_path_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Resu
     .Err("IllegalArgumentException: expected path string")
 }
 
+pub fn jval_to_path_str_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<str, str> {
+    if v.is_string() {
+        return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
+    }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) is .Some((_, kind, pidx)) {
+        let u = pidx.to_u64()
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE && u < store.files.len() {
+            return .Ok(store.files[u].clone())
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_PATH && u < store.paths.len() {
+            return .Ok(store.paths[u].clone())
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_URI && u < store.uris.len() {
+            let p = store.uris[u].path.clone()
+            return .Ok(p)
+        }
+    }
+    .Err("IllegalArgumentException: expected path string")
+}
+
+pub fn dispatch_fs_pure_jvm(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, op: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let conv: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
+    for a in args {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, a) is .Some((_, kind, _)) {
+            if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE
+                || kind == jolt.rt.jvm_nio_util.JVM_KIND_PATH
+                || kind == jolt.rt.jvm_nio_util.JVM_KIND_URI
+            {
+                let ps = jval_to_path_str_jvm(heap, store, a)?
+                conv.push(jolt.vm.heap.alloc_string(mut heap, ps))
+                continue
+            }
+        }
+        conv.push(a)
+    }
+    dispatch_fs_pure(mut heap, op, conv)
+}
+
+pub fn dispatch_fs_jvm(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, op: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+    if op == "create-temp-dir" {
+        let pfx = "bb-fs-"
+        let dir = "/tmp"
+        if args.len() == 1 {
+            if args[0].is_string() {
+                pfx = jolt.vm.intern.get_str(heap.intern.strings, args[0].as_string_id())
+            } else if jolt.comp.form.is_map(heap, args[0]) {
+                let kp = jolt.vm.heap.intern_keyword(mut heap, .None, "prefix")
+                let kd = jolt.vm.heap.intern_keyword(mut heap, .None, "path")
+                let vp = jolt.vm.ops.map_get(heap, args[0], kp, jolt.vm.value.JVal.nil())
+                if !vp.is_nil() { pfx = jval_to_path_str_jvm(heap, store, vp)? }
+                let vd = jolt.vm.ops.map_get(heap, args[0], kd, jolt.vm.value.JVal.nil())
+                if !vd.is_nil() { dir = jval_to_path_str_jvm(heap, store, vd)? }
+            }
+        }
+        store.vfs_tmp_counter += 1u64
+        let created = create_temp_dir(pfx, dir, store.vfs_tmp_counter)?
+        let pidx = store.paths.len().to_u32()
+        store.paths.push(created)
+        return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PATH, jolt.rt.jvm_nio_util.JVM_KIND_PATH, pidx))
+    }
+    let conv: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
+    for a in args {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, a) is .Some((_, kind, _)) {
+            if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE
+                || kind == jolt.rt.jvm_nio_util.JVM_KIND_PATH
+                || kind == jolt.rt.jvm_nio_util.JVM_KIND_URI
+            {
+                let ps = jval_to_path_str_jvm(heap, store, a)?
+                conv.push(jolt.vm.heap.alloc_string(mut heap, ps))
+                continue
+            }
+        }
+        conv.push(a)
+    }
+    dispatch_fs(mut heap, op, conv)
+}
+
 pub fn dispatch_fs_pure(mut heap: jolt.vm.heap.Heap, op: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if op == "file-name" {
         if args.len() != 1 { return .Err("ArityException: file-name expects 1 arg") }
