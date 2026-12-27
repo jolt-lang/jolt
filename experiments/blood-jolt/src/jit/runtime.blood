@@ -2816,6 +2816,9 @@ pub fn jit_run_scheduler_with_gc(
                 if vm.step_count >= next_gc_poll_step {
                     poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
                 }
+                if !jolt.vm.fiber.can_resume_fiber(vm, slot) {
+                    break
+                }
                 skip_jit_once = true
                 continue
             }

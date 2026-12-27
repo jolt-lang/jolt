@@ -1291,3 +1291,103 @@ test "jolt_rt_reg4d_h11_pure_fs_case_insensitive_jar_uri_and_uri_encoding" {
         let _ = jolt.rt.babashka_fs.delete_file(ds)
     }
 }
+
+test "jolt_rt_reg4e_h11_symlink_zip_uri_utf8_and_fis_fos_jar_uri" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        let ds = jolt.rt.babashka_fs.create_temp_dir("jolt-h11-4e-", "/tmp", 0x14e0u64).ok() ?? ""
+        assert !ds.is_empty()
+
+        // 1. Symlink-safe relative archive path resolution in FileSystems.newFileSystem.
+        let other_sub = "$ds/other/subdir"
+        let work_dir = "$ds/work"
+        assert jolt.rt.babashka_fs.mkdirs(other_sub)
+        assert jolt.rt.babashka_fs.mkdirs(work_dir)
+        let target_zip = "$ds/other/archive.zip"
+        let wrong_zip = "$ds/work/archive.zip"
+        let link_path = "$work_dir/link"
+
+        let fos = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, "java.io.FileOutputStream", [jolt.vm.heap.alloc_string(mut vm.heap, target_zip)]))
+        let zos = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.util.zip.ZipOutputStream", [fos]))
+        let ze = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.util.zip.ZipEntry", [jolt.vm.heap.alloc_string(mut vm.heap, "orig.txt")]))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos, "putNextEntry", [ze]))
+        let orig_arr = jolt.rt.jvm_nio_util.make_byte_array_from(mut vm.heap, mut rt.jvm, std.bytes.of_str("OTHER"))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos, "write", [orig_arr]))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos, "closeEntry", []))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zos, "close", []))
+
+        let ln_res = jolt.rt.stdlib_extra.dispatch_shell_process_io(mut vm, mut rt, [
+            jolt.vm.heap.alloc_string(mut vm.heap, "/bin/ln"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "-s"),
+            jolt.vm.heap.alloc_string(mut vm.heap, other_sub),
+            jolt.vm.heap.alloc_string(mut vm.heap, link_path)
+        ])
+        assert ln_res.is_ok()
+
+        let cw = jolt.rt.babashka_fs.cwd().ok() ?? ""
+        assert !cw.is_empty()
+        let rel_work = std.path.relative(cw, work_dir)
+        let rel_sym_zip = "$rel_work/link/../archive.zip"
+        let zfs_sym = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.FileSystems", "newFileSystem", [jolt.vm.heap.alloc_string(mut vm.heap, rel_sym_zip)]))
+        let empty_arr = jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, [], jolt.rt.jvm_classes.CLS_STRING_ARRAY)
+        let z_orig = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zfs_sym, "getPath", [jolt.vm.heap.alloc_string(mut vm.heap, "/orig.txt"), empty_arr]))
+        let got_orig = reg4b_read_byte_array(vm.heap, rt.jvm, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Files", "readAllBytes", [z_orig])))
+        assert std.text.from_utf8_lossy(got_orig) == "OTHER"
+        let z_upd = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zfs_sym, "getPath", [jolt.vm.heap.alloc_string(mut vm.heap, "/updated.txt"), empty_arr]))
+        let upd_arr = jolt.rt.jvm_nio_util.make_byte_array_from(mut vm.heap, mut rt.jvm, std.bytes.of_str("UPDATED-VIA-SYMLINK"))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Files", "write", [z_upd, upd_arr]))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zfs_sym, "close", []))
+        assert !jolt.rt.babashka_fs.exists(wrong_zip)
+        let zfs_verify = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.FileSystems", "newFileSystem", [jolt.vm.heap.alloc_string(mut vm.heap, target_zip)]))
+        let z_upd_v = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zfs_verify, "getPath", [jolt.vm.heap.alloc_string(mut vm.heap, "/updated.txt"), empty_arr]))
+        let got_upd = reg4b_read_byte_array(vm.heap, rt.jvm, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Files", "readAllBytes", [z_upd_v])))
+        assert std.text.from_utf8_lossy(got_upd) == "UPDATED-VIA-SYMLINK"
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zfs_verify, "close", []))
+
+        // 2. Host URI round-trip decodes UTF-8 and spaces while preserving getRawPath.
+        let cafe_dir = "$ds/café dir"
+        let cafe_file = "$cafe_dir/hello.txt"
+        assert jolt.rt.babashka_fs.mkdirs(cafe_dir)
+        let _ = jolt.rt.babashka_fs.write_bytes(cafe_file, std.bytes.of_str("CAFE-OK"))
+        let cafe_p = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [jolt.vm.heap.alloc_string(mut vm.heap, cafe_file)]))
+        let cafe_uri = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, cafe_p, "toUri", []))
+        let cafe_raw = expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, cafe_uri, "getRawPath", [])))
+        let cafe_dec = expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, cafe_uri, "getPath", [])))
+        assert cafe_raw.contains("%C3%A9")
+        assert cafe_raw.contains("%20")
+        assert cafe_dec == cafe_file
+        let cafe_p2 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [cafe_uri]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, cafe_p2, "toString", []))) == cafe_file
+        assert expect_bool(expect_ok(jolt.rt.babashka_fs.dispatch_fs_jvm(mut vm.heap, mut rt.jvm, "exists?", [cafe_uri])))
+        assert (jolt.rt.babashka_fs.jval_to_path_str_jvm(vm.heap, rt.jvm, cafe_uri).ok() ?? "") == cafe_file
+
+        // 3. Length-preserving ASCII case-insensitive prefix checks never trap on non-ASCII bytes.
+        let non_ascii_jar = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "jar:fil€e:/a.zip")]))
+        let non_ascii_scheme = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "j€ar:file:/a.zip")]))
+        assert jolt.rt.jvm_io_zip_net.is_jar_uri(vm.heap, rt.jvm, non_ascii_jar)
+        assert !jolt.rt.jvm_io_zip_net.is_jar_uri(vm.heap, rt.jvm, non_ascii_scheme)
+        let na_fs = jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.FileSystems", "newFileSystem", [non_ascii_jar])
+        if na_fs is .Ok(nfs) {
+            let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, nfs, "close", []))
+        }
+
+        // 4. Direct FileInputStream & FileOutputStream constructors (pure and IO) reject jar URIs.
+        let bad_jar = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "JAR:FILE:$target_zip!/x")]))
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.io.FileInputStream", [bad_jar]), "UnsupportedOperationException")
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, "java.io.FileInputStream", [bad_jar]), "UnsupportedOperationException")
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.io.FileOutputStream", [bad_jar]), "UnsupportedOperationException")
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, "java.io.FileOutputStream", [bad_jar]), "UnsupportedOperationException")
+
+        let _ = jolt.rt.babashka_fs.delete_file(cafe_file)
+        let _ = jolt.rt.babashka_fs.delete_file(cafe_dir)
+        let _ = jolt.rt.babashka_fs.delete_file(link_path)
+        let _ = jolt.rt.babashka_fs.delete_file(target_zip)
+        let _ = jolt.rt.babashka_fs.delete_file(other_sub)
+        let _ = jolt.rt.babashka_fs.delete_file("$ds/other")
+        let _ = jolt.rt.babashka_fs.delete_file(work_dir)
+        let _ = jolt.rt.babashka_fs.delete_file(ds)
+    }
+}

@@ -423,8 +423,8 @@ pub fn string_reader_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio
 
 pub fn fis_new_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if args.len() != 1 { return .Err("ArityException: FileInputStream expects 1 arg") }
-    if path_zip_fs_idx(heap, store, args[0]).is_some() {
-        return .Err("UnsupportedOperationException: cannot open stream on ZipFileSystem Path")
+    if path_zip_fs_idx(heap, store, args[0]).is_some() || is_jar_uri(heap, store, args[0]) {
+        return .Err("UnsupportedOperationException: cannot open stream on ZipFileSystem Path/URI")
     }
     let path = arg_str(heap, store, args[0])?
     let .Some(bytes) = store.vfs_files.lookup(path) else {
@@ -437,8 +437,8 @@ pub fn fis_new_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util
 
 pub fn fis_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
     if args.len() != 1 { return .Err("ArityException: FileInputStream expects 1 arg") }
-    if path_zip_fs_idx(heap, store, args[0]).is_some() {
-        return .Err("UnsupportedOperationException: cannot open stream on ZipFileSystem Path")
+    if path_zip_fs_idx(heap, store, args[0]).is_some() || is_jar_uri(heap, store, args[0]) {
+        return .Err("UnsupportedOperationException: cannot open stream on ZipFileSystem Path/URI")
     }
     let path = arg_str(heap, store, args[0])?
     let fd_res: Result<std.os.Fd, str> = try {
@@ -458,8 +458,8 @@ pub fn fis_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.J
 
 pub fn fos_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
     if args.is_empty() || args.len() > 2 { return .Err("ArityException: FileOutputStream expects 1 or 2 args") }
-    if path_zip_fs_idx(heap, store, args[0]).is_some() {
-        return .Err("UnsupportedOperationException: cannot open stream on ZipFileSystem Path")
+    if path_zip_fs_idx(heap, store, args[0]).is_some() || is_jar_uri(heap, store, args[0]) {
+        return .Err("UnsupportedOperationException: cannot open stream on ZipFileSystem Path/URI")
     }
     let path = arg_str(heap, store, args[0])?
     let append = args.len() == 2 && jolt.vm.value.is_truthy(args[1])
@@ -694,8 +694,8 @@ pub fn read_chunk_from_stream_io(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm
 
 pub fn fos_new_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if args.is_empty() || args.len() > 2 { return .Err("ArityException: FileOutputStream expects 1 or 2 args") }
-    if path_zip_fs_idx(heap, store, args[0]).is_some() {
-        return .Err("UnsupportedOperationException: cannot open stream on ZipFileSystem Path")
+    if path_zip_fs_idx(heap, store, args[0]).is_some() || is_jar_uri(heap, store, args[0]) {
+        return .Err("UnsupportedOperationException: cannot open stream on ZipFileSystem Path/URI")
     }
     let path = arg_str(heap, store, args[0])?
     let append = args.len() == 2 && jolt.vm.value.is_truthy(args[1])
@@ -1290,7 +1290,8 @@ pub fn dispatch_file_method_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt
     if method == "toPath" && args.is_empty() { return .Ok(path_alloc(mut heap, mut store, p)) }
     if method == "toURI" && args.is_empty() {
         let abs = if jolt.rt.babashka_fs.is_absolute(p) { p } else { "/$p" }
-        return uri_from_str(mut heap, mut store, "file:$abs")
+        let enc_abs = encode_pct_uri_path(abs, false)
+        return uri_from_str(mut heap, mut store, "file:$enc_abs")
     }
     if method == "toURL" && args.is_empty() {
         let abs = if jolt.rt.babashka_fs.is_absolute(p) { p } else { "/$p" }
@@ -1349,6 +1350,21 @@ pub fn dispatch_file_method_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.j
 
 pub fn dispatch_paths_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if (member == "get" || member == "of") && !args.is_empty() {
+        if args.len() == 1 {
+            if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, p)) {
+                if k == jolt.rt.jvm_nio_util.JVM_KIND_URI && p.to_u64() < store.uris.len() {
+                    if is_jar_uri(heap, store, args[0]) {
+                        return .Err("UnsupportedOperationException: jar URI is not supported for default Path construction")
+                    }
+                    let u = p.to_u64()
+                    if store.uris[u].scheme is .Some(sch) {
+                        if eq_ascii_ci(sch, "file") {
+                            return .Ok(path_alloc(mut heap, mut store, jolt.rt.babashka_fs.decode_pct_uri(store.uris[u].path)))
+                        }
+                    }
+                }
+            }
+        }
         let joined = join_path_args_for_fs(heap, store, args, .None)?
         return .Ok(path_alloc(mut heap, mut store, joined))
     }
@@ -2439,6 +2455,34 @@ priv fn lower_ascii(s: str) -> str {
     move out
 }
 
+priv fn eq_ascii_ci(s: str, target_lower: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let tb = std.bytes.of_str(target_lower)
+    if sb.len() != tb.len() { return false }
+    let i: u64 = 0
+    while i < tb.len() {
+        let b = sb[i]
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != tb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn starts_with_ascii_ci(s: str, prefix_lower: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix_lower)
+    if sb.len() < pb.len() { return false }
+    let i: u64 = 0
+    while i < pb.len() {
+        let b = sb[i]
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != pb[i] { return false }
+        i += 1
+    }
+    true
+}
+
 priv fn find_char(s: str, target: u8, start: u64) -> Option<u64> {
     let bytes = std.bytes.of_str(s)
     let i = start
@@ -2606,7 +2650,8 @@ pub fn dispatch_uri_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
     if (method == "getAuthority" || method == "getRawAuthority") && args.is_empty() { return .Ok(match d.authority { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
     if (method == "getUserInfo" || method == "getRawUserInfo") && args.is_empty() { return .Ok(match d.user_info { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
     if method == "getPort" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(d.port.to_i64())) }
-    if (method == "getPath" || method == "getRawPath") && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.path)) }
+    if method == "getRawPath" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.path)) }
+    if method == "getPath" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.decode_pct_uri(d.path))) }
     if (method == "getQuery" || method == "getRawQuery") && args.is_empty() { return .Ok(match d.query { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
     if (method == "getFragment" || method == "getRawFragment") && args.is_empty() { return .Ok(match d.fragment { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
     if (method == "getSchemeSpecificPart" || method == "getRawSchemeSpecificPart") && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.ssp)) }
@@ -3465,33 +3510,6 @@ pub fn dispatch_std_copy_option_static(mut heap: jolt.vm.heap.Heap, mut store: j
     }
 }
 
-priv fn hex_val(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { return .Some(b - '0') }
-    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
-    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
-    .None
-}
-
-priv fn decode_pct_uri(s: str) -> str {
-    let bs = std.bytes.of_str(s)
-    let out: Vec<u8> = Vec.with_capacity(bs.len())
-    let i: u64 = 0
-    while i < bs.len() {
-        if bs[i] == '%' && i + 2 < bs.len() {
-            if hex_val(bs[i + 1]) is .Some(hi) {
-                if hex_val(bs[i + 2]) is .Some(lo) {
-                    out.push((hi << 4u8) | lo)
-                    i += 3
-                    continue
-                }
-            }
-        }
-        out.push(bs[i])
-        i += 1
-    }
-    std.text.from_utf8_lossy(out)
-}
-
 priv fn zip_norm_path(raw: str) -> str {
     let p = if raw.starts_with("/") { raw.clone() } else { "/$raw" }
     while p.len() > 1 && p.ends_with("/") {
@@ -3756,24 +3774,22 @@ priv fn extract_zip_fs_target_path(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_n
                 return .Err("UnsupportedOperationException: ZipFileSystem entry URI not supported in FileSystems.newFileSystem")
             }
             let raw = store.uris[u].raw.clone()
-            let raw_lo = lower_ascii(raw)
-            let stripped = if raw_lo.starts_with("jar:") {
+            let stripped = if starts_with_ascii_ci(raw, "jar:") {
                 let s: view str = raw[4..raw.len()]
                 s.to_owned()
             } else {
                 raw
             }
-            let stripped_lo = lower_ascii(stripped)
-            let path_part = if stripped_lo.starts_with("file://") {
+            let path_part = if starts_with_ascii_ci(stripped, "file://") {
                 let s: view str = stripped[7..stripped.len()]
                 s.to_owned()
-            } else if stripped_lo.starts_with("file:") {
+            } else if starts_with_ascii_ci(stripped, "file:") {
                 let s: view str = stripped[5..stripped.len()]
                 s.to_owned()
             } else {
                 stripped
             }
-            return .Ok(decode_pct_uri(path_part))
+            return .Ok(jolt.rt.babashka_fs.decode_pct_uri(path_part))
         }
     }
     arg_str(heap, store, v)
@@ -3787,14 +3803,29 @@ pub fn dispatch_file_systems_static_io(mut heap: jolt.vm.heap.Heap, mut store: j
         let zpath = extract_zip_fs_target_path(heap, store, args[0])?
         let stored_zpath = if jolt.rt.babashka_fs.is_absolute(zpath) {
             zpath
-        } else if jolt.rt.babashka_fs.cwd() is .Ok(cw) {
-            if jolt.rt.babashka_fs.is_absolute(cw) {
-                jolt.rt.babashka_fs.normalize(jolt.rt.babashka_fs.join(cw, zpath))
-            } else {
-                zpath
-            }
+        } else if jolt.rt.babashka_fs.canonicalize(zpath) is .Ok(real_p) {
+            real_p
         } else {
-            zpath
+            let resolved_opt: Option<str> = match (jolt.rt.babashka_fs.parent(zpath), jolt.rt.babashka_fs.file_name(zpath)) {
+                (.Some(par), .Some(fname)) if !fname.is_empty() && fname != "." && fname != ".." => {
+                    if jolt.rt.babashka_fs.canonicalize(par) is .Ok(real_par) {
+                        .Some(if real_par == "/" { "/$fname" } else { "$real_par/$fname" })
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+            match resolved_opt {
+                .Some(rp) => rp
+                .None => {
+                    if jolt.rt.babashka_fs.cwd() is .Ok(cw) && jolt.rt.babashka_fs.is_absolute(cw) {
+                        if cw == "/" { "/$zpath" } else { "$cw/$zpath" }
+                    } else {
+                        zpath
+                    }
+                }
+            }
         }
         let exists_on_disk = try { std.sys.Fs.exists(stored_zpath)? } catch { std.sys.IoError { .. } => false }
         let (entries, dirs) = if exists_on_disk {
@@ -3921,9 +3952,9 @@ pub fn is_jar_uri(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore,
         if k == jolt.rt.jvm_nio_util.JVM_KIND_URI && p.to_u64() < store.uris.len() {
             let u = p.to_u64()
             if store.uris[u].scheme is .Some(sch) {
-                if lower_ascii(sch) == "jar" { return true }
+                if eq_ascii_ci(sch, "jar") { return true }
             }
-            return lower_ascii(store.uris[u].raw).starts_with("jar:")
+            return starts_with_ascii_ci(store.uris[u].raw, "jar:")
         }
     }
     false

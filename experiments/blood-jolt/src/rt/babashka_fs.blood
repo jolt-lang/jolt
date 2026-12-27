@@ -408,6 +408,33 @@ priv fn is_jar_uri_data(ud: jolt.rt.jvm_nio_util.UriData) -> bool {
         && rb[3] == ':'
 }
 
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+pub fn decode_pct_uri(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == '%' && i + 2 < bs.len() {
+            if hex_val(bs[i + 1]) is .Some(hi) {
+                if hex_val(bs[i + 2]) is .Some(lo) {
+                    out.push((hi << 4u8) | lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(bs[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
 pub fn jval_to_path_str_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<str, str> {
     if v.is_string() {
         return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
@@ -427,8 +454,7 @@ pub fn jval_to_path_str_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util
             if is_jar_uri_data(store.uris[u]) {
                 return .Err("UnsupportedOperationException: jar/ZipFileSystem URI is not supported on host filesystem")
             }
-            let p = store.uris[u].path.clone()
-            return .Ok(p)
+            return .Ok(decode_pct_uri(store.uris[u].path))
         }
     }
     .Err("IllegalArgumentException: expected path string")
