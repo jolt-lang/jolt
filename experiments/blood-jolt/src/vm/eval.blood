@@ -2956,22 +2956,51 @@ priv fn fast_unreduced(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.v
     v
 }
 
+priv fn lazy_step_eval(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if !v.is_obj() { return .None }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    match heap.objs[u].obj {
+        .LazySeq { seq_val, realized, .. } => if realized { .Some(seq_val) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn spine_step_eval(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if !v.is_obj() { return .None }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    match heap.objs[u].obj {
+        .LazySeq { seq_val, realized, .. } => if realized { .Some(seq_val) } else { .None }
+        .List { rest, .. } => .Some(rest)
+        .Cons { more, .. } => .Some(more)
+        .ChunkedSeq { more, .. } => .Some(more)
+        _ => .None
+    }
+}
+
 priv fn fast_lazy_unwrap(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     let cur = v
-    let hops: u32 = 0u32
+    let tortoise = v
+    let advance_t = false
     loop {
         if !cur.is_obj() { return cur }
         let u = cur.as_obj_id().to_u64()
         if u >= heap.objs.len() || !heap.objs[u].alive { return cur }
         match heap.objs[u].obj {
             .LazySeq { seq_val, realized, .. } => {
-                if !realized { return cur }
-                hops += 1u32
-                if seq_val.word == cur.word || hops >= 64u32 { return cur }
+                if !realized || seq_val.word == cur.word { return cur }
                 cur = seq_val
             }
             _ => return cur
         }
+        if advance_t {
+            if lazy_step_eval(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word { return cur }
     }
 }
 
@@ -3220,6 +3249,8 @@ priv fn fast_lazy_commit(mut heap: jolt.vm.heap.Heap, lz: jolt.vm.value.JVal, re
 
 priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64 {
     let cur = v
+    let tortoise = v
+    let advance_t = false
     loop {
         if cur.is_nil() { return 0 }
         if cur.is_string() {
@@ -3232,6 +3263,7 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
             .EmptyList { .. } => return 0
             .LazySeq { seq_val, realized, .. } => {
                 if !realized { return 6 }
+                if seq_val.word == cur.word { return 0 }
                 cur = seq_val
             }
             .Vector { count, .. } => return if count == 0u32 { 0 } else { 1 }
@@ -3257,6 +3289,7 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
             }
             .ChunkedSeq { chunk, offset, more, .. } => {
                 if offset.to_u64() < chunk.len() { return 5 }
+                if more.word == cur.word { return 7 }
                 cur = more
             }
             .Queue { count, .. } => return if count == 0u32 { 0 } else { 5 }
@@ -3264,6 +3297,13 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
             .DeftypeInstance { .. } => return 8
             _ => return 7
         }
+        if advance_t {
+            if spine_step_eval(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word { return 7 }
     }
 }
 
@@ -3341,6 +3381,8 @@ priv fn fast_can_eager_into(heap: jolt.vm.heap.Heap, to: jolt.vm.value.JVal, fro
     }
     if !to_ok { return false }
     let cur = from
+    let tortoise = from
+    let advance_t = false
     let guard: u64 = 0
     while guard < 1_000_000u64 {
         guard += 1u64
@@ -3354,21 +3396,39 @@ priv fn fast_can_eager_into(heap: jolt.vm.heap.Heap, to: jolt.vm.value.JVal, fro
             | .HashSet { .. } | .SortedSet { .. } | .Queue { .. }
             | .StringSeq { .. } | .RecordInstance { .. } => return true
             .Range { is_long, .. } => return is_long
-            .List { rest, .. } => cur = rest
-            .Cons { more, .. } => cur = more
-            .ChunkedSeq { more, .. } => cur = more
+            .List { rest, .. } => {
+                if rest.word == cur.word { return false }
+                cur = rest
+            }
+            .Cons { more, .. } => {
+                if more.word == cur.word { return false }
+                cur = more
+            }
+            .ChunkedSeq { more, .. } => {
+                if more.word == cur.word { return false }
+                cur = more
+            }
             .LazySeq { realized, seq_val, .. } => {
-                if !realized { return false }
+                if !realized || seq_val.word == cur.word { return false }
                 cur = seq_val
             }
             _ => return false
         }
+        if advance_t {
+            if spine_step_eval(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word { return false }
     }
     false
 }
 
 priv fn fast_push_eager_items(mut vm: Vm, from: jolt.vm.value.JVal, mut out: Vec<jolt.vm.value.JVal>) -> bool {
     let cur = from
+    let tortoise = from
+    let advance_t = false
     loop {
         if cur.is_nil() { return true }
         if cur.is_string() {
@@ -3386,14 +3446,23 @@ priv fn fast_push_eager_items(mut vm: Vm, from: jolt.vm.value.JVal, mut out: Vec
         if fu >= vm.heap.objs.len() || !vm.heap.objs[fu].alive { return false }
         match vm.heap.objs[fu].obj {
             .EmptyList { .. } => return true
-            .List { first, rest, .. } => { out.push(first); cur = rest }
-            .Cons { first, more, .. } => { out.push(first); cur = more }
+            .List { first, rest, .. } => {
+                out.push(first)
+                if rest.word == cur.word { return false }
+                cur = rest
+            }
+            .Cons { first, more, .. } => {
+                out.push(first)
+                if more.word == cur.word { return false }
+                cur = more
+            }
             .LazySeq { realized, seq_val, .. } => {
-                if !realized { return false }
+                if !realized || seq_val.word == cur.word { return false }
                 cur = seq_val
             }
             .ChunkedSeq { chunk, offset, more, .. } => {
                 for i in offset.to_u64()..chunk.len() { out.push(chunk[i]) }
+                if more.word == cur.word { return false }
                 cur = more
             }
             .StringSeq { str_val, idx } => {
@@ -3451,6 +3520,13 @@ priv fn fast_push_eager_items(mut vm: Vm, from: jolt.vm.value.JVal, mut out: Vec
             }
             _ => return false
         }
+        if advance_t {
+            if spine_step_eval(vm.heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word { return false }
     }
 }
 
@@ -5640,6 +5716,8 @@ priv fn deref_value(vm: Vm, slot: u32, target: jolt.vm.value.JVal) -> Result<jol
 
 priv fn find_unrealized_lazy_head(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
     let cur = v
+    let tortoise = v
+    let advance_t = false
     loop {
         if !cur.is_obj() { return .None }
         let u = cur.as_obj_id().to_u64()
@@ -5647,15 +5725,25 @@ priv fn find_unrealized_lazy_head(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal
         match heap.objs[u].obj {
             .LazySeq { realized, seq_val, .. } => {
                 if !realized { return .Some(cur) }
+                if seq_val.word == cur.word { return .None }
                 cur = seq_val
             }
             _ => return .None
         }
+        if advance_t {
+            if lazy_step_eval(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word { return .None }
     }
 }
 
 priv fn find_unrealized_lazy_spine(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
     let cur = v
+    let tortoise = v
+    let advance_t = false
     loop {
         if !cur.is_obj() { return .None }
         let u = cur.as_obj_id().to_u64()
@@ -5663,18 +5751,37 @@ priv fn find_unrealized_lazy_spine(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVa
         match heap.objs[u].obj {
             .LazySeq { realized, seq_val, .. } => {
                 if !realized { return .Some(cur) }
+                if seq_val.word == cur.word { return .None }
                 cur = seq_val
             }
-            .Cons { more, .. } => cur = more
-            .List { rest, .. } => cur = rest
-            .ChunkedSeq { more, .. } => cur = more
+            .Cons { more, .. } => {
+                if more.word == cur.word { return .None }
+                cur = more
+            }
+            .List { rest, .. } => {
+                if rest.word == cur.word { return .None }
+                cur = rest
+            }
+            .ChunkedSeq { more, .. } => {
+                if more.word == cur.word { return .None }
+                cur = more
+            }
             _ => return .None
         }
+        if advance_t {
+            if spine_step_eval(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word { return .None }
     }
 }
 
 priv fn find_unrealized_lazy_up_to(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, max_elems: u64) -> Option<jolt.vm.value.JVal> {
     let cur = v
+    let tortoise = v
+    let advance_t = false
     let rem = max_elems
     loop {
         if !cur.is_obj() { return .None }
@@ -5683,23 +5790,37 @@ priv fn find_unrealized_lazy_up_to(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVa
         match heap.objs[u].obj {
             .LazySeq { realized, seq_val, .. } => {
                 if !realized { return .Some(cur) }
+                if seq_val.word == cur.word { return .None }
                 cur = seq_val
+                if advance_t {
+                    if lazy_step_eval(heap, tortoise) is .Some(tv) {
+                        tortoise = tv
+                    }
+                }
+                advance_t = !advance_t
+                if cur.word == tortoise.word { return .None }
             }
             .Cons { more, .. } => {
                 if rem <= 1u64 { return .None }
                 rem -= 1u64
                 cur = more
+                tortoise = cur
+                advance_t = false
             }
             .List { rest, .. } => {
                 if rem <= 1u64 { return .None }
                 rem -= 1u64
                 cur = rest
+                tortoise = cur
+                advance_t = false
             }
             .ChunkedSeq { chunk, offset, more, .. } => {
                 let avail = if offset.to_u64() < chunk.len() { chunk.len() - offset.to_u64() } else { 0u64 }
                 if avail >= rem { return .None }
                 rem -= avail
                 cur = more
+                tortoise = cur
+                advance_t = false
             }
             _ => return .None
         }
@@ -6048,6 +6169,38 @@ priv fn exec_streaming_host_fn_apply(
     let acc = jolt.vm.value.JVal.nil()
     let count: u64 = 0u64
 
+    if hid == HFN_CORE_EQ || hid == HFN_CORE_NOT_EQ {
+        if find_unrealized_lazy_head(vm.heap, tail_seq) is .Some(lz) {
+            return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+        }
+        let tail_next_needed: u64 = if fixed_args.len() <= 2 { 3u64 - fixed_args.len() } else { 0u64 }
+        let probe = fast_lazy_unwrap(vm.heap, tail_seq)
+        let p_rem = tail_next_needed
+        while p_rem > 0u64 {
+            if is_realized_empty_seq(vm.heap, probe) { break }
+            if probe.is_obj() {
+                let pu = probe.as_obj_id().to_u64()
+                if pu < vm.heap.objs.len() && vm.heap.objs[pu].alive && (vm.heap.objs[pu].obj is .LazySeq { realized: true, .. }) {
+                    break
+                }
+            }
+            if find_unrealized_lazy_head(vm.heap, probe) is .Some(lz) {
+                return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+            }
+            let psv = vm_record_seq_val(mut vm, probe)
+            if is_realized_empty_seq(vm.heap, psv) { break }
+            let pn = match jolt.vm.ops.seq_rest_checked(mut vm.heap, psv) {
+                .Ok(r) => r
+                .Err(m) => return .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
+            }
+            if find_unrealized_lazy_head(vm.heap, pn) is .Some(lz) {
+                return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
+            }
+            probe = fast_lazy_unwrap(vm.heap, pn)
+            p_rem -= 1u64
+        }
+    }
+
     if has_any {
         acc = fixed_args[0]
         count = 1u64
@@ -6140,9 +6293,13 @@ priv fn exec_streaming_host_fn_apply(
             match streaming_hfn_step(mut vm, hid, acc, el) {
                 .Cont(v) => { acc = v; count += 1u64 }
                 .Done(v) => {
-                    if count == 1u64 && (hid == HFN_CORE_EQ || hid == HFN_CORE_NOT_EQ) {
-                        if jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) is .Err(m) {
-                            return .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
+                    if hid == HFN_CORE_EQ || hid == HFN_CORE_NOT_EQ {
+                        let rn = match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
+                            .Ok(r) => r
+                            .Err(m) => return .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
+                        }
+                        if find_unrealized_lazy_head(vm.heap, rn) is .Some(lz) {
+                            return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
                         }
                     }
                     return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
@@ -7221,7 +7378,9 @@ priv fn exec_inner_op(
                     .Continue
                 }
                 .Err(msg) => {
-                    let cid = if msg.contains("UnsupportedOperationException") {
+                    let cid = if msg.starts_with("ArithmeticException") || msg.contains("Non-terminating") || msg.contains("scale overflow") {
+                        jolt.vm.var_ns.CLASS_ARITHMETIC
+                    } else if msg.contains("UnsupportedOperationException") {
                         jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION
                     } else {
                         jolt.vm.var_ns.CLASS_ILLEGAL_STATE

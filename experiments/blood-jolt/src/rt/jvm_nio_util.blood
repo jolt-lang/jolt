@@ -387,9 +387,17 @@ pub struct TreeSetData {
     pub reverse: bool
 }
 
+@derive(Copy)
+pub struct JvmLhmEntry {
+    pub key: jolt.vm.value.JVal
+    pub val: jolt.vm.value.JVal
+    pub entry_id: u64
+}
+
 pub struct LinkedHashMapData {
-    pub entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+    pub entries: Vec<JvmLhmEntry>
     pub access_order: bool
+    pub table_allocated: bool
 }
 
 @derive(Copy)
@@ -523,22 +531,26 @@ pub struct JvmMapEntry {
     pub hash: i32
     pub key: jolt.vm.value.JVal
     pub val: jolt.vm.value.JVal
+    pub entry_id: u64
 }
 
 pub struct JvmHashMapData {
     pub buckets: Vec<Vec<JvmMapEntry>>
     pub count: u32
+    pub table_allocated: bool
 }
 
 @derive(Copy)
 pub struct JvmSetEntry {
     pub hash: i32
     pub item: jolt.vm.value.JVal
+    pub entry_id: u64
 }
 
 pub struct JvmHashSetData {
     pub buckets: Vec<Vec<JvmSetEntry>>
     pub count: u32
+    pub table_allocated: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -769,6 +781,7 @@ pub struct JvmStore {
     pub string_tokenizers: Vec<StringTokenizerData>
     pub var_unbound_val: jolt.vm.value.JVal
     pub tbox_items: Vec<TBoxData>
+    pub next_entry_id: u64
 }
 
 @overflow(wrap)
@@ -917,7 +930,13 @@ pub fn JvmStore.new() -> JvmStore {
         string_tokenizers: []
         var_unbound_val: nil_v
         tbox_items: []
+        next_entry_id: 0u64
     }
+}
+
+pub fn next_jvm_entry_id(mut store: JvmStore) -> u64 {
+    store.next_entry_id += 1u64
+    store.next_entry_id
 }
 
 pub fn alloc_jvm_obj(mut heap: jolt.vm.heap.Heap, class_id: u32, kind: u32, payload_idx: u32) -> jolt.vm.value.JVal {
@@ -1062,8 +1081,8 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
     }
     if kind == JVM_KIND_LINKED_HASH_MAP && idx < store.linked_hash_maps.len() {
         for pair in store.linked_hash_maps[idx].entries {
-            out_roots.push(pair.0)
-            out_roots.push(pair.1)
+            out_roots.push(pair.key)
+            out_roots.push(pair.val)
         }
         return
     }
@@ -1268,8 +1287,8 @@ pub fn gc_visit_jvm_store(store: JvmStore, mut out_roots: Vec<jolt.vm.value.JVal
     }
     for lhm in store.linked_hash_maps {
         for pair in lhm.entries {
-            out_roots.push(pair.0)
-            out_roots.push(pair.1)
+            out_roots.push(pair.key)
+            out_roots.push(pair.val)
         }
     }
     for opt in store.optionals { out_roots.push(opt.val) }
@@ -2035,8 +2054,8 @@ priv fn push_potential_cycle_children(
                 }
             } else if kind == JVM_KIND_LINKED_HASH_MAP && pu < store.linked_hash_maps.len() {
                 for pair in store.linked_hash_maps[pu].entries {
-                    push_if_cycle_node(heap, pair.0, mut out)
-                    push_if_cycle_node(heap, pair.1, mut out)
+                    push_if_cycle_node(heap, pair.key, mut out)
+                    push_if_cycle_node(heap, pair.val, mut out)
                 }
             } else if kind == JVM_KIND_TREE_MAP && pu < store.tree_maps.len() {
                 for pair in store.tree_maps[pu].entries {
@@ -2775,12 +2794,48 @@ priv fn cyclic_obj_id_hash(v: jolt.vm.value.JVal) -> i32 {
     jolt.vm.intern.hash_int64(v.as_obj_id().to_u64().to_i64()) & 0x7fff_ffff
 }
 
+@derive(Copy, Eq)
+priv enum HashMode {
+    JavaHash
+    ClojureHasheq
+    EquivRouting
+}
+
+priv fn hash_cache_lookup(
+    mode: HashMode,
+    word: u64,
+    java_cache: Map<u64, i32>,
+    hasheq_cache: Map<u64, i32>,
+    routing_cache: Map<u64, i32>
+) -> Option<i32> {
+    match mode {
+        .JavaHash => java_cache.lookup(word)
+        .ClojureHasheq => hasheq_cache.lookup(word)
+        .EquivRouting => routing_cache.lookup(word)
+    }
+}
+
+priv fn hash_cache_insert(
+    mode: HashMode,
+    word: u64,
+    h: i32,
+    mut java_cache: Map<u64, i32>,
+    mut hasheq_cache: Map<u64, i32>,
+    mut routing_cache: Map<u64, i32>
+) {
+    match mode {
+        .JavaHash => java_cache.insert(word, h)
+        .ClojureHasheq => hasheq_cache.insert(word, h)
+        .EquivRouting => routing_cache.insert(word, h)
+    }
+}
+
 priv enum HashFrame {
-    Eval(jolt.vm.value.JVal)
+    Eval(jolt.vm.value.JVal, HashMode)
     EvalEntry(jolt.vm.value.JVal, jolt.vm.value.JVal)
-    EvalEntryHasheq(jolt.vm.value.JVal, jolt.vm.value.JVal)
+    EvalEntryHasheq(jolt.vm.value.JVal, jolt.vm.value.JVal, HashMode)
     FinishEntryHasheq
-    FinishOptional(u64)
+    FinishOptional(u64, HashMode)
     StepList {
         owner_word: u64
         cur: SeqCursorRo
@@ -2792,12 +2847,13 @@ priv enum HashFrame {
         cur: SeqCursorRo
         hashes: Vec<i32>
         pending_val: bool
+        elem_mode: HashMode
     }
     FinishList(u64, u64)
     FinishMap(u64, u64)
     FinishSet(u64, u64)
-    FinishMapHasheq(u64, u64)
-    FinishSetHasheq(u64, u64)
+    FinishMapHasheq(u64, u64, HashMode)
+    FinishSetHasheq(u64, u64, HashMode)
     FinishRecord {
         base: u64
         type_id: u32
@@ -2809,6 +2865,7 @@ priv enum HashFrame {
         type_id: u32
         has_ext: bool
         owner_word: u64
+        elem_mode: HashMode
     }
 }
 
@@ -2818,37 +2875,39 @@ priv fn jvm_hash_code_step_with_cache(
     store: JvmStore,
     types: [jolt.vm.var_ns.TypeDef],
     root: jolt.vm.value.JVal,
-    use_equiv_hash: bool,
+    root_mode: HashMode,
     mut known_acyclic: Set<u64>,
-    mut hash_cache: Map<u64, i32>
+    mut java_cache: Map<u64, i32>,
+    mut hasheq_cache: Map<u64, i32>,
+    mut routing_cache: Map<u64, i32>
 ) -> JvmHashStep {
-    let frames: Vec<HashFrame> = [.Eval(root)]
+    let frames: Vec<HashFrame> = [.Eval(root, root_mode)]
     let vals: Vec<i32> = []
     loop {
         let f = frames.pop() catch { std.NotFound { .. } => break }
         match f {
             .EvalEntry(ek, ev) => {
                 frames.push(.FinishList(vals.len(), 0u64))
-                frames.push(.Eval(ev))
-                frames.push(.Eval(ek))
+                frames.push(.Eval(ev, .JavaHash))
+                frames.push(.Eval(ek, .JavaHash))
             }
-            .EvalEntryHasheq(ek, ev) => {
+            .EvalEntryHasheq(ek, ev, em) => {
                 frames.push(.FinishEntryHasheq)
-                frames.push(.Eval(ev))
-                frames.push(.Eval(ek))
+                frames.push(.Eval(ev, em))
+                frames.push(.Eval(ek, em))
             }
             .FinishEntryHasheq => {
                 let vh = vals.pop() catch { std.NotFound { .. } => 0i32 }
                 let kh = vals.pop() catch { std.NotFound { .. } => 0i32 }
                 vals.push(jolt.vm.intern.hash_map_entry(kh, vh))
             }
-            .FinishOptional(owner_word) => {
+            .FinishOptional(owner_word, om) => {
                 let h = if vals.is_empty() { 0i32 } else { vals[vals.len() - 1] }
                 if owner_word != 0u64 {
-                    hash_cache.insert(owner_word, h)
+                    hash_cache_insert(om, owner_word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
                 }
             }
-            .StepListHasheq { owner_word, cur, hashes, pending_val } => {
+            .StepListHasheq { owner_word, cur, hashes, pending_val, elem_mode } => {
                 let hs = move hashes
                 if pending_val {
                     let eh = vals.pop() catch { std.NotFound { .. } => 0i32 }
@@ -2859,7 +2918,7 @@ priv fn jvm_hash_code_step_with_cache(
                         .End => {
                             let h = jolt.vm.intern.hash_ordered(hs)
                             if owner_word != 0u64 {
-                                hash_cache.insert(owner_word, h)
+                                hash_cache_insert(elem_mode, owner_word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
                             }
                             vals.push(h)
                             break
@@ -2868,18 +2927,18 @@ priv fn jvm_hash_code_step_with_cache(
                             hs.push(cyclic_obj_id_hash(tv) ^ 0x61c8_8647)
                             let h = jolt.vm.intern.hash_ordered(hs)
                             if owner_word != 0u64 {
-                                hash_cache.insert(owner_word, h)
+                                hash_cache_insert(elem_mode, owner_word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
                             }
                             vals.push(h)
                             break
                         }
                         .InfRange(st, sp) => {
-                            let sh = jolt.vm.ops.exact_num_hasheq(st)
-                            let sth = jolt.vm.ops.exact_num_hasheq(sp)
+                            let sh = if elem_mode == .EquivRouting { jolt.vm.ops.exact_num_equiv_routing_hash(st) } else { jolt.vm.ops.exact_num_hasheq(st) }
+                            let sth = if elem_mode == .EquivRouting { jolt.vm.ops.exact_num_equiv_routing_hash(sp) } else { jolt.vm.ops.exact_num_hasheq(sp) }
                             hs.push(jolt.vm.intern.hash_ordered([sh, sth]) ^ 0x5f37_59df)
                             let h = jolt.vm.intern.hash_ordered(hs)
                             if owner_word != 0u64 {
-                                hash_cache.insert(owner_word, h)
+                                hash_cache_insert(elem_mode, owner_word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
                             }
                             vals.push(h)
                             break
@@ -2890,16 +2949,17 @@ priv fn jvm_hash_code_step_with_cache(
                             hs.push(jolt.vm.intern.hash_int64(ln))
                         }
                         .Elem(.Exact(en)) => {
-                            hs.push(jolt.vm.ops.exact_num_hasheq(en))
+                            let eh = if elem_mode == .EquivRouting { jolt.vm.ops.exact_num_equiv_routing_hash(en) } else { jolt.vm.ops.exact_num_hasheq(en) }
+                            hs.push(eh)
                         }
                         .Elem(.Val(ev)) => {
-                            frames.push(.StepListHasheq { owner_word, cur: move cur, hashes: move hs, pending_val: true })
-                            frames.push(.Eval(ev))
+                            frames.push(.StepListHasheq { owner_word, cur: move cur, hashes: move hs, pending_val: true, elem_mode })
+                            frames.push(.Eval(ev, elem_mode))
                             break
                         }
                         .Elem(.Entry(ek, ev)) => {
-                            frames.push(.StepListHasheq { owner_word, cur: move cur, hashes: move hs, pending_val: true })
-                            frames.push(.EvalEntryHasheq(ek, ev))
+                            frames.push(.StepListHasheq { owner_word, cur: move cur, hashes: move hs, pending_val: true, elem_mode })
+                            frames.push(.EvalEntryHasheq(ek, ev, elem_mode))
                             break
                         }
                     }
@@ -2916,7 +2976,7 @@ priv fn jvm_hash_code_step_with_cache(
                         .End => {
                             let h = acc_v.to_i32()
                             if owner_word != 0u64 {
-                                hash_cache.insert(owner_word, h)
+                                java_cache.insert(owner_word, h)
                             }
                             vals.push(h)
                             break
@@ -2925,7 +2985,7 @@ priv fn jvm_hash_code_step_with_cache(
                             acc_v = (acc_v * 31u32) + (cyclic_obj_id_hash(tv).to_u32() ^ 0x61c8_8647u32)
                             let h = acc_v.to_i32()
                             if owner_word != 0u64 {
-                                hash_cache.insert(owner_word, h)
+                                java_cache.insert(owner_word, h)
                             }
                             vals.push(h)
                             break
@@ -2934,7 +2994,7 @@ priv fn jvm_hash_code_step_with_cache(
                             acc_v = (acc_v * 31u32) + infinite_range_hash(st, sp).to_u32()
                             let h = acc_v.to_i32()
                             if owner_word != 0u64 {
-                                hash_cache.insert(owner_word, h)
+                                java_cache.insert(owner_word, h)
                             }
                             vals.push(h)
                             break
@@ -2949,7 +3009,7 @@ priv fn jvm_hash_code_step_with_cache(
                         }
                         .Elem(.Val(ev)) => {
                             frames.push(.StepList { owner_word, cur: move cur, acc: acc_v, pending_val: true })
-                            frames.push(.Eval(ev))
+                            frames.push(.Eval(ev, .JavaHash))
                             break
                         }
                         .Elem(.Entry(ek, ev)) => {
@@ -2973,7 +3033,7 @@ priv fn jvm_hash_code_step_with_cache(
                 vals.truncate(base)
                 let h = acc.to_i32()
                 if owner_word != 0u64 {
-                    hash_cache.insert(owner_word, h)
+                    java_cache.insert(owner_word, h)
                 }
                 vals.push(h)
             }
@@ -2987,7 +3047,7 @@ priv fn jvm_hash_code_step_with_cache(
                 vals.truncate(base)
                 let h = acc.to_i32()
                 if owner_word != 0u64 {
-                    hash_cache.insert(owner_word, h)
+                    java_cache.insert(owner_word, h)
                 }
                 vals.push(h)
             }
@@ -3001,7 +3061,7 @@ priv fn jvm_hash_code_step_with_cache(
                 vals.truncate(base)
                 let h = acc.to_i32()
                 if owner_word != 0u64 {
-                    hash_cache.insert(owner_word, h)
+                    java_cache.insert(owner_word, h)
                 }
                 vals.push(h)
             }
@@ -3015,11 +3075,11 @@ priv fn jvm_hash_code_step_with_cache(
                 vals.truncate(base)
                 let h = acc.to_i32()
                 if owner_word != 0u64 {
-                    hash_cache.insert(owner_word, h)
+                    java_cache.insert(owner_word, h)
                 }
                 vals.push(h)
             }
-            .FinishMapHasheq(base, owner_word) => {
+            .FinishMapHasheq(base, owner_word, em) => {
                 let entry_hs: Vec<i32> = []
                 let i = base
                 while i + 1 < vals.len() {
@@ -3029,11 +3089,11 @@ priv fn jvm_hash_code_step_with_cache(
                 vals.truncate(base)
                 let h = jolt.vm.intern.hash_unordered(entry_hs)
                 if owner_word != 0u64 {
-                    hash_cache.insert(owner_word, h)
+                    hash_cache_insert(em, owner_word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
                 }
                 vals.push(h)
             }
-            .FinishSetHasheq(base, owner_word) => {
+            .FinishSetHasheq(base, owner_word, em) => {
                 let item_hs: Vec<i32> = []
                 let i = base
                 while i < vals.len() {
@@ -3043,11 +3103,11 @@ priv fn jvm_hash_code_step_with_cache(
                 vals.truncate(base)
                 let h = jolt.vm.intern.hash_unordered(item_hs)
                 if owner_word != 0u64 {
-                    hash_cache.insert(owner_word, h)
+                    hash_cache_insert(em, owner_word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
                 }
                 vals.push(h)
             }
-            .FinishRecordHasheq { base, type_id, has_ext, owner_word } => {
+            .FinishRecordHasheq { base, type_id, has_ext, owner_word, elem_mode } => {
                 let field_end = if has_ext && vals.len() > base { vals.len() - 1 } else { vals.len() }
                 let hs: Vec<i32> = Vec.with_capacity((field_end - base) + 1)
                 hs.push(jolt.vm.intern.hash_int(type_id.to_i32()))
@@ -3061,35 +3121,40 @@ priv fn jvm_hash_code_step_with_cache(
                 vals.truncate(base)
                 let h = jolt.vm.intern.hash_combine(fh, ext_h)
                 if owner_word != 0u64 {
-                    hash_cache.insert(owner_word, h)
+                    hash_cache_insert(elem_mode, owner_word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
                 }
                 vals.push(h)
             }
-            .Eval(v) => {
+            .Eval(v, mode) => {
+                let eff_mode = if mode == .ClojureHasheq && get_jvm_obj(heap, v).is_some() {
+                    HashMode.JavaHash
+                } else {
+                    mode
+                }
                 if v.is_obj() {
-                    if hash_cache.lookup(v.word) is .Some(ch) {
+                    if hash_cache_lookup(eff_mode, v.word, java_cache, hasheq_cache, routing_cache) is .Some(ch) {
                         vals.push(ch)
                         continue
                     }
                     let u = v.as_obj_id().to_u64()
                     if u < heap.objs.len() && heap.objs[u].alive {
                         if heap.objs[u].obj is .BigInt(_) | .Ratio { .. } | .BigDecimal { .. } {
-                            if use_equiv_hash {
+                            if eff_mode != .JavaHash {
                                 let h = jolt.vm.ops.hasheq_ro(heap, v)
-                                hash_cache.insert(v.word, h)
+                                hash_cache_insert(eff_mode, v.word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
                                 vals.push(h)
                                 continue
                             }
                             if jolt.vm.ops.exact_num_from_jval(heap, v) is .Some(en) {
                                 let h = jolt.vm.ops.exact_num_java_hash(en)
-                                hash_cache.insert(v.word, h)
+                                java_cache.insert(v.word, h)
                                 vals.push(h)
                                 continue
                             }
                         }
                     }
                 } else {
-                    if use_equiv_hash {
+                    if eff_mode == .ClojureHasheq {
                         vals.push(jolt.vm.ops.hasheq_ro(heap, v))
                         continue
                     }
@@ -3107,20 +3172,25 @@ priv fn jvm_hash_code_step_with_cache(
                     continue
                 }
                 if v.is_float32() {
-                    vals.push(jolt.vm.intern.hash_float32_bits_java(v.as_float32_bits()))
+                    let fh = match eff_mode {
+                        .JavaHash => jolt.vm.intern.hash_float32_bits_java(v.as_float32_bits())
+                        .ClojureHasheq => jolt.vm.intern.hash_float32(v.as_float32_bits())
+                        .EquivRouting => jolt.vm.intern.hash_float32_as_double(v.as_float32_bits())
+                    }
+                    vals.push(fh)
                     continue
                 }
                 if jolt.vm.ops.double_raw_bits(heap, v) is .Some(bits) {
-                    vals.push(if use_equiv_hash { jolt.vm.ops.hasheq_ro(heap, v) } else { jolt.vm.intern.hash_double_bits_java(bits) })
+                    vals.push(if eff_mode == .JavaHash { jolt.vm.intern.hash_double_bits_java(bits) } else { jolt.vm.intern.hash_double(bits) })
                     continue
                 }
                 if jolt.vm.ops.as_i64_exact(heap, v) is .Some(n) {
-                    vals.push(if use_equiv_hash { jolt.vm.intern.hash_int64(n) } else { java_long_hash(n) })
+                    vals.push(if eff_mode == .JavaHash { java_long_hash(n) } else { jolt.vm.intern.hash_int64(n) })
                     continue
                 }
                 if v.is_string() {
                     let sid = v.as_string_id().to_u64()
-                    let sh = if use_equiv_hash {
+                    let sh = if eff_mode != .JavaHash {
                         jolt.vm.ops.hasheq_ro(heap, v)
                     } else if sid < heap.intern.strings.entries.len() && heap.intern.strings.entries[sid].alive {
                         heap.intern.strings.entries[sid].java_hash
@@ -3130,9 +3200,60 @@ priv fn jvm_hash_code_step_with_cache(
                     vals.push(sh)
                     continue
                 }
+                if v.is_keyword() {
+                    let kid = v.as_keyword_id().to_u64()
+                    let kh = if kid < heap.intern.keywords.entries.len() {
+                        if eff_mode == .JavaHash {
+                            let e = heap.intern.keywords.entries[kid]
+                            jolt.vm.intern.hash_keyword_java(e.ns, e.name)
+                        } else {
+                            heap.intern.keywords.entries[kid].hash
+                        }
+                    } else {
+                        0i32
+                    }
+                    vals.push(kh)
+                    continue
+                }
+                if v.is_sym_spelling() {
+                    let sid = v.as_sym_spelling_id().to_u64()
+                    let sh = if sid < heap.intern.sym_spellings.entries.len() {
+                        if eff_mode == .JavaHash {
+                            let e = heap.intern.sym_spellings.entries[sid]
+                            jolt.vm.intern.hash_symbol_java(e.ns, e.name)
+                        } else {
+                            heap.intern.sym_spellings.entries[sid].hash
+                        }
+                    } else {
+                        0i32
+                    }
+                    vals.push(sh)
+                    continue
+                }
+                if v.is_obj() {
+                    let su = v.as_obj_id().to_u64()
+                    if su < heap.objs.len() && heap.objs[su].alive {
+                        if heap.objs[su].obj is .Symbol { spelling_id, .. } {
+                            let sid = spelling_id.to_u64()
+                            let sh = if sid < heap.intern.sym_spellings.entries.len() {
+                                if eff_mode == .JavaHash {
+                                    let e = heap.intern.sym_spellings.entries[sid]
+                                    jolt.vm.intern.hash_symbol_java(e.ns, e.name)
+                                } else {
+                                    heap.intern.sym_spellings.entries[sid].hash
+                                }
+                            } else {
+                                0i32
+                            }
+                            hash_cache_insert(eff_mode, v.word, sh, mut java_cache, mut hasheq_cache, mut routing_cache)
+                            vals.push(sh)
+                            continue
+                        }
+                    }
+                }
                 if is_on_cycle(heap, store, v, mut known_acyclic) {
                     let ch = cyclic_obj_id_hash(v)
-                    hash_cache.insert(v.word, ch)
+                    hash_cache_insert(eff_mode, v.word, ch, mut java_cache, mut hasheq_cache, mut routing_cache)
                     vals.push(ch)
                     continue
                 }
@@ -3141,11 +3262,11 @@ priv fn jvm_hash_code_step_with_cache(
                     if kind == JVM_KIND_OPTIONAL && pu < store.optionals.len() {
                         let o = store.optionals[pu]
                         if !o.present {
-                            hash_cache.insert(v.word, 0i32)
+                            hash_cache_insert(eff_mode, v.word, 0i32, mut java_cache, mut hasheq_cache, mut routing_cache)
                             vals.push(0i32)
                         } else {
-                            frames.push(.FinishOptional(v.word))
-                            frames.push(.Eval(o.val))
+                            frames.push(.FinishOptional(v.word, eff_mode))
+                            frames.push(.Eval(o.val, .JavaHash))
                         }
                         continue
                     }
@@ -3185,7 +3306,7 @@ priv fn jvm_hash_code_step_with_cache(
                             if heap.objs[u].obj is .Range { is_long, cur_i64, end_i64, step_i64, .. } {
                                 if is_long {
                                     let n = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
-                                    let h = if use_equiv_hash {
+                                    let h = if eff_mode != .JavaHash {
                                         let hs: Vec<i32> = Vec.with_capacity(n)
                                         let x = cur_i64
                                         for _ in 0..n {
@@ -3202,19 +3323,20 @@ priv fn jvm_hash_code_step_with_cache(
                                         }
                                         acc.to_i32()
                                     }
-                                    hash_cache.insert(v.word, h)
+                                    hash_cache_insert(eff_mode, v.word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
                                     vals.push(h)
                                     continue
                                 }
                             }
                         }
                     }
-                    if use_equiv_hash {
+                    if eff_mode != .JavaHash {
                         frames.push(.StepListHasheq {
                             owner_word: v.word
                             cur: seq_cursor_ro_init(heap, store, v)
                             hashes: []
                             pending_val: false
+                            elem_mode: eff_mode
                         })
                     } else {
                         frames.push(.StepList {
@@ -3227,27 +3349,27 @@ priv fn jvm_hash_code_step_with_cache(
                     continue
                 }
                 if cls == 2u8 {
-                    if use_equiv_hash {
-                        frames.push(.FinishMapHasheq(vals.len(), v.word))
+                    if eff_mode != .JavaHash {
+                        frames.push(.FinishMapHasheq(vals.len(), v.word, eff_mode))
                     } else {
                         frames.push(.FinishMap(vals.len(), v.word))
                     }
                     let entries = collect_map_entries_any_with_types(heap, store, types, v)
                     for pair in entries {
-                        frames.push(.Eval(pair.1))
-                        frames.push(.Eval(pair.0))
+                        frames.push(.Eval(pair.1, eff_mode))
+                        frames.push(.Eval(pair.0, eff_mode))
                     }
                     continue
                 }
                 if cls == 3u8 {
-                    if use_equiv_hash {
-                        frames.push(.FinishSetHasheq(vals.len(), v.word))
+                    if eff_mode != .JavaHash {
+                        frames.push(.FinishSetHasheq(vals.len(), v.word, eff_mode))
                     } else {
                         frames.push(.FinishSet(vals.len(), v.word))
                     }
                     let items = collect_set_items_any(heap, store, v)
                     for item in items {
-                        frames.push(.Eval(item))
+                        frames.push(.Eval(item, eff_mode))
                     }
                     continue
                 }
@@ -3255,28 +3377,28 @@ priv fn jvm_hash_code_step_with_cache(
                     let u = v.as_obj_id().to_u64()
                     if u < heap.objs.len() && heap.objs[u].alive {
                         if heap.objs[u].obj is .RecordInstance { type_id, fields, ext_map, .. } {
-                            if !use_equiv_hash && type_id.to_u64() < types.len() {
+                            if eff_mode == .JavaHash && type_id.to_u64() < types.len() {
                                 frames.push(.FinishMap(vals.len(), v.word))
                                 let entries = collect_map_entries_any_with_types(heap, store, types, v)
                                 for pair in entries {
-                                    frames.push(.Eval(pair.1))
-                                    frames.push(.Eval(pair.0))
+                                    frames.push(.Eval(pair.1, .JavaHash))
+                                    frames.push(.Eval(pair.0, .JavaHash))
                                 }
                                 continue
                             }
                             let has_ext = !(ext_map.is_nil() || (jolt.vm.ops.is_map_val(heap, ext_map) && jolt.vm.ops.map_count(heap, ext_map) == 0u32))
-                            if use_equiv_hash {
-                                frames.push(.FinishRecordHasheq { base: vals.len(), type_id, has_ext, owner_word: v.word })
+                            if eff_mode != .JavaHash {
+                                frames.push(.FinishRecordHasheq { base: vals.len(), type_id, has_ext, owner_word: v.word, elem_mode: eff_mode })
                             } else {
                                 frames.push(.FinishRecord { base: vals.len(), type_id, has_ext, owner_word: v.word })
                             }
                             if has_ext {
-                                frames.push(.Eval(ext_map))
+                                frames.push(.Eval(ext_map, eff_mode))
                             }
                             let i = fields.len()
                             while i > 0 {
                                 i -= 1
-                                frames.push(.Eval(fields[i]))
+                                frames.push(.Eval(fields[i], eff_mode))
                             }
                             continue
                         }
@@ -3284,7 +3406,7 @@ priv fn jvm_hash_code_step_with_cache(
                 }
                 let h = jolt.vm.ops.hasheq_ro(heap, v)
                 if v.is_obj() {
-                    hash_cache.insert(v.word, h)
+                    hash_cache_insert(eff_mode, v.word, h, mut java_cache, mut hasheq_cache, mut routing_cache)
                 }
                 vals.push(h)
             }
@@ -3304,8 +3426,10 @@ pub fn jvm_hash_code_step_with_types(
     v: jolt.vm.value.JVal
 ) -> JvmHashStep {
     let known_acyclic: Set<u64> = Set.new()
-    let hash_cache: Map<u64, i32> = Map.new()
-    jvm_hash_code_step_with_cache(heap, store, types, v, false, mut known_acyclic, mut hash_cache)
+    let java_cache: Map<u64, i32> = Map.new()
+    let hasheq_cache: Map<u64, i32> = Map.new()
+    let routing_cache: Map<u64, i32> = Map.new()
+    jvm_hash_code_step_with_cache(heap, store, types, v, .JavaHash, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
 }
 
 pub fn jvm_hasheq_step_with_types(
@@ -3315,8 +3439,10 @@ pub fn jvm_hasheq_step_with_types(
     v: jolt.vm.value.JVal
 ) -> JvmHashStep {
     let known_acyclic: Set<u64> = Set.new()
-    let hash_cache: Map<u64, i32> = Map.new()
-    jvm_hash_code_step_with_cache(heap, store, types, v, true, mut known_acyclic, mut hash_cache)
+    let java_cache: Map<u64, i32> = Map.new()
+    let hasheq_cache: Map<u64, i32> = Map.new()
+    let routing_cache: Map<u64, i32> = Map.new()
+    jvm_hash_code_step_with_cache(heap, store, types, v, .ClojureHasheq, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
 }
 
 pub fn jvm_hash_code(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> i32 {
@@ -3355,7 +3481,7 @@ pub fn collect_map_entries_any_with_types(
         if kind == JVM_KIND_LINKED_HASH_MAP && pu < store.linked_hash_maps.len() {
             let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(store.linked_hash_maps[pu].entries.len())
             for pair in store.linked_hash_maps[pu].entries {
-                out.push(pair)
+                out.push((pair.key, pair.val))
             }
             return move out
         }
@@ -3480,8 +3606,9 @@ priv fn jvm_obj_equals_step_with_cache(
     b0: jolt.vm.value.JVal,
     mode0: bool,
     mut known_acyclic: Set<u64>,
-    mut hash_cache: Map<u64, i32>,
-    mut hasheq_cache: Map<u64, i32>
+    mut java_cache: Map<u64, i32>,
+    mut hasheq_cache: Map<u64, i32>,
+    mut routing_cache: Map<u64, i32>
 ) -> JvmEqStep {
     let cur_work: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal, bool)> = [(a0, b0, mode0)]
     let conts: Vec<EqCont> = []
@@ -3570,13 +3697,10 @@ priv fn jvm_obj_equals_step_with_cache(
                             continue
                         }
                         let key_mode = eff_mode && jolt.vm.ops.is_map_val(heap, a) && jolt.vm.ops.is_map_val(heap, b)
+                        let hmode = if key_mode { HashMode.EquivRouting } else { HashMode.JavaHash }
                         let ha: Vec<i32> = Vec.with_capacity(ea.len())
                         for pair in ea {
-                            let hstep = if key_mode {
-                                jvm_hash_code_step_with_cache(heap, store, types, pair.0, true, mut known_acyclic, mut hasheq_cache)
-                            } else {
-                                jvm_hash_code_step_with_cache(heap, store, types, pair.0, false, mut known_acyclic, mut hash_cache)
-                            }
+                            let hstep = jvm_hash_code_step_with_cache(heap, store, types, pair.0, hmode, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
                             match hstep {
                                 .Done(h) => ha.push(h)
                                 .NeedRealize(lz) => return .NeedRealize(lz)
@@ -3585,11 +3709,7 @@ priv fn jvm_obj_equals_step_with_cache(
                         }
                         let hb: Vec<i32> = Vec.with_capacity(eb.len())
                         for pair in eb {
-                            let hstep = if key_mode {
-                                jvm_hash_code_step_with_cache(heap, store, types, pair.0, true, mut known_acyclic, mut hasheq_cache)
-                            } else {
-                                jvm_hash_code_step_with_cache(heap, store, types, pair.0, false, mut known_acyclic, mut hash_cache)
-                            }
+                            let hstep = jvm_hash_code_step_with_cache(heap, store, types, pair.0, hmode, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
                             match hstep {
                                 .Done(h) => hb.push(h)
                                 .NeedRealize(lz) => return .NeedRealize(lz)
@@ -3649,13 +3769,10 @@ priv fn jvm_obj_equals_step_with_cache(
                             continue
                         }
                         let item_mode = eff_mode
+                        let hmode = if item_mode { HashMode.EquivRouting } else { HashMode.JavaHash }
                         let ha: Vec<i32> = Vec.with_capacity(ia.len())
                         for it in ia {
-                            let hstep = if item_mode {
-                                jvm_hash_code_step_with_cache(heap, store, types, it, true, mut known_acyclic, mut hasheq_cache)
-                            } else {
-                                jvm_hash_code_step_with_cache(heap, store, types, it, false, mut known_acyclic, mut hash_cache)
-                            }
+                            let hstep = jvm_hash_code_step_with_cache(heap, store, types, it, hmode, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
                             match hstep {
                                 .Done(h) => ha.push(h)
                                 .NeedRealize(lz) => return .NeedRealize(lz)
@@ -3664,11 +3781,7 @@ priv fn jvm_obj_equals_step_with_cache(
                         }
                         let hb: Vec<i32> = Vec.with_capacity(ib.len())
                         for it in ib {
-                            let hstep = if item_mode {
-                                jvm_hash_code_step_with_cache(heap, store, types, it, true, mut known_acyclic, mut hasheq_cache)
-                            } else {
-                                jvm_hash_code_step_with_cache(heap, store, types, it, false, mut known_acyclic, mut hash_cache)
-                            }
+                            let hstep = jvm_hash_code_step_with_cache(heap, store, types, it, hmode, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
                             match hstep {
                                 .Done(h) => hb.push(h)
                                 .NeedRealize(lz) => return .NeedRealize(lz)
@@ -4104,9 +4217,10 @@ pub fn jvm_obj_equals_step_with_types(
         return .True
     }
     let known_acyclic: Set<u64> = Set.new()
-    let hash_cache: Map<u64, i32> = Map.new()
+    let java_cache: Map<u64, i32> = Map.new()
     let hasheq_cache: Map<u64, i32> = Map.new()
-    jvm_obj_equals_step_with_cache(heap, store, types, a, b, false, mut known_acyclic, mut hash_cache, mut hasheq_cache)
+    let routing_cache: Map<u64, i32> = Map.new()
+    jvm_obj_equals_step_with_cache(heap, store, types, a, b, false, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
 }
 
 pub fn jvm_equiv_step(
@@ -4133,9 +4247,10 @@ pub fn jvm_equiv_step_with_types(
         return .True
     }
     let known_acyclic: Set<u64> = Set.new()
-    let hash_cache: Map<u64, i32> = Map.new()
+    let java_cache: Map<u64, i32> = Map.new()
     let hasheq_cache: Map<u64, i32> = Map.new()
-    jvm_obj_equals_step_with_cache(heap, store, types, a, b, mode, mut known_acyclic, mut hash_cache, mut hasheq_cache)
+    let routing_cache: Map<u64, i32> = Map.new()
+    jvm_obj_equals_step_with_cache(heap, store, types, a, b, mode, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
 }
 
 pub fn jvm_obj_equals(heap: jolt.vm.heap.Heap, store: JvmStore, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
@@ -4402,8 +4517,8 @@ pub fn jval_to_display_str(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
         if kind == JVM_KIND_LINKED_HASH_MAP && u < store.linked_hash_maps.len() {
             let parts: Vec<str> = []
             for pair in store.linked_hash_maps[u].entries {
-                let ks = jval_to_display_str(heap, store, pair.0)
-                let vs = jval_to_display_str(heap, store, pair.1)
+                let ks = jval_to_display_str(heap, store, pair.key)
+                let vs = jval_to_display_str(heap, store, pair.val)
                 parts.push("$ks=$vs")
             }
             let body = std.text.join(parts, ", ")
@@ -6878,6 +6993,7 @@ pub fn hash_map_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm
     store.hash_maps.push(JvmHashMapData {
         buckets: make_empty_map_buckets(16)
         count: 0u32
+        table_allocated: false
     })
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_HASH_MAP, JVM_KIND_HASH_MAP, pidx)
 }
@@ -6898,7 +7014,7 @@ pub fn hash_map_rehash(mut hm: JvmHashMapData) {
     for bucket in hm.buckets {
         for entry in bucket {
             let bidx = bucket_index(entry.hash, new_cap)
-            next[bidx].push(JvmMapEntry { hash: entry.hash, key: entry.key, val: entry.val })
+            next[bidx].push(JvmMapEntry { hash: entry.hash, key: entry.key, val: entry.val, entry_id: entry.entry_id })
         }
     }
     hm.buckets = move next
@@ -6906,6 +7022,7 @@ pub fn hash_map_rehash(mut hm: JvmHashMapData) {
 
 pub fn hash_map_put(heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jolt.vm.value.JVal, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = hash_map_get_idx(heap, store, hm_val)?
+    store.hash_maps[u].table_allocated = true
     let h = jvm_hash_code(heap, store, key)
     let nb = store.hash_maps[u].buckets.len()
     let bidx = bucket_index(h, nb)
@@ -6924,7 +7041,8 @@ pub fn hash_map_put(heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jolt.v
         store.hash_maps[u].buckets[bidx][pos].val = val
         return .Ok(prev)
     }
-    store.hash_maps[u].buckets[bidx].push(JvmMapEntry { hash: h, key, val })
+    let eid = next_jvm_entry_id(mut store)
+    store.hash_maps[u].buckets[bidx].push(JvmMapEntry { hash: h, key, val, entry_id: eid })
     store.hash_maps[u].count += 1u32
     if store.hash_maps[u].count.to_u64() * 4 >= nb * 3 {
         hash_map_rehash(mut store.hash_maps[u])
@@ -6979,7 +7097,7 @@ pub fn hash_map_remove(heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jol
     while j < store.hash_maps[u].buckets[bidx].len() {
         if j != pos {
             let e = store.hash_maps[u].buckets[bidx][j]
-            next_bucket.push(JvmMapEntry { hash: e.hash, key: e.key, val: e.val })
+            next_bucket.push(JvmMapEntry { hash: e.hash, key: e.key, val: e.val, entry_id: e.entry_id })
         }
         j += 1
     }
@@ -7038,6 +7156,7 @@ pub fn hash_set_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm
     store.hash_sets.push(JvmHashSetData {
         buckets: make_empty_set_buckets(16)
         count: 0u32
+        table_allocated: false
     })
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_HASH_SET, JVM_KIND_HASH_SET, pidx)
 }
@@ -7058,7 +7177,7 @@ pub fn hash_set_rehash(mut hs: JvmHashSetData) {
     for bucket in hs.buckets {
         for entry in bucket {
             let bidx = bucket_index(entry.hash, new_cap)
-            next[bidx].push(JvmSetEntry { hash: entry.hash, item: entry.item })
+            next[bidx].push(JvmSetEntry { hash: entry.hash, item: entry.item, entry_id: entry.entry_id })
         }
     }
     hs.buckets = move next
@@ -7066,6 +7185,7 @@ pub fn hash_set_rehash(mut hs: JvmHashSetData) {
 
 pub fn hash_set_add(heap: jolt.vm.heap.Heap, mut store: JvmStore, hs_val: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = hash_set_get_idx(heap, store, hs_val)?
+    store.hash_sets[u].table_allocated = true
     let h = jvm_hash_code(heap, store, item)
     let nb = store.hash_sets[u].buckets.len()
     let bidx = bucket_index(h, nb)
@@ -7074,7 +7194,8 @@ pub fn hash_set_add(heap: jolt.vm.heap.Heap, mut store: JvmStore, hs_val: jolt.v
             return .Ok(jolt.vm.value.JVal.false_val())
         }
     }
-    store.hash_sets[u].buckets[bidx].push(JvmSetEntry { hash: h, item })
+    let eid = next_jvm_entry_id(mut store)
+    store.hash_sets[u].buckets[bidx].push(JvmSetEntry { hash: h, item, entry_id: eid })
     store.hash_sets[u].count += 1u32
     if store.hash_sets[u].count.to_u64() * 4 >= nb * 3 {
         hash_set_rehash(mut store.hash_sets[u])
@@ -7116,7 +7237,7 @@ pub fn hash_set_remove(heap: jolt.vm.heap.Heap, mut store: JvmStore, hs_val: jol
     while j < store.hash_sets[u].buckets[bidx].len() {
         if j != pos {
             let e = store.hash_sets[u].buckets[bidx][j]
-            next_bucket.push(JvmSetEntry { hash: e.hash, item: e.item })
+            next_bucket.push(JvmSetEntry { hash: e.hash, item: e.item, entry_id: e.entry_id })
         }
         j += 1
     }

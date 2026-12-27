@@ -1408,7 +1408,7 @@ priv fn map_to_entries(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmS
         }
         if k == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP {
             let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
-            for pair in store.linked_hash_maps[u].entries { out.push(pair) }
+            for pair in store.linked_hash_maps[u].entries { out.push((pair.key, pair.val)) }
             return .Ok(move out)
         }
         if k == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_MAP {
@@ -2093,18 +2093,23 @@ pub fn dispatch_linked_list_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.
 
 pub fn linked_hash_map_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     let access_order = if args.len() == 3 { jolt.vm.value.is_truthy(args[2]) } else { false }
-    let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    let entries: Vec<jolt.rt.jvm_nio_util.JvmLhmEntry> = []
     if args.len() == 1 && jolt.vm.ops.as_i64_exact(heap, args[0]).is_none() {
-        entries = map_to_entries(heap, store, args[0])?
+        let pairs = map_to_entries(heap, store, args[0])?
+        for (k, v) in pairs {
+            let eid = jolt.rt.jvm_nio_util.next_jvm_entry_id(mut store)
+            entries.push(jolt.rt.jvm_nio_util.JvmLhmEntry { key: k, val: v, entry_id: eid })
+        }
     }
+    let table_allocated = !entries.is_empty()
     let p = store.linked_hash_maps.len().to_u32()
-    store.linked_hash_maps.push(jolt.rt.jvm_nio_util.LinkedHashMapData { entries, access_order })
+    store.linked_hash_maps.push(jolt.rt.jvm_nio_util.LinkedHashMapData { entries, access_order, table_allocated })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_LINKED_HASH_MAP, jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP, p))
 }
 
 priv fn lhm_find_idx(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, u: u64, key: jolt.vm.value.JVal) -> i64 {
     for i in 0..store.linked_hash_maps[u].entries.len() {
-        if jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, store.linked_hash_maps[u].entries[i].0, key) {
+        if jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, store.linked_hash_maps[u].entries[i].key, key) {
             return i.to_i64()
         }
     }
@@ -2114,41 +2119,48 @@ priv fn lhm_find_idx(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmSto
 priv fn lhm_move_to_tail(mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64, idx: u64) {
     let n = store.linked_hash_maps[u].entries.len()
     if idx + 1 >= n { return }
-    let pair = store.linked_hash_maps[u].entries[idx]
+    let entry = store.linked_hash_maps[u].entries[idx]
     let i = idx
     while i + 1 < n {
         store.linked_hash_maps[u].entries[i] = store.linked_hash_maps[u].entries[i + 1]
         i += 1
     }
-    store.linked_hash_maps[u].entries[n - 1] = pair
+    store.linked_hash_maps[u].entries[n - 1] = entry
 }
 
 pub fn dispatch_linked_hash_map_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     let u = pidx.to_u64()
     if method == "put" && args.len() == 2 {
+        store.linked_hash_maps[u].table_allocated = true
         let idx = lhm_find_idx(heap, store, u, args[0])
         if idx >= 0 {
-            let prev = store.linked_hash_maps[u].entries[idx.to_u64()].1
-            store.linked_hash_maps[u].entries[idx.to_u64()].1 = args[1]
+            let prev = store.linked_hash_maps[u].entries[idx.to_u64()].val
+            store.linked_hash_maps[u].entries[idx.to_u64()].val = args[1]
             if store.linked_hash_maps[u].access_order { lhm_move_to_tail(mut store, u, idx.to_u64()) }
             return .Ok(prev)
         }
-        store.linked_hash_maps[u].entries.push((args[0], args[1]))
+        let eid = jolt.rt.jvm_nio_util.next_jvm_entry_id(mut store)
+        store.linked_hash_maps[u].entries.push(jolt.rt.jvm_nio_util.JvmLhmEntry { key: args[0], val: args[1], entry_id: eid })
         return .Ok(jolt.vm.value.JVal.nil())
     }
     if (method == "get" || method == "getOrDefault") && (args.len() == 1 || args.len() == 2) {
+        if !store.linked_hash_maps[u].table_allocated {
+            return if args.len() == 2 { .Ok(args[1]) } else { .Ok(jolt.vm.value.JVal.nil()) }
+        }
         let idx = lhm_find_idx(heap, store, u, args[0])
         if idx >= 0 {
-            let val = store.linked_hash_maps[u].entries[idx.to_u64()].1
+            let val = store.linked_hash_maps[u].entries[idx.to_u64()].val
             if store.linked_hash_maps[u].access_order { lhm_move_to_tail(mut store, u, idx.to_u64()) }
             return .Ok(val)
         }
         return if args.len() == 2 { .Ok(args[1]) } else { .Ok(jolt.vm.value.JVal.nil()) }
     }
     if method == "putFirst" && args.len() == 2 {
+        store.linked_hash_maps[u].table_allocated = true
         let idx = lhm_find_idx(heap, store, u, args[0])
-        let prev = if idx >= 0 { store.linked_hash_maps[u].entries[idx.to_u64()].1 } else { jolt.vm.value.JVal.nil() }
-        let next_e: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = [(args[0], args[1])]
+        let prev = if idx >= 0 { store.linked_hash_maps[u].entries[idx.to_u64()].val } else { jolt.vm.value.JVal.nil() }
+        let eid = if idx >= 0 { store.linked_hash_maps[u].entries[idx.to_u64()].entry_id } else { jolt.rt.jvm_nio_util.next_jvm_entry_id(mut store) }
+        let next_e: Vec<jolt.rt.jvm_nio_util.JvmLhmEntry> = [jolt.rt.jvm_nio_util.JvmLhmEntry { key: args[0], val: args[1], entry_id: eid }]
         for i in 0..store.linked_hash_maps[u].entries.len() {
             if i.to_i64() != idx { next_e.push(store.linked_hash_maps[u].entries[i]) }
         }
@@ -2156,73 +2168,78 @@ pub fn dispatch_linked_hash_map_method(mut heap: jolt.vm.heap.Heap, mut store: j
         return .Ok(prev)
     }
     if method == "putLast" && args.len() == 2 {
+        store.linked_hash_maps[u].table_allocated = true
         let idx = lhm_find_idx(heap, store, u, args[0])
-        let prev = if idx >= 0 { store.linked_hash_maps[u].entries[idx.to_u64()].1 } else { jolt.vm.value.JVal.nil() }
-        let next_e: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+        let prev = if idx >= 0 { store.linked_hash_maps[u].entries[idx.to_u64()].val } else { jolt.vm.value.JVal.nil() }
+        let eid = if idx >= 0 { store.linked_hash_maps[u].entries[idx.to_u64()].entry_id } else { jolt.rt.jvm_nio_util.next_jvm_entry_id(mut store) }
+        let next_e: Vec<jolt.rt.jvm_nio_util.JvmLhmEntry> = []
         for i in 0..store.linked_hash_maps[u].entries.len() {
             if i.to_i64() != idx { next_e.push(store.linked_hash_maps[u].entries[i]) }
         }
-        next_e.push((args[0], args[1]))
+        next_e.push(jolt.rt.jvm_nio_util.JvmLhmEntry { key: args[0], val: args[1], entry_id: eid })
         store.linked_hash_maps[u].entries = move next_e
         return .Ok(prev)
     }
     if method == "firstEntry" && args.is_empty() {
         if store.linked_hash_maps[u].entries.is_empty() { return .Ok(jolt.vm.value.JVal.nil()) }
-        let (k, v) = store.linked_hash_maps[u].entries[0]
-        return .Ok(make_entry(mut heap, k, v))
+        let e = store.linked_hash_maps[u].entries[0]
+        return .Ok(make_entry(mut heap, e.key, e.val))
     }
     if method == "lastEntry" && args.is_empty() {
         let n = store.linked_hash_maps[u].entries.len()
         if n == 0 { return .Ok(jolt.vm.value.JVal.nil()) }
-        let (k, v) = store.linked_hash_maps[u].entries[n - 1]
-        return .Ok(make_entry(mut heap, k, v))
+        let e = store.linked_hash_maps[u].entries[n - 1]
+        return .Ok(make_entry(mut heap, e.key, e.val))
     }
     if method == "pollFirstEntry" && args.is_empty() {
         if store.linked_hash_maps[u].entries.is_empty() { return .Ok(jolt.vm.value.JVal.nil()) }
-        let (k, v) = store.linked_hash_maps[u].entries[0]
-        let rest: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+        let e = store.linked_hash_maps[u].entries[0]
+        let rest: Vec<jolt.rt.jvm_nio_util.JvmLhmEntry> = []
         for i in 1..store.linked_hash_maps[u].entries.len() { rest.push(store.linked_hash_maps[u].entries[i]) }
         store.linked_hash_maps[u].entries = move rest
-        return .Ok(make_entry(mut heap, k, v))
+        return .Ok(make_entry(mut heap, e.key, e.val))
     }
     if method == "pollLastEntry" && args.is_empty() {
         let n = store.linked_hash_maps[u].entries.len()
         if n == 0 { return .Ok(jolt.vm.value.JVal.nil()) }
-        let (k, v) = store.linked_hash_maps[u].entries[n - 1]
+        let e = store.linked_hash_maps[u].entries[n - 1]
         store.linked_hash_maps[u].entries.truncate(n - 1)
-        return .Ok(make_entry(mut heap, k, v))
+        return .Ok(make_entry(mut heap, e.key, e.val))
     }
     if method == "reversed" && args.is_empty() {
-        let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+        let entries: Vec<jolt.rt.jvm_nio_util.JvmLhmEntry> = []
         let i = store.linked_hash_maps[u].entries.len()
         while i > 0 {
             i -= 1
-            entries.push(store.linked_hash_maps[u].entries[i])
+            let e = store.linked_hash_maps[u].entries[i]
+            let eid = jolt.rt.jvm_nio_util.next_jvm_entry_id(mut store)
+            entries.push(jolt.rt.jvm_nio_util.JvmLhmEntry { key: e.key, val: e.val, entry_id: eid })
         }
+        let table_allocated = !entries.is_empty()
         let p = store.linked_hash_maps.len().to_u32()
-        store.linked_hash_maps.push(jolt.rt.jvm_nio_util.LinkedHashMapData { entries, access_order: false })
+        store.linked_hash_maps.push(jolt.rt.jvm_nio_util.LinkedHashMapData { entries, access_order: false, table_allocated })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_LINKED_HASH_MAP, jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP, p))
     }
     if (method == "keySet" || method == "sequencedKeySet") && args.is_empty() {
         let items: Vec<jolt.vm.value.JVal> = []
-        for (k, _) in store.linked_hash_maps[u].entries { items.push(k) }
+        for e in store.linked_hash_maps[u].entries { items.push(e.key) }
         return .Ok(jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, items))
     }
     if (method == "values" || method == "sequencedValues") && args.is_empty() {
         let items: Vec<jolt.vm.value.JVal> = []
-        for (_, v) in store.linked_hash_maps[u].entries { items.push(v) }
+        for e in store.linked_hash_maps[u].entries { items.push(e.val) }
         return .Ok(jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, items))
     }
     if (method == "entrySet" || method == "sequencedEntrySet") && args.is_empty() {
         let items: Vec<jolt.vm.value.JVal> = []
-        for (k, v) in store.linked_hash_maps[u].entries { items.push(make_entry(mut heap, k, v)) }
+        for e in store.linked_hash_maps[u].entries { items.push(make_entry(mut heap, e.key, e.val)) }
         return .Ok(jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, items))
     }
     if method == "remove" && args.len() == 1 {
         let idx = lhm_find_idx(heap, store, u, args[0])
         if idx < 0 { return .Ok(jolt.vm.value.JVal.nil()) }
-        let prev = store.linked_hash_maps[u].entries[idx.to_u64()].1
-        let next_e: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+        let prev = store.linked_hash_maps[u].entries[idx.to_u64()].val
+        let next_e: Vec<jolt.rt.jvm_nio_util.JvmLhmEntry> = []
         for i in 0..store.linked_hash_maps[u].entries.len() {
             if i.to_i64() != idx { next_e.push(store.linked_hash_maps[u].entries[i]) }
         }
@@ -2230,6 +2247,9 @@ pub fn dispatch_linked_hash_map_method(mut heap: jolt.vm.heap.Heap, mut store: j
         return .Ok(prev)
     }
     if method == "containsKey" && args.len() == 1 {
+        if !store.linked_hash_maps[u].table_allocated {
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
         return .Ok(jolt.vm.value.JVal.bool_val(lhm_find_idx(heap, store, u, args[0]) >= 0))
     }
     if method == "size" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(store.linked_hash_maps[u].entries.len().to_i64())) }
@@ -2242,10 +2262,10 @@ pub fn dispatch_linked_hash_map_method(mut heap: jolt.vm.heap.Heap, mut store: j
         let out = "{"
         for i in 0..store.linked_hash_maps[u].entries.len() {
             if i > 0 { out.push(", ") }
-            let (k, v) = store.linked_hash_maps[u].entries[i]
-            out.push(jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, k))
+            let e = store.linked_hash_maps[u].entries[i]
+            out.push(jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, e.key))
             out.push("=")
-            out.push(jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, v))
+            out.push(jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, e.val))
         }
         out.push("}")
         return .Ok(jolt.vm.heap.alloc_string(mut heap, out))

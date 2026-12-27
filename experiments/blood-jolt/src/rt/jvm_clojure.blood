@@ -310,7 +310,9 @@ pub fn dispatch_symbol_method(mut heap: jolt.vm.heap.Heap, recv: jolt.vm.value.J
         return .Ok(jolt.vm.heap.alloc_string(mut heap, full_s))
     }
     if method == "hashCode" && args.is_empty() {
-        return .Ok(jolt.vm.value.JVal.fixnum(h.to_i64()))
+        let _ = h
+        let jh = jolt.vm.intern.hash_symbol_java(ns_opt, name_s)
+        return .Ok(jolt.vm.value.JVal.fixnum(jh.to_i64()))
     }
     if method == "equals" && args.len() == 1 {
         return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.equiv(heap, recv, args[0])))
@@ -441,7 +443,9 @@ pub fn dispatch_keyword_method(mut heap: jolt.vm.heap.Heap, recv: jolt.vm.value.
         return .Ok(jolt.vm.heap.alloc_string(mut heap, ":$full_s"))
     }
     if method == "hashCode" && args.is_empty() {
-        return .Ok(jolt.vm.value.JVal.fixnum(h.to_i64()))
+        let _ = h
+        let jh = jolt.vm.intern.hash_keyword_java(ns_opt, name_s)
+        return .Ok(jolt.vm.value.JVal.fixnum(jh.to_i64()))
     }
     if method == "equals" && args.len() == 1 {
         return .Ok(jolt.vm.value.JVal.bool_val(recv.word == args[0].word))
@@ -1134,6 +1138,11 @@ pub fn dispatch_coll_method(mut heap: jolt.vm.heap.Heap, recv: jolt.vm.value.JVa
         return .Err("UnsupportedOperationException: without")
     }
     if method == "nth" && (args.len() == 1 || args.len() == 2) {
+        let is_indexed = jolt.vm.ops.is_vector_or_subvec(heap, recv)
+            || (recv.is_obj() && heap.objs[recv.as_obj_id().to_u64()].obj is .MapEntry { .. })
+        if !is_indexed {
+            return .Err("NoSuchMethodError: coll.nth")
+        }
         let idx = arg_i64(heap, args[0])?
         if idx < 0 {
             return if args.len() == 2 { .Ok(args[1]) } else { .Err("IndexOutOfBoundsException") }

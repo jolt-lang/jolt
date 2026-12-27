@@ -212,6 +212,19 @@ pub fn hash_keyword(ns: Option<str>, name: str) -> i32 {
     (hash_symbol(ns, name).to_u32() + GOLDEN_RATIO).to_i32()
 }
 
+pub fn hash_symbol_java(ns: Option<str>, name: str) -> i32 {
+    let ns_hash = match ns {
+        .Some(ns_s) => hash_utf8_as_utf16_java(ns_s)
+        .None => 0
+    }
+    hash_combine(hash_utf8_as_utf16_java(name), ns_hash)
+}
+
+@overflow(wrap)
+pub fn hash_keyword_java(ns: Option<str>, name: str) -> i32 {
+    (hash_symbol_java(ns, name).to_u32() + GOLDEN_RATIO).to_i32()
+}
+
 @overflow(wrap)
 pub fn hash_double_bits_java(bits: u64) -> i32 {
     let cbits = jolt.vm.value.double_to_canonical_long_bits(bits).to_u64()

@@ -357,6 +357,8 @@ pub fn record_to_entries(mut heap: jolt.vm.heap.Heap, env: jolt.vm.var_ns.VmEnv,
 pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
     let out: Vec<jolt.vm.value.JVal> = []
     let cur = v
+    let tortoise = v
+    let advance_t = false
     let guard: u64 = 0
     while guard < 1_000_000 {
         guard += 1
@@ -383,14 +385,17 @@ pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jol
             .EmptyList { .. } => break
             .List { first, rest, .. } => {
                 out.push(first)
+                if rest.word == cur.word { break }
                 cur = rest
             }
             .Cons { first, more, .. } => {
                 out.push(first)
+                if more.word == cur.word { break }
                 cur = more
             }
             .LazySeq { seq_val, realized, .. } => {
                 if realized {
+                    if seq_val.word == cur.word { break }
                     cur = seq_val
                 } else {
                     break
@@ -438,6 +443,7 @@ pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jol
                 for i in offset.to_u64()..chunk.len() {
                     out.push(chunk[i])
                 }
+                if more.word == cur.word { break }
                 cur = more
             }
             .StringSeq { str_val, idx } => {
@@ -476,6 +482,15 @@ pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jol
                 break
             }
             _ => break
+        }
+        if advance_t {
+            if jolt.vm.ops.spine_step_ro(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word {
+            break
         }
     }
     move out
@@ -559,6 +574,7 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
         .Cons { first, more, .. } => {
             .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [first, more]))
         }
+        .LazySeq { .. } => .Ok(nil_v)
         .Vector { count, .. } => {
             if count == 0u32 { return .Ok(nil_v) }
             let f = jolt.vm.ops.vec_nth(vm.heap, v, 0u32).ok() ?? nil_v

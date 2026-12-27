@@ -2487,6 +2487,8 @@ priv fn range_nonlong_to_elems(heap: jolt.vm.heap.Heap, start: jolt.vm.value.JVa
 pub fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqElem> {
     let out: Vec<SeqElem> = []
     let cur = v
+    let tortoise = v
+    let advance_t = false
     loop {
         if cur.is_nil() {
             break
@@ -2512,14 +2514,16 @@ pub fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqEl
             .EmptyList { .. } => break
             .List { first, rest, .. } => {
                 out.push(.Val(first))
+                if rest.word == cur.word { break }
                 cur = rest
             }
             .Cons { first, more, .. } => {
                 out.push(.Val(first))
+                if more.word == cur.word { break }
                 cur = more
             }
             .LazySeq { seq_val, realized, .. } => {
-                if !realized {
+                if !realized || seq_val.word == cur.word {
                     break
                 }
                 cur = seq_val
@@ -2530,6 +2534,7 @@ pub fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqEl
                     out.push(.Val(chunk[i]))
                     i += 1
                 }
+                if more.word == cur.word { break }
                 cur = more
             }
             .StringSeq { str_val, idx } => {
@@ -2608,6 +2613,15 @@ pub fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqEl
                 break
             }
             _ => break
+        }
+        if advance_t {
+            if spine_step_ro(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word {
+            break
         }
     }
     move out
@@ -3035,6 +3049,36 @@ pub fn exact_num_hasheq(a: ExactNum) -> i32 {
     }
 }
 
+pub fn exact_num_equiv_routing_hash(a: ExactNum) -> i32 {
+    match a {
+        .Float32(bits) => jolt.vm.intern.hash_float32_as_double(bits)
+        other => exact_num_hasheq(other)
+    }
+}
+
+priv fn lazy_step_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if !v.is_obj() { return .None }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    match heap.objs[u].obj {
+        .LazySeq { seq_val, realized, .. } => if realized { .Some(seq_val) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn spine_step_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if !v.is_obj() { return .None }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    match heap.objs[u].obj {
+        .LazySeq { seq_val, realized, .. } => if realized { .Some(seq_val) } else { .None }
+        .List { rest, .. } => .Some(rest)
+        .Cons { more, .. } => .Some(more)
+        .ChunkedSeq { more, .. } => .Some(more)
+        _ => .None
+    }
+}
+
 pub fn exact_num_step_dir(step: ExactNum) -> i32 {
     match exact_num_cmp_opt(step, .Long(0)) {
         .Some(d) => d
@@ -3087,8 +3131,42 @@ priv fn range_count_u32(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
     }
 }
 
+priv fn range_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u32, str> {
+    let u = v.as_obj_id().to_u64()
+    match heap.objs[u].obj {
+        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
+            if is_long {
+                .Ok(range_long_count(cur_i64, end_i64, step_i64).to_u32())
+            } else {
+                if end.is_nil() || range_is_empty(heap, v) {
+                    return .Ok(0u32)
+                }
+                let .Some(cur) = exact_num_from_jval(heap, start) else { return .Ok(0u32) }
+                let .Some(end_n) = exact_num_from_jval(heap, end) else { return .Ok(0u32) }
+                let .Some(step_n) = exact_num_from_jval(heap, step) else { return .Ok(0u32) }
+                let sdir = exact_num_step_dir(step_n)
+                if sdir == 0 {
+                    return .Ok(0u32)
+                }
+                let cnt: u32 = 0u32
+                while exact_num_in_bounds(cur, .Some(exact_num_clone(end_n)), sdir) {
+                    cnt += 1u32
+                    match exact_num_add(cur, exact_num_clone(step_n)) {
+                        .Ok(nxt) => { cur = move nxt }
+                        .Err(e) => return .Err(move e)
+                    }
+                }
+                .Ok(cnt)
+            }
+        }
+        _ => .Ok(0u32)
+    }
+}
+
 pub fn seq_first(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     let cur = v
+    let tortoise = v
+    let advance_t = false
     loop {
         if cur.is_nil() {
             return jolt.vm.value.JVal.nil()
@@ -3111,7 +3189,7 @@ pub fn seq_first(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.
             .List { first, .. } => return first
             .Cons { first, .. } => return first
             .LazySeq { seq_val, realized, .. } => {
-                if !realized {
+                if !realized || seq_val.word == cur.word {
                     return jolt.vm.value.JVal.nil()
                 }
                 cur = seq_val
@@ -3119,6 +3197,9 @@ pub fn seq_first(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.
             .ChunkedSeq { chunk, offset, more, .. } => {
                 if offset.to_u64() < chunk.len() {
                     return chunk[offset.to_u64()]
+                }
+                if more.word == cur.word {
+                    return jolt.vm.value.JVal.nil()
                 }
                 cur = more
             }
@@ -3170,12 +3251,23 @@ pub fn seq_first(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.
             }
             _ => return jolt.vm.value.JVal.nil()
         }
+        if advance_t {
+            if spine_step_ro(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word {
+            return jolt.vm.value.JVal.nil()
+        }
     }
 }
 
 @overflow(wrap)
 pub fn seq_rest_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let cur = v
+    let tortoise = v
+    let advance_t = false
     loop {
         if cur.is_nil() {
             return .Ok(heap.empty_list_val)
@@ -3199,7 +3291,7 @@ pub fn seq_rest_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> R
             .List { rest, .. } => return .Ok(rest)
             .Cons { more, .. } => return .Ok(if more.is_nil() { heap.empty_list_val } else { more })
             .LazySeq { seq_val, realized, .. } => {
-                if !realized {
+                if !realized || seq_val.word == cur.word {
                     return .Ok(heap.empty_list_val)
                 }
                 cur = seq_val
@@ -3313,6 +3405,15 @@ pub fn seq_rest_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> R
             }
             _ => return .Ok(heap.empty_list_val)
         }
+        if advance_t {
+            if lazy_step_ro(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word {
+            return .Ok(heap.empty_list_val)
+        }
     }
 }
 
@@ -3322,7 +3423,8 @@ pub fn seq_rest(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.v
 
 pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     let cur = v
-    let unwrap_hops: u32 = 0u32
+    let tortoise = v
+    let advance_t = false
     loop {
         if cur.is_nil() {
             return jolt.vm.value.JVal.nil()
@@ -3346,8 +3448,7 @@ pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.val
                 if !realized {
                     return jolt.vm.value.JVal.nil()
                 }
-                unwrap_hops += 1u32
-                if seq_val.word == cur.word || unwrap_hops >= 64u32 {
+                if seq_val.word == cur.word {
                     return cur
                 }
                 cur = seq_val
@@ -3356,6 +3457,9 @@ pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.val
             .Cons { .. } => return cur
             .ChunkedSeq { chunk, offset, more, .. } => {
                 if offset.to_u64() < chunk.len() {
+                    return cur
+                }
+                if more.word == cur.word {
                     return cur
                 }
                 cur = more
@@ -3391,6 +3495,15 @@ pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.val
                 return list_from_slice(mut heap, items)
             }
             _ => return jolt.vm.value.JVal.nil()
+        }
+        if advance_t {
+            if spine_step_ro(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word {
+            return cur
         }
     }
 }
@@ -6270,9 +6383,62 @@ pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Res
                 .EmptyList { .. } | .List { .. } | .Vector { .. } | .SubVec { .. }
                 | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .MapEntry { .. }
                 | .HashSet { .. } | .SortedSet { .. } | .Queue { .. } | .RecordInstance { .. }
-                | .Cons { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .Range { .. }
                 | .StringSeq { .. } => {
                     return .Ok(coll_count(heap, v))
+                }
+                .Cons { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .Range { .. } => {
+                    let cur = v
+                    let tortoise = v
+                    let advance_t = false
+                    let acc: u32 = 0u32
+                    loop {
+                        if cur.is_nil() {
+                            return .Ok(acc)
+                        }
+                        if cur.is_string() {
+                            return .Ok(acc + jolt.vm.intern.codepoint_len(heap.intern.strings, cur.as_string_id()))
+                        }
+                        if !cur.is_obj() {
+                            return .Ok(acc)
+                        }
+                        let cu = cur.as_obj_id().to_u64()
+                        if cu >= heap.objs.len() || !heap.objs[cu].alive {
+                            return .Ok(acc)
+                        }
+                        match heap.objs[cu].obj {
+                            .Cons { more, .. } => {
+                                acc += 1u32
+                                if more.word == cur.word { return .Ok(acc) }
+                                cur = more
+                            }
+                            .ChunkedSeq { chunk, offset, more, .. } => {
+                                if offset.to_u64() < chunk.len() {
+                                    acc += (chunk.len() - offset.to_u64()).to_u32()
+                                }
+                                if more.word == cur.word { return .Ok(acc) }
+                                cur = more
+                            }
+                            .LazySeq { seq_val, realized, .. } => {
+                                if !realized || seq_val.word == cur.word {
+                                    return .Ok(acc)
+                                }
+                                cur = seq_val
+                            }
+                            .Range { .. } => {
+                                return .Ok(acc + range_count_checked(heap, cur)?)
+                            }
+                            _ => return .Ok(acc + coll_count(heap, cur))
+                        }
+                        if advance_t {
+                            if spine_step_ro(heap, tortoise) is .Some(tv) {
+                                tortoise = tv
+                            }
+                        }
+                        advance_t = !advance_t
+                        if cur.word == tortoise.word {
+                            return .Ok(acc)
+                        }
+                    }
                 }
                 _ => ()
             }
@@ -6283,6 +6449,8 @@ pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Res
 
 pub fn coll_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
     let cur = v
+    let tortoise = v
+    let advance_t = false
     let acc: u32 = 0
     loop {
         if cur.is_nil() {
@@ -6319,16 +6487,18 @@ pub fn coll_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
             }
             .Cons { more, .. } => {
                 acc += 1u32
+                if more.word == cur.word { return acc }
                 cur = more
             }
             .ChunkedSeq { chunk, offset, more, .. } => {
                 if offset.to_u64() < chunk.len() {
                     acc += (chunk.len() - offset.to_u64()).to_u32()
                 }
+                if more.word == cur.word { return acc }
                 cur = more
             }
             .LazySeq { seq_val, realized, .. } => {
-                if !realized {
+                if !realized || seq_val.word == cur.word {
                     return acc
                 }
                 cur = seq_val
@@ -6342,6 +6512,15 @@ pub fn coll_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
                 return if idx >= n { acc } else { acc + (n - idx) }
             }
             _ => return acc
+        }
+        if advance_t {
+            if spine_step_ro(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word {
+            return acc
         }
     }
 }
@@ -6357,6 +6536,8 @@ pub fn coll_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Res
         return vec_nth(heap, v, idx)
     }
     let cur = v
+    let tortoise = v
+    let advance_t = false
     let rem = idx.to_u64()
     loop {
         if cur.is_nil() {
@@ -6380,15 +6561,17 @@ pub fn coll_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Res
             .List { first, rest, .. } => {
                 if rem == 0u64 { return .Ok(first) }
                 rem -= 1u64
+                if rest.word == cur.word { return .Err("IndexOutOfBoundsException") }
                 cur = rest
             }
             .Cons { first, more, .. } => {
                 if rem == 0u64 { return .Ok(first) }
                 rem -= 1u64
+                if more.word == cur.word { return .Err("IndexOutOfBoundsException") }
                 cur = more
             }
             .LazySeq { seq_val, realized, .. } => {
-                if !realized { return .Err("IndexOutOfBoundsException") }
+                if !realized || seq_val.word == cur.word { return .Err("IndexOutOfBoundsException") }
                 cur = seq_val
             }
             .ChunkedSeq { chunk, offset, more, .. } => {
@@ -6397,6 +6580,7 @@ pub fn coll_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Res
                     return .Ok(chunk[offset.to_u64() + rem])
                 }
                 rem -= avail
+                if more.word == cur.word { return .Err("IndexOutOfBoundsException") }
                 cur = more
             }
             .StringSeq { str_val, idx: sidx } => {
@@ -6420,6 +6604,15 @@ pub fn coll_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Res
                 return .Ok(items[rem])
             }
         }
+        if advance_t {
+            if spine_step_ro(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word {
+            return .Err("IndexOutOfBoundsException")
+        }
     }
 }
 
@@ -6434,6 +6627,8 @@ pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u
         return vec_nth(heap, v, idx)
     }
     let cur = v
+    let tortoise = v
+    let advance_t = false
     let rem = idx.to_u64()
     loop {
         if cur.is_nil() {
@@ -6457,15 +6652,17 @@ pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u
             .List { first, rest, .. } => {
                 if rem == 0u64 { return .Ok(first) }
                 rem -= 1u64
+                if rest.word == cur.word { return .Err("IndexOutOfBoundsException") }
                 cur = rest
             }
             .Cons { first, more, .. } => {
                 if rem == 0u64 { return .Ok(first) }
                 rem -= 1u64
+                if more.word == cur.word { return .Err("IndexOutOfBoundsException") }
                 cur = more
             }
             .LazySeq { seq_val, realized, .. } => {
-                if !realized { return .Err("IndexOutOfBoundsException") }
+                if !realized || seq_val.word == cur.word { return .Err("IndexOutOfBoundsException") }
                 cur = seq_val
             }
             .ChunkedSeq { chunk, offset, more, .. } => {
@@ -6474,6 +6671,7 @@ pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u
                     return .Ok(chunk[offset.to_u64() + rem])
                 }
                 rem -= avail
+                if more.word == cur.word { return .Err("IndexOutOfBoundsException") }
                 cur = more
             }
             .StringSeq { str_val, idx: sidx } => {
@@ -6514,6 +6712,15 @@ pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u
                 }
                 return .Ok(items[rem])
             }
+        }
+        if advance_t {
+            if spine_step_ro(heap, tortoise) is .Some(tv) {
+                tortoise = tv
+            }
+        }
+        advance_t = !advance_t
+        if cur.word == tortoise.word {
+            return .Err("IndexOutOfBoundsException")
         }
     }
 }
