@@ -1,0 +1,1885 @@
+namespace jolt.comp.form
+
+// Jolt syntax-tree -> JVal form reader/converter for Blood Jolt.
+//
+// Converts `jolt.parser.SyntaxTree` (and raw UTF-8 source text) into native
+// NaN-boxed `JVal` forms allocated on `jolt.vm.heap.Heap`, preserving exact
+// numeric types (Fixnum, Long64, BigInt, Ratio, BigDecimal, raw Double/NaN),
+// identity-bearing symbols with source metadata, reader conditionals,
+// namespaced maps, anonymous fn `#(...)`, and full Clojure syntax-quote.
+
+// ============================================================================
+// Public types: ReadContext, ReadDiag, ReadResult
+// ============================================================================
+
+pub struct ReadContext {
+    pub current_ns: str
+    pub aliases: Map<str, str>
+    pub refers: Map<str, str>
+    pub features: Vec<str>
+    pub gensym_counter: u64
+    pub data_readers: Map<str, str>
+    pub file: str
+    pub line_starts: Vec<u64>
+    pub source_bytes: Vec<u8>
+}
+
+pub fn ReadContext.new() -> ReadContext {
+    ReadContext {
+        current_ns: "user"
+        aliases: Map.new()
+        refers: Map.new()
+        features: ["jolt", "clj"]
+        gensym_counter: 1
+        data_readers: Map.new()
+        file: ""
+        line_starts: [0]
+        source_bytes: []
+    }
+}
+
+pub fn ReadContext.with_ns(ns: str) -> ReadContext {
+    let ctx = ReadContext.new()
+    ctx.current_ns = ns.clone()
+    move ctx
+}
+
+pub fn ReadContext.for_file(ns: str, file: str) -> ReadContext {
+    let ctx = ReadContext.new()
+    ctx.current_ns = ns.clone()
+    ctx.file = file.clone()
+    move ctx
+}
+
+pub fn next_gensym_id(mut ctx: ReadContext) -> u64 {
+    let id = ctx.gensym_counter
+    ctx.gensym_counter += 1
+    id
+}
+
+pub fn next_gensym_name(mut ctx: ReadContext, prefix: str) -> str {
+    let id = next_gensym_id(mut ctx)
+    "${prefix}__${id}__auto__"
+}
+
+@derive(Eq, Show)
+pub struct ReadDiag {
+    pub message: str
+    pub file: str
+    pub line: u32
+    pub col: u32
+    pub span_start: u64
+    pub span_end: u64
+}
+
+pub struct ReadResult {
+    pub forms: Vec<jolt.vm.value.JVal>
+    pub diags: Vec<ReadDiag>
+}
+
+// ============================================================================
+// Source line/column tracking
+// ============================================================================
+
+@overflow(wrap)
+priv fn compute_line_starts(bytes: [u8]) -> Vec<u64> {
+    let n = bytes.len()
+    let starts: Vec<u64> = Vec.with_capacity(n / 32 + 4)
+    starts.push(0)
+    let i: u64 = 0
+    while i < n {
+        let pos = std.bytes.find_byte2(bytes, i, n, '\r', '\n')
+        if pos >= n {
+            break
+        }
+        let ch = bytes[pos]
+        i = pos + 1
+        if ch == '\r' && i < n && (bytes[i] == '\n' || bytes[i] == 0x0c) {
+            i += 1
+        }
+        starts.push(i)
+    }
+    starts
+}
+
+pub fn ReadContext.set_source(mut ctx: ReadContext, source: str) {
+    let bytes: [u8] = source
+    ctx.line_starts = compute_line_starts(bytes)
+    ctx.source_bytes = std.bytes.of_str(source)
+}
+
+@overflow(wrap)
+pub fn ReadContext.line_col(ctx: ReadContext, offset: u64) -> (u32, u32) {
+    let n_lines = ctx.line_starts.len()
+    if n_lines == 0 {
+        return (1u32, 1u32)
+    }
+    let clamped = if offset > ctx.source_bytes.len() { ctx.source_bytes.len() } else { offset }
+    let lo: u64 = 0
+    let hi: u64 = n_lines
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ctx.line_starts[mid] <= clamped {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let line_idx = if lo > 0 { lo - 1 } else { 0 }
+    let line_start = ctx.line_starts[line_idx]
+    // Count UTF-8 codepoints from line_start to clamped for exact 1-based column.
+    let col: u64 = 1
+    let i = line_start
+    while i < clamped {
+        if (ctx.source_bytes[i] & 0xc0u8) != 0x80u8 {
+            col += 1
+        }
+        i += 1
+    }
+    ((line_idx + 1).to_u32(), col.to_u32())
+}
+
+priv fn clone_diag(d: ReadDiag) -> ReadDiag {
+    ReadDiag {
+        message: d.message.clone()
+        file: d.file.clone()
+        line: d.line
+        col: d.col
+        span_start: d.span_start
+        span_end: d.span_end
+    }
+}
+
+priv fn make_diag(ctx: ReadContext, message: str, span: jolt.tokenizer.Span) -> ReadDiag {
+    let (line, col) = ctx.line_col(span.start)
+    ReadDiag {
+        message: message.clone()
+        file: ctx.file.clone()
+        line
+        col
+        span_start: span.start
+        span_end: span.end
+    }
+}
+
+priv fn diag_from_parse_error(ctx: ReadContext, err: jolt.parser.ParseError) -> ReadDiag {
+    make_diag(ctx, err.message(), err.span)
+}
+
+// ============================================================================
+// Public JVal form inspection helpers (shared with destructure & compiler)
+// ============================================================================
+
+pub fn is_symbol(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if v.is_sym_spelling() {
+        return true
+    }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            return heap.objs[u].obj is .Symbol { .. }
+        }
+    }
+    false
+}
+
+pub fn symbol_parts(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(Option<str>, str)> {
+    let sp_id: Option<u32> = if v.is_sym_spelling() {
+        .Some(v.as_sym_spelling_id())
+    } else if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            match heap.objs[u].obj {
+                .Symbol { spelling_id, .. } => .Some(spelling_id)
+                _ => .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(id) = sp_id else { return .None }
+    let entry = heap.intern.sym_spellings.entries[id.to_u64()]
+    let ns_copy: Option<str> = match entry.ns {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    .Some((ns_copy, entry.name.clone()))
+}
+
+pub fn symbol_name(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<str> {
+    match symbol_parts(heap, v) {
+        .Some((_, name)) => .Some(name)
+        .None => .None
+    }
+}
+
+pub fn symbol_ns(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<str> {
+    match symbol_parts(heap, v) {
+        .Some((ns, _)) => ns
+        .None => .None
+    }
+}
+
+pub fn keyword_parts(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(Option<str>, str)> {
+    if !v.is_keyword() {
+        return .None
+    }
+    let id = v.as_keyword_id().to_u64()
+    if id >= heap.intern.keywords.entries.len() {
+        return .None
+    }
+    let entry = heap.intern.keywords.entries[id]
+    let ns_copy: Option<str> = match entry.ns {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    .Some((ns_copy, entry.name.clone()))
+}
+
+pub fn is_list(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() {
+        return false
+    }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return false
+    }
+    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. }
+}
+
+pub fn is_vector(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() {
+        return false
+    }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return false
+    }
+    heap.objs[u].obj is .Vector { .. } | .SubVec { .. }
+}
+
+pub fn is_map(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() {
+        return false
+    }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return false
+    }
+    heap.objs[u].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
+}
+
+pub fn is_set(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() {
+        return false
+    }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return false
+    }
+    heap.objs[u].obj is .HashSet { .. } | .SortedSet { .. }
+}
+
+pub fn seq_items(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
+    let out: Vec<jolt.vm.value.JVal> = []
+    if is_vector(heap, v) {
+        let n = jolt.vm.ops.vec_count(heap, v)
+        for i in 0..n {
+            if jolt.vm.ops.vec_nth(heap, v, i) is .Ok(el) {
+                out.push(el)
+            }
+        }
+        return out
+    }
+    let cur = v
+    while cur.is_obj() {
+        let u = cur.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive {
+            break
+        }
+        match heap.objs[u].obj {
+            .EmptyList { .. } => break
+            .List { first, rest, .. } => {
+                out.push(first)
+                cur = rest
+            }
+            .Cons { first, more, .. } => {
+                out.push(first)
+                cur = more
+            }
+            _ => break
+        }
+    }
+    out
+}
+
+pub fn make_symbol(mut heap: jolt.vm.heap.Heap, ns: Option<str>, name: str) -> jolt.vm.value.JVal {
+    jolt.vm.heap.alloc_symbol(mut heap, ns, name)
+}
+
+pub fn make_symbol_with_meta(
+    mut heap: jolt.vm.heap.Heap,
+    ns: Option<str>,
+    name: str,
+    meta: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    jolt.vm.heap.alloc_symbol_with_meta(mut heap, ns, name, meta)
+}
+
+// ============================================================================
+// Text / symbol / string / numeric decoding helpers
+// ============================================================================
+
+priv fn span_str(bytes: [u8], span: jolt.tokenizer.Span) -> Option<str> {
+    let res = try std.text.from_utf8_slice(bytes[span.start..span.end])
+    res.ok()
+}
+
+priv fn split_ns_name(raw: str) -> (Option<str>, str) {
+    if raw == "/" {
+        return (.None, "/")
+    }
+    let b: [u8] = raw
+    match std.bytes.find_byte_opt(b, '/') {
+        .Some(pos) => {
+            let ns_v: view str = raw[0..pos]
+            let name_v: view str = raw[(pos + 1)..raw.len()]
+            (.Some(ns_v.to_owned()), name_v.to_owned())
+        }
+        .None => (.None, raw.clone())
+    }
+}
+
+@overflow(wrap)
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+@overflow(wrap)
+priv fn decode_string_value(sv: jolt.literals.StringValue, bytes: [u8]) -> Result<str, str> {
+    match sv {
+        .Source(span) => {
+            let res = try std.text.from_utf8_slice(bytes[span.start..span.end])
+            match res {
+                .Ok(s) => .Ok(move s)
+                .Err(_) => .Err("invalid UTF-8 in string literal")
+            }
+        }
+        .Decoded(units) => {
+            let out = std.bytes.Bytes.with_capacity(units.len())
+            let i: u64 = 0
+            let n = units.len()
+            while i < n {
+                let u = units[i].to_u32()
+                if u >= 0xd800u32 && u <= 0xdbffu32 && i + 1 < n {
+                    let lo = units[i + 1].to_u32()
+                    if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                        let cp = 0x10000u32 + ((u - 0xd800u32) << 10u32) + (lo - 0xdc00u32)
+                        push_utf8_cp(mut out, cp)
+                        i += 2
+                        continue
+                    }
+                }
+                if u >= 0xd800u32 && u <= 0xdfffu32 {
+                    push_utf8_cp(mut out, 0xfffdu32)
+                } else {
+                    push_utf8_cp(mut out, u)
+                }
+                i += 1
+            }
+            let res = try out.to_str()
+            match res {
+                .Ok(s) => .Ok(move s)
+                .Err(_) => .Err("failed to decode UTF-16 string literal")
+            }
+        }
+    }
+}
+
+priv fn digit_val(b: u8) -> Option<i64> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_i64())
+    } else if b >= 'a' && b <= 'z' {
+        .Some((b - 'a').to_i64() + 10)
+    } else if b >= 'A' && b <= 'Z' {
+        .Some((b - 'A').to_i64() + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_unsigned_bigint_radix(digits: [u8], radix: i64) -> Option<bbp.vm.integer.BigInt> {
+    if digits.is_empty() || radix < 2 || radix > 36 {
+        return .None
+    }
+    let out = bbp.vm.integer.BigInt.zero()
+    let max_scale = 2147483647 / radix
+    let acc: i64 = 0
+    let scale: i64 = 1
+    let n = digits.len()
+    for i in 0..n {
+        let .Some(d) = digit_val(digits[i]) else { return .None }
+        if d >= radix {
+            return .None
+        }
+        acc = acc * radix + d
+        scale *= radix
+        if scale > max_scale || i + 1 == n {
+            bbp.vm.integer.append_digit(mut out, scale, acc)
+            acc = 0
+            scale = 1
+        }
+    }
+    .Some(move out)
+}
+
+priv fn parse_integer_jval(
+    mut heap: jolt.vm.heap.Heap,
+    raw: [u8],
+    force_bigint: bool
+) -> Result<jolt.vm.value.JVal, str> {
+    if raw.is_empty() {
+        return .Err("empty integer literal")
+    }
+    let neg = raw[0] == '-'
+    let start: u64 = if raw[0] == '+' || raw[0] == '-' { 1 } else { 0 }
+    let end = if force_bigint && raw.len() > start && raw[raw.len() - 1] == 'N' {
+        raw.len() - 1
+    } else {
+        raw.len()
+    }
+    let body = raw[start..end]
+    if body.is_empty() {
+        return .Err("invalid integer literal")
+    }
+
+    let radix: i64 = 10
+    let digits_start: u64 = 0
+    if body.len() >= 2 && body[0] == '0' && (body[1] == 'x' || body[1] == 'X') {
+        radix = 16
+        digits_start = 2
+    } else {
+        let r_pos: Option<u64> = .None
+        for i in 0..body.len() {
+            if body[i] == 'r' || body[i] == 'R' {
+                r_pos = .Some(i)
+                break
+            }
+        }
+        if r_pos is .Some(rp) {
+            if rp == 0 || rp > 2 {
+                return .Err("invalid radix integer literal")
+            }
+            let r_val: i64 = if rp == 1 {
+                (body[0] - '0').to_i64()
+            } else {
+                (body[0] - '0').to_i64() * 10 + (body[1] - '0').to_i64()
+            }
+            if r_val < 2 || r_val > 36 {
+                return .Err("radix out of range (2..36)")
+            }
+            radix = r_val
+            digits_start = rp + 1
+        } else if body.len() > 1 && body[0] == '0' {
+            radix = 8
+            digits_start = 0
+        }
+    }
+
+    let .Some(bi) = parse_unsigned_bigint_radix(body[digits_start..body.len()], radix) else {
+        return .Err("invalid integer digits")
+    }
+    if neg && !bi.d.is_empty() {
+        bi.negative = true
+    }
+    if force_bigint {
+        return .Ok(jolt.vm.ops.alloc_bigint(mut heap, move bi))
+    }
+    .Ok(jolt.vm.ops.make_int_from_bigint(mut heap, move bi))
+}
+
+priv fn parse_float_jval(
+    mut heap: jolt.vm.heap.Heap,
+    raw: [u8]
+) -> Result<jolt.vm.value.JVal, str> {
+    if raw.is_empty() {
+        return .Err("empty float literal")
+    }
+    let slice = if raw[0] == '+' { raw[1..raw.len()] } else { raw }
+    let res_s = try std.text.from_utf8_slice(slice)
+    let .Ok(s) = res_s else { return .Err("invalid UTF-8 in float literal") }
+    let res_f = try std.num.parse_f64(s)
+    match res_f {
+        .Ok(x) => .Ok(jolt.vm.ops.make_double(mut heap, x))
+        .Err(_) => .Err("invalid float literal: $s")
+    }
+}
+
+priv fn parse_bigdec_jval(
+    mut heap: jolt.vm.heap.Heap,
+    raw: [u8]
+) -> Result<jolt.vm.value.JVal, str> {
+    if raw.len() < 2 || raw[raw.len() - 1] != 'M' {
+        return .Err("invalid BigDecimal literal")
+    }
+    let body = raw[0..(raw.len() - 1)]
+    let neg = body[0] == '-'
+    let i: u64 = if body[0] == '+' || body[0] == '-' { 1 } else { 0 }
+    let n = body.len()
+    let digits: Vec<u8> = Vec.with_capacity(n)
+    while i < n && body[i] >= '0' && body[i] <= '9' {
+        digits.push(body[i])
+        i += 1
+    }
+    let frac_len: i64 = 0
+    if i < n && body[i] == '.' {
+        i += 1
+        while i < n && body[i] >= '0' && body[i] <= '9' {
+            digits.push(body[i])
+            frac_len += 1
+            i += 1
+        }
+    }
+    let exp_val: i64 = 0
+    if i < n && (body[i] == 'e' || body[i] == 'E') {
+        i += 1
+        let exp_neg = false
+        if i < n && (body[i] == '+' || body[i] == '-') {
+            exp_neg = body[i] == '-'
+            i += 1
+        }
+        let exp_start = i
+        while i < n && body[i] >= '0' && body[i] <= '9' {
+            let d = (body[i] - '0').to_i64()
+            if exp_val < 1_000_000_000 {
+                exp_val = exp_val * 10 + d
+            }
+            i += 1
+        }
+        if i == exp_start {
+            return .Err("invalid BigDecimal exponent")
+        }
+        if exp_neg {
+            exp_val = 0 - exp_val
+        }
+    }
+    if i != n || digits.is_empty() {
+        return .Err("invalid BigDecimal literal")
+    }
+    let .Some(unscaled_bi) = parse_unsigned_bigint_radix(digits.view_of(), 10) else {
+        return .Err("invalid BigDecimal digits")
+    }
+    if neg && !unscaled_bi.d.is_empty() {
+        unscaled_bi.negative = true
+    }
+    let scale_i64 = frac_len - exp_val
+    if scale_i64 < std.i32.MIN.to_i64() || scale_i64 > std.i32.MAX.to_i64() {
+        return .Err("BigDecimal scale overflow")
+    }
+    let unscaled_v = jolt.vm.ops.make_int_from_bigint(mut heap, move unscaled_bi)
+    .Ok(jolt.vm.ops.make_bigdec(mut heap, unscaled_v, scale_i64.to_i32()))
+}
+
+priv fn parse_ratio_jval(
+    mut heap: jolt.vm.heap.Heap,
+    raw: [u8]
+) -> Result<jolt.vm.value.JVal, str> {
+    if raw.is_empty() {
+        return .Err("empty ratio literal")
+    }
+    let neg = raw[0] == '-'
+    let start: u64 = if raw[0] == '+' || raw[0] == '-' { 1 } else { 0 }
+    let body = raw[start..raw.len()]
+    let .Some(slash) = std.bytes.find_byte_opt(body, '/') else {
+        return .Err("invalid ratio literal")
+    }
+    let .Some(num_bi) = parse_unsigned_bigint_radix(body[0..slash], 10) else {
+        return .Err("invalid ratio numerator")
+    }
+    let .Some(den_bi) = parse_unsigned_bigint_radix(body[(slash + 1)..body.len()], 10) else {
+        return .Err("invalid ratio denominator")
+    }
+    if neg && !num_bi.d.is_empty() {
+        num_bi.negative = true
+    }
+    jolt.vm.ops.make_ratio_bigints(mut heap, num_bi, den_bi)
+}
+
+// ============================================================================
+// Source metadata & metadata attachment
+// ============================================================================
+
+priv fn make_source_meta(
+    mut heap: jolt.vm.heap.Heap,
+    ctx: ReadContext,
+    span: jolt.tokenizer.Span
+) -> jolt.vm.value.JVal {
+    let (line, col) = ctx.line_col(span.start)
+    let k_line = jolt.vm.heap.intern_keyword(mut heap, .None, "line")
+    let k_col = jolt.vm.heap.intern_keyword(mut heap, .None, "column")
+    let v_line = jolt.vm.ops.make_long(mut heap, line.to_i64())
+    let v_col = jolt.vm.ops.make_long(mut heap, col.to_i64())
+    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = [
+        (k_line, v_line),
+        (k_col, v_col)
+    ]
+    if !ctx.file.is_empty() {
+        let k_file = jolt.vm.heap.intern_keyword(mut heap, .None, "file")
+        let v_file = jolt.vm.heap.alloc_string(mut heap, ctx.file)
+        pairs.push((k_file, v_file))
+    }
+    jolt.vm.ops.map_from_pairs(mut heap, pairs)
+}
+
+priv fn attach_source_meta(
+    mut heap: jolt.vm.heap.Heap,
+    ctx: ReadContext,
+    v: jolt.vm.value.JVal,
+    span: jolt.tokenizer.Span
+) -> jolt.vm.value.JVal {
+    let sm = make_source_meta(mut heap, ctx, span)
+    jolt.vm.ops.coll_with_meta(mut heap, v, sm).ok() ?? v
+}
+
+priv fn merge_meta_map(
+    mut heap: jolt.vm.heap.Heap,
+    base: jolt.vm.value.JVal,
+    overlay: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let cur = if base.is_nil() { jolt.vm.ops.map_empty(heap) } else { base }
+    let entries = jolt.vm.ops.map_entries_raw(heap, overlay)
+    for pair in entries {
+        cur = jolt.vm.ops.map_assoc(mut heap, cur, pair.0, pair.1).ok() ?? cur
+    }
+    cur
+}
+
+priv fn coerce_meta_form(
+    mut heap: jolt.vm.heap.Heap,
+    meta_val: jolt.vm.value.JVal
+) -> Result<jolt.vm.value.JVal, str> {
+    if meta_val.is_keyword() {
+        let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = [
+            (meta_val, jolt.vm.value.JVal.true_val())
+        ]
+        return .Ok(jolt.vm.ops.map_from_pairs(mut heap, pairs))
+    }
+    if meta_val.is_string() || is_symbol(heap, meta_val) {
+        let k_tag = jolt.vm.heap.intern_keyword(mut heap, .None, "tag")
+        let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = [
+            (k_tag, meta_val)
+        ]
+        return .Ok(jolt.vm.ops.map_from_pairs(mut heap, pairs))
+    }
+    if is_map(heap, meta_val) {
+        return .Ok(meta_val)
+    }
+    .Err("Metadata must be Symbol, Keyword, String or Map")
+}
+
+// ============================================================================
+// Reader conditional feature selection
+// ============================================================================
+
+priv fn feature_matches(ctx: ReadContext, raw_kw: str) -> bool {
+    let name: view str = if raw_kw.starts_with(":") { raw_kw[1..raw_kw.len()] } else { raw_kw }
+    if name == "default" {
+        return true
+    }
+    for f in ctx.features {
+        let fn_clean: view str = if f.starts_with(":") { f[1..f.len()] } else { f }
+        if fn_clean == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn select_conditional_branch(
+    ctx: ReadContext,
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    branches_id: jolt.parser.NodeId,
+    cond_span: jolt.tokenizer.Span,
+    mut diags: Vec<ReadDiag>
+) -> Option<jolt.parser.NodeId> {
+    match tree.nodes[branches_id.index].kind {
+        .Collection { kind: .List, children } => {
+            if (children.len() & 1) != 0 {
+                diags.push(make_diag(ctx, "Reader conditional requires an even number of forms", cond_span))
+                return .None
+            }
+            let i: u64 = 0
+            while i + 1 < children.len() {
+                let feat_id = children[i]
+                let feat_node = tree.nodes[feat_id.index]
+                match feat_node.kind {
+                    .Keyword { auto_resolve: false } => {
+                        let .Some(feat_txt) = span_str(bytes, feat_node.span) else {
+                            diags.push(make_diag(ctx, "Invalid UTF-8 in reader conditional feature", feat_node.span))
+                            return .None
+                        }
+                        if feat_txt == ":else" || feat_txt == ":none" {
+                            diags.push(make_diag(
+                                ctx,
+                                "Reader conditional feature $feat_txt is reserved; use :default",
+                                feat_node.span
+                            ))
+                            return .None
+                        }
+                        if feature_matches(ctx, feat_txt) {
+                            return .Some(children[i + 1])
+                        }
+                    }
+                    _ => {
+                        diags.push(make_diag(ctx, "Reader conditional feature must be a keyword", feat_node.span))
+                        return .None
+                    }
+                }
+                i += 2
+            }
+            .None
+        }
+        _ => {
+            diags.push(make_diag(ctx, "Reader conditional body must be a list", cond_span))
+            .None
+        }
+    }
+}
+
+// ============================================================================
+// Anonymous function #(...) state
+// ============================================================================
+
+priv struct AnonFnState {
+    active: bool
+    max_arg: u64
+    has_rest: bool
+    arg_syms: Map<u64, jolt.vm.value.JVal>
+    rest_sym: Option<jolt.vm.value.JVal>
+}
+
+priv fn AnonFnState.inactive() -> AnonFnState {
+    AnonFnState {
+        active: false
+        max_arg: 0
+        has_rest: false
+        arg_syms: Map.new()
+        rest_sym: .None
+    }
+}
+
+priv fn AnonFnState.new_active() -> AnonFnState {
+    AnonFnState {
+        active: true
+        max_arg: 0
+        has_rest: false
+        arg_syms: Map.new()
+        rest_sym: .None
+    }
+}
+
+priv fn anon_get_or_create_arg(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    mut anon: AnonFnState,
+    idx: u64
+) -> jolt.vm.value.JVal {
+    if idx > anon.max_arg {
+        anon.max_arg = idx
+    }
+    if anon.arg_syms.get_view(idx) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let gid = next_gensym_id(mut ctx)
+    let sym = make_symbol(mut heap, .None, "p${idx}__${gid}#")
+    anon.arg_syms.insert(idx, sym)
+    sym
+}
+
+priv fn anon_get_or_create_rest(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    mut anon: AnonFnState
+) -> jolt.vm.value.JVal {
+    anon.has_rest = true
+    if anon.rest_sym is .Some(s) {
+        return s
+    }
+    let gid = next_gensym_id(mut ctx)
+    let sym = make_symbol(mut heap, .None, "rest__${gid}#")
+    anon.rest_sym = .Some(sym)
+    sym
+}
+
+// ============================================================================
+// Syntax-quote helpers
+// ============================================================================
+
+priv fn is_special_symbol(name: str) -> bool {
+    match name {
+        "def" | "loop*" | "recur" | "if" | "case*" | "let*" | "letfn*"
+        | "do" | "fn*" | "quote" | "var" | "." | "set!" | "deftype*"
+        | "reify*" | "try" | "catch" | "finally" | "throw"
+        | "monitor-enter" | "monitor-exit" | "new" | "&" => true
+        _ => false
+    }
+}
+
+priv fn wrap_quote(mut heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let q = make_symbol(mut heap, .None, "quote")
+    jolt.vm.ops.list_from_slice(mut heap, [q, form])
+}
+
+priv fn core_sym(mut heap: jolt.vm.heap.Heap, name: str) -> jolt.vm.value.JVal {
+    make_symbol(mut heap, .Some("clojure.core"), name)
+}
+
+priv fn resolve_sq_symbol(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    ns_opt: Option<str>,
+    name: str,
+    mut gensym_env: Map<str, jolt.vm.value.JVal>
+) -> jolt.vm.value.JVal {
+    match ns_opt {
+        .Some(ns) => {
+            let resolved_ns = match ctx.aliases.get_view(ns) {
+                .Some(full) => full.to_owned()
+                .None => ns.clone()
+            }
+            make_symbol(mut heap, .Some(resolved_ns), name)
+        }
+        .None => {
+            if is_special_symbol(name) {
+                return make_symbol(mut heap, .None, name)
+            }
+            if name.len() > 1 && name.ends_with("#") {
+                if gensym_env.get_view(name) is .Some(existing) {
+                    return existing.to_owned()
+                }
+                let stem: view str = name[0..(name.len() - 1)]
+                let gname = next_gensym_name(mut ctx, stem.to_owned())
+                let gsym = make_symbol(mut heap, .None, gname)
+                gensym_env.insert(name.clone(), gsym)
+                return gsym
+            }
+            if name.starts_with(".") || name.ends_with(".") {
+                return make_symbol(mut heap, .None, name)
+            }
+            if ctx.refers.get_view(name) is .Some(ref_ns) {
+                return make_symbol(mut heap, .Some(ref_ns.to_owned()), name)
+            }
+            let cur_ns = if ctx.current_ns.is_empty() { "user" } else { ctx.current_ns }
+            make_symbol(mut heap, .Some(cur_ns.clone()), name)
+        }
+    }
+}
+
+priv fn is_core_form_head(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal, target: str) -> Option<jolt.vm.value.JVal> {
+    if !is_list(heap, form) {
+        return .None
+    }
+    let items = seq_items(heap, form)
+    if items.len() != 2 {
+        return .None
+    }
+    if symbol_parts(heap, items[0]) is .Some((ns_opt, name)) {
+        if name == target {
+            if ns_opt is .Some(ns) {
+                if ns == "clojure.core" {
+                    return .Some(items[1])
+                }
+            } else {
+                return .Some(items[1])
+            }
+        }
+    }
+    .None
+}
+
+priv fn build_sq_seq_concat(
+    mut heap: jolt.vm.heap.Heap,
+    parts: [jolt.vm.value.JVal]
+) -> jolt.vm.value.JVal {
+    let concat_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(parts.len() + 1)
+    concat_items.push(core_sym(mut heap, "concat"))
+    for p in parts {
+        concat_items.push(p)
+    }
+    let concat_call = jolt.vm.ops.list_from_slice(mut heap, concat_items)
+    let seq_s = core_sym(mut heap, "seq")
+    jolt.vm.ops.list_from_slice(mut heap, [seq_s, concat_call])
+}
+
+priv fn syntax_quote_jval(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    val: jolt.vm.value.JVal,
+    mut gensym_env: Map<str, jolt.vm.value.JVal>
+) -> jolt.vm.value.JVal {
+    if is_core_form_head(heap, val, "unquote") is .Some(inner) {
+        return inner
+    }
+    if symbol_parts(heap, val) is .Some((ns_opt, name)) {
+        let resolved = resolve_sq_symbol(mut heap, mut ctx, ns_opt, name, mut gensym_env)
+        return wrap_quote(mut heap, resolved)
+    }
+    if is_list(heap, val) {
+        let items = seq_items(heap, val)
+        if items.is_empty() {
+            let list_s = core_sym(mut heap, "list")
+            return jolt.vm.ops.list_from_slice(mut heap, [list_s])
+        }
+        let parts = expand_sq_jval_items(mut heap, mut ctx, items, mut gensym_env)
+        return build_sq_seq_concat(mut heap, parts)
+    }
+    if is_vector(heap, val) {
+        let items = seq_items(heap, val)
+        let parts = expand_sq_jval_items(mut heap, mut ctx, items, mut gensym_env)
+        let seq_cat = build_sq_seq_concat(mut heap, parts)
+        let vec_s = core_sym(mut heap, "vec")
+        return jolt.vm.ops.list_from_slice(mut heap, [vec_s, seq_cat])
+    }
+    if is_map(heap, val) {
+        let entries = jolt.vm.ops.map_entries_raw(heap, val)
+        let flat: Vec<jolt.vm.value.JVal> = Vec.with_capacity(entries.len() * 2)
+        for pair in entries {
+            flat.push(pair.0)
+            flat.push(pair.1)
+        }
+        let parts = expand_sq_jval_items(mut heap, mut ctx, flat, mut gensym_env)
+        let seq_cat = build_sq_seq_concat(mut heap, parts)
+        let apply_s = core_sym(mut heap, "apply")
+        let hm_s = core_sym(mut heap, "hash-map")
+        return jolt.vm.ops.list_from_slice(mut heap, [apply_s, hm_s, seq_cat])
+    }
+    if is_set(heap, val) {
+        let items = set_items(heap, val)
+        let parts = expand_sq_jval_items(mut heap, mut ctx, items, mut gensym_env)
+        let seq_cat = build_sq_seq_concat(mut heap, parts)
+        let apply_s = core_sym(mut heap, "apply")
+        let hs_s = core_sym(mut heap, "hash-set")
+        return jolt.vm.ops.list_from_slice(mut heap, [apply_s, hs_s, seq_cat])
+    }
+    val
+}
+
+priv fn set_items(heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
+    let out: Vec<jolt.vm.value.JVal> = []
+    if !s.is_obj() {
+        return out
+    }
+    let u = s.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return out
+    }
+    let backing_map = match heap.objs[u].obj {
+        .HashSet { map_val, .. } => map_val
+        .SortedSet { smap_val, .. } => smap_val
+        _ => return out
+    }
+    let entries = jolt.vm.ops.map_entries_raw(heap, backing_map)
+    for pair in entries {
+        out.push(pair.0)
+    }
+    out
+}
+
+priv fn expand_sq_jval_items(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    items: [jolt.vm.value.JVal],
+    mut gensym_env: Map<str, jolt.vm.value.JVal>
+) -> Vec<jolt.vm.value.JVal> {
+    let parts: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+    for item in items {
+        if is_core_form_head(heap, item, "unquote-splicing") is .Some(inner) {
+            parts.push(inner)
+        } else if is_core_form_head(heap, item, "unquote") is .Some(inner) {
+            let list_s = core_sym(mut heap, "list")
+            parts.push(jolt.vm.ops.list_from_slice(mut heap, [list_s, inner]))
+        } else {
+            let sq = syntax_quote_jval(mut heap, mut ctx, item, mut gensym_env)
+            let list_s = core_sym(mut heap, "list")
+            parts.push(jolt.vm.ops.list_from_slice(mut heap, [list_s, sq]))
+        }
+    }
+    parts
+}
+
+// ============================================================================
+// Namespaced map key qualification
+// ============================================================================
+
+priv fn qualify_ns_map_key(
+    mut heap: jolt.vm.heap.Heap,
+    ns_str: str,
+    key: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    if keyword_parts(heap, key) is .Some((k_ns, k_name)) {
+        return match k_ns {
+            .None => jolt.vm.heap.intern_keyword(mut heap, .Some(ns_str.clone()), k_name)
+            .Some(existing) => {
+                if existing == "_" {
+                    jolt.vm.heap.intern_keyword(mut heap, .None, k_name)
+                } else {
+                    key
+                }
+            }
+        }
+    }
+    if symbol_parts(heap, key) is .Some((s_ns, s_name)) {
+        let meta = jolt.vm.ops.coll_meta(heap, key)
+        return match s_ns {
+            .None => make_symbol_with_meta(mut heap, .Some(ns_str.clone()), s_name, meta)
+            .Some(existing) => {
+                if existing == "_" {
+                    make_symbol_with_meta(mut heap, .None, s_name, meta)
+                } else {
+                    key
+                }
+            }
+        }
+    }
+    key
+}
+
+priv fn resolve_ns_map_namespace(
+    ctx: ReadContext,
+    bytes: [u8],
+    auto_resolve: bool,
+    namespace_span: jolt.tokenizer.Span,
+    full_span: jolt.tokenizer.Span,
+    mut diags: Vec<ReadDiag>
+) -> Option<str> {
+    let .Some(ns_raw) = span_str(bytes, namespace_span) else {
+        diags.push(make_diag(ctx, "Invalid UTF-8 in map namespace", namespace_span))
+        return .None
+    }
+    if !auto_resolve {
+        return .Some(ns_raw)
+    }
+    if ns_raw.is_empty() {
+        if ctx.current_ns.is_empty() {
+            diags.push(make_diag(ctx, "No current namespace for #:: map", full_span))
+            return .None
+        }
+        return .Some(ctx.current_ns.clone())
+    }
+    match ctx.aliases.get_view(ns_raw) {
+        .Some(full) => .Some(full.to_owned())
+        .None => {
+            diags.push(make_diag(ctx, "Invalid auto-resolved map namespace alias: $ns_raw", full_span))
+            .None
+        }
+    }
+}
+
+// ============================================================================
+// AST node -> JVal conversion (normal mode + syntax-quote mode)
+// ============================================================================
+
+priv fn convert_children_into(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    children: [jolt.parser.NodeId],
+    mut anon: AnonFnState,
+    mut diags: Vec<ReadDiag>,
+    mut out: Vec<jolt.vm.value.JVal>
+) {
+    for i in 0..children.len() {
+        convert_node_into(mut heap, mut ctx, tree, bytes, children[i], mut anon, mut diags, mut out)
+    }
+}
+
+priv fn convert_one_required(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId,
+    mut anon: AnonFnState,
+    mut diags: Vec<ReadDiag>
+) -> Option<jolt.vm.value.JVal> {
+    let items: Vec<jolt.vm.value.JVal> = []
+    convert_node_into(mut heap, mut ctx, tree, bytes, id, mut anon, mut diags, mut items)
+    if items.is_empty() {
+        .None
+    } else {
+        .Some(items[0])
+    }
+}
+
+priv fn convert_node_into(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId,
+    mut anon: AnonFnState,
+    mut diags: Vec<ReadDiag>,
+    mut out: Vec<jolt.vm.value.JVal>
+) {
+    let span = tree.nodes[id.index].span
+    match tree.nodes[id.index].kind {
+        .Nil => {
+            out.push(jolt.vm.value.JVal.nil())
+        }
+        .Boolean(b) => {
+            out.push(jolt.vm.value.JVal.bool_val(b))
+        }
+        .Character(cp) => {
+            out.push(jolt.vm.value.JVal.char_val(cp))
+        }
+        .SymbolicValue(sv) => {
+            let v = match sv {
+                .Infinity => jolt.vm.ops.make_double_raw(mut heap, 0x7ff0_0000_0000_0000u64, false)
+                .NegativeInfinity => jolt.vm.ops.make_double_raw(mut heap, 0xfff0_0000_0000_0000u64, false)
+                .NaN => jolt.vm.ops.make_double_raw(mut heap, jolt.vm.value.CANONICAL_F64_NAN_BITS, false)
+            }
+            out.push(v)
+        }
+        .Number(nk) => {
+            let raw = bytes[span.start..span.end]
+            let res = match nk {
+                .Integer => parse_integer_jval(mut heap, raw, false)
+                .BigInteger => parse_integer_jval(mut heap, raw, true)
+                .Float => parse_float_jval(mut heap, raw)
+                .Decimal => parse_bigdec_jval(mut heap, raw)
+                .Ratio => parse_ratio_jval(mut heap, raw)
+            }
+            match res {
+                .Ok(v) => out.push(v)
+                .Err(msg) => diags.push(make_diag(ctx, msg, span))
+            }
+        }
+        .String(sv) => {
+            match decode_string_value(sv, bytes) {
+                .Ok(text) => out.push(jolt.vm.heap.alloc_string(mut heap, text))
+                .Err(msg) => diags.push(make_diag(ctx, msg, span))
+            }
+        }
+        .Regex => {
+            if span.end < span.start + 3 {
+                diags.push(make_diag(ctx, "Invalid regex literal", span))
+                return
+            }
+            let inner = jolt.tokenizer.Span { start: span.start + 2, end: span.end - 1 }
+            match span_str(bytes, inner) {
+                .Some(pat) => {
+                    out.push(jolt.vm.heap.alloc_obj(mut heap, .RegexObj { pattern: move pat, compiled_id: 0 }))
+                }
+                .None => diags.push(make_diag(ctx, "Invalid UTF-8 in regex literal", span))
+            }
+        }
+        .Symbol => {
+            let .Some(txt) = span_str(bytes, span) else {
+                diags.push(make_diag(ctx, "Invalid UTF-8 in symbol", span))
+                return
+            }
+            let (ns_opt, name) = split_ns_name(txt)
+            let sm = make_source_meta(mut heap, ctx, span)
+            out.push(make_symbol_with_meta(mut heap, ns_opt, name, sm))
+        }
+        .Keyword { auto_resolve } => {
+            let prefix_len: u64 = if auto_resolve { 2 } else { 1 }
+            let body_span = jolt.tokenizer.Span { start: span.start + prefix_len, end: span.end }
+            let .Some(body) = span_str(bytes, body_span) else {
+                diags.push(make_diag(ctx, "Invalid UTF-8 in keyword", span))
+                return
+            }
+            let (ns_opt, name) = split_ns_name(body)
+            if !auto_resolve {
+                out.push(jolt.vm.heap.intern_keyword(mut heap, ns_opt, name))
+                return
+            }
+            match ns_opt {
+                .None => {
+                    if ctx.current_ns.is_empty() {
+                        diags.push(make_diag(ctx, "No current namespace for auto-resolved keyword ::$name", span))
+                        return
+                    }
+                    out.push(jolt.vm.heap.intern_keyword(mut heap, .Some(ctx.current_ns.clone()), name))
+                }
+                .Some(alias) => {
+                    match ctx.aliases.get_view(alias) {
+                        .Some(full_ns) => {
+                            out.push(jolt.vm.heap.intern_keyword(mut heap, .Some(full_ns.to_owned()), name))
+                        }
+                        .None => {
+                            diags.push(make_diag(ctx, "Invalid token: ::$alias/$name (unknown alias '$alias')", span))
+                        }
+                    }
+                }
+            }
+        }
+        .Discard { .. } => {
+            // Skipped
+        }
+        .ReadEval { .. } => {
+            diags.push(make_diag(ctx, "Read-eval (#=) is disabled", span))
+        }
+        .Conditional { splicing, branches } => {
+            let .Some(chosen_id) = select_conditional_branch(ctx, tree, bytes, branches, span, mut diags) else {
+                return
+            }
+            if !splicing {
+                convert_node_into(mut heap, mut ctx, tree, bytes, chosen_id, mut anon, mut diags, mut out)
+            } else {
+                let .Some(val) = convert_one_required(mut heap, mut ctx, tree, bytes, chosen_id, mut anon, mut diags) else {
+                    return
+                }
+                if !is_list(heap, val) && !is_vector(heap, val) {
+                    diags.push(make_diag(ctx, "Spliced form in #?@ must be a list or vector", tree.nodes[chosen_id.index].span))
+                    return
+                }
+                let spliced = seq_items(heap, val)
+                for el in spliced {
+                    out.push(el)
+                }
+            }
+        }
+        .Collection { kind, children } => {
+            match kind {
+                .List => {
+                    let elems: Vec<jolt.vm.value.JVal> = []
+                    convert_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut anon, mut diags, mut elems)
+                    let lst = jolt.vm.ops.list_from_slice(mut heap, elems)
+                    out.push(attach_source_meta(mut heap, ctx, lst, span))
+                }
+                .Vector => {
+                    let elems: Vec<jolt.vm.value.JVal> = []
+                    convert_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut anon, mut diags, mut elems)
+                    let vec = jolt.vm.ops.vec_from_slice(mut heap, elems)
+                    out.push(attach_source_meta(mut heap, ctx, vec, span))
+                }
+                .Map => {
+                    let elems: Vec<jolt.vm.value.JVal> = []
+                    convert_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut anon, mut diags, mut elems)
+                    if (elems.len() & 1) != 0 {
+                        diags.push(make_diag(ctx, "Map literal must contain an even number of forms", span))
+                        return
+                    }
+                    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(elems.len() / 2)
+                    let i: u64 = 0
+                    while i < elems.len() {
+                        pairs.push((elems[i], elems[i + 1]))
+                        i += 2
+                    }
+                    let m = jolt.vm.ops.map_from_pairs(mut heap, pairs)
+                    out.push(attach_source_meta(mut heap, ctx, m, span))
+                }
+                .Set => {
+                    let elems: Vec<jolt.vm.value.JVal> = []
+                    convert_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut anon, mut diags, mut elems)
+                    let s = jolt.vm.ops.set_from_slice(mut heap, elems)
+                    out.push(attach_source_meta(mut heap, ctx, s, span))
+                }
+                .AnonymousFn => {
+                    if anon.active {
+                        diags.push(make_diag(ctx, "Nested #() forms are not allowed", span))
+                        return
+                    }
+                    let inner_anon = AnonFnState.new_active()
+                    let body_elems: Vec<jolt.vm.value.JVal> = []
+                    convert_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut inner_anon, mut diags, mut body_elems)
+                    let body_list = attach_source_meta(mut heap, ctx, jolt.vm.ops.list_from_slice(mut heap, body_elems), span)
+                    let params: Vec<jolt.vm.value.JVal> = []
+                    let p_idx: u64 = 1
+                    while p_idx <= inner_anon.max_arg {
+                        let psym = match inner_anon.arg_syms.get_view(p_idx) {
+                            .Some(existing) => existing.to_owned()
+                            .None => {
+                                let gid = next_gensym_id(mut ctx)
+                                make_symbol(mut heap, .None, "p${p_idx}__${gid}#")
+                            }
+                        }
+                        params.push(psym)
+                        p_idx += 1
+                    }
+                    if inner_anon.has_rest {
+                        params.push(make_symbol(mut heap, .None, "&"))
+                        if inner_anon.rest_sym is .Some(rs) {
+                            params.push(rs)
+                        }
+                    }
+                    let params_vec = jolt.vm.ops.vec_from_slice(mut heap, params)
+                    let fn_sym = make_symbol(mut heap, .None, "fn*")
+                    let fn_form = jolt.vm.ops.list_from_slice(mut heap, [fn_sym, params_vec, body_list])
+                    out.push(attach_source_meta(mut heap, ctx, fn_form, span))
+                }
+            }
+        }
+        .Argument { rest, index } => {
+            if !anon.active {
+                diags.push(make_diag(ctx, "Argument literal outside #()", span))
+                return
+            }
+            if rest {
+                out.push(anon_get_or_create_rest(mut heap, mut ctx, mut anon))
+                return
+            }
+            match index {
+                .None => {
+                    out.push(anon_get_or_create_arg(mut heap, mut ctx, mut anon, 1))
+                }
+                .Some(idx_id) => {
+                    let idx_node = tree.nodes[idx_id.index]
+                    if !(idx_node.kind is .Number(.Integer)) {
+                        diags.push(make_diag(ctx, "Arg literal must be %, %& or %integer", span))
+                        return
+                    }
+                    let raw = bytes[idx_node.span.start..idx_node.span.end]
+                    let .Ok(iv) = parse_integer_jval(mut heap, raw, false) else {
+                        diags.push(make_diag(ctx, "Invalid arg literal index", span))
+                        return
+                    }
+                    let .Some(n) = jolt.vm.ops.as_i64_exact(heap, iv) else {
+                        diags.push(make_diag(ctx, "Arg literal index out of range", span))
+                        return
+                    }
+                    if n < 1 {
+                        diags.push(make_diag(ctx, "Arg literal index must be >= 1", span))
+                        return
+                    }
+                    out.push(anon_get_or_create_arg(mut heap, mut ctx, mut anon, n.to_u64()))
+                }
+            }
+        }
+        .NamespacedMap { auto_resolve, namespace_span, map } => {
+            let .Some(ns_str) = resolve_ns_map_namespace(ctx, bytes, auto_resolve, namespace_span, span, mut diags) else {
+                return
+            }
+            match tree.nodes[map.index].kind {
+                .Collection { kind: .Map, children } => {
+                    let elems: Vec<jolt.vm.value.JVal> = []
+                    convert_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut anon, mut diags, mut elems)
+                    if (elems.len() & 1) != 0 {
+                        diags.push(make_diag(ctx, "Map literal must contain an even number of forms", span))
+                        return
+                    }
+                    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(elems.len() / 2)
+                    let i: u64 = 0
+                    while i < elems.len() {
+                        let qk = qualify_ns_map_key(mut heap, ns_str, elems[i])
+                        pairs.push((qk, elems[i + 1]))
+                        i += 2
+                    }
+                    let m = jolt.vm.ops.map_from_pairs(mut heap, pairs)
+                    out.push(attach_source_meta(mut heap, ctx, m, span))
+                }
+                _ => {
+                    diags.push(make_diag(ctx, "Namespaced map requires a map literal", span))
+                }
+            }
+        }
+        .Metadata { metadata, target } => {
+            let .Some(meta_raw) = convert_one_required(mut heap, mut ctx, tree, bytes, metadata, mut anon, mut diags) else {
+                diags.push(make_diag(ctx, "Metadata form produced no value", tree.nodes[metadata.index].span))
+                return
+            }
+            let meta_map = match coerce_meta_form(mut heap, meta_raw) {
+                .Ok(m) => m
+                .Err(msg) => {
+                    diags.push(make_diag(ctx, msg, tree.nodes[metadata.index].span))
+                    return
+                }
+            }
+            let .Some(target_val) = convert_one_required(mut heap, mut ctx, tree, bytes, target, mut anon, mut diags) else {
+                diags.push(make_diag(ctx, "Metadata target produced no value", tree.nodes[target.index].span))
+                return
+            }
+            let existing = jolt.vm.ops.coll_meta(heap, target_val)
+            let merged = merge_meta_map(mut heap, existing, meta_map)
+            match jolt.vm.ops.coll_with_meta(mut heap, target_val, merged) {
+                .Ok(with_m) => out.push(with_m)
+                .Err(msg) => diags.push(make_diag(ctx, msg, span))
+            }
+        }
+        .Prefix { kind, form } => {
+            match kind {
+                .SyntaxQuote => {
+                    let gensym_env: Map<str, jolt.vm.value.JVal> = Map.new()
+                    if syntax_quote_node(mut heap, mut ctx, tree, bytes, form, mut gensym_env, mut anon, mut diags) is .Some(sq) {
+                        out.push(sq)
+                    }
+                }
+                .Quote => {
+                    let .Some(inner) = convert_one_required(mut heap, mut ctx, tree, bytes, form, mut anon, mut diags) else {
+                        diags.push(make_diag(ctx, "Quote prefix requires a form", span))
+                        return
+                    }
+                    let q = make_symbol(mut heap, .None, "quote")
+                    let lst = jolt.vm.ops.list_from_slice(mut heap, [q, inner])
+                    out.push(attach_source_meta(mut heap, ctx, lst, span))
+                }
+                .Deref => {
+                    let .Some(inner) = convert_one_required(mut heap, mut ctx, tree, bytes, form, mut anon, mut diags) else {
+                        diags.push(make_diag(ctx, "Deref prefix requires a form", span))
+                        return
+                    }
+                    let d = core_sym(mut heap, "deref")
+                    let lst = jolt.vm.ops.list_from_slice(mut heap, [d, inner])
+                    out.push(attach_source_meta(mut heap, ctx, lst, span))
+                }
+                .VarQuote => {
+                    let .Some(inner) = convert_one_required(mut heap, mut ctx, tree, bytes, form, mut anon, mut diags) else {
+                        diags.push(make_diag(ctx, "Var quote prefix requires a form", span))
+                        return
+                    }
+                    let v = make_symbol(mut heap, .None, "var")
+                    let lst = jolt.vm.ops.list_from_slice(mut heap, [v, inner])
+                    out.push(attach_source_meta(mut heap, ctx, lst, span))
+                }
+                .Unquote => {
+                    let .Some(inner) = convert_one_required(mut heap, mut ctx, tree, bytes, form, mut anon, mut diags) else {
+                        diags.push(make_diag(ctx, "Unquote requires a form", span))
+                        return
+                    }
+                    let u = core_sym(mut heap, "unquote")
+                    let lst = jolt.vm.ops.list_from_slice(mut heap, [u, inner])
+                    out.push(attach_source_meta(mut heap, ctx, lst, span))
+                }
+                .UnquoteSplicing => {
+                    let .Some(inner) = convert_one_required(mut heap, mut ctx, tree, bytes, form, mut anon, mut diags) else {
+                        diags.push(make_diag(ctx, "Unquote-splicing requires a form", span))
+                        return
+                    }
+                    let us = core_sym(mut heap, "unquote-splicing")
+                    let lst = jolt.vm.ops.list_from_slice(mut heap, [us, inner])
+                    out.push(attach_source_meta(mut heap, ctx, lst, span))
+                }
+            }
+        }
+        .Tagged { tag, form } => {
+            let tag_span = tree.nodes[tag.index].span
+            let .Some(tag_txt) = span_str(bytes, tag_span) else {
+                diags.push(make_diag(ctx, "Invalid UTF-8 in reader tag", tag_span))
+                return
+            }
+            let .Some(val) = convert_one_required(mut heap, mut ctx, tree, bytes, form, mut anon, mut diags) else {
+                diags.push(make_diag(ctx, "Tagged literal #$tag_txt requires a form", span))
+                return
+            }
+            if ctx.data_readers.get_view(tag_txt) is .Some(reader_fn_str) {
+                let (r_ns, r_name) = split_ns_name(reader_fn_str.to_owned())
+                let r_sym = make_symbol(mut heap, r_ns, r_name)
+                let call = jolt.vm.ops.list_from_slice(mut heap, [r_sym, val])
+                out.push(attach_source_meta(mut heap, ctx, call, span))
+                return
+            }
+            let (t_ns, t_name) = split_ns_name(tag_txt)
+            let t_sym = make_symbol(mut heap, t_ns, t_name)
+            let tl_sym = make_symbol(mut heap, .None, "tagged-literal")
+            let q_tag = wrap_quote(mut heap, t_sym)
+            let call = jolt.vm.ops.list_from_slice(mut heap, [tl_sym, q_tag, val])
+            out.push(attach_source_meta(mut heap, ctx, call, span))
+        }
+    }
+}
+
+// ============================================================================
+// Syntax-quote AST expansion
+// ============================================================================
+
+priv fn expand_sq_children_into(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    children: [jolt.parser.NodeId],
+    mut gensym_env: Map<str, jolt.vm.value.JVal>,
+    mut anon: AnonFnState,
+    mut diags: Vec<ReadDiag>,
+    mut parts: Vec<jolt.vm.value.JVal>
+) {
+    for i in 0..children.len() {
+        let cid = children[i]
+        let cspan = tree.nodes[cid.index].span
+        match tree.nodes[cid.index].kind {
+            .Conditional { splicing, branches } => {
+                let .Some(chosen) = select_conditional_branch(ctx, tree, bytes, branches, cspan, mut diags) else {
+                    continue
+                }
+                if !splicing {
+                    let single: Vec<jolt.parser.NodeId> = [chosen]
+                    expand_sq_children_into(mut heap, mut ctx, tree, bytes, single, mut gensym_env, mut anon, mut diags, mut parts)
+                } else {
+                    match tree.nodes[chosen.index].kind {
+                        .Collection { kind, children: sc } => {
+                            if kind == jolt.parser.CollectionKind.List || kind == jolt.parser.CollectionKind.Vector {
+                                expand_sq_children_into(mut heap, mut ctx, tree, bytes, sc.view_of(), mut gensym_env, mut anon, mut diags, mut parts)
+                            } else {
+                                diags.push(make_diag(ctx, "Spliced form in #?@ must be a list or vector", tree.nodes[chosen.index].span))
+                            }
+                        }
+                        _ => {
+                            diags.push(make_diag(ctx, "Spliced form in #?@ must be a list or vector", tree.nodes[chosen.index].span))
+                        }
+                    }
+                }
+            }
+            .Prefix { kind: .Unquote, form } => {
+                if convert_one_required(mut heap, mut ctx, tree, bytes, form, mut anon, mut diags) is .Some(v) {
+                    let list_s = core_sym(mut heap, "list")
+                    parts.push(jolt.vm.ops.list_from_slice(mut heap, [list_s, v]))
+                }
+            }
+            .Prefix { kind: .UnquoteSplicing, form } => {
+                if convert_one_required(mut heap, mut ctx, tree, bytes, form, mut anon, mut diags) is .Some(v) {
+                    parts.push(v)
+                }
+            }
+            .Discard { .. } => ()
+            _ => {
+                if syntax_quote_node(mut heap, mut ctx, tree, bytes, cid, mut gensym_env, mut anon, mut diags) is .Some(sq) {
+                    let list_s = core_sym(mut heap, "list")
+                    parts.push(jolt.vm.ops.list_from_slice(mut heap, [list_s, sq]))
+                }
+            }
+        }
+    }
+}
+
+priv fn syntax_quote_node(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId,
+    mut gensym_env: Map<str, jolt.vm.value.JVal>,
+    mut anon: AnonFnState,
+    mut diags: Vec<ReadDiag>
+) -> Option<jolt.vm.value.JVal> {
+    let span = tree.nodes[id.index].span
+    match tree.nodes[id.index].kind {
+        .Nil | .Boolean(_) | .Character(_) | .SymbolicValue(_) | .Number(_) | .String(_) | .Regex | .Keyword { .. } => {
+            convert_one_required(mut heap, mut ctx, tree, bytes, id, mut anon, mut diags)
+        }
+        .Discard { .. } => .None
+        .ReadEval { .. } => {
+            diags.push(make_diag(ctx, "Read-eval (#=) is disabled", span))
+            .None
+        }
+        .Argument { .. } => {
+            // Inside #(...), % evaluates to its generated param symbol; quote it inside syntax-quote.
+            let .Some(arg_sym) = convert_one_required(mut heap, mut ctx, tree, bytes, id, mut anon, mut diags) else {
+                return .None
+            }
+            .Some(wrap_quote(mut heap, arg_sym))
+        }
+        .Symbol => {
+            let .Some(txt) = span_str(bytes, span) else {
+                diags.push(make_diag(ctx, "Invalid UTF-8 in symbol", span))
+                return .None
+            }
+            let (ns_opt, name) = split_ns_name(txt)
+            let resolved = resolve_sq_symbol(mut heap, mut ctx, ns_opt, name, mut gensym_env)
+            .Some(wrap_quote(mut heap, resolved))
+        }
+        .Conditional { splicing, branches } => {
+            if splicing {
+                diags.push(make_diag(ctx, "Splicing reader conditional not valid in single-form position", span))
+                return .None
+            }
+            let .Some(chosen) = select_conditional_branch(ctx, tree, bytes, branches, span, mut diags) else {
+                return .None
+            }
+            syntax_quote_node(mut heap, mut ctx, tree, bytes, chosen, mut gensym_env, mut anon, mut diags)
+        }
+        .Prefix { kind, form } => {
+            match kind {
+                .Unquote => {
+                    convert_one_required(mut heap, mut ctx, tree, bytes, form, mut anon, mut diags)
+                }
+                .UnquoteSplicing => {
+                    diags.push(make_diag(ctx, "Unquote-splicing (~@) not inside collection", span))
+                    .None
+                }
+                .SyntaxQuote => {
+                    let inner_env: Map<str, jolt.vm.value.JVal> = Map.new()
+                    let .Some(inner_val) = syntax_quote_node(mut heap, mut ctx, tree, bytes, form, mut inner_env, mut anon, mut diags) else {
+                        return .None
+                    }
+                    .Some(syntax_quote_jval(mut heap, mut ctx, inner_val, mut gensym_env))
+                }
+                .Quote => {
+                    let q_sym = wrap_quote(mut heap, make_symbol(mut heap, .None, "quote"))
+                    let .Some(inner_sq) = syntax_quote_node(mut heap, mut ctx, tree, bytes, form, mut gensym_env, mut anon, mut diags) else {
+                        return .None
+                    }
+                    let list_s = core_sym(mut heap, "list")
+                    let p0 = jolt.vm.ops.list_from_slice(mut heap, [list_s, q_sym])
+                    let p1 = jolt.vm.ops.list_from_slice(mut heap, [list_s, inner_sq])
+                    .Some(build_sq_seq_concat(mut heap, [p0, p1]))
+                }
+                .Deref => {
+                    let d_sym = wrap_quote(mut heap, core_sym(mut heap, "deref"))
+                    let .Some(inner_sq) = syntax_quote_node(mut heap, mut ctx, tree, bytes, form, mut gensym_env, mut anon, mut diags) else {
+                        return .None
+                    }
+                    let list_s = core_sym(mut heap, "list")
+                    let p0 = jolt.vm.ops.list_from_slice(mut heap, [list_s, d_sym])
+                    let p1 = jolt.vm.ops.list_from_slice(mut heap, [list_s, inner_sq])
+                    .Some(build_sq_seq_concat(mut heap, [p0, p1]))
+                }
+                .VarQuote => {
+                    let v_sym = wrap_quote(mut heap, make_symbol(mut heap, .None, "var"))
+                    let .Some(inner_sq) = syntax_quote_node(mut heap, mut ctx, tree, bytes, form, mut gensym_env, mut anon, mut diags) else {
+                        return .None
+                    }
+                    let list_s = core_sym(mut heap, "list")
+                    let p0 = jolt.vm.ops.list_from_slice(mut heap, [list_s, v_sym])
+                    let p1 = jolt.vm.ops.list_from_slice(mut heap, [list_s, inner_sq])
+                    .Some(build_sq_seq_concat(mut heap, [p0, p1]))
+                }
+            }
+        }
+        .Metadata { metadata, target } => {
+            let .Some(target_sq) = syntax_quote_node(mut heap, mut ctx, tree, bytes, target, mut gensym_env, mut anon, mut diags) else {
+                return .None
+            }
+            let meta_sq: jolt.vm.value.JVal = match tree.nodes[metadata.index].kind {
+                .Keyword { .. } => {
+                    let .Some(kv) = convert_one_required(mut heap, mut ctx, tree, bytes, metadata, mut anon, mut diags) else {
+                        return .None
+                    }
+                    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = [(kv, jolt.vm.value.JVal.true_val())]
+                    jolt.vm.ops.map_from_pairs(mut heap, pairs)
+                }
+                .String(_) | .Symbol => {
+                    let .Some(mv) = syntax_quote_node(mut heap, mut ctx, tree, bytes, metadata, mut gensym_env, mut anon, mut diags) else {
+                        return .None
+                    }
+                    let k_tag = jolt.vm.heap.intern_keyword(mut heap, .None, "tag")
+                    let hm_s = core_sym(mut heap, "hash-map")
+                    jolt.vm.ops.list_from_slice(mut heap, [hm_s, k_tag, mv])
+                }
+                _ => {
+                    let .Some(mv) = syntax_quote_node(mut heap, mut ctx, tree, bytes, metadata, mut gensym_env, mut anon, mut diags) else {
+                        return .None
+                    }
+                    mv
+                }
+            }
+            let wm_s = core_sym(mut heap, "with-meta")
+            .Some(jolt.vm.ops.list_from_slice(mut heap, [wm_s, target_sq, meta_sq]))
+        }
+        .Collection { kind, children } => {
+            match kind {
+                .List => {
+                    let parts: Vec<jolt.vm.value.JVal> = []
+                    expand_sq_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut gensym_env, mut anon, mut diags, mut parts)
+                    if parts.is_empty() {
+                        let list_s = core_sym(mut heap, "list")
+                        return .Some(jolt.vm.ops.list_from_slice(mut heap, [list_s]))
+                    }
+                    .Some(build_sq_seq_concat(mut heap, parts))
+                }
+                .Vector => {
+                    let parts: Vec<jolt.vm.value.JVal> = []
+                    expand_sq_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut gensym_env, mut anon, mut diags, mut parts)
+                    let seq_cat = build_sq_seq_concat(mut heap, parts)
+                    let vec_s = core_sym(mut heap, "vec")
+                    .Some(jolt.vm.ops.list_from_slice(mut heap, [vec_s, seq_cat]))
+                }
+                .Map => {
+                    let parts: Vec<jolt.vm.value.JVal> = []
+                    expand_sq_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut gensym_env, mut anon, mut diags, mut parts)
+                    let seq_cat = build_sq_seq_concat(mut heap, parts)
+                    let apply_s = core_sym(mut heap, "apply")
+                    let hm_s = core_sym(mut heap, "hash-map")
+                    .Some(jolt.vm.ops.list_from_slice(mut heap, [apply_s, hm_s, seq_cat]))
+                }
+                .Set => {
+                    let parts: Vec<jolt.vm.value.JVal> = []
+                    expand_sq_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut gensym_env, mut anon, mut diags, mut parts)
+                    let seq_cat = build_sq_seq_concat(mut heap, parts)
+                    let apply_s = core_sym(mut heap, "apply")
+                    let hs_s = core_sym(mut heap, "hash-set")
+                    .Some(jolt.vm.ops.list_from_slice(mut heap, [apply_s, hs_s, seq_cat]))
+                }
+                .AnonymousFn => {
+                    let .Some(fn_val) = convert_one_required(mut heap, mut ctx, tree, bytes, id, mut anon, mut diags) else {
+                        return .None
+                    }
+                    .Some(syntax_quote_jval(mut heap, mut ctx, fn_val, mut gensym_env))
+                }
+            }
+        }
+        .NamespacedMap { auto_resolve, namespace_span, map } => {
+            let .Some(ns_str) = resolve_ns_map_namespace(ctx, bytes, auto_resolve, namespace_span, span, mut diags) else {
+                return .None
+            }
+            match tree.nodes[map.index].kind {
+                .Collection { kind: .Map, children } => {
+                    let parts: Vec<jolt.vm.value.JVal> = []
+                    let i: u64 = 0
+                    while i < children.len() {
+                        let cid = children[i]
+                        let is_key_pos = (i & 1) == 0
+                        if is_key_pos {
+                            match tree.nodes[cid.index].kind {
+                                .Keyword { .. } => {
+                                    if convert_one_required(mut heap, mut ctx, tree, bytes, cid, mut anon, mut diags) is .Some(kv) {
+                                        let qk = qualify_ns_map_key(mut heap, ns_str, kv)
+                                        let list_s = core_sym(mut heap, "list")
+                                        parts.push(jolt.vm.ops.list_from_slice(mut heap, [list_s, qk]))
+                                    }
+                                    i += 1
+                                    continue
+                                }
+                                .Symbol => {
+                                    if convert_one_required(mut heap, mut ctx, tree, bytes, cid, mut anon, mut diags) is .Some(sv) {
+                                        let qk = qualify_ns_map_key(mut heap, ns_str, sv)
+                                        let list_s = core_sym(mut heap, "list")
+                                        parts.push(jolt.vm.ops.list_from_slice(mut heap, [list_s, wrap_quote(mut heap, qk)]))
+                                    }
+                                    i += 1
+                                    continue
+                                }
+                                _ => ()
+                            }
+                        }
+                        let single: Vec<jolt.parser.NodeId> = [cid]
+                        expand_sq_children_into(mut heap, mut ctx, tree, bytes, single, mut gensym_env, mut anon, mut diags, mut parts)
+                        i += 1
+                    }
+                    let seq_cat = build_sq_seq_concat(mut heap, parts)
+                    let apply_s = core_sym(mut heap, "apply")
+                    let hm_s = core_sym(mut heap, "hash-map")
+                    .Some(jolt.vm.ops.list_from_slice(mut heap, [apply_s, hm_s, seq_cat]))
+                }
+                _ => {
+                    diags.push(make_diag(ctx, "Namespaced map requires a map literal", span))
+                    .None
+                }
+            }
+        }
+        .Tagged { tag, form } => {
+            let tag_span = tree.nodes[tag.index].span
+            let .Some(tag_txt) = span_str(bytes, tag_span) else {
+                diags.push(make_diag(ctx, "Invalid UTF-8 in reader tag", tag_span))
+                return .None
+            }
+            let .Some(val_sq) = syntax_quote_node(mut heap, mut ctx, tree, bytes, form, mut gensym_env, mut anon, mut diags) else {
+                return .None
+            }
+            if ctx.data_readers.get_view(tag_txt) is .Some(reader_fn_str) {
+                let (r_ns, r_name) = split_ns_name(reader_fn_str.to_owned())
+                let r_sym = make_symbol(mut heap, r_ns, r_name)
+                return .Some(jolt.vm.ops.list_from_slice(mut heap, [r_sym, val_sq]))
+            }
+            let (t_ns, t_name) = split_ns_name(tag_txt)
+            let t_sym = make_symbol(mut heap, t_ns, t_name)
+            let tl_sym = make_symbol(mut heap, .None, "tagged-literal")
+            let q_tag = wrap_quote(mut heap, t_sym)
+            .Some(jolt.vm.ops.list_from_slice(mut heap, [tl_sym, q_tag, val_sq]))
+        }
+    }
+}
+
+// ============================================================================
+// Top-level reading APIs
+// ============================================================================
+
+pub fn convert_tree(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8]
+) -> ReadResult {
+    let forms: Vec<jolt.vm.value.JVal> = []
+    let diags: Vec<ReadDiag> = []
+    let anon = AnonFnState.inactive()
+    for root in tree.roots {
+        convert_node_into(mut heap, mut ctx, tree, bytes, root, mut anon, mut diags, mut forms)
+    }
+    ReadResult { forms, diags }
+}
+
+@overflow(wrap)
+pub fn read_all_forms(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    source: str
+) -> ReadResult {
+    ctx.set_source(source)
+    let bytes: [u8] = source
+    let parser = jolt.parser.Parser.with_capacity(bytes.len() / 6 + 8)
+    let roots: Vec<jolt.parser.NodeId> = []
+    let diags: Vec<ReadDiag> = []
+    loop {
+        let step = try parser.read_form(bytes)
+        match step {
+            .Ok(.Some(id)) => roots.push(id)
+            .Ok(.None) => break
+            .Err(err) => {
+                diags.push(diag_from_parse_error(ctx, err))
+                break
+            }
+        }
+    }
+    let tree = jolt.parser.SyntaxTree {
+        nodes: parser.into_nodes()
+        roots
+    }
+    let forms: Vec<jolt.vm.value.JVal> = []
+    let anon = AnonFnState.inactive()
+    for root in tree.roots {
+        convert_node_into(mut heap, mut ctx, tree, bytes, root, mut anon, mut diags, mut forms)
+    }
+    ReadResult { forms, diags }
+}
+
+pub fn read_one_form(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ReadContext,
+    source: str
+) -> Result<Option<jolt.vm.value.JVal>, ReadDiag> {
+    ctx.set_source(source)
+    let bytes: [u8] = source
+    let parser = jolt.parser.Parser.new()
+    let forms: Vec<jolt.vm.value.JVal> = []
+    let diags: Vec<ReadDiag> = []
+    let anon = AnonFnState.inactive()
+    loop {
+        let step = try parser.read_form(bytes)
+        match step {
+            .Ok(.Some(id)) => {
+                let nodes_snap = std.mem.take(mut parser.nodes)
+                let tree = jolt.parser.SyntaxTree { nodes: move nodes_snap, roots: [id] }
+                convert_node_into(mut heap, mut ctx, tree, bytes, id, mut anon, mut diags, mut forms)
+                parser.nodes = move tree.nodes
+                if !diags.is_empty() {
+                    return .Err(clone_diag(diags[0]))
+                }
+                if !forms.is_empty() {
+                    return .Ok(.Some(forms[0]))
+                }
+            }
+            .Ok(.None) => return .Ok(.None)
+            .Err(err) => return .Err(diag_from_parse_error(ctx, err))
+        }
+    }
+    .Ok(.None)
+}
