@@ -1209,24 +1209,15 @@
            :jvm "nil"
            :jolt "3"}
    :note "The class, message and cause match the JVM's (RuntimeException, NumberFormatException, IllegalArgumentException); the data is what jolt's error report and JOLT_DIAG read the kind and position from. Code that asks (instance? clojure.lang.IExceptionInfo e) first behaves identically, and (str e) does not include it."}
-  ;; Where a LineNumberingPushbackReader stands after a read error other than EOF.
+  ;; Where a stream stands after a data reader inside a collection throws.
   {:category :reader-model
-   :behavior "the :clojure.error/column of the LispReader$ReaderException for a non-EOF read error, e.g. an unmatched ) or an invalid number"
-   :jvm "past what the reader consumed: the delimiter, the whole token, the whole collection"
-   :jolt "the error's own position: the start of the offending text"
-   :check {:expr "(ex-data (try (read (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"  )\"))) (catch Exception e e)))"
-           :jvm "#:clojure.error{:line 1, :column 4}"
-           :jolt "#:clojure.error{:line 1, :column 3}"}
-   :note "EOF errors — the incomplete input a REPL meets — stand where the JVM's do, past the input. The reader here works over a string and raises at the position it judges, which the error report also points at; the JVM's position is a side effect of how far its char-by-char reader got. The stream does move past the offending text either way, so a REPL reads on."}
-  ;; A token's terminator: the JVM reads it and pushes it back.
-  {:category :reader-model
-   :behavior "LineNumberingPushbackReader line/column right after reading a symbol, number or keyword"
-   :jvm "one character further on: the reader read the terminator and pushed it back (a newline is counted, the column steps back)"
-   :jolt "just past the token"
-   :check {:expr "(let [r (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"a\\nb\"))] (read r) [(.getLineNumber r) (.getColumnNumber r)])"
-           :jvm "[2 0]"
-           :jolt "[1 2]"}
-   :note "Forms that end in a delimiter (lists, vectors, maps, strings) and end of input leave identical counters. Reproducing the read-and-push-back would put a character in the pushback buffer after every token, which takes the next read off the string-indexed fast path onto the drain-and-refill one."}
+   :behavior "where a stream stands, and the :clojure.error/column of the LispReader$ReaderException, when a data reader throws on a tagged form inside a collection, e.g. (#inst 5 1)"
+   :jvm "just past the tagged form"
+   :jolt "past the whole top-level form"
+   :check {:expr "(:clojure.error/column (ex-data (try (read (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"(#inst 5 1)\"))) (catch Exception e e))))"
+           :jvm "9"
+           :jolt "12"}
+   :note "The reader here reads a top-level form whole and then runs its data readers over it, so by the time one throws the text is all read. Every error the reader itself raises stands where the JVM's does, and a REPL reads on from the next form rather than from the middle of the one that failed."}
   ;; One value's printed text reaches a Writer as one write.
   {:category :printer-model
    :behavior "the calls a Writer bound to *out* receives while one value prints readably, e.g. (pr \"a\") or (prn [1 2])"

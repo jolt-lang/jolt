@@ -209,10 +209,7 @@
 ;; RTAG's method NAME of ARGC arguments, the receiver counted, as a procedure to
 ;; call with exactly that many, or #f. Found once per descriptor (slot 12), so a
 ;; call builds and counts no argument list.
-(define (rtag-method rtag name argc)
-  (let ((m (find-method-any-protocol-arity rtag name argc)))
-    (if (or (not m) (procedure? m)) m
-        (lambda args (apply jolt-invoke m args)))))
+(define (rtag-method rtag name argc) (find-method-any-protocol-arity rtag name argc))
 ;; The shape order is the JVM's print-method precedence, verified against it: ISeq
 ;; outranks IPersistentVector / IPersistentSet / IPersistentMap, and IRecord
 ;; outranks IPersistentMap (prefer-method), so a defrecord has no shape at all.

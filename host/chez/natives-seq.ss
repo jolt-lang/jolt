@@ -234,11 +234,6 @@
 ;; (conj! v (f o)), once the reduce has touched it; persistent! finishes. Any other source's fold is jolt's own, which
 ;; no user code sees, so it is a bare list (transient-test.ss pins mapv's bytes).
 ;; More collections: (into [] (map f ...)), whose fold is into's.
-;; What reduce1 folds of COLL: its seq for a type extended to CollReduce alone,
-;; which reduce1 walks as one, else COLL. set folds it with into.
-(def-var! "jolt.host" "reduce1-source"
-  (lambda (coll)
-    (if (and (user-coll-reduce coll) (not (iface-method coll "reduce" 3))) (jolt-seq coll) coll)))
 (define mapv-fun-mat (make-fun-mat fun-items->pvec empty-pvec #f #f))
 (define core-mapv
   (case-lambda
@@ -640,6 +635,8 @@
             (let ((v (make-vector n)))
               (do ((i 0 (fx+ i 1))) ((fx=? i n) v)
                 (vector-set! v i (pmap-seq-pick 0 a (fx* i 2))))))))
+    ;; an Iterable type's elements are its iterator's (records-dispatch.ss)
+    ((iterable->list coll) => (lambda (xs) (and (pair? xs) (list->vector xs))))
     (else
      (let ((s (jolt-seq coll)))
        (if (jolt-nil? s) #f (list->vector (seq->list s)))))))

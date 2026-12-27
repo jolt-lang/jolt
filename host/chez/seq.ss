@@ -2553,9 +2553,11 @@
 ;; A fail-fast java.util collection (one that keeps a modCount) reduces over its
 ;; own iterator, hasNext / next per element, as clojure.core.protocols'
 ;; iter-reduce does on the JVM, so a change the reducing fn makes is the next
-;; next()'s ConcurrentModificationException. The hook answers a stepper — a
-;; procedure that runs hasNext / next once and answers the element or
-;; reduce-iter-done — or #f. #f until a host sets it.
+;; next()'s ConcurrentModificationException. So does a type of the program's that
+;; is an Iterable (records-dispatch.ss iterable-stepper), one that is Seqable too
+;; included. The hook answers a stepper — a procedure that runs hasNext / next
+;; once and answers the element or reduce-iter-done — or #f. #f until a host sets
+;; it.
 (define jolt-reduce-iter-hook #f)
 (define reduce-iter-done (list 'reduce-iter-done))
 (define (reduce-iterator f acc step)
@@ -3287,7 +3289,7 @@
     ;; so a seq of a map's entries reduces as the map does, an empty
     ;; collection answers init, and an element that is no entry (a
     ;; vector included) is the ClassCastException of that cast
-    (else (reduce-seq (entry-kv-step f) init (jolt-seq coll)))))
+    (else (jolt-reduce (entry-kv-step f) init coll))))
 
 ;; (range) with no bound is clojure.lang.Iterate on the JVM — it IS (iterate inc' 0)
 ;; there — so it wears the same flavor jolt-iterate does.

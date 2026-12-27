@@ -167,7 +167,7 @@
      ;; defer (seq coll) into the lazy-seq so a side-effecting source is not
      ;; realized at construction (dedupe is lazy, like Clojure's).
      (lazy-seq
-       (let [s (seq coll)]
+       (let [s (jolt.host/iter-seq coll)]
          (if s
            (cons (first s) (step (rest s) (first s)))
            nil))))))

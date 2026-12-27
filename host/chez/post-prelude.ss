@@ -302,7 +302,7 @@
       ((stream e? ev)
        (if (reader-jhost? stream)
            (let-values (((form found? text) (host-reader-read stream #f #f (jolt-truthy? e?) #t)))
-             (jolt-vector (if found? form ev) (jstring-trim text)))
+             (jolt-vector (if found? form ev) (jstring-trim (fold-line-endings text))))
            (jolt-invoke ov-rps stream e? ev))))))
 
 ;; A throwable is not a collection, function, or meta carrier on the JVM. The

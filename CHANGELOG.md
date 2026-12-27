@@ -76,6 +76,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `(read r)` over `#_x )` answered end of input and threw away the rest of the
   stream. A closing delimiter where a form is required is "Unmatched delimiter" and
   the next read goes on past it, after `#_`, `^`, `'`, `@` and `#'` too.
+- A read that fails leaves its stream where the JVM's does, past what it had read:
+  the whole map in `({:a} b)`, where the next read used to answer `:a`. One that
+  failed in `#inst`, `#=`, a regex or `1/0` had moved nothing on, so a loop that read
+  past errors met the same one forever. The line and column of the
+  `LispReader$ReaderException` are that place too.
+- `getLineNumber` and `getColumnNumber` of a `LineNumberingPushbackReader` after a
+  symbol, number, keyword or character count the character that ended it, which the
+  reader read and pushed back: a newline there is a line more.
+- A string or regex literal that spans lines in a source file with CRLF line endings
+  has `\n` between them, as on the JVM, and so does one read off a
+  `LineNumberingPushbackReader` or `with-in-str`. It had `\r\n`.
+- `read+string` at the end of input answers the text it read past, a trailing comment
+  say, and not `""`.
+- `^:a 1` is an IllegalArgumentException, "Metadata can only be applied to IMetas".
+- `reduce`, and `into`, `vec`, `mapv`, `sort` and the rest that fold with it, walk the
+  iterator of a type that is both `Iterable` and `Seqable`, and `every?`, `get-in` and
+  `select-keys` its seq even if it is an `IReduce`, as on the JVM.
+- `extend` takes any function-like value for a method: a keyword, a map, a set, a var
+  or a multimethod. Calling the method threw ClassCastException.
 - `:line` and `:column` metadata counts a lone carriage return as a line end, as
   `LineNumberingPushbackReader` does.
 - `proxy-super` works in a proxy of `APersistentVector`, `APersistentSet` or an

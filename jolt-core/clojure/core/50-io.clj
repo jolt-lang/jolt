@@ -40,7 +40,7 @@
   (-read-form [rdr] "Next form; the reader-eof sentinel at end of input.")
   (-read+string [rdr eof-error? eof-value]
     "Next form plus the text consumed, trimmed as String.trim does, as
-    [form text]. On EOF: throws, or returns [eof-value \"\"] when eof-error? is false.")
+    [form text]. On EOF: throws, or returns [eof-value text] when eof-error? is false.")
   (-read-eof [rdr]
     "Raises end of input, as a read of this reader does when it finds nothing:
     the LispReader$ReaderException standing past the input.")
@@ -113,6 +113,9 @@
           (line-start! line-start false)
           (nth r 0)))))
 
+;; read+string's text: what the read took, as the reference's reader hands it over
+(defn- read-text [s from to] (__jtrim (__fold-line-endings (subs s from to))))
+
 (defn- string-read+string [s pos line-start closed numbering eof-error? eof-value]
   (reader-open! closed)
   (let [p @pos
@@ -122,10 +125,10 @@
           (reset! pos (count s))
           (if eof-error?
             (__read-eof s numbering)
-            [eof-value ""]))
+            [eof-value (read-text s p (count s))]))
       (do (reset! pos (nth r 1))
           (line-start! line-start false)
-          [(nth r 0) (__jtrim (subs s p (nth r 1)))]))))
+          [(nth r 0) (read-text s p (nth r 1))]))))
 
 (defn- string-read-char [s pos line-start closed]
   (reader-open! closed)
@@ -253,14 +256,15 @@
             (let [line (__stdin-read-line)]
               (if (nil? line)
                 (do (line-start! stdin-line-start true)
+                    (reset! stdin-buf [s (count s)])
                     (if eof-error?
                       (__read-eof s stdin-numbering)
-                      [eof-value ""]))
+                      [eof-value (read-text s p (count s))]))
                 (do (stdin-drop! s p)
                     (reset! stdin-buf [(str (subs s p) line "\n") 0]) (recur))))
             (do (reset! stdin-buf [s (nth r 1)])
                 (line-start! stdin-line-start false)
-                [(nth r 0) (__jtrim (subs s p (nth r 1)))])))))
+                [(nth r 0) (read-text s p (nth r 1))])))))
     (-read-eof [_] (__read-eof (nth @stdin-buf 0) stdin-numbering))
     ;; A character comes off the same buffer the form and line ops read, so the
     ;; three interleave: clojure.main/repl-read skips whitespace character by

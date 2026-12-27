@@ -208,6 +208,7 @@ interrupt!
 interrupt-on-sigint!
 interrupted?
 invoke-rewriter
+iter-seq
 jar-entry-string
 java-coll-value-class
 java-coll-value-items
@@ -296,7 +297,6 @@ record-field-kw?
 record-shapes
 record-type?
 record-value-tag
-reduce1-source
 ref-get
 ref-put!
 refine-extension!
@@ -331,10 +331,12 @@ scheme-version
 script-mode!
 seed-callable?
 self-exe
+seq-walk-source
 set-default-zone-provider!
 set-dispatch-macro!
 set-field!
 set-instant-ctor!
+set-source
 set-source-roots!
 set-static-field!
 set-trace-off!

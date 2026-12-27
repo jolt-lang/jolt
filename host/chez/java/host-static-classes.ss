@@ -2430,24 +2430,25 @@
                 e)))))
 (set! jolt-reduce-iter-hook
   (lambda (x)
-    (and (jutil-modcount-reader x)
-         (if (al-family? x)
-             ;; ArrayList$Itr / LinkedList$ListItr, stepped directly
-             (let ((it (al-iterator x)))
-               (lambda () (if (ali-has-next? it) (ali-next it) reduce-iter-done)))
-             (let ((e (or (reduce-iter-entry (jhost-tag x)) (reduce-iter-learn! x))))
-               (and e
-                    (let* ((it ((vector-ref e 2) x))
-                           (c (let ((c (vector-ref e 3)))
-                                (if (and (jhost? it) (eq? (jhost-tag it) (vector-ref c 0)))
-                                    c
-                                    (let ((c (vector (and (jhost? it) (jhost-tag it))
-                                                     (iterator-seq-method it "hasNext")
-                                                     (iterator-seq-method it "next"))))
-                                      (vector-set! e 3 c)
-                                      c))))
-                           (has? (vector-ref c 1)) (next (vector-ref c 2)))
-                      (lambda () (if (jolt-truthy? (has? it)) (next it) reduce-iter-done)))))))))
+    (cond ((not (jutil-modcount-reader x)) (iterable-stepper x)) ; records-dispatch.ss
+          ((al-family? x)
+           ;; ArrayList$Itr / LinkedList$ListItr, stepped directly
+           (let ((it (al-iterator x)))
+             (lambda () (if (ali-has-next? it) (ali-next it) reduce-iter-done))))
+          (else
+           (let ((e (or (reduce-iter-entry (jhost-tag x)) (reduce-iter-learn! x))))
+             (and e
+                  (let* ((it ((vector-ref e 2) x))
+                         (c (let ((c (vector-ref e 3)))
+                              (if (and (jhost? it) (eq? (jhost-tag it) (vector-ref c 0)))
+                                  c
+                                  (let ((c (vector (and (jhost? it) (jhost-tag it))
+                                                   (iterator-seq-method it "hasNext")
+                                                   (iterator-seq-method it "next"))))
+                                    (vector-set! e 3 c)
+                                    c))))
+                         (has? (vector-ref c 1)) (next (vector-ref c 2)))
+                    (lambda () (if (jolt-truthy? (has? it)) (next it) reduce-iter-done)))))))))
 (register-modcount! "hashset" hm-mc)
 (register-modcount! "hashmap" hm-mc)
 (register-modcount! "jx-weak-hashmap" hm-mc)

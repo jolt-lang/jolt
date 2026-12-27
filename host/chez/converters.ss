@@ -338,6 +338,9 @@
               (else last)))))
     ((cseqn? coll) (make-pvec (cseqn->vector coll)))
     ((or (cseq? coll) (jolt-lazyseq? coll)) (runs->pvec (seq-gather-runs (jolt-seq coll))))
+    ;; an Iterable that is no ISeq gives its iterator's elements
+    ;; (records-dispatch.ss), as LazilyPersistentVector.create reads them
+    ((and (not (jolt-seq? coll)) (iterable->list coll)) => (lambda (xs) (make-pvec (list->vector xs))))
     (else (check-to-array coll) (make-pvec (list->vector (seq->list coll))))))
 ;; RT.toArray's refusal, which vec and to-array make of a value they cannot walk.
 (define (check-to-array coll)
