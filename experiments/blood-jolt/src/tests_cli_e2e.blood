@@ -33,7 +33,7 @@ priv fn run_captured(
     project_dir: str,
     env_cfg: jolt.jolt_cli.CliEnvConfig,
     stdin_text: str
-) -> (u8, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+) -> (u8, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     provide { std.sys.Stdio.Capture } {
         if !stdin_text.is_empty() {
             std.sys.Stdio.Capture.feed_text(stdin_text)
@@ -46,6 +46,7 @@ priv fn run_captured(
 }
 
 test "jolt_cli_e2e_eval_expr_and_nil_suppression" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_cli_eval_")
         let .Ok(tmp) = move td else {
@@ -85,9 +86,11 @@ test "jolt_cli_e2e_eval_expr_and_nil_suppression" {
 
         let _ = try tmp.close()
     }
+    } }
 }
 
 test "jolt_cli_e2e_run_file_and_command_line_args" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_cli_run_")
         let .Ok(tmp) = move td else {
@@ -118,9 +121,11 @@ test "jolt_cli_e2e_run_file_and_command_line_args" {
 
         let _ = try tmp.close()
     }
+    } }
 }
 
 test "jolt_cli_e2e_main_ns_deps_require_and_jbc1_warm_hit" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_cli_main_")
         let .Ok(tmp) = move td else {
@@ -180,9 +185,11 @@ test "jolt_cli_e2e_main_ns_deps_require_and_jbc1_warm_hit" {
 
         let _ = try tmp.close()
     }
+    } }
 }
 
 test "jolt_cli_e2e_runtime_loader_hooks" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_cli_hooks_")
         let .Ok(tmp) = move td else {
@@ -232,9 +239,11 @@ test "jolt_cli_e2e_runtime_loader_hooks" {
 
         let _ = try tmp.close()
     }
+    } }
 }
 
 test "jolt_cli_e2e_jimg_core_image_completeness_roundtrip_and_corruption" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         // 1. Exact host fn completeness check: register_core_host_fns == install_core_runtime + ensure_compiler_runtime
         let vm_full = jolt.vm.eval.Vm.new()
@@ -316,9 +325,11 @@ test "jolt_cli_e2e_jimg_core_image_completeness_roundtrip_and_corruption" {
 
         let _ = try tmp.close()
     }
+    } }
 }
 
 test "jolt_cli_e2e_pipe_readline_flush_nanotime_and_repl" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_cli_pipe_")
         let .Ok(tmp) = move td else {
@@ -340,9 +351,11 @@ test "jolt_cli_e2e_pipe_readline_flush_nanotime_and_repl" {
 
         let _ = try tmp.close()
     }
+    } }
 }
 
 test "jolt_phase4a_continuations_ns_require" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_cont_")
         let .Ok(tmp) = move td else {
@@ -357,9 +370,11 @@ test "jolt_phase4a_continuations_ns_require" {
         assert_msg(o == "[42 true false]\n", "got stdout='$o' stderr='$e'")
         let _ = try tmp.close()
     }
+    } }
 }
 
 test "jolt_phase4a_jvm_std_classes_and_imports" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_jvm_")
         let .Ok(tmp) = move td else {
@@ -374,9 +389,11 @@ test "jolt_phase4a_jvm_std_classes_and_imports" {
         assert_msg(o == "[123456789 250 1000 \"00000000-0000-0000-0000-000000000001\" 1 7 15 \"15\" \"hi!\" true true true true true]\n", "got stdout='$o' stderr='$e'")
         let _ = try tmp.close()
     }
+    } }
 }
 
 test "jolt_phase4a_macro_lazy_seq_and_delay_body" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_mac_")
         let .Ok(tmp) = move td else {
@@ -391,9 +408,11 @@ test "jolt_phase4a_macro_lazy_seq_and_delay_body" {
         assert_msg(o == "[42 99 99 2]\n", "got stdout='$o' stderr='$e'")
         let _ = try tmp.close()
     }
+    } }
 }
 
 test "jolt_phase4a_record_ops_and_core_fns" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_rec_")
         let .Ok(tmp) = move td else {
@@ -408,9 +427,11 @@ test "jolt_phase4a_record_ops_and_core_fns" {
         assert_msg(o == "[10 nil 20 :nf 2 3 15 30 {:x 10, :z 30} 99 7 15 42]\n", "got stdout='$o' stderr='$e'")
         let _ = try tmp.close()
     }
+    } }
 }
 
 test "jolt_phase4a_multimethod_global_hierarchy" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_mm_")
         let .Ok(tmp) = move td else {
@@ -425,9 +446,11 @@ test "jolt_phase4a_multimethod_global_hierarchy" {
         assert_msg(o == "[true 42 -1 true 2]\n", "got stdout='$o' stderr='$e'")
         let _ = try tmp.close()
     }
+    } }
 }
 
 test "jolt_phase4a_kw_destructuring_and_run_bang" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let td = try std.r#test.TempDir.with_prefix("jolt_p4a_dest_")
         let .Ok(tmp) = move td else {
@@ -442,4 +465,54 @@ test "jolt_phase4a_kw_destructuring_and_run_bang" {
         assert_msg(o == "[nil [1 2 3] [3 9] [4 5]]\n", "got stdout='$o' stderr='$e'")
         let _ = try tmp.close()
     }
+    } }
+}
+
+test "jolt_phase5b_cli_jit_parity_and_profile_stats" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p5b_jit_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let env_jit = jolt.jolt_cli.CliEnvConfig {
+            cache_dir: cache_dir.clone()
+            aot_cache_enabled: false
+            core_image_enabled: false
+            no_jit: false
+            profile_boot: true
+        }
+        let env_nojit = jolt.jolt_cli.CliEnvConfig {
+            cache_dir: cache_dir.clone()
+            aot_cache_enabled: false
+            core_image_enabled: false
+            no_jit: true
+            profile_boot: true
+        }
+        let expr = "(do (defn sum-to [n] (loop [i 0 acc 0] (if (< i n) (recur (inc i) (+ acc i)) acc))) (println (loop [k 0 tot 0] (if (< k 60) (recur (inc k) (+ tot (sum-to 40))) tot))))"
+
+        let (cj, oj, ej) = run_captured(["-e", expr.clone()], tmp.path(), env_jit, "")
+        let (cn, on, en) = run_captured(["-e", expr.clone()], tmp.path(), env_nojit, "")
+        assert_msg(cj == 0 && cn == 0, "jit_err=$ej nojit_err=$en")
+        assert_msg(oj == "46800\n" && on == oj, "jit_out='$oj' nojit_out='$on'")
+        assert_msg(ej.contains("jit_compiled=") && ej.contains("jit_entries=") && ej.contains("jit_osr=") && ej.contains("jit_bailouts=") && ej.contains("jit_ns="), "missing jit keys in '$ej'")
+        assert_msg(!ej.contains("jit_compiled=0 "), "expected jit_compiled>0 in '$ej'")
+        assert_msg(!ej.contains("jit_entries=0 "), "expected jit_entries>0 in '$ej'")
+        assert_msg(en.contains("jit_compiled=0 ") && en.contains("jit_entries=0 "), "expected disabled jit stats in '$en'")
+
+        let script = std.path.join(tmp.path(), "hot.clj")
+        write_text_checked(script, "$expr\n")
+        let (rfj, rfoj, rfej) = run_captured(["run", script.clone()], tmp.path(), env_jit, "")
+        let (rfn, rfon, rfen) = run_captured(["run", script], tmp.path(), env_nojit, "")
+        assert_msg(rfj == 0 && rfn == 0, "file jit_err=$rfej nojit_err=$rfen")
+        assert_msg(rfoj == "46800\n" && rfon == rfoj, "file jit_out='$rfoj' nojit_out='$rfon'")
+        assert_msg(!rfej.contains("jit_compiled=0 ") && !rfej.contains("jit_entries=0 "), "expected hot file jit stats in '$rfej'")
+        assert_msg(rfen.contains("jit_compiled=0 ") && rfen.contains("jit_entries=0 "), "expected disabled file jit stats in '$rfen'")
+
+        let _ = try tmp.close()
+    }
+    } }
 }
