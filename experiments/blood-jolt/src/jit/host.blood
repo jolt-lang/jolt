@@ -133,6 +133,10 @@ pub fn JitTarget.is_supported(t: JitTarget) -> bool {
 
 pub const JVAL_TAG_SHIFT: u64 = 48
 pub const JVAL_FIXNUM_TAG: u64 = 0xFFF8
+pub const JVAL_TAG16_IMM: u64 = 0xFFF9
+pub const JVAL_TAG16_STR: u64 = 0xFFFA
+pub const JVAL_TAG16_OBJ: u64 = 0xFFFB
+pub const JVAL_TAG32_FLOAT32: u64 = 0xFFF9_0003
 pub const JVAL_FIXNUM_PREFIX: u64 = 0xFFF8_0000_0000_0000
 pub const JVAL_INLINE_F64_LIMIT: u64 = 0xFFF8_0000_0000_0000
 pub const JVAL_PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF
@@ -179,6 +183,7 @@ pub fn jval_is_falsy(word: u64) -> bool {
 pub const CTX_REGS_PTR: u64 = 0
 pub const CTX_REG_COUNT: u64 = 1
 pub const CTX_CONSTS_PTR: u64 = 2
+pub const CTX_UPVALS_PTR: u64 = 2
 pub const CTX_VAR_ROOTS_PTR: u64 = 3
 pub const CTX_VAR_EVER_BOUND_PTR: u64 = 4
 pub const CTX_PROTO_ADDRS_PTR: u64 = 5
@@ -264,6 +269,7 @@ pub struct CodePool {
     pub chunks: Vec<CodeChunk>
     pub budget_bytes: u64
     pub target: JitTarget
+    pub version: u64
     page_size: u64
     next_chunk_id: u64
     chunk_emitted: Vec<u64>
@@ -305,6 +311,7 @@ pub fn CodePool.with_budget(budget_bytes: u64) -> CodePool needs { bbp.host.sys.
         chunks: []
         budget_bytes
         target: detect_target()
+        version: 1u64
         page_size: host_page_size()
         next_chunk_id: 1
         chunk_emitted: []
@@ -520,6 +527,7 @@ pub fn CodePool.retire_chunk(mut pool: CodePool, chunk_idx: u64, epoch: u64) -> 
         retired_epoch: epoch
     }
     pool.stats_cache.retired_chunks += 1
+    pool.version += 1u64
     true
 }
 
@@ -540,6 +548,7 @@ pub fn CodePool.retire_chunk_by_id(mut pool: CodePool, chunk_id: u64, epoch: u64
                 retired_epoch: epoch
             }
             pool.stats_cache.retired_chunks += 1
+            pool.version += 1u64
             return true
         }
     }
@@ -611,6 +620,9 @@ pub fn CodePool.retire_all_active(mut pool: CodePool, epoch: u64) -> u64 {
         }
     }
     pool.stats_cache.retired_chunks += count
+    if count > 0 {
+        pool.version += 1u64
+    }
     count
 }
 
@@ -650,6 +662,9 @@ pub fn CodePool.reclaim_before_epoch(mut pool: CodePool, safe_epoch: u64) -> u64
     }
     pool.chunks = move kept_chunks
     pool.chunk_emitted = move kept_emitted
+    if reclaimed > 0 {
+        pool.version += 1u64
+    }
     reclaimed
 }
 
@@ -664,6 +679,7 @@ pub fn CodePool.destroy(mut pool: CodePool) needs { bbp.host.sys.BbpHostSys } {
     pool.chunks.clear()
     pool.chunk_emitted.clear()
     pool.stats_cache = CodePoolStats.empty()
+    pool.version += 1u64
 }
 
 // ---------------------------------------------------------------------------

@@ -68,13 +68,16 @@ priv struct Rel32Fixup {
     disp_offset: u64
     label: u64
     patched: bool
+    next_fixup: i32
 }
 
 pub struct AsmBuf {
     pub code: Vec<u8>
     pub range_overflow: bool
     labels: Vec<i64>
+    label_head: Vec<i32>
     fixups: Vec<Rel32Fixup>
+    unresolved_count: u64
 }
 
 pub fn AsmBuf.new() -> AsmBuf {
@@ -82,7 +85,9 @@ pub fn AsmBuf.new() -> AsmBuf {
         code: []
         range_overflow: false
         labels: []
+        label_head: []
         fixups: []
+        unresolved_count: 0u64
     }
 }
 
@@ -164,6 +169,7 @@ priv fn emit_mem_modrm(mut code: Vec<u8>, reg_field: u8, base: u8, disp: i32) {
 pub fn AsmBuf.new_label(mut a: AsmBuf) -> u64 {
     let id = a.labels.len()
     a.labels.push(-1)
+    a.label_head.push(-1i32)
     id
 }
 
@@ -172,22 +178,30 @@ pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
     assert a.labels[label] < 0
     let target = a.code.len().to_i64()
     a.labels[label] = target
-    for i in 0..a.fixups.len() {
-        let f = a.fixups[i]
-        if !f.patched && f.label == label {
+    let cur = a.label_head[label]
+    while cur >= 0i32 {
+        let idx = cur.to_u64()
+        let f = a.fixups[idx]
+        if !f.patched {
             let rel = target - (f.disp_offset.to_i64() + 4)
             if rel < -2_147_483_648 || rel > 2_147_483_647 {
                 a.range_overflow = true
             } else {
                 write_i32_at(mut a.code, f.disp_offset, rel.to_i32())
             }
-            a.fixups[i] = Rel32Fixup {
+            a.fixups[idx] = Rel32Fixup {
                 disp_offset: f.disp_offset
                 label: f.label
                 patched: true
+                next_fixup: -1i32
+            }
+            if a.unresolved_count > 0u64 {
+                a.unresolved_count -= 1u64
             }
         }
+        cur = f.next_fixup
     }
+    a.label_head[label] = -1i32
 }
 
 /// Patch a `rel32` displacement at `disp_offset` (returned by `jmp_placeholder` /
@@ -206,19 +220,15 @@ pub fn AsmBuf.try_finish(mut a: AsmBuf) -> Result<Vec<u8>, str> {
     if a.range_overflow {
         return .Err("x64_asm: rel32 branch displacement out of range")
     }
-    for i in 0..a.fixups.len() {
-        if !a.fixups[i].patched {
-            return .Err("x64_asm: unresolved branch fixup")
-        }
+    if a.unresolved_count != 0u64 {
+        return .Err("x64_asm: unresolved branch fixup")
     }
     .Ok(a.code.clone())
 }
 
 pub fn AsmBuf.finish(mut a: AsmBuf) -> Vec<u8> {
     assert !a.range_overflow
-    for i in 0..a.fixups.len() {
-        assert a.fixups[i].patched
-    }
+    assert a.unresolved_count == 0u64
     let out = a.code.clone()
     out
 }
@@ -531,11 +541,16 @@ priv fn emit_rel32_to_label(mut a: AsmBuf, label: u64) -> u64 {
         }
     } else {
         emit_u32le(mut a.code, 0)
+        let fidx = a.fixups.len().to_i32()
+        let prev_head = a.label_head[label]
         a.fixups.push(Rel32Fixup {
             disp_offset
             label
             patched: false
+            next_fixup: prev_head
         })
+        a.label_head[label] = fidx
+        a.unresolved_count += 1u64
     }
     disp_offset
 }

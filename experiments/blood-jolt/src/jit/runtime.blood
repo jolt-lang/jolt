@@ -59,6 +59,10 @@ pub struct CompiledProto {
     pub code_bytes: u64
     entry_pc: u32
     max_regs: u16
+    active_regs: u16
+    uses_upvals: bool
+    max_upval_idx: u32
+    auto_filtered: bool
     var_ic_slots: Vec<u32>
     arity_pcs: Vec<u32>
     arity_addrs: Vec<u64>
@@ -76,6 +80,10 @@ pub struct JitEngine {
     regs_buf: jolt.jit.host.RawU64Buf
     var_roots_buf: jolt.jit.host.RawU64Buf
     var_ever_bound_buf: jolt.jit.host.RawU64Buf
+    upvals_buf: jolt.jit.host.RawU64Buf
+    ctx_ptrs_initialized: bool
+    pc_backoff: Map<u64, (u64, u64, u64)>
+    disabled_pcs: Set<u64>
 }
 
 @derive(Copy, Eq, Show)
@@ -145,6 +153,24 @@ pub fn fn_proto_fingerprint(proto: jolt.vm.bytecode.FnProto) -> u64 {
     h = hash_mix(h, 0x06u64)
     h = hash_mix(h, proto.handlers.len())
     h = hash_mix(h, proto.switches.len())
+    for i in 0..proto.switches.len() {
+        let sw = proto.switches[i]
+        h = hash_mix(h, sw.default_pc.to_u64())
+        h = hash_mix(h, if sw.is_int_dense { 1u64 } else { 0u64 })
+        h = hash_mix(h, sw.min_int.to_u64())
+        h = hash_mix(h, sw.dense_targets.len())
+        for j in 0..sw.dense_targets.len() {
+            h = hash_mix(h, sw.dense_targets[j].to_u64())
+        }
+        h = hash_mix(h, sw.keys.len())
+        for j in 0..sw.keys.len() {
+            h = hash_mix(h, sw.keys[j].word)
+        }
+        h = hash_mix(h, sw.targets.len())
+        for j in 0..sw.targets.len() {
+            h = hash_mix(h, sw.targets[j].to_u64())
+        }
+    }
     h
 }
 
@@ -183,6 +209,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
     let regs_buf = jolt.jit.host.RawU64Buf.alloc(64) ?? empty_raw_buf()
     let var_roots_buf = jolt.jit.host.RawU64Buf.alloc(16) ?? empty_raw_buf()
     let var_ever_bound_buf = jolt.jit.host.RawU64Buf.alloc(16) ?? empty_raw_buf()
+    let upvals_buf = jolt.jit.host.RawU64Buf.alloc(8) ?? empty_raw_buf()
     let enabled = target.is_supported() && ctx_buf.addr != 0
     JitEngine {
         pool: move pool
@@ -196,6 +223,10 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         regs_buf
         var_roots_buf
         var_ever_bound_buf
+        upvals_buf
+        ctx_ptrs_initialized: false
+        pc_backoff: Map.new()
+        disabled_pcs: Set.new()
     }
 }
 
@@ -214,15 +245,23 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         regs_buf: empty_raw_buf()
         var_roots_buf: empty_raw_buf()
         var_ever_bound_buf: empty_raw_buf()
+        upvals_buf: empty_raw_buf()
+        ctx_ptrs_initialized: false
+        pc_backoff: Map.new()
+        disabled_pcs: Set.new()
     }
 }
 
 pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys } {
     engine.compiled.clear()
+    engine.pc_backoff.clear()
+    engine.disabled_pcs.clear()
     engine.ctx_buf.destroy()
     engine.regs_buf.destroy()
     engine.var_roots_buf.destroy()
     engine.var_ever_bound_buf.destroy()
+    engine.upvals_buf.destroy()
+    engine.ctx_ptrs_initialized = false
     engine.pool.destroy()
 }
 
@@ -306,122 +345,25 @@ pub fn reclaim_retired(
     engine.pool.reclaim_before_epoch(safe_epoch)
 }
 
-priv fn is_plan_profitable(plan: jolt.jit.plan.JitPlan) -> bool {
-    if plan.fast_op_count == 0u32 {
-        return false
-    }
-    // 1. Pure native proto (zero bailout boundaries).
-    if plan.bail_boundary_count == 0u32 && plan.fast_op_count >= 2u32 {
-        return true
-    }
-    let insn_len = plan.insns.len()
-    // 2. Native loop: at least one OSR target running >= 4 fast ops before any bailout.
-    for i in 0..plan.osr_entries.len() {
-        let pc = plan.osr_entries[i].0.to_u64()
-        if pc < plan.pc_to_insn.len() {
-            let start_idx = plan.pc_to_insn[pc]
-            if start_idx >= 0 {
-                let fast_run: u32 = 0u32
-                let idx = start_idx.to_u64()
-                while idx < insn_len {
-                    if plan.insns[idx].kind is .BailoutBoundary {
-                        break
-                    }
-                    fast_run += 1u32
-                    if fast_run >= 4u32 {
-                        return true
-                    }
-                    idx += 1
-                }
-            }
-        }
-    }
-    // 3. Substantial native prefix from an arity entry PC.
-    if plan.fast_op_count * 2 >= insn_len.to_u32() {
-        for i in 0..plan.arity_entry_pcs.len() {
-            let pc = plan.arity_entry_pcs[i].to_u64()
-            if pc < plan.pc_to_insn.len() {
-                let start_idx = plan.pc_to_insn[pc]
-                if start_idx >= 0 {
-                    let fast_run: u32 = 0u32
-                    let idx = start_idx.to_u64()
-                    while idx < insn_len {
-                        if plan.insns[idx].kind is .BailoutBoundary {
-                            break
-                        }
-                        fast_run += 1u32
-                        if fast_run >= 6u32 {
-                            return true
-                        }
-                        idx += 1
-                    }
-                }
-            }
+priv fn pc_in_list(pcs: [u32], pc: u32) -> bool {
+    for i in 0..pcs.len() {
+        if pcs[i] == pc {
+            return true
         }
     }
     false
 }
 
-priv fn jit_compile_proto_auto(
+priv fn compile_from_plan(
     mut engine: JitEngine,
-    mut proto: jolt.vm.bytecode.FnProto
+    mut proto: jolt.vm.bytecode.FnProto,
+    fp: u64,
+    move plan: jolt.jit.plan.JitPlan,
+    auto_filtered: bool,
+    allowed_pcs: [u32]
 ) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    if !engine.enabled || !engine.target.is_supported() || proto.jit_disabled {
-        engine.stats.skipped += 1
-        return false
-    }
-    if proto.jit_entry != 0 {
-        return true
-    }
-    let t0 = std.perf.now_ns()
-    let .Ok(plan) = jolt.jit.plan.build_plan(proto) else {
-        proto.jit_disabled = true
-        engine.stats.skipped += 1
-        engine.stats.jit_ns += (std.perf.now_ns() - t0)
-        return false
-    }
-    if !is_plan_profitable(plan) {
-        proto.jit_disabled = true
-        engine.stats.skipped += 1
-        engine.stats.jit_ns += (std.perf.now_ns() - t0)
-        return false
-    }
-    engine.stats.jit_ns += (std.perf.now_ns() - t0)
-    let ok = jit_compile_proto(mut engine, mut proto)
-    if !ok {
-        proto.jit_disabled = true
-    }
-    ok
-}
-
-pub fn jit_compile_proto(
-    mut engine: JitEngine,
-    mut proto: jolt.vm.bytecode.FnProto
-) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    if !engine.enabled || !engine.target.is_supported() || proto.jit_disabled {
-        engine.stats.skipped += 1
-        return false
-    }
     let t_start = std.perf.now_ns()
-    let fp = fn_proto_fingerprint(proto)
-    if proto.jit_entry != 0 {
-        if engine.compiled.get_view(proto.jit_entry) is .Some(cp) {
-            if !cp.invalidated
-                && engine.pool.is_chunk_active(cp.chunk_id)
-                && cp.proto_id == proto.id
-                && cp.entry_addr == proto.jit_entry
-                && cp.proto_fingerprint == fp
-            {
-                return true
-            }
-        }
-    }
-    let .Ok(plan) = jolt.jit.plan.build_plan(proto) else {
-        engine.stats.skipped += 1
-        engine.stats.jit_ns += (std.perf.now_ns() - t_start)
-        return false
-    }
-    if plan.fast_op_count == 0 {
+    if plan.fast_op_count == 0u32 {
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t_start)
         return false
@@ -472,15 +414,27 @@ pub fn jit_compile_proto(
     let osr_pcs: Vec<u32> = Vec.with_capacity(osr_pairs.len())
     let osr_addrs: Vec<u64> = Vec.with_capacity(osr_pairs.len())
     for i in 0..osr_pairs.len() {
-        osr_pcs.push(osr_pairs[i].0)
-        osr_addrs.push(base_addr + osr_pairs[i].1.to_u64())
+        let opc = osr_pairs[i].0
+        if !auto_filtered || pc_in_list(allowed_pcs, opc) {
+            osr_pcs.push(opc)
+            osr_addrs.push(base_addr + osr_pairs[i].1.to_u64())
+        }
     }
 
-    let arity_pcs: Vec<u32> = Vec.with_capacity(arity_pairs.len())
-    let arity_addrs: Vec<u64> = Vec.with_capacity(arity_pairs.len())
+    let arity_pcs: Vec<u32> = []
+    let arity_addrs: Vec<u64> = []
     for i in 0..arity_pairs.len() {
-        arity_pcs.push(arity_pairs[i].0)
-        arity_addrs.push(base_addr + arity_pairs[i].1.to_u64())
+        let apc = arity_pairs[i].0
+        if !auto_filtered || pc_in_list(allowed_pcs, apc) {
+            arity_pcs.push(apc)
+            arity_addrs.push(base_addr + arity_pairs[i].1.to_u64())
+        }
+    }
+
+    let primary_entry_pc = if !auto_filtered || pc_in_list(allowed_pcs, plan.entry_pc) {
+        plan.entry_pc
+    } else {
+        0xFFFF_FFFFu32
     }
 
     let entry_addr = base_addr + entry_offset.to_u64()
@@ -495,8 +449,12 @@ pub fn jit_compile_proto(
         osr_pcs: move osr_pcs
         osr_addrs: move osr_addrs
         code_bytes
-        entry_pc: plan.entry_pc
+        entry_pc: primary_entry_pc
         max_regs: plan.max_regs
+        active_regs: plan.active_regs
+        uses_upvals: plan.uses_upvals
+        max_upval_idx: plan.max_upval_idx
+        auto_filtered
         var_ic_slots: move plan.var_ic_slots
         arity_pcs: move arity_pcs
         arity_addrs: move arity_addrs
@@ -504,6 +462,71 @@ pub fn jit_compile_proto(
     engine.stats.compiled += 1
     engine.stats.jit_ns += (std.perf.now_ns() - t_start)
     true
+}
+
+priv fn jit_compile_proto_auto(
+    mut engine: JitEngine,
+    mut proto: jolt.vm.bytecode.FnProto
+) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !engine.enabled || !engine.target.is_supported() || proto.jit_disabled {
+        engine.stats.skipped += 1
+        return false
+    }
+    if proto.jit_entry != 0 {
+        return true
+    }
+    let t0 = std.perf.now_ns()
+    let fp = fn_proto_fingerprint(proto)
+    let .Ok(plan) = jolt.jit.plan.build_plan(proto) else {
+        proto.jit_disabled = true
+        engine.stats.skipped += 1
+        engine.stats.jit_ns += (std.perf.now_ns() - t0)
+        return false
+    }
+    let allowed_pcs = jolt.jit.plan.compute_profitable_entry_pcs(plan)
+    if allowed_pcs.is_empty() {
+        proto.jit_disabled = true
+        engine.stats.skipped += 1
+        engine.stats.jit_ns += (std.perf.now_ns() - t0)
+        return false
+    }
+    engine.stats.jit_ns += (std.perf.now_ns() - t0)
+    let ok = compile_from_plan(mut engine, mut proto, fp, move plan, true, allowed_pcs)
+    if !ok {
+        proto.jit_disabled = true
+    }
+    ok
+}
+
+pub fn jit_compile_proto(
+    mut engine: JitEngine,
+    mut proto: jolt.vm.bytecode.FnProto
+) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !engine.enabled || !engine.target.is_supported() || proto.jit_disabled {
+        engine.stats.skipped += 1
+        return false
+    }
+    let t_start = std.perf.now_ns()
+    let fp = fn_proto_fingerprint(proto)
+    if proto.jit_entry != 0 {
+        if engine.compiled.get_view(proto.jit_entry) is .Some(cp) {
+            if !cp.invalidated
+                && engine.pool.is_chunk_active(cp.chunk_id)
+                && cp.proto_id == proto.id
+                && cp.entry_addr == proto.jit_entry
+                && cp.proto_fingerprint == fp
+            {
+                return true
+            }
+        }
+    }
+    let .Ok(plan) = jolt.jit.plan.build_plan(proto) else {
+        engine.stats.skipped += 1
+        engine.stats.jit_ns += (std.perf.now_ns() - t_start)
+        return false
+    }
+    engine.stats.jit_ns += (std.perf.now_ns() - t_start)
+    compile_from_plan(mut engine, mut proto, fp, move plan, false, [])
 }
 
 priv fn lookup_entry_for_pc(cp: view CompiledProto, pc: u32) -> (u64, bool) {
@@ -523,9 +546,9 @@ priv fn lookup_entry_for_pc(cp: view CompiledProto, pc: u32) -> (u64, bool) {
     (0, false)
 }
 
-priv fn populate_var_slot_raw(
-    var_roots_buf: jolt.jit.host.RawU64Buf,
-    var_ever_bound_buf: jolt.jit.host.RawU64Buf,
+priv fn populate_var_slot_ptr(
+    vroots: std.ffi.MutPtr<u64>,
+    vbound: std.ffi.MutPtr<u64>,
     vm: jolt.vm.eval.Vm,
     fiber_slot: u32,
     slot: u64,
@@ -533,8 +556,8 @@ priv fn populate_var_slot_raw(
 ) needs { std.Unsafe } {
     let vid = vid32.to_u64()
     if vid >= vm.env.vars.len() {
-        var_roots_buf.set(slot, jolt.jit.host.JVAL_NIL)
-        var_ever_bound_buf.set(slot, 1)
+        vroots.write_at(slot, jolt.jit.host.JVAL_NIL)
+        vbound.write_at(slot, 1u64)
         return
     }
     let word = if vid32 == vm.env.ns_var_id {
@@ -543,68 +566,78 @@ priv fn populate_var_slot_raw(
     } else {
         vm.env.vars[vid].root.word
     }
-    var_roots_buf.set(slot, word)
-    var_ever_bound_buf.set(slot, if vm.env.vars[vid].ever_bound { 1 } else { 0 })
+    vroots.write_at(slot, word)
+    vbound.write_at(slot, if vm.env.vars[vid].ever_bound { 1u64 } else { 0u64 })
 }
 
-pub fn jit_execute_frame(
+priv fn populate_upvals_buf(
+    upvals_buf: jolt.jit.host.RawU64Buf,
+    vm: jolt.vm.eval.Vm,
+    closure_val: jolt.vm.value.JVal,
+    max_upval_idx: u32
+) -> u64 needs { std.Unsafe } {
+    if !closure_val.is_obj() {
+        return 0u64
+    }
+    let cou = closure_val.as_obj_id().to_u64()
+    if cou >= vm.heap.objs.len() || !vm.heap.objs[cou].alive {
+        return 0u64
+    }
+    let need = max_upval_idx.to_u64() + 1u64
+    match vm.heap.objs[cou].obj {
+        .Closure { upvalues, .. } => {
+            if upvalues.len() < need {
+                return 0u64
+            }
+            let ptr = std.ffi.MutPtr.from_raw<u64>(upvals_buf.addr)
+            for i in 0..need {
+                ptr.write_at(i, upvalues[i].word)
+            }
+            upvals_buf.addr
+        }
+        _ => 0u64
+    }
+}
+
+priv fn run_compiled_native(
     mut engine: JitEngine,
     mut vm: jolt.vm.eval.Vm,
     fiber_slot: u32,
+    su: u64,
+    top_idx: u64,
+    pu: u64,
+    base: u64,
+    frame_pc: u32,
+    jit_entry: u64,
+    call_addr: u64,
+    is_osr: bool,
+    max_regs: u64,
+    active_regs: u64,
+    uses_upvals: bool,
+    max_upval_idx: u32,
+    direct_count: u64,
+    ic_count: u64,
     step_budget: u64
 ) -> JitOutcome needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    if !engine.enabled || !engine.target.is_supported() {
-        return .Disabled
-    }
-    let su = fiber_slot.to_u64()
-    if su >= vm.fibers.len() || !vm.fibers[su].alive || vm.fibers[su].frames.is_empty() {
-        return .NotCompiled
-    }
-    let top_idx = vm.fibers[su].frames.len() - 1
-    let frame = vm.fibers[su].frames[top_idx]
-    let pid = frame.proto_id
-    let pu = pid.to_u64()
-    if pu >= vm.protos.len() {
-        return .NotCompiled
-    }
-    let jit_entry = vm.protos[pu].jit_entry
-    if jit_entry == 0 {
-        return .NotCompiled
-    }
-    let cur_fp = fn_proto_fingerprint(vm.protos[pu])
-    let frame_pc = frame.pc
-    let base = frame.base.to_u64()
-
-    // Extract metadata without allocating `Vec<u32>` copies per call.
-    let (call_addr, is_osr, max_regs, direct_count, ic_count) = {
-        let .Some(cp) = engine.compiled.get_view(jit_entry) else {
-            return .NotCompiled
-        }
-        if cp.invalidated
-            || !engine.pool.is_chunk_active(cp.chunk_id)
-            || cp.proto_id != pid
-            || cp.entry_addr != jit_entry
-            || cp.proto_fingerprint != cur_fp
-        {
-            return .NotCompiled
-        }
-        let (addr, osr) = lookup_entry_for_pc(cp, frame_pc)
-        if addr == 0 {
-            return .NotCompiled
-        }
-        (addr, osr, cp.max_regs.to_u64(), cp.var_ids.len(), cp.var_ic_slots.len())
-    }
-
     // Reserve fiber register window and native scratch buffers (C7).
-    jolt.vm.stack.ensure_regs(mut vm.fibers[su], base + max_regs)
-    let total_vars = direct_count + ic_count
+    if vm.fibers[su].regs.len() < base + max_regs {
+        jolt.vm.stack.ensure_regs(mut vm.fibers[su], base + max_regs)
+    }
+    let old_ctx = engine.ctx_buf.addr
+    let old_regs = engine.regs_buf.addr
+    let old_vr = engine.var_roots_buf.addr
+    let old_vb = engine.var_ever_bound_buf.addr
+
     if !ensure_raw_buf(mut engine.ctx_buf, jolt.jit.host.CTX_SLOT_COUNT) {
         return .NotCompiled
     }
-    if !ensure_raw_buf(mut engine.regs_buf, max_regs) {
-        return .NotCompiled
+    if active_regs > 0u64 {
+        if !ensure_raw_buf(mut engine.regs_buf, active_regs) {
+            return .NotCompiled
+        }
     }
-    if total_vars > 0 {
+    let total_vars = direct_count + ic_count
+    if total_vars > 0u64 {
         if !ensure_raw_buf(mut engine.var_roots_buf, total_vars) {
             return .NotCompiled
         }
@@ -612,37 +645,61 @@ pub fn jit_execute_frame(
             return .NotCompiled
         }
     }
+    if uses_upvals {
+        if !ensure_raw_buf(mut engine.upvals_buf, max_upval_idx.to_u64() + 1u64) {
+            return .NotCompiled
+        }
+    }
+    if engine.ctx_buf.addr != old_ctx
+        || engine.regs_buf.addr != old_regs
+        || engine.var_roots_buf.addr != old_vr
+        || engine.var_ever_bound_buf.addr != old_vb
+    {
+        engine.ctx_ptrs_initialized = false
+    }
 
-    // Copy frame registers into stable native buffer.
-    for i in 0..max_regs {
-        engine.regs_buf.set(i, vm.fibers[su].regs[base + i].word)
+    // Copy ONLY active frame registers into native scratch buffer.
+    if active_regs > 0u64 {
+        let rptr = std.ffi.MutPtr.from_raw<u64>(engine.regs_buf.addr)
+        let i: u64 = 0u64
+        while i < active_regs {
+            rptr.write_at(i, vm.fibers[su].regs[base + i].word)
+            i += 1u64
+        }
     }
 
     // Populate flat var tables directly from `engine.compiled` view (H11 + M-03, zero alloc).
-    if total_vars > 0 {
-        let vroots = engine.var_roots_buf
-        let vbound = engine.var_ever_bound_buf
+    if total_vars > 0u64 {
+        let vroots = std.ffi.MutPtr.from_raw<u64>(engine.var_roots_buf.addr)
+        let vbound = std.ffi.MutPtr.from_raw<u64>(engine.var_ever_bound_buf.addr)
         if engine.compiled.get_view(jit_entry) is .Some(cp) {
             for i in 0..direct_count {
-                populate_var_slot_raw(vroots, vbound, vm, fiber_slot, i, cp.var_ids[i])
+                populate_var_slot_ptr(vroots, vbound, vm, fiber_slot, i, cp.var_ids[i])
             }
             for j in 0..ic_count {
                 let slot = direct_count + j
                 let ic_idx = cp.var_ic_slots[j].to_u64()
                 if ic_idx < vm.ics.get_var.len() {
-                    populate_var_slot_raw(vroots, vbound, vm, fiber_slot, slot, vm.ics.get_var[ic_idx].var_id)
+                    populate_var_slot_ptr(vroots, vbound, vm, fiber_slot, slot, vm.ics.get_var[ic_idx].var_id)
                 } else {
-                    vroots.set(slot, jolt.jit.host.JVAL_NIL)
-                    vbound.set(slot, 1)
+                    vroots.write_at(slot, jolt.jit.host.JVAL_NIL)
+                    vbound.write_at(slot, 1u64)
                 }
             }
         }
     }
 
-    let extent_depth: u64 = if vm.fibers[su].extents.len() > frame.extent_base.to_u64() {
-        vm.fibers[su].extents.len() - frame.extent_base.to_u64()
+    let upvals_ptr: u64 = if uses_upvals {
+        populate_upvals_buf(engine.upvals_buf, vm, vm.fibers[su].frames[top_idx].closure_val, max_upval_idx)
     } else {
-        0
+        0u64
+    }
+
+    let f_extent_base = vm.fibers[su].frames[top_idx].extent_base.to_u64()
+    let extent_depth: u64 = if vm.fibers[su].extents.len() > f_extent_base {
+        vm.fibers[su].extents.len() - f_extent_base
+    } else {
+        0u64
     }
     let clamped_budget: u64 = if step_budget > 1_000_000_000_000u64 {
         1_000_000_000_000u64
@@ -650,22 +707,24 @@ pub fn jit_execute_frame(
         step_budget
     }
 
-    engine.ctx_buf.set(jolt.jit.host.CTX_REGS_PTR, engine.regs_buf.addr)
-    engine.ctx_buf.set(jolt.jit.host.CTX_REG_COUNT, max_regs)
-    engine.ctx_buf.set(jolt.jit.host.CTX_CONSTS_PTR, 0)
-    engine.ctx_buf.set(jolt.jit.host.CTX_VAR_ROOTS_PTR, engine.var_roots_buf.addr)
-    engine.ctx_buf.set(jolt.jit.host.CTX_VAR_EVER_BOUND_PTR, engine.var_ever_bound_buf.addr)
-    engine.ctx_buf.set(jolt.jit.host.CTX_PROTO_ADDRS_PTR, 0)
-    engine.ctx_buf.set(jolt.jit.host.CTX_STEPS_REMAINING, clamped_budget)
-    engine.ctx_buf.set(jolt.jit.host.CTX_BAIL_PC, frame_pc.to_u64())
-    engine.ctx_buf.set(jolt.jit.host.CTX_BAIL_REASON, jolt.jit.host.BAIL_NONE)
-    engine.ctx_buf.set(jolt.jit.host.CTX_BAIL_PHASE, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
-    engine.ctx_buf.set(jolt.jit.host.CTX_BAIL_AUX, 0)
-    engine.ctx_buf.set(jolt.jit.host.CTX_RESULT_WORD, jolt.jit.host.JVAL_NIL)
-    engine.ctx_buf.set(jolt.jit.host.CTX_FRAME_BASE, frame.base.to_u64())
-    engine.ctx_buf.set(jolt.jit.host.CTX_IC_PTR, 0)
-    engine.ctx_buf.set(jolt.jit.plan.CTX_EXTENT_DEPTH, extent_depth)
-    engine.ctx_buf.set(jolt.jit.plan.CTX_BACKEDGE_COUNT, 0)
+    let cptr = std.ffi.MutPtr.from_raw<u64>(engine.ctx_buf.addr)
+    if !engine.ctx_ptrs_initialized {
+        cptr.write_at(jolt.jit.host.CTX_REGS_PTR, engine.regs_buf.addr)
+        cptr.write_at(jolt.jit.host.CTX_VAR_ROOTS_PTR, engine.var_roots_buf.addr)
+        cptr.write_at(jolt.jit.host.CTX_VAR_EVER_BOUND_PTR, engine.var_ever_bound_buf.addr)
+        cptr.write_at(jolt.jit.host.CTX_PROTO_ADDRS_PTR, 0u64)
+        cptr.write_at(jolt.jit.host.CTX_IC_PTR, 0u64)
+        engine.ctx_ptrs_initialized = true
+    }
+    cptr.write_at(jolt.jit.host.CTX_REG_COUNT, max_regs)
+    cptr.write_at(jolt.jit.host.CTX_UPVALS_PTR, upvals_ptr)
+    cptr.write_at(jolt.jit.host.CTX_STEPS_REMAINING, clamped_budget)
+    cptr.write_at(jolt.jit.host.CTX_BAIL_PC, frame_pc.to_u64())
+    cptr.write_at(jolt.jit.host.CTX_BAIL_REASON, jolt.jit.host.BAIL_NONE)
+    cptr.write_at(jolt.jit.host.CTX_BAIL_PHASE, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+    cptr.write_at(jolt.jit.host.CTX_FRAME_BASE, base)
+    cptr.write_at(jolt.jit.plan.CTX_EXTENT_DEPTH, extent_depth)
+    cptr.write_at(jolt.jit.plan.CTX_BACKEDGE_COUNT, 0u64)
 
     engine.stats.entries += 1
     if is_osr {
@@ -678,29 +737,35 @@ pub fn jit_execute_frame(
         engine.stats.jit_ns += (std.perf.now_ns() - t_run)
     }
 
-    // Always write live registers back to `fiber.regs` before returning (C7/C8).
-    for i in 0..max_regs {
-        vm.fibers[su].regs[base + i] = jolt.vm.value.JVal { word: engine.regs_buf.get(i) }
+    // Always write live active registers back to `fiber.regs` before returning (C7/C8).
+    if active_regs > 0u64 {
+        let rptr_r = std.ffi.Ptr.from_raw<u64>(engine.regs_buf.addr)
+        let i: u64 = 0u64
+        while i < active_regs {
+            vm.fibers[su].regs[base + i] = jolt.vm.value.JVal { word: rptr_r.read_at(i) }
+            i += 1u64
+        }
     }
 
+    let cptr_r = std.ffi.Ptr.from_raw<u64>(engine.ctx_buf.addr)
     // H-02: exact signed instruction step difference & separate backedge counter.
-    let rem_i64 = engine.ctx_buf.get(jolt.jit.host.CTX_STEPS_REMAINING).to_i64()
+    let rem_i64 = cptr_r.read_at(jolt.jit.host.CTX_STEPS_REMAINING).to_i64()
     let used_i64 = clamped_budget.to_i64() - rem_i64
-    let steps_used: u64 = if used_i64 <= 0 { 0 } else { used_i64.to_u64() }
-    let backedges = engine.ctx_buf.get(jolt.jit.plan.CTX_BACKEDGE_COUNT)
+    let steps_used: u64 = if used_i64 <= 0 { 0u64 } else { used_i64.to_u64() }
+    let backedges = cptr_r.read_at(jolt.jit.plan.CTX_BACKEDGE_COUNT)
     engine.stats.native_steps += steps_used
     engine.stats.native_backedges += backedges
     vm.step_count += steps_used
     vm.protos[pu].backedge_count += backedges
 
     if rc == jolt.jit.host.BAIL_NONE.to_i64() {
-        let res_word = engine.ctx_buf.get(jolt.jit.host.CTX_RESULT_WORD)
+        let res_word = cptr_r.read_at(jolt.jit.host.CTX_RESULT_WORD)
         return .Returned(jolt.vm.value.JVal { word: res_word })
     }
 
-    let bail_pc = engine.ctx_buf.get(jolt.jit.host.CTX_BAIL_PC).to_u32()
-    let bail_reason = engine.ctx_buf.get(jolt.jit.host.CTX_BAIL_REASON)
-    let bail_phase = engine.ctx_buf.get(jolt.jit.host.CTX_BAIL_PHASE)
+    let bail_pc = cptr_r.read_at(jolt.jit.host.CTX_BAIL_PC).to_u32()
+    let bail_reason = cptr_r.read_at(jolt.jit.host.CTX_BAIL_REASON)
+    let bail_phase = cptr_r.read_at(jolt.jit.host.CTX_BAIL_PHASE)
 
     let cur_f = vm.fibers[su].frames[top_idx]
     vm.fibers[su].frames[top_idx] = jolt.vm.stack.CallFrame {
@@ -735,6 +800,85 @@ pub fn jit_execute_frame(
         phase: bail_phase
         steps_used
     }
+}
+
+pub fn jit_execute_frame(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    fiber_slot: u32,
+    step_budget: u64
+) -> JitOutcome needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !engine.enabled || !engine.target.is_supported() {
+        return .Disabled
+    }
+    let su = fiber_slot.to_u64()
+    if su >= vm.fibers.len() || !vm.fibers[su].alive || vm.fibers[su].frames.is_empty() {
+        return .NotCompiled
+    }
+    let top_idx = vm.fibers[su].frames.len() - 1
+    let frame = vm.fibers[su].frames[top_idx]
+    let pid = frame.proto_id
+    let pu = pid.to_u64()
+    if pu >= vm.protos.len() {
+        return .NotCompiled
+    }
+    let jit_entry = vm.protos[pu].jit_entry
+    if jit_entry == 0 {
+        return .NotCompiled
+    }
+    let cur_fp = fn_proto_fingerprint(vm.protos[pu])
+    let frame_pc = frame.pc
+    let base = frame.base.to_u64()
+
+    // Extract metadata without allocating `Vec<u32>` copies per call (H-01 + C-01).
+    let (call_addr, is_osr, max_regs, active_regs, uses_upvals, max_upval_idx, direct_count, ic_count) = {
+        let .Some(cp) = engine.compiled.get_view(jit_entry) else {
+            return .NotCompiled
+        }
+        if cp.invalidated
+            || !engine.pool.is_chunk_active(cp.chunk_id)
+            || cp.proto_id != pid
+            || cp.entry_addr != jit_entry
+            || cp.proto_fingerprint != cur_fp
+        {
+            return .NotCompiled
+        }
+        let (addr, osr) = lookup_entry_for_pc(cp, frame_pc)
+        if addr == 0 {
+            return .NotCompiled
+        }
+        (
+            addr,
+            osr,
+            cp.max_regs.to_u64(),
+            cp.active_regs.to_u64(),
+            cp.uses_upvals,
+            cp.max_upval_idx,
+            cp.var_ids.len(),
+            cp.var_ic_slots.len()
+        )
+    }
+
+    run_compiled_native(
+        mut engine,
+        mut vm,
+        fiber_slot,
+        su,
+        top_idx,
+        pu,
+        base,
+        frame_pc,
+        jit_entry,
+        call_addr,
+        is_osr,
+        max_regs,
+        active_regs,
+        uses_upvals,
+        max_upval_idx,
+        direct_count,
+        ic_count,
+        step_budget
+    )
 }
 
 priv fn select_arity(proto: jolt.vm.bytecode.FnProto, argc: u16) -> Option<u64> {
@@ -802,6 +946,1383 @@ priv fn fiber_can_enter_jit(vm: jolt.vm.eval.Vm, slot: u32) -> bool {
     true
 }
 
+@derive(Copy, Eq)
+priv struct FastProtoSlot {
+    entry_addr: u64
+    pool_version: u64
+    entry_pc: u32
+    max_regs: u16
+    active_regs: u16
+    uses_upvals: bool
+    max_upval_idx: u32
+    direct_count: u32
+    ic_count: u32
+    has_extra_entries: bool
+}
+
+priv fn empty_fast_proto_slot() -> FastProtoSlot {
+    FastProtoSlot {
+        entry_addr: 0u64
+        pool_version: 0u64
+        entry_pc: 0xFFFF_FFFFu32
+        max_regs: 0u16
+        active_regs: 0u16
+        uses_upvals: false
+        max_upval_idx: 0u32
+        direct_count: 0u32
+        ic_count: 0u32
+        has_extra_entries: false
+    }
+}
+
+priv fn jit_execute_frame_cached(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    fiber_slot: u32,
+    step_budget: u64,
+    mut fast_cache: Vec<FastProtoSlot>
+) -> JitOutcome needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !engine.enabled || !engine.target.is_supported() {
+        return .Disabled
+    }
+    let su = fiber_slot.to_u64()
+    if su >= vm.fibers.len() || !vm.fibers[su].alive || vm.fibers[su].frames.is_empty() {
+        return .NotCompiled
+    }
+    let top_idx = vm.fibers[su].frames.len() - 1
+    let frame_pc = vm.fibers[su].frames[top_idx].pc
+    let pid = vm.fibers[su].frames[top_idx].proto_id
+    let base = vm.fibers[su].frames[top_idx].base.to_u64()
+    let pu = pid.to_u64()
+    if pu >= vm.protos.len() {
+        return .NotCompiled
+    }
+    let jit_entry = vm.protos[pu].jit_entry
+    if jit_entry == 0u64 {
+        return .NotCompiled
+    }
+
+    if pu >= fast_cache.len() {
+        let extra = (pu + 1u64) - fast_cache.len()
+        fast_cache.reserve(extra)
+        let blank = empty_fast_proto_slot()
+        for _ in 0..extra {
+            fast_cache.push(blank)
+        }
+    }
+
+    let pver = engine.pool.version
+    let slot = fast_cache[pu]
+    if slot.entry_addr != jit_entry || slot.pool_version != pver {
+        let cur_fp = fn_proto_fingerprint(vm.protos[pu])
+        let valid_meta = {
+            let .Some(cp) = engine.compiled.get_view(jit_entry) else {
+                fast_cache[pu] = empty_fast_proto_slot()
+                return .NotCompiled
+            }
+            if cp.invalidated
+                || !engine.pool.is_chunk_active(cp.chunk_id)
+                || cp.proto_id != pid
+                || cp.entry_addr != jit_entry
+                || cp.proto_fingerprint != cur_fp
+            {
+                fast_cache[pu] = empty_fast_proto_slot()
+                return .NotCompiled
+            }
+            FastProtoSlot {
+                entry_addr: jit_entry
+                pool_version: pver
+                entry_pc: cp.entry_pc
+                max_regs: cp.max_regs
+                active_regs: cp.active_regs
+                uses_upvals: cp.uses_upvals
+                max_upval_idx: cp.max_upval_idx
+                direct_count: cp.var_ids.len().to_u32()
+                ic_count: cp.var_ic_slots.len().to_u32()
+                has_extra_entries: !cp.osr_pcs.is_empty() || !cp.arity_pcs.is_empty()
+            }
+        }
+        fast_cache[pu] = valid_meta
+        slot = valid_meta
+    }
+
+    let (call_addr, is_osr) = if !slot.has_extra_entries && frame_pc == slot.entry_pc {
+        (slot.entry_addr, false)
+    } else if frame_pc == slot.entry_pc {
+        (slot.entry_addr, false)
+    } else if slot.has_extra_entries {
+        let .Some(cp) = engine.compiled.get_view(jit_entry) else {
+            fast_cache[pu] = empty_fast_proto_slot()
+            return .NotCompiled
+        }
+        lookup_entry_for_pc(cp, frame_pc)
+    } else {
+        (0u64, false)
+    }
+    if call_addr == 0u64 {
+        return .NotCompiled
+    }
+
+    run_compiled_native(
+        mut engine,
+        mut vm,
+        fiber_slot,
+        su,
+        top_idx,
+        pu,
+        base,
+        frame_pc,
+        jit_entry,
+        call_addr,
+        is_osr,
+        slot.max_regs.to_u64(),
+        slot.active_regs.to_u64(),
+        slot.uses_upvals,
+        slot.max_upval_idx,
+        slot.direct_count.to_u64(),
+        slot.ic_count.to_u64(),
+        step_budget
+    )
+}
+
+priv fn record_pc_backoff(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    pu: u64,
+    pid: u32,
+    entry_pc: u32,
+    did_bail: bool,
+    steps_used: u64
+) {
+    let pc_key = (pid.to_u64() << 32u64) | entry_pc.to_u64()
+    let prev = if engine.pc_backoff.get_view(pc_key) is .Some(p) {
+        (p.0, p.1, p.2)
+    } else {
+        (0u64, 0u64, 0u64)
+    }
+    let next_entries = prev.0 + 1u64
+    let next_bails = prev.1 + (if did_bail { 1u64 } else { 0u64 })
+    let next_steps = prev.2 + steps_used
+    engine.pc_backoff.insert(pc_key, (next_entries, next_bails, next_steps))
+    if did_bail && next_entries >= 8u64 && next_bails * 2u64 >= next_entries && next_steps < next_entries * 12u64 {
+        let _ = engine.disabled_pcs.insert(pc_key)
+        let jit_entry = vm.protos[pu].jit_entry
+        if jit_entry != 0u64 {
+            let all_disabled = {
+                let .Some(cp) = engine.compiled.get_view(jit_entry) else {
+                    return
+                }
+                let any_live = false
+                if cp.entry_pc != 0xFFFF_FFFFu32 {
+                    let k = (pid.to_u64() << 32u64) | cp.entry_pc.to_u64()
+                    if !engine.disabled_pcs.contains(k) {
+                        any_live = true
+                    }
+                }
+                if !any_live {
+                    for i in 0..cp.osr_pcs.len() {
+                        let k = (pid.to_u64() << 32u64) | cp.osr_pcs[i].to_u64()
+                        if !engine.disabled_pcs.contains(k) {
+                            any_live = true
+                            break
+                        }
+                    }
+                }
+                if !any_live {
+                    for i in 0..cp.arity_pcs.len() {
+                        let k = (pid.to_u64() << 32u64) | cp.arity_pcs[i].to_u64()
+                        if !engine.disabled_pcs.contains(k) {
+                            any_live = true
+                            break
+                        }
+                    }
+                }
+                !any_live
+            }
+            if all_disabled {
+                vm.protos[pu].jit_disabled = true
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum FastSliceResult {
+    Yield
+    GcSafepoint
+    FinishDone(jolt.vm.value.JVal)
+    JitReady { proto_id: u32 }
+    JitCompile { proto_id: u32 }
+    FallbackOne
+    UnwindThrow(jolt.vm.value.JVal)
+}
+
+priv fn sync_frame_pc(mut vm: jolt.vm.eval.Vm, su: u64, fidx: u64, pc: u64) {
+    let cf = vm.fibers[su].frames[fidx]
+    vm.fibers[su].frames[fidx] = jolt.vm.stack.CallFrame {
+        proto_id: cf.proto_id
+        closure_val: cf.closure_val
+        pc: pc.to_u32()
+        base: cf.base
+        ret_reg: cf.ret_reg
+        argc: cf.argc
+        extent_base: cf.extent_base
+        flags: cf.flags
+    }
+}
+
+@inline(never)
+priv fn fast_read_upval(vm: jolt.vm.eval.Vm, closure_val: jolt.vm.value.JVal, idx: u64) -> Option<jolt.vm.value.JVal> {
+    if !closure_val.is_obj() {
+        return .None
+    }
+    let cou = closure_val.as_obj_id().to_u64()
+    if cou >= vm.heap.objs.len() || !vm.heap.objs[cou].alive {
+        return .None
+    }
+    match vm.heap.objs[cou].obj {
+        .Closure { upvalues, .. } => {
+            if idx < upvalues.len() {
+                .Some(upvalues[idx])
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+@inline(never)
+priv fn fast_try_pure_builtin(
+    mut vm: jolt.vm.eval.Vm,
+    su: u64,
+    hid: u32,
+    arg_base: u64,
+    argc: u64
+) -> Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> {
+    match argc {
+        0u64 => jolt.vm.eval.try_call_pure_builtin(mut vm, hid, [])
+        1u64 => {
+            let a0 = vm.fibers[su].regs[arg_base]
+            jolt.vm.eval.try_call_pure_builtin(mut vm, hid, [a0])
+        }
+        2u64 => {
+            let a0 = vm.fibers[su].regs[arg_base]
+            let a1 = vm.fibers[su].regs[arg_base + 1u64]
+            jolt.vm.eval.try_call_pure_builtin(mut vm, hid, [a0, a1])
+        }
+        3u64 => {
+            let a0 = vm.fibers[su].regs[arg_base]
+            let a1 = vm.fibers[su].regs[arg_base + 1u64]
+            let a2 = vm.fibers[su].regs[arg_base + 2u64]
+            jolt.vm.eval.try_call_pure_builtin(mut vm, hid, [a0, a1, a2])
+        }
+        4u64 => {
+            let a0 = vm.fibers[su].regs[arg_base]
+            let a1 = vm.fibers[su].regs[arg_base + 1u64]
+            let a2 = vm.fibers[su].regs[arg_base + 2u64]
+            let a3 = vm.fibers[su].regs[arg_base + 3u64]
+            jolt.vm.eval.try_call_pure_builtin(mut vm, hid, [a0, a1, a2, a3])
+        }
+        _ => .None
+    }
+}
+
+@inline(never)
+priv fn fast_make_closure(
+    mut vm: jolt.vm.eval.Vm,
+    su: u64,
+    base: u64,
+    fidx: u64,
+    dst_abs: u64,
+    child_pid: u32
+) -> bool {
+    let child_pu = child_pid.to_u64()
+    if child_pu >= vm.protos.len() {
+        return false
+    }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let up_specs_len = vm.protos[child_pu].upvalues.len()
+    if up_specs_len == 0u64 {
+        vm.fibers[su].regs[dst_abs] = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+            proto_id: child_pid
+            upvalues: []
+            meta: nil_v
+        })
+        return true
+    }
+    let uvs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(up_specs_len)
+    let parent_cl = vm.fibers[su].frames[fidx].closure_val
+    for i in 0..up_specs_len {
+        let spec = vm.protos[child_pu].upvalues[i]
+        if spec.is_local {
+            let abs_idx = base + spec.index.to_u64()
+            if abs_idx >= vm.fibers[su].regs.len() {
+                return false
+            }
+            uvs.push(vm.fibers[su].regs[abs_idx])
+        } else {
+            let .Some(pv) = fast_read_upval(vm, parent_cl, spec.index.to_u64()) else {
+                return false
+            }
+            uvs.push(pv)
+        }
+    }
+    vm.fibers[su].regs[dst_abs] = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: child_pid
+        upvalues: move uvs
+        meta: nil_v
+    })
+    true
+}
+
+@inline(never)
+priv fn fast_op_nth(
+    mut vm: jolt.vm.eval.Vm,
+    su: u64,
+    dst_abs: u64,
+    coll: jolt.vm.value.JVal,
+    idx_v: jolt.vm.value.JVal
+) -> bool {
+    if !idx_v.is_fixnum() || !coll.is_obj() {
+        return false
+    }
+    let idx = idx_v.as_fixnum()
+    if idx < 0i64 || idx > 0xFFFF_FFFFi64 {
+        return false
+    }
+    let ou = coll.as_obj_id().to_u64()
+    if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive {
+        return false
+    }
+    let idx_u32 = idx.to_u32()
+    match vm.heap.objs[ou].obj {
+        .Vector { count, root, tail, .. } => {
+            if idx_u32 >= count {
+                return false
+            }
+            if root == jolt.vm.value.NO_ID {
+                vm.fibers[su].regs[dst_abs] = tail[idx.to_u64()]
+                return true
+            }
+        }
+        .SubVec { .. } => ()
+        _ => return false
+    }
+    if jolt.vm.ops.vec_nth(vm.heap, coll, idx_u32) is .Ok(v) {
+        vm.fibers[su].regs[dst_abs] = v
+        return true
+    }
+    false
+}
+
+@inline(never)
+priv fn fast_op_count(
+    mut vm: jolt.vm.eval.Vm,
+    su: u64,
+    dst_abs: u64,
+    target: jolt.vm.value.JVal
+) -> bool {
+    if target.is_nil() {
+        vm.fibers[su].regs[dst_abs] = jolt.vm.value.JVal.fixnum(0i64)
+        return true
+    }
+    if !target.is_obj() {
+        return false
+    }
+    let ou = target.as_obj_id().to_u64()
+    if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive {
+        return false
+    }
+    let cnt: i64 = match vm.heap.objs[ou].obj {
+        .EmptyList { .. } => 0i64
+        .List { count, .. } => count.to_i64()
+        .Vector { count, .. } => count.to_i64()
+        .SubVec { start, end, .. } => if end > start { (end - start).to_i64() } else { 0i64 }
+        .ArrayMap { keys, .. } => keys.len().to_i64()
+        .HashMap { count, .. } => count.to_i64()
+        _ => return false
+    }
+    vm.fibers[su].regs[dst_abs] = jolt.vm.value.JVal.fixnum(cnt)
+    true
+}
+
+@inline(never)
+priv fn fast_op_conj(
+    mut vm: jolt.vm.eval.Vm,
+    su: u64,
+    dst_abs: u64,
+    coll: jolt.vm.value.JVal,
+    item: jolt.vm.value.JVal
+) -> bool {
+    if !coll.is_obj() {
+        return false
+    }
+    let ou = coll.as_obj_id().to_u64()
+    if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive {
+        return false
+    }
+    if !(vm.heap.objs[ou].obj is .Vector { .. }) {
+        return false
+    }
+    if jolt.vm.ops.vec_conj(mut vm.heap, coll, item) is .Ok(v) {
+        vm.fibers[su].regs[dst_abs] = v
+        return true
+    }
+    false
+}
+
+@inline(never)
+priv fn fast_op_seq_op(
+    mut vm: jolt.vm.eval.Vm,
+    su: u64,
+    op: u8,
+    dst_abs: u64,
+    target: jolt.vm.value.JVal
+) -> bool {
+    if target.is_nil() {
+        vm.fibers[su].regs[dst_abs] = if op == jolt.vm.bytecode.OP_REST {
+            vm.heap.empty_list_val
+        } else {
+            jolt.vm.value.JVal.nil()
+        }
+        return true
+    }
+    if !target.is_obj() {
+        return false
+    }
+    let ou = target.as_obj_id().to_u64()
+    if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive {
+        return false
+    }
+    let res: jolt.vm.value.JVal = match vm.heap.objs[ou].obj {
+        .EmptyList { .. } => {
+            if op == jolt.vm.bytecode.OP_REST {
+                vm.heap.empty_list_val
+            } else {
+                jolt.vm.value.JVal.nil()
+            }
+        }
+        .List { first, rest, count, .. } => {
+            if op == jolt.vm.bytecode.OP_FIRST {
+                first
+            } else if op == jolt.vm.bytecode.OP_REST {
+                rest
+            } else if count == 0u32 {
+                jolt.vm.value.JVal.nil()
+            } else {
+                target
+            }
+        }
+        .Cons { first, more, .. } => {
+            if op == jolt.vm.bytecode.OP_FIRST {
+                first
+            } else if op == jolt.vm.bytecode.OP_REST {
+                if more.is_nil() { vm.heap.empty_list_val } else { more }
+            } else {
+                target
+            }
+        }
+        .Vector { .. } | .SubVec { .. } | .MapEntry { .. } => {
+            if op == jolt.vm.bytecode.OP_FIRST {
+                jolt.vm.ops.seq_first(mut vm.heap, target)
+            } else if op == jolt.vm.bytecode.OP_REST {
+                jolt.vm.ops.seq_rest(mut vm.heap, target)
+            } else {
+                jolt.vm.ops.seq_of(mut vm.heap, target)
+            }
+        }
+        _ => return false
+    }
+    vm.fibers[su].regs[dst_abs] = res
+    true
+}
+
+@inline(never)
+priv fn fast_op_make_vec(
+    mut vm: jolt.vm.eval.Vm,
+    su: u64,
+    dst_abs: u64,
+    src_base: u64,
+    cnt: u64
+) -> bool {
+    if cnt == 0u64 {
+        vm.fibers[su].regs[dst_abs] = vm.heap.empty_vec_val
+        return true
+    }
+    if cnt > 32u64 {
+        return false
+    }
+    let tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
+    for i in 0..cnt {
+        tail.push(vm.fibers[su].regs[src_base + i])
+    }
+    vm.fibers[su].regs[dst_abs] = jolt.vm.heap.alloc_obj(mut vm.heap, .Vector {
+        count: cnt.to_u32()
+        shift: 5u8
+        root: jolt.vm.value.NO_ID
+        tail: move tail
+        meta: jolt.vm.value.JVal.nil()
+        hash_cache: 0
+        has_hash: false
+    })
+    true
+}
+
+// Return codes: 0 = fallback, 1 = switched_frame, 2 = jit_ready, 3 = jit_compile.
+@inline(never)
+priv fn fast_op_call_closure(
+    mut vm: jolt.vm.eval.Vm,
+    su: u64,
+    fidx: u64,
+    ret_next_pc: u32,
+    cur_base: u64,
+    callee: jolt.vm.value.JVal,
+    arg_base: u64,
+    argc: u64,
+    ret_reg: u16,
+    is_tail: bool,
+    hot_threshold: u64,
+    disabled_pcs: Set<u64>
+) -> u8 {
+    if argc > 65535u64 || !callee.is_obj() {
+        return 0u8
+    }
+    let cu = callee.as_obj_id().to_u64()
+    if cu >= vm.heap.objs.len() || !vm.heap.objs[cu].alive {
+        return 0u8
+    }
+    let proto_id: u32 = match vm.heap.objs[cu].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => return 0u8
+    }
+    let pu = proto_id.to_u64()
+    if pu >= vm.protos.len() {
+        return 0u8
+    }
+
+    // Scan arities for an exact non-variadic match; fall back on variadic or mismatch.
+    let found_idx: Option<u64> = .None
+    let ar_len = vm.protos[pu].arities.len()
+    for i in 0..ar_len {
+        let ar = vm.protos[pu].arities[i]
+        if !ar.is_variadic && ar.param_count.to_u64() == argc {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(arity_idx) = found_idx else {
+        return 0u8
+    }
+
+    let ar = vm.protos[pu].arities[arity_idx]
+    let p_max = vm.protos[pu].max_regs.to_u64()
+    let needed_regs = if ar.max_regs.to_u64() > p_max { ar.max_regs.to_u64() } else { p_max }
+    let param_cnt = ar.param_count.to_u64()
+    let entry_pc = ar.entry_pc
+    let nil_v = jolt.vm.value.JVal.nil()
+
+    vm.protos[pu].call_count += 1u64
+    let cur_frame = vm.fibers[su].frames[fidx]
+    let can_ptc = is_tail && vm.fibers[su].extents.len() == cur_frame.extent_base.to_u64()
+
+    if can_ptc {
+        let total = cur_base + needed_regs
+        if vm.fibers[su].regs.len() < total {
+            jolt.vm.stack.ensure_regs(mut vm.fibers[su], total)
+        }
+        if cur_base <= arg_base || param_cnt == 0u64 {
+            for i in 0..param_cnt {
+                vm.fibers[su].regs[cur_base + i] = vm.fibers[su].regs[arg_base + i]
+            }
+        } else {
+            let tmp: Vec<jolt.vm.value.JVal> = Vec.with_capacity(param_cnt)
+            for i in 0..param_cnt {
+                tmp.push(vm.fibers[su].regs[arg_base + i])
+            }
+            for i in 0..param_cnt {
+                vm.fibers[su].regs[cur_base + i] = tmp[i]
+            }
+        }
+        for i in param_cnt..needed_regs {
+            vm.fibers[su].regs[cur_base + i] = nil_v
+        }
+        if total < vm.fibers[su].regs.len() {
+            jolt.vm.stack.clear_fiber_dead_regs(mut vm.fibers[su], total)
+        }
+        vm.fibers[su].frames[fidx] = jolt.vm.stack.CallFrame {
+            proto_id
+            closure_val: callee
+            pc: entry_pc
+            base: cur_frame.base
+            ret_reg: cur_frame.ret_reg
+            argc: argc.to_u16()
+            extent_base: cur_frame.extent_base
+            flags: cur_frame.flags
+        }
+    } else {
+        vm.fibers[su].frames[fidx] = jolt.vm.stack.CallFrame {
+            proto_id: cur_frame.proto_id
+            closure_val: cur_frame.closure_val
+            pc: ret_next_pc
+            base: cur_frame.base
+            ret_reg: cur_frame.ret_reg
+            argc: cur_frame.argc
+            extent_base: cur_frame.extent_base
+            flags: cur_frame.flags
+        }
+        let caller_max = vm.protos[cur_frame.proto_id.to_u64()].max_regs.to_u64()
+        let new_base = cur_base + caller_max
+        let total = new_base + needed_regs
+        if vm.fibers[su].regs.len() < total {
+            jolt.vm.stack.ensure_regs(mut vm.fibers[su], total)
+        }
+        for i in 0..param_cnt {
+            vm.fibers[su].regs[new_base + i] = vm.fibers[su].regs[arg_base + i]
+        }
+        for i in param_cnt..needed_regs {
+            vm.fibers[su].regs[new_base + i] = nil_v
+        }
+        let flags = if is_tail { jolt.vm.stack.FRAME_TAIL_RETURN } else { jolt.vm.stack.FRAME_NONE }
+        let ebase = vm.fibers[su].extents.len().to_u32()
+        vm.fibers[su].frames.push(jolt.vm.stack.CallFrame {
+            proto_id
+            closure_val: callee
+            pc: entry_pc
+            base: new_base.to_u32()
+            ret_reg
+            argc: argc.to_u16()
+            extent_base: ebase
+            flags
+        })
+    }
+
+    if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
+        if vm.protos[pu].jit_entry != 0u64 {
+            let pc_key = (proto_id.to_u64() << 32u64) | entry_pc.to_u64()
+            if !disabled_pcs.contains(pc_key) {
+                return 2u8
+            }
+        } else if vm.protos[pu].call_count >= hot_threshold {
+            return 3u8
+        }
+    }
+    1u8
+}
+
+// Compact, scalar-only hybrid bytecode loop avoiding `eval.exec_inner_op`'s 11 KB stack prologue.
+priv fn run_jit_fast_slice(
+    mut vm: jolt.vm.eval.Vm,
+    hot_threshold: u64,
+    max_ticks: u64,
+    disabled_pcs: Set<u64>
+) -> (FastSliceResult, u64) {
+    let slot = vm.cur_fiber_slot
+    let su = slot.to_u64()
+    if max_ticks == 0u64 {
+        jolt.vm.fiber.enqueue_ready(mut vm, slot)
+        return (.Yield, 0u64)
+    }
+    if vm.fibers[su].frames.is_empty() {
+        return (.FinishDone(jolt.vm.value.JVal.nil()), 0u64)
+    }
+    let fidx = vm.fibers[su].frames.len() - 1u64
+    let pu = vm.fibers[su].frames[fidx].proto_id.to_u64()
+    let base = vm.fibers[su].frames[fidx].base.to_u64()
+    let pc = vm.fibers[su].frames[fidx].pc.to_u64()
+    let code_len = vm.protos[pu].code.len()
+    let ticks: u64 = 0u64
+    let nil_v = jolt.vm.value.JVal.nil()
+
+    loop {
+        if pc >= code_len {
+            sync_frame_pc(mut vm, su, fidx, pc)
+            return (.FallbackOne, ticks)
+        }
+        let word = vm.protos[pu].code[pc]
+        let op = jolt.vm.bytecode.dec_op(word)
+        let a = jolt.vm.bytecode.dec_a(word).to_u64()
+        let next_pc = pc + 1u64
+        let switched_or_done = false
+
+        match op {
+            jolt.vm.bytecode.OP_NOP => {
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_LOAD_NIL => {
+                vm.fibers[su].regs[base + a] = nil_v
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_LOAD_TRUE => {
+                vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.true_val()
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_LOAD_FALSE => {
+                vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.false_val()
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_LOAD_FIXNUM => {
+                let sbx = jolt.vm.bytecode.dec_sbx(word).to_i64()
+                vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.fixnum(sbx)
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_LOAD_CONST => {
+                let bx = jolt.vm.bytecode.dec_bx(word).to_u64()
+                vm.fibers[su].regs[base + a] = vm.protos[pu].consts[bx]
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_MOVE => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                vm.fibers[su].regs[base + a] = vm.fibers[su].regs[base + b]
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_WIDE_CONST => {
+                let dst = jolt.vm.bytecode.enc_wide_reg_dst(word).to_u64()
+                let cidx = vm.protos[pu].code[pc + 1u64].to_u64()
+                vm.fibers[su].regs[base + dst] = vm.protos[pu].consts[cidx]
+                pc = pc + 2u64
+            }
+            jolt.vm.bytecode.OP_GET_VAR => {
+                let vid = jolt.vm.bytecode.dec_bx(word).to_u32()
+                let vu = vid.to_u64()
+                let v = if vu < vm.env.vars.len() && vid != vm.env.ns_var_id && !vm.env.vars[vu].ever_bound && vm.env.vars[vu].is_bound {
+                    vm.env.vars[vu].root
+                } else {
+                    jolt.vm.eval.resolve_var_value(vm, slot, vid)
+                }
+                vm.fibers[su].regs[base + a] = v
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_GET_VAR_IC => {
+                let ic_idx = jolt.vm.bytecode.dec_bx(word).to_u64()
+                if ic_idx >= vm.ics.get_var.len() {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                let ic = vm.ics.get_var[ic_idx]
+                let vu = ic.var_id.to_u64()
+                if ic.var_id == vm.env.ns_var_id
+                    || vu >= vm.env.vars.len()
+                    || vm.env.vars[vu].ever_bound
+                    || vm.env.vars[vu].root_version != ic.root_version
+                {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                vm.fibers[su].regs[base + a] = ic.cached_val
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_GET_UPVAL => {
+                let uv_idx = jolt.vm.bytecode.dec_bx(word).to_u64()
+                let .Some(uv) = fast_read_upval(vm, vm.fibers[su].frames[fidx].closure_val, uv_idx) else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                vm.fibers[su].regs[base + a] = uv
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_ADD => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                let lhs = vm.fibers[su].regs[base + b]
+                let rhs = vm.fibers[su].regs[base + c]
+                if lhs.is_fixnum() && rhs.is_fixnum() {
+                    let res = lhs.as_fixnum() + rhs.as_fixnum()
+                    if jolt.vm.value.fits_fixnum(res) {
+                        vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.fixnum(res)
+                        pc = next_pc
+                    } else {
+                        sync_frame_pc(mut vm, su, fidx, pc)
+                        return (.FallbackOne, ticks)
+                    }
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_SUB => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                let lhs = vm.fibers[su].regs[base + b]
+                let rhs = vm.fibers[su].regs[base + c]
+                if lhs.is_fixnum() && rhs.is_fixnum() {
+                    let res = lhs.as_fixnum() - rhs.as_fixnum()
+                    if jolt.vm.value.fits_fixnum(res) {
+                        vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.fixnum(res)
+                        pc = next_pc
+                    } else {
+                        sync_frame_pc(mut vm, su, fidx, pc)
+                        return (.FallbackOne, ticks)
+                    }
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_MUL => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                let lhs = vm.fibers[su].regs[base + b]
+                let rhs = vm.fibers[su].regs[base + c]
+                if lhs.is_fixnum() && rhs.is_fixnum() {
+                    let lx = lhs.as_fixnum()
+                    let rx = rhs.as_fixnum()
+                    if lx == 0i64 || rx == 0i64 {
+                        vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.fixnum(0i64)
+                        pc = next_pc
+                    } else if lx >= -8_388_608i64 && lx <= 8_388_607i64 && rx >= -8_388_608i64 && rx <= 8_388_607i64 {
+                        vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.fixnum(lx * rx)
+                        pc = next_pc
+                    } else {
+                        sync_frame_pc(mut vm, su, fidx, pc)
+                        return (.FallbackOne, ticks)
+                    }
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_QUOT => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                let lhs = vm.fibers[su].regs[base + b]
+                let rhs = vm.fibers[su].regs[base + c]
+                if lhs.is_fixnum() && rhs.is_fixnum() {
+                    let lx = lhs.as_fixnum()
+                    let rx = rhs.as_fixnum()
+                    if rx != 0i64 && !(lx == jolt.vm.value.FIXNUM_MIN && rx == -1i64) {
+                        vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.fixnum(lx / rx)
+                        pc = next_pc
+                    } else {
+                        sync_frame_pc(mut vm, su, fidx, pc)
+                        return (.FallbackOne, ticks)
+                    }
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_REM => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                let lhs = vm.fibers[su].regs[base + b]
+                let rhs = vm.fibers[su].regs[base + c]
+                if lhs.is_fixnum() && rhs.is_fixnum() && rhs.as_fixnum() != 0i64 {
+                    vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.fixnum(lhs.as_fixnum() % rhs.as_fixnum())
+                    pc = next_pc
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_MOD => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                let lhs = vm.fibers[su].regs[base + b]
+                let rhs = vm.fibers[su].regs[base + c]
+                if lhs.is_fixnum() && rhs.is_fixnum() && rhs.as_fixnum() != 0i64 {
+                    let lx = lhs.as_fixnum()
+                    let rx = rhs.as_fixnum()
+                    let rem = lx % rx
+                    let m = if rem != 0i64 && (rem < 0i64) != (rx < 0i64) { rem + rx } else { rem }
+                    vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.fixnum(m)
+                    pc = next_pc
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_INC => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let v_in = vm.fibers[su].regs[base + b]
+                if v_in.is_fixnum() {
+                    let res = v_in.as_fixnum() + 1i64
+                    if jolt.vm.value.fits_fixnum(res) {
+                        vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.fixnum(res)
+                        pc = next_pc
+                    } else {
+                        sync_frame_pc(mut vm, su, fidx, pc)
+                        return (.FallbackOne, ticks)
+                    }
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_DEC => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let v_in = vm.fibers[su].regs[base + b]
+                if v_in.is_fixnum() {
+                    let res = v_in.as_fixnum() - 1i64
+                    if jolt.vm.value.fits_fixnum(res) {
+                        vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.fixnum(res)
+                        pc = next_pc
+                    } else {
+                        sync_frame_pc(mut vm, su, fidx, pc)
+                        return (.FallbackOne, ticks)
+                    }
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_NEG => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let v_in = vm.fibers[su].regs[base + b]
+                if v_in.is_fixnum() && v_in.as_fixnum() != jolt.vm.value.FIXNUM_MIN {
+                    vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.fixnum(0i64 - v_in.as_fixnum())
+                    pc = next_pc
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_IDENTICAL => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                let eq = vm.fibers[su].regs[base + b].word == vm.fibers[su].regs[base + c].word
+                vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.bool_val(eq)
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_EQ => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                let lhs = vm.fibers[su].regs[base + b]
+                let rhs = vm.fibers[su].regs[base + c]
+                if lhs.is_fixnum() && rhs.is_fixnum() {
+                    vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.bool_val(lhs.word == rhs.word)
+                    pc = next_pc
+                } else if lhs.word == rhs.word && !lhs.is_inline_double() && !lhs.is_float32() && !lhs.is_obj() {
+                    vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.true_val()
+                    pc = next_pc
+                } else if (lhs.word >> 48u64) == jolt.jit.host.JVAL_TAG16_IMM
+                    && (rhs.word >> 48u64) == jolt.jit.host.JVAL_TAG16_IMM
+                    && !lhs.is_float32()
+                    && !rhs.is_float32()
+                {
+                    vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.bool_val(lhs.word == rhs.word)
+                    pc = next_pc
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_LT | jolt.vm.bytecode.OP_LE | jolt.vm.bytecode.OP_GT | jolt.vm.bytecode.OP_GE => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                let lhs = vm.fibers[su].regs[base + b]
+                let rhs = vm.fibers[su].regs[base + c]
+                if lhs.is_fixnum() && rhs.is_fixnum() {
+                    let lx = lhs.as_fixnum()
+                    let rx = rhs.as_fixnum()
+                    let bres = match op {
+                        jolt.vm.bytecode.OP_LT => lx < rx
+                        jolt.vm.bytecode.OP_LE => lx <= rx
+                        jolt.vm.bytecode.OP_GT => lx > rx
+                        _ => lx >= rx
+                    }
+                    vm.fibers[su].regs[base + a] = jolt.vm.value.JVal.bool_val(bres)
+                    pc = next_pc
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_JUMP => {
+                let sbx = jolt.vm.bytecode.dec_sbx(word).to_i64()
+                let dest = ((pc.to_i64() + 1i64) + sbx).to_u32().to_u64()
+                let is_back = dest <= pc
+                pc = dest
+                if is_back {
+                    vm.protos[pu].backedge_count += 1u64
+                    if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
+                        let pid = vm.protos[pu].id
+                        if vm.protos[pu].jit_entry != 0u64 {
+                            let pk = (pid.to_u64() << 32u64) | dest
+                            if !disabled_pcs.contains(pk) {
+                                sync_frame_pc(mut vm, su, fidx, pc)
+                                vm.step_count += 1u64
+                                ticks += 1u64
+                                return (.JitReady { proto_id: pid }, ticks)
+                            }
+                        } else if vm.protos[pu].backedge_count >= hot_threshold {
+                            sync_frame_pc(mut vm, su, fidx, pc)
+                            vm.step_count += 1u64
+                            ticks += 1u64
+                            return (.JitCompile { proto_id: pid }, ticks)
+                        }
+                    }
+                }
+            }
+            jolt.vm.bytecode.OP_JUMP_IF_FALSY | jolt.vm.bytecode.OP_JUMP_IF_TRUTHY
+            | jolt.vm.bytecode.OP_JUMP_IF_NIL | jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL => {
+                let v = vm.fibers[su].regs[base + a]
+                let take = match op {
+                    jolt.vm.bytecode.OP_JUMP_IF_FALSY => jolt.vm.value.is_falsy(v)
+                    jolt.vm.bytecode.OP_JUMP_IF_TRUTHY => jolt.vm.value.is_truthy(v)
+                    jolt.vm.bytecode.OP_JUMP_IF_NIL => v.is_nil()
+                    _ => !v.is_nil()
+                }
+                if take {
+                    let sbx = jolt.vm.bytecode.dec_sbx(word).to_i64()
+                    let dest = ((pc.to_i64() + 1i64) + sbx).to_u32().to_u64()
+                    let is_back = dest <= pc
+                    pc = dest
+                    if is_back {
+                        vm.protos[pu].backedge_count += 1u64
+                        if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
+                            let pid = vm.protos[pu].id
+                            if vm.protos[pu].jit_entry != 0u64 {
+                                let pk = (pid.to_u64() << 32u64) | dest
+                                if !disabled_pcs.contains(pk) {
+                                    sync_frame_pc(mut vm, su, fidx, pc)
+                                    vm.step_count += 1u64
+                                    ticks += 1u64
+                                    return (.JitReady { proto_id: pid }, ticks)
+                                }
+                            } else if vm.protos[pu].backedge_count >= hot_threshold {
+                                sync_frame_pc(mut vm, su, fidx, pc)
+                                vm.step_count += 1u64
+                                ticks += 1u64
+                                return (.JitCompile { proto_id: pid }, ticks)
+                            }
+                        }
+                    }
+                } else {
+                    pc = next_pc
+                }
+            }
+            jolt.vm.bytecode.OP_JUMP_IF_LT => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let lhs = vm.fibers[su].regs[base + a]
+                let rhs = vm.fibers[su].regs[base + b]
+                if !lhs.is_fixnum() || !rhs.is_fixnum() {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                if lhs.as_fixnum() < rhs.as_fixnum() {
+                    let off = jolt.vm.bytecode.dec_c(word).to_i8().to_i64()
+                    let dest = ((pc.to_i64() + 1i64) + off).to_u32().to_u64()
+                    let is_back = dest <= pc
+                    pc = dest
+                    if is_back {
+                        vm.protos[pu].backedge_count += 1u64
+                        if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
+                            let pid = vm.protos[pu].id
+                            if vm.protos[pu].jit_entry != 0u64 {
+                                let pk = (pid.to_u64() << 32u64) | dest
+                                if !disabled_pcs.contains(pk) {
+                                    sync_frame_pc(mut vm, su, fidx, pc)
+                                    vm.step_count += 1u64
+                                    ticks += 1u64
+                                    return (.JitReady { proto_id: pid }, ticks)
+                                }
+                            } else if vm.protos[pu].backedge_count >= hot_threshold {
+                                sync_frame_pc(mut vm, su, fidx, pc)
+                                vm.step_count += 1u64
+                                ticks += 1u64
+                                return (.JitCompile { proto_id: pid }, ticks)
+                            }
+                        }
+                    }
+                } else {
+                    pc = next_pc
+                }
+            }
+            jolt.vm.bytecode.OP_JUMP_IF_EQ => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let lhs = vm.fibers[su].regs[base + a]
+                let rhs = vm.fibers[su].regs[base + b]
+                let take = if lhs.is_fixnum() && rhs.is_fixnum() {
+                    lhs.word == rhs.word
+                } else if (lhs.word >> 48u64) == jolt.jit.host.JVAL_TAG16_IMM
+                    && (rhs.word >> 48u64) == jolt.jit.host.JVAL_TAG16_IMM
+                    && !lhs.is_float32()
+                    && !rhs.is_float32()
+                {
+                    lhs.word == rhs.word
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                if take {
+                    let off = jolt.vm.bytecode.dec_c(word).to_i8().to_i64()
+                    let dest = ((pc.to_i64() + 1i64) + off).to_u32().to_u64()
+                    let is_back = dest <= pc
+                    pc = dest
+                    if is_back {
+                        vm.protos[pu].backedge_count += 1u64
+                        if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
+                            let pid = vm.protos[pu].id
+                            if vm.protos[pu].jit_entry != 0u64 {
+                                let pk = (pid.to_u64() << 32u64) | dest
+                                if !disabled_pcs.contains(pk) {
+                                    sync_frame_pc(mut vm, su, fidx, pc)
+                                    vm.step_count += 1u64
+                                    ticks += 1u64
+                                    return (.JitReady { proto_id: pid }, ticks)
+                                }
+                            } else if vm.protos[pu].backedge_count >= hot_threshold {
+                                sync_frame_pc(mut vm, su, fidx, pc)
+                                vm.step_count += 1u64
+                                ticks += 1u64
+                                return (.JitCompile { proto_id: pid }, ticks)
+                            }
+                        }
+                    }
+                } else {
+                    pc = next_pc
+                }
+            }
+            jolt.vm.bytecode.OP_WIDE_JUMP => {
+                let test_reg = jolt.vm.bytecode.enc_wide_ret_reg(word).to_u64()
+                let target = vm.protos[pu].code[pc + 1u64].to_u64()
+                let take = match a.to_u8() {
+                    jolt.vm.bytecode.WIDE_JUMP_UNCOND => true
+                    jolt.vm.bytecode.WIDE_JUMP_IF_FALSY => jolt.vm.value.is_falsy(vm.fibers[su].regs[base + test_reg])
+                    jolt.vm.bytecode.WIDE_JUMP_IF_TRUTHY => jolt.vm.value.is_truthy(vm.fibers[su].regs[base + test_reg])
+                    jolt.vm.bytecode.WIDE_JUMP_IF_NIL => vm.fibers[su].regs[base + test_reg].is_nil()
+                    _ => !vm.fibers[su].regs[base + test_reg].is_nil()
+                }
+                if take {
+                    let is_back = target <= pc
+                    pc = target
+                    if is_back {
+                        vm.protos[pu].backedge_count += 1u64
+                        if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
+                            let pid = vm.protos[pu].id
+                            if vm.protos[pu].jit_entry != 0u64 {
+                                let pk = (pid.to_u64() << 32u64) | target
+                                if !disabled_pcs.contains(pk) {
+                                    sync_frame_pc(mut vm, su, fidx, pc)
+                                    vm.step_count += 1u64
+                                    ticks += 1u64
+                                    return (.JitReady { proto_id: pid }, ticks)
+                                }
+                            } else if vm.protos[pu].backedge_count >= hot_threshold {
+                                sync_frame_pc(mut vm, su, fidx, pc)
+                                vm.step_count += 1u64
+                                ticks += 1u64
+                                return (.JitCompile { proto_id: pid }, ticks)
+                            }
+                        }
+                    }
+                } else {
+                    pc = pc + 2u64
+                }
+            }
+            jolt.vm.bytecode.OP_RETURN => {
+                let popped = vm.fibers[su].frames[fidx]
+                if (popped.flags & (jolt.vm.stack.FRAME_TAIL_RETURN | jolt.vm.stack.FRAME_HOST_CALLBACK)) != 0u32
+                    || vm.fibers[su].extents.len() != popped.extent_base.to_u64()
+                {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                let val = vm.fibers[su].regs[base + a]
+                if fidx == 0u64 {
+                    vm.fibers[su].frames.truncate(0u64)
+                    vm.step_count += 1u64
+                    ticks += 1u64
+                    return (.FinishDone(val), ticks)
+                }
+                vm.fibers[su].frames.truncate(fidx)
+                fidx -= 1u64
+                let cf = vm.fibers[su].frames[fidx]
+                let c_base = cf.base.to_u64()
+                let c_pu = cf.proto_id.to_u64()
+                let c_end = c_base + vm.protos[c_pu].max_regs.to_u64()
+                if c_end < vm.fibers[su].regs.len() {
+                    jolt.vm.stack.clear_fiber_dead_regs(mut vm.fibers[su], c_end)
+                }
+                let dst = c_base + popped.ret_reg.to_u64()
+                if dst >= vm.fibers[su].regs.len() {
+                    jolt.vm.stack.ensure_regs(mut vm.fibers[su], dst + 1u64)
+                }
+                vm.fibers[su].regs[dst] = val
+                pu = c_pu
+                base = c_base
+                pc = cf.pc.to_u64()
+                code_len = vm.protos[pu].code.len()
+                switched_or_done = true
+            }
+            jolt.vm.bytecode.OP_CALL | jolt.vm.bytecode.OP_TAIL_CALL => {
+                let is_tail = op == jolt.vm.bytecode.OP_TAIL_CALL
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                let callee = vm.fibers[su].regs[base + b]
+                let arg_base = base + b + 1u64
+                let ret_reg = if is_tail { 0u16 } else { a.to_u16() }
+                if callee.is_obj() {
+                    let st = fast_op_call_closure(
+                        mut vm,
+                        su,
+                        fidx,
+                        next_pc.to_u32(),
+                        base,
+                        callee,
+                        arg_base,
+                        c,
+                        ret_reg,
+                        is_tail,
+                        hot_threshold,
+                        disabled_pcs
+                    )
+                    if st == 0u8 {
+                        sync_frame_pc(mut vm, su, fidx, pc)
+                        return (.FallbackOne, ticks)
+                    }
+                    vm.step_count += 1u64
+                    ticks += 1u64
+                    if st == 2u8 {
+                        let top_pid = vm.fibers[su].frames[vm.fibers[su].frames.len() - 1u64].proto_id
+                        return (.JitReady { proto_id: top_pid }, ticks)
+                    }
+                    if st == 3u8 {
+                        let top_pid = vm.fibers[su].frames[vm.fibers[su].frames.len() - 1u64].proto_id
+                        return (.JitCompile { proto_id: top_pid }, ticks)
+                    }
+                    fidx = vm.fibers[su].frames.len() - 1u64
+                    let nf = vm.fibers[su].frames[fidx]
+                    pu = nf.proto_id.to_u64()
+                    base = nf.base.to_u64()
+                    pc = nf.pc.to_u64()
+                    code_len = vm.protos[pu].code.len()
+                    switched_or_done = true
+                } else if !is_tail && callee.is_host_fn() && c <= 4u64 {
+                    let hid = callee.as_host_fn_id()
+                    if hid >= jolt.vm.eval.HFN_FAST_BASE && hid < jolt.vm.fiber.HFN_USER_BASE {
+                        match fast_try_pure_builtin(mut vm, su, hid, arg_base, c) {
+                            .Some(.Ok(v)) => {
+                                vm.fibers[su].regs[base + a] = v
+                                pc = next_pc
+                            }
+                            .Some(.Err(exc)) => {
+                                sync_frame_pc(mut vm, su, fidx, next_pc)
+                                vm.step_count += 1u64
+                                ticks += 1u64
+                                return (.UnwindThrow(exc), ticks)
+                            }
+                            .None => {
+                                sync_frame_pc(mut vm, su, fidx, pc)
+                                return (.FallbackOne, ticks)
+                            }
+                        }
+                    } else {
+                        sync_frame_pc(mut vm, su, fidx, pc)
+                        return (.FallbackOne, ticks)
+                    }
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_CALL_HOST => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u32()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                if b >= jolt.vm.eval.HFN_FAST_BASE && b < jolt.vm.fiber.HFN_USER_BASE && c <= 4u64 {
+                    match fast_try_pure_builtin(mut vm, su, b, base + a + 1u64, c) {
+                        .Some(.Ok(v)) => {
+                            vm.fibers[su].regs[base + a] = v
+                            pc = next_pc
+                        }
+                        .Some(.Err(exc)) => {
+                            sync_frame_pc(mut vm, su, fidx, next_pc)
+                            vm.step_count += 1u64
+                            ticks += 1u64
+                            return (.UnwindThrow(exc), ticks)
+                        }
+                        .None => {
+                            sync_frame_pc(mut vm, su, fidx, pc)
+                            return (.FallbackOne, ticks)
+                        }
+                    }
+                } else {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+            }
+            jolt.vm.bytecode.OP_MAKE_CLOSURE => {
+                let child_pid = jolt.vm.bytecode.dec_bx(word).to_u32()
+                if !fast_make_closure(mut vm, su, base, fidx, base + a, child_pid) {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_COUNT => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                if !fast_op_count(mut vm, su, base + a, vm.fibers[su].regs[base + b]) {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_NTH => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                if !fast_op_nth(mut vm, su, base + a, vm.fibers[su].regs[base + b], vm.fibers[su].regs[base + c]) {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_CONJ => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                if !fast_op_conj(mut vm, su, base + a, vm.fibers[su].regs[base + b], vm.fibers[su].regs[base + c]) {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_FIRST | jolt.vm.bytecode.OP_REST | jolt.vm.bytecode.OP_SEQ => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                if !fast_op_seq_op(mut vm, su, op, base + a, vm.fibers[su].regs[base + b]) {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                pc = next_pc
+            }
+            jolt.vm.bytecode.OP_MAKE_VEC => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u64()
+                let c = jolt.vm.bytecode.dec_c(word).to_u64()
+                if !fast_op_make_vec(mut vm, su, base + a, base + b, c) {
+                    sync_frame_pc(mut vm, su, fidx, pc)
+                    return (.FallbackOne, ticks)
+                }
+                pc = next_pc
+            }
+            _ => {
+                sync_frame_pc(mut vm, su, fidx, pc)
+                return (.FallbackOne, ticks)
+            }
+        }
+
+        if !switched_or_done {
+            vm.step_count += 1u64
+            ticks += 1u64
+        } else if ticks == 0u64 || op == jolt.vm.bytecode.OP_RETURN {
+            vm.step_count += 1u64
+            ticks += 1u64
+        } else {
+            // For OP_CALL/OP_TAIL_CALL, step_count/ticks were already incremented above.
+            ()
+        }
+
+        if (vm.step_count & 255u64) == 0u64 && vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+            sync_frame_pc(mut vm, su, fidx, pc)
+            vm.fibers[su].mutator_state = .AtSafepoint
+            return (.GcSafepoint, ticks)
+        }
+        if ticks >= max_ticks {
+            sync_frame_pc(mut vm, su, fidx, pc)
+            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+            return (.Yield, ticks)
+        }
+    }
+}
+
 pub fn jit_run_scheduler_with_gc(
     mut engine: JitEngine,
     mut vm: jolt.vm.eval.Vm,
@@ -813,7 +2334,7 @@ pub fn jit_run_scheduler_with_gc(
     }
     let prev_ext = vm.external_gc_driver
     vm.external_gc_driver = true
-    let backoff: Map<u32, (u64, u64)> = Map.new()
+    let fast_cache: Vec<FastProtoSlot> = []
 
     loop {
         let .Some(slot) = jolt.vm.fiber.pop_ready(mut vm) else {
@@ -852,7 +2373,6 @@ pub fn jit_run_scheduler_with_gc(
 
         let slice_budget: u64 = if vm.preempt_quantum > 0 { vm.preempt_quantum } else { jolt.vm.fiber.DEFAULT_PREEMPT_TICKS }
         let skip_jit_once = false
-        let not_compiled_advance = false
 
         loop {
             if su >= vm.fibers.len() || !vm.fibers[su].alive {
@@ -862,8 +2382,10 @@ pub fn jit_run_scheduler_with_gc(
             if !skip_jit_once && fiber_top_can_enter_jit(vm, slot) {
                 let top_idx = vm.fibers[su].frames.len() - 1
                 let pid = vm.fibers[su].frames[top_idx].proto_id
+                let entered_pc = vm.fibers[su].frames[top_idx].pc
                 let pu = pid.to_u64()
-                if pu < vm.protos.len() && !vm.protos[pu].jit_disabled {
+                let pc_key = (pid.to_u64() << 32u64) | entered_pc.to_u64()
+                if pu < vm.protos.len() && !vm.protos[pu].jit_disabled && !engine.disabled_pcs.contains(pc_key) {
                     if vm.protos[pu].jit_entry == 0u64
                         && (vm.protos[pu].call_count >= engine.hot_threshold
                             || vm.protos[pu].backedge_count >= engine.hot_threshold)
@@ -871,9 +2393,12 @@ pub fn jit_run_scheduler_with_gc(
                         let _ = jit_compile_proto_auto(mut engine, mut vm.protos[pu])
                     }
                     if vm.protos[pu].jit_entry != 0u64 {
-                        let outcome = jit_execute_frame(mut engine, mut vm, slot, slice_budget)
+                        let ns_before = engine.stats.native_steps
+                        let outcome = jit_execute_frame_cached(mut engine, mut vm, slot, slice_budget, mut fast_cache)
+                        let ns_delta = engine.stats.native_steps - ns_before
                         match outcome {
                             .Returned(v) => {
+                                record_pc_backoff(mut engine, mut vm, pu, pid, entered_pc, false, ns_delta)
                                 let cr = jolt.vm.eval.complete_jit_return(mut vm, slot, v)
                                 match move cr {
                                     .Continue => {
@@ -885,7 +2410,6 @@ pub fn jit_run_scheduler_with_gc(
                                             break
                                         }
                                         skip_jit_once = true
-                                        not_compiled_advance = false
                                         continue
                                     }
                                     .Yield | .Park => {
@@ -906,10 +2430,12 @@ pub fn jit_run_scheduler_with_gc(
                                 }
                             }
                             .Preempt { .. } => {
+                                record_pc_backoff(mut engine, mut vm, pu, pid, entered_pc, false, ns_delta)
                                 jolt.vm.fiber.enqueue_ready(mut vm, slot)
                                 break
                             }
                             .GcSafepoint { steps_used, .. } => {
+                                record_pc_backoff(mut engine, mut vm, pu, pid, entered_pc, false, steps_used)
                                 slice_budget = if steps_used >= slice_budget { 0u64 } else { slice_budget - steps_used }
                                 let _ = handler(mut vm, true, 0u32, [])
                                 if su < vm.fibers.len() && vm.fibers[su].alive {
@@ -920,52 +2446,137 @@ pub fn jit_run_scheduler_with_gc(
                                     break
                                 }
                                 skip_jit_once = false
-                                not_compiled_advance = false
                                 continue
                             }
                             .Bailed { steps_used, .. } => {
                                 slice_budget = if steps_used >= slice_budget { 0u64 } else { slice_budget - steps_used }
-                                let prev = if backoff.get_view(pid) is .Some(p) {
-                                    (p.0, p.1)
-                                } else {
-                                    (0u64, 0u64)
-                                }
-                                let next_entries = prev.0 + 1u64
-                                let next_steps = prev.1 + steps_used
-                                backoff.insert(pid, (next_entries, next_steps))
-                                if next_entries >= 16u64 && next_steps < next_entries * 3u64 {
-                                    vm.protos[pu].jit_disabled = true
-                                }
+                                record_pc_backoff(mut engine, mut vm, pu, pid, entered_pc, true, steps_used)
                                 if slice_budget == 0u64 {
                                     jolt.vm.fiber.enqueue_ready(mut vm, slot)
                                     break
                                 }
                                 skip_jit_once = true
-                                not_compiled_advance = false
                             }
-                            .NotCompiled => {
+                            .NotCompiled | .Disabled => {
                                 skip_jit_once = true
-                                not_compiled_advance = true
-                            }
-                            .Disabled => {
-                                skip_jit_once = true
-                                not_compiled_advance = true
                             }
                         }
                     }
                 }
             }
 
-            // 2. Run Tier 0 interpreter slice.
+            // 2. Run compact zero-spill fast bytecode slice (falls back cleanly to Tier 0 per unsupported op).
             skip_jit_once = false
-            let (tier0_thresh, tier0_budget) = if not_compiled_advance {
-                not_compiled_advance = false
-                (0u64, if slice_budget > 16u64 { 16u64 } else { slice_budget })
-            } else {
-                (engine.hot_threshold, slice_budget)
+            let (fres, fticks) = run_jit_fast_slice(mut vm, engine.hot_threshold, slice_budget, engine.disabled_pcs)
+            slice_budget = if fticks >= slice_budget { 0u64 } else { slice_budget - fticks }
+            let do_tier0 = false
+            let tier0_budget = slice_budget
+            match move fres {
+                .JitReady { .. } => {
+                    if slice_budget == 0u64 {
+                        jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                        break
+                    }
+                    skip_jit_once = false
+                    continue
+                }
+                .JitCompile { proto_id } => {
+                    if slice_budget == 0u64 {
+                        jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                        break
+                    }
+                    let pu = proto_id.to_u64()
+                    if pu < vm.protos.len() && !vm.protos[pu].jit_disabled && vm.protos[pu].jit_entry == 0u64 {
+                        let _ = jit_compile_proto_auto(mut engine, mut vm.protos[pu])
+                    }
+                    skip_jit_once = false
+                    continue
+                }
+                .GcSafepoint => {
+                    let _ = handler(mut vm, true, 0u32, [])
+                    if su < vm.fibers.len() && vm.fibers[su].alive {
+                        vm.fibers[su].mutator_state = .Running
+                    }
+                    if slice_budget == 0u64 {
+                        jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                        break
+                    }
+                    skip_jit_once = true
+                    continue
+                }
+                .Yield => break
+                .FinishDone(v) => {
+                    jolt.vm.fiber.finish_fiber(mut vm, slot, false, v)
+                    break
+                }
+                .UnwindThrow(exc) => {
+                    let cr = jolt.vm.eval.eval_unwind(mut vm, jolt.vm.stack.PendingUnwind {
+                        kind: .Throw
+                        payload: exc
+                        target_extent_id: 0u64
+                        target_frame_idx: 0u32
+                        target_reg: 0u16
+                        saved_extent_cursor: 0u32
+                        cleanup_extent_id: 0u64
+                        target_snap_id: jolt.vm.value.NO_ID
+                        active: true
+                    })
+                    match move cr {
+                        .Continue => {
+                            if slice_budget == 0u64 {
+                                jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                                break
+                            }
+                            skip_jit_once = true
+                            continue
+                        }
+                        .Yield | .Park => {
+                            if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                                let _ = handler(mut vm, true, 0u32, [])
+                            }
+                            break
+                        }
+                        .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
+                        .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
+                        _ => break
+                    }
+                }
+                .FallbackOne => {
+                    if slice_budget == 0u64 {
+                        jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                        break
+                    }
+                    do_tier0 = true
+                    if vm.ready_head >= vm.ready_queue.len() && slice_budget > 1u64 {
+                        tier0_budget = 1u64
+                    }
+                }
             }
-            let (res, ticks) = jolt.vm.eval.run_current_fiber_jit_slice(mut vm, tier0_thresh, tier0_budget)
+
+            if !do_tier0 {
+                continue
+            }
+
+            let q_before = vm.ready_queue.len()
+            let single_fiber_one = tier0_budget == 1u64 && vm.ready_head >= q_before && slice_budget > 1u64
+            let (res, ticks) = jolt.vm.eval.run_current_fiber_jit_slice(mut vm, engine.hot_threshold, tier0_budget)
             slice_budget = if ticks >= slice_budget { 0u64 } else { slice_budget - ticks }
+            if single_fiber_one
+                && (res is .Yield)
+                && ticks == 1u64
+                && vm.ready_queue.len() == q_before + 1u64
+                && vm.ready_head == q_before
+                && vm.ready_queue[q_before] == slot
+                && su < vm.fibers.len()
+                && vm.fibers[su].alive
+                && (vm.fibers[su].state is .Ready)
+            {
+                vm.ready_queue.truncate(q_before)
+                vm.fibers[su].state = .Running
+                skip_jit_once = true
+                continue
+            }
+
             match move res {
                 .JitRequest { proto_id, .. } => {
                     if slice_budget == 0u64 {

@@ -25,6 +25,16 @@ pub enum JitOpKind {
     LoopHeader
 }
 
+pub struct PlanSwitch {
+    pub default_pc: u32
+    pub is_int_dense: bool
+    pub min_int: i64
+    pub dense_targets: Vec<u32>
+    pub keys: Vec<u64>
+    pub targets: Vec<u32>
+    pub has_fixnum_key: bool
+}
+
 @derive(Copy, Eq, Show)
 pub enum PlanOp {
     Nop
@@ -38,6 +48,7 @@ pub enum PlanOp {
     //   0 .. var_ids.len()                       -> direct `OP_GET_VAR`
     //   var_ids.len() .. var_ids.len() + ic_len  -> `OP_GET_VAR_IC`
     GetVarSlot { dst: u16, var_slot: u32 }
+    GetUpval { dst: u16, idx: u32 }
     Add { dst: u16, lhs: u16, rhs: u16 }
     Sub { dst: u16, lhs: u16, rhs: u16 }
     Mul { dst: u16, lhs: u16, rhs: u16 }
@@ -71,6 +82,7 @@ pub enum PlanOp {
     JumpIfNotNil { cond: u16, target_pc: u32, is_backedge: bool }
     JumpIfLt { lhs: u16, rhs: u16, target_pc: u32, is_backedge: bool }
     JumpIfEq { lhs: u16, rhs: u16, target_pc: u32, is_backedge: bool }
+    Switch { key: u16, switch_idx: u32 }
     Recur { src_base: u16, argc: u16, target_pc: u32 }
     Return { src: u16 }
     BailoutBoundary { orig_op: u8 }
@@ -98,6 +110,11 @@ pub struct JitPlan {
     pub osr_entries: Vec<(u32, u32)>
     pub block_offset: Vec<u32>
     pub block_exit_len: Vec<u32>
+    pub switches: Vec<PlanSwitch>
+    pub uses_upvals: bool
+    pub max_upval_idx: u32
+    pub has_recur: bool
+    pub active_regs: u16
     pub fast_op_count: u32
     pub bail_boundary_count: u32
     pub loop_header_count: u32
@@ -118,6 +135,18 @@ priv fn resolve_rel_pc(pc: u32, offset: i64) -> u32 {
     ((pc.to_i64() + 1i64) + offset).to_u32()
 }
 
+priv fn is_switch_imm_key(k: jolt.vm.value.JVal) -> bool {
+    k.is_fixnum()
+        || k.is_nil()
+        || k.is_bool()
+        || k.is_char()
+        || k.is_keyword()
+        || k.is_class()
+        || k.is_var()
+        || k.is_host_fn()
+        || k.is_sentinel()
+}
+
 priv fn decode_inner_op(
     proto: jolt.vm.bytecode.FnProto,
     pc: u32,
@@ -130,7 +159,8 @@ priv fn decode_inner_op(
     is_wide: bool,
     var_index: Map<u32, u32>,
     var_ic_index: Map<u32, u32>,
-    var_count: u32
+    var_count: u32,
+    mut plan_switches: Vec<PlanSwitch>
 ) -> Result<PlanOp, str> {
     match op {
         jolt.vm.bytecode.OP_NOP => .Ok(.Nop)
@@ -160,9 +190,10 @@ priv fn decode_inner_op(
             }
             .Ok(.GetVarSlot { dst: a, var_slot: var_count + slot.to_owned() })
         }
-        jolt.vm.bytecode.OP_ADD => .Ok(.Add { dst: a, lhs: b, rhs: c })
-        jolt.vm.bytecode.OP_SUB => .Ok(.Sub { dst: a, lhs: b, rhs: c })
-        jolt.vm.bytecode.OP_MUL => .Ok(.Mul { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_GET_UPVAL => .Ok(.GetUpval { dst: a, idx: bx })
+        jolt.vm.bytecode.OP_ADD | jolt.vm.bytecode.OP_ADD_PROMOTE => .Ok(.Add { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_SUB | jolt.vm.bytecode.OP_SUB_PROMOTE => .Ok(.Sub { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_MUL | jolt.vm.bytecode.OP_MUL_PROMOTE => .Ok(.Mul { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_QUOT => .Ok(.Quot { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_REM => .Ok(.Rem { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_MOD => .Ok(.Mod { dst: a, lhs: b, rhs: c })
@@ -216,6 +247,62 @@ priv fn decode_inner_op(
             let target_pc = resolve_rel_pc(pc, off)
             .Ok(.JumpIfEq { lhs: a, rhs: b, target_pc, is_backedge: target_pc <= pc })
         }
+        jolt.vm.bytecode.OP_SWITCH_TABLE => {
+            let sw = proto.switches[bx.to_u64()]
+            if sw.is_int_dense && sw.dense_targets.len() <= 64 {
+                let dts: Vec<u32> = Vec.with_capacity(sw.dense_targets.len())
+                for k in 0..sw.dense_targets.len() {
+                    dts.push(sw.dense_targets[k])
+                }
+                let sidx = plan_switches.len().to_u32()
+                plan_switches.push(PlanSwitch {
+                    default_pc: sw.default_pc
+                    is_int_dense: true
+                    min_int: sw.min_int
+                    dense_targets: move dts
+                    keys: []
+                    targets: []
+                    has_fixnum_key: true
+                })
+                .Ok(.Switch { key: a, switch_idx: sidx })
+            } else if !sw.is_int_dense && sw.keys.len() <= 32 {
+                let all_imm = true
+                let has_fixnum = false
+                for k in 0..sw.keys.len() {
+                    let kv = sw.keys[k]
+                    if !is_switch_imm_key(kv) {
+                        all_imm = false
+                        break
+                    }
+                    if kv.is_fixnum() {
+                        has_fixnum = true
+                    }
+                }
+                if all_imm {
+                    let kwords: Vec<u64> = Vec.with_capacity(sw.keys.len())
+                    let tgts: Vec<u32> = Vec.with_capacity(sw.targets.len())
+                    for k in 0..sw.keys.len() {
+                        kwords.push(sw.keys[k].word)
+                        tgts.push(sw.targets[k])
+                    }
+                    let sidx = plan_switches.len().to_u32()
+                    plan_switches.push(PlanSwitch {
+                        default_pc: sw.default_pc
+                        is_int_dense: false
+                        min_int: 0i64
+                        dense_targets: []
+                        keys: move kwords
+                        targets: move tgts
+                        has_fixnum_key: has_fixnum
+                    })
+                    .Ok(.Switch { key: a, switch_idx: sidx })
+                } else {
+                    .Ok(.BailoutBoundary { orig_op: op })
+                }
+            } else {
+                .Ok(.BailoutBoundary { orig_op: op })
+            }
+        }
         jolt.vm.bytecode.OP_RECUR => {
             let target_pc = proto.arities[c.to_u64()].entry_pc
             .Ok(.Recur { src_base: a, argc: b, target_pc })
@@ -257,7 +344,7 @@ priv fn collect_var_refs(
     }
 }
 
-priv fn record_loop_header(op: PlanOp, mut loop_headers: Set<u32>) {
+priv fn record_loop_header(pc: u32, op: PlanOp, plan_switches: [PlanSwitch], mut loop_headers: Set<u32>) {
     match op {
         .Jump { target_pc, is_backedge } => {
             if is_backedge {
@@ -274,10 +361,109 @@ priv fn record_loop_header(op: PlanOp, mut loop_headers: Set<u32>) {
                 let _ = loop_headers.insert(target_pc)
             }
         }
+        .Switch { switch_idx, .. } => {
+            let sw = plan_switches[switch_idx.to_u64()]
+            if sw.default_pc <= pc {
+                let _ = loop_headers.insert(sw.default_pc)
+            }
+            if sw.is_int_dense {
+                for k in 0..sw.dense_targets.len() {
+                    if sw.dense_targets[k] <= pc {
+                        let _ = loop_headers.insert(sw.dense_targets[k])
+                    }
+                }
+            } else {
+                for k in 0..sw.targets.len() {
+                    if sw.targets[k] <= pc {
+                        let _ = loop_headers.insert(sw.targets[k])
+                    }
+                }
+            }
+        }
         .Recur { target_pc, .. } => {
             let _ = loop_headers.insert(target_pc)
         }
         _ => ()
+    }
+}
+
+priv fn mark_leader(target_pc: u32, pc_to_insn: [i32], mut is_leader: Vec<bool>) {
+    let tpc = target_pc.to_u64()
+    if tpc < pc_to_insn.len() {
+        let tidx = pc_to_insn[tpc]
+        if tidx >= 0 {
+            is_leader[tidx.to_u64()] = true
+        }
+    }
+}
+
+priv fn update_max_reg(reg: u16, mut max_seen: u16, mut any_seen: bool) {
+    if !any_seen || reg > max_seen {
+        max_seen = reg
+        any_seen = true
+    }
+}
+
+priv fn note_op_regs(
+    op: PlanOp,
+    mut max_seen: u16,
+    mut any_seen: bool,
+    mut uses_upvals: bool,
+    mut max_upval_idx: u32,
+    mut has_recur: bool
+) {
+    match op {
+        .Nop | .BailoutBoundary { .. } => ()
+        .LoadNil { dst } | .LoadTrue { dst } | .LoadFalse { dst }
+        | .LoadFixnum { dst, .. } | .LoadConst { dst, .. }
+        | .GetVarSlot { dst, .. } => {
+            update_max_reg(dst, mut max_seen, mut any_seen)
+        }
+        .GetUpval { dst, idx } => {
+            update_max_reg(dst, mut max_seen, mut any_seen)
+            if !uses_upvals || idx > max_upval_idx {
+                max_upval_idx = idx
+            }
+            uses_upvals = true
+        }
+        .Move { dst, src } | .Inc { dst, src } | .Dec { dst, src }
+        | .Neg { dst, src } | .BitNot { dst, src } => {
+            update_max_reg(dst, mut max_seen, mut any_seen)
+            update_max_reg(src, mut max_seen, mut any_seen)
+        }
+        .Add { dst, lhs, rhs } | .Sub { dst, lhs, rhs } | .Mul { dst, lhs, rhs }
+        | .Quot { dst, lhs, rhs } | .Rem { dst, lhs, rhs } | .Mod { dst, lhs, rhs }
+        | .UncheckedAdd { dst, lhs, rhs } | .UncheckedSub { dst, lhs, rhs } | .UncheckedMul { dst, lhs, rhs }
+        | .BitAnd { dst, lhs, rhs } | .BitOr { dst, lhs, rhs } | .BitXor { dst, lhs, rhs }
+        | .BitShl { dst, lhs, rhs } | .BitShr { dst, lhs, rhs } | .BitUShr { dst, lhs, rhs }
+        | .Eq { dst, lhs, rhs } | .Identical { dst, lhs, rhs } | .NumEq { dst, lhs, rhs }
+        | .Lt { dst, lhs, rhs } | .Le { dst, lhs, rhs } | .Gt { dst, lhs, rhs } | .Ge { dst, lhs, rhs } => {
+            update_max_reg(dst, mut max_seen, mut any_seen)
+            update_max_reg(lhs, mut max_seen, mut any_seen)
+            update_max_reg(rhs, mut max_seen, mut any_seen)
+        }
+        .Jump { .. } => ()
+        .JumpIfFalsy { cond, .. } | .JumpIfTruthy { cond, .. }
+        | .JumpIfNil { cond, .. } | .JumpIfNotNil { cond, .. } => {
+            update_max_reg(cond, mut max_seen, mut any_seen)
+        }
+        .JumpIfLt { lhs, rhs, .. } | .JumpIfEq { lhs, rhs, .. } => {
+            update_max_reg(lhs, mut max_seen, mut any_seen)
+            update_max_reg(rhs, mut max_seen, mut any_seen)
+        }
+        .Switch { key, .. } => {
+            update_max_reg(key, mut max_seen, mut any_seen)
+        }
+        .Recur { src_base, argc, .. } => {
+            has_recur = true
+            if argc > 0u16 {
+                update_max_reg((src_base.to_u64() + argc.to_u64() - 1u64).to_u16(), mut max_seen, mut any_seen)
+                update_max_reg((argc - 1u16), mut max_seen, mut any_seen)
+            }
+        }
+        .Return { src } => {
+            update_max_reg(src, mut max_seen, mut any_seen)
+        }
     }
 }
 
@@ -289,6 +475,7 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
     let var_index: Map<u32, u32> = Map.new()
     let var_ic_slots: Vec<u32> = []
     let var_ic_index: Map<u32, u32> = Map.new()
+    let plan_switches: Vec<PlanSwitch> = []
 
     // Pass 0: gather deduplicated var_ids and var_ic_slots referenced by GET_VAR / GET_VAR_IC.
     collect_var_refs(proto, mut var_ids, mut var_index, mut var_ic_slots, mut var_ic_index)
@@ -301,6 +488,11 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
     }
     let insns: Vec<PlanInsn> = []
     let loop_headers: Set<u32> = Set.new()
+    let max_seen: u16 = 0u16
+    let any_seen = false
+    let uses_upvals = false
+    let max_upval_idx: u32 = 0u32
+    let has_recur = false
 
     let pc: u64 = 0
     while pc < code_len {
@@ -346,7 +538,8 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
                     true,
                     var_index,
                     var_ic_index,
-                    var_count
+                    var_count,
+                    mut plan_switches
                 )?
             }
             jolt.vm.bytecode.OP_WIDE_ARG => {
@@ -375,12 +568,14 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
                     false,
                     var_index,
                     var_ic_index,
-                    var_count
+                    var_count,
+                    mut plan_switches
                 )?
             }
         }
 
-        record_loop_header(decoded, mut loop_headers)
+        record_loop_header(pc32, decoded, plan_switches, mut loop_headers)
+        note_op_regs(decoded, mut max_seen, mut any_seen, mut uses_upvals, mut max_upval_idx, mut has_recur)
         pc_to_insn[pc] = insns.len().to_i32()
         insns.push(PlanInsn {
             pc: pc32
@@ -468,11 +663,21 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
             | .JumpIfLt { target_pc, .. }
             | .JumpIfEq { target_pc, .. }
             | .Recur { target_pc, .. } => {
-                let tpc = target_pc.to_u64()
-                if tpc < pc_to_insn.len() {
-                    let tidx = pc_to_insn[tpc]
-                    if tidx >= 0 {
-                        is_leader[tidx.to_u64()] = true
+                mark_leader(target_pc, pc_to_insn, mut is_leader)
+                if i + 1 < n {
+                    is_leader[i + 1] = true
+                }
+            }
+            .Switch { switch_idx, .. } => {
+                let sw = plan_switches[switch_idx.to_u64()]
+                mark_leader(sw.default_pc, pc_to_insn, mut is_leader)
+                if sw.is_int_dense {
+                    for k in 0..sw.dense_targets.len() {
+                        mark_leader(sw.dense_targets[k], pc_to_insn, mut is_leader)
+                    }
+                } else {
+                    for k in 0..sw.targets.len() {
+                        mark_leader(sw.targets[k], pc_to_insn, mut is_leader)
                     }
                 }
                 if i + 1 < n {
@@ -501,6 +706,15 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
         cur_off += 1u32
     }
 
+    let active_regs: u16 = if has_recur {
+        proto.max_regs
+    } else if any_seen {
+        let next = max_seen.to_u64() + 1u64
+        if next < proto.max_regs.to_u64() { next.to_u16() } else { proto.max_regs }
+    } else {
+        0u16
+    }
+
     .Ok(JitPlan {
         proto_id: proto.id
         max_regs: proto.max_regs
@@ -515,8 +729,250 @@ pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
         osr_entries: move osr_entries
         block_offset: move block_offset
         block_exit_len: move block_exit_len
+        switches: move plan_switches
+        uses_upvals
+        max_upval_idx
+        has_recur
+        active_regs
         fast_op_count
         bail_boundary_count
         loop_header_count
     })
+}
+
+priv fn can_step_natively(insn: PlanInsn) -> bool {
+    !(insn.op is .BailoutBoundary { .. })
+}
+
+priv fn target_flag_true(target_pc: u32, pc_to_insn: [i32], flags: [bool]) -> bool {
+    let tpc = target_pc.to_u64()
+    if tpc < pc_to_insn.len() {
+        let tidx = pc_to_insn[tpc]
+        if tidx >= 0 && tidx.to_u64() < flags.len() {
+            return flags[tidx.to_u64()]
+        }
+    }
+    false
+}
+
+priv fn op_reaches_flag(plan: JitPlan, idx: u64, flags: [bool]) -> bool {
+    let insn = plan.insns[idx]
+    let n = plan.insns.len()
+    match insn.op {
+        .Jump { target_pc, .. } | .Recur { target_pc, .. } => {
+            target_flag_true(target_pc, plan.pc_to_insn, flags)
+        }
+        .JumpIfFalsy { target_pc, .. }
+        | .JumpIfTruthy { target_pc, .. }
+        | .JumpIfNil { target_pc, .. }
+        | .JumpIfNotNil { target_pc, .. }
+        | .JumpIfLt { target_pc, .. }
+        | .JumpIfEq { target_pc, .. } => {
+            target_flag_true(target_pc, plan.pc_to_insn, flags) || (idx + 1 < n && flags[idx + 1])
+        }
+        .Switch { switch_idx, .. } => {
+            let sw = plan.switches[switch_idx.to_u64()]
+            if target_flag_true(sw.default_pc, plan.pc_to_insn, flags) {
+                return true
+            }
+            if sw.is_int_dense {
+                for k in 0..sw.dense_targets.len() {
+                    if target_flag_true(sw.dense_targets[k], plan.pc_to_insn, flags) {
+                        return true
+                    }
+                }
+            } else {
+                for k in 0..sw.targets.len() {
+                    if target_flag_true(sw.targets[k], plan.pc_to_insn, flags) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Return { .. } | .BailoutBoundary { .. } => false
+        _ => idx + 1 < n && flags[idx + 1]
+    }
+}
+
+priv fn push_native_succ(target_pc: u32, h_pc: u32, plan: JitPlan, mut visited: Vec<bool>, mut work: Vec<u64>) -> bool {
+    if target_pc == h_pc {
+        return true
+    }
+    let tpc = target_pc.to_u64()
+    if tpc < plan.pc_to_insn.len() {
+        let tidx = plan.pc_to_insn[tpc]
+        if tidx >= 0 {
+            let tu = tidx.to_u64()
+            if !visited[tu] && can_step_natively(plan.insns[tu]) {
+                visited[tu] = true
+                work.push(tu)
+            }
+        }
+    }
+    false
+}
+
+priv fn is_pure_native_loop_header(plan: JitPlan, h_pc: u32, h_idx: u64) -> bool {
+    let n = plan.insns.len()
+    let visited: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        visited.push(false)
+    }
+    visited[h_idx] = true
+    let work: Vec<u64> = [h_idx]
+    let wi: u64 = 0
+    while wi < work.len() {
+        let idx = work[wi]
+        wi += 1
+        let insn = plan.insns[idx]
+        match insn.op {
+            .Jump { target_pc, is_backedge } => {
+                if is_backedge && target_pc == h_pc {
+                    return true
+                }
+                if push_native_succ(target_pc, h_pc, plan, mut visited, mut work) && is_backedge {
+                    return true
+                }
+            }
+            .JumpIfFalsy { target_pc, is_backedge, .. }
+            | .JumpIfTruthy { target_pc, is_backedge, .. }
+            | .JumpIfNil { target_pc, is_backedge, .. }
+            | .JumpIfNotNil { target_pc, is_backedge, .. }
+            | .JumpIfLt { target_pc, is_backedge, .. }
+            | .JumpIfEq { target_pc, is_backedge, .. } => {
+                if is_backedge && target_pc == h_pc {
+                    return true
+                }
+                if push_native_succ(target_pc, h_pc, plan, mut visited, mut work) && is_backedge {
+                    return true
+                }
+                if idx + 1 < n && !visited[idx + 1] && can_step_natively(plan.insns[idx + 1]) {
+                    visited[idx + 1] = true
+                    work.push(idx + 1)
+                }
+            }
+            .Switch { switch_idx, .. } => {
+                let sw = plan.switches[switch_idx.to_u64()]
+                if sw.default_pc <= insn.pc && sw.default_pc == h_pc {
+                    return true
+                }
+                let _ = push_native_succ(sw.default_pc, h_pc, plan, mut visited, mut work)
+                if sw.is_int_dense {
+                    for k in 0..sw.dense_targets.len() {
+                        let t = sw.dense_targets[k]
+                        if t <= insn.pc && t == h_pc {
+                            return true
+                        }
+                        let _ = push_native_succ(t, h_pc, plan, mut visited, mut work)
+                    }
+                } else {
+                    for k in 0..sw.targets.len() {
+                        let t = sw.targets[k]
+                        if t <= insn.pc && t == h_pc {
+                            return true
+                        }
+                        let _ = push_native_succ(t, h_pc, plan, mut visited, mut work)
+                    }
+                }
+            }
+            .Recur { target_pc, .. } => {
+                if target_pc == h_pc {
+                    return true
+                }
+                let _ = push_native_succ(target_pc, h_pc, plan, mut visited, mut work)
+            }
+            .Return { .. } | .BailoutBoundary { .. } => ()
+            _ => {
+                if idx + 1 < n && !visited[idx + 1] && can_step_natively(plan.insns[idx + 1]) {
+                    visited[idx + 1] = true
+                    work.push(idx + 1)
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Compute profitable entry PCs (primary entry, arity entries, OSR headers) that can
+/// reach a native `Return` or a pure native loop cycle without crossing a `BailoutBoundary`.
+pub fn compute_profitable_entry_pcs(plan: JitPlan) -> Vec<u32> {
+    let n = plan.insns.len()
+    let out: Vec<u32> = []
+    if n == 0 || plan.fast_op_count == 0u32 {
+        return move out
+    }
+
+    // 1. Reverse reachability to `.Return { .. }` along non-BailoutBoundary edges.
+    let reaches_ret: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        reaches_ret.push(plan.insns[i].op is .Return { .. })
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..n {
+            if !reaches_ret[i] && can_step_natively(plan.insns[i]) && op_reaches_flag(plan, i, reaches_ret) {
+                reaches_ret[i] = true
+                changed = true
+            }
+        }
+    }
+
+    // 2. Seed pure native loop headers and propagate backwards along non-BailoutBoundary edges.
+    let reaches_loop: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        reaches_loop.push(false)
+    }
+    for i in 0..plan.osr_entries.len() {
+        let h_pc = plan.osr_entries[i].0
+        let h_u = h_pc.to_u64()
+        if h_u < plan.pc_to_insn.len() {
+            let h_idx = plan.pc_to_insn[h_u]
+            if h_idx >= 0 && can_step_natively(plan.insns[h_idx.to_u64()]) {
+                if is_pure_native_loop_header(plan, h_pc, h_idx.to_u64()) {
+                    reaches_loop[h_idx.to_u64()] = true
+                }
+            }
+        }
+    }
+    changed = true
+    while changed {
+        changed = false
+        for i in 0..n {
+            if !reaches_loop[i] && can_step_natively(plan.insns[i]) && op_reaches_flag(plan, i, reaches_loop) {
+                reaches_loop[i] = true
+                changed = true
+            }
+        }
+    }
+
+    // 3. Filter unique candidate PCs.
+    let seen: Set<u32> = Set.new()
+    let cands: Vec<u32> = [plan.entry_pc]
+    for i in 0..plan.arity_entry_pcs.len() {
+        cands.push(plan.arity_entry_pcs[i])
+    }
+    for i in 0..plan.osr_entries.len() {
+        cands.push(plan.osr_entries[i].0)
+    }
+    for i in 0..cands.len() {
+        let cpc = cands[i]
+        if !seen.insert(cpc) {
+            continue
+        }
+        let cu = cpc.to_u64()
+        if cu < plan.pc_to_insn.len() {
+            let idx = plan.pc_to_insn[cu]
+            if idx >= 0 {
+                let iu = idx.to_u64()
+                if can_step_natively(plan.insns[iu])
+                    && ((reaches_ret[iu] && plan.fast_op_count >= 2u32) || reaches_loop[iu])
+                {
+                    out.push(cpc)
+                }
+            }
+        }
+    }
+    move out
 }

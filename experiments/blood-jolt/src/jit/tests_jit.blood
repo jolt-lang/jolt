@@ -2985,3 +2985,580 @@ test "jolt_jit_scheduler_bailout_no_hang" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 5C tests: new emitters, profitability/backoff, pool cache, fast slice
+// ---------------------------------------------------------------------------
+
+test "jolt_jit_tier1_get_upval_and_x64_encoding" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let code_reg: Vec<u32> = [
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ]
+            let code_wide: Vec<u32> = []
+            jolt.vm.bytecode.push_wide_reg(mut code_wide, jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16, 0u16, 0u32)
+            jolt.vm.bytecode.push_wide_reg(mut code_wide, jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 1u16, 0u16, 1u32)
+            code_wide.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 0u8, 1u8))
+            code_wide.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8))
+
+            let p_reg = make_proto("uv_reg", 0u16, 3u16, move code_reg, [])
+            p_reg.upvalues = [
+                jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 },
+                jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 1u16 }
+            ]
+            let p_wide = make_proto("uv_wide", 0u16, 3u16, move code_wide, [])
+            p_wide.upvalues = [
+                jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 },
+                jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 1u16 }
+            ]
+
+            let .Ok(plan_reg) = jolt.jit.plan.build_plan(p_reg) else { assert false; return }
+            assert plan_reg.uses_upvals && plan_reg.max_upval_idx == 1u32
+            assert plan_reg.bail_boundary_count == 0u32
+            // x86-64 codegen check (verifies CTX_UPVALS_PTR load + null check emitted cleanly).
+            let .Ok(x64_c) = jolt.jit.compiler_x64.compile_plan(plan_reg) else { assert false; return }
+            assert !x64_c.code.is_empty()
+
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+
+            let vm0 = jolt.vm.eval.Vm.new()
+            let vm1 = jolt.vm.eval.Vm.new()
+            let p_reg0 = make_proto("uv_reg0", 0u16, 3u16, [
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])
+            p_reg0.upvalues = [
+                jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 },
+                jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 1u16 }
+            ]
+            let .Ok(pid_r0) = jolt.vm.eval.register_proto(mut vm0, move p_reg0) else { assert false; return }
+            let .Ok(pid_r1) = jolt.vm.eval.register_proto(mut vm1, move p_reg) else { assert false; return }
+            let .Ok(pid_w1) = jolt.vm.eval.register_proto(mut vm1, move p_wide) else { assert false; return }
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm1.protos[pid_r1.to_u64()])
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm1.protos[pid_w1.to_u64()])
+
+            let cl0 = jolt.vm.heap.alloc_obj(mut vm0.heap, .Closure {
+                proto_id: pid_r0
+                upvalues: [jolt.vm.value.JVal.fixnum(19i64), jolt.vm.value.JVal.fixnum(23i64)]
+                meta: jolt.vm.value.JVal.nil()
+            })
+            let cl1 = jolt.vm.heap.alloc_obj(mut vm1.heap, .Closure {
+                proto_id: pid_r1
+                upvalues: [jolt.vm.value.JVal.fixnum(19i64), jolt.vm.value.JVal.fixnum(23i64)]
+                meta: jolt.vm.value.JVal.nil()
+            })
+            let clw = jolt.vm.heap.alloc_obj(mut vm1.heap, .Closure {
+                proto_id: pid_w1
+                upvalues: [jolt.vm.value.JVal.fixnum(100i64), jolt.vm.value.JVal.fixnum(23i64)]
+                meta: jolt.vm.value.JVal.nil()
+            })
+
+            let sr0 = setup_manual_frame(mut vm0, pid_r0, [])
+            vm0.fibers[sr0.to_u64()].frames[0].closure_val = cl0
+            jolt.vm.fiber.enqueue_ready(mut vm0, sr0)
+            let s0_before = vm0.step_count
+            jolt.vm.eval.run_scheduler(mut vm0)
+            let r0: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm0.fibers[sr0.to_u64()].state {
+                .Done => .Ok(vm0.fibers[sr0.to_u64()].result)
+                .Dead => .Err(vm0.fibers[sr0.to_u64()].error)
+                _ => .Err(jolt.vm.value.JVal.nil())
+            }
+            let s0_delta = vm0.step_count - s0_before
+
+            let sr1 = setup_manual_frame(mut vm1, pid_r1, [])
+            vm1.fibers[sr1.to_u64()].frames[0].closure_val = cl1
+            let s1_before = vm1.step_count
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm1, sr1, 100u64) {
+                .Returned(v) => assert v.as_fixnum() == 42i64
+                _ => assert false
+            }
+            assert vm1.step_count - s1_before == s0_delta
+            assert engine.stats.bailouts == 0u64
+            assert_result_eq(vm0, r0, vm1, .Ok(jolt.vm.value.JVal.fixnum(42i64)))
+
+            let sw1 = setup_manual_frame(mut vm1, pid_w1, [])
+            vm1.fibers[sw1.to_u64()].frames[0].closure_val = clw
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm1, sw1, 100u64) {
+                .Returned(v) => assert v.as_fixnum() == 123i64
+                _ => assert false
+            }
+            assert engine.stats.bailouts == 0u64
+
+            // Non-closure frame MUST bail cleanly with BAIL_CALL_SLOW at pc 0.
+            let sb = setup_manual_frame(mut vm1, pid_r1, [])
+            match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm1, sb, 100u64) {
+                .Bailed { pc, reason, phase, .. } => {
+                    assert pc == 0u32
+                    assert reason == jolt.jit.host.BAIL_CALL_SLOW
+                    assert phase == jolt.jit.host.BAIL_PHASE_BEFORE_INSN
+                }
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "jolt_jit_tier1_eq_extended_immediates" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let eq_proto_src = make_proto("eq_ext", 2u16, 3u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_EQ, 2u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])
+            let .Ok(plan) = jolt.jit.plan.build_plan(eq_proto_src) else { assert false; return }
+            let .Ok(x64_c) = jolt.jit.compiler_x64.compile_plan(plan) else { assert false; return }
+            assert !x64_c.code.is_empty()
+
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+
+            let vm0 = jolt.vm.eval.Vm.new()
+            let vm1 = jolt.vm.eval.Vm.new()
+            let pid0 = jolt.vm.eval.register_proto(mut vm0, make_proto("eq_ext0", 2u16, 3u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_EQ, 2u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])).ok() ?? 0u32
+            let pid1 = jolt.vm.eval.register_proto(mut vm1, move eq_proto_src).ok() ?? 0u32
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            let kw_a0 = jolt.vm.heap.intern_keyword(mut vm0.heap, .None, "alpha")
+            let kw_b0 = jolt.vm.heap.intern_keyword(mut vm0.heap, .None, "beta")
+            let kw_a1 = jolt.vm.heap.intern_keyword(mut vm1.heap, .None, "alpha")
+            let kw_b1 = jolt.vm.heap.intern_keyword(mut vm1.heap, .None, "beta")
+            let str_a0 = jolt.vm.heap.alloc_string(mut vm0.heap, "same-str")
+            let str_b0 = jolt.vm.heap.alloc_string(mut vm0.heap, "diff-str")
+            let str_a1 = jolt.vm.heap.alloc_string(mut vm1.heap, "same-str")
+            let str_b1 = jolt.vm.heap.alloc_string(mut vm1.heap, "diff-str")
+
+            let f0_l: Vec<jolt.vm.value.JVal> = [kw_a0, kw_a0, jolt.vm.value.JVal.char_val(65u32), jolt.vm.value.JVal.char_val(65u32), str_a0, jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.fixnum(1)]
+            let f0_r: Vec<jolt.vm.value.JVal> = [kw_a0, kw_b0, jolt.vm.value.JVal.char_val(65u32), jolt.vm.value.JVal.char_val(66u32), str_a0, jolt.vm.value.JVal.false_val(), jolt.vm.value.JVal.from_inline_f64_bits(0x3FF0_0000_0000_0000)]
+            let f1_l: Vec<jolt.vm.value.JVal> = [kw_a1, kw_a1, jolt.vm.value.JVal.char_val(65u32), jolt.vm.value.JVal.char_val(65u32), str_a1, jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.fixnum(1)]
+            let f1_r: Vec<jolt.vm.value.JVal> = [kw_a1, kw_b1, jolt.vm.value.JVal.char_val(65u32), jolt.vm.value.JVal.char_val(66u32), str_a1, jolt.vm.value.JVal.false_val(), jolt.vm.value.JVal.from_inline_f64_bits(0x3FF0_0000_0000_0000)]
+            let exp: Vec<bool> = [true, false, true, false, true, false, false]
+
+            for i in 0..exp.len() {
+                let r0 = jolt.vm.eval.exec_proto(mut vm0, pid0, [f0_l[i], f0_r[i]])
+                let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, pid1, [f1_l[i], f1_r[i]])
+                assert_result_eq(vm0, r0, vm1, r1)
+                assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_bool() == exp[i]
+            }
+            // All fast immediate / same-StringId cases incur ZERO bailouts.
+            assert engine.stats.bailouts == 0u64
+
+            // Distinct StringIds, Float32, and Long64 Obj MUST bail and match Tier 0 exactly.
+            let long_obj0 = jolt.vm.heap.alloc_obj(mut vm0.heap, .Long64(1i64))
+            let long_obj1 = jolt.vm.heap.alloc_obj(mut vm1.heap, .Long64(1i64))
+            let r_str = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, pid1, [str_a1, str_b1])
+            assert_result_eq(vm0, jolt.vm.eval.exec_proto(mut vm0, pid0, [str_a0, str_b0]), vm1, r_str)
+            let b_after_str = engine.stats.bailouts
+            assert b_after_str == 1u64
+
+            let r_f32 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, pid1, [jolt.vm.value.JVal.float32(1.0f32), jolt.vm.value.JVal.float32(1.0f32)])
+            assert_result_eq(vm0, jolt.vm.eval.exec_proto(mut vm0, pid0, [jolt.vm.value.JVal.float32(1.0f32), jolt.vm.value.JVal.float32(1.0f32)]), vm1, r_f32)
+            assert engine.stats.bailouts == 2u64
+
+            let r_long = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, pid1, [long_obj1, jolt.vm.value.JVal.fixnum(1i64)])
+            assert_result_eq(vm0, jolt.vm.eval.exec_proto(mut vm0, pid0, [long_obj0, jolt.vm.value.JVal.fixnum(1i64)]), vm1, r_long)
+            assert engine.stats.bailouts == 3u64
+        }
+    }
+}
+
+priv fn make_dense_switch_proto(name: str) -> jolt.vm.bytecode.FnProto {
+    // 0: switch r0 (dense min=10: 10->2, 11->4, 12->6, default->8)
+    // 1: return r1 (unreachable pad)
+    let p = make_proto(name, 1u16, 2u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, -1i16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 100i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 200i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 300i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 999i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])
+    p.switches = [jolt.vm.bytecode.SwitchTableEntry {
+        keys: []
+        targets: []
+        default_pc: 8u32
+        is_int_dense: true
+        min_int: 10i64
+        dense_targets: [2u32, 4u32, 6u32]
+    }]
+    move p
+}
+
+priv fn make_sparse_switch_proto(name: str, kw0: jolt.vm.value.JVal, kw1: jolt.vm.value.JVal) -> jolt.vm.bytecode.FnProto {
+    let p = make_proto(name, 1u16, 2u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, -1i16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 11i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 22i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 33i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 44i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])
+    p.switches = [jolt.vm.bytecode.SwitchTableEntry {
+        keys: [kw0, kw1, jolt.vm.value.JVal.fixnum(7i64)]
+        targets: [2u32, 4u32, 6u32]
+        default_pc: 8u32
+        is_int_dense: false
+        min_int: 0i64
+        dense_targets: []
+    }]
+    move p
+}
+
+test "jolt_jit_tier1_switch_table_dense_and_sparse" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let vm0 = jolt.vm.eval.Vm.new()
+            let vm1 = jolt.vm.eval.Vm.new()
+            let kw0_0 = jolt.vm.heap.intern_keyword(mut vm0.heap, .None, "k0")
+            let kw1_0 = jolt.vm.heap.intern_keyword(mut vm0.heap, .None, "k1")
+            let kw0_1 = jolt.vm.heap.intern_keyword(mut vm1.heap, .None, "k0")
+            let kw1_1 = jolt.vm.heap.intern_keyword(mut vm1.heap, .None, "k1")
+
+            let .Ok(dp) = jolt.jit.plan.build_plan(make_dense_switch_proto("sw_x64_d")) else { assert false; return }
+            let .Ok(sp) = jolt.jit.plan.build_plan(make_sparse_switch_proto("sw_x64_s", kw0_1, kw1_1)) else { assert false; return }
+            assert dp.bail_boundary_count == 0u32 && sp.bail_boundary_count == 0u32
+            let .Ok(x64_d) = jolt.jit.compiler_x64.compile_plan(dp) else { assert false; return }
+            let .Ok(x64_s) = jolt.jit.compiler_x64.compile_plan(sp) else { assert false; return }
+            assert !x64_d.code.is_empty() && !x64_s.code.is_empty()
+
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+
+            let dpid0 = jolt.vm.eval.register_proto(mut vm0, make_dense_switch_proto("sw_d0")).ok() ?? 0u32
+            let dpid1 = jolt.vm.eval.register_proto(mut vm1, make_dense_switch_proto("sw_d1")).ok() ?? 0u32
+            let spid0 = jolt.vm.eval.register_proto(mut vm0, make_sparse_switch_proto("sw_s0", kw0_0, kw1_0)).ok() ?? 0u32
+            let spid1 = jolt.vm.eval.register_proto(mut vm1, make_sparse_switch_proto("sw_s1", kw0_1, kw1_1)).ok() ?? 0u32
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            let d_in: Vec<jolt.vm.value.JVal> = [
+                jolt.vm.value.JVal.fixnum(10i64),
+                jolt.vm.value.JVal.fixnum(11i64),
+                jolt.vm.value.JVal.fixnum(12i64),
+                jolt.vm.value.JVal.fixnum(99i64),
+                jolt.vm.value.JVal.nil()
+            ]
+            let d_exp: Vec<i64> = [100i64, 200i64, 300i64, 999i64, 999i64]
+            for i in 0..d_in.len() {
+                let s0_b = vm0.step_count
+                let s1_b = vm1.step_count
+                let r0 = jolt.vm.eval.exec_proto(mut vm0, dpid0, [d_in[i]])
+                let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, dpid1, [d_in[i]])
+                assert_result_eq(vm0, r0, vm1, r1)
+                assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == d_exp[i]
+                assert vm1.step_count - s1_b == vm0.step_count - s0_b
+            }
+            assert engine.stats.bailouts == 0u64
+
+            // Long64 Obj MUST bail and match Tier 0.
+            let l10_0 = jolt.vm.heap.alloc_obj(mut vm0.heap, .Long64(10i64))
+            let l10_1 = jolt.vm.heap.alloc_obj(mut vm1.heap, .Long64(10i64))
+            let r_lo = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, dpid1, [l10_1])
+            assert_result_eq(vm0, jolt.vm.eval.exec_proto(mut vm0, dpid0, [l10_0]), vm1, r_lo)
+            assert engine.stats.bailouts == 1u64
+
+            // Sparse keyword/fixnum switch: 0 bailouts on hits + default.
+            let b_before = engine.stats.bailouts
+            let s_in0: Vec<jolt.vm.value.JVal> = [kw0_0, kw1_0, jolt.vm.value.JVal.fixnum(7i64), jolt.vm.value.JVal.nil()]
+            let s_in1: Vec<jolt.vm.value.JVal> = [kw0_1, kw1_1, jolt.vm.value.JVal.fixnum(7i64), jolt.vm.value.JVal.nil()]
+            let s_exp: Vec<i64> = [11i64, 22i64, 33i64, 44i64]
+            for i in 0..s_exp.len() {
+                let r0 = jolt.vm.eval.exec_proto(mut vm0, spid0, [s_in0[i]])
+                let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, spid1, [s_in1[i]])
+                assert_result_eq(vm0, r0, vm1, r1)
+                assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == s_exp[i]
+            }
+            assert engine.stats.bailouts == b_before
+        }
+    }
+}
+
+test "jolt_jit_tier1_promote_arith_and_overflow" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm0 = jolt.vm.eval.Vm.new()
+            let vm1 = jolt.vm.eval.Vm.new()
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            let pa0 = jolt.vm.eval.register_proto(mut vm0, make_proto("ap0", 2u16, 3u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD_PROMOTE, 2u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])).ok() ?? 0u32
+            let pa1 = jolt.vm.eval.register_proto(mut vm1, make_proto("ap1", 2u16, 3u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD_PROMOTE, 2u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])).ok() ?? 0u32
+            let ps0 = jolt.vm.eval.register_proto(mut vm0, make_proto("sp0", 2u16, 3u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SUB_PROMOTE, 2u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])).ok() ?? 0u32
+            let ps1 = jolt.vm.eval.register_proto(mut vm1, make_proto("sp1", 2u16, 3u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SUB_PROMOTE, 2u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])).ok() ?? 0u32
+            let pm0 = jolt.vm.eval.register_proto(mut vm0, make_proto("mp0", 2u16, 3u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MUL_PROMOTE, 2u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])).ok() ?? 0u32
+            let pm1 = jolt.vm.eval.register_proto(mut vm1, make_proto("mp1", 2u16, 3u16, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MUL_PROMOTE, 2u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])).ok() ?? 0u32
+
+            let f10 = jolt.vm.value.JVal.fixnum(10i64)
+            let f3 = jolt.vm.value.JVal.fixnum(3i64)
+            assert_result_eq(vm0, jolt.vm.eval.exec_proto(mut vm0, pa0, [f10, f3]), vm1, jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, pa1, [f10, f3]))
+            assert_result_eq(vm0, jolt.vm.eval.exec_proto(mut vm0, ps0, [f10, f3]), vm1, jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, ps1, [f10, f3]))
+            assert_result_eq(vm0, jolt.vm.eval.exec_proto(mut vm0, pm0, [f10, f3]), vm1, jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, pm1, [f10, f3]))
+            assert engine.stats.bailouts == 0u64
+
+            // Overflow promotes cleanly via Tier 0 fallback.
+            let fmax = jolt.vm.value.JVal.fixnum(jolt.vm.value.FIXNUM_MAX)
+            let fmin = jolt.vm.value.JVal.fixnum(jolt.vm.value.FIXNUM_MIN)
+            let f1 = jolt.vm.value.JVal.fixnum(1i64)
+            assert_result_eq(vm0, jolt.vm.eval.exec_proto(mut vm0, pa0, [fmax, f1]), vm1, jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, pa1, [fmax, f1]))
+            assert_result_eq(vm0, jolt.vm.eval.exec_proto(mut vm0, ps0, [fmin, f1]), vm1, jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, ps1, [fmin, f1]))
+            assert_result_eq(vm0, jolt.vm.eval.exec_proto(mut vm0, pm0, [fmax, jolt.vm.value.JVal.fixnum(2i64)]), vm1, jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, pm1, [fmax, jolt.vm.value.JVal.fixnum(2i64)]))
+            assert engine.stats.bailouts == 3u64
+        }
+    }
+}
+
+test "jolt_jit_phase5c_profitability_backoff_and_pool_cache" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            // 1. Bail-only tail-call proto has empty profitable entry PCs.
+            let tail_p = make_proto("tail_only", 1u16, 4u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 1i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 1u8, 0u8, 2u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 0u8)
+            ], [])
+            let .Ok(tp) = jolt.jit.plan.build_plan(tail_p) else { assert false; return }
+            assert jolt.jit.plan.compute_profitable_entry_pcs(tp).is_empty()
+
+            // 2. Multi-arity proto: arity 0 returns natively, arity 1 tail-calls.
+            let multi_p = make_proto("multi_arity", 1u16, 4u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 1i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])
+            multi_p.arities = [
+                jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 4u16 },
+                jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 3u32, max_regs: 4u16 }
+            ]
+            let .Ok(mp) = jolt.jit.plan.build_plan(multi_p) else { assert false; return }
+            let mpcs = jolt.jit.plan.compute_profitable_entry_pcs(mp)
+            assert mpcs.len() == 1u64 && mpcs[0] == 0u32
+
+            // 3. Persistent per-PC backoff disables hot-bailing proto after repeated short bailouts.
+            let vm = jolt.vm.eval.Vm.new()
+            let vec_val = jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.fixnum(1i64)])
+            let bp = make_proto("bail_backoff", 0u16, 4u16, [
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 2u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [vec_val])
+            let bpid = jolt.vm.eval.register_proto(mut vm, move bp).ok() ?? 0u32
+            let engine = jolt.jit.runtime.JitEngine.new()
+            engine.hot_threshold = 1u64
+            defer { engine.destroy() }
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm.protos[bpid.to_u64()])
+            let .Some(cid1) = jolt.jit.runtime.compiled_chunk_id(engine, vm.protos[bpid.to_u64()]) else {
+                assert false
+                return
+            }
+            let ver_before = engine.pool.version
+
+            for _ in 0..12 {
+                let s = setup_manual_frame(mut vm, bpid, [])
+                vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                vm.fibers[s.to_u64()].state = .Ready
+                jolt.vm.fiber.enqueue_ready(mut vm, s)
+                jolt.jit.runtime.jit_run_scheduler_with_gc(mut engine, mut vm) { mut vmg, is_gc, _hid, _args =>
+                    if is_gc { let _ = jolt.vm.eval.collect_vm_gc(mut vmg) }
+                    .Ok(jolt.vm.value.JVal.nil())
+                }
+                assert vm.fibers[s.to_u64()].state is .Done
+                assert vm.fibers[s.to_u64()].result.as_fixnum() == 1i64
+            }
+            assert vm.protos[bpid.to_u64()].jit_disabled
+
+            // 4. Retiring chunk increments CodePool.version and invalidates entry cleanly.
+            assert jolt.jit.runtime.retire_chunk_and_invalidate(mut engine, mut vm, cid1, 1u64)
+            assert engine.pool.version > ver_before
+            assert vm.protos[bpid.to_u64()].jit_entry == 0u64
+        }
+    }
+}
+
+priv fn run_phase5c_fast_slice_scenario(use_jit: bool) -> (i64, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let vm = jolt.vm.eval.Vm.new()
+    vm.preempt_quantum = 10_000u64
+
+    // Upvalue closure: returns upval[0] + arg0
+    let child_p = make_proto("p5c_child", 1u16, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ], [])
+    child_p.upvalues = [jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 }]
+    let child_pid = jolt.vm.eval.register_proto(mut vm, move child_p).ok() ?? 0u32
+
+    // Helper using OP_TAIL_CALL PTC to child closure: r0=cl, r1=x -> tail-call cl(x)
+    let ptc_p = make_proto("p5c_ptc", 2u16, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 1u8)
+    ], [])
+    let ptc_pid = jolt.vm.eval.register_proto(mut vm, move ptc_p).ok() ?? 0u32
+    let ptc_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: ptc_pid
+        upvalues: []
+        meta: jolt.vm.value.JVal.nil()
+    })
+
+    // Non-`*ns*` GetVarIC + fiber-local `*ns*` GetVarIC (M-03a + H-11).
+    let const_vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "p5c_k")
+    jolt.vm.var_ns.set_var_root(mut vm.env, const_vid, jolt.vm.value.JVal.fixnum(5i64))
+    let const_ic = jolt.vm.bytecode.add_get_var_ic(mut vm.ics, const_vid)
+    let ns_ic = jolt.vm.bytecode.add_get_var_ic(mut vm.ics, vm.env.ns_var_id)
+    let alt_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, "p5c.alt")
+    let alt_ns_str = jolt.vm.heap.alloc_string(mut vm.heap, "p5c.alt")
+    vm.env.namespaces[alt_ns_id.to_u64()].name_val = alt_ns_str
+
+    // Driver:
+    // r0 = 10 (captured by child), r1 = child_closure, r2 = ptc_fn, r3 = vec, r4 = acc, r5 = i, r6 = tmp
+    // 0: r0 = 10
+    // 1: r1 = make_closure(child_pid)
+    // 2: r2 = const(ptc_fn)
+    // 3: r3 = make_vec(r0, 1) -> [10]
+    // 4: r3 = conj(r3, r0) -> [10 10]
+    // 5: r4 = count(r3) -> 2
+    // 6: r5 = 0
+    // 7: r6 = nth(r3, r5) -> 10
+    // 8: r4 = r4 + r6 -> 12
+    // 9: r6 = first(r3) -> 10
+    // 10: r4 = r4 + r6 -> 22
+    // 11: r6 = rest(r3)
+    // 12: r6 = seq(r6)
+    // 13: r6 = first(r6) -> 10
+    // 14: r4 = r4 + r6 -> 32
+    // 15: r6 = get_var_ic(const_ic) -> 5
+    // 16: r4 = r4 + r6 -> 37
+    // 17: r7 = get_var_ic(ns_ic) -> "p5c.alt"
+    // 18: r8 = r2, r9 = r1, r10 = r4 -> call ptc_fn(child, 37) -> 10 + 37 = 47
+    // 19: return r8
+    let driver_p = make_proto("p5c_driver", 0u16, 12u16, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 10i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, child_pid.to_u16()),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_VEC, 3u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_COUNT, 4u8, 3u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 5u8, 0i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 6u8, 3u8, 5u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 4u8, 4u8, 6u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_FIRST, 6u8, 3u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 4u8, 4u8, 6u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_REST, 6u8, 3u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SEQ, 6u8, 6u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_FIRST, 6u8, 6u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 4u8, 4u8, 6u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 6u8, const_ic.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 4u8, 4u8, 6u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 7u8, ns_ic.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 4u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 8u8, 8u8, 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 9u8, jolt.vm.eval.HFN_ST_IS_VECTOR.to_u8(), 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 8u8, 0u8, 0u8)
+    ], [ptc_fn])
+    // Replace pc 22 with NOP-equivalent fast builtin on r10 (vec r3): check HFN_ST_IS_VECTOR(r3) == true
+    driver_p.code[22] = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 3u8, 0u8)
+    let driver_p2 = make_proto("p5c_driver2", 0u16, 12u16, move driver_p.code, [ptc_fn])
+    driver_p2.code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 8u8, 0u8, 0u8))
+    driver_p2.code[22] = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 3u8, 0u8)
+    driver_p2.code[23] = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 9u8, jolt.vm.eval.HFN_ST_IS_VECTOR.to_u8(), 1u8)
+    let dpid = jolt.vm.eval.register_proto(mut vm, move driver_p2).ok() ?? 0u32
+
+    let s = setup_manual_frame(mut vm, dpid, [])
+    vm.fibers[s.to_u64()].current_ns_id = alt_ns_id
+    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+    vm.fibers[s.to_u64()].state = .Ready
+    jolt.vm.fiber.enqueue_ready(mut vm, s)
+
+    let engine = if use_jit {
+        jolt.jit.runtime.JitEngine.new()
+    } else {
+        jolt.jit.runtime.JitEngine.disabled()
+    }
+    engine.hot_threshold = 1u64
+    defer { engine.destroy() }
+    jolt.jit.runtime.jit_run_scheduler_with_gc(mut engine, mut vm) { mut vmg, is_gc, _hid, _args =>
+        if is_gc { let _ = jolt.vm.eval.collect_vm_gc(mut vmg) }
+        .Ok(jolt.vm.value.JVal.nil())
+    }
+    assert vm.fibers[s.to_u64()].state is .Done
+    // Verify `*ns*` IC cache stayed unpopulated (M-03a).
+    assert vm.ics.get_var[ns_ic.to_u64()].root_version == 0u64
+    (vm.fibers[s.to_u64()].result.as_fixnum(), vm.step_count)
+}
+
+test "jolt_jit_phase5c_scheduler_fast_slice_parity" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let (v0, steps0) = run_phase5c_fast_slice_scenario(false)
+            let (v1, steps1) = run_phase5c_fast_slice_scenario(true)
+            assert v0 == 47i64
+            assert v1 == v0
+            assert steps1 == steps0
+        }
+    }
+}
