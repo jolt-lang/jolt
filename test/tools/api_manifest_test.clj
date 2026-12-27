@@ -373,6 +373,8 @@
     (is (= ["aarch64-macos" "x86_64-linux" "x86_64-windows"]
            (:targets merge-result) (:targets manifest)))
     (is (= :all (:targets merged-common-class)))
+    (is (= #{"aarch64-macos" "x86_64-linux" "x86_64-windows"}
+           (:targets string-class)))
     (is (= #{"x86_64-linux"} (:targets linux-class)))
     (is (not (available-on? linux-class "aarch64-macos")))
     (is (= :all (:targets (method-in string-class "charAt"))))
@@ -380,6 +382,15 @@
     (is (not (available-on? (method-in string-class "joltOnly") "aarch64-macos")))
     (is (= :all (get-in merge-result [:namespaces 0 :targets])))
     (is (= :all (get-in merge-result [:namespaces 0 :vars 0 :targets])))))
+
+(deftest merge-collapses-class-support-to-callable
+  (let [class-with-support (fn [support]
+                             (assoc (runtime-class "java.lang.String" []) :support support))
+        linux (target-fragment "x86_64-linux" [(class-with-support :type-only)] [])
+        mac (target-fragment "aarch64-macos" [(class-with-support :callable)] [])
+        windows (target-fragment "x86_64-windows" [(class-with-support :type-only)] [])
+        string-class (class-in (merged [linux mac windows]) "java.lang.String")]
+    (is (= :callable (:support string-class)))))
 
 (deftest merge-tracks-constructor-and-field-availability
   (let [shared-constructor (runtime-constructor [0])
@@ -472,22 +483,47 @@
                                  [(runtime-class "java.util.HashMap"
                                                  [(runtime-method "remove" [1 2])])]
                                  [])
-        method (method-in (class-in (merged [linux mac windows])
-                                    "java.util.HashMap")
-                          "remove")]
+        fragments [linux mac windows]
+        method (method-in (class-in (merged fragments) "java.util.HashMap") "remove")
+        manifest (api/enrich-fragments fragments {})]
     (is (= :mixed (:precision method)))
-    (is (= [proven unproven] (:signatures method)))))
+    (is (= [proven unproven] (:signatures method)))
+    (is (= :signature (:support (coverage-row manifest "java.util.HashMap"
+                                              "remove" ["java.lang.Object"]))))
+    (is (= :arity (:support (coverage-row manifest "java.util.HashMap"
+                                          "remove" ["java.lang.Object"
+                                                    "java.lang.Object"]))))))
 
 (deftest multi-fragment-cli-emits-byte-identical-edn
   (let [parent (doto (io/file "target" "api-manifest-tests") .mkdirs)
         directory (.toFile (java.nio.file.Files/createTempDirectory
                              (.toPath parent) "merge-cli-"
                              (make-array java.nio.file.attribute.FileAttribute 0)))
-        namespace {:name "example.core"
-                   :vars [{:name "join" :doc "Join values" :arglists '([coll])}]}
-        fragments [(target-fragment "x86_64-linux" [] [namespace])
-                   (target-fragment "aarch64-macos" [] [namespace])
-                   (target-fragment "x86_64-windows" [] [namespace])]
+        string-methods [(runtime-method "charAt" [1])
+                        (runtime-method "compareTo" [1])]
+        array-methods [(runtime-method "clone" [0])
+                       (runtime-method "remove" [1])]
+        string-class (fn [methods] (runtime-class "java.lang.String" methods))
+        array-class (fn [methods] (runtime-class "java.util.ArrayList" methods))
+        alpha-vars [{:name "zeta" :doc "Zeta" :arglists '([x])}
+                    {:name "alpha" :doc "Alpha" :arglists '([x])}]
+        zeta-vars [{:name "join" :doc "Join" :arglists '([coll])}
+                   {:name "apply" :doc "Apply" :arglists '([f coll])}]
+        alpha (fn [vars] {:name "alpha.core" :vars vars})
+        zeta (fn [vars] {:name "zeta.core" :vars vars})
+        fragments [(target-fragment "x86_64-linux"
+                                    [(string-class string-methods)
+                                     (array-class array-methods)]
+                                    [(zeta zeta-vars) (alpha alpha-vars)])
+                   (target-fragment "aarch64-macos"
+                                    [(array-class (vec (reverse array-methods)))
+                                     (string-class (vec (reverse string-methods)))]
+                                    [(alpha (vec (reverse alpha-vars)))
+                                     (zeta (vec (reverse zeta-vars)))])
+                   (target-fragment "x86_64-windows"
+                                    [(string-class (vec (reverse string-methods)))
+                                     (array-class (vec (reverse array-methods)))]
+                                    [(zeta zeta-vars) (alpha alpha-vars)])]
         fragment-files (mapv #(io/file directory (str (:target %) ".edn")) fragments)
         forward (io/file directory "forward.edn")
         reversed (io/file directory "reversed.edn")]
@@ -497,7 +533,21 @@
       (apply enrich/-main (.getPath forward) (map #(.getPath %) fragment-files))
       (apply enrich/-main (.getPath reversed)
              (reverse (map #(.getPath %) fragment-files)))
-      (is (= (slurp forward) (slurp reversed)))
+      (let [output (edn/read-string (slurp forward))]
+        (is (= (slurp forward) (slurp reversed)))
+        (is (= ["aarch64-macos" "x86_64-linux" "x86_64-windows"]
+               (:targets output)))
+        (is (= ["java.lang.String" "java.util.ArrayList"]
+               (mapv :name (:classes output))))
+        (is (= ["alpha.core" "zeta.core"] (mapv :name (:namespaces output))))
+        (is (= ["alpha" "zeta"]
+               (mapv :name (get-in output [:namespaces 0 :vars]))))
+        (is (= ["apply" "join"]
+               (mapv :name (get-in output [:namespaces 1 :vars]))))
+        (is (= ["charAt" "compareTo"]
+               (mapv :name (:methods (class-in output "java.lang.String")))))
+        (is (= ["clone" "remove"]
+               (mapv :name (:methods (class-in output "java.util.ArrayList"))))))
       (finally
         (doseq [file (reverse (file-seq directory))]
           (.delete file))))))
