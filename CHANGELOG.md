@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   found once per type rather than by name on every call, and a call site of
   `.hashCode`, `.hasheq` or a vector's `count` and `nth` keeps the method it found.
   Array maps keyed by records and `apply` of a variadic fn are faster too.
+- Vector and map keys are hashed and compared without a detour through the general
+  path: looking one up in a map takes half the time. So does `=` of short vectors
+  and `conj` to an empty set, which hashes the element once, as the JVM does.
 - `jolt script` reads a deftype's fields and calls protocol methods through the same
   site caches as `jolt run`. Parsers run 18 to 30% faster there.
 
