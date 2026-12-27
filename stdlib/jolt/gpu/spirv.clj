@@ -17,6 +17,12 @@
 
 (defn local-size [ndims] (local-sizes ndims))
 
+(def first-offset
+  "Where in the push constants the dispatch's first iteration is, after the address
+  of the parameter block: three 32-bit numbers, the grid's x first."
+  16)
+(def push-size (+ first-offset 12))
+
 (def row-groups
   "A one-dimensional kernel's workgroups go in rows of this many, since a device
   may allow no more than 65535 along an axis."
@@ -123,10 +129,13 @@
                        (doseq [{:keys [member offset]} (vals member)] (add! :decorations 72 id member 35 offset))
                        id)
           block-ptr (pointer! Physical block-type)
-          push-type (let [id (id!)]
-                      (add! :types 30 id block-ptr)
+          ;; the parameter block, and the first iteration of this dispatch, one of
+          ;; several when the grid is past what a device allows (push-size bytes)
+          push-type (let [id (id!) uvec3 (type! :uvec3)]
+                      (add! :types 30 id block-ptr uvec3)
                       (decorate! id 2)
                       (add! :decorations 72 id 0 35 0)
+                      (add! :decorations 72 id 1 35 first-offset)
                       id)
           push (let [pt (pointer! 9 push-type) id (id!)] (add! :types 59 pt id 9) id)
           gid (let [pt (pointer! 1 :uvec3) id (id!)] (add! :types 59 pt id 1) id)
@@ -135,6 +144,12 @@
           _ (do (emit! 54 (type! :void) main 0 mtype) (emit! 248 entry-label))
           var-ids (into {} (for [[_ n t] vars]
                              (let [pt (pointer! Function t) id (id!)] (emit! 59 pt id Function) [n [id t]])))
+          ;; what is read from an array the kernel also writes goes through a
+          ;; variable of its type. MoltenVK puts the read where its value is used,
+          ;; which may be after a store to that cell; a variable it reads at once
+          value-type (fn [k] (if (= :float (elems k)) :f32 :i64))
+          read-vars (into {} (for [t (sort (distinct (map value-type (filter writes (keys elems)))))]
+                               (let [id (id!)] (emit! 59 (pointer! Function t) id Function) [t id])))
           block (let [pp (pointer! 9 block-ptr) a (id!) b (id!)]
                   (emit! 65 pp a push (const! :u32 0))
                   (emit! 61 block-ptr b a)
@@ -159,7 +174,10 @@
                      (let [pt (pointer! Physical (elem-type (elems k))) id (id!)]
                        (emit! 65 pt id (bases k) (const! :u32 0) i)
                        id))
-          gids (let [v (op! 61 :uvec3 gid)] (mapv #(op! 81 :u32 v %) (range 3)))
+          gids (let [p (id!)
+                     _ (emit! 65 (pointer! 9 :uvec3) p push (const! :u32 1))
+                     v (op! 128 :uvec3 (op! 61 :uvec3 gid) (op! 61 :uvec3 p))]
+                 (mapv #(op! 81 :u32 v %) (range 3)))
           return-if! (fn [c]
                        (let [out (id!) on (id!)]
                          (emit! 247 on 0) (emit! 250 c out on)
@@ -188,9 +206,14 @@
                 :index (index (first args))
                 :extent (extents (first args))
                 :len (load-field [:len (first args)])
+                :stride (load-field (into [:stride] args))
+                (:uadd :umul) (op! ({:uadd 128 :umul 132} op) :u32 (r 0) (r 1))
                 :aload (let [k (first args) e (elems k)
-                             v (op! 61 (elem-type e) (elem-ptr k (r 1)) 2 (if (= e :int64) 8 4))]
-                         (if (= e :int) (op! 114 :i64 v) v))
+                             v (op! 61 (elem-type e) (elem-ptr k (r 1)) 2 (if (= e :int64) 8 4))
+                             v (if (= e :int) (op! 114 :i64 v) v)]
+                         (if (contains? writes k)
+                           (let [held (read-vars t)] (emit! 62 held v) (op! 61 t held))
+                           v))
                 (:fadd :fsub :fmul :fdiv) (float-op! (binary op) (r 0) (r 1))
                 (:shl :shr :ushr :iadd :isub :imul :idiv :iand :ior :ixor) (op! (binary op) :i64 (r 0) (r 1))
                 (:ilt :ile :igt :ige :ieq :ine :uge :flt :fle :fgt :fge :feq :fne :and :or :beq :bne)

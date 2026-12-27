@@ -74,6 +74,9 @@
 ;; and costs one walk. Only the outer loops' view of that value is coarser;
 ;; the walk that records the inner loop's own facts settles it in full.
 (def max-settling 3)
+;; the extents of the arrays that have a shape, {array-id [node]}: a constant or a
+;; long parameter for each dimension (jolt.gpu)
+(def ^:dynamic *extents* nil)
 
 ;; a symbolic bound's constant stays small, so base + k never leaves the long
 ;; range in the guard's C
@@ -310,9 +313,37 @@
     (fact! (:id node) {:idx-int (boolean (or in-bounds (and ri (fits? ri [imin imax]))))
                        :in-bounds in-bounds})))
 
+(defn- axis-fact
+  "What shows that idx, whose interval is ri, is in 0..extent-1: :static, or what
+  the caller must check first, [:lt base k] for base + k < extent or [:above hi]
+  for hi < extent; nil when nothing does."
+  [idx ri ext env]
+  (when (and ri (>= (ri 0) 0))
+    (let [bounds (sort (ubs env idx))
+          own (when-let [id (local-id ext)] [:p id])]
+      (or (when (or (some (fn [[b k]] (and (= b own) (neg? k))) bounds)
+                    (< (ri 1) ((simple-rng env ext) 0)))
+            :static)
+          (when-let [[b k] (first (filter (fn [[b _]] (and (guardable? b) (not= b own))) bounds))]
+            [:lt b k])
+          ;; a wider interval asks for an extent no array has
+          (when (and own (<= (ri 1) max-offset)) [:above (ri 1)])))))
+
+(defn- axis-facts!
+  "Facts for an aget or aset with an index per dimension: {:axes [axis-fact]}."
+  [node env rs]
+  (fact! (:id node) {:axes (mapv #(axis-fact %1 %2 %3 env) (:args node) rs
+                                 (*extents* (local-id (:arr node))))}))
+
+(defn- access-facts! [node env]
+  (rng (:arr node) env)
+  (if (:args node)
+    (axis-facts! node env (rngs (:args node) env))
+    (index-facts! node env (rng (:idx node) env))))
+
 (defn- elem-rng [node]
   (when (= :long (:type node))
-    (case (:type (:arr node)) [:ref :long] fixnum [:ref :byte] [-128 127]
+    (case (subvec (:type (:arr node)) 0 2) [:ref :long] fixnum [:ref :byte] [-128 127]
           ;; a GPU buffer's int32 (jolt.gpu); its int64 is any long
           [:ref :int] [imin imax] full)))
 
@@ -502,13 +533,13 @@
       :math (do (rngs (:args node) env) nil)
       (:extern :call) (do (when *facts* (rngs (:args node) env)) (when (= :long (:type node)) full))
       :alength (do (rng (:arr node) env) (alen env (:arr node)))
-      :aget (do (when *facts*
-                  (rng (:arr node) env)
-                  (index-facts! node env (rng (:idx node) env)))
-                (elem-rng node))
-      :aset (do (when *facts*
-                  (rng (:arr node) env)
-                  (index-facts! node env (rng (:idx node) env)))
+      :aget (do (when *facts* (access-facts! node env)) (elem-rng node))
+      :tuple (do (rngs (:args node) env) nil)
+      :tget (let [[v idx] (:args node)
+                  [_ ri] (when *facts* (rngs [v idx] env))]
+              (fact! (:id node) {:in-bounds (boolean (and ri (<= 0 (ri 0)) (< (ri 1) (dec (count (:type v))))))})
+              (when (= :long (:type node)) full))
+      :aset (do (when *facts* (access-facts! node env))
                 (let [rv (rng (:val node) env)] (when (= :long (:type node)) rv)))
       :new-array (do (rng (:len node) env) nil)
       :aclone (do (rng (:arr node) env) nil)
