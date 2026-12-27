@@ -859,6 +859,9 @@ priv fn dispatch_io_effect(
     if sub == "reader" || sub == "input-stream" {
         if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "clojure.java.io/$sub expects source")) }
         if jolt.rt.core_natives.is_deftype_of(vm.heap, args[0], rt.io_reader_type_id) { return .Ok(args[0]) }
+        if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some() {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, "clojure.java.io/$sub does not support ZipFileSystem Path"))
+        }
         let path = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, args[0])
         return try {
             let txt = std.sys.Fs.read_text(path)?
@@ -872,7 +875,9 @@ priv fn dispatch_io_effect(
         if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "copy expects src and dst")) }
         let is_io_rw = jolt.rt.core_natives.is_deftype_of(vm.heap, args[0], rt.io_reader_type_id)
             || jolt.rt.core_natives.is_deftype_of(vm.heap, args[1], rt.io_writer_type_id)
-        if !is_io_rw && (jolt.rt.core_natives.is_copy_stream_endpoint(vm.heap, args[0]) || jolt.rt.core_natives.is_copy_stream_endpoint(vm.heap, args[1])) {
+        let has_zip = jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some()
+            || jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[1]).is_some()
+        if !is_io_rw && (has_zip || jolt.rt.core_natives.is_copy_stream_endpoint(vm.heap, args[0]) || jolt.rt.core_natives.is_copy_stream_endpoint(vm.heap, args[1])) {
             let _ = jolt.rt.core_natives.stream_copy_bytes_io(mut vm, mut rt, args[0], args[1])?
             return .Ok(jolt.vm.value.JVal.nil())
         }
@@ -889,6 +894,9 @@ priv fn dispatch_io_effect(
     }
     if sub == "delete-file" {
         if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "delete-file expects path")) }
+        if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some() {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, "delete-file does not support ZipFileSystem Path"))
+        }
         let path = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, args[0])
         let silently = args.len() >= 2 && jolt.vm.value.is_truthy(args[1])
         let ok: bool = try {
@@ -900,6 +908,9 @@ priv fn dispatch_io_effect(
     }
     if sub == "make-parents" {
         if !args.is_empty() {
+            if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some() {
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, "make-parents does not support ZipFileSystem Path"))
+            }
             let path = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, args[0])
             let par_opt: Option<str> = try { Option.Some(std.path.parent(path)?) } catch { NotFound { .. } => .None }
             if par_opt is .Some(par) {

@@ -4009,3 +4009,211 @@ test "jolt_jit_reg4_l01_large_straight_line_profitability_linear" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 14. Codex Review #4b Sign-Off Regression Tests (H-02, L-01)
+// ---------------------------------------------------------------------------
+
+priv fn run_reg4b_h02_external_host_loop(use_jit: bool, gc_inhibit: u32) -> (i64, u64, u64, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let vm = jolt.vm.eval.Vm.new()
+    vm.preempt_quantum = 100_000u64
+    let h_alloc = jolt.vm.eval.register_host_fn(mut vm, "reg4b_h02_alloc")
+    // 0: r0 = 0
+    // 1: r1 = 300
+    // 2: r2 = host_fn_id(h_alloc)
+    // 3: r4 = nil
+    // 4: r3 = r0
+    // 5: r4 = call(r2, 1)  (external host allocates vec [r0] on every iteration)
+    // 6: r0 = inc(r0)
+    // 7: if r0 < r1 goto 4 (rel = 4 - 8 = -4)
+    // 8: return r4
+    let p = make_proto("reg4b_h02_loop", 0u16, 5u16, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 0i16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 300i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 4u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 0u8, 1u8, (-4i8).to_u8()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    ], [jolt.vm.value.JVal.host_fn_id(h_alloc)])
+    let pid = jolt.vm.eval.register_proto(mut vm, move p).ok() ?? 0u32
+    let slot = setup_manual_frame(mut vm, pid, [])
+    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+    vm.fibers[slot.to_u64()].state = .Ready
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+    vm.heap.next_gc_threshold = 32u64
+    vm.gc_inhibit = gc_inhibit
+
+    let engine = if use_jit {
+        jolt.jit.runtime.JitEngine.new()
+    } else {
+        jolt.jit.runtime.JitEngine.disabled()
+    }
+    engine.hot_threshold = 1u64
+    defer { engine.destroy() }
+
+    let gc_calls: u64 = 0u64
+    let first_gc_step: u64 = std.u64.MAX
+    jolt.jit.runtime.jit_run_scheduler_with_gc(mut engine, mut vm) { mut vmg, is_gc, hid, hargs =>
+        if is_gc {
+            gc_calls += 1u64
+            if first_gc_step == std.u64.MAX {
+                first_gc_step = vmg.step_count
+            }
+            let _ = jolt.vm.eval.collect_vm_gc(mut vmg)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else if hid == h_alloc {
+            let v = jolt.vm.ops.vec_from_slice(mut vmg.heap, [hargs[0]])
+            .Ok(v)
+        } else {
+            .Err(jolt.vm.eval.make_throwable(mut vmg, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unexpected host $hid", jolt.vm.value.JVal.nil()))
+        }
+    }
+    assert vm.fibers[slot.to_u64()].state is .Done
+    let got = jolt.vm.ops.vec_nth(vm.heap, vm.fibers[slot.to_u64()].result, 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    (got.as_fixnum(), gc_calls, vm.heap.gc_collections, first_gc_step)
+}
+
+test "jolt_jit_reg4b_h02_external_host_gc_deadline" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            // 1. Hybrid scheduler: GC triggers promptly around step 256 (far below quantum 100_000).
+            let (v_jit, gc_jit, colls_jit, first_jit) = run_reg4b_h02_external_host_loop(true, 0u32)
+            assert v_jit == 299i64
+            assert gc_jit >= 1u64
+            assert colls_jit >= 1u64
+            assert first_jit <= 512u64
+
+            // 2. Tier 0 run_scheduler_with_gc: same prompt deadline behavior.
+            let (v_t0, gc_t0, colls_t0, first_t0) = run_reg4b_h02_external_host_loop(false, 0u32)
+            assert v_t0 == 299i64
+            assert gc_t0 >= 1u64
+            assert colls_t0 >= 1u64
+            assert first_t0 <= 512u64
+
+            // 3. gc_inhibit > 0 suppresses GC even across external host completions.
+            let (v_inh, gc_inh, colls_inh, _first_inh) = run_reg4b_h02_external_host_loop(true, 1u32)
+            assert v_inh == 299i64
+            assert gc_inh == 0u64
+            assert colls_inh == 0u64
+
+            // 4. Terminal .FinishDone and .FinishDead via tail-position external host calls poll GC
+            //    after recording result/error when the deadline is due (step_count 254 -> 255 -> 256)
+            //    and leave terminal fiber mutator_state at .AtSafepoint.
+            for mode in 0..4 {
+                let is_dead = (mode & 1) == 1
+                let use_jit = mode < 2
+                let vm = jolt.vm.eval.Vm.new()
+                vm.preempt_quantum = 100_000u64
+                vm.step_count = 254u64
+                let h_tail = jolt.vm.eval.register_host_fn(mut vm, "reg4b_h02_tail")
+                let tp = make_proto("reg4b_h02_tail_p", 0u16, 2u16, [
+                    jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 0u8)
+                ], [jolt.vm.value.JVal.host_fn_id(h_tail)])
+                let tpid = jolt.vm.eval.register_proto(mut vm, move tp).ok() ?? 0u32
+                let slot = setup_manual_frame(mut vm, tpid, [])
+                let su = slot.to_u64()
+                vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                vm.fibers[su].state = .Ready
+                jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                vm.heap.next_gc_threshold = 1u64
+                vm.gc_inhibit = 0u32
+
+                let engine = if use_jit {
+                    jolt.jit.runtime.JitEngine.new()
+                } else {
+                    jolt.jit.runtime.JitEngine.disabled()
+                }
+                defer { engine.destroy() }
+                let term_gc: u64 = 0u64
+                jolt.jit.runtime.jit_run_scheduler_with_gc(mut engine, mut vm) { mut vmg, is_gc, hid, _hargs =>
+                    if is_gc {
+                        term_gc += 1u64
+                        let _ = jolt.vm.eval.collect_vm_gc(mut vmg)
+                        .Ok(jolt.vm.value.JVal.nil())
+                    } else if hid == h_tail {
+                        if is_dead {
+                            .Err(jolt.vm.eval.make_throwable(mut vmg, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "tail_dead_reg4b", jolt.vm.value.JVal.nil()))
+                        } else {
+                            .Ok(jolt.vm.ops.vec_from_slice(mut vmg.heap, [jolt.vm.value.JVal.fixnum(777i64)]))
+                        }
+                    } else {
+                        .Err(jolt.vm.eval.make_throwable(mut vmg, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unexpected", jolt.vm.value.JVal.nil()))
+                    }
+                }
+                assert term_gc >= 1u64
+                assert vm.fibers[su].mutator_state is .AtSafepoint
+                if is_dead {
+                    assert vm.fibers[su].state is .Dead
+                } else {
+                    assert vm.fibers[su].state is .Done
+                    let got = jolt.vm.ops.vec_nth(vm.heap, vm.fibers[su].result, 0u32).ok() ?? jolt.vm.value.JVal.nil()
+                    assert got.as_fixnum() == 777i64
+                }
+            }
+        }
+    }
+}
+
+test "jolt_jit_reg4b_l01_many_osr_headers_scc_linear" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let code: Vec<u32> = Vec.with_capacity(2600u64)
+            let pure_headers: Vec<u32> = Vec.with_capacity(500u64)
+            let poison_headers: Vec<u32> = Vec.with_capacity(500u64)
+
+            // 500 distinct chained pure-native loops ending in OP_TAIL_CALL (no Return reachable).
+            for _ in 0..500u64 {
+                pure_headers.push(code.len().to_u32())
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 0u8, 0u8, 0u8))
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 0u8, 1u8, (-2i8).to_u8()))
+            }
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 0u8))
+
+            // 1-instruction self-loop (arity 1) testing has_self_edge.
+            let self_pc = code.len().to_u32()
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, -1i16))
+
+            // 500 distinct bailout-poisoned loops (each body crosses HFN_FIBER_YIELD BailoutBoundary).
+            let poison_entry = code.len().to_u32()
+            for _ in 0..500u64 {
+                poison_headers.push(code.len().to_u32())
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 0u8, 0u8, 0u8))
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 2u8, jolt.vm.fiber.HFN_FIBER_YIELD.to_u8(), 0u8))
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 0u8, 1u8, (-3i8).to_u8()))
+            }
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 0u8))
+
+            let p = make_proto("reg4b_l01_scc", 0u16, 3u16, move code, [])
+            p.arities = [
+                jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 3u16 },
+                jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: self_pc, max_regs: 3u16 },
+                jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: poison_entry, max_regs: 3u16 }
+            ]
+            let .Ok(plan) = jolt.jit.plan.build_plan(p) else { assert false; return }
+            assert plan.osr_entries.len() >= 1001u64
+
+            let t0 = std.perf.now_ns()
+            let pcs = jolt.jit.plan.compute_profitable_entry_pcs(plan)
+            let elapsed = std.perf.now_ns() - t0
+            assert elapsed < 500_000_000u64
+
+            let pc_set: Set<u32> = Set.new()
+            for pc in pcs {
+                let _ = pc_set.insert(pc)
+            }
+            assert pc_set.contains(0u32)
+            assert pc_set.contains(self_pc)
+            for h in pure_headers {
+                assert pc_set.contains(h)
+            }
+            assert !pc_set.contains(poison_entry)
+            for bh in poison_headers {
+                assert !pc_set.contains(bh)
+            }
+        }
+    }
+}

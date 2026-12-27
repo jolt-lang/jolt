@@ -1273,6 +1273,7 @@ priv fn is_jvm_input_stream_kind(kind: u32) -> bool {
         || kind == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM
         || kind == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM
         || kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM
+        || kind == jolt.rt.jvm_nio_util.JVM_KIND_BASE64_INPUT_STREAM
 }
 
 priv fn is_jvm_output_stream_kind(kind: u32) -> bool {
@@ -1316,6 +1317,8 @@ priv fn copy_jvm_stream_call_io(
         jolt.rt.jvm_io_zip_net.dispatch_baos_method(mut vm.heap, mut rt.jvm, p, method, args)
     } else if k == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM || k == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM {
         jolt.rt.jvm_io_zip_net.dispatch_inflater_stream_method_io(mut vm.heap, mut rt.jvm, p, method, args)
+    } else if k == jolt.rt.jvm_nio_util.JVM_KIND_BASE64_INPUT_STREAM {
+        jolt.rt.jvm_util_conc.dispatch_base64_in_stream_method_io(mut vm.heap, mut rt.jvm, p, method, args)
     } else if k == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_OUTPUT_STREAM {
         jolt.rt.jvm_io_zip_net.dispatch_gzip_out_method_io(vm.heap, mut rt.jvm, p, method, args)
     } else {
@@ -1332,8 +1335,18 @@ pub fn stream_copy_bytes_io(
 ) -> Result<i64, jolt.vm.value.JVal> needs { std.sys.Fs } {
     let src_is_jvm_stream = if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, src) is .Some((_, k, _)) { is_jvm_input_stream_kind(k) } else { false }
     let src_is_dt = !src_is_jvm_stream && src.is_obj() && src.as_obj_id().to_u64() < vm.heap.objs.len() && (vm.heap.objs[src.as_obj_id().to_u64()].obj is .DeftypeInstance { .. })
+    let src_zip: Option<u32> = if !src_is_jvm_stream && !src_is_dt { jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, src) } else { .None }
     let (src_stream, opened_src) = if src_is_jvm_stream || src_is_dt {
         (src, false)
+    } else if src_zip.is_some() {
+        let bs = match jolt.rt.jvm_io_zip_net.zipfs_read_entry_bytes(vm.heap, rt.jvm, src) {
+            .Ok(b) => move b
+            .Err(m) => return .Err(err_from_str(mut vm, m))
+        }
+        let cnt = bs.len().to_u32()
+        let pidx = rt.jvm.bais_list.len().to_u32()
+        rt.jvm.bais_list.push(jolt.rt.jvm_nio_util.BaisData { bytes: move bs, pos: 0u32, count: cnt, mark: 0u32, closed: false })
+        (jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_INPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM, pidx), true)
     } else {
         let pstr = str_val_with_rt(vm.heap, rt, src)
         let pv = jolt.vm.heap.alloc_string(mut vm.heap, pstr)
@@ -1344,8 +1357,22 @@ pub fn stream_copy_bytes_io(
 
     let dst_is_jvm_stream = if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, dst) is .Some((_, k, _)) { is_jvm_output_stream_kind(k) } else { false }
     let dst_is_dt = !dst_is_jvm_stream && dst.is_obj() && dst.as_obj_id().to_u64() < vm.heap.objs.len() && (vm.heap.objs[dst.as_obj_id().to_u64()].obj is .DeftypeInstance { .. })
+    let dst_zip: Option<u32> = if !dst_is_jvm_stream && !dst_is_dt { jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, dst) } else { .None }
+    let dst_baos_idx: Option<u64> = .None
     let (dst_stream, opened_dst) = if dst_is_jvm_stream || dst_is_dt {
         (dst, false)
+    } else if dst_zip is .Some(fid) {
+        let zu = (fid - 1u32).to_u64()
+        if rt.jvm.zip_filesystems[zu].closed {
+            if opened_src {
+                let _ = copy_jvm_stream_call_io(mut vm, mut rt, src_stream, "close", [])
+            }
+            return .Err(err_from_str(mut vm, "IOException: ClosedFileSystemException"))
+        }
+        let pidx = rt.jvm.baos_list.len().to_u32()
+        rt.jvm.baos_list.push(jolt.rt.jvm_nio_util.BaosData { bytes: [], closed: false })
+        dst_baos_idx = .Some(pidx.to_u64())
+        (jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_OUTPUT_STREAM, pidx), false)
     } else {
         let pstr = str_val_with_rt(vm.heap, rt, dst)
         let pv = jolt.vm.heap.alloc_string(mut vm.heap, pstr)
@@ -1359,7 +1386,7 @@ pub fn stream_copy_bytes_io(
             }
         }
     }
-    let dst_use_jvm = opened_dst || dst_is_jvm_stream
+    let dst_use_jvm = opened_dst || dst_is_jvm_stream || dst_baos_idx.is_some()
 
     let buf = match jolt.rt.jvm_nio_util.make_byte_array(mut vm.heap, mut rt.jvm, 8192) {
         .Ok(b) => b
@@ -1427,6 +1454,13 @@ pub fn stream_copy_bytes_io(
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
     if loop_err is .Some(e) {
         return .Err(e)
+    }
+    if dst_baos_idx is .Some(bi) {
+        let bytes = std.mem.replace(mut rt.jvm.baos_list[bi].bytes, [])
+        rt.jvm.baos_list[bi].closed = true
+        if jolt.rt.jvm_io_zip_net.zipfs_write_entry_bytes(vm.heap, mut rt.jvm, dst, move bytes) is .Err(m) {
+            return .Err(err_from_str(mut vm, m))
+        }
     }
     .Ok(total)
 }
@@ -4230,18 +4264,33 @@ pub fn dispatch_host_io(
                 return .Ok(fields[2])
             }
         }
-        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((_, k, _)) {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((_, k, p)) {
             if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM
                 || k == jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM
                 || k == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM
                 || k == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM
             {
-                let bs = match jolt.rt.jvm_io_zip_net.read_all_bytes_from_stream(vm.heap, mut rt.jvm, args[0]) {
+                let bs = match jolt.rt.jvm_io_zip_net.read_all_bytes_from_stream_io(vm.heap, mut rt.jvm, args[0]) {
                     .Ok(b) => move b
                     .Err(m) => return .Err(err_from_str(mut vm, m))
                 }
                 return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, std.text.from_utf8_lossy(bs)))
             }
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_BASE64_INPUT_STREAM {
+                let arr = match jolt.rt.jvm_util_conc.dispatch_base64_in_stream_method_io(mut vm.heap, mut rt.jvm, p, "readAllBytes", []) {
+                    .Ok(v) => v
+                    .Err(m) => return .Err(err_from_str(mut vm, m))
+                }
+                if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, arr) is .Some((_, ak, ap)) {
+                    if ak == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && ap.to_u64() < rt.jvm.byte_arrays.len() {
+                        return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, std.text.from_utf8_lossy(rt.jvm.byte_arrays[ap.to_u64()])))
+                    }
+                }
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_IO, "failed to read Base64InputStream"))
+            }
+        }
+        if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some() {
+            return .Err(err_from_str(mut vm, "UnsupportedOperationException: slurp does not support ZipFileSystem Path"))
         }
         let path = str_val_with_rt(vm.heap, rt, args[0])
         return try {
@@ -4274,6 +4323,9 @@ pub fn dispatch_host_io(
                 vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
             }
             return .Ok(jolt.vm.value.JVal.nil())
+        }
+        if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some() {
+            return .Err(err_from_str(mut vm, "UnsupportedOperationException: spit does not support ZipFileSystem Path"))
         }
         let path = str_val_with_rt(vm.heap, rt, args[0])
         let final_txt = if append {
@@ -4402,6 +4454,9 @@ pub fn dispatch_host_io(
     }
     if full == "jolt.host/delete-file!" {
         if !args.is_empty() {
+            if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some() {
+                return .Err(err_from_str(mut vm, "UnsupportedOperationException: delete-file! does not support ZipFileSystem Path"))
+            }
             let path = str_val_with_rt(vm.heap, rt, args[0])
             let _ok: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
         }
@@ -4417,6 +4472,7 @@ pub fn dispatch_host_io(
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM
+                || kind == jolt.rt.jvm_nio_util.JVM_KIND_BASE64_INPUT_STREAM
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_OUTPUT_STREAM
                 || (kind == jolt.rt.jvm_nio_util.JVM_KIND_ZIP_OUTPUT_STREAM && (mname == "finish" || mname == "close"))
         } else { false }
@@ -4505,6 +4561,7 @@ pub fn dispatch_host_io(
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM
+                || kind == jolt.rt.jvm_nio_util.JVM_KIND_BASE64_INPUT_STREAM
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_OUTPUT_STREAM
                 || (kind == jolt.rt.jvm_nio_util.JVM_KIND_ZIP_OUTPUT_STREAM && (mname == "finish" || mname == "close"))
         } else { false }
@@ -5514,11 +5571,17 @@ priv fn eval_form_live(
             }
             if jolt.comp.form.symbol_parts(vm.heap, items[0]) is .Some((.None, hnm)) {
                 if hnm == "do" {
-                    let last_v = jolt.vm.value.JVal.nil()
+                    let do_rm = jolt.vm.heap.root_mark(vm.heap)
+                    jolt.vm.heap.push_root(mut vm.heap, form_in)
+                    let do_res: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = .Ok(jolt.vm.value.JVal.nil())
                     for i in 1..items.len() {
-                        last_v = eval_form_live(mut vm, mut rt, items[i])?
+                        match eval_form_live(mut vm, mut rt, items[i]) {
+                            .Ok(v) => { do_res = .Ok(v) }
+                            .Err(e) => { do_res = .Err(e); break }
+                        }
                     }
-                    return .Ok(last_v)
+                    jolt.vm.heap.pop_roots(mut vm.heap, do_rm)
+                    return move do_res
                 }
                 if hnm == "in-ns" && items.len() == 2 {
                     let nval = eval_form_live(mut vm, mut rt, items[1])?

@@ -398,6 +398,32 @@ priv fn build_delay_force_proto(id: u32) -> jolt.vm.bytecode.FnProto {
     }
 }
 
+pub fn is_valid_force_proto(proto: jolt.vm.bytecode.FnProto, expected_id: u32, expected_name: str) -> bool {
+    let expected_call = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 1u8, 0u8)
+    let expected_ret = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    if proto.id != expected_id
+        || proto.ns_name != "jolt.vm"
+        || proto.name != expected_name
+        || proto.max_regs != 3u16
+        || !proto.jit_disabled
+        || proto.arities.len() != 1
+        || !proto.consts.is_empty()
+        || !proto.upvalues.is_empty()
+        || !proto.handlers.is_empty()
+        || !proto.switches.is_empty()
+        || proto.code.len() != 2
+        || proto.code[0] != expected_call
+        || proto.code[1] != expected_ret
+    {
+        return false
+    }
+    let ar = proto.arities[0]
+    ar.param_count == 2u16
+        && !ar.is_variadic
+        && ar.entry_pc == 0u32
+        && ar.max_regs == 3u16
+}
+
 pub fn Vm.new() -> Vm {
     let heap = jolt.vm.heap.Heap.new()
     let env = jolt.vm.var_ns.VmEnv.new(mut heap)
@@ -5935,8 +5961,9 @@ priv fn exec_streaming_host_fn_apply(
                 }
                 if vm.heap.objs[cu].obj is .Range { is_long, cur_i64, end_i64, step_i64, .. } {
                     if is_long {
+                        let rem = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
                         let rcur = cur_i64
-                        while (step_i64 > 0 && rcur < end_i64) || (step_i64 < 0 && rcur > end_i64) {
+                        while rem > 0u64 {
                             let rv = jolt.vm.ops.make_long(mut vm.heap, rcur)
                             if count == 0u64 {
                                 acc = rv
@@ -5949,7 +5976,10 @@ priv fn exec_streaming_host_fn_apply(
                                     .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
                                 }
                             }
-                            rcur += step_i64
+                            rem -= 1u64
+                            if rem > 0u64 {
+                                rcur += step_i64
+                            }
                         }
                         cur = jolt.vm.value.JVal.nil()
                         break
@@ -7863,6 +7893,58 @@ priv fn run_current_fiber_until_pause(mut vm: Vm) -> DispatchResult {
     move res
 }
 
+priv fn next_vm_gc_poll_target(step_count: u64) -> u64 {
+    if step_count <= std.u64.MAX - 256u64 {
+        ((step_count >> 8u64) + 1u64) << 8u64
+    } else {
+        std.u64.MAX
+    }
+}
+
+priv fn poll_vm_gc_at_boundary(
+    mut vm: Vm,
+    su: u64,
+    mut next_gc_poll_step: u64,
+    handler: (mut Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) {
+    if vm.step_count >= next_gc_poll_step {
+        next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+    }
+    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+        let restore_running = su < vm.fibers.len()
+            && vm.fibers[su].alive
+            && !jolt.vm.fiber.is_terminal_state(vm.fibers[su].state)
+            && !(vm.fibers[su].mutator_state is .BlockedSafe)
+        if restore_running {
+            vm.fibers[su].mutator_state = .AtSafepoint
+        }
+        let _ = handler(mut vm, true, 0u32, [])
+        if restore_running
+            && su < vm.fibers.len()
+            && vm.fibers[su].alive
+            && !jolt.vm.fiber.is_terminal_state(vm.fibers[su].state)
+            && !(vm.fibers[su].mutator_state is .BlockedSafe)
+        {
+            vm.fibers[su].mutator_state = .Running
+        }
+        if vm.step_count >= next_gc_poll_step {
+            next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+        }
+    }
+}
+
+priv fn poll_vm_internal_gc_at_boundary(mut vm: Vm, mut next_gc_poll_step: u64) {
+    if vm.step_count >= next_gc_poll_step {
+        next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+    }
+    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+        jolt.vm.fiber.safepoint_poll(mut vm)
+        if vm.step_count >= next_gc_poll_step {
+            next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+        }
+    }
+}
+
 pub fn run_scheduler(mut vm: Vm) {
     loop {
         let .Some(slot) = jolt.vm.fiber.pop_ready(mut vm) else {
@@ -7904,6 +7986,7 @@ pub fn run_scheduler_with(
     mut vm: Vm,
     host_dispatch: (mut Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) {
+    let next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
     loop {
         let .Some(slot) = jolt.vm.fiber.pop_ready(mut vm) else {
             break
@@ -7917,7 +8000,12 @@ pub fn run_scheduler_with(
             match move res {
                 .GcSafepoint => {
                     jolt.vm.fiber.safepoint_poll(mut vm)
-                    if su < vm.fibers.len() && vm.fibers[su].alive {
+                    next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+                    if su < vm.fibers.len()
+                        && vm.fibers[su].alive
+                        && !jolt.vm.fiber.is_terminal_state(vm.fibers[su].state)
+                        && !(vm.fibers[su].mutator_state is .BlockedSafe)
+                    {
                         vm.fibers[su].mutator_state = .Running
                     }
                 }
@@ -7942,31 +8030,57 @@ pub fn run_scheduler_with(
                         _ => host_dispatch(mut vm, host_fn_id, extra)
                     }
                     jolt.vm.heap.pop_roots(mut vm.heap, arg_mark)
-                    match hres {
-                        .Ok(val) => {
-                            let cr = complete_call_with_value(mut vm, slot, ret_reg, val, is_tail)
-                            match move cr {
-                                .Continue => ()
-                                .Yield | .Park => break
-                                .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
-                                .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
-                                _ => break
+                    let cr = complete_external_host_result(mut vm, slot, ret_reg, is_tail, hres)
+                    match move cr {
+                        .Continue => {
+                            if !vm.external_gc_driver && vm.step_count >= next_gc_poll_step {
+                                poll_vm_internal_gc_at_boundary(mut vm, mut next_gc_poll_step)
                             }
                         }
-                        .Err(exc) => {
-                            let ur = raise_exc(mut vm, slot, exc)
-                            match move ur {
-                                .Continue => ()
-                                .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
-                                .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
-                                _ => break
+                        .Yield | .Park => {
+                            if !vm.external_gc_driver {
+                                poll_vm_internal_gc_at_boundary(mut vm, mut next_gc_poll_step)
                             }
+                            break
                         }
+                        .FinishDone(v) => {
+                            jolt.vm.fiber.finish_fiber(mut vm, slot, false, v)
+                            if !vm.external_gc_driver && vm.step_count >= next_gc_poll_step {
+                                poll_vm_internal_gc_at_boundary(mut vm, mut next_gc_poll_step)
+                            }
+                            break
+                        }
+                        .FinishDead(e) => {
+                            jolt.vm.fiber.finish_fiber(mut vm, slot, true, e)
+                            if !vm.external_gc_driver && vm.step_count >= next_gc_poll_step {
+                                poll_vm_internal_gc_at_boundary(mut vm, mut next_gc_poll_step)
+                            }
+                            break
+                        }
+                        _ => break
                     }
                 }
-                .Continue | .JitRequest { .. } | .Yield | .Park => break
-                .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
-                .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
+                .Yield | .Park => {
+                    if !vm.external_gc_driver {
+                        poll_vm_internal_gc_at_boundary(mut vm, mut next_gc_poll_step)
+                    }
+                    break
+                }
+                .Continue | .JitRequest { .. } => break
+                .FinishDone(v) => {
+                    jolt.vm.fiber.finish_fiber(mut vm, slot, false, v)
+                    if !vm.external_gc_driver && vm.step_count >= next_gc_poll_step {
+                        poll_vm_internal_gc_at_boundary(mut vm, mut next_gc_poll_step)
+                    }
+                    break
+                }
+                .FinishDead(e) => {
+                    jolt.vm.fiber.finish_fiber(mut vm, slot, true, e)
+                    if !vm.external_gc_driver && vm.step_count >= next_gc_poll_step {
+                        poll_vm_internal_gc_at_boundary(mut vm, mut next_gc_poll_step)
+                    }
+                    break
+                }
             }
         }
         vm.cur_fiber_slot = jolt.vm.value.NO_ID
@@ -7979,6 +8093,7 @@ pub fn run_scheduler_with_gc(
 ) {
     let prev_ext = vm.external_gc_driver
     vm.external_gc_driver = true
+    let next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
     loop {
         let .Some(slot) = jolt.vm.fiber.pop_ready(mut vm) else {
             break
@@ -7992,7 +8107,12 @@ pub fn run_scheduler_with_gc(
             match move res {
                 .GcSafepoint => {
                     let _ = handler(mut vm, true, 0u32, [])
-                    if su < vm.fibers.len() && vm.fibers[su].alive {
+                    next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+                    if su < vm.fibers.len()
+                        && vm.fibers[su].alive
+                        && !jolt.vm.fiber.is_terminal_state(vm.fibers[su].state)
+                        && !(vm.fibers[su].mutator_state is .BlockedSafe)
+                    {
                         vm.fibers[su].mutator_state = .Running
                     }
                 }
@@ -8017,37 +8137,53 @@ pub fn run_scheduler_with_gc(
                         _ => handler(mut vm, false, host_fn_id, extra)
                     }
                     jolt.vm.heap.pop_roots(mut vm.heap, arg_mark)
-                    match hres {
-                        .Ok(val) => {
-                            let cr = complete_call_with_value(mut vm, slot, ret_reg, val, is_tail)
-                            match move cr {
-                                .Continue => ()
-                                .Yield | .Park => break
-                                .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
-                                .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
-                                _ => break
+                    let cr = complete_external_host_result(mut vm, slot, ret_reg, is_tail, hres)
+                    match move cr {
+                        .Continue => {
+                            if vm.step_count >= next_gc_poll_step {
+                                poll_vm_gc_at_boundary(mut vm, su, mut next_gc_poll_step, handler)
                             }
                         }
-                        .Err(exc) => {
-                            let ur = raise_exc(mut vm, slot, exc)
-                            match move ur {
-                                .Continue => ()
-                                .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
-                                .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
-                                _ => break
-                            }
+                        .Yield | .Park => {
+                            poll_vm_gc_at_boundary(mut vm, su, mut next_gc_poll_step, handler)
+                            break
                         }
+                        .FinishDone(v) => {
+                            jolt.vm.fiber.finish_fiber(mut vm, slot, false, v)
+                            if vm.step_count >= next_gc_poll_step {
+                                poll_vm_gc_at_boundary(mut vm, su, mut next_gc_poll_step, handler)
+                            }
+                            break
+                        }
+                        .FinishDead(e) => {
+                            jolt.vm.fiber.finish_fiber(mut vm, slot, true, e)
+                            if vm.step_count >= next_gc_poll_step {
+                                poll_vm_gc_at_boundary(mut vm, su, mut next_gc_poll_step, handler)
+                            }
+                            break
+                        }
+                        _ => break
                     }
                 }
                 .Yield | .Park => {
-                    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
-                        let _ = handler(mut vm, true, 0u32, [])
-                    }
+                    poll_vm_gc_at_boundary(mut vm, su, mut next_gc_poll_step, handler)
                     break
                 }
                 .Continue | .JitRequest { .. } => break
-                .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
-                .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
+                .FinishDone(v) => {
+                    jolt.vm.fiber.finish_fiber(mut vm, slot, false, v)
+                    if vm.step_count >= next_gc_poll_step {
+                        poll_vm_gc_at_boundary(mut vm, su, mut next_gc_poll_step, handler)
+                    }
+                    break
+                }
+                .FinishDead(e) => {
+                    jolt.vm.fiber.finish_fiber(mut vm, slot, true, e)
+                    if vm.step_count >= next_gc_poll_step {
+                        poll_vm_gc_at_boundary(mut vm, su, mut next_gc_poll_step, handler)
+                    }
+                    break
+                }
             }
         }
         vm.cur_fiber_slot = jolt.vm.value.NO_ID

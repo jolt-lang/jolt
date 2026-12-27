@@ -515,20 +515,24 @@ pub fn advance_clock_and_wake_deadlines(mut vm: jolt.vm.eval.Vm, delta_ms: u64) 
 
 pub fn safepoint_poll(mut vm: jolt.vm.eval.Vm) {
     let slot = vm.cur_fiber_slot
-    if slot != jolt.vm.value.NO_ID {
-        let su = slot.to_u64()
-        if su < vm.fibers.len() && vm.fibers[su].alive {
-            vm.fibers[su].mutator_state = .AtSafepoint
-        }
+    let restore_running = slot != jolt.vm.value.NO_ID
+        && slot.to_u64() < vm.fibers.len()
+        && vm.fibers[slot.to_u64()].alive
+        && !is_terminal_state(vm.fibers[slot.to_u64()].state)
+        && !(vm.fibers[slot.to_u64()].mutator_state is .BlockedSafe)
+    if restore_running {
+        vm.fibers[slot.to_u64()].mutator_state = .AtSafepoint
     }
     if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
         let _ = jolt.vm.eval.collect_vm_gc(mut vm)
     }
-    if slot != jolt.vm.value.NO_ID {
-        let su = slot.to_u64()
-        if su < vm.fibers.len() && vm.fibers[su].alive {
-            vm.fibers[su].mutator_state = .Running
-        }
+    if restore_running
+        && slot.to_u64() < vm.fibers.len()
+        && vm.fibers[slot.to_u64()].alive
+        && !is_terminal_state(vm.fibers[slot.to_u64()].state)
+        && !(vm.fibers[slot.to_u64()].mutator_state is .BlockedSafe)
+    {
+        vm.fibers[slot.to_u64()].mutator_state = .Running
     }
 }
 
