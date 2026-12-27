@@ -372,7 +372,7 @@ priv fn trace_hamt_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u
     drain_pending(mut gc, mut heap)
 }
 
-priv fn drain_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
+pub fn drain_trie_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
     while !gc.obj_worklist.is_empty()
         || !gc.vec_node_worklist.is_empty()
         || !gc.hamt_node_worklist.is_empty()
@@ -396,6 +396,10 @@ priv fn drain_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
             trace_hamt_node(mut gc, mut heap, hid)
         }
     }
+}
+
+priv fn drain_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
+    drain_trie_worklists(mut gc, mut heap)
 }
 
 @overflow(wrap)

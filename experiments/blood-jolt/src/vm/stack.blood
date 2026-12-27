@@ -1,0 +1,354 @@
+namespace jolt.vm.stack
+
+// Explicit copyable VM fiber stacks, unified lexical dynamic-extent stack
+// (C2/C4/C5), pending unwind records, multi-shot snapshots (C2/C3/M4), and
+// fiber execution state (H4/H5/H6).
+
+pub const FRAME_NONE: u32 = 0
+pub const FRAME_ESCAPE_MARKER: u32 = 1
+pub const FRAME_MASK_BOUNDARY: u32 = 2
+pub const FRAME_HOST_CALLBACK: u32 = 4
+pub const FRAME_TAIL_RETURN: u32 = 8
+
+// Sentinel owner id for conveyed binding floor frames (matches host/chez/dyn-binding.ss).
+pub const CONVEYED_FLOOR_OWNER: u64 = 0
+
+@derive(Copy, Eq, Show)
+pub struct CallFrame {
+    pub proto_id: u32
+    pub closure_val: jolt.vm.value.JVal
+    pub pc: u32
+    pub base: u32
+    pub ret_reg: u16
+    pub argc: u16
+    pub extent_base: u32
+    pub flags: u32
+}
+
+// Unified dynamic-extent entries ordered strictly by lexical nesting (C2 + C5).
+@derive(Copy, Eq, Show)
+pub enum ExtentEntry {
+    Handler {
+        extent_id: u64
+        frame_idx: u32
+        catch_class: jolt.vm.value.JVal
+        catch_pc: u32
+        finally_pc: u32
+        exc_reg: u16
+        has_catch: bool
+        has_finally: bool
+        catch_active: bool
+        finally_entered: bool
+    }
+    Binding {
+        extent_id: u64
+        frame_idx: u32
+        prev_binding_frame_obj: u32
+        new_binding_frame_obj: u32
+    }
+    EscapeMarker {
+        extent_id: u64
+        frame_idx: u32
+        target_reg: u16
+        token_obj: u32
+    }
+    MaskBoundary {
+        extent_id: u64
+        frame_idx: u32
+        prev_mask_depth: u32
+        is_unmasked_region: bool
+    }
+}
+
+pub fn extent_id_of(entry: ExtentEntry) -> u64 {
+    match entry {
+        .Handler { extent_id, .. } => extent_id
+        .Binding { extent_id, .. } => extent_id
+        .EscapeMarker { extent_id, .. } => extent_id
+        .MaskBoundary { extent_id, .. } => extent_id
+    }
+}
+
+pub fn extent_frame_idx(entry: ExtentEntry) -> u32 {
+    match entry {
+        .Handler { frame_idx, .. } => frame_idx
+        .Binding { frame_idx, .. } => frame_idx
+        .EscapeMarker { frame_idx, .. } => frame_idx
+        .MaskBoundary { frame_idx, .. } => frame_idx
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnwindKind {
+    Fallthrough
+    Return
+    Throw
+    Escape
+    Kill
+    ContSwitch
+}
+
+// Saved in-flight control transfer suspended while a `finally` cleanup runs (C5).
+@derive(Copy, Eq, Show)
+pub struct PendingUnwind {
+    pub kind: UnwindKind
+    pub payload: jolt.vm.value.JVal
+    pub target_extent_id: u64
+    pub target_frame_idx: u32
+    pub target_reg: u16
+    pub saved_extent_cursor: u32
+    pub cleanup_extent_id: u64
+    pub target_snap_id: u32
+    pub active: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum FiberState {
+    Ready
+    Running
+    Parked
+    Done
+    Dead
+}
+
+@derive(Copy, Eq, Show)
+pub enum MutatorState {
+    Running
+    AtSafepoint
+    BlockedSafe
+    NativeUnsafe
+}
+
+@derive(Copy, Eq, Show)
+pub struct JoinWaiter {
+    pub fiber_slot: u32
+    pub fiber_id: u64
+    pub wait_gen: u64
+    pub result_reg: u16
+}
+
+// Immutable deep copy of a fiber stack for multi-shot call/cc (C2 + C3 + M4).
+// Shares heap ObjIds (atoms, cells, closures remain shared); never stores raw
+// pointers or mutable EscapeToken state (C4).
+pub struct MultiShotSnapshot {
+    pub alive: bool
+    pub marked: bool
+    pub regs: Vec<jolt.vm.value.JVal>
+    pub frames: Vec<CallFrame>
+    pub extents: Vec<ExtentEntry>
+    pub unwind_stack: Vec<PendingUnwind>
+    pub ret_reg: u16
+    pub resume_pc: u32
+    pub binding_frame_obj: u32
+    pub current_ns_id: u32
+    pub mask_depth: u32
+    pub owner_thread_id: u64
+    pub owner_fiber_id: u64
+    pub owner_fiber_gen: u32
+    pub entry_epoch: u64
+}
+
+pub struct Fiber {
+    pub alive: bool
+    pub marked: bool
+    pub id: u64
+    pub gen: u32
+    pub state: FiberState
+    pub mutator_state: MutatorState
+    pub regs: Vec<jolt.vm.value.JVal>
+    pub frames: Vec<CallFrame>
+    pub extents: Vec<ExtentEntry>
+    pub unwind_stack: Vec<PendingUnwind>
+    pub binding_frame_obj: u32
+    pub current_ns_id: u32
+    pub mask_depth: u32
+    pub pending_interrupt: Option<jolt.vm.value.JVal>
+    pub pending_kill: Option<jolt.vm.value.JVal>
+    pub park_resume_throw: bool
+    // H5: atomic one-winner wait claim token.
+    pub wait_gen: u64
+    pub wait_claimed: bool
+    pub parked_chan_id: u32
+    pub park_deadline_ms: u64
+    pub has_deadline: bool
+    pub park_timeout_val: jolt.vm.value.JVal
+    pub park_result_reg: u16
+    pub result: jolt.vm.value.JVal
+    pub error: jolt.vm.value.JVal
+    pub monitors: Vec<jolt.vm.value.JVal>
+    pub join_waiters: Vec<JoinWaiter>
+    pub pool_id: u32
+    pub entry_epoch: u64
+    pub is_virtual: bool
+    pub carrier_thread_id: u64
+    pub handle_obj_id: u32
+}
+
+pub fn Fiber.new_empty(
+    id: u64,
+    gen: u32,
+    ns_id: u32,
+    binding_frame_obj: u32,
+    pool_id: u32,
+    carrier_thread_id: u64,
+    is_virtual: bool,
+    handle_obj_id: u32
+) -> Fiber {
+    let nil_v = jolt.vm.value.JVal.nil()
+    Fiber {
+        alive: true
+        marked: false
+        id
+        gen
+        state: .Ready
+        mutator_state: .Running
+        regs: []
+        frames: []
+        extents: []
+        unwind_stack: []
+        binding_frame_obj
+        current_ns_id: ns_id
+        mask_depth: 0
+        pending_interrupt: .None
+        pending_kill: .None
+        park_resume_throw: false
+        wait_gen: 0
+        wait_claimed: true
+        parked_chan_id: jolt.vm.value.NO_ID
+        park_deadline_ms: 0
+        has_deadline: false
+        park_timeout_val: nil_v
+        park_result_reg: 0
+        result: nil_v
+        error: nil_v
+        monitors: []
+        join_waiters: []
+        pool_id
+        entry_epoch: 1
+        is_virtual
+        carrier_thread_id
+        handle_obj_id
+    }
+}
+
+pub fn clear_fiber_dead_regs(mut f: Fiber, from_len: u64) {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let i = from_len
+    while i < f.regs.len() {
+        f.regs[i] = nil_v
+        i += 1
+    }
+    f.regs.truncate(from_len)
+}
+
+pub fn ensure_regs(mut f: Fiber, needed: u64) {
+    if f.regs.len() < needed {
+        let extra = needed - f.regs.len()
+        f.regs.reserve(extra)
+        let nil_v = jolt.vm.value.JVal.nil()
+        for _ in 0..extra {
+            f.regs.push(nil_v)
+        }
+    }
+}
+
+pub fn clone_snapshot_from_fiber(f: Fiber, ret_reg: u16, resume_pc: u32) -> MultiShotSnapshot {
+    let r: Vec<jolt.vm.value.JVal> = Vec.with_capacity(f.regs.len())
+    Vec.append_copy(mut r, f.regs)
+    let fr: Vec<CallFrame> = Vec.with_capacity(f.frames.len())
+    Vec.append_copy(mut fr, f.frames)
+    if !fr.is_empty() {
+        let top = fr.len() - 1
+        let tf = fr[top]
+        fr[top] = CallFrame {
+            proto_id: tf.proto_id
+            closure_val: tf.closure_val
+            pc: resume_pc
+            base: tf.base
+            ret_reg: tf.ret_reg
+            argc: tf.argc
+            extent_base: tf.extent_base
+            flags: tf.flags
+        }
+    }
+    let ex: Vec<ExtentEntry> = Vec.with_capacity(f.extents.len())
+    Vec.append_copy(mut ex, f.extents)
+    let uw: Vec<PendingUnwind> = Vec.with_capacity(f.unwind_stack.len())
+    Vec.append_copy(mut uw, f.unwind_stack)
+    MultiShotSnapshot {
+        alive: true
+        marked: false
+        regs: move r
+        frames: move fr
+        extents: move ex
+        unwind_stack: move uw
+        ret_reg
+        resume_pc
+        binding_frame_obj: f.binding_frame_obj
+        current_ns_id: f.current_ns_id
+        mask_depth: f.mask_depth
+        owner_thread_id: f.carrier_thread_id
+        owner_fiber_id: f.id
+        owner_fiber_gen: f.gen
+        entry_epoch: f.entry_epoch
+    }
+}
+
+pub fn install_snapshot_into_fiber(mut f: Fiber, snap: MultiShotSnapshot) {
+    f.regs.clear()
+    Vec.append_copy(mut f.regs, snap.regs)
+    f.frames.clear()
+    Vec.append_copy(mut f.frames, snap.frames)
+    f.extents.clear()
+    Vec.append_copy(mut f.extents, snap.extents)
+    f.unwind_stack.clear()
+    Vec.append_copy(mut f.unwind_stack, snap.unwind_stack)
+    f.binding_frame_obj = snap.binding_frame_obj
+    f.current_ns_id = snap.current_ns_id
+    f.mask_depth = snap.mask_depth
+}
+
+pub fn common_extent_prefix_len(cur: [ExtentEntry], target: [ExtentEntry]) -> u64 {
+    let limit = if cur.len() < target.len() { cur.len() } else { target.len() }
+    let i: u64 = 0
+    while i < limit {
+        if extent_id_of(cur[i]) != extent_id_of(target[i]) {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+pub fn clear_dead_fiber(mut f: Fiber) {
+    let nil_v = jolt.vm.value.JVal.nil()
+    f.alive = false
+    f.marked = false
+    f.state = .Dead
+    f.regs.clear()
+    f.frames.clear()
+    f.extents.clear()
+    f.unwind_stack.clear()
+    f.binding_frame_obj = jolt.vm.value.NO_ID
+    f.pending_interrupt = .None
+    f.pending_kill = .None
+    f.park_timeout_val = nil_v
+    f.result = nil_v
+    f.error = nil_v
+    f.monitors.clear()
+    f.join_waiters.clear()
+    f.wait_claimed = true
+    f.parked_chan_id = jolt.vm.value.NO_ID
+    f.has_deadline = false
+    f.handle_obj_id = jolt.vm.value.NO_ID
+}
+
+pub fn clear_dead_snapshot(mut s: MultiShotSnapshot) {
+    s.alive = false
+    s.marked = false
+    s.regs.clear()
+    s.frames.clear()
+    s.extents.clear()
+    s.unwind_stack.clear()
+    s.binding_frame_obj = jolt.vm.value.NO_ID
+}

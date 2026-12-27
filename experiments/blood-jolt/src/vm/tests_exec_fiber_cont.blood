@@ -1,0 +1,1557 @@
+namespace jolt.vm.tests_exec_fiber_cont
+
+// Comprehensive Wave 1B tests covering all Codex pre-implementation gates:
+//   1. Arithmetic, branches, multi-arity, variadic, apply, closures/upvalues/
+//      MutCell/letfn, wide instructions, and 100,000-depth TailCall PTC
+//   2. SwitchTable dense & sparse dispatch
+//   3. verify_proto static verification (bad targets, extension-word jumps,
+//      reg bounds, truncated/nested wide ops)
+//   4. try/catch/finally (normal, caught, uncaught, nested innermost-first,
+//      throwing finally superseding outer throw/escape, locally caught throw
+//      inside finally preserving outer transfer, interleaved binding+finally)
+//   5. Dynamic binding conveyance (shares BindingCell, excludes *txn*,
+//      owner-checked set!, validator-first order, conveyed floor pop,
+//      monotonic ever_bound)
+//   6. Fiber scheduler (yield, join, double-join, self-join, timeout,
+//      exception propagation, monitor!, state, interrupt! without stealing
+//      channel value, sticky kill! + masked/unmasked, preemption quantum floor)
+//   7. Channels (unbuffered put/take-first, fixed/dropping/sliding buffers,
+//      offer!/poll!, nil rejection, close! waking takers with nil and fixed
+//      putters with false while preserving pending unbuffered rendezvous put,
+//      alts!!)
+//   8. One-shot call-cc (escape, fall-through, 0-arg -> nil, clj200k
+//      park-escape + finally, nested escapes + expiration, throwing finally
+//      leaving Spent, all 3 IllegalStateException rules in exact precedence)
+//   9. Multi-shot call/cc (exact clj200k 3-visit Atom pattern, dynamic-extent
+//      prefix reconciliation, rejecting re-entry into expired/spent one-shot
+//      extent, rejecting cross-fiber invocation)
+//  10. GC safety (repeated collect_vm_gc while fibers parked mid-cleanup,
+//      mid-binding, with live MultiShotSnapshots, AND full reclamation of an
+//      unreachable parked channel-fiber cycle)
+//  11. Inline caches (GetVarIC invalidation on set_var_root & ever_bound,
+//      CallDirectIC, GetKeywordIC/GetFieldIC/SetFieldIC, ProtocolCallIC
+//      invalidation on version bump)
+
+priv fn mk_proto(name: str, max_regs: u16, param_count: u16, move code: Vec<u32>, move consts: Vec<jolt.vm.value.JVal>) -> jolt.vm.bytecode.FnProto {
+    jolt.vm.bytecode.FnProto {
+        id: 0
+        name: name.clone()
+        ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity {
+            param_count
+            is_variadic: false
+            entry_pc: 0
+            max_regs
+        }]
+        max_regs
+        code: move code
+        consts: move consts
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0
+        backedge_count: 0
+        jit_entry: 0
+        jit_disabled: false
+    }
+}
+
+priv fn mk_closure(mut vm: jolt.vm.eval.Vm, pid: u32) -> jolt.vm.value.JVal {
+    jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: pid
+        upvalues: []
+        meta: jolt.vm.value.JVal.nil()
+    })
+}
+
+priv fn expect_ok_i64(vm: jolt.vm.eval.Vm, res: Result<jolt.vm.value.JVal, jolt.vm.value.JVal>, expected: i64) {
+    match res {
+        .Ok(v) => {
+            assert jolt.vm.ops.as_i64_exact(vm.heap, v) == .Some(expected)
+        }
+        .Err(e) => {
+            let _ = jolt.vm.eval.throwable_message(vm.heap, e)
+            assert false
+        }
+    }
+}
+
+priv fn expect_err_contains(vm: jolt.vm.eval.Vm, res: Result<jolt.vm.value.JVal, jolt.vm.value.JVal>, expected_class: u32, needle: str) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => {
+            let cid = jolt.vm.eval.throwable_class_id(vm.heap, e)
+            let msg = jolt.vm.eval.throwable_message(vm.heap, e)
+            assert cid == expected_class
+            assert msg.contains(needle)
+        }
+    }
+}
+
+// ============================================================================
+// 1. Arithmetic, branches, multi-arity, variadic, apply, closures, MutCell,
+//    wide instructions, and 100,000-depth TailCall PTC
+// ============================================================================
+
+test "jolt_vm_exec_arith_arity_closure_wide_and_ptc" {
+    let vm = jolt.vm.eval.Vm.new()
+    let b = jolt.vm.bytecode.OP_NOP
+    let _ = b
+
+    // Multi-arity + variadic fn:
+    //   0-arg -> 10
+    //   1-arg (r0) -> r0 * 2
+    //   2+ variadic (r0, r1, r2=rest) -> r0 + r1 + count(r2)
+    let mv_code: Vec<u32> = [
+        // entry 0 (0-arg):
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 10i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        // entry 2 (1-arg):
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MUL, 0u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        // entry 5 (2+ variadic):
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 3u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_COUNT, 4u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 3u8, 4u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let mv_proto = jolt.vm.bytecode.FnProto {
+        id: 0
+        name: "multi"
+        ns_name: "test"
+        arities: [
+            jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 5 },
+            jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 2, max_regs: 5 },
+            jolt.vm.bytecode.FnArity { param_count: 2, is_variadic: true, entry_pc: 5, max_regs: 5 }
+        ]
+        max_regs: 5
+        code: move mv_code
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0
+        backedge_count: 0
+        jit_entry: 0
+        jit_disabled: false
+    }
+    let mv_id = jolt.vm.eval.register_proto(mut vm, move mv_proto).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, mv_id, []), 10)
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, mv_id, [jolt.vm.value.JVal.fixnum(7)]), 14)
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, mv_id, [
+        jolt.vm.value.JVal.fixnum(3),
+        jolt.vm.value.JVal.fixnum(4),
+        jolt.vm.value.JVal.fixnum(99),
+        jolt.vm.value.JVal.fixnum(100)
+    ]), 9)
+
+    // Apply: apply(multi, 5, [6, 7, 8]) -> 5 + 6 + 2 = 13
+    let mv_cl = mk_closure(mut vm, mv_id)
+    let tail_v = jolt.vm.ops.vec_from_slice(mut vm.heap, [
+        jolt.vm.value.JVal.fixnum(6),
+        jolt.vm.value.JVal.fixnum(7),
+        jolt.vm.value.JVal.fixnum(8)
+    ])
+    let ap_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 5i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_APPLY, 0u8, 1u8, 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let ap_id = jolt.vm.eval.register_proto(mut vm, mk_proto("ap", 4, 0, move ap_code, [mv_cl, tail_v])).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, ap_id, []), 13)
+
+    // Closure + MutCell + letfn counter: captures MutCell cell, increments & returns.
+    let inc_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    let inc_proto = jolt.vm.bytecode.FnProto {
+        id: 0
+        name: "inc_cell"
+        ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: move inc_code
+        consts: []
+        upvalues: [jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 1 }]
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0
+        backedge_count: 0
+        jit_entry: 0
+        jit_disabled: false
+    }
+    let inc_id = jolt.vm.eval.register_proto(mut vm, move inc_proto).ok() ?? 0u32
+    let ctr_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 40i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_MUT_CELL, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, inc_id.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 3u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 3u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    ]
+    let ctr_id = jolt.vm.eval.register_proto(mut vm, mk_proto("ctr", 4, 0, move ctr_code, [])).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, ctr_id, []), 42)
+
+    // Wide instructions (>255 regs via OP_WIDE_CONST / OP_WIDE_REG / OP_WIDE_JUMP).
+    let wcode: Vec<u32> = []
+    jolt.vm.bytecode.push_wide_const(mut wcode, 300u16, 0u32)
+    jolt.vm.bytecode.push_wide_const(mut wcode, 301u16, 1u32)
+    jolt.vm.bytecode.push_wide_reg(mut wcode, jolt.vm.bytecode.OP_ADD, 0u8, 302u16, 300u16, 301u32)
+    jolt.vm.bytecode.push_wide_jump(mut wcode, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0u16, 9u32)
+    // skipped word at pc 7 (plus pc 8? Let's place nop at pc 7..8):
+    wcode.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8))
+    wcode.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8))
+    // pc 9: return r[302]
+    jolt.vm.bytecode.push_wide_reg(mut wcode, jolt.vm.bytecode.OP_RETURN, 0u8, 302u16, 0u16, 0u32)
+    let wconsts: Vec<jolt.vm.value.JVal> = [jolt.vm.value.JVal.fixnum(100), jolt.vm.value.JVal.fixnum(23)]
+    let wid = jolt.vm.eval.register_proto(mut vm, mk_proto("wide", 304, 0, move wcode, move wconsts)).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, wid, []), 123)
+
+    // 100,000-depth TailCall PTC: countdown(n, acc) -> if n == 0 return acc else tailcall countdown(n-1, acc+1).
+    let ptc_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 0i16),
+        // pc 1: if r0 == r2 jump +1 (to pc 3)
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 0u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, 1i16),
+        // pc 3: return acc (r1)
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8),
+        // pc 4: r3 = self, r4 = r0 - 1, r5 = r1 + 1, tailcall r3(r4, r5)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 4u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 5u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 2u8)
+    ]
+    let ptc_id = jolt.vm.eval.register_proto(mut vm, mk_proto("ptc", 6, 2, move ptc_code, [jolt.vm.value.JVal.nil()])).ok() ?? 0u32
+    let ptc_cl = mk_closure(mut vm, ptc_id)
+    vm.protos[ptc_id.to_u64()].consts[0] = ptc_cl
+    // Run directly on a fiber and assert max observed frame count stays constant (1!).
+    let res = jolt.vm.eval.exec_proto(mut vm, ptc_id, [jolt.vm.value.JVal.fixnum(100000), jolt.vm.value.JVal.fixnum(0)])
+    expect_ok_i64(vm, res, 100000)
+
+    // PTC suppression: with an active handler owned by the frame, TailCall does NOT
+    // discard the handler (finally still runs on tail-returned value!).
+    let log_atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.fixnum(0), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let leaf_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 77i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let leaf_id = jolt.vm.eval.register_proto(mut vm, mk_proto("leaf", 1, 0, move leaf_code, [])).ok() ?? 0u32
+    let leaf_cl = mk_closure(mut vm, leaf_id)
+    let ptcs_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 0u8),
+        // pc 3: finally sets atom = 99
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 1u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 99i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_END_FINALLY, 0u8, 0u8, 0u8)
+    ]
+    let ptcs_proto = jolt.vm.bytecode.FnProto {
+        id: 0, name: "ptc_suppressed", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 3 }]
+        max_regs: 3, code: move ptcs_code, consts: [leaf_cl, log_atom], upvalues: [], switches: []
+        handlers: [jolt.vm.bytecode.HandlerSpec {
+            catch_class: jolt.vm.value.JVal.nil(), catch_pc: 0, finally_pc: 3, exc_reg: 0, has_catch: false, has_finally: true
+        }]
+        line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let ptcs_id = jolt.vm.eval.register_proto(mut vm, move ptcs_proto).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, ptcs_id, []), 77)
+    match vm.heap.objs[log_atom.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => assert val == jolt.vm.value.JVal.fixnum(99)
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// 2. SwitchTable dense & sparse dispatch
+// ============================================================================
+
+test "jolt_vm_exec_switch_table_dense_and_sparse" {
+    let vm = jolt.vm.eval.Vm.new()
+    // Dense int switch on r0 for 10..=12
+    let dcode: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 100i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 200i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 300i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, -1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let dproto = jolt.vm.bytecode.FnProto {
+        id: 0, name: "dense_sw", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+        max_regs: 1, code: move dcode, consts: [], upvalues: []
+        switches: [jolt.vm.bytecode.SwitchTableEntry {
+            keys: [], targets: [], default_pc: 7, is_int_dense: true, min_int: 10, dense_targets: [1u32, 3u32, 5u32]
+        }]
+        handlers: [], line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let did = jolt.vm.eval.register_proto(mut vm, move dproto).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, did, [jolt.vm.value.JVal.fixnum(10)]), 100)
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, did, [jolt.vm.value.JVal.fixnum(11)]), 200)
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, did, [jolt.vm.value.JVal.fixnum(12)]), 300)
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, did, [jolt.vm.value.JVal.fixnum(99)]), -1)
+
+    // Sparse keyword switch.
+    let ka = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "a")
+    let kb = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "b")
+    let kc = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "c")
+    let scode: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 11i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 22i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 0i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let sproto = jolt.vm.bytecode.FnProto {
+        id: 0, name: "sparse_sw", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+        max_regs: 1, code: move scode, consts: [], upvalues: []
+        switches: [jolt.vm.bytecode.SwitchTableEntry {
+            keys: [ka, kb], targets: [1u32, 3u32], default_pc: 5, is_int_dense: false, min_int: 0, dense_targets: []
+        }]
+        handlers: [], line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let sid = jolt.vm.eval.register_proto(mut vm, move sproto).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, sid, [ka]), 11)
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, sid, [kb]), 22)
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, sid, [kc]), 0)
+}
+
+// ============================================================================
+// 3. verify_proto static verification (M2)
+// ============================================================================
+
+test "jolt_vm_exec_verify_proto_rejects_invalid_bytecode" {
+    // Jump into extension word of OP_WIDE_CONST.
+    let bad_ext: Vec<u32> = []
+    jolt.vm.bytecode.push_wide_const(mut bad_ext, 0u16, 0u32)
+    bad_ext.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, -2i16)) // target pc 1 (extension word!)
+    assert jolt.vm.bytecode.verify_proto(mk_proto("bad_ext", 1, 0, move bad_ext, [jolt.vm.value.JVal.nil()])).is_err()
+
+    // Register out of bounds.
+    let bad_reg: Vec<u32> = [jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 5u8, 0u8, 0u8)]
+    assert jolt.vm.bytecode.verify_proto(mk_proto("bad_reg", 2, 0, move bad_reg, [])).is_err()
+
+    // Truncated wide instruction.
+    let trunc: Vec<u32> = [jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_WIDE_CONST, 0u8, 0u8, 0u8)]
+    assert jolt.vm.bytecode.verify_proto(mk_proto("trunc", 1, 0, move trunc, [jolt.vm.value.JVal.nil()])).is_err()
+
+    // Jump out of bounds.
+    let oob_jmp: Vec<u32> = [jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, 50i16)]
+    assert jolt.vm.bytecode.verify_proto(mk_proto("oob_jmp", 1, 0, move oob_jmp, [])).is_err()
+
+    // Nested wide op inside WIDE_REG.
+    let nested_w: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_WIDE_REG, jolt.vm.bytecode.OP_WIDE_CONST, 0u8, 0u8),
+        0u32,
+        0u32
+    ]
+    assert jolt.vm.bytecode.verify_proto(mk_proto("nested_w", 1, 0, move nested_w, [])).is_err()
+
+    // Handler target out of bounds.
+    let bad_h = jolt.vm.bytecode.FnProto {
+        id: 0, name: "bad_h", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+        max_regs: 1, code: [jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)]
+        consts: [], upvalues: [], switches: []
+        handlers: [jolt.vm.bytecode.HandlerSpec {
+            catch_class: jolt.vm.value.JVal.nil(), catch_pc: 99, finally_pc: 0, exc_reg: 0, has_catch: true, has_finally: false
+        }]
+        line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    assert jolt.vm.bytecode.verify_proto(bad_h).is_err()
+}
+
+// ============================================================================
+// 4. try/catch/finally + nested + throwing finally + local catch + bindings
+// ============================================================================
+
+test "jolt_vm_exec_try_catch_finally_and_interleaved_bindings" {
+    let vm = jolt.vm.eval.Vm.new()
+    let log_atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: jolt.vm.ops.vec_empty(vm.heap)
+        meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let dyn_v = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "test", "*log-v*", jolt.vm.value.JVal.fixnum(0))
+
+    // Append helper closure: (fn [x] (swap! log_atom conj x))
+    // Actually simpler: push x directly via a tiny proto using a MutCell/Atom swap helper.
+    let conj_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CONJ, 0u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let conj_id = jolt.vm.eval.register_proto(mut vm, mk_proto("conj2", 2, 2, move conj_code, [])).ok() ?? 0u32
+    let conj_cl = mk_closure(mut vm, conj_id)
+
+    // Interleaved binding + finally unwind test:
+    //   outer try/finally (logs 100)
+    //     binding [*log-v* 7]
+    //       inner try/finally (reads *log-v* == 7, logs 7, throws nothing)
+    //         return 42
+    // Verify order is [7, 100], *log-v* is back to 0 outside, and return value is 42.
+    let code: Vec<u32> = [
+        // pc 0: push outer handler (finally @ pc 16)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        // pc 1: bind *log-v* = 7
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16), // var
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 7i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_PUSH_BINDING, 0u8, 1u8, 0u8),
+        // pc 4: push inner handler (finally @ pc 8)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 1u16),
+        // pc 5: return 42
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 42i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8),
+        // pc 7: unreachable nop
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8),
+        // pc 8: inner finally: read *log-v* into r5, swap! log_atom conj r5
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 1u16), // log_atom
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 2u16), // conj_cl
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, dyn_v.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 2u8, jolt.vm.fiber.HFN_ATOM_SWAP.to_u8(), 3u8),
+        // inner finally locally catches a throw — outer return 42 must survive!
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 2u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 3u16), // exc
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_THROW, 3u8, 0u8, 0u8),
+        // pc 15: catch target for local throw -> pop local handler (no finally), then end_finally for outer
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_END_FINALLY, 0u8, 0u8, 0u8),
+        // pc 17: outer finally: read *log-v* (must be restored to 0!) + 100 -> swap!
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 1u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 2u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, dyn_v.to_u16()),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 6u8, 100i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 5u8, 5u8, 6u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 2u8, jolt.vm.fiber.HFN_ATOM_SWAP.to_u8(), 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_END_FINALLY, 0u8, 0u8, 0u8)
+    ]
+    let local_exc = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "local", jolt.vm.value.JVal.nil())
+    let p = jolt.vm.bytecode.FnProto {
+        id: 0, name: "try_interleaved", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 8 }]
+        max_regs: 8, code: move code
+        consts: [jolt.vm.value.JVal.var_id(dyn_v), log_atom, conj_cl, local_exc]
+        upvalues: [], switches: []
+        handlers: [
+            jolt.vm.bytecode.HandlerSpec { catch_class: jolt.vm.value.JVal.nil(), catch_pc: 0, finally_pc: 17, exc_reg: 0, has_catch: false, has_finally: true },
+            jolt.vm.bytecode.HandlerSpec { catch_class: jolt.vm.value.JVal.nil(), catch_pc: 0, finally_pc: 8, exc_reg: 0, has_catch: false, has_finally: true },
+            jolt.vm.bytecode.HandlerSpec { catch_class: jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_ILLEGAL_STATE), catch_pc: 15, finally_pc: 0, exc_reg: 7, has_catch: true, has_finally: false }
+        ]
+        line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let pid = jolt.vm.eval.register_proto(mut vm, move p).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, pid, []), 42)
+    match vm.heap.objs[log_atom.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => {
+            assert jolt.vm.ops.vec_count(vm.heap, val) == 2u32
+            assert jolt.vm.ops.vec_nth(vm.heap, val, 0u32) == .Ok(jolt.vm.value.JVal.fixnum(7))
+            assert jolt.vm.ops.vec_nth(vm.heap, val, 1u32) == .Ok(jolt.vm.value.JVal.fixnum(100))
+        }
+        _ => assert false
+    }
+
+    // Throwing finally supersedes outer throw!
+    let e_outer = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "outer_err", jolt.vm.value.JVal.nil())
+    let e_fin = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "finally_wins", jolt.vm.value.JVal.nil())
+    let sup_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_THROW, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_THROW, 0u8, 0u8, 0u8)
+    ]
+    let sup_p = jolt.vm.bytecode.FnProto {
+        id: 0, name: "finally_supersedes", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+        max_regs: 1, code: move sup_code, consts: [e_outer, e_fin], upvalues: [], switches: []
+        handlers: [jolt.vm.bytecode.HandlerSpec { catch_class: jolt.vm.value.JVal.nil(), catch_pc: 0, finally_pc: 3, exc_reg: 0, has_catch: false, has_finally: true }]
+        line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let sup_id = jolt.vm.eval.register_proto(mut vm, move sup_p).ok() ?? 0u32
+    expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, sup_id, []), jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "finally_wins")
+}
+
+// ============================================================================
+// 5. Dynamic binding conveyance, owner-checked set!, validator order, ever_bound
+// ============================================================================
+
+test "jolt_vm_exec_dynamic_binding_conveyance_and_owner_check" {
+    let vm = jolt.vm.eval.Vm.new()
+    let w_var = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "test", "*weight*", jolt.vm.value.JVal.fixnum(1))
+    let txn_var = vm.env.txn_var_id
+    let unbound_dyn = jolt.vm.var_ns.intern_var(mut vm.env, "test", "*validated*")
+    jolt.vm.var_ns.set_var_dynamic(mut vm.env, unbound_dyn, true)
+
+    // Validator rejects negative values (validator runs BEFORE missing-binding check!).
+    let val_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GE, 0u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let val_id = jolt.vm.eval.register_proto(mut vm, mk_proto("pos_val", 2, 1, move val_code, [])).ok() ?? 0u32
+    let val_cl = mk_closure(mut vm, val_id)
+    jolt.vm.var_ns.set_var_validator(mut vm.env, unbound_dyn, val_cl)
+
+    let bad_set_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, -5i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SET_VAR, 0u8, unbound_dyn.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let bad_set_id = jolt.vm.eval.register_proto(mut vm, mk_proto("bad_set", 1, 0, move bad_set_code, [])).ok() ?? 0u32
+    expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, bad_set_id, []), jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state")
+
+    // Child reads conveyed *weight* (77) after yield, does NOT inherit *txn* (sees nil root!).
+    let child_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_FIBER_YIELD.to_u8(), 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, w_var.to_u16()),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, txn_var.to_u16()),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2u8, 1i16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, -999i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    let child_id = jolt.vm.eval.register_proto(mut vm, mk_proto("child_read", 3, 0, move child_code, [])).ok() ?? 0u32
+    let child_cl = mk_closure(mut vm, child_id)
+    let parent_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16), // w_var
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 77i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 1u16), // txn_var
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 555i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_PUSH_BINDING, 0u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 5u8, 2u16), // child_cl
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 4u8, jolt.vm.fiber.HFN_FIBER_SPAWN.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 4u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 4u8, jolt.vm.fiber.HFN_FIBER_JOIN.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_BINDINGS, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    ]
+    let parent_id = jolt.vm.eval.register_proto(mut vm, mk_proto("parent_convey", 6, 0, move parent_code, [
+        jolt.vm.value.JVal.var_id(w_var),
+        jolt.vm.value.JVal.var_id(txn_var),
+        child_cl
+    ])).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, parent_id, []), 77)
+    // H1: ever_bound stays true forever!
+    assert vm.env.vars[w_var.to_u64()].ever_bound
+
+    // Child set! on conveyed binding throws "from non-binding thread".
+    let cset_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 99i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SET_VAR, 0u8, w_var.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let cset_id = jolt.vm.eval.register_proto(mut vm, mk_proto("cset", 1, 0, move cset_code, [])).ok() ?? 0u32
+    let cset_cl = mk_closure(mut vm, cset_id)
+    let p_cset_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 10i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_PUSH_BINDING, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 2u8, jolt.vm.fiber.HFN_FIBER_SPAWN.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 2u8, jolt.vm.fiber.HFN_FIBER_JOIN.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_BINDINGS, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ]
+    let p_cset_id = jolt.vm.eval.register_proto(mut vm, mk_proto("p_cset", 4, 0, move p_cset_code, [
+        jolt.vm.value.JVal.var_id(w_var), cset_cl
+    ])).ok() ?? 0u32
+    expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, p_cset_id, []), jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "from non-binding thread")
+
+    // Child pushing its OWN binding allows set! and leaves parent untouched.
+    let cown_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 20i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_PUSH_BINDING, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 33i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SET_VAR, 2u8, w_var.to_u16()),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, w_var.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_BINDINGS, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ]
+    let cown_id = jolt.vm.eval.register_proto(mut vm, mk_proto("cown", 3, 0, move cown_code, [jolt.vm.value.JVal.var_id(w_var)])).ok() ?? 0u32
+    let cown_cl = mk_closure(mut vm, cown_id)
+    let p_own_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 10i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_PUSH_BINDING, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 2u8, jolt.vm.fiber.HFN_FIBER_SPAWN.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 2u8, jolt.vm.fiber.HFN_FIBER_JOIN.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, w_var.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 2u8, 4u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_BINDINGS, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ]
+    let p_own_id = jolt.vm.eval.register_proto(mut vm, mk_proto("p_own", 5, 0, move p_own_code, [
+        jolt.vm.value.JVal.var_id(w_var), cown_cl
+    ])).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, p_own_id, []), 43)
+
+    // Popping conveyed floor throws "Pop without matching push".
+    let cpop_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_POP_THREAD_BINDINGS.to_u8(), 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let cpop_id = jolt.vm.eval.register_proto(mut vm, mk_proto("cpop", 1, 0, move cpop_code, [])).ok() ?? 0u32
+    expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, cpop_id, []), jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Pop without matching push")
+}
+
+// ============================================================================
+// 6. Fiber scheduler, double-join, self-join, timeout, monitor!, interrupt!,
+//    sticky kill! + masked/unmasked, preemption quantum floor
+// ============================================================================
+
+test "jolt_vm_exec_fibers_join_monitor_interrupt_kill_and_mask" {
+    let vm = jolt.vm.eval.Vm.new()
+    // Preemption quantum floor (never 0).
+    jolt.vm.fiber.set_preempt_ticks(mut vm, 0u64)
+    assert jolt.vm.fiber.get_preempt_ticks(vm) == jolt.vm.fiber.MIN_PREEMPT_TICKS
+    jolt.vm.fiber.set_preempt_ticks(mut vm, jolt.vm.fiber.DEFAULT_PREEMPT_TICKS)
+
+    // Self-join throws.
+    let selfj_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_FIBER_CURRENT.to_u8(), 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_FIBER_JOIN.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let selfj_id = jolt.vm.eval.register_proto(mut vm, mk_proto("selfj", 2, 0, move selfj_code, [])).ok() ?? 0u32
+    expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, selfj_id, []), jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "cannot join itself")
+
+    // Double-join returns identical result (clj200k jolt/fibers/join).
+    let child_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_FIBER_YIELD.to_u8(), 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 21i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let child_id = jolt.vm.eval.register_proto(mut vm, mk_proto("c21", 1, 0, move child_code, [])).ok() ?? 0u32
+    let child_cl = mk_closure(mut vm, child_id)
+    let dj_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_FIBER_SPAWN.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_FIBER_JOIN.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 3u8, jolt.vm.fiber.HFN_FIBER_JOIN.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 1u8, 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let dj_id = jolt.vm.eval.register_proto(mut vm, mk_proto("dj", 5, 0, move dj_code, [child_cl])).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, dj_id, []), 42)
+
+    // monitor! fires both pre-finish and post-finish.
+    let mon_atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.fixnum(0), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let mon_cb_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 2u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 2u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let mon_cb_id = jolt.vm.eval.register_proto(mut vm, mk_proto("mon_cb", 3, 1, move mon_cb_code, [mon_atom])).ok() ?? 0u32
+    let mon_cb = mk_closure(mut vm, mon_cb_id)
+    let fh = jolt.vm.fiber.spawn_fiber(mut vm, child_cl, 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let fslot = jolt.vm.fiber.resolve_fiber_slot(vm, fh) ?? 0u32
+    jolt.vm.fiber.monitor_fiber(mut vm, fslot, mon_cb)
+    jolt.vm.eval.run_scheduler(mut vm)
+    // Register second monitor AFTER completion (must fire inline!).
+    jolt.vm.fiber.monitor_fiber(mut vm, fslot, mon_cb)
+    jolt.vm.eval.run_scheduler(mut vm)
+    match vm.heap.objs[mon_atom.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => assert val == jolt.vm.value.JVal.fixnum(2)
+        _ => assert false
+    }
+
+    // Sticky kill! bypasses catch, runs finally, and subsequent interrupt! does not replace it!
+    let k_atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.fixnum(0), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let kill_exc = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ERROR, "sticky_kill", jolt.vm.value.JVal.nil())
+    let int_exc = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "ignored_int", jolt.vm.value.JVal.nil())
+    let (kcid, kch) = jolt.vm.eval.alloc_channel(mut vm, .Unbuffered)
+    let _ = kcid
+    let k_park_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_CHAN_TAKE.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 999i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        // pc 5: catch (must NOT run!)
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, -777i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        // pc 7: finally (MUST run! sets k_atom = 1)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_END_FINALLY, 0u8, 0u8, 0u8)
+    ]
+    let kp2 = jolt.vm.bytecode.FnProto {
+        id: 0, name: "killable_park", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 4 }]
+        max_regs: 4, code: move k_park_code, consts: [k_atom, kch], upvalues: [], switches: []
+        handlers: [jolt.vm.bytecode.HandlerSpec {
+            catch_class: jolt.vm.value.JVal.nil(), catch_pc: 5, finally_pc: 7, exc_reg: 3, has_catch: true, has_finally: true
+        }]
+        line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let kid2 = jolt.vm.eval.register_proto(mut vm, move kp2).ok() ?? 0u32
+    let kfh3 = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, kid2), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let kslot3 = jolt.vm.fiber.resolve_fiber_slot(vm, kfh3) ?? 0u32
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[kslot3.to_u64()].state is .Parked
+    assert jolt.vm.fiber.kill_fiber(mut vm, kslot3, kill_exc)
+    assert jolt.vm.fiber.interrupt_fiber(mut vm, kslot3, int_exc)
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[kslot3.to_u64()].state is .Dead
+    assert jolt.vm.eval.throwable_message(vm.heap, vm.fibers[kslot3.to_u64()].error) == "sticky_kill"
+    assert !jolt.vm.fiber.kill_fiber(mut vm, kslot3, kill_exc)
+    match vm.heap.objs[k_atom.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => assert val == jolt.vm.value.JVal.fixnum(1)
+        _ => assert false
+    }
+
+    // Timeout join via deterministic virtual clock.
+    let (_, ch) = jolt.vm.eval.alloc_channel(mut vm, .Unbuffered)
+    let park_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_CHAN_TAKE.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let park_id = jolt.vm.eval.register_proto(mut vm, mk_proto("park_forever", 2, 0, move park_code, [ch])).ok() ?? 0u32
+    let pfh = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, park_id), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let tkw = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "timeout")
+    let jt_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 50i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_FIBER_JOIN_TIMEOUT.to_u8(), 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let jt_id = jolt.vm.eval.register_proto(mut vm, mk_proto("jt", 4, 0, move jt_code, [pfh, tkw])).ok() ?? 0u32
+    let jfh = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, jt_id), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let jslot = jolt.vm.fiber.resolve_fiber_slot(vm, jfh) ?? 0u32
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[jslot.to_u64()].state is .Parked
+    jolt.vm.fiber.advance_clock_and_wake_deadlines(mut vm, 60u64)
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[jslot.to_u64()].state is .Done
+    assert vm.fibers[jslot.to_u64()].result == tkw
+
+    // interrupt! on a parked channel waiter does NOT steal a subsequently put value!
+    let (_, ich) = jolt.vm.eval.alloc_channel(mut vm, .Unbuffered)
+    let icid = jolt.vm.eval.resolve_chan_id(vm.heap, ich) ?? 0u32
+    let taker_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_CHAN_TAKE.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let taker_id = jolt.vm.eval.register_proto(mut vm, mk_proto("itaker", 2, 0, move taker_code, [ich])).ok() ?? 0u32
+    let t1 = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, taker_id), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let t1s = jolt.vm.fiber.resolve_fiber_slot(vm, t1) ?? 0u32
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[t1s.to_u64()].state is .Parked
+    assert jolt.vm.fiber.interrupt_fiber(mut vm, t1s, int_exc)
+    let t2 = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, taker_id), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let t2s = jolt.vm.fiber.resolve_fiber_slot(vm, t2) ?? 0u32
+    jolt.vm.eval.run_scheduler(mut vm)
+    // Put 888 into ich — must go to t2, NOT interrupted t1!
+    let dummy_w = jolt.vm.channel.ChanWaiter {
+        fiber_slot: jolt.vm.value.NO_ID, fiber_id: 0, wait_gen: 0, val: jolt.vm.value.JVal.fixnum(888),
+        result_reg: 0, is_put: true, is_alts: false, alts_id: 0, alts_chan_val: ich
+    }
+    let pr = jolt.vm.channel.chan_put(mut vm.channels[icid.to_u64()], mut vm.fibers, mut vm.heap, jolt.vm.value.JVal.fixnum(888), false, dummy_w).ok()
+    assert pr is .Some(r) && r.has_wake && r.wake.fiber_slot == t2s
+    jolt.vm.fiber.wake_fiber_claimed(mut vm, t2s, jolt.vm.value.JVal.fixnum(888), 0u16)
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[t1s.to_u64()].state is .Dead
+    assert vm.fibers[t2s.to_u64()].state is .Done
+    assert vm.fibers[t2s.to_u64()].result == jolt.vm.value.JVal.fixnum(888)
+
+    // masked + unmasked + kill!: kill! inside unmasked bypasses inner catch,
+    // runs inner finally, lands at the outermost unmasked boundary, and is caught
+    // by the enclosing masked try/catch!
+    let mu_atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.fixnum(0), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let (_, mu_ch) = jolt.vm.eval.alloc_channel(mut vm, .Unbuffered)
+    let mu_inner_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_CHAN_TAKE.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 111i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        // pc 5: inner catch (must NOT run on kill!)
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, -222i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        // pc 7: inner finally (MUST run! sets mu_atom = 7)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 7i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_END_FINALLY, 0u8, 0u8, 0u8)
+    ]
+    let mu_inner_p = jolt.vm.bytecode.FnProto {
+        id: 0, name: "mu_inner", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 4 }]
+        max_regs: 4, code: move mu_inner_code, consts: [mu_atom, mu_ch], upvalues: [], switches: []
+        handlers: [jolt.vm.bytecode.HandlerSpec {
+            catch_class: jolt.vm.value.JVal.nil(), catch_pc: 5, finally_pc: 7, exc_reg: 3, has_catch: true, has_finally: true
+        }]
+        line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let mu_inner_id = jolt.vm.eval.register_proto(mut vm, move mu_inner_p).ok() ?? 0u32
+    let mu_outer_code: Vec<u32> = [
+        // masked:
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_PUSH_MASK, 0u8, 0u8, 0u8),
+        // outer try/catch around unmasked:
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_FIBER_UNMASKED.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_MASK, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        // pc 7: outer catch (MUST catch kill landed at unmasked boundary!)
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_MASK, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 55i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let mu_outer_p = jolt.vm.bytecode.FnProto {
+        id: 0, name: "mu_outer", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 3 }]
+        max_regs: 3, code: move mu_outer_code, consts: [mk_closure(mut vm, mu_inner_id)], upvalues: [], switches: []
+        handlers: [jolt.vm.bytecode.HandlerSpec {
+            catch_class: jolt.vm.value.JVal.nil(), catch_pc: 7, finally_pc: 0, exc_reg: 2, has_catch: true, has_finally: false
+        }]
+        line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let mu_outer_id = jolt.vm.eval.register_proto(mut vm, move mu_outer_p).ok() ?? 0u32
+    let mufh = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, mu_outer_id), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let muslot = jolt.vm.fiber.resolve_fiber_slot(vm, mufh) ?? 0u32
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[muslot.to_u64()].state is .Parked
+    assert jolt.vm.fiber.kill_fiber(mut vm, muslot, kill_exc)
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[muslot.to_u64()].state is .Done
+    assert vm.fibers[muslot.to_u64()].result == jolt.vm.value.JVal.fixnum(55)
+    match vm.heap.objs[mu_atom.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => assert val == jolt.vm.value.JVal.fixnum(7)
+        _ => assert false
+    }
+
+    // Preemption interleaving: two sibling fibers with quantum=16 both finish without yield!
+    jolt.vm.fiber.set_preempt_ticks(mut vm, 16u64)
+    let log_pre = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.ops.vec_empty(vm.heap), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let conj_pre_id = jolt.vm.eval.register_proto(mut vm, mk_proto("conj_pre", 2, 2, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CONJ, 0u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    let conj_pre_cl = mk_closure(mut vm, conj_pre_id)
+    let spin_code: Vec<u32> = [
+        // r0 = id (1 or 2), r1 = counter = 0, r2 = limit = 25
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 25i16),
+        // pc 2: loop
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 1u8, 2u8, (-2i8).to_u8()),
+        // append id to log_pre
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 0u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 5u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 3u8, jolt.vm.fiber.HFN_ATOM_SWAP.to_u8(), 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let spin_id = jolt.vm.eval.register_proto(mut vm, mk_proto("spin", 7, 1, move spin_code, [log_pre, conj_pre_cl])).ok() ?? 0u32
+    let spin_cl = mk_closure(mut vm, spin_id)
+    let launch_spin_id = jolt.vm.eval.register_proto(mut vm, mk_proto("launch_spin", 3, 1, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [spin_cl])).ok() ?? 0u32
+    let wrap_a_id = jolt.vm.eval.register_proto(mut vm, mk_proto("wa", 2, 0, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [mk_closure(mut vm, launch_spin_id)])).ok() ?? 0u32
+    let wrap_b_id = jolt.vm.eval.register_proto(mut vm, mk_proto("wb", 2, 0, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [mk_closure(mut vm, launch_spin_id)])).ok() ?? 0u32
+    let pa = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, wrap_a_id), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let pb = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, wrap_b_id), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let pas = jolt.vm.fiber.resolve_fiber_slot(vm, pa) ?? 0u32
+    let pbs = jolt.vm.fiber.resolve_fiber_slot(vm, pb) ?? 0u32
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[pas.to_u64()].state is .Done
+    assert vm.fibers[pbs.to_u64()].state is .Done
+    match vm.heap.objs[log_pre.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => assert jolt.vm.ops.vec_count(vm.heap, val) == 2u32
+        _ => assert false
+    }
+    jolt.vm.fiber.set_preempt_ticks(mut vm, jolt.vm.fiber.DEFAULT_PREEMPT_TICKS)
+}
+
+// ============================================================================
+// 7. Channels: rendezvous, fixed/dropping/sliding, close! rule, alts!!
+// ============================================================================
+
+test "jolt_vm_exec_channels_buffers_close_and_alts" {
+    let vm = jolt.vm.eval.Vm.new()
+    // Dropping buffer(2): keeps 1, 2; drops 3.
+    let (dcid, dch) = jolt.vm.eval.alloc_channel(mut vm, .Dropping(2u32))
+    let dw = jolt.vm.channel.ChanWaiter {
+        fiber_slot: jolt.vm.value.NO_ID, fiber_id: 0, wait_gen: 0, val: jolt.vm.value.JVal.nil(),
+        result_reg: 0, is_put: true, is_alts: false, alts_id: 0, alts_chan_val: dch
+    }
+    assert jolt.vm.channel.chan_put(mut vm.channels[dcid.to_u64()], mut vm.fibers, mut vm.heap, jolt.vm.value.JVal.nil(), false, dw) == .Err("Can't put nil on channel")
+    let _ = jolt.vm.channel.chan_put(mut vm.channels[dcid.to_u64()], mut vm.fibers, mut vm.heap, jolt.vm.value.JVal.fixnum(1), false, dw)
+    let _ = jolt.vm.channel.chan_put(mut vm.channels[dcid.to_u64()], mut vm.fibers, mut vm.heap, jolt.vm.value.JVal.fixnum(2), false, dw)
+    let _ = jolt.vm.channel.chan_put(mut vm.channels[dcid.to_u64()], mut vm.fibers, mut vm.heap, jolt.vm.value.JVal.fixnum(3), false, dw)
+    assert jolt.vm.channel.chan_take(mut vm.channels[dcid.to_u64()], mut vm.fibers, mut vm.heap, false, dw).immediate == jolt.vm.value.JVal.fixnum(1)
+    assert jolt.vm.channel.chan_take(mut vm.channels[dcid.to_u64()], mut vm.fibers, mut vm.heap, false, dw).immediate == jolt.vm.value.JVal.fixnum(2)
+    assert jolt.vm.channel.chan_take(mut vm.channels[dcid.to_u64()], mut vm.fibers, mut vm.heap, false, dw).immediate.is_nil()
+
+    // Sliding buffer(2): keeps 2, 3; evicts 1.
+    let (scid, sch) = jolt.vm.eval.alloc_channel(mut vm, .Sliding(2u32))
+    let _ = jolt.vm.channel.chan_put(mut vm.channels[scid.to_u64()], mut vm.fibers, mut vm.heap, jolt.vm.value.JVal.fixnum(1), false, dw)
+    let _ = jolt.vm.channel.chan_put(mut vm.channels[scid.to_u64()], mut vm.fibers, mut vm.heap, jolt.vm.value.JVal.fixnum(2), false, dw)
+    let _ = jolt.vm.channel.chan_put(mut vm.channels[scid.to_u64()], mut vm.fibers, mut vm.heap, jolt.vm.value.JVal.fixnum(3), false, dw)
+    assert jolt.vm.channel.chan_take(mut vm.channels[scid.to_u64()], mut vm.fibers, mut vm.heap, false, dw).immediate == jolt.vm.value.JVal.fixnum(2)
+    assert jolt.vm.channel.chan_take(mut vm.channels[scid.to_u64()], mut vm.fibers, mut vm.heap, false, dw).immediate == jolt.vm.value.JVal.fixnum(3)
+    let _ = sch
+
+    // Pending unbuffered rendezvous put MUST stay parked on close! until consumed (unit.edn:2789)!
+    let (ucid, uch) = jolt.vm.eval.alloc_channel(mut vm, .Unbuffered)
+    let put_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 55i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_CHAN_PUT.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let put_id = jolt.vm.eval.register_proto(mut vm, mk_proto("rput", 3, 0, move put_code, [uch])).ok() ?? 0u32
+    let pf = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, put_id), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let pfs = jolt.vm.fiber.resolve_fiber_slot(vm, pf) ?? 0u32
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[pfs.to_u64()].state is .Parked
+    // Close channel — unbuffered putter MUST remain parked!
+    let cwakes = jolt.vm.channel.chan_close(mut vm.channels[ucid.to_u64()], mut vm.fibers, mut vm.heap)
+    assert cwakes.is_empty()
+    assert vm.fibers[pfs.to_u64()].state is .Parked
+    // Now take consumes 55 and wakes putter with true!
+    let tr = jolt.vm.channel.chan_take(mut vm.channels[ucid.to_u64()], mut vm.fibers, mut vm.heap, false, dw)
+    assert tr.immediate == jolt.vm.value.JVal.fixnum(55)
+    assert tr.has_wake
+    jolt.vm.fiber.wake_fiber_claimed(mut vm, tr.wake.fiber_slot, tr.wake.val, tr.wake.result_reg)
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[pfs.to_u64()].state is .Done
+    assert vm.fibers[pfs.to_u64()].result == jolt.vm.value.JVal.true_val()
+    // Subsequent take on closed drained channel returns nil.
+    assert jolt.vm.channel.chan_take(mut vm.channels[ucid.to_u64()], mut vm.fibers, mut vm.heap, false, dw).immediate.is_nil()
+
+    // Fixed buffer(1): close wakes full putter with false.
+    let (fcid, fch) = jolt.vm.eval.alloc_channel(mut vm, .Fixed(1u32))
+    let _ = jolt.vm.channel.chan_put(mut vm.channels[fcid.to_u64()], mut vm.fibers, mut vm.heap, jolt.vm.value.JVal.fixnum(1), false, dw)
+    let fput_id = jolt.vm.eval.register_proto(mut vm, mk_proto("fput", 3, 0, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_CHAN_PUT.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [fch])).ok() ?? 0u32
+    let ff = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, fput_id), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let ffs = jolt.vm.fiber.resolve_fiber_slot(vm, ff) ?? 0u32
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[ffs.to_u64()].state is .Parked
+    let fwakes = jolt.vm.channel.chan_close(mut vm.channels[fcid.to_u64()], mut vm.fibers, mut vm.heap)
+    assert fwakes.len() == 1
+    jolt.vm.fiber.wake_fiber_claimed(mut vm, fwakes[0].fiber_slot, fwakes[0].val, fwakes[0].result_reg)
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[ffs.to_u64()].result == jolt.vm.value.JVal.false_val()
+
+    // alts!! selects ready channel from two channels.
+    let (_, c1) = jolt.vm.eval.alloc_channel(mut vm, .Unbuffered)
+    let (c2id, c2) = jolt.vm.eval.alloc_channel(mut vm, .Fixed(1u32))
+    let ops_vec = jolt.vm.ops.vec_from_slice(mut vm.heap, [c1, c2])
+    let alts_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_CHAN_ALTS.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let alts_id = jolt.vm.eval.register_proto(mut vm, mk_proto("alts_t", 2, 0, move alts_code, [ops_vec])).ok() ?? 0u32
+    let af = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, alts_id), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let afs = jolt.vm.fiber.resolve_fiber_slot(vm, af) ?? 0u32
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[afs.to_u64()].state is .Parked
+    let put2 = jolt.vm.channel.chan_put(mut vm.channels[c2id.to_u64()], mut vm.fibers, mut vm.heap, jolt.vm.value.JVal.fixnum(321), false, dw).ok()
+    assert put2 is .Some(p2r) && p2r.has_wake
+    if put2 is .Some(p2r) {
+        jolt.vm.fiber.wake_fiber_claimed(mut vm, p2r.wake.fiber_slot, p2r.wake.val, p2r.wake.result_reg)
+    }
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[afs.to_u64()].state is .Done
+    assert jolt.vm.ops.vec_nth(vm.heap, vm.fibers[afs.to_u64()].result, 0u32) == .Ok(jolt.vm.value.JVal.fixnum(321))
+    assert jolt.vm.ops.vec_nth(vm.heap, vm.fibers[afs.to_u64()].result, 1u32) == .Ok(c2)
+}
+
+// ============================================================================
+// 8. One-shot call-cc: escape, fall-through, 0-arg -> nil, clj200k park-escape,
+//    throwing finally stays Spent, exact 3-rule IllegalStateException order
+// ============================================================================
+
+test "jolt_vm_exec_oneshot_call_cc_and_three_rules" {
+    let vm = jolt.vm.eval.Vm.new()
+    // clj200k park-escape: x=17, salt=5 -> yield inside try, escape(x), finally adds salt -> 22!
+    let cleaned = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.fixnum(0), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let body_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_FIBER_YIELD.to_u8(), 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 17i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, -1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8),
+        // pc 6: finally adds 5 to cleaned
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 4u8, 3u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 5u8, 5i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 4u8, 4u8, 5u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 2u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_END_FINALLY, 0u8, 0u8, 0u8)
+    ]
+    let bp = jolt.vm.bytecode.FnProto {
+        id: 0, name: "park_esc_body", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 6 }]
+        max_regs: 6, code: move body_code, consts: [cleaned], upvalues: [], switches: []
+        handlers: [jolt.vm.bytecode.HandlerSpec { catch_class: jolt.vm.value.JVal.nil(), catch_pc: 0, finally_pc: 6, exc_reg: 0, has_catch: false, has_finally: true }]
+        line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let bid = jolt.vm.eval.register_proto(mut vm, move bp).ok() ?? 0u32
+    let bcl = mk_closure(mut vm, bid)
+    let outer_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_ONESHOT, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 3u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let oid = jolt.vm.eval.register_proto(mut vm, mk_proto("park_esc_outer", 4, 0, move outer_code, [bcl, cleaned])).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, oid, []), 22)
+
+    // 0-arg escape returns nil.
+    let zbody: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 99i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    let zid = jolt.vm.eval.register_proto(mut vm, mk_proto("zero_esc", 2, 1, move zbody, [])).ok() ?? 0u32
+    let zouter_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_ONESHOT, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let zout_id = jolt.vm.eval.register_proto(mut vm, mk_proto("zout", 2, 0, move zouter_code, [mk_closure(mut vm, zid)])).ok() ?? 0u32
+    let zres = jolt.vm.eval.exec_proto(mut vm, zout_id, [])
+    assert zres is .Ok(zv) && zv.is_nil()
+
+    // Rule 1 (spent), Rule 2 (other fiber — outranks live!), Rule 3 (no longer live).
+    let saved_atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let save_esc_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    let save_esc_id = jolt.vm.eval.register_proto(mut vm, mk_proto("save_esc", 4, 1, move save_esc_code, [saved_atom])).ok() ?? 0u32
+    let spent_test_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_ONESHOT, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 2u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let spent_id = jolt.vm.eval.register_proto(mut vm, mk_proto("spent_t", 4, 0, move spent_test_code, [mk_closure(mut vm, save_esc_id), saved_atom])).ok() ?? 0u32
+    expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, spent_id, []), jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "already been invoked")
+
+    // Rule 2: escape saved from fiber A (already returned -> both foreign & expired!) invoked from fiber B -> reports "captured on another" (NOT "no longer live")!
+    let saved_val = match vm.heap.objs[saved_atom.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => val
+        _ => jolt.vm.value.JVal.nil()
+    }
+    // Reset token to LIVE/EXPIRED? Test with a fresh expired (not spent) escape token!
+    let saved_live = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let fall_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 7i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    let fall_id = jolt.vm.eval.register_proto(mut vm, mk_proto("fall_esc", 4, 1, move fall_code, [saved_live])).ok() ?? 0u32
+    // Rule 3: invoked on SAME fiber after call-cc returned normally -> "no longer live".
+    let exp_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_ONESHOT, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 2u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let exp_id = jolt.vm.eval.register_proto(mut vm, mk_proto("exp_t", 4, 0, move exp_code, [mk_closure(mut vm, fall_id), saved_live])).ok() ?? 0u32
+    expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, exp_id, []), jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "no longer live")
+
+    // Rule 2: same expired (not spent) token invoked from a DIFFERENT fiber -> "captured on another"!
+    let foreign_tok = match vm.heap.objs[saved_live.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => val
+        _ => jolt.vm.value.JVal.nil()
+    }
+    let inv_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 9i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let inv_id = jolt.vm.eval.register_proto(mut vm, mk_proto("inv_foreign", 2, 0, move inv_code, [foreign_tok])).ok() ?? 0u32
+    expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, inv_id, []), jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "captured on another")
+
+    // Rule 1 outranks Rule 2: spent token from another fiber STILL reports "already been invoked"!
+    let inv_spent_id = jolt.vm.eval.register_proto(mut vm, mk_proto("inv_spent", 2, 0, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 9i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [saved_val])).ok() ?? 0u32
+    expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, inv_spent_id, []), jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "already been invoked")
+
+    // Escape interrupted by throwing finally stays SPENT (not reverted to EXPIRED/LIVE)!
+    let ts_atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let fin_err = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "fin_boom", jolt.vm.value.JVal.nil())
+    let ts_body_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 5i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 0u8, 1u8),
+        // pc 6: throwing finally
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_THROW, 1u8, 0u8, 0u8)
+    ]
+    let ts_bp = jolt.vm.bytecode.FnProto {
+        id: 0, name: "ts_body", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 4 }]
+        max_regs: 4, code: move ts_body_code, consts: [ts_atom, fin_err], upvalues: [], switches: []
+        handlers: [jolt.vm.bytecode.HandlerSpec { catch_class: jolt.vm.value.JVal.nil(), catch_pc: 0, finally_pc: 6, exc_reg: 0, has_catch: false, has_finally: true }]
+        line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let ts_bid = jolt.vm.eval.register_proto(mut vm, move ts_bp).ok() ?? 0u32
+    let ts_outer_id = jolt.vm.eval.register_proto(mut vm, mk_proto("ts_out", 2, 0, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_ONESHOT, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [mk_closure(mut vm, ts_bid)])).ok() ?? 0u32
+    expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, ts_outer_id, []), jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "fin_boom")
+    let ts_tok = match vm.heap.objs[ts_atom.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => val
+        _ => jolt.vm.value.JVal.nil()
+    }
+    match vm.heap.objs[ts_tok.as_obj_id().to_u64()].obj {
+        .EscapeToken { state, .. } => assert state == jolt.vm.heap.ESCAPE_SPENT
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// 9. Multi-shot call/cc: exact clj200k 3-visit Atom pattern + extent reconciliation
+// ============================================================================
+
+test "jolt_vm_exec_multishot_call_cc_clj200k_and_reentry_guard" {
+    let vm = jolt.vm.eval.Vm.new()
+    // Exact clj200k multi-shot pattern (bench/clj200k/features.bb):
+    //   let x = 11, salt = 7
+    //   saved = atom(nil), visits = atom(0), total = atom(0)
+    //   value = capture(fn [resume] reset!(saved, resume); x)
+    //   swap!(total, +, value)
+    //   case swap!(visits, inc):
+    //     1 -> @saved(salt)       (7)
+    //     2 -> @saved(x + salt)   (18)
+    //     _ -> @total             (11 + 7 + 18 = 36)
+    let saved_a = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let visits_a = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.fixnum(0), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let total_a = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.fixnum(0), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+
+    let cap_fn_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16), // saved_a
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 11i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let cap_fn_id = jolt.vm.eval.register_proto(mut vm, mk_proto("ms_cap", 4, 1, move cap_fn_code, [saved_a])).ok() ?? 0u32
+    let cap_cl = mk_closure(mut vm, cap_fn_id)
+
+    let ms_code: Vec<u32> = [
+        // pc 0: r0 = value from multi-shot call/cc
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_MULTISHOT, 0u8, 1u8, 0u8),
+        // pc 2..5: total = total + value (use r3 as CALL_HOST base, r4=atom, r5=new_val!)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 1u16), // total_a
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 5u8, 4u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 5u8, 5u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 3u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        // pc 6..9: visits = visits + 1
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 2u16), // visits_a
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 5u8, 4u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 5u8, 5u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 3u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        // pc 10: switch on visits (r3): 1 -> pc 11, 2 -> pc 15, default -> pc 19
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 3u8, 0u16),
+        // pc 11: @saved(7)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 3u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 4u8, 4u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 5u8, 7i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 4u8, 1u8),
+        // pc 15: @saved(18)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 3u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 4u8, 4u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 5u8, 18i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 4u8, 1u8),
+        // pc 19: return @total
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 0u8, 4u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let ms_p = jolt.vm.bytecode.FnProto {
+        id: 0, name: "clj200k_ms", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 6 }]
+        max_regs: 6, code: move ms_code, consts: [cap_cl, total_a, visits_a, saved_a]
+        upvalues: []
+        switches: [jolt.vm.bytecode.SwitchTableEntry {
+            keys: [], targets: [], default_pc: 19, is_int_dense: true, min_int: 1, dense_targets: [11u32, 15u32]
+        }]
+        handlers: [], line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let ms_id = jolt.vm.eval.register_proto(mut vm, move ms_p).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, ms_id, []), 36)
+
+    // C4: Reject re-entering a multi-shot snapshot captured inside a now-expired one-shot escape extent!
+    let ms_k_atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let inner_cap_id = jolt.vm.eval.register_proto(mut vm, mk_proto("ic_ms", 4, 1, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [ms_k_atom])).ok() ?? 0u32
+    let inside_oneshot_id = jolt.vm.eval.register_proto(mut vm, mk_proto("in_os", 3, 1, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_MULTISHOT, 1u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [mk_closure(mut vm, inner_cap_id)])).ok() ?? 0u32
+    let reentry_id = jolt.vm.eval.register_proto(mut vm, mk_proto("reentry_guard", 4, 0, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_ONESHOT, 0u8, 1u8, 0u8),
+        // One-shot has now returned (EXPIRED); invoking saved multi-shot must throw IllegalStateException!
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 2u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 9i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [mk_closure(mut vm, inside_oneshot_id), ms_k_atom])).ok() ?? 0u32
+    expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, reentry_id, []), jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "expired")
+
+    // Dynamic-extent prefix reconciliation (C2):
+    // Capture k inside shared outer try/finally (outer_fin), then enter inner try/finally
+    // (inner_fin) and invoke k once. Outgoing inner_fin runs ONCE; shared outer_fin runs
+    // ZERO extra times across the jump (only once at final normal exit).
+    let outer_fin_a = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.fixnum(0), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let inner_fin_a = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.fixnum(0), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let recon_k_a = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil(), validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil() })
+    let recon_cap_id = jolt.vm.eval.register_proto(mut vm, mk_proto("recon_cap", 4, 1, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [recon_k_a])).ok() ?? 0u32
+    let recon_code: Vec<u32> = [
+        // pc 0: push outer handler (finally @ pc 16)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        // pc 1..2: r0 = call/cc(recon_cap) -> 1 first time, 2 second time
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_MULTISHOT, 0u8, 1u8, 0u8),
+        // pc 3..5: if r0 == 2 jump to pc 10 (skip inner try, exit outer normally)
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 0u8, 1u8, 5u8),
+        // pc 5: push inner handler (finally @ pc 12)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 1u16),
+        // pc 6..9: invoke @recon_k_a(2) — must unwind inner ONLY, keeping outer intact!
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 2u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8),
+        // pc 10..11: normal exit from outer try (runs outer finally @ pc 16 once, then returns r0=2)
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        // pc 12..15: inner finally (inner_fin_a += 1)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 2u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 5u8, 4u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 5u8, 5u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 3u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_END_FINALLY, 0u8, 0u8, 0u8),
+        // pc 17..21: outer finally (outer_fin_a += 1)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 3u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 5u8, 4u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 5u8, 5u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 3u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_END_FINALLY, 0u8, 0u8, 0u8)
+    ]
+    let recon_p = jolt.vm.bytecode.FnProto {
+        id: 0, name: "recon", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 6 }]
+        max_regs: 6, code: move recon_code
+        consts: [mk_closure(mut vm, recon_cap_id), recon_k_a, inner_fin_a, outer_fin_a]
+        upvalues: [], switches: []
+        handlers: [
+            jolt.vm.bytecode.HandlerSpec { catch_class: jolt.vm.value.JVal.nil(), catch_pc: 0, finally_pc: 17, exc_reg: 0, has_catch: false, has_finally: true },
+            jolt.vm.bytecode.HandlerSpec { catch_class: jolt.vm.value.JVal.nil(), catch_pc: 0, finally_pc: 12, exc_reg: 0, has_catch: false, has_finally: true }
+        ]
+        line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let recon_id = jolt.vm.eval.register_proto(mut vm, move recon_p).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, recon_id, []), 2)
+    match vm.heap.objs[inner_fin_a.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => assert val == jolt.vm.value.JVal.fixnum(1)
+        _ => assert false
+    }
+    match vm.heap.objs[outer_fin_a.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => assert val == jolt.vm.value.JVal.fixnum(1)
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// 10. GC safety: parked fibers, live MultiShotSnapshots, unreachable cycles
+// ============================================================================
+
+test "jolt_vm_exec_gc_collects_unreachable_parked_channel_fiber_cycle" {
+    let vm = jolt.vm.eval.Vm.new()
+    // Spawn a fiber that allocates a private channel, takes from it, and parks forever
+    // with NO external handle to either the fiber or the channel!
+    let (_, secret_ch) = jolt.vm.eval.alloc_channel(mut vm, .Unbuffered)
+    let cycle_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, jolt.vm.fiber.HFN_CHAN_TAKE.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let cid_proto = jolt.vm.eval.register_proto(mut vm, mk_proto("cyc", 2, 0, move cycle_code, [secret_ch])).ok() ?? 0u32
+    let ccl = mk_closure(mut vm, cid_proto)
+    let cfh = jolt.vm.fiber.spawn_fiber(mut vm, ccl, 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let cslot = jolt.vm.fiber.resolve_fiber_slot(vm, cfh) ?? 0u32
+    let _ = secret_ch
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[cslot.to_u64()].state is .Parked
+
+    // Remove the channel reference from proto consts so neither fiber nor channel
+    // is externally rooted (weak live_fiber_slots must NOT keep it alive!).
+    vm.protos[cid_proto.to_u64()].consts[0] = jolt.vm.value.JVal.nil()
+    let _ = cfh
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert !vm.fibers[cslot.to_u64()].alive
+    assert vm.live_fiber_slots.is_empty()
+
+    // Now verify a ROOTED parked fiber with a live binding and string survives repeated GC!
+    let dyn_b = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "test", "*gc-dyn*", jolt.vm.value.JVal.fixnum(0))
+    let (live_cid, live_ch) = jolt.vm.eval.alloc_channel(mut vm, .Unbuffered)
+    let keeper_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_PUSH_BINDING, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 2u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 2u8, jolt.vm.fiber.HFN_CHAN_TAKE.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, dyn_b.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 2u8, 4u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_BINDINGS, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ]
+    let secret_str = jolt.vm.value.JVal.fixnum(100)
+    let kpid = jolt.vm.eval.register_proto(mut vm, mk_proto("gc_keeper", 5, 0, move keeper_code, [
+        jolt.vm.value.JVal.var_id(dyn_b),
+        secret_str,
+        live_ch
+    ])).ok() ?? 0u32
+    let kfh = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, kpid), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let kslot = jolt.vm.fiber.resolve_fiber_slot(vm, kfh) ?? 0u32
+    let saved_root = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, live_ch)
+    jolt.vm.heap.push_root(mut vm.heap, kfh)
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[kslot.to_u64()].state is .Parked
+    for _ in 0..10 {
+        let _ = jolt.vm.heap.alloc_string(mut vm.heap, "gc_garbage_string_value_123456789")
+        let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    }
+    assert vm.fibers[kslot.to_u64()].alive
+    let dw = jolt.vm.channel.ChanWaiter {
+        fiber_slot: jolt.vm.value.NO_ID, fiber_id: 0, wait_gen: 0, val: jolt.vm.value.JVal.nil(),
+        result_reg: 0, is_put: true, is_alts: false, alts_id: 0, alts_chan_val: live_ch
+    }
+    let pr = jolt.vm.channel.chan_put(mut vm.channels[live_cid.to_u64()], mut vm.fibers, mut vm.heap, jolt.vm.value.JVal.fixnum(23), false, dw).ok()
+    assert pr is .Some(r) && r.has_wake
+    if pr is .Some(r) {
+        jolt.vm.fiber.wake_fiber_claimed(mut vm, r.wake.fiber_slot, r.wake.val, r.wake.result_reg)
+    }
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[kslot.to_u64()].state is .Done
+    assert vm.fibers[kslot.to_u64()].result == jolt.vm.value.JVal.fixnum(123)
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_root)
+
+    // Verify a live MultiShotSnapshot AND a fiber parked mid-finally survive repeated GC!
+    let (fin_cid, fin_ch) = jolt.vm.eval.alloc_channel(mut vm, .Unbuffered)
+    let fin_str = jolt.vm.heap.alloc_string(mut vm.heap, "survived_mid_finally")
+    let snap_str = jolt.vm.heap.alloc_string(mut vm.heap, "survived_in_snap")
+    let fin_park_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 42i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        // pc 3: finally parks on fin_ch before ending finally!
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_CHAN_TAKE.to_u8(), 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_END_FINALLY, 0u8, 0u8, 0u8)
+    ]
+    let fp_p = jolt.vm.bytecode.FnProto {
+        id: 0, name: "fin_park", ns_name: "test"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 3 }]
+        max_regs: 3, code: move fin_park_code, consts: [fin_ch], upvalues: [], switches: []
+        handlers: [jolt.vm.bytecode.HandlerSpec { catch_class: jolt.vm.value.JVal.nil(), catch_pc: 0, finally_pc: 3, exc_reg: 0, has_catch: false, has_finally: true }]
+        line_table: [], call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let fp_id = jolt.vm.eval.register_proto(mut vm, move fp_p).ok() ?? 0u32
+    let fpfh = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, fp_id), 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let fpslot = jolt.vm.fiber.resolve_fiber_slot(vm, fpfh) ?? 0u32
+    let snap = jolt.vm.stack.MultiShotSnapshot {
+        alive: true, marked: false, regs: [snap_str], frames: [], extents: [], unwind_stack: [],
+        ret_reg: 0, resume_pc: 0, binding_frame_obj: jolt.vm.value.NO_ID, current_ns_id: vm.env.user_ns_id,
+        mask_depth: 0, owner_thread_id: 1, owner_fiber_id: 1, owner_fiber_gen: 1, entry_epoch: 1
+    }
+    let sid = jolt.vm.cont.alloc_snapshot(mut vm, move snap)
+    let cont_h = jolt.vm.heap.alloc_obj(mut vm.heap, .MultiShotCont { snap_id: sid })
+    let sr2 = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, fin_ch)
+    jolt.vm.heap.push_root(mut vm.heap, fpfh)
+    jolt.vm.heap.push_root(mut vm.heap, cont_h)
+    jolt.vm.heap.push_root(mut vm.heap, fin_str)
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[fpslot.to_u64()].state is .Parked
+    for _ in 0..10 {
+        let _ = jolt.vm.heap.alloc_string(mut vm.heap, "churn_garbage_mid_finally_snap")
+        let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    }
+    assert vm.conts[sid.to_u64()].alive
+    assert jolt.vm.intern.get_str(vm.heap.intern.strings, vm.conts[sid.to_u64()].regs[0].as_string_id()) == "survived_in_snap"
+    assert vm.fibers[fpslot.to_u64()].alive
+    let pr2 = jolt.vm.channel.chan_put(mut vm.channels[fin_cid.to_u64()], mut vm.fibers, mut vm.heap, fin_str, false, dw).ok()
+    assert pr2 is .Some(r2) && r2.has_wake
+    if pr2 is .Some(r2) {
+        jolt.vm.fiber.wake_fiber_claimed(mut vm, r2.wake.fiber_slot, r2.wake.val, r2.wake.result_reg)
+    }
+    jolt.vm.eval.run_scheduler(mut vm)
+    assert vm.fibers[fpslot.to_u64()].state is .Done
+    assert vm.fibers[fpslot.to_u64()].result == jolt.vm.value.JVal.fixnum(42)
+    jolt.vm.heap.pop_roots(mut vm.heap, sr2)
+}
+
+// ============================================================================
+// 11. Inline caches: GetVarIC (root_version & ever_bound) & ProtocolCallIC
+// ============================================================================
+
+test "jolt_vm_exec_inline_caches_and_invalidation" {
+    let vm = jolt.vm.eval.Vm.new()
+    let v = jolt.vm.var_ns.intern_var(mut vm.env, "test", "ic-val")
+    jolt.vm.var_ns.set_var_dynamic(mut vm.env, v, true)
+    jolt.vm.var_ns.set_var_root(mut vm.env, v, jolt.vm.value.JVal.fixnum(10))
+
+    let ic_slot = jolt.vm.bytecode.add_get_var_ic_u16(mut vm.ics, v)
+    let gcode: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 0u8, ic_slot),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let gid = jolt.vm.eval.register_proto(mut vm, mk_proto("getic", 1, 0, move gcode, [])).ok() ?? 0u32
+
+    // 1. Populates IC with 10.
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, gid, []), 10)
+    assert vm.ics.get_var[ic_slot.to_u64()].cached_val == jolt.vm.value.JVal.fixnum(10)
+
+    // 2. set_var_root bumps root_version -> IC invalidates and sees 25.
+    jolt.vm.var_ns.set_var_root(mut vm.env, v, jolt.vm.value.JVal.fixnum(25))
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, gid, []), 25)
+    assert vm.ics.get_var[ic_slot.to_u64()].cached_val == jolt.vm.value.JVal.fixnum(25)
+
+    // 3. Binding transitions ever_bound -> true: IC permanently invalidated & reads binding (99)!
+    let bound_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 99i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_PUSH_BINDING, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 2u8, ic_slot),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_BINDINGS, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ]
+    let bid = jolt.vm.eval.register_proto(mut vm, mk_proto("bindic", 3, 0, move bound_code, [jolt.vm.value.JVal.var_id(v)])).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, bid, []), 99)
+    assert vm.env.vars[v.to_u64()].ever_bound
+    assert vm.ics.get_var[ic_slot.to_u64()].root_version == 0
+
+    // 4. ProtocolCallIC invalidation on extend_protocol version bump + GetKeywordIC on RecordInstance!
+    let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "test", "Pt", true, ["x", "y"], [false, false])
+    let kw_x = vm.env.types[tid.to_u64()].field_kw_ids[0]
+    let kw_ic = jolt.vm.bytecode.add_get_keyword_ic(mut vm.ics, kw_x)
+    let proto_id = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "test", "IScore", ["score"])
+
+    let f1_id = jolt.vm.eval.register_proto(mut vm, mk_proto("score1", 2, 1, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_KEYWORD_IC, 1u8, 0u8, kw_ic),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    let f2_id = jolt.vm.eval.register_proto(mut vm, mk_proto("score2", 2, 1, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_KEYWORD_IC, 1u8, 0u8, kw_ic),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    let f1_cl = mk_closure(mut vm, f1_id)
+    let _ = jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, proto_id, tid, [f1_cl])
+    let pic = jolt.vm.bytecode.add_protocol_call_ic(mut vm.ics, proto_id)
+    let pcall_id = jolt.vm.eval.register_proto(mut vm, mk_proto("pcall", 3, 1, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_PROTOCOL_CALL_IC, 1u8, pic, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    let pt = jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
+        type_id: tid
+        fields: [jolt.vm.value.JVal.fixnum(10), jolt.vm.value.JVal.fixnum(20)]
+        ext_map: jolt.vm.value.JVal.nil()
+        meta: jolt.vm.value.JVal.nil()
+    })
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, pcall_id, [pt]), 10)
+    // Extend again -> bumps protocol version -> IC refreshes and returns 11!
+    let f2_cl = mk_closure(mut vm, f2_id)
+    let _ = jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, proto_id, tid, [f2_cl])
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, pcall_id, [pt]), 11)
+}

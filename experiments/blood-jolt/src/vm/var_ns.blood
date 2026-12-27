@@ -1,0 +1,470 @@
+namespace jolt.vm.var_ns
+
+// Namespaces, Vars (H1 monotonic ever_bound + H8 metadata + H11 root_version),
+// TypeDefs, Protocol registry, and well-known JVM exception class hierarchy.
+
+pub const CLASS_OBJECT: u32 = 0
+pub const CLASS_THROWABLE: u32 = 1
+pub const CLASS_EXCEPTION: u32 = 2
+pub const CLASS_RUNTIME_EXCEPTION: u32 = 3
+pub const CLASS_ILLEGAL_STATE: u32 = 4
+pub const CLASS_ILLEGAL_ARGUMENT: u32 = 5
+pub const CLASS_ARITHMETIC: u32 = 6
+pub const CLASS_CLASS_CAST: u32 = 7
+pub const CLASS_INDEX_OUT_OF_BOUNDS: u32 = 8
+pub const CLASS_ARITY: u32 = 9
+pub const CLASS_EXCEPTION_INFO: u32 = 10
+pub const CLASS_ASSERTION_ERROR: u32 = 11
+pub const CLASS_ERROR: u32 = 12
+pub const CLASS_INTERRUPTED: u32 = 13
+pub const CLASS_USER_BASE: u32 = 64
+
+pub fn class_name(class_id: u32) -> str {
+    match class_id {
+        CLASS_OBJECT => "java.lang.Object"
+        CLASS_THROWABLE => "java.lang.Throwable"
+        CLASS_EXCEPTION => "java.lang.Exception"
+        CLASS_RUNTIME_EXCEPTION => "java.lang.RuntimeException"
+        CLASS_ILLEGAL_STATE => "java.lang.IllegalStateException"
+        CLASS_ILLEGAL_ARGUMENT => "java.lang.IllegalArgumentException"
+        CLASS_ARITHMETIC => "java.lang.ArithmeticException"
+        CLASS_CLASS_CAST => "java.lang.ClassCastException"
+        CLASS_INDEX_OUT_OF_BOUNDS => "java.lang.IndexOutOfBoundsException"
+        CLASS_ARITY => "clojure.lang.ArityException"
+        CLASS_EXCEPTION_INFO => "clojure.lang.ExceptionInfo"
+        CLASS_ASSERTION_ERROR => "java.lang.AssertionError"
+        CLASS_ERROR => "java.lang.Error"
+        CLASS_INTERRUPTED => "java.lang.InterruptedException"
+        _ => "user.Type_$class_id"
+    }
+}
+
+pub fn class_is_subclass(actual: u32, target: u32) -> bool {
+    if actual == target || target == CLASS_OBJECT {
+        return true
+    }
+    if target == CLASS_THROWABLE {
+        return actual == CLASS_THROWABLE
+            || actual == CLASS_EXCEPTION
+            || actual == CLASS_RUNTIME_EXCEPTION
+            || actual == CLASS_ILLEGAL_STATE
+            || actual == CLASS_ILLEGAL_ARGUMENT
+            || actual == CLASS_ARITHMETIC
+            || actual == CLASS_CLASS_CAST
+            || actual == CLASS_INDEX_OUT_OF_BOUNDS
+            || actual == CLASS_ARITY
+            || actual == CLASS_EXCEPTION_INFO
+            || actual == CLASS_ASSERTION_ERROR
+            || actual == CLASS_ERROR
+            || actual == CLASS_INTERRUPTED
+    }
+    if target == CLASS_EXCEPTION {
+        return actual == CLASS_EXCEPTION
+            || actual == CLASS_RUNTIME_EXCEPTION
+            || actual == CLASS_ILLEGAL_STATE
+            || actual == CLASS_ILLEGAL_ARGUMENT
+            || actual == CLASS_ARITHMETIC
+            || actual == CLASS_CLASS_CAST
+            || actual == CLASS_INDEX_OUT_OF_BOUNDS
+            || actual == CLASS_ARITY
+            || actual == CLASS_EXCEPTION_INFO
+            || actual == CLASS_INTERRUPTED
+    }
+    if target == CLASS_RUNTIME_EXCEPTION {
+        return actual == CLASS_RUNTIME_EXCEPTION
+            || actual == CLASS_ILLEGAL_STATE
+            || actual == CLASS_ILLEGAL_ARGUMENT
+            || actual == CLASS_ARITHMETIC
+            || actual == CLASS_CLASS_CAST
+            || actual == CLASS_INDEX_OUT_OF_BOUNDS
+            || actual == CLASS_ARITY
+            || actual == CLASS_EXCEPTION_INFO
+    }
+    if target == CLASS_ERROR {
+        return actual == CLASS_ERROR || actual == CLASS_ASSERTION_ERROR
+    }
+    false
+}
+
+pub struct VarCell {
+    pub id: u32
+    pub ns_id: u32
+    pub ns_name: str
+    pub name: str
+    pub root: jolt.vm.value.JVal
+    pub root_version: u64
+    // H1: monotonic process-wide flag. Set true BEFORE publishing any BindingFrame
+    // referencing this Var; NEVER cleared!
+    pub ever_bound: bool
+    pub is_dynamic: bool
+    pub is_macro: bool
+    pub is_private: bool
+    pub is_bound: bool
+    pub meta: jolt.vm.value.JVal
+    pub validator: jolt.vm.value.JVal
+    pub watches: jolt.vm.value.JVal
+}
+
+pub struct Namespace {
+    pub id: u32
+    pub name: str
+    pub mappings: Map<str, u32>
+    pub aliases: Map<str, u32>
+    pub imports: Map<str, u32>
+    pub refers: Map<str, u32>
+    pub meta: jolt.vm.value.JVal
+}
+
+pub struct TypeDef {
+    pub id: u32
+    pub name: str
+    pub ns_name: str
+    pub is_record: bool
+    pub fields: Vec<str>
+    pub field_kw_ids: Vec<u32>
+    pub mutable_fields: Vec<bool>
+    pub class_id: u32
+    pub proto_impls: Map<u32, Vec<jolt.vm.value.JVal>>
+}
+
+pub struct VmEnv {
+    pub vars: Vec<VarCell>
+    pub namespaces: Vec<Namespace>
+    pub ns_by_name: Map<str, u32>
+    pub types: Vec<TypeDef>
+    pub type_by_name: Map<str, u32>
+    pub protocols: Vec<u32>
+    pub multimethods: Vec<u32>
+    pub protocol_version: u64
+    pub multimethod_version: u64
+    pub core_ns_id: u32
+    pub user_ns_id: u32
+    pub txn_var_id: u32
+    pub ns_var_id: u32
+}
+
+pub fn VmEnv.new(mut heap: jolt.vm.heap.Heap) -> VmEnv {
+    let env = VmEnv {
+        vars: []
+        namespaces: []
+        ns_by_name: Map.new()
+        types: []
+        type_by_name: Map.new()
+        protocols: []
+        multimethods: []
+        protocol_version: 1
+        multimethod_version: 1
+        core_ns_id: 0
+        user_ns_id: 0
+        txn_var_id: jolt.vm.value.NO_ID
+        ns_var_id: jolt.vm.value.NO_ID
+    }
+    let core_id = intern_ns(mut env, "clojure.core")
+    let user_id = intern_ns(mut env, "user")
+    env.core_ns_id = core_id
+    env.user_ns_id = user_id
+    let txn_id = intern_var(mut env, "clojure.core", "*txn*")
+    set_var_dynamic(mut env, txn_id, true)
+    set_var_root(mut env, txn_id, jolt.vm.value.JVal.nil())
+    env.txn_var_id = txn_id
+    let ns_id = intern_var(mut env, "clojure.core", "*ns*")
+    set_var_dynamic(mut env, ns_id, true)
+    let user_str = jolt.vm.heap.alloc_string(mut heap, "user")
+    set_var_root(mut env, ns_id, user_str)
+    env.ns_var_id = ns_id
+    move env
+}
+
+pub fn intern_ns(mut env: VmEnv, name: str) -> u32 {
+    if env.ns_by_name.get_view(name) is .Some(id) {
+        return id.to_owned()
+    }
+    let id = env.namespaces.len().to_u32()
+    assert id != jolt.vm.value.NO_ID
+    env.namespaces.push(Namespace {
+        id
+        name: name.clone()
+        mappings: Map.new()
+        aliases: Map.new()
+        imports: Map.new()
+        refers: Map.new()
+        meta: jolt.vm.value.JVal.nil()
+    })
+    env.ns_by_name.insert(name.clone(), id)
+    id
+}
+
+pub fn find_ns(env: VmEnv, name: str) -> Option<u32> {
+    if env.ns_by_name.get_view(name) is .Some(id) {
+        .Some(id.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn intern_var(mut env: VmEnv, ns_name: str, name: str) -> u32 {
+    let ns_id = intern_ns(mut env, ns_name)
+    let ns_u = ns_id.to_u64()
+    if env.namespaces[ns_u].mappings.get_view(name) is .Some(vid) {
+        return vid.to_owned()
+    }
+    let id = env.vars.len().to_u32()
+    assert id != jolt.vm.value.NO_ID
+    let nil_v = jolt.vm.value.JVal.nil()
+    env.vars.push(VarCell {
+        id
+        ns_id
+        ns_name: ns_name.clone()
+        name: name.clone()
+        root: jolt.vm.value.JVal.unbound()
+        root_version: 1
+        ever_bound: false
+        is_dynamic: false
+        is_macro: false
+        is_private: false
+        is_bound: false
+        meta: nil_v
+        validator: nil_v
+        watches: nil_v
+    })
+    env.namespaces[ns_u].mappings.insert(name.clone(), id)
+    id
+}
+
+pub fn intern_dyn_var(mut env: VmEnv, ns_name: str, name: str, root: jolt.vm.value.JVal) -> u32 {
+    let id = intern_var(mut env, ns_name, name)
+    set_var_dynamic(mut env, id, true)
+    set_var_root(mut env, id, root)
+    id
+}
+
+pub fn find_var(env: VmEnv, ns_name: str, name: str) -> Option<u32> {
+    let .Some(ns_id) = find_ns(env, ns_name) else {
+        return .None
+    }
+    if env.namespaces[ns_id.to_u64()].mappings.get_view(name) is .Some(vid) {
+        .Some(vid.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn set_var_dynamic(mut env: VmEnv, var_id: u32, dynamic: bool) {
+    let u = var_id.to_u64()
+    assert u < env.vars.len()
+    env.vars[u].is_dynamic = dynamic
+}
+
+pub fn set_var_validator(mut env: VmEnv, var_id: u32, validator: jolt.vm.value.JVal) {
+    let u = var_id.to_u64()
+    assert u < env.vars.len()
+    env.vars[u].validator = validator
+}
+
+pub fn set_var_root(mut env: VmEnv, var_id: u32, val: jolt.vm.value.JVal) {
+    let u = var_id.to_u64()
+    assert u < env.vars.len()
+    env.vars[u].root = val
+    env.vars[u].is_bound = true
+    env.vars[u].root_version += 1
+}
+
+pub fn unbind_var_root(mut env: VmEnv, var_id: u32) {
+    let u = var_id.to_u64()
+    assert u < env.vars.len()
+    env.vars[u].root = jolt.vm.value.JVal.unbound()
+    env.vars[u].is_bound = false
+    env.vars[u].root_version += 1
+}
+
+pub fn mark_var_ever_bound(mut env: VmEnv, var_id: u32) {
+    let u = var_id.to_u64()
+    assert u < env.vars.len()
+    env.vars[u].ever_bound = true
+}
+
+pub fn var_root_version(env: VmEnv, var_id: u32) -> u64 {
+    let u = var_id.to_u64()
+    assert u < env.vars.len()
+    env.vars[u].root_version
+}
+
+pub fn define_type(
+    mut env: VmEnv,
+    mut heap: jolt.vm.heap.Heap,
+    ns_name: str,
+    name: str,
+    is_record: bool,
+    fields: [str],
+    mutable_fields: [bool]
+) -> u32 {
+    assert fields.len() == mutable_fields.len()
+    let id = env.types.len().to_u32()
+    assert id != jolt.vm.value.NO_ID
+    let owned_fields: Vec<str> = Vec.with_capacity(fields.len())
+    let kw_ids: Vec<u32> = Vec.with_capacity(fields.len())
+    let owned_mut: Vec<bool> = Vec.with_capacity(mutable_fields.len())
+    for i in 0..fields.len() {
+        owned_fields.push(fields[i].clone())
+        let kw_v = jolt.vm.heap.intern_keyword(mut heap, .None, fields[i])
+        kw_ids.push(kw_v.as_keyword_id())
+        owned_mut.push(mutable_fields[i])
+    }
+    let class_id = CLASS_USER_BASE + id
+    let full = "$ns_name/$name"
+    env.types.push(TypeDef {
+        id
+        name: name.clone()
+        ns_name: ns_name.clone()
+        is_record
+        fields: move owned_fields
+        field_kw_ids: move kw_ids
+        mutable_fields: move owned_mut
+        class_id
+        proto_impls: Map.new()
+    })
+    env.type_by_name.insert(move full, id)
+    id
+}
+
+pub fn define_protocol(
+    mut env: VmEnv,
+    mut heap: jolt.vm.heap.Heap,
+    ns_name: str,
+    name: str,
+    method_names: [str]
+) -> u32 {
+    let proto_id = env.protocols.len().to_u32()
+    assert proto_id != jolt.vm.value.NO_ID
+    let owned_names: Vec<str> = Vec.with_capacity(method_names.len())
+    for i in 0..method_names.len() {
+        owned_names.push(method_names[i].clone())
+    }
+    let obj_id = jolt.vm.heap.alloc_obj_id(mut heap, .Protocol {
+        id: proto_id
+        name: name.clone()
+        ns_name: ns_name.clone()
+        method_names: move owned_names
+        impls: Map.new()
+        version: 1
+    })
+    env.protocols.push(obj_id)
+    env.protocol_version += 1
+    proto_id
+}
+
+pub fn extend_protocol(
+    mut env: VmEnv,
+    mut heap: jolt.vm.heap.Heap,
+    proto_id: u32,
+    type_id: u32,
+    method_fns: [jolt.vm.value.JVal]
+) -> Result<(), str> {
+    let pu = proto_id.to_u64()
+    if pu >= env.protocols.len() {
+        return .Err("unknown protocol id $proto_id")
+    }
+    let obj_id = env.protocols[pu]
+    let ou = obj_id.to_u64()
+    let copied: Vec<jolt.vm.value.JVal> = Vec.with_capacity(method_fns.len())
+    for i in 0..method_fns.len() {
+        copied.push(method_fns[i])
+    }
+    let old = std.mem.replace(mut heap.objs[ou].obj, .Free)
+    heap.objs[ou].obj = match move old {
+        .Protocol { id, name, ns_name, method_names, impls, version } => {
+            impls.insert(type_id, move copied)
+            .Protocol {
+                id
+                name: move name
+                ns_name: move ns_name
+                method_names: move method_names
+                impls: move impls
+                version: version + 1
+            }
+        }
+        other => move other
+    }
+    let tu = type_id.to_u64()
+    if tu < env.types.len() {
+        let copied2: Vec<jolt.vm.value.JVal> = Vec.with_capacity(method_fns.len())
+        for i in 0..method_fns.len() {
+            copied2.push(method_fns[i])
+        }
+        env.types[tu].proto_impls.insert(proto_id, move copied2)
+    }
+    env.protocol_version += 1
+    .Ok(())
+}
+
+pub fn protocol_version_of(env: VmEnv, heap: jolt.vm.heap.Heap, proto_id: u32) -> u64 {
+    let pu = proto_id.to_u64()
+    if pu >= env.protocols.len() {
+        return 0
+    }
+    let ou = env.protocols[pu].to_u64()
+    if ou >= heap.objs.len() || !heap.objs[ou].alive {
+        return 0
+    }
+    match heap.objs[ou].obj {
+        .Protocol { version, .. } => version
+        _ => 0
+    }
+}
+
+pub fn lookup_protocol_method(
+    env: VmEnv,
+    heap: jolt.vm.heap.Heap,
+    proto_id: u32,
+    type_id: u32,
+    method_idx: u16
+) -> Option<jolt.vm.value.JVal> {
+    let pu = proto_id.to_u64()
+    if pu >= env.protocols.len() {
+        return .None
+    }
+    let ou = env.protocols[pu].to_u64()
+    if ou >= heap.objs.len() || !heap.objs[ou].alive {
+        return .None
+    }
+    match heap.objs[ou].obj {
+        .Protocol { impls, .. } => {
+            if impls.get_view(type_id) is .Some(fns) {
+                let mu = method_idx.to_u64()
+                if mu < fns.len() {
+                    return .Some(fns[mu])
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn type_id_of_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            match heap.objs[u].obj {
+                .RecordInstance { type_id, .. } => return type_id
+                .DeftypeInstance { type_id, .. } => return type_id
+                _ => return jolt.vm.value.NO_ID
+            }
+        }
+    }
+    jolt.vm.value.NO_ID
+}
+
+pub fn find_field_idx(env: VmEnv, type_id: u32, kw_id: u32) -> Option<u16> {
+    let tu = type_id.to_u64()
+    if tu >= env.types.len() {
+        return .None
+    }
+    let kws: [u32] = env.types[tu].field_kw_ids.view_of()
+    for i in 0..kws.len() {
+        if kws[i] == kw_id {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}

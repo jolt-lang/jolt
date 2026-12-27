@@ -1,0 +1,164 @@
+namespace jolt.vm.cont
+
+// One-shot escape continuations (C4, matching host/chez/continuations.ss) and
+// multi-shot Scheme call/cc snapshots (C2 + C3 + C4 + M4).
+
+pub fn is_escape_fn(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() {
+        return false
+    }
+    let u = v.as_obj_id().to_u64()
+    u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .EscapeToken { .. })
+}
+
+pub fn expire_escape_token(mut heap: jolt.vm.heap.Heap, token_obj: u32) {
+    if token_obj == jolt.vm.value.NO_ID {
+        return
+    }
+    let u = token_obj.to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return
+    }
+    if heap.objs[u].obj is .EscapeToken { extent_id, target_frame_idx, target_reg, owner_thread_id, owner_fiber_id, state } {
+        // Only transition LIVE -> EXPIRED; SPENT stays SPENT even if interrupted by throwing finally!
+        if state == jolt.vm.heap.ESCAPE_LIVE {
+            heap.objs[u].obj = .EscapeToken {
+                extent_id
+                target_frame_idx
+                target_reg
+                owner_thread_id
+                owner_fiber_id
+                state: jolt.vm.heap.ESCAPE_EXPIRED
+            }
+        }
+    }
+}
+
+pub fn spend_escape_token(mut heap: jolt.vm.heap.Heap, token_obj: u32) {
+    let u = token_obj.to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return
+    }
+    if heap.objs[u].obj is .EscapeToken { extent_id, target_frame_idx, target_reg, owner_thread_id, owner_fiber_id, .. } {
+        heap.objs[u].obj = .EscapeToken {
+            extent_id
+            target_frame_idx
+            target_reg
+            owner_thread_id
+            owner_fiber_id
+            state: jolt.vm.heap.ESCAPE_SPENT
+        }
+    }
+}
+
+pub fn escape_extent_is_active(f: jolt.vm.stack.Fiber, target_extent_id: u64) -> bool {
+    let i = f.extents.len()
+    while i > 0 {
+        i -= 1
+        if f.extents[i] is .EscapeMarker { extent_id, .. } {
+            if extent_id == target_extent_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Validate a one-shot escape invocation in the EXACT order pinned by
+// host/chez/continuations.ss:
+//   1. spent?  -> "already been invoked"
+//   2. owner?  -> "captured on another fiber/thread"
+//   3. live?   -> "no longer live"
+pub fn check_escape_invoke(
+    vm: jolt.vm.eval.Vm,
+    token_obj: u32,
+    cur_slot: u32
+) -> Result<(u64, u32, u16), str> {
+    let u = token_obj.to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive {
+        return .Err("jolt.continuations: this escape is no longer live — its call-cc already returned")
+    }
+    let (extent_id, target_frame_idx, target_reg, owner_thread_id, owner_fiber_id, state) = match vm.heap.objs[u].obj {
+        .EscapeToken { extent_id, target_frame_idx, target_reg, owner_thread_id, owner_fiber_id, state } => {
+            (extent_id, target_frame_idx, target_reg, owner_thread_id, owner_fiber_id, state)
+        }
+        _ => return .Err("jolt.continuations: not an escape continuation")
+    }
+    // 1. Spent first!
+    if state == jolt.vm.heap.ESCAPE_SPENT {
+        return .Err("jolt.continuations: this escape has already been invoked — an escape continuation is one-shot")
+    }
+    // 2. Ownership before live!
+    let su = cur_slot.to_u64()
+    if su >= vm.fibers.len() || !vm.fibers[su].alive {
+        return .Err("jolt.continuations: this escape was captured on another fiber — an escape continuation may only be invoked from the thread and fiber that captured it")
+    }
+    let cur_thread = vm.fibers[su].carrier_thread_id
+    let cur_fiber = vm.fibers[su].id
+    if owner_thread_id != cur_thread || owner_fiber_id != cur_fiber {
+        let kind = if owner_thread_id != cur_thread { "thread" } else { "fiber" }
+        return .Err("jolt.continuations: this escape was captured on another $kind — an escape continuation may only be invoked from the thread and fiber that captured it")
+    }
+    // 3. Live check!
+    if state != jolt.vm.heap.ESCAPE_LIVE || !escape_extent_is_active(vm.fibers[su], extent_id) {
+        return .Err("jolt.continuations: this escape is no longer live — its call-cc already returned")
+    }
+    .Ok((extent_id, target_frame_idx, target_reg))
+}
+
+pub fn alloc_snapshot(mut vm: jolt.vm.eval.Vm, move snap: jolt.vm.stack.MultiShotSnapshot) -> u32 {
+    if !vm.free_snap_ids.is_empty() {
+        let last = vm.free_snap_ids.len() - 1
+        let reused = vm.free_snap_ids[last]
+        vm.free_snap_ids.truncate(last)
+        vm.conts[reused.to_u64()] = move snap
+        reused
+    } else {
+        let id = vm.conts.len().to_u32()
+        assert id != jolt.vm.value.NO_ID
+        vm.conts.push(move snap)
+        id
+    }
+}
+
+pub fn check_multishot_invoke(
+    vm: jolt.vm.eval.Vm,
+    snap_id: u32,
+    cur_slot: u32
+) -> Result<u64, str> {
+    let sid = snap_id.to_u64()
+    if sid >= vm.conts.len() || !vm.conts[sid].alive {
+        return .Err("jolt.scheme/call-cc: continuation is no longer live")
+    }
+    let su = cur_slot.to_u64()
+    if su >= vm.fibers.len() || !vm.fibers[su].alive {
+        return .Err("jolt.scheme/call-cc: continuation invoked outside live fiber")
+    }
+    // Context validation: same carrier thread, fiber id, fiber gen, entry epoch.
+    if vm.conts[sid].owner_thread_id != vm.fibers[su].carrier_thread_id
+        || vm.conts[sid].owner_fiber_id != vm.fibers[su].id
+        || vm.conts[sid].owner_fiber_gen != vm.fibers[su].gen
+        || vm.conts[sid].entry_epoch != vm.fibers[su].entry_epoch
+    {
+        return .Err("jolt.scheme/call-cc: continuation cannot be invoked across fiber/thread/entry boundary")
+    }
+    // C4: refuse re-entry into any spent or expired one-shot EscapeMarker extent!
+    for i in 0..vm.conts[sid].extents.len() {
+        if vm.conts[sid].extents[i] is .EscapeMarker { token_obj, .. } {
+            let tu = token_obj.to_u64()
+            if tu >= vm.heap.objs.len() || !vm.heap.objs[tu].alive {
+                return .Err("jolt.scheme/call-cc: cannot re-enter expired one-shot escape extent")
+            }
+            match vm.heap.objs[tu].obj {
+                .EscapeToken { state, .. } => {
+                    if state != jolt.vm.heap.ESCAPE_LIVE {
+                        return .Err("jolt.scheme/call-cc: cannot re-enter spent or expired one-shot escape extent")
+                    }
+                }
+                _ => return .Err("jolt.scheme/call-cc: cannot re-enter invalid one-shot escape extent")
+            }
+        }
+    }
+    let prefix_len = jolt.vm.stack.common_extent_prefix_len(vm.fibers[su].extents, vm.conts[sid].extents)
+    .Ok(prefix_len)
+}
