@@ -41,6 +41,9 @@ pub enum PlanOp {
     Add { dst: u16, lhs: u16, rhs: u16 }
     Sub { dst: u16, lhs: u16, rhs: u16 }
     Mul { dst: u16, lhs: u16, rhs: u16 }
+    Quot { dst: u16, lhs: u16, rhs: u16 }
+    Rem { dst: u16, lhs: u16, rhs: u16 }
+    Mod { dst: u16, lhs: u16, rhs: u16 }
     UncheckedAdd { dst: u16, lhs: u16, rhs: u16 }
     UncheckedSub { dst: u16, lhs: u16, rhs: u16 }
     UncheckedMul { dst: u16, lhs: u16, rhs: u16 }
@@ -160,6 +163,9 @@ priv fn decode_inner_op(
         jolt.vm.bytecode.OP_ADD => .Ok(.Add { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_SUB => .Ok(.Sub { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_MUL => .Ok(.Mul { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_QUOT => .Ok(.Quot { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_REM => .Ok(.Rem { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_MOD => .Ok(.Mod { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_UNCHECKED_ADD => .Ok(.UncheckedAdd { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_UNCHECKED_SUB => .Ok(.UncheckedSub { dst: a, lhs: b, rhs: c })
         jolt.vm.bytecode.OP_UNCHECKED_MUL => .Ok(.UncheckedMul { dst: a, lhs: b, rhs: c })
