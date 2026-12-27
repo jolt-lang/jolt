@@ -16,6 +16,7 @@ pub struct ReadContext {
     pub current_ns: str
     pub aliases: Map<str, str>
     pub refers: Map<str, str>
+    pub excluded_core: Set<str>
     pub features: Vec<str>
     pub gensym_counter: u64
     pub data_readers: Map<str, str>
@@ -37,6 +38,7 @@ pub fn ReadContext.new() -> ReadContext {
         current_ns: "user"
         aliases: Map.new()
         refers: Map.new()
+        excluded_core: Set.new()
         features: ["jolt", "clj"]
         gensym_counter: 1
         data_readers: Map.new()
@@ -1425,6 +1427,25 @@ priv fn core_sym(mut heap: jolt.vm.heap.Heap, name: str) -> jolt.vm.value.JVal {
     make_symbol(mut heap, .Some("clojure.core"), name)
 }
 
+pub fn is_core_macro_name(name: str) -> bool {
+    match name {
+        "let" | "loop" | "fn" | "defn" | "defn-" | "defmacro" | "defonce"
+        | "defprotocol" | "defrecord" | "deftype" | "reify" | "extend-type" | "extend-protocol"
+        | "binding" | "when" | "when-not" | "when-let" | "when-some" | "when-first"
+        | "if-not" | "if-let" | "if-some" | "cond" | "condp" | "case" | "and" | "or"
+        | "->" | "->>" | "as->" | "cond->" | "cond->>" | "some->" | "some->>"
+        | "doto" | "dotimes" | "doseq" | "for" | "while"
+        | "with-open" | "with-out-str" | "with-in-str" | "with-redefs"
+        | "with-local-vars" | "with-precision" | "with-bindings" | "with-loading-context"
+        | "lazy-seq" | "lazy-cat" | "delay" | "future" | "dosync" | "sync" | "io!"
+        | "assert" | "comment" | "declare" | "letfn" | "ns" | "time" | "locking"
+        | "import" | "refer-clojure" | "defmulti" | "defmethod" | "memfn"
+        | "proxy" | "proxy-super" | "definline" | "definterface" | "defstruct"
+        | "amap" | "areduce" | "bound-fn" | "vswap!" | "gen-class" | "gen-interface" => true
+        _ => false
+    }
+}
+
 priv fn resolve_sq_symbol(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ReadContext,
@@ -1476,6 +1497,9 @@ priv fn resolve_sq_symbol(
             }
             if ctx.refers.get_view(name) is .Some(ref_ns) {
                 return make_symbol(mut heap, .Some(ref_ns.to_owned()), name)
+            }
+            if !ctx.excluded_core.contains(name) && is_core_macro_name(name) {
+                return make_symbol(mut heap, .Some("clojure.core"), name)
             }
             let cur_ns = if ctx.current_ns.is_empty() { "user" } else { ctx.current_ns }
             make_symbol(mut heap, .Some(cur_ns.clone()), name)
@@ -2126,11 +2150,33 @@ priv fn convert_node_into(
                 }
                 return
             }
+            let is_inst_lit = false
+            if tag_txt == "inst" && val.is_string() {
+                let raw_s = jolt.vm.intern.get_str(heap.intern.strings, val.as_string_id())
+                match jolt.rt.print_read.normalize_inst_rfc3339(raw_s) {
+                    .Ok(norm) => {
+                        val = jolt.vm.heap.alloc_string(mut heap, norm)
+                        is_inst_lit = true
+                    }
+                    .Err(emsg) => {
+                        diags.push(make_diag(ctx, "Unrecognized date/time syntax: $raw_s ($emsg)", span))
+                    }
+                }
+            }
             let (t_ns, t_name) = split_ns_name(move tag_txt)
             let t_sym = make_symbol(mut heap, t_ns, t_name)
             let tl_sym = make_symbol(mut heap, .None, "tagged-literal")
             let q_tag = wrap_quote(mut heap, t_sym)
-            if ctx.attach_source_meta {
+            if is_inst_lit {
+                let k_il = jolt.vm.heap.intern_keyword(mut heap, .Some("jolt"), "inst-literal")
+                let base_meta = if ctx.attach_source_meta {
+                    make_source_meta(mut heap, mut ctx, bytes, span)
+                } else {
+                    heap.empty_map_val
+                }
+                let imeta = jolt.vm.ops.map_assoc(mut heap, base_meta, k_il, jolt.vm.value.JVal.true_val()).ok() ?? base_meta
+                out.push(jolt.vm.ops.list_from_slice_with_meta(mut heap, [tl_sym, q_tag, val], imeta))
+            } else if ctx.attach_source_meta {
                 let sm = make_source_meta(mut heap, mut ctx, bytes, span)
                 out.push(jolt.vm.ops.list_from_slice_with_meta(mut heap, [tl_sym, q_tag, val], sm))
             } else {
@@ -2499,10 +2545,28 @@ priv fn syntax_quote_node(
                 let r_sym = make_symbol(mut heap, r_ns, r_name)
                 return .Some(jolt.vm.ops.list_from_slice(mut heap, [r_sym, val_sq]))
             }
+            let is_inst_lit = false
+            if tag_txt == "inst" && val_sq.is_string() {
+                let raw_s = jolt.vm.intern.get_str(heap.intern.strings, val_sq.as_string_id())
+                match jolt.rt.print_read.normalize_inst_rfc3339(raw_s) {
+                    .Ok(norm) => {
+                        val_sq = jolt.vm.heap.alloc_string(mut heap, norm)
+                        is_inst_lit = true
+                    }
+                    .Err(emsg) => {
+                        diags.push(make_diag(ctx, "Unrecognized date/time syntax: $raw_s ($emsg)", span))
+                    }
+                }
+            }
             let (t_ns, t_name) = split_ns_name(move tag_txt)
             let t_sym = make_symbol(mut heap, t_ns, t_name)
             let tl_sym = make_symbol(mut heap, .None, "tagged-literal")
             let q_tag = wrap_quote(mut heap, t_sym)
+            if is_inst_lit {
+                let k_il = jolt.vm.heap.intern_keyword(mut heap, .Some("jolt"), "inst-literal")
+                let imeta = jolt.vm.ops.map_assoc(mut heap, heap.empty_map_val, k_il, jolt.vm.value.JVal.true_val()).ok() ?? heap.empty_map_val
+                return .Some(jolt.vm.ops.list_from_slice_with_meta(mut heap, [tl_sym, q_tag, val_sq], imeta))
+            }
             .Some(jolt.vm.ops.list_from_slice(mut heap, [tl_sym, q_tag, val_sq]))
         }
     }

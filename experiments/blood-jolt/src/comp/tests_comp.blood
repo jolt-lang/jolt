@@ -56,8 +56,10 @@ priv fn val_to_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
             match heap.objs[u].obj {
                 .Long64(n) => return std.text.show(n)
                 .RawDouble { bits, .. } => return std.text.show(std.f64.from_bits(bits))
-                .JvmObj { kind: 1u32, payload_idx, .. } => {
-                    return jolt.vm.intern.get_str(heap.intern.strings, payload_idx)
+                .MutCell { val } => {
+                    if val.is_string() {
+                        return jolt.vm.intern.get_str(heap.intern.strings, val.as_string_id())
+                    }
                 }
                 _ => ()
             }
@@ -1357,4 +1359,170 @@ test "jolt_comp_phase6b1_defn_fn_case_methods_and_private" {
     let rp5 = jolt.comp.compiler.eval_source_with(mut vm, "rcp-b", "no-such-sym", "p5.clj", test_host_dispatch)
     let .Err(ep5) = rp5 else { assert false; return }
     assert ep5.message == "Unable to resolve symbol: no-such-sym in this context"
+}
+
+test "jolt_comp_phase6b3a_sq_macros_defmacro_interop_proxy" {
+    let vm = make_vm_bootstrapped()
+    let _ = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "clojure.core", "*txn*", jolt.vm.value.JVal.nil())
+    let _ = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "user", "*dvar*", jolt.vm.value.JVal.fixnum(1))
+
+    // 1. Syntax-quote core macros in a non-core namespace + :exclude / local shadow
+    let sq_src = """
+    (ns sq-mac-ns)
+    (defmacro mk-val [x]
+      `(let [v# ~x]
+         (when-not false
+           (binding [user/*dvar* v#]
+             user/*dvar*))))
+    (mk-val 42)
+    """
+    let r_sq = jolt.comp.compiler.eval_source_with(mut vm, "user", sq_src, "sq.clj", test_host_dispatch)
+    let .Ok(v_sq) = r_sq else { assert false; return }
+    assert jolt.vm.ops.as_i64_exact(vm.heap, v_sq) == .Some(42)
+
+    let shadow_src = """
+    (ns sq-shadow-ns (:refer-clojure :exclude [let]))
+    (def let 99)
+    `let
+    """
+    let r_sh = jolt.comp.compiler.eval_source_with(mut vm, "user", shadow_src, "sh.clj", test_host_dispatch)
+    let .Ok(v_sh) = r_sh else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, v_sh) == "sq-shadow-ns/let"
+
+    // 2. defmacro &form / &env calling convention + multi-arity + closure + var line/col meta
+    let dm_src = """
+    (defn list [& xs] xs)
+    (defn not= [a b] (not (= a b)))
+    (defmacro mq1 [a b] [(list 'quote &form) (list 'quote (keys &env)) a b])
+    (defmacro mma
+      ([x] (list 'quote [&form x]))
+      ([x y] (list 'quote [&form x y])))
+    (defmacro mcl [x] (let [f (fn [] &form)] (list 'quote (f))))
+    (defmacro ^{:line 999 :column 777} mmeta
+      "doc"
+      {:line 555 :column 444}
+      [x] x)
+    (let [outer 1]
+      [(:a (mq1 {:a 1} 2))
+       (count (let [z 2] (mq1 1 2)))
+       ((var mq1) '(mq1 1 2) nil 10 20)
+       (mma 1)
+       (mma 1 2)
+       (mcl #{1 2})
+       (let [mm (meta (var mmeta))] [(number? (:line mm)) (not= (:line mm) 555) (not= (:column mm) 444)])])
+    """
+    let r_dm = jolt.comp.compiler.eval_source_with(mut vm, "user", dm_src, "dm.clj", test_host_dispatch)
+    let .Ok(v_dm) = r_dm else { assert false; return }
+    let dm_items = jolt.comp.form.seq_items(vm.heap, v_dm)
+    assert dm_items.len() == 7
+    assert jolt.vm.ops.as_i64_exact(vm.heap, dm_items[1]) == .Some(4)
+    assert jolt.rt.print_read.pr_str(vm.heap, dm_items[2]) == "[(quote (mq1 1 2)) (quote nil) 10 20]"
+    assert jolt.rt.print_read.pr_str(vm.heap, dm_items[3]) == "[(mma 1) 1]"
+    assert jolt.rt.print_read.pr_str(vm.heap, dm_items[4]) == "[(mma 1 2) 1 2]"
+    assert jolt.rt.print_read.pr_str(vm.heap, dm_items[5]) == "(mcl #{1 2})"
+    assert jolt.rt.print_read.pr_str(vm.heap, dm_items[6]) == "[true true true]"
+
+    // 3. .-name with args as method call + munged field/method + missing field/method errors + NPE
+    let interop_src = """
+    (defprotocol IGo (-go [this x] [this]) (-val [this]))
+    (deftype DT [a-b ^{:unsynchronized-mutable true} m-f]
+      IGo
+      (-go [this x] (+ a-b x))
+      (-go [this] a-b)
+      (-val [this] m-f))
+    (let [o (->DT 10 20)]
+      [(.-go o 5)
+       (. o (-go))
+       (.-a-b o)
+       (.-a_b o)
+       (do (set! (.-m_f o) 99) (.-m-f o))
+       (try (.-missing o) (catch IllegalArgumentException e (ex-message e)))
+       (try (.missing o 1 2) (catch IllegalArgumentException e (ex-message e)))
+       (try (.-x nil) (catch NullPointerException e :npe))])
+    """
+    let r_io = jolt.comp.compiler.eval_source_with(mut vm, "user", interop_src, "io.clj", test_host_dispatch)
+    let .Ok(v_io) = r_io else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, v_io) == "[15 10 10 10 99 \"No matching field found: missing for class user.DT\" \"No matching method missing found taking 2 args for class user.DT\" :npe]"
+
+    // 4. while, io!, with-redefs (eager RHS & empty body), proxy (this + closure + multi-arity)
+    let ctrl_src = """
+    (def wr-a 1)
+    (def wr-b 2)
+    (let [a (atom 0)
+          wres (while (< (deref a) 3) (swap! a (fn [x] (+ x 1))))
+          io-ok (io! 7)
+          io-err (try (binding [clojure.core/*txn* true] (io! 7)) (catch IllegalStateException e (ex-message e)))
+          io-msg (try (binding [clojure.core/*txn* true] (io! "no-io" 7)) (catch IllegalStateException e (ex-message e)))
+          wr-eager (with-redefs [wr-a 10 wr-b wr-a] [wr-a wr-b])
+          wr-restored [wr-a wr-b]
+          wr-empty (with-redefs [wr-a 55])
+          k 100
+          p (proxy [java.lang.Object] []
+              (toString [] "px")
+              (calc ([x] (+ k x))
+                    ([x y] (+ (.calc this x) y))))]
+      [(deref a) wres io-ok io-err io-msg wr-eager wr-restored wr-empty (.toString p) (.calc p 5) (.calc p 5 6)])
+    """
+    let r_ct = jolt.comp.compiler.eval_source_with(mut vm, "user", ctrl_src, "ctrl.clj", test_host_dispatch)
+    let .Ok(v_ct) = r_ct else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, v_ct) == "[3 nil 7 \"I/O in transaction\" \"no-io\" [10 1] [1 2] nil \"px\" 105 111]"
+}
+
+test "jolt_comp_phase6b3a_prim_hints_and_recur" {
+    let vm = make_vm_bootstrapped()
+
+    // ^long and ^double param & return coercions + NPE vs CCE catch discrimination
+    let prim_src = """
+    (defn id [x] x)
+    (defn lp [^long x] x)
+    (defn dp [^double x] x)
+    (defn lr ^long [x] (id x))
+    (defn ^long lr2 [x] (id x))
+    (defn dr ^double [x] (id x))
+    (defn lrec ^long [^long x] (if (= x 0) x (recur (id 0.0))))
+    [(lp 3.9)
+     (lp ##NaN)
+     (lp 7/2)
+     (try (lp ##Inf) (catch IllegalArgumentException _ :iae))
+     (try (lp nil) (catch ClassCastException _ :cce) (catch NullPointerException _ :npe))
+     (try (lp "s") (catch NullPointerException _ :npe) (catch ClassCastException _ :cce))
+     (lr 18446744073709551616N)
+     (lr ##Inf)
+     (lr ##-Inf)
+     (lr ##NaN)
+     (lr2 18446744073709551616N)
+     (try (lr "x") (catch ClassCastException _ :cce))
+     (dp 3)
+     (dp 1/2)
+     (dr 10N)
+     (try (dp nil) (catch NullPointerException _ :npe))
+     (try (dp "s") (catch ClassCastException _ :cce))
+     (lrec 5)
+     (loop [x 0] (if (number? x) (recur :done) x))
+     (loop [x (< 1 2)] (if x (recur (< 2 1)) :ok))]
+    """
+    let r_pr = jolt.comp.compiler.eval_source_with(mut vm, "user", prim_src, "prim.clj", test_host_dispatch)
+    let .Ok(v_pr) = r_pr else { assert false; return }
+    assert jolt.rt.print_read.pr_str(vm.heap, v_pr) == "[3 0 3 :iae :npe :cce 0 9223372036854775807 -9223372036854775808 0 0 :cce 3.0 0.5 10.0 :npe :cce 0 :done :ok]"
+
+    // Compile-time primitive recur rejection with exact Clojure message
+    let bad1 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(fn [^long x] (recur 1.5))", "b1.clj", test_host_dispatch)
+    let .Err(e1) = bad1 else { assert false; return }
+    assert e1.message == " recur arg for primitive local: x is not matching primitive, had: double, needed: long"
+
+    let bad2 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(fn [^double x] (recur 1))", "b2.clj", test_host_dispatch)
+    let .Err(e2) = bad2 else { assert false; return }
+    assert e2.message == " recur arg for primitive local: x is not matching primitive, had: long, needed: double"
+
+    let bad3 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(fn [^long x] (recur \"a\"))", "b3.clj", test_host_dispatch)
+    let .Err(e3) = bad3 else { assert false; return }
+    assert e3.message == " recur arg for primitive local: x is not matching primitive, had: java.lang.String, needed: long"
+
+    let bad4 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(loop [x (< 1 2)] (if x (recur :no) :done))", "b4.clj", test_host_dispatch)
+    let .Err(e4) = bad4 else { assert false; return }
+    assert e4.message == " recur arg for primitive local: x is not matching primitive, had: clojure.lang.Keyword, needed: boolean"
+
+    let bad5 = jolt.comp.compiler.eval_source_with(mut vm, "user", "(loop [x (nil? 1)] (if x (recur false) :ok))", "b5.clj", test_host_dispatch)
+    let .Err(e5) = bad5 else { assert false; return }
+    assert e5.message == " recur arg for primitive local: x is not matching primitive, had: java.lang.Boolean, needed: boolean"
 }

@@ -608,7 +608,7 @@ test "jolt_rt_pr_regex_extra_types_and_edge_cases" {
         cause: nil_v
         stack_trace: nil_v
     })
-    assert jolt.rt.print_read.pr_str(heap, thr) == "#error {:class 3, :cause \"boom\"}"
+    assert jolt.rt.print_read.pr_str(heap, thr) == "#error {\n :cause \"boom\"\n :via [ {:type java.lang.RuntimeException :message \"boom\" :at nil}]\n :trace []}"
     assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.var_id(5)) == "#'var/5"
     assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.class_id(2)) == "#object[java.lang.Class 2]"
     assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.host_fn_id(4)) == "#object[jolt.HostFn 4]"
@@ -777,4 +777,124 @@ test "jolt_rt_pr_regex_phase6b1_unicode_properties" {
     assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "\\R", "\r\n"))) == "\"\\r\\n\""
     assert jolt.rt.regex.re_compile(mut cache, "[\\b]").is_err()
     assert jolt.rt.regex.re_compile(mut cache, "[\\R]").is_err()
+}
+
+test "jolt_rt_pr_regex_phase6b3a_print_and_formatter" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let k_a = jolt.vm.heap.intern_keyword(mut heap, .None, "a")
+    let data_m = jolt.vm.ops.map_assoc(mut heap, heap.empty_map_val, k_a, jolt.vm.value.JVal.fixnum(1)).ok() ?? heap.empty_map_val
+    let s_boom = jolt.vm.heap.alloc_string(mut heap, "boom")
+    let s_empty = jolt.vm.heap.alloc_string(mut heap, "")
+    let s_inner = jolt.vm.heap.alloc_string(mut heap, "inner")
+
+    // Throwable / ExceptionInfo printing
+    let exi = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION_INFO, message: s_boom, data: data_m, cause: nil_v, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.pr_str(heap, exi) == "#error {\n :cause \"boom\"\n :data {:a 1}\n :via [ {:type clojure.lang.ExceptionInfo :message \"boom\" :data {:a 1} :at nil}]\n :trace []}"
+    assert jolt.rt.print_read.print_str(heap, exi) == "#error {\n :cause boom\n :data {:a 1}\n :via [ {:type clojure.lang.ExceptionInfo :message boom :data {:a 1} :at nil}]\n :trace []}"
+    assert jolt.rt.print_read.str_val(heap, exi) == "clojure.lang.ExceptionInfo: boom {:a 1}"
+
+    let exi_nil_data = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION_INFO, message: s_boom, data: nil_v, cause: nil_v, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.str_val(heap, exi_nil_data) == "clojure.lang.ExceptionInfo: boom {}"
+
+    let exi_nil_msg = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION_INFO, message: nil_v, data: data_m, cause: nil_v, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.str_val(heap, exi_nil_msg) == "clojure.lang.ExceptionInfo {:a 1}"
+
+    let exc_inner = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION, message: s_inner, data: nil_v, cause: nil_v, stack_trace: nil_v
+    })
+    let exi_chain = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION_INFO, message: s_boom, data: data_m, cause: exc_inner, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.pr_str(heap, exi_chain) == "#error {\n :cause \"inner\"\n :data {:a 1}\n :via [ {:type clojure.lang.ExceptionInfo :message \"boom\" :data {:a 1} :at nil}  {:type java.lang.Exception :message \"inner\" :at nil}]\n :trace []}"
+
+    let exc_empty = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION, message: s_empty, data: nil_v, cause: nil_v, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.str_val(heap, exc_empty) == "java.lang.Exception: "
+    let exc_nil = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION, message: nil_v, data: nil_v, cause: nil_v, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.str_val(heap, exc_nil) == "java.lang.Exception"
+
+    // IDeref printing + non-recursive str_val (including self-cycle)
+    let vol = jolt.vm.heap.alloc_obj(mut heap, .Volatile { val: jolt.vm.value.JVal.fixnum(1) })
+    assert jolt.rt.print_read.pr_str(heap, vol).contains("{:status :ready, :val 1}")
+    assert jolt.rt.print_read.str_val(heap, vol).starts_with("clojure.lang.Volatile@")
+
+    let prom = jolt.vm.heap.alloc_obj(mut heap, .Promise { val: nil_v, realized: false, waiters: [] })
+    assert jolt.rt.print_read.pr_str(heap, prom).starts_with("#object[clojure.core$$promise$$reify__1 0x")
+    assert jolt.rt.print_read.str_val(heap, prom).starts_with("clojure.core$$promise$$reify__1@")
+
+    let cyc_oid = jolt.vm.heap.alloc_obj_id(mut heap, .Atom {
+        val: nil_v, meta: nil_v, validator: nil_v, watches: nil_v
+    })
+    let cyc = jolt.vm.value.JVal.obj_id(cyc_oid)
+    heap.objs[cyc_oid.to_u64()].obj = .Atom { val: cyc, meta: nil_v, validator: nil_v, watches: nil_v }
+    assert jolt.rt.print_read.str_val(heap, cyc).starts_with("clojure.lang.Atom@")
+
+    let dly = jolt.vm.heap.alloc_obj(mut heap, .Delay { fn_val: nil_v, val: nil_v, err: nil_v, realized: false })
+    assert jolt.rt.print_read.str_val(heap, dly).starts_with("clojure.lang.Delay@")
+    let red = jolt.vm.heap.alloc_obj(mut heap, .Reduced(jolt.vm.value.JVal.fixnum(5)))
+    assert jolt.rt.print_read.str_val(heap, red).starts_with("clojure.lang.Reduced@")
+
+    // #inst RFC3339 normalization and epoch-ms formatting
+    assert must_ok_str(jolt.rt.print_read.normalize_inst_rfc3339("1939")) == "1939-01-01T00:00:00.000-00:00"
+    assert must_ok_str(jolt.rt.print_read.normalize_inst_rfc3339("1970-01-01")) == "1970-01-01T00:00:00.000-00:00"
+    assert must_ok_str(jolt.rt.print_read.normalize_inst_rfc3339("2020-05-06T12:34:56.789+02:00")) == "2020-05-06T10:34:56.789-00:00"
+    assert must_ok_str(jolt.rt.print_read.normalize_inst_rfc3339("2020-05-06T12:34:56.1-00:00")) == "2020-05-06T12:34:56.100-00:00"
+    assert must_ok_str(jolt.rt.print_read.normalize_inst_rfc3339("2020-05-06T12:34:56Z")) == "2020-05-06T12:34:56.000-00:00"
+    assert jolt.rt.print_read.format_epoch_ms_inst(0) == "#inst \"1970-01-01T00:00:00.000-00:00\""
+
+    // Formatter #8882 check order
+    let one = jolt.vm.value.JVal.fixnum(1)
+    let f15 = jolt.vm.ops.make_double(mut heap, 1.5)
+    let sx = jolt.vm.heap.alloc_string(mut heap, "x")
+    let order_cases: [(str, str)] = [
+        ("%+%", "IllegalFormatFlagsException"),
+        ("%#.2d", "IllegalFormatPrecisionException"),
+        ("%-#d", "MissingFormatWidthException"),
+        ("%+2n", "IllegalFormatWidthException"),
+        ("%#.1n", "IllegalFormatPrecisionException")
+    ]
+    for oc in order_cases {
+        let .Err((cls, _)) = jolt.rt.print_read.format_str_detailed(heap, oc.0, [one]) else { assert false; return }
+        assert cls == oc.1
+    }
+
+    // Formatter #8883 two-pass validation (every specifier checked before reading any arg)
+    let .Err((c_tp1, _)) = jolt.rt.print_read.format_str_detailed(heap, "%d %#.2d", [sx]) else { assert false; return }
+    assert c_tp1 == "IllegalFormatPrecisionException"
+    let .Err((c_tp2, _)) = jolt.rt.print_read.format_str_detailed(heap, "%s %.2c", []) else { assert false; return }
+    assert c_tp2 == "IllegalFormatPrecisionException"
+    let .Err((c_tp3, _)) = jolt.rt.print_read.format_str_detailed(heap, "%s %tq", [sx]) else { assert false; return }
+    assert c_tp3 == "UnknownFormatConversionException"
+
+    // Formatter #8884 exact messages in Formatter's canonical flag order
+    let msg_cases: [(str, Vec<jolt.vm.value.JVal>, str)] = [
+        ("%+-5d", [], "Format specifier '%-+5d'"),
+        ("%1$$-5d", [], "Format specifier '%-1$$5d'"),
+        ("%-TB", [one], "%-TB"),
+        ("%+ X", [one], "Flags = '^+ '"),
+        ("%(+x", [one], "Conversion = x, Flags = +("),
+        ("%(,a", [f15], "Conversion = a, Flags = ,("),
+        ("%.s", [one], "Conversion = '.'"),
+        ("%-t", [one], "Conversion = 't'"),
+        ("%99999999999s", [one], "-2147483648"),
+        ("%.99999999999f", [f15], "-2147483648"),
+        ("%99999999999$$s", [one], "Format argument index: (not representable as int)")
+    ]
+    for mc in msg_cases {
+        let .Err((_, got_msg)) = jolt.rt.print_read.format_str_detailed(heap, mc.0, mc.1.view_of()) else { assert false; return }
+        assert got_msg == mc.2
+        let .Err(got_msg2) = jolt.rt.print_read.format_str(heap, mc.0, mc.1.view_of()) else { assert false; return }
+        assert got_msg2 == mc.2
+    }
+    assert must_ok_str(jolt.rt.print_read.format_str(heap, "%-5%|%5%", [])) == "%    |    %"
 }
