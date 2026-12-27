@@ -483,6 +483,24 @@ priv fn eq_ascii_ci_str(s: str, target_lower: str) -> bool {
     true
 }
 
+priv fn normalize_file_separators(p: str) -> str {
+    let bs = std.bytes.of_str(p)
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    let prev_slash = false
+    for b in bs {
+        if b == '/' {
+            if !prev_slash {
+                out.push('/')
+            }
+            prev_slash = true
+        } else {
+            out.push(b)
+            prev_slash = false
+        }
+    }
+    strip_trailing_slashes(std.text.from_utf8_lossy(out))
+}
+
 pub fn file_uri_to_local_path(ud: jolt.rt.jvm_nio_util.UriData) -> Result<str, str> {
     if is_jar_uri_data(ud) {
         return .Err("UnsupportedOperationException: jar/ZipFileSystem URI is not supported on host filesystem")
@@ -510,13 +528,10 @@ pub fn file_uri_to_local_path(ud: jolt.rt.jvm_nio_util.UriData) -> Result<str, s
         return .Err("IllegalArgumentException: URI path component is empty")
     }
     let decoded = decode_pct_uri_checked(ud.path, true)?
-    .Ok(strip_trailing_slashes(decoded))
+    .Ok(normalize_file_separators(decoded))
 }
 
 pub fn file_uri_to_java_file_path(ud: jolt.rt.jvm_nio_util.UriData) -> Result<str, str> {
-    if is_jar_uri_data(ud) {
-        return .Err("UnsupportedOperationException: java.io.File does not support ZipFileSystem Path/URI")
-    }
     let sch = match ud.scheme {
         .Some(s) => s
         .None => return .Err("IllegalArgumentException: URI is not absolute")
@@ -540,7 +555,7 @@ pub fn file_uri_to_java_file_path(ud: jolt.rt.jvm_nio_util.UriData) -> Result<st
         return .Err("IllegalArgumentException: URI path component is empty")
     }
     let decoded = decode_pct_uri_checked(ud.path, false)?
-    .Ok(strip_trailing_slashes(decoded))
+    .Ok(normalize_file_separators(decoded))
 }
 
 pub fn jval_to_path_str_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<str, str> {

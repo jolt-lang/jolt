@@ -2326,24 +2326,27 @@ pub fn dispatch_jvm_new(
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_STRING_TOKENIZER, jolt.rt.jvm_nio_util.JVM_KIND_STRING_TOKENIZER, pidx))
     }
     if cid == jolt.rt.jvm_classes.CLS_FILE {
-        for a in args {
-            if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(heap, store, a).is_some()
-                || jolt.rt.jvm_io_zip_net.is_jar_uri(heap, store, a)
-            {
-                return .Err("UnsupportedOperationException: java.io.File does not support ZipFileSystem Path/URI")
-            }
-        }
         let p = if args.len() == 1 {
             if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, pidx)) {
                 if k == jolt.rt.jvm_nio_util.JVM_KIND_URI && pidx.to_u64() < store.uris.len() {
                     jolt.rt.babashka_fs.file_uri_to_java_file_path(store.uris[pidx.to_u64()])?
                 } else {
+                    if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(heap, store, args[0]).is_some() {
+                        return .Err("UnsupportedOperationException: java.io.File does not support ZipFileSystem Path/URI")
+                    }
                     arg_str(heap, args[0])?
                 }
             } else {
                 arg_str(heap, args[0])?
             }
         } else if args.len() == 2 {
+            for a in args {
+                if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(heap, store, a).is_some()
+                    || jolt.rt.jvm_io_zip_net.is_jar_uri(heap, store, a)
+                {
+                    return .Err("UnsupportedOperationException: java.io.File does not support ZipFileSystem Path/URI")
+                }
+            }
             let a = jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, args[0])
             let b = arg_str(heap, args[1])?
             jolt.rt.babashka_fs.join(a, b)

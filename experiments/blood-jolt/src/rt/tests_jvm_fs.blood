@@ -1638,3 +1638,172 @@ test "jolt_rt_reg4f_h11_file_uri_validation_and_component_quoting" {
         }
     }
 }
+
+test "jolt_rt_reg4h_uri_eq_nfc_ipv6_syntax_and_url" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        // 1. URI equality & hashCode for registry-based authorities, query/fragment presence.
+        let ua_bad = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://a:bad/x")]))
+        let ub_bad = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://b:bad/x")]))
+        let ua_bad2 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://a:bad/x")]))
+        let uA_bad = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://A:bad/x")]))
+        let ua_ok = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://a/x")]))
+        let ua_q = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://a/x?")]))
+        let ua_f = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://a/x#")]))
+        assert !expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, ua_bad, "equals", [ub_bad])))
+        assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, ua_bad, "equals", [ua_bad2])))
+        assert !expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, uA_bad, "equals", [ua_bad])))
+        assert !expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, ua_bad, "equals", [ua_ok])))
+        assert !expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, ua_q, "equals", [ua_ok])))
+        assert !expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, ua_f, "equals", [ua_ok])))
+        let ha_bad = expect_i64(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, ua_bad, "hashCode", [])))
+        let hb_bad = expect_i64(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, ub_bad, "hashCode", [])))
+        let ha_bad2 = expect_i64(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, ua_bad2, "hashCode", [])))
+        assert ha_bad == ha_bad2
+        assert ha_bad != hb_bad
+
+        // 2. Unicode NFC normalization & URI.toASCIIString.
+        let comb_acute = std.text.from_utf8_lossy([0xCCu8, 0x81u8])
+        let comb_dot_below = std.text.from_utf8_lossy([0xCCu8, 0xA3u8])
+        let comb_circ = std.text.from_utf8_lossy([0xCCu8, 0x82u8])
+        let hangul_jamo = std.text.from_utf8_lossy([0xE1u8, 0x84u8, 0x80u8, 0xE1u8, 0x85u8, 0xA1u8, 0xE1u8, 0x86u8, 0xA8u8])
+        let hangul_syl = std.text.from_utf8_lossy([0xEAu8, 0xB0u8, 0x81u8])
+        let angstrom = std.text.from_utf8_lossy([0xE2u8, 0x84u8, 0xABu8])
+        let a_ring = std.text.from_utf8_lossy([0xC3u8, 0x85u8])
+        let a_circ_dot = std.text.from_utf8_lossy([0xE1u8, 0xBAu8, 0xADu8])
+        let emoji = std.text.from_utf8_lossy([0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+        assert jolt.rt.unicode_nfc.normalize_nfc("ae$comb_acute") == "aé"
+        assert jolt.rt.unicode_nfc.normalize_nfc(hangul_jamo) == hangul_syl
+        assert jolt.rt.unicode_nfc.normalize_nfc("a$comb_dot_below$comb_circ") == a_circ_dot
+        assert jolt.rt.unicode_nfc.normalize_nfc("a$comb_circ$comb_dot_below") == a_circ_dot
+        assert jolt.rt.unicode_nfc.normalize_nfc(angstrom) == a_ring
+        let u_nfc = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://h/ae$comb_acute")]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_nfc, "toASCIIString", []))) == "http://h/a%C3%A9"
+        let u_em = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://h/$emoji")]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_em, "toASCIIString", []))) == "http://h/%F0%9F%98%80"
+
+        // 3. Hostname validation (4-arg & 7-arg) vs 1-arg registry-based Unicode host.
+        for bad_h in ["bad_host", "exämple.com", "-bad.com", "a.123"] {
+            expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+                jolt.vm.heap.alloc_string(mut vm.heap, "http"),
+                jolt.vm.heap.alloc_string(mut vm.heap, bad_h),
+                jolt.vm.heap.alloc_string(mut vm.heap, "/x"),
+                jolt.vm.value.JVal.nil()
+            ]), "Illegal character in hostname")
+            expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+                jolt.vm.heap.alloc_string(mut vm.heap, "http"),
+                jolt.vm.value.JVal.nil(),
+                jolt.vm.heap.alloc_string(mut vm.heap, bad_h),
+                jolt.vm.value.JVal.fixnum(80),
+                jolt.vm.heap.alloc_string(mut vm.heap, "/x"),
+                jolt.vm.value.JVal.nil(),
+                jolt.vm.value.JVal.nil()
+            ]), "Illegal character in hostname")
+        }
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+            jolt.vm.heap.alloc_string(mut vm.heap, "http"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "u"),
+            jolt.vm.heap.alloc_string(mut vm.heap, ""),
+            jolt.vm.value.JVal.fixnum(80),
+            jolt.vm.heap.alloc_string(mut vm.heap, "/x"),
+            jolt.vm.value.JVal.nil(),
+            jolt.vm.value.JVal.nil()
+        ]), "Expected hostname")
+        let u_v4 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+            jolt.vm.heap.alloc_string(mut vm.heap, "http"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "127.0.0.1"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "/x"),
+            jolt.vm.value.JVal.nil()
+        ]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_v4, "getHost", []))) == "127.0.0.1"
+        let u_td = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+            jolt.vm.heap.alloc_string(mut vm.heap, "http"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "example.com."),
+            jolt.vm.heap.alloc_string(mut vm.heap, "/x"),
+            jolt.vm.value.JVal.nil()
+        ]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_td, "getHost", []))) == "example.com."
+        let u_eh = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+            jolt.vm.heap.alloc_string(mut vm.heap, "file"),
+            jolt.vm.value.JVal.nil(),
+            jolt.vm.heap.alloc_string(mut vm.heap, ""),
+            jolt.vm.value.JVal.fixnum(-1),
+            jolt.vm.heap.alloc_string(mut vm.heap, "/x"),
+            jolt.vm.value.JVal.nil(),
+            jolt.vm.value.JVal.nil()
+        ]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_eh, "toString", []))) == "file:///x"
+        let u_unihost = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://exämple.com/päth")]))
+        assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_unihost, "getHost", [])).is_nil()
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_unihost, "getAuthority", []))) == "exämple.com"
+
+        // 4. IPv6 & scoped IPv6 validation.
+        let bad_ipv6: [(str, str)] = [
+            ("http://[bad]/x", "IPv6 address too short"),
+            ("http://[2001:db8::g]/x", "Expected hex digits"),
+            ("http://[1:2:3:4:5:6:7:8:9]/x", "IPv6 address too long"),
+            ("http://[1:2:3:4:5:6:7::8]/x", "Malformed IPv6 address"),
+            ("http://[fe80::1%]/x", "scope id expected"),
+            ("http://[fe80::1%eth0.1_2-3]/x", "Illegal character in scope id")
+        ]
+        for (raw_u, exp_m) in bad_ipv6 {
+            expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, raw_u)]), exp_m)
+        }
+        let ok_ipv6: [(str, str, i64)] = [
+            ("http://[::]/x", "[::]", -1),
+            ("http://[2001:db8::192.0.2.1]:443/x", "[2001:db8::192.0.2.1]", 443),
+            ("http://[fe80::1%eth0]/x", "[fe80::1%eth0]", -1),
+            ("http://[fe80::1%eth0]:8080/x", "[fe80::1%eth0]", 8080),
+            ("http://[fe80::1%25eth0]/x", "[fe80::1%25eth0]", -1)
+        ]
+        for (raw_u, exp_h, exp_p) in ok_ipv6 {
+            let u = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, raw_u)]))
+            assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u, "getHost", []))) == exp_h
+            assert expect_i64(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u, "getPort", []))) == exp_p
+        }
+
+        // 5. Brackets in query/fragment, 3-arg IPv6 SSP, 4-arg path escaping brackets.
+        let u5_br = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+            jolt.vm.heap.alloc_string(mut vm.heap, "http"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "example.com"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "/p"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "a[0]=1"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "f[1]")
+        ]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u5_br, "toString", []))) == "http://example.com/p?a[0]=1#f[1]"
+        let u3_v6 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+            jolt.vm.heap.alloc_string(mut vm.heap, "http"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "//[fe80::1%eth0]:8080/x"),
+            jolt.vm.value.JVal.nil()
+        ]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u3_v6, "getHost", []))) == "[fe80::1%eth0]"
+        assert expect_i64(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u3_v6, "getPort", []))) == 8080
+        let u4_br = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+            jolt.vm.heap.alloc_string(mut vm.heap, "http"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "example.com"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "/a[0]"),
+            jolt.vm.value.JVal.nil()
+        ]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u4_br, "getRawPath", []))) == "/a%5B0%5D"
+
+        // 6. toURL IPv6 handling.
+        let u_url_v6 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "http://[::1]:8080/x")]))
+        let url_v6 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_url_v6, "toURL", []))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, url_v6, "getHost", []))) == "[::1]"
+        assert expect_i64(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, url_v6, "getPort", []))) == 8080
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, url_v6, "getAuthority", []))) == "[::1]:8080"
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, url_v6, "getPath", []))) == "/x"
+
+        // 7. Duplicate separator collapse & File(jar:...) ordering.
+        let u_dup = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "file:///a//b///c/")]))
+        let f_dup = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.io.File", [u_dup]))
+        let p_dup = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Paths", "get", [u_dup]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, f_dup, "getPath", []))) == "/a/b/c"
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, p_dup, "toString", []))) == "/a/b/c"
+        let u_jar = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, "jar:file:/x!/y")]))
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.io.File", [u_jar]), "URI is not hierarchical")
+    }
+}

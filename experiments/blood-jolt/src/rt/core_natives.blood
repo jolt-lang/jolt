@@ -368,6 +368,24 @@ priv fn map_str_err(mut vm: jolt.vm.eval.Vm, res: Result<jolt.vm.value.JVal, str
     }
 }
 
+priv fn err_from_str_rt(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, msg: str) -> jolt.vm.value.JVal {
+    let exc = err_from_str(mut vm, msg)
+    let pending = std.mem.replace(mut rt.jvm.pending_uri_syntax, .None)
+    if pending is .Some(ud) {
+        if exc.is_obj() && jolt.vm.eval.throwable_class_id(vm.heap, exc) == jolt.vm.var_ns.CLASS_URI_SYNTAX {
+            rt.jvm.uri_syntax_map.insert(exc.as_obj_id(), move ud)
+        }
+    }
+    exc
+}
+
+priv fn map_str_err_rt(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, res: Result<jolt.vm.value.JVal, str>) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    match res {
+        .Ok(v) => .Ok(v)
+        .Err(m) => .Err(err_from_str_rt(mut vm, mut rt, m))
+    }
+}
+
 priv fn reg_core(mut vm: jolt.vm.eval.Vm, name: str) -> u32 {
     jolt.rt.seq_transduce.reg_bind_host(mut vm, "clojure.core", name)
 }
@@ -4191,7 +4209,7 @@ pub fn dispatch_host(
                 if m.starts_with("ClassNotFoundException") || m.starts_with("Unsupported") || m.starts_with("NoSuchMethodError") {
                     return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
                 }
-                return .Err(err_from_str(mut vm, m))
+                return .Err(err_from_str_rt(mut vm, mut rt, m))
             }
         }
     }
@@ -4439,7 +4457,7 @@ pub fn dispatch_host_io(
                     if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
                         .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err("clojure.lang.Var", member, rest.len())))
                     } else {
-                        .Err(err_from_str(mut vm, m))
+                        .Err(err_from_str_rt(mut vm, mut rt, m))
                     }
                 }
             }
@@ -4462,7 +4480,7 @@ pub fn dispatch_host_io(
                     let fc = jolt.rt.jvm_classes.std_class_fqcn_by_name(cname) ?? cname
                     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(fc, member, rest.len())))
                 } else {
-                    .Err(err_from_str(mut vm, m))
+                    .Err(err_from_str_rt(mut vm, mut rt, m))
                 }
             }
         }
@@ -4472,7 +4490,8 @@ pub fn dispatch_host_io(
         let cname = resolve_ns_imported_class_name(vm, rt, cname_raw)
         let rest: Vec<jolt.vm.value.JVal> = []
         for i in 1..args.len() { rest.push(args[i]) }
-        return map_str_err(mut vm, jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, cname, rest))
+        let nr = jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, cname, rest)
+        return map_str_err_rt(mut vm, mut rt, nr)
     }
     if full == "jolt.host/delete-file!" {
         if !args.is_empty() {
@@ -4510,7 +4529,7 @@ pub fn dispatch_host_io(
                         let cls_nm = val_class_name_for_err(vm, rt, args[0])
                         .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(cls_nm, mname, rest.len())))
                     } else {
-                        .Err(err_from_str(mut vm, m))
+                        .Err(err_from_str_rt(mut vm, mut rt, m))
                     }
                 }
             }
@@ -4553,7 +4572,7 @@ pub fn dispatch_host_io(
                         let fc = jolt.rt.jvm_classes.std_class_fqcn_by_name(cname) ?? cname
                         .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(fc, member, rest.len())))
                     } else {
-                        .Err(err_from_str(mut vm, m))
+                        .Err(err_from_str_rt(mut vm, mut rt, m))
                     }
                 }
             }
@@ -4571,7 +4590,7 @@ pub fn dispatch_host_io(
                 if m.starts_with("ClassNotFoundException") || m.starts_with("Unsupported") || m.starts_with("NoSuchMethodError") {
                     return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
                 }
-                return .Err(err_from_str(mut vm, m))
+                return .Err(err_from_str_rt(mut vm, mut rt, m))
             }
         }
     }
@@ -4599,7 +4618,7 @@ pub fn dispatch_host_io(
                         let cls_nm = val_class_name_for_err(vm, rt, args[0])
                         .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(cls_nm, mname, rest.len())))
                     } else {
-                        .Err(err_from_str(mut vm, m))
+                        .Err(err_from_str_rt(mut vm, mut rt, m))
                     }
                 }
             }
@@ -5039,7 +5058,7 @@ priv fn invoke_static_rt(
                     return jolt.comp.compiler.dispatch_compiler_host(mut vm, hid, args)
                 }
             }
-            .Err(err_from_str(mut vm, m))
+            .Err(err_from_str_rt(mut vm, mut rt, m))
         }
     }
 }
@@ -5366,7 +5385,7 @@ priv fn invoke_method_rt(
                     return jolt.comp.compiler.dispatch_compiler_host(mut vm, hid, args)
                 }
             }
-            .Err(err_from_str(mut vm, m))
+            .Err(err_from_str_rt(mut vm, mut rt, m))
         }
     }
 }
@@ -7161,7 +7180,8 @@ priv fn dispatch_clojure_core(
         let cname = get_name_str(vm.heap, args[0]).ok() ?? ""
         let rest: Vec<jolt.vm.value.JVal> = []
         for i in 1..args.len() { rest.push(args[i]) }
-        return map_str_err(mut vm, jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, cname, rest))
+        let nr = jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, cname, rest)
+        return map_str_err_rt(mut vm, mut rt, nr)
     }
     if name == "__jvm_method" {
         if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "__jvm_method expects target, method [, args...]")) }

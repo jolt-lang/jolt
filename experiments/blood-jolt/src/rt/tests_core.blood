@@ -2616,3 +2616,37 @@ test "jolt_rt_reg4g_uri_exceptions_file_and_unicode_e2e" {
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_rt_reg4h_uri_syntax_and_nfc_e2e" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    // unit.edn:3072 URISyntaxException accessors + UTF-16 indices for non-ASCII & surrogate pairs
+    let syn_src = """
+    [(try (java.net.URI. "a b") (catch java.net.URISyntaxException e [(.getInput e) (.getReason e) (.getIndex e) (.getMessage e)]))
+     (try (java.net.URI. "http" "h" "p" nil) (catch java.net.URISyntaxException e [(.getInput e) (.getReason e) (.getIndex e) (.getMessage e)]))
+     (let [e (java.net.URISyntaxException. "in" "bad" 3)] [(.getInput e) (.getReason e) (.getIndex e) (.getMessage e)])
+     (let [e (java.net.URISyntaxException. "in" "bad")] [(.getIndex e) (.getMessage e)])
+     (try (java.net.URI. "file:/é%ZZ") (catch java.net.URISyntaxException e [(.getInput e) (.getReason e) (.getIndex e) (.getMessage e)]))
+     (try (java.net.URI. "file:/😀%ZZ") (catch java.net.URISyntaxException e [(.getInput e) (.getReason e) (.getIndex e) (.getMessage e)]))]
+    """
+    let syn_res = core(mut vm, mut rt, "load-string", [sv(mut vm, syn_src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [syn_res]),
+        "[[\"a b\" \"Illegal character in path\" 1 \"Illegal character in path at index 1: a b\"] [\"http://hp\" \"Relative path in absolute URI\" -1 \"Relative path in absolute URI: http://hp\"] [\"in\" \"bad\" 3 \"bad at index 3: in\"] [-1 \"bad: in\"] [\"file:/é%ZZ\" \"Malformed escape pair\" 7 \"Malformed escape pair at index 7: file:/é%ZZ\"] [\"file:/😀%ZZ\" \"Malformed escape pair\" 8 \"Malformed escape pair at index 8: file:/😀%ZZ\"]]"
+    )
+
+    // unit.edn:3347 NFC toASCIIString + URI equality + File(jar:...) ordering
+    let comb = std.text.from_utf8_lossy([0xCCu8, 0x81u8])
+    let emoji = std.text.from_utf8_lossy([0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+    let nfc_src = "[(.toASCIIString (java.net.URI. \"http://h/ae$comb\")) (.toASCIIString (java.net.URI. \"http://h/a%20b?x=1\")) (.toASCIIString (java.net.URI. \"http://h/$emoji\")) (= (java.net.URI. \"http://a:bad/x\") (java.net.URI. \"http://b:bad/x\")) (try (java.io.File. (java.net.URI. \"jar:file:/x!/y\")) (catch Exception e [(.getName (class e)) (ex-message e)]))]"
+    let nfc_res = core(mut vm, mut rt, "load-string", [sv(mut vm, nfc_src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [nfc_res]),
+        "[\"http://h/a%C3%A9\" \"http://h/a%20b?x=1\" \"http://h/%F0%9F%98%80\" false [\"java.lang.IllegalArgumentException\" \"URI is not hierarchical\"]]"
+    )
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}

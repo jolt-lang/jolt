@@ -753,6 +753,7 @@ pub struct JvmStore {
     pub weak_refs: Vec<WeakRefData>
     pub cleanables: Vec<CleanableData>
     pub uri_syntax_map: Map<u32, UriSyntaxExcData>
+    pub pending_uri_syntax: Option<UriSyntaxExcData>
     pub gc_count: u64
     pub max_mem_bytes: u64
     pub bytes_allocated_total: u64
@@ -901,6 +902,7 @@ pub fn JvmStore.new() -> JvmStore {
         weak_refs: []
         cleanables: []
         uri_syntax_map: Map.new()
+        pending_uri_syntax: .None
         gc_count: 0u64
         max_mem_bytes: 0u64
         bytes_allocated_total: 0u64
