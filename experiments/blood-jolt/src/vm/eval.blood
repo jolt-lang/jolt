@@ -14,6 +14,7 @@ pub enum DispatchResult {
     Continue
     Yield
     Park
+    GcSafepoint
     FinishDone(jolt.vm.value.JVal)
     FinishDead(jolt.vm.value.JVal)
     ExternalHost {
@@ -53,6 +54,9 @@ pub struct Vm {
     pub boot_call1_proto_id: u32
     pub mask_wrap_proto_id: u32
     pub unmask_wrap_proto_id: u32
+    pub gc_inhibit: u32
+    pub external_gc_driver: bool
+    pub saved_ready_queues: Vec<Vec<u32>>
 }
 
 priv fn empty_gc_stats() -> jolt.vm.gc.GcStats {
@@ -188,6 +192,9 @@ pub fn Vm.new() -> Vm {
         boot_call1_proto_id: 1
         mask_wrap_proto_id: 2
         unmask_wrap_proto_id: 3
+        gc_inhibit: 0u32
+        external_gc_driver: false
+        saved_ready_queues: []
     }
     vm.protos.push(build_boot_thunk_proto(0u32))
     vm.protos.push(build_boot_call1_proto(1u32))
@@ -914,7 +921,7 @@ priv fn call_sync_small(mut vm: Vm, callee: jolt.vm.value.JVal, args: [jolt.vm.v
                 rollback_sync_cb(mut vm, cur, saved_frame_len, saved_regs_len, saved_extent_len, saved_unwind_len, saved_bf, saved_ns, saved_mask, saved_entry_epoch)
                 return .Err(e)
             }
-            .Yield | .Park | .ExternalHost { .. } => {
+            .Yield | .Park | .GcSafepoint | .ExternalHost { .. } => {
                 rollback_sync_cb(mut vm, cur, saved_frame_len, saved_regs_len, saved_extent_len, saved_unwind_len, saved_bf, saved_ns, saved_mask, saved_entry_epoch)
                 return .Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "sync callback suspended", nil_v))
             }
@@ -934,7 +941,9 @@ priv fn call_sync_small(mut vm: Vm, callee: jolt.vm.value.JVal, args: [jolt.vm.v
                     }
                     if ticks >= vm.preempt_quantum {
                         ticks = 0
-                        jolt.vm.fiber.safepoint_poll(mut vm)
+                        if !vm.external_gc_driver && vm.gc_inhibit == 0u32 {
+                            jolt.vm.fiber.safepoint_poll(mut vm)
+                        }
                     }
                 }
                 .FinishDone(v) => {
@@ -945,7 +954,7 @@ priv fn call_sync_small(mut vm: Vm, callee: jolt.vm.value.JVal, args: [jolt.vm.v
                     rollback_sync_cb(mut vm, cur, saved_frame_len, saved_regs_len, saved_extent_len, saved_unwind_len, saved_bf, saved_ns, saved_mask, saved_entry_epoch)
                     return .Err(e)
                 }
-                .Yield | .Park | .ExternalHost { .. } => {
+                .Yield | .Park | .GcSafepoint | .ExternalHost { .. } => {
                     rollback_sync_cb(mut vm, cur, saved_frame_len, saved_regs_len, saved_extent_len, saved_unwind_len, saved_bf, saved_ns, saved_mask, saved_entry_epoch)
                     return .Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "sync callback suspended", nil_v))
                 }
@@ -1005,7 +1014,7 @@ priv fn call_sync_small(mut vm: Vm, callee: jolt.vm.value.JVal, args: [jolt.vm.v
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             return .Err(e)
         }
-        .Yield | .Park | .ExternalHost { .. } => {
+        .Yield | .Park | .GcSafepoint | .ExternalHost { .. } => {
             vm.cur_fiber_slot = jolt.vm.value.NO_ID
             let e = make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "sync callback suspended", nil_v)
             jolt.vm.fiber.finish_fiber(mut vm, slot, true, e)
@@ -4138,11 +4147,17 @@ priv fn run_current_fiber_until_pause(mut vm: Vm) -> DispatchResult {
         if !(step_res is .Continue) {
             return move step_res
         }
-        if (vm.step_count & 255u64) == 0u64 && jolt.vm.heap.should_gc(vm.heap) {
+        if (vm.step_count & 255u64) == 0u64 && vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+            if vm.external_gc_driver {
+                vm.fibers[su].mutator_state = .AtSafepoint
+                return .GcSafepoint
+            }
             jolt.vm.fiber.safepoint_poll(mut vm)
         }
         if ticks >= vm.preempt_quantum {
-            jolt.vm.fiber.safepoint_poll(mut vm)
+            if !vm.external_gc_driver {
+                jolt.vm.fiber.safepoint_poll(mut vm)
+            }
             jolt.vm.fiber.enqueue_ready(mut vm, slot)
             return .Yield
         }
@@ -4161,6 +4176,12 @@ pub fn run_scheduler(mut vm: Vm) {
         loop {
             let res = run_current_fiber_until_pause(mut vm)
             match move res {
+                .GcSafepoint => {
+                    jolt.vm.fiber.safepoint_poll(mut vm)
+                    if su < vm.fibers.len() && vm.fibers[su].alive {
+                        vm.fibers[su].mutator_state = .Running
+                    }
+                }
                 .Continue | .Yield | .Park => break
                 .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
                 .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
@@ -4195,8 +4216,19 @@ pub fn run_scheduler_with(
         loop {
             let res = run_current_fiber_until_pause(mut vm)
             match move res {
+                .GcSafepoint => {
+                    jolt.vm.fiber.safepoint_poll(mut vm)
+                    if su < vm.fibers.len() && vm.fibers[su].alive {
+                        vm.fibers[su].mutator_state = .Running
+                    }
+                }
                 .ExternalHost { host_fn_id, args, ret_reg, is_tail } => {
+                    let arg_mark = jolt.vm.heap.root_mark(vm.heap)
+                    for a in args {
+                        jolt.vm.heap.push_root(mut vm.heap, a)
+                    }
                     let hres = host_dispatch(mut vm, host_fn_id, args)
+                    jolt.vm.heap.pop_roots(mut vm.heap, arg_mark)
                     match hres {
                         .Ok(val) => {
                             let cr = complete_call_with_value(mut vm, slot, ret_reg, val, is_tail)
@@ -4226,6 +4258,74 @@ pub fn run_scheduler_with(
         }
         vm.cur_fiber_slot = jolt.vm.value.NO_ID
     }
+}
+
+pub fn run_scheduler_with_gc(
+    mut vm: Vm,
+    handler: (mut Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) {
+    let prev_ext = vm.external_gc_driver
+    vm.external_gc_driver = true
+    loop {
+        let .Some(slot) = jolt.vm.fiber.pop_ready(mut vm) else {
+            break
+        }
+        vm.cur_fiber_slot = slot
+        let su = slot.to_u64()
+        vm.fibers[su].state = .Running
+        vm.fibers[su].mutator_state = .Running
+        loop {
+            let res = run_current_fiber_until_pause(mut vm)
+            match move res {
+                .GcSafepoint => {
+                    let _ = handler(mut vm, true, 0u32, [])
+                    if su < vm.fibers.len() && vm.fibers[su].alive {
+                        vm.fibers[su].mutator_state = .Running
+                    }
+                }
+                .ExternalHost { host_fn_id, args, ret_reg, is_tail } => {
+                    let arg_mark = jolt.vm.heap.root_mark(vm.heap)
+                    for a in args {
+                        jolt.vm.heap.push_root(mut vm.heap, a)
+                    }
+                    let hres = handler(mut vm, false, host_fn_id, args)
+                    jolt.vm.heap.pop_roots(mut vm.heap, arg_mark)
+                    match hres {
+                        .Ok(val) => {
+                            let cr = complete_call_with_value(mut vm, slot, ret_reg, val, is_tail)
+                            match move cr {
+                                .Continue => ()
+                                .Yield | .Park => break
+                                .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
+                                .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
+                                _ => break
+                            }
+                        }
+                        .Err(exc) => {
+                            let ur = raise_exc(mut vm, slot, exc)
+                            match move ur {
+                                .Continue => ()
+                                .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
+                                .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
+                                _ => break
+                            }
+                        }
+                    }
+                }
+                .Yield | .Park => {
+                    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                        let _ = handler(mut vm, true, 0u32, [])
+                    }
+                    break
+                }
+                .Continue => break
+                .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
+                .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
+            }
+        }
+        vm.cur_fiber_slot = jolt.vm.value.NO_ID
+    }
+    vm.external_gc_driver = prev_ext
 }
 
 pub fn exec_proto(mut vm: Vm, proto_id: u32, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
@@ -4543,6 +4643,11 @@ pub fn collect_vm_gc(mut vm: Vm) -> jolt.vm.gc.GcStats {
     }
     for i in vm.ready_head..vm.ready_queue.len() {
         mark_fiber_slot(mut fiber_wl, mut vm.fibers, vm.ready_queue[i])
+    }
+    for qi in 0..vm.saved_ready_queues.len() {
+        for si in 0..vm.saved_ready_queues[qi].len() {
+            mark_fiber_slot(mut fiber_wl, mut vm.fibers, vm.saved_ready_queues[qi][si])
+        }
     }
     for i in 0..vm.fibers.len() {
         if vm.fibers[i].alive && (vm.fibers[i].state is .Parked) && vm.fibers[i].has_deadline {

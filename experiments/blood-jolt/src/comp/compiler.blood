@@ -4178,6 +4178,24 @@ priv fn compile_proto_inner(
     use_host: bool,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<u32, CompileDiag> {
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, form)
+    vm.gc_inhibit += 1u32
+    let res = compile_proto_inner_body(mut vm, ns_name, form, fn_name, file, use_host, host_dispatch)
+    vm.gc_inhibit -= 1u32
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    res
+}
+
+priv fn compile_proto_inner_body(
+    mut vm: jolt.vm.eval.Vm,
+    ns_name: str,
+    form: jolt.vm.value.JVal,
+    fn_name: str,
+    file: str,
+    use_host: bool,
+    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<u32, CompileDiag> {
     ensure_compiler_runtime(mut vm)
     let _ = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
     let force_wide = false
@@ -4276,26 +4294,51 @@ priv fn eval_form_inner(
 ) -> Result<jolt.vm.value.JVal, CompileDiag> {
     ensure_compiler_runtime(mut vm)
     let _ = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, form_in)
     let exp_ctx = jolt.comp.expander.ExpandCtx.new(ns_name)
-    let form = match jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_in, host_dispatch) {
+    vm.gc_inhibit += 1u32
+    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_in, host_dispatch)
+    vm.gc_inhibit -= 1u32
+    let form = match exp_res {
         .Ok(f) => f
-        .Err(msg) => return .Err(mk_diag_from_form(vm.heap, form_in, file, msg))
+        .Err(msg) => {
+            let d = mk_diag_from_form(vm.heap, form_in, file, msg)
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(d)
+        }
     }
+    jolt.vm.heap.push_root(mut vm.heap, form)
     if jolt.comp.form.is_list(vm.heap, form) {
         let items = jolt.comp.form.seq_items(vm.heap, form)
         if !items.is_empty() && is_bare_sym(vm.heap, items[0], "do") {
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
-                last_v = eval_form_inner(mut vm, ns_name, items[i], file, host_dispatch)?
+                match eval_form_inner(mut vm, ns_name, items[i], file, host_dispatch) {
+                    .Ok(v) => last_v = v
+                    .Err(d) => {
+                        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                        return .Err(d)
+                    }
+                }
             }
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             return .Ok(last_v)
         }
     }
-    let pid = compile_proto_inner(mut vm, ns_name, form, "__eval__", file, true, host_dispatch)?
-    match exec_proto_with_host(mut vm, pid, host_dispatch) {
+    let pid = match compile_proto_inner(mut vm, ns_name, form, "__eval__", file, true, host_dispatch) {
+        .Ok(p) => p
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(d)
+        }
+    }
+    let res = match exec_proto_with_host(mut vm, pid, host_dispatch) {
         .Ok(v) => .Ok(v)
         .Err(exc) => .Err(mk_diag_from_form(vm.heap, form, file, jolt.vm.eval.throwable_message(vm.heap, exc)))
     }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    res
 }
 
 priv fn sync_read_ctx_from_vm(env: jolt.vm.var_ns.VmEnv, ns_name: str, file: str) -> jolt.comp.form.ReadContext {
@@ -4436,7 +4479,11 @@ pub fn eval_source_with(
                 }
             }
         }
-        last_val = eval_form_inner(mut vm, cur_ns, form, file, host_dispatch)?
+        let form_roots = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, form)
+        let ev_res = eval_form_inner(mut vm, cur_ns, form, file, host_dispatch)
+        jolt.vm.heap.pop_roots(mut vm.heap, form_roots)
+        last_val = ev_res?
     }
     .Ok(last_val)
 }

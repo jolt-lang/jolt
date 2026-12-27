@@ -696,6 +696,7 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
     }
     for i in 0..vm.env.namespaces.len() {
         scan_jval_for_freeze(vm.env.namespaces[i].meta, id_to_name, mut used)?
+        scan_jval_for_freeze(vm.env.namespaces[i].name_val, id_to_name, mut used)?
     }
     for i in 0..vm.env.types.len() {
         for mv in vm.env.types[i].proto_impls.values_view() {
@@ -1292,6 +1293,7 @@ priv fn encode_ics(ics: jolt.vm.bytecode.IcTable) -> std.bytes.Bytes {
     out.push_u32_le(ics.protocol_call.len().to_u32())
     for ic in ics.protocol_call {
         out.push_u32_le(ic.proto_id)
+        out.push_u16_le(ic.method_idx)
     }
     out.push_u32_le(ics.invoke_method.len().to_u32())
     for ic in ics.invoke_method {
@@ -1340,6 +1342,7 @@ priv fn encode_vm_env(env: jolt.vm.var_ns.VmEnv, preempt_quantum: u64) -> std.by
         push_str_u32_map(mut out, ns.imports)
         push_str_u32_map(mut out, ns.refers)
         push_jval(mut out, ns.meta)
+        push_jval(mut out, ns.name_val)
     }
 
     // TypeDefs
@@ -2392,7 +2395,16 @@ priv fn decode_ics(sec: [u8]) -> Result<jolt.vm.bytecode.IcTable, str> {
     let cd_ids = read_u32_vec(sec, mut at, "ics.call_direct")?
     let gk_ids = read_u32_vec(sec, mut at, "ics.get_keyword")?
     let gf_cnt = read_u32(sec, mut at, "ics.get_field")?.to_u64()
-    let pc_ids = read_u32_vec(sec, mut at, "ics.protocol_call")?
+    let pc_cnt = read_u32(sec, mut at, "ics.protocol_call")?.to_u64()
+    if pc_cnt > 1_000_000 {
+        return .Err("excessive protocol_call IC count $pc_cnt")
+    }
+    let pc_ids: Vec<u32> = Vec.with_capacity(pc_cnt)
+    let pc_mids: Vec<u16> = Vec.with_capacity(pc_cnt)
+    for _ in 0..pc_cnt {
+        pc_ids.push(read_u32(sec, mut at, "ics.protocol_call.proto_id")?)
+        pc_mids.push(read_u16(sec, mut at, "ics.protocol_call.method_idx")?)
+    }
     let im_ids = read_u32_vec(sec, mut at, "ics.invoke_method")?
     if at != sec.len() {
         return .Err("trailing bytes in ics section")
@@ -2420,8 +2432,8 @@ priv fn decode_ics(sec: [u8]) -> Result<jolt.vm.bytecode.IcTable, str> {
         get_field.push(jolt.vm.bytecode.GetFieldIC { type_id: no_id, field_idx: 0 })
     }
     let protocol_call: Vec<jolt.vm.bytecode.ProtocolCallIC> = Vec.with_capacity(pc_ids.len())
-    for pid in pc_ids {
-        protocol_call.push(jolt.vm.bytecode.ProtocolCallIC { proto_id: pid, type_id: no_id, version: 0, method_fn: unb })
+    for i in 0..pc_ids.len() {
+        protocol_call.push(jolt.vm.bytecode.ProtocolCallIC { proto_id: pc_ids[i], method_idx: pc_mids[i], type_id: no_id, version: 0, method_fn: unb })
     }
     let invoke_method: Vec<jolt.vm.bytecode.InvokeMethodIC> = Vec.with_capacity(im_ids.len())
     for ms in im_ids {
@@ -2506,6 +2518,7 @@ priv fn decode_vm_env(sec: [u8]) -> Result<(jolt.vm.var_ns.VmEnv, u64), str> {
         let imports = read_str_u32_map(sec, mut at, "ns.imports")?
         let refers = read_str_u32_map(sec, mut at, "ns.refers")?
         let meta = read_jval(sec, mut at, "ns.meta")?
+        let name_val = read_jval(sec, mut at, "ns.name_val")?
         ns_by_name.insert(name.clone(), i.to_u32())
         namespaces.push(jolt.vm.var_ns.Namespace {
             id: i.to_u32()
@@ -2515,6 +2528,7 @@ priv fn decode_vm_env(sec: [u8]) -> Result<(jolt.vm.var_ns.VmEnv, u64), str> {
             imports: move imports
             refers: move refers
             meta
+            name_val
         })
     }
 
@@ -3503,6 +3517,7 @@ priv fn thaw_vm_inner(
             }
         }
         env.namespaces[i].meta = validate_and_remap_val(env.namespaces[i].meta, heap.intern.strings.entries, heap.objs, bounds, host_remap, "Namespace.meta")?
+        env.namespaces[i].name_val = validate_and_remap_val(env.namespaces[i].name_val, heap.intern.strings.entries, heap.objs, bounds, host_remap, "Namespace.name_val")?
     }
 
     for i in 0..env.types.len() {
@@ -3576,6 +3591,9 @@ priv fn thaw_vm_inner(
         boot_call1_proto_id: dp.boot_call1_proto_id
         mask_wrap_proto_id: dp.mask_wrap_proto_id
         unmask_wrap_proto_id: dp.unmask_wrap_proto_id
+        gc_inhibit: 0u32
+        external_gc_driver: false
+        saved_ready_queues: []
     }
     .Ok(move vm)
 }

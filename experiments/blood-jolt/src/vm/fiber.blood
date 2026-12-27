@@ -521,7 +521,7 @@ pub fn safepoint_poll(mut vm: jolt.vm.eval.Vm) {
             vm.fibers[su].mutator_state = .AtSafepoint
         }
     }
-    if jolt.vm.heap.should_gc(vm.heap) {
+    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
         let _ = jolt.vm.eval.collect_vm_gc(mut vm)
     }
     if slot != jolt.vm.value.NO_ID {
