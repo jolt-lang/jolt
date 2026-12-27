@@ -1,0 +1,3590 @@
+namespace jolt.vm.image
+
+// Checksummed "JIMG" v1 binary VM snapshot image encoder/decoder (Codex H13).
+//
+// Header layout (48 bytes, little-endian):
+//   [0..4]   magic                : "JIMG" (4 bytes)
+//   [4..8]   format_version       : u32 = 1
+//   [8..12]  value_layout_version : u32 = 1
+//   [12..16] opcode_version       : u32 = 1
+//   [16..20] heap_schema_version  : u32 = 1
+//   [20..24] host_abi_version     : u32 = 1
+//   [24..32] build_fingerprint    : u64
+//   [32..40] payload_len          : u64
+//   [40..48] checksum             : u64 (FNV-1a 64-bit over payload bytes)
+//
+// Every payload section is framed as [section_id: u8 | section_len: u64le | body].
+// Two-pass cycle-safe decoding allocates all table/heap slots first, then
+// validates every JVal encoding and index bound while rewriting HostFnIds by
+// exact symbolic name linkage.
+
+pub const FORMAT_VERSION: u32 = 1
+pub const VALUE_LAYOUT_VERSION: u32 = 1
+pub const OPCODE_VERSION: u32 = 1
+pub const HEAP_SCHEMA_VERSION: u32 = 1
+pub const HOST_ABI_VERSION: u32 = 1
+pub const HEADER_SIZE: u64 = 48
+
+// Section tags
+const SEC_KEYWORDS: u8 = 1
+const SEC_SYM_SPELLINGS: u8 = 2
+const SEC_STRINGS: u8 = 3
+const SEC_HOST_FNS: u8 = 4
+const SEC_VEC_NODES: u8 = 5
+const SEC_HAMT_NODES: u8 = 6
+const SEC_HEAP_OBJS: u8 = 7
+const SEC_PROTOS: u8 = 8
+const SEC_ICS: u8 = 9
+const SEC_VM_ENV: u8 = 10
+
+// VecNode tags
+const VEC_NODE_FREE: u8 = 0
+const VEC_NODE_INTERNAL: u8 = 1
+const VEC_NODE_LEAF: u8 = 2
+
+// HamtNode tags
+const HAMT_NODE_FREE: u8 = 0
+const HAMT_NODE_BITMAP: u8 = 1
+const HAMT_NODE_COLLISION: u8 = 2
+
+// HamtEntry tags
+const HAMT_ENTRY_KV: u8 = 0
+const HAMT_ENTRY_SUBNODE: u8 = 1
+
+// HeapObj tags (persistent / data / code only; transient/live runtime objects rejected)
+const OBJ_FREE: u8 = 0
+const OBJ_LONG64: u8 = 1
+const OBJ_RAW_DOUBLE: u8 = 2
+const OBJ_BIGINT: u8 = 3
+const OBJ_RATIO: u8 = 4
+const OBJ_BIGDECIMAL: u8 = 5
+const OBJ_SYMBOL: u8 = 6
+const OBJ_EMPTY_LIST: u8 = 7
+const OBJ_LIST: u8 = 8
+const OBJ_CONS: u8 = 9
+const OBJ_VECTOR: u8 = 10
+const OBJ_SUBVEC: u8 = 11
+const OBJ_ARRAY_MAP: u8 = 12
+const OBJ_HASH_MAP: u8 = 13
+const OBJ_MAP_ENTRY: u8 = 14
+const OBJ_SORTED_MAP: u8 = 15
+const OBJ_HASH_SET: u8 = 16
+const OBJ_SORTED_SET: u8 = 17
+const OBJ_QUEUE: u8 = 18
+const OBJ_LAZY_SEQ: u8 = 19
+const OBJ_RANGE: u8 = 20
+const OBJ_CHUNKED_SEQ: u8 = 21
+const OBJ_ARRAY_CHUNK: u8 = 22
+const OBJ_STRING_SEQ: u8 = 23
+const OBJ_REDUCED: u8 = 24
+const OBJ_CLOSURE: u8 = 25
+const OBJ_MUT_CELL: u8 = 26
+const OBJ_ATOM: u8 = 27
+const OBJ_VOLATILE: u8 = 28
+const OBJ_DELAY: u8 = 29
+const OBJ_PROMISE: u8 = 30
+const OBJ_PROTOCOL: u8 = 31
+const OBJ_MULTIMETHOD: u8 = 32
+const OBJ_RECORD: u8 = 33
+const OBJ_DEFTYPE: u8 = 34
+const OBJ_THROWABLE: u8 = 35
+const OBJ_REGEX: u8 = 36
+const OBJ_SCHEME_PAIR: u8 = 37
+const OBJ_SCHEME_VEC: u8 = 38
+const OBJ_SCHEME_PROC: u8 = 39
+const OBJ_SPENT_TRANSIENT_VEC: u8 = 40
+const OBJ_SPENT_TRANSIENT_MAP: u8 = 41
+const OBJ_SPENT_TRANSIENT_SET: u8 = 42
+
+// ============================================================================
+// FNV-1a 64-bit checksum & fast LE primitives (Stage 7Z zero-Option-boxing)
+// ============================================================================
+
+@overflow(wrap)
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in data {
+        h ^= b.to_u64()
+        h *= 1099511628211u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn le_u16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+priv fn le_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8u32)
+        | (data[at + 2].to_u32() << 16u32)
+        | (data[at + 3].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn le_u64(data: [u8], at: u64) -> u64 {
+    let lo = le_u32(data, at).to_u64()
+    let hi = le_u32(data, at + 4).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn push_jval(mut out: std.bytes.Bytes, v: jolt.vm.value.JVal) {
+    out.push_u64_le(v.word)
+}
+
+priv fn push_jval_slice(mut out: std.bytes.Bytes, vals: [jolt.vm.value.JVal]) {
+    out.push_u32_le(vals.len().to_u32())
+    for v in vals {
+        out.push_u64_le(v.word)
+    }
+}
+
+priv fn push_u32_slice(mut out: std.bytes.Bytes, vals: [u32]) {
+    out.push_u32_le(vals.len().to_u32())
+    for v in vals {
+        out.push_u32_le(v)
+    }
+}
+
+priv fn push_str_u32_map(mut out: std.bytes.Bytes, m: Map<str, u32>) {
+    let ks = m.keys_view()
+    let vs = m.values_view()
+    out.push_u32_le(ks.len().to_u32())
+    for i in 0..ks.len() {
+        push_str(mut out, ks[i])
+        out.push_u32_le(vs[i])
+    }
+}
+
+priv fn push_section(mut payload: std.bytes.Bytes, sec_id: u8, body: [u8]) {
+    payload.push_byte(sec_id)
+    payload.push_u64_le(body.len())
+    payload.push_bytes(body)
+}
+
+// Fast bounds-checked readers
+
+priv fn read_u8(data: [u8], mut at: u64, ctx: str) -> Result<u8, str> {
+    if at >= data.len() {
+        return .Err("truncated image in $ctx")
+    }
+    let b = data[at]
+    at += 1
+    .Ok(b)
+}
+
+priv fn read_bool(data: [u8], mut at: u64, ctx: str) -> Result<bool, str> {
+    let b = read_u8(data, mut at, ctx)?
+    if b > 1u8 {
+        return .Err("invalid bool byte $b in $ctx")
+    }
+    .Ok(b == 1u8)
+}
+
+priv fn read_u16(data: [u8], mut at: u64, ctx: str) -> Result<u16, str> {
+    if at > data.len() || data.len() - at < 2 {
+        return .Err("truncated u16 in $ctx")
+    }
+    let v = le_u16(data, at)
+    at += 2
+    .Ok(v)
+}
+
+priv fn read_u32(data: [u8], mut at: u64, ctx: str) -> Result<u32, str> {
+    if at > data.len() || data.len() - at < 4 {
+        return .Err("truncated u32 in $ctx")
+    }
+    let v = le_u32(data, at)
+    at += 4
+    .Ok(v)
+}
+
+priv fn read_i32(data: [u8], mut at: u64, ctx: str) -> Result<i32, str> {
+    let v = read_u32(data, mut at, ctx)?
+    .Ok(v.to_i32())
+}
+
+priv fn read_u64(data: [u8], mut at: u64, ctx: str) -> Result<u64, str> {
+    if at > data.len() || data.len() - at < 8 {
+        return .Err("truncated u64 in $ctx")
+    }
+    let v = le_u64(data, at)
+    at += 8
+    .Ok(v)
+}
+
+priv fn read_i64(data: [u8], mut at: u64, ctx: str) -> Result<i64, str> {
+    let v = read_u64(data, mut at, ctx)?
+    .Ok(v.to_i64())
+}
+
+priv fn read_jval(data: [u8], mut at: u64, ctx: str) -> Result<jolt.vm.value.JVal, str> {
+    let word = read_u64(data, mut at, ctx)?
+    .Ok(jolt.vm.value.JVal { word })
+}
+
+priv fn read_str(data: [u8], mut at: u64, ctx: str) -> Result<str, str> {
+    let n32 = read_u32(data, mut at, ctx)?
+    let n = n32.to_u64()
+    if n > data.len() - at {
+        return .Err("truncated string ($n bytes) in $ctx")
+    }
+    let s = std.text.from_utf8_slice(data[at..(at + n)]) catch {
+        std.Malformed { .. } => return .Err("invalid UTF-8 string in $ctx")
+    }
+    at += n
+    .Ok(move s)
+}
+
+@overflow(wrap)
+priv fn read_u16_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<u16>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 2 {
+        return .Err("truncated u16 vec ($n items) in $ctx")
+    }
+    let byte_len = n * 2
+    let s = data[at..(at + byte_len)]
+    let out: Vec<u16> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(le_u16(s, off))
+        off += 2
+    }
+    at += byte_len
+    .Ok(move out)
+}
+
+@overflow(wrap)
+priv fn read_u32_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<u32>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 4 {
+        return .Err("truncated u32 vec ($n items) in $ctx")
+    }
+    let byte_len = n * 4
+    let s = data[at..(at + byte_len)]
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(le_u32(s, off))
+        off += 4
+    }
+    at += byte_len
+    .Ok(move out)
+}
+
+@overflow(wrap)
+priv fn read_jval_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<jolt.vm.value.JVal>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 8 {
+        return .Err("truncated JVal vec ($n items) in $ctx")
+    }
+    let byte_len = n * 8
+    let s = data[at..(at + byte_len)]
+    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(jolt.vm.value.JVal { word: le_u64(s, off) })
+        off += 8
+    }
+    at += byte_len
+    .Ok(move out)
+}
+
+@overflow(wrap)
+priv fn read_jval_pair_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 16 {
+        return .Err("truncated JVal pair vec ($n items) in $ctx")
+    }
+    let byte_len = n * 16
+    let s = data[at..(at + byte_len)]
+    let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let k = jolt.vm.value.JVal { word: le_u64(s, off) }
+        let v = jolt.vm.value.JVal { word: le_u64(s, off + 8) }
+        out.push((k, v))
+        off += 16
+    }
+    at += byte_len
+    .Ok(move out)
+}
+
+priv fn read_str_u32_map(data: [u8], mut at: u64, ctx: str) -> Result<Map<str, u32>, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > (data.len() - at) / 8 {
+        return .Err("truncated map ($n entries) in $ctx")
+    }
+    let m: Map<str, u32> = Map.with_capacity(n)
+    for _ in 0..n {
+        let k = read_str(data, mut at, ctx)?
+        let v = read_u32(data, mut at, ctx)?
+        m.insert(move k, v)
+    }
+    .Ok(move m)
+}
+
+priv fn next_section_slice(payload: [u8], mut at: u64, expected_id: u8, name: str) -> Result<(u64, u64), str> {
+    if payload.len() - at < 9 {
+        return .Err("truncated section header for $name")
+    }
+    let sec_id = payload[at]
+    if sec_id != expected_id {
+        return .Err("unexpected section id $sec_id (expected $expected_id for $name)")
+    }
+    let sec_len = le_u64(payload, at + 1)
+    at += 9
+    if sec_len > payload.len() - at {
+        return .Err("section $name length $sec_len exceeds payload bounds")
+    }
+    let start = at
+    let end = at + sec_len
+    at = end
+    .Ok((start, end))
+}
+
+// ============================================================================
+// Freeze-time validation & symbolic host-fn discovery (H13)
+// ============================================================================
+
+priv fn build_host_id_to_name(vm: jolt.vm.eval.Vm) -> Map<u32, str> {
+    let m: Map<u32, str> = Map.new()
+    for i in 0..vm.host_fns.len() {
+        let entry = vm.host_fns[i]
+        if !entry.name.is_empty() {
+            m.insert(entry.id, entry.name.clone())
+        }
+    }
+    let ks = vm.host_fn_by_name.keys_view()
+    let vs = vm.host_fn_by_name.values_view()
+    for i in 0..ks.len() {
+        let hid = vs[i]
+        if !m.contains(hid) && !ks[i].is_empty() {
+            m.insert(hid, ks[i].clone())
+        }
+    }
+    move m
+}
+
+priv fn record_host_id(hid: u32, id_to_name: Map<u32, str>, mut used: Map<u32, str>) -> Result<(), str> {
+    if used.contains(hid) {
+        return .Ok(())
+    }
+    let .Some(name) = id_to_name.get_view(hid) else {
+        return .Err("cannot freeze VM referencing unregistered host fn id $hid")
+    }
+    used.insert(hid, name.to_owned())
+    .Ok(())
+}
+
+priv fn scan_jval_for_freeze(
+    v: jolt.vm.value.JVal,
+    id_to_name: Map<u32, str>,
+    mut used: Map<u32, str>
+) -> Result<(), str> {
+    if !jolt.vm.value.valid_encoding(v) {
+        return .Err("cannot freeze VM containing invalid JVal word ${v.word}")
+    }
+    if v.is_host_fn() {
+        record_host_id(v.as_host_fn_id(), id_to_name, mut used)?
+    }
+    .Ok(())
+}
+
+priv fn scan_jval_slice_for_freeze(
+    vals: [jolt.vm.value.JVal],
+    id_to_name: Map<u32, str>,
+    mut used: Map<u32, str>
+) -> Result<(), str> {
+    for v in vals {
+        scan_jval_for_freeze(v, id_to_name, mut used)?
+    }
+    .Ok(())
+}
+
+priv fn scan_code_for_host_calls(
+    code: [u32],
+    id_to_name: Map<u32, str>,
+    mut used: Map<u32, str>
+) -> Result<(), str> {
+    let pc: u64 = 0
+    while pc < code.len() {
+        let word = code[pc]
+        let op = jolt.vm.bytecode.dec_op(word)
+        let step = jolt.vm.bytecode.instr_word_len(word).to_u64()
+        if pc + step > code.len() {
+            return .Err("cannot freeze FnProto with truncated wide instruction at pc=$pc")
+        }
+        if op == jolt.vm.bytecode.OP_CALL_HOST {
+            let hid = jolt.vm.bytecode.dec_b(word).to_u32()
+            record_host_id(hid, id_to_name, mut used)?
+        } else if op == jolt.vm.bytecode.OP_WIDE_REG {
+            let inner_op = jolt.vm.bytecode.dec_a(word)
+            if inner_op == jolt.vm.bytecode.OP_CALL_HOST {
+                let w1 = code[pc + 1]
+                let hid = jolt.vm.bytecode.dec_u16_lo(w1).to_u32()
+                record_host_id(hid, id_to_name, mut used)?
+            }
+        }
+        pc += step
+    }
+    .Ok(())
+}
+
+priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str)>, str> {
+    // Reject active non-terminal fibers.
+    for i in 0..vm.fibers.len() {
+        if vm.fibers[i].alive && !jolt.vm.fiber.is_terminal_state(vm.fibers[i].state) {
+            return .Err("cannot freeze VM with live active fiber id ${vm.fibers[i].id}")
+        }
+    }
+
+    let id_to_name = build_host_id_to_name(vm)
+    let used: Map<u32, str> = Map.new()
+
+    // Heap root values.
+    scan_jval_for_freeze(vm.heap.empty_vec_val, id_to_name, mut used)?
+    scan_jval_for_freeze(vm.heap.empty_map_val, id_to_name, mut used)?
+    scan_jval_for_freeze(vm.heap.empty_set_val, id_to_name, mut used)?
+    scan_jval_for_freeze(vm.heap.empty_list_val, id_to_name, mut used)?
+    scan_jval_slice_for_freeze(vm.heap.host_roots, id_to_name, mut used)?
+
+    // VecNode pool.
+    for i in 0..vm.heap.vec_nodes.len() {
+        if vm.heap.vec_nodes[i].alive {
+            if vm.heap.vec_nodes[i].kind is .Leaf { items } {
+                scan_jval_slice_for_freeze(items, id_to_name, mut used)?
+            }
+        }
+    }
+
+    // HamtNode pool.
+    for i in 0..vm.heap.hamt_nodes.len() {
+        if vm.heap.hamt_nodes[i].alive {
+            match vm.heap.hamt_nodes[i].kind {
+                .Free => ()
+                .Bitmap { entries, .. } => {
+                    for e in entries {
+                        if e is .Kv { key, val } {
+                            scan_jval_for_freeze(key, id_to_name, mut used)?
+                            scan_jval_for_freeze(val, id_to_name, mut used)?
+                        }
+                    }
+                }
+                .Collision { keys, vals, .. } => {
+                    scan_jval_slice_for_freeze(keys, id_to_name, mut used)?
+                    scan_jval_slice_for_freeze(vals, id_to_name, mut used)?
+                }
+            }
+        }
+    }
+
+    // HeapObj slots: reject live transient / native runtime handles (H13) and scan JVals.
+    for i in 0..vm.heap.objs.len() {
+        if !vm.heap.objs[i].alive {
+            continue
+        }
+        match vm.heap.objs[i].obj {
+            .Free | .Long64(_) | .RawDouble { .. } | .BigInt(_) | .RegexObj { .. } | .SchemeProc { .. } => ()
+            .Ratio { num, den } => {
+                scan_jval_for_freeze(num, id_to_name, mut used)?
+                scan_jval_for_freeze(den, id_to_name, mut used)?
+            }
+            .BigDecimal { unscaled, .. } => {
+                scan_jval_for_freeze(unscaled, id_to_name, mut used)?
+            }
+            .Symbol { meta, .. } => {
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .EmptyList { meta } => {
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .List { first, rest, meta, .. } => {
+                scan_jval_for_freeze(first, id_to_name, mut used)?
+                scan_jval_for_freeze(rest, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .Cons { first, more, meta } => {
+                scan_jval_for_freeze(first, id_to_name, mut used)?
+                scan_jval_for_freeze(more, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .Vector { tail, meta, .. } => {
+                scan_jval_slice_for_freeze(tail, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .SubVec { vec_val, meta, .. } => {
+                scan_jval_for_freeze(vec_val, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .ArrayMap { keys, vals, meta, .. } => {
+                scan_jval_slice_for_freeze(keys, id_to_name, mut used)?
+                scan_jval_slice_for_freeze(vals, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .HashMap { has_null, null_val, meta, .. } => {
+                if has_null {
+                    scan_jval_for_freeze(null_val, id_to_name, mut used)?
+                }
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .MapEntry { key, val } => {
+                scan_jval_for_freeze(key, id_to_name, mut used)?
+                scan_jval_for_freeze(val, id_to_name, mut used)?
+            }
+            .SortedMap { comparator, entries, meta } => {
+                scan_jval_for_freeze(comparator, id_to_name, mut used)?
+                for pair in entries {
+                    scan_jval_for_freeze(pair.0, id_to_name, mut used)?
+                    scan_jval_for_freeze(pair.1, id_to_name, mut used)?
+                }
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .HashSet { map_val, meta } => {
+                scan_jval_for_freeze(map_val, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .SortedSet { smap_val, meta } => {
+                scan_jval_for_freeze(smap_val, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .Queue { front, rear, meta, .. } => {
+                scan_jval_for_freeze(front, id_to_name, mut used)?
+                scan_jval_for_freeze(rear, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .LazySeq { thunk, seq_val, meta, .. } => {
+                scan_jval_for_freeze(thunk, id_to_name, mut used)?
+                scan_jval_for_freeze(seq_val, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .Range { start, end, step, meta, .. } => {
+                scan_jval_for_freeze(start, id_to_name, mut used)?
+                scan_jval_for_freeze(end, id_to_name, mut used)?
+                scan_jval_for_freeze(step, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .ChunkedSeq { chunk, more, meta, .. } => {
+                scan_jval_slice_for_freeze(chunk, id_to_name, mut used)?
+                scan_jval_for_freeze(more, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .ArrayChunk { items, .. } => {
+                scan_jval_slice_for_freeze(items, id_to_name, mut used)?
+            }
+            .StringSeq { str_val, .. } => {
+                scan_jval_for_freeze(str_val, id_to_name, mut used)?
+            }
+            .Reduced(v) => {
+                scan_jval_for_freeze(v, id_to_name, mut used)?
+            }
+            .Closure { upvalues, meta, .. } => {
+                scan_jval_slice_for_freeze(upvalues, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .MutCell { val } => {
+                scan_jval_for_freeze(val, id_to_name, mut used)?
+            }
+            .Atom { val, meta, validator, watches } => {
+                scan_jval_for_freeze(val, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+                scan_jval_for_freeze(validator, id_to_name, mut used)?
+                scan_jval_for_freeze(watches, id_to_name, mut used)?
+            }
+            .Volatile { val } => {
+                scan_jval_for_freeze(val, id_to_name, mut used)?
+            }
+            .Delay { fn_val, val, err, .. } => {
+                scan_jval_for_freeze(fn_val, id_to_name, mut used)?
+                scan_jval_for_freeze(val, id_to_name, mut used)?
+                scan_jval_for_freeze(err, id_to_name, mut used)?
+            }
+            .Promise { val, waiters, .. } => {
+                if !waiters.is_empty() {
+                    return .Err("cannot freeze live Promise with active fiber waiters (slot $i)")
+                }
+                scan_jval_for_freeze(val, id_to_name, mut used)?
+            }
+            .Protocol { impls, .. } => {
+                for mv in impls.values_view() {
+                    scan_jval_slice_for_freeze(mv, id_to_name, mut used)?
+                }
+            }
+            .Multimethod { dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, .. } => {
+                scan_jval_for_freeze(dispatch_fn, id_to_name, mut used)?
+                scan_jval_for_freeze(default_val, id_to_name, mut used)?
+                scan_jval_for_freeze(hierarchy_var, id_to_name, mut used)?
+                scan_jval_for_freeze(method_table, id_to_name, mut used)?
+                scan_jval_for_freeze(prefer_table, id_to_name, mut used)?
+            }
+            .RecordInstance { fields, ext_map, meta, .. } => {
+                scan_jval_slice_for_freeze(fields, id_to_name, mut used)?
+                scan_jval_for_freeze(ext_map, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .DeftypeInstance { fields, .. } => {
+                scan_jval_slice_for_freeze(fields, id_to_name, mut used)?
+            }
+            .Throwable { message, data, cause, stack_trace, .. } => {
+                scan_jval_for_freeze(message, id_to_name, mut used)?
+                scan_jval_for_freeze(data, id_to_name, mut used)?
+                scan_jval_for_freeze(cause, id_to_name, mut used)?
+                scan_jval_for_freeze(stack_trace, id_to_name, mut used)?
+            }
+            .SchemePair { car, cdr } => {
+                scan_jval_for_freeze(car, id_to_name, mut used)?
+                scan_jval_for_freeze(cdr, id_to_name, mut used)?
+            }
+            .SchemeVec { items } => {
+                scan_jval_slice_for_freeze(items, id_to_name, mut used)?
+            }
+            // Explicit H13 rejection of transient / live native runtime handles:
+            .FiberHandle { .. } => return .Err("cannot freeze live FiberHandle in VM snapshot image (slot $i)")
+            .ChannelHandle { .. } => return .Err("cannot freeze live ChannelHandle in VM snapshot image (slot $i)")
+            .EscapeToken { .. } => return .Err("cannot freeze live EscapeToken in VM snapshot image (slot $i)")
+            .MultiShotCont { .. } => return .Err("cannot freeze live MultiShotCont in VM snapshot image (slot $i)")
+            .BindingFrame { .. } => return .Err("cannot freeze live BindingFrame in VM snapshot image (slot $i)")
+            .BindingCell { .. } => return .Err("cannot freeze live BindingCell in VM snapshot image (slot $i)")
+            .JvmObj { .. } => return .Err("cannot freeze live JvmObj in VM snapshot image (slot $i)")
+            .TransientVector { persisted, .. } => {
+                if !persisted {
+                    return .Err("cannot freeze live TransientVector in VM snapshot image (slot $i)")
+                }
+            }
+            .TransientMap { persisted, .. } => {
+                if !persisted {
+                    return .Err("cannot freeze live TransientMap in VM snapshot image (slot $i)")
+                }
+            }
+            .TransientSet { persisted, .. } => {
+                if !persisted {
+                    return .Err("cannot freeze live TransientSet in VM snapshot image (slot $i)")
+                }
+            }
+        }
+    }
+
+    // FnProtos.
+    for i in 0..vm.protos.len() {
+        scan_jval_slice_for_freeze(vm.protos[i].consts, id_to_name, mut used)?
+        for j in 0..vm.protos[i].switches.len() {
+            scan_jval_slice_for_freeze(vm.protos[i].switches[j].keys, id_to_name, mut used)?
+        }
+        for j in 0..vm.protos[i].handlers.len() {
+            scan_jval_for_freeze(vm.protos[i].handlers[j].catch_class, id_to_name, mut used)?
+        }
+        scan_code_for_host_calls(vm.protos[i].code, id_to_name, mut used)?
+    }
+
+    // VmEnv.
+    for i in 0..vm.env.vars.len() {
+        scan_jval_for_freeze(vm.env.vars[i].root, id_to_name, mut used)?
+        scan_jval_for_freeze(vm.env.vars[i].meta, id_to_name, mut used)?
+        scan_jval_for_freeze(vm.env.vars[i].validator, id_to_name, mut used)?
+        scan_jval_for_freeze(vm.env.vars[i].watches, id_to_name, mut used)?
+    }
+    for i in 0..vm.env.namespaces.len() {
+        scan_jval_for_freeze(vm.env.namespaces[i].meta, id_to_name, mut used)?
+    }
+    for i in 0..vm.env.types.len() {
+        for mv in vm.env.types[i].proto_impls.values_view() {
+            scan_jval_slice_for_freeze(mv, id_to_name, mut used)?
+        }
+    }
+
+    // Sort collected host-fn links deterministically by id.
+    let ks = used.keys_view()
+    let ids: Vec<u32> = Vec.with_capacity(ks.len())
+    for k in ks {
+        ids.push(k)
+    }
+    ids.sort()
+    let links: Vec<(u32, str)> = Vec.with_capacity(ids.len())
+    for hid in ids {
+        if used.get_view(hid) is .Some(name) {
+            links.push((hid, name.to_owned()))
+        }
+    }
+    .Ok(move links)
+}
+
+// ============================================================================
+// Section encoders
+// ============================================================================
+
+priv fn encode_keywords(tbl: jolt.vm.intern.KeywordTable) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(tbl.entries.len() * 24 + 4)
+    out.push_u32_le(tbl.entries.len().to_u32())
+    for i in 0..tbl.entries.len() {
+        match tbl.entries[i].ns {
+            .Some(ns_s) => {
+                out.push_byte(1u8)
+                push_str(mut out, ns_s)
+            }
+            .None => out.push_byte(0u8)
+        }
+        push_str(mut out, tbl.entries[i].name)
+    }
+    move out
+}
+
+priv fn encode_sym_spellings(tbl: jolt.vm.intern.SymSpellingTable) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(tbl.entries.len() * 24 + 4)
+    out.push_u32_le(tbl.entries.len().to_u32())
+    for i in 0..tbl.entries.len() {
+        match tbl.entries[i].ns {
+            .Some(ns_s) => {
+                out.push_byte(1u8)
+                push_str(mut out, ns_s)
+            }
+            .None => out.push_byte(0u8)
+        }
+        push_str(mut out, tbl.entries[i].name)
+    }
+    move out
+}
+
+priv fn encode_strings(pool: jolt.vm.intern.StringPool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(pool.entries.len() * 32 + 4)
+    out.push_u32_le(pool.entries.len().to_u32())
+    for i in 0..pool.entries.len() {
+        let e = pool.entries[i]
+        push_bool(mut out, e.alive)
+        out.push_u32_le(e.gen)
+        if e.alive {
+            push_str(mut out, e.text)
+            out.push_u32_le(e.cp_len)
+            out.push_u32_le(e.java_hash.to_u32())
+            out.push_u32_le(e.hasheq.to_u32())
+        }
+    }
+    move out
+}
+
+priv fn encode_host_fns(links: [(u32, str)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(links.len() * 32 + 4)
+    out.push_u32_le(links.len().to_u32())
+    for i in 0..links.len() {
+        out.push_u32_le(links[i].0)
+        push_str(mut out, links[i].1)
+    }
+    move out
+}
+
+priv fn encode_vec_nodes(nodes: [jolt.vm.heap.VecNodeSlot]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(nodes.len() * 48 + 4)
+    out.push_u32_le(nodes.len().to_u32())
+    for i in 0..nodes.len() {
+        let slot = nodes[i]
+        if !slot.alive {
+            out.push_byte(VEC_NODE_FREE)
+            out.push_u32_le(slot.gen)
+            continue
+        }
+        match slot.kind {
+            .Free => {
+                out.push_byte(VEC_NODE_FREE)
+                out.push_u32_le(slot.gen)
+            }
+            .Internal { children } => {
+                out.push_byte(VEC_NODE_INTERNAL)
+                out.push_u32_le(slot.gen)
+                out.push_u64_le(slot.edit_id)
+                push_u32_slice(mut out, children)
+            }
+            .Leaf { items } => {
+                out.push_byte(VEC_NODE_LEAF)
+                out.push_u32_le(slot.gen)
+                out.push_u64_le(slot.edit_id)
+                push_jval_slice(mut out, items)
+            }
+        }
+    }
+    move out
+}
+
+priv fn encode_hamt_nodes(nodes: [jolt.vm.heap.HamtNodeSlot]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(nodes.len() * 64 + 4)
+    out.push_u32_le(nodes.len().to_u32())
+    for i in 0..nodes.len() {
+        let slot = nodes[i]
+        if !slot.alive {
+            out.push_byte(HAMT_NODE_FREE)
+            out.push_u32_le(slot.gen)
+            continue
+        }
+        match slot.kind {
+            .Free => {
+                out.push_byte(HAMT_NODE_FREE)
+                out.push_u32_le(slot.gen)
+            }
+            .Bitmap { bitmap, entries } => {
+                out.push_byte(HAMT_NODE_BITMAP)
+                out.push_u32_le(slot.gen)
+                out.push_u64_le(slot.edit_id)
+                out.push_u32_le(bitmap)
+                out.push_u32_le(entries.len().to_u32())
+                for e in entries {
+                    match e {
+                        .Kv { key, val } => {
+                            out.push_byte(HAMT_ENTRY_KV)
+                            push_jval(mut out, key)
+                            push_jval(mut out, val)
+                        }
+                        .SubNode { node_id } => {
+                            out.push_byte(HAMT_ENTRY_SUBNODE)
+                            out.push_u32_le(node_id)
+                        }
+                    }
+                }
+            }
+            .Collision { hash, keys, vals } => {
+                out.push_byte(HAMT_NODE_COLLISION)
+                out.push_u32_le(slot.gen)
+                out.push_u64_le(slot.edit_id)
+                out.push_u32_le(hash.to_u32())
+                out.push_u32_le(keys.len().to_u32())
+                for k in keys {
+                    push_jval(mut out, k)
+                }
+                for v in vals {
+                    push_jval(mut out, v)
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(heap.objs.len() * 48 + 64)
+    push_jval(mut out, heap.empty_vec_val)
+    push_jval(mut out, heap.empty_map_val)
+    push_jval(mut out, heap.empty_set_val)
+    push_jval(mut out, heap.empty_list_val)
+    out.push_u64_le(heap.next_edit_id)
+    out.push_u64_le(heap.next_gc_threshold)
+    push_jval_slice(mut out, heap.host_roots)
+
+    out.push_u32_le(heap.objs.len().to_u32())
+    for i in 0..heap.objs.len() {
+        let slot = heap.objs[i]
+        if !slot.alive {
+            out.push_byte(OBJ_FREE)
+            out.push_u32_le(slot.gen)
+            continue
+        }
+        match slot.obj {
+            .Free => {
+                out.push_byte(OBJ_FREE)
+                out.push_u32_le(slot.gen)
+            }
+            .Long64(n) => {
+                out.push_byte(OBJ_LONG64)
+                out.push_u32_le(slot.gen)
+                out.push_u64_le(n.to_u64())
+            }
+            .RawDouble { bits, boxed } => {
+                out.push_byte(OBJ_RAW_DOUBLE)
+                out.push_u32_le(slot.gen)
+                out.push_u64_le(bits)
+                push_bool(mut out, boxed)
+            }
+            .BigInt(bi) => {
+                out.push_byte(OBJ_BIGINT)
+                out.push_u32_le(slot.gen)
+                push_bool(mut out, bi.negative)
+                out.push_u32_le(bi.d.len().to_u32())
+                for limb in bi.d {
+                    out.push_u16_le(limb)
+                }
+            }
+            .Ratio { num, den } => {
+                out.push_byte(OBJ_RATIO)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, num)
+                push_jval(mut out, den)
+            }
+            .BigDecimal { unscaled, scale } => {
+                out.push_byte(OBJ_BIGDECIMAL)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, unscaled)
+                out.push_u32_le(scale.to_u32())
+            }
+            .Symbol { spelling_id, meta } => {
+                out.push_byte(OBJ_SYMBOL)
+                out.push_u32_le(slot.gen)
+                out.push_u32_le(spelling_id)
+                push_jval(mut out, meta)
+            }
+            .EmptyList { meta } => {
+                out.push_byte(OBJ_EMPTY_LIST)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, meta)
+            }
+            .List { first, rest, count, meta, hash_cache, has_hash } => {
+                out.push_byte(OBJ_LIST)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, first)
+                push_jval(mut out, rest)
+                out.push_u32_le(count)
+                push_jval(mut out, meta)
+                out.push_u32_le(hash_cache.to_u32())
+                push_bool(mut out, has_hash)
+            }
+            .Cons { first, more, meta } => {
+                out.push_byte(OBJ_CONS)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, first)
+                push_jval(mut out, more)
+                push_jval(mut out, meta)
+            }
+            .Vector { count, shift, root, tail, meta, hash_cache, has_hash } => {
+                out.push_byte(OBJ_VECTOR)
+                out.push_u32_le(slot.gen)
+                out.push_u32_le(count)
+                out.push_byte(shift)
+                out.push_u32_le(root)
+                push_jval_slice(mut out, tail)
+                push_jval(mut out, meta)
+                out.push_u32_le(hash_cache.to_u32())
+                push_bool(mut out, has_hash)
+            }
+            .SubVec { vec_val, start, end, meta } => {
+                out.push_byte(OBJ_SUBVEC)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, vec_val)
+                out.push_u32_le(start)
+                out.push_u32_le(end)
+                push_jval(mut out, meta)
+            }
+            .ArrayMap { keys, vals, meta, hash_cache, has_hash } => {
+                out.push_byte(OBJ_ARRAY_MAP)
+                out.push_u32_le(slot.gen)
+                out.push_u32_le(keys.len().to_u32())
+                for k in keys {
+                    push_jval(mut out, k)
+                }
+                for v in vals {
+                    push_jval(mut out, v)
+                }
+                push_jval(mut out, meta)
+                out.push_u32_le(hash_cache.to_u32())
+                push_bool(mut out, has_hash)
+            }
+            .HashMap { count, root, has_null, null_val, meta, hash_cache, has_hash } => {
+                out.push_byte(OBJ_HASH_MAP)
+                out.push_u32_le(slot.gen)
+                out.push_u32_le(count)
+                out.push_u32_le(root)
+                push_bool(mut out, has_null)
+                push_jval(mut out, null_val)
+                push_jval(mut out, meta)
+                out.push_u32_le(hash_cache.to_u32())
+                push_bool(mut out, has_hash)
+            }
+            .MapEntry { key, val } => {
+                out.push_byte(OBJ_MAP_ENTRY)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, key)
+                push_jval(mut out, val)
+            }
+            .SortedMap { comparator, entries, meta } => {
+                out.push_byte(OBJ_SORTED_MAP)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, comparator)
+                out.push_u32_le(entries.len().to_u32())
+                for pair in entries {
+                    push_jval(mut out, pair.0)
+                    push_jval(mut out, pair.1)
+                }
+                push_jval(mut out, meta)
+            }
+            .HashSet { map_val, meta } => {
+                out.push_byte(OBJ_HASH_SET)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, map_val)
+                push_jval(mut out, meta)
+            }
+            .SortedSet { smap_val, meta } => {
+                out.push_byte(OBJ_SORTED_SET)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, smap_val)
+                push_jval(mut out, meta)
+            }
+            .Queue { front, rear, count, meta } => {
+                out.push_byte(OBJ_QUEUE)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, front)
+                push_jval(mut out, rear)
+                out.push_u32_le(count)
+                push_jval(mut out, meta)
+            }
+            .LazySeq { thunk, seq_val, realized, meta } => {
+                out.push_byte(OBJ_LAZY_SEQ)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, thunk)
+                push_jval(mut out, seq_val)
+                push_bool(mut out, realized)
+                push_jval(mut out, meta)
+            }
+            .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, meta } => {
+                out.push_byte(OBJ_RANGE)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, start)
+                push_jval(mut out, end)
+                push_jval(mut out, step)
+                push_bool(mut out, is_long)
+                out.push_u64_le(cur_i64.to_u64())
+                out.push_u64_le(end_i64.to_u64())
+                out.push_u64_le(step_i64.to_u64())
+                push_jval(mut out, meta)
+            }
+            .ChunkedSeq { chunk, offset, more, meta } => {
+                out.push_byte(OBJ_CHUNKED_SEQ)
+                out.push_u32_le(slot.gen)
+                push_jval_slice(mut out, chunk)
+                out.push_u32_le(offset)
+                push_jval(mut out, more)
+                push_jval(mut out, meta)
+            }
+            .ArrayChunk { items, off, end } => {
+                out.push_byte(OBJ_ARRAY_CHUNK)
+                out.push_u32_le(slot.gen)
+                push_jval_slice(mut out, items)
+                out.push_u32_le(off)
+                out.push_u32_le(end)
+            }
+            .StringSeq { str_val, idx } => {
+                out.push_byte(OBJ_STRING_SEQ)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, str_val)
+                out.push_u32_le(idx)
+            }
+            .Reduced(v) => {
+                out.push_byte(OBJ_REDUCED)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, v)
+            }
+            .Closure { proto_id, upvalues, meta } => {
+                out.push_byte(OBJ_CLOSURE)
+                out.push_u32_le(slot.gen)
+                out.push_u32_le(proto_id)
+                push_jval_slice(mut out, upvalues)
+                push_jval(mut out, meta)
+            }
+            .MutCell { val } => {
+                out.push_byte(OBJ_MUT_CELL)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, val)
+            }
+            .Atom { val, meta, validator, watches } => {
+                out.push_byte(OBJ_ATOM)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, val)
+                push_jval(mut out, meta)
+                push_jval(mut out, validator)
+                push_jval(mut out, watches)
+            }
+            .Volatile { val } => {
+                out.push_byte(OBJ_VOLATILE)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, val)
+            }
+            .Delay { fn_val, val, err, realized } => {
+                out.push_byte(OBJ_DELAY)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, fn_val)
+                push_jval(mut out, val)
+                push_jval(mut out, err)
+                push_bool(mut out, realized)
+            }
+            .Promise { val, realized, .. } => {
+                out.push_byte(OBJ_PROMISE)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, val)
+                push_bool(mut out, realized)
+            }
+            .Protocol { id, name, ns_name, method_names, impls, version } => {
+                out.push_byte(OBJ_PROTOCOL)
+                out.push_u32_le(slot.gen)
+                out.push_u32_le(id)
+                push_str(mut out, name)
+                push_str(mut out, ns_name)
+                out.push_u32_le(method_names.len().to_u32())
+                for mname in method_names {
+                    push_str(mut out, mname)
+                }
+                let iks = impls.keys_view()
+                let ivs = impls.values_view()
+                out.push_u32_le(iks.len().to_u32())
+                for j in 0..iks.len() {
+                    out.push_u32_le(iks[j])
+                    push_jval_slice(mut out, ivs[j])
+                }
+                out.push_u64_le(version)
+            }
+            .Multimethod { name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => {
+                out.push_byte(OBJ_MULTIMETHOD)
+                out.push_u32_le(slot.gen)
+                push_str(mut out, name)
+                push_jval(mut out, dispatch_fn)
+                push_jval(mut out, default_val)
+                push_jval(mut out, hierarchy_var)
+                push_jval(mut out, method_table)
+                push_jval(mut out, prefer_table)
+                out.push_u64_le(version)
+            }
+            .RecordInstance { type_id, fields, ext_map, meta } => {
+                out.push_byte(OBJ_RECORD)
+                out.push_u32_le(slot.gen)
+                out.push_u32_le(type_id)
+                push_jval_slice(mut out, fields)
+                push_jval(mut out, ext_map)
+                push_jval(mut out, meta)
+            }
+            .DeftypeInstance { type_id, fields } => {
+                out.push_byte(OBJ_DEFTYPE)
+                out.push_u32_le(slot.gen)
+                out.push_u32_le(type_id)
+                push_jval_slice(mut out, fields)
+            }
+            .Throwable { class_id, message, data, cause, stack_trace } => {
+                out.push_byte(OBJ_THROWABLE)
+                out.push_u32_le(slot.gen)
+                out.push_u32_le(class_id)
+                push_jval(mut out, message)
+                push_jval(mut out, data)
+                push_jval(mut out, cause)
+                push_jval(mut out, stack_trace)
+            }
+            .RegexObj { pattern, compiled_id } => {
+                out.push_byte(OBJ_REGEX)
+                out.push_u32_le(slot.gen)
+                push_str(mut out, pattern)
+                out.push_u32_le(compiled_id)
+            }
+            .SchemePair { car, cdr } => {
+                out.push_byte(OBJ_SCHEME_PAIR)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, car)
+                push_jval(mut out, cdr)
+            }
+            .SchemeVec { items } => {
+                out.push_byte(OBJ_SCHEME_VEC)
+                out.push_u32_le(slot.gen)
+                push_jval_slice(mut out, items)
+            }
+            .SchemeProc { name, proc_id } => {
+                out.push_byte(OBJ_SCHEME_PROC)
+                out.push_u32_le(slot.gen)
+                push_str(mut out, name)
+                out.push_u32_le(proc_id)
+            }
+            .TransientVector { .. } => {
+                out.push_byte(OBJ_SPENT_TRANSIENT_VEC)
+                out.push_u32_le(slot.gen)
+            }
+            .TransientMap { .. } => {
+                out.push_byte(OBJ_SPENT_TRANSIENT_MAP)
+                out.push_u32_le(slot.gen)
+            }
+            .TransientSet { .. } => {
+                out.push_byte(OBJ_SPENT_TRANSIENT_SET)
+                out.push_u32_le(slot.gen)
+            }
+            // Already rejected in validate_and_collect_freeze.
+            .FiberHandle { .. } | .ChannelHandle { .. } | .EscapeToken { .. }
+            | .MultiShotCont { .. } | .BindingFrame { .. } | .BindingCell { .. }
+            | .JvmObj { .. } => {
+                out.push_byte(OBJ_FREE)
+                out.push_u32_le(slot.gen)
+            }
+        }
+    }
+    move out
+}
+
+priv fn encode_protos(vm: jolt.vm.eval.Vm) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(vm.protos.len() * 128 + 20)
+    out.push_u32_le(vm.boot_proto_id)
+    out.push_u32_le(vm.boot_call1_proto_id)
+    out.push_u32_le(vm.mask_wrap_proto_id)
+    out.push_u32_le(vm.unmask_wrap_proto_id)
+    out.push_u32_le(vm.protos.len().to_u32())
+    for i in 0..vm.protos.len() {
+        let p = vm.protos[i]
+        push_str(mut out, p.name)
+        push_str(mut out, p.ns_name)
+        out.push_u16_le(p.max_regs)
+        push_bool(mut out, p.jit_disabled)
+
+        out.push_u32_le(p.arities.len().to_u32())
+        for ar in p.arities {
+            out.push_u16_le(ar.param_count)
+            push_bool(mut out, ar.is_variadic)
+            out.push_u32_le(ar.entry_pc)
+            out.push_u16_le(ar.max_regs)
+        }
+
+        push_u32_slice(mut out, p.code)
+        push_jval_slice(mut out, p.consts)
+
+        out.push_u32_le(p.upvalues.len().to_u32())
+        for uv in p.upvalues {
+            push_bool(mut out, uv.is_local)
+            out.push_u16_le(uv.index)
+        }
+
+        out.push_u32_le(p.switches.len().to_u32())
+        for j in 0..p.switches.len() {
+            let sw = p.switches[j]
+            push_jval_slice(mut out, sw.keys)
+            push_u32_slice(mut out, sw.targets)
+            out.push_u32_le(sw.default_pc)
+            push_bool(mut out, sw.is_int_dense)
+            out.push_u64_le(sw.min_int.to_u64())
+            push_u32_slice(mut out, sw.dense_targets)
+        }
+
+        out.push_u32_le(p.handlers.len().to_u32())
+        for h in p.handlers {
+            push_jval(mut out, h.catch_class)
+            out.push_u32_le(h.catch_pc)
+            out.push_u32_le(h.finally_pc)
+            out.push_u16_le(h.exc_reg)
+            let flags: u8 = (if h.has_catch { 1u8 } else { 0u8 })
+                | (if h.has_finally { 2u8 } else { 0u8 })
+            out.push_byte(flags)
+        }
+
+        push_u32_slice(mut out, p.line_table)
+    }
+    move out
+}
+
+priv fn encode_ics(ics: jolt.vm.bytecode.IcTable) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_u32_le(ics.get_var.len().to_u32())
+    for ic in ics.get_var {
+        out.push_u32_le(ic.var_id)
+    }
+    out.push_u32_le(ics.call_direct.len().to_u32())
+    for ic in ics.call_direct {
+        out.push_u32_le(ic.var_id)
+    }
+    out.push_u32_le(ics.get_keyword.len().to_u32())
+    for ic in ics.get_keyword {
+        out.push_u32_le(ic.kw_id)
+    }
+    out.push_u32_le(ics.get_field.len().to_u32())
+    out.push_u32_le(ics.protocol_call.len().to_u32())
+    for ic in ics.protocol_call {
+        out.push_u32_le(ic.proto_id)
+    }
+    out.push_u32_le(ics.invoke_method.len().to_u32())
+    for ic in ics.invoke_method {
+        out.push_u32_le(ic.method_sym)
+    }
+    move out
+}
+
+priv fn encode_vm_env(env: jolt.vm.var_ns.VmEnv, preempt_quantum: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(env.vars.len() * 64 + env.namespaces.len() * 64 + 64)
+    out.push_u64_le(env.protocol_version)
+    out.push_u64_le(env.multimethod_version)
+    out.push_u32_le(env.core_ns_id)
+    out.push_u32_le(env.user_ns_id)
+    out.push_u32_le(env.txn_var_id)
+    out.push_u32_le(env.ns_var_id)
+    out.push_u64_le(preempt_quantum)
+
+    // Vars
+    out.push_u32_le(env.vars.len().to_u32())
+    for i in 0..env.vars.len() {
+        let v = env.vars[i]
+        out.push_u32_le(v.ns_id)
+        push_str(mut out, v.ns_name)
+        push_str(mut out, v.name)
+        push_jval(mut out, v.root)
+        out.push_u64_le(v.root_version)
+        let flags: u8 = (if v.ever_bound { 1u8 } else { 0u8 })
+            | (if v.is_dynamic { 2u8 } else { 0u8 })
+            | (if v.is_macro { 4u8 } else { 0u8 })
+            | (if v.is_private { 8u8 } else { 0u8 })
+            | (if v.is_bound { 16u8 } else { 0u8 })
+        out.push_byte(flags)
+        push_jval(mut out, v.meta)
+        push_jval(mut out, v.validator)
+        push_jval(mut out, v.watches)
+    }
+
+    // Namespaces
+    out.push_u32_le(env.namespaces.len().to_u32())
+    for i in 0..env.namespaces.len() {
+        let ns = env.namespaces[i]
+        push_str(mut out, ns.name)
+        push_str_u32_map(mut out, ns.mappings)
+        push_str_u32_map(mut out, ns.aliases)
+        push_str_u32_map(mut out, ns.imports)
+        push_str_u32_map(mut out, ns.refers)
+        push_jval(mut out, ns.meta)
+    }
+
+    // TypeDefs
+    out.push_u32_le(env.types.len().to_u32())
+    for i in 0..env.types.len() {
+        let td = env.types[i]
+        push_str(mut out, td.name)
+        push_str(mut out, td.ns_name)
+        push_bool(mut out, td.is_record)
+        out.push_u32_le(td.class_id)
+        out.push_u32_le(td.fields.len().to_u32())
+        for j in 0..td.fields.len() {
+            push_str(mut out, td.fields[j])
+            out.push_u32_le(td.field_kw_ids[j])
+            push_bool(mut out, td.mutable_fields[j])
+        }
+        let pks = td.proto_impls.keys_view()
+        let pvs = td.proto_impls.values_view()
+        out.push_u32_le(pks.len().to_u32())
+        for j in 0..pks.len() {
+            out.push_u32_le(pks[j])
+            push_jval_slice(mut out, pvs[j])
+        }
+    }
+
+    // Protocol & multimethod registries
+    push_u32_slice(mut out, env.protocols)
+    push_u32_slice(mut out, env.multimethods)
+    move out
+}
+
+// ============================================================================
+// Section decoders (Pass 1: allocate slots & populate raw structures)
+// ============================================================================
+
+priv fn decode_keywords(sec: [u8]) -> Result<jolt.vm.intern.KeywordTable, str> {
+    let at: u64 = 0
+    let n = read_u32(sec, mut at, "keywords")?.to_u64()
+    let tbl = jolt.vm.intern.KeywordTable.new()
+    tbl.entries.reserve(n)
+    for i in 0..n {
+        let has_ns = read_bool(sec, mut at, "keywords.has_ns")?
+        let ns: Option<str> = if has_ns {
+            .Some(read_str(sec, mut at, "keywords.ns")?)
+        } else {
+            .None
+        }
+        let name = read_str(sec, mut at, "keywords.name")?
+        let got_id = jolt.vm.intern.intern_keyword(mut tbl, ns, name)
+        if got_id.to_u64() != i {
+            return .Err("duplicate keyword entry at index $i (mapped to $got_id)")
+        }
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in keywords section")
+    }
+    .Ok(move tbl)
+}
+
+priv fn decode_sym_spellings(sec: [u8]) -> Result<jolt.vm.intern.SymSpellingTable, str> {
+    let at: u64 = 0
+    let n = read_u32(sec, mut at, "sym_spellings")?.to_u64()
+    let tbl = jolt.vm.intern.SymSpellingTable.new()
+    tbl.entries.reserve(n)
+    for i in 0..n {
+        let has_ns = read_bool(sec, mut at, "sym_spellings.has_ns")?
+        let ns: Option<str> = if has_ns {
+            .Some(read_str(sec, mut at, "sym_spellings.ns")?)
+        } else {
+            .None
+        }
+        let name = read_str(sec, mut at, "sym_spellings.name")?
+        let got_id = jolt.vm.intern.intern_sym_spelling(mut tbl, ns, name)
+        if got_id.to_u64() != i {
+            return .Err("duplicate sym_spelling entry at index $i (mapped to $got_id)")
+        }
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in sym_spellings section")
+    }
+    .Ok(move tbl)
+}
+
+priv fn decode_strings(sec: [u8]) -> Result<jolt.vm.intern.StringPool, str> {
+    let at: u64 = 0
+    let n = read_u32(sec, mut at, "strings")?.to_u64()
+    if n > (sec.len() - at) / 5 {
+        return .Err("truncated strings section ($n entries)")
+    }
+    let entries: Vec<jolt.vm.intern.StringEntry> = Vec.with_capacity(n)
+    let free_ids: Vec<u32> = []
+    let live_count: u64 = 0
+    for i in 0..n {
+        if sec.len() - at < 5 {
+            return .Err("truncated string slot $i")
+        }
+        let alive_b = sec[at]
+        if alive_b > 1u8 {
+            return .Err("invalid string alive flag $alive_b at slot $i")
+        }
+        let gen = le_u32(sec, at + 1)
+        at += 5
+        if alive_b == 1u8 {
+            let text = read_str(sec, mut at, "strings.text")?
+            if sec.len() - at < 12 {
+                return .Err("truncated string metadata at slot $i")
+            }
+            let cp_len = le_u32(sec, at)
+            let java_hash = le_u32(sec, at + 4).to_i32()
+            let hasheq = le_u32(sec, at + 8).to_i32()
+            at += 12
+            if cp_len.to_u64() > text.len() {
+                return .Err("invalid string cp_len $cp_len > byte len ${text.len()} at slot $i")
+            }
+            entries.push(jolt.vm.intern.StringEntry {
+                alive: true
+                marked: false
+                gen
+                text: move text
+                cp_len
+                java_hash
+                hasheq
+            })
+            live_count += 1
+        } else {
+            entries.push(jolt.vm.intern.StringEntry {
+                alive: false
+                marked: false
+                gen
+                text: ""
+                cp_len: 0
+                java_hash: 0
+                hasheq: 0
+            })
+            free_ids.push(i.to_u32())
+        }
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in strings section")
+    }
+    .Ok(jolt.vm.intern.StringPool {
+        entries: move entries
+        free_ids: move free_ids
+        live_count
+    })
+}
+
+priv fn decode_host_fn_remap(sec: [u8], host_lookup: Map<str, u32>) -> Result<Map<u32, u32>, str> {
+    let at: u64 = 0
+    let n = read_u32(sec, mut at, "host_fns")?.to_u64()
+    if n > (sec.len() - at) / 8 {
+        return .Err("truncated host_fns section ($n entries)")
+    }
+    let remap: Map<u32, u32> = Map.with_capacity(n)
+    for _ in 0..n {
+        let old_id = read_u32(sec, mut at, "host_fns.id")?
+        let name = read_str(sec, mut at, "host_fns.name")?
+        if name.is_empty() {
+            return .Err("empty host function name for id $old_id")
+        }
+        if remap.contains(old_id) {
+            return .Err("duplicate host function id $old_id in image")
+        }
+        let .Some(new_id_v) = host_lookup.get_view(name) else {
+            return .Err("missing required symbolic host function: '$name'")
+        }
+        let new_id = new_id_v.to_owned()
+        if new_id == jolt.vm.value.NO_ID {
+            return .Err("invalid host function id NO_ID mapped for '$name'")
+        }
+        remap.insert(old_id, new_id)
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in host_fns section")
+    }
+    .Ok(move remap)
+}
+
+priv fn decode_vec_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.VecNodeSlot>, Vec<u32>, u64), str> {
+    let at: u64 = 0
+    let n = read_u32(sec, mut at, "vec_nodes")?.to_u64()
+    if n > (sec.len() - at) / 5 {
+        return .Err("truncated vec_nodes section ($n slots)")
+    }
+    let slots: Vec<jolt.vm.heap.VecNodeSlot> = Vec.with_capacity(n)
+    let free_ids: Vec<u32> = []
+    let live_count: u64 = 0
+    for i in 0..n {
+        if sec.len() - at < 5 {
+            return .Err("truncated vec_node slot $i")
+        }
+        let tag = sec[at]
+        let gen = le_u32(sec, at + 1)
+        at += 5
+        match tag {
+            VEC_NODE_FREE => {
+                slots.push(jolt.vm.heap.VecNodeSlot {
+                    alive: false
+                    marked: false
+                    gen
+                    edit_id: 0
+                    kind: .Free
+                })
+                free_ids.push(i.to_u32())
+            }
+            VEC_NODE_INTERNAL => {
+                let edit_id = read_u64(sec, mut at, "vec_nodes.internal.edit_id")?
+                let children = read_u32_vec(sec, mut at, "vec_nodes.internal.children")?
+                slots.push(jolt.vm.heap.VecNodeSlot {
+                    alive: true
+                    marked: false
+                    gen
+                    edit_id
+                    kind: .Internal { children: move children }
+                })
+                live_count += 1
+            }
+            VEC_NODE_LEAF => {
+                let edit_id = read_u64(sec, mut at, "vec_nodes.leaf.edit_id")?
+                let items = read_jval_vec(sec, mut at, "vec_nodes.leaf.items")?
+                slots.push(jolt.vm.heap.VecNodeSlot {
+                    alive: true
+                    marked: false
+                    gen
+                    edit_id
+                    kind: .Leaf { items: move items }
+                })
+                live_count += 1
+            }
+            _ => return .Err("unknown vec_node tag $tag at slot $i")
+        }
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in vec_nodes section")
+    }
+    .Ok((move slots, move free_ids, live_count))
+}
+
+priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, Vec<u32>, u64), str> {
+    let at: u64 = 0
+    let n = read_u32(sec, mut at, "hamt_nodes")?.to_u64()
+    if n > (sec.len() - at) / 5 {
+        return .Err("truncated hamt_nodes section ($n slots)")
+    }
+    let slots: Vec<jolt.vm.heap.HamtNodeSlot> = Vec.with_capacity(n)
+    let free_ids: Vec<u32> = []
+    let live_count: u64 = 0
+    for i in 0..n {
+        if sec.len() - at < 5 {
+            return .Err("truncated hamt_node slot $i")
+        }
+        let tag = sec[at]
+        let gen = le_u32(sec, at + 1)
+        at += 5
+        match tag {
+            HAMT_NODE_FREE => {
+                slots.push(jolt.vm.heap.HamtNodeSlot {
+                    alive: false
+                    marked: false
+                    gen
+                    edit_id: 0
+                    kind: .Free
+                })
+                free_ids.push(i.to_u32())
+            }
+            HAMT_NODE_BITMAP => {
+                if sec.len() - at < 16 {
+                    return .Err("truncated hamt bitmap header at slot $i")
+                }
+                let edit_id = le_u64(sec, at)
+                let bitmap = le_u32(sec, at + 8)
+                let ecnt = le_u32(sec, at + 12).to_u64()
+                at += 16
+                if ecnt > (sec.len() - at) / 5 {
+                    return .Err("truncated hamt bitmap entries ($ecnt) at slot $i")
+                }
+                let entries: Vec<jolt.vm.heap.HamtEntry> = Vec.with_capacity(ecnt)
+                for _ in 0..ecnt {
+                    let ekind = read_u8(sec, mut at, "hamt_nodes.entry.kind")?
+                    if ekind == HAMT_ENTRY_KV {
+                        if sec.len() - at < 16 {
+                            return .Err("truncated hamt Kv entry at slot $i")
+                        }
+                        let key = jolt.vm.value.JVal { word: le_u64(sec, at) }
+                        let val = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+                        at += 16
+                        entries.push(.Kv { key, val })
+                    } else if ekind == HAMT_ENTRY_SUBNODE {
+                        let node_id = read_u32(sec, mut at, "hamt_nodes.subnode")?
+                        entries.push(.SubNode { node_id })
+                    } else {
+                        return .Err("unknown hamt entry kind $ekind at slot $i")
+                    }
+                }
+                slots.push(jolt.vm.heap.HamtNodeSlot {
+                    alive: true
+                    marked: false
+                    gen
+                    edit_id
+                    kind: .Bitmap { bitmap, entries: move entries }
+                })
+                live_count += 1
+            }
+            HAMT_NODE_COLLISION => {
+                if sec.len() - at < 16 {
+                    return .Err("truncated hamt collision header at slot $i")
+                }
+                let edit_id = le_u64(sec, at)
+                let hash = le_u32(sec, at + 8).to_i32()
+                let pair_cnt = le_u32(sec, at + 12).to_u64()
+                at += 16
+                if pair_cnt > (sec.len() - at) / 16 {
+                    return .Err("truncated hamt collision pairs ($pair_cnt) at slot $i")
+                }
+                let keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pair_cnt)
+                let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pair_cnt)
+                let ks = sec[at..(at + pair_cnt * 8)]
+                let off: u64 = 0
+                for _ in 0..pair_cnt {
+                    keys.push(jolt.vm.value.JVal { word: le_u64(ks, off) })
+                    off += 8
+                }
+                at += pair_cnt * 8
+                let vs = sec[at..(at + pair_cnt * 8)]
+                off = 0
+                for _ in 0..pair_cnt {
+                    vals.push(jolt.vm.value.JVal { word: le_u64(vs, off) })
+                    off += 8
+                }
+                at += pair_cnt * 8
+                slots.push(jolt.vm.heap.HamtNodeSlot {
+                    alive: true
+                    marked: false
+                    gen
+                    edit_id
+                    kind: .Collision { hash, keys: move keys, vals: move vals }
+                })
+                live_count += 1
+            }
+            _ => return .Err("unknown hamt_node tag $tag at slot $i")
+        }
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in hamt_nodes section")
+    }
+    .Ok((move slots, move free_ids, live_count))
+}
+
+priv struct DecodedHeapMeta {
+    pub empty_vec_val: jolt.vm.value.JVal
+    pub empty_map_val: jolt.vm.value.JVal
+    pub empty_set_val: jolt.vm.value.JVal
+    pub empty_list_val: jolt.vm.value.JVal
+    pub next_edit_id: u64
+    pub next_gc_threshold: u64
+    pub host_roots: Vec<jolt.vm.value.JVal>
+    pub objs: Vec<jolt.vm.heap.HeapSlot>
+    pub free_objs: Vec<u32>
+    pub live_objs: u64
+}
+
+priv fn decode_heap_objs(sec: [u8]) -> Result<DecodedHeapMeta, str> {
+    let at: u64 = 0
+    if sec.len() < 48 {
+        return .Err("truncated heap metadata header")
+    }
+    let empty_vec_val = jolt.vm.value.JVal { word: le_u64(sec, 0) }
+    let empty_map_val = jolt.vm.value.JVal { word: le_u64(sec, 8) }
+    let empty_set_val = jolt.vm.value.JVal { word: le_u64(sec, 16) }
+    let empty_list_val = jolt.vm.value.JVal { word: le_u64(sec, 24) }
+    let next_edit_id = le_u64(sec, 32)
+    let next_gc_threshold = le_u64(sec, 40)
+    at = 48
+    let host_roots = read_jval_vec(sec, mut at, "heap.host_roots")?
+    let n = read_u32(sec, mut at, "heap.slot_count")?.to_u64()
+    if n > (sec.len() - at) / 5 {
+        return .Err("truncated heap slots ($n slots)")
+    }
+
+    let objs: Vec<jolt.vm.heap.HeapSlot> = Vec.with_capacity(n)
+    let free_objs: Vec<u32> = []
+    let live_objs: u64 = 0
+
+    for i in 0..n {
+        if sec.len() - at < 5 {
+            return .Err("truncated heap slot header at $i")
+        }
+        let tag = sec[at]
+        let gen = le_u32(sec, at + 1)
+        at += 5
+        if tag == OBJ_FREE {
+            objs.push(jolt.vm.heap.HeapSlot {
+                alive: false
+                marked: false
+                gen
+                obj: .Free
+            })
+            free_objs.push(i.to_u32())
+            continue
+        }
+        let obj = decode_one_heap_obj(tag, sec, mut at, i)?
+        objs.push(jolt.vm.heap.HeapSlot {
+            alive: true
+            marked: false
+            gen
+            obj: move obj
+        })
+        live_objs += 1
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in heap_objs section")
+    }
+    .Ok(DecodedHeapMeta {
+        empty_vec_val
+        empty_map_val
+        empty_set_val
+        empty_list_val
+        next_edit_id
+        next_gc_threshold
+        host_roots: move host_roots
+        objs: move objs
+        free_objs: move free_objs
+        live_objs
+    })
+}
+
+priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> Result<jolt.vm.heap.HeapObj, str> {
+    match tag {
+        OBJ_LONG64 => {
+            let n = read_i64(sec, mut at, "Long64")?
+            .Ok(.Long64(n))
+        }
+        OBJ_RAW_DOUBLE => {
+            if sec.len() - at < 9 {
+                return .Err("truncated RawDouble at slot $slot_idx")
+            }
+            let bits = le_u64(sec, at)
+            let b = sec[at + 8]
+            if b > 1u8 {
+                return .Err("invalid RawDouble boxed flag at slot $slot_idx")
+            }
+            at += 9
+            .Ok(.RawDouble { bits, boxed: b == 1u8 })
+        }
+        OBJ_BIGINT => {
+            let negative = read_bool(sec, mut at, "BigInt.negative")?
+            let d = read_u16_vec(sec, mut at, "BigInt.limbs")?
+            .Ok(.BigInt(bbp.vm.integer.BigInt { negative, d: move d }))
+        }
+        OBJ_RATIO => {
+            if sec.len() - at < 16 {
+                return .Err("truncated Ratio at slot $slot_idx")
+            }
+            let num = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let den = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            at += 16
+            .Ok(.Ratio { num, den })
+        }
+        OBJ_BIGDECIMAL => {
+            if sec.len() - at < 12 {
+                return .Err("truncated BigDecimal at slot $slot_idx")
+            }
+            let unscaled = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let scale = le_u32(sec, at + 8).to_i32()
+            at += 12
+            .Ok(.BigDecimal { unscaled, scale })
+        }
+        OBJ_SYMBOL => {
+            if sec.len() - at < 12 {
+                return .Err("truncated Symbol at slot $slot_idx")
+            }
+            let spelling_id = le_u32(sec, at)
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 4) }
+            at += 12
+            .Ok(.Symbol { spelling_id, meta })
+        }
+        OBJ_EMPTY_LIST => {
+            let meta = read_jval(sec, mut at, "EmptyList.meta")?
+            .Ok(.EmptyList { meta })
+        }
+        OBJ_LIST => {
+            if sec.len() - at < 33 {
+                return .Err("truncated List at slot $slot_idx")
+            }
+            let first = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let rest = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            let count = le_u32(sec, at + 16)
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 20) }
+            let hash_cache = le_u32(sec, at + 28).to_i32()
+            let hh = sec[at + 32]
+            if hh > 1u8 {
+                return .Err("invalid List has_hash at slot $slot_idx")
+            }
+            at += 33
+            .Ok(.List { first, rest, count, meta, hash_cache, has_hash: hh == 1u8 })
+        }
+        OBJ_CONS => {
+            if sec.len() - at < 24 {
+                return .Err("truncated Cons at slot $slot_idx")
+            }
+            let first = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let more = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 16) }
+            at += 24
+            .Ok(.Cons { first, more, meta })
+        }
+        OBJ_VECTOR => {
+            if sec.len() - at < 9 {
+                return .Err("truncated Vector header at slot $slot_idx")
+            }
+            let count = le_u32(sec, at)
+            let shift = sec[at + 4]
+            let root = le_u32(sec, at + 5)
+            at += 9
+            let tail = read_jval_vec(sec, mut at, "Vector.tail")?
+            if sec.len() - at < 13 {
+                return .Err("truncated Vector footer at slot $slot_idx")
+            }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let hash_cache = le_u32(sec, at + 8).to_i32()
+            let hh = sec[at + 12]
+            if hh > 1u8 {
+                return .Err("invalid Vector has_hash at slot $slot_idx")
+            }
+            at += 13
+            .Ok(.Vector { count, shift, root, tail: move tail, meta, hash_cache, has_hash: hh == 1u8 })
+        }
+        OBJ_SUBVEC => {
+            if sec.len() - at < 24 {
+                return .Err("truncated SubVec at slot $slot_idx")
+            }
+            let vec_val = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let start = le_u32(sec, at + 8)
+            let end = le_u32(sec, at + 12)
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 16) }
+            at += 24
+            .Ok(.SubVec { vec_val, start, end, meta })
+        }
+        OBJ_ARRAY_MAP => {
+            let n = read_u32(sec, mut at, "ArrayMap.len")?.to_u64()
+            if n > (sec.len() - at) / 16 {
+                return .Err("truncated ArrayMap ($n pairs) at slot $slot_idx")
+            }
+            let keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
+            let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
+            let ks = sec[at..(at + n * 8)]
+            let off: u64 = 0
+            for _ in 0..n {
+                keys.push(jolt.vm.value.JVal { word: le_u64(ks, off) })
+                off += 8
+            }
+            at += n * 8
+            let vs = sec[at..(at + n * 8)]
+            off = 0
+            for _ in 0..n {
+                vals.push(jolt.vm.value.JVal { word: le_u64(vs, off) })
+                off += 8
+            }
+            at += n * 8
+            if sec.len() - at < 13 {
+                return .Err("truncated ArrayMap footer at slot $slot_idx")
+            }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let hash_cache = le_u32(sec, at + 8).to_i32()
+            let hh = sec[at + 12]
+            if hh > 1u8 {
+                return .Err("invalid ArrayMap has_hash at slot $slot_idx")
+            }
+            at += 13
+            .Ok(.ArrayMap { keys: move keys, vals: move vals, meta, hash_cache, has_hash: hh == 1u8 })
+        }
+        OBJ_HASH_MAP => {
+            if sec.len() - at < 30 {
+                return .Err("truncated HashMap at slot $slot_idx")
+            }
+            let count = le_u32(sec, at)
+            let root = le_u32(sec, at + 4)
+            let hn = sec[at + 8]
+            if hn > 1u8 {
+                return .Err("invalid HashMap has_null at slot $slot_idx")
+            }
+            let null_val = jolt.vm.value.JVal { word: le_u64(sec, at + 9) }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 17) }
+            let hash_cache = le_u32(sec, at + 25).to_i32()
+            let hh = sec[at + 29]
+            if hh > 1u8 {
+                return .Err("invalid HashMap has_hash at slot $slot_idx")
+            }
+            at += 30
+            .Ok(.HashMap { count, root, has_null: hn == 1u8, null_val, meta, hash_cache, has_hash: hh == 1u8 })
+        }
+        OBJ_MAP_ENTRY => {
+            if sec.len() - at < 16 {
+                return .Err("truncated MapEntry at slot $slot_idx")
+            }
+            let key = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let val = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            at += 16
+            .Ok(.MapEntry { key, val })
+        }
+        OBJ_SORTED_MAP => {
+            let comparator = read_jval(sec, mut at, "SortedMap.comparator")?
+            let entries = read_jval_pair_vec(sec, mut at, "SortedMap.entries")?
+            let meta = read_jval(sec, mut at, "SortedMap.meta")?
+            .Ok(.SortedMap { comparator, entries: move entries, meta })
+        }
+        OBJ_HASH_SET => {
+            if sec.len() - at < 16 {
+                return .Err("truncated HashSet at slot $slot_idx")
+            }
+            let map_val = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            at += 16
+            .Ok(.HashSet { map_val, meta })
+        }
+        OBJ_SORTED_SET => {
+            if sec.len() - at < 16 {
+                return .Err("truncated SortedSet at slot $slot_idx")
+            }
+            let smap_val = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            at += 16
+            .Ok(.SortedSet { smap_val, meta })
+        }
+        OBJ_QUEUE => {
+            if sec.len() - at < 28 {
+                return .Err("truncated Queue at slot $slot_idx")
+            }
+            let front = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let rear = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            let count = le_u32(sec, at + 16)
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 20) }
+            at += 28
+            .Ok(.Queue { front, rear, count, meta })
+        }
+        OBJ_LAZY_SEQ => {
+            if sec.len() - at < 25 {
+                return .Err("truncated LazySeq at slot $slot_idx")
+            }
+            let thunk = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let seq_val = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            let r = sec[at + 16]
+            if r > 1u8 {
+                return .Err("invalid LazySeq realized flag at slot $slot_idx")
+            }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 17) }
+            at += 25
+            .Ok(.LazySeq { thunk, seq_val, realized: r == 1u8, meta })
+        }
+        OBJ_RANGE => {
+            if sec.len() - at < 57 {
+                return .Err("truncated Range at slot $slot_idx")
+            }
+            let start = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let end = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            let step = jolt.vm.value.JVal { word: le_u64(sec, at + 16) }
+            let il = sec[at + 24]
+            if il > 1u8 {
+                return .Err("invalid Range is_long flag at slot $slot_idx")
+            }
+            let cur_i64 = le_u64(sec, at + 25).to_i64()
+            let end_i64 = le_u64(sec, at + 33).to_i64()
+            let step_i64 = le_u64(sec, at + 41).to_i64()
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 49) }
+            at += 57
+            .Ok(.Range { start, end, step, is_long: il == 1u8, cur_i64, end_i64, step_i64, meta })
+        }
+        OBJ_CHUNKED_SEQ => {
+            let chunk = read_jval_vec(sec, mut at, "ChunkedSeq.chunk")?
+            if sec.len() - at < 20 {
+                return .Err("truncated ChunkedSeq footer at slot $slot_idx")
+            }
+            let offset = le_u32(sec, at)
+            let more = jolt.vm.value.JVal { word: le_u64(sec, at + 4) }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 12) }
+            at += 20
+            .Ok(.ChunkedSeq { chunk: move chunk, offset, more, meta })
+        }
+        OBJ_ARRAY_CHUNK => {
+            let items = read_jval_vec(sec, mut at, "ArrayChunk.items")?
+            if sec.len() - at < 8 {
+                return .Err("truncated ArrayChunk footer at slot $slot_idx")
+            }
+            let off = le_u32(sec, at)
+            let end = le_u32(sec, at + 4)
+            at += 8
+            .Ok(.ArrayChunk { items: move items, off, end })
+        }
+        OBJ_STRING_SEQ => {
+            if sec.len() - at < 12 {
+                return .Err("truncated StringSeq at slot $slot_idx")
+            }
+            let str_val = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let idx = le_u32(sec, at + 8)
+            at += 12
+            .Ok(.StringSeq { str_val, idx })
+        }
+        OBJ_REDUCED => {
+            let v = read_jval(sec, mut at, "Reduced")?
+            .Ok(.Reduced(v))
+        }
+        OBJ_CLOSURE => {
+            let proto_id = read_u32(sec, mut at, "Closure.proto_id")?
+            let upvalues = read_jval_vec(sec, mut at, "Closure.upvalues")?
+            let meta = read_jval(sec, mut at, "Closure.meta")?
+            .Ok(.Closure { proto_id, upvalues: move upvalues, meta })
+        }
+        OBJ_MUT_CELL => {
+            let val = read_jval(sec, mut at, "MutCell.val")?
+            .Ok(.MutCell { val })
+        }
+        OBJ_ATOM => {
+            if sec.len() - at < 32 {
+                return .Err("truncated Atom at slot $slot_idx")
+            }
+            let val = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            let validator = jolt.vm.value.JVal { word: le_u64(sec, at + 16) }
+            let watches = jolt.vm.value.JVal { word: le_u64(sec, at + 24) }
+            at += 32
+            .Ok(.Atom { val, meta, validator, watches })
+        }
+        OBJ_VOLATILE => {
+            let val = read_jval(sec, mut at, "Volatile.val")?
+            .Ok(.Volatile { val })
+        }
+        OBJ_DELAY => {
+            if sec.len() - at < 25 {
+                return .Err("truncated Delay at slot $slot_idx")
+            }
+            let fn_val = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let val = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            let err = jolt.vm.value.JVal { word: le_u64(sec, at + 16) }
+            let r = sec[at + 24]
+            if r > 1u8 {
+                return .Err("invalid Delay realized flag at slot $slot_idx")
+            }
+            at += 25
+            .Ok(.Delay { fn_val, val, err, realized: r == 1u8 })
+        }
+        OBJ_PROMISE => {
+            if sec.len() - at < 9 {
+                return .Err("truncated Promise at slot $slot_idx")
+            }
+            let val = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let r = sec[at + 8]
+            if r > 1u8 {
+                return .Err("invalid Promise realized flag at slot $slot_idx")
+            }
+            at += 9
+            .Ok(.Promise { val, realized: r == 1u8, waiters: [] })
+        }
+        OBJ_PROTOCOL => {
+            let id = read_u32(sec, mut at, "Protocol.id")?
+            let name = read_str(sec, mut at, "Protocol.name")?
+            let ns_name = read_str(sec, mut at, "Protocol.ns_name")?
+            let mcnt = read_u32(sec, mut at, "Protocol.method_count")?.to_u64()
+            if mcnt > (sec.len() - at) / 4 {
+                return .Err("truncated Protocol method_names at slot $slot_idx")
+            }
+            let method_names: Vec<str> = Vec.with_capacity(mcnt)
+            for _ in 0..mcnt {
+                method_names.push(read_str(sec, mut at, "Protocol.method_name")?)
+            }
+            let icnt = read_u32(sec, mut at, "Protocol.impl_count")?.to_u64()
+            if icnt > (sec.len() - at) / 8 {
+                return .Err("truncated Protocol impls at slot $slot_idx")
+            }
+            let impls: Map<u32, Vec<jolt.vm.value.JVal>> = Map.with_capacity(icnt)
+            for _ in 0..icnt {
+                let tid = read_u32(sec, mut at, "Protocol.impl.type_id")?
+                let fns = read_jval_vec(sec, mut at, "Protocol.impl.fns")?
+                impls.insert(tid, move fns)
+            }
+            let version = read_u64(sec, mut at, "Protocol.version")?
+            .Ok(.Protocol {
+                id
+                name: move name
+                ns_name: move ns_name
+                method_names: move method_names
+                impls: move impls
+                version
+            })
+        }
+        OBJ_MULTIMETHOD => {
+            let name = read_str(sec, mut at, "Multimethod.name")?
+            if sec.len() - at < 48 {
+                return .Err("truncated Multimethod at slot $slot_idx")
+            }
+            let dispatch_fn = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let default_val = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            let hierarchy_var = jolt.vm.value.JVal { word: le_u64(sec, at + 16) }
+            let method_table = jolt.vm.value.JVal { word: le_u64(sec, at + 24) }
+            let prefer_table = jolt.vm.value.JVal { word: le_u64(sec, at + 32) }
+            let version = le_u64(sec, at + 40)
+            at += 48
+            .Ok(.Multimethod {
+                name: move name
+                dispatch_fn
+                default_val
+                hierarchy_var
+                method_table
+                prefer_table
+                version
+            })
+        }
+        OBJ_RECORD => {
+            let type_id = read_u32(sec, mut at, "Record.type_id")?
+            let fields = read_jval_vec(sec, mut at, "Record.fields")?
+            if sec.len() - at < 16 {
+                return .Err("truncated Record footer at slot $slot_idx")
+            }
+            let ext_map = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            at += 16
+            .Ok(.RecordInstance { type_id, fields: move fields, ext_map, meta })
+        }
+        OBJ_DEFTYPE => {
+            let type_id = read_u32(sec, mut at, "Deftype.type_id")?
+            let fields = read_jval_vec(sec, mut at, "Deftype.fields")?
+            .Ok(.DeftypeInstance { type_id, fields: move fields })
+        }
+        OBJ_THROWABLE => {
+            if sec.len() - at < 36 {
+                return .Err("truncated Throwable at slot $slot_idx")
+            }
+            let class_id = le_u32(sec, at)
+            let message = jolt.vm.value.JVal { word: le_u64(sec, at + 4) }
+            let data = jolt.vm.value.JVal { word: le_u64(sec, at + 12) }
+            let cause = jolt.vm.value.JVal { word: le_u64(sec, at + 20) }
+            let stack_trace = jolt.vm.value.JVal { word: le_u64(sec, at + 28) }
+            at += 36
+            .Ok(.Throwable { class_id, message, data, cause, stack_trace })
+        }
+        OBJ_REGEX => {
+            let pattern = read_str(sec, mut at, "RegexObj.pattern")?
+            let compiled_id = read_u32(sec, mut at, "RegexObj.compiled_id")?
+            .Ok(.RegexObj { pattern: move pattern, compiled_id })
+        }
+        OBJ_SCHEME_PAIR => {
+            if sec.len() - at < 16 {
+                return .Err("truncated SchemePair at slot $slot_idx")
+            }
+            let car = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let cdr = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
+            at += 16
+            .Ok(.SchemePair { car, cdr })
+        }
+        OBJ_SCHEME_VEC => {
+            let items = read_jval_vec(sec, mut at, "SchemeVec.items")?
+            .Ok(.SchemeVec { items: move items })
+        }
+        OBJ_SCHEME_PROC => {
+            let name = read_str(sec, mut at, "SchemeProc.name")?
+            let proc_id = read_u32(sec, mut at, "SchemeProc.proc_id")?
+            .Ok(.SchemeProc { name: move name, proc_id })
+        }
+        OBJ_SPENT_TRANSIENT_VEC => {
+            .Ok(.TransientVector {
+                edit_id: 0
+                count: 0
+                shift: 5
+                root: jolt.vm.value.NO_ID
+                tail: []
+                persisted: true
+            })
+        }
+        OBJ_SPENT_TRANSIENT_MAP => {
+            .Ok(.TransientMap {
+                edit_id: 0
+                persisted: true
+                count: 0
+                root: jolt.vm.value.NO_ID
+                has_null: false
+                null_val: jolt.vm.value.JVal.nil()
+            })
+        }
+        OBJ_SPENT_TRANSIENT_SET => {
+            .Ok(.TransientSet {
+                tmap_val: jolt.vm.value.JVal.nil()
+                persisted: true
+            })
+        }
+        _ => .Err("unknown or disallowed HeapObj tag $tag at slot $slot_idx")
+    }
+}
+
+priv struct DecodedProtos {
+    pub boot_proto_id: u32
+    pub boot_call1_proto_id: u32
+    pub mask_wrap_proto_id: u32
+    pub unmask_wrap_proto_id: u32
+    pub protos: Vec<jolt.vm.bytecode.FnProto>
+}
+
+@overflow(wrap)
+priv fn decode_protos(sec: [u8]) -> Result<DecodedProtos, str> {
+    if sec.len() < 20 {
+        return .Err("truncated protos section header")
+    }
+    let boot_proto_id = le_u32(sec, 0)
+    let boot_call1_proto_id = le_u32(sec, 4)
+    let mask_wrap_proto_id = le_u32(sec, 8)
+    let unmask_wrap_proto_id = le_u32(sec, 12)
+    let n = le_u32(sec, 16).to_u64()
+    let at: u64 = 20
+
+    let protos: Vec<jolt.vm.bytecode.FnProto> = Vec.with_capacity(n)
+    for i in 0..n {
+        let name = read_str(sec, mut at, "proto.name")?
+        let ns_name = read_str(sec, mut at, "proto.ns_name")?
+        let max_regs = read_u16(sec, mut at, "proto.max_regs")?
+        let jit_disabled = read_bool(sec, mut at, "proto.jit_disabled")?
+
+        // Arities: 9 bytes each
+        let acnt = read_u32(sec, mut at, "proto.arities.len")?.to_u64()
+        if acnt > (sec.len() - at) / 9 {
+            return .Err("truncated proto[$i].arities ($acnt)")
+        }
+        let ar_slice = sec[at..(at + acnt * 9)]
+        let arities: Vec<jolt.vm.bytecode.FnArity> = Vec.with_capacity(acnt)
+        let off: u64 = 0
+        for _ in 0..acnt {
+            let iv = ar_slice[off + 2]
+            if iv > 1u8 {
+                return .Err("invalid arity is_variadic flag in proto[$i]")
+            }
+            arities.push(jolt.vm.bytecode.FnArity {
+                param_count: le_u16(ar_slice, off)
+                is_variadic: iv == 1u8
+                entry_pc: le_u32(ar_slice, off + 3)
+                max_regs: le_u16(ar_slice, off + 7)
+            })
+            off += 9
+        }
+        at += acnt * 9
+
+        let code = read_u32_vec(sec, mut at, "proto.code")?
+        let consts = read_jval_vec(sec, mut at, "proto.consts")?
+
+        // Upvalues: 3 bytes each
+        let ucnt = read_u32(sec, mut at, "proto.upvalues.len")?.to_u64()
+        if ucnt > (sec.len() - at) / 3 {
+            return .Err("truncated proto[$i].upvalues ($ucnt)")
+        }
+        let uv_slice = sec[at..(at + ucnt * 3)]
+        let upvalues: Vec<jolt.vm.bytecode.UpvalueSpec> = Vec.with_capacity(ucnt)
+        off = 0
+        for _ in 0..ucnt {
+            let il = uv_slice[off]
+            if il > 1u8 {
+                return .Err("invalid upvalue is_local flag in proto[$i]")
+            }
+            upvalues.push(jolt.vm.bytecode.UpvalueSpec {
+                is_local: il == 1u8
+                index: le_u16(uv_slice, off + 1)
+            })
+            off += 3
+        }
+        at += ucnt * 3
+
+        // Switch tables
+        let scnt = read_u32(sec, mut at, "proto.switches.len")?.to_u64()
+        let switches: Vec<jolt.vm.bytecode.SwitchTableEntry> = Vec.with_capacity(scnt)
+        for _ in 0..scnt {
+            let keys = read_jval_vec(sec, mut at, "proto.switch.keys")?
+            let targets = read_u32_vec(sec, mut at, "proto.switch.targets")?
+            if sec.len() - at < 13 {
+                return .Err("truncated switch metadata in proto[$i]")
+            }
+            let default_pc = le_u32(sec, at)
+            let id_b = sec[at + 4]
+            if id_b > 1u8 {
+                return .Err("invalid switch is_int_dense flag in proto[$i]")
+            }
+            let min_int = le_u64(sec, at + 5).to_i64()
+            at += 13
+            let dense_targets = read_u32_vec(sec, mut at, "proto.switch.dense_targets")?
+            switches.push(jolt.vm.bytecode.SwitchTableEntry {
+                keys: move keys
+                targets: move targets
+                default_pc
+                is_int_dense: id_b == 1u8
+                min_int
+                dense_targets: move dense_targets
+            })
+        }
+
+        // Handler specs: 19 bytes each
+        let hcnt = read_u32(sec, mut at, "proto.handlers.len")?.to_u64()
+        if hcnt > (sec.len() - at) / 19 {
+            return .Err("truncated proto[$i].handlers ($hcnt)")
+        }
+        let hs = sec[at..(at + hcnt * 19)]
+        let handlers: Vec<jolt.vm.bytecode.HandlerSpec> = Vec.with_capacity(hcnt)
+        off = 0
+        for _ in 0..hcnt {
+            let hf = hs[off + 18]
+            if hf > 3u8 {
+                return .Err("invalid handler flags $hf in proto[$i]")
+            }
+            handlers.push(jolt.vm.bytecode.HandlerSpec {
+                catch_class: jolt.vm.value.JVal { word: le_u64(hs, off) }
+                catch_pc: le_u32(hs, off + 8)
+                finally_pc: le_u32(hs, off + 12)
+                exc_reg: le_u16(hs, off + 16)
+                has_catch: (hf & 1u8) != 0u8
+                has_finally: (hf & 2u8) != 0u8
+            })
+            off += 19
+        }
+        at += hcnt * 19
+
+        let line_table = read_u32_vec(sec, mut at, "proto.line_table")?
+
+        // H13: jit_entry and execution counters ALWAYS reset to 0!
+        protos.push(jolt.vm.bytecode.FnProto {
+            id: i.to_u32()
+            name: move name
+            ns_name: move ns_name
+            arities: move arities
+            max_regs
+            code: move code
+            consts: move consts
+            upvalues: move upvalues
+            switches: move switches
+            handlers: move handlers
+            line_table: move line_table
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled
+        })
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in protos section")
+    }
+    .Ok(DecodedProtos {
+        boot_proto_id
+        boot_call1_proto_id
+        mask_wrap_proto_id
+        unmask_wrap_proto_id
+        protos: move protos
+    })
+}
+
+priv fn decode_ics(sec: [u8]) -> Result<jolt.vm.bytecode.IcTable, str> {
+    let at: u64 = 0
+    let gv_ids = read_u32_vec(sec, mut at, "ics.get_var")?
+    let cd_ids = read_u32_vec(sec, mut at, "ics.call_direct")?
+    let gk_ids = read_u32_vec(sec, mut at, "ics.get_keyword")?
+    let gf_cnt = read_u32(sec, mut at, "ics.get_field")?.to_u64()
+    let pc_ids = read_u32_vec(sec, mut at, "ics.protocol_call")?
+    let im_ids = read_u32_vec(sec, mut at, "ics.invoke_method")?
+    if at != sec.len() {
+        return .Err("trailing bytes in ics section")
+    }
+    if gf_cnt > 1_000_000 {
+        return .Err("excessive get_field IC count $gf_cnt")
+    }
+
+    let unb = jolt.vm.value.JVal.unbound()
+    let no_id = jolt.vm.value.NO_ID
+    let get_var: Vec<jolt.vm.bytecode.GetVarIC> = Vec.with_capacity(gv_ids.len())
+    for vid in gv_ids {
+        get_var.push(jolt.vm.bytecode.GetVarIC { var_id: vid, root_version: 0, cached_val: unb })
+    }
+    let call_direct: Vec<jolt.vm.bytecode.CallDirectIC> = Vec.with_capacity(cd_ids.len())
+    for vid in cd_ids {
+        call_direct.push(jolt.vm.bytecode.CallDirectIC { var_id: vid, root_version: 0, callee: unb })
+    }
+    let get_keyword: Vec<jolt.vm.bytecode.GetKeywordIC> = Vec.with_capacity(gk_ids.len())
+    for kid in gk_ids {
+        get_keyword.push(jolt.vm.bytecode.GetKeywordIC { kw_id: kid, type_id: no_id, field_idx: 0 })
+    }
+    let get_field: Vec<jolt.vm.bytecode.GetFieldIC> = Vec.with_capacity(gf_cnt)
+    for _ in 0..gf_cnt {
+        get_field.push(jolt.vm.bytecode.GetFieldIC { type_id: no_id, field_idx: 0 })
+    }
+    let protocol_call: Vec<jolt.vm.bytecode.ProtocolCallIC> = Vec.with_capacity(pc_ids.len())
+    for pid in pc_ids {
+        protocol_call.push(jolt.vm.bytecode.ProtocolCallIC { proto_id: pid, type_id: no_id, version: 0, method_fn: unb })
+    }
+    let invoke_method: Vec<jolt.vm.bytecode.InvokeMethodIC> = Vec.with_capacity(im_ids.len())
+    for ms in im_ids {
+        invoke_method.push(jolt.vm.bytecode.InvokeMethodIC { class_id: no_id, method_sym: ms, version: 0, target_id: no_id })
+    }
+
+    .Ok(jolt.vm.bytecode.IcTable {
+        get_var: move get_var
+        call_direct: move call_direct
+        get_keyword: move get_keyword
+        get_field: move get_field
+        protocol_call: move protocol_call
+        invoke_method: move invoke_method
+    })
+}
+
+priv fn decode_vm_env(sec: [u8]) -> Result<(jolt.vm.var_ns.VmEnv, u64), str> {
+    if sec.len() < 40 {
+        return .Err("truncated vm_env header")
+    }
+    let protocol_version = le_u64(sec, 0)
+    let multimethod_version = le_u64(sec, 8)
+    let core_ns_id = le_u32(sec, 16)
+    let user_ns_id = le_u32(sec, 20)
+    let txn_var_id = le_u32(sec, 24)
+    let ns_var_id = le_u32(sec, 28)
+    let preempt_quantum = le_u64(sec, 32)
+    let at: u64 = 40
+
+    // Vars
+    let vcnt = read_u32(sec, mut at, "vm_env.vars.len")?.to_u64()
+    if vcnt > (sec.len() - at) / 41 {
+        return .Err("truncated vm_env.vars ($vcnt)")
+    }
+    let vars: Vec<jolt.vm.var_ns.VarCell> = Vec.with_capacity(vcnt)
+    for i in 0..vcnt {
+        let ns_id = read_u32(sec, mut at, "var.ns_id")?
+        let ns_name = read_str(sec, mut at, "var.ns_name")?
+        let name = read_str(sec, mut at, "var.name")?
+        if sec.len() - at < 41 {
+            return .Err("truncated var[$i] body")
+        }
+        let root = jolt.vm.value.JVal { word: le_u64(sec, at) }
+        let root_version = le_u64(sec, at + 8)
+        let flags = sec[at + 16]
+        if flags > 31u8 {
+            return .Err("invalid var[$i] flags $flags")
+        }
+        let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 17) }
+        let validator = jolt.vm.value.JVal { word: le_u64(sec, at + 25) }
+        let watches = jolt.vm.value.JVal { word: le_u64(sec, at + 33) }
+        at += 41
+        vars.push(jolt.vm.var_ns.VarCell {
+            id: i.to_u32()
+            ns_id
+            ns_name: move ns_name
+            name: move name
+            root
+            root_version
+            ever_bound: (flags & 1u8) != 0u8
+            is_dynamic: (flags & 2u8) != 0u8
+            is_macro: (flags & 4u8) != 0u8
+            is_private: (flags & 8u8) != 0u8
+            is_bound: (flags & 16u8) != 0u8
+            meta
+            validator
+            watches
+        })
+    }
+
+    // Namespaces
+    let ncnt = read_u32(sec, mut at, "vm_env.namespaces.len")?.to_u64()
+    let namespaces: Vec<jolt.vm.var_ns.Namespace> = Vec.with_capacity(ncnt)
+    let ns_by_name: Map<str, u32> = Map.with_capacity(ncnt)
+    for i in 0..ncnt {
+        let name = read_str(sec, mut at, "ns.name")?
+        if ns_by_name.contains(name) {
+            return .Err("duplicate namespace name '$name' at index $i")
+        }
+        let mappings = read_str_u32_map(sec, mut at, "ns.mappings")?
+        let aliases = read_str_u32_map(sec, mut at, "ns.aliases")?
+        let imports = read_str_u32_map(sec, mut at, "ns.imports")?
+        let refers = read_str_u32_map(sec, mut at, "ns.refers")?
+        let meta = read_jval(sec, mut at, "ns.meta")?
+        ns_by_name.insert(name.clone(), i.to_u32())
+        namespaces.push(jolt.vm.var_ns.Namespace {
+            id: i.to_u32()
+            name: move name
+            mappings: move mappings
+            aliases: move aliases
+            imports: move imports
+            refers: move refers
+            meta
+        })
+    }
+
+    // TypeDefs
+    let tcnt = read_u32(sec, mut at, "vm_env.types.len")?.to_u64()
+    let types: Vec<jolt.vm.var_ns.TypeDef> = Vec.with_capacity(tcnt)
+    let type_by_name: Map<str, u32> = Map.with_capacity(tcnt)
+    for i in 0..tcnt {
+        let name = read_str(sec, mut at, "type.name")?
+        let ns_name = read_str(sec, mut at, "type.ns_name")?
+        let is_record = read_bool(sec, mut at, "type.is_record")?
+        let class_id = read_u32(sec, mut at, "type.class_id")?
+        let fcnt = read_u32(sec, mut at, "type.fields.len")?.to_u64()
+        let fields: Vec<str> = Vec.with_capacity(fcnt)
+        let field_kw_ids: Vec<u32> = Vec.with_capacity(fcnt)
+        let mutable_fields: Vec<bool> = Vec.with_capacity(fcnt)
+        for _ in 0..fcnt {
+            fields.push(read_str(sec, mut at, "type.field.name")?)
+            field_kw_ids.push(read_u32(sec, mut at, "type.field.kw_id")?)
+            mutable_fields.push(read_bool(sec, mut at, "type.field.mutable")?)
+        }
+        let picnt = read_u32(sec, mut at, "type.proto_impls.len")?.to_u64()
+        let proto_impls: Map<u32, Vec<jolt.vm.value.JVal>> = Map.with_capacity(picnt)
+        for _ in 0..picnt {
+            let pid = read_u32(sec, mut at, "type.proto_impl.proto_id")?
+            let fns = read_jval_vec(sec, mut at, "type.proto_impl.fns")?
+            proto_impls.insert(pid, move fns)
+        }
+        let full = "$ns_name/$name"
+        type_by_name.insert(move full, i.to_u32())
+        types.push(jolt.vm.var_ns.TypeDef {
+            id: i.to_u32()
+            name: move name
+            ns_name: move ns_name
+            is_record
+            fields: move fields
+            field_kw_ids: move field_kw_ids
+            mutable_fields: move mutable_fields
+            class_id
+            proto_impls: move proto_impls
+        })
+    }
+
+    let protocols = read_u32_vec(sec, mut at, "vm_env.protocols")?
+    let multimethods = read_u32_vec(sec, mut at, "vm_env.multimethods")?
+    if at != sec.len() {
+        return .Err("trailing bytes in vm_env section")
+    }
+
+    let env = jolt.vm.var_ns.VmEnv {
+        vars: move vars
+        namespaces: move namespaces
+        ns_by_name: move ns_by_name
+        types: move types
+        type_by_name: move type_by_name
+        protocols: move protocols
+        multimethods: move multimethods
+        protocol_version
+        multimethod_version
+        core_ns_id
+        user_ns_id
+        txn_var_id
+        ns_var_id
+    }
+    .Ok((move env, preempt_quantum))
+}
+
+// ============================================================================
+// Pass 2: Reference validation, bounds checking & HostFnId remapping (H13)
+// ============================================================================
+
+priv struct TableBounds {
+    pub kw_len: u64
+    pub sym_len: u64
+    pub str_len: u64
+    pub obj_len: u64
+    pub vec_node_len: u64
+    pub hamt_node_len: u64
+    pub var_len: u64
+    pub ns_len: u64
+    pub type_len: u64
+    pub proto_len: u64
+    pub protocol_len: u64
+}
+
+priv fn validate_and_remap_val(
+    v: jolt.vm.value.JVal,
+    str_entries: [jolt.vm.intern.StringEntry],
+    obj_slots: [jolt.vm.heap.HeapSlot],
+    bounds: TableBounds,
+    host_remap: Map<u32, u32>,
+    ctx: str
+) -> Result<jolt.vm.value.JVal, str> {
+    if !jolt.vm.value.valid_encoding(v) {
+        return .Err("invalid JVal encoding (word=${v.word}) in $ctx")
+    }
+    match jolt.vm.value.val_tag(v) {
+        .Double | .Fixnum | .Nil | .Bool | .Char | .Float32 | .Class | .Sentinel => .Ok(v)
+        .Keyword => {
+            let id = v.as_keyword_id().to_u64()
+            if id >= bounds.kw_len {
+                return .Err("KeywordId $id out of bounds (${bounds.kw_len}) in $ctx")
+            }
+            .Ok(v)
+        }
+        .SymSpelling => {
+            let id = v.as_sym_spelling_id().to_u64()
+            if id >= bounds.sym_len {
+                return .Err("SymSpellingId $id out of bounds (${bounds.sym_len}) in $ctx")
+            }
+            .Ok(v)
+        }
+        .Var => {
+            let id = v.as_var_id().to_u64()
+            if id >= bounds.var_len {
+                return .Err("VarId $id out of bounds (${bounds.var_len}) in $ctx")
+            }
+            .Ok(v)
+        }
+        .String => {
+            let id = v.as_string_id().to_u64()
+            if id >= bounds.str_len || !str_entries[id].alive {
+                return .Err("StringId $id out of bounds or dead in $ctx")
+            }
+            .Ok(v)
+        }
+        .Obj => {
+            let id = v.as_obj_id().to_u64()
+            if id >= bounds.obj_len || !obj_slots[id].alive {
+                return .Err("ObjId $id out of bounds or dead in $ctx")
+            }
+            .Ok(v)
+        }
+        .HostFn => {
+            let old_id = v.as_host_fn_id()
+            let .Some(new_id_v) = host_remap.get_view(old_id) else {
+                return .Err("unmapped HostFnId $old_id in $ctx")
+            }
+            .Ok(jolt.vm.value.JVal.host_fn_id(new_id_v.to_owned()))
+        }
+        .Invalid => .Err("invalid JVal tag in $ctx")
+    }
+}
+
+priv fn remap_jval_vec_in_place(
+    mut vals: Vec<jolt.vm.value.JVal>,
+    str_entries: [jolt.vm.intern.StringEntry],
+    obj_slots: [jolt.vm.heap.HeapSlot],
+    bounds: TableBounds,
+    host_remap: Map<u32, u32>,
+    ctx: str
+) -> Result<(), str> {
+    for i in 0..vals.len() {
+        vals[i] = validate_and_remap_val(vals[i], str_entries, obj_slots, bounds, host_remap, ctx)?
+    }
+    .Ok(())
+}
+
+priv fn validate_vec_node_id(node_id: u32, nodes: [jolt.vm.heap.VecNodeSlot], ctx: str) -> Result<(), str> {
+    if node_id == jolt.vm.value.NO_ID {
+        return .Ok(())
+    }
+    let u = node_id.to_u64()
+    if u >= nodes.len() || !nodes[u].alive {
+        return .Err("VecNodeId $node_id out of bounds or dead in $ctx")
+    }
+    .Ok(())
+}
+
+priv fn validate_hamt_node_id(node_id: u32, nodes: [jolt.vm.heap.HamtNodeSlot], ctx: str) -> Result<(), str> {
+    if node_id == jolt.vm.value.NO_ID {
+        return .Ok(())
+    }
+    let u = node_id.to_u64()
+    if u >= nodes.len() || !nodes[u].alive {
+        return .Err("HamtNodeId $node_id out of bounds or dead in $ctx")
+    }
+    .Ok(())
+}
+
+priv fn rewrite_code_host_calls(mut code: Vec<u32>, host_remap: Map<u32, u32>, proto_idx: u64) -> Result<(), str> {
+    let pc: u64 = 0
+    while pc < code.len() {
+        let word = code[pc]
+        let op = jolt.vm.bytecode.dec_op(word)
+        let step = jolt.vm.bytecode.instr_word_len(word).to_u64()
+        if pc + step > code.len() {
+            return .Err("truncated wide instruction in proto[$proto_idx] at pc=$pc")
+        }
+        if op == jolt.vm.bytecode.OP_CALL_HOST {
+            let a = jolt.vm.bytecode.dec_a(word)
+            let old_id = jolt.vm.bytecode.dec_b(word).to_u32()
+            let c = jolt.vm.bytecode.dec_c(word)
+            let .Some(new_id_v) = host_remap.get_view(old_id) else {
+                return .Err("unmapped OP_CALL_HOST id $old_id in proto[$proto_idx] pc=$pc")
+            }
+            let new_id = new_id_v.to_owned()
+            if new_id > 255u32 {
+                return .Err("remapped host fn id $new_id exceeds 8-bit OP_CALL_HOST operand in proto[$proto_idx]")
+            }
+            code[pc] = jolt.vm.bytecode.enc_abc(op, a, new_id.to_u8(), c)
+        } else if op == jolt.vm.bytecode.OP_WIDE_REG {
+            let inner_op = jolt.vm.bytecode.dec_a(word)
+            if inner_op == jolt.vm.bytecode.OP_CALL_HOST {
+                let w1 = code[pc + 1]
+                let wa = jolt.vm.bytecode.dec_u16_hi(w1)
+                let old_id = jolt.vm.bytecode.dec_u16_lo(w1).to_u32()
+                let .Some(new_id_v) = host_remap.get_view(old_id) else {
+                    return .Err("unmapped wide OP_CALL_HOST id $old_id in proto[$proto_idx] pc=$pc")
+                }
+                let new_id = new_id_v.to_owned()
+                if new_id > 65535u32 {
+                    return .Err("remapped host fn id $new_id exceeds 16-bit wide OP_CALL_HOST operand in proto[$proto_idx]")
+                }
+                code[pc + 1] = jolt.vm.bytecode.enc_u16_pair(wa, new_id.to_u16())
+            }
+        }
+        pc += step
+    }
+    .Ok(())
+}
+
+priv fn validate_and_remap_heap_objs(
+    mut heap: jolt.vm.heap.Heap,
+    bounds: TableBounds,
+    host_remap: Map<u32, u32>
+) -> Result<(), str> {
+    // Snapshot alive flags of objs so we can validate self-references while mutating heap.objs[i].obj!
+    let obj_alive: Vec<bool> = Vec.with_capacity(heap.objs.len())
+    for i in 0..heap.objs.len() {
+        obj_alive.push(heap.objs[i].alive)
+    }
+
+    // Validate heap root JVals.
+    heap.empty_vec_val = validate_and_remap_val(heap.empty_vec_val, heap.intern.strings.entries, heap.objs, bounds, host_remap, "heap.empty_vec_val")?
+    heap.empty_map_val = validate_and_remap_val(heap.empty_map_val, heap.intern.strings.entries, heap.objs, bounds, host_remap, "heap.empty_map_val")?
+    heap.empty_set_val = validate_and_remap_val(heap.empty_set_val, heap.intern.strings.entries, heap.objs, bounds, host_remap, "heap.empty_set_val")?
+    heap.empty_list_val = validate_and_remap_val(heap.empty_list_val, heap.intern.strings.entries, heap.objs, bounds, host_remap, "heap.empty_list_val")?
+    if !heap.empty_vec_val.is_obj() || !heap.empty_map_val.is_obj() || !heap.empty_set_val.is_obj() || !heap.empty_list_val.is_obj() {
+        return .Err("heap empty collection sentinels must be valid live ObjIds")
+    }
+    for i in 0..heap.host_roots.len() {
+        heap.host_roots[i] = validate_and_remap_val(heap.host_roots[i], heap.intern.strings.entries, heap.objs, bounds, host_remap, "heap.host_roots")?
+    }
+
+    // Pass 2A: VecNode slots.
+    let vn_alive: Vec<bool> = Vec.with_capacity(heap.vec_nodes.len())
+    for i in 0..heap.vec_nodes.len() {
+        vn_alive.push(heap.vec_nodes[i].alive)
+    }
+    for i in 0..heap.vec_nodes.len() {
+        if !heap.vec_nodes[i].alive {
+            continue
+        }
+        let old = std.mem.replace(mut heap.vec_nodes[i].kind, .Free)
+        match move old {
+            .Free => ()
+            .Internal { children } => {
+                for c in children {
+                    if c != jolt.vm.value.NO_ID {
+                        let cu = c.to_u64()
+                        if cu >= vn_alive.len() || !vn_alive[cu] {
+                            return .Err("VecNode[$i].Internal child $c out of bounds or dead")
+                        }
+                    }
+                }
+                heap.vec_nodes[i].kind = .Internal { children: move children }
+            }
+            .Leaf { items } => {
+                for j in 0..items.len() {
+                    items[j] = validate_and_remap_val_fast(items[j], heap.intern.strings.entries, obj_alive, bounds, host_remap, "VecNode.Leaf")?
+                }
+                heap.vec_nodes[i].kind = .Leaf { items: move items }
+            }
+        }
+    }
+
+    // Pass 2B: HamtNode slots.
+    let hn_alive: Vec<bool> = Vec.with_capacity(heap.hamt_nodes.len())
+    for i in 0..heap.hamt_nodes.len() {
+        hn_alive.push(heap.hamt_nodes[i].alive)
+    }
+    for i in 0..heap.hamt_nodes.len() {
+        if !heap.hamt_nodes[i].alive {
+            continue
+        }
+        let old = std.mem.replace(mut heap.hamt_nodes[i].kind, .Free)
+        match move old {
+            .Free => ()
+            .Bitmap { bitmap, entries } => {
+                for j in 0..entries.len() {
+                    match entries[j] {
+                        .Kv { key, val } => {
+                            let rk = validate_and_remap_val_fast(key, heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Kv.key")?
+                            let rv = validate_and_remap_val_fast(val, heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Kv.val")?
+                            entries[j] = .Kv { key: rk, val: rv }
+                        }
+                        .SubNode { node_id } => {
+                            let nu = node_id.to_u64()
+                            if nu >= hn_alive.len() || !hn_alive[nu] {
+                                return .Err("HamtNode[$i].SubNode $node_id out of bounds or dead")
+                            }
+                        }
+                    }
+                }
+                heap.hamt_nodes[i].kind = .Bitmap { bitmap, entries: move entries }
+            }
+            .Collision { hash, keys, vals } => {
+                for j in 0..keys.len() {
+                    keys[j] = validate_and_remap_val_fast(keys[j], heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Collision.key")?
+                    vals[j] = validate_and_remap_val_fast(vals[j], heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Collision.val")?
+                }
+                heap.hamt_nodes[i].kind = .Collision { hash, keys: move keys, vals: move vals }
+            }
+        }
+    }
+
+    // Pass 2C: HeapObj slots (using obj_alive snapshot so replace+match has zero aliasing conflicts!).
+    for i in 0..heap.objs.len() {
+        if !heap.objs[i].alive {
+            continue
+        }
+        let old = std.mem.replace(mut heap.objs[i].obj, .Free)
+        let remapped = remap_one_heap_obj(
+            move old,
+            heap.intern.strings.entries,
+            obj_alive,
+            heap.vec_nodes,
+            heap.hamt_nodes,
+            bounds,
+            host_remap,
+            i
+        )?
+        heap.objs[i].obj = move remapped
+    }
+    .Ok(())
+}
+
+priv fn validate_and_remap_val_fast(
+    v: jolt.vm.value.JVal,
+    str_entries: [jolt.vm.intern.StringEntry],
+    obj_alive: [bool],
+    bounds: TableBounds,
+    host_remap: Map<u32, u32>,
+    ctx: str
+) -> Result<jolt.vm.value.JVal, str> {
+    if !jolt.vm.value.valid_encoding(v) {
+        return .Err("invalid JVal encoding (word=${v.word}) in $ctx")
+    }
+    match jolt.vm.value.val_tag(v) {
+        .Double | .Fixnum | .Nil | .Bool | .Char | .Float32 | .Class | .Sentinel => .Ok(v)
+        .Keyword => {
+            let id = v.as_keyword_id().to_u64()
+            if id >= bounds.kw_len {
+                return .Err("KeywordId $id out of bounds (${bounds.kw_len}) in $ctx")
+            }
+            .Ok(v)
+        }
+        .SymSpelling => {
+            let id = v.as_sym_spelling_id().to_u64()
+            if id >= bounds.sym_len {
+                return .Err("SymSpellingId $id out of bounds (${bounds.sym_len}) in $ctx")
+            }
+            .Ok(v)
+        }
+        .Var => {
+            let id = v.as_var_id().to_u64()
+            if id >= bounds.var_len {
+                return .Err("VarId $id out of bounds (${bounds.var_len}) in $ctx")
+            }
+            .Ok(v)
+        }
+        .String => {
+            let id = v.as_string_id().to_u64()
+            if id >= bounds.str_len || !str_entries[id].alive {
+                return .Err("StringId $id out of bounds or dead in $ctx")
+            }
+            .Ok(v)
+        }
+        .Obj => {
+            let id = v.as_obj_id().to_u64()
+            if id >= obj_alive.len() || !obj_alive[id] {
+                return .Err("ObjId $id out of bounds or dead in $ctx")
+            }
+            .Ok(v)
+        }
+        .HostFn => {
+            let old_id = v.as_host_fn_id()
+            let .Some(new_id_v) = host_remap.get_view(old_id) else {
+                return .Err("unmapped HostFnId $old_id in $ctx")
+            }
+            .Ok(jolt.vm.value.JVal.host_fn_id(new_id_v.to_owned()))
+        }
+        .Invalid => .Err("invalid JVal tag in $ctx")
+    }
+}
+
+priv fn remap_jval_vec_fast(
+    mut vals: Vec<jolt.vm.value.JVal>,
+    str_entries: [jolt.vm.intern.StringEntry],
+    obj_alive: [bool],
+    bounds: TableBounds,
+    host_remap: Map<u32, u32>,
+    ctx: str
+) -> Result<(), str> {
+    for i in 0..vals.len() {
+        vals[i] = validate_and_remap_val_fast(vals[i], str_entries, obj_alive, bounds, host_remap, ctx)?
+    }
+    .Ok(())
+}
+
+priv fn remap_one_heap_obj(
+    move obj: jolt.vm.heap.HeapObj,
+    str_entries: [jolt.vm.intern.StringEntry],
+    obj_alive: [bool],
+    vec_nodes: [jolt.vm.heap.VecNodeSlot],
+    hamt_nodes: [jolt.vm.heap.HamtNodeSlot],
+    bounds: TableBounds,
+    host_remap: Map<u32, u32>,
+    slot_idx: u64
+) -> Result<jolt.vm.heap.HeapObj, str> {
+    match move obj {
+        .Free => .Ok(.Free)
+        .Long64(n) => .Ok(.Long64(n))
+        .RawDouble { bits, boxed } => .Ok(.RawDouble { bits, boxed })
+        .BigInt(bi) => .Ok(.BigInt(move bi))
+        .Ratio { num, den } => {
+            let rn = validate_and_remap_val_fast(num, str_entries, obj_alive, bounds, host_remap, "Ratio.num")?
+            let rd = validate_and_remap_val_fast(den, str_entries, obj_alive, bounds, host_remap, "Ratio.den")?
+            .Ok(.Ratio { num: rn, den: rd })
+        }
+        .BigDecimal { unscaled, scale } => {
+            let ru = validate_and_remap_val_fast(unscaled, str_entries, obj_alive, bounds, host_remap, "BigDecimal.unscaled")?
+            .Ok(.BigDecimal { unscaled: ru, scale })
+        }
+        .Symbol { spelling_id, meta } => {
+            if spelling_id.to_u64() >= bounds.sym_len {
+                return .Err("Symbol[$slot_idx] spelling_id $spelling_id out of bounds")
+            }
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Symbol.meta")?
+            .Ok(.Symbol { spelling_id, meta: rm })
+        }
+        .EmptyList { meta } => {
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "EmptyList.meta")?
+            .Ok(.EmptyList { meta: rm })
+        }
+        .List { first, rest, count, meta, hash_cache, has_hash } => {
+            let rf = validate_and_remap_val_fast(first, str_entries, obj_alive, bounds, host_remap, "List.first")?
+            let rr = validate_and_remap_val_fast(rest, str_entries, obj_alive, bounds, host_remap, "List.rest")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "List.meta")?
+            .Ok(.List { first: rf, rest: rr, count, meta: rm, hash_cache, has_hash })
+        }
+        .Cons { first, more, meta } => {
+            let rf = validate_and_remap_val_fast(first, str_entries, obj_alive, bounds, host_remap, "Cons.first")?
+            let rmo = validate_and_remap_val_fast(more, str_entries, obj_alive, bounds, host_remap, "Cons.more")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Cons.meta")?
+            .Ok(.Cons { first: rf, more: rmo, meta: rm })
+        }
+        .Vector { count, shift, root, tail, meta, hash_cache, has_hash } => {
+            validate_vec_node_id(root, vec_nodes, "Vector.root")?
+            remap_jval_vec_fast(mut tail, str_entries, obj_alive, bounds, host_remap, "Vector.tail")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Vector.meta")?
+            .Ok(.Vector { count, shift, root, tail: move tail, meta: rm, hash_cache, has_hash })
+        }
+        .SubVec { vec_val, start, end, meta } => {
+            let rv = validate_and_remap_val_fast(vec_val, str_entries, obj_alive, bounds, host_remap, "SubVec.vec_val")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "SubVec.meta")?
+            .Ok(.SubVec { vec_val: rv, start, end, meta: rm })
+        }
+        .ArrayMap { keys, vals, meta, hash_cache, has_hash } => {
+            remap_jval_vec_fast(mut keys, str_entries, obj_alive, bounds, host_remap, "ArrayMap.keys")?
+            remap_jval_vec_fast(mut vals, str_entries, obj_alive, bounds, host_remap, "ArrayMap.vals")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "ArrayMap.meta")?
+            .Ok(.ArrayMap { keys: move keys, vals: move vals, meta: rm, hash_cache, has_hash })
+        }
+        .HashMap { count, root, has_null, null_val, meta, hash_cache, has_hash } => {
+            validate_hamt_node_id(root, hamt_nodes, "HashMap.root")?
+            let rnv = if has_null {
+                validate_and_remap_val_fast(null_val, str_entries, obj_alive, bounds, host_remap, "HashMap.null_val")?
+            } else {
+                jolt.vm.value.JVal.nil()
+            }
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "HashMap.meta")?
+            .Ok(.HashMap { count, root, has_null, null_val: rnv, meta: rm, hash_cache, has_hash })
+        }
+        .MapEntry { key, val } => {
+            let rk = validate_and_remap_val_fast(key, str_entries, obj_alive, bounds, host_remap, "MapEntry.key")?
+            let rv = validate_and_remap_val_fast(val, str_entries, obj_alive, bounds, host_remap, "MapEntry.val")?
+            .Ok(.MapEntry { key: rk, val: rv })
+        }
+        .SortedMap { comparator, entries, meta } => {
+            let rc = validate_and_remap_val_fast(comparator, str_entries, obj_alive, bounds, host_remap, "SortedMap.comparator")?
+            for j in 0..entries.len() {
+                let rk = validate_and_remap_val_fast(entries[j].0, str_entries, obj_alive, bounds, host_remap, "SortedMap.key")?
+                let rv = validate_and_remap_val_fast(entries[j].1, str_entries, obj_alive, bounds, host_remap, "SortedMap.val")?
+                entries[j] = (rk, rv)
+            }
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "SortedMap.meta")?
+            .Ok(.SortedMap { comparator: rc, entries: move entries, meta: rm })
+        }
+        .HashSet { map_val, meta } => {
+            let rmv = validate_and_remap_val_fast(map_val, str_entries, obj_alive, bounds, host_remap, "HashSet.map_val")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "HashSet.meta")?
+            .Ok(.HashSet { map_val: rmv, meta: rm })
+        }
+        .SortedSet { smap_val, meta } => {
+            let rsv = validate_and_remap_val_fast(smap_val, str_entries, obj_alive, bounds, host_remap, "SortedSet.smap_val")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "SortedSet.meta")?
+            .Ok(.SortedSet { smap_val: rsv, meta: rm })
+        }
+        .Queue { front, rear, count, meta } => {
+            let rf = validate_and_remap_val_fast(front, str_entries, obj_alive, bounds, host_remap, "Queue.front")?
+            let rr = validate_and_remap_val_fast(rear, str_entries, obj_alive, bounds, host_remap, "Queue.rear")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Queue.meta")?
+            .Ok(.Queue { front: rf, rear: rr, count, meta: rm })
+        }
+        .LazySeq { thunk, seq_val, realized, meta } => {
+            let rt = validate_and_remap_val_fast(thunk, str_entries, obj_alive, bounds, host_remap, "LazySeq.thunk")?
+            let rs = validate_and_remap_val_fast(seq_val, str_entries, obj_alive, bounds, host_remap, "LazySeq.seq_val")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "LazySeq.meta")?
+            .Ok(.LazySeq { thunk: rt, seq_val: rs, realized, meta: rm })
+        }
+        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, meta } => {
+            let rs = validate_and_remap_val_fast(start, str_entries, obj_alive, bounds, host_remap, "Range.start")?
+            let re = validate_and_remap_val_fast(end, str_entries, obj_alive, bounds, host_remap, "Range.end")?
+            let rst = validate_and_remap_val_fast(step, str_entries, obj_alive, bounds, host_remap, "Range.step")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Range.meta")?
+            .Ok(.Range { start: rs, end: re, step: rst, is_long, cur_i64, end_i64, step_i64, meta: rm })
+        }
+        .ChunkedSeq { chunk, offset, more, meta } => {
+            remap_jval_vec_fast(mut chunk, str_entries, obj_alive, bounds, host_remap, "ChunkedSeq.chunk")?
+            let rmo = validate_and_remap_val_fast(more, str_entries, obj_alive, bounds, host_remap, "ChunkedSeq.more")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "ChunkedSeq.meta")?
+            .Ok(.ChunkedSeq { chunk: move chunk, offset, more: rmo, meta: rm })
+        }
+        .ArrayChunk { items, off, end } => {
+            remap_jval_vec_fast(mut items, str_entries, obj_alive, bounds, host_remap, "ArrayChunk.items")?
+            .Ok(.ArrayChunk { items: move items, off, end })
+        }
+        .StringSeq { str_val, idx } => {
+            let rs = validate_and_remap_val_fast(str_val, str_entries, obj_alive, bounds, host_remap, "StringSeq.str_val")?
+            .Ok(.StringSeq { str_val: rs, idx })
+        }
+        .Reduced(v) => {
+            let rv = validate_and_remap_val_fast(v, str_entries, obj_alive, bounds, host_remap, "Reduced")?
+            .Ok(.Reduced(rv))
+        }
+        .Closure { proto_id, upvalues, meta } => {
+            if proto_id.to_u64() >= bounds.proto_len {
+                return .Err("Closure[$slot_idx] proto_id $proto_id out of bounds (${bounds.proto_len})")
+            }
+            remap_jval_vec_fast(mut upvalues, str_entries, obj_alive, bounds, host_remap, "Closure.upvalues")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Closure.meta")?
+            .Ok(.Closure { proto_id, upvalues: move upvalues, meta: rm })
+        }
+        .MutCell { val } => {
+            let rv = validate_and_remap_val_fast(val, str_entries, obj_alive, bounds, host_remap, "MutCell.val")?
+            .Ok(.MutCell { val: rv })
+        }
+        .Atom { val, meta, validator, watches } => {
+            let rv = validate_and_remap_val_fast(val, str_entries, obj_alive, bounds, host_remap, "Atom.val")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Atom.meta")?
+            let rvd = validate_and_remap_val_fast(validator, str_entries, obj_alive, bounds, host_remap, "Atom.validator")?
+            let rw = validate_and_remap_val_fast(watches, str_entries, obj_alive, bounds, host_remap, "Atom.watches")?
+            .Ok(.Atom { val: rv, meta: rm, validator: rvd, watches: rw })
+        }
+        .Volatile { val } => {
+            let rv = validate_and_remap_val_fast(val, str_entries, obj_alive, bounds, host_remap, "Volatile.val")?
+            .Ok(.Volatile { val: rv })
+        }
+        .Delay { fn_val, val, err, realized } => {
+            let rf = validate_and_remap_val_fast(fn_val, str_entries, obj_alive, bounds, host_remap, "Delay.fn_val")?
+            let rv = validate_and_remap_val_fast(val, str_entries, obj_alive, bounds, host_remap, "Delay.val")?
+            let re = validate_and_remap_val_fast(err, str_entries, obj_alive, bounds, host_remap, "Delay.err")?
+            .Ok(.Delay { fn_val: rf, val: rv, err: re, realized })
+        }
+        .Promise { val, realized, waiters } => {
+            let rv = validate_and_remap_val_fast(val, str_entries, obj_alive, bounds, host_remap, "Promise.val")?
+            .Ok(.Promise { val: rv, realized, waiters: move waiters })
+        }
+        .Protocol { id, name, ns_name, method_names, impls, version } => {
+            let vals_mut = impls.values_view_mut()
+            for mv in mut vals_mut {
+                remap_jval_vec_fast(mut mv, str_entries, obj_alive, bounds, host_remap, "Protocol.impls")?
+            }
+            .Ok(.Protocol { id, name: move name, ns_name: move ns_name, method_names: move method_names, impls: move impls, version })
+        }
+        .Multimethod { name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => {
+            let rd = validate_and_remap_val_fast(dispatch_fn, str_entries, obj_alive, bounds, host_remap, "Multimethod.dispatch_fn")?
+            let rdf = validate_and_remap_val_fast(default_val, str_entries, obj_alive, bounds, host_remap, "Multimethod.default_val")?
+            let rh = validate_and_remap_val_fast(hierarchy_var, str_entries, obj_alive, bounds, host_remap, "Multimethod.hierarchy_var")?
+            let rmt = validate_and_remap_val_fast(method_table, str_entries, obj_alive, bounds, host_remap, "Multimethod.method_table")?
+            let rpt = validate_and_remap_val_fast(prefer_table, str_entries, obj_alive, bounds, host_remap, "Multimethod.prefer_table")?
+            .Ok(.Multimethod {
+                name: move name
+                dispatch_fn: rd
+                default_val: rdf
+                hierarchy_var: rh
+                method_table: rmt
+                prefer_table: rpt
+                version
+            })
+        }
+        .RecordInstance { type_id, fields, ext_map, meta } => {
+            if type_id.to_u64() >= bounds.type_len {
+                return .Err("RecordInstance[$slot_idx] type_id $type_id out of bounds (${bounds.type_len})")
+            }
+            remap_jval_vec_fast(mut fields, str_entries, obj_alive, bounds, host_remap, "RecordInstance.fields")?
+            let re = validate_and_remap_val_fast(ext_map, str_entries, obj_alive, bounds, host_remap, "RecordInstance.ext_map")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "RecordInstance.meta")?
+            .Ok(.RecordInstance { type_id, fields: move fields, ext_map: re, meta: rm })
+        }
+        .DeftypeInstance { type_id, fields } => {
+            if type_id.to_u64() >= bounds.type_len {
+                return .Err("DeftypeInstance[$slot_idx] type_id $type_id out of bounds (${bounds.type_len})")
+            }
+            remap_jval_vec_fast(mut fields, str_entries, obj_alive, bounds, host_remap, "DeftypeInstance.fields")?
+            .Ok(.DeftypeInstance { type_id, fields: move fields })
+        }
+        .Throwable { class_id, message, data, cause, stack_trace } => {
+            let rmsg = validate_and_remap_val_fast(message, str_entries, obj_alive, bounds, host_remap, "Throwable.message")?
+            let rd = validate_and_remap_val_fast(data, str_entries, obj_alive, bounds, host_remap, "Throwable.data")?
+            let rc = validate_and_remap_val_fast(cause, str_entries, obj_alive, bounds, host_remap, "Throwable.cause")?
+            let rst = validate_and_remap_val_fast(stack_trace, str_entries, obj_alive, bounds, host_remap, "Throwable.stack_trace")?
+            .Ok(.Throwable { class_id, message: rmsg, data: rd, cause: rc, stack_trace: rst })
+        }
+        .RegexObj { pattern, compiled_id } => .Ok(.RegexObj { pattern: move pattern, compiled_id })
+        .SchemePair { car, cdr } => {
+            let rcar = validate_and_remap_val_fast(car, str_entries, obj_alive, bounds, host_remap, "SchemePair.car")?
+            let rcdr = validate_and_remap_val_fast(cdr, str_entries, obj_alive, bounds, host_remap, "SchemePair.cdr")?
+            .Ok(.SchemePair { car: rcar, cdr: rcdr })
+        }
+        .SchemeVec { items } => {
+            remap_jval_vec_fast(mut items, str_entries, obj_alive, bounds, host_remap, "SchemeVec.items")?
+            .Ok(.SchemeVec { items: move items })
+        }
+        .SchemeProc { name, proc_id } => .Ok(.SchemeProc { name: move name, proc_id })
+        .TransientVector { persisted, .. } => {
+            if !persisted {
+                return .Err("disallowed active TransientVector at slot $slot_idx")
+            }
+            .Ok(.TransientVector {
+                edit_id: 0
+                count: 0
+                shift: 5
+                root: jolt.vm.value.NO_ID
+                tail: []
+                persisted: true
+            })
+        }
+        .TransientMap { persisted, .. } => {
+            if !persisted {
+                return .Err("disallowed active TransientMap at slot $slot_idx")
+            }
+            .Ok(.TransientMap {
+                edit_id: 0
+                persisted: true
+                count: 0
+                root: jolt.vm.value.NO_ID
+                has_null: false
+                null_val: jolt.vm.value.JVal.nil()
+            })
+        }
+        .TransientSet { persisted, .. } => {
+            if !persisted {
+                return .Err("disallowed active TransientSet at slot $slot_idx")
+            }
+            .Ok(.TransientSet {
+                tmap_val: jolt.vm.value.JVal.nil()
+                persisted: true
+            })
+        }
+        _ => .Err("disallowed HeapObj variant at slot $slot_idx")
+    }
+}
+
+priv fn populate_host_fns_from_lookup(
+    host_lookup: Map<str, u32>,
+    mark_builtin: bool
+) -> (Vec<jolt.vm.eval.HostFnEntry>, Map<str, u32>) {
+    let ks = host_lookup.keys_view()
+    let vs = host_lookup.values_view()
+    let max_small: u64 = 0
+    let has_small = false
+    for i in 0..vs.len() {
+        let id = vs[i].to_u64()
+        if id < 65536 {
+            has_small = true
+            if id + 1 > max_small {
+                max_small = id + 1
+            }
+        }
+    }
+    let host_fns: Vec<jolt.vm.eval.HostFnEntry> = Vec.with_capacity(max_small)
+    if has_small {
+        for i in 0..max_small {
+            host_fns.push(jolt.vm.eval.HostFnEntry {
+                id: i.to_u32()
+                name: ""
+                builtin: false
+            })
+        }
+    }
+    let by_name: Map<str, u32> = Map.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        let name = ks[i]
+        let id = vs[i]
+        by_name.insert(name.clone(), id)
+        if id.to_u64() < host_fns.len() {
+            host_fns[id.to_u64()] = jolt.vm.eval.HostFnEntry {
+                id
+                name: name.clone()
+                builtin: mark_builtin
+            }
+        }
+    }
+    (move host_fns, move by_name)
+}
+
+// ============================================================================
+// Public Freeze / Thaw API (H13)
+// ============================================================================
+
+pub fn freeze_vm(vm: jolt.vm.eval.Vm, build_fingerprint: u64) -> Result<Vec<u8>, str> {
+    let host_links = validate_and_collect_freeze(vm)?
+
+    let sec_kw = encode_keywords(vm.heap.intern.keywords)
+    let sec_sym = encode_sym_spellings(vm.heap.intern.sym_spellings)
+    let sec_str = encode_strings(vm.heap.intern.strings)
+    let sec_hfn = encode_host_fns(host_links)
+    let sec_vn = encode_vec_nodes(vm.heap.vec_nodes)
+    let sec_hn = encode_hamt_nodes(vm.heap.hamt_nodes)
+    let sec_objs = encode_heap_objs(vm.heap)
+    let sec_protos = encode_protos(vm)
+    let sec_ics = encode_ics(vm.ics)
+    let sec_env = encode_vm_env(vm.env, vm.preempt_quantum)
+
+    let total_payload = sec_kw.len() + sec_sym.len() + sec_str.len() + sec_hfn.len()
+        + sec_vn.len() + sec_hn.len() + sec_objs.len() + sec_protos.len()
+        + sec_ics.len() + sec_env.len() + 90
+
+    let payload = std.bytes.Bytes.with_capacity(total_payload)
+    push_section(mut payload, SEC_KEYWORDS, sec_kw.view_of())
+    push_section(mut payload, SEC_SYM_SPELLINGS, sec_sym.view_of())
+    push_section(mut payload, SEC_STRINGS, sec_str.view_of())
+    push_section(mut payload, SEC_HOST_FNS, sec_hfn.view_of())
+    push_section(mut payload, SEC_VEC_NODES, sec_vn.view_of())
+    push_section(mut payload, SEC_HAMT_NODES, sec_hn.view_of())
+    push_section(mut payload, SEC_HEAP_OBJS, sec_objs.view_of())
+    push_section(mut payload, SEC_PROTOS, sec_protos.view_of())
+    push_section(mut payload, SEC_ICS, sec_ics.view_of())
+    push_section(mut payload, SEC_VM_ENV, sec_env.view_of())
+
+    let payload_slice = payload.view_of()
+    let checksum = fnv1a_64(payload_slice)
+
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE + payload_slice.len())
+    out.push_byte('J')
+    out.push_byte('I')
+    out.push_byte('M')
+    out.push_byte('G')
+    out.push_u32_le(FORMAT_VERSION)
+    out.push_u32_le(VALUE_LAYOUT_VERSION)
+    out.push_u32_le(OPCODE_VERSION)
+    out.push_u32_le(HEAP_SCHEMA_VERSION)
+    out.push_u32_le(HOST_ABI_VERSION)
+    out.push_u64_le(build_fingerprint)
+    out.push_u64_le(payload_slice.len())
+    out.push_u64_le(checksum)
+    out.push_bytes(payload_slice)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn thaw_vm_inner(
+    bytes: [u8],
+    expected_fingerprint: u64,
+    host_lookup: Map<str, u32>,
+    mark_builtin: bool
+) -> Result<jolt.vm.eval.Vm, str> {
+    // 1. Validate 48-byte JIMG header & checksum BEFORE decoding any payload bytes!
+    if bytes.len() < HEADER_SIZE {
+        return .Err("truncated JIMG header (got ${bytes.len()} bytes, need $HEADER_SIZE)")
+    }
+    if bytes[0] != 'J' || bytes[1] != 'I' || bytes[2] != 'M' || bytes[3] != 'G' {
+        return .Err("invalid JIMG magic bytes")
+    }
+    let format_ver = le_u32(bytes, 4)
+    if format_ver != FORMAT_VERSION {
+        return .Err("format_version mismatch: image=$format_ver, expected=$FORMAT_VERSION")
+    }
+    let val_ver = le_u32(bytes, 8)
+    if val_ver != VALUE_LAYOUT_VERSION {
+        return .Err("value_layout_version mismatch: image=$val_ver, expected=$VALUE_LAYOUT_VERSION")
+    }
+    let op_ver = le_u32(bytes, 12)
+    if op_ver != OPCODE_VERSION {
+        return .Err("opcode_version mismatch: image=$op_ver, expected=$OPCODE_VERSION")
+    }
+    let heap_ver = le_u32(bytes, 16)
+    if heap_ver != HEAP_SCHEMA_VERSION {
+        return .Err("heap_schema_version mismatch: image=$heap_ver, expected=$HEAP_SCHEMA_VERSION")
+    }
+    let abi_ver = le_u32(bytes, 20)
+    if abi_ver != HOST_ABI_VERSION {
+        return .Err("host_abi_version mismatch: image=$abi_ver, expected=$HOST_ABI_VERSION")
+    }
+    let fingerprint = le_u64(bytes, 24)
+    if fingerprint != expected_fingerprint {
+        return .Err("build_fingerprint mismatch: image=$fingerprint, expected=$expected_fingerprint")
+    }
+    let payload_len = le_u64(bytes, 32)
+    let want_checksum = le_u64(bytes, 40)
+    let actual_payload_len = bytes.len() - HEADER_SIZE
+    if payload_len != actual_payload_len {
+        return .Err("payload_len mismatch: header=$payload_len, actual=$actual_payload_len")
+    }
+    let payload = bytes[HEADER_SIZE..bytes.len()]
+    let got_checksum = fnv1a_64(payload)
+    if got_checksum != want_checksum {
+        return .Err("JIMG checksum mismatch: expected=$want_checksum, got=$got_checksum")
+    }
+
+    // 2. Pass 1: Slice framed sections & allocate all table/heap slots.
+    let pat: u64 = 0
+    let (kw_s, kw_e) = next_section_slice(payload, mut pat, SEC_KEYWORDS, "keywords")?
+    let (sym_s, sym_e) = next_section_slice(payload, mut pat, SEC_SYM_SPELLINGS, "sym_spellings")?
+    let (str_s, str_e) = next_section_slice(payload, mut pat, SEC_STRINGS, "strings")?
+    let (hfn_s, hfn_e) = next_section_slice(payload, mut pat, SEC_HOST_FNS, "host_fns")?
+    let (vn_s, vn_e) = next_section_slice(payload, mut pat, SEC_VEC_NODES, "vec_nodes")?
+    let (hn_s, hn_e) = next_section_slice(payload, mut pat, SEC_HAMT_NODES, "hamt_nodes")?
+    let (obj_s, obj_e) = next_section_slice(payload, mut pat, SEC_HEAP_OBJS, "heap_objs")?
+    let (pr_s, pr_e) = next_section_slice(payload, mut pat, SEC_PROTOS, "protos")?
+    let (ic_s, ic_e) = next_section_slice(payload, mut pat, SEC_ICS, "ics")?
+    let (env_s, env_e) = next_section_slice(payload, mut pat, SEC_VM_ENV, "vm_env")?
+    if pat != payload.len() {
+        return .Err("trailing bytes after final JIMG section")
+    }
+
+    let keywords = decode_keywords(payload[kw_s..kw_e])?
+    let sym_spellings = decode_sym_spellings(payload[sym_s..sym_e])?
+    let strings = decode_strings(payload[str_s..str_e])?
+    let host_remap = decode_host_fn_remap(payload[hfn_s..hfn_e], host_lookup)?
+    let (vec_nodes, free_vec_nodes, live_vec_nodes) = decode_vec_nodes(payload[vn_s..vn_e])?
+    let (hamt_nodes, free_hamt_nodes, live_hamt_nodes) = decode_hamt_nodes(payload[hn_s..hn_e])?
+    let hm = decode_heap_objs(payload[obj_s..obj_e])?
+    let dp = decode_protos(payload[pr_s..pr_e])?
+    let ics = decode_ics(payload[ic_s..ic_e])?
+    let (env, preempt_quantum) = decode_vm_env(payload[env_s..env_e])?
+
+    let heap = jolt.vm.heap.Heap {
+        objs: move hm.objs
+        free_objs: move hm.free_objs
+        live_objs: hm.live_objs
+        vec_nodes: move vec_nodes
+        free_vec_nodes: move free_vec_nodes
+        live_vec_nodes
+        hamt_nodes: move hamt_nodes
+        free_hamt_nodes: move free_hamt_nodes
+        live_hamt_nodes
+        intern: jolt.vm.intern.InternTables {
+            keywords: move keywords
+            sym_spellings: move sym_spellings
+            strings: move strings
+        }
+        host_roots: move hm.host_roots
+        next_edit_id: hm.next_edit_id
+        next_gc_threshold: hm.next_gc_threshold
+        gc_collections: 0
+        total_allocs: 0
+        empty_vec_val: hm.empty_vec_val
+        empty_map_val: hm.empty_map_val
+        empty_set_val: hm.empty_set_val
+        empty_list_val: hm.empty_list_val
+    }
+
+    let bounds = TableBounds {
+        kw_len: heap.intern.keywords.entries.len()
+        sym_len: heap.intern.sym_spellings.entries.len()
+        str_len: heap.intern.strings.entries.len()
+        obj_len: heap.objs.len()
+        vec_node_len: heap.vec_nodes.len()
+        hamt_node_len: heap.hamt_nodes.len()
+        var_len: env.vars.len()
+        ns_len: env.namespaces.len()
+        type_len: env.types.len()
+        proto_len: dp.protos.len()
+        protocol_len: env.protocols.len()
+    }
+
+    // 3. Pass 2: Validate EVERY JVal, structural index, and remap EVERY HostFnId.
+    validate_and_remap_heap_objs(mut heap, bounds, host_remap)?
+
+    // Validate & remap FnProtos + rewrite OP_CALL_HOST + verify bytecode.
+    let protos = move dp.protos
+    for i in 0..protos.len() {
+        remap_jval_vec_in_place(mut protos[i].consts, heap.intern.strings.entries, heap.objs, bounds, host_remap, "FnProto.consts")?
+        for j in 0..protos[i].switches.len() {
+            remap_jval_vec_in_place(mut protos[i].switches[j].keys, heap.intern.strings.entries, heap.objs, bounds, host_remap, "FnProto.switch.keys")?
+        }
+        for j in 0..protos[i].handlers.len() {
+            let cc = validate_and_remap_val(protos[i].handlers[j].catch_class, heap.intern.strings.entries, heap.objs, bounds, host_remap, "FnProto.handler.catch_class")?
+            let h = protos[i].handlers[j]
+            protos[i].handlers[j] = jolt.vm.bytecode.HandlerSpec {
+                catch_class: cc
+                catch_pc: h.catch_pc
+                finally_pc: h.finally_pc
+                exc_reg: h.exc_reg
+                has_catch: h.has_catch
+                has_finally: h.has_finally
+            }
+        }
+        rewrite_code_host_calls(mut protos[i].code, host_remap, i)?
+        jolt.vm.bytecode.verify_proto(protos[i])?
+    }
+
+    if dp.boot_proto_id.to_u64() >= bounds.proto_len
+        || dp.boot_call1_proto_id.to_u64() >= bounds.proto_len
+        || dp.mask_wrap_proto_id.to_u64() >= bounds.proto_len
+        || dp.unmask_wrap_proto_id.to_u64() >= bounds.proto_len
+    {
+        return .Err("boot proto id out of bounds")
+    }
+
+    // Validate IcTable site descriptors.
+    for ic in ics.get_var {
+        if ic.var_id.to_u64() >= bounds.var_len {
+            return .Err("GetVarIC var_id ${ic.var_id} out of bounds")
+        }
+    }
+    for ic in ics.call_direct {
+        if ic.var_id.to_u64() >= bounds.var_len {
+            return .Err("CallDirectIC var_id ${ic.var_id} out of bounds")
+        }
+    }
+    for ic in ics.get_keyword {
+        if ic.kw_id.to_u64() >= bounds.kw_len {
+            return .Err("GetKeywordIC kw_id ${ic.kw_id} out of bounds")
+        }
+    }
+    for ic in ics.protocol_call {
+        if ic.proto_id.to_u64() >= bounds.protocol_len {
+            return .Err("ProtocolCallIC proto_id ${ic.proto_id} out of bounds")
+        }
+    }
+    for ic in ics.invoke_method {
+        if ic.method_sym != jolt.vm.value.NO_ID && ic.method_sym.to_u64() >= bounds.sym_len {
+            return .Err("InvokeMethodIC method_sym ${ic.method_sym} out of bounds")
+        }
+    }
+
+    // Validate & remap VmEnv.
+    if env.core_ns_id.to_u64() >= bounds.ns_len || env.user_ns_id.to_u64() >= bounds.ns_len {
+        return .Err("VmEnv core/user namespace id out of bounds")
+    }
+    if env.txn_var_id != jolt.vm.value.NO_ID && env.txn_var_id.to_u64() >= bounds.var_len {
+        return .Err("VmEnv txn_var_id out of bounds")
+    }
+    if env.ns_var_id != jolt.vm.value.NO_ID && env.ns_var_id.to_u64() >= bounds.var_len {
+        return .Err("VmEnv ns_var_id out of bounds")
+    }
+
+    for i in 0..env.vars.len() {
+        if env.vars[i].ns_id.to_u64() >= bounds.ns_len {
+            return .Err("VarCell[$i] ns_id ${env.vars[i].ns_id} out of bounds")
+        }
+        env.vars[i].root = validate_and_remap_val(env.vars[i].root, heap.intern.strings.entries, heap.objs, bounds, host_remap, "VarCell.root")?
+        env.vars[i].meta = validate_and_remap_val(env.vars[i].meta, heap.intern.strings.entries, heap.objs, bounds, host_remap, "VarCell.meta")?
+        env.vars[i].validator = validate_and_remap_val(env.vars[i].validator, heap.intern.strings.entries, heap.objs, bounds, host_remap, "VarCell.validator")?
+        env.vars[i].watches = validate_and_remap_val(env.vars[i].watches, heap.intern.strings.entries, heap.objs, bounds, host_remap, "VarCell.watches")?
+    }
+
+    for i in 0..env.namespaces.len() {
+        for vid in env.namespaces[i].mappings.values_view() {
+            if vid.to_u64() >= bounds.var_len {
+                return .Err("Namespace[$i] mapping var_id $vid out of bounds")
+            }
+        }
+        for aid in env.namespaces[i].aliases.values_view() {
+            if aid.to_u64() >= bounds.ns_len {
+                return .Err("Namespace[$i] alias ns_id $aid out of bounds")
+            }
+        }
+        for rid in env.namespaces[i].refers.values_view() {
+            if rid.to_u64() >= bounds.var_len {
+                return .Err("Namespace[$i] refer var_id $rid out of bounds")
+            }
+        }
+        env.namespaces[i].meta = validate_and_remap_val(env.namespaces[i].meta, heap.intern.strings.entries, heap.objs, bounds, host_remap, "Namespace.meta")?
+    }
+
+    for i in 0..env.types.len() {
+        for kw_id in env.types[i].field_kw_ids {
+            if kw_id.to_u64() >= bounds.kw_len {
+                return .Err("TypeDef[$i] field_kw_id $kw_id out of bounds")
+            }
+        }
+        let pvals = env.types[i].proto_impls.values_view_mut()
+        for pv in mut pvals {
+            remap_jval_vec_in_place(mut pv, heap.intern.strings.entries, heap.objs, bounds, host_remap, "TypeDef.proto_impls")?
+        }
+    }
+
+    for i in 0..env.protocols.len() {
+        let oid = env.protocols[i].to_u64()
+        if oid >= bounds.obj_len || !heap.objs[oid].alive || !(heap.objs[oid].obj is .Protocol { .. }) {
+            return .Err("VmEnv.protocols[$i] obj_id $oid is not a live Protocol")
+        }
+    }
+    for i in 0..env.multimethods.len() {
+        let oid = env.multimethods[i].to_u64()
+        if oid >= bounds.obj_len || !heap.objs[oid].alive || !(heap.objs[oid].obj is .Multimethod { .. }) {
+            return .Err("VmEnv.multimethods[$i] obj_id $oid is not a live Multimethod")
+        }
+    }
+
+    let (host_fns, host_fn_by_name) = populate_host_fns_from_lookup(host_lookup, mark_builtin)
+    let pq = if preempt_quantum < jolt.vm.fiber.MIN_PREEMPT_TICKS {
+        jolt.vm.fiber.DEFAULT_PREEMPT_TICKS
+    } else {
+        preempt_quantum
+    }
+
+    let vm = jolt.vm.eval.Vm {
+        heap: move heap
+        env: move env
+        protos: move protos
+        ics: move ics
+        fibers: []
+        free_fiber_slots: []
+        live_fiber_slots: []
+        ready_queue: []
+        ready_head: 0
+        cur_fiber_slot: jolt.vm.value.NO_ID
+        channels: []
+        free_chan_ids: []
+        conts: []
+        free_snap_ids: []
+        host_fns: move host_fns
+        host_fn_by_name: move host_fn_by_name
+        gc_stats: jolt.vm.gc.GcStats {
+            live_objs: 0
+            live_strings: 0
+            live_vec_nodes: 0
+            live_hamt_nodes: 0
+            freed_objs: 0
+            freed_strings: 0
+            freed_vec_nodes: 0
+            freed_hamt_nodes: 0
+            next_threshold: jolt.vm.heap.GC_MIN_THRESHOLD
+        }
+        preempt_quantum: pq
+        step_count: 0
+        clock_ms: 0
+        next_extent_id: 1
+        next_fiber_id: 1
+        next_wait_gen: 1
+        next_alts_id: 1
+        boot_proto_id: dp.boot_proto_id
+        boot_call1_proto_id: dp.boot_call1_proto_id
+        mask_wrap_proto_id: dp.mask_wrap_proto_id
+        unmask_wrap_proto_id: dp.unmask_wrap_proto_id
+    }
+    .Ok(move vm)
+}
+
+pub fn thaw_vm(bytes: [u8], expected_fingerprint: u64, host_lookup: Map<str, u32>) -> Result<jolt.vm.eval.Vm, str> {
+    thaw_vm_inner(bytes, expected_fingerprint, host_lookup, false)
+}
+
+pub fn thaw_vm_default(bytes: [u8], expected_fingerprint: u64) -> Result<jolt.vm.eval.Vm, str> {
+    let fresh = jolt.vm.eval.Vm.new()
+    thaw_vm_inner(bytes, expected_fingerprint, fresh.host_fn_by_name, true)
+}
