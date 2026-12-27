@@ -1,0 +1,578 @@
+namespace jolt.vm.intern
+
+// Interned Keyword and Symbol Spelling tables, GC-managed String Pool, and
+// JVM-exact Murmur3 / Java hashing primitives matching Clojure's Util.hasheq.
+
+// ============================================================================
+// JVM-exact Murmur3 & Java hash primitives
+// ============================================================================
+
+const MURMUR_C1: u32 = 0xcc9e_2d51
+const MURMUR_C2: u32 = 0x1b87_3593
+const MURMUR_H1_ADD: u32 = 0xe654_6b64
+const MURMUR_FMIX1: u32 = 0x85eb_ca6b
+const MURMUR_FMIX2: u32 = 0xc2b2_ae35
+const GOLDEN_RATIO: u32 = 0x9e37_79b9
+
+@overflow(wrap)
+pub fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+pub fn mix_k1(k: u32) -> u32 {
+    rotl32(k * MURMUR_C1, 15u32) * MURMUR_C2
+}
+
+@overflow(wrap)
+pub fn mix_h1(h: u32, k: u32) -> u32 {
+    (rotl32(h ^ k, 13u32) * 5u32) + MURMUR_H1_ADD
+}
+
+@overflow(wrap)
+pub fn fmix(h0: u32, length: u32) -> u32 {
+    let h = h0 ^ length
+    h = (h ^ (h >> 16u32)) * MURMUR_FMIX1
+    h = (h ^ (h >> 13u32)) * MURMUR_FMIX2
+    h ^ (h >> 16u32)
+}
+
+pub fn hash_int(v: i32) -> i32 {
+    if v == 0 {
+        return 0
+    }
+    fmix(mix_h1(0u32, mix_k1(v.to_u32())), 4u32).to_i32()
+}
+
+@overflow(wrap)
+pub fn hash_int64(v: i64) -> i32 {
+    if v == 0 {
+        return 0
+    }
+    let u = v.to_u64()
+    let low = (u & 0xffff_ffffu64).to_u32()
+    let high = (u >> 32u64).to_u32()
+    let h = mix_h1(0u32, mix_k1(low))
+    h = mix_h1(h, mix_k1(high))
+    fmix(h, 8u32).to_i32()
+}
+
+pub fn mix_coll_hash(basis: i32, count: u32) -> i32 {
+    fmix(mix_h1(0u32, mix_k1(basis.to_u32())), count).to_i32()
+}
+
+@overflow(wrap)
+pub fn hash_combine(seed: i32, hash: i32) -> i32 {
+    let sl = seed << 6i32
+    let sr = seed >> 2i32
+    let rhs = hash + GOLDEN_RATIO.to_i32() + sl + sr
+    seed ^ rhs
+}
+
+@overflow(wrap)
+priv fn utf8_decode_next(bytes: [u8], i: u64) -> (u32, u64) {
+    let n = bytes.len()
+    let b0 = bytes[i].to_u32()
+    if b0 < 0x80u32 {
+        return (b0, i + 1)
+    }
+    if (b0 & 0xe0u32) == 0xc0u32 && i + 1 < n {
+        let cp = ((b0 & 0x1fu32) << 6u32) | (bytes[i + 1].to_u32() & 0x3fu32)
+        return (cp, i + 2)
+    }
+    if (b0 & 0xf0u32) == 0xe0u32 && i + 2 < n {
+        let cp = ((b0 & 0x0fu32) << 12u32)
+            | ((bytes[i + 1].to_u32() & 0x3fu32) << 6u32)
+            | (bytes[i + 2].to_u32() & 0x3fu32)
+        return (cp, i + 3)
+    }
+    if (b0 & 0xf8u32) == 0xf0u32 && i + 3 < n {
+        let cp = ((b0 & 0x07u32) << 18u32)
+            | ((bytes[i + 1].to_u32() & 0x3fu32) << 12u32)
+            | ((bytes[i + 2].to_u32() & 0x3fu32) << 6u32)
+            | (bytes[i + 3].to_u32() & 0x3fu32)
+        return (cp, i + 4)
+    }
+    (0xfffdu32, i + 1)
+}
+
+@overflow(wrap)
+pub fn hash_utf8_as_utf16_java(s: str) -> i32 {
+    let bytes = std.bytes.of_str(s)
+    let acc: u32 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let (cp, next_i) = utf8_decode_next(bytes, i)
+        if cp < 0x1_0000u32 {
+            acc = (acc * 31u32) + cp
+        } else {
+            let adj = cp - 0x1_0000u32
+            let hi = 0xd800u32 | (adj >> 10u32)
+            let lo = 0xdc00u32 | (adj & 0x03ffu32)
+            acc = (acc * 31u32) + hi
+            acc = (acc * 31u32) + lo
+        }
+        i = next_i
+    }
+    acc.to_i32()
+}
+
+pub fn hash_string_hasheq(s: str) -> i32 {
+    hash_int(hash_utf8_as_utf16_java(s))
+}
+
+@overflow(wrap)
+priv fn murmur_feed_unit(mut h: u32, mut has_pending: bool, mut pending: u32, mut units: u32, unit: u32) {
+    if has_pending {
+        h = mix_h1(h, mix_k1(pending | (unit << 16u32)))
+        has_pending = false
+        units += 2
+    } else {
+        pending = unit
+        has_pending = true
+    }
+}
+
+@overflow(wrap)
+pub fn hash_unencoded_chars(s: str) -> i32 {
+    let bytes = std.bytes.of_str(s)
+    let h: u32 = 0
+    let has_pending = false
+    let pending: u32 = 0
+    let units: u32 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let (cp, next_i) = utf8_decode_next(bytes, i)
+        if cp < 0x1_0000u32 {
+            murmur_feed_unit(mut h, mut has_pending, mut pending, mut units, cp)
+        } else {
+            let adj = cp - 0x1_0000u32
+            let hi = 0xd800u32 | (adj >> 10u32)
+            let lo = 0xdc00u32 | (adj & 0x03ffu32)
+            murmur_feed_unit(mut h, mut has_pending, mut pending, mut units, hi)
+            murmur_feed_unit(mut h, mut has_pending, mut pending, mut units, lo)
+        }
+        i = next_i
+    }
+    if has_pending {
+        h = h ^ mix_k1(pending)
+        units += 1
+    }
+    fmix(h, units * 2u32).to_i32()
+}
+
+pub fn hash_symbol(ns: Option<str>, name: str) -> i32 {
+    let ns_hash = match ns {
+        .Some(ns_s) => hash_utf8_as_utf16_java(ns_s)
+        .None => 0
+    }
+    hash_combine(hash_unencoded_chars(name), ns_hash)
+}
+
+@overflow(wrap)
+pub fn hash_keyword(ns: Option<str>, name: str) -> i32 {
+    (hash_symbol(ns, name).to_u32() + GOLDEN_RATIO).to_i32()
+}
+
+@overflow(wrap)
+pub fn hash_double_bits_java(bits: u64) -> i32 {
+    let cbits = jolt.vm.value.double_to_canonical_long_bits(bits).to_u64()
+    ((cbits ^ (cbits >> 32u64)) & 0xffff_ffffu64).to_i32()
+}
+
+pub fn hash_double(bits: u64) -> i32 {
+    if bits == jolt.vm.value.F64_NEG_ZERO_BITS {
+        return 0
+    }
+    hash_double_bits_java(bits)
+}
+
+pub fn hash_float32_bits_java(bits: u32) -> i32 {
+    jolt.vm.value.float_to_canonical_int_bits(bits)
+}
+
+pub fn hash_float32(bits: u32) -> i32 {
+    if bits == jolt.vm.value.F32_NEG_ZERO_BITS {
+        return 0
+    }
+    jolt.vm.value.float_to_canonical_int_bits(bits)
+}
+
+@overflow(wrap)
+pub fn hash_bigint_java(b: bbp.vm.integer.BigInt) -> i32 {
+    if b.d.is_empty() {
+        return 0
+    }
+    // b.d holds little-endian u16 limbs; pair them into big-endian u32 limbs.
+    let n16 = b.d.len()
+    let n32 = (n16 + 1) / 2
+    let acc: u32 = 0
+    let idx = n32
+    while idx > 0 {
+        idx -= 1
+        let lo = b.d[idx * 2].to_u32()
+        let hi: u32 = if idx * 2 + 1 < n16 { b.d[idx * 2 + 1].to_u32() } else { 0u32 }
+        let limb32 = lo | (hi << 16u32)
+        acc = (acc * 31u32) + limb32
+    }
+    if b.negative {
+        (0u32 - acc).to_i32()
+    } else {
+        acc.to_i32()
+    }
+}
+
+@overflow(wrap)
+pub fn hash_i64_as_biginteger_java(n: i64) -> i32 {
+    if n == 0 {
+        return 0
+    }
+    let mag = n.unsigned_abs()
+    let hi = (mag >> 32u64).to_u32()
+    let lo = (mag & 0xffff_ffffu64).to_u32()
+    let acc: u32 = if hi != 0u32 { (hi * 31u32) + lo } else { lo }
+    if n < 0 {
+        (0u32 - acc).to_i32()
+    } else {
+        acc.to_i32()
+    }
+}
+
+@overflow(wrap)
+pub fn hash_ordered(hashes: [i32]) -> i32 {
+    let acc: u32 = 1
+    for hv in hashes {
+        acc = (acc * 31u32) + hv.to_u32()
+    }
+    mix_coll_hash(acc.to_i32(), hashes.len().to_u32())
+}
+
+@overflow(wrap)
+pub fn hash_unordered(hashes: [i32]) -> i32 {
+    let acc: u32 = 0
+    for hv in hashes {
+        acc += hv.to_u32()
+    }
+    mix_coll_hash(acc.to_i32(), hashes.len().to_u32())
+}
+
+@overflow(wrap)
+pub fn hash_map_entry(k_hash: i32, v_hash: i32) -> i32 {
+    let acc: u32 = ((31u32 + k_hash.to_u32()) * 31u32) + v_hash.to_u32()
+    mix_coll_hash(acc.to_i32(), 2u32)
+}
+
+@overflow(wrap)
+pub fn hash_codepoints_len(s: str) -> u32 {
+    let bytes = std.bytes.of_str(s)
+    let count: u32 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let (_, next_i) = utf8_decode_next(bytes, i)
+        count += 1
+        i = next_i
+    }
+    count
+}
+
+// ============================================================================
+// Interned Keyword & Symbol Spelling tables
+// ============================================================================
+
+priv fn make_qual_key(ns_s: str, name: str) -> str {
+    "${ns_s.len()}:$ns_s/$name"
+}
+
+priv fn make_full_name(ns: Option<str>, name: str) -> str {
+    match ns {
+        .Some(ns_s) => "$ns_s/$name"
+        .None => name.clone()
+    }
+}
+
+pub struct KeywordEntry {
+    pub ns: Option<str>
+    pub name: str
+    pub full: str
+    pub hash: i32
+}
+
+pub struct KeywordTable {
+    pub entries: Vec<KeywordEntry>
+    pub bare_index: Map<str, u32>
+    pub qual_index: Map<str, u32>
+}
+
+pub fn KeywordTable.new() -> KeywordTable {
+    KeywordTable {
+        entries: []
+        bare_index: Map.new()
+        qual_index: Map.new()
+    }
+}
+
+pub fn intern_keyword(mut tbl: KeywordTable, ns: Option<str>, name: str) -> u32 {
+    match ns {
+        .None => {
+            if tbl.bare_index.get_view(name) is .Some(id) {
+                return id.to_owned()
+            }
+            let id = tbl.entries.len().to_u32()
+            assert id != jolt.vm.value.NO_ID
+            let h = hash_keyword(.None, name)
+            tbl.entries.push(KeywordEntry {
+                ns: .None
+                name: name.clone()
+                full: name.clone()
+                hash: h
+            })
+            tbl.bare_index.insert(name.clone(), id)
+            id
+        }
+        .Some(ns_s) => {
+            let key = make_qual_key(ns_s, name)
+            if tbl.qual_index.get_view(key) is .Some(id) {
+                return id.to_owned()
+            }
+            let id = tbl.entries.len().to_u32()
+            assert id != jolt.vm.value.NO_ID
+            let h = hash_keyword(.Some(ns_s.clone()), name)
+            let full = make_full_name(.Some(ns_s.clone()), name)
+            tbl.entries.push(KeywordEntry {
+                ns: .Some(ns_s.clone())
+                name: name.clone()
+                full: move full
+                hash: h
+            })
+            tbl.qual_index.insert(move key, id)
+            id
+        }
+    }
+}
+
+pub struct SymSpelling {
+    pub ns: Option<str>
+    pub name: str
+    pub full: str
+    pub hash: i32
+}
+
+pub struct SymSpellingTable {
+    pub entries: Vec<SymSpelling>
+    pub bare_index: Map<str, u32>
+    pub qual_index: Map<str, u32>
+}
+
+pub fn SymSpellingTable.new() -> SymSpellingTable {
+    SymSpellingTable {
+        entries: []
+        bare_index: Map.new()
+        qual_index: Map.new()
+    }
+}
+
+pub fn intern_sym_spelling(mut tbl: SymSpellingTable, ns: Option<str>, name: str) -> u32 {
+    match ns {
+        .None => {
+            if tbl.bare_index.get_view(name) is .Some(id) {
+                return id.to_owned()
+            }
+            let id = tbl.entries.len().to_u32()
+            assert id != jolt.vm.value.NO_ID
+            let h = hash_symbol(.None, name)
+            tbl.entries.push(SymSpelling {
+                ns: .None
+                name: name.clone()
+                full: name.clone()
+                hash: h
+            })
+            tbl.bare_index.insert(name.clone(), id)
+            id
+        }
+        .Some(ns_s) => {
+            let key = make_qual_key(ns_s, name)
+            if tbl.qual_index.get_view(key) is .Some(id) {
+                return id.to_owned()
+            }
+            let id = tbl.entries.len().to_u32()
+            assert id != jolt.vm.value.NO_ID
+            let h = hash_symbol(.Some(ns_s.clone()), name)
+            let full = make_full_name(.Some(ns_s.clone()), name)
+            tbl.entries.push(SymSpelling {
+                ns: .Some(ns_s.clone())
+                name: name.clone()
+                full: move full
+                hash: h
+            })
+            tbl.qual_index.insert(move key, id)
+            id
+        }
+    }
+}
+
+// ============================================================================
+// GC-managed stable-ID String Pool (codepoint-indexed with JVM-exact hashes)
+// ============================================================================
+
+pub struct StringEntry {
+    pub alive: bool
+    pub marked: bool
+    pub gen: u32
+    pub text: str
+    pub cp_len: u32
+    pub java_hash: i32
+    pub hasheq: i32
+}
+
+pub struct StringPool {
+    pub entries: Vec<StringEntry>
+    pub free_ids: Vec<u32>
+    pub live_count: u64
+}
+
+pub fn StringPool.new() -> StringPool {
+    StringPool {
+        entries: []
+        free_ids: []
+        live_count: 0
+    }
+}
+
+pub fn alloc_string(mut pool: StringPool, s: str) -> jolt.vm.value.JVal {
+    let java_hash = hash_utf8_as_utf16_java(s)
+    let heq = hash_int(java_hash)
+    let cp_len = hash_codepoints_len(s)
+    let entry_id = if !pool.free_ids.is_empty() {
+        let last = pool.free_ids.len() - 1
+        let reused = pool.free_ids[last]
+        pool.free_ids.truncate(last)
+        let prev_gen = pool.entries[reused.to_u64()].gen
+        pool.entries[reused.to_u64()] = StringEntry {
+            alive: true
+            marked: false
+            gen: prev_gen
+            text: s.clone()
+            cp_len
+            java_hash
+            hasheq: heq
+        }
+        reused
+    } else {
+        let next_id = pool.entries.len().to_u32()
+        assert next_id != jolt.vm.value.NO_ID
+        pool.entries.push(StringEntry {
+            alive: true
+            marked: false
+            gen: 0
+            text: s.clone()
+            cp_len
+            java_hash
+            hasheq: heq
+        })
+        next_id
+    }
+    pool.live_count += 1
+    jolt.vm.value.JVal.string_id(entry_id)
+}
+
+pub fn get_str_view(pool: StringPool, id: u32) -> view str {
+    let u = id.to_u64()
+    assert u < pool.entries.len()
+    assert pool.entries[u].alive
+    pool.entries[u].text
+}
+
+pub fn get_str(pool: StringPool, id: u32) -> str {
+    let u = id.to_u64()
+    assert u < pool.entries.len()
+    assert pool.entries[u].alive
+    pool.entries[u].text.clone()
+}
+
+pub fn codepoint_len(pool: StringPool, id: u32) -> u32 {
+    let u = id.to_u64()
+    assert u < pool.entries.len()
+    assert pool.entries[u].alive
+    pool.entries[u].cp_len
+}
+
+pub fn nth_codepoint(pool: StringPool, id: u32, idx: u32) -> Option<u32> {
+    let u = id.to_u64()
+    if u >= pool.entries.len() || !pool.entries[u].alive {
+        return .None
+    }
+    if idx >= pool.entries[u].cp_len {
+        return .None
+    }
+    let bytes = std.bytes.of_str(pool.entries[u].text)
+    if bytes.len() == pool.entries[u].cp_len.to_u64() {
+        return .Some(bytes[idx.to_u64()].to_u32())
+    }
+    let cur: u32 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let (cp, next_i) = utf8_decode_next(bytes, i)
+        if cur == idx {
+            return .Some(cp)
+        }
+        cur += 1
+        i = next_i
+    }
+    .None
+}
+
+pub fn subs_codepoints(pool: StringPool, id: u32, start: u32, end: u32) -> Result<str, str> {
+    let u = id.to_u64()
+    if u >= pool.entries.len() || !pool.entries[u].alive {
+        return .Err("invalid string id")
+    }
+    let cp_len = pool.entries[u].cp_len
+    if start > end || end > cp_len {
+        return .Err("String index out of bounds")
+    }
+    if start == end {
+        return .Ok("")
+    }
+    let s: view str = pool.entries[u].text
+    if s.len() == cp_len.to_u64() {
+        let sub: view str = s[start.to_u64()..end.to_u64()]
+        return .Ok(sub.to_owned())
+    }
+    let bytes = std.bytes.of_str(s)
+    let cur: u32 = 0
+    let byte_start: u64 = 0
+    let byte_end: u64 = bytes.len()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if cur == start {
+            byte_start = i
+        }
+        if cur == end {
+            byte_end = i
+            break
+        }
+        let (_, next_i) = utf8_decode_next(bytes, i)
+        cur += 1
+        i = next_i
+    }
+    let sub: view str = s[byte_start..byte_end]
+    .Ok(sub.to_owned())
+}
+
+// ============================================================================
+// Combined interning & string tables owned by Heap
+// ============================================================================
+
+pub struct InternTables {
+    pub keywords: KeywordTable
+    pub sym_spellings: SymSpellingTable
+    pub strings: StringPool
+}
+
+pub fn InternTables.new() -> InternTables {
+    InternTables {
+        keywords: KeywordTable.new()
+        sym_spellings: SymSpellingTable.new()
+        strings: StringPool.new()
+    }
+}

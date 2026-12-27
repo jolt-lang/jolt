@@ -1,0 +1,505 @@
+namespace jolt.vm.heap
+
+// Stable-ID Mark-Sweep Heap for Blood Jolt (C6).
+//
+// Live ObjId, StringId, VecNodeId, and HamtNodeId values NEVER move.
+// Reclaimed slots are placed on per-pool freelists and their `gen` counter
+// wraps upward so stale references can be caught in debug/verification checks.
+
+pub const VEC_BRANCH_BITS: u32 = 5
+pub const VEC_BRANCH_FACTOR: u64 = 32
+pub const VEC_BRANCH_MASK: u32 = 0x1f
+
+pub const ARRAY_MAP_THRESHOLD: u64 = 8
+pub const HAMT_BRANCH_BITS: u32 = 5
+pub const HAMT_BRANCH_MASK: u32 = 0x1f
+
+pub const ESCAPE_LIVE: u8 = 0
+pub const ESCAPE_SPENT: u8 = 1
+pub const ESCAPE_EXPIRED: u8 = 2
+
+pub const GC_MIN_THRESHOLD: u64 = 256
+
+// ============================================================================
+// Persistent 32-way Vector Trie Node Pool
+// ============================================================================
+
+pub enum VecNodeKind {
+    Free
+    Internal { children: Vec<u32> }
+    Leaf { items: Vec<jolt.vm.value.JVal> }
+}
+
+pub struct VecNodeSlot {
+    pub alive: bool
+    pub marked: bool
+    pub gen: u32
+    pub edit_id: u64
+    pub kind: VecNodeKind
+}
+
+// ============================================================================
+// Persistent 32-way HAMT Node Pool
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum HamtEntry {
+    Kv { key: jolt.vm.value.JVal, val: jolt.vm.value.JVal }
+    SubNode { node_id: u32 }
+}
+
+pub enum HamtNodeKind {
+    Free
+    Bitmap { bitmap: u32, entries: Vec<HamtEntry> }
+    Collision { hash: i32, keys: Vec<jolt.vm.value.JVal>, vals: Vec<jolt.vm.value.JVal> }
+}
+
+pub struct HamtNodeSlot {
+    pub alive: bool
+    pub marked: bool
+    pub gen: u32
+    pub edit_id: u64
+    pub kind: HamtNodeKind
+}
+
+// ============================================================================
+// Native Jolt Heap Objects
+// ============================================================================
+
+pub enum HeapObj {
+    Free
+
+    // --- Boxed numbers ---
+    Long64(i64)
+    RawDouble { bits: u64, boxed: bool }
+    BigInt(bbp.vm.integer.BigInt)
+    Ratio { num: jolt.vm.value.JVal, den: jolt.vm.value.JVal }
+    BigDecimal { unscaled: jolt.vm.value.JVal, scale: i32 }
+
+    // --- Identity / metadata symbol (H8) ---
+    Symbol { spelling_id: u32, meta: jolt.vm.value.JVal }
+
+    // --- Persistent & transient collections ---
+    EmptyList { meta: jolt.vm.value.JVal }
+    List {
+        first: jolt.vm.value.JVal
+        rest: jolt.vm.value.JVal
+        count: u32
+        meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
+    }
+    Cons {
+        first: jolt.vm.value.JVal
+        more: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+    }
+    Vector {
+        count: u32
+        shift: u8
+        root: u32
+        tail: Vec<jolt.vm.value.JVal>
+        meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
+    }
+    SubVec {
+        vec_val: jolt.vm.value.JVal
+        start: u32
+        end: u32
+        meta: jolt.vm.value.JVal
+    }
+    TransientVector {
+        edit_id: u64
+        count: u32
+        shift: u8
+        root: u32
+        tail: Vec<jolt.vm.value.JVal>
+        persisted: bool
+    }
+    ArrayMap {
+        keys: Vec<jolt.vm.value.JVal>
+        vals: Vec<jolt.vm.value.JVal>
+        meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
+    }
+    HashMap {
+        count: u32
+        root: u32
+        has_null: bool
+        null_val: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
+    }
+    TransientMap {
+        edit_id: u64
+        persisted: bool
+        count: u32
+        root: u32
+        has_null: bool
+        null_val: jolt.vm.value.JVal
+    }
+    MapEntry { key: jolt.vm.value.JVal, val: jolt.vm.value.JVal }
+    SortedMap {
+        comparator: jolt.vm.value.JVal
+        entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+        meta: jolt.vm.value.JVal
+    }
+    HashSet { map_val: jolt.vm.value.JVal, meta: jolt.vm.value.JVal }
+    TransientSet { tmap_val: jolt.vm.value.JVal, persisted: bool }
+    SortedSet { smap_val: jolt.vm.value.JVal, meta: jolt.vm.value.JVal }
+    Queue {
+        front: jolt.vm.value.JVal
+        rear: jolt.vm.value.JVal
+        count: u32
+        meta: jolt.vm.value.JVal
+    }
+    LazySeq {
+        thunk: jolt.vm.value.JVal
+        seq_val: jolt.vm.value.JVal
+        realized: bool
+        meta: jolt.vm.value.JVal
+    }
+    Range {
+        start: jolt.vm.value.JVal
+        end: jolt.vm.value.JVal
+        step: jolt.vm.value.JVal
+        is_long: bool
+        cur_i64: i64
+        end_i64: i64
+        step_i64: i64
+        meta: jolt.vm.value.JVal
+    }
+    ChunkedSeq {
+        chunk: Vec<jolt.vm.value.JVal>
+        offset: u32
+        more: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+    }
+    ArrayChunk {
+        items: Vec<jolt.vm.value.JVal>
+        off: u32
+        end: u32
+    }
+    StringSeq { str_val: jolt.vm.value.JVal, idx: u32 }
+    Reduced(jolt.vm.value.JVal)
+
+    // --- Functions, dynamic bindings, state, protocols, exceptions ---
+    Closure { proto_id: u32, upvalues: Vec<jolt.vm.value.JVal>, meta: jolt.vm.value.JVal }
+    MutCell { val: jolt.vm.value.JVal }
+    BindingCell { val: jolt.vm.value.JVal, owner_id: u64 }
+    BindingFrame {
+        owner_id: u64
+        parent: jolt.vm.value.JVal
+        var_ids: Vec<u32>
+        cell_objs: Vec<u32>
+    }
+    Atom {
+        val: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+        validator: jolt.vm.value.JVal
+        watches: jolt.vm.value.JVal
+    }
+    Volatile { val: jolt.vm.value.JVal }
+    Delay {
+        fn_val: jolt.vm.value.JVal
+        val: jolt.vm.value.JVal
+        err: jolt.vm.value.JVal
+        realized: bool
+    }
+    Promise { val: jolt.vm.value.JVal, realized: bool, waiters: Vec<u64> }
+    Protocol {
+        id: u32
+        name: str
+        ns_name: str
+        method_names: Vec<str>
+        impls: Map<u32, Vec<jolt.vm.value.JVal>>
+        version: u64
+    }
+    Multimethod {
+        name: str
+        dispatch_fn: jolt.vm.value.JVal
+        default_val: jolt.vm.value.JVal
+        hierarchy_var: jolt.vm.value.JVal
+        method_table: jolt.vm.value.JVal
+        prefer_table: jolt.vm.value.JVal
+        version: u64
+    }
+    RecordInstance {
+        type_id: u32
+        fields: Vec<jolt.vm.value.JVal>
+        ext_map: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+    }
+    DeftypeInstance { type_id: u32, fields: Vec<jolt.vm.value.JVal> }
+    Throwable {
+        class_id: u32
+        message: jolt.vm.value.JVal
+        data: jolt.vm.value.JVal
+        cause: jolt.vm.value.JVal
+        stack_trace: jolt.vm.value.JVal
+    }
+
+    // --- Wave 1B runtime hooks ---
+    EscapeToken {
+        extent_id: u64
+        target_frame_idx: u32
+        target_reg: u16
+        owner_thread_id: u64
+        owner_fiber_id: u64
+        state: u8
+    }
+    MultiShotCont { snap_id: u32 }
+    FiberHandle { fiber_id: u64, slot_idx: u32 }
+    ChannelHandle { chan_id: u32 }
+    RegexObj { pattern: str, compiled_id: u32 }
+    JvmObj { class_id: u32, kind: u32, payload_idx: u32 }
+    SchemePair { car: jolt.vm.value.JVal, cdr: jolt.vm.value.JVal }
+    SchemeVec { items: Vec<jolt.vm.value.JVal> }
+    SchemeProc { name: str, proc_id: u32 }
+}
+
+pub struct HeapSlot {
+    pub alive: bool
+    pub marked: bool
+    pub gen: u32
+    pub obj: HeapObj
+}
+
+pub struct Heap {
+    pub objs: Vec<HeapSlot>
+    pub free_objs: Vec<u32>
+    pub live_objs: u64
+
+    pub vec_nodes: Vec<VecNodeSlot>
+    pub free_vec_nodes: Vec<u32>
+    pub live_vec_nodes: u64
+
+    pub hamt_nodes: Vec<HamtNodeSlot>
+    pub free_hamt_nodes: Vec<u32>
+    pub live_hamt_nodes: u64
+
+    pub intern: jolt.vm.intern.InternTables
+    pub host_roots: Vec<jolt.vm.value.JVal>
+
+    pub next_edit_id: u64
+    pub next_gc_threshold: u64
+    pub gc_collections: u64
+    pub total_allocs: u64
+
+    pub empty_vec_val: jolt.vm.value.JVal
+    pub empty_map_val: jolt.vm.value.JVal
+    pub empty_set_val: jolt.vm.value.JVal
+    pub empty_list_val: jolt.vm.value.JVal
+}
+
+pub fn Heap.new() -> Heap {
+    let h = Heap {
+        objs: []
+        free_objs: []
+        live_objs: 0
+        vec_nodes: []
+        free_vec_nodes: []
+        live_vec_nodes: 0
+        hamt_nodes: []
+        free_hamt_nodes: []
+        live_hamt_nodes: 0
+        intern: jolt.vm.intern.InternTables.new()
+        host_roots: []
+        next_edit_id: 1
+        next_gc_threshold: GC_MIN_THRESHOLD
+        gc_collections: 0
+        total_allocs: 0
+        empty_vec_val: jolt.vm.value.JVal.nil()
+        empty_map_val: jolt.vm.value.JVal.nil()
+        empty_set_val: jolt.vm.value.JVal.nil()
+        empty_list_val: jolt.vm.value.JVal.nil()
+    }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let empty_vec = alloc_obj(mut h, .Vector {
+        count: 0
+        shift: 5
+        root: jolt.vm.value.NO_ID
+        tail: []
+        meta: nil_v
+        hash_cache: 0
+        has_hash: false
+    })
+    let empty_map = alloc_obj(mut h, .ArrayMap {
+        keys: []
+        vals: []
+        meta: nil_v
+        hash_cache: 0
+        has_hash: false
+    })
+    let empty_set = alloc_obj(mut h, .HashSet {
+        map_val: empty_map
+        meta: nil_v
+    })
+    let empty_list = alloc_obj(mut h, .EmptyList {
+        meta: nil_v
+    })
+    h.empty_vec_val = empty_vec
+    h.empty_map_val = empty_map
+    h.empty_set_val = empty_set
+    h.empty_list_val = empty_list
+    move h
+}
+
+// ============================================================================
+// Allocation helpers
+// ============================================================================
+
+pub fn alloc_obj_id(mut heap: Heap, move obj: HeapObj) -> u32 {
+    let id = if !heap.free_objs.is_empty() {
+        let last = heap.free_objs.len() - 1
+        let reused = heap.free_objs[last]
+        heap.free_objs.truncate(last)
+        let prev_gen = heap.objs[reused.to_u64()].gen
+        heap.objs[reused.to_u64()] = HeapSlot {
+            alive: true
+            marked: false
+            gen: prev_gen
+            obj: move obj
+        }
+        reused
+    } else {
+        let next_id = heap.objs.len().to_u32()
+        assert next_id != jolt.vm.value.NO_ID
+        heap.objs.push(HeapSlot {
+            alive: true
+            marked: false
+            gen: 0
+            obj: move obj
+        })
+        next_id
+    }
+    heap.live_objs += 1
+    heap.total_allocs += 1
+    id
+}
+
+pub fn alloc_obj(mut heap: Heap, move obj: HeapObj) -> jolt.vm.value.JVal {
+    jolt.vm.value.JVal.obj_id(alloc_obj_id(mut heap, move obj))
+}
+
+pub fn alloc_vec_node(mut heap: Heap, edit_id: u64, move kind: VecNodeKind) -> u32 {
+    let id = if !heap.free_vec_nodes.is_empty() {
+        let last = heap.free_vec_nodes.len() - 1
+        let reused = heap.free_vec_nodes[last]
+        heap.free_vec_nodes.truncate(last)
+        let prev_gen = heap.vec_nodes[reused.to_u64()].gen
+        heap.vec_nodes[reused.to_u64()] = VecNodeSlot {
+            alive: true
+            marked: false
+            gen: prev_gen
+            edit_id
+            kind: move kind
+        }
+        reused
+    } else {
+        let next_id = heap.vec_nodes.len().to_u32()
+        assert next_id != jolt.vm.value.NO_ID
+        heap.vec_nodes.push(VecNodeSlot {
+            alive: true
+            marked: false
+            gen: 0
+            edit_id
+            kind: move kind
+        })
+        next_id
+    }
+    heap.live_vec_nodes += 1
+    heap.total_allocs += 1
+    id
+}
+
+pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) -> u32 {
+    let id = if !heap.free_hamt_nodes.is_empty() {
+        let last = heap.free_hamt_nodes.len() - 1
+        let reused = heap.free_hamt_nodes[last]
+        heap.free_hamt_nodes.truncate(last)
+        let prev_gen = heap.hamt_nodes[reused.to_u64()].gen
+        heap.hamt_nodes[reused.to_u64()] = HamtNodeSlot {
+            alive: true
+            marked: false
+            gen: prev_gen
+            edit_id
+            kind: move kind
+        }
+        reused
+    } else {
+        let next_id = heap.hamt_nodes.len().to_u32()
+        assert next_id != jolt.vm.value.NO_ID
+        heap.hamt_nodes.push(HamtNodeSlot {
+            alive: true
+            marked: false
+            gen: 0
+            edit_id
+            kind: move kind
+        })
+        next_id
+    }
+    heap.live_hamt_nodes += 1
+    heap.total_allocs += 1
+    id
+}
+
+pub fn alloc_string(mut heap: Heap, s: str) -> jolt.vm.value.JVal {
+    heap.total_allocs += 1
+    jolt.vm.intern.alloc_string(mut heap.intern.strings, s)
+}
+
+pub fn intern_keyword(mut heap: Heap, ns: Option<str>, name: str) -> jolt.vm.value.JVal {
+    let id = jolt.vm.intern.intern_keyword(mut heap.intern.keywords, ns, name)
+    jolt.vm.value.JVal.keyword_id(id)
+}
+
+pub fn alloc_symbol(mut heap: Heap, ns: Option<str>, name: str) -> jolt.vm.value.JVal {
+    let spelling_id = jolt.vm.intern.intern_sym_spelling(mut heap.intern.sym_spellings, ns, name)
+    alloc_obj(mut heap, .Symbol {
+        spelling_id
+        meta: jolt.vm.value.JVal.nil()
+    })
+}
+
+pub fn alloc_symbol_with_meta(mut heap: Heap, ns: Option<str>, name: str, meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let spelling_id = jolt.vm.intern.intern_sym_spelling(mut heap.intern.sym_spellings, ns, name)
+    alloc_obj(mut heap, .Symbol {
+        spelling_id
+        meta
+    })
+}
+
+pub fn next_edit(mut heap: Heap) -> u64 {
+    let id = heap.next_edit_id
+    heap.next_edit_id += 1
+    id
+}
+
+// ============================================================================
+// Scoped root stack (C6)
+// ============================================================================
+
+pub fn root_mark(heap: Heap) -> u64 {
+    heap.host_roots.len()
+}
+
+pub fn push_root(mut heap: Heap, v: jolt.vm.value.JVal) {
+    heap.host_roots.push(v)
+}
+
+pub fn pop_roots(mut heap: Heap, saved_len: u64) {
+    assert saved_len <= heap.host_roots.len()
+    heap.host_roots.truncate(saved_len)
+}
+
+pub fn total_live_count(heap: Heap) -> u64 {
+    heap.live_objs + heap.intern.strings.live_count + heap.live_vec_nodes + heap.live_hamt_nodes
+}
+
+pub fn should_gc(heap: Heap) -> bool {
+    total_live_count(heap) >= heap.next_gc_threshold
+}
