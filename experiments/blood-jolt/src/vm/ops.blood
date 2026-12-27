@@ -942,7 +942,7 @@ pub fn quot_op(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.va
         return .Err("Divide by zero")
     }
     let (q, _) = bigint_div_rem(bigint_mul(na, db), bigint_mul(da, nb))
-    .Ok(make_int_from_bigint(mut heap, move q))
+    .Ok(alloc_bigint(mut heap, move q))
 }
 
 pub fn rem_op(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
@@ -986,7 +986,7 @@ pub fn rem_op(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.val
     let (q, _) = bigint_div_rem(num, den)
     let rem_num = bigint_sub(bigint_mul(na, db), bigint_mul(q, bigint_mul(da, nb)))
     let rem_den = bigint_mul(da, db)
-    make_ratio_bigints(mut heap, rem_num, rem_den)
+    make_ratio_bigints_bigint(mut heap, rem_num, rem_den)
 }
 
 pub fn mod_op(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
@@ -1937,6 +1937,7 @@ priv enum SeqCurRes {
     Next(jolt.vm.value.JVal, SeqCursor)
     End
     NeedRealize(jolt.vm.value.JVal)
+    NeedHost
     Err(str)
 }
 
@@ -1956,6 +1957,8 @@ priv fn seq_cursor_next(mut heap: jolt.vm.heap.Heap, c: SeqCursor) -> SeqCurRes 
     }
     let cur = c.val
     let idx = c.idx
+    let start_word = cur.word
+    let unwrap_hops: u32 = 0u32
     loop {
         if cur.is_nil() {
             return .End
@@ -1981,6 +1984,10 @@ priv fn seq_cursor_next(mut heap: jolt.vm.heap.Heap, c: SeqCursor) -> SeqCurRes 
             .LazySeq { seq_val, realized, .. } => {
                 if !realized {
                     return .NeedRealize(cur)
+                }
+                unwrap_hops += 1u32
+                if seq_val.word == cur.word || seq_val.word == start_word || unwrap_hops >= 16u32 {
+                    return .NeedHost
                 }
                 cur = seq_val
                 idx = 0u64
@@ -2049,13 +2056,18 @@ priv fn seq_cursor_next(mut heap: jolt.vm.heap.Heap, c: SeqCursor) -> SeqCurRes 
                 if range_is_empty(heap, cur) {
                     return .End
                 }
-                let first_v = start
+                if idx == 0u64 {
+                    let first_v = start
+                    let _ = (end, step)
+                    return .Next(first_v, SeqCursor { val: cur, idx: 1u64, done: false })
+                }
                 let next_r = match seq_rest_checked(mut heap, cur) {
                     .Ok(r) => r
                     .Err(msg) => return .Err(msg)
                 }
-                let _ = (end, step)
-                return .Next(first_v, SeqCursor { val: next_r, idx: 0u64, done: false })
+                cur = next_r
+                idx = 0u64
+                continue
             }
             .Queue { count, .. } => {
                 if idx >= count.to_u64() {
@@ -2098,6 +2110,13 @@ priv fn is_inf_nonempty_range(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) ->
 }
 
 pub fn equiv_lazy(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> EquivStep {
+    equiv_lazy_depth(mut heap, a, b, 0u32)
+}
+
+priv fn equiv_lazy_depth(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal, depth: u32) -> EquivStep {
+    if depth >= 32u32 {
+        return .NeedHost
+    }
     if is_floating_val(heap, a) {
         if as_floating_f64(heap, a) is .Some(af) {
             if af.is_nan() { return .False }
@@ -2159,15 +2178,17 @@ pub fn equiv_lazy(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm
             steps += 1u64
             let sa = seq_cursor_next(mut heap, ca)
             if sa is .NeedRealize(lz) { return .NeedRealize(lz) }
+            if sa is .NeedHost { return .NeedHost }
             if sa is .Err(msg) { return .Err(msg.clone()) }
             let sb = seq_cursor_next(mut heap, cb)
             if sb is .NeedRealize(lz) { return .NeedRealize(lz) }
+            if sb is .NeedHost { return .NeedHost }
             if sb is .Err(msg) { return .Err(msg.clone()) }
             match (sa, sb) {
                 (.End, .End) => return .True
                 (.Next(_, _), .End) | (.End, .Next(_, _)) => return .False
                 (.Next(ea, nca), .Next(eb, ncb)) => {
-                    match equiv_lazy(mut heap, ea, eb) {
+                    match equiv_lazy_depth(mut heap, ea, eb, depth + 1u32) {
                         .True => {
                             ca = nca
                             cb = ncb
@@ -2190,7 +2211,7 @@ pub fn equiv_lazy(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm
         for pair in entries {
             match map_get_opt(heap, b, pair.0) {
                 .Some(bv) => {
-                    match equiv_lazy(mut heap, pair.1, bv) {
+                    match equiv_lazy_depth(mut heap, pair.1, bv, depth + 1u32) {
                         .True => ()
                         .False => return .False
                         .NeedRealize(lz) => return .NeedRealize(lz)
@@ -2232,7 +2253,7 @@ pub fn equiv_lazy(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm
                     Vec.append_copy(mut cfa, fa)
                     Vec.append_copy(mut cfb, fb)
                     for i in 0..cfa.len() {
-                        match equiv_lazy(mut heap, cfa[i], cfb[i]) {
+                        match equiv_lazy_depth(mut heap, cfa[i], cfb[i], depth + 1u32) {
                             .True => ()
                             .False => return .False
                             .NeedRealize(lz) => return .NeedRealize(lz)
@@ -2246,7 +2267,7 @@ pub fn equiv_lazy(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm
                     if eb.is_nil() && is_map_val(heap, ea) && map_count(heap, ea) == 0 {
                         return .True
                     }
-                    return equiv_lazy(mut heap, ea, eb)
+                    return equiv_lazy_depth(mut heap, ea, eb, depth + 1u32)
                 }
             }
         }
@@ -3301,6 +3322,7 @@ pub fn seq_rest(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.v
 
 pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     let cur = v
+    let unwrap_hops: u32 = 0u32
     loop {
         if cur.is_nil() {
             return jolt.vm.value.JVal.nil()
@@ -3323,6 +3345,10 @@ pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.val
             .LazySeq { seq_val, realized, .. } => {
                 if !realized {
                     return jolt.vm.value.JVal.nil()
+                }
+                unwrap_hops += 1u32
+                if seq_val.word == cur.word || unwrap_hops >= 64u32 {
+                    return cur
                 }
                 cur = seq_val
             }
@@ -3583,6 +3609,140 @@ priv fn hasheq_impl(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, for_hamt_rou
 
 pub fn hasheq_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
     hasheq_impl(heap, v, false)
+}
+
+priv fn seq_elem_hasheq_checked(heap: jolt.vm.heap.Heap, e: SeqElem, depth: u32) -> Result<i32, str> {
+    match e {
+        .Val(item) => hasheq_checked_depth(heap, item, depth)
+        .LongVal(n) => .Ok(jolt.vm.intern.hash_int64(n))
+        .Entry(k, v) => {
+            let kh = hasheq_checked_depth(heap, k, depth)?
+            let vh = hasheq_checked_depth(heap, v, depth)?
+            .Ok(jolt.vm.intern.hash_map_entry(kh, vh))
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn hasheq_checked_depth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, depth: u32) -> Result<i32, str> {
+    if depth >= 32u32 {
+        return .Err("__NEED_HOST__")
+    }
+    if !v.is_obj() {
+        return .Ok(hasheq_impl(heap, v, false))
+    }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Ok(0)
+    }
+    match heap.objs[u].obj {
+        .LazySeq { .. } | .RecordInstance { .. } => .Err("__NEED_HOST__")
+        .JvmObj { .. } => {
+            let gk = jolt.vm.heap.heap_obj_gen_key(v.as_obj_id(), heap.objs[u].gen)
+            if heap.jvm_val_ids.get_view(gk) is .Some(id) {
+                return .Ok(id.hash_code)
+            }
+            .Err("__NEED_HOST__")
+        }
+        .List { hash_cache, has_hash, .. } | .Vector { hash_cache, has_hash, .. } => {
+            if has_hash {
+                return .Ok(hash_cache)
+            }
+            let elems = seq_to_elems(heap, v)
+            let hashes: Vec<i32> = Vec.with_capacity(elems.len())
+            for e in elems {
+                hashes.push(seq_elem_hasheq_checked(heap, e, depth + 1u32)?)
+            }
+            .Ok(jolt.vm.intern.hash_ordered(hashes))
+        }
+        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
+            if is_long {
+                let n = range_long_count(cur_i64, end_i64, step_i64)
+                let hashes: Vec<i32> = Vec.with_capacity(n)
+                let x = cur_i64
+                for _ in 0..n {
+                    hashes.push(jolt.vm.intern.hash_int64(x))
+                    x += step_i64
+                }
+                return .Ok(jolt.vm.intern.hash_ordered(hashes))
+            }
+            if end.is_nil() {
+                if range_is_empty(heap, v) {
+                    return .Ok(jolt.vm.intern.mix_coll_hash(1, 0u32))
+                }
+                let sh = exact_num_from_jval(heap, start).map { move n => exact_num_hasheq(n) } ?? 0
+                let sth = exact_num_from_jval(heap, step).map { move n => exact_num_hasheq(n) } ?? 0
+                return .Ok(jolt.vm.intern.hash_ordered([sh, sth]) ^ 0x5f37_59df)
+            }
+            if range_is_empty(heap, v) {
+                return .Ok(jolt.vm.intern.mix_coll_hash(1, 0u32))
+            }
+            let .Some(cur) = exact_num_from_jval(heap, start) else { return .Ok(jolt.vm.intern.mix_coll_hash(1, 0u32)) }
+            let .Some(end_n) = exact_num_from_jval(heap, end) else { return .Ok(jolt.vm.intern.mix_coll_hash(1, 0u32)) }
+            let .Some(step_n) = exact_num_from_jval(heap, step) else { return .Ok(jolt.vm.intern.mix_coll_hash(1, 0u32)) }
+            let sdir = exact_num_step_dir(step_n)
+            let hashes: Vec<i32> = []
+            while exact_num_in_bounds(cur, .Some(exact_num_clone(end_n)), sdir) {
+                hashes.push(exact_num_hasheq(cur))
+                match exact_num_add(cur, exact_num_clone(step_n)) {
+                    .Ok(nxt) => { cur = move nxt }
+                    .Err(msg) => return .Err(msg)
+                }
+            }
+            .Ok(jolt.vm.intern.hash_ordered(hashes))
+        }
+        .Cons { .. } | .SubVec { .. } | .Queue { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => {
+            .Err("__NEED_HOST__")
+        }
+        .MapEntry { key, val } => {
+            let kh = hasheq_checked_depth(heap, key, depth + 1u32)?
+            let vh = hasheq_checked_depth(heap, val, depth + 1u32)?
+            .Ok(jolt.vm.intern.hash_map_entry(kh, vh))
+        }
+        .ArrayMap { hash_cache, has_hash, .. } | .HashMap { hash_cache, has_hash, .. } => {
+            if has_hash {
+                return .Ok(hash_cache)
+            }
+            let entries = map_entries_raw(heap, v)
+            let hashes: Vec<i32> = Vec.with_capacity(entries.len())
+            for pair in entries {
+                let kh = hasheq_checked_depth(heap, pair.0, depth + 1u32)?
+                let vh = hasheq_checked_depth(heap, pair.1, depth + 1u32)?
+                hashes.push(jolt.vm.intern.hash_map_entry(kh, vh))
+            }
+            .Ok(jolt.vm.intern.hash_unordered(hashes))
+        }
+        .SortedMap { entries, .. } => {
+            let hashes: Vec<i32> = Vec.with_capacity(entries.len())
+            for pair in entries {
+                let kh = hasheq_checked_depth(heap, pair.0, depth + 1u32)?
+                let vh = hasheq_checked_depth(heap, pair.1, depth + 1u32)?
+                hashes.push(jolt.vm.intern.hash_map_entry(kh, vh))
+            }
+            .Ok(jolt.vm.intern.hash_unordered(hashes))
+        }
+        .HashSet { map_val, .. } => {
+            let entries = map_entries_raw(heap, map_val)
+            let hashes: Vec<i32> = Vec.with_capacity(entries.len())
+            for pair in entries {
+                hashes.push(hasheq_checked_depth(heap, pair.0, depth + 1u32)?)
+            }
+            .Ok(jolt.vm.intern.hash_unordered(hashes))
+        }
+        .SortedSet { smap_val, .. } => {
+            let entries = map_entries_raw(heap, smap_val)
+            let hashes: Vec<i32> = Vec.with_capacity(entries.len())
+            for pair in entries {
+                hashes.push(hasheq_checked_depth(heap, pair.0, depth + 1u32)?)
+            }
+            .Ok(jolt.vm.intern.hash_unordered(hashes))
+        }
+        _ => .Ok(hasheq_impl(heap, v, false))
+    }
+}
+
+pub fn hasheq_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<i32, str> {
+    hasheq_checked_depth(heap, v, 0u32)
 }
 
 priv fn hamt_key_hash(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {

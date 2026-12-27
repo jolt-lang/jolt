@@ -514,7 +514,10 @@ pub fn dispatch_rt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_ni
         let r = jolt.vm.ops.coll_nth_alloc(mut heap, coll, idx.to_u32())
         return match r {
             .Ok(v) => .Ok(v)
-            .Err(e) => if args.len() == 3 { .Ok(args[2]) } else { .Err(move e) }
+            .Err(e) => {
+                let is_arith = e.starts_with("ArithmeticException") || e.contains("Non-terminating") || e.contains("scale overflow")
+                if args.len() == 3 && !is_arith { .Ok(args[2]) } else { .Err(move e) }
+            }
         }
     }
     if member == "get" && (args.len() == 2 || args.len() == 3) {
@@ -1138,7 +1141,10 @@ pub fn dispatch_coll_method(mut heap: jolt.vm.heap.Heap, recv: jolt.vm.value.JVa
         let r = jolt.vm.ops.coll_nth_alloc(mut heap, recv, idx.to_u32())
         return match r {
             .Ok(v) => .Ok(v)
-            .Err(e) => if args.len() == 2 { .Ok(args[1]) } else { .Err(move e) }
+            .Err(e) => {
+                let is_arith = e.starts_with("ArithmeticException") || e.contains("Non-terminating") || e.contains("scale overflow")
+                if args.len() == 2 && !is_arith { .Ok(args[1]) } else { .Err(move e) }
+            }
         }
     }
     if method == "peek" && args.is_empty() {

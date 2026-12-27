@@ -2958,6 +2958,7 @@ priv fn fast_unreduced(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.v
 
 priv fn fast_lazy_unwrap(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     let cur = v
+    let hops: u32 = 0u32
     loop {
         if !cur.is_obj() { return cur }
         let u = cur.as_obj_id().to_u64()
@@ -2965,6 +2966,8 @@ priv fn fast_lazy_unwrap(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt
         match heap.objs[u].obj {
             .LazySeq { seq_val, realized, .. } => {
                 if !realized { return cur }
+                hops += 1u32
+                if seq_val.word == cur.word || hops >= 64u32 { return cur }
                 cur = seq_val
             }
             _ => return cur
@@ -4491,7 +4494,17 @@ priv fn fast_eval_small(
                     }
                 }
             }
-            .Some(.Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.hasheq(mut vm.heap, a0).to_i64())))
+            let .Ok(h) = jolt.vm.ops.hasheq_checked(vm.heap, a0) else {
+                let msg = match jolt.vm.ops.hasheq_checked(vm.heap, a0) {
+                    .Err(m) => m
+                    .Ok(_) => "__NEED_HOST__"
+                }
+                if msg == "__NEED_HOST__" {
+                    return .None
+                }
+                return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, msg, nil_v)))
+            }
+            .Some(.Ok(jolt.vm.value.JVal.fixnum(h.to_i64())))
         }
         HFN_CORE_COMPARE => {
             if argc != 2u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "compare expects 2 args", nil_v))) }
@@ -6126,7 +6139,14 @@ priv fn exec_streaming_host_fn_apply(
         } else {
             match streaming_hfn_step(mut vm, hid, acc, el) {
                 .Cont(v) => { acc = v; count += 1u64 }
-                .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
+                .Done(v) => {
+                    if count == 1u64 && (hid == HFN_CORE_EQ || hid == HFN_CORE_NOT_EQ) {
+                        if jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) is .Err(m) {
+                            return .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
+                        }
+                    }
+                    return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
+                }
                 .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
                 .NeedHost => {
                     let rest_t = match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {

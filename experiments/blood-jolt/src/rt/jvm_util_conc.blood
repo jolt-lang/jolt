@@ -1499,9 +1499,16 @@ pub fn dispatch_unmod_map_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt
         return .Ok(jolt.vm.value.JVal.false_val())
     }
     if method == "keySet" && args.is_empty() {
-        let hs = jolt.rt.jvm_nio_util.hash_set_new(mut heap, mut store)
-        for (k, _) in store.unmod_maps[u] { let _ = jolt.rt.jvm_nio_util.hash_set_add(heap, mut store, hs, k)? }
-        return .Ok(hs)
+        let items: Vec<jolt.vm.value.JVal> = []
+        for (k, _) in store.unmod_maps[u] {
+            let dup = for x in items {
+                if jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, x, k) { break true }
+            } else { false }
+            if !dup { items.push(k) }
+        }
+        let p = store.unmod_sets.len().to_u32()
+        store.unmod_sets.push(move items)
+        return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_SET, jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_SET, p))
     }
     if method == "values" && args.is_empty() {
         let vs: Vec<jolt.vm.value.JVal> = []
