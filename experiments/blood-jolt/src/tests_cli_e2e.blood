@@ -516,3 +516,106 @@ test "jolt_phase5b_cli_jit_parity_and_profile_stats" {
     }
     } }
 }
+
+test "jolt_phase6b2a_cascade_load_string_and_refer_clojure" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p6b2a_cas_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // Cascade #0: load-string with ns + :refer-clojure :exclude + syntax-quote + caller *ns* preserved.
+        let expr1 = "(let [r (load-string \"(ns rcx-e (:refer-clojure :exclude [map])) [`map `filter]\")] [r (ns-name *ns*)])"
+        let (c1, o1, e1) = run_captured(["-e", expr1], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "cascade stderr=$e1")
+        assert_msg(o1 == "[[rcx-e/map clojure.core/filter] user]\n", "cascade got='$o1' stderr='$e1'")
+
+        // Standalone refer-clojure + sibling defmacro in load-string.
+        let expr2b = "(load-string \"(ns rcx-m2) (refer-clojure :exclude [map]) (defmacro dbl [x] `(+ ~x ~x)) [`map (dbl 21)]\")"
+        let (c2b, o2b, e2b) = run_captured(["-e", expr2b], tmp.path(), env_cfg, "")
+        assert_msg(c2b == 0, "rcx-m2 stderr=$e2b")
+        assert_msg(o2b == "[rcx-m2/map 42]\n", "rcx-m2 got='$o2b' stderr='$e2b'")
+
+        // with-out-str and with-in-str
+        let expr3 = "[(with-out-str (print \"hi\") (println \" there\")) (with-in-str \"alpha\\nbeta\" [(read-line) (read-line)])]"
+        let (c3, o3, e3) = run_captured(["-e", expr3], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "with-io stderr=$e3")
+        assert_msg(o3 == "[\"hi there\\n\" [\"alpha\" \"beta\"]]\n", "with-io got='$o3' stderr='$e3'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase6b2a_lazy_seqs_no_sync_suspend_and_strictness" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p6b2a_lz_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // LazySeq realized? + external-host thunk forcing in = / pr-str / first / rest / nth / apply
+        let expr1 = "(let [s (lazy-seq (cons 1 nil)) before (realized? s) f (first s) after (realized? s)] [before f after (= (map inc (range 5)) [1 2 3 4 5]) (pr-str (take 3 (map inc (range)))) (nth (map inc (range)) 4) (apply + (take 4 (map inc (range))))])"
+        let (c1, o1, e1) = run_captured(["-e", expr1], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "lazy stderr=$e1")
+        assert_msg(o1 == "[false 1 true true \"(1 2 3)\" 5 10]\n", "lazy got='$o1' stderr='$e1'")
+
+        // Lazy infinite producers (#1255, #1258, #1526, #1529, #3929, #3930, #3945..#3947, #4145, #5484)
+        let expr2 = "[(vec (take 5 (for [x (range)] (* x 2)))) (vec (take 5 (mapcat (fn [x] [x x]) (range)))) (vec (take 5 (interpose :x (range)))) (vec (take 4 (take-nth 3 (range)))) (vec (take 4 (sequence (map inc) (range)))) (vec (take 5 (reductions + (range)))) (vec (take 3 (partition 2 (range)))) (vec (take 3 (partition 2 1 (range)))) (vec (take 3 (partition-all 2 (range)))) (vec (take 2 (partition-by (fn [x] (quot x 2)) (range)))) (vec (take 3 (keep-indexed (fn [i x] (when (even? i) x)) (range)))) (vec (take 3 (map-indexed (fn [i x] [i x]) (range 10 100)))) (vec (take 3 (partition 0 [1 2]))) (vec (partition 0 2 [1 2 3]))]"
+        let (c2, o2, e2) = run_captured(["-e", expr2], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "lazy-prod stderr=$e2")
+        assert_msg(o2 == "[[0 2 4 6 8] [0 0 1 1 2] [0 :x 1 :x 2] [0 3 6 9] [1 2 3 4] [0 1 3 6 10] [(0 1) (2 3) (4 5)] [(0 1) (1 2) (2 3)] [(0 1) (2 3) (4 5)] [(0 1) (2 3)] [0 2 4] [[0 10] [1 11] [2 12]] [() () ()] [() ()]]\n", "lazy-prod got='$o2' stderr='$e2'")
+
+        // Map conj, callable Var/transients, strictness, variadic alter-meta!/vswap!
+        let expr3 = "[(conj {:a 1} {:b 2}) (conj {:a 1} nil) (= (into {} [{:a 1} {:b 2}]) {:a 1 :b 2}) ((var inc) 41) ((transient [10 20]) 1) ((transient {:a 1}) :a) ((transient #{:a}) :a) (try (do (count 1) :ok) (catch Exception _ :err)) (try (do (count :a) :ok) (catch Exception _ :err)) (try (do (merge {} []) :ok) (catch Exception _ :err)) (try (do (reduce-kv + 0 5) :ok) (catch Exception _ :err)) (try (do (max 1 :a) :ok) (catch Exception _ :err)) (let [v (volatile! 1)] (vswap! v + 2 3) @v) (let [a (atom 0 :meta {:n 1})] (alter-meta! a update :n + 4 5) (:n (meta a)))]"
+        let (c3, o3, e3) = run_captured(["-e", expr3], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "misc stderr=$e3")
+        assert_msg(o3 == "[{:a 1, :b 2} {:a 1} true 42 20 1 :a :err :err :err :err :err 6 10]\n", "misc got='$o3' stderr='$e3'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase6b2a_protocols_stdlibs_and_io" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p6b2a_proto_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // Protocols: :extend-via-metadata true, extend-type nil, extend
+        let expr1 = "(do (defprotocol PMeta :extend-via-metadata true (pm [x])) (extend-type nil PMeta (pm [_] :nil-val)) (defrecord PR [v]) (extend PR PMeta {:pm (fn [r] (* 2 (:v r)))}) [(pm (with-meta [] {`pm (fn [_] :from-meta)})) (pm nil) (pm (->PR 21))])"
+        let (c1, o1, e1) = run_captured(["-e", expr1], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "proto stderr=$e1")
+        assert_msg(o1 == "[:from-meta :nil-val 42]\n", "proto got='$o1' stderr='$e1'")
+
+        // slurp / spit round-trip
+        let fpath = std.path.join(tmp.path(), "sample.txt")
+        let expr2 = "(do (spit \"$fpath\" \"hello\") (spit \"$fpath\" \" world\" :append true) (slurp \"$fpath\"))"
+        let (c2, o2, e2) = run_captured(["-e", expr2], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "io stderr=$e2")
+        assert_msg(o2 == "\"hello world\"\n", "io got='$o2' stderr='$e2'")
+
+        // Stdlibs via require + future/pmap/with-precision
+        let expr3 = "(do (require '[clojure.math :as m]) (require '[clojure.data.json :as json]) (require '[clojure.zip :as z]) (let [fut (future (+ 20 22))] [(m/sin 0) (json/read-str (json/write-str {:k 7})) (z/node (z/right (z/down (z/vector-zip [1 2])))) @fut (realized? fut) (vec (pmap inc [1 2 3])) (with-precision 4 (+ 1 2))]))"
+        let (c3, o3, e3) = run_captured(["-e", expr3], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "stdlib stderr=$e3")
+        assert_msg(o3 == "[0.0 {\"k\" 7} 2 42 true [2 3 4] 3]\n", "stdlib got='$o3' stderr='$e3'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}

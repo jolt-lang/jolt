@@ -105,6 +105,8 @@ priv fn default_builtin_namespaces() -> Set<str> {
     let s: Set<str> = Set.new()
     let names: [str] = [
         "clojure.core",
+        "clojure.math",
+        "clojure.data.json",
         "clojure.string",
         "clojure.set",
         "clojure.walk",
@@ -1626,7 +1628,7 @@ priv fn is_loader_directive_head(heap: jolt.vm.heap.Heap, head: jolt.vm.value.JV
     let entry = heap.intern.sym_spellings.entries[sp_id.to_u64()]
     match entry.ns {
         .None => match entry.name {
-            "ns" | "require" | "require-macros" | "use" | "alias" | "in-ns"
+            "ns" | "require" | "require-macros" | "use" | "alias" | "in-ns" | "refer-clojure"
             | "load-file" | "load-string" | "requiring-resolve" | "def" => true
             _ => false
         }
@@ -1635,7 +1637,7 @@ priv fn is_loader_directive_head(heap: jolt.vm.heap.Heap, head: jolt.vm.value.JV
                 return false
             }
             match entry.name {
-                "ns" | "require" | "require-macros" | "use" | "alias" | "in-ns"
+                "ns" | "require" | "require-macros" | "use" | "alias" | "in-ns" | "refer-clojure"
                 | "load-file" | "load-string" | "requiring-resolve" => true
                 _ => false
             }
@@ -1732,6 +1734,101 @@ priv fn try_eval_loader_directive(
         return .Ok(.Some(jolt.vm.value.JVal.nil()))
     }
 
+    if is_core_or_bare_sym(vm.heap, items[0], "refer-clojure") {
+        st.cacheable = false
+        let nsu = st.cur_ns_id.to_u64()
+        let j: u64 = 0
+        while j + 1 < args.len() {
+            if is_bare_kw(vm.heap, args[j], "exclude") {
+                let target = unwrap_quote_val(vm.heap, args[j + 1])
+                if jolt.comp.form.is_vector(vm.heap, target) || jolt.comp.form.is_list(vm.heap, target) {
+                    let syms = jolt.comp.form.seq_items(vm.heap, target)
+                    for s in syms {
+                        if jolt.comp.form.symbol_name(vm.heap, s) is .Some(en) {
+                            let _ = vm.env.namespaces[nsu].exclusions.insert(en.clone())
+                            let from_core = match vm.env.namespaces[nsu].refers.get_view(en) {
+                                .Some(vid_v) => {
+                                    let vi = vid_v.to_owned().to_u64()
+                                    vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
+                                }
+                                .None => false
+                            }
+                            if from_core {
+                                let _ = vm.env.namespaces[nsu].refers.remove(en)
+                            }
+                        }
+                    }
+                }
+                j += 2
+            } else if is_bare_kw(vm.heap, args[j], "only") {
+                let target = unwrap_quote_val(vm.heap, args[j + 1])
+                let only_set: Set<str> = Set.new()
+                if jolt.comp.form.is_vector(vm.heap, target) || jolt.comp.form.is_list(vm.heap, target) {
+                    let syms = jolt.comp.form.seq_items(vm.heap, target)
+                    for s in syms {
+                        if jolt.comp.form.symbol_name(vm.heap, s) is .Some(on) {
+                            let _ = only_set.insert(move on)
+                        }
+                    }
+                }
+                let core_nid = vm.env.core_ns_id.to_u64()
+                if core_nid < vm.env.namespaces.len() {
+                    let ckeys: Vec<str> = []
+                    for ck in vm.env.namespaces[core_nid].mappings.keys_view() {
+                        ckeys.push(ck.clone())
+                    }
+                    for ck in ckeys {
+                        if !only_set.contains(ck) {
+                            let _ = vm.env.namespaces[nsu].exclusions.insert(ck.clone())
+                            let from_core = match vm.env.namespaces[nsu].refers.get_view(ck) {
+                                .Some(vid_v) => {
+                                    let vi = vid_v.to_owned().to_u64()
+                                    vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
+                                }
+                                .None => false
+                            }
+                            if from_core {
+                                let _ = vm.env.namespaces[nsu].refers.remove(ck)
+                            }
+                        }
+                    }
+                }
+                j += 2
+            } else if is_bare_kw(vm.heap, args[j], "rename") {
+                let target = unwrap_quote_val(vm.heap, args[j + 1])
+                if jolt.comp.form.is_map(vm.heap, target) {
+                    let entries = jolt.vm.ops.map_entries_raw(vm.heap, target)
+                    for pair in entries {
+                        if jolt.comp.form.symbol_name(vm.heap, pair.0) is .Some(from_s) {
+                            if jolt.comp.form.symbol_name(vm.heap, pair.1) is .Some(to_s) {
+                                let _ = vm.env.namespaces[nsu].exclusions.insert(from_s.clone())
+                                let from_core = match vm.env.namespaces[nsu].refers.get_view(from_s) {
+                                    .Some(vid_v) => {
+                                        let vi = vid_v.to_owned().to_u64()
+                                        vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
+                                    }
+                                    .None => false
+                                }
+                                if from_core {
+                                    let _ = vm.env.namespaces[nsu].refers.remove(from_s)
+                                }
+                                if jolt.vm.var_ns.find_var(vm.env, "clojure.core", from_s) is .Some(vid) {
+                                    vm.env.namespaces[nsu].refers.insert(move to_s, vid)
+                                }
+                            }
+                        }
+                    }
+                }
+                j += 2
+            } else {
+                j += 2
+            }
+        }
+        st.ns_dirty = true
+        st.forms_evaled += 1
+        return .Ok(.Some(jolt.vm.value.JVal.nil()))
+    }
+
     if is_core_or_bare_sym(vm.heap, items[0], "in-ns") {
         st.cacheable = false
         if args.len() != 1 {
@@ -1769,7 +1866,30 @@ priv fn try_eval_loader_directive(
             return .Err(mk_diag_from_form(vm.heap, form, st.file, "load-string requires a string"))
         }
         let code_str = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
-        let v = eval_string_in_ns(mut loader, mut vm, mut st, code_str, "<load-string>", mut reloaded_set, host_dispatch_gc)?
+        let saved_cur_ns = st.cur_ns.clone()
+        let saved_cur_ns_id = st.cur_ns_id
+        let saved_ns_root = if vm.env.ns_var_id != jolt.vm.value.NO_ID {
+            vm.env.vars[vm.env.ns_var_id.to_u64()].root
+        } else {
+            jolt.vm.value.JVal.nil()
+        }
+        let saved_slot = vm.cur_fiber_slot
+        let saved_fiber_ns = if saved_slot != jolt.vm.value.NO_ID && saved_slot.to_u64() < vm.fibers.len() {
+            vm.fibers[saved_slot.to_u64()].current_ns_id
+        } else {
+            saved_cur_ns_id
+        }
+        let res = eval_string_in_ns(mut loader, mut vm, mut st, code_str, "<load-string>", mut reloaded_set, host_dispatch_gc)
+        st.cur_ns = move saved_cur_ns
+        st.cur_ns_id = saved_cur_ns_id
+        if vm.env.ns_var_id != jolt.vm.value.NO_ID {
+            jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, saved_ns_root)
+        }
+        if saved_slot != jolt.vm.value.NO_ID && saved_slot.to_u64() < vm.fibers.len() {
+            vm.fibers[saved_slot.to_u64()].current_ns_id = saved_fiber_ns
+        }
+        st.ns_dirty = true
+        let v = res?
         st.forms_evaled += 1
         return .Ok(.Some(v))
     }

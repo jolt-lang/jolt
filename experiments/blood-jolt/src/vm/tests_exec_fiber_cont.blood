@@ -2695,3 +2695,118 @@ test "jolt_vm_reg_m01_m03_m04_m05_m06_m08" {
     expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, band_id, [str_x, jolt.vm.value.JVal.fixnum(1)]), jolt.vm.var_ns.CLASS_CLASS_CAST, "integer")
     expect_err_contains(vm, jolt.vm.eval.exec_proto(mut vm, bnot_id, [str_x]), jolt.vm.var_ns.CLASS_CLASS_CAST, "integer")
 }
+
+test "jolt_vm_phase6b2a_lazy_external_host_realized_and_callables" {
+    let vm = jolt.vm.eval.Vm.new()
+    let ext_hid = jolt.vm.eval.register_host_fn(mut vm, "test.ext/make-one")
+
+    // LazySeq thunk invokes an .ExternalHost function; forcing via OP_FIRST / OP_EQ / OP_NTH / OP_COUNT
+    // must run on the fiber stack without "sync callback suspended" and mark the LazySeq realized.
+    let thunk_code: Vec<u32> = []
+    jolt.vm.bytecode.push_wide_reg(mut thunk_code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, 0u16, ext_hid.to_u16(), 0u32)
+    thunk_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+    let thunk_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("p6b_lz_thunk", 2, 0, move thunk_code, [])).ok() ?? 0u32
+    let thunk_cl = mk_closure(mut vm, thunk_pid)
+    let lz = jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq {
+        thunk: thunk_cl
+        seq_val: jolt.vm.value.JVal.nil()
+        realized: false
+        meta: jolt.vm.value.JVal.nil()
+    })
+    let vec_42 = jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.fixnum(42)])
+    let driver_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("p6b_lz_drv", 6, 0, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16), // lz
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_IS_REALIZED.to_u8(), 1u8), // before=false
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_FIRST, 2u8, 0u8, 0u8), // force via OP_FIRST -> 42
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 3u8, jolt.vm.fiber.HFN_IS_REALIZED.to_u8(), 1u8), // after=true
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 1u16), // [42]
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_EQ, 5u8, 0u8, 4u8), // eq=true
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_VEC, 0u8, 1u8, 4u8), // [before, first, after, [42]]
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [lz, vec_42])).ok() ?? 0u32
+
+    let (slot, _fid, _h) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    let su = slot.to_u64()
+    let nil_v = jolt.vm.value.JVal.nil()
+    vm.fibers[su].regs = [nil_v, nil_v, nil_v, nil_v, nil_v, nil_v]
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id: driver_pid, closure_val: nil_v, pc: 0u32, base: 0u32,
+        ret_reg: 0u16, argc: 0u16, extent_base: 0u32, flags: jolt.vm.stack.FRAME_NONE
+    }]
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+    jolt.vm.eval.run_scheduler_with_gc(mut vm) { mut vm2, is_gc, hid, _hargs =>
+        if is_gc {
+            let _ = jolt.vm.eval.collect_vm_gc(mut vm2)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else if hid == ext_hid {
+            let c = jolt.vm.heap.alloc_obj(mut vm2.heap, .Cons {
+                first: jolt.vm.value.JVal.fixnum(42)
+                more: jolt.vm.value.JVal.nil()
+                meta: jolt.vm.value.JVal.nil()
+            })
+            .Ok(c)
+        } else {
+            .Err(jolt.vm.eval.make_throwable(mut vm2, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unexpected host", jolt.vm.value.JVal.nil()))
+        }
+    }
+    assert vm.fibers[su].state is .Done
+    let out = vm.fibers[su].result
+    assert jolt.vm.ops.vec_nth(vm.heap, out, 0u32) == .Ok(jolt.vm.value.JVal.false_val())
+    assert jolt.vm.ops.vec_nth(vm.heap, out, 1u32) == .Ok(jolt.vm.value.JVal.fixnum(42))
+    assert jolt.vm.ops.vec_nth(vm.heap, out, 2u32) == .Ok(jolt.vm.value.JVal.true_val())
+
+    // Force an unrealized LazySeq directly inside OP_EQ with external host thunk.
+    let lz2 = jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq {
+        thunk: thunk_cl
+        seq_val: jolt.vm.value.JVal.nil()
+        realized: false
+        meta: jolt.vm.value.JVal.nil()
+    })
+    let eq_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("p6b_lz_eq", 3, 0, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_EQ, 0u8, 1u8, 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [lz2, vec_42])).ok() ?? 0u32
+    let (slot2, _fid2, _h2) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    let su2 = slot2.to_u64()
+    vm.fibers[su2].regs = [nil_v, nil_v, nil_v]
+    vm.fibers[su2].frames = [jolt.vm.stack.CallFrame {
+        proto_id: eq_pid, closure_val: nil_v, pc: 0u32, base: 0u32,
+        ret_reg: 0u16, argc: 0u16, extent_base: 0u32, flags: jolt.vm.stack.FRAME_NONE
+    }]
+    jolt.vm.fiber.enqueue_ready(mut vm, slot2)
+    jolt.vm.eval.run_scheduler_with_gc(mut vm) { mut vm2, is_gc, hid, _hargs =>
+        if is_gc {
+            let _ = jolt.vm.eval.collect_vm_gc(mut vm2)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else if hid == ext_hid {
+            .Ok(jolt.vm.heap.alloc_obj(mut vm2.heap, .Cons {
+                first: jolt.vm.value.JVal.fixnum(42)
+                more: jolt.vm.value.JVal.nil()
+                meta: jolt.vm.value.JVal.nil()
+            }))
+        } else {
+            .Err(jolt.vm.eval.make_throwable(mut vm2, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unexpected host", jolt.vm.value.JVal.nil()))
+        }
+    }
+    assert vm.fibers[su2].state is .Done
+    assert vm.fibers[su2].result == jolt.vm.value.JVal.true_val()
+
+    // Callable Var and TransientVector / TransientMap / TransientSet.
+    let add1_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("p6b_add1", 2, 1, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    let vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "p6b-inc")
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid, mk_closure(mut vm, add1_pid))
+    let call_var_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("p6b_call_var", 3, 0, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 41i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [jolt.vm.value.JVal.var_id(vid)])).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, call_var_pid, []), 42)
+}

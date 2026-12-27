@@ -1011,3 +1011,33 @@ test "jolt_vm_reg_m03_and_l01_transients_and_subvec_meta" {
     assert jolt.vm.ops.vec_count(heap, sv_conj) == 3u32
     assert jolt.vm.ops.vec_nth(heap, sv_conj, 2u32) == .Ok(jolt.vm.value.JVal.fixnum(99))
 }
+
+test "jolt_vm_phase6b2a_map_conj_strict_count_and_step_nth" {
+    let heap = jolt.vm.heap.Heap.new()
+    let ka = jolt.vm.heap.intern_keyword(mut heap, .None, "a")
+    let kb = jolt.vm.heap.intern_keyword(mut heap, .None, "b")
+    let m1 = jolt.vm.ops.map_from_pairs(mut heap, [(ka, jolt.vm.value.JVal.fixnum(1))])
+    let m2 = jolt.vm.ops.map_from_pairs(mut heap, [(kb, jolt.vm.value.JVal.fixnum(2))])
+    // Map conj with nil is a no-op; map conj with map merges entries in order.
+    let cn = (jolt.vm.ops.coll_conj(mut heap, m1, jolt.vm.value.JVal.nil())).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.equiv(heap, cn, m1)
+    let cm = (jolt.vm.ops.coll_conj(mut heap, m1, m2)).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_get(heap, cm, ka, jolt.vm.value.JVal.nil()) == jolt.vm.value.JVal.fixnum(1)
+    assert jolt.vm.ops.map_get(heap, cm, kb, jolt.vm.value.JVal.nil()) == jolt.vm.value.JVal.fixnum(2)
+    assert jolt.vm.ops.coll_count(heap, cm) == 2u32
+
+    // Strict coll_count_checked rejects non-counted/non-seqable scalars.
+    assert jolt.vm.ops.coll_count_checked(heap, jolt.vm.value.JVal.fixnum(42)).is_err()
+    assert jolt.vm.ops.coll_count_checked(heap, ka).is_err()
+    assert jolt.vm.ops.coll_count_checked(heap, jolt.vm.value.JVal.nil()) == .Ok(0u32)
+
+    // Step-by-step coll_nth_alloc works on Range and Cons without full realization.
+    let rng = jolt.vm.heap.alloc_obj(mut heap, .Range {
+        start: jolt.vm.value.JVal.fixnum(10), end: jolt.vm.value.JVal.fixnum(1_000_000), step: jolt.vm.value.JVal.fixnum(2),
+        is_long: true, cur_i64: 10, end_i64: 1_000_000, step_i64: 2, meta: jolt.vm.value.JVal.nil()
+    })
+    assert jolt.vm.ops.coll_nth_alloc(mut heap, rng, 5u32) == .Ok(jolt.vm.value.JVal.fixnum(20))
+    let lst = jolt.vm.ops.list_from_slice(mut heap, [jolt.vm.value.JVal.fixnum(7), jolt.vm.value.JVal.fixnum(8), jolt.vm.value.JVal.fixnum(9)])
+    assert jolt.vm.ops.coll_nth_alloc(mut heap, lst, 2u32) == .Ok(jolt.vm.value.JVal.fixnum(9))
+    assert jolt.vm.ops.coll_nth_alloc(mut heap, lst, 9u32).is_err()
+}

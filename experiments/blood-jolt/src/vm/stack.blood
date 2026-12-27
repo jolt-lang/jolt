@@ -9,6 +9,7 @@ pub const FRAME_ESCAPE_MARKER: u32 = 1
 pub const FRAME_MASK_BOUNDARY: u32 = 2
 pub const FRAME_HOST_CALLBACK: u32 = 4
 pub const FRAME_TAIL_RETURN: u32 = 8
+pub const FRAME_DISCARD_RETURN: u32 = 16
 
 // Sentinel owner id for conveyed binding floor frames (matches host/chez/dyn-binding.ss).
 pub const CONVEYED_FLOOR_OWNER: u64 = 0

@@ -1794,3 +1794,140 @@ test "jolt_phase5b_seq_transduce_c3_and_into_edge_cases" {
     expect_eq_vec_i64(mut vm, mut rt, rr[2], [1, 999, 3])
     jolt.vm.heap.pop_roots(mut vm.heap, root_mark)
 }
+
+test "jolt_rt_phase6b2a_staples_and_stdlibs" {
+    let (vm, rt) = boot_vm()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let nan_v = jolt.vm.ops.make_double(mut vm.heap, std.f64.NAN)
+    let inf_v = jolt.vm.ops.make_double(mut vm.heap, std.f64.INFINITY)
+    assert core(mut vm, mut rt, "NaN?", [nan_v]) == jolt.vm.value.JVal.true_val()
+    assert core(mut vm, mut rt, "NaN?", [fx(1)]) == jolt.vm.value.JVal.false_val()
+    assert core(mut vm, mut rt, "infinite?", [inf_v]) == jolt.vm.value.JVal.true_val()
+    assert core(mut vm, mut rt, "infinite?", [fx(1)]) == jolt.vm.value.JVal.false_val()
+
+    // Strict parse-uuid & uuid?
+    let u_ok = core(mut vm, mut rt, "parse-uuid", [sv(mut vm, "550e8400-e29b-41d4-a716-446655440000")])
+    assert core(mut vm, mut rt, "uuid?", [u_ok]) == jolt.vm.value.JVal.true_val()
+    assert core(mut vm, mut rt, "uuid?", [sv(mut vm, "not-a-uuid")]) == jolt.vm.value.JVal.false_val()
+    let u_gen = core(mut vm, mut rt, "random-uuid", [])
+    assert core(mut vm, mut rt, "uuid?", [u_gen]) == jolt.vm.value.JVal.true_val()
+    assert core(mut vm, mut rt, "parse-uuid", [sv(mut vm, "bad")]).is_nil()
+
+    // tagged-literal & reader-conditional
+    let tag_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "inst")
+    let form_s = sv(mut vm, "2020-01-01")
+    let tl = core(mut vm, mut rt, "tagged-literal", [tag_sym, form_s])
+    assert core(mut vm, mut rt, "tagged-literal?", [tl]) == jolt.vm.value.JVal.true_val()
+    assert core(mut vm, mut rt, "tagged-literal?", [fx(1)]) == jolt.vm.value.JVal.false_val()
+    let rc = core(mut vm, mut rt, "reader-conditional", [vec_of(mut vm, [kw(mut vm, "clj"), fx(1)]), jolt.vm.value.JVal.false_val()])
+    assert core(mut vm, mut rt, "reader-conditional?", [rc]) == jolt.vm.value.JVal.true_val()
+
+    // map-entry?, sorted?, update-vals, update-keys, replace, nthrest, nthnext
+    let ka = kw(mut vm, "a")
+    let kb = kw(mut vm, "b")
+    let m = jolt.vm.ops.map_from_pairs(mut vm.heap, [(ka, fx(1)), (kb, fx(2))])
+    let rm_m = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, m)
+    let me = jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: ka, val: fx(1) })
+    assert core(mut vm, mut rt, "map-entry?", [me]) == jolt.vm.value.JVal.true_val()
+    assert core(mut vm, mut rt, "map-entry?", [vec_of(mut vm, [ka, fx(1)])]) == jolt.vm.value.JVal.false_val()
+    let inc_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "inc") ?? 0u32
+    let inc_fn = vm.env.vars[inc_vid.to_u64()].root
+    let uv = core(mut vm, mut rt, "update-vals", [m, inc_fn])
+    assert jolt.vm.ops.map_get(vm.heap, uv, ka, nil_v) == fx(2)
+    assert jolt.vm.ops.map_get(vm.heap, uv, kb, nil_v) == fx(3)
+    let name_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "name") ?? 0u32
+    let name_fn = vm.env.vars[name_vid.to_u64()].root
+    let uk = core(mut vm, mut rt, "update-keys", [m, name_fn])
+    assert jolt.vm.ops.map_get(vm.heap, uk, sv(mut vm, "a"), nil_v) == fx(1)
+    let rep_m = jolt.vm.ops.map_from_pairs(mut vm.heap, [(fx(1), kw(mut vm, "one"))])
+    let rep_v = core(mut vm, mut rt, "replace", [rep_m, vec_of(mut vm, [fx(1), fx(2)])])
+    assert jolt.vm.ops.vec_nth(vm.heap, rep_v, 0u32) == .Ok(kw(mut vm, "one"))
+    assert jolt.vm.ops.vec_nth(vm.heap, rep_v, 1u32) == .Ok(fx(2))
+    let r5 = core(mut vm, mut rt, "range", [fx(5)])
+    let nr3 = core(mut vm, mut rt, "nthrest", [r5, fx(3)])
+    assert core(mut vm, mut rt, "first", [nr3]) == fx(3)
+    assert core(mut vm, mut rt, "nthnext", [r5, fx(5)]).is_nil()
+
+    // chunk-*
+    let cb = core(mut vm, mut rt, "chunk-buffer", [fx(4)])
+    let _ = core(mut vm, mut rt, "chunk-append", [cb, fx(10)])
+    let _ = core(mut vm, mut rt, "chunk-append", [cb, fx(20)])
+    let ch = core(mut vm, mut rt, "chunk", [cb])
+    let cs = core(mut vm, mut rt, "chunk-cons", [ch, nil_v])
+    assert core(mut vm, mut rt, "chunked-seq?", [cs]) == jolt.vm.value.JVal.true_val()
+    assert core(mut vm, mut rt, "first", [cs]) == fx(10)
+    let cf1 = core(mut vm, mut rt, "chunk-first", [cs])
+    assert core(mut vm, mut rt, "count", [cf1]) == fx(2)
+    assert core(mut vm, mut rt, "chunk-next", [cs]).is_nil()
+
+    // sorted-map-by, sorted-set-by, sorted?
+    let cmp_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "compare") ?? 0u32
+    let cmp_fn = vm.env.vars[cmp_vid.to_u64()].root
+    let sm = core(mut vm, mut rt, "sorted-map-by", [cmp_fn, fx(2), kw(mut vm, "b"), fx(1), kw(mut vm, "a")])
+    assert core(mut vm, mut rt, "sorted?", [sm]) == jolt.vm.value.JVal.true_val()
+    let ss = core(mut vm, mut rt, "sorted-set-by", [cmp_fn, fx(3), fx(1), fx(2)])
+    assert core(mut vm, mut rt, "sorted?", [ss]) == jolt.vm.value.JVal.true_val()
+    let ge_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", ">=") ?? cmp_vid
+    let ge_fn = vm.env.vars[ge_vid.to_u64()].root
+    let ssub = core(mut vm, mut rt, "subseq", [ss, ge_fn, fx(2)])
+    assert core(mut vm, mut rt, "first", [ssub]) == fx(2)
+
+    // ref, agent, tap>
+    let rf = core(mut vm, mut rt, "ref", [fx(10)])
+    let _ = core(mut vm, mut rt, "ref-set", [rf, fx(20)])
+    assert core(mut vm, mut rt, "deref", [rf]) == fx(20)
+    let _ = core(mut vm, mut rt, "alter", [rf, inc_fn])
+    assert core(mut vm, mut rt, "deref", [rf]) == fx(21)
+    let ag = core(mut vm, mut rt, "agent", [fx(5)])
+    let _ = core(mut vm, mut rt, "send", [ag, inc_fn])
+    let _ = core(mut vm, mut rt, "await", [ag])
+    assert core(mut vm, mut rt, "deref", [ag]) == fx(6)
+
+    let tap_acc = core(mut vm, mut rt, "atom", [vec_of(mut vm, [])])
+    let pb_tap = jolt.rt.seq_transduce.ProtoBuilder.new("tap-rec", "test", 5u16)
+    pb_tap.add_arity(1u16, false)
+    let swap_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "swap!") ?? 0u32
+    let conj_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "conj") ?? 0u32
+    pb_tap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, swap_vid.to_u16())
+    pb_tap.emit_load_const(2u8, tap_acc)
+    pb_tap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, conj_vid.to_u16())
+    pb_tap.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_tap.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 3u8)
+    let tap_fn = jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_tap.finish(mut vm))
+    let _ = core(mut vm, mut rt, "add-tap", [tap_fn])
+    let _ = core(mut vm, mut rt, "tap>", [fx(77)])
+    let _ = core(mut vm, mut rt, "remove-tap", [tap_fn])
+    let _ = core(mut vm, mut rt, "tap>", [fx(88)])
+    let tap_res = core(mut vm, mut rt, "deref", [tap_acc])
+    expect_eq_vec_i64(mut vm, mut rt, tap_res, [77])
+
+    // Strictness: count, merge, reduce-kv, max
+    let _ = call_err(mut vm, mut rt, "clojure.core", "count", [fx(1)])
+    let _ = call_err(mut vm, mut rt, "clojure.core", "count", [ka])
+    let _ = call_err(mut vm, mut rt, "clojure.core", "merge", [vm.heap.empty_map_val, vm.heap.empty_vec_val])
+    let plus_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "+") ?? 0u32
+    let plus_fn = vm.env.vars[plus_vid.to_u64()].root
+    let _ = call_err(mut vm, mut rt, "clojure.core", "reduce-kv", [plus_fn, fx(0), fx(5)])
+    let _ = call_err(mut vm, mut rt, "clojure.core", "max", [fx(1), ka])
+
+    // Built-in stdlib namespaces present and working
+    let s0 = call_ok(mut vm, mut rt, "clojure.math", "sin", [fx(0)])
+    assert jolt.vm.ops.as_floating_f64(vm.heap, s0) == .Some(0.0)
+    let jtxt = call_ok(mut vm, mut rt, "clojure.data.json", "write-str", [m])
+    let jback = call_ok(mut vm, mut rt, "clojure.data.json", "read-str", [jtxt])
+    let k_a = sv(mut vm, "a")
+    let jv = jolt.vm.ops.map_get(vm.heap, jback, k_a, nil_v)
+    assert jolt.vm.ops.as_i64_exact(vm.heap, jv) == .Some(1)
+    let zloc = call_ok(mut vm, mut rt, "clojure.zip", "vector-zip", [vec_of(mut vm, [fx(1), fx(2)])])
+    let zdown = call_ok(mut vm, mut rt, "clojure.zip", "down", [zloc])
+    assert call_ok(mut vm, mut rt, "clojure.zip", "node", [zdown]) == fx(1)
+    assert jolt.vm.var_ns.find_ns(vm.env, "clojure.test").is_some()
+    assert jolt.vm.var_ns.find_ns(vm.env, "clojure.pprint").is_some()
+    assert jolt.vm.var_ns.find_ns(vm.env, "clojure.java.io").is_some()
+    assert jolt.vm.var_ns.find_ns(vm.env, "clojure.core.protocols").is_some()
+    assert jolt.vm.var_ns.find_ns(vm.env, "clojure.stacktrace").is_some()
+    assert jolt.vm.var_ns.find_ns(vm.env, "clojure.template").is_some()
+    assert jolt.vm.var_ns.find_ns(vm.env, "clojure.repl").is_some()
+    jolt.vm.heap.pop_roots(mut vm.heap, rm_m)
+}
