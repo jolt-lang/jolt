@@ -34,6 +34,15 @@ pub struct RuntimeHost {
     pub async_buf_type_id: u32
     pub matcher_type_id: u32
     pub ns_type_id: u32
+    pub tagged_lit_type_id: u32
+    pub reader_cond_type_id: u32
+    pub ref_type_id: u32
+    pub agent_type_id: u32
+    pub future_type_id: u32
+    pub chunk_buf_type_id: u32
+    pub io_reader_type_id: u32
+    pub io_writer_type_id: u32
+    pub bean_map_type_id: u32
     pub tramp_proto_id: u32
     pub mm_call_proto_id: u32
     pub scheme_lambda_proto_id: u32
@@ -61,6 +70,15 @@ pub fn RuntimeHost.new() -> RuntimeHost {
         async_buf_type_id: jolt.vm.value.NO_ID
         matcher_type_id: jolt.vm.value.NO_ID
         ns_type_id: jolt.vm.value.NO_ID
+        tagged_lit_type_id: jolt.vm.value.NO_ID
+        reader_cond_type_id: jolt.vm.value.NO_ID
+        ref_type_id: jolt.vm.value.NO_ID
+        agent_type_id: jolt.vm.value.NO_ID
+        future_type_id: jolt.vm.value.NO_ID
+        chunk_buf_type_id: jolt.vm.value.NO_ID
+        io_reader_type_id: jolt.vm.value.NO_ID
+        io_writer_type_id: jolt.vm.value.NO_ID
+        bean_map_type_id: jolt.vm.value.NO_ID
         tramp_proto_id: jolt.vm.value.NO_ID
         mm_call_proto_id: jolt.vm.value.NO_ID
         scheme_lambda_proto_id: jolt.vm.value.NO_ID
@@ -212,7 +230,7 @@ priv fn get_ns_obj_id(heap: jolt.vm.heap.Heap, rt: RuntimeHost, v: jolt.vm.value
     .None
 }
 
-priv fn make_ns_obj(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, ns_id: u32) -> jolt.vm.value.JVal {
+pub fn make_ns_obj(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, ns_id: u32) -> jolt.vm.value.JVal {
     let nsu = ns_id.to_u64()
     let name_s = if nsu < vm.env.namespaces.len() { vm.env.namespaces[nsu].name.clone() } else { "user" }
     let sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, name_s)
@@ -220,6 +238,680 @@ priv fn make_ns_obj(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, ns_id: u32) -> jol
         type_id: rt.ns_type_id
         fields: [jolt.vm.value.JVal.fixnum(ns_id.to_i64()), sym]
     })
+}
+
+pub fn make_string_reader(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, s: str) -> jolt.vm.value.JVal {
+    let kind_v = jolt.vm.heap.alloc_string(mut vm.heap, "string")
+    let src_v = jolt.vm.value.JVal.nil()
+    let content_v = jolt.vm.heap.alloc_string(mut vm.heap, s)
+    let pos_v = jolt.vm.value.JVal.fixnum(0)
+    let closed_v = jolt.vm.value.JVal.false_val()
+    jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+        type_id: rt.io_reader_type_id
+        fields: [kind_v, src_v, content_v, pos_v, closed_v]
+    })
+}
+
+pub fn make_io_writer(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, kind: str, target: str, append: bool) -> jolt.vm.value.JVal {
+    let kind_v = jolt.vm.heap.alloc_string(mut vm.heap, kind)
+    let tgt_v = jolt.vm.heap.alloc_string(mut vm.heap, target)
+    let buf_v = jolt.vm.heap.alloc_string(mut vm.heap, "")
+    let app_v = jolt.vm.value.JVal.bool_val(append)
+    let closed_v = jolt.vm.value.JVal.false_val()
+    jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+        type_id: rt.io_writer_type_id
+        fields: [kind_v, tgt_v, buf_v, app_v, closed_v]
+    })
+}
+
+pub fn is_deftype_of(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, tid: u32) -> bool {
+    if tid == jolt.vm.value.NO_ID || !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    u < heap.objs.len() && heap.objs[u].alive && match heap.objs[u].obj {
+        .DeftypeInstance { type_id, .. } => type_id == tid
+        _ => false
+    }
+}
+
+priv fn write_to_out_var(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, text: str, newline: bool) -> bool {
+    let slot = vm.cur_fiber_slot
+    let .Some(out_vid) = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*out*") else {
+        return false
+    }
+    let out_v = jolt.vm.eval.resolve_var_value(vm, slot, out_vid)
+    if out_v.is_nil() {
+        return false
+    }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, out_v) is .Some((_, kind, pidx)) {
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_WRITER {
+            let iu = pidx.to_u64()
+            if iu < rt.jvm.string_writers.len() {
+                rt.jvm.string_writers[iu].push(text)
+                if newline { rt.jvm.string_writers[iu].push("\n") }
+                return true
+            }
+        }
+    }
+    if is_deftype_of(vm.heap, out_v, rt.io_writer_type_id) {
+        let u = out_v.as_obj_id().to_u64()
+        if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+            if fields.len() >= 3 && fields[2].is_string() {
+                let cur = jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id())
+                cur.push(text)
+                if newline { cur.push("\n") }
+                let ns_val = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                let new_fields: Vec<jolt.vm.value.JVal> = []
+                for f in fields { new_fields.push(f) }
+                new_fields[2] = ns_val
+                vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move new_fields }
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn read_line_from_in_var(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost) -> Option<Option<str>> {
+    let slot = vm.cur_fiber_slot
+    let .Some(in_vid) = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*in*") else {
+        return .None
+    }
+    let in_v = jolt.vm.eval.resolve_var_value(vm, slot, in_vid)
+    if is_deftype_of(vm.heap, in_v, rt.io_reader_type_id) {
+        return .Some(read_line_from_reader(mut vm, in_v))
+    }
+    .None
+}
+
+priv fn read_line_from_reader(mut vm: jolt.vm.eval.Vm, rdr: jolt.vm.value.JVal) -> Option<str> {
+    let u = rdr.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
+    let (tid, copied, content, pos) = match vm.heap.objs[u].obj {
+        .DeftypeInstance { type_id, fields } => {
+            if fields.len() < 4 || !fields[2].is_string() { return .None }
+            let cs = jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id())
+            let p = (jolt.vm.ops.as_i64_exact(vm.heap, fields[3]) ?? 0).to_u64()
+            let cf: Vec<jolt.vm.value.JVal> = []
+            for f in fields { cf.push(f) }
+            (type_id, move cf, move cs, p)
+        }
+        _ => return .None
+    }
+    let bytes: [u8] = content
+    if pos >= bytes.len() { return .None }
+    let end = pos
+    while end < bytes.len() && bytes[end] != 10u8 {
+        end += 1
+    }
+    let line_end = if end > pos && bytes[end - 1] == 13u8 { end - 1 } else { end }
+    let line_v: view str = content[pos..line_end]
+    let line = line_v.to_owned()
+    let next_pos = if end < bytes.len() { end + 1 } else { end }
+    copied[3] = jolt.vm.value.JVal.fixnum(next_pos.to_i64())
+    vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move copied }
+    .Some(move line)
+}
+
+priv fn get_proto_map_field_rt(heap: jolt.vm.heap.Heap, proto_map: jolt.vm.value.JVal, ns_name: str, name: str) -> jolt.vm.value.JVal {
+    let entries = jolt.vm.ops.map_entries_raw(heap, proto_map)
+    for pair in entries {
+        if jolt.comp.form.keyword_parts(heap, pair.0) is .Some((ns_o, nm)) {
+            if ns_o is .Some(n) && n == ns_name && nm == name {
+                return pair.1
+            }
+        }
+    }
+    jolt.vm.value.JVal.nil()
+}
+
+priv fn normalize_proto_tag(raw: str) -> str {
+    if raw.is_empty() || raw == "nil" { return "nil" }
+    let s = raw.clone()
+    if s.starts_with("clojure.lang.") {
+        let tail: view str = s[13..s.len()]
+        s = tail.to_owned()
+    } else if s.starts_with("java.lang.") {
+        let tail: view str = s[10..s.len()]
+        s = tail.to_owned()
+    } else if s.starts_with("java.util.") {
+        let tail: view str = s[10..s.len()]
+        s = tail.to_owned()
+    } else if s.starts_with("java.io.") {
+        let tail: view str = s[8..s.len()]
+        s = tail.to_owned()
+    } else if s.starts_with("java.math.") {
+        let tail: view str = s[10..s.len()]
+        s = tail.to_owned()
+    }
+    match s {
+        "PersistentVector" => "Vector"
+        "PersistentList" => "List"
+        "PersistentArrayMap" => "ArrayMap"
+        "PersistentHashMap" => "HashMap"
+        "PersistentTreeMap" => "SortedMap"
+        "PersistentHashSet" => "HashSet"
+        "PersistentTreeSet" => "SortedSet"
+        _ => move s
+    }
+}
+
+priv fn target_proto_tags(vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.value.JVal) -> Vec<str> {
+    let out: Vec<str> = []
+    if target.is_nil() {
+        out.push("nil")
+        return move out
+    }
+    if target.is_bool() {
+        out.push("Boolean"); out.push("Comparable"); out.push("Object")
+        return move out
+    }
+    if target.is_fixnum() {
+        out.push("Long"); out.push("Number"); out.push("Comparable"); out.push("Object")
+        return move out
+    }
+    if target.is_inline_double() {
+        out.push("Double"); out.push("Number"); out.push("Comparable"); out.push("Object")
+        return move out
+    }
+    if target.is_float32() {
+        out.push("Float"); out.push("Number"); out.push("Comparable"); out.push("Object")
+        return move out
+    }
+    if target.is_string() {
+        out.push("String"); out.push("CharSequence"); out.push("Comparable"); out.push("Seqable"); out.push("Object")
+        return move out
+    }
+    if target.is_char() {
+        out.push("Character"); out.push("Comparable"); out.push("Object")
+        return move out
+    }
+    if target.is_keyword() {
+        out.push("Keyword"); out.push("Named"); out.push("IFn"); out.push("Comparable"); out.push("Object")
+        return move out
+    }
+    if target.is_sym_spelling() {
+        out.push("Symbol"); out.push("Named"); out.push("IFn"); out.push("Comparable"); out.push("Object")
+        return move out
+    }
+    if target.is_var() {
+        out.push("Var"); out.push("IDeref"); out.push("IMeta"); out.push("IFn"); out.push("Object")
+        return move out
+    }
+    if target.is_obj() {
+        let u = target.as_obj_id().to_u64()
+        if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+            match vm.heap.objs[u].obj {
+                .Long64(_) => { out.push("Long"); out.push("Number"); out.push("Comparable") }
+                .RawDouble { .. } => { out.push("Double"); out.push("Number"); out.push("Comparable") }
+                .BigInt(_) => { out.push("BigInt"); out.push("Number"); out.push("Comparable") }
+                .Ratio { .. } => { out.push("Ratio"); out.push("Number"); out.push("Comparable") }
+                .BigDecimal { .. } => { out.push("BigDecimal"); out.push("Number"); out.push("Comparable") }
+                .Symbol { .. } => { out.push("Symbol"); out.push("Named"); out.push("IFn"); out.push("IMeta"); out.push("IObj"); out.push("Comparable") }
+                .Vector { .. } | .SubVec { .. } => {
+                    out.push("Vector"); out.push("IPersistentVector"); out.push("Associative"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IPersistentStack"); out.push("Indexed"); out.push("Counted"); out.push("Reversible"); out.push("IKVReduce"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
+                }
+                .ArrayMap { .. } => {
+                    out.push("ArrayMap"); out.push("Map"); out.push("Associative"); out.push("IPersistentMap"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IKVReduce"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
+                }
+                .HashMap { .. } => {
+                    out.push("HashMap"); out.push("Map"); out.push("Associative"); out.push("IPersistentMap"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IKVReduce"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
+                }
+                .SortedMap { .. } => {
+                    out.push("SortedMap"); out.push("Map"); out.push("Associative"); out.push("IPersistentMap"); out.push("Sorted"); out.push("Reversible"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IKVReduce"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
+                }
+                .HashSet { .. } => {
+                    out.push("HashSet"); out.push("Set"); out.push("IPersistentSet"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
+                }
+                .SortedSet { .. } => {
+                    out.push("SortedSet"); out.push("Set"); out.push("IPersistentSet"); out.push("Sorted"); out.push("Reversible"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
+                }
+                .EmptyList { .. } | .List { .. } => {
+                    out.push("List"); out.push("IPersistentList"); out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IPersistentStack"); out.push("Counted"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
+                }
+                .Cons { .. } => {
+                    out.push("Cons"); out.push("List"); out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
+                }
+                .LazySeq { .. } => {
+                    out.push("LazySeq"); out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
+                }
+                .Range { .. } => {
+                    out.push("Range"); out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
+                }
+                .ChunkedSeq { .. } | .StringSeq { .. } => {
+                    out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce")
+                }
+                .MapEntry { .. } => {
+                    out.push("MapEntry"); out.push("Vector"); out.push("IPersistentVector"); out.push("Associative"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("Indexed")
+                }
+                .Closure { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod { .. } => {
+                    out.push("Fn"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
+                }
+                .Atom { .. } => { out.push("Atom"); out.push("IDeref"); out.push("IMeta") }
+                .Delay { .. } => { out.push("Delay"); out.push("IDeref") }
+                .Volatile(_) => { out.push("Volatile"); out.push("IDeref") }
+                .RecordInstance { type_id, .. } => {
+                    let tu = type_id.to_u64()
+                    if tu < vm.env.types.len() { out.push(vm.env.types[tu].name.clone()) }
+                    out.push("IRecord"); out.push("Map"); out.push("Associative"); out.push("IPersistentMap"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IKVReduce"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
+                }
+                .DeftypeInstance { type_id, .. } => {
+                    let tu = type_id.to_u64()
+                    if tu < vm.env.types.len() { out.push(vm.env.types[tu].name.clone()) }
+                    if type_id == rt.tagged_lit_type_id { out.push("TaggedLiteral") }
+                    else if type_id == rt.reader_cond_type_id { out.push("ReaderConditional") }
+                    else if type_id == rt.ref_type_id { out.push("Ref"); out.push("IDeref"); out.push("IMeta") }
+                    else if type_id == rt.agent_type_id { out.push("Agent"); out.push("IDeref"); out.push("IMeta") }
+                    else if type_id == rt.future_type_id { out.push("Future"); out.push("IDeref") }
+                    else if type_id == rt.io_reader_type_id { out.push("Reader") }
+                    else if type_id == rt.io_writer_type_id { out.push("Writer") }
+                }
+                .Throwable { class_id, .. } => {
+                    out.push(jolt.vm.var_ns.class_name(class_id))
+                    out.push("Exception"); out.push("Throwable")
+                }
+                .JvmObj { class_id, .. } => {
+                    out.push(jolt.rt.jvm_classes.class_name_by_id(rt.classes, class_id) ?? "Object")
+                }
+                _ => ()
+            }
+        }
+    }
+    out.push("Object")
+    move out
+}
+
+priv fn extend_proto_rt(
+    mut vm: jolt.vm.eval.Vm,
+    raw_tag: str,
+    user_type_id: Option<u32>,
+    proto_map: jolt.vm.value.JVal,
+    method_pairs: jolt.vm.value.JVal
+) -> Result<(), str> {
+    let tag = normalize_proto_tag(raw_tag)
+    let main_pid_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "proto-id")
+    let main_pid_opt: Option<u32> = match jolt.vm.ops.as_i64_exact(vm.heap, main_pid_v) {
+        .Some(n) => .Some(n.to_u32())
+        .None => .None
+    }
+    let mnames_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "method-names")
+    let mprotos_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "method-protos")
+    let bi_atom_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "builtin-impls")
+
+    let pairs = jolt.vm.ops.map_entries_raw(vm.heap, method_pairs)
+    let norm_pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    for p in pairs {
+        let mk_str = get_name_str(vm.heap, p.0).ok() ?? ""
+        norm_pairs.push((jolt.vm.heap.alloc_string(mut vm.heap, mk_str), p.1))
+    }
+    let norm_map = jolt.vm.ops.map_from_pairs(mut vm.heap, norm_pairs)
+
+    if user_type_id is .Some(tid) {
+        let mnames = jolt.comp.form.seq_items(vm.heap, mnames_v)
+        let ordered: Vec<jolt.vm.value.JVal> = Vec.with_capacity(mnames.len())
+        for i in 0..mnames.len() {
+            let mn = if mnames[i].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, mnames[i].as_string_id()) } else { "" }
+            let found_fn = jolt.vm.value.JVal.nil()
+            for p in norm_pairs {
+                if p.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id()) == mn {
+                    found_fn = p.1
+                    break
+                }
+            }
+            ordered.push(found_fn)
+        }
+        if main_pid_opt is .Some(mpid) {
+            jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, mpid, tid, ordered)?
+        }
+        let mprotos_entries = jolt.vm.ops.map_entries_raw(vm.heap, mprotos_v)
+        for mp in mprotos_entries {
+            if mp.0.is_string() {
+                let mn = jolt.vm.intern.get_str(vm.heap.intern.strings, mp.0.as_string_id())
+                if jolt.vm.ops.as_i64_exact(vm.heap, mp.1) is .Some(sub_pid) {
+                    for p in norm_pairs {
+                        if p.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id()) == mn {
+                            jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, sub_pid.to_u32(), tid, [p.1])?
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        return .Ok(())
+    }
+
+    if bi_atom_v.is_obj() {
+        let au = bi_atom_v.as_obj_id().to_u64()
+        let old_bmap = match vm.heap.objs[au].obj {
+            .Atom { val, .. } => val
+            _ => return .Err("protocol builtin-impls is not an atom")
+        }
+        let tag_v = jolt.vm.heap.alloc_string(mut vm.heap, tag)
+        let prev = jolt.vm.ops.map_get(vm.heap, old_bmap, tag_v, vm.heap.empty_map_val)
+        let merged = prev
+        for p in norm_pairs {
+            merged = jolt.vm.ops.map_assoc(mut vm.heap, merged, p.0, p.1).ok() ?? merged
+        }
+        let _ = norm_map
+        let new_bmap = jolt.vm.ops.map_assoc(mut vm.heap, old_bmap, tag_v, merged).ok() ?? old_bmap
+        if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
+            vm.heap.objs[au].obj = .Atom { val: new_bmap, meta, validator, watches }
+        }
+    }
+    .Ok(())
+}
+
+priv fn proto_lookup_meta_ext(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal, mname_str: str, target: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    let bi_atom_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "builtin-impls")
+    if !bi_atom_v.is_obj() { return .None }
+    let bmap = match vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj { .Atom { val, .. } => val, _ => return .None }
+    let meta_flag = jolt.vm.value.JVal.nil()
+    for p in jolt.vm.ops.map_entries_raw(vm.heap, bmap) {
+        if p.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id()) == "__jolt_meta" {
+            meta_flag = p.1
+            break
+        }
+    }
+    if meta_flag.is_nil() { return .None }
+    let tm = jolt.vm.ops.coll_meta(vm.heap, target)
+    if tm.is_nil() { return .None }
+    let ns_s = ""
+    for p in jolt.vm.ops.map_entries_raw(vm.heap, meta_flag) {
+        if jolt.comp.form.keyword_parts(vm.heap, p.0) is .Some((.None, kn)) {
+            if kn == "ns" && p.1.is_string() {
+                ns_s = jolt.vm.intern.get_str(vm.heap.intern.strings, p.1.as_string_id())
+            }
+        }
+    }
+    for p in jolt.vm.ops.map_entries_raw(vm.heap, tm) {
+        if jolt.comp.form.symbol_parts(vm.heap, p.0) is .Some((sns_o, snm)) {
+            let ns_ok = match sns_o {
+                .Some(sn) => sn == ns_s || ns_s.is_empty()
+                .None => false
+            }
+            if snm == mname_str && ns_ok {
+                return .Some(p.1)
+            }
+        } else if jolt.comp.form.keyword_parts(vm.heap, p.0) is .Some((kns_o, knm)) {
+            if knm == mname_str && kns_o is .Some(kn) && kn == ns_s {
+                return .Some(p.1)
+            }
+        }
+    }
+    .None
+}
+
+priv fn proto_lookup_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm.value.JVal, mname_str: str, target: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if proto_lookup_meta_ext(vm, proto_map, mname_str, target) is .Some(mf) {
+        return .Some(mf)
+    }
+    let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target)
+    let mprotos_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "method-protos")
+    if tid != jolt.vm.value.NO_ID && !mprotos_v.is_nil() {
+        for p in jolt.vm.ops.map_entries_raw(vm.heap, mprotos_v) {
+            if p.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id()) == mname_str {
+                if jolt.vm.ops.as_i64_exact(vm.heap, p.1) is .Some(sub_pid) {
+                    if jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, sub_pid.to_u32(), tid, 0u16) is .Some(f) {
+                        return .Some(f)
+                    }
+                }
+            }
+        }
+    }
+    let bi_atom_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "builtin-impls")
+    if bi_atom_v.is_obj() {
+        if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {
+            let bentries = jolt.vm.ops.map_entries_raw(vm.heap, bmap)
+            let tags = target_proto_tags(vm, rt, target)
+            for tag in tags {
+                for pair in bentries {
+                    if pair.0.is_string() {
+                        let ks = jolt.vm.intern.get_str(vm.heap.intern.strings, pair.0.as_string_id())
+                        if ks == "__jolt_meta" { continue }
+                        if ks == tag {
+                            for fp in jolt.vm.ops.map_entries_raw(vm.heap, pair.1) {
+                                if fp.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, fp.0.as_string_id()) == mname_str {
+                                    return .Some(fp.1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn satisfies_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm.value.JVal, target: jolt.vm.value.JVal) -> bool {
+    let mnames_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "method-names")
+    if !mnames_v.is_nil() {
+        for mn_v in jolt.comp.form.seq_items(vm.heap, mnames_v) {
+            if mn_v.is_string() {
+                let mn = jolt.vm.intern.get_str(vm.heap.intern.strings, mn_v.as_string_id())
+                if proto_lookup_meta_ext(vm, proto_map, mn, target).is_some() {
+                    return true
+                }
+            }
+        }
+    }
+    let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target)
+    let pid_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "proto-id")
+    if tid != jolt.vm.value.NO_ID {
+        if jolt.vm.ops.as_i64_exact(vm.heap, pid_v) is .Some(pi) {
+            if vm.env.types[tid.to_u64()].proto_impls.contains(pi.to_u32()) {
+                return true
+            }
+        }
+    }
+    let bi_atom_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "builtin-impls")
+    if bi_atom_v.is_obj() {
+        if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {
+            let bentries = jolt.vm.ops.map_entries_raw(vm.heap, bmap)
+            let tags = target_proto_tags(vm, rt, target)
+            for tag in tags {
+                for pair in bentries {
+                    if pair.0.is_string() {
+                        let ks = jolt.vm.intern.get_str(vm.heap.intern.strings, pair.0.as_string_id())
+                        if ks == "__jolt_meta" { continue }
+                        if ks == tag { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn lookup_proto_method_for_rt(
+    vm: jolt.vm.eval.Vm,
+    rt: RuntimeHost,
+    proto_ns: str,
+    proto_name: str,
+    method_name: str,
+    target: jolt.vm.value.JVal
+) -> Option<jolt.vm.value.JVal> {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, proto_ns, proto_name) else { return .None }
+    let proto_map = vm.env.vars[vid.to_u64()].root
+    if proto_map.is_nil() { return .None }
+    proto_lookup_rt(vm, rt, proto_map, method_name, target)
+}
+
+priv fn force_lazy_step_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, lz: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if !lz.is_obj() { return .Ok(lz) }
+    let lu = lz.as_obj_id().to_u64()
+    if lu >= vm.heap.objs.len() || !vm.heap.objs[lu].alive { return .Ok(lz) }
+    let (is_lz, realized, thunk, seq_val, meta) = match vm.heap.objs[lu].obj {
+        .LazySeq { thunk, seq_val, realized, meta } => (true, realized, thunk, seq_val, meta)
+        _ => (false, false, jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil())
+    }
+    if !is_lz { return .Ok(lz) }
+    if realized { return .Ok(seq_val) }
+    let res = call_with_host(mut vm, mut rt, thunk, [])?
+    vm.heap.objs[lu].obj = .LazySeq {
+        thunk: jolt.vm.value.JVal.nil()
+        seq_val: res
+        realized: true
+        meta
+    }
+    .Ok(res)
+}
+
+priv fn equiv_with_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<bool, jolt.vm.value.JVal> {
+    if is_deftype_of(vm.heap, a, rt.tagged_lit_type_id) && is_deftype_of(vm.heap, b, rt.tagged_lit_type_id) {
+        let (t1, f1) = match vm.heap.objs[a.as_obj_id().to_u64()].obj { .DeftypeInstance { fields, .. } => (fields[0], fields[1]), _ => (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil()) }
+        let (t2, f2) = match vm.heap.objs[b.as_obj_id().to_u64()].obj { .DeftypeInstance { fields, .. } => (fields[0], fields[1]), _ => (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil()) }
+        if !equiv_with_host(mut vm, mut rt, t1, t2)? { return .Ok(false) }
+        return equiv_with_host(mut vm, mut rt, f1, f2)
+    }
+    if is_deftype_of(vm.heap, a, rt.reader_cond_type_id) && is_deftype_of(vm.heap, b, rt.reader_cond_type_id) {
+        let (f1, s1) = match vm.heap.objs[a.as_obj_id().to_u64()].obj { .DeftypeInstance { fields, .. } => (fields[0], fields[1]), _ => (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil()) }
+        let (f2, s2) = match vm.heap.objs[b.as_obj_id().to_u64()].obj { .DeftypeInstance { fields, .. } => (fields[0], fields[1]), _ => (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil()) }
+        if s1.word != s2.word { return .Ok(false) }
+        return equiv_with_host(mut vm, mut rt, f1, f2)
+    }
+    let guard: u64 = 0
+    while guard < 1_000_000 {
+        guard += 1
+        match jolt.vm.ops.equiv_lazy(mut vm.heap, a, b) {
+            .True => return .Ok(true)
+            .False => return .Ok(false)
+            .NeedRealize(lz) => {
+                let _ = force_lazy_step_host(mut vm, mut rt, lz)?
+            }
+        }
+    }
+    .Ok(false)
+}
+
+priv fn realize_for_print(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    v: jolt.vm.value.JVal,
+    opts: jolt.rt.print_read.PrintOpts,
+    depth: u64
+) -> Result<(), jolt.vm.value.JVal> {
+    if !v.is_obj() { return .Ok(()) }
+    if opts.print_level is .Some(max_d) { if depth > max_d { return .Ok(()) } }
+    if depth > 64 { return .Ok(()) }
+    let max_len = opts.print_length ?? 100_000u64
+    let cur = v
+    let steps: u64 = 0
+    while steps <= max_len && cur.is_obj() {
+        let u = cur.as_obj_id().to_u64()
+        if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { break }
+        match vm.heap.objs[u].obj {
+            .LazySeq { realized, seq_val, .. } => {
+                let nxt = if realized { seq_val } else { force_lazy_step_host(mut vm, mut rt, cur)? }
+                cur = nxt
+            }
+            .Cons { first, more, .. } => {
+                realize_for_print(mut vm, mut rt, first, opts, depth + 1)?
+                cur = more
+                steps += 1
+            }
+            .List { first, rest, .. } => {
+                realize_for_print(mut vm, mut rt, first, opts, depth + 1)?
+                cur = rest
+                steps += 1
+            }
+            .Vector { count, .. } => {
+                let lim = if count.to_u64() < max_len { count.to_u64() } else { max_len }
+                for i in 0..lim {
+                    let elem = jolt.vm.ops.vec_nth(vm.heap, cur, i.to_u32()).ok() ?? jolt.vm.value.JVal.nil()
+                    realize_for_print(mut vm, mut rt, elem, opts, depth + 1)?
+                }
+                break
+            }
+            .SubVec { start, end, .. } => {
+                let len = (end - start).to_u64()
+                let lim = if len < max_len { len } else { max_len }
+                for i in 0..lim {
+                    let elem = jolt.vm.ops.vec_nth(vm.heap, cur, i.to_u32()).ok() ?? jolt.vm.value.JVal.nil()
+                    realize_for_print(mut vm, mut rt, elem, opts, depth + 1)?
+                }
+                break
+            }
+            .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+                let entries = jolt.vm.ops.map_entries_raw(vm.heap, cur)
+                let lim = if entries.len() < max_len { entries.len() } else { max_len }
+                for i in 0..lim {
+                    realize_for_print(mut vm, mut rt, entries[i].0, opts, depth + 1)?
+                    realize_for_print(mut vm, mut rt, entries[i].1, opts, depth + 1)?
+                }
+                break
+            }
+            .HashSet { map_val, .. } | .SortedSet { smap_val: map_val, .. } => {
+                let entries = jolt.vm.ops.map_entries_raw(vm.heap, map_val)
+                let lim = if entries.len() < max_len { entries.len() } else { max_len }
+                for i in 0..lim {
+                    realize_for_print(mut vm, mut rt, entries[i].0, opts, depth + 1)?
+                }
+                break
+            }
+            .MapEntry { key, val } => {
+                realize_for_print(mut vm, mut rt, key, opts, depth + 1)?
+                realize_for_print(mut vm, mut rt, val, opts, depth + 1)?
+                break
+            }
+            _ => break
+        }
+    }
+    .Ok(())
+}
+
+pub fn format_value_with_rt(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    v: jolt.vm.value.JVal,
+    opts: jolt.rt.print_read.PrintOpts
+) -> Result<str, jolt.vm.value.JVal> {
+    realize_for_print(mut vm, mut rt, v, opts, 0)?
+    if is_deftype_of(vm.heap, v, rt.tagged_lit_type_id) {
+        let (tag_v, form_v) = match vm.heap.objs[v.as_obj_id().to_u64()].obj { .DeftypeInstance { fields, .. } => (fields[0], fields[1]), _ => (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil()) }
+        let ts = jolt.rt.print_read.str_val(vm.heap, tag_v)
+        let fs = format_value_with_rt(mut vm, mut rt, form_v, opts)?
+        return .Ok("#$ts $fs")
+    }
+    if is_deftype_of(vm.heap, v, rt.reader_cond_type_id) {
+        let (form_v, sp_v) = match vm.heap.objs[v.as_obj_id().to_u64()].obj { .DeftypeInstance { fields, .. } => (fields[0], fields[1]), _ => (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.false_val()) }
+        let fs = format_value_with_rt(mut vm, mut rt, form_v, opts)?
+        let pfx = if sp_v.is_true() { "#?@" } else { "#?" }
+        return .Ok("$pfx$fs")
+    }
+    if is_deftype_of(vm.heap, v, rt.ns_type_id) {
+        if vm.heap.objs[v.as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+            let nm = jolt.rt.print_read.str_val(vm.heap, fields[1])
+            return .Ok("#object[clojure.lang.Namespace \"$nm\"]")
+        }
+    }
+    if is_deftype_of(vm.heap, v, rt.ref_type_id) { return .Ok("#object[clojure.lang.Ref]") }
+    if is_deftype_of(vm.heap, v, rt.agent_type_id) { return .Ok("#object[clojure.lang.Agent]") }
+    if is_deftype_of(vm.heap, v, rt.future_type_id) { return .Ok("#object[clojure.core$$future_call]") }
+    if is_deftype_of(vm.heap, v, rt.io_reader_type_id) { return .Ok("#object[java.io.BufferedReader]") }
+    if is_deftype_of(vm.heap, v, rt.io_writer_type_id) { return .Ok("#object[java.io.BufferedWriter]") }
+    if is_deftype_of(vm.heap, v, rt.bean_map_type_id) {
+        let inner_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[v.as_obj_id().to_u64()].obj {
+            .DeftypeInstance { fields, .. } => if !fields.is_empty() { .Some(fields[0]) } else { .None }
+            _ => .None
+        }
+        if inner_opt is .Some(inner) {
+            return format_value_with_rt(mut vm, mut rt, inner, opts)
+        }
+    }
+    if !opts.readably && jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, v) is .Some((_, kind, _)) {
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_DURATION || kind == jolt.rt.jvm_nio_util.JVM_KIND_INSTANT {
+            if jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, v, "toString", []) is .Ok(sv) && sv.is_string() {
+                return .Ok(jolt.vm.intern.get_str(vm.heap.intern.strings, sv.as_string_id()))
+            }
+        }
+        return .Ok(jolt.rt.jvm_nio_util.jval_to_display_str(vm.heap, rt.jvm, v))
+    }
+    .Ok(jolt.rt.print_read.pr_str_opts(vm.heap, v, opts))
+}
+
+pub fn pr_str_for_cli(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, v: jolt.vm.value.JVal) -> Result<str, jolt.vm.value.JVal> {
+    let opts = get_print_opts_from_vm(vm, rt)
+    format_value_with_rt(mut vm, mut rt, v, opts)
 }
 
 priv fn get_print_opts_from_vm(vm: jolt.vm.eval.Vm, rt: RuntimeHost) -> jolt.rt.print_read.PrintOpts {
@@ -484,10 +1176,24 @@ pub fn exec_proto_with_host(
 pub fn call_with_host(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
-    callee: jolt.vm.value.JVal,
+    callee_in: jolt.vm.value.JVal,
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     let nil_v = jolt.vm.value.JVal.nil()
+    let callee = callee_in
+    let var_hops: u32 = 0
+    while callee.is_var() {
+        var_hops += 1u32
+        if var_hops > 16u32 {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Cyclic var indirection"))
+        }
+        let vid = callee.as_var_id()
+        let rv = jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid)
+        if rv.word == jolt.vm.value.JVal.unbound().word {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Attempting to call unbound var"))
+        }
+        callee = rv
+    }
     // Fast paths for direct host/value callees (no fiber spawn)
     if callee.is_host_fn() {
         let hid = callee.as_host_fn_id()
@@ -501,22 +1207,67 @@ pub fn call_with_host(
             return dispatch_host(mut vm, mut rt, hid, args)
         }
     }
-    if callee.is_keyword() {
+    if callee.is_keyword() || callee.is_sym_spelling() {
         if args.len() == 1 { return .Ok(jolt.vm.ops.coll_get(vm.heap, args[0], callee, nil_v)) }
         if args.len() == 2 { return .Ok(jolt.vm.ops.coll_get(vm.heap, args[0], callee, args[1])) }
-        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args passed to keyword"))
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args passed to keyword/symbol"))
     }
     if callee.is_obj() {
         let cu = callee.as_obj_id().to_u64()
         if cu < vm.heap.objs.len() && vm.heap.objs[cu].alive {
-            if vm.heap.objs[cu].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } {
-                if args.len() == 1 { return .Ok(jolt.vm.ops.map_get(vm.heap, callee, args[0], nil_v)) }
-                if args.len() == 2 { return .Ok(jolt.vm.ops.map_get(vm.heap, callee, args[0], args[1])) }
+            if vm.heap.objs[cu].obj is .Symbol { .. } {
+                if args.len() == 1 { return .Ok(jolt.vm.ops.coll_get(vm.heap, args[0], callee, nil_v)) }
+                if args.len() == 2 { return .Ok(jolt.vm.ops.coll_get(vm.heap, args[0], callee, args[1])) }
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args passed to symbol"))
+            }
+            if vm.heap.objs[cu].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .RecordInstance { .. } {
+                if args.len() == 1 { return .Ok(jolt.vm.ops.coll_get(vm.heap, callee, args[0], nil_v)) }
+                if args.len() == 2 { return .Ok(jolt.vm.ops.coll_get(vm.heap, callee, args[0], args[1])) }
                 return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args passed to map"))
             }
             if vm.heap.objs[cu].obj is .HashSet { .. } | .SortedSet { .. } {
                 if args.len() == 1 { return .Ok(jolt.vm.ops.set_get(vm.heap, callee, args[0], nil_v)) }
+                if args.len() == 2 { return .Ok(jolt.vm.ops.set_get(vm.heap, callee, args[0], args[1])) }
                 return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args passed to set"))
+            }
+            if vm.heap.objs[cu].obj is .TransientVector { persisted, .. } {
+                if persisted {
+                    return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Transient used after persistent! call"))
+                }
+                if args.len() == 1 || args.len() == 2 {
+                    if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(idx) {
+                        if idx >= 0 {
+                            if jolt.vm.ops.vec_nth(vm.heap, callee, idx.to_u32()) is .Ok(v) {
+                                return .Ok(v)
+                            }
+                            if args.len() == 2 { return .Ok(args[1]) }
+                            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "Index out of bounds"))
+                        }
+                    }
+                    if args.len() == 2 { return .Ok(args[1]) }
+                    return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "TransientVector invoke requires non-negative integer index"))
+                }
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args passed to transient vector"))
+            }
+            if vm.heap.objs[cu].obj is .TransientMap { .. } {
+                if args.len() == 1 || args.len() == 2 {
+                    let nf = if args.len() == 2 { args[1] } else { nil_v }
+                    return match jolt.vm.ops.map_get_checked(vm.heap, callee, args[0], nf) {
+                        .Ok(v) => .Ok(v)
+                        .Err(msg) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, msg))
+                    }
+                }
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args passed to transient map"))
+            }
+            if vm.heap.objs[cu].obj is .TransientSet { .. } {
+                if args.len() == 1 || args.len() == 2 {
+                    let nf = if args.len() == 2 { args[1] } else { nil_v }
+                    return match jolt.vm.ops.set_get_checked(vm.heap, callee, args[0], nf) {
+                        .Ok(v) => .Ok(v)
+                        .Err(msg) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, msg))
+                    }
+                }
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args passed to transient set"))
             }
         }
     }
@@ -1524,6 +2275,7 @@ pub fn dispatch_host(
         else if fv.starts_with("__rt/") { 8u8 }
         else if fv.starts_with("jolt.comp/") || fv.starts_with("jolt.interop/") { 9u8 }
         else if fv.starts_with("System/") { 10u8 }
+        else if fv.starts_with("clojure.math/") || fv.starts_with("clojure.test/") || fv.starts_with("clojure.pprint/") || fv.starts_with("clojure.java.io/") || fv.starts_with("clojure.core.protocols/") || fv.starts_with("clojure.data.json/") || fv.starts_with("clojure.stacktrace/") || fv.starts_with("clojure.zip/") || fv.starts_with("clojure.template/") || fv.starts_with("clojure.repl/") || fv.starts_with("__se/") { 11u8 }
         else { 255u8 }
     }
     if tag == 0u8 {
@@ -1575,14 +2327,14 @@ pub fn dispatch_host(
         if core_fast == 7u8 {
             if args.len() < 2 { return .Ok(jolt.vm.value.JVal.true_val()) }
             for i in 1..args.len() {
-                if !jolt.vm.ops.equiv(vm.heap, args[i - 1], args[i]) { return .Ok(jolt.vm.value.JVal.false_val()) }
+                if !equiv_with_host(mut vm, mut rt, args[i - 1], args[i])? { return .Ok(jolt.vm.value.JVal.false_val()) }
             }
             return .Ok(jolt.vm.value.JVal.true_val())
         }
         if core_fast == 8u8 {
             if args.len() < 2 { return .Ok(jolt.vm.value.JVal.false_val()) }
             for i in 1..args.len() {
-                if !jolt.vm.ops.equiv(vm.heap, args[i - 1], args[i]) { return .Ok(jolt.vm.value.JVal.true_val()) }
+                if !equiv_with_host(mut vm, mut rt, args[i - 1], args[i])? { return .Ok(jolt.vm.value.JVal.true_val()) }
             }
             return .Ok(jolt.vm.value.JVal.false_val())
         }
@@ -1686,8 +2438,54 @@ pub fn dispatch_host(
         }
         return dispatch_rt_internal(mut vm, mut rt, sub, args)
     }
+    if tag == 11u8 {
+        let full_s = vm.host_fns[hu].name.clone()
+        if jolt.rt.stdlib_extra.dispatch_stdlib_host(mut vm, mut rt, full_s, args) is .Some(res) {
+            return move res
+        }
+    }
     let full = vm.host_fns[hu].name.clone()
     // 9. Compiler / interop host helpers (`jolt.comp/*`, `jolt.interop/*`)
+    if full == "jolt.comp/lazy-seq-force" {
+        if args.is_empty() { return .Ok(jolt.vm.value.JVal.nil()) }
+        return force_lazy_step_host(mut vm, mut rt, args[0])
+    }
+    if full == "jolt.comp/delay-deref" {
+        if args.is_empty() || !args[0].is_obj() {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "not a delay"))
+        }
+        let du = args[0].as_obj_id().to_u64()
+        let (realized, val, fn_val) = match vm.heap.objs[du].obj {
+            .Delay { realized, val, fn_val, .. } => (realized, val, fn_val)
+            _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "not a delay"))
+        }
+        if realized { return .Ok(val) }
+        let res = call_with_host(mut vm, mut rt, fn_val, [])?
+        vm.heap.objs[du].obj = .Delay { fn_val: jolt.vm.value.JVal.nil(), val: res, err: jolt.vm.value.JVal.nil(), realized: true }
+        return .Ok(res)
+    }
+    if full == "jolt.comp/extend-proto" && args.len() >= 4 {
+        let raw_tag = if args[0].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id()) } else { "Object" }
+        let utid: Option<u32> = match jolt.vm.ops.as_i64_exact(vm.heap, args[1]) {
+            .Some(n) => if n >= 0 { .Some(n.to_u32()) } else { .None }
+            .None => .None
+        }
+        return match extend_proto_rt(mut vm, raw_tag, utid, args[2], args[3]) {
+            .Ok(()) => .Ok(jolt.vm.value.JVal.nil())
+            .Err(m) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m))
+        }
+    }
+    if full == "jolt.comp/proto-lookup" && args.len() >= 3 && args[1].is_string() {
+        let mn = jolt.vm.intern.get_str(vm.heap.intern.strings, args[1].as_string_id())
+        return match proto_lookup_rt(vm, rt, args[0], mn, args[2]) {
+            .Some(f) => .Ok(f)
+            .None => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "No implementation of method '$mn' for target"))
+        }
+    }
+    if full == "jolt.comp/satisfies?" {
+        if args.len() < 2 { return .Ok(jolt.vm.value.JVal.false_val()) }
+        return .Ok(jolt.vm.value.JVal.bool_val(satisfies_rt(vm, rt, args[0], args[1])))
+    }
     if full == "jolt.interop/resolve-class" && !args.is_empty() {
         let cname = get_name_str(vm.heap, args[0]).ok() ?? ""
         return match jolt.rt.jvm_classes.resolve_class_name(rt.classes, cname) {
@@ -1726,6 +2524,86 @@ pub fn dispatch_host(
     }
     if full == "jolt.interop/invoke-method" && args.len() >= 2 {
         let mname = get_name_str(vm.heap, args[1]).ok() ?? ""
+        if is_deftype_of(vm.heap, args[0], rt.io_reader_type_id) {
+            if mname == "readLine" {
+                return match read_line_from_reader(mut vm, args[0]) {
+                    .Some(s) => .Ok(jolt.vm.heap.alloc_string(mut vm.heap, s))
+                    .None => .Ok(jolt.vm.value.JVal.nil())
+                }
+            }
+            if mname == "close" { return .Ok(jolt.vm.value.JVal.nil()) }
+            if mname == "ready" {
+                let u = args[0].as_obj_id().to_u64()
+                let ok = if vm.heap.objs[u].obj is .DeftypeInstance { fields, .. } {
+                    let s = if fields[2].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id()) } else { "" }
+                    let p = (jolt.vm.ops.as_i64_exact(vm.heap, fields[3]) ?? 0).to_u64()
+                    p < s.len()
+                } else { false }
+                return .Ok(jolt.vm.value.JVal.bool_val(ok))
+            }
+            if mname == "read" {
+                let u = args[0].as_obj_id().to_u64()
+                if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                    let s = if fields[2].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id()) } else { "" }
+                    let p = (jolt.vm.ops.as_i64_exact(vm.heap, fields[3]) ?? 0).to_u64()
+                    let sb: [u8] = s
+                    if p >= sb.len() { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+                    let b = sb[p].to_i64()
+                    let cf: Vec<jolt.vm.value.JVal> = []
+                    for f in fields { cf.push(f) }
+                    cf[3] = jolt.vm.value.JVal.fixnum((p + 1).to_i64())
+                    vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+                    return .Ok(jolt.vm.value.JVal.fixnum(b))
+                }
+            }
+        }
+        if is_deftype_of(vm.heap, args[0], rt.io_writer_type_id) {
+            let u = args[0].as_obj_id().to_u64()
+            if mname == "write" || mname == "append" {
+                let txt = if args.len() >= 3 { jolt.rt.print_read.str_val(vm.heap, args[2]) } else { "" }
+                if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                    let cur = if fields[2].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id()) } else { "" }
+                    cur.push(txt)
+                    let cf: Vec<jolt.vm.value.JVal> = []
+                    for f in fields { cf.push(f) }
+                    cf[2] = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                    vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+                }
+                return .Ok(if mname == "append" { args[0] } else { jolt.vm.value.JVal.nil() })
+            }
+            if mname == "toString" {
+                if vm.heap.objs[u].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[2]) }
+            }
+            if mname == "flush" || mname == "close" { return .Ok(jolt.vm.value.JVal.nil()) }
+        }
+        if is_deftype_of(vm.heap, args[0], rt.tagged_lit_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+                if mname == "tag" { return .Ok(fields[0]) }
+                if mname == "form" { return .Ok(fields[1]) }
+            }
+        }
+        if is_deftype_of(vm.heap, args[0], rt.reader_cond_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+                if mname == "form" { return .Ok(fields[0]) }
+                if mname == "splicing" { return .Ok(fields[1]) }
+            }
+        }
+        if is_deftype_of(vm.heap, args[0], rt.future_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+                if mname == "isDone" { return .Ok(fields[2]) }
+                if mname == "isCancelled" { return .Ok(fields[3]) }
+                if mname == "cancel" { return .Ok(jolt.vm.value.JVal.false_val()) }
+                if mname == "get" {
+                    if !fields[1].is_nil() { return .Err(fields[1]) }
+                    return .Ok(fields[0])
+                }
+            }
+        }
+        if is_deftype_of(vm.heap, args[0], rt.ref_type_id) || is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            if mname == "deref" {
+                if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[0]) }
+            }
+        }
         let rest: Vec<jolt.vm.value.JVal> = []
         for i in 2..args.len() { rest.push(args[i]) }
         match jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, args[0], mname, rest) {
@@ -1785,7 +2663,6 @@ pub fn dispatch_host_io(
     let is_pure = {
         let fv: view str = vm.host_fns[hu].name
         fv.starts_with("__st/")
-            || fv.starts_with("jolt.comp/")
             || fv.starts_with("clojure.string/")
             || fv.starts_with("clojure.set/")
             || fv.starts_with("clojure.walk/")
@@ -1794,6 +2671,85 @@ pub fn dispatch_host_io(
         return dispatch_host(mut vm, mut rt, host_fn_id, args)
     }
     let full = vm.host_fns[hu].name.clone()
+    if full.starts_with("clojure.java.io/") || full.starts_with("clojure.data.json/") || full.starts_with("clojure.pprint/") || full.starts_with("clojure.test/") || full.starts_with("clojure.stacktrace/") || full.starts_with("clojure.repl/") || full.starts_with("clojure.math/") || full.starts_with("clojure.core.protocols/") || full.starts_with("clojure.zip/") || full.starts_with("clojure.template/") || full.starts_with("__se/") {
+        if jolt.rt.stdlib_extra.dispatch_stdlib_host_io(mut vm, mut rt, full, args) is .Some(res) {
+            return move res
+        }
+    }
+    if full == "clojure.core/slurp" {
+        if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "slurp expects source")) }
+        if is_deftype_of(vm.heap, args[0], rt.io_reader_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+                return .Ok(fields[2])
+            }
+        }
+        let path = jolt.rt.print_read.str_val(vm.heap, args[0])
+        return try {
+            let txt = std.sys.Fs.read_text(path)?
+            .Ok(jolt.vm.heap.alloc_string(mut vm.heap, txt))
+        } catch {
+            std.Malformed { .. } => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "IOException: invalid UTF-8 in $path"))
+            err => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "IOException: failed to read $path"))
+        }
+    }
+    if full == "clojure.core/spit" {
+        if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "spit expects dest and content")) }
+        let append = false
+        let oi: u64 = 2
+        while oi + 1 < args.len() {
+            if jolt.comp.form.is_bare_kw_eq(vm.heap, args[oi], "append") {
+                append = jolt.vm.value.is_truthy(args[oi + 1])
+            }
+            oi += 2
+        }
+        let content = format_value_with_rt(mut vm, mut rt, args[1], jolt.rt.print_read.PrintOpts.print_defaults())?
+        if is_deftype_of(vm.heap, args[0], rt.io_writer_type_id) {
+            let u = args[0].as_obj_id().to_u64()
+            if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                let cur = if append && fields[2].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id()) } else { "" }
+                cur.push(content)
+                let cf: Vec<jolt.vm.value.JVal> = []
+                for f in fields { cf.push(f) }
+                cf[2] = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+            }
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let path = jolt.rt.print_read.str_val(vm.heap, args[0])
+        let final_txt = if append {
+            let prev_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+            let prev = prev_opt ?? ""
+            prev.push(content)
+            move prev
+        } else {
+            move content
+        }
+        return try {
+            std.sys.write_text(path, final_txt)?
+            .Ok(jolt.vm.value.JVal.nil())
+        } catch {
+            err => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "IOException: failed to write $path"))
+        }
+    }
+    if full == "clojure.core/random-uuid" {
+        let bs: Vec<u8> = try {
+            std.sys.Random.bytes(16u64)?
+        } catch {
+            std.os.Errno { .. } => {
+                let out: Vec<u8> = []
+                for _ in 0..16 {
+                    let x = rt.rand_state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                    rt.rand_state = x
+                    out.push(((x >> 32u64) & 0xffu64).to_u8())
+                }
+                move out
+            }
+        }
+        bs[6] = (bs[6] & 0x0fu8) | 0x40u8
+        bs[8] = (bs[8] & 0x3fu8) | 0x80u8
+        let ustr = format_uuid_hex(bs.view_of())
+        return map_str_err(mut vm, jolt.rt.jvm_nio_util.uuid_from_string(mut vm.heap, mut rt.jvm, ustr))
+    }
     if full.starts_with("babashka.fs/") {
         let sub: view str = full[12..full.len()]
         return map_str_err(mut vm, jolt.rt.babashka_fs.dispatch_fs(mut vm.heap, sub.to_owned(), args))
@@ -1840,6 +2796,86 @@ pub fn dispatch_host_io(
     }
     if full == "jolt.interop/invoke-method" && args.len() >= 2 {
         let mname = get_name_str(vm.heap, args[1]).ok() ?? ""
+        if is_deftype_of(vm.heap, args[0], rt.io_reader_type_id) {
+            if mname == "readLine" {
+                return match read_line_from_reader(mut vm, args[0]) {
+                    .Some(s) => .Ok(jolt.vm.heap.alloc_string(mut vm.heap, s))
+                    .None => .Ok(jolt.vm.value.JVal.nil())
+                }
+            }
+            if mname == "close" { return .Ok(jolt.vm.value.JVal.nil()) }
+            if mname == "ready" {
+                let u = args[0].as_obj_id().to_u64()
+                let ok = if vm.heap.objs[u].obj is .DeftypeInstance { fields, .. } {
+                    let s = if fields[2].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id()) } else { "" }
+                    let p = (jolt.vm.ops.as_i64_exact(vm.heap, fields[3]) ?? 0).to_u64()
+                    p < s.len()
+                } else { false }
+                return .Ok(jolt.vm.value.JVal.bool_val(ok))
+            }
+            if mname == "read" {
+                let u = args[0].as_obj_id().to_u64()
+                if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                    let s = if fields[2].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id()) } else { "" }
+                    let p = (jolt.vm.ops.as_i64_exact(vm.heap, fields[3]) ?? 0).to_u64()
+                    let sb: [u8] = s
+                    if p >= sb.len() { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+                    let b = sb[p].to_i64()
+                    let cf: Vec<jolt.vm.value.JVal> = []
+                    for f in fields { cf.push(f) }
+                    cf[3] = jolt.vm.value.JVal.fixnum((p + 1).to_i64())
+                    vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+                    return .Ok(jolt.vm.value.JVal.fixnum(b))
+                }
+            }
+        }
+        if is_deftype_of(vm.heap, args[0], rt.io_writer_type_id) {
+            let u = args[0].as_obj_id().to_u64()
+            if mname == "write" || mname == "append" {
+                let txt = if args.len() >= 3 { jolt.rt.print_read.str_val(vm.heap, args[2]) } else { "" }
+                if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                    let cur = if fields[2].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id()) } else { "" }
+                    cur.push(txt)
+                    let cf: Vec<jolt.vm.value.JVal> = []
+                    for f in fields { cf.push(f) }
+                    cf[2] = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                    vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+                }
+                return .Ok(if mname == "append" { args[0] } else { jolt.vm.value.JVal.nil() })
+            }
+            if mname == "toString" {
+                if vm.heap.objs[u].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[2]) }
+            }
+            if mname == "flush" || mname == "close" { return .Ok(jolt.vm.value.JVal.nil()) }
+        }
+        if is_deftype_of(vm.heap, args[0], rt.tagged_lit_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+                if mname == "tag" { return .Ok(fields[0]) }
+                if mname == "form" { return .Ok(fields[1]) }
+            }
+        }
+        if is_deftype_of(vm.heap, args[0], rt.reader_cond_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+                if mname == "form" { return .Ok(fields[0]) }
+                if mname == "splicing" { return .Ok(fields[1]) }
+            }
+        }
+        if is_deftype_of(vm.heap, args[0], rt.future_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+                if mname == "isDone" { return .Ok(fields[2]) }
+                if mname == "isCancelled" { return .Ok(fields[3]) }
+                if mname == "cancel" { return .Ok(jolt.vm.value.JVal.false_val()) }
+                if mname == "get" {
+                    if !fields[1].is_nil() { return .Err(fields[1]) }
+                    return .Ok(fields[0])
+                }
+            }
+        }
+        if is_deftype_of(vm.heap, args[0], rt.ref_type_id) || is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            if mname == "deref" {
+                if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[0]) }
+            }
+        }
         let rest: Vec<jolt.vm.value.JVal> = []
         for i in 2..args.len() { rest.push(args[i]) }
         match jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, args[0], mname, rest) {
@@ -1860,10 +2896,17 @@ pub fn dispatch_host_io(
         }
     }
     if full == "clojure.core/flush" {
+        if write_to_out_var(mut vm, mut rt, "", false) { return .Ok(jolt.vm.value.JVal.nil()) }
         flush_output_io(mut rt)
         return .Ok(jolt.vm.value.JVal.nil())
     }
     if full == "clojure.core/read-line" {
+        if read_line_from_in_var(mut vm, rt) is .Some(res_opt) {
+            return match res_opt {
+                .Some(line) => .Ok(jolt.vm.heap.alloc_string(mut vm.heap, line))
+                .None => .Ok(jolt.vm.value.JVal.nil())
+            }
+        }
         if rt.capture_io {
             return .Ok(jolt.vm.value.JVal.nil())
         }
@@ -1872,7 +2915,7 @@ pub fn dispatch_host_io(
             .None => .Ok(jolt.vm.value.JVal.nil())
         }
     }
-    if !rt.capture_io && (full == "clojure.core/pr" || full == "clojure.core/prn" || full == "clojure.core/print" || full == "clojure.core/println" || full == "clojure.core/newline") {
+    if full == "clojure.core/pr" || full == "clojure.core/prn" || full == "clojure.core/print" || full == "clojure.core/println" || full == "clojure.core/newline" {
         let opts = get_print_opts_from_vm(vm, rt)
         let is_pr = full == "clojure.core/pr" || full == "clojure.core/prn"
         let nl = full == "clojure.core/prn" || full == "clojure.core/println" || full == "clojure.core/newline"
@@ -1881,9 +2924,16 @@ pub fn dispatch_host_io(
         let out = ""
         for i in 0..args.len() {
             if i > 0 { out.push(" ") }
-            out.push(jolt.rt.print_read.pr_str_opts(vm.heap, args[i], p_opts))
+            out.push(format_value_with_rt(mut vm, mut rt, args[i], p_opts)?)
         }
-        emit_output_io(mut rt, out, nl)
+        if write_to_out_var(mut vm, mut rt, out, nl) {
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        if rt.capture_io {
+            emit_output(mut rt, out, nl)
+        } else {
+            emit_output_io(mut rt, out, nl)
+        }
         return .Ok(jolt.vm.value.JVal.nil())
     }
     dispatch_host(mut vm, mut rt, host_fn_id, args)
@@ -1995,6 +3045,32 @@ priv fn dispatch_rt_internal(
         }
         return .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.false_val(), nil_v]))
     }
+    if name == "proto-mark-meta!" {
+        if args.len() >= 3 {
+            let proto_map = if args[0].is_var() {
+                vm.env.vars[args[0].as_var_id().to_u64()].root
+            } else {
+                args[0]
+            }
+            let ns_s = get_name_str(vm.heap, args[1]).ok() ?? ""
+            let pn_s = get_name_str(vm.heap, args[2]).ok() ?? ""
+            let bi_atom_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "builtin-impls")
+            if bi_atom_v.is_obj() {
+                let au = bi_atom_v.as_obj_id().to_u64()
+                if vm.heap.objs[au].obj is .Atom { val: old_bmap, meta, validator, watches } {
+                    let meta_map = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "extend-via-metadata"), jolt.vm.value.JVal.true_val()),
+                        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "ns"), jolt.vm.heap.alloc_string(mut vm.heap, ns_s)),
+                        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "name"), jolt.vm.heap.alloc_string(mut vm.heap, pn_s))
+                    ])
+                    let key_v = jolt.vm.heap.alloc_string(mut vm.heap, "__jolt_meta")
+                    let nb = jolt.vm.ops.map_assoc(mut vm.heap, old_bmap, key_v, meta_map).ok() ?? old_bmap
+                    vm.heap.objs[au].obj = .Atom { val: nb, meta, validator, watches }
+                }
+            }
+        }
+        return .Ok(nil_v)
+    }
     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "unknown __rt/$name"))
 }
 
@@ -2086,6 +3162,34 @@ priv fn dispatch_fibers_and_async(
 // `clojure.core/*` host dispatcher
 // ============================================================================
 
+priv fn format_uuid_hex(bs: [u8]) -> str {
+    let hex_digits = "0123456789abcdef"
+    let hb: [u8] = hex_digits
+    let b = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { b.push_byte(45u8) }
+        let v = bs[i].to_u64()
+        b.push_byte(hb[(v >> 4u64) & 15u64])
+        b.push_byte(hb[v & 15u64])
+    }
+    b.to_str() catch { std.Malformed { .. } => "00000000-0000-4000-8000-000000000000" }
+}
+
+priv fn notify_deftype_watches(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    target: jolt.vm.value.JVal,
+    watches: jolt.vm.value.JVal,
+    old_v: jolt.vm.value.JVal,
+    new_v: jolt.vm.value.JVal
+) -> Result<(), jolt.vm.value.JVal> {
+    if watches.is_nil() { return .Ok(()) }
+    for p in jolt.vm.ops.map_entries_raw(vm.heap, watches) {
+        let _ = call_with_host(mut vm, mut rt, p.1, [p.0, target, old_v, new_v])?
+    }
+    .Ok(())
+}
+
 priv fn dispatch_clojure_core(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
@@ -2157,7 +3261,10 @@ priv fn dispatch_clojure_core(
         for i in 1..args.len() {
             if jolt.vm.ops.as_floating_f64(vm.heap, best) is .Some(af) { if af.is_nan() { return .Ok(best) } }
             if jolt.vm.ops.as_floating_f64(vm.heap, args[i]) is .Some(bf) { if bf.is_nan() { return .Ok(args[i]) } }
-            let cmp = jolt.vm.ops.compare_vals(vm.heap, args[i], best).ok() ?? 0
+            let cmp = match jolt.vm.ops.compare_vals(vm.heap, args[i], best) {
+                .Ok(c) => c
+                .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, m))
+            }
             if (name == "max" && cmp > 0) || (name == "min" && cmp < 0) { best = args[i] }
         }
         return .Ok(best)
@@ -2180,12 +3287,12 @@ priv fn dispatch_clojure_core(
     // --- Comparisons ---
     if name == "=" {
         if args.len() < 2 { return .Ok(b_t) }
-        for i in 1..args.len() { if !jolt.vm.ops.equiv(vm.heap, args[i - 1], args[i]) { return .Ok(b_f) } }
+        for i in 1..args.len() { if !equiv_with_host(mut vm, mut rt, args[i - 1], args[i])? { return .Ok(b_f) } }
         return .Ok(b_t)
     }
     if name == "not=" {
         if args.len() < 2 { return .Ok(b_f) }
-        for i in 1..args.len() { if !jolt.vm.ops.equiv(vm.heap, args[i - 1], args[i]) { return .Ok(b_t) } }
+        for i in 1..args.len() { if !equiv_with_host(mut vm, mut rt, args[i - 1], args[i])? { return .Ok(b_t) } }
         return .Ok(b_f)
     }
     if name == "==" {
@@ -2266,7 +3373,7 @@ priv fn dispatch_clojure_core(
     if name == "ifn?" {
         let v = if args.is_empty() { nil_v } else { args[0] }
         let ok = v.is_host_fn() || v.is_keyword() || v.is_sym_spelling() || v.is_var()
-            || (v.is_obj() && (vm.heap.objs[v.as_obj_id().to_u64()].obj is .Closure { .. } | .Symbol { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod { .. }))
+            || (v.is_obj() && (vm.heap.objs[v.as_obj_id().to_u64()].obj is .Closure { .. } | .Symbol { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. } | .RecordInstance { .. } | .TransientVector { .. } | .TransientMap { .. } | .TransientSet { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod { .. }))
         return .Ok(jolt.vm.value.JVal.bool_val(ok))
     }
     if name == "var?" { return .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && args[0].is_var())) }
@@ -2383,18 +3490,9 @@ priv fn dispatch_clojure_core(
     // --- Strings, printing, reading ---
     if name == "str" {
         let out = ""
+        let opts = jolt.rt.print_read.PrintOpts.print_defaults()
         for a in args {
-            if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, a) is .Some((_, kind, _)) {
-                if kind == jolt.rt.jvm_nio_util.JVM_KIND_DURATION || kind == jolt.rt.jvm_nio_util.JVM_KIND_INSTANT {
-                    if jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, a, "toString", []) is .Ok(sv) && sv.is_string() {
-                        out.push(jolt.vm.intern.get_str(vm.heap.intern.strings, sv.as_string_id()))
-                        continue
-                    }
-                }
-                out.push(jolt.rt.jvm_nio_util.jval_to_display_str(vm.heap, rt.jvm, a))
-            } else {
-                out.push(jolt.rt.print_read.str_val(vm.heap, a))
-            }
+            out.push(format_value_with_rt(mut vm, mut rt, a, opts)?)
         }
         return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, out))
     }
@@ -2440,7 +3538,9 @@ priv fn dispatch_clojure_core(
         return .Ok(nil_v)
     }
     if name == "parse-uuid" {
-        if args.len() != 1 || !args[0].is_string() { return .Ok(nil_v) }
+        if args.len() != 1 || !args[0].is_string() {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "IllegalArgumentException: parse-uuid expects a string"))
+        }
         let s = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
         return match jolt.rt.jvm_nio_util.uuid_from_string(mut vm.heap, mut rt.jvm, s) {
             .Ok(u) => .Ok(u)
@@ -2527,7 +3627,7 @@ priv fn dispatch_clojure_core(
         let out = ""
         for i in 0..args.len() {
             if i > 0 { out.push(" ") }
-            out.push(jolt.rt.print_read.pr_str_opts(vm.heap, args[i], eff))
+            out.push(format_value_with_rt(mut vm, mut rt, args[i], eff)?)
         }
         if nl { out.push("\n") }
         return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, out))
@@ -2541,20 +3641,32 @@ priv fn dispatch_clojure_core(
         let out = ""
         for i in 0..args.len() {
             if i > 0 { out.push(" ") }
-            out.push(jolt.rt.print_read.pr_str_opts(vm.heap, args[i], eff))
+            out.push(format_value_with_rt(mut vm, mut rt, args[i], eff)?)
         }
-        emit_output(mut rt, out, nl)
+        if !write_to_out_var(mut vm, mut rt, out, nl) {
+            emit_output(mut rt, out, nl)
+        }
         return .Ok(nil_v)
     }
     if name == "newline" {
-        emit_output(mut rt, "", true)
+        if !write_to_out_var(mut vm, mut rt, "", true) {
+            emit_output(mut rt, "", true)
+        }
         return .Ok(nil_v)
     }
     if name == "flush" {
-        flush_output(mut rt)
+        if !write_to_out_var(mut vm, mut rt, "", false) {
+            flush_output(mut rt)
+        }
         return .Ok(nil_v)
     }
     if name == "read-line" {
+        if read_line_from_in_var(mut vm, rt) is .Some(res_opt) {
+            return match res_opt {
+                .Some(line) => .Ok(jolt.vm.heap.alloc_string(mut vm.heap, line))
+                .None => .Ok(nil_v)
+            }
+        }
         return .Ok(nil_v)
     }
     if name == "read-string" {
@@ -2660,19 +3772,64 @@ priv fn dispatch_clojure_core(
     if name == "volatile?" {
         return .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && args[0].is_obj() && (vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .Volatile { .. })))
     }
-    if name == "meta" { return .Ok(jolt.vm.ops.coll_meta(vm.heap, args[0])) }
+    if name == "meta" {
+        if args.is_empty() { return .Ok(nil_v) }
+        if args[0].is_var() {
+            let vi = args[0].as_var_id().to_u64()
+            return .Ok(if vi < vm.env.vars.len() { vm.env.vars[vi].meta } else { nil_v })
+        }
+        if get_ns_obj_id(vm.heap, rt, args[0]) is .Some(nid) {
+            let nu = nid.to_u64()
+            return .Ok(if nu < vm.env.namespaces.len() { vm.env.namespaces[nu].meta } else { nil_v })
+        }
+        if is_deftype_of(vm.heap, args[0], rt.ref_type_id) || is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+                return .Ok(if fields.len() >= 2 { fields[1] } else { nil_v })
+            }
+        }
+        return .Ok(jolt.vm.ops.coll_meta(vm.heap, args[0]))
+    }
     if name == "with-meta" { return map_str_err(mut vm, jolt.vm.ops.coll_with_meta(mut vm.heap, args[0], args[1])) }
     if name == "reset-meta!" {
-        if args.len() != 2 || !args[0].is_obj() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "reset-meta! expects reference")) }
+        if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "reset-meta! expects reference and map")) }
+        if args[0].is_var() {
+            let vi = args[0].as_var_id().to_u64()
+            if vi < vm.env.vars.len() { vm.env.vars[vi].meta = args[1] }
+            return .Ok(args[1])
+        }
+        if get_ns_obj_id(vm.heap, rt, args[0]) is .Some(nid) {
+            let nu = nid.to_u64()
+            if nu < vm.env.namespaces.len() { vm.env.namespaces[nu].meta = args[1] }
+            return .Ok(args[1])
+        }
+        if !args[0].is_obj() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "reset-meta! expects reference")) }
         let u = args[0].as_obj_id().to_u64()
         if vm.heap.objs[u].obj is .Atom { val, validator, watches, .. } {
             vm.heap.objs[u].obj = .Atom { val, meta: args[1], validator, watches }
             return .Ok(args[1])
         }
+        if is_deftype_of(vm.heap, args[0], rt.ref_type_id) || is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                let cf: Vec<jolt.vm.value.JVal> = []
+                for f in fields { cf.push(f) }
+                cf[1] = args[1]
+                vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+                return .Ok(args[1])
+            }
+        }
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "reset-meta! unsupported target"))
     }
     if name == "add-watch" {
-        if args.len() != 3 || !args[0].is_obj() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "add-watch expects ref, key, fn")) }
+        if args.len() != 3 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "add-watch expects ref, key, fn")) }
+        if args[0].is_var() {
+            let vi = args[0].as_var_id().to_u64()
+            if vi < vm.env.vars.len() {
+                let wm = if vm.env.vars[vi].watches.is_nil() { vm.heap.empty_map_val } else { vm.env.vars[vi].watches }
+                vm.env.vars[vi].watches = jolt.vm.ops.map_assoc(mut vm.heap, wm, args[1], args[2]).ok() ?? wm
+            }
+            return .Ok(args[0])
+        }
+        if !args[0].is_obj() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "add-watch unsupported target")) }
         let u = args[0].as_obj_id().to_u64()
         if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
             let wm = if watches.is_nil() { vm.heap.empty_map_val } else { watches }
@@ -2680,16 +3837,45 @@ priv fn dispatch_clojure_core(
             vm.heap.objs[u].obj = .Atom { val, meta, validator, watches: nwm }
             return .Ok(args[0])
         }
+        if is_deftype_of(vm.heap, args[0], rt.ref_type_id) || is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                let wm = if fields[3].is_nil() { vm.heap.empty_map_val } else { fields[3] }
+                let cf: Vec<jolt.vm.value.JVal> = []
+                for f in fields { cf.push(f) }
+                cf[3] = jolt.vm.ops.map_assoc(mut vm.heap, wm, args[1], args[2]).ok() ?? wm
+                vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+                return .Ok(args[0])
+            }
+        }
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "add-watch unsupported target"))
     }
     if name == "remove-watch" {
-        if args.len() != 2 || !args[0].is_obj() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "remove-watch expects ref, key")) }
+        if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "remove-watch expects ref, key")) }
+        if args[0].is_var() {
+            let vi = args[0].as_var_id().to_u64()
+            if vi < vm.env.vars.len() {
+                let wm = if vm.env.vars[vi].watches.is_nil() { vm.heap.empty_map_val } else { vm.env.vars[vi].watches }
+                vm.env.vars[vi].watches = jolt.vm.ops.map_dissoc(mut vm.heap, wm, args[1]).ok() ?? wm
+            }
+            return .Ok(args[0])
+        }
+        if !args[0].is_obj() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "remove-watch unsupported target")) }
         let u = args[0].as_obj_id().to_u64()
         if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
             let wm = if watches.is_nil() { vm.heap.empty_map_val } else { watches }
             let nwm = jolt.vm.ops.map_dissoc(mut vm.heap, wm, args[1]).ok() ?? wm
             vm.heap.objs[u].obj = .Atom { val, meta, validator, watches: nwm }
             return .Ok(args[0])
+        }
+        if is_deftype_of(vm.heap, args[0], rt.ref_type_id) || is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                let wm = if fields[3].is_nil() { vm.heap.empty_map_val } else { fields[3] }
+                let cf: Vec<jolt.vm.value.JVal> = []
+                for f in fields { cf.push(f) }
+                cf[3] = jolt.vm.ops.map_dissoc(mut vm.heap, wm, args[1]).ok() ?? wm
+                vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+                return .Ok(args[0])
+            }
         }
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "remove-watch unsupported target"))
     }
@@ -2698,6 +3884,11 @@ priv fn dispatch_clojure_core(
         if args[0].is_var() { return .Ok(vm.env.vars[args[0].as_var_id().to_u64()].validator) }
         if args[0].is_obj() {
             if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .Atom { validator, .. } { return .Ok(validator) }
+            if is_deftype_of(vm.heap, args[0], rt.ref_type_id) || is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+                if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+                    return .Ok(if fields.len() >= 3 { fields[2] } else { nil_v })
+                }
+            }
         }
         return .Ok(nil_v)
     }
@@ -2718,6 +3909,28 @@ priv fn dispatch_clojure_core(
                 }
                 vm.heap.objs[u].obj = .Atom { val, meta, validator: args[1], watches }
                 return .Ok(nil_v)
+            }
+            if is_deftype_of(vm.heap, args[0], rt.ref_type_id) || is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+                let dt_opt: Option<(u32, Vec<jolt.vm.value.JVal>)> = match vm.heap.objs[u].obj {
+                    .DeftypeInstance { type_id, fields } => {
+                        let cf: Vec<jolt.vm.value.JVal> = []
+                        for f in fields { cf.push(f) }
+                        .Some((type_id, move cf))
+                    }
+                    _ => .None
+                }
+                if dt_opt is .Some((tid, cf)) {
+                    let cur_v = cf[0]
+                    if !args[1].is_nil() {
+                        let ok = call_with_host(mut vm, mut rt, args[1], [cur_v])?
+                        if jolt.vm.value.is_falsy(ok) {
+                            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state"))
+                        }
+                    }
+                    cf[2] = args[1]
+                    vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
+                    return .Ok(nil_v)
+                }
             }
         }
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "set-validator! unsupported target"))
@@ -2797,6 +4010,25 @@ priv fn dispatch_clojure_core(
         }
         let only_pub = name == "ns-publics"
         let out = vm.heap.empty_map_val
+        if !only_pub {
+            let core_u = vm.env.core_ns_id.to_u64()
+            if core_u < vm.env.namespaces.len() {
+                let cpairs: Vec<(str, u32)> = []
+                vm.env.namespaces[core_u].mappings.for_each { k, v => cpairs.push((k.clone(), v)) }
+                for p in cpairs {
+                    if !vm.env.namespaces[ns_id.to_u64()].exclusions.contains(p.0) {
+                        let sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, p.0)
+                        out = jolt.vm.ops.map_assoc(mut vm.heap, out, sym, jolt.vm.value.JVal.var_id(p.1)).ok() ?? out
+                    }
+                }
+            }
+            let rpairs: Vec<(str, u32)> = []
+            vm.env.namespaces[ns_id.to_u64()].refers.for_each { k, v => rpairs.push((k.clone(), v)) }
+            for p in rpairs {
+                let sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, p.0)
+                out = jolt.vm.ops.map_assoc(mut vm.heap, out, sym, jolt.vm.value.JVal.var_id(p.1)).ok() ?? out
+            }
+        }
         let pairs: Vec<(str, u32)> = []
         vm.env.namespaces[ns_id.to_u64()].mappings.for_each { k, v => pairs.push((k.clone(), v)) }
         for p in pairs {
@@ -2934,25 +4166,48 @@ priv fn dispatch_clojure_core(
             return .Ok(jolt.vm.value.JVal.bool_val(impls.contains(tid)))
         }
         if vm.heap.objs[pu].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } {
-            let sat_hid: Option<u32> = .None
-            for hi in 0..vm.host_fns.len() {
-                if vm.host_fns[hi].name == "jolt.comp/satisfies?" {
-                    sat_hid = .Some(hi.to_u32())
-                    break
-                }
-            }
-            if sat_hid is .Some(hid) {
-                return jolt.comp.compiler.dispatch_compiler_host(mut vm, hid, args)
-            }
+            return .Ok(jolt.vm.value.JVal.bool_val(satisfies_rt(vm, rt, args[0], args[1])))
         }
         return .Ok(b_f)
     }
     if name == "extends?" {
         if args.len() != 2 || !args[0].is_obj() { return .Ok(b_f) }
         let pu = args[0].as_obj_id().to_u64()
-        let tid = (jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? -1).to_u32()
         if vm.heap.objs[pu].obj is .Protocol { impls, .. } {
+            let tid = (jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? -1).to_u32()
             return .Ok(jolt.vm.value.JVal.bool_val(impls.contains(tid)))
+        }
+        if vm.heap.objs[pu].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } {
+            let target_tag = if args[1].is_nil() {
+                "nil"
+            } else if args[1].is_class() {
+                normalize_proto_tag(jolt.rt.jvm_classes.class_name_by_id(rt.classes, args[1].as_class_id()) ?? "Object")
+            } else if get_name_str(vm.heap, args[1]) is .Ok(nm) {
+                normalize_proto_tag(nm)
+            } else {
+                ""
+            }
+            if jolt.vm.ops.as_i64_exact(vm.heap, args[1]) is .Some(tid_i) {
+                let pid_v = get_proto_map_field_rt(vm.heap, args[0], "jolt", "proto-id")
+                if jolt.vm.ops.as_i64_exact(vm.heap, pid_v) is .Some(pid_i) {
+                    let tu = tid_i.to_u64()
+                    if tu < vm.env.types.len() && vm.env.types[tu].proto_impls.contains(pid_i.to_u32()) {
+                        return .Ok(b_t)
+                    }
+                }
+            }
+            let bi_atom_v = get_proto_map_field_rt(vm.heap, args[0], "jolt", "builtin-impls")
+            if bi_atom_v.is_obj() {
+                if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {
+                    for p in jolt.vm.ops.map_entries_raw(vm.heap, bmap) {
+                        if p.0.is_string() {
+                            let ks = jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id())
+                            if ks != "__jolt_meta" && ks == target_tag { return .Ok(b_t) }
+                        }
+                    }
+                }
+            }
+            return .Ok(b_f)
         }
         return .Ok(b_f)
     }
@@ -2964,8 +4219,67 @@ priv fn dispatch_clojure_core(
             for tid in impls.keys_view() {
                 out.push(jolt.vm.value.JVal.fixnum(tid.to_i64()))
             }
+        } else if vm.heap.objs[pu].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } {
+            let pid_v = get_proto_map_field_rt(vm.heap, args[0], "jolt", "proto-id")
+            if jolt.vm.ops.as_i64_exact(vm.heap, pid_v) is .Some(pid_i) {
+                let p_u = pid_i.to_u32()
+                for t in vm.env.types {
+                    if t.proto_impls.contains(p_u) { out.push(jolt.vm.heap.alloc_string(mut vm.heap, t.name)) }
+                }
+            }
+            let bi_atom_v = get_proto_map_field_rt(vm.heap, args[0], "jolt", "builtin-impls")
+            if bi_atom_v.is_obj() {
+                if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {
+                    for p in jolt.vm.ops.map_entries_raw(vm.heap, bmap) {
+                        if p.0.is_string() {
+                            let ks = jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id())
+                            if ks != "__jolt_meta" { out.push(p.0) }
+                        }
+                    }
+                }
+            }
         }
         return .Ok(if out.is_empty() { nil_v } else { jolt.vm.ops.list_from_slice(mut vm.heap, out) })
+    }
+    if name == "extend" {
+        if args.len() < 3 || ((args.len() - 1) % 2) != 0 {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "extend expects type and proto/method-map pairs"))
+        }
+        let utid: Option<u32> = .None
+        let raw_tag = if args[0].is_nil() {
+            "nil"
+        } else if args[0].is_class() {
+            let cid = args[0].as_class_id()
+            if cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+                let tid = cid - jolt.vm.var_ns.CLASS_USER_BASE
+                if tid.to_u64() < vm.env.types.len() {
+                    utid = .Some(tid)
+                    vm.env.types[tid.to_u64()].name.clone()
+                } else {
+                    "Object"
+                }
+            } else {
+                jolt.rt.jvm_classes.class_name_by_id(rt.classes, cid) ?? "Object"
+            }
+        } else if get_name_str(vm.heap, args[0]) is .Ok(nm) {
+            move nm
+        } else {
+            "Object"
+        }
+        if utid.is_none() {
+            for t in vm.env.types {
+                if t.name == raw_tag { utid = .Some(t.id); break }
+            }
+        }
+        let i: u64 = 1
+        while i + 1 < args.len() {
+            match extend_proto_rt(mut vm, raw_tag, utid, args[i], args[i + 1]) {
+                .Ok(()) => ()
+                .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m))
+            }
+            i += 2
+        }
+        return .Ok(nil_v)
     }
     if name == "__extend_protocol" {
         if args.len() < 3 || !args[0].is_obj() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "__extend_protocol expects proto, type-id, method-fns...")) }
@@ -3242,6 +4556,613 @@ priv fn dispatch_clojure_core(
     }
 
     // --- Misc ---
+    if name == "slurp" {
+        if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "slurp expects source")) }
+        if is_deftype_of(vm.heap, args[0], rt.io_reader_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[2]) }
+        }
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "slurp requires active IO host"))
+    }
+    if name == "spit" {
+        if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "spit expects dest and content")) }
+        if is_deftype_of(vm.heap, args[0], rt.io_writer_type_id) {
+            let append = false
+            let oi: u64 = 2
+            while oi + 1 < args.len() {
+                if jolt.comp.form.is_bare_kw_eq(vm.heap, args[oi], "append") { append = jolt.vm.value.is_truthy(args[oi + 1]) }
+                oi += 2
+            }
+            let content = format_value_with_rt(mut vm, mut rt, args[1], jolt.rt.print_read.PrintOpts.print_defaults())?
+            let u = args[0].as_obj_id().to_u64()
+            if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                let cur = if append && fields[2].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id()) } else { "" }
+                cur.push(content)
+                let cf: Vec<jolt.vm.value.JVal> = []
+                for f in fields { cf.push(f) }
+                cf[2] = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+            }
+            return .Ok(nil_v)
+        }
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "spit requires active IO host"))
+    }
+    if name == "read" {
+        let rdr = if !args.is_empty() && is_deftype_of(vm.heap, args[0], rt.io_reader_type_id) {
+            args[0]
+        } else if args.len() >= 2 && is_deftype_of(vm.heap, args[1], rt.io_reader_type_id) {
+            args[1]
+        } else {
+            let slot = vm.cur_fiber_slot
+            if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*in*") is .Some(iv) {
+                jolt.vm.eval.resolve_var_value(vm, slot, iv)
+            } else { nil_v }
+        }
+        let eof_err = if args.len() >= 2 && args[1].is_bool() { args[1].as_bool() } else { true }
+        let eof_val = if args.len() >= 3 { args[2] } else { nil_v }
+        if !is_deftype_of(vm.heap, rdr, rt.io_reader_type_id) {
+            if eof_err { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "EOF while reading")) }
+            return .Ok(eof_val)
+        }
+        let u = rdr.as_obj_id().to_u64()
+        let (tid, cf, content, pos) = match vm.heap.objs[u].obj {
+            .DeftypeInstance { type_id, fields } => {
+                let cs = if fields[2].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id()) } else { "" }
+                let p = (jolt.vm.ops.as_i64_exact(vm.heap, fields[3]) ?? 0).to_u64()
+                let copy_f: Vec<jolt.vm.value.JVal> = []
+                for f in fields { copy_f.push(f) }
+                (type_id, move copy_f, move cs, p)
+            }
+            _ => return .Ok(eof_val)
+        }
+        if pos >= content.len() {
+            if eof_err { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "EOF while reading")) }
+            return .Ok(eof_val)
+        }
+        let tail_v: view str = content[pos..content.len()]
+        let tail_s = tail_v.to_owned()
+        let ctx = jolt.comp.form.ReadContext.new()
+        let sbytes: [u8] = tail_s
+        let tree = jolt.parser.parse_bytes(sbytes) catch {
+            perr => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, perr.message()))
+        }
+        if tree.roots.is_empty() {
+            cf[3] = jolt.vm.value.JVal.fixnum(content.len().to_i64())
+            vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
+            if eof_err { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "EOF while reading")) }
+            return .Ok(eof_val)
+        }
+        let root_id = tree.roots[0]
+        let span_end = tree.nodes[root_id.index].span.end
+        let rr = jolt.comp.form.convert_root(mut vm.heap, mut ctx, tree, root_id, sbytes)
+        if !rr.diags.is_empty() {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, rr.diags[0].message.clone()))
+        }
+        let next_pos = if pos + span_end <= content.len() { pos + span_end } else { content.len() }
+        cf[3] = jolt.vm.value.JVal.fixnum(next_pos.to_i64())
+        vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
+        return .Ok(if rr.forms.is_empty() { eof_val } else { rr.forms[0] })
+    }
+    if name == "line-seq" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "line-seq expects reader")) }
+        if !is_deftype_of(vm.heap, args[0], rt.io_reader_type_id) { return .Ok(nil_v) }
+        let lines: Vec<jolt.vm.value.JVal> = []
+        while read_line_from_reader(mut vm, args[0]) is .Some(line) {
+            lines.push(jolt.vm.heap.alloc_string(mut vm.heap, line))
+        }
+        return .Ok(if lines.is_empty() { nil_v } else { jolt.vm.ops.list_from_slice(mut vm.heap, lines) })
+    }
+    if name == "resolve" || name == "ns-resolve" {
+        let (ns_id, sym_v) = if name == "ns-resolve" {
+            if args.len() < 2 { return .Ok(nil_v) }
+            let nid = match get_ns_obj_id(vm.heap, rt, args[0]) {
+                .Some(id) => id
+                .None => jolt.vm.var_ns.find_ns(vm.env, get_name_str(vm.heap, args[0]).ok() ?? "") ?? return .Ok(nil_v)
+            }
+            let sv = if args.len() == 3 { args[2] } else { args[1] }
+            (nid, sv)
+        } else {
+            if args.is_empty() { return .Ok(nil_v) }
+            let slot = vm.cur_fiber_slot
+            let nid = if slot != jolt.vm.value.NO_ID { vm.fibers[slot.to_u64()].current_ns_id } else { vm.env.user_ns_id }
+            let sv = if args.len() >= 2 { args[1] } else { args[0] }
+            (nid, sv)
+        }
+        let nm_opt = get_name_str(vm.heap, sym_v)
+        let .Ok(nm) = nm_opt else { return .Ok(nil_v) }
+        let ns_opt = get_namespace_str(vm.heap, sym_v)
+        if ns_opt is .Some(qns) {
+            if jolt.vm.var_ns.find_var(vm.env, qns, nm) is .Some(vid) { return .Ok(jolt.vm.value.JVal.var_id(vid)) }
+            let nu = ns_id.to_u64()
+            if nu < vm.env.namespaces.len() {
+                if vm.env.namespaces[nu].aliases.get_view(qns) is .Some(tid_v) {
+                    let tname = vm.env.namespaces[tid_v.to_owned().to_u64()].name.clone()
+                    if jolt.vm.var_ns.find_var(vm.env, tname, nm) is .Some(vid) { return .Ok(jolt.vm.value.JVal.var_id(vid)) }
+                }
+            }
+            if jolt.rt.jvm_classes.resolve_class_name(rt.classes, "$qns/$nm") is .Some(cid) {
+                return .Ok(jolt.vm.value.JVal.class_id(cid))
+            }
+            return .Ok(nil_v)
+        }
+        let nu = ns_id.to_u64()
+        if nu < vm.env.namespaces.len() {
+            if vm.env.namespaces[nu].mappings.get_view(nm) is .Some(vid_v) { return .Ok(jolt.vm.value.JVal.var_id(vid_v.to_owned())) }
+            if vm.env.namespaces[nu].refers.get_view(nm) is .Some(vid_v) { return .Ok(jolt.vm.value.JVal.var_id(vid_v.to_owned())) }
+            if !vm.env.namespaces[nu].exclusions.contains(nm) {
+                if jolt.vm.var_ns.find_var(vm.env, "clojure.core", nm) is .Some(vid) { return .Ok(jolt.vm.value.JVal.var_id(vid)) }
+            }
+            if vm.env.namespaces[nu].imports.get_view(nm) is .Some(imp_v) {
+                let raw_c = imp_v.to_owned()
+                if raw_c >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+                    return .Ok(jolt.vm.value.JVal.class_id(raw_c - jolt.vm.var_ns.STD_JVM_IMPORT_BASE))
+                }
+            }
+        }
+        if jolt.rt.jvm_classes.resolve_class_name(rt.classes, nm) is .Some(cid) {
+            return .Ok(jolt.vm.value.JVal.class_id(cid))
+        }
+        return .Ok(nil_v)
+    }
+    if name == "alias" {
+        if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "alias expects alias-sym and ns-sym")) }
+        let an = get_name_str(vm.heap, args[0]).ok() ?? return .Ok(nil_v)
+        let tn = get_name_str(vm.heap, args[1]).ok() ?? return .Ok(nil_v)
+        let slot = vm.cur_fiber_slot
+        let caller_nid = if slot != jolt.vm.value.NO_ID { vm.fibers[slot.to_u64()].current_ns_id } else { vm.env.user_ns_id }
+        let target_nid = jolt.vm.var_ns.intern_ns(mut vm.env, tn)
+        vm.env.namespaces[caller_nid.to_u64()].aliases.insert(an, target_nid)
+        return .Ok(nil_v)
+    }
+    if name == "refer-clojure" {
+        let slot = vm.cur_fiber_slot
+        let caller_nid = if slot != jolt.vm.value.NO_ID { vm.fibers[slot.to_u64()].current_ns_id } else { vm.env.user_ns_id }
+        let cu = caller_nid.to_u64()
+        let i: u64 = 0
+        while i + 1 < args.len() {
+            if jolt.comp.form.is_bare_kw_eq(vm.heap, args[i], "exclude") {
+                for it in jolt.comp.form.seq_items(vm.heap, args[i + 1]) {
+                    if get_name_str(vm.heap, it) is .Ok(en) {
+                        let _ = vm.env.namespaces[cu].exclusions.insert(en.clone())
+                        let _ = vm.env.namespaces[cu].refers.remove(en)
+                    }
+                }
+            } else if jolt.comp.form.is_bare_kw_eq(vm.heap, args[i], "only") {
+                let keep: Set<str> = Set.new()
+                for it in jolt.comp.form.seq_items(vm.heap, args[i + 1]) {
+                    if get_name_str(vm.heap, it) is .Ok(kn) { let _ = keep.insert(kn) }
+                }
+                let core_u = vm.env.core_ns_id.to_u64()
+                if core_u < vm.env.namespaces.len() {
+                    let ckeys: Vec<str> = []
+                    for ck in vm.env.namespaces[core_u].mappings.keys_view() { ckeys.push(ck.clone()) }
+                    for ck in ckeys {
+                        if !keep.contains(ck) {
+                            let _ = vm.env.namespaces[cu].exclusions.insert(ck.clone())
+                            let _ = vm.env.namespaces[cu].refers.remove(ck)
+                        }
+                    }
+                }
+            } else if jolt.comp.form.is_bare_kw_eq(vm.heap, args[i], "rename") {
+                for p in jolt.vm.ops.map_entries_raw(vm.heap, args[i + 1]) {
+                    if get_name_str(vm.heap, p.0) is .Ok(old_s) && get_name_str(vm.heap, p.1) is .Ok(new_s) {
+                        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", old_s) is .Some(vid) {
+                            let _ = vm.env.namespaces[cu].exclusions.insert(old_s.clone())
+                            let _ = vm.env.namespaces[cu].refers.remove(old_s)
+                            vm.env.namespaces[cu].refers.insert(new_s, vid)
+                        }
+                    }
+                }
+            }
+            i += 2
+        }
+        return .Ok(nil_v)
+    }
+    if name == "macroexpand-1" || name == "macroexpand" {
+        if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects form")) }
+        let slot = vm.cur_fiber_slot
+        let nid = if slot != jolt.vm.value.NO_ID { vm.fibers[slot.to_u64()].current_ns_id } else { vm.env.user_ns_id }
+        let cur_ns = if nid.to_u64() < vm.env.namespaces.len() { vm.env.namespaces[nid.to_u64()].name.clone() } else { "user" }
+        let ctx = jolt.comp.expander.ExpandCtx.new(cur_ns)
+        let cur_form = args[0]
+        let steps: u64 = 0
+        loop {
+            steps += 1
+            if steps > 1000 { break }
+            if !jolt.comp.form.is_list(vm.heap, cur_form) { return .Ok(cur_form) }
+            let items = jolt.comp.form.seq_items(vm.heap, cur_form)
+            if items.is_empty() { return .Ok(cur_form) }
+            let .Some((sns, snm)) = jolt.comp.form.symbol_parts(vm.heap, items[0]) else { return .Ok(cur_form) }
+            let mvar_opt: Option<u32> = match sns {
+                .Some(qns) => {
+                    if jolt.vm.var_ns.find_var(vm.env, qns, snm) is .Some(v) { .Some(v) } else {
+                        let nu = nid.to_u64()
+                        if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].aliases.get_view(qns) is .Some(tv) {
+                            let tn = vm.env.namespaces[tv.to_owned().to_u64()].name.clone()
+                            jolt.vm.var_ns.find_var(vm.env, tn, snm)
+                        } else { .None }
+                    }
+                }
+                .None => {
+                    let nu = nid.to_u64()
+                    if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].mappings.get_view(snm) is .Some(vv) {
+                        .Some(vv.to_owned())
+                    } else if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].refers.get_view(snm) is .Some(vv) {
+                        .Some(vv.to_owned())
+                    } else {
+                        jolt.vm.var_ns.find_var(vm.env, "clojure.core", snm)
+                    }
+                }
+            }
+            if mvar_opt is .Some(mvid) {
+                let m_is_macro = vm.env.vars[mvid.to_u64()].is_macro
+                let m_root = vm.env.vars[mvid.to_u64()].root
+                if m_is_macro && m_root.word != jolt.vm.value.JVal.unbound().word {
+                    let margs: Vec<jolt.vm.value.JVal> = [cur_form, vm.heap.empty_map_val]
+                    for k in 1..items.len() { margs.push(items[k]) }
+                    let expanded = call_with_host(mut vm, mut rt, m_root, margs)?
+                    if name == "macroexpand-1" || expanded.word == cur_form.word { return .Ok(expanded) }
+                    cur_form = expanded
+                    continue
+                }
+            }
+            // Fallback to pure expander fast-paths (when/let/cond/->/->>/defn/etc.)
+            let exp_res = jolt.comp.expander.macroexpand_1(mut vm, mut ctx, cur_form)
+            match move exp_res {
+                .Ok((v, changed)) => {
+                    if name == "macroexpand-1" || !changed || v.word == cur_form.word {
+                        return .Ok(v)
+                    }
+                    cur_form = v
+                    continue
+                }
+                .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, m))
+            }
+        }
+        return .Ok(cur_form)
+    }
+    if name == "tagged-literal" {
+        if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "tagged-literal expects tag and form")) }
+        return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+            type_id: rt.tagged_lit_type_id
+            fields: [args[0], args[1]]
+        }))
+    }
+    if name == "tagged-literal?" {
+        return .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_deftype_of(vm.heap, args[0], rt.tagged_lit_type_id)))
+    }
+    if name == "reader-conditional" {
+        if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "reader-conditional expects form and splicing?")) }
+        return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+            type_id: rt.reader_cond_type_id
+            fields: [args[0], jolt.vm.value.JVal.bool_val(jolt.vm.value.is_truthy(args[1]))]
+        }))
+    }
+    if name == "reader-conditional?" {
+        return .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_deftype_of(vm.heap, args[0], rt.reader_cond_type_id)))
+    }
+    if name == "future-call" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "future-call expects thunk")) }
+        return match call_with_host(mut vm, mut rt, args[0], []) {
+            .Ok(v) => .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+                type_id: rt.future_type_id
+                fields: [v, nil_v, b_t, b_f]
+            }))
+            .Err(e) => .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+                type_id: rt.future_type_id
+                fields: [nil_v, e, b_t, b_f]
+            }))
+        }
+    }
+    if name == "future?" {
+        return .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_deftype_of(vm.heap, args[0], rt.future_type_id)))
+    }
+    if name == "future-done?" {
+        if !args.is_empty() && is_deftype_of(vm.heap, args[0], rt.future_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[2]) }
+        }
+        return .Ok(b_f)
+    }
+    if name == "future-cancel" { return .Ok(b_f) }
+    if name == "future-cancelled?" { return .Ok(b_f) }
+    if name == "ref" {
+        if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "ref expects initial value")) }
+        let meta = nil_v
+        let validator = nil_v
+        let oi: u64 = 1
+        while oi + 1 < args.len() {
+            if jolt.comp.form.is_bare_kw_eq(vm.heap, args[oi], "meta") { meta = args[oi + 1] }
+            else if jolt.comp.form.is_bare_kw_eq(vm.heap, args[oi], "validator") { validator = args[oi + 1] }
+            oi += 2
+        }
+        if !validator.is_nil() {
+            let ok = call_with_host(mut vm, mut rt, validator, [args[0]])?
+            if jolt.vm.value.is_falsy(ok) {
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state"))
+            }
+        }
+        return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+            type_id: rt.ref_type_id
+            fields: [args[0], meta, validator, vm.heap.empty_map_val]
+        }))
+    }
+    if name == "ref-set" {
+        if args.len() != 2 || !is_deftype_of(vm.heap, args[0], rt.ref_type_id) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ref-set expects Ref and value"))
+        }
+        let u = args[0].as_obj_id().to_u64()
+        let (tid, old_v, validator, watches, cf) = match vm.heap.objs[u].obj {
+            .DeftypeInstance { type_id, fields } => {
+                let copy_f: Vec<jolt.vm.value.JVal> = []
+                for f in fields { copy_f.push(f) }
+                (type_id, fields[0], fields[2], fields[3], move copy_f)
+            }
+            _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Ref"))
+        }
+        if !validator.is_nil() {
+            let ok = call_with_host(mut vm, mut rt, validator, [args[1]])?
+            if jolt.vm.value.is_falsy(ok) {
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state"))
+            }
+        }
+        cf[0] = args[1]
+        vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
+        notify_deftype_watches(mut vm, mut rt, args[0], watches, old_v, args[1])?
+        return .Ok(args[1])
+    }
+    if name == "alter" || name == "commute" {
+        if args.len() < 2 || !is_deftype_of(vm.heap, args[0], rt.ref_type_id) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "$name expects Ref and fn"))
+        }
+        let u = args[0].as_obj_id().to_u64()
+        let (tid, old_v, validator, watches, cf) = match vm.heap.objs[u].obj {
+            .DeftypeInstance { type_id, fields } => {
+                let copy_f: Vec<jolt.vm.value.JVal> = []
+                for f in fields { copy_f.push(f) }
+                (type_id, fields[0], fields[2], fields[3], move copy_f)
+            }
+            _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Ref"))
+        }
+        let call_args: Vec<jolt.vm.value.JVal> = [old_v]
+        for i in 2..args.len() { call_args.push(args[i]) }
+        let new_v = call_with_host(mut vm, mut rt, args[1], call_args)?
+        if !validator.is_nil() {
+            let ok = call_with_host(mut vm, mut rt, validator, [new_v])?
+            if jolt.vm.value.is_falsy(ok) {
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state"))
+            }
+        }
+        cf[0] = new_v
+        vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
+        notify_deftype_watches(mut vm, mut rt, args[0], watches, old_v, new_v)?
+        return .Ok(new_v)
+    }
+    if name == "ensure" {
+        if args.len() != 1 || !is_deftype_of(vm.heap, args[0], rt.ref_type_id) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ensure expects Ref"))
+        }
+        if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[0]) }
+        return .Ok(nil_v)
+    }
+    if name == "agent" {
+        if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "agent expects initial value")) }
+        let meta = nil_v
+        let validator = nil_v
+        let ehandler = nil_v
+        let emode = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "fail")
+        let oi: u64 = 1
+        while oi + 1 < args.len() {
+            if jolt.comp.form.is_bare_kw_eq(vm.heap, args[oi], "meta") { meta = args[oi + 1] }
+            else if jolt.comp.form.is_bare_kw_eq(vm.heap, args[oi], "validator") { validator = args[oi + 1] }
+            else if jolt.comp.form.is_bare_kw_eq(vm.heap, args[oi], "error-handler") { ehandler = args[oi + 1]; emode = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "continue") }
+            else if jolt.comp.form.is_bare_kw_eq(vm.heap, args[oi], "error-mode") { emode = args[oi + 1] }
+            oi += 2
+        }
+        if !validator.is_nil() {
+            let ok = call_with_host(mut vm, mut rt, validator, [args[0]])?
+            if jolt.vm.value.is_falsy(ok) {
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state"))
+            }
+        }
+        return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+            type_id: rt.agent_type_id
+            fields: [args[0], meta, validator, vm.heap.empty_map_val, nil_v, ehandler, emode]
+        }))
+    }
+    if name == "send" || name == "send-off" {
+        if args.len() < 2 || !is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "$name expects Agent and fn"))
+        }
+        let u = args[0].as_obj_id().to_u64()
+        let (tid, old_v, validator, watches, err_v, ehandler, emode, cf) = match vm.heap.objs[u].obj {
+            .DeftypeInstance { type_id, fields } => {
+                let copy_f: Vec<jolt.vm.value.JVal> = []
+                for f in fields { copy_f.push(f) }
+                (type_id, fields[0], fields[2], fields[3], fields[4], fields[5], fields[6], move copy_f)
+            }
+            _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Agent"))
+        }
+        if !err_v.is_nil() {
+            return .Err(err_v)
+        }
+        let call_args: Vec<jolt.vm.value.JVal> = [old_v]
+        for i in 2..args.len() { call_args.push(args[i]) }
+        match call_with_host(mut vm, mut rt, args[1], call_args) {
+            .Ok(new_v) => {
+                if !validator.is_nil() {
+                    let ok = call_with_host(mut vm, mut rt, validator, [new_v])?
+                    if jolt.vm.value.is_falsy(ok) {
+                        let ve = err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state")
+                        if !ehandler.is_nil() { let _ = call_with_host(mut vm, mut rt, ehandler, [args[0], ve]) }
+                        if !jolt.comp.form.is_bare_kw_eq(vm.heap, emode, "continue") {
+                            cf[4] = ve
+                            vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
+                        }
+                        return .Ok(args[0])
+                    }
+                }
+                cf[0] = new_v
+                vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
+                notify_deftype_watches(mut vm, mut rt, args[0], watches, old_v, new_v)?
+            }
+            .Err(exc) => {
+                if !ehandler.is_nil() { let _ = call_with_host(mut vm, mut rt, ehandler, [args[0], exc]) }
+                if !jolt.comp.form.is_bare_kw_eq(vm.heap, emode, "continue") {
+                    cf[4] = exc
+                    vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
+                }
+            }
+        }
+        return .Ok(args[0])
+    }
+    if name == "await" { return .Ok(nil_v) }
+    if name == "await-for" { return .Ok(b_t) }
+    if name == "agent-error" {
+        if !args.is_empty() && is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[4]) }
+        }
+        return .Ok(nil_v)
+    }
+    if name == "restart-agent" {
+        if args.len() < 2 || !is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "restart-agent expects Agent and value"))
+        }
+        let u = args[0].as_obj_id().to_u64()
+        if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+            let cf: Vec<jolt.vm.value.JVal> = []
+            for f in fields { cf.push(f) }
+            cf[0] = args[1]
+            cf[4] = nil_v
+            vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+        }
+        return .Ok(args[1])
+    }
+    if name == "set-error-handler!" {
+        if args.len() == 2 && is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            let u = args[0].as_obj_id().to_u64()
+            if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                let cf: Vec<jolt.vm.value.JVal> = []
+                for f in fields { cf.push(f) }
+                cf[5] = args[1]
+                vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+            }
+        }
+        return .Ok(nil_v)
+    }
+    if name == "error-handler" {
+        if !args.is_empty() && is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[5]) }
+        }
+        return .Ok(nil_v)
+    }
+    if name == "set-error-mode!" {
+        if args.len() == 2 && is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            let u = args[0].as_obj_id().to_u64()
+            if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                let cf: Vec<jolt.vm.value.JVal> = []
+                for f in fields { cf.push(f) }
+                cf[6] = args[1]
+                vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+            }
+        }
+        return .Ok(nil_v)
+    }
+    if name == "error-mode" {
+        if !args.is_empty() && is_deftype_of(vm.heap, args[0], rt.agent_type_id) {
+            if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[6]) }
+        }
+        return .Ok(nil_v)
+    }
+    if name == "add-tap" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "add-tap expects fn")) }
+        if jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*tap-set*") is .Some(tv) {
+            let cur = vm.env.vars[tv.to_u64()].root
+            let nxt = jolt.vm.ops.set_conj(mut vm.heap, cur, args[0]).ok() ?? cur
+            jolt.vm.var_ns.set_var_root(mut vm.env, tv, nxt)
+        }
+        return .Ok(nil_v)
+    }
+    if name == "remove-tap" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "remove-tap expects fn")) }
+        if jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*tap-set*") is .Some(tv) {
+            let cur = vm.env.vars[tv.to_u64()].root
+            let nxt = jolt.vm.ops.set_disj(mut vm.heap, cur, args[0]).ok() ?? cur
+            jolt.vm.var_ns.set_var_root(mut vm.env, tv, nxt)
+        }
+        return .Ok(nil_v)
+    }
+    if name == "tap>" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "tap> expects value")) }
+        if jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*tap-set*") is .Some(tv) {
+            let cur = vm.env.vars[tv.to_u64()].root
+            if cur.is_obj() {
+                let mv = match vm.heap.objs[cur.as_obj_id().to_u64()].obj {
+                    .HashSet { map_val, .. } => map_val
+                    .SortedSet { smap_val, .. } => smap_val
+                    _ => nil_v
+                }
+                if !mv.is_nil() {
+                    let entries = jolt.vm.ops.map_entries_raw(vm.heap, mv)
+                    for p in entries {
+                        let _ = call_with_host(mut vm, mut rt, p.0, [args[0]])
+                    }
+                }
+            }
+        }
+        return .Ok(b_t)
+    }
+    if name == "NaN?" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "NaN? expects 1 arg")) }
+        return .Ok(jolt.vm.value.JVal.bool_val(if jolt.vm.ops.as_floating_f64(vm.heap, args[0]) is .Some(f) { f.is_nan() } else { false }))
+    }
+    if name == "infinite?" {
+        if args.len() != 1 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "infinite? expects 1 arg")) }
+        return .Ok(jolt.vm.value.JVal.bool_val(if jolt.vm.ops.as_floating_f64(vm.heap, args[0]) is .Some(f) { f.is_infinite() } else { false }))
+    }
+    if name == "uuid?" {
+        let ok = !args.is_empty() && (jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((_, kind, _)) && kind == jolt.rt.jvm_nio_util.JVM_KIND_UUID)
+        return .Ok(jolt.vm.value.JVal.bool_val(ok))
+    }
+    if name == "random-uuid" {
+        let out: Vec<u8> = []
+        for _ in 0..16 {
+            let x = rt.rand_state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            rt.rand_state = x
+            out.push(((x >> 32u64) & 0xffu64).to_u8())
+        }
+        out[6] = (out[6] & 0x0fu8) | 0x40u8
+        out[8] = (out[8] & 0x3fu8) | 0x80u8
+        let ustr = format_uuid_hex(out.view_of())
+        return map_str_err(mut vm, jolt.rt.jvm_nio_util.uuid_from_string(mut vm.heap, mut rt.jvm, ustr))
+    }
+    if name == "bean" {
+        if args.is_empty() || args[0].is_nil() { return .Ok(vm.heap.empty_map_val) }
+        let target = args[0]
+        if is_deftype_of(vm.heap, target, rt.tagged_lit_type_id) {
+            if vm.heap.objs[target.as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+                return .Ok(jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                    (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "tag"), fields[0]),
+                    (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "form"), fields[1]),
+                    (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "class"), jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.class_of_val(vm.heap, target)))
+                ]))
+            }
+        }
+        if is_deftype_of(vm.heap, target, rt.reader_cond_type_id) {
+            if vm.heap.objs[target.as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } {
+                return .Ok(jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                    (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "form"), fields[0]),
+                    (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "splicing"), fields[1]),
+                    (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "class"), jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.class_of_val(vm.heap, target)))
+                ]))
+            }
+        }
+        if jolt.vm.ops.is_map_val(vm.heap, target) {
+            return .Ok(target)
+        }
+        let cid = jolt.rt.jvm_classes.class_of_val(vm.heap, target)
+        return .Ok(jolt.vm.ops.map_from_pairs(mut vm.heap, [
+            (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "class"), jolt.vm.value.JVal.class_id(cid))
+        ]))
+    }
     if name == "require" || name == "use" || name == "load-file" || name == "load-string" || name == "requiring-resolve" {
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "$name requires an active loader"))
     }
@@ -3259,6 +5180,9 @@ priv fn dispatch_clojure_core(
         }
         let n = if args.is_empty() { 1 } else { jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 1 }
         return .Ok(jolt.vm.ops.make_long(mut vm.heap, (f * n.to_f64()).to_i64()))
+    }
+    if jolt.rt.stdlib_extra.dispatch_stdlib_host(mut vm, mut rt, "clojure.core/$name", args) is .Some(res) {
+        return move res
     }
     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "unknown clojure.core/$name"))
 }
@@ -3577,7 +5501,7 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "compare-and-set!", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_cas.finish(mut vm)))
 
     // vswap!(vol, f, & args)
-    let pb_vs = jolt.rt.seq_transduce.ProtoBuilder.new("vswap!", "clojure.core", 9u16)
+    let pb_vs = jolt.rt.seq_transduce.ProtoBuilder.new("vswap!", "clojure.core", 10u16)
     pb_vs.add_arity(2u16, false)
     pb_vs.emit_abc(jolt.vm.bytecode.OP_DEREF, 3u8, 0u8, 0u8)
     pb_vs.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 1u8, 0u8)
@@ -3586,10 +5510,30 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     pb_vs.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
     pb_vs.emit_call_host(3u16, jolt.vm.fiber.HFN_VOLATILE_RESET, 2u8)
     pb_vs.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    pb_vs.add_arity(2u16, true) // r0=vol, r1=f, r2=more
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_DEREF, 3u8, 0u8, 0u8)
+    pb_vs.emit_load_const(4u8, vm.heap.empty_vec_val)
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_CONJ, 4u8, 4u8, 3u8)
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_SEQ, 2u8, 2u8, 0u8)
+    let jvs_lp = pb_vs.pc()
+    let jvs_d = pb_vs.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2u8)
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_FIRST, 5u8, 2u8, 0u8)
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_CONJ, 4u8, 4u8, 5u8)
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_NEXT, 2u8, 2u8, 0u8)
+    pb_vs.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jvs_lp)
+    pb_vs.patch_jump(jvs_d, pb_vs.pc())
+    pb_vs.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, apply_vid.to_u16())
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 1u8, 0u8)
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 5u8, 2u8)
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 0u8, 0u8)
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 5u8, 0u8)
+    pb_vs.emit_call_host(6u16, jolt.vm.fiber.HFN_VOLATILE_RESET, 2u8)
+    pb_vs.emit_abc(jolt.vm.bytecode.OP_RETURN, 6u8, 0u8, 0u8)
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "vswap!", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_vs.finish(mut vm)))
 
     // alter-meta!(ref, f, & args) -> reset-meta!(ref, apply(f, meta(ref), args))
-    let pb_am = jolt.rt.seq_transduce.ProtoBuilder.new("alter-meta!", "clojure.core", 8u16)
+    let pb_am = jolt.rt.seq_transduce.ProtoBuilder.new("alter-meta!", "clojure.core", 10u16)
     pb_am.add_arity(2u16, false)
     pb_am.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, meta_vid.to_u16())
     pb_am.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
@@ -3600,6 +5544,28 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     pb_am.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
     pb_am.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
     pb_am.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 2u8)
+    pb_am.add_arity(2u16, true) // r0=ref, r1=f, r2=more
+    pb_am.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, meta_vid.to_u16())
+    pb_am.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_am.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8)
+    pb_am.emit_load_const(4u8, vm.heap.empty_vec_val)
+    pb_am.emit_abc(jolt.vm.bytecode.OP_CONJ, 4u8, 4u8, 3u8)
+    pb_am.emit_abc(jolt.vm.bytecode.OP_SEQ, 2u8, 2u8, 0u8)
+    let jam_lp = pb_am.pc()
+    let jam_d = pb_am.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2u8)
+    pb_am.emit_abc(jolt.vm.bytecode.OP_FIRST, 5u8, 2u8, 0u8)
+    pb_am.emit_abc(jolt.vm.bytecode.OP_CONJ, 4u8, 4u8, 5u8)
+    pb_am.emit_abc(jolt.vm.bytecode.OP_NEXT, 2u8, 2u8, 0u8)
+    pb_am.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jam_lp)
+    pb_am.patch_jump(jam_d, pb_am.pc())
+    pb_am.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, apply_vid.to_u16())
+    pb_am.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 1u8, 0u8)
+    pb_am.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
+    pb_am.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 5u8, 2u8)
+    pb_am.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, reset_meta_vid.to_u16())
+    pb_am.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 0u8, 0u8)
+    pb_am.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 5u8, 0u8)
+    pb_am.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 6u8, 2u8)
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "alter-meta!", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_am.finish(mut vm)))
 
     // vary-meta(obj, f, & args) -> with-meta(obj, apply(f, meta(obj), args))
@@ -3683,11 +5649,28 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
     rt.async_buf_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "AsyncBuffer", false, ["kind", "size"], [false, false])
     rt.matcher_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "RegexMatcher", false, ["pattern", "text", "pos", "match"], [false, false, true, true])
     rt.ns_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "Namespace", false, ["id", "name"], [false, false])
+    rt.tagged_lit_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "TaggedLiteral", false, ["tag", "form"], [false, false])
+    rt.reader_cond_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "ReaderConditional", false, ["form", "splicing"], [false, false])
+    rt.ref_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "Ref", false, ["val", "meta", "validator", "watches"], [true, true, true, true])
+    rt.agent_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "Agent", false, ["val", "meta", "validator", "watches", "error", "error_handler", "error_mode"], [true, true, true, true, true, true, true])
+    rt.future_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "Future", false, ["val", "err", "realized", "cancelled"], [true, true, true, true])
+    rt.chunk_buf_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "ChunkBuffer", false, ["buf"], [true])
+    rt.io_reader_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "IoReader", false, ["kind", "source", "content", "pos", "closed"], [true, true, true, true, true])
+    rt.io_writer_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "IoWriter", false, ["kind", "target", "buf", "append", "closed"], [true, true, true, true, true])
+    rt.bean_map_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "BeanMap", false, ["target"], [false])
 
-    // 2. Global hierarchy initialized & GC-rooted via internal Var
+    // 2. Global hierarchy & internal registries initialized & GC-rooted via internal Vars
     rt.hierarchy = make_empty_hierarchy(mut vm)
     rt.hierarchy_var_id = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "*global-hierarchy*")
     jolt.vm.var_ns.set_var_root(mut vm.env, rt.hierarchy_var_id, rt.hierarchy)
+    let tap_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "*tap-set*")
+    jolt.vm.var_ns.set_var_root(mut vm.env, tap_vid, vm.heap.empty_set_val)
+    let ti_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "*type-interfaces*")
+    jolt.vm.var_ns.set_var_root(mut vm.env, ti_vid, vm.heap.empty_map_val)
+    let tim_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "*type-iface-methods*")
+    jolt.vm.var_ns.set_var_root(mut vm.env, tim_vid, vm.heap.empty_map_val)
+    let pm_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "*protocol-meta*")
+    jolt.vm.var_ns.set_var_root(mut vm.env, pm_vid, vm.heap.empty_map_val)
 
     // 3. Pre-registered VM reentry trampoline proto: r0=callee, r1=args_vec -> OP_APPLY
     let pb_tramp = jolt.rt.seq_transduce.ProtoBuilder.new("__rt_apply_tramp__", "jolt.rt", 3u16)
@@ -3738,6 +5721,12 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
     let _ = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "clojure.core", "*file*", jolt.vm.heap.alloc_string(mut vm.heap, "NO_SOURCE_PATH"))
     let _ = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "clojure.core", "*assert*", b_t)
     let _ = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "clojure.core", "*warn-on-reflection*", b_f)
+    let _ = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "clojure.core", "*read-eval*", b_t)
+    let _ = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "clojure.core", "*print-dup*", b_f)
+    let _ = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "clojure.core", "*suppress-read*", b_f)
+    let _ = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "clojure.core", "*data-readers*", vm.heap.empty_map_val)
+    let _ = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "clojure.core", "*default-data-reader-fn*", nil_v)
+    let _ = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "clojure.core", "*math-context*", nil_v)
 
     // 6. Install seq_transduce & scheme_interop
     jolt.rt.seq_transduce.install_seq_transduce(mut vm, mut rt)
@@ -3763,12 +5752,20 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         "ex-cause",
         "find-var", "ns-name", "ns-map", "ns-publics", "ns-aliases", "in-ns", "create-ns", "find-ns", "the-ns",
         "make-hierarchy", "derive", "underive", "isa?", "parents", "ancestors", "descendants",
-        "satisfies?", "extends?", "extenders", "__extend_protocol",
+        "satisfies?", "extends?", "extenders", "extend", "__extend_protocol",
         "__defmulti", "__defmethod", "__multimethod_dispatch", "methods", "get-method", "remove-method", "prefer-method", "prefers",
         "class", "type", "bases", "supers", "__jvm_static", "__jvm_new", "__jvm_method", "__jvm_instanceof",
         "make-array", "aget", "aset", "alength", "aclone",
         "object-array", "long-array", "int-array", "short-array", "double-array", "float-array", "byte-array", "char-array", "boolean-array",
         "into-array", "to-array",
+        "slurp", "spit", "read", "line-seq", "resolve", "ns-resolve", "alias", "refer-clojure",
+        "macroexpand-1", "macroexpand",
+        "tagged-literal", "tagged-literal?", "reader-conditional", "reader-conditional?",
+        "future-call", "future?", "future-done?", "future-cancel", "future-cancelled?",
+        "ref", "ref-set", "alter", "commute", "ensure",
+        "agent", "send", "send-off", "await", "await-for", "agent-error", "restart-agent", "set-error-handler!", "error-handler", "set-error-mode!", "error-mode",
+        "add-tap", "remove-tap", "tap>",
+        "NaN?", "infinite?", "uuid?", "random-uuid", "bean",
         "require", "use", "load-file", "load-string", "requiring-resolve",
         "eval", "rand", "rand-int"
     ]
@@ -3785,6 +5782,29 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "push-thread-bindings", jolt.vm.value.JVal.host_fn_id(h_push_tb))
     let h_get_tb = jolt.vm.eval.register_host_fn(mut vm, "__rt/get-thread-bindings")
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "get-thread-bindings", jolt.vm.value.JVal.host_fn_id(h_get_tb))
+    let h_pmm = jolt.vm.eval.register_host_fn(mut vm, "__rt/proto-mark-meta!")
+    let _ = jolt.rt.seq_transduce.bind_var(mut vm, "__rt", "proto-mark-meta!", jolt.vm.value.JVal.host_fn_id(h_pmm))
+
+    // print-method multimethod (dispatches on class)
+    if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "class") is .Some(cls_vid) {
+        let pm_oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod {
+            name: "print-method"
+            dispatch_fn: vm.env.vars[cls_vid.to_u64()].root
+            default_val: jolt.vm.heap.intern_keyword(mut vm.heap, .None, "default")
+            hierarchy_var: jolt.vm.value.JVal.var_id(rt.hierarchy_var_id)
+            method_table: vm.heap.empty_map_val
+            prefer_table: vm.heap.empty_map_val
+            version: 1
+        })
+        vm.env.multimethods.push(pm_oid)
+        vm.env.multimethod_version += 1
+        let pm_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+            proto_id: rt.mm_call_proto_id
+            upvalues: [jolt.vm.value.JVal.obj_id(pm_oid)]
+            meta: nil_v
+        })
+        let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "print-method", pm_cl)
+    }
 
     // Bind built-in VM host fns directly in `clojure.core`
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "ex-data", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_EX_DATA))
@@ -3948,6 +5968,10 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
             vm.env.namespaces[user_u].imports.insert(pair.0.clone(), jolt.vm.var_ns.STD_JVM_IMPORT_BASE + pair.1)
         }
     }
+
+    // 16. Core macros (with-out-str, with-in-str, lazy for, defprotocol wrapper, future, dosync, with-precision)
+    //     + 10 built-in Clojure stdlib namespaces.
+    jolt.rt.stdlib_extra.install_stdlib_extra(mut vm, mut rt)
 }
 
 // ============================================================================
@@ -3961,7 +5985,10 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "make-eduction", "eduction-parts", "is-vector", "is-counted", "reduced?",
         "is-eduction", "vec-conj", "list-from-vec", "set-from-vec",
         "reduce-kv-entries", "vec-slice-drop-last", "vec-slice-take-last",
-        "map-vec-swap", "vec-concat", "sort-default", "throw-iae"
+        "map-vec-swap", "vec-concat", "sort-default",
+        "proto-coll-reduce-fn", "proto-kv-reduce-fn",
+        "sorted-map-make-cmp", "sorted-set-make-cmp", "sorted-comparator",
+        "sorted-entries", "is-sorted-map", "throw-iae"
     ]
     for nm in st_internal {
         let _ = jolt.vm.eval.register_host_fn(mut vm, "__st/$nm")
@@ -3976,7 +6003,9 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "dissoc", "disj", "select-keys", "merge", "zipmap", "rseq", "subvec",
         "list", "list*", "vector", "hash-map", "array-map", "sorted-map",
         "hash-set", "sorted-set", "transient", "persistent!", "conj!", "assoc!",
-        "dissoc!", "disj!", "pop!", "range", "flatten"
+        "dissoc!", "disj!", "pop!", "range", "flatten",
+        "map-entry?", "sorted?", "chunked-seq?", "chunk-buffer", "chunk-append",
+        "chunk", "chunk-cons", "chunk-first", "chunk-rest", "chunk-next"
     ]
     for nm in st_core {
         let _ = jolt.vm.eval.register_host_fn(mut vm, "__st/$nm")
@@ -3996,7 +6025,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "atom-parts", "atom-set-val", "atom-alloc",
         "set-var-root", "mm-parts", "mm-resolve",
         "ex-info", "push-thread-bindings", "get-thread-bindings",
-        "alts-extract-default"
+        "proto-mark-meta!", "alts-extract-default"
     ]
     for nm in rt_internal {
         let _ = jolt.vm.eval.register_host_fn(mut vm, "__rt/$nm")
@@ -4021,12 +6050,20 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "ex-cause",
         "find-var", "ns-name", "ns-map", "ns-publics", "ns-aliases", "in-ns", "create-ns", "find-ns", "the-ns",
         "make-hierarchy", "derive", "underive", "isa?", "parents", "ancestors", "descendants",
-        "satisfies?", "extends?", "extenders", "__extend_protocol",
+        "satisfies?", "extends?", "extenders", "extend", "__extend_protocol",
         "__defmulti", "__defmethod", "__multimethod_dispatch", "methods", "get-method", "remove-method", "prefer-method", "prefers",
         "class", "type", "bases", "supers", "__jvm_static", "__jvm_new", "__jvm_method", "__jvm_instanceof",
         "make-array", "aget", "aset", "alength", "aclone",
         "object-array", "long-array", "int-array", "short-array", "double-array", "float-array", "byte-array", "char-array", "boolean-array",
         "into-array", "to-array",
+        "slurp", "spit", "read", "line-seq", "resolve", "ns-resolve", "alias", "refer-clojure",
+        "macroexpand-1", "macroexpand",
+        "tagged-literal", "tagged-literal?", "reader-conditional", "reader-conditional?",
+        "future-call", "future?", "future-done?", "future-cancel", "future-cancelled?",
+        "ref", "ref-set", "alter", "commute", "ensure",
+        "agent", "send", "send-off", "await", "await-for", "agent-error", "restart-agent", "set-error-handler!", "error-handler", "set-error-mode!", "error-mode",
+        "add-tap", "remove-tap", "tap>",
+        "NaN?", "infinite?", "uuid?", "random-uuid", "bean",
         "require", "use", "load-file", "load-string", "requiring-resolve",
         "eval", "rand", "rand-int"
     ]
@@ -4082,6 +6119,8 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "jolt.interop/resolve-class"
     ]
     for nm in comp_names { let _ = jolt.vm.eval.register_host_fn(mut vm, nm) }
+    // 9. stdlib_extra host fns (core macros + 10 stdlib namespaces)
+    jolt.rt.stdlib_extra.register_stdlib_extra_host_fns(mut vm)
 }
 
 priv fn find_type_id(env: jolt.vm.var_ns.VmEnv, ns_name: str, name: str) -> Option<u32> {
@@ -4116,6 +6155,33 @@ pub fn rehydrate_runtime_host(vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> Resul
     let .Some(ns_id) = find_type_id(vm.env, "__jolt.rt", "Namespace") else {
         return .Err("missing __jolt.rt/Namespace in core image")
     }
+    let .Some(tl_id) = find_type_id(vm.env, "__jolt.rt", "TaggedLiteral") else {
+        return .Err("missing __jolt.rt/TaggedLiteral in core image")
+    }
+    let .Some(rc_id) = find_type_id(vm.env, "__jolt.rt", "ReaderConditional") else {
+        return .Err("missing __jolt.rt/ReaderConditional in core image")
+    }
+    let .Some(rf_id) = find_type_id(vm.env, "__jolt.rt", "Ref") else {
+        return .Err("missing __jolt.rt/Ref in core image")
+    }
+    let .Some(ag_id) = find_type_id(vm.env, "__jolt.rt", "Agent") else {
+        return .Err("missing __jolt.rt/Agent in core image")
+    }
+    let .Some(fu_id) = find_type_id(vm.env, "__jolt.rt", "Future") else {
+        return .Err("missing __jolt.rt/Future in core image")
+    }
+    let .Some(cb_id) = find_type_id(vm.env, "__jolt.rt", "ChunkBuffer") else {
+        return .Err("missing __jolt.rt/ChunkBuffer in core image")
+    }
+    let .Some(ir_id) = find_type_id(vm.env, "__jolt.rt", "IoReader") else {
+        return .Err("missing __jolt.rt/IoReader in core image")
+    }
+    let .Some(iw_id) = find_type_id(vm.env, "__jolt.rt", "IoWriter") else {
+        return .Err("missing __jolt.rt/IoWriter in core image")
+    }
+    let .Some(bm_id) = find_type_id(vm.env, "__jolt.rt", "BeanMap") else {
+        return .Err("missing __jolt.rt/BeanMap in core image")
+    }
     let .Some(hv_id) = jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*global-hierarchy*") else {
         return .Err("missing __jolt.rt/*global-hierarchy* in core image")
     }
@@ -4132,6 +6198,15 @@ pub fn rehydrate_runtime_host(vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> Resul
     rt.async_buf_type_id = ab_id
     rt.matcher_type_id = mt_id
     rt.ns_type_id = ns_id
+    rt.tagged_lit_type_id = tl_id
+    rt.reader_cond_type_id = rc_id
+    rt.ref_type_id = rf_id
+    rt.agent_type_id = ag_id
+    rt.future_type_id = fu_id
+    rt.chunk_buf_type_id = cb_id
+    rt.io_reader_type_id = ir_id
+    rt.io_writer_type_id = iw_id
+    rt.bean_map_type_id = bm_id
     rt.hierarchy_var_id = hv_id
     rt.hierarchy = vm.env.vars[hv_id.to_u64()].root
     rt.tramp_proto_id = tr_id

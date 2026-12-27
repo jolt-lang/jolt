@@ -506,7 +506,7 @@ priv fn fnv1a_update_u32(h: u64, v: u32) -> u64 {
 
 pub fn compute_core_fingerprint(host_fns: [jolt.vm.eval.HostFnEntry]) -> u64 {
     let h = 0xcbf2_9ce4_8422_2325u64
-    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v2"))
+    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v3"))
     h = fnv1a_update_u32(h, jolt.vm.image.FORMAT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.VALUE_LAYOUT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.OPCODE_VERSION)
@@ -667,6 +667,14 @@ priv fn sync_read_ctx_from_vm(
                 rctx.refers.insert(rk.clone(), move vns)
             }
         }
+        if jolt.vm.var_ns.find_ns(env, "clojure.core") is .Some(core_nid) {
+            let ckeys = env.namespaces[core_nid.to_u64()].mappings.keys_view()
+            for ck in ckeys {
+                if !ns_obj.mappings.contains(ck) && !ns_obj.exclusions.contains(ck) && !rctx.refers.contains(ck) {
+                    rctx.refers.insert(ck.clone(), "clojure.core")
+                }
+            }
+        }
     }
     move rctx
 }
@@ -818,10 +826,23 @@ priv fn host_fn_needs_io(vm: jolt.vm.eval.Vm, host_fn_id: u32) -> bool {
             || sub == "print"
             || sub == "println"
             || sub == "newline"
+            || sub == "slurp"
+            || sub == "spit"
+            || sub == "read"
+            || sub == "random-uuid"
     }
     nm.starts_with("babashka.fs/")
         || nm.starts_with("System/")
         || nm.starts_with("jolt.interop/")
+        || nm.starts_with("clojure.java.io/")
+        || nm.starts_with("clojure.data.json/read")
+        || nm.starts_with("clojure.data.json/write")
+        || nm.starts_with("clojure.pprint/pprint")
+        || nm.starts_with("clojure.pprint/write")
+        || nm.starts_with("clojure.pprint/print-table")
+        || nm.starts_with("clojure.test/report")
+        || nm.starts_with("clojure.stacktrace/")
+        || nm.starts_with("clojure.repl/")
 }
 
 pub fn dispatch_cli_host_leaf(
@@ -922,20 +943,16 @@ priv fn is_head_sym(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str)
     false
 }
 
-priv fn set_ns_var_root_cli(mut vm: jolt.vm.eval.Vm, ns_id: u32, ns_name: str) {
-    let nsu = ns_id.to_u64()
-    let sv = if nsu < vm.env.namespaces.len() && !vm.env.namespaces[nsu].name_val.is_nil() {
-        vm.env.namespaces[nsu].name_val
-    } else {
-        let s = jolt.vm.heap.alloc_string(mut vm.heap, ns_name)
-        if nsu < vm.env.namespaces.len() {
-            vm.env.namespaces[nsu].name_val = s
-        }
-        s
-    }
+priv fn set_ns_var_root_cli(mut vm: jolt.vm.eval.Vm, rt: jolt.rt.core_natives.RuntimeHost, ns_id: u32, _ns_name: str) -> jolt.vm.value.JVal {
+    let ns_obj = jolt.rt.core_natives.make_ns_obj(mut vm, rt, ns_id)
     if vm.env.ns_var_id != jolt.vm.value.NO_ID {
-        jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, sv)
+        jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, ns_obj)
     }
+    let slot = vm.cur_fiber_slot
+    if slot != jolt.vm.value.NO_ID && slot.to_u64() < vm.fibers.len() {
+        vm.fibers[slot.to_u64()].current_ns_id = ns_id
+    }
+    ns_obj
 }
 
 priv fn unquote_cli(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
@@ -950,32 +967,81 @@ priv fn unquote_cli(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.v
 
 priv fn apply_refer_clojure_cli(mut env: jolt.vm.var_ns.VmEnv, caller_ns: str, args: [jolt.vm.value.JVal], heap: jolt.vm.heap.Heap) {
     let .Some(caller_nid) = jolt.vm.var_ns.find_ns(env, caller_ns) else { return }
+    let nsu = caller_nid.to_u64()
     let exclude: Set<str> = Set.new()
+    let only_opt: Option<Set<str>> = .None
     let rename: Map<str, str> = Map.new()
     let i: u64 = 0
     while i < args.len() {
         if is_kw_named(heap, args[i], "exclude") && i + 1 < args.len() {
-            let nms = read_name_list(heap, args[i + 1])
+            let nms = read_name_list(heap, unquote_cli(heap, args[i + 1]))
             for nm in nms { let _ = exclude.insert(nm.clone()) }
             i += 2
+        } else if is_kw_named(heap, args[i], "only") && i + 1 < args.len() {
+            let only_set: Set<str> = Set.new()
+            let nms = read_name_list(heap, unquote_cli(heap, args[i + 1]))
+            for nm in nms { let _ = only_set.insert(nm.clone()) }
+            only_opt = .Some(move only_set)
+            i += 2
         } else if is_kw_named(heap, args[i], "rename") && i + 1 < args.len() {
-            rename = read_rename_map(heap, args[i + 1])
+            rename = read_rename_map(heap, unquote_cli(heap, args[i + 1]))
             i += 2
         } else {
             i += 1
         }
     }
-    for ex in exclude.items_view() {
-        let _ = env.namespaces[caller_nid.to_u64()].refers.remove(ex)
-    }
     let core_nid = env.core_ns_id.to_u64()
+    if only_opt is .Some(only_set) && core_nid < env.namespaces.len() {
+        let ckeys: Vec<str> = []
+        for ck in env.namespaces[core_nid].mappings.keys_view() {
+            ckeys.push(ck.clone())
+        }
+        for ck in ckeys {
+            if !only_set.contains(ck) {
+                let _ = env.namespaces[nsu].exclusions.insert(ck.clone())
+                let from_core = match env.namespaces[nsu].refers.get_view(ck) {
+                    .Some(vid_v) => {
+                        let vi = vid_v.to_owned().to_u64()
+                        vi < env.vars.len() && env.vars[vi].ns_name == "clojure.core"
+                    }
+                    .None => false
+                }
+                if from_core {
+                    let _ = env.namespaces[nsu].refers.remove(ck)
+                }
+            }
+        }
+    }
+    for ex in exclude.items_view() {
+        let _ = env.namespaces[nsu].exclusions.insert(ex.clone())
+        let from_core = match env.namespaces[nsu].refers.get_view(ex) {
+            .Some(vid_v) => {
+                let vi = vid_v.to_owned().to_u64()
+                vi < env.vars.len() && env.vars[vi].ns_name == "clojure.core"
+            }
+            .None => false
+        }
+        if from_core {
+            let _ = env.namespaces[nsu].refers.remove(ex)
+        }
+    }
     if core_nid < env.namespaces.len() {
         for k in rename.keys_view() {
             if rename.get_view(k) is .Some(rn) {
+                let _ = env.namespaces[nsu].exclusions.insert(k.clone())
+                let from_core = match env.namespaces[nsu].refers.get_view(k) {
+                    .Some(vid_v) => {
+                        let vi = vid_v.to_owned().to_u64()
+                        vi < env.vars.len() && env.vars[vi].ns_name == "clojure.core"
+                    }
+                    .None => false
+                }
+                if from_core {
+                    let _ = env.namespaces[nsu].refers.remove(k)
+                }
                 if env.namespaces[core_nid].mappings.get_view(k) is .Some(vid) {
                     let v = vid.to_owned()
-                    let _ = env.namespaces[caller_nid.to_u64()].refers.remove(k)
-                    env.namespaces[caller_nid.to_u64()].refers.insert(rn.to_owned(), v)
+                    env.namespaces[nsu].refers.insert(rn.to_owned(), v)
                 }
             }
         }
@@ -1382,7 +1448,7 @@ priv fn eval_top_form_leaf(
 
     if jolt.comp.form.is_list(vm.heap, form_in) {
         let items = jolt.comp.form.seq_items(vm.heap, form_in)
-        if !items.is_empty() && is_bare_sym(vm.heap, items[0], "do") {
+        if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
                 match eval_top_form_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, items[i], file) {
@@ -1395,6 +1461,23 @@ priv fn eval_top_form_leaf(
             }
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             return .Ok(last_v)
+        }
+    }
+    let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_in)
+    match move dir1 {
+        .Ok(.Some(v)) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(v)
+        }
+        .Ok(.None) => ()
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(jolt.comp.compiler.CompileDiag {
+                message: d.message.clone()
+                file: d.file.clone()
+                line: d.line
+                col: d.col
+            })
         }
     }
 
@@ -1412,6 +1495,42 @@ priv fn eval_top_form_leaf(
         }
     }
     jolt.vm.heap.push_root(mut vm.heap, form)
+    if form.word != form_in.word {
+        if jolt.comp.form.is_list(vm.heap, form) {
+            let items = jolt.comp.form.seq_items(vm.heap, form)
+            if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
+                let last_v = jolt.vm.value.JVal.nil()
+                for i in 1..items.len() {
+                    match eval_top_form_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, items[i], file) {
+                        .Ok(v) => last_v = v
+                        .Err(d) => {
+                            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                            return .Err(move d)
+                        }
+                    }
+                }
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Ok(last_v)
+            }
+        }
+        let dir2 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form)
+        match move dir2 {
+            .Ok(.Some(v)) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Ok(v)
+            }
+            .Ok(.None) => ()
+            .Err(d) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(jolt.comp.compiler.CompileDiag {
+                    message: d.message.clone()
+                    file: d.file.clone()
+                    line: d.line
+                    col: d.col
+                })
+            }
+        }
+    }
     let t_comp = std.perf.now_ns()
     let pid_res = jolt.comp.compiler.compile_form_to_proto_with(mut vm, cur_ns, form, "__cli_eval_leaf__") { mut vm2, hid, hargs =>
         dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
@@ -1516,6 +1635,11 @@ pub fn dispatch_cli_host(
             .Err(d) => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
         }
     }
+    if full == "clojure.core/refer-clojure" {
+        let caller_ns = active_ns_name(vm)
+        apply_refer_clojure_cli(mut vm.env, caller_ns, args, vm.heap)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
     if full == "clojure.core/load-file" {
         if args.len() != 1 || !args[0].is_string() {
             return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "load-file expects a file path string"))
@@ -1544,7 +1668,25 @@ pub fn dispatch_cli_host(
         let src = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
         let loader = make_cli_loader(cfg)
         let cur_ns = active_ns_name(vm)
-        return match eval_source_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, src, "<load-string>") {
+        let saved_slot = vm.cur_fiber_slot
+        let saved_ns_id = if saved_slot != jolt.vm.value.NO_ID && saved_slot.to_u64() < vm.fibers.len() {
+            vm.fibers[saved_slot.to_u64()].current_ns_id
+        } else {
+            vm.env.user_ns_id
+        }
+        let saved_ns_root = if vm.env.ns_var_id != jolt.vm.value.NO_ID {
+            vm.env.vars[vm.env.ns_var_id.to_u64()].root
+        } else {
+            jolt.vm.value.JVal.nil()
+        }
+        let res = eval_source_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, src, "<load-string>")
+        if vm.env.ns_var_id != jolt.vm.value.NO_ID {
+            jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, saved_ns_root)
+        }
+        if saved_slot != jolt.vm.value.NO_ID && saved_slot.to_u64() < vm.fibers.len() {
+            vm.fibers[saved_slot.to_u64()].current_ns_id = saved_ns_id
+        }
+        return match move res {
             .Ok(v) => .Ok(v)
             .Err(d) => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
         }
@@ -1649,7 +1791,7 @@ priv fn try_eval_cli_directive(
         if sym_or_str_name(vm.heap, items[1]) is .Some(ns_nm) {
             let nid = jolt.vm.var_ns.intern_ns(mut vm.env, ns_nm)
             cur_ns = ns_nm.clone()
-            set_ns_var_root_cli(mut vm, nid, ns_nm)
+            set_ns_var_root_cli(mut vm, rt, nid, ns_nm)
             let ci: u64 = 2
             while ci < items.len() {
                 let clause = items[ci]
@@ -1684,13 +1826,21 @@ priv fn try_eval_cli_directive(
         let r = eval_require_args_cli(cfg, mut loader, mut vm, mut rt, cur_ns, specs.view_of(), is_use)?
         return .Ok(.Some(r))
     }
+    if is_head_sym(vm.heap, items[0], "refer-clojure") {
+        let rargs: Vec<jolt.vm.value.JVal> = []
+        for i in 1..items.len() {
+            rargs.push(items[i])
+        }
+        apply_refer_clojure_cli(mut vm.env, cur_ns, rargs.view_of(), vm.heap)
+        return .Ok(.Some(jolt.vm.value.JVal.nil()))
+    }
     if is_head_sym(vm.heap, items[0], "in-ns") && items.len() == 2 {
         let unquoted = unquote_cli(vm.heap, items[1])
         if sym_or_str_name(vm.heap, unquoted) is .Some(ns_nm) {
             let nid = jolt.vm.var_ns.intern_ns(mut vm.env, ns_nm)
             cur_ns = ns_nm.clone()
-            set_ns_var_root_cli(mut vm, nid, ns_nm)
-            return .Ok(.Some(jolt.vm.value.JVal.fixnum(nid.to_i64())))
+            let ns_obj = set_ns_var_root_cli(mut vm, rt, nid, ns_nm)
+            return .Ok(.Some(ns_obj))
         }
     }
     if is_head_sym(vm.heap, items[0], "alias") && items.len() == 3 {
@@ -2091,8 +2241,13 @@ pub fn run_jolt_cli_in_dir(
             match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, expr, "<expr>") {
                 .Ok(val) => {
                     if !val.is_nil() {
-                        let s = jolt.rt.print_read.pr_str_opts(vm.heap, val, rt.print_opts)
-                        write_stdout_line(s)
+                        match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
+                            .Ok(s) => write_stdout_line(s)
+                            .Err(err_v) => {
+                                std.sys.Stdio.eprintln(jolt.rt.print_read.str_val(vm.heap, err_v))
+                                exit_code = 1
+                            }
+                        }
                     }
                 }
                 .Err(d) => {
@@ -2186,8 +2341,13 @@ pub fn run_jolt_cli_in_dir(
                     if !pending.trim().is_empty() {
                         match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, pending, "<repl>") {
                             .Ok(val) => {
-                                let s = jolt.rt.print_read.pr_str_opts(vm.heap, val, rt.print_opts)
-                                write_stdout_line(s)
+                                match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
+                                    .Ok(s) => write_stdout_line(s)
+                                    .Err(err_v) => {
+                                        std.sys.Stdio.eprintln(jolt.rt.print_read.str_val(vm.heap, err_v))
+                                        exit_code = 1
+                                    }
+                                }
                             }
                             .Err(d) => {
                                 std.sys.Stdio.eprintln(format_diag(d))
@@ -2212,8 +2372,10 @@ pub fn run_jolt_cli_in_dir(
                 let form_src = std.mem.take(mut pending)
                 match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, form_src, "<repl>") {
                     .Ok(val) => {
-                        let s = jolt.rt.print_read.pr_str_opts(vm.heap, val, rt.print_opts)
-                        write_stdout_line(s)
+                        match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
+                            .Ok(s) => write_stdout_line(s)
+                            .Err(err_v) => std.sys.Stdio.eprintln(jolt.rt.print_read.str_val(vm.heap, err_v))
+                        }
                     }
                     .Err(d) => {
                         std.sys.Stdio.eprintln(format_diag(d))

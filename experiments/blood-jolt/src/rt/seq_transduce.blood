@@ -513,71 +513,71 @@ priv fn seq_items_with_jvm(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives
     seq_items_pure(vm.heap, v)
 }
 
-// One non-lazy seq step returning `[has_elem, first, rest]` (or `nil` if empty).
-priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+// One non-lazy seq step returning `[first, rest]` (or `nil` if empty), or Err on non-seqable.
+priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let nil_v = jolt.vm.value.JVal.nil()
     if v.is_nil() {
-        return nil_v
+        return .Ok(nil_v)
     }
     if v.is_string() {
         let sid = v.as_string_id()
         let n = jolt.vm.intern.codepoint_len(vm.heap.intern.strings, sid)
-        if n == 0u32 { return nil_v }
+        if n == 0u32 { return .Ok(nil_v) }
         let cp = jolt.vm.intern.nth_codepoint(vm.heap.intern.strings, sid, 0u32) ?? 0u32
         let rest = if n > 1u32 {
             jolt.vm.heap.alloc_obj(mut vm.heap, .StringSeq { str_val: v, idx: 1u32 })
         } else { nil_v }
-        return jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.char_val(cp), rest])
+        return .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.char_val(cp), rest]))
     }
     if !v.is_obj() {
-        return nil_v
+        return .Err("IllegalArgumentException: Don't know how to create ISeq from value")
     }
     let u = v.as_obj_id().to_u64()
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive {
-        return nil_v
+        return .Ok(nil_v)
     }
     match vm.heap.objs[u].obj {
-        .EmptyList { .. } => nil_v
+        .EmptyList { .. } => .Ok(nil_v)
         .List { first, rest, .. } => {
             let nr = if jolt.vm.ops.coll_count(vm.heap, rest) == 0u32 && !is_lazy_unspec(vm.heap, rest) { nil_v } else { rest }
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [first, nr])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [first, nr]))
         }
         .Cons { first, more, .. } => {
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [first, more])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [first, more]))
         }
         .Vector { count, .. } => {
-            if count == 0u32 { return nil_v }
+            if count == 0u32 { return .Ok(nil_v) }
             let f = jolt.vm.ops.vec_nth(vm.heap, v, 0u32).ok() ?? nil_v
             let r = if count > 1u32 { jolt.vm.ops.vec_subvec(mut vm.heap, v, 1u32, count).ok() ?? nil_v } else { nil_v }
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
         }
         .SubVec { start, end, .. } => {
-            if start >= end { return nil_v }
+            if start >= end { return .Ok(nil_v) }
             let f = jolt.vm.ops.vec_nth(vm.heap, v, 0u32).ok() ?? nil_v
             let len = end - start
             let r = if len > 1u32 { jolt.vm.ops.vec_subvec(mut vm.heap, v, 1u32, len).ok() ?? nil_v } else { nil_v }
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
         }
         .MapEntry { key, val } => {
             let rest = jolt.vm.ops.list_from_slice(mut vm.heap, [val])
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [key, rest])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [key, rest]))
         }
         .StringSeq { str_val, idx } => {
-            if !str_val.is_string() { return nil_v }
+            if !str_val.is_string() { return .Ok(nil_v) }
             let sid = str_val.as_string_id()
             let n = jolt.vm.intern.codepoint_len(vm.heap.intern.strings, sid)
-            if idx >= n { return nil_v }
+            if idx >= n { return .Ok(nil_v) }
             let cp = jolt.vm.intern.nth_codepoint(vm.heap.intern.strings, sid, idx) ?? 0u32
             let rest = if idx + 1u32 < n {
                 jolt.vm.heap.alloc_obj(mut vm.heap, .StringSeq { str_val, idx: idx + 1u32 })
             } else { nil_v }
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.char_val(cp), rest])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.char_val(cp), rest]))
         }
         .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, meta } => {
             if is_long {
-                if step_i64 == 0 { return nil_v }
+                if step_i64 == 0 { return .Ok(nil_v) }
                 if (step_i64 > 0 && cur_i64 >= end_i64) || (step_i64 < 0 && cur_i64 <= end_i64) {
-                    return nil_v
+                    return .Ok(nil_v)
                 }
                 let f = jolt.vm.ops.make_long(mut vm.heap, cur_i64)
                 let nxt = cur_i64.wrapping_add(step_i64)
@@ -588,21 +588,20 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
                         start, end, step, is_long: true, cur_i64: nxt, end_i64, step_i64, meta
                     })
                 }
-                return jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r])
+                return .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
             }
-            // Infinite or non-long range: cur stored in `start`, end in `end` (nil = unbounded).
             if !end.is_nil() {
                 let cmp = jolt.vm.ops.compare_vals(vm.heap, start, end).ok() ?? 0
                 let pos_step = (jolt.vm.ops.compare_vals(vm.heap, step, jolt.vm.value.JVal.fixnum(0)).ok() ?? 1) > 0
                 if (pos_step && cmp >= 0) || (!pos_step && cmp <= 0) {
-                    return nil_v
+                    return .Ok(nil_v)
                 }
             }
             let nxt = jolt.vm.ops.add_promote(mut vm.heap, start, step).ok() ?? start
             let r = jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
                 start: nxt, end, step, is_long: false, cur_i64: 0, end_i64: 0, step_i64: 0, meta
             })
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [start, r])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [start, r]))
         }
         .ChunkedSeq { chunk, offset, more, meta } => {
             if offset.to_u64() >= chunk.len() {
@@ -616,31 +615,31 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
                     chunk: move copy, offset: offset + 1u32, more, meta
                 })
             } else { more }
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
         }
         .Queue { front, rear, count, .. } => {
-            if count == 0u32 { return nil_v }
+            if count == 0u32 { return .Ok(nil_v) }
             let f = jolt.vm.ops.queue_peek(vm.heap, v)
             let nr = jolt.vm.ops.queue_pop(mut vm.heap, v).ok() ?? nil_v
             let r = if jolt.vm.ops.coll_count(vm.heap, nr) == 0u32 { nil_v } else { nr }
             let _ = front
             let _ = rear
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
         }
         .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
             let entries = jolt.vm.ops.map_entries(mut vm.heap, v)
-            if entries.is_empty() { return nil_v }
+            if entries.is_empty() { return .Ok(nil_v) }
             let lst = jolt.vm.ops.list_from_slice(mut vm.heap, entries)
             let f = entries[0]
             let r = match vm.heap.objs[lst.as_obj_id().to_u64()].obj {
                 .List { rest, .. } => if jolt.vm.ops.coll_count(vm.heap, rest) == 0u32 { nil_v } else { rest }
                 _ => nil_v
             }
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
         }
         .HashSet { map_val, .. } | .SortedSet { smap_val: map_val, .. } => {
             let raw = jolt.vm.ops.map_entries_raw(vm.heap, map_val)
-            if raw.is_empty() { return nil_v }
+            if raw.is_empty() { return .Ok(nil_v) }
             let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(raw.len())
             for p in raw { items.push(p.0) }
             let lst = jolt.vm.ops.list_from_slice(mut vm.heap, items)
@@ -649,11 +648,11 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
                 .List { rest, .. } => if jolt.vm.ops.coll_count(vm.heap, rest) == 0u32 { nil_v } else { rest }
                 _ => nil_v
             }
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
         }
         .RecordInstance { .. } => {
             let pairs = record_to_entries(mut vm.heap, vm.env, v)
-            if pairs.is_empty() { return nil_v }
+            if pairs.is_empty() { return .Ok(nil_v) }
             let entries: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
             for p in pairs { entries.push(make_map_entry(mut vm.heap, p.0, p.1)) }
             let lst = jolt.vm.ops.list_from_slice(mut vm.heap, entries)
@@ -662,20 +661,28 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
                 .List { rest, .. } => if jolt.vm.ops.coll_count(vm.heap, rest) == 0u32 { nil_v } else { rest }
                 _ => nil_v
             }
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
         }
-        .JvmObj { .. } => {
+        .JvmObj { kind, .. } => {
+            if !((kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY)
+                || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST
+                || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE
+                || kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP
+                || kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_SET)
+            {
+                return .Err("IllegalArgumentException: Don't know how to create ISeq from JVM object")
+            }
             let items = seq_items_with_jvm(mut vm, mut rt, v)
-            if items.is_empty() { return nil_v }
+            if items.is_empty() { return .Ok(nil_v) }
             let lst = jolt.vm.ops.list_from_slice(mut vm.heap, items)
             let f = items[0]
             let r = match vm.heap.objs[lst.as_obj_id().to_u64()].obj {
                 .List { rest, .. } => if jolt.vm.ops.coll_count(vm.heap, rest) == 0u32 { nil_v } else { rest }
                 _ => nil_v
             }
-            jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r])
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
         }
-        _ => nil_v
+        _ => .Err("IllegalArgumentException: Don't know how to create ISeq from value")
     }
 }
 
@@ -698,7 +705,10 @@ pub fn dispatch_seq_host(
 
     if fn_name == "seq-step" {
         let v = if args.is_empty() { nil_v } else { args[0] }
-        return .Some(.Ok(seq_step(mut vm, mut rt, v)))
+        return match seq_step(mut vm, mut rt, v) {
+            .Ok(res) => .Some(.Ok(res))
+            .Err(m) => .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m)))
+        }
     }
     if fn_name == "lazy-extract" {
         if args.is_empty() || !args[0].is_obj() { return .Some(.Ok(nil_v)) }
@@ -820,6 +830,9 @@ pub fn dispatch_seq_host(
     if fn_name == "reduce-kv-entries" {
         if args.is_empty() { return .Some(.Ok(vm.heap.empty_vec_val)) }
         let c = args[0]
+        if c.is_nil() {
+            return .Some(.Ok(vm.heap.empty_vec_val))
+        }
         if is_vector_val(vm.heap, c) {
             let n = jolt.vm.ops.vec_count(vm.heap, c)
             let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n.to_u64())
@@ -841,7 +854,7 @@ pub fn dispatch_seq_host(
             for p in pairs { out.push(jolt.vm.ops.vec_from_slice(mut vm.heap, [p.0, p.1])) }
             return .Some(.Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, out)))
         }
-        return .Some(.Ok(vm.heap.empty_vec_val))
+        return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "IllegalArgumentException: No implementation of method: :kv-reduce of protocol: clojure.core.protocols/IKVReduce")))
     }
     if fn_name == "vec-slice-drop-last" {
         if args.len() != 2 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "vec-slice-drop-last expects 2 args"))) }
@@ -978,9 +991,63 @@ pub fn dispatch_seq_host(
         if args.len() == 1 { return .Some(.Ok(args[0])) }
         let acc = args[0]
         for i in 1..args.len() {
-            match jolt.vm.ops.coll_conj(mut vm.heap, acc, args[i]) {
+            let item = args[i]
+            if is_record_val(vm.heap, acc) {
+                if item.is_nil() { continue }
+                if is_record_val(vm.heap, item) {
+                    let pairs = record_to_entries(mut vm.heap, vm.env, item)
+                    for p in pairs {
+                        match assoc_one_with_record(mut vm, acc, p.0, p.1) {
+                            .Ok(nv) => acc = nv
+                            .Err(e) => return .Some(.Err(e))
+                        }
+                    }
+                    continue
+                }
+                if jolt.vm.ops.is_map_val(vm.heap, item) {
+                    let pairs = jolt.vm.ops.map_entries_raw(vm.heap, item)
+                    for p in pairs {
+                        match assoc_one_with_record(mut vm, acc, p.0, p.1) {
+                            .Ok(nv) => acc = nv
+                            .Err(e) => return .Some(.Err(e))
+                        }
+                    }
+                    continue
+                }
+                if item.is_obj() && (vm.heap.objs[item.as_obj_id().to_u64()].obj is .MapEntry { key, val }) {
+                    match assoc_one_with_record(mut vm, acc, key, val) {
+                        .Ok(nv) => acc = nv
+                        .Err(e) => return .Some(.Err(e))
+                    }
+                    continue
+                }
+                if is_vector_val(vm.heap, item) && jolt.vm.ops.vec_count(vm.heap, item) == 2u32 {
+                    let k = jolt.vm.ops.vec_nth(vm.heap, item, 0u32).ok() ?? nil_v
+                    let v = jolt.vm.ops.vec_nth(vm.heap, item, 1u32).ok() ?? nil_v
+                    match assoc_one_with_record(mut vm, acc, k, v) {
+                        .Ok(nv) => acc = nv
+                        .Err(e) => return .Some(.Err(e))
+                    }
+                    continue
+                }
+                return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "IllegalArgumentException: conj on record requires MapEntry, 2-vector, or map")))
+            }
+            if jolt.vm.ops.is_map_val(vm.heap, acc) && is_record_val(vm.heap, item) {
+                let pairs = record_to_entries(mut vm.heap, vm.env, item)
+                for p in pairs {
+                    match jolt.vm.ops.map_assoc(mut vm.heap, acc, p.0, p.1) {
+                        .Ok(nv) => acc = nv
+                        .Err(m) => return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, m)))
+                    }
+                }
+                continue
+            }
+            match jolt.vm.ops.coll_conj(mut vm.heap, acc, item) {
                 .Ok(nv) => acc = nv
-                .Err(m) => return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, m)))
+                .Err(m) => {
+                    let cid = if m.contains("IllegalArgument") { jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT } else { jolt.vm.var_ns.CLASS_CLASS_CAST }
+                    return .Some(.Err(err_val(mut vm, cid, m)))
+                }
             }
         }
         return .Some(.Ok(acc))
@@ -1282,17 +1349,64 @@ pub fn dispatch_seq_host(
     }
     if fn_name == "merge" {
         if args.is_empty() { return .Some(.Ok(nil_v)) }
+        if args.len() == 1 { return .Some(.Ok(args[0])) }
         let acc = nil_v
         for m in args {
             if m.is_nil() { continue }
-            if acc.is_nil() { acc = vm.heap.empty_map_val }
-            let pairs = if is_record_val(vm.heap, m) {
-                record_to_entries(mut vm.heap, vm.env, m)
-            } else {
-                jolt.vm.ops.map_entries_raw(vm.heap, m)
+            if acc.is_nil() {
+                acc = m
+                continue
             }
-            for p in pairs {
-                acc = jolt.vm.ops.map_assoc(mut vm.heap, acc, p.0, p.1).ok() ?? acc
+            if is_record_val(vm.heap, acc) {
+                if is_record_val(vm.heap, m) {
+                    let pairs = record_to_entries(mut vm.heap, vm.env, m)
+                    for p in pairs {
+                        match assoc_one_with_record(mut vm, acc, p.0, p.1) {
+                            .Ok(nv) => acc = nv
+                            .Err(e) => return .Some(.Err(e))
+                        }
+                    }
+                } else if jolt.vm.ops.is_map_val(vm.heap, m) {
+                    let pairs = jolt.vm.ops.map_entries_raw(vm.heap, m)
+                    for p in pairs {
+                        match assoc_one_with_record(mut vm, acc, p.0, p.1) {
+                            .Ok(nv) => acc = nv
+                            .Err(e) => return .Some(.Err(e))
+                        }
+                    }
+                } else if m.is_obj() && (vm.heap.objs[m.as_obj_id().to_u64()].obj is .MapEntry { key, val }) {
+                    match assoc_one_with_record(mut vm, acc, key, val) {
+                        .Ok(nv) => acc = nv
+                        .Err(e) => return .Some(.Err(e))
+                    }
+                } else if is_vector_val(vm.heap, m) && jolt.vm.ops.vec_count(vm.heap, m) == 2u32 {
+                    let k = jolt.vm.ops.vec_nth(vm.heap, m, 0u32).ok() ?? nil_v
+                    let v = jolt.vm.ops.vec_nth(vm.heap, m, 1u32).ok() ?? nil_v
+                    match assoc_one_with_record(mut vm, acc, k, v) {
+                        .Ok(nv) => acc = nv
+                        .Err(e) => return .Some(.Err(e))
+                    }
+                } else {
+                    return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "IllegalArgumentException: conj on record requires MapEntry, 2-vector, or map")))
+                }
+                continue
+            }
+            if jolt.vm.ops.is_map_val(vm.heap, acc) && is_record_val(vm.heap, m) {
+                let pairs = record_to_entries(mut vm.heap, vm.env, m)
+                for p in pairs {
+                    match jolt.vm.ops.map_assoc(mut vm.heap, acc, p.0, p.1) {
+                        .Ok(nv) => acc = nv
+                        .Err(msg) => return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg)))
+                    }
+                }
+                continue
+            }
+            match jolt.vm.ops.coll_conj(mut vm.heap, acc, m) {
+                .Ok(nv) => acc = nv
+                .Err(msg) => {
+                    let cid = if msg.contains("IllegalArgument") { jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT } else { jolt.vm.var_ns.CLASS_CLASS_CAST }
+                    return .Some(.Err(err_val(mut vm, cid, msg)))
+                }
             }
         }
         return .Some(.Ok(acc))
@@ -1414,14 +1528,36 @@ pub fn dispatch_seq_host(
                 .TransientSet { .. } => jolt.vm.ops.tset_conj(mut vm.heap, c, args[i])
                 .TransientMap { .. } => {
                     let item = args[i]
-                    if item.is_obj() && (vm.heap.objs[item.as_obj_id().to_u64()].obj is .MapEntry { key, val }) {
+                    if item.is_nil() {
+                        .Ok(c)
+                    } else if jolt.vm.ops.is_map_val(vm.heap, item) {
+                        let pairs = jolt.vm.ops.map_entries_raw(vm.heap, item)
+                        let r: Result<jolt.vm.value.JVal, str> = .Ok(c)
+                        for p in pairs {
+                            if jolt.vm.ops.tmap_assoc(mut vm.heap, c, p.0, p.1) is .Err(m) {
+                                r = .Err(m)
+                                break
+                            }
+                        }
+                        move r
+                    } else if is_record_val(vm.heap, item) {
+                        let pairs = record_to_entries(mut vm.heap, vm.env, item)
+                        let r: Result<jolt.vm.value.JVal, str> = .Ok(c)
+                        for p in pairs {
+                            if jolt.vm.ops.tmap_assoc(mut vm.heap, c, p.0, p.1) is .Err(m) {
+                                r = .Err(m)
+                                break
+                            }
+                        }
+                        move r
+                    } else if item.is_obj() && (vm.heap.objs[item.as_obj_id().to_u64()].obj is .MapEntry { key, val }) {
                         jolt.vm.ops.tmap_assoc(mut vm.heap, c, key, val)
                     } else if is_vector_val(vm.heap, item) && jolt.vm.ops.vec_count(vm.heap, item) == 2u32 {
                         let k = jolt.vm.ops.vec_nth(vm.heap, item, 0u32).ok() ?? nil_v
                         let v = jolt.vm.ops.vec_nth(vm.heap, item, 1u32).ok() ?? nil_v
                         jolt.vm.ops.tmap_assoc(mut vm.heap, c, k, v)
                     } else {
-                        .Err("conj! on transient map requires entry or 2-vector")
+                        .Err("IllegalArgumentException: conj! on transient map requires entry, 2-vector, or map")
                     }
                 }
                 _ => .Err("not transient")
@@ -1528,6 +1664,230 @@ pub fn dispatch_seq_host(
         let out: Vec<jolt.vm.value.JVal> = []
         flatten_into(mut vm, mut rt, args[0], mut out)
         return .Some(.Ok(jolt.vm.ops.list_from_slice(mut vm.heap, out)))
+    }
+    if fn_name == "map-entry?" {
+        if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "map-entry? expects 1 arg"))) }
+        let ok = args[0].is_obj() && {
+            let u = args[0].as_obj_id().to_u64()
+            u < vm.heap.objs.len() && vm.heap.objs[u].alive && (vm.heap.objs[u].obj is .MapEntry { .. })
+        }
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if fn_name == "sorted?" {
+        if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "sorted? expects 1 arg"))) }
+        let ok = args[0].is_obj() && {
+            let u = args[0].as_obj_id().to_u64()
+            u < vm.heap.objs.len() && vm.heap.objs[u].alive && (vm.heap.objs[u].obj is .SortedMap { .. } | .SortedSet { .. })
+        }
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if fn_name == "chunked-seq?" {
+        if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chunked-seq? expects 1 arg"))) }
+        let ok = args[0].is_obj() && {
+            let u = args[0].as_obj_id().to_u64()
+            u < vm.heap.objs.len() && vm.heap.objs[u].alive && (vm.heap.objs[u].obj is .ChunkedSeq { .. })
+        }
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if fn_name == "chunk-buffer" {
+        if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chunk-buffer expects capacity"))) }
+        let items_cell = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: vm.heap.empty_vec_val })
+        let cb = jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+            type_id: rt.chunk_buf_type_id
+            fields: [items_cell, args[0]]
+        })
+        return .Some(.Ok(cb))
+    }
+    if fn_name == "chunk-append" {
+        if args.len() != 2 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chunk-append expects buffer and item"))) }
+        if args[0].is_obj() {
+            let u = args[0].as_obj_id().to_u64()
+            if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                let cell_opt: Option<u32> = match vm.heap.objs[u].obj {
+                    .DeftypeInstance { type_id, fields } => {
+                        if type_id == rt.chunk_buf_type_id && !fields.is_empty() && fields[0].is_obj() {
+                            .Some(fields[0].as_obj_id())
+                        } else { .None }
+                    }
+                    _ => .None
+                }
+                if cell_opt is .Some(cid) {
+                    let cu = cid.to_u64()
+                    let cur_v = match vm.heap.objs[cu].obj {
+                        .MutCell { val } => val
+                        _ => vm.heap.empty_vec_val
+                    }
+                    let next_v = jolt.vm.ops.vec_conj(mut vm.heap, cur_v, args[1]).ok() ?? cur_v
+                    vm.heap.objs[cu].obj = .MutCell { val: next_v }
+                    return .Some(.Ok(nil_v))
+                }
+            }
+        }
+        return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "chunk-append requires ChunkBuffer")))
+    }
+    if fn_name == "chunk" {
+        if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chunk expects buffer"))) }
+        if args[0].is_obj() {
+            let u = args[0].as_obj_id().to_u64()
+            if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                let cell_opt: Option<u32> = match vm.heap.objs[u].obj {
+                    .DeftypeInstance { type_id, fields } => {
+                        if type_id == rt.chunk_buf_type_id && !fields.is_empty() && fields[0].is_obj() {
+                            .Some(fields[0].as_obj_id())
+                        } else { .None }
+                    }
+                    _ => .None
+                }
+                if cell_opt is .Some(cid) {
+                    let cu = cid.to_u64()
+                    let cur_v = match vm.heap.objs[cu].obj {
+                        .MutCell { val } => val
+                        _ => vm.heap.empty_vec_val
+                    }
+                    vm.heap.objs[cu].obj = .MutCell { val: vm.heap.empty_vec_val }
+                    return .Some(.Ok(cur_v))
+                }
+            }
+        }
+        return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "chunk requires ChunkBuffer")))
+    }
+    if fn_name == "chunk-cons" {
+        if args.len() != 2 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chunk-cons expects chunk and rest"))) }
+        let items = seq_items_pure(vm.heap, args[0])
+        if items.is_empty() {
+            return .Some(.Ok(args[1]))
+        }
+        let cs = jolt.vm.heap.alloc_obj(mut vm.heap, .ChunkedSeq {
+            chunk: move items
+            offset: 0u32
+            more: args[1]
+            meta: nil_v
+        })
+        return .Some(.Ok(cs))
+    }
+    if fn_name == "chunk-first" {
+        if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chunk-first expects chunked seq"))) }
+        if args[0].is_obj() {
+            let u = args[0].as_obj_id().to_u64()
+            if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                if vm.heap.objs[u].obj is .ChunkedSeq { chunk, offset, .. } {
+                    let out: Vec<jolt.vm.value.JVal> = []
+                    for i in offset.to_u64()..chunk.len() { out.push(chunk[i]) }
+                    return .Some(.Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, out)))
+                }
+            }
+        }
+        return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "chunk-first requires ChunkedSeq")))
+    }
+    if fn_name == "chunk-rest" {
+        if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chunk-rest expects chunked seq"))) }
+        if args[0].is_obj() {
+            let u = args[0].as_obj_id().to_u64()
+            if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                if vm.heap.objs[u].obj is .ChunkedSeq { more, .. } {
+                    return .Some(.Ok(if more.is_nil() { vm.heap.empty_list_val } else { more }))
+                }
+            }
+        }
+        return .Some(.Ok(vm.heap.empty_list_val))
+    }
+    if fn_name == "chunk-next" {
+        if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chunk-next expects chunked seq"))) }
+        if args[0].is_obj() {
+            let u = args[0].as_obj_id().to_u64()
+            if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                if vm.heap.objs[u].obj is .ChunkedSeq { more, .. } {
+                    if more.is_nil() { return .Some(.Ok(nil_v)) }
+                    return .Some(.Ok(jolt.vm.ops.seq_of(mut vm.heap, more)))
+                }
+            }
+        }
+        return .Some(.Ok(nil_v))
+    }
+    if fn_name == "sorted-map-make-cmp" {
+        if args.len() != 2 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "sorted-map-make-cmp expects comparator and entries vec"))) }
+        let raw_items = seq_items_pure(vm.heap, args[1])
+        let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(raw_items.len())
+        for item in raw_items {
+            if is_vector_val(vm.heap, item) && jolt.vm.ops.vec_count(vm.heap, item) >= 2u32 {
+                let k = jolt.vm.ops.vec_nth(vm.heap, item, 0u32).ok() ?? nil_v
+                let v = jolt.vm.ops.vec_nth(vm.heap, item, 1u32).ok() ?? nil_v
+                entries.push((k, v))
+            }
+        }
+        return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SortedMap {
+            comparator: args[0]
+            entries: move entries
+            meta: nil_v
+        })))
+    }
+    if fn_name == "sorted-set-make-cmp" {
+        if args.len() != 2 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "sorted-set-make-cmp expects comparator and keys vec"))) }
+        let raw_items = seq_items_pure(vm.heap, args[1])
+        let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(raw_items.len())
+        for k in raw_items {
+            entries.push((k, k))
+        }
+        let sm = jolt.vm.heap.alloc_obj(mut vm.heap, .SortedMap {
+            comparator: args[0]
+            entries: move entries
+            meta: nil_v
+        })
+        return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SortedSet { smap_val: sm, meta: nil_v })))
+    }
+    if fn_name == "sorted-comparator" {
+        if args.is_empty() || !args[0].is_obj() { return .Some(.Ok(nil_v)) }
+        let u = args[0].as_obj_id().to_u64()
+        if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .Some(.Ok(nil_v)) }
+        return match vm.heap.objs[u].obj {
+            .SortedMap { comparator, .. } => .Some(.Ok(comparator))
+            .SortedSet { smap_val, .. } => {
+                if smap_val.is_obj() {
+                    match vm.heap.objs[smap_val.as_obj_id().to_u64()].obj {
+                        .SortedMap { comparator, .. } => .Some(.Ok(comparator))
+                        _ => .Some(.Ok(nil_v))
+                    }
+                } else { .Some(.Ok(nil_v)) }
+            }
+            _ => .Some(.Ok(nil_v))
+        }
+    }
+    if fn_name == "sorted-entries" {
+        if args.is_empty() || !args[0].is_obj() { return .Some(.Ok(vm.heap.empty_vec_val)) }
+        let u = args[0].as_obj_id().to_u64()
+        if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .Some(.Ok(vm.heap.empty_vec_val)) }
+        return match vm.heap.objs[u].obj {
+            .SortedMap { .. } => {
+                let raw = jolt.vm.ops.map_entries_raw(vm.heap, args[0])
+                let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(raw.len())
+                for p in raw { out.push(make_map_entry(mut vm.heap, p.0, p.1)) }
+                .Some(.Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, out)))
+            }
+            .SortedSet { smap_val, .. } => {
+                let raw = jolt.vm.ops.map_entries_raw(vm.heap, smap_val)
+                let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(raw.len())
+                for p in raw { out.push(p.0) }
+                .Some(.Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, out)))
+            }
+            _ => .Some(.Ok(vm.heap.empty_vec_val))
+        }
+    }
+    if fn_name == "is-sorted-map" {
+        let ok = !args.is_empty() && args[0].is_obj() && {
+            let u = args[0].as_obj_id().to_u64()
+            u < vm.heap.objs.len() && vm.heap.objs[u].alive && (vm.heap.objs[u].obj is .SortedMap { .. })
+        }
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if fn_name == "proto-coll-reduce-fn" {
+        if args.is_empty() { return .Some(.Ok(nil_v)) }
+        let m = jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.core.protocols", "CollReduce", "coll-reduce", args[0])
+        return .Some(.Ok(m ?? nil_v))
+    }
+    if fn_name == "proto-kv-reduce-fn" {
+        if args.is_empty() { return .Some(.Ok(nil_v)) }
+        let m = jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.core.protocols", "IKVReduce", "kv-reduce", args[0])
+        return .Some(.Ok(m ?? nil_v))
     }
     .None
 }
@@ -2037,7 +2397,9 @@ priv fn build_reduce_and_transduce(
     h_vec_conj: u32,
     h_list_from_vec: u32,
     h_set_from_vec: u32,
-    h_rk_entries: u32
+    h_rk_entries: u32,
+    h_proto_coll_reduce: u32,
+    h_proto_kv_reduce: u32
 ) -> (u32, u32, u32, u32, u32) {
     // transduce(xform, f, coll) and transduce(xform, f, init, coll)
     // Declare forward var ids first so reduce <-> transduce can reference each other!
@@ -2134,7 +2496,7 @@ priv fn build_reduce_and_transduce(
     pb_red.patch_jump(jr2_rdone, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     pb_red.patch_jump(jr2_not2, pb_red.pc())
-    // cls == 7 -> check eduction, else fallback to seq/first/next
+    // cls == 7 -> check eduction, then CollReduce protocol, else fallback to seq/first/next
     pb_red.emit_load_fixnum(4u8, 7i16)
     pb_red.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5u8, 3u8, 4u8)
     let jr2_not7 = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
@@ -2151,6 +2513,13 @@ priv fn build_reduce_and_transduce(
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8)
     pb_red.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 3u8)
     pb_red.patch_jump(jr2_not_ed, pb_red.pc())
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_red.emit_call_host(3u16, h_proto_coll_reduce, 1u8)
+    let jr2_no_pr = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 3u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 0u8, 0u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 2u8)
+    pb_red.patch_jump(jr2_no_pr, pb_red.pc())
     pb_red.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, seq_vid.to_u16())
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
     pb_red.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 3u8, 1u8)
@@ -2267,7 +2636,7 @@ priv fn build_reduce_and_transduce(
     pb_red.patch_jump(jr3_rdone, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     pb_red.patch_jump(jr3_not2, pb_red.pc())
-    // cls == 7 -> eduction check + seq/first/next fallback
+    // cls == 7 -> eduction check + CollReduce protocol + seq/first/next fallback
     pb_red.emit_load_fixnum(4u8, 7i16)
     pb_red.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5u8, 3u8, 4u8)
     let jr3_not7 = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
@@ -2285,6 +2654,14 @@ priv fn build_reduce_and_transduce(
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
     pb_red.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 4u8)
     pb_red.patch_jump(jr3_not_ed, pb_red.pc())
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_red.emit_call_host(3u16, h_proto_coll_reduce, 1u8)
+    let jr3_no_pr = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 3u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 0u8, 0u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 1u8, 0u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 3u8)
+    pb_red.patch_jump(jr3_no_pr, pb_red.pc())
     pb_red.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, seq_vid.to_u16())
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
     pb_red.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 3u8, 1u8)
@@ -2375,6 +2752,14 @@ priv fn build_reduce_and_transduce(
     pb_rkv.patch_jump(jrk_vdone, pb_rkv.pc())
     pb_rkv.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     pb_rkv.patch_jump(jrk_not_vec, pb_rkv.pc())
+    pb_rkv.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_rkv.emit_call_host(3u16, h_proto_kv_reduce, 1u8)
+    let jrk_no_p = pb_rkv.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 3u8)
+    pb_rkv.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_rkv.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 0u8, 0u8)
+    pb_rkv.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 1u8, 0u8)
+    pb_rkv.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 3u8)
+    pb_rkv.patch_jump(jrk_no_p, pb_rkv.pc())
     pb_rkv.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
     pb_rkv.emit_call_host(3u16, h_rk_entries, 1u8)
     pb_rkv.emit_abc(jolt.vm.bytecode.OP_COUNT, 4u8, 3u8, 0u8)
@@ -2538,37 +2923,27 @@ priv fn build_reduce_and_transduce(
     pb_set.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 2u8)
     jolt.vm.var_ns.set_var_root(mut vm.env, set_vid, make_proto_closure(mut vm, pb_set.finish(mut vm)))
 
-    // apply(f, ...args, seq): materialize tail seq via vec(seq) then OP_APPLY
+    // apply(f, ...args, seq): preserve lazy tail seq directly for OP_APPLY bounded realization
     let pb_ap = ProtoBuilder.new("apply", "clojure.core", 12u16)
+    let h_make_cons_ap = jolt.vm.eval.HFN_ST_MAKE_CONS
     // 2 args: r0=f, r1=args
     pb_ap.add_arity(2u16, false)
-    pb_ap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, vec_vid.to_u16())
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
     pb_ap.emit_abc(jolt.vm.bytecode.OP_APPLY, 0u8, 0u8, 1u8)
     pb_ap.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     // 3 args: r0=f, r1=a, r2=args
     pb_ap.add_arity(3u16, false)
-    pb_ap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, vec_vid.to_u16())
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 3u8, 1u8)
     pb_ap.emit_abc(jolt.vm.bytecode.OP_APPLY, 0u8, 0u8, 2u8)
     pb_ap.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     // 4 args: r0=f, r1=a, r2=b, r3=args
     pb_ap.add_arity(4u16, false)
-    pb_ap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, vec_vid.to_u16())
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8)
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 4u8, 1u8)
     pb_ap.emit_abc(jolt.vm.bytecode.OP_APPLY, 0u8, 0u8, 3u8)
     pb_ap.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    // 5+ variadic: r0=f, r1=a, r2=b, r3=c, r4=more (list ending in tail seq)
+    // 5+ variadic: r0=f, r1=a, r2=b, r3=c, r4=more (non-empty list ending in tail seq)
     pb_ap.add_arity(4u16, true)
-    // Collect [a, b, c] + flatten last element of more
     pb_ap.emit_load_const(5u8, vm.heap.empty_vec_val)
     pb_ap.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 1u8)
     pb_ap.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 2u8)
     pb_ap.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 3u8)
-    // Walk r4: while next(r4) != nil push first(r4); then concat vec(first(r4))
     let ja_lp = pb_ap.pc()
     pb_ap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, next_vid.to_u16())
     pb_ap.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
@@ -2583,22 +2958,22 @@ priv fn build_reduce_and_transduce(
     pb_ap.patch_jump(ja_last, pb_ap.pc())
     pb_ap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 7u8, first_vid.to_u16())
     pb_ap.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 4u8, 0u8)
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_CALL, 7u8, 7u8, 1u8) // tail seq
-    pb_ap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 8u8, vec_vid.to_u16())
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 7u8, 0u8)
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_CALL, 7u8, 8u8, 1u8)
-    // Append elements of r7 onto r5
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_COUNT, 8u8, 7u8, 0u8)
-    pb_ap.emit_load_fixnum(9u8, 0i16)
+    pb_ap.emit_abc(jolt.vm.bytecode.OP_CALL, 7u8, 7u8, 1u8) // tail seq (kept lazy!)
+    // Build lazy Cons chain backwards from r5 onto r7
+    pb_ap.emit_abc(jolt.vm.bytecode.OP_COUNT, 8u8, 5u8, 0u8)
+    pb_ap.emit_abc(jolt.vm.bytecode.OP_DEC, 8u8, 8u8, 0u8)
     let ja_cp = pb_ap.pc()
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_LT, 10u8, 9u8, 8u8)
-    let ja_cp_done = pb_ap.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 10u8)
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_NTH, 10u8, 7u8, 9u8)
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 10u8)
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_INC, 9u8, 9u8, 0u8)
+    pb_ap.emit_load_fixnum(9u8, 0i16)
+    pb_ap.emit_abc(jolt.vm.bytecode.OP_LT, 10u8, 8u8, 9u8)
+    let ja_cp_done = pb_ap.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 10u8)
+    pb_ap.emit_abc(jolt.vm.bytecode.OP_NTH, 10u8, 5u8, 8u8)
+    pb_ap.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 7u8, 0u8)
+    pb_ap.emit_call_host(9u16, h_make_cons_ap, 2u8)
+    pb_ap.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 9u8, 0u8)
+    pb_ap.emit_abc(jolt.vm.bytecode.OP_DEC, 8u8, 8u8, 0u8)
     pb_ap.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, ja_cp)
     pb_ap.patch_jump(ja_cp_done, pb_ap.pc())
-    pb_ap.emit_abc(jolt.vm.bytecode.OP_MOVE, 1u8, 5u8, 0u8)
+    pb_ap.emit_abc(jolt.vm.bytecode.OP_MOVE, 1u8, 7u8, 0u8)
     pb_ap.emit_abc(jolt.vm.bytecode.OP_APPLY, 0u8, 0u8, 1u8)
     pb_ap.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     let apply_vid = bind_var(mut vm, "clojure.core", "apply", make_proto_closure(mut vm, pb_ap.finish(mut vm)))
@@ -3814,7 +4189,6 @@ priv fn build_lazy_and_xforms(
     let mapcat_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "mapcat")
     let cat_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "cat")
     let ensure_red_hid = reg_st(mut vm, "ensure-reduced")
-    let _ = rest_vid
 
     // ------------------------------------------------------------------------
     // cat (transducer value, NOT factory!): (fn [rf] (fn ([] (rf)) ([res] (rf res)) ([res input] (reduce prf res input))))
@@ -3922,9 +4296,9 @@ priv fn build_lazy_and_xforms(
     pb_map_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 1u8, 1u8) // first(s)
     pb_map_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
     pb_map_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // f(first(s)) -> r4
-    pb_map_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, next_vid.to_u16())
+    pb_map_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
     pb_map_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
-    pb_map_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 1u8, 1u8) // next(s) -> r5
+    pb_map_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 1u8, 1u8) // rest(s) -> r5
     pb_map_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, map_vid.to_u16())
     pb_map_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
     pb_map_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 5u8, 0u8)
@@ -3960,7 +4334,7 @@ priv fn build_lazy_and_xforms(
     pb_mapn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
     pb_mapn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 6u8, 1u8)
     pb_mapn_lz.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 6u8)
-    pb_mapn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, next_vid.to_u16())
+    pb_mapn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, rest_vid.to_u16())
     pb_mapn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
     pb_mapn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 6u8, 1u8)
     pb_mapn_lz.emit_abc(jolt.vm.bytecode.OP_CONJ, 4u8, 4u8, 6u8)
@@ -4064,9 +4438,9 @@ priv fn build_lazy_and_xforms(
     pb_filt_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, first_vid.to_u16())
     pb_filt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
     pb_filt_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 1u8, 1u8) // x -> r3
-    pb_filt_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, next_vid.to_u16())
+    pb_filt_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
     pb_filt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
-    pb_filt_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8) // r0 = next(s)
+    pb_filt_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8) // r0 = rest(s)
     pb_filt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16)
     pb_filt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 3u8, 0u8)
     pb_filt_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 1u8)
@@ -4159,7 +4533,7 @@ priv fn build_lazy_and_xforms(
     pb_kp_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, first_vid.to_u16())
     pb_kp_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
     pb_kp_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 1u8, 1u8)
-    pb_kp_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, next_vid.to_u16())
+    pb_kp_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
     pb_kp_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
     pb_kp_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
     pb_kp_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16)
@@ -4252,9 +4626,9 @@ priv fn build_lazy_and_xforms(
     pb_tk_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
     pb_tk_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
     pb_tk_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8) // first
-    pb_tk_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, next_vid.to_u16())
+    pb_tk_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, rest_vid.to_u16())
     pb_tk_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
-    pb_tk_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8) // next
+    pb_tk_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8) // rest
     pb_tk_lz.emit_abc(jolt.vm.bytecode.OP_DEC, 0u8, 0u8, 0u8)
     pb_tk_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, take_vid.to_u16())
     pb_tk_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 0u8, 0u8)
@@ -4398,7 +4772,7 @@ priv fn build_lazy_and_xforms(
     pb_tw_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 3u8, 0u8)
     pb_tw_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 1u8)
     let jtwl_stop = pb_tw_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 4u8)
-    pb_tw_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, next_vid.to_u16())
+    pb_tw_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
     pb_tw_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
     pb_tw_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 1u8)
     pb_tw_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8) // preserve x across OP_CALL
@@ -4501,109 +4875,132 @@ priv fn build_lazy_and_xforms(
     jolt.vm.var_ns.set_var_root(mut vm.env, drop_while_vid, make_proto_closure(mut vm, pb_dw.finish(mut vm)))
 
     // ------------------------------------------------------------------------
-    // concat(& colls)
+    // concat(& colls): lazy Clojure-exact arities 0, 1, 2, variadic 2
     // ------------------------------------------------------------------------
-    let pb_cc_lz = ProtoBuilder.new("concat-lazy", "clojure.core", 8u16)
-    pb_cc_lz.add_upval(true, 0u16) // cur coll
-    pb_cc_lz.add_upval(true, 1u16) // more colls
-    pb_cc_lz.add_arity(0u16, false)
-    pb_cc_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16)
-    pb_cc_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16)
-    let jcc_lp = pb_cc_lz.pc()
-    pb_cc_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8)
-    let jcc_hit = pb_cc_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 0u8)
-    pb_cc_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
-    let _jcc_end = pb_cc_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_cc_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8)
-    pb_cc_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, next_vid.to_u16())
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
-    pb_cc_lz.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jcc_lp)
-    pb_cc_lz.patch_jump(jcc_hit, pb_cc_lz.pc())
-    pb_cc_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // first
-    pb_cc_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, next_vid.to_u16())
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 2u8, 1u8) // rest
-    let jcc_nomore = pb_cc_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_cc_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, apply_vid.to_u16())
-    pb_cc_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, concat_vid.to_u16())
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 5u8, 0u8)
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
-    pb_cc_lz.emit_call_host(5u16, h_make_cons, 2u8) // cons(rest, more)
-    pb_cc_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8 + 1u8, 5u8, 0u8)
-    // Save r4(first), shift carefully: put r4 in r6? Easier: build cons directly at end
-    let _ = jcc_nomore
-    let _ = pb_cc_lz
-    // Clean rewrite of concat-lazy
-    let pb_cc2 = ProtoBuilder.new("concat-lazy", "clojure.core", 10u16)
-    pb_cc2.add_upval(true, 0u16) // cur
-    pb_cc2.add_upval(true, 1u16) // more
-    pb_cc2.add_arity(0u16, false)
-    pb_cc2.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16)
-    pb_cc2.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16)
-    let jc2_lp = pb_cc2.pc()
-    pb_cc2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8)
-    let jc2_hit = pb_cc2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 0u8)
-    pb_cc2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
-    let jc2_end = pb_cc2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_cc2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8)
-    pb_cc2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, next_vid.to_u16())
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
-    pb_cc2.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jc2_lp)
-    pb_cc2.patch_jump(jc2_hit, pb_cc2.pc())
-    pb_cc2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // r4 = first
-    pb_cc2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, next_vid.to_u16())
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 2u8, 1u8) // r5 = rest of cur
-    // tail = concat(rest, more) -> r5 (using direct 2-arg call? no, cons(rest, more) -> apply concat)
-    let jc2_nm = pb_cc2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 1u8, 0u8)
-    pb_cc2.emit_call_host(6u16, h_make_cons, 2u8) // r6 = (rest . more)
-    pb_cc2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 7u8, apply_vid.to_u16())
-    pb_cc2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 8u8, concat_vid.to_u16())
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 6u8, 0u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 7u8, 2u8)
-    pb_cc2.patch_jump(jc2_nm, pb_cc2.pc())
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 5u8, 0u8)
-    pb_cc2.emit_call_host(6u16, h_make_cons, 2u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_RETURN, 6u8, 0u8, 0u8)
-    pb_cc2.patch_jump(jc2_end, pb_cc2.pc())
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
-    pb_cc2.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    let cc_lz_pid = pb_cc2.finish(mut vm)
+    let cc2_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "concat2")
+    let cccat_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "concat-cat")
 
-    let pb_cc = ProtoBuilder.new("concat", "clojure.core", 6u16)
+    // concat1-lazy: upval 0 = x -> seq(x)
+    let pb_cc1_lz = ProtoBuilder.new("concat1-lazy", "clojure.core", 4u16)
+    pb_cc1_lz.add_upval(true, 0u16)
+    pb_cc1_lz.add_arity(0u16, false)
+    pb_cc1_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 0u8, seq_vid.to_u16())
+    pb_cc1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16)
+    pb_cc1_lz.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 1u8)
+    let cc1_lz_pid = pb_cc1_lz.finish(mut vm)
+
+    // concat2-lazy: upvals 0=x, 1=y -> if (seq x) cons(first, concat2(rest, y)) else y
+    let pb_cc2_lz = ProtoBuilder.new("concat2-lazy", "clojure.core", 8u16)
+    pb_cc2_lz.add_upval(true, 0u16)
+    pb_cc2_lz.add_upval(true, 1u16)
+    pb_cc2_lz.add_arity(0u16, false)
+    pb_cc2_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_cc2_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8) // r0 = seq(x)
+    let jcc2_empty = pb_cc2_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_cc2_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, first_vid.to_u16())
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 1u8, 1u8) // r3 = first(s)
+    pb_cc2_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 1u8) // r4 = rest(s)
+    pb_cc2_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, cc2_vid.to_u16())
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 4u8, 0u8)
+    pb_cc2_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 5u8, 1u16)
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 3u8, 0u8) // save first in r4!
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 5u8, 0u8)
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 1u8, 2u8) // r5 = concat2(rest, y)
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 4u8, 0u8)
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 5u8, 0u8)
+    pb_cc2_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_cc2_lz.patch_jump(jcc2_empty, pb_cc2_lz.pc())
+    pb_cc2_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_cc2_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16)
+    pb_cc2_lz.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 1u8)
+    let cc2_lz_pid = pb_cc2_lz.finish(mut vm)
+
+    let pb_cc2_fn = ProtoBuilder.new("concat2", "__jolt.rt", 5u16)
+    pb_cc2_fn.add_arity(2u16, false)
+    pb_cc2_fn.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, cc2_lz_pid.to_u16())
+    pb_cc2_fn.emit_call_host(2u16, h_make_lazy, 1u8)
+    pb_cc2_fn.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, cc2_vid, make_proto_closure(mut vm, pb_cc2_fn.finish(mut vm)))
+
+    // concat-cat-lazy: upvals 0=xys, 1=zs
+    // Loop over empty xys without recursion to avoid stack blowup on runs of empty colls!
+    let pb_cat_lz = ProtoBuilder.new("concat-cat-lazy", "__jolt.rt", 8u16)
+    pb_cat_lz.add_upval(true, 0u16)
+    pb_cat_lz.add_upval(true, 1u16)
+    pb_cat_lz.add_arity(0u16, false)
+    pb_cat_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16)
+    pb_cat_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16)
+    let jcc_lp = pb_cat_lz.pc()
+    pb_cat_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8)
+    let jcc_hit = pb_cat_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 0u8)
+    pb_cat_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
+    let jcc_end = pb_cat_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    pb_cat_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8)
+    pb_cat_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, rest_vid.to_u16())
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
+    pb_cat_lz.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jcc_lp)
+    pb_cat_lz.patch_jump(jcc_hit, pb_cat_lz.pc())
+    pb_cat_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // first
+    pb_cat_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, rest_vid.to_u16())
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 2u8, 1u8) // rest
+    pb_cat_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, cccat_vid.to_u16())
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 5u8, 0u8)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 4u8, 0u8) // save first in r5
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 2u8, 2u8) // r6 = concat-cat(rest, zs)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 5u8, 0u8)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 6u8, 0u8)
+    pb_cat_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_cat_lz.patch_jump(jcc_end, pb_cat_lz.pc())
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_cat_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let cccat_lz_pid = pb_cat_lz.finish(mut vm)
+
+    let pb_ccat_fn = ProtoBuilder.new("concat-cat", "__jolt.rt", 5u16)
+    pb_ccat_fn.add_arity(2u16, false)
+    pb_ccat_fn.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, cccat_lz_pid.to_u16())
+    pb_ccat_fn.emit_call_host(2u16, h_make_lazy, 1u8)
+    pb_ccat_fn.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, cccat_vid, make_proto_closure(mut vm, pb_ccat_fn.finish(mut vm)))
+
+    let pb_cc = ProtoBuilder.new("concat", "clojure.core", 7u16)
     pb_cc.add_arity(0u16, false)
     pb_cc.emit_load_const(0u8, vm.heap.empty_list_val)
     pb_cc.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     pb_cc.add_arity(1u16, false)
-    pb_cc.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 1u8, 0u8, 0u8)
-    pb_cc.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, cc_lz_pid.to_u16())
-    pb_cc.emit_call_host(2u16, h_make_lazy, 1u8)
-    pb_cc.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
-    pb_cc.add_arity(1u16, true) // r0=c1, r1=more
-    pb_cc.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, cc_lz_pid.to_u16())
-    pb_cc.emit_call_host(2u16, h_make_lazy, 1u8)
-    pb_cc.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    pb_cc.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, cc1_lz_pid.to_u16())
+    pb_cc.emit_call_host(1u16, h_make_lazy, 1u8)
+    pb_cc.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_cc.add_arity(2u16, false)
+    pb_cc.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, cc2_vid.to_u16())
+    pb_cc.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_cc.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_cc.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 2u8)
+    pb_cc.add_arity(2u16, true) // r0=x, r1=y, r2=zs
+    pb_cc.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, cc2_vid.to_u16())
+    pb_cc.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_cc.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_cc.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 3u8, 2u8) // r0 = concat2(x, y)
+    pb_cc.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, cccat_vid.to_u16())
+    pb_cc.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_cc.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_cc.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 2u8)
     jolt.vm.var_ns.set_var_root(mut vm.env, concat_vid, make_proto_closure(mut vm, pb_cc.finish(mut vm)))
 
     // ------------------------------------------------------------------------
@@ -4687,11 +5084,320 @@ priv fn build_lazy_and_xforms(
     pb_ed.emit_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8)
     let _ = bind_var(mut vm, "clojure.core", "eduction", make_proto_closure(mut vm, pb_ed.finish(mut vm)))
 
-    // sequence(coll) / sequence(xform, coll) / sequence(xform, c1, & more)
-    // Eager transducer evaluation into persistent list/seq (C3-safe via into [] xform coll)!
+    // sequence(coll) / sequence(xform, coll) / sequence(xform, c1, c2, & more)
+    // Fully lazy transducer sequence backed by immutable per-batch vector snapshots!
+    let seq_q_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "seq?") ?? 0u32
+    let sq_drain_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "seq-drain")
+    let sq_step_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "seq-step-1")
+    let sq_stepn_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "seq-step-n")
+
+    // seq-rf: 0->[], 1->acc, 2->(buf_cell := conj(buf_cell, item); acc)
+    let pb_sq_rf = ProtoBuilder.new("sequence-rf", "__jolt.rt", 6u16)
+    pb_sq_rf.add_upval(true, 0u16) // buf_cell
+    pb_sq_rf.add_arity(0u16, false)
+    pb_sq_rf.emit_load_const(0u8, vm.heap.empty_vec_val)
+    pb_sq_rf.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_sq_rf.add_arity(1u16, false)
+    pb_sq_rf.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_sq_rf.add_arity(2u16, false) // r0=acc, r1=item
+    pb_sq_rf.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_sq_rf.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 3u8, 2u8, 0u8)
+    pb_sq_rf.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 1u8)
+    pb_sq_rf.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 2u8, 3u8, 0u8)
+    pb_sq_rf.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let sq_rf_pid = pb_sq_rf.finish(mut vm)
+
+    // seq-drain-lazy(buf, idx, tail_lazy) -> Cons(buf[idx], drain(buf, idx+1, tail_lazy))
+    let pb_sq_dr_lz2 = ProtoBuilder.new("seq-drain-lazy", "__jolt.rt", 10u16)
+    pb_sq_dr_lz2.add_upval(true, 0u16)
+    pb_sq_dr_lz2.add_upval(true, 1u16)
+    pb_sq_dr_lz2.add_upval(true, 2u16)
+    pb_sq_dr_lz2.add_arity(0u16, false)
+    pb_sq_dr_lz2.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16)
+    pb_sq_dr_lz2.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16)
+    pb_sq_dr_lz2.emit_abc(jolt.vm.bytecode.OP_COUNT, 2u8, 0u8, 0u8)
+    pb_sq_dr_lz2.emit_abc(jolt.vm.bytecode.OP_LT, 3u8, 1u8, 2u8)
+    let jdr2_end = pb_sq_dr_lz2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
+    pb_sq_dr_lz2.emit_abc(jolt.vm.bytecode.OP_NTH, 4u8, 0u8, 1u8)
+    pb_sq_dr_lz2.emit_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8)
+    pb_sq_dr_lz2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, sq_drain_vid.to_u16())
+    pb_sq_dr_lz2.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8)
+    pb_sq_dr_lz2.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
+    pb_sq_dr_lz2.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 8u8, 2u16)
+    pb_sq_dr_lz2.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 5u8, 3u8)
+    pb_sq_dr_lz2.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
+    pb_sq_dr_lz2.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 5u8, 0u8)
+    pb_sq_dr_lz2.emit_call_host(6u16, h_make_cons, 2u8)
+    pb_sq_dr_lz2.emit_abc(jolt.vm.bytecode.OP_RETURN, 6u8, 0u8, 0u8)
+    pb_sq_dr_lz2.patch_jump(jdr2_end, pb_sq_dr_lz2.pc())
+    pb_sq_dr_lz2.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 2u16)
+    pb_sq_dr_lz2.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let sq_dr_lz_pid = pb_sq_dr_lz2.finish(mut vm)
+
+    let pb_sq_dr = ProtoBuilder.new("seq-drain", "__jolt.rt", 6u16)
+    pb_sq_dr.add_arity(3u16, false) // r0=buf, r1=idx, r2=tail_lazy
+    pb_sq_dr.emit_abc(jolt.vm.bytecode.OP_COUNT, 3u8, 0u8, 0u8)
+    pb_sq_dr.emit_abc(jolt.vm.bytecode.OP_LT, 3u8, 1u8, 3u8)
+    let jdrf_empty = pb_sq_dr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
+    pb_sq_dr.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, sq_dr_lz_pid.to_u16())
+    pb_sq_dr.emit_call_host(3u16, h_make_lazy, 1u8)
+    pb_sq_dr.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    pb_sq_dr.patch_jump(jdrf_empty, pb_sq_dr.pc())
+    pb_sq_dr.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, sq_drain_vid, make_proto_closure(mut vm, pb_sq_dr.finish(mut vm)))
+
+    // seq-step-1-lazy: upvals 0=xrf, 1=buf_cell, 2=src_cell, 3=done_cell
+    let pb_sq_s1_lz = ProtoBuilder.new("seq-step-1-lazy", "__jolt.rt", 12u16)
+    pb_sq_s1_lz.add_upval(true, 0u16)
+    pb_sq_s1_lz.add_upval(true, 1u16)
+    pb_sq_s1_lz.add_upval(true, 2u16)
+    pb_sq_s1_lz.add_upval(true, 3u16)
+    pb_sq_s1_lz.add_arity(0u16, false)
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 3u16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 1u8, 0u8, 0u8)
+    let jsq1_done0 = pb_sq_s1_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 1u8)
+    let jsq1_lp = pb_sq_s1_lz.pc()
+    // Reset buf_cell = []
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 1u16)
+    pb_sq_s1_lz.emit_load_const(1u8, vm.heap.empty_vec_val)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 1u8, 0u8)
+    // s = seq(load(src_cell))
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 2u16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 1u8, 0u8, 0u8)
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
+    let jsq1_eof = pb_sq_s1_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    // x = first(s); store(src_cell, rest(s))
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // r4 = x
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, rest_vid.to_u16())
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 2u8, 1u8) // r5 = rest(s)
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 2u16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 5u8, 0u8)
+    // res = xrf(nil, x)
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 3u8, 0u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 2u8, 2u8) // r5 = res
+    // if reduced?(res)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_sq_s1_lz.emit_call_host(6u16, h_is_reduced, 1u8)
+    let jsq1_notred = pb_sq_s1_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6u8)
+    // done = true; xrf(unreduced(res)); flush buf
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 3u16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 1u8, 0u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 1u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_sq_s1_lz.emit_call_host(6u16, h_unreduced, 1u8)
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 6u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8)
+    let jsq1_flush1 = pb_sq_s1_lz.emit_jump(jolt.vm.bytecode.OP_JUMP, 0u8)
+    pb_sq_s1_lz.patch_jump(jsq1_notred, pb_sq_s1_lz.pc())
+    // buf = load(buf_cell); if count(buf) == 0 loop
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 1u16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 2u8, 0u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_COUNT, 3u8, 2u8, 0u8)
+    pb_sq_s1_lz.emit_load_fixnum(4u8, 0i16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_EQ, 3u8, 3u8, 4u8)
+    pb_sq_s1_lz.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3u8, jsq1_lp)
+    pb_sq_s1_lz.emit_load_const(3u8, vm.heap.empty_vec_val)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 3u8, 0u8)
+    // tail = seq-step-1(xrf, buf_cell, src_cell, done_cell)
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, sq_step_vid.to_u16())
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 4u8, 0u16)
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 5u8, 1u16)
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 6u8, 2u16)
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 7u8, 3u16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 4u8) // r3 = tail_lazy
+    // return Cons(buf[0], seq-drain(buf, 1, tail_lazy))
+    pb_sq_s1_lz.emit_load_fixnum(4u8, 0i16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_NTH, 4u8, 2u8, 4u8) // head
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, sq_drain_vid.to_u16())
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
+    pb_sq_s1_lz.emit_load_fixnum(7u8, 1i16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 3u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 5u8, 3u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 5u8, 0u8)
+    pb_sq_s1_lz.emit_call_host(6u16, h_make_cons, 2u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 6u8, 0u8, 0u8)
+    // EOF: done = true; xrf(nil); flush buf
+    pb_sq_s1_lz.patch_jump(jsq1_eof, pb_sq_s1_lz.pc())
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 3u16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 1u8, 0u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 1u8, 0u8)
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 3u8, 0u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8)
+    pb_sq_s1_lz.patch_jump(jsq1_flush1, pb_sq_s1_lz.pc())
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 1u16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 2u8, 0u8, 0u8)
+    pb_sq_s1_lz.emit_load_const(3u8, vm.heap.empty_vec_val)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 3u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_COUNT, 3u8, 2u8, 0u8)
+    pb_sq_s1_lz.emit_load_fixnum(4u8, 0i16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_LT, 3u8, 4u8, 3u8)
+    let jsq1_empty_eof = pb_sq_s1_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_NTH, 4u8, 2u8, 4u8)
+    pb_sq_s1_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, sq_drain_vid.to_u16())
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
+    pb_sq_s1_lz.emit_load_fixnum(7u8, 1i16)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 8u8, 0u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 5u8, 3u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 5u8, 0u8)
+    pb_sq_s1_lz.emit_call_host(6u16, h_make_cons, 2u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 6u8, 0u8, 0u8)
+    pb_sq_s1_lz.patch_jump(jsq1_done0, pb_sq_s1_lz.pc())
+    pb_sq_s1_lz.patch_jump(jsq1_empty_eof, pb_sq_s1_lz.pc())
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_sq_s1_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let sq_s1_lz_pid = pb_sq_s1_lz.finish(mut vm)
+
+    let pb_sq_s1 = ProtoBuilder.new("seq-step-1", "__jolt.rt", 7u16)
+    pb_sq_s1.add_arity(4u16, false)
+    pb_sq_s1.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 5u8, sq_s1_lz_pid.to_u16())
+    pb_sq_s1.emit_call_host(4u16, h_make_lazy, 1u8)
+    pb_sq_s1.emit_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, sq_step_vid, make_proto_closure(mut vm, pb_sq_s1.finish(mut vm)))
+
+    // seq-step-n-lazy: upvals 0=xrf, 1=buf_cell, 2=srcs_cell, 3=done_cell
+    let pb_sq_sn_lz = ProtoBuilder.new("seq-step-n-lazy", "__jolt.rt", 14u16)
+    pb_sq_sn_lz.add_upval(true, 0u16)
+    pb_sq_sn_lz.add_upval(true, 1u16)
+    pb_sq_sn_lz.add_upval(true, 2u16)
+    pb_sq_sn_lz.add_upval(true, 3u16)
+    pb_sq_sn_lz.add_arity(0u16, false)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 3u16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 1u8, 0u8, 0u8)
+    let jsqn_done0 = pb_sq_sn_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 1u8)
+    let jsqn_lp = pb_sq_sn_lz.pc()
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 1u16)
+    pb_sq_sn_lz.emit_load_const(1u8, vm.heap.empty_vec_val)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 1u8, 0u8)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 2u16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 0u8, 0u8, 0u8) // srcs vec
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_COUNT, 1u8, 0u8, 0u8)
+    pb_sq_sn_lz.emit_load_fixnum(2u8, 0i16) // i
+    pb_sq_sn_lz.emit_load_const(3u8, vm.heap.empty_vec_val) // firsts
+    pb_sq_sn_lz.emit_load_const(4u8, vm.heap.empty_vec_val) // rests
+    let jsqn_c = pb_sq_sn_lz.pc()
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LT, 5u8, 2u8, 1u8)
+    let jsqn_ready = pb_sq_sn_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_NTH, 5u8, 0u8, 2u8)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, seq_vid.to_u16())
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 6u8, 1u8)
+    let jsqn_eof = pb_sq_sn_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 5u8)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, first_vid.to_u16())
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 6u8, 1u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 6u8)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, rest_vid.to_u16())
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 6u8, 1u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_CONJ, 4u8, 4u8, 6u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_INC, 2u8, 2u8, 0u8)
+    pb_sq_sn_lz.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jsqn_c)
+    pb_sq_sn_lz.patch_jump(jsqn_ready, pb_sq_sn_lz.pc())
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 2u16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 4u8, 0u8)
+    // res = apply(xrf, nil, firsts)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, apply_vid.to_u16())
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 6u8, 0u16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 7u8, 0u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 3u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 5u8, 3u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_sq_sn_lz.emit_call_host(6u16, h_is_reduced, 1u8)
+    let jsqn_notred = pb_sq_sn_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6u8)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 3u16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 1u8, 0u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 1u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_sq_sn_lz.emit_call_host(6u16, h_unreduced, 1u8)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 6u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8)
+    let jsqn_flush1 = pb_sq_sn_lz.emit_jump(jolt.vm.bytecode.OP_JUMP, 0u8)
+    pb_sq_sn_lz.patch_jump(jsqn_notred, pb_sq_sn_lz.pc())
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 1u16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 2u8, 0u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_COUNT, 3u8, 2u8, 0u8)
+    pb_sq_sn_lz.emit_load_fixnum(4u8, 0i16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_EQ, 3u8, 3u8, 4u8)
+    pb_sq_sn_lz.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3u8, jsqn_lp)
+    pb_sq_sn_lz.emit_load_const(3u8, vm.heap.empty_vec_val)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 3u8, 0u8)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, sq_stepn_vid.to_u16())
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 4u8, 0u16)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 5u8, 1u16)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 6u8, 2u16)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 7u8, 3u16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 4u8)
+    pb_sq_sn_lz.emit_load_fixnum(4u8, 0i16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_NTH, 4u8, 2u8, 4u8)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, sq_drain_vid.to_u16())
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
+    pb_sq_sn_lz.emit_load_fixnum(7u8, 1i16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 3u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 5u8, 3u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 5u8, 0u8)
+    pb_sq_sn_lz.emit_call_host(6u16, h_make_cons, 2u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 6u8, 0u8, 0u8)
+    pb_sq_sn_lz.patch_jump(jsqn_eof, pb_sq_sn_lz.pc())
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 3u16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 1u8, 0u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 1u8, 0u8)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 3u8, 0u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8)
+    pb_sq_sn_lz.patch_jump(jsqn_flush1, pb_sq_sn_lz.pc())
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 1u16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 2u8, 0u8, 0u8)
+    pb_sq_sn_lz.emit_load_const(3u8, vm.heap.empty_vec_val)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 3u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_COUNT, 3u8, 2u8, 0u8)
+    pb_sq_sn_lz.emit_load_fixnum(4u8, 0i16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LT, 3u8, 4u8, 3u8)
+    let jsqn_empty_eof = pb_sq_sn_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_NTH, 4u8, 2u8, 4u8)
+    pb_sq_sn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, sq_drain_vid.to_u16())
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
+    pb_sq_sn_lz.emit_load_fixnum(7u8, 1i16)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 8u8, 0u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 5u8, 3u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 5u8, 0u8)
+    pb_sq_sn_lz.emit_call_host(6u16, h_make_cons, 2u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 6u8, 0u8, 0u8)
+    pb_sq_sn_lz.patch_jump(jsqn_done0, pb_sq_sn_lz.pc())
+    pb_sq_sn_lz.patch_jump(jsqn_empty_eof, pb_sq_sn_lz.pc())
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_sq_sn_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let sq_sn_lz_pid = pb_sq_sn_lz.finish(mut vm)
+
+    let pb_sq_sn = ProtoBuilder.new("seq-step-n", "__jolt.rt", 7u16)
+    pb_sq_sn.add_arity(4u16, false)
+    pb_sq_sn.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 5u8, sq_sn_lz_pid.to_u16())
+    pb_sq_sn.emit_call_host(4u16, h_make_lazy, 1u8)
+    pb_sq_sn.emit_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, sq_stepn_vid, make_proto_closure(mut vm, pb_sq_sn.finish(mut vm)))
+
     let list_from_vec_hid = reg_st(mut vm, "list-from-vec")
-    let pb_seqfn = ProtoBuilder.new("sequence", "clojure.core", 8u16)
+    let pb_seqfn = ProtoBuilder.new("sequence", "clojure.core", 12u16)
+    // arity 1: if (seq? coll) coll else (or (seq coll) ())
     pb_seqfn.add_arity(1u16, false)
+    pb_seqfn.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_q_vid.to_u16())
+    pb_seqfn.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_seqfn.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 1u8, 1u8)
+    let jsf_is_seq = pb_seqfn.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 1u8)
+    pb_seqfn.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_seqfn.patch_jump(jsf_is_seq, pb_seqfn.pc())
     pb_seqfn.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
     pb_seqfn.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
     pb_seqfn.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
@@ -4699,16 +5405,80 @@ priv fn build_lazy_and_xforms(
     pb_seqfn.emit_load_const(0u8, vm.heap.empty_list_val)
     pb_seqfn.patch_jump(jsf_nil, pb_seqfn.pc())
     pb_seqfn.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    pb_seqfn.add_arity(2u16, false) // r0=xform, r1=coll -> (into [] xform coll) as list
-    pb_seqfn.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, into_vid.to_u16())
-    pb_seqfn.emit_load_const(3u8, vm.heap.empty_vec_val)
-    pb_seqfn.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
-    pb_seqfn.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_seqfn.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 3u8)
-    pb_seqfn.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
-    pb_seqfn.emit_call_host(3u16, list_from_vec_hid, 1u8)
-    pb_seqfn.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
-    let _ = bind_var(mut vm, "clojure.core", "sequence", make_proto_closure(mut vm, pb_seqfn.finish(mut vm)))
+    // arity 2: r0=xform, r1=coll -> lazy seq-step-1!
+    pb_seqfn.add_arity(2u16, false)
+    pb_seqfn.emit_load_const(2u8, vm.heap.empty_vec_val)
+    pb_seqfn.emit_abc(jolt.vm.bytecode.OP_MAKE_MUT_CELL, 2u8, 2u8, 0u8) // r2 = buf_cell
+    pb_seqfn.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 2u8, 0u8) // keep buf_cell in r3 for closure
+    // Wait: sq_rf captures parent r0? Rebuild sq_rf upval index? Simpler: save buf_cell in r0 after calling xform? No, r2 is fine if sq_rf upval is 2!
+    let _ = list_from_vec_hid
+    let _ = pb_seqfn
+    // Clean sequence using r0 for buf_cell copy when making sq_rf (or separate proto with upval index 0)
+    let pb_seqfn2 = ProtoBuilder.new("sequence", "clojure.core", 12u16)
+    pb_seqfn2.add_arity(1u16, false)
+    pb_seqfn2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_q_vid.to_u16())
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 1u8, 1u8)
+    let jsf2_is = pb_seqfn2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 1u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_seqfn2.patch_jump(jsf2_is, pb_seqfn2.pc())
+    pb_seqfn2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    let jsf2_nil = pb_seqfn2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 0u8)
+    pb_seqfn2.emit_load_const(0u8, vm.heap.empty_list_val)
+    pb_seqfn2.patch_jump(jsf2_nil, pb_seqfn2.pc())
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    // arity 2: r0=xform, r1=coll -> move xform to r2, put buf_cell in r0 so sq_rf_pid captures r0!
+    pb_seqfn2.add_arity(2u16, false)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8) // xform
+    pb_seqfn2.emit_load_const(0u8, vm.heap.empty_vec_val)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MAKE_MUT_CELL, 0u8, 0u8, 0u8) // r0 = buf_cell
+    pb_seqfn2.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, sq_rf_pid.to_u16()) // captures r0
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // r4 = xrf = xform(rf)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MAKE_MUT_CELL, 5u8, 1u8, 0u8) // src_cell
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 6u8, 0u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MAKE_MUT_CELL, 6u8, 6u8, 0u8) // done_cell
+    pb_seqfn2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 7u8, sq_step_vid.to_u16())
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 4u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 0u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 5u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 6u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 7u8, 4u8)
+    // arity 2+: r0=xform, r1=c1, r2=more (c2, ...)
+    pb_seqfn2.add_arity(2u16, true)
+    pb_seqfn2.emit_load_const(3u8, vm.heap.empty_vec_val)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 1u8)
+    pb_seqfn2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, seq_vid.to_u16())
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 4u8, 1u8)
+    let jsqn_col = pb_seqfn2.pc()
+    let jsqn_cd = pb_seqfn2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2u8)
+    pb_seqfn2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, first_vid.to_u16())
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 4u8, 1u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 4u8)
+    pb_seqfn2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, next_vid.to_u16())
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 4u8, 1u8)
+    pb_seqfn2.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jsqn_col)
+    pb_seqfn2.patch_jump(jsqn_cd, pb_seqfn2.pc())
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8) // save srcs vec in r5
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8) // xform
+    pb_seqfn2.emit_load_const(0u8, vm.heap.empty_vec_val)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MAKE_MUT_CELL, 0u8, 0u8, 0u8) // r0 = buf_cell
+    pb_seqfn2.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, sq_rf_pid.to_u16()) // arg0 in r3!
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // r4 = xrf
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MAKE_MUT_CELL, 5u8, 5u8, 0u8) // srcs_cell
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 6u8, 0u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MAKE_MUT_CELL, 6u8, 6u8, 0u8) // done_cell
+    pb_seqfn2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 7u8, sq_stepn_vid.to_u16())
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 4u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 0u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 5u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 6u8, 0u8)
+    pb_seqfn2.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 7u8, 4u8)
+    let _ = bind_var(mut vm, "clojure.core", "sequence", make_proto_closure(mut vm, pb_seqfn2.finish(mut vm)))
 
     // ------------------------------------------------------------------------
     // Remaining lazy seqs & transducers:
@@ -4717,7 +5487,7 @@ priv fn build_lazy_and_xforms(
     //   repeatedly, cycle, take-nth, map-indexed, keep-indexed
     // ------------------------------------------------------------------------
     build_more_seq_xforms(
-        mut vm, seq_vid, first_vid, next_vid, apply_vid, into_vid, vec_vid,
+        mut vm, seq_vid, first_vid, next_vid, rest_vid, apply_vid, into_vid, vec_vid,
         h_make_lazy, h_make_cons, h_is_reduced, h_reduced, h_unreduced, nil_v
     )
 }
@@ -4727,6 +5497,7 @@ priv fn build_more_seq_xforms(
     seq_vid: u32,
     first_vid: u32,
     next_vid: u32,
+    rest_vid: u32,
     apply_vid: u32,
     into_vid: u32,
     vec_vid: u32,
@@ -4796,7 +5567,7 @@ priv fn build_more_seq_xforms(
     pb_di_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
     pb_di_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
     pb_di_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // x
-    pb_di_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, next_vid.to_u16())
+    pb_di_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, rest_vid.to_u16())
     pb_di_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
     pb_di_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8) // rest
     pb_di_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, contains_vid.to_u16())
@@ -4886,7 +5657,7 @@ priv fn build_more_seq_xforms(
     pb_dd_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
     pb_dd_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
     pb_dd_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8)
-    pb_dd_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, next_vid.to_u16())
+    pb_dd_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, rest_vid.to_u16())
     pb_dd_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
     pb_dd_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8)
     pb_dd_lz.emit_abc(jolt.vm.bytecode.OP_EQ, 5u8, 1u8, 4u8)
@@ -4970,42 +5741,132 @@ priv fn build_more_seq_xforms(
     pb_ip_xf.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     let ip_xf_pid = pb_ip_xf.finish(mut vm)
 
-    let pb_ip = ProtoBuilder.new("interpose", "clojure.core", 9u16)
+    // Shared lazy helper vars for nthrest / take-vec
+    let nthrest_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "nthrest")
+    let pb_nr = ProtoBuilder.new("nthrest", "clojure.core", 7u16)
+    pb_nr.add_arity(2u16, false) // r0=coll, r1=n
+    let jnr_lp = pb_nr.pc()
+    pb_nr.emit_load_fixnum(2u8, 0i16)
+    pb_nr.emit_abc(jolt.vm.bytecode.OP_LT, 2u8, 2u8, 1u8)
+    let jnr_done = pb_nr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8)
+    pb_nr.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, seq_vid.to_u16())
+    pb_nr.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_nr.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8)
+    let jnr_empty = pb_nr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 3u8)
+    pb_nr.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, rest_vid.to_u16())
+    pb_nr.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8)
+    pb_nr.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 4u8, 1u8)
+    pb_nr.emit_abc(jolt.vm.bytecode.OP_DEC, 1u8, 1u8, 0u8)
+    pb_nr.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jnr_lp)
+    pb_nr.patch_jump(jnr_empty, pb_nr.pc())
+    pb_nr.emit_load_const(0u8, vm.heap.empty_list_val)
+    pb_nr.patch_jump(jnr_done, pb_nr.pc())
+    pb_nr.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, nthrest_vid, make_proto_closure(mut vm, pb_nr.finish(mut vm)))
+
+    let take_vec_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "take-vec")
+    let pb_tv = ProtoBuilder.new("take-vec", "__jolt.rt", 8u16)
+    pb_tv.add_arity(2u16, false) // r0=n, r1=coll -> vec of up to n items
+    pb_tv.emit_load_const(2u8, vm.heap.empty_vec_val)
+    let jtv_lp = pb_tv.pc()
+    pb_tv.emit_load_fixnum(3u8, 0i16)
+    pb_tv.emit_abc(jolt.vm.bytecode.OP_LT, 3u8, 3u8, 0u8)
+    let jtv_d = pb_tv.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
+    pb_tv.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, seq_vid.to_u16())
+    pb_tv.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_tv.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 3u8, 1u8)
+    let jtv_e = pb_tv.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    pb_tv.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, first_vid.to_u16())
+    pb_tv.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_tv.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8)
+    pb_tv.emit_abc(jolt.vm.bytecode.OP_CONJ, 2u8, 2u8, 3u8)
+    pb_tv.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, rest_vid.to_u16())
+    pb_tv.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_tv.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 3u8, 1u8)
+    pb_tv.emit_abc(jolt.vm.bytecode.OP_DEC, 0u8, 0u8, 0u8)
+    pb_tv.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jtv_lp)
+    pb_tv.patch_jump(jtv_d, pb_tv.pc())
+    pb_tv.patch_jump(jtv_e, pb_tv.pc())
+    pb_tv.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, take_vec_vid, make_proto_closure(mut vm, pb_tv.finish(mut vm)))
+
+    let lfv = reg_st(mut vm, "list-from-vec")
+
+    // Lazy interpose(sep, coll): head + prepend-all(sep, rest)
+    let prep_all_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "prepend-all")
+    let pb_pa_lz = ProtoBuilder.new("prepend-all-lazy", "__jolt.rt", 8u16)
+    pb_pa_lz.add_upval(true, 0u16) // sep
+    pb_pa_lz.add_upval(true, 1u16) // coll
+    pb_pa_lz.add_arity(0u16, false)
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    let jpal_e = pb_pa_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, first_vid.to_u16())
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 1u8, 1u8) // x
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 1u8) // rest
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, prep_all_vid.to_u16())
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8) // save x in r5
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8) // tail
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 5u8, 0u8)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_pa_lz.emit_call_host(1u16, h_make_cons, 2u8) // cons(x, tail)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_pa_lz.emit_call_host(1u16, h_make_cons, 2u8) // cons(sep, cons(x, tail))
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_pa_lz.patch_jump(jpal_e, pb_pa_lz.pc())
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let pa_lz_pid = pb_pa_lz.finish(mut vm)
+    let pb_pa_fn = ProtoBuilder.new("prepend-all", "__jolt.rt", 5u16)
+    pb_pa_fn.add_arity(2u16, false)
+    pb_pa_fn.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, pa_lz_pid.to_u16())
+    pb_pa_fn.emit_call_host(2u16, h_make_lazy, 1u8)
+    pb_pa_fn.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, prep_all_vid, make_proto_closure(mut vm, pb_pa_fn.finish(mut vm)))
+
+    let pb_ip_lz = ProtoBuilder.new("interpose-lazy", "clojure.core", 8u16)
+    pb_ip_lz.add_upval(true, 0u16)
+    pb_ip_lz.add_upval(true, 1u16)
+    pb_ip_lz.add_arity(0u16, false)
+    pb_ip_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_ip_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16)
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    let jip_e = pb_ip_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_ip_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, first_vid.to_u16())
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 1u8, 1u8)
+    pb_ip_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 1u8)
+    pb_ip_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, prep_all_vid.to_u16())
+    pb_ip_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8)
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8)
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 5u8, 0u8)
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_ip_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_ip_lz.patch_jump(jip_e, pb_ip_lz.pc())
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let ip_lz_pid = pb_ip_lz.finish(mut vm)
+
+    let pb_ip = ProtoBuilder.new("interpose", "clojure.core", 5u16)
     pb_ip.add_arity(1u16, false)
     pb_ip.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, ip_xf_pid.to_u16())
     pb_ip.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
-    pb_ip.add_arity(2u16, false) // r0=sep, r1=coll (eager persistent vec -> list)
-    pb_ip.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
-    let jip_e = pb_ip.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_ip.emit_load_const(2u8, vm.heap.empty_vec_val)
-    pb_ip.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, first_vid.to_u16())
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8)
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_CONJ, 2u8, 2u8, 3u8)
-    pb_ip.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, next_vid.to_u16())
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 3u8, 1u8)
-    let jip_lp = pb_ip.pc()
-    let jip_d = pb_ip.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_CONJ, 2u8, 2u8, 0u8)
-    pb_ip.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, first_vid.to_u16())
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8)
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_CONJ, 2u8, 2u8, 3u8)
-    pb_ip.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, next_vid.to_u16())
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 3u8, 1u8)
-    pb_ip.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jip_lp)
-    pb_ip.patch_jump(jip_d, pb_ip.pc())
-    let lfv = reg_st(mut vm, "list-from-vec")
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
-    pb_ip.emit_call_host(3u16, lfv, 1u8)
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
-    pb_ip.patch_jump(jip_e, pb_ip.pc())
-    pb_ip.emit_load_const(0u8, vm.heap.empty_list_val)
-    pb_ip.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_ip.add_arity(2u16, false)
+    pb_ip.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, ip_lz_pid.to_u16())
+    pb_ip.emit_call_host(2u16, h_make_lazy, 1u8)
+    pb_ip.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     jolt.vm.var_ns.set_var_root(mut vm.env, interpose_vid, make_proto_closure(mut vm, pb_ip.finish(mut vm)))
 
     // 4. partition-all(n) [xform] / partition-all(n, coll) / partition-all(n, step, coll)
@@ -5064,8 +5925,40 @@ priv fn build_more_seq_xforms(
     pb_pa_xf.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     let pa_xf_pid = pb_pa_xf.finish(mut vm)
 
-    // partition-all(n, step, coll) helper
-    let pb_pa = ProtoBuilder.new("partition-all", "clojure.core", 12u16)
+    // Lazy partition-all(n, step, coll)
+    let pb_pa_lz = ProtoBuilder.new("partition-all-lazy", "clojure.core", 10u16)
+    pb_pa_lz.add_upval(true, 0u16) // n
+    pb_pa_lz.add_upval(true, 1u16) // step
+    pb_pa_lz.add_upval(true, 2u16) // coll
+    pb_pa_lz.add_arity(0u16, false)
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 2u16)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8) // r0 = s
+    let jpal_e = pb_pa_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, take_vec_vid.to_u16())
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8) // r4 = seg vec
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 4u8, 0u8)
+    pb_pa_lz.emit_call_host(5u16, lfv, 1u8) // r5 = seg list
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, nthrest_vid.to_u16())
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 1u16)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8) // r4 = nthrest(s, step)
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, pa_vid.to_u16())
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 1u16)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 3u8) // r4 = tail
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 5u8, 0u8)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_pa_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_pa_lz.patch_jump(jpal_e, pb_pa_lz.pc())
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let pa_lz_pid = pb_pa_lz.finish(mut vm)
+
+    let pb_pa = ProtoBuilder.new("partition-all", "clojure.core", 6u16)
     pb_pa.add_arity(1u16, false)
     pb_pa.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, pa_xf_pid.to_u16())
     pb_pa.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
@@ -5073,77 +5966,105 @@ priv fn build_more_seq_xforms(
     pb_pa.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 1u8, 0u8)
     pb_pa.emit_abc(jolt.vm.bytecode.OP_MOVE, 1u8, 0u8, 0u8)
     pb_pa.add_arity(3u16, false) // r0=n, r1=step, r2=coll
-    pb_pa.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, vec_vid.to_u16())
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 3u8, 1u8) // r2 = vec
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_COUNT, 3u8, 2u8, 0u8) // len
-    pb_pa.emit_load_fixnum(4u8, 0i16) // i = 0
-    pb_pa.emit_load_const(5u8, vm.heap.empty_vec_val) // out
-    let jpal_o = pb_pa.pc()
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_LT, 6u8, 4u8, 3u8)
-    let jpal_d = pb_pa.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6u8)
-    pb_pa.emit_load_const(6u8, vm.heap.empty_vec_val) // chunk
-    pb_pa.emit_load_fixnum(7u8, 0i16) // j = 0
-    let jpal_i = pb_pa.pc()
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_LT, 8u8, 7u8, 0u8)
-    let jpal_id = pb_pa.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 8u8)
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_ADD, 8u8, 4u8, 7u8)
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_LT, 9u8, 8u8, 3u8)
-    let jpal_id2 = pb_pa.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 9u8)
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_NTH, 9u8, 2u8, 8u8)
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_CONJ, 6u8, 6u8, 9u8)
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_INC, 7u8, 7u8, 0u8)
-    pb_pa.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jpal_i)
-    pb_pa.patch_jump(jpal_id, pb_pa.pc())
-    pb_pa.patch_jump(jpal_id2, pb_pa.pc())
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 6u8, 0u8)
-    pb_pa.emit_call_host(7u16, lfv, 1u8)
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 7u8)
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_ADD, 4u8, 4u8, 1u8)
-    pb_pa.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jpal_o)
-    pb_pa.patch_jump(jpal_d, pb_pa.pc())
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
-    pb_pa.emit_call_host(6u16, lfv, 1u8)
-    pb_pa.emit_abc(jolt.vm.bytecode.OP_RETURN, 6u8, 0u8, 0u8)
+    pb_pa.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, pa_lz_pid.to_u16())
+    pb_pa.emit_call_host(3u16, h_make_lazy, 1u8)
+    pb_pa.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
     jolt.vm.var_ns.set_var_root(mut vm.env, pa_vid, make_proto_closure(mut vm, pb_pa.finish(mut vm)))
 
-    // 5. partition(n, coll) / partition(n, step, coll)
-    let pb_part = ProtoBuilder.new("partition", "clojure.core", 12u16)
-    pb_part.add_arity(2u16, false)
-    pb_part.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 1u8, 0u8)
+    // 5. Lazy partition(n, coll) / partition(n, step, coll) / partition(n, step, pad, coll)
+    let part_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "partition")
+    let cc2_vid_p = jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "concat2") ?? 0u32
+    let pb_pt_lz = ProtoBuilder.new("partition-lazy", "clojure.core", 12u16)
+    pb_pt_lz.add_upval(true, 0u16) // n
+    pb_pt_lz.add_upval(true, 1u16) // step
+    pb_pt_lz.add_upval(true, 2u16) // pad
+    pb_pt_lz.add_upval(true, 3u16) // coll
+    pb_pt_lz.add_upval(true, 4u16) // has_pad
+    pb_pt_lz.add_arity(0u16, false)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 3u16)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8) // r0 = s
+    let jpt_e = pb_pt_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, take_vec_vid.to_u16())
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8) // r4 = p vec
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_COUNT, 5u8, 4u8, 0u8)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 6u8, 0u16)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_EQ, 5u8, 5u8, 6u8)
+    let jpt_short = pb_pt_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
+    // Full window (including n == 0): emit p list and recurse on nthrest(s, step)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 4u8, 0u8)
+    pb_pt_lz.emit_call_host(5u16, lfv, 1u8) // r5 = p list
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, nthrest_vid.to_u16())
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 1u16)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8) // r4 = nthrest(s, step)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 6u8, 4u16) // has_pad?
+    let jpt_no_pad_rec = pb_pt_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6u8)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, part_vid.to_u16())
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 7u8, 0u16)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 8u8, 1u16)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 9u8, 2u16)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 4u8, 0u8)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 6u8, 4u8)
+    let jpt_cons = pb_pt_lz.emit_jump(jolt.vm.bytecode.OP_JUMP, 0u8)
+    pb_pt_lz.patch_jump(jpt_no_pad_rec, pb_pt_lz.pc())
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, part_vid.to_u16())
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 7u8, 0u16)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 8u8, 1u16)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 4u8, 0u8)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 6u8, 3u8)
+    pb_pt_lz.patch_jump(jpt_cons, pb_pt_lz.pc())
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 5u8, 0u8)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_pt_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    // Short window: if has_pad, return list(take(n, concat2(p, pad))) else nil
+    pb_pt_lz.patch_jump(jpt_short, pb_pt_lz.pc())
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 5u8, 4u16)
+    let jpt_drop_short = pb_pt_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, cc2_vid_p.to_u16())
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 4u8, 0u8)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 2u16)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8)
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, take_vec_vid.to_u16())
+    pb_pt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_pt_lz.emit_call_host(2u16, lfv, 1u8)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 3u8, 0u8, 0u8)
+    pb_pt_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_pt_lz.patch_jump(jpt_e, pb_pt_lz.pc())
+    pb_pt_lz.patch_jump(jpt_drop_short, pb_pt_lz.pc())
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_pt_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let pt_lz_pid = pb_pt_lz.finish(mut vm)
+
+    let pb_part = ProtoBuilder.new("partition", "clojure.core", 8u16)
+    pb_part.add_arity(2u16, false) // r0=n, r1=coll
+    pb_part.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
     pb_part.emit_abc(jolt.vm.bytecode.OP_MOVE, 1u8, 0u8, 0u8)
-    pb_part.add_arity(3u16, false)
-    pb_part.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, vec_vid.to_u16())
-    pb_part.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
-    pb_part.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 3u8, 1u8)
-    pb_part.emit_abc(jolt.vm.bytecode.OP_COUNT, 3u8, 2u8, 0u8)
-    pb_part.emit_load_fixnum(4u8, 0i16)
-    pb_part.emit_load_const(5u8, vm.heap.empty_vec_val)
-    let jp_o = pb_part.pc()
-    pb_part.emit_abc(jolt.vm.bytecode.OP_ADD, 6u8, 4u8, 0u8)
-    pb_part.emit_abc(jolt.vm.bytecode.OP_LE, 6u8, 6u8, 3u8)
-    let jp_d = pb_part.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6u8)
-    pb_part.emit_load_const(6u8, vm.heap.empty_vec_val)
-    pb_part.emit_load_fixnum(7u8, 0i16)
-    let jp_i = pb_part.pc()
-    pb_part.emit_abc(jolt.vm.bytecode.OP_LT, 8u8, 7u8, 0u8)
-    let jp_id = pb_part.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 8u8)
-    pb_part.emit_abc(jolt.vm.bytecode.OP_ADD, 8u8, 4u8, 7u8)
-    pb_part.emit_abc(jolt.vm.bytecode.OP_NTH, 9u8, 2u8, 8u8)
-    pb_part.emit_abc(jolt.vm.bytecode.OP_CONJ, 6u8, 6u8, 9u8)
-    pb_part.emit_abc(jolt.vm.bytecode.OP_INC, 7u8, 7u8, 0u8)
-    pb_part.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jp_i)
-    pb_part.patch_jump(jp_id, pb_part.pc())
-    pb_part.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 6u8, 0u8)
-    pb_part.emit_call_host(7u16, lfv, 1u8)
-    pb_part.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 7u8)
-    pb_part.emit_abc(jolt.vm.bytecode.OP_ADD, 4u8, 4u8, 1u8)
-    pb_part.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jp_o)
-    pb_part.patch_jump(jp_d, pb_part.pc())
-    pb_part.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
-    pb_part.emit_call_host(6u16, lfv, 1u8)
-    pb_part.emit_abc(jolt.vm.bytecode.OP_RETURN, 6u8, 0u8, 0u8)
-    let _ = bind_var(mut vm, "clojure.core", "partition", make_proto_closure(mut vm, pb_part.finish(mut vm)))
+    pb_part.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 2u8, 0u8, 0u8)
+    pb_part.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 4u8, 0u8, 0u8)
+    pb_part.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 6u8, pt_lz_pid.to_u16())
+    pb_part.emit_call_host(5u16, h_make_lazy, 1u8)
+    pb_part.emit_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8)
+    pb_part.add_arity(3u16, false) // r0=n, r1=step, r2=coll
+    pb_part.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 2u8, 0u8)
+    pb_part.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 2u8, 0u8, 0u8)
+    pb_part.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 4u8, 0u8, 0u8)
+    pb_part.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 6u8, pt_lz_pid.to_u16())
+    pb_part.emit_call_host(5u16, h_make_lazy, 1u8)
+    pb_part.emit_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8)
+    pb_part.add_arity(4u16, false) // r0=n, r1=step, r2=pad, r3=coll
+    pb_part.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 4u8, 0u8, 0u8)
+    pb_part.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 6u8, pt_lz_pid.to_u16())
+    pb_part.emit_call_host(5u16, h_make_lazy, 1u8)
+    pb_part.emit_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, part_vid, make_proto_closure(mut vm, pb_part.finish(mut vm)))
 
     // 6. partition-by(f) [xform] / partition-by(f, coll)
     let pb_pb_s = ProtoBuilder.new("partition-by-xf-step", "clojure.core", 10u16)
@@ -5213,59 +6134,71 @@ priv fn build_more_seq_xforms(
     pb_pb_xf.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
     let pb_xf_pid = pb_pb_xf.finish(mut vm)
 
-    let pb_pby = ProtoBuilder.new("partition-by", "clojure.core", 12u16)
+    // Lazy partition-by(f, coll): single pass per run, lazy across runs!
+    let pby_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "partition-by")
+    let pb_pby_lz = ProtoBuilder.new("partition-by-lazy", "clojure.core", 10u16)
+    pb_pby_lz.add_upval(true, 0u16) // f
+    pb_pby_lz.add_upval(true, 1u16) // coll
+    pb_pby_lz.add_arity(0u16, false)
+    pb_pby_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_pby_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8) // r0 = s
+    let jpby_empty = pb_pby_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_pby_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, first_vid.to_u16())
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 1u8, 1u8) // r3 = x0
+    pb_pby_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 3u8, 0u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 1u8) // r4 = fv
+    pb_pby_lz.emit_load_const(5u8, vm.heap.empty_vec_val)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 3u8) // r5 = run vec
+    pb_pby_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8) // r0 = rest(s)
+    let jpby_lp = pb_pby_lz.pc()
+    pb_pby_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    let jpby_end = pb_pby_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_pby_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, first_vid.to_u16())
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 1u8, 1u8) // x
+    pb_pby_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 3u8, 0u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 1u8, 1u8) // k
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_EQ, 6u8, 4u8, 6u8)
+    let jpby_brk = pb_pby_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 3u8)
+    pb_pby_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    pb_pby_lz.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jpby_lp)
+    pb_pby_lz.patch_jump(jpby_end, pb_pby_lz.pc())
+    pb_pby_lz.patch_jump(jpby_brk, pb_pby_lz.pc())
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_pby_lz.emit_call_host(6u16, lfv, 1u8) // r6 = run list
+    pb_pby_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, pby_vid.to_u16())
+    pb_pby_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8) // r4 = tail
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 6u8, 0u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_pby_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_pby_lz.patch_jump(jpby_empty, pb_pby_lz.pc())
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_pby_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let pby_lz_pid = pb_pby_lz.finish(mut vm)
+
+    let pb_pby = ProtoBuilder.new("partition-by", "clojure.core", 5u16)
     pb_pby.add_arity(1u16, false)
     pb_pby.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, pb_xf_pid.to_u16())
     pb_pby.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     pb_pby.add_arity(2u16, false)
-    pb_pby.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
-    let jpby_empty = pb_pby.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_pby.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8) // x0
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8) // prev_key
-    pb_pby.emit_load_const(4u8, vm.heap.empty_vec_val)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_CONJ, 4u8, 4u8, 2u8) // cur_group
-    pb_pby.emit_load_const(5u8, vm.heap.empty_vec_val) // out
-    pb_pby.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, next_vid.to_u16())
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 6u8, 1u8)
-    let jpby_lp = pb_pby.pc()
-    let jpby_d = pb_pby.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_pby.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, first_vid.to_u16())
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 6u8, 1u8) // x
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 0u8, 0u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 6u8, 0u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_CALL, 7u8, 7u8, 1u8) // k
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_EQ, 8u8, 3u8, 7u8)
-    let jpby_same = pb_pby.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 8u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 4u8, 0u8)
-    pb_pby.emit_call_host(8u16, lfv, 1u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 8u8)
-    pb_pby.emit_load_const(4u8, vm.heap.empty_vec_val)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 7u8, 0u8)
-    pb_pby.patch_jump(jpby_same, pb_pby.pc())
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_CONJ, 4u8, 4u8, 6u8)
-    pb_pby.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, next_vid.to_u16())
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 6u8, 1u8)
-    pb_pby.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jpby_lp)
-    pb_pby.patch_jump(jpby_d, pb_pby.pc())
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 4u8, 0u8)
-    pb_pby.emit_call_host(8u16, lfv, 1u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 8u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 5u8, 0u8)
-    pb_pby.emit_call_host(8u16, lfv, 1u8)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_RETURN, 8u8, 0u8, 0u8)
-    pb_pby.patch_jump(jpby_empty, pb_pby.pc())
-    pb_pby.emit_load_const(0u8, vm.heap.empty_list_val)
-    pb_pby.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    let _ = bind_var(mut vm, "clojure.core", "partition-by", make_proto_closure(mut vm, pb_pby.finish(mut vm)))
+    pb_pby.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, pby_lz_pid.to_u16())
+    pb_pby.emit_call_host(2u16, h_make_lazy, 1u8)
+    pb_pby.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, pby_vid, make_proto_closure(mut vm, pb_pby.finish(mut vm)))
 
     // 7. take-nth(n) [xform] / take-nth(n, coll)
     let pb_tn_s = ProtoBuilder.new("take-nth-xf-step", "clojure.core", 9u16)
@@ -5304,37 +6237,45 @@ priv fn build_more_seq_xforms(
     pb_tn_xf.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, tn_s_pid.to_u16())
     pb_tn_xf.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     let tn_xf_pid = pb_tn_xf.finish(mut vm)
-    let pb_tn = ProtoBuilder.new("take-nth", "clojure.core", 10u16)
+    // Lazy take-nth(n, coll)
+    let tn_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "take-nth")
+    let pb_tn_lz = ProtoBuilder.new("take-nth-lazy", "clojure.core", 8u16)
+    pb_tn_lz.add_upval(true, 0u16) // n
+    pb_tn_lz.add_upval(true, 1u16) // coll
+    pb_tn_lz.add_arity(0u16, false)
+    pb_tn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_tn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16)
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    let jtn_e = pb_tn_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_tn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, first_vid.to_u16())
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 1u8) // r4 = first(s)
+    pb_tn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, nthrest_vid.to_u16())
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_tn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 0u16)
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 1u8, 2u8) // r5 = nthrest(s, n)
+    pb_tn_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, tn_vid.to_u16())
+    pb_tn_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 5u8, 0u8)
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 1u8, 2u8)
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 4u8, 0u8)
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 5u8, 0u8)
+    pb_tn_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_tn_lz.patch_jump(jtn_e, pb_tn_lz.pc())
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_tn_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let tn_lz_pid = pb_tn_lz.finish(mut vm)
+
+    let pb_tn = ProtoBuilder.new("take-nth", "clojure.core", 5u16)
     pb_tn.add_arity(1u16, false)
     pb_tn.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, tn_xf_pid.to_u16())
     pb_tn.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     pb_tn.add_arity(2u16, false)
-    pb_tn.emit_load_const(2u8, vm.heap.empty_vec_val)
-    pb_tn.emit_load_fixnum(3u8, 0i16)
-    pb_tn.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, seq_vid.to_u16())
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 4u8, 1u8)
-    let jtn_lp = pb_tn.pc()
-    let jtn_d = pb_tn.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_REM, 4u8, 3u8, 0u8)
-    pb_tn.emit_load_fixnum(5u8, 0i16)
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_EQ, 4u8, 4u8, 5u8)
-    let jtn_sk = pb_tn.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 4u8)
-    pb_tn.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, first_vid.to_u16())
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 4u8, 1u8)
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_CONJ, 2u8, 2u8, 4u8)
-    pb_tn.patch_jump(jtn_sk, pb_tn.pc())
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_INC, 3u8, 3u8, 0u8)
-    pb_tn.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, next_vid.to_u16())
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 4u8, 1u8)
-    pb_tn.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jtn_lp)
-    pb_tn.patch_jump(jtn_d, pb_tn.pc())
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
-    pb_tn.emit_call_host(4u16, lfv, 1u8)
-    pb_tn.emit_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
-    let _ = bind_var(mut vm, "clojure.core", "take-nth", make_proto_closure(mut vm, pb_tn.finish(mut vm)))
+    pb_tn.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, tn_lz_pid.to_u16())
+    pb_tn.emit_call_host(2u16, h_make_lazy, 1u8)
+    pb_tn.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, tn_vid, make_proto_closure(mut vm, pb_tn.finish(mut vm)))
 
     // 8. map-indexed(f) [xform] / map-indexed(f, coll)
     let pb_mi_s = ProtoBuilder.new("map-indexed-xf-step", "clojure.core", 9u16)
@@ -5368,34 +6309,60 @@ priv fn build_more_seq_xforms(
     pb_mi_xf.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, mi_s_pid.to_u16())
     pb_mi_xf.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     let mi_xf_pid = pb_mi_xf.finish(mut vm)
-    let pb_mi = ProtoBuilder.new("map-indexed", "clojure.core", 10u16)
+    // Lazy map-indexed(f, coll)
+    let mi_step_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "map-indexed-step")
+    let pb_mi_lz = ProtoBuilder.new("map-indexed-lazy", "__jolt.rt", 9u16)
+    pb_mi_lz.add_upval(true, 0u16) // idx
+    pb_mi_lz.add_upval(true, 1u16) // f
+    pb_mi_lz.add_upval(true, 2u16) // coll
+    pb_mi_lz.add_arity(0u16, false)
+    pb_mi_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_mi_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 2u16)
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    let jmi_e = pb_mi_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_mi_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, first_vid.to_u16())
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 1u8, 1u8) // x
+    pb_mi_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16)
+    pb_mi_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8) // r4 = f(idx, x)
+    pb_mi_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 1u8, 1u8) // r5 = rest(s)
+    pb_mi_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 6u8, 0u16)
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_INC, 6u8, 6u8, 0u8)
+    pb_mi_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, mi_step_vid.to_u16())
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 6u8, 0u8)
+    pb_mi_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 1u16)
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 4u8, 0u8) // save head
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 5u8, 0u8)
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 1u8, 3u8)
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 6u8, 0u8)
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 5u8, 0u8)
+    pb_mi_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_mi_lz.patch_jump(jmi_e, pb_mi_lz.pc())
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_mi_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let mi_lz_pid = pb_mi_lz.finish(mut vm)
+
+    let pb_mi_st = ProtoBuilder.new("map-indexed-step", "__jolt.rt", 6u16)
+    pb_mi_st.add_arity(3u16, false)
+    pb_mi_st.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, mi_lz_pid.to_u16())
+    pb_mi_st.emit_call_host(3u16, h_make_lazy, 1u8)
+    pb_mi_st.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, mi_step_vid, make_proto_closure(mut vm, pb_mi_st.finish(mut vm)))
+
+    let pb_mi = ProtoBuilder.new("map-indexed", "clojure.core", 7u16)
     pb_mi.add_arity(1u16, false)
     pb_mi.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, mi_xf_pid.to_u16())
     pb_mi.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     pb_mi.add_arity(2u16, false)
-    pb_mi.emit_load_const(2u8, vm.heap.empty_vec_val)
+    pb_mi.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, mi_step_vid.to_u16())
     pb_mi.emit_load_fixnum(3u8, 0i16)
-    pb_mi.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, seq_vid.to_u16())
-    pb_mi.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_mi.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 4u8, 1u8)
-    let jmi_lp = pb_mi.pc()
-    let jmi_d = pb_mi.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_mi.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, first_vid.to_u16())
-    pb_mi.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_mi.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 4u8, 1u8)
     pb_mi.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
-    pb_mi.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8)
-    pb_mi.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 4u8, 2u8)
-    pb_mi.emit_abc(jolt.vm.bytecode.OP_CONJ, 2u8, 2u8, 4u8)
-    pb_mi.emit_abc(jolt.vm.bytecode.OP_INC, 3u8, 3u8, 0u8)
-    pb_mi.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, next_vid.to_u16())
     pb_mi.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_mi.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 4u8, 1u8)
-    pb_mi.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jmi_lp)
-    pb_mi.patch_jump(jmi_d, pb_mi.pc())
-    pb_mi.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
-    pb_mi.emit_call_host(4u16, lfv, 1u8)
-    pb_mi.emit_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    pb_mi.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 3u8)
     let _ = bind_var(mut vm, "clojure.core", "map-indexed", make_proto_closure(mut vm, pb_mi.finish(mut vm)))
 
     // 9. keep-indexed(f) [xform] / keep-indexed(f, coll)
@@ -5433,36 +6400,65 @@ priv fn build_more_seq_xforms(
     pb_ki_xf.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, ki_s_pid.to_u16())
     pb_ki_xf.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     let ki_xf_pid = pb_ki_xf.finish(mut vm)
-    let pb_ki = ProtoBuilder.new("keep-indexed", "clojure.core", 10u16)
+    // Lazy keep-indexed(f, coll)
+    let ki_step_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "keep-indexed-step")
+    let pb_ki_lz = ProtoBuilder.new("keep-indexed-lazy", "__jolt.rt", 9u16)
+    pb_ki_lz.add_upval(true, 0u16) // idx
+    pb_ki_lz.add_upval(true, 1u16) // f
+    pb_ki_lz.add_upval(true, 2u16) // coll
+    pb_ki_lz.add_arity(0u16, false)
+    pb_ki_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16) // idx
+    pb_ki_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 2u16) // coll
+    let jkil_lp = pb_ki_lz.pc()
+    pb_ki_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
+    let jkil_e = pb_ki_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    pb_ki_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // x
+    pb_ki_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, rest_vid.to_u16())
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8) // rest
+    pb_ki_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 2u8, 2u8) // f(idx, x)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_INC, 0u8, 0u8, 0u8)
+    let jkil_hit = pb_ki_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 5u8)
+    pb_ki_lz.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jkil_lp)
+    pb_ki_lz.patch_jump(jkil_hit, pb_ki_lz.pc())
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 5u8, 0u8) // save val
+    pb_ki_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, ki_step_vid.to_u16())
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_ki_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 4u8, 1u16)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 3u8)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 6u8, 0u8)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_ki_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_ki_lz.patch_jump(jkil_e, pb_ki_lz.pc())
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_ki_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let ki_lz_pid = pb_ki_lz.finish(mut vm)
+
+    let pb_ki_st = ProtoBuilder.new("keep-indexed-step", "__jolt.rt", 6u16)
+    pb_ki_st.add_arity(3u16, false)
+    pb_ki_st.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, ki_lz_pid.to_u16())
+    pb_ki_st.emit_call_host(3u16, h_make_lazy, 1u8)
+    pb_ki_st.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, ki_step_vid, make_proto_closure(mut vm, pb_ki_st.finish(mut vm)))
+
+    let pb_ki = ProtoBuilder.new("keep-indexed", "clojure.core", 7u16)
     pb_ki.add_arity(1u16, false)
     pb_ki.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, ki_xf_pid.to_u16())
     pb_ki.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     pb_ki.add_arity(2u16, false)
-    pb_ki.emit_load_const(2u8, vm.heap.empty_vec_val)
+    pb_ki.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, ki_step_vid.to_u16())
     pb_ki.emit_load_fixnum(3u8, 0i16)
-    pb_ki.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, seq_vid.to_u16())
-    pb_ki.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_ki.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 4u8, 1u8)
-    let jki_lp = pb_ki.pc()
-    let jki_d = pb_ki.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_ki.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, first_vid.to_u16())
-    pb_ki.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_ki.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 4u8, 1u8)
     pb_ki.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
-    pb_ki.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8)
-    pb_ki.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 4u8, 2u8)
-    let jki_sk = pb_ki.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 4u8)
-    pb_ki.emit_abc(jolt.vm.bytecode.OP_CONJ, 2u8, 2u8, 4u8)
-    pb_ki.patch_jump(jki_sk, pb_ki.pc())
-    pb_ki.emit_abc(jolt.vm.bytecode.OP_INC, 3u8, 3u8, 0u8)
-    pb_ki.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, next_vid.to_u16())
     pb_ki.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_ki.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 4u8, 1u8)
-    pb_ki.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jki_lp)
-    pb_ki.patch_jump(jki_d, pb_ki.pc())
-    pb_ki.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
-    pb_ki.emit_call_host(4u16, lfv, 1u8)
-    pb_ki.emit_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    pb_ki.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 3u8)
     let _ = bind_var(mut vm, "clojure.core", "keep-indexed", make_proto_closure(mut vm, pb_ki.finish(mut vm)))
 
     // 10. split-at(n, coll) = [(take n coll) (drop n coll)]
@@ -5499,8 +6495,66 @@ priv fn build_more_seq_xforms(
     pb_sw.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     let _ = bind_var(mut vm, "clojure.core", "split-with", make_proto_closure(mut vm, pb_sw.finish(mut vm)))
 
-    // 12. interleave(c1, c2) & variadic
-    let pb_il = ProtoBuilder.new("interleave", "clojure.core", 13u16)
+    // 12. Lazy interleave(c1, c2, & more)
+    let il_step_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "interleave-step")
+    let pb_il_lz = ProtoBuilder.new("interleave-lazy", "__jolt.rt", 12u16)
+    pb_il_lz.add_upval(true, 0u16) // colls vec
+    pb_il_lz.add_arity(0u16, false)
+    pb_il_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_COUNT, 1u8, 0u8, 0u8)
+    pb_il_lz.emit_load_fixnum(2u8, 0i16)
+    pb_il_lz.emit_load_const(3u8, vm.heap.empty_vec_val) // firsts
+    pb_il_lz.emit_load_const(4u8, vm.heap.empty_vec_val) // rests
+    let jil_p1 = pb_il_lz.pc()
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_LT, 5u8, 2u8, 1u8)
+    let jil_p1d = pb_il_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_NTH, 5u8, 0u8, 2u8)
+    pb_il_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, seq_vid.to_u16())
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 6u8, 1u8)
+    let jil_end = pb_il_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 5u8)
+    pb_il_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, first_vid.to_u16())
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 6u8, 1u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 6u8)
+    pb_il_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, rest_vid.to_u16())
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 6u8, 1u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_CONJ, 4u8, 4u8, 6u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_INC, 2u8, 2u8, 0u8)
+    pb_il_lz.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jil_p1)
+    pb_il_lz.patch_jump(jil_p1d, pb_il_lz.pc())
+    // tail = interleave-step(rests)
+    pb_il_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, il_step_vid.to_u16())
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 4u8, 0u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 5u8, 1u8) // r5 = tail
+    // Build Cons chain backwards from firsts onto tail
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_DEC, 1u8, 1u8, 0u8)
+    let jil_p2 = pb_il_lz.pc()
+    pb_il_lz.emit_load_fixnum(6u8, 0i16)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_LT, 6u8, 1u8, 6u8)
+    let jil_p2d = pb_il_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 6u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_NTH, 7u8, 3u8, 1u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 5u8, 0u8)
+    pb_il_lz.emit_call_host(6u16, h_make_cons, 2u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 6u8, 0u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_DEC, 1u8, 1u8, 0u8)
+    pb_il_lz.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jil_p2)
+    pb_il_lz.patch_jump(jil_p2d, pb_il_lz.pc())
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8)
+    pb_il_lz.patch_jump(jil_end, pb_il_lz.pc())
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_il_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let il_lz_pid = pb_il_lz.finish(mut vm)
+
+    let pb_il_st = ProtoBuilder.new("interleave-step", "__jolt.rt", 4u16)
+    pb_il_st.add_arity(1u16, false)
+    pb_il_st.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, il_lz_pid.to_u16())
+    pb_il_st.emit_call_host(1u16, h_make_lazy, 1u8)
+    pb_il_st.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, il_step_vid, make_proto_closure(mut vm, pb_il_st.finish(mut vm)))
+
+    let pb_il = ProtoBuilder.new("interleave", "clojure.core", 8u16)
     pb_il.add_arity(0u16, false)
     pb_il.emit_load_const(0u8, vm.heap.empty_list_val)
     pb_il.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
@@ -5509,7 +6563,7 @@ priv fn build_more_seq_xforms(
     pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
     pb_il.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 1u8)
     pb_il.add_arity(2u16, true) // r0=c1, r1=c2, r2=more
-    pb_il.emit_load_const(3u8, vm.heap.empty_vec_val) // seqs vec
+    pb_il.emit_load_const(3u8, vm.heap.empty_vec_val)
     pb_il.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 0u8)
     pb_il.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 1u8)
     pb_il.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, seq_vid.to_u16())
@@ -5526,140 +6580,99 @@ priv fn build_more_seq_xforms(
     pb_il.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 4u8, 1u8)
     pb_il.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jil_c)
     pb_il.patch_jump(jil_cd, pb_il.pc())
-    pb_il.emit_load_const(4u8, vm.heap.empty_vec_val) // out
-    pb_il.emit_abc(jolt.vm.bytecode.OP_COUNT, 5u8, 3u8, 0u8) // n colls
-    let jil_o = pb_il.pc()
-    // Phase 1: check every collection has a non-nil seq before emitting any item in this round.
-    pb_il.emit_load_const(6u8, vm.heap.empty_vec_val) // cur seqs
-    pb_il.emit_load_fixnum(7u8, 0i16) // i = 0
-    let jil_i1 = pb_il.pc()
-    pb_il.emit_abc(jolt.vm.bytecode.OP_LT, 8u8, 7u8, 5u8)
-    let jil_i1d = pb_il.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 8u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_NTH, 8u8, 3u8, 7u8)
-    pb_il.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 9u8, seq_vid.to_u16())
-    pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 8u8, 0u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_CALL, 8u8, 9u8, 1u8)
-    let jil_end = pb_il.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 8u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_CONJ, 6u8, 6u8, 8u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_INC, 7u8, 7u8, 0u8)
-    pb_il.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jil_i1)
-    pb_il.patch_jump(jil_i1d, pb_il.pc())
-    // Phase 2: all seqs are non-nil; emit first of each and advance to next.
-    pb_il.emit_load_const(11u8, vm.heap.empty_vec_val) // next seqs
-    pb_il.emit_load_fixnum(7u8, 0i16) // i = 0
-    let jil_i2 = pb_il.pc()
-    pb_il.emit_abc(jolt.vm.bytecode.OP_LT, 8u8, 7u8, 5u8)
-    let jil_i2d = pb_il.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 8u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_NTH, 8u8, 6u8, 7u8)
-    pb_il.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 9u8, first_vid.to_u16())
-    pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 8u8, 0u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_CALL, 9u8, 9u8, 1u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_CONJ, 4u8, 4u8, 9u8)
-    pb_il.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 9u8, next_vid.to_u16())
-    pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 8u8, 0u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_CALL, 9u8, 9u8, 1u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_CONJ, 11u8, 11u8, 9u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_INC, 7u8, 7u8, 0u8)
-    pb_il.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jil_i2)
-    pb_il.patch_jump(jil_i2d, pb_il.pc())
-    pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 11u8, 0u8)
-    pb_il.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jil_o)
-    pb_il.patch_jump(jil_end, pb_il.pc())
-    pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 4u8, 0u8)
-    pb_il.emit_call_host(8u16, lfv, 1u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_RETURN, 8u8, 0u8, 0u8)
+    pb_il.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, il_step_vid.to_u16())
+    pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8)
+    pb_il.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 1u8)
     let _ = bind_var(mut vm, "clojure.core", "interleave", make_proto_closure(mut vm, pb_il.finish(mut vm)))
 
-    // 13. reductions(f, coll) / reductions(f, init, coll)
-    let pb_reds = ProtoBuilder.new("reductions", "clojure.core", 10u16)
-    pb_reds.add_arity(2u16, false) // r0=f, r1=coll
-    pb_reds.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8)
-    let jr_e = pb_reds.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 2u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 0u8, 0u8)
-    pb_reds.emit_load_const(1u8, vm.heap.empty_vec_val)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_CONJ, 1u8, 1u8, 0u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_reds.emit_call_host(2u16, lfv, 1u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
-    pb_reds.patch_jump(jr_e, pb_reds.pc())
-    pb_reds.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, first_vid.to_u16())
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 3u8, 1u8) // init = first
-    pb_reds.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, next_vid.to_u16())
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 3u8, 1u8) // coll = next
-    pb_reds.add_arity(3u16, false) // r0=f, r1=init, r2=coll
-    pb_reds.emit_load_const(3u8, vm.heap.empty_vec_val)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 1u8) // out = [init]
-    pb_reds.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, seq_vid.to_u16())
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 4u8, 1u8)
-    let jrs_lp = pb_reds.pc()
-    let jrs_d = pb_reds.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2u8)
-    pb_reds.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, first_vid.to_u16())
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 4u8, 1u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 4u8, 2u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 1u8)
-    pb_reds.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, next_vid.to_u16())
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 4u8, 1u8)
-    pb_reds.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jrs_lp)
-    pb_reds.patch_jump(jrs_d, pb_reds.pc())
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8)
-    pb_reds.emit_call_host(4u16, lfv, 1u8)
-    pb_reds.emit_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
-    // Fix arity 2 falling into arity 3: arity 2 puts coll in r2, r1 already holds init!
-    let _ = pb_reds
-    let pb_reds2 = ProtoBuilder.new("reductions", "clojure.core", 10u16)
-    pb_reds2.add_arity(2u16, false)
-    pb_reds2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8)
-    let jre2 = pb_reds2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 2u8)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 0u8, 0u8)
-    pb_reds2.emit_load_const(1u8, vm.heap.empty_vec_val)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_CONJ, 1u8, 1u8, 0u8)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_reds2.emit_call_host(2u16, lfv, 1u8)
+    // 13. Lazy reductions(f, coll) / reductions(f, init, coll) with reduced?
+    let reds_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "reductions")
+    let pb_rs2_lz = ProtoBuilder.new("reductions2-lazy", "clojure.core", 8u16)
+    pb_rs2_lz.add_upval(true, 0u16) // f
+    pb_rs2_lz.add_upval(true, 1u16) // coll
+    pb_rs2_lz.add_arity(0u16, false)
+    pb_rs2_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_rs2_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16)
+    pb_rs2_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    let jrs2_e = pb_rs2_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_rs2_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, first_vid.to_u16())
+    pb_rs2_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_rs2_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 1u8) // init
+    pb_rs2_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
+    pb_rs2_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_rs2_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 1u8, 1u8) // rest
+    pb_rs2_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, reds_vid.to_u16())
+    pb_rs2_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_rs2_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_rs2_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 5u8, 0u8)
+    pb_rs2_lz.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 3u8)
+    pb_rs2_lz.patch_jump(jrs2_e, pb_rs2_lz.pc())
+    pb_rs2_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16)
+    pb_rs2_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 1u8, 0u8)
+    pb_rs2_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 3u8, 0u8, 0u8)
+    pb_rs2_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_rs2_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    let rs2_lz_pid = pb_rs2_lz.finish(mut vm)
+
+    let pb_rs3_lz = ProtoBuilder.new("reductions3-lazy", "clojure.core", 9u16)
+    pb_rs3_lz.add_upval(true, 0u16) // f
+    pb_rs3_lz.add_upval(true, 1u16) // init
+    pb_rs3_lz.add_upval(true, 2u16) // coll
+    pb_rs3_lz.add_arity(0u16, false)
+    pb_rs3_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_rs3_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 2u16)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    let jrs3_e = pb_rs3_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_rs3_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, first_vid.to_u16())
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 1u8, 1u8) // x
+    pb_rs3_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16)
+    pb_rs3_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8) // r4 = f(init, x)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 4u8, 0u8)
+    pb_rs3_lz.emit_call_host(5u16, h_is_reduced, 1u8)
+    let jrs3_nr = pb_rs3_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_rs3_lz.emit_call_host(2u16, h_unreduced, 1u8)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 3u8, 0u8, 0u8)
+    pb_rs3_lz.emit_call_host(1u16, h_make_cons, 2u8)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_rs3_lz.patch_jump(jrs3_nr, pb_rs3_lz.pc())
+    pb_rs3_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rest_vid.to_u16())
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 1u8, 1u8) // rest(s)
+    pb_rs3_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, reds_vid.to_u16())
+    pb_rs3_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 4u8, 0u8)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 5u8, 0u8)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 3u8)
+    pb_rs3_lz.patch_jump(jrs3_e, pb_rs3_lz.pc())
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_rs3_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let rs3_lz_pid = pb_rs3_lz.finish(mut vm)
+
+    let pb_reds2 = ProtoBuilder.new("reductions", "clojure.core", 8u16)
+    pb_reds2.add_arity(2u16, false) // r0=f, r1=coll
+    pb_reds2.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, rs2_lz_pid.to_u16())
+    pb_reds2.emit_call_host(2u16, h_make_lazy, 1u8)
     pb_reds2.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
-    pb_reds2.patch_jump(jre2, pb_reds2.pc())
-    pb_reds2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, first_vid.to_u16())
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 3u8, 1u8)
-    pb_reds2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, next_vid.to_u16())
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 3u8, 1u8)
-    let jfall = pb_reds2.emit_jump(jolt.vm.bytecode.OP_JUMP, 0u8)
-    let ar3_pc = pb_reds2.add_arity(3u16, false)
-    pb_reds2.patch_jump(jfall, ar3_pc)
-    pb_reds2.emit_load_const(3u8, vm.heap.empty_vec_val)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 1u8)
-    pb_reds2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, seq_vid.to_u16())
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 4u8, 1u8)
-    let jrs2_lp = pb_reds2.pc()
-    let jrs2_d = pb_reds2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2u8)
-    pb_reds2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, first_vid.to_u16())
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 4u8, 1u8)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_reds2.add_arity(3u16, false) // r0=f, r1=init, r2=coll
+    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_reds2.emit_call_host(3u16, h_is_reduced, 1u8)
+    let jrs_init_nr = pb_reds2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
     pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 4u8, 2u8)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 1u8)
-    pb_reds2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, next_vid.to_u16())
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 4u8, 1u8)
-    pb_reds2.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jrs2_lp)
-    pb_reds2.patch_jump(jrs2_d, pb_reds2.pc())
-    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8)
-    pb_reds2.emit_call_host(4u16, lfv, 1u8)
+    pb_reds2.emit_call_host(4u16, h_unreduced, 1u8)
+    pb_reds2.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 5u8, 0u8, 0u8)
+    pb_reds2.emit_call_host(3u16, h_make_cons, 2u8)
+    pb_reds2.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    pb_reds2.patch_jump(jrs_init_nr, pb_reds2.pc())
+    pb_reds2.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, rs3_lz_pid.to_u16())
+    pb_reds2.emit_call_host(3u16, h_make_lazy, 1u8) // r3 = lazy tail
+    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_reds2.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 3u8, 0u8)
+    pb_reds2.emit_call_host(4u16, h_make_cons, 2u8)
     pb_reds2.emit_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
-    let _ = bind_var(mut vm, "clojure.core", "reductions", make_proto_closure(mut vm, pb_reds2.finish(mut vm)))
+    jolt.vm.var_ns.set_var_root(mut vm.env, reds_vid, make_proto_closure(mut vm, pb_reds2.finish(mut vm)))
 
     // 14. iterate(f, x) [lazy infinite!]
     let iterate_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "iterate")
@@ -5797,6 +6810,631 @@ priv fn build_more_seq_xforms(
     let _ = nil_v
 }
 
+// Extra Clojure staples: doall, dorun, nthnext, replace, halt-when,
+// update-vals, update-keys, pmap, sorted-map-by, sorted-set-by, subseq,
+// rsubseq, iterator-seq.
+priv fn build_extra_staples(
+    mut vm: jolt.vm.eval.Vm,
+    seq_vid: u32,
+    first_vid: u32,
+    next_vid: u32,
+    rest_vid: u32,
+    apply_vid: u32,
+    reduce_vid: u32,
+    vec_vid: u32,
+    h_make_lazy: u32,
+    h_make_cons: u32,
+    h_list_from_vec: u32,
+    h_is_reduced: u32,
+    h_reduced: u32,
+    h_unreduced: u32,
+    h_sm_make_cmp: u32,
+    h_ss_make_cmp: u32,
+    h_sorted_cmp: u32,
+    h_sorted_entries: u32,
+    h_is_sorted_map: u32
+) {
+    let _ = rest_vid
+    let _ = reduce_vid
+    let _ = h_is_reduced
+    let _ = h_unreduced
+    let _ = h_is_sorted_map
+    let map_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "map") ?? 0u32
+    let mapv_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "mapv") ?? 0u32
+    let vector_q_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "vector?") ?? 0u32
+    let find_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "find") ?? 0u32
+    let val_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "val") ?? 0u32
+    let key_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "key") ?? 0u32
+    let empty_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "empty") ?? 0u32
+    let assoc_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "assoc") ?? 0u32
+    let rkv_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "reduce-kv") ?? 0u32
+    let compare_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "compare")
+
+    // dorun(coll) / dorun(n, coll)
+    let pb_dorun = ProtoBuilder.new("dorun", "clojure.core", 6u16)
+    pb_dorun.add_arity(1u16, false) // r0=coll
+    pb_dorun.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    let jdr1_lp = pb_dorun.pc()
+    let jdr1_d = pb_dorun.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_dorun.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, next_vid.to_u16())
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    pb_dorun.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jdr1_lp)
+    pb_dorun.patch_jump(jdr1_d, pb_dorun.pc())
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_dorun.add_arity(2u16, false) // r0=n, r1=coll
+    pb_dorun.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
+    let jdr2_lp = pb_dorun.pc()
+    pb_dorun.emit_load_fixnum(2u8, 0i16)
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_LT, 2u8, 2u8, 0u8)
+    let jdr2_d1 = pb_dorun.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8)
+    let jdr2_d2 = pb_dorun.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    pb_dorun.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, next_vid.to_u16())
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_DEC, 0u8, 0u8, 0u8)
+    pb_dorun.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jdr2_lp)
+    pb_dorun.patch_jump(jdr2_d1, pb_dorun.pc())
+    pb_dorun.patch_jump(jdr2_d2, pb_dorun.pc())
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_dorun.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let dorun_vid = bind_var(mut vm, "clojure.core", "dorun", make_proto_closure(mut vm, pb_dorun.finish(mut vm)))
+
+    // doall(coll) / doall(n, coll)
+    let pb_doall = ProtoBuilder.new("doall", "clojure.core", 6u16)
+    pb_doall.add_arity(1u16, false)
+    pb_doall.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, dorun_vid.to_u16())
+    pb_doall.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_doall.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 1u8, 1u8)
+    pb_doall.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_doall.add_arity(2u16, false)
+    pb_doall.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, dorun_vid.to_u16())
+    pb_doall.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_doall.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_doall.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 2u8)
+    pb_doall.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    let _ = bind_var(mut vm, "clojure.core", "doall", make_proto_closure(mut vm, pb_doall.finish(mut vm)))
+
+    // nthnext(coll, n)
+    let pb_nn = ProtoBuilder.new("nthnext", "clojure.core", 6u16)
+    pb_nn.add_arity(2u16, false) // r0=coll, r1=n
+    pb_nn.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
+    pb_nn.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_nn.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8)
+    let jnn_lp = pb_nn.pc()
+    pb_nn.emit_load_fixnum(2u8, 0i16)
+    pb_nn.emit_abc(jolt.vm.bytecode.OP_LT, 2u8, 2u8, 1u8)
+    let jnn_d1 = pb_nn.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8)
+    let jnn_d2 = pb_nn.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_nn.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, next_vid.to_u16())
+    pb_nn.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_nn.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 1u8)
+    pb_nn.emit_abc(jolt.vm.bytecode.OP_DEC, 1u8, 1u8, 0u8)
+    pb_nn.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jnn_lp)
+    pb_nn.patch_jump(jnn_d1, pb_nn.pc())
+    pb_nn.patch_jump(jnn_d2, pb_nn.pc())
+    pb_nn.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let _ = bind_var(mut vm, "clojure.core", "nthnext", make_proto_closure(mut vm, pb_nn.finish(mut vm)))
+
+    // replace(smap) [xform] / replace(smap, coll)
+    let pb_rep_fn = ProtoBuilder.new("replace-item-fn", "__jolt.rt", 6u16)
+    pb_rep_fn.add_upval(true, 0u16) // smap
+    pb_rep_fn.add_arity(1u16, false) // r0=x
+    pb_rep_fn.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, find_vid.to_u16())
+    pb_rep_fn.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_rep_fn.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_rep_fn.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 1u8, 2u8)
+    let jrep_miss = pb_rep_fn.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    pb_rep_fn.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, val_vid.to_u16())
+    pb_rep_fn.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_rep_fn.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 1u8)
+    pb_rep_fn.patch_jump(jrep_miss, pb_rep_fn.pc())
+    pb_rep_fn.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let rep_fn_pid = pb_rep_fn.finish(mut vm)
+
+    let pb_rep = ProtoBuilder.new("replace", "clojure.core", 7u16)
+    pb_rep.add_arity(1u16, false) // (map f)
+    pb_rep.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, rep_fn_pid.to_u16())
+    pb_rep.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, map_vid.to_u16())
+    pb_rep.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 1u8)
+    pb_rep.add_arity(2u16, false) // r0=smap, r1=coll
+    pb_rep.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, rep_fn_pid.to_u16()) // r2=f
+    pb_rep.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, vector_q_vid.to_u16())
+    pb_rep.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_rep.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8)
+    let jrep_seq = pb_rep.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
+    pb_rep.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, mapv_vid.to_u16())
+    pb_rep.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_rep.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_rep.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 2u8)
+    pb_rep.patch_jump(jrep_seq, pb_rep.pc())
+    pb_rep.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, map_vid.to_u16())
+    pb_rep.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_rep.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_rep.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 2u8)
+    let _ = bind_var(mut vm, "clojure.core", "replace", make_proto_closure(mut vm, pb_rep.finish(mut vm)))
+
+    // halt-when(pred) / halt-when(pred, retf)
+    let pb_hw_s = ProtoBuilder.new("halt-when-step", "clojure.core", 9u16)
+    pb_hw_s.add_upval(false, 0u16) // pred
+    pb_hw_s.add_upval(false, 1u16) // retf
+    pb_hw_s.add_upval(true, 0u16)  // rf
+    pb_hw_s.add_upval(true, 1u16)  // halted_cell
+    pb_hw_s.add_arity(0u16, false)
+    pb_hw_s.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 2u16)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 0u8)
+    pb_hw_s.add_arity(1u16, false) // completion
+    pb_hw_s.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 3u16)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 1u8, 1u8, 0u8)
+    let jhw_no = pb_hw_s.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 1u8)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_hw_s.patch_jump(jhw_no, pb_hw_s.pc())
+    pb_hw_s.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 2u16)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 1u8)
+    pb_hw_s.add_arity(2u16, false) // r0=acc, r1=input
+    pb_hw_s.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8)
+    let jhw_hit = pb_hw_s.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 2u8)
+    pb_hw_s.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 2u16)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 2u8)
+    pb_hw_s.patch_jump(jhw_hit, pb_hw_s.pc())
+    pb_hw_s.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 3u16)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 3u8, 0u8, 0u8)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 2u8, 3u8, 0u8)
+    pb_hw_s.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16) // retf
+    let jhw_noretf = pb_hw_s.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2u8)
+    pb_hw_s.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 2u16)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 3u8, 1u8) // rf(acc)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 2u8) // retf(rf(acc), input)
+    pb_hw_s.patch_jump(jhw_noretf, pb_hw_s.pc())
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_hw_s.emit_call_host(2u16, h_reduced, 1u8)
+    pb_hw_s.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    let hw_s_pid = pb_hw_s.finish(mut vm)
+
+    let pb_hw_xf = ProtoBuilder.new("halt-when-xf", "clojure.core", 4u16)
+    pb_hw_xf.add_upval(true, 0u16) // pred
+    pb_hw_xf.add_upval(true, 1u16) // retf
+    pb_hw_xf.add_arity(1u16, false)
+    pb_hw_xf.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 1u8, 0u8, 0u8)
+    pb_hw_xf.emit_abc(jolt.vm.bytecode.OP_MAKE_MUT_CELL, 1u8, 1u8, 0u8)
+    pb_hw_xf.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, hw_s_pid.to_u16())
+    pb_hw_xf.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    let hw_xf_pid = pb_hw_xf.finish(mut vm)
+
+    let pb_hw = ProtoBuilder.new("halt-when", "clojure.core", 4u16)
+    pb_hw.add_arity(1u16, false)
+    pb_hw.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 1u8, 0u8, 0u8)
+    pb_hw.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, hw_xf_pid.to_u16())
+    pb_hw.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    pb_hw.add_arity(2u16, false)
+    pb_hw.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, hw_xf_pid.to_u16())
+    pb_hw.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    let _ = bind_var(mut vm, "clojure.core", "halt-when", make_proto_closure(mut vm, pb_hw.finish(mut vm)))
+
+    // update-vals(m, f)
+    let pb_uv_rf = ProtoBuilder.new("update-vals-rf", "__jolt.rt", 8u16)
+    pb_uv_rf.add_upval(true, 1u16) // f
+    pb_uv_rf.add_arity(3u16, false) // r0=acc, r1=k, r2=v
+    pb_uv_rf.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 0u16)
+    pb_uv_rf.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_uv_rf.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 3u8, 1u8) // f(v)
+    pb_uv_rf.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, assoc_vid.to_u16())
+    pb_uv_rf.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_uv_rf.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_uv_rf.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 3u8)
+    let uv_rf_pid = pb_uv_rf.finish(mut vm)
+
+    let pb_uv = ProtoBuilder.new("update-vals", "clojure.core", 8u16)
+    pb_uv.add_arity(2u16, false) // r0=m, r1=f
+    let juv_ok = pb_uv.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 0u8)
+    pb_uv.emit_load_const(0u8, vm.heap.empty_map_val)
+    pb_uv.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_uv.patch_jump(juv_ok, pb_uv.pc())
+    pb_uv.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, empty_vid.to_u16())
+    pb_uv.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_uv.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // empty(m)
+    pb_uv.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, uv_rf_pid.to_u16())
+    pb_uv.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, rkv_vid.to_u16())
+    pb_uv.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 0u8, 0u8)
+    pb_uv.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 3u8)
+    let _ = bind_var(mut vm, "clojure.core", "update-vals", make_proto_closure(mut vm, pb_uv.finish(mut vm)))
+
+    // update-keys(m, f)
+    let pb_uk_rf = ProtoBuilder.new("update-keys-rf", "__jolt.rt", 8u16)
+    pb_uk_rf.add_upval(true, 1u16) // f
+    pb_uk_rf.add_arity(3u16, false) // r0=acc, r1=k, r2=v
+    pb_uk_rf.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 0u16)
+    pb_uk_rf.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_uk_rf.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 3u8, 1u8) // f(k)
+    pb_uk_rf.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, assoc_vid.to_u16())
+    pb_uk_rf.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_uk_rf.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
+    pb_uk_rf.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 3u8)
+    let uk_rf_pid = pb_uk_rf.finish(mut vm)
+
+    let pb_uk = ProtoBuilder.new("update-keys", "clojure.core", 8u16)
+    pb_uk.add_arity(2u16, false)
+    let juk_ok = pb_uk.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 0u8)
+    pb_uk.emit_load_const(0u8, vm.heap.empty_map_val)
+    pb_uk.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_uk.patch_jump(juk_ok, pb_uk.pc())
+    pb_uk.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, empty_vid.to_u16())
+    pb_uk.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_uk.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8)
+    pb_uk.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, uk_rf_pid.to_u16())
+    pb_uk.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, rkv_vid.to_u16())
+    pb_uk.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 0u8, 0u8)
+    pb_uk.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 3u8)
+    let _ = bind_var(mut vm, "clojure.core", "update-keys", make_proto_closure(mut vm, pb_uk.finish(mut vm)))
+
+    // pmap(f, coll) / pmap(f, c1, c2, & more) -> lazy map (single-threaded VM)
+    let pb_pmap = ProtoBuilder.new("pmap", "clojure.core", 8u16)
+    pb_pmap.add_arity(2u16, false)
+    pb_pmap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, map_vid.to_u16())
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 2u8)
+    pb_pmap.add_arity(2u16, true) // r0=f, r1=c1, r2=more
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_pmap.emit_call_host(3u16, h_make_cons, 2u8) // (c1 . more)
+    pb_pmap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, apply_vid.to_u16())
+    pb_pmap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, map_vid.to_u16())
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 3u8, 0u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 3u8)
+    let _ = bind_var(mut vm, "clojure.core", "pmap", make_proto_closure(mut vm, pb_pmap.finish(mut vm)))
+
+    // Helper: cmp_res_to_int (handles int <0/0/>0 or bool true->-1/false->1)
+    let cmp_int_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "cmp-call")
+    let pb_ci = ProtoBuilder.new("cmp-call", "__jolt.rt", 8u16)
+    pb_ci.add_arity(3u16, false) // r0=cmp, r1=a, r2=b
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 2u8)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 4u8, 0u8, 0u8)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 4u8, 3u8, 4u8)
+    let jci_nt = pb_ci.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 4u8)
+    pb_ci.emit_load_fixnum(0u8, -1i16)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_ci.patch_jump(jci_nt, pb_ci.pc())
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 4u8, 0u8, 0u8)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 4u8, 3u8, 4u8)
+    let jci_nf = pb_ci.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 4u8)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 1u8, 0u8)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 4u8, 2u8)
+    let jci_gt = pb_ci.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 4u8)
+    pb_ci.emit_load_fixnum(0u8, 1i16)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_ci.patch_jump(jci_gt, pb_ci.pc())
+    pb_ci.emit_load_fixnum(0u8, 0i16)
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_ci.patch_jump(jci_nf, pb_ci.pc())
+    pb_ci.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, cmp_int_vid, make_proto_closure(mut vm, pb_ci.finish(mut vm)))
+
+    // sorted-map-by(cmp, & keyvals)
+    // r0=cmp, r1=kvs, r2=sorted, r3=k, r4=v, r5=len, r6=i, r7=out, r8=placed, r9=existing, r10..r13=call scratch
+    let pb_smb2 = ProtoBuilder.new("sorted-map-by", "clojure.core", 15u16)
+    pb_smb2.add_arity(1u16, true)
+    pb_smb2.emit_load_const(2u8, vm.heap.empty_vec_val)
+    pb_smb2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 10u8, seq_vid.to_u16())
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 1u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 10u8, 1u8)
+    let jmb_lp = pb_smb2.pc()
+    let jmb_d = pb_smb2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    pb_smb2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 10u8, first_vid.to_u16())
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 1u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 10u8, 1u8) // k
+    pb_smb2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 10u8, next_vid.to_u16())
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 1u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 10u8, 1u8)
+    let jmb_odd = pb_smb2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    pb_smb2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 10u8, first_vid.to_u16())
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 1u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 10u8, 1u8) // v
+    pb_smb2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 10u8, next_vid.to_u16())
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 1u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 10u8, 1u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_COUNT, 5u8, 2u8, 0u8)
+    pb_smb2.emit_load_fixnum(6u8, 0i16)
+    pb_smb2.emit_load_const(7u8, vm.heap.empty_vec_val)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 8u8, 0u8, 0u8)
+    let jmb_in = pb_smb2.pc()
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_LT, 10u8, 6u8, 5u8)
+    let jmb_ind = pb_smb2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 10u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_NTH, 9u8, 2u8, 6u8)
+    let jmb_copy = pb_smb2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 8u8)
+    pb_smb2.emit_load_fixnum(10u8, 0i16)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_NTH, 13u8, 9u8, 10u8) // ek
+    pb_smb2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 10u8, cmp_int_vid.to_u16())
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 0u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 12u8, 3u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_CALL, 10u8, 10u8, 3u8) // c = cmp(k, ek)
+    pb_smb2.emit_load_fixnum(11u8, 0i16)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_EQ, 12u8, 10u8, 11u8)
+    let jmb_neq = pb_smb2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 12u8)
+    // Equal: replace with [k v]
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 3u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 12u8, 4u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 10u8, 11u8, 2u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_CONJ, 7u8, 7u8, 10u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 8u8, 0u8, 0u8)
+    let jmb_nxt1 = pb_smb2.emit_jump(jolt.vm.bytecode.OP_JUMP, 0u8)
+    pb_smb2.patch_jump(jmb_neq, pb_smb2.pc())
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_LT, 12u8, 10u8, 11u8)
+    let jmb_copy2 = pb_smb2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 12u8)
+    // Less: insert [k v] then existing
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 3u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 12u8, 4u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 10u8, 11u8, 2u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_CONJ, 7u8, 7u8, 10u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 8u8, 0u8, 0u8)
+    pb_smb2.patch_jump(jmb_copy, pb_smb2.pc())
+    pb_smb2.patch_jump(jmb_copy2, pb_smb2.pc())
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_CONJ, 7u8, 7u8, 9u8)
+    pb_smb2.patch_jump(jmb_nxt1, pb_smb2.pc())
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_INC, 6u8, 6u8, 0u8)
+    pb_smb2.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jmb_in)
+    pb_smb2.patch_jump(jmb_ind, pb_smb2.pc())
+    let jmb_done_ins = pb_smb2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 8u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 3u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 12u8, 4u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 10u8, 11u8, 2u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_CONJ, 7u8, 7u8, 10u8)
+    pb_smb2.patch_jump(jmb_done_ins, pb_smb2.pc())
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 7u8, 0u8)
+    pb_smb2.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jmb_lp)
+    pb_smb2.patch_jump(jmb_d, pb_smb2.pc())
+    pb_smb2.patch_jump(jmb_odd, pb_smb2.pc())
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 0u8, 0u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_MOVE, 12u8, 2u8, 0u8)
+    pb_smb2.emit_call_host(10u16, h_sm_make_cmp, 2u8)
+    pb_smb2.emit_abc(jolt.vm.bytecode.OP_RETURN, 10u8, 0u8, 0u8)
+    let _ = bind_var(mut vm, "clojure.core", "sorted-map-by", make_proto_closure(mut vm, pb_smb2.finish(mut vm)))
+
+    // sorted-set-by(cmp, & keys)
+    // r0=cmp, r1=keys, r2=sorted, r3=k, r5=len, r6=i, r7=out, r8=placed, r9=existing, r10..r13=scratch
+    let pb_ssb = ProtoBuilder.new("sorted-set-by", "clojure.core", 15u16)
+    pb_ssb.add_arity(1u16, true)
+    pb_ssb.emit_load_const(2u8, vm.heap.empty_vec_val)
+    pb_ssb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 10u8, seq_vid.to_u16())
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 1u8, 0u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 10u8, 1u8)
+    let jsb_lp = pb_ssb.pc()
+    let jsb_d = pb_ssb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    pb_ssb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 10u8, first_vid.to_u16())
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 1u8, 0u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 10u8, 1u8) // k
+    pb_ssb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 10u8, next_vid.to_u16())
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 1u8, 0u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 10u8, 1u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_COUNT, 5u8, 2u8, 0u8)
+    pb_ssb.emit_load_fixnum(6u8, 0i16)
+    pb_ssb.emit_load_const(7u8, vm.heap.empty_vec_val)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 8u8, 0u8, 0u8)
+    let jsb_in = pb_ssb.pc()
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_LT, 10u8, 6u8, 5u8)
+    let jsb_ind = pb_ssb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 10u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_NTH, 9u8, 2u8, 6u8)
+    let jsb_copy = pb_ssb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 8u8)
+    pb_ssb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 10u8, cmp_int_vid.to_u16())
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 0u8, 0u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_MOVE, 12u8, 3u8, 0u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_MOVE, 13u8, 9u8, 0u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_CALL, 10u8, 10u8, 3u8)
+    pb_ssb.emit_load_fixnum(11u8, 0i16)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_EQ, 12u8, 10u8, 11u8)
+    let jsb_neq = pb_ssb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 12u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_CONJ, 7u8, 7u8, 9u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 8u8, 0u8, 0u8)
+    let jsb_nxt1 = pb_ssb.emit_jump(jolt.vm.bytecode.OP_JUMP, 0u8)
+    pb_ssb.patch_jump(jsb_neq, pb_ssb.pc())
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_LT, 12u8, 10u8, 11u8)
+    let jsb_copy2 = pb_ssb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 12u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_CONJ, 7u8, 7u8, 3u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 8u8, 0u8, 0u8)
+    pb_ssb.patch_jump(jsb_copy, pb_ssb.pc())
+    pb_ssb.patch_jump(jsb_copy2, pb_ssb.pc())
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_CONJ, 7u8, 7u8, 9u8)
+    pb_ssb.patch_jump(jsb_nxt1, pb_ssb.pc())
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_INC, 6u8, 6u8, 0u8)
+    pb_ssb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jsb_in)
+    pb_ssb.patch_jump(jsb_ind, pb_ssb.pc())
+    let jsb_done_ins = pb_ssb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 8u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_CONJ, 7u8, 7u8, 3u8)
+    pb_ssb.patch_jump(jsb_done_ins, pb_ssb.pc())
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 7u8, 0u8)
+    pb_ssb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jsb_lp)
+    pb_ssb.patch_jump(jsb_d, pb_ssb.pc())
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 0u8, 0u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_MOVE, 12u8, 2u8, 0u8)
+    pb_ssb.emit_call_host(10u16, h_ss_make_cmp, 2u8)
+    pb_ssb.emit_abc(jolt.vm.bytecode.OP_RETURN, 10u8, 0u8, 0u8)
+    let _ = bind_var(mut vm, "clojure.core", "sorted-set-by", make_proto_closure(mut vm, pb_ssb.finish(mut vm)))
+
+    // Shared subseq/rsubseq helper: __jolt.rt/sorted-range(sc, t1, k1, t2, k2, has_end, reverse?)
+    let sr_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "sorted-range")
+    // r0=sc, r1=t1, r2=k1, r3=t2, r4=k2, r5=has_end, r6=rev
+    // r7=cmp, r8=entries, r9=len, r10=i, r11=out, r12=is_map, r13..r17=scratch
+    let pb_sr = ProtoBuilder.new("sorted-range", "__jolt.rt", 19u16)
+    pb_sr.add_arity(7u16, false)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 0u8, 0u8)
+    pb_sr.emit_call_host(7u16, h_sorted_cmp, 1u8)
+    let jsr_hcmp = pb_sr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 7u8)
+    pb_sr.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 7u8, compare_vid.to_u16())
+    pb_sr.patch_jump(jsr_hcmp, pb_sr.pc())
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 0u8, 0u8)
+    pb_sr.emit_call_host(8u16, h_sorted_entries, 1u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 13u8, 0u8, 0u8)
+    pb_sr.emit_call_host(12u16, h_is_sorted_map, 1u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_COUNT, 9u8, 8u8, 0u8)
+    pb_sr.emit_load_const(11u8, vm.heap.empty_vec_val)
+    pb_sr.emit_load_fixnum(10u8, 0i16)
+    let jsr_lp = pb_sr.pc()
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_LT, 13u8, 10u8, 9u8)
+    let jsr_d = pb_sr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 13u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_NTH, 13u8, 8u8, 10u8) // item
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 14u8, 13u8, 0u8) // ek = item
+    let jsr_nm = pb_sr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 12u8)
+    pb_sr.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 15u8, key_vid.to_u16())
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 16u8, 13u8, 0u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_CALL, 14u8, 15u8, 1u8)
+    pb_sr.patch_jump(jsr_nm, pb_sr.pc())
+    // test 1: (t1 (cmp-call cmp ek k1) 0)
+    pb_sr.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 15u8, cmp_int_vid.to_u16())
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 16u8, 7u8, 0u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 17u8, 14u8, 0u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 18u8, 2u8, 0u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_CALL, 16u8, 15u8, 3u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 15u8, 1u8, 0u8)
+    pb_sr.emit_load_fixnum(17u8, 0i16)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_CALL, 15u8, 15u8, 2u8)
+    let jsr_skip1 = pb_sr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 15u8)
+    let jsr_keep = pb_sr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
+    pb_sr.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 15u8, cmp_int_vid.to_u16())
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 16u8, 7u8, 0u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 17u8, 14u8, 0u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 18u8, 4u8, 0u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_CALL, 16u8, 15u8, 3u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 15u8, 3u8, 0u8)
+    pb_sr.emit_load_fixnum(17u8, 0i16)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_CALL, 15u8, 15u8, 2u8)
+    let jsr_skip2 = pb_sr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 15u8)
+    pb_sr.patch_jump(jsr_keep, pb_sr.pc())
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_CONJ, 11u8, 11u8, 13u8)
+    pb_sr.patch_jump(jsr_skip1, pb_sr.pc())
+    pb_sr.patch_jump(jsr_skip2, pb_sr.pc())
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_INC, 10u8, 10u8, 0u8)
+    pb_sr.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jsr_lp)
+    pb_sr.patch_jump(jsr_d, pb_sr.pc())
+    // If empty, return nil
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_COUNT, 9u8, 11u8, 0u8)
+    pb_sr.emit_load_fixnum(10u8, 0i16)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_EQ, 10u8, 9u8, 10u8)
+    let jsr_ne = pb_sr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 10u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_sr.patch_jump(jsr_ne, pb_sr.pc())
+    let jsr_fwd = pb_sr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6u8)
+    // Reverse r11 into r14
+    pb_sr.emit_load_const(14u8, vm.heap.empty_vec_val)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_DEC, 9u8, 9u8, 0u8)
+    let jsr_rlp = pb_sr.pc()
+    pb_sr.emit_load_fixnum(10u8, 0i16)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_LT, 10u8, 9u8, 10u8)
+    let jsr_rd = pb_sr.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 10u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_NTH, 10u8, 11u8, 9u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_CONJ, 14u8, 14u8, 10u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_DEC, 9u8, 9u8, 0u8)
+    pb_sr.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jsr_rlp)
+    pb_sr.patch_jump(jsr_rd, pb_sr.pc())
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 14u8, 0u8)
+    pb_sr.patch_jump(jsr_fwd, pb_sr.pc())
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_MOVE, 15u8, 11u8, 0u8)
+    pb_sr.emit_call_host(14u16, h_list_from_vec, 1u8)
+    pb_sr.emit_abc(jolt.vm.bytecode.OP_RETURN, 14u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, sr_vid, make_proto_closure(mut vm, pb_sr.finish(mut vm)))
+
+    // subseq(sc, t, k) / subseq(sc, t1, k1, t2, k2)
+    let pb_sub = ProtoBuilder.new("subseq", "clojure.core", 14u16)
+    pb_sub.add_arity(3u16, false)
+    pb_sub.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, sr_vid.to_u16())
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 2u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 9u8, 0u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 10u8, 0u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 11u8, 0u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 12u8, 0u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 5u8, 7u8)
+    pb_sub.add_arity(5u16, false)
+    pb_sub.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, sr_vid.to_u16())
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 2u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 3u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 4u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 11u8, 0u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 12u8, 0u8, 0u8)
+    pb_sub.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 5u8, 7u8)
+    let _ = bind_var(mut vm, "clojure.core", "subseq", make_proto_closure(mut vm, pb_sub.finish(mut vm)))
+
+    // rsubseq(sc, t, k) / rsubseq(sc, t1, k1, t2, k2)
+    let pb_rsub = ProtoBuilder.new("rsubseq", "clojure.core", 14u16)
+    pb_rsub.add_arity(3u16, false)
+    pb_rsub.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, sr_vid.to_u16())
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 2u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 9u8, 0u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 10u8, 0u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 11u8, 0u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 12u8, 0u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 5u8, 7u8)
+    pb_rsub.add_arity(5u16, false)
+    pb_rsub.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, sr_vid.to_u16())
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 2u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 3u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 4u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 11u8, 0u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 12u8, 0u8, 0u8)
+    pb_rsub.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 5u8, 7u8)
+    let _ = bind_var(mut vm, "clojure.core", "rsubseq", make_proto_closure(mut vm, pb_rsub.finish(mut vm)))
+
+    // iterator-seq(iter): calls .hasNext / .next lazily via jolt.interop/invoke-method
+    let invoke_m_hid = jolt.vm.eval.register_host_fn(mut vm, "jolt.interop/invoke-method")
+    let has_next_s = jolt.vm.intern.alloc_string(mut vm.heap.intern.strings, "hasNext")
+    let next_s = jolt.vm.intern.alloc_string(mut vm.heap.intern.strings, "next")
+    let itseq_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "iterator-seq")
+    let pb_its_lz2 = ProtoBuilder.new("iterator-seq-lazy", "clojure.core", 8u16)
+    pb_its_lz2.add_upval(true, 0u16)
+    pb_its_lz2.add_arity(0u16, false)
+    pb_its_lz2.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16)
+    pb_its_lz2.emit_load_const(2u8, has_next_s)
+    pb_its_lz2.emit_call_host(0u16, invoke_m_hid, 2u8)
+    let jits2_end = pb_its_lz2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8)
+    pb_its_lz2.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 4u8, 0u16)
+    pb_its_lz2.emit_load_const(5u8, next_s)
+    pb_its_lz2.emit_call_host(3u16, invoke_m_hid, 2u8) // r3 = item
+    pb_its_lz2.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, itseq_vid.to_u16())
+    pb_its_lz2.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 5u8, 0u16)
+    pb_its_lz2.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 4u8, 1u8) // r4 = rest
+    pb_its_lz2.emit_abc(jolt.vm.bytecode.OP_MOVE, 1u8, 3u8, 0u8)
+    pb_its_lz2.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 4u8, 0u8)
+    pb_its_lz2.emit_call_host(0u16, h_make_cons, 2u8)
+    pb_its_lz2.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_its_lz2.patch_jump(jits2_end, pb_its_lz2.pc())
+    pb_its_lz2.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_its_lz2.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let its_lz_pid = pb_its_lz2.finish(mut vm)
+    let pb_its = ProtoBuilder.new("iterator-seq", "clojure.core", 4u16)
+    pb_its.add_arity(1u16, false)
+    pb_its.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, its_lz_pid.to_u16())
+    pb_its.emit_call_host(1u16, h_make_lazy, 1u8)
+    pb_its.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, itseq_vid, make_proto_closure(mut vm, pb_its.finish(mut vm)))
+
+    let _ = vec_vid
+}
+
 // ============================================================================
 // Public installer for `jolt.rt.seq_transduce`
 // ============================================================================
@@ -5813,6 +7451,8 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
     let h_eduction_parts = reg_st(mut vm, "eduction-parts")
     let h_is_vector = reg_st(mut vm, "is-vector")
     let h_is_counted = reg_st(mut vm, "is-counted")
+    let h_proto_coll_reduce = reg_st(mut vm, "proto-coll-reduce-fn")
+    let h_proto_kv_reduce = reg_st(mut vm, "proto-kv-reduce-fn")
     let h_is_reduced = reg_st(mut vm, "reduced?")
     let _ = h_is_reduced
     let h_is_eduction = reg_st(mut vm, "is-eduction")
@@ -5883,6 +7523,21 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
     let _ = bind_st(mut vm, "pop!")
     let _ = bind_st(mut vm, "range")
     let _ = bind_st(mut vm, "flatten")
+    let _ = bind_st(mut vm, "map-entry?")
+    let _ = bind_st(mut vm, "sorted?")
+    let _ = bind_st(mut vm, "chunked-seq?")
+    let _ = bind_st(mut vm, "chunk-buffer")
+    let _ = bind_st(mut vm, "chunk-append")
+    let _ = bind_st(mut vm, "chunk")
+    let _ = bind_st(mut vm, "chunk-cons")
+    let _ = bind_st(mut vm, "chunk-first")
+    let _ = bind_st(mut vm, "chunk-rest")
+    let _ = bind_st(mut vm, "chunk-next")
+    let h_sm_make_cmp = reg_st(mut vm, "sorted-map-make-cmp")
+    let h_ss_make_cmp = reg_st(mut vm, "sorted-set-make-cmp")
+    let h_sorted_cmp = reg_st(mut vm, "sorted-comparator")
+    let h_sorted_entries = reg_st(mut vm, "sorted-entries")
+    let h_is_sorted_map = reg_st(mut vm, "is-sorted-map")
 
     // Alias `reduced?` for internal `is-reduced`
     let _ = h_is_reduced
@@ -5894,7 +7549,7 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
     let (reduce_vid, transduce_vid, vec_vid, into_vid, apply_vid) = build_reduce_and_transduce(
         mut vm, seq_vid, first_vid, next_vid, h_red_q, h_unreduced,
         h_is_eduction, h_eduction_parts, h_is_vector, h_vec_conj, h_list_from_vec,
-        h_set_from_vec, h_rk_entries
+        h_set_from_vec, h_rk_entries, h_proto_coll_reduce, h_proto_kv_reduce
     )
     build_combinators(mut vm, apply_vid, vec_vid, seq_vid, first_vid, next_vid, h_vec_concat)
     build_folds_and_preds(
@@ -5904,5 +7559,10 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
     build_lazy_and_xforms(
         mut vm, seq_vid, first_vid, next_vid, rest_vid, apply_vid, reduce_vid, into_vid, vec_vid,
         h_make_lazy, h_make_cons, h_red_q, h_reduced, h_unreduced, h_make_eduction
+    )
+    build_extra_staples(
+        mut vm, seq_vid, first_vid, next_vid, rest_vid, apply_vid, reduce_vid, vec_vid,
+        h_make_lazy, h_make_cons, h_list_from_vec, h_red_q, h_reduced, h_unreduced,
+        h_sm_make_cmp, h_ss_make_cmp, h_sorted_cmp, h_sorted_entries, h_is_sorted_map
     )
 }
