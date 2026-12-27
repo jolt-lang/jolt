@@ -45,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Windows: `jolt nrepl-server`, and any command in a project with a `:git/tag`
+  dependency, failed with `variable proc-win-FILE-SHARE-DELETE is not bound`.** So
+  did every process started with a redirected stream. Broken since 0.8.36.
 - `user.home` in an app on an iOS device is `HOME`, the app's own container. It was
   `/var/mobile` from the passwd entry, where no app may write.
 - `os.arch` in a portable-bytecode app on an iOS device is `aarch64`. It was the
