@@ -125,8 +125,14 @@
                        [e (pointer! Physical st)])))
           fields (:fields layout)
           member (into {} (map-indexed (fn [i f] [(:key f) (assoc f :member i)])) fields)
+          ;; a byte array's address is a number in the block. A pointer there would
+          ;; have the push constants, which point to the block, lead to a byte, and
+          ;; the validator then asks for the feature storagePushConstant8
+          as-number? (fn [k] (= :int8 (elems k)))
           block-type (let [ts (mapv (fn [{:keys [key type]}]
-                                      (if (= :ptr type) (array-types (elems (second key))) (type! type)))
+                                      (if (and (= :ptr type) (not (as-number? (second key))))
+                                        (array-types (elems (second key)))
+                                        (type! type)))
                                     fields)
                            id (id!)]
                        (apply add! :types 30 id ts)
@@ -170,11 +176,12 @@
           store-field! (fn [key v] (emit! 62 (field-ptr key) v 2 (bytes-of (:type (member key)))))
           ;; the arrays' addresses, read once at the top, where every block sees them
           bases (into {} (for [[k e] arrays]
-                           (let [pt (array-types e)
-                                 pp (pointer! Physical pt) a (id!) v (id!)]
+                           (let [pt (array-types e) held (if (as-number? k) (type! :ptr) pt)
+                                 pp (pointer! Physical held) a (id!) v (id!)]
                              (emit! 65 pp a block (const! :u32 (:member (member [:ptr k]))))
-                             (emit! 61 pt v a 2 8)
-                             [k v])))
+                             (emit! 61 held v a 2 8)
+                             ;; OpConvertUToPtr
+                             [k (if (as-number? k) (let [p (id!)] (emit! 120 pt p v) p) v)])))
           elem-ptr (fn [k i]
                      (let [pt (pointer! Physical (elem-type (elems k))) id (id!)]
                        (emit! 65 pt id (bases k) (const! :u32 0) i)
