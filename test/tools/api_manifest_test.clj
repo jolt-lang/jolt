@@ -1,8 +1,10 @@
 (ns api-manifest-test
   (:require [api-manifest :as api]
             [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is run-tests testing]]))
+            [clojure.test :refer [deftest is run-tests testing]]
+            [enrich-api-manifest :as enrich]))
 
 (defn- call-precision [arities signatures]
   (let [exact-arities (into #{}
@@ -351,25 +353,70 @@
                    :vars [{:name "join" :doc "Join values" :arglists '([coll])}]}
         shared (runtime-method "charAt" [1])
         linux-only (runtime-method "joltOnly" [0])
+        common-class (runtime-class "java.lang.Object" [])
         linux (target-fragment "x86_64-linux"
-                               [(runtime-class "java.lang.String" [shared linux-only])]
+                               [(runtime-class "java.lang.String" [shared linux-only])
+                                (runtime-class "java.util.ArrayList" [])
+                                common-class]
                                [namespace])
         mac (target-fragment "aarch64-macos"
-                             [(runtime-class "java.lang.String" [shared])]
+                             [(runtime-class "java.lang.String" [shared]) common-class]
                              [namespace])
         windows (target-fragment "x86_64-windows"
-                                 [(runtime-class "java.lang.String" [shared])]
+                                 [(runtime-class "java.lang.String" [shared]) common-class]
                                  [namespace])
         merge-result (merged [linux mac windows])
         string-class (class-in merge-result "java.lang.String")
+        linux-class (class-in merge-result "java.util.ArrayList")
+        merged-common-class (class-in merge-result "java.lang.Object")
         manifest (api/enrich-fragments [linux mac windows] {})]
     (is (= ["aarch64-macos" "x86_64-linux" "x86_64-windows"]
            (:targets merge-result) (:targets manifest)))
+    (is (= :all (:targets merged-common-class)))
+    (is (= #{"x86_64-linux"} (:targets linux-class)))
+    (is (not (available-on? linux-class "aarch64-macos")))
     (is (= :all (:targets (method-in string-class "charAt"))))
     (is (= #{"x86_64-linux"} (:targets (method-in string-class "joltOnly"))))
     (is (not (available-on? (method-in string-class "joltOnly") "aarch64-macos")))
     (is (= :all (get-in merge-result [:namespaces 0 :targets])))
     (is (= :all (get-in merge-result [:namespaces 0 :vars 0 :targets])))))
+
+(deftest merge-tracks-constructor-and-field-availability
+  (let [shared-constructor (runtime-constructor [0])
+        shared-field {:name "shared"
+                      :static? true
+                      :type "java.lang.String"
+                      :origin :shared-default}
+        linux-field {:name "linuxOnly"
+                     :static? false
+                     :type "java.lang.String"
+                     :origin :registry}
+        string-class (fn [fields]
+                       (assoc (runtime-class "java.lang.String" [])
+                              :constructors [shared-constructor]
+                              :fields fields))
+        linux (target-fragment "x86_64-linux"
+                               [(string-class [shared-field linux-field])
+                                (assoc (runtime-class "java.util.ArrayList" [])
+                                       :constructors [(runtime-constructor [1])])]
+                               [])
+        mac (target-fragment "aarch64-macos"
+                             [(string-class [shared-field])]
+                             [])
+        windows (target-fragment "x86_64-windows"
+                                 [(string-class [shared-field])]
+                                 [])
+        merge-result (merged [linux mac windows])
+        string-class (class-in merge-result "java.lang.String")
+        linux-class (class-in merge-result "java.util.ArrayList")]
+    (is (= :all (:targets (first (:constructors string-class)))))
+    (is (= :all (:targets (first (filter #(= "shared" (:name %))
+                                         (:fields string-class))))))
+    (is (= #{"x86_64-linux"}
+           (:targets (first (filter #(= "linuxOnly" (:name %))
+                                    (:fields string-class))))))
+    (is (= #{"x86_64-linux"}
+           (:targets (first (:constructors linux-class)))))))
 
 (deftest merge-unions-arities-and-exact-rows-deterministically
   (let [one {:declaring-class "java.util.HashMap"
@@ -396,7 +443,7 @@
         merge-result (merged fragments)
         method (method-in (class-in merge-result "java.util.HashMap") "remove")]
     (is (= [1 2] (:arities method)))
-    (is (= #{one two} (set (:signatures method))))
+    (is (= [one two] (:signatures method)))
     (is (= :signature (:precision method)))
     (is (= #{"x86_64-linux" "aarch64-macos" "x86_64-windows"}
            (:targets method)))
@@ -404,15 +451,77 @@
     (is (= (pr-str (api/enrich-fragments fragments {}))
            (pr-str (api/enrich-fragments (reverse fragments) {}))))))
 
+(deftest merge-precision-uses-only-proven-signature-evidence
+  (let [proven {:declaring-class "java.util.HashMap"
+                :params ["java.lang.Object"]
+                :return "java.lang.Object"
+                :support :signature}
+        unproven {:declaring-class "java.util.HashMap"
+                  :params ["java.lang.Object" "java.lang.Object"]
+                  :return "boolean"
+                  :support :arity}
+        linux (target-fragment "x86_64-linux"
+                               [(runtime-class "java.util.HashMap"
+                                               [(runtime-method "remove" false [1] [proven])])]
+                               [])
+        mac (target-fragment "aarch64-macos"
+                             [(runtime-class "java.util.HashMap"
+                                             [(runtime-method "remove" false [2] [unproven])])]
+                             [])
+        windows (target-fragment "x86_64-windows"
+                                 [(runtime-class "java.util.HashMap"
+                                                 [(runtime-method "remove" [1 2])])]
+                                 [])
+        method (method-in (class-in (merged [linux mac windows])
+                                    "java.util.HashMap")
+                          "remove")]
+    (is (= :mixed (:precision method)))
+    (is (= [proven unproven] (:signatures method)))))
+
+(deftest multi-fragment-cli-emits-byte-identical-edn
+  (let [parent (doto (io/file "target" "api-manifest-tests") .mkdirs)
+        directory (.toFile (java.nio.file.Files/createTempDirectory
+                             (.toPath parent) "merge-cli-"
+                             (make-array java.nio.file.attribute.FileAttribute 0)))
+        namespace {:name "example.core"
+                   :vars [{:name "join" :doc "Join values" :arglists '([coll])}]}
+        fragments [(target-fragment "x86_64-linux" [] [namespace])
+                   (target-fragment "aarch64-macos" [] [namespace])
+                   (target-fragment "x86_64-windows" [] [namespace])]
+        fragment-files (mapv #(io/file directory (str (:target %) ".edn")) fragments)
+        forward (io/file directory "forward.edn")
+        reversed (io/file directory "reversed.edn")]
+    (try
+      (doseq [[file fragment] (map vector fragment-files fragments)]
+        (spit file (str (pr-str fragment) "\n")))
+      (apply enrich/-main (.getPath forward) (map #(.getPath %) fragment-files))
+      (apply enrich/-main (.getPath reversed)
+             (reverse (map #(.getPath %) fragment-files)))
+      (is (= (slurp forward) (slurp reversed)))
+      (finally
+        (doseq [file (reverse (file-seq directory))]
+          (.delete file))))))
+
 (deftest merge-rejects-conflicting-var-metadata
-  (let [var-with-doc (fn [doc] {:name "example.core"
-                                :vars [{:name "join" :doc doc :arglists '([coll])}]})
-        linux (target-fragment "x86_64-linux" [] [(var-with-doc "Linux doc")])
-        mac (target-fragment "aarch64-macos" [] [(var-with-doc "macOS doc")])
-        windows (target-fragment "x86_64-windows" [] [(var-with-doc "Linux doc")])]
-    (is (= {:namespace "example.core" :var "join" :name "join"}
-           (select-keys (thrown-data #(merged [linux mac windows]))
-                        [:namespace :var :name])))))
+  (testing "docstrings"
+    (let [var-with-doc (fn [doc] {:name "example.core"
+                                  :vars [{:name "join" :doc doc :arglists '([coll])}]})
+          linux (target-fragment "x86_64-linux" [] [(var-with-doc "Linux doc")])
+          mac (target-fragment "aarch64-macos" [] [(var-with-doc "macOS doc")])
+          windows (target-fragment "x86_64-windows" [] [(var-with-doc "Linux doc")])]
+      (is (= {:namespace "example.core" :var "join" :name "join"}
+             (select-keys (thrown-data #(merged [linux mac windows]))
+                          [:namespace :var :name])))))
+  (testing "arglists"
+    (let [var-with-arglists (fn [arglists] {:name "example.core"
+                                            :vars [{:name "join" :doc "Join values"
+                                                    :arglists arglists}]})
+          linux (target-fragment "x86_64-linux" [] [(var-with-arglists '([coll]))])
+          mac (target-fragment "aarch64-macos" [] [(var-with-arglists '([coll & more]))])
+          windows (target-fragment "x86_64-windows" [] [(var-with-arglists '([coll]))])]
+      (is (= {:namespace "example.core" :var "join" :name "join"}
+             (select-keys (thrown-data #(merged [linux mac windows]))
+                          [:namespace :var :name]))))))
 
 (deftest enrichment-is-deterministic
   (let [classes [(runtime-class "java.util.HashMap"
