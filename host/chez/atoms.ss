@@ -129,13 +129,12 @@
 
 ;; notify each watch (k ref old new), in insertion order (alist is reverse-built,
 ;; so walk it reversed to match add order).
-(define (jolt-atom-notify-watches ws a old new)
-  (for-each (lambda (kv) (jolt-invoke4 (cdr kv) (car kv) a old new)) (reverse ws)))
-(define-syntax jolt-atom-notify
-  (syntax-rules ()
-    ((_ a old new)
-     (let ((ws (jolt-atom-watches a)))
-       (unless (null? ws) (jolt-atom-notify-watches ws a old new))))))
+(define (jolt-atom-notify a old new)
+  (let ((ws (jolt-atom-watches a)))
+    ;; nearly every atom has none, and this runs on every swap!/reset!
+    (unless (null? ws)
+      (for-each (lambda (kv) (jolt-invoke4 (cdr kv) (car kv) a old new))
+                (reverse ws)))))
 
 ;; deref reads an atom; it also unwraps a `reduced` (Clojure @(reduced x) => x,
 ;; which the overlay's `unreduced` relies on). The reduced record is in seq.ss.
@@ -166,8 +165,7 @@
 ;; new value was computed. #f means the CAS lost and the caller must retry; the
 ;; caller returns the new value itself, so a #f new value is not ambiguous here.
 (define (jolt-swap-commit! a old nv)
-  (let ((vf (jolt-atom-validator a)))
-    (unless (jolt-nil? vf) (jolt-validate-with vf nv)))
+  (jolt-atom-validate a nv)
   (and (jolt-atom-cas! a old nv)
        (begin (jolt-atom-notify a old nv) #t)))
 
@@ -178,26 +176,18 @@
 ;; loop is spelled out per clause rather than shared through a thunk: a thunk
 ;; would trade the rest-arg list for a closure and give the fixed arities back
 ;; what they came for. The variadic clause is the original body.
-;; Vector stack updates need no metadata propagation when the old vector
-;; has none. Check the actual function and the current value on every retry.
 (define jolt-swap!
   (case-lambda
     ((a f)
      (if (jolt-atom? a)
          (let retry ()
-           (let* ((old (jolt-atom-val a))
-                  (nv (if (and (eq? f jolt-pop) (pvec? old) (eq? (pvec-meta old) jolt-nil))
-                          (pvec-pop old)
-                          (jolt-invoke1 f old))))
+           (let* ((old (jolt-atom-val a)) (nv (jolt-invoke1 f old)))
              (if (jolt-swap-commit! a old nv) nv (retry))))
          (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IAtom" "swap" 2) a f)))
     ((a f x)
      (if (jolt-atom? a)
          (let retry ()
-           (let* ((old (jolt-atom-val a))
-                  (nv (if (and (eq? f jolt-conj) (pvec? old) (eq? (pvec-meta old) jolt-nil))
-                          (pvec-conj old x)
-                          (jolt-invoke2 f old x))))
+           (let* ((old (jolt-atom-val a)) (nv (jolt-invoke2 f old x)))
              (if (jolt-swap-commit! a old nv) nv (retry))))
          (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IAtom" "swap" 3) a f x)))
     ((a f x y)

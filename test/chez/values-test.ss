@@ -659,20 +659,20 @@
                         (= (- i) (pmap-fast-get n k #f) (pmap-get n k #f)))))
                (iota 1024))))
 
-;; Hashing can be observable even with no stored keys to compare. Make
-;; the first hash differ so a singleton inserted using it is unreachable.
+;; Hashing can be observable. As on the JVM an empty set hashes a new element
+;; once, to insert it, and does not hash a key it is asked for.
 (define-record-type hash-probe (fields id))
 (let ((calls '()) (k (make-hash-probe 1)))
   (register-hash-arm! hash-probe?
     (lambda (x)
       (set! calls (cons (hash-probe-id x) calls))
-      (if (null? (cdr calls)) 7 23)))
+      23))
   (let ((s (pset-conj empty-pset k)))
-    (ok "singleton hashes on probe and insertion, and stores by the second hash"
-        (and (equal? calls '(1 1)) (eq? k (jolt-invoke-t1 s k))))
+    (ok "conj to an empty set hashes the element once"
+        (and (equal? calls '(1)) (eq? k (jolt-invoke-t1 s k))))
     (set! calls '())
-    (ok "empty set invocation still hashes its key"
-        (and (eq? jolt-nil (jolt-invoke-t1 empty-pset k)) (equal? calls '(1)))))
+    (ok "an empty set is asked without hashing the key"
+        (and (eq? jolt-nil (jolt-invoke-t1 empty-pset k)) (equal? calls '()))))
   (let ((m (amap-slots->pmap (vector k (make-hash-probe 2) (make-hash-probe 3) (make-hash-probe 4)))))
     (set! calls '())
     (jolt-hasheq m)

@@ -32,20 +32,12 @@
     (when (sa-ufx<? j n)
       (sa-uvector-set! out j (sa-uvector-ref v j))
       (loop (sa-ufx+ j 1)))))
-;; Fixed-size constructors avoid a variable-size copy both at a full trie
-;; node and on small paths. A shared hash prefix can mean several single
-;; child nodes followed by a two-entry leaf, even for a two-key map.
-(define-syntax vec-copy-slots
-  (syntax-rules ()
-    ((_ v j ...) (vector (sa-uvector-ref v j) ...))))
+;; functional update at index i. A block copy (sa-vector-copy), not make-vector and a copy loop:
+;; it fills a fresh, uninitialized vector in one block move, where the loop paid
+;; the zero fill and a write barrier per slot (82 ns against 19 for a 32-slot
+;; node -- the path copy on every level of every persistent assoc and conj).
 (define (vec-set v i x)
-  (let ((out (case (vector-length v)
-               ((1) (vec-copy-slots v 0))
-               ((2) (vec-copy-slots v 0 1))
-               ((4) (vec-copy-slots v 0 1 2 3))
-               ((32) (vec-copy-slots v 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
-                                      16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31))
-               (else (sa-vector-copy v)))))
+  (let ((out (sa-vector-copy v)))
     (vector-set! out i x)
     out))
 ;; Constant read-only pad vectors for sa-vector-append: appending a non-empty
@@ -1975,18 +1967,11 @@
   (make-pset m))
 (define (pset-conj s e)
   (let ((m (pset-m s)))
-    (cond
-      ((fx=? (pmap-cnt m) 0)
-       ;; A singleton's root is just one pair. Still hash twice, as
-       ;; contains? then assoc would, and use the second hash for insertion.
-       (key-hash e)
-       (let ((bit (hamt-bitpos (key-hash e) 0)))
-         (make-proved-pset (make-pmap (make-hnode bit 0 (vector e e)) 1) (stable-hamt-key? e))))
-      ((pmap-contains? m e) s)
-      (else
+    ;; as on the JVM an empty set is not asked, so E is hashed once
+    (if (and (fx>? (pmap-cnt m) 0) (pmap-contains? m e)) s
         (let ((next (pmap-assoc m e e)))
           (if (eq? m next) (make-pset next)
-              (make-proved-pset next (and (stable-set-map? m) (stable-hamt-key? e)))))))))
+              (make-proved-pset next (and (stable-set-map? m) (stable-hamt-key? e))))))))
 ;; a miss answers s itself, as PersistentHashSet.disjoin does (and pset-conj on a
 ;; hit): no allocation, and (identical? s (disj s x)) is how a caller sees the miss
 (define (pset-disj s e)
@@ -2004,7 +1989,7 @@
 ;; element.
 (define (pset-get s e default)
   (if (fx=? (pmap-cnt (pset-m s)) 0)
-      (begin (key-hash e) default)
+      default
       (pmap-get (pset-m s) e default)))
 (define (pset-count s) (pmap-cnt (pset-m s)))
 (define (pset-fold s proc acc) (pmap-fold (pset-m s) (lambda (k v a) (proc k a)) acc))
