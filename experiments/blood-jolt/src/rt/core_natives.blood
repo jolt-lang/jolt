@@ -221,7 +221,7 @@ priv fn err_str_to_class(msg: str) -> u32 {
     if msg.starts_with("InterruptedException") { return jolt.vm.var_ns.CLASS_INTERRUPTED }
     if msg.starts_with("Error") { return jolt.vm.var_ns.CLASS_ERROR }
     if msg.starts_with("ClassCastException") { return jolt.vm.var_ns.CLASS_CLASS_CAST }
-    if msg.starts_with("ArithmeticException") || msg == "Divide by zero" || msg == "long overflow" {
+    if msg.starts_with("ArithmeticException") || msg.starts_with("Non-terminating decimal expansion") || msg == "Divide by zero" || msg == "long overflow" {
         return jolt.vm.var_ns.CLASS_ARITHMETIC
     }
     if msg.starts_with("IllegalStateException") { return jolt.vm.var_ns.CLASS_ILLEGAL_STATE }
@@ -1190,6 +1190,28 @@ priv fn jvm_obj_equals_host(
             .NeedRealize(lz) => {
                 let _ = force_lazy_step_host(mut vm, mut rt, lz)?
             }
+            .Err(msg) => return .Err(err_from_str(mut vm, msg))
+        }
+    }
+    .Ok(false)
+}
+
+priv fn jvm_equiv_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    a: jolt.vm.value.JVal,
+    b: jolt.vm.value.JVal
+) -> Result<bool, jolt.vm.value.JVal> {
+    let guard: u64 = 0
+    while guard < 1_000_000 {
+        guard += 1
+        match jolt.rt.jvm_nio_util.jvm_equiv_step(vm.heap, rt.jvm, a, b) {
+            .True => return .Ok(true)
+            .False => return .Ok(false)
+            .NeedRealize(lz) => {
+                let _ = force_lazy_step_host(mut vm, mut rt, lz)?
+            }
+            .Err(msg) => return .Err(err_from_str(mut vm, msg))
         }
     }
     .Ok(false)
@@ -1208,9 +1230,648 @@ priv fn jvm_hash_code_host(
             .NeedRealize(lz) => {
                 let _ = force_lazy_step_host(mut vm, mut rt, lz)?
             }
+            .Err(msg) => return .Err(err_from_str(mut vm, msg))
         }
     }
     .Ok(0i32)
+}
+
+priv fn hash_map_find_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    u: u64,
+    key: jolt.vm.value.JVal
+) -> Result<(i32, u64, Option<u64>), jolt.vm.value.JVal> {
+    let h = jvm_hash_code_host(mut vm, mut rt, key)?
+    let bidx = jolt.rt.jvm_nio_util.bucket_index(h, rt.jvm.hash_maps[u].buckets.len())
+    let i: u64 = 0
+    while i < rt.jvm.hash_maps[u].buckets[bidx].len() {
+        let entry = rt.jvm.hash_maps[u].buckets[bidx][i]
+        if entry.hash == h && jvm_obj_equals_host(mut vm, mut rt, entry.key, key)? {
+            return .Ok((h, bidx, .Some(i)))
+        }
+        i += 1
+    }
+    .Ok((h, bidx, .None))
+}
+
+priv fn map_idx_err(mut vm: jolt.vm.eval.Vm, r: Result<u64, str>) -> Result<u64, jolt.vm.value.JVal> {
+    match r {
+        .Ok(v) => .Ok(v)
+        .Err(m) => .Err(err_from_str(mut vm, m))
+    }
+}
+
+priv fn hash_map_put_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    hm_val: jolt.vm.value.JVal,
+    key: jolt.vm.value.JVal,
+    val: jolt.vm.value.JVal,
+    is_conc: bool
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if is_conc && (key.is_nil() || val.is_nil()) {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
+    }
+    let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get_idx(vm.heap, rt.jvm, hm_val))?
+    let (h, bidx, found_pos) = hash_map_find_host(mut vm, mut rt, u, key)?
+    if found_pos is .Some(pos) {
+        let prev = rt.jvm.hash_maps[u].buckets[bidx][pos].val
+        rt.jvm.hash_maps[u].buckets[bidx][pos].val = val
+        return .Ok(prev)
+    }
+    let nb = rt.jvm.hash_maps[u].buckets.len()
+    rt.jvm.hash_maps[u].buckets[bidx].push(jolt.rt.jvm_nio_util.JvmMapEntry { hash: h, key, val })
+    rt.jvm.hash_maps[u].count += 1u32
+    if rt.jvm.hash_maps[u].count.to_u64() * 4 >= nb * 3 {
+        jolt.rt.jvm_nio_util.hash_map_rehash(mut rt.jvm.hash_maps[u])
+    }
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+priv fn hash_map_get_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    hm_val: jolt.vm.value.JVal,
+    key: jolt.vm.value.JVal,
+    is_conc: bool
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if is_conc && key.is_nil() {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
+    }
+    let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get_idx(vm.heap, rt.jvm, hm_val))?
+    let (_, bidx, found_pos) = hash_map_find_host(mut vm, mut rt, u, key)?
+    if found_pos is .Some(pos) {
+        return .Ok(rt.jvm.hash_maps[u].buckets[bidx][pos].val)
+    }
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+priv fn hash_map_contains_key_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    hm_val: jolt.vm.value.JVal,
+    key: jolt.vm.value.JVal,
+    is_conc: bool
+) -> Result<bool, jolt.vm.value.JVal> {
+    if is_conc && key.is_nil() {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
+    }
+    let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get_idx(vm.heap, rt.jvm, hm_val))?
+    let (_, _, found_pos) = hash_map_find_host(mut vm, mut rt, u, key)?
+    .Ok(found_pos.is_some())
+}
+
+priv fn hash_map_remove_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    hm_val: jolt.vm.value.JVal,
+    key: jolt.vm.value.JVal,
+    is_conc: bool
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if is_conc && key.is_nil() {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
+    }
+    let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get_idx(vm.heap, rt.jvm, hm_val))?
+    let (_, bidx, found_pos) = hash_map_find_host(mut vm, mut rt, u, key)?
+    let .Some(pos) = found_pos else {
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    let prev = rt.jvm.hash_maps[u].buckets[bidx][pos].val
+    let next_bucket: Vec<jolt.rt.jvm_nio_util.JvmMapEntry> = []
+    let j: u64 = 0
+    while j < rt.jvm.hash_maps[u].buckets[bidx].len() {
+        if j != pos {
+            let e = rt.jvm.hash_maps[u].buckets[bidx][j]
+            next_bucket.push(jolt.rt.jvm_nio_util.JvmMapEntry { hash: e.hash, key: e.key, val: e.val })
+        }
+        j += 1
+    }
+    rt.jvm.hash_maps[u].buckets[bidx] = move next_bucket
+    rt.jvm.hash_maps[u].count -= 1u32
+    .Ok(prev)
+}
+
+priv fn hash_set_find_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    u: u64,
+    item: jolt.vm.value.JVal
+) -> Result<(i32, u64, Option<u64>), jolt.vm.value.JVal> {
+    let h = jvm_hash_code_host(mut vm, mut rt, item)?
+    let bidx = jolt.rt.jvm_nio_util.bucket_index(h, rt.jvm.hash_sets[u].buckets.len())
+    let i: u64 = 0
+    while i < rt.jvm.hash_sets[u].buckets[bidx].len() {
+        let entry = rt.jvm.hash_sets[u].buckets[bidx][i]
+        if entry.hash == h && jvm_obj_equals_host(mut vm, mut rt, entry.item, item)? {
+            return .Ok((h, bidx, .Some(i)))
+        }
+        i += 1
+    }
+    .Ok((h, bidx, .None))
+}
+
+priv fn hash_set_add_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    hs_val: jolt.vm.value.JVal,
+    item: jolt.vm.value.JVal
+) -> Result<bool, jolt.vm.value.JVal> {
+    let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_set_get_idx(vm.heap, rt.jvm, hs_val))?
+    let (h, bidx, found_pos) = hash_set_find_host(mut vm, mut rt, u, item)?
+    if found_pos.is_some() {
+        return .Ok(false)
+    }
+    let nb = rt.jvm.hash_sets[u].buckets.len()
+    rt.jvm.hash_sets[u].buckets[bidx].push(jolt.rt.jvm_nio_util.JvmSetEntry { hash: h, item })
+    rt.jvm.hash_sets[u].count += 1u32
+    if rt.jvm.hash_sets[u].count.to_u64() * 4 >= nb * 3 {
+        jolt.rt.jvm_nio_util.hash_set_rehash(mut rt.jvm.hash_sets[u])
+    }
+    .Ok(true)
+}
+
+priv fn hash_set_contains_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    hs_val: jolt.vm.value.JVal,
+    item: jolt.vm.value.JVal
+) -> Result<bool, jolt.vm.value.JVal> {
+    let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_set_get_idx(vm.heap, rt.jvm, hs_val))?
+    let (_, _, found_pos) = hash_set_find_host(mut vm, mut rt, u, item)?
+    .Ok(found_pos.is_some())
+}
+
+priv fn hash_set_remove_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    hs_val: jolt.vm.value.JVal,
+    item: jolt.vm.value.JVal
+) -> Result<bool, jolt.vm.value.JVal> {
+    let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_set_get_idx(vm.heap, rt.jvm, hs_val))?
+    let (_, bidx, found_pos) = hash_set_find_host(mut vm, mut rt, u, item)?
+    let .Some(pos) = found_pos else {
+        return .Ok(false)
+    }
+    let next_bucket: Vec<jolt.rt.jvm_nio_util.JvmSetEntry> = []
+    let j: u64 = 0
+    while j < rt.jvm.hash_sets[u].buckets[bidx].len() {
+        if j != pos {
+            let e = rt.jvm.hash_sets[u].buckets[bidx][j]
+            next_bucket.push(jolt.rt.jvm_nio_util.JvmSetEntry { hash: e.hash, item: e.item })
+        }
+        j += 1
+    }
+    rt.jvm.hash_sets[u].buckets[bidx] = move next_bucket
+    rt.jvm.hash_sets[u].count -= 1u32
+    .Ok(true)
+}
+
+priv fn hash_map_key_set_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    hm_val: jolt.vm.value.JVal
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get_idx(vm.heap, rt.jvm, hm_val))?
+    let keys: Vec<jolt.vm.value.JVal> = []
+    for bucket in rt.jvm.hash_maps[u].buckets {
+        for entry in bucket {
+            keys.push(entry.key)
+        }
+    }
+    let hs = jolt.rt.jvm_nio_util.hash_set_new(mut vm.heap, mut rt.jvm)
+    for k in keys {
+        let _ = hash_set_add_host(mut vm, mut rt, hs, k)?
+    }
+    .Ok(hs)
+}
+
+priv fn realize_coll_items_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    coll: jolt.vm.value.JVal
+) -> Result<Vec<jolt.vm.value.JVal>, jolt.vm.value.JVal> {
+    let out: Vec<jolt.vm.value.JVal> = []
+    if coll.is_nil() {
+        return .Ok(move out)
+    }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, coll) is .Some((_, kind, pidx)) {
+        let u = pidx.to_u64()
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST && u < rt.jvm.array_lists.len() {
+            for x in rt.jvm.array_lists[u] { out.push(x) }
+            return .Ok(move out)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE && u < rt.jvm.array_deques.len() {
+            let cap = rt.jvm.array_deques[u].buf.len()
+            if cap > 0 {
+                let h = rt.jvm.array_deques[u].head
+                for i in 0..rt.jvm.array_deques[u].count {
+                    out.push(rt.jvm.array_deques[u].buf[(h + i) % cap])
+                }
+            }
+            return .Ok(move out)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_LIST && u < rt.jvm.linked_lists.len() {
+            for x in rt.jvm.linked_lists[u] { out.push(x) }
+            return .Ok(move out)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_SET && u < rt.jvm.hash_sets.len() {
+            for bucket in rt.jvm.hash_sets[u].buckets {
+                for entry in bucket { out.push(entry.item) }
+            }
+            return .Ok(move out)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_TREE_SET && u < rt.jvm.tree_sets.len() {
+            for x in rt.jvm.tree_sets[u].items { out.push(x) }
+            return .Ok(move out)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_LIST && u < rt.jvm.unmod_lists.len() {
+            for x in rt.jvm.unmod_lists[u] { out.push(x) }
+            return .Ok(move out)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_SET && u < rt.jvm.unmod_sets.len() {
+            for x in rt.jvm.unmod_sets[u] { out.push(x) }
+            return .Ok(move out)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE && u < rt.jvm.blocking_queues.len() {
+            for x in rt.jvm.blocking_queues[u].items { out.push(x) }
+            return .Ok(move out)
+        }
+        return .Ok(move out)
+    }
+    let cur = coll
+    loop {
+        if !cur.is_obj() { break }
+        let cu = cur.as_obj_id().to_u64()
+        if cu >= vm.heap.objs.len() || !vm.heap.objs[cu].alive { break }
+        if vm.heap.objs[cu].obj is .LazySeq { .. } {
+            cur = force_lazy_step_host(mut vm, mut rt, cur)?
+        } else {
+            break
+        }
+    }
+    cur = jolt.vm.ops.seq_of(mut vm.heap, cur)
+    while !cur.is_nil() {
+        loop {
+            if !cur.is_obj() { break }
+            let cu = cur.as_obj_id().to_u64()
+            if cu >= vm.heap.objs.len() || !vm.heap.objs[cu].alive { break }
+            if vm.heap.objs[cu].obj is .LazySeq { .. } {
+                cur = force_lazy_step_host(mut vm, mut rt, cur)?
+            } else {
+                break
+            }
+        }
+        if jolt.vm.eval.is_realized_empty_seq(vm.heap, cur) { break }
+        let sv = jolt.vm.eval.vm_record_seq_val(mut vm, cur)
+        out.push(jolt.vm.ops.seq_first(mut vm.heap, sv))
+        cur = map_str_err(mut vm, jolt.vm.ops.seq_rest_checked(mut vm.heap, sv))?
+    }
+    .Ok(move out)
+}
+
+priv fn extract_map_entries_host(
+    heap: jolt.vm.heap.Heap,
+    store: jolt.rt.jvm_nio_util.JvmStore,
+    v: jolt.vm.value.JVal
+) -> Option<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>> {
+    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) is .Some((_, kind, pidx)) {
+        let u = pidx.to_u64()
+        if (kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP || kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP) && u < store.hash_maps.len() {
+            return .Some(jolt.rt.jvm_nio_util.collect_map_entries_any(heap, store, v))
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP && u < store.linked_hash_maps.len() {
+            let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+            for p in store.linked_hash_maps[u].entries { out.push(p) }
+            return .Some(move out)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_TREE_MAP && u < store.tree_maps.len() {
+            let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+            for p in store.tree_maps[u].entries { out.push(p) }
+            return .Some(move out)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_MAP && u < store.unmod_maps.len() {
+            let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+            for p in store.unmod_maps[u] { out.push(p) }
+            return .Some(move out)
+        }
+        return .None
+    }
+    if jolt.vm.ops.is_map_val(heap, v) {
+        return .Some(jolt.rt.jvm_nio_util.collect_map_entries_any(heap, store, v))
+    }
+    .None
+}
+
+priv fn new_jvm_coll_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    cname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> {
+    if rest.len() != 1 || jolt.vm.ops.as_i64_exact(vm.heap, rest[0]).is_some() || rest[0].is_nil() {
+        return .None
+    }
+    let .Some(cid) = jolt.rt.jvm_classes.resolve_class_name(rt.classes, cname) else {
+        return .None
+    }
+    if cid == jolt.rt.jvm_classes.CLS_HASH_MAP || cid == jolt.rt.jvm_classes.CLS_CONCURRENT_HASH_MAP {
+        let .Some(entries) = extract_map_entries_host(vm.heap, rt.jvm, rest[0]) else {
+            return .None
+        }
+        let is_conc = cid == jolt.rt.jvm_classes.CLS_CONCURRENT_HASH_MAP
+        let hm = if is_conc {
+            jolt.rt.jvm_util_conc.concurrent_map_new(mut vm.heap, mut rt.jvm, [])
+        } else {
+            jolt.rt.jvm_nio_util.hash_map_new(mut vm.heap, mut rt.jvm)
+        }
+        let rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, hm)
+        let res: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = .Ok(hm)
+        for pair in entries {
+            match hash_map_put_host(mut vm, mut rt, hm, pair.0, pair.1, is_conc) {
+                .Ok(_) => ()
+                .Err(e) => { res = .Err(e); break }
+            }
+        }
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+        return .Some(move res)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_LINKED_HASH_MAP {
+        let .Some(entries) = extract_map_entries_host(vm.heap, rt.jvm, rest[0]) else {
+            return .None
+        }
+        let p = rt.jvm.linked_hash_maps.len().to_u32()
+        rt.jvm.linked_hash_maps.push(jolt.rt.jvm_nio_util.LinkedHashMapData { entries: [], access_order: false })
+        let lhm = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_LINKED_HASH_MAP, jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP, p)
+        let u = p.to_u64()
+        let rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, lhm)
+        let res: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = .Ok(lhm)
+        for pair in entries {
+            match lhm_find_idx_host(mut vm, mut rt, u, pair.0) {
+                .Ok(idx) => {
+                    if idx >= 0 {
+                        rt.jvm.linked_hash_maps[u].entries[idx.to_u64()].1 = pair.1
+                    } else {
+                        rt.jvm.linked_hash_maps[u].entries.push((pair.0, pair.1))
+                    }
+                }
+                .Err(e) => { res = .Err(e); break }
+            }
+        }
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+        return .Some(move res)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_HASH_SET {
+        let items = match realize_coll_items_host(mut vm, mut rt, rest[0]) {
+            .Ok(v) => move v
+            .Err(e) => return .Some(.Err(e))
+        }
+        let hs = jolt.rt.jvm_nio_util.hash_set_new(mut vm.heap, mut rt.jvm)
+        let rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, hs)
+        let res: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = .Ok(hs)
+        for item in items {
+            match hash_set_add_host(mut vm, mut rt, hs, item) {
+                .Ok(_) => ()
+                .Err(e) => { res = .Err(e); break }
+            }
+        }
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+        return .Some(move res)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_ARRAY_LIST {
+        let items = match realize_coll_items_host(mut vm, mut rt, rest[0]) {
+            .Ok(v) => move v
+            .Err(e) => return .Some(.Err(e))
+        }
+        return .Some(.Ok(jolt.rt.jvm_nio_util.array_list_from_slice(mut vm.heap, mut rt.jvm, items)))
+    }
+    if cid == jolt.rt.jvm_classes.CLS_ARRAY_DEQUE {
+        let items = match realize_coll_items_host(mut vm, mut rt, rest[0]) {
+            .Ok(v) => move v
+            .Err(e) => return .Some(.Err(e))
+        }
+        let dq = jolt.rt.jvm_nio_util.deque_new(mut vm.heap, mut rt.jvm)
+        for item in items {
+            match map_str_err(mut vm, jolt.rt.jvm_nio_util.deque_add_last(vm.heap, mut rt.jvm, dq, item)) {
+                .Ok(_) => ()
+                .Err(e) => return .Some(.Err(e))
+            }
+        }
+        return .Some(.Ok(dq))
+    }
+    if cid == jolt.rt.jvm_classes.CLS_LINKED_LIST {
+        let items = match realize_coll_items_host(mut vm, mut rt, rest[0]) {
+            .Ok(v) => move v
+            .Err(e) => return .Some(.Err(e))
+        }
+        let p = rt.jvm.linked_lists.len().to_u32()
+        rt.jvm.linked_lists.push(move items)
+        return .Some(.Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_LINKED_LIST, jolt.rt.jvm_nio_util.JVM_KIND_LINKED_LIST, p)))
+    }
+    .None
+}
+
+priv fn obj_array_idx(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Option<u64> {
+    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) is .Some((_, kind, pidx)) {
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && pidx.to_u64() < store.obj_arrays.len() {
+            return .Some(pidx.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn is_prim_array_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) is .Some((_, k, _)) {
+        return k == jolt.rt.jvm_nio_util.JVM_KIND_INT_ARRAY
+            || k == jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY
+            || k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY
+            || k == jolt.rt.jvm_nio_util.JVM_KIND_SHORT_ARRAY
+            || k == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY
+            || k == jolt.rt.jvm_nio_util.JVM_KIND_BOOL_ARRAY
+            || k == jolt.rt.jvm_nio_util.JVM_KIND_DOUBLE_ARRAY
+            || k == jolt.rt.jvm_nio_util.JVM_KIND_FLOAT_ARRAY
+    }
+    false
+}
+
+priv fn arrays_equal_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    a: jolt.vm.value.JVal,
+    b: jolt.vm.value.JVal,
+    deep: bool
+) -> Result<bool, jolt.vm.value.JVal> {
+    if a.word == b.word { return .Ok(true) }
+    let .Some(ua) = obj_array_idx(vm.heap, rt.jvm, a) else { return .Ok(false) }
+    let .Some(ub) = obj_array_idx(vm.heap, rt.jvm, b) else { return .Ok(false) }
+    let na = rt.jvm.obj_arrays[ua].len()
+    let nb = rt.jvm.obj_arrays[ub].len()
+    if na != nb { return .Ok(false) }
+    let i: u64 = 0
+    while i < na {
+        let ea = rt.jvm.obj_arrays[ua][i]
+        let eb = rt.jvm.obj_arrays[ub][i]
+        let eq = if deep && obj_array_idx(vm.heap, rt.jvm, ea).is_some() && obj_array_idx(vm.heap, rt.jvm, eb).is_some() {
+            arrays_equal_host(mut vm, mut rt, ea, eb, true)?
+        } else if deep && is_prim_array_val(vm.heap, ea) && is_prim_array_val(vm.heap, eb) {
+            let sr = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut vm.heap, mut rt.jvm, rt.classes, "Arrays", "equals", [ea, eb])
+            let rv = map_str_err_rt(mut vm, mut rt, sr)?
+            jolt.vm.value.is_truthy(rv)
+        } else {
+            jvm_obj_equals_host(mut vm, mut rt, ea, eb)?
+        }
+        if !eq { return .Ok(false) }
+        i += 1
+    }
+    .Ok(true)
+}
+
+@overflow(wrap)
+priv fn arrays_hash_code_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    a: jolt.vm.value.JVal,
+    deep: bool
+) -> Result<i32, jolt.vm.value.JVal> {
+    let .Some(ua) = obj_array_idx(vm.heap, rt.jvm, a) else { return .Ok(0i32) }
+    let n = rt.jvm.obj_arrays[ua].len()
+    let acc: u32 = 1u32
+    let i: u64 = 0
+    while i < n {
+        let el = rt.jvm.obj_arrays[ua][i]
+        let eh: i32 = if el.is_nil() {
+            0i32
+        } else if deep && obj_array_idx(vm.heap, rt.jvm, el).is_some() {
+            arrays_hash_code_host(mut vm, mut rt, el, true)?
+        } else if deep && is_prim_array_val(vm.heap, el) {
+            let sr = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut vm.heap, mut rt.jvm, rt.classes, "Arrays", "hashCode", [el])
+            let hv = map_str_err_rt(mut vm, mut rt, sr)?
+            (jolt.vm.ops.as_i64_exact(vm.heap, hv) ?? 0).to_i32()
+        } else {
+            jvm_hash_code_host(mut vm, mut rt, el)?
+        }
+        acc = (acc * 31u32) + eh.to_u32()
+        i += 1
+    }
+    .Ok(acc.to_i32())
+}
+
+priv fn dispatch_arrays_collections_static_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    cname: str,
+    member: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> {
+    if cname == "Arrays" || cname == "java.util.Arrays" {
+        if (member == "equals" || member == "deepEquals") && rest.len() == 2 {
+            if obj_array_idx(vm.heap, rt.jvm, rest[0]).is_some() && obj_array_idx(vm.heap, rt.jvm, rest[1]).is_some() {
+                let deep = member == "deepEquals"
+                return .Some(match arrays_equal_host(mut vm, mut rt, rest[0], rest[1], deep) {
+                    .Ok(eq) => .Ok(jolt.vm.value.JVal.bool_val(eq))
+                    .Err(e) => .Err(e)
+                })
+            }
+        }
+        if (member == "hashCode" || member == "deepHashCode") && rest.len() == 1 {
+            if obj_array_idx(vm.heap, rt.jvm, rest[0]).is_some() {
+                let deep = member == "deepHashCode"
+                return .Some(match arrays_hash_code_host(mut vm, mut rt, rest[0], deep) {
+                    .Ok(h) => .Ok(jolt.vm.value.JVal.fixnum(h.to_i64()))
+                    .Err(e) => .Err(e)
+                })
+            }
+        }
+        if member == "mismatch" && rest.len() == 2 {
+            if obj_array_idx(vm.heap, rt.jvm, rest[0]) is .Some(ua) {
+                if obj_array_idx(vm.heap, rt.jvm, rest[1]) is .Some(ub) {
+                    let la = rt.jvm.obj_arrays[ua].len()
+                    let lb = rt.jvm.obj_arrays[ub].len()
+                    let mn = if la < lb { la } else { lb }
+                    let i: u64 = 0
+                    while i < mn {
+                        let va = rt.jvm.obj_arrays[ua][i]
+                        let vb = rt.jvm.obj_arrays[ub][i]
+                        match jvm_obj_equals_host(mut vm, mut rt, va, vb) {
+                            .Ok(eq) => if !eq { return .Some(.Ok(jolt.vm.value.JVal.fixnum(i.to_i64()))) }
+                            .Err(e) => return .Some(.Err(e))
+                        }
+                        i += 1
+                    }
+                    let rv: i64 = if la == lb { -1 } else { mn.to_i64() }
+                    return .Some(.Ok(jolt.vm.value.JVal.fixnum(rv)))
+                }
+            }
+        }
+    }
+    if cname == "Collections" || cname == "java.util.Collections" {
+        if member == "frequency" && rest.len() == 2 {
+            let items = match realize_coll_items_host(mut vm, mut rt, rest[0]) {
+                .Ok(v) => move v
+                .Err(e) => return .Some(.Err(e))
+            }
+            let cnt: i64 = 0
+            for x in items {
+                match jvm_obj_equals_host(mut vm, mut rt, x, rest[1]) {
+                    .Ok(eq) => if eq { cnt += 1 }
+                    .Err(e) => return .Some(.Err(e))
+                }
+            }
+            return .Some(.Ok(jolt.vm.value.JVal.fixnum(cnt)))
+        }
+        if member == "disjoint" && rest.len() == 2 {
+            let a = match realize_coll_items_host(mut vm, mut rt, rest[0]) {
+                .Ok(v) => move v
+                .Err(e) => return .Some(.Err(e))
+            }
+            let b = match realize_coll_items_host(mut vm, mut rt, rest[1]) {
+                .Ok(v) => move v
+                .Err(e) => return .Some(.Err(e))
+            }
+            for x in a {
+                for y in b {
+                    match jvm_obj_equals_host(mut vm, mut rt, x, y) {
+                        .Ok(eq) => if eq { return .Some(.Ok(jolt.vm.value.JVal.false_val())) }
+                        .Err(e) => return .Some(.Err(e))
+                    }
+                }
+            }
+            return .Some(.Ok(jolt.vm.value.JVal.true_val()))
+        }
+    }
+    .None
+}
+
+priv fn lhm_find_idx_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    u: u64,
+    key: jolt.vm.value.JVal
+) -> Result<i64, jolt.vm.value.JVal> {
+    let i: u64 = 0
+    while i < rt.jvm.linked_hash_maps[u].entries.len() {
+        let k = rt.jvm.linked_hash_maps[u].entries[i].0
+        if jvm_obj_equals_host(mut vm, mut rt, k, key)? {
+            return .Ok(i.to_i64())
+        }
+        i += 1
+    }
+    .Ok(-1)
+}
+
+priv fn lhm_move_to_tail_host(mut rt: RuntimeHost, u: u64, idx: u64) {
+    let n = rt.jvm.linked_hash_maps[u].entries.len()
+    if idx + 1 >= n { return }
+    let pair = rt.jvm.linked_hash_maps[u].entries[idx]
+    let i = idx
+    while i + 1 < n {
+        rt.jvm.linked_hash_maps[u].entries[i] = rt.jvm.linked_hash_maps[u].entries[i + 1]
+        i += 1
+    }
+    rt.jvm.linked_hash_maps[u].entries[n - 1] = pair
 }
 
 priv fn equiv_with_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<bool, jolt.vm.value.JVal> {
@@ -1229,7 +1890,7 @@ priv fn equiv_with_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, a: jolt.vm
     let ja = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, a)
     let jb = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, b)
     if ja.is_some() || jb.is_some() {
-        return jvm_obj_equals_host(mut vm, mut rt, a, b)
+        return jvm_equiv_host(mut vm, mut rt, a, b)
     }
     let guard: u64 = 0
     while guard < 1_000_000 {
@@ -1240,6 +1901,8 @@ priv fn equiv_with_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, a: jolt.vm
             .NeedRealize(lz) => {
                 let _ = force_lazy_step_host(mut vm, mut rt, lz)?
             }
+            .NeedHost => return jvm_equiv_host(mut vm, mut rt, a, b)
+            .Err(msg) => return .Err(err_from_str(mut vm, msg))
         }
     }
     .Ok(false)
@@ -2239,37 +2902,34 @@ priv fn write_val_with_rt(
             return .Ok(())
         }
         .List { .. } | .Cons { .. } | .EmptyList { .. } | .Range { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .StringSeq { .. } => {
-            if mm_oid != no_id {
-                let meta = jolt.vm.ops.coll_meta(vm.heap, v)
-                if !meta.is_nil() || (pm_mask & (1u64 << 4u64)) != 0u64 {
-                    if try_pm_dispatch(mut vm, mut rt, mm_oid, v, meta, mut buf)? {
-                        return .Ok(())
-                    }
+            let meta = jolt.vm.ops.coll_meta(vm.heap, v)
+            if mm_oid != no_id && (!meta.is_nil() || (pm_mask & (1u64 << 4u64)) != 0u64) {
+                if try_pm_dispatch(mut vm, mut rt, mm_oid, v, meta, mut buf)? {
+                    return .Ok(())
                 }
-                if opts.print_meta && !meta.is_nil() {
-                    buf.push_byte('^')
-                    write_val_with_rt(mut vm, mut rt, meta, opts, depth + 1, mm_oid, pm_mask, mut buf)?
-                    buf.push_byte(' ')
-                }
-                buf.push_byte('(')
-                let cur = jolt.vm.ops.seq_of(mut vm.heap, v)
-                let shown: u64 = 0
-                while !cur.is_nil() {
-                    if shown >= cap {
-                        if shown > 0 { buf.push_byte(' ') }
-                        buf.push_str("...")
-                        break
-                    }
-                    if shown > 0 { buf.push_byte(' ') }
-                    let el = jolt.vm.ops.seq_first(mut vm.heap, cur)
-                    write_val_with_rt(mut vm, mut rt, el, opts, depth + 1, mm_oid, pm_mask, mut buf)?
-                    shown += 1
-                    cur = jolt.vm.ops.seq_next(mut vm.heap, cur)
-                }
-                buf.push_byte(')')
-                return .Ok(())
             }
-            buf.push_str(jolt.rt.print_read.pr_str_opts(vm.heap, v, opts))
+            if opts.print_meta && !meta.is_nil() {
+                buf.push_byte('^')
+                write_val_with_rt(mut vm, mut rt, meta, opts, depth + 1, mm_oid, pm_mask, mut buf)?
+                buf.push_byte(' ')
+            }
+            buf.push_byte('(')
+            let cur = jolt.vm.ops.seq_of(mut vm.heap, v)
+            let shown: u64 = 0
+            while !cur.is_nil() {
+                if shown >= cap {
+                    if shown > 0 { buf.push_byte(' ') }
+                    buf.push_str("...")
+                    break
+                }
+                if shown > 0 { buf.push_byte(' ') }
+                let el = jolt.vm.ops.seq_first(mut vm.heap, cur)
+                write_val_with_rt(mut vm, mut rt, el, opts, depth + 1, mm_oid, pm_mask, mut buf)?
+                shown += 1
+                let nr = map_str_err(mut vm, jolt.vm.ops.seq_rest_checked(mut vm.heap, cur))?
+                cur = jolt.vm.ops.seq_of(mut vm.heap, nr)
+            }
+            buf.push_byte(')')
             return .Ok(())
         }
         _ => {
@@ -4248,6 +4908,9 @@ pub fn dispatch_host(
         let cname = resolve_ns_imported_class_name(vm, rt, cname_raw)
         let rest: Vec<jolt.vm.value.JVal> = []
         for i in 1..args.len() { rest.push(args[i]) }
+        if new_jvm_coll_host(mut vm, mut rt, cname, rest) is .Some(res) {
+            return move res
+        }
         match jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, cname, rest) {
             .Ok(v) => return .Ok(v)
             .Err(m) => {
@@ -4513,6 +5176,17 @@ pub fn dispatch_host_io(
                 return .Ok(jolt.vm.ops.make_long(mut vm.heap, n))
             }
         }
+        if cname == "Objects" || cname == "java.util.Objects" {
+            if member == "equals" && rest.len() == 2 {
+                return .Ok(jolt.vm.value.JVal.bool_val(jvm_obj_equals_host(mut vm, mut rt, rest[0], rest[1])?))
+            }
+            if member == "hashCode" && rest.len() == 1 {
+                return .Ok(jolt.vm.value.JVal.fixnum(jvm_hash_code_host(mut vm, mut rt, rest[0])?.to_i64()))
+            }
+        }
+        if dispatch_arrays_collections_static_host(mut vm, mut rt, cname, member, rest) is .Some(res) {
+            return move res
+        }
         if jolt.rt.jvm_classes.resolve_class_name(rt.classes, cname).is_none() {
             if resolve_user_type_by_name(vm, active_ns_name(vm, rt), cname) is .Some(tid) {
                 return dispatch_user_class_method(mut vm, rt, jolt.vm.var_ns.CLASS_USER_BASE + tid, member, rest)
@@ -4535,6 +5209,9 @@ pub fn dispatch_host_io(
         let cname = resolve_ns_imported_class_name(vm, rt, cname_raw)
         let rest: Vec<jolt.vm.value.JVal> = []
         for i in 1..args.len() { rest.push(args[i]) }
+        if new_jvm_coll_host(mut vm, mut rt, cname, rest) is .Some(res) {
+            return move res
+        }
         let nr = jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, cname, rest)
         return map_str_err_rt(mut vm, mut rt, nr)
     }
@@ -4629,6 +5306,9 @@ pub fn dispatch_host_io(
         let cname = resolve_ns_imported_class_name(vm, rt, cname_raw)
         let rest: Vec<jolt.vm.value.JVal> = []
         for i in 1..args.len() { rest.push(args[i]) }
+        if new_jvm_coll_host(mut vm, mut rt, cname, rest) is .Some(res) {
+            return move res
+        }
         match jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, cname, rest) {
             .Ok(v) => return .Ok(v)
             .Err(m) => {
@@ -4749,7 +5429,7 @@ priv fn dispatch_rt_internal(
                 return .Ok(jolt.vm.value.JVal.bool_val(!eq_mode))
             }
             prev = el
-            rf = jolt.vm.ops.seq_rest(mut vm.heap, rf)
+            rf = map_str_err(mut vm, jolt.vm.ops.seq_rest_checked(mut vm.heap, rf))?
         }
         let cur = args[4]
         loop {
@@ -4770,7 +5450,7 @@ priv fn dispatch_rt_internal(
                 return .Ok(jolt.vm.value.JVal.bool_val(!eq_mode))
             }
             prev = el
-            cur = jolt.vm.ops.seq_rest(mut vm.heap, sv)
+            cur = map_str_err(mut vm, jolt.vm.ops.seq_rest_checked(mut vm.heap, sv))?
         }
         return .Ok(jolt.vm.value.JVal.bool_val(eq_mode))
     }
@@ -5125,6 +5805,17 @@ priv fn invoke_static_rt(
             }
         }
     }
+    if cname == "Objects" || cname == "java.util.Objects" {
+        if member == "equals" && rest.len() == 2 {
+            return .Ok(jolt.vm.value.JVal.bool_val(jvm_obj_equals_host(mut vm, mut rt, rest[0], rest[1])?))
+        }
+        if member == "hashCode" && rest.len() == 1 {
+            return .Ok(jolt.vm.value.JVal.fixnum(jvm_hash_code_host(mut vm, mut rt, rest[0])?.to_i64()))
+        }
+    }
+    if dispatch_arrays_collections_static_host(mut vm, mut rt, cname, member, rest) is .Some(res) {
+        return move res
+    }
     if jolt.rt.jvm_classes.resolve_class_name(rt.classes, cname).is_none() {
         if resolve_user_type_by_name(vm, active_ns_name(vm, rt), cname) is .Some(tid) {
             return dispatch_user_class_method(mut vm, rt, jolt.vm.var_ns.CLASS_USER_BASE + tid, member, rest)
@@ -5284,34 +5975,361 @@ priv fn invoke_method_rt(
             }
             return .Ok(jolt.vm.value.JVal.nil())
         }
-        if kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP {
-            if mname == "computeIfAbsent" && rest.len() == 2 {
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP || kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP {
+            let is_conc = kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP
+            if mname == "put" && rest.len() == 2 {
+                return hash_map_put_host(mut vm, mut rt, recv, rest[0], rest[1], is_conc)
+            }
+            if mname == "get" && rest.len() == 1 {
+                return hash_map_get_host(mut vm, mut rt, recv, rest[0], is_conc)
+            }
+            if mname == "getOrDefault" && rest.len() == 2 {
+                if is_conc && rest[0].is_nil() {
+                    return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
+                }
+                if hash_map_contains_key_host(mut vm, mut rt, recv, rest[0], is_conc)? {
+                    return hash_map_get_host(mut vm, mut rt, recv, rest[0], is_conc)
+                }
+                return .Ok(rest[1])
+            }
+            if mname == "containsKey" && rest.len() == 1 {
+                return .Ok(jolt.vm.value.JVal.bool_val(hash_map_contains_key_host(mut vm, mut rt, recv, rest[0], is_conc)?))
+            }
+            if mname == "remove" && rest.len() == 1 {
+                return hash_map_remove_host(mut vm, mut rt, recv, rest[0], is_conc)
+            }
+            if mname == "keySet" && rest.is_empty() {
+                return hash_map_key_set_host(mut vm, mut rt, recv)
+            }
+            if mname == "putIfAbsent" && rest.len() == 2 {
+                if is_conc && (rest[0].is_nil() || rest[1].is_nil()) {
+                    return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
+                }
+                let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get_idx(vm.heap, rt.jvm, recv))?
+                let (_, bidx, found_pos) = hash_map_find_host(mut vm, mut rt, u, rest[0])?
+                if found_pos is .Some(pos) {
+                    return .Ok(rt.jvm.hash_maps[u].buckets[bidx][pos].val)
+                }
+                let _ = hash_map_put_host(mut vm, mut rt, recv, rest[0], rest[1], is_conc)?
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+            if mname == "replace" && rest.len() == 2 {
+                if is_conc && (rest[0].is_nil() || rest[1].is_nil()) {
+                    return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
+                }
+                let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get_idx(vm.heap, rt.jvm, recv))?
+                let (_, bidx, found_pos) = hash_map_find_host(mut vm, mut rt, u, rest[0])?
+                if found_pos is .Some(pos) {
+                    let prev = rt.jvm.hash_maps[u].buckets[bidx][pos].val
+                    rt.jvm.hash_maps[u].buckets[bidx][pos].val = rest[1]
+                    return .Ok(prev)
+                }
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+            if mname == "replace" && rest.len() == 3 {
+                if is_conc && (rest[0].is_nil() || rest[1].is_nil() || rest[2].is_nil()) {
+                    return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
+                }
+                let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get_idx(vm.heap, rt.jvm, recv))?
+                let (_, bidx, found_pos) = hash_map_find_host(mut vm, mut rt, u, rest[0])?
+                if found_pos is .Some(pos) {
+                    let old_v = rt.jvm.hash_maps[u].buckets[bidx][pos].val
+                    if jvm_obj_equals_host(mut vm, mut rt, old_v, rest[1])? {
+                        rt.jvm.hash_maps[u].buckets[bidx][pos].val = rest[2]
+                        return .Ok(jolt.vm.value.JVal.true_val())
+                    }
+                }
+                return .Ok(jolt.vm.value.JVal.false_val())
+            }
+            if is_conc && mname == "computeIfAbsent" && rest.len() == 2 {
                 if rest[0].is_nil() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")) }
-                let has = map_str_err(mut vm, jolt.rt.jvm_nio_util.hash_map_contains_key(vm.heap, rt.jvm, recv, rest[0]))?
-                if jolt.vm.value.is_truthy(has) {
-                    return map_str_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get(vm.heap, rt.jvm, recv, rest[0]))
+                if hash_map_contains_key_host(mut vm, mut rt, recv, rest[0], true)? {
+                    return hash_map_get_host(mut vm, mut rt, recv, rest[0], true)
                 }
                 let nv = call_with_host(mut vm, mut rt, rest[1], [rest[0]])?
                 if !nv.is_nil() {
-                    let _ = map_str_err(mut vm, jolt.rt.jvm_nio_util.hash_map_put(vm.heap, mut rt.jvm, recv, rest[0], nv))?
+                    let _ = hash_map_put_host(mut vm, mut rt, recv, rest[0], nv, true)?
                 }
                 return .Ok(nv)
             }
-            if mname == "merge" && rest.len() == 3 {
+            if is_conc && mname == "merge" && rest.len() == 3 {
                 if rest[0].is_nil() || rest[1].is_nil() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")) }
-                let has = map_str_err(mut vm, jolt.rt.jvm_nio_util.hash_map_contains_key(vm.heap, rt.jvm, recv, rest[0]))?
-                let nv = if jolt.vm.value.is_truthy(has) {
-                    let old_v = map_str_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get(vm.heap, rt.jvm, recv, rest[0]))?
+                let nv = if hash_map_contains_key_host(mut vm, mut rt, recv, rest[0], true)? {
+                    let old_v = hash_map_get_host(mut vm, mut rt, recv, rest[0], true)?
                     call_with_host(mut vm, mut rt, rest[2], [old_v, rest[1]])?
                 } else {
                     rest[1]
                 }
                 if nv.is_nil() {
-                    let _ = map_str_err(mut vm, jolt.rt.jvm_nio_util.hash_map_remove(vm.heap, mut rt.jvm, recv, rest[0]))?
+                    let _ = hash_map_remove_host(mut vm, mut rt, recv, rest[0], true)?
                 } else {
-                    let _ = map_str_err(mut vm, jolt.rt.jvm_nio_util.hash_map_put(vm.heap, mut rt.jvm, recv, rest[0], nv))?
+                    let _ = hash_map_put_host(mut vm, mut rt, recv, rest[0], nv, true)?
                 }
                 return .Ok(nv)
+            }
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_SET {
+            if mname == "add" && rest.len() == 1 {
+                return .Ok(jolt.vm.value.JVal.bool_val(hash_set_add_host(mut vm, mut rt, recv, rest[0])?))
+            }
+            if mname == "contains" && rest.len() == 1 {
+                return .Ok(jolt.vm.value.JVal.bool_val(hash_set_contains_host(mut vm, mut rt, recv, rest[0])?))
+            }
+            if mname == "remove" && rest.len() == 1 {
+                return .Ok(jolt.vm.value.JVal.bool_val(hash_set_remove_host(mut vm, mut rt, recv, rest[0])?))
+            }
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST {
+            if mname == "indexOf" && rest.len() == 1 {
+                let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.array_list_get_idx(vm.heap, rt.jvm, recv))?
+                let i: u64 = 0
+                while i < rt.jvm.array_lists[u].len() {
+                    let el = rt.jvm.array_lists[u][i]
+                    if jvm_obj_equals_host(mut vm, mut rt, el, rest[0])? {
+                        return .Ok(jolt.vm.value.JVal.fixnum(i.to_i64()))
+                    }
+                    i += 1
+                }
+                return .Ok(jolt.vm.value.JVal.fixnum(-1))
+            }
+            if mname == "lastIndexOf" && rest.len() == 1 {
+                let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.array_list_get_idx(vm.heap, rt.jvm, recv))?
+                let i = rt.jvm.array_lists[u].len()
+                while i > 0 {
+                    i -= 1
+                    let el = rt.jvm.array_lists[u][i]
+                    if jvm_obj_equals_host(mut vm, mut rt, el, rest[0])? {
+                        return .Ok(jolt.vm.value.JVal.fixnum(i.to_i64()))
+                    }
+                }
+                return .Ok(jolt.vm.value.JVal.fixnum(-1))
+            }
+            if mname == "contains" && rest.len() == 1 {
+                let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.array_list_get_idx(vm.heap, rt.jvm, recv))?
+                let i: u64 = 0
+                while i < rt.jvm.array_lists[u].len() {
+                    let el = rt.jvm.array_lists[u][i]
+                    if jvm_obj_equals_host(mut vm, mut rt, el, rest[0])? {
+                        return .Ok(jolt.vm.value.JVal.true_val())
+                    }
+                    i += 1
+                }
+                return .Ok(jolt.vm.value.JVal.false_val())
+            }
+            if mname == "remove" && rest.len() == 1 && jolt.vm.ops.as_i64_exact(vm.heap, rest[0]).is_none() {
+                let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.array_list_get_idx(vm.heap, rt.jvm, recv))?
+                let i: u64 = 0
+                while i < rt.jvm.array_lists[u].len() {
+                    let el = rt.jvm.array_lists[u][i]
+                    if jvm_obj_equals_host(mut vm, mut rt, el, rest[0])? {
+                        let _ = map_str_err(mut vm, jolt.rt.jvm_nio_util.array_list_remove_at(vm.heap, mut rt.jvm, recv, i.to_i64()))?
+                        return .Ok(jolt.vm.value.JVal.true_val())
+                    }
+                    i += 1
+                }
+                return .Ok(jolt.vm.value.JVal.false_val())
+            }
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE && mname == "contains" && rest.len() == 1 {
+            let u = map_idx_err(mut vm, jolt.rt.jvm_nio_util.deque_get_idx(vm.heap, rt.jvm, recv))?
+            let cap = rt.jvm.array_deques[u].buf.len()
+            if cap > 0 {
+                let h = rt.jvm.array_deques[u].head
+                let i: u64 = 0
+                while i < rt.jvm.array_deques[u].count {
+                    let el = rt.jvm.array_deques[u].buf[(h + i) % cap]
+                    if jvm_obj_equals_host(mut vm, mut rt, el, rest[0])? {
+                        return .Ok(jolt.vm.value.JVal.true_val())
+                    }
+                    i += 1
+                }
+            }
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_LIST && pidx.to_u64() < rt.jvm.linked_lists.len() {
+            let u = pidx.to_u64()
+            if mname == "contains" && rest.len() == 1 {
+                let i: u64 = 0
+                while i < rt.jvm.linked_lists[u].len() {
+                    let el = rt.jvm.linked_lists[u][i]
+                    if jvm_obj_equals_host(mut vm, mut rt, el, rest[0])? {
+                        return .Ok(jolt.vm.value.JVal.true_val())
+                    }
+                    i += 1
+                }
+                return .Ok(jolt.vm.value.JVal.false_val())
+            }
+            if mname == "remove" && rest.len() == 1 && jolt.vm.ops.as_i64_exact(vm.heap, rest[0]).is_none() {
+                let i: u64 = 0
+                while i < rt.jvm.linked_lists[u].len() {
+                    let el = rt.jvm.linked_lists[u][i]
+                    if jvm_obj_equals_host(mut vm, mut rt, el, rest[0])? {
+                        let next_ll: Vec<jolt.vm.value.JVal> = []
+                        for j in 0..rt.jvm.linked_lists[u].len() {
+                            if j != i { next_ll.push(rt.jvm.linked_lists[u][j]) }
+                        }
+                        rt.jvm.linked_lists[u] = move next_ll
+                        return .Ok(jolt.vm.value.JVal.true_val())
+                    }
+                    i += 1
+                }
+                return .Ok(jolt.vm.value.JVal.false_val())
+            }
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP && pidx.to_u64() < rt.jvm.linked_hash_maps.len() {
+            let u = pidx.to_u64()
+            if mname == "put" && rest.len() == 2 {
+                let idx = lhm_find_idx_host(mut vm, mut rt, u, rest[0])?
+                if idx >= 0 {
+                    let prev = rt.jvm.linked_hash_maps[u].entries[idx.to_u64()].1
+                    rt.jvm.linked_hash_maps[u].entries[idx.to_u64()].1 = rest[1]
+                    if rt.jvm.linked_hash_maps[u].access_order { lhm_move_to_tail_host(mut rt, u, idx.to_u64()) }
+                    return .Ok(prev)
+                }
+                rt.jvm.linked_hash_maps[u].entries.push((rest[0], rest[1]))
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+            if (mname == "get" || mname == "getOrDefault") && (rest.len() == 1 || rest.len() == 2) {
+                let idx = lhm_find_idx_host(mut vm, mut rt, u, rest[0])?
+                if idx >= 0 {
+                    let val = rt.jvm.linked_hash_maps[u].entries[idx.to_u64()].1
+                    if rt.jvm.linked_hash_maps[u].access_order { lhm_move_to_tail_host(mut rt, u, idx.to_u64()) }
+                    return .Ok(val)
+                }
+                return .Ok(if rest.len() == 2 { rest[1] } else { jolt.vm.value.JVal.nil() })
+            }
+            if mname == "containsKey" && rest.len() == 1 {
+                let idx = lhm_find_idx_host(mut vm, mut rt, u, rest[0])?
+                return .Ok(jolt.vm.value.JVal.bool_val(idx >= 0))
+            }
+            if mname == "remove" && rest.len() == 1 {
+                let idx = lhm_find_idx_host(mut vm, mut rt, u, rest[0])?
+                if idx < 0 { return .Ok(jolt.vm.value.JVal.nil()) }
+                let prev = rt.jvm.linked_hash_maps[u].entries[idx.to_u64()].1
+                let next_e: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+                for i in 0..rt.jvm.linked_hash_maps[u].entries.len() {
+                    if i.to_i64() != idx { next_e.push(rt.jvm.linked_hash_maps[u].entries[i]) }
+                }
+                rt.jvm.linked_hash_maps[u].entries = move next_e
+                return .Ok(prev)
+            }
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE && pidx.to_u64() < rt.jvm.blocking_queues.len() {
+            let u = pidx.to_u64()
+            if mname == "contains" && rest.len() == 1 {
+                let i: u64 = 0
+                while i < rt.jvm.blocking_queues[u].items.len() {
+                    let el = rt.jvm.blocking_queues[u].items[i]
+                    if jvm_obj_equals_host(mut vm, mut rt, el, rest[0])? {
+                        return .Ok(jolt.vm.value.JVal.true_val())
+                    }
+                    i += 1
+                }
+                return .Ok(jolt.vm.value.JVal.false_val())
+            }
+            if mname == "remove" && rest.len() == 1 {
+                let i: u64 = 0
+                while i < rt.jvm.blocking_queues[u].items.len() {
+                    let el = rt.jvm.blocking_queues[u].items[i]
+                    if jvm_obj_equals_host(mut vm, mut rt, el, rest[0])? {
+                        let next_q: Vec<jolt.vm.value.JVal> = []
+                        for j in 0..rt.jvm.blocking_queues[u].items.len() {
+                            if j != i { next_q.push(rt.jvm.blocking_queues[u].items[j]) }
+                        }
+                        rt.jvm.blocking_queues[u].items = move next_q
+                        return .Ok(jolt.vm.value.JVal.true_val())
+                    }
+                    i += 1
+                }
+                return .Ok(jolt.vm.value.JVal.false_val())
+            }
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_OPTIONAL && pidx.to_u64() < rt.jvm.optionals.len() {
+            let o = rt.jvm.optionals[pidx.to_u64()]
+            if mname == "equals" && rest.len() == 1 {
+                if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, rest[0]) is .Some((_, ok, op)) {
+                    if ok == jolt.rt.jvm_nio_util.JVM_KIND_OPTIONAL && op.to_u64() < rt.jvm.optionals.len() {
+                        let b = rt.jvm.optionals[op.to_u64()]
+                        if o.present != b.present { return .Ok(jolt.vm.value.JVal.false_val()) }
+                        let eq = if o.present { jvm_obj_equals_host(mut vm, mut rt, o.val, b.val)? } else { true }
+                        return .Ok(jolt.vm.value.JVal.bool_val(eq))
+                    }
+                }
+                return .Ok(jolt.vm.value.JVal.false_val())
+            }
+            if mname == "hashCode" && rest.is_empty() {
+                let h = if o.present { jvm_hash_code_host(mut vm, mut rt, o.val)? } else { 0i32 }
+                return .Ok(jolt.vm.value.JVal.fixnum(h.to_i64()))
+            }
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_LIST && pidx.to_u64() < rt.jvm.unmod_lists.len() {
+            if mname == "contains" && rest.len() == 1 {
+                let u = pidx.to_u64()
+                let i: u64 = 0
+                while i < rt.jvm.unmod_lists[u].len() {
+                    let el = rt.jvm.unmod_lists[u][i]
+                    if jvm_obj_equals_host(mut vm, mut rt, el, rest[0])? {
+                        return .Ok(jolt.vm.value.JVal.true_val())
+                    }
+                    i += 1
+                }
+                return .Ok(jolt.vm.value.JVal.false_val())
+            }
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_SET && pidx.to_u64() < rt.jvm.unmod_sets.len() {
+            if mname == "contains" && rest.len() == 1 {
+                let u = pidx.to_u64()
+                let i: u64 = 0
+                while i < rt.jvm.unmod_sets[u].len() {
+                    let el = rt.jvm.unmod_sets[u][i]
+                    if jvm_obj_equals_host(mut vm, mut rt, el, rest[0])? {
+                        return .Ok(jolt.vm.value.JVal.true_val())
+                    }
+                    i += 1
+                }
+                return .Ok(jolt.vm.value.JVal.false_val())
+            }
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_MAP && pidx.to_u64() < rt.jvm.unmod_maps.len() {
+            let u = pidx.to_u64()
+            if mname == "get" && rest.len() == 1 {
+                let i: u64 = 0
+                while i < rt.jvm.unmod_maps[u].len() {
+                    let k = rt.jvm.unmod_maps[u][i].0
+                    let v = rt.jvm.unmod_maps[u][i].1
+                    if jvm_obj_equals_host(mut vm, mut rt, k, rest[0])? {
+                        return .Ok(v)
+                    }
+                    i += 1
+                }
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+            if mname == "containsKey" && rest.len() == 1 {
+                let i: u64 = 0
+                while i < rt.jvm.unmod_maps[u].len() {
+                    let k = rt.jvm.unmod_maps[u][i].0
+                    if jvm_obj_equals_host(mut vm, mut rt, k, rest[0])? {
+                        return .Ok(jolt.vm.value.JVal.true_val())
+                    }
+                    i += 1
+                }
+                return .Ok(jolt.vm.value.JVal.false_val())
+            }
+            if mname == "keySet" && rest.is_empty() {
+                let keys: Vec<jolt.vm.value.JVal> = []
+                for p in rt.jvm.unmod_maps[u] { keys.push(p.0) }
+                let hs = jolt.rt.jvm_nio_util.hash_set_new(mut vm.heap, mut rt.jvm)
+                let rm = jolt.vm.heap.root_mark(vm.heap)
+                jolt.vm.heap.push_root(mut vm.heap, hs)
+                let res: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = .Ok(hs)
+                for k in keys {
+                    match hash_set_add_host(mut vm, mut rt, hs, k) {
+                        .Ok(_) => ()
+                        .Err(e) => { res = .Err(e); break }
+                    }
+                }
+                jolt.vm.heap.pop_roots(mut vm.heap, rm)
+                return move res
             }
         }
     }
@@ -5449,6 +6467,9 @@ priv fn invoke_method_rt(
         if mname == "invoke" {
             return call_with_host(mut vm, mut rt, recv, rest)
         }
+        if mname == "equiv" && rest.len() == 1 {
+            return .Ok(jolt.vm.value.JVal.bool_val(equiv_with_host(mut vm, mut rt, recv, rest[0])?))
+        }
         if jolt.rt.jvm_clojure.dispatch_coll_method(mut vm.heap, recv, mname, rest) is .Ok(v) {
             return .Ok(v)
         }
@@ -5457,7 +6478,7 @@ priv fn invoke_method_rt(
     if mname == "invoke" && (recv.is_host_fn() || recv.is_keyword() || recv.is_sym_spelling() || (recv.is_obj() && (vm.heap.objs[recv.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod { .. }))) {
         return call_with_host(mut vm, mut rt, recv, rest)
     }
-    if jolt.rt.jvm_nio_util.classify_jvm_coll(vm.heap, recv) != 0u8 {
+    if jolt.rt.jvm_nio_util.classify_jvm_coll(vm.heap, recv) != 0u8 || jolt.rt.jvm_nio_util.is_record_val(vm.heap, recv) {
         if mname == "equals" && rest.len() == 1 {
             return .Ok(jolt.vm.value.JVal.bool_val(jvm_obj_equals_host(mut vm, mut rt, recv, rest[0])?))
         }

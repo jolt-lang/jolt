@@ -2084,7 +2084,7 @@ test "jolt_rt_reg4l_range_lazy_entry_cycle_and_iterative_keys" {
         // 1. Finding #1: infinite, non-long, and large finite ranges (exact numeric types, no full materialization).
         assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (not (= (java.util.ArrayList.) (range))) (not (.equals (java.util.ArrayList.) (range))) (not (= (range) (java.util.ArrayList.))) (not (= [] (range))))"))
         assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al (doto (java.util.ArrayList.) (.add 0M) (.add 1M)) af (doto (java.util.ArrayList.) (.add 0.0) (.add 1.0)) r (range 0M 2M 1M)] (and (= al r) (.equals al r) (= (.hashCode al) (.hashCode r) 992) (not (= af r))))"))
-        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al (doto (java.util.ArrayList.) (.add 0) (.add 1/2) (.add 1) (.add 3/2)) r (range 0 2 1/2)] (and (= al r) (.equals al r) (= (.hashCode al) (.hashCode r) 926436)))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al-long (doto (java.util.ArrayList.) (.add 0) (.add 1/2) (.add 1) (.add 3/2)) al-bi (doto (java.util.ArrayList.) (.add 0) (.add 1/2) (.add 1N) (.add 3/2)) r (range 0 2 1/2)] (and (not (.equals al-long r)) (.equals al-bi r) (= al-long r) (= al-bi r) (= (.hashCode al-bi) (.hashCode r) 926436)))"))
         assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al (doto (java.util.ArrayList.) (.add 0N) (.add 1N)) af (doto (java.util.ArrayList.) (.add 0.0) (.add 1.0)) r (range 0N 2N)] (and (= al r) (.equals al r) (= (.hashCode al) (.hashCode r) 962) (not (= af r))))"))
         assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [al (doto (java.util.ArrayList.) (.add 0.0) (.add 0.5)) r (range 0.0 1.0 0.5)] (and (= al r) (.equals al r) (= (.hashCode al) (.hashCode r) 1071645633)))"))
         assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (not (= (doto (java.util.ArrayList.) (.add 0)) (range 100000000))) (not (.equals (doto (java.util.ArrayList.) (.add 0)) (range 100000000))) (not (= (doto (java.util.ArrayList.) (.add 0.0)) (range 0.0 1e9 1.0))) (not (.equals (doto (java.util.ArrayList.) (.add 0.0)) (range 0.0 1e9 1.0))))"))
@@ -2105,5 +2105,55 @@ test "jolt_rt_reg4l_range_lazy_entry_cycle_and_iterative_keys" {
         assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [wrap-hs (fn [x] (loop [i 0 acc x] (if (= i 200) acc (recur (inc i) (doto (java.util.HashSet.) (.add acc)))))) s1 (wrap-hs 1) s2 (wrap-hs 1) s3 (wrap-hs 2)] (and (= s1 s2) (.equals s1 s2) (= (.hashCode s1) (.hashCode s2)) (not (= s1 s3))))"))
         assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [wrap-hm-k (fn [x] (loop [i 0 acc x] (if (= i 200) acc (recur (inc i) (doto (java.util.HashMap.) (.put acc :v)))))) m1 (wrap-hm-k 1) m2 (wrap-hm-k 1) m3 (wrap-hm-k 2)] (and (= m1 m2) (.equals m1 m2) (= (.hashCode m1) (.hashCode m2)) (not (= m1 m3))))"))
         assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [wrap-hm-j (fn [x] (loop [i 0 acc x] (if (= i 100) acc (recur (inc i) (doto (java.util.HashMap.) (.put acc :v)))))) wrap-hm-p (fn [x] (loop [i 0 acc x] (if (= i 100) acc (recur (inc i) {acc :v})))) wrap-hs-j (fn [x] (loop [i 0 acc x] (if (= i 100) acc (recur (inc i) (doto (java.util.HashSet.) (.add acc)))))) wrap-hs-p (fn [x] (loop [i 0 acc x] (if (= i 100) acc (recur (inc i) #{acc})))) mj (wrap-hm-j 1) mp (wrap-hm-p 1) sj (wrap-hs-j 1) sp (wrap-hs-p 1)] (and (= mj mp) (= (.hashCode mj) (.hashCode mp)) (= sj sp) (= (.hashCode sj) (.hashCode sp))))"))
+    }
+}
+
+test "jolt_rt_reg4m_collisions_ratio_float_lazy_keys_cycles_records_and_dec_err" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        // 1. Finding #1: MapProbe & SetProbe collision backtracking discards failed candidate work.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [a {0 0 1 0} b {0 -1 1 -1} s (fn [x y] (doto (java.util.HashSet.) (.add x) (.add y))) m (fn [x y] (doto (java.util.HashMap.) (.put x 1) (.put y 1)))] (and (.equals (s a b) (s b a)) (.equals (m a b) (m b a))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [a {0 0 1 0} b {0 -1 1 -1} c {0 1 1 1} s (fn [x y z] (doto (java.util.HashSet.) (.add x) (.add y) (.add z))) m1 (doto (java.util.HashMap.) (.put a 1) (.put b 2) (.put c 3)) m2 (doto (java.util.HashMap.) (.put c 3) (.put b 2) (.put a 1)) m3 (doto (java.util.HashMap.) (.put c 1) (.put b 2) (.put a 3)) pm {c 3 b 2 a 1}] (and (.equals (s a b c) (s c b a)) (.equals m1 m2) (not (.equals m1 m3)) (.equals m1 pm) (= m1 pm)))"))
+
+        // 2. Finding #2: Ratio->BigInt, Float32 preservation in ranges, and = vs .equals NaN parity.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [r (range 0 2 1/2) a (doto (java.util.ArrayList.) (.add 0) (.add 1/2) (.add 1) (.add 3/2)) b (doto (java.util.ArrayList.) (.add 0) (.add 1/2) (.add 1N) (.add 3/2))] (and (not (.equals a r)) (.equals b r) (= a r) (= b r) (= (.hashCode b) (.hashCode r) 926436)))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [r1 (range (float 1) 2) r2 (range (float 1) 3) af (doto (java.util.ArrayList.) (.add (float 1))) ad (doto (java.util.ArrayList.) (.add (double 1))) afd (doto (java.util.ArrayList.) (.add (float 1)) (.add (double 2)))] (and (= (.hashCode r1) 1065353247) (= (.hashCode r2) -260045887) (.equals af r1) (not (.equals ad r1)) (= ad r1) (.equals afd r2)))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [an (doto (java.util.ArrayList.) (.add ##NaN))] (and (not (= an [##NaN])) (.equals an [##NaN]) (= an (doto (java.util.ArrayList.) (.add ##NaN)))))"))
+
+        // 3. Finding #3: host-trampoline lazy keys & elements across JVM collection operations.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [k (lazy-seq [1]) m (doto (java.util.HashMap.) (.put k :ok))] (.hashCode k) (and (= :ok (.get m k)) (= :ok (.get m [1])) (.containsKey m [1])))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [k (lazy-seq [1]) s (doto (java.util.HashSet.) (.add k))] (.hashCode k) (and (.contains s k) (.contains s [1]) (.remove s [1]) (.isEmpty s)))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [k (lazy-seq [1]) m (doto (java.util.concurrent.ConcurrentHashMap.) (.put k :ok))] (.hashCode k) (and (= :ok (.get m k)) (= :ok (.get m [1])) (= :ok (.computeIfAbsent m [1] (fn [_] :bad)))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [bad (cons 2 (lazy-seq (throw (Exception. \"tail\")))) al (doto (java.util.ArrayList.) (.add 1))] (and (not (.contains al bad)) (= -1 (.indexOf al bad)) (= -1 (.lastIndexOf al bad)) (not (.remove al bad)) (not (.equals bad al))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [k (lazy-seq [1]) lhm (doto (java.util.LinkedHashMap.) (.put k :v)) ll (doto (java.util.LinkedList.) (.add k)) dq (doto (java.util.ArrayDeque.) (.add k)) o1 (java.util.Optional/of k) o2 (java.util.Optional/of [1])] (and (= :v (.get lhm [1])) (.containsKey lhm [1]) (.contains ll [1]) (.contains dq [1]) (.equals o1 o2) (= (.hashCode o1) (.hashCode o2) 32)))"))
+
+        // 4. Finding #4: cyclic lazy tails, wrapped infinite ranges, and reverse synthetic entries.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [p (atom nil) s (lazy-seq (cons 1 @p))] (reset! p s) (let [c1 (cons 0 s) c2 (cons 0 s)] (and (integer? (.hashCode c1)) (= (.hashCode c1) (.hashCode c2)) (= c1 c2) (.equals c1 c2) (not (= c1 [0 1])))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [lr (lazy-seq (range)) r (range) al (java.util.ArrayList.)] (and (integer? (.hashCode lr)) (= (.hashCode lr) (.hashCode r)) (= lr r) (not (= al lr)) (not (.equals al lr))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (doto (java.util.ArrayList.) (.add 0))] (.add a a) (let [b (doto (java.util.ArrayList.) (.add 0) (.add a)) al2 (doto (java.util.ArrayList.) (.add b)) lz (lazy-seq {0 a})] (and (= lz al2) (.equals lz al2) (= (.hashCode lz) (.hashCode al2)))))"))
+
+        // 5. Finding #5: iterative record hashing & structural equality consistency (depth 200).
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(do (defrecord R4m [x]) (let [a [(->R4m (java.util.ArrayList.))] b [(->R4m [])]] (and (= a b) (.equals a b) (= (.hashCode a) (.hashCode b)))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(do (defrecord R4mDeep [x]) (let [mk (fn [v] (loop [i 0 acc v] (if (= i 200) acc (recur (inc i) (->R4mDeep acc))))) r1 (mk 1) r2 (mk 1) r3 (mk 2)] (and (= r1 r2) (.equals r1 r2) (= (.hashCode r1) (.hashCode r2)) (not (= r1 r3)))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(do (defrecord R4mExt [x]) (let [r1 (assoc (->R4mExt (java.util.ArrayList.)) :z (lazy-seq [1])) r2 (assoc (->R4mExt []) :z [1])] (and (= r1 r2) (.equals r1 r2) (= (.hashCode r1) (.hashCode r2)))))"))
+
+        // 6. Finding #6: non-terminating decimal expansion throws ArithmeticException consistently.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(= 0M (first (range 0M 1M 1/3)))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(try (.equals (doto (java.util.ArrayList.) (.add 0M)) (range 0M 1M 1/3)) false (catch ArithmeticException _ true))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(try (rest (range 0M 1M 1/3)) false (catch ArithmeticException _ true))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(try (.hashCode (range 0M 1M 1/3)) false (catch ArithmeticException _ true))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(try (vec (range 0M 1M 1/3)) false (catch ArithmeticException _ true))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(try (nth (range 0M 1M 1/3) 1) false (catch ArithmeticException _ true))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(try (pr-str (range 0M 1M 1/3)) false (catch ArithmeticException _ true))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(not (apply = (range 0M 1M 1/3) [0M]))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(try (apply = 0M (range 0M 1M 1/3)) false (catch ArithmeticException _ true))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(try (clojure.lang.RT/next (range 0M 1M 1/3)) false (catch ArithmeticException _ true))"))
+
+        // 7. Pre-4n hardening: 1-arg JVM collection ctors, getOrDefault, unmodifiable*, Arrays/*, Collections/* with fresh unrealized lazy seqs.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [k1 (lazy-seq [1]) hm (java.util.HashMap. {k1 :ok}) k2 (lazy-seq [1]) hs (java.util.HashSet. [k2]) k3 (lazy-seq [1]) al (java.util.ArrayList. k3) k4 (lazy-seq [1]) cm (java.util.concurrent.ConcurrentHashMap. {k4 :ok}) um (java.util.Collections/unmodifiableMap hm) k5 (lazy-seq [1]) k6 (lazy-seq [1]) k7 (lazy-seq [1]) a1 (into-array Object [k7]) a2 (into-array Object [[1]])] (and (= :ok (.get hm k1)) (= :ok (.get hm [1])) (.contains hs [1]) (= 1 (.size al)) (.contains al 1) (= :ok (.getOrDefault cm [1] :miss)) (= :miss (.getOrDefault cm [2] :miss)) (= :ok (.get um [1])) (.containsKey um [1]) (= 2 (java.util.Collections/frequency [k5 [1]] [1])) (= 1 (java.util.Collections/frequency [k6 [2]] [1])) (java.util.Arrays/equals a1 a2) (= (java.util.Arrays/hashCode a1) (java.util.Arrays/hashCode a2))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [cm (java.util.concurrent.ConcurrentHashMap.)] (and (try (.getOrDefault cm nil :miss) false (catch NullPointerException _ true)) (try (java.util.concurrent.ConcurrentHashMap. {nil :v}) false (catch NullPointerException _ true)) (try (java.util.concurrent.ConcurrentHashMap. {:k nil}) false (catch NullPointerException _ true))))"))
     }
 }

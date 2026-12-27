@@ -3181,6 +3181,8 @@ priv fn eval_equiv_lazy(mut vm: Vm, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal
                                     .True => ()
                                     .False => return .False
                                     .NeedRealize(lz) => return .NeedRealize(lz)
+                                    .NeedHost => return .NeedHost
+                                    .Err(msg) => return .Err(msg)
                                 }
                             }
                             return .True
@@ -4305,7 +4307,7 @@ priv fn fast_eval_small(
                 match eval_equiv_lazy(mut vm, a0, a1) {
                     .True => ()
                     .False => return .Some(.Ok(b_f))
-                    .NeedRealize(_) => return .None
+                    .NeedRealize(_) | .NeedHost | .Err(_) => return .None
                 }
             }
             if argc >= 3u64 {
@@ -4313,7 +4315,7 @@ priv fn fast_eval_small(
                 match eval_equiv_lazy(mut vm, a1, a2) {
                     .True => ()
                     .False => return .Some(.Ok(b_f))
-                    .NeedRealize(_) => return .None
+                    .NeedRealize(_) | .NeedHost | .Err(_) => return .None
                 }
             }
             if argc >= 4u64 {
@@ -4321,7 +4323,7 @@ priv fn fast_eval_small(
                 match eval_equiv_lazy(mut vm, a2, a3) {
                     .True => ()
                     .False => return .Some(.Ok(b_f))
-                    .NeedRealize(_) => return .None
+                    .NeedRealize(_) | .NeedHost | .Err(_) => return .None
                 }
             }
             .Some(.Ok(b_t))
@@ -4333,7 +4335,7 @@ priv fn fast_eval_small(
                 match eval_equiv_lazy(mut vm, a0, a1) {
                     .True => ()
                     .False => return .Some(.Ok(b_t))
-                    .NeedRealize(_) => return .None
+                    .NeedRealize(_) | .NeedHost | .Err(_) => return .None
                 }
             }
             if argc >= 3u64 {
@@ -4341,7 +4343,7 @@ priv fn fast_eval_small(
                 match eval_equiv_lazy(mut vm, a1, a2) {
                     .True => ()
                     .False => return .Some(.Ok(b_t))
-                    .NeedRealize(_) => return .None
+                    .NeedRealize(_) | .NeedHost | .Err(_) => return .None
                 }
             }
             if argc >= 4u64 {
@@ -4349,7 +4351,7 @@ priv fn fast_eval_small(
                 match eval_equiv_lazy(mut vm, a2, a3) {
                     .True => ()
                     .False => return .Some(.Ok(b_t))
-                    .NeedRealize(_) => return .None
+                    .NeedRealize(_) | .NeedHost | .Err(_) => return .None
                 }
             }
             .Some(.Ok(b_f))
@@ -4727,6 +4729,8 @@ priv fn invoke_fast_builtin_regs(
                     .True => ()
                     .False => return complete_call_with_value(mut vm, slot, ret_reg, jolt.vm.value.JVal.bool_val(!eq_mode), is_tail)
                     .NeedRealize(lz) => return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
+                    .NeedHost => return make_external_host_regs(vm.fibers[su].regs, arg_base, argc, host_fn_id, ret_reg, is_tail)
+                    .Err(msg) => return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, msg, nil_v))
                 }
             }
             return complete_call_with_value(mut vm, slot, ret_reg, jolt.vm.value.JVal.bool_val(eq_mode), is_tail)
@@ -5924,6 +5928,7 @@ priv fn streaming_hfn_step(
                 .True => .Cont(x)
                 .False => .Done(jolt.vm.value.JVal.false_val())
                 .NeedRealize(lz) => .NeedRealize(lz)
+                .NeedHost | .Err(_) => .NeedHost
             }
         }
         HFN_CORE_NOT_EQ => {
@@ -5932,6 +5937,7 @@ priv fn streaming_hfn_step(
                 .True => .Cont(x)
                 .False => .Done(jolt.vm.value.JVal.true_val())
                 .NeedRealize(lz) => .NeedRealize(lz)
+                .NeedHost | .Err(_) => .NeedHost
             }
         }
         HFN_CORE_NUM_EQ => {
@@ -6123,13 +6129,20 @@ priv fn exec_streaming_host_fn_apply(
                 .Done(v) => return .Some(finish_streaming_apply(mut vm, slot, ret_reg, v))
                 .NeedRealize(lz) => return .Some(push_lazy_force_and_retry(mut vm, slot, cur_pc, lz))
                 .NeedHost => {
-                    let rest_t = jolt.vm.ops.seq_rest(mut vm.heap, sv)
+                    let rest_t = match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
+                        .Ok(r) => r
+                        .Err(m) => return .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
+                    }
                     return dispatch_lazy_eq_host_fallback(mut vm, hid, acc, el, jolt.vm.value.JVal.nil(), rest_t, ret_reg)
                 }
                 .Failed(e) => return .Some(raise_exc(mut vm, slot, e))
             }
         }
-        cur = fast_lazy_unwrap(vm.heap, jolt.vm.ops.seq_rest(mut vm.heap, sv))
+        let next_s = match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
+            .Ok(r) => r
+            .Err(m) => return .Some(raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil())))
+        }
+        cur = fast_lazy_unwrap(vm.heap, next_s)
     }
 
     if count == 0u64 {
@@ -6228,7 +6241,11 @@ priv fn exec_apply_op(
                             let sv = vm_record_seq_val(mut vm, cur_t)
                             let head = jolt.vm.ops.seq_first(mut vm.heap, sv)
                             all_fixed.push(head)
-                            cur_t = fast_lazy_unwrap(vm.heap, jolt.vm.ops.seq_rest(mut vm.heap, sv))
+                            let next_t = match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
+                                .Ok(r) => r
+                                .Err(m) => return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, m, jolt.vm.value.JVal.nil()))
+                            }
+                            cur_t = fast_lazy_unwrap(vm.heap, next_t)
                         }
                         if all_fixed.len() < p_cnt || is_realized_empty_seq(vm.heap, cur_t) {
                             return do_call_closure(mut vm, slot, callee, pid, all_fixed, ret_reg, false, jit_hot_threshold)
@@ -6873,6 +6890,15 @@ priv fn exec_inner_op(
                     .Continue
                 }
                 .NeedRealize(lz) => push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
+                .NeedHost => {
+                    if vm.host_fn_by_name.get_view("clojure.core/=") is .Some(eq_hid) {
+                        make_external_host_slice([lhs, rhs], eq_hid.to_owned(), a.to_u16(), false)
+                    } else {
+                        vm.fibers[su].regs[au] = jolt.vm.value.JVal.false_val()
+                        .Continue
+                    }
+                }
+                .Err(msg) => raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, msg, nil_v))
             }
         }
         jolt.vm.bytecode.OP_IDENTICAL => {
@@ -6987,6 +7013,8 @@ priv fn exec_inner_op(
                     .True => true
                     .False => false
                     .NeedRealize(lz) => return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
+                    .NeedHost => false
+                    .Err(msg) => return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, msg, nil_v))
                 }
             }
             if take {
@@ -7193,7 +7221,14 @@ priv fn exec_inner_op(
             }
             match jolt.vm.ops.coll_nth_alloc(mut vm.heap, target, idx.to_u32()) {
                 .Ok(v) => { vm.fibers[su].regs[au] = v; .Continue }
-                .Err(msg) => raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, msg, nil_v))
+                .Err(msg) => {
+                    let cid = if msg.starts_with("ArithmeticException") || msg.contains("Non-terminating") || msg.contains("scale overflow") {
+                        jolt.vm.var_ns.CLASS_ARITHMETIC
+                    } else {
+                        jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS
+                    }
+                    raise_exc(mut vm, slot, make_throwable(mut vm, cid, msg, nil_v))
+                }
             }
         }
         jolt.vm.bytecode.OP_NTH_DEFAULT => {
@@ -7206,7 +7241,15 @@ priv fn exec_inner_op(
                 if find_unrealized_lazy_up_to(vm.heap, target, idx.to_u64() + 1u64) is .Some(lz) {
                     return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
                 }
-                jolt.vm.ops.coll_nth_alloc(mut vm.heap, target, idx.to_u32()).ok() ?? def_v
+                match jolt.vm.ops.coll_nth_alloc(mut vm.heap, target, idx.to_u32()) {
+                    .Ok(rv) => rv
+                    .Err(msg) => {
+                        if msg.starts_with("ArithmeticException") || msg.contains("Non-terminating") || msg.contains("scale overflow") {
+                            return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, msg, nil_v))
+                        }
+                        def_v
+                    }
+                }
             }
             vm.fibers[su].regs[au] = v
             .Continue
@@ -7345,7 +7388,10 @@ priv fn exec_inner_op(
             }
             let rv = fast_lazy_unwrap(vm.heap, src)
             let sv = vm_record_seq_val(mut vm, rv)
-            let r = jolt.vm.ops.seq_rest(mut vm.heap, sv)
+            let r = match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
+                .Ok(v) => v
+                .Err(msg) => return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, msg, nil_v))
+            }
             if find_unrealized_lazy_head(vm.heap, r) is .Some(lz2) {
                 return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz2)
             }
@@ -7364,7 +7410,11 @@ priv fn exec_inner_op(
             }
             let rv = fast_lazy_unwrap(vm.heap, src)
             let sv = vm_record_seq_val(mut vm, rv)
-            vm.fibers[su].regs[au] = jolt.vm.ops.seq_rest(mut vm.heap, sv)
+            let r = match jolt.vm.ops.seq_rest_checked(mut vm.heap, sv) {
+                .Ok(v) => v
+                .Err(msg) => return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, msg, nil_v))
+            }
+            vm.fibers[su].regs[au] = r
             .Continue
         }
         jolt.vm.bytecode.OP_SEQ => {

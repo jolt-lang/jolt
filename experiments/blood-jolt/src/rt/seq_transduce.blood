@@ -610,7 +610,7 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
                     return .Ok(nil_v)
                 }
             }
-            let nxt = jolt.vm.ops.add_promote(mut vm.heap, start, step).ok() ?? start
+            let nxt = jolt.vm.ops.add_promote(mut vm.heap, start, step)?
             let r = jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
                 start: nxt, end, step, is_long: false, cur_i64: 0, end_i64: 0, step_i64: 0, meta
             })
@@ -720,7 +720,18 @@ pub fn dispatch_seq_host(
         let v = if args.is_empty() { nil_v } else { args[0] }
         return match seq_step(mut vm, mut rt, v) {
             .Ok(res) => .Some(.Ok(res))
-            .Err(m) => .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m)))
+            .Err(m) => {
+                let cid = if m.starts_with("ArithmeticException")
+                    || m.starts_with("Non-terminating decimal expansion")
+                    || m == "Divide by zero"
+                    || m == "long overflow"
+                {
+                    jolt.vm.var_ns.CLASS_ARITHMETIC
+                } else {
+                    jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT
+                }
+                .Some(.Err(err_val(mut vm, cid, m)))
+            }
         }
     }
     if fn_name == "lazy-extract" {

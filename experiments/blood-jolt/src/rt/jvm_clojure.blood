@@ -540,10 +540,11 @@ pub fn dispatch_rt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_ni
         return .Ok(jolt.vm.ops.seq_first(mut heap, args[0]))
     }
     if member == "next" && args.len() == 1 {
-        return .Ok(jolt.vm.ops.seq_next(mut heap, args[0]))
+        let r = jolt.vm.ops.seq_rest_checked(mut heap, args[0])?
+        return .Ok(jolt.vm.ops.seq_of(mut heap, r))
     }
     if member == "more" && args.len() == 1 {
-        return .Ok(jolt.vm.ops.seq_rest(mut heap, args[0]))
+        return jolt.vm.ops.seq_rest_checked(mut heap, args[0])
     }
     if member == "peek" && args.len() == 1 {
         let c = args[0]

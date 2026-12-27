@@ -2187,17 +2187,37 @@ pub fn classify_jvm_coll(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u8 {
     }
 }
 
-@derive(Copy, Eq)
+pub fn is_record_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .RecordInstance { .. })
+}
+
+pub fn is_persistent_coll_or_record(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    (classify_jvm_coll(heap, v) != 0u8 && get_jvm_obj(heap, v).is_none()) || is_record_val(heap, v)
+}
+
+priv fn is_nan_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if v.is_float32() {
+        return jolt.vm.value.is_f32_nan_bits(v.as_float32_bits())
+    }
+    if jolt.vm.ops.double_raw_bits(heap, v) is .Some(bits) {
+        return jolt.vm.value.is_f64_nan_bits(bits)
+    }
+    false
+}
+
 pub enum JvmEqStep {
     True
     False
     NeedRealize(jolt.vm.value.JVal)
+    Err(str)
 }
 
-@derive(Copy, Eq)
 pub enum JvmHashStep {
     Done(i32)
     NeedRealize(jolt.vm.value.JVal)
+    Err(str)
 }
 
 priv enum SeqElemRo {
@@ -2210,7 +2230,10 @@ priv enum SeqElemRo {
 priv enum SeqStepRo {
     End
     Elem(SeqElemRo)
+    TailMarker(jolt.vm.value.JVal)
+    InfRange(jolt.vm.ops.ExactNum, jolt.vm.ops.ExactNum)
     NeedRealize(jolt.vm.value.JVal)
+    Err(str)
 }
 
 priv enum SeqCursorRo {
@@ -2218,16 +2241,18 @@ priv enum SeqCursorRo {
     ArrayListIdx { pidx: u32, idx: u64 }
     VecIdx { vec_val: jolt.vm.value.JVal, idx: u32, end: u32 }
     Pair { a: jolt.vm.value.JVal, b: jolt.vm.value.JVal, idx: u8 }
-    Chain { cur: jolt.vm.value.JVal, offset: u32 }
+    Chain { cur: jolt.vm.value.JVal, offset: u32, is_tail: bool }
     QueueCursor {
         front_cur: jolt.vm.value.JVal
         front_off: u32
+        front_is_tail: bool
         rear_val: jolt.vm.value.JVal
         rear_idx: u32
         rear_end: u32
         in_rear: bool
     }
     LongRange { cur: i64, step: i64, remaining: u64 }
+    InfRange { start: jolt.vm.ops.ExactNum, step: jolt.vm.ops.ExactNum }
     ExactRange {
         cur: jolt.vm.ops.ExactNum
         end_opt: Option<jolt.vm.ops.ExactNum>
@@ -2306,7 +2331,7 @@ priv fn seq_cursor_ro_init(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
         return .Done
     }
     if v.is_string() {
-        return .Chain { cur: v, offset: 0u32 }
+        return .Chain { cur: v, offset: 0u32, is_tail: false }
     }
     if !v.is_obj() {
         return .Done
@@ -2345,7 +2370,7 @@ priv fn seq_cursor_ro_init(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
             } else {
                 (rear, 0u32, 0u32)
             }
-            .QueueCursor { front_cur: front, front_off: 0u32, rear_val, rear_idx, rear_end, in_rear: false }
+            .QueueCursor { front_cur: front, front_off: 0u32, front_is_tail: false, rear_val, rear_idx, rear_end, in_rear: false }
         }
         .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
             if is_long {
@@ -2355,14 +2380,12 @@ priv fn seq_cursor_ro_init(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
             } else {
                 let .Some(cur_n) = jolt.vm.ops.exact_num_from_jval(heap, start) else { return .Done }
                 let .Some(step_n) = jolt.vm.ops.exact_num_from_jval(heap, step) else { return .Done }
-                let end_opt: Option<jolt.vm.ops.ExactNum> = if end.is_nil() {
-                    .None
-                } else {
-                    let .Some(en) = jolt.vm.ops.exact_num_from_jval(heap, end) else { return .Done }
-                    .Some(move en)
+                if end.is_nil() {
+                    return .InfRange { start: move cur_n, step: move step_n }
                 }
+                let .Some(en) = jolt.vm.ops.exact_num_from_jval(heap, end) else { return .Done }
                 let sdir = jolt.vm.ops.exact_num_step_dir(step_n)
-                .ExactRange { cur: move cur_n, end_opt: move end_opt, step: move step_n, step_dir: sdir, done: sdir == 0 }
+                .ExactRange { cur: move cur_n, end_opt: .Some(move en), step: move step_n, step_dir: sdir, done: sdir == 0 }
             }
         }
         .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
@@ -2372,14 +2395,19 @@ priv fn seq_cursor_ro_init(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
             .SetItems { items: jolt.vm.ops.set_items_raw(heap, v), idx: 0u64 }
         }
         .List { .. } | .Cons { .. } | .LazySeq { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => {
-            .Chain { cur: v, offset: 0u32 }
+            .Chain { cur: v, offset: 0u32, is_tail: false }
         }
         _ => .Done
     }
 }
 
 @overflow(wrap)
-priv fn seq_cursor_ro_next(heap: jolt.vm.heap.Heap, store: JvmStore, mut cursor: SeqCursorRo) -> SeqStepRo {
+priv fn seq_cursor_ro_next(
+    heap: jolt.vm.heap.Heap,
+    store: JvmStore,
+    mut cursor: SeqCursorRo,
+    mut known_acyclic: Set<u64>
+) -> SeqStepRo {
     let hops: u32 = 0u32
     let seen_lz: Set<u64> = Set.new()
     loop {
@@ -2425,6 +2453,10 @@ priv fn seq_cursor_ro_next(heap: jolt.vm.heap.Heap, store: JvmStore, mut cursor:
                 cursor = .LongRange { cur: cur + step, step, remaining: remaining - 1u64 }
                 return .Elem(.LongVal(cur))
             }
+            .InfRange { start, step } => {
+                cursor = .Done
+                return .InfRange(move start, move step)
+            }
             .ExactRange { cur, end_opt, step, step_dir, done } => {
                 if done || !jolt.vm.ops.exact_num_in_bounds(cur, exact_num_opt_clone(end_opt), step_dir) {
                     cursor = .Done
@@ -2432,11 +2464,12 @@ priv fn seq_cursor_ro_next(heap: jolt.vm.heap.Heap, store: JvmStore, mut cursor:
                 }
                 let out = jolt.vm.ops.exact_num_clone(cur)
                 match jolt.vm.ops.exact_num_add(cur, jolt.vm.ops.exact_num_clone(step)) {
-                    .Some(nxt) => {
+                    .Ok(nxt) => {
                         cursor = .ExactRange { cur: move nxt, end_opt: move end_opt, step: move step, step_dir, done: false }
                     }
-                    .None => {
+                    .Err(msg) => {
                         cursor = .Done
+                        return .Err(msg)
                     }
                 }
                 return .Elem(.Exact(move out))
@@ -2459,54 +2492,62 @@ priv fn seq_cursor_ro_next(heap: jolt.vm.heap.Heap, store: JvmStore, mut cursor:
                 cursor = .SetItems { items: move items, idx: idx + 1u64 }
                 return .Elem(.Val(item))
             }
-            .QueueCursor { front_cur, front_off, rear_val, rear_idx, rear_end, in_rear } => {
+            .QueueCursor { front_cur, front_off, front_is_tail, rear_val, rear_idx, rear_end, in_rear } => {
                 if !in_rear {
                     if front_cur.is_obj() {
+                        if front_is_tail && is_on_cycle(heap, store, front_cur, mut known_acyclic) {
+                            cursor = .Done
+                            return .TailMarker(front_cur)
+                        }
                         let fu = front_cur.as_obj_id().to_u64()
                         if fu < heap.objs.len() && heap.objs[fu].alive {
                             match heap.objs[fu].obj {
                                 .List { first, rest, .. } => {
-                                    cursor = .QueueCursor { front_cur: rest, front_off: 0u32, rear_val, rear_idx, rear_end, in_rear: false }
+                                    cursor = .QueueCursor { front_cur: rest, front_off: 0u32, front_is_tail: true, rear_val, rear_idx, rear_end, in_rear: false }
                                     return .Elem(.Val(first))
                                 }
                                 .Cons { first, more, .. } => {
-                                    cursor = .QueueCursor { front_cur: more, front_off: 0u32, rear_val, rear_idx, rear_end, in_rear: false }
+                                    cursor = .QueueCursor { front_cur: more, front_off: 0u32, front_is_tail: true, rear_val, rear_idx, rear_end, in_rear: false }
                                     return .Elem(.Val(first))
                                 }
                                 .ChunkedSeq { chunk, offset, more, .. } => {
                                     let eff = if front_off > offset { front_off } else { offset }
                                     if eff.to_u64() < chunk.len() {
                                         let el = chunk[eff.to_u64()]
-                                        cursor = .QueueCursor { front_cur, front_off: eff + 1u32, rear_val, rear_idx, rear_end, in_rear: false }
+                                        cursor = .QueueCursor { front_cur, front_off: eff + 1u32, front_is_tail, rear_val, rear_idx, rear_end, in_rear: false }
                                         return .Elem(.Val(el))
                                     }
-                                    cursor = .QueueCursor { front_cur: more, front_off: 0u32, rear_val, rear_idx, rear_end, in_rear: false }
+                                    cursor = .QueueCursor { front_cur: more, front_off: 0u32, front_is_tail: true, rear_val, rear_idx, rear_end, in_rear: false }
                                     continue
                                 }
                                 .LazySeq { seq_val, realized, .. } => {
                                     if !realized {
-                                        cursor = .QueueCursor { front_cur, front_off, rear_val, rear_idx, rear_end, in_rear: false }
+                                        cursor = .QueueCursor { front_cur, front_off, front_is_tail, rear_val, rear_idx, rear_end, in_rear: false }
                                         return .NeedRealize(front_cur)
                                     }
-                                    cursor = .QueueCursor { front_cur: seq_val, front_off: 0u32, rear_val, rear_idx, rear_end, in_rear: false }
+                                    if seq_val.is_obj() && is_on_cycle(heap, store, seq_val, mut known_acyclic) {
+                                        cursor = .Done
+                                        return .TailMarker(seq_val)
+                                    }
+                                    cursor = .QueueCursor { front_cur: seq_val, front_off: 0u32, front_is_tail: true, rear_val, rear_idx, rear_end, in_rear: false }
                                     continue
                                 }
                                 _ => ()
                             }
                         }
                     }
-                    cursor = .QueueCursor { front_cur, front_off, rear_val, rear_idx, rear_end, in_rear: true }
+                    cursor = .QueueCursor { front_cur, front_off, front_is_tail, rear_val, rear_idx, rear_end, in_rear: true }
                     continue
                 }
                 if rear_idx < rear_end {
                     let el = jolt.vm.ops.vec_nth(heap, rear_val, rear_idx).ok() ?? jolt.vm.value.JVal.nil()
-                    cursor = .QueueCursor { front_cur, front_off, rear_val, rear_idx: rear_idx + 1u32, rear_end, in_rear: true }
+                    cursor = .QueueCursor { front_cur, front_off, front_is_tail, rear_val, rear_idx: rear_idx + 1u32, rear_end, in_rear: true }
                     return .Elem(.Val(el))
                 }
                 cursor = .Done
                 return .End
             }
-            .Chain { cur, offset } => {
+            .Chain { cur, offset, is_tail } => {
                 if cur.is_nil() {
                     cursor = .Done
                     return .End
@@ -2522,12 +2563,16 @@ priv fn seq_cursor_ro_next(heap: jolt.vm.heap.Heap, store: JvmStore, mut cursor:
                         .Some(cp) => jolt.vm.value.JVal.char_val(cp)
                         .None => jolt.vm.value.JVal.nil()
                     }
-                    cursor = .Chain { cur, offset: offset + 1u32 }
+                    cursor = .Chain { cur, offset: offset + 1u32, is_tail }
                     return .Elem(.Val(el))
                 }
                 if !cur.is_obj() {
                     cursor = .Done
                     return .End
+                }
+                if is_tail && is_on_cycle(heap, store, cur, mut known_acyclic) {
+                    cursor = .Done
+                    return .TailMarker(cur)
                 }
                 let u = cur.as_obj_id().to_u64()
                 if u >= heap.objs.len() || !heap.objs[u].alive {
@@ -2540,37 +2585,53 @@ priv fn seq_cursor_ro_next(heap: jolt.vm.heap.Heap, store: JvmStore, mut cursor:
                         return .End
                     }
                     .List { first, rest, .. } => {
-                        cursor = .Chain { cur: rest, offset: 0u32 }
+                        cursor = .Chain { cur: rest, offset: 0u32, is_tail: true }
                         return .Elem(.Val(first))
                     }
                     .Cons { first, more, .. } => {
-                        cursor = .Chain { cur: more, offset: 0u32 }
+                        cursor = .Chain { cur: more, offset: 0u32, is_tail: true }
                         return .Elem(.Val(first))
                     }
                     .LazySeq { seq_val, realized, .. } => {
                         if !realized {
-                            cursor = .Chain { cur, offset }
+                            cursor = .Chain { cur, offset, is_tail }
                             return .NeedRealize(cur)
                         }
                         if hops > 4u32 {
                             if seen_lz.contains(cur.word) {
                                 cursor = .Done
-                                return .End
+                                return .TailMarker(cur)
                             }
                             let _ = seen_lz.insert(cur.word)
                         }
                         hops += 1u32
-                        cursor = seq_cursor_ro_init(heap, store, seq_val)
+                        if seq_val.is_obj() && is_on_cycle(heap, store, seq_val, mut known_acyclic) {
+                            cursor = .Done
+                            return .TailMarker(seq_val)
+                        }
+                        let nxt_c = seq_cursor_ro_init(heap, store, seq_val)
+                        cursor = match move nxt_c {
+                            .Chain { cur: c2, offset: o2, .. } => .Chain { cur: c2, offset: o2, is_tail: true }
+                            other => move other
+                        }
                         continue
                     }
                     .ChunkedSeq { chunk, offset: coff, more, .. } => {
                         let eff = if offset > coff { offset } else { coff }
                         if eff.to_u64() < chunk.len() {
                             let el = chunk[eff.to_u64()]
-                            cursor = .Chain { cur, offset: eff + 1u32 }
+                            cursor = .Chain { cur, offset: eff + 1u32, is_tail }
                             return .Elem(.Val(el))
                         }
-                        cursor = seq_cursor_ro_init(heap, store, more)
+                        if more.is_obj() && is_on_cycle(heap, store, more, mut known_acyclic) {
+                            cursor = .Done
+                            return .TailMarker(more)
+                        }
+                        let nxt_c = seq_cursor_ro_init(heap, store, more)
+                        cursor = match move nxt_c {
+                            .Chain { cur: c2, offset: o2, .. } => .Chain { cur: c2, offset: o2, is_tail: true }
+                            other => move other
+                        }
                         continue
                     }
                     .StringSeq { str_val, idx } => {
@@ -2589,11 +2650,15 @@ priv fn seq_cursor_ro_next(heap: jolt.vm.heap.Heap, store: JvmStore, mut cursor:
                             .Some(cp) => jolt.vm.value.JVal.char_val(cp)
                             .None => jolt.vm.value.JVal.nil()
                         }
-                        cursor = .Chain { cur, offset: eff + 1u32 }
+                        cursor = .Chain { cur, offset: eff + 1u32, is_tail }
                         return .Elem(.Val(el))
                     }
                     _ => {
-                        cursor = seq_cursor_ro_init(heap, store, cur)
+                        let nxt_c = seq_cursor_ro_init(heap, store, cur)
+                        cursor = match move nxt_c {
+                            .Chain { cur: c2, offset: o2, .. } => .Chain { cur: c2, offset: o2, is_tail: true }
+                            other => move other
+                        }
                         continue
                     }
                 }
@@ -2624,6 +2689,12 @@ priv enum HashFrame {
     FinishList(u64, u64)
     FinishMap(u64, u64)
     FinishSet(u64, u64)
+    FinishRecord {
+        base: u64
+        type_id: u32
+        has_ext: bool
+        owner_word: u64
+    }
 }
 
 @overflow(wrap)
@@ -2651,7 +2722,7 @@ priv fn jvm_hash_code_step_with_cache(
                     acc_v = (acc_v * 31u32) + eh.to_u32()
                 }
                 loop {
-                    match seq_cursor_ro_next(heap, store, mut cur) {
+                    match seq_cursor_ro_next(heap, store, mut cur, mut known_acyclic) {
                         .End => {
                             let h = acc_v.to_i32()
                             if owner_word != 0u64 {
@@ -2660,7 +2731,26 @@ priv fn jvm_hash_code_step_with_cache(
                             vals.push(h)
                             break
                         }
+                        .TailMarker(tv) => {
+                            acc_v = (acc_v * 31u32) + (cyclic_obj_id_hash(tv).to_u32() ^ 0x61c8_8647u32)
+                            let h = acc_v.to_i32()
+                            if owner_word != 0u64 {
+                                hash_cache.insert(owner_word, h)
+                            }
+                            vals.push(h)
+                            break
+                        }
+                        .InfRange(st, sp) => {
+                            acc_v = (acc_v * 31u32) + infinite_range_hash(st, sp).to_u32()
+                            let h = acc_v.to_i32()
+                            if owner_word != 0u64 {
+                                hash_cache.insert(owner_word, h)
+                            }
+                            vals.push(h)
+                            break
+                        }
                         .NeedRealize(lz) => return .NeedRealize(lz)
+                        .Err(msg) => return .Err(msg)
                         .Elem(.LongVal(ln)) => {
                             acc_v = (acc_v * 31u32) + java_long_hash(ln).to_u32()
                         }
@@ -2679,6 +2769,23 @@ priv fn jvm_hash_code_step_with_cache(
                         }
                     }
                 }
+            }
+            .FinishRecord { base, type_id, has_ext, owner_word } => {
+                let acc: u32 = jolt.vm.intern.hash_int(type_id.to_i32()).to_u32()
+                let field_end = if has_ext && vals.len() > base { vals.len() - 1 } else { vals.len() }
+                let i = base
+                while i < field_end {
+                    acc = (acc * 31u32) + vals[i].to_u32()
+                    i += 1
+                }
+                let ext_h = if has_ext && vals.len() > base { vals[vals.len() - 1].to_u32() } else { 0u32 }
+                acc = (acc * 31u32) + ext_h
+                vals.truncate(base)
+                let h = acc.to_i32()
+                if owner_word != 0u64 {
+                    hash_cache.insert(owner_word, h)
+                }
+                vals.push(h)
             }
             .FinishList(base, owner_word) => {
                 let acc: u32 = 1u32
@@ -2812,16 +2919,10 @@ priv fn jvm_hash_code_step_with_cache(
                 }
                 let cls = classify_jvm_coll(heap, v)
                 if cls == 1u8 {
-                    if infinite_nonempty_range_parts(heap, v) is .Some((st, sp)) {
-                        let h = infinite_range_hash(st, sp)
-                        hash_cache.insert(v.word, h)
-                        vals.push(h)
-                        continue
-                    }
                     if v.is_obj() {
                         let u = v.as_obj_id().to_u64()
                         if u < heap.objs.len() && heap.objs[u].alive {
-                            if heap.objs[u].obj is .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } {
+                            if heap.objs[u].obj is .Range { is_long, cur_i64, end_i64, step_i64, .. } {
                                 if is_long {
                                     let n = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
                                     let acc: u32 = 1u32
@@ -2835,27 +2936,6 @@ priv fn jvm_hash_code_step_with_cache(
                                     vals.push(h)
                                     continue
                                 }
-                                if jolt.vm.ops.range_is_empty(heap, v) {
-                                    hash_cache.insert(v.word, 1i32)
-                                    vals.push(1i32)
-                                    continue
-                                }
-                                let rcur = seq_cursor_ro_init(heap, store, v)
-                                let acc: u32 = 1u32
-                                loop {
-                                    match seq_cursor_ro_next(heap, store, mut rcur) {
-                                        .End => break
-                                        .Elem(.Exact(en)) => {
-                                            acc = (acc * 31u32) + jolt.vm.ops.exact_num_java_hash(en).to_u32()
-                                        }
-                                        _ => break
-                                    }
-                                }
-                                let _ = (start, end, step)
-                                let h = acc.to_i32()
-                                hash_cache.insert(v.word, h)
-                                vals.push(h)
-                                continue
                             }
                         }
                     }
@@ -2907,6 +2987,24 @@ priv fn jvm_hash_code_step_with_cache(
                     }
                     continue
                 }
+                if v.is_obj() {
+                    let u = v.as_obj_id().to_u64()
+                    if u < heap.objs.len() && heap.objs[u].alive {
+                        if heap.objs[u].obj is .RecordInstance { type_id, fields, ext_map, .. } {
+                            let has_ext = !(ext_map.is_nil() || (jolt.vm.ops.is_map_val(heap, ext_map) && jolt.vm.ops.map_count(heap, ext_map) == 0u32))
+                            frames.push(.FinishRecord { base: vals.len(), type_id, has_ext, owner_word: v.word })
+                            if has_ext {
+                                frames.push(.Eval(ext_map))
+                            }
+                            let i = fields.len()
+                            while i > 0 {
+                                i -= 1
+                                frames.push(.Eval(fields[i]))
+                            }
+                            continue
+                        }
+                    }
+                }
                 let h = jolt.vm.ops.hasheq_ro(heap, v)
                 if v.is_obj() {
                     hash_cache.insert(v.word, h)
@@ -2928,10 +3026,11 @@ pub fn jvm_hash_code(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.
     match jvm_hash_code_step(heap, store, v) {
         .Done(h) => h
         .NeedRealize(_) => 1i32
+        .Err(_) => 0i32
     }
 }
 
-priv fn collect_map_entries_any(
+pub fn collect_map_entries_any(
     heap: jolt.vm.heap.Heap,
     store: JvmStore,
     v: jolt.vm.value.JVal
@@ -2951,7 +3050,7 @@ priv fn collect_map_entries_any(
     jolt.vm.ops.map_entries_raw(heap, v)
 }
 
-priv fn collect_set_items_any(
+pub fn collect_set_items_any(
     heap: jolt.vm.heap.Heap,
     store: JvmStore,
     v: jolt.vm.value.JVal
@@ -2972,13 +3071,14 @@ priv fn collect_set_items_any(
 }
 
 priv struct EqSeqPair {
-    saved_work: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+    saved_work: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal, bool)>
     cur_a: SeqCursorRo
     cur_b: SeqCursorRo
+    equiv_mode: bool
 }
 
 priv struct EqMapProbe {
-    saved_work: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+    saved_work: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal, bool)>
     entries_a: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
     entries_b: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
     hashes_a: Vec<i32>
@@ -2986,10 +3086,11 @@ priv struct EqMapProbe {
     used_b: Vec<bool>
     idx_a: u64
     cand_j: u64
+    val_equiv_mode: bool
 }
 
 priv struct EqSetProbe {
-    saved_work: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+    saved_work: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal, bool)>
     items_a: Vec<jolt.vm.value.JVal>
     items_b: Vec<jolt.vm.value.JVal>
     hashes_a: Vec<i32>
@@ -3010,23 +3111,33 @@ priv fn jvm_obj_equals_step_with_cache(
     store: JvmStore,
     a0: jolt.vm.value.JVal,
     b0: jolt.vm.value.JVal,
+    mode0: bool,
     mut known_acyclic: Set<u64>,
     mut hash_cache: Map<u64, i32>
 ) -> JvmEqStep {
-    let cur_work: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = [(a0, b0)]
+    let cur_work: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal, bool)> = [(a0, b0, mode0)]
     let conts: Vec<EqCont> = []
     let cur_ok = true
     let resume_work = true
     loop {
         if resume_work {
             while cur_ok && !cur_work.is_empty() {
-                let (a, b) = cur_work.pop() catch { std.NotFound { .. } => break }
+                let (a, b, mode) = cur_work.pop() catch { std.NotFound { .. } => break }
+                if mode && (is_nan_val(heap, a) || is_nan_val(heap, b)) {
+                    cur_ok = false
+                    break
+                }
                 if a.word == b.word {
                     continue
                 }
                 if is_on_cycle(heap, store, a, mut known_acyclic) || is_on_cycle(heap, store, b, mut known_acyclic) {
                     cur_ok = false
                     break
+                }
+                let eff_mode = if mode && get_jvm_obj(heap, a).is_some() && get_jvm_obj(heap, b).is_some() {
+                    false
+                } else {
+                    mode
                 }
                 let ca = classify_jvm_coll(heap, a)
                 let cb = classify_jvm_coll(heap, b)
@@ -3056,32 +3167,11 @@ priv fn jvm_obj_equals_step_with_cache(
                             }
                             _ => ()
                         }
-                        match (infinite_nonempty_range_parts(heap, a), infinite_nonempty_range_parts(heap, b)) {
-                            (.Some((sa, sta)), .Some((sb, stb))) => {
-                                if !jolt.vm.ops.exact_num_jvm_equals(sa, sb) || !jolt.vm.ops.exact_num_jvm_equals(sta, stb) {
-                                    cur_ok = false
-                                    break
-                                }
-                                continue
-                            }
-                            (.Some(_), .None) => {
-                                if known_list_len(heap, store, b).is_some() {
-                                    cur_ok = false
-                                    break
-                                }
-                            }
-                            (.None, .Some(_)) => {
-                                if known_list_len(heap, store, a).is_some() {
-                                    cur_ok = false
-                                    break
-                                }
-                            }
-                            _ => ()
-                        }
                         conts.push(.SeqPair(EqSeqPair {
                             saved_work: move cur_work
                             cur_a: seq_cursor_ro_init(heap, store, a)
                             cur_b: seq_cursor_ro_init(heap, store, b)
+                            equiv_mode: eff_mode
                         }))
                         cur_work = []
                         break
@@ -3116,6 +3206,7 @@ priv fn jvm_obj_equals_step_with_cache(
                             match jvm_hash_code_step_with_cache(heap, store, pair.0, mut known_acyclic, mut hash_cache) {
                                 .Done(h) => ha.push(h)
                                 .NeedRealize(lz) => return .NeedRealize(lz)
+                                .Err(msg) => return .Err(msg)
                             }
                         }
                         let hb: Vec<i32> = Vec.with_capacity(eb.len())
@@ -3123,6 +3214,7 @@ priv fn jvm_obj_equals_step_with_cache(
                             match jvm_hash_code_step_with_cache(heap, store, pair.0, mut known_acyclic, mut hash_cache) {
                                 .Done(h) => hb.push(h)
                                 .NeedRealize(lz) => return .NeedRealize(lz)
+                                .Err(msg) => return .Err(msg)
                             }
                         }
                         let first_j = for j in 0..hb.len() {
@@ -3146,8 +3238,9 @@ priv fn jvm_obj_equals_step_with_cache(
                             used_b: move used_b
                             idx_a: 0u64
                             cand_j: first_j
+                            val_equiv_mode: eff_mode
                         }))
-                        cur_work = [(ka0, kb0)]
+                        cur_work = [(ka0, kb0, false)]
                         continue
                     }
                     if ca == 3u8 {
@@ -3180,6 +3273,7 @@ priv fn jvm_obj_equals_step_with_cache(
                             match jvm_hash_code_step_with_cache(heap, store, it, mut known_acyclic, mut hash_cache) {
                                 .Done(h) => ha.push(h)
                                 .NeedRealize(lz) => return .NeedRealize(lz)
+                                .Err(msg) => return .Err(msg)
                             }
                         }
                         let hb: Vec<i32> = Vec.with_capacity(ib.len())
@@ -3187,6 +3281,7 @@ priv fn jvm_obj_equals_step_with_cache(
                             match jvm_hash_code_step_with_cache(heap, store, it, mut known_acyclic, mut hash_cache) {
                                 .Done(h) => hb.push(h)
                                 .NeedRealize(lz) => return .NeedRealize(lz)
+                                .Err(msg) => return .Err(msg)
                             }
                         }
                         let first_j = for j in 0..hb.len() {
@@ -3211,7 +3306,7 @@ priv fn jvm_obj_equals_step_with_cache(
                             idx_a: 0u64
                             cand_j: first_j
                         }))
-                        cur_work = [(ia0, ib0)]
+                        cur_work = [(ia0, ib0, false)]
                         continue
                     }
                 }
@@ -3267,22 +3362,30 @@ priv fn jvm_obj_equals_step_with_cache(
                                     break
                                 }
                                 for i in 0..fa.len() {
-                                    cur_work.push((fa[i], fb[i]))
+                                    cur_work.push((fa[i], fb[i], eff_mode))
                                 }
                                 let ext_empty_eq = (ea.is_nil() && jolt.vm.ops.is_map_val(heap, eb) && jolt.vm.ops.map_count(heap, eb) == 0)
                                     || (eb.is_nil() && jolt.vm.ops.is_map_val(heap, ea) && jolt.vm.ops.map_count(heap, ea) == 0)
                                 if !ext_empty_eq {
-                                    cur_work.push((ea, eb))
+                                    cur_work.push((ea, eb, eff_mode))
                                 }
                                 continue
                             }
                         }
                     }
                 }
-                if !jolt.vm.ops.jvm_equals(heap, a, b) {
+                let leaf_ok = if eff_mode {
+                    jolt.vm.ops.equiv(heap, a, b)
+                } else {
+                    jolt.vm.ops.jvm_equals(heap, a, b)
+                }
+                if !leaf_ok {
                     cur_ok = false
                     break
                 }
+            }
+            if !cur_ok {
+                cur_work.clear()
             }
             resume_work = false
         }
@@ -3293,13 +3396,19 @@ priv fn jvm_obj_equals_step_with_cache(
                     continue
                 }
                 loop {
-                    let sa = seq_cursor_ro_next(heap, store, mut sp.cur_a)
+                    let sa = seq_cursor_ro_next(heap, store, mut sp.cur_a, mut known_acyclic)
                     if sa is .NeedRealize(lz) {
                         return .NeedRealize(lz)
                     }
-                    let sb = seq_cursor_ro_next(heap, store, mut sp.cur_b)
+                    if sa is .Err(msg) {
+                        return .Err(msg.clone())
+                    }
+                    let sb = seq_cursor_ro_next(heap, store, mut sp.cur_b, mut known_acyclic)
                     if sb is .NeedRealize(lz) {
                         return .NeedRealize(lz)
+                    }
+                    if sb is .Err(msg) {
+                        return .Err(msg.clone())
                     }
                     match (sa, sb) {
                         (.End, .End) => {
@@ -3309,18 +3418,42 @@ priv fn jvm_obj_equals_step_with_cache(
                             }
                             break
                         }
-                        (.End, .Elem(_)) | (.Elem(_), .End) => {
-                            cur_ok = false
+                        (.TailMarker(ta), .TailMarker(tb)) => {
+                            if ta.word == tb.word {
+                                cur_work = move sp.saved_work
+                                if !cur_work.is_empty() {
+                                    resume_work = true
+                                }
+                            } else {
+                                cur_ok = false
+                            }
+                            break
+                        }
+                        (.InfRange(sa_n, sta_n), .InfRange(sb_n, stb_n)) => {
+                            let ok = if sp.equiv_mode {
+                                jolt.vm.ops.exact_num_equiv(sa_n, sb_n) && jolt.vm.ops.exact_num_equiv(sta_n, stb_n)
+                            } else {
+                                jolt.vm.ops.exact_num_jvm_equals(sa_n, sb_n) && jolt.vm.ops.exact_num_jvm_equals(sta_n, stb_n)
+                            }
+                            if ok {
+                                cur_work = move sp.saved_work
+                                if !cur_work.is_empty() {
+                                    resume_work = true
+                                }
+                            } else {
+                                cur_ok = false
+                            }
                             break
                         }
                         (.Elem(ea), .Elem(eb)) => {
                             match (ea, eb) {
                                 (.Val(va), .Val(vb)) => {
-                                    if va.word == vb.word {
+                                    if va.word == vb.word && (!sp.equiv_mode || !is_nan_val(heap, va)) {
                                         continue
                                     }
+                                    let em = sp.equiv_mode
                                     conts.push(.SeqPair(move sp))
-                                    cur_work.push((va, vb))
+                                    cur_work = [(va, vb, em)]
                                     resume_work = true
                                     break
                                 }
@@ -3328,30 +3461,65 @@ priv fn jvm_obj_equals_step_with_cache(
                                     if la != lb { cur_ok = false; break }
                                 }
                                 (.LongVal(la), .Val(vb)) => {
-                                    if jolt.vm.ops.as_i64_exact(heap, vb) != .Some(la) { cur_ok = false; break }
+                                    let ok = if sp.equiv_mode {
+                                        jolt.vm.ops.exact_num_equiv_jval(heap, .Long(la), vb)
+                                    } else {
+                                        jolt.vm.ops.as_i64_exact(heap, vb) == .Some(la)
+                                    }
+                                    if !ok { cur_ok = false; break }
                                 }
                                 (.Val(va), .LongVal(lb)) => {
-                                    if jolt.vm.ops.as_i64_exact(heap, va) != .Some(lb) { cur_ok = false; break }
+                                    let ok = if sp.equiv_mode {
+                                        jolt.vm.ops.exact_num_equiv_jval(heap, .Long(lb), va)
+                                    } else {
+                                        jolt.vm.ops.as_i64_exact(heap, va) == .Some(lb)
+                                    }
+                                    if !ok { cur_ok = false; break }
                                 }
                                 (.Exact(xa), .Exact(xb)) => {
-                                    if !jolt.vm.ops.exact_num_jvm_equals(xa, xb) { cur_ok = false; break }
+                                    let ok = if sp.equiv_mode {
+                                        jolt.vm.ops.exact_num_equiv(xa, xb)
+                                    } else {
+                                        jolt.vm.ops.exact_num_jvm_equals(xa, xb)
+                                    }
+                                    if !ok { cur_ok = false; break }
                                 }
                                 (.Exact(xa), .Val(vb)) => {
-                                    if !jolt.vm.ops.exact_num_jvm_equals_jval(heap, xa, vb) { cur_ok = false; break }
+                                    let ok = if sp.equiv_mode {
+                                        jolt.vm.ops.exact_num_equiv_jval(heap, xa, vb)
+                                    } else {
+                                        jolt.vm.ops.exact_num_jvm_equals_jval(heap, xa, vb)
+                                    }
+                                    if !ok { cur_ok = false; break }
                                 }
                                 (.Val(va), .Exact(xb)) => {
-                                    if !jolt.vm.ops.exact_num_jvm_equals_jval(heap, xb, va) { cur_ok = false; break }
+                                    let ok = if sp.equiv_mode {
+                                        jolt.vm.ops.exact_num_equiv_jval(heap, xb, va)
+                                    } else {
+                                        jolt.vm.ops.exact_num_jvm_equals_jval(heap, xb, va)
+                                    }
+                                    if !ok { cur_ok = false; break }
                                 }
                                 (.LongVal(la), .Exact(xb)) => {
-                                    if !jolt.vm.ops.exact_num_jvm_equals(.Long(la), xb) { cur_ok = false; break }
+                                    let ok = if sp.equiv_mode {
+                                        jolt.vm.ops.exact_num_equiv(.Long(la), xb)
+                                    } else {
+                                        jolt.vm.ops.exact_num_jvm_equals(.Long(la), xb)
+                                    }
+                                    if !ok { cur_ok = false; break }
                                 }
                                 (.Exact(xa), .LongVal(lb)) => {
-                                    if !jolt.vm.ops.exact_num_jvm_equals(xa, .Long(lb)) { cur_ok = false; break }
+                                    let ok = if sp.equiv_mode {
+                                        jolt.vm.ops.exact_num_equiv(xa, .Long(lb))
+                                    } else {
+                                        jolt.vm.ops.exact_num_jvm_equals(xa, .Long(lb))
+                                    }
+                                    if !ok { cur_ok = false; break }
                                 }
                                 (.Entry(ka, va), .Entry(kb, vb)) => {
+                                    let em = sp.equiv_mode
                                     conts.push(.SeqPair(move sp))
-                                    cur_work.push((va, vb))
-                                    cur_work.push((ka, kb))
+                                    cur_work = [(va, vb, em), (ka, kb, em)]
                                     resume_work = true
                                     break
                                 }
@@ -3367,11 +3535,13 @@ priv fn jvm_obj_equals_step_with_cache(
                                     if known_list_len(heap, store, vb) is .Some(lb) {
                                         if lb != 2u64 { cur_ok = false; break }
                                     }
+                                    let em = sp.equiv_mode
                                     conts.push(.SeqPair(move sp))
                                     conts.push(.SeqPair(EqSeqPair {
                                         saved_work: []
                                         cur_a: .Pair { a: ka, b: va, idx: 0u8 }
                                         cur_b: seq_cursor_ro_init(heap, store, vb)
+                                        equiv_mode: em
                                     }))
                                     break
                                 }
@@ -3387,11 +3557,13 @@ priv fn jvm_obj_equals_step_with_cache(
                                     if known_list_len(heap, store, va) is .Some(la) {
                                         if la != 2u64 { cur_ok = false; break }
                                     }
+                                    let em = sp.equiv_mode
                                     conts.push(.SeqPair(move sp))
                                     conts.push(.SeqPair(EqSeqPair {
                                         saved_work: []
                                         cur_a: seq_cursor_ro_init(heap, store, va)
                                         cur_b: .Pair { a: kb, b: vb, idx: 0u8 }
+                                        equiv_mode: em
                                     }))
                                     break
                                 }
@@ -3411,7 +3583,7 @@ priv fn jvm_obj_equals_step_with_cache(
             .MapProbe(mp) => {
                 if cur_ok {
                     mp.used_b[mp.cand_j] = true
-                    mp.saved_work.push((mp.entries_a[mp.idx_a].1, mp.entries_b[mp.cand_j].1))
+                    mp.saved_work.push((mp.entries_a[mp.idx_a].1, mp.entries_b[mp.cand_j].1, mp.val_equiv_mode))
                     mp.idx_a += 1u64
                     if mp.idx_a >= mp.entries_a.len() {
                         cur_work = move mp.saved_work
@@ -3430,7 +3602,7 @@ priv fn jvm_obj_equals_step_with_cache(
                             let ka = mp.entries_a[mp.idx_a].0
                             let kb = mp.entries_b[next_j].0
                             conts.push(.MapProbe(move mp))
-                            cur_work.push((ka, kb))
+                            cur_work = [(ka, kb, false)]
                             resume_work = true
                         } else {
                             cur_ok = false
@@ -3449,7 +3621,7 @@ priv fn jvm_obj_equals_step_with_cache(
                         let ka = mp.entries_a[mp.idx_a].0
                         let kb = mp.entries_b[next_j].0
                         conts.push(.MapProbe(move mp))
-                        cur_work.push((ka, kb))
+                        cur_work = [(ka, kb, false)]
                         cur_ok = true
                         resume_work = true
                     }
@@ -3476,7 +3648,7 @@ priv fn jvm_obj_equals_step_with_cache(
                             let ia = sp.items_a[sp.idx_a]
                             let ib = sp.items_b[next_j]
                             conts.push(.SetProbe(move sp))
-                            cur_work.push((ia, ib))
+                            cur_work = [(ia, ib, false)]
                             resume_work = true
                         } else {
                             cur_ok = false
@@ -3495,7 +3667,7 @@ priv fn jvm_obj_equals_step_with_cache(
                         let ia = sp.items_a[sp.idx_a]
                         let ib = sp.items_b[next_j]
                         conts.push(.SetProbe(move sp))
-                        cur_work.push((ia, ib))
+                        cur_work = [(ia, ib, false)]
                         cur_ok = true
                         resume_work = true
                     }
@@ -3517,7 +3689,25 @@ pub fn jvm_obj_equals_step(
     }
     let known_acyclic: Set<u64> = Set.new()
     let hash_cache: Map<u64, i32> = Map.new()
-    jvm_obj_equals_step_with_cache(heap, store, a, b, mut known_acyclic, mut hash_cache)
+    jvm_obj_equals_step_with_cache(heap, store, a, b, false, mut known_acyclic, mut hash_cache)
+}
+
+pub fn jvm_equiv_step(
+    heap: jolt.vm.heap.Heap,
+    store: JvmStore,
+    a: jolt.vm.value.JVal,
+    b: jolt.vm.value.JVal
+) -> JvmEqStep {
+    let mode = is_persistent_coll_or_record(heap, a) || is_persistent_coll_or_record(heap, b)
+    if mode && (is_nan_val(heap, a) || is_nan_val(heap, b)) {
+        return .False
+    }
+    if a.word == b.word {
+        return .True
+    }
+    let known_acyclic: Set<u64> = Set.new()
+    let hash_cache: Map<u64, i32> = Map.new()
+    jvm_obj_equals_step_with_cache(heap, store, a, b, mode, mut known_acyclic, mut hash_cache)
 }
 
 pub fn jvm_obj_equals(heap: jolt.vm.heap.Heap, store: JvmStore, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
@@ -5885,7 +6075,7 @@ pub fn deque_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.va
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ARRAY_DEQUE, JVM_KIND_ARRAY_DEQUE, pidx)
 }
 
-priv fn deque_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<u64, str> {
+pub fn deque_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<u64, str> {
     let .Some((_, kind, pidx)) = get_jvm_obj(heap, dq_val) else {
         return .Err("ClassCastException: expected ArrayDeque")
     }
@@ -6076,7 +6266,7 @@ pub fn array_list_from_slice(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, i
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ARRAY_LIST, JVM_KIND_ARRAY_LIST, pidx)
 }
 
-priv fn array_list_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, al_val: jolt.vm.value.JVal) -> Result<u64, str> {
+pub fn array_list_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, al_val: jolt.vm.value.JVal) -> Result<u64, str> {
     let .Some((_, kind, pidx)) = get_jvm_obj(heap, al_val) else {
         return .Err("ClassCastException: expected ArrayList")
     }
@@ -6249,7 +6439,7 @@ priv fn make_empty_set_buckets(cap: u64) -> Vec<Vec<JvmSetEntry>> {
 }
 
 @overflow(wrap)
-priv fn bucket_index(h: i32, num_buckets: u64) -> u64 {
+pub fn bucket_index(h: i32, num_buckets: u64) -> u64 {
     let uh = h.to_u32()
     let spread = (uh ^ (uh >> 16u32)).to_u64()
     spread & (num_buckets - 1)
@@ -6264,7 +6454,7 @@ pub fn hash_map_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_HASH_MAP, JVM_KIND_HASH_MAP, pidx)
 }
 
-priv fn hash_map_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, hm_val: jolt.vm.value.JVal) -> Result<u64, str> {
+pub fn hash_map_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, hm_val: jolt.vm.value.JVal) -> Result<u64, str> {
     let .Some((_, kind, pidx)) = get_jvm_obj(heap, hm_val) else {
         return .Err("ClassCastException: expected HashMap")
     }
@@ -6274,7 +6464,7 @@ priv fn hash_map_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, hm_val: jolt.
     .Ok(pidx.to_u64())
 }
 
-priv fn hash_map_rehash(mut hm: JvmHashMapData) {
+pub fn hash_map_rehash(mut hm: JvmHashMapData) {
     let new_cap = hm.buckets.len() * 2
     let next = make_empty_map_buckets(new_cap)
     for bucket in hm.buckets {
@@ -6424,7 +6614,7 @@ pub fn hash_set_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_HASH_SET, JVM_KIND_HASH_SET, pidx)
 }
 
-priv fn hash_set_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, hs_val: jolt.vm.value.JVal) -> Result<u64, str> {
+pub fn hash_set_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, hs_val: jolt.vm.value.JVal) -> Result<u64, str> {
     let .Some((_, kind, pidx)) = get_jvm_obj(heap, hs_val) else {
         return .Err("ClassCastException: expected HashSet")
     }
@@ -6434,7 +6624,7 @@ priv fn hash_set_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, hs_val: jolt.
     .Ok(pidx.to_u64())
 }
 
-priv fn hash_set_rehash(mut hs: JvmHashSetData) {
+pub fn hash_set_rehash(mut hs: JvmHashSetData) {
     let new_cap = hs.buckets.len() * 2
     let next = make_empty_set_buckets(new_cap)
     for bucket in hs.buckets {
