@@ -319,12 +319,12 @@ test "jolt_comp_form_metadata_prefixes_and_tagged_literals" {
     let v_items = jolt.comp.form.seq_items(heap, res.forms[5])
     assert v_items.len() == 2 && sym_is(heap, v_items[0], .None, "var") && sym_is(heap, v_items[1], .None, "v")
 
-    // #inst "..." -> (tagged-literal (quote inst) "2026-01-01")
+    // #inst "..." -> (tagged-literal (quote inst) "2026-01-01T00:00:00.000-00:00")
     let t_items = jolt.comp.form.seq_items(heap, res.forms[6])
     assert t_items.len() == 3 && sym_is(heap, t_items[0], .None, "tagged-literal")
     let t_q = jolt.comp.form.seq_items(heap, t_items[1])
     assert t_q.len() == 2 && sym_is(heap, t_q[0], .None, "quote") && sym_is(heap, t_q[1], .None, "inst")
-    assert str_is(heap, t_items[2], "2026-01-01")
+    assert str_is(heap, t_items[2], "2026-01-01T00:00:00.000-00:00")
 
     // Registered data reader #my/pt [1 2] -> (my.geom/make-point [1 2])
     let r_items = jolt.comp.form.seq_items(heap, res.forms[7])
@@ -803,4 +803,37 @@ test "jolt_comp_form_phase6b1_digit_seps_and_syntax_quote" {
     assert sym_is(heap, jolt.comp.form.seq_items(heap, sq_str_ctor)[1], .None, "java.lang.String.")
     let sq_uuid = must_read_one(mut heap, mut ctx, "`UUID/randomUUID")
     assert sym_is(heap, jolt.comp.form.seq_items(heap, sq_uuid)[1], .Some("UUID"), "randomUUID")
+}
+
+test "jolt_comp_form_sq_core_macros_and_inst" {
+    let heap = jolt.vm.heap.Heap.new()
+    let ctx = jolt.comp.form.ReadContext.with_ns("sysprops-test")
+
+    // Core macros qualify to clojure.core/<sym> in non-core namespaces.
+    let macros: [str] = [
+        "let", "loop", "fn", "defn", "when", "when-not", "binding",
+        "while", "io!", "with-redefs", "proxy", "cond", "for", "doseq"
+    ]
+    for mn in macros {
+        let q = must_read_one(mut heap, mut ctx, "`$mn")
+        assert sym_is(heap, jolt.comp.form.seq_items(heap, q)[1], .Some("clojure.core"), mn)
+    }
+    // Special forms and `..` keep their bare form.
+    let sq_try = must_read_one(mut heap, mut ctx, "`try")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, sq_try)[1], .None, "try")
+    let sq_dd = must_read_one(mut heap, mut ctx, "`..")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, sq_dd)[1], .None, "..")
+
+    // Excluded core macros resolve to current ns.
+    ctx.excluded_core.insert("let")
+    let sq_excl = must_read_one(mut heap, mut ctx, "`let")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, sq_excl)[1], .Some("sysprops-test"), "let")
+
+    // #inst normalization + :jolt/inst-literal meta + invalid #inst diagnostic.
+    let inst1 = must_read_one(mut heap, mut ctx, "#inst \"1939\"")
+    assert jolt.rt.print_read.pr_str(heap, inst1) == "#inst \"1939-01-01T00:00:00.000-00:00\""
+    let inst2 = must_read_one(mut heap, mut ctx, "#inst \"2020-05-06T12:34:56.789+02:00\"")
+    assert jolt.rt.print_read.pr_str(heap, inst2) == "#inst \"2020-05-06T10:34:56.789-00:00\""
+    let bad_inst = jolt.comp.form.read_one_form(mut heap, mut ctx, "#inst \"not-a-date\"")
+    assert bad_inst.is_err()
 }

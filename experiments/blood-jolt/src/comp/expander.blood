@@ -671,7 +671,7 @@ priv fn is_compiler_special_name(name: str) -> bool {
     match name {
         "def" | "defonce*" | "if" | "do" | "let*" | "letfn*" | "fn*" | "loop*" | "recur"
         | "quote" | "var" | "throw" | "set!" | "try" | "case*" | "binding*" | "." | "new"
-        | "defprotocol*" | "defrecord*" | "deftype*" | "reify*" | "extend-type*"
+        | "defprotocol*" | "defrecord*" | "deftype*" | "reify*" | "proxy*" | "extend-type*"
         | "defmulti*" | "defmethod*" | "ns*" | "import*" | "delay*" | "lazy-seq*" => true
         _ => false
     }
@@ -735,11 +735,62 @@ priv fn arglist_param_vec(
     pvec
 }
 
+priv fn meta_has_tag(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal) -> bool {
+    if meta.is_nil() {
+        return false
+    }
+    let pairs = jolt.vm.ops.map_entries_raw(heap, meta)
+    for pair in pairs {
+        if jolt.comp.form.keyword_parts(heap, pair.0) is .Some((ns_o, nm)) {
+            if ns_o.is_none() && nm == "tag" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn extract_prim_tag_sym(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if meta.is_nil() {
+        return .None
+    }
+    let pairs = jolt.vm.ops.map_entries_raw(heap, meta)
+    for pair in pairs {
+        if jolt.comp.form.keyword_parts(heap, pair.0) is .Some((ns_o, nm)) {
+            if ns_o.is_none() && nm == "tag" {
+                if jolt.comp.form.symbol_parts(heap, pair.1) is .Some((sns, snm)) {
+                    if sns.is_none() && (snm == "long" || snm == "double") {
+                        return .Some(pair.1)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn propagate_tag_to_pvec(
+    mut heap: jolt.vm.heap.Heap,
+    pvec: jolt.vm.value.JVal,
+    tag_sym_opt: Option<jolt.vm.value.JVal>
+) -> jolt.vm.value.JVal {
+    let .Some(tag_sym) = tag_sym_opt else { return pvec }
+    let pm = jolt.vm.ops.coll_meta(heap, pvec)
+    if meta_has_tag(heap, pm) {
+        return pvec
+    }
+    let base_m = if pm.is_nil() { jolt.vm.ops.map_empty(heap) } else { pm }
+    let k_tag = mk_kw(mut heap, "tag")
+    let nm = jolt.vm.ops.map_assoc(mut heap, base_m, k_tag, tag_sym).ok() ?? base_m
+    jolt.vm.ops.coll_with_meta(mut heap, pvec, nm).ok() ?? pvec
+}
+
 priv fn expand_defn(
     mut heap: jolt.vm.heap.Heap,
     args: [jolt.vm.value.JVal],
     is_private: bool,
-    is_macro: bool
+    is_macro: bool,
+    form_meta: jolt.vm.value.JVal
 ) -> Result<jolt.vm.value.JVal, str> {
     if args.len() < 2 {
         return .Err("defn/defmacro requires a name and params or arities")
@@ -749,6 +800,7 @@ priv fn expand_defn(
         return .Err("defn/defmacro name must be a symbol")
     }
     let name_meta = jolt.vm.ops.coll_meta(heap, name_sym)
+    let name_prim_tag: Option<jolt.vm.value.JVal> = if is_macro { .None } else { extract_prim_tag_sym(heap, name_meta) }
     let doc_opt: Option<jolt.vm.value.JVal> = .None
     let lead_map_opt: Option<jolt.vm.value.JVal> = .None
     let trail_map_opt: Option<jolt.vm.value.JVal> = .None
@@ -781,7 +833,7 @@ priv fn expand_defn(
             }
             mk_vec(mut heap, np)
         } else {
-            pvec
+            propagate_tag_to_pvec(mut heap, pvec, name_prim_tag)
         }
         let clause: Vec<jolt.vm.value.JVal> = [final_params]
         for i in (idx + 1)..args.len() {
@@ -817,7 +869,12 @@ priv fn expand_defn(
                 }
                 arities.push(mk_list(mut heap, clause))
             } else {
-                arities.push(ar)
+                let tagged_pv = propagate_tag_to_pvec(mut heap, citems[0], name_prim_tag)
+                let clause: Vec<jolt.vm.value.JVal> = [tagged_pv]
+                for j in 1..citems.len() {
+                    clause.push(citems[j])
+                }
+                arities.push(mk_list(mut heap, clause))
             }
         }
     }
@@ -825,7 +882,7 @@ priv fn expand_defn(
         return .Err("defn/defmacro missing parameter vector or arity clauses")
     }
 
-    // Clojure meta merge order: name-meta < derived :arglists < docstring < leading attr-map < trailing attr-map < :private/:macro
+    // Clojure meta merge order: name-meta < derived :arglists < docstring < leading attr-map < trailing attr-map < form source pos < :private/:macro
     let cur_meta = if name_meta.is_nil() { jolt.vm.ops.map_empty(heap) } else { name_meta }
     let k_arglists = mk_kw(mut heap, "arglists")
     let quoted_arglists = mk_list(mut heap, [mk_sym(mut heap, "quote"), mk_list(mut heap, arglist_vecs)])
@@ -839,6 +896,17 @@ priv fn expand_defn(
     }
     if trail_map_opt is .Some(tm) {
         cur_meta = merge_meta(mut heap, cur_meta, tm)
+    }
+    // Preserve :line, :column, :file from the defn/defmacro form over attr-map entries (#708/#709).
+    if !form_meta.is_nil() {
+        let fm_pairs = jolt.vm.ops.map_entries_raw(heap, form_meta)
+        for pair in fm_pairs {
+            if jolt.comp.form.keyword_parts(heap, pair.0) is .Some((ns_o, nm)) {
+                if ns_o.is_none() && (nm == "line" || nm == "column" || nm == "file") {
+                    cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, pair.0, pair.1).ok() ?? cur_meta
+                }
+            }
+        }
     }
     if is_private {
         let kp = mk_kw(mut heap, "private")
@@ -963,7 +1031,13 @@ priv fn expand_fn_arity(
         raw_body.push(mk_list(mut heap, lform))
     }
 
-    let clause: Vec<jolt.vm.value.JVal> = [mk_vec(mut heap, simple_params)]
+    let pvec_meta = jolt.vm.ops.coll_meta(heap, params_vec)
+    let new_pvec = if pvec_meta.is_nil() {
+        mk_vec(mut heap, simple_params)
+    } else {
+        jolt.vm.ops.vec_from_slice_with_meta(mut heap, simple_params, pvec_meta)
+    }
+    let clause: Vec<jolt.vm.value.JVal> = [new_pvec]
     if destruct_binds.is_empty() {
         for i in 0..raw_body.len() {
             clause.push(raw_body[i])
@@ -1503,11 +1577,14 @@ priv fn expand_with_redefs(
     let i: u64 = 0
     while i < b.len() {
         let gv = next_gensym(mut heap, mut ctx, "redef_old")
+        let gnew = next_gensym(mut heap, mut ctx, "redef_val")
         let vform = mk_list(mut heap, [mk_sym(mut heap, "var"), b[i]])
         save_binds.push(gv)
         save_binds.push(mk_list(mut heap, [mk_core(mut heap, "var-get"), vform]))
-        let new_val = b[i + 1]
-        let const_fn = mk_list(mut heap, [mk_sym(mut heap, "fn*"), mk_vec(mut heap, [mk_sym(mut heap, "_")]), new_val])
+        // Evaluate all RHS expressions BEFORE mutating any var roots.
+        save_binds.push(gnew)
+        save_binds.push(b[i + 1])
+        let const_fn = mk_list(mut heap, [mk_sym(mut heap, "fn*"), mk_vec(mut heap, [mk_sym(mut heap, "_")]), gnew])
         set_forms.push(mk_list(mut heap, [mk_core(mut heap, "alter-var-root"), vform, const_fn]))
         let old_fn = mk_list(mut heap, [mk_sym(mut heap, "fn*"), mk_vec(mut heap, [mk_sym(mut heap, "_")]), gv])
         restore_forms.push(mk_list(mut heap, [mk_core(mut heap, "alter-var-root"), vform, old_fn]))
@@ -1517,8 +1594,12 @@ priv fn expand_with_redefs(
     for j in 0..set_forms.len() {
         try_items.push(set_forms[j])
     }
-    for j in 1..args.len() {
-        try_items.push(args[j])
+    if args.len() == 1 {
+        try_items.push(jolt.vm.value.JVal.nil())
+    } else {
+        for j in 1..args.len() {
+            try_items.push(args[j])
+        }
     }
     let fin_items: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "finally")]
     for j in 0..restore_forms.len() {
@@ -1579,16 +1660,102 @@ priv fn expand_extend_protocol(
     .Ok(mk_list(mut heap, do_items))
 }
 
+priv fn prepend_this_to_proxy_clause(
+    mut heap: jolt.vm.heap.Heap,
+    pvec: jolt.vm.value.JVal,
+    body: [jolt.vm.value.JVal]
+) -> jolt.vm.value.JVal {
+    let pitems = jolt.comp.form.seq_items(heap, pvec)
+    let np: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pitems.len() + 1)
+    np.push(mk_sym(mut heap, "this"))
+    for i in 0..pitems.len() {
+        np.push(pitems[i])
+    }
+    let pm = jolt.vm.ops.coll_meta(heap, pvec)
+    let new_pv = if pm.is_nil() {
+        mk_vec(mut heap, np)
+    } else {
+        jolt.vm.ops.vec_from_slice_with_meta(mut heap, np, pm)
+    }
+    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(body.len() + 1)
+    out.push(new_pv)
+    for i in 0..body.len() {
+        out.push(body[i])
+    }
+    mk_list(mut heap, out)
+}
+
+priv fn expand_proxy(
+    mut heap: jolt.vm.heap.Heap,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() < 2 || !jolt.comp.form.is_vector(heap, args[0]) || !jolt.comp.form.is_vector(heap, args[1]) {
+        return .Err("proxy requires [class-and-interfaces...] [ctor-args...] method-specs...")
+    }
+    let out: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "proxy*"), args[0], args[1]]
+    for i in 2..args.len() {
+        let mform = args[i]
+        if !jolt.comp.form.is_list(heap, mform) {
+            return .Err("proxy method spec must be a list")
+        }
+        let mitems = jolt.comp.form.seq_items(heap, mform)
+        if mitems.len() < 2 || !jolt.comp.form.is_symbol(heap, mitems[0]) {
+            return .Err("proxy method spec requires (name [params...] body...) or multi-arity clauses")
+        }
+        let mname = mitems[0]
+        if jolt.comp.form.is_vector(heap, mitems[1]) {
+            let body: Vec<jolt.vm.value.JVal> = []
+            for j in 2..mitems.len() {
+                body.push(mitems[j])
+            }
+            let clause = prepend_this_to_proxy_clause(mut heap, mitems[1], body)
+            let citems = jolt.comp.form.seq_items(heap, clause)
+            let spec: Vec<jolt.vm.value.JVal> = Vec.with_capacity(citems.len() + 1)
+            spec.push(mname)
+            for j in 0..citems.len() {
+                spec.push(citems[j])
+            }
+            out.push(mk_list(mut heap, spec))
+        } else {
+            // Multi-arity proxy method: (name ([p1...] b1...) ([p2...] b2...)) -> emit one spec per arity
+            for j in 1..mitems.len() {
+                let ar = mitems[j]
+                if !jolt.comp.form.is_list(heap, ar) {
+                    return .Err("proxy multi-arity clause must be a list")
+                }
+                let aitems = jolt.comp.form.seq_items(heap, ar)
+                if aitems.is_empty() || !jolt.comp.form.is_vector(heap, aitems[0]) {
+                    return .Err("proxy multi-arity clause must start with parameter vector")
+                }
+                let body: Vec<jolt.vm.value.JVal> = []
+                for k in 1..aitems.len() {
+                    body.push(aitems[k])
+                }
+                let clause = prepend_this_to_proxy_clause(mut heap, aitems[0], body)
+                let citems = jolt.comp.form.seq_items(heap, clause)
+                let spec: Vec<jolt.vm.value.JVal> = Vec.with_capacity(citems.len() + 1)
+                spec.push(mname)
+                for k in 0..citems.len() {
+                    spec.push(citems[k])
+                }
+                out.push(mk_list(mut heap, spec))
+            }
+        }
+    }
+    .Ok(mk_list(mut heap, out))
+}
+
 priv fn expand_core_fast_path(
     mut vm: jolt.vm.eval.Vm,
     mut ctx: ExpandCtx,
     head_name: str,
-    args: [jolt.vm.value.JVal]
+    args: [jolt.vm.value.JVal],
+    form_meta: jolt.vm.value.JVal
 ) -> Result<Option<jolt.vm.value.JVal>, str> {
     match head_name {
-        "defn" => .Ok(.Some(expand_defn(mut vm.heap, args, false, false)?))
-        "defn-" => .Ok(.Some(expand_defn(mut vm.heap, args, true, false)?))
-        "defmacro" => .Ok(.Some(expand_defn(mut vm.heap, args, false, true)?))
+        "defn" => .Ok(.Some(expand_defn(mut vm.heap, args, false, false, form_meta)?))
+        "defn-" => .Ok(.Some(expand_defn(mut vm.heap, args, true, false, form_meta)?))
+        "defmacro" => .Ok(.Some(expand_defn(mut vm.heap, args, false, true, form_meta)?))
         "defonce" => {
             if args.len() != 2 || !jolt.comp.form.is_symbol(vm.heap, args[0]) {
                 return .Err("defonce requires a symbol and init expression")
@@ -1800,11 +1967,18 @@ priv fn expand_core_fast_path(
             if args.len() < 2 {
                 return .Err(".. requires at least target and one form")
             }
-            let acc = args[0]
-            for i in 1..args.len() {
-                acc = mk_list(mut vm.heap, [mk_sym(mut vm.heap, "."), acc, args[i]])
+            let step = mk_list(mut vm.heap, [mk_sym(mut vm.heap, "."), args[0], args[1]])
+            if args.len() == 2 {
+                .Ok(.Some(step))
+            } else {
+                let more: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
+                more.push(mk_core(mut vm.heap, ".."))
+                more.push(step)
+                for i in 2..args.len() {
+                    more.push(args[i])
+                }
+                .Ok(.Some(mk_list(mut vm.heap, more)))
             }
-            .Ok(.Some(acc))
         }
         "doto" => {
             if args.is_empty() {
@@ -1923,6 +2097,108 @@ priv fn expand_core_fast_path(
             let try_f = mk_list(mut vm.heap, [mk_sym(mut vm.heap, "try"), mk_do(mut vm.heap, body), mk_list(mut vm.heap, [mk_sym(mut vm.heap, "finally"), exit_f])])
             .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, [gx, args[0]]), enter_f, try_f])))
         }
+        "while" => {
+            if args.is_empty() {
+                return .Err("while requires a test expression")
+            }
+            let when_items: Vec<jolt.vm.value.JVal> = [mk_core(mut vm.heap, "when"), args[0]]
+            for i in 1..args.len() {
+                when_items.push(args[i])
+            }
+            when_items.push(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "recur")]))
+            .Ok(.Some(mk_list(mut vm.heap, [mk_core(mut vm.heap, "loop"), mk_vec(mut vm.heap, []), mk_list(mut vm.heap, when_items)])))
+        }
+        "io!" => {
+            let msg = if !args.is_empty() && args[0].is_string() {
+                args[0]
+            } else {
+                jolt.vm.heap.alloc_string(mut vm.heap, "I/O in transaction")
+            }
+            let start_i: u64 = if !args.is_empty() && args[0].is_string() { 1 } else { 0 }
+            let body: Vec<jolt.vm.value.JVal> = []
+            for i in start_i..args.len() {
+                body.push(args[i])
+            }
+            let do_body = mk_do(mut vm.heap, body)
+            let ex = mk_list(mut vm.heap, [mk_sym(mut vm.heap, "new"), mk_sym(mut vm.heap, "java.lang.IllegalStateException"), msg])
+            let throw_f = mk_list(mut vm.heap, [mk_sym(mut vm.heap, "throw"), ex])
+            let txn_sym = mk_core(mut vm.heap, "*txn*")
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "if"), txn_sym, throw_f, do_body])))
+        }
+        "proxy" => .Ok(.Some(expand_proxy(mut vm.heap, args)?))
+        "memfn" => {
+            if args.is_empty() || !jolt.comp.form.is_symbol(vm.heap, args[0]) {
+                return .Err("memfn requires a method symbol")
+            }
+            let target = next_gensym(mut vm.heap, mut ctx, "target")
+            let params: Vec<jolt.vm.value.JVal> = [target]
+            let dot_call: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "."), target, args[0]]
+            for i in 1..args.len() {
+                params.push(args[i])
+                dot_call.push(args[i])
+            }
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "fn*"), mk_vec(mut vm.heap, params), mk_list(mut vm.heap, dot_call)])))
+        }
+        "lazy-cat" => {
+            let out: Vec<jolt.vm.value.JVal> = [mk_core(mut vm.heap, "concat")]
+            for i in 0..args.len() {
+                out.push(mk_list(mut vm.heap, [mk_core(mut vm.heap, "lazy-seq"), args[i]]))
+            }
+            .Ok(.Some(mk_list(mut vm.heap, out)))
+        }
+        "with-bindings" => {
+            if args.is_empty() {
+                return .Err("with-bindings requires a binding map")
+            }
+            let body: Vec<jolt.vm.value.JVal> = []
+            for i in 1..args.len() {
+                body.push(args[i])
+            }
+            let push_f = mk_list(mut vm.heap, [mk_core(mut vm.heap, "push-thread-bindings"), args[0]])
+            let pop_f = mk_list(mut vm.heap, [mk_core(mut vm.heap, "pop-thread-bindings")])
+            let try_f = mk_list(mut vm.heap, [mk_sym(mut vm.heap, "try"), mk_do(mut vm.heap, body), mk_list(mut vm.heap, [mk_sym(mut vm.heap, "finally"), pop_f])])
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "do"), push_f, try_f])))
+        }
+        "bound-fn" => {
+            if args.is_empty() {
+                return .Err("bound-fn requires params or arity clauses")
+            }
+            let gb = next_gensym(mut vm.heap, mut ctx, "bounds")
+            let idx: u64 = 0
+            let fn_out: Vec<jolt.vm.value.JVal> = [mk_core(mut vm.heap, "fn")]
+            if jolt.comp.form.is_symbol(vm.heap, args[0]) {
+                fn_out.push(args[0])
+                idx = 1
+            }
+            if idx >= args.len() {
+                return .Err("bound-fn missing parameter vector or arity clauses")
+            }
+            if jolt.comp.form.is_vector(vm.heap, args[idx]) {
+                let body: Vec<jolt.vm.value.JVal> = [mk_core(mut vm.heap, "with-bindings"), gb]
+                for i in (idx + 1)..args.len() {
+                    body.push(args[i])
+                }
+                fn_out.push(args[idx])
+                fn_out.push(mk_list(mut vm.heap, body))
+            } else {
+                for i in idx..args.len() {
+                    if !jolt.comp.form.is_list(vm.heap, args[i]) {
+                        return .Err("bound-fn arity clause must be a list")
+                    }
+                    let citems = jolt.comp.form.seq_items(vm.heap, args[i])
+                    if citems.is_empty() || !jolt.comp.form.is_vector(vm.heap, citems[0]) {
+                        return .Err("bound-fn arity clause must start with parameter vector")
+                    }
+                    let body: Vec<jolt.vm.value.JVal> = [mk_core(mut vm.heap, "with-bindings"), gb]
+                    for j in 1..citems.len() {
+                        body.push(citems[j])
+                    }
+                    fn_out.push(mk_list(mut vm.heap, [citems[0], mk_list(mut vm.heap, body)]))
+                }
+            }
+            let get_tb = mk_list(mut vm.heap, [mk_core(mut vm.heap, "get-thread-bindings")])
+            .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, [gb, get_tb]), mk_list(mut vm.heap, fn_out)])))
+        }
         _ => .Ok(.None)
     }
 }
@@ -1955,9 +2231,16 @@ priv fn expand_interop_sugar(
         return .None
     }
     if sym_name.starts_with(".-") && sym_name.len() > 2 {
-        if args.len() == 1 {
-            let f_sym = mk_sym(mut vm.heap, sym_name[1..sym_name.len()].clone())
-            return .Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "."), args[0], f_sym]))
+        if !args.is_empty() {
+            let m_sym = mk_sym(mut vm.heap, sym_name[1..sym_name.len()].clone())
+            let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() + 2)
+            out.push(mk_sym(mut vm.heap, "."))
+            out.push(args[0])
+            out.push(m_sym)
+            for i in 1..args.len() {
+                out.push(args[i])
+            }
+            return .Some(mk_list(mut vm.heap, out))
         }
         return .None
     }
@@ -2354,7 +2637,8 @@ priv fn macroexpand_1_inner(
         sym_ns is .Some(ns) && ns == "clojure.core" && (!lookup.found_var || lookup.from_core)
     }
     if core_fast_allowed {
-        if expand_core_fast_path(mut vm, mut ctx, sym_name, args)? is .Some(expanded) {
+        let fmeta = jolt.vm.ops.coll_meta(vm.heap, form)
+        if expand_core_fast_path(mut vm, mut ctx, sym_name, args, fmeta)? is .Some(expanded) {
             return .Ok((expanded, true))
         }
     }
