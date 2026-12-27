@@ -332,6 +332,35 @@
             (loop (seq-step s) groups (cons k ks) (cons x xs) (fx+ n 1)))))))
     (else (group-by-pairs (jolt-reduce (lambda (acc x) (cons (cons (jolt-invoke1 f x) x) acc)) '() coll)))))
 (def-var! "jolt.host" "group-by" core-group-by)
+
+;; some: scan vectors and strings by index, other seqables by first/next.
+;; Return the first truthy (pred x) or nil.
+;; Avoids the inner closure, reduced box, and reduce dispatch on every call.
+(define (core-some pred coll)
+  (cond
+    ((jolt-nil? coll) jolt-nil)
+    ((pvec? coll)
+     (let ((n (pvec-cnt coll)))
+       (let loop ((i 0))
+         (if (fx=? i n)
+             jolt-nil
+             (let ((v (jolt-invoke1 pred (pvec-nth-in-range coll i))))
+               (if (jolt-truthy? v) v (loop (fx+ i 1))))))))
+    ;; Match str->seq's character order without allocating a cell per character.
+    ((string? coll)
+     (let ((n (string-length coll)))
+       (let loop ((i 0))
+         (if (fx=? i n)
+             jolt-nil
+             (let ((v (jolt-invoke1 pred (string-ref coll i))))
+               (if (jolt-truthy? v) v (loop (fx+ i 1))))))))
+    (else
+     (let loop ((s (jolt-seq coll)))
+       (if (jolt-nil? s)
+           jolt-nil
+           (let ((v (jolt-invoke1 pred (jolt-first s))))
+             (if (jolt-truthy? v) v (loop (jolt-next s)))))))))
+(def-var! "jolt.host" "some" core-some)
 ;; update-vals: f's answers gather onto an immutable list, since f can capture a
 ;; continuation, and the result is built after. A map keeps its own shape with
 ;; each value replaced, so its order stays and no key is hashed again; a vector
@@ -603,6 +632,14 @@
     ((jolt-nil? coll) #f)
     ((pvec? coll)
      (if (fx=? (pvec-cnt coll) 0) #f (pvec-v coll)))
+    ;; Array maps already hold their key/value pairs in iteration order.
+    ;; Build the sort buffer directly, keeping the map's slots immutable.
+    ((and (pmap? coll) (pmap-array? coll))
+     (let ((n (pmap-cnt coll)) (a (pmap-root coll)))
+       (and (fx>? n 0)
+            (let ((v (make-vector n)))
+              (do ((i 0 (fx+ i 1))) ((fx=? i n) v)
+                (vector-set! v i (pmap-seq-pick 0 a (fx* i 2))))))))
     (else
      (let ((s (jolt-seq coll)))
        (if (jolt-nil? s) #f (list->vector (seq->list s)))))))

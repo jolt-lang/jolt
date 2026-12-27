@@ -42,7 +42,7 @@
                      emit-host-static-call emit-numeric emit-pic-call
                      emit-rec-type-check emit-record-ctor flonum-node? emit-seed-callable-invoke
                      ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
-                     plain-call record-ctor-shape site-literal site-restore
+                     plain-call protocol-shim-call? record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
             [jolt.backend-scheme.dl :as dl]
@@ -53,7 +53,7 @@
             [jolt.backend-scheme.ffi :as ffi :refer [emit-ffi-node]]
             [jolt.backend-scheme.interop :refer [host-call-emit cast-call]]
             [jolt.backend-scheme.lambda
-             :refer [emit-fn emit-nhint-coerce]]
+             :refer [emit-closed-reify emit-fn emit-nhint-coerce]]
             [jolt.backend-scheme.fused :refer [emit-fused-invoke]]
             [jolt.backend-scheme.specialize :as spec :refer [psite-ticked]]
             [jolt.backend-scheme.sentinel :as sentinel]
@@ -675,7 +675,8 @@
         (str "(let* ((" vf " " vf-src ")" binds ") (if (eq? " vf " " shim ")"
              " (let ((" d " (jrec-pic-desc/i " (first ts) ")))"
              " (if " d " (let ((" f " (jrdesc-vtable-ref " d " " id "))) (if " f " " (psite-ticked c f d f-call) " " vf-call "))"
-             " (let ((" f " (proto-host-vtable-ref " id " " (first ts) "))) (if " f " " f-call " " vf-call "))))" (slow shim) "))"))
+             " (let ((" f " (jreify-vtable-ref/i " (first ts) " " id "))) (if " f " " f-call
+             " (let ((" f " (proto-host-vtable-ref " id " " (first ts) "))) (if " f " " f-call " " vf-call "))))))" (slow shim) "))"))
       :else (str "(let* ((" vf " " vf-src ")" binds ")" (slow nil) ")"))))
 
 (defn- emit-jolt-invoke [c]
@@ -702,18 +703,22 @@
                 (let [pk (protocol-call-key nil (:ns (:fnode c)) (:name (:fnode c)) n)]
                   (when-not (nil? pk) pk)))]
     (or (defn-self-call c pcell via pk fsrc args callee)
-    (ordered-call (cons (:fnode c) (:arg-nodes c)) (cons fsrc args)
-                  (fn [operands]
-                    (let [cell (and chez? (second (re-find var-cell-deref-re (first operands))))]
-                      (cond
-                        via
-                        (emit-proto-site-call (assoc c :fnode {:op :var :ns (:ns (nth via 0)) :name (:name (nth via 0))})
-                                              (first operands) operands callee (nth via 1) true)
-                        pk
-                        (emit-proto-site-call c (if cell (str "(jolt-var-fn " cell ")") (first operands))
-                                              operands callee pk pooled?)
-                        cell (emit-open-call c (str "(jolt-var-fn " cell ")") operands callee)
-                        :else (emit-call (:tail? c) callee operands (:tl c) (:ich c)))))))))
+        ;; Both open calls already bind the callee, then the arguments in a
+        ;; let*. ordered-call would hide the cell behind a temporary as soon
+        ;; as any argument needs evaluation.
+        (if (and pcell (not via))
+          (let [vf (str "(jolt-var-fn " pcell ")")]
+            (if pk
+              (emit-proto-site-call c vf (cons fsrc args) callee pk pooled?)
+              (emit-open-call c vf (cons fsrc args) callee)))
+          (ordered-call (cons (:fnode c) (:arg-nodes c)) (cons fsrc args)
+                        (fn [operands]
+                          (cond
+                            via
+                            (emit-proto-site-call (assoc c :fnode {:op :var :ns (:ns (nth via 0)) :name (:name (nth via 0))})
+                                                  (first operands) operands callee (nth via 1) true)
+                            pk (emit-proto-site-call c (first operands) operands callee pk pooled?)
+                            :else (emit-call (:tail? c) callee operands (:tl c) (:ich c)))))))))
 
 ;; The default value of a lookup's optional third operand, as spliced text.
 (defn- default-arg-str [as] (if (> (count as) 1) (str " " (nth as 1)) ""))
@@ -938,26 +943,6 @@
             " (pvec-nth-in-range " v " " k ") "
             (emit-call tail? callee [v k] tl ich) "))")))))
 
-;; The body of a defprotocol method fn (30-macros.clj protocol-dispatch-clause):
-;; (protocol-dispatchN "proto" "method" obj arg ...) with the two names as
-;; literal strings. Each method fn is one such site, so giving the site the
-;; per-site inline cache gives the protocol FN a cache of its own, keyed on the
-;; receiver's type -- what the reference's protocol fns carry as
-;; __methodImplCache. Without it every call re-interned the (proto, method) pair
-;; and looked the impl up in the type's table, for every caller that was not
-;; whole-program inferred (the only other place a call gets a PIC). Gated like
-;; the other site caches so the seed mint stays a byte-fixpoint.
-(def ^:private protocol-dispatch-arity
-  {"protocol-dispatch1" 3 "protocol-dispatch2" 4 "protocol-dispatch3" 5})
-
-(defn- protocol-shim-call? [fnode arg-nodes]
-  (and *const-pool* (var-cache?)
-       (= :var (:op fnode)) (= "clojure.core" (:ns fnode))
-       (= (protocol-dispatch-arity (:name fnode)) (count arg-nodes))
-       (let [[p m] arg-nodes]
-         (and (= :const (:op p)) (string? (:val p))
-              (= :const (:op m)) (string? (:val m))))))
-
 ;; The calls that get a per-site cache of their own (instance?, a deftype's own
 ;; field, class-for, a protocol fn's dispatch), or nil for any other call.
 (defn- emit-site-cache-invoke [c]
@@ -1119,6 +1104,7 @@
   (let [tail? *tail?*]           ; capture: children below emit non-tail
    (binding [*tail?* false]
     (or (emit-fused-invoke emit node tail?)
+      (emit-closed-reify emit node)
       (let [fnode (:fn node)
             arg-nodes (:args node)
             args (mapv emit arg-nodes)
