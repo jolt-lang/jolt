@@ -1,0 +1,343 @@
+namespace jolt.tests_cli_e2e
+
+priv fn assert_msg(cond: bool, msg: str) {
+    if !cond {
+        dbg(msg.clone())
+        assert false
+    }
+}
+
+priv fn write_text_checked(path: str, content: str) needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, content)?
+    } catch {
+        err => {
+            dbg("write_text failed for $path: ${err.path}")
+            assert false
+        }
+    }
+}
+
+priv fn mk_env_cfg(cache_dir: str, aot: bool, core_img: bool, profile: bool) -> jolt.jolt_cli.CliEnvConfig {
+    jolt.jolt_cli.CliEnvConfig {
+        cache_dir: cache_dir.clone()
+        aot_cache_enabled: aot
+        core_image_enabled: core_img
+        no_jit: false
+        profile_boot: profile
+    }
+}
+
+priv fn run_captured(
+    args: Vec<str>,
+    project_dir: str,
+    env_cfg: jolt.jolt_cli.CliEnvConfig,
+    stdin_text: str
+) -> (u8, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    provide { std.sys.Stdio.Capture } {
+        if !stdin_text.is_empty() {
+            std.sys.Stdio.Capture.feed_text(stdin_text)
+        }
+        let code = jolt.jolt_cli.run_jolt_cli_in_dir(args, project_dir, env_cfg)
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
+        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        (code, move out, move err)
+    }
+}
+
+test "jolt_cli_e2e_eval_expr_and_nil_suppression" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_eval_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        let (c1, o1, e1) = run_captured(["-e", "(+ 1 (* 2 3))"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "stderr=$e1")
+        assert_msg(o1 == "7\n", "got stdout='$o1' stderr='$e1'")
+
+        let (c2, o2, e2) = run_captured(["-e", "nil"], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "stderr=$e2")
+        assert_msg(o2 == "", "expected empty stdout for nil, got '$o2'")
+
+        let (c3, o3, e3) = run_captured(["-e", "\"hello\""], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "stderr=$e3")
+        assert_msg(o3 == "\"hello\"\n", "got stdout='$o3'")
+
+        let (c4, o4, e4) = run_captured(["-e", "(prn *command-line-args*)", "foo", "bar"], tmp.path(), env_cfg, "")
+        assert_msg(c4 == 0, "stderr=$e4")
+        assert_msg(o4 == "(\"foo\" \"bar\")\n", "got stdout='$o4'")
+
+        let (c5, o5, e5) = run_captured(["-e", "(prn *command-line-args*)"], tmp.path(), env_cfg, "")
+        assert_msg(c5 == 0, "stderr=$e5")
+        assert_msg(o5 == "nil\n", "got stdout='$o5'")
+
+        let (cv, ov, _) = run_captured(["--version"], tmp.path(), env_cfg, "")
+        assert cv == 0
+        assert_msg(ov.contains("jolt 0.9.0-blood"), "got version='$ov'")
+
+        let (ch, oh, _) = run_captured(["--help"], tmp.path(), env_cfg, "")
+        assert ch == 0
+        assert_msg(oh.contains("usage: jolt"), "got help='$oh'")
+
+        let _ = try tmp.close()
+    }
+}
+
+test "jolt_cli_e2e_run_file_and_command_line_args" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_run_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), true, false, false)
+
+        let script = std.path.join(tmp.path(), "args.clj")
+        write_text_checked(script, "(prn *command-line-args*)\n")
+
+        let (c1, o1, e1) = run_captured(["run", script.clone(), "p", "q"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "stderr=$e1")
+        assert_msg(o1 == "(\"p\" \"q\")\n", "got '$o1'")
+
+        let (c2, o2, e2) = run_captured(["run", script.clone()], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "stderr=$e2")
+        assert_msg(o2 == "nil\n", "got '$o2'")
+
+        let (c3, o3, e3) = run_captured([script, "solo"], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "stderr=$e3")
+        assert_msg(o3 == "(\"solo\")\n", "got '$o3'")
+
+        let (c4, o4, e4) = run_captured(["-", "a", "b"], tmp.path(), env_cfg, "(println \"stdin:\" *command-line-args*)\n")
+        assert_msg(c4 == 0, "stderr=$e4")
+        assert_msg(o4 == "stdin: (a b)\n", "got '$o4'")
+
+        let _ = try tmp.close()
+    }
+}
+
+test "jolt_cli_e2e_main_ns_deps_require_and_jbc1_warm_hit" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_main_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let demo_dir = std.path.join(tmp.path(), "src/demo")
+        let dev_dir = std.path.join(tmp.path(), "dev")
+        try {
+            std.sys.Fs.make_dir_all(demo_dir)?
+            std.sys.Fs.make_dir_all(dev_dir)?
+        } catch {
+            std.sys.IoError { .. } => {
+                dbg("make_dir_all failed")
+                assert false
+            }
+        }
+
+        write_text_checked(
+            std.path.join(tmp.path(), "deps.edn"),
+            "{:paths [\"src\"] :aliases {:dev {:extra-paths [\"dev\"]}}}\n"
+        )
+        write_text_checked(
+            std.path.join(demo_dir, "lib.clj"),
+            "(ns demo.lib)\n(defn double-it [x] (* x 2))\n"
+        )
+        write_text_checked(
+            std.path.join(demo_dir, "app.clj"),
+            "(ns demo.app (:require [demo.lib :as lib]))\n(defn -main [& args] (println (lib/double-it 21) args))\n"
+        )
+
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), true, true, true)
+
+        let (cp, op, ep) = run_captured(["path"], tmp.path(), env_cfg, "")
+        assert_msg(cp == 0, "stderr=$ep")
+        assert_msg(op.contains("src"), "expected src in path '$op'")
+
+        let (cpa, opa, epa) = run_captured(["-A:dev", "path"], tmp.path(), env_cfg, "")
+        assert_msg(cpa == 0, "stderr=$epa")
+        assert_msg(opa.contains("dev") && opa.contains("src"), "expected dev and src in path '$opa'")
+
+        // Cold run: core_img=miss, JBC1 cache_misses > 0
+        let (c1, o1, e1) = run_captured(["-m", "demo.app", "x", "y"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "cold stderr=$e1")
+        assert_msg(o1 == "42 (x y)\n", "cold stdout='$o1' stderr='$e1'")
+        assert_msg(e1.contains("core_img=miss"), "expected core_img=miss in '$e1'")
+        assert_msg(e1.contains("boot_ms=") && e1.contains("discover_ms=") && e1.contains("compile_ms="), "missing profile keys in '$e1'")
+        assert_msg(!e1.contains("cache_misses=0"), "expected cache_misses>0 in '$e1'")
+
+        // Warm run: core_img=hit, JBC1 cache_hits > 0
+        let (c2, o2, e2) = run_captured(["-m", "demo.app", "x", "y"], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "warm stderr=$e2")
+        assert_msg(o2 == "42 (x y)\n", "warm stdout='$o2' stderr='$e2'")
+        assert_msg(e2.contains("core_img=hit"), "expected core_img=hit in '$e2'")
+        assert_msg(!e2.contains("cache_hits=0"), "expected cache_hits>0 in '$e2'")
+
+        let _ = try tmp.close()
+    }
+}
+
+test "jolt_cli_e2e_runtime_loader_hooks" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_hooks_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let mod_dir = std.path.join(tmp.path(), "src/hook")
+        try {
+            std.sys.Fs.make_dir_all(mod_dir)?
+        } catch {
+            std.sys.IoError { .. } => {
+                dbg("make_dir_all failed")
+                assert false
+            }
+        }
+
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}\n")
+        write_text_checked(
+            std.path.join(mod_dir, "mod.clj"),
+            "(ns hook.mod)\n(defn greet [w] (str \"hi \" w))\n"
+        )
+        let extra_file = std.path.join(tmp.path(), "extra.clj")
+        write_text_checked(extra_file, "(+ 100 23)\n")
+
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), true, false, false)
+
+        let (c1, o1, e1) = run_captured(["-e", "(load-string \"(+ 10 32)\")"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "stderr=$e1")
+        assert_msg(o1 == "42\n", "got '$o1'")
+
+        let (c2, o2, e2) = run_captured(["-e", "(require '[hook.mod :as hm]) (hm/greet \"jolt\")"], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "top-level require stderr=$e2")
+        assert_msg(o2 == "\"hi jolt\"\n", "top-level require got '$o2'")
+
+        let (c2b, o2b, e2b) = run_captured(["-e", "((fn [] (require 'hook.mod) (@(find-var 'hook.mod/greet) \"jolt\")))"], tmp.path(), env_cfg, "")
+        assert_msg(c2b == 0, "runtime require stderr=$e2b")
+        assert_msg(o2b == "\"hi jolt\"\n", "runtime require got '$o2b'")
+
+        let (c3, o3, e3) = run_captured(["-e", "(let [v (requiring-resolve 'hook.mod/greet)] (@v \"rr\"))"], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "stderr=$e3")
+        assert_msg(o3 == "\"hi rr\"\n", "got '$o3'")
+
+        let (c4, o4, e4) = run_captured(["-e", "(load-file \"$extra_file\")"], tmp.path(), env_cfg, "")
+        assert_msg(c4 == 0, "stderr=$e4")
+        assert_msg(o4 == "123\n", "got '$o4'")
+
+        let _ = try tmp.close()
+    }
+}
+
+test "jolt_cli_e2e_jimg_core_image_completeness_roundtrip_and_corruption" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // 1. Exact host fn completeness check: register_core_host_fns == install_core_runtime + ensure_compiler_runtime
+        let vm_full = jolt.vm.eval.Vm.new()
+        let rt_full = jolt.rt.core_natives.RuntimeHost.new()
+        jolt.rt.core_natives.install_core_runtime(mut vm_full, mut rt_full)
+        jolt.comp.compiler.ensure_compiler_runtime(mut vm_full)
+
+        let vm_reg = jolt.vm.eval.Vm.new()
+        jolt.rt.core_natives.register_core_host_fns(mut vm_reg)
+
+        let full_set: Set<str> = Set.new()
+        for e in vm_full.host_fns {
+            if !e.name.is_empty() { let _ = full_set.insert(e.name.clone()) }
+        }
+        let reg_set: Set<str> = Set.new()
+        for e in vm_reg.host_fns {
+            if !e.name.is_empty() { let _ = reg_set.insert(e.name.clone()) }
+        }
+        for nm in full_set.items_view() {
+            assert_msg(reg_set.contains(nm), "missing from register_core_host_fns: $nm")
+        }
+        for nm in reg_set.items_view() {
+            assert_msg(full_set.contains(nm), "extra in register_core_host_fns: $nm")
+        }
+
+        // 2. Cold boot -> JIMG written -> warm thaw -> verify handles & execution
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_jimg_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let env_on = mk_env_cfg(cache_dir, false, true, true)
+        let env_off = mk_env_cfg(cache_dir, false, false, true)
+
+        let b_cold = jolt.jolt_cli.boot_vm(env_on)
+        assert b_cold.core_img_status == "miss"
+        let img_path = jolt.jolt_cli.core_image_path(env_on)
+        let img_bytes = std.sys.Fs.read(img_path) catch { std.sys.IoError { .. } => Vec.new() }
+        assert_msg(!img_bytes.is_empty(), "expected non-empty JIMG file")
+
+        let b_warm = jolt.jolt_cli.boot_vm(env_on)
+        assert b_warm.core_img_status == "hit"
+        assert b_warm.rt.eduction_type_id == b_cold.rt.eduction_type_id
+        assert b_warm.rt.async_buf_type_id == b_cold.rt.async_buf_type_id
+        assert b_warm.rt.matcher_type_id == b_cold.rt.matcher_type_id
+        assert b_warm.rt.ns_type_id == b_cold.rt.ns_type_id
+        assert b_warm.rt.hierarchy_var_id == b_cold.rt.hierarchy_var_id
+        assert b_warm.rt.tramp_proto_id == b_cold.rt.tramp_proto_id
+        assert b_warm.rt.mm_call_proto_id == b_cold.rt.mm_call_proto_id
+        assert b_warm.rt.scheme_lambda_proto_id == b_cold.rt.scheme_lambda_proto_id
+
+        // Execute protocol, record, multimethod, regex, string, babashka.fs, scheme on warmed image
+        let expr = "(do (defprotocol P (f [x])) (defrecord R [v] P (f [x] (+ (:v x) 1))) (defmulti m :k) (defmethod m :a [x] (:n x)) [(clojure.string/upper-case \"ok\") (satisfies? P (->R 41)) (f (->R 41)) (m {:k :a :n 7}) (re-find #\"\\d+\" \"ab42cd\") (babashka.fs/file-name \"/tmp/foo.clj\") (jolt.scheme/eval-string \"(+ 20 22)\")])"
+        let (cw, ow, ew) = run_captured(["-e", expr], tmp.path(), env_on, "")
+        assert_msg(cw == 0, "warm expr stderr=$ew")
+        assert_msg(ow == "[\"OK\" true 42 7 \"42\" \"foo.clj\" 42]\n", "warm expr stdout='$ow' stderr='$ew'")
+        assert_msg(ew.contains("core_img=hit"), "expected core_img=hit in '$ew'")
+
+        // 3. Corrupt JIMG -> fallback to miss & rewrite -> subsequent hit
+        let bad: [u8] = [0x4a, 0x49, 0x4d, 0x47, 0xde, 0xad, 0xbe, 0xef]
+        try {
+            std.sys.Fs.write_atomic(img_path, bad)?
+        } catch {
+            std.sys.IoError { .. } => {
+                dbg("corrupt write failed")
+                assert false
+            }
+        }
+        let b_rec = jolt.jolt_cli.boot_vm(env_on)
+        assert_msg(b_rec.core_img_status == "miss", "expected miss on corrupt JIMG")
+        let b_hit2 = jolt.jolt_cli.boot_vm(env_on)
+        assert_msg(b_hit2.core_img_status == "hit", "expected hit after rewrite")
+
+        // 4. Disabled core image -> off
+        let b_off = jolt.jolt_cli.boot_vm(env_off)
+        assert b_off.core_img_status == "off"
+
+        let _ = try tmp.close()
+    }
+}
+
+test "jolt_cli_e2e_pipe_readline_flush_nanotime_and_repl" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_pipe_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        let pipe_expr = "(do (println \"workload-ready\") (flush) (let [a (read-line) b (read-line) c (read-line)] (println a b c) (flush) (println (pos? (System/nanoTime)))))"
+        let (c1, o1, e1) = run_captured(["-e", pipe_expr], tmp.path(), env_cfg, "ping\npong\n")
+        assert_msg(c1 == 0, "stderr=$e1")
+        assert_msg(o1 == "workload-ready\nping pong nil\ntrue\n", "got stdout='$o1' stderr='$e1'")
+
+        let repl_in = "(+ 1 2)\n(defn sq [x]\n  (* x x))\n(sq 7)\n:repl/quit\n"
+        let (c2, o2, e2) = run_captured(["repl"], tmp.path(), env_cfg, repl_in)
+        assert_msg(c2 == 0, "repl stderr=$e2")
+        assert_msg(o2.contains("3\n") && o2.contains("49\n"), "repl stdout='$o2' stderr='$e2'")
+
+        let _ = try tmp.close()
+    }
+}
