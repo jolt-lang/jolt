@@ -5694,6 +5694,12 @@
   {:suite "dispatch-caches" :label "a fn against a scalar or a collection is never =, in either order"
    :expr "(let [f (fn [x] x)] [(= f 1) (= 1 f) (= f \"s\") (= f [1]) (= [1] f) (= {:a 1} f) (= f #{1}) (= f nil) (= f :k) (= f f) (= f 'a) (= f 1.5) (= [f] [f]) (contains? #{f 1} f) (get {f 1 \"f\" 2} f)])"
    :expected "[false false false false false false false false false true false false true true 1]"}
+  {:suite "pushback-reader" :label "a close delimiter where a form is required is unmatched, not end of input, and the stream goes on past it"
+   :expr "(mapv (fn [s] (let [r (java.io.PushbackReader. (java.io.StringReader. s)) t #(try (read r false :eof) (catch Exception e (second (re-find #\"(Unmatched delimiter: .|EOF)\" (ex-message e)))))] [(t) (t)])) [\"#_x ) a\" \"#_ ] a\" \"^:m } a\" \"' ) a\" \"@ ) a\" \"#' ) a\" \"#_x\" \"#_\"])"
+   :expected "[[\"Unmatched delimiter: )\" a] [\"Unmatched delimiter: ]\" a] [\"Unmatched delimiter: }\" a] [\"Unmatched delimiter: )\" a] [\"Unmatched delimiter: )\" a] [\"Unmatched delimiter: )\" a] [:eof :eof] [\"EOF\" :eof]]"}
+  {:suite "pushback-reader" :label "a form's line counts a lone CR and a CRLF as one line end each"
+   :expr "(mapv (fn [s] (let [r (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. s)) m (meta (read r))] [(:line m) (:column m) (.getLineNumber r)])) [\"\\r(a)\" \"\\r\\n(a)\" \"\\n\\r (a)\" \";c\\r\\r\\n(a)\" \"#_x \\r(a)\"])"
+   :expected "[[2 1 2] [2 1 2] [3 2 3] [3 1 3] [2 1 2]]"}
   {:suite "pushback-reader" :label "a late read override on BufferedReader also supplies a form read"
    :expr "(let [b (java.io.BufferedReader. (java.io.StringReader. \"X[1]\")) r (clojure.lang.LineNumberingPushbackReader. b) x (.read r) alt (java.io.StringReader. \"[2]\")] (jolt.host/extend-class! \"java.io.BufferedReader\" {:methods {\"read\" (fn [_] (.read alt))} :override true}) [x (read r)])"
    :expected "[88 [2]]"}
@@ -5763,6 +5769,12 @@
   {:suite "proxy" :label "a failed hash is retried and a set with no backing map needs its own iterator"
    :expr "(let [n (atom 0) p (proxy [clojure.lang.APersistentVector] [] (count [] 1) (nth [i] (when (= 1 (swap! n inc)) (throw (IllegalStateException.))) 9)) s (proxy [clojure.lang.APersistentSet] [nil] (seq [] (seq [2])))] [(try (hash p) (catch IllegalStateException _ :failed)) (= (hash [9]) (hash p) (hash p)) @n (.hashCode s) (try (hash s) (catch NullPointerException _ :no-map))])"
    :expected "[:failed true 2 2 :no-map]"}
+  {:suite "proxy" :label "proxy-super reaches an inherited method of a modeled abstract class, and an overridden hasheq runs on every call"
+   :expr "(let [n (atom 0) p (proxy [clojure.lang.APersistentVector] [] (count [] 2) (nth [i] (swap! n inc) i) (hasheq [] (inc (proxy-super hasheq))) (toString [] (str \"<\" (proxy-super toString) \">\"))) s (proxy [clojure.lang.APersistentSet] [{1 1}] (get [k] [(proxy-super get k)]) (contains [k] (proxy-super contains k))) l (proxy [java.util.AbstractList] [] (size [] 3) (get [i] (* i 10)) (indexOf [x] (+ 100 (proxy-super indexOf x)))) h (inc (hash [0 1]))] [(= h (hash p) (hash p) (.hasheq p)) @n (str p) (get s 1) (contains? s 9) (.indexOf l 20)])"
+   :expected "[true 2 \"<[0 1]>\" [1] false 102]"}
+  {:suite "proxy" :label "proxy-super over interfaces alone reaches java.lang.Object"
+   :expr "(let [o (proxy [Runnable] [] (run [] (proxy-super run)) (equals [x] (proxy-super equals x)) (hashCode [] (if (= (proxy-super hashCode) (System/identityHashCode this)) 1 0)))] [(.equals o o) (.equals o 1) (.hashCode o) (try (.run o) (catch Exception _ :no-super))])"
+   :expected "[true false 1 :no-super]"}
   {:suite "proxy" :label "an override wins over the inherited method"
    :expr "(let [q (proxy [clojure.lang.APersistentVector clojure.lang.IObj] [] (count [] 2) (nth [i] (inc i)) (meta [] {:m 1}) (withMeta [m] [:wm m]) (toString [] \"Q\") (invoke [& a] (vec a)) (peek [] :top))] [(meta q) (with-meta q {:x 1}) (str q) (q 1 2 3) (peek q) (first q)])"
    :expected "[{:m 1} [:wm {:x 1}] \"Q\" [1 2 3] :top 1]"}

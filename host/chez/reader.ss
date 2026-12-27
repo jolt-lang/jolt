@@ -729,7 +729,7 @@
              ;; error. Any no-progress result is an error here, reported at its
              ;; position like the JVM's.
              ((and (rdr-eof? form) (= j i))
-              (rdr-error s i (string-append "Unmatched delimiter: " (string (string-ref s i)))))
+              (rdr-unmatched-error s i))
              ((rdr-eof? form) (loop j acc))   ; a #_ discard or no-match #? — re-check at j
              ((rdr-splice-t? form)            ; #?@ — splice the matched collection's items
               (loop j (append (reverse (rdr-splice-t-items form)) acc)))
@@ -881,12 +881,23 @@
 (define rdr-kw-column (keyword #f "column"))
 (define rdr-kw-file   (keyword #f "file"))
 
+;; Does a line end at index K of S (length N)? At \n, \r and \r\n, as the JVM's
+;; LineNumberReader counts them: the \r of a \r\n is not the end of its line.
+(define-syntax rdr-line-end-at?
+  (syntax-rules ()
+    ((_ s k n)
+     (let ((c (string-ref s k)))
+       (or (char=? c #\newline)
+           (and (char=? c #\return)
+                (not (and (fx<? (fx+ k 1) n) (char=? (string-ref s (fx+ k 1)) #\newline)))))))))
+
 ;; Forms are read left-to-right, so the indices queried are non-decreasing within
 ;; one source string — keep a cursor and count newlines only over the delta
 ;; (O(n) total, not O(n^2)). A different string or a backward index resets it.
 (define rdr-pos-cursor (make-thread-parameter #f))   ; #f | (vector s i line col)
 (define (rdr-line-col-at s i)
-  (let* ((cur (rdr-pos-cursor))
+  (let* ((n (string-length s))
+         (cur (rdr-pos-cursor))
          (reuse (and (vector? cur) (eq? (vector-ref cur 0) s)
                      (fx<=? (vector-ref cur 1) i)))
          (k0 (if reuse (vector-ref cur 1) 0))
@@ -895,7 +906,7 @@
     (let loop ((k k0) (line l0) (col c0))
       (if (fx>=? k i)
           (begin (rdr-pos-cursor (vector s k line col)) (values line col))
-          (if (char=? (string-ref s k) #\newline)
+          (if (rdr-line-end-at? s k n)
               (loop (fx+ k 1) (fx+ line 1) 1)
               (loop (fx+ k 1) line (fx+ col 1)))))))
 
@@ -1017,6 +1028,16 @@
 (define rdr-kw-eof-kind (keyword "read" "eof"))
 (define (rdr-eof-error s i msg)
   (rdr-error-kind s i rdr-kw-eof-kind msg))
+(define (rdr-unmatched-error s i)
+  (rdr-error s i (string-append "Unmatched delimiter: " (string (string-ref s i)))))
+;; A form was required after index I and rdr-read-form answered rdr-eof at J: the
+;; input ended, or a close delimiter stands there, which is not the end of input.
+;; Taking it for one threw away the rest of a stream (rdr-error-resume-index) and
+;; told a REPL to wait for more.
+(define (rdr-missing-form s i j)
+  (if (and (< j (string-length s)) (memv (string-ref s j) '(#\) #\] #\})))
+      (rdr-unmatched-error s j)
+      (rdr-eof-error s i "EOF while reading")))
 
 ;; Raise a read diagnostic that has NO position. Only rdr-make-map and
 ;; rdr-make-set need this: they take an element LIST, and are also called by the
@@ -1709,8 +1730,7 @@
                                             (jolt-pr-str j))))
             (values (vector-ref (pvec-v res) 0) j)))
         (let-values (((form j) (rdr-read-form s (+ i 1) end)))
-          (when (rdr-eof? form)
-            (rdr-eof-error s i "EOF while reading"))
+          (when (rdr-eof? form) (rdr-missing-form s i j))
           (values (jolt-invoke fn form) j)))))
 
 ;; --- #$"…" — string interpolation -------------------------------------------
@@ -1808,7 +1828,7 @@
          (values (jolt-re-pattern src) j)))
       ((char=? c #\_)                    ; #_ discard the next form
         (let-values (((d j) (rdr-read-form s (+ i 1) end)))
-          (when (rdr-eof? d) (rdr-eof-error s i "EOF while reading"))
+          (when (rdr-eof? d) (rdr-missing-form s i j))
           ;; edn validates the discarded element (its tags go through the same
           ;; :readers/:default pipeline; an unreadable one throws)
           (let ((cb (rdr-discard-cb)))
@@ -1833,14 +1853,13 @@
        (let ((pos (rdr-caret-pos s i)))
          (let-values (((mform j) (rdr-read-form s (+ i 1) end)))
            (let-values (((target k) (rdr-read-form s j end)))
-             (when (rdr-eof? target)
-               (rdr-eof-error s j "EOF while reading"))
+             (when (rdr-eof? target) (rdr-missing-form s j k))
              (values (rdr-attach-meta target (rdr-caret-meta pos target (rdr-meta-map mform))) k)))))
       ((char=? c #\#)                    ; ## symbolic value: ##Inf / ##-Inf / ##NaN
        ;; the reference reads a whole FORM here, so what follows ## may be any
        ;; form, and only a symbol can name a symbolic value
        (let-values (((o j) (rdr-read-form s (+ i 1) end)))
-         (when (rdr-eof? o) (rdr-eof-error s j "EOF while reading"))
+         (when (rdr-eof? o) (rdr-missing-form s j j))
          (let ((name (and (symbol-t? o) (not (symbol-t-ns o)) (symbol-t-name o))))
            (values (cond ((equal? name "Inf") +inf.0)
                          ((equal? name "-Inf") -inf.0)
@@ -1861,7 +1880,7 @@
        (unless (rdr-read-eval?)
          (rdr-error s i "EvalReader not allowed when *read-eval* is false."))
        (let-values (((form j) (rdr-read-form s (+ i 1) end)))
-         (when (rdr-eof? form) (rdr-eof-error s i "EOF while reading"))
+         (when (rdr-eof? form) (rdr-missing-form s i j))
          (note-compile-input! #f)
          (values (rdr-mark-eval-result (jolt-compile-eval-form form (chez-current-ns))) j)))
       ;; #?(...) / #?@(...) reader conditional. One with no branch for this
@@ -1885,7 +1904,7 @@
       (else                              ; #tag form -> tagged {:tag :#tag :form ...}
        (let-values (((tok j) (rdr-read-token s i end)))
          (let-values (((form k) (rdr-read-form s j end)))
-           (when (rdr-eof? form) (rdr-eof-error s j "EOF while reading"))
+           (when (rdr-eof? form) (rdr-missing-form s j k))
            ;; A record literal runs the type's factory, so it is code execution
            ;; at read time and the JVM's CtorReader refuses it under
            ;; *read-eval* false, as #= is refused above. Without this, a read
@@ -2021,7 +2040,7 @@
             ;; — edamame names its own resolver that and :refers it in.
             ((char=? c #\`)
              (let-values (((form j) (rdr-read-form s (+ i 1) end)))
-               (when (rdr-eof? form) (rdr-eof-error s i "EOF while reading"))
+               (when (rdr-eof? form) (rdr-missing-form s i j))
                (values (if (rdr-self-eval-literal? form)
                            form
                            (jolt-list (jolt-symbol "clojure.core" "syntax-quote") form))
@@ -2042,8 +2061,7 @@
              (let ((pos (rdr-caret-pos s i)))
                (let-values (((mform j) (rdr-read-form s (+ i 1) end)))
                  (let-values (((target k) (rdr-read-form s j end)))
-                   (when (rdr-eof? target)
-                     (rdr-eof-error s i "EOF while reading"))
+                   (when (rdr-eof? target) (rdr-missing-form s i k))
                    (values (rdr-attach-meta target (rdr-caret-meta pos target (rdr-meta-map mform))) k)))))
             (else
              (let-values (((tok j) (rdr-read-token-lead s i end)))
@@ -2057,8 +2075,7 @@
 
 (define (rdr-wrap s i end head)
   (let-values (((form j) (rdr-read-form s i end)))
-    (when (rdr-eof? form)
-      (rdr-eof-error s i "EOF while reading"))
+    (when (rdr-eof? form) (rdr-missing-form s i j))
     (values (jolt-list head form) j)))
 
 ;; --- form -> data -----------------------------------------------------------
@@ -2568,19 +2585,16 @@
 ;; a top-level read: a stray close delimiter is unmatched (read-seq consumes the
 ;; close of an open collection; anything reaching here is unbalanced input).
 (define (rdr-read-top s i end)
-  (let ((k (rdr-skip-ws s i end)))
-    (when (and (< k end)
-                (let ((c (string-ref s k)))
-                  (or (char=? c #\)) (char=? c #\]) (char=? c #\}))))
-      ;; through rdr-error, so the report names the file and the line:col of the
-      ;; delimiter itself. The loader reads every top-level form through here, and
-      ;; "Unmatched delimiter: )" pointing at 1:1 of a 600-line file says only that
-      ;; the file is unbalanced somewhere.
-      (rdr-error s k (string-append "Unmatched delimiter: " (string (string-ref s k)))))
-    (let-values (((form j) (rdr-read-form s k end)))
-      (when (rdr-splice-t? form)
-        (rdr-error s k "Reader conditional splicing not allowed at the top level."))
-      (values form j))))
+  (let-values (((form j) (rdr-read-form s i end)))
+    ;; through rdr-error, so the report names the file and the line:col of the
+    ;; delimiter itself. The loader reads every top-level form through here, and
+    ;; "Unmatched delimiter: )" pointing at 1:1 of a 600-line file says only that
+    ;; the file is unbalanced somewhere. Tested after the read: what comes before
+    ;; the delimiter can be a #_ discard or a #? with no branch taken.
+    (when (and (rdr-eof? form) (< j end)) (rdr-unmatched-error s j))
+    (when (rdr-splice-t? form)
+      (rdr-error s (rdr-skip-ws s i end) "Reader conditional splicing not allowed at the top level."))
+    (values form j)))
 
 ;; clojure.core/read-string: first form, or nil for blank / comment-only input
 ;; (parse-string wart, matched deliberately). jolt-read-form-raw keeps set FORMS
@@ -2766,7 +2780,7 @@
     (let loop ((k 0) (l 1))
       (cond ((fx=? l line) (fxmin n (fx+ k (fx- col 1))))
             ((fx>=? k n) n)
-            ((char=? (string-ref s k) #\newline) (loop (fx+ k 1) (fx+ l 1)))
+            ((rdr-line-end-at? s k n) (loop (fx+ k 1) (fx+ l 1)))
             (else (loop (fx+ k 1) l))))))
 
 ;; Where the stream stands for the ReaderException, as (values line column). An

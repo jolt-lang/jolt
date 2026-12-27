@@ -37,8 +37,9 @@
 (define (apc-count self) (jnum->exact (apc-call self "count")))
 
 ;; The classes keep two ints per instance, _hash and _hasheq. Store them beside
-;; the proxy's methods, never in the shared class table. Only inherited methods
-;; consult them: an override runs on every call. Zero is the JVM's cache miss.
+;; the proxy's methods, never in the shared class table. Only the inherited
+;; methods read or fill them, so an override runs on every call, and one that
+;; asks proxy-super gets the cached value. Zero is the JVM's cache miss.
 (define apc-hashes-key "/hashes")
 (define (apc-hashes self)
   ;; The low-level make-reified entry skips the proxy constructor. Keep its
@@ -53,15 +54,6 @@
             (vector-set! hashes slot h)
             h)
           h))))
-
-;; The generic reify hash arm resolves the method twice. Read the inherited
-;; hasheq directly on a hit. Only the inherited method ever fills this slot.
-(register-hash-arm!
-  (lambda (x) (and (jreify? x) (not (pair? (car (jreify-methods x))))
-                   (apc-table (jreify-protos x))))
-  (lambda (x)
-    (let ((h (vector-ref (apc-hashes x) 1)))
-      (if (fxzero? h) (call-declared-hash (reify-method-ref x "hasheq") x) h))))
 
 (define (apc-uoe name argc) (list name argc (lambda _ (throw-jvm 'UnsupportedOperationException jolt-nil))))
 (define (apc-render open self close)

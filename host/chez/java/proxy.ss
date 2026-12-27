@@ -157,17 +157,25 @@
 (def-var! "jolt.host" "make-proxy-in" jolt-make-proxy-in)
 
 ;; (proxy-super meth args...) inside a proxy body: the base's own implementation,
-;; bypassing the override that is currently running.
+;; bypassing the override that is currently running. The base is an instance jolt
+;; constructed, or an abstract class modeled as inherited methods that run
+;; against the proxy itself (APersistentVector, AbstractList), or java.lang.Object.
 (def-var! "jolt.host" "proxy-super-call"
   (lambda (self method . args)
     (let ((d (reify-delegate self))
           (m (proxy-name->string method)))
-      (if d
-          (record-method-dispatch d m (if (null? args) jolt-nil (list->cseq args)))
-          (throw-jvm (quote IllegalArgumentException)
-            (string-append "proxy-super: " m
-                           " has no superclass to call - this proxy's first super"
-                           " names an interface, not a constructible class"))))))
+      (cond
+        (d (record-method-dispatch d m (if (null? args) jolt-nil (list->cseq args))))
+        ((or (and (jreify? self)
+                  (or (reify-inherited-hook self m)
+                      (and abstract-class-method-hook (abstract-class-method-hook self m))))
+             (object-method-fallback m))
+         => (lambda (f) (apply f self args)))
+        (else
+         (throw-jvm (quote IllegalArgumentException)
+           (string-append "proxy-super: " m
+                          " has no superclass to call - this proxy's first super"
+                          " names an interface, not a constructible class")))))))
 
 ;; A proxy IS an instance of its base and reports the base's class and host tags,
 ;; so instance?, class and extend-protocol all see through the delegation. The JVM
