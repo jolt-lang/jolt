@@ -35,6 +35,34 @@
 
 (define (apc-call self name . args) (apply jolt-invoke (reify-method-ref self name) self args))
 (define (apc-count self) (jnum->exact (apc-call self "count")))
+
+;; The classes keep two ints per instance, _hash and _hasheq. Store them beside
+;; the proxy's methods, never in the shared class table. Only inherited methods
+;; consult them: an override runs on every call. Zero is the JVM's cache miss.
+(define apc-hashes-key "/hashes")
+(define (apc-hashes self)
+  ;; The low-level make-reified entry skips the proxy constructor. Keep its
+  ;; uncached behavior if given the same class name.
+  (or (reify-method-ref self apc-hashes-key) (vector 0 0)))
+(define (apc-cached-hash slot compute)
+  (lambda (self)
+    (let* ((hashes (apc-hashes self))
+           (h (vector-ref hashes slot)))
+      (if (fxzero? h)
+          (let ((h (compute self)))
+            (vector-set! hashes slot h)
+            h)
+          h))))
+
+;; The generic reify hash arm resolves the method twice. Read the inherited
+;; hasheq directly on a hit. Only the inherited method ever fills this slot.
+(register-hash-arm!
+  (lambda (x) (and (jreify? x) (not (pair? (car (jreify-methods x))))
+                   (apc-table (jreify-protos x))))
+  (lambda (x)
+    (let ((h (vector-ref (apc-hashes x) 1)))
+      (if (fxzero? h) (call-declared-hash (reify-method-ref x "hasheq") x) h))))
+
 (define (apc-uoe name argc) (list name argc (lambda _ (throw-jvm 'UnsupportedOperationException jolt-nil))))
 (define (apc-render open self close)
   (string-append open (jolt-str-join-sep (map jolt-pr-readable (seq->list (apc-call self "seq"))) " ") close))
@@ -68,10 +96,16 @@
   (if (fx>=? i 0)
       (cseq-lazy (apv-nth self i) (lambda () (apv-rseq self (fx- i 1))))
       jolt-nil))
-(define (apv-elems self)
-  (let loop ((i (fx- (apc-count self) 1)) (acc '()))
-    (if (fx<? i 0) acc (loop (fx- i 1) (cons (apv-nth self i) acc)))))
-(define (apv-as-vector self) (apply jolt-vector (apv-elems self)))
+;; Walk nth from the front, as both methods do, without building a vector.
+(define (apv-hash self hasheq?)
+  (let ((count (reify-method-ref self "count"))
+        (nth (reify-method-ref self "nth")))
+    (let loop ((i 0) (h 1))
+      (if (fx<? i (jnum->exact (jolt-invoke1 count self)))
+          (let* ((x (jolt-invoke2 nth self i))
+                 (v (if hasheq? (jolt-hasheq x) (jolt-java-hashcode x))))
+            (loop (fx+ i 1) (i32 (+ (* 31 h) v))))
+          (if hasheq? (mix-coll-hash h i) h)))))
 ;; doEquals / doEquiv: a vector, a List or a Sequential with the same elements
 (define (apv-equal? self o same?)
   (or (eq? self o)
@@ -116,8 +150,8 @@
       (list "rseq" 0 (lambda (self) (apv-rseq self (fx- (apc-count self) 1))))
       (list "equals" 1 (lambda (self o) (apv-equal? self o objects-equals?)))
       (list "equiv" 1 (lambda (self o) (apv-equal? self o jolt=2)))
-      (list "hashCode" 0 (lambda (self) (->num (jolt-java-hashcode (apv-as-vector self)))))
-      (list "hasheq" 0 (lambda (self) (jolt-hash (apv-as-vector self))))
+      (list "hashCode" 0 (apc-cached-hash 0 (lambda (self) (apv-hash self #f))))
+      (list "hasheq" 0 (apc-cached-hash 1 (lambda (self) (apv-hash self #t))))
       (list "get" 1 (lambda (self i) (apc-call self "nth" i)))
       (list "indexOf" 1 (lambda (self x) (->num (apv-index-of self x 0 1))))
       (list "lastIndexOf" 1 (lambda (self x) (->num (apv-index-of self x (fx- (apc-count self) 1) -1))))
@@ -160,21 +194,38 @@
 (define (aps-keys self) (jolt-keys (reify-method-ref self aps-impl-key)))
 (set! proxy-ctor-methods-hook
   (lambda (names args)
-    (cond ((not (pair? names)) '())
-          ((string=? (proxy-fqn (car names)) "clojure.lang.APersistentSet")
-           (unless (and (pair? args) (null? (cdr args))
-                        (or (jolt-nil? (car args)) (apm-instance? "clojure.lang.IPersistentMap" (car args))))
-             (throw-jvm 'IllegalArgumentException
-                        "No matching ctor found for class clojure.lang.APersistentSet"))
-           (list (cons aps-impl-key (car args))))
-          (else '()))))
+    (let ((class (and (pair? names) (proxy-fqn (car names)))))
+      (cond ((equal? class "clojure.lang.APersistentVector")
+             (list (cons apc-hashes-key (vector 0 0))))
+            ((equal? class "clojure.lang.APersistentSet")
+             (unless (and (pair? args) (null? (cdr args))
+                          (or (jolt-nil? (car args)) (apm-instance? "clojure.lang.IPersistentMap" (car args))))
+               (throw-jvm 'IllegalArgumentException
+                          "No matching ctor found for class clojure.lang.APersistentSet"))
+             (list (cons aps-impl-key (car args)) (cons apc-hashes-key (vector 0 0))))
+            (else '())))))
 ;; setEquals asks for each of the other's elements, equiv too
 (define (aps-equal? self o)
   (or (eq? self o)
       (and (apm-instance? "java.util.Set" o)
            (eqv? (jnum->exact (jolt-count o)) (apc-count self))
            (for-all (lambda (x) (jolt-truthy? (apc-call self "contains" x))) (seq->list (jolt-seq o))))))
-(define (aps-as-set self) (apply jolt-hash-set (seq->list (apc-call self "seq"))))
+;; APersistentSet.hashCode walks seq, whereas Murmur3.hashUnordered asks for
+;; the iterator. A proxy can implement them independently.
+(define (aps-hashcode self)
+  (let loop ((s (jolt-seq (apc-call self "seq"))) (h 0))
+    (if (jolt-nil? s) h
+        (let ((v (jolt-java-hashcode (seq-first s))))
+          (loop (seq-step s) (add32 h v))))))
+(define (aps-hasheq self)
+  ;; Consume the iterator itself: iterator-seq leaves a jiterator unadvanced.
+  (let* ((it (apc-call self "iterator"))
+         (more? (if (jiterator? it) rd-iterator-has-next? (iterator-seq-method it "hasNext")))
+         (next (if (jiterator? it) rd-iterator-next (iterator-seq-method it "next"))))
+    (let loop ((n 0) (h 0))
+      (if (jolt-truthy? (more? it))
+          (loop (fx+ n 1) (add32 h (jolt-hasheq (next it))))
+          (mix-coll-hash h n)))))
 (register-inherited-methods! "clojure.lang.APersistentSet"
   (lambda (self . args)
     (jolt-check-arity-1 (compiler-demunge (jolt-class-label self)) (length args))
@@ -187,10 +238,10 @@
       (list "get" 1 (lambda (self k) (jolt-get (aps-impl self) k)))
       (list "count" 0 (lambda (self) (jolt-count (aps-impl self))))
       (list "seq" 0 aps-keys)
-      (list "iterator" 0 (lambda (self) (make-jiterator (aps-keys self))))
+      (list "iterator" 0 (lambda (self) (make-jiterator (jolt-keys (aps-impl self)))))
       (list "equals" 1 aps-equal?)
       (list "equiv" 1 aps-equal?)
-      (list "hashCode" 0 (lambda (self) (->num (jolt-java-hashcode (aps-as-set self)))))
-      (list "hasheq" 0 (lambda (self) (jolt-hash (aps-as-set self)))))
+      (list "hashCode" 0 (apc-cached-hash 0 aps-hashcode))
+      (list "hasheq" 0 (apc-cached-hash 1 aps-hasheq)))
     apc-collection-rows
     abs-set-rows))
