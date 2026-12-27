@@ -1,0 +1,433 @@
+namespace jolt.jit.plan
+
+// Bytecode decoding, classification, and loop-header analysis for Tier 1 JIT.
+//
+// Produces a flat `JitPlan` from a statically verified `jolt.vm.bytecode.FnProto`:
+// - Classifies every instruction as `FastSupported`, `BailoutBoundary`, or `LoopHeader`.
+// - Resolves wide escape encodings (`OP_WIDE_CONST`, `OP_WIDE_JUMP`, `OP_WIDE_REG`,
+//   `OP_WIDE_ARG` with `WIDE_ARG_RECUR`).
+// - Collects deduplicated `var_ids` (`OP_GET_VAR`) and `var_ic_slots` (`OP_GET_VAR_IC`)
+//   so `jolt.jit.runtime` can materialize flat `var_roots` and `var_ever_bound` tables (H11).
+// - Identifies every backward branch target and `OP_RECUR` target as an OSR `LoopHeader`.
+
+// Extra `JitCtx` slot (slots 0..13 live in `jolt.jit.host`; `CTX_SLOT_COUNT == 16`).
+// Populated with `fiber.extents.len() - frame.extent_base` before native entry so
+// `OP_RECUR` and `OP_RETURN` can guard against active dynamic extents (handlers,
+// bindings, escape markers, mask boundaries) and bail cleanly to Tier 0 (C8).
+pub const CTX_EXTENT_DEPTH: u64 = 14
+
+@derive(Copy, Eq, Show)
+pub enum JitOpKind {
+    FastSupported
+    BailoutBoundary
+    LoopHeader
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlanOp {
+    Nop
+    LoadNil { dst: u16 }
+    LoadTrue { dst: u16 }
+    LoadFalse { dst: u16 }
+    LoadFixnum { dst: u16, boxed_word: u64 }
+    LoadConst { dst: u16, const_word: u64 }
+    Move { dst: u16, src: u16 }
+    // Unified slot index into flat `var_roots` / `var_ever_bound` tables:
+    //   0 .. var_ids.len()                       -> direct `OP_GET_VAR`
+    //   var_ids.len() .. var_ids.len() + ic_len  -> `OP_GET_VAR_IC`
+    GetVarSlot { dst: u16, var_slot: u32 }
+    Add { dst: u16, lhs: u16, rhs: u16 }
+    Sub { dst: u16, lhs: u16, rhs: u16 }
+    Mul { dst: u16, lhs: u16, rhs: u16 }
+    UncheckedAdd { dst: u16, lhs: u16, rhs: u16 }
+    UncheckedSub { dst: u16, lhs: u16, rhs: u16 }
+    UncheckedMul { dst: u16, lhs: u16, rhs: u16 }
+    Inc { dst: u16, src: u16 }
+    Dec { dst: u16, src: u16 }
+    Neg { dst: u16, src: u16 }
+    BitAnd { dst: u16, lhs: u16, rhs: u16 }
+    BitOr { dst: u16, lhs: u16, rhs: u16 }
+    BitXor { dst: u16, lhs: u16, rhs: u16 }
+    BitNot { dst: u16, src: u16 }
+    BitShl { dst: u16, lhs: u16, rhs: u16 }
+    BitShr { dst: u16, lhs: u16, rhs: u16 }
+    BitUShr { dst: u16, lhs: u16, rhs: u16 }
+    Eq { dst: u16, lhs: u16, rhs: u16 }
+    Identical { dst: u16, lhs: u16, rhs: u16 }
+    NumEq { dst: u16, lhs: u16, rhs: u16 }
+    Lt { dst: u16, lhs: u16, rhs: u16 }
+    Le { dst: u16, lhs: u16, rhs: u16 }
+    Gt { dst: u16, lhs: u16, rhs: u16 }
+    Ge { dst: u16, lhs: u16, rhs: u16 }
+    Jump { target_pc: u32, is_backedge: bool }
+    JumpIfFalsy { cond: u16, target_pc: u32, is_backedge: bool }
+    JumpIfTruthy { cond: u16, target_pc: u32, is_backedge: bool }
+    JumpIfNil { cond: u16, target_pc: u32, is_backedge: bool }
+    JumpIfNotNil { cond: u16, target_pc: u32, is_backedge: bool }
+    JumpIfLt { lhs: u16, rhs: u16, target_pc: u32, is_backedge: bool }
+    JumpIfEq { lhs: u16, rhs: u16, target_pc: u32, is_backedge: bool }
+    Recur { src_base: u16, argc: u16, target_pc: u32 }
+    Return { src: u16 }
+    BailoutBoundary { orig_op: u8 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanInsn {
+    pub pc: u32
+    pub word_len: u32
+    pub kind: JitOpKind
+    pub op: PlanOp
+}
+
+pub struct JitPlan {
+    pub proto_id: u32
+    pub max_regs: u16
+    pub entry_pc: u32
+    pub code_words: u32
+    pub insns: Vec<PlanInsn>
+    pub pc_to_insn: Vec<i32>
+    pub op_kinds: Vec<JitOpKind>
+    pub var_ids: Vec<u32>
+    pub var_ic_slots: Vec<u32>
+    pub arity_entry_pcs: Vec<u32>
+    pub osr_entries: Vec<(u32, u32)>
+    pub fast_op_count: u32
+    pub bail_boundary_count: u32
+    pub loop_header_count: u32
+}
+
+priv fn intern_u32_slot(mut items: Vec<u32>, mut index: Map<u32, u32>, val: u32) -> u32 {
+    if index.get_view(val) is .Some(slot) {
+        return slot.to_owned()
+    }
+    let slot = items.len().to_u32()
+    items.push(val)
+    index.insert(val, slot)
+    slot
+}
+
+@overflow(wrap)
+priv fn resolve_rel_pc(pc: u32, offset: i64) -> u32 {
+    ((pc.to_i64() + 1i64) + offset).to_u32()
+}
+
+priv fn decode_inner_op(
+    proto: jolt.vm.bytecode.FnProto,
+    pc: u32,
+    op: u8,
+    a: u16,
+    b: u16,
+    c: u16,
+    bx: u32,
+    sbx: i64,
+    is_wide: bool,
+    var_index: Map<u32, u32>,
+    var_ic_index: Map<u32, u32>,
+    var_count: u32
+) -> Result<PlanOp, str> {
+    match op {
+        jolt.vm.bytecode.OP_NOP => .Ok(.Nop)
+        jolt.vm.bytecode.OP_LOAD_NIL => .Ok(.LoadNil { dst: a })
+        jolt.vm.bytecode.OP_LOAD_TRUE => .Ok(.LoadTrue { dst: a })
+        jolt.vm.bytecode.OP_LOAD_FALSE => .Ok(.LoadFalse { dst: a })
+        jolt.vm.bytecode.OP_LOAD_FIXNUM => {
+            let .Some(boxed_word) = jolt.jit.host.jval_box_fixnum(sbx) else {
+                return .Err("jit.plan pc=$pc: fixnum literal $sbx out of 48-bit range")
+            }
+            .Ok(.LoadFixnum { dst: a, boxed_word })
+        }
+        jolt.vm.bytecode.OP_LOAD_CONST => {
+            let const_word = proto.consts[bx.to_u64()].word
+            .Ok(.LoadConst { dst: a, const_word })
+        }
+        jolt.vm.bytecode.OP_MOVE => .Ok(.Move { dst: a, src: b })
+        jolt.vm.bytecode.OP_GET_VAR => {
+            let .Some(slot) = var_index.get_view(bx) else {
+                return .Err("jit.plan pc=$pc: missing var_id $bx slot")
+            }
+            .Ok(.GetVarSlot { dst: a, var_slot: slot.to_owned() })
+        }
+        jolt.vm.bytecode.OP_GET_VAR_IC => {
+            let .Some(slot) = var_ic_index.get_view(bx) else {
+                return .Err("jit.plan pc=$pc: missing var_ic slot $bx")
+            }
+            .Ok(.GetVarSlot { dst: a, var_slot: var_count + slot.to_owned() })
+        }
+        jolt.vm.bytecode.OP_ADD => .Ok(.Add { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_SUB => .Ok(.Sub { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_MUL => .Ok(.Mul { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_UNCHECKED_ADD => .Ok(.UncheckedAdd { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_UNCHECKED_SUB => .Ok(.UncheckedSub { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_UNCHECKED_MUL => .Ok(.UncheckedMul { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_INC => .Ok(.Inc { dst: a, src: b })
+        jolt.vm.bytecode.OP_DEC => .Ok(.Dec { dst: a, src: b })
+        jolt.vm.bytecode.OP_NEG => .Ok(.Neg { dst: a, src: b })
+        jolt.vm.bytecode.OP_BIT_AND => .Ok(.BitAnd { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_BIT_OR => .Ok(.BitOr { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_BIT_XOR => .Ok(.BitXor { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_BIT_NOT => .Ok(.BitNot { dst: a, src: b })
+        jolt.vm.bytecode.OP_BIT_SHL => .Ok(.BitShl { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_BIT_SHR => .Ok(.BitShr { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_BIT_USHR => .Ok(.BitUShr { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_EQ => .Ok(.Eq { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_IDENTICAL => .Ok(.Identical { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_NUM_EQ => .Ok(.NumEq { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_LT => .Ok(.Lt { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_LE => .Ok(.Le { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_GT => .Ok(.Gt { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_GE => .Ok(.Ge { dst: a, lhs: b, rhs: c })
+        jolt.vm.bytecode.OP_JUMP => {
+            let target_pc = resolve_rel_pc(pc, sbx)
+            .Ok(.Jump { target_pc, is_backedge: target_pc <= pc })
+        }
+        jolt.vm.bytecode.OP_JUMP_IF_FALSY => {
+            let target_pc = resolve_rel_pc(pc, sbx)
+            .Ok(.JumpIfFalsy { cond: a, target_pc, is_backedge: target_pc <= pc })
+        }
+        jolt.vm.bytecode.OP_JUMP_IF_TRUTHY => {
+            let target_pc = resolve_rel_pc(pc, sbx)
+            .Ok(.JumpIfTruthy { cond: a, target_pc, is_backedge: target_pc <= pc })
+        }
+        jolt.vm.bytecode.OP_JUMP_IF_NIL => {
+            let target_pc = resolve_rel_pc(pc, sbx)
+            .Ok(.JumpIfNil { cond: a, target_pc, is_backedge: target_pc <= pc })
+        }
+        jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL => {
+            let target_pc = resolve_rel_pc(pc, sbx)
+            .Ok(.JumpIfNotNil { cond: a, target_pc, is_backedge: target_pc <= pc })
+        }
+        jolt.vm.bytecode.OP_JUMP_IF_LT => {
+            let off = if is_wide { sbx } else { c.to_u8().to_i8().to_i64() }
+            let target_pc = resolve_rel_pc(pc, off)
+            .Ok(.JumpIfLt { lhs: a, rhs: b, target_pc, is_backedge: target_pc <= pc })
+        }
+        jolt.vm.bytecode.OP_JUMP_IF_EQ => {
+            let off = if is_wide { sbx } else { c.to_u8().to_i8().to_i64() }
+            let target_pc = resolve_rel_pc(pc, off)
+            .Ok(.JumpIfEq { lhs: a, rhs: b, target_pc, is_backedge: target_pc <= pc })
+        }
+        jolt.vm.bytecode.OP_RECUR => {
+            let target_pc = proto.arities[c.to_u64()].entry_pc
+            .Ok(.Recur { src_base: a, argc: b, target_pc })
+        }
+        jolt.vm.bytecode.OP_RETURN => .Ok(.Return { src: a })
+        _ => .Ok(.BailoutBoundary { orig_op: op })
+    }
+}
+
+priv fn collect_var_refs(
+    proto: jolt.vm.bytecode.FnProto,
+    mut var_ids: Vec<u32>,
+    mut var_index: Map<u32, u32>,
+    mut var_ic_slots: Vec<u32>,
+    mut var_ic_index: Map<u32, u32>
+) {
+    let code_len = proto.code.len()
+    let pc: u64 = 0
+    while pc < code_len {
+        let word = proto.code[pc]
+        let op = jolt.vm.bytecode.dec_op(word)
+        let step = jolt.vm.bytecode.instr_word_len(word).to_u64()
+        if op == jolt.vm.bytecode.OP_GET_VAR {
+            let vid = jolt.vm.bytecode.dec_bx(word).to_u32()
+            let _ = intern_u32_slot(mut var_ids, mut var_index, vid)
+        } else if op == jolt.vm.bytecode.OP_GET_VAR_IC {
+            let ic_idx = jolt.vm.bytecode.dec_bx(word).to_u32()
+            let _ = intern_u32_slot(mut var_ic_slots, mut var_ic_index, ic_idx)
+        } else if op == jolt.vm.bytecode.OP_WIDE_REG {
+            let inner_op = jolt.vm.bytecode.dec_a(word)
+            let w2 = proto.code[pc + 2]
+            if inner_op == jolt.vm.bytecode.OP_GET_VAR {
+                let _ = intern_u32_slot(mut var_ids, mut var_index, w2)
+            } else if inner_op == jolt.vm.bytecode.OP_GET_VAR_IC {
+                let _ = intern_u32_slot(mut var_ic_slots, mut var_ic_index, w2)
+            }
+        }
+        pc += step
+    }
+}
+
+priv fn record_loop_header(op: PlanOp, mut loop_headers: Set<u32>) {
+    match op {
+        .Jump { target_pc, is_backedge } => {
+            if is_backedge {
+                let _ = loop_headers.insert(target_pc)
+            }
+        }
+        .JumpIfFalsy { target_pc, is_backedge, .. }
+        | .JumpIfTruthy { target_pc, is_backedge, .. }
+        | .JumpIfNil { target_pc, is_backedge, .. }
+        | .JumpIfNotNil { target_pc, is_backedge, .. }
+        | .JumpIfLt { target_pc, is_backedge, .. }
+        | .JumpIfEq { target_pc, is_backedge, .. } => {
+            if is_backedge {
+                let _ = loop_headers.insert(target_pc)
+            }
+        }
+        .Recur { target_pc, .. } => {
+            let _ = loop_headers.insert(target_pc)
+        }
+        _ => ()
+    }
+}
+
+pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
+    jolt.vm.bytecode.verify_proto(proto)?
+
+    let code_len = proto.code.len()
+    let var_ids: Vec<u32> = []
+    let var_index: Map<u32, u32> = Map.new()
+    let var_ic_slots: Vec<u32> = []
+    let var_ic_index: Map<u32, u32> = Map.new()
+
+    // Pass 0: gather deduplicated var_ids and var_ic_slots referenced by GET_VAR / GET_VAR_IC.
+    collect_var_refs(proto, mut var_ids, mut var_index, mut var_ic_slots, mut var_ic_index)
+    let var_count = var_ids.len().to_u32()
+
+    // Pass 1: decode instructions into normalized `PlanOp`s and mark loop headers.
+    let pc_to_insn: Vec<i32> = Vec.with_capacity(code_len)
+    for _ in 0..code_len {
+        pc_to_insn.push(-1)
+    }
+    let insns: Vec<PlanInsn> = []
+    let loop_headers: Set<u32> = Set.new()
+
+    let pc: u64 = 0
+    while pc < code_len {
+        let word = proto.code[pc]
+        let op = jolt.vm.bytecode.dec_op(word)
+        let step = jolt.vm.bytecode.instr_word_len(word)
+        let pc32 = pc.to_u32()
+        let decoded: PlanOp = match op {
+            jolt.vm.bytecode.OP_WIDE_CONST => {
+                let dst = jolt.vm.bytecode.enc_wide_reg_dst(word)
+                let cidx = proto.code[pc + 1].to_u64()
+                .LoadConst { dst, const_word: proto.consts[cidx].word }
+            }
+            jolt.vm.bytecode.OP_WIDE_JUMP => {
+                let cond = jolt.vm.bytecode.dec_a(word)
+                let test_reg = jolt.vm.bytecode.enc_wide_ret_reg(word)
+                let target_pc = proto.code[pc + 1]
+                let is_backedge = target_pc <= pc32
+                match cond {
+                    jolt.vm.bytecode.WIDE_JUMP_UNCOND => .Jump { target_pc, is_backedge }
+                    jolt.vm.bytecode.WIDE_JUMP_IF_FALSY => .JumpIfFalsy { cond: test_reg, target_pc, is_backedge }
+                    jolt.vm.bytecode.WIDE_JUMP_IF_TRUTHY => .JumpIfTruthy { cond: test_reg, target_pc, is_backedge }
+                    jolt.vm.bytecode.WIDE_JUMP_IF_NIL => .JumpIfNil { cond: test_reg, target_pc, is_backedge }
+                    _ => .JumpIfNotNil { cond: test_reg, target_pc, is_backedge }
+                }
+            }
+            jolt.vm.bytecode.OP_WIDE_REG => {
+                let inner_op = jolt.vm.bytecode.dec_a(word)
+                let w1 = proto.code[pc + 1]
+                let w2 = proto.code[pc + 2]
+                let wa = jolt.vm.bytecode.dec_u16_hi(w1)
+                let wb = jolt.vm.bytecode.dec_u16_lo(w1)
+                let wc = jolt.vm.bytecode.dec_u16_lo(w2)
+                decode_inner_op(
+                    proto,
+                    pc32,
+                    inner_op,
+                    wa,
+                    wb,
+                    wc,
+                    w2,
+                    w2.to_i32().to_i64(),
+                    true,
+                    var_index,
+                    var_ic_index,
+                    var_count
+                )?
+            }
+            jolt.vm.bytecode.OP_WIDE_ARG => {
+                let kind = jolt.vm.bytecode.dec_a(word)
+                if kind == jolt.vm.bytecode.WIDE_ARG_RECUR {
+                    let arity_idx = jolt.vm.bytecode.enc_wide_ret_reg(word)
+                    let w1 = proto.code[pc + 1]
+                    let base_reg = jolt.vm.bytecode.dec_u16_hi(w1)
+                    let argc = jolt.vm.bytecode.dec_u16_lo(w1)
+                    let target_pc = proto.arities[arity_idx.to_u64()].entry_pc
+                    .Recur { src_base: base_reg, argc, target_pc }
+                } else {
+                    .BailoutBoundary { orig_op: op }
+                }
+            }
+            _ => {
+                decode_inner_op(
+                    proto,
+                    pc32,
+                    op,
+                    jolt.vm.bytecode.dec_a(word).to_u16(),
+                    jolt.vm.bytecode.dec_b(word).to_u16(),
+                    jolt.vm.bytecode.dec_c(word).to_u16(),
+                    jolt.vm.bytecode.dec_bx(word).to_u32(),
+                    jolt.vm.bytecode.dec_sbx(word).to_i64(),
+                    false,
+                    var_index,
+                    var_ic_index,
+                    var_count
+                )?
+            }
+        }
+
+        record_loop_header(decoded, mut loop_headers)
+        pc_to_insn[pc] = insns.len().to_i32()
+        insns.push(PlanInsn {
+            pc: pc32
+            word_len: step
+            kind: .FastSupported
+            op: decoded
+        })
+        pc += step.to_u64()
+    }
+
+    // Collect unique arity entry PCs.
+    let arity_entry_pcs: Vec<u32> = []
+    let seen_arity_pcs: Set<u32> = Set.new()
+    for i in 0..proto.arities.len() {
+        let epc = proto.arities[i].entry_pc
+        if seen_arity_pcs.insert(epc) {
+            arity_entry_pcs.push(epc)
+        }
+    }
+
+    // Pass 2: assign final `JitOpKind` classifications and build sorted `osr_entries`.
+    let op_kinds: Vec<JitOpKind> = Vec.with_capacity(insns.len())
+    let osr_entries: Vec<(u32, u32)> = []
+    let fast_op_count: u32 = 0
+    let bail_boundary_count: u32 = 0
+    let loop_header_count: u32 = 0
+
+    for insn in mut insns {
+        let kind: JitOpKind = if loop_headers.contains(insn.pc) {
+            loop_header_count += 1
+            osr_entries.push((insn.pc, 0u32))
+            .LoopHeader
+        } else if insn.op is .BailoutBoundary { .. } {
+            bail_boundary_count += 1
+            .BailoutBoundary
+        } else {
+            fast_op_count += 1
+            .FastSupported
+        }
+        insn.kind = kind
+        op_kinds.push(kind)
+    }
+
+    .Ok(JitPlan {
+        proto_id: proto.id
+        max_regs: proto.max_regs
+        entry_pc: proto.arities[0].entry_pc
+        code_words: code_len.to_u32()
+        insns: move insns
+        pc_to_insn: move pc_to_insn
+        op_kinds: move op_kinds
+        var_ids: move var_ids
+        var_ic_slots: move var_ic_slots
+        arity_entry_pcs: move arity_entry_pcs
+        osr_entries: move osr_entries
+        fast_op_count
+        bail_boundary_count
+        loop_header_count
+    })
+}
