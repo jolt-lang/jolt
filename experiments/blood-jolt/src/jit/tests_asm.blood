@@ -1,0 +1,888 @@
+namespace jolt.jit.tests_asm
+
+// Unit and live-execution tests for `jolt.jit.host`, `jolt.jit.arm64_asm`,
+// and `jolt.jit.x64_asm`.
+
+@overflow(wrap)
+priv fn read_u32le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+priv fn read_i32le(bytes: [u8], off: u64) -> i32 {
+    read_u32le(bytes, off).to_i32()
+}
+
+priv fn box_fixnum_unwrap(v: i64) -> u64 {
+    let .Some(w) = jolt.jit.host.jval_box_fixnum(v) else {
+        assert false
+        return 0
+    }
+    w
+}
+
+priv fn unbox_fixnum_unwrap(w: u64) -> i64 {
+    let .Some(v) = jolt.jit.host.jval_unbox_fixnum(w) else {
+        assert false
+        return 0
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// 1. Target detection & ABI/Ctx invariants (H10, M3)
+// ---------------------------------------------------------------------------
+
+test "jolt_jit_asm_target_detection" {
+    let t = jolt.jit.host.detect_target()
+
+    // Independent OS/arch combinations must resolve ABI without equating macOS<->Arm64 or Linux<->X86_64.
+    let mac_arm = jolt.jit.host.JitTarget.from_parts(.Arm64, .MacOs)
+    assert mac_arm.abi is .Arm64Aapcs && mac_arm.is_supported()
+
+    let mac_x64 = jolt.jit.host.JitTarget.from_parts(.X86_64, .MacOs)
+    assert mac_x64.abi is .SysV64 && mac_x64.is_supported()
+
+    let lin_arm = jolt.jit.host.JitTarget.from_parts(.Arm64, .Linux)
+    assert lin_arm.abi is .Arm64Aapcs && lin_arm.is_supported()
+
+    let lin_x64 = jolt.jit.host.JitTarget.from_parts(.X86_64, .Linux)
+    assert lin_x64.abi is .SysV64 && lin_x64.is_supported()
+
+    let bad_arch = jolt.jit.host.JitTarget.from_parts(.Unsupported, .MacOs)
+    assert bad_arch.abi is .Unsupported && !bad_arch.is_supported()
+
+    let bad_os = jolt.jit.host.JitTarget.from_parts(.Arm64, .Other)
+    assert bad_os.abi is .Unsupported && !bad_os.is_supported()
+
+    // Host assertion: detect_target() matches std.os.target() and std.os.host_arch_raw().
+    if std.os.target() is .MacOs {
+        assert t.os is .MacOs
+        match std.os.host_arch_raw() {
+            .Some(.Aarch64) => {
+                assert t.arch is .Arm64
+                assert t.abi is .Arm64Aapcs
+                assert t.is_supported()
+            }
+            .Some(.X86_64) => {
+                assert t.arch is .X86_64
+                assert t.abi is .SysV64
+                assert t.is_supported()
+            }
+            .None => assert !t.is_supported()
+        }
+    }
+
+    // Single-source-of-truth JitCtx slot checks.
+    assert jolt.jit.host.CTX_REGS_PTR == 0
+    assert jolt.jit.host.CTX_STEPS_REMAINING == 6
+    assert jolt.jit.host.CTX_BAIL_PC == 7
+    assert jolt.jit.host.CTX_BAIL_REASON == 8
+    assert jolt.jit.host.CTX_BAIL_PHASE == 9
+    assert jolt.jit.host.CTX_SLOT_COUNT == 16
+    assert jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_IC_PTR) == 104
+
+    // JVal helper invariants.
+    assert jolt.jit.host.jval_box_fixnum(jolt.jit.host.FIXNUM_MAX).is_some()
+    assert jolt.jit.host.jval_box_fixnum(jolt.jit.host.FIXNUM_MIN).is_some()
+    assert jolt.jit.host.jval_box_fixnum(jolt.jit.host.FIXNUM_MAX + 1).is_none()
+    assert jolt.jit.host.jval_box_fixnum(jolt.jit.host.FIXNUM_MIN - 1).is_none()
+    assert jolt.jit.host.jval_is_falsy(jolt.jit.host.JVAL_NIL)
+    assert jolt.jit.host.jval_is_falsy(jolt.jit.host.JVAL_FALSE)
+    assert !jolt.jit.host.jval_is_falsy(jolt.jit.host.JVAL_TRUE)
+    assert !jolt.jit.host.jval_is_falsy(box_fixnum_unwrap(0))
+}
+
+// ---------------------------------------------------------------------------
+// 2. CodePool accounting & epoch-safe retirement (H10 + LOW)
+// ---------------------------------------------------------------------------
+
+test "jolt_jit_asm_code_pool_stats_and_epochs" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let pool = jolt.jit.host.CodePool.with_budget(256 * 1024)
+            defer { pool.destroy() }
+
+            // Empty slice always fails gracefully.
+            let empty: Vec<u8> = []
+            assert pool.publish_code(empty) == 0
+
+            if !pool.target.is_supported() {
+                return
+            }
+
+            // Publish a tiny 4-byte snippet (ARM64 `ret` or x64 `ret` + nops).
+            let snip1: Vec<u8> = [0xC0, 0x03, 0x5F, 0xD6]
+            let a1 = pool.publish_code(snip1)
+            assert a1 != 0
+
+            let s1 = pool.stats()
+            assert s1.emitted_bytes == 4
+            assert s1.committed_bytes >= pool.page_size_bytes()
+            assert s1.reserved_bytes >= s1.committed_bytes
+            assert s1.chunk_count == 1
+            assert s1.retired_chunks == 0
+
+            if pool.target.os is .MacOs {
+                // On macOS MAP_JIT, reserved arena (64 KiB) strictly exceeds committed (1 page) and emitted (4 B).
+                assert s1.reserved_bytes >= jolt.jit.host.DEFAULT_ARENA_CHUNK_SIZE
+                assert s1.reserved_bytes > s1.committed_bytes
+                assert s1.committed_bytes > s1.emitted_bytes
+
+                // Second publish suballocates 16-byte-aligned inside the same chunk.
+                let snip2: Vec<u8> = [0xC0, 0x03, 0x5F, 0xD6, 0xC0, 0x03, 0x5F, 0xD6]
+                let a2 = pool.publish_code(snip2)
+                assert a2 == a1 + 16
+                let s2 = pool.stats()
+                assert s2.chunk_count == 1
+                assert s2.emitted_bytes == 12
+                assert s2.committed_bytes == s1.committed_bytes
+                assert s2.reserved_bytes == s1.reserved_bytes
+            }
+
+            // Retire active chunks at epoch 1; subsequent publish must NOT reuse retired chunk.
+            assert pool.retire_all_active(1) == 1
+            let s_ret = pool.stats()
+            assert s_ret.retired_chunks == 1
+            assert pool.retire_chunk(0, 2) == false
+
+            let a3 = pool.publish_code(snip1)
+            assert a3 != 0
+            let s3 = pool.stats()
+            assert s3.chunk_count == 2
+            assert s3.retired_chunks == 1
+
+            // Reclaiming at epoch 0 must NOT unmap epoch-1 chunk.
+            assert pool.reclaim_before_epoch(0) == 0
+            assert pool.stats().chunk_count == 2
+
+            // Reclaiming at epoch 1 frees the retired chunk and decrements all counters accurately.
+            assert pool.reclaim_before_epoch(1) == 1
+            let s4 = pool.stats()
+            assert s4.chunk_count == 1
+            assert s4.retired_chunks == 0
+            assert s4.emitted_bytes == 4
+            assert s4.reserved_bytes == s1.reserved_bytes
+            assert s4.committed_bytes == s1.committed_bytes
+
+            // Budget enforcement returns 0 cleanly.
+            let tiny = jolt.jit.host.CodePool.with_budget(1024)
+            assert tiny.publish_code(snip1) == 0
+            tiny.destroy()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. ARM64 instruction encodings, labels, and fixups
+// ---------------------------------------------------------------------------
+
+test "jolt_jit_asm_arm64_encoding_and_fixups" {
+    let a = jolt.jit.arm64_asm.AsmBuf.new()
+    a.emit_prologue()
+
+    // Check first instruction is `stp x29, x30, [sp, #-48]!` == 0xA9BD_7BFD.
+    assert read_u32le(a.code, 0) == 0xA9BD_7BFDu32
+    // Check `add x29, sp, #0` == 0x9100_03FD.
+    assert read_u32le(a.code, 4) == 0x9100_03FDu32
+
+    // Exercise ALU, FP, memory, and forward/backward labels.
+    let loop_lbl = a.new_label()
+    let exit_lbl = a.new_label()
+
+    let ph = a.b_placeholder()
+    a.mov_imm64(jolt.jit.arm64_asm.X9, 0x1234_5678_9ABC_DEF0)
+    a.patch_branch_here(ph)
+    // 1 placeholder + 4 movz/movk instructions => delta = +20 bytes => +5 words => 0x1400_0005.
+    assert read_u32le(a.code, ph) == 0x1400_0005u32
+
+    a.bind_label(loop_lbl)
+    a.add_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+    a.adds_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X3)
+    a.sub_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1)
+    a.subs_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X2)
+    a.mul_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+    a.smulh_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+    a.sdiv_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+    a.msub_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X3)
+    a.and_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+    a.orr_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+    a.eor_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+    a.lsl_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, 16)
+    a.lsr_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, 48)
+    a.asr_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, 16)
+    a.ldr_x_reg_scaled(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X10)
+    a.str_x_reg_scaled(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X10)
+    a.ldrb_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_CTX, 0)
+    a.fmov_d_x(jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.X0)
+    a.fmov_d_x(jolt.jit.arm64_asm.D1, jolt.jit.arm64_asm.X1)
+    a.fadd_d(jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.D1)
+    a.fsub_d(jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.D1)
+    a.fmul_d(jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.D1)
+    a.fdiv_d(jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.D1)
+    a.fneg_d(jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.D0)
+    a.fcmp_d(jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.D1)
+    a.scvtf_d_x(jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.X0)
+    a.fcvtzs_x_d(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.D0)
+    a.fmov_x_d(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.D0)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X0, exit_lbl)
+    let _ = a.cbnz_label(jolt.jit.arm64_asm.X0, loop_lbl)
+    a.blr_reg(jolt.jit.arm64_asm.X9)
+
+    a.bind_label(exit_lbl)
+    a.emit_normal_return()
+
+    let code = a.finish()
+    assert code.len() > 0 && (code.len() % 4) == 0
+    // Final instruction must be `ret` == 0xD65F_03C0.
+    assert read_u32le(code, code.len() - 4) == 0xD65F_03C0u32
+}
+
+// ---------------------------------------------------------------------------
+// 4. x86-64 instruction encodings, labels, and fixups
+// ---------------------------------------------------------------------------
+
+test "jolt_jit_asm_x64_encoding_and_fixups" {
+    let a = jolt.jit.x64_asm.AsmBuf.new()
+    a.emit_prologue()
+    // Prologue begins with `push rbp` (0x55), `mov rbp, rsp` (0x48 0x89 0xE5).
+    assert a.code[0] == 0x55
+    assert a.code[1] == 0x48 && a.code[2] == 0x89 && a.code[3] == 0xE5
+
+    // Verify SIB handling for R12 (`REG_REGS`) and disp handling for R13 (`REG_STEPS`).
+    let load_r12_off = a.len()
+    a.load_r_mem(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.REG_REGS, 0)
+    // `mov rax, [r12]` => REX.WB (0x49), 0x8B, ModRM(0,0,4)=0x04, SIB=0x24.
+    assert a.code[load_r12_off] == 0x49
+    assert a.code[load_r12_off + 1] == 0x8B
+    assert a.code[load_r12_off + 2] == 0x04
+    assert a.code[load_r12_off + 3] == 0x24
+
+    let load_r13_off = a.len()
+    a.load_r_mem(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.REG_STEPS, 0)
+    // `mov rax, [r13 + 0]` => REX.WB (0x49), 0x8B, ModRM(1,0,5)=0x45, disp8=0x00.
+    assert a.code[load_r13_off] == 0x49
+    assert a.code[load_r13_off + 1] == 0x8B
+    assert a.code[load_r13_off + 2] == 0x45
+    assert a.code[load_r13_off + 3] == 0x00
+
+    // Forward & backward branches + placeholder patching + SSE2 + NaN-box helpers.
+    let loop_lbl = a.new_label()
+    let fail_lbl = a.new_label()
+    let ph = a.jmp_placeholder()
+    a.add_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RCX)
+    a.patch_branch_here(ph)
+    // `add rax, rcx` is 3 bytes => rel32 == 3.
+    assert read_i32le(a.code, ph) == 3
+
+    a.bind_label(loop_lbl)
+    a.emit_check_fixnum(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R10, fail_lbl)
+    a.emit_unbox_fixnum(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RAX)
+    a.emit_box_fixnum_checked(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R10, fail_lbl)
+    a.emit_check_inline_f64(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.R10, fail_lbl)
+    a.emit_branch_if_falsy(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11, fail_lbl)
+    a.sub_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RCX)
+    a.imul_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RDX)
+    a.and_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RCX)
+    a.or_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RDX)
+    a.xor_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R8)
+    a.shl_ri(jolt.jit.x64_asm.RAX, 1)
+    a.shr_ri(jolt.jit.x64_asm.RAX, 1)
+    a.sar_ri(jolt.jit.x64_asm.RAX, 1)
+    a.cmp_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RCX)
+    a.test_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RAX)
+    a.movq_xmm_r(jolt.jit.x64_asm.XMM0, jolt.jit.x64_asm.RAX)
+    a.movq_xmm_r(jolt.jit.x64_asm.XMM1, jolt.jit.x64_asm.RCX)
+    a.addsd(jolt.jit.x64_asm.XMM0, jolt.jit.x64_asm.XMM1)
+    a.subsd(jolt.jit.x64_asm.XMM0, jolt.jit.x64_asm.XMM1)
+    a.mulsd(jolt.jit.x64_asm.XMM0, jolt.jit.x64_asm.XMM1)
+    a.divsd(jolt.jit.x64_asm.XMM0, jolt.jit.x64_asm.XMM1)
+    a.ucomisd(jolt.jit.x64_asm.XMM0, jolt.jit.x64_asm.XMM1)
+    a.movq_r_xmm(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.XMM0)
+    a.emit_step_budget_check(fail_lbl)
+    let back_disp = a.jmp(loop_lbl)
+    assert read_i32le(a.code, back_disp) < 0
+    a.call_reg(jolt.jit.x64_asm.R10)
+
+    a.bind_label(fail_lbl)
+    a.emit_bail_return(7, jolt.jit.host.BAIL_STEPS, jolt.jit.host.BAIL_PHASE_POLL)
+
+    let code = a.finish()
+    assert code.len() > 40
+    // Final byte must be `ret` == 0xC3.
+    assert code[code.len() - 1] == 0xC3
+}
+
+// ---------------------------------------------------------------------------
+// 5. Live host execution: Fixnum add + overflow + type guard
+// ---------------------------------------------------------------------------
+
+priv fn build_fixnum_add_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
+    match arch {
+        .Arm64 => {
+            let a = jolt.jit.arm64_asm.AsmBuf.new()
+            let bail_type = a.new_label()
+            let bail_ovf = a.new_label()
+
+            a.emit_prologue()
+            // Load regs[0] -> x1, regs[1] -> x2
+            a.ldr_x_imm(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.REG_REGS, 0)
+            a.ldr_x_imm(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.REG_REGS, 8)
+            a.emit_check_fixnum(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X9, bail_type)
+            a.emit_check_fixnum(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X9, bail_type)
+            a.emit_unbox_fixnum(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X1)
+            a.emit_unbox_fixnum(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X2)
+            a.add_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+            a.emit_box_fixnum_checked(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X9, bail_ovf)
+            a.str_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.REG_REGS, 16)
+            a.emit_normal_return()
+
+            a.bind_label(bail_type)
+            a.emit_bail_return(10, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+
+            a.bind_label(bail_ovf)
+            a.emit_bail_return(11, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+
+            a.finish()
+        }
+        .X86_64 => {
+            let a = jolt.jit.x64_asm.AsmBuf.new()
+            let bail_type = a.new_label()
+            let bail_ovf = a.new_label()
+
+            a.emit_prologue()
+            a.load_r_mem(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.REG_REGS, 0)
+            a.load_r_mem(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.REG_REGS, 8)
+            a.emit_check_fixnum(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.R10, bail_type)
+            a.emit_check_fixnum(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.R10, bail_type)
+            a.emit_unbox_fixnum(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.RCX)
+            a.emit_unbox_fixnum(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.RDX)
+            a.add_rr(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.RDX)
+            a.emit_box_fixnum_checked(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.R10, bail_ovf)
+            a.store_mem_r(jolt.jit.x64_asm.REG_REGS, 16, jolt.jit.x64_asm.R8)
+            a.emit_normal_return()
+
+            a.bind_label(bail_type)
+            a.emit_bail_return(10, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+
+            a.bind_label(bail_ovf)
+            a.emit_bail_return(11, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+
+            a.finish()
+        }
+        .Unsupported => []
+    }
+}
+
+test "jolt_jit_asm_live_fixnum_add_and_overflow" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let pool = jolt.jit.host.CodePool.new()
+            defer { pool.destroy() }
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.jit.host.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer { ctx.destroy() }
+            let .Some(regs) = jolt.jit.host.RawU64Buf.alloc(8) else {
+                assert false
+                return
+            }
+            defer { regs.destroy() }
+
+            let code = build_fixnum_add_code(target.arch)
+            let entry = pool.publish_code(code)
+            assert entry != 0
+
+            ctx.set(jolt.jit.host.CTX_REGS_PTR, regs.addr)
+            ctx.set(jolt.jit.host.CTX_REG_COUNT, 8)
+            ctx.set(jolt.jit.host.CTX_STEPS_REMAINING, 100)
+
+            // Normal positive addition: 100 + 250 = 350.
+            regs.set(0, box_fixnum_unwrap(100))
+            regs.set(1, box_fixnum_unwrap(250))
+            regs.set(2, 0)
+            let rc1 = jolt.jit.host.call_native(entry, ctx.addr)
+            assert rc1 == jolt.jit.host.BAIL_NONE.to_i64()
+            assert ctx.get(jolt.jit.host.CTX_BAIL_REASON) == jolt.jit.host.BAIL_NONE
+            assert unbox_fixnum_unwrap(regs.get(2)) == 350
+
+            // Signed negative addition: -42 + 17 = -25.
+            regs.set(0, box_fixnum_unwrap(-42))
+            regs.set(1, box_fixnum_unwrap(17))
+            let rc2 = jolt.jit.host.call_native(entry, ctx.addr)
+            assert rc2 == 0
+            assert unbox_fixnum_unwrap(regs.get(2)) == -25
+
+            // Exact 48-bit boundary: FIXNUM_MAX + 0 succeeds.
+            regs.set(0, box_fixnum_unwrap(jolt.jit.host.FIXNUM_MAX))
+            regs.set(1, box_fixnum_unwrap(0))
+            assert jolt.jit.host.call_native(entry, ctx.addr) == 0
+            assert unbox_fixnum_unwrap(regs.get(2)) == jolt.jit.host.FIXNUM_MAX
+
+            // Positive overflow: FIXNUM_MAX + 1 -> BAIL_OVERFLOW.
+            regs.set(0, box_fixnum_unwrap(jolt.jit.host.FIXNUM_MAX))
+            regs.set(1, box_fixnum_unwrap(1))
+            let rc_ovf = jolt.jit.host.call_native(entry, ctx.addr)
+            assert rc_ovf == jolt.jit.host.BAIL_OVERFLOW.to_i64()
+            assert ctx.get(jolt.jit.host.CTX_BAIL_REASON) == jolt.jit.host.BAIL_OVERFLOW
+            assert ctx.get(jolt.jit.host.CTX_BAIL_PC) == 11
+            assert ctx.get(jolt.jit.host.CTX_BAIL_PHASE) == jolt.jit.host.BAIL_PHASE_BEFORE_INSN
+
+            // Negative overflow: FIXNUM_MIN + (-1) -> BAIL_OVERFLOW.
+            regs.set(0, box_fixnum_unwrap(jolt.jit.host.FIXNUM_MIN))
+            regs.set(1, box_fixnum_unwrap(-1))
+            let rc_novf = jolt.jit.host.call_native(entry, ctx.addr)
+            assert rc_novf == jolt.jit.host.BAIL_OVERFLOW.to_i64()
+
+            // Type guard failure on nil -> BAIL_TYPE_GUARD.
+            regs.set(0, jolt.jit.host.JVAL_NIL)
+            regs.set(1, box_fixnum_unwrap(1))
+            let rc_type = jolt.jit.host.call_native(entry, ctx.addr)
+            assert rc_type == jolt.jit.host.BAIL_TYPE_GUARD.to_i64()
+            assert ctx.get(jolt.jit.host.CTX_BAIL_PC) == 10
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Live host execution: Tight loop sum 1..N with step-budget polling
+// ---------------------------------------------------------------------------
+
+priv fn build_sum_loop_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
+    match arch {
+        .Arm64 => {
+            let a = jolt.jit.arm64_asm.AsmBuf.new()
+            let loop_hdr = a.new_label()
+            let done_lbl = a.new_label()
+            let poll_lbl = a.new_label()
+            let bail_ovf = a.new_label()
+
+            a.emit_prologue()
+            // x1 = unbox(regs[0]) = N
+            a.ldr_x_imm(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.REG_REGS, 0)
+            a.emit_unbox_fixnum(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X1)
+            // x2 = i = 1, x3 = acc = 0
+            a.movz(jolt.jit.arm64_asm.X2, 1, 0)
+            a.movz(jolt.jit.arm64_asm.X3, 0, 0)
+
+            a.bind_label(loop_hdr)
+            a.cmp_reg(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X1)
+            let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_GT, done_lbl)
+            a.add_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X2)
+            a.add_imm(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X2, 1)
+            a.emit_step_budget_check(poll_lbl)
+            let _ = a.b_label(loop_hdr)
+
+            a.bind_label(done_lbl)
+            a.emit_box_fixnum_checked(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X9, bail_ovf)
+            a.str_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.REG_REGS, 8)
+            a.emit_normal_return()
+
+            a.bind_label(poll_lbl)
+            // Spill partial sum into regs[1] and next i into regs[2] before bailing.
+            a.emit_box_fixnum_checked(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X9, bail_ovf)
+            a.str_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.REG_REGS, 8)
+            a.emit_box_fixnum_checked(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X9, bail_ovf)
+            a.str_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.REG_REGS, 16)
+            a.emit_bail_return(42, jolt.jit.host.BAIL_STEPS, jolt.jit.host.BAIL_PHASE_POLL)
+
+            a.bind_label(bail_ovf)
+            a.emit_bail_return(43, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+
+            a.finish()
+        }
+        .X86_64 => {
+            let a = jolt.jit.x64_asm.AsmBuf.new()
+            let loop_hdr = a.new_label()
+            let done_lbl = a.new_label()
+            let poll_lbl = a.new_label()
+            let bail_ovf = a.new_label()
+
+            a.emit_prologue()
+            a.load_r_mem(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.REG_REGS, 0)
+            a.emit_unbox_fixnum(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.RCX)
+            a.mov_ri64(jolt.jit.x64_asm.RDX, 1)
+            a.xor_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R8)
+
+            a.bind_label(loop_hdr)
+            a.cmp_rr(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.RCX)
+            let _ = a.jcc(jolt.jit.x64_asm.CC_G, done_lbl)
+            a.add_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.RDX)
+            a.add_ri8(jolt.jit.x64_asm.RDX, 1)
+            a.emit_step_budget_check(poll_lbl)
+            let _ = a.jmp(loop_hdr)
+
+            a.bind_label(done_lbl)
+            a.emit_box_fixnum_checked(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10, bail_ovf)
+            a.store_mem_r(jolt.jit.x64_asm.REG_REGS, 8, jolt.jit.x64_asm.R9)
+            a.emit_normal_return()
+
+            a.bind_label(poll_lbl)
+            a.emit_box_fixnum_checked(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10, bail_ovf)
+            a.store_mem_r(jolt.jit.x64_asm.REG_REGS, 8, jolt.jit.x64_asm.R9)
+            a.emit_box_fixnum_checked(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.R10, bail_ovf)
+            a.store_mem_r(jolt.jit.x64_asm.REG_REGS, 16, jolt.jit.x64_asm.R9)
+            a.emit_bail_return(42, jolt.jit.host.BAIL_STEPS, jolt.jit.host.BAIL_PHASE_POLL)
+
+            a.bind_label(bail_ovf)
+            a.emit_bail_return(43, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+
+            a.finish()
+        }
+        .Unsupported => []
+    }
+}
+
+test "jolt_jit_asm_live_loop_and_step_budget" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let pool = jolt.jit.host.CodePool.new()
+            defer { pool.destroy() }
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.jit.host.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer { ctx.destroy() }
+            let .Some(regs) = jolt.jit.host.RawU64Buf.alloc(8) else {
+                assert false
+                return
+            }
+            defer { regs.destroy() }
+
+            let entry = pool.publish_code(build_sum_loop_code(target.arch))
+            assert entry != 0
+
+            ctx.set(jolt.jit.host.CTX_REGS_PTR, regs.addr)
+            ctx.set(jolt.jit.host.CTX_REG_COUNT, 8)
+
+            // Normal completion: sum 1..100 = 5050 with 1000 step budget (leaves 900).
+            regs.set(0, box_fixnum_unwrap(100))
+            regs.set(1, 0)
+            ctx.set(jolt.jit.host.CTX_STEPS_REMAINING, 1000)
+            let rc_ok = jolt.jit.host.call_native(entry, ctx.addr)
+            assert rc_ok == jolt.jit.host.BAIL_NONE.to_i64()
+            assert unbox_fixnum_unwrap(regs.get(1)) == 5050
+            assert ctx.get(jolt.jit.host.CTX_STEPS_REMAINING) == 900
+
+            // Budget exhaustion: N = 100, budget = 10 -> executes 10 steps (sum 1..10 = 55) and bails with BAIL_STEPS.
+            regs.set(0, box_fixnum_unwrap(100))
+            regs.set(1, 0)
+            regs.set(2, 0)
+            ctx.set(jolt.jit.host.CTX_STEPS_REMAINING, 10)
+            let rc_poll = jolt.jit.host.call_native(entry, ctx.addr)
+            assert rc_poll == jolt.jit.host.BAIL_STEPS.to_i64()
+            assert ctx.get(jolt.jit.host.CTX_BAIL_REASON) == jolt.jit.host.BAIL_STEPS
+            assert ctx.get(jolt.jit.host.CTX_BAIL_PHASE) == jolt.jit.host.BAIL_PHASE_POLL
+            assert ctx.get(jolt.jit.host.CTX_BAIL_PC) == 42
+            assert ctx.get(jolt.jit.host.CTX_STEPS_REMAINING) == 0
+            assert unbox_fixnum_unwrap(regs.get(1)) == 55
+            assert unbox_fixnum_unwrap(regs.get(2)) == 11
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Live host execution: emit_check_inline_f64 (Codex C1 colliding NaN guard)
+// ---------------------------------------------------------------------------
+
+priv fn build_inline_f64_guard_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
+    match arch {
+        .Arm64 => {
+            let a = jolt.jit.arm64_asm.AsmBuf.new()
+            let bail_nan = a.new_label()
+
+            a.emit_prologue()
+            a.ldr_x_imm(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.REG_REGS, 0)
+            a.emit_check_inline_f64(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X9, bail_nan)
+            a.movz(jolt.jit.arm64_asm.X2, 1, 0)
+            a.str_x_imm(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.REG_REGS, 8)
+            a.emit_normal_return()
+
+            a.bind_label(bail_nan)
+            a.emit_bail_return(77, jolt.jit.host.BAIL_NAN_BOX, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+
+            a.finish()
+        }
+        .X86_64 => {
+            let a = jolt.jit.x64_asm.AsmBuf.new()
+            let bail_nan = a.new_label()
+
+            a.emit_prologue()
+            a.load_r_mem(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.REG_REGS, 0)
+            a.emit_check_inline_f64(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.R10, bail_nan)
+            a.mov_ri64(jolt.jit.x64_asm.RDX, 1)
+            a.store_mem_r(jolt.jit.x64_asm.REG_REGS, 8, jolt.jit.x64_asm.RDX)
+            a.emit_normal_return()
+
+            a.bind_label(bail_nan)
+            a.emit_bail_return(77, jolt.jit.host.BAIL_NAN_BOX, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+
+            a.finish()
+        }
+        .Unsupported => []
+    }
+}
+
+test "jolt_jit_asm_live_inline_f64_guard" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let pool = jolt.jit.host.CodePool.new()
+            defer { pool.destroy() }
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.jit.host.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer { ctx.destroy() }
+            let .Some(regs) = jolt.jit.host.RawU64Buf.alloc(4) else {
+                assert false
+                return
+            }
+            defer { regs.destroy() }
+
+            let entry = pool.publish_code(build_inline_f64_guard_code(target.arch))
+            assert entry != 0
+
+            ctx.set(jolt.jit.host.CTX_REGS_PTR, regs.addr)
+            ctx.set(jolt.jit.host.CTX_STEPS_REMAINING, 100)
+
+            // Valid inline f64 bit patterns: 1.5, -0.0, +qNaN (0x7FF8_0000_0000_0000), -Inf (0xFFF0_0000_0000_0000).
+            let valid_bits: Vec<u64> = [
+                0x3FF8_0000_0000_0000
+                0x8000_0000_0000_0000
+                0x7FF8_0000_0000_0000
+                0xFFF0_0000_0000_0000
+                0xFFF7_FFFF_FFFF_FFFF
+            ]
+            for i in 0..valid_bits.len() {
+                regs.set(0, valid_bits[i])
+                regs.set(1, 0)
+                let rc = jolt.jit.host.call_native(entry, ctx.addr)
+                assert rc == jolt.jit.host.BAIL_NONE.to_i64()
+                assert regs.get(1) == 1
+            }
+
+            // Colliding negative NaN bit patterns (>= 0xFFF8_0000_0000_0000) MUST bail with BAIL_NAN_BOX.
+            let colliding_bits: Vec<u64> = [
+                0xFFF8_0000_0000_0000
+                0xFFF8_0000_0000_0001
+                0xFFF9_0000_0000_0000
+                0xFFFF_FFFF_FFFF_FFFF
+            ]
+            for i in 0..colliding_bits.len() {
+                regs.set(0, colliding_bits[i])
+                regs.set(1, 0)
+                let rc = jolt.jit.host.call_native(entry, ctx.addr)
+                assert rc == jolt.jit.host.BAIL_NAN_BOX.to_i64()
+                assert ctx.get(jolt.jit.host.CTX_BAIL_REASON) == jolt.jit.host.BAIL_NAN_BOX
+                assert ctx.get(jolt.jit.host.CTX_BAIL_PC) == 77
+                assert regs.get(1) == 0
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Live host execution: emit_branch_if_falsy (Clojure truthiness)
+// ---------------------------------------------------------------------------
+
+priv fn build_falsy_branch_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
+    match arch {
+        .Arm64 => {
+            let a = jolt.jit.arm64_asm.AsmBuf.new()
+            let falsy_lbl = a.new_label()
+
+            a.emit_prologue()
+            a.ldr_x_imm(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.REG_REGS, 0)
+            a.emit_branch_if_falsy(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10, falsy_lbl)
+            // Truthy: write 1 into regs[1].
+            a.movz(jolt.jit.arm64_asm.X2, 1, 0)
+            a.str_x_imm(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.REG_REGS, 8)
+            a.emit_normal_return()
+
+            a.bind_label(falsy_lbl)
+            // Falsy: write 0 into regs[1].
+            a.movz(jolt.jit.arm64_asm.X2, 0, 0)
+            a.str_x_imm(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.REG_REGS, 8)
+            a.emit_normal_return()
+
+            a.finish()
+        }
+        .X86_64 => {
+            let a = jolt.jit.x64_asm.AsmBuf.new()
+            let falsy_lbl = a.new_label()
+
+            a.emit_prologue()
+            a.load_r_mem(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.REG_REGS, 0)
+            a.emit_branch_if_falsy(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11, falsy_lbl)
+            a.mov_ri64(jolt.jit.x64_asm.RDX, 1)
+            a.store_mem_r(jolt.jit.x64_asm.REG_REGS, 8, jolt.jit.x64_asm.RDX)
+            a.emit_normal_return()
+
+            a.bind_label(falsy_lbl)
+            a.xor_rr(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.RDX)
+            a.store_mem_r(jolt.jit.x64_asm.REG_REGS, 8, jolt.jit.x64_asm.RDX)
+            a.emit_normal_return()
+
+            a.finish()
+        }
+        .Unsupported => []
+    }
+}
+
+test "jolt_jit_asm_live_falsy_branch" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let pool = jolt.jit.host.CodePool.new()
+            defer { pool.destroy() }
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.jit.host.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer { ctx.destroy() }
+            let .Some(regs) = jolt.jit.host.RawU64Buf.alloc(4) else {
+                assert false
+                return
+            }
+            defer { regs.destroy() }
+
+            let entry = pool.publish_code(build_falsy_branch_code(target.arch))
+            assert entry != 0
+
+            ctx.set(jolt.jit.host.CTX_REGS_PTR, regs.addr)
+            ctx.set(jolt.jit.host.CTX_STEPS_REMAINING, 100)
+
+            // ONLY nil and false are falsy in Clojure.
+            let falsy_vals: Vec<u64> = [
+                jolt.jit.host.JVAL_NIL
+                jolt.jit.host.JVAL_FALSE
+            ]
+            for i in 0..falsy_vals.len() {
+                regs.set(0, falsy_vals[i])
+                regs.set(1, 99)
+                assert jolt.jit.host.call_native(entry, ctx.addr) == 0
+                assert regs.get(1) == 0
+            }
+
+            // true, 0 (fixnum), 1 (fixnum), 0.0, -0.0, +qNaN, other tagged words MUST be truthy.
+            let truthy_vals: Vec<u64> = [
+                jolt.jit.host.JVAL_TRUE
+                box_fixnum_unwrap(0)
+                box_fixnum_unwrap(1)
+                box_fixnum_unwrap(-1)
+                0x0000_0000_0000_0000
+                0x8000_0000_0000_0000
+                0x7FF8_0000_0000_0000
+                0xFFF9_0000_0000_0003
+            ]
+            for i in 0..truthy_vals.len() {
+                regs.set(0, truthy_vals[i])
+                regs.set(1, 99)
+                assert jolt.jit.host.call_native(entry, ctx.addr) == 0
+                assert regs.get(1) == 1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Live host execution: scalar f64 arithmetic (fmov/fadd/fmul/fdiv/fneg)
+// ---------------------------------------------------------------------------
+
+priv fn build_fp_arith_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
+    // Computes regs[2] = -(regs[0] + regs[1]) * regs[1] / regs[0] on inline f64 bit patterns.
+    match arch {
+        .Arm64 => {
+            let a = jolt.jit.arm64_asm.AsmBuf.new()
+            a.emit_prologue()
+            a.ldr_x_imm(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.REG_REGS, 0)
+            a.ldr_x_imm(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.REG_REGS, 8)
+            a.fmov_d_x(jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.X1)
+            a.fmov_d_x(jolt.jit.arm64_asm.D1, jolt.jit.arm64_asm.X2)
+            a.fadd_d(jolt.jit.arm64_asm.D2, jolt.jit.arm64_asm.D0, jolt.jit.arm64_asm.D1)
+            a.fneg_d(jolt.jit.arm64_asm.D2, jolt.jit.arm64_asm.D2)
+            a.fmul_d(jolt.jit.arm64_asm.D2, jolt.jit.arm64_asm.D2, jolt.jit.arm64_asm.D1)
+            a.fdiv_d(jolt.jit.arm64_asm.D2, jolt.jit.arm64_asm.D2, jolt.jit.arm64_asm.D0)
+            a.fmov_x_d(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.D2)
+            a.str_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.REG_REGS, 16)
+            a.emit_normal_return()
+            a.finish()
+        }
+        .X86_64 => {
+            let a = jolt.jit.x64_asm.AsmBuf.new()
+            a.emit_prologue()
+            a.load_r_mem(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.REG_REGS, 0)
+            a.load_r_mem(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.REG_REGS, 8)
+            a.movq_xmm_r(jolt.jit.x64_asm.XMM0, jolt.jit.x64_asm.RCX)
+            a.movq_xmm_r(jolt.jit.x64_asm.XMM1, jolt.jit.x64_asm.RDX)
+            // XMM2 = 0 - (XMM0 + XMM1)
+            a.movq_xmm_r(jolt.jit.x64_asm.XMM2, jolt.jit.x64_asm.RCX)
+            a.addsd(jolt.jit.x64_asm.XMM2, jolt.jit.x64_asm.XMM1)
+            a.xor_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R8)
+            a.movq_xmm_r(jolt.jit.x64_asm.XMM3, jolt.jit.x64_asm.R8)
+            a.subsd(jolt.jit.x64_asm.XMM3, jolt.jit.x64_asm.XMM2)
+            a.mulsd(jolt.jit.x64_asm.XMM3, jolt.jit.x64_asm.XMM1)
+            a.divsd(jolt.jit.x64_asm.XMM3, jolt.jit.x64_asm.XMM0)
+            a.movq_r_xmm(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.XMM3)
+            a.store_mem_r(jolt.jit.x64_asm.REG_REGS, 16, jolt.jit.x64_asm.R9)
+            a.emit_normal_return()
+            a.finish()
+        }
+        .Unsupported => []
+    }
+}
+
+test "jolt_jit_asm_live_fp_ops" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let pool = jolt.jit.host.CodePool.new()
+            defer { pool.destroy() }
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.jit.host.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer { ctx.destroy() }
+            let .Some(regs) = jolt.jit.host.RawU64Buf.alloc(4) else {
+                assert false
+                return
+            }
+            defer { regs.destroy() }
+
+            let entry = pool.publish_code(build_fp_arith_code(target.arch))
+            assert entry != 0
+
+            ctx.set(jolt.jit.host.CTX_REGS_PTR, regs.addr)
+            ctx.set(jolt.jit.host.CTX_STEPS_REMAINING, 100)
+
+            // a = 2.0 (0x4000_0000_0000_0000), b = 4.0 (0x4010_0000_0000_0000)
+            // -(2.0 + 4.0) * 4.0 / 2.0 = -12.0 (0xC028_0000_0000_0000)
+            regs.set(0, 0x4000_0000_0000_0000)
+            regs.set(1, 0x4010_0000_0000_0000)
+            regs.set(2, 0)
+            assert jolt.jit.host.call_native(entry, ctx.addr) == 0
+            assert regs.get(2) == 0xC028_0000_0000_0000
+        }
+    }
+}
