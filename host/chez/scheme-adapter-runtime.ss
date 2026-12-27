@@ -721,6 +721,23 @@
              (lambda () (foreign-free buf)))))))
 (define (sa-uname-machine) (sa-uname-field 4))
 
+;; (sa-ios-device?) -> boolean
+;; Whether this Darwin process runs on an iOS device rather than a Mac, which
+;; sa-os-family deliberately does not say. The tag cannot answer: a pb build
+;; names no OS. uname's machine field can: a device answers its model there
+;; ("iPhone18,1") and a Mac its architecture. Contract: #t only on a device; the
+;; simulator answers its Mac's architecture, so #f. Degradation: #f.
+(define sa-ios-device-cache 'unset)
+(define (sa-ios-device?)
+  (when (eq? sa-ios-device-cache 'unset)
+    (set! sa-ios-device-cache
+      (and (eq? (sa-os-family) 'macos) (sa-apple-model-name? (sa-uname-machine)))))
+  sa-ios-device-cache)
+;; Every Apple model identifier is a name and two numbers around a comma, and no
+;; architecture name has one. Split out for the gate, which has no device.
+(define (sa-apple-model-name? machine)
+  (and machine (sa-tag-contains? machine ",")))
+
 ;; (sa-os-release) -> string | #f
 ;; The operating system's own version string, what its version tool prints:
 ;; the product version on macOS (sysctl kern.osproductversion, what `sw_vers

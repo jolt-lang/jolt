@@ -209,8 +209,10 @@ sa-make-output-port
 # introspect tier (machine-type / inspect/object / statistics). The machine
 # tag is exposed ONLY as sa-host-tag for naming (release dirs, image headers,
 # telemetry); every logic branch consumes the DERIVED properties
-# (sa-os-family / sa-arch / sa-endian) — a Guile target has no ta6osx to give
-# but can answer "what OS / arch / byte order is this". sa-stats degrades to
+# (sa-os-family / sa-arch / sa-endian / sa-ios-device?) — a Guile target has no ta6osx to give
+# but can answer "what OS / arch / byte order is this". sa-ios-device? is #t only on
+# an iOS device, never a Mac or the simulator; #f is the permitted degradation,
+# and right for a target that does not run there. sa-stats degrades to
 # a zero vector; the walker/procedure entry points degrade to '() / #f and
 # the backtrace renders without frames, gated by sa-introspect-enabled?
 # (a dynamic parameter — the degraded-backtrace gate flips it to prove throws
@@ -225,6 +227,7 @@ sa-host-tag
 sa-os-family
 sa-arch
 sa-endian
+sa-ios-device?
 sa-stats
 sa-introspect-enabled?
 sa-continuation-frames

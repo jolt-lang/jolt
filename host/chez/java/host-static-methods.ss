@@ -2005,10 +2005,15 @@
 ;; HOME set to some other directory does not move user.home, as on the JVM, and
 ;; an unset HOME no longer leaves it "" (which made ~/x expand to a relative x).
 ;; Windows has no passwd entry: the JVM reads the profile folder there, and so
-;; does sys-win-profile-dir below. Android reads HOME first: bionic has no passwd database, and
-;; its getpwuid makes up "/" or "/data" for an app's uid, so under Termux the
-;; JVM rule would answer /data instead of the app's home. Bionic is told apart
-;; by __system_property_get, which no other libc exports.
+;; does sys-win-profile-dir below.
+;;
+;; Two platforms read HOME first, because their passwd entry is not the app's
+;; home. Android: bionic has no passwd database, and its getpwuid makes up "/" or
+;; "/data" for an app's uid, so under Termux the JVM rule would answer /data.
+;; Bionic is told apart by __system_property_get, which no other libc exports.
+;; An iOS device: every app runs as mobile, whose entry says /var/mobile, where
+;; no app may write; HOME is the app's own container, which is also what
+;; NSHomeDirectory answers there.
 ;;
 ;; getpwuid's struct passwd is read at measured offsets: pw_uid at 16 on both
 ;; LP64 layouts, pw_dir at 48 on Darwin (pw_change and pw_class come first) and
@@ -2108,15 +2113,22 @@
         (let ((d (sys-win-profile-read))) (set-box! sys-win-profile-cache d) d)
         v)))
 (define sys-bionic? (and (jolt-foreign-proc-safe "__system_property_get" '(string u8*) 'int) #t))
-(define (sys-user-home)
-  (let ((home (let ((h (getenv "HOME"))) (and h (fx>? (string-length h) 0) h))))
-    (cond ((eq? (sa-os-family) 'windows) (or (sys-win-profile-dir) home ""))
-          ((and sys-bionic? home) home)
+;; The rule itself takes the platform and its sources as parameters, so the rows
+;; for a phone or for Windows are pinned on any host (win-platform-test.ss).
+;; PROFILE and PASSWD are thunks answering a directory or #f, asked only where
+;; the rule reads them.
+(define (sys-user-home-for family home-first? home profile passwd)
+  (let ((home (and home (fx>? (string-length home) 0) home)))
+    (cond ((eq? family 'windows) (or (profile) home ""))
+          ((and home-first? home) home)
           (else
-           (let ((d (sys-passwd-home)))
+           (let ((d (passwd)))
              (cond ((and d (fx>? (string-length d) 1)) d)
                    (home home)
                    (else "?")))))))
+(define (sys-user-home)
+  (sys-user-home-for (sa-os-family) (or sys-bionic? (sa-ios-device?))
+                     (getenv "HOME") sys-win-profile-dir sys-passwd-home))
 ;; user.name: as the JVM reports it, the passwd entry's pw_name for the process's
 ;; uid (java_props_md.c), so neither an unset nor a borrowed USER changes it, and
 ;; "?" with no entry. Windows has no passwd entry (the JVM asks GetUserName, which

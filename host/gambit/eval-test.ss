@@ -291,6 +291,7 @@
        "[4609434218613702656 \"4.9E-324\" 1036831949 \"9.9E-324\"]")
 (check "[(= (class (Object.)) Object) (identical? (Object.) (Object.)) (System/getProperty \"line.separator\")]"
        "[true false \"\\n\"]")
+(check "(= \"\" (System/getProperty \"user.home\"))" "false")
 (check "(let [sb (StringBuilder.)] (.append sb \"a\") (.append sb 1) (.append sb \\c) (str sb))" "\"a1c\"")
 (check "(let [sb (StringBuilder. \"abc\")] [(.length sb) (.charAt sb 1) (str (.reverse sb)) (count sb) (instance? CharSequence sb)])"
        "[3 \\b \"cba\" 3 true]")

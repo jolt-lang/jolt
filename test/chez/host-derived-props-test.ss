@@ -2,8 +2,8 @@
 ;; and sa-endian answer for each Chez machine tag. Run:
 ;;   chez --script test/chez/host-derived-props-test.ss
 ;;
-;; These three are the ONLY things host logic may ask about the platform — the
-;; tag itself is naming-only — so a wrong row here is a wrong SIGCHLD, EAGAIN,
+;; These (and sa-ios-device?, below) are the ONLY things host logic may ask about
+;; the platform — the tag itself is naming-only — so a wrong row here is a wrong SIGCHLD, EAGAIN,
 ;; O_NONBLOCK, LC_TIME, struct-stat offset, chmod fallback and link library, on
 ;; every caller at once. #796 was exactly that: portable-bytecode tags carry no
 ;; OS, so the else-branch called every bytecode build Linux, including one
@@ -110,6 +110,16 @@
 (ok "endian agrees with the tag when the tag names one"
     (let ((from-tag (sa-endian-for-tag native-tag)))
       (or (not from-tag) (eq? from-tag (sa-endian)))))
+
+;; An iPhone's uname names the model where a Mac's names the architecture, and
+;; user.home reads HOME first on the strength of it. This host is never one.
+(for-each
+  (lambda (r)
+    (ok (format "uname machine ~s -> model name? ~a" (car r) (cdr r))
+        (eq? (sa-apple-model-name? (car r)) (cdr r))))
+  '(("iPhone18,1" . #t) ("iPad16,3" . #t) ("iPod9,1" . #t) ("AppleTV14,1" . #t)
+    ("arm64" . #f) ("x86_64" . #f) ("" . #f) (#f . #f)))
+(ok "this host is not an iOS device" (not (sa-ios-device?)))
 
 ;; A pb build resolves all three, which is the end state #796 and #798 are
 ;; between them for: nothing about a bytecode tag may leave a property unknown
