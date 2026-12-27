@@ -1568,6 +1568,9 @@ pub fn system_get_property(key: str) -> Option<str> needs { std.sys.Env } {
     if system_get_property_static(key) is .Some(v) {
         return .Some(move v)
     }
+    if key == "user.dir" {
+        return std.sys.Env.var("PWD")
+    }
     if key == "user.home" {
         return std.sys.Env.var("HOME")
     }
@@ -1995,7 +1998,7 @@ pub fn dispatch_jvm_static(
                 "line.separator", "file.separator", "path.separator",
                 "java.specification.version", "java.vm.name",
                 "os.name", "os.arch", "os.version",
-                "user.name", "user.home", "file.encoding", "java.io.tmpdir"
+                "user.dir", "user.name", "user.home", "file.encoding", "java.io.tmpdir"
             ]
             for bk in bkeys {
                 if system_get_property(bk) is .Some(bv) {

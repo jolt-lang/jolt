@@ -128,7 +128,8 @@ priv fn default_builtin_namespaces() -> Set<str> {
         "jolt.scheme",
         "jolt.comp",
         "jolt.host",
-        "babashka.fs"
+        "babashka.fs",
+        "babashka.process"
     ]
     for nm in names {
         let _ = s.insert(nm.clone())

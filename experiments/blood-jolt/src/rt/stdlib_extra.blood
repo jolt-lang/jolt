@@ -1580,6 +1580,19 @@ priv fn dispatch_jolt_host_extra(
         }
         return .Ok(jolt.vm.value.JVal.false_val())
     }
+    if sub == "jolt-host-catvec" {
+        if args.is_empty() {
+            return .Ok(jolt.vm.ops.vec_empty(vm.heap))
+        }
+        let acc = args[0]
+        for i in 1..args.len() {
+            acc = match jolt.vm.ops.vec_catvec(mut vm.heap, acc, args[i]) {
+                .Ok(v) => v
+                .Err(m) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m))
+            }
+        }
+        return .Ok(acc)
+    }
     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "unknown __se/$sub"))
 }
 
@@ -1765,15 +1778,51 @@ priv fn io_flush_tracked_writers_for(
     .Ok(())
 }
 
-// Cleanly factored resource lookup hook for `clojure.java.io/resource`.
-// Post-merge glue: wire `jolt.comp.embedded_stdlib.lookup_embedded_resource(name)` here.
+priv fn normalize_embedded_resource_path(name: str) -> str {
+    let start: u64 = 0
+    while start < name.len() && name.byte(start) == '/' {
+        start += 1
+    }
+    let sub: view str = name[start..name.len()]
+    sub.to_owned()
+}
+
+// Resource lookup hook for `clojure.java.io/resource`, backed by `jolt.comp.embedded_stdlib`.
 priv fn lookup_io_resource(
     mut vm: jolt.vm.eval.Vm,
-    _rt: jolt.rt.core_natives.RuntimeHost,
-    _name: str
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    name: str
 ) -> jolt.vm.value.JVal {
-    let _ = vm
+    if jolt.comp.embedded_stdlib.lookup_embedded_resource(name) is .Some(_) {
+        let norm = normalize_embedded_resource_path(name)
+        let pidx = rt.jvm.urls.len().to_u32()
+        rt.jvm.urls.push(jolt.rt.jvm_nio_util.UrlData {
+            protocol: "jolt-embedded"
+            authority: ""
+            user_info: .None
+            host: ""
+            port: -1i32
+            path: norm.clone()
+            query: .None
+            ref_part: .None
+            file: move norm
+        })
+        return jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_URL, jolt.rt.jvm_nio_util.JVM_KIND_URL, pidx)
+    }
     jolt.vm.value.JVal.nil()
+}
+
+priv fn io_embedded_url_text(
+    heap: jolt.vm.heap.Heap,
+    rt: jolt.rt.core_natives.RuntimeHost,
+    v: jolt.vm.value.JVal
+) -> Option<str> {
+    if io_extract_url_info(heap, rt, v) is .Some((proto, upath, _)) {
+        if proto == "jolt-embedded" {
+            return jolt.comp.embedded_stdlib.lookup_embedded_resource(upath)
+        }
+    }
+    .None
 }
 
 priv fn dispatch_io_pure(
@@ -1815,13 +1864,23 @@ priv fn dispatch_io_pure(
     if sub == "resource" {
         if args.is_empty() { return .Ok(jolt.vm.value.JVal.nil()) }
         let nm = get_str_opt(vm.heap, args[0]) ?? jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, args[0])
-        return .Ok(lookup_io_resource(mut vm, rt, nm))
+        return .Ok(lookup_io_resource(mut vm, mut rt, nm))
     }
     if sub == "reader" || sub == "input-stream" {
         if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "clojure.java.io/$sub expects source")) }
         let (_, enc_raw) = io_parse_opts_checked(mut vm, rt, args, 1)?
         if sub == "reader" {
             let _ = io_validate_encoding(mut vm, enc_raw)?
+        }
+        if io_embedded_url_text(vm.heap, rt, args[0]) is .Some(src) {
+            if sub == "input-stream" {
+                let ba = jolt.rt.jvm_nio_util.make_byte_array_from(mut vm.heap, mut rt.jvm, std.bytes.of_str(src))
+                return match jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.io.ByteArrayInputStream", [ba]) {
+                    .Ok(bais) => .Ok(bais)
+                    .Err(m) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_IO, m))
+                }
+            }
+            return .Ok(jolt.rt.core_natives.make_string_reader(mut vm, rt, src))
         }
         if jolt.rt.core_natives.is_deftype_of(vm.heap, args[0], rt.io_reader_type_id) { return .Ok(args[0]) }
         if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((_, kind, pidx)) {
@@ -1866,6 +1925,9 @@ priv fn dispatch_io_pure(
     }
     if sub == "__slurp" {
         if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "slurp expects source")) }
+        if io_embedded_url_text(vm.heap, rt, args[0]) is .Some(src) {
+            return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, src))
+        }
         if jolt.rt.core_natives.is_deftype_of(vm.heap, args[0], rt.io_reader_type_id) {
             return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, extract_reader_str(vm.heap, rt, args[0])))
         }
@@ -1941,6 +2003,9 @@ priv fn dispatch_io_effect(
         if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "slurp expects source")) }
         let (_, enc_raw) = io_parse_opts_checked(mut vm, rt, args, 1)?
         let canon = io_validate_encoding(mut vm, enc_raw)?
+        if io_embedded_url_text(vm.heap, rt, args[0]) is .Some(src) {
+            return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, src))
+        }
         if jolt.rt.core_natives.is_deftype_of(vm.heap, args[0], rt.io_reader_type_id) {
             return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, extract_reader_str(vm.heap, rt, args[0])))
         }
@@ -2038,6 +2103,13 @@ priv fn dispatch_io_effect(
         if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "clojure.java.io/input-stream expects source")) }
         // Validate odd options count; :encoding is accepted and ignored on input-stream.
         let _ = io_parse_opts_checked(mut vm, rt, args, 1)?
+        if io_embedded_url_text(vm.heap, rt, args[0]) is .Some(src) {
+            let ba = jolt.rt.jvm_nio_util.make_byte_array_from(mut vm.heap, mut rt.jvm, std.bytes.of_str(src))
+            return match jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.io.ByteArrayInputStream", [ba]) {
+                .Ok(bais) => .Ok(bais)
+                .Err(m) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_IO, m))
+            }
+        }
         if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((_, kind, _)) {
             if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM
@@ -2096,6 +2168,9 @@ priv fn dispatch_io_effect(
         if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "clojure.java.io/reader expects source")) }
         let (_, enc_raw) = io_parse_opts_checked(mut vm, rt, args, 1)?
         let canon = io_validate_encoding(mut vm, enc_raw)?
+        if io_embedded_url_text(vm.heap, rt, args[0]) is .Some(src) {
+            return .Ok(jolt.rt.core_natives.make_string_reader(mut vm, rt, src))
+        }
         if jolt.rt.core_natives.is_deftype_of(vm.heap, args[0], rt.io_reader_type_id) { return .Ok(args[0]) }
         if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((_, kind, pidx)) {
             if kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_READER {
@@ -5728,7 +5803,7 @@ priv fn se_internal_names() -> Vec<str> {
         "jolt-host-json-parse-string", "jolt-host-json-generate-string",
         "jolt-host-throwable", "jolt-host-register-enum", "jolt-host-set-instant-ctor",
         "jolt-host-compare-refuse", "jolt-host-register-extension-point", "jolt-host-register-extension",
-        "jolt-host-extension-value", "jolt-host-extension-has",
+        "jolt-host-extension-value", "jolt-host-extension-has", "jolt-host-catvec",
         "bb-process-tokenize", "bb-process-check"
     ]
 }
@@ -6080,11 +6155,16 @@ pub fn install_stdlib_extra(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_native
         ("register-extension-point!", "__se/jolt-host-register-extension-point"),
         ("register-extension!", "__se/jolt-host-register-extension"),
         ("extension-value", "__se/jolt-host-extension-value"),
-        ("extension-has?", "__se/jolt-host-extension-has")
+        ("extension-has?", "__se/jolt-host-extension-has"),
+        ("catvec", "__se/jolt-host-catvec")
     ]
     for jb in jh_bindings {
         let hid = jolt.vm.eval.register_host_fn(mut vm, jb.1)
         let _ = jolt.rt.seq_transduce.bind_var(mut vm, "jolt.host", jb.0, jolt.vm.value.JVal.host_fn_id(hid))
+    }
+    if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "read") is .Some(rd_vid) {
+        let rd_val = vm.env.vars[rd_vid.to_u64()].root
+        let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.edn", "read", rd_val)
     }
 
     // 12. babashka.fs surface expansion
