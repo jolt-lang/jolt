@@ -32,12 +32,21 @@
     (when (sa-ufx<? j n)
       (sa-uvector-set! out j (sa-uvector-ref v j))
       (loop (sa-ufx+ j 1)))))
-;; functional update at index i. A block copy (sa-vector-copy), not make-vector and a copy loop:
-;; it fills a fresh, uninitialized vector in one block move, where the loop paid
-;; the zero fill and a write barrier per slot (82 ns against 19 for a 32-slot
-;; node -- the path copy on every level of every persistent assoc and conj).
+;; functional update at index i. The node widths that dominate -- a full node and
+;; the short paths of a small map -- are built by a constructor of that width,
+;; which skips the block copy's setup (5 to 17 ns a node); any other width is one
+;; block copy.
+(define-syntax vec-copy-slots
+  (syntax-rules ()
+    ((_ v j ...) (vector (sa-uvector-ref v j) ...))))
 (define (vec-set v i x)
-  (let ((out (sa-vector-copy v)))
+  (let ((out (case (vector-length v)
+               ((1) (vec-copy-slots v 0))
+               ((2) (vec-copy-slots v 0 1))
+               ((4) (vec-copy-slots v 0 1 2 3))
+               ((32) (vec-copy-slots v 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                                      16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31))
+               (else (sa-vector-copy v)))))
     (vector-set! out i x)
     out))
 ;; Constant read-only pad vectors for sa-vector-append: appending a non-empty
