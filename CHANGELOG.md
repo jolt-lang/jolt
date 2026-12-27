@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
   memory the CPU caches. Kernels run at the same speed.
+- C exit handlers, a native library's `atexit` functions, no longer run when a jolt
+  process ends. They free state that a thread still running may be using. C stdio is
+  still flushed, and shutdown hooks run as before.
 
 ### Fixed
 
@@ -47,6 +50,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did every process started with a redirected stream. Broken since 0.8.36.
 - `user.home` in an app on an iOS device is `HOME`, the app's own container. It was
   `/var/mobile` from the passwd entry, where no app may write.
+- `os.arch` in a portable-bytecode app on an iOS device is `aarch64`. It was the
+  build's own tag, `tpb64l`.
+- `os.arch` on a machine that is neither x86 nor 64-bit ARM is the JVM's name for it,
+  `riscv64` or `loongarch64` say. It was Chez's machine tag, and LoongArch was taken
+  for x86-64, in `os.arch` and everywhere else the runtime asks.
+- A program that ended while another thread was inside OpenSSL could die with SIGSEGV
+  instead of its own status.
+- `System/exit` off the main thread, `Runtime.halt` and a signal's exit flush C stdio.
+  What a native library had written with `printf` was lost there.
 - `defmulti` puts its docstring and attr-map on the var, so `(:doc (meta #'m))` and
   `doc` answer them. Both were dropped. An unknown option, or a single stray one, is
   refused as on the JVM instead of being ignored.
