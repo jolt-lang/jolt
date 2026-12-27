@@ -1,0 +1,97 @@
+namespace bbp.vm.program
+
+@derive(Copy, Eq)
+pub struct Pattern {
+    pub op: u32
+    pub literal: bool
+    pub flags: u8
+    pub failure: u8
+    pub captures: u32
+    pub repeats: u32
+    pub start: u32
+    pub instructions: u32
+    pub members: u32
+    pub names: u32
+    pub units: u32
+    pub unit_count: u32
+}
+
+@derive(Copy, Eq)
+pub struct PatternOp {
+    pub kind: u8
+    pub flags: u8
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+}
+
+@derive(Copy, Eq)
+pub struct PatternLayout {
+    pub counts: i64
+    pub rows: i64
+    pub ops: i64
+    pub units: i64
+    pub end: i64
+}
+
+pub fn word(bytes: [u8], offset: i64) -> i64 {
+    let base = offset.to_u64()
+    let n: i64 = 0
+    for i in 0..4 {
+        n |= bytes[base + i].to_i64() << (8 * i.to_i64())
+    }
+    n
+}
+
+pub fn range(start: i64, length: i64, count: i64) -> bool {
+    start <= count && length <= count.wrapping_sub(start)
+}
+
+pub fn unit(bytes: [u8], units: i64, index: i64) -> i64 {
+    let at = (units + index * 2).to_u64()
+    bytes[at].to_i64() | (bytes[at + 1].to_i64() << 8)
+}
+
+pub fn pattern_layout(bytes: [u8], at: i64) -> PatternLayout {
+    let blen = bytes.len().to_i64()
+    if at < 0 || at > blen - 12 {
+        return PatternLayout { counts: at, rows: at + 12, ops: at + 12, units: at + 12, end: at + 12 }
+    }
+    let rows = at + 12
+    let ops = rows + (word(bytes, at) * 11 * 4)
+    let units = ops + (word(bytes, at + 4) * 20)
+    PatternLayout { counts: at, rows, ops, units, end: units + (word(bytes, at + 8) * 2) }
+}
+
+pub fn pattern_at(bytes: [u8], p: PatternLayout, r: i64) -> Pattern {
+    let at = p.rows + (r * 11 * 4)
+    let op_w = word(bytes, at)
+    Pattern {
+        op: op_w.to_u32()
+        literal: op_w != 4294967295
+        flags: word(bytes, at + 4).to_u8()
+        failure: word(bytes, at + 8).to_u8()
+        captures: word(bytes, at + 12).to_u32()
+        repeats: word(bytes, at + 16).to_u32()
+        start: word(bytes, at + 20).to_u32()
+        instructions: word(bytes, at + 24).to_u32()
+        members: word(bytes, at + 28).to_u32()
+        names: word(bytes, at + 32).to_u32()
+        units: word(bytes, at + 36).to_u32()
+        unit_count: word(bytes, at + 40).to_u32()
+    }
+}
+
+pub fn pattern_op(bytes: [u8], p: PatternLayout, i: i64) -> PatternOp {
+    let at = p.ops + (i * 20)
+    let head = word(bytes, at)
+    PatternOp {
+        kind: (head & 255).to_u8()
+        flags: ((head >> 8) & 255).to_u8()
+        a: word(bytes, at + 4).to_u32()
+        b: word(bytes, at + 8).to_u32()
+        c: word(bytes, at + 12).to_u32()
+        d: word(bytes, at + 16).to_u32()
+    }
+}

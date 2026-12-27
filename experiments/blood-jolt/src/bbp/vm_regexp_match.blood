@@ -1,0 +1,984 @@
+namespace bbp.vm.regexp_match
+
+pub const MATCH_NONE: i64 = 0
+pub const MATCH_MATCHED: i64 = 1
+pub const MATCH_LIMIT: i64 = 2
+pub const MATCH_INVALID: i64 = 4
+pub const CHOICE_CHOICE: u8 = 0
+pub const CHOICE_POSITIVE: u8 = 1
+pub const CHOICE_NEGATIVE: u8 = 2
+
+@derive(Copy, Eq)
+pub struct Choice {
+    pub pc: u32
+    pub pos: u32
+    pub trail: u32
+    pub kind: u8
+}
+
+@derive(Copy, Eq)
+pub struct Undo {
+    pub index: u32
+    pub repeat: bool
+    pub a: i64
+    pub b: i64
+}
+
+pub struct Matcher {
+    pub caps: Vec<i64>
+    pub reps: Vec<i64>
+    pub trail: Vec<Undo>
+    pub stack: Vec<Choice>
+    pub used: i64
+    pub allowance: i64
+}
+
+pub fn max_match_steps() -> i64 {
+    1000000
+}
+
+pub fn Matcher.with_allowance(allowance: i64) -> Matcher {
+    Matcher { caps: [], reps: [], trail: [], stack: [], used: 0, allowance }
+}
+
+@inline(always)
+priv fn trail_surrogate(c: i64) -> bool {
+    c >= 56320 && c <= 57343
+}
+
+@inline(always)
+priv fn lead_surrogate(c: i64) -> bool {
+    c >= 55296 && c <= 56319
+}
+
+@inline(always)
+pub fn spend(mut m: Matcher, n: i64) -> bool {
+    m.used = m.used.wrapping_add(n)
+    m.used <= m.allowance
+}
+
+@inline(always)
+priv fn line_terminator(c: i64) -> bool {
+    c == 10 || c == 13 || c == 8232 || c == 8233
+}
+
+@inline(always)
+priv fn word_unit(c: i64, folded: bool) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122) || (folded && (c == 383 || c == 8490))
+}
+
+priv fn space_char(c: i64) -> bool {
+    line_terminator(c) || c == 9 || c == 11 || c == 12 || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+pub fn class_escape(escape: i64, c: i64, folded: bool) -> bool {
+    match escape {
+        0 => c >= 48 && c <= 57
+        1 => !(c >= 48 && c <= 57)
+        2 => word_unit(c, folded)
+        3 => !word_unit(c, folded)
+        4 => space_char(c)
+        _ => !space_char(c)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn character_u16(input: [u16], i: i64, unicode: bool) -> (i64, i64) {
+    let iu = i.to_u64()
+    let c = input[iu].to_i64()
+    if unicode && lead_surrogate(c) && iu + 1 < input.len() {
+        let d = input[iu + 1].to_i64()
+        if trail_surrogate(d) {
+            return (((65536 + ((c - 55296) << 10)) + d) - 56320, 2)
+        }
+    }
+    (c, 1)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn previous_character_u16(input: [u16], i: i64, unicode: bool) -> (i64, i64) {
+    let iu = i.to_u64()
+    let c = input[iu - 1].to_i64()
+    if unicode && trail_surrogate(c) && i >= 2 {
+        let d = input[iu - 2].to_i64()
+        if lead_surrogate(d) {
+            return (((65536 + ((d - 55296) << 10)) + c) - 56320, 2)
+        }
+    }
+    (c, 1)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn character_u8(input: [u8], i: i64, unicode: bool) -> (i64, i64) {
+    let iu = i.to_u64()
+    let c = input[iu].to_i64()
+    if unicode && lead_surrogate(c) && iu + 1 < input.len() {
+        let d = input[iu + 1].to_i64()
+        if trail_surrogate(d) {
+            return (((65536 + ((c - 55296) << 10)) + d) - 56320, 2)
+        }
+    }
+    (c, 1)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn previous_character_u8(input: [u8], i: i64, unicode: bool) -> (i64, i64) {
+    let iu = i.to_u64()
+    let c = input[iu - 1].to_i64()
+    if unicode && trail_surrogate(c) && i >= 2 {
+        let d = input[iu - 2].to_i64()
+        if lead_surrogate(d) {
+            return (((65536 + ((d - 55296) << 10)) + c) - 56320, 2)
+        }
+    }
+    (c, 1)
+}
+
+@inline(always)
+priv fn class_match(mut m: Matcher, ops: [bbp.vm.program.PatternOp], op: bbp.vm.program.PatternOp, c: i64, unicode: bool) -> i64 {
+    let ignore_case = (op.flags & 1) != 0
+    let first = op.a.to_u64()
+    let count = op.b.to_u64()
+    let found = false
+    for idx in 0..count {
+        if !spend(mut m, 1) {
+            return 2
+        }
+        let member = ops[first + idx]
+        let mk = member.kind.to_i64()
+        found = if mk == 17 {
+            if ignore_case {
+                bbp.vm.regexp_case.in_range(c, member.a.to_i64(), member.b.to_i64(), unicode)
+            } else {
+                c >= member.a.to_i64() && c <= member.b.to_i64()
+            }
+        } else {
+            class_escape(member.a.to_i64(), c, ignore_case && unicode)
+        }
+        if found {
+            break
+        }
+    }
+    if found != ((op.flags & 8) != 0) { 1 } else { 0 }
+}
+
+pub fn save(mut m: Matcher, pc: i64, pos: i64, kind: u8) -> bool {
+    if !spend(mut m, 1) {
+        return false
+    }
+    m.stack.push(Choice { pc: pc.to_u32(), pos: pos.to_u32(), trail: m.trail.len().to_u32(), kind })
+    true
+}
+
+priv fn set_group(mut m: Matcher, g: i64, start: i64, end: i64) -> bool {
+    if !spend(mut m, 1) {
+        return false
+    }
+    let idx = (2 * g).to_u64()
+    m.trail.push(Undo { index: g.to_u32(), repeat: false, a: m.caps[idx], b: m.caps[idx + 1] })
+    m.caps[idx] = start
+    m.caps[idx + 1] = end
+    true
+}
+
+priv fn set_repeat(mut m: Matcher, r: i64, count: i64, start: i64) -> bool {
+    if !spend(mut m, 1) {
+        return false
+    }
+    let idx = (2 * r).to_u64()
+    m.trail.push(Undo { index: r.to_u32(), repeat: true, a: m.reps[idx], b: m.reps[idx + 1] })
+    m.reps[idx] = count
+    m.reps[idx + 1] = start
+    true
+}
+
+priv fn rewind(mut m: Matcher, to: i64) -> bool {
+    let target = to.to_u64()
+    while m.trail.len() > target {
+        if !spend(mut m, 1) {
+            return false
+        }
+        let u = m.trail.pop() catch { std.NotFound { .. } => return false }
+        let idx = (2 * u.index.to_i64()).to_u64()
+        if u.repeat {
+            m.reps[idx] = u.a
+            m.reps[idx + 1] = u.b
+        } else {
+            m.caps[idx] = u.a
+            m.caps[idx + 1] = u.b
+        }
+    }
+    true
+}
+
+priv fn reverse_read_u16(mut m: Matcher, ops: [bbp.vm.program.PatternOp], op: bbp.vm.program.PatternOp, input: [u16], pos: i64, unicode: bool) -> (i64, i64) {
+    let kind = op.kind.to_i64()
+    let ok = true
+    let here = pos
+    match kind {
+        21 | 22 | 23 => {
+            ok = false
+            if here > 0 {
+                let (c, w) = previous_character_u16(input, here, unicode)
+                if kind == 21 {
+                    ok = c == op.a.to_i64() || ((op.flags & 1) != 0 && bbp.vm.regexp_case.canonical(c, unicode) == bbp.vm.regexp_case.canonical(op.a.to_i64(), unicode))
+                } else if kind == 22 {
+                    ok = (op.flags & 4) != 0 || !line_terminator(c)
+                } else {
+                    let result = class_match(mut m, ops, op, c, unicode)
+                    if result == 2 {
+                        return (result, pos)
+                    }
+                    ok = result == 1
+                }
+                if ok {
+                    here -= w
+                }
+            }
+        }
+        25 => {
+            let g = op.a.to_i64()
+            let end = m.caps[(2 * g).to_u64()]
+            if end < here {
+                return (4, pos)
+            }
+            if !set_group(mut m, g, here, end) {
+                return (2, pos)
+            }
+        }
+        24 => {
+            let ignore_case = (op.flags & 1) != 0
+            let first = op.a.to_u64()
+            let count = op.b.to_u64()
+            let start: i64 = -1
+            let end: i64 = -1
+            for idx in 0..count {
+                if !spend(mut m, 1) {
+                    return (2, pos)
+                }
+                let g = ops[first + idx].a.to_u64()
+                if m.caps[2 * g] >= 0 {
+                    start = m.caps[2 * g]
+                    end = m.caps[2 * g + 1]
+                    break
+                }
+            }
+            let i = end
+            while i > start {
+                if !spend(mut m, 1) {
+                    return (2, pos)
+                }
+                if here == 0 {
+                    ok = false
+                    break
+                }
+                let (expected, width) = previous_character_u16(input, i, unicode)
+                let (actual, actual_width) = previous_character_u16(input, here, unicode)
+                if actual != expected && (!ignore_case || bbp.vm.regexp_case.canonical(actual, unicode) != bbp.vm.regexp_case.canonical(expected, unicode)) {
+                    ok = false
+                    break
+                }
+                here -= actual_width
+                i -= width
+            }
+        }
+        _ => return (4, pos)
+    }
+    (if ok { 1 } else { 0 }, here)
+}
+
+priv fn advance_index_u16(input: [u16], i: i64, unicode: bool) -> i64 {
+    if i >= input.len().to_i64() {
+        return i + 1
+    }
+    let (_, w) = character_u16(input, i, unicode)
+    i + w
+}
+
+priv fn reverse_read_u8(mut m: Matcher, ops: [bbp.vm.program.PatternOp], op: bbp.vm.program.PatternOp, input: [u8], pos: i64, unicode: bool) -> (i64, i64) {
+    let kind = op.kind.to_i64()
+    let ok = true
+    let here = pos
+    match kind {
+        21 | 22 | 23 => {
+            ok = false
+            if here > 0 {
+                let (c, w) = previous_character_u8(input, here, unicode)
+                if kind == 21 {
+                    ok = c == op.a.to_i64() || ((op.flags & 1) != 0 && bbp.vm.regexp_case.canonical(c, unicode) == bbp.vm.regexp_case.canonical(op.a.to_i64(), unicode))
+                } else if kind == 22 {
+                    ok = (op.flags & 4) != 0 || !line_terminator(c)
+                } else {
+                    let result = class_match(mut m, ops, op, c, unicode)
+                    if result == 2 {
+                        return (result, pos)
+                    }
+                    ok = result == 1
+                }
+                if ok {
+                    here -= w
+                }
+            }
+        }
+        25 => {
+            let g = op.a.to_i64()
+            let end = m.caps[(2 * g).to_u64()]
+            if end < here {
+                return (4, pos)
+            }
+            if !set_group(mut m, g, here, end) {
+                return (2, pos)
+            }
+        }
+        24 => {
+            let ignore_case = (op.flags & 1) != 0
+            let first = op.a.to_u64()
+            let count = op.b.to_u64()
+            let start: i64 = -1
+            let end: i64 = -1
+            for idx in 0..count {
+                if !spend(mut m, 1) {
+                    return (2, pos)
+                }
+                let g = ops[first + idx].a.to_u64()
+                if m.caps[2 * g] >= 0 {
+                    start = m.caps[2 * g]
+                    end = m.caps[2 * g + 1]
+                    break
+                }
+            }
+            let i = end
+            while i > start {
+                if !spend(mut m, 1) {
+                    return (2, pos)
+                }
+                if here == 0 {
+                    ok = false
+                    break
+                }
+                let (expected, width) = previous_character_u8(input, i, unicode)
+                let (actual, actual_width) = previous_character_u8(input, here, unicode)
+                if actual != expected && (!ignore_case || bbp.vm.regexp_case.canonical(actual, unicode) != bbp.vm.regexp_case.canonical(expected, unicode)) {
+                    ok = false
+                    break
+                }
+                here -= actual_width
+                i -= width
+            }
+        }
+        _ => return (4, pos)
+    }
+    (if ok { 1 } else { 0 }, here)
+}
+
+priv fn advance_index_u8(input: [u8], i: i64, unicode: bool) -> i64 {
+    if i >= input.len().to_i64() {
+        return i + 1
+    }
+    let (_, w) = character_u8(input, i, unicode)
+    i + w
+}
+
+pub fn search_u16(mut m: Matcher, ops: [bbp.vm.program.PatternOp], p: bbp.vm.program.Pattern, input: [u16], from: i64) -> i64 {
+    let unicode = (p.flags & 96) != 0
+    let sticky = (p.flags & 128) != 0
+    let len = input.len().to_i64()
+    m.used = 0
+    if from > len {
+        return 0
+    }
+    let index = from
+    if unicode && index > 0 && index < len && trail_surrogate(input[index.to_u64()].to_i64()) && lead_surrogate(input[(index - 1).to_u64()].to_i64()) {
+        index -= 1
+    }
+    let groups = p.captures.to_i64()
+    let slots = p.repeats.to_i64()
+    if !spend(mut m, groups) || !spend(mut m, slots) {
+        return 2
+    }
+    let cap_n = (2 * groups).to_u64()
+    m.caps.clear()
+    m.caps.reserve(cap_n)
+    for _ in 0..cap_n {
+        m.caps.push(-1)
+    }
+    let rep_n = (2 * slots).to_u64()
+    m.reps.clear()
+    m.reps.reserve(rep_n)
+    for _ in 0..rep_n {
+        m.reps.push(0)
+    }
+    m.trail.clear()
+    m.stack.clear()
+    loop {
+        if !spend(mut m, 1) {
+            return 2
+        }
+        let pc: i64 = 0
+        let pos = index
+        let matched = false
+        loop {
+            if !spend(mut m, 1) {
+                return 2
+            }
+            let op = ops[pc.to_u64()]
+            let kind = op.kind.to_i64()
+            pc += 1
+            let ok = true
+            match kind {
+                0 => {
+                    let ignore_case = (op.flags & 1) != 0
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u16(input, pos, unicode)
+                        if c == op.a.to_i64() || (ignore_case && bbp.vm.regexp_case.canonical(c, unicode) == bbp.vm.regexp_case.canonical(op.a.to_i64(), unicode)) {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                1 => {
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u16(input, pos, unicode)
+                        if (op.flags & 4) != 0 || !line_terminator(c) {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                2 => {
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u16(input, pos, unicode)
+                        let result = class_match(mut m, ops, op, c, unicode)
+                        if result == 2 {
+                            return result
+                        }
+                        if result == 1 {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                26 | 27 => {
+                    let (result, next) = bbp.vm.regexp_set_match.set_match_u16(mut m, ops, op, input, pos, pc)
+                    if result == 2 {
+                        return result
+                    }
+                    ok = result == 1
+                    pos = next
+                }
+                3 => {
+                    let a = op.a.to_i64()
+                    let folded = (op.flags & 1) != 0 && unicode
+                    let previous: i64 = if pos > 0 { input[(pos - 1).to_u64()].to_i64() } else { -1 }
+                    let next: i64 = if pos < len { input[pos.to_u64()].to_i64() } else { -1 }
+                    let multiline = (op.flags & 2) != 0
+                    ok = match a {
+                        0 => pos == 0 || (multiline && line_terminator(previous))
+                        1 => pos == len || (multiline && line_terminator(next))
+                        2 => word_unit(previous, folded) != word_unit(next, folded)
+                        _ => word_unit(previous, folded) == word_unit(next, folded)
+                    }
+                }
+                4 => {
+                    let ignore_case = (op.flags & 1) != 0
+                    let first = op.a.to_u64()
+                    let count = op.b.to_u64()
+                    let start: i64 = -1
+                    let end: i64 = -1
+                    for idx in 0..count {
+                        if !spend(mut m, 1) {
+                            return 2
+                        }
+                        let g = ops[first + idx].a.to_u64()
+                        if m.caps[2 * g] >= 0 {
+                            start = m.caps[2 * g]
+                            end = m.caps[2 * g + 1]
+                            break
+                        }
+                    }
+                    let i = start
+                    while i < end {
+                        if !spend(mut m, 1) {
+                            return 2
+                        }
+                        let (expected, width) = character_u16(input, i, unicode)
+                        if pos >= len {
+                            ok = false
+                            break
+                        }
+                        let (actual, actual_width) = character_u16(input, pos, unicode)
+                        if actual != expected && (!ignore_case || bbp.vm.regexp_case.canonical(actual, unicode) != bbp.vm.regexp_case.canonical(expected, unicode)) {
+                            ok = false
+                            break
+                        }
+                        pos += actual_width
+                        i += width
+                    }
+                }
+                5 => {
+                    if !set_group(mut m, op.a.to_i64(), pos, pos) {
+                        return 2
+                    }
+                }
+                6 => {
+                    let g = op.a.to_i64()
+                    let gs = m.caps[(2 * g).to_u64()]
+                    if gs < 0 || gs > pos {
+                        return 4
+                    }
+                    if !set_group(mut m, g, gs, pos) {
+                        return 2
+                    }
+                }
+                7 => {
+                    let last = op.b.to_i64()
+                    let g = op.a.to_i64()
+                    while g <= last {
+                        if !set_group(mut m, g, -1, -1) {
+                            return 2
+                        }
+                        g += 1
+                    }
+                }
+                8 => {
+                    if !save(mut m, op.a.to_i64(), pos, 0) {
+                        return 2
+                    }
+                }
+                9 => {
+                    pc = op.a.to_i64()
+                }
+                10 => {
+                    if !set_repeat(mut m, op.a.to_i64(), 0, 0) {
+                        return 2
+                    }
+                }
+                11 => {
+                    let slot = op.a.to_i64()
+                    let count = m.reps[(2 * slot).to_u64()]
+                    if op.c != 4294967295 && count >= op.c.to_i64() {
+                        pc = op.d.to_i64()
+                    } else if count < op.b.to_i64() {
+                    } else if (op.flags & 16) != 0 {
+                        if !save(mut m, op.d.to_i64(), pos, 0) {
+                            return 2
+                        }
+                    } else {
+                        if !save(mut m, pc, pos, 0) {
+                            return 2
+                        }
+                        pc = op.d.to_i64()
+                    }
+                }
+                12 => {
+                    let slot = op.a.to_i64()
+                    let count = m.reps[(2 * slot).to_u64()]
+                    if !set_repeat(mut m, slot, count, pos) {
+                        return 2
+                    }
+                }
+                13 => {
+                    let slot = op.a.to_i64()
+                    let ru = (2 * slot).to_u64()
+                    let count = m.reps[ru]
+                    let rstart = m.reps[ru + 1]
+                    if count >= op.b.to_i64() && rstart == pos {
+                        ok = false
+                    } else {
+                        if !set_repeat(mut m, slot, count + 1, rstart) {
+                            return 2
+                        }
+                        pc = op.c.to_i64()
+                    }
+                }
+                14 => {
+                    if !save(mut m, op.a.to_i64(), pos, if (op.flags & 32) != 0 { 2 } else { 1 }) {
+                        return 2
+                    }
+                }
+                15 => loop {
+                    if !spend(mut m, 1) {
+                        return 2
+                    }
+                    let f = m.stack.pop() catch { std.NotFound { .. } => return 4 }
+                    if f.kind == 0 {
+                        continue
+                    }
+                    pc = f.pc.to_i64()
+                    pos = f.pos.to_i64()
+                    if f.kind == 2 {
+                        if !rewind(mut m, f.trail.to_i64()) {
+                            return 2
+                        }
+                        ok = false
+                    }
+                    break
+                }
+                16 => {
+                    if pos < index {
+                        return 4
+                    }
+                    matched = true
+                }
+                _ => {
+                    let (result, next) = reverse_read_u16(mut m, ops, op, input, pos, unicode)
+                    if result == 2 || result == 4 {
+                        return result
+                    }
+                    ok = result == 1
+                    pos = next
+                }
+            }
+            if matched {
+                break
+            }
+            if ok {
+                continue
+            }
+            let resumed = false
+            while m.stack.len() > 0 {
+                if !spend(mut m, 1) {
+                    return 2
+                }
+                let f = m.stack.pop() catch { std.NotFound { .. } => break }
+                if !rewind(mut m, f.trail.to_i64()) {
+                    return 2
+                }
+                pc = f.pc.to_i64()
+                pos = f.pos.to_i64()
+                if f.kind != 1 {
+                    resumed = true
+                    break
+                }
+            }
+            if !resumed {
+                break
+            }
+        }
+        if matched {
+            if !spend(mut m, groups) {
+                return 2
+            }
+            if (p.flags & 1) != 0 && !spend(mut m, groups * 5) {
+                return 2
+            }
+            m.caps[0] = index
+            m.caps[1] = pos
+            return 1
+        }
+        if !rewind(mut m, 0) {
+            return 2
+        }
+        if sticky || index == len {
+            return 0
+        }
+        index = advance_index_u16(input, index, unicode)
+    }
+}
+
+pub fn search_u8(mut m: Matcher, ops: [bbp.vm.program.PatternOp], p: bbp.vm.program.Pattern, input: [u8], from: i64) -> i64 {
+    let unicode = (p.flags & 96) != 0
+    let sticky = (p.flags & 128) != 0
+    let len = input.len().to_i64()
+    m.used = 0
+    if from > len {
+        return 0
+    }
+    let index = from
+    if unicode && index > 0 && index < len && trail_surrogate(input[index.to_u64()].to_i64()) && lead_surrogate(input[(index - 1).to_u64()].to_i64()) {
+        index -= 1
+    }
+    let groups = p.captures.to_i64()
+    let slots = p.repeats.to_i64()
+    if !spend(mut m, groups) || !spend(mut m, slots) {
+        return 2
+    }
+    let cap_n = (2 * groups).to_u64()
+    m.caps.clear()
+    m.caps.reserve(cap_n)
+    for _ in 0..cap_n {
+        m.caps.push(-1)
+    }
+    let rep_n = (2 * slots).to_u64()
+    m.reps.clear()
+    m.reps.reserve(rep_n)
+    for _ in 0..rep_n {
+        m.reps.push(0)
+    }
+    m.trail.clear()
+    m.stack.clear()
+    loop {
+        if !spend(mut m, 1) {
+            return 2
+        }
+        let pc: i64 = 0
+        let pos = index
+        let matched = false
+        loop {
+            if !spend(mut m, 1) {
+                return 2
+            }
+            let op = ops[pc.to_u64()]
+            let kind = op.kind.to_i64()
+            pc += 1
+            let ok = true
+            match kind {
+                0 => {
+                    let ignore_case = (op.flags & 1) != 0
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u8(input, pos, unicode)
+                        if c == op.a.to_i64() || (ignore_case && bbp.vm.regexp_case.canonical(c, unicode) == bbp.vm.regexp_case.canonical(op.a.to_i64(), unicode)) {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                1 => {
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u8(input, pos, unicode)
+                        if (op.flags & 4) != 0 || !line_terminator(c) {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                2 => {
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u8(input, pos, unicode)
+                        let result = class_match(mut m, ops, op, c, unicode)
+                        if result == 2 {
+                            return result
+                        }
+                        if result == 1 {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                26 | 27 => {
+                    let (result, next) = bbp.vm.regexp_set_match.set_match_u8(mut m, ops, op, input, pos, pc)
+                    if result == 2 {
+                        return result
+                    }
+                    ok = result == 1
+                    pos = next
+                }
+                3 => {
+                    let a = op.a.to_i64()
+                    let folded = (op.flags & 1) != 0 && unicode
+                    let previous: i64 = if pos > 0 { input[(pos - 1).to_u64()].to_i64() } else { -1 }
+                    let next: i64 = if pos < len { input[pos.to_u64()].to_i64() } else { -1 }
+                    let multiline = (op.flags & 2) != 0
+                    ok = match a {
+                        0 => pos == 0 || (multiline && line_terminator(previous))
+                        1 => pos == len || (multiline && line_terminator(next))
+                        2 => word_unit(previous, folded) != word_unit(next, folded)
+                        _ => word_unit(previous, folded) == word_unit(next, folded)
+                    }
+                }
+                4 => {
+                    let ignore_case = (op.flags & 1) != 0
+                    let first = op.a.to_u64()
+                    let count = op.b.to_u64()
+                    let start: i64 = -1
+                    let end: i64 = -1
+                    for idx in 0..count {
+                        if !spend(mut m, 1) {
+                            return 2
+                        }
+                        let g = ops[first + idx].a.to_u64()
+                        if m.caps[2 * g] >= 0 {
+                            start = m.caps[2 * g]
+                            end = m.caps[2 * g + 1]
+                            break
+                        }
+                    }
+                    let i = start
+                    while i < end {
+                        if !spend(mut m, 1) {
+                            return 2
+                        }
+                        let (expected, width) = character_u8(input, i, unicode)
+                        if pos >= len {
+                            ok = false
+                            break
+                        }
+                        let (actual, actual_width) = character_u8(input, pos, unicode)
+                        if actual != expected && (!ignore_case || bbp.vm.regexp_case.canonical(actual, unicode) != bbp.vm.regexp_case.canonical(expected, unicode)) {
+                            ok = false
+                            break
+                        }
+                        pos += actual_width
+                        i += width
+                    }
+                }
+                5 => {
+                    if !set_group(mut m, op.a.to_i64(), pos, pos) {
+                        return 2
+                    }
+                }
+                6 => {
+                    let g = op.a.to_i64()
+                    let gs = m.caps[(2 * g).to_u64()]
+                    if gs < 0 || gs > pos {
+                        return 4
+                    }
+                    if !set_group(mut m, g, gs, pos) {
+                        return 2
+                    }
+                }
+                7 => {
+                    let last = op.b.to_i64()
+                    let g = op.a.to_i64()
+                    while g <= last {
+                        if !set_group(mut m, g, -1, -1) {
+                            return 2
+                        }
+                        g += 1
+                    }
+                }
+                8 => {
+                    if !save(mut m, op.a.to_i64(), pos, 0) {
+                        return 2
+                    }
+                }
+                9 => {
+                    pc = op.a.to_i64()
+                }
+                10 => {
+                    if !set_repeat(mut m, op.a.to_i64(), 0, 0) {
+                        return 2
+                    }
+                }
+                11 => {
+                    let slot = op.a.to_i64()
+                    let count = m.reps[(2 * slot).to_u64()]
+                    if op.c != 4294967295 && count >= op.c.to_i64() {
+                        pc = op.d.to_i64()
+                    } else if count < op.b.to_i64() {
+                    } else if (op.flags & 16) != 0 {
+                        if !save(mut m, op.d.to_i64(), pos, 0) {
+                            return 2
+                        }
+                    } else {
+                        if !save(mut m, pc, pos, 0) {
+                            return 2
+                        }
+                        pc = op.d.to_i64()
+                    }
+                }
+                12 => {
+                    let slot = op.a.to_i64()
+                    let count = m.reps[(2 * slot).to_u64()]
+                    if !set_repeat(mut m, slot, count, pos) {
+                        return 2
+                    }
+                }
+                13 => {
+                    let slot = op.a.to_i64()
+                    let ru = (2 * slot).to_u64()
+                    let count = m.reps[ru]
+                    let rstart = m.reps[ru + 1]
+                    if count >= op.b.to_i64() && rstart == pos {
+                        ok = false
+                    } else {
+                        if !set_repeat(mut m, slot, count + 1, rstart) {
+                            return 2
+                        }
+                        pc = op.c.to_i64()
+                    }
+                }
+                14 => {
+                    if !save(mut m, op.a.to_i64(), pos, if (op.flags & 32) != 0 { 2 } else { 1 }) {
+                        return 2
+                    }
+                }
+                15 => loop {
+                    if !spend(mut m, 1) {
+                        return 2
+                    }
+                    let f = m.stack.pop() catch { std.NotFound { .. } => return 4 }
+                    if f.kind == 0 {
+                        continue
+                    }
+                    pc = f.pc.to_i64()
+                    pos = f.pos.to_i64()
+                    if f.kind == 2 {
+                        if !rewind(mut m, f.trail.to_i64()) {
+                            return 2
+                        }
+                        ok = false
+                    }
+                    break
+                }
+                16 => {
+                    if pos < index {
+                        return 4
+                    }
+                    matched = true
+                }
+                _ => {
+                    let (result, next) = reverse_read_u8(mut m, ops, op, input, pos, unicode)
+                    if result == 2 || result == 4 {
+                        return result
+                    }
+                    ok = result == 1
+                    pos = next
+                }
+            }
+            if matched {
+                break
+            }
+            if ok {
+                continue
+            }
+            let resumed = false
+            while m.stack.len() > 0 {
+                if !spend(mut m, 1) {
+                    return 2
+                }
+                let f = m.stack.pop() catch { std.NotFound { .. } => break }
+                if !rewind(mut m, f.trail.to_i64()) {
+                    return 2
+                }
+                pc = f.pc.to_i64()
+                pos = f.pos.to_i64()
+                if f.kind != 1 {
+                    resumed = true
+                    break
+                }
+            }
+            if !resumed {
+                break
+            }
+        }
+        if matched {
+            if !spend(mut m, groups) {
+                return 2
+            }
+            if (p.flags & 1) != 0 && !spend(mut m, groups * 5) {
+                return 2
+            }
+            m.caps[0] = index
+            m.caps[1] = pos
+            return 1
+        }
+        if !rewind(mut m, 0) {
+            return 2
+        }
+        if sticky || index == len {
+            return 0
+        }
+        index = advance_index_u8(input, index, unicode)
+    }
+}

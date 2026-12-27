@@ -1,0 +1,76 @@
+namespace bbp.host.sys
+
+pub shareable extern service BbpHostSys {
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap";
+    fn madvise(addr: u64, len: u64, advice: i32) -> i32 = "madvise";
+    fn mprotect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect";
+    fn sysconf(name: i32) -> i64 = "sysconf";
+    fn jit_write_protect(enabled: i32) = "pthread_jit_write_protect_np";
+    fn icache_invalidate(start: u64, len: u64) = "sys_icache_invalidate";
+    fn pthread_self() -> u64 = "pthread_self";
+    fn pthread_get_stackaddr_np(t: u64) -> u64 = "pthread_get_stackaddr_np";
+    fn pthread_get_stacksize_np(t: u64) -> u64 = "pthread_get_stacksize_np";
+    fn dyld_get_image_header(index: u32) -> u64 = "_dyld_get_image_header";
+    fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy";
+    @indirect fn call_ii_i(fp: u64, a: i64, b: i64) -> i64;
+    @indirect fn call_i_i(fp: u64, a: i64) -> i64;
+    @indirect fn call_enter(fp: u64, data: u64, limit: i64) -> i64;
+    @indirect fn call_jit(fp: u64, bank: u64, nodes: u64, values: u64, constants: u64, node_count: i64, value_count: i64) -> i64;
+}
+
+pub const PROT_READ: i32 = 1
+pub const PROT_WRITE: i32 = 2
+pub const PROT_EXEC: i32 = 4
+pub const MAP_PRIVATE: i32 = 2
+pub const MAP_JIT: i32 = 0x0800
+pub const MAP_FAILED: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn map_anon_flag() -> i32 {
+    if std.os.target() is .MacOs { 0x1000 } else { 0x20 }
+}
+
+pub fn madv_release_advice() -> i32 {
+    // macOS MADV_FREE_REUSABLE = 7, Linux MADV_DONTNEED = 4
+    if std.os.target() is .MacOs { 7 } else { 4 }
+}
+
+pub fn sc_pagesize() -> i32 {
+    // macOS _SC_PAGESIZE = 29, Linux _SC_PAGESIZE = 30
+    if std.os.target() is .MacOs { 29 } else { 30 }
+}
+
+@overflow(wrap)
+pub fn read_macho_uuid() -> Option<[u8; 16]> needs { BbpHostSys, std.Unsafe } {
+    if !std.os.macos() {
+        return .None
+    }
+    let hdr = BbpHostSys.dyld_get_image_header(0)
+    if hdr == 0 {
+        return .None
+    }
+    let magic = std.ffi.Ptr.from_raw<u32>(hdr).read()
+    if magic != 0xfeedfacfu32 {
+        return .None
+    }
+    let ncmds_raw = std.ffi.Ptr.from_raw<u32>(hdr + 16).read().to_u64()
+    let sizeofcmds = std.ffi.Ptr.from_raw<u32>(hdr + 20).read().to_u64()
+    let ncmds = if ncmds_raw > 4096 { 4096 } else { ncmds_raw }
+    let end = 32 + sizeofcmds
+    let off: u64 = 32
+    for _ in 0..ncmds {
+        if off + 8 > end { break }
+        let cmd = std.ffi.Ptr.from_raw<u32>(hdr + off).read()
+        let cmdsize = std.ffi.Ptr.from_raw<u32>(hdr + off + 4).read().to_u64()
+        if cmdsize < 8 || off + cmdsize > end { break }
+        if cmd == 0x1bu32 && cmdsize >= 24 {
+            let uuid: [u8; 16] = [0u8; 16]
+            for b in 0..16 {
+                uuid[b] = std.ffi.Ptr.from_raw<u8>(hdr + off + 8 + b).read()
+            }
+            return .Some(uuid)
+        }
+        off += cmdsize
+    }
+    .None
+}

@@ -1,0 +1,204 @@
+namespace bbp.vm.bigint_core
+
+@overflow(wrap)
+priv fn i64_add(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+priv fn i64_sub(a: i64, b: i64) -> i64 { a - b }
+@overflow(wrap)
+priv fn i64_mul(a: i64, b: i64) -> i64 { a * b }
+@overflow(wrap)
+priv fn i64_shr(a: i64, b: i64) -> i64 { a >> (b & 63) }
+
+priv fn str_white_space(u: u16) -> bool {
+    (u >= 9 && u <= 13) || u == 32 || u == 160 || u == 5760
+        || (u >= 8192 && u <= 8202) || u == 8232 || u == 8233
+        || u == 8239 || u == 8287 || u == 12288 || u == 65279
+}
+
+pub fn parse_bigint_u16(units: [u16]) -> Option<bbp.vm.integer.BigInt> {
+    let first: i64 = 0
+    let end = units.len().to_i64()
+    while first < end && str_white_space(units[first.to_u64()]) {
+        first = i64_add(first, 1)
+    }
+    while first < end && str_white_space(units[i64_sub(end, 1).to_u64()]) {
+        end = i64_sub(end, 1)
+    }
+    let out = bbp.vm.integer.BigInt.zero()
+    if first == end {
+        return .Some(move out)
+    }
+    let initial = units[first.to_u64()]
+    let base: i64 = 10
+    if initial == 43 || initial == 45 {
+        first = i64_add(first, 1)
+    } else if initial == 48 && i64_sub(end, first) >= 2 {
+        let next = units[i64_add(first, 1).to_u64()]
+        base = if next == 120 || next == 88 {
+            16
+        } else if next == 111 || next == 79 {
+            8
+        } else if next == 98 || next == 66 {
+            2
+        } else {
+            10
+        }
+        if base != 10 {
+            first = i64_add(first, 2)
+        }
+    }
+    if first == end {
+        return .None
+    }
+    let digit: i64 = 0
+    let scale: i64 = 1
+    let max_scale = 2147483647 / base
+    let i = first
+    while i < end {
+        let c = units[i.to_u64()]
+        let d: i64 = if c >= 48 && c <= 57 {
+            (c - 48).to_i64()
+        } else if c >= 65 && c <= 70 {
+            (c - 65 + 10).to_i64()
+        } else if c >= 97 && c <= 102 {
+            (c - 97 + 10).to_i64()
+        } else {
+            16
+        }
+        if d >= base {
+            return .None
+        }
+        digit = i64_add(i64_mul(digit, base), d)
+        scale = i64_mul(scale, base)
+        if scale > max_scale || i == i64_sub(end, 1) {
+            bbp.vm.integer.append_digit(mut out, scale, digit)
+            scale = 1
+            digit = 0
+        }
+        i = i64_add(i, 1)
+    }
+    out.negative = initial == 45 && !out.d.is_empty()
+    .Some(move out)
+}
+
+pub fn format_bigint(x: bbp.vm.integer.BigInt, radix: i64) -> str {
+    let tmp = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.copy_from(mut tmp, x)
+    let out = std.bytes.Bytes.new()
+    bbp.vm.integer.format_digits(mut tmp, radix, mut out)
+    out.to_str() ?? "0"
+}
+
+pub fn bigint_to_f64(x: bbp.vm.integer.BigInt) -> f64 {
+    bbp.vm.integer.to_number(x)
+}
+
+pub fn bigint_as_int_n(width: i64, x: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
+    let out = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.narrow(mut out, x, width, false)
+    move out
+}
+
+pub fn bigint_as_uint_n(width: i64, x: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
+    let out = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.narrow(mut out, x, width, true)
+    move out
+}
+
+pub fn big_power(a: bbp.vm.integer.BigInt, power: i64) -> bbp.vm.integer.BigInt {
+    let result = bbp.vm.integer.BigInt.zero()
+    result.d.push(1)
+    let factor = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.copy_from(mut factor, a)
+    let n = power
+    while n > 0 {
+        if (n & 1) != 0 {
+            let product = bbp.vm.integer.BigInt.zero()
+            bbp.vm.integer.multiply(mut product, result, factor)
+            bbp.vm.integer.copy_from(mut result, product)
+        }
+        n = i64_shr(n, 1)
+        if n > 0 {
+            let square = bbp.vm.integer.BigInt.zero()
+            bbp.vm.integer.multiply(mut square, factor, factor)
+            bbp.vm.integer.copy_from(mut factor, square)
+        }
+    }
+    move result
+}
+
+pub fn bigint_binary(op: i64, a: bbp.vm.integer.BigInt, b: bbp.vm.integer.BigInt) -> Option<bbp.vm.integer.BigInt> {
+    let out = bbp.vm.integer.BigInt.zero()
+    if op == 7 || op == 73 || op == 8 {
+        bbp.vm.integer.add(mut out, a, b, op == 8)
+        return .Some(move out)
+    }
+    if op == 9 {
+        bbp.vm.integer.multiply(mut out, a, b)
+        return .Some(move out)
+    }
+    if op == 33 || op == 34 {
+        if b.d.is_empty() { return .None }
+        let rem = bbp.vm.integer.BigInt.zero()
+        bbp.vm.integer.divide(mut out, mut rem, a, b)
+        if op == 34 { return .Some(move rem) }
+        return .Some(move out)
+    }
+    if op == 66 || op == 67 {
+        let left = (op == 66) != b.negative
+        let max_bits: i64 = 1048576
+        let sh = bbp.vm.integer.count(b, i64_add(max_bits, 1))
+        bbp.vm.integer.shift(mut out, a, sh, left)
+        return .Some(move out)
+    }
+    if op == 70 {
+        if b.negative { return .None }
+        let width = bbp.vm.integer.bits(a)
+        let max_bits: i64 = 1048576
+        let power = bbp.vm.integer.count(b, i64_add(max_bits, 1))
+        if b.d.is_empty() {
+            out.d.push(1)
+            return .Some(move out)
+        }
+        if width == 1 {
+            out.d.push(1)
+            out.negative = a.negative && ((b.d[0] & 1) != 0)
+            return .Some(move out)
+        }
+        if width == 0 {
+            return .Some(move out)
+        }
+        if power > max_bits / i64_sub(width, 1) {
+            return .None
+        }
+        return .Some(big_power(a, power))
+    }
+    if op == 63 || op == 64 || op == 65 {
+        bbp.vm.integer.bitwise(mut out, a, b, op)
+        return .Some(move out)
+    }
+    .None
+}
+
+pub fn bigint_unary(op: i64, a: bbp.vm.integer.BigInt) -> bbp.vm.integer.BigInt {
+    if op == 112 {
+        let cp = bbp.vm.integer.BigInt.zero()
+        bbp.vm.integer.copy_from(mut cp, a)
+        return move cp
+    }
+    if op == 35 {
+        let cp = bbp.vm.integer.BigInt.zero()
+        bbp.vm.integer.copy_from(mut cp, a)
+        cp.negative = !cp.negative && !cp.d.is_empty()
+        return move cp
+    }
+    let out = bbp.vm.integer.BigInt.zero()
+    let one = bbp.vm.integer.BigInt.zero()
+    one.d.push(1)
+    if op == 69 {
+        bbp.vm.integer.bitwise(mut out, a, one, op)
+    } else {
+        bbp.vm.integer.add(mut out, a, one, op == 114)
+    }
+    move out
+}

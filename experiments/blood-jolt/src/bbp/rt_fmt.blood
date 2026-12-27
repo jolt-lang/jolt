@@ -1,0 +1,320 @@
+namespace bbp.rt.fmt
+
+/// Fixed-size bignum (1152-bit) for Burger-Dybvig shortest round-trip float digits.
+priv struct Big {
+    n: u64
+    d: [u32; 36]
+}
+
+priv fn big_zero() -> Big {
+    Big {
+        n: 0
+        d: [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
+    }
+}
+
+@overflow(wrap)
+priv fn big_set(mut big: Big, v: u64, sh: i32) {
+    let w = (sh >> 5).to_u64()
+    let b = (sh & 31).to_u64()
+    let lo = v << b
+    let hi: u64 = if b != 0 { v >> (64 - b) } else { 0 }
+    for i in 0..w {
+        big.d[i] = 0
+    }
+    big.d[w] = lo.to_u32()
+    big.d[w + 1] = (lo >> 32).to_u32()
+    big.d[w + 2] = hi.to_u32()
+    let n = w + 3
+    while n > 0 && big.d[n - 1] == 0 {
+        n -= 1
+    }
+    big.n = n
+}
+
+@overflow(wrap)
+priv fn big_mul(mut big: Big, m: u32) {
+    let c: u64 = 0
+    let m64 = m.to_u64()
+    for i in 0..big.n {
+        c += big.d[i].to_u64() * m64
+        big.d[i] = c.to_u32()
+        c >>= 32
+    }
+    if c != 0 {
+        big.d[big.n] = c.to_u32()
+        big.n += 1
+    }
+}
+
+priv fn big_mul_pow10(mut big: Big, k: i32) {
+    let rem = k
+    while rem >= 9 {
+        big_mul(mut big, 1_000_000_000)
+        rem -= 9
+    }
+    while rem > 0 {
+        big_mul(mut big, 10)
+        rem -= 1
+    }
+}
+
+priv fn big_cmp(a: Big, b: Big) -> i32 {
+    if a.n != b.n {
+        return if a.n < b.n { -1 } else { 1 }
+    }
+    let i = a.n
+    while i > 0 {
+        i -= 1
+        if a.d[i] != b.d[i] {
+            return if a.d[i] < b.d[i] { -1 } else { 1 }
+        }
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn big_add_into(mut t: Big, a: Big, b: Big) {
+    let n = if a.n > b.n { a.n } else { b.n }
+    let c: u64 = 0
+    for i in 0..n {
+        let av: u64 = if i < a.n { a.d[i].to_u64() } else { 0 }
+        let bv: u64 = if i < b.n { b.d[i].to_u64() } else { 0 }
+        c += av + bv
+        t.d[i] = c.to_u32()
+        c >>= 32
+    }
+    t.n = n
+    if c != 0 {
+        t.d[t.n] = c.to_u32()
+        t.n += 1
+    }
+}
+
+@overflow(wrap)
+priv fn big_sub(mut a: Big, b: Big) {
+    let borrow: u64 = 0
+    for i in 0..a.n {
+        let bv: u64 = if i < b.n { b.d[i].to_u64() } else { 0 }
+        let x = a.d[i].to_u64() - bv - borrow
+        a.d[i] = x.to_u32()
+        borrow = x >> 63
+    }
+    while a.n > 0 && a.d[a.n - 1] == 0 {
+        a.n -= 1
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FloatDigits {
+    pub len: u64
+    pub point: i32
+    pub buf: [u8; 20]
+}
+
+@overflow(wrap)
+pub fn float_digits(f: u64, e: i32, bits: u32, emin: i32) -> FloatDigits {
+    let r = big_zero()
+    let s = big_zero()
+    let mp = big_zero()
+    let mlo = big_zero()
+    let t = big_zero()
+    let dig: [u8; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    let even = (f & 1) == 0
+    let asym = f == (1u64 << (bits - 1).to_u64()) && e > emin
+    let asym_i: i32 = if asym { 1 } else { 0 }
+    let up: i32 = if e > 0 { e } else { 0 }
+    let lg: i32 = e - 1
+    let n: u64 = 0
+
+    big_set(mut r, f, up + 1 + asym_i)
+    big_set(mut s, 1, up - e + 1 + asym_i)
+    big_set(mut mp, 1, up + asym_i)
+    big_set(mut mlo, 1, up)
+
+    let g = f
+    while g != 0 {
+        lg += 1
+        g >>= 1
+    }
+    let k: i32 = if lg > 0 {
+        ((lg * 78913) >> 18) + 1
+    } else {
+        -((-lg * 78913) >> 18)
+    }
+    if k >= 0 {
+        big_mul_pow10(mut s, k)
+    } else {
+        big_mul_pow10(mut r, -k)
+        big_mul_pow10(mut mp, -k)
+        if asym {
+            big_mul_pow10(mut mlo, -k)
+        }
+    }
+    big_add_into(mut t, r, mp)
+    let c = big_cmp(t, s)
+    if (if even { c >= 0 } else { c > 0 }) {
+        big_mul(mut s, 10)
+        k += 1
+    }
+    loop {
+        let d: u8 = 0
+        big_mul(mut r, 10)
+        big_mul(mut mp, 10)
+        if asym {
+            big_mul(mut mlo, 10)
+        }
+        while big_cmp(r, s) >= 0 {
+            big_sub(mut r, s)
+            d += 1
+        }
+        let c_lo = if asym { big_cmp(r, mlo) } else { big_cmp(r, mp) }
+        let low = if even { c_lo <= 0 } else { c_lo < 0 }
+        big_add_into(mut t, r, mp)
+        let c_hi = big_cmp(t, s)
+        let high = if even { c_hi >= 0 } else { c_hi > 0 }
+        if !low && !high {
+            dig[n] = '0' + d
+            n += 1
+            continue
+        }
+        if low && high {
+            big_add_into(mut t, r, r)
+            let c_mid = big_cmp(t, s)
+            high = c_mid > 0 || (c_mid == 0 && (d & 1) != 0)
+        }
+        let extra: u8 = if high { 1 } else { 0 }
+        dig[n] = '0' + d + extra
+        n += 1
+        return FloatDigits { len: n, point: k, buf: dig }
+    }
+}
+
+/// Exact equivalent of `bbp_rt::fmt::f64_digits`.
+/// Appends digits into `out` and returns `(count, point)`.
+@overflow(wrap)
+pub fn f64_digits(x: f64, mut out: Vec<u8>) -> (i64, i64) {
+    if !x.is_finite() || x == 0.0 {
+        return (0, 0)
+    }
+    let b = x.to_bits()
+    let bexp = ((b >> 52) & 0x7ff).to_i32()
+    let frac = b & ((1u64 << 52) - 1)
+    let f = if bexp != 0 { frac | (1u64 << 52) } else { frac }
+    let e = (if bexp != 0 { bexp - 1 } else { 0 }) - 1074
+    let fd = float_digits(f, e, 53, -1074)
+    for i in 0..fd.len {
+        out.push(fd.buf[i])
+    }
+    (fd.len.to_i64(), fd.point.to_i64())
+}
+
+@overflow(wrap)
+priv fn fmt_float(mut out: std.bytes.Bytes, neg: bool, frac: u64, bexp: i32, bits: u32, emin: i32) {
+    if neg {
+        out.push_byte('-')
+    }
+    if frac == 0 && bexp == 0 {
+        out.push_str("0.0")
+        return
+    }
+    let f = if bexp != 0 { frac | (1u64 << (bits - 1).to_u64()) } else { frac }
+    let e = (if bexp != 0 { bexp - 1 } else { 0 }) + emin
+    let fd = float_digits(f, e, bits, emin)
+    let n = fd.len
+    let k = fd.point
+    let x = k - 1
+    let max_exp: i32 = if n.to_i32() > 15 { n.to_i32() } else { 15 }
+    if x < -4 || x >= max_exp {
+        out.push_byte(fd.buf[0])
+        if n > 1 {
+            out.push_byte('.')
+            for i in 1..n {
+                out.push_byte(fd.buf[i])
+            }
+        }
+        out.push_byte('e')
+        let ax: i32 = if x < 0 {
+            out.push_byte('-')
+            -x
+        } else {
+            out.push_byte('+')
+            x
+        }
+        if ax >= 100 {
+            out.push_byte('0' + (ax / 100).to_u8())
+        }
+        out.push_byte('0' + ((ax / 10) % 10).to_u8())
+        out.push_byte('0' + (ax % 10).to_u8())
+    } else if x < 0 {
+        out.push_str("0.")
+        let zeros = -1 - x
+        for _ in 0..zeros.to_u64() {
+            out.push_byte('0')
+        }
+        for i in 0..n {
+            out.push_byte(fd.buf[i])
+        }
+    } else {
+        let i: i32 = 0
+        while i.to_u64() < n || i <= x {
+            if i == x + 1 {
+                out.push_byte('.')
+            }
+            if i.to_u64() < n {
+                out.push_byte(fd.buf[i.to_u64()])
+            } else {
+                out.push_byte('0')
+            }
+            i += 1
+        }
+        if n.to_i32() <= x + 1 {
+            out.push_str(".0")
+        }
+    }
+}
+
+pub fn fmt_f64(mut out: std.bytes.Bytes, v: f64) {
+    if v.is_nan() {
+        out.push_str("nan")
+        return
+    }
+    if v.is_infinite() {
+        out.push_str(if v > 0.0 { "inf" } else { "-inf" })
+        return
+    }
+    let b = v.to_bits()
+    fmt_float(
+        mut out,
+        (b >> 63) != 0,
+        b & ((1u64 << 52) - 1),
+        ((b >> 52) & 0x7ff).to_i32(),
+        53,
+        -1074
+    )
+}
+
+pub fn fmt_f32(mut out: std.bytes.Bytes, v: f32) {
+    if v.is_nan() {
+        out.push_str("nan")
+        return
+    }
+    if v.is_infinite() {
+        out.push_str(if v > 0.0 { "inf" } else { "-inf" })
+        return
+    }
+    let b = v.to_bits().to_u64()
+    fmt_float(
+        mut out,
+        (b >> 31) != 0,
+        b & 0x7fffff,
+        ((b >> 23) & 0xff).to_i32(),
+        24,
+        -149
+    )
+}

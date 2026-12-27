@@ -1,0 +1,421 @@
+namespace jolt.tokenizer
+
+/// Half-open byte span `[start, end)` into the original UTF-8 source.
+@derive(Copy, Eq, Hash, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum LexError {
+    UnterminatedString
+    UnterminatedRegex
+    MissingCharacter
+    MissingDispatch
+    UnreadableForm
+}
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    OpenParen
+    CloseParen
+    OpenBracket
+    CloseBracket
+    OpenBrace
+    CloseBrace
+    Atom
+    String
+    Regex
+    Character
+    Comment
+    Quote
+    SyntaxQuote
+    Unquote
+    UnquoteSplicing
+    Deref
+    Metadata
+    SetStart
+    AnonymousFnStart
+    VarQuote
+    Discard
+    ReaderConditional
+    ReaderConditionalSplicing
+    NamespacedMap
+    AutoNamespacedMap
+    SymbolicValue
+    ReadEval
+    /// A bare `#` prefix, followed by a separate tag atom (e.g. `#js`).
+    Dispatch
+    ErrUnterminatedString
+    ErrUnterminatedRegex
+    ErrMissingCharacter
+    ErrMissingDispatch
+    ErrUnreadableForm
+}
+
+@inline(always)
+pub fn TokenKind.lex_error(k: TokenKind) -> Option<LexError> {
+    match k {
+        .ErrUnterminatedString => .Some(.UnterminatedString)
+        .ErrUnterminatedRegex => .Some(.UnterminatedRegex)
+        .ErrMissingCharacter => .Some(.MissingCharacter)
+        .ErrMissingDispatch => .Some(.MissingDispatch)
+        .ErrUnreadableForm => .Some(.UnreadableForm)
+        _ => .None
+    }
+}
+
+/// A kind and a half-open byte span into the original source; no text is owned.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: Span
+}
+
+pub const SPACE: u8 = 1
+pub const TERMINATING: u8 = 2
+pub const MACRO: u8 = 4
+
+// Lookup table for ASCII byte classes matching src/lib.rs:
+//   SPACE (1):       0x09..=0x0d, 0x1c..=0x20, ',' (0x2c)
+//   TERM|MACRO (6):  '"' '(' ')' ';' '[' '\\' ']' '^' '`' '{' '}' '~' '@'
+//   MACRO (4):       '#' '%' '\'' ':'
+pub const CLASSES: [u8; 256] = [
+    // 0x00..=0x0f
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0,
+    // 0x10..=0x1f
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+    // 0x20..=0x2f: ' '=1, '"'=6, '#'=4, '%'=4, '\''=4, '('=6, ')'=6, ','=1
+    1, 0, 6, 4, 0, 4, 0, 4, 6, 6, 0, 0, 1, 0, 0, 0,
+    // 0x30..=0x3f: ':'=4, ';'=6
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 6, 0, 0, 0, 0,
+    // 0x40..=0x4f: '@'=6
+    6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x50..=0x5f: '['=6, '\\'=6, ']'=6, '^'=6
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 6, 6, 6, 0,
+    // 0x60..=0x6f: '`'=6
+    6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x70..=0x7f: '{'=6, '}'=6, '~'=6
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 6, 6, 0,
+    // 0x80..=0xff
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+/// Decode one valid UTF-8 scalar at `pos < bytes.len()`, returning `(scalar, byte_len)`.
+@inline
+@overflow(wrap)
+pub fn decode_utf8(bytes: [u8], pos: u64) -> (u32, u64) {
+    let b0 = bytes[pos]
+    if b0 < 0x80 {
+        return (b0.to_u32(), 1)
+    }
+    if b0 < 0xe0 {
+        let b1 = bytes[pos + 1]
+        let cp = ((b0 & 0x1f).to_u32() << 6) | (b1 & 0x3f).to_u32()
+        return (cp, 2)
+    }
+    if b0 < 0xf0 {
+        let b1 = bytes[pos + 1]
+        let b2 = bytes[pos + 2]
+        let cp = ((b0 & 0x0f).to_u32() << 12)
+            | ((b1 & 0x3f).to_u32() << 6)
+            | (b2 & 0x3f).to_u32()
+        return (cp, 3)
+    }
+    let b1 = bytes[pos + 1]
+    let b2 = bytes[pos + 2]
+    let b3 = bytes[pos + 3]
+    let cp = ((b0 & 0x07).to_u32() << 18)
+        | ((b1 & 0x3f).to_u32() << 12)
+        | ((b2 & 0x3f).to_u32() << 6)
+        | (b3 & 0x3f).to_u32()
+    (cp, 4)
+}
+
+/// Non-ASCII Character.isWhitespace set used by JVM tools.reader (all 3-byte UTF-8).
+@cold
+@overflow(wrap)
+pub fn unicode_space(bytes: [u8], cursor: u64) -> bool {
+    if cursor + 3 > bytes.len() {
+        return false
+    }
+    let b0 = bytes[cursor]
+    if b0 == 0xe2 {
+        let b1 = bytes[cursor + 1]
+        let b2 = bytes[cursor + 2]
+        if b1 == 0x80 {
+            return (b2 >= 0x80 && b2 <= 0x86)
+                || (b2 >= 0x88 && b2 <= 0x8a)
+                || b2 == 0xa8
+                || b2 == 0xa9
+        }
+        return b1 == 0x81 && b2 == 0x9f
+    }
+    if b0 == 0xe1 {
+        return bytes[cursor + 1] == 0x9a && bytes[cursor + 2] == 0x80
+    }
+    if b0 == 0xe3 {
+        return bytes[cursor + 1] == 0x80 && bytes[cursor + 2] == 0x80
+    }
+    false
+}
+
+/// Cursor-only byte scanner borrowing UTF-8 source bytes at each step, with no
+/// reader or nesting state.
+@derive(Copy, Eq, Show)
+pub struct Tokenizer {
+    pub cursor: u64
+}
+
+pub fn Tokenizer.new() -> Tokenizer {
+    Tokenizer { cursor: 0 }
+}
+
+pub fn Tokenizer.at(cursor: u64) -> Tokenizer {
+    Tokenizer { cursor }
+}
+
+@cold
+priv fn digit_at_unicode(bytes: [u8], cursor: u64) -> bool {
+    let (cp, _) = decode_utf8(bytes, cursor)
+    jolt.char_classes.unicode_digit(cp)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn digit_at(bytes: [u8], cursor: u64) -> bool {
+    if cursor >= bytes.len() {
+        return false
+    }
+    let b = bytes[cursor]
+    if b >= '0' && b <= '9' {
+        return true
+    }
+    if b >= 0x80 {
+        return digit_at_unicode(bytes, cursor)
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn eat(mut t: Tokenizer, bytes: [u8], expected: u8) -> bool {
+    if t.cursor < bytes.len() && bytes[t.cursor] == expected {
+        t.cursor += 1
+        true
+    } else {
+        false
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scan_atom(mut t: Tokenizer, bytes: [u8], mask: u8) {
+    let n = bytes.len()
+    let i = t.cursor
+    while i < n {
+        let b = bytes[i]
+        if (CLASSES[b.to_u64()] & mask) != 0 {
+            break
+        }
+        if b >= 0x80 && unicode_space(bytes, i) {
+            break
+        }
+        i += 1
+    }
+    t.cursor = i
+}
+
+@overflow(wrap)
+priv fn scan_comment(mut t: Tokenizer, bytes: [u8]) -> TokenKind {
+    let n = bytes.len()
+    let i = t.cursor
+    if n - i >= 16 {
+        t.cursor = std.bytes.find_byte2(bytes, i, n, '\r', '\n')
+        return TokenKind.Comment
+    }
+    while i < n {
+        let b = bytes[i]
+        if b == '\r' || b == '\n' {
+            break
+        }
+        i += 1
+    }
+    t.cursor = i
+    TokenKind.Comment
+}
+
+@overflow(wrap)
+priv fn scan_quoted(mut t: Tokenizer, bytes: [u8], regex: bool) -> TokenKind {
+    let n = bytes.len()
+    let i = t.cursor
+    let fast_end = i + 16
+    if fast_end > n { fast_end = n }
+    while i < fast_end {
+        let b = bytes[i]
+        i += 1
+        if b == '"' {
+            t.cursor = i
+            return if regex { TokenKind.Regex } else { TokenKind.String }
+        }
+        if b == '\\' && i < n {
+            i += 1
+            if i > fast_end { fast_end = i }
+        }
+    }
+    while i < n {
+        let pos = std.bytes.find_byte2(bytes, i, n, '"', '\\')
+        if pos >= n {
+            i = n
+            break
+        }
+        let b = bytes[pos]
+        i = pos + 1
+        if b == '"' {
+            t.cursor = i
+            return if regex { TokenKind.Regex } else { TokenKind.String }
+        }
+        if i < n {
+            i += 1
+        }
+    }
+    t.cursor = i
+    if regex {
+        TokenKind.ErrUnterminatedRegex
+    } else {
+        TokenKind.ErrUnterminatedString
+    }
+}
+
+priv fn scan_character(mut t: Tokenizer, bytes: [u8]) -> TokenKind {
+    if t.cursor >= bytes.len() {
+        return TokenKind.ErrMissingCharacter
+    }
+    let ch_start = t.cursor
+    let (cp, ch_len) = decode_utf8(bytes, ch_start)
+    t.cursor += ch_len
+    if cp == '\r' {
+        if !eat(mut t, bytes, '\n') {
+            let _ = eat(mut t, bytes, 0x0c)
+        }
+    } else {
+        let is_ascii_stop = cp < 0x80 && (CLASSES[cp.to_u64()] & (SPACE | TERMINATING)) != 0
+        if !is_ascii_stop && !(cp >= 0x80 && unicode_space(bytes, ch_start)) {
+            scan_atom(mut t, bytes, SPACE | TERMINATING)
+        }
+    }
+    TokenKind.Character
+}
+
+priv fn scan_dispatch(mut t: Tokenizer, bytes: [u8]) -> TokenKind {
+    if t.cursor >= bytes.len() {
+        return TokenKind.ErrMissingDispatch
+    }
+    let b = bytes[t.cursor]
+    t.cursor += 1
+    match b {
+        '{' => TokenKind.SetStart
+        '(' => TokenKind.AnonymousFnStart
+        '"' => scan_quoted(mut t, bytes, true)
+        '!' => scan_comment(mut t, bytes)
+        '\'' => TokenKind.VarQuote
+        '_' => TokenKind.Discard
+        '^' => TokenKind.Metadata
+        '=' => TokenKind.ReadEval
+        '?' => if eat(mut t, bytes, '@') {
+            TokenKind.ReaderConditionalSplicing
+        } else {
+            TokenKind.ReaderConditional
+        }
+        ':' => {
+            let kind = if eat(mut t, bytes, ':') {
+                TokenKind.AutoNamespacedMap
+            } else {
+                TokenKind.NamespacedMap
+            }
+            scan_atom(mut t, bytes, SPACE | TERMINATING)
+            kind
+        }
+        '#' => TokenKind.SymbolicValue
+        '<' => TokenKind.ErrUnreadableForm
+        _ => {
+            t.cursor -= 1
+            TokenKind.Dispatch
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Tokenizer.next(mut t: Tokenizer, bytes: [u8]) -> Option<Token> {
+    let n = bytes.len()
+    let i = t.cursor
+    while i < n {
+        let b = bytes[i]
+        if (CLASSES[b.to_u64()] & SPACE) != 0 {
+            i += 1
+        } else if b >= 0x80 && unicode_space(bytes, i) {
+            i += 3
+        } else {
+            break
+        }
+    }
+    t.cursor = i
+    if i >= n {
+        return .None
+    }
+    let start = i
+    let first = bytes[start]
+    t.cursor = start + 1
+    let kind = match first {
+        '(' => TokenKind.OpenParen
+        ')' => TokenKind.CloseParen
+        '[' => TokenKind.OpenBracket
+        ']' => TokenKind.CloseBracket
+        '{' => TokenKind.OpenBrace
+        '}' => TokenKind.CloseBrace
+        '"' => scan_quoted(mut t, bytes, false)
+        '\\' => scan_character(mut t, bytes)
+        ';' => scan_comment(mut t, bytes)
+        '\'' => TokenKind.Quote
+        '`' => TokenKind.SyntaxQuote
+        '~' => if eat(mut t, bytes, '@') {
+            TokenKind.UnquoteSplicing
+        } else {
+            TokenKind.Unquote
+        }
+        '@' => TokenKind.Deref
+        '^' => TokenKind.Metadata
+        '#' => scan_dispatch(mut t, bytes)
+        _ => {
+            let is_num = (first >= '0' && first <= '9')
+                || (first >= 0x80 && digit_at(bytes, start))
+                || ((first == '+' || first == '-') && digit_at(bytes, t.cursor))
+            scan_atom(mut t, bytes, SPACE | (if is_num { MACRO } else { TERMINATING }))
+            TokenKind.Atom
+        }
+    }
+    .Some(Token {
+        kind,
+        span: Span { start, end: t.cursor }
+    })
+}
+
+@overflow(wrap)
+pub fn tokenize(source: str) -> Vec<Token> {
+    let bytes: [u8] = source
+    let t = Tokenizer.new()
+    let out: Vec<Token> = Vec.with_capacity(bytes.len() / 3 + 8)
+    while t.next(bytes) is .Some(tok) {
+        out.push(tok)
+    }
+    out
+}

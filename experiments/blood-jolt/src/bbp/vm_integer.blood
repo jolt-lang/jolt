@@ -1,0 +1,414 @@
+namespace bbp.vm.integer
+
+priv fn euclid_mod_i64(a: i64, b: i64) -> i64 {
+    assert b != 0
+    if b == -1 { return 0 }
+    let r = a % b
+    if r < 0 {
+        if b < 0 { r - b } else { r + b }
+    } else {
+        r
+    }
+}
+
+/// Arbitrary-precision signed integer.
+@derive(Eq, Show)
+pub struct BigInt {
+    pub negative: bool
+    pub d: Vec<u16>
+}
+
+pub fn BigInt.zero() -> BigInt {
+    BigInt { negative: false, d: [] }
+}
+
+priv fn resize_u16(mut v: Vec<u16>, new_len: u64, fill: u16) {
+    if new_len <= v.len() {
+        v.truncate(new_len)
+        return
+    }
+    v.reserve(new_len - v.len())
+    while v.len() < new_len {
+        v.push(fill)
+    }
+}
+
+pub fn trim(mut v: BigInt) {
+    while v.d.len() != 0 && v.d[v.d.len() - 1] == 0 {
+        v.d.truncate(v.d.len() - 1)
+    }
+    if v.d.len() == 0 {
+        v.negative = false
+    }
+}
+
+@overflow(wrap)
+pub fn signed(mut out: BigInt) {
+    if out.d.len() > 0 && (out.d[out.d.len() - 1] & 32768) != 0 {
+        let carry: i64 = 1
+        for elem in mut out.d {
+            let x = (65535 - elem.to_i64()) + carry
+            elem = (x & 65535).to_u16()
+            carry = x >> 16
+        }
+        out.negative = true
+    }
+    trim(mut out)
+}
+
+@overflow(wrap)
+pub fn append_digit(mut a: BigInt, radix: i64, digit: i64) {
+    let carry: i64 = digit
+    for elem in mut a.d {
+        carry += radix * elem.to_i64()
+        elem = (carry & 65535).to_u16()
+        carry >>= 16
+    }
+    while carry != 0 {
+        a.d.push((carry & 65535).to_u16())
+        carry >>= 16
+    }
+}
+
+@overflow(wrap)
+pub fn divide_word(mut a: BigInt, divisor: i64) -> i64 {
+    let carry: i64 = 0
+    let i = a.d.len()
+    while i > 0 {
+        i -= 1
+        carry = (carry * 65536) + a.d[i].to_i64()
+        a.d[i] = (carry / divisor).to_u16()
+        carry = euclid_mod_i64(carry, divisor)
+    }
+    trim(mut a)
+    carry
+}
+
+pub fn format_digits(mut a: BigInt, radix: i64, mut out: std.bytes.Bytes) {
+    if a.d.len() == 0 {
+        out.push_byte('0')
+        return
+    }
+    if a.negative {
+        out.push_byte('-')
+    }
+    let start = out.len()
+    let alphabet: [u8] = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let group = radix
+    let width: i64 = 1
+    while group * radix <= 2147483647 {
+        group *= radix
+        width += 1
+    }
+    let digits: Vec<u8> = []
+    while a.d.len() > 0 {
+        let rem = divide_word(mut a, group)
+        for _ in 0..width.to_u64() {
+            digits.push(alphabet[euclid_mod_i64(rem, radix).to_u64()])
+            rem /= radix
+            if a.d.len() == 0 && rem == 0 {
+                break
+            }
+        }
+    }
+    let _ = start
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+}
+
+pub fn limb(a: BigInt, i: i64) -> i64 {
+    if i >= 0 && i.to_u64() < a.d.len() {
+        a.d[i.to_u64()].to_i64()
+    } else {
+        0
+    }
+}
+
+@overflow(wrap)
+pub fn twos(a: BigInt, i: i64, mut carry: i64) -> i64 {
+    if !a.negative {
+        return limb(a, i)
+    }
+    let value = (65535 - limb(a, i)) + carry
+    carry = value >> 16
+    value & 65535
+}
+
+pub fn from_number(mut out: BigInt, x: f64) {
+    let n = std.f64.trunc(std.f64.abs(x))
+    while n > 0.0 {
+        let q = std.f64.trunc(n / 65536.0)
+        out.d.push((n - (q * 65536.0)).to_u16())
+        n = q
+    }
+    out.negative = x < 0.0 && out.d.len() > 0
+}
+
+@overflow(wrap)
+pub fn bits(a: BigInt) -> i64 {
+    if a.d.len() == 0 {
+        return 0
+    }
+    let n = (a.d.len() - 1).to_i64() * 16
+    let top = a.d[a.d.len() - 1]
+    while top != 0 {
+        top >>= 1
+        n += 1
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn narrow(mut out: BigInt, a: BigInt, width: i64, unsigned: bool) {
+    if width == 0 {
+        return
+    }
+    let n = (width + 15) / 16
+    let carry: i64 = 1
+    for i in 0..n.to_u64() {
+        out.d.push(twos(a, i.to_i64(), mut carry).to_u16())
+    }
+    let keep = euclid_mod_i64(width - 1, 16) + 1
+    let mask = (1i64 << keep) - 1
+    let last_idx = n.to_u64() - 1
+    let last = out.d[last_idx].to_i64() & mask
+    if !unsigned && (last & (1i64 << (keep - 1))) != 0 {
+        last |= 65535 - mask
+    }
+    out.d[last_idx] = last.to_u16()
+    if unsigned {
+        trim(mut out)
+    } else {
+        signed(mut out)
+    }
+}
+
+@overflow(wrap)
+pub fn bit(a: BigInt, i: i64) -> i64 {
+    (limb(a, i / 16) >> euclid_mod_i64(i, 16)) & 1
+}
+
+@overflow(wrap)
+pub fn below(a: BigInt, i: i64) -> bool {
+    let alen = a.d.len().to_i64()
+    let word = i / 16
+    let lim = if alen < word { alen } else { word }
+    for j in 0..lim.to_u64() {
+        if a.d[j] != 0 {
+            return true
+        }
+    }
+    (limb(a, word) & ((1i64 << euclid_mod_i64(i, 16)) - 1)) != 0
+}
+
+@overflow(wrap)
+pub fn to_number(a: BigInt) -> f64 {
+    let n = bits(a)
+    if n > 1024 {
+        return if a.negative { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    let low: i64 = if n - 53 > 0 { n - 53 } else { 0 }
+    let top: i64 = 0
+    let i = n
+    while i > low {
+        i -= 1
+        top = (top * 2) + bit(a, i)
+    }
+    if low > 0 && bit(a, low - 1) != 0 && ((top & 1) != 0 || below(a, low - 1)) {
+        top += 1
+    }
+    let x = top.to_f64()
+    for _ in 0..low.to_u64() {
+        x *= 2.0
+    }
+    if a.negative { -x } else { x }
+}
+
+pub fn absolute(a: BigInt, b: BigInt) -> i64 {
+    if a.d.len() != b.d.len() {
+        return if a.d.len() < b.d.len() { -1 } else { 1 }
+    }
+    let i = a.d.len()
+    while i > 0 {
+        i -= 1
+        if a.d[i] != b.d[i] {
+            return if a.d[i] < b.d[i] { -1 } else { 1 }
+        }
+    }
+    0
+}
+
+pub fn compare(a: BigInt, b: BigInt) -> i64 {
+    if a.negative != b.negative {
+        return if a.negative { -1 } else { 1 }
+    }
+    let n = absolute(a, b)
+    if a.negative { -n } else { n }
+}
+
+pub fn copy_from(mut out: BigInt, v: BigInt) {
+    out.d.clear()
+    out.d.append_copy(v.d)
+    out.negative = v.negative
+}
+
+@overflow(wrap)
+pub fn add_abs(mut out: BigInt, a: BigInt, b: BigInt) {
+    let carry: i64 = 0
+    let max_len = if a.d.len() > b.d.len() { a.d.len() } else { b.d.len() }
+    for i in 0..max_len {
+        carry += limb(a, i.to_i64()) + limb(b, i.to_i64())
+        out.d.push((carry & 65535).to_u16())
+        carry >>= 16
+    }
+    if carry > 0 {
+        out.d.push(carry.to_u16())
+    }
+}
+
+@overflow(wrap)
+pub fn subtract_abs(mut a: BigInt, b: BigInt) {
+    let borrow: i64 = 0
+    for i in 0..a.d.len() {
+        let diff = a.d[i].to_i64() - limb(b, i.to_i64()) - borrow
+        a.d[i] = (diff & 65535).to_u16()
+        borrow = if diff < 0 { 1 } else { 0 }
+    }
+    trim(mut a)
+}
+
+pub fn add(mut out: BigInt, a: BigInt, b: BigInt, minus: bool) {
+    let sign = b.negative != minus
+    if a.negative == sign {
+        add_abs(mut out, a, b)
+        out.negative = a.negative && out.d.len() != 0
+    } else if absolute(a, b) >= 0 {
+        copy_from(mut out, a)
+        subtract_abs(mut out, b)
+    } else {
+        copy_from(mut out, b)
+        out.negative = sign
+        subtract_abs(mut out, a)
+    }
+}
+
+@overflow(wrap)
+pub fn multiply(mut out: BigInt, a: BigInt, b: BigInt) {
+    if a.d.len() == 0 || b.d.len() == 0 {
+        return
+    }
+    resize_u16(mut out.d, a.d.len() + b.d.len(), 0)
+    for i in 0..a.d.len() {
+        let x = a.d[i].to_i64()
+        let carry: i64 = 0
+        for j in 0..b.d.len() {
+            let y = b.d[j].to_i64()
+            carry += (x * y) + out.d[i + j].to_i64()
+            out.d[i + j] = (carry & 65535).to_u16()
+            carry >>= 16
+        }
+        out.d[i + b.d.len()] = carry.to_u16()
+    }
+    out.negative = a.negative != b.negative
+    trim(mut out)
+}
+
+@overflow(wrap)
+pub fn divide(mut q: BigInt, mut r: BigInt, a: BigInt, b: BigInt) {
+    if absolute(a, b) < 0 {
+        copy_from(mut r, a)
+        return
+    }
+    if b.d.len() == 1 {
+        copy_from(mut q, a)
+        let rem = divide_word(mut q, b.d[0].to_i64())
+        if rem != 0 {
+            r.d.push(rem.to_u16())
+        }
+    } else {
+        resize_u16(mut q.d, a.d.len(), 0)
+        let i = bits(a)
+        while i > 0 {
+            i -= 1
+            append_digit(mut r, 2, bit(a, i))
+            if absolute(r, b) >= 0 {
+                subtract_abs(mut r, b)
+                let wi = (i / 16).to_u64()
+                q.d[wi] |= (1i64 << euclid_mod_i64(i, 16)).to_u16()
+            }
+        }
+        trim(mut q)
+    }
+    q.negative = q.d.len() != 0 && a.negative != b.negative
+    r.negative = r.d.len() != 0 && a.negative
+}
+
+@overflow(wrap)
+pub fn count(a: BigInt, bound: i64) -> i64 {
+    if a.d.len() > 3 {
+        return bound
+    }
+    let n: i64 = 0
+    let i = a.d.len()
+    while i > 0 {
+        i -= 1
+        n = (n * 65536) + a.d[i].to_i64()
+    }
+    if n < bound { n } else { bound }
+}
+
+@overflow(wrap)
+pub fn shift(mut out: BigInt, a: BigInt, n: i64, left: bool) {
+    if a.d.len() == 0 {
+        return
+    }
+    let words = n / 16
+    let rest = euclid_mod_i64(n, 16)
+    if left {
+        resize_u16(mut out.d, words.to_u64(), 0)
+        let carry: i64 = 0
+        for i in 0..a.d.len() {
+            carry |= a.d[i].to_i64() << rest
+            out.d.push((carry & 65535).to_u16())
+            carry >>= 16
+        }
+        if carry != 0 {
+            out.d.push(carry.to_u16())
+        }
+    } else {
+        let wu = words.to_u64()
+        if wu < a.d.len() {
+            for i in wu..a.d.len() {
+                let current = (limb(a, i.to_i64()) >> rest) | (limb(a, i.to_i64() + 1) << (16 - rest))
+                out.d.push((current & 65535).to_u16())
+            }
+            trim(mut out)
+        }
+        if a.negative && below(a, n) {
+            append_digit(mut out, 1, 1)
+        }
+    }
+    out.negative = a.negative && out.d.len() > 0
+}
+
+@overflow(wrap)
+pub fn bitwise(mut out: BigInt, a: BigInt, b: BigInt, op: i64) {
+    let left: i64 = 1
+    let right: i64 = 1
+    let max_len = if a.d.len() > b.d.len() { a.d.len() } else { b.d.len() }
+    for i in 0..(max_len + 1) {
+        let x = twos(a, i.to_i64(), mut left)
+        let y = twos(b, i.to_i64(), mut right)
+        let digit: i64 = match op {
+            63 => x & y
+            64 => x | y
+            65 => x ^ y
+            _ => 65535 - x
+        }
+        out.d.push(digit.to_u16())
+    }
+    signed(mut out)
+}

@@ -1,0 +1,78 @@
+namespace jolt.char_classes
+
+/// BMP decimal digits from tools.reader's Character.isDigit(char), as captured
+/// by tests/reference/reader_classes.clj. Supplementary scalars are not digits
+/// for that UTF-16-char API. Keep the ASCII path in the byte scanner.
+pub fn unicode_digit(ch: u32) -> bool {
+    if ch < 0x0660 { return false }
+    if ch <= 0x0669 { return true }
+    if ch < 0x06f0 { return false }
+    if ch <= 0x06f9 { return true }
+    if ch < 0x07c0 { return false }
+    if ch <= 0x07c9 { return true }
+    if ch < 0x0966 { return false }
+    if ch <= 0x096f { return true }
+    if ch < 0x09e6 { return false }
+    if ch <= 0x09ef { return true }
+    if ch < 0x0a66 { return false }
+    if ch <= 0x0a6f { return true }
+    if ch < 0x0ae6 { return false }
+    if ch <= 0x0aef { return true }
+    if ch < 0x0b66 { return false }
+    if ch <= 0x0b6f { return true }
+    if ch < 0x0be6 { return false }
+    if ch <= 0x0bef { return true }
+    if ch < 0x0c66 { return false }
+    if ch <= 0x0c6f { return true }
+    if ch < 0x0ce6 { return false }
+    if ch <= 0x0cef { return true }
+    if ch < 0x0d66 { return false }
+    if ch <= 0x0d6f { return true }
+    if ch < 0x0de6 { return false }
+    if ch <= 0x0def { return true }
+    if ch < 0x0e50 { return false }
+    if ch <= 0x0e59 { return true }
+    if ch < 0x0ed0 { return false }
+    if ch <= 0x0ed9 { return true }
+    if ch < 0x0f20 { return false }
+    if ch <= 0x0f29 { return true }
+    if ch < 0x1040 { return false }
+    if ch <= 0x1049 { return true }
+    if ch < 0x1090 { return false }
+    if ch <= 0x1099 { return true }
+    if ch < 0x17e0 { return false }
+    if ch <= 0x17e9 { return true }
+    if ch < 0x1810 { return false }
+    if ch <= 0x1819 { return true }
+    if ch < 0x1946 { return false }
+    if ch <= 0x194f { return true }
+    if ch < 0x19d0 { return false }
+    if ch <= 0x19d9 { return true }
+    if ch < 0x1a80 { return false }
+    if ch <= 0x1a89 { return true }
+    if ch < 0x1a90 { return false }
+    if ch <= 0x1a99 { return true }
+    if ch < 0x1b50 { return false }
+    if ch <= 0x1b59 { return true }
+    if ch < 0x1bb0 { return false }
+    if ch <= 0x1bb9 { return true }
+    if ch < 0x1c40 { return false }
+    if ch <= 0x1c49 { return true }
+    if ch < 0x1c50 { return false }
+    if ch <= 0x1c59 { return true }
+    if ch < 0xa620 { return false }
+    if ch <= 0xa629 { return true }
+    if ch < 0xa8d0 { return false }
+    if ch <= 0xa8d9 { return true }
+    if ch < 0xa900 { return false }
+    if ch <= 0xa909 { return true }
+    if ch < 0xa9d0 { return false }
+    if ch <= 0xa9d9 { return true }
+    if ch < 0xa9f0 { return false }
+    if ch <= 0xa9f9 { return true }
+    if ch < 0xaa50 { return false }
+    if ch <= 0xaa59 { return true }
+    if ch < 0xabf0 { return false }
+    if ch <= 0xabf9 { return true }
+    ch >= 0xff10 && ch <= 0xff19
+}

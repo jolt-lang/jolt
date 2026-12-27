@@ -1,0 +1,410 @@
+namespace bbp.vm.regexp_set_match
+
+priv fn truncate_i64(mut v: Vec<i64>, new_len: u64) {
+    while v.len() > new_len {
+        let _ = v.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn range_contains(mut m: bbp.vm.regexp_match.Matcher, ops: [bbp.vm.program.PatternOp], start: u64, count: u64, c: i64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        if !bbp.vm.regexp_match.spend(mut m, 1) {
+            return false
+        }
+        let mid = (lo + hi) / 2
+        let row = ops[start + mid]
+        if c < row.a.to_i64() {
+            hi = mid
+        } else if c > row.b.to_i64() {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn property_contains(mut m: bbp.vm.regexp_match.Matcher, ops: [bbp.vm.program.PatternOp], start: u64, count: u64, c: i64, fold: bool) -> bool {
+    if !fold {
+        return range_contains(mut m, ops, start, count, c)
+    }
+    let key = bbp.vm.regexp_case.canonical(c, true)
+    if range_contains(mut m, ops, start, count, key) {
+        return true
+    }
+    let ilen = bbp.tables.regexp_folds.SIMPLE_FOLD_INVERSE.len()
+    let i = bbp.vm.regexp_case.lower_bound(bbp.tables.regexp_folds.SIMPLE_FOLD_INVERSE, key).to_u64()
+    while i < ilen && bbp.tables.regexp_folds.SIMPLE_FOLD_INVERSE[i].to_i64() == key && m.used <= m.allowance {
+        if range_contains(mut m, ops, start, count, bbp.tables.regexp_folds.SIMPLE_FOLD_INVERSE[i + 1].to_i64()) {
+            return true
+        }
+        i += 2
+    }
+    false
+}
+
+priv fn combine_widths(mut m: bbp.vm.regexp_match.Matcher, mut widths: Vec<i64>, left: i64, right: i64, kind: i64) -> bool {
+    let a = left.to_u64()
+    let b = right.to_u64()
+    let ru = right.to_u64()
+    let wlen = widths.len()
+    let result: Vec<i64> = []
+    while a < ru || b < wlen {
+        if !bbp.vm.regexp_match.spend(mut m, 1) {
+            return false
+        }
+        if b == wlen || (a < ru && widths[a] < widths[b]) {
+            if kind != 33 {
+                result.push(widths[a])
+            }
+            a += 1
+        } else if a == ru || widths[b] < widths[a] {
+            if kind == 32 {
+                result.push(widths[b])
+            }
+            b += 1
+        } else {
+            if kind != 34 {
+                result.push(widths[a])
+            }
+            a += 1
+            b += 1
+        }
+    }
+    truncate_i64(mut widths, left.to_u64())
+    widths.reserve(result.len())
+    for w in result {
+        widths.push(w)
+    }
+    true
+}
+
+priv fn set_read_u16(input: [u16], at: i64, reverse: bool) -> (i64, i64) {
+    if reverse {
+        if at > 0 {
+            return bbp.vm.regexp_match.previous_character_u16(input, at, true)
+        }
+    } else if at < input.len().to_i64() {
+        return bbp.vm.regexp_match.character_u16(input, at, true)
+    }
+    (-1, 0)
+}
+
+priv fn set_read_u8(input: [u8], at: i64, reverse: bool) -> (i64, i64) {
+    if reverse {
+        if at > 0 {
+            return bbp.vm.regexp_match.previous_character_u8(input, at, true)
+        }
+    } else if at < input.len().to_i64() {
+        return bbp.vm.regexp_match.character_u8(input, at, true)
+    }
+    (-1, 0)
+}
+
+@overflow(wrap)
+priv fn emoji_widths_trie_u16(mut m: bbp.vm.regexp_match.Matcher, mut widths: Vec<i64>, trie: [u32], id: i64, input: [u16], pos: i64, reverse: bool, fold: bool) {
+    let row: u64 = 0
+    let width: i64 = 0
+    while trie[row + 3] != 0 {
+        if !bbp.vm.regexp_match.spend(mut m, 1) {
+            return
+        }
+        let next_pos = if reverse { pos - width } else { pos + width }
+        let (point, w) = set_read_u16(input, next_pos, reverse)
+        if point < 0 {
+            return
+        }
+        let c = point
+        if fold {
+            let i = bbp.vm.regexp_case.lower_bound(bbp.tables.regexp_emoji.EMOJI_FOLD, c).to_u64()
+            if i < bbp.tables.regexp_emoji.EMOJI_FOLD.len() && bbp.tables.regexp_emoji.EMOJI_FOLD[i].to_i64() == c {
+                c = bbp.tables.regexp_emoji.EMOJI_FOLD[i + 1].to_i64()
+            }
+        }
+        width += w
+        let lo = trie[row + 2].to_u64()
+        let hi = lo + trie[row + 3].to_u64()
+        let end = hi
+        while lo < hi {
+            if !bbp.vm.regexp_match.spend(mut m, 1) {
+                return
+            }
+            let mid = (lo + hi) / 2
+            if trie[4 * mid].to_i64() < c {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo == end || trie[4 * lo].to_i64() != c {
+            return
+        }
+        row = 4 * lo
+        let mask = trie[row + 1].to_i64()
+        if mask != 0 && (id == 6 || (mask & (1i64 << id)) != 0) {
+            widths.push(width)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn emoji_widths_trie_u8(mut m: bbp.vm.regexp_match.Matcher, mut widths: Vec<i64>, trie: [u32], id: i64, input: [u8], pos: i64, reverse: bool, fold: bool) {
+    let row: u64 = 0
+    let width: i64 = 0
+    while trie[row + 3] != 0 {
+        if !bbp.vm.regexp_match.spend(mut m, 1) {
+            return
+        }
+        let next_pos = if reverse { pos - width } else { pos + width }
+        let (point, w) = set_read_u8(input, next_pos, reverse)
+        if point < 0 {
+            return
+        }
+        let c = point
+        if fold {
+            let i = bbp.vm.regexp_case.lower_bound(bbp.tables.regexp_emoji.EMOJI_FOLD, c).to_u64()
+            if i < bbp.tables.regexp_emoji.EMOJI_FOLD.len() && bbp.tables.regexp_emoji.EMOJI_FOLD[i].to_i64() == c {
+                c = bbp.tables.regexp_emoji.EMOJI_FOLD[i + 1].to_i64()
+            }
+        }
+        width += w
+        let lo = trie[row + 2].to_u64()
+        let hi = lo + trie[row + 3].to_u64()
+        let end = hi
+        while lo < hi {
+            if !bbp.vm.regexp_match.spend(mut m, 1) {
+                return
+            }
+            let mid = (lo + hi) / 2
+            if trie[4 * mid].to_i64() < c {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo == end || trie[4 * lo].to_i64() != c {
+            return
+        }
+        row = 4 * lo
+        let mask = trie[row + 1].to_i64()
+        if mask != 0 && (id == 6 || (mask & (1i64 << id)) != 0) {
+            widths.push(width)
+        }
+    }
+}
+
+priv fn string_width_u16(mut m: bbp.vm.regexp_match.Matcher, ops: [bbp.vm.program.PatternOp], start: u64, count: u64, input: [u16], pos: i64, reverse: bool, fold: bool) -> i64 {
+    let width: i64 = 0
+    for i in 0..count {
+        if !bbp.vm.regexp_match.spend(mut m, 1) {
+            return -1
+        }
+        let next_pos = if reverse { pos - width } else { pos + width }
+        let (c, w) = set_read_u16(input, next_pos, reverse)
+        let idx = if reverse { (count - i) - 1 } else { i }
+        let expected = ops[start + idx].a.to_i64()
+        if c < 0 || (c != expected && (!fold || bbp.vm.regexp_case.canonical(c, true) != bbp.vm.regexp_case.canonical(expected, true))) {
+            return -1
+        }
+        width += w
+    }
+    width
+}
+
+priv fn string_width_u8(mut m: bbp.vm.regexp_match.Matcher, ops: [bbp.vm.program.PatternOp], start: u64, count: u64, input: [u8], pos: i64, reverse: bool, fold: bool) -> i64 {
+    let width: i64 = 0
+    for i in 0..count {
+        if !bbp.vm.regexp_match.spend(mut m, 1) {
+            return -1
+        }
+        let next_pos = if reverse { pos - width } else { pos + width }
+        let (c, w) = set_read_u8(input, next_pos, reverse)
+        let idx = if reverse { (count - i) - 1 } else { i }
+        let expected = ops[start + idx].a.to_i64()
+        if c < 0 || (c != expected && (!fold || bbp.vm.regexp_case.canonical(c, true) != bbp.vm.regexp_case.canonical(expected, true))) {
+            return -1
+        }
+        width += w
+    }
+    width
+}
+
+pub fn set_match_u16(mut m: bbp.vm.regexp_match.Matcher, ops: [bbp.vm.program.PatternOp], op: bbp.vm.program.PatternOp, input: [u16], pos: i64, pc: i64) -> (i64, i64) {
+    let reverse = op.kind == 27
+    let fold = (op.flags & 1) != 0
+    let (c, w) = set_read_u16(input, pos, reverse)
+    let starts: Vec<i64> = []
+    let widths: Vec<i64> = []
+    let i = op.a.to_u64()
+    let end = i + op.b.to_u64()
+    while i < end {
+        if !bbp.vm.regexp_match.spend(mut m, 1) {
+            return (2, pos)
+        }
+        let x = ops[i]
+        i += 1
+        let kind = x.kind.to_i64()
+        let a = x.a.to_i64()
+        if kind == 35 {
+            let start = starts[starts.len() - 1].to_u64()
+            if widths.len() > start {
+                truncate_i64(mut widths, start)
+            } else if c >= 0 {
+                widths.push(w)
+            }
+            continue
+        }
+        if kind == 32 || kind == 33 || kind == 34 {
+            let right = starts.pop() catch { std.NotFound { .. } => return (2, pos) }
+            let left = starts[starts.len() - 1]
+            if !combine_widths(mut m, mut widths, left, right, kind) {
+                return (2, pos)
+            }
+            continue
+        }
+        starts.push(widths.len().to_i64())
+        let au = a.to_u64()
+        match kind {
+            31 => {
+                if reverse {
+                    emoji_widths_trie_u16(mut m, mut widths, bbp.tables.regexp_emoji.EMOJI_REVERSE, a, input, pos, true, fold)
+                } else {
+                    emoji_widths_trie_u16(mut m, mut widths, bbp.tables.regexp_emoji.EMOJI_FORWARD, a, input, pos, false, fold)
+                }
+            }
+            29 => {
+                let width = string_width_u16(mut m, ops, i, au, input, pos, reverse, fold)
+                if width >= 0 {
+                    widths.push(width)
+                }
+                i += au
+            }
+            28 => {
+                if c >= 0 && property_contains(mut m, ops, i, au, c, fold) {
+                    widths.push(w)
+                }
+                i += au
+            }
+            17 => {
+                let hit = c >= 0 && (if fold {
+                    bbp.vm.regexp_case.in_range(c, a, x.b.to_i64(), true)
+                } else {
+                    c >= a && c <= x.b.to_i64()
+                })
+                if hit {
+                    widths.push(w)
+                }
+            }
+            _ => {
+                if c >= 0 && bbp.vm.regexp_match.class_escape(a, c, fold) {
+                    widths.push(w)
+                }
+            }
+        }
+        if m.used > m.allowance {
+            return (2, pos)
+        }
+    }
+    if widths.len() == 0 {
+        return (0, pos)
+    }
+    let longest = widths.pop() catch { std.NotFound { .. } => return (0, pos) }
+    for width in widths {
+        let next = if reverse { pos - width } else { pos + width }
+        if !bbp.vm.regexp_match.save(mut m, pc, next, 0) {
+            return (2, pos)
+        }
+    }
+    (1, if reverse { pos - longest } else { pos + longest })
+}
+
+pub fn set_match_u8(mut m: bbp.vm.regexp_match.Matcher, ops: [bbp.vm.program.PatternOp], op: bbp.vm.program.PatternOp, input: [u8], pos: i64, pc: i64) -> (i64, i64) {
+    let reverse = op.kind == 27
+    let fold = (op.flags & 1) != 0
+    let (c, w) = set_read_u8(input, pos, reverse)
+    let starts: Vec<i64> = []
+    let widths: Vec<i64> = []
+    let i = op.a.to_u64()
+    let end = i + op.b.to_u64()
+    while i < end {
+        if !bbp.vm.regexp_match.spend(mut m, 1) {
+            return (2, pos)
+        }
+        let x = ops[i]
+        i += 1
+        let kind = x.kind.to_i64()
+        let a = x.a.to_i64()
+        if kind == 35 {
+            let start = starts[starts.len() - 1].to_u64()
+            if widths.len() > start {
+                truncate_i64(mut widths, start)
+            } else if c >= 0 {
+                widths.push(w)
+            }
+            continue
+        }
+        if kind == 32 || kind == 33 || kind == 34 {
+            let right = starts.pop() catch { std.NotFound { .. } => return (2, pos) }
+            let left = starts[starts.len() - 1]
+            if !combine_widths(mut m, mut widths, left, right, kind) {
+                return (2, pos)
+            }
+            continue
+        }
+        starts.push(widths.len().to_i64())
+        let au = a.to_u64()
+        match kind {
+            31 => {
+                if reverse {
+                    emoji_widths_trie_u8(mut m, mut widths, bbp.tables.regexp_emoji.EMOJI_REVERSE, a, input, pos, true, fold)
+                } else {
+                    emoji_widths_trie_u8(mut m, mut widths, bbp.tables.regexp_emoji.EMOJI_FORWARD, a, input, pos, false, fold)
+                }
+            }
+            29 => {
+                let width = string_width_u8(mut m, ops, i, au, input, pos, reverse, fold)
+                if width >= 0 {
+                    widths.push(width)
+                }
+                i += au
+            }
+            28 => {
+                if c >= 0 && property_contains(mut m, ops, i, au, c, fold) {
+                    widths.push(w)
+                }
+                i += au
+            }
+            17 => {
+                let hit = c >= 0 && (if fold {
+                    bbp.vm.regexp_case.in_range(c, a, x.b.to_i64(), true)
+                } else {
+                    c >= a && c <= x.b.to_i64()
+                })
+                if hit {
+                    widths.push(w)
+                }
+            }
+            _ => {
+                if c >= 0 && bbp.vm.regexp_match.class_escape(a, c, fold) {
+                    widths.push(w)
+                }
+            }
+        }
+        if m.used > m.allowance {
+            return (2, pos)
+        }
+    }
+    if widths.len() == 0 {
+        return (0, pos)
+    }
+    let longest = widths.pop() catch { std.NotFound { .. } => return (0, pos) }
+    for width in widths {
+        let next = if reverse { pos - width } else { pos + width }
+        if !bbp.vm.regexp_match.save(mut m, pc, next, 0) {
+            return (2, pos)
+        }
+    }
+    (1, if reverse { pos - longest } else { pos + longest })
+}

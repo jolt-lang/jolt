@@ -1,0 +1,81 @@
+namespace bbp.vm.regexp_case
+
+@overflow(wrap)
+pub fn lower_bound(table: [u32], key: i64) -> i64 {
+    let lo: u64 = 0
+    let hi: u64 = table.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if table[mid * 2].to_i64() < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    (lo * 2).to_i64()
+}
+
+@overflow(wrap)
+pub fn canonical(c: i64, unicode: bool) -> i64 {
+    if c < 128 {
+        if unicode && c >= 65 && c <= 90 {
+            return c + 32
+        }
+        if !unicode && c >= 97 && c <= 122 {
+            return c - 32
+        }
+        return c
+    }
+    if unicode {
+        let i = lower_bound(bbp.tables.regexp_folds.SIMPLE_FOLD, c).to_u64()
+        if i < bbp.tables.regexp_folds.SIMPLE_FOLD.len() && bbp.tables.regexp_folds.SIMPLE_FOLD[i].to_i64() == c {
+            return bbp.tables.regexp_folds.SIMPLE_FOLD[i + 1].to_i64()
+        }
+    } else {
+        let i = lower_bound(bbp.tables.regexp_folds.LEGACY_UPPER, c).to_u64()
+        if i < bbp.tables.regexp_folds.LEGACY_UPPER.len() && bbp.tables.regexp_folds.LEGACY_UPPER[i].to_i64() == c {
+            return bbp.tables.regexp_folds.LEGACY_UPPER[i + 1].to_i64()
+        }
+    }
+    c
+}
+
+@overflow(wrap)
+pub fn in_range(c: i64, lo: i64, hi: i64, unicode: bool) -> bool {
+    if c >= lo && c <= hi {
+        return true
+    }
+    let folded = canonical(c, unicode)
+    if folded >= lo && folded <= hi {
+        return true
+    }
+    if hi < 128 {
+        if unicode && folded >= 97 && folded <= 122 && folded - 32 >= lo && folded - 32 <= hi {
+            return true
+        }
+        if !unicode && folded >= 65 && folded <= 90 && folded + 32 >= lo && folded + 32 <= hi {
+            return true
+        }
+        return false
+    }
+    if unicode {
+        let i = lower_bound(bbp.tables.regexp_folds.SIMPLE_FOLD_INVERSE, folded).to_u64()
+        while i < bbp.tables.regexp_folds.SIMPLE_FOLD_INVERSE.len() && bbp.tables.regexp_folds.SIMPLE_FOLD_INVERSE[i].to_i64() == folded {
+            let target = bbp.tables.regexp_folds.SIMPLE_FOLD_INVERSE[i + 1].to_i64()
+            if target >= lo && target <= hi {
+                return true
+            }
+            i += 2
+        }
+    } else {
+        let i = lower_bound(bbp.tables.regexp_folds.LEGACY_UPPER_INVERSE, folded).to_u64()
+        while i < bbp.tables.regexp_folds.LEGACY_UPPER_INVERSE.len() && bbp.tables.regexp_folds.LEGACY_UPPER_INVERSE[i].to_i64() == folded {
+            let target = bbp.tables.regexp_folds.LEGACY_UPPER_INVERSE[i + 1].to_i64()
+            if target >= lo && target <= hi {
+                return true
+            }
+            i += 2
+        }
+    }
+    false
+}

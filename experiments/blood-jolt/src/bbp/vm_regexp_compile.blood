@@ -1,0 +1,409 @@
+namespace bbp.vm.regexp_compile
+
+@derive(Copy, Eq)
+priv struct EmitFrame {
+    branch: i64
+    term: i64
+    split: i64
+    exits: i64
+    started: bool
+    reverse: bool
+    close_kind: bbp.vm.regexp_parse.Atom
+    close_id: i64
+    repeat_head: i64
+}
+
+priv fn instruction(mut p: bbp.vm.regexp_parse.Parser, kind: i64, a: i64, b: i64, c: i64, d: i64, flags: i64) -> i64 {
+    if !bbp.vm.regexp_parse.spend(mut p, 1) {
+        return 0
+    }
+    let i = p.ops.len().to_i64()
+    if i >= 1048576 {
+        bbp.vm.regexp_parse.problem(mut p, "Regular expression program limit exceeded", 2)
+        return 0
+    }
+    p.ops.push(bbp.vm.regexp_parse.Op { kind, flags, a, b, c, d })
+    i
+}
+
+priv fn begin_repeat(mut p: bbp.vm.regexp_parse.Parser, term_idx: i64) -> i64 {
+    let tu = term_idx.to_u64()
+    let min_c = p.terms[tu].min_count
+    if min_c < 0 {
+        return -1
+    }
+    let max_c = p.terms[tu].max_count
+    let greedy = p.terms[tu].greedy
+    let first_g = p.terms[tu].first_group
+    let last_g = p.terms[tu].last_group
+    let slot = p.repeats
+    p.repeats += 1
+    let _ = instruction(mut p, 10, slot, 0, 0, 0, 0)
+    let head = instruction(mut p, 11, slot, min_c, max_c, 0, if greedy { 16 } else { 0 })
+    let _ = instruction(mut p, 12, slot, 0, 0, 0, 0)
+    if first_g <= last_g {
+        let _ = instruction(mut p, 7, first_g, last_g, 0, 0, 0)
+    }
+    head
+}
+
+priv fn end_repeat(mut p: bbp.vm.regexp_parse.Parser, head: i64) {
+    if head < 0 || p.failure != 0 {
+        return
+    }
+    let hu = head.to_u64()
+    let ra = p.ops[hu].a
+    let rb = p.ops[hu].b
+    let _ = instruction(mut p, 13, ra, rb, head, 0, 0)
+    if p.failure == 0 {
+        p.ops[hu].d = p.ops.len().to_i64()
+    }
+}
+
+priv fn reverse_terms(mut p: bbp.vm.regexp_parse.Parser, first: i64) -> i64 {
+    let current = first
+    let head: i64 = 0
+    while current != 0 {
+        if !bbp.vm.regexp_parse.spend(mut p, 1) {
+            return head
+        }
+        let cu = current.to_u64()
+        let next = p.terms[cu].next
+        p.terms[cu].next = head
+        head = current
+        current = next
+    }
+    head
+}
+
+priv fn reference(mut p: bbp.vm.regexp_parse.Parser, term_idx: i64, reverse: bool) {
+    let tu = term_idx.to_u64()
+    let ta = p.terms[tu].a
+    let tb = p.terms[tu].b
+    let tflags = p.terms[tu].flags
+    let first = p.members.len().to_i64()
+    if tb == 0 {
+        bbp.vm.regexp_parse.member(mut p, 19, ta, 0)
+    } else {
+        let g_idx: u64 = 0
+        while g_idx < p.groups.len() {
+            let group = p.groups[g_idx]
+            let id = g_idx.to_i64()
+            g_idx += 1
+            if !bbp.vm.regexp_parse.spend(mut p, 1) {
+                return
+            }
+            if group.count != tb {
+                continue
+            }
+            if !bbp.vm.regexp_parse.spend(mut p, tb) {
+                return
+            }
+            let gs = group.start.to_u64()
+            let tau = ta.to_u64()
+            let tbu = tb.to_u64()
+            let eq = for k in 0..tbu {
+                if p.names[gs + k] != p.names[tau + k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if eq {
+                bbp.vm.regexp_parse.member(mut p, 19, id, 0)
+                if p.failure != 0 {
+                    return
+                }
+            }
+        }
+    }
+    if p.failure != 0 {
+        return
+    }
+    if first == p.members.len().to_i64() {
+        bbp.vm.regexp_parse.problem(mut p, "Invalid named capture referenced", 1)
+        return
+    }
+    let _ = instruction(mut p, if reverse { 24 } else { 4 }, first, p.members.len().to_i64() - first, 0, 0, tflags)
+}
+
+priv fn emit_leaf_atom(mut p: bbp.vm.regexp_parse.Parser, term_idx: i64, reverse: bool) {
+    let tu = term_idx.to_u64()
+    let kind = p.terms[tu].kind
+    let ta = p.terms[tu].a
+    let tb = p.terms[tu].b
+    let tflags = p.terms[tu].flags
+    match kind {
+        .Char => {
+            let _ = instruction(mut p, if reverse { 21 } else { 0 }, ta, 0, 0, 0, tflags)
+        }
+        .Class => {
+            let _ = instruction(mut p, if reverse { 23 } else { 2 }, ta, tb, 0, 0, tflags)
+        }
+        .Set => {
+            let _ = instruction(mut p, if reverse { 27 } else { 26 }, ta, tb, 0, 0, tflags)
+        }
+        .Assert => {
+            let _ = instruction(mut p, 3, ta, 0, 0, 0, tflags)
+        }
+        .Dot => {
+            let _ = instruction(mut p, if reverse { 22 } else { 1 }, 0, 0, 0, 0, tflags)
+        }
+        .Backreference => {
+            reference(mut p, term_idx, reverse)
+        }
+        _ => {
+            bbp.vm.regexp_parse.problem(mut p, "Invalid regular expression alternative", 1)
+        }
+    }
+}
+
+priv fn emit_branches(mut p: bbp.vm.regexp_parse.Parser, first: i64, reverse: bool) {
+    let stack: Vec<EmitFrame> = [
+        EmitFrame { branch: first, term: 0, split: -1, exits: -1, started: false, reverse, close_kind: .Alternative, close_id: 0, repeat_head: -1 }
+    ]
+    while stack.len() > 0 && p.failure == 0 {
+        if !bbp.vm.regexp_parse.spend(mut p, 1) {
+            break
+        }
+        let top = stack.len() - 1
+        if stack[top].branch == 0 {
+            let f = stack.pop() catch { std.NotFound { .. } => break }
+            let exits = f.exits
+            while exits >= 0 && p.failure == 0 {
+                if !bbp.vm.regexp_parse.spend(mut p, 1) {
+                    break
+                }
+                let eu = exits.to_u64()
+                let prev = p.ops[eu].a
+                p.ops[eu].a = p.ops.len().to_i64()
+                exits = prev
+            }
+            if p.failure != 0 {
+                break
+            }
+            if f.close_kind == .Group {
+                if f.close_id > 0 {
+                    let _ = instruction(mut p, if f.reverse { 25 } else { 6 }, f.close_id, 0, 0, 0, 0)
+                }
+            } else if f.close_kind == .Look || f.close_kind == .Behind {
+                let _ = instruction(mut p, 15, 0, 0, 0, 0, 0)
+                if p.failure == 0 {
+                    p.ops[f.close_id.to_u64()].a = p.ops.len().to_i64()
+                }
+            }
+            end_repeat(mut p, f.repeat_head)
+            continue
+        }
+        if !stack[top].started {
+            let branch = stack[top].branch
+            let rev = stack[top].reverse
+            let bu = branch.to_u64()
+            let bt_next = p.terms[bu].next
+            let bt_a = p.terms[bu].a
+            let split: i64 = -1
+            if bt_next != 0 {
+                split = instruction(mut p, 8, 0, 0, 0, 0, 0)
+            }
+            if p.failure != 0 {
+                break
+            }
+            let term = if rev { reverse_terms(mut p, bt_a) } else { bt_a }
+            if p.failure != 0 {
+                break
+            }
+            stack[top].started = true
+            stack[top].split = split
+            stack[top].term = term
+        }
+        let term_idx = stack[top].term
+        if term_idx == 0 {
+            let split = stack[top].split
+            if split >= 0 {
+                let jump = instruction(mut p, 9, stack[top].exits, 0, 0, 0, 0)
+                if p.failure != 0 {
+                    break
+                }
+                stack[top].exits = jump
+                p.ops[split.to_u64()].a = p.ops.len().to_i64()
+            }
+            let next_branch = p.terms[stack[top].branch.to_u64()].next
+            stack[top].branch = next_branch
+            stack[top].started = false
+            continue
+        }
+        let item_u = term_idx.to_u64()
+        let item_next = p.terms[item_u].next
+        let item_kind = p.terms[item_u].kind
+        let item_a = p.terms[item_u].a
+        let item_b = p.terms[item_u].b
+        let item_flags = p.terms[item_u].flags
+        stack[top].term = item_next
+        let rev = stack[top].reverse
+        let head = begin_repeat(mut p, term_idx)
+        if p.failure != 0 {
+            break
+        }
+        if item_kind == .Group || item_kind == .Look || item_kind == .Behind {
+            let close_id: i64 = 0
+            let child_reverse = rev
+            if item_kind == .Group {
+                close_id = item_b
+                if item_b > 0 {
+                    let _ = instruction(mut p, 5, item_b, 0, 0, 0, 0)
+                }
+            } else {
+                close_id = instruction(mut p, 14, 0, 0, 0, 0, item_flags)
+                child_reverse = item_kind == .Behind
+            }
+            if p.failure != 0 {
+                break
+            }
+            stack.push(EmitFrame {
+                branch: item_a
+                term: 0
+                split: -1
+                exits: -1
+                started: false
+                reverse: child_reverse
+                close_kind: item_kind
+                close_id
+                repeat_head: head
+            })
+        } else {
+            emit_leaf_atom(mut p, term_idx, rev)
+            end_repeat(mut p, head)
+        }
+    }
+}
+
+pub struct PatternOutput {
+    pub patterns: Vec<u32>
+    pub pattern_ops: Vec<u32>
+    pub pattern_units: Vec<u16>
+}
+
+pub fn PatternOutput.new() -> PatternOutput {
+    PatternOutput { patterns: [], pattern_ops: [], pattern_units: [] }
+}
+
+priv fn write_word(mut bytes: Vec<u8>, value: i64) {
+    bytes.push((value & 255).to_u8())
+    bytes.push(((value >> 8) & 255).to_u8())
+    bytes.push(((value >> 16) & 255).to_u8())
+    bytes.push(((value >> 24) & 255).to_u8())
+}
+
+priv fn write_words(mut bytes: Vec<u8>, values: [u32]) {
+    for value in values {
+        write_word(mut bytes, value.to_i64())
+    }
+}
+
+priv fn write_units(mut bytes: Vec<u8>, values: [u16]) {
+    for value in values {
+        bytes.push((value & 255).to_u8())
+        bytes.push((value >> 8).to_u8())
+    }
+}
+
+priv fn write_patterns(mut bytes: Vec<u8>, o: PatternOutput) {
+    write_word(mut bytes, (o.patterns.len() / 11).to_i64())
+    write_word(mut bytes, (o.pattern_ops.len() / 5).to_i64())
+    write_word(mut bytes, o.pattern_units.len().to_i64())
+    write_words(mut bytes, o.patterns.view_of())
+    write_words(mut bytes, o.pattern_ops.view_of())
+    write_units(mut bytes, o.pattern_units.view_of())
+}
+
+priv fn write_op(mut out: PatternOutput, op: bbp.vm.regexp_parse.Op, instructions: i64) {
+    let a: i64 = match op.kind {
+        2 | 4 | 23 | 24 | 26 | 27 => op.a + instructions
+        _ => op.a
+    }
+    out.pattern_ops.push((op.kind | (op.flags << 8)).to_u32())
+    out.pattern_ops.push(a.to_u32())
+    out.pattern_ops.push(op.b.to_u32())
+    out.pattern_ops.push(op.c.to_u32())
+    out.pattern_ops.push(op.d.to_u32())
+}
+
+pub fn compile_budgeted(mut out: PatternOutput, input: [u16], flags: [u16], instruction_row: i64, allowance: i64) -> (i64, i64) {
+    let p = bbp.vm.regexp_parse.Parser.with_allowance(allowance)
+    let root = bbp.vm.regexp_parse.parse(mut p, input, flags)
+    if p.failure == 0 {
+        emit_branches(mut p, root, false)
+        let _ = instruction(mut p, 16, 0, 0, 0, 0, 0)
+    }
+    if p.failure == 0 {
+        let total_ops = ((p.ops.len().to_i64() + p.members.len().to_i64()) + p.groups.len().to_i64()) - 1
+        let existing_ops = (out.pattern_ops.len() / 5).to_i64()
+        let total_units = p.names.len().to_i64() + out.pattern_units.len().to_i64()
+        if total_ops + existing_ops > 1048576 || total_units > 1048576 {
+            bbp.vm.regexp_parse.problem(mut p, "Regular expression size limit exceeded", 2)
+        }
+    }
+    let op_start = (out.pattern_ops.len() / 5).to_i64()
+    let unit_start = out.pattern_units.len().to_i64()
+    let captures: i64 = 0
+    let repeats: i64 = 0
+    let instructions: i64 = 0
+    let members: i64 = 0
+    let names: i64 = 0
+    if p.failure == 0 {
+        captures = p.groups.len().to_i64()
+        repeats = p.repeats
+        instructions = p.ops.len().to_i64()
+        members = p.members.len().to_i64()
+        names = captures - 1
+        for op in p.ops {
+            write_op(mut out, op, instructions)
+        }
+        for op in p.members {
+            write_op(mut out, op, instructions)
+        }
+        for i in 1..p.groups.len() {
+            let group = p.groups[i]
+            write_op(
+                mut out
+                bbp.vm.regexp_parse.Op { kind: 20, flags: 0, a: group.start, b: group.count, c: if group.count != 0 { 1 } else { 0 }, d: 0 }
+                instructions
+            )
+        }
+        out.pattern_units.reserve(p.names.len())
+        for u in p.names {
+            out.pattern_units.push(u)
+        }
+    } else {
+        out.pattern_units.reserve(p.message.len())
+        for u in p.message {
+            out.pattern_units.push(u)
+        }
+    }
+    let unit_count = out.pattern_units.len().to_i64() - unit_start
+    out.patterns.push(instruction_row.to_u32())
+    out.patterns.push(p.flags.to_u32())
+    out.patterns.push(p.failure.to_u32())
+    out.patterns.push(captures.to_u32())
+    out.patterns.push(repeats.to_u32())
+    out.patterns.push(op_start.to_u32())
+    out.patterns.push(instructions.to_u32())
+    out.patterns.push(members.to_u32())
+    out.patterns.push(names.to_u32())
+    out.patterns.push(unit_start.to_u32())
+    out.patterns.push(unit_count.to_u32())
+    (p.failure, p.work)
+}
+
+pub fn compile(mut out: PatternOutput, input: [u16], flags: [u16], instruction_row: i64) -> i64 {
+    let (failure, _) = compile_budgeted(mut out, input, flags, instruction_row, bbp.vm.regexp_parse.max_compile_steps())
+    failure
+}
+
+pub fn compile_runtime_budgeted(mut bytes: Vec<u8>, input: [u16], flags: [u16], allowance: i64) -> i64 {
+    let out = PatternOutput.new()
+    let (_, spent) = compile_budgeted(mut out, input, flags, 4294967295, allowance)
+    write_patterns(mut bytes, out)
+    spent
+}
+

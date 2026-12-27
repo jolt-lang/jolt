@@ -1,0 +1,236 @@
+namespace bbp.vm.regexp_sets
+
+@derive(Copy, Eq)
+priv struct SetFrame {
+    inverted: bool
+    first: bool
+    operation: i64
+    strings: bool
+}
+
+priv fn eq_bytes_str(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    if a.len() != bs.len() {
+        return false
+    }
+    for i in 0..bs.len() {
+        if a[i] != bs[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn set_budget(mut p: bbp.vm.regexp_parse.Parser, points: i64) -> bool {
+    p.set_size = p.set_size.wrapping_add(points)
+    if p.set_size <= 1048576 {
+        return true
+    }
+    bbp.vm.regexp_parse.problem(mut p, "Regular expression set limit exceeded", 2)
+    false
+}
+
+pub fn string_property(mut p: bbp.vm.regexp_parse.Parser, key: [u8], invert: bool) -> bool {
+    for i in 0..bbp.tables.regexp_emoji.EMOJI_NAME_COUNT {
+        let name = bbp.tables.regexp_emoji.emoji_name(i)
+        if !eq_bytes_str(key, name) {
+            continue
+        }
+        if invert {
+            bbp.vm.regexp_parse.problem(mut p, "Cannot complement a string property", 1)
+        } else if set_budget(mut p, bbp.tables.regexp_emoji.EMOJI_POINTS[i].to_i64()) {
+            bbp.vm.regexp_parse.member(mut p, 31, i.to_i64(), 0)
+        }
+        return true
+    }
+    false
+}
+
+priv fn set_character(mut p: bbp.vm.regexp_parse.Parser) -> i64 {
+    if bbp.vm.regexp_parse.eat(mut p, 92) {
+        return bbp.vm.regexp_parse.escape(mut p, true)
+    }
+    let c = bbp.vm.regexp_parse.peek(p, 0)
+    let syntax_chars: [u8] = "()[]{}/-|"
+    for sc in syntax_chars {
+        if c == sc.to_i64() {
+            bbp.vm.regexp_parse.problem(mut p, "Invalid set character", 1)
+            return -1
+        }
+    }
+    if c == bbp.vm.regexp_parse.peek(p, 1) {
+        let reserved: [u8] = "!#$$%&*+,.:;<=>?@^`~"
+        for rc in reserved {
+            if c == rc.to_i64() {
+                bbp.vm.regexp_parse.problem(mut p, "Reserved double punctuator", 1)
+                return -1
+            }
+        }
+    }
+    bbp.vm.regexp_parse.point(mut p)
+}
+
+priv fn set_strings(mut p: bbp.vm.regexp_parse.Parser) -> bool {
+    p.pos += 2
+    if !bbp.vm.regexp_parse.eat(mut p, 123) {
+        bbp.vm.regexp_parse.problem(mut p, "Invalid class string", 1)
+        return false
+    }
+    let strings = false
+    let first = true
+    while p.failure == 0 {
+        let header = p.members.len().to_i64()
+        bbp.vm.regexp_parse.member(mut p, 29, 0, 0)
+        while p.failure == 0 && bbp.vm.regexp_parse.peek(p, 0) != 125 && bbp.vm.regexp_parse.peek(p, 0) != 124 {
+            let c = set_character(mut p)
+            if c < 0 {
+                bbp.vm.regexp_parse.problem(mut p, "Invalid class string character", 1)
+                return false
+            }
+            bbp.vm.regexp_parse.member(mut p, 30, c, 0)
+        }
+        if p.failure != 0 {
+            return false
+        }
+        let count = (p.members.len().to_i64() - header) - 1
+        p.members[header.to_u64()].a = count
+        if count != 1 {
+            strings = true
+        }
+        if !first {
+            bbp.vm.regexp_parse.member(mut p, 32, 0, 0)
+        }
+        first = false
+        if bbp.vm.regexp_parse.eat(mut p, 125) {
+            break
+        }
+        p.pos += 1
+    }
+    strings
+}
+
+priv fn set_operand(mut p: bbp.vm.regexp_parse.Parser, mut frame: SetFrame, strings: bool) {
+    if frame.first {
+        frame.first = false
+        frame.strings = strings
+        return
+    }
+    let op = frame.operation
+    bbp.vm.regexp_parse.member(mut p, op, 0, 0)
+    if frame.operation == 32 {
+        frame.strings = frame.strings || strings
+    }
+    if frame.operation == 33 {
+        frame.strings = frame.strings && strings
+    }
+}
+
+priv fn set_operator(mut p: bbp.vm.regexp_parse.Parser, mut frame: SetFrame) {
+    let op: i64 = 32
+    if bbp.vm.regexp_parse.peek(p, 0) == 38 && bbp.vm.regexp_parse.peek(p, 1) == 38 {
+        if bbp.vm.regexp_parse.peek(p, 2) == 38 {
+            bbp.vm.regexp_parse.problem(mut p, "Invalid intersection", 1)
+            return
+        }
+        op = 33
+    } else if bbp.vm.regexp_parse.peek(p, 0) == 45 && bbp.vm.regexp_parse.peek(p, 1) == 45 {
+        op = 34
+    }
+    if frame.operation >= 0 && frame.operation != op {
+        bbp.vm.regexp_parse.problem(mut p, "Mixed class set operations", 1)
+        return
+    }
+    frame.operation = op
+    if op != 32 {
+        p.pos += 2
+    }
+}
+
+priv fn set_leaf(mut p: bbp.vm.regexp_parse.Parser, mut frame: SetFrame) -> bool {
+    if bbp.vm.regexp_parse.peek(p, 0) == 92 && bbp.vm.regexp_parse.peek(p, 1) == 113 {
+        return set_strings(mut p)
+    }
+    let start = p.members.len().to_i64()
+    let a = set_character(mut p)
+    if a < 0 {
+        if p.members.len().to_i64() == start {
+            bbp.vm.regexp_parse.problem(mut p, "Expected a class set operand", 1)
+            return false
+        }
+        return p.members[start.to_u64()].kind == 31
+    }
+    let b = a
+    if bbp.vm.regexp_parse.peek(p, 0) == 45 && bbp.vm.regexp_parse.peek(p, 1) != 45 {
+        if frame.operation >= 0 && frame.operation != 32 {
+            bbp.vm.regexp_parse.problem(mut p, "Range in set operation", 1)
+            return false
+        }
+        frame.operation = 32
+        p.pos += 1
+        b = set_character(mut p)
+        if b < a {
+            bbp.vm.regexp_parse.problem(mut p, "Invalid character class range", 1)
+            return false
+        }
+    }
+    bbp.vm.regexp_parse.member(mut p, 17, a, b)
+    false
+}
+
+pub fn unicode_set(mut p: bbp.vm.regexp_parse.Parser) -> bbp.vm.regexp_parse.Term {
+    let first = p.members.len().to_i64()
+    let frames: Vec<SetFrame> = []
+    let frame = SetFrame { inverted: bbp.vm.regexp_parse.eat(mut p, 94), first: true, operation: -1, strings: false }
+    while p.failure == 0 {
+        if bbp.vm.regexp_parse.peek(p, 0) < 0 {
+            bbp.vm.regexp_parse.problem(mut p, "Unterminated character class", 1)
+            break
+        }
+        if bbp.vm.regexp_parse.eat(mut p, 93) {
+            if frame.first {
+                bbp.vm.regexp_parse.member(mut p, 28, 0, 0)
+            }
+            if frame.inverted {
+                if frame.strings {
+                    bbp.vm.regexp_parse.problem(mut p, "Cannot complement a string set", 1)
+                    break
+                }
+                bbp.vm.regexp_parse.member(mut p, 35, 0, 0)
+            }
+            if frames.len() == 0 {
+                break
+            }
+            let strings = frame.strings
+            frame = frames.pop() catch { std.NotFound { .. } => break }
+            set_operand(mut p, mut frame, strings)
+            continue
+        }
+        if !frame.first {
+            set_operator(mut p, mut frame)
+        }
+        if p.failure != 0 {
+            break
+        }
+        if bbp.vm.regexp_parse.eat(mut p, 91) {
+            frames.push(frame)
+            frame = SetFrame { inverted: bbp.vm.regexp_parse.eat(mut p, 94), first: true, operation: -1, strings: false }
+        } else {
+            let strings = set_leaf(mut p, mut frame)
+            if p.failure == 0 {
+                set_operand(mut p, mut frame, strings)
+            }
+        }
+    }
+    bbp.vm.regexp_parse.Term {
+        kind: .Set
+        a: first
+        b: p.members.len().to_i64() - first
+        flags: p.modifiers & 1
+        next: 0
+        first_group: 0
+        last_group: 0
+        min_count: -1
+        max_count: 0
+        greedy: true
+    }
+}

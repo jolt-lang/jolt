@@ -1,0 +1,609 @@
+namespace jolt.literals
+
+/// Validated spelling, without choosing a numeric runtime representation.
+@derive(Copy, Eq, Show)
+pub enum NumberKind {
+    Integer
+    BigInteger
+    Float
+    Decimal
+    Ratio
+}
+
+/// Unescaped strings borrow by offset. Decoded strings preserve JVM/JS UTF-16,
+/// including unpaired surrogate escapes, which cannot be stored in UTF-8 text.
+@derive(Eq, Show)
+pub enum StringValue {
+    Source(jolt.tokenizer.Span)
+    Decoded(Vec<u16>)
+}
+
+/// Materialize the value using the exact original source bytes.
+@overflow(wrap)
+pub fn StringValue.to_utf16(sv: StringValue, bytes: [u8]) -> Vec<u16> {
+    match sv {
+        .Source(span) => {
+            let n = span.end - span.start
+            let out: Vec<u16> = Vec.with_capacity(n)
+            let i = span.start
+            while i < span.end {
+                let b = bytes[i]
+                if b < 0x80 {
+                    out.push(b.to_u16())
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            while i < span.end {
+                let b = bytes[i]
+                if b < 0x80 {
+                    out.push(b.to_u16())
+                    i += 1
+                } else {
+                    let (cp, step) = jolt.tokenizer.decode_utf8(bytes, i)
+                    push_utf16(mut out, cp)
+                    i += step
+                }
+            }
+            out
+        }
+        .Decoded(value) => value.clone()
+    }
+}
+
+pub fn push_utf16(mut out: Vec<u16>, cp: u32) {
+    if cp <= 0xffff {
+        out.push(cp.to_u16())
+    } else {
+        let adj = cp - 0x10000
+        out.push((0xd800 + (adj >> 10)).to_u16())
+        out.push((0xdc00 + (adj & 0x3ff)).to_u16())
+    }
+}
+
+priv fn numeric(ch: u32) -> bool {
+    (ch >= '0' && ch <= '9') || jolt.char_classes.unicode_digit(ch)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn ascii_digit_in_base(b: u8, base: u32) -> bool {
+    let v: u32 = if b >= '0' && b <= '9' {
+        (b - '0').to_u32()
+    } else if b >= 'a' && b <= 'z' {
+        (b - 'a').to_u32() + 10
+    } else if b >= 'A' && b <= 'Z' {
+        (b - 'A').to_u32() + 10
+    } else {
+        return false
+    }
+    v < base
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn starts_with_digit(s: [u8]) -> bool {
+    let first = s[0]
+    if first < 0x80 {
+        first >= '0' && first <= '9'
+    } else if first >= 0xd9 && first <= 0xef {
+        starts_with_unicode_digit(s)
+    } else {
+        false
+    }
+}
+
+@cold
+priv fn starts_with_unicode_digit(s: [u8]) -> bool {
+    let (cp, _) = jolt.tokenizer.decode_utf8(s, 0)
+    jolt.char_classes.unicode_digit(cp)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn bytes_eq(bytes: [u8], start: u64, end: u64, expected: [u8]) -> bool {
+    std.bytes.eq(bytes[start..end], expected)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn contains_byte(bytes: [u8], start: u64, end: u64, needle: u8) -> bool {
+    std.bytes.find_byte_opt(bytes[start..end], needle).is_some()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn symbol_slice(s: [u8]) -> bool {
+    let len = s.len()
+    if len == 0 || s[len - 1] == ':' || (len >= 2 && s[0] == ':' && s[1] == ':') {
+        return false
+    }
+    if len <= 16 {
+        if len == 1 && s[0] == '/' {
+            return true
+        }
+        for i in 0..len {
+            if s[i] == '/' {
+                return qualified_symbol(s, i)
+            }
+        }
+        true
+    } else {
+        symbol_long(s)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn qualified_symbol(s: [u8], slash: u64) -> bool {
+    if slash == 0 || s[slash - 1] == ':' {
+        return false
+    }
+    let name = s[(slash + 1)..s.len()]
+    let nlen = name.len()
+    if nlen == 0 || starts_with_digit(name) {
+        return false
+    }
+    (nlen == 1 && name[0] == '/') || std.bytes.find_byte_opt(name, '/').is_none()
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn symbol_long(s: [u8]) -> bool {
+    match std.bytes.find_byte_opt(s, '/') {
+        .Some(slash) => qualified_symbol(s, slash)
+        .None => true
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn symbol(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    symbol_slice(bytes[start..end])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn digits_slice(s: [u8]) -> bool {
+    let len = s.len()
+    if len == 0 {
+        return false
+    }
+    for i in 0..len {
+        if !is_ascii_digit(s[i]) {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn integer_slice(s: [u8]) -> bool {
+    let len = s.len()
+    if len >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+        if len == 2 {
+            return false
+        }
+        for i in 2..len {
+            if !is_ascii_hexdigit(s[i]) {
+                return false
+            }
+        }
+        return true
+    }
+    let r_pos: Option<u64> = .None
+    for i in 0..len {
+        if s[i] == 'r' || s[i] == 'R' {
+            r_pos = .Some(i)
+            break
+        }
+    }
+    if r_pos is .Some(rp) {
+        if rp == 0 || rp > 2 || s[0] == '0' || !digits_slice(s[0..rp]) {
+            return false
+        }
+        let base: u32 = if rp == 1 {
+            (s[0] - '0').to_u32()
+        } else {
+            (s[0] - '0').to_u32() * 10 + (s[1] - '0').to_u32()
+        }
+        if base < 2 || base > 36 || rp + 1 >= len {
+            return false
+        }
+        for i in (rp + 1)..len {
+            if !ascii_digit_in_base(s[i], base) {
+                return false
+            }
+        }
+        return true
+    }
+    if !digits_slice(s) {
+        return false
+    }
+    if len == 1 || s[0] != '0' {
+        return true
+    }
+    for i in 0..len {
+        if s[i] < '0' || s[i] > '7' {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn decimal_slice(s: [u8]) -> bool {
+    let len = s.len()
+    let i: u64 = 0
+    while i < len && is_ascii_digit(s[i]) {
+        i += 1
+    }
+    if i == 0 {
+        return false
+    }
+    if i < len && s[i] == '.' {
+        i += 1
+        while i < len && is_ascii_digit(s[i]) {
+            i += 1
+        }
+    }
+    if i < len && (s[i] == 'e' || s[i] == 'E') {
+        i += 1
+        if i < len && (s[i] == '+' || s[i] == '-') {
+            i += 1
+        }
+        let exp_start = i
+        while i < len && is_ascii_digit(s[i]) {
+            i += 1
+        }
+        if exp_start == i {
+            return false
+        }
+    }
+    i == len
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn number_slice(s: [u8]) -> Option<NumberKind> {
+    let d = if s.len() > 0 && (s[0] == '+' || s[0] == '-') {
+        s[1..s.len()]
+    } else {
+        s
+    }
+    let dlen = d.len()
+    if dlen > 0 && (dlen == 1 || d[0] != '0') {
+        let all_dig = for i in 0..dlen {
+            if !is_ascii_digit(d[i]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_dig {
+            return .Some(.Integer)
+        }
+    }
+    number_slow(d)
+}
+
+@cold
+@overflow(wrap)
+priv fn number_slow(d: [u8]) -> Option<NumberKind> {
+    let dlen = d.len()
+    if std.bytes.find_byte_opt(d, '/') is .Some(slash) {
+        let den = d[(slash + 1)..dlen]
+        if digits_slice(d[0..slash]) && digits_slice(den) {
+            for i in 0..den.len() {
+                if den[i] != '0' {
+                    return .Some(.Ratio)
+                }
+            }
+        }
+        return .None
+    }
+    let has_radix = for i in 0..dlen {
+        if d[i] == 'r' || d[i] == 'R' {
+            break true
+        }
+    } else {
+        false
+    }
+    let big = !has_radix && dlen > 0 && d[dlen - 1] == 'N'
+    let int_end = if big { dlen - 1 } else { dlen }
+    if integer_slice(d[0..int_end]) {
+        return .Some(if big { NumberKind.BigInteger } else { NumberKind.Integer })
+    }
+    if digits_slice(d) {
+        return .None
+    }
+    if dlen > 0 && d[dlen - 1] == 'M' {
+        if decimal_slice(d[0..(dlen - 1)]) { .Some(.Decimal) } else { .None }
+    } else {
+        if decimal_slice(d) { .Some(.Float) } else { .None }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn number(bytes: [u8], start: u64, end: u64) -> Option<NumberKind> {
+    number_slice(bytes[start..end])
+}
+
+/// Flat classification result for an atom token (avoids nested-enum remap in Blood v0.0.22).
+@derive(Copy, Eq, Show)
+pub enum AtomKind {
+    Nil
+    BoolTrue
+    BoolFalse
+    Symbol
+    KeywordPlain
+    KeywordAuto
+    NumInteger
+    NumBigInteger
+    NumFloat
+    NumDecimal
+    NumRatio
+    InvalidNumber
+    InvalidSymbol
+    InvalidKeyword
+}
+
+@inline(always)
+priv fn atom_of_number(opt: Option<NumberKind>) -> AtomKind {
+    match opt {
+        .Some(.Integer) => .NumInteger
+        .Some(.BigInteger) => .NumBigInteger
+        .Some(.Float) => .NumFloat
+        .Some(.Decimal) => .NumDecimal
+        .Some(.Ratio) => .NumRatio
+        .None => .InvalidNumber
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn classify_atom(bytes: [u8], start: u64, end: u64) -> AtomKind {
+    let s = bytes[start..end]
+    let len = s.len()
+    let first = s[0]
+    if first < 0x80 {
+        match first {
+            ':' => {
+                let kw = s[1..len]
+                return if symbol_slice(kw) {
+                    if kw[0] == ':' { .KeywordAuto } else { .KeywordPlain }
+                } else {
+                    .InvalidKeyword
+                }
+            }
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => {
+                return atom_of_number(number_slice(s))
+            }
+            '+' | '-' => {
+                if len == 1 {
+                    return .Symbol
+                }
+                if starts_with_digit(s[1..len]) {
+                    return atom_of_number(number_slice(s))
+                }
+            }
+            'n' => {
+                if len == 3 && s[1] == 'i' && s[2] == 'l' {
+                    return .Nil
+                }
+            }
+            't' => {
+                if len == 4 && s[1] == 'r' && s[2] == 'u' && s[3] == 'e' {
+                    return .BoolTrue
+                }
+            }
+            'f' => {
+                if len == 5 && s[1] == 'a' && s[2] == 'l' && s[3] == 's' && s[4] == 'e' {
+                    return .BoolFalse
+                }
+            }
+            _ => ()
+        }
+    } else if first >= 0xd9 && first <= 0xef && starts_with_unicode_digit(s) {
+        return atom_of_number(number_slice(s))
+    }
+    if symbol_slice(s) {
+        .Symbol
+    } else {
+        .InvalidSymbol
+    }
+}
+
+// Character.digit(char, radix) additionally accepts BMP decimal digits and
+// fullwidth Latin letters. This is only on the escaped-literal path.
+priv fn digit(ch: u32, radix: u32) -> Option<u32> {
+    let value: u32 = if jolt.char_classes.unicode_digit(ch) {
+        let zero = ch
+        while zero > 0 && jolt.char_classes.unicode_digit(zero - 1) {
+            zero -= 1
+        }
+        ch - zero
+    } else if ch >= 0xff21 && ch <= 0xff3a {
+        ch - 0xff21 + 10
+    } else if ch >= 0xff41 && ch <= 0xff5a {
+        ch - 0xff41 + 10
+    } else if ch >= '0' && ch <= '9' {
+        ch - '0'
+    } else if ch >= 'a' && ch <= 'z' {
+        ch - 'a' + 10
+    } else if ch >= 'A' && ch <= 'Z' {
+        ch - 'A' + 10
+    } else {
+        return .None
+    }
+    if value < radix { .Some(value) } else { .None }
+}
+
+pub fn character(bytes: [u8], start: u64, end: u64) -> Option<u32> {
+    if bytes_eq(bytes, start, end, b"newline")
+        || bytes_eq(bytes, start, end, b"\r")
+        || bytes_eq(bytes, start, end, b"\r\n")
+        || bytes_eq(bytes, start, end, b"\r\x0c")
+    {
+        return .Some('\n')
+    }
+    if bytes_eq(bytes, start, end, b"space") { return .Some(' ') }
+    if bytes_eq(bytes, start, end, b"tab") { return .Some('\t') }
+    if bytes_eq(bytes, start, end, b"backspace") { return .Some(8) }
+    if bytes_eq(bytes, start, end, b"formfeed") { return .Some(12) }
+    if bytes_eq(bytes, start, end, b"return") { return .Some('\r') }
+
+    if start >= end {
+        return .None
+    }
+    let (first, step1) = jolt.tokenizer.decode_utf8(bytes, start)
+    if start + step1 == end {
+        return if first <= 0xffff { .Some(first) } else { .None }
+    }
+    let radix: u32 = if first == 'u' {
+        16
+    } else if first == 'o' {
+        8
+    } else {
+        return .None
+    }
+    let exact = first == 'u'
+    let i = start + step1
+    let count: u64 = 0
+    let value: u32 = 0
+    while i < end {
+        let (ch, step) = jolt.tokenizer.decode_utf8(bytes, i)
+        let .Some(d) = digit(ch, radix) else { return .None }
+        value = value * radix + d
+        count += 1
+        i += step
+    }
+    if exact && count != 4 {
+        return .None
+    }
+    if !exact && (count < 1 || count > 3 || value > 255) {
+        return .None
+    }
+    // Match Rust char::from_u32: reject UTF-16 surrogates and values > U+10FFFF.
+    if (value >= 0xd800 && value <= 0xdfff) || value > 0x10ffff {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn escape_terminator(ch: u32) -> bool {
+    if ch < 0x80 {
+        return (jolt.tokenizer.CLASSES[ch.to_u64()]
+            & (jolt.tokenizer.SPACE | jolt.tokenizer.MACRO)) != 0
+    }
+    ch == 0x1680
+        || (ch >= 0x2000 && ch <= 0x2006)
+        || (ch >= 0x2008 && ch <= 0x200a)
+        || ch == 0x2028
+        || ch == 0x2029
+        || ch == 0x205f
+        || ch == 0x3000
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidEscapeSpan {
+    pub span: jolt.tokenizer.Span
+}
+
+@inline(always)
+pub fn string(bytes: [u8], span: jolt.tokenizer.Span) -> StringValue fails { InvalidEscapeSpan } {
+    if std.bytes.find_any2(bytes[span.start..span.end], '\\', '\r').is_none() {
+        return .Source(span)
+    }
+    string_decoded(bytes, span)?
+}
+
+@cold
+priv fn string_decoded(bytes: [u8], span: jolt.tokenizer.Span) -> StringValue fails { InvalidEscapeSpan } {
+    let value: Vec<u16> = []
+    let i = span.start
+    while i < span.end {
+        let offset = i
+        let (ch, step) = jolt.tokenizer.decode_utf8(bytes, i)
+        i += step
+        if ch == '\r' {
+            if i < span.end && (bytes[i] == '\n' || bytes[i] == 0x0c) {
+                i += 1
+            }
+            value.push('\n')
+        } else if ch != '\\' {
+            push_utf16(mut value, ch)
+        } else {
+            let err_span = jolt.tokenizer.Span { start: offset, end: offset + 1 }
+            if i >= span.end {
+                fail InvalidEscapeSpan { span: err_span }
+            }
+            let (esc, esc_step) = jolt.tokenizer.decode_utf8(bytes, i)
+            i += esc_step
+            let decoded: u16 = match esc {
+                't' => '\t'
+                'r' => '\r'
+                'n' => '\n'
+                '\\' => '\\'
+                '"' => '"'
+                'b' => 8
+                'f' => 12
+                'u' => {
+                    let n: u32 = 0
+                    for _ in 0..4 {
+                        if i >= span.end {
+                            fail InvalidEscapeSpan { span: err_span }
+                        }
+                        let (hc, hstep) = jolt.tokenizer.decode_utf8(bytes, i)
+                        i += hstep
+                        let .Some(d) = digit(hc, 16) else {
+                            fail InvalidEscapeSpan { span: err_span }
+                        }
+                        n = n * 16 + d
+                    }
+                    n.to_u16()
+                }
+                _ => {
+                    if !numeric(esc) {
+                        fail InvalidEscapeSpan { span: err_span }
+                    }
+                    let .Some(d0) = digit(esc, 8) else {
+                        fail InvalidEscapeSpan { span: err_span }
+                    }
+                    let n: u32 = d0
+                    for _ in 1..3 {
+                        if i >= span.end {
+                            break
+                        }
+                        let (oc, ostep) = jolt.tokenizer.decode_utf8(bytes, i)
+                        if escape_terminator(oc) {
+                            break
+                        }
+                        i += ostep
+                        let .Some(d) = digit(oc, 8) else {
+                            fail InvalidEscapeSpan { span: err_span }
+                        }
+                        n = n * 8 + d
+                    }
+                    if n > 255 {
+                        fail InvalidEscapeSpan { span: err_span }
+                    }
+                    n.to_u16()
+                }
+            }
+            value.push(decoded)
+        }
+    }
+    .Decoded(move value)
+}

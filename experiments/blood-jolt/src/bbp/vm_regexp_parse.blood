@@ -1,0 +1,1027 @@
+namespace bbp.vm.regexp_parse
+
+priv fn digit(c: i64) -> i64 {
+    if 48 <= c && c <= 57 {
+        return c - 48
+    }
+    if 97 <= c && c <= 102 {
+        return (c - 97) + 10
+    }
+    if 65 <= c && c <= 70 {
+        return (c - 65) + 10
+    }
+    16
+}
+
+priv fn in_ranges(ranges: [u32], c: i64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = ranges.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < ranges[2 * mid].to_i64() {
+            hi = mid
+        } else if c > ranges[2 * mid + 1].to_i64() {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn identifier_char(c: i64, first: bool) -> bool {
+    if c < 128 {
+        return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 36 || c == 95 || (!first && digit(c) < 10)
+    }
+    if first {
+        return in_ranges(bbp.tables.js_identifiers.ID_START, c)
+    }
+    c == 8204 || c == 8205 || in_ranges(bbp.tables.js_identifiers.ID_CONTINUE, c)
+}
+
+priv fn append_point(mut units: Vec<u16>, cp: i64) {
+    if cp <= 65535 {
+        units.push(cp.to_u16())
+    } else {
+        units.push((55296 + ((cp - 65536) >> 10)).to_u16())
+        units.push((56320 + (cp & 1023)).to_u16())
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Atom {
+    Char
+    Dot
+    Assert
+    Class
+    Set
+    Group
+    Look
+    Behind
+    Backreference
+    Alternative
+}
+
+@derive(Copy, Eq)
+pub struct Name {
+    pub start: i64
+    pub count: i64
+}
+
+@derive(Copy, Eq)
+pub struct Op {
+    pub kind: i64
+    pub flags: i64
+    pub a: i64
+    pub b: i64
+    pub c: i64
+    pub d: i64
+}
+
+pub struct Term {
+    pub kind: Atom
+    pub a: i64
+    pub b: i64
+    pub flags: i64
+    pub next: i64
+    pub first_group: i64
+    pub last_group: i64
+    pub min_count: i64
+    pub max_count: i64
+    pub greedy: bool
+}
+
+pub fn Term.default() -> Term {
+    Term {
+        kind: .Char
+        a: 0
+        b: 0
+        flags: 0
+        next: 0
+        first_group: 0
+        last_group: 0
+        min_count: -1
+        max_count: 0
+        greedy: true
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ParseFrame {
+    pub first: i64
+    pub last: i64
+    pub tail: i64
+    pub old_modifiers: i64
+    pub before_group: i64
+    pub id: i64
+    pub flags: i64
+    pub kind: Atom
+}
+
+pub struct Parser {
+    pub input: Vec<u16>
+    pub flags_text: Vec<u16>
+    pub pos: i64
+    pub flags: i64
+    pub modifiers: i64
+    pub unicode: bool
+    pub failure: i64
+    pub message: Vec<u16>
+    pub terms: Vec<Term>
+    pub groups: Vec<Name>
+    pub names: Vec<u16>
+    pub members: Vec<Op>
+    pub ops: Vec<Op>
+    pub repeats: i64
+    pub work: i64
+    pub allowance: i64
+    pub total_groups: i64
+    pub named: bool
+    pub set_size: i64
+}
+
+pub fn max_compile_steps() -> i64 {
+    1000000
+}
+
+pub fn Parser.with_allowance(allowance: i64) -> Parser {
+    Parser {
+        input: []
+        flags_text: []
+        pos: 0
+        flags: 0
+        modifiers: 0
+        unicode: false
+        failure: 0
+        message: []
+        terms: []
+        groups: []
+        names: []
+        members: []
+        ops: []
+        repeats: 0
+        work: 0
+        allowance
+        total_groups: 0
+        named: false
+        set_size: 0
+    }
+}
+
+priv fn min_i64(a: i64, b: i64) -> i64 { if b < a { b } else { a } }
+
+priv fn push_ascii_u16(mut out: Vec<u16>, s: [u8]) {
+    out.reserve(s.len())
+    for c in s {
+        out.push(c.to_u16())
+    }
+}
+
+priv fn eq_bytes_str(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    if a.len() != bs.len() {
+        return false
+    }
+    for i in 0..bs.len() {
+        if a[i] != bs[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Exact equivalent of Rust `regexp_parse::alias` (splits on comma; does NOT accept whole joined string).
+priv fn prop_alias_eq(idx: u64, key: [u8]) -> bool {
+    let (start, end) = bbp.tables.regexp_properties.property_alias_range(idx)
+    let klen = key.len()
+    let seg_start = start
+    let pos = start
+    loop {
+        if pos == end || bbp.tables.regexp_properties.PROPERTY_ALIAS_BYTES[pos] == 44 {
+            if pos - seg_start == klen {
+                let eq = for i in 0..klen {
+                    if bbp.tables.regexp_properties.PROPERTY_ALIAS_BYTES[seg_start + i] != key[i] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if eq {
+                    return true
+                }
+            }
+            if pos == end {
+                return false
+            }
+            seg_start = pos + 1
+        }
+        pos += 1
+    }
+}
+
+pub fn problem(mut p: Parser, reason: [u8], kind: i64) {
+    if p.failure != 0 {
+        return
+    }
+    p.failure = kind
+    if kind == 1 {
+        push_ascii_u16(mut p.message, "Invalid regular expression: /")
+        p.message.reserve(p.input.len() + p.flags_text.len() + 3)
+        for u in p.input {
+            p.message.push(u)
+        }
+        p.message.push(47)
+        for u in p.flags_text {
+            p.message.push(u)
+        }
+        p.message.push(58)
+        p.message.push(32)
+    }
+    push_ascii_u16(mut p.message, reason)
+}
+
+@inline(always)
+pub fn spend(mut p: Parser, n: i64) -> bool {
+    if p.failure != 0 {
+        return false
+    }
+    p.work = p.work.wrapping_add(n)
+    if p.work <= p.allowance {
+        return true
+    }
+    problem(mut p, "regular expression step limit exceeded", 2)
+    false
+}
+
+pub fn peek(p: Parser, delta: i64) -> i64 {
+    let idx = p.pos + delta
+    if idx < p.input.len().to_i64() {
+        p.input[idx.to_u64()].to_i64()
+    } else {
+        -1
+    }
+}
+
+priv fn take(mut p: Parser) -> i64 {
+    if p.pos >= p.input.len().to_i64() {
+        return -1
+    }
+    let ch = p.input[p.pos.to_u64()].to_i64()
+    p.pos += 1
+    ch
+}
+
+pub fn eat(mut p: Parser, c: i64) -> bool {
+    if peek(p, 0) != c {
+        return false
+    }
+    p.pos += 1
+    true
+}
+
+@overflow(wrap)
+pub fn point(mut p: Parser) -> i64 {
+    let c = take(mut p)
+    if p.unicode && c >= 55296 && c <= 56319 && peek(p, 0) >= 56320 && peek(p, 0) <= 57343 {
+        let trail = take(mut p)
+        return ((65536 + ((c - 55296) << 10)) + trail) - 56320
+    }
+    c
+}
+
+pub fn member(mut p: Parser, kind: i64, a: i64, b: i64) {
+    if !spend(mut p, 1) {
+        return
+    }
+    if p.members.len() >= 1048576 {
+        problem(mut p, "Regular expression member limit exceeded", 2)
+        return
+    }
+    p.members.push(Op { kind, flags: 0, a, b, c: 0, d: 0 })
+}
+
+priv fn number(mut p: Parser) -> i64 {
+    let start = p.pos
+    let n: i64 = 0
+    while digit(peek(p, 0)) < 10 {
+        n = min_i64(4294967294, (n.wrapping_mul(10).wrapping_add(take(mut p))) - 48)
+    }
+    if start == p.pos { -1 } else { n }
+}
+
+priv fn repeat_bounds(mut p: Parser) -> (i64, i64) {
+    let low = number(mut p)
+    let high = low
+    if eat(mut p, 44) {
+        high = number(mut p)
+        if high < 0 {
+            high = 4294967295
+        }
+    }
+    if low < 0 || !eat(mut p, 125) {
+        return (-1, -1)
+    }
+    (low, high)
+}
+
+priv fn hex(mut p: Parser, length: i64) -> i64 {
+    let start = p.pos
+    let brace = length == 4 && p.unicode && eat(mut p, 123)
+    let digits = p.pos
+    let code: i64 = 0
+    while (brace || (p.pos - digits) < length) && digit(peek(p, 0)) < 16 {
+        code = min_i64(1114112, code.wrapping_mul(16).wrapping_add(digit(take(mut p))))
+    }
+    if (brace && (digits == p.pos || !eat(mut p, 125))) || (!brace && (p.pos - digits) != length) || code > 1114111 {
+        p.pos = start
+        if p.unicode {
+            problem(mut p, "Invalid escape", 1)
+        }
+        return -1
+    }
+    code
+}
+
+@overflow(wrap)
+priv fn unicode_escape(mut p: Parser) -> i64 {
+    let brace = peek(p, 0) == 123
+    let c = hex(mut p, 4)
+    if c < 0 {
+        return 117
+    }
+    if p.unicode && !brace && c >= 55296 && c <= 56319 && peek(p, 0) == 92 && peek(p, 1) == 117 && peek(p, 2) != 123 {
+        let saved = p.pos
+        p.pos += 2
+        let d = hex(mut p, 4)
+        if d >= 56320 && d <= 57343 {
+            return ((65536 + ((c - 55296) << 10)) + d) - 56320
+        }
+        p.pos = saved
+    }
+    c
+}
+
+priv fn read_name(mut p: Parser) -> Name {
+    let start = p.names.len().to_i64()
+    while peek(p, 0) != -1 && peek(p, 0) != 62 {
+        let c = point(mut p)
+        if c == 92 && eat(mut p, 117) {
+            c = unicode_escape(mut p)
+        }
+        if !identifier_char(c, p.names.len().to_i64() == start) {
+            problem(mut p, "Invalid capture group name", 1)
+            return Name { start: 0, count: 0 }
+        }
+        append_point(mut p.names, c)
+    }
+    if !eat(mut p, 62) || p.names.len().to_i64() == start {
+        problem(mut p, "Invalid capture group name", 1)
+    }
+    Name { start, count: p.names.len().to_i64() - start }
+}
+
+priv fn group_modifiers(mut p: Parser) {
+    let enable: i64 = 0
+    let disable: i64 = 0
+    let removing = false
+    while peek(p, 0) != 58 && peek(p, 0) >= 0 {
+        let c = take(mut p)
+        if c == 45 && !removing {
+            removing = true
+            continue
+        }
+        let bit: i64 = match c {
+            105 => 1
+            109 => 2
+            115 => 4
+            _ => 0
+        }
+        if bit == 0 {
+            problem(mut p, "Invalid group", 1)
+            return
+        }
+        if ((enable | disable) & bit) != 0 {
+            problem(mut p, "Repeated flag in flag group", 1)
+            return
+        }
+        if removing {
+            disable |= bit
+        } else {
+            enable |= bit
+        }
+    }
+    if !eat(mut p, 58) || (removing && disable == 0) {
+        problem(mut p, "Invalid group", 1)
+        return
+    }
+    p.modifiers = (p.modifiers | enable) & (-1 ^ disable)
+}
+
+priv fn property(mut p: Parser, invert: bool, bracket: bool) {
+    if !eat(mut p, 123) {
+        problem(mut p, "Invalid Unicode property escape", 1)
+        return
+    }
+    let key: Vec<u8> = []
+    while peek(p, 0) != 125 && peek(p, 0) >= 0 {
+        let c = take(mut p)
+        if c > 127 {
+            problem(mut p, "Invalid Unicode property name", 1)
+            return
+        }
+        key.push(c.to_u8())
+    }
+    if !eat(mut p, 125) {
+        problem(mut p, "Unterminated Unicode property escape", 1)
+        return
+    }
+    let sets = (p.flags & 64) != 0
+    if sets && bbp.vm.regexp_sets.string_property(mut p, key.view_of(), invert) {
+        return
+    }
+    let group: bbp.tables.regexp_properties.Group = .Binary
+    let start: u64 = 0
+    let kv = key.view_of()
+    for i in 0..kv.len() {
+        if kv[i] != 61 {
+            continue
+        }
+        let prefix = kv[0..i]
+        start = i + 1
+        if eq_bytes_str(prefix, "gc") || eq_bytes_str(prefix, "General_Category") {
+            group = .Category
+        } else if eq_bytes_str(prefix, "sc") || eq_bytes_str(prefix, "Script") {
+            group = .Script
+        } else if eq_bytes_str(prefix, "scx") || eq_bytes_str(prefix, "Script_Extensions") {
+            group = .ScriptExtensions
+        } else {
+            if bracket {
+                problem(mut p, "Invalid property name in character class", 1)
+            } else {
+                problem(mut p, "Unknown Unicode property", 1)
+            }
+            return
+        }
+        break
+    }
+    let suffix = kv[start..kv.len()]
+    let pcount = bbp.tables.regexp_properties.PROPERTY_COUNT
+    for idx in 0..pcount {
+        let rg = bbp.tables.regexp_properties.property_group(idx)
+        if rg != group && !(start == 0 && rg == .Category) {
+            continue
+        }
+        if !prop_alias_eq(idx, suffix) {
+            continue
+        }
+        let r_start = bbp.tables.regexp_properties.PROPERTY_STARTS[idx]
+        let r_count = bbp.tables.regexp_properties.PROPERTY_COUNTS[idx]
+        if sets {
+            if !bbp.vm.regexp_sets.set_budget(mut p, r_count.to_i64()) {
+                return
+            }
+            member(mut p, 28, (r_count / 2).to_i64(), 0)
+        }
+        let next: i64 = 0
+        let pair_count = r_count / 2
+        for i in 0..pair_count {
+            let j = (r_start + (2 * i)).to_u64()
+            let a = bbp.tables.regexp_properties.RANGES[j].to_i64()
+            let b = bbp.tables.regexp_properties.RANGES[j + 1].to_i64()
+            if sets || !invert {
+                member(mut p, 17, a, b)
+            } else if next < a {
+                member(mut p, 17, next, a - 1)
+            }
+            if p.failure != 0 {
+                return
+            }
+            next = b + 1
+        }
+        if sets && invert {
+            member(mut p, 35, 0, 0)
+        } else if invert && next <= 1114111 {
+            member(mut p, 17, next, 1114111)
+        }
+        return
+    }
+    if bracket {
+        problem(mut p, "Invalid property name in character class", 1)
+    } else {
+        problem(mut p, "Unknown Unicode property", 1)
+    }
+}
+
+pub fn escape(mut p: Parser, bracket: bool) -> i64 {
+    let c = point(mut p)
+    if c < 0 {
+        problem(mut p, "Trailing backslash", 1)
+        return -1
+    }
+    let kind: i64 = match c {
+        100 => 0
+        68 => 1
+        119 => 2
+        87 => 3
+        115 => 4
+        83 => 5
+        _ => -1
+    }
+    if kind >= 0 {
+        member(mut p, 18, kind, 0)
+        return -1
+    }
+    if (c == 112 || c == 80) && p.unicode {
+        property(mut p, c == 80, bracket)
+        return -1
+    }
+    if c == 117 {
+        return unicode_escape(mut p)
+    }
+    if c == 120 {
+        let n = hex(mut p, 2)
+        return if n < 0 { 120 } else { n }
+    }
+    if c == 110 { return 10 }
+    if c == 114 { return 13 }
+    if c == 102 { return 12 }
+    if c == 116 { return 9 }
+    if c == 118 { return 11 }
+    if c == 98 { return 8 }
+    if c == 99 && ((peek(p, 0) >= 97 && peek(p, 0) <= 122) || (peek(p, 0) >= 65 && peek(p, 0) <= 90)) {
+        return take(mut p) & 31
+    }
+    if c == 99 && !p.unicode {
+        if bracket && (digit(peek(p, 0)) < 10 || peek(p, 0) == 95) {
+            return take(mut p) & 31
+        }
+        p.pos -= 1
+        return 92
+    }
+    if c == 48 && digit(peek(p, 0)) >= 10 {
+        return 0
+    }
+    if !p.unicode && digit(c) <= 7 {
+        let value = digit(c)
+        let count: i64 = if value < 4 { 2 } else { 1 }
+        for _ in 0..count {
+            if digit(peek(p, 0)) > 7 {
+                break
+            }
+            value = (8 * value) + digit(take(mut p))
+        }
+        return value
+    }
+    if p.unicode {
+        let syntax_ok: [u8] = "^$$\\.*+?()[]{}|/"
+        for ok in syntax_ok {
+            if c == ok.to_i64() {
+                return c
+            }
+        }
+        if bracket && c == 45 {
+            return c
+        }
+        if bracket && (p.flags & 64) != 0 {
+            let v_ok: [u8] = "&-!#%,:;<=>@`~"
+            for ok in v_ok {
+                if c == ok.to_i64() {
+                    return c
+                }
+            }
+        }
+        problem(mut p, "Invalid escape", 1)
+    }
+    c
+}
+
+priv fn class_character(mut p: Parser) -> i64 {
+    if eat(mut p, 92) {
+        return escape(mut p, true)
+    }
+    point(mut p)
+}
+
+priv fn character_class(mut p: Parser) -> Term {
+    if (p.flags & 64) != 0 {
+        return bbp.vm.regexp_sets.unicode_set(mut p)
+    }
+    let first = p.members.len().to_i64()
+    let inverted = eat(mut p, 94)
+    while peek(p, 0) >= 0 && peek(p, 0) != 93 && p.failure == 0 {
+        let a = class_character(mut p)
+        if peek(p, 0) == 45 && peek(p, 1) != 93 && peek(p, 1) >= 0 {
+            p.pos += 1
+            let b = class_character(mut p)
+            if a < 0 || b < 0 {
+                if p.unicode {
+                    problem(mut p, "Invalid character class range", 1)
+                    break
+                }
+                if a >= 0 {
+                    member(mut p, 17, a, a)
+                }
+                member(mut p, 17, 45, 45)
+                if b >= 0 {
+                    member(mut p, 17, b, b)
+                }
+            } else if b < a {
+                problem(mut p, "Range out of order in character class", 1)
+                break
+            } else {
+                member(mut p, 17, a, b)
+            }
+        } else if a >= 0 {
+            member(mut p, 17, a, a)
+        }
+    }
+    if !eat(mut p, 93) {
+        problem(mut p, "Unterminated character class", 1)
+    }
+    let flags = p.modifiers & 1
+    Term {
+        kind: .Class
+        a: first
+        b: p.members.len().to_i64() - first
+        flags: if inverted { flags | 8 } else { flags }
+        next: 0
+        first_group: 0
+        last_group: 0
+        min_count: -1
+        max_count: 0
+        greedy: true
+    }
+}
+
+priv fn atom(mut p: Parser) -> Term {
+    let c = point(mut p)
+    let fold = p.modifiers & 1
+    let boundary = fold | (p.modifiers & 2)
+    if c == 91 {
+        return character_class(mut p)
+    }
+    if c == 46 {
+        return Term { kind: .Dot, a: 0, b: 0, flags: p.modifiers & 4, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true }
+    }
+    if c == 94 || c == 36 {
+        return Term { kind: .Assert, a: if c == 94 { 0 } else { 1 }, b: 0, flags: boundary, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true }
+    }
+    if c == 92 {
+        let after = peek(p, 0)
+        if after == 98 || after == 66 {
+            p.pos += 1
+            return Term { kind: .Assert, a: if after == 98 { 2 } else { 3 }, b: 0, flags: boundary, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true }
+        }
+        if after >= 49 && after <= 57 {
+            let saved = p.pos
+            let ref_id = number(mut p)
+            if ref_id <= p.total_groups {
+                return Term { kind: .Backreference, a: ref_id, b: 0, flags: fold, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true }
+            }
+            if p.unicode {
+                problem(mut p, "Invalid backreference", 1)
+            }
+            p.pos = saved
+        }
+        if after == 107 && (p.unicode || p.named) {
+            p.pos += 1
+            if !eat(mut p, 60) {
+                problem(mut p, "Invalid named backreference", 1)
+            }
+            let key = read_name(mut p)
+            return Term { kind: .Backreference, a: key.start, b: key.count, flags: fold, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true }
+        }
+        let start = p.members.len().to_i64()
+        let literal = escape(mut p, false)
+        if literal < 0 {
+            let kind: Atom = if (p.flags & 64) != 0 { .Set } else { .Class }
+            return Term { kind, a: start, b: p.members.len().to_i64() - start, flags: fold, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true }
+        }
+        return Term { kind: .Char, a: literal, b: 0, flags: fold, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true }
+    }
+    if c == 123 && !p.unicode {
+        let saved = p.pos
+        let (low, _) = repeat_bounds(mut p)
+        p.pos = saved
+        if low >= 0 {
+            problem(mut p, "Nothing to repeat", 1)
+        }
+    }
+    if c == 42 || c == 43 || c == 63 {
+        problem(mut p, "Nothing to repeat", 1)
+    }
+    if p.unicode && (c == 123 || c == 125) {
+        problem(mut p, "Lone quantifier brackets", 1)
+    }
+    if p.unicode && c == 93 {
+        problem(mut p, "Invalid regular expression character", 1)
+    }
+    Term { kind: .Char, a: c, b: 0, flags: fold, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true }
+}
+
+priv fn put_term(mut p: Parser, move t: Term) -> i64 {
+    if !spend(mut p, 1) {
+        return 0
+    }
+    let n = p.terms.len().to_i64()
+    if n >= 1048576 {
+        problem(mut p, "Regular expression size limit exceeded", 2)
+        return 0
+    }
+    p.terms.push(move t)
+    n
+}
+
+priv fn quantifier(mut p: Parser, mut term: Term) {
+    let low: i64 = 0
+    let high: i64 = 4294967295
+    let saved = p.pos
+    if eat(mut p, 63) {
+        high = 1
+    } else if eat(mut p, 43) {
+        low = 1
+    } else if eat(mut p, 42) {
+    } else if eat(mut p, 123) {
+        let (lo, hi) = repeat_bounds(mut p)
+        low = lo
+        high = hi
+        if low < 0 {
+            p.pos = saved
+            if p.unicode {
+                if term.kind == .Assert {
+                    problem(mut p, "Lone quantifier brackets", 1)
+                } else {
+                    problem(mut p, "Incomplete quantifier", 1)
+                }
+            }
+            return
+        }
+        if high < low {
+            problem(mut p, "Numbers out of order in quantifier", 1)
+            return
+        }
+    } else {
+        return
+    }
+    if term.kind == .Assert {
+        problem(mut p, "Nothing to repeat", 1)
+        return
+    }
+    if term.kind == .Behind || (term.kind == .Look && p.unicode) {
+        problem(mut p, "Invalid quantifier", 1)
+        return
+    }
+    term.min_count = low
+    term.max_count = high
+    term.greedy = !eat(mut p, 63)
+}
+
+priv fn append_term(mut p: Parser, mut frames: Vec<ParseFrame>, move t: Term) {
+    let item = put_term(mut p, move t)
+    if p.failure != 0 {
+        return
+    }
+    let top = frames.len() - 1
+    if frames[top].tail == 0 {
+        p.terms[frames[top].last.to_u64()].a = item
+    } else {
+        p.terms[frames[top].tail.to_u64()].next = item
+    }
+    frames[top].tail = item
+}
+
+priv fn open_group(mut p: Parser, mut frames: Vec<ParseFrame>) {
+    if !spend(mut p, 1) {
+        return
+    }
+    let before_group = p.groups.len().to_i64()
+    let old = p.modifiers
+    let capture = true
+    let kind: Atom = .Group
+    let negative = false
+    let name = Name { start: 0, count: 0 }
+    if eat(mut p, 63) {
+        capture = false
+        if eat(mut p, 60) {
+            if peek(p, 0) == 61 || peek(p, 0) == 33 {
+                kind = .Behind
+                negative = take(mut p) == 33
+            } else {
+                name = read_name(mut p)
+                capture = true
+            }
+        } else if peek(p, 0) == 61 || peek(p, 0) == 33 {
+            kind = .Look
+            negative = take(mut p) == 33
+        } else if !eat(mut p, 58) {
+            group_modifiers(mut p)
+        }
+    }
+    if p.failure != 0 {
+        return
+    }
+    let id: i64 = 0
+    if capture {
+        id = p.groups.len().to_i64()
+        p.groups.push(name)
+    }
+    let branch = put_term(mut p, Term { kind: .Alternative, a: 0, b: 0, flags: 0, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true })
+    if p.failure != 0 {
+        return
+    }
+    let flags: i64 = if kind != .Group && negative { 32 } else { 0 }
+    frames.push(ParseFrame { first: branch, last: branch, tail: 0, old_modifiers: old, before_group, id, flags, kind })
+}
+
+priv fn close_group(mut p: Parser, mut frames: Vec<ParseFrame>) {
+    let f = frames.pop() catch { std.NotFound { .. } => return }
+    p.modifiers = f.old_modifiers
+    let t = Term {
+        kind: f.kind
+        a: f.first
+        b: f.id
+        flags: f.flags
+        next: 0
+        first_group: f.before_group
+        last_group: p.groups.len().to_i64() - 1
+        min_count: -1
+        max_count: 0
+        greedy: true
+    }
+    quantifier(mut p, mut t)
+    if p.failure != 0 {
+        return
+    }
+    append_term(mut p, mut frames, move t)
+}
+
+priv fn parse_flags(mut p: Parser, flags: [u16]) {
+    p.flags_text.clear()
+    p.flags_text.reserve(flags.len())
+    for c in flags {
+        p.flags_text.push(c)
+    }
+    for c in flags {
+        let bit: i64 = match c {
+            100 => 1
+            103 => 2
+            105 => 4
+            109 => 8
+            115 => 16
+            117 => 32
+            118 => 64
+            121 => 128
+            _ => 0
+        }
+        if bit == 0 || (p.flags & bit) != 0 {
+            p.flags = 0
+            if p.failure == 0 {
+                p.failure = 1
+                push_ascii_u16(mut p.message, "Invalid flags supplied to RegExp constructor '")
+                p.message.reserve(flags.len() + 1)
+                for ch in flags {
+                    p.message.push(ch)
+                }
+                p.message.push(39)
+            }
+            return
+        }
+        p.flags |= bit
+    }
+    if (p.flags & 96) == 96 {
+        if p.failure == 0 {
+            p.failure = 1
+            push_ascii_u16(mut p.message, "Invalid flags supplied to RegExp constructor '")
+            p.message.reserve(flags.len() + 1)
+            for ch in flags {
+                p.message.push(ch)
+            }
+            p.message.push(39)
+        }
+        p.flags = 0
+        return
+    }
+    p.unicode = (p.flags & 96) != 0
+    if (p.flags & 4) != 0 {
+        p.modifiers |= 1
+    }
+    if (p.flags & 16) != 0 {
+        p.modifiers |= 4
+    }
+    if (p.flags & 8) != 0 {
+        p.modifiers |= 2
+    }
+}
+
+priv fn count_groups(mut p: Parser) {
+    let bracket = false
+    let i: i64 = 0
+    let ilen = p.input.len().to_i64()
+    while i < ilen {
+        let ch = p.input[i.to_u64()]
+        i += 1
+        if ch == 92 {
+            i += 1
+            continue
+        }
+        if ch == 91 {
+            bracket = true
+        }
+        if ch == 93 {
+            bracket = false
+        }
+        if ch != 40 || bracket {
+            continue
+        }
+        if i < ilen && p.input[i.to_u64()] == 63 {
+            if i + 2 >= ilen || p.input[(i + 1).to_u64()] != 60 || p.input[(i + 2).to_u64()] == 61 || p.input[(i + 2).to_u64()] == 33 {
+                continue
+            }
+            p.named = true
+        }
+        p.total_groups += 1
+    }
+}
+
+priv fn alternatives(mut p: Parser) -> i64 {
+    let root = put_term(mut p, Term { kind: .Alternative, a: 0, b: 0, flags: 0, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true })
+    if p.failure != 0 {
+        return 0
+    }
+    let frames: Vec<ParseFrame> = [
+        ParseFrame { first: root, last: root, tail: 0, old_modifiers: p.modifiers, before_group: 0, id: 0, flags: 0, kind: .Alternative }
+    ]
+    while p.failure == 0 {
+        let c = peek(p, 0)
+        if c < 0 {
+            if frames.len() > 1 {
+                problem(mut p, "Unterminated group", 1)
+            }
+            break
+        }
+        if c == 124 {
+            p.pos += 1
+            let branch = put_term(mut p, Term { kind: .Alternative, a: 0, b: 0, flags: 0, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true })
+            if p.failure != 0 {
+                break
+            }
+            let top = frames.len() - 1
+            p.terms[frames[top].last.to_u64()].next = branch
+            frames[top].last = branch
+            frames[top].tail = 0
+            continue
+        }
+        if c == 41 {
+            if frames.len() == 1 {
+                break
+            }
+            p.pos += 1
+            close_group(mut p, mut frames)
+            continue
+        }
+        if c == 40 {
+            p.pos += 1
+            open_group(mut p, mut frames)
+            continue
+        }
+        let before = p.groups.len().to_i64()
+        let t = atom(mut p)
+        if p.failure != 0 {
+            break
+        }
+        t.first_group = before
+        t.last_group = p.groups.len().to_i64() - 1
+        quantifier(mut p, mut t)
+        if p.failure != 0 {
+            break
+        }
+        append_term(mut p, mut frames, move t)
+    }
+    root
+}
+
+pub fn parse(mut p: Parser, pattern: [u16], flags: [u16]) -> i64 {
+    parse_flags(mut p, flags)
+    if p.failure != 0 {
+        return 0
+    }
+    if pattern.len() > 1048576 {
+        problem(mut p, "Regular expression size limit exceeded", 2)
+        return 0
+    }
+    if !spend(mut p, pattern.len().to_i64() + 1) {
+        return 0
+    }
+    p.input.reserve(pattern.len())
+    for u in pattern {
+        p.input.push(u)
+    }
+    p.groups.push(Name { start: 0, count: 0 })
+    p.terms.push(Term { kind: .Alternative, a: 0, b: 0, flags: 0, next: 0, first_group: 0, last_group: 0, min_count: -1, max_count: 0, greedy: true })
+    count_groups(mut p)
+    let root = alternatives(mut p)
+    if p.failure == 0 && p.pos < p.input.len().to_i64() {
+        problem(mut p, "Unmatched ')'", 1)
+    }
+    root
+}
