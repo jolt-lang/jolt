@@ -51,6 +51,11 @@ pub const REG_CTX: u8 = X19
 pub const REG_REGS: u8 = X20
 pub const REG_STEPS: u8 = X21
 pub const REG_SPARE: u8 = X22
+pub const REG_BACKEDGES: u8 = X22
+pub const REG_FP: u8 = X23
+pub const REG_OBJ_FAST: u8 = X24
+pub const REG_PROTO_TBL: u8 = X25
+pub const REG_GLOBAL_VARS: u8 = X26
 
 // Floating-point double registers (D0..D31)
 pub const D0: u8 = 0
@@ -87,6 +92,7 @@ priv enum BranchKind {
     BCond
     Cbz
     Cbnz
+    Adr
 }
 
 @derive(Copy, Eq, Show)
@@ -159,6 +165,15 @@ priv fn write_u32_at(mut code: Vec<u8>, off: u64, insn: u32) {
 
 @overflow(wrap)
 priv fn encode_branch_word(kind: BranchKind, cond_or_rt: u8, delta_bytes: i64) -> Option<u32> {
+    if kind is .Adr {
+        if delta_bytes < -1_048_576 || delta_bytes > 1_048_575 {
+            return .None
+        }
+        let imm21 = delta_bytes.to_u32() & 0x001F_FFFFu32
+        let immlo = imm21 & 3u32
+        let immhi = (imm21 >> 2) & 0x0007_FFFFu32
+        return .Some(0x1000_0000u32 | (immlo << 29) | (immhi << 5) | (cond_or_rt.to_u32() & 0x1Fu32))
+    }
     if (delta_bytes & 3) != 0 {
         return .None
     }
@@ -200,6 +215,7 @@ priv fn encode_branch_word(kind: BranchKind, cond_or_rt: u8, delta_bytes: i64) -
                     | (cond_or_rt.to_u32() & 0x1Fu32)
             )
         }
+        .Adr => .None
     }
 }
 
@@ -252,7 +268,9 @@ pub fn AsmBuf.patch_branch_here(mut a: AsmBuf, branch_offset: u64) {
     let delta = a.code.len().to_i64() - branch_offset.to_i64()
     let top6 = cur >> 26
     let top8 = cur >> 24
-    let res: Option<u32> = if top6 == 0x05u32 {
+    let res: Option<u32> = if (cur & 0x9F00_0000u32) == 0x1000_0000u32 {
+        encode_branch_word(.Adr, (cur & 0x1Fu32).to_u8(), delta)
+    } else if top6 == 0x05u32 {
         encode_branch_word(.B, 0, delta)
     } else if top8 == 0x54u32 {
         encode_branch_word(.BCond, (cur & 0xFu32).to_u8(), delta)
@@ -348,6 +366,44 @@ priv fn ldp_post(mut a: AsmBuf, rt1: u8, rt2: u8, base: u8, offset_bytes: i64) {
         | (base.to_u32() << 5)
         | rt1.to_u32()
     a.emit_u32(word)
+}
+
+/// Emit shared Sparkplug resume stub (`fn(ctx_ptr: u64) -> i64`).
+/// Saves x29/x30 and x19..x26 in an 80-byte 16-byte-aligned AAPCS64 frame,
+/// loads all pinned Sparkplug registers from `JitCtx`, and `BR`s to `CTX_RESUME_ADDR`.
+/// Never touches `x18`.
+pub fn AsmBuf.emit_sparkplug_resume_stub(mut a: AsmBuf) {
+    stp_pre(mut a, X29, X30, SP, -80)
+    a.add_imm(X29, SP, 0)
+    stp_off(mut a, X19, X20, SP, 16)
+    stp_off(mut a, X21, X22, SP, 32)
+    stp_off(mut a, X23, X24, SP, 48)
+    stp_off(mut a, X25, X26, SP, 64)
+    a.mov_reg(REG_CTX, X0)
+    a.ldr_x_imm(REG_REGS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_REGS_PTR))
+    a.ldr_x_imm(REG_STEPS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_STEPS_REMAINING))
+    a.ldr_x_imm(REG_BACKEDGES, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.plan.CTX_BACKEDGE_COUNT))
+    a.ldr_x_imm(REG_FP, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_FRAME_PTR))
+    a.ldr_x_imm(REG_OBJ_FAST, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_OBJ_FAST_PTR))
+    a.ldr_x_imm(REG_PROTO_TBL, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PROTO_TBL_PTR))
+    a.ldr_x_imm(REG_GLOBAL_VARS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_GLOBAL_VARS_PTR))
+    a.ldr_x_imm(X16, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_RESUME_ADDR))
+    a.br_reg(X16)
+}
+
+/// Emit shared Sparkplug exit stub entered via `BR` with return code in `X0`.
+/// Flushes live pinned state back into `JitCtx`, restores x19..x26/x29/x30, and `RET`s.
+pub fn AsmBuf.emit_sparkplug_exit_stub(mut a: AsmBuf) {
+    a.str_x_imm(REG_REGS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_REGS_PTR))
+    a.str_x_imm(REG_STEPS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_STEPS_REMAINING))
+    a.str_x_imm(REG_BACKEDGES, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.plan.CTX_BACKEDGE_COUNT))
+    a.str_x_imm(REG_FP, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_FRAME_PTR))
+    ldp_off(mut a, X25, X26, SP, 64)
+    ldp_off(mut a, X23, X24, SP, 48)
+    ldp_off(mut a, X21, X22, SP, 32)
+    ldp_off(mut a, X19, X20, SP, 16)
+    ldp_post(mut a, X29, X30, SP, 80)
+    a.ret()
 }
 
 /// Emit Jolt uniform entry prologue for `fn(ctx_ptr: u64) -> i64`.
@@ -473,6 +529,73 @@ pub fn AsmBuf.ldrb_imm(mut a: AsmBuf, dst: u8, base: u8, byte_offset: u64) {
     let imm12 = byte_offset.to_u32()
     let word = 0x3940_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | dst.to_u32()
     a.emit_u32(word)
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldrh_imm(mut a: AsmBuf, dst: u8, base: u8, byte_offset: u64) {
+    assert_valid_gp(dst)
+    assert_valid_gp(base)
+    assert (byte_offset & 1) == 0 && byte_offset <= 8_190
+    let imm12 = (byte_offset >> 1).to_u32()
+    a.emit_u32(0x7940_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.strh_imm(mut a: AsmBuf, src: u8, base: u8, byte_offset: u64) {
+    assert_valid_gp(src)
+    assert_valid_gp(base)
+    assert (byte_offset & 1) == 0 && byte_offset <= 8_190
+    let imm12 = (byte_offset >> 1).to_u32()
+    a.emit_u32(0x7900_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | src.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldr_w_imm(mut a: AsmBuf, dst: u8, base: u8, byte_offset: u64) {
+    assert_valid_gp(dst)
+    assert_valid_gp(base)
+    assert (byte_offset & 3) == 0 && byte_offset <= 16_380
+    let imm12 = (byte_offset >> 2).to_u32()
+    a.emit_u32(0xB940_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.str_w_imm(mut a: AsmBuf, src: u8, base: u8, byte_offset: u64) {
+    assert_valid_gp(src)
+    assert_valid_gp(base)
+    assert (byte_offset & 3) == 0 && byte_offset <= 16_380
+    let imm12 = (byte_offset >> 2).to_u32()
+    a.emit_u32(0xB900_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | src.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.stp_x_off(mut a: AsmBuf, rt1: u8, rt2: u8, base: u8, offset_bytes: i64) {
+    stp_off(mut a, rt1, rt2, base, offset_bytes)
+}
+
+@overflow(wrap)
+pub fn AsmBuf.add_reg_lsl(mut a: AsmBuf, dst: u8, rn: u8, rm: u8, shift: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(rn)
+    assert_valid_gp(rm)
+    assert shift < 64
+    a.emit_u32(0x8B00_0000u32 | (rm.to_u32() << 16) | (shift.to_u32() << 10) | (rn.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ubfx(mut a: AsmBuf, dst: u8, rn: u8, lsb: u8, width: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(rn)
+    assert width >= 1 && lsb.to_u32() + width.to_u32() <= 64
+    let immr = lsb.to_u32()
+    let imms = lsb.to_u32() + width.to_u32() - 1
+    a.emit_u32(0xD340_0000u32 | (immr << 16) | (imms << 10) | (rn.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.mov_w_reg(mut a: AsmBuf, dst: u8, src: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(src)
+    a.emit_u32(0x2A00_03E0u32 | (src.to_u32() << 16) | dst.to_u32())
 }
 
 // ---------------------------------------------------------------------------
@@ -832,6 +955,17 @@ pub fn AsmBuf.b_cond_placeholder(mut a: AsmBuf, cond: u8) -> u64 {
     let off = a.code.len()
     a.emit_u32(0x5400_0000u32 | (cond.to_u32() & 0xFu32))
     off
+}
+
+pub fn AsmBuf.adr_label(mut a: AsmBuf, rd: u8, label: u64) -> u64 {
+    assert_valid_gp(rd)
+    emit_branch_to_label(mut a, .Adr, rd, label)
+}
+
+@overflow(wrap)
+pub fn AsmBuf.br_reg(mut a: AsmBuf, rn: u8) {
+    assert_valid_gp(rn)
+    a.emit_u32(0xD61F_0000u32 | (rn.to_u32() << 5))
 }
 
 @overflow(wrap)

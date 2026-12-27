@@ -313,6 +313,9 @@ pub struct VmEnv {
     pub user_ns_id: u32
     pub txn_var_id: u32
     pub ns_var_id: u32
+    // Sparkplug global-var mirror dirty tracking (C-03, P-05).
+    pub var_mirror_gen: u64
+    pub dirty_vars: Vec<u32>
 }
 
 pub fn VmEnv.new(mut heap: jolt.vm.heap.Heap) -> VmEnv {
@@ -330,6 +333,8 @@ pub fn VmEnv.new(mut heap: jolt.vm.heap.Heap) -> VmEnv {
         user_ns_id: 0
         txn_var_id: jolt.vm.value.NO_ID
         ns_var_id: jolt.vm.value.NO_ID
+        var_mirror_gen: 1u64
+        dirty_vars: []
     }
     let core_id = intern_ns(mut env, "clojure.core")
     let user_id = intern_ns(mut env, "user")
@@ -405,6 +410,7 @@ pub fn intern_var(mut env: VmEnv, ns_name: str, name: str) -> u32 {
         watches: nil_v
     })
     env.namespaces[ns_u].mappings.insert(name.clone(), id)
+    env.dirty_vars.push(id)
     id
 }
 
@@ -444,6 +450,7 @@ pub fn set_var_root(mut env: VmEnv, var_id: u32, val: jolt.vm.value.JVal) {
     env.vars[u].root = val
     env.vars[u].is_bound = true
     env.vars[u].root_version += 1
+    env.dirty_vars.push(var_id)
 }
 
 pub fn unbind_var_root(mut env: VmEnv, var_id: u32) {
@@ -452,12 +459,14 @@ pub fn unbind_var_root(mut env: VmEnv, var_id: u32) {
     env.vars[u].root = jolt.vm.value.JVal.unbound()
     env.vars[u].is_bound = false
     env.vars[u].root_version += 1
+    env.dirty_vars.push(var_id)
 }
 
 pub fn mark_var_ever_bound(mut env: VmEnv, var_id: u32) {
     let u = var_id.to_u64()
     assert u < env.vars.len()
     env.vars[u].ever_bound = true
+    env.dirty_vars.push(var_id)
 }
 
 pub fn var_root_version(env: VmEnv, var_id: u32) -> u64 {

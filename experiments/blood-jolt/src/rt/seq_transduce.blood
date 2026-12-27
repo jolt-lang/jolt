@@ -1530,6 +1530,9 @@ pub fn dispatch_seq_host(
                         realized: true
                         meta
                     }
+                    if vm.heap.mirror_tracking {
+                        vm.heap.dirty_objs.push(u.to_u32())
+                    }
                 }
             }
         }
@@ -2828,6 +2831,7 @@ pub fn dispatch_seq_host(
                     }
                     let next_v = jolt.vm.ops.tvec_conj(mut vm.heap, cur_v, args[1]).ok() ?? cur_v
                     vm.heap.objs[cu].obj = .MutCell { val: next_v }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, cid)
                     return .Some(.Ok(nil_v))
                 }
             }
@@ -2856,6 +2860,7 @@ pub fn dispatch_seq_host(
                     let out_v = jolt.vm.ops.tvec_persistent(mut vm.heap, cur_v).ok() ?? vm.heap.empty_vec_val
                     let fresh_tv = jolt.vm.ops.vec_transient(mut vm.heap, vm.heap.empty_vec_val)
                     vm.heap.objs[cu].obj = .MutCell { val: fresh_tv }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, cid)
                     return .Some(.Ok(out_v))
                 }
             }

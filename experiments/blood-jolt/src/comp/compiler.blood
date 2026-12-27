@@ -117,6 +117,7 @@ pub fn ensure_compiler_runtime(mut vm: jolt.vm.eval.Vm) {
     if jolt.vm.var_ns.find_var(vm.env, "jolt.continuations", "letcc").is_none() {
         let lvid = jolt.vm.var_ns.intern_var(mut vm.env, "jolt.continuations", "letcc")
         vm.env.vars[lvid.to_u64()].is_macro = true
+        vm.env.dirty_vars.push(lvid)
     }
 }
 
@@ -503,6 +504,7 @@ priv fn extend_proto_impl(
             let next_bmap = jolt.vm.ops.map_assoc(mut vm.heap, cur_bmap, tag_s, next_fmap).ok() ?? cur_bmap
             if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
                 vm.heap.objs[au].obj = .Atom { val: next_bmap, meta, validator, watches }
+                jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
             }
         }
     }
@@ -747,6 +749,7 @@ priv fn interop_invoke_method(mut vm: jolt.vm.eval.Vm, target: jolt.vm.value.JVa
                         cur.push(add)
                         let ns_v = jolt.vm.heap.alloc_string(mut vm.heap, cur)
                         vm.heap.objs[ou].obj = .MutCell { val: ns_v }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, ou.to_u32())
                         return .Ok(target)
                     }
                     if method == "reverse" && args.is_empty() {
@@ -767,6 +770,7 @@ priv fn interop_invoke_method(mut vm: jolt.vm.eval.Vm, target: jolt.vm.value.JVa
                         let rev = buf.to_str() catch { std.Malformed { .. } => cur.clone() }
                         let ns_v = jolt.vm.heap.alloc_string(mut vm.heap, rev)
                         vm.heap.objs[ou].obj = .MutCell { val: ns_v }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, ou.to_u32())
                         return .Ok(target)
                     }
                     if method == "toString" && args.is_empty() {
@@ -963,20 +967,58 @@ pub fn dispatch_compiler_host(
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     let nil_v = jolt.vm.value.JVal.nil()
-    let name = if host_fn_id.to_u64() < vm.host_fns.len() {
-        vm.host_fns[host_fn_id.to_u64()].name.clone()
+    let tag: u8 = if host_fn_id.to_u64() < vm.host_fns.len() {
+        let nm: view str = vm.host_fns[host_fn_id.to_u64()].name
+        match nm {
+            "jolt.comp/record-get" => 1u8
+            "jolt.comp/record-assoc" => 2u8
+            "jolt.comp/deftype-get-field" => 3u8
+            "jolt.comp/deftype-set-field" => 4u8
+            "jolt.comp/find-type-method" => 5u8
+            "jolt.comp/try-type-field-or-err" => 6u8
+            "jolt.comp/coerce-long-param" => 7u8
+            "jolt.comp/coerce-long-return" => 8u8
+            "jolt.comp/coerce-double" => 9u8
+            "jolt.comp/exc-matches" => 10u8
+            "jolt.comp/map-to-record" => 11u8
+            "jolt.comp/extend-proto" => 12u8
+            "jolt.comp/proto-lookup" => 13u8
+            "jolt.comp/satisfies?" => 14u8
+            "jolt.comp/mm-make" => 15u8
+            "jolt.comp/mm-add-method" => 16u8
+            "jolt.comp/mm-resolve" => 17u8
+            "jolt.comp/derive" => 18u8
+            "jolt.comp/isa?" => 19u8
+            "jolt.comp/delay-make" => 20u8
+            "jolt.comp/delay-deref" => 21u8
+            "jolt.comp/lazy-seq-make" => 22u8
+            "jolt.comp/lazy-seq-force" => 23u8
+            "jolt.comp/make-error" => 24u8
+            "jolt.comp/meta" => 25u8
+            "jolt.comp/with-meta" => 26u8
+            "jolt.comp/def-meta!" => 27u8
+            "jolt.comp/var-macro-set!" => 28u8
+            "jolt.comp/var-dyn-set!" => 29u8
+            "jolt.comp/var-priv-set!" => 30u8
+            "jolt.interop/new-instance" => 31u8
+            "jolt.interop/invoke-static" => 32u8
+            "jolt.interop/invoke-method" => 33u8
+            "jolt.interop/is-builtin-type" => 34u8
+            "jolt.interop/resolve-class" => 35u8
+            _ => 0u8
+        }
     } else {
         return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn $host_fn_id", nil_v))
     }
-    match name {
-        "jolt.comp/record-get" => {
+    match tag {
+        1u8 => {
             if args.len() < 2 {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "record-get requires obj and key", nil_v))
             }
             let nf = if args.len() >= 3 { args[2] } else { nil_v }
             .Ok(record_get_impl(vm, args[0], args[1], nf))
         }
-        "jolt.comp/record-assoc" => {
+        2u8 => {
             if args.len() < 3 {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "record-assoc requires obj, key, val", nil_v))
             }
@@ -985,7 +1027,7 @@ pub fn dispatch_compiler_host(
                 .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg, nil_v))
             }
         }
-        "jolt.comp/deftype-get-field" => {
+        3u8 => {
             if args.len() < 2 || !args[1].is_string() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "invalid field lookup", nil_v))
             }
@@ -1023,7 +1065,7 @@ pub fn dispatch_compiler_host(
             let cls = val_jvm_class_name(vm, args[0])
             .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "No matching field found: $mreq for class $cls", nil_v))
         }
-        "jolt.comp/deftype-set-field" => {
+        4u8 => {
             if args.len() < 3 || !args[1].is_string() || !args[0].is_obj() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "invalid field set!", nil_v))
             }
@@ -1064,7 +1106,7 @@ pub fn dispatch_compiler_host(
             }
             .Ok(args[2])
         }
-        "jolt.comp/find-type-method" => {
+        5u8 => {
             if args.len() < 3 || !args[1].is_string() || !args[0].is_obj() {
                 return .Ok(nil_v)
             }
@@ -1104,7 +1146,7 @@ pub fn dispatch_compiler_host(
             }
             .Ok(nil_v)
         }
-        "jolt.comp/try-type-field-or-err" => {
+        6u8 => {
             if args.len() < 4 || !args[1].is_string() || !args[0].is_obj() {
                 return .Ok(jolt.vm.value.JVal.not_found())
             }
@@ -1144,7 +1186,7 @@ pub fn dispatch_compiler_host(
             }
             .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "No matching method $mreq found taking $argc args for class $cls", nil_v))
         }
-        "jolt.comp/coerce-long-param" => {
+        7u8 => {
             if args.is_empty() || args[0].is_nil() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "Cannot invoke \"java.lang.Number.longValue()\" because \"x\" is null", nil_v))
             }
@@ -1156,7 +1198,7 @@ pub fn dispatch_compiler_host(
                 }
             }
         }
-        "jolt.comp/coerce-long-return" => {
+        8u8 => {
             if args.is_empty() || args[0].is_nil() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "Cannot invoke \"java.lang.Number.longValue()\" because return value is null", nil_v))
             }
@@ -1184,7 +1226,7 @@ pub fn dispatch_compiler_host(
                 .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg, nil_v))
             }
         }
-        "jolt.comp/coerce-double" => {
+        9u8 => {
             if args.is_empty() || args[0].is_nil() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null", nil_v))
             }
@@ -1193,21 +1235,21 @@ pub fn dispatch_compiler_host(
                 .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg, nil_v))
             }
         }
-        "jolt.comp/exc-matches" => {
+        10u8 => {
             if args.len() < 2 || !args[1].is_string() {
                 return .Ok(jolt.vm.value.JVal.false_val())
             }
             let cls_name = jolt.vm.intern.get_str(vm.heap.intern.strings, args[1].as_string_id())
             .Ok(jolt.vm.value.JVal.bool_val(exc_matches_name(vm, args[0], cls_name)))
         }
-        "jolt.comp/map-to-record" => {
+        11u8 => {
             if args.len() < 2 {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "map-to-record requires type_id and map", nil_v))
             }
             let tid = (jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0).to_u32()
             .Ok(map_to_record_impl(mut vm, tid, args[1]))
         }
-        "jolt.comp/extend-proto" => {
+        12u8 => {
             if args.len() < 4 {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "extend-proto requires tag, tid, proto, methods", nil_v))
             }
@@ -1223,7 +1265,7 @@ pub fn dispatch_compiler_host(
                 .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, msg, nil_v))
             }
         }
-        "jolt.comp/proto-lookup" => {
+        13u8 => {
             if args.len() < 3 || !args[1].is_string() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "proto-lookup requires proto, method, target", nil_v))
             }
@@ -1233,13 +1275,13 @@ pub fn dispatch_compiler_host(
                 .None => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "No implementation of method '$mn' for target", nil_v))
             }
         }
-        "jolt.comp/satisfies?" => {
+        14u8 => {
             if args.len() < 2 {
                 return .Ok(jolt.vm.value.JVal.false_val())
             }
             .Ok(jolt.vm.value.JVal.bool_val(satisfies_impl(vm, args[0], args[1])))
         }
-        "jolt.comp/mm-make" => {
+        15u8 => {
             if args.len() < 3 {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "mm-make requires name, dispatch, default", nil_v))
             }
@@ -1257,7 +1299,7 @@ pub fn dispatch_compiler_host(
             vm.env.multimethod_version += 1
             .Ok(jolt.vm.value.JVal.fixnum(oid.to_i64()))
         }
-        "jolt.comp/mm-add-method" => {
+        16u8 => {
             if args.len() < 3 {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "mm-add-method requires mm, dispatch_val, fn", nil_v))
             }
@@ -1289,7 +1331,7 @@ pub fn dispatch_compiler_host(
             vm.env.multimethod_version += 1
             .Ok(args[0])
         }
-        "jolt.comp/mm-resolve" => {
+        17u8 => {
             if args.len() < 2 {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "mm-resolve requires mm_oid and dispatch_val", nil_v))
             }
@@ -1299,7 +1341,7 @@ pub fn dispatch_compiler_host(
                 .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, msg, nil_v))
             }
         }
-        "jolt.comp/derive" => {
+        18u8 => {
             if args.len() < 2 {
                 return .Ok(nil_v)
             }
@@ -1314,17 +1356,18 @@ pub fn dispatch_compiler_host(
                 let new_h = jolt.vm.ops.map_assoc(mut vm.heap, cur_h, args[0], new_pset).ok() ?? cur_h
                 if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
                     vm.heap.objs[au].obj = .Atom { val: new_h, meta, validator, watches }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
                 }
             }
             .Ok(nil_v)
         }
-        "jolt.comp/isa?" => {
+        19u8 => {
             if args.len() < 2 {
                 return .Ok(jolt.vm.value.JVal.false_val())
             }
             .Ok(jolt.vm.value.JVal.bool_val(isa_check(vm, args[0], args[1])))
         }
-        "jolt.comp/delay-make" => {
+        20u8 => {
             if args.is_empty() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "delay-make requires thunk", nil_v))
             }
@@ -1332,7 +1375,7 @@ pub fn dispatch_compiler_host(
                 fn_val: args[0], val: nil_v, err: nil_v, realized: false
             }))
         }
-        "jolt.comp/delay-deref" => {
+        21u8 => {
             if args.is_empty() || !args[0].is_obj() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "not a delay", nil_v))
             }
@@ -1353,6 +1396,7 @@ pub fn dispatch_compiler_host(
                             return .Ok(v2)
                         }
                         vm.heap.objs[du].obj = .Delay { fn_val: nil_v, val: res, err: nil_v, realized: true }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, du.to_u32())
                     }
                     .Ok(res)
                 }
@@ -1363,12 +1407,13 @@ pub fn dispatch_compiler_host(
                             return .Ok(v2)
                         }
                         vm.heap.objs[du].obj = .Delay { fn_val: nil_v, val: nil_v, err: e, realized: true }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, du.to_u32())
                     }
                     .Err(e)
                 }
             }
         }
-        "jolt.comp/lazy-seq-make" => {
+        22u8 => {
             if args.is_empty() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "lazy-seq-make requires thunk", nil_v))
             }
@@ -1376,7 +1421,7 @@ pub fn dispatch_compiler_host(
                 thunk: args[0], seq_val: nil_v, realized: false, meta: nil_v
             }))
         }
-        "jolt.comp/lazy-seq-force" => {
+        23u8 => {
             if args.is_empty() || !args[0].is_obj() {
                 return .Ok(if args.is_empty() { nil_v } else { args[0] })
             }
@@ -1388,6 +1433,9 @@ pub fn dispatch_compiler_host(
                         if vm.heap.objs[lu].obj is .LazySeq { realized: r2, seq_val: sv2, meta: m2, .. } {
                             if r2 { return .Ok(sv2) }
                             vm.heap.objs[lu].obj = .LazySeq { thunk: nil_v, seq_val: res, realized: true, meta: m2 }
+                            if vm.heap.mirror_tracking {
+                                vm.heap.dirty_objs.push(lu.to_u32())
+                            }
                         }
                         let _ = meta
                         return .Ok(res)
@@ -1397,13 +1445,13 @@ pub fn dispatch_compiler_host(
             }
             .Ok(args[0])
         }
-        "jolt.comp/make-error" => {
+        24u8 => {
             let cid = if args.len() >= 1 { (jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? jolt.vm.var_ns.CLASS_EXCEPTION.to_i64()).to_u32() } else { jolt.vm.var_ns.CLASS_EXCEPTION }
             let msg = if args.len() >= 2 { val_to_display_str(vm.heap, args[1]) } else { "" }
             let data = if args.len() >= 3 { args[2] } else { nil_v }
             .Ok(jolt.vm.eval.make_throwable(mut vm, cid, msg, data))
         }
-        "jolt.comp/meta" => {
+        25u8 => {
             if args.is_empty() { return .Ok(nil_v) }
             if args[0].is_var() {
                 let vu = args[0].as_var_id().to_u64()
@@ -1414,14 +1462,14 @@ pub fn dispatch_compiler_host(
             }
             .Ok(jolt.vm.ops.coll_meta(vm.heap, args[0]))
         }
-        "jolt.comp/with-meta" => {
+        26u8 => {
             if args.len() < 2 { return .Ok(if args.is_empty() { nil_v } else { args[0] }) }
             match jolt.vm.ops.coll_with_meta(mut vm.heap, args[0], args[1]) {
                 .Ok(v) => .Ok(v)
                 .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg, nil_v))
             }
         }
-        "jolt.comp/def-meta!" => {
+        27u8 => {
             if args.len() >= 2 && args[0].is_var() {
                 let vid = args[0].as_var_id()
                 let vu = vid.to_u64()
@@ -1442,29 +1490,32 @@ pub fn dispatch_compiler_host(
                     jolt.vm.var_ns.set_var_dynamic(mut vm.env, vid, is_dyn)
                     vm.env.vars[vu].is_private = is_priv
                     vm.env.vars[vu].is_macro = is_mac
+                    vm.env.dirty_vars.push(vid)
                 }
             }
             .Ok(if args.is_empty() { nil_v } else { args[0] })
         }
-        "jolt.comp/var-macro-set!" => {
+        28u8 => {
             if args.len() >= 2 && args[0].is_var() {
-                vm.env.vars[args[0].as_var_id().to_u64()].is_macro = jolt.vm.value.is_truthy(args[1])
+                let vid = args[0].as_var_id()
+                vm.env.vars[vid.to_u64()].is_macro = jolt.vm.value.is_truthy(args[1])
+                vm.env.dirty_vars.push(vid)
             }
             .Ok(nil_v)
         }
-        "jolt.comp/var-dyn-set!" => {
+        29u8 => {
             if args.len() >= 2 && args[0].is_var() {
                 jolt.vm.var_ns.set_var_dynamic(mut vm.env, args[0].as_var_id(), jolt.vm.value.is_truthy(args[1]))
             }
             .Ok(nil_v)
         }
-        "jolt.comp/var-priv-set!" => {
+        30u8 => {
             if args.len() >= 2 && args[0].is_var() {
                 vm.env.vars[args[0].as_var_id().to_u64()].is_private = jolt.vm.value.is_truthy(args[1])
             }
             .Ok(nil_v)
         }
-        "jolt.interop/new-instance" => {
+        31u8 => {
             if args.is_empty() || !args[0].is_string() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "new-instance requires class name", nil_v))
             }
@@ -1476,7 +1527,7 @@ pub fn dispatch_compiler_host(
                 .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, msg, nil_v))
             }
         }
-        "jolt.interop/invoke-static" => {
+        32u8 => {
             if args.len() < 2 || !args[0].is_string() || !args[1].is_string() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "invoke-static requires class and method", nil_v))
             }
@@ -1489,7 +1540,7 @@ pub fn dispatch_compiler_host(
                 .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, msg, nil_v))
             }
         }
-        "jolt.interop/invoke-method" => {
+        33u8 => {
             if args.len() < 2 || !args[1].is_string() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "invoke-method requires target and method", nil_v))
             }
@@ -1501,7 +1552,7 @@ pub fn dispatch_compiler_host(
                 .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, msg, nil_v))
             }
         }
-        "jolt.interop/is-builtin-type" => {
+        34u8 => {
             if args.len() < 2 || !args[1].is_string() {
                 return .Ok(jolt.vm.value.JVal.false_val())
             }
@@ -1509,7 +1560,7 @@ pub fn dispatch_compiler_host(
             let got = builtin_type_tag(vm, args[0])
             .Ok(jolt.vm.value.JVal.bool_val(want == "Object" || got == want))
         }
-        "jolt.interop/resolve-class" => {
+        35u8 => {
             if args.is_empty() || !args[0].is_string() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "resolve-class requires class name", nil_v))
             }
@@ -1519,7 +1570,10 @@ pub fn dispatch_compiler_host(
                 .None => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "ClassNotFoundException: $cls", nil_v))
             }
         }
-        _ => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled compiler host fn: $name", nil_v))
+        _ => {
+            let name = vm.host_fns[host_fn_id.to_u64()].name.clone()
+            .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled compiler host fn: $name", nil_v))
+        }
     }
 }
 
@@ -3527,7 +3581,10 @@ priv fn compile_def(
         eval_meta = adj_eval
         if is_dyn { jolt.vm.var_ns.set_var_dynamic(mut vm.env, vid, true) }
         if is_priv { vm.env.vars[vid.to_u64()].is_private = true }
-        if is_mac { vm.env.vars[vid.to_u64()].is_macro = true }
+        if is_mac {
+            vm.env.vars[vid.to_u64()].is_macro = true
+            vm.env.dirty_vars.push(vid)
+        }
     }
 
     if init_opt is .Some(init_e) {

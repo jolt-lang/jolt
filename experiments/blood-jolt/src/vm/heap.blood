@@ -378,6 +378,11 @@ pub struct Heap {
     pub empty_map_val: jolt.vm.value.JVal
     pub empty_set_val: jolt.vm.value.JVal
     pub empty_list_val: jolt.vm.value.JVal
+
+    // Sparkplug mirror dirty tracking (ordinary Blood — no Unsafe/BbpHostSys; C-03, P-05).
+    pub mirror_gen: u64
+    pub mirror_tracking: bool
+    pub dirty_objs: Vec<u32>
 }
 
 pub fn Heap.new() -> Heap {
@@ -423,6 +428,9 @@ pub fn Heap.new() -> Heap {
         empty_map_val: jolt.vm.value.JVal.nil()
         empty_set_val: jolt.vm.value.JVal.nil()
         empty_list_val: jolt.vm.value.JVal.nil()
+        mirror_gen: 1u64
+        mirror_tracking: false
+        dirty_objs: []
     }
     let nil_v = jolt.vm.value.JVal.nil()
     let empty_vec = alloc_obj(mut h, .Vector {
@@ -473,7 +481,7 @@ pub fn set_jvm_val_identity(mut heap: Heap, v: jolt.vm.value.JVal, kind: u32, eq
 // Allocation helpers
 // ============================================================================
 
-pub fn alloc_obj_id(mut heap: Heap, move obj: HeapObj) -> u32 {
+pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
     let id = if !heap.free_objs.is_empty() {
         let last = heap.free_objs.len() - 1
         let reused = heap.free_objs[last]
@@ -505,8 +513,22 @@ pub fn alloc_obj_id(mut heap: Heap, move obj: HeapObj) -> u32 {
     id
 }
 
+pub fn alloc_obj_id(mut heap: Heap, move obj: HeapObj) -> u32 {
+    let id = alloc_obj_id_no_dirty(mut heap, move obj)
+    if heap.mirror_tracking {
+        heap.dirty_objs.push(id)
+    }
+    id
+}
+
 pub fn alloc_obj(mut heap: Heap, move obj: HeapObj) -> jolt.vm.value.JVal {
     jolt.vm.value.JVal.obj_id(alloc_obj_id(mut heap, move obj))
+}
+
+pub fn mark_obj_dirty(mut heap: Heap, oid: u32) {
+    if heap.mirror_tracking {
+        heap.dirty_objs.push(oid)
+    }
 }
 
 pub fn alloc_vec_node(mut heap: Heap, edit_id: u64, move kind: VecNodeKind) -> u32 {

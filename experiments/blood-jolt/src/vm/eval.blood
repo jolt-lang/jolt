@@ -1606,6 +1606,7 @@ pub fn resume_vm_internal_cont(
             let au = av.as_obj_id().to_u64()
             if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
                 vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
+                jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
             }
             .Return(nv)
         }
@@ -1647,6 +1648,7 @@ pub fn resume_vm_internal_cont(
                 if jolt.vm.ops.identical(cur_now, old_v) {
                     if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
                         vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
                     }
                     return .Return(nv)
                 }
@@ -1685,6 +1687,7 @@ pub fn resume_vm_internal_cont(
                 if jolt.vm.ops.identical(cur_now, old_v) {
                     if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
                         vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
                     }
                     return .Return(nv)
                 }
@@ -1724,6 +1727,7 @@ pub fn resume_vm_internal_cont(
             if vm.heap.objs[au].obj is .Atom { val, meta, validator, watches } {
                 if jolt.vm.ops.identical(val, old_v) {
                     vm.heap.objs[au].obj = .Atom { val: new_v, meta, validator, watches }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
                     return .Return(jolt.vm.value.JVal.true_val())
                 }
             }
@@ -3866,6 +3870,7 @@ priv fn fast_delay_commit(mut heap: jolt.vm.heap.Heap, dl: jolt.vm.value.JVal, r
                     err: jolt.vm.value.JVal.nil()
                     realized: true
                 }
+                jolt.vm.heap.mark_obj_dirty(mut heap, u.to_u32())
             }
         }
     }
@@ -3884,6 +3889,7 @@ priv fn fast_delay_commit_err(mut heap: jolt.vm.heap.Heap, dl: jolt.vm.value.JVa
                         err: exc
                         realized: true
                     }
+                    jolt.vm.heap.mark_obj_dirty(mut heap, u.to_u32())
                 }
             }
         }
@@ -4064,6 +4070,9 @@ priv fn fast_lazy_commit(mut heap: jolt.vm.heap.Heap, lz: jolt.vm.value.JVal, re
                     seq_val: realized_val
                     realized: true
                     meta
+                }
+                if heap.mirror_tracking {
+                    heap.dirty_objs.push(u.to_u32())
                 }
             }
         }
@@ -5750,6 +5759,7 @@ priv fn fast_eval_small(
             if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
                 if vm.heap.objs[u].obj is .Atom { meta, validator, watches, .. } {
                     vm.heap.objs[u].obj = .Atom { val: a1, meta, validator, watches }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
                     return .Some(.Ok(a1))
                 }
             }
@@ -5826,6 +5836,21 @@ priv fn fast_eval_small(
         }
         _ => .None
     }
+}
+
+pub fn try_call_pure_builtin_small(
+    mut vm: Vm,
+    host_fn_id: u32,
+    argc: u64,
+    a0: jolt.vm.value.JVal,
+    a1: jolt.vm.value.JVal,
+    a2: jolt.vm.value.JVal,
+    a3: jolt.vm.value.JVal
+) -> Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> {
+    if host_fn_id < HFN_FAST_BASE || host_fn_id >= jolt.vm.fiber.HFN_USER_BASE || argc > 4u64 {
+        return .None
+    }
+    fast_eval_small(mut vm, host_fn_id, argc, a0, a1, a2, a3)
 }
 
 pub fn try_call_pure_builtin(
@@ -6337,6 +6362,7 @@ priv fn invoke_host_fn(
                         return apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hs, 0u64)
                     }
                     vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
                     return complete_call_with_value(mut vm, slot, ret_reg, nv, is_tail)
                 }
             }
@@ -6407,6 +6433,7 @@ priv fn invoke_host_fn(
                         return apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hs, 0u64)
                     }
                     vm.heap.objs[au].obj = .Atom { val: args[2], meta, validator, watches }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
                     return complete_call_with_value(mut vm, slot, ret_reg, jolt.vm.value.JVal.true_val(), is_tail)
                 }
                 return complete_call_with_value(mut vm, slot, ret_reg, jolt.vm.value.JVal.false_val(), is_tail)
@@ -6659,6 +6686,7 @@ priv fn invoke_host_fn(
                 let vu = args[0].as_obj_id().to_u64()
                 if vm.heap.objs[vu].obj is .Volatile { .. } {
                     vm.heap.objs[vu].obj = .Volatile { val: args[1] }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, vu.to_u32())
                     return complete_call_with_value(mut vm, slot, ret_reg, args[1], is_tail)
                 }
             }
@@ -6676,6 +6704,7 @@ priv fn invoke_host_fn(
                         let copied_w: Vec<jolt.vm.stack.FiberWaiter> = []
                         Vec.append_copy(mut copied_w, waiters)
                         vm.heap.objs[pu].obj = .Promise { val: args[1], realized: true, waiters: [] }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, pu.to_u32())
                         for wi in 0..copied_w.len() {
                             let w = copied_w[wi]
                             let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, args[1], w.result_reg)
@@ -8019,6 +8048,9 @@ priv fn exec_inner_op(
             if !ok {
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "upvalue idx $bx out of bounds", nil_v))
             }
+            if vm.heap.mirror_tracking {
+                vm.heap.dirty_objs.push(cou.to_u32())
+            }
             .Continue
         }
         jolt.vm.bytecode.OP_MAKE_CLOSURE => {
@@ -8099,6 +8131,7 @@ priv fn exec_inner_op(
                 if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
                     if vm.heap.objs[cou].obj is .MutCell { .. } {
                         vm.heap.objs[cou].obj = .MutCell { val }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, cou.to_u32())
                         return .Continue
                     }
                 }
@@ -8518,6 +8551,13 @@ priv fn exec_inner_op(
             vm.fibers[su].frames[fidx] = jolt.vm.stack.CallFrame {
                 proto_id: cf.proto_id, closure_val: cf.closure_val, pc: dest, base: cf.base,
                 ret_reg: cf.ret_reg, argc: cf.argc, extent_base: cf.extent_base, flags: cf.flags
+            }
+            if dest <= cur_pc {
+                let pu = proto_id.to_u64()
+                vm.protos[pu].backedge_count += 1
+                if jit_hot_threshold > 0u64 && !vm.protos[pu].jit_disabled && (vm.protos[pu].jit_entry != 0u64 || vm.protos[pu].backedge_count >= jit_hot_threshold) {
+                    return .JitRequest { proto_id, is_osr: true }
+                }
             }
             .Continue
         }
@@ -9522,6 +9562,26 @@ pub fn check_fiber_dispatch_preconditions(mut vm: Vm, slot: u32) -> DispatchResu
                 return .ResumeHostCont
             }
         }
+    }
+    .Continue
+}
+
+/// Execute exactly one Tier 0 VM instruction on the current fiber without implicitly
+/// re-enqueuing it on budget exhaustion (H-06). Callers own scheduling and safepoints.
+pub fn step_current_fiber_one(mut vm: Vm, jit_hot_threshold: u64) -> DispatchResult {
+    let slot = vm.cur_fiber_slot
+    let su = slot.to_u64()
+    let step_res = step_one(mut vm, slot, jit_hot_threshold)
+    vm.step_count += 1
+    if !(step_res is .Continue) {
+        return move step_res
+    }
+    if (vm.step_count & 255u64) == 0u64 && vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
+        if vm.external_gc_driver {
+            vm.fibers[su].mutator_state = .AtSafepoint
+            return .GcSafepoint
+        }
+        jolt.vm.fiber.safepoint_poll(mut vm)
     }
     .Continue
 }

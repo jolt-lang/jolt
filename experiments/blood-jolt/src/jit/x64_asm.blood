@@ -594,6 +594,77 @@ pub fn AsmBuf.call_reg(mut a: AsmBuf, reg: u8) {
     a.code.push(modrm_byte(3, 2, reg))
 }
 
+pub fn AsmBuf.jmp_reg(mut a: AsmBuf, reg: u8) {
+    assert_valid_gp(reg)
+    if reg >= 8 {
+        a.code.push(rex_byte(false, 0, 0, reg))
+    }
+    a.code.push(0xFF)
+    a.code.push(modrm_byte(3, 4, reg))
+}
+
+pub fn AsmBuf.lea_rip_label(mut a: AsmBuf, dst: u8, label: u64) -> u64 {
+    assert_valid_gp(dst)
+    a.code.push(rex_byte(true, dst, 0, 0))
+    a.code.push(0x8D)
+    a.code.push(modrm_byte(0, dst, 5))
+    emit_rel32_to_label(mut a, label)
+}
+
+pub fn AsmBuf.load_r_mem32(mut a: AsmBuf, dst: u8, base: u8, disp: i32) {
+    assert_valid_gp(dst)
+    assert_valid_gp(base)
+    if dst >= 8 || base >= 8 {
+        a.code.push(rex_byte(false, dst, 0, base))
+    }
+    a.code.push(0x8B)
+    emit_mem_modrm(mut a.code, dst, base, disp)
+}
+
+pub fn AsmBuf.load_r_mem16_zx(mut a: AsmBuf, dst: u8, base: u8, disp: i32) {
+    assert_valid_gp(dst)
+    assert_valid_gp(base)
+    a.code.push(rex_byte(true, dst, 0, base))
+    a.code.push(0x0F)
+    a.code.push(0xB7)
+    emit_mem_modrm(mut a.code, dst, base, disp)
+}
+
+pub fn AsmBuf.store_mem32_r(mut a: AsmBuf, base: u8, disp: i32, src: u8) {
+    assert_valid_gp(base)
+    assert_valid_gp(src)
+    if src >= 8 || base >= 8 {
+        a.code.push(rex_byte(false, src, 0, base))
+    }
+    a.code.push(0x89)
+    emit_mem_modrm(mut a.code, src, base, disp)
+}
+
+pub fn AsmBuf.store_mem16_r(mut a: AsmBuf, base: u8, disp: i32, src: u8) {
+    assert_valid_gp(base)
+    assert_valid_gp(src)
+    a.code.push(0x66)
+    if src >= 8 || base >= 8 {
+        a.code.push(rex_byte(false, src, 0, base))
+    }
+    a.code.push(0x89)
+    emit_mem_modrm(mut a.code, src, base, disp)
+}
+
+pub fn AsmBuf.sub_rsp_imm8(mut a: AsmBuf, imm: u8) {
+    a.code.push(0x48)
+    a.code.push(0x83)
+    a.code.push(0xEC)
+    a.code.push(imm)
+}
+
+pub fn AsmBuf.add_rsp_imm8(mut a: AsmBuf, imm: u8) {
+    a.code.push(0x48)
+    a.code.push(0x83)
+    a.code.push(0xC4)
+    a.code.push(imm)
+}
+
 pub fn AsmBuf.ret(mut a: AsmBuf) {
     a.code.push(0xC3)
 }

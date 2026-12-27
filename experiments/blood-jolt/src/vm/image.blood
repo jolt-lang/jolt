@@ -2849,6 +2849,8 @@ priv fn decode_vm_env(sec: [u8]) -> Result<(jolt.vm.var_ns.VmEnv, u64), str> {
         user_ns_id
         txn_var_id
         ns_var_id
+        var_mirror_gen: 2u64
+        dirty_vars: []
     }
     .Ok((move env, preempt_quantum))
 }
@@ -3729,6 +3731,9 @@ priv fn thaw_vm_inner(
         empty_map_val: hm.empty_map_val
         empty_set_val: hm.empty_set_val
         empty_list_val: hm.empty_list_val
+        mirror_gen: 2u64
+        mirror_tracking: false
+        dirty_objs: []
     }
 
     let bounds = TableBounds {
