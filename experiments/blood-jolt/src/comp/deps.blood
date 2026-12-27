@@ -1,0 +1,1153 @@
+namespace jolt.comp.deps
+
+// Pure-Blood `deps.edn` parser, source-root resolver, namespace path resolver,
+// and syntax-tree `ns`/`:require` header scanner for Blood Jolt.
+// Zero dependency on `src/vm/`.
+
+@derive(Eq, Show)
+pub struct AliasConfig {
+    pub extra_paths: Vec<str>
+    pub replace_paths: Option<Vec<str>>
+    pub main_opts: Vec<str>
+    pub exec_fn: Option<str>
+}
+
+priv fn empty_alias_config() -> AliasConfig {
+    AliasConfig {
+        extra_paths: []
+        replace_paths: .None
+        main_opts: []
+        exec_fn: .None
+    }
+}
+
+pub struct DepsConfig {
+    pub paths: Vec<str>
+    pub extra_paths: Vec<str>
+    pub aliases: Map<str, AliasConfig>
+    pub local_roots: Vec<str>
+}
+
+priv fn empty_deps_config() -> DepsConfig {
+    DepsConfig {
+        paths: []
+        extra_paths: []
+        aliases: Map.new()
+        local_roots: []
+    }
+}
+
+@derive(Eq, Show)
+pub struct NsHeader {
+    pub ns_name: Option<str>
+    pub r#requires: Vec<str>
+    pub has_defmacro: bool
+    pub has_top_level_require: bool
+}
+
+priv fn empty_ns_header() -> NsHeader {
+    NsHeader {
+        ns_name: .None
+        r#requires: []
+        has_defmacro: false
+        has_top_level_require: false
+    }
+}
+
+priv struct ParsedDeps {
+    config: DepsConfig
+    has_paths: bool
+    alias_local_roots: Map<str, Vec<str>>
+}
+
+priv fn ParsedDeps.empty() -> ParsedDeps {
+    ParsedDeps {
+        config: empty_deps_config()
+        has_paths: false
+        alias_local_roots: Map.new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SyntaxTree helpers (reusing jolt.tokenizer, jolt.parser, jolt.literals)
+// ---------------------------------------------------------------------------
+
+priv fn span_text(bytes: [u8], span: jolt.tokenizer.Span) -> Option<str> {
+    let res = try std.text.from_utf8_slice(bytes[span.start..span.end])
+    res.ok()
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+priv fn decode_string_value(sv: jolt.literals.StringValue, bytes: [u8]) -> Result<str, str> {
+    match sv {
+        .Source(span) => {
+            let res = try std.text.from_utf8_slice(bytes[span.start..span.end])
+            match res {
+                .Ok(s) => .Ok(move s)
+                .Err(_) => .Err("invalid UTF-8 in string literal")
+            }
+        }
+        .Decoded(units) => {
+            let out = std.bytes.Bytes.with_capacity(units.len())
+            let i: u64 = 0
+            let n = units.len()
+            while i < n {
+                let u = units[i].to_u32()
+                if u >= 0xd800 && u <= 0xdbff && i + 1 < n {
+                    let lo = units[i + 1].to_u32()
+                    if lo >= 0xdc00 && lo <= 0xdfff {
+                        let cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                        push_utf8_cp(mut out, cp)
+                        i += 2
+                        continue
+                    }
+                }
+                if u >= 0xd800 && u <= 0xdfff {
+                    push_utf8_cp(mut out, 0xfffd)
+                } else {
+                    push_utf8_cp(mut out, u)
+                }
+                i += 1
+            }
+            let res = try out.to_str()
+            match res {
+                .Ok(s) => .Ok(move s)
+                .Err(_) => .Err("failed to decode UTF-16 string literal")
+            }
+        }
+    }
+}
+
+priv fn unwrap_meta(tree: jolt.parser.SyntaxTree, id: jolt.parser.NodeId) -> jolt.parser.NodeId {
+    let cur = id
+    loop {
+        match tree.nodes[cur.index].kind {
+            .Metadata { target, .. } => { cur = target }
+            _ => return cur
+        }
+    }
+    cur
+}
+
+/// Jolt's reader-conditional feature set: `{:jolt :clj :default}`, clause order wins.
+priv fn is_jolt_feature(bytes: [u8], span: jolt.tokenizer.Span) -> bool {
+    jolt.literals.bytes_eq(bytes, span.start, span.end, b":jolt")
+        || jolt.literals.bytes_eq(bytes, span.start, span.end, b":clj")
+        || jolt.literals.bytes_eq(bytes, span.start, span.end, b":default")
+}
+
+priv fn select_conditional_value(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    branches_id: jolt.parser.NodeId
+) -> Option<jolt.parser.NodeId> {
+    let b_id = unwrap_meta(tree, branches_id)
+    match tree.nodes[b_id.index].kind {
+        .Collection { kind: .List, children } => {
+            let i: u64 = 0
+            while i + 1 < children.len() {
+                let feat_id = unwrap_meta(tree, children[i])
+                let feat_node = tree.nodes[feat_id.index]
+                if feat_node.kind is .Keyword { auto_resolve: false } {
+                    if is_jolt_feature(bytes, feat_node.span) {
+                        return .Some(children[i + 1])
+                    }
+                }
+                i += 2
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn expand_elements(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    raw: [jolt.parser.NodeId],
+    mut out: Vec<jolt.parser.NodeId>
+) {
+    for i in 0..raw.len() {
+        let id = unwrap_meta(tree, raw[i])
+        match tree.nodes[id.index].kind {
+            .Conditional { splicing, branches } => {
+                if select_conditional_value(tree, bytes, branches) is .Some(val_id) {
+                    let v = unwrap_meta(tree, val_id)
+                    if splicing {
+                        match tree.nodes[v.index].kind {
+                            .Collection { kind, children } => {
+                                if kind == jolt.parser.CollectionKind.List
+                                    || kind == jolt.parser.CollectionKind.Vector
+                                {
+                                    expand_elements(tree, bytes, children.view_of(), mut out)
+                                }
+                            }
+                            _ => ()
+                        }
+                    } else {
+                        out.push(v)
+                    }
+                }
+            }
+            _ => out.push(id)
+        }
+    }
+}
+
+priv fn keyword_text(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId,
+    default_ns: Option<str>
+) -> Option<str> {
+    let nid = unwrap_meta(tree, id)
+    let node = tree.nodes[nid.index]
+    match node.kind {
+        .Keyword { auto_resolve } => {
+            let prefix_len: u64 = if auto_resolve { 2 } else { 1 }
+            if node.span.start + prefix_len > node.span.end {
+                return .None
+            }
+            let .Some(raw) = span_text(
+                bytes,
+                jolt.tokenizer.Span { start: node.span.start + prefix_len, end: node.span.end }
+            ) else {
+                return .None
+            }
+            if default_ns is .Some(ns) {
+                if raw.starts_with("_/") {
+                    let rb: [u8] = raw
+                    let stripped = std.text.from_utf8_slice(rb[2..rb.len()]) catch {
+                        std.Malformed { .. } => raw.clone()
+                    }
+                    return .Some(move stripped)
+                }
+                if !raw.contains("/") && !ns.is_empty() {
+                    return .Some("$ns/$raw")
+                }
+            }
+            .Some(move raw)
+        }
+        _ => .None
+    }
+}
+
+priv fn symbol_text(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId
+) -> Option<str> {
+    let nid = unwrap_meta(tree, id)
+    let node = tree.nodes[nid.index]
+    if node.kind is .Symbol {
+        return span_text(bytes, node.span)
+    }
+    .None
+}
+
+priv fn string_text(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId
+) -> Result<Option<str>, str> {
+    let nid = unwrap_meta(tree, id)
+    match tree.nodes[nid.index].kind {
+        .String(sv) => {
+            let s = decode_string_value(sv, bytes)?
+            .Ok(.Some(move s))
+        }
+        _ => .Ok(.None)
+    }
+}
+
+priv fn push_unique(mut dst: Vec<str>, move item: str) {
+    if !dst.contains(item) {
+        dst.push(move item)
+    }
+}
+
+priv fn extend_unique(mut dst: Vec<str>, src: [str]) {
+    for i in 0..src.len() {
+        if !dst.contains(src[i]) {
+            dst.push(src[i].clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// deps.edn parsing
+// ---------------------------------------------------------------------------
+
+priv fn map_entries(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId
+) -> Option<(Vec<jolt.parser.NodeId>, Option<str>)> {
+    let nid = unwrap_meta(tree, id)
+    match tree.nodes[nid.index].kind {
+        .Collection { kind: .Map, children } => {
+            let expanded: Vec<jolt.parser.NodeId> = []
+            expand_elements(tree, bytes, children.view_of(), mut expanded)
+            .Some((move expanded, .None))
+        }
+        .NamespacedMap { auto_resolve, namespace_span, map } => {
+            if auto_resolve {
+                return .None
+            }
+            let .Some(ns) = span_text(bytes, namespace_span) else {
+                return .None
+            }
+            let mid = unwrap_meta(tree, map)
+            match tree.nodes[mid.index].kind {
+                .Collection { kind: .Map, children } => {
+                    let expanded: Vec<jolt.parser.NodeId> = []
+                    expand_elements(tree, bytes, children.view_of(), mut expanded)
+                    .Some((move expanded, .Some(move ns)))
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_string_vec(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId,
+    field_name: str
+) -> Result<Vec<str>, str> {
+    let nid = unwrap_meta(tree, id)
+    match tree.nodes[nid.index].kind {
+        .Collection { kind, children } => {
+            if kind != jolt.parser.CollectionKind.Vector
+                && kind != jolt.parser.CollectionKind.List
+            {
+                return .Err("$field_name must be a vector or list of strings")
+            }
+            let expanded: Vec<jolt.parser.NodeId> = []
+            expand_elements(tree, bytes, children.view_of(), mut expanded)
+            let out: Vec<str> = Vec.with_capacity(expanded.len())
+            for i in 0..expanded.len() {
+                let s_opt = string_text(tree, bytes, expanded[i])?
+                let .Some(s) = s_opt else {
+                    return .Err("$field_name elements must be strings")
+                }
+                out.push(move s)
+            }
+            .Ok(move out)
+        }
+        _ => .Err("$field_name must be a vector or list of strings")
+    }
+}
+
+priv fn extract_local_roots_from_deps_map(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId,
+    mut out: Vec<str>
+) -> Result<(), str> {
+    let .Some((entries, _)) = map_entries(tree, bytes, id) else {
+        return .Err(":deps must be a map")
+    }
+    if (entries.len() & 1) != 0 {
+        return .Err(":deps map has an odd number of forms")
+    }
+    let i: u64 = 0
+    while i + 1 < entries.len() {
+        let coord_id = entries[i + 1]
+        if map_entries(tree, bytes, coord_id) is .Some((centries, cns)) {
+            let j: u64 = 0
+            while j + 1 < centries.len() {
+                if keyword_text(tree, bytes, centries[j], cns) is .Some(ckey) {
+                    if ckey == "local/root" {
+                        let s_opt = string_text(tree, bytes, centries[j + 1])?
+                        let .Some(root_str) = s_opt else {
+                            return .Err(":local/root must be a string")
+                        }
+                        push_unique(mut out, move root_str)
+                    }
+                }
+                j += 2
+            }
+        }
+        i += 2
+    }
+    .Ok(())
+}
+
+priv fn parse_alias_entry(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId,
+    mut alias_local_roots: Vec<str>
+) -> Result<AliasConfig, str> {
+    let cfg = empty_alias_config()
+    let .Some((entries, default_ns)) = map_entries(tree, bytes, id) else {
+        // Non-map alias values (e.g. legacy vectors) are ignored cleanly.
+        return .Ok(move cfg)
+    }
+    if (entries.len() & 1) != 0 {
+        return .Err("alias entry map has an odd number of forms")
+    }
+    let has_explicit_replace = false
+    let i: u64 = 0
+    while i + 1 < entries.len() {
+        if keyword_text(tree, bytes, entries[i], default_ns) is .Some(k) {
+            let val_id = entries[i + 1]
+            if k == "extra-paths" {
+                let ps = parse_string_vec(tree, bytes, val_id, ":extra-paths")?
+                extend_unique(mut cfg.extra_paths, ps.view_of())
+            } else if k == "replace-paths" {
+                let ps = parse_string_vec(tree, bytes, val_id, ":replace-paths")?
+                cfg.replace_paths = .Some(move ps)
+                has_explicit_replace = true
+            } else if k == "paths" && !has_explicit_replace {
+                // Legacy alias `:paths` behaves like `:replace-paths` in tools.deps.
+                let ps = parse_string_vec(tree, bytes, val_id, ":paths")?
+                cfg.replace_paths = .Some(move ps)
+            } else if k == "main-opts" {
+                let opts = parse_string_vec(tree, bytes, val_id, ":main-opts")?
+                cfg.main_opts = move opts
+            } else if k == "exec-fn" {
+                if symbol_text(tree, bytes, val_id) is .Some(sym) {
+                    cfg.exec_fn = .Some(move sym)
+                } else {
+                    let s_opt = string_text(tree, bytes, val_id)?
+                    if s_opt is .Some(s) {
+                        cfg.exec_fn = .Some(move s)
+                    } else {
+                        return .Err(":exec-fn must be a symbol or string")
+                    }
+                }
+            } else if k == "extra-deps" || k == "replace-deps" || k == "deps" {
+                extract_local_roots_from_deps_map(tree, bytes, val_id, mut alias_local_roots)?
+            }
+        }
+        i += 2
+    }
+    .Ok(move cfg)
+}
+
+priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
+    let bytes: [u8] = source
+    let tree = jolt.parser.parse_bytes(bytes) catch {
+        err => return .Err(err.message())
+    }
+    let roots: Vec<jolt.parser.NodeId> = []
+    expand_elements(tree, bytes, tree.roots.view_of(), mut roots)
+    if roots.is_empty() {
+        return .Ok(ParsedDeps.empty())
+    }
+    if roots.len() > 1 {
+        return .Err("deps.edn must contain a single top-level map")
+    }
+    let .Some((entries, default_ns)) = map_entries(tree, bytes, roots[0]) else {
+        return .Err("deps.edn root form must be a map")
+    }
+    if (entries.len() & 1) != 0 {
+        return .Err("deps.edn root map has an odd number of forms")
+    }
+    let parsed = ParsedDeps.empty()
+    let i: u64 = 0
+    while i + 1 < entries.len() {
+        if keyword_text(tree, bytes, entries[i], default_ns) is .Some(k) {
+            let val_id = entries[i + 1]
+            if k == "paths" {
+                let ps = parse_string_vec(tree, bytes, val_id, ":paths")?
+                parsed.config.paths = move ps
+                parsed.has_paths = true
+            } else if k == "extra-paths" {
+                let ps = parse_string_vec(tree, bytes, val_id, ":extra-paths")?
+                extend_unique(mut parsed.config.extra_paths, ps.view_of())
+            } else if k == "deps" {
+                extract_local_roots_from_deps_map(tree, bytes, val_id, mut parsed.config.local_roots)?
+            } else if k == "aliases" {
+                let .Some((aentries, ans)) = map_entries(tree, bytes, val_id) else {
+                    return .Err(":aliases must be a map")
+                }
+                if (aentries.len() & 1) != 0 {
+                    return .Err(":aliases map has an odd number of forms")
+                }
+                let j: u64 = 0
+                while j + 1 < aentries.len() {
+                    if keyword_text(tree, bytes, aentries[j], ans) is .Some(aname) {
+                        let a_locals: Vec<str> = []
+                        let acfg = parse_alias_entry(tree, bytes, aentries[j + 1], mut a_locals)?
+                        if !a_locals.is_empty() {
+                            parsed.alias_local_roots.insert(aname.clone(), move a_locals)
+                        }
+                        parsed.config.aliases.insert(move aname, move acfg)
+                    }
+                    j += 2
+                }
+            }
+        }
+        i += 2
+    }
+    .Ok(move parsed)
+}
+
+/// Parse a `deps.edn` source string into a `DepsConfig`.
+pub fn parse_deps_edn(source: str) -> Result<DepsConfig, str> {
+    let parsed = parse_deps_edn_raw(source)?
+    .Ok(move parsed.config)
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization & source-root resolution
+// ---------------------------------------------------------------------------
+
+priv fn normalize_path(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let is_abs = std.path.is_abs_in(flavor, path)
+    let pb: [u8] = path
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..pb.len() {
+        if pb[i] == '/' || pb[i] == '\\' {
+            if i > start {
+                let sr = try std.text.from_utf8_slice(pb[start..i])
+                if sr is .Ok(seg) {
+                    if seg == "." {
+                        ()
+                    } else if seg == ".." {
+                        if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                            let popped = try parts.pop()
+                            assert popped.is_ok()
+                        } else if !is_abs {
+                            parts.push("..")
+                        }
+                    } else {
+                        parts.push(move seg)
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < pb.len() {
+        let sr = try std.text.from_utf8_slice(pb[start..pb.len()])
+        if sr is .Ok(seg) {
+            if seg == "." {
+                ()
+            } else if seg == ".." {
+                if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                    let popped = try parts.pop()
+                            assert popped.is_ok()
+                } else if !is_abs {
+                    parts.push("..")
+                }
+            } else {
+                parts.push(move seg)
+            }
+        }
+    }
+    if parts.is_empty() {
+        return if is_abs { "/" } else { "." }
+    }
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    if is_abs {
+        out.push_byte('/')
+    }
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push_byte('/')
+        }
+        out.push_str(parts[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => path.clone()
+    }
+}
+
+priv fn resolve_against(base_dir: str, rel_or_abs: str) -> str {
+    let flavor = std.path.host_flavor()
+    let combined = if std.path.is_abs_in(flavor, rel_or_abs) {
+        rel_or_abs.clone()
+    } else if base_dir.is_empty() || base_dir == "." {
+        rel_or_abs.clone()
+    } else {
+        std.path.join_in(flavor, base_dir, rel_or_abs)
+    }
+    normalize_path(combined)
+}
+
+priv fn strip_leading_colon(alias: str) -> str {
+    if alias.starts_with(":") {
+        let ab: [u8] = alias
+        std.text.from_utf8_slice(ab[1..ab.len()]) catch {
+            std.Malformed { .. } => alias.clone()
+        }
+    } else {
+        alias.clone()
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn read_deps_file_if_present(dir: str) -> Option<ParsedDeps> needs { std.sys.Fs } {
+    let deps_path = resolve_against(dir, "deps.edn")
+    if !fs_exists(deps_path) {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(deps_path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    match parse_deps_edn_raw(text) {
+        .Ok(parsed) => .Some(move parsed)
+        .Err(_) => .None
+    }
+}
+
+priv fn clone_alias_config(a: AliasConfig) -> AliasConfig {
+    let ep: Vec<str> = Vec.with_capacity(a.extra_paths.len())
+    for i in 0..a.extra_paths.len() {
+        ep.push(a.extra_paths[i].clone())
+    }
+    let rp: Option<Vec<str>> = match a.replace_paths {
+        .Some(v) => {
+            let out: Vec<str> = Vec.with_capacity(v.len())
+            for i in 0..v.len() {
+                out.push(v[i].clone())
+            }
+            .Some(move out)
+        }
+        .None => .None
+    }
+    let mo: Vec<str> = Vec.with_capacity(a.main_opts.len())
+    for i in 0..a.main_opts.len() {
+        mo.push(a.main_opts[i].clone())
+    }
+    let ef: Option<str> = match a.exec_fn {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    AliasConfig {
+        extra_paths: move ep
+        replace_paths: move rp
+        main_opts: move mo
+        exec_fn: move ef
+    }
+}
+
+priv fn collect_local_root_paths(
+    local_dir: str,
+    mut visited: Set<str>,
+    mut out: Vec<str>
+) needs { std.sys.Fs } {
+    let norm_dir = normalize_path(local_dir)
+    if visited.contains(norm_dir) {
+        return
+    }
+    let _ = visited.insert(norm_dir.clone())
+    match read_deps_file_if_present(norm_dir) {
+        .Some(sub) => {
+            if sub.has_paths {
+                for i in 0..sub.config.paths.len() {
+                    push_unique(mut out, resolve_against(norm_dir, sub.config.paths[i]))
+                }
+            } else {
+                push_unique(mut out, resolve_against(norm_dir, "src"))
+            }
+            for i in 0..sub.config.extra_paths.len() {
+                push_unique(mut out, resolve_against(norm_dir, sub.config.extra_paths[i]))
+            }
+            for i in 0..sub.config.local_roots.len() {
+                let child_dir = resolve_against(norm_dir, sub.config.local_roots[i])
+                collect_local_root_paths(child_dir, mut visited, mut out)
+            }
+        }
+        .None => {
+            // Matches jolt.deps.library/manifest-info: a directory with no deps.edn
+            // contributes its default `src` path.
+            push_unique(mut out, resolve_against(norm_dir, "src"))
+        }
+    }
+}
+
+/// Resolve ordered, normalized source roots for `project_dir`, applying
+/// `aliases` and an optional `-Sdeps` EDN override string.
+///
+/// Order matches `jolt.deps` / Clojure CLI:
+/// 1. Selected aliases' `:extra-paths` (in alias order)
+/// 2. Top-level `:extra-paths`
+/// 3. Combined alias `:replace-paths` if present, else `:paths` (default `["src"]`)
+/// 4. Transitive `:local/root` dependency `:paths` (default `["src"]` per local root)
+pub fn resolve_source_roots(
+    project_dir: str,
+    aliases: [str],
+    sdeps_override: Option<str>
+) -> Vec<str> needs { std.sys.Fs } {
+    let merged = match read_deps_file_if_present(project_dir) {
+        .Some(p) => move p
+        .None => ParsedDeps.empty()
+    }
+
+    if sdeps_override is .Some(sdeps_src) {
+        if parse_deps_edn_raw(sdeps_src) is .Ok(ov) {
+            if ov.has_paths {
+                merged.config.paths = move ov.config.paths
+                merged.has_paths = true
+            }
+            extend_unique(mut merged.config.extra_paths, ov.config.extra_paths.view_of())
+            extend_unique(mut merged.config.local_roots, ov.config.local_roots.view_of())
+            let akeys = ov.config.aliases.keys_view()
+            for i in 0..akeys.len() {
+                let k = akeys[i].clone()
+                if ov.config.aliases.get_view(k) is .Some(ac) {
+                    merged.config.aliases.insert(k.clone(), clone_alias_config(ac))
+                }
+                if ov.alias_local_roots.get_view(k) is .Some(alr) {
+                    let copy: Vec<str> = Vec.with_capacity(alr.len())
+                    for j in 0..alr.len() {
+                        copy.push(alr[j].clone())
+                    }
+                    merged.alias_local_roots.insert(move k, move copy)
+                }
+            }
+        }
+    }
+
+    let alias_extra_paths: Vec<str> = []
+    let alias_replace_paths: Option<Vec<str>> = .None
+    let active_local_roots: Vec<str> = []
+    extend_unique(mut active_local_roots, merged.config.local_roots.view_of())
+
+    for i in 0..aliases.len() {
+        let key = strip_leading_colon(aliases[i])
+        if merged.config.aliases.get_view(key) is .Some(ac) {
+            extend_unique(mut alias_extra_paths, ac.extra_paths.view_of())
+            if ac.replace_paths is .Some(rp) {
+                match alias_replace_paths {
+                    .Some(existing) => {
+                        let combined: Vec<str> = []
+                        extend_unique(mut combined, existing.view_of())
+                        extend_unique(mut combined, rp.view_of())
+                        alias_replace_paths = .Some(move combined)
+                    }
+                    .None => {
+                        let fresh: Vec<str> = []
+                        extend_unique(mut fresh, rp.view_of())
+                        alias_replace_paths = .Some(move fresh)
+                    }
+                }
+            }
+        }
+        if merged.alias_local_roots.get_view(key) is .Some(alr) {
+            extend_unique(mut active_local_roots, alr.view_of())
+        }
+    }
+
+    let roots: Vec<str> = []
+    for i in 0..alias_extra_paths.len() {
+        push_unique(mut roots, resolve_against(project_dir, alias_extra_paths[i]))
+    }
+    for i in 0..merged.config.extra_paths.len() {
+        push_unique(mut roots, resolve_against(project_dir, merged.config.extra_paths[i]))
+    }
+    match alias_replace_paths {
+        .Some(rp) => {
+            for i in 0..rp.len() {
+                push_unique(mut roots, resolve_against(project_dir, rp[i]))
+            }
+        }
+        .None => {
+            if merged.has_paths {
+                for i in 0..merged.config.paths.len() {
+                    push_unique(mut roots, resolve_against(project_dir, merged.config.paths[i]))
+                }
+            } else {
+                push_unique(mut roots, resolve_against(project_dir, "src"))
+            }
+        }
+    }
+
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(normalize_path(project_dir))
+    for i in 0..active_local_roots.len() {
+        let local_dir = resolve_against(project_dir, active_local_roots[i])
+        collect_local_root_paths(local_dir, mut visited, mut roots)
+    }
+
+    roots
+}
+
+// ---------------------------------------------------------------------------
+// Namespace -> relative path & file lookup
+// ---------------------------------------------------------------------------
+
+/// Convert a Clojure namespace name (e.g. `workload.foo-bar`) into candidate
+/// relative source paths in exact Jolt precedence order: `.jolt`, `.clj`, `.cljc`.
+pub fn ns_to_rel_paths(ns_name: str) -> Vec<str> {
+    let nb: [u8] = ns_name
+    let base_buf = std.bytes.Bytes.with_capacity(nb.len())
+    for i in 0..nb.len() {
+        let b = nb[i]
+        if b == '.' {
+            base_buf.push_byte('/')
+        } else if b == '-' {
+            base_buf.push_byte('_')
+        } else {
+            base_buf.push_byte(b)
+        }
+    }
+    let base = base_buf.to_str() catch {
+        std.Malformed { .. } => ns_name.clone()
+    }
+    ["$base.jolt", "$base.clj", "$base.cljc"]
+}
+
+/// Locate the first existing source file for `ns_name` across `roots` in exact
+/// root order and Jolt extension precedence (`.jolt`, `.clj`, `.cljc`).
+pub fn find_ns_file(roots: [str], ns_name: str) -> Option<str> needs { std.sys.Fs } {
+    let rels = ns_to_rel_paths(ns_name)
+    for r in 0..roots.len() {
+        for e in 0..rels.len() {
+            let candidate = resolve_against(roots[r], rels[e])
+            if fs_exists(candidate) {
+                return .Some(move candidate)
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Pure syntax-tree ns/:require + defmacro + top-level require scanner
+// ---------------------------------------------------------------------------
+
+priv fn is_libspec_flag(kw: str) -> bool {
+    kw == "reload" || kw == "reload-all" || kw == "verbose"
+}
+
+priv fn is_libspec_opt_with_arg(kw: str) -> bool {
+    kw == "as"
+        || kw == "as-alias"
+        || kw == "refer"
+        || kw == "refer-macros"
+        || kw == "rename"
+        || kw == "exclude"
+        || kw == "only"
+        || kw == "include-macros"
+        || kw == "default"
+}
+
+priv fn join_prefix(prefix: str, sub: str) -> str {
+    if prefix.is_empty() {
+        sub.clone()
+    } else {
+        "$prefix.$sub"
+    }
+}
+
+priv fn collect_libspec(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId,
+    prefix: str,
+    mut out: Vec<str>
+) {
+    let nid = unwrap_meta(tree, id)
+    match tree.nodes[nid.index].kind {
+        .Symbol => {
+            if span_text(bytes, tree.nodes[nid.index].span) is .Some(sym) {
+                push_unique(mut out, join_prefix(prefix, sym))
+            }
+        }
+        .Prefix { kind: .Quote, form } => {
+            collect_libspec(tree, bytes, form, prefix, mut out)
+        }
+        .Collection { kind, children } => {
+            if kind != jolt.parser.CollectionKind.Vector
+                && kind != jolt.parser.CollectionKind.List
+            {
+                return
+            }
+            let elems: Vec<jolt.parser.NodeId> = []
+            expand_elements(tree, bytes, children.view_of(), mut elems)
+            if elems.is_empty() {
+                return
+            }
+            let .Some(head_sym) = symbol_text(tree, bytes, elems[0]) else {
+                return
+            }
+            let full_head = join_prefix(prefix, head_sym)
+            if elems.len() == 1 {
+                push_unique(mut out, move full_head)
+                return
+            }
+            // Distinguish prefix list `[a [b :as x] c]` vs libspec with options `[a.b :as x :refer [y]]`.
+            let has_prefix_children = false
+            let has_as_alias = false
+            let has_loading_opt = false
+            let i: u64 = 1
+            while i < elems.len() {
+                let eid = unwrap_meta(tree, elems[i])
+                match tree.nodes[eid.index].kind {
+                    .Keyword { .. } => {
+                        if keyword_text(tree, bytes, eid, .None) is .Some(kw) {
+                            if kw == "as-alias" {
+                                has_as_alias = true
+                                i += 2
+                            } else if is_libspec_opt_with_arg(kw) {
+                                has_loading_opt = true
+                                i += 2
+                            } else if is_libspec_flag(kw) {
+                                has_loading_opt = true
+                                i += 1
+                            } else {
+                                i += 1
+                            }
+                        } else {
+                            i += 1
+                        }
+                    }
+                    .Symbol => {
+                        has_prefix_children = true
+                        collect_libspec(tree, bytes, eid, full_head, mut out)
+                        i += 1
+                    }
+                    .Collection { kind: ck, .. } => {
+                        if ck == jolt.parser.CollectionKind.Vector
+                            || ck == jolt.parser.CollectionKind.List
+                        {
+                            has_prefix_children = true
+                            collect_libspec(tree, bytes, eid, full_head, mut out)
+                        }
+                        i += 1
+                    }
+                    _ => {
+                        i += 1
+                    }
+                }
+            }
+            if !has_prefix_children {
+                if !(has_as_alias && !has_loading_opt) {
+                    push_unique(mut out, move full_head)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn scan_ns_form(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    elems: [jolt.parser.NodeId],
+    mut hdr: NsHeader
+) {
+    if elems.len() < 2 {
+        return
+    }
+    if hdr.ns_name.is_none() {
+        if symbol_text(tree, bytes, elems[1]) is .Some(name) {
+            hdr.ns_name = .Some(move name)
+        }
+    }
+    let idx: u64 = 2
+    // Skip optional docstring and attr-map.
+    if idx < elems.len() {
+        let id = unwrap_meta(tree, elems[idx])
+        if tree.nodes[id.index].kind is .String(_) {
+            idx += 1
+        }
+    }
+    if idx < elems.len() {
+        let id = unwrap_meta(tree, elems[idx])
+        if tree.nodes[id.index].kind is .Collection { kind: .Map, .. }
+            || tree.nodes[id.index].kind is .NamespacedMap { .. }
+        {
+            idx += 1
+        }
+    }
+    while idx < elems.len() {
+        let cid = unwrap_meta(tree, elems[idx])
+        match tree.nodes[cid.index].kind {
+            .Collection { kind: .List, children } => {
+                let celems: Vec<jolt.parser.NodeId> = []
+                expand_elements(tree, bytes, children.view_of(), mut celems)
+                if !celems.is_empty() {
+                    if keyword_text(tree, bytes, celems[0], .None) is .Some(kw) {
+                        if kw == "require" || kw == "require-macros" || kw == "use" {
+                            for j in 1..celems.len() {
+                                collect_libspec(tree, bytes, celems[j], "", mut hdr.r#requires)
+                            }
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+        idx += 1
+    }
+}
+
+priv fn contains_defmacro(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId
+) -> bool {
+    let nid = unwrap_meta(tree, id)
+    match tree.nodes[nid.index].kind {
+        .Prefix { kind, form } => {
+            if kind == jolt.parser.PrefixKind.Quote
+                || kind == jolt.parser.PrefixKind.SyntaxQuote
+            {
+                false
+            } else {
+                contains_defmacro(tree, bytes, form)
+            }
+        }
+        .Conditional { branches, .. } => {
+            if select_conditional_value(tree, bytes, branches) is .Some(v) {
+                contains_defmacro(tree, bytes, v)
+            } else {
+                false
+            }
+        }
+        .Collection { kind, children } => {
+            if kind == jolt.parser.CollectionKind.List {
+                let elems: Vec<jolt.parser.NodeId> = []
+                expand_elements(tree, bytes, children.view_of(), mut elems)
+                if elems.is_empty() {
+                    return false
+                }
+                if symbol_text(tree, bytes, elems[0]) is .Some(head) {
+                    if head == "comment" || head == "clojure.core/comment" || head == "quote" {
+                        return false
+                    }
+                    if head == "defmacro" || head == "clojure.core/defmacro" {
+                        return true
+                    }
+                }
+                for i in 0..elems.len() {
+                    if contains_defmacro(tree, bytes, elems[i]) {
+                        return true
+                    }
+                }
+                false
+            } else {
+                for i in 0..children.len() {
+                    if contains_defmacro(tree, bytes, children[i]) {
+                        return true
+                    }
+                }
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn scan_top_level_form(
+    tree: jolt.parser.SyntaxTree,
+    bytes: [u8],
+    id: jolt.parser.NodeId,
+    mut hdr: NsHeader
+) {
+    let nid = unwrap_meta(tree, id)
+    match tree.nodes[nid.index].kind {
+        .Conditional { splicing, branches } => {
+            if select_conditional_value(tree, bytes, branches) is .Some(val_id) {
+                let v = unwrap_meta(tree, val_id)
+                if splicing {
+                    match tree.nodes[v.index].kind {
+                        .Collection { kind, children } => {
+                            if kind == jolt.parser.CollectionKind.List
+                                || kind == jolt.parser.CollectionKind.Vector
+                            {
+                                let elems: Vec<jolt.parser.NodeId> = []
+                                expand_elements(tree, bytes, children.view_of(), mut elems)
+                                for i in 0..elems.len() {
+                                    scan_top_level_form(tree, bytes, elems[i], mut hdr)
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                } else {
+                    scan_top_level_form(tree, bytes, v, mut hdr)
+                }
+            }
+        }
+        .Collection { kind: .List, children } => {
+            let elems: Vec<jolt.parser.NodeId> = []
+            expand_elements(tree, bytes, children.view_of(), mut elems)
+            if elems.is_empty() {
+                return
+            }
+            if symbol_text(tree, bytes, elems[0]) is .Some(head) {
+                if head == "comment" || head == "clojure.core/comment" {
+                    return
+                }
+                if head == "do" {
+                    for i in 1..elems.len() {
+                        scan_top_level_form(tree, bytes, elems[i], mut hdr)
+                    }
+                    return
+                }
+                if head == "ns" || head == "clojure.core/ns" {
+                    scan_ns_form(tree, bytes, elems.view_of(), mut hdr)
+                    return
+                }
+                if head == "defmacro" || head == "clojure.core/defmacro" {
+                    hdr.has_defmacro = true
+                    return
+                }
+                if head == "require"
+                    || head == "clojure.core/require"
+                    || head == "use"
+                    || head == "clojure.core/use"
+                    || head == "require-macros"
+                {
+                    hdr.has_top_level_require = true
+                    return
+                }
+            }
+            if !hdr.has_defmacro && contains_defmacro(tree, bytes, nid) {
+                hdr.has_defmacro = true
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Fast, pure syntax-tree scanner extracting `(ns NAME ...)`, `:require` targets,
+/// `defmacro` presence, and top-level `(require ...)` / `(use ...)` presence.
+pub fn scan_ns_requires(source: str) -> NsHeader {
+    let bytes: [u8] = source
+    let tree = jolt.parser.parse_bytes(bytes) catch {
+        jolt.parser.ParseError { .. } => return empty_ns_header()
+    }
+    let hdr = empty_ns_header()
+    let roots: Vec<jolt.parser.NodeId> = []
+    expand_elements(tree, bytes, tree.roots.view_of(), mut roots)
+    for i in 0..roots.len() {
+        scan_top_level_form(tree, bytes, roots[i], mut hdr)
+    }
+    hdr
+}

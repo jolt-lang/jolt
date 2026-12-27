@@ -1,0 +1,304 @@
+namespace jolt.comp.tests_deps
+
+priv fn mkdir_all(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } {
+    std.sys.write_text(path, content) catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+test "jolt_comp_deps_parse_basic_deps_edn" {
+    let src = """
+    ;; project dependencies
+    {:paths ["src" "resources"]
+     :extra-paths ["env/dev"]
+     :deps {org.clojure/clojure {:mvn/version "1.12.0"}
+            my.org/local-lib {:local/root "../local-lib"}
+            my.org/ns-local #:local{:root "../ns-local"}
+            #_ignored/dep #_{:local/root "../ignored"}}
+     :unknown/key {:nested [1 2 3]}
+     :aliases
+     {:dev {:extra-paths ["dev" "test"]
+            :main-opts ["-m" "app.dev"]
+            :jvm-opts ["-Xmx2g"]}
+      :tool {:replace-paths ["tool-src"]
+             :exec-fn app.tool/run}
+      :legacy {:paths ["legacy-src"]}}}
+    """
+    let res = jolt.comp.deps.parse_deps_edn(src)
+    let .Ok(cfg) = res else { assert false; return }
+
+    assert cfg.paths == ["src", "resources"]
+    assert cfg.extra_paths == ["env/dev"]
+    assert cfg.local_roots == ["../local-lib", "../ns-local"]
+
+    let .Some(dev) = cfg.aliases.get_view("dev") else { assert false; return }
+    assert dev.extra_paths == ["dev", "test"]
+    assert dev.replace_paths.is_none()
+    assert dev.main_opts == ["-m", "app.dev"]
+    assert dev.exec_fn.is_none()
+
+    let .Some(tool) = cfg.aliases.get_view("tool") else { assert false; return }
+    assert tool.extra_paths.is_empty()
+    let .Some(rp) = tool.replace_paths else { assert false; return }
+    assert rp == ["tool-src"]
+    assert tool.exec_fn == .Some("app.tool/run")
+
+    let .Some(legacy) = cfg.aliases.get_view("legacy") else { assert false; return }
+    let .Some(lrp) = legacy.replace_paths else { assert false; return }
+    assert lrp == ["legacy-src"]
+}
+
+test "jolt_comp_deps_parse_errors_and_empty" {
+    let .Ok(empty_cfg) = jolt.comp.deps.parse_deps_edn("  ;; only a comment\n") else {
+        assert false
+        return
+    }
+    assert empty_cfg.paths.is_empty()
+    assert empty_cfg.local_roots.is_empty()
+
+    assert jolt.comp.deps.parse_deps_edn("[1 2 3]").is_err()
+    assert jolt.comp.deps.parse_deps_edn("{:paths [123]}").is_err()
+    assert jolt.comp.deps.parse_deps_edn("{:paths").is_err()
+}
+
+test "jolt_comp_deps_parse_clj200k_fixture" {
+    // Inline fixture matching target/clj200k/deps.edn
+    let fixture = "{:paths [\"src\"]}"
+    let .Ok(cfg) = jolt.comp.deps.parse_deps_edn(fixture) else { assert false; return }
+    assert cfg.paths == ["src"]
+    assert cfg.extra_paths.is_empty()
+    assert cfg.local_roots.is_empty()
+    assert cfg.aliases.len() == 0
+
+    // Also validate live target/clj200k/deps.edn if accessible on this checkout.
+    provide { std.sys.Host } {
+        let live_path = "../../target/clj200k/deps.edn"
+        let exists = std.sys.Fs.exists(live_path) catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            let txt = std.sys.Fs.read_text(live_path)?
+            let .Ok(live_cfg) = jolt.comp.deps.parse_deps_edn(txt) else { assert false; return }
+            assert !live_cfg.paths.is_empty()
+        }
+    }
+}
+
+test "jolt_comp_deps_ns_to_rel_paths" {
+    let paths = jolt.comp.deps.ns_to_rel_paths("workload.foo-bar")
+    assert paths == ["workload/foo_bar.jolt", "workload/foo_bar.clj", "workload/foo_bar.cljc"]
+
+    let single = jolt.comp.deps.ns_to_rel_paths("my-app")
+    assert single == ["my_app.jolt", "my_app.clj", "my_app.cljc"]
+
+    let deep = jolt.comp.deps.ns_to_rel_paths("a.b-c.d-e-f")
+    assert deep == ["a/b_c/d_e_f.jolt", "a/b_c/d_e_f.clj", "a/b_c/d_e_f.cljc"]
+}
+
+test "jolt_comp_deps_resolve_roots_aliases_sdeps_and_local_roots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-comp-deps")?
+        let base = tmp.path()
+        let flavor = std.path.host_flavor()
+        let proj = std.path.join_in(flavor, base, "app")
+        let lib_a = std.path.join_in(flavor, base, "lib-a")
+        let lib_b = std.path.join_in(flavor, base, "lib-b")
+        let no_deps_proj = std.path.join_in(flavor, base, "bare")
+
+        mkdir_all(proj)
+        mkdir_all(lib_a)
+        mkdir_all(lib_b)
+        mkdir_all(no_deps_proj)
+
+        write_file(
+            std.path.join_in(flavor, lib_b, "deps.edn"),
+            "{:paths [\"lib-b-src\"]}"
+        )
+        write_file(
+            std.path.join_in(flavor, lib_a, "deps.edn"),
+            "{:paths [\"a-src\" \"a-res\"] :deps {org/b {:local/root \"../lib-b\"}}}"
+        )
+        write_file(
+            std.path.join_in(flavor, proj, "deps.edn"),
+            """
+            {:paths ["src" "resources"]
+             :deps {org/a {:local/root "../lib-a"}}
+             :aliases
+             {:dev {:extra-paths ["dev"]}
+              :test {:extra-paths ["test"]}
+              :replace {:replace-paths ["alt-src"]}}}
+            """
+        )
+
+        // Default project without deps.edn falls back to ["src"].
+        let bare_roots = jolt.comp.deps.resolve_source_roots(no_deps_proj, [], .None)
+        assert bare_roots == [std.path.join_in(flavor, no_deps_proj, "src")]
+
+        // Aliases prepend :extra-paths in order, followed by :paths, then transitive local roots.
+        let dev_test = jolt.comp.deps.resolve_source_roots(proj, [":dev", "test"], .None)
+        assert dev_test == [
+            std.path.join_in(flavor, proj, "dev"),
+            std.path.join_in(flavor, proj, "test"),
+            std.path.join_in(flavor, proj, "src"),
+            std.path.join_in(flavor, proj, "resources"),
+            std.path.join_in(flavor, lib_a, "a-src"),
+            std.path.join_in(flavor, lib_a, "a-res"),
+            std.path.join_in(flavor, lib_b, "lib-b-src")
+        ]
+
+        // :replace-paths replaces base :paths while still keeping :extra-paths first.
+        let replaced = jolt.comp.deps.resolve_source_roots(proj, ["dev", "replace"], .None)
+        assert replaced == [
+            std.path.join_in(flavor, proj, "dev"),
+            std.path.join_in(flavor, proj, "alt-src"),
+            std.path.join_in(flavor, lib_a, "a-src"),
+            std.path.join_in(flavor, lib_a, "a-res"),
+            std.path.join_in(flavor, lib_b, "lib-b-src")
+        ]
+
+        // -Sdeps override can override :paths and add extra aliases.
+        let sdeps = "{:paths [\"override-src\"] :aliases {:extra {:extra-paths [\"sdeps-dev\"]}}}"
+        let overridden = jolt.comp.deps.resolve_source_roots(proj, [":extra"], .Some(sdeps))
+        assert overridden == [
+            std.path.join_in(flavor, proj, "sdeps-dev"),
+            std.path.join_in(flavor, proj, "override-src"),
+            std.path.join_in(flavor, lib_a, "a-src"),
+            std.path.join_in(flavor, lib_a, "a-res"),
+            std.path.join_in(flavor, lib_b, "lib-b-src")
+        ]
+
+        tmp.close()?
+    }
+}
+
+test "jolt_comp_deps_find_ns_file_precedence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-comp-find")?
+        let base = tmp.path()
+        let flavor = std.path.host_flavor()
+        let r1 = std.path.join_in(flavor, base, "r1")
+        let r2 = std.path.join_in(flavor, base, "r2")
+
+        mkdir_all(std.path.join_in(flavor, r1, "workload"))
+        mkdir_all(std.path.join_in(flavor, r2, "workload"))
+
+        let r1_clj = std.path.join_in(flavor, r1, "workload/foo_bar.clj")
+        let r1_cljc = std.path.join_in(flavor, r1, "workload/foo_bar.cljc")
+        let r1_jolt = std.path.join_in(flavor, r1, "workload/foo_bar.jolt")
+        let r2_jolt = std.path.join_in(flavor, r2, "workload/only_r2.jolt")
+
+        write_file(r1_cljc, "(ns workload.foo-bar)")
+        write_file(r2_jolt, "(ns workload.only-r2)")
+
+        // Only .cljc exists in r1 -> finds .cljc
+        assert jolt.comp.deps.find_ns_file([r1.clone(), r2.clone()], "workload.foo-bar") == .Some(r1_cljc.clone())
+
+        // Add .clj in r1 -> .clj wins over .cljc
+        write_file(r1_clj, "(ns workload.foo-bar)")
+        assert jolt.comp.deps.find_ns_file([r1.clone(), r2.clone()], "workload.foo-bar") == .Some(r1_clj.clone())
+
+        // Add .jolt in r1 -> .jolt wins over .clj and .cljc
+        write_file(r1_jolt, "(ns workload.foo-bar)")
+        assert jolt.comp.deps.find_ns_file([r1.clone(), r2.clone()], "workload.foo-bar") == .Some(r1_jolt.clone())
+
+        // Second root fallback
+        assert jolt.comp.deps.find_ns_file([r1.clone(), r2.clone()], "workload.only-r2") == .Some(r2_jolt.clone())
+
+        // Missing namespace
+        assert jolt.comp.deps.find_ns_file([r1.clone(), r2.clone()], "workload.missing").is_none()
+
+        tmp.close()?
+    }
+}
+
+test "jolt_comp_deps_scan_ns_requires_full" {
+    let src = """
+    (ns ^:no-doc workload.foo-bar
+      "Docstring here"
+      {:author "jolt"}
+      (:require
+        bare.ns
+        [a.b :as x]
+        [a [b :as bx] [c :refer [d e]] f]
+        [macro.lib :as m :refer-macros [my-mac]]
+        [alias.only :as-alias ao]
+        [both.alias :as-alias ba :refer [fn1]]
+        #?(:jolt [jolt.only :as jo]
+           :clj  [clj.only :as co]
+           :default [def.only :as do])
+        #?@(:clj [[spliced.one :as s1] spliced.two]))
+      (:require-macros [extra.macros :as em])
+      (:use [legacy.used :only [u1]]))
+
+    (defn helper [x] (+ x 1))
+    """
+    let hdr = jolt.comp.deps.scan_ns_requires(src)
+    assert hdr.ns_name == .Some("workload.foo-bar")
+    assert hdr.r#requires == [
+        "bare.ns",
+        "a.b",
+        "a.c",
+        "a.f",
+        "macro.lib",
+        "both.alias",
+        "jolt.only",
+        "spliced.one",
+        "spliced.two",
+        "extra.macros",
+        "legacy.used"
+    ]
+    assert !hdr.has_defmacro
+    assert !hdr.has_top_level_require
+}
+
+test "jolt_comp_deps_scan_defmacro_and_top_level_require" {
+    let src_macro = """
+    (ns demo.macros)
+    (comment
+      (defmacro ignored-in-comment [x] x))
+    (def quoted '(defmacro ignored-in-quote [x] x))
+    (defmacro real-macro [x] `(inc ~x))
+    """
+    let hdr_m = jolt.comp.deps.scan_ns_requires(src_macro)
+    assert hdr_m.ns_name == .Some("demo.macros")
+    assert hdr_m.r#requires.is_empty()
+    assert hdr_m.has_defmacro
+    assert !hdr_m.has_top_level_require
+
+    let src_comment_only = """
+    (ns demo.no-macro)
+    (comment (defmacro nope [x] x))
+    (def q '(defmacro nope2 [x] x))
+    """
+    let hdr_c = jolt.comp.deps.scan_ns_requires(src_comment_only)
+    assert !hdr_c.has_defmacro
+    assert !hdr_c.has_top_level_require
+
+    let src_req = """
+    (ns demo.dynamic (:require [demo.static :as s]))
+    (require '[demo.lazy :as l])
+    """
+    let hdr_r = jolt.comp.deps.scan_ns_requires(src_req)
+    assert hdr_r.ns_name == .Some("demo.dynamic")
+    assert hdr_r.r#requires == ["demo.static"]
+    assert !hdr_r.has_defmacro
+    assert hdr_r.has_top_level_require
+
+    let src_do = """
+    (do
+      (ns demo.in-do (:require [dep.one]))
+      (clojure.core/require 'dep.two)
+      (clojure.core/defmacro m [x] x))
+    """
+    let hdr_d = jolt.comp.deps.scan_ns_requires(src_do)
+    assert hdr_d.ns_name == .Some("demo.in-do")
+    assert hdr_d.r#requires == ["dep.one"]
+    assert hdr_d.has_defmacro
+    assert hdr_d.has_top_level_require
+}
