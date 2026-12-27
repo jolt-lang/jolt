@@ -1,0 +1,1946 @@
+namespace jolt.rt.print_read
+
+// Clojure/JVM-exact printer and `format` engine for Blood Jolt.
+//
+// Implements `pr-str`, `print-str`, `str`, `*print-length*`, `*print-level*`,
+// `*print-meta*`, exact Java `Double.toString` / `Float.toString` /
+// `BigDecimal.toString`, and `clojure.core/format` (`java.util.Formatter`).
+
+const MAX_PRINT_DEPTH: u64 = 128
+const MAX_SEQ_ITEMS: u64 = 1_000_000
+
+@derive(Copy, Eq, Show)
+pub struct PrintOpts {
+    pub readably: bool
+    pub print_length: Option<u64>
+    pub print_level: Option<u64>
+    pub print_meta: bool
+    pub dup: bool
+}
+
+pub fn PrintOpts.pr_defaults() -> PrintOpts {
+    PrintOpts {
+        readably: true
+        print_length: .None
+        print_level: .None
+        print_meta: false
+        dup: false
+    }
+}
+
+pub fn PrintOpts.print_defaults() -> PrintOpts {
+    PrintOpts {
+        readably: false
+        print_length: .None
+        print_level: .None
+        print_meta: false
+        dup: false
+    }
+}
+
+// ============================================================================
+// UTF-8 / Char / Integer / Hex helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x1_0000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0x10_ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte(0xefu8)
+        out.push_byte(0xbfu8)
+        out.push_byte(0xbdu8)
+    }
+}
+
+@overflow(wrap)
+priv fn push_u64_radix(mut out: std.bytes.Bytes, val: u64, radix: u64, upper: bool) {
+    if val == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let digits: [u8] = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let rev: Vec<u8> = []
+    let n = val
+    while n > 0u64 {
+        rev.push(digits[n % radix])
+        n /= radix
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rev[i])
+    }
+}
+
+priv fn push_hex_u32(mut out: std.bytes.Bytes, val: u32) {
+    push_u64_radix(mut out, val.to_u64(), 16u64, false)
+}
+
+// ============================================================================
+// Exact Java Double.toString & Float.toString
+// ============================================================================
+
+@overflow(wrap)
+priv fn fmt_java_float_core(
+    mut out: std.bytes.Bytes,
+    neg: bool,
+    frac: u64,
+    bexp: i32,
+    bits: u32,
+    emin: i32
+) {
+    if neg {
+        out.push_byte('-')
+    }
+    if bexp == 0 && frac == 0u64 {
+        out.push_str("0.0")
+        return
+    }
+    let f = if bexp != 0 { frac | (1u64 << (bits - 1u32).to_u64()) } else { frac }
+    let e = (if bexp != 0 { bexp - 1 } else { 0 }) + emin
+    let fd = bbp.rt.fmt.float_digits(f, e, bits, emin)
+    let n = fd.len
+    while n > 1 && fd.buf[n - 1] == '0' {
+        n -= 1
+    }
+    let k = fd.point
+    let exp = k - 1
+    // Java Double.toString / Float.toString: 1e-3 <= |x| < 1e7 -> fixed, else E-notation.
+    if exp >= -3 && exp < 7 {
+        if exp < 0 {
+            out.push_str("0.")
+            let zeros = (-1 - exp).to_u64()
+            for _ in 0..zeros {
+                out.push_byte('0')
+            }
+            for i in 0..n {
+                out.push_byte(fd.buf[i])
+            }
+        } else {
+            let int_digits = k.to_u64()
+            if n <= int_digits {
+                for i in 0..n {
+                    out.push_byte(fd.buf[i])
+                }
+                for _ in n..int_digits {
+                    out.push_byte('0')
+                }
+                out.push_str(".0")
+            } else {
+                for i in 0..int_digits {
+                    out.push_byte(fd.buf[i])
+                }
+                out.push_byte('.')
+                for i in int_digits..n {
+                    out.push_byte(fd.buf[i])
+                }
+            }
+        }
+    } else {
+        out.push_byte(fd.buf[0])
+        out.push_byte('.')
+        if n == 1 {
+            out.push_byte('0')
+        } else {
+            for i in 1..n {
+                out.push_byte(fd.buf[i])
+            }
+        }
+        out.push_byte('E')
+        if exp < 0 {
+            out.push_byte('-')
+            out.push_i64((0 - exp).to_i64())
+        } else {
+            out.push_i64(exp.to_i64())
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fmt_java_f64_bits(mut out: std.bytes.Bytes, bits: u64) {
+    let neg = (bits >> 63u64) != 0u64
+    let bexp = ((bits >> 52u64) & 0x7ffu64).to_i32()
+    let frac = bits & 0x000f_ffff_ffff_ffffu64
+    if bexp == 0x7ff {
+        if frac != 0u64 {
+            out.push_str("NaN")
+        } else if neg {
+            out.push_str("-Infinity")
+        } else {
+            out.push_str("Infinity")
+        }
+        return
+    }
+    fmt_java_float_core(mut out, neg, frac, bexp, 53u32, -1074)
+}
+
+@overflow(wrap)
+pub fn fmt_java_f32_bits(mut out: std.bytes.Bytes, bits: u32) {
+    let neg = (bits >> 31u32) != 0u32
+    let bexp = ((bits >> 23u32) & 0xffu32).to_i32()
+    let frac = (bits & 0x007f_ffffu32).to_u64()
+    if bexp == 0xff {
+        if frac != 0u64 {
+            out.push_str("NaN")
+        } else if neg {
+            out.push_str("-Infinity")
+        } else {
+            out.push_str("Infinity")
+        }
+        return
+    }
+    fmt_java_float_core(mut out, neg, frac, bexp, 24u32, -149)
+}
+
+// ============================================================================
+// BigInt / Ratio / BigDecimal formatting
+// ============================================================================
+
+priv fn push_exact_int_bare(mut out: std.bytes.Bytes, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
+    if v.is_fixnum() {
+        out.push_i64(v.as_fixnum())
+        return
+    }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            match heap.objs[u].obj {
+                .Long64(n) => {
+                    out.push_i64(n)
+                    return
+                }
+                .BigInt(b) => {
+                    let copy = jolt.vm.ops.bigint_clone(b)
+                    bbp.vm.integer.format_digits(mut copy, 10, mut out)
+                    return
+                }
+                _ => ()
+            }
+        }
+    }
+    out.push_byte('0')
+}
+
+priv fn fmt_java_bigdec(
+    mut out: std.bytes.Bytes,
+    heap: jolt.vm.heap.Heap,
+    unscaled: jolt.vm.value.JVal,
+    scale: i32,
+    suffix_m: bool
+) {
+    let raw = std.bytes.Bytes.new()
+    push_exact_int_bare(mut raw, heap, unscaled)
+    let raw_bytes = raw.view_of()
+    let neg = !raw_bytes.is_empty() && raw_bytes[0] == '-'
+    let dig_start: u64 = if neg { 1 } else { 0 }
+    let dig_len = raw_bytes.len() - dig_start
+    if dig_len == 0 {
+        out.push_byte('0')
+        if suffix_m {
+            out.push_byte('M')
+        }
+        return
+    }
+    let scale64 = scale.to_i64()
+    let adjusted: i64 = (0 - scale64) + (dig_len.to_i64() - 1)
+    if neg {
+        out.push_byte('-')
+    }
+    if scale64 == 0 {
+        out.push_bytes(raw_bytes[dig_start..raw_bytes.len()])
+    } else if scale64 > 0 && adjusted >= -6 {
+        let pad = scale64 - dig_len.to_i64()
+        if pad >= 0 {
+            out.push_str("0.")
+            for _ in 0..pad.to_u64() {
+                out.push_byte('0')
+            }
+            out.push_bytes(raw_bytes[dig_start..raw_bytes.len()])
+        } else {
+            let split = dig_start + (dig_len.to_i64() - scale64).to_u64()
+            out.push_bytes(raw_bytes[dig_start..split])
+            out.push_byte('.')
+            out.push_bytes(raw_bytes[split..raw_bytes.len()])
+        }
+    } else {
+        out.push_byte(raw_bytes[dig_start])
+        if dig_len > 1 {
+            out.push_byte('.')
+            out.push_bytes(raw_bytes[(dig_start + 1)..raw_bytes.len()])
+        }
+        if adjusted != 0 {
+            out.push_byte('E')
+            if adjusted > 0 {
+                out.push_byte('+')
+                out.push_i64(adjusted)
+            } else {
+                out.push_byte('-')
+                out.push_i64(0 - adjusted)
+            }
+        }
+    }
+    if suffix_m {
+        out.push_byte('M')
+    }
+}
+
+// ============================================================================
+// Char & String formatting
+// ============================================================================
+
+priv fn fmt_char(mut out: std.bytes.Bytes, cp: u32, readably: bool) {
+    if !readably {
+        push_utf8_scalar(mut out, cp)
+        return
+    }
+    match cp {
+        10u32 => out.push_str("\\newline")
+        32u32 => out.push_str("\\space")
+        9u32 => out.push_str("\\tab")
+        8u32 => out.push_str("\\backspace")
+        12u32 => out.push_str("\\formfeed")
+        13u32 => out.push_str("\\return")
+        _ => {
+            out.push_byte('\\')
+            push_utf8_scalar(mut out, cp)
+        }
+    }
+}
+
+priv fn fmt_string(mut out: std.bytes.Bytes, s: str, readably: bool) {
+    if !readably {
+        out.push_str(s)
+        return
+    }
+    out.push_byte('"')
+    let bs: [u8] = s
+    for b in bs {
+        match b {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            8u8 => out.push_str("\\b")
+            12u8 => out.push_str("\\f")
+            _ => out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+// ============================================================================
+// Core recursive printer with print_length / print_level / print_meta / guard
+// ============================================================================
+
+priv fn depth_exceeded(opts: PrintOpts, depth: u64) -> bool {
+    if depth >= MAX_PRINT_DEPTH {
+        return true
+    }
+    match opts.print_level {
+        .Some(max_lvl) => depth >= max_lvl
+        .None => false
+    }
+}
+
+priv fn length_exceeded(opts: PrintOpts, shown: u64) -> bool {
+    if shown >= MAX_SEQ_ITEMS {
+        return true
+    }
+    match opts.print_length {
+        .Some(max_len) => shown >= max_len
+        .None => false
+    }
+}
+
+priv fn maybe_print_meta(
+    mut out: std.bytes.Bytes,
+    heap: jolt.vm.heap.Heap,
+    meta: jolt.vm.value.JVal,
+    opts: PrintOpts,
+    depth: u64
+) {
+    if opts.print_meta && !meta.is_nil() {
+        out.push_byte('^')
+        write_val(mut out, heap, meta, opts, depth + 1)
+        out.push_byte(' ')
+    }
+}
+
+priv fn write_seq_tail(
+    mut out: std.bytes.Bytes,
+    heap: jolt.vm.heap.Heap,
+    start_val: jolt.vm.value.JVal,
+    opts: PrintOpts,
+    depth: u64,
+    mut shown: u64
+) {
+    let cur = start_val
+    while !cur.is_nil() {
+        if !cur.is_obj() {
+            if length_exceeded(opts, shown) {
+                if shown > 0 {
+                    out.push_byte(' ')
+                }
+                out.push_str("...")
+                return
+            }
+            if shown > 0 {
+                out.push_byte(' ')
+            }
+            write_val(mut out, heap, cur, opts, depth + 1)
+            return
+        }
+        let u = cur.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive {
+            return
+        }
+        match heap.objs[u].obj {
+            .EmptyList { .. } => return
+            .List { first, rest, .. } => {
+                if length_exceeded(opts, shown) {
+                    if shown > 0 {
+                        out.push_byte(' ')
+                    }
+                    out.push_str("...")
+                    return
+                }
+                if shown > 0 {
+                    out.push_byte(' ')
+                }
+                write_val(mut out, heap, first, opts, depth + 1)
+                shown += 1
+                cur = rest
+            }
+            .Cons { first, more, .. } => {
+                if length_exceeded(opts, shown) {
+                    if shown > 0 {
+                        out.push_byte(' ')
+                    }
+                    out.push_str("...")
+                    return
+                }
+                if shown > 0 {
+                    out.push_byte(' ')
+                }
+                write_val(mut out, heap, first, opts, depth + 1)
+                shown += 1
+                cur = more
+            }
+            .LazySeq { seq_val, realized, .. } => {
+                if !realized {
+                    if shown > 0 {
+                        out.push_byte(' ')
+                    }
+                    out.push_str("...")
+                    return
+                }
+                cur = seq_val
+            }
+            .ChunkedSeq { chunk, offset, more, .. } => {
+                let off = offset.to_u64()
+                for i in off..chunk.len() {
+                    if length_exceeded(opts, shown) {
+                        if shown > 0 {
+                            out.push_byte(' ')
+                        }
+                        out.push_str("...")
+                        return
+                    }
+                    if shown > 0 {
+                        out.push_byte(' ')
+                    }
+                    write_val(mut out, heap, chunk[i], opts, depth + 1)
+                    shown += 1
+                }
+                cur = more
+            }
+            .Range { is_long, cur_i64, end_i64, step_i64, start, end, step, .. } => {
+                if is_long && step_i64 != 0 {
+                    let v = cur_i64
+                    while (step_i64 > 0 && v < end_i64) || (step_i64 < 0 && v > end_i64) {
+                        if length_exceeded(opts, shown) {
+                            if shown > 0 {
+                                out.push_byte(' ')
+                            }
+                            out.push_str("...")
+                            return
+                        }
+                        if shown > 0 {
+                            out.push_byte(' ')
+                        }
+                        out.push_i64(v)
+                        shown += 1
+                        let next_v = v.wrapping_add(step_i64)
+                        if (step_i64 > 0 && next_v <= v) || (step_i64 < 0 && next_v >= v) {
+                            break
+                        }
+                        v = next_v
+                    }
+                } else {
+                    let sf = jolt.vm.ops.num_to_f64(heap, start) ?? 0.0
+                    let ef = jolt.vm.ops.num_to_f64(heap, end) ?? 0.0
+                    let st = jolt.vm.ops.num_to_f64(heap, step) ?? 0.0
+                    if st != 0.0 && !st.is_nan() {
+                        let v = sf
+                        while (st > 0.0 && v < ef) || (st < 0.0 && v > ef) {
+                            if length_exceeded(opts, shown) {
+                                if shown > 0 {
+                                    out.push_byte(' ')
+                                }
+                                out.push_str("...")
+                                return
+                            }
+                            if shown > 0 {
+                                out.push_byte(' ')
+                            }
+                            fmt_java_f64_bits(mut out, v.to_bits())
+                            shown += 1
+                            v += st
+                        }
+                    }
+                }
+                return
+            }
+            .StringSeq { str_val, idx } => {
+                if str_val.is_string() {
+                    let sid = str_val.as_string_id()
+                    let total = jolt.vm.intern.codepoint_len(heap.intern.strings, sid)
+                    let i = idx
+                    while i < total {
+                        if length_exceeded(opts, shown) {
+                            if shown > 0 {
+                                out.push_byte(' ')
+                            }
+                            out.push_str("...")
+                            return
+                        }
+                        if shown > 0 {
+                            out.push_byte(' ')
+                        }
+                        if jolt.vm.intern.nth_codepoint(heap.intern.strings, sid, i) is .Some(cp) {
+                            fmt_char(mut out, cp, opts.readably)
+                        }
+                        shown += 1
+                        i += 1
+                    }
+                }
+                return
+            }
+            .Vector { count, .. } => {
+                for i in 0..count {
+                    if length_exceeded(opts, shown) {
+                        if shown > 0 {
+                            out.push_byte(' ')
+                        }
+                        out.push_str("...")
+                        return
+                    }
+                    if shown > 0 {
+                        out.push_byte(' ')
+                    }
+                    if jolt.vm.ops.vec_nth(heap, cur, i) is .Ok(elem) {
+                        write_val(mut out, heap, elem, opts, depth + 1)
+                    }
+                    shown += 1
+                }
+                return
+            }
+            .SubVec { vec_val, start, end, .. } => {
+                let i = start
+                while i < end {
+                    if length_exceeded(opts, shown) {
+                        if shown > 0 {
+                            out.push_byte(' ')
+                        }
+                        out.push_str("...")
+                        return
+                    }
+                    if shown > 0 {
+                        out.push_byte(' ')
+                    }
+                    if jolt.vm.ops.vec_nth(heap, vec_val, i) is .Ok(elem) {
+                        write_val(mut out, heap, elem, opts, depth + 1)
+                    }
+                    shown += 1
+                    i += 1
+                }
+                return
+            }
+            _ => {
+                if shown > 0 {
+                    out.push_byte(' ')
+                }
+                write_val(mut out, heap, cur, opts, depth + 1)
+                return
+            }
+        }
+    }
+}
+
+priv fn write_map_pairs(
+    mut out: std.bytes.Bytes,
+    heap: jolt.vm.heap.Heap,
+    pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal)],
+    opts: PrintOpts,
+    depth: u64
+) {
+    out.push_byte('{')
+    let shown: u64 = 0
+    for pair in pairs {
+        if length_exceeded(opts, shown) {
+            if shown > 0 {
+                out.push_str(", ")
+            }
+            out.push_str("...")
+            break
+        }
+        if shown > 0 {
+            out.push_str(", ")
+        }
+        write_val(mut out, heap, pair.0, opts, depth + 1)
+        out.push_byte(' ')
+        write_val(mut out, heap, pair.1, opts, depth + 1)
+        shown += 1
+    }
+    out.push_byte('}')
+}
+
+priv fn write_set_keys(
+    mut out: std.bytes.Bytes,
+    heap: jolt.vm.heap.Heap,
+    pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal)],
+    opts: PrintOpts,
+    depth: u64
+) {
+    out.push_str("#{")
+    let shown: u64 = 0
+    for pair in pairs {
+        if length_exceeded(opts, shown) {
+            if shown > 0 {
+                out.push_byte(' ')
+            }
+            out.push_str("...")
+            break
+        }
+        if shown > 0 {
+            out.push_byte(' ')
+        }
+        write_val(mut out, heap, pair.0, opts, depth + 1)
+        shown += 1
+    }
+    out.push_byte('}')
+}
+
+priv fn write_obj(
+    mut out: std.bytes.Bytes,
+    heap: jolt.vm.heap.Heap,
+    v: jolt.vm.value.JVal,
+    oid: u32,
+    opts: PrintOpts,
+    depth: u64
+) {
+    let u = oid.to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        out.push_str("#<DeadObj>")
+        return
+    }
+    match heap.objs[u].obj {
+        .Free => out.push_str("#<Free>")
+        .Long64(n) => out.push_i64(n)
+        .RawDouble { bits, .. } => fmt_java_f64_bits(mut out, bits)
+        .BigInt(b) => {
+            let copy = jolt.vm.ops.bigint_clone(b)
+            bbp.vm.integer.format_digits(mut copy, 10, mut out)
+            if opts.readably {
+                out.push_byte('N')
+            }
+        }
+        .Ratio { num, den } => {
+            push_exact_int_bare(mut out, heap, num)
+            out.push_byte('/')
+            push_exact_int_bare(mut out, heap, den)
+        }
+        .BigDecimal { unscaled, scale } => {
+            fmt_java_bigdec(mut out, heap, unscaled, scale, opts.readably)
+        }
+        .Symbol { spelling_id, meta } => {
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            let su = spelling_id.to_u64()
+            if su < heap.intern.sym_spellings.entries.len() {
+                out.push_str(heap.intern.sym_spellings.entries[su].full)
+            } else {
+                out.push_str("#<BadSymbol>")
+            }
+        }
+        .EmptyList { meta } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_str("()")
+        }
+        .List { meta, .. } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_byte('(')
+            let shown: u64 = 0
+            write_seq_tail(mut out, heap, v, opts, depth, mut shown)
+            out.push_byte(')')
+        }
+        .Cons { meta, .. } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_byte('(')
+            let shown: u64 = 0
+            write_seq_tail(mut out, heap, v, opts, depth, mut shown)
+            out.push_byte(')')
+        }
+        .LazySeq { seq_val, realized, meta, .. } => {
+            if !realized {
+                out.push_str("#object[clojure.lang.LazySeq 0x")
+                push_hex_u32(mut out, oid)
+                out.push_byte(']')
+                return
+            }
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_byte('(')
+            let shown: u64 = 0
+            write_seq_tail(mut out, heap, seq_val, opts, depth, mut shown)
+            out.push_byte(')')
+        }
+        .Range { meta, .. } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_byte('(')
+            let shown: u64 = 0
+            write_seq_tail(mut out, heap, v, opts, depth, mut shown)
+            out.push_byte(')')
+        }
+        .ChunkedSeq { meta, .. } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_byte('(')
+            let shown: u64 = 0
+            write_seq_tail(mut out, heap, v, opts, depth, mut shown)
+            out.push_byte(')')
+        }
+        .ArrayChunk { .. } => {
+            out.push_str("#object[clojure.lang.ArrayChunk 0x")
+            push_hex_u32(mut out, oid)
+            out.push_byte(']')
+        }
+        .StringSeq { .. } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            out.push_byte('(')
+            let shown: u64 = 0
+            write_seq_tail(mut out, heap, v, opts, depth, mut shown)
+            out.push_byte(')')
+        }
+        .Reduced(inner) => {
+            out.push_str("#object[clojure.lang.Reduced 0x")
+            push_hex_u32(mut out, oid)
+            out.push_str(" {:status :ready, :val ")
+            write_val(mut out, heap, inner, opts, depth + 1)
+            out.push_str("}]")
+        }
+        .Vector { count, meta, .. } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_byte('[')
+            let shown: u64 = 0
+            for i in 0..count {
+                if length_exceeded(opts, shown) {
+                    if shown > 0 {
+                        out.push_byte(' ')
+                    }
+                    out.push_str("...")
+                    break
+                }
+                if shown > 0 {
+                    out.push_byte(' ')
+                }
+                if jolt.vm.ops.vec_nth(heap, v, i) is .Ok(elem) {
+                    write_val(mut out, heap, elem, opts, depth + 1)
+                }
+                shown += 1
+            }
+            out.push_byte(']')
+        }
+        .SubVec { vec_val, start, end, meta } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_byte('[')
+            let shown: u64 = 0
+            let i = start
+            while i < end {
+                if length_exceeded(opts, shown) {
+                    if shown > 0 {
+                        out.push_byte(' ')
+                    }
+                    out.push_str("...")
+                    break
+                }
+                if shown > 0 {
+                    out.push_byte(' ')
+                }
+                if jolt.vm.ops.vec_nth(heap, vec_val, i) is .Ok(elem) {
+                    write_val(mut out, heap, elem, opts, depth + 1)
+                }
+                shown += 1
+                i += 1
+            }
+            out.push_byte(']')
+        }
+        .TransientVector { .. } => {
+            out.push_str("#object[clojure.lang.PersistentVector$$TransientVector 0x")
+            push_hex_u32(mut out, oid)
+            out.push_byte(']')
+        }
+        .ArrayMap { keys, vals, meta, .. } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_byte('{')
+            let shown: u64 = 0
+            for i in 0..keys.len() {
+                if length_exceeded(opts, shown) {
+                    if shown > 0 {
+                        out.push_str(", ")
+                    }
+                    out.push_str("...")
+                    break
+                }
+                if shown > 0 {
+                    out.push_str(", ")
+                }
+                write_val(mut out, heap, keys[i], opts, depth + 1)
+                out.push_byte(' ')
+                write_val(mut out, heap, vals[i], opts, depth + 1)
+                shown += 1
+            }
+            out.push_byte('}')
+        }
+        .HashMap { meta, .. } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            let pairs = jolt.vm.ops.map_entries_raw(heap, v)
+            write_map_pairs(mut out, heap, pairs.view_of(), opts, depth)
+        }
+        .TransientMap { .. } => {
+            out.push_str("#object[clojure.lang.PersistentHashMap$$TransientHashMap 0x")
+            push_hex_u32(mut out, oid)
+            out.push_byte(']')
+        }
+        .MapEntry { key, val } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            out.push_byte('[')
+            if length_exceeded(opts, 0) {
+                out.push_str("...")
+            } else {
+                write_val(mut out, heap, key, opts, depth + 1)
+                out.push_byte(' ')
+                if length_exceeded(opts, 1) {
+                    out.push_str("...")
+                } else {
+                    write_val(mut out, heap, val, opts, depth + 1)
+                }
+            }
+            out.push_byte(']')
+        }
+        .SortedMap { entries, meta, .. } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            write_map_pairs(mut out, heap, entries.view_of(), opts, depth)
+        }
+        .HashSet { map_val, meta } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            let pairs = jolt.vm.ops.map_entries_raw(heap, map_val)
+            write_set_keys(mut out, heap, pairs.view_of(), opts, depth)
+        }
+        .TransientSet { .. } => {
+            out.push_str("#object[clojure.lang.PersistentHashSet$$TransientHashSet 0x")
+            push_hex_u32(mut out, oid)
+            out.push_byte(']')
+        }
+        .SortedSet { smap_val, meta } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            let pairs = jolt.vm.ops.map_entries_raw(heap, smap_val)
+            write_set_keys(mut out, heap, pairs.view_of(), opts, depth)
+        }
+        .Queue { front, rear, count, meta } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_byte('(')
+            if count > 0 {
+                let shown: u64 = 0
+                write_seq_tail(mut out, heap, front, opts, depth, mut shown)
+                let rcount = jolt.vm.ops.vec_count(heap, rear)
+                for i in 0..rcount {
+                    if length_exceeded(opts, shown) {
+                        if shown > 0 {
+                            out.push_byte(' ')
+                        }
+                        out.push_str("...")
+                        break
+                    }
+                    if shown > 0 {
+                        out.push_byte(' ')
+                    }
+                    if jolt.vm.ops.vec_nth(heap, rear, i) is .Ok(elem) {
+                        write_val(mut out, heap, elem, opts, depth + 1)
+                    }
+                    shown += 1
+                }
+            }
+            out.push_byte(')')
+        }
+        .Closure { proto_id, meta, .. } => {
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_str("#object[jolt.Closure 0x")
+            push_hex_u32(mut out, oid)
+            out.push_str(" proto=")
+            out.push_u64(proto_id.to_u64())
+            out.push_byte(']')
+        }
+        .MutCell { .. } => {
+            out.push_str("#object[jolt.MutCell 0x")
+            push_hex_u32(mut out, oid)
+            out.push_byte(']')
+        }
+        .BindingCell { .. } => {
+            out.push_str("#object[jolt.BindingCell 0x")
+            push_hex_u32(mut out, oid)
+            out.push_byte(']')
+        }
+        .BindingFrame { .. } => {
+            out.push_str("#object[jolt.BindingFrame 0x")
+            push_hex_u32(mut out, oid)
+            out.push_byte(']')
+        }
+        .Atom { val, .. } => {
+            out.push_str("#object[clojure.lang.Atom 0x")
+            push_hex_u32(mut out, oid)
+            out.push_str(" {:status :ready, :val ")
+            if depth_exceeded(opts, depth + 1) {
+                out.push_byte('#')
+            } else {
+                write_val(mut out, heap, val, opts, depth + 1)
+            }
+            out.push_str("}]")
+        }
+        .Volatile { val } => {
+            out.push_str("#object[clojure.lang.Volatile 0x")
+            push_hex_u32(mut out, oid)
+            out.push_str(" {:val ")
+            if depth_exceeded(opts, depth + 1) {
+                out.push_byte('#')
+            } else {
+                write_val(mut out, heap, val, opts, depth + 1)
+            }
+            out.push_str("}]")
+        }
+        .Delay { val, realized, .. } => {
+            out.push_str("#object[clojure.lang.Delay 0x")
+            push_hex_u32(mut out, oid)
+            if realized {
+                out.push_str(" {:status :ready, :val ")
+                if depth_exceeded(opts, depth + 1) {
+                    out.push_byte('#')
+                } else {
+                    write_val(mut out, heap, val, opts, depth + 1)
+                }
+                out.push_str("}]")
+            } else {
+                out.push_str(" {:status :pending, :val nil}]")
+            }
+        }
+        .Promise { val, realized, .. } => {
+            out.push_str("#object[clojure.core$$promise 0x")
+            push_hex_u32(mut out, oid)
+            if realized {
+                out.push_str(" {:status :ready, :val ")
+                if depth_exceeded(opts, depth + 1) {
+                    out.push_byte('#')
+                } else {
+                    write_val(mut out, heap, val, opts, depth + 1)
+                }
+                out.push_str("}]")
+            } else {
+                out.push_str(" {:status :pending, :val nil}]")
+            }
+        }
+        .Protocol { name, ns_name, .. } => {
+            out.push_str("#object[jolt.Protocol ")
+            if !ns_name.is_empty() {
+                out.push_str(ns_name)
+                out.push_byte('/')
+            }
+            out.push_str(name)
+            out.push_byte(']')
+        }
+        .Multimethod { name, .. } => {
+            out.push_str("#object[clojure.lang.MultiFn 0x")
+            push_hex_u32(mut out, oid)
+            out.push_byte(' ')
+            out.push_str(name)
+            out.push_byte(']')
+        }
+        .RecordInstance { type_id, fields, ext_map, meta } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            maybe_print_meta(mut out, heap, meta, opts, depth)
+            out.push_str("#jolt.Record")
+            out.push_u64(type_id.to_u64())
+            out.push_byte('{')
+            let shown: u64 = 0
+            let truncated = for i in 0..fields.len() {
+                if length_exceeded(opts, shown) {
+                    if shown > 0 {
+                        out.push_str(", ")
+                    }
+                    out.push_str("...")
+                    break true
+                }
+                if shown > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str(":field")
+                out.push_u64(i)
+                out.push_byte(' ')
+                write_val(mut out, heap, fields[i], opts, depth + 1)
+                shown += 1
+            } else {
+                false
+            }
+            if !truncated && !ext_map.is_nil() {
+                let ext_pairs = jolt.vm.ops.map_entries_raw(heap, ext_map)
+                for pair in ext_pairs {
+                    if length_exceeded(opts, shown) {
+                        if shown > 0 {
+                            out.push_str(", ")
+                        }
+                        out.push_str("...")
+                        break
+                    }
+                    if shown > 0 {
+                        out.push_str(", ")
+                    }
+                    write_val(mut out, heap, pair.0, opts, depth + 1)
+                    out.push_byte(' ')
+                    write_val(mut out, heap, pair.1, opts, depth + 1)
+                    shown += 1
+                }
+            }
+            out.push_byte('}')
+        }
+        .DeftypeInstance { type_id, .. } => {
+            out.push_str("#object[jolt.Deftype")
+            out.push_u64(type_id.to_u64())
+            out.push_str(" 0x")
+            push_hex_u32(mut out, oid)
+            out.push_byte(']')
+        }
+        .Throwable { class_id, message, data, .. } => {
+            out.push_str("#error {:class ")
+            out.push_u64(class_id.to_u64())
+            if !message.is_nil() {
+                out.push_str(", :cause ")
+                write_val(mut out, heap, message, opts, depth + 1)
+            }
+            if !data.is_nil() {
+                out.push_str(", :data ")
+                write_val(mut out, heap, data, opts, depth + 1)
+            }
+            out.push_byte('}')
+        }
+        .EscapeToken { extent_id, .. } => {
+            out.push_str("#object[jolt.EscapeToken ")
+            out.push_u64(extent_id)
+            out.push_byte(']')
+        }
+        .MultiShotCont { snap_id } => {
+            out.push_str("#object[jolt.MultiShotCont ")
+            out.push_u64(snap_id.to_u64())
+            out.push_byte(']')
+        }
+        .FiberHandle { fiber_id, .. } => {
+            out.push_str("#object[jolt.FiberHandle ")
+            out.push_u64(fiber_id)
+            out.push_byte(']')
+        }
+        .ChannelHandle { chan_id } => {
+            out.push_str("#object[jolt.ChannelHandle ")
+            out.push_u64(chan_id.to_u64())
+            out.push_byte(']')
+        }
+        .RegexObj { pattern, .. } => {
+            out.push_str("#\"")
+            out.push_str(pattern)
+            out.push_byte('"')
+        }
+        .JvmObj { class_id, kind, payload_idx } => {
+            out.push_str("#object[jolt.JvmObj 0x")
+            push_hex_u32(mut out, oid)
+            out.push_str(" class=")
+            out.push_u64(class_id.to_u64())
+            out.push_str(" kind=")
+            out.push_u64(kind.to_u64())
+            out.push_str(" idx=")
+            out.push_u64(payload_idx.to_u64())
+            out.push_byte(']')
+        }
+        .SchemePair { car, cdr } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            out.push_byte('(')
+            write_val(mut out, heap, car, opts, depth + 1)
+            let tail = cdr
+            let shown: u64 = 1
+            while tail.is_obj() {
+                let tu = tail.as_obj_id().to_u64()
+                if tu >= heap.objs.len() || !heap.objs[tu].alive {
+                    break
+                }
+                if heap.objs[tu].obj is .SchemePair { car: c2, cdr: d2 } {
+                    if length_exceeded(opts, shown) {
+                        out.push_str(" ...")
+                        out.push_byte(')')
+                        return
+                    }
+                    out.push_byte(' ')
+                    write_val(mut out, heap, c2, opts, depth + 1)
+                    shown += 1
+                    tail = d2
+                } else {
+                    break
+                }
+            }
+            if !tail.is_nil() {
+                out.push_str(" . ")
+                write_val(mut out, heap, tail, opts, depth + 1)
+            }
+            out.push_byte(')')
+        }
+        .SchemeVec { items } => {
+            if depth_exceeded(opts, depth) {
+                out.push_byte('#')
+                return
+            }
+            out.push_str("#(")
+            let shown: u64 = 0
+            for item in items {
+                if length_exceeded(opts, shown) {
+                    if shown > 0 {
+                        out.push_byte(' ')
+                    }
+                    out.push_str("...")
+                    break
+                }
+                if shown > 0 {
+                    out.push_byte(' ')
+                }
+                write_val(mut out, heap, item, opts, depth + 1)
+                shown += 1
+            }
+            out.push_byte(')')
+        }
+        .SchemeProc { name, .. } => {
+            out.push_str("#<procedure ")
+            out.push_str(name)
+            out.push_byte('>')
+        }
+    }
+}
+
+priv fn write_val(
+    mut out: std.bytes.Bytes,
+    heap: jolt.vm.heap.Heap,
+    v: jolt.vm.value.JVal,
+    opts: PrintOpts,
+    depth: u64
+) {
+    match jolt.vm.value.val_tag(v) {
+        .Double => fmt_java_f64_bits(mut out, v.as_inline_f64_bits())
+        .Fixnum => out.push_i64(v.as_fixnum())
+        .Nil => out.push_str("nil")
+        .Bool => out.push_str(if v.as_bool() { "true" } else { "false" })
+        .Char => fmt_char(mut out, v.as_char(), opts.readably)
+        .Float32 => fmt_java_f32_bits(mut out, v.as_float32_bits())
+        .Keyword => {
+            out.push_byte(':')
+            let ku = v.as_keyword_id().to_u64()
+            if ku < heap.intern.keywords.entries.len() {
+                out.push_str(heap.intern.keywords.entries[ku].full)
+            } else {
+                out.push_str("bad-keyword")
+            }
+        }
+        .SymSpelling => {
+            let su = v.as_sym_spelling_id().to_u64()
+            if su < heap.intern.sym_spellings.entries.len() {
+                out.push_str(heap.intern.sym_spellings.entries[su].full)
+            } else {
+                out.push_str("#<BadSymSpelling>")
+            }
+        }
+        .Class => {
+            out.push_str("#object[java.lang.Class ")
+            out.push_u64(v.as_class_id().to_u64())
+            out.push_byte(']')
+        }
+        .Var => {
+            out.push_str("#'var/")
+            out.push_u64(v.as_var_id().to_u64())
+        }
+        .HostFn => {
+            out.push_str("#object[jolt.HostFn ")
+            out.push_u64(v.as_host_fn_id().to_u64())
+            out.push_byte(']')
+        }
+        .Sentinel => {
+            let code = v.as_sentinel_code()
+            match code {
+                0u32 => out.push_str("#<Sentinel:not-found>")
+                1u32 => out.push_str("#<Sentinel:unbound>")
+                2u32 => out.push_str("#<Sentinel:empty>")
+                3u32 => out.push_str("#<Sentinel:recur>")
+                _ => out.push_str("#<Sentinel>")
+            }
+        }
+        .String => {
+            let s: view str = jolt.vm.intern.get_str_view(heap.intern.strings, v.as_string_id())
+            fmt_string(mut out, s, opts.readably)
+        }
+        .Obj => write_obj(mut out, heap, v, v.as_obj_id(), opts, depth)
+        .Invalid => out.push_str("#<Invalid>")
+    }
+}
+
+// ============================================================================
+// Public printing API
+// ============================================================================
+
+pub fn pr_str_opts(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, opts: PrintOpts) -> str {
+    let out = std.bytes.Bytes.new()
+    write_val(mut out, heap, v, opts, 0)
+    out.to_str() ?? ""
+}
+
+pub fn pr_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    pr_str_opts(heap, v, PrintOpts.pr_defaults())
+}
+
+pub fn print_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    pr_str_opts(heap, v, PrintOpts.print_defaults())
+}
+
+pub fn str_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    if v.is_nil() {
+        return ""
+    }
+    if v.is_string() {
+        return jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id())
+    }
+    if v.is_char() {
+        let out = std.bytes.Bytes.new()
+        push_utf8_scalar(mut out, v.as_char())
+        return out.to_str() ?? ""
+    }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            match heap.objs[u].obj {
+                .BigInt(b) => {
+                    let out = std.bytes.Bytes.new()
+                    let copy = jolt.vm.ops.bigint_clone(b)
+                    bbp.vm.integer.format_digits(mut copy, 10, mut out)
+                    return out.to_str() ?? ""
+                }
+                .BigDecimal { unscaled, scale } => {
+                    let out = std.bytes.Bytes.new()
+                    fmt_java_bigdec(mut out, heap, unscaled, scale, false)
+                    return out.to_str() ?? ""
+                }
+                .RegexObj { pattern, .. } => return pattern.clone()
+                _ => ()
+            }
+        }
+    }
+    pr_str_opts(heap, v, PrintOpts.pr_defaults())
+}
+
+// ============================================================================
+// Exact decimal extraction & rounding for `format_str` (%f, %e, %E, %g, %G)
+// ============================================================================
+
+priv fn bigint_pow5(exp: u64) -> bbp.vm.integer.BigInt {
+    let result = jolt.vm.ops.bigint_from_i64(1)
+    let base = jolt.vm.ops.bigint_from_i64(5)
+    let e = exp
+    while e > 0 {
+        if (e & 1u64) != 0u64 {
+            let tmp = bbp.vm.integer.BigInt.zero()
+            bbp.vm.integer.multiply(mut tmp, result, base)
+            bbp.vm.integer.copy_from(mut result, tmp)
+        }
+        e >>= 1u64
+        if e > 0 {
+            let sq = bbp.vm.integer.BigInt.zero()
+            bbp.vm.integer.multiply(mut sq, base, base)
+            bbp.vm.integer.copy_from(mut base, sq)
+        }
+    }
+    move result
+}
+
+// Extract exact decimal digits of positive finite `x` (x > 0.0).
+// Returns `(digits, point)` where value = 0.digits * 10^point.
+@overflow(wrap)
+priv fn exact_pos_f64_digits(x: f64) -> (Vec<u8>, i64) {
+    let b = x.to_bits()
+    let biased = ((b >> 52u64) & 0x7ffu64).to_i64()
+    let frac = b & 0x000f_ffff_ffff_ffffu64
+    let mant: u64 = if biased == 0 { frac } else { frac | 0x0010_0000_0000_0000u64 }
+    let exp2: i64 = (if biased == 0 { 1 } else { biased }) - 1075
+    while exp2 < 0 && (mant & 1u64) == 0u64 {
+        mant >>= 1u64
+        exp2 += 1
+    }
+    let big = jolt.vm.ops.bigint_from_u64(mant)
+    let scale10: i64 = 0
+    if exp2 > 0 {
+        let shifted = bbp.vm.integer.BigInt.zero()
+        bbp.vm.integer.shift(mut shifted, big, exp2, true)
+        bbp.vm.integer.copy_from(mut big, shifted)
+    } else if exp2 < 0 {
+        scale10 = 0 - exp2
+        let p5 = bigint_pow5(scale10.to_u64())
+        let prod = bbp.vm.integer.BigInt.zero()
+        bbp.vm.integer.multiply(mut prod, big, p5)
+        bbp.vm.integer.copy_from(mut big, prod)
+    }
+    let buf = std.bytes.Bytes.new()
+    bbp.vm.integer.format_digits(mut big, 10, mut buf)
+    let raw = buf.view_of()
+    let digits: Vec<u8> = Vec.with_capacity(raw.len())
+    for byte in raw {
+        digits.push(byte)
+    }
+    let point = digits.len().to_i64() - scale10
+    (move digits, point)
+}
+
+// Round `digits` (with decimal point `point`) to `keep` significant digits using
+// round-half-up (Java Formatter DecimalFormat HALF_UP semantics).
+// Returns updated `point`.
+priv fn round_decimal_digits(mut digits: Vec<u8>, point: i64, keep: i64) -> i64 {
+    if keep < 0 {
+        digits.clear()
+        digits.push('0')
+        return 1
+    }
+    let n = digits.len().to_i64()
+    if keep >= n {
+        return point
+    }
+    let ku = keep.to_u64()
+    let round_up = digits[ku] >= '5'
+    digits.truncate(ku)
+    if !round_up {
+        if digits.is_empty() {
+            digits.push('0')
+            return 1
+        }
+        return point
+    }
+    let i = digits.len()
+    while i > 0 && digits[i - 1] == '9' {
+        i -= 1
+        digits[i] = '0'
+    }
+    if i == 0 {
+        let next: Vec<u8> = Vec.with_capacity(digits.len() + 1)
+        next.push('1')
+        for d in digits {
+            next.push(d)
+        }
+        digits = move next
+        return point + 1
+    }
+    digits[i - 1] = digits[i - 1] + 1
+    point
+}
+
+priv fn push_fixed_digits(
+    mut out: std.bytes.Bytes,
+    digits: [u8],
+    point: i64,
+    places: u64,
+    alt_form: bool
+) {
+    if point <= 0 {
+        out.push_byte('0')
+    } else {
+        for i in 0..point.to_u64() {
+            out.push_byte(if i < digits.len() { digits[i] } else { '0' })
+        }
+    }
+    if places > 0 || alt_form {
+        out.push_byte('.')
+        for i in 0..places {
+            let at = point + i.to_i64()
+            let ch: u8 = if at >= 0 && at.to_u64() < digits.len() {
+                digits[at.to_u64()]
+            } else {
+                '0'
+            }
+            out.push_byte(ch)
+        }
+    }
+}
+
+priv fn push_sci_digits(
+    mut out: std.bytes.Bytes,
+    digits: [u8],
+    point: i64,
+    frac_places: u64,
+    upper: bool,
+    alt_form: bool
+) {
+    out.push_byte(if digits.is_empty() { '0' } else { digits[0] })
+    if frac_places > 0 || alt_form {
+        out.push_byte('.')
+        for i in 0..frac_places {
+            let idx = i + 1
+            out.push_byte(if idx < digits.len() { digits[idx] } else { '0' })
+        }
+    }
+    out.push_byte(if upper { 'E' } else { 'e' })
+    let exp = point - 1
+    let aexp: i64 = if exp < 0 {
+        out.push_byte('-')
+        0 - exp
+    } else {
+        out.push_byte('+')
+        exp
+    }
+    if aexp < 10 {
+        out.push_byte('0')
+    }
+    out.push_i64(aexp)
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    for b in bs {
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn count_codepoints(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() {
+        count += 1
+    }
+    count
+}
+
+priv fn truncate_codepoints(s: str, max_cp: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for cp in s.chars() {
+        if count >= max_cp {
+            break
+        }
+        push_utf8_scalar(mut out, cp)
+        count += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_padded_text(
+    mut out: std.bytes.Bytes,
+    text: str,
+    width: u64,
+    left_align: bool
+) {
+    let cp_len = count_codepoints(text)
+    if width <= cp_len {
+        out.push_str(text)
+        return
+    }
+    let pad = width - cp_len
+    if left_align {
+        out.push_str(text)
+        for _ in 0..pad {
+            out.push_byte(' ')
+        }
+    } else {
+        for _ in 0..pad {
+            out.push_byte(' ')
+        }
+        out.push_str(text)
+    }
+}
+
+priv fn push_padded_numeric(
+    mut out: std.bytes.Bytes,
+    prefix: str,
+    body: str,
+    width: u64,
+    left_align: bool,
+    zero_pad: bool
+) {
+    let total_len = prefix.len() + body.len()
+    if width <= total_len {
+        out.push_str(prefix)
+        out.push_str(body)
+        return
+    }
+    let pad = width - total_len
+    if left_align {
+        out.push_str(prefix)
+        out.push_str(body)
+        for _ in 0..pad {
+            out.push_byte(' ')
+        }
+    } else if zero_pad {
+        out.push_str(prefix)
+        for _ in 0..pad {
+            out.push_byte('0')
+        }
+        out.push_str(body)
+    } else {
+        for _ in 0..pad {
+            out.push_byte(' ')
+        }
+        out.push_str(prefix)
+        out.push_str(body)
+    }
+}
+
+priv fn add_grouping_commas(digits: str) -> str {
+    let bs: [u8] = digits
+    if bs.len() <= 3 {
+        return digits.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let first = bs.len() % 3
+    for i in 0..bs.len() {
+        if i > 0 && ((i >= first) && ((i - first) % 3 == 0)) {
+            out.push_byte(',')
+        }
+        out.push_byte(bs[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn format_float_conv(
+    mut out: std.bytes.Bytes,
+    x: f64,
+    conv: u8,
+    width: u64,
+    prec_opt: Option<u64>,
+    left_align: bool,
+    plus_sign: bool,
+    space_sign: bool,
+    zero_pad: bool,
+    alt_form: bool
+) {
+    let bits = x.to_bits()
+    let neg = (bits >> 63u64) != 0u64
+    let upper = conv == 'E' || conv == 'G'
+    if x.is_nan() {
+        let s = if upper { "NAN" } else { "NaN" }
+        push_padded_text(mut out, s, width, left_align)
+        return
+    }
+    let sign_str: str = if neg {
+        "-"
+    } else if plus_sign {
+        "+"
+    } else if space_sign {
+        " "
+    } else {
+        ""
+    }
+    if x.is_infinite() {
+        let inf_body = if upper { "INFINITY" } else { "Infinity" }
+        let combined = "$sign_str$inf_body"
+        push_padded_text(mut out, combined, width, left_align)
+        return
+    }
+    let mag = if neg { -x } else { x }
+    let prec = prec_opt ?? 6u64
+    let body_buf = std.bytes.Bytes.new()
+    if conv == 'f' {
+        if mag == 0.0 {
+            push_fixed_digits(mut body_buf, "0", 1, prec, alt_form)
+        } else {
+            let (digits, point) = exact_pos_f64_digits(mag)
+            let keep = point + prec.to_i64()
+            let rpoint = round_decimal_digits(mut digits, point, keep)
+            let final_point = if keep < 0 { 1 } else { rpoint }
+            push_fixed_digits(mut body_buf, digits.view_of(), final_point, prec, alt_form)
+        }
+    } else if conv == 'e' || conv == 'E' {
+        if mag == 0.0 {
+            push_sci_digits(mut body_buf, "0", 1, prec, upper, alt_form)
+        } else {
+            let (digits, point) = exact_pos_f64_digits(mag)
+            let keep = (prec + 1).to_i64()
+            let rpoint = round_decimal_digits(mut digits, point, keep)
+            push_sci_digits(mut body_buf, digits.view_of(), rpoint, prec, upper, alt_form)
+        }
+    } else {
+        // %g / %G: Java Formatter semantics (precision 0 treated as 1).
+        let sig = if prec == 0 { 1u64 } else { prec }
+        if mag == 0.0 {
+            push_fixed_digits(mut body_buf, "0", 1, sig - 1, alt_form)
+        } else {
+            let (digits, point) = exact_pos_f64_digits(mag)
+            let rpoint = round_decimal_digits(mut digits, point, sig.to_i64())
+            let exp = rpoint - 1
+            if exp >= -4 && exp < sig.to_i64() {
+                let frac_places = (sig.to_i64() - 1 - exp).to_u64()
+                push_fixed_digits(mut body_buf, digits.view_of(), rpoint, frac_places, alt_form)
+            } else {
+                push_sci_digits(mut body_buf, digits.view_of(), rpoint, sig - 1, upper, alt_form)
+            }
+        }
+    }
+    let body = body_buf.to_str() ?? ""
+    push_padded_numeric(mut out, sign_str, body, width, left_align, zero_pad)
+}
+
+pub fn format_str(
+    heap: jolt.vm.heap.Heap,
+    fmt: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<str, str> {
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = fmt
+    let n = bs.len()
+    let i: u64 = 0
+    let next_arg: u64 = 0
+    let last_arg: Option<u64> = .None
+    while i < n {
+        if bs[i] != '%' {
+            out.push_byte(bs[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= n {
+            return .Err("UnknownFormatConversionException: trailing '%'")
+        }
+        if bs[i] == '%' {
+            out.push_byte('%')
+            i += 1
+            continue
+        }
+        if bs[i] == 'n' {
+            out.push_byte('\n')
+            i += 1
+            continue
+        }
+        // Optional positional argument index: digits followed by '$'
+        let explicit_arg: Option<u64> = .None
+        let reuse_prev = false
+        if bs[i] == '<' {
+            reuse_prev = true
+            i += 1
+        } else if bs[i] >= '1' && bs[i] <= '9' {
+            let scan = i
+            let idx_val: u64 = 0
+            while scan < n && bs[scan] >= '0' && bs[scan] <= '9' {
+                idx_val = idx_val * 10u64 + (bs[scan] - '0').to_u64()
+                scan += 1
+            }
+            if scan < n && bs[scan] == '$' {
+                explicit_arg = .Some(idx_val - 1)
+                i = scan + 1
+            }
+        }
+        // Flags
+        let left_align = false
+        let plus_sign = false
+        let space_sign = false
+        let zero_pad = false
+        let alt_form = false
+        let grouping = false
+        while i < n {
+            match bs[i] {
+                '-' => left_align = true
+                '+' => plus_sign = true
+                ' ' => space_sign = true
+                '0' => zero_pad = true
+                '#' => alt_form = true
+                ',' => grouping = true
+                '<' => reuse_prev = true
+                _ => break
+            }
+            i += 1
+        }
+        // Width
+        let width: u64 = 0
+        while i < n && bs[i] >= '0' && bs[i] <= '9' {
+            width = width * 10u64 + (bs[i] - '0').to_u64()
+            i += 1
+        }
+        // Precision
+        let prec_opt: Option<u64> = .None
+        if i < n && bs[i] == '.' {
+            i += 1
+            if i >= n || bs[i] < '0' || bs[i] > '9' {
+                return .Err("FormatFlagsConversionMismatchException: invalid precision")
+            }
+            let pval: u64 = 0
+            while i < n && bs[i] >= '0' && bs[i] <= '9' {
+                pval = pval * 10u64 + (bs[i] - '0').to_u64()
+                i += 1
+            }
+            prec_opt = .Some(pval)
+        }
+        if i >= n {
+            return .Err("UnknownFormatConversionException: incomplete format specifier")
+        }
+        let conv = bs[i]
+        i += 1
+        if conv == '%' {
+            out.push_byte('%')
+            continue
+        }
+        if conv == 'n' {
+            out.push_byte('\n')
+            continue
+        }
+        // Resolve argument index
+        let arg_idx: u64 = if reuse_prev {
+            match last_arg {
+                .Some(prev) => prev
+                .None => return .Err("MissingFormatArgumentException: no previous argument for '%<'")
+            }
+        } else {
+            match explicit_arg {
+                .Some(pos) => pos
+                .None => {
+                    let cur = next_arg
+                    next_arg += 1
+                    cur
+                }
+            }
+        }
+        if arg_idx >= args.len() {
+            return .Err("MissingFormatArgumentException: missing argument")
+        }
+        last_arg = .Some(arg_idx)
+        let arg = args[arg_idx]
+        match conv {
+            's' | 'S' => {
+                let raw = if arg.is_nil() { "null" } else { str_val(heap, arg) }
+                let trimmed = match prec_opt {
+                    .Some(p) => truncate_codepoints(raw, p)
+                    .None => move raw
+                }
+                let final_s = if conv == 'S' { ascii_upper_str(trimmed) } else { move trimmed }
+                push_padded_text(mut out, final_s, width, left_align)
+            }
+            'b' | 'B' => {
+                let btext = if jolt.vm.value.is_truthy(arg) {
+                    if conv == 'B' { "TRUE" } else { "true" }
+                } else {
+                    if conv == 'B' { "FALSE" } else { "false" }
+                }
+                let trimmed = match prec_opt {
+                    .Some(p) => truncate_codepoints(btext, p)
+                    .None => btext.clone()
+                }
+                push_padded_text(mut out, trimmed, width, left_align)
+            }
+            'c' | 'C' => {
+                let cp: u32 = if arg.is_char() {
+                    arg.as_char()
+                } else if jolt.vm.ops.as_i64_exact(heap, arg) is .Some(n_i64) {
+                    if n_i64 < 0 || n_i64 > 0x10_ffff {
+                        return .Err("IllegalFormatCodePointException: invalid code point")
+                    }
+                    n_i64.to_u32()
+                } else {
+                    return .Err("IllegalFormatConversionException: c requires char or integer")
+                }
+                let ch_buf = std.bytes.Bytes.new()
+                push_utf8_scalar(mut ch_buf, cp)
+                let ch_s = ch_buf.to_str() ?? ""
+                let final_s = if conv == 'C' { ascii_upper_str(ch_s) } else { move ch_s }
+                push_padded_text(mut out, final_s, width, left_align)
+            }
+            'd' => {
+                if prec_opt.is_some() {
+                    return .Err("IllegalFormatPrecisionException: precision not allowed for %d")
+                }
+                let neg = false
+                let digits_buf = std.bytes.Bytes.new()
+                if jolt.vm.ops.as_i64_exact(heap, arg) is .Some(n_i64) {
+                    if n_i64 < 0 {
+                        neg = true
+                        digits_buf.push_u64(n_i64.unsigned_abs())
+                    } else {
+                        digits_buf.push_u64(n_i64.to_u64())
+                    }
+                } else if jolt.vm.ops.as_bigint_copy(heap, arg) is .Some(bi) {
+                    neg = bi.negative && !bi.d.is_empty()
+                    bi.negative = false
+                    bbp.vm.integer.format_digits(mut bi, 10, mut digits_buf)
+                } else {
+                    return .Err("IllegalFormatConversionException: d requires integer")
+                }
+                let raw_digits = digits_buf.to_str() ?? "0"
+                let body = if grouping { add_grouping_commas(raw_digits) } else { move raw_digits }
+                let sign_str: str = if neg {
+                    "-"
+                } else if plus_sign {
+                    "+"
+                } else if space_sign {
+                    " "
+                } else {
+                    ""
+                }
+                push_padded_numeric(mut out, sign_str, body, width, left_align, zero_pad)
+            }
+            'x' | 'X' | 'o' => {
+                if prec_opt.is_some() {
+                    return .Err("IllegalFormatPrecisionException: precision not allowed for radix integer")
+                }
+                let radix: u64 = if conv == 'o' { 8u64 } else { 16u64 }
+                let upper = conv == 'X'
+                let prefix = std.bytes.Bytes.new()
+                let digits_buf = std.bytes.Bytes.new()
+                if jolt.vm.ops.as_i64_exact(heap, arg) is .Some(n_i64) {
+                    if alt_form {
+                        if conv == 'o' {
+                            prefix.push_byte('0')
+                        } else if upper {
+                            prefix.push_str("0X")
+                        } else {
+                            prefix.push_str("0x")
+                        }
+                    }
+                    push_u64_radix(mut digits_buf, n_i64.to_u64(), radix, upper)
+                } else if jolt.vm.ops.as_bigint_copy(heap, arg) is .Some(bi) {
+                    if bi.negative && !bi.d.is_empty() {
+                        prefix.push_byte('-')
+                    } else if plus_sign {
+                        prefix.push_byte('+')
+                    } else if space_sign {
+                        prefix.push_byte(' ')
+                    }
+                    if alt_form {
+                        if conv == 'o' {
+                            prefix.push_byte('0')
+                        } else if upper {
+                            prefix.push_str("0X")
+                        } else {
+                            prefix.push_str("0x")
+                        }
+                    }
+                    bi.negative = false
+                    bbp.vm.integer.format_digits(mut bi, radix.to_i64(), mut digits_buf)
+                    if upper {
+                        let up = ascii_upper_str(digits_buf.to_str() ?? "0")
+                        digits_buf.clear()
+                        digits_buf.push_str(up)
+                    }
+                } else {
+                    return .Err("IllegalFormatConversionException: x/X/o requires integer")
+                }
+                let pfx = prefix.to_str() ?? ""
+                let body = digits_buf.to_str() ?? "0"
+                push_padded_numeric(mut out, pfx, body, width, left_align, zero_pad)
+            }
+            'f' | 'e' | 'E' | 'g' | 'G' => {
+                let .Some(fv) = jolt.vm.ops.num_to_f64(heap, arg) else {
+                    return .Err("IllegalFormatConversionException: floating format requires number")
+                }
+                format_float_conv(
+                    mut out, fv, conv, width, prec_opt,
+                    left_align, plus_sign, space_sign, zero_pad, alt_form
+                )
+            }
+            _ => return .Err("UnknownFormatConversionException: unsupported conversion")
+        }
+    }
+    .Ok(out.to_str() ?? "")
+}
