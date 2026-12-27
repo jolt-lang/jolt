@@ -606,7 +606,7 @@
                                  (else (loop (fx+ k 1))))))))
     (cons "clear" (lambda (self) (al-clear! self) jolt-nil))
     (cons "contains" (lambda (self x) (and (memp (lambda (e) (objects-equals? x e)) (al->list self)) #t)))
-    (cons "toArray" (lambda (self . args) (jcoll-to-array (al->list self) args)))
+    (cons "toArray" (lambda (self . args) (cd-to-array (al->list self) args)))
     (cons "iterator" (lambda (self) (al-iterator self)))
     (cons "listIterator" (case-lambda ((self) (al-list-iterator self 0)) ((self i) (al-list-iterator self (jnum->exact i)))))))
 ;; ArrayList's capacity methods: trimToSize is always a structural change on the

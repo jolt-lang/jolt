@@ -43,6 +43,7 @@ class-names
 class-object?
 class-supers
 class-value?
+collection-to-array
 comparator->cmp
 compare-refuse
 compile-ns

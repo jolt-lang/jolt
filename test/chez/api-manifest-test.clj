@@ -49,12 +49,15 @@
       (is (seq (:signatures method)))
       (is (= [1] (exact-signature-arities method)))
       (is (every? #(= :signature (:support %)) (:signatures method)))))
-  (testing "signature metadata alone is not implementation evidence"
+  (testing "resolved overload dispatch is signature evidence"
     (let [method (method-entry (class-entry inv "java.util.ArrayList") "toArray" false)]
       (is (= [0 1] (signature-arities method)))
-      (is (= [] (exact-signature-arities method)))
-      (is (= :arity (:precision method)))
-      (is (every? #(= :arity (:support %)) (:signatures method))))
+      (is (= [1] (exact-signature-arities method)))
+      (is (= :mixed (:precision method)))
+      (is (= [[["[Ljava.lang.Object;"] :arity]
+              [["java.util.function.IntFunction"] :signature]
+              [[] :arity]]
+             (mapv (juxt :params :support) (:signatures method)))))
     (is (every? #(= :arity (:precision %))
                 (:constructors (class-entry inv "java.util.ArrayList")))))
   (testing "method precision accounts for every finite exported arity"

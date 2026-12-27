@@ -461,6 +461,7 @@
     ((or (rd-ifn? a) (rd-instance-of? "java.util.function.IntFunction" a))
      (cd-to-array-into obj (jolt-checkcast "[Ljava.lang.Object;" (jolt-fi-call a "apply" 0))))
     (else (no-method-throw "toArray" obj 1))))
+(def-var! "jolt.host" "collection-to-array" cd-to-array-into)
 (define (cd-map-default name argc)
   (let loop ((ds cd-map-defaults))
     (cond ((null? ds) #f)

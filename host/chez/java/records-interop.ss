@@ -1842,6 +1842,9 @@
 (register-method-sig! "java.util.Collection" "toArray" #f '() "[Ljava.lang.Object;")
 (register-method-sig! "java.util.Collection" "toArray" #f '("[Ljava.lang.Object;") "[Ljava.lang.Object;")
 (register-method-sig! "java.util.Collection" "toArray" #f '("java.util.function.IntFunction") "[Ljava.lang.Object;")
+(hashtable-set! method-overload-entries
+                (sig-entry-key "java.util.Collection" "toArray" '("java.util.function.IntFunction"))
+                "collection-to-array")
 ;; Objects.checkIndex, checkFromToIndex and checkFromIndexSize: the long
 ;; overloads behave differently (no wrap), so a call resolved to one takes its
 ;; own member
