@@ -307,6 +307,19 @@
            :jvm "throws IllegalAccessError"
            :jolt "throws ExceptionInfo"}
    :note "With no hint and no known class both raise IllegalAccessException at run time, Can not set final java.lang.Object field."}
+;; Private mutable fields. The JVM gives a mutable field package access and its
+;; reflector sees public ones only, so (.-a t) finds it just inside the type's own
+;; methods. jolt leaves it open: libraries written for jolt keep a type's
+;; operations in plain fns over a hinted instance (jlt-commons/ebb), which on the
+;; JVM would take a protocol or an accessor for every field.
+  {:category :type-hint-model
+   :behavior "reading or setting a deftype's mutable field from outside its methods"
+   :jvm "throws IllegalArgumentException, No matching field found"
+   :jolt "reads or sets the field"
+   :check {:expr "(do (deftype MutT [^:unsynchronized-mutable a]) (let [t (MutT. 1)] (set! (.-a t) 5) (.-a t)))"
+           :jvm "throws IllegalArgumentException"
+           :jolt "5"}
+   :note "Inside the type's methods both reach it, on this or on another instance hinted as the type. Class.getFields lists it here as a public field."}
 ;; The same cast at the binding, seen through a float parameter. The JVM
 ;; resolves (Float/isNaN x) against the hint, isNaN(float) by way of double, but
 ;; a local bound to an Object init is still emitted boxed, so RT.floatCast

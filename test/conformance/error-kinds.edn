@@ -109,8 +109,9 @@
 
  :analyze/invalid-type-fields
  "A `deftype` or `defrecord` whose fields are not a vector (a docstring there,
-  say), hold something other than a symbol, use a reserved name or declare one
-  field twice. The messages are the JVM's."
+  say), hold something other than a symbol, use a reserved name or one no Java
+  field can have (`a.b`, `a/b`, `&`), or declare one field twice; or a
+  `defrecord` with a mutable field. The messages are the JVM's."
 
  :analyze/invalid-if
  "An `if` with fewer than two or more than three arguments."

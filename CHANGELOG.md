@@ -86,6 +86,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#2478).
 - `(.toString x)` of a `deftype` with a field named `toString` read the field. It
   calls the method, as on the JVM; `(.-toString x)` reads the field.
+- **Calling a method a type declares and does not define is an
+  `AbstractMethodError`**, as on the JVM, where a `deftype`, `defrecord` or `reify`
+  names a protocol or an interface in its body and leaves the method out. `(.m x)`
+  read a field of that name or found no matching method, a protocol call was an
+  `IllegalArgumentException`, `deref` and `compare` were a `ClassCastException`, and
+  `get` on an `ILookup` answered nil.
+- **A `deftype` or `reify` of a `java.util` interface has its default methods**:
+  `getOrDefault`, `putIfAbsent`, `merge`, the `compute` family, `replace`,
+  `replaceAll`, `forEach` and `remove(k, v)` of a `Map`, `removeIf` of a
+  `Collection`, `getFirst` and `sort` of a `List`, `forEachRemaining` of an
+  `Iterator`. They found no matching method.
+- A `deftype` or `defrecord` field named `a/b`, `a.b` or `&` is refused, and so is a
+  mutable field of a `defrecord`.
+- `set!` of a field a type does not have names the field and the class, as on the JVM.
+- `java.lang.reflect.Field.get` on an instance of a `deftype` answered nil, and a
+  field `a-b` is named `a_b`, as in the JVM's class file.
 
 ## [0.8.37] - 2026-12-25
 

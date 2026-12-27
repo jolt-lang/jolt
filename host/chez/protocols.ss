@@ -1362,14 +1362,101 @@
     (jch-register-supers! (string-append (chez-current-ns) "." type-name) (list iface)))
   jolt-nil)
 
+;; ---- a method declared and not defined ---------------------------------------
+;; A type that names a protocol or interface in its body has every method of it,
+;; and calling one it does not define is an AbstractMethodError. jolt files only
+;; the methods a type defines, so a call that found none asks here, on its way to
+;; the "No matching method" of a class that has no such member.
+(define (abstract-method-throw obj method-name)
+  (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
+    (string-append "Method " (jolt-class-label obj) "/" (class-munge-name method-name) "() is abstract"))))
+;; Every class has Object's methods, whatever an interface declares.
+(define (object-member? name argc)
+  (or (and (fx=? argc 0) (member name '("hashCode" "toString" "getClass" "notify" "notifyAll" "wait")) #t)
+      (and (fx=? argc 1) (string=? name "equals"))))
+(define (string-contains? s sub)
+  (let ((n (string-length s)) (m (string-length sub)))
+    (let loop ((i 0))
+      (and (fx<=? (fx+ i m) n)
+           (or (string=? (substring s i (fx+ i m)) sub) (loop (fx+ i 1)))))))
+;; Does the interface IFACE leave NAME abstract at ARGC arguments (java/iface-methods.ss)?
+(define (iface-abstract-method? iface name argc)
+  (let ((row (hashtable-ref iface-abstract-methods iface #f)))
+    (and row (string-contains? row (string-append " " name "/" (number->string argc) " ")))))
+;; The same of a jolt protocol, whose every method is abstract, by its var's :sigs.
+(define (protocol-abstract-method? key name argc)
+  (let* ((i (proto-str-index key #\/))
+         (cell (var-cell-lookup (substring key 0 i) (substring key (fx+ i 1) (string-length key))))
+         (v (and cell (var-cell-root cell))))
+    (and v (jolt-protocol-value? v)
+         (let ((m (class-munge-name name)))
+           (let loop ((es (seq->list (jolt-seq (jolt-get v (keyword #f "sigs") jolt-nil)))))
+             (and (pair? es)
+                  (or (and (string=? m (class-munge-name (keyword-t-name (jolt-nth (car es) 0))))
+                           (exists (lambda (args) (fx=? (jolt-count args) (fx+ argc 1)))
+                                   (seq->list (jolt-seq (jolt-get (jolt-nth (car es) 1) (keyword #f "arglists") jolt-nil)))))
+                      (loop (cdr es)))))))))
+(define (abstract-in-any? keys name argc)
+  (and (not (object-member? name argc))
+       (exists (lambda (k)
+                 (if (proto-key-qualified? k)
+                     (protocol-abstract-method? k name argc)
+                     (iface-abstract-method? (if (dotted-name? k) k (jch-fqn-of-simple k)) name argc)))
+               keys)))
+;; What a defrecord's own class defines beside the interfaces it is written with.
+(define record-ifaces
+  '("clojure.lang.IHashEq" "clojure.lang.IKeywordLookup" "clojure.lang.IObj"
+    "clojure.lang.IPersistentMap" "java.util.Map"))
+;; The protocols and interfaces the type TAG was defined with, as their keys.
+(define (tag-declared-ifaces tag)
+  (let ((ti (hashtable-ref type-registry tag #f)))
+    (if ti
+        (filter (lambda (k) (let ((pi (hashtable-ref ti k #f))) (and pi (hashtable-ref pi inline-mark #f))))
+                (vector->list (jolt-with-mutex rec-tbl-mu (hashtable-keys ti))))
+        '())))
+(define (tag-abstract-method? tag name argc)
+  (and (abstract-in-any? (tag-declared-ifaces tag) name argc)
+       (not (and (hashtable-ref chez-record-type-tbl tag #f)
+                 (abstract-in-any? record-ifaces name argc)))))
+;; Has OBJ's type a method NAME of ARGC arguments that it declares and does not
+;; define? Asked once no definition was found. A proxy is not such a type: what
+;; it leaves out raises UnsupportedOperationException.
+(define (abstract-method? obj name argc)
+  (cond ((jrec? obj) (tag-abstract-method? (jrec-rtag obj) name argc))
+        ((jreify? obj)
+         (and (not (jreify-proxy? obj))
+              (abstract-in-any? (filter (lambda (p) (not (reify-proto-retired? obj p))) (jreify-protos obj))
+                                name argc)))
+        (else #f)))
+;; The same question for a core fn that calls one method of one interface (get
+;; and ILookup.valAt): only that interface makes the type one it calls, whatever a
+;; protocol of the program's names its methods. An instance of a type since
+;; redefined goes by its own body: the class graph's row is the new definition's.
+(define (declares-iface? obj iface)
+  (cond ((jrec? obj)
+         (and (not (jrec-record? obj))
+              (if (jrec-retired? obj)
+                  (jrec-declares-class? (jrec-rtag obj) iface)
+                  (jrec-type-isa? obj iface))))
+        ((jreify? obj) (and (reify-isa? obj iface) (not (jreify-proxy? obj))))
+        (else #f)))
+(define (declares-protocol? obj key)
+  (cond ((jrec? obj) (and (member key (tag-declared-ifaces (jrec-rtag obj))) #t))
+        ((jreify? obj) (and (not (jreify-proxy? obj))
+                            (member key (jreify-protos obj))
+                            (not (reify-proto-retired? obj key))))
+        (else #f)))
+
 ;; A dispatch miss is worded as the reference's emit-method-builder words it —
 ;; the method as a keyword, the protocol as its var, the receiver's class by
 ;; name, "nil" for nil — so a caller matching on the reference's message (a
 ;; library's own miss handling, seq.ss's hand-written IKVReduce miss) reads the
 ;; same string here. proto-name is defprotocol's "<ns>/<Name>" key, which is the
 ;; var's print form. jolt-class-name is the java host layer's (host-class.ss,
-;; loaded after this file); a receiver it cannot name reports "?".
+;; loaded after this file); a receiver it cannot name reports "?". A type that
+;; names the protocol in its body has the method, abstract.
 (define (protocol-miss-throw proto-name method-name obj)
+  (when (declares-protocol? obj proto-name) (abstract-method-throw obj method-name))
   (throw-jvm (quote IllegalArgumentException)
              (string-append "No implementation of method: :" method-name
                             " of protocol: #'" proto-name

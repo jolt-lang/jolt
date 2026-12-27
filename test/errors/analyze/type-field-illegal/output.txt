@@ -1,0 +1,8 @@
+error[analyze/invalid-type-fields]: Illegal field name "pos/x" in class input/Point
+  --> ./test/errors/analyze/type-field-illegal/input.clj:3:1
+   |
+ 1 | (ns input)
+ 2 | 
+ 3 | (deftype Point [pos/x pos/y])
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+exit: 1

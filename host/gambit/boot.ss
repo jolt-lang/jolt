@@ -60,6 +60,7 @@
 (##include "../chez/natives-num.ss")
 (##include "../chez/multimethods.ss")
 (##include "../chez/java/jdk-interfaces.ss")
+(##include "../chez/java/iface-methods.ss")
 (##include "../chez/java/class-hierarchy.ss")
 ;; Gambit has no host shims that load on first reference, so the Chez lazy-shims.ss
 ;; hooks the records layer asks (an unloaded class's ctor or method) answer #f.

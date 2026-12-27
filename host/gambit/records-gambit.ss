@@ -946,12 +946,28 @@
             ((find-method-any-protocol (jrec-rtag coll) "get") =>
              (lambda (m)
                (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
+            ((declares-iface? coll "clojure.lang.ILookup")
+             (abstract-method-throw coll "valAt"))
             (else d)))
         v)))
 
 (define (jrec-field r k) (jrec-lookup r k jolt-nil))
 
 (def-var! "clojure.core" "__deftype-field" jrec-field)
+
+(define (no-field-to-set inst k)
+  (if (jolt-nil? inst)
+      (throw-jvm
+        'NullPointerException
+        "Cannot invoke \"Object.getClass()\" because \"target\" is null")
+      (throw-jvm
+        'IllegalArgumentException
+        (string-append
+          "No matching field found: "
+          (class-munge-name
+            (if (keyword-t? k) (keyword-t-name k) (jolt-final-str k)))
+          " for class "
+          (jolt-class-label inst)))))
 
 (define (jolt-set-field! inst k v)
   (if (jrec? inst)
@@ -976,20 +992,14 @@
                         v)))
               (jrec-field-set! inst i v2)
               v2)
-            (throw-jvm
-              'IllegalArgumentException
-              (string-append
-                "set! of an unknown field: "
-                (jolt-final-str k)))))
+            (no-field-to-set inst k)))
       (if (let ((kn (cond
                       ((string? k) k)
                       ((keyword-t? k) (keyword-t-name k))
                       (else #f))))
             (and kn (string=? kn "__methodImplCache")))
           v
-          (throw-jvm
-            'IllegalArgumentException
-            "set! of a field on a non-record"))))
+          (no-field-to-set inst k))))
 
 (define (jolt-set-own-field! site inst k v)
   (let ((c (unbox site)))
@@ -1425,13 +1435,18 @@
          (hit (assv nargs (hashtable-ref t method '()))))
     (if hit
         (cdr hit)
-        (let ((m (if (and (fx=? nargs 1)
-                          (jrec-member-field x (keyword #f method)))
-                     (find-class-nullary-method (jrec-rtag x) method)
-                     (find-method-any-protocol-arity
-                       (jrec-rtag x)
-                       method
-                       nargs))))
+        (let* ((own (if (and (fx=? nargs 1)
+                             (jrec-member-field x (keyword #f method)))
+                        (find-class-nullary-method (jrec-rtag x) method)
+                        (find-method-any-protocol-arity
+                          (jrec-rtag x)
+                          method
+                          nargs)))
+               (m (if (and own (proc-accepts? own nargs))
+                      own
+                      (or (and iface-default-hook
+                               (iface-default-hook x method (fx- nargs 1)))
+                          own))))
           (jolt-with-mutex
             jrdesc-ifc-mutex
             (hashtable-set!
@@ -1448,7 +1463,7 @@
 
 (define (jrec-charseq-length-method x)
   (or (jrec-cl x "length")
-      (jrec-abstract-method-error x "length")))
+      (abstract-method-throw x "length")))
 
 (define (jrec-charseq->seq x len charat)
   (let ((n (->idx (jolt-invoke len x))))
@@ -1504,13 +1519,6 @@
              ((string=? (jch-last-segment (car ps)) "Sequential") #t)
              (else (loop (cdr ps))))))))
 
-(define (jrec-abstract-method-error x method)
-  (jolt-throw
-    (jolt-host-throwable
-      "java.lang.AbstractMethodError"
-      (string-append "Method " (jrec-tag x) "/" method
-        "() is abstract"))))
-
 (define (iface-method v method nargs)
   (cond
     ((jrec? v)
@@ -1549,7 +1557,7 @@
            ((vector-ref ifc 17) (jrec-field-count coll))
            ((and (vector-ref ifc 4)
                  (jrec-type-isa? coll "clojure.lang.Counted"))
-            (jrec-abstract-method-error coll "count"))
+            (abstract-method-throw coll "count"))
            ((and (vector-ref ifc 4)
                  (jrec-type-isa?
                    coll
@@ -1565,7 +1573,7 @@
             (let ((m (jrec-cl coll "size")))
               (if m
                   (jolt-invoke m coll)
-                  (jrec-abstract-method-error coll "size"))))
+                  (abstract-method-throw coll "size"))))
            ((jrec-type-isa? coll "java.util.Map$Entry") 2)
            (else
             (throw-jvm
@@ -1898,7 +1906,7 @@
 
 (register-seq-arm!
   (lambda (x) (and (jrec? x) (jrec-declares-coll-iface? x)))
-  (lambda (x) (jrec-abstract-method-error x "seq")))
+  (lambda (x) (abstract-method-throw x "seq")))
 
 (register-seq-arm!
   (lambda (x) (jrec-charseq-method x "charAt"))
@@ -1944,11 +1952,7 @@
            (lambda (self . _)
              (if (jreify-proxy? self)
                  (throw-jvm 'UnsupportedOperationException name)
-                 (jolt-throw
-                   (jolt-host-throwable
-                     "java.lang.AbstractMethodError"
-                     (string-append "Method " (jolt-class-label self) "/"
-                       name "() is abstract"))))))))
+                 (abstract-method-throw self name))))))
 
 (define (reify-contains-method x)
   (and (jreify? x)
@@ -1963,20 +1967,9 @@
            (reify-coll-method x "java.util.Set" "contains")
            (reify-coll-method x "java.util.Map" "containsKey"))))
 
-(define (self-iseq-abstract-first x)
-  (if (jrec? x)
-      (jrec-abstract-method-error x "first")
-      (jolt-throw
-        (jolt-host-throwable
-          "java.lang.AbstractMethodError"
-          (string-append
-            "Method "
-            (jolt-class-label x)
-            "/first() is abstract")))))
-
 (define (self-iseq-first x)
   (let ((m (self-iseq-method x "first")))
-    (if m (jolt-invoke m x) (self-iseq-abstract-first x))))
+    (if m (jolt-invoke m x) (abstract-method-throw x "first"))))
 
 (define (self-iseq-rest x)
   (cond
@@ -2036,7 +2029,7 @@
             first-m
             (self-iseq-method x "next")
             (self-iseq-method x "more")))
-        (self-iseq-abstract-first x))))
+        (abstract-method-throw x "first"))))
 
 (define (self-seq-arm x)
   (let ((r (jolt-invoke (self-iseq-method x "seq") x)))
@@ -3251,7 +3244,137 @@
       (list iface)))
   jolt-nil)
 
+(define (abstract-method-throw obj method-name)
+  (jolt-throw
+    (jolt-host-throwable
+      "java.lang.AbstractMethodError"
+      (string-append "Method " (jolt-class-label obj) "/"
+        (class-munge-name method-name) "() is abstract"))))
+
+(define (object-member? name argc)
+  (or (and (fx=? argc 0)
+           (member
+             name
+             '("hashCode" "toString" "getClass" "notify" "notifyAll"
+                "wait"))
+           #t)
+      (and (fx=? argc 1) (string=? name "equals"))))
+
+(define (string-contains? s sub)
+  (let ((n (string-length s)) (m (string-length sub)))
+    (let loop ((i 0))
+      (and (fx<=? (fx+ i m) n)
+           (or (string=? (substring s i (fx+ i m)) sub)
+               (loop (fx+ i 1)))))))
+
+(define (iface-abstract-method? iface name argc)
+  (let ((row (hashtable-ref iface-abstract-methods iface #f)))
+    (and row
+         (string-contains?
+           row
+           (string-append " " name "/" (number->string argc) " ")))))
+
+(define (protocol-abstract-method? key name argc)
+  (let* ((i (proto-str-index key #\/))
+         (cell (var-cell-lookup
+                 (substring key 0 i)
+                 (substring key (fx+ i 1) (string-length key))))
+         (v (and cell (var-cell-root cell))))
+    (and v
+         (jolt-protocol-value? v)
+         (let ((m (class-munge-name name)))
+           (let loop ((es (seq->list
+                            (jolt-seq
+                              (jolt-get v (keyword #f "sigs") jolt-nil)))))
+             (and (pair? es)
+                  (or (and (string=?
+                             m
+                             (class-munge-name
+                               (keyword-t-name (jolt-nth (car es) 0))))
+                           (exists
+                             (lambda (args)
+                               (fx=? (jolt-count args) (fx+ argc 1)))
+                             (seq->list
+                               (jolt-seq
+                                 (jolt-get
+                                   (jolt-nth (car es) 1)
+                                   (keyword #f "arglists")
+                                   jolt-nil)))))
+                      (loop (cdr es)))))))))
+
+(define (abstract-in-any? keys name argc)
+  (and (not (object-member? name argc))
+       (exists
+         (lambda (k)
+           (if (proto-key-qualified? k)
+               (protocol-abstract-method? k name argc)
+               (iface-abstract-method?
+                 (if (dotted-name? k) k (jch-fqn-of-simple k))
+                 name
+                 argc)))
+         keys)))
+
+(define record-ifaces
+  '("clojure.lang.IHashEq"
+     "clojure.lang.IKeywordLookup"
+     "clojure.lang.IObj"
+     "clojure.lang.IPersistentMap"
+     "java.util.Map"))
+
+(define (tag-declared-ifaces tag)
+  (let ((ti (hashtable-ref type-registry tag #f)))
+    (if ti
+        (filter
+          (lambda (k)
+            (let ((pi (hashtable-ref ti k #f)))
+              (and pi (hashtable-ref pi inline-mark #f))))
+          (vector->list
+            (jolt-with-mutex rec-tbl-mu (hashtable-keys ti))))
+        '())))
+
+(define (tag-abstract-method? tag name argc)
+  (and (abstract-in-any? (tag-declared-ifaces tag) name argc)
+       (not (and (hashtable-ref chez-record-type-tbl tag #f)
+                 (abstract-in-any? record-ifaces name argc)))))
+
+(define (abstract-method? obj name argc)
+  (cond
+    ((jrec? obj)
+     (tag-abstract-method? (jrec-rtag obj) name argc))
+    ((jreify? obj)
+     (and (not (jreify-proxy? obj))
+          (abstract-in-any?
+            (filter
+              (lambda (p) (not (reify-proto-retired? obj p)))
+              (jreify-protos obj))
+            name
+            argc)))
+    (else #f)))
+
+(define (declares-iface? obj iface)
+  (cond
+    ((jrec? obj)
+     (and (not (jrec-record? obj))
+          (if (jrec-retired? obj)
+              (jrec-declares-class? (jrec-rtag obj) iface)
+              (jrec-type-isa? obj iface))))
+    ((jreify? obj)
+     (and (reify-isa? obj iface) (not (jreify-proxy? obj))))
+    (else #f)))
+
+(define (declares-protocol? obj key)
+  (cond
+    ((jrec? obj)
+     (and (member key (tag-declared-ifaces (jrec-rtag obj))) #t))
+    ((jreify? obj)
+     (and (not (jreify-proxy? obj))
+          (member key (jreify-protos obj))
+          (not (reify-proto-retired? obj key))))
+    (else #f)))
+
 (define (protocol-miss-throw proto-name method-name obj)
+  (when (declares-protocol? obj proto-name)
+    (abstract-method-throw obj method-name))
   (throw-jvm
     'IllegalArgumentException
     (string-append "No implementation of method: :" method-name
@@ -4188,6 +4311,11 @@
   (let ((f (reify-method-ref obj method-name))
         (d (jreify-delegate obj)))
     (cond
+      ((and f
+            iface-default-hook
+            (not (proc-accepts? f (fx+ 1 (length rest))))
+            (iface-default-hook obj method-name (length rest))) =>
+       (lambda (m) (apply m obj rest)))
       (f (invoke-declared-method f obj method-name rest))
       ((and d (null? rest) (string=? method-name "toString"))
        (let* ((s (record-method-dispatch d method-name rest-args))
@@ -4611,7 +4739,8 @@
          (rd-reify-method obj method-name rest rest-args)))
       ((string? obj) (jolt-string-method method-name obj rest))
       ((jiterator? obj) (rd-iterator-method obj method-name rest))
-      ((string=? method-name "iterator")
+      ((and (string=? method-name "iterator")
+            (not (abstract-method? obj method-name (length rest))))
        (rd-collection-iterator obj))
       ((keyword-t? obj) (rd-keyword-method obj method-name rest))
       ((symbol-t? obj) (rd-symbol-method obj method-name rest))
@@ -4666,7 +4795,11 @@
        (and (pair? rest) (jolt-dot-equals obj (car rest))))
       ((string=? method-name "__methodImplCache") jolt-nil)
       ((jrec? obj)
-       (let ((boxed (dot-coll-method obj method-name rest)))
+       (let ((boxed (and (not (abstract-method?
+                                obj
+                                method-name
+                                (length rest)))
+                         (dot-coll-method obj method-name rest))))
          (if boxed
              (car boxed)
              (dispatch-miss obj method-name rest))))
@@ -4740,6 +4873,8 @@
             ((and (not (jolt-nil? obj))
                   (object-method-fallback method-name)) =>
              (lambda (m) (apply m obj args)))
+            ((abstract-method? obj method-name (length args))
+             (abstract-method-throw obj method-name))
             (else (no-method-throw method-name obj (length args))))))))
 
 (define (no-method-throw method-name obj . maybe-argc)
@@ -5508,6 +5643,8 @@
            (if (jolt-truthy? (ck coll k))
                (record-method-dispatch coll "get" (list->cseq (list k)))
                d)))
+        ((declares-iface? coll "clojure.lang.ILookup")
+         (abstract-method-throw coll "valAt"))
         (else d)))))
 
 (define (jolt-kw-get-nil-default m k site)

@@ -664,8 +664,10 @@
   (str (apply str (map (fn [c] (cond (= c \-) \_ (= c \.) \/ :else c)) (str *ns*)))
        "/" (name tname)))
 
-;; The reference's validate-fields, plus the duplicate field its class loader
-;; refuses, all with the JVM's messages. A Java field is named by the munged name,
+;; The reference's validate-fields, plus the illegal and the duplicate field its
+;; class loader refuses, with the JVM's messages. a/b and & get the illegal name's
+;; too: the JVM refuses both, in the factory fn it defines, with a message about
+;; that fn. A Java field is named by the munged name,
 ;; so [a-b a_b] is one field twice. Two fields of one name whose primitive hints
 ;; differ have different descriptors, and the JVM loads that class.
 (defn- validate-type-fields [tname fields]
@@ -680,6 +682,9 @@
       (when (seq non-syms)
         (fail (apply str "defrecord and deftype fields must be symbols, " (str *ns*) "." (name tname)
                      " had: " (interpose ", " non-syms)))))
+    (doseq [f fields]
+      (when (or (namespace f) (= "&" (name f)) (some #{\.} (name f)))
+        (fail (str "Illegal field name \"" f "\" in class " (type-class-file tname)))))
     (reduce (fn [seen f]
               (let [d (method-type-descriptor (:tag (meta f)))
                     d (if (= 1 (count d)) d (method-type-descriptor nil))
@@ -1519,6 +1524,10 @@
 
 (defmacro defrecord [name-sym fields & body]
   (let [_ (validate-type-fields name-sym fields)
+        _ (when (some deftype-field-mutable? fields)
+            (throw (ex-info ":volatile-mutable or :unsynchronized-mutable not supported for record fields"
+                            {:jolt.error/kind :analyze/invalid-type-fields
+                             :jolt.error/type :analysis-error})))
         tn (name name-sym)
         arrow (symbol (str "->" tn))
         mapf (symbol (str "map->" tn))

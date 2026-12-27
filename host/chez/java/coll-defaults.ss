@@ -332,11 +332,15 @@
 
 ;; ---- Map -------------------------------------------------------------------------------
 (define cd-absent (list 'cd-absent))
+;; get first and containsKey only for a nil, as the JDK's defaults ask them
 (define (cd-map-ref self k)
-  (if (cd-truthy? (cd-call self "containsKey" k)) (cd-call self "get" k) cd-absent))
+  (let ((v (cd-call self "get" k)))
+    (if (and (jolt-nil? v) (not (cd-truthy? (cd-call self "containsKey" k)))) cd-absent v)))
+(define (cd-non-nil! x) (when (jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil)))
 (define (cd-map-entries self) (cd-elems (cd-call self "entrySet")))
 (define (cd-ek e) (jolt-nth e 0))
 (define (cd-ev e) (jolt-nth e 1))
+(define (cd-iterable-map? x) (and (not (jhost? x)) (rd-instance-of? "java.lang.Iterable" x)))
 (define cd-map-defaults
   (list
     (list "isEmpty" 0 (lambda (self) (fx=? 0 (cd-size self))))
@@ -352,7 +356,7 @@
                              (begin (cd-call self "remove" k) #t)
                              #f))))
     (list "replace" 2 (lambda (self k v)
-                        (if (cd-truthy? (cd-call self "containsKey" k)) (cd-call self "put" k v) jolt-nil)))
+                        (if (eq? (cd-map-ref self k) cd-absent) jolt-nil (cd-call self "put" k v))))
     (list "replace" 3 (lambda (self k old v)
                         (let ((cur (cd-map-ref self k)))
                           (if (and (not (eq? cur cd-absent)) (objects-equals? cur old))
@@ -378,16 +382,35 @@
                                 ((cd-truthy? (cd-call self "containsKey" k)) (cd-call self "remove" k) jolt-nil)
                                 (else jolt-nil)))))
     (list "merge" 3 (lambda (self k v f)
+                      (cd-non-nil! f)
+                      (cd-non-nil! v)
                       (let* ((old (cd-call self "get" k))
                              (nv (if (jolt-nil? old) v (jolt-fi-call f "apply" old v))))
                         (if (jolt-nil? nv)
                             (begin (cd-call self "remove" k) jolt-nil)
                             (begin (cd-call self "put" k nv) nv)))))
+    ;; A type that is Iterable too, as a defrecord is, has two one-argument
+    ;; forEach methods: what fits a Consumer takes Iterable's, as for a jolt map
+    ;; (records-dispatch.ss dot-coll-method).
     (list "forEach" 1 (lambda (self f)
-                        (for-each (lambda (e) (jolt-fi-call f "accept" (cd-ek e) (cd-ev e))) (cd-map-entries self))
-                        jolt-nil))
+                        (cd-non-nil! f)
+                        (cond
+                          ((and (rd-consumer-arg? f) (cd-iterable-map? self))
+                           (car (rd-for-each-elements self f)))
+                          ((or (rd-ifn? f) (rd-instance-of? "java.util.function.BiConsumer" f))
+                           (for-each (lambda (e) (jolt-fi-call f "accept" (cd-ek e) (cd-ev e))) (cd-map-entries self))
+                           jolt-nil)
+                          ((cd-iterable-map? self) (no-method-throw "forEach" self 1))
+                          (else (jolt-reflect-cast-fail f "java.util.function.BiConsumer")))))
     (list "replaceAll" 1 (lambda (self f)
-                           (for-each (lambda (e) (cd-call self "put" (cd-ek e) (jolt-fi-call f "apply" (cd-ek e) (cd-ev e))))
+                           ;; a shim's put of a key it has; the entry's setValue
+                           ;; elsewhere, since a Map someone wrote may refuse put.
+                           ;; A clojure.lang.MapEntry's setValue refuses.
+                           (for-each (lambda (e)
+                                       (let ((v (jolt-fi-call f "apply" (cd-ek e) (cd-ev e))))
+                                         (cond ((jhost? self) (cd-call self "put" (cd-ek e) v))
+                                               ((pvec? e) (throw-jvm 'UnsupportedOperationException jolt-nil))
+                                               (else (cd-call e "setValue" v)))))
                                      (cd-map-entries self))
                            jolt-nil))))
 
@@ -419,14 +442,20 @@
 (hashtable-set! cd-default-tbl "java.util.Iterator" cd-iterator-defaults)
 
 ;; The default METHOD-NAME of ARGC arguments a host object's class inherits, or
-;; #f. Asked of shims only (a jhost): reify, deftype and proxy values implement
-;; the interface themselves, and a proxy's superclass is a shim, which answers.
+;; #f. A deftype or reify inherits only what its interface has a body for, not
+;; what a shim has from its abstract class (Map's isEmpty): that is for the type to
+;; define. A proxy is not asked: its superclass is a shim, which answers, and what
+;; it leaves out of an interface it refuses, defaults too.
 (define (cd-default-find obj method-name argc)
-  (and (jhost? obj)
+  (and (or (jhost? obj)
+           (and (or (jrec? obj) (and (jreify? obj) (not (jreify-proxy? obj))))
+                (not (abstract-method? obj method-name argc))))
        (let loop ((tags (value-host-tags obj)))
          (cond ((null? tags) #f)
                ((let ((ms (hashtable-ref cd-default-tbl (car tags) #f)))
-                  (and ms (find (lambda (m) (and (string=? (car m) method-name) (fx=? (cadr m) argc))) ms)))
+                  (and ms
+                       (or (jhost? obj) (not (iface-abstract-method? (car tags) method-name argc)))
+                       (find (lambda (m) (and (string=? (car m) method-name) (fx=? (cadr m) argc))) ms)))
                 => caddr)
                (else (loop (cdr tags)))))))
 (let ((prev iface-default-hook))

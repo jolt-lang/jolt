@@ -1680,8 +1680,9 @@
 ;; Field.getName has no leading colon. getDeclaredField used to match against
 ;; jolt-str-piece instead, which renders :x as ":x", so a lookup by the name
 ;; getDeclaredFields had just reported could never hit and every field on every
-;; record raised NoSuchFieldException. One helper now answers for both.
-(define (reflect-key-name k) (if (keyword? k) (keyword-t-name k) (jolt-str-piece k)))
+;; record raised NoSuchFieldException. One helper now answers for both, with the
+;; class file's spelling: the field a-b is a_b.
+(define (reflect-key-name k) (class-munge-name (if (keyword? k) (keyword-t-name k) (jolt-str-piece k))))
 (register-host-methods! "reflect-field"
   (list (cons "getName" (lambda (self) (reflect-key-name (reflect-field-name self))))
         (cons "setAccessible" (lambda (self v) jolt-nil))
@@ -1692,8 +1693,11 @@
                                (if c (jolt-class-for c) jolt-nil))))
         (cons "getType" (lambda (self) (jolt-class-for "java.lang.Object")))
         (cons "getModifiers" (lambda (self) (->num 1)))
+        ;; the slot itself: a deftype is no map, and get would ask a valAt it declares
         (cons "get" (lambda (self obj)
-                      (jolt-get obj (reflect-field-name self) jolt-nil)))
+                      (let* ((k (reflect-field-name self))
+                             (i (and (jrec? obj) (keyword? k) (jrec-field-index obj k))))
+                        (if i (jrec-field-ref obj i) (jolt-get obj k jolt-nil)))))
         ;; the JVM's shape — "public java.lang.Object user.Foo.a". It used to be
         ;; the bare field name, which said neither where the field lives nor that
         ;; it is a field at all.
