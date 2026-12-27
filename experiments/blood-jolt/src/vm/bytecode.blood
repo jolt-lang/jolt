@@ -1,0 +1,839 @@
+namespace jolt.vm.bytecode
+
+// Fixed-width 32-bit register bytecode ISA with wide escape instructions (M2),
+// function prototype metadata, inline cache tables (H11), and static verifier.
+//
+// Standard word formats:
+//   ABC  : [op:8 | a:8 | b:8 | c:8]
+//   ABx  : [op:8 | a:8 | bx:16]
+//   AsBx : [op:8 | a:8 | sbx:16] (signed two's-complement relative offset from pc + 1)
+//   Ax   : [op:8 | ax:24]
+//
+// Wide instruction escapes (support >255 regs, >65535 consts/jumps/args):
+//   OP_WIDE_CONST (2 words): [op | a_lo | a_hi | 0] [const_idx:32]
+//   OP_WIDE_JUMP  (2 words): [op | cond | a_lo | a_hi] [target_pc:32]
+//   OP_WIDE_REG   (3 words): [op | inner_op | flags | 0] [a:16 | b:16] [c_or_bx_lo:16 | bx_hi:16]
+//   OP_WIDE_ARG   (2 words): [op | call_kind | ret_lo | ret_hi] [base_reg:16 | argc:16]
+
+// --- Moves & constants (0..=15) ---------------------------------------------
+pub const OP_NOP: u8 = 0
+pub const OP_LOAD_NIL: u8 = 1
+pub const OP_LOAD_TRUE: u8 = 2
+pub const OP_LOAD_FALSE: u8 = 3
+pub const OP_LOAD_FIXNUM: u8 = 4
+pub const OP_LOAD_CONST: u8 = 5
+pub const OP_MOVE: u8 = 6
+
+// --- Vars, upvalues, closures, mutable cells (16..=31) ----------------------
+pub const OP_GET_VAR: u8 = 16
+pub const OP_GET_VAR_IC: u8 = 17
+pub const OP_SET_VAR: u8 = 18
+pub const OP_DEF_VAR: u8 = 19
+pub const OP_DEF_ONCE: u8 = 20
+pub const OP_GET_UPVAL: u8 = 21
+pub const OP_SET_UPVAL: u8 = 22
+pub const OP_MAKE_CLOSURE: u8 = 23
+pub const OP_MAKE_MUT_CELL: u8 = 24
+pub const OP_LOAD_MUT_CELL: u8 = 25
+pub const OP_STORE_MUT_CELL: u8 = 26
+
+// --- Numeric, bitwise, comparison (32..=63) ---------------------------------
+pub const OP_ADD: u8 = 32
+pub const OP_SUB: u8 = 33
+pub const OP_MUL: u8 = 34
+pub const OP_DIV: u8 = 35
+pub const OP_QUOT: u8 = 36
+pub const OP_REM: u8 = 37
+pub const OP_MOD: u8 = 38
+pub const OP_ADD_PROMOTE: u8 = 39
+pub const OP_SUB_PROMOTE: u8 = 40
+pub const OP_MUL_PROMOTE: u8 = 41
+pub const OP_UNCHECKED_ADD: u8 = 42
+pub const OP_UNCHECKED_SUB: u8 = 43
+pub const OP_UNCHECKED_MUL: u8 = 44
+pub const OP_INC: u8 = 45
+pub const OP_DEC: u8 = 46
+pub const OP_NEG: u8 = 47
+pub const OP_BIT_AND: u8 = 48
+pub const OP_BIT_OR: u8 = 49
+pub const OP_BIT_XOR: u8 = 50
+pub const OP_BIT_NOT: u8 = 51
+pub const OP_BIT_SHL: u8 = 52
+pub const OP_BIT_SHR: u8 = 53
+pub const OP_BIT_USHR: u8 = 54
+pub const OP_EQ: u8 = 55
+pub const OP_IDENTICAL: u8 = 56
+pub const OP_NUM_EQ: u8 = 57
+pub const OP_LT: u8 = 58
+pub const OP_LE: u8 = 59
+pub const OP_GT: u8 = 60
+pub const OP_GE: u8 = 61
+
+// --- Control & fused branches (64..=79) -------------------------------------
+pub const OP_JUMP: u8 = 64
+pub const OP_JUMP_IF_FALSY: u8 = 65
+pub const OP_JUMP_IF_TRUTHY: u8 = 66
+pub const OP_JUMP_IF_NIL: u8 = 67
+pub const OP_JUMP_IF_NOT_NIL: u8 = 68
+pub const OP_JUMP_IF_LT: u8 = 69
+pub const OP_JUMP_IF_EQ: u8 = 70
+pub const OP_SWITCH_TABLE: u8 = 71
+
+// --- Calls & returns (80..=87) ----------------------------------------------
+pub const OP_CALL: u8 = 80
+pub const OP_CALL_DIRECT_IC: u8 = 81
+pub const OP_TAIL_CALL: u8 = 82
+pub const OP_RECUR: u8 = 83
+pub const OP_APPLY: u8 = 84
+pub const OP_RETURN: u8 = 85
+
+// --- Collections, records, protocols (88..=111) -----------------------------
+pub const OP_MAKE_VEC: u8 = 88
+pub const OP_MAKE_MAP: u8 = 89
+pub const OP_MAKE_SET: u8 = 90
+pub const OP_MAKE_LIST: u8 = 91
+pub const OP_COUNT: u8 = 92
+pub const OP_NTH: u8 = 93
+pub const OP_NTH_DEFAULT: u8 = 94
+pub const OP_GET: u8 = 95
+pub const OP_GET_DEFAULT: u8 = 96
+pub const OP_GET_KEYWORD_IC: u8 = 97
+pub const OP_ASSOC: u8 = 98
+pub const OP_CONJ: u8 = 99
+pub const OP_FIRST: u8 = 100
+pub const OP_NEXT: u8 = 101
+pub const OP_REST: u8 = 102
+pub const OP_SEQ: u8 = 103
+pub const OP_GET_FIELD_IC: u8 = 104
+pub const OP_SET_FIELD_IC: u8 = 105
+pub const OP_PROTOCOL_CALL_IC: u8 = 106
+pub const OP_NEW_RECORD: u8 = 107
+pub const OP_NEW_DEFTYPE: u8 = 108
+
+// --- Handlers, bindings, masks, deref, continuations (112..=123) ------------
+pub const OP_PUSH_HANDLER: u8 = 112
+pub const OP_POP_HANDLER: u8 = 113
+pub const OP_THROW: u8 = 114
+pub const OP_END_FINALLY: u8 = 115
+pub const OP_PUSH_BINDING: u8 = 116
+pub const OP_POP_BINDINGS: u8 = 117
+pub const OP_PUSH_MASK: u8 = 118
+pub const OP_POP_MASK: u8 = 119
+pub const OP_DEREF: u8 = 120
+pub const OP_CALL_CC_ONESHOT: u8 = 121
+pub const OP_CALL_CC_MULTISHOT: u8 = 122
+
+// --- JVM / host hooks (124..=127) -------------------------------------------
+pub const OP_NEW_INSTANCE: u8 = 124
+pub const OP_INVOKE_STATIC: u8 = 125
+pub const OP_INVOKE_METHOD_IC: u8 = 126
+pub const OP_INSTANCE_OF: u8 = 127
+
+// --- Wide escapes & host call (128..=132) -----------------------------------
+pub const OP_WIDE_CONST: u8 = 128
+pub const OP_WIDE_JUMP: u8 = 129
+pub const OP_WIDE_REG: u8 = 130
+pub const OP_WIDE_ARG: u8 = 131
+pub const OP_CALL_HOST: u8 = 132
+
+// Wide jump conditions
+pub const WIDE_JUMP_UNCOND: u8 = 0
+pub const WIDE_JUMP_IF_FALSY: u8 = 1
+pub const WIDE_JUMP_IF_TRUTHY: u8 = 2
+pub const WIDE_JUMP_IF_NIL: u8 = 3
+pub const WIDE_JUMP_IF_NOT_NIL: u8 = 4
+
+// Wide arg call kinds
+pub const WIDE_ARG_CALL: u8 = 0
+pub const WIDE_ARG_TAIL_CALL: u8 = 1
+pub const WIDE_ARG_APPLY: u8 = 2
+pub const WIDE_ARG_RECUR: u8 = 3
+pub const WIDE_ARG_MAKE_VEC: u8 = 4
+pub const WIDE_ARG_MAKE_MAP: u8 = 5
+pub const WIDE_ARG_MAKE_SET: u8 = 6
+pub const WIDE_ARG_MAKE_LIST: u8 = 7
+
+// ============================================================================
+// Encoding & decoding helpers
+// ============================================================================
+
+@overflow(wrap)
+pub fn enc_abc(op: u8, a: u8, b: u8, c: u8) -> u32 {
+    (op.to_u32() << 24u32) | (a.to_u32() << 16u32) | (b.to_u32() << 8u32) | c.to_u32()
+}
+
+@overflow(wrap)
+pub fn enc_abx(op: u8, a: u8, bx: u16) -> u32 {
+    (op.to_u32() << 24u32) | (a.to_u32() << 16u32) | bx.to_u32()
+}
+
+pub fn enc_asbx(op: u8, a: u8, sbx: i16) -> u32 {
+    enc_abx(op, a, sbx.to_u16())
+}
+
+@overflow(wrap)
+pub fn enc_ax(op: u8, ax: u32) -> u32 {
+    (op.to_u32() << 24u32) | (ax & 0x00ff_ffffu32)
+}
+
+@overflow(wrap)
+pub fn dec_op(word: u32) -> u8 {
+    ((word >> 24u32) & 0xffu32).to_u8()
+}
+
+@overflow(wrap)
+pub fn dec_a(word: u32) -> u8 {
+    ((word >> 16u32) & 0xffu32).to_u8()
+}
+
+@overflow(wrap)
+pub fn dec_b(word: u32) -> u8 {
+    ((word >> 8u32) & 0xffu32).to_u8()
+}
+
+pub fn dec_c(word: u32) -> u8 {
+    (word & 0xffu32).to_u8()
+}
+
+pub fn dec_bx(word: u32) -> u16 {
+    (word & 0xffffu32).to_u16()
+}
+
+pub fn dec_sbx(word: u32) -> i16 {
+    (word & 0xffffu32).to_u16().to_i16()
+}
+
+pub fn dec_ax(word: u32) -> u32 {
+    word & 0x00ff_ffffu32
+}
+
+@overflow(wrap)
+pub fn dec_u16_hi(word: u32) -> u16 {
+    ((word >> 16u32) & 0xffffu32).to_u16()
+}
+
+pub fn dec_u16_lo(word: u32) -> u16 {
+    (word & 0xffffu32).to_u16()
+}
+
+@overflow(wrap)
+pub fn enc_u16_pair(hi: u16, lo: u16) -> u32 {
+    (hi.to_u32() << 16u32) | lo.to_u32()
+}
+
+@overflow(wrap)
+pub fn enc_wide_reg_dst(word: u32) -> u16 {
+    let lo = dec_a(word).to_u16()
+    let hi = dec_b(word).to_u16()
+    lo | (hi << 8u16)
+}
+
+@overflow(wrap)
+pub fn enc_wide_ret_reg(word: u32) -> u16 {
+    let lo = dec_b(word).to_u16()
+    let hi = dec_c(word).to_u16()
+    lo | (hi << 8u16)
+}
+
+pub fn push_wide_const(mut code: Vec<u32>, dst_reg: u16, const_idx: u32) {
+    let lo = (dst_reg & 0xffu16).to_u8()
+    let hi = ((dst_reg >> 8u16) & 0xffu16).to_u8()
+    code.push(enc_abc(OP_WIDE_CONST, lo, hi, 0))
+    code.push(const_idx)
+}
+
+pub fn push_wide_jump(mut code: Vec<u32>, cond: u8, test_reg: u16, target_pc: u32) {
+    let lo = (test_reg & 0xffu16).to_u8()
+    let hi = ((test_reg >> 8u16) & 0xffu16).to_u8()
+    code.push(enc_abc(OP_WIDE_JUMP, cond, lo, hi))
+    code.push(target_pc)
+}
+
+pub fn push_wide_reg(mut code: Vec<u32>, inner_op: u8, flags: u8, a: u16, b: u16, c_or_bx: u32) {
+    code.push(enc_abc(OP_WIDE_REG, inner_op, flags, 0))
+    code.push(enc_u16_pair(a, b))
+    code.push(c_or_bx)
+}
+
+pub fn push_wide_arg(mut code: Vec<u32>, call_kind: u8, ret_reg: u16, base_reg: u16, argc: u16) {
+    let lo = (ret_reg & 0xffu16).to_u8()
+    let hi = ((ret_reg >> 8u16) & 0xffu16).to_u8()
+    code.push(enc_abc(OP_WIDE_ARG, call_kind, lo, hi))
+    code.push(enc_u16_pair(base_reg, argc))
+}
+
+pub fn instr_word_len(word: u32) -> u32 {
+    match dec_op(word) {
+        OP_WIDE_CONST | OP_WIDE_JUMP | OP_WIDE_ARG => 2u32
+        OP_WIDE_REG => 3u32
+        _ => 1u32
+    }
+}
+
+pub fn is_known_op(op: u8) -> bool {
+    op <= OP_MOVE
+        || (op >= OP_GET_VAR && op <= OP_STORE_MUT_CELL)
+        || (op >= OP_ADD && op <= OP_GE)
+        || (op >= OP_JUMP && op <= OP_SWITCH_TABLE)
+        || (op >= OP_CALL && op <= OP_RETURN)
+        || (op >= OP_MAKE_VEC && op <= OP_NEW_DEFTYPE)
+        || (op >= OP_PUSH_HANDLER && op <= OP_CALL_CC_MULTISHOT)
+        || (op >= OP_NEW_INSTANCE && op <= OP_CALL_HOST)
+}
+
+// ============================================================================
+// Function prototype & metadata
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct FnArity {
+    pub param_count: u16
+    pub is_variadic: bool
+    pub entry_pc: u32
+    pub max_regs: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct UpvalueSpec {
+    pub is_local: bool
+    pub index: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct HandlerSpec {
+    pub catch_class: jolt.vm.value.JVal
+    pub catch_pc: u32
+    pub finally_pc: u32
+    pub exc_reg: u16
+    pub has_catch: bool
+    pub has_finally: bool
+}
+
+pub struct SwitchTableEntry {
+    pub keys: Vec<jolt.vm.value.JVal>
+    pub targets: Vec<u32>
+    pub default_pc: u32
+    pub is_int_dense: bool
+    pub min_int: i64
+    pub dense_targets: Vec<u32>
+}
+
+pub struct FnProto {
+    pub id: u32
+    pub name: str
+    pub ns_name: str
+    pub arities: Vec<FnArity>
+    pub max_regs: u16
+    pub code: Vec<u32>
+    pub consts: Vec<jolt.vm.value.JVal>
+    pub upvalues: Vec<UpvalueSpec>
+    pub switches: Vec<SwitchTableEntry>
+    pub handlers: Vec<HandlerSpec>
+    pub line_table: Vec<u32>
+    pub call_count: u64
+    pub backedge_count: u64
+    pub jit_entry: u64
+    pub jit_disabled: bool
+}
+
+// ============================================================================
+// Inline cache tables (H11)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct GetVarIC {
+    pub var_id: u32
+    pub root_version: u64
+    pub cached_val: jolt.vm.value.JVal
+}
+
+@derive(Copy, Eq, Show)
+pub struct CallDirectIC {
+    pub var_id: u32
+    pub root_version: u64
+    pub callee: jolt.vm.value.JVal
+}
+
+@derive(Copy, Eq, Show)
+pub struct GetKeywordIC {
+    pub kw_id: u32
+    pub type_id: u32
+    pub field_idx: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct GetFieldIC {
+    pub type_id: u32
+    pub field_idx: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtocolCallIC {
+    pub proto_id: u32
+    pub type_id: u32
+    pub version: u64
+    pub method_fn: jolt.vm.value.JVal
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvokeMethodIC {
+    pub class_id: u32
+    pub method_sym: u32
+    pub version: u64
+    pub target_id: u32
+}
+
+pub struct IcTable {
+    pub get_var: Vec<GetVarIC>
+    pub call_direct: Vec<CallDirectIC>
+    pub get_keyword: Vec<GetKeywordIC>
+    pub get_field: Vec<GetFieldIC>
+    pub protocol_call: Vec<ProtocolCallIC>
+    pub invoke_method: Vec<InvokeMethodIC>
+}
+
+pub fn IcTable.new() -> IcTable {
+    IcTable {
+        get_var: []
+        call_direct: []
+        get_keyword: []
+        get_field: []
+        protocol_call: []
+        invoke_method: []
+    }
+}
+
+pub fn add_get_var_ic(mut ic: IcTable, var_id: u32) -> u8 {
+    let slot = ic.get_var.len()
+    assert slot <= 255
+    ic.get_var.push(GetVarIC {
+        var_id
+        root_version: 0
+        cached_val: jolt.vm.value.JVal.unbound()
+    })
+    slot.to_u8()
+}
+
+pub fn add_get_var_ic_u16(mut ic: IcTable, var_id: u32) -> u16 {
+    let slot = ic.get_var.len()
+    assert slot <= 65535
+    ic.get_var.push(GetVarIC {
+        var_id
+        root_version: 0
+        cached_val: jolt.vm.value.JVal.unbound()
+    })
+    slot.to_u16()
+}
+
+pub fn add_call_direct_ic(mut ic: IcTable, var_id: u32) -> u8 {
+    let slot = ic.call_direct.len()
+    assert slot <= 255
+    ic.call_direct.push(CallDirectIC {
+        var_id
+        root_version: 0
+        callee: jolt.vm.value.JVal.unbound()
+    })
+    slot.to_u8()
+}
+
+pub fn add_get_keyword_ic(mut ic: IcTable, kw_id: u32) -> u8 {
+    let slot = ic.get_keyword.len()
+    assert slot <= 255
+    ic.get_keyword.push(GetKeywordIC {
+        kw_id
+        type_id: jolt.vm.value.NO_ID
+        field_idx: 0
+    })
+    slot.to_u8()
+}
+
+pub fn add_get_field_ic(mut ic: IcTable) -> u8 {
+    let slot = ic.get_field.len()
+    assert slot <= 255
+    ic.get_field.push(GetFieldIC {
+        type_id: jolt.vm.value.NO_ID
+        field_idx: 0
+    })
+    slot.to_u8()
+}
+
+pub fn add_protocol_call_ic(mut ic: IcTable, proto_id: u32) -> u8 {
+    let slot = ic.protocol_call.len()
+    assert slot <= 255
+    ic.protocol_call.push(ProtocolCallIC {
+        proto_id
+        type_id: jolt.vm.value.NO_ID
+        version: 0
+        method_fn: jolt.vm.value.JVal.unbound()
+    })
+    slot.to_u8()
+}
+
+pub fn add_invoke_method_ic(mut ic: IcTable, method_sym: u32) -> u8 {
+    let slot = ic.invoke_method.len()
+    assert slot <= 255
+    ic.invoke_method.push(InvokeMethodIC {
+        class_id: jolt.vm.value.NO_ID
+        method_sym
+        version: 0
+        target_id: jolt.vm.value.NO_ID
+    })
+    slot.to_u8()
+}
+
+// ============================================================================
+// Static bytecode verifier (M2)
+// ============================================================================
+
+priv fn check_reg(r: u32, max_regs: u32, pc: u32, label: str) -> Result<(), str> {
+    if r >= max_regs {
+        return .Err("verify_proto pc=$pc: $label reg $r out of bounds (max_regs=$max_regs)")
+    }
+    .Ok(())
+}
+
+priv fn check_reg_range(base: u32, count: u32, max_regs: u32, pc: u32, label: str) -> Result<(), str> {
+    if base.to_u64() + count.to_u64() > max_regs.to_u64() {
+        return .Err("verify_proto pc=$pc: $label range [$base..+${count}] out of bounds (max_regs=$max_regs)")
+    }
+    .Ok(())
+}
+
+priv fn check_target(target: u32, valid_pc: [bool], pc: u32, label: str) -> Result<(), str> {
+    let u = target.to_u64()
+    if u >= valid_pc.len() {
+        return .Err("verify_proto pc=$pc: $label target $target out of code bounds (${valid_pc.len()})")
+    }
+    if !valid_pc[u] {
+        return .Err("verify_proto pc=$pc: $label target $target lands inside extension word")
+    }
+    .Ok(())
+}
+
+@overflow(wrap)
+priv fn resolve_rel_target(pc: u32, offset: i64, code_len: u64) -> Result<u32, str> {
+    let dest = (pc.to_i64() + 1i64) + offset
+    if dest < 0i64 || dest.to_u64() >= code_len {
+        return .Err("verify_proto pc=$pc: relative branch target $dest out of bounds ($code_len)")
+    }
+    .Ok(dest.to_u32())
+}
+
+priv fn verify_inner_op(
+    proto: FnProto,
+    valid_pc: [bool],
+    pc: u32,
+    op: u8,
+    a: u32,
+    b: u32,
+    c: u32,
+    bx: u32,
+    sbx: i64,
+    is_wide: bool
+) -> Result<(), str> {
+    let max_regs = proto.max_regs.to_u32()
+    let code_len = proto.code.len()
+    match op {
+        OP_NOP | OP_POP_HANDLER | OP_END_FINALLY | OP_POP_BINDINGS | OP_POP_MASK => .Ok(())
+        OP_PUSH_MASK => {
+            if a > 1u32 {
+                return .Err("verify_proto pc=$pc: PushMask mode must be 0 or 1")
+            }
+            .Ok(())
+        }
+        OP_LOAD_NIL | OP_LOAD_TRUE | OP_LOAD_FALSE | OP_LOAD_FIXNUM | OP_RETURN | OP_THROW => {
+            check_reg(a, max_regs, pc, "a")
+        }
+        OP_LOAD_CONST => {
+            check_reg(a, max_regs, pc, "dst")?
+            if bx.to_u64() >= proto.consts.len() {
+                return .Err("verify_proto pc=$pc: const idx $bx out of bounds (${proto.consts.len()})")
+            }
+            .Ok(())
+        }
+        OP_MOVE | OP_INC | OP_DEC | OP_NEG | OP_BIT_NOT | OP_COUNT | OP_FIRST | OP_NEXT | OP_REST
+        | OP_SEQ | OP_DEREF | OP_MAKE_MUT_CELL | OP_LOAD_MUT_CELL | OP_STORE_MUT_CELL
+        | OP_CALL_CC_ONESHOT | OP_CALL_CC_MULTISHOT => {
+            check_reg(a, max_regs, pc, "a")?
+            check_reg(b, max_regs, pc, "b")
+        }
+        OP_GET_UPVAL | OP_SET_UPVAL => {
+            check_reg(a, max_regs, pc, "a")?
+            if bx.to_u64() >= proto.upvalues.len() {
+                return .Err("verify_proto pc=$pc: upvalue idx $bx out of bounds (${proto.upvalues.len()})")
+            }
+            .Ok(())
+        }
+        OP_MAKE_CLOSURE => {
+            check_reg(a, max_regs, pc, "dst")
+        }
+        OP_GET_VAR | OP_SET_VAR | OP_DEF_VAR | OP_DEF_ONCE => {
+            check_reg(a, max_regs, pc, "val")
+        }
+        OP_GET_VAR_IC => {
+            check_reg(a, max_regs, pc, "dst")
+        }
+        OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_QUOT | OP_REM | OP_MOD
+        | OP_ADD_PROMOTE | OP_SUB_PROMOTE | OP_MUL_PROMOTE
+        | OP_UNCHECKED_ADD | OP_UNCHECKED_SUB | OP_UNCHECKED_MUL
+        | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_BIT_SHL | OP_BIT_SHR | OP_BIT_USHR
+        | OP_EQ | OP_IDENTICAL | OP_NUM_EQ | OP_LT | OP_LE | OP_GT | OP_GE
+        | OP_NTH | OP_GET | OP_CONJ => {
+            check_reg(a, max_regs, pc, "dst")?
+            check_reg(b, max_regs, pc, "lhs")?
+            check_reg(c, max_regs, pc, "rhs")
+        }
+        OP_NTH_DEFAULT | OP_GET_DEFAULT | OP_ASSOC => {
+            check_reg(a, max_regs, pc, "dst")?
+            check_reg(b, max_regs, pc, "coll")?
+            check_reg_range(c, 2u32, max_regs, pc, "key+extra")
+        }
+        OP_GET_KEYWORD_IC | OP_GET_FIELD_IC | OP_SET_FIELD_IC | OP_INSTANCE_OF => {
+            check_reg(a, max_regs, pc, "a")?
+            check_reg(b, max_regs, pc, "b")
+        }
+        OP_JUMP => {
+            let dest = resolve_rel_target(pc, sbx, code_len)?
+            check_target(dest, valid_pc, pc, "Jump")
+        }
+        OP_JUMP_IF_FALSY | OP_JUMP_IF_TRUTHY | OP_JUMP_IF_NIL | OP_JUMP_IF_NOT_NIL => {
+            check_reg(a, max_regs, pc, "cond")?
+            let dest = resolve_rel_target(pc, sbx, code_len)?
+            check_target(dest, valid_pc, pc, "CondJump")
+        }
+        OP_JUMP_IF_LT | OP_JUMP_IF_EQ => {
+            check_reg(a, max_regs, pc, "lhs")?
+            check_reg(b, max_regs, pc, "rhs")?
+            let off = if is_wide { sbx } else { c.to_u8().to_i8().to_i64() }
+            let dest = resolve_rel_target(pc, off, code_len)?
+            check_target(dest, valid_pc, pc, "FusedJump")
+        }
+        OP_SWITCH_TABLE => {
+            check_reg(a, max_regs, pc, "key")?
+            if bx.to_u64() >= proto.switches.len() {
+                return .Err("verify_proto pc=$pc: switch idx $bx out of bounds (${proto.switches.len()})")
+            }
+            .Ok(())
+        }
+        OP_PUSH_HANDLER => {
+            if bx.to_u64() >= proto.handlers.len() {
+                return .Err("verify_proto pc=$pc: handler idx $bx out of bounds (${proto.handlers.len()})")
+            }
+            .Ok(())
+        }
+        OP_CALL => {
+            check_reg(a, max_regs, pc, "ret")?
+            check_reg_range(b, c + 1u32, max_regs, pc, "call")
+        }
+        OP_TAIL_CALL => {
+            check_reg_range(b, c + 1u32, max_regs, pc, "tail_call")
+        }
+        OP_APPLY => {
+            if c < 1u32 {
+                return .Err("verify_proto pc=$pc: Apply requires argc >= 1")
+            }
+            check_reg(a, max_regs, pc, "ret")?
+            check_reg_range(b, c + 1u32, max_regs, pc, "apply")
+        }
+        OP_CALL_DIRECT_IC | OP_PROTOCOL_CALL_IC | OP_CALL_HOST | OP_INVOKE_STATIC | OP_INVOKE_METHOD_IC => {
+            check_reg_range(a, c + 1u32, max_regs, pc, "ic_call")
+        }
+        OP_NEW_RECORD | OP_NEW_DEFTYPE | OP_NEW_INSTANCE => {
+            check_reg_range(a, c + 1u32, max_regs, pc, "ctor")
+        }
+        OP_RECUR => {
+            if c.to_u64() >= proto.arities.len() {
+                return .Err("verify_proto pc=$pc: Recur arity idx $c out of bounds")
+            }
+            let ar = proto.arities[c.to_u64()]
+            if b != ar.param_count.to_u32() {
+                return .Err("verify_proto pc=$pc: Recur argc $b != arity param_count ${ar.param_count}")
+            }
+            check_reg_range(a, b, max_regs, pc, "recur_src")
+        }
+        OP_MAKE_VEC | OP_MAKE_SET | OP_MAKE_LIST => {
+            check_reg(a, max_regs, pc, "dst")?
+            check_reg_range(b, c, max_regs, pc, "elems")
+        }
+        OP_MAKE_MAP => {
+            check_reg(a, max_regs, pc, "dst")?
+            check_reg_range(b, c * 2u32, max_regs, pc, "pairs")
+        }
+        OP_PUSH_BINDING => {
+            check_reg_range(a, b * 2u32, max_regs, pc, "bindings")
+        }
+        _ => .Err("verify_proto pc=$pc: unknown opcode $op")
+    }
+}
+
+pub fn verify_proto(proto: FnProto) -> Result<(), str> {
+    let code_len = proto.code.len()
+    if code_len == 0 {
+        return .Err("verify_proto: empty bytecode")
+    }
+    if proto.arities.is_empty() {
+        return .Err("verify_proto: proto has no arities")
+    }
+    let max_regs = proto.max_regs.to_u32()
+    let valid_pc: Vec<bool> = Vec.with_capacity(code_len)
+    for _ in 0..code_len {
+        valid_pc.push(false)
+    }
+
+    // Pass 1: build instruction-start bitmap and check truncation / unknown ops.
+    let pc: u64 = 0
+    while pc < code_len {
+        let word = proto.code[pc]
+        let op = dec_op(word)
+        if !is_known_op(op) {
+            return .Err("verify_proto pc=$pc: unknown opcode $op")
+        }
+        let step = instr_word_len(word).to_u64()
+        if pc + step > code_len {
+            return .Err("verify_proto pc=$pc: truncated wide instruction (need $step words, code_len=$code_len)")
+        }
+        valid_pc[pc] = true
+        pc += step
+    }
+
+    // Validate arity entries.
+    for i in 0..proto.arities.len() {
+        let ar = proto.arities[i]
+        check_target(ar.entry_pc, valid_pc, 0u32, "arity[$i].entry_pc")?
+        if ar.max_regs > proto.max_regs {
+            return .Err("verify_proto: arity[$i].max_regs (${ar.max_regs}) exceeds proto.max_regs (${proto.max_regs})")
+        }
+        if ar.param_count.to_u32() > max_regs {
+            return .Err("verify_proto: arity[$i].param_count (${ar.param_count}) exceeds proto.max_regs ($max_regs)")
+        }
+    }
+
+    // Validate handler table targets & exc_reg.
+    for i in 0..proto.handlers.len() {
+        let h = proto.handlers[i]
+        if h.has_catch {
+            check_target(h.catch_pc, valid_pc, 0u32, "handler[$i].catch_pc")?
+            check_reg(h.exc_reg.to_u32(), max_regs, 0u32, "handler[$i].exc_reg")?
+        }
+        if h.has_finally {
+            check_target(h.finally_pc, valid_pc, 0u32, "handler[$i].finally_pc")?
+        }
+    }
+
+    // Validate switch table targets.
+    for i in 0..proto.switches.len() {
+        let sw = proto.switches[i]
+        check_target(sw.default_pc, valid_pc, 0u32, "switch[$i].default_pc")?
+        if sw.keys.len() != sw.targets.len() {
+            return .Err("verify_proto: switch[$i] keys/targets length mismatch")
+        }
+        for j in 0..sw.targets.len() {
+            check_target(sw.targets[j], valid_pc, 0u32, "switch[$i].targets[$j]")?
+        }
+        if sw.is_int_dense {
+            for j in 0..sw.dense_targets.len() {
+                check_target(sw.dense_targets[j], valid_pc, 0u32, "switch[$i].dense_targets[$j]")?
+            }
+        }
+    }
+
+    // Pass 2: verify every instruction's operands and branch targets.
+    pc = 0
+    while pc < code_len {
+        let word = proto.code[pc]
+        let op = dec_op(word)
+        let pc32 = pc.to_u32()
+        match op {
+            OP_WIDE_CONST => {
+                let dst = enc_wide_reg_dst(word).to_u32()
+                let cidx = proto.code[pc + 1].to_u64()
+                check_reg(dst, max_regs, pc32, "wide_const.dst")?
+                if cidx >= proto.consts.len() {
+                    return .Err("verify_proto pc=$pc32: wide const idx $cidx out of bounds (${proto.consts.len()})")
+                }
+                pc += 2
+            }
+            OP_WIDE_JUMP => {
+                let cond = dec_a(word)
+                if cond > WIDE_JUMP_IF_NOT_NIL {
+                    return .Err("verify_proto pc=$pc32: invalid wide jump cond $cond")
+                }
+                if cond != WIDE_JUMP_UNCOND {
+                    let test_reg = enc_wide_ret_reg(word).to_u32()
+                    check_reg(test_reg, max_regs, pc32, "wide_jump.test_reg")?
+                }
+                let target = proto.code[pc + 1]
+                check_target(target, valid_pc, pc32, "wide_jump")?
+                pc += 2
+            }
+            OP_WIDE_REG => {
+                let inner_op = dec_a(word)
+                if !is_known_op(inner_op) || inner_op >= OP_WIDE_CONST && inner_op <= OP_WIDE_ARG {
+                    return .Err("verify_proto pc=$pc32: invalid inner opcode $inner_op in WIDE_REG")
+                }
+                let w1 = proto.code[pc + 1]
+                let w2 = proto.code[pc + 2]
+                let wa = dec_u16_hi(w1).to_u32()
+                let wb = dec_u16_lo(w1).to_u32()
+                let wc = dec_u16_lo(w2).to_u32()
+                verify_inner_op(proto, valid_pc, pc32, inner_op, wa, wb, wc, w2, w2.to_i32().to_i64(), true)?
+                pc += 3
+            }
+            OP_WIDE_ARG => {
+                let kind = dec_a(word)
+                let ret_reg = enc_wide_ret_reg(word).to_u32()
+                let w1 = proto.code[pc + 1]
+                let base_reg = dec_u16_hi(w1).to_u32()
+                let argc = dec_u16_lo(w1).to_u32()
+                match kind {
+                    WIDE_ARG_CALL => {
+                        check_reg(ret_reg, max_regs, pc32, "wide_call.ret")?
+                        check_reg_range(base_reg, argc + 1u32, max_regs, pc32, "wide_call")?
+                    }
+                    WIDE_ARG_TAIL_CALL => {
+                        check_reg_range(base_reg, argc + 1u32, max_regs, pc32, "wide_tail_call")?
+                    }
+                    WIDE_ARG_APPLY => {
+                        if argc < 1u32 {
+                            return .Err("verify_proto pc=$pc32: wide apply requires argc >= 1")
+                        }
+                        check_reg(ret_reg, max_regs, pc32, "wide_apply.ret")?
+                        check_reg_range(base_reg, argc + 1u32, max_regs, pc32, "wide_apply")?
+                    }
+                    WIDE_ARG_RECUR => {
+                        if ret_reg.to_u64() >= proto.arities.len() {
+                            return .Err("verify_proto pc=$pc32: wide recur arity idx $ret_reg out of bounds")
+                        }
+                        check_reg_range(base_reg, argc, max_regs, pc32, "wide_recur")?
+                    }
+                    WIDE_ARG_MAKE_VEC | WIDE_ARG_MAKE_SET | WIDE_ARG_MAKE_LIST => {
+                        check_reg(ret_reg, max_regs, pc32, "wide_coll.dst")?
+                        check_reg_range(base_reg, argc, max_regs, pc32, "wide_coll")?
+                    }
+                    WIDE_ARG_MAKE_MAP => {
+                        check_reg(ret_reg, max_regs, pc32, "wide_map.dst")?
+                        check_reg_range(base_reg, argc * 2u32, max_regs, pc32, "wide_map")?
+                    }
+                    _ => return .Err("verify_proto pc=$pc32: invalid wide arg kind $kind")
+                }
+                pc += 2
+            }
+            _ => {
+                verify_inner_op(
+                    proto,
+                    valid_pc,
+                    pc32,
+                    op,
+                    dec_a(word).to_u32(),
+                    dec_b(word).to_u32(),
+                    dec_c(word).to_u32(),
+                    dec_bx(word).to_u32(),
+                    dec_sbx(word).to_i64(),
+                    false
+                )?
+                pc += 1
+            }
+        }
+    }
+    .Ok(())
+}

@@ -1,0 +1,510 @@
+namespace jolt.vm.channel
+
+// CSP channels with exact Clojure core.async rendezvous & buffer semantics
+// and H5 atomic wait-generation claim checks so cancelled/interrupted waiters
+// never steal values.
+//
+// Per test/conformance/profile.edn and test/chez/unit.edn:2789:
+//   - closing a channel wakes waiting takers with nil
+//   - closing a channel wakes waiting buffered-full putters with false
+//   - a pending unbuffered rendezvous put stays parked until consumed, even after close!
+
+@derive(Copy, Eq, Show)
+pub enum BufferKind {
+    Unbuffered
+    Fixed(u32)
+    Dropping(u32)
+    Sliding(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChanWaiter {
+    pub fiber_slot: u32
+    pub fiber_id: u64
+    pub wait_gen: u64
+    pub val: jolt.vm.value.JVal
+    pub result_reg: u16
+    pub is_put: bool
+    pub is_alts: bool
+    pub alts_id: u64
+    pub alts_chan_val: jolt.vm.value.JVal
+}
+
+pub struct Channel {
+    pub alive: bool
+    pub marked: bool
+    pub id: u32
+    pub buf_kind: BufferKind
+    pub buf: Vec<jolt.vm.value.JVal>
+    pub buf_head: u64
+    pub closed: bool
+    pub takes: Vec<ChanWaiter>
+    pub takes_head: u64
+    pub puts: Vec<ChanWaiter>
+    pub puts_head: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChanWake {
+    pub fiber_slot: u32
+    pub fiber_id: u64
+    pub wait_gen: u64
+    pub val: jolt.vm.value.JVal
+    pub result_reg: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChanOpResult {
+    pub parked: bool
+    pub immediate: jolt.vm.value.JVal
+    pub has_wake: bool
+    pub wake: ChanWake
+}
+
+@derive(Copy, Eq, Show)
+pub struct AltsOp {
+    pub chan_id: u32
+    pub chan_val: jolt.vm.value.JVal
+    pub is_put: bool
+    pub val: jolt.vm.value.JVal
+}
+
+pub fn Channel.new(id: u32, buf_kind: BufferKind) -> Channel {
+    Channel {
+        alive: true
+        marked: false
+        id
+        buf_kind
+        buf: []
+        buf_head: 0
+        closed: false
+        takes: []
+        takes_head: 0
+        puts: []
+        puts_head: 0
+    }
+}
+
+pub fn buf_len(ch: Channel) -> u64 {
+    ch.buf.len() - ch.buf_head
+}
+
+priv fn compact_buf_if_needed(mut ch: Channel) {
+    if ch.buf_head == 0 {
+        return
+    }
+    if ch.buf_head >= ch.buf.len() {
+        ch.buf.clear()
+        ch.buf_head = 0
+        return
+    }
+    if ch.buf_head >= 16 && ch.buf_head * 2 >= ch.buf.len() {
+        let next: Vec<jolt.vm.value.JVal> = Vec.with_capacity(ch.buf.len() - ch.buf_head)
+        for i in ch.buf_head..ch.buf.len() {
+            next.push(ch.buf[i])
+        }
+        ch.buf = move next
+        ch.buf_head = 0
+    }
+}
+
+priv fn compact_takes_if_needed(mut ch: Channel) {
+    if ch.takes_head == 0 {
+        return
+    }
+    if ch.takes_head >= ch.takes.len() {
+        ch.takes.clear()
+        ch.takes_head = 0
+        return
+    }
+    if ch.takes_head >= 16 && ch.takes_head * 2 >= ch.takes.len() {
+        let next: Vec<ChanWaiter> = Vec.with_capacity(ch.takes.len() - ch.takes_head)
+        for i in ch.takes_head..ch.takes.len() {
+            next.push(ch.takes[i])
+        }
+        ch.takes = move next
+        ch.takes_head = 0
+    }
+}
+
+priv fn compact_puts_if_needed(mut ch: Channel) {
+    if ch.puts_head == 0 {
+        return
+    }
+    if ch.puts_head >= ch.puts.len() {
+        ch.puts.clear()
+        ch.puts_head = 0
+        return
+    }
+    if ch.puts_head >= 16 && ch.puts_head * 2 >= ch.puts.len() {
+        let next: Vec<ChanWaiter> = Vec.with_capacity(ch.puts.len() - ch.puts_head)
+        for i in ch.puts_head..ch.puts.len() {
+            next.push(ch.puts[i])
+        }
+        ch.puts = move next
+        ch.puts_head = 0
+    }
+}
+
+priv fn pop_buf_front(mut ch: Channel) -> jolt.vm.value.JVal {
+    let v = ch.buf[ch.buf_head]
+    ch.buf[ch.buf_head] = jolt.vm.value.JVal.nil()
+    ch.buf_head += 1
+    compact_buf_if_needed(mut ch)
+    v
+}
+
+priv fn empty_wake() -> ChanWake {
+    ChanWake {
+        fiber_slot: jolt.vm.value.NO_ID
+        fiber_id: 0
+        wait_gen: 0
+        val: jolt.vm.value.JVal.nil()
+        result_reg: 0
+    }
+}
+
+priv fn immediate_res(v: jolt.vm.value.JVal) -> ChanOpResult {
+    ChanOpResult {
+        parked: false
+        immediate: v
+        has_wake: false
+        wake: empty_wake()
+    }
+}
+
+priv fn wake_res(v: jolt.vm.value.JVal, w: ChanWake) -> ChanOpResult {
+    ChanOpResult {
+        parked: false
+        immediate: v
+        has_wake: true
+        wake: w
+    }
+}
+
+priv fn park_res() -> ChanOpResult {
+    ChanOpResult {
+        parked: true
+        immediate: jolt.vm.value.JVal.nil()
+        has_wake: false
+        wake: empty_wake()
+    }
+}
+
+priv fn make_alts_pair(mut heap: jolt.vm.heap.Heap, val: jolt.vm.value.JVal, chan_val: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    jolt.vm.ops.vec_from_slice(mut heap, [val, chan_val])
+}
+
+priv fn pop_live_taker(mut ch: Channel, mut fibers: Vec<jolt.vm.stack.Fiber>) -> Option<ChanWaiter> {
+    while ch.takes_head < ch.takes.len() {
+        let w = ch.takes[ch.takes_head]
+        ch.takes[ch.takes_head].val = jolt.vm.value.JVal.nil()
+        ch.takes[ch.takes_head].alts_chan_val = jolt.vm.value.JVal.nil()
+        ch.takes_head += 1
+        let su = w.fiber_slot.to_u64()
+        if su < fibers.len()
+            && fibers[su].alive
+            && fibers[su].id == w.fiber_id
+            && fibers[su].wait_gen == w.wait_gen
+            && !fibers[su].wait_claimed
+            && (fibers[su].state is .Parked)
+        {
+            fibers[su].wait_claimed = true
+            fibers[su].parked_chan_id = jolt.vm.value.NO_ID
+            fibers[su].has_deadline = false
+            compact_takes_if_needed(mut ch)
+            return .Some(w)
+        }
+    }
+    compact_takes_if_needed(mut ch)
+    .None
+}
+
+priv fn pop_live_putter(mut ch: Channel, mut fibers: Vec<jolt.vm.stack.Fiber>) -> Option<ChanWaiter> {
+    while ch.puts_head < ch.puts.len() {
+        let w = ch.puts[ch.puts_head]
+        ch.puts[ch.puts_head].val = jolt.vm.value.JVal.nil()
+        ch.puts[ch.puts_head].alts_chan_val = jolt.vm.value.JVal.nil()
+        ch.puts_head += 1
+        let su = w.fiber_slot.to_u64()
+        if su < fibers.len()
+            && fibers[su].alive
+            && fibers[su].id == w.fiber_id
+            && fibers[su].wait_gen == w.wait_gen
+            && !fibers[su].wait_claimed
+            && (fibers[su].state is .Parked)
+        {
+            fibers[su].wait_claimed = true
+            fibers[su].parked_chan_id = jolt.vm.value.NO_ID
+            fibers[su].has_deadline = false
+            compact_puts_if_needed(mut ch)
+            return .Some(w)
+        }
+    }
+    compact_puts_if_needed(mut ch)
+    .None
+}
+
+pub fn chan_put(
+    mut ch: Channel,
+    mut fibers: Vec<jolt.vm.stack.Fiber>,
+    mut heap: jolt.vm.heap.Heap,
+    val: jolt.vm.value.JVal,
+    blocking: bool,
+    waiter: ChanWaiter
+) -> Result<ChanOpResult, str> {
+    if val.is_nil() {
+        return .Err("Can't put nil on channel")
+    }
+    if ch.closed {
+        return .Ok(immediate_res(jolt.vm.value.JVal.false_val()))
+    }
+    // Check live waiting taker first.
+    if pop_live_taker(mut ch, mut fibers) is .Some(tw) {
+        let delivered = if tw.is_alts {
+            make_alts_pair(mut heap, val, tw.alts_chan_val)
+        } else {
+            val
+        }
+        return .Ok(wake_res(
+            jolt.vm.value.JVal.true_val(),
+            ChanWake {
+                fiber_slot: tw.fiber_slot
+                fiber_id: tw.fiber_id
+                wait_gen: tw.wait_gen
+                val: delivered
+                result_reg: tw.result_reg
+            }
+        ))
+    }
+    match ch.buf_kind {
+        .Unbuffered => {
+            if blocking {
+                ch.puts.push(waiter)
+                .Ok(park_res())
+            } else {
+                .Ok(immediate_res(jolt.vm.value.JVal.false_val()))
+            }
+        }
+        .Fixed(cap) => {
+            if buf_len(ch) < cap.to_u64() {
+                ch.buf.push(val)
+                .Ok(immediate_res(jolt.vm.value.JVal.true_val()))
+            } else if blocking {
+                ch.puts.push(waiter)
+                .Ok(park_res())
+            } else {
+                .Ok(immediate_res(jolt.vm.value.JVal.false_val()))
+            }
+        }
+        .Dropping(cap) => {
+            if buf_len(ch) < cap.to_u64() {
+                ch.buf.push(val)
+            }
+            .Ok(immediate_res(jolt.vm.value.JVal.true_val()))
+        }
+        .Sliding(cap) => {
+            if cap > 0u32 {
+                if buf_len(ch) >= cap.to_u64() {
+                    let _ = pop_buf_front(mut ch)
+                }
+                ch.buf.push(val)
+            }
+            .Ok(immediate_res(jolt.vm.value.JVal.true_val()))
+        }
+    }
+}
+
+pub fn chan_take(
+    mut ch: Channel,
+    mut fibers: Vec<jolt.vm.stack.Fiber>,
+    mut heap: jolt.vm.heap.Heap,
+    blocking: bool,
+    waiter: ChanWaiter
+) -> ChanOpResult {
+    // 1. Buffer first (if non-empty, pop and wake a live parked putter if any).
+    if buf_len(ch) > 0 {
+        let out = pop_buf_front(mut ch)
+        if pop_live_putter(mut ch, mut fibers) is .Some(pw) {
+            ch.buf.push(pw.val)
+            let p_res = if pw.is_alts {
+                make_alts_pair(mut heap, jolt.vm.value.JVal.true_val(), pw.alts_chan_val)
+            } else {
+                jolt.vm.value.JVal.true_val()
+            }
+            return wake_res(
+                out,
+                ChanWake {
+                    fiber_slot: pw.fiber_slot
+                    fiber_id: pw.fiber_id
+                    wait_gen: pw.wait_gen
+                    val: p_res
+                    result_reg: pw.result_reg
+                }
+            )
+        }
+        return immediate_res(out)
+    }
+
+    // 2. Pending putter EVEN IF closed (pending unbuffered rendezvous put stays
+    // parked until consumed, per profile.edn and test/chez/unit.edn:2789).
+    if pop_live_putter(mut ch, mut fibers) is .Some(pw) {
+        let p_res = if pw.is_alts {
+            make_alts_pair(mut heap, jolt.vm.value.JVal.true_val(), pw.alts_chan_val)
+        } else {
+            jolt.vm.value.JVal.true_val()
+        }
+        return wake_res(
+            pw.val,
+            ChanWake {
+                fiber_slot: pw.fiber_slot
+                fiber_id: pw.fiber_id
+                wait_gen: pw.wait_gen
+                val: p_res
+                result_reg: pw.result_reg
+            }
+        )
+    }
+
+    // 3. Closed and drained -> nil immediately.
+    if ch.closed {
+        return immediate_res(jolt.vm.value.JVal.nil())
+    }
+
+    // 4. Empty open channel.
+    if blocking {
+        ch.takes.push(waiter)
+        park_res()
+    } else {
+        immediate_res(jolt.vm.value.JVal.nil())
+    }
+}
+
+pub fn chan_close(
+    mut ch: Channel,
+    mut fibers: Vec<jolt.vm.stack.Fiber>,
+    mut heap: jolt.vm.heap.Heap
+) -> Vec<ChanWake> {
+    let wakes: Vec<ChanWake> = []
+    if ch.closed {
+        return move wakes
+    }
+    ch.closed = true
+    let nil_v = jolt.vm.value.JVal.nil()
+    let false_v = jolt.vm.value.JVal.false_val()
+
+    // Always wake all live waiting takers with nil.
+    loop {
+        match pop_live_taker(mut ch, mut fibers) {
+            .Some(tw) => {
+                let delivered = if tw.is_alts {
+                    make_alts_pair(mut heap, nil_v, tw.alts_chan_val)
+                } else {
+                    nil_v
+                }
+                wakes.push(ChanWake {
+                    fiber_slot: tw.fiber_slot
+                    fiber_id: tw.fiber_id
+                    wait_gen: tw.wait_gen
+                    val: delivered
+                    result_reg: tw.result_reg
+                })
+            }
+            .None => break
+        }
+    }
+
+    // Buffered-full putters wake with false on close; unbuffered rendezvous
+    // putters MUST stay parked until consumed (test/chez/unit.edn:2789).
+    if !(ch.buf_kind is .Unbuffered) {
+        loop {
+            match pop_live_putter(mut ch, mut fibers) {
+                .Some(pw) => {
+                    let delivered = if pw.is_alts {
+                        make_alts_pair(mut heap, false_v, pw.alts_chan_val)
+                    } else {
+                        false_v
+                    }
+                    wakes.push(ChanWake {
+                        fiber_slot: pw.fiber_slot
+                        fiber_id: pw.fiber_id
+                        wait_gen: pw.wait_gen
+                        val: delivered
+                        result_reg: pw.result_reg
+                    })
+                }
+                .None => break
+            }
+        }
+    }
+    move wakes
+}
+
+pub fn clear_dead_channel(mut ch: Channel) {
+    ch.alive = false
+    ch.marked = false
+    ch.buf.clear()
+    ch.buf_head = 0
+    ch.takes.clear()
+    ch.takes_head = 0
+    ch.puts.clear()
+    ch.puts_head = 0
+    ch.closed = true
+}
+
+pub fn alts_try_nonblocking(
+    mut channels: Vec<Channel>,
+    mut fibers: Vec<jolt.vm.stack.Fiber>,
+    mut heap: jolt.vm.heap.Heap,
+    ops: [AltsOp]
+) -> Result<Option<(jolt.vm.value.JVal, Option<ChanWake>)>, str> {
+    let dummy = ChanWaiter {
+        fiber_slot: jolt.vm.value.NO_ID
+        fiber_id: 0
+        wait_gen: 0
+        val: jolt.vm.value.JVal.nil()
+        result_reg: 0
+        is_put: false
+        is_alts: false
+        alts_id: 0
+        alts_chan_val: jolt.vm.value.JVal.nil()
+    }
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let cu = op.chan_id.to_u64()
+        if cu >= channels.len() || !channels[cu].alive {
+            return .Err("invalid channel id ${op.chan_id}")
+        }
+        if op.is_put {
+            if op.val.is_nil() {
+                return .Err("Can't put nil on channel")
+            }
+            if channels[cu].closed {
+                let pair = make_alts_pair(mut heap, jolt.vm.value.JVal.false_val(), op.chan_val)
+                return .Ok(.Some((pair, .None)))
+            }
+            let can_put = match channels[cu].buf_kind {
+                .Unbuffered => channels[cu].takes_head < channels[cu].takes.len()
+                .Fixed(cap) => buf_len(channels[cu]) < cap.to_u64() || channels[cu].takes_head < channels[cu].takes.len()
+                .Dropping(_) | .Sliding(_) => true
+            }
+            if can_put {
+                let res = chan_put(mut channels[cu], mut fibers, mut heap, op.val, false, dummy)?
+                let pair = make_alts_pair(mut heap, res.immediate, op.chan_val)
+                let wake_opt: Option<ChanWake> = if res.has_wake { .Some(res.wake) } else { .None }
+                return .Ok(.Some((pair, wake_opt)))
+            }
+        } else {
+            let can_take = buf_len(channels[cu]) > 0
+                || channels[cu].puts_head < channels[cu].puts.len()
+                || channels[cu].closed
+            if can_take {
+                let res = chan_take(mut channels[cu], mut fibers, mut heap, false, dummy)
+                let pair = make_alts_pair(mut heap, res.immediate, op.chan_val)
+                let wake_opt: Option<ChanWake> = if res.has_wake { .Some(res.wake) } else { .None }
+                return .Ok(.Some((pair, wake_opt)))
+            }
+        }
+    }
+    .Ok(.None)
+}
