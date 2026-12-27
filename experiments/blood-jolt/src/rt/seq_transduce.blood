@@ -1264,7 +1264,16 @@ pub fn dispatch_seq_host(
         let ks = seq_items_pure(vm.heap, args[1])
         let sentinel = jolt.vm.value.JVal.not_found()
         for k in ks {
-            let v = jolt.vm.ops.coll_get(vm.heap, args[0], k, sentinel)
+            let v = if is_record_val(vm.heap, args[0]) {
+                let pairs = record_to_entries(mut vm.heap, vm.env, args[0])
+                let found = sentinel
+                for p in pairs {
+                    if jolt.vm.ops.equiv(vm.heap, p.0, k) { found = p.1; break }
+                }
+                found
+            } else {
+                jolt.vm.ops.coll_get(vm.heap, args[0], k, sentinel)
+            }
             if v.word != sentinel.word {
                 out = jolt.vm.ops.map_assoc(mut vm.heap, out, k, v).ok() ?? out
             }
@@ -1277,7 +1286,11 @@ pub fn dispatch_seq_host(
         for m in args {
             if m.is_nil() { continue }
             if acc.is_nil() { acc = vm.heap.empty_map_val }
-            let pairs = jolt.vm.ops.map_entries_raw(vm.heap, m)
+            let pairs = if is_record_val(vm.heap, m) {
+                record_to_entries(mut vm.heap, vm.env, m)
+            } else {
+                jolt.vm.ops.map_entries_raw(vm.heap, m)
+            }
             for p in pairs {
                 acc = jolt.vm.ops.map_assoc(mut vm.heap, acc, p.0, p.1).ok() ?? acc
             }
@@ -1519,20 +1532,59 @@ pub fn dispatch_seq_host(
     .None
 }
 
-priv fn assoc_in_rec(mut vm: jolt.vm.eval.Vm, m: jolt.vm.value.JVal, ks: [jolt.vm.value.JVal], idx: u64, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
-    let k = ks[idx]
-    if idx + 1 >= ks.len() {
-        return match jolt.vm.ops.coll_assoc(mut vm.heap, m, k, val) {
-            .Ok(nv) => .Ok(nv)
-            .Err(msg) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg))
+priv fn assoc_one_with_record(mut vm: jolt.vm.eval.Vm, acc: jolt.vm.value.JVal, k: jolt.vm.value.JVal, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if is_record_val(vm.heap, acc) {
+        let u = acc.as_obj_id().to_u64()
+        let (tid, fvals, ext_map, meta) = match vm.heap.objs[u].obj {
+            .RecordInstance { type_id, fields, ext_map, meta } => {
+                let cf: Vec<jolt.vm.value.JVal> = []
+                Vec.append_copy(mut cf, fields)
+                (type_id, move cf, ext_map, meta)
+            }
+            _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "invalid record"))
+        }
+        let fi_opt: Option<u16> = if k.is_keyword() {
+            jolt.vm.var_ns.find_field_idx(vm.env, tid, k.as_keyword_id())
+        } else { .None }
+        return match fi_opt {
+            .Some(fi) => {
+                fvals[fi.to_u64()] = v
+                .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
+                    type_id: tid, fields: move fvals, ext_map, meta
+                }))
+            }
+            .None => {
+                let base_ext = if ext_map.is_nil() { vm.heap.empty_map_val } else { ext_map }
+                let next_ext = jolt.vm.ops.map_assoc(mut vm.heap, base_ext, k, v).ok() ?? base_ext
+                .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
+                    type_id: tid, fields: move fvals, ext_map: next_ext, meta
+                }))
+            }
         }
     }
-    let child = jolt.vm.ops.coll_get(vm.heap, m, k, jolt.vm.value.JVal.nil())
-    let updated_child = assoc_in_rec(mut vm, child, ks, idx + 1, val)?
-    match jolt.vm.ops.coll_assoc(mut vm.heap, m, k, updated_child) {
+    match jolt.vm.ops.coll_assoc(mut vm.heap, acc, k, v) {
         .Ok(nv) => .Ok(nv)
         .Err(msg) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg))
     }
+}
+
+priv fn assoc_in_rec(mut vm: jolt.vm.eval.Vm, m: jolt.vm.value.JVal, ks: [jolt.vm.value.JVal], idx: u64, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let k = ks[idx]
+    if idx + 1 >= ks.len() {
+        return assoc_one_with_record(mut vm, m, k, val)
+    }
+    let child = if is_record_val(vm.heap, m) {
+        let pairs = record_to_entries(mut vm.heap, vm.env, m)
+        let found = jolt.vm.value.JVal.nil()
+        for p in pairs {
+            if jolt.vm.ops.equiv(vm.heap, p.0, k) { found = p.1; break }
+        }
+        found
+    } else {
+        jolt.vm.ops.coll_get(vm.heap, m, k, jolt.vm.value.JVal.nil())
+    }
+    let updated_child = assoc_in_rec(mut vm, child, ks, idx + 1, val)?
+    assoc_one_with_record(mut vm, m, k, updated_child)
 }
 
 priv fn flatten_into(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, x: jolt.vm.value.JVal, mut out: Vec<jolt.vm.value.JVal>) {
@@ -3022,6 +3074,82 @@ priv fn build_folds_and_preds(
     pb_dl2.emit_call_host(3u16, list_from_vec_hid, 1u8)
     pb_dl2.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
     let _ = bind_var(mut vm, "clojure.core", "drop-last", make_proto_closure(mut vm, pb_dl2.finish(mut vm)))
+
+    // run!(proc, coll): applies proc to each item for side effects, stops on Reduced, returns nil.
+    let pb_run_rf = ProtoBuilder.new("run!-rf", "clojure.core", 5u16)
+    pb_run_rf.add_upval(true, 0u16) // proc
+    pb_run_rf.add_arity(2u16, false) // r0=acc, r1=x
+    pb_run_rf.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_run_rf.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_run_rf.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8)
+    pb_run_rf.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    let run_rf_pid = pb_run_rf.finish(mut vm)
+
+    let pb_run = ProtoBuilder.new("run!", "clojure.core", 8u16)
+    pb_run.add_arity(2u16, false) // r0=proc, r1=coll
+    pb_run.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, run_rf_pid.to_u16()) // captures r0
+    pb_run.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, reduce_vid.to_u16())
+    pb_run.emit_load_const(4u8, jolt.vm.value.JVal.nil())
+    pb_run.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_run.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 3u8)
+    pb_run.emit_load_const(2u8, jolt.vm.value.JVal.nil())
+    pb_run.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    let _ = bind_var(mut vm, "clojure.core", "run!", make_proto_closure(mut vm, pb_run.finish(mut vm)))
+
+    // seq-to-map-for-destructuring(s): Clojure 1.11+ kwarg/seq map destructuring helper.
+    let assoc_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "assoc")
+    let merge_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "merge")
+    let pb_s2m = ProtoBuilder.new("seq-to-map-for-destructuring", "clojure.core", 12u16)
+    pb_s2m.add_arity(1u16, false) // r0=s
+    pb_s2m.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8) // r1 = seq(s)
+    let js2m_nonempty = pb_s2m.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 1u8)
+    pb_s2m.emit_load_const(2u8, vm.heap.empty_map_val)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    pb_s2m.patch_jump(js2m_nonempty, pb_s2m.pc())
+    pb_s2m.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, next_vid.to_u16())
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8) // r2 = next(r1)
+    let js2m_multi = pb_s2m.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 2u8)
+    // Single element: return (first r1) directly.
+    pb_s2m.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, first_vid.to_u16())
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    pb_s2m.patch_jump(js2m_multi, pb_s2m.pc())
+    pb_s2m.emit_load_const(3u8, vm.heap.empty_map_val) // r3 = acc map
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8) // r4 = cur seq
+    let js2m_lp = pb_s2m.pc()
+    let js2m_done = pb_s2m.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 4u8)
+    pb_s2m.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, next_vid.to_u16())
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 6u8, 1u8) // r5 = next(r4)
+    let js2m_pair = pb_s2m.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 5u8)
+    // Odd trailing element: merge (first r4) into acc (supports trailing kwargs map).
+    pb_s2m.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, first_vid.to_u16())
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_CALL, 8u8, 6u8, 1u8)
+    pb_s2m.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, merge_vid.to_u16())
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 3u8, 0u8)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 6u8, 2u8)
+    pb_s2m.patch_jump(js2m_pair, pb_s2m.pc())
+    pb_s2m.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, first_vid.to_u16())
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_CALL, 9u8, 6u8, 1u8) // r9 = k
+    pb_s2m.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, first_vid.to_u16())
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_CALL, 10u8, 6u8, 1u8) // r10 = v
+    pb_s2m.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 7u8, assoc_vid.to_u16())
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 3u8, 0u8)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 7u8, 3u8) // r3 = assoc(r3, r9, r10)
+    pb_s2m.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, next_vid.to_u16())
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 6u8, 1u8) // r4 = next(r5)
+    pb_s2m.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, js2m_lp)
+    pb_s2m.patch_jump(js2m_done, pb_s2m.pc())
+    pb_s2m.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    let _ = bind_var(mut vm, "clojure.core", "seq-to-map-for-destructuring", make_proto_closure(mut vm, pb_s2m.finish(mut vm)))
 
     // Bind placeholder vars `map`, `filter` later in build_lazy_and_xforms!
     let _ = map_vid
@@ -4756,7 +4884,7 @@ priv fn build_more_seq_xforms(
     let _ = bind_var(mut vm, "clojure.core", "split-with", make_proto_closure(mut vm, pb_sw.finish(mut vm)))
 
     // 12. interleave(c1, c2) & variadic
-    let pb_il = ProtoBuilder.new("interleave", "clojure.core", 12u16)
+    let pb_il = ProtoBuilder.new("interleave", "clojure.core", 13u16)
     pb_il.add_arity(0u16, false)
     pb_il.emit_load_const(0u8, vm.heap.empty_list_val)
     pb_il.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
@@ -4785,16 +4913,28 @@ priv fn build_more_seq_xforms(
     pb_il.emit_load_const(4u8, vm.heap.empty_vec_val) // out
     pb_il.emit_abc(jolt.vm.bytecode.OP_COUNT, 5u8, 3u8, 0u8) // n colls
     let jil_o = pb_il.pc()
-    pb_il.emit_load_const(6u8, vm.heap.empty_vec_val) // next seqs
+    // Phase 1: check every collection has a non-nil seq before emitting any item in this round.
+    pb_il.emit_load_const(6u8, vm.heap.empty_vec_val) // cur seqs
     pb_il.emit_load_fixnum(7u8, 0i16) // i = 0
-    let jil_i = pb_il.pc()
+    let jil_i1 = pb_il.pc()
     pb_il.emit_abc(jolt.vm.bytecode.OP_LT, 8u8, 7u8, 5u8)
-    let jil_id = pb_il.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 8u8)
+    let jil_i1d = pb_il.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 8u8)
     pb_il.emit_abc(jolt.vm.bytecode.OP_NTH, 8u8, 3u8, 7u8)
     pb_il.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 9u8, seq_vid.to_u16())
     pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 8u8, 0u8)
     pb_il.emit_abc(jolt.vm.bytecode.OP_CALL, 8u8, 9u8, 1u8)
     let jil_end = pb_il.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 8u8)
+    pb_il.emit_abc(jolt.vm.bytecode.OP_CONJ, 6u8, 6u8, 8u8)
+    pb_il.emit_abc(jolt.vm.bytecode.OP_INC, 7u8, 7u8, 0u8)
+    pb_il.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jil_i1)
+    pb_il.patch_jump(jil_i1d, pb_il.pc())
+    // Phase 2: all seqs are non-nil; emit first of each and advance to next.
+    pb_il.emit_load_const(11u8, vm.heap.empty_vec_val) // next seqs
+    pb_il.emit_load_fixnum(7u8, 0i16) // i = 0
+    let jil_i2 = pb_il.pc()
+    pb_il.emit_abc(jolt.vm.bytecode.OP_LT, 8u8, 7u8, 5u8)
+    let jil_i2d = pb_il.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 8u8)
+    pb_il.emit_abc(jolt.vm.bytecode.OP_NTH, 8u8, 6u8, 7u8)
     pb_il.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 9u8, first_vid.to_u16())
     pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 8u8, 0u8)
     pb_il.emit_abc(jolt.vm.bytecode.OP_CALL, 9u8, 9u8, 1u8)
@@ -4802,11 +4942,11 @@ priv fn build_more_seq_xforms(
     pb_il.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 9u8, next_vid.to_u16())
     pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 8u8, 0u8)
     pb_il.emit_abc(jolt.vm.bytecode.OP_CALL, 9u8, 9u8, 1u8)
-    pb_il.emit_abc(jolt.vm.bytecode.OP_CONJ, 6u8, 6u8, 9u8)
+    pb_il.emit_abc(jolt.vm.bytecode.OP_CONJ, 11u8, 11u8, 9u8)
     pb_il.emit_abc(jolt.vm.bytecode.OP_INC, 7u8, 7u8, 0u8)
-    pb_il.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jil_i)
-    pb_il.patch_jump(jil_id, pb_il.pc())
-    pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 6u8, 0u8)
+    pb_il.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jil_i2)
+    pb_il.patch_jump(jil_i2d, pb_il.pc())
+    pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 11u8, 0u8)
     pb_il.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jil_o)
     pb_il.patch_jump(jil_end, pb_il.pc())
     pb_il.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 4u8, 0u8)

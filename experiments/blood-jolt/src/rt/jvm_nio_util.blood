@@ -530,6 +530,24 @@ pub fn jval_to_display_str(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
         if kind == JVM_KIND_STRING_WRITER && u < store.string_writers.len() {
             return store.string_writers[u].clone()
         }
+        if kind == JVM_KIND_ATOMIC_LONG && u < store.atomic_longs.len() {
+            let n = store.atomic_longs[u]
+            return "$n"
+        }
+        if kind == JVM_KIND_ATOMIC_INT && u < store.atomic_ints.len() {
+            let n = store.atomic_ints[u]
+            return "$n"
+        }
+        if kind == JVM_KIND_ATOMIC_BOOL && u < store.atomic_bools.len() {
+            return if store.atomic_bools[u] { "true" } else { "false" }
+        }
+        if kind == JVM_KIND_ATOMIC_REF && u < store.atomic_refs.len() {
+            let inner = store.atomic_refs[u]
+            if inner.word == v.word {
+                return "#<AtomicReference self>"
+            }
+            return jval_to_display_str(heap, store, inner)
+        }
     }
     "#object"
 }

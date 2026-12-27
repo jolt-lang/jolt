@@ -2753,6 +2753,27 @@ pub fn hasheq(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
     h
 }
 
+priv fn cmp_ns_name(ans: Option<str>, aname: str, bns: Option<str>, bname: str) -> i32 {
+    match (ans, bns) {
+        (.None, .Some(_)) => -1
+        (.Some(_), .None) => 1
+        (.None, .None) => match std.text.cmp(aname, bname) {
+            .Less => -1
+            .Equal => 0
+            .Greater => 1
+        }
+        (.Some(sa), .Some(sb)) => match std.text.cmp(sa, sb) {
+            .Less => -1
+            .Greater => 1
+            .Equal => match std.text.cmp(aname, bname) {
+                .Less => -1
+                .Equal => 0
+                .Greater => 1
+            }
+        }
+    }
+}
+
 pub fn compare_vals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<i32, str> {
     if a.is_nil() && b.is_nil() {
         return .Ok(0)
@@ -2788,26 +2809,18 @@ pub fn compare_vals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.v
         if ka == kb {
             return .Ok(0)
         }
-        let na: view str = heap.intern.keywords.entries[ka].full
-        let nb: view str = heap.intern.keywords.entries[kb].full
-        return match std.text.cmp(na, nb) {
-            .Less => .Ok(-1)
-            .Equal => .Ok(0)
-            .Greater => .Ok(1)
-        }
+        let ea = heap.intern.keywords.entries[ka]
+        let eb = heap.intern.keywords.entries[kb]
+        return .Ok(cmp_ns_name(ea.ns, ea.name, eb.ns, eb.name))
     }
     match (is_symbol_obj(heap, a), is_symbol_obj(heap, b)) {
         (.Some(sa), .Some(sb)) => {
             if sa == sb {
                 return .Ok(0)
             }
-            let na: view str = heap.intern.sym_spellings.entries[sa.to_u64()].full
-            let nb: view str = heap.intern.sym_spellings.entries[sb.to_u64()].full
-            return match std.text.cmp(na, nb) {
-                .Less => .Ok(-1)
-                .Equal => .Ok(0)
-                .Greater => .Ok(1)
-            }
+            let ea = heap.intern.sym_spellings.entries[sa.to_u64()]
+            let eb = heap.intern.sym_spellings.entries[sb.to_u64()]
+            return .Ok(cmp_ns_name(ea.ns, ea.name, eb.ns, eb.name))
         }
         _ => ()
     }
@@ -3063,12 +3076,50 @@ pub fn vec_empty(heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
     heap.empty_vec_val
 }
 
-pub fn vec_from_slice(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+pub fn vec_from_slice_with_meta(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal], meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if items.is_empty() {
+        if meta.is_nil() {
+            return heap.empty_vec_val
+        }
+        return jolt.vm.heap.alloc_obj(mut heap, .Vector {
+            count: 0u32
+            shift: 5u8
+            root: jolt.vm.value.NO_ID
+            tail: []
+            meta
+            hash_cache: 0
+            has_hash: false
+        })
+    }
+    if items.len() <= 32 {
+        let tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+        for item in items {
+            tail.push(item)
+        }
+        return jolt.vm.heap.alloc_obj(mut heap, .Vector {
+            count: items.len().to_u32()
+            shift: 5u8
+            root: jolt.vm.value.NO_ID
+            tail: move tail
+            meta
+            hash_cache: 0
+            has_hash: false
+        })
+    }
     let tv = vec_transient(mut heap, heap.empty_vec_val)
     for item in items {
         let _ = tvec_conj(mut heap, tv, item)
     }
-    tvec_persistent(mut heap, tv).ok() ?? heap.empty_vec_val
+    let v = tvec_persistent(mut heap, tv).ok() ?? heap.empty_vec_val
+    if meta.is_nil() {
+        v
+    } else {
+        coll_with_meta(mut heap, v, meta).ok() ?? v
+    }
+}
+
+pub fn vec_from_slice(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    vec_from_slice_with_meta(mut heap, items, jolt.vm.value.JVal.nil())
 }
 
 pub fn vec_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
@@ -4067,12 +4118,79 @@ pub fn map_empty(heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
     heap.empty_map_val
 }
 
-pub fn map_from_pairs(mut heap: jolt.vm.heap.Heap, pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal)]) -> jolt.vm.value.JVal {
-    let m = heap.empty_map_val
-    for pair in pairs {
-        m = map_assoc(mut heap, m, pair.0, pair.1).ok() ?? m
+pub fn map_from_pairs_with_meta(mut heap: jolt.vm.heap.Heap, pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal)], meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if pairs.is_empty() {
+        if meta.is_nil() {
+            return heap.empty_map_val
+        }
+        return jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
+            keys: []
+            vals: []
+            meta
+            hash_cache: 0
+            has_hash: false
+        })
     }
-    m
+    if pairs.len() <= jolt.vm.heap.ARRAY_MAP_THRESHOLD {
+        let keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
+        let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
+        for pair in pairs {
+            let found: Option<u64> = .None
+            for j in 0..keys.len() {
+                if key_matches(heap, keys[j], pair.0) {
+                    found = .Some(j)
+                    break
+                }
+            }
+            if found is .Some(j) {
+                vals[j] = pair.1
+            } else {
+                keys.push(pair.0)
+                vals.push(pair.1)
+            }
+        }
+        return jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
+            keys: move keys
+            vals: move vals
+            meta
+            hash_cache: 0
+            has_hash: false
+        })
+    }
+    let root: u32 = jolt.vm.value.NO_ID
+    let count: u32 = 0
+    let has_null = false
+    let null_val = jolt.vm.value.JVal.nil()
+    let edit_id = jolt.vm.heap.next_edit(mut heap)
+    for pair in pairs {
+        if pair.0.is_nil() {
+            if !has_null {
+                count += 1u32
+            }
+            has_null = true
+            null_val = pair.1
+        } else {
+            let h = hamt_key_hash(heap, pair.0)
+            let (nr, added, _) = hamt_assoc(mut heap, edit_id, root, 0u32, h, pair.0, pair.1)
+            root = nr
+            if added {
+                count += 1u32
+            }
+        }
+    }
+    jolt.vm.heap.alloc_obj(mut heap, .HashMap {
+        count
+        root
+        has_null
+        null_val
+        meta
+        hash_cache: 0
+        has_hash: false
+    })
+}
+
+pub fn map_from_pairs(mut heap: jolt.vm.heap.Heap, pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal)]) -> jolt.vm.value.JVal {
+    map_from_pairs_with_meta(mut heap, pairs, jolt.vm.value.JVal.nil())
 }
 
 pub fn hash_map_from_pairs(mut heap: jolt.vm.heap.Heap, pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal)]) -> jolt.vm.value.JVal {
@@ -4691,12 +4809,20 @@ pub fn set_empty(heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
     heap.empty_set_val
 }
 
-pub fn set_from_slice(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
-    let s = heap.empty_set_val
-    for item in items {
-        s = set_conj(mut heap, s, item).ok() ?? s
+pub fn set_from_slice_with_meta(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal], meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if items.is_empty() && meta.is_nil() {
+        return heap.empty_set_val
     }
-    s
+    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(items.len())
+    for item in items {
+        pairs.push((item, item))
+    }
+    let mv = map_from_pairs(mut heap, pairs)
+    jolt.vm.heap.alloc_obj(mut heap, .HashSet { map_val: mv, meta })
+}
+
+pub fn set_from_slice(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    set_from_slice_with_meta(mut heap, items, jolt.vm.value.JVal.nil())
 }
 
 pub fn set_count(heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> u32 {
@@ -4963,14 +5089,35 @@ pub fn list_cons(mut heap: jolt.vm.heap.Heap, head: jolt.vm.value.JVal, tail: jo
     })
 }
 
-pub fn list_from_slice(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+pub fn list_from_slice_with_meta(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal], meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if items.is_empty() {
+        if meta.is_nil() {
+            return heap.empty_list_val
+        }
+        return jolt.vm.heap.alloc_obj(mut heap, .EmptyList { meta })
+    }
     let cur = heap.empty_list_val
+    let nil_v = jolt.vm.value.JVal.nil()
+    let cnt: u32 = 0u32
     let i = items.len()
     while i > 0 {
         i -= 1
-        cur = list_cons(mut heap, items[i], cur)
+        cnt += 1u32
+        let cell_meta = if i == 0 { meta } else { nil_v }
+        cur = jolt.vm.heap.alloc_obj(mut heap, .List {
+            first: items[i]
+            rest: cur
+            count: cnt
+            meta: cell_meta
+            hash_cache: 0
+            has_hash: false
+        })
     }
     cur
+}
+
+pub fn list_from_slice(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    list_from_slice_with_meta(mut heap, items, jolt.vm.value.JVal.nil())
 }
 
 pub fn queue_empty(mut heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
@@ -5126,6 +5273,10 @@ pub fn coll_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
             .TransientSet { tmap_val, persisted } => return if persisted { acc } else { acc + map_count(heap, tmap_val) }
             .SortedSet { smap_val, .. } => return acc + map_count(heap, smap_val)
             .Queue { count, .. } => return acc + count
+            .RecordInstance { fields, ext_map, .. } => {
+                let ext_cnt: u32 = if ext_map.is_nil() { 0u32 } else { map_count(heap, ext_map) }
+                return acc + fields.len().to_u32() + ext_cnt
+            }
             .Cons { more, .. } => {
                 acc += 1u32
                 cur = more

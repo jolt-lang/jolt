@@ -1404,3 +1404,153 @@ test "jolt_rt_core_babashka_fs_and_jvm_dispatch" {
     jolt.vm.heap.pop_roots(mut vm.heap, saved)
     expect_str(vm, core(mut vm, mut rt, "aget", [oa, fx(1)]), "mid")
 }
+
+test "jolt_phase4a_compare_kw_sym_ordering" {
+    let (vm, rt) = boot_vm()
+    let k_z = kw(mut vm, "z")
+    let k_a = kw(mut vm, "a")
+    let k_ab = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("a"), "b")
+    let k_ac = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("a"), "c")
+    let k_ba = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("b"), "a")
+    let c1 = jolt.vm.ops.as_i64_exact(vm.heap, core(mut vm, mut rt, "compare", [k_z, k_ab])) ?? 0
+    let c2 = jolt.vm.ops.as_i64_exact(vm.heap, core(mut vm, mut rt, "compare", [k_ab, k_ac])) ?? 0
+    let c3 = jolt.vm.ops.as_i64_exact(vm.heap, core(mut vm, mut rt, "compare", [k_ab, k_ba])) ?? 0
+    assert c1 < 0
+    assert c2 < 0
+    assert c3 < 0
+
+    let s_z = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "z")
+    let s_ab = jolt.vm.heap.alloc_symbol(mut vm.heap, .Some("a"), "b")
+    let c4 = jolt.vm.ops.as_i64_exact(vm.heap, core(mut vm, mut rt, "compare", [s_z, s_ab])) ?? 0
+    assert c4 < 0
+
+    let unsorted = vec_of(mut vm, [k_ab, k_z, k_a, k_ba])
+    let sorted_seq = core(mut vm, mut rt, "sort", [unsorted])
+    let sorted = core(mut vm, mut rt, "vec", [sorted_seq])
+    let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, sorted)
+    assert items.len() == 4
+    assert items[0].word == k_a.word
+    assert items[1].word == k_z.word
+    assert items[2].word == k_ab.word
+    assert items[3].word == k_ba.word
+}
+
+test "jolt_phase4a_interleave_unequal_lengths" {
+    let (vm, rt) = boot_vm()
+    let a = vec_of(mut vm, [fx(0), fx(1), fx(2), fx(3)])
+    let b = vec_of(mut vm, [fx(10), fx(20)])
+    let il1 = core(mut vm, mut rt, "interleave", [a, b])
+    expect_eq_vec_i64(mut vm, mut rt, il1, [0, 10, 1, 20])
+
+    let c = vec_of(mut vm, [fx(0), fx(1)])
+    let empty = vec_of(mut vm, [])
+    let il2 = core(mut vm, mut rt, "interleave", [c, empty])
+    expect_eq_vec_i64(mut vm, mut rt, il2, [])
+
+    let d1 = vec_of(mut vm, [fx(1), fx(2), fx(3)])
+    let d2 = vec_of(mut vm, [fx(10), fx(20)])
+    let d3 = vec_of(mut vm, [fx(100)])
+    let il3 = core(mut vm, mut rt, "interleave", [d1, d2, d3])
+    expect_eq_vec_i64(mut vm, mut rt, il3, [1, 10, 100])
+}
+
+test "jolt_phase4a_run_bang_and_seq_to_map_for_destructuring" {
+    let (vm, rt) = boot_vm()
+    let acc = core(mut vm, mut rt, "atom", [vec_of(mut vm, [])])
+    let conj_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "conj") ?? 0u32
+    let conj_fn = vm.env.vars[conj_vid.to_u64()].root
+    let p_cb = jolt.vm.bytecode.FnProto {
+        id: 0, name: "run_cb", ns_name: "user"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 5 }]
+        max_regs: 5
+        code: [
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 1u16),
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 2u16),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 1u8, 1u8, 3u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+        consts: [
+            vm.env.vars[jolt.vm.var_ns.find_var(vm.env, "clojure.core", "swap!") ?? 0u32].root,
+            acc,
+            conj_fn
+        ]
+        upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let pid = jolt.vm.eval.register_proto(mut vm, move p_cb).ok() ?? 0u32
+    let cb = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+    let r = core(mut vm, mut rt, "run!", [cb, vec_of(mut vm, [fx(10), fx(20), fx(30)])])
+    assert r.is_nil()
+    let deref_acc = core(mut vm, mut rt, "deref", [acc])
+    expect_eq_vec_i64(mut vm, mut rt, deref_acc, [10, 20, 30])
+
+    let ka = kw(mut vm, "a")
+    let kb = kw(mut vm, "b")
+    let m1 = core(mut vm, mut rt, "seq-to-map-for-destructuring", [list_of(mut vm, [ka, fx(3), kb, fx(9)])])
+    expect_i64(vm, jolt.vm.ops.map_get(vm.heap, m1, ka, jolt.vm.value.JVal.nil()), 3)
+    expect_i64(vm, jolt.vm.ops.map_get(vm.heap, m1, kb, jolt.vm.value.JVal.nil()), 9)
+    let m2 = core(mut vm, mut rt, "seq-to-map-for-destructuring", [vec_of(mut vm, [map_of(mut vm, [(ka, fx(7))])])])
+    expect_i64(vm, jolt.vm.ops.map_get(vm.heap, m2, ka, jolt.vm.value.JVal.nil()), 7)
+}
+
+test "jolt_phase4a_collection_builders_fast_paths" {
+    let heap = jolt.vm.heap.Heap.new()
+    let k_tag = jolt.vm.heap.intern_keyword(mut heap, .None, "tag")
+    let meta = jolt.vm.ops.map_from_pairs(mut heap, [(k_tag, fx(1))])
+
+    // vec_from_slice / vec_from_slice_with_meta: 0, 1, 32, 33, 100
+    let v0 = jolt.vm.ops.vec_from_slice(mut heap, [])
+    assert jolt.vm.ops.vec_count(heap, v0) == 0u32
+    let v0m = jolt.vm.ops.vec_from_slice_with_meta(mut heap, [], meta)
+    assert jolt.vm.ops.vec_count(heap, v0m) == 0u32
+    assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, v0m), meta)
+
+    let sizes: [u64] = [1, 32, 33, 100]
+    for sz in sizes {
+        let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz)
+        for i in 0..sz {
+            items.push(fx(i.to_i64()))
+        }
+        let v = jolt.vm.ops.vec_from_slice_with_meta(mut heap, items, meta)
+        assert jolt.vm.ops.vec_count(heap, v) == sz.to_u32()
+        assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, v), meta)
+        assert jolt.vm.ops.as_i64_exact(heap, jolt.vm.ops.vec_nth(heap, v, 0u32).ok() ?? jolt.vm.value.JVal.nil()) == .Some(0)
+        assert jolt.vm.ops.as_i64_exact(heap, jolt.vm.ops.vec_nth(heap, v, (sz - 1).to_u32()).ok() ?? jolt.vm.value.JVal.nil()) == .Some((sz - 1).to_i64())
+    }
+
+    // map_from_pairs_with_meta: 0, duplicate keys, 8, 9, 20, nil key
+    let m0 = jolt.vm.ops.map_from_pairs(mut heap, [])
+    assert jolt.vm.ops.map_count(heap, m0) == 0u32
+    let k1 = jolt.vm.heap.intern_keyword(mut heap, .None, "k1")
+    let k2 = jolt.vm.heap.intern_keyword(mut heap, .None, "k2")
+    let mdup = jolt.vm.ops.map_from_pairs_with_meta(mut heap, [(k1, fx(1)), (k2, fx(2)), (k1, fx(9))], meta)
+    assert jolt.vm.ops.map_count(heap, mdup) == 2u32
+    assert jolt.vm.ops.as_i64_exact(heap, jolt.vm.ops.map_get(heap, mdup, k1, jolt.vm.value.JVal.nil())) == .Some(9)
+    assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, mdup), meta)
+
+    let mpairs_sizes: [u64] = [8, 9, 20]
+    for sz in mpairs_sizes {
+        let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(sz + 1)
+        pairs.push((jolt.vm.value.JVal.nil(), fx(777)))
+        for i in 0..sz {
+            pairs.push((fx(i.to_i64()), fx((i * 10).to_i64())))
+        }
+        let mp = jolt.vm.ops.map_from_pairs_with_meta(mut heap, pairs, meta)
+        assert jolt.vm.ops.map_count(heap, mp) == (sz + 1).to_u32()
+        assert jolt.vm.ops.as_i64_exact(heap, jolt.vm.ops.map_get(heap, mp, jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil())) == .Some(777)
+        assert jolt.vm.ops.as_i64_exact(heap, jolt.vm.ops.map_get(heap, mp, fx((sz - 1).to_i64()), jolt.vm.value.JVal.nil())) == .Some(((sz - 1) * 10).to_i64())
+        assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, mp), meta)
+    }
+
+    // list_from_slice_with_meta & set_from_slice_with_meta
+    let lst = jolt.vm.ops.list_from_slice_with_meta(mut heap, [fx(10), fx(20), fx(30)], meta)
+    assert jolt.vm.ops.coll_count(heap, lst) == 3u32
+    assert jolt.vm.ops.as_i64_exact(heap, jolt.vm.ops.seq_first(mut heap, lst)) == .Some(10)
+    assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, lst), meta)
+    let st = jolt.vm.ops.set_from_slice_with_meta(mut heap, [fx(1), fx(2), fx(2), fx(3)], meta)
+    assert jolt.vm.ops.set_count(heap, st) == 3u32
+    assert jolt.vm.ops.set_contains(heap, st, fx(2))
+    assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, st), meta)
+}

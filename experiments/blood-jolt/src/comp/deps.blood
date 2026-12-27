@@ -1006,6 +1006,16 @@ priv fn scan_ns_form(
     }
 }
 
+priv fn has_conditional_child(tree: jolt.parser.SyntaxTree, raw: [jolt.parser.NodeId]) -> bool {
+    for i in 0..raw.len() {
+        let id = unwrap_meta(tree, raw[i])
+        if tree.nodes[id.index].kind is .Conditional { .. } {
+            return true
+        }
+    }
+    false
+}
+
 priv fn contains_defmacro(
     tree: jolt.parser.SyntaxTree,
     bytes: [u8],
@@ -1031,6 +1041,25 @@ priv fn contains_defmacro(
         }
         .Collection { kind, children } => {
             if kind == jolt.parser.CollectionKind.List {
+                if !has_conditional_child(tree, children.view_of()) {
+                    if children.is_empty() {
+                        return false
+                    }
+                    if symbol_text(tree, bytes, children[0]) is .Some(head) {
+                        if head == "comment" || head == "clojure.core/comment" || head == "quote" {
+                            return false
+                        }
+                        if head == "defmacro" || head == "clojure.core/defmacro" {
+                            return true
+                        }
+                    }
+                    for i in 0..children.len() {
+                        if contains_defmacro(tree, bytes, children[i]) {
+                            return true
+                        }
+                    }
+                    return false
+                }
                 let elems: Vec<jolt.parser.NodeId> = []
                 expand_elements(tree, bytes, children.view_of(), mut elems)
                 if elems.is_empty() {
@@ -1136,6 +1165,22 @@ priv fn scan_top_level_form(
     }
 }
 
+pub fn scan_ns_requires_tree(tree: jolt.parser.SyntaxTree, bytes: [u8]) -> NsHeader {
+    let hdr = empty_ns_header()
+    if !has_conditional_child(tree, tree.roots.view_of()) {
+        for i in 0..tree.roots.len() {
+            scan_top_level_form(tree, bytes, tree.roots[i], mut hdr)
+        }
+        return hdr
+    }
+    let roots: Vec<jolt.parser.NodeId> = []
+    expand_elements(tree, bytes, tree.roots.view_of(), mut roots)
+    for i in 0..roots.len() {
+        scan_top_level_form(tree, bytes, roots[i], mut hdr)
+    }
+    hdr
+}
+
 /// Fast, pure syntax-tree scanner extracting `(ns NAME ...)`, `:require` targets,
 /// `defmacro` presence, and top-level `(require ...)` / `(use ...)` presence.
 pub fn scan_ns_requires(source: str) -> NsHeader {
@@ -1143,11 +1188,5 @@ pub fn scan_ns_requires(source: str) -> NsHeader {
     let tree = jolt.parser.parse_bytes(bytes) catch {
         jolt.parser.ParseError { .. } => return empty_ns_header()
     }
-    let hdr = empty_ns_header()
-    let roots: Vec<jolt.parser.NodeId> = []
-    expand_elements(tree, bytes, tree.roots.view_of(), mut roots)
-    for i in 0..roots.len() {
-        scan_top_level_form(tree, bytes, roots[i], mut hdr)
-    }
-    hdr
+    scan_ns_requires_tree(tree, bytes)
 }

@@ -341,3 +341,105 @@ test "jolt_cli_e2e_pipe_readline_flush_nanotime_and_repl" {
         let _ = try tmp.close()
     }
 }
+
+test "jolt_phase4a_continuations_ns_require" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_cont_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(do (require '[jolt.continuations :as k]) [(k/call-cc (fn [esc] (+ 1 (esc 42)))) (k/call-cc (fn [esc] (k/escape-fn? esc))) (k/escape-fn? inc)])"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[42 true false]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+}
+
+test "jolt_phase4a_jvm_std_classes_and_imports" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_jvm_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(do (ns test.jvm.p4a (:import [java.nio ByteBuffer ByteOrder] [java.time Duration Instant] [java.util ArrayDeque ArrayList UUID] [java.util.concurrent.atomic AtomicLong] [java.util.zip CRC32])) (let [buf (ByteBuffer/allocate 8) _ (.order buf ByteOrder/BIG_ENDIAN) _ (.putLong buf 123456789) _ (.flip buf) d (Duration/ofMillis 250) inst (Instant/ofEpochMilli 1000) u (UUID/fromString \"00000000-0000-0000-0000-000000000001\") dq (ArrayDeque.) _ (.addLast dq :a) al (ArrayList.) _ (.add al 7) at (AtomicLong. 10) _ (.addAndGet at 5) crc (CRC32.) _ (.update crc (.getBytes \"123456789\")) sb (StringBuilder. \"hi\")] (.append sb \"!\") [(.getLong buf) (.toMillis d) (.toEpochMilli inst) (str u) (.size dq) (.get al 0) (.get at) (str at) (str sb) (pos? (.getValue crc)) (= Integer/MIN_VALUE -2147483648) (Double/isNaN Double/NaN) (instance? ArrayDeque dq) (instance? StringBuilder sb)]))"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[123456789 250 1000 \"00000000-0000-0000-0000-000000000001\" 1 7 15 \"15\" \"hi!\" true true true true true]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+}
+
+test "jolt_phase4a_macro_lazy_seq_and_delay_body" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_mac_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(do (defmacro mk-proto-and-rec [pname rname fname] (let [items (list (list 'defprotocol pname (list fname '[this])) (list 'defrecord rname '[x] pname (list fname '[_] 'x)))] (cons 'do (map identity items)))) (mk-proto-and-rec P4AProto P4ARec p4a-val) (let [calls (atom 0) d (delay (swap! calls inc) (swap! calls inc) 99) v1 @d v2 @d] [(p4a-val (->P4ARec 42)) v1 v2 @calls]))"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[42 99 99 2]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+}
+
+test "jolt_phase4a_record_ops_and_core_fns" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_rec_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(do (defrecord P4APoint [x y]) (let [p (->P4APoint 10 20) p2 (assoc p :x 15) p3 (assoc p :z 30) p4 (assoc-in p [:meta :k] 7) p5 (update p :x + 5) p6 (update-in p3 [:z] + 12)] [(:x p) (:missing p) (get p :y :nf) (get p :missing :nf) (count p) (count p3) (:x p2) (:z p3) (select-keys p3 [:x :z]) (:z (merge p {:z 99})) (get-in p4 [:meta :k]) (:x p5) (:z p6)]))"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[10 nil 20 :nf 2 3 15 30 {:x 10, :z 30} 99 7 15 42]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+}
+
+test "jolt_phase4a_multimethod_global_hierarchy" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_mm_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(do (derive ::p4a-child ::p4a-parent) (defmulti p4a-mm :tag) (defmethod p4a-mm ::p4a-parent [m] (:v m)) (defmethod p4a-mm :default [_] -1) [(isa? ::p4a-child ::p4a-parent) (p4a-mm {:tag ::p4a-child :v 42}) (p4a-mm {:tag :other :v 9}) (fn? (get-method p4a-mm ::p4a-parent)) (count (methods p4a-mm))])"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[true 42 -1 true 2]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+}
+
+test "jolt_phase4a_kw_destructuring_and_run_bang" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_dest_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(let [acc (atom []) r (run! (fn [x] (swap! acc conj x)) [1 2 3]) f (fn [& {:keys [a b] :or {b 9}}] [a b])] [r @acc (f :a 3) (f :a 4 :b 5)])"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[nil [1 2 3] [3 9] [4 5]]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+}

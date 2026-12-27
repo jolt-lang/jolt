@@ -3616,6 +3616,7 @@ priv fn thaw_vm_inner(
         mask_wrap_proto_id: dp.mask_wrap_proto_id
         unmask_wrap_proto_id: dp.unmask_wrap_proto_id
         gc_inhibit: 0u32
+        min_gc_threshold: 0u64
         external_gc_driver: false
         saved_ready_queues: []
     }

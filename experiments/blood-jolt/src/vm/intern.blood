@@ -98,23 +98,61 @@ priv fn utf8_decode_next(bytes: [u8], i: u64) -> (u32, u64) {
 
 @overflow(wrap)
 pub fn hash_utf8_as_utf16_java(s: str) -> i32 {
-    let bytes = std.bytes.of_str(s)
+    let bytes: [u8] = s
     let acc: u32 = 0
     let i: u64 = 0
-    while i < bytes.len() {
-        let (cp, next_i) = utf8_decode_next(bytes, i)
-        if cp < 0x1_0000u32 {
-            acc = (acc * 31u32) + cp
+    let n = bytes.len()
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            acc = (acc * 31u32) + b0.to_u32()
+            i += 1
         } else {
-            let adj = cp - 0x1_0000u32
-            let hi = 0xd800u32 | (adj >> 10u32)
-            let lo = 0xdc00u32 | (adj & 0x03ffu32)
-            acc = (acc * 31u32) + hi
-            acc = (acc * 31u32) + lo
+            let (cp, next_i) = utf8_decode_next(bytes, i)
+            if cp < 0x1_0000u32 {
+                acc = (acc * 31u32) + cp
+            } else {
+                let adj = cp - 0x1_0000u32
+                let hi = 0xd800u32 | (adj >> 10u32)
+                let lo = 0xdc00u32 | (adj & 0x03ffu32)
+                acc = (acc * 31u32) + hi
+                acc = (acc * 31u32) + lo
+            }
+            i = next_i
         }
-        i = next_i
     }
     acc.to_i32()
+}
+
+@overflow(wrap)
+pub fn hash_and_cp_len(s: str) -> (i32, u32) {
+    let bytes: [u8] = s
+    let acc: u32 = 0
+    let cp_len: u32 = 0
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            acc = (acc * 31u32) + b0.to_u32()
+            cp_len += 1u32
+            i += 1
+        } else {
+            let (cp, next_i) = utf8_decode_next(bytes, i)
+            if cp < 0x1_0000u32 {
+                acc = (acc * 31u32) + cp
+            } else {
+                let adj = cp - 0x1_0000u32
+                let hi = 0xd800u32 | (adj >> 10u32)
+                let lo = 0xdc00u32 | (adj & 0x03ffu32)
+                acc = (acc * 31u32) + hi
+                acc = (acc * 31u32) + lo
+            }
+            cp_len += 1u32
+            i = next_i
+        }
+    }
+    (acc.to_i32(), cp_len)
 }
 
 pub fn hash_string_hasheq(s: str) -> i32 {
@@ -135,7 +173,7 @@ priv fn murmur_feed_unit(mut h: u32, mut has_pending: bool, mut pending: u32, mu
 
 @overflow(wrap)
 pub fn hash_unencoded_chars(s: str) -> i32 {
-    let bytes = std.bytes.of_str(s)
+    let bytes: [u8] = s
     let h: u32 = 0
     let has_pending = false
     let pending: u32 = 0
@@ -275,7 +313,7 @@ pub fn hash_map_entry(k_hash: i32, v_hash: i32) -> i32 {
 
 @overflow(wrap)
 pub fn hash_codepoints_len(s: str) -> u32 {
-    let bytes = std.bytes.of_str(s)
+    let bytes: [u8] = s
     let count: u32 = 0
     let i: u64 = 0
     while i < bytes.len() {
@@ -450,9 +488,8 @@ pub fn StringPool.new() -> StringPool {
 }
 
 pub fn alloc_string(mut pool: StringPool, s: str) -> jolt.vm.value.JVal {
-    let java_hash = hash_utf8_as_utf16_java(s)
+    let (java_hash, cp_len) = hash_and_cp_len(s)
     let heq = hash_int(java_hash)
-    let cp_len = hash_codepoints_len(s)
     let entry_id = if !pool.free_ids.is_empty() {
         let last = pool.free_ids.len() - 1
         let reused = pool.free_ids[last]
@@ -515,7 +552,7 @@ pub fn nth_codepoint(pool: StringPool, id: u32, idx: u32) -> Option<u32> {
     if idx >= pool.entries[u].cp_len {
         return .None
     }
-    let bytes = std.bytes.of_str(pool.entries[u].text)
+    let bytes: [u8] = pool.entries[u].text
     if bytes.len() == pool.entries[u].cp_len.to_u64() {
         return .Some(bytes[idx.to_u64()].to_u32())
     }
@@ -549,7 +586,7 @@ pub fn subs_codepoints(pool: StringPool, id: u32, start: u32, end: u32) -> Resul
         let sub: view str = s[start.to_u64()..end.to_u64()]
         return .Ok(sub.to_owned())
     }
-    let bytes = std.bytes.of_str(s)
+    let bytes: [u8] = s
     let cur: u32 = 0
     let byte_start: u64 = 0
     let byte_end: u64 = bytes.len()
