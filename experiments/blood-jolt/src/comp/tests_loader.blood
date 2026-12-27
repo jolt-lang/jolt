@@ -1,0 +1,1158 @@
+namespace jolt.comp.tests_loader
+
+// Multi-file temp-directory test suite for Wave 2B:
+//   - jolt.comp.cache (JBC1 checksummed persistent bytecode cache)
+//   - jolt.comp.loader (parallel discovery/parse, DFS order, C9/M5/H12)
+
+// ============================================================================
+// Filesystem & TempDir helpers
+// ============================================================================
+
+priv fn mkdir_all(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } {
+    std.sys.write_text(path, content) catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+priv fn write_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } {
+    std.sys.Fs.write(path, data) catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+priv fn pjoin(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+priv fn find_first_file_with_ext(dir: str, ext: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    for e in entries {
+        if e.name.ends_with(ext) {
+            return .Some(pjoin(dir, e.name))
+        }
+    }
+    .None
+}
+
+priv fn find_cache_file_containing(dir: str, needle: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    for e in entries {
+        if e.name.ends_with(".jbc1") && e.name.contains(needle) {
+            return .Some(pjoin(dir, e.name))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Compact bootstrapped VM helpers for loader tests
+// ============================================================================
+
+priv fn def_core_val(mut vm: jolt.vm.eval.Vm, name: str, val: jolt.vm.value.JVal) {
+    let vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", name)
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid, val)
+}
+
+priv fn def_core_host(mut vm: jolt.vm.eval.Vm, name: str) {
+    let hid = jolt.vm.eval.register_host_fn(mut vm, "ltest.core/$name")
+    def_core_val(mut vm, name, jolt.vm.value.JVal.host_fn_id(hid))
+}
+
+priv fn val_to_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    if v.is_nil() { return "" }
+    if v.is_true() { return "true" }
+    if v.is_false() { return "false" }
+    if v.is_string() { return jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()) }
+    if v.is_fixnum() { return std.text.show(v.as_fixnum()) }
+    if v.is_keyword() {
+        if jolt.comp.form.keyword_parts(heap, v) is .Some((ns_o, nm)) {
+            return match ns_o {
+                .Some(ns) => ":$ns/$nm"
+                .None => ":$nm"
+            }
+        }
+    }
+    if jolt.comp.form.symbol_parts(heap, v) is .Some((ns_o, nm)) {
+        return match ns_o {
+            .Some(ns) => "$ns/$nm"
+            .None => nm
+        }
+    }
+    ""
+}
+
+priv fn loader_test_host(
+    mut vm: jolt.vm.eval.Vm,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let name = if host_fn_id.to_u64() < vm.host_fns.len() {
+        vm.host_fns[host_fn_id.to_u64()].name.clone()
+    } else {
+        return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn", nil_v))
+    }
+    if name.starts_with("jolt.comp/") || name.starts_with("jolt.interop/") {
+        return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
+    }
+    match name {
+        "ltest.core/str" => {
+            let out = ""
+            for i in 0..args.len() {
+                out.push(val_to_str(vm.heap, args[i]))
+            }
+            .Ok(jolt.vm.heap.alloc_string(mut vm.heap, out))
+        }
+        "ltest.core/list" => {
+            .Ok(jolt.vm.ops.list_from_slice(mut vm.heap, args))
+        }
+        "ltest.core/vector" => {
+            .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, args))
+        }
+        "ltest.core/concat" => {
+            let out: Vec<jolt.vm.value.JVal> = []
+            for i in 0..args.len() {
+                if !args[i].is_nil() {
+                    let items = jolt.comp.form.seq_items(vm.heap, args[i])
+                    for it in items {
+                        out.push(it)
+                    }
+                }
+            }
+            .Ok(jolt.vm.ops.list_from_slice(mut vm.heap, out))
+        }
+        "ltest.core/deref" => {
+            if args.is_empty() { return .Ok(nil_v) }
+            let target = args[0]
+            if target.is_var() {
+                return .Ok(jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, target.as_var_id()))
+            }
+            if target.is_obj() {
+                let u = target.as_obj_id().to_u64()
+                match vm.heap.objs[u].obj {
+                    .Atom { val, .. } => return .Ok(val)
+                    .Volatile { val } => return .Ok(val)
+                    _ => ()
+                }
+            }
+            .Ok(nil_v)
+        }
+        _ => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled ltest host fn: $name", nil_v))
+    }
+}
+
+priv fn make_loader_vm() -> jolt.vm.eval.Vm {
+    let vm = jolt.vm.eval.Vm.new()
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+
+    def_core_val(mut vm, "atom", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_ATOM_MAKE))
+    def_core_val(mut vm, "reset!", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_ATOM_RESET))
+    def_core_val(mut vm, "swap!", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_ATOM_SWAP))
+    def_core_val(mut vm, "ex-info", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_EX_INFO))
+    def_core_val(mut vm, "ex-message", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_EX_MESSAGE))
+    def_core_val(mut vm, "var-get", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_VAR_GET))
+    def_core_val(mut vm, "bound?", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_VAR_BOUND))
+
+    def_core_host(mut vm, "str")
+    def_core_host(mut vm, "list")
+    def_core_host(mut vm, "vector")
+    def_core_host(mut vm, "concat")
+    def_core_host(mut vm, "deref")
+
+    // Pure VM bytecode core helper protos usable as first-class values (e.g. swap!).
+    let p_inc = jolt.vm.bytecode.FnProto {
+        id: 0, name: "inc", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "inc", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: jolt.vm.eval.register_proto(mut vm, move p_inc).ok() ?? 0u32
+        upvalues: []
+        meta: jolt.vm.value.JVal.nil()
+    }))
+
+    let p_dec = jolt.vm.bytecode.FnProto {
+        id: 0, name: "dec", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 1u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "dec", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: jolt.vm.eval.register_proto(mut vm, move p_dec).ok() ?? 0u32
+        upvalues: []
+        meta: jolt.vm.value.JVal.nil()
+    }))
+
+    let p_count = jolt.vm.bytecode.FnProto {
+        id: 0, name: "count", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_COUNT, 1u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "count", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: jolt.vm.eval.register_proto(mut vm, move p_count).ok() ?? 0u32
+        upvalues: []
+        meta: jolt.vm.value.JVal.nil()
+    }))
+
+    let p_conj = jolt.vm.bytecode.FnProto {
+        id: 0, name: "conj", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 2, is_variadic: false, entry_pc: 0, max_regs: 3 }]
+        max_regs: 3
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CONJ, 2u8, 0u8, 1u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "conj", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: jolt.vm.eval.register_proto(mut vm, move p_conj).ok() ?? 0u32
+        upvalues: []
+        meta: jolt.vm.value.JVal.nil()
+    }))
+
+    let p_add = jolt.vm.bytecode.FnProto {
+        id: 0, name: "+", ns_name: "clojure.core"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 2, is_variadic: false, entry_pc: 0, max_regs: 3 }]
+        max_regs: 3
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 0u8, 1u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    def_core_val(mut vm, "+", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: jolt.vm.eval.register_proto(mut vm, move p_add).ok() ?? 0u32
+        upvalues: []
+        meta: jolt.vm.value.JVal.nil()
+    }))
+
+    move vm
+}
+
+priv fn get_var_root(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> Option<jolt.vm.value.JVal> {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+        return .None
+    }
+    .Some(vm.env.vars[vid.to_u64()].root)
+}
+
+priv fn atom_val_i64(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> Option<i64> {
+    let .Some(av) = get_var_root(vm, ns_name, var_name) else {
+        return .None
+    }
+    if !av.is_obj() { return .None }
+    match vm.heap.objs[av.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => jolt.vm.ops.as_i64_exact(vm.heap, val)
+        _ => .None
+    }
+}
+
+priv fn atom_val_keywords(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(av) = get_var_root(vm, ns_name, var_name) else {
+        return move out
+    }
+    if !av.is_obj() { return move out }
+    let inner = match vm.heap.objs[av.as_obj_id().to_u64()].obj {
+        .Atom { val, .. } => val
+        _ => return move out
+    }
+    let items = jolt.comp.form.seq_items(vm.heap, inner)
+    for it in items {
+        if jolt.comp.form.keyword_parts(vm.heap, it) is .Some((_, nm)) {
+            out.push(move nm)
+        }
+    }
+    move out
+}
+
+priv fn var_i64(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> Option<i64> {
+    let .Some(v) = get_var_root(vm, ns_name, var_name) else {
+        return .None
+    }
+    jolt.vm.ops.as_i64_exact(vm.heap, v)
+}
+
+priv fn var_str(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> Option<str> {
+    let .Some(v) = get_var_root(vm, ns_name, var_name) else {
+        return .None
+    }
+    if v.is_string() {
+        .Some(jolt.vm.intern.get_str(vm.heap.intern.strings, v.as_string_id()))
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// Test 1: Diamond DAG (main -> a, b -> boot) with defonce boot-count == 1
+// ============================================================================
+
+priv fn run_diamond_dag(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let app = pjoin(src, "app")
+    mkdir_all(app)
+    write_file(pjoin(base, "deps.edn"), "{:paths [\"src\"]}")
+    write_file(
+        pjoin(app, "boot.clj"),
+        """
+        (ns app.boot)
+        (defonce boot-count (atom 0))
+        (swap! boot-count inc)
+        (def base-val 40)
+        """
+    )
+    write_file(
+        pjoin(app, "a.clj"),
+        """
+        (ns app.a (:require [app.boot :as boot]))
+        (def val-a (+ boot/base-val 1))
+        """
+    )
+    write_file(
+        pjoin(app, "b.clj"),
+        """
+        (ns app.b (:require [app.boot :as boot]))
+        (def val-b (+ boot/base-val 2))
+        """
+    )
+    write_file(
+        pjoin(app, "main.clj"),
+        """
+        (ns app.main (:require [app.a :as a] [app.b :as b]))
+        (def result (+ a/val-a b/val-b))
+        """
+    )
+
+    let vm = make_loader_vm()
+    let loader = jolt.comp.loader.Loader.new([], jolt.comp.cache.CacheConfig.disabled())
+    match jolt.comp.loader.load_project_main_with(mut loader, mut vm, base, [], "app.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("load_project_main_with failed: ${d.message}")
+    }
+    if atom_val_i64(vm, "app.boot", "boot-count") != .Some(1) {
+        return .Err("expected boot-count == 1")
+    }
+    if var_i64(vm, "app.main", "result") != .Some(83) {
+        return .Err("expected app.main/result == 83")
+    }
+    if loader.stats.ns_count != 4 {
+        return .Err("expected stats.ns_count == 4, got ${loader.stats.ns_count}")
+    }
+    if loader.stats.form_count < 8 {
+        return .Err("expected stats.form_count >= 8, got ${loader.stats.form_count}")
+    }
+
+    // Re-requiring app.boot must be a no-op (never re-executes!).
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.boot", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("second load_ns_with failed: ${d.message}")
+    }
+    if atom_val_i64(vm, "app.boot", "boot-count") != .Some(1) {
+        return .Err("expected boot-count to stay 1 on repeated require")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_diamond_dag_defonce_boot_count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-loader-diamond")?
+        let r = run_diamond_dag(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 2: Shared macro namespace & exact expansion / side-effect order
+// ============================================================================
+
+priv fn run_shared_macro_ns(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let app = pjoin(base, "app")
+    mkdir_all(app)
+    write_file(
+        pjoin(app, "order.clj"),
+        """
+        (ns app.order)
+        (defonce log (atom []))
+        (defn record! [ev] (swap! log conj ev))
+        """
+    )
+    write_file(
+        pjoin(app, "macros.clj"),
+        """
+        (ns app.macros (:require [app.order :as o]))
+        (o/record! :macros-init)
+        (defmacro bump10 [tag x]
+          (do
+            (o/record! tag)
+            (list '+ x 10)))
+        """
+    )
+    write_file(
+        pjoin(app, "a.clj"),
+        """
+        (ns app.a
+          (:require [app.order :as o]
+                    [app.macros :refer [bump10]]))
+        (o/record! :a-init)
+        (def va (bump10 :a-expand 5))
+        """
+    )
+    write_file(
+        pjoin(app, "b.clj"),
+        """
+        (ns app.b
+          (:require [app.order :as o]
+                    [app.macros :as m]))
+        (o/record! :b-init)
+        (def vb (m/bump10 :b-expand 7))
+        """
+    )
+    write_file(
+        pjoin(app, "main.clj"),
+        """
+        (ns app.main
+          (:require [app.order :as o]
+                    [app.a :as a]
+                    [app.b :as b]))
+        (o/record! :main-init)
+        (def total (+ a/va b/vb))
+        """
+    )
+
+    let vm = make_loader_vm()
+    let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("macro load failed: ${d.message}")
+    }
+    let got_log = atom_val_keywords(vm, "app.order", "log")
+    let want_log: Vec<str> = ["macros-init", "a-init", "a-expand", "b-init", "b-expand", "main-init"]
+    if got_log != want_log {
+        return .Err("unexpected init/expand order")
+    }
+    if var_i64(vm, "app.main", "total") != .Some(32) {
+        return .Err("expected app.main/total == 32")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_shared_macro_ns_order_and_side_effects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-loader-macro")?
+        let r = run_shared_macro_ns(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 3: Parallel parse (PoolTasks) == sequential & earliest DFS error (M5)
+// ============================================================================
+
+priv fn run_parallel_and_earliest_error(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let ok_root = pjoin(base, "ok")
+    let ok_app = pjoin(ok_root, "p")
+    mkdir_all(ok_app)
+
+    // 10 leaf namespaces + 1 root = 11 files (>= default parallel_threshold 8).
+    let req_list = ""
+    let sum_expr = "0"
+    for i in 0..10 {
+        write_file(
+            pjoin(ok_app, "n$i.clj"),
+            "(ns p.n$i)\n(def v $i)\n"
+        )
+        req_list.push(" [p.n$i :as n$i]")
+        sum_expr = "(+ $sum_expr n$i/v)"
+    }
+    write_file(
+        pjoin(ok_app, "main.clj"),
+        "(ns p.main (:require$req_list))\n(def total $sum_expr)\n"
+    )
+
+    let vm_par = make_loader_vm()
+    let l_par = jolt.comp.loader.Loader.new([ok_root.clone()], jolt.comp.cache.CacheConfig.disabled())
+    l_par.parallel_enabled = true
+    l_par.parallel_threshold = 8
+    match jolt.comp.loader.load_ns_with(mut l_par, mut vm_par, "p.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("parallel load failed: ${d.message}")
+    }
+
+    let vm_seq = make_loader_vm()
+    let l_seq = jolt.comp.loader.Loader.new([ok_root.clone()], jolt.comp.cache.CacheConfig.disabled())
+    l_seq.parallel_enabled = false
+    match jolt.comp.loader.load_ns_with(mut l_seq, mut vm_seq, "p.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("sequential load failed: ${d.message}")
+    }
+
+    let tp = var_i64(vm_par, "p.main", "total")
+    let ts = var_i64(vm_seq, "p.main", "total")
+    if tp != .Some(45) || tp != ts {
+        return .Err("parallel/seq total mismatch")
+    }
+    if l_par.stats.ns_count != 11 || l_seq.stats.ns_count != 11 {
+        return .Err("expected 11 loaded namespaces")
+    }
+
+    // M5 Case A: sibling parse errors across 10 namespaces (n2 AND n8 broken) -> MUST report n2!
+    let err_a = pjoin(base, "err_a")
+    let ea_app = pjoin(err_a, "e")
+    mkdir_all(ea_app)
+    let ea_reqs = ""
+    for i in 0..10 {
+        if i == 2 {
+            write_file(pjoin(ea_app, "n2.clj"), "(ns e.n2)\n(def ok 1)\n(def broken (+ 1 2")
+        } else if i == 8 {
+            write_file(pjoin(ea_app, "n8.clj"), "(ns e.n8)\n(def broken [1 2")
+        } else {
+            write_file(pjoin(ea_app, "n$i.clj"), "(ns e.n$i)\n(def v $i)\n")
+        }
+        ea_reqs.push(" [e.n$i]")
+    }
+    write_file(pjoin(ea_app, "main.clj"), "(ns e.main (:require$ea_reqs))\n(def x 1)\n")
+
+    let vm_ea = make_loader_vm()
+    let l_ea = jolt.comp.loader.Loader.new([err_a.clone()], jolt.comp.cache.CacheConfig.disabled())
+    l_ea.parallel_enabled = true
+    l_ea.parallel_threshold = 4
+    match jolt.comp.loader.load_ns_with(mut l_ea, mut vm_ea, "e.main", loader_test_host) {
+        .Ok(()) => return .Err("expected parse error for M5 Case A")
+        .Err(d) => {
+            if !d.file.ends_with("n2.clj") {
+                return .Err("M5 Case A reported wrong file: ${d.file}")
+            }
+            if d.line != 3u32 || d.col == 0u32 {
+                return .Err("M5 Case A bad line/col: ${d.line}:${d.col}")
+            }
+        }
+    }
+
+    // M5 Case B: deep child of first require (e.deep) vs later direct sibling (e.second) -> MUST report e.deep!
+    let err_b = pjoin(base, "err_b")
+    let eb_app = pjoin(err_b, "d")
+    mkdir_all(eb_app)
+    write_file(pjoin(eb_app, "deep.clj"), "(ns d.deep)\n(def bad {1 2 3})")
+    write_file(pjoin(eb_app, "first.clj"), "(ns d.first (:require [d.deep]))\n(def ok 1)\n")
+    write_file(pjoin(eb_app, "second.clj"), "(ns d.second)\n(def also-bad (")
+    for i in 0..6 {
+        write_file(pjoin(eb_app, "pad$i.clj"), "(ns d.pad$i)\n(def v $i)\n")
+    }
+    write_file(
+        pjoin(eb_app, "main.clj"),
+        "(ns d.main (:require [d.first] [d.second] [d.pad0] [d.pad1] [d.pad2] [d.pad3] [d.pad4] [d.pad5]))\n(def x 1)\n"
+    )
+    let vm_eb = make_loader_vm()
+    let l_eb = jolt.comp.loader.Loader.new([err_b.clone()], jolt.comp.cache.CacheConfig.disabled())
+    l_eb.parallel_enabled = true
+    l_eb.parallel_threshold = 4
+    match jolt.comp.loader.load_ns_with(mut l_eb, mut vm_eb, "d.main", loader_test_host) {
+        .Ok(()) => return .Err("expected parse error for M5 Case B")
+        .Err(d) => {
+            if !d.file.ends_with("deep.clj") {
+                return .Err("M5 Case B reported wrong file: ${d.file}")
+            }
+            if d.line != 2u32 || d.col == 0u32 {
+                return .Err("M5 Case B bad line/col: ${d.line}:${d.col}")
+            }
+        }
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_parallel_parse_matches_seq_and_earliest_dfs_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-loader-par")?
+        let r = run_parallel_and_earliest_error(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 4: Recursive claim cycle, failure claim release/retry, requiring-resolve
+// ============================================================================
+
+priv fn run_claim_and_retry(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let app = pjoin(base, "app")
+    mkdir_all(app)
+
+    // Same-context cycle: cycle-a <-> cycle-b must terminate cleanly without hanging.
+    // cycle-b sees partially initialized app.cycle-a while it is in Loading state.
+    write_file(
+        pjoin(app, "cycle_a.clj"),
+        """
+        (ns app.cycle-a (:require [app.cycle-b :as b]))
+        (def a-val 10)
+        (defn call-b [] (b/b-fn a-val))
+        """
+    )
+    write_file(
+        pjoin(app, "cycle_b.clj"),
+        """
+        (ns app.cycle-b (:require [app.cycle-a :as a]))
+        (defn b-fn [x] (+ x 5))
+        """
+    )
+    write_file(
+        pjoin(app, "flaky_parse.clj"),
+        "(ns app.flaky-parse)\n(def broken (+"
+    )
+    write_file(
+        pjoin(app, "flaky_rt.clj"),
+        """
+        (ns app.flaky-rt)
+        (throw (ex-info "boom" {}))
+        """
+    )
+    write_file(
+        pjoin(app, "lazy.clj"),
+        """
+        (ns app.lazy)
+        (def answer 99)
+        """
+    )
+    write_file(
+        pjoin(app, "caller.clj"),
+        """
+        (ns app.caller)
+        (def resolved-var (requiring-resolve 'app.lazy/answer))
+        (def resolved-val (deref (requiring-resolve 'app.lazy/answer)))
+        """
+    )
+
+    let vm = make_loader_vm()
+    let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
+
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.cycle-a", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("cycle load failed: ${d.message}")
+    }
+    if loader.ns_state.lookup("app.cycle-a") != .Some(.Loaded) {
+        return .Err("app.cycle-a not Loaded")
+    }
+    if loader.ns_state.lookup("app.cycle-b") != .Some(.Loaded) {
+        return .Err("app.cycle-b not Loaded")
+    }
+    match jolt.comp.compiler.eval_source_with(mut vm, "user", "(app.cycle-a/call-b)", "t", loader_test_host) {
+        .Ok(v) => if jolt.vm.ops.as_i64_exact(vm.heap, v) != .Some(15) {
+            return .Err("expected (app.cycle-a/call-b) == 15")
+        }
+        .Err(d) => return .Err("cycle call failed: ${d.message}")
+    }
+
+    // Parse error releases claim to Unloaded; fixing file & retrying succeeds!
+    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.flaky-parse", loader_test_host).is_ok() {
+        return .Err("expected app.flaky-parse to fail initially")
+    }
+    if loader.ns_state.lookup("app.flaky-parse") != .Some(.Unloaded) {
+        return .Err("expected app.flaky-parse claim released to Unloaded")
+    }
+    write_file(pjoin(app, "flaky_parse.clj"), "(ns app.flaky-parse)\n(def fixed 123)\n")
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.flaky-parse", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("retry app.flaky-parse failed: ${d.message}")
+    }
+    if var_i64(vm, "app.flaky-parse", "fixed") != .Some(123) {
+        return .Err("expected fixed == 123")
+    }
+
+    // Runtime throw releases claim to Unloaded; fixing file & retrying succeeds!
+    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.flaky-rt", loader_test_host).is_ok() {
+        return .Err("expected app.flaky-rt to throw initially")
+    }
+    if loader.ns_state.lookup("app.flaky-rt") != .Some(.Unloaded) {
+        return .Err("expected app.flaky-rt claim released to Unloaded")
+    }
+    write_file(pjoin(app, "flaky_rt.clj"), "(ns app.flaky-rt)\n(def ok 456)\n")
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.flaky-rt", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("retry app.flaky-rt failed: ${d.message}")
+    }
+    if var_i64(vm, "app.flaky-rt", "ok") != .Some(456) {
+        return .Err("expected ok == 456")
+    }
+
+    // requiring-resolve enters claim protocol immediately (top-level form & API).
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.caller", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("app.caller load failed: ${d.message}")
+    }
+    if var_i64(vm, "app.caller", "resolved-val") != .Some(99) {
+        return .Err("expected resolved-val == 99")
+    }
+    let .Some(rv) = get_var_root(vm, "app.caller", "resolved-var") else {
+        return .Err("missing resolved-var")
+    }
+    if !rv.is_var() {
+        return .Err("expected resolved-var to hold a Var")
+    }
+    match jolt.comp.loader.requiring_resolve_with(mut loader, mut vm, "app.lazy/answer", loader_test_host) {
+        .Ok(.Some(vid)) => if jolt.vm.ops.as_i64_exact(vm.heap, vm.env.vars[vid.to_u64()].root) != .Some(99) {
+            return .Err("requiring_resolve_with returned wrong var root")
+        }
+        _ => return .Err("requiring_resolve_with failed")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_recursive_claim_cycle_and_retry_after_failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-loader-claim")?
+        let r = run_claim_and_retry(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 5: Directives (:as, :refer, :rename, :exclude, :reload, builtins, etc.)
+// ============================================================================
+
+priv fn run_directives_and_builtins(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let app = pjoin(base, "app")
+    mkdir_all(app)
+    let extra_path = pjoin(base, "extra.clj")
+    write_file(extra_path, "(ns app.extra)\n(def extra-val 77)\n")
+
+    write_file(
+        pjoin(app, "lib.clj"),
+        """
+        (ns app.lib)
+        (defonce counter (atom 0))
+        (swap! counter inc)
+        (def alpha 10)
+        (def beta 20)
+        (def hidden 30)
+        (def ^{:private true} secret 999)
+        (defmacro dbl [x] (list '+ x x))
+        """
+    )
+    write_file(
+        pjoin(app, "use_lib.clj"),
+        """
+        (ns app.use-lib)
+        (def u1 5)
+        (def u2 6)
+        (def skip-me 100)
+        """
+    )
+    write_file(
+        pjoin(app, "dir.clj"),
+        """
+        (ns app.dir
+          (:require [clojure.core]
+                    [clojure.string]
+                    [clojure.set]
+                    [clojure.walk]
+                    [clojure.core.async]
+                    [jolt.fibers]
+                    [jolt.continuations]
+                    [jolt.scheme]
+                    [babashka.fs]
+                    [custom.native]
+                    [phantom.ns :as-alias ph]
+                    [app.lib :as lib :refer [alpha beta] :refer-macros [dbl] :rename {beta my-beta} :exclude [hidden]]
+                    [app.use-lib :refer :all :exclude [skip-me]])
+          (:import java.lang.IllegalArgumentException))
+        (def sum (+ (+ alpha my-beta) (+ (dbl 3) (+ u1 u2))))
+        (def alias-ok lib/alpha)
+        (def imp-cls IllegalArgumentException)
+        (alias 'l2 'app.lib)
+        (def via-alias-fn l2/alpha)
+        (def loaded-str (load-string "(+ 10 11)"))
+        """
+    )
+
+    let vm = make_loader_vm()
+    // Pre-register a custom native namespace in vm.env with NO file on disk.
+    let cn_vid = jolt.vm.var_ns.intern_var(mut vm.env, "custom.native", "ping")
+    jolt.vm.var_ns.set_var_root(mut vm.env, cn_vid, jolt.vm.value.JVal.fixnum(1))
+
+    let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.dir", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("app.dir load failed: ${d.message}")
+    }
+
+    if var_i64(vm, "app.dir", "sum") != .Some(47) {
+        return .Err("expected app.dir/sum == 47")
+    }
+    if var_i64(vm, "app.dir", "alias-ok") != .Some(10) {
+        return .Err("expected alias-ok == 10")
+    }
+    if var_i64(vm, "app.dir", "via-alias-fn") != .Some(10) {
+        return .Err("expected via-alias-fn == 10")
+    }
+    if var_i64(vm, "app.dir", "loaded-str") != .Some(21) {
+        return .Err("expected loaded-str == 21")
+    }
+    let .Some(imp) = get_var_root(vm, "app.dir", "imp-cls") else {
+        return .Err("missing imp-cls")
+    }
+    if !imp.is_class() || imp.as_class_id() != jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT {
+        return .Err("expected IllegalArgumentException class id")
+    }
+
+    // Verify :exclude & :private respected in app.dir refers.
+    let dir_nid = jolt.vm.var_ns.find_ns(vm.env, "app.dir") ?? 0u32
+    let refers = vm.env.namespaces[dir_nid.to_u64()].refers
+    if refers.contains("hidden") || refers.contains("secret") || refers.contains("skip-me") {
+        return .Err(":exclude or :private var leaked into refers")
+    }
+    if !refers.contains("my-beta") || !refers.contains("alpha") || !refers.contains("dbl") || !refers.contains("u1") {
+        return .Err("expected referred/renamed vars missing")
+    }
+
+    // Verify load-file & in-ns directive.
+    match jolt.comp.loader.load_file_with(mut loader, mut vm, extra_path, loader_test_host) {
+        .Ok(_) => ()
+        .Err(d) => return .Err("load_file_with failed: ${d.message}")
+    }
+    if var_i64(vm, "app.extra", "extra-val") != .Some(77) {
+        return .Err("expected app.extra/extra-val == 77")
+    }
+
+    // Verify :reload re-executes app.lib (counter increments from 1 -> 2, while defonce stays!).
+    if atom_val_i64(vm, "app.lib", "counter") != .Some(1) {
+        return .Err("expected counter == 1 before reload")
+    }
+    match jolt.comp.loader.load_ns_reload_with(mut loader, mut vm, "app.lib", false, loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("reload failed: ${d.message}")
+    }
+    if atom_val_i64(vm, "app.lib", "counter") != .Some(2) {
+        return .Err("expected counter == 2 after :reload")
+    }
+
+    // Verify in-ns inside load-string.
+    let script = pjoin(base, "switch.clj")
+    write_file(script, "(in-ns 'app.switched)\n(def z 88)\n")
+    let _ = jolt.comp.loader.load_file_with(mut loader, mut vm, script, loader_test_host)
+    if var_i64(vm, "app.switched", "z") != .Some(88) {
+        return .Err("expected app.switched/z == 88")
+    }
+
+    .Ok(())
+}
+
+test "jolt_comp_loader_directives_as_refer_rename_exclude_reload_and_builtins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-loader-dir")?
+        let r = run_directives_and_builtins(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 6: Persistent JBC1 cache (cold, warm, macro thaw, invalidate, corrupt)
+// ============================================================================
+
+priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let app = pjoin(src, "c")
+    let cache_dir = pjoin(base, "cache")
+    mkdir_all(app)
+
+    write_file(
+        pjoin(app, "boot.clj"),
+        """
+        (ns c.boot)
+        (defonce boot-count (atom 0))
+        (swap! boot-count inc)
+        (def factor 3)
+        """
+    )
+    write_file(
+        pjoin(app, "mac.clj"),
+        """
+        (ns c.mac)
+        (defmacro scale [x] (list '* x 2))
+        """
+    )
+    write_file(
+        pjoin(app, "mid.clj"),
+        """
+        (ns c.mid (:require [c.boot :as b] [c.mac :refer [scale]]))
+        (def val (scale (+ b/factor 7)))
+        """
+    )
+    write_file(
+        pjoin(app, "main.clj"),
+        """
+        (ns c.main (:require [c.mid :as m]))
+        (def result (+ m/val 1))
+        """
+    )
+
+    let cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+    // 1. Cold run populates JBC1 cache.
+    let vm1 = make_loader_vm()
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "c.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("cold load failed: ${d.message}")
+    }
+    if l1.stats.cache_misses != 4 || l1.stats.cache_hits != 0 {
+        return .Err("expected cold misses=4 hits=0, got misses=${l1.stats.cache_misses} hits=${l1.stats.cache_hits}")
+    }
+    if atom_val_i64(vm1, "c.boot", "boot-count") != .Some(1) {
+        return .Err("cold boot-count != 1")
+    }
+    if var_i64(vm1, "c.main", "result") != .Some(21) {
+        return .Err("cold result != 21")
+    }
+
+    // 2. Warm run in fresh VM + fresh Loader hits cache for ALL 4 namespaces!
+    let vm2 = make_loader_vm()
+    let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "c.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("warm load failed: ${d.message}")
+    }
+    if l2.stats.cache_hits != 4 || l2.stats.cache_misses != 0 {
+        return .Err("expected warm hits=4 misses=0, got hits=${l2.stats.cache_hits} misses=${l2.stats.cache_misses}")
+    }
+    let check_names: [str] = ["c.boot", "c.mac", "c.mid", "c.main"]
+    for nm in check_names {
+        match l2.parsed.get_view(nm) {
+            .Some(u) => if !(u.outcome is .Cached(_)) {
+                return .Err("expected $nm outcome to be .Cached on warm run")
+            }
+            .None => return .Err("missing parsed unit $nm on warm run")
+        }
+    }
+    if atom_val_i64(vm2, "c.boot", "boot-count") != .Some(1) {
+        return .Err("warm boot-count != 1")
+    }
+    if var_i64(vm2, "c.main", "result") != .Some(21) {
+        return .Err("warm result != 21")
+    }
+    // Verify thawed defmacro expands a brand-new uncached expression in vm2!
+    match jolt.comp.compiler.eval_source_with(mut vm2, "user", "(c.mac/scale 21)", "eval", loader_test_host) {
+        .Ok(v) => if jolt.vm.ops.as_i64_exact(vm2.heap, v) != .Some(42) {
+            return .Err("thawed macro expected 42")
+        }
+        .Err(d) => return .Err("thawed macro eval failed: ${d.message}")
+    }
+
+    // 3. Editing non-macro source (c.boot) invalidates ONLY c.boot (hits=3, misses=1).
+    write_file(
+        pjoin(app, "boot.clj"),
+        """
+        (ns c.boot)
+        (defonce boot-count (atom 0))
+        (swap! boot-count inc)
+        (def factor 5)
+        """
+    )
+    let vm3 = make_loader_vm()
+    let l3 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l3, mut vm3, "c.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("post-boot-edit load failed: ${d.message}")
+    }
+    if l3.stats.cache_misses != 1 || l3.stats.cache_hits != 3 {
+        return .Err("expected boot edit misses=1 hits=3, got misses=${l3.stats.cache_misses} hits=${l3.stats.cache_hits}")
+    }
+    if var_i64(vm3, "c.main", "result") != .Some(25) {
+        return .Err("expected updated result == 25")
+    }
+
+    // 4. Editing macro namespace (c.mac) invalidates BOTH c.mac AND consumer c.mid (hits=2, misses=2).
+    write_file(
+        pjoin(app, "mac.clj"),
+        """
+        (ns c.mac)
+        (defmacro scale [x] (list '* x 3))
+        """
+    )
+    let vm4 = make_loader_vm()
+    let l4 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l4, mut vm4, "c.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("post-mac-edit load failed: ${d.message}")
+    }
+    if l4.stats.cache_misses != 2 || l4.stats.cache_hits != 2 {
+        return .Err("expected macro edit misses=2 hits=2, got misses=${l4.stats.cache_misses} hits=${l4.stats.cache_hits}")
+    }
+    if var_i64(vm4, "c.main", "result") != .Some(37) {
+        return .Err("expected updated macro result == 37")
+    }
+
+    // 5. Corrupting a .jbc1 file falls back cleanly to source compile and heals cache!
+    let .Some(main_jbc) = find_cache_file_containing(cache_dir, "c.main") else {
+        return .Err("could not locate c.main .jbc1 cache file")
+    }
+    let orig_bytes = std.sys.Fs.read(main_jbc) catch {
+        std.sys.IoError { .. } => return .Err("failed to read main_jbc")
+    }
+    let last_idx = orig_bytes.len() - 1
+    orig_bytes[last_idx] = orig_bytes[last_idx] ^ 0xffu8
+    write_bytes(main_jbc, orig_bytes)
+
+    let vm5 = make_loader_vm()
+    let l5 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l5, mut vm5, "c.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("corrupt-cache fallback failed: ${d.message}")
+    }
+    if l5.stats.cache_misses != 1 || l5.stats.cache_hits != 3 {
+        return .Err("expected corrupt fallback misses=1 hits=3, got misses=${l5.stats.cache_misses} hits=${l5.stats.cache_hits}")
+    }
+    if var_i64(vm5, "c.main", "result") != .Some(37) {
+        return .Err("corrupt fallback wrong result")
+    }
+
+    // Subsequent run hits healed cache (hits=4, misses=0).
+    let vm6 = make_loader_vm()
+    let l6 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l6, mut vm6, "c.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("healed-cache load failed: ${d.message}")
+    }
+    if l6.stats.cache_hits != 4 || l6.stats.cache_misses != 0 {
+        return .Err("expected healed hits=4 misses=0")
+    }
+
+    // Also verify truncation & bad magic fail decode cleanly.
+    let .Some(any_jbc) = find_first_file_with_ext(cache_dir, ".jbc1") else {
+        return .Err("no .jbc1 file found")
+    }
+    let valid_b = std.sys.Fs.read(any_jbc) catch {
+        std.sys.IoError { .. } => return .Err("read any_jbc failed")
+    }
+    if jolt.comp.cache.decode_cached_ns(valid_b.view_of(), .None, .None).is_err() {
+        return .Err("expected valid JBC1 to decode")
+    }
+    let bad_magic = valid_b.slice(0, valid_b.len())
+    bad_magic[0] = 'X'
+    if jolt.comp.cache.decode_cached_ns(bad_magic.view_of(), .None, .None).is_ok() {
+        return .Err("expected bad magic to fail decode")
+    }
+    let bad_ver = valid_b.slice(0, valid_b.len())
+    bad_ver[4] = 99u8
+    if jolt.comp.cache.decode_cached_ns(bad_ver.view_of(), .None, .None).is_ok() {
+        return .Err("expected bad version to fail decode")
+    }
+    let trunc = valid_b.slice(0, 12)
+    if jolt.comp.cache.decode_cached_ns(trunc.view_of(), .None, .None).is_ok() {
+        return .Err("expected truncated JBC1 to fail decode")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_jbc1_cache_cold_warm_invalidate_and_corrupt_fallback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-loader-cache")?
+        let r = run_jbc1_cache(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 7: CacheConfig.from_env and cache_key formatting
+// ============================================================================
+
+test "jolt_comp_loader_cache_config_env_and_key" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("JOLT_CACHE_DIR")
+        std.sys.Env.Test.unset("JOLT_AOT_CACHE")
+        let dflt = jolt.comp.cache.CacheConfig.from_env("/tmp/jolt-default")
+        assert dflt.enabled
+        assert dflt.dir == "/tmp/jolt-default"
+
+        std.sys.Env.Test.set("JOLT_CACHE_DIR", "/tmp/jolt-override")
+        let ov = jolt.comp.cache.CacheConfig.from_env("/tmp/jolt-default")
+        assert ov.enabled
+        assert ov.dir == "/tmp/jolt-override"
+
+        std.sys.Env.Test.set("JOLT_AOT_CACHE", "0")
+        let off = jolt.comp.cache.CacheConfig.from_env("/tmp/jolt-default")
+        assert !off.enabled
+        assert off.dir == "/tmp/jolt-override"
+
+        std.sys.Env.Test.set("JOLT_AOT_CACHE", "1")
+        let on = jolt.comp.cache.CacheConfig.from_env("/tmp/jolt-default")
+        assert on.enabled
+    }
+
+    let k1 = jolt.comp.cache.cache_key("app.core/util", 0x1234u64, 0xabcdu64)
+    let k2 = jolt.comp.cache.cache_key("app.core/util", 0x1234u64, 0xabceu64)
+    assert k1 != k2
+    assert k1.contains("app.core_util")
+    assert k1.contains("0000000000001234")
+    assert k1.contains("000000000000abcd")
+    assert !k1.contains("/")
+}
