@@ -43,8 +43,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process ends. They free state that a thread still running may be using. C stdio is
   still flushed, and shutdown hooks run as before.
 
+- Throwing an exception and catching it in a caller takes about half the time it
+  did. So do `clojure.string/replace` and `split` on a run of a character class, by a
+  factor of three to eight, and reading a form through a `PushbackReader` over a
+  `BufferedReader`, by up to twenty.
+- The hash of a proxy over `APersistentVector` or `APersistentSet` is kept in the
+  proxy, as the JVM keeps it, instead of being worked out on every call.
+- `jolt script` reads a deftype's fields and calls protocol methods through the same
+  site caches as `jolt run`. Parsers run 18 to 30% faster there.
+
 ### Fixed
 
+- `(read r)` over `#_x )` answered end of input and threw away the rest of the
+  stream. A closing delimiter where a form is required is "Unmatched delimiter" and
+  the next read goes on past it, after `#_`, `^`, `'`, `@` and `#'` too.
+- `:line` and `:column` metadata counts a lone carriage return as a line end, as
+  `LineNumberingPushbackReader` does.
+- `proxy-super` works in a proxy of `APersistentVector`, `APersistentSet` or an
+  abstract class such as `java.util.AbstractList`, and reaches `java.lang.Object`'s
+  methods in one of interfaces alone. It threw IllegalArgumentException.
+- `(io/file nil "routes.edn")` is the relative file `routes.edn`. It was
+  `/routes.edn`, so an Aero include beside a config with no parent directory failed.
+- A child thread that throws an exception its parent is still handling reports its
+  own throw, not the parent's.
 - **Windows: `jolt nrepl-server`, and any command in a project with a `:git/tag`
   dependency, failed with `variable proc-win-FILE-SHARE-DELETE is not bound`.** So
   did every process started with a redirected stream. Broken since 0.8.36.

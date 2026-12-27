@@ -133,7 +133,7 @@
 
 ;; The virtual-register slot holding the current fiber record (0 = not on a
 ;; fiber — a fresh thread starts every slot at fixnum 0, NOT #f). Allocated
-;; with the other vregs in rt.ss (jolt-vreg-site 2 / catch-line 3 /
+;; with the other vregs in rt.ss (jolt-vreg-site 2 / throw-state 3 /
 ;; print-readably 4); this duplicate definition keeps the file self-contained
 ;; for the standalone gate and is a harmless re-define under the full boot.
 (define jolt-vreg-current-fiber 0)

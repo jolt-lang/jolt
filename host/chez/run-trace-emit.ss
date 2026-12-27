@@ -402,4 +402,41 @@
 (gate-check "(15) 0 snapshots as no site" (jolt-site-snapshot) #f)
 (jolt-site-reset!)
 
+;; A rethrow preserves the original raise. After a handler returns, the very
+;; same throwable can be thrown from a different site, including on a child
+;; thread forked while the parent is still handling it.
+(define (catch-at v site)
+  (jolt-site! (box site))
+  (let ((r (call/1cc (lambda (k) (jolt-guard-body k (jolt-throw v))))))
+    (jolt-unwrap-throw (jolt-caught-val r))))
+(let ((v (jolt-host-throwable "java.lang.Exception" "again"))
+      (child-site #f))
+  (gate-check "(16) catch preserves identity" (eq? (catch-at v '("first" . 1)) v) #t)
+  (let ((k (jolt-error-continuation v)))
+    (catch-at v '("rethrow" . 2))
+    (gate-check "(16) rethrow keeps the continuation" (and k (eq? k (jolt-error-continuation v))) #t))
+  (let ((prev (jolt-catch-enter!)))
+    (thread-join
+      (fork-thread
+        (lambda ()
+          (catch-at v '("child" . 3))
+          (set! child-site (jolt-throw-site))
+          (jolt-catch-complete!))))
+    (gate-check "(16) child gets its own raise" child-site '("child" . 3))
+    (gate-check "(16) child did not clear the parent capture" (pair? (jolt-throw-cont)) #t)
+    (catch-at 'inner '("inner" . 4))
+    (let ((outer (jolt-catch-enter!)))
+      (gate-check "(16) nested handler sees its own site" (jolt-throw-site) '("inner" . 4))
+      (jolt-catch-leave! outer)
+      (jolt-catch-complete!))
+    (gate-check "(16) outer handler still sees the first site" (jolt-throw-site) '("first" . 1))
+    (jolt-catch-leave! prev)
+    (jolt-catch-complete!))
+  (catch-at v '("later" . 5))
+  (gate-check "(16) throwing again gets a new site" (jolt-throw-site) '("later" . 5))
+  (jolt-catch-complete!)
+  (gate-check "(16) completed catch releases frames" (jolt-error-continuation v) #f)
+  (gate-check "(16) completed catch releases site" (jolt-throw-site) #f))
+(jolt-site-reset!)
+
 (gate-summary "trace-emit")

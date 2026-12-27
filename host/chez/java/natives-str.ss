@@ -2030,35 +2030,23 @@
                             (loop next next out2 nout2)))
                       (loop start (fx+ i 1) out nout)))))))))
 
-;; Fast splitter for a simple positive ASCII [...]+ class (e.g. #"[ \t]+").
-(define (str-split-cset+-pvec s tbl limit)
+;; A run of a single character class always consumes at least one character.
+;; Use the same ASCII table and Unicode ranges as re-find and replace.
+(define (str-split-cset+-pvec s cs limit)
   (let* ((s (jolt-need-str s))
-         (len (string-length s)))
-    (if (or (fx=? limit 1) (fx=? len 0))
-        (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
-        (let ((cap (and (fx>? limit 0) (fx- limit 1)))
-              (drop-trailing? (fx=? limit 0)))
-          (let loop ((start 0) (i 0) (out '()) (nout 0))
-            (if (fx>=? i len)
-                (if (fx=? nout 0)
-                    (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
-                    (let ((tail-part (if (fx=? start len) "" (substring s start len))))
-                      (split-finish-rev (cons tail-part out) (fx+ nout 1) drop-trailing?)))
-                (let ((k (char->integer (sa-ustring-ref s i))))
-                  (if (and (fx<? k 128) (sa-uvector-ref tbl k))
-                      (let skip ((j (fx+ i 1)))
-                        (if (and (fx<? j len)
-                                 (let ((k2 (char->integer (sa-ustring-ref s j))))
-                                   (and (fx<? k2 128) (sa-uvector-ref tbl k2))))
-                            (skip (fx+ j 1))
-                            (let* ((part (if (fx=? start i) "" (substring s start i)))
-                                   (out2 (cons part out))
-                                   (nout2 (fx+ nout 1)))
-                              (if (and cap (fx>=? nout2 cap))
-                                  (let ((rest-part (if (fx=? j len) "" (substring s j len))))
-                                    (rev-list->pvec (cons rest-part out2) (fx+ nout2 1)))
-                                  (loop j j out2 nout2)))))
-                      (loop start (fx+ i 1) out nout)))))))))
+         (len (string-length s))
+         (cap (and (fx>? limit 0) (fx- limit 1))))
+    (let loop ((start 0) (out '()) (nout 0))
+      (let ((i (if (and cap (fx=? nout cap)) -1 (rx-find-cset s cs start len))))
+        (cond
+          ((fx>=? i 0)
+           (loop (rx-scan-cset-fwd s cs (fx+ i 1) len)
+                 (cons (if (fx=? start i) "" (substring s start i)) out)
+                 (fx+ nout 1)))
+          ((fx=? nout 0) (mk-pvec 1 pv-bits pv-empty-node (vector s) #f))
+          (else
+           (split-finish-rev (cons (substring s start len) out) (fx+ nout 1)
+                             (fx=? limit 0))))))))
 
 ;; Fast splitter for #"\r?\n" (clojure.string/split-lines and explicit #"\r?\n").
 ;; Scanning for \n and dropping an immediately preceding \r matches \r?\n
@@ -2140,10 +2128,13 @@
           (case (car plan)
             ((lit) (str-split-lit-pvec s (cdr plan) limit))
             ((char+) (str-split-char+-pvec s (cdr plan) limit))
-            ((cset+) (str-split-cset+-pvec s (cdr plan) limit))
             ((cset) (str-split-cset-pvec s (cdr plan) limit))
             (else (str-split-engine-pvec (regex-t-irx pat) s limit))))
-         (else (str-split-engine-pvec (regex-t-irx pat) s limit)))))
+         (else
+          (let ((search (regex-t-search-plan pat)))
+            (if (eq? (vector-ref search 0) 'cset+)
+                (str-split-cset+-pvec s (vector-ref search 1) limit)
+                (str-split-engine-pvec (regex-t-irx pat) s limit)))))))
     ((string? pat)
      (let ((plen (string-length pat)))
        (cond
@@ -2198,7 +2189,7 @@
   (let ((lit (literal-replace-text pat repl)))
     (cond
       (lit (str-replace-literal s lit repl))
-      ((jolt-regex? pat) (re-replace (regex-t-irx pat) s repl #t))
+      ((jolt-regex? pat) (rx-replace-all pat s repl))
       ;; literal match: a char/number match or replacement (str/replace s \a \b)
       ;; coerces to a string, as on the JVM.
       (else (str-replace-literal s (str-needle pat) (str-needle repl))))))
