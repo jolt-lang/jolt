@@ -47,7 +47,7 @@ pub struct ParsedUnit {
     pub outcome: ParseOutcome
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct BootTimingStats {
     pub discover_ms: u64
     pub parse_ms: u64
@@ -55,6 +55,7 @@ pub struct BootTimingStats {
     pub init_ms: u64
     pub cache_hits: u64
     pub cache_misses: u64
+    pub cache_write_errors: u64
     pub ns_count: u64
     pub form_count: u64
 }
@@ -67,6 +68,7 @@ pub fn BootTimingStats.new() -> BootTimingStats {
         init_ms: 0
         cache_hits: 0
         cache_misses: 0
+        cache_write_errors: 0
         ns_count: 0
         form_count: 0
     }
@@ -78,6 +80,8 @@ pub struct Loader {
     pub parsed: Map<str, ParsedUnit>
     pub ns_state: Map<str, NsLoadState>
     pub macro_fingerprints: Map<str, u64>
+    pub source_fingerprints: Map<str, u64>
+    pub cache_write_diagnostics: Vec<str>
     pub stats: BootTimingStats
     pub verbose: bool
     pub parallel_enabled: bool
@@ -137,6 +141,8 @@ pub fn Loader.new(roots: Vec<str>, cache: jolt.comp.cache.CacheConfig) -> Loader
         parsed: Map.new()
         ns_state: Map.new()
         macro_fingerprints: Map.new()
+        source_fingerprints: Map.new()
+        cache_write_diagnostics: []
         stats: BootTimingStats.new()
         verbose: false
         parallel_enabled: true
@@ -369,7 +375,12 @@ priv fn sync_read_ctx_from_vm(
             } else {
                 false
             }
-            if !mapped_here && !rctx.refers.contains(ck) {
+            let excluded_here = if cur_nid_opt is .Some(nid) {
+                env.namespaces[nid.to_u64()].exclusions.contains(ck)
+            } else {
+                false
+            }
+            if !mapped_here && !excluded_here && !rctx.refers.contains(ck) {
                 rctx.refers.insert(move ck, "clojure.core")
             }
         }
@@ -392,7 +403,12 @@ priv fn sync_read_ctx_from_vm(
         } else {
             false
         }
-        if !mapped_here && !rctx.refers.contains(mn) {
+        let excluded_here = if cur_nid_opt is .Some(nid) {
+            env.namespaces[nid.to_u64()].exclusions.contains(mn)
+        } else {
+            false
+        }
+        if !mapped_here && !excluded_here && !rctx.refers.contains(mn) {
             rctx.refers.insert(mn.clone(), "clojure.core")
         }
     }
@@ -402,21 +418,41 @@ priv fn sync_read_ctx_from_vm(
 priv fn exec_proto_with_host(
     mut vm: jolt.vm.eval.Vm,
     proto_id: u32,
+    cur_ns_id: u32,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let nsu = cur_ns_id.to_u64()
+    if nsu < vm.env.namespaces.len() && vm.env.namespaces[nsu].name_val.is_nil() {
+        let ns_name = vm.env.namespaces[nsu].name.clone()
+        vm.env.namespaces[nsu].name_val = jolt.vm.heap.alloc_string(mut vm.heap, ns_name)
+    }
+
     let saved_queue = std.mem.take(mut vm.ready_queue)
     let saved_head = vm.ready_head
     let saved_cur = vm.cur_fiber_slot
     vm.ready_head = 0
+    vm.cur_fiber_slot = jolt.vm.value.NO_ID
 
-    let (slot, _fid, _h) = jolt.vm.fiber.alloc_fiber_slot(
+    let suspended_slots: Vec<u32> = []
+    if saved_cur != jolt.vm.value.NO_ID {
+        suspended_slots.push(saved_cur)
+    }
+    for i in saved_head..saved_queue.len() {
+        suspended_slots.push(saved_queue[i])
+    }
+    vm.saved_ready_queues.push(move suspended_slots)
+
+    let root_m = jolt.vm.heap.root_mark(vm.heap)
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
         mut vm,
-        vm.env.user_ns_id,
+        cur_ns_id,
         jolt.vm.value.NO_ID,
         0u32,
         1u64,
         true
     )
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+
     let ar = vm.protos[proto_id.to_u64()].arities[0]
     let max_r = vm.protos[proto_id.to_u64()].max_regs.to_u64()
     let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r)
@@ -439,6 +475,10 @@ priv fn exec_proto_with_host(
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
     jolt.vm.eval.run_scheduler_with(mut vm, host_dispatch)
 
+    let sq_len = vm.saved_ready_queues.len()
+    if sq_len > 0 {
+        vm.saved_ready_queues.truncate(sq_len - 1)
+    }
     vm.ready_queue = move saved_queue
     vm.ready_head = saved_head
     vm.cur_fiber_slot = saved_cur
@@ -448,16 +488,23 @@ priv fn exec_proto_with_host(
     {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
-    match vm.fibers[su].state {
+    let out = match vm.fibers[su].state {
         .Done => .Ok(vm.fibers[su].result)
         .Dead => .Err(vm.fibers[su].error)
         _ => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "fiber did not terminate", nil_v))
     }
+    jolt.vm.heap.pop_roots(mut vm.heap, root_m)
+    out
 }
 
 priv fn set_current_ns_var(mut vm: jolt.vm.eval.Vm, ns_name: str) {
+    let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
+    let nsu = ns_id.to_u64()
+    let s = jolt.vm.heap.alloc_string(mut vm.heap, ns_name)
+    if vm.env.namespaces[nsu].name_val.is_nil() {
+        vm.env.namespaces[nsu].name_val = s
+    }
     if vm.env.ns_var_id != jolt.vm.value.NO_ID {
-        let s = jolt.vm.heap.alloc_string(mut vm.heap, ns_name)
         jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, s)
     }
 }
@@ -526,6 +573,37 @@ priv fn fnv_mix_str(h: u64, s: str) -> u64 {
     acc
 }
 
+priv fn compute_dep_source_hash(loader: Loader, spec: jolt.comp.cache.CachedNsSpec) -> u64 {
+    let has_dep = false
+    let h: u64 = 14695981039346656037u64
+    for i in 0..spec.r#requires.len() {
+        let req = spec.r#requires[i]
+        if !should_load_require(req) {
+            continue
+        }
+        has_dep = true
+        h = fnv_mix_str(h, req.ns_name)
+        let fp = match loader.source_fingerprints.get_view(req.ns_name) {
+            .Some(v) => v.to_owned()
+            .None => 0u64
+        }
+        h = fnv_mix_u64(h, fp)
+    }
+    if has_dep {
+        if h == 0u64 { 1u64 } else { h }
+    } else {
+        0u64
+    }
+}
+
+priv fn compute_ns_source_fingerprint(ns_name: str, source_hash: u64, dep_source_hash: u64) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = fnv_mix_str(h, ns_name)
+    h = fnv_mix_u64(h, source_hash)
+    h = fnv_mix_u64(h, dep_source_hash)
+    if h == 0u64 { 1u64 } else { h }
+}
+
 priv fn compute_dep_macro_hash(loader: Loader, spec: jolt.comp.cache.CachedNsSpec) -> u64 {
     let has_dep = false
     let h: u64 = 14695981039346656037u64
@@ -542,7 +620,28 @@ priv fn compute_dep_macro_hash(loader: Loader, spec: jolt.comp.cache.CachedNsSpe
         }
         h = fnv_mix_u64(h, fp)
     }
-    if has_dep { h } else { 0u64 }
+    if has_dep && spec.has_defmacro {
+        h = fnv_mix_u64(h, 0x6d6163726fu64)
+        h = fnv_mix_u64(h, compute_dep_source_hash(loader, spec))
+    }
+    if has_dep {
+        if h == 0u64 { 1u64 } else { h }
+    } else {
+        0u64
+    }
+}
+
+priv fn ns_has_any_macro(vm: jolt.vm.eval.Vm, ns_name: str) -> bool {
+    if jolt.vm.var_ns.find_ns(vm.env, ns_name) is .Some(nid) {
+        let vs = vm.env.namespaces[nid.to_u64()].mappings.values_view()
+        for i in 0..vs.len() {
+            let vu = vs[i].to_u64()
+            if vu < vm.env.vars.len() && vm.env.vars[vu].is_macro {
+                return true
+            }
+        }
+    }
+    false
 }
 
 priv fn compute_ns_macro_fingerprint(
@@ -550,6 +649,7 @@ priv fn compute_ns_macro_fingerprint(
     ns_name: str,
     source_hash: u64,
     dep_macro_hash: u64,
+    dep_source_hash: u64,
     has_defmacro: bool
 ) -> u64 {
     let macro_names: Vec<str> = []
@@ -572,6 +672,7 @@ priv fn compute_ns_macro_fingerprint(
     h = fnv_mix_str(h, ns_name)
     h = fnv_mix_u64(h, source_hash)
     h = fnv_mix_u64(h, dep_macro_hash)
+    h = fnv_mix_u64(h, dep_source_hash)
     for nm in macro_names {
         h = fnv_mix_str(h, nm)
     }
@@ -851,12 +952,48 @@ priv fn parse_full_ns_form(
             continue
         }
         if is_bare_kw(heap, citems[0], "require") || is_bare_kw(heap, citems[0], "require-macros") {
+            let req_start = spec.r#requires.len()
+            let clause_reload = false
+            let clause_reload_all = false
             for j in 1..citems.len() {
-                parse_libspec_jval(heap, citems[j], .None, false, mut spec.r#requires)?
+                if is_bare_kw(heap, citems[j], "reload") {
+                    clause_reload = true
+                } else if is_bare_kw(heap, citems[j], "reload-all") {
+                    clause_reload = true
+                    clause_reload_all = true
+                } else if is_bare_kw(heap, citems[j], "verbose") {
+                    continue
+                } else {
+                    parse_libspec_jval(heap, citems[j], .None, false, mut spec.r#requires)?
+                }
+            }
+            if clause_reload || clause_reload_all {
+                for k in req_start..spec.r#requires.len() {
+                    spec.r#requires[k].reload = spec.r#requires[k].reload || clause_reload
+                    spec.r#requires[k].reload_all = spec.r#requires[k].reload_all || clause_reload_all
+                }
             }
         } else if is_bare_kw(heap, citems[0], "use") {
+            let req_start = spec.r#requires.len()
+            let clause_reload = false
+            let clause_reload_all = false
             for j in 1..citems.len() {
-                parse_libspec_jval(heap, citems[j], .None, true, mut spec.r#requires)?
+                if is_bare_kw(heap, citems[j], "reload") {
+                    clause_reload = true
+                } else if is_bare_kw(heap, citems[j], "reload-all") {
+                    clause_reload = true
+                    clause_reload_all = true
+                } else if is_bare_kw(heap, citems[j], "verbose") {
+                    continue
+                } else {
+                    parse_libspec_jval(heap, citems[j], .None, true, mut spec.r#requires)?
+                }
+            }
+            if clause_reload || clause_reload_all {
+                for k in req_start..spec.r#requires.len() {
+                    spec.r#requires[k].reload = spec.r#requires[k].reload || clause_reload
+                    spec.r#requires[k].reload_all = spec.r#requires[k].reload_all || clause_reload_all
+                }
             }
         } else if is_bare_kw(heap, citems[0], "import") {
             for j in 1..citems.len() {
@@ -979,10 +1116,21 @@ priv fn wire_ns_spec(
 ) -> Result<(), jolt.comp.compiler.CompileDiag> {
     let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, spec.name)
     set_current_ns_var(mut vm, spec.name)
-    for i in 0..spec.r#requires.len() {
-        wire_single_require(mut vm, ns_id, spec.r#requires[i], file)?
-    }
     let nsu = ns_id.to_u64()
+    for i in 0..spec.refer_clojure_excludes.len() {
+        let ex = spec.refer_clojure_excludes[i]
+        let _ = vm.env.namespaces[nsu].exclusions.insert(ex.clone())
+        let from_core = match vm.env.namespaces[nsu].refers.get_view(ex) {
+            .Some(vid_v) => {
+                let vi = vid_v.to_owned().to_u64()
+                vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
+            }
+            .None => false
+        }
+        if from_core {
+            let _ = vm.env.namespaces[nsu].refers.remove(ex)
+        }
+    }
     let rks = spec.refer_clojure_renames.keys_view()
     let rvs = spec.refer_clojure_renames.values_view()
     for i in 0..rks.len() {
@@ -990,8 +1138,8 @@ priv fn wire_ns_spec(
             vm.env.namespaces[nsu].refers.insert(rvs[i].clone(), vid)
         }
     }
-    for i in 0..spec.refer_clojure_excludes.len() {
-        let _ = vm.env.namespaces[nsu].refers.remove(spec.refer_clojure_excludes[i])
+    for i in 0..spec.r#requires.len() {
+        wire_single_require(mut vm, ns_id, spec.r#requires[i], file)?
     }
     for i in 0..spec.imports.len() {
         let imp = spec.imports[i]
@@ -1231,14 +1379,17 @@ priv fn eval_require_directive(
     mut reloaded_set: Set<str>,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let reload_flag = false
     let reload_all_flag = parent_reload_all
     let specs: Vec<jolt.comp.cache.CachedRequireSpec> = []
     for i in 0..args.len() {
         let arg = args[i]
         if is_bare_kw(vm.heap, arg, "reload") {
+            reload_flag = true
             continue
         }
         if is_bare_kw(vm.heap, arg, "reload-all") {
+            reload_flag = true
             reload_all_flag = true
             continue
         }
@@ -1254,7 +1405,7 @@ priv fn eval_require_directive(
     for i in 0..specs.len() {
         let req = specs[i]
         if should_load_require(req) {
-            let do_reload = req.reload || reload_all_flag
+            let do_reload = req.reload || reload_flag || reload_all_flag
             let do_reload_all = req.reload_all || reload_all_flag
             load_ns_internal(mut loader, mut vm, req.ns_name, do_reload, do_reload_all, mut reloaded_set, host_dispatch)?
         }
@@ -1602,8 +1753,9 @@ priv fn eval_top_level_form(
     st.entry_proto_ids.push(pid)
     st.forms_evaled += 1
 
+    let cur_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, st.cur_ns)
     let t_init = std.time.Timer.start()
-    let exec_res = exec_proto_with_host(mut vm, pid, host_dispatch)
+    let exec_res = exec_proto_with_host(mut vm, pid, cur_ns_id, host_dispatch)
     loader.stats.init_ms += t_init.elapsed_ms()
     let out = match exec_res {
         .Ok(v) => .Ok(v)
@@ -1677,9 +1829,16 @@ priv fn compile_and_exec_tree(
         .None => empty_cached_ns_spec(ns_name, header.has_defmacro, header.has_top_level_require)
     }
     spec.form_count = st.forms_evaled
+    if !spec.has_defmacro && ns_has_any_macro(vm, ns_name) {
+        spec.has_defmacro = true
+    }
+
+    let dep_src_hash = compute_dep_source_hash(loader, spec)
+    let my_src_fp = compute_ns_source_fingerprint(ns_name, source_hash, dep_src_hash)
+    loader.source_fingerprints.insert(ns_name.clone(), my_src_fp)
 
     let dep_macro_hash = compute_dep_macro_hash(loader, spec)
-    let my_fp = compute_ns_macro_fingerprint(vm, ns_name, source_hash, dep_macro_hash, spec.has_defmacro)
+    let my_fp = compute_ns_macro_fingerprint(vm, ns_name, source_hash, dep_macro_hash, dep_src_hash, spec.has_defmacro)
     loader.macro_fingerprints.insert(ns_name.clone(), my_fp)
 
     // Persist JBC1 entry if eligible (no top-level dynamic require, no new types/protocols).
@@ -1703,13 +1862,20 @@ priv fn compile_and_exec_tree(
             source_hash,
             dep_macro_hash
         ) is .Ok(encoded) {
-            let _ = jolt.comp.cache.write_cache_entry(
+            if jolt.comp.cache.write_cache_entry(
                 loader.cache,
                 ns_name,
                 source_hash,
                 dep_macro_hash,
                 encoded.view_of()
-            )
+            ) is .Err(msg) {
+                loader.stats.cache_write_errors += 1
+                if loader.verbose {
+                    let diag_msg = "jolt cache write failed ($ns_name): $msg"
+                    loader.cache_write_diagnostics.push(diag_msg.clone())
+                    dbg(diag_msg)
+                }
+            }
         }
     }
     .Ok(())
@@ -1724,14 +1890,22 @@ priv fn load_cached_entry_after_deps(
     entry: jolt.comp.cache.CachedNsEntry,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<bool, jolt.comp.compiler.CompileDiag> needs { std.sys.Clock } {
-    wire_ns_spec(mut vm, entry.ns_spec, file)?
+    let tx = jolt.comp.cache.begin_install_tx(vm, entry)
     let entry_pids = match jolt.comp.cache.install_cached_ns(mut vm, entry) {
         .Ok(pids) => move pids
-        .Err(_) => return .Ok(false)
+        .Err(_) => {
+            jolt.comp.cache.rollback_install_tx(mut vm, move tx)
+            return .Ok(false)
+        }
     }
+    if wire_ns_spec(mut vm, entry.ns_spec, file) is .Err(_) {
+        jolt.comp.cache.rollback_install_tx(mut vm, move tx)
+        return .Ok(false)
+    }
+    let cur_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, entry.ns_spec.name)
     let t_init = std.time.Timer.start()
     for pid in entry_pids {
-        let exec_res = exec_proto_with_host(mut vm, pid, host_dispatch)
+        let exec_res = exec_proto_with_host(mut vm, pid, cur_ns_id, host_dispatch)
         match exec_res {
             .Ok(_) => ()
             .Err(exc) => {
@@ -1744,15 +1918,33 @@ priv fn load_cached_entry_after_deps(
     loader.stats.cache_hits += 1
     loader.stats.ns_count += 1
     loader.stats.form_count += entry.ns_spec.form_count
+    let dep_src_hash = compute_dep_source_hash(loader, entry.ns_spec)
+    let my_src_fp = compute_ns_source_fingerprint(ns_name, source_hash, dep_src_hash)
+    loader.source_fingerprints.insert(ns_name.clone(), my_src_fp)
     let my_fp = compute_ns_macro_fingerprint(
         vm,
         ns_name,
         source_hash,
         entry.dep_macro_hash,
+        dep_src_hash,
         entry.ns_spec.has_defmacro
     )
     loader.macro_fingerprints.insert(ns_name.clone(), my_fp)
     .Ok(true)
+}
+
+priv fn evict_unloaded_parsed(mut loader: Loader) {
+    let ks = loader.parsed.keys_view()
+    let to_remove: Vec<str> = []
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if !(loader.ns_state.get_view(k) is .Some(.Loaded)) {
+            to_remove.push(k.clone())
+        }
+    }
+    for k in to_remove {
+        let _ = loader.parsed.remove(k)
+    }
 }
 
 priv fn load_ns_claimed(
@@ -1787,13 +1979,28 @@ priv fn load_ns_claimed(
             )
         }
         .Cached(entry) => {
-            // 1. Load all required dependencies in exact source order first.
+            let target_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, entry.ns_spec.name)
+            let pre_ns_snap = jolt.comp.cache.snapshot_ns(vm.env, target_ns_id)
+            // 1. Load and wire all required dependencies in exact source order (matching cold DFS).
             for i in 0..entry.ns_spec.r#requires.len() {
                 let req = entry.ns_spec.r#requires[i]
                 if should_load_require(req) {
                     let do_reload = req.reload || reload_all
                     let do_reload_all = req.reload_all || reload_all
-                    load_ns_internal(mut loader, mut vm, req.ns_name, do_reload, do_reload_all, mut reloaded_set, host_dispatch)?
+                    match load_ns_internal(mut loader, mut vm, req.ns_name, do_reload, do_reload_all, mut reloaded_set, host_dispatch) {
+                        .Ok(()) => ()
+                        .Err(d) => {
+                            jolt.comp.cache.restore_ns_wiring(mut vm.env, move pre_ns_snap)
+                            return .Err(move d)
+                        }
+                    }
+                }
+                match wire_single_require(mut vm, target_ns_id, req, unit.file) {
+                    .Ok(()) => ()
+                    .Err(d) => {
+                        jolt.comp.cache.restore_ns_wiring(mut vm.env, move pre_ns_snap)
+                        return .Err(move d)
+                    }
                 }
             }
             // 2. Verify transitive dependency macro fingerprint.
@@ -1848,7 +2055,8 @@ priv fn load_ns_claimed(
                 }
             }
 
-            // 3. Stale/corrupt/macro-changed/reload fallback: re-parse from source and compile.
+            // 3. Stale/corrupt/macro-changed/reload fallback: restore ns wiring, re-parse from source and compile.
+            jolt.comp.cache.restore_ns_wiring(mut vm.env, move pre_ns_snap)
             let sbytes: [u8] = unit.source
             let tree = jolt.parser.parse_bytes(sbytes) catch {
                 perr => {
@@ -1941,9 +2149,10 @@ priv fn load_ns_internal(
             .Ok(())
         }
         .Err(diag) => {
-            // Release claim and evict stale parse entry so retries succeed cleanly!
+            // Release claim and evict unloaded prefetched parse entries so retries succeed cleanly!
             loader.ns_state.insert(ns_name.clone(), .Unloaded)
             let _ = loader.parsed.remove(ns_name)
+            evict_unloaded_parsed(mut loader)
             let _ = loader.failed_ns.insert(ns_name.clone())
             .Err(move diag)
         }
@@ -1961,7 +2170,11 @@ pub fn load_ns_with(
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let reloaded: Set<str> = Set.new()
-    load_ns_internal(mut loader, mut vm, ns_name, false, false, mut reloaded, host_dispatch)
+    let res = load_ns_internal(mut loader, mut vm, ns_name, false, false, mut reloaded, host_dispatch)
+    if res.is_err() {
+        evict_unloaded_parsed(mut loader)
+    }
+    res
 }
 
 pub fn load_ns_reload_with(
@@ -1972,7 +2185,11 @@ pub fn load_ns_reload_with(
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let reloaded: Set<str> = Set.new()
-    load_ns_internal(mut loader, mut vm, ns_name, true, reload_all, mut reloaded, host_dispatch)
+    let res = load_ns_internal(mut loader, mut vm, ns_name, true, reload_all, mut reloaded, host_dispatch)
+    if res.is_err() {
+        evict_unloaded_parsed(mut loader)
+    }
+    res
 }
 
 pub fn load_ns(
@@ -1983,7 +2200,7 @@ pub fn load_ns(
     load_ns_with(mut loader, mut vm, ns_name, jolt.comp.compiler.dispatch_compiler_host)
 }
 
-pub fn load_file_with(
+priv fn load_file_body(
     mut loader: Loader,
     mut vm: jolt.vm.eval.Vm,
     path: str,
@@ -2046,6 +2263,19 @@ pub fn load_file_with(
     loader.stats.ns_count += 1
     loader.stats.form_count += st.forms_evaled
     .Ok(last_v)
+}
+
+pub fn load_file_with(
+    mut loader: Loader,
+    mut vm: jolt.vm.eval.Vm,
+    path: str,
+    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let res = load_file_body(mut loader, mut vm, path, host_dispatch)
+    if res.is_err() {
+        evict_unloaded_parsed(mut loader)
+    }
+    res
 }
 
 pub fn load_file(

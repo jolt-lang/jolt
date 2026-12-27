@@ -1156,3 +1156,1156 @@ test "jolt_comp_loader_cache_config_env_and_key" {
     assert k1.contains("000000000000abcd")
     assert !k1.contains("/")
 }
+
+// ============================================================================
+// Wave 2C-Fix Regression Tests (Codex Review #3: 14 findings)
+// ============================================================================
+
+priv fn reg_host_dispatch(
+    mut vm: jolt.vm.eval.Vm,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let name = if host_fn_id.to_u64() < vm.host_fns.len() {
+        vm.host_fns[host_fn_id.to_u64()].name.clone()
+    } else {
+        return loader_test_host(mut vm, host_fn_id, args)
+    }
+    match name {
+        "ltest.reg/gc-now" => {
+            let _stats = jolt.vm.eval.collect_vm_gc(mut vm)
+            .Ok(jolt.vm.value.JVal.true_val())
+        }
+        "ltest.reg/alloc-and-spawn-gc" => {
+            let gc_hid = vm.host_fn_by_name.lookup("ltest.reg/gc-now") ?? 0u32
+            let gc_proto = jolt.vm.bytecode.FnProto {
+                id: 0, name: "__gc_spawn", ns_name: "user"
+                arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+                max_regs: 1
+                code: [
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, gc_hid.to_u8(), 0u8),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+                ]
+                consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+                call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+            }
+            let gc_pid = jolt.vm.eval.register_proto(mut vm, move gc_proto).ok() ?? 0u32
+            let (qslot, _qfid, _qh) = jolt.vm.fiber.alloc_fiber_slot(
+                mut vm,
+                vm.env.user_ns_id,
+                jolt.vm.value.NO_ID,
+                0u32,
+                1u64,
+                true
+            )
+            let nil_v = jolt.vm.value.JVal.nil()
+            vm.fibers[qslot.to_u64()].regs = [nil_v]
+            vm.fibers[qslot.to_u64()].frames = [jolt.vm.stack.CallFrame {
+                proto_id: gc_pid
+                closure_val: nil_v
+                pc: 0
+                base: 0
+                ret_reg: 0
+                argc: 0
+                extent_base: 0
+                flags: jolt.vm.stack.FRAME_NONE
+            }]
+            jolt.vm.fiber.enqueue_ready(mut vm, qslot)
+            .Ok(jolt.vm.heap.alloc_string(mut vm.heap, "survived-h07"))
+        }
+        _ => loader_test_host(mut vm, host_fn_id, args)
+    }
+}
+
+priv fn make_reg_vm() -> jolt.vm.eval.Vm {
+    let vm = make_loader_vm()
+    let gc_hid = jolt.vm.eval.register_host_fn(mut vm, "ltest.reg/gc-now")
+    def_core_val(mut vm, "gc-now", jolt.vm.value.JVal.host_fn_id(gc_hid))
+    let sp_hid = jolt.vm.eval.register_host_fn(mut vm, "ltest.reg/alloc-and-spawn-gc")
+    def_core_val(mut vm, "alloc-and-spawn-gc", jolt.vm.value.JVal.host_fn_id(sp_hid))
+    move vm
+}
+
+// H-06: Suspended scheduler roots survive GC triggered inside loader init fibers.
+priv fn run_reg_h06(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let app = pjoin(base, "app")
+    mkdir_all(app)
+    write_file(pjoin(app, "h06.clj"), "(ns app.h06)\n(def ran (gc-now))\n")
+
+    let vm = make_reg_vm()
+    let s_cur = jolt.vm.heap.alloc_string(mut vm.heap, "outer-cur-only-root")
+    let v_cur = jolt.vm.ops.vec_from_slice(mut vm.heap, [s_cur, jolt.vm.value.JVal.fixnum(123)])
+    let s_q = jolt.vm.heap.alloc_string(mut vm.heap, "outer-queued-only-root")
+    let v_q = jolt.vm.ops.vec_from_slice(mut vm.heap, [s_q, jolt.vm.value.JVal.fixnum(456)])
+
+    let (cur_slot, _cfid, _ch) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    vm.fibers[cur_slot.to_u64()].regs = [v_cur]
+    vm.fibers[cur_slot.to_u64()].state = .Running
+    vm.cur_fiber_slot = cur_slot
+
+    let (q_slot, _qfid, _qh) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    vm.fibers[q_slot.to_u64()].regs = [v_q]
+    vm.fibers[q_slot.to_u64()].state = .Ready
+    jolt.vm.fiber.enqueue_ready(mut vm, q_slot)
+
+    let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.h06", reg_host_dispatch) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h06 load failed: ${d.message}")
+    }
+    if !vm.saved_ready_queues.is_empty() {
+        return .Err("saved_ready_queues not restored")
+    }
+    if vm.cur_fiber_slot != cur_slot {
+        return .Err("cur_fiber_slot not restored")
+    }
+    if !(vm.fibers[cur_slot.to_u64()].state is .Running) {
+        return .Err("cur_fiber_slot not restored to Running")
+    }
+    if vm.ready_queue.len() - vm.ready_head != 1 || vm.ready_queue[vm.ready_head] != q_slot {
+        return .Err("ready_queue not restored")
+    }
+    if !vm.fibers[cur_slot.to_u64()].alive || !vm.fibers[q_slot.to_u64()].alive {
+        return .Err("suspended outer fibers were swept by GC")
+    }
+    if !vm.heap.objs[v_cur.as_obj_id().to_u64()].alive || !vm.heap.objs[v_q.as_obj_id().to_u64()].alive {
+        return .Err("vectors reachable only from suspended outer fibers were swept")
+    }
+    if !vm.heap.intern.strings.entries[s_cur.as_string_id().to_u64()].alive || jolt.vm.intern.get_str(vm.heap.intern.strings, s_cur.as_string_id()) != "outer-cur-only-root" {
+        return .Err("outer cur string root was swept or corrupted")
+    }
+    if !vm.heap.intern.strings.entries[s_q.as_string_id().to_u64()].alive || jolt.vm.intern.get_str(vm.heap.intern.strings, s_q.as_string_id()) != "outer-queued-only-root" {
+        return .Err("outer queued string root was swept or corrupted")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_h06_gc_preserves_suspended_scheduler_roots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-h06")?
+        let r = run_reg_h06(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+// H-07: Temporary execution fiber handle is rooted until after result extraction.
+priv fn run_reg_h07(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let script = pjoin(base, "h07.clj")
+    write_file(script, "(alloc-and-spawn-gc)\n")
+    let vm = make_reg_vm()
+    let before_roots = vm.heap.host_roots.len()
+    let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
+    let res = match jolt.comp.loader.load_file_with(mut loader, mut vm, script, reg_host_dispatch) {
+        .Ok(v) => v
+        .Err(d) => return .Err("h07 load_file_with failed: ${d.message}")
+    }
+    if vm.heap.host_roots.len() != before_roots {
+        return .Err("host_roots leaked: before=$before_roots after=${vm.heap.host_roots.len()}")
+    }
+    if !res.is_string() {
+        return .Err("expected string result from temp fiber")
+    }
+    let got = jolt.vm.intern.get_str(vm.heap.intern.strings, res.as_string_id())
+    if got != "survived-h07" {
+        return .Err("temp fiber result corrupted/swept: got '$got'")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_h07_temp_fiber_rooted_until_result_extracted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-h07")?
+        let r = run_reg_h07(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+// H-08: Transactional cache install & wire_ns_spec rollback on failure.
+priv fn make_empty_ns_spec(name: str) -> jolt.comp.cache.CachedNsSpec {
+    jolt.comp.cache.CachedNsSpec {
+        name: name.clone()
+        doc: .None
+        r#requires: []
+        refer_clojure_excludes: []
+        refer_clojure_renames: Map.new()
+        imports: []
+        has_defmacro: false
+        has_top_level_require: false
+        form_count: 1
+    }
+}
+
+priv fn run_reg_h08(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    // Subcase A1: narrow CallDirectIC limit failure leaves zero mutations.
+    let vm = make_loader_vm()
+    let ex_vid = jolt.vm.var_ns.intern_var(mut vm.env, "app.tx", "existing")
+    jolt.vm.var_ns.set_var_root(mut vm.env, ex_vid, jolt.vm.value.JVal.fixnum(7))
+    while vm.ics.call_direct.len() < 256 {
+        let _ = jolt.vm.bytecode.add_call_direct_ic(mut vm.ics, ex_vid)
+    }
+    let vars_len0 = vm.env.vars.len()
+    let ns_len0 = vm.env.namespaces.len()
+    let protos_len0 = vm.protos.len()
+    let gv_len0 = vm.ics.get_var.len()
+    let cd_len0 = vm.ics.call_direct.len()
+    let gk_len0 = vm.ics.get_keyword.len()
+
+    let bad_ic_entry = jolt.comp.cache.CachedNsEntry {
+        source_hash: 1u64
+        dep_macro_hash: 0u64
+        ns_spec: make_empty_ns_spec("app.tx")
+        def_vars: [
+            jolt.comp.cache.CachedVarDecl {
+                ns_name: "app.tx", name: "existing"
+                is_dynamic: true, is_macro: true, is_private: true
+                meta_val: jolt.vm.value.JVal.nil()
+            },
+            jolt.comp.cache.CachedVarDecl {
+                ns_name: "app.tx", name: "brand-new"
+                is_dynamic: false, is_macro: false, is_private: false
+                meta_val: jolt.vm.value.JVal.nil()
+            },
+            jolt.comp.cache.CachedVarDecl {
+                ns_name: "app.tx.extra", name: "leaked"
+                is_dynamic: false, is_macro: false, is_private: false
+                meta_val: jolt.vm.value.JVal.nil()
+            }
+        ]
+        var_refs: [("app.tx", "existing")]
+        host_fn_refs: []
+        kw_refs: []
+        sym_spelling_refs: []
+        str_refs: []
+        class_refs: []
+        const_objs: []
+        protos: [jolt.vm.bytecode.FnProto {
+            id: 0, name: "ic_overflow", ns_name: "app.tx"
+            arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+            max_regs: 2
+            code: [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_DIRECT_IC, 0u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ]
+            consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+            call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+        }]
+        entry_proto_indices: [0u32]
+    }
+    if jolt.comp.cache.install_cached_ns(mut vm, bad_ic_entry).is_ok() {
+        return .Err("expected CallDirectIC overflow install to fail")
+    }
+    if vm.env.vars.len() != vars_len0 || vm.env.namespaces.len() != ns_len0
+        || vm.protos.len() != protos_len0 || vm.ics.get_var.len() != gv_len0
+        || vm.ics.call_direct.len() != cd_len0 || vm.ics.get_keyword.len() != gk_len0
+    {
+        return .Err("CallDirectIC overflow mutated vm tables")
+    }
+    let ex_cell = vm.env.vars[ex_vid.to_u64()]
+    if ex_cell.is_dynamic || ex_cell.is_macro || ex_cell.is_private || !ex_cell.meta.is_nil() {
+        return .Err("CallDirectIC overflow mutated existing var flags/meta")
+    }
+    if jolt.vm.var_ns.find_ns(vm.env, "app.tx.extra").is_some()
+        || jolt.vm.var_ns.find_var(vm.env, "app.tx", "brand-new").is_some()
+    {
+        return .Err("CallDirectIC overflow leaked new ns/var")
+    }
+
+    // Subcase A2: cross-proto upvalue capture failure leaves zero mutations.
+    let bad_cap_entry = jolt.comp.cache.CachedNsEntry {
+        source_hash: 1u64
+        dep_macro_hash: 0u64
+        ns_spec: make_empty_ns_spec("app.tx")
+        def_vars: [
+            jolt.comp.cache.CachedVarDecl {
+                ns_name: "app.tx", name: "existing"
+                is_dynamic: true, is_macro: true, is_private: true
+                meta_val: jolt.vm.value.JVal.nil()
+            },
+            jolt.comp.cache.CachedVarDecl {
+                ns_name: "app.tx.cap", name: "leaked"
+                is_dynamic: false, is_macro: false, is_private: false
+                meta_val: jolt.vm.value.JVal.nil()
+            }
+        ]
+        var_refs: []
+        host_fn_refs: []
+        kw_refs: []
+        sym_spelling_refs: []
+        str_refs: []
+        class_refs: []
+        const_objs: []
+        protos: [
+            jolt.vm.bytecode.FnProto {
+                id: 0, name: "parent", ns_name: "app.tx"
+                arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+                max_regs: 1
+                code: [
+                    jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 0u8, 1u16),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+                ]
+                consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+                call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+            },
+            jolt.vm.bytecode.FnProto {
+                id: 1, name: "child", ns_name: "app.tx"
+                arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+                max_regs: 1
+                code: [
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+                ]
+                consts: []
+                upvalues: [jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 5u16 }]
+                switches: [], handlers: [], line_table: []
+                call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+            }
+        ]
+        entry_proto_indices: [0u32]
+    }
+    if jolt.comp.cache.install_cached_ns(mut vm, bad_cap_entry).is_ok() {
+        return .Err("expected bad upvalue capture install to fail")
+    }
+    if vm.env.vars.len() != vars_len0 || vm.env.namespaces.len() != ns_len0
+        || vm.protos.len() != protos_len0 || vm.env.vars[ex_vid.to_u64()].is_dynamic
+        || jolt.vm.var_ns.find_ns(vm.env, "app.tx.cap").is_some()
+    {
+        return .Err("bad upvalue capture mutated vm state")
+    }
+
+    // Subcase B: warm load with valid JBC1 carrying bogus :as-alias + missing external var
+    // rolls back the alias before source fallback.
+    let src = pjoin(base, "src")
+    let app = pjoin(src, "app")
+    let cache_dir = pjoin(base, "cache")
+    mkdir_all(app)
+    let h08_src = "(ns app.h08)\n(def val 42)\n"
+    let h08_path = pjoin(app, "h08.clj")
+    write_file(h08_path, h08_src)
+    let cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+    let vm_enc = make_loader_vm()
+    let missing_vid = jolt.vm.var_ns.intern_var(mut vm_enc.env, "ghost.ns", "missing-var")
+    let p_bad = jolt.vm.bytecode.FnProto {
+        id: 0, name: "__init", ns_name: "app.h08"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+        max_regs: 1
+        code: [
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 0u8, missing_vid.to_u16()),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let bad_pid = jolt.vm.eval.register_proto(mut vm_enc, move p_bad).ok() ?? 0u32
+    let bogus_spec = make_empty_ns_spec("app.h08")
+    bogus_spec.r#requires.push(jolt.comp.cache.CachedRequireSpec {
+        ns_name: "phantom.alias.target"
+        alias: .None
+        as_alias: .Some("bogus")
+        refers: []
+        refer_macros: []
+        refer_all: false
+        excludes: []
+        rename: Map.new()
+        reload: false
+        reload_all: false
+    })
+    let sh = jolt.comp.cache.hash_source_bytes(h08_src)
+    let encoded = match jolt.comp.cache.encode_cached_ns(vm_enc, bogus_spec, [bad_pid], [], sh, 0u64) {
+        .Ok(b) => move b
+        .Err(e) => return .Err("encode bad warm entry failed: $e")
+    }
+    match jolt.comp.cache.write_cache_entry(cfg, "app.h08", sh, 0u64, encoded.view_of()) {
+        .Ok(_) => ()
+        .Err(e) => return .Err("write bad warm entry failed: $e")
+    }
+
+    let vm2 = make_loader_vm()
+    let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.h08", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h08 source fallback failed: ${d.message}")
+    }
+    if var_i64(vm2, "app.h08", "val") != .Some(42) {
+        return .Err("h08 fallback produced wrong value")
+    }
+    let h08_nid = jolt.vm.var_ns.find_ns(vm2.env, "app.h08") ?? 0u32
+    if vm2.env.namespaces[h08_nid.to_u64()].aliases.contains("bogus") {
+        return .Err("failed cache install leaked bogus alias into app.h08")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_h08_install_rollback_transactional" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-h08")?
+        let r = run_reg_h08(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+// H-09: Macro invalidation propagates transitively through ordinary helper namespaces.
+priv fn run_reg_h09(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let app = pjoin(src, "app")
+    let cache_dir = pjoin(base, "cache")
+    mkdir_all(app)
+    write_file(pjoin(app, "leaf.clj"), "(ns app.leaf)\n(def base 1)\n")
+    write_file(pjoin(app, "helper.clj"), "(ns app.helper (:require [app.leaf :as l]))\n(defn offset [] (+ l/base 1))\n")
+    write_file(pjoin(app, "macros.clj"), "(ns app.macros (:require [app.helper :as h]))\n(defmacro scale [x] (list '+ x (h/offset)))\n")
+    write_file(pjoin(app, "consumer.clj"), "(ns app.consumer (:require [app.macros :as m]))\n(def result (m/scale 10))\n")
+    let cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+    // Cold load.
+    let vm1 = make_loader_vm()
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "app.consumer", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h09 cold failed: ${d.message}")
+    }
+    if l1.stats.cache_misses != 4 || l1.stats.cache_hits != 0 || var_i64(vm1, "app.consumer", "result") != .Some(12) {
+        return .Err("h09 cold stats/result mismatch")
+    }
+
+    // Warm load.
+    let vm2 = make_loader_vm()
+    let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.consumer", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h09 warm failed: ${d.message}")
+    }
+    if l2.stats.cache_hits != 4 || l2.stats.cache_misses != 0 || var_i64(vm2, "app.consumer", "result") != .Some(12) {
+        return .Err("h09 warm stats/result mismatch")
+    }
+
+    // Edit ordinary direct helper app.helper -> invalidates helper, macros, and consumer.
+    write_file(pjoin(app, "helper.clj"), "(ns app.helper (:require [app.leaf :as l]))\n(defn offset [] (+ l/base 5))\n")
+    let vm3 = make_loader_vm()
+    let l3 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l3, mut vm3, "app.consumer", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h09 helper-edit failed: ${d.message}")
+    }
+    if l3.stats.cache_misses != 3 || l3.stats.cache_hits != 1 {
+        return .Err("h09 helper edit expected misses=3 hits=1, got misses=${l3.stats.cache_misses} hits=${l3.stats.cache_hits}")
+    }
+    if var_i64(vm3, "app.consumer", "result") != .Some(16) {
+        return .Err("h09 helper edit expected result=16")
+    }
+
+    // Edit transitive ordinary helper app.leaf -> invalidates leaf, macros, and consumer (helper stays cached!).
+    write_file(pjoin(app, "leaf.clj"), "(ns app.leaf)\n(def base 10)\n")
+    let vm4 = make_loader_vm()
+    let l4 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l4, mut vm4, "app.consumer", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h09 leaf-edit failed: ${d.message}")
+    }
+    if l4.stats.cache_misses != 3 || l4.stats.cache_hits != 1 {
+        return .Err("h09 leaf edit expected misses=3 hits=1, got misses=${l4.stats.cache_misses} hits=${l4.stats.cache_hits}")
+    }
+    if var_i64(vm4, "app.consumer", "result") != .Some(25) {
+        return .Err("h09 leaf edit expected result=25")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_h09_macro_helper_transitive_invalidation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-h09")?
+        let r = run_reg_h09(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+// H-10: extend-type namespaces skip JBC1 caching and stay bound to the right type_id.
+priv fn run_reg_h10(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let tdir = pjoin(src, "t")
+    let cache_dir = pjoin(base, "cache")
+    mkdir_all(tdir)
+    write_file(pjoin(tdir, "proto.clj"), "(ns t.proto)\n(defprotocol Greeter (greet [this]))\n")
+    write_file(pjoin(tdir, "alpha.clj"), "(ns t.alpha)\n(defrecord Alpha [x])\n")
+    write_file(pjoin(tdir, "beta.clj"), "(ns t.beta)\n(defrecord Beta [x])\n")
+    write_file(
+        pjoin(tdir, "ext.clj"),
+        """
+        (ns t.ext (:require [t.proto :refer [Greeter]] [t.alpha]))
+        (extend-type t.alpha/Alpha
+          Greeter
+          (greet [this] (+ (:x this) 100)))
+        """
+    )
+    let cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+    // VM1: register Alpha (tid 0), Beta (tid 1), then t.ext.
+    let vm1 = make_loader_vm()
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "t.alpha", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h10 vm1 alpha failed: ${d.message}")
+    }
+    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "t.beta", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h10 vm1 beta failed: ${d.message}")
+    }
+    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "t.ext", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h10 vm1 ext failed: ${d.message}")
+    }
+    if find_cache_file_containing(cache_dir, "t.ext").is_some() {
+        return .Err("expected t.ext (calling extend-proto) NOT to write a .jbc1 cache file")
+    }
+
+    // VM2: reverse type registration order (Beta tid 0, Alpha tid 1), then t.ext.
+    let vm2 = make_loader_vm()
+    let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "t.beta", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h10 vm2 beta failed: ${d.message}")
+    }
+    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "t.alpha", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h10 vm2 alpha failed: ${d.message}")
+    }
+    let hits_before = l2.stats.cache_hits
+    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "t.ext", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("h10 vm2 ext failed: ${d.message}")
+    }
+    if l2.stats.cache_hits != hits_before {
+        return .Err("expected t.ext to miss cache in VM2")
+    }
+    match jolt.comp.compiler.eval_source_with(mut vm2, "user", "(t.proto/greet (t.alpha/->Alpha 5))", "t", loader_test_host) {
+        .Ok(v) => if jolt.vm.ops.as_i64_exact(vm2.heap, v) != .Some(105) {
+            return .Err("expected Alpha greet == 105")
+        }
+        .Err(d) => return .Err("Alpha greet failed: ${d.message}")
+    }
+    if jolt.comp.compiler.eval_source_with(mut vm2, "user", "(t.proto/greet (t.beta/->Beta 5))", "t", loader_test_host).is_ok() {
+        return .Err("Beta must NOT inherit Alpha's protocol implementation")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_h10_extend_type_skips_jbc1_cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-h10")?
+        let r = run_reg_h10(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+// M-03: Initialization fibers start in the loading namespace so *ns* resolves accurately.
+priv fn run_reg_m03(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let app = pjoin(src, "app")
+    let cache_dir = pjoin(base, "cache")
+    mkdir_all(app)
+    write_file(pjoin(app, "myns.clj"), "(ns app.myns)\n(def seen-ns *ns*)\n")
+    let cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+    let vm1 = make_loader_vm()
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "app.myns", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m03 cold failed: ${d.message}")
+    }
+    if var_str(vm1, "app.myns", "seen-ns") != .Some("app.myns") {
+        return .Err("m03 cold *ns* was not app.myns")
+    }
+
+    let vm2 = make_loader_vm()
+    let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.myns", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m03 warm failed: ${d.message}")
+    }
+    if l2.stats.cache_hits != 1 {
+        return .Err("m03 warm expected cache_hits=1")
+    }
+    if var_str(vm2, "app.myns", "seen-ns") != .Some("app.myns") {
+        return .Err("m03 warm *ns* was not app.myns")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_m03_init_fiber_ns_resolves_loading_ns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-m03")?
+        let r = run_reg_m03(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+// M-05: Standalone :reload and :reload-all directives reload targets properly.
+priv fn run_reg_m05(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let app = pjoin(base, "app")
+    mkdir_all(app)
+    write_file(pjoin(app, "dep.clj"), "(ns app.dep)\n(defonce dep-cnt (atom 0))\n(swap! dep-cnt inc)\n")
+    write_file(pjoin(app, "lib.clj"), "(ns app.lib (:require [app.dep]))\n(defonce lib-cnt (atom 0))\n(swap! lib-cnt inc)\n")
+    let s1 = pjoin(base, "r1.clj")
+    let s2 = pjoin(base, "r2.clj")
+    write_file(s1, "(require 'app.lib :reload)\n")
+    write_file(s2, "(require '[app.lib] :reload-all)\n")
+
+    let vm = make_loader_vm()
+    let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.lib", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m05 initial load failed: ${d.message}")
+    }
+    if atom_val_i64(vm, "app.dep", "dep-cnt") != .Some(1) || atom_val_i64(vm, "app.lib", "lib-cnt") != .Some(1) {
+        return .Err("m05 expected initial counts 1/1")
+    }
+    match jolt.comp.loader.load_file_with(mut loader, mut vm, s1, loader_test_host) {
+        .Ok(_) => ()
+        .Err(d) => return .Err("m05 :reload failed: ${d.message}")
+    }
+    if atom_val_i64(vm, "app.dep", "dep-cnt") != .Some(1) || atom_val_i64(vm, "app.lib", "lib-cnt") != .Some(2) {
+        return .Err("m05 after :reload expected dep=1 lib=2")
+    }
+    match jolt.comp.loader.load_file_with(mut loader, mut vm, s2, loader_test_host) {
+        .Ok(_) => ()
+        .Err(d) => return .Err("m05 :reload-all failed: ${d.message}")
+    }
+    if atom_val_i64(vm, "app.dep", "dep-cnt") != .Some(2) || atom_val_i64(vm, "app.lib", "lib-cnt") != .Some(3) {
+        return .Err("m05 after :reload-all expected dep=2 lib=3")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_m05_standalone_reload_directive" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-m05")?
+        let r = run_reg_m05(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+// M-06: Failed loads evict unloaded prefetched sibling units so retries see fresh files.
+priv fn run_reg_m06(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let app = pjoin(base, "app")
+    mkdir_all(app)
+    write_file(pjoin(app, "a.clj"), "(ns app.a)\n(def x (+\n")
+    write_file(pjoin(app, "b.clj"), "(ns app.b)\n(def y (+\n")
+    write_file(pjoin(app, "main.clj"), "(ns app.main (:require [app.a] [app.b]))\n(def z (+ app.a/x app.b/y))\n")
+
+    let vm = make_loader_vm()
+    let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
+    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.main", loader_test_host).is_ok() {
+        return .Err("m06 expected initial failure")
+    }
+    if loader.parsed.contains("app.b") {
+        return .Err("m06 prefetched sibling app.b was not evicted on failure")
+    }
+    write_file(pjoin(app, "a.clj"), "(ns app.a)\n(def x 10)\n")
+    write_file(pjoin(app, "b.clj"), "(ns app.b)\n(def y 20)\n")
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m06 retry failed: ${d.message}")
+    }
+    if var_i64(vm, "app.main", "z") != .Some(30) {
+        return .Err("m06 expected z == 30 after retry")
+    }
+
+    // Also verify load_file_with failure evicts prefetched sibling.
+    write_file(pjoin(app, "s.clj"), "(ns app.s)\n(def broken (+\n")
+    let script = pjoin(base, "bad_script.clj")
+    write_file(script, "(require 'app.s)\n")
+    if jolt.comp.loader.load_file_with(mut loader, mut vm, script, loader_test_host).is_ok() {
+        return .Err("m06 expected load_file_with failure")
+    }
+    if loader.parsed.contains("app.s") {
+        return .Err("m06 load_file_with did not evict app.s")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_m06_failed_load_evicts_prefetched_siblings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-m06")?
+        let r = run_reg_m06(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+// M-07: Warm loading wires each dependency right after loading to match cold earliest DFS error.
+priv fn run_reg_m07(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let app = pjoin(src, "app")
+    let cache_dir = pjoin(base, "cache")
+    mkdir_all(app)
+    write_file(pjoin(app, "first.clj"), "(ns app.first)\n(def foo 1)\n")
+    write_file(pjoin(app, "second.clj"), "(ns app.second)\n(def bar 2)\n")
+    write_file(pjoin(app, "main.clj"), "(ns app.main (:require [app.first :refer [foo]] [app.second]))\n(def out foo)\n")
+    let cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+    let vm_seed = make_loader_vm()
+    let l_seed = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l_seed, mut vm_seed, "app.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m07 seed failed: ${d.message}")
+    }
+
+    // Remove foo from app.first AND break syntax of app.second.
+    write_file(pjoin(app, "first.clj"), "(ns app.first)\n(def other 1)\n")
+    write_file(pjoin(app, "second.clj"), "(ns app.second)\n(def bad (+\n")
+
+    let vm_cold = make_loader_vm()
+    let l_cold = jolt.comp.loader.Loader.new([src.clone()], jolt.comp.cache.CacheConfig.disabled())
+    let cold_diag = match jolt.comp.loader.load_ns_with(mut l_cold, mut vm_cold, "app.main", loader_test_host) {
+        .Ok(()) => return .Err("m07 cold load unexpectedly succeeded")
+        .Err(d) => move d
+    }
+
+    let vm_warm = make_loader_vm()
+    let l_warm = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    let warm_diag = match jolt.comp.loader.load_ns_with(mut l_warm, mut vm_warm, "app.main", loader_test_host) {
+        .Ok(()) => return .Err("m07 warm load unexpectedly succeeded")
+        .Err(d) => move d
+    }
+
+    if !cold_diag.file.ends_with("main.clj") || !warm_diag.file.ends_with("main.clj") {
+        return .Err("m07 file mismatch: cold=${cold_diag.file} warm=${warm_diag.file}")
+    }
+    if cold_diag.message != warm_diag.message || !warm_diag.message.contains("does not contain referred var foo") {
+        return .Err("m07 message mismatch: cold='${cold_diag.message}' warm='${warm_diag.message}'")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_m07_warm_matches_cold_earliest_dfs_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-m07")?
+        let r = run_reg_m07(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+// M-08: Distinct equal-text strings remain non-identical while shared StringIds stay identical.
+test "jolt_comp_loader_reg_m08_string_identity_preserved_across_jbc1" {
+    let vm1 = make_loader_vm()
+    let s1 = jolt.vm.heap.alloc_string(mut vm1.heap, "same")
+    let s2 = jolt.vm.heap.alloc_string(mut vm1.heap, "same")
+    assert !jolt.vm.ops.identical(s1, s2)
+
+    let p = jolt.vm.bytecode.FnProto {
+        id: 0, name: "strs", ns_name: "app.s"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+        max_regs: 1
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+        ]
+        consts: [s1, s1, s2]
+        upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let pid = jolt.vm.eval.register_proto(mut vm1, move p).ok() ?? 0u32
+    let encoded = match jolt.comp.cache.encode_cached_ns(vm1, make_empty_ns_spec("app.s"), [pid], [], 1u64, 0u64) {
+        .Ok(b) => move b
+        .Err(e) => { dbg(e); assert false; return }
+    }
+    let decoded = match jolt.comp.cache.decode_cached_ns(encoded.view_of(), .Some(1u64), .Some(0u64)) {
+        .Ok(e) => move e
+        .Err(e) => { dbg(e); assert false; return }
+    }
+    let vm2 = make_loader_vm()
+    let pids = match jolt.comp.cache.install_cached_ns(mut vm2, decoded) {
+        .Ok(ps) => move ps
+        .Err(e) => { dbg(e); assert false; return }
+    }
+    let cs = vm2.protos[pids[0].to_u64()].consts.view_of()
+    assert cs.len() == 3
+    assert jolt.vm.ops.identical(cs[0], cs[1])
+    assert !jolt.vm.ops.identical(cs[0], cs[2])
+    assert jolt.vm.ops.equiv(vm2.heap, cs[0], cs[2])
+}
+
+// M-09: Cache keys include full namespace hash and read_cache_entry verifies ns_spec.name.
+priv fn run_reg_m09(base: str) -> Result<(), str> needs { std.sys.Fs } {
+    let cfg = jolt.comp.cache.CacheConfig.at(base)
+    if jolt.comp.cache.cache_key("a/b", 1u64, 2u64) == jolt.comp.cache.cache_key("a_b", 1u64, 2u64) {
+        return .Err("m09 colliding sanitized namespace names produced identical cache_key")
+    }
+    let vm = make_loader_vm()
+    let p_ab = jolt.vm.bytecode.FnProto {
+        id: 0, name: "p", ns_name: "a/b"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+        max_regs: 1
+        code: [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
+    }
+    let pid_ab = jolt.vm.eval.register_proto(mut vm, move p_ab).ok() ?? 0u32
+    let bytes_ab = match jolt.comp.cache.encode_cached_ns(vm, make_empty_ns_spec("a/b"), [pid_ab], [], 123u64, 0u64) {
+        .Ok(b) => move b
+        .Err(e) => return .Err("m09 encode a/b failed: $e")
+    }
+    let bytes_au = match jolt.comp.cache.encode_cached_ns(vm, make_empty_ns_spec("a_b"), [pid_ab], [], 123u64, 0u64) {
+        .Ok(b) => move b
+        .Err(e) => return .Err("m09 encode a_b failed: $e")
+    }
+
+    // Wrong namespace written under a_b's cache path MUST fail read_cache_entry.
+    match jolt.comp.cache.write_cache_entry(cfg, "a_b", 123u64, 0u64, bytes_ab.view_of()) {
+        .Ok(_) => ()
+        .Err(e) => return .Err("m09 write mismatch failed: $e")
+    }
+    match jolt.comp.cache.read_cache_entry(cfg, "a_b", 123u64, 0u64) {
+        .Ok(_) => return .Err("m09 read_cache_entry accepted mismatched namespace")
+        .Err(msg) => if !msg.contains("namespace mismatch") {
+            return .Err("m09 unexpected error: $msg")
+        }
+    }
+
+    // Both namespaces coexist cleanly with identical hashes.
+    let _w1 = jolt.comp.cache.write_cache_entry(cfg, "a/b", 123u64, 0u64, bytes_ab.view_of()).ok() ?? ""
+    let _w2 = jolt.comp.cache.write_cache_entry(cfg, "a_b", 123u64, 0u64, bytes_au.view_of()).ok() ?? ""
+    match jolt.comp.cache.read_cache_entry(cfg, "a/b", 123u64, 0u64) {
+        .Ok(e) => if e.ns_spec.name != "a/b" { return .Err("m09 got wrong ns for a/b") }
+        .Err(e) => return .Err("m09 read a/b failed: $e")
+    }
+    match jolt.comp.cache.read_cache_entry(cfg, "a_b", 123u64, 0u64) {
+        .Ok(e) => if e.ns_spec.name != "a_b" { return .Err("m09 got wrong ns for a_b") }
+        .Err(e) => return .Err("m09 read a_b failed: $e")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_m09_cache_ns_identity_checked" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-m09")?
+        let r = run_reg_m09(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+// M-10: Decoded object and builtin class invariants enforced on decode and install.
+priv fn m10_push_sec(mut payload: std.bytes.Bytes, id: u8, body: [u8]) {
+    payload.push_byte(id)
+    payload.push_u64_le(body.len())
+    payload.push_bytes(body)
+}
+
+priv fn m10_build_jbc1(class_refs: [jolt.comp.cache.CachedClassRef], objs_body: [u8]) -> Vec<u8> {
+    let sec_ns = std.bytes.Bytes.new()
+    sec_ns.push_u32_le(1u32)
+    sec_ns.push_byte('x')
+    sec_ns.push_byte(0u8)
+    sec_ns.push_u32_le(0u32)
+    sec_ns.push_u32_le(0u32)
+    sec_ns.push_u32_le(0u32)
+    sec_ns.push_u32_le(0u32)
+    sec_ns.push_byte(0u8)
+    sec_ns.push_byte(0u8)
+    sec_ns.push_u64_le(0u64)
+
+    let sec_dv = std.bytes.Bytes.new()
+    sec_dv.push_u32_le(0u32)
+
+    let sec_sym = std.bytes.Bytes.new()
+    sec_sym.push_u32_le(0u32)
+    sec_sym.push_u32_le(0u32)
+    sec_sym.push_u32_le(0u32)
+    sec_sym.push_u32_le(0u32)
+    sec_sym.push_u32_le(0u32)
+    sec_sym.push_u32_le(class_refs.len().to_u32())
+    for cr in class_refs {
+        sec_sym.push_byte(if cr.is_builtin { 1u8 } else { 0u8 })
+        sec_sym.push_u32_le(cr.class_id)
+        sec_sym.push_u32_le(cr.type_key.len().to_u32())
+        sec_sym.push_str(cr.type_key)
+    }
+
+    let sec_pr = std.bytes.Bytes.new()
+    sec_pr.push_u32_le(0u32)
+    sec_pr.push_u32_le(0u32)
+
+    let payload = std.bytes.Bytes.new()
+    m10_push_sec(mut payload, 1u8, sec_ns.view_of())
+    m10_push_sec(mut payload, 2u8, sec_dv.view_of())
+    m10_push_sec(mut payload, 3u8, sec_sym.view_of())
+    m10_push_sec(mut payload, 4u8, objs_body)
+    m10_push_sec(mut payload, 5u8, sec_pr.view_of())
+
+    let pb = payload.view_of()
+    let csum = jolt.vm.image.fnv1a_64(pb)
+    let out = std.bytes.Bytes.with_capacity(jolt.comp.cache.HEADER_SIZE + pb.len())
+    out.push_byte('J'); out.push_byte('B'); out.push_byte('C'); out.push_byte('1')
+    out.push_u32_le(jolt.comp.cache.CACHE_FORMAT_VERSION)
+    out.push_u32_le(jolt.vm.image.OPCODE_VERSION)
+    out.push_u32_le(jolt.vm.image.VALUE_LAYOUT_VERSION)
+    out.push_u32_le(jolt.vm.image.HEAP_SCHEMA_VERSION)
+    out.push_u32_le(jolt.vm.image.HOST_ABI_VERSION)
+    out.push_u64_le(1u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(pb.len())
+    out.push_u64_le(csum)
+    out.push_bytes(pb)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "jolt_comp_loader_reg_m10_decoded_object_and_class_invariants" {
+    let empty_objs = std.bytes.Bytes.new()
+    empty_objs.push_u32_le(0u32)
+    let nil_v = jolt.vm.value.JVal.nil()
+
+    // (a) Invalid builtin class IDs: NO_ID and 14.
+    let bad_cls1 = m10_build_jbc1([jolt.comp.cache.CachedClassRef { is_builtin: true, class_id: jolt.vm.value.NO_ID, type_key: "" }], empty_objs.view_of())
+    assert jolt.comp.cache.decode_cached_ns(bad_cls1.view_of(), .None, .None).is_err()
+    let bad_cls2 = m10_build_jbc1([jolt.comp.cache.CachedClassRef { is_builtin: true, class_id: 14u32, type_key: "" }], empty_objs.view_of())
+    assert jolt.comp.cache.decode_cached_ns(bad_cls2.view_of(), .None, .None).is_err()
+
+    // (b1) SubVec with non-vector backing.
+    let sv_nonvec = std.bytes.Bytes.new()
+    sv_nonvec.push_u32_le(2u32)
+    sv_nonvec.push_byte(1u8); sv_nonvec.push_u64_le(5u64) // Long64
+    sv_nonvec.push_byte(11u8); sv_nonvec.push_u64_le(jolt.vm.value.JVal.obj_id(0u32).word); sv_nonvec.push_u32_le(0u32); sv_nonvec.push_u32_le(0u32); sv_nonvec.push_u64_le(nil_v.word)
+    assert jolt.comp.cache.decode_cached_ns(m10_build_jbc1([], sv_nonvec.view_of()).view_of(), .None, .None).is_err()
+
+    // (b2) SubVec with start > end.
+    let sv_ord = std.bytes.Bytes.new()
+    sv_ord.push_u32_le(2u32)
+    sv_ord.push_byte(10u8); sv_ord.push_u32_le(2u32); sv_ord.push_u64_le(jolt.vm.value.JVal.fixnum(1).word); sv_ord.push_u64_le(jolt.vm.value.JVal.fixnum(2).word); sv_ord.push_u64_le(nil_v.word)
+    sv_ord.push_byte(11u8); sv_ord.push_u64_le(jolt.vm.value.JVal.obj_id(0u32).word); sv_ord.push_u32_le(2u32); sv_ord.push_u32_le(1u32); sv_ord.push_u64_le(nil_v.word)
+    assert jolt.comp.cache.decode_cached_ns(m10_build_jbc1([], sv_ord.view_of()).view_of(), .None, .None).is_err()
+
+    // (b3) SubVec with end > vec.len().
+    let sv_oob = std.bytes.Bytes.new()
+    sv_oob.push_u32_le(2u32)
+    sv_oob.push_byte(10u8); sv_oob.push_u32_le(1u32); sv_oob.push_u64_le(jolt.vm.value.JVal.fixnum(1).word); sv_oob.push_u64_le(nil_v.word)
+    sv_oob.push_byte(11u8); sv_oob.push_u64_le(jolt.vm.value.JVal.obj_id(0u32).word); sv_oob.push_u32_le(0u32); sv_oob.push_u32_le(2u32); sv_oob.push_u64_le(nil_v.word)
+    assert jolt.comp.cache.decode_cached_ns(m10_build_jbc1([], sv_oob.view_of()).view_of(), .None, .None).is_err()
+
+    // (c1) Ratio with non-integer numerator.
+    let r_num = std.bytes.Bytes.new()
+    r_num.push_u32_le(1u32)
+    r_num.push_byte(4u8); r_num.push_u64_le(nil_v.word); r_num.push_u64_le(jolt.vm.value.JVal.fixnum(2).word)
+    assert jolt.comp.cache.decode_cached_ns(m10_build_jbc1([], r_num.view_of()).view_of(), .None, .None).is_err()
+
+    // (c2) Ratio with non-integer denominator.
+    let r_den = std.bytes.Bytes.new()
+    r_den.push_u32_le(1u32)
+    r_den.push_byte(4u8); r_den.push_u64_le(jolt.vm.value.JVal.fixnum(1).word); r_den.push_u64_le(jolt.vm.value.JVal.true_val().word)
+    assert jolt.comp.cache.decode_cached_ns(m10_build_jbc1([], r_den.view_of()).view_of(), .None, .None).is_err()
+
+    // (c3) Ratio with zero denominator.
+    let r_zero = std.bytes.Bytes.new()
+    r_zero.push_u32_le(1u32)
+    r_zero.push_byte(4u8); r_zero.push_u64_le(jolt.vm.value.JVal.fixnum(1).word); r_zero.push_u64_le(jolt.vm.value.JVal.fixnum(0).word)
+    assert jolt.comp.cache.decode_cached_ns(m10_build_jbc1([], r_zero.view_of()).view_of(), .None, .None).is_err()
+
+    // (d) BigDecimal with non-integer unscaled value.
+    let bd_bad = std.bytes.Bytes.new()
+    bd_bad.push_u32_le(1u32)
+    bd_bad.push_byte(5u8); bd_bad.push_u64_le(nil_v.word); bd_bad.push_u32_le(2u32)
+    assert jolt.comp.cache.decode_cached_ns(m10_build_jbc1([], bd_bad.view_of()).view_of(), .None, .None).is_err()
+
+    // (e1) List with count == 0.
+    let l_zero = std.bytes.Bytes.new()
+    l_zero.push_u32_le(2u32)
+    l_zero.push_byte(7u8); l_zero.push_u64_le(nil_v.word)
+    l_zero.push_byte(8u8); l_zero.push_u64_le(jolt.vm.value.JVal.fixnum(1).word); l_zero.push_u64_le(jolt.vm.value.JVal.obj_id(0u32).word); l_zero.push_u32_le(0u32); l_zero.push_u64_le(nil_v.word)
+    assert jolt.comp.cache.decode_cached_ns(m10_build_jbc1([], l_zero.view_of()).view_of(), .None, .None).is_err()
+
+    // (e2) List with mismatched count.
+    let l_mis = std.bytes.Bytes.new()
+    l_mis.push_u32_le(2u32)
+    l_mis.push_byte(7u8); l_mis.push_u64_le(nil_v.word)
+    l_mis.push_byte(8u8); l_mis.push_u64_le(jolt.vm.value.JVal.fixnum(1).word); l_mis.push_u64_le(jolt.vm.value.JVal.obj_id(0u32).word); l_mis.push_u32_le(5u32); l_mis.push_u64_le(nil_v.word)
+    assert jolt.comp.cache.decode_cached_ns(m10_build_jbc1([], l_mis.view_of()).view_of(), .None, .None).is_err()
+
+    // (e3) List with non-seq rest.
+    let l_rest = std.bytes.Bytes.new()
+    l_rest.push_u32_le(1u32)
+    l_rest.push_byte(8u8); l_rest.push_u64_le(jolt.vm.value.JVal.fixnum(1).word); l_rest.push_u64_le(jolt.vm.value.JVal.fixnum(9).word); l_rest.push_u32_le(1u32); l_rest.push_u64_le(nil_v.word)
+    assert jolt.comp.cache.decode_cached_ns(m10_build_jbc1([], l_rest.view_of()).view_of(), .None, .None).is_err()
+
+    // (f) Cons with non-seq more (fixnum).
+    let c_bad = std.bytes.Bytes.new()
+    c_bad.push_u32_le(1u32)
+    c_bad.push_byte(9u8); c_bad.push_u64_le(jolt.vm.value.JVal.fixnum(1).word); c_bad.push_u64_le(jolt.vm.value.JVal.fixnum(2).word); c_bad.push_u64_le(nil_v.word)
+    assert jolt.comp.cache.decode_cached_ns(m10_build_jbc1([], c_bad.view_of()).view_of(), .None, .None).is_err()
+
+    // Also confirm install_cached_ns directly rejects bad invariants.
+    let vm = make_loader_vm()
+    let bad_entry = jolt.comp.cache.CachedNsEntry {
+        source_hash: 1u64
+        dep_macro_hash: 0u64
+        ns_spec: make_empty_ns_spec("app.m10")
+        def_vars: []
+        var_refs: []
+        host_fn_refs: []
+        kw_refs: []
+        sym_spelling_refs: []
+        str_refs: []
+        class_refs: [jolt.comp.cache.CachedClassRef { is_builtin: true, class_id: 14u32, type_key: "" }]
+        const_objs: []
+        protos: []
+        entry_proto_indices: []
+    }
+    assert jolt.comp.cache.install_cached_ns(mut vm, bad_entry).is_err()
+}
+
+// M-11: :refer-clojure :exclude prevents bare resolution, intrinsics, and syntax-quote capture,
+// and survives VM image freeze/thaw.
+priv fn run_reg_m11(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let app = pjoin(base, "app")
+    mkdir_all(app)
+    write_file(pjoin(app, "excl.clj"), "(ns app.excl (:refer-clojure :exclude [first]))\n(def x first)\n")
+    write_file(pjoin(app, "excl_int.clj"), "(ns app.excl-int (:refer-clojure :exclude [inc]))\n(def x (inc 1))\n")
+    write_file(pjoin(app, "excl_sq.clj"), "(ns app.excl-sq (:refer-clojure :exclude [first]))\n(def s `first)\n")
+    write_file(pjoin(app, "excl_qual.clj"), "(ns app.excl-qual (:refer-clojure :exclude [first]))\n(def x clojure.core/first)\n")
+    write_file(pjoin(app, "alt.clj"), "(ns app.alt)\n(def first 777)\n")
+    write_file(pjoin(app, "excl_alt.clj"), "(ns app.excl-alt (:refer-clojure :exclude [first]) (:require [app.alt :refer [first]]))\n(def x first)\n")
+
+    let vm = make_loader_vm()
+    def_core_val(mut vm, "first", jolt.vm.value.JVal.fixnum(111))
+    let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
+
+    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl", loader_test_host).is_ok() {
+        return .Err("m11 expected bare excluded 'first' to fail resolution")
+    }
+    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-int", loader_test_host).is_ok() {
+        return .Err("m11 expected excluded intrinsic 'inc' to fail resolution")
+    }
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-sq", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m11 excl-sq failed: ${d.message}")
+    }
+    let .Some(sv) = get_var_root(vm, "app.excl-sq", "s") else {
+        return .Err("m11 missing app.excl-sq/s")
+    }
+    if val_to_str(vm.heap, sv) != "app.excl-sq/first" {
+        return .Err("m11 syntax-quote resolved excluded 'first' to '${val_to_str(vm.heap, sv)}'")
+    }
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-qual", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m11 excl-qual failed: ${d.message}")
+    }
+    if var_i64(vm, "app.excl-qual", "x") != .Some(111) {
+        return .Err("m11 qualified clojure.core/first failed")
+    }
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-alt", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m11 excl-alt failed: ${d.message}")
+    }
+    if var_i64(vm, "app.excl-alt", "x") != .Some(777) {
+        return .Err("m11 referred app.alt/first after exclude failed")
+    }
+
+    // Collect finished loader FiberHandles, then verify Namespace.exclusions survives VM image freeze/thaw.
+    let _gc = jolt.vm.eval.collect_vm_gc(mut vm)
+    let img = match jolt.vm.image.freeze_vm(vm, 42u64) {
+        .Ok(b) => move b
+        .Err(e) => return .Err("m11 freeze_vm failed: $e")
+    }
+    let vm_thawed = match jolt.vm.image.thaw_vm(img.view_of(), 42u64, vm.host_fn_by_name) {
+        .Ok(v) => move v
+        .Err(e) => return .Err("m11 thaw_vm failed: $e")
+    }
+    let .Some(excl_nid) = jolt.vm.var_ns.find_ns(vm_thawed.env, "app.excl") else {
+        return .Err("m11 thawed vm missing app.excl")
+    }
+    if !vm_thawed.env.namespaces[excl_nid.to_u64()].exclusions.contains("first") {
+        return .Err("m11 thawed vm lost Namespace.exclusions entry 'first'")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_m11_refer_clojure_exclude" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-m11")?
+        let r = run_reg_m11(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+// L-04: Cache write failures increment BootTimingStats.cache_write_errors and record diagnostic when verbose.
+priv fn run_reg_l04(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let app = pjoin(src, "app")
+    mkdir_all(app)
+    let blocker = pjoin(base, "not_a_dir")
+    write_file(blocker, "regular file blocks make_dir_all")
+    write_file(pjoin(app, "l04.clj"), "(ns app.l04)\n(def v 9)\n")
+
+    let vm = make_loader_vm()
+    let loader = jolt.comp.loader.Loader.new([src.clone()], jolt.comp.cache.CacheConfig.at(blocker))
+    loader.verbose = true
+    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.l04", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("l04 load failed: ${d.message}")
+    }
+    if var_i64(vm, "app.l04", "v") != .Some(9) {
+        return .Err("l04 expected v == 9")
+    }
+    if loader.stats.cache_write_errors != 1 {
+        return .Err("l04 expected cache_write_errors == 1, got ${loader.stats.cache_write_errors}")
+    }
+    if loader.cache_write_diagnostics.len() != 1 {
+        return .Err("l04 expected 1 cache_write_diagnostic, got ${loader.cache_write_diagnostics.len()}")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg_l04_cache_write_error_tracked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg-l04")?
+        let r = run_reg_l04(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}

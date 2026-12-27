@@ -112,6 +112,7 @@ pub struct Namespace {
     pub aliases: Map<str, u32>
     pub imports: Map<str, u32>
     pub refers: Map<str, u32>
+    pub exclusions: Set<str>
     pub meta: jolt.vm.value.JVal
     pub name_val: jolt.vm.value.JVal
 }
@@ -192,6 +193,7 @@ pub fn intern_ns(mut env: VmEnv, name: str) -> u32 {
         aliases: Map.new()
         imports: Map.new()
         refers: Map.new()
+        exclusions: Set.new()
         meta: jolt.vm.value.JVal.nil()
         name_val: jolt.vm.value.JVal.nil()
     })
