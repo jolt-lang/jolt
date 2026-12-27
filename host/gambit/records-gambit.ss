@@ -4577,6 +4577,12 @@
                       (jolt-get o k jolt-nil))
                     (loop (jolt-next s))))))))
 
+(define (jrec-bare-field obj name)
+  (let ((k (jrec-member-field obj (keyword #f name))))
+    (and k
+         (not (class-nullary-method? (jrec-rtag obj) name))
+         k)))
+
 (define (record-method-dispatch-base obj method-name
          rest-args)
   (let ((rest (method-rest-args->list rest-args)))
@@ -4592,7 +4598,7 @@
          (invoke-declared-method f obj method-name rest)))
       ((and (jrec? obj)
             (null? rest)
-            (jrec-member-field obj (keyword #f method-name))) =>
+            (jrec-bare-field obj method-name)) =>
        (lambda (k) (jrec-lookup obj k jolt-nil)))
       ((and (jrec-record? obj)
             (member

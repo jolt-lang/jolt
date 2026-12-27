@@ -1813,7 +1813,7 @@
             ((null? as)
              (let ((k (and (null? argl)
                            (not (jrec-method-arity obj name 1))
-                           (jrec-member-field obj (keyword #f name)))))
+                           (jrec-bare-field obj name))))
                (if k
                    (let* ((i (jrec-field-index obj k))
                           (f (lambda (o) (jrec-field-ref o i))))

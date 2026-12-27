@@ -1076,7 +1076,9 @@
       (method-sig-registered? cls nm #f 0)))
 ;; The field of a deftype or defrecord that (.f x) or (.-f x) reads, as its
 ;; chez-type-fields-tbl entry, or #f. A no-arg method the class has wins over the
-;; field in (.f x), one it inherits (java.util.Map.size) included.
+;; field in (.f x), one it inherits (Object.toString) included. An interface method
+;; the type declares but does not implement is an AbstractMethodError on the JVM;
+;; here, unless the signature table lists it, the field is read.
 (define (class-field-read cls member)
   (let* ((cls (or (hc-deftype-dotted-tag cls) cls)) ; my_ns.T, as the JVM spells it
          (e (chez-field-read cls member)))
