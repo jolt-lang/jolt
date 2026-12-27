@@ -103,8 +103,9 @@
 
  :analyze/invalid-type-body
  "A `deftype`, `defrecord` or `reify` body with a form where a protocol or
-  interface name belongs: a string, a vector, or a method before any protocol
-  name. The message shows the form."
+  interface name belongs (a string, a vector, or a method before any protocol
+  name), a method with no name or parameter vector, or an option other than
+  `:load-ns` and `:no-print`. The message shows the form."
 
  :analyze/invalid-type-fields
  "A `deftype` or `defrecord` whose fields are not a vector (a docstring there,

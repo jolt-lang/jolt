@@ -548,30 +548,39 @@
 ;; These emit Jolt's protocol/type special forms (protocol-dispatch,
 ;; register-method, make-reified, deftype).
 
-;; Group a flat seq that starts with a head symbol followed by its list specs
-;; into [[head spec spec ...] ...] runs. Used by extend-protocol and defrecord.
-;; Group deftype/defrecord/reify body forms: a symbol/nil head starts a new
-;; group, every other form appends to the current one. (extend-protocol uses
+(defn- type-body-error [msg]
+  (throw (ex-info msg {:jolt.error/kind :analyze/invalid-type-body
+                       :jolt.error/type :analysis-error})))
+
+;; The specs of a deftype, defrecord or reify BODY, past its options: leading
+;; keyword/value pairs. The reference reads neither option it takes, and refuses
+;; any other. :jolt/field-methods is defrecord's to deftype (field-methods-opt).
+(defn- drop-type-opts [body]
+  (loop [b (seq body) bad []]
+    (if (and b (keyword? (first b)))
+      (recur (nnext b)
+             (if (contains? #{:load-ns :no-print :jolt/field-methods} (first b)) bad (conj bad (first b))))
+      (if (seq bad)
+        (type-body-error (apply str "Unsupported option(s) - " (interpose " " bad)))
+        b))))
+
+;; X, a method spec of a type body, or an error when it is not one.
+(defn- checked-method-spec [x]
+  (if (and (symbol? (first x)) (vector? (second x)))
+    x
+    (type-body-error (str "Expected a method (name [params*] body*) in the type body, got: " (pr-str x)))))
+
+;; Group a type body's specs into [[head spec spec ...] ...] runs: a symbol starts
+;; a new group and a method goes in the current one. The reference takes any other
+;; form for a head, and fails to cast it to a symbol. (extend-protocol uses
 ;; parse-extend-impls instead — it must treat a COMPUTED class type like
 ;; (Class/forName "[B"), a seq, as a head, which this would misread as a method.)
-;; deftype/defrecord options: leading keyword/value pairs before the specs
-;; (:load-ns, and any other the reference's parse-opts+specs consumes without
-;; reading, such as gvec's :no-print). Skipped, as the reference skips them.
-(defn- drop-type-opts [body]
-  (loop [b (seq body)]
-    (if (and b (keyword? (first b))) (recur (nnext b)) b)))
-
 (defn- group-by-head [items]
-  ;; nil is a valid extension head (extend-protocol P ... nil (m [x] ...)).
   (reduce (fn [acc x]
             (cond
-              (or (symbol? x) (nil? x)) (conj acc [x])
-              (and (seq? x) (seq acc)) (conj (pop acc) (conj (peek acc) x))
-              ;; the reference takes any other form for a head, and fails to
-              ;; cast it to a symbol
-              :else (throw (ex-info (str "Expected a protocol or interface name in the type body, got: " (pr-str x))
-                                    {:jolt.error/kind :analyze/invalid-type-body
-                                     :jolt.error/type :analysis-error}))))
+              (symbol? x) (conj acc [x])
+              (and (seq? x) (seq acc)) (conj (pop acc) (conj (peek acc) (checked-method-spec x)))
+              :else (type-body-error (str "Expected a protocol or interface name in the type body, got: " (pr-str x)))))
           [] items))
 
 ;; deftype, defrecord and reify read their specs as the reference's parse-impls
@@ -648,8 +657,9 @@
        "/" (name tname)))
 
 ;; The reference's validate-fields, plus the duplicate field its class loader
-;; refuses, all with the JVM's messages. Two fields of one name whose primitive
-;; hints differ have different descriptors, and the JVM loads that class.
+;; refuses, all with the JVM's messages. A Java field is named by the munged name,
+;; so [a-b a_b] is one field twice. Two fields of one name whose primitive hints
+;; differ have different descriptors, and the JVM loads that class.
 (defn- validate-type-fields [tname fields]
   (let [fail (fn [msg]
                (throw (ex-info msg {:jolt.error/kind :analyze/invalid-type-fields
@@ -665,9 +675,10 @@
     (reduce (fn [seen f]
               (let [d (method-type-descriptor (:tag (meta f)))
                     d (if (= 1 (count d)) d (method-type-descriptor nil))
-                    k [(name f) d]]
+                    nm (munge (name f))
+                    k [nm d]]
                 (when (contains? seen k)
-                  (fail (str "Duplicate field name \"" (name f) "\" with signature \"" d
+                  (fail (str "Duplicate field name \"" nm "\" with signature \"" d
                              "\" in class file " (type-class-file tname))))
                 (conj seen k)))
             #{} fields)))
@@ -992,10 +1003,9 @@
   `(def ~name (create-struct ~@keys)))
 
 (defmacro deftype [tname fields & body]
-  ;; strip ^meta off the type name and fields, so (name …) sees a bare symbol.
+  ;; strip ^meta off the type name, so (name …) sees a bare symbol.
   (let [tname (strip-with-meta-form tname)
         _ (validate-type-fields tname fields)
-        fields (map strip-with-meta-form fields)
         arrow (symbol (str "->" (name tname)))
         ;; a seq of field keywords; spliced into a vector LITERAL below ([~@…]) so
         ;; the analyzer sees a vector form, not a runtime pvec value.
@@ -1448,7 +1458,9 @@
   ;; takes a gensym. The JVM's N is one global counter instead.
   (let [cls (reify-class-name &form)
         ;; methods before any protocol name sit under a nil head
-        groups (impl-groups (if (or (empty? forms) (symbol? (first forms))) forms (cons nil forms)))
+        [loose impls] (split-with seq? (drop-type-opts forms))
+        groups (into (if (seq loose) [(into [nil] (map checked-method-spec loose))] [])
+                     (impl-groups impls))
         protos (remove nil? (map first groups))
         specs (mapcat rest groups)
         methods (merge-method-specs cls specs)
@@ -1507,7 +1519,7 @@
         ;; protocol (the JVM compiles them into the class) — register-inline-method,
         ;; not extend-type.
         groups (impl-groups (drop-type-opts body))
-        field-methods (prim-field-methods (map strip-with-meta-form fields) (mapcat rest groups)
+        field-methods (prim-field-methods fields (mapcat rest groups)
                                           record-nullary-methods)
         ;; merge clauses by name across protocols into one multi-arity fn (see
         ;; deftype's by-name).
