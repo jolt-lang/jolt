@@ -744,54 +744,46 @@ priv fn can_step_natively(insn: PlanInsn) -> bool {
     !(insn.op is .BailoutBoundary { .. })
 }
 
-priv fn target_flag_true(target_pc: u32, pc_to_insn: [i32], flags: [bool]) -> bool {
+priv fn push_pred_edge(
+    u: u32,
+    target_pc: u32,
+    pc_to_insn: [i32],
+    n: u64,
+    mut in_deg: Vec<u32>,
+    mut edge_src: Vec<u32>,
+    mut edge_dst: Vec<u32>
+) {
     let tpc = target_pc.to_u64()
     if tpc < pc_to_insn.len() {
         let tidx = pc_to_insn[tpc]
-        if tidx >= 0 && tidx.to_u64() < flags.len() {
-            return flags[tidx.to_u64()]
+        if tidx >= 0 && tidx.to_u64() < n {
+            let v = tidx.to_u32()
+            in_deg[v.to_u64()] += 1u32
+            edge_src.push(u)
+            edge_dst.push(v)
         }
     }
-    false
 }
 
-priv fn op_reaches_flag(plan: JitPlan, idx: u64, flags: [bool]) -> bool {
-    let insn = plan.insns[idx]
-    let n = plan.insns.len()
-    match insn.op {
-        .Jump { target_pc, .. } | .Recur { target_pc, .. } => {
-            target_flag_true(target_pc, plan.pc_to_insn, flags)
-        }
-        .JumpIfFalsy { target_pc, .. }
-        | .JumpIfTruthy { target_pc, .. }
-        | .JumpIfNil { target_pc, .. }
-        | .JumpIfNotNil { target_pc, .. }
-        | .JumpIfLt { target_pc, .. }
-        | .JumpIfEq { target_pc, .. } => {
-            target_flag_true(target_pc, plan.pc_to_insn, flags) || (idx + 1 < n && flags[idx + 1])
-        }
-        .Switch { switch_idx, .. } => {
-            let sw = plan.switches[switch_idx.to_u64()]
-            if target_flag_true(sw.default_pc, plan.pc_to_insn, flags) {
-                return true
+priv fn propagate_backward(
+    pred_off: [u32],
+    pred_list: [u32],
+    mut flags: Vec<bool>,
+    mut work: Vec<u32>
+) {
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let v = work[wi].to_u64()
+        wi += 1u64
+        let start = pred_off[v].to_u64()
+        let end = pred_off[v + 1u64].to_u64()
+        for ei in start..end {
+            let u = pred_list[ei].to_u64()
+            if !flags[u] {
+                flags[u] = true
+                work.push(u.to_u32())
             }
-            if sw.is_int_dense {
-                for k in 0..sw.dense_targets.len() {
-                    if target_flag_true(sw.dense_targets[k], plan.pc_to_insn, flags) {
-                        return true
-                    }
-                }
-            } else {
-                for k in 0..sw.targets.len() {
-                    if target_flag_true(sw.targets[k], plan.pc_to_insn, flags) {
-                        return true
-                    }
-                }
-            }
-            false
         }
-        .Return { .. } | .BailoutBoundary { .. } => false
-        _ => idx + 1 < n && flags[idx + 1]
     }
 }
 
@@ -903,49 +895,114 @@ pub fn compute_profitable_entry_pcs(plan: JitPlan) -> Vec<u32> {
         return move out
     }
 
-    // 1. Reverse reachability to `.Return { .. }` along non-BailoutBoundary edges.
-    let reaches_ret: Vec<bool> = Vec.with_capacity(n)
-    for i in 0..n {
-        reaches_ret.push(plan.insns[i].op is .Return { .. })
+    // Build flat CSR predecessor adjacency list over native-steppable instructions (L-01).
+    let in_deg: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        in_deg.push(0u32)
     }
-    let changed = true
-    while changed {
-        changed = false
-        for i in 0..n {
-            if !reaches_ret[i] && can_step_natively(plan.insns[i]) && op_reaches_flag(plan, i, reaches_ret) {
-                reaches_ret[i] = true
-                changed = true
+    let edge_src: Vec<u32> = Vec.with_capacity(n)
+    let edge_dst: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        if !can_step_natively(plan.insns[i]) {
+            continue
+        }
+        let u = i.to_u32()
+        match plan.insns[i].op {
+            .Jump { target_pc, .. } | .Recur { target_pc, .. } => {
+                push_pred_edge(u, target_pc, plan.pc_to_insn, n, mut in_deg, mut edge_src, mut edge_dst)
+            }
+            .JumpIfFalsy { target_pc, .. }
+            | .JumpIfTruthy { target_pc, .. }
+            | .JumpIfNil { target_pc, .. }
+            | .JumpIfNotNil { target_pc, .. }
+            | .JumpIfLt { target_pc, .. }
+            | .JumpIfEq { target_pc, .. } => {
+                push_pred_edge(u, target_pc, plan.pc_to_insn, n, mut in_deg, mut edge_src, mut edge_dst)
+                if i + 1u64 < n {
+                    let v = (i + 1u64).to_u32()
+                    in_deg[v.to_u64()] += 1u32
+                    edge_src.push(u)
+                    edge_dst.push(v)
+                }
+            }
+            .Switch { switch_idx, .. } => {
+                let sw = plan.switches[switch_idx.to_u64()]
+                push_pred_edge(u, sw.default_pc, plan.pc_to_insn, n, mut in_deg, mut edge_src, mut edge_dst)
+                if sw.is_int_dense {
+                    for k in 0..sw.dense_targets.len() {
+                        push_pred_edge(u, sw.dense_targets[k], plan.pc_to_insn, n, mut in_deg, mut edge_src, mut edge_dst)
+                    }
+                } else {
+                    for k in 0..sw.targets.len() {
+                        push_pred_edge(u, sw.targets[k], plan.pc_to_insn, n, mut in_deg, mut edge_src, mut edge_dst)
+                    }
+                }
+            }
+            .Return { .. } | .BailoutBoundary { .. } => ()
+            _ => {
+                if i + 1u64 < n {
+                    let v = (i + 1u64).to_u32()
+                    in_deg[v.to_u64()] += 1u32
+                    edge_src.push(u)
+                    edge_dst.push(v)
+                }
             }
         }
     }
+    let pred_off: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let cursor: Vec<u32> = Vec.with_capacity(n)
+    let running: u32 = 0u32
+    for i in 0..n {
+        pred_off.push(running)
+        cursor.push(running)
+        running += in_deg[i]
+    }
+    pred_off.push(running)
+    let edge_count = edge_src.len()
+    let pred_list: Vec<u32> = Vec.with_capacity(edge_count)
+    for _ in 0..edge_count {
+        pred_list.push(0u32)
+    }
+    for ei in 0..edge_count {
+        let v = edge_dst[ei].to_u64()
+        let pos = cursor[v].to_u64()
+        pred_list[pos] = edge_src[ei]
+        cursor[v] += 1u32
+    }
+
+    // 1. Reverse reachability to `.Return { .. }` along non-BailoutBoundary edges.
+    let reaches_ret: Vec<bool> = Vec.with_capacity(n)
+    let work_ret: Vec<u32> = []
+    for i in 0..n {
+        let is_ret = plan.insns[i].op is .Return { .. }
+        reaches_ret.push(is_ret)
+        if is_ret {
+            work_ret.push(i.to_u32())
+        }
+    }
+    propagate_backward(pred_off, pred_list, mut reaches_ret, mut work_ret)
 
     // 2. Seed pure native loop headers and propagate backwards along non-BailoutBoundary edges.
     let reaches_loop: Vec<bool> = Vec.with_capacity(n)
     for _ in 0..n {
         reaches_loop.push(false)
     }
+    let work_loop: Vec<u32> = []
     for i in 0..plan.osr_entries.len() {
         let h_pc = plan.osr_entries[i].0
         let h_u = h_pc.to_u64()
         if h_u < plan.pc_to_insn.len() {
             let h_idx = plan.pc_to_insn[h_u]
             if h_idx >= 0 && can_step_natively(plan.insns[h_idx.to_u64()]) {
-                if is_pure_native_loop_header(plan, h_pc, h_idx.to_u64()) {
-                    reaches_loop[h_idx.to_u64()] = true
+                let hu = h_idx.to_u64()
+                if !reaches_loop[hu] && is_pure_native_loop_header(plan, h_pc, hu) {
+                    reaches_loop[hu] = true
+                    work_loop.push(h_idx.to_u32())
                 }
             }
         }
     }
-    changed = true
-    while changed {
-        changed = false
-        for i in 0..n {
-            if !reaches_loop[i] && can_step_natively(plan.insns[i]) && op_reaches_flag(plan, i, reaches_loop) {
-                reaches_loop[i] = true
-                changed = true
-            }
-        }
-    }
+    propagate_backward(pred_off, pred_list, mut reaches_loop, mut work_loop)
 
     // 3. Filter unique candidate PCs.
     let seen: Set<u32> = Set.new()

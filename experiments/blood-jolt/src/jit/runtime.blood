@@ -68,6 +68,12 @@ pub struct CompiledProto {
     arity_addrs: Vec<u64>
 }
 
+@derive(Copy, Eq, Hash)
+priv struct BackoffKey {
+    proto_fp: u64
+    pc: u32
+}
+
 pub struct JitEngine {
     pub pool: jolt.jit.host.CodePool
     pub target: jolt.jit.host.JitTarget
@@ -82,8 +88,8 @@ pub struct JitEngine {
     var_ever_bound_buf: jolt.jit.host.RawU64Buf
     upvals_buf: jolt.jit.host.RawU64Buf
     ctx_ptrs_initialized: bool
-    pc_backoff: Map<u64, (u64, u64, u64)>
-    disabled_pcs: Set<u64>
+    pc_backoff: Map<BackoffKey, (u64, u64, u64)>
+    disabled_pcs: Set<BackoffKey>
 }
 
 @derive(Copy, Eq, Show)
@@ -121,15 +127,49 @@ pub fn fn_proto_fingerprint(proto: jolt.vm.bytecode.FnProto) -> u64 {
     h = hash_mix(h, proto.max_regs.to_u64())
 
     h = hash_mix(h, 0x02u64)
-    h = hash_mix(h, proto.code.len())
-    for i in 0..proto.code.len() {
-        h = hash_mix(h, proto.code[i].to_u64())
+    let code_len = proto.code.len()
+    h = hash_mix(h, code_len)
+    let c0 = h
+    let c1: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let c2: u64 = 0xBF58_476D_1CE4_E5B9u64
+    let c3: u64 = 0x94D0_49BB_1331_11EBu64
+    let ci: u64 = 0u64
+    while ci + 8u64 <= code_len {
+        let p0 = proto.code[ci].to_u64() | (proto.code[ci + 1u64].to_u64() << 32u64)
+        let p1 = proto.code[ci + 2u64].to_u64() | (proto.code[ci + 3u64].to_u64() << 32u64)
+        let p2 = proto.code[ci + 4u64].to_u64() | (proto.code[ci + 5u64].to_u64() << 32u64)
+        let p3 = proto.code[ci + 6u64].to_u64() | (proto.code[ci + 7u64].to_u64() << 32u64)
+        c0 = hash_mix(c0, p0)
+        c1 = hash_mix(c1, p1)
+        c2 = hash_mix(c2, p2)
+        c3 = hash_mix(c3, p3)
+        ci += 8u64
+    }
+    h = hash_mix(hash_mix(hash_mix(c0, c1), c2), c3)
+    while ci < code_len {
+        h = hash_mix(h, proto.code[ci].to_u64())
+        ci += 1u64
     }
 
     h = hash_mix(h, 0x03u64)
-    h = hash_mix(h, proto.consts.len())
-    for i in 0..proto.consts.len() {
-        h = hash_mix(h, proto.consts[i].word)
+    let consts_len = proto.consts.len()
+    h = hash_mix(h, consts_len)
+    let k0 = h
+    let k1: u64 = 0x517C_C1B7_2722_0A95u64
+    let k2: u64 = 0x2545_F491_4F6C_DD1Du64
+    let k3: u64 = 0xD6E8_FEB8_6659_FD93u64
+    let ki: u64 = 0u64
+    while ki + 4u64 <= consts_len {
+        k0 = hash_mix(k0, proto.consts[ki].word)
+        k1 = hash_mix(k1, proto.consts[ki + 1u64].word)
+        k2 = hash_mix(k2, proto.consts[ki + 2u64].word)
+        k3 = hash_mix(k3, proto.consts[ki + 3u64].word)
+        ki += 4u64
+    }
+    h = hash_mix(hash_mix(hash_mix(k0, k1), k2), k3)
+    while ki < consts_len {
+        h = hash_mix(h, proto.consts[ki].word)
+        ki += 1u64
     }
 
     h = hash_mix(h, 0x04u64)
@@ -472,11 +512,21 @@ priv fn jit_compile_proto_auto(
         engine.stats.skipped += 1
         return false
     }
-    if proto.jit_entry != 0 {
-        return true
-    }
     let t0 = std.perf.now_ns()
     let fp = fn_proto_fingerprint(proto)
+    if proto.jit_entry != 0 {
+        if engine.compiled.get_view(proto.jit_entry) is .Some(cp) {
+            if !cp.invalidated
+                && engine.pool.is_chunk_active(cp.chunk_id)
+                && cp.proto_id == proto.id
+                && cp.entry_addr == proto.jit_entry
+                && cp.proto_fingerprint == fp
+            {
+                return true
+            }
+        }
+        proto.jit_entry = 0
+    }
     let .Ok(plan) = jolt.jit.plan.build_plan(proto) else {
         proto.jit_disabled = true
         engine.stats.skipped += 1
@@ -519,6 +569,7 @@ pub fn jit_compile_proto(
                 return true
             }
         }
+        proto.jit_entry = 0
     }
     let .Ok(plan) = jolt.jit.plan.build_plan(proto) else {
         engine.stats.skipped += 1
@@ -830,9 +881,10 @@ pub fn jit_execute_frame(
     let frame_pc = frame.pc
     let base = frame.base.to_u64()
 
-    // Extract metadata without allocating `Vec<u32>` copies per call (H-01 + C-01).
+    // Extract metadata without allocating `Vec<u32>` copies per call (H-01 + C-01 + H-08).
     let (call_addr, is_osr, max_regs, active_regs, uses_upvals, max_upval_idx, direct_count, ic_count) = {
         let .Some(cp) = engine.compiled.get_view(jit_entry) else {
+            vm.protos[pu].jit_entry = 0u64
             return .NotCompiled
         }
         if cp.invalidated
@@ -841,6 +893,7 @@ pub fn jit_execute_frame(
             || cp.entry_addr != jit_entry
             || cp.proto_fingerprint != cur_fp
         {
+            vm.protos[pu].jit_entry = 0u64
             return .NotCompiled
         }
         let (addr, osr) = lookup_entry_for_pc(cp, frame_pc)
@@ -950,6 +1003,8 @@ priv fn fiber_can_enter_jit(vm: jolt.vm.eval.Vm, slot: u32) -> bool {
 priv struct FastProtoSlot {
     entry_addr: u64
     pool_version: u64
+    cache_epoch: u64
+    proto_fingerprint: u64
     entry_pc: u32
     max_regs: u16
     active_regs: u16
@@ -964,6 +1019,8 @@ priv fn empty_fast_proto_slot() -> FastProtoSlot {
     FastProtoSlot {
         entry_addr: 0u64
         pool_version: 0u64
+        cache_epoch: 0u64
+        proto_fingerprint: 0u64
         entry_pc: 0xFFFF_FFFFu32
         max_regs: 0u16
         active_regs: 0u16
@@ -975,12 +1032,18 @@ priv fn empty_fast_proto_slot() -> FastProtoSlot {
     }
 }
 
+priv struct FastProtoCache {
+    slots: Vec<FastProtoSlot>
+    pool_version: u64
+    cache_epoch: u64
+}
+
 priv fn jit_execute_frame_cached(
     mut engine: JitEngine,
     mut vm: jolt.vm.eval.Vm,
     fiber_slot: u32,
     step_budget: u64,
-    mut fast_cache: Vec<FastProtoSlot>
+    mut cache: FastProtoCache
 ) -> JitOutcome needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !engine.enabled || !engine.target.is_supported() {
         return .Disabled
@@ -1002,22 +1065,24 @@ priv fn jit_execute_frame_cached(
         return .NotCompiled
     }
 
-    if pu >= fast_cache.len() {
-        let extra = (pu + 1u64) - fast_cache.len()
-        fast_cache.reserve(extra)
+    if pu >= cache.slots.len() {
+        let extra = (pu + 1u64) - cache.slots.len()
+        cache.slots.reserve(extra)
         let blank = empty_fast_proto_slot()
         for _ in 0..extra {
-            fast_cache.push(blank)
+            cache.slots.push(blank)
         }
     }
 
     let pver = engine.pool.version
-    let slot = fast_cache[pu]
-    if slot.entry_addr != jit_entry || slot.pool_version != pver {
+    let cepoch = cache.cache_epoch
+    let slot = cache.slots[pu]
+    if slot.entry_addr != jit_entry || slot.pool_version != pver || slot.cache_epoch != cepoch {
         let cur_fp = fn_proto_fingerprint(vm.protos[pu])
         let valid_meta = {
             let .Some(cp) = engine.compiled.get_view(jit_entry) else {
-                fast_cache[pu] = empty_fast_proto_slot()
+                cache.slots[pu] = empty_fast_proto_slot()
+                vm.protos[pu].jit_entry = 0u64
                 return .NotCompiled
             }
             if cp.invalidated
@@ -1026,12 +1091,15 @@ priv fn jit_execute_frame_cached(
                 || cp.entry_addr != jit_entry
                 || cp.proto_fingerprint != cur_fp
             {
-                fast_cache[pu] = empty_fast_proto_slot()
+                cache.slots[pu] = empty_fast_proto_slot()
+                vm.protos[pu].jit_entry = 0u64
                 return .NotCompiled
             }
             FastProtoSlot {
                 entry_addr: jit_entry
                 pool_version: pver
+                cache_epoch: cepoch
+                proto_fingerprint: cur_fp
                 entry_pc: cp.entry_pc
                 max_regs: cp.max_regs
                 active_regs: cp.active_regs
@@ -1042,17 +1110,25 @@ priv fn jit_execute_frame_cached(
                 has_extra_entries: !cp.osr_pcs.is_empty() || !cp.arity_pcs.is_empty()
             }
         }
-        fast_cache[pu] = valid_meta
+        cache.slots[pu] = valid_meta
         slot = valid_meta
     }
 
-    let (call_addr, is_osr) = if !slot.has_extra_entries && frame_pc == slot.entry_pc {
-        (slot.entry_addr, false)
-    } else if frame_pc == slot.entry_pc {
+    if !engine.disabled_pcs.is_empty()
+        && engine.disabled_pcs.contains(BackoffKey {
+            proto_fp: slot.proto_fingerprint
+            pc: frame_pc
+        })
+    {
+        return .Disabled
+    }
+
+    let (call_addr, is_osr) = if frame_pc == slot.entry_pc {
         (slot.entry_addr, false)
     } else if slot.has_extra_entries {
         let .Some(cp) = engine.compiled.get_view(jit_entry) else {
-            fast_cache[pu] = empty_fast_proto_slot()
+            cache.slots[pu] = empty_fast_proto_slot()
+            vm.protos[pu].jit_entry = 0u64
             return .NotCompiled
         }
         lookup_entry_for_pc(cp, frame_pc)
@@ -1085,16 +1161,42 @@ priv fn jit_execute_frame_cached(
     )
 }
 
+priv fn is_pc_disabled_fast(
+    vm: jolt.vm.eval.Vm,
+    pu: u64,
+    pc: u32,
+    disabled_pcs: Set<BackoffKey>,
+    cache: FastProtoCache
+) -> bool {
+    if disabled_pcs.is_empty() {
+        return false
+    }
+    let je = vm.protos[pu].jit_entry
+    if je != 0u64 && pu < cache.slots.len() {
+        let slot = cache.slots[pu]
+        if slot.entry_addr == je && slot.pool_version == cache.pool_version && slot.cache_epoch == cache.cache_epoch {
+            return disabled_pcs.contains(BackoffKey {
+                proto_fp: slot.proto_fingerprint
+                pc
+            })
+        }
+    }
+    false
+}
+
 priv fn record_pc_backoff(
     mut engine: JitEngine,
     mut vm: jolt.vm.eval.Vm,
     pu: u64,
-    pid: u32,
+    proto_fp: u64,
     entry_pc: u32,
     did_bail: bool,
     steps_used: u64
 ) {
-    let pc_key = (pid.to_u64() << 32u64) | entry_pc.to_u64()
+    let pc_key = BackoffKey {
+        proto_fp
+        pc: entry_pc
+    }
     let prev = if engine.pc_backoff.get_view(pc_key) is .Some(p) {
         (p.0, p.1, p.2)
     } else {
@@ -1114,14 +1216,14 @@ priv fn record_pc_backoff(
                 }
                 let any_live = false
                 if cp.entry_pc != 0xFFFF_FFFFu32 {
-                    let k = (pid.to_u64() << 32u64) | cp.entry_pc.to_u64()
+                    let k = BackoffKey { proto_fp, pc: cp.entry_pc }
                     if !engine.disabled_pcs.contains(k) {
                         any_live = true
                     }
                 }
                 if !any_live {
                     for i in 0..cp.osr_pcs.len() {
-                        let k = (pid.to_u64() << 32u64) | cp.osr_pcs[i].to_u64()
+                        let k = BackoffKey { proto_fp, pc: cp.osr_pcs[i] }
                         if !engine.disabled_pcs.contains(k) {
                             any_live = true
                             break
@@ -1130,7 +1232,7 @@ priv fn record_pc_backoff(
                 }
                 if !any_live {
                     for i in 0..cp.arity_pcs.len() {
-                        let k = (pid.to_u64() << 32u64) | cp.arity_pcs[i].to_u64()
+                        let k = BackoffKey { proto_fp, pc: cp.arity_pcs[i] }
                         if !engine.disabled_pcs.contains(k) {
                             any_live = true
                             break
@@ -1142,6 +1244,42 @@ priv fn record_pc_backoff(
             if all_disabled {
                 vm.protos[pu].jit_disabled = true
             }
+        }
+    }
+}
+
+priv fn next_gc_poll_target(step_count: u64) -> u64 {
+    if step_count <= std.u64.MAX - 256u64 {
+        ((step_count >> 8u64) + 1u64) << 8u64
+    } else {
+        std.u64.MAX
+    }
+}
+
+priv fn poll_gc_at_boundary(
+    mut vm: jolt.vm.eval.Vm,
+    su: u64,
+    mut next_gc_poll_step: u64,
+    mut cache_epoch: u64,
+    handler: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) {
+    if vm.step_count >= next_gc_poll_step {
+        next_gc_poll_step = next_gc_poll_target(vm.step_count)
+    }
+    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+        let restore_running = su < vm.fibers.len()
+            && vm.fibers[su].alive
+            && !(vm.fibers[su].mutator_state is .BlockedSafe)
+        if restore_running {
+            vm.fibers[su].mutator_state = .AtSafepoint
+        }
+        let _ = handler(mut vm, true, 0u32, [])
+        cache_epoch += 1u64
+        if restore_running && su < vm.fibers.len() && vm.fibers[su].alive {
+            vm.fibers[su].mutator_state = .Running
+        }
+        if vm.step_count >= next_gc_poll_step {
+            next_gc_poll_step = next_gc_poll_target(vm.step_count)
         }
     }
 }
@@ -1483,7 +1621,8 @@ priv fn fast_op_call_closure(
     ret_reg: u16,
     is_tail: bool,
     hot_threshold: u64,
-    disabled_pcs: Set<u64>
+    disabled_pcs: Set<BackoffKey>,
+    cache: FastProtoCache
 ) -> u8 {
     if argc > 65535u64 || !callee.is_obj() {
         return 0u8
@@ -1601,8 +1740,7 @@ priv fn fast_op_call_closure(
 
     if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
         if vm.protos[pu].jit_entry != 0u64 {
-            let pc_key = (proto_id.to_u64() << 32u64) | entry_pc.to_u64()
-            if !disabled_pcs.contains(pc_key) {
+            if !is_pc_disabled_fast(vm, pu, entry_pc, disabled_pcs, cache) {
                 return 2u8
             }
         } else if vm.protos[pu].call_count >= hot_threshold {
@@ -1617,7 +1755,9 @@ priv fn run_jit_fast_slice(
     mut vm: jolt.vm.eval.Vm,
     hot_threshold: u64,
     max_ticks: u64,
-    disabled_pcs: Set<u64>
+    disabled_pcs: Set<BackoffKey>,
+    cache: FastProtoCache,
+    next_gc_poll_step: u64
 ) -> (FastSliceResult, u64) {
     let slot = vm.cur_fiber_slot
     let su = slot.to_u64()
@@ -1634,6 +1774,7 @@ priv fn run_jit_fast_slice(
     let pc = vm.fibers[su].frames[fidx].pc.to_u64()
     let code_len = vm.protos[pu].code.len()
     let ticks: u64 = 0u64
+    let poll_step = next_gc_poll_step
     let nil_v = jolt.vm.value.JVal.nil()
 
     loop {
@@ -1940,8 +2081,7 @@ priv fn run_jit_fast_slice(
                     if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
                         let pid = vm.protos[pu].id
                         if vm.protos[pu].jit_entry != 0u64 {
-                            let pk = (pid.to_u64() << 32u64) | dest
-                            if !disabled_pcs.contains(pk) {
+                            if !is_pc_disabled_fast(vm, pu, dest.to_u32(), disabled_pcs, cache) {
                                 sync_frame_pc(mut vm, su, fidx, pc)
                                 vm.step_count += 1u64
                                 ticks += 1u64
@@ -1975,8 +2115,7 @@ priv fn run_jit_fast_slice(
                         if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
                             let pid = vm.protos[pu].id
                             if vm.protos[pu].jit_entry != 0u64 {
-                                let pk = (pid.to_u64() << 32u64) | dest
-                                if !disabled_pcs.contains(pk) {
+                                if !is_pc_disabled_fast(vm, pu, dest.to_u32(), disabled_pcs, cache) {
                                     sync_frame_pc(mut vm, su, fidx, pc)
                                     vm.step_count += 1u64
                                     ticks += 1u64
@@ -2012,8 +2151,7 @@ priv fn run_jit_fast_slice(
                         if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
                             let pid = vm.protos[pu].id
                             if vm.protos[pu].jit_entry != 0u64 {
-                                let pk = (pid.to_u64() << 32u64) | dest
-                                if !disabled_pcs.contains(pk) {
+                                if !is_pc_disabled_fast(vm, pu, dest.to_u32(), disabled_pcs, cache) {
                                     sync_frame_pc(mut vm, su, fidx, pc)
                                     vm.step_count += 1u64
                                     ticks += 1u64
@@ -2057,8 +2195,7 @@ priv fn run_jit_fast_slice(
                         if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
                             let pid = vm.protos[pu].id
                             if vm.protos[pu].jit_entry != 0u64 {
-                                let pk = (pid.to_u64() << 32u64) | dest
-                                if !disabled_pcs.contains(pk) {
+                                if !is_pc_disabled_fast(vm, pu, dest.to_u32(), disabled_pcs, cache) {
                                     sync_frame_pc(mut vm, su, fidx, pc)
                                     vm.step_count += 1u64
                                     ticks += 1u64
@@ -2094,8 +2231,7 @@ priv fn run_jit_fast_slice(
                         if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
                             let pid = vm.protos[pu].id
                             if vm.protos[pu].jit_entry != 0u64 {
-                                let pk = (pid.to_u64() << 32u64) | target
-                                if !disabled_pcs.contains(pk) {
+                                if !is_pc_disabled_fast(vm, pu, target.to_u32(), disabled_pcs, cache) {
                                     sync_frame_pc(mut vm, su, fidx, pc)
                                     vm.step_count += 1u64
                                     ticks += 1u64
@@ -2168,7 +2304,8 @@ priv fn run_jit_fast_slice(
                         ret_reg,
                         is_tail,
                         hot_threshold,
-                        disabled_pcs
+                        disabled_pcs,
+                        cache
                     )
                     if st == 0u8 {
                         sync_frame_pc(mut vm, su, fidx, pc)
@@ -2312,10 +2449,13 @@ priv fn run_jit_fast_slice(
             ()
         }
 
-        if (vm.step_count & 255u64) == 0u64 && vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
-            sync_frame_pc(mut vm, su, fidx, pc)
-            vm.fibers[su].mutator_state = .AtSafepoint
-            return (.GcSafepoint, ticks)
+        if vm.step_count >= poll_step {
+            poll_step = next_gc_poll_target(vm.step_count)
+            if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                sync_frame_pc(mut vm, su, fidx, pc)
+                vm.fibers[su].mutator_state = .AtSafepoint
+                return (.GcSafepoint, ticks)
+            }
         }
         if ticks >= max_ticks {
             sync_frame_pc(mut vm, su, fidx, pc)
@@ -2336,7 +2476,12 @@ pub fn jit_run_scheduler_with_gc(
     }
     let prev_ext = vm.external_gc_driver
     vm.external_gc_driver = true
-    let fast_cache: Vec<FastProtoSlot> = []
+    let fast_cache = FastProtoCache {
+        slots: []
+        pool_version: engine.pool.version
+        cache_epoch: 1u64
+    }
+    let next_gc_poll_step = next_gc_poll_target(vm.step_count)
 
     loop {
         let .Some(slot) = jolt.vm.fiber.pop_ready(mut vm) else {
@@ -2351,9 +2496,7 @@ pub fn jit_run_scheduler_with_gc(
         match move pre {
             .Continue => ()
             .Yield | .Park => {
-                if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
-                    let _ = handler(mut vm, true, 0u32, [])
-                }
+                poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
                 vm.cur_fiber_slot = jolt.vm.value.NO_ID
                 continue
             }
@@ -2386,8 +2529,7 @@ pub fn jit_run_scheduler_with_gc(
                 let pid = vm.fibers[su].frames[top_idx].proto_id
                 let entered_pc = vm.fibers[su].frames[top_idx].pc
                 let pu = pid.to_u64()
-                let pc_key = (pid.to_u64() << 32u64) | entered_pc.to_u64()
-                if pu < vm.protos.len() && !vm.protos[pu].jit_disabled && !engine.disabled_pcs.contains(pc_key) {
+                if pu < vm.protos.len() && !vm.protos[pu].jit_disabled {
                     if vm.protos[pu].jit_entry == 0u64
                         && (vm.protos[pu].call_count >= engine.hot_threshold
                             || vm.protos[pu].backedge_count >= engine.hot_threshold)
@@ -2400,12 +2542,18 @@ pub fn jit_run_scheduler_with_gc(
                         let ns_delta = engine.stats.native_steps - ns_before
                         match outcome {
                             .Returned(v) => {
-                                record_pc_backoff(mut engine, mut vm, pu, pid, entered_pc, false, ns_delta)
+                                let proto_fp = fast_cache.slots[pu].proto_fingerprint
+                                record_pc_backoff(mut engine, mut vm, pu, proto_fp, entered_pc, false, ns_delta)
                                 let cr = jolt.vm.eval.complete_jit_return(mut vm, slot, v)
                                 match move cr {
                                     .Continue => {
-                                        if slice_budget > 0u64 {
-                                            slice_budget -= 1u64
+                                        let charge = if ns_delta > 0u64 { ns_delta } else { 1u64 }
+                                        slice_budget = if charge >= slice_budget { 0u64 } else { slice_budget - charge }
+                                        if vm.step_count >= next_gc_poll_step {
+                                            next_gc_poll_step = next_gc_poll_target(vm.step_count)
+                                        }
+                                        if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                                            poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
                                         }
                                         if slice_budget == 0u64 {
                                             jolt.vm.fiber.enqueue_ready(mut vm, slot)
@@ -2415,9 +2563,7 @@ pub fn jit_run_scheduler_with_gc(
                                         continue
                                     }
                                     .Yield | .Park => {
-                                        if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
-                                            let _ = handler(mut vm, true, 0u32, [])
-                                        }
+                                        poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
                                         break
                                     }
                                     .FinishDone(rv) => {
@@ -2432,14 +2578,19 @@ pub fn jit_run_scheduler_with_gc(
                                 }
                             }
                             .Preempt { .. } => {
-                                record_pc_backoff(mut engine, mut vm, pu, pid, entered_pc, false, ns_delta)
+                                let proto_fp = fast_cache.slots[pu].proto_fingerprint
+                                record_pc_backoff(mut engine, mut vm, pu, proto_fp, entered_pc, false, ns_delta)
+                                poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
                                 jolt.vm.fiber.enqueue_ready(mut vm, slot)
                                 break
                             }
                             .GcSafepoint { steps_used, .. } => {
-                                record_pc_backoff(mut engine, mut vm, pu, pid, entered_pc, false, steps_used)
+                                let proto_fp = fast_cache.slots[pu].proto_fingerprint
+                                record_pc_backoff(mut engine, mut vm, pu, proto_fp, entered_pc, false, steps_used)
                                 slice_budget = if steps_used >= slice_budget { 0u64 } else { slice_budget - steps_used }
                                 let _ = handler(mut vm, true, 0u32, [])
+                                fast_cache.cache_epoch += 1u64
+                                next_gc_poll_step = next_gc_poll_target(vm.step_count)
                                 if su < vm.fibers.len() && vm.fibers[su].alive {
                                     vm.fibers[su].mutator_state = .Running
                                 }
@@ -2451,15 +2602,32 @@ pub fn jit_run_scheduler_with_gc(
                                 continue
                             }
                             .Bailed { steps_used, .. } => {
+                                let proto_fp = fast_cache.slots[pu].proto_fingerprint
                                 slice_budget = if steps_used >= slice_budget { 0u64 } else { slice_budget - steps_used }
-                                record_pc_backoff(mut engine, mut vm, pu, pid, entered_pc, true, steps_used)
+                                record_pc_backoff(mut engine, mut vm, pu, proto_fp, entered_pc, true, steps_used)
+                                if vm.step_count >= next_gc_poll_step || slice_budget == 0u64 {
+                                    poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
+                                }
                                 if slice_budget == 0u64 {
                                     jolt.vm.fiber.enqueue_ready(mut vm, slot)
                                     break
                                 }
                                 skip_jit_once = true
                             }
-                            .NotCompiled | .Disabled => {
+                            .NotCompiled => {
+                                if vm.protos[pu].jit_entry == 0u64
+                                    && !vm.protos[pu].jit_disabled
+                                    && (vm.protos[pu].call_count >= engine.hot_threshold
+                                        || vm.protos[pu].backedge_count >= engine.hot_threshold)
+                                {
+                                    if jit_compile_proto_auto(mut engine, mut vm.protos[pu]) {
+                                        skip_jit_once = false
+                                        continue
+                                    }
+                                }
+                                skip_jit_once = true
+                            }
+                            .Disabled => {
                                 skip_jit_once = true
                             }
                         }
@@ -2469,12 +2637,23 @@ pub fn jit_run_scheduler_with_gc(
 
             // 2. Run compact zero-spill fast bytecode slice (falls back cleanly to Tier 0 per unsupported op).
             skip_jit_once = false
-            let (fres, fticks) = run_jit_fast_slice(mut vm, engine.hot_threshold, slice_budget, engine.disabled_pcs)
+            fast_cache.pool_version = engine.pool.version
+            let (fres, fticks) = run_jit_fast_slice(
+                mut vm,
+                engine.hot_threshold,
+                slice_budget,
+                engine.disabled_pcs,
+                fast_cache,
+                next_gc_poll_step
+            )
             slice_budget = if fticks >= slice_budget { 0u64 } else { slice_budget - fticks }
             let do_tier0 = false
             let tier0_budget = slice_budget
             match move fres {
                 .JitReady { .. } => {
+                    if vm.step_count >= next_gc_poll_step || slice_budget == 0u64 {
+                        poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
+                    }
                     if slice_budget == 0u64 {
                         jolt.vm.fiber.enqueue_ready(mut vm, slot)
                         break
@@ -2483,6 +2662,9 @@ pub fn jit_run_scheduler_with_gc(
                     continue
                 }
                 .JitCompile { proto_id } => {
+                    if vm.step_count >= next_gc_poll_step || slice_budget == 0u64 {
+                        poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
+                    }
                     if slice_budget == 0u64 {
                         jolt.vm.fiber.enqueue_ready(mut vm, slot)
                         break
@@ -2496,6 +2678,8 @@ pub fn jit_run_scheduler_with_gc(
                 }
                 .GcSafepoint => {
                     let _ = handler(mut vm, true, 0u32, [])
+                    fast_cache.cache_epoch += 1u64
+                    next_gc_poll_step = next_gc_poll_target(vm.step_count)
                     if su < vm.fibers.len() && vm.fibers[su].alive {
                         vm.fibers[su].mutator_state = .Running
                     }
@@ -2506,7 +2690,10 @@ pub fn jit_run_scheduler_with_gc(
                     skip_jit_once = true
                     continue
                 }
-                .Yield => break
+                .Yield => {
+                    poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
+                    break
+                }
                 .FinishDone(v) => {
                     jolt.vm.fiber.finish_fiber(mut vm, slot, false, v)
                     break
@@ -2525,6 +2712,9 @@ pub fn jit_run_scheduler_with_gc(
                     })
                     match move cr {
                         .Continue => {
+                            if vm.step_count >= next_gc_poll_step || slice_budget == 0u64 {
+                                poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
+                            }
                             if slice_budget == 0u64 {
                                 jolt.vm.fiber.enqueue_ready(mut vm, slot)
                                 break
@@ -2533,9 +2723,7 @@ pub fn jit_run_scheduler_with_gc(
                             continue
                         }
                         .Yield | .Park => {
-                            if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
-                                let _ = handler(mut vm, true, 0u32, [])
-                            }
+                            poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
                             break
                         }
                         .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
@@ -2544,6 +2732,9 @@ pub fn jit_run_scheduler_with_gc(
                     }
                 }
                 .FallbackOne => {
+                    if vm.step_count >= next_gc_poll_step || slice_budget == 0u64 {
+                        poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
+                    }
                     if slice_budget == 0u64 {
                         jolt.vm.fiber.enqueue_ready(mut vm, slot)
                         break
@@ -2582,6 +2773,7 @@ pub fn jit_run_scheduler_with_gc(
             match move res {
                 .JitRequest { proto_id, .. } => {
                     if slice_budget == 0u64 {
+                        poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
                         jolt.vm.fiber.enqueue_ready(mut vm, slot)
                         break
                     }
@@ -2593,6 +2785,8 @@ pub fn jit_run_scheduler_with_gc(
                 }
                 .GcSafepoint => {
                     let _ = handler(mut vm, true, 0u32, [])
+                    fast_cache.cache_epoch += 1u64
+                    next_gc_poll_step = next_gc_poll_target(vm.step_count)
                     if su < vm.fibers.len() && vm.fibers[su].alive {
                         vm.fibers[su].mutator_state = .Running
                     }
@@ -2623,25 +2817,31 @@ pub fn jit_run_scheduler_with_gc(
                         _ => handler(mut vm, false, host_fn_id, extra)
                     }
                     jolt.vm.heap.pop_roots(mut vm.heap, arg_mark)
+                    fast_cache.cache_epoch += 1u64
+                    if vm.step_count >= next_gc_poll_step {
+                        next_gc_poll_step = next_gc_poll_target(vm.step_count)
+                    }
                     let cr = jolt.vm.eval.complete_external_host_result(mut vm, slot, ret_reg, is_tail, hres)
                     match move cr {
                         .Continue => {
                             if slice_budget == 0u64 {
+                                poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
                                 jolt.vm.fiber.enqueue_ready(mut vm, slot)
                                 break
                             }
                             skip_jit_once = true
                         }
-                        .Yield | .Park => break
+                        .Yield | .Park => {
+                            poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
+                            break
+                        }
                         .FinishDone(v) => { jolt.vm.fiber.finish_fiber(mut vm, slot, false, v); break }
                         .FinishDead(e) => { jolt.vm.fiber.finish_fiber(mut vm, slot, true, e); break }
                         _ => break
                     }
                 }
                 .Yield | .Park => {
-                    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
-                        let _ = handler(mut vm, true, 0u32, [])
-                    }
+                    poll_gc_at_boundary(mut vm, su, mut next_gc_poll_step, mut fast_cache.cache_epoch, handler)
                     break
                 }
                 .Continue => break
@@ -2971,6 +3171,13 @@ pub fn jit_run_to_completion_with_gc(
                     vm.cur_fiber_slot = jolt.vm.value.NO_ID
                 }
                 .Preempt { .. } => {
+                    if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
+                        vm.fibers[cu].mutator_state = .AtSafepoint
+                        gc_driver(mut vm)
+                        if cu < vm.fibers.len() && vm.fibers[cu].alive {
+                            vm.fibers[cu].mutator_state = .Running
+                        }
+                    }
                     vm.cur_fiber_slot = jolt.vm.value.NO_ID
                     jolt.vm.fiber.enqueue_ready(mut vm, cur)
                 }
