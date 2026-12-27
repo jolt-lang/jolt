@@ -4,18 +4,32 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests testing]]))
 
+(defn- call-precision [arities signatures]
+  (let [exact-arities (into #{}
+                            (comp (filter #(= :signature (:support %)))
+                                  (map #(count (:params %))))
+                            signatures)]
+    (cond
+      (empty? exact-arities) :arity
+      (every? exact-arities arities) :signature
+      :else :mixed)))
+
+(defn- with-default-signature-evidence [signatures]
+  (mapv #(merge {:support :signature} %) signatures))
+
 (defn runtime-method
   ([method-name arities]
    (runtime-method method-name false arities []))
   ([method-name static? arities signatures]
-   {:name method-name
-    :static? static?
-    :arities arities
-    :varargs false
-    :precision (if (seq signatures) :signature :arity)
-    :signatures signatures
-    :origin :registry
-    :targets :all}))
+   (let [signatures (with-default-signature-evidence signatures)]
+     {:name method-name
+      :static? static?
+      :arities arities
+      :varargs false
+      :precision (call-precision arities signatures)
+      :signatures signatures
+      :origin :registry
+      :targets :all})))
 
 (defn runtime-class [class-name methods]
   {:name class-name
@@ -30,11 +44,12 @@
 (defn runtime-constructor
   ([arities] (runtime-constructor arities []))
   ([arities signatures]
-   {:arities arities
-    :varargs false
-    :precision (if (seq signatures) :signature :arity)
-    :signatures signatures
-    :targets :all}))
+   (let [signatures (with-default-signature-evidence signatures)]
+     {:arities arities
+      :varargs false
+      :precision (call-precision arities signatures)
+      :signatures signatures
+      :targets :all})))
 
 (defn fragment [classes]
   {:schema 1
@@ -115,6 +130,27 @@
     (is (= :arity (:support (coverage-row manifest "java.util.ArrayList"
                                           "remove" ["java.lang.Object"]))))))
 
+(deftest unproven-overload-metadata-stays-arity-only-and-candidate
+  (let [signature {:declaring-class "java.util.Collection"
+                   :params ["java.util.function.IntFunction"]
+                   :return "java.lang.Object[]"
+                   :support :arity}
+        policy {["java.util.ArrayList" :method "toArray"
+                 ["java.util.function.IntFunction"]]
+                {:review :candidate}}
+        manifest (enriched [(runtime-class "java.util.ArrayList"
+                                           [(runtime-method "toArray" false [0 1]
+                                                            [signature])])]
+                           policy)
+        row (coverage-row manifest "java.util.ArrayList" "toArray"
+                          ["java.util.function.IntFunction"])]
+    (is (= :arity (:support row)))
+    (is (= :candidate (:review row)))
+    (is (= :arity (:precision (method-in (class-in manifest "java.util.ArrayList")
+                                         "toArray"))))
+    (is (= [signature] (:signatures (method-in (class-in manifest "java.util.ArrayList")
+                                               "toArray"))))))
+
 (deftest constructor-signatures-join-independently
   (let [signature {:declaring-class "java.util.ArrayList"
                    :params ["int"]
@@ -131,6 +167,22 @@
                                                  (:params %))
                                            rows)))))
     (is (= :missing (:support (first (filter #(= [] (:params %)) rows)))))))
+
+(deftest unproven-constructor-metadata-remains-arity-only
+  (let [signature {:declaring-class "java.util.ArrayList"
+                   :params ["int"]
+                   :return "java.util.ArrayList"
+                   :support :arity}
+        class (assoc (runtime-class "java.util.ArrayList" [])
+                     :constructors [(runtime-constructor [1] [signature])])
+        manifest (enriched [class])
+        constructor (first (:constructors (class-in manifest "java.util.ArrayList")))
+        rows (filter #(and (= "java.util.ArrayList" (:class %))
+                           (= :constructor (:kind %)))
+                     (:coverage manifest))]
+    (is (= :arity (:precision constructor)))
+    (is (= [signature] (:signatures constructor)))
+    (is (= :arity (:support (first (filter #(= ["int"] (:params %)) rows)))))))
 
 (deftest invalid-constructor-signatures-are-rejected
   (let [signature {:declaring-class "java.util.ArrayList"
@@ -322,10 +374,12 @@
 (deftest merge-unions-arities-and-exact-rows-deterministically
   (let [one {:declaring-class "java.util.HashMap"
              :params ["java.lang.Object"]
-             :return "java.lang.Object"}
+             :return "java.lang.Object"
+             :support :signature}
         two {:declaring-class "java.util.HashMap"
              :params ["java.lang.Object" "java.lang.Object"]
-             :return "boolean"}
+             :return "boolean"
+             :support :signature}
         linux (target-fragment "x86_64-linux"
                                [(runtime-class "java.util.HashMap"
                                                [(runtime-method "remove" false [1] [one])])]
@@ -392,18 +446,18 @@
             :evidence ["Collection coherence review"]}
            (select-keys row [:support :review :reason :evidence])))))
 
-(deftest implemented-candidates-normalize-to-reviewed
+(deftest only-exact-implementations-normalize-candidates-to-reviewed
   (let [signature {:declaring-class "java.util.ArrayList"
                    :params []
                    :return "java.lang.Object"}]
-    (doseq [[support method] [[:arity (runtime-method "clone" [0])]
-                              [:signature (runtime-method "clone" false [0]
-                                                         [signature])]]]
+    (doseq [[support review method] [[:arity :candidate (runtime-method "clone" [0])]
+                                     [:signature :reviewed (runtime-method "clone" false [0]
+                                                                           [signature])]]]
       (let [manifest (enriched [(runtime-class "java.util.ArrayList" [method])]
                                clone-candidate-policy)
             row (coverage-row manifest "java.util.ArrayList" "clone" [])]
         (is (= support (:support row)))
-        (is (= {:review :reviewed
+        (is (= {:review review
                 :reason "Match cloning support on sibling collection classes."
                 :evidence ["Collection coherence review"]}
                (select-keys row [:review :reason :evidence])))))))

@@ -235,7 +235,7 @@
   (let [entry (get policy [class-name (:kind official) (:name official)
                            (:params official)])
         review (if (and (= :candidate (:review entry))
-                        (not= :missing support))
+                        (= :signature support))
                  :reviewed
                  (or (:review entry) :unreviewed))]
     (-> (assoc official :class class-name :support support)
@@ -265,7 +265,8 @@
 (defn- complete-exact-signatures [class-name members]
   (into #{}
         (keep (fn [[member signature]]
-                (when (some? (:return signature))
+                (when (and (= :signature (:support signature))
+                           (some? (:return signature)))
                   (exact-signature class-name member signature))))
         (for [member members
               signature (:signatures member)]
@@ -405,7 +406,10 @@
 (defn- merge-call-definitions [group]
   (let [arities (into #{} (mapcat :arities) group)
         signatures (into #{} (mapcat :signatures) group)
-        exact-arities (into #{} (map (comp count :params)) signatures)
+        exact-arities (into #{}
+                            (comp (filter #(= :signature (:support %)))
+                                  (map (comp count :params)))
+                            signatures)
         precision (cond
                     (empty? exact-arities) :arity
                     (every? exact-arities arities) :signature

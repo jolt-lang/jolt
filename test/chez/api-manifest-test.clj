@@ -12,6 +12,10 @@
 (defn signature-arities [method]
   (vec (sort (distinct (map #(count (:params %)) (:signatures method))))))
 
+(defn exact-signature-arities [method]
+  (vec (sort (distinct (map #(count (:params %))
+                            (filter #(= :signature (:support %)) (:signatures method)))))))
+
 (def inv (jolt.host/java-api-inventory))
 
 (deftest canonical-java-runtime-inventory
@@ -40,8 +44,19 @@
                   (mapcat :methods (:classes inv)))))
   (testing "varargs and exact signatures stay distinct"
     (is (true? (:varargs (method-entry (class-entry inv "java.lang.String") "format" true))))
-    (is (= :signature (:precision (method-entry (class-entry inv "java.lang.Math") "abs" true))))
-    (is (seq (:signatures (method-entry (class-entry inv "java.lang.Math") "abs" true)))))
+    (let [method (method-entry (class-entry inv "java.lang.Math") "abs" true)]
+      (is (= :signature (:precision method)))
+      (is (seq (:signatures method)))
+      (is (= [1] (exact-signature-arities method)))
+      (is (every? #(= :signature (:support %)) (:signatures method)))))
+  (testing "signature metadata alone is not implementation evidence"
+    (let [method (method-entry (class-entry inv "java.util.ArrayList") "toArray" false)]
+      (is (= [0 1] (signature-arities method)))
+      (is (= [] (exact-signature-arities method)))
+      (is (= :arity (:precision method)))
+      (is (every? #(= :arity (:support %)) (:signatures method))))
+    (is (every? #(= :arity (:precision %))
+                (:constructors (class-entry inv "java.util.ArrayList")))))
   (testing "method precision accounts for every finite exported arity"
     (let [method (method-entry (class-entry inv "java.lang.String") "toLowerCase" false)]
       (is (= [0 1] (:arities method)))

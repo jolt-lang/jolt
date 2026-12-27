@@ -150,17 +150,29 @@
                    (string<? (vector-ref a 0) (vector-ref b 0))))))
       (sig-collapse-overrides rows))))
 
-(define (api-signature-map row)
+(define (api-proven-signature? class name static? origin row)
+  (or static?
+      (eq? origin 'native)
+      (jolt-truthy?
+        (method-instance-overload-entry class name (api-vec (vector-ref row 2))))))
+
+(define (api-signature-map class name static? origin row)
   (api-map (api-kw "declaring-class") (vector-ref row 0)
            (api-kw "params") (api-vec (vector-ref row 2))
-           (api-kw "return") (let ((ret (vector-ref row 3))) (if ret ret jolt-nil))))
+           (api-kw "return") (let ((ret (vector-ref row 3))) (if ret ret jolt-nil))
+           (api-kw "support") (api-kw (if (api-proven-signature? class name static? origin row)
+                                        "signature" "arity"))))
 
 (define (api-method-map class state)
   (let* ((name (vector-ref state 0))
          (static? (vector-ref state 1))
+         (origin (vector-ref state 2))
          (signatures (api-method-signatures class name static?))
          (arities (list-sort < (vector-ref state 3)))
-         (exact-arities (map (lambda (row) (length (vector-ref row 2))) signatures))
+         (exact-arities
+           (map (lambda (row) (length (vector-ref row 2)))
+                (filter (lambda (row) (api-proven-signature? class name static? origin row))
+                        signatures)))
          (precision (cond ((null? exact-arities) "arity")
                           ((for-all (lambda (arity) (memv arity exact-arities)) arities) "signature")
                           (else "mixed"))))
@@ -169,8 +181,10 @@
              (api-kw "arities") (api-vec arities)
              (api-kw "varargs") (vector-ref state 4)
              (api-kw "precision") (api-kw precision)
-             (api-kw "signatures") (api-vec (map api-signature-map signatures))
-             (api-kw "origin") (api-kw (symbol->string (vector-ref state 2)))
+             (api-kw "signatures") (api-vec (map (lambda (row)
+                                                   (api-signature-map class name static? origin row))
+                                                 signatures))
+             (api-kw "origin") (api-kw (symbol->string origin))
              (api-kw "targets") (api-kw "all"))))
 
 (define (api-methods class)
