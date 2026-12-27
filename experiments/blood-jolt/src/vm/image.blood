@@ -4015,6 +4015,7 @@ priv fn thaw_vm_inner(
         saved_ready_queues: []
         switch_caches: Map.new()
         scheduler_depth: 0u32
+        lazy_in_flight: Map.new()
     }
     .Ok(move vm)
 }

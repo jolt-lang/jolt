@@ -111,6 +111,7 @@ pub struct RuntimeHost {
     pub host_tag_cache: Vec<u8>
     pub core_fast_cache: Vec<u8>
     pub resumable_tag_cache: Vec<u8>
+    pub cli_dispatch_cache: Vec<u8>
     pub tap_queue: Vec<jolt.vm.value.JVal>
     pub tap_queue_head: u64
     pub tap_runner_active: bool
@@ -174,6 +175,7 @@ pub fn RuntimeHost.new() -> RuntimeHost {
         host_tag_cache: []
         core_fast_cache: []
         resumable_tag_cache: []
+        cli_dispatch_cache: []
         tap_queue: []
         tap_queue_head: 0u64
         tap_runner_active: false
@@ -12983,7 +12985,7 @@ priv fn dispatch_interop_resumable(
     .None
 }
 
-priv fn is_resumable_host_name(full: view str) -> bool {
+pub fn is_resumable_host_name(full: view str) -> bool {
     full == "jolt.interop/invoke-method"
         || full == "clojure.core/invoke-method"
         || full == "clojure.core/__jvm_method"
@@ -13135,23 +13137,7 @@ pub fn dispatch_host_resumable(
         if args.is_empty() || !args[0].is_obj() {
             return .Return(if args.is_empty() { nil_v } else { args[0] })
         }
-        let lu = args[0].as_obj_id().to_u64()
-        if vm.heap.objs[lu].obj is .LazySeq { realized, seq_val, thunk, .. } {
-            if realized { return .Return(seq_val) }
-            return .CallAndResume {
-                cont_kind: RT_CONT_LAZY_FORCE
-                step: 0u32
-                meta0: 0u64
-                meta1: 0u64
-                state_regs: [args[0]]
-                catch_throw: false
-                has_cleanup: false
-                replay_safe: true
-                callee: thunk
-                args: []
-            }
-        }
-        return .Return(args[0])
+        return jolt.vm.eval.start_lazy_force_vm_cont(mut vm, vm.cur_fiber_slot, args[0], false, false)
     }
 
     // 2. Internal `__rt/*` resumable helpers
@@ -13635,6 +13621,28 @@ pub fn dispatch_host_io_resumable(
     let hu = host_fn_id.to_u64()
     if hu >= vm.host_fns.len() {
         return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
+    }
+    if hu >= rt.resumable_tag_cache.len() {
+        let old_len = rt.resumable_tag_cache.len()
+        let new_len = hu + 1u64
+        rt.resumable_tag_cache.reserve(new_len - old_len)
+        let i = old_len
+        while i < new_len {
+            rt.resumable_tag_cache.push(0u8)
+            i += 1u64
+        }
+    }
+    let rtag = rt.resumable_tag_cache[hu]
+    if rtag == 1u8 {
+        return res_to_step(dispatch_host_io(mut vm, mut rt, host_fn_id, args))
+    }
+    if rtag == 0u8 {
+        let fv: view str = vm.host_fns[hu].name
+        if !is_resumable_host_name(fv) {
+            rt.resumable_tag_cache[hu] = 1u8
+            return res_to_step(dispatch_host_io(mut vm, mut rt, host_fn_id, args))
+        }
+        rt.resumable_tag_cache[hu] = 2u8
     }
     let full = vm.host_fns[hu].name.clone()
     if full == "jolt.interop/invoke-method" || full == "clojure.core/invoke-method" || full == "clojure.core/__jvm_method" {

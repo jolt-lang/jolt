@@ -3576,6 +3576,9 @@ priv fn run_jit_fast_slice(
                         } else if fast_unwrap_realized_lazy(vm.heap, v) is .Some(uv) {
                             rs[a] = uv
                             pc = next_pc
+                        } else if vm.live_fiber_slots.len() > 1u64 || !vm.lazy_in_flight.is_empty() {
+                            exit_res = .FallbackOne
+                            break
                         } else {
                             match fast_try_pure_builtin(mut vm, rs, b, a + 1u64, c) {
                                 .Some(.Ok(rv)) => {
@@ -4311,7 +4314,6 @@ pub fn jit_run_scheduler_resumable(
                         }
                         vm.cur_host_ret_reg = ret_reg
                         vm.cur_host_is_tail = is_tail
-                        trim_fiber_regs_to_top(mut vm, su)
                         let hstep = match argc {
                             0u16 => driver(mut vm, jolt.vm.eval.DRIVER_EVENT_HOST_CALL, host_fn_id, [], empty_ri)
                             1u16 => driver(mut vm, jolt.vm.eval.DRIVER_EVENT_HOST_CALL, host_fn_id, [a0], empty_ri)
@@ -4543,7 +4545,6 @@ pub fn jit_run_scheduler_resumable(
                     let arg_mark = jolt.vm.heap.root_mark(vm.heap)
                     vm.cur_host_ret_reg = ret_reg
                     vm.cur_host_is_tail = is_tail
-                    trim_fiber_regs_to_top(mut vm, su)
                     let hstep = if argc == 0u16 {
                         driver(mut vm, jolt.vm.eval.DRIVER_EVENT_HOST_CALL, host_fn_id, [], empty_ri)
                     } else if argc == 1u16 {
@@ -4588,7 +4589,21 @@ pub fn jit_run_scheduler_resumable(
                         fast_cache.cache_epoch += 1u64
                     }
                     skip_jit_once = false
-                    pending_res = jolt.vm.eval.apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hstep, engine.hot_threshold)
+                    match move hstep {
+                        .Return(val) if !is_tail => {
+                            let tf = vm.fibers[su].frames[vm.fibers[su].frames.len() - 1u64]
+                            let dst = tf.base.to_u64() + ret_reg.to_u64()
+                            if dst < vm.fibers[su].regs.len() {
+                                vm.fibers[su].regs[dst] = val
+                                pending_res = .Continue
+                            } else {
+                                pending_res = jolt.vm.eval.apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, .Return(val), engine.hot_threshold)
+                            }
+                        }
+                        other => {
+                            pending_res = jolt.vm.eval.apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move other, engine.hot_threshold)
+                        }
+                    }
                     continue
                 }
                 .FallbackOne => {

@@ -876,7 +876,42 @@ pub fn dispatch_cli_host_resumable(
     if hu >= vm.host_fns.len() {
         return .Throw(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
     }
+    if hu >= rt.cli_dispatch_cache.len() {
+        let old_len = rt.cli_dispatch_cache.len()
+        let new_len = hu + 1u64
+        rt.cli_dispatch_cache.reserve(new_len - old_len)
+        let i = old_len
+        while i < new_len {
+            rt.cli_dispatch_cache.push(0u8)
+            i += 1u64
+        }
+    }
+    let ctag = rt.cli_dispatch_cache[hu]
+    if ctag == 1u8 {
+        return jolt.rt.core_natives.res_to_step(jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args))
+    }
+    if ctag == 2u8 {
+        return jolt.rt.core_natives.dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
+    }
     let full: view str = vm.host_fns[hu].name
+    if ctag == 0u8 {
+        if full == "clojure.core/require"
+            || full == "clojure.core/use"
+            || full == "clojure.core/refer-clojure"
+            || full == "clojure.core/load-file"
+            || full == "clojure.core/load-string"
+            || full == "clojure.core/requiring-resolve"
+            || host_fn_needs_io(vm, host_fn_id)
+        {
+            rt.cli_dispatch_cache[hu] = 3u8
+        } else if jolt.rt.core_natives.is_resumable_host_name(full) {
+            rt.cli_dispatch_cache[hu] = 2u8
+            return jolt.rt.core_natives.dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
+        } else {
+            rt.cli_dispatch_cache[hu] = 1u8
+            return jolt.rt.core_natives.res_to_step(jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args))
+        }
+    }
     if full == "clojure.core/require"
         || full == "clojure.core/use"
         || full == "clojure.core/refer-clojure"
