@@ -1,0 +1,978 @@
+namespace jolt.rt.regex
+
+// Java/Clojure regular expression engine for Blood Jolt.
+//
+// Wraps `bbp.vm.regexp_{parse,compile,match}` with a Java-to-BBP pattern
+// translator supporting inline flags (`(?i)`, `(?m)`, `(?s)`, `(?u)`, `(?-i)`),
+// Java anchors (`\A`, `\z`, `\Z`), `\Q...\E` quoting, Unicode codepoint indexing,
+// compiled pattern caching, and full Clojure `re-find` / `re-matches` / `re-seq` /
+// `re-replace-all` / `re-replace-first` / `re-quote-replacement` / `re-split`.
+
+const FLAG_I: u8 = 1
+const FLAG_M: u8 = 2
+const FLAG_S: u8 = 4
+
+// ============================================================================
+// Compiled pattern cache & match result structures
+// ============================================================================
+
+pub struct CompiledRegex {
+    pub pattern: str
+    pub pat: bbp.vm.program.Pattern
+    pub ops: Vec<bbp.vm.program.PatternOp>
+    pub anchored_pat: bbp.vm.program.Pattern
+    pub anchored_ops: Vec<bbp.vm.program.PatternOp>
+}
+
+pub struct RegexCache {
+    pub compiled: Vec<CompiledRegex>
+    pub by_pattern: Map<str, u32>
+}
+
+pub fn RegexCache.new() -> RegexCache {
+    RegexCache {
+        compiled: []
+        by_pattern: Map.new()
+    }
+}
+
+@derive(Eq, Show)
+pub struct RegexMatch {
+    pub start_cp: u64
+    pub end_cp: u64
+    pub start_byte: u64
+    pub end_byte: u64
+    pub groups: Vec<Option<str>>
+}
+
+// ============================================================================
+// UTF-8 <-> UTF-16 <-> Codepoint index mapping
+// ============================================================================
+
+priv struct Utf16Text {
+    units: Vec<u16>
+    cp_to_u16: Vec<u64>
+    u16_to_cp: Vec<u64>
+    u16_to_byte: Vec<u64>
+    num_cps: u64
+}
+
+@overflow(wrap)
+priv fn utf8_decode_next(bytes: [u8], i: u64) -> (u32, u64) {
+    let n = bytes.len()
+    let b0 = bytes[i].to_u32()
+    if b0 < 0x80u32 {
+        return (b0, i + 1)
+    }
+    if (b0 & 0xe0u32) == 0xc0u32 && i + 1 < n {
+        let cp = ((b0 & 0x1fu32) << 6u32) | (bytes[i + 1].to_u32() & 0x3fu32)
+        return (cp, i + 2)
+    }
+    if (b0 & 0xf0u32) == 0xe0u32 && i + 2 < n {
+        let cp = ((b0 & 0x0fu32) << 12u32)
+            | ((bytes[i + 1].to_u32() & 0x3fu32) << 6u32)
+            | (bytes[i + 2].to_u32() & 0x3fu32)
+        return (cp, i + 3)
+    }
+    if (b0 & 0xf8u32) == 0xf0u32 && i + 3 < n {
+        let cp = ((b0 & 0x07u32) << 18u32)
+            | ((bytes[i + 1].to_u32() & 0x3fu32) << 12u32)
+            | ((bytes[i + 2].to_u32() & 0x3fu32) << 6u32)
+            | (bytes[i + 3].to_u32() & 0x3fu32)
+        return (cp, i + 4)
+    }
+    (0xfffdu32, i + 1)
+}
+
+@overflow(wrap)
+priv fn encode_utf16_text(text: str) -> Utf16Text {
+    let bytes = std.bytes.of_str(text)
+    let units: Vec<u16> = Vec.with_capacity(bytes.len())
+    let cp_to_u16: Vec<u64> = Vec.with_capacity(bytes.len() + 1)
+    let u16_to_cp: Vec<u64> = Vec.with_capacity(bytes.len() + 1)
+    let u16_to_byte: Vec<u64> = Vec.with_capacity(bytes.len() + 1)
+    let cp_idx: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let byte_pos = i
+        let (cp, next_i) = utf8_decode_next(bytes, i)
+        cp_to_u16.push(units.len())
+        if cp < 0x1_0000u32 {
+            u16_to_cp.push(cp_idx)
+            u16_to_byte.push(byte_pos)
+            units.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x1_0000u32
+            let hi = (0xd800u32 | (adj >> 10u32)).to_u16()
+            let lo = (0xdc00u32 | (adj & 0x03ffu32)).to_u16()
+            u16_to_cp.push(cp_idx)
+            u16_to_byte.push(byte_pos)
+            units.push(hi)
+            u16_to_cp.push(cp_idx)
+            u16_to_byte.push(byte_pos)
+            units.push(lo)
+        }
+        cp_idx += 1
+        i = next_i
+    }
+    cp_to_u16.push(units.len())
+    u16_to_cp.push(cp_idx)
+    u16_to_byte.push(bytes.len())
+    Utf16Text {
+        units: move units
+        cp_to_u16: move cp_to_u16
+        u16_to_cp: move u16_to_cp
+        u16_to_byte: move u16_to_byte
+        num_cps: cp_idx
+    }
+}
+
+@overflow(wrap)
+priv fn str_to_utf16(s: str) -> Vec<u16> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u16> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let (cp, next_i) = utf8_decode_next(bytes, i)
+        if cp < 0x1_0000u32 {
+            out.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x1_0000u32
+            out.push((0xd800u32 | (adj >> 10u32)).to_u16())
+            out.push((0xdc00u32 | (adj & 0x03ffu32)).to_u16())
+        }
+        i = next_i
+    }
+    move out
+}
+
+@overflow(wrap)
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x1_0000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0x10_ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn utf16_units_to_str(bytes: [u8], pl: bbp.vm.program.PatternLayout, start: i64, count: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: i64 = 0
+    while i < count {
+        let u = bbp.vm.program.unit(bytes, pl.units, start + i)
+        if u >= 0 && u <= 0x10_ffff {
+            push_utf8_scalar(mut out, u.to_u32())
+        }
+        i += 1
+    }
+    out.to_str() ?? "Invalid regular expression"
+}
+
+// ============================================================================
+// Java-to-BBP Regex Pattern Translator
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct GroupModState {
+    base_flags: u8
+    cur_flags: u8
+    mod_open: bool
+}
+
+priv fn push_mod_open(mut out: std.bytes.Bytes, base_flags: u8, cur_flags: u8) -> bool {
+    let to_enable = cur_flags & (0xffu8 ^ base_flags)
+    let to_disable = base_flags & (0xffu8 ^ cur_flags)
+    if to_enable == 0u8 && to_disable == 0u8 {
+        return false
+    }
+    out.push_str("(?")
+    if (to_enable & FLAG_I) != 0u8 { out.push_byte('i') }
+    if (to_enable & FLAG_M) != 0u8 { out.push_byte('m') }
+    if (to_enable & FLAG_S) != 0u8 { out.push_byte('s') }
+    if to_disable != 0u8 {
+        out.push_byte('-')
+        if (to_disable & FLAG_I) != 0u8 { out.push_byte('i') }
+        if (to_disable & FLAG_M) != 0u8 { out.push_byte('m') }
+        if (to_disable & FLAG_S) != 0u8 { out.push_byte('s') }
+    }
+    out.push_byte(':')
+    true
+}
+
+priv fn is_js_u_syntax_char(b: u8) -> bool {
+    b == '^' || b == '$' || b == '\\' || b == '.' || b == '*' || b == '+' || b == '?'
+        || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '|' || b == '/'
+}
+
+priv fn push_quoted_literal(mut out: std.bytes.Bytes, b: u8, in_class: bool) {
+    if in_class {
+        if b == '\\' || b == ']' || b == '-' || b == '^' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    } else {
+        if is_js_u_syntax_char(b) {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+}
+
+priv fn is_java_flag_char(b: u8) -> bool {
+    b == 'i' || b == 'm' || b == 's' || b == 'u' || b == 'd' || b == 'x' || b == 'U' || b == '-'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn parse_java_flag_bits(
+    bs: [u8],
+    start: u64,
+    end: u64
+) -> Result<(u8, u8), str> {
+    let enable: u8 = 0u8
+    let disable: u8 = 0u8
+    let removing = false
+    for k in start..end {
+        let ch = bs[k]
+        if ch == '-' {
+            if removing {
+                return .Err("Invalid inline flag group: repeated '-'")
+            }
+            removing = true
+            continue
+        }
+        let bit: u8 = match ch {
+            'i' => FLAG_I
+            'm' => FLAG_M
+            's' => FLAG_S
+            'u' | 'U' | 'd' | 'x' => 0u8
+            _ => return .Err("Invalid inline regex flag")
+        }
+        if bit != 0u8 {
+            if removing {
+                disable |= bit
+                enable &= 0xffu8 ^ bit
+            } else {
+                enable |= bit
+                disable &= 0xffu8 ^ bit
+            }
+        }
+    }
+    .Ok((enable, disable))
+}
+
+priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
+    let bs: [u8] = pattern
+    let n = bs.len()
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<GroupModState> = [
+        GroupModState { base_flags: 0u8, cur_flags: 0u8, mod_open: false }
+    ]
+    let in_class = false
+    let class_start_pos: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        // Handle escape sequences both inside and outside [...]
+        if b == '\\' {
+            if i + 1 >= n {
+                return .Err("PatternSyntaxException: Trailing backslash")
+            }
+            let next = bs[i + 1]
+            // \Q...\E literal quoting
+            if next == 'Q' {
+                i += 2
+                while i < n {
+                    if bs[i] == '\\' && i + 1 < n && bs[i + 1] == 'E' {
+                        i += 2
+                        break
+                    }
+                    push_quoted_literal(mut out, bs[i], in_class)
+                    i += 1
+                }
+                continue
+            }
+            if next == 'E' {
+                i += 2
+                continue
+            }
+            if !in_class {
+                // Java anchors \A, \z, \Z
+                if next == 'A' {
+                    out.push_str("(?-m:^)")
+                    i += 2
+                    continue
+                }
+                if next == 'z' {
+                    out.push_str("(?-m:$$)")
+                    i += 2
+                    continue
+                }
+                if next == 'Z' {
+                    out.push_str("(?-m:(?=(?:\\r\\n|[\\n\\r])?$$))")
+                    i += 2
+                    continue
+                }
+            }
+            if next == 'a' {
+                out.push_str("\\x07")
+                i += 2
+                continue
+            }
+            if next == 'e' {
+                out.push_str("\\x1b")
+                i += 2
+                continue
+            }
+            // Standard escapes supported directly by BBP in unicode mode
+            if next == 'd' || next == 'D' || next == 'w' || next == 'W'
+                || next == 's' || next == 'S' || next == 'b' || next == 'B'
+                || next == 'n' || next == 'r' || next == 't' || next == 'f'
+                || next == 'v' || next == '0' || next == 'c'
+            {
+                out.push_byte('\\')
+                out.push_byte(next)
+                i += 2
+                continue
+            }
+            if next == 'p' || next == 'P' {
+                out.push_byte('\\')
+                out.push_byte(next)
+                i += 2
+                continue
+            }
+            if next == 'x' {
+                // \xHH or \x{...}
+                if i + 2 < n && bs[i + 2] == '{' {
+                    out.push_str("\\u{")
+                    i += 3
+                    while i < n && bs[i] != '}' {
+                        out.push_byte(bs[i])
+                        i += 1
+                    }
+                    if i < n {
+                        out.push_byte('}')
+                        i += 1
+                    }
+                    continue
+                }
+                out.push_byte('\\')
+                out.push_byte('x')
+                i += 2
+                continue
+            }
+            if next == 'u' {
+                out.push_byte('\\')
+                out.push_byte('u')
+                i += 2
+                continue
+            }
+            if next == 'k' && !in_class {
+                out.push_byte('\\')
+                out.push_byte('k')
+                i += 2
+                continue
+            }
+            if !in_class && next >= '1' && next <= '9' {
+                out.push_byte('\\')
+                out.push_byte(next)
+                i += 2
+                continue
+            }
+            if is_js_u_syntax_char(next) || (in_class && next == '-') {
+                out.push_byte('\\')
+                out.push_byte(next)
+                i += 2
+                continue
+            }
+            // Non-syntax identity escape in Java (e.g., \_, \', \", \:, \-, etc.):
+            // emit literal character so JS unicode-mode parser accepts it cleanly.
+            if next < 0x80u8 {
+                if in_class && (next == '-' || next == ']' || next == '^') {
+                    out.push_byte('\\')
+                }
+                out.push_byte(next)
+                i += 2
+            } else {
+                let (cp, next_i) = utf8_decode_next(bs, i + 1)
+                push_utf8_scalar(mut out, cp)
+                i = next_i
+            }
+            continue
+        }
+        if in_class {
+            if b == ']' {
+                // In Java, a `]` immediately at class start (`[]a]` or `[^]a]`) is literal.
+                if i == class_start_pos {
+                    out.push_str("\\]")
+                    i += 1
+                    continue
+                }
+                in_class = false
+                out.push_byte(']')
+                i += 1
+                continue
+            }
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '[' {
+            in_class = true
+            out.push_byte('[')
+            i += 1
+            if i < n && bs[i] == '^' {
+                out.push_byte('^')
+                i += 1
+            }
+            class_start_pos = i
+            continue
+        }
+        if b == '(' {
+            // Inspect for `(?...)` forms
+            if i + 1 < n && bs[i + 1] == '?' {
+                let scan = i + 2
+                // Check if this is `(?flags)` or `(?flags:...)`
+                if scan < n && is_java_flag_char(bs[scan]) {
+                    let fstart = scan
+                    while scan < n && is_java_flag_char(bs[scan]) {
+                        scan += 1
+                    }
+                    if scan < n && bs[scan] == ')' {
+                        // Standalone inline flag switch `(?flags)`
+                        let (en, dis) = parse_java_flag_bits(bs, fstart, scan)?
+                        let top = stack.len() - 1
+                        let prev_cur = stack[top].cur_flags
+                        let new_cur = (prev_cur | en) & (0xffu8 ^ dis)
+                        if new_cur != prev_cur {
+                            if stack[top].mod_open {
+                                out.push_byte(')')
+                                stack[top].mod_open = false
+                            }
+                            stack[top].cur_flags = new_cur
+                            stack[top].mod_open = push_mod_open(mut out, stack[top].base_flags, new_cur)
+                        }
+                        i = scan + 1
+                        continue
+                    }
+                    if scan < n && bs[scan] == ':' {
+                        // Scoped inline flag group `(?flags:...)`
+                        let (en, dis) = parse_java_flag_bits(bs, fstart, scan)?
+                        let top = stack.len() - 1
+                        let parent_cur = stack[top].cur_flags
+                        let inner_flags = (parent_cur | en) & (0xffu8 ^ dis)
+                        if !push_mod_open(mut out, parent_cur, inner_flags) {
+                            out.push_str("(?:")
+                        }
+                        stack.push(GroupModState {
+                            base_flags: inner_flags
+                            cur_flags: inner_flags
+                            mod_open: false
+                        })
+                        i = scan + 1
+                        continue
+                    }
+                }
+            }
+            // Normal group `(`, `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!`, `(?<name>`
+            let top = stack.len() - 1
+            let cur_fl = stack[top].cur_flags
+            stack.push(GroupModState {
+                base_flags: cur_fl
+                cur_flags: cur_fl
+                mod_open: false
+            })
+            out.push_byte('(')
+            i += 1
+            continue
+        }
+        if b == '|' {
+            let top = stack.len() - 1
+            if stack[top].mod_open {
+                out.push_byte(')')
+                out.push_byte('|')
+                stack[top].mod_open = push_mod_open(mut out, stack[top].base_flags, stack[top].cur_flags)
+            } else {
+                out.push_byte('|')
+            }
+            i += 1
+            continue
+        }
+        if b == ')' {
+            if stack.len() > 1 {
+                let frame = stack.pop() catch { std.NotFound { .. } => break }
+                if frame.mod_open {
+                    out.push_byte(')')
+                }
+            }
+            out.push_byte(')')
+            i += 1
+            continue
+        }
+        // In JS unicode mode, lone `{`, `}`, `]` outside character classes fail;
+        // in Java regex, lone `{` (not a valid `{n}`/`{n,}`/`{n,m}` quantifier), `}`, `]` are literals.
+        if b == '{' {
+            let scan = i + 1
+            let has_first = false
+            while scan < n && is_ascii_digit(bs[scan]) {
+                has_first = true
+                scan += 1
+            }
+            let valid_quant = false
+            if has_first && scan < n {
+                if bs[scan] == '}' {
+                    valid_quant = true
+                } else if bs[scan] == ',' {
+                    scan += 1
+                    while scan < n && is_ascii_digit(bs[scan]) {
+                        scan += 1
+                    }
+                    if scan < n && bs[scan] == '}' {
+                        valid_quant = true
+                    }
+                }
+            }
+            if !valid_quant {
+                out.push_str("\\{")
+                i += 1
+                continue
+            }
+            for k in i..=scan {
+                out.push_byte(bs[k])
+            }
+            i = scan + 1
+            continue
+        }
+        if b == '}' {
+            out.push_str("\\}")
+            i += 1
+            continue
+        }
+        if b == ']' {
+            out.push_str("\\]")
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    if in_class {
+        return .Err("PatternSyntaxException: Unclosed character class")
+    }
+    // Close any top-level open modifier scope
+    let top0 = stack.len() - 1
+    if stack[top0].mod_open {
+        out.push_byte(')')
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+// ============================================================================
+// Compilation & Caching
+// ============================================================================
+
+priv fn compile_bbp_pattern(
+    js_pattern: str
+) -> Result<(bbp.vm.program.Pattern, Vec<bbp.vm.program.PatternOp>), str> {
+    let pat_u = str_to_utf16(js_pattern)
+    let fl_u = str_to_utf16("u")
+    let bytes: Vec<u8> = []
+    let _ = bbp.vm.regexp_compile.compile_runtime_budgeted(
+        mut bytes,
+        pat_u.view_of(),
+        fl_u.view_of(),
+        bbp.vm.regexp_parse.max_compile_steps()
+    )
+    let pl = bbp.vm.program.pattern_layout(bytes.view_of(), 0)
+    let p = bbp.vm.program.pattern_at(bytes.view_of(), pl, 0)
+    if p.failure != 0 {
+        let msg = utf16_units_to_str(bytes.view_of(), pl, p.units.to_i64(), p.unit_count.to_i64())
+        return .Err(move msg)
+    }
+    let total_ops = p.instructions.to_i64() + p.members.to_i64() + p.names.to_i64()
+    let ops: Vec<bbp.vm.program.PatternOp> = Vec.with_capacity(total_ops.to_u64())
+    for i in 0..total_ops {
+        ops.push(bbp.vm.program.pattern_op(bytes.view_of(), pl, p.start.to_i64() + i))
+    }
+    .Ok((p, move ops))
+}
+
+pub fn re_compile(mut cache: RegexCache, pattern: str) -> Result<u32, str> {
+    if cache.by_pattern.get_view(pattern) is .Some(id) {
+        return .Ok(id.to_owned())
+    }
+    let js_pat = translate_java_pattern(pattern)?
+    let (pat, ops) = compile_bbp_pattern(js_pat)?
+    let anchored_js = "(?-m:^)(?:$js_pat)(?-m:$$)"
+    let (anchored_pat, anchored_ops) = compile_bbp_pattern(anchored_js)?
+    let id = cache.compiled.len().to_u32()
+    cache.compiled.push(CompiledRegex {
+        pattern: pattern.clone()
+        pat
+        ops: move ops
+        anchored_pat
+        anchored_ops: move anchored_ops
+    })
+    cache.by_pattern.insert(pattern.clone(), id)
+    .Ok(id)
+}
+
+// ============================================================================
+// Low-level match execution
+// ============================================================================
+
+priv fn run_match_u16(
+    pat: bbp.vm.program.Pattern,
+    ops: [bbp.vm.program.PatternOp],
+    text: str,
+    u16_text: Utf16Text,
+    start_cp: u64
+) -> Result<Option<RegexMatch>, str> {
+    if start_cp > u16_text.num_cps {
+        return .Ok(.None)
+    }
+    let from_u16 = u16_text.cp_to_u16[start_cp].to_i64()
+    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+    let status = bbp.vm.regexp_match.search_u16(mut m, ops, pat, u16_text.units.view_of(), from_u16)
+    if status == bbp.vm.regexp_match.MATCH_LIMIT {
+        return .Err("Regex match step limit exceeded")
+    }
+    if status != bbp.vm.regexp_match.MATCH_MATCHED {
+        return .Ok(.None)
+    }
+    let s_u16 = m.caps[0].to_u64()
+    let e_u16 = m.caps[1].to_u64()
+    let start_cp_out = u16_text.u16_to_cp[s_u16]
+    let end_cp_out = u16_text.u16_to_cp[e_u16]
+    let start_byte = u16_text.u16_to_byte[s_u16]
+    let end_byte = u16_text.u16_to_byte[e_u16]
+    let n_groups = m.caps.len() / 2
+    let groups: Vec<Option<str>> = Vec.with_capacity(n_groups)
+    for g in 0..n_groups {
+        let gs = m.caps[g * 2]
+        let ge = m.caps[g * 2 + 1]
+        if gs < 0 || ge < 0 {
+            groups.push(.None)
+        } else {
+            let bs_idx = u16_text.u16_to_byte[gs.to_u64()]
+            let be_idx = u16_text.u16_to_byte[ge.to_u64()]
+            let sub: view str = text[bs_idx..be_idx]
+            groups.push(.Some(sub.to_owned()))
+        }
+    }
+    .Ok(.Some(RegexMatch {
+        start_cp: start_cp_out
+        end_cp: end_cp_out
+        start_byte
+        end_byte
+        groups: move groups
+    }))
+}
+
+priv fn match_to_jval(mut heap: jolt.vm.heap.Heap, rm: RegexMatch) -> jolt.vm.value.JVal {
+    if rm.groups.len() <= 1 {
+        let whole = match rm.groups.get_cloned(0) {
+            .Some(.Some(s)) => move s
+            _ => ""
+        }
+        return jolt.vm.heap.alloc_string(mut heap, whole)
+    }
+    let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(rm.groups.len())
+    for g in rm.groups {
+        match g {
+            .Some(s) => items.push(jolt.vm.heap.alloc_string(mut heap, s))
+            .None => items.push(jolt.vm.value.JVal.nil())
+        }
+    }
+    jolt.vm.ops.vec_from_slice(mut heap, items.view_of())
+}
+
+// ============================================================================
+// Public Clojure regex operations
+// ============================================================================
+
+pub fn re_find_from(
+    mut cache: RegexCache,
+    pattern: str,
+    text: str,
+    start_cp: u64
+) -> Result<Option<RegexMatch>, str> {
+    let cid = re_compile(mut cache, pattern)?
+    let u16_text = encode_utf16_text(text)
+    let cu = cid.to_u64()
+    run_match_u16(
+        cache.compiled[cu].pat,
+        cache.compiled[cu].ops.view_of(),
+        text,
+        u16_text,
+        start_cp
+    )
+}
+
+pub fn re_find(
+    mut heap: jolt.vm.heap.Heap,
+    mut cache: RegexCache,
+    pattern: str,
+    text: str
+) -> Result<jolt.vm.value.JVal, str> {
+    match re_find_from(mut cache, pattern, text, 0)? {
+        .None => .Ok(jolt.vm.value.JVal.nil())
+        .Some(rm) => .Ok(match_to_jval(mut heap, rm))
+    }
+}
+
+pub fn re_matches(
+    mut heap: jolt.vm.heap.Heap,
+    mut cache: RegexCache,
+    pattern: str,
+    text: str
+) -> Result<jolt.vm.value.JVal, str> {
+    let cid = re_compile(mut cache, pattern)?
+    let u16_text = encode_utf16_text(text)
+    let cu = cid.to_u64()
+    match run_match_u16(
+        cache.compiled[cu].anchored_pat,
+        cache.compiled[cu].anchored_ops.view_of(),
+        text,
+        u16_text,
+        0
+    )? {
+        .None => .Ok(jolt.vm.value.JVal.nil())
+        .Some(rm) => .Ok(match_to_jval(mut heap, rm))
+    }
+}
+
+pub fn re_seq(
+    mut heap: jolt.vm.heap.Heap,
+    mut cache: RegexCache,
+    pattern: str,
+    text: str
+) -> Result<jolt.vm.value.JVal, str> {
+    let cid = re_compile(mut cache, pattern)?
+    let u16_text = encode_utf16_text(text)
+    let cu = cid.to_u64()
+    let results: Vec<jolt.vm.value.JVal> = []
+    let search_cp: u64 = 0
+    while search_cp <= u16_text.num_cps {
+        let m_opt = run_match_u16(
+            cache.compiled[cu].pat,
+            cache.compiled[cu].ops.view_of(),
+            text,
+            u16_text,
+            search_cp
+        )?
+        let .Some(rm) = m_opt else { break }
+        let next_cp = if rm.end_cp == rm.start_cp {
+            rm.end_cp + 1
+        } else {
+            rm.end_cp
+        }
+        results.push(match_to_jval(mut heap, rm))
+        search_cp = next_cp
+    }
+    if results.is_empty() {
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    .Ok(jolt.vm.ops.list_from_slice(mut heap, results.view_of()))
+}
+
+pub fn re_quote_replacement(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    for b in bs {
+        if b == '\\' || b == '$' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn expand_replacement(
+    mut out: std.bytes.Bytes,
+    replacement: str,
+    rm: RegexMatch
+) -> Result<(), str> {
+    let bs: [u8] = replacement
+    let n = bs.len()
+    let max_group = if rm.groups.len() > 0 { rm.groups.len() - 1 } else { 0 }
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == '\\' {
+            i += 1
+            if i >= n {
+                return .Err("IllegalArgumentException: character to be escaped is missing")
+            }
+            let (cp, next_i) = utf8_decode_next(bs, i)
+            push_utf8_scalar(mut out, cp)
+            i = next_i
+            continue
+        }
+        if b == '$' {
+            i += 1
+            if i >= n {
+                return .Err("IllegalArgumentException: Illegal group reference: group index is missing")
+            }
+            if !is_ascii_digit(bs[i]) {
+                return .Err("IllegalArgumentException: Illegal group reference")
+            }
+            let ref_num: u64 = (bs[i] - '0').to_u64()
+            i += 1
+            if ref_num > max_group {
+                return .Err("IndexOutOfBoundsException: No group $ref_num")
+            }
+            // Greedily extend multi-digit group reference only while <= max_group (Java Matcher spec).
+            while i < n && is_ascii_digit(bs[i]) {
+                let candidate = ref_num * 10u64 + (bs[i] - '0').to_u64()
+                if candidate > max_group {
+                    break
+                }
+                ref_num = candidate
+                i += 1
+            }
+            if rm.groups[ref_num] is .Some(gtext) {
+                out.push_str(gtext)
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    .Ok(())
+}
+
+pub fn re_replace_first(
+    mut cache: RegexCache,
+    pattern: str,
+    text: str,
+    replacement: str
+) -> Result<str, str> {
+    let m_opt = re_find_from(mut cache, pattern, text, 0)?
+    let .Some(rm) = m_opt else { return .Ok(text.clone()) }
+    let out = std.bytes.Bytes.new()
+    let head: view str = text[0..rm.start_byte]
+    out.push_str(head)
+    expand_replacement(mut out, replacement, rm)?
+    let tail: view str = text[rm.end_byte..text.len()]
+    out.push_str(tail)
+    .Ok(out.to_str() ?? "")
+}
+
+pub fn re_replace_all(
+    mut cache: RegexCache,
+    pattern: str,
+    text: str,
+    replacement: str
+) -> Result<str, str> {
+    let cid = re_compile(mut cache, pattern)?
+    let u16_text = encode_utf16_text(text)
+    let cu = cid.to_u64()
+    let out = std.bytes.Bytes.new()
+    let last_copy_byte: u64 = 0
+    let search_cp: u64 = 0
+    while search_cp <= u16_text.num_cps {
+        let m_opt = run_match_u16(
+            cache.compiled[cu].pat,
+            cache.compiled[cu].ops.view_of(),
+            text,
+            u16_text,
+            search_cp
+        )?
+        let .Some(rm) = m_opt else { break }
+        let between: view str = text[last_copy_byte..rm.start_byte]
+        out.push_str(between)
+        expand_replacement(mut out, replacement, rm)?
+        last_copy_byte = rm.end_byte
+        search_cp = if rm.end_cp == rm.start_cp {
+            rm.end_cp + 1
+        } else {
+            rm.end_cp
+        }
+    }
+    let tail: view str = text[last_copy_byte..text.len()]
+    out.push_str(tail)
+    .Ok(out.to_str() ?? "")
+}
+
+pub fn re_split(
+    mut heap: jolt.vm.heap.Heap,
+    mut cache: RegexCache,
+    pattern: str,
+    text: str,
+    limit: i64
+) -> Result<jolt.vm.value.JVal, str> {
+    let cid = re_compile(mut cache, pattern)?
+    let u16_text = encode_utf16_text(text)
+    let cu = cid.to_u64()
+    let match_limited = limit > 0
+    let parts: Vec<str> = []
+    let index_byte: u64 = 0
+    let matched_any = false
+    let search_cp: u64 = 0
+    while search_cp <= u16_text.num_cps {
+        let m_opt = run_match_u16(
+            cache.compiled[cu].pat,
+            cache.compiled[cu].ops.view_of(),
+            text,
+            u16_text,
+            search_cp
+        )?
+        let .Some(rm) = m_opt else { break }
+        let next_cp = if rm.end_cp == rm.start_cp {
+            rm.end_cp + 1
+        } else {
+            rm.end_cp
+        }
+        if !match_limited || parts.len().to_i64() < limit - 1 {
+            // Java 8+ Pattern.split: skip zero-width match at the very beginning of input.
+            if index_byte == 0 && rm.start_byte == 0 && rm.end_byte == 0 {
+                search_cp = next_cp
+                continue
+            }
+            let seg: view str = text[index_byte..rm.start_byte]
+            parts.push(seg.to_owned())
+            index_byte = rm.end_byte
+            matched_any = true
+        } else if parts.len().to_i64() == limit - 1 {
+            let rest: view str = text[index_byte..text.len()]
+            parts.push(rest.to_owned())
+            index_byte = rm.end_byte
+            matched_any = true
+            break
+        }
+        search_cp = next_cp
+    }
+    if !matched_any {
+        let v = jolt.vm.heap.alloc_string(mut heap, text)
+        return .Ok(jolt.vm.ops.vec_from_slice(mut heap, [v]))
+    }
+    if !match_limited || parts.len().to_i64() < limit {
+        let tail: view str = text[index_byte..text.len()]
+        parts.push(tail.to_owned())
+    }
+    if limit == 0 {
+        let keep = parts.len()
+        while keep > 0 && parts[keep - 1].is_empty() {
+            keep -= 1
+        }
+        parts.truncate(keep)
+    }
+    let jvals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(parts.len())
+    for p in parts {
+        jvals.push(jolt.vm.heap.alloc_string(mut heap, p))
+    }
+    .Ok(jolt.vm.ops.vec_from_slice(mut heap, jvals.view_of()))
+}
