@@ -2556,11 +2556,11 @@ pub fn jit_run_scheduler_with_gc(
                             .Returned(v) => {
                                 let proto_fp = fast_cache.slots[pu].proto_fingerprint
                                 record_pc_backoff(mut engine, mut vm, pu, proto_fp, entered_pc, false, ns_delta)
+                                let charge = if ns_delta > 0u64 { ns_delta } else { 1u64 }
+                                slice_budget = if charge >= slice_budget { 0u64 } else { slice_budget - charge }
                                 let cr = jolt.vm.eval.complete_jit_return(mut vm, slot, v)
                                 match move cr {
                                     .Continue => {
-                                        let charge = if ns_delta > 0u64 { ns_delta } else { 1u64 }
-                                        slice_budget = if charge >= slice_budget { 0u64 } else { slice_budget - charge }
                                         if vm.step_count >= next_gc_poll_step {
                                             next_gc_poll_step = next_gc_poll_target(vm.step_count)
                                         }
@@ -2609,7 +2609,11 @@ pub fn jit_run_scheduler_with_gc(
                                 let _ = handler(mut vm, true, 0u32, [])
                                 fast_cache.cache_epoch += 1u64
                                 next_gc_poll_step = next_gc_poll_target(vm.step_count)
-                                if su < vm.fibers.len() && vm.fibers[su].alive {
+                                if su < vm.fibers.len()
+                                    && vm.fibers[su].alive
+                                    && !jolt.vm.fiber.is_terminal_state(vm.fibers[su].state)
+                                    && !(vm.fibers[su].mutator_state is .BlockedSafe)
+                                {
                                     vm.fibers[su].mutator_state = .Running
                                 }
                                 if slice_budget == 0u64 {
@@ -2698,7 +2702,11 @@ pub fn jit_run_scheduler_with_gc(
                     let _ = handler(mut vm, true, 0u32, [])
                     fast_cache.cache_epoch += 1u64
                     next_gc_poll_step = next_gc_poll_target(vm.step_count)
-                    if su < vm.fibers.len() && vm.fibers[su].alive {
+                    if su < vm.fibers.len()
+                        && vm.fibers[su].alive
+                        && !jolt.vm.fiber.is_terminal_state(vm.fibers[su].state)
+                        && !(vm.fibers[su].mutator_state is .BlockedSafe)
+                    {
                         vm.fibers[su].mutator_state = .Running
                     }
                     if slice_budget == 0u64 {
@@ -2825,7 +2833,11 @@ pub fn jit_run_scheduler_with_gc(
                     let _ = handler(mut vm, true, 0u32, [])
                     fast_cache.cache_epoch += 1u64
                     next_gc_poll_step = next_gc_poll_target(vm.step_count)
-                    if su < vm.fibers.len() && vm.fibers[su].alive {
+                    if su < vm.fibers.len()
+                        && vm.fibers[su].alive
+                        && !jolt.vm.fiber.is_terminal_state(vm.fibers[su].state)
+                        && !(vm.fibers[su].mutator_state is .BlockedSafe)
+                    {
                         vm.fibers[su].mutator_state = .Running
                     }
                     if slice_budget == 0u64 {
@@ -3225,17 +3237,29 @@ pub fn jit_run_to_completion_with_gc(
         vm.fibers[cu].mutator_state = .Running
 
         if engine.enabled && fiber_can_enter_jit(vm, cur) {
+            let ns_before = engine.stats.native_steps
             let outcome = jit_execute_frame(mut engine, mut vm, cur, budget)
+            let ns_delta = engine.stats.native_steps - ns_before
             match outcome {
                 .Returned(v) => {
                     jolt.vm.fiber.finish_fiber(mut vm, cur, false, v)
+                    if (ns_delta >= budget || (ns_delta == 0u64 && budget <= 1u64))
+                        && vm.gc_inhibit == 0u32
+                        && jolt.vm.heap.should_gc(vm.heap)
+                    {
+                        gc_driver(mut vm)
+                    }
                     vm.cur_fiber_slot = jolt.vm.value.NO_ID
                 }
                 .Preempt { .. } => {
                     if vm.gc_inhibit == 0u32 && jolt.vm.heap.should_gc(vm.heap) {
                         vm.fibers[cu].mutator_state = .AtSafepoint
                         gc_driver(mut vm)
-                        if cu < vm.fibers.len() && vm.fibers[cu].alive {
+                        if cu < vm.fibers.len()
+                            && vm.fibers[cu].alive
+                            && !jolt.vm.fiber.is_terminal_state(vm.fibers[cu].state)
+                            && !(vm.fibers[cu].mutator_state is .BlockedSafe)
+                        {
                             vm.fibers[cu].mutator_state = .Running
                         }
                     }
@@ -3244,7 +3268,11 @@ pub fn jit_run_to_completion_with_gc(
                 }
                 .GcSafepoint { .. } => {
                     gc_driver(mut vm)
-                    if cu < vm.fibers.len() && vm.fibers[cu].alive {
+                    if cu < vm.fibers.len()
+                        && vm.fibers[cu].alive
+                        && !jolt.vm.fiber.is_terminal_state(vm.fibers[cu].state)
+                        && !(vm.fibers[cu].mutator_state is .BlockedSafe)
+                    {
                         vm.fibers[cu].mutator_state = .Running
                     }
                     vm.cur_fiber_slot = jolt.vm.value.NO_ID

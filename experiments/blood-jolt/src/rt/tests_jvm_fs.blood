@@ -814,8 +814,38 @@ test "jolt_rt_reg4b_h10_double_close_no_truncate" {
         assert std.text.from_utf8_lossy(reg4b_read_byte_array(vm.heap, rt.jvm, dec_arr)) == "gzip-h10-payload-roundtrip"
         let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, gis2, "close", []))
 
+        // 3. ZipOutputStream close (twice) followed by underlying FileOutputStream close never truncates (L-02).
+        let p3 = "$ds/out.zip"
+        let payload3 = std.bytes.of_str("zip-h10-payload")
+        let fos3 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, "java.io.FileOutputStream", [jolt.vm.heap.alloc_string(mut vm.heap, p3)]))
+        let zos3 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.util.zip.ZipOutputStream", [fos3]))
+        let ze3 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.util.zip.ZipEntry", [jolt.vm.heap.alloc_string(mut vm.heap, "entry.txt")]))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos3, "putNextEntry", [ze3]))
+        let arr3 = jolt.rt.jvm_nio_util.make_byte_array_from(mut vm.heap, mut rt.jvm, payload3)
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos3, "write", [arr3]))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos3, "closeEntry", []))
+        assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zos3, "close", [])).is_nil()
+        assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zos3, "close", [])).is_nil()
+        assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, fos3, "close", [])).is_nil()
+        match jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zos3, "write", [jolt.vm.value.JVal.fixnum(65)]) {
+            .Err(m) => assert m.contains("IOException")
+            .Ok(_) => assert false
+        }
+        match jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, fos3, "write", [jolt.vm.value.JVal.fixnum(65)]) {
+            .Err(m) => assert m.contains("IOException")
+            .Ok(_) => assert false
+        }
+        let p3_path = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [jolt.vm.heap.alloc_string(mut vm.heap, p3)]))
+        let zfs3 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.FileSystems", "newFileSystem", [p3_path]))
+        let empty3 = jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, [], jolt.rt.jvm_classes.CLS_STRING_ARRAY)
+        let z_entry3 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zfs3, "getPath", [jolt.vm.heap.alloc_string(mut vm.heap, "/entry.txt"), empty3]))
+        let disk3 = reg4b_read_byte_array(vm.heap, rt.jvm, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Files", "readAllBytes", [z_entry3])))
+        assert std.text.from_utf8_lossy(disk3) == "zip-h10-payload"
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zfs3, "close", []))
+
         let _ = jolt.rt.babashka_fs.delete_file(p1)
         let _ = jolt.rt.babashka_fs.delete_file(p2)
+        let _ = jolt.rt.babashka_fs.delete_file(p3)
         let _ = jolt.rt.babashka_fs.delete_file(ds)
     }
 }
@@ -966,6 +996,187 @@ test "jolt_rt_reg4b_h12_fd_backed_base64_and_inflater_roundtrip" {
         let _ = jolt.rt.babashka_fs.delete_file(p_b64)
         let _ = jolt.rt.babashka_fs.delete_file(p_raw)
         let _ = jolt.rt.babashka_fs.delete_file(p_gz)
+        let _ = jolt.rt.babashka_fs.delete_file(ds)
+    }
+}
+
+test "jolt_rt_reg4c_h11_zipfs_provider_isolation_and_cross_provider_safety" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        let ds = jolt.rt.babashka_fs.create_temp_dir("jolt-h11-4c-", "/tmp", 0x14c0u64).ok() ?? ""
+        assert !ds.is_empty()
+        let victim_s = "$ds/victim.txt"
+        let copy_dst_s = "$ds/copy_dst.txt"
+        let host_src_s = "$ds/host_src.txt"
+        let zpath_s = "$ds/a.zip"
+        let _ = jolt.rt.babashka_fs.write_bytes(victim_s, std.bytes.of_str("HOST-SENTINEL-UNTOUCHED"))
+        let _ = jolt.rt.babashka_fs.write_bytes(host_src_s, std.bytes.of_str("FROM-HOST"))
+
+        let fos = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, "java.io.FileOutputStream", [jolt.vm.heap.alloc_string(mut vm.heap, zpath_s)]))
+        let zos = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.util.zip.ZipOutputStream", [fos]))
+        let ze = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.util.zip.ZipEntry", [jolt.vm.heap.alloc_string(mut vm.heap, "src.txt")]))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos, "putNextEntry", [ze]))
+        let zip_src_arr = jolt.rt.jvm_nio_util.make_byte_array_from(mut vm.heap, mut rt.jvm, std.bytes.of_str("FROM-ZIP"))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos, "write", [zip_src_arr]))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, zos, "closeEntry", []))
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zos, "close", []))
+
+        let zpath = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [jolt.vm.heap.alloc_string(mut vm.heap, zpath_s)]))
+        let host_p = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [jolt.vm.heap.alloc_string(mut vm.heap, ds)]))
+        let host_victim_p = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [jolt.vm.heap.alloc_string(mut vm.heap, victim_s)]))
+        let host_copy_dst_p = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [jolt.vm.heap.alloc_string(mut vm.heap, copy_dst_s)]))
+        let host_src_p = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [jolt.vm.heap.alloc_string(mut vm.heap, host_src_s)]))
+        let zfs = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.FileSystems", "newFileSystem", [zpath]))
+        let def_fs = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.FileSystems", "getDefault", []))
+        let empty_arr = jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, [], jolt.rt.jvm_classes.CLS_STRING_ARRAY)
+        let z_victim = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zfs, "getPath", [jolt.vm.heap.alloc_string(mut vm.heap, victim_s), empty_arr]))
+        let z_src = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zfs, "getPath", [jolt.vm.heap.alloc_string(mut vm.heap, "/src.txt"), empty_arr]))
+        let z_dest = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zfs, "getPath", [jolt.vm.heap.alloc_string(mut vm.heap, "/dest.txt"), empty_arr]))
+        let replace_opt = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.StandardCopyOption", "REPLACE_EXISTING", []))
+        let replace_arr = jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, [replace_opt], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)
+
+        // 1. resolve and relativize across mismatched providers fail before string conversion.
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, host_p, "resolve", [z_victim]), "ProviderMismatchException")
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, host_p, "relativize", [z_victim]), "ProviderMismatchException")
+
+        // 2. ZipFS Path.toUri preserves jar:file:...! archive identity and newFileSystem rejects entry URIs.
+        let z_uri = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, z_victim, "toUri", []))
+        let z_uri_s = expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, z_uri, "toString", [])))
+        assert z_uri_s.starts_with("jar:file:")
+        assert z_uri_s.contains("!")
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.FileSystems", "newFileSystem", [z_uri]), "UnsupportedOperationException")
+
+        // 3. Paths.get, default FileSystem.getPath, File.createTempFile (pure & IO), and new File reject ZipFS paths.
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Paths", "get", [z_victim]), "ProviderMismatchException")
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, def_fs, "getPath", [z_victim]), "ProviderMismatchException")
+        let pfx_v = jolt.vm.heap.alloc_string(mut vm.heap, "pfx")
+        let sfx_v = jolt.vm.heap.alloc_string(mut vm.heap, ".tmp")
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut vm.heap, mut rt.jvm, rt.classes, "java.io.File", "createTempFile", [pfx_v, sfx_v, z_victim]), "UnsupportedOperationException")
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.io.File", "createTempFile", [pfx_v, sfx_v, z_victim]), "UnsupportedOperationException")
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.io.File", [z_victim, jolt.vm.heap.alloc_string(mut vm.heap, "x")]), "UnsupportedOperationException")
+
+        // 4. clojure.java.io/copy rejects ZipFS + IoReader/IoWriter without touching host victim.txt.
+        let io_w = jolt.rt.core_natives.make_io_writer(mut vm, rt, "string", "", false)
+        let io_r = jolt.rt.core_natives.make_string_reader(mut vm, rt, "hello")
+        match jolt.rt.stdlib_extra.dispatch_stdlib_host_io(mut vm, mut rt, "clojure.java.io/copy", [z_victim, io_w]) {
+            .Some(.Err(_)) => ()
+            _ => assert false
+        }
+        match jolt.rt.stdlib_extra.dispatch_stdlib_host_io(mut vm, mut rt, "clojure.java.io/copy", [io_r, z_victim]) {
+            .Some(.Err(_)) => ()
+            _ => assert false
+        }
+
+        // 5. babashka.fs/create-temp-dir rejects ZipFS :prefix and separator-containing :prefix.
+        let kw_prefix = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "prefix")
+        let bad_zip_opts = jolt.vm.ops.map_from_pairs(mut vm.heap, [(kw_prefix, z_victim)])
+        expect_err_contains(jolt.rt.babashka_fs.dispatch_fs_jvm(mut vm.heap, mut rt.jvm, "create-temp-dir", [bad_zip_opts]), "UnsupportedOperationException")
+        let bad_abs_opts = jolt.vm.ops.map_from_pairs(mut vm.heap, [(kw_prefix, jolt.vm.heap.alloc_string(mut vm.heap, "/tmp/evil"))])
+        expect_err_contains(jolt.rt.babashka_fs.dispatch_fs_jvm(mut vm.heap, mut rt.jvm, "create-temp-dir", [bad_abs_opts]), "IllegalArgumentException")
+
+        // 6. Files.copy honors REPLACE_EXISTING for ZipFS -> host; cross-provider Files.move is rejected.
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Files", "copy", [z_src, host_victim_p]), "FileAlreadyExistsException")
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Files", "copy", [z_src, host_copy_dst_p, replace_arr]))
+        assert std.text.from_utf8_lossy(jolt.rt.babashka_fs.read_bytes(copy_dst_s).ok() ?? []) == "FROM-ZIP"
+
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Files", "move", [z_src, host_victim_p]), "UnsupportedOperationException")
+        expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Files", "move", [host_src_p, z_dest]), "UnsupportedOperationException")
+        assert jolt.rt.babashka_fs.exists(host_src_s)
+        assert std.text.from_utf8_lossy(jolt.rt.babashka_fs.read_bytes(host_src_s).ok() ?? []) == "FROM-HOST"
+        assert std.text.from_utf8_lossy(jolt.rt.babashka_fs.read_bytes(victim_s).ok() ?? []) == "HOST-SENTINEL-UNTOUCHED"
+        assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Files", "exists", [z_src])))
+        assert !expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Files", "exists", [z_dest])))
+
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, zfs, "close", []))
+        let _ = jolt.rt.babashka_fs.delete_file(victim_s)
+        let _ = jolt.rt.babashka_fs.delete_file(copy_dst_s)
+        let _ = jolt.rt.babashka_fs.delete_file(host_src_s)
+        let _ = jolt.rt.babashka_fs.delete_file(zpath_s)
+        let _ = jolt.rt.babashka_fs.delete_file(ds)
+    }
+}
+
+test "jolt_rt_reg4c_h12_nested_base64_gzip_fd_stream_and_deep_close" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        let ds = jolt.rt.babashka_fs.create_temp_dir("jolt-h12-4c-", "/tmp", 0x14c1u64).ok() ?? ""
+        assert !ds.is_empty()
+
+        let enc = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.util.Base64", "getEncoder", []))
+        let dec = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.util.Base64", "getDecoder", []))
+
+        // 1. GZIPInputStream(Base64.Decoder.wrap(fd-backed FileInputStream)) roundtrip + close propagation.
+        let gz_plain = "nested-b64-gzip-fd-ok"
+        let gz_bytes = std.compress.gzip.compress(std.bytes.of_str(gz_plain))
+        let gz_arr = jolt.rt.jvm_nio_util.make_byte_array_from(mut vm.heap, mut rt.jvm, gz_bytes)
+        let b64_gz_s = expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, enc, "encodeToString", [gz_arr])))
+        let p_b64_gz = "$ds/nested.gz.b64"
+        let _ = jolt.rt.babashka_fs.write_bytes(p_b64_gz, std.bytes.of_str(b64_gz_s))
+
+        let fis1 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, "java.io.FileInputStream", [jolt.vm.heap.alloc_string(mut vm.heap, p_b64_gz)]))
+        let b64_in1 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, dec, "wrap", [fis1]))
+        let gis1 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.util.zip.GZIPInputStream", [b64_in1]))
+        let out_gz = reg4b_read_byte_array(vm.heap, rt.jvm, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, gis1, "readAllBytes", [])))
+        assert std.text.from_utf8_lossy(out_gz) == gz_plain
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, gis1, "close", []))
+        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, fis1) is .Some((_, _, fp1)) {
+            assert rt.jvm.fis_list[fp1.to_u64()].closed
+            assert rt.jvm.fis_list[fp1.to_u64()].raw_fd == -1i32
+        } else {
+            assert false
+        }
+
+        // 2. InflaterInputStream(Base64.Decoder.wrap(fd-backed FileInputStream), Inflater(true)) roundtrip + close propagation.
+        let inf_plain = "nested-b64-inflater-fd-ok"
+        let defl_bytes = std.compress.deflate.deflate_level(std.bytes.of_str(inf_plain), 6u8)
+        let defl_arr = jolt.rt.jvm_nio_util.make_byte_array_from(mut vm.heap, mut rt.jvm, defl_bytes)
+        let b64_inf_s = expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, enc, "encodeToString", [defl_arr])))
+        let p_b64_inf = "$ds/nested.defl.b64"
+        let _ = jolt.rt.babashka_fs.write_bytes(p_b64_inf, std.bytes.of_str(b64_inf_s))
+
+        let fis2 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, "java.io.FileInputStream", [jolt.vm.heap.alloc_string(mut vm.heap, p_b64_inf)]))
+        let b64_in2 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, dec, "wrap", [fis2]))
+        let inf_obj = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.util.zip.Inflater", [jolt.vm.value.JVal.true_val()]))
+        let iis2 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.util.zip.InflaterInputStream", [b64_in2, inf_obj]))
+        let out_inf = reg4b_read_byte_array(vm.heap, rt.jvm, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, iis2, "readAllBytes", [])))
+        assert std.text.from_utf8_lossy(out_inf) == inf_plain
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, iis2, "close", []))
+        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, fis2) is .Some((_, _, fp2)) {
+            assert rt.jvm.fis_list[fp2.to_u64()].closed
+            assert rt.jvm.fis_list[fp2.to_u64()].raw_fd == -1i32
+        } else {
+            assert false
+        }
+
+        // 3. 72 nested Base64.Decoder.wrap layers (> 64) still close the underlying FileInputStream.
+        let p_deep = "$ds/deep.bin"
+        let _ = jolt.rt.babashka_fs.write_bytes(p_deep, std.bytes.of_str("AAAA"))
+        let fis_deep = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, "java.io.FileInputStream", [jolt.vm.heap.alloc_string(mut vm.heap, p_deep)]))
+        let wrapped = fis_deep
+        for _ in 0..72 {
+            wrapped = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, dec, "wrap", [wrapped]))
+        }
+        let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, wrapped, "close", []))
+        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, fis_deep) is .Some((_, _, fp_d)) {
+            assert rt.jvm.fis_list[fp_d.to_u64()].closed
+            assert rt.jvm.fis_list[fp_d.to_u64()].raw_fd == -1i32
+        } else {
+            assert false
+        }
+        match jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut vm.heap, mut rt.jvm, rt.classes, fis_deep, "read", []) {
+            .Err(m) => assert m.contains("IOException")
+            .Ok(_) => assert false
+        }
+
+        let _ = jolt.rt.babashka_fs.delete_file(p_b64_gz)
+        let _ = jolt.rt.babashka_fs.delete_file(p_b64_inf)
+        let _ = jolt.rt.babashka_fs.delete_file(p_deep)
         let _ = jolt.rt.babashka_fs.delete_file(ds)
     }
 }
