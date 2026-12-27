@@ -1532,6 +1532,7 @@ priv fn is_sequential_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> boo
     heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. }
         | .Vector { .. } | .SubVec { .. } | .MapEntry { .. } | .Queue { .. }
         | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. }
+        | .BTreeSeq { .. } | .VecSeq { .. }
 }
 
 pub fn is_map_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
@@ -1755,7 +1756,8 @@ priv fn map_get_jvm_opt(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jol
             let h = hamt_key_hash(heap, key)
             hamt_lookup_jvm(heap, root, 0u32, h, key)
         }
-        .SortedMap { entries, .. } => {
+        .SortedMap { root, .. } => {
+            let entries = btree_collect_entries(heap, root)
             for pair in entries {
                 if jvm_equals(heap, pair.0, key) {
                     return .Some(pair.1)
@@ -2034,6 +2036,20 @@ priv fn seq_cursor_next(mut heap: jolt.vm.heap.Heap, c: SeqCursor) -> SeqCurRes 
                 let elem = vec_nth(heap, vec_val, pos.to_u32()).ok() ?? jolt.vm.value.JVal.nil()
                 return .Next(elem, SeqCursor { val: cur, idx: idx + 1u64, done: false })
             }
+            .VecSeq { vec_val, idx: vidx, end, rev, .. } => {
+                let len = if end > vidx { (end - vidx).to_u64() } else { 0u64 }
+                if idx >= len {
+                    return .End
+                }
+                let pos = if rev { end - 1u32 - idx.to_u32() } else { vidx + idx.to_u32() }
+                let elem = vec_nth(heap, vec_val, pos).ok() ?? jolt.vm.value.JVal.nil()
+                return .Next(elem, SeqCursor { val: cur, idx: idx + 1u64, done: false })
+            }
+            .BTreeSeq { .. } => {
+                let head = btree_seq_first(mut heap, cur)
+                let nxt = btree_seq_next(mut heap, cur)
+                return .Next(head, SeqCursor { val: nxt, idx: 0u64, done: false })
+            }
             .MapEntry { key, val } => {
                 if idx == 0u64 {
                     return .Next(key, SeqCursor { val: cur, idx: 1u64, done: false })
@@ -2069,15 +2085,31 @@ priv fn seq_cursor_next(mut heap: jolt.vm.heap.Heap, c: SeqCursor) -> SeqCurRes 
                 idx = 0u64
                 continue
             }
-            .Queue { count, .. } => {
+            .Queue { front, rear, count, .. } => {
                 if idx >= count.to_u64() {
                     return .End
                 }
-                let elems = seq_to_vec_alloc(mut heap, cur)
-                if idx >= elems.len() {
-                    return .End
+                let fcnt = coll_count(heap, front).to_u64()
+                if idx < fcnt {
+                    if front.is_obj() {
+                        let fu = front.as_obj_id().to_u64()
+                        if fu < heap.objs.len() && heap.objs[fu].alive {
+                            match heap.objs[fu].obj {
+                                .VecSeq { vec_val, idx: vidx, end, rev, .. } => {
+                                    let pos = if rev { end - 1u32 - idx.to_u32() } else { vidx + idx.to_u32() }
+                                    let elem = vec_nth(heap, vec_val, pos).ok() ?? jolt.vm.value.JVal.nil()
+                                    return .Next(elem, SeqCursor { val: cur, idx: idx + 1u64, done: false })
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                    let elem = coll_nth(heap, front, idx.to_u32()).ok() ?? jolt.vm.value.JVal.nil()
+                    return .Next(elem, SeqCursor { val: cur, idx: idx + 1u64, done: false })
                 }
-                return .Next(elems[idx], SeqCursor { val: cur, idx: idx + 1u64, done: false })
+                let ridx = (idx - fcnt).to_u32()
+                let elem = vec_nth(heap, rear, ridx).ok() ?? jolt.vm.value.JVal.nil()
+                return .Next(elem, SeqCursor { val: cur, idx: idx + 1u64, done: false })
             }
             .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
                 let entries = map_entries_raw(heap, cur)
@@ -2105,6 +2137,17 @@ priv fn is_inf_nonempty_range(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) ->
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
     match heap.objs[u].obj {
         .Range { end, is_long, .. } => !is_long && end.is_nil() && !range_is_empty(heap, v)
+        _ => false
+    }
+}
+
+pub fn is_custom_sorted(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return false }
+    match heap.objs[u].obj {
+        .SortedMap { comparator, .. } => !comparator.is_nil()
+        .SortedSet { smap_val, .. } => is_custom_sorted(heap, smap_val)
         _ => false
     }
 }
@@ -2207,6 +2250,9 @@ priv fn equiv_lazy_depth(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: 
         if map_count(heap, a) != map_count(heap, b) {
             return .False
         }
+        if is_custom_sorted(heap, a) || is_custom_sorted(heap, b) {
+            return .NeedHost
+        }
         let entries = map_entries_raw(heap, a)
         for pair in entries {
             match map_get_opt(heap, b, pair.0) {
@@ -2227,6 +2273,9 @@ priv fn equiv_lazy_depth(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: 
     if is_set_val(heap, a) && is_set_val(heap, b) {
         if set_count(heap, a) != set_count(heap, b) {
             return .False
+        }
+        if is_custom_sorted(heap, a) || is_custom_sorted(heap, b) {
+            return .NeedHost
         }
         let items = set_items_raw(heap, a)
         for item in items {
@@ -2580,6 +2629,34 @@ pub fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqEl
                     }
                     i += 1u32
                 }
+                break
+            }
+            .VecSeq { vec_val, idx, end, rev, .. } => {
+                if rev {
+                    let i = end
+                    while i > idx {
+                        i -= 1u32
+                        if vec_nth(heap, vec_val, i) is .Ok(item) {
+                            out.push(.Val(item))
+                        }
+                    }
+                } else {
+                    let i = idx
+                    while i < end {
+                        if vec_nth(heap, vec_val, i) is .Ok(item) {
+                            out.push(.Val(item))
+                        }
+                        i += 1u32
+                    }
+                }
+                break
+            }
+            .BTreeSeq { nodes, idxs, ascending, mode, .. } => {
+                let sn: Vec<u32> = Vec.with_capacity(nodes.len())
+                let si: Vec<u32> = Vec.with_capacity(idxs.len())
+                Vec.append_copy(mut sn, nodes)
+                Vec.append_copy(mut si, idxs)
+                btree_stack_collect_elems(heap, mut sn, mut si, ascending, mode, mut out)
                 break
             }
             .MapEntry { key, val } => {
@@ -3233,16 +3310,45 @@ pub fn seq_first(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.
                 }
                 return vec_nth(heap, cur, 0u32).ok() ?? jolt.vm.value.JVal.nil()
             }
+            .VecSeq { vec_val, idx, end, rev, .. } => {
+                if idx >= end {
+                    return jolt.vm.value.JVal.nil()
+                }
+                let pos = if rev { end - 1u32 } else { idx }
+                return vec_nth(heap, vec_val, pos).ok() ?? jolt.vm.value.JVal.nil()
+            }
+            .BTreeSeq { .. } => {
+                return btree_seq_first(mut heap, cur)
+            }
             .MapEntry { key, .. } => return key
             .Queue { .. } => return queue_peek(heap, cur)
-            .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+            .SortedMap { root, .. } => {
+                if btree_min_entry(heap, root) is .Some((k, val_item)) {
+                    return jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: k, val: val_item })
+                }
+                return jolt.vm.value.JVal.nil()
+            }
+            .SortedSet { smap_val, .. } => {
+                if smap_val.is_obj() {
+                    let su = smap_val.as_obj_id().to_u64()
+                    if su < heap.objs.len() && heap.objs[su].alive {
+                        if heap.objs[su].obj is .SortedMap { root, .. } {
+                            if btree_min_entry(heap, root) is .Some((k, _)) {
+                                return k
+                            }
+                        }
+                    }
+                }
+                return jolt.vm.value.JVal.nil()
+            }
+            .ArrayMap { .. } | .HashMap { .. } => {
                 let entries = map_entries_raw(heap, cur)
                 if entries.is_empty() {
                     return jolt.vm.value.JVal.nil()
                 }
                 return jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: entries[0].0, val: entries[0].1 })
             }
-            .HashSet { .. } | .SortedSet { .. } => {
+            .HashSet { .. } => {
                 let items = set_items_raw(heap, cur)
                 if items.is_empty() {
                     return jolt.vm.value.JVal.nil()
@@ -3363,14 +3469,26 @@ pub fn seq_rest_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> R
                 if count <= 1u32 {
                     return .Ok(heap.empty_list_val)
                 }
-                return .Ok(vec_subvec(mut heap, cur, 1u32, count).ok() ?? heap.empty_list_val)
+                return .Ok(vec_seq_new(mut heap, cur, 1u32, count, false))
             }
-            .SubVec { start, end, .. } => {
-                let len = end - start
-                if len <= 1u32 {
+            .SubVec { vec_val, start, end, .. } => {
+                if start + 1u32 >= end {
                     return .Ok(heap.empty_list_val)
                 }
-                return .Ok(vec_subvec(mut heap, cur, 1u32, len).ok() ?? heap.empty_list_val)
+                return .Ok(vec_seq_new(mut heap, vec_val, start + 1u32, end, false))
+            }
+            .VecSeq { vec_val, idx, end, rev, .. } => {
+                if idx + 1u32 >= end {
+                    return .Ok(heap.empty_list_val)
+                }
+                if rev {
+                    return .Ok(vec_seq_new(mut heap, vec_val, idx, end - 1u32, true))
+                }
+                return .Ok(vec_seq_new(mut heap, vec_val, idx + 1u32, end, false))
+            }
+            .BTreeSeq { .. } => {
+                let nxt = btree_seq_next(mut heap, cur)
+                return .Ok(if nxt.is_nil() { heap.empty_list_val } else { nxt })
             }
             .MapEntry { val, .. } => {
                 return .Ok(list_cons(mut heap, val, heap.empty_list_val))
@@ -3381,7 +3499,27 @@ pub fn seq_rest_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> R
                 }
                 return .Ok(queue_pop(mut heap, cur).ok() ?? heap.empty_list_val)
             }
-            .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+            .SortedMap { root, .. } => {
+                let s = btree_seq_new(mut heap, root, true, 0u8)
+                if s.is_nil() { return .Ok(heap.empty_list_val) }
+                let nxt = btree_seq_next(mut heap, s)
+                return .Ok(if nxt.is_nil() { heap.empty_list_val } else { nxt })
+            }
+            .SortedSet { smap_val, .. } => {
+                if smap_val.is_obj() {
+                    let su = smap_val.as_obj_id().to_u64()
+                    if su < heap.objs.len() && heap.objs[su].alive {
+                        if heap.objs[su].obj is .SortedMap { root, .. } {
+                            let s = btree_seq_new(mut heap, root, true, 1u8)
+                            if s.is_nil() { return .Ok(heap.empty_list_val) }
+                            let nxt = btree_seq_next(mut heap, s)
+                            return .Ok(if nxt.is_nil() { heap.empty_list_val } else { nxt })
+                        }
+                    }
+                }
+                return .Ok(heap.empty_list_val)
+            }
+            .ArrayMap { .. } | .HashMap { .. } => {
                 let entries = map_entries_raw(heap, cur)
                 if entries.len() <= 1 {
                     return .Ok(heap.empty_list_val)
@@ -3392,7 +3530,7 @@ pub fn seq_rest_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> R
                 }
                 return .Ok(list_from_slice(mut heap, items))
             }
-            .HashSet { .. } | .SortedSet { .. } => {
+            .HashSet { .. } => {
                 let items = set_items_raw(heap, cur)
                 if items.len() <= 1 {
                     return .Ok(heap.empty_list_val)
@@ -3472,11 +3610,39 @@ pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.val
                 return if idx >= n { jolt.vm.value.JVal.nil() } else { cur }
             }
             .Range { .. } => return if range_is_empty(heap, cur) { jolt.vm.value.JVal.nil() } else { cur }
-            .Vector { count, .. } => return if count == 0u32 { jolt.vm.value.JVal.nil() } else { cur }
-            .SubVec { start, end, .. } => return if start >= end { jolt.vm.value.JVal.nil() } else { cur }
+            .Vector { count, .. } => {
+                if count == 0u32 { return jolt.vm.value.JVal.nil() }
+                return vec_seq_new(mut heap, cur, 0u32, count, false)
+            }
+            .SubVec { vec_val, start, end, .. } => {
+                if start >= end { return jolt.vm.value.JVal.nil() }
+                return vec_seq_new(mut heap, vec_val, start, end, false)
+            }
+            .VecSeq { idx, end, .. } => return if idx >= end { jolt.vm.value.JVal.nil() } else { cur }
+            .BTreeSeq { nodes, .. } => return if nodes.is_empty() { jolt.vm.value.JVal.nil() } else { cur }
             .MapEntry { .. } => return cur
             .Queue { count, .. } => return if count == 0u32 { jolt.vm.value.JVal.nil() } else { cur }
-            .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+            .SortedMap { root, count, .. } => {
+                if count == 0u32 || root == jolt.vm.value.NO_ID {
+                    return jolt.vm.value.JVal.nil()
+                }
+                return btree_seq_new(mut heap, root, true, 0u8)
+            }
+            .SortedSet { smap_val, .. } => {
+                if smap_val.is_obj() {
+                    let su = smap_val.as_obj_id().to_u64()
+                    if su < heap.objs.len() && heap.objs[su].alive {
+                        if heap.objs[su].obj is .SortedMap { root, count, .. } {
+                            if count == 0u32 || root == jolt.vm.value.NO_ID {
+                                return jolt.vm.value.JVal.nil()
+                            }
+                            return btree_seq_new(mut heap, root, true, 1u8)
+                        }
+                    }
+                }
+                return jolt.vm.value.JVal.nil()
+            }
+            .ArrayMap { .. } | .HashMap { .. } => {
                 if map_count(heap, cur) == 0u32 {
                     return jolt.vm.value.JVal.nil()
                 }
@@ -3487,7 +3653,7 @@ pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.val
                 }
                 return list_from_slice(mut heap, items)
             }
-            .HashSet { .. } | .SortedSet { .. } => {
+            .HashSet { .. } => {
                 if set_count(heap, cur) == 0u32 {
                     return jolt.vm.value.JVal.nil()
                 }
@@ -3645,7 +3811,18 @@ priv fn hasheq_impl(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, for_hamt_rou
                 }
                 return jolt.vm.intern.hash_ordered(hashes)
             }
-            .Cons { .. } | .SubVec { .. } | .Queue { .. }
+            .Queue { hash_cache, has_hash, .. } => {
+                if has_hash && !for_hamt_routing {
+                    return hash_cache
+                }
+                let elems = seq_to_elems(heap, v)
+                let hashes: Vec<i32> = Vec.with_capacity(elems.len())
+                for e in elems {
+                    hashes.push(seq_elem_hasheq(heap, e, for_hamt_routing))
+                }
+                return jolt.vm.intern.hash_ordered(hashes)
+            }
+            .Cons { .. } | .SubVec { .. } | .VecSeq { .. } | .BTreeSeq { .. }
             | .LazySeq { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => {
                 let elems = seq_to_elems(heap, v)
                 let hashes: Vec<i32> = Vec.with_capacity(elems.len())
@@ -3668,7 +3845,11 @@ priv fn hasheq_impl(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, for_hamt_rou
                 }
                 return jolt.vm.intern.hash_unordered(hashes)
             }
-            .SortedMap { entries, .. } => {
+            .SortedMap { root, hash_cache, has_hash, .. } => {
+                if has_hash && !for_hamt_routing {
+                    return hash_cache
+                }
+                let entries = btree_collect_entries(heap, root)
                 let hashes: Vec<i32> = Vec.with_capacity(entries.len())
                 for pair in entries {
                     hashes.push(jolt.vm.intern.hash_map_entry(hasheq_impl(heap, pair.0, for_hamt_routing), hasheq_impl(heap, pair.1, for_hamt_routing)))
@@ -3683,7 +3864,10 @@ priv fn hasheq_impl(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, for_hamt_rou
                 }
                 return jolt.vm.intern.hash_unordered(hashes)
             }
-            .SortedSet { smap_val, .. } => {
+            .SortedSet { smap_val, hash_cache, has_hash, .. } => {
+                if has_hash && !for_hamt_routing {
+                    return hash_cache
+                }
                 let entries = map_entries_raw(heap, smap_val)
                 let hashes: Vec<i32> = Vec.with_capacity(entries.len())
                 for pair in entries {
@@ -3804,7 +3988,18 @@ priv fn hasheq_checked_depth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, dep
             }
             .Ok(jolt.vm.intern.hash_ordered(hashes))
         }
-        .Cons { .. } | .SubVec { .. } | .Queue { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => {
+        .Queue { hash_cache, has_hash, .. } => {
+            if has_hash {
+                return .Ok(hash_cache)
+            }
+            let elems = seq_to_elems(heap, v)
+            let hashes: Vec<i32> = Vec.with_capacity(elems.len())
+            for e in elems {
+                hashes.push(seq_elem_hasheq_checked(heap, e, depth + 1u32)?)
+            }
+            .Ok(jolt.vm.intern.hash_ordered(hashes))
+        }
+        .Cons { .. } | .SubVec { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => {
             .Err("__NEED_HOST__")
         }
         .MapEntry { key, val } => {
@@ -3825,7 +4020,11 @@ priv fn hasheq_checked_depth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, dep
             }
             .Ok(jolt.vm.intern.hash_unordered(hashes))
         }
-        .SortedMap { entries, .. } => {
+        .SortedMap { root, hash_cache, has_hash, .. } => {
+            if has_hash {
+                return .Ok(hash_cache)
+            }
+            let entries = btree_collect_entries(heap, root)
             let hashes: Vec<i32> = Vec.with_capacity(entries.len())
             for pair in entries {
                 let kh = hasheq_checked_depth(heap, pair.0, depth + 1u32)?
@@ -3842,7 +4041,10 @@ priv fn hasheq_checked_depth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, dep
             }
             .Ok(jolt.vm.intern.hash_unordered(hashes))
         }
-        .SortedSet { smap_val, .. } => {
+        .SortedSet { smap_val, hash_cache, has_hash, .. } => {
+            if has_hash {
+                return .Ok(hash_cache)
+            }
             let entries = map_entries_raw(heap, smap_val)
             let hashes: Vec<i32> = Vec.with_capacity(entries.len())
             for pair in entries {
@@ -3877,7 +4079,25 @@ priv fn obj_set_hash_cache(mut heap: jolt.vm.heap.Heap, u: u64, h: i32) {
         .HashMap { count, root, has_null, null_val, meta, .. } => {
             .HashMap { count, root, has_null, null_val, meta, hash_cache: h, has_hash: true }
         }
+        .SortedMap { comparator, root, count, meta, .. } => {
+            .SortedMap { comparator, root, count, meta, hash_cache: h, has_hash: true }
+        }
+        .SortedSet { smap_val, meta, .. } => {
+            .SortedSet { smap_val, meta, hash_cache: h, has_hash: true }
+        }
+        .Queue { front, rear, count, meta, .. } => {
+            .Queue { front, rear, count, meta, hash_cache: h, has_hash: true }
+        }
         other => move other
+    }
+}
+
+pub fn set_hash_cache(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, h: i32) {
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            obj_set_hash_cache(mut heap, u, h)
+        }
     }
 }
 
@@ -4027,6 +4247,20 @@ priv fn vec_tail_off(count: u32) -> u32 {
     }
 }
 
+priv fn vec_is_rrb_node(heap: jolt.vm.heap.Heap, nid: u32) -> bool {
+    if nid == jolt.vm.value.NO_ID { return false }
+    let u = nid.to_u64()
+    u < heap.vec_nodes.len() && heap.vec_nodes[u].alive && (heap.vec_nodes[u].kind is .RrbBranch { .. })
+}
+
+priv fn rrb_find_child(sizes: [u32], idx: u32) -> u64 {
+    let k: u64 = 0
+    while k + 1 < sizes.len() && sizes[k] <= idx {
+        k += 1
+    }
+    k
+}
+
 priv fn clone_vec_node(mut heap: jolt.vm.heap.Heap, edit_id: u64, node_id: u32) -> u32 {
     let u = node_id.to_u64()
     match heap.vec_nodes[u].kind {
@@ -4039,6 +4273,13 @@ priv fn clone_vec_node(mut heap: jolt.vm.heap.Heap, edit_id: u64, node_id: u32) 
             let copied: Vec<u32> = Vec.with_capacity(children.len())
             Vec.append_copy(mut copied, children)
             jolt.vm.heap.alloc_vec_node(mut heap, edit_id, .Internal { children: move copied })
+        }
+        .RrbBranch { sizes, children } => {
+            let cs: Vec<u32> = Vec.with_capacity(sizes.len())
+            let cc: Vec<u32> = Vec.with_capacity(children.len())
+            Vec.append_copy(mut cs, sizes)
+            Vec.append_copy(mut cc, children)
+            jolt.vm.heap.alloc_vec_node(mut heap, edit_id, .RrbBranch { sizes: move cs, children: move cc })
         }
         .Free => jolt.vm.value.NO_ID
     }
@@ -4073,6 +4314,12 @@ priv fn vec_node_set_child(mut heap: jolt.vm.heap.Heap, nid: u32, sub_idx: u64, 
                 children.push(child)
             }
             .Internal { children: move children }
+        }
+        .RrbBranch { sizes, children } => {
+            if sub_idx < children.len() {
+                children[sub_idx] = child
+            }
+            .RrbBranch { sizes: move sizes, children: move children }
         }
         other => move other
     }
@@ -4133,12 +4380,20 @@ priv fn vec_do_assoc(mut heap: jolt.vm.heap.Heap, edit_id: u64, level: u8, node_
         vec_node_set_leaf_item(mut heap, ret, slot, val)
         return ret
     }
-    let sub_idx = ((idx >> level.to_u32()) & jolt.vm.heap.VEC_BRANCH_MASK).to_u64()
-    let existing = match heap.vec_nodes[ret.to_u64()].kind {
-        .Internal { children } => children[sub_idx]
-        _ => jolt.vm.value.NO_ID
+    let (sub_idx, existing, next_idx) = match heap.vec_nodes[ret.to_u64()].kind {
+        .Internal { children } => {
+            let si = ((idx >> level.to_u32()) & jolt.vm.heap.VEC_BRANCH_MASK).to_u64()
+            (si, children[si], idx)
+        }
+        .RrbBranch { sizes, children } => {
+            let rel = idx & ((1u32 << (level.to_u32() + 5u32)) - 1u32)
+            let k = rrb_find_child(sizes, rel)
+            let sub = if k == 0 { rel } else { rel - sizes[k - 1] }
+            (k, children[k], sub)
+        }
+        _ => (0u64, jolt.vm.value.NO_ID, idx)
     }
-    let updated = vec_do_assoc(mut heap, edit_id, level - 5, existing, idx, val)
+    let updated = vec_do_assoc(mut heap, edit_id, level - 5, existing, next_idx, val)
     vec_node_set_child(mut heap, ret, sub_idx, updated)
     ret
 }
@@ -4175,16 +4430,25 @@ priv fn vec_pop_tail(mut heap: jolt.vm.heap.Heap, edit_id: u64, count: u32, leve
 priv fn vec_leaf_nth(heap: jolt.vm.heap.Heap, root: u32, shift: u8, count: u32, idx: u32) -> jolt.vm.value.JVal {
     let cur = root
     let lv = shift.to_u32()
+    let cur_idx = idx
     while lv > 0 {
-        let sub_idx = ((idx >> lv) & jolt.vm.heap.VEC_BRANCH_MASK).to_u64()
-        cur = match heap.vec_nodes[cur.to_u64()].kind {
-            .Internal { children } => children[sub_idx]
+        match heap.vec_nodes[cur.to_u64()].kind {
+            .Internal { children } => {
+                let sub_idx = ((cur_idx >> lv) & jolt.vm.heap.VEC_BRANCH_MASK).to_u64()
+                cur = children[sub_idx]
+            }
+            .RrbBranch { sizes, children } => {
+                let rel = cur_idx & ((1u32 << (lv + 5u32)) - 1u32)
+                let k = rrb_find_child(sizes, rel)
+                cur_idx = if k == 0 { rel } else { rel - sizes[k - 1] }
+                cur = children[k]
+            }
             _ => return jolt.vm.value.JVal.nil()
         }
         lv -= 5
     }
     let _ = count
-    let slot = (idx & jolt.vm.heap.VEC_BRANCH_MASK).to_u64()
+    let slot = (cur_idx & jolt.vm.heap.VEC_BRANCH_MASK).to_u64()
     match heap.vec_nodes[cur.to_u64()].kind {
         .Leaf { items } => items[slot]
         _ => jolt.vm.value.JVal.nil()
@@ -4195,10 +4459,19 @@ priv fn vec_leaf_nth(heap: jolt.vm.heap.Heap, root: u32, shift: u8, count: u32, 
 priv fn vec_leaf_copy(heap: jolt.vm.heap.Heap, root: u32, shift: u8, idx: u32) -> Vec<jolt.vm.value.JVal> {
     let cur = root
     let lv = shift.to_u32()
+    let cur_idx = idx
     while lv > 0 {
-        let sub_idx = ((idx >> lv) & jolt.vm.heap.VEC_BRANCH_MASK).to_u64()
-        cur = match heap.vec_nodes[cur.to_u64()].kind {
-            .Internal { children } => children[sub_idx]
+        match heap.vec_nodes[cur.to_u64()].kind {
+            .Internal { children } => {
+                let sub_idx = ((cur_idx >> lv) & jolt.vm.heap.VEC_BRANCH_MASK).to_u64()
+                cur = children[sub_idx]
+            }
+            .RrbBranch { sizes, children } => {
+                let rel = cur_idx & ((1u32 << (lv + 5u32)) - 1u32)
+                let k = rrb_find_child(sizes, rel)
+                cur_idx = if k == 0 { rel } else { rel - sizes[k - 1] }
+                cur = children[k]
+            }
             _ => return []
         }
         lv -= 5
@@ -4209,6 +4482,686 @@ priv fn vec_leaf_copy(heap: jolt.vm.heap.Heap, root: u32, shift: u8, idx: u32) -
         _ => ()
     }
     move out
+}
+
+// ============================================================================
+// RRB-tree concatenation & relaxed spine operations (host/chez/collections.ss)
+// ============================================================================
+
+priv fn rrb_nslots(heap: jolt.vm.heap.Heap, nid: u32) -> u64 {
+    match heap.vec_nodes[nid.to_u64()].kind {
+        .Leaf { items } => items.len()
+        .Internal { children } | .RrbBranch { children, .. } => children.len()
+        .Free => 0
+    }
+}
+
+priv fn rrb_children_copy(heap: jolt.vm.heap.Heap, nid: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    match heap.vec_nodes[nid.to_u64()].kind {
+        .Internal { children } | .RrbBranch { children, .. } => Vec.append_copy(mut out, children)
+        _ => ()
+    }
+    move out
+}
+
+priv fn rrb_leaf_items_copy(heap: jolt.vm.heap.Heap, nid: u32) -> Vec<jolt.vm.value.JVal> {
+    let out: Vec<jolt.vm.value.JVal> = []
+    match heap.vec_nodes[nid.to_u64()].kind {
+        .Leaf { items } => Vec.append_copy(mut out, items)
+        _ => ()
+    }
+    move out
+}
+
+priv fn rrb_first_child(heap: jolt.vm.heap.Heap, nid: u32) -> u32 {
+    match heap.vec_nodes[nid.to_u64()].kind {
+        .Internal { children } | .RrbBranch { children, .. } => children[0]
+        _ => jolt.vm.value.NO_ID
+    }
+}
+
+priv fn rrb_last_child(heap: jolt.vm.heap.Heap, nid: u32) -> u32 {
+    match heap.vec_nodes[nid.to_u64()].kind {
+        .Internal { children } | .RrbBranch { children, .. } => children[children.len() - 1]
+        _ => jolt.vm.value.NO_ID
+    }
+}
+
+@overflow(wrap)
+priv fn rrb_subtree_count(heap: jolt.vm.heap.Heap, nid: u32, level: u8) -> u32 {
+    if level == 0 {
+        return rrb_nslots(heap, nid).to_u32()
+    }
+    match heap.vec_nodes[nid.to_u64()].kind {
+        .RrbBranch { sizes, .. } => sizes[sizes.len() - 1]
+        .Internal { children } => {
+            let n = children.len().to_u32()
+            let last = children[children.len() - 1]
+            ((n - 1u32) << level.to_u32()) + rrb_subtree_count(heap, last, level - 5)
+        }
+        _ => 0u32
+    }
+}
+
+@overflow(wrap)
+priv fn rrb_mk_node(mut heap: jolt.vm.heap.Heap, edit_id: u64, move children: Vec<u32>, level: u8) -> u32 {
+    let n = children.len()
+    let sizes: Vec<u32> = Vec.with_capacity(n)
+    let mask = (1u32 << level.to_u32()) - 1u32
+    let sum: u32 = 0u32
+    let dense = true
+    for i in 0..n {
+        if (sum & mask) != 0u32 {
+            dense = false
+        }
+        sum += rrb_subtree_count(heap, children[i], level - 5)
+        sizes.push(sum)
+    }
+    if dense {
+        jolt.vm.heap.alloc_vec_node(mut heap, edit_id, .Internal { children: move children })
+    } else {
+        jolt.vm.heap.alloc_vec_node(mut heap, edit_id, .RrbBranch { sizes: move sizes, children: move children })
+    }
+}
+
+priv fn rrb_force_relaxed(mut heap: jolt.vm.heap.Heap, root: u32, level: u8) -> u32 {
+    if vec_is_rrb_node(heap, root) {
+        return root
+    }
+    let children = rrb_children_copy(heap, root)
+    let n = children.len()
+    let sizes: Vec<u32> = Vec.with_capacity(n)
+    let sum: u32 = 0u32
+    for i in 0..n {
+        sum += rrb_subtree_count(heap, children[i], level - 5)
+        sizes.push(sum)
+    }
+    jolt.vm.heap.alloc_vec_node(mut heap, 0, .RrbBranch { sizes: move sizes, children: move children })
+}
+
+priv fn rrb_push_leaf(mut heap: jolt.vm.heap.Heap, edit_id: u64, node: u32, level: u8, leaf: u32) -> u32 {
+    if level == 5 {
+        let cs = rrb_children_copy(heap, node)
+        if cs.len() < 32 {
+            cs.push(leaf)
+            return rrb_mk_node(mut heap, edit_id, move cs, level)
+        }
+        return jolt.vm.value.NO_ID
+    }
+    let cs = rrb_children_copy(heap, node)
+    let n = cs.len()
+    if n > 0 {
+        let pushed = rrb_push_leaf(mut heap, edit_id, cs[n - 1], level - 5, leaf)
+        if pushed != jolt.vm.value.NO_ID {
+            cs[n - 1] = pushed
+            return rrb_mk_node(mut heap, edit_id, move cs, level)
+        }
+    }
+    if n < 32 {
+        let path = new_vec_path(mut heap, edit_id, level - 5, leaf)
+        cs.push(path)
+        return rrb_mk_node(mut heap, edit_id, move cs, level)
+    }
+    jolt.vm.value.NO_ID
+}
+
+// Pop rightmost leaf from any (plain or relaxed) trie: returns (new_root_or_NO_ID, popped_leaf_id)
+priv fn rrb_pop_last_leaf(mut heap: jolt.vm.heap.Heap, edit_id: u64, node: u32, level: u8) -> (u32, u32) {
+    let cs = rrb_children_copy(heap, node)
+    let n = cs.len()
+    if n == 0 {
+        return (jolt.vm.value.NO_ID, jolt.vm.value.NO_ID)
+    }
+    if level == 5 {
+        let popped = cs[n - 1]
+        if n == 1 {
+            return (jolt.vm.value.NO_ID, popped)
+        }
+        cs.truncate(n - 1)
+        return (rrb_mk_node(mut heap, edit_id, move cs, level), popped)
+    }
+    let (new_child, popped) = rrb_pop_last_leaf(mut heap, edit_id, cs[n - 1], level - 5)
+    if new_child == jolt.vm.value.NO_ID {
+        if n == 1 {
+            return (jolt.vm.value.NO_ID, popped)
+        }
+        cs.truncate(n - 1)
+        return (rrb_mk_node(mut heap, edit_id, move cs, level), popped)
+    }
+    cs[n - 1] = new_child
+    (rrb_mk_node(mut heap, edit_id, move cs, level), popped)
+}
+
+priv fn rrb_concat_plan(heap: jolt.vm.heap.Heap, slots: [u32]) -> Option<Vec<u64>> {
+    let n = slots.len()
+    let plan: Vec<u64> = Vec.with_capacity(n)
+    let child_count: u64 = 0
+    for i in 0..n {
+        let sz = rrb_nslots(heap, slots[i])
+        plan.push(sz)
+        child_count += sz
+    }
+    let optimal = (child_count + 31) / 32
+    let target = optimal + 2
+    if target >= n {
+        return .None
+    }
+    let count = n
+    let node_idx: u64 = 0
+    while target < count {
+        let init_i = node_idx
+        while plan[init_i] >= 31 {
+            init_i += 1
+        }
+        let i = init_i
+        let r = plan[init_i]
+        while r != 0 {
+            let next_sz = plan[i + 1]
+            let tot = r + next_sz
+            let min_size = if tot < 32 { tot } else { 32 }
+            plan[i] = min_size
+            r = tot - min_size
+            i += 1
+        }
+        let j = i
+        while j + 1 < count {
+            plan[j] = plan[j + 1]
+            j += 1
+        }
+        count -= 1
+        node_idx = if i > 0 { i - 1 } else { 0 }
+    }
+    plan.truncate(count)
+    .Some(move plan)
+}
+
+priv fn rrb_exec_plan(mut heap: jolt.vm.heap.Heap, move slots: Vec<u32>, move plan_opt: Option<Vec<u64>>, sl: u8) -> Vec<u32> {
+    let .Some(plan) = plan_opt else {
+        return move slots
+    }
+    if sl == 0 {
+        let flat_size: u64 = 0
+        for nid in slots { flat_size += rrb_nslots(heap, nid) }
+        let flat: Vec<jolt.vm.value.JVal> = Vec.with_capacity(flat_size)
+        for nid in slots {
+            match heap.vec_nodes[nid.to_u64()].kind {
+                .Leaf { items } => Vec.append_copy(mut flat, items)
+                _ => ()
+            }
+        }
+        let out: Vec<u32> = Vec.with_capacity(plan.len())
+        let sum: u64 = 0
+        for w in plan {
+            let chunk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(w)
+            for j in 0..w { chunk.push(flat[sum + j]) }
+            out.push(jolt.vm.heap.alloc_vec_node(mut heap, 0, .Leaf { items: move chunk }))
+            sum += w
+        }
+        return move out
+    }
+    let flat_size: u64 = 0
+    for nid in slots { flat_size += rrb_nslots(heap, nid) }
+    let flat: Vec<u32> = Vec.with_capacity(flat_size)
+    for nid in slots {
+        match heap.vec_nodes[nid.to_u64()].kind {
+            .Internal { children } | .RrbBranch { children, .. } => Vec.append_copy(mut flat, children)
+            _ => ()
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity(plan.len())
+    let sum: u64 = 0
+    for w in plan {
+        let chunk: Vec<u32> = Vec.with_capacity(w)
+        for j in 0..w { chunk.push(flat[sum + j]) }
+        out.push(rrb_mk_node(mut heap, 0, move chunk, sl))
+        sum += w
+    }
+    move out
+}
+
+priv fn rrb_rebalance(mut heap: jolt.vm.heap.Heap, left: u32, center: u32, right: u32, level: u8, level_c: u8) -> (u32, u8) {
+    let sl = level - 5
+    let all_slots: Vec<u32> = []
+    if left != jolt.vm.value.NO_ID {
+        let lcs = rrb_children_copy(heap, left)
+        if lcs.len() > 1 {
+            for i in 0..(lcs.len() - 1) { all_slots.push(lcs[i]) }
+        }
+    }
+    if level_c < level {
+        all_slots.push(center)
+    } else {
+        let ccs = rrb_children_copy(heap, center)
+        for c in ccs { all_slots.push(c) }
+    }
+    if right != jolt.vm.value.NO_ID {
+        let rcs = rrb_children_copy(heap, right)
+        for i in 1..rcs.len() { all_slots.push(rcs[i]) }
+    }
+    let plan = rrb_concat_plan(heap, all_slots)
+    let slots = rrb_exec_plan(mut heap, move all_slots, move plan, sl)
+    if slots.len() <= 32 {
+        return (rrb_mk_node(mut heap, 0, move slots, level), level)
+    }
+    let nl: Vec<u32> = Vec.with_capacity(32)
+    let nr: Vec<u32> = Vec.with_capacity(slots.len() - 32)
+    for i in 0..32 { nl.push(slots[i]) }
+    for i in 32..slots.len() { nr.push(slots[i]) }
+    let left_n = rrb_mk_node(mut heap, 0, move nl, level)
+    let right_n = rrb_mk_node(mut heap, 0, move nr, level)
+    let top_cs: Vec<u32> = [left_n, right_n]
+    (rrb_mk_node(mut heap, 0, move top_cs, level + 5), level + 5)
+}
+
+priv fn rrb_concat_subtree(mut heap: jolt.vm.heap.Heap, left: u32, ls: u8, right: u32, rs: u8) -> (u32, u8) {
+    if ls > rs {
+        let (mid, ml) = rrb_concat_subtree(mut heap, rrb_last_child(heap, left), ls - 5, right, rs)
+        return rrb_rebalance(mut heap, left, mid, jolt.vm.value.NO_ID, ls, ml)
+    }
+    if ls < rs {
+        let (mid, ml) = rrb_concat_subtree(mut heap, left, ls, rrb_first_child(heap, right), rs - 5)
+        return rrb_rebalance(mut heap, jolt.vm.value.NO_ID, mid, right, rs, ml)
+    }
+    if ls == 0 {
+        let la = rrb_leaf_items_copy(heap, left)
+        let lb = rrb_leaf_items_copy(heap, right)
+        if la.len() + lb.len() <= 32 {
+            let combined: Vec<jolt.vm.value.JVal> = Vec.with_capacity(la.len() + lb.len())
+            Vec.append_copy(mut combined, la)
+            Vec.append_copy(mut combined, lb)
+            return (jolt.vm.heap.alloc_vec_node(mut heap, 0, .Leaf { items: move combined }), 0u8)
+        }
+        let pair: Vec<u32> = [left, right]
+        return (rrb_mk_node(mut heap, 0, move pair, 5u8), 5u8)
+    }
+    let (mid, ml) = rrb_concat_subtree(mut heap, rrb_last_child(heap, left), ls - 5, rrb_first_child(heap, right), rs - 5)
+    rrb_rebalance(mut heap, left, mid, right, ls, ml)
+}
+
+@overflow(wrap)
+priv fn rrb_take_node(mut heap: jolt.vm.heap.Heap, node: u32, level: u8, i: u32) -> u32 {
+    if level == 0 {
+        let take_n = ((i & 0x1fu32) + 1u32).to_u64()
+        let items = rrb_leaf_items_copy(heap, node)
+        items.truncate(take_n)
+        return jolt.vm.heap.alloc_vec_node(mut heap, 0, .Leaf { items: move items })
+    }
+    if vec_is_rrb_node(heap, node) {
+        let rel = i & ((1u32 << (level.to_u32() + 5u32)) - 1u32)
+        let (k, sub, child_k) = match heap.vec_nodes[node.to_u64()].kind {
+            .RrbBranch { sizes, children } => {
+                let kk = rrb_find_child(sizes, rel)
+                let s = if kk == 0 { rel } else { rel - sizes[kk - 1] }
+                (kk, s, children[kk])
+            }
+            _ => (0u64, 0u32, jolt.vm.value.NO_ID)
+        }
+        let new_child = rrb_take_node(mut heap, child_k, level - 5, sub)
+        let new_cs: Vec<u32> = Vec.with_capacity(k + 1)
+        let new_sz: Vec<u32> = Vec.with_capacity(k + 1)
+        match heap.vec_nodes[node.to_u64()].kind {
+            .RrbBranch { sizes, children } => {
+                for j in 0..k {
+                    new_cs.push(children[j])
+                    new_sz.push(sizes[j])
+                }
+            }
+            _ => ()
+        }
+        new_cs.push(new_child)
+        if new_cs.len() == 1 {
+            return jolt.vm.heap.alloc_vec_node(mut heap, 0, .Internal { children: move new_cs })
+        }
+        new_sz.push(rel + 1u32)
+        return jolt.vm.heap.alloc_vec_node(mut heap, 0, .RrbBranch { sizes: move new_sz, children: move new_cs })
+    }
+    let k = ((i >> level.to_u32()) & 0x1fu32).to_u64()
+    let cs = rrb_children_copy(heap, node)
+    let new_child = rrb_take_node(mut heap, cs[k], level - 5, i)
+    cs.truncate(k + 1)
+    cs[k] = new_child
+    jolt.vm.heap.alloc_vec_node(mut heap, 0, .Internal { children: move cs })
+}
+
+@overflow(wrap)
+priv fn rrb_drop_node(mut heap: jolt.vm.heap.Heap, node: u32, level: u8, i: u32) -> u32 {
+    if level == 0 {
+        let off = (i & 0x1fu32).to_u64()
+        let items = rrb_leaf_items_copy(heap, node)
+        let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len() - off)
+        for j in off..items.len() { out.push(items[j]) }
+        return jolt.vm.heap.alloc_vec_node(mut heap, 0, .Leaf { items: move out })
+    }
+    if vec_is_rrb_node(heap, node) {
+        let rel = i & ((1u32 << (level.to_u32() + 5u32)) - 1u32)
+        let (k, sub, child_k) = match heap.vec_nodes[node.to_u64()].kind {
+            .RrbBranch { sizes, children } => {
+                let kk = rrb_find_child(sizes, rel)
+                let s = if kk == 0 { rel } else { rel - sizes[kk - 1] }
+                (kk, s, children[kk])
+            }
+            _ => (0u64, 0u32, jolt.vm.value.NO_ID)
+        }
+        let new_child = rrb_drop_node(mut heap, child_k, level - 5, sub)
+        let new_cs: Vec<u32> = []
+        let new_sz: Vec<u32> = []
+        match heap.vec_nodes[node.to_u64()].kind {
+            .RrbBranch { sizes, children } => {
+                for j in k..children.len() {
+                    new_cs.push(if j == k { new_child } else { children[j] })
+                    new_sz.push(sizes[j] - rel)
+                }
+            }
+            _ => ()
+        }
+        if new_cs.len() == 1 {
+            return jolt.vm.heap.alloc_vec_node(mut heap, 0, .Internal { children: move new_cs })
+        }
+        return jolt.vm.heap.alloc_vec_node(mut heap, 0, .RrbBranch { sizes: move new_sz, children: move new_cs })
+    }
+    let k = ((i >> level.to_u32()) & 0x1fu32).to_u64()
+    let old_cs = rrb_children_copy(heap, node)
+    let new_child = rrb_drop_node(mut heap, old_cs[k], level - 5, i)
+    let new_len = old_cs.len() - k
+    let new_cs: Vec<u32> = Vec.with_capacity(new_len)
+    new_cs.push(new_child)
+    for j in (k + 1)..old_cs.len() { new_cs.push(old_cs[j]) }
+    if new_len == 1 {
+        return jolt.vm.heap.alloc_vec_node(mut heap, 0, .Internal { children: move new_cs })
+    }
+    let size0 = rrb_subtree_count(heap, new_child, level - 5)
+    let step = 1u32 << level.to_u32()
+    if size0 == step {
+        return jolt.vm.heap.alloc_vec_node(mut heap, 0, .Internal { children: move new_cs })
+    }
+    let new_sz: Vec<u32> = Vec.with_capacity(new_len)
+    for j in 0..(new_len - 1) {
+        new_sz.push(size0 + j.to_u32() * step)
+    }
+    let last_cnt = rrb_subtree_count(heap, new_cs[new_len - 1], level - 5)
+    new_sz.push(size0 + (new_len - 2).to_u32() * step + last_cnt)
+    jolt.vm.heap.alloc_vec_node(mut heap, 0, .RrbBranch { sizes: move new_sz, children: move new_cs })
+}
+
+priv fn rrb_squash(heap: jolt.vm.heap.Heap, node: u32, level: u8) -> (u32, u8) {
+    let cur = node
+    let lv = level
+    while lv > 0 && rrb_nslots(heap, cur) == 1 {
+        cur = rrb_first_child(heap, cur)
+        lv -= 5
+    }
+    (cur, lv)
+}
+
+priv fn pvec_to_rrb_tree(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> (u32, u8) {
+    let u = v.as_obj_id().to_u64()
+    if heap.objs[u].obj is .SubVec { vec_val, start, end, .. } {
+        let (r, l) = pvec_to_rrb_tree(mut heap, vec_val)
+        let r1 = rrb_take_node(mut heap, r, l, end - 1u32)
+        let r2 = if start > 0u32 { rrb_drop_node(mut heap, r1, l, start) } else { r1 }
+        return rrb_squash(heap, r2, l)
+    }
+    let (count, shift, root) = match heap.objs[u].obj {
+        .Vector { count, shift, root, .. } => (count, shift, root)
+        _ => return (jolt.vm.value.NO_ID, 0u8)
+    }
+    let tail_copy: Vec<jolt.vm.value.JVal> = []
+    match heap.objs[u].obj {
+        .Vector { tail, .. } => Vec.append_copy(mut tail_copy, tail)
+        _ => ()
+    }
+    let tail_len = tail_copy.len().to_u32()
+    let tail_off = count - tail_len
+    if tail_off == 0u32 {
+        let leaf = jolt.vm.heap.alloc_vec_node(mut heap, 0, .Leaf { items: move tail_copy })
+        return (leaf, 0u8)
+    }
+    if tail_len == 0u32 {
+        return (root, shift)
+    }
+    let tail_leaf = jolt.vm.heap.alloc_vec_node(mut heap, 0, .Leaf { items: move tail_copy })
+    rrb_concat_subtree(mut heap, root, shift, tail_leaf, 0u8)
+}
+
+priv fn rrb_classic_tree(heap: jolt.vm.heap.Heap, node: u32, level: u8, cnt: u32) -> bool {
+    if (cnt & 0x1fu32) != 0u32 { return false }
+    let n = node
+    let l = level
+    while l > 0 {
+        if vec_is_rrb_node(heap, n) { return false }
+        n = rrb_last_child(heap, n)
+        l -= 5
+    }
+    true
+}
+
+priv fn rrb_tree_to_pvec(mut heap: jolt.vm.heap.Heap, root: u32, level: u8, cnt: u32, meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if cnt == 0u32 {
+        return coll_with_meta(mut heap, heap.empty_vec_val, meta).ok() ?? heap.empty_vec_val
+    }
+    if level == 0u8 {
+        let items = rrb_leaf_items_copy(heap, root)
+        return jolt.vm.heap.alloc_obj(mut heap, .Vector {
+            count: cnt
+            shift: 5u8
+            root: jolt.vm.value.NO_ID
+            tail: move items
+            meta
+            hash_cache: 0
+            has_hash: false
+        })
+    }
+    if rrb_classic_tree(heap, root, level, cnt) {
+        let last_n = root
+        let l = level
+        while l > 0 {
+            last_n = rrb_last_child(heap, last_n)
+            l -= 5
+        }
+        let new_tail = rrb_leaf_items_copy(heap, last_n)
+        let popped = vec_pop_tail(mut heap, 0, cnt, level, root)
+        let new_root = popped
+        let new_shift = level
+        if new_root != jolt.vm.value.NO_ID && new_shift > 5 && rrb_nslots(heap, new_root) < 2 {
+            new_shift -= 5
+            new_root = if rrb_nslots(heap, new_root) == 0 { jolt.vm.value.NO_ID } else { rrb_first_child(heap, new_root) }
+        }
+        if new_root == jolt.vm.value.NO_ID {
+            new_shift = 5
+        }
+        return jolt.vm.heap.alloc_obj(mut heap, .Vector {
+            count: cnt
+            shift: new_shift
+            root: new_root
+            tail: move new_tail
+            meta
+            hash_cache: 0
+            has_hash: false
+        })
+    }
+    let relaxed = rrb_force_relaxed(mut heap, root, level)
+    jolt.vm.heap.alloc_obj(mut heap, .Vector {
+        count: cnt
+        shift: level
+        root: relaxed
+        tail: []
+        meta
+        hash_cache: 0
+        has_hash: false
+    })
+}
+
+pub fn vec_catvec(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !is_vector_or_subvec(heap, a) || !is_vector_or_subvec(heap, b) {
+        return .Err("ClassCastException: vec_catvec expects vectors")
+    }
+    let ca = vec_count(heap, a)
+    let cb = vec_count(heap, b)
+    let meta = coll_meta(heap, a)
+    if cb == 0u32 {
+        return .Ok(a)
+    }
+    if ca == 0u32 {
+        if heap.objs[b.as_obj_id().to_u64()].obj is .Vector { .. } {
+            return coll_with_meta(mut heap, b, meta)
+        }
+        let (rb, lb) = pvec_to_rrb_tree(mut heap, b)
+        return .Ok(rrb_tree_to_pvec(mut heap, rb, lb, cb, meta))
+    }
+    if ca + cb <= 32u32 {
+        let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity((ca + cb).to_u64())
+        for i in 0..ca { out.push(vec_nth(heap, a, i)?) }
+        for i in 0..cb { out.push(vec_nth(heap, b, i)?) }
+        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Vector {
+            count: ca + cb
+            shift: 5u8
+            root: jolt.vm.value.NO_ID
+            tail: move out
+            meta
+            hash_cache: 0
+            has_hash: false
+        }))
+    }
+    let (ra, la) = pvec_to_rrb_tree(mut heap, a)
+    let (rb, lb) = pvec_to_rrb_tree(mut heap, b)
+    let (root, level) = rrb_concat_subtree(mut heap, ra, la, rb, lb)
+    .Ok(rrb_tree_to_pvec(mut heap, root, level, ca + cb, meta))
+}
+
+pub fn vec_seq_new(mut heap: jolt.vm.heap.Heap, vec_val: jolt.vm.value.JVal, idx: u32, end: u32, rev: bool) -> jolt.vm.value.JVal {
+    if idx >= end {
+        return jolt.vm.value.JVal.nil()
+    }
+    jolt.vm.heap.alloc_obj(mut heap, .VecSeq {
+        vec_val
+        idx
+        end
+        rev
+        meta: jolt.vm.value.JVal.nil()
+    })
+}
+
+pub fn vec_rseq_new(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if !v.is_obj() { return jolt.vm.value.JVal.nil() }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return jolt.vm.value.JVal.nil() }
+    match heap.objs[u].obj {
+        .Vector { count, .. } => vec_seq_new(mut heap, v, 0u32, count, true)
+        .SubVec { vec_val, start, end, .. } => vec_seq_new(mut heap, vec_val, start, end, true)
+        .SortedMap { root, count, .. } => {
+            if count == 0u32 || root == jolt.vm.value.NO_ID { jolt.vm.value.JVal.nil() }
+            else { btree_seq_new(mut heap, root, false, 0u8) }
+        }
+        .SortedSet { smap_val, .. } => {
+            if smap_val.is_obj() {
+                let su = smap_val.as_obj_id().to_u64()
+                if su < heap.objs.len() && heap.objs[su].alive {
+                    if heap.objs[su].obj is .SortedMap { root, count, .. } {
+                        if count > 0u32 && root != jolt.vm.value.NO_ID {
+                            return btree_seq_new(mut heap, root, false, 1u8)
+                        }
+                    }
+                }
+            }
+            jolt.vm.value.JVal.nil()
+        }
+        _ => jolt.vm.value.JVal.nil()
+    }
+}
+
+// Fast O(1) drop for vectors, vector-seqs, ranges, and strings.
+// Returns .Some(result_seq_or_nil) when handled in O(1), or .None to fall back to stepping.
+pub fn coll_drop_fast(mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal, n_drop: i64) -> Option<jolt.vm.value.JVal> {
+    if n_drop <= 0 {
+        return .None
+    }
+    if coll.is_nil() {
+        return .Some(jolt.vm.value.JVal.nil())
+    }
+    if coll.is_string() {
+        let len = jolt.vm.intern.codepoint_len(heap.intern.strings, coll.as_string_id()).to_i64()
+        if n_drop >= len {
+            return .Some(jolt.vm.value.JVal.nil())
+        }
+        return .Some(jolt.vm.heap.alloc_obj(mut heap, .StringSeq { str_val: coll, idx: n_drop.to_u32() }))
+    }
+    if !coll.is_obj() {
+        return .None
+    }
+    let u = coll.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .None
+    }
+    match heap.objs[u].obj {
+        .Vector { count, .. } => {
+            if n_drop >= count.to_i64() { return .Some(jolt.vm.value.JVal.nil()) }
+            .Some(vec_seq_new(mut heap, coll, n_drop.to_u32(), count, false))
+        }
+        .SubVec { vec_val, start, end, .. } => {
+            let len = if end > start { (end - start).to_i64() } else { 0i64 }
+            if n_drop >= len { return .Some(jolt.vm.value.JVal.nil()) }
+            .Some(vec_seq_new(mut heap, vec_val, start + n_drop.to_u32(), end, false))
+        }
+        .VecSeq { vec_val, idx, end, rev, .. } => {
+            let len = if end > idx { (end - idx).to_i64() } else { 0i64 }
+            if n_drop >= len { return .Some(jolt.vm.value.JVal.nil()) }
+            if rev {
+                .Some(vec_seq_new(mut heap, vec_val, idx, end - n_drop.to_u32(), true))
+            } else {
+                .Some(vec_seq_new(mut heap, vec_val, idx + n_drop.to_u32(), end, false))
+            }
+        }
+        .StringSeq { str_val, idx } => {
+            if !str_val.is_string() { return .Some(jolt.vm.value.JVal.nil()) }
+            let len = jolt.vm.intern.codepoint_len(heap.intern.strings, str_val.as_string_id()).to_i64()
+            let next_i = idx.to_i64() + n_drop
+            if next_i >= len { return .Some(jolt.vm.value.JVal.nil()) }
+            .Some(jolt.vm.heap.alloc_obj(mut heap, .StringSeq { str_val, idx: next_i.to_u32() }))
+        }
+        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
+            if is_long {
+                let cnt = range_long_count(cur_i64, end_i64, step_i64)
+                if n_drop.to_u64() >= cnt { return .Some(jolt.vm.value.JVal.nil()) }
+                let next_cur = cur_i64.wrapping_add(n_drop.wrapping_mul(step_i64))
+                let next_start = make_long(mut heap, next_cur)
+                return .Some(jolt.vm.heap.alloc_obj(mut heap, .Range {
+                    start: next_start
+                    end
+                    step
+                    is_long: true
+                    cur_i64: next_cur
+                    end_i64
+                    step_i64
+                    meta: jolt.vm.value.JVal.nil()
+                }))
+            }
+            if end.is_nil() {
+                if as_i64_exact(heap, start) is .Some(s0) {
+                    if as_i64_exact(heap, step) is .Some(st0) {
+                        // Guard against i64 overflow; fall back if overflowing
+                        let prod = n_drop.to_f64() * st0.to_f64()
+                        if prod > -4_000_000_000_000_000_000.0 && prod < 4_000_000_000_000_000_000.0 {
+                            let next_s = s0 + n_drop * st0
+                            let ns_v = make_long(mut heap, next_s)
+                            return .Some(jolt.vm.heap.alloc_obj(mut heap, .Range {
+                                start: ns_v
+                                end
+                                step
+                                is_long: false
+                                cur_i64: 0
+                                end_i64: 0
+                                step_i64: 0
+                                meta: jolt.vm.value.JVal.nil()
+                            }))
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
 }
 
 pub fn vec_empty(heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
@@ -4291,7 +5244,7 @@ pub fn vec_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Resu
             if idx >= count {
                 return .Err("IndexOutOfBoundsException")
             }
-            let off = vec_tail_off(count)
+            let off = count - tail.len().to_u32()
             if idx >= off {
                 return .Ok(tail[(idx - off).to_u64()])
             }
@@ -4310,7 +5263,7 @@ pub fn vec_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Resu
             if idx >= count {
                 return .Err("IndexOutOfBoundsException")
             }
-            let off = vec_tail_off(count)
+            let off = count - tail.len().to_u32()
             if idx >= off {
                 return .Ok(tail[(idx - off).to_u64()])
             }
@@ -4346,17 +5299,16 @@ pub fn vec_conj(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: jolt.v
     if heap.objs[u].obj is .SubVec { meta, .. } {
         return subvec_conj_with_meta(mut heap, v, item, meta)
     }
-    let (count, shift, root, meta) = match heap.objs[u].obj {
-        .Vector { count, shift, root, meta, .. } => (count, shift, root, meta)
+    let (count, shift, root, meta, tail_len) = match heap.objs[u].obj {
+        .Vector { count, shift, root, tail, meta, .. } => (count, shift, root, meta, tail.len())
         _ => return .Err("not a vector")
     }
-    let tail_len = (count - vec_tail_off(count)).to_u64()
     let new_tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity(if tail_len < 32u64 { tail_len + 1u64 } else { tail_len })
     match heap.objs[u].obj {
         .Vector { tail, .. } => Vec.append_copy(mut new_tail, tail)
         _ => ()
     }
-    if count - vec_tail_off(count) < 32u32 {
+    if tail_len < 32u64 {
         new_tail.push(item)
         return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Vector {
             count: count + 1u32
@@ -4373,6 +5325,16 @@ pub fn vec_conj(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: jolt.v
     let new_root = if root == jolt.vm.value.NO_ID {
         let kids: Vec<u32> = [tail_node]
         jolt.vm.heap.alloc_vec_node(mut heap, 0, .Internal { children: move kids })
+    } else if vec_is_rrb_node(heap, root) {
+        let pushed = rrb_push_leaf(mut heap, 0, root, shift, tail_node)
+        if pushed != jolt.vm.value.NO_ID {
+            pushed
+        } else {
+            let path = new_vec_path(mut heap, 0, shift, tail_node)
+            new_shift = shift + 5
+            let kids: Vec<u32> = [root, path]
+            rrb_mk_node(mut heap, 0, move kids, new_shift)
+        }
     } else if ((count >> 5u32) > (1u32 << shift.to_u32())) {
         let path = new_vec_path(mut heap, 0, shift, tail_node)
         new_shift = shift + 5
@@ -4412,8 +5374,8 @@ pub fn vec_assoc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32, v
         let updated = vec_assoc(mut heap, vec_val, start + idx, val)?
         return .Ok(jolt.vm.heap.alloc_obj(mut heap, .SubVec { vec_val: updated, start, end, meta }))
     }
-    let (count, shift, root, meta) = match heap.objs[u].obj {
-        .Vector { count, shift, root, meta, .. } => (count, shift, root, meta)
+    let (count, shift, root, meta, tail_len) = match heap.objs[u].obj {
+        .Vector { count, shift, root, tail, meta, .. } => (count, shift, root, meta, tail.len())
         _ => return .Err("not a vector")
     }
     if idx == count {
@@ -4422,7 +5384,7 @@ pub fn vec_assoc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32, v
     if idx > count {
         return .Err("IndexOutOfBoundsException")
     }
-    let off = vec_tail_off(count)
+    let off = count - tail_len.to_u32()
     if idx >= off {
         let new_tail: Vec<jolt.vm.value.JVal> = []
         match heap.objs[u].obj {
@@ -4471,8 +5433,8 @@ pub fn vec_pop(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jol
         }
         return .Ok(jolt.vm.heap.alloc_obj(mut heap, .SubVec { vec_val, start, end: end - 1u32, meta }))
     }
-    let (count, shift, root, meta) = match heap.objs[u].obj {
-        .Vector { count, shift, root, meta, .. } => (count, shift, root, meta)
+    let (count, shift, root, meta, tail_len) = match heap.objs[u].obj {
+        .Vector { count, shift, root, tail, meta, .. } => (count, shift, root, meta, tail.len())
         _ => return .Err("not a vector")
     }
     if count == 0 {
@@ -4481,8 +5443,8 @@ pub fn vec_pop(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jol
     if count == 1 {
         return coll_with_meta(mut heap, heap.empty_vec_val, meta)
     }
-    if count - vec_tail_off(count) > 1u32 {
-        let new_tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity((count - vec_tail_off(count)).to_u64())
+    if tail_len > 1u64 {
+        let new_tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity(tail_len)
         match heap.objs[u].obj {
             .Vector { tail, .. } => Vec.append_copy(mut new_tail, tail)
             _ => ()
@@ -4492,6 +5454,53 @@ pub fn vec_pop(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jol
             count: count - 1u32
             shift
             root
+            tail: move new_tail
+            meta
+            hash_cache: 0
+            has_hash: false
+        }))
+    }
+    if vec_is_rrb_node(heap, root) || tail_len == 0u64 {
+        let (popped_root, popped_leaf) = rrb_pop_last_leaf(mut heap, 0, root, shift)
+        let new_tail = if popped_leaf != jolt.vm.value.NO_ID {
+            rrb_leaf_items_copy(heap, popped_leaf)
+        } else {
+            []
+        }
+        if tail_len == 0u64 && !new_tail.is_empty() {
+            new_tail.truncate(new_tail.len() - 1)
+        }
+        let new_root = popped_root
+        let new_shift = shift
+        if new_root != jolt.vm.value.NO_ID {
+            let (sq_root, sq_shift) = rrb_squash(heap, new_root, new_shift)
+            if sq_shift == 0u8 {
+                let leaf_items = rrb_leaf_items_copy(heap, sq_root)
+                if new_tail.is_empty() {
+                    return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Vector {
+                        count: count - 1u32
+                        shift: 5u8
+                        root: jolt.vm.value.NO_ID
+                        tail: move leaf_items
+                        meta
+                        hash_cache: 0
+                        has_hash: false
+                    }))
+                }
+                let kids: Vec<u32> = [sq_root]
+                new_root = rrb_mk_node(mut heap, 0, move kids, 5u8)
+                new_shift = 5u8
+            } else {
+                new_root = rrb_force_relaxed(mut heap, sq_root, sq_shift)
+                new_shift = sq_shift
+            }
+        } else {
+            new_shift = 5u8
+        }
+        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Vector {
+            count: count - 1u32
+            shift: new_shift
+            root: new_root
             tail: move new_tail
             meta
             hash_cache: 0
@@ -4643,14 +5652,14 @@ pub fn tvec_conj(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, item: jolt
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .Err("not a transient vector")
     }
-    let (edit_id, count, shift, root, persisted) = match heap.objs[u].obj {
-        .TransientVector { edit_id, count, shift, root, persisted, .. } => (edit_id, count, shift, root, persisted)
+    let (edit_id, count, shift, root, persisted, tail_len) = match heap.objs[u].obj {
+        .TransientVector { edit_id, count, shift, root, tail, persisted, .. } => (edit_id, count, shift, root, persisted, tail.len())
         _ => return .Err("not a transient vector")
     }
     if persisted {
         return .Err("Transient used after persistent! call")
     }
-    if count - vec_tail_off(count) < 32u32 {
+    if tail_len < 32u64 {
         tvec_push_tail_inplace(mut heap, u, item, count + 1u32)
         return .Ok(tv)
     }
@@ -4664,6 +5673,16 @@ pub fn tvec_conj(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, item: jolt
     let new_root = if root == jolt.vm.value.NO_ID {
         let kids: Vec<u32> = [tail_node]
         jolt.vm.heap.alloc_vec_node(mut heap, edit_id, .Internal { children: move kids })
+    } else if vec_is_rrb_node(heap, root) {
+        let pushed = rrb_push_leaf(mut heap, edit_id, root, shift, tail_node)
+        if pushed != jolt.vm.value.NO_ID {
+            pushed
+        } else {
+            let path = new_vec_path(mut heap, edit_id, shift, tail_node)
+            new_shift = shift + 5
+            let kids: Vec<u32> = [root, path]
+            rrb_mk_node(mut heap, edit_id, move kids, new_shift)
+        }
     } else if ((count >> 5u32) > (1u32 << shift.to_u32())) {
         let path = new_vec_path(mut heap, edit_id, shift, tail_node)
         new_shift = shift + 5
@@ -4692,8 +5711,8 @@ pub fn tvec_assoc(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, idx: u32,
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .Err("not a transient vector")
     }
-    let (edit_id, count, shift, root, persisted) = match heap.objs[u].obj {
-        .TransientVector { edit_id, count, shift, root, persisted, .. } => (edit_id, count, shift, root, persisted)
+    let (edit_id, count, shift, root, persisted, tail_len) = match heap.objs[u].obj {
+        .TransientVector { edit_id, count, shift, root, tail, persisted, .. } => (edit_id, count, shift, root, persisted, tail.len())
         _ => return .Err("not a transient vector")
     }
     if persisted {
@@ -4705,7 +5724,7 @@ pub fn tvec_assoc(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, idx: u32,
     if idx > count {
         return .Err("IndexOutOfBoundsException")
     }
-    let off = vec_tail_off(count)
+    let off = count - tail_len.to_u32()
     if idx >= off {
         tvec_set_tail_item(mut heap, u, (idx - off).to_u64(), val)
         return .Ok(tv)
@@ -4723,8 +5742,8 @@ pub fn tvec_pop(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal) -> Result<j
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .Err("not a transient vector")
     }
-    let (edit_id, count, shift, root, persisted) = match heap.objs[u].obj {
-        .TransientVector { edit_id, count, shift, root, persisted, .. } => (edit_id, count, shift, root, persisted)
+    let (edit_id, count, shift, root, persisted, tail_len) = match heap.objs[u].obj {
+        .TransientVector { edit_id, count, shift, root, tail, persisted, .. } => (edit_id, count, shift, root, persisted, tail.len())
         _ => return .Err("not a transient vector")
     }
     if persisted {
@@ -4744,8 +5763,55 @@ pub fn tvec_pop(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal) -> Result<j
         }
         return .Ok(tv)
     }
-    if count - vec_tail_off(count) > 1u32 {
+    if tail_len > 1u64 {
         tvec_pop_tail_inplace(mut heap, u, count - 1u32)
+        return .Ok(tv)
+    }
+    if vec_is_rrb_node(heap, root) || tail_len == 0u64 {
+        let (popped_root, popped_leaf) = rrb_pop_last_leaf(mut heap, edit_id, root, shift)
+        let new_tail = if popped_leaf != jolt.vm.value.NO_ID {
+            rrb_leaf_items_copy(heap, popped_leaf)
+        } else {
+            []
+        }
+        if tail_len == 0u64 && !new_tail.is_empty() {
+            new_tail.truncate(new_tail.len() - 1)
+        }
+        let new_root = popped_root
+        let new_shift = shift
+        if new_root != jolt.vm.value.NO_ID {
+            let (sq_root, sq_shift) = rrb_squash(heap, new_root, new_shift)
+            if sq_shift == 0u8 {
+                let leaf_items = rrb_leaf_items_copy(heap, sq_root)
+                if new_tail.is_empty() {
+                    heap.objs[u].obj = .TransientVector {
+                        edit_id
+                        count: count - 1u32
+                        shift: 5u8
+                        root: jolt.vm.value.NO_ID
+                        tail: move leaf_items
+                        persisted: false
+                    }
+                    return .Ok(tv)
+                }
+                let kids: Vec<u32> = [sq_root]
+                new_root = rrb_mk_node(mut heap, edit_id, move kids, 5u8)
+                new_shift = 5u8
+            } else {
+                new_root = rrb_force_relaxed(mut heap, sq_root, sq_shift)
+                new_shift = sq_shift
+            }
+        } else {
+            new_shift = 5u8
+        }
+        heap.objs[u].obj = .TransientVector {
+            edit_id
+            count: count - 1u32
+            shift: new_shift
+            root: new_root
+            tail: move new_tail
+            persisted: false
+        }
         return .Ok(tv)
     }
     let new_tail = vec_leaf_copy(heap, root, shift, count - 2u32)
@@ -5361,12 +6427,12 @@ pub fn map_count(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> u32 {
         .ArrayMap { keys, .. } => keys.len().to_u32()
         .HashMap { count, .. } => count
         .TransientMap { count, persisted, .. } => if persisted { 0u32 } else { count }
-        .SortedMap { entries, .. } => entries.len().to_u32()
+        .SortedMap { count, .. } => count
         _ => 0
     }
 }
 
-priv fn map_get_opt(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+pub fn map_get_opt(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
     if !m.is_obj() {
         return .None
     }
@@ -5400,12 +6466,14 @@ priv fn map_get_opt(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm
             let h = hamt_key_hash(heap, key)
             hamt_lookup(heap, root, 0u32, h, key)
         }
-        .SortedMap { entries, .. } => {
+        .SortedMap { comparator, root, .. } => {
+            if comparator.is_nil() {
+                return btree_get_natural(heap, root, key)
+            }
+            let entries = btree_collect_entries(heap, root)
             for pair in entries {
-                if compare_vals(heap, pair.0, key) is .Ok(c) {
-                    if c == 0 {
-                        return .Some(pair.1)
-                    }
+                if key_matches(heap, pair.0, key) {
+                    return .Some(pair.1)
                 }
             }
             .None
@@ -5457,7 +6525,8 @@ pub fn map_entries_raw(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> Vec<(j
             }
             hamt_collect_entries(heap, root, mut out)
         }
-        .SortedMap { entries, .. } => {
+        .SortedMap { root, .. } => {
+            let entries = btree_collect_entries(heap, root)
             for pair in entries {
                 out.push((pair.0, pair.1))
             }
@@ -5619,32 +6688,20 @@ pub fn map_assoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.v
             has_hash: false
         }))
     }
-    if heap.objs[u].obj is .SortedMap { comparator, meta, .. } {
-        let old_entries = map_entries_raw(heap, m)
-        let new_entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
-        let inserted = false
-        for pair in old_entries {
-            if !inserted {
-                let c = compare_vals(heap, key, pair.0)?
-                if c == 0 {
-                    if identical(pair.1, val) {
-                        return .Ok(m)
-                    }
-                    new_entries.push((pair.0, val))
-                    inserted = true
-                    continue
-                }
-                if c < 0 {
-                    new_entries.push((key, val))
-                    inserted = true
-                }
-            }
-            new_entries.push(pair)
+    if heap.objs[u].obj is .SortedMap { comparator, root, count, meta, .. } {
+        let (new_root, added, changed) = btree_assoc_natural(mut heap, root, key, val)?
+        if !changed {
+            return .Ok(m)
         }
-        if !inserted {
-            new_entries.push((key, val))
-        }
-        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedMap { comparator, entries: move new_entries, meta }))
+        let next_cnt = if added { count + 1u32 } else { count }
+        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedMap {
+            comparator
+            root: new_root
+            count: next_cnt
+            meta
+            hash_cache: 0
+            has_hash: false
+        }))
     }
     .Err("not a map")
 }
@@ -5734,25 +6791,19 @@ pub fn map_dissoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.
             has_hash: false
         }))
     }
-    if heap.objs[u].obj is .SortedMap { comparator, meta, .. } {
-        let old_entries = map_entries_raw(heap, m)
-        let new_entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
-        let removed = false
-        for pair in old_entries {
-            if !removed {
-                if compare_vals(heap, pair.0, key) is .Ok(c) {
-                    if c == 0 {
-                        removed = true
-                        continue
-                    }
-                }
-            }
-            new_entries.push(pair)
-        }
+    if heap.objs[u].obj is .SortedMap { comparator, root, count, meta, .. } {
+        let (new_root, removed) = btree_dissoc_natural(mut heap, root, key)?
         if !removed {
             return .Ok(m)
         }
-        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedMap { comparator, entries: move new_entries, meta }))
+        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedMap {
+            comparator
+            root: new_root
+            count: count - 1u32
+            meta
+            hash_cache: 0
+            has_hash: false
+        }))
     }
     .Err("not a map")
 }
@@ -5928,17 +6979,920 @@ pub fn tmap_persistent(mut heap: jolt.vm.heap.Heap, tm: jolt.vm.value.JVal) -> R
     }))
 }
 
+// ============================================================================
+// Persistent B+tree (BT_LEAF_MAX = 16, BT_INNER_MAX = 32; host/chez/host-table.ss)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum BTreeAddResult {
+    Single(u32)
+    Split { left: u32, right: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum BTreeInsResult {
+    Unchanged
+    Updated(u32)
+    Inserted(u32)
+    Split { left: u32, right: u32 }
+}
+
+pub fn btree_node_is_leaf(heap: jolt.vm.heap.Heap, nid: u32) -> bool {
+    heap.btree_nodes[nid.to_u64()].kind is .Leaf { .. }
+}
+
+pub fn btree_node_size(heap: jolt.vm.heap.Heap, nid: u32) -> u64 {
+    match heap.btree_nodes[nid.to_u64()].kind {
+        .Leaf { keys, .. } => keys.len()
+        .Inner { children, .. } => children.len()
+        .Free => 0
+    }
+}
+
+pub fn btree_node_cap(heap: jolt.vm.heap.Heap, nid: u32) -> u64 {
+    if btree_node_is_leaf(heap, nid) { jolt.vm.heap.BT_LEAF_MAX } else { jolt.vm.heap.BT_INNER_MAX }
+}
+
+pub fn btree_node_floor(heap: jolt.vm.heap.Heap, nid: u32) -> u64 {
+    btree_node_cap(heap, nid) >> 1
+}
+
+pub fn btree_node_key(heap: jolt.vm.heap.Heap, nid: u32, idx: u64) -> jolt.vm.value.JVal {
+    match heap.btree_nodes[nid.to_u64()].kind {
+        .Leaf { keys, .. } => keys[idx]
+        .Inner { max_keys, .. } => max_keys[idx]
+        .Free => jolt.vm.value.JVal.nil()
+    }
+}
+
+pub fn btree_node_val(heap: jolt.vm.heap.Heap, nid: u32, idx: u64) -> jolt.vm.value.JVal {
+    match heap.btree_nodes[nid.to_u64()].kind {
+        .Leaf { vals, .. } => vals[idx]
+        _ => jolt.vm.value.JVal.nil()
+    }
+}
+
+pub fn btree_node_child(heap: jolt.vm.heap.Heap, nid: u32, idx: u64) -> u32 {
+    match heap.btree_nodes[nid.to_u64()].kind {
+        .Inner { children, .. } => children[idx]
+        _ => jolt.vm.value.NO_ID
+    }
+}
+
+pub fn btree_max_key(heap: jolt.vm.heap.Heap, nid: u32) -> jolt.vm.value.JVal {
+    let sz = btree_node_size(heap, nid)
+    btree_node_key(heap, nid, sz - 1)
+}
+
+pub fn btree_first_leaf(heap: jolt.vm.heap.Heap, nid: u32) -> u32 {
+    let cur = nid
+    while !btree_node_is_leaf(heap, cur) {
+        cur = btree_node_child(heap, cur, 0)
+    }
+    cur
+}
+
+pub fn btree_last_leaf(heap: jolt.vm.heap.Heap, nid: u32) -> u32 {
+    let cur = nid
+    while !btree_node_is_leaf(heap, cur) {
+        let sz = btree_node_size(heap, cur)
+        cur = btree_node_child(heap, cur, sz - 1)
+    }
+    cur
+}
+
+pub fn btree_min_entry(heap: jolt.vm.heap.Heap, root: u32) -> Option<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
+    if root == jolt.vm.value.NO_ID { return .None }
+    let leaf = btree_first_leaf(heap, root)
+    if btree_node_size(heap, leaf) == 0 { return .None }
+    .Some((btree_node_key(heap, leaf, 0), btree_node_val(heap, leaf, 0)))
+}
+
+pub fn btree_max_entry(heap: jolt.vm.heap.Heap, root: u32) -> Option<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
+    if root == jolt.vm.value.NO_ID { return .None }
+    let leaf = btree_last_leaf(heap, root)
+    let sz = btree_node_size(heap, leaf)
+    if sz == 0 { return .None }
+    .Some((btree_node_key(heap, leaf, sz - 1), btree_node_val(heap, leaf, sz - 1)))
+}
+
+pub fn btree_child_edge(edge: u8, i: u64, sz: u64) -> u8 {
+    let l: u8 = if i == 0 { edge & 1u8 } else { 0u8 }
+    let r: u8 = if i + 1 == sz { edge & 2u8 } else { 0u8 }
+    l | r
+}
+
+pub fn btree_leaf_replace(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64, val: jolt.vm.value.JVal) -> u32 {
+    let ks: Vec<jolt.vm.value.JVal> = []
+    let vs: Vec<jolt.vm.value.JVal> = []
+    match heap.btree_nodes[nid.to_u64()].kind {
+        .Leaf { keys, vals } => {
+            Vec.append_copy(mut ks, keys)
+            Vec.append_copy(mut vs, vals)
+        }
+        _ => ()
+    }
+    vs[idx] = val
+    jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs })
+}
+
+pub fn btree_inner_replace(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64, max_k: jolt.vm.value.JVal, child: u32) -> u32 {
+    let mks: Vec<jolt.vm.value.JVal> = []
+    let cs: Vec<u32> = []
+    match heap.btree_nodes[nid.to_u64()].kind {
+        .Inner { max_keys, children } => {
+            Vec.append_copy(mut mks, max_keys)
+            Vec.append_copy(mut cs, children)
+        }
+        _ => ()
+    }
+    mks[idx] = max_k
+    cs[idx] = child
+    jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs })
+}
+
+pub fn btree_leaf_add(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64, k: jolt.vm.value.JVal, v: jolt.vm.value.JVal, added: i64, edge: u8) -> BTreeAddResult {
+    let sz = btree_node_size(heap, nid)
+    let cap = jolt.vm.heap.BT_LEAF_MAX
+    if sz < cap {
+        let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1)
+        let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1)
+        match heap.btree_nodes[nid.to_u64()].kind {
+            .Leaf { keys, vals } => {
+                for j in 0..idx { ks.push(keys[j]); vs.push(vals[j]) }
+                ks.push(k); vs.push(v)
+                for j in idx..sz { ks.push(keys[j]); vs.push(vals[j]) }
+            }
+            _ => ()
+        }
+        return .Single(jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs }))
+    }
+    let at: u64 = if (edge & 2u8) != 0u8 && added == sz.to_i64() {
+        cap
+    } else if (edge & 1u8) != 0u8 && added == 0i64 {
+        1u64
+    } else {
+        (sz + 1) >> 1
+    }
+    let lk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(at)
+    let lv: Vec<jolt.vm.value.JVal> = Vec.with_capacity(at)
+    let rk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1 - at)
+    let rv: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1 - at)
+    match heap.btree_nodes[nid.to_u64()].kind {
+        .Leaf { keys, vals } => {
+            if idx < at {
+                for j in 0..idx { lk.push(keys[j]); lv.push(vals[j]) }
+                lk.push(k); lv.push(v)
+                for j in idx..(at - 1) { lk.push(keys[j]); lv.push(vals[j]) }
+                for j in (at - 1)..sz { rk.push(keys[j]); rv.push(vals[j]) }
+            } else {
+                for j in 0..at { lk.push(keys[j]); lv.push(vals[j]) }
+                for j in at..idx { rk.push(keys[j]); rv.push(vals[j]) }
+                rk.push(k); rv.push(v)
+                for j in idx..sz { rk.push(keys[j]); rv.push(vals[j]) }
+            }
+        }
+        _ => ()
+    }
+    let left = jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move lk, vals: move lv })
+    let right = jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move rk, vals: move rv })
+    .Split { left, right }
+}
+
+pub fn btree_inner_add(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64, mk: jolt.vm.value.JVal, ch: u32, added: i64, edge: u8) -> BTreeAddResult {
+    let sz = btree_node_size(heap, nid)
+    let cap = jolt.vm.heap.BT_INNER_MAX
+    if sz < cap {
+        let mks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1)
+        let cs: Vec<u32> = Vec.with_capacity(sz + 1)
+        match heap.btree_nodes[nid.to_u64()].kind {
+            .Inner { max_keys, children } => {
+                for j in 0..idx { mks.push(max_keys[j]); cs.push(children[j]) }
+                mks.push(mk); cs.push(ch)
+                for j in idx..sz { mks.push(max_keys[j]); cs.push(children[j]) }
+            }
+            _ => ()
+        }
+        return .Single(jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs }))
+    }
+    let at: u64 = if (edge & 2u8) != 0u8 && added == sz.to_i64() {
+        cap
+    } else if (edge & 1u8) != 0u8 && added == 0i64 {
+        1u64
+    } else {
+        (sz + 1) >> 1
+    }
+    let lmk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(at)
+    let lc: Vec<u32> = Vec.with_capacity(at)
+    let rmk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1 - at)
+    let rc: Vec<u32> = Vec.with_capacity(sz + 1 - at)
+    match heap.btree_nodes[nid.to_u64()].kind {
+        .Inner { max_keys, children } => {
+            if idx < at {
+                for j in 0..idx { lmk.push(max_keys[j]); lc.push(children[j]) }
+                lmk.push(mk); lc.push(ch)
+                for j in idx..(at - 1) { lmk.push(max_keys[j]); lc.push(children[j]) }
+                for j in (at - 1)..sz { rmk.push(max_keys[j]); rc.push(children[j]) }
+            } else {
+                for j in 0..at { lmk.push(max_keys[j]); lc.push(children[j]) }
+                for j in at..idx { rmk.push(max_keys[j]); rc.push(children[j]) }
+                rmk.push(mk); rc.push(ch)
+                for j in idx..sz { rmk.push(max_keys[j]); rc.push(children[j]) }
+            }
+        }
+        _ => ()
+    }
+    let left = jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move lmk, children: move lc })
+    let right = jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move rmk, children: move rc })
+    .Split { left, right }
+}
+
+pub fn btree_leaf_remove_at(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64) -> u32 {
+    let sz = btree_node_size(heap, nid)
+    let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(if sz > 0 { sz - 1 } else { 0 })
+    let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(if sz > 0 { sz - 1 } else { 0 })
+    match heap.btree_nodes[nid.to_u64()].kind {
+        .Leaf { keys, vals } => {
+            for j in 0..sz {
+                if j != idx { ks.push(keys[j]); vs.push(vals[j]) }
+            }
+        }
+        _ => ()
+    }
+    jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs })
+}
+
+priv fn btree_inner_remove_at(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64) -> u32 {
+    let sz = btree_node_size(heap, nid)
+    let mks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(if sz > 0 { sz - 1 } else { 0 })
+    let cs: Vec<u32> = Vec.with_capacity(if sz > 0 { sz - 1 } else { 0 })
+    match heap.btree_nodes[nid.to_u64()].kind {
+        .Inner { max_keys, children } => {
+            for j in 0..sz {
+                if j != idx { mks.push(max_keys[j]); cs.push(children[j]) }
+            }
+        }
+        _ => ()
+    }
+    jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs })
+}
+
+priv fn btree_concat_nodes(mut heap: jolt.vm.heap.Heap, a: u32, b: u32) -> u32 {
+    if btree_node_is_leaf(heap, a) {
+        let ks: Vec<jolt.vm.value.JVal> = []
+        let vs: Vec<jolt.vm.value.JVal> = []
+        match heap.btree_nodes[a.to_u64()].kind {
+            .Leaf { keys, vals } => { Vec.append_copy(mut ks, keys); Vec.append_copy(mut vs, vals) }
+            _ => ()
+        }
+        match heap.btree_nodes[b.to_u64()].kind {
+            .Leaf { keys, vals } => { Vec.append_copy(mut ks, keys); Vec.append_copy(mut vs, vals) }
+            _ => ()
+        }
+        return jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs })
+    }
+    let mks: Vec<jolt.vm.value.JVal> = []
+    let cs: Vec<u32> = []
+    match heap.btree_nodes[a.to_u64()].kind {
+        .Inner { max_keys, children } => { Vec.append_copy(mut mks, max_keys); Vec.append_copy(mut cs, children) }
+        _ => ()
+    }
+    match heap.btree_nodes[b.to_u64()].kind {
+        .Inner { max_keys, children } => { Vec.append_copy(mut mks, max_keys); Vec.append_copy(mut cs, children) }
+        _ => ()
+    }
+    jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs })
+}
+
+priv fn btree_slice_node(mut heap: jolt.vm.heap.Heap, nid: u32, s: u64, e: u64) -> u32 {
+    if btree_node_is_leaf(heap, nid) {
+        let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(e - s)
+        let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(e - s)
+        match heap.btree_nodes[nid.to_u64()].kind {
+            .Leaf { keys, vals } => {
+                for j in s..e { ks.push(keys[j]); vs.push(vals[j]) }
+            }
+            _ => ()
+        }
+        return jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs })
+    }
+    let mks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(e - s)
+    let cs: Vec<u32> = Vec.with_capacity(e - s)
+    match heap.btree_nodes[nid.to_u64()].kind {
+        .Inner { max_keys, children } => {
+            for j in s..e { mks.push(max_keys[j]); cs.push(children[j]) }
+        }
+        _ => ()
+    }
+    jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs })
+}
+
+pub fn btree_mend(mut heap: jolt.vm.heap.Heap, n: u32, i: u64, c: u32) -> u32 {
+    let cs = btree_node_size(heap, c)
+    let sz = btree_node_size(heap, n)
+    if cs == 0 {
+        return btree_inner_remove_at(mut heap, n, i)
+    }
+    if cs >= btree_node_floor(heap, c) || sz == 1 {
+        let mk = btree_max_key(heap, c)
+        return btree_inner_replace(mut heap, n, i, mk, c)
+    }
+    let lo = if i > 0 { i - 1 } else { i }
+    let a = if lo == i { c } else { btree_node_child(heap, n, lo) }
+    let b = if lo == i { btree_node_child(heap, n, i + 1) } else { c }
+    let tot = btree_node_size(heap, a) + btree_node_size(heap, b)
+    if tot <= btree_node_cap(heap, c) {
+        let m = btree_concat_nodes(mut heap, a, b)
+        let mk = btree_max_key(heap, m)
+        let n_rem = btree_inner_remove_at(mut heap, n, lo + 1)
+        return btree_inner_replace(mut heap, n_rem, lo, mk, m)
+    }
+    let h = tot >> 1
+    let all = btree_concat_nodes(mut heap, a, b)
+    let a2 = btree_slice_node(mut heap, all, 0, h)
+    let b2 = btree_slice_node(mut heap, all, h, tot)
+    let mka = btree_max_key(heap, a2)
+    let mkb = btree_max_key(heap, b2)
+    let mks: Vec<jolt.vm.value.JVal> = []
+    let kids: Vec<u32> = []
+    match heap.btree_nodes[n.to_u64()].kind {
+        .Inner { max_keys, children } => {
+            Vec.append_copy(mut mks, max_keys)
+            Vec.append_copy(mut kids, children)
+        }
+        _ => ()
+    }
+    mks[lo] = mka; kids[lo] = a2
+    mks[lo + 1] = mkb; kids[lo + 1] = b2
+    jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move kids })
+}
+
+pub fn btree_trim(heap: jolt.vm.heap.Heap, root: u32) -> u32 {
+    let cur = root
+    while cur != jolt.vm.value.NO_ID {
+        let sz = btree_node_size(heap, cur)
+        if sz == 0 {
+            return jolt.vm.value.NO_ID
+        }
+        if !btree_node_is_leaf(heap, cur) && sz == 1 {
+            cur = btree_node_child(heap, cur, 0)
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+pub fn btree_ins_last(mut heap: jolt.vm.heap.Heap, nid: u32, val: jolt.vm.value.JVal) -> Option<u32> {
+    let sz = btree_node_size(heap, nid)
+    let i = sz - 1
+    if btree_node_is_leaf(heap, nid) {
+        if identical(val, btree_node_val(heap, nid, i)) {
+            return .None
+        }
+        return .Some(btree_leaf_replace(mut heap, nid, i, val))
+    }
+    let ch = btree_node_child(heap, nid, i)
+    match btree_ins_last(mut heap, ch, val) {
+        .Some(nc) => .Some(btree_inner_replace(mut heap, nid, i, btree_node_key(heap, nid, i), nc))
+        .None => .None
+    }
+}
+
+pub fn btree_del_last(mut heap: jolt.vm.heap.Heap, nid: u32) -> u32 {
+    let i = btree_node_size(heap, nid) - 1
+    if btree_node_is_leaf(heap, nid) {
+        return btree_leaf_remove_at(mut heap, nid, i)
+    }
+    let nc = btree_del_last(mut heap, btree_node_child(heap, nid, i))
+    btree_mend(mut heap, nid, i, nc)
+}
+
+priv fn btree_search_natural(heap: jolt.vm.heap.Heap, nid: u32, key: jolt.vm.value.JVal) -> Result<(bool, u64), str> {
+    let lo: u64 = 0
+    let hi = btree_node_size(heap, nid)
+    if key.is_fixnum() {
+        let kf = key.as_fixnum()
+        while lo < hi {
+            let m = (lo + hi) >> 1
+            let x = btree_node_key(heap, nid, m)
+            if x.is_fixnum() {
+                let xf = x.as_fixnum()
+                if kf > xf { lo = m + 1 }
+                else if kf < xf { hi = m }
+                else { return .Ok((true, m)) }
+            } else {
+                let c = compare_vals(heap, key, x)?
+                if c > 0 { lo = m + 1 }
+                else if c < 0 { hi = m }
+                else { return .Ok((true, m)) }
+            }
+        }
+        return .Ok((false, lo))
+    }
+    while lo < hi {
+        let m = (lo + hi) >> 1
+        let x = btree_node_key(heap, nid, m)
+        let c = compare_vals(heap, key, x)?
+        if c > 0 { lo = m + 1 }
+        else if c < 0 { hi = m }
+        else { return .Ok((true, m)) }
+    }
+    .Ok((false, lo))
+}
+
+priv fn btree_locate_natural(heap: jolt.vm.heap.Heap, root: u32, key: jolt.vm.value.JVal) -> Result<Option<(u32, u64)>, str> {
+    if root == jolt.vm.value.NO_ID {
+        return .Ok(.None)
+    }
+    let cur = root
+    loop {
+        let (hit, j) = btree_search_natural(heap, cur, key)?
+        if btree_node_is_leaf(heap, cur) {
+            return if hit { .Ok(.Some((cur, j))) } else { .Ok(.None) }
+        }
+        if hit {
+            let l = btree_last_leaf(heap, btree_node_child(heap, cur, j))
+            return .Ok(.Some((l, btree_node_size(heap, l) - 1)))
+        }
+        if j == btree_node_size(heap, cur) {
+            return .Ok(.None)
+        }
+        cur = btree_node_child(heap, cur, j)
+    }
+}
+
+pub fn btree_get_natural(heap: jolt.vm.heap.Heap, root: u32, key: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    match btree_locate_natural(heap, root, key) {
+        .Ok(.Some((l, i))) => .Some(btree_node_val(heap, l, i))
+        _ => .None
+    }
+}
+
+pub fn btree_get_entry_natural(heap: jolt.vm.heap.Heap, root: u32, key: jolt.vm.value.JVal) -> Option<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
+    match btree_locate_natural(heap, root, key) {
+        .Ok(.Some((l, i))) => .Some((btree_node_key(heap, l, i), btree_node_val(heap, l, i)))
+        _ => .None
+    }
+}
+
+priv fn btree_ins_natural(mut heap: jolt.vm.heap.Heap, nid: u32, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal, edge: u8) -> Result<BTreeInsResult, str> {
+    let (hit, i) = btree_search_natural(heap, nid, key)?
+    if btree_node_is_leaf(heap, nid) {
+        if hit {
+            if identical(val, btree_node_val(heap, nid, i)) {
+                return .Ok(.Unchanged)
+            }
+            return .Ok(.Updated(btree_leaf_replace(mut heap, nid, i, val)))
+        }
+        return match btree_leaf_add(mut heap, nid, i, key, val, i.to_i64(), edge) {
+            .Single(nn) => .Ok(.Inserted(nn))
+            .Split { left, right } => .Ok(.Split { left, right })
+        }
+    }
+    if hit {
+        return match btree_ins_last(mut heap, btree_node_child(heap, nid, i), val) {
+            .Some(nc) => .Ok(.Updated(btree_inner_replace(mut heap, nid, i, btree_node_key(heap, nid, i), nc)))
+            .None => .Ok(.Unchanged)
+        }
+    }
+    let sz = btree_node_size(heap, nid)
+    let ci = if i == sz { sz - 1 } else { i }
+    let child = btree_node_child(heap, nid, ci)
+    let ce = btree_child_edge(edge, ci, sz)
+    match btree_ins_natural(mut heap, child, key, val, ce)? {
+        .Unchanged => .Ok(.Unchanged)
+        .Updated(nc) => .Ok(.Updated(btree_inner_replace(mut heap, nid, ci, btree_max_key(heap, nc), nc)))
+        .Inserted(nc) => .Ok(.Inserted(btree_inner_replace(mut heap, nid, ci, btree_max_key(heap, nc), nc)))
+        .Split { left, right } => {
+            let n_with_l = btree_inner_replace(mut heap, nid, ci, btree_max_key(heap, left), left)
+            let added: i64 = if btree_node_size(heap, right) < btree_node_floor(heap, right) {
+                (ci + 1).to_i64()
+            } else if btree_node_size(heap, left) < btree_node_floor(heap, left) {
+                ci.to_i64()
+            } else {
+                -1i64
+            }
+            match btree_inner_add(mut heap, n_with_l, ci + 1, btree_max_key(heap, right), right, added, edge) {
+                .Single(nn) => .Ok(.Inserted(nn))
+                .Split { left: l2, right: r2 } => .Ok(.Split { left: l2, right: r2 })
+            }
+        }
+    }
+}
+
+pub fn btree_assoc_natural(mut heap: jolt.vm.heap.Heap, root: u32, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal) -> Result<(u32, bool, bool), str> {
+    if root == jolt.vm.value.NO_ID {
+        let leaf = jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: [key], vals: [val] })
+        return .Ok((leaf, true, true))
+    }
+    match btree_ins_natural(mut heap, root, key, val, 3u8)? {
+        .Unchanged => .Ok((root, false, false))
+        .Updated(nr) => .Ok((nr, false, true))
+        .Inserted(nr) => .Ok((nr, true, true))
+        .Split { left, right } => {
+            let lmk = btree_max_key(heap, left)
+            let rmk = btree_max_key(heap, right)
+            let new_root = jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: [lmk, rmk], children: [left, right] })
+            .Ok((new_root, true, true))
+        }
+    }
+}
+
+priv fn btree_del_natural(mut heap: jolt.vm.heap.Heap, nid: u32, key: jolt.vm.value.JVal) -> Result<Option<u32>, str> {
+    let (hit, i) = btree_search_natural(heap, nid, key)?
+    if btree_node_is_leaf(heap, nid) {
+        if hit {
+            return .Ok(.Some(btree_leaf_remove_at(mut heap, nid, i)))
+        }
+        return .Ok(.None)
+    }
+    if hit {
+        let nc = btree_del_last(mut heap, btree_node_child(heap, nid, i))
+        return .Ok(.Some(btree_mend(mut heap, nid, i, nc)))
+    }
+    if i == btree_node_size(heap, nid) {
+        return .Ok(.None)
+    }
+    match btree_del_natural(mut heap, btree_node_child(heap, nid, i), key)? {
+        .Some(nc) => .Ok(.Some(btree_mend(mut heap, nid, i, nc)))
+        .None => .Ok(.None)
+    }
+}
+
+pub fn btree_dissoc_natural(mut heap: jolt.vm.heap.Heap, root: u32, key: jolt.vm.value.JVal) -> Result<(u32, bool), str> {
+    if root == jolt.vm.value.NO_ID {
+        return .Ok((root, false))
+    }
+    match btree_del_natural(mut heap, root, key)? {
+        .Some(r) => .Ok((btree_trim(heap, r), true))
+        .None => .Ok((root, false))
+    }
+}
+
+priv fn btree_collect_rec(heap: jolt.vm.heap.Heap, nid: u32, mut out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>) {
+    if nid == jolt.vm.value.NO_ID { return }
+    let u = nid.to_u64()
+    if u >= heap.btree_nodes.len() || !heap.btree_nodes[u].alive { return }
+    match heap.btree_nodes[u].kind {
+        .Free => ()
+        .Leaf { keys, vals } => {
+            for i in 0..keys.len() {
+                out.push((keys[i], vals[i]))
+            }
+        }
+        .Inner { children, .. } => {
+            let cs: Vec<u32> = Vec.with_capacity(children.len())
+            Vec.append_copy(mut cs, children)
+            for c in cs {
+                btree_collect_rec(heap, c, mut out)
+            }
+        }
+    }
+}
+
+pub fn btree_collect_entries(heap: jolt.vm.heap.Heap, root: u32) -> Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
+    let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    btree_collect_rec(heap, root, mut out)
+    move out
+}
+
+// Bottom-up bulk load from already strictly ascending, deduplicated (key, val) entries.
+pub fn btree_bulk_load(mut heap: jolt.vm.heap.Heap, entries: [(jolt.vm.value.JVal, jolt.vm.value.JVal)]) -> u32 {
+    let n = entries.len()
+    if n == 0 {
+        return jolt.vm.value.NO_ID
+    }
+    let leaf_cap = jolt.vm.heap.BT_LEAF_MAX
+    let k = (n + leaf_cap - 1) / leaf_cap
+    let base = n / k
+    let extra = n % k
+    let level_keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(k)
+    let level_nodes: Vec<u32> = Vec.with_capacity(k)
+    let start: u64 = 0
+    for j in 0..k {
+        let sz = if j < extra { base + 1 } else { base }
+        let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz)
+        let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz)
+        for i in 0..sz {
+            ks.push(entries[start + i].0)
+            vs.push(entries[start + i].1)
+        }
+        let mk = ks[sz - 1]
+        let nid = jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs })
+        level_keys.push(mk)
+        level_nodes.push(nid)
+        start += sz
+    }
+    let inner_cap = jolt.vm.heap.BT_INNER_MAX
+    while level_nodes.len() > 1 {
+        let m = level_nodes.len()
+        let nk = (m + inner_cap - 1) / inner_cap
+        let nb = m / nk
+        let ne = m % nk
+        let next_keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(nk)
+        let next_nodes: Vec<u32> = Vec.with_capacity(nk)
+        let st: u64 = 0
+        for j in 0..nk {
+            let sz = if j < ne { nb + 1 } else { nb }
+            let mks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz)
+            let cs: Vec<u32> = Vec.with_capacity(sz)
+            for i in 0..sz {
+                mks.push(level_keys[st + i])
+                cs.push(level_nodes[st + i])
+            }
+            let mk = mks[sz - 1]
+            let nid = jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs })
+            next_keys.push(mk)
+            next_nodes.push(nid)
+            st += sz
+        }
+        level_keys = move next_keys
+        level_nodes = move next_nodes
+    }
+    level_nodes[0]
+}
+
+// BTreeSeq stack helpers:
+// Invariant: nodes[0..d-1] are Inner frames with idxs[k] = currently-descended child index.
+// nodes[d-1] is a Leaf frame with idxs[d-1] = current entry index (0 <= idx < leaf.len()).
+
+pub fn btree_push_down(heap: jolt.vm.heap.Heap, start_nid: u32, ascending: bool, mut nodes: Vec<u32>, mut idxs: Vec<u32>) {
+    let cur = start_nid
+    loop {
+        let sz = btree_node_size(heap, cur)
+        let idx: u32 = if ascending { 0u32 } else { (sz - 1).to_u32() }
+        nodes.push(cur)
+        idxs.push(idx)
+        if btree_node_is_leaf(heap, cur) {
+            break
+        }
+        cur = btree_node_child(heap, cur, idx.to_u64())
+    }
+}
+
+pub fn btree_settle_upward(heap: jolt.vm.heap.Heap, ascending: bool, mut nodes: Vec<u32>, mut idxs: Vec<u32>) -> bool {
+    while !nodes.is_empty() {
+        let top = nodes.len() - 1
+        let nid = nodes[top]
+        let idx = idxs[top].to_u64()
+        let sz = btree_node_size(heap, nid)
+        if ascending {
+            if idx + 1 < sz {
+                idxs[top] = (idx + 1).to_u32()
+                if !btree_node_is_leaf(heap, nid) {
+                    let ch = btree_node_child(heap, nid, idx + 1)
+                    btree_push_down(heap, ch, true, mut nodes, mut idxs)
+                }
+                return true
+            }
+        } else {
+            if idx > 0 {
+                idxs[top] = (idx - 1).to_u32()
+                if !btree_node_is_leaf(heap, nid) {
+                    let ch = btree_node_child(heap, nid, idx - 1)
+                    btree_push_down(heap, ch, false, mut nodes, mut idxs)
+                }
+                return true
+            }
+        }
+        nodes.truncate(top)
+        idxs.truncate(top)
+    }
+    false
+}
+
+pub fn btree_seq_from_stack(mut heap: jolt.vm.heap.Heap, move nodes: Vec<u32>, move idxs: Vec<u32>, ascending: bool, mode: u8) -> jolt.vm.value.JVal {
+    if nodes.is_empty() {
+        return jolt.vm.value.JVal.nil()
+    }
+    jolt.vm.heap.alloc_obj(mut heap, .BTreeSeq {
+        nodes: move nodes
+        idxs: move idxs
+        ascending
+        mode
+        meta: jolt.vm.value.JVal.nil()
+    })
+}
+
+pub fn btree_seq_new(mut heap: jolt.vm.heap.Heap, root: u32, ascending: bool, mode: u8) -> jolt.vm.value.JVal {
+    if root == jolt.vm.value.NO_ID {
+        return jolt.vm.value.JVal.nil()
+    }
+    let nodes: Vec<u32> = Vec.with_capacity(6)
+    let idxs: Vec<u32> = Vec.with_capacity(6)
+    btree_push_down(heap, root, ascending, mut nodes, mut idxs)
+    btree_seq_from_stack(mut heap, move nodes, move idxs, ascending, mode)
+}
+
+pub fn btree_seq_first(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if !s.is_obj() { return jolt.vm.value.JVal.nil() }
+    let u = s.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return jolt.vm.value.JVal.nil() }
+    let (leaf, lidx, mode) = match heap.objs[u].obj {
+        .BTreeSeq { nodes, idxs, mode, .. } => {
+            if nodes.is_empty() { return jolt.vm.value.JVal.nil() }
+            let top = nodes.len() - 1
+            (nodes[top], idxs[top].to_u64(), mode)
+        }
+        _ => return jolt.vm.value.JVal.nil()
+    }
+    let k = btree_node_key(heap, leaf, lidx)
+    if mode == 1u8 { return k }
+    let v = btree_node_val(heap, leaf, lidx)
+    if mode == 2u8 { return v }
+    jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: k, val: v })
+}
+
+pub fn btree_seq_next(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if !s.is_obj() { return jolt.vm.value.JVal.nil() }
+    let u = s.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return jolt.vm.value.JVal.nil() }
+    let nodes: Vec<u32> = []
+    let idxs: Vec<u32> = []
+    let (asc, mode) = match heap.objs[u].obj {
+        .BTreeSeq { nodes: sn, idxs: si, ascending, mode, .. } => {
+            Vec.append_copy(mut nodes, sn)
+            Vec.append_copy(mut idxs, si)
+            (ascending, mode)
+        }
+        _ => return jolt.vm.value.JVal.nil()
+    }
+    if !btree_settle_upward(heap, asc, mut nodes, mut idxs) {
+        return jolt.vm.value.JVal.nil()
+    }
+    btree_seq_from_stack(mut heap, move nodes, move idxs, asc, mode)
+}
+
+priv fn btree_stack_collect_elems(heap: jolt.vm.heap.Heap, mut nodes: Vec<u32>, mut idxs: Vec<u32>, ascending: bool, mode: u8, mut out: Vec<SeqElem>) {
+    while !nodes.is_empty() {
+        let top = nodes.len() - 1
+        let leaf = nodes[top]
+        let lidx = idxs[top].to_u64()
+        let k = btree_node_key(heap, leaf, lidx)
+        if mode == 1u8 {
+            out.push(.Val(k))
+        } else if mode == 2u8 {
+            out.push(.Val(btree_node_val(heap, leaf, lidx)))
+        } else {
+            out.push(.Entry(k, btree_node_val(heap, leaf, lidx)))
+        }
+        if !btree_settle_upward(heap, ascending, mut nodes, mut idxs) {
+            break
+        }
+    }
+}
+
+pub fn btree_seq_seek_natural(mut heap: jolt.vm.heap.Heap, root: u32, key: jolt.vm.value.JVal, ascending: bool, mode: u8) -> Result<jolt.vm.value.JVal, str> {
+    if root == jolt.vm.value.NO_ID {
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    let nodes: Vec<u32> = Vec.with_capacity(6)
+    let idxs: Vec<u32> = Vec.with_capacity(6)
+    let cur = root
+    loop {
+        let sz = btree_node_size(heap, cur)
+        let (hit, j) = btree_search_natural(heap, cur, key)?
+        if btree_node_is_leaf(heap, cur) {
+            if ascending {
+                if j < sz {
+                    nodes.push(cur)
+                    idxs.push(j.to_u32())
+                    return .Ok(btree_seq_from_stack(mut heap, move nodes, move idxs, true, mode))
+                }
+                if btree_settle_upward(heap, true, mut nodes, mut idxs) {
+                    return .Ok(btree_seq_from_stack(mut heap, move nodes, move idxs, true, mode))
+                }
+                return .Ok(jolt.vm.value.JVal.nil())
+            } else {
+                if hit {
+                    nodes.push(cur)
+                    idxs.push(j.to_u32())
+                    return .Ok(btree_seq_from_stack(mut heap, move nodes, move idxs, false, mode))
+                }
+                if j > 0 {
+                    nodes.push(cur)
+                    idxs.push((j - 1).to_u32())
+                    return .Ok(btree_seq_from_stack(mut heap, move nodes, move idxs, false, mode))
+                }
+                if btree_settle_upward(heap, false, mut nodes, mut idxs) {
+                    return .Ok(btree_seq_from_stack(mut heap, move nodes, move idxs, false, mode))
+                }
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+        }
+        if ascending {
+            if j == sz {
+                if btree_settle_upward(heap, true, mut nodes, mut idxs) {
+                    return .Ok(btree_seq_from_stack(mut heap, move nodes, move idxs, true, mode))
+                }
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+            nodes.push(cur)
+            idxs.push(j.to_u32())
+            cur = btree_node_child(heap, cur, j)
+        } else {
+            let ci = if j == sz { sz - 1 } else { j }
+            nodes.push(cur)
+            idxs.push(ci.to_u32())
+            cur = btree_node_child(heap, cur, ci)
+        }
+    }
+}
+
+priv fn btree_check_walk(heap: jolt.vm.heap.Heap, nid: u32, depth: u32, left_spine: bool, right_spine: bool, is_root: bool, mut leaf_depth: Option<u32>, mut prev_key: Option<jolt.vm.value.JVal>) -> bool {
+    let u = nid.to_u64()
+    if u >= heap.btree_nodes.len() || !heap.btree_nodes[u].alive { return false }
+    let sz = btree_node_size(heap, nid)
+    let cap = btree_node_cap(heap, nid)
+    if sz > cap { return false }
+    if is_root {
+        if btree_node_is_leaf(heap, nid) { if sz < 1 { return false } }
+        else { if sz < 2 { return false } }
+    } else if left_spine || right_spine {
+        if sz < 1 { return false }
+    } else {
+        if sz < btree_node_floor(heap, nid) { return false }
+    }
+    if btree_node_is_leaf(heap, nid) {
+        match leaf_depth {
+            .Some(ld) => if ld != depth { return false }
+            .None => leaf_depth = .Some(depth)
+        }
+        for i in 0..sz {
+            let k = btree_node_key(heap, nid, i)
+            if prev_key is .Some(pk) {
+                match compare_vals(heap, pk, k) {
+                    .Ok(c) => if c >= 0 { return false }
+                    .Err(_) => return false
+                }
+            }
+            prev_key = .Some(k)
+        }
+        return true
+    }
+    for i in 0..sz {
+        let ch = btree_node_child(heap, nid, i)
+        if !btree_check_walk(heap, ch, depth + 1u32, left_spine && i == 0, right_spine && i + 1 == sz, false, mut leaf_depth, mut prev_key) {
+            return false
+        }
+        if !identical(btree_node_key(heap, nid, i), btree_max_key(heap, ch)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn btree_check_invariants(heap: jolt.vm.heap.Heap, root: u32) -> bool {
+    if root == jolt.vm.value.NO_ID { return true }
+    let ld: Option<u32> = .None
+    let pk: Option<jolt.vm.value.JVal> = .None
+    btree_check_walk(heap, root, 0u32, true, true, true, mut ld, mut pk)
+}
+
 pub fn sorted_map_empty(mut heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
     jolt.vm.heap.alloc_obj(mut heap, .SortedMap {
         comparator: jolt.vm.value.JVal.nil()
-        entries: []
+        root: jolt.vm.value.NO_ID
+        count: 0u32
         meta: jolt.vm.value.JVal.nil()
+        hash_cache: 0
+        has_hash: false
     })
 }
 
 pub fn sorted_set_empty(mut heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
     let sm = sorted_map_empty(mut heap)
-    jolt.vm.heap.alloc_obj(mut heap, .SortedSet { smap_val: sm, meta: jolt.vm.value.JVal.nil() })
+    jolt.vm.heap.alloc_obj(mut heap, .SortedSet {
+        smap_val: sm
+        meta: jolt.vm.value.JVal.nil()
+        hash_cache: 0
+        has_hash: false
+    })
+}
+
+pub fn sorted_map_from_sorted_entries(mut heap: jolt.vm.heap.Heap, comparator: jolt.vm.value.JVal, entries: [(jolt.vm.value.JVal, jolt.vm.value.JVal)], meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let root = btree_bulk_load(mut heap, entries)
+    jolt.vm.heap.alloc_obj(mut heap, .SortedMap {
+        comparator
+        root
+        count: entries.len().to_u32()
+        meta
+        hash_cache: 0
+        has_hash: false
+    })
+}
+
+pub fn sorted_set_from_sorted_keys(mut heap: jolt.vm.heap.Heap, comparator: jolt.vm.value.JVal, keys: [jolt.vm.value.JVal], meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(keys.len())
+    for k in keys { entries.push((k, k)) }
+    let sm = sorted_map_from_sorted_entries(mut heap, comparator, entries, jolt.vm.value.JVal.nil())
+    jolt.vm.heap.alloc_obj(mut heap, .SortedSet {
+        smap_val: sm
+        meta
+        hash_cache: 0
+        has_hash: false
+    })
 }
 
 // ============================================================================
@@ -6065,12 +8019,12 @@ pub fn set_conj(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: jolt.v
             let nm = map_assoc(mut heap, map_val, item, item)?
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .HashSet { map_val: nm, meta }))
         }
-        .SortedSet { smap_val, meta } => {
-            if map_contains(heap, smap_val, item) {
+        .SortedSet { smap_val, meta, .. } => {
+            let nm = map_assoc(mut heap, smap_val, item, item)?
+            if identical(nm, smap_val) {
                 return .Ok(s)
             }
-            let nm = map_assoc(mut heap, smap_val, item, item)?
-            .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedSet { smap_val: nm, meta }))
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedSet { smap_val: nm, meta, hash_cache: 0, has_hash: false }))
         }
         _ => .Err("not a set")
     }
@@ -6095,12 +8049,12 @@ pub fn set_disj(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: jolt.v
             }
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .HashSet { map_val: nm, meta }))
         }
-        .SortedSet { smap_val, meta } => {
+        .SortedSet { smap_val, meta, .. } => {
             let nm = map_dissoc(mut heap, smap_val, item)?
             if identical(nm, smap_val) {
                 return .Ok(s)
             }
-            .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedSet { smap_val: nm, meta }))
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedSet { smap_val: nm, meta, hash_cache: 0, has_hash: false }))
         }
         _ => .Err("not a set")
     }
@@ -6266,6 +8220,8 @@ pub fn queue_empty(mut heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
         rear: heap.empty_vec_val
         count: 0
         meta: jolt.vm.value.JVal.nil()
+        hash_cache: 0
+        has_hash: false
     })
 }
 
@@ -6278,15 +8234,29 @@ pub fn queue_conj(mut heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal, item: jolt
         return .Err("not a queue")
     }
     let (front, rear, count, meta) = match heap.objs[u].obj {
-        .Queue { front, rear, count, meta } => (front, rear, count, meta)
+        .Queue { front, rear, count, meta, .. } => (front, rear, count, meta)
         _ => return .Err("not a queue")
     }
     if count == 0 {
         let nf = list_cons(mut heap, item, heap.empty_list_val)
-        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Queue { front: nf, rear: heap.empty_vec_val, count: 1u32, meta }))
+        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Queue {
+            front: nf
+            rear: heap.empty_vec_val
+            count: 1u32
+            meta
+            hash_cache: 0
+            has_hash: false
+        }))
     }
     let nr = vec_conj(mut heap, rear, item)?
-    .Ok(jolt.vm.heap.alloc_obj(mut heap, .Queue { front, rear: nr, count: count + 1u32, meta }))
+    .Ok(jolt.vm.heap.alloc_obj(mut heap, .Queue {
+        front
+        rear: nr
+        count: count + 1u32
+        meta
+        hash_cache: 0
+        has_hash: false
+    }))
 }
 
 pub fn queue_peek(heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
@@ -6304,6 +8274,10 @@ pub fn queue_peek(heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> jolt.vm.val
             }
             match heap.objs[front.as_obj_id().to_u64()].obj {
                 .List { first, .. } => first
+                .VecSeq { vec_val, idx, end, rev, .. } => {
+                    if idx >= end { jolt.vm.value.JVal.nil() }
+                    else { vec_nth(heap, vec_val, if rev { end - 1u32 } else { idx }).ok() ?? jolt.vm.value.JVal.nil() }
+                }
                 _ => jolt.vm.value.JVal.nil()
             }
         }
@@ -6320,7 +8294,7 @@ pub fn queue_pop(mut heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> Result<j
         return .Err("not a queue")
     }
     let (front, rear, count, meta) = match heap.objs[u].obj {
-        .Queue { front, rear, count, meta } => (front, rear, count, meta)
+        .Queue { front, rear, count, meta, .. } => (front, rear, count, meta)
         _ => return .Err("not a queue")
     }
     if count == 0 {
@@ -6332,10 +8306,21 @@ pub fn queue_pop(mut heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> Result<j
             rear: heap.empty_vec_val
             count: 0
             meta
+            hash_cache: 0
+            has_hash: false
         }))
     }
     let next_front = match heap.objs[front.as_obj_id().to_u64()].obj {
         .List { rest, .. } => rest
+        .VecSeq { vec_val, idx, end, rev, .. } => {
+            if idx + 1u32 >= end {
+                heap.empty_list_val
+            } else if rev {
+                vec_seq_new(mut heap, vec_val, idx, end - 1u32, true)
+            } else {
+                vec_seq_new(mut heap, vec_val, idx + 1u32, end, false)
+            }
+        }
         _ => heap.empty_list_val
     }
     if coll_count(heap, next_front) > 0 {
@@ -6344,15 +8329,20 @@ pub fn queue_pop(mut heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> Result<j
             rear
             count: count - 1u32
             meta
+            hash_cache: 0
+            has_hash: false
         }))
     }
-    let rear_items = seq_to_vec(heap, rear)
-    let nf = list_from_slice(mut heap, rear_items)
+    // O(1) boundary flip: rear vector becomes a VecSeq front directly without copying!
+    let rcnt = vec_count(heap, rear)
+    let nf = vec_seq_new(mut heap, rear, 0u32, rcnt, false)
     .Ok(jolt.vm.heap.alloc_obj(mut heap, .Queue {
         front: nf
         rear: heap.empty_vec_val
         count: count - 1u32
         meta
+        hash_cache: 0
+        has_hash: false
     }))
 }
 
@@ -6380,10 +8370,10 @@ pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Res
                     if persisted { return .Err("Transient used after persistent! call") }
                     return .Ok(coll_count(heap, v))
                 }
-                .EmptyList { .. } | .List { .. } | .Vector { .. } | .SubVec { .. }
+                .EmptyList { .. } | .List { .. } | .Vector { .. } | .SubVec { .. } | .VecSeq { .. }
                 | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .MapEntry { .. }
                 | .HashSet { .. } | .SortedSet { .. } | .Queue { .. } | .RecordInstance { .. }
-                | .StringSeq { .. } => {
+                | .StringSeq { .. } | .BTreeSeq { .. } => {
                     return .Ok(coll_count(heap, v))
                 }
                 .Cons { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .Range { .. } => {
@@ -6471,11 +8461,36 @@ pub fn coll_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
             .List { count, .. } => return acc + count
             .Vector { count, .. } => return acc + count
             .SubVec { start, end, .. } => return acc + (end - start)
+            .VecSeq { idx, end, .. } => return acc + (if end > idx { end - idx } else { 0u32 })
+            .BTreeSeq { nodes, idxs, ascending, .. } => {
+                let sn: Vec<u32> = Vec.with_capacity(nodes.len())
+                let si: Vec<u32> = Vec.with_capacity(idxs.len())
+                Vec.append_copy(mut sn, nodes)
+                Vec.append_copy(mut si, idxs)
+                let cnt: u32 = 0u32
+                while !sn.is_empty() {
+                    let top = sn.len() - 1
+                    let leaf = sn[top]
+                    let lidx = si[top].to_u64()
+                    let lsz = btree_node_size(heap, leaf)
+                    if ascending {
+                        cnt += (lsz - lidx).to_u32()
+                        si[top] = (lsz - 1).to_u32()
+                    } else {
+                        cnt += (lidx + 1).to_u32()
+                        si[top] = 0u32
+                    }
+                    if !btree_settle_upward(heap, ascending, mut sn, mut si) {
+                        break
+                    }
+                }
+                return acc + cnt
+            }
             .TransientVector { count, persisted, .. } => return if persisted { acc } else { acc + count }
             .ArrayMap { keys, .. } => return acc + keys.len().to_u32()
             .HashMap { count, .. } => return acc + count
             .TransientMap { count, persisted, .. } => return if persisted { acc } else { acc + count }
-            .SortedMap { entries, .. } => return acc + entries.len().to_u32()
+            .SortedMap { count, .. } => return acc + count
             .MapEntry { .. } => return acc + 2u32
             .HashSet { map_val, .. } => return acc + map_count(heap, map_val)
             .TransientSet { tmap_val, persisted } => return if persisted { acc } else { acc + map_count(heap, tmap_val) }
@@ -6601,6 +8616,12 @@ pub fn coll_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Res
                 return .Err("IndexOutOfBoundsException")
             }
             .Vector { .. } | .SubVec { .. } => return vec_nth(heap, cur, rem.to_u32())
+            .VecSeq { vec_val, idx: vidx, end, rev, .. } => {
+                let len = if end > vidx { (end - vidx).to_u64() } else { 0u64 }
+                if rem >= len { return .Err("IndexOutOfBoundsException") }
+                let pos = if rev { end - 1u32 - rem.to_u32() } else { vidx + rem.to_u32() }
+                return vec_nth(heap, vec_val, pos)
+            }
             _ => {
                 let items = seq_to_vec(heap, cur)
                 if rem >= items.len() {
@@ -6702,6 +8723,12 @@ pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u
                 return .Err("IndexOutOfBoundsException")
             }
             .Vector { .. } | .SubVec { .. } => return vec_nth(heap, cur, rem.to_u32())
+            .VecSeq { vec_val, idx: vidx, end, rev, .. } => {
+                let len = if end > vidx { (end - vidx).to_u64() } else { 0u64 }
+                if rem >= len { return .Err("IndexOutOfBoundsException") }
+                let pos = if rev { end - 1u32 - rem.to_u32() } else { vidx + rem.to_u32() }
+                return vec_nth(heap, vec_val, pos)
+            }
             .Range { start, is_long, cur_i64, end_i64, step_i64, .. } => {
                 if is_long {
                     let cnt = range_long_count(cur_i64, end_i64, step_i64)
@@ -6900,6 +8927,8 @@ pub fn coll_meta(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.valu
         .SortedMap { meta, .. } => meta
         .HashSet { meta, .. } => meta
         .SortedSet { meta, .. } => meta
+        .BTreeSeq { meta, .. } => meta
+        .VecSeq { meta, .. } => meta
         .Queue { meta, .. } => meta
         .LazySeq { meta, .. } => meta
         .Range { meta, .. } => meta
@@ -6953,19 +8982,27 @@ pub fn coll_with_meta(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, meta: 
         .HashMap { count, root, has_null, null_val, hash_cache, has_hash, .. } => {
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .HashMap { count, root, has_null, null_val, meta, hash_cache, has_hash }))
         }
-        .SortedMap { comparator, entries, .. } => {
-            let ce: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
-            Vec.append_copy(mut ce, entries)
-            .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedMap { comparator, entries: move ce, meta }))
+        .SortedMap { comparator, root, count, hash_cache, has_hash, .. } => {
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedMap { comparator, root, count, meta, hash_cache, has_hash }))
         }
         .HashSet { map_val, .. } => {
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .HashSet { map_val, meta }))
         }
-        .SortedSet { smap_val, .. } => {
-            .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedSet { smap_val, meta }))
+        .SortedSet { smap_val, hash_cache, has_hash, .. } => {
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .SortedSet { smap_val, meta, hash_cache, has_hash }))
         }
-        .Queue { front, rear, count, .. } => {
-            .Ok(jolt.vm.heap.alloc_obj(mut heap, .Queue { front, rear, count, meta }))
+        .BTreeSeq { nodes, idxs, ascending, mode, .. } => {
+            let cn: Vec<u32> = Vec.with_capacity(nodes.len())
+            let ci: Vec<u32> = Vec.with_capacity(idxs.len())
+            Vec.append_copy(mut cn, nodes)
+            Vec.append_copy(mut ci, idxs)
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .BTreeSeq { nodes: move cn, idxs: move ci, ascending, mode, meta }))
+        }
+        .VecSeq { vec_val, idx, end, rev, .. } => {
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .VecSeq { vec_val, idx, end, rev, meta }))
+        }
+        .Queue { front, rear, count, hash_cache, has_hash, .. } => {
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .Queue { front, rear, count, meta, hash_cache, has_hash }))
         }
         .LazySeq { thunk, seq_val, realized, .. } => {
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk, seq_val, realized, meta }))

@@ -1041,3 +1041,136 @@ test "jolt_vm_phase6b2a_map_conj_strict_count_and_step_nth" {
     assert jolt.vm.ops.coll_nth_alloc(mut heap, lst, 2u32) == .Ok(jolt.vm.value.JVal.fixnum(9))
     assert jolt.vm.ops.coll_nth_alloc(mut heap, lst, 9u32).is_err()
 }
+
+test "jolt_vm_qw3_btree_sorted_map_and_set_invariants_and_gc" {
+    let heap = jolt.vm.heap.Heap.new()
+    // 1. Ascending inserts (outer-spine packing) + invariant checks
+    let sm = jolt.vm.ops.sorted_map_empty(mut heap)
+    for i in 0..400 {
+        let k = jolt.vm.value.JVal.fixnum(i.to_i64())
+        let v = jolt.vm.value.JVal.fixnum((i * 10).to_i64())
+        let .Ok(nxt) = jolt.vm.ops.map_assoc(mut heap, sm, k, v) else { assert false; return }
+        sm = nxt
+    }
+    assert jolt.vm.ops.map_count(heap, sm) == 400u32
+    let sm_root = match heap.objs[sm.as_obj_id().to_u64()].obj { .SortedMap { root, .. } => root, _ => jolt.vm.value.NO_ID }
+    assert sm_root != jolt.vm.value.NO_ID
+    assert jolt.vm.ops.btree_check_invariants(heap, sm_root)
+    assert jolt.vm.ops.btree_min_entry(heap, sm_root) == .Some((jolt.vm.value.JVal.fixnum(0), jolt.vm.value.JVal.fixnum(0)))
+    assert jolt.vm.ops.btree_max_entry(heap, sm_root) == .Some((jolt.vm.value.JVal.fixnum(399), jolt.vm.value.JVal.fixnum(3990)))
+    assert jolt.vm.ops.map_get(heap, sm, jolt.vm.value.JVal.fixnum(257), jolt.vm.value.JVal.nil()) == jolt.vm.value.JVal.fixnum(2570)
+
+    // Update existing key preserves count and invariants
+    let .Ok(sm_upd) = jolt.vm.ops.map_assoc(mut heap, sm, jolt.vm.value.JVal.fixnum(100), jolt.vm.value.JVal.fixnum(9999)) else { assert false; return }
+    assert jolt.vm.ops.map_count(heap, sm_upd) == 400u32
+    assert jolt.vm.ops.map_get(heap, sm_upd, jolt.vm.value.JVal.fixnum(100), jolt.vm.value.JVal.nil()) == jolt.vm.value.JVal.fixnum(9999)
+    assert jolt.vm.ops.map_get(heap, sm, jolt.vm.value.JVal.fixnum(100), jolt.vm.value.JVal.nil()) == jolt.vm.value.JVal.fixnum(1000)
+
+    // 2. Descending inserts + interleaved dissocs preserve invariants
+    let sm_desc = jolt.vm.ops.sorted_map_empty(mut heap)
+    let j: i64 = 250
+    while j > 0 {
+        j -= 1
+        let .Ok(nxt) = jolt.vm.ops.map_assoc(mut heap, sm_desc, jolt.vm.value.JVal.fixnum(j), jolt.vm.value.JVal.fixnum(j + 1)) else { assert false; return }
+        sm_desc = nxt
+    }
+    assert jolt.vm.ops.map_count(heap, sm_desc) == 250u32
+    let d_root = match heap.objs[sm_desc.as_obj_id().to_u64()].obj { .SortedMap { root, .. } => root, _ => jolt.vm.value.NO_ID }
+    assert jolt.vm.ops.btree_check_invariants(heap, d_root)
+    for k in 0..200 {
+        let key = jolt.vm.value.JVal.fixnum(((k * 37) % 250).to_i64())
+        let .Ok(nxt) = jolt.vm.ops.map_dissoc(mut heap, sm_desc, key) else { assert false; return }
+        sm_desc = nxt
+    }
+    let d2_root = match heap.objs[sm_desc.as_obj_id().to_u64()].obj { .SortedMap { root, .. } => root, _ => jolt.vm.value.NO_ID }
+    assert jolt.vm.ops.btree_check_invariants(heap, d2_root)
+
+    // 3. Lazy BTreeSeq forward / reverse / seek + bulk load + cached hash + GC
+    let fwd = jolt.vm.ops.btree_seq_new(mut heap, sm_root, true, 1u8)
+    assert jolt.vm.ops.btree_seq_first(mut heap, fwd) == jolt.vm.value.JVal.fixnum(0)
+    let fwd2 = jolt.vm.ops.btree_seq_next(mut heap, fwd)
+    assert jolt.vm.ops.btree_seq_first(mut heap, fwd2) == jolt.vm.value.JVal.fixnum(1)
+    let rev = jolt.vm.ops.btree_seq_new(mut heap, sm_root, false, 1u8)
+    assert jolt.vm.ops.btree_seq_first(mut heap, rev) == jolt.vm.value.JVal.fixnum(399)
+    let .Ok(s_seek) = jolt.vm.ops.btree_seq_seek_natural(mut heap, sm_root, jolt.vm.value.JVal.fixnum(123), true, 1u8) else { assert false; return }
+    assert jolt.vm.ops.btree_seq_first(mut heap, s_seek) == jolt.vm.value.JVal.fixnum(123)
+
+    let entries = jolt.vm.ops.btree_collect_entries(heap, sm_root)
+    let bulk = jolt.vm.ops.sorted_map_from_sorted_entries(mut heap, jolt.vm.value.JVal.nil(), entries.view_of(), jolt.vm.value.JVal.nil())
+    assert jolt.vm.ops.equiv(heap, sm, bulk)
+    let h1 = jolt.vm.ops.hasheq_ro(heap, sm)
+    let h2 = jolt.vm.ops.hasheq(mut heap, sm)
+    assert h1 == h2 && h1 == jolt.vm.ops.hasheq_ro(heap, bulk)
+
+    let rm = jolt.vm.heap.root_mark(heap)
+    jolt.vm.heap.push_root(mut heap, bulk)
+    let st = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert st.live_objs == 5u64
+    assert jolt.vm.ops.map_count(heap, bulk) == 400u32
+    assert jolt.vm.ops.map_get(heap, bulk, jolt.vm.value.JVal.fixnum(399), jolt.vm.value.JVal.nil()) == jolt.vm.value.JVal.fixnum(3990)
+    jolt.vm.heap.pop_roots(mut heap, rm)
+    let st2 = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert st2.live_objs == 4u64
+}
+
+test "jolt_vm_qw3_rrb_vec_catvec_and_queue_gc" {
+    let heap = jolt.vm.heap.Heap.new()
+    // Build unaligned vectors a (500 elems) and b (700 elems) so RRB relaxed branches are exercised
+    let a = heap.empty_vec_val
+    for i in 0..500 {
+        let .Ok(n) = jolt.vm.ops.vec_conj(mut heap, a, jolt.vm.value.JVal.fixnum(i.to_i64())) else { assert false; return }
+        a = n
+    }
+    let b = heap.empty_vec_val
+    for i in 500..1200 {
+        let .Ok(n) = jolt.vm.ops.vec_conj(mut heap, b, jolt.vm.value.JVal.fixnum(i.to_i64())) else { assert false; return }
+        b = n
+    }
+    let .Ok(cat) = jolt.vm.ops.vec_catvec(mut heap, a, b) else { assert false; return }
+    assert jolt.vm.ops.vec_count(heap, cat) == 1200u32
+    for i in 0..1200 {
+        assert jolt.vm.ops.vec_nth(heap, cat, i.to_u32()) == .Ok(jolt.vm.value.JVal.fixnum(i.to_i64()))
+    }
+    // assoc, conj, pop, rseq, drop_fast on RRB vector
+    let .Ok(cat_a) = jolt.vm.ops.vec_assoc(mut heap, cat, 615u32, jolt.vm.value.JVal.fixnum(99999)) else { assert false; return }
+    assert jolt.vm.ops.vec_nth(heap, cat_a, 615u32) == .Ok(jolt.vm.value.JVal.fixnum(99999))
+    assert jolt.vm.ops.vec_nth(heap, cat, 615u32) == .Ok(jolt.vm.value.JVal.fixnum(615))
+    let .Ok(cat_c) = jolt.vm.ops.vec_conj(mut heap, cat, jolt.vm.value.JVal.fixnum(1200)) else { assert false; return }
+    assert jolt.vm.ops.vec_count(heap, cat_c) == 1201u32
+    assert jolt.vm.ops.vec_nth(heap, cat_c, 1200u32) == .Ok(jolt.vm.value.JVal.fixnum(1200))
+    let .Ok(cat_p) = jolt.vm.ops.vec_pop(mut heap, cat_c) else { assert false; return }
+    assert jolt.vm.ops.vec_count(heap, cat_p) == 1200u32
+    let rs = jolt.vm.ops.vec_rseq_new(mut heap, cat)
+    assert jolt.vm.ops.coll_count(heap, rs) == 1200u32
+    assert jolt.vm.ops.coll_nth(heap, rs, 0u32) == .Ok(jolt.vm.value.JVal.fixnum(1199))
+    let .Some(dr) = jolt.vm.ops.coll_drop_fast(mut heap, cat, 1195i64) else { assert false; return }
+    assert jolt.vm.ops.coll_count(heap, dr) == 5u32
+    assert jolt.vm.ops.coll_nth(heap, dr, 0u32) == .Ok(jolt.vm.value.JVal.fixnum(1195))
+
+    // PersistentQueue vector rear + O(1) boundary pop + cached hash
+    let q = jolt.vm.ops.queue_empty(mut heap)
+    for i in 0..80 {
+        let .Ok(nq) = jolt.vm.ops.queue_conj(mut heap, q, jolt.vm.value.JVal.fixnum(i.to_i64())) else { assert false; return }
+        q = nq
+    }
+    assert jolt.vm.ops.queue_peek(heap, q) == jolt.vm.value.JVal.fixnum(0)
+    let .Ok(q1) = jolt.vm.ops.queue_pop(mut heap, q) else { assert false; return }
+    assert jolt.vm.ops.queue_peek(heap, q) == jolt.vm.value.JVal.fixnum(0)
+    assert jolt.vm.ops.queue_peek(heap, q1) == jolt.vm.value.JVal.fixnum(1)
+    assert jolt.vm.ops.coll_count(heap, q1) == 79u32
+    let qh1 = jolt.vm.ops.hasheq(mut heap, q)
+    let qh2 = jolt.vm.ops.hasheq_ro(heap, q)
+    assert qh1 == qh2
+
+    // GC keeps rooted RRB vector + queue alive and sweeps unrooted copies
+    let rm = jolt.vm.heap.root_mark(heap)
+    jolt.vm.heap.push_root(mut heap, cat)
+    jolt.vm.heap.push_root(mut heap, q1)
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert jolt.vm.ops.vec_nth(heap, cat, 750u32) == .Ok(jolt.vm.value.JVal.fixnum(750))
+    assert jolt.vm.ops.queue_peek(heap, q1) == jolt.vm.value.JVal.fixnum(1)
+    jolt.vm.heap.pop_roots(mut heap, rm)
+    let st_end = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert st_end.live_objs == 4u64
+    assert st_end.live_vec_nodes == 0u64
+}

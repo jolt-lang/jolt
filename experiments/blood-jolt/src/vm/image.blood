@@ -21,7 +21,7 @@ namespace jolt.vm.image
 pub const FORMAT_VERSION: u32 = 1
 pub const VALUE_LAYOUT_VERSION: u32 = 1
 pub const OPCODE_VERSION: u32 = 1
-pub const HEAP_SCHEMA_VERSION: u32 = 3
+pub const HEAP_SCHEMA_VERSION: u32 = 4
 pub const HOST_ABI_VERSION: u32 = 1
 pub const HEADER_SIZE: u64 = 48
 
@@ -41,6 +41,7 @@ const SEC_VM_ENV: u8 = 10
 const VEC_NODE_FREE: u8 = 0
 const VEC_NODE_INTERNAL: u8 = 1
 const VEC_NODE_LEAF: u8 = 2
+const VEC_NODE_RRB_BRANCH: u8 = 3
 
 // HamtNode tags
 const HAMT_NODE_FREE: u8 = 0
@@ -95,6 +96,8 @@ const OBJ_SCHEME_PROC: u8 = 39
 const OBJ_SPENT_TRANSIENT_VEC: u8 = 40
 const OBJ_SPENT_TRANSIENT_MAP: u8 = 41
 const OBJ_SPENT_TRANSIENT_SET: u8 = 42
+const OBJ_BTREE_SEQ: u8 = 43
+const OBJ_VEC_SEQ: u8 = 44
 
 // ============================================================================
 // FNV-1a 64-bit checksum & fast LE primitives (Stage 7Z zero-Option-boxing)
@@ -559,8 +562,9 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
                 scan_jval_for_freeze(key, id_to_name, mut used)?
                 scan_jval_for_freeze(val, id_to_name, mut used)?
             }
-            .SortedMap { comparator, entries, meta } => {
+            .SortedMap { comparator, root, meta, .. } => {
                 scan_jval_for_freeze(comparator, id_to_name, mut used)?
+                let entries = jolt.vm.ops.btree_collect_entries(vm.heap, root)
                 for pair in entries {
                     scan_jval_for_freeze(pair.0, id_to_name, mut used)?
                     scan_jval_for_freeze(pair.1, id_to_name, mut used)?
@@ -571,8 +575,26 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
                 scan_jval_for_freeze(map_val, id_to_name, mut used)?
                 scan_jval_for_freeze(meta, id_to_name, mut used)?
             }
-            .SortedSet { smap_val, meta } => {
+            .SortedSet { smap_val, meta, .. } => {
                 scan_jval_for_freeze(smap_val, id_to_name, mut used)?
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .BTreeSeq { meta, .. } => {
+                let elems = jolt.vm.ops.seq_to_elems(vm.heap, jolt.vm.value.JVal.obj_id(i.to_u32()))
+                for e in elems {
+                    match e {
+                        .Val(ev) => scan_jval_for_freeze(ev, id_to_name, mut used)?
+                        .LongVal(_) => ()
+                        .Entry(k, v) => {
+                            scan_jval_for_freeze(k, id_to_name, mut used)?
+                            scan_jval_for_freeze(v, id_to_name, mut used)?
+                        }
+                    }
+                }
+                scan_jval_for_freeze(meta, id_to_name, mut used)?
+            }
+            .VecSeq { vec_val, meta, .. } => {
+                scan_jval_for_freeze(vec_val, id_to_name, mut used)?
                 scan_jval_for_freeze(meta, id_to_name, mut used)?
             }
             .Queue { front, rear, meta, .. } => {
@@ -820,6 +842,13 @@ priv fn encode_vec_nodes(nodes: [jolt.vm.heap.VecNodeSlot]) -> std.bytes.Bytes {
                 out.push_u64_le(slot.edit_id)
                 push_u32_slice(mut out, children)
             }
+            .RrbBranch { sizes, children } => {
+                out.push_byte(VEC_NODE_RRB_BRANCH)
+                out.push_u32_le(slot.gen)
+                out.push_u64_le(slot.edit_id)
+                push_u32_slice(mut out, sizes)
+                push_u32_slice(mut out, children)
+            }
             .Leaf { items } => {
                 out.push_byte(VEC_NODE_LEAF)
                 out.push_u32_le(slot.gen)
@@ -1017,16 +1046,19 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 push_jval(mut out, key)
                 push_jval(mut out, val)
             }
-            .SortedMap { comparator, entries, meta } => {
+            .SortedMap { comparator, root, meta, hash_cache, has_hash, .. } => {
                 out.push_byte(OBJ_SORTED_MAP)
                 out.push_u32_le(slot.gen)
                 push_jval(mut out, comparator)
+                let entries = jolt.vm.ops.btree_collect_entries(heap, root)
                 out.push_u32_le(entries.len().to_u32())
                 for pair in entries {
                     push_jval(mut out, pair.0)
                     push_jval(mut out, pair.1)
                 }
                 push_jval(mut out, meta)
+                out.push_u32_le(hash_cache.to_u32())
+                push_bool(mut out, has_hash)
             }
             .HashSet { map_val, meta } => {
                 out.push_byte(OBJ_HASH_SET)
@@ -1034,19 +1066,58 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 push_jval(mut out, map_val)
                 push_jval(mut out, meta)
             }
-            .SortedSet { smap_val, meta } => {
+            .SortedSet { smap_val, meta, hash_cache, has_hash } => {
                 out.push_byte(OBJ_SORTED_SET)
                 out.push_u32_le(slot.gen)
                 push_jval(mut out, smap_val)
                 push_jval(mut out, meta)
+                out.push_u32_le(hash_cache.to_u32())
+                push_bool(mut out, has_hash)
             }
-            .Queue { front, rear, count, meta } => {
+            .BTreeSeq { ascending, mode, meta, .. } => {
+                out.push_byte(OBJ_BTREE_SEQ)
+                out.push_u32_le(slot.gen)
+                push_bool(mut out, ascending)
+                out.push_byte(mode)
+                let elems = jolt.vm.ops.seq_to_elems(heap, jolt.vm.value.JVal.obj_id(i.to_u32()))
+                out.push_u32_le(elems.len().to_u32())
+                for e in elems {
+                    match e {
+                        .Val(ev) => {
+                            push_jval(mut out, ev)
+                            push_jval(mut out, ev)
+                        }
+                        .LongVal(n) => {
+                            let fv = jolt.vm.value.JVal.fixnum(n)
+                            push_jval(mut out, fv)
+                            push_jval(mut out, fv)
+                        }
+                        .Entry(k, v) => {
+                            push_jval(mut out, k)
+                            push_jval(mut out, v)
+                        }
+                    }
+                }
+                push_jval(mut out, meta)
+            }
+            .VecSeq { vec_val, idx, end, rev, meta } => {
+                out.push_byte(OBJ_VEC_SEQ)
+                out.push_u32_le(slot.gen)
+                push_jval(mut out, vec_val)
+                out.push_u32_le(idx)
+                out.push_u32_le(end)
+                push_bool(mut out, rev)
+                push_jval(mut out, meta)
+            }
+            .Queue { front, rear, count, meta, hash_cache, has_hash } => {
                 out.push_byte(OBJ_QUEUE)
                 out.push_u32_le(slot.gen)
                 push_jval(mut out, front)
                 push_jval(mut out, rear)
                 out.push_u32_le(count)
                 push_jval(mut out, meta)
+                out.push_u32_le(hash_cache.to_u32())
+                push_bool(mut out, has_hash)
             }
             .LazySeq { thunk, seq_val, realized, meta } => {
                 out.push_byte(OBJ_LAZY_SEQ)
@@ -1580,6 +1651,22 @@ priv fn decode_vec_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.VecNodeSlot>, Ve
                 })
                 live_count += 1
             }
+            VEC_NODE_RRB_BRANCH => {
+                let edit_id = read_u64(sec, mut at, "vec_nodes.rrb.edit_id")?
+                let sizes = read_u32_vec(sec, mut at, "vec_nodes.rrb.sizes")?
+                let children = read_u32_vec(sec, mut at, "vec_nodes.rrb.children")?
+                if sizes.len() != children.len() {
+                    return .Err("vec_nodes.rrb sizes/children length mismatch at slot $i")
+                }
+                slots.push(jolt.vm.heap.VecNodeSlot {
+                    alive: true
+                    marked: false
+                    gen
+                    edit_id
+                    kind: .RrbBranch { sizes: move sizes, children: move children }
+                })
+                live_count += 1
+            }
             VEC_NODE_LEAF => {
                 let edit_id = read_u64(sec, mut at, "vec_nodes.leaf.edit_id")?
                 let items = read_jval_vec(sec, mut at, "vec_nodes.leaf.items")?
@@ -1711,6 +1798,23 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
     .Ok((move slots, move free_ids, live_count))
 }
 
+priv struct PendingSortedMap {
+    pub slot_idx: u64
+    pub comparator: jolt.vm.value.JVal
+    pub entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+    pub meta: jolt.vm.value.JVal
+    pub hash_cache: i32
+    pub has_hash: bool
+}
+
+priv struct PendingBTreeSeq {
+    pub slot_idx: u64
+    pub ascending: bool
+    pub mode: u8
+    pub entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+    pub meta: jolt.vm.value.JVal
+}
+
 priv struct DecodedHeapMeta {
     pub empty_vec_val: jolt.vm.value.JVal
     pub empty_map_val: jolt.vm.value.JVal
@@ -1722,6 +1826,8 @@ priv struct DecodedHeapMeta {
     pub objs: Vec<jolt.vm.heap.HeapSlot>
     pub free_objs: Vec<u32>
     pub live_objs: u64
+    pub pending_sorted_maps: Vec<PendingSortedMap>
+    pub pending_btree_seqs: Vec<PendingBTreeSeq>
 }
 
 priv fn decode_heap_objs(sec: [u8]) -> Result<DecodedHeapMeta, str> {
@@ -1745,6 +1851,8 @@ priv fn decode_heap_objs(sec: [u8]) -> Result<DecodedHeapMeta, str> {
     let objs: Vec<jolt.vm.heap.HeapSlot> = Vec.with_capacity(n)
     let free_objs: Vec<u32> = []
     let live_objs: u64 = 0
+    let pending_sorted_maps: Vec<PendingSortedMap> = []
+    let pending_btree_seqs: Vec<PendingBTreeSeq> = []
 
     for i in 0..n {
         if sec.len() - at < 5 {
@@ -1761,6 +1869,64 @@ priv fn decode_heap_objs(sec: [u8]) -> Result<DecodedHeapMeta, str> {
                 obj: .Free
             })
             free_objs.push(i.to_u32())
+            continue
+        }
+        if tag == OBJ_SORTED_MAP {
+            let comparator = read_jval(sec, mut at, "SortedMap.comparator")?
+            let entries = read_jval_pair_vec(sec, mut at, "SortedMap.entries")?
+            let meta = read_jval(sec, mut at, "SortedMap.meta")?
+            let hash_cache = read_u32(sec, mut at, "SortedMap.hash_cache")?.to_i32()
+            let has_hash = read_bool(sec, mut at, "SortedMap.has_hash")?
+            let cnt = entries.len().to_u32()
+            pending_sorted_maps.push(PendingSortedMap {
+                slot_idx: i
+                comparator
+                entries: move entries
+                meta
+                hash_cache
+                has_hash
+            })
+            objs.push(jolt.vm.heap.HeapSlot {
+                alive: true
+                marked: false
+                gen
+                obj: .SortedMap {
+                    comparator: jolt.vm.value.JVal.nil()
+                    root: jolt.vm.value.NO_ID
+                    count: cnt
+                    meta: jolt.vm.value.JVal.nil()
+                    hash_cache
+                    has_hash
+                }
+            })
+            live_objs += 1
+            continue
+        }
+        if tag == OBJ_BTREE_SEQ {
+            let ascending = read_bool(sec, mut at, "BTreeSeq.ascending")?
+            let mode = read_u8(sec, mut at, "BTreeSeq.mode")?
+            let entries = read_jval_pair_vec(sec, mut at, "BTreeSeq.entries")?
+            let meta = read_jval(sec, mut at, "BTreeSeq.meta")?
+            pending_btree_seqs.push(PendingBTreeSeq {
+                slot_idx: i
+                ascending
+                mode
+                entries: move entries
+                meta
+            })
+            objs.push(jolt.vm.heap.HeapSlot {
+                alive: true
+                marked: false
+                gen
+                obj: .BTreeSeq {
+                    nodes: []
+                    idxs: []
+                    ascending
+                    mode
+                    meta: jolt.vm.value.JVal.nil()
+                }
+            })
+            live_objs += 1
             continue
         }
         let obj = decode_one_heap_obj(tag, sec, mut at, i)?
@@ -1786,6 +1952,8 @@ priv fn decode_heap_objs(sec: [u8]) -> Result<DecodedHeapMeta, str> {
         objs: move objs
         free_objs: move free_objs
         live_objs
+        pending_sorted_maps: move pending_sorted_maps
+        pending_btree_seqs: move pending_btree_seqs
     })
 }
 
@@ -1963,12 +2131,6 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
             at += 16
             .Ok(.MapEntry { key, val })
         }
-        OBJ_SORTED_MAP => {
-            let comparator = read_jval(sec, mut at, "SortedMap.comparator")?
-            let entries = read_jval_pair_vec(sec, mut at, "SortedMap.entries")?
-            let meta = read_jval(sec, mut at, "SortedMap.meta")?
-            .Ok(.SortedMap { comparator, entries: move entries, meta })
-        }
         OBJ_HASH_SET => {
             if sec.len() - at < 16 {
                 return .Err("truncated HashSet at slot $slot_idx")
@@ -1979,24 +2141,49 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
             .Ok(.HashSet { map_val, meta })
         }
         OBJ_SORTED_SET => {
-            if sec.len() - at < 16 {
+            if sec.len() - at < 21 {
                 return .Err("truncated SortedSet at slot $slot_idx")
             }
             let smap_val = jolt.vm.value.JVal { word: le_u64(sec, at) }
             let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
-            at += 16
-            .Ok(.SortedSet { smap_val, meta })
+            let hash_cache = le_u32(sec, at + 16).to_i32()
+            let hh = sec[at + 20]
+            if hh > 1u8 {
+                return .Err("invalid SortedSet has_hash at slot $slot_idx")
+            }
+            at += 21
+            .Ok(.SortedSet { smap_val, meta, hash_cache, has_hash: hh == 1u8 })
+        }
+        OBJ_VEC_SEQ => {
+            if sec.len() - at < 25 {
+                return .Err("truncated VecSeq at slot $slot_idx")
+            }
+            let vec_val = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let idx = le_u32(sec, at + 8)
+            let end = le_u32(sec, at + 12)
+            let rev_b = sec[at + 16]
+            if rev_b > 1u8 {
+                return .Err("invalid VecSeq rev flag at slot $slot_idx")
+            }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 17) }
+            at += 25
+            .Ok(.VecSeq { vec_val, idx, end, rev: rev_b == 1u8, meta })
         }
         OBJ_QUEUE => {
-            if sec.len() - at < 28 {
+            if sec.len() - at < 33 {
                 return .Err("truncated Queue at slot $slot_idx")
             }
             let front = jolt.vm.value.JVal { word: le_u64(sec, at) }
             let rear = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
             let count = le_u32(sec, at + 16)
             let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 20) }
-            at += 28
-            .Ok(.Queue { front, rear, count, meta })
+            let hash_cache = le_u32(sec, at + 28).to_i32()
+            let hh = sec[at + 32]
+            if hh > 1u8 {
+                return .Err("invalid Queue has_hash at slot $slot_idx")
+            }
+            at += 33
+            .Ok(.Queue { front, rear, count, meta, hash_cache, has_hash: hh == 1u8 })
         }
         OBJ_LAZY_SEQ => {
             if sec.len() - at < 25 {
@@ -2816,6 +3003,17 @@ priv fn validate_and_remap_heap_objs(
                 }
                 heap.vec_nodes[i].kind = .Internal { children: move children }
             }
+            .RrbBranch { sizes, children } => {
+                for c in children {
+                    if c != jolt.vm.value.NO_ID {
+                        let cu = c.to_u64()
+                        if cu >= vn_alive.len() || !vn_alive[cu] {
+                            return .Err("VecNode[$i].RrbBranch child $c out of bounds or dead")
+                        }
+                    }
+                }
+                heap.vec_nodes[i].kind = .RrbBranch { sizes: move sizes, children: move children }
+            }
             .Leaf { items } => {
                 for j in 0..items.len() {
                     items[j] = validate_and_remap_val_fast(items[j], heap.intern.strings.entries, obj_alive, bounds, host_remap, "VecNode.Leaf")?
@@ -3038,31 +3236,32 @@ priv fn remap_one_heap_obj(
             let rv = validate_and_remap_val_fast(val, str_entries, obj_alive, bounds, host_remap, "MapEntry.val")?
             .Ok(.MapEntry { key: rk, val: rv })
         }
-        .SortedMap { comparator, entries, meta } => {
-            let rc = validate_and_remap_val_fast(comparator, str_entries, obj_alive, bounds, host_remap, "SortedMap.comparator")?
-            for j in 0..entries.len() {
-                let rk = validate_and_remap_val_fast(entries[j].0, str_entries, obj_alive, bounds, host_remap, "SortedMap.key")?
-                let rv = validate_and_remap_val_fast(entries[j].1, str_entries, obj_alive, bounds, host_remap, "SortedMap.val")?
-                entries[j] = (rk, rv)
-            }
-            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "SortedMap.meta")?
-            .Ok(.SortedMap { comparator: rc, entries: move entries, meta: rm })
+        .SortedMap { comparator, root, count, meta, hash_cache, has_hash } => {
+            .Ok(.SortedMap { comparator, root, count, meta, hash_cache, has_hash })
         }
         .HashSet { map_val, meta } => {
             let rmv = validate_and_remap_val_fast(map_val, str_entries, obj_alive, bounds, host_remap, "HashSet.map_val")?
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "HashSet.meta")?
             .Ok(.HashSet { map_val: rmv, meta: rm })
         }
-        .SortedSet { smap_val, meta } => {
+        .SortedSet { smap_val, meta, hash_cache, has_hash } => {
             let rsv = validate_and_remap_val_fast(smap_val, str_entries, obj_alive, bounds, host_remap, "SortedSet.smap_val")?
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "SortedSet.meta")?
-            .Ok(.SortedSet { smap_val: rsv, meta: rm })
+            .Ok(.SortedSet { smap_val: rsv, meta: rm, hash_cache, has_hash })
         }
-        .Queue { front, rear, count, meta } => {
+        .BTreeSeq { nodes, idxs, ascending, mode, meta } => {
+            .Ok(.BTreeSeq { nodes: move nodes, idxs: move idxs, ascending, mode, meta })
+        }
+        .VecSeq { vec_val, idx, end, rev, meta } => {
+            let rv = validate_and_remap_val_fast(vec_val, str_entries, obj_alive, bounds, host_remap, "VecSeq.vec_val")?
+            let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "VecSeq.meta")?
+            .Ok(.VecSeq { vec_val: rv, idx, end, rev, meta: rm })
+        }
+        .Queue { front, rear, count, meta, hash_cache, has_hash } => {
             let rf = validate_and_remap_val_fast(front, str_entries, obj_alive, bounds, host_remap, "Queue.front")?
             let rr = validate_and_remap_val_fast(rear, str_entries, obj_alive, bounds, host_remap, "Queue.rear")?
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Queue.meta")?
-            .Ok(.Queue { front: rf, rear: rr, count, meta: rm })
+            .Ok(.Queue { front: rf, rear: rr, count, meta: rm, hash_cache, has_hash })
         }
         .LazySeq { thunk, seq_val, realized, meta } => {
             let rt = validate_and_remap_val_fast(thunk, str_entries, obj_alive, bounds, host_remap, "LazySeq.thunk")?
@@ -3407,6 +3606,9 @@ priv fn thaw_vm_inner(
         hamt_nodes: move hamt_nodes
         free_hamt_nodes: move free_hamt_nodes
         live_hamt_nodes
+        btree_nodes: []
+        free_btree_nodes: []
+        live_btree_nodes: 0
         intern: jolt.vm.intern.InternTables {
             keywords: move keywords
             sym_spellings: move sym_spellings
@@ -3440,6 +3642,61 @@ priv fn thaw_vm_inner(
 
     // 3. Pass 2: Validate EVERY JVal, structural index, and remap EVERY HostFnId.
     validate_and_remap_heap_objs(mut heap, bounds, host_remap)?
+
+    // Bulk-load thawed SortedMap and BTreeSeq entries into B+tree pool after JVal remapping.
+    for psm in move hm.pending_sorted_maps {
+        let rc = validate_and_remap_val(psm.comparator, heap.intern.strings.entries, heap.objs, bounds, host_remap, "SortedMap.comparator")?
+        let rm = validate_and_remap_val(psm.meta, heap.intern.strings.entries, heap.objs, bounds, host_remap, "SortedMap.meta")?
+        let remapped_entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(psm.entries.len())
+        for pair in psm.entries {
+            let rk = validate_and_remap_val(pair.0, heap.intern.strings.entries, heap.objs, bounds, host_remap, "SortedMap.key")?
+            let rv = validate_and_remap_val(pair.1, heap.intern.strings.entries, heap.objs, bounds, host_remap, "SortedMap.val")?
+            remapped_entries.push((rk, rv))
+        }
+        let cnt = remapped_entries.len().to_u32()
+        let root = jolt.vm.ops.btree_bulk_load(mut heap, remapped_entries)
+        heap.objs[psm.slot_idx].obj = .SortedMap {
+            comparator: rc
+            root
+            count: cnt
+            meta: rm
+            hash_cache: psm.hash_cache
+            has_hash: psm.has_hash
+        }
+    }
+    for pbs in move hm.pending_btree_seqs {
+        let rm = validate_and_remap_val(pbs.meta, heap.intern.strings.entries, heap.objs, bounds, host_remap, "BTreeSeq.meta")?
+        let remapped_entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(pbs.entries.len())
+        for pair in pbs.entries {
+            let rk = validate_and_remap_val(pair.0, heap.intern.strings.entries, heap.objs, bounds, host_remap, "BTreeSeq.key")?
+            let rv = validate_and_remap_val(pair.1, heap.intern.strings.entries, heap.objs, bounds, host_remap, "BTreeSeq.val")?
+            remapped_entries.push((rk, rv))
+        }
+        let ordered_entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = if pbs.ascending {
+            move remapped_entries
+        } else {
+            let rev_e: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(remapped_entries.len())
+            let ri = remapped_entries.len()
+            while ri > 0 {
+                ri -= 1
+                rev_e.push(remapped_entries[ri])
+            }
+            move rev_e
+        }
+        let root = jolt.vm.ops.btree_bulk_load(mut heap, ordered_entries)
+        let nodes: Vec<u32> = []
+        let idxs: Vec<u32> = []
+        if root != jolt.vm.value.NO_ID {
+            jolt.vm.ops.btree_push_down(heap, root, pbs.ascending, mut nodes, mut idxs)
+        }
+        heap.objs[pbs.slot_idx].obj = .BTreeSeq {
+            nodes: move nodes
+            idxs: move idxs
+            ascending: pbs.ascending
+            mode: pbs.mode
+            meta: rm
+        }
+    }
 
     // Validate & remap FnProtos + rewrite OP_CALL_HOST + verify bytecode.
     let protos = move dp.protos
@@ -3615,10 +3872,12 @@ priv fn thaw_vm_inner(
             live_strings: 0
             live_vec_nodes: 0
             live_hamt_nodes: 0
+            live_btree_nodes: 0
             freed_objs: 0
             freed_strings: 0
             freed_vec_nodes: 0
             freed_hamt_nodes: 0
+            freed_btree_nodes: 0
             next_threshold: jolt.vm.heap.GC_MIN_THRESHOLD
         }
         preempt_quantum: pq
@@ -3636,6 +3895,7 @@ priv fn thaw_vm_inner(
         min_gc_threshold: 0u64
         external_gc_driver: false
         saved_ready_queues: []
+        switch_caches: Map.new()
     }
     .Ok(move vm)
 }

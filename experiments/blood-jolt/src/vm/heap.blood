@@ -14,6 +14,9 @@ pub const ARRAY_MAP_THRESHOLD: u64 = 8
 pub const HAMT_BRANCH_BITS: u32 = 5
 pub const HAMT_BRANCH_MASK: u32 = 0x1f
 
+pub const BT_LEAF_MAX: u64 = 16
+pub const BT_INNER_MAX: u64 = 32
+
 pub const ESCAPE_LIVE: u8 = 0
 pub const ESCAPE_SPENT: u8 = 1
 pub const ESCAPE_EXPIRED: u8 = 2
@@ -27,6 +30,7 @@ pub const GC_MIN_THRESHOLD: u64 = 256
 pub enum VecNodeKind {
     Free
     Internal { children: Vec<u32> }
+    RrbBranch { sizes: Vec<u32>, children: Vec<u32> }
     Leaf { items: Vec<jolt.vm.value.JVal> }
 }
 
@@ -60,6 +64,23 @@ pub struct HamtNodeSlot {
     pub gen: u32
     pub edit_id: u64
     pub kind: HamtNodeKind
+}
+
+// ============================================================================
+// Persistent B+tree Node Pool (SortedMap / SortedSet)
+// ============================================================================
+
+pub enum BTreeNodeKind {
+    Free
+    Leaf { keys: Vec<jolt.vm.value.JVal>, vals: Vec<jolt.vm.value.JVal> }
+    Inner { max_keys: Vec<jolt.vm.value.JVal>, children: Vec<u32> }
+}
+
+pub struct BTreeNodeSlot {
+    pub alive: bool
+    pub marked: bool
+    pub gen: u32
+    pub kind: BTreeNodeKind
 }
 
 // ============================================================================
@@ -144,17 +165,41 @@ pub enum HeapObj {
     MapEntry { key: jolt.vm.value.JVal, val: jolt.vm.value.JVal }
     SortedMap {
         comparator: jolt.vm.value.JVal
-        entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+        root: u32
+        count: u32
         meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
     }
     HashSet { map_val: jolt.vm.value.JVal, meta: jolt.vm.value.JVal }
     TransientSet { tmap_val: jolt.vm.value.JVal, persisted: bool }
-    SortedSet { smap_val: jolt.vm.value.JVal, meta: jolt.vm.value.JVal }
+    SortedSet {
+        smap_val: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
+    }
+    BTreeSeq {
+        nodes: Vec<u32>
+        idxs: Vec<u32>
+        ascending: bool
+        mode: u8
+        meta: jolt.vm.value.JVal
+    }
+    VecSeq {
+        vec_val: jolt.vm.value.JVal
+        idx: u32
+        end: u32
+        rev: bool
+        meta: jolt.vm.value.JVal
+    }
     Queue {
         front: jolt.vm.value.JVal
         rear: jolt.vm.value.JVal
         count: u32
         meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
     }
     LazySeq {
         thunk: jolt.vm.value.JVal
@@ -287,6 +332,10 @@ pub struct Heap {
     pub free_hamt_nodes: Vec<u32>
     pub live_hamt_nodes: u64
 
+    pub btree_nodes: Vec<BTreeNodeSlot>
+    pub free_btree_nodes: Vec<u32>
+    pub live_btree_nodes: u64
+
     pub intern: jolt.vm.intern.InternTables
     pub host_roots: Vec<jolt.vm.value.JVal>
     pub jvm_val_ids: Map<u64, JvmValIdentity>
@@ -313,6 +362,9 @@ pub fn Heap.new() -> Heap {
         hamt_nodes: []
         free_hamt_nodes: []
         live_hamt_nodes: 0
+        btree_nodes: []
+        free_btree_nodes: []
+        live_btree_nodes: 0
         intern: jolt.vm.intern.InternTables.new()
         host_roots: []
         jvm_val_ids: Map.new()
@@ -470,6 +522,35 @@ pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) ->
     id
 }
 
+pub fn alloc_btree_node(mut heap: Heap, move kind: BTreeNodeKind) -> u32 {
+    let id = if !heap.free_btree_nodes.is_empty() {
+        let last = heap.free_btree_nodes.len() - 1
+        let reused = heap.free_btree_nodes[last]
+        heap.free_btree_nodes.truncate(last)
+        let prev_gen = heap.btree_nodes[reused.to_u64()].gen
+        heap.btree_nodes[reused.to_u64()] = BTreeNodeSlot {
+            alive: true
+            marked: false
+            gen: prev_gen
+            kind: move kind
+        }
+        reused
+    } else {
+        let next_id = heap.btree_nodes.len().to_u32()
+        assert next_id != jolt.vm.value.NO_ID
+        heap.btree_nodes.push(BTreeNodeSlot {
+            alive: true
+            marked: false
+            gen: 0
+            kind: move kind
+        })
+        next_id
+    }
+    heap.live_btree_nodes += 1
+    heap.total_allocs += 1
+    id
+}
+
 pub fn alloc_string(mut heap: Heap, s: str) -> jolt.vm.value.JVal {
     heap.total_allocs += 1
     jolt.vm.intern.alloc_string(mut heap.intern.strings, s)
@@ -520,7 +601,7 @@ pub fn pop_roots(mut heap: Heap, saved_len: u64) {
 }
 
 pub fn total_live_count(heap: Heap) -> u64 {
-    heap.live_objs + heap.intern.strings.live_count + heap.live_vec_nodes + heap.live_hamt_nodes
+    heap.live_objs + heap.intern.strings.live_count + heap.live_vec_nodes + heap.live_hamt_nodes + heap.live_btree_nodes
 }
 
 pub fn should_gc(heap: Heap) -> bool {
