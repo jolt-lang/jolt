@@ -283,7 +283,7 @@ priv fn split_qualified_sym_str(s: str) -> Option<(str, str)> {
     .None
 }
 
-priv fn should_load_require(req: jolt.comp.cache.CachedRequireSpec) -> bool {
+pub fn should_load_require(req: jolt.comp.cache.CachedRequireSpec) -> bool {
     if req.as_alias.is_some()
         && req.alias.is_none()
         && req.refers.is_empty()
@@ -1081,11 +1081,10 @@ priv fn parse_import_spec_jval(
     .Err("invalid :import spec in ns form")
 }
 
-priv fn parse_full_ns_form(
+pub fn parse_ns_form(
+    env: jolt.vm.var_ns.VmEnv,
     heap: jolt.vm.heap.Heap,
-    form: jolt.vm.value.JVal,
-    has_defmacro: bool,
-    has_top_level_require: bool
+    form: jolt.vm.value.JVal
 ) -> Result<jolt.comp.cache.CachedNsSpec, str> {
     if !jolt.comp.form.is_list(heap, form) {
         return .Err("ns form must be a list")
@@ -1097,7 +1096,7 @@ priv fn parse_full_ns_form(
     let .Some((ns_opt, nm)) = jolt.comp.form.symbol_parts(heap, items[1]) else {
         return .Err("ns name must be a symbol")
     }
-    let spec = empty_cached_ns_spec(full_sym_str(ns_opt, nm), has_defmacro, has_top_level_require)
+    let spec = empty_cached_ns_spec(full_sym_str(ns_opt, nm), false, false)
     let idx: u64 = 2
     if idx < items.len() && items[idx].is_string() {
         spec.doc = .Some(jolt.vm.intern.get_str(heap.intern.strings, items[idx].as_string_id()))
@@ -1173,6 +1172,25 @@ priv fn parse_full_ns_form(
                         for s in syms {
                             if jolt.comp.form.symbol_name(heap, s) is .Some(en) {
                                 push_unique(mut spec.refer_clojure_excludes, move en)
+                            }
+                        }
+                    }
+                    j += 2
+                } else if is_bare_kw(heap, citems[j], "only") {
+                    let keep: Set<str> = Set.new()
+                    if jolt.comp.form.is_vector(heap, citems[j + 1]) || jolt.comp.form.is_list(heap, citems[j + 1]) {
+                        let syms = jolt.comp.form.seq_items(heap, citems[j + 1])
+                        for s in syms {
+                            if jolt.comp.form.symbol_name(heap, s) is .Some(kn) {
+                                let _ = keep.insert(move kn)
+                            }
+                        }
+                    }
+                    let core_u = env.core_ns_id.to_u64()
+                    if core_u < env.namespaces.len() {
+                        for ck in env.namespaces[core_u].mappings.keys_view() {
+                            if !keep.contains(ck) {
+                                push_unique(mut spec.refer_clojure_excludes, ck.clone())
                             }
                         }
                     }
@@ -1274,14 +1292,13 @@ priv fn wire_single_require(
     .Ok(())
 }
 
-priv fn wire_ns_spec(
+pub fn apply_ns_spec_wiring(
     mut vm: jolt.vm.eval.Vm,
     spec: jolt.comp.cache.CachedNsSpec,
     file: str
-) -> Result<(), jolt.comp.compiler.CompileDiag> {
+) -> Result<u32, jolt.comp.compiler.CompileDiag> {
     let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, spec.name)
     init_default_jvm_imports_loader(mut vm.env, ns_id)
-    set_current_ns_var(mut vm, spec.name)
     let nsu = ns_id.to_u64()
     vm.env.namespaces[nsu].exclusions = Set.new()
     for i in 0..spec.refer_clojure_excludes.len() {
@@ -1301,6 +1318,17 @@ priv fn wire_ns_spec(
     let rks = spec.refer_clojure_renames.keys_view()
     let rvs = spec.refer_clojure_renames.values_view()
     for i in 0..rks.len() {
+        let _ = vm.env.namespaces[nsu].exclusions.insert(rks[i].clone())
+        let from_core = match vm.env.namespaces[nsu].refers.get_view(rks[i]) {
+            .Some(vid_v) => {
+                let vi = vid_v.to_owned().to_u64()
+                vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
+            }
+            .None => false
+        }
+        if from_core {
+            let _ = vm.env.namespaces[nsu].refers.remove(rks[i])
+        }
         if jolt.vm.var_ns.find_var(vm.env, "clojure.core", rks[i]) is .Some(vid) {
             vm.env.namespaces[nsu].refers.insert(rvs[i].clone(), vid)
         }
@@ -1321,6 +1349,16 @@ priv fn wire_ns_spec(
             vm.env.namespaces[nsu].imports.insert(imp.class_name.clone(), jolt.vm.var_ns.STD_JVM_IMPORT_BASE + scid)
         }
     }
+    .Ok(ns_id)
+}
+
+priv fn wire_ns_spec(
+    mut vm: jolt.vm.eval.Vm,
+    spec: jolt.comp.cache.CachedNsSpec,
+    file: str
+) -> Result<(), jolt.comp.compiler.CompileDiag> {
+    let _ = apply_ns_spec_wiring(mut vm, spec, file)?
+    set_current_ns_var(mut vm, spec.name)
     .Ok(())
 }
 
@@ -1558,6 +1596,7 @@ priv struct EvalFrameState {
     entry_proto_ids: Vec<u32>
     extra_deps: Vec<str>
     extra_file_hashes: Vec<(str, u64)>
+    ns_reloaded: Set<str>
     forms_evaled: u64
 }
 
@@ -1747,17 +1786,18 @@ priv fn try_eval_loader_directive(
     let args = items[1..items.len()]
 
     if is_core_or_bare_sym(vm.heap, items[0], "ns") {
-        let spec = match parse_full_ns_form(vm.heap, form, st.has_defmacro, st.has_top_level_require) {
+        let spec = match parse_ns_form(vm.env, vm.heap, form) {
             .Ok(s) => move s
             .Err(msg) => return .Err(mk_diag_from_form(vm.heap, form, st.file, msg))
         }
+        spec.has_defmacro = st.has_defmacro
+        spec.has_top_level_require = st.has_top_level_require
         let target_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, spec.name)
         init_default_jvm_imports_loader(mut vm.env, target_ns_id)
         st.cur_ns = spec.name.clone()
         st.cur_ns_id = target_ns_id
         set_current_ns_var(mut vm, spec.name)
         // Strict DFS load order for every :require / :use dependency.
-        let ns_reloaded: Set<str> = Set.new()
         for i in 0..spec.r#requires.len() {
             let req = spec.r#requires[i]
             if should_load_require(req) {
@@ -1766,8 +1806,9 @@ priv fn try_eval_loader_directive(
                 if st.parent_reload_all {
                     load_ns_internal(mut loader, mut vm, req.ns_name, do_reload, do_reload_all, mut reloaded_set, host_dispatch_gc)?
                 } else {
-                    load_ns_internal(mut loader, mut vm, req.ns_name, do_reload, do_reload_all, mut ns_reloaded, host_dispatch_gc)?
+                    load_ns_internal(mut loader, mut vm, req.ns_name, do_reload, do_reload_all, mut st.ns_reloaded, host_dispatch_gc)?
                 }
+                push_unique(mut st.extra_deps, req.ns_name.clone())
             }
             wire_single_require(mut vm, target_ns_id, req, st.file)?
         }
@@ -2166,6 +2207,7 @@ priv fn compile_and_exec_tree(
     header: jolt.comp.deps.NsHeader,
     parent_reload_all: bool,
     mut reloaded_set: Set<str>,
+    ns_reloaded: Set<str>,
     host_dispatch_gc: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     loader.stats.cache_misses += 1
@@ -2186,6 +2228,7 @@ priv fn compile_and_exec_tree(
         entry_proto_ids: []
         extra_deps: []
         extra_file_hashes: []
+        ns_reloaded: ns_reloaded.clone()
         forms_evaled: 0
     }
 
@@ -2384,90 +2427,100 @@ priv fn load_ns_claimed(
                 header,
                 reload_all,
                 mut reloaded_set,
+                Set.new(),
                 host_dispatch_gc
             )
         }
         .Cached(entry) => {
-            let target_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, entry.ns_spec.name)
-            let pre_ns_snap = jolt.comp.cache.snapshot_ns(vm.env, target_ns_id)
-            // 1. Load and wire all required dependencies in exact source order (matching cold DFS).
-            // Defer :as-alias-only requires to wire_ns_spec inside load_cached_entry_after_deps so
-            // failed cache install/wiring rolls back any newly created alias target namespaces.
-            for i in 0..entry.ns_spec.r#requires.len() {
-                let req = entry.ns_spec.r#requires[i]
-                if should_load_require(req) {
-                    let do_reload = req.reload || reload_all
-                    let do_reload_all = req.reload_all || reload_all
-                    match load_ns_internal(mut loader, mut vm, req.ns_name, do_reload, do_reload_all, mut reloaded_set, host_dispatch_gc) {
-                        .Ok(()) => ()
-                        .Err(d) => {
-                            jolt.comp.cache.restore_ns_wiring(mut vm.env, move pre_ns_snap)
-                            return .Err(move d)
+            let probe_reloaded: Set<str> = Set.new()
+            if !reload {
+                let target_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, entry.ns_spec.name)
+                let pre_ns_snap = jolt.comp.cache.snapshot_ns(vm.env, target_ns_id)
+                // 1. Load and wire all required dependencies in exact source order (matching cold DFS).
+                // Defer :as-alias-only requires to wire_ns_spec inside load_cached_entry_after_deps so
+                // failed cache install/wiring rolls back any newly created alias target namespaces.
+                for i in 0..entry.ns_spec.r#requires.len() {
+                    let req = entry.ns_spec.r#requires[i]
+                    if should_load_require(req) {
+                        let do_reload = req.reload || reload_all
+                        let do_reload_all = req.reload_all || reload_all
+                        let lres = if reload_all {
+                            load_ns_internal(mut loader, mut vm, req.ns_name, do_reload, do_reload_all, mut reloaded_set, host_dispatch_gc)
+                        } else {
+                            load_ns_internal(mut loader, mut vm, req.ns_name, do_reload, do_reload_all, mut probe_reloaded, host_dispatch_gc)
                         }
-                    }
-                    match wire_single_require(mut vm, target_ns_id, req, unit.file) {
-                        .Ok(()) => ()
-                        .Err(d) => {
-                            jolt.comp.cache.restore_ns_wiring(mut vm.env, move pre_ns_snap)
-                            return .Err(move d)
+                        match lres {
+                            .Ok(()) => ()
+                            .Err(d) => {
+                                jolt.comp.cache.restore_ns_wiring(mut vm.env, move pre_ns_snap)
+                                return .Err(move d)
+                            }
+                        }
+                        match wire_single_require(mut vm, target_ns_id, req, unit.file) {
+                            .Ok(()) => ()
+                            .Err(d) => {
+                                jolt.comp.cache.restore_ns_wiring(mut vm.env, move pre_ns_snap)
+                                return .Err(move d)
+                            }
                         }
                     }
                 }
-            }
-            // 2. Verify transitive dependency macro fingerprint.
-            let actual_dep_hash = compute_dep_macro_hash(loader, entry.ns_spec)
-            let installed = false
-            if !reload && actual_dep_hash == entry.dep_macro_hash {
-                installed = load_cached_entry_after_deps(
-                    mut loader,
-                    mut vm,
-                    ns_name,
-                    unit.file,
-                    unit.source_hash,
-                    entry,
-                    host_dispatch_gc
-                )?
-                if installed {
-                    // Keep `.Cached(entry)` recorded in `loader.parsed`.
-                    let kept = ParsedUnit {
-                        ns_name: unit.ns_name.clone()
-                        file: unit.file.clone()
-                        source: unit.source.clone()
-                        source_hash: unit.source_hash
-                        static_requires: move unit.static_requires
-                        outcome: .Cached(move entry)
-                    }
-                    loader.parsed.insert(ns_name.clone(), move kept)
-                    return .Ok(())
-                }
-            } else if !reload {
-                if jolt.comp.cache.read_cache_entry(loader.cache, ns_name, unit.source_hash, actual_dep_hash) is .Ok(alt_entry) {
+                // 2. Verify transitive dependency macro fingerprint.
+                let actual_dep_hash = compute_dep_macro_hash(loader, entry.ns_spec)
+                let installed = false
+                if actual_dep_hash == entry.dep_macro_hash {
                     installed = load_cached_entry_after_deps(
                         mut loader,
                         mut vm,
                         ns_name,
                         unit.file,
                         unit.source_hash,
-                        alt_entry,
+                        entry,
                         host_dispatch_gc
                     )?
                     if installed {
+                        // Keep `.Cached(entry)` recorded in `loader.parsed`.
                         let kept = ParsedUnit {
                             ns_name: unit.ns_name.clone()
                             file: unit.file.clone()
                             source: unit.source.clone()
                             source_hash: unit.source_hash
                             static_requires: move unit.static_requires
-                            outcome: .Cached(move alt_entry)
+                            outcome: .Cached(move entry)
                         }
                         loader.parsed.insert(ns_name.clone(), move kept)
                         return .Ok(())
                     }
+                } else {
+                    if jolt.comp.cache.read_cache_entry(loader.cache, ns_name, unit.source_hash, actual_dep_hash) is .Ok(alt_entry) {
+                        installed = load_cached_entry_after_deps(
+                            mut loader,
+                            mut vm,
+                            ns_name,
+                            unit.file,
+                            unit.source_hash,
+                            alt_entry,
+                            host_dispatch_gc
+                        )?
+                        if installed {
+                            let kept = ParsedUnit {
+                                ns_name: unit.ns_name.clone()
+                                file: unit.file.clone()
+                                source: unit.source.clone()
+                                source_hash: unit.source_hash
+                                static_requires: move unit.static_requires
+                                outcome: .Cached(move alt_entry)
+                            }
+                            loader.parsed.insert(ns_name.clone(), move kept)
+                            return .Ok(())
+                        }
+                    }
                 }
+                jolt.comp.cache.restore_ns_wiring(mut vm.env, move pre_ns_snap)
             }
 
-            // 3. Stale/corrupt/macro-changed/reload fallback: restore ns wiring, re-parse from source and compile.
-            jolt.comp.cache.restore_ns_wiring(mut vm.env, move pre_ns_snap)
+            // 3. Stale/corrupt/macro-changed/reload fallback: re-parse from source and compile,
+            // sharing `probe_reloaded` so explicit :reload deps are never reloaded twice.
             let sbytes: [u8] = unit.source
             let tree = jolt.parser.parse_bytes(sbytes) catch {
                 perr => {
@@ -2489,6 +2542,7 @@ priv fn load_ns_claimed(
                 hdr,
                 reload_all,
                 mut reloaded_set,
+                probe_reloaded,
                 host_dispatch_gc
             )
         }
@@ -2684,6 +2738,7 @@ priv fn load_file_body(
         entry_proto_ids: []
         extra_deps: []
         extra_file_hashes: []
+        ns_reloaded: Set.new()
         forms_evaled: 0
     }
     let reloaded: Set<str> = Set.new()
@@ -2729,7 +2784,19 @@ priv fn load_file_body(
     jolt.vm.heap.pop_roots(mut vm.heap, file_meta_roots)
     loader.stats.ns_count += 1
     loader.stats.form_count += st.forms_evaled
-    .Ok((last_v, file_hash))
+    let base_spec = match st.ns_spec_opt {
+        .Some(s) => move s
+        .None => empty_cached_ns_spec("", st.has_defmacro, st.has_top_level_require)
+    }
+    let dep_src_hash = compute_dep_source_hash_full(loader, base_spec, st.extra_deps.view_of(), st.extra_file_hashes.view_of())
+    let dep_mac_hash = compute_dep_macro_hash_full(loader, base_spec, st.extra_deps.view_of(), st.extra_file_hashes.view_of())
+    let transitive_hash = if dep_src_hash != 0u64 || dep_mac_hash != 0u64 {
+        let th = fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(14695981039346656037u64, file_hash), dep_src_hash), dep_mac_hash)
+        if th == 0u64 { 1u64 } else { th }
+    } else {
+        file_hash
+    }
+    .Ok((last_v, transitive_hash))
 }
 
 priv fn load_file_with_gc_hashed(

@@ -1964,17 +1964,6 @@ priv fn push_padded_numeric_full(
     }
 }
 
-priv fn push_padded_numeric(
-    mut out: std.bytes.Bytes,
-    prefix: str,
-    body: str,
-    width: u64,
-    left_align: bool,
-    zero_pad: bool
-) {
-    push_padded_numeric_full(mut out, prefix, body, "", width, left_align, zero_pad)
-}
-
 priv fn add_grouping_commas(digits: str) -> str {
     let bs: [u8] = digits
     if bs.len() <= 3 {

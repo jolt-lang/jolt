@@ -1560,3 +1560,26 @@ test "jolt_phase6b4_rt_deftype_fallthrough_and_vector_import" {
     let r_comp = jolt.comp.compiler.eval_source_with(mut vm, "user", "(fn [] (.unknownRtMethod p6b4-rt-box 1))", "rt_fall.clj", test_host_dispatch)
     assert r_comp.is_ok()
 }
+
+test "jolt_comp_reg4_m06_field_ic_overflow_fallback" {
+    let vm = make_vm_bootstrapped()
+    // Fill field IC table to 255 with slot 0 pointing at an unrelated field name.
+    let bad_sym = jolt.vm.intern.intern_sym_spelling(mut vm.heap.intern.sym_spellings, .None, "unrelated_field")
+    let _ = jolt.vm.bytecode.add_get_field_ic_named(mut vm.ics, bad_sym)
+    for _ in 1..255 {
+        let _ = jolt.vm.bytecode.add_get_field_ic(mut vm.ics)
+    }
+    assert vm.ics.get_field.len() == 255
+    let src = "(defprotocol P (m [this x])) (def r (reify P (m [_ x] (+ x 10)))) (def p (proxy [] [] (compute [x] (+ x 20)))) [(m r 5) (.compute p 7)]"
+    let r_ev = jolt.comp.compiler.eval_source_with(mut vm, "user", src, "ic_ovf.clj", test_host_dispatch)
+    match r_ev {
+        .Ok(v) => {
+            assert jolt.vm.ops.vec_nth(vm.heap, v, 0u32) == .Ok(jolt.vm.value.JVal.fixnum(15))
+            assert jolt.vm.ops.vec_nth(vm.heap, v, 1u32) == .Ok(jolt.vm.value.JVal.fixnum(27))
+        }
+        .Err(d) => {
+            dbg(d.message)
+            assert false
+        }
+    }
+}

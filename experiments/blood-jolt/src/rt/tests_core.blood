@@ -2208,3 +2208,224 @@ test "jolt_phase6b4_compat_and_stdlib_regressions" {
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_vm_reg4_h03_completed_fiber_rooted_across_peer_gc" {
+    provide { std.sys.Host } {
+        let (vm, rt) = boot_vm()
+        jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+        let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+        let src = """
+        (fn []
+          (let [peer (jolt.fibers/spawn
+                       (fn []
+                         (jolt.fibers/yield)
+                         (System/gc)
+                         (dotimes [i 40] (str "junk-" i))
+                         (System/gc)
+                         :peer-ok))]
+            (jolt.fibers/yield)
+            (str "done-" 42)))
+        """
+        let f = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+        let base_roots = jolt.vm.heap.root_mark(vm.heap)
+        let r1 = match jolt.rt.core_natives.call_with_host(mut vm, mut rt, f, []) {
+            .Ok(v) => v
+            .Err(e) => { dbg(jolt.vm.eval.throwable_message(vm.heap, e)); assert false; jolt.vm.value.JVal.nil() }
+        }
+        assert jolt.vm.heap.root_mark(vm.heap) == base_roots
+        expect_str(vm, r1, "done-42")
+        // Also exercise exec_proto_with_host directly on the same proto.
+        let pid = match vm.heap.objs[f.as_obj_id().to_u64()].obj {
+            .Closure { proto_id, .. } => proto_id
+            _ => { assert false; 0u32 }
+        }
+        let r2 = match jolt.rt.core_natives.exec_proto_with_host(mut vm, mut rt, pid, []) {
+            .Ok(v) => v
+            .Err(e) => { dbg(jolt.vm.eval.throwable_message(vm.heap, e)); assert false; jolt.vm.value.JVal.nil() }
+        }
+        assert jolt.vm.heap.root_mark(vm.heap) == base_roots
+        expect_str(vm, r2, "done-42")
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    }
+}
+
+test "jolt_rt_reg4_h04_weak_ref_string_and_wrapper_liveness" {
+    provide { std.sys.Host } {
+        let (vm, rt) = boot_vm()
+        jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+        let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+        // A. WeakReference to a GC-managed StringId must clear & enqueue even after slot reuse.
+        let rq1 = core(mut vm, mut rt, "__jvm_new", [sv(mut vm, "java.lang.ref.ReferenceQueue")])
+        let s_target = jolt.vm.heap.alloc_string(mut vm.heap, "ephemeral-weak-str-h04")
+        let s_tid = s_target.as_string_id()
+        let wr1 = core(mut vm, mut rt, "__jvm_new", [sv(mut vm, "java.lang.ref.WeakReference"), s_target, rq1])
+        let rm2 = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, rq1)
+        jolt.vm.heap.push_root(mut vm.heap, wr1)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        // Allocate new strings to encourage StringId reuse.
+        let reused_s = jolt.vm.value.JVal.nil()
+        for i in 0..32 {
+            let ns = jolt.vm.heap.alloc_string(mut vm.heap, "reused-$i")
+            if ns.as_string_id() == s_tid { reused_s = ns }
+        }
+        assert core(mut vm, mut rt, "__jvm_method", [wr1, sv(mut vm, "get")]).is_nil()
+        if !reused_s.is_nil() {
+            assert core(mut vm, mut rt, "__jvm_method", [wr1, sv(mut vm, "refersTo"), reused_s]) == jolt.vm.value.JVal.false_val()
+        }
+        assert core(mut vm, mut rt, "__jvm_method", [rq1, sv(mut vm, "poll")]) == wr1
+        jolt.vm.heap.pop_roots(mut vm.heap, rm2)
+
+        // B. Swept WeakReference wrapper must NEVER be enqueued into a live ReferenceQueue.
+        let rq2 = core(mut vm, mut rt, "__jvm_new", [sv(mut vm, "java.lang.ref.ReferenceQueue")])
+        let obj2 = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.nil() })
+        let _wr2 = core(mut vm, mut rt, "__jvm_new", [sv(mut vm, "java.lang.ref.WeakReference"), obj2, rq2])
+        let rm3 = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, rq2)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        // Allocate objects to recycle freed ObjIds.
+        for _ in 0..32 {
+            let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.nil() })
+        }
+        assert core(mut vm, mut rt, "__jvm_method", [rq2, sv(mut vm, "poll")]).is_nil()
+        jolt.vm.heap.pop_roots(mut vm.heap, rm3)
+
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    }
+}
+
+test "jolt_rt_reg4_h05_cleaner_batch_rooted_during_nested_gc" {
+    provide { std.sys.Host } {
+        let (vm, rt) = boot_vm()
+        jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+        let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+        let src = """
+        (let [cl (java.lang.ref.Cleaner/create)
+              ran (atom [])]
+          ((fn []
+             (let [t1 (Object.)
+                   t2 (Object.)]
+               (.register cl t1 (fn []
+                                  (System/gc)
+                                  (dotimes [i 64] (fn [] i))
+                                  (swap! ran conj :c1)))
+               (.register cl t2 (fn []
+                                  (swap! ran conj :c2)))
+               nil)))
+          (System/gc)
+          [(count @ran) (contains? (set @ran) :c1) (contains? (set @ran) :c2)])
+        """
+        let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+        expect_str(vm, core(mut vm, mut rt, "pr-str", [res]), "[2 true true]")
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    }
+}
+
+test "jolt_vm_reg4_h06_multishot_cont_cannot_overwrite_realized_lazy" {
+    let (vm, rt) = boot_vm()
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let src = """
+    (let [;; Multi-shot continuation replay inside lazy-seq thunk
+          cc (jolt.scheme/proc "call/cc")
+          k-lz (atom nil)
+          ran-lz (atom 0)
+          ls (lazy-seq
+               (let [tag (cc (fn [k] (reset! k-lz k) :first))]
+                 (cons tag nil)))
+          f1 (first ls)
+          _ (when (zero? @ran-lz)
+              (swap! ran-lz inc)
+              (@k-lz :second))
+          f2 (first ls)
+          ;; Multi-shot continuation replay inside delay thunk
+          k-dl (atom nil)
+          ran-dl (atom 0)
+          dl (delay
+               (cc (fn [k] (reset! k-dl k) :v1)))
+          d1 @dl
+          _ (when (zero? @ran-dl)
+              (swap! ran-dl inc)
+              (@k-dl :v2))
+          d2 @dl
+          ;; Throwing delay caches exception and runs thunk exactly once
+          err-cnt (atom 0)
+          derr (delay (swap! err-cnt inc) (throw (ex-info "boom" {})))
+          e1 (try @derr (catch Exception e (ex-message e)))
+          e2 (try @derr (catch Exception e (ex-message e)))
+          e3 (try (deref derr) (catch Exception e (ex-message e)))]
+      [f1 f2 d1 d2 e1 e2 e3 @err-cnt (realized? derr)])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [res]), "[:first :first :v1 :v1 \"boom\" \"boom\" \"boom\" 1 true]")
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_rt_reg4_m07_print_method_inline_float_double" {
+    let (vm, rt) = boot_vm()
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let src = """
+    (do
+      (defmethod print-method Double [x w] (.write w (str "#D" x)))
+      (defmethod print-method Float [x w] (.write w (str "#F" x)))
+      (defmethod print-method Number [x w] (.write w (str "#N" x)))
+      (let [out [(pr-str 1.5) (pr-str (float 2.5)) (pr-str 7)]]
+        (remove-method print-method Double)
+        (remove-method print-method Float)
+        (remove-method print-method Number)
+        out))
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [res]), "[\"#D1.5\" \"#F2.5\" \"#N7\"]")
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_rt_reg4_m08_suppressed_exception_generation_and_jvm_store_gc" {
+    provide { std.sys.Host } {
+        let (vm, rt) = boot_vm()
+        jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+        let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+        // A. Suppressed exceptions keyed by (ObjId, gen) & pruned on GC sweep.
+        let ex1 = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "ex1", jolt.vm.value.JVal.nil())
+        let sup1 = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "sup1", jolt.vm.value.JVal.nil())
+        let ex1_oid = ex1.as_obj_id()
+        let ex1_gen = vm.heap.objs[ex1_oid.to_u64()].gen
+        let sup1_oid = sup1.as_obj_id()
+        let _ = core(mut vm, mut rt, "__jvm_method", [ex1, sv(mut vm, "addSuppressed"), sup1])
+        let old_key = jolt.rt.jvm_nio_util.obj_gen_key(ex1_oid, ex1_gen)
+        assert rt.jvm.suppressed_map.contains(old_key)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert !vm.heap.objs[sup1_oid.to_u64()].alive
+        assert !rt.jvm.suppressed_map.contains(old_key)
+        // Allocate new Throwables until ex1_oid is reused.
+        let reused_ex = jolt.vm.value.JVal.nil()
+        for i in 0..32 {
+            let ex_n = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "ex-$i", jolt.vm.value.JVal.nil())
+            if ex_n.as_obj_id() == ex1_oid { reused_ex = ex_n }
+        }
+        assert !reused_ex.is_nil()
+        assert vm.heap.objs[ex1_oid.to_u64()].gen != ex1_gen
+        let got_sup = core(mut vm, mut rt, "__jvm_method", [reused_ex, sv(mut vm, "getSuppressed")])
+        let sup_len = core(mut vm, mut rt, "__jvm_method", [got_sup, sv(mut vm, "length")])
+        assert sup_len == fx(0)
+
+        // B. JvmStore payloads traced through live wrappers only (dead ArrayList does not retain strings).
+        let s_dead = jolt.vm.heap.alloc_string(mut vm.heap, "dead-al-str-m08")
+        let s_keep = jolt.vm.heap.alloc_string(mut vm.heap, "keep-al-str-m08")
+        let al_dead = core(mut vm, mut rt, "__jvm_new", [sv(mut vm, "java.util.ArrayList")])
+        let _ = core(mut vm, mut rt, "__jvm_method", [al_dead, sv(mut vm, "add"), s_dead])
+        let al_keep = core(mut vm, mut rt, "__jvm_new", [sv(mut vm, "java.util.ArrayList")])
+        let _ = core(mut vm, mut rt, "__jvm_method", [al_keep, sv(mut vm, "add"), s_keep])
+        let rm2 = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, al_keep)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        assert !vm.heap.intern.strings.entries[s_dead.as_string_id().to_u64()].alive
+        assert vm.heap.intern.strings.entries[s_keep.as_string_id().to_u64()].alive
+        jolt.vm.heap.pop_roots(mut vm.heap, rm2)
+
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    }
+}

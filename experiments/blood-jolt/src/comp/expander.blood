@@ -177,10 +177,6 @@ priv fn is_bare_kw_eq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: st
     jolt.comp.form.is_bare_kw_eq(heap, v, target)
 }
 
-priv fn is_core_or_bare(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
-    jolt.comp.form.is_core_or_bare_sym(heap, v, target)
-}
-
 priv fn sync_read_ctx(ctx: ExpandCtx) -> jolt.comp.form.ReadContext {
     let rc = jolt.comp.form.ReadContext.with_ns(ctx.current_ns)
     rc.gensym_counter = ctx.gensym_counter

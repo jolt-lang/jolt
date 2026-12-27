@@ -56,6 +56,7 @@ priv fn reg_host(mut vm: jolt.vm.eval.Vm, name: str) -> u32 {
 pub fn ensure_compiler_runtime(mut vm: jolt.vm.eval.Vm) {
     if vm.host_fn_by_name.contains("jolt.interop/resolve-class")
         && vm.host_fn_by_name.contains("jolt.comp/record-get")
+        && vm.host_fn_by_name.contains("jolt.comp/find-type-method")
         && jolt.vm.var_ns.find_var(vm.env, "jolt.comp", "make-error").is_some()
         && jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*global-hierarchy*").is_some()
     {
@@ -65,6 +66,12 @@ pub fn ensure_compiler_runtime(mut vm: jolt.vm.eval.Vm) {
     let _ = reg_host(mut vm, "jolt.comp/record-assoc")
     let _ = reg_host(mut vm, "jolt.comp/deftype-get-field")
     let _ = reg_host(mut vm, "jolt.comp/deftype-set-field")
+    let _ = reg_host(mut vm, "jolt.comp/find-type-method")
+    let _ = reg_host(mut vm, "jolt.comp/try-type-field-or-err")
+    let _ = reg_host(mut vm, "jolt.comp/coerce-long-param")
+    let _ = reg_host(mut vm, "jolt.comp/coerce-long-return")
+    let _ = reg_host(mut vm, "jolt.comp/coerce-double")
+    let _ = reg_host(mut vm, "jolt.comp/exc-matches")
     let _ = reg_host(mut vm, "jolt.comp/map-to-record")
     let _ = reg_host(mut vm, "jolt.comp/extend-proto")
     let _ = reg_host(mut vm, "jolt.comp/proto-lookup")
@@ -1318,19 +1325,35 @@ pub fn dispatch_compiler_host(
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "not a delay", nil_v))
             }
             let du = args[0].as_obj_id().to_u64()
-            let (realized, val, fn_val) = match vm.heap.objs[du].obj {
-                .Delay { realized, val, fn_val, .. } => (realized, val, fn_val)
+            let (realized, val, err, fn_val) = match vm.heap.objs[du].obj {
+                .Delay { realized, val, err, fn_val } => (realized, val, err, fn_val)
                 _ => return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "not a delay", nil_v))
             }
             if realized {
+                if !err.is_nil() { return .Err(err) }
                 return .Ok(val)
             }
             match jolt.vm.eval.call_value(mut vm, fn_val, []) {
                 .Ok(res) => {
-                    vm.heap.objs[du].obj = .Delay { fn_val: nil_v, val: res, err: nil_v, realized: true }
+                    if vm.heap.objs[du].obj is .Delay { realized: r2, val: v2, err: e2, .. } {
+                        if r2 {
+                            if !e2.is_nil() { return .Err(e2) }
+                            return .Ok(v2)
+                        }
+                        vm.heap.objs[du].obj = .Delay { fn_val: nil_v, val: res, err: nil_v, realized: true }
+                    }
                     .Ok(res)
                 }
-                .Err(e) => .Err(e)
+                .Err(e) => {
+                    if vm.heap.objs[du].obj is .Delay { realized: r2, val: v2, err: e2, .. } {
+                        if r2 {
+                            if !e2.is_nil() { return .Err(e2) }
+                            return .Ok(v2)
+                        }
+                        vm.heap.objs[du].obj = .Delay { fn_val: nil_v, val: nil_v, err: e, realized: true }
+                    }
+                    .Err(e)
+                }
             }
         }
         "jolt.comp/lazy-seq-make" => {
@@ -1350,7 +1373,11 @@ pub fn dispatch_compiler_host(
                 if realized { return .Ok(seq_val) }
                 match jolt.vm.eval.call_value(mut vm, thunk, []) {
                     .Ok(res) => {
-                        vm.heap.objs[lu].obj = .LazySeq { thunk: nil_v, seq_val: res, realized: true, meta }
+                        if vm.heap.objs[lu].obj is .LazySeq { realized: r2, seq_val: sv2, meta: m2, .. } {
+                            if r2 { return .Ok(sv2) }
+                            vm.heap.objs[lu].obj = .LazySeq { thunk: nil_v, seq_val: res, realized: true, meta: m2 }
+                        }
+                        let _ = meta
                         return .Ok(res)
                     }
                     .Err(e) => return .Err(e)
@@ -2030,8 +2057,16 @@ priv fn get_or_add_field_ic(mut vm: jolt.vm.eval.Vm, mut cs: CompState, type_id:
     if vm.ics.get_field.len() >= 255 {
         return .None
     }
-    let ic = jolt.vm.bytecode.add_get_field_ic(mut vm.ics)
-    vm.ics.get_field[ic.to_u64()] = jolt.vm.bytecode.GetFieldIC { type_id, field_idx }
+    let tu = type_id.to_u64()
+    let fu = field_idx.to_u64()
+    let field_name_id = if tu < vm.env.types.len() && fu < vm.env.types[tu].fields.len() {
+        let fname = vm.env.types[tu].fields[fu].clone()
+        jolt.vm.intern.intern_sym_spelling(mut vm.heap.intern.sym_spellings, .None, fname)
+    } else {
+        jolt.vm.value.NO_ID
+    }
+    let ic = jolt.vm.bytecode.add_get_field_ic_named(mut vm.ics, field_name_id)
+    vm.ics.get_field[ic.to_u64()] = jolt.vm.bytecode.GetFieldIC { field_name_id, type_id, field_idx }
     cs.frames[t].field_ic_cache.insert(key, ic)
     .Some(ic)
 }
@@ -2132,16 +2167,6 @@ priv fn push_local_slot(mut cs: CompState, name: str, slot: LocalSlot) {
 // ============================================================================
 // Symbol & class resolution in VmEnv
 // ============================================================================
-
-priv fn resolve_ns_alias(env: jolt.vm.var_ns.VmEnv, cur_ns: str, ns_sym: str) -> str {
-    if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(nid) {
-        if env.namespaces[nid.to_u64()].aliases.get_view(ns_sym) is .Some(tid) {
-            let ti = tid.to_owned()
-            return env.namespaces[ti.to_u64()].name.clone()
-        }
-    }
-    ns_sym.clone()
-}
 
 priv fn resolve_var_id_q(env: jolt.vm.var_ns.VmEnv, cur_ns_id: u32, ns_raw: str, name: str) -> Option<u32> {
     let cu = cur_ns_id.to_u64()
@@ -3022,16 +3047,6 @@ priv fn is_unshadowed_in_cur_ns_cached(env: jolt.vm.var_ns.VmEnv, cnid: u32, nam
                 return false
             }
         }
-    }
-    true
-}
-
-priv fn is_unshadowed_in_cur_ns(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) -> bool {
-    if cur_ns == "clojure.core" {
-        return true
-    }
-    if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(cnid) {
-        return is_unshadowed_in_cur_ns_cached(env, cnid, name)
     }
     true
 }
@@ -5013,24 +5028,44 @@ priv fn compile_reify(
                 if ac > max_ac { max_ac = ac }
             }
             let base = max_ac
-            let fic = get_or_add_field_ic(mut vm, mut cs, tid, 0u16) ?? 0u8
+            let fic_opt = get_or_add_field_ic(mut vm, mut cs, tid, 0u16)
+            let t_consts: Vec<jolt.vm.value.JVal> = []
+            let get_field_hid: u32 = 0u32
+            if fic_opt.is_none() {
+                t_consts.push(jolt.vm.heap.alloc_string(mut vm.heap, "__methods"))
+                get_field_hid = reg_host(mut vm, "jolt.comp/deftype-get-field")
+            }
             for ci in 0..clauses.len() {
                 let citems = jolt.comp.form.seq_items(vm.heap, clauses[ci])
                 let ac = jolt.comp.form.seq_items(vm.heap, citems[0]).len().to_u16()
                 let entry_pc = t_code.len().to_u32()
-                t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, base.to_u8(), 0u8, fic))
+                if fic_opt is .Some(fic) {
+                    if base <= 255u16 {
+                        t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, base.to_u8(), 0u8, fic))
+                    } else {
+                        jolt.vm.bytecode.push_wide_reg(mut t_code, jolt.vm.bytecode.OP_GET_FIELD_IC, 0u8, base, 0u16, fic.to_u32())
+                    }
+                } else {
+                    t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, (base + 1u16).to_u8(), 0u8, 0u8))
+                    t_code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, (base + 2u16).to_u8(), 0u16))
+                    if base <= 255u16 && get_field_hid < 256u32 {
+                        t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, base.to_u8(), get_field_hid.to_u8(), 2u8))
+                    } else {
+                        jolt.vm.bytecode.push_wide_reg(mut t_code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, base, get_field_hid.to_u16(), 2u32)
+                    }
+                }
                 t_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, (base + 1u16).to_u8(), method_idx.to_i16()))
                 t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, base.to_u8(), base.to_u8(), (base + 1u16).to_u8()))
                 for k in 0..ac {
                     t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, (base + 1u16 + k).to_u8(), k.to_u8(), 0u8))
                 }
                 t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, base.to_u8(), ac.to_u8()))
-                t_arities.push(jolt.vm.bytecode.FnArity { param_count: ac, is_variadic: false, entry_pc, max_regs: max_ac + ac + 2u16 })
+                t_arities.push(jolt.vm.bytecode.FnArity { param_count: ac, is_variadic: false, entry_pc, max_regs: max_ac + ac + 3u16 })
             }
             let tp = jolt.vm.bytecode.FnProto {
                 id: 0, name: "__reify_${rid}_$mn", ns_name: cs.exp.current_ns.clone()
-                arities: move t_arities, max_regs: max_ac * 2u16 + 2u16, code: move t_code
-                consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+                arities: move t_arities, max_regs: max_ac * 2u16 + 3u16, code: move t_code
+                consts: move t_consts, upvalues: [], switches: [], handlers: [], line_table: []
                 call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
             }
             let tpid = jolt.vm.eval.register_proto(mut vm, move tp).ok() ?? vm.boot_proto_id
@@ -5117,24 +5152,44 @@ priv fn compile_proxy(
                 if ac > max_ac { max_ac = ac }
             }
             let base = max_ac
-            let fic = get_or_add_field_ic(mut vm, mut cs, tid, 0u16) ?? 0u8
+            let fic_opt = get_or_add_field_ic(mut vm, mut cs, tid, 0u16)
+            let t_consts: Vec<jolt.vm.value.JVal> = []
+            let get_field_hid: u32 = 0u32
+            if fic_opt.is_none() {
+                t_consts.push(jolt.vm.heap.alloc_string(mut vm.heap, "__methods"))
+                get_field_hid = reg_host(mut vm, "jolt.comp/deftype-get-field")
+            }
             for ci in 0..clauses.len() {
                 let citems = jolt.comp.form.seq_items(vm.heap, clauses[ci])
                 let ac = jolt.comp.form.seq_items(vm.heap, citems[0]).len().to_u16()
                 let entry_pc = t_code.len().to_u32()
-                t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, base.to_u8(), 0u8, fic))
+                if fic_opt is .Some(fic) {
+                    if base <= 255u16 {
+                        t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, base.to_u8(), 0u8, fic))
+                    } else {
+                        jolt.vm.bytecode.push_wide_reg(mut t_code, jolt.vm.bytecode.OP_GET_FIELD_IC, 0u8, base, 0u16, fic.to_u32())
+                    }
+                } else {
+                    t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, (base + 1u16).to_u8(), 0u8, 0u8))
+                    t_code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, (base + 2u16).to_u8(), 0u16))
+                    if base <= 255u16 && get_field_hid < 256u32 {
+                        t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, base.to_u8(), get_field_hid.to_u8(), 2u8))
+                    } else {
+                        jolt.vm.bytecode.push_wide_reg(mut t_code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, base, get_field_hid.to_u16(), 2u32)
+                    }
+                }
                 t_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, (base + 1u16).to_u8(), method_idx.to_i16()))
                 t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, base.to_u8(), base.to_u8(), (base + 1u16).to_u8()))
                 for k in 0..ac {
                     t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, (base + 1u16 + k).to_u8(), k.to_u8(), 0u8))
                 }
                 t_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, base.to_u8(), ac.to_u8()))
-                t_arities.push(jolt.vm.bytecode.FnArity { param_count: ac, is_variadic: false, entry_pc, max_regs: max_ac + ac + 2u16 })
+                t_arities.push(jolt.vm.bytecode.FnArity { param_count: ac, is_variadic: false, entry_pc, max_regs: max_ac + ac + 3u16 })
             }
             let tp = jolt.vm.bytecode.FnProto {
                 id: 0, name: "__proxy_${pid_num}_$mn", ns_name: cs.exp.current_ns.clone()
-                arities: move t_arities, max_regs: max_ac * 2u16 + 2u16, code: move t_code
-                consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+                arities: move t_arities, max_regs: max_ac * 2u16 + 3u16, code: move t_code
+                consts: move t_consts, upvalues: [], switches: [], handlers: [], line_table: []
                 call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
             }
             let tpid = jolt.vm.eval.register_proto(mut vm, move tp).ok() ?? vm.boot_proto_id
@@ -5647,7 +5702,8 @@ priv fn exec_proto_with_host(
         let ns_name = vm.env.namespaces[nsu].name.clone()
         vm.env.namespaces[nsu].name_val = jolt.vm.heap.alloc_string(mut vm.heap, ns_name)
     }
-    let (slot, _fid, _h) = jolt.vm.fiber.alloc_fiber_slot(
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
         mut vm,
         cur_ns_id,
         jolt.vm.value.NO_ID,
@@ -5655,6 +5711,7 @@ priv fn exec_proto_with_host(
         1u64,
         true
     )
+    jolt.vm.heap.push_root(mut vm.heap, hval)
     let ar = vm.protos[proto_id.to_u64()].arities[0]
     let max_r = vm.protos[proto_id.to_u64()].max_regs.to_u64()
     let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r)
@@ -5674,11 +5731,13 @@ priv fn exec_proto_with_host(
     }]
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
     jolt.vm.eval.run_scheduler_with(mut vm, host_dispatch)
-    match vm.fibers[su].state {
+    let out = match vm.fibers[su].state {
         .Done => .Ok(vm.fibers[su].result)
         .Dead => .Err(vm.fibers[su].error)
         _ => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "fiber did not terminate", nil_v))
     }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    out
 }
 
 priv fn eval_form_inner(

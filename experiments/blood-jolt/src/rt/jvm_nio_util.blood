@@ -624,7 +624,9 @@ pub struct RefQueueData {
 @derive(Copy)
 pub struct WeakRefData {
     pub self_val: jolt.vm.value.JVal
+    pub self_gen: u32
     pub referent: jolt.vm.value.JVal
+    pub referent_gen: u32
     pub queue_idx: Option<u32>
     pub enqueued: bool
     pub cleared: bool
@@ -633,6 +635,7 @@ pub struct WeakRefData {
 @derive(Copy)
 pub struct CleanableData {
     pub referent: jolt.vm.value.JVal
+    pub referent_gen: u32
     pub thunk: jolt.vm.value.JVal
     pub cleaned: bool
 }
@@ -721,7 +724,7 @@ pub struct JvmStore {
     pub unmod_lists: Vec<Vec<jolt.vm.value.JVal>>
     pub unmod_maps: Vec<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>>
     pub unmod_sets: Vec<Vec<jolt.vm.value.JVal>>
-    pub suppressed_map: Map<u32, Vec<jolt.vm.value.JVal>>
+    pub suppressed_map: Map<u64, Vec<jolt.vm.value.JVal>>
     pub matcher_ext: Map<u32, u32>
     pub regex_cache: jolt.rt.regex.RegexCache
     pub vfs_files: Map<str, Vec<u8>>
@@ -931,6 +934,58 @@ pub fn get_jvm_obj(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(u3
     .None
 }
 
+@overflow(wrap)
+pub fn obj_gen_key(oid: u32, gen: u32) -> u64 {
+    (oid.to_u64() << 32u64) | gen.to_u64()
+}
+
+pub fn val_gc_gen(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            return heap.objs[u].gen
+        }
+        return 0u32
+    }
+    if v.is_string() {
+        let u = v.as_string_id().to_u64()
+        if u < heap.intern.strings.entries.len() && heap.intern.strings.entries[u].alive {
+            return heap.intern.strings.entries[u].gen
+        }
+        return 0u32
+    }
+    0u32
+}
+
+pub fn is_weak_val_alive(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, expected_gen: u32) -> bool {
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        return u < heap.objs.len() && heap.objs[u].alive && heap.objs[u].gen == expected_gen
+    }
+    if v.is_string() {
+        let u = v.as_string_id().to_u64()
+        return u < heap.intern.strings.entries.len()
+            && heap.intern.strings.entries[u].alive
+            && heap.intern.strings.entries[u].gen == expected_gen
+    }
+    true
+}
+
+pub fn is_weak_val_marked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, expected_gen: u32) -> bool {
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        return u < heap.objs.len() && heap.objs[u].alive && heap.objs[u].marked && heap.objs[u].gen == expected_gen
+    }
+    if v.is_string() {
+        let u = v.as_string_id().to_u64()
+        return u < heap.intern.strings.entries.len()
+            && heap.intern.strings.entries[u].alive
+            && heap.intern.strings.entries[u].marked
+            && heap.intern.strings.entries[u].gen == expected_gen
+    }
+    true
+}
+
 // ============================================================================
 // GC tracing helpers (Phase 1B/3 integration)
 // ============================================================================
@@ -1016,7 +1071,7 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
         out_roots.push(store.comparators[idx].fn_val)
         return
     }
-    if kind == JVM_KIND_INFLATER_INPUT_STREAM && idx < store.inflater_streams.len() {
+    if (kind == JVM_KIND_INFLATER_INPUT_STREAM || kind == JVM_KIND_GZIP_INPUT_STREAM) && idx < store.inflater_streams.len() {
         out_roots.push(store.inflater_streams[idx].src_val)
         return
     }
@@ -1049,7 +1104,7 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
         }
         return
     }
-    if kind == JVM_KIND_RW_LOCK && idx < store.rw_locks.len() {
+    if (kind == JVM_KIND_RW_LOCK || kind == JVM_KIND_RW_READ_LOCK || kind == JVM_KIND_RW_WRITE_LOCK) && idx < store.rw_locks.len() {
         out_roots.push(store.rw_locks[idx].read_lock_val)
         out_roots.push(store.rw_locks[idx].write_lock_val)
         return
@@ -1118,6 +1173,41 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
     if kind == JVM_KIND_VAR_TBOX && idx < store.tbox_items.len() {
         out_roots.push(store.tbox_items[idx].thread)
         out_roots.push(store.tbox_items[idx].val)
+    }
+}
+
+pub fn gc_visit_throwable_suppressed(heap: jolt.vm.heap.Heap, store: JvmStore, oid: u32, mut out_roots: Vec<jolt.vm.value.JVal>) {
+    let u = oid.to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return
+    }
+    let key = obj_gen_key(oid, heap.objs[u].gen)
+    if store.suppressed_map.get_view(key) is .Some(sup_vec) {
+        for i in 0..sup_vec.len() {
+            out_roots.push(sup_vec[i])
+        }
+    }
+}
+
+pub fn gc_visit_jvm_singleton_roots(store: JvmStore, mut out_roots: Vec<jolt.vm.value.JVal>) {
+    if !store.big_endian_val.is_nil() { out_roots.push(store.big_endian_val) }
+    if !store.little_endian_val.is_nil() { out_roots.push(store.little_endian_val) }
+    if !store.sys_out_val.is_nil() { out_roots.push(store.sys_out_val) }
+    if !store.sys_err_val.is_nil() { out_roots.push(store.sys_err_val) }
+    if !store.main_thread_val.is_nil() { out_roots.push(store.main_thread_val) }
+    if !store.thread_mx_bean_val.is_nil() { out_roots.push(store.thread_mx_bean_val) }
+    if !store.default_fs_val.is_nil() { out_roots.push(store.default_fs_val) }
+    if !store.runtime_val.is_nil() { out_roots.push(store.runtime_val) }
+    if !store.var_unbound_val.is_nil() { out_roots.push(store.var_unbound_val) }
+    for tuv in store.time_unit_vals { out_roots.push(tuv) }
+    for v in store.link_option_vals { out_roots.push(v) }
+    for v in store.std_open_option_vals { out_roots.push(v) }
+    for v in store.map_mode_vals { out_roots.push(v) }
+    for v in store.copy_option_vals { out_roots.push(v) }
+    // Keep active cleaner thunks alive through the cycle in which their referent dies;
+    // referents themselves are intentionally NOT strongly rooted.
+    for cl in store.cleanables {
+        if !cl.cleaned { out_roots.push(cl.thunk) }
     }
 }
 
@@ -1243,25 +1333,25 @@ pub fn gc_visit_jvm_store(store: JvmStore, mut out_roots: Vec<jolt.vm.value.JVal
     }
 }
 
-pub fn gc_process_weak_refs(heap: jolt.vm.heap.Heap, mut store: JvmStore) -> Vec<jolt.vm.value.JVal> {
+pub fn gc_process_weak_refs_pre_sweep(heap: jolt.vm.heap.Heap, mut store: JvmStore) -> Vec<jolt.vm.value.JVal> {
     let i: u64 = 0
     while i < store.weak_refs.len() {
-        if !store.weak_refs[i].cleared {
-            let ref_v = store.weak_refs[i].referent
-            if ref_v.is_obj() {
-                let ru = ref_v.as_obj_id().to_u64()
-                if ru >= heap.objs.len() || !heap.objs[ru].alive {
-                    store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
-                    store.weak_refs[i].cleared = true
-                    if !store.weak_refs[i].enqueued {
-                        if store.weak_refs[i].queue_idx is .Some(qi) {
-                            let qu = qi.to_u64()
-                            if qu < store.ref_queues.len() {
-                                let sv = store.weak_refs[i].self_val
-                                store.ref_queues[qu].items.push(sv)
-                                store.weak_refs[i].enqueued = true
-                            }
-                        }
+        if !is_weak_val_marked(heap, store.weak_refs[i].self_val, store.weak_refs[i].self_gen) {
+            store.weak_refs[i].self_val = jolt.vm.value.JVal.nil()
+            store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
+            store.weak_refs[i].cleared = true
+        } else if !store.weak_refs[i].cleared
+            && !is_weak_val_marked(heap, store.weak_refs[i].referent, store.weak_refs[i].referent_gen)
+        {
+            store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
+            store.weak_refs[i].cleared = true
+            if !store.weak_refs[i].enqueued {
+                if store.weak_refs[i].queue_idx is .Some(qi) {
+                    let qu = qi.to_u64()
+                    if qu < store.ref_queues.len() {
+                        let sv = store.weak_refs[i].self_val
+                        store.ref_queues[qu].items.push(sv)
+                        store.weak_refs[i].enqueued = true
                     }
                 }
             }
@@ -1271,20 +1361,360 @@ pub fn gc_process_weak_refs(heap: jolt.vm.heap.Heap, mut store: JvmStore) -> Vec
     let pending_thunks: Vec<jolt.vm.value.JVal> = []
     let j: u64 = 0
     while j < store.cleanables.len() {
-        if !store.cleanables[j].cleaned {
-            let ref_v = store.cleanables[j].referent
-            if ref_v.is_obj() {
-                let ru = ref_v.as_obj_id().to_u64()
-                if ru >= heap.objs.len() || !heap.objs[ru].alive {
-                    store.cleanables[j].cleaned = true
-                    store.cleanables[j].referent = jolt.vm.value.JVal.nil()
-                    pending_thunks.push(store.cleanables[j].thunk)
-                }
-            }
+        if !store.cleanables[j].cleaned
+            && !is_weak_val_marked(heap, store.cleanables[j].referent, store.cleanables[j].referent_gen)
+        {
+            let th = store.cleanables[j].thunk
+            store.cleanables[j].cleaned = true
+            store.cleanables[j].referent = jolt.vm.value.JVal.nil()
+            store.cleanables[j].thunk = jolt.vm.value.JVal.nil()
+            pending_thunks.push(th)
         }
         j += 1
     }
     move pending_thunks
+}
+
+pub fn gc_process_weak_refs(heap: jolt.vm.heap.Heap, mut store: JvmStore) -> Vec<jolt.vm.value.JVal> {
+    let i: u64 = 0
+    while i < store.weak_refs.len() {
+        if !is_weak_val_alive(heap, store.weak_refs[i].self_val, store.weak_refs[i].self_gen) {
+            store.weak_refs[i].self_val = jolt.vm.value.JVal.nil()
+            store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
+            store.weak_refs[i].cleared = true
+        } else if !store.weak_refs[i].cleared
+            && !is_weak_val_alive(heap, store.weak_refs[i].referent, store.weak_refs[i].referent_gen)
+        {
+            store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
+            store.weak_refs[i].cleared = true
+            if !store.weak_refs[i].enqueued {
+                if store.weak_refs[i].queue_idx is .Some(qi) {
+                    let qu = qi.to_u64()
+                    if qu < store.ref_queues.len() {
+                        let sv = store.weak_refs[i].self_val
+                        store.ref_queues[qu].items.push(sv)
+                        store.weak_refs[i].enqueued = true
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let pending_thunks: Vec<jolt.vm.value.JVal> = []
+    let j: u64 = 0
+    while j < store.cleanables.len() {
+        if !store.cleanables[j].cleaned
+            && !is_weak_val_alive(heap, store.cleanables[j].referent, store.cleanables[j].referent_gen)
+        {
+            let th = store.cleanables[j].thunk
+            store.cleanables[j].cleaned = true
+            store.cleanables[j].referent = jolt.vm.value.JVal.nil()
+            store.cleanables[j].thunk = jolt.vm.value.JVal.nil()
+            pending_thunks.push(th)
+        }
+        j += 1
+    }
+    move pending_thunks
+}
+
+pub fn gc_sweep_jvm_store(heap: jolt.vm.heap.Heap, mut store: JvmStore) {
+    let nil_v = jolt.vm.value.JVal.nil()
+    // 1. Prune suppressed_map entries whose (ObjId, gen) Throwable is no longer live.
+    if store.suppressed_map.len() > 0 {
+        let kept_sup: Map<u64, Vec<jolt.vm.value.JVal>> = Map.new()
+        let sks = store.suppressed_map.keys_view()
+        let to_keep: Vec<u64> = []
+        for i in 0..sks.len() {
+            let k = sks[i]
+            let oid = (k >> 32u64).to_u32()
+            let gen = (k & 0xffff_ffffu64).to_u32()
+            let ou = oid.to_u64()
+            if ou < heap.objs.len() && heap.objs[ou].alive && heap.objs[ou].gen == gen {
+                to_keep.push(k)
+            }
+        }
+        for k in to_keep {
+            if store.suppressed_map.remove(k) is .Some(v) {
+                kept_sup.insert(k, move v)
+            }
+        }
+        store.suppressed_map = move kept_sup
+    }
+
+    // 2. Collect live JvmObj pool indices.
+    let live_ba: Vec<bool> = Vec.with_capacity(store.byte_arrays.len())
+    for _ in 0..store.byte_arrays.len() { live_ba.push(false) }
+    let live_bb: Vec<bool> = Vec.with_capacity(store.byte_buffers.len())
+    for _ in 0..store.byte_buffers.len() { live_bb.push(false) }
+    let live_al: Vec<bool> = Vec.with_capacity(store.array_lists.len())
+    for _ in 0..store.array_lists.len() { live_al.push(false) }
+    let live_dq: Vec<bool> = Vec.with_capacity(store.array_deques.len())
+    for _ in 0..store.array_deques.len() { live_dq.push(false) }
+    let live_hm: Vec<bool> = Vec.with_capacity(store.hash_maps.len())
+    for _ in 0..store.hash_maps.len() { live_hm.push(false) }
+    let live_hs: Vec<bool> = Vec.with_capacity(store.hash_sets.len())
+    for _ in 0..store.hash_sets.len() { live_hs.push(false) }
+    let live_ar: Vec<bool> = Vec.with_capacity(store.atomic_refs.len())
+    for _ in 0..store.atomic_refs.len() { live_ar.push(false) }
+    let live_oa: Vec<bool> = Vec.with_capacity(store.obj_arrays.len())
+    for _ in 0..store.obj_arrays.len() { live_oa.push(false) }
+    let live_tm: Vec<bool> = Vec.with_capacity(store.tree_maps.len())
+    for _ in 0..store.tree_maps.len() { live_tm.push(false) }
+    let live_ts: Vec<bool> = Vec.with_capacity(store.tree_sets.len())
+    for _ in 0..store.tree_sets.len() { live_ts.push(false) }
+    let live_ll: Vec<bool> = Vec.with_capacity(store.linked_lists.len())
+    for _ in 0..store.linked_lists.len() { live_ll.push(false) }
+    let live_lhm: Vec<bool> = Vec.with_capacity(store.linked_hash_maps.len())
+    for _ in 0..store.linked_hash_maps.len() { live_lhm.push(false) }
+    let live_opt: Vec<bool> = Vec.with_capacity(store.optionals.len())
+    for _ in 0..store.optionals.len() { live_opt.push(false) }
+    let live_cmp: Vec<bool> = Vec.with_capacity(store.comparators.len())
+    for _ in 0..store.comparators.len() { live_cmp.push(false) }
+    let live_ins: Vec<bool> = Vec.with_capacity(store.inflater_streams.len())
+    for _ in 0..store.inflater_streams.len() { live_ins.push(false) }
+    let live_gs: Vec<bool> = Vec.with_capacity(store.gzip_out_streams.len())
+    for _ in 0..store.gzip_out_streams.len() { live_gs.push(false) }
+    let live_bs: Vec<bool> = Vec.with_capacity(store.base64_in_streams.len())
+    for _ in 0..store.base64_in_streams.len() { live_bs.push(false) }
+    let live_cf: Vec<bool> = Vec.with_capacity(store.completable_futures.len())
+    for _ in 0..store.completable_futures.len() { live_cf.push(false) }
+    let live_cb: Vec<bool> = Vec.with_capacity(store.cyclic_barriers.len())
+    for _ in 0..store.cyclic_barriers.len() { live_cb.push(false) }
+    let live_ft: Vec<bool> = Vec.with_capacity(store.future_tasks.len())
+    for _ in 0..store.future_tasks.len() { live_ft.push(false) }
+    let live_bq: Vec<bool> = Vec.with_capacity(store.blocking_queues.len())
+    for _ in 0..store.blocking_queues.len() { live_bq.push(false) }
+    let live_rw: Vec<bool> = Vec.with_capacity(store.rw_locks.len())
+    for _ in 0..store.rw_locks.len() { live_rw.push(false) }
+    let live_th: Vec<bool> = Vec.with_capacity(store.threads.len())
+    for _ in 0..store.threads.len() { live_th.push(false) }
+    let live_ul: Vec<bool> = Vec.with_capacity(store.unmod_lists.len())
+    for _ in 0..store.unmod_lists.len() { live_ul.push(false) }
+    let live_um: Vec<bool> = Vec.with_capacity(store.unmod_maps.len())
+    for _ in 0..store.unmod_maps.len() { live_um.push(false) }
+    let live_us: Vec<bool> = Vec.with_capacity(store.unmod_sets.len())
+    for _ in 0..store.unmod_sets.len() { live_us.push(false) }
+    let live_pr: Vec<bool> = Vec.with_capacity(store.pushback_readers.len())
+    for _ in 0..store.pushback_readers.len() { live_pr.push(false) }
+    let live_zs: Vec<bool> = Vec.with_capacity(store.zip_out_streams.len())
+    for _ in 0..store.zip_out_streams.len() { live_zs.push(false) }
+    let live_rq: Vec<bool> = Vec.with_capacity(store.ref_queues.len())
+    for _ in 0..store.ref_queues.len() { live_rq.push(false) }
+    let live_ds: Vec<bool> = Vec.with_capacity(store.dir_streams.len())
+    for _ in 0..store.dir_streams.len() { live_ds.push(false) }
+    let live_li: Vec<bool> = Vec.with_capacity(store.list_iters.len())
+    for _ in 0..store.list_iters.len() { live_li.push(false) }
+    let live_tb: Vec<bool> = Vec.with_capacity(store.tbox_items.len())
+    for _ in 0..store.tbox_items.len() { live_tb.push(false) }
+
+    for slot in heap.objs {
+        if !slot.alive { continue }
+        if slot.obj is .JvmObj { kind, payload_idx, .. } {
+            let idx = payload_idx.to_u64()
+            if kind == JVM_KIND_BYTE_ARRAY && idx < live_ba.len() { live_ba[idx] = true }
+            else if kind == JVM_KIND_BYTE_BUFFER && idx < live_bb.len() { live_bb[idx] = true }
+            else if kind == JVM_KIND_FLOAT_BUFFER && idx < store.float_buffers.len() {
+                let bbi = store.float_buffers[idx].backing_bb_idx.to_u64()
+                if bbi < live_bb.len() { live_bb[bbi] = true }
+            }
+            else if kind == JVM_KIND_ARRAY_LIST && idx < live_al.len() { live_al[idx] = true }
+            else if kind == JVM_KIND_ARRAY_DEQUE && idx < live_dq.len() { live_dq[idx] = true }
+            else if (kind == JVM_KIND_HASH_MAP || kind == JVM_KIND_CONCURRENT_MAP) && idx < live_hm.len() { live_hm[idx] = true }
+            else if kind == JVM_KIND_HASH_SET && idx < live_hs.len() { live_hs[idx] = true }
+            else if kind == JVM_KIND_ATOMIC_REF && idx < live_ar.len() { live_ar[idx] = true }
+            else if kind == JVM_KIND_OBJ_ARRAY && idx < live_oa.len() { live_oa[idx] = true }
+            else if kind == JVM_KIND_TREE_MAP && idx < live_tm.len() { live_tm[idx] = true }
+            else if kind == JVM_KIND_TREE_SET && idx < live_ts.len() { live_ts[idx] = true }
+            else if kind == JVM_KIND_LINKED_LIST && idx < live_ll.len() { live_ll[idx] = true }
+            else if kind == JVM_KIND_LINKED_HASH_MAP && idx < live_lhm.len() { live_lhm[idx] = true }
+            else if kind == JVM_KIND_OPTIONAL && idx < live_opt.len() { live_opt[idx] = true }
+            else if kind == JVM_KIND_COMPARATOR && idx < live_cmp.len() { live_cmp[idx] = true }
+            else if (kind == JVM_KIND_INFLATER_INPUT_STREAM || kind == JVM_KIND_GZIP_INPUT_STREAM) && idx < live_ins.len() { live_ins[idx] = true }
+            else if kind == JVM_KIND_GZIP_OUTPUT_STREAM && idx < live_gs.len() { live_gs[idx] = true }
+            else if kind == JVM_KIND_BASE64_INPUT_STREAM && idx < live_bs.len() { live_bs[idx] = true }
+            else if kind == JVM_KIND_COMPLETABLE_FUTURE && idx < live_cf.len() { live_cf[idx] = true }
+            else if kind == JVM_KIND_CYCLIC_BARRIER && idx < live_cb.len() { live_cb[idx] = true }
+            else if kind == JVM_KIND_FUTURE_TASK && idx < live_ft.len() { live_ft[idx] = true }
+            else if kind == JVM_KIND_BLOCKING_QUEUE && idx < live_bq.len() { live_bq[idx] = true }
+            else if (kind == JVM_KIND_RW_LOCK || kind == JVM_KIND_RW_READ_LOCK || kind == JVM_KIND_RW_WRITE_LOCK) && idx < live_rw.len() { live_rw[idx] = true }
+            else if kind == JVM_KIND_THREAD && idx < live_th.len() { live_th[idx] = true }
+            else if kind == JVM_KIND_UNMODIFIABLE_LIST && idx < live_ul.len() { live_ul[idx] = true }
+            else if kind == JVM_KIND_UNMODIFIABLE_MAP && idx < live_um.len() { live_um[idx] = true }
+            else if kind == JVM_KIND_UNMODIFIABLE_SET && idx < live_us.len() { live_us[idx] = true }
+            else if kind == JVM_KIND_PUSHBACK_READER && idx < live_pr.len() { live_pr[idx] = true }
+            else if kind == JVM_KIND_ZIP_OUTPUT_STREAM && idx < live_zs.len() { live_zs[idx] = true }
+            else if kind == JVM_KIND_REF_QUEUE && idx < live_rq.len() { live_rq[idx] = true }
+            else if kind == JVM_KIND_DIRECTORY_STREAM && idx < live_ds.len() { live_ds[idx] = true }
+            else if kind == JVM_KIND_LIST_ITERATOR && idx < live_li.len() { live_li[idx] = true }
+            else if kind == JVM_KIND_VAR_TBOX && idx < live_tb.len() { live_tb[idx] = true }
+        }
+    }
+
+    // Follow ByteBuffer backing buffer/array links transitively.
+    let bb_changed = true
+    while bb_changed {
+        bb_changed = false
+        for i in 0..live_bb.len() {
+            if !live_bb[i] { continue }
+            if store.byte_buffers[i].backing_bb_idx is .Some(pbi) {
+                let pbu = pbi.to_u64()
+                if pbu < live_bb.len() && !live_bb[pbu] {
+                    live_bb[pbu] = true
+                    bb_changed = true
+                }
+            }
+            if store.byte_buffers[i].backing_arr_idx is .Some(bi) {
+                let bu = bi.to_u64()
+                if bu < live_ba.len() { live_ba[bu] = true }
+            }
+        }
+    }
+
+    // 3. Clear dead payload storage so unreachable JVals and byte buffers are released.
+    for i in 0..live_ba.len() {
+        if !live_ba[i] && !store.byte_arrays[i].is_empty() { store.byte_arrays[i].clear() }
+    }
+    for i in 0..live_bb.len() {
+        if !live_bb[i] && !store.byte_buffers[i].bytes.is_empty() { store.byte_buffers[i].bytes.clear() }
+    }
+    for i in 0..live_al.len() {
+        if !live_al[i] && !store.array_lists[i].is_empty() { store.array_lists[i].clear() }
+    }
+    for i in 0..live_dq.len() {
+        if !live_dq[i] && !store.array_deques[i].buf.is_empty() {
+            store.array_deques[i].buf.clear()
+            store.array_deques[i].head = 0
+            store.array_deques[i].count = 0
+        }
+    }
+    for i in 0..live_hm.len() {
+        if !live_hm[i] && !store.hash_maps[i].buckets.is_empty() {
+            store.hash_maps[i].buckets.clear()
+            store.hash_maps[i].count = 0
+        }
+    }
+    for i in 0..live_hs.len() {
+        if !live_hs[i] && !store.hash_sets[i].buckets.is_empty() {
+            store.hash_sets[i].buckets.clear()
+            store.hash_sets[i].count = 0
+        }
+    }
+    for i in 0..live_ar.len() {
+        if !live_ar[i] { store.atomic_refs[i] = nil_v }
+    }
+    for i in 0..live_oa.len() {
+        if !live_oa[i] && !store.obj_arrays[i].is_empty() { store.obj_arrays[i].clear() }
+    }
+    for i in 0..live_tm.len() {
+        if !live_tm[i] {
+            if !store.tree_maps[i].entries.is_empty() { store.tree_maps[i].entries.clear() }
+            store.tree_maps[i].comparator = nil_v
+        }
+    }
+    for i in 0..live_ts.len() {
+        if !live_ts[i] {
+            if !store.tree_sets[i].items.is_empty() { store.tree_sets[i].items.clear() }
+            store.tree_sets[i].comparator = nil_v
+        }
+    }
+    for i in 0..live_ll.len() {
+        if !live_ll[i] && !store.linked_lists[i].is_empty() { store.linked_lists[i].clear() }
+    }
+    for i in 0..live_lhm.len() {
+        if !live_lhm[i] && !store.linked_hash_maps[i].entries.is_empty() { store.linked_hash_maps[i].entries.clear() }
+    }
+    for i in 0..live_opt.len() {
+        if !live_opt[i] { store.optionals[i].val = nil_v }
+    }
+    for i in 0..live_cmp.len() {
+        if !live_cmp[i] { store.comparators[i].fn_val = nil_v }
+    }
+    for i in 0..live_ins.len() {
+        if !live_ins[i] {
+            store.inflater_streams[i].src_val = nil_v
+            if !store.inflater_streams[i].raw_input.is_empty() { store.inflater_streams[i].raw_input.clear() }
+            if !store.inflater_streams[i].decoded.is_empty() { store.inflater_streams[i].decoded.clear() }
+        }
+    }
+    for i in 0..live_gs.len() {
+        if !live_gs[i] {
+            store.gzip_out_streams[i].dst_val = nil_v
+            if !store.gzip_out_streams[i].buf.is_empty() { store.gzip_out_streams[i].buf.clear() }
+        }
+    }
+    for i in 0..live_bs.len() {
+        if !live_bs[i] {
+            store.base64_in_streams[i].src_val = nil_v
+            if !store.base64_in_streams[i].decoded.is_empty() { store.base64_in_streams[i].decoded.clear() }
+        }
+    }
+    for i in 0..live_cf.len() {
+        if !live_cf[i] {
+            store.completable_futures[i].val = nil_v
+            store.completable_futures[i].exc = nil_v
+        }
+    }
+    for i in 0..live_cb.len() {
+        if !live_cb[i] { store.cyclic_barriers[i].action = nil_v }
+    }
+    for i in 0..live_ft.len() {
+        if !live_ft[i] {
+            store.future_tasks[i].callable = nil_v
+            store.future_tasks[i].result = nil_v
+            store.future_tasks[i].exc = nil_v
+        }
+    }
+    for i in 0..live_bq.len() {
+        if !live_bq[i] && !store.blocking_queues[i].items.is_empty() { store.blocking_queues[i].items.clear() }
+    }
+    for i in 0..live_rw.len() {
+        if !live_rw[i] {
+            store.rw_locks[i].read_lock_val = nil_v
+            store.rw_locks[i].write_lock_val = nil_v
+        }
+    }
+    for i in 0..live_th.len() {
+        if !live_th[i] { store.threads[i].target = nil_v }
+    }
+    for i in 0..live_ul.len() {
+        if !live_ul[i] && !store.unmod_lists[i].is_empty() { store.unmod_lists[i].clear() }
+    }
+    for i in 0..live_um.len() {
+        if !live_um[i] && !store.unmod_maps[i].is_empty() { store.unmod_maps[i].clear() }
+    }
+    for i in 0..live_us.len() {
+        if !live_us[i] && !store.unmod_sets[i].is_empty() { store.unmod_sets[i].clear() }
+    }
+    for i in 0..live_pr.len() {
+        if !live_pr[i] {
+            store.pushback_readers[i].src_val = nil_v
+            if !store.pushback_readers[i].chars.is_empty() { store.pushback_readers[i].chars.clear() }
+            if !store.pushback_readers[i].pushback.is_empty() { store.pushback_readers[i].pushback.clear() }
+            store.pushback_readers[i].raw_str = ""
+        }
+    }
+    for i in 0..live_zs.len() {
+        if !live_zs[i] {
+            store.zip_out_streams[i].dst_val = nil_v
+            if !store.zip_out_streams[i].raw_buf.is_empty() { store.zip_out_streams[i].raw_buf.clear() }
+            if !store.zip_out_streams[i].cur_buf.is_empty() { store.zip_out_streams[i].cur_buf.clear() }
+        }
+    }
+    for i in 0..live_rq.len() {
+        if !live_rq[i] && !store.ref_queues[i].items.is_empty() { store.ref_queues[i].items.clear() }
+    }
+    for i in 0..live_ds.len() {
+        if !live_ds[i] && !store.dir_streams[i].items.is_empty() { store.dir_streams[i].items.clear() }
+    }
+    for i in 0..live_li.len() {
+        if !live_li[i] && !store.list_iters[i].items.is_empty() { store.list_iters[i].items.clear() }
+    }
+    for i in 0..live_tb.len() {
+        if !live_tb[i] {
+            store.tbox_items[i].thread = nil_v
+            store.tbox_items[i].val = nil_v
+        }
+    }
 }
 
 // ============================================================================

@@ -2060,16 +2060,18 @@ pub fn dispatch_throwable_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt
     if method == "addSuppressed" && args.len() == 1 {
         if args[0].is_nil() { return .Err("NullPointerException: Cannot suppress a null exception.") }
         if args[0].word == recv.word { return .Err("IllegalArgumentException: Self-suppression not permitted") }
-        let existing: Vec<jolt.vm.value.JVal> = match store.suppressed_map.lookup(oid) {
+        let key = jolt.rt.jvm_nio_util.obj_gen_key(oid, heap.objs[u].gen)
+        let existing: Vec<jolt.vm.value.JVal> = match store.suppressed_map.lookup(key) {
             .Some(v) => move v
             .None => []
         }
         existing.push(args[0])
-        store.suppressed_map.insert(oid, move existing)
+        store.suppressed_map.insert(key, move existing)
         return .Ok(jolt.vm.value.JVal.nil())
     }
     if method == "getSuppressed" && args.is_empty() {
-        let items: Vec<jolt.vm.value.JVal> = match store.suppressed_map.lookup(oid) {
+        let key = jolt.rt.jvm_nio_util.obj_gen_key(oid, heap.objs[u].gen)
+        let items: Vec<jolt.vm.value.JVal> = match store.suppressed_map.lookup(key) {
             .Some(v) => {
                 let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(v.len())
                 for e in v { out.push(e) }

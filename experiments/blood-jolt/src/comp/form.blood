@@ -310,10 +310,6 @@ priv fn make_diag(ctx: ReadContext, message: str, span: jolt.tokenizer.Span) -> 
     }
 }
 
-priv fn diag_from_parse_error(ctx: ReadContext, err: jolt.parser.ParseError) -> ReadDiag {
-    diag_from_parse_error_bytes(ctx, ctx.source_bytes.view_of(), err)
-}
-
 pub fn diag_from_parse_error_bytes(
     ctx: ReadContext,
     bytes: [u8],

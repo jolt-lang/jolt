@@ -739,7 +739,10 @@ pub fn dispatch_seq_host(
         if args.len() >= 2 && args[0].is_obj() {
             let u = args[0].as_obj_id().to_u64()
             if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
-                if vm.heap.objs[u].obj is .LazySeq { meta, .. } {
+                if vm.heap.objs[u].obj is .LazySeq { seq_val, realized, meta, .. } {
+                    if realized {
+                        return .Some(.Ok(seq_val))
+                    }
                     vm.heap.objs[u].obj = .LazySeq {
                         thunk: nil_v
                         seq_val: args[1]
