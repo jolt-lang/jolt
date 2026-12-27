@@ -634,7 +634,9 @@
     (cons "removeFirst" (lambda (self) (let ((o (al-first self))) (al-remove-at! self 0) o)))
     (cons "removeLast" (lambda (self) (let ((o (al-last self))) (al-remove-at! self (fx- (al-cnt self) 1)) o)))
     (cons "getFirst" al-first) (cons "getLast" al-last)))
-(register-host-methods! "arraylist" (append arraylist-methods arraylist-capacity-methods sequenced-list-methods))
+(register-host-methods! "arraylist"
+  (append arraylist-methods arraylist-capacity-methods sequenced-list-methods
+          (list (cons "clone" (lambda (self) (make-arraylist (al->list self)))))))
 (register-modcount! "arraylist" al-mc)
 (register-modcount! "linkedlist" al-mc)
 
