@@ -2689,7 +2689,6 @@
   (cond ((pmap? coll) (pmap-assoc coll k v))
         ((pvec? coll) (pvec-assoc coll (pvec-key-index! k) v))
         ((jolt-nil? coll) (pmap-assoc empty-pmap k v))
-        ((rec-coll-method coll "assoc") => (lambda (m) (jolt-invoke m coll k v)))
         ((reify-coll-method coll "clojure.lang.Associative" "assoc") => (lambda (m) (jolt-invoke m coll k v)))
         (else (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
                            (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
@@ -3199,7 +3198,13 @@
         ((and (jrec? coll) (jrec-plain? coll)) (jrec-plain-empty? coll))
         ;; arm dispatch before the general seq-based fallback
         (else (let loop ((as jolt-empty-arms))
-                (cond ((null? as) (jolt-nil? (jolt-seq coll)))
+                (cond ((null? as)
+                       ;; a Counted is asked its count, anything else its seq
+                       (if (if (jrec? coll)
+                               (jrec-type-isa? coll "clojure.lang.Counted")
+                               (jolt-counted? coll))
+                           (eqv? 0 (jolt-count coll))
+                           (jolt-nil? (jolt-seq coll))))
                       (((caar as) coll) ((cdar as) coll))
                       (else (loop (cdr as))))))))
 

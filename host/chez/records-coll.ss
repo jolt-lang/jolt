@@ -29,13 +29,29 @@
 ;; every other arm's predicate before reaching it. The jrec pair is in
 ;; eq-fast-probes, so no arm may claim one; this arm owns the MIXED pairs, which
 ;; still walk so a library arm for the other side's type is asked first.
-;;
+
+;; The slots of slot 12, by name. A METHODS vector goes with one derivation:
+;; read it afresh for each call, since an equals can extend a protocol.
+(define-syntax jrec-methods (syntax-rules () ((_ x) (vector-ref (jrdesc-ifc/i x) 12))))
+(define-syntax methods-equiv (syntax-rules () ((_ ms) (vector-ref ms 0))))
+(define-syntax methods-equals (syntax-rules () ((_ ms) (vector-ref ms 1))))
+(define-syntax methods-ipc? (syntax-rules () ((_ ms) (vector-ref ms 2))))
+(define-syntax methods-list? (syntax-rules () ((_ ms) (vector-ref ms 3))))
+(define-syntax methods-map? (syntax-rules () ((_ ms) (vector-ref ms 4))))
+(define-syntax methods-set? (syntax-rules () ((_ ms) (vector-ref ms 5))))
+(define-syntax methods-hash (syntax-rules () ((_ ms) (vector-ref ms 6))))
+(define-syntax methods-seq (syntax-rules () ((_ ms) (vector-ref ms 7))))
+(define-syntax methods-peek (syntax-rules () ((_ ms) (vector-ref ms 8))))
+(define-syntax methods-pop (syntax-rules () ((_ ms) (vector-ref ms 9))))
+(define-syntax methods-assoc (syntax-rules () ((_ ms) (vector-ref ms 10))))
+(define-syntax methods-tostring (syntax-rules () ((_ ms) (vector-ref ms 11))))
+
 ;; For two instances of one type the right side cannot contribute an
 ;; equiv the left lacks. The caller already ruled out identity. Read the
 ;; current descriptor on every comparison: an equals can extend a protocol.
 (define (jrec-same-type=? x y)
-  (let* ((ifc (jrdesc-ifc/i x)) (methods (vector-ref ifc 12)))
-    (cond ((or (vector-ref methods 0) (vector-ref methods 1))
+  (let* ((ifc (jrdesc-ifc/i x)) (ms (vector-ref ifc 12)))
+    (cond ((or (methods-equiv ms) (methods-equals ms))
            => (lambda (m) (if (jolt-truthy? (jolt-site-kept (m x y))) #t #f)))
           (else (and (vector-ref ifc 3) (jrec=? x y))))))
 ;; Array maps compare the stored key on the left, in slot order. Keep
@@ -61,9 +77,9 @@
 (define (jrec-equiv=?-walk a ia b)
   (let* ((ib (and (jrec? b)
                   (if (and ia (eq? (jrec-desc a) (jrec-desc b))) ia (jrdesc-ifc-of b)))))
-    (cond ((if ia (vector-ref (vector-ref ia 12) 2) (jrec-eq-other-coll? a))
+    (cond ((if ia (methods-ipc? (vector-ref ia 12)) (jrec-eq-other-coll? a))
            (jrec-ipc-equiv a ia b ib))
-          ((if ib (vector-ref (vector-ref ib 12) 2) (jrec-eq-other-coll? b))
+          ((if ib (methods-ipc? (vector-ref ib 12)) (jrec-eq-other-coll? b))
            (jrec-ipc-equiv b ib a ia))
           (ia (jrec-equals a ia b ib))
           (else #f))))
@@ -80,9 +96,9 @@
   (cond ((not ix)
          (let ((po (vector-ref io 12)))
            (cond ((or (jolt-sequential? x) (jolt-lazyseq? x))
-                  (and (vector-ref po 3) (seq=? x o)))
+                  (and (methods-list? po) (seq=? x o)))
                  ((jolt-map? x)
-                  (and (vector-ref po 4)
+                  (and (methods-map? po)
                        (= (jolt-count x) (jolt-count o))
                        (let loop ((s (jolt-seq x)))
                          (or (jolt-nil? s)
@@ -91,19 +107,19 @@
                                     (jolt=2 (jolt-nth e 1 jolt-nil) (jolt-get o k jolt-nil))
                                     (loop (jolt-next s))))))))
                  ((or (jolt-set? x) (htable-sorted-set? x))
-                  (and (vector-ref po 5)
+                  (and (methods-set? po)
                        (= (jolt-count x) (jolt-count o))
                        (let loop ((s (jolt-seq o)))
                          (or (jolt-nil? s)
                              (and (jolt-truthy? (jolt-contains? x (jolt-first s)))
                                   (loop (jolt-next s)))))))
                  (else #f))))
-        ((vector-ref (vector-ref ix 12) 0)
+        ((methods-equiv (vector-ref ix 12))
          => (lambda (m) (if (jolt-truthy? (jolt-site-kept (m x o))) #t #f)))
         (else (jrec-equals x ix o io))))
 ;; x.equals(o)
 (define (jrec-equals x ix o io)
-  (cond ((vector-ref (vector-ref ix 12) 1)
+  (cond ((methods-equals (vector-ref ix 12))
          => (lambda (m) (if (jolt-truthy? (jolt-site-kept (m x o))) #t #f)))
         ((vector-ref ix 3) (and io (vector-ref io 3) (jrec=? x o)))
         (else (eq? x o))))
@@ -129,7 +145,7 @@
 ;; unset (state-image.ss), the way the JVM marks __hasheq transient.
 (define (jrec-hasheq-slow x)
   (let ((ifc (jrdesc-ifc/i x)))
-    (cond ((vector-ref (vector-ref ifc 12) 6)
+    (cond ((methods-hash (vector-ref ifc 12))
            => (lambda (m) (declared-hash-int (jolt-site-kept (m x)))))
           (else
            (let ((h (if (vector-ref ifc 3) (jrec-hash x) (jolt-identity-hasheq x))))
@@ -190,18 +206,13 @@
 ;; and the call was a third of that hit (9 ns, #1713). Two global reads.
 (define-syntax jrdesc-ifc-epoch
   (syntax-rules () ((_) (fx+ jch-graph-epoch jolt-proto-epoch))))
-;; Equality always passes the receiver and the other value. Check the impl
-;; once per descriptor so each key comparison can call it without building
-;; and counting an argument list. A same-named method of a different arity
-;; or a non-procedure still gets jolt-invoke's normal dispatch and errors.
-(define (jrec-equality-method m)
-  (cond ((not m) #f)
-        ((proc-accepts? m 2) m)
-        (else (lambda (x o) (jolt-invoke m x o)))))
-(define (jrec-unary-method m)
-  (cond ((not m) #f)
-        ((proc-accepts? m 1) m)
-        (else (lambda (x) (jolt-invoke m x)))))
+;; RTAG's method NAME of ARGC arguments, the receiver counted, as a procedure to
+;; call with exactly that many, or #f. Found once per descriptor (slot 12), so a
+;; call builds and counts no argument list.
+(define (rtag-method rtag name argc)
+  (let ((m (find-method-any-protocol-arity rtag name argc)))
+    (if (or (not m) (procedure? m)) m
+        (lambda args (apply jolt-invoke m args)))))
 ;; The shape order is the JVM's print-method precedence, verified against it: ISeq
 ;; outranks IPersistentVector / IPersistentSet / IPersistentMap, and IRecord
 ;; outranks IPersistentMap (prefer-method), so a defrecord has no shape at all.
@@ -253,15 +264,8 @@
             ;; Derived here, so the get path pays the vector-ref it already pays
             ;; for the flags above rather than two string hashes per lookup.
             (and (not record?)
-                 (let ((m3 (find-method-any-protocol-arity rtag "valAt" 3))
-                       (m2 (find-method-any-protocol-arity rtag "valAt" 2)))
-                   ;; -arity falls back to ANY same-named impl when no arity
-                   ;; matches, so each half is confirmed against the procedure
-                   ;; before it is kept — a type declaring only (valAt [_ k])
-                   ;; must not be called with a not-found argument.
-                   (let ((m3 (and m3 (proc-accepts? m3 3) m3))
-                         (m2 (and m2 (proc-accepts? m2 2) m2)))
-                     (and (or m3 m2) (cons m3 m2)))))
+                 (let ((m3 (rtag-method rtag "valAt" 3)) (m2 (rtag-method rtag "valAt" 2)))
+                   (and (or m3 m2) (cons m3 m2))))
             ;; slot 7: the type's declared impl per method NAME (jrec-method),
             ;; filled on first ask. Here, and not a table of its own, so it is
             ;; retired with the rest of this vector when either epoch moves.
@@ -275,19 +279,20 @@
             (make-weak-eq-hashtable)
             ;; slot 11: jrec-type-isa?'s answer per interface NAME
             (make-weak-eq-hashtable)
-            ;; slot 12: collection methods and equality flags. First, the declared
-            ;; equiv and equals impls (either #f), and whether the type is an
-            ;; IPersistentCollection: a defrecord always is, and so is a type
-            ;; with an equiv impl, which an extend-type can add without a
-            ;; class-graph edge
-            ;; Slots 3-5 are what a jolt collection's own equiv asks of the
-            ;; other side (jrec-ipc-equiv): is it a java.util.List or Sequential,
-            ;; a java.util.Map that is not an IPersistentMap or also declares
-            ;; MapEquivalence (APersistentMap.equiv's test — flatland's ordered
-            ;; map passes it, a defrecord does not), a java.util.Set.
-            (let ((equiv (find-method-any-protocol rtag "equiv")))
-              (vector (jrec-equality-method equiv)
-                      (jrec-equality-method (find-method-any-protocol rtag "equals"))
+            ;; slot 12: the methods the core fns call on every use, and what
+            ;; equality asks of the type, read through the methods-* names above.
+            ;; Only the callable is kept, never an answer: each can read mutable
+            ;; state. The type is an IPersistentCollection when it is a defrecord
+            ;; or has an equiv impl, which an extend-type can add without a
+            ;; class-graph edge. The three after it are what a jolt collection's
+            ;; own equiv asks of the other side (jrec-ipc-equiv): is it a
+            ;; java.util.List or Sequential, a java.util.Map that is not an
+            ;; IPersistentMap or also declares MapEquivalence
+            ;; (APersistentMap.equiv's test — flatland's ordered map passes it, a
+            ;; defrecord does not), a java.util.Set.
+            (let ((equiv (rtag-method rtag "equiv" 2)))
+              (vector equiv
+                      (rtag-method rtag "equals" 2)
                       (and (or record? equiv (jch-isa? tag "clojure.lang.IPersistentCollection")) #t)
                       (and (not record?)
                            (or (tag-declares-sequential? rtag) (jch-isa? tag "java.util.List")) #t)
@@ -296,18 +301,12 @@
                                (jch-isa? tag "clojure.lang.MapEquivalence"))
                            #t)
                       (and (jch-isa? tag "java.util.Set") #t)
-                      ;; 6-10: the value hash, seq, peek, pop and assoc. Keep
-                      ;; only the callable, never a result. All five can read
-                      ;; mutable state. As in jrec-cl, first registration wins.
-                      (jrec-unary-method (or (find-method-any-protocol rtag "hasheq")
-                                             (find-method-any-protocol rtag "hashCode")))
-                      (jrec-unary-method (find-method-any-protocol rtag "seq"))
-                      (jrec-unary-method (find-method-any-protocol rtag "peek"))
-                      (jrec-unary-method (find-method-any-protocol rtag "pop"))
-                      (let ((m (find-method-any-protocol rtag "assoc")))
-                        (cond ((not m) #f)
-                              ((proc-accepts? m 3) m)
-                              (else (lambda (x k v) (jolt-invoke m x k v)))))))
+                      (or (rtag-method rtag "hasheq" 1) (rtag-method rtag "hashCode" 1))
+                      (rtag-method rtag "seq" 1)
+                      (rtag-method rtag "peek" 1)
+                      (rtag-method rtag "pop" 1)
+                      (rtag-method rtag "assoc" 3)
+                      (rtag-method rtag "toString" 1)))
             ;; slot 13: jrec-dash-field-index's answers, "-name" -> slot or #f
             (make-weak-eq-hashtable)
             ;; slot 14: a PLAIN record — see jrec-plain? below
@@ -335,17 +334,7 @@
             ;; keeps the field form, as jrec-pr prints it. A deftype has no key
             ;; lookup of its own (records.ss jrec-ref). The deftype ctor indexes
             ;; the tag just before jch-set-supers!, whose epoch bump re-derives.
-            (or record? (not (hashtable-ref chez-deftype-tag-set tag #f)))
-            ;; slot 18: str asks for toString with just the receiver. Cache the
-            ;; method, never its result: it can read mutable fields.
-            (jrec-nullary-invoker (find-method-any-protocol-arity rtag "toString" 1)))))
-
-;; The arity lookup falls back to any same-named impl. Call a known match
-;; directly and leave a mismatch or non-procedure to jolt-invoke as before.
-(define (jrec-nullary-invoker f)
-  (cond ((not f) #f)
-        ((proc-accepts? f 1) f)
-        (else (lambda (x) (jolt-invoke f x)))))
+            (or record? (not (hashtable-ref chez-deftype-tag-set tag #f))))))
 ;; The derived vector of the descriptor asked last, as (desc . vector). Every
 ;; record op opens with jrdesc-ifc-of, and a weak-table probe is most of what a
 ;; plain record's count or contains? costs; a loop over one record type asks the
@@ -460,8 +449,8 @@
 ;; ...and by name AND arity (NARGS counts `this`), for the calls that pick one
 ;; arity of a method a type declares at several — every (.method rec …) interop
 ;; call and iface-method. Same cache, same keying; find-method-any-protocol-arity
-;; decides, including its any-arity fallback, which an interface's default method
-;; of that arity comes before (Map.remove(k, v), of a type that writes remove(k)).
+;; decides, then an interface's default method of that arity (Map.remove(k, v), of
+;; a type that writes remove(k)).
 (define (jrec-method-arity x method nargs)
   (let* ((t (vector-ref (jrdesc-ifc-of x) 9))
          (hit (assv nargs (hashtable-ref t method '()))))
@@ -471,9 +460,7 @@
         (let* ((own (if (and (fx=? nargs 1) (jrec-member-field x (keyword #f method)))
                         (find-class-nullary-method (jrec-rtag x) method)
                         (find-method-any-protocol-arity (jrec-rtag x) method nargs)))
-               (m (if (and own (proc-accepts? own nargs))
-                      own
-                      (or (and iface-default-hook (iface-default-hook x method (fx- nargs 1))) own))))
+               (m (or own (and iface-default-hook (iface-default-hook x method (fx- nargs 1))))))
           (jolt-with-mutex jrdesc-ifc-mutex
             (hashtable-set! t method (cons (cons nargs m) (hashtable-ref t method '()))))
           m))))
@@ -668,7 +655,7 @@
 (define %r-jolt-assoc1 jolt-assoc1)
 (define (jrec-assoc1 coll k v)
       (let ((ifc (jrdesc-ifc/i coll)))
-        (cond ((vector-ref (vector-ref ifc 12) 10)
+        (cond ((methods-assoc (vector-ref ifc 12))
                => (lambda (m) (m coll k v)))
               ;; Lookup on a deftype does not make it an Associative.
               ((not (jrec-record? coll)) (%r-jolt-assoc1 coll k v))
@@ -865,8 +852,9 @@
 ;; CharSequence after it, and everything else an IllegalArgumentException — which
 ;; is why the error arm is registered FIRST and reached LAST. Only the names that
 ;; imply Seqable would beat CharSequence there; Counted or Indexed alone do not,
-;; and jrec-coll-iface-names deliberately covers more than Seqable.
-(register-seq-arm! (lambda (x) (and (jrec? x) (jrec-declares-coll-iface? x)))
+;; and a type with neither a Seqable nor a CharSequence is an
+;; IllegalArgumentException.
+(register-seq-arm! (lambda (x) (and (jrec? x) (jrec-type-isa? x "clojure.lang.Seqable")))
   (lambda (x) (abstract-method-throw x "seq")))
 (register-seq-arm! (lambda (x) (jrec-charseq-method x "charAt"))
   (lambda (x) (jrec-charseq->seq x (jrec-charseq-length-method x) (jrec-cl x "charAt"))))
@@ -982,7 +970,7 @@
           (else (jolt-seq r)))))
 ;; This also serves empty? on a deftype. Its fallback already tests
 ;; (nil? (seq coll)), so there is no need to look up cons or first here.
-(define (jrec-seq-method x) (and (jrec? x) (vector-ref (vector-ref (jrdesc-ifc/i x) 12) 7)))
+(define (jrec-seq-method x) (and (jrec? x) (methods-seq (jrec-methods x))))
 
 (register-conj-arm! (lambda (coll) (jrec-cl coll "cons"))
   (lambda (coll x) (jolt-invoke (jrec-cl coll "cons") coll x)))
@@ -997,12 +985,12 @@
 ;; core.cache's LRU/LU caches lean on) dispatch to its methods.
 (define %r-jolt-peek jolt-peek)
 (set! jolt-peek (lambda (coll)
-  (cond ((and (jrec? coll) (vector-ref (vector-ref (jrdesc-ifc/i coll) 12) 8))
+  (cond ((and (jrec? coll) (methods-peek (jrec-methods coll)))
          => (lambda (m) (m coll)))
         (else (%r-jolt-peek coll)))))
 (define %r-jolt-pop jolt-pop)
 (set! jolt-pop (lambda (coll)
-  (cond ((and (jrec? coll) (vector-ref (vector-ref (jrdesc-ifc/i coll) 12) 9))
+  (cond ((and (jrec? coll) (methods-pop (jrec-methods coll)))
          => (lambda (m) (m coll)))
         (else (%r-jolt-pop coll)))))
 ;; A record that is an enum constant (java/enums.ss register-enum!) prints as

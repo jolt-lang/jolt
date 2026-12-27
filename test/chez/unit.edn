@@ -5775,6 +5775,15 @@
   {:suite "proxy" :label "proxy-super over interfaces alone reaches java.lang.Object"
    :expr "(let [o (proxy [Runnable] [] (run [] (proxy-super run)) (equals [x] (proxy-super equals x)) (hashCode [] (if (= (proxy-super hashCode) (System/identityHashCode this)) 1 0)))] [(.equals o o) (.equals o 1) (.hashCode o) (try (.run o) (catch Exception _ :no-super))])"
    :expected "[true false 1 :no-super]"}
+  {:suite "deftype-arity" :label "a method declared only at another arity leaves Object's own in place"
+   :expr "(do (definterface DtaI (toString [a]) (hashCode [a]) (equals [a b]) (assoc [a])) (deftype DtaA [x] DtaI (toString [_ a] \"other\") (hashCode [_ a] 5) (equals [_ a b] true) (assoc [_ a] 1)) (let [a (DtaA. 1) b (DtaA. 1)] [(boolean (re-find #\"DtaA@\" (str a))) (= (str a) (.toString a)) (.toString a 1) (= (.hashCode a) (System/identityHashCode a)) (= (hash a) (hash a)) (.hashCode a 1) (= a a) (= a b) (get {a 1} a) (get {a 1} b) (try (assoc a 1 2) (catch ClassCastException _ :cce))]))"
+   :expected "[true true \"other\" true true 5 true false 1 nil :cce]"}
+  {:suite "deftype-arity" :label "empty? asks a Counted its count, and seq of a type that is not Seqable is no ISeq"
+   :expr "(do (deftype DtaN [n] clojure.lang.Counted (count [_] n)) (deftype DtaL [m] clojure.lang.ILookup (valAt [_ k] (m k)) (valAt [_ k d] (m k d))) [(empty? (DtaN. 0)) (empty? (DtaN. 1)) (try (seq (DtaN. 1)) (catch IllegalArgumentException _ :iae)) (try (seq (DtaL. {})) (catch IllegalArgumentException _ :iae)) (empty? (reify clojure.lang.Counted (count [_] 0))) (empty? (reify clojure.lang.Counted (count [_] 3)))])"
+   :expected "[true false :iae :iae true false]"}
+  {:suite "deftype-arity" :label "a default method of java.util.Map answers the arity the type does not declare"
+   :expr "(do (deftype DtaM [m] java.util.Map (get [_ k] (get m k)) (remove [_ k] :one) (containsKey [_ k] (contains? m k)) (size [_] (count m))) (let [m (DtaM. {1 2})] [(.getOrDefault m 1 :d) (.getOrDefault m 5 :d) (.remove m 1) (.remove m 5 6)]))"
+   :expected "[2 :d :one false]"}
   {:suite "proxy" :label "an override wins over the inherited method"
    :expr "(let [q (proxy [clojure.lang.APersistentVector clojure.lang.IObj] [] (count [] 2) (nth [i] (inc i)) (meta [] {:m 1}) (withMeta [m] [:wm m]) (toString [] \"Q\") (invoke [& a] (vec a)) (peek [] :top))] [(meta q) (with-meta q {:x 1}) (str q) (q 1 2 3) (peek q) (first q)])"
    :expected "[{:m 1} [:wm {:x 1}] \"Q\" [1 2 3] :top 1]"}

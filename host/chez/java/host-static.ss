@@ -1835,8 +1835,7 @@
              => (lambda (f)
                   (if (procedure? f)
                       (let ((call (if hash?
-                                      (let ((m (jrec-nullary-invoker f)))
-                                        (lambda (x) (declared-hash-int (m x))))
+                                      (lambda (x) (declared-hash-int (f x)))
                                       f)))
                         (set-box! site (vector (jrec-desc obj) call arms epoch))
                         (apply call obj argl))

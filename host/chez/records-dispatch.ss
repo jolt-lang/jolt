@@ -1702,7 +1702,7 @@
 (set-str-tostring-hook!
   (lambda (v)
     (cond
-      ((and (jrec? v) (vector-ref (jrdesc-ifc/i v) 18))
+      ((and (jrec? v) (methods-tostring (jrec-methods v)))
        => (lambda (f)
             (if (fx=? (caar method-dispatch-arms) arm-priority-user-override)
                 (record-method-dispatch v "toString" jolt-nil)
@@ -2292,9 +2292,9 @@
 ;; used to be the record's print form with the # dropped.
 (register-str-render! jrec?
   (lambda (v)
-    (let ((f (find-method-any-protocol (jrec-rtag v) "toString")))
+    (let ((f (methods-tostring (jrec-methods v))))
       (if f
-          (jolt-invoke f v)
+          (f v)
           (string-append (jolt-class-label v) "@" (jolt-hex32 (jolt-java-hashcode v)))))))
 
 ;; a reify with a toString method renders through it, like the JVM.

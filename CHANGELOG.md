@@ -49,11 +49,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BufferedReader`, by up to twenty.
 - The hash of a proxy over `APersistentVector` or `APersistentSet` is kept in the
   proxy, as the JVM keeps it, instead of being worked out on every call.
+- A deftype's `toString`, `hashCode`, `hasheq`, `seq`, `peek`, `pop` and `assoc` are
+  found once per type rather than by name on every call, and a call site of
+  `.hashCode`, `.hasheq` or a vector's `count` and `nth` keeps the method it found.
+  Array maps keyed by records and `apply` of a variadic fn are faster too.
 - `jolt script` reads a deftype's fields and calls protocol methods through the same
   site caches as `jolt run`. Parsers run 18 to 30% faster there.
 
 ### Fixed
 
+- A deftype that declares `toString`, `hashCode` or `equals` only with other
+  arguments than `java.lang.Object`'s keeps Object's own. `str`, `hash` and `=` threw
+  ArityException.
+- `empty?` of a `clojure.lang.Counted` type asks its count, and `seq` of a type that
+  is not Seqable throws IllegalArgumentException. Both threw AbstractMethodError.
 - `(read r)` over `#_x )` answered end of input and threw away the rest of the
   stream. A closing delimiter where a form is required is "Unmatched delimiter" and
   the next read goes on past it, after `#_`, `^`, `'`, `@` and `#'` too.

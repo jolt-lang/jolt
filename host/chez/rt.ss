@@ -3718,8 +3718,8 @@
                            (set! hex (jolt-identity-hex x))
                            (if (and (jrec? x) (not (enum-constant? x))
                                     ;; under whatever name it was declared: Object or java.lang.Object
-                                    (not (find-method-any-protocol (jrec-rtag x) "toString"))
-                                    (not (find-method-any-protocol (jrec-rtag x) "hashCode")))
+                                    (not (jrec-method-arity x "toString" 1))
+                                    (not (jrec-method-arity x "hashCode" 1)))
                                (string-append cls "@" hex)
                                (jolt-object-content x))))))
          (cls (and (string? cls) cls))
