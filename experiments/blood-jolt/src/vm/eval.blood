@@ -2003,6 +2003,16 @@ priv fn call_callable_from_regs(
                     }
                     return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "TransientVector invoke requires non-negative integer index", jolt.vm.value.JVal.nil()))
                 }
+                .DeftypeInstance { type_id, .. } | .RecordInstance { type_id, .. } => {
+                    if lookup_user_iface_method_vm(vm, type_id, "invoke") is .Some(ifn) {
+                        let full_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(argc + 1)
+                        full_args.push(callee)
+                        for i in 0..argc {
+                            full_args.push(vm.fibers[su].regs[arg_base + i])
+                        }
+                        return call_callable(mut vm, slot, ifn, full_args, ret_reg, is_tail, jit_hot_threshold)
+                    }
+                }
                 _ => ()
             }
         }
@@ -2137,6 +2147,14 @@ priv fn call_callable(
                         }
                     }
                     return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "TransientVector invoke requires non-negative integer index", jolt.vm.value.JVal.nil()))
+                }
+                .DeftypeInstance { type_id, .. } | .RecordInstance { type_id, .. } => {
+                    if lookup_user_iface_method_vm(vm, type_id, "invoke") is .Some(ifn) {
+                        let full_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() + 1)
+                        full_args.push(callee)
+                        for a in args { full_args.push(a) }
+                        return call_callable(mut vm, slot, ifn, full_args, ret_reg, is_tail, jit_hot_threshold)
+                    }
                 }
                 _ => ()
             }
@@ -2389,7 +2407,124 @@ priv fn raise_exc(mut vm: Vm, slot: u32, exc: jolt.vm.value.JVal) -> DispatchRes
     })
 }
 
+@inline(never)
+priv fn lookup_user_iface_method_vm(vm: Vm, type_id: u32, method_name: str) -> Option<jolt.vm.value.JVal> {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*type-iface-methods*") else {
+        return .None
+    }
+    let root = vm.env.vars[vid.to_u64()].root
+    if root.is_nil() { return .None }
+    let tmap = jolt.vm.ops.map_get(vm.heap, root, jolt.vm.value.JVal.fixnum(type_id.to_i64()), jolt.vm.value.JVal.nil())
+    if tmap.is_nil() { return .None }
+    for pair in jolt.vm.ops.map_entries_raw(vm.heap, tmap) {
+        if pair.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, pair.0.as_string_id()) == method_name {
+            if !pair.1.is_nil() {
+                return .Some(pair.1)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+@inline(never)
+priv fn vm_type_implements_iface(vm: Vm, type_id: u32, iface_fqcn: str) -> bool {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*type-interfaces*") else {
+        return false
+    }
+    let root = vm.env.vars[vid.to_u64()].root
+    if root.is_nil() { return false }
+    let s = jolt.vm.ops.map_get(vm.heap, root, jolt.vm.value.JVal.fixnum(type_id.to_i64()), jolt.vm.value.JVal.nil())
+    if s.is_nil() || !jolt.vm.ops.is_set_val(vm.heap, s) { return false }
+    let items = jolt.vm.ops.set_items_raw(vm.heap, s)
+    for it in items {
+        if it.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, it.as_string_id()) == iface_fqcn {
+            return true
+        }
+    }
+    false
+}
+
+@inline(never)
+priv fn try_deftype_op_1(mut vm: Vm, slot: u32, target: jolt.vm.value.JVal, method: str, ret_reg: u16, jit_hot_threshold: u64) -> Option<DispatchResult> {
+    let type_id = match vm.heap.objs[target.as_obj_id().to_u64()].obj {
+        .DeftypeInstance { type_id, .. } => type_id
+        _ => return .None
+    }
+    if lookup_user_iface_method_vm(vm, type_id, method) is .Some(mf) {
+        return .Some(call_callable(mut vm, slot, mf, [target], ret_reg, false, jit_hot_threshold))
+    }
+    .None
+}
+
+@inline(never)
+priv fn try_deftype_op_2(mut vm: Vm, slot: u32, target: jolt.vm.value.JVal, a1: jolt.vm.value.JVal, method: str, ret_reg: u16, jit_hot_threshold: u64) -> Option<DispatchResult> {
+    let type_id = match vm.heap.objs[target.as_obj_id().to_u64()].obj {
+        .DeftypeInstance { type_id, .. } => type_id
+        _ => return .None
+    }
+    if lookup_user_iface_method_vm(vm, type_id, method) is .Some(mf) {
+        return .Some(call_callable(mut vm, slot, mf, [target, a1], ret_reg, false, jit_hot_threshold))
+    }
+    .None
+}
+
+@inline(never)
+priv fn try_deftype_op_3(mut vm: Vm, slot: u32, target: jolt.vm.value.JVal, a1: jolt.vm.value.JVal, a2: jolt.vm.value.JVal, method: str, ret_reg: u16, jit_hot_threshold: u64) -> Option<DispatchResult> {
+    let type_id = match vm.heap.objs[target.as_obj_id().to_u64()].obj {
+        .DeftypeInstance { type_id, .. } => type_id
+        _ => return .None
+    }
+    if lookup_user_iface_method_vm(vm, type_id, method) is .Some(mf) {
+        return .Some(call_callable(mut vm, slot, mf, [target, a1, a2], ret_reg, false, jit_hot_threshold))
+    }
+    .None
+}
+
+@inline(never)
+priv fn try_deftype_get_kw_ic(mut vm: Vm, slot: u32, obj: jolt.vm.value.JVal, kw: jolt.vm.value.JVal, au: u64, ret_reg: u16, jit_hot_threshold: u64) -> DispatchResult {
+    if try_deftype_op_2(mut vm, slot, obj, kw, "valAt", ret_reg, jit_hot_threshold) is .Some(res) {
+        return res
+    }
+    vm.fibers[slot.to_u64()].regs[au] = jolt.vm.value.JVal.nil()
+    .Continue
+}
+
+@inline(never)
+priv fn try_deftype_rest(mut vm: Vm, slot: u32, src: jolt.vm.value.JVal, ret_reg: u16, jit_hot_threshold: u64) -> Option<DispatchResult> {
+    let type_id = match vm.heap.objs[src.as_obj_id().to_u64()].obj {
+        .DeftypeInstance { type_id, .. } => type_id
+        _ => return .None
+    }
+    if lookup_user_iface_method_vm(vm, type_id, "more") is .Some(mf) {
+        return .Some(call_callable(mut vm, slot, mf, [src], ret_reg, false, jit_hot_threshold))
+    }
+    if lookup_user_iface_method_vm(vm, type_id, "next") is .Some(nf) {
+        return .Some(call_callable(mut vm, slot, nf, [src], ret_reg, false, jit_hot_threshold))
+    }
+    .None
+}
+
+@inline(never)
+priv fn try_deftype_seq(mut vm: Vm, slot: u32, src: jolt.vm.value.JVal, au: u64, ret_reg: u16, jit_hot_threshold: u64) -> Option<DispatchResult> {
+    let type_id = match vm.heap.objs[src.as_obj_id().to_u64()].obj {
+        .DeftypeInstance { type_id, .. } => type_id
+        _ => return .None
+    }
+    if lookup_user_iface_method_vm(vm, type_id, "seq") is .Some(sf) {
+        return .Some(call_callable(mut vm, slot, sf, [src], ret_reg, false, jit_hot_threshold))
+    }
+    if vm_type_implements_iface(vm, type_id, "clojure.lang.ISeq") || vm_type_implements_iface(vm, type_id, "clojure.lang.IndexedSeq") {
+        vm.fibers[slot.to_u64()].regs[au] = src
+        return .Some(.Continue)
+    }
+    .None
+}
+
 priv fn catch_matches(heap: jolt.vm.heap.Heap, catch_class: jolt.vm.value.JVal, exc: jolt.vm.value.JVal) -> bool {
+    if throwable_class_id(heap, exc) == jolt.vm.var_ns.CLASS_SYSTEM_EXIT {
+        return false
+    }
     if catch_class.is_nil() {
         return true
     }
@@ -3045,6 +3180,7 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
             }
             .Queue { count, .. } => return if count == 0u32 { 0 } else { 5 }
             .MapEntry { .. } => return 5
+            .DeftypeInstance { .. } => return 8
             _ => return 7
         }
     }
@@ -3439,6 +3575,12 @@ priv fn fast_make_range(mut vm: Vm, argc: u64, a0: jolt.vm.value.JVal, a1: jolt.
     }
 }
 
+priv fn fast_is_deftype(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .DeftypeInstance { .. })
+}
+
 priv fn fast_eval_small(
     mut vm: Vm,
     hid: u32,
@@ -3493,8 +3635,26 @@ priv fn fast_eval_small(
             }
             .Some(.Ok(jolt.vm.value.JVal.fixnum(0)))
         }
-        HFN_ST_IS_VECTOR | HFN_ST_VECTOR_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_vector(vm.heap, a0))))
-        HFN_ST_IS_COUNTED | HFN_ST_COUNTED_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_counted(vm.heap, a0))))
+        HFN_ST_IS_VECTOR => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_vector(vm.heap, a0))))
+        HFN_ST_VECTOR_Q => {
+            if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_vector(vm.heap, a0))))
+        }
+        HFN_ST_IS_COUNTED | HFN_ST_COUNTED_Q => {
+            let ok = if argc >= 1u64 {
+                if fast_is_counted(vm.heap, a0) {
+                    true
+                } else if a0.is_obj() {
+                    let au = a0.as_obj_id().to_u64()
+                    if au < vm.heap.objs.len() && vm.heap.objs[au].alive {
+                        if vm.heap.objs[au].obj is .DeftypeInstance { type_id, .. } {
+                            vm_type_implements_iface(vm, type_id, "clojure.lang.Counted")
+                        } else { false }
+                    } else { false }
+                } else { false }
+            } else { false }
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+        }
         HFN_ST_VEC_CONJ => {
             if argc != 2u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "vec-conj expects 2 args", nil_v))) }
             .Some(fast_map_err(mut vm, jolt.vm.ops.vec_conj(mut vm.heap, a0, a1)))
@@ -3545,6 +3705,13 @@ priv fn fast_eval_small(
         HFN_ST_CONJ => {
             if argc == 0u64 { return .Some(.Ok(vm.heap.empty_vec_val)) }
             if argc == 1u64 { return .Some(.Ok(a0)) }
+            if fast_is_deftype(vm.heap, a0)
+                || (fast_is_map(vm.heap, a0)
+                    && (fast_is_deftype(vm.heap, a1)
+                        || (argc >= 3u64 && fast_is_deftype(vm.heap, a2))
+                        || (argc >= 4u64 && fast_is_deftype(vm.heap, a3)))) {
+                return .None
+            }
             let acc = a0
             if argc >= 2u64 {
                 match vm_coll_conj(mut vm, acc, a1) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) }
@@ -3559,6 +3726,7 @@ priv fn fast_eval_small(
         }
         HFN_ST_ASSOC => {
             if argc == 3u64 {
+                if fast_is_deftype(vm.heap, a0) { return .None }
                 if vm_record_assoc(mut vm, a0, a1, a2) is .Some(r) {
                     return .Some(fast_map_err(mut vm, r))
                 }
@@ -3568,6 +3736,7 @@ priv fn fast_eval_small(
         }
         HFN_ST_DISSOC => {
             if argc == 0u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "dissoc expects at least 1 arg", nil_v))) }
+            if fast_is_deftype(vm.heap, a0) { return .None }
             let acc = a0
             if argc >= 2u64 {
                 match jolt.vm.ops.coll_dissoc(mut vm.heap, acc, a1) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) }
@@ -3597,6 +3766,7 @@ priv fn fast_eval_small(
         }
         HFN_ST_GET => {
             if argc != 2u64 && argc != 3u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "get expects 2 or 3 args", nil_v))) }
+            if fast_is_deftype(vm.heap, a0) { return .None }
             let nf = if argc == 3u64 { a2 } else { nil_v }
             if a0.is_string() {
                 if jolt.vm.ops.as_i64_exact(vm.heap, a1) is .Some(idx) {
@@ -3614,6 +3784,7 @@ priv fn fast_eval_small(
         HFN_ST_CONTAINS_Q => {
             if argc != 2u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "contains? expects 2 args", nil_v))) }
             if a0.is_nil() { return .Some(.Ok(b_f)) }
+            if fast_is_deftype(vm.heap, a0) { return .None }
             if fast_is_record(vm.heap, a0) {
                 let pairs = vm_record_to_entries(vm, a0)
                 for p in pairs {
@@ -3633,6 +3804,7 @@ priv fn fast_eval_small(
         HFN_ST_FIND => {
             if argc != 2u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "find expects 2 args", nil_v))) }
             if a0.is_nil() { return .Some(.Ok(nil_v)) }
+            if fast_is_deftype(vm.heap, a0) { return .None }
             if fast_is_record(vm.heap, a0) {
                 let pairs = vm_record_to_entries(vm, a0)
                 for p in pairs {
@@ -3684,6 +3856,7 @@ priv fn fast_eval_small(
         HFN_ST_PEEK => {
             if argc != 1u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "peek expects 1 arg", nil_v))) }
             if a0.is_nil() { return .Some(.Ok(nil_v)) }
+            if fast_is_deftype(vm.heap, a0) { return .None }
             if fast_is_vector(vm.heap, a0) {
                 let n = jolt.vm.ops.vec_count(vm.heap, a0)
                 return .Some(.Ok(if n == 0u32 { nil_v } else { jolt.vm.ops.vec_nth(vm.heap, a0, n - 1u32).ok() ?? nil_v }))
@@ -3699,6 +3872,7 @@ priv fn fast_eval_small(
         HFN_ST_POP => {
             if argc != 1u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "pop expects 1 arg", nil_v))) }
             if a0.is_nil() { return .Some(.Ok(nil_v)) }
+            if fast_is_deftype(vm.heap, a0) { return .None }
             if fast_is_vector(vm.heap, a0) { return .Some(fast_map_err(mut vm, jolt.vm.ops.vec_pop(mut vm.heap, a0))) }
             if fast_is_list(vm.heap, a0) {
                 return match vm.heap.objs[a0.as_obj_id().to_u64()].obj {
@@ -3713,6 +3887,7 @@ priv fn fast_eval_small(
         }
         HFN_ST_EMPTY => {
             if argc != 1u64 { return .None }
+            if fast_is_deftype(vm.heap, a0) { return .None }
             if fast_is_vector(vm.heap, a0) { return .Some(.Ok(vm.heap.empty_vec_val)) }
             if fast_is_set(vm.heap, a0) {
                 if a0.is_obj() && (vm.heap.objs[a0.as_obj_id().to_u64()].obj is .SortedSet { .. }) {
@@ -3800,15 +3975,42 @@ priv fn fast_eval_small(
         HFN_ST_RANGE => {
             if argc <= 3u64 { .Some(fast_make_range(mut vm, argc, a0, a1, a2)) } else { .None }
         }
-        HFN_ST_MAP_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_map(vm.heap, a0))))
-        HFN_ST_SET_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_set(vm.heap, a0))))
-        HFN_ST_LIST_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_list(vm.heap, a0))))
-        HFN_ST_SEQ_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_seq(vm.heap, a0))))
-        HFN_ST_COLL_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_coll(vm.heap, a0))))
-        HFN_ST_SEQUENTIAL_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_sequential(vm.heap, a0))))
-        HFN_ST_ASSOCIATIVE_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && (fast_is_map(vm.heap, a0) || fast_is_vector(vm.heap, a0)))))
-        HFN_ST_INDEXED_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_vector(vm.heap, a0))))
-        HFN_ST_REVERSIBLE_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && (fast_is_vector(vm.heap, a0) || (a0.is_obj() && (vm.heap.objs[a0.as_obj_id().to_u64()].obj is .SortedMap { .. } | .SortedSet { .. }))))))
+        HFN_ST_MAP_Q => {
+            if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_map(vm.heap, a0))))
+        }
+        HFN_ST_SET_Q => {
+            if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_set(vm.heap, a0))))
+        }
+        HFN_ST_LIST_Q => {
+            if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_list(vm.heap, a0))))
+        }
+        HFN_ST_SEQ_Q => {
+            if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_seq(vm.heap, a0))))
+        }
+        HFN_ST_COLL_Q => {
+            if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_coll(vm.heap, a0))))
+        }
+        HFN_ST_SEQUENTIAL_Q => {
+            if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_sequential(vm.heap, a0))))
+        }
+        HFN_ST_ASSOCIATIVE_Q => {
+            if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && (fast_is_map(vm.heap, a0) || fast_is_vector(vm.heap, a0)))))
+        }
+        HFN_ST_INDEXED_Q => {
+            if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_vector(vm.heap, a0))))
+        }
+        HFN_ST_REVERSIBLE_Q => {
+            if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && (fast_is_vector(vm.heap, a0) || (a0.is_obj() && (vm.heap.objs[a0.as_obj_id().to_u64()].obj is .SortedMap { .. } | .SortedSet { .. }))))))
+        }
         HFN_ST_RECORD_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_record(vm.heap, a0))))
         HFN_ST_TRANSIENT => {
             if argc != 1u64 { return .None }
@@ -4239,7 +4441,11 @@ priv fn fast_eval_small(
             }
             .Some(.Ok(jolt.vm.ops.coll_meta(vm.heap, a0)))
         }
-        HFN_CORE_WITH_META => if argc == 2u64 { .Some(fast_map_err(mut vm, jolt.vm.ops.coll_with_meta(mut vm.heap, a0, a1))) } else { .None }
+        HFN_CORE_WITH_META => {
+            if argc != 2u64 { return .None }
+            if fast_is_deftype(vm.heap, a0) { return .None }
+            .Some(fast_map_err(mut vm, jolt.vm.ops.coll_with_meta(mut vm.heap, a0, a1)))
+        }
         HFN_ST_GET_IN => {
             if argc != 2u64 && argc != 3u64 { return .None }
             let nf = if argc == 3u64 { a2 } else { nil_v }
@@ -4248,6 +4454,7 @@ priv fn fast_eval_small(
             let sentinel = jolt.vm.value.JVal.not_found()
             let cur = a0
             for k in ks {
+                if fast_is_deftype(vm.heap, cur) { return .None }
                 let nxt = if vm_record_get(vm, cur, k, sentinel) is .Some(rv) { rv } else { jolt.vm.ops.coll_get(vm.heap, cur, k, sentinel) }
                 if nxt.word == sentinel.word { return .Some(.Ok(nf)) }
                 cur = nxt
@@ -4275,6 +4482,9 @@ priv fn fast_eval_small(
             if argc == 0u64 { return .Some(.Ok(nil_v)) }
             if argc == 1u64 { return .Some(.Ok(a0)) }
             let ms: Vec<jolt.vm.value.JVal> = match argc { 2u64 => [a0, a1], 3u64 => [a0, a1, a2], _ => [a0, a1, a2, a3] }
+            for m in ms {
+                if fast_is_deftype(vm.heap, m) { return .None }
+            }
             let acc = nil_v
             for m in ms {
                 if m.is_nil() { continue }
@@ -4291,6 +4501,7 @@ priv fn fast_eval_small(
         }
         HFN_ST_SELECT_KEYS => {
             if argc != 2u64 { return .None }
+            if fast_is_deftype(vm.heap, a0) { return .None }
             let ks: Vec<jolt.vm.value.JVal> = []
             if !fast_push_eager_items(mut vm, a1, mut ks) { return .None }
             let sentinel = jolt.vm.value.JVal.not_found()
@@ -6474,6 +6685,9 @@ priv fn exec_inner_op(
         }
         jolt.vm.bytecode.OP_COUNT => {
             let target = vm.fibers[su].regs[bu]
+            if fast_is_deftype(vm.heap, target) {
+                if try_deftype_op_1(mut vm, slot, target, "count", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
             if find_unrealized_lazy_spine(vm.heap, target) is .Some(lz) {
                 return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
             }
@@ -6524,6 +6738,9 @@ priv fn exec_inner_op(
         jolt.vm.bytecode.OP_GET => {
             let col = vm.fibers[su].regs[bu]
             let key = vm.fibers[su].regs[cu]
+            if fast_is_deftype(vm.heap, col) {
+                if try_deftype_op_2(mut vm, slot, col, key, "valAt", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
             if vm_record_get(vm, col, key, nil_v) is .Some(v) {
                 vm.fibers[su].regs[au] = v
                 return .Continue
@@ -6537,6 +6754,9 @@ priv fn exec_inner_op(
             let col = vm.fibers[su].regs[bu]
             let key = vm.fibers[su].regs[cu]
             let nf = vm.fibers[su].regs[cu + 1]
+            if fast_is_deftype(vm.heap, col) {
+                if try_deftype_op_3(mut vm, slot, col, key, nf, "valAt", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
             if vm_record_get(vm, col, key, nf) is .Some(v) {
                 vm.fibers[su].regs[au] = v
                 return .Continue
@@ -6553,6 +6773,10 @@ priv fn exec_inner_op(
             }
             let ic = vm.ics.get_keyword[ic_idx]
             let obj = vm.fibers[su].regs[bu]
+            let kw = jolt.vm.value.JVal.keyword_id(ic.kw_id)
+            if fast_is_deftype(vm.heap, obj) {
+                return try_deftype_get_kw_ic(mut vm, slot, obj, kw, au, a.to_u16(), jit_hot_threshold)
+            }
             let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, obj)
             if tid != jolt.vm.value.NO_ID && tid == ic.type_id {
                 let ou = obj.as_obj_id().to_u64()
@@ -6579,7 +6803,6 @@ priv fn exec_inner_op(
                     return .Continue
                 }
             }
-            let kw = jolt.vm.value.JVal.keyword_id(ic.kw_id)
             if vm_record_get(vm, obj, kw, nil_v) is .Some(v) {
                 vm.fibers[su].regs[au] = v
                 return .Continue
@@ -6591,6 +6814,9 @@ priv fn exec_inner_op(
             let col = vm.fibers[su].regs[bu]
             let key = vm.fibers[su].regs[cu]
             let val = vm.fibers[su].regs[cu + 1]
+            if fast_is_deftype(vm.heap, col) {
+                if try_deftype_op_3(mut vm, slot, col, key, val, "assoc", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
             if vm_record_assoc(mut vm, col, key, val) is .Some(rres) {
                 return match rres {
                     .Ok(v) => { vm.fibers[su].regs[au] = v; .Continue }
@@ -6603,7 +6829,12 @@ priv fn exec_inner_op(
             }
         }
         jolt.vm.bytecode.OP_CONJ => {
-            match vm_coll_conj(mut vm, vm.fibers[su].regs[bu], vm.fibers[su].regs[cu]) {
+            let col = vm.fibers[su].regs[bu]
+            let item = vm.fibers[su].regs[cu]
+            if fast_is_deftype(vm.heap, col) {
+                if try_deftype_op_2(mut vm, slot, col, item, "cons", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
+            match vm_coll_conj(mut vm, col, item) {
                 .Ok(v) => { vm.fibers[su].regs[au] = v; .Continue }
                 .Err(msg) => {
                     let cid = if msg.contains("IllegalArgument") {
@@ -6617,6 +6848,9 @@ priv fn exec_inner_op(
         }
         jolt.vm.bytecode.OP_FIRST => {
             let src = vm.fibers[su].regs[bu]
+            if fast_is_deftype(vm.heap, src) {
+                if try_deftype_op_1(mut vm, slot, src, "first", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
             if find_unrealized_lazy_head(vm.heap, src) is .Some(lz) {
                 return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
             }
@@ -6627,6 +6861,9 @@ priv fn exec_inner_op(
         }
         jolt.vm.bytecode.OP_NEXT => {
             let src = vm.fibers[su].regs[bu]
+            if fast_is_deftype(vm.heap, src) {
+                if try_deftype_op_1(mut vm, slot, src, "next", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
             if find_unrealized_lazy_head(vm.heap, src) is .Some(lz) {
                 return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
             }
@@ -6643,6 +6880,9 @@ priv fn exec_inner_op(
         }
         jolt.vm.bytecode.OP_REST => {
             let src = vm.fibers[su].regs[bu]
+            if fast_is_deftype(vm.heap, src) {
+                if try_deftype_rest(mut vm, slot, src, a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
             if find_unrealized_lazy_head(vm.heap, src) is .Some(lz) {
                 return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
             }
@@ -6653,6 +6893,9 @@ priv fn exec_inner_op(
         }
         jolt.vm.bytecode.OP_SEQ => {
             let src = vm.fibers[su].regs[bu]
+            if fast_is_deftype(vm.heap, src) {
+                if try_deftype_seq(mut vm, slot, src, au, a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
             if find_unrealized_lazy_head(vm.heap, src) is .Some(lz) {
                 return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
             }
@@ -6960,19 +7203,24 @@ priv fn exec_inner_op(
         jolt.vm.bytecode.OP_INSTANCE_OF => {
             let obj = vm.fibers[su].regs[bu]
             let target_cls = vm.fibers[su].regs[cu]
-            let ok = if target_cls.is_class() {
-                let actual = if obj.is_obj() {
-                    let ou = obj.as_obj_id().to_u64()
-                    match vm.heap.objs[ou].obj {
-                        .Throwable { class_id, .. } => class_id
-                        .RecordInstance { type_id, .. } => jolt.vm.var_ns.CLASS_USER_BASE + type_id
-                        .DeftypeInstance { type_id, .. } => jolt.vm.var_ns.CLASS_USER_BASE + type_id
-                        _ => jolt.vm.var_ns.CLASS_OBJECT
-                    }
+            let ok = if !obj.is_nil() && target_cls.is_class() {
+                let target_cid = target_cls.as_class_id()
+                if target_cid == jolt.vm.var_ns.CLASS_OBJECT {
+                    true
                 } else {
-                    jolt.vm.var_ns.CLASS_OBJECT
+                    let actual = if obj.is_obj() {
+                        let ou = obj.as_obj_id().to_u64()
+                        match vm.heap.objs[ou].obj {
+                            .Throwable { class_id, .. } => class_id
+                            .RecordInstance { type_id, .. } => jolt.vm.var_ns.CLASS_USER_BASE + type_id
+                            .DeftypeInstance { type_id, .. } => jolt.vm.var_ns.CLASS_USER_BASE + type_id
+                            _ => jolt.vm.var_ns.CLASS_OBJECT
+                        }
+                    } else {
+                        jolt.vm.var_ns.CLASS_OBJECT
+                    }
+                    jolt.vm.var_ns.class_is_subclass(actual, target_cid)
                 }
-                jolt.vm.var_ns.class_is_subclass(actual, target_cls.as_class_id())
             } else {
                 false
             }

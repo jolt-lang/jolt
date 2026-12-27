@@ -1701,8 +1701,91 @@ pub fn get_sys_err(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.
     store.sys_err_val
 }
 
+pub fn get_runtime(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
+    if !store.runtime_val.is_nil() {
+        return store.runtime_val
+    }
+    let v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_RUNTIME, jolt.rt.jvm_nio_util.JVM_KIND_RUNTIME, 0u32)
+    store.runtime_val = v
+    v
+}
+
+pub fn dispatch_runtime_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "getRuntime" && args.is_empty() {
+        return .Ok(get_runtime(mut heap, mut store))
+    }
+    .Err("NoSuchMethodError: Runtime.$member")
+}
+
+pub fn approx_heap_live_bytes(heap: jolt.vm.heap.Heap) -> i64 {
+    let live: u64 = 0
+    for slot in heap.objs {
+        if slot.alive {
+            live += 64u64
+        }
+    }
+    live.to_i64()
+}
+
+pub fn dispatch_runtime_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if (method == "maxMemory") && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_long(mut heap, 1024 * 1024 * 1024))
+    }
+    if (method == "totalMemory") && args.is_empty() {
+        let used = approx_heap_live_bytes(heap)
+        let tot = if used > 64 * 1024 * 1024 { used + 16 * 1024 * 1024 } else { 64 * 1024 * 1024 }
+        return .Ok(jolt.vm.ops.make_long(mut heap, tot))
+    }
+    if (method == "freeMemory") && args.is_empty() {
+        let used = approx_heap_live_bytes(heap)
+        let tot = if used > 64 * 1024 * 1024 { used + 16 * 1024 * 1024 } else { 64 * 1024 * 1024 }
+        let free = tot - used
+        return .Ok(jolt.vm.ops.make_long(mut heap, if free > 0 { free } else { 0 }))
+    }
+    if method == "availableProcessors" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum(4))
+    }
+    if method == "gc" && args.is_empty() {
+        store.gc_count += 1u64
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if (method == "addShutdownHook" || method == "removeShutdownHook") && args.len() == 1 {
+        return .Ok(if method == "removeShutdownHook" { jolt.vm.value.JVal.false_val() } else { jolt.vm.value.JVal.nil() })
+    }
+    .Err("NoSuchMethodError: Runtime.$method")
+}
+
+pub fn dispatch_system_ext_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "setProperty" && args.len() == 2 {
+        let k = arg_str(heap, store, args[0])?
+        if k.is_empty() { return .Err("IllegalArgumentException: key can't be empty") }
+        let v = arg_str(heap, store, args[1])?
+        let prev = store.system_props.lookup(k)
+        store.system_props.insert(k, v)
+        return .Ok(match prev {
+            .Some(ps) => jolt.vm.heap.alloc_string(mut heap, ps)
+            .None => jolt.vm.value.JVal.nil()
+        })
+    }
+    if member == "clearProperty" && args.len() == 1 {
+        let k = arg_str(heap, store, args[0])?
+        if k.is_empty() { return .Err("IllegalArgumentException: key can't be empty") }
+        let prev = store.system_props.remove(k)
+        return .Ok(match prev {
+            .Some(ps) => jolt.vm.heap.alloc_string(mut heap, ps)
+            .None => jolt.vm.value.JVal.nil()
+        })
+    }
+    if member == "mapLibraryName" && args.len() == 1 {
+        let nm = arg_str(heap, store, args[0])?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, "lib$nm.dylib"))
+    }
+    .Err("NoSuchMethodError: System.$member")
+}
+
 pub fn get_properties_map(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
-    let hm = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
+    let _ = store
+    let out = heap.empty_map_val
     let pairs: Vec<(str, str)> = []
     store.system_props.for_each { k, v =>
         pairs.push((k.clone(), v.clone()))
@@ -1710,9 +1793,9 @@ pub fn get_properties_map(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_ni
     for pair in pairs {
         let kv = jolt.vm.heap.alloc_string(mut heap, pair.0)
         let vv = jolt.vm.heap.alloc_string(mut heap, pair.1)
-        let _ = jolt.rt.jvm_nio_util.hash_map_put(heap, mut store, hm, kv, vv)
+        out = jolt.vm.ops.map_assoc(mut heap, out, kv, vv).ok() ?? out
     }
-    hm
+    out
 }
 
 // ============================================================================
@@ -1852,6 +1935,9 @@ pub fn dispatch_ste_method(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_u
         }
     }
     if method == "getLineNumber" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(st.line_number.to_i64())) }
+    if (method == "getClassLoaderName" || method == "getModuleName" || method == "getModuleVersion") && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
     if method == "isNativeMethod" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(st.line_number == -2i32)) }
     if method == "toString" && args.is_empty() {
         let fn_s = st.file_name ?? "Unknown Source"
@@ -1870,6 +1956,24 @@ pub fn dispatch_throwable_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt
     if (method == "getMessage" || method == "getLocalizedMessage") && args.is_empty() { return .Ok(message) }
     if method == "getCause" && args.is_empty() { return .Ok(cause) }
     if method == "getData" && args.is_empty() { return .Ok(data) }
+    if method == "getInput" && args.is_empty() {
+        return match store.uri_syntax_map.get_view(oid) {
+            .Some(u) => .Ok(jolt.vm.heap.alloc_string(mut heap, u.input.clone()))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "getReason" && args.is_empty() {
+        return match store.uri_syntax_map.get_view(oid) {
+            .Some(u) => .Ok(jolt.vm.heap.alloc_string(mut heap, u.reason.clone()))
+            .None => .Ok(message)
+        }
+    }
+    if method == "getIndex" && args.is_empty() {
+        return match store.uri_syntax_map.get_view(oid) {
+            .Some(u) => .Ok(jolt.vm.value.JVal.fixnum(u.index.to_i64()))
+            .None => .Ok(jolt.vm.value.JVal.fixnum(-1))
+        }
+    }
     if method == "initCause" && args.len() == 1 {
         if !cause.is_nil() { return .Err("IllegalStateException: Can't overwrite cause") }
         if args[0].word == recv.word { return .Err("IllegalArgumentException: Self-causation not permitted") }

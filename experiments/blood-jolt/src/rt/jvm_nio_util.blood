@@ -96,6 +96,21 @@ pub const JVM_KIND_THREAD_MX_BEAN: u32 = 82
 pub const JVM_KIND_UNMODIFIABLE_LIST: u32 = 83
 pub const JVM_KIND_UNMODIFIABLE_MAP: u32 = 84
 pub const JVM_KIND_UNMODIFIABLE_SET: u32 = 85
+pub const JVM_KIND_RUNTIME: u32 = 86
+pub const JVM_KIND_PUSHBACK_READER: u32 = 87
+pub const JVM_KIND_PIPED_INPUT_STREAM: u32 = 88
+pub const JVM_KIND_PIPED_OUTPUT_STREAM: u32 = 89
+pub const JVM_KIND_ZIP_OUTPUT_STREAM: u32 = 90
+pub const JVM_KIND_ZIP_INPUT_STREAM: u32 = 91
+pub const JVM_KIND_ZIP_ENTRY: u32 = 92
+pub const JVM_KIND_REF_QUEUE: u32 = 93
+pub const JVM_KIND_WEAK_REF: u32 = 94
+pub const JVM_KIND_CLEANER: u32 = 95
+pub const JVM_KIND_CLEANABLE: u32 = 96
+pub const JVM_KIND_LINK_OPTION: u32 = 97
+pub const JVM_KIND_STANDARD_OPEN_OPTION: u32 = 98
+pub const JVM_KIND_MAP_MODE: u32 = 99
+pub const JVM_KIND_CONCURRENT_MAP: u32 = 100
 
 pub const BYTE_ORDER_BIG_ENDIAN: u32 = 0
 pub const BYTE_ORDER_LITTLE_ENDIAN: u32 = 1
@@ -179,6 +194,8 @@ pub struct StringReaderData {
     pub pos: u32
     pub mark: u32
     pub closed: bool
+    pub raw_str: str
+    pub byte_pos: u64
 }
 
 pub struct FisData {
@@ -501,6 +518,81 @@ pub struct InstantData {
     pub nano: i32
 }
 
+pub struct PushbackReaderData {
+    pub src_val: jolt.vm.value.JVal
+    pub chars: Vec<u32>
+    pub pos: u64
+    pub pushback: Vec<u32>
+    pub loaded: bool
+    pub closed: bool
+    pub raw_str: str
+    pub byte_pos: u64
+}
+
+pub struct PipedStreamData {
+    pub buf: Vec<u8>
+    pub head: u64
+    pub connected: bool
+    pub closed_in: bool
+    pub closed_out: bool
+}
+
+pub struct ZipEntryData {
+    pub name: str
+    pub method: i32
+    pub crc: u32
+    pub size: u64
+    pub csize: u64
+    pub time: i64
+    pub comment: str
+}
+
+pub struct ZipOutEntryRec {
+    pub name: str
+    pub method: i32
+    pub crc: u32
+    pub size: u64
+    pub csize: u64
+    pub offset: u64
+}
+
+pub struct ZipOutStreamData {
+    pub dst_val: jolt.vm.value.JVal
+    pub raw_buf: Vec<u8>
+    pub cur_entry: Option<ZipEntryData>
+    pub cur_buf: Vec<u8>
+    pub entries: Vec<ZipOutEntryRec>
+    pub level: i32
+    pub finished: bool
+    pub closed: bool
+}
+
+pub struct RefQueueData {
+    pub items: Vec<jolt.vm.value.JVal>
+}
+
+@derive(Copy)
+pub struct WeakRefData {
+    pub self_val: jolt.vm.value.JVal
+    pub referent: jolt.vm.value.JVal
+    pub queue_idx: Option<u32>
+    pub enqueued: bool
+    pub cleared: bool
+}
+
+@derive(Copy)
+pub struct CleanableData {
+    pub referent: jolt.vm.value.JVal
+    pub thunk: jolt.vm.value.JVal
+    pub cleaned: bool
+}
+
+pub struct UriSyntaxExcData {
+    pub input: str
+    pub reason: str
+    pub index: i32
+}
+
 pub struct JvmStore {
     pub string_builders: Vec<StringBuilderData>
     pub byte_buffers: Vec<ByteBufData>
@@ -596,6 +688,22 @@ pub struct JvmStore {
     pub cpu_time_ns: i64
     pub time_unit_vals: Vec<jolt.vm.value.JVal>
     pub object_counter: u64
+    // Phase 6B-3B pools
+    pub runtime_val: jolt.vm.value.JVal
+    pub pushback_readers: Vec<PushbackReaderData>
+    pub piped_streams: Vec<PipedStreamData>
+    pub zip_entries: Vec<ZipEntryData>
+    pub zip_out_streams: Vec<ZipOutStreamData>
+    pub ref_queues: Vec<RefQueueData>
+    pub weak_refs: Vec<WeakRefData>
+    pub cleanables: Vec<CleanableData>
+    pub uri_syntax_map: Map<u32, UriSyntaxExcData>
+    pub gc_count: u64
+    pub max_mem_bytes: u64
+    pub bytes_allocated_total: u64
+    pub link_option_vals: Vec<jolt.vm.value.JVal>
+    pub std_open_option_vals: Vec<jolt.vm.value.JVal>
+    pub map_mode_vals: Vec<jolt.vm.value.JVal>
 }
 
 @overflow(wrap)
@@ -620,19 +728,8 @@ priv fn build_crc32_table() -> Vec<u32> {
 }
 
 priv fn default_system_props() -> Map<str, str> {
-    let m: Map<str, str> = Map.new()
-    m.insert("line.separator", "\n")
-    m.insert("file.separator", "/")
-    m.insert("path.separator", ":")
-    m.insert("java.version", "21.0.0")
-    m.insert("java.specification.version", "21")
-    m.insert("java.vm.name", "Blood Jolt")
-    m.insert("os.name", "Mac OS X")
-    m.insert("os.arch", "aarch64")
-    m.insert("file.encoding", "UTF-8")
-    m.insert("java.io.tmpdir", "/tmp")
-    m.insert("user.timezone", "UTC")
-    move m
+    // Store only explicit System/setProperty overrides here so clearProperty restores builtins.
+    Map.new()
 }
 
 pub fn JvmStore.new() -> JvmStore {
@@ -731,6 +828,21 @@ pub fn JvmStore.new() -> JvmStore {
         cpu_time_ns: 1000
         time_unit_vals: []
         object_counter: 0u64
+        runtime_val: nil_v
+        pushback_readers: []
+        piped_streams: []
+        zip_entries: []
+        zip_out_streams: []
+        ref_queues: []
+        weak_refs: []
+        cleanables: []
+        uri_syntax_map: Map.new()
+        gc_count: 0u64
+        max_mem_bytes: 0u64
+        bytes_allocated_total: 0u64
+        link_option_vals: []
+        std_open_option_vals: []
+        map_mode_vals: []
     }
 }
 
@@ -892,6 +1004,36 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
         for item in store.unmod_sets[idx] {
             out_roots.push(item)
         }
+        return
+    }
+    if kind == JVM_KIND_CONCURRENT_MAP && idx < store.hash_maps.len() {
+        for bucket in store.hash_maps[idx].buckets {
+            for entry in bucket {
+                out_roots.push(entry.key)
+                out_roots.push(entry.val)
+            }
+        }
+        return
+    }
+    if kind == JVM_KIND_PUSHBACK_READER && idx < store.pushback_readers.len() {
+        out_roots.push(store.pushback_readers[idx].src_val)
+        return
+    }
+    if kind == JVM_KIND_ZIP_OUTPUT_STREAM && idx < store.zip_out_streams.len() {
+        out_roots.push(store.zip_out_streams[idx].dst_val)
+        return
+    }
+    if kind == JVM_KIND_REF_QUEUE && idx < store.ref_queues.len() {
+        for item in store.ref_queues[idx].items {
+            out_roots.push(item)
+        }
+        return
+    }
+    // WeakRefData.referent and CleanableData.referent are intentionally NOT strongly visited!
+    if kind == JVM_KIND_CLEANABLE && idx < store.cleanables.len() {
+        if !store.cleanables[idx].cleaned {
+            out_roots.push(store.cleanables[idx].thunk)
+        }
     }
 }
 
@@ -987,6 +1129,63 @@ pub fn gc_visit_jvm_store(store: JvmStore, mut out_roots: Vec<jolt.vm.value.JVal
     for sup_vec in store.suppressed_map.values_view() {
         for sv in sup_vec { out_roots.push(sv) }
     }
+    if !store.runtime_val.is_nil() { out_roots.push(store.runtime_val) }
+    for v in store.link_option_vals { out_roots.push(v) }
+    for v in store.std_open_option_vals { out_roots.push(v) }
+    for v in store.map_mode_vals { out_roots.push(v) }
+    for pr in store.pushback_readers { out_roots.push(pr.src_val) }
+    for zs in store.zip_out_streams { out_roots.push(zs.dst_val) }
+    for rq in store.ref_queues {
+        for item in rq.items { out_roots.push(item) }
+    }
+    // WeakRefData.referent and CleanableData.referent are intentionally NOT strongly visited!
+    for cl in store.cleanables {
+        if !cl.cleaned { out_roots.push(cl.thunk) }
+    }
+}
+
+pub fn gc_process_weak_refs(heap: jolt.vm.heap.Heap, mut store: JvmStore) -> Vec<jolt.vm.value.JVal> {
+    let i: u64 = 0
+    while i < store.weak_refs.len() {
+        if !store.weak_refs[i].cleared {
+            let ref_v = store.weak_refs[i].referent
+            if ref_v.is_obj() {
+                let ru = ref_v.as_obj_id().to_u64()
+                if ru >= heap.objs.len() || !heap.objs[ru].alive {
+                    store.weak_refs[i].referent = jolt.vm.value.JVal.nil()
+                    store.weak_refs[i].cleared = true
+                    if !store.weak_refs[i].enqueued {
+                        if store.weak_refs[i].queue_idx is .Some(qi) {
+                            let qu = qi.to_u64()
+                            if qu < store.ref_queues.len() {
+                                let sv = store.weak_refs[i].self_val
+                                store.ref_queues[qu].items.push(sv)
+                                store.weak_refs[i].enqueued = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let pending_thunks: Vec<jolt.vm.value.JVal> = []
+    let j: u64 = 0
+    while j < store.cleanables.len() {
+        if !store.cleanables[j].cleaned {
+            let ref_v = store.cleanables[j].referent
+            if ref_v.is_obj() {
+                let ru = ref_v.as_obj_id().to_u64()
+                if ru >= heap.objs.len() || !heap.objs[ru].alive {
+                    store.cleanables[j].cleaned = true
+                    store.cleanables[j].referent = jolt.vm.value.JVal.nil()
+                    pending_thunks.push(store.cleanables[j].thunk)
+                }
+            }
+        }
+        j += 1
+    }
+    move pending_thunks
 }
 
 // ============================================================================
@@ -3850,7 +4049,7 @@ priv fn hash_map_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, hm_val: jolt.
     let .Some((_, kind, pidx)) = get_jvm_obj(heap, hm_val) else {
         return .Err("ClassCastException: expected HashMap")
     }
-    if kind != JVM_KIND_HASH_MAP || pidx.to_u64() >= store.hash_maps.len() {
+    if (kind != JVM_KIND_HASH_MAP && kind != JVM_KIND_CONCURRENT_MAP) || pidx.to_u64() >= store.hash_maps.len() {
         return .Err("ClassCastException: expected HashMap")
     }
     .Ok(pidx.to_u64())

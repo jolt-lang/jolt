@@ -763,6 +763,21 @@ priv fn ns_name_from_arg(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Resu
     if sym_parts(heap, v) is .Some((_, _, full_s, _, _)) {
         return .Ok(move full_s)
     }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            if heap.objs[u].obj is .DeftypeInstance { fields, .. } {
+                if !fields.is_empty() {
+                    if fields[0].is_string() {
+                        return .Ok(jolt.vm.intern.get_str(heap.intern.strings, fields[0].as_string_id()))
+                    }
+                    if sym_parts(heap, fields[0]) is .Some((_, _, full_s, _, _)) {
+                        return .Ok(move full_s)
+                    }
+                }
+            }
+        }
+    }
     .Err("ClassCastException: expected Symbol or String for namespace")
 }
 
@@ -864,7 +879,18 @@ pub fn dispatch_var_method(mut vm: jolt.vm.eval.Vm, recv: jolt.vm.value.JVal, me
     }
     if method == "setMacro" && args.is_empty() {
         vm.env.vars[vu].is_macro = true
+        let macro_kw = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "macro")
+        let base_m = if vm.env.vars[vu].meta.is_nil() { jolt.vm.ops.map_empty(vm.heap) } else { vm.env.vars[vu].meta }
+        if jolt.vm.ops.map_assoc(mut vm.heap, base_m, macro_kw, jolt.vm.value.JVal.true_val()) is .Ok(nm) {
+            vm.env.vars[vu].meta = nm
+        }
         return .Ok(recv)
+    }
+    if method == "getTag" && args.is_empty() {
+        let m = vm.env.vars[vu].meta
+        if m.is_nil() { return .Ok(jolt.vm.value.JVal.nil()) }
+        let tag_kw = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "tag")
+        return .Ok(jolt.vm.ops.coll_get(vm.heap, m, tag_kw, jolt.vm.value.JVal.nil()))
     }
     if method == "bindRoot" && args.len() == 1 {
         jolt.vm.var_ns.set_var_root(mut vm.env, vid, args[0])
@@ -937,4 +963,231 @@ pub fn dispatch_var_method(mut vm: jolt.vm.eval.Vm, recv: jolt.vm.value.JVal, me
         return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, "#'$ns_s/$nm_s"))
     }
     .Err("NoSuchMethodError: Var.$method")
+}
+
+// ============================================================================
+// 9. PersistentHashMap / PersistentHashSet statics & core collection methods
+// ============================================================================
+
+pub fn dispatch_persistent_map_static(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "EMPTY" && args.is_empty() {
+        return .Ok(jolt.vm.ops.map_empty(heap))
+    }
+    if (member == "createWithCheck" || member == "create") && args.len() == 1 {
+        let items: Vec<jolt.vm.value.JVal> = if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, kind, pidx)) {
+            if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && pidx.to_u64() < store.obj_arrays.len() {
+                let v: Vec<jolt.vm.value.JVal> = []
+                for it in store.obj_arrays[pidx.to_u64()] { v.push(it) }
+                move v
+            } else {
+                jvm_coll_to_vec(heap, store, kind, pidx)?
+            }
+        } else {
+            jolt.vm.ops.seq_to_vec_alloc(mut heap, args[0])
+        }
+        if items.len() % 2 != 0 {
+            return .Err("IllegalArgumentException: No value supplied for key")
+        }
+        let m = jolt.vm.ops.map_empty(heap)
+        let i: u64 = 0
+        while i < items.len() {
+            let k = items[i]
+            let v = items[i + 1]
+            if member == "createWithCheck" && jolt.vm.ops.map_contains(heap, m, k) {
+                let ks = jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, k)
+                return .Err("IllegalArgumentException: Duplicate key: $ks")
+            }
+            m = jolt.vm.ops.map_assoc(mut heap, m, k, v)?
+            i += 2
+        }
+        return .Ok(m)
+    }
+    .Err("NoSuchMethodError: PersistentHashMap.$member")
+}
+
+pub fn dispatch_persistent_set_static(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "EMPTY" && args.is_empty() {
+        return .Ok(jolt.vm.ops.set_empty(heap))
+    }
+    if (member == "createWithCheck" || member == "create") && args.len() == 1 {
+        let items: Vec<jolt.vm.value.JVal> = if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, kind, pidx)) {
+            if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && pidx.to_u64() < store.obj_arrays.len() {
+                let v: Vec<jolt.vm.value.JVal> = []
+                for it in store.obj_arrays[pidx.to_u64()] { v.push(it) }
+                move v
+            } else {
+                jvm_coll_to_vec(heap, store, kind, pidx)?
+            }
+        } else {
+            jolt.vm.ops.seq_to_vec_alloc(mut heap, args[0])
+        }
+        let s = jolt.vm.ops.set_empty(heap)
+        for it in items {
+            if member == "createWithCheck" && jolt.vm.ops.set_contains(heap, s, it) {
+                let ks = jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, it)
+                return .Err("IllegalArgumentException: Duplicate key: $ks")
+            }
+            s = jolt.vm.ops.set_conj(mut heap, s, it)?
+        }
+        return .Ok(s)
+    }
+    .Err("NoSuchMethodError: PersistentHashSet.$member")
+}
+
+pub fn is_core_coll_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return false }
+    match heap.objs[u].obj {
+        .Vector { .. } | .SubVec { .. } | .List { .. } | .EmptyList { .. }
+            | .Cons { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. }
+            | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
+            | .HashSet { .. } | .SortedSet { .. } | .Queue { .. }
+            | .LazySeq { .. } | .MapEntry { .. } | .Atom { .. }
+            | .Volatile { .. } | .Delay { .. } | .Promise { .. } => true
+        _ => false
+    }
+}
+
+pub fn dispatch_coll_method(mut heap: jolt.vm.heap.Heap, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if method == "count" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.coll_count_checked(heap, recv)?.to_i64()))
+    }
+    if method == "size" && args.is_empty() && jolt.vm.ops.is_map_val(heap, recv) {
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.coll_count_checked(heap, recv)?.to_i64()))
+    }
+    if method == "isEmpty" && args.is_empty() && jolt.vm.ops.is_map_val(heap, recv) {
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.coll_count_checked(heap, recv)? == 0u32))
+    }
+    if method == "valAt" && (args.len() == 1 || args.len() == 2) {
+        let nf = if args.len() == 2 { args[1] } else { jolt.vm.value.JVal.nil() }
+        return .Ok(jolt.vm.ops.coll_get(heap, recv, args[0], nf))
+    }
+    if (method == "get" || method == "getProperty") && (args.len() == 1 || args.len() == 2) && jolt.vm.ops.is_map_val(heap, recv) {
+        let nf = if args.len() == 2 { args[1] } else { jolt.vm.value.JVal.nil() }
+        return .Ok(jolt.vm.ops.coll_get(heap, recv, args[0], nf))
+    }
+    if method == "seq" && args.is_empty() {
+        return .Ok(jolt.vm.ops.seq_of(mut heap, recv))
+    }
+    if method == "cons" && args.len() == 1 {
+        return jolt.vm.ops.coll_conj(mut heap, recv, args[0])
+    }
+    if method == "equiv" && args.len() == 1 {
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.equiv(heap, recv, args[0])))
+    }
+    if method == "empty" && args.is_empty() {
+        let u = recv.as_obj_id().to_u64()
+        return match heap.objs[u].obj {
+            .Vector { .. } | .SubVec { .. } => .Ok(jolt.vm.ops.vec_empty(heap))
+            .ArrayMap { .. } | .HashMap { .. } => .Ok(jolt.vm.ops.map_empty(heap))
+            .SortedMap { .. } => .Ok(jolt.vm.ops.sorted_map_empty(mut heap))
+            .HashSet { .. } => .Ok(jolt.vm.ops.set_empty(heap))
+            .SortedSet { .. } => .Ok(jolt.vm.ops.sorted_set_empty(mut heap))
+            .Queue { .. } => .Ok(jolt.vm.ops.queue_empty(mut heap))
+            .List { .. } | .EmptyList { .. } => .Ok(jolt.vm.ops.list_empty(heap))
+            _ => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "containsKey" && args.len() == 1 {
+        if jolt.vm.ops.is_map_val(heap, recv) {
+            return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.map_contains(heap, recv, args[0])))
+        }
+        if jolt.vm.ops.is_set_val(heap, recv) {
+            return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.set_contains(heap, recv, args[0])))
+        }
+        if jolt.vm.ops.is_vector_or_subvec(heap, recv) {
+            if jolt.vm.ops.as_i64_exact(heap, args[0]) is .Some(i) {
+                return .Ok(jolt.vm.value.JVal.bool_val(i >= 0 && i < jolt.vm.ops.vec_count(heap, recv).to_i64()))
+            }
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        return .Ok(jolt.vm.value.JVal.false_val())
+    }
+    if method == "entryAt" && args.len() == 1 {
+        if jolt.vm.ops.is_map_val(heap, recv) && jolt.vm.ops.map_contains(heap, recv, args[0]) {
+            let v = jolt.vm.ops.map_get(heap, recv, args[0], jolt.vm.value.JVal.nil())
+            return .Ok(jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: args[0], val: v }))
+        }
+        if jolt.vm.ops.is_vector_or_subvec(heap, recv) {
+            if jolt.vm.ops.as_i64_exact(heap, args[0]) is .Some(i) {
+                if i >= 0 && i < jolt.vm.ops.vec_count(heap, recv).to_i64() {
+                    let v = jolt.vm.ops.vec_nth(heap, recv, i.to_u32())?
+                    return .Ok(jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: args[0], val: v }))
+                }
+            }
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "assoc" && args.len() == 2 {
+        return jolt.vm.ops.coll_assoc(mut heap, recv, args[0], args[1])
+    }
+    if method == "without" && args.len() == 1 {
+        if jolt.vm.ops.is_map_val(heap, recv) {
+            return jolt.vm.ops.coll_dissoc(mut heap, recv, args[0])
+        }
+        if jolt.vm.ops.is_set_val(heap, recv) {
+            return jolt.vm.ops.set_disj(mut heap, recv, args[0])
+        }
+        return .Err("UnsupportedOperationException: without")
+    }
+    if method == "nth" && (args.len() == 1 || args.len() == 2) {
+        let idx = arg_i64(heap, args[0])?
+        if idx < 0 {
+            return if args.len() == 2 { .Ok(args[1]) } else { .Err("IndexOutOfBoundsException") }
+        }
+        let r = jolt.vm.ops.coll_nth_alloc(mut heap, recv, idx.to_u32())
+        return match r {
+            .Ok(v) => .Ok(v)
+            .Err(e) => if args.len() == 2 { .Ok(args[1]) } else { .Err(move e) }
+        }
+    }
+    if method == "peek" && args.is_empty() {
+        let u = recv.as_obj_id().to_u64()
+        return match heap.objs[u].obj {
+            .Queue { .. } => .Ok(jolt.vm.ops.queue_peek(heap, recv))
+            .Vector { .. } | .SubVec { .. } => {
+                let n = jolt.vm.ops.vec_count(heap, recv)
+                if n == 0 { .Ok(jolt.vm.value.JVal.nil()) } else { jolt.vm.ops.vec_nth(heap, recv, n - 1) }
+            }
+            .List { first, .. } => .Ok(first)
+            .EmptyList { .. } => .Ok(jolt.vm.value.JVal.nil())
+            _ => .Err("ClassCastException: peek expects IPersistentStack")
+        }
+    }
+    if method == "pop" && args.is_empty() {
+        let u = recv.as_obj_id().to_u64()
+        return match heap.objs[u].obj {
+            .Queue { .. } => jolt.vm.ops.queue_pop(mut heap, recv)
+            .Vector { .. } | .SubVec { .. } => jolt.vm.ops.vec_pop(mut heap, recv)
+            .List { rest, .. } => .Ok(rest)
+            .EmptyList { .. } => .Err("IllegalStateException: Can't pop empty list")
+            _ => .Err("ClassCastException: pop expects IPersistentStack")
+        }
+    }
+    if method == "deref" && args.is_empty() {
+        let u = recv.as_obj_id().to_u64()
+        return match heap.objs[u].obj {
+            .Atom { val, .. } => .Ok(val)
+            .Volatile { val } => .Ok(val)
+            .Promise { val, .. } => .Ok(val)
+            .Delay { realized, val, .. } => if realized { .Ok(val) } else { .Err("IllegalStateException: unrealized delay") }
+            _ => .Err("ClassCastException: not IDeref")
+        }
+    }
+    if method == "meta" && args.is_empty() {
+        return .Ok(jolt.vm.ops.coll_meta(heap, recv))
+    }
+    if method == "withMeta" && args.len() == 1 {
+        return jolt.vm.ops.coll_with_meta(mut heap, recv, args[0])
+    }
+    if method == "key" && args.is_empty() {
+        let u = recv.as_obj_id().to_u64()
+        if heap.objs[u].obj is .MapEntry { key, .. } { return .Ok(key) }
+    }
+    if method == "val" && args.is_empty() {
+        let u = recv.as_obj_id().to_u64()
+        if heap.objs[u].obj is .MapEntry { val, .. } { return .Ok(val) }
+    }
+    .Err("NoSuchMethodError: coll.$method")
 }

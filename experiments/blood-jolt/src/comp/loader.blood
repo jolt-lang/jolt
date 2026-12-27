@@ -418,13 +418,92 @@ priv fn refresh_read_ctx(
     }
 }
 
+priv fn init_default_jvm_imports_loader(mut env: jolt.vm.var_ns.VmEnv, ns_id: u32) {
+    let nu = ns_id.to_u64()
+    if nu >= env.namespaces.len() { return }
+    let imports_list: [(str, u32)] = [
+        ("Object", jolt.rt.jvm_classes.CLS_OBJECT),
+        ("java.lang.Object", jolt.rt.jvm_classes.CLS_OBJECT),
+        ("Class", jolt.rt.jvm_classes.CLS_CLASS),
+        ("java.lang.Class", jolt.rt.jvm_classes.CLS_CLASS),
+        ("System", jolt.rt.jvm_classes.CLS_SYSTEM),
+        ("java.lang.System", jolt.rt.jvm_classes.CLS_SYSTEM),
+        ("Runtime", jolt.rt.jvm_classes.CLS_RUNTIME),
+        ("java.lang.Runtime", jolt.rt.jvm_classes.CLS_RUNTIME),
+        ("Math", jolt.rt.jvm_classes.CLS_MATH),
+        ("java.lang.Math", jolt.rt.jvm_classes.CLS_MATH),
+        ("String", jolt.rt.jvm_classes.CLS_STRING),
+        ("java.lang.String", jolt.rt.jvm_classes.CLS_STRING),
+        ("Long", jolt.rt.jvm_classes.CLS_LONG),
+        ("java.lang.Long", jolt.rt.jvm_classes.CLS_LONG),
+        ("Double", jolt.rt.jvm_classes.CLS_DOUBLE),
+        ("java.lang.Double", jolt.rt.jvm_classes.CLS_DOUBLE),
+        ("Float", jolt.rt.jvm_classes.CLS_FLOAT),
+        ("java.lang.Float", jolt.rt.jvm_classes.CLS_FLOAT),
+        ("Integer", jolt.rt.jvm_classes.CLS_INTEGER),
+        ("java.lang.Integer", jolt.rt.jvm_classes.CLS_INTEGER),
+        ("Short", jolt.rt.jvm_classes.CLS_SHORT),
+        ("java.lang.Short", jolt.rt.jvm_classes.CLS_SHORT),
+        ("Byte", jolt.rt.jvm_classes.CLS_BYTE),
+        ("java.lang.Byte", jolt.rt.jvm_classes.CLS_BYTE),
+        ("Character", jolt.rt.jvm_classes.CLS_CHARACTER),
+        ("java.lang.Character", jolt.rt.jvm_classes.CLS_CHARACTER),
+        ("Boolean", jolt.rt.jvm_classes.CLS_BOOLEAN),
+        ("java.lang.Boolean", jolt.rt.jvm_classes.CLS_BOOLEAN),
+        ("Number", jolt.rt.jvm_classes.CLS_NUMBER),
+        ("java.lang.Number", jolt.rt.jvm_classes.CLS_NUMBER),
+        ("StringBuilder", jolt.rt.jvm_classes.CLS_STRING_BUILDER),
+        ("java.lang.StringBuilder", jolt.rt.jvm_classes.CLS_STRING_BUILDER),
+        ("StringBuffer", jolt.rt.jvm_classes.CLS_STRING_BUFFER),
+        ("java.lang.StringBuffer", jolt.rt.jvm_classes.CLS_STRING_BUFFER),
+        ("BigInteger", jolt.rt.jvm_classes.CLS_BIG_INTEGER),
+        ("java.math.BigInteger", jolt.rt.jvm_classes.CLS_BIG_INTEGER),
+        ("BigDecimal", jolt.rt.jvm_classes.CLS_BIG_DECIMAL),
+        ("java.math.BigDecimal", jolt.rt.jvm_classes.CLS_BIG_DECIMAL),
+        ("Thread", jolt.rt.jvm_classes.CLS_THREAD),
+        ("java.lang.Thread", jolt.rt.jvm_classes.CLS_THREAD),
+        ("Throwable", jolt.rt.jvm_classes.CLS_THROWABLE),
+        ("java.lang.Throwable", jolt.rt.jvm_classes.CLS_THROWABLE),
+        ("Exception", jolt.rt.jvm_classes.CLS_EXCEPTION),
+        ("java.lang.Exception", jolt.rt.jvm_classes.CLS_EXCEPTION),
+        ("RuntimeException", jolt.rt.jvm_classes.CLS_RUNTIME_EXCEPTION),
+        ("java.lang.RuntimeException", jolt.rt.jvm_classes.CLS_RUNTIME_EXCEPTION),
+        ("Error", jolt.rt.jvm_classes.CLS_ERROR),
+        ("java.lang.Error", jolt.rt.jvm_classes.CLS_ERROR),
+        ("StackOverflowError", jolt.rt.jvm_classes.CLS_STACK_OVERFLOW_ERROR),
+        ("java.lang.StackOverflowError", jolt.rt.jvm_classes.CLS_STACK_OVERFLOW_ERROR),
+        ("IllegalArgumentException", jolt.rt.jvm_classes.CLS_ILLEGAL_ARGUMENT_EXCEPTION),
+        ("java.lang.IllegalArgumentException", jolt.rt.jvm_classes.CLS_ILLEGAL_ARGUMENT_EXCEPTION),
+        ("IllegalStateException", jolt.rt.jvm_classes.CLS_ILLEGAL_STATE_EXCEPTION),
+        ("java.lang.IllegalStateException", jolt.rt.jvm_classes.CLS_ILLEGAL_STATE_EXCEPTION),
+        ("NullPointerException", jolt.rt.jvm_classes.CLS_NULL_POINTER_EXCEPTION),
+        ("java.lang.NullPointerException", jolt.rt.jvm_classes.CLS_NULL_POINTER_EXCEPTION),
+        ("ClassCastException", jolt.rt.jvm_classes.CLS_CLASS_CAST_EXCEPTION),
+        ("java.lang.ClassCastException", jolt.rt.jvm_classes.CLS_CLASS_CAST_EXCEPTION),
+        ("ArithmeticException", jolt.rt.jvm_classes.CLS_ARITHMETIC_EXCEPTION),
+        ("java.lang.ArithmeticException", jolt.rt.jvm_classes.CLS_ARITHMETIC_EXCEPTION),
+        ("IndexOutOfBoundsException", jolt.rt.jvm_classes.CLS_INDEX_OUT_OF_BOUNDS_EXCEPTION),
+        ("java.lang.IndexOutOfBoundsException", jolt.rt.jvm_classes.CLS_INDEX_OUT_OF_BOUNDS_EXCEPTION),
+        ("UnsupportedOperationException", jolt.rt.jvm_classes.CLS_UNSUPPORTED_OPERATION_EXCEPTION),
+        ("java.lang.UnsupportedOperationException", jolt.rt.jvm_classes.CLS_UNSUPPORTED_OPERATION_EXCEPTION),
+        ("NumberFormatException", jolt.rt.jvm_classes.CLS_NUMBER_FORMAT_EXCEPTION),
+        ("java.lang.NumberFormatException", jolt.rt.jvm_classes.CLS_NUMBER_FORMAT_EXCEPTION),
+        ("AssertionError", jolt.rt.jvm_classes.CLS_ASSERTION_ERROR),
+        ("java.lang.AssertionError", jolt.rt.jvm_classes.CLS_ASSERTION_ERROR)
+    ]
+    for pair in imports_list {
+        if !env.namespaces[nu].imports.contains(pair.0) {
+            env.namespaces[nu].imports.insert(pair.0.clone(), jolt.vm.var_ns.STD_JVM_IMPORT_BASE + pair.1)
+        }
+    }
+}
+
 priv fn sync_read_ctx_from_vm(
     env: jolt.vm.var_ns.VmEnv,
     ns_name: str,
     file: str
 ) -> jolt.comp.form.ReadContext {
-    let rctx = jolt.comp.form.ReadContext.for_file(ns_name, file)
-    refresh_read_ctx(env, ns_name, mut rctx, true)
+    let rctx = jolt.comp.compiler.sync_read_ctx_from_vm(env, ns_name, file)
     move rctx
 }
 
@@ -1200,6 +1279,7 @@ priv fn wire_ns_spec(
     file: str
 ) -> Result<(), jolt.comp.compiler.CompileDiag> {
     let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, spec.name)
+    init_default_jvm_imports_loader(mut vm.env, ns_id)
     set_current_ns_var(mut vm, spec.name)
     let nsu = ns_id.to_u64()
     vm.env.namespaces[nsu].exclusions = Set.new()
@@ -1671,6 +1751,7 @@ priv fn try_eval_loader_directive(
             .Err(msg) => return .Err(mk_diag_from_form(vm.heap, form, st.file, msg))
         }
         let target_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, spec.name)
+        init_default_jvm_imports_loader(mut vm.env, target_ns_id)
         st.cur_ns = spec.name.clone()
         st.cur_ns_id = target_ns_id
         set_current_ns_var(mut vm, spec.name)
@@ -2229,6 +2310,7 @@ priv fn load_cached_entry_after_deps(
         return .Ok(false)
     }
     let cur_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, entry.ns_spec.name)
+    init_default_jvm_imports_loader(mut vm.env, cur_ns_id)
     let t_init = std.time.Timer.start()
     for pid in entry_pids {
         let exec_res = exec_proto_with_host(mut vm, pid, cur_ns_id, host_dispatch_gc)

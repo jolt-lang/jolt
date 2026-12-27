@@ -619,3 +619,38 @@ test "jolt_phase6b2a_protocols_stdlibs_and_io" {
     }
     } }
 }
+
+test "jolt_phase6b3b_cli_system_shell_eval_deftype" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p6b3b_cli_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // System/gc and System/exit (uncatchable, exact exit code, empty stderr)
+        let (c1, o1, e1) = run_captured(["-e", "(do (System/gc) (println :ok))"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0 && o1 == ":ok\n", "gc c=$c1 o='$o1' e='$e1'")
+
+        let (c2, _o2, e2) = run_captured(["-e", "(try (System/exit 7) (catch Throwable _ 99))"], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 7 && e2.is_empty(), "exit c=$c2 e='$e2'")
+
+        // clojure.java.shell bindings & deferred CLI SystemProcess error
+        let (c3, o3, e3) = run_captured(["-e", "(do (require '[clojure.java.shell :as sh]) [(sh/with-sh-dir \"/tmp\" sh/*sh-dir*) (sh/with-sh-env {\"A\" \"1\"} sh/*sh-env*) (try (sh/sh \"/bin/echo\" \"hi\") (catch Exception e (boolean (re-find #\"std\\.sys\\.Process\" (ex-message e)))))])"], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0 && o3 == "[\"/tmp\" {\"A\" \"1\"} true]\n", "sh c=$c3 o='$o3' e='$e3'")
+
+        // Dynamic *ns* eval preserving exception class
+        let (c4, o4, e4) = run_captured(["-e", "(try (eval '(throw (ex-info \"boom\" {:k 9}))) (catch clojure.lang.ExceptionInfo e [(:k (ex-data e)) (ex-message e)]))"], tmp.path(), env_cfg, "")
+        assert_msg(c4 == 0 && o4 == "[9 \"boom\"]\n", "eval-exc c=$c4 o='$o4' e='$e4'")
+
+        // Dashed record JVM class name
+        let (c5, o5, e5) = run_captured(["-e", "(do (defrecord my-rec [a]) (.getName (class (->my-rec 1))))"], tmp.path(), env_cfg, "")
+        assert_msg(c5 == 0 && o5 == "\"user.my-rec\"\n", "dashed-rec c=$c5 o='$o5' e='$e5'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}

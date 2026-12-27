@@ -5143,7 +5143,7 @@ pub fn set_count(heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> u32 {
     }
 }
 
-priv fn set_items_raw(heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
+pub fn set_items_raw(heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
     let out: Vec<jolt.vm.value.JVal> = []
     if !s.is_obj() {
         return move out

@@ -17,7 +17,49 @@ pub const CLASS_EXCEPTION_INFO: u32 = 10
 pub const CLASS_ASSERTION_ERROR: u32 = 11
 pub const CLASS_ERROR: u32 = 12
 pub const CLASS_INTERRUPTED: u32 = 13
-pub const CLASS_USER_BASE: u32 = 64
+pub const CLASS_NUMBER_FORMAT: u32 = 14
+pub const CLASS_NULL_POINTER: u32 = 15
+pub const CLASS_ARRAY_INDEX_OUT_OF_BOUNDS: u32 = 16
+pub const CLASS_STRING_INDEX_OUT_OF_BOUNDS: u32 = 17
+pub const CLASS_UNSUPPORTED_OPERATION: u32 = 18
+pub const CLASS_ARRAY_STORE: u32 = 19
+pub const CLASS_ILLEGAL_ACCESS: u32 = 20
+pub const CLASS_IO: u32 = 21
+pub const CLASS_PARSE: u32 = 22
+pub const CLASS_NEGATIVE_ARRAY_SIZE: u32 = 23
+pub const CLASS_NO_SUCH_ELEMENT: u32 = 24
+pub const CLASS_INPUT_MISMATCH: u32 = 25
+pub const CLASS_ILLEGAL_FORMAT: u32 = 26
+pub const CLASS_FORMAT_FLAGS_CONVERSION_MISMATCH: u32 = 27
+pub const CLASS_ILLEGAL_FORMAT_CONVERSION: u32 = 28
+pub const CLASS_UNKNOWN_FORMAT_CONVERSION: u32 = 29
+pub const CLASS_SQL: u32 = 30
+pub const CLASS_URI_SYNTAX: u32 = 31
+pub const CLASS_MALFORMED_URL: u32 = 32
+pub const CLASS_FILE_NOT_FOUND: u32 = 33
+pub const CLASS_EOF: u32 = 34
+pub const CLASS_ZIP: u32 = 35
+pub const CLASS_DATA_FORMAT: u32 = 36
+pub const CLASS_BUFFER_UNDERFLOW: u32 = 37
+pub const CLASS_BUFFER_OVERFLOW: u32 = 38
+pub const CLASS_READ_ONLY_BUFFER: u32 = 39
+pub const CLASS_COMPLETION: u32 = 40
+pub const CLASS_EXECUTION: u32 = 41
+pub const CLASS_CANCELLATION: u32 = 42
+pub const CLASS_TIMEOUT: u32 = 43
+pub const CLASS_BROKEN_BARRIER: u32 = 44
+pub const CLASS_CLASS_NOT_FOUND: u32 = 45
+pub const CLASS_PATTERN_SYNTAX: u32 = 46
+pub const CLASS_ILLEGAL_MONITOR_STATE: u32 = 47
+pub const CLASS_ILLEGAL_THREAD_STATE: u32 = 48
+pub const CLASS_VIRTUAL_MACHINE_ERROR: u32 = 49
+pub const CLASS_STACK_OVERFLOW_ERROR: u32 = 50
+pub const CLASS_OUT_OF_MEMORY_ERROR: u32 = 51
+pub const CLASS_NO_SUCH_METHOD_ERROR: u32 = 52
+pub const CLASS_NO_SUCH_FIELD_ERROR: u32 = 53
+// Synthetic uncatchable sentinel for System/exit (never a subclass of Throwable/Object)
+pub const CLASS_SYSTEM_EXIT: u32 = 63
+pub const CLASS_USER_BASE: u32 = 1024
 pub const STD_JVM_IMPORT_BASE: u32 = 0x4000_0000u32
 
 pub fn class_name(class_id: u32) -> str {
@@ -36,53 +78,102 @@ pub fn class_name(class_id: u32) -> str {
         CLASS_ASSERTION_ERROR => "java.lang.AssertionError"
         CLASS_ERROR => "java.lang.Error"
         CLASS_INTERRUPTED => "java.lang.InterruptedException"
+        CLASS_NUMBER_FORMAT => "java.lang.NumberFormatException"
+        CLASS_NULL_POINTER => "java.lang.NullPointerException"
+        CLASS_ARRAY_INDEX_OUT_OF_BOUNDS => "java.lang.ArrayIndexOutOfBoundsException"
+        CLASS_STRING_INDEX_OUT_OF_BOUNDS => "java.lang.StringIndexOutOfBoundsException"
+        CLASS_UNSUPPORTED_OPERATION => "java.lang.UnsupportedOperationException"
+        CLASS_ARRAY_STORE => "java.lang.ArrayStoreException"
+        CLASS_ILLEGAL_ACCESS => "java.lang.IllegalAccessException"
+        CLASS_IO => "java.io.IOException"
+        CLASS_PARSE => "java.text.ParseException"
+        CLASS_NEGATIVE_ARRAY_SIZE => "java.lang.NegativeArraySizeException"
+        CLASS_NO_SUCH_ELEMENT => "java.util.NoSuchElementException"
+        CLASS_INPUT_MISMATCH => "java.util.InputMismatchException"
+        CLASS_ILLEGAL_FORMAT => "java.util.IllegalFormatException"
+        CLASS_FORMAT_FLAGS_CONVERSION_MISMATCH => "java.util.FormatFlagsConversionMismatchException"
+        CLASS_ILLEGAL_FORMAT_CONVERSION => "java.util.IllegalFormatConversionException"
+        CLASS_UNKNOWN_FORMAT_CONVERSION => "java.util.UnknownFormatConversionException"
+        CLASS_SQL => "java.sql.SQLException"
+        CLASS_URI_SYNTAX => "java.net.URISyntaxException"
+        CLASS_MALFORMED_URL => "java.net.MalformedURLException"
+        CLASS_FILE_NOT_FOUND => "java.io.FileNotFoundException"
+        CLASS_EOF => "java.io.EOFException"
+        CLASS_ZIP => "java.util.zip.ZipException"
+        CLASS_DATA_FORMAT => "java.util.zip.DataFormatException"
+        CLASS_BUFFER_UNDERFLOW => "java.nio.BufferUnderflowException"
+        CLASS_BUFFER_OVERFLOW => "java.nio.BufferOverflowException"
+        CLASS_READ_ONLY_BUFFER => "java.nio.ReadOnlyBufferException"
+        CLASS_COMPLETION => "java.util.concurrent.CompletionException"
+        CLASS_EXECUTION => "java.util.concurrent.ExecutionException"
+        CLASS_CANCELLATION => "java.util.concurrent.CancellationException"
+        CLASS_TIMEOUT => "java.util.concurrent.TimeoutException"
+        CLASS_BROKEN_BARRIER => "java.util.concurrent.BrokenBarrierException"
+        CLASS_CLASS_NOT_FOUND => "java.lang.ClassNotFoundException"
+        CLASS_PATTERN_SYNTAX => "java.util.regex.PatternSyntaxException"
+        CLASS_ILLEGAL_MONITOR_STATE => "java.lang.IllegalMonitorStateException"
+        CLASS_ILLEGAL_THREAD_STATE => "java.lang.IllegalThreadStateException"
+        CLASS_VIRTUAL_MACHINE_ERROR => "java.lang.VirtualMachineError"
+        CLASS_STACK_OVERFLOW_ERROR => "java.lang.StackOverflowError"
+        CLASS_OUT_OF_MEMORY_ERROR => "java.lang.OutOfMemoryError"
+        CLASS_NO_SUCH_METHOD_ERROR => "java.lang.NoSuchMethodError"
+        CLASS_NO_SUCH_FIELD_ERROR => "java.lang.NoSuchFieldError"
+        CLASS_SYSTEM_EXIT => "jolt.SystemExit"
         _ => "user.Type_$class_id"
     }
 }
 
+priv fn builtin_class_parent(cid: u32) -> Option<u32> {
+    match cid {
+        CLASS_THROWABLE => .Some(CLASS_OBJECT)
+        CLASS_EXCEPTION | CLASS_ERROR => .Some(CLASS_THROWABLE)
+        CLASS_RUNTIME_EXCEPTION | CLASS_ILLEGAL_ACCESS | CLASS_IO | CLASS_PARSE
+            | CLASS_INTERRUPTED | CLASS_SQL | CLASS_URI_SYNTAX | CLASS_DATA_FORMAT
+            | CLASS_EXECUTION | CLASS_TIMEOUT | CLASS_BROKEN_BARRIER
+            | CLASS_CLASS_NOT_FOUND => .Some(CLASS_EXCEPTION)
+        CLASS_ILLEGAL_STATE | CLASS_ILLEGAL_ARGUMENT | CLASS_ARITHMETIC
+            | CLASS_CLASS_CAST | CLASS_INDEX_OUT_OF_BOUNDS | CLASS_EXCEPTION_INFO
+            | CLASS_NULL_POINTER | CLASS_UNSUPPORTED_OPERATION | CLASS_ARRAY_STORE
+            | CLASS_NEGATIVE_ARRAY_SIZE | CLASS_NO_SUCH_ELEMENT
+            | CLASS_BUFFER_UNDERFLOW | CLASS_BUFFER_OVERFLOW | CLASS_COMPLETION
+            | CLASS_ILLEGAL_MONITOR_STATE => .Some(CLASS_RUNTIME_EXCEPTION)
+        CLASS_ARITY | CLASS_NUMBER_FORMAT | CLASS_ILLEGAL_FORMAT
+            | CLASS_PATTERN_SYNTAX | CLASS_ILLEGAL_THREAD_STATE => .Some(CLASS_ILLEGAL_ARGUMENT)
+        CLASS_ARRAY_INDEX_OUT_OF_BOUNDS | CLASS_STRING_INDEX_OUT_OF_BOUNDS => .Some(CLASS_INDEX_OUT_OF_BOUNDS)
+        CLASS_INPUT_MISMATCH => .Some(CLASS_NO_SUCH_ELEMENT)
+        CLASS_FORMAT_FLAGS_CONVERSION_MISMATCH | CLASS_ILLEGAL_FORMAT_CONVERSION
+            | CLASS_UNKNOWN_FORMAT_CONVERSION => .Some(CLASS_ILLEGAL_FORMAT)
+        CLASS_MALFORMED_URL | CLASS_FILE_NOT_FOUND | CLASS_EOF | CLASS_ZIP => .Some(CLASS_IO)
+        CLASS_READ_ONLY_BUFFER => .Some(CLASS_UNSUPPORTED_OPERATION)
+        CLASS_CANCELLATION => .Some(CLASS_ILLEGAL_STATE)
+        CLASS_ASSERTION_ERROR | CLASS_VIRTUAL_MACHINE_ERROR
+            | CLASS_NO_SUCH_METHOD_ERROR | CLASS_NO_SUCH_FIELD_ERROR => .Some(CLASS_ERROR)
+        CLASS_STACK_OVERFLOW_ERROR | CLASS_OUT_OF_MEMORY_ERROR => .Some(CLASS_VIRTUAL_MACHINE_ERROR)
+        _ => .None
+    }
+}
+
 pub fn class_is_subclass(actual: u32, target: u32) -> bool {
-    if actual == target || target == CLASS_OBJECT {
+    if actual == target {
         return true
     }
-    if target == CLASS_THROWABLE {
-        return actual == CLASS_THROWABLE
-            || actual == CLASS_EXCEPTION
-            || actual == CLASS_RUNTIME_EXCEPTION
-            || actual == CLASS_ILLEGAL_STATE
-            || actual == CLASS_ILLEGAL_ARGUMENT
-            || actual == CLASS_ARITHMETIC
-            || actual == CLASS_CLASS_CAST
-            || actual == CLASS_INDEX_OUT_OF_BOUNDS
-            || actual == CLASS_ARITY
-            || actual == CLASS_EXCEPTION_INFO
-            || actual == CLASS_ASSERTION_ERROR
-            || actual == CLASS_ERROR
-            || actual == CLASS_INTERRUPTED
+    if actual == CLASS_SYSTEM_EXIT || target == CLASS_SYSTEM_EXIT {
+        return false
     }
-    if target == CLASS_EXCEPTION {
-        return actual == CLASS_EXCEPTION
-            || actual == CLASS_RUNTIME_EXCEPTION
-            || actual == CLASS_ILLEGAL_STATE
-            || actual == CLASS_ILLEGAL_ARGUMENT
-            || actual == CLASS_ARITHMETIC
-            || actual == CLASS_CLASS_CAST
-            || actual == CLASS_INDEX_OUT_OF_BOUNDS
-            || actual == CLASS_ARITY
-            || actual == CLASS_EXCEPTION_INFO
-            || actual == CLASS_INTERRUPTED
+    if target == CLASS_OBJECT {
+        return true
     }
-    if target == CLASS_RUNTIME_EXCEPTION {
-        return actual == CLASS_RUNTIME_EXCEPTION
-            || actual == CLASS_ILLEGAL_STATE
-            || actual == CLASS_ILLEGAL_ARGUMENT
-            || actual == CLASS_ARITHMETIC
-            || actual == CLASS_CLASS_CAST
-            || actual == CLASS_INDEX_OUT_OF_BOUNDS
-            || actual == CLASS_ARITY
-            || actual == CLASS_EXCEPTION_INFO
-    }
-    if target == CLASS_ERROR {
-        return actual == CLASS_ERROR || actual == CLASS_ASSERTION_ERROR
+    let cur = actual
+    let steps: u32 = 0
+    while steps < 16 {
+        let .Some(p) = builtin_class_parent(cur) else {
+            return false
+        }
+        if p == target {
+            return true
+        }
+        cur = p
+        steps += 1
     }
     false
 }

@@ -2762,6 +2762,25 @@ priv fn slice_cps(s: str, start_cp: u64, end_cp: u64) -> str {
     move out
 }
 
+priv fn str_cp_idx_of_sub(hay: str, needle: str, from_cp: u64) -> Option<(u64, u64)> {
+    let h_cps: Vec<u32> = []
+    for cp in hay.chars() { let cu: u32 = cp; h_cps.push(cu) }
+    let n_cps: Vec<u32> = []
+    for cp in needle.chars() { let cu: u32 = cp; n_cps.push(cu) }
+    if n_cps.is_empty() { return .Some((from_cp, from_cp)) }
+    if n_cps.len() > h_cps.len() { return .None }
+    let i = from_cp
+    while i + n_cps.len() <= h_cps.len() {
+        let ok = true
+        for k in 0..n_cps.len() {
+            if h_cps[i + k] != n_cps[k] { ok = false; break }
+        }
+        if ok { return .Some((i, i + n_cps.len())) }
+        i += 1
+    }
+    .None
+}
+
 priv fn record_match(mut store: jolt.rt.jvm_nio_util.JvmStore, mu: u64, rm: jolt.rt.regex.RegexMatch, base_cp: u64) {
     let m_start = base_cp + rm.start_cp
     let m_end = base_cp + rm.end_cp
@@ -2769,6 +2788,11 @@ priv fn record_match(mut store: jolt.rt.jvm_nio_util.JvmStore, mu: u64, rm: jolt
     store.matchers[mu].match_start = m_start
     store.matchers[mu].match_end = m_end
     store.matchers[mu].search_pos = if rm.end_cp == rm.start_cp { m_end + 1 } else { m_end }
+    let whole = match rm.groups.get_cloned(0) {
+        .Some(.Some(ws)) => move ws
+        _ => ""
+    }
+    let cur_cp: u64 = 0
     let gs: Vec<Option<str>> = []
     let g_starts: Vec<i64> = []
     let g_ends: Vec<i64> = []
@@ -2780,8 +2804,14 @@ priv fn record_match(mut store: jolt.rt.jvm_nio_util.JvmStore, mu: u64, rm: jolt
                     g_starts.push(m_start.to_i64())
                     g_ends.push(m_end.to_i64())
                 } else {
-                    g_starts.push(m_start.to_i64())
-                    g_ends.push(m_end.to_i64())
+                    if str_cp_idx_of_sub(whole, s, cur_cp) is .Some((gs_rel, ge_rel)) {
+                        g_starts.push((m_start + gs_rel).to_i64())
+                        g_ends.push((m_start + ge_rel).to_i64())
+                        cur_cp = gs_rel
+                    } else {
+                        g_starts.push(m_start.to_i64())
+                        g_ends.push(m_end.to_i64())
+                    }
                 }
             }
             .None => {
@@ -2794,6 +2824,55 @@ priv fn record_match(mut store: jolt.rt.jvm_nio_util.JvmStore, mu: u64, rm: jolt
     store.matchers[mu].groups = move gs
     store.matchers[mu].group_starts = move g_starts
     store.matchers[mu].group_ends = move g_ends
+}
+
+priv fn find_named_group_index(pattern: str, name: str) -> Option<i64> {
+    let bytes = std.bytes.of_str(pattern)
+    let n = bytes.len()
+    let i: u64 = 0
+    let group_num: i64 = 0
+    let in_class = false
+    while i < n {
+        let b = bytes[i]
+        if b == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == '[' && !in_class {
+            in_class = true
+            i += 1
+            continue
+        }
+        if b == ']' && in_class {
+            in_class = false
+            i += 1
+            continue
+        }
+        if !in_class && b == '(' {
+            if i + 1 < n && bytes[i + 1] == '?' {
+                if i + 3 < n && bytes[i + 2] == '<' && bytes[i + 3] != '=' && bytes[i + 3] != '!' {
+                    group_num += 1
+                    let start = i + 3
+                    let end = start
+                    while end < n && bytes[end] != '>' {
+                        end += 1
+                    }
+                    if end < n {
+                        let gn: view str = pattern[start..end]
+                        if gn == name {
+                            return .Some(group_num)
+                        }
+                        i = end + 1
+                        continue
+                    }
+                }
+            } else {
+                group_num += 1
+            }
+        }
+        i += 1
+    }
+    .None
 }
 
 pub fn dispatch_matcher_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, recv: jolt.vm.value.JVal, pidx_opt: Option<u32>, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
@@ -2902,7 +2981,17 @@ pub fn dispatch_matcher_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.j
     if method == "regionEnd" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(store.matchers[mu].region_end.to_i64())) }
     if method == "group" && (args.is_empty() || args.len() == 1) {
         if !store.matchers[mu].matched { return .Err("IllegalStateException: No match found") }
-        let gi: i64 = if args.len() == 1 { arg_i64(heap, args[0])? } else { 0 }
+        let gi: i64 = if args.len() == 1 {
+            if args[0].is_string() {
+                let gname = jolt.vm.intern.get_str(heap.intern.strings, args[0].as_string_id())
+                match find_named_group_index(store.matchers[mu].pattern, gname) {
+                    .Some(idx) => idx
+                    .None => return .Err("IllegalArgumentException: No group with name <$gname>")
+                }
+            } else {
+                arg_i64(heap, args[0])?
+            }
+        } else { 0 }
         if gi < 0 || gi.to_u64() >= store.matchers[mu].groups.len() {
             return .Err("IndexOutOfBoundsException: No group $gi")
         }
@@ -2916,15 +3005,45 @@ pub fn dispatch_matcher_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.j
         return .Ok(jolt.vm.value.JVal.fixnum(if g > 0 { (g - 1).to_i64() } else { 0 }))
     }
     if method == "start" && (args.is_empty() || args.len() == 1) {
-        if !store.matchers[mu].matched { return .Err("IllegalStateException: No match available") }
-        let gi: i64 = if args.len() == 1 { arg_i64(heap, args[0])? } else { 0 }
+        if !store.matchers[mu].matched {
+            if args.len() == 1 && args[0].is_string() {
+                return .Err("IllegalStateException: No match found")
+            }
+            return .Err("IllegalStateException: No match available")
+        }
+        let gi: i64 = if args.len() == 1 {
+            if args[0].is_string() {
+                let gname = jolt.vm.intern.get_str(heap.intern.strings, args[0].as_string_id())
+                match find_named_group_index(store.matchers[mu].pattern, gname) {
+                    .Some(idx) => idx
+                    .None => return .Err("IllegalArgumentException: No group with name <$gname>")
+                }
+            } else {
+                arg_i64(heap, args[0])?
+            }
+        } else { 0 }
         if gi == 0 { return .Ok(jolt.vm.value.JVal.fixnum(store.matchers[mu].match_start.to_i64())) }
         if gi < 0 || gi.to_u64() >= store.matchers[mu].group_starts.len() { return .Err("IndexOutOfBoundsException: No group $gi") }
         return .Ok(jolt.vm.value.JVal.fixnum(store.matchers[mu].group_starts[gi.to_u64()]))
     }
     if method == "end" && (args.is_empty() || args.len() == 1) {
-        if !store.matchers[mu].matched { return .Err("IllegalStateException: No match available") }
-        let gi: i64 = if args.len() == 1 { arg_i64(heap, args[0])? } else { 0 }
+        if !store.matchers[mu].matched {
+            if args.len() == 1 && args[0].is_string() {
+                return .Err("IllegalStateException: No match found")
+            }
+            return .Err("IllegalStateException: No match available")
+        }
+        let gi: i64 = if args.len() == 1 {
+            if args[0].is_string() {
+                let gname = jolt.vm.intern.get_str(heap.intern.strings, args[0].as_string_id())
+                match find_named_group_index(store.matchers[mu].pattern, gname) {
+                    .Some(idx) => idx
+                    .None => return .Err("IllegalArgumentException: No group with name <$gname>")
+                }
+            } else {
+                arg_i64(heap, args[0])?
+            }
+        } else { 0 }
         if gi == 0 { return .Ok(jolt.vm.value.JVal.fixnum(store.matchers[mu].match_end.to_i64())) }
         if gi < 0 || gi.to_u64() >= store.matchers[mu].group_ends.len() { return .Err("IndexOutOfBoundsException: No group $gi") }
         return .Ok(jolt.vm.value.JVal.fixnum(store.matchers[mu].group_ends[gi.to_u64()]))
@@ -3843,9 +3962,8 @@ pub fn dispatch_thread_mx_bean_method(mut heap: jolt.vm.heap.Heap, mut store: jo
     if method == "getCurrentThreadCpuTime" && args.is_empty() {
         let ns = match real_clock_ns {
             .Some(c) => {
-                let next = if c > store.cpu_time_ns { c } else { store.cpu_time_ns + 1000 }
-                store.cpu_time_ns = next
-                next
+                store.cpu_time_ns = c
+                c
             }
             .None => {
                 store.cpu_time_ns += 1000
@@ -3870,4 +3988,150 @@ pub fn dispatch_thread_mx_bean_method(mut heap: jolt.vm.heap.Heap, mut store: jo
         return .Ok(arr)
     }
     .Err("NoSuchMethodError: ThreadMXBean.$method")
+}
+
+// ============================================================================
+// 10. Phase 6B-3B: ReferenceQueue, WeakReference, Cleaner, ConcurrentHashMap
+// ============================================================================
+
+pub fn ref_queue_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if !args.is_empty() { return .Err("ArityException: ReferenceQueue expects 0 args") }
+    let pidx = store.ref_queues.len().to_u32()
+    store.ref_queues.push(jolt.rt.jvm_nio_util.RefQueueData { items: [] })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_REFERENCE_QUEUE, jolt.rt.jvm_nio_util.JVM_KIND_REF_QUEUE, pidx))
+}
+
+pub fn dispatch_ref_queue_method(mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if (method == "poll" && args.is_empty()) || (method == "remove" && (args.is_empty() || args.len() == 1)) {
+        if store.ref_queues[u].items.is_empty() {
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let item = store.ref_queues[u].items[0]
+        let rest: Vec<jolt.vm.value.JVal> = []
+        let i: u64 = 1
+        while i < store.ref_queues[u].items.len() {
+            rest.push(store.ref_queues[u].items[i])
+            i += 1
+        }
+        store.ref_queues[u].items = move rest
+        return .Ok(item)
+    }
+    .Err("NoSuchMethodError: ReferenceQueue.$method")
+}
+
+pub fn weak_ref_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || args.len() > 2 {
+        return .Err("ArityException: WeakReference expects 1 or 2 args")
+    }
+    let queue_idx: Option<u32> = if args.len() == 2 && !args[1].is_nil() {
+        let .Some((_, k, qp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[1]) else {
+            return .Err("ClassCastException: expected ReferenceQueue")
+        }
+        if k != jolt.rt.jvm_nio_util.JVM_KIND_REF_QUEUE { return .Err("ClassCastException: expected ReferenceQueue") }
+        .Some(qp)
+    } else {
+        .None
+    }
+    let pidx = store.weak_refs.len().to_u32()
+    let wr = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_WEAK_REFERENCE, jolt.rt.jvm_nio_util.JVM_KIND_WEAK_REF, pidx)
+    store.weak_refs.push(jolt.rt.jvm_nio_util.WeakRefData {
+        self_val: wr, referent: args[0], queue_idx, enqueued: false, cleared: false
+    })
+    .Ok(wr)
+}
+
+pub fn dispatch_weak_ref_method(mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if method == "get" && args.is_empty() {
+        return .Ok(store.weak_refs[u].referent)
+    }
+    if method == "clear" && args.is_empty() {
+        store.weak_refs[u].referent = jolt.vm.value.JVal.nil()
+        store.weak_refs[u].cleared = true
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "enqueue" && args.is_empty() {
+        if store.weak_refs[u].enqueued { return .Ok(jolt.vm.value.JVal.false_val()) }
+        let .Some(qi) = store.weak_refs[u].queue_idx else { return .Ok(jolt.vm.value.JVal.false_val()) }
+        let sv = store.weak_refs[u].self_val
+        store.ref_queues[qi.to_u64()].items.push(sv)
+        store.weak_refs[u].enqueued = true
+        return .Ok(jolt.vm.value.JVal.true_val())
+    }
+    if method == "isEnqueued" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(store.weak_refs[u].enqueued))
+    }
+    if method == "refersTo" && args.len() == 1 {
+        return .Ok(jolt.vm.value.JVal.bool_val(store.weak_refs[u].referent.word == args[0].word))
+    }
+    .Err("NoSuchMethodError: WeakReference.$method")
+}
+
+pub fn dispatch_cleaner_static(mut heap: jolt.vm.heap.Heap, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "create" && (args.is_empty() || args.len() == 1) {
+        return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CLEANER, jolt.rt.jvm_nio_util.JVM_KIND_CLEANER, 0u32))
+    }
+    .Err("NoSuchMethodError: Cleaner.$member")
+}
+
+pub fn dispatch_cleaner_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if method == "register" && args.len() == 2 {
+        let pidx = store.cleanables.len().to_u32()
+        store.cleanables.push(jolt.rt.jvm_nio_util.CleanableData {
+            referent: args[0], thunk: args[1], cleaned: false
+        })
+        return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CLEANER_CLEANABLE, jolt.rt.jvm_nio_util.JVM_KIND_CLEANABLE, pidx))
+    }
+    .Err("NoSuchMethodError: Cleaner.$method")
+}
+
+pub fn concurrent_map_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, _args: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    let hm = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
+    let .Some((_, _, pidx)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, hm) else {
+        return hm
+    }
+    let u = hm.as_obj_id().to_u64()
+    heap.objs[u].obj = .JvmObj { class_id: jolt.rt.jvm_classes.CLS_CONCURRENT_HASH_MAP, kind: jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP, payload_idx: pidx }
+    hm
+}
+
+pub fn dispatch_concurrent_map_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if method == "put" && args.len() == 2 {
+        if args[0].is_nil() || args[1].is_nil() { return .Err("NullPointerException") }
+        return jolt.rt.jvm_nio_util.hash_map_put(heap, mut store, recv, args[0], args[1])
+    }
+    if method == "get" && args.len() == 1 {
+        if args[0].is_nil() { return .Err("NullPointerException") }
+        return jolt.rt.jvm_nio_util.hash_map_get(heap, store, recv, args[0])
+    }
+    if method == "getOrDefault" && args.len() == 2 {
+        if args[0].is_nil() { return .Err("NullPointerException") }
+        let has = jolt.rt.jvm_nio_util.hash_map_contains_key(heap, store, recv, args[0])?
+        return if jolt.vm.value.is_truthy(has) { jolt.rt.jvm_nio_util.hash_map_get(heap, store, recv, args[0]) } else { .Ok(args[1]) }
+    }
+    if method == "putIfAbsent" && args.len() == 2 {
+        if args[0].is_nil() || args[1].is_nil() { return .Err("NullPointerException") }
+        let has = jolt.rt.jvm_nio_util.hash_map_contains_key(heap, store, recv, args[0])?
+        if jolt.vm.value.is_truthy(has) { return jolt.rt.jvm_nio_util.hash_map_get(heap, store, recv, args[0]) }
+        let _ = jolt.rt.jvm_nio_util.hash_map_put(heap, mut store, recv, args[0], args[1])?
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "remove" && args.len() == 1 {
+        if args[0].is_nil() { return .Err("NullPointerException") }
+        return jolt.rt.jvm_nio_util.hash_map_remove(heap, mut store, recv, args[0])
+    }
+    if method == "containsKey" && args.len() == 1 {
+        if args[0].is_nil() { return .Err("NullPointerException") }
+        return jolt.rt.jvm_nio_util.hash_map_contains_key(heap, store, recv, args[0])
+    }
+    if method == "size" && args.is_empty() { return jolt.rt.jvm_nio_util.hash_map_size(heap, store, recv) }
+    if method == "isEmpty" && args.is_empty() { return jolt.rt.jvm_nio_util.hash_map_is_empty(heap, store, recv) }
+    if method == "keySet" && args.is_empty() { return jolt.rt.jvm_nio_util.hash_map_key_set(mut heap, mut store, recv) }
+    if method == "values" && args.is_empty() { return jolt.rt.jvm_nio_util.hash_map_values(mut heap, mut store, recv) }
+    if method == "clear" && args.is_empty() { return jolt.rt.jvm_nio_util.hash_map_clear(heap, mut store, recv) }
+    if method == "equals" && args.len() == 1 {
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, recv, args[0])))
+    }
+    .Err("NoSuchMethodError: ConcurrentHashMap.$method")
 }

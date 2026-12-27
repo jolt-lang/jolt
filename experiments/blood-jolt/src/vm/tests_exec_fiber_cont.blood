@@ -2810,3 +2810,76 @@ test "jolt_vm_phase6b2a_lazy_external_host_realized_and_callables" {
     ], [jolt.vm.value.JVal.var_id(vid)])).ok() ?? 0u32
     expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, call_var_pid, []), 42)
 }
+
+test "jolt_phase6b3b_vm_exit_instanceof_deftype_ops" {
+    let vm = jolt.vm.eval.Vm.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+
+    // CLASS_SYSTEM_EXIT is uncatchable by Throwable, Exception, Error, Object.
+    assert !jolt.vm.var_ns.class_is_subclass(jolt.vm.var_ns.CLASS_SYSTEM_EXIT, jolt.vm.var_ns.CLASS_THROWABLE)
+    assert !jolt.vm.var_ns.class_is_subclass(jolt.vm.var_ns.CLASS_SYSTEM_EXIT, jolt.vm.var_ns.CLASS_EXCEPTION)
+    assert !jolt.vm.var_ns.class_is_subclass(jolt.vm.var_ns.CLASS_SYSTEM_EXIT, jolt.vm.var_ns.CLASS_ERROR)
+    assert !jolt.vm.var_ns.class_is_subclass(jolt.vm.var_ns.CLASS_SYSTEM_EXIT, jolt.vm.var_ns.CLASS_OBJECT)
+    assert jolt.vm.var_ns.class_is_subclass(jolt.vm.var_ns.CLASS_STACK_OVERFLOW_ERROR, jolt.vm.var_ns.CLASS_ERROR)
+    assert jolt.vm.var_ns.class_is_subclass(jolt.vm.var_ns.CLASS_STACK_OVERFLOW_ERROR, jolt.vm.var_ns.CLASS_THROWABLE)
+    assert jolt.vm.var_ns.CLASS_USER_BASE >= 1024u32
+
+    // OP_INSTANCE_OF: nil is never an instance of Object; non-nil is an instance of Object.
+    let iof_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("p6b3b_iof", 3, 1, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INSTANCE_OF, 2u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ], [jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_OBJECT)])).ok() ?? 0u32
+    assert jolt.vm.eval.exec_proto(mut vm, iof_pid, [nil_v]).ok() == .Some(jolt.vm.value.JVal.false_val())
+    assert jolt.vm.eval.exec_proto(mut vm, iof_pid, [jolt.vm.value.JVal.fixnum(1)]).ok() == .Some(jolt.vm.value.JVal.true_val())
+
+    // DeftypeInstance opcode dispatch via *type-iface-methods* (count, get, first, next, rest, seq).
+    let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "BoxSeq", false, ["x"], [false])
+    let box_v = jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+        type_id: tid
+        fields: [jolt.vm.value.JVal.fixnum(99)]
+    })
+    let c_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("p6b3b_cnt", 2, 1, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 7i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    let f_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("p6b3b_fst", 2, 1, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 123i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    let n_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("p6b3b_nxt", 2, 1, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    let g_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("p6b3b_get", 3, 2, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 55i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    let k_cnt = jolt.vm.heap.alloc_string(mut vm.heap, "count")
+    let k_fst = jolt.vm.heap.alloc_string(mut vm.heap, "first")
+    let k_nxt = jolt.vm.heap.alloc_string(mut vm.heap, "next")
+    let k_valat = jolt.vm.heap.alloc_string(mut vm.heap, "valAt")
+    let m_map = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+        (k_cnt, mk_closure(mut vm, c_pid)),
+        (k_fst, mk_closure(mut vm, f_pid)),
+        (k_nxt, mk_closure(mut vm, n_pid)),
+        (k_valat, mk_closure(mut vm, g_pid))
+    ])
+    let tim_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "*type-iface-methods*")
+    jolt.vm.var_ns.set_var_root(mut vm.env, tim_vid, jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.value.JVal.fixnum(tid.to_i64()), m_map)]))
+    let ti_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "*type-interfaces*")
+    let iseq_s = jolt.vm.heap.alloc_string(mut vm.heap, "clojure.lang.ISeq")
+    jolt.vm.var_ns.set_var_root(mut vm.env, ti_vid, jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.value.JVal.fixnum(tid.to_i64()), jolt.vm.ops.set_from_slice(mut vm.heap, [iseq_s]))]))
+
+    let run_ops_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("p6b3b_ops", 6, 1, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_COUNT, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_FIRST, 2u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NEXT, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SEQ, 4u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 5u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 1u8, 1u8, 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 1u8, 1u8, 5u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, run_ops_pid, [box_v]), 185)
+}
