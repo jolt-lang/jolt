@@ -415,6 +415,10 @@
         (list "sorted?" "clojure.lang.Sorted" (lambda (x) (and (htable-sorted? x) #t)))
         (list "reversible?" "clojure.lang.Reversible" (lambda (x) (or (pvec? x) (and (htable-sorted? x) #t))))
         (list "indexed?" "clojure.lang.Indexed" pvec?)))
+;; Register after the host collections. None owns a record with a declared
+;; seq: even the iterator arms defer to that method (iface-prefers-seq?).
+;; A later seq arm still has the usual precedence.
+(register-seq-arm! jrec-seq-method self-seq-arm)
 ;; count of a reify collection with no count of its own walks its seq, as
 ;; RT.countFrom does for an IPersistentCollection that is not Counted. Last in
 ;; the arm walk, so no host collection's count passes through it first.

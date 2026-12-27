@@ -1542,9 +1542,10 @@
 ;; interned, so identity is its equality and no other kind of key equals one;
 ;; a fixnum only equals a fixnum (5 and 5.0 differ, a bignum never normalizes
 ;; into fixnum range); a string only a string; a symbol only a symbol with the
-;; same name and namespace (the name first — it discriminates). Everything
-;; else takes jolt=2. n is passed rather than read so a transient's buffer,
-;; which carries spare capacity, scans only its used slots.
+;; same name and namespace (the name first — it discriminates). A record
+;; checks for keys with its own descriptor. Other pairs take jolt=2.
+;; n is passed rather than read so a transient's buffer, which carries
+;; spare capacity, scans only its used slots.
 ;;
 ;; The loops are unchecked (sa-u*): n <= the vector's length is the caller's
 ;; invariant — a map passes the length itself, a transient its used count,
@@ -1592,6 +1593,7 @@
                              (and (string? xns) (string? kns) (string=? xns kns))))))
                 i)
                (else (lp (sa-ufx+ i 2)))))))
+    ((jrec? k) (amap-jrec-index arr n k))
     (else
      (let lp ((i 0))
        (cond ((sa-ufx>=? i n) -1)
