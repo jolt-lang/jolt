@@ -1734,6 +1734,7 @@
 (define proc-win-SYNCHRONIZE       #x00100000)
 (define proc-win-FILE-SHARE-READ   #x00000001)
 (define proc-win-FILE-SHARE-WRITE  #x00000002)
+(define proc-win-FILE-SHARE-DELETE #x00000004)
 (define proc-win-CREATE-ALWAYS     2)
 (define proc-win-OPEN-EXISTING     3)
 (define proc-win-OPEN-ALWAYS       4)

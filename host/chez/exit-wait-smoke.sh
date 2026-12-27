@@ -135,13 +135,16 @@ if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q ":thread-done"; then ok; else b
 # to compile them, and build-app's app.core derefs a future at load, which would
 # hold a program up for the pool's 60s keep-alive. The build ends when its work
 # is done.
-t0=$(date +%s)
-out=$(JOLT_PWD="$root/test/chez/build-app" JOLT_RUNTIME_CACHE_DIR="$tmp/rtcache" "$J" build -m app.core -o "$tmp/built" 2>&1); rc=$?
-t1=$(date +%s)
-# Waiting on the pool adds its 60s keep-alive to whatever the build took, so a
-# build that waited takes at least 60s, and anything under that did not wait. A
-# tighter bound only measures the runner: a loaded CI shard took 41s.
-if [ "$rc" = 0 ] && [ -x "$tmp/built" ] && [ $((t1 - t0)) -lt 60 ]; then ok; else bad "jolt build does not wait for the app's pools ($((t1 - t0))s)"; fi
+# Timed from the build's last line, "wrote": a build that waited is silent for the
+# pool's 60s after it. The build itself is no part of it, since how long that
+# takes is the runner's doing: a loaded CI shard took 66s.
+( JOLT_PWD="$root/test/chez/build-app" JOLT_RUNTIME_CACHE_DIR="$tmp/rtcache" "$J" build -m app.core -o "$tmp/built" 2>&1; echo "rc=$?" ) |
+  while IFS= read -r line; do printf '%s %s\n' "$(date +%s)" "$line"; done > "$tmp/build.log"
+out=$(cat "$tmp/build.log")
+rc=$(sed -n 's/^[0-9]* rc=//p' "$tmp/build.log")
+t0=$(sed -n 's/^\([0-9]*\) jolt build: wrote .*/\1/p' "$tmp/build.log")
+t1=$(sed -n 's/^\([0-9]*\) rc=.*/\1/p' "$tmp/build.log")
+if [ "$rc" = 0 ] && [ -x "$tmp/built" ] && [ -n "$t0" ] && [ $((t1 - t0)) -lt 30 ]; then ok; else bad "jolt build does not wait for the app's pools ($((t1 - ${t0:-0}))s after it wrote)"; fi
 
 echo "exit-wait smoke: $pass passed, $fail failed"
 [ "$fail" = 0 ]
