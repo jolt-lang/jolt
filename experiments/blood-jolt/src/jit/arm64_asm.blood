@@ -100,6 +100,7 @@ priv struct BranchFixup {
 
 pub struct AsmBuf {
     pub code: Vec<u8>
+    pub range_overflow: bool
     labels: Vec<i64>
     fixups: Vec<BranchFixup>
 }
@@ -107,6 +108,7 @@ pub struct AsmBuf {
 pub fn AsmBuf.new() -> AsmBuf {
     AsmBuf {
         code: []
+        range_overflow: false
         labels: []
         fixups: []
     }
@@ -151,31 +153,47 @@ priv fn write_u32_at(mut code: Vec<u8>, off: u64, insn: u32) {
 }
 
 @overflow(wrap)
-priv fn encode_branch_word(kind: BranchKind, cond_or_rt: u8, delta_bytes: i64) -> u32 {
-    assert (delta_bytes & 3) == 0
+priv fn encode_branch_word(kind: BranchKind, cond_or_rt: u8, delta_bytes: i64) -> Option<u32> {
+    if (delta_bytes & 3) != 0 {
+        return .None
+    }
     let imm_words = delta_bytes >> 2
     match kind {
         .B => {
-            assert imm_words >= -33_554_432 && imm_words <= 33_554_431
-            0x1400_0000u32 | (imm_words.to_u32() & 0x03FF_FFFFu32)
+            if imm_words < -33_554_432 || imm_words > 33_554_431 {
+                return .None
+            }
+            .Some(0x1400_0000u32 | (imm_words.to_u32() & 0x03FF_FFFFu32))
         }
         .BCond => {
-            assert imm_words >= -262_144 && imm_words <= 262_143
-            0x5400_0000u32
-                | ((imm_words.to_u32() & 0x0007_FFFFu32) << 5)
-                | (cond_or_rt.to_u32() & 0xFu32)
+            if imm_words < -262_144 || imm_words > 262_143 {
+                return .None
+            }
+            .Some(
+                0x5400_0000u32
+                    | ((imm_words.to_u32() & 0x0007_FFFFu32) << 5)
+                    | (cond_or_rt.to_u32() & 0xFu32)
+            )
         }
         .Cbz => {
-            assert imm_words >= -262_144 && imm_words <= 262_143
-            0xB400_0000u32
-                | ((imm_words.to_u32() & 0x0007_FFFFu32) << 5)
-                | (cond_or_rt.to_u32() & 0x1Fu32)
+            if imm_words < -262_144 || imm_words > 262_143 {
+                return .None
+            }
+            .Some(
+                0xB400_0000u32
+                    | ((imm_words.to_u32() & 0x0007_FFFFu32) << 5)
+                    | (cond_or_rt.to_u32() & 0x1Fu32)
+            )
         }
         .Cbnz => {
-            assert imm_words >= -262_144 && imm_words <= 262_143
-            0xB500_0000u32
-                | ((imm_words.to_u32() & 0x0007_FFFFu32) << 5)
-                | (cond_or_rt.to_u32() & 0x1Fu32)
+            if imm_words < -262_144 || imm_words > 262_143 {
+                return .None
+            }
+            .Some(
+                0xB500_0000u32
+                    | ((imm_words.to_u32() & 0x0007_FFFFu32) << 5)
+                    | (cond_or_rt.to_u32() & 0x1Fu32)
+            )
         }
     }
 }
@@ -186,7 +204,6 @@ pub fn AsmBuf.new_label(mut a: AsmBuf) -> u64 {
     id
 }
 
-@overflow(wrap)
 pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
     assert label < a.labels.len()
     assert a.labels[label] < 0
@@ -196,8 +213,10 @@ pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
         let f = a.fixups[i]
         if !f.patched && f.label == label {
             let delta = target - f.offset.to_i64()
-            let word = encode_branch_word(f.kind, f.cond_or_rt, delta)
-            write_u32_at(mut a.code, f.offset, word)
+            match encode_branch_word(f.kind, f.cond_or_rt, delta) {
+                .Some(word) => write_u32_at(mut a.code, f.offset, word)
+                .None => a.range_overflow = true
+            }
             a.fixups[i] = BranchFixup {
                 offset: f.offset
                 label: f.label
@@ -210,7 +229,8 @@ pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
 }
 
 /// Patch a branch instruction emitted at `branch_offset` (B, B.cond, CBZ, or CBNZ)
-/// to target the current end of the buffer.
+/// to target the current end of the buffer. Records `range_overflow = true` instead
+/// of aborting when the displacement exceeds the architectural encoding range.
 @overflow(wrap)
 pub fn AsmBuf.patch_branch_here(mut a: AsmBuf, branch_offset: u64) {
     assert branch_offset + 4 <= a.code.len()
@@ -218,7 +238,7 @@ pub fn AsmBuf.patch_branch_here(mut a: AsmBuf, branch_offset: u64) {
     let delta = a.code.len().to_i64() - branch_offset.to_i64()
     let top6 = cur >> 26
     let top8 = cur >> 24
-    let patched: u32 = if top6 == 0x05u32 {
+    let res: Option<u32> = if top6 == 0x05u32 {
         encode_branch_word(.B, 0, delta)
     } else if top8 == 0x54u32 {
         encode_branch_word(.BCond, (cur & 0xFu32).to_u8(), delta)
@@ -227,13 +247,28 @@ pub fn AsmBuf.patch_branch_here(mut a: AsmBuf, branch_offset: u64) {
     } else if top8 == 0xB5u32 {
         encode_branch_word(.Cbnz, (cur & 0x1Fu32).to_u8(), delta)
     } else {
-        assert false
-        0
+        .None
     }
-    write_u32_at(mut a.code, branch_offset, patched)
+    match res {
+        .Some(patched) => write_u32_at(mut a.code, branch_offset, patched)
+        .None => a.range_overflow = true
+    }
+}
+
+pub fn AsmBuf.try_finish(mut a: AsmBuf) -> Result<Vec<u8>, str> {
+    if a.range_overflow {
+        return .Err("arm64_asm: branch displacement out of range")
+    }
+    for i in 0..a.fixups.len() {
+        if !a.fixups[i].patched {
+            return .Err("arm64_asm: unresolved branch fixup")
+        }
+    }
+    .Ok(a.code.clone())
 }
 
 pub fn AsmBuf.finish(mut a: AsmBuf) -> Vec<u8> {
+    assert !a.range_overflow
     for i in 0..a.fixups.len() {
         assert a.fixups[i].patched
     }
@@ -707,16 +742,23 @@ pub fn AsmBuf.fcvtzs_x_d(mut a: AsmBuf, xd: u8, dn: u8) {
 // Branches & Calls
 // ---------------------------------------------------------------------------
 
-@overflow(wrap)
 priv fn emit_branch_to_label(mut a: AsmBuf, kind: BranchKind, cond_or_rt: u8, label: u64) -> u64 {
     assert label < a.labels.len()
     let off = a.code.len()
     let target = a.labels[label]
     if target >= 0 {
         let delta = target - off.to_i64()
-        a.emit_u32(encode_branch_word(kind, cond_or_rt, delta))
+        match encode_branch_word(kind, cond_or_rt, delta) {
+            .Some(word) => a.emit_u32(word)
+            .None => {
+                a.range_overflow = true
+                // ARM64 NOP placeholder; `try_finish` will reject the buffer.
+                a.emit_u32(0xD503_201Fu32)
+            }
+        }
     } else {
-        a.emit_u32(encode_branch_word(kind, cond_or_rt, 0))
+        let placeholder = encode_branch_word(kind, cond_or_rt, 0) ?? 0xD503_201Fu32
+        a.emit_u32(placeholder)
         a.fixups.push(BranchFixup {
             offset: off
             label

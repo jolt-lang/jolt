@@ -23,6 +23,7 @@ priv struct BailStub {
     pc: u32
     reason: u64
     phase: u64
+    steps_delta: u64
     label: u64
 }
 
@@ -108,16 +109,58 @@ priv fn ctx_disp(slot: u64) -> i32 {
 // Cold bailout stub table
 // ---------------------------------------------------------------------------
 
-priv fn get_bail_label(mut a: jolt.jit.x64_asm.AsmBuf, mut stubs: Vec<BailStub>, pc: u32, reason: u64, phase: u64) -> u64 {
+priv fn get_bail_label(
+    mut a: jolt.jit.x64_asm.AsmBuf,
+    mut stubs: Vec<BailStub>,
+    pc: u32,
+    reason: u64,
+    phase: u64,
+    steps_delta: u64
+) -> u64 {
     for i in 0..stubs.len() {
         let s = stubs[i]
-        if s.pc == pc && s.reason == reason && s.phase == phase {
+        if s.pc == pc && s.reason == reason && s.phase == phase && s.steps_delta == steps_delta {
             return s.label
         }
     }
     let label = a.new_label()
-    stubs.push(BailStub { pc, reason, phase, label })
+    stubs.push(BailStub { pc, reason, phase, steps_delta, label })
     label
+}
+
+priv fn emit_sub_steps(mut a: jolt.jit.x64_asm.AsmBuf, count: u64) {
+    if count == 0 {
+        return
+    }
+    if count <= 127 {
+        a.sub_ri8(jolt.jit.x64_asm.REG_STEPS, count.to_i8())
+    } else if count <= 2_147_483_647 {
+        a.sub_ri32(jolt.jit.x64_asm.REG_STEPS, count.to_i32())
+    } else {
+        a.mov_ri64(jolt.jit.x64_asm.R10, count)
+        a.sub_rr(jolt.jit.x64_asm.REG_STEPS, jolt.jit.x64_asm.R10)
+    }
+}
+
+priv fn emit_sub_steps_and_check(mut a: jolt.jit.x64_asm.AsmBuf, count: u64, bail_steps: u64) {
+    if count == 0 {
+        a.test_rr(jolt.jit.x64_asm.REG_STEPS, jolt.jit.x64_asm.REG_STEPS)
+    } else {
+        emit_sub_steps(mut a, count)
+    }
+    let _ = a.jcc(jolt.jit.x64_asm.CC_LE, bail_steps)
+}
+
+priv fn emit_inc_backedges(mut a: jolt.jit.x64_asm.AsmBuf) {
+    a.add_ri8(jolt.jit.x64_asm.REG_SPARE, 1)
+}
+
+priv fn emit_store_backedges(mut a: jolt.jit.x64_asm.AsmBuf) {
+    a.store_mem_r(
+        jolt.jit.x64_asm.REG_CTX,
+        ctx_disp(jolt.jit.plan.CTX_BACKEDGE_COUNT),
+        jolt.jit.x64_asm.REG_SPARE
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -235,7 +278,8 @@ priv fn emit_jump_target(
     mut stubs: Vec<BailStub>,
     target_pc: u32,
     target_label: u64,
-    is_backedge: bool
+    is_backedge: bool,
+    block_len: u64
 ) {
     if is_backedge {
         let bail_steps = get_bail_label(
@@ -243,9 +287,13 @@ priv fn emit_jump_target(
             mut stubs,
             target_pc,
             jolt.jit.host.BAIL_STEPS,
-            jolt.jit.host.BAIL_PHASE_BEFORE_INSN
+            jolt.jit.host.BAIL_PHASE_BEFORE_INSN,
+            0u64
         )
-        a.emit_step_budget_check(bail_steps)
+        emit_inc_backedges(mut a)
+        emit_sub_steps_and_check(mut a, block_len, bail_steps)
+    } else {
+        emit_sub_steps(mut a, block_len)
     }
     let _ = a.jmp(target_label)
 }
@@ -259,14 +307,15 @@ priv fn emit_checked_arith(
     mut a: jolt.jit.x64_asm.AsmBuf,
     mut stubs: Vec<BailStub>,
     pc: u32,
+    steps_delta: u64,
     op_kind: u8,
     dst: u16,
     lhs: u16,
     rhs: u16
 ) {
-    let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
-    let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
-    let bail_nan = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_NAN_BOX, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+    let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
+    let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
+    let bail_nan = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_NAN_BOX, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
     let fp_path = a.new_label()
     let store_lbl = a.new_label()
 
@@ -311,13 +360,14 @@ priv fn emit_unchecked_arith(
     mut a: jolt.jit.x64_asm.AsmBuf,
     mut stubs: Vec<BailStub>,
     pc: u32,
+    steps_delta: u64,
     op_kind: u8,
     dst: u16,
     lhs: u16,
     rhs: u16
 ) {
-    let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
-    let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+    let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
+    let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
 
     a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.REG_REGS, reg_disp(lhs))
     a.load_r_mem(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.REG_REGS, reg_disp(rhs))
@@ -341,13 +391,14 @@ priv fn emit_unary_arith(
     mut a: jolt.jit.x64_asm.AsmBuf,
     mut stubs: Vec<BailStub>,
     pc: u32,
+    steps_delta: u64,
     op_kind: u8,
     dst: u16,
     src: u16
 ) {
-    let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
-    let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
-    let bail_nan = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_NAN_BOX, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+    let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
+    let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
+    let bail_nan = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_NAN_BOX, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
     let fp_path = a.new_label()
     let store_lbl = a.new_label()
 
@@ -393,13 +444,14 @@ priv fn emit_bit_binop(
     mut a: jolt.jit.x64_asm.AsmBuf,
     mut stubs: Vec<BailStub>,
     pc: u32,
+    steps_delta: u64,
     op_kind: u8,
     dst: u16,
     lhs: u16,
     rhs: u16
 ) {
-    let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
-    let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+    let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
+    let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
 
     a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.REG_REGS, reg_disp(lhs))
     a.load_r_mem(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.REG_REGS, reg_disp(rhs))
@@ -454,13 +506,14 @@ priv fn emit_cmp_store(
     mut a: jolt.jit.x64_asm.AsmBuf,
     mut stubs: Vec<BailStub>,
     pc: u32,
+    steps_delta: u64,
     int_cc: u8,
     fp_cc: u8,
     dst: u16,
     lhs: u16,
     rhs: u16
 ) {
-    let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+    let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
     let true_lbl = a.new_label()
     let false_lbl = a.new_label()
     let store_lbl = a.new_label()
@@ -484,7 +537,7 @@ priv fn emit_cmp_store(
 // Main entry point
 // ---------------------------------------------------------------------------
 
-pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> CompiledX64 {
+pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> Result<CompiledX64, str> {
     let a = jolt.jit.x64_asm.AsmBuf.new()
     let stubs: Vec<BailStub> = []
 
@@ -495,6 +548,7 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> CompiledX64 {
 
     // Primary entry stub at offset 0.
     a.emit_prologue()
+    a.xor_rr(jolt.jit.x64_asm.REG_SPARE, jolt.jit.x64_asm.REG_SPARE)
     let primary_idx = if plan.entry_pc.to_u64() < plan.pc_to_insn.len() {
         plan.pc_to_insn[plan.entry_pc.to_u64()]
     } else {
@@ -507,35 +561,45 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> CompiledX64 {
     for i in 0..plan.insns.len() {
         let insn = plan.insns[i]
         let pc = insn.pc
+        let off = plan.block_offset[i].to_u64()
+        let exit_len = plan.block_exit_len[i].to_u64()
         a.bind_label(insn_labels[i])
 
         match insn.op {
-            .Nop => ()
+            .Nop => {
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
             .LoadNil { dst } => {
                 a.mov_ri64(jolt.jit.x64_asm.RAX, jolt.jit.host.JVAL_NIL)
                 a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
             .LoadTrue { dst } => {
                 a.mov_ri64(jolt.jit.x64_asm.RAX, jolt.jit.host.JVAL_TRUE)
                 a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
             .LoadFalse { dst } => {
                 a.mov_ri64(jolt.jit.x64_asm.RAX, jolt.jit.host.JVAL_FALSE)
                 a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
             .LoadFixnum { dst, boxed_word } => {
                 a.mov_ri64(jolt.jit.x64_asm.RAX, boxed_word)
                 a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
             .LoadConst { dst, const_word } => {
                 a.mov_ri64(jolt.jit.x64_asm.RAX, const_word)
                 a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
             .Move { dst, src } => {
                 if dst != src {
                     a.load_r_mem(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.REG_REGS, reg_disp(src))
                     a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
                 }
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
             .GetVarSlot { dst, var_slot } => {
                 // H11: Read root ONLY after verifying `var_ever_bound[var_slot] == 0`.
@@ -544,7 +608,8 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> CompiledX64 {
                     mut stubs,
                     pc,
                     jolt.jit.host.BAIL_VAR_BOUND,
-                    jolt.jit.host.BAIL_PHASE_BEFORE_INSN
+                    jolt.jit.host.BAIL_PHASE_BEFORE_INSN,
+                    off
                 )
                 a.load_r_mem(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.REG_CTX, ctx_disp(jolt.jit.host.CTX_VAR_EVER_BOUND_PTR))
                 a.load_r_mem(jolt.jit.x64_asm.R11, jolt.jit.x64_asm.R10, slot_disp(var_slot))
@@ -553,40 +618,88 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> CompiledX64 {
                 a.load_r_mem(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.REG_CTX, ctx_disp(jolt.jit.host.CTX_VAR_ROOTS_PTR))
                 a.load_r_mem(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R10, slot_disp(var_slot))
                 a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
-            .Add { dst, lhs, rhs } => emit_checked_arith(mut a, mut stubs, pc, 0, dst, lhs, rhs)
-            .Sub { dst, lhs, rhs } => emit_checked_arith(mut a, mut stubs, pc, 1, dst, lhs, rhs)
-            .Mul { dst, lhs, rhs } => emit_checked_arith(mut a, mut stubs, pc, 2, dst, lhs, rhs)
-            .UncheckedAdd { dst, lhs, rhs } => emit_unchecked_arith(mut a, mut stubs, pc, 0, dst, lhs, rhs)
-            .UncheckedSub { dst, lhs, rhs } => emit_unchecked_arith(mut a, mut stubs, pc, 1, dst, lhs, rhs)
-            .UncheckedMul { dst, lhs, rhs } => emit_unchecked_arith(mut a, mut stubs, pc, 2, dst, lhs, rhs)
-            .Inc { dst, src } => emit_unary_arith(mut a, mut stubs, pc, 0, dst, src)
-            .Dec { dst, src } => emit_unary_arith(mut a, mut stubs, pc, 1, dst, src)
-            .Neg { dst, src } => emit_unary_arith(mut a, mut stubs, pc, 2, dst, src)
-            .BitAnd { dst, lhs, rhs } => emit_bit_binop(mut a, mut stubs, pc, 0, dst, lhs, rhs)
-            .BitOr { dst, lhs, rhs } => emit_bit_binop(mut a, mut stubs, pc, 1, dst, lhs, rhs)
-            .BitXor { dst, lhs, rhs } => emit_bit_binop(mut a, mut stubs, pc, 2, dst, lhs, rhs)
-            .BitShl { dst, lhs, rhs } => emit_bit_binop(mut a, mut stubs, pc, 3, dst, lhs, rhs)
-            .BitShr { dst, lhs, rhs } => emit_bit_binop(mut a, mut stubs, pc, 4, dst, lhs, rhs)
-            .BitUShr { dst, lhs, rhs } => emit_bit_binop(mut a, mut stubs, pc, 5, dst, lhs, rhs)
+            .Add { dst, lhs, rhs } => {
+                emit_checked_arith(mut a, mut stubs, pc, off, 0, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .Sub { dst, lhs, rhs } => {
+                emit_checked_arith(mut a, mut stubs, pc, off, 1, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .Mul { dst, lhs, rhs } => {
+                emit_checked_arith(mut a, mut stubs, pc, off, 2, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .UncheckedAdd { dst, lhs, rhs } => {
+                emit_unchecked_arith(mut a, mut stubs, pc, off, 0, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .UncheckedSub { dst, lhs, rhs } => {
+                emit_unchecked_arith(mut a, mut stubs, pc, off, 1, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .UncheckedMul { dst, lhs, rhs } => {
+                emit_unchecked_arith(mut a, mut stubs, pc, off, 2, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .Inc { dst, src } => {
+                emit_unary_arith(mut a, mut stubs, pc, off, 0, dst, src)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .Dec { dst, src } => {
+                emit_unary_arith(mut a, mut stubs, pc, off, 1, dst, src)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .Neg { dst, src } => {
+                emit_unary_arith(mut a, mut stubs, pc, off, 2, dst, src)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .BitAnd { dst, lhs, rhs } => {
+                emit_bit_binop(mut a, mut stubs, pc, off, 0, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .BitOr { dst, lhs, rhs } => {
+                emit_bit_binop(mut a, mut stubs, pc, off, 1, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .BitXor { dst, lhs, rhs } => {
+                emit_bit_binop(mut a, mut stubs, pc, off, 2, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .BitShl { dst, lhs, rhs } => {
+                emit_bit_binop(mut a, mut stubs, pc, off, 3, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .BitShr { dst, lhs, rhs } => {
+                emit_bit_binop(mut a, mut stubs, pc, off, 4, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .BitUShr { dst, lhs, rhs } => {
+                emit_bit_binop(mut a, mut stubs, pc, off, 5, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
             .BitNot { dst, src } => {
-                let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
-                let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+                let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, off)
+                let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, off)
                 a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.REG_REGS, reg_disp(src))
                 a.emit_check_fixnum(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10, bail_type)
                 a.emit_unbox_fixnum(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R8)
                 emit_not_r(mut a, jolt.jit.x64_asm.RAX)
                 a.emit_box_fixnum_checked(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R10, bail_ovf)
                 a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
             .Identical { dst, lhs, rhs } => {
                 a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.REG_REGS, reg_disp(lhs))
                 a.load_r_mem(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.REG_REGS, reg_disp(rhs))
                 a.cmp_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R9)
                 emit_store_bool_cc(mut a, jolt.jit.x64_asm.CC_E, dst)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
             .Eq { dst, lhs, rhs } => {
-                let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+                let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, off)
                 let true_lbl = a.new_label()
                 let false_lbl = a.new_label()
                 let store_lbl = a.new_label()
@@ -600,9 +713,10 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> CompiledX64 {
                 a.mov_ri64(jolt.jit.x64_asm.RAX, jolt.jit.host.JVAL_FALSE)
                 a.bind_label(store_lbl)
                 a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
             .NumEq { dst, lhs, rhs } => {
-                let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+                let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, off)
                 let fp_path = a.new_label()
                 let true_lbl = a.new_label()
                 let false_lbl = a.new_label()
@@ -628,19 +742,33 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> CompiledX64 {
                 a.mov_ri64(jolt.jit.x64_asm.RAX, jolt.jit.host.JVAL_FALSE)
                 a.bind_label(store_lbl)
                 a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
-            .Lt { dst, lhs, rhs } => emit_cmp_store(mut a, mut stubs, pc, jolt.jit.x64_asm.CC_L, jolt.jit.x64_asm.CC_B, dst, lhs, rhs)
-            .Le { dst, lhs, rhs } => emit_cmp_store(mut a, mut stubs, pc, jolt.jit.x64_asm.CC_LE, jolt.jit.x64_asm.CC_BE, dst, lhs, rhs)
-            .Gt { dst, lhs, rhs } => emit_cmp_store(mut a, mut stubs, pc, jolt.jit.x64_asm.CC_G, jolt.jit.x64_asm.CC_A, dst, lhs, rhs)
-            .Ge { dst, lhs, rhs } => emit_cmp_store(mut a, mut stubs, pc, jolt.jit.x64_asm.CC_GE, jolt.jit.x64_asm.CC_AE, dst, lhs, rhs)
+            .Lt { dst, lhs, rhs } => {
+                emit_cmp_store(mut a, mut stubs, pc, off, jolt.jit.x64_asm.CC_L, jolt.jit.x64_asm.CC_B, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .Le { dst, lhs, rhs } => {
+                emit_cmp_store(mut a, mut stubs, pc, off, jolt.jit.x64_asm.CC_LE, jolt.jit.x64_asm.CC_BE, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .Gt { dst, lhs, rhs } => {
+                emit_cmp_store(mut a, mut stubs, pc, off, jolt.jit.x64_asm.CC_G, jolt.jit.x64_asm.CC_A, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .Ge { dst, lhs, rhs } => {
+                emit_cmp_store(mut a, mut stubs, pc, off, jolt.jit.x64_asm.CC_GE, jolt.jit.x64_asm.CC_AE, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
             .Jump { target_pc, is_backedge } => {
                 let target_lbl = insn_labels[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
-                emit_jump_target(mut a, mut stubs, target_pc, target_lbl, is_backedge)
+                emit_jump_target(mut a, mut stubs, target_pc, target_lbl, is_backedge, exit_len)
             }
             .JumpIfFalsy { cond, target_pc, is_backedge } => {
                 let target_lbl = insn_labels[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
                 a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.REG_REGS, reg_disp(cond))
                 if !is_backedge {
+                    emit_sub_steps(mut a, exit_len)
                     a.emit_branch_if_falsy(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11, target_lbl)
                 } else {
                     let take = a.new_label()
@@ -648,98 +776,98 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> CompiledX64 {
                     a.emit_branch_if_falsy(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11, take)
                     let _ = a.jmp(fall)
                     a.bind_label(take)
-                    emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true)
+                    emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true, exit_len)
                     a.bind_label(fall)
+                    emit_sub_steps(mut a, exit_len)
                 }
             }
             .JumpIfTruthy { cond, target_pc, is_backedge } => {
                 let target_lbl = insn_labels[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
                 let fall = a.new_label()
                 a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.REG_REGS, reg_disp(cond))
-                a.emit_branch_if_falsy(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11, fall)
-                emit_jump_target(mut a, mut stubs, target_pc, target_lbl, is_backedge)
-                a.bind_label(fall)
+                if !is_backedge {
+                    emit_sub_steps(mut a, exit_len)
+                    a.emit_branch_if_falsy(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11, fall)
+                    let _ = a.jmp(target_lbl)
+                    a.bind_label(fall)
+                } else {
+                    a.emit_branch_if_falsy(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11, fall)
+                    emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true, exit_len)
+                    a.bind_label(fall)
+                    emit_sub_steps(mut a, exit_len)
+                }
             }
             .JumpIfNil { cond, target_pc, is_backedge } => {
                 let target_lbl = insn_labels[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
                 a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.REG_REGS, reg_disp(cond))
                 a.mov_ri64(jolt.jit.x64_asm.R10, jolt.jit.host.JVAL_NIL)
-                a.cmp_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10)
                 if !is_backedge {
+                    emit_sub_steps(mut a, exit_len)
+                    a.cmp_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10)
                     let _ = a.jcc(jolt.jit.x64_asm.CC_E, target_lbl)
                 } else {
                     let fall = a.new_label()
+                    a.cmp_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10)
                     let _ = a.jcc(jolt.jit.x64_asm.CC_NE, fall)
-                    emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true)
+                    emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true, exit_len)
                     a.bind_label(fall)
+                    emit_sub_steps(mut a, exit_len)
                 }
             }
             .JumpIfNotNil { cond, target_pc, is_backedge } => {
                 let target_lbl = insn_labels[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
                 a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.REG_REGS, reg_disp(cond))
                 a.mov_ri64(jolt.jit.x64_asm.R10, jolt.jit.host.JVAL_NIL)
-                a.cmp_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10)
                 if !is_backedge {
+                    emit_sub_steps(mut a, exit_len)
+                    a.cmp_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10)
                     let _ = a.jcc(jolt.jit.x64_asm.CC_NE, target_lbl)
                 } else {
                     let fall = a.new_label()
+                    a.cmp_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10)
                     let _ = a.jcc(jolt.jit.x64_asm.CC_E, fall)
-                    emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true)
+                    emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true, exit_len)
                     a.bind_label(fall)
+                    emit_sub_steps(mut a, exit_len)
                 }
             }
             .JumpIfLt { lhs, rhs, target_pc, is_backedge } => {
-                let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+                let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, off)
                 let target_lbl = insn_labels[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
+                let take = a.new_label()
                 let fall = a.new_label()
                 a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.REG_REGS, reg_disp(lhs))
                 a.load_r_mem(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.REG_REGS, reg_disp(rhs))
-                if !is_backedge {
-                    emit_num_cmp_branch(
-                        mut a,
-                        jolt.jit.x64_asm.R8,
-                        jolt.jit.x64_asm.R9,
-                        jolt.jit.x64_asm.CC_L,
-                        jolt.jit.x64_asm.CC_B,
-                        target_lbl,
-                        fall,
-                        bail_type
-                    )
-                } else {
-                    let take = a.new_label()
-                    emit_num_cmp_branch(
-                        mut a,
-                        jolt.jit.x64_asm.R8,
-                        jolt.jit.x64_asm.R9,
-                        jolt.jit.x64_asm.CC_L,
-                        jolt.jit.x64_asm.CC_B,
-                        take,
-                        fall,
-                        bail_type
-                    )
-                    a.bind_label(take)
-                    emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true)
-                }
+                emit_num_cmp_branch(
+                    mut a,
+                    jolt.jit.x64_asm.R8,
+                    jolt.jit.x64_asm.R9,
+                    jolt.jit.x64_asm.CC_L,
+                    jolt.jit.x64_asm.CC_B,
+                    take,
+                    fall,
+                    bail_type
+                )
+                a.bind_label(take)
+                emit_jump_target(mut a, mut stubs, target_pc, target_lbl, is_backedge, exit_len)
                 a.bind_label(fall)
+                emit_sub_steps(mut a, exit_len)
             }
             .JumpIfEq { lhs, rhs, target_pc, is_backedge } => {
-                let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+                let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, off)
                 let target_lbl = insn_labels[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
+                let take = a.new_label()
                 let fall = a.new_label()
                 a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.REG_REGS, reg_disp(lhs))
                 a.load_r_mem(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.REG_REGS, reg_disp(rhs))
-                if !is_backedge {
-                    emit_eq_branch(mut a, jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R9, target_lbl, fall, bail_type)
-                } else {
-                    let take = a.new_label()
-                    emit_eq_branch(mut a, jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R9, take, fall, bail_type)
-                    a.bind_label(take)
-                    emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true)
-                }
+                emit_eq_branch(mut a, jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R9, take, fall, bail_type)
+                a.bind_label(take)
+                emit_jump_target(mut a, mut stubs, target_pc, target_lbl, is_backedge, exit_len)
                 a.bind_label(fall)
+                emit_sub_steps(mut a, exit_len)
             }
             .Recur { src_base, argc, target_pc } => {
-                let bail_ext = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_CALL_SLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+                let bail_ext = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_CALL_SLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, off)
                 a.load_r_mem(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.REG_CTX, ctx_disp(jolt.jit.plan.CTX_EXTENT_DEPTH))
                 a.test_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R10)
                 let _ = a.jcc(jolt.jit.x64_asm.CC_NE, bail_ext)
@@ -752,32 +880,67 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> CompiledX64 {
                         a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(d), jolt.jit.x64_asm.RAX)
                     }
                 }
+                // H-05: Clear dead registers [argc, max_regs) to nil (including when src_base == 0).
+                let argc_u = argc.to_u64()
+                let max_u = plan.max_regs.to_u64()
+                if argc_u < max_u {
+                    a.mov_ri64(jolt.jit.x64_asm.RAX, jolt.jit.host.JVAL_NIL)
+                    let dead_count = max_u - argc_u
+                    if dead_count <= 16 {
+                        for r in argc_u..max_u {
+                            a.store_mem_r(jolt.jit.x64_asm.REG_REGS, reg_disp(r.to_u16()), jolt.jit.x64_asm.RAX)
+                        }
+                    } else {
+                        let clear_lbl = a.new_label()
+                        a.mov_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.REG_REGS)
+                        a.mov_ri64(jolt.jit.x64_asm.R11, argc_u * 8)
+                        a.add_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11)
+                        a.mov_ri64(jolt.jit.x64_asm.R11, max_u * 8)
+                        a.add_rr(jolt.jit.x64_asm.R11, jolt.jit.x64_asm.REG_REGS)
+                        a.bind_label(clear_lbl)
+                        a.store_mem_r(jolt.jit.x64_asm.R10, 0, jolt.jit.x64_asm.RAX)
+                        a.add_ri8(jolt.jit.x64_asm.R10, 8)
+                        a.cmp_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11)
+                        let _ = a.jcc(jolt.jit.x64_asm.CC_B, clear_lbl)
+                    }
+                }
                 let target_lbl = insn_labels[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
-                emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true)
+                emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true, exit_len)
             }
             .Return { src } => {
-                let bail_ext = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_CALL_SLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
+                let bail_ext = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_CALL_SLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, off)
                 a.load_r_mem(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.REG_CTX, ctx_disp(jolt.jit.plan.CTX_EXTENT_DEPTH))
                 a.test_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R10)
                 let _ = a.jcc(jolt.jit.x64_asm.CC_NE, bail_ext)
 
                 a.load_r_mem(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.REG_REGS, reg_disp(src))
                 a.store_mem_r(jolt.jit.x64_asm.REG_CTX, ctx_disp(jolt.jit.host.CTX_RESULT_WORD), jolt.jit.x64_asm.RAX)
+                emit_sub_steps(mut a, exit_len)
+                emit_store_backedges(mut a)
                 a.emit_normal_return()
             }
             .BailoutBoundary { .. } => {
+                emit_sub_steps(mut a, off)
+                emit_store_backedges(mut a)
                 a.emit_bail_return(pc.to_u64(), jolt.jit.host.BAIL_CALL_SLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
             }
         }
     }
 
+    if a.range_overflow {
+        return .Err("x64: rel32 branch displacement out of range")
+    }
+
     // Defensive fallthrough bailout.
+    emit_store_backedges(mut a)
     a.emit_bail_return(plan.code_words.to_u64(), jolt.jit.host.BAIL_CALL_SLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
 
     // Cold bailout stubs.
     for i in 0..stubs.len() {
         let s = stubs[i]
         a.bind_label(s.label)
+        emit_sub_steps(mut a, s.steps_delta)
+        emit_store_backedges(mut a)
         a.emit_bail_return(s.pc.to_u64(), s.reason, s.phase)
     }
 
@@ -788,6 +951,7 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> CompiledX64 {
         let off = a.len().to_u32()
         let idx = plan.pc_to_insn[osr_pc.to_u64()].to_u64()
         a.emit_prologue()
+        a.xor_rr(jolt.jit.x64_asm.REG_SPARE, jolt.jit.x64_asm.REG_SPARE)
         let _ = a.jmp(insn_labels[idx])
         osr_entries.push((osr_pc, off))
     }
@@ -800,15 +964,23 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> CompiledX64 {
             let off = a.len().to_u32()
             let idx = plan.pc_to_insn[epc.to_u64()].to_u64()
             a.emit_prologue()
+            a.xor_rr(jolt.jit.x64_asm.REG_SPARE, jolt.jit.x64_asm.REG_SPARE)
             let _ = a.jmp(insn_labels[idx])
             arity_entries.push((epc, off))
         }
     }
 
-    CompiledX64 {
-        code: a.finish()
-        entry_offset: 0
-        osr_entries: move osr_entries
-        arity_entries: move arity_entries
+    if a.range_overflow {
+        return .Err("x64: rel32 branch displacement out of range")
+    }
+    let fin = a.try_finish()
+    match move fin {
+        .Ok(code) => .Ok(CompiledX64 {
+            code: move code
+            entry_offset: 0
+            osr_entries: move osr_entries
+            arity_entries: move arity_entries
+        })
+        .Err(msg) => .Err(move msg)
     }
 }
