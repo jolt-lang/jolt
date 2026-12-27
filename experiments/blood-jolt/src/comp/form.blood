@@ -16,6 +16,7 @@ pub struct ReadContext {
     pub current_ns: str
     pub aliases: Map<str, str>
     pub refers: Map<str, str>
+    pub class_imports: Map<str, str>
     pub excluded_core: Set<str>
     pub features: Vec<str>
     pub gensym_counter: u64
@@ -38,6 +39,7 @@ pub fn ReadContext.new() -> ReadContext {
         current_ns: "user"
         aliases: Map.new()
         refers: Map.new()
+        class_imports: Map.new()
         excluded_core: Set.new()
         features: ["jolt", "clj"]
         gensym_counter: 1
@@ -780,6 +782,17 @@ pub fn keyword_parts(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(
     .Some((ns_copy, entry.name.clone()))
 }
 
+pub fn is_seq_form(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() {
+        return false
+    }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return false
+    }
+    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .LazySeq { .. }
+}
+
 pub fn is_list(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     let cur = v
     let steps: u32 = 0
@@ -1451,6 +1464,9 @@ priv fn resolve_sq_symbol(
 ) -> jolt.vm.value.JVal {
     match ns_opt {
         .Some(ns) => {
+            if ctx.class_imports.get_view(ns) is .Some(fq) {
+                return make_symbol(mut heap, .Some(fq.to_owned()), name)
+            }
             if jolt.rt.jvm_classes.std_class_fqcn_by_name(ns) is .Some(fq) {
                 if fq.starts_with("java.lang.") {
                     return make_symbol(mut heap, .Some(fq), name)
@@ -1481,7 +1497,12 @@ priv fn resolve_sq_symbol(
             }
             if name.ends_with(".") {
                 let stem: view str = name[0..(name.len() - 1)]
-                if jolt.rt.jvm_classes.std_class_fqcn_by_name(stem.to_owned()) is .Some(fq) {
+                let stem_s = stem.to_owned()
+                if ctx.class_imports.get_view(stem_s) is .Some(fq) {
+                    let fqs = fq.to_owned()
+                    return make_symbol(mut heap, .None, "$fqs.")
+                }
+                if jolt.rt.jvm_classes.std_class_fqcn_by_name(stem_s) is .Some(fq) {
                     if fq.starts_with("java.lang.") {
                         return make_symbol(mut heap, .None, "$fq.")
                     }
@@ -1493,6 +1514,9 @@ priv fn resolve_sq_symbol(
             }
             if ctx.refers.get_view(name) is .Some(ref_ns) {
                 return make_symbol(mut heap, .Some(ref_ns.to_owned()), name)
+            }
+            if ctx.class_imports.get_view(name) is .Some(fq) {
+                return make_symbol(mut heap, .None, fq.to_owned())
             }
             if !ctx.excluded_core.contains(name) && is_core_macro_name(name) {
                 return make_symbol(mut heap, .Some("clojure.core"), name)

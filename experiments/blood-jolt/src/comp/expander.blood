@@ -893,17 +893,6 @@ priv fn expand_defn(
     if trail_map_opt is .Some(tm) {
         cur_meta = merge_meta(mut heap, cur_meta, tm)
     }
-    // Preserve :line, :column, :file from the defn/defmacro form over attr-map entries (#708/#709).
-    if !form_meta.is_nil() {
-        let fm_pairs = jolt.vm.ops.map_entries_raw(heap, form_meta)
-        for pair in fm_pairs {
-            if jolt.comp.form.keyword_parts(heap, pair.0) is .Some((ns_o, nm)) {
-                if ns_o.is_none() && (nm == "line" || nm == "column" || nm == "file") {
-                    cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, pair.0, pair.1).ok() ?? cur_meta
-                }
-            }
-        }
-    }
     if is_private {
         let kp = mk_kw(mut heap, "private")
         cur_meta = jolt.vm.ops.map_assoc(mut heap, cur_meta, kp, jolt.vm.value.JVal.true_val()).ok() ?? cur_meta
@@ -920,7 +909,26 @@ priv fn expand_defn(
         fn_form.push(arities[i])
     }
     let def_form: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "def"), named_sym, mk_list(mut heap, fn_form)]
-    .Ok(mk_list(mut heap, def_form))
+    let def_list = mk_list(mut heap, def_form)
+    // Keep source position (:line, :column, :file) on the outer (def ...) list rather than
+    // leaking onto the name symbol (corpus #439/#440), while preserving #708/#709 in compile_def.
+    if !form_meta.is_nil() {
+        let pos_meta = jolt.vm.ops.map_empty(heap)
+        let has_pos = false
+        let fm_pairs = jolt.vm.ops.map_entries_raw(heap, form_meta)
+        for pair in fm_pairs {
+            if jolt.comp.form.keyword_parts(heap, pair.0) is .Some((ns_o, nm)) {
+                if ns_o.is_none() && (nm == "line" || nm == "column" || nm == "file") {
+                    pos_meta = jolt.vm.ops.map_assoc(mut heap, pos_meta, pair.0, pair.1).ok() ?? pos_meta
+                    has_pos = true
+                }
+            }
+        }
+        if has_pos {
+            return .Ok(jolt.vm.ops.coll_with_meta(mut heap, def_list, pos_meta).ok() ?? def_list)
+        }
+    }
+    .Ok(def_list)
 }
 
 priv fn expand_let(
@@ -1968,7 +1976,7 @@ priv fn expand_core_fast_path(
                 .Ok(.Some(step))
             } else {
                 let more: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
-                more.push(mk_core(mut vm.heap, ".."))
+                more.push(mk_sym(mut vm.heap, ".."))
                 more.push(step)
                 for i in 2..args.len() {
                     more.push(args[i])
@@ -2574,12 +2582,164 @@ priv fn realize_macro_form(
     }
 }
 
+pub fn realize_list_spine(
+    mut vm: jolt.vm.eval.Vm,
+    cur_ns_id: u32,
+    form: jolt.vm.value.JVal,
+    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<jolt.vm.value.JVal, str> {
+    if !form.is_obj() {
+        return .Ok(form)
+    }
+    let u0 = form.as_obj_id().to_u64()
+    if u0 >= vm.heap.objs.len() || !vm.heap.objs[u0].alive {
+        return .Ok(form)
+    }
+    // Fast path: check whether form is already a concrete List with no LazySeq/Cons along its spine.
+    if vm.heap.objs[u0].obj is .List { .. } {
+        let scan = form
+        let needs = false
+        let steps: u64 = 0
+        while scan.is_obj() && steps < 65536u64 {
+            let su = scan.as_obj_id().to_u64()
+            if su >= vm.heap.objs.len() || !vm.heap.objs[su].alive {
+                break
+            }
+            match vm.heap.objs[su].obj {
+                .EmptyList { .. } => break
+                .List { rest, .. } => {
+                    scan = rest
+                    steps += 1
+                }
+                .Cons { .. } | .LazySeq { .. } => {
+                    needs = true
+                    break
+                }
+                _ => break
+            }
+        }
+        if !needs {
+            return .Ok(form)
+        }
+    } else if !(vm.heap.objs[u0].obj is .Cons { .. } | .LazySeq { .. }) {
+        return .Ok(form)
+    }
+
+    let meta = jolt.vm.ops.coll_meta(vm.heap, form)
+    let cur = force_lazy_node(mut vm, cur_ns_id, form, host_dispatch)?
+    if cur.is_nil() {
+        return .Ok(cur)
+    }
+    if !cur.is_obj() {
+        return .Ok(cur)
+    }
+    let cu = cur.as_obj_id().to_u64()
+    if cu >= vm.heap.objs.len() || !vm.heap.objs[cu].alive {
+        return .Ok(cur)
+    }
+    if vm.heap.objs[cu].obj is .EmptyList { .. } {
+        return .Ok(cur)
+    }
+    if !(vm.heap.objs[cu].obj is .List { .. } | .Cons { .. }) {
+        return .Ok(cur)
+    }
+    let out_items: Vec<jolt.vm.value.JVal> = []
+    let spine = cur
+    let count: u64 = 0
+    while spine.is_obj() && count < 65536u64 {
+        let next_s = force_lazy_node(mut vm, cur_ns_id, spine, host_dispatch)?
+        if next_s.is_nil() || !next_s.is_obj() {
+            break
+        }
+        let su = next_s.as_obj_id().to_u64()
+        if su >= vm.heap.objs.len() || !vm.heap.objs[su].alive {
+            break
+        }
+        match vm.heap.objs[su].obj {
+            .EmptyList { .. } => break
+            .List { first, rest, .. } => {
+                out_items.push(first)
+                spine = rest
+                count += 1
+            }
+            .Cons { first, more, .. } => {
+                out_items.push(first)
+                spine = more
+                count += 1
+            }
+            _ => break
+        }
+    }
+    let lst = jolt.vm.ops.list_from_slice(mut vm.heap, out_items)
+    if !meta.is_nil() {
+        return .Ok(jolt.vm.ops.coll_with_meta(mut vm.heap, lst, meta).ok() ?? lst)
+    }
+    .Ok(lst)
+}
+
+priv fn expand_letcc(
+    mut heap: jolt.vm.heap.Heap,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || !jolt.comp.form.is_vector(heap, args[0]) {
+        return .Err("jolt.continuations/letcc requires a [escape] binding of one symbol")
+    }
+    let b = jolt.comp.form.seq_items(heap, args[0])
+    if b.len() != 1 || !jolt.comp.form.is_symbol(heap, b[0]) {
+        return .Err("jolt.continuations/letcc requires a [escape] binding of one symbol")
+    }
+    let fn_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() + 1)
+    fn_items.push(mk_core(mut heap, "fn"))
+    fn_items.push(args[0])
+    for i in 1..args.len() {
+        fn_items.push(args[i])
+    }
+    let fn_form = mk_list(mut heap, fn_items)
+    .Ok(mk_list(mut heap, [mk_qsym(mut heap, "jolt.continuations", "call-cc"), fn_form]))
+}
+
+priv fn resolve_alias_ns_name(
+    env: jolt.vm.var_ns.VmEnv,
+    cur_ns: str,
+    cur_ns_id: u32,
+    ns_raw: str
+) -> str {
+    let nid_opt: Option<u32> = if cur_ns_id != jolt.vm.value.NO_ID {
+        .Some(cur_ns_id)
+    } else {
+        jolt.vm.var_ns.find_ns(env, cur_ns)
+    }
+    if nid_opt is .Some(nid) {
+        let nu = nid.to_u64()
+        if nu < env.namespaces.len() {
+            if env.namespaces[nu].aliases.get_view(ns_raw) is .Some(target_nid) {
+                let tu = target_nid.to_owned().to_u64()
+                if tu < env.namespaces.len() {
+                    return env.namespaces[tu].name.clone()
+                }
+            }
+        }
+    }
+    ns_raw.clone()
+}
+
 priv fn macroexpand_1_inner(
     mut vm: jolt.vm.eval.Vm,
     mut ctx: ExpandCtx,
-    form: jolt.vm.value.JVal,
+    form_in: jolt.vm.value.JVal,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<(jolt.vm.value.JVal, bool), str> {
+    let form = if jolt.comp.form.is_seq_form(vm.heap, form_in) {
+        let ns_id = if ctx.cur_ns_id != jolt.vm.value.NO_ID {
+            ctx.cur_ns_id
+        } else {
+            jolt.vm.var_ns.intern_ns(mut vm.env, ctx.current_ns)
+        }
+        ctx.cur_ns_id = ns_id
+        realize_list_spine(mut vm, ns_id, form_in, host_dispatch)?
+    } else {
+        form_in
+    }
     let .Some(head) = jolt.comp.form.list_first_head(vm.heap, form) else {
         return .Ok((form, false))
     }
@@ -2598,8 +2758,25 @@ priv fn macroexpand_1_inner(
         return .Ok((form, false))
     }
     let args = items[1..items.len()]
+    // Built-in `jolt.continuations/letcc` macro (also aliased `k/letcc` or referred `letcc`)
+    if sym_name == "letcc" && !lookup.is_bound {
+        let is_jolt_cont = match sym_ns {
+            .Some(ns_raw) => resolve_alias_ns_name(vm.env, ctx.current_ns, ctx.cur_ns_id, ns_raw) == "jolt.continuations"
+            .None => lookup.found_var && vm.env.vars[lookup.var_id.to_u64()].ns_name == "jolt.continuations"
+        }
+        if is_jolt_cont {
+            return .Ok((expand_letcc(mut vm.heap, args)?, true))
+        }
+    }
+    // Route unmodified clojure.core/defprotocol through the pure-Blood fast-path so
+    // `:extend-via-metadata` and `:sigs` options reach `compile_defprotocol` intact.
+    let defproto_core_fast = lookup.found_var
+        && lookup.from_core
+        && !lookup.from_current_ns
+        && sym_name == "defprotocol"
+        && vm.env.vars[lookup.var_id.to_u64()].root_version <= 2u64
     // 3. Bound macro Var -> invoke closure with (&form, &env, args...).
-    if lookup.found_var && lookup.is_macro && lookup.is_bound {
+    if lookup.found_var && lookup.is_macro && lookup.is_bound && !defproto_core_fast {
         if sym_ns.is_some() && !lookup.from_current_ns {
             let vc = vm.env.vars[lookup.var_id.to_u64()]
             if vc.is_private {
@@ -2619,7 +2796,16 @@ priv fn macroexpand_1_inner(
         let res = invoke_macro_with(mut vm, cur_ns_id, macro_fn, call_args, host_dispatch)
         return match res {
             .Ok(expanded) => {
-                let materialized = realize_macro_form(mut vm, cur_ns_id, expanded, host_dispatch, 0u32)?
+                let spine_r = realize_list_spine(mut vm, cur_ns_id, expanded, host_dispatch)?
+                let is_do = match jolt.comp.form.list_first_head(vm.heap, spine_r) {
+                    .Some(h) => is_bare_sym_eq(vm.heap, h, "do")
+                    .None => false
+                }
+                let materialized = if is_do {
+                    spine_r
+                } else {
+                    realize_macro_form(mut vm, cur_ns_id, spine_r, host_dispatch, 0u32)?
+                }
                 .Ok((materialized, true))
             }
             .Err(exc) => {
@@ -2642,8 +2828,49 @@ priv fn macroexpand_1_inner(
         sym_ns is .Some(ns) && ns == "clojure.core" && (!lookup.found_var || lookup.from_core)
     }
     if core_fast_allowed {
+        // Realize direct lazy-seq arity/clause spines for multi-clause forms like `(fn ([x] ...))`.
+        let realized_args_opt: Option<Vec<jolt.vm.value.JVal>> = if sym_name == "fn"
+            || sym_name == "defn"
+            || sym_name == "defn-"
+            || sym_name == "defmacro"
+            || sym_name == "letfn"
+            || sym_name == "proxy"
+        {
+            let any_lazy = for i in 0..args.len() {
+                if jolt.comp.form.is_seq_form(vm.heap, args[i]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if any_lazy {
+                let cur_ns_id = if ctx.cur_ns_id != jolt.vm.value.NO_ID {
+                    ctx.cur_ns_id
+                } else {
+                    jolt.vm.var_ns.intern_ns(mut vm.env, ctx.current_ns)
+                }
+                ctx.cur_ns_id = cur_ns_id
+                let ra: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
+                for i in 0..args.len() {
+                    if jolt.comp.form.is_seq_form(vm.heap, args[i]) {
+                        ra.push(realize_list_spine(mut vm, cur_ns_id, args[i], host_dispatch)?)
+                    } else {
+                        ra.push(args[i])
+                    }
+                }
+                .Some(move ra)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
         let fmeta = jolt.vm.ops.coll_meta(vm.heap, form)
-        if expand_core_fast_path(mut vm, mut ctx, sym_name, args, fmeta)? is .Some(expanded) {
+        let exp_opt = match realized_args_opt {
+            .Some(ra) => expand_core_fast_path(mut vm, mut ctx, sym_name, ra.view_of(), fmeta)?
+            .None => expand_core_fast_path(mut vm, mut ctx, sym_name, args, fmeta)?
+        }
+        if exp_opt is .Some(expanded) {
             return .Ok((expanded, true))
         }
     }

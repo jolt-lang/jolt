@@ -494,7 +494,7 @@ priv fn fnv1a_update_u32(h: u64, v: u32) -> u64 {
 
 pub fn compute_core_fingerprint(host_fns: [jolt.vm.eval.HostFnEntry]) -> u64 {
     let h = 0xcbf2_9ce4_8422_2325u64
-    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v7"))
+    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v8"))
     h = fnv1a_update_u32(h, jolt.vm.image.FORMAT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.VALUE_LAYOUT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.OPCODE_VERSION)
@@ -907,12 +907,18 @@ priv fn is_head_sym(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str)
 
 priv fn set_ns_var_root_cli(mut vm: jolt.vm.eval.Vm, rt: jolt.rt.core_natives.RuntimeHost, ns_id: u32, _ns_name: str) -> jolt.vm.value.JVal {
     let ns_obj = jolt.rt.core_natives.make_ns_obj(mut vm, rt, ns_id)
-    if vm.env.ns_var_id != jolt.vm.value.NO_ID {
-        jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, ns_obj)
-    }
     let slot = vm.cur_fiber_slot
+    let updated_dyn = false
     if slot != jolt.vm.value.NO_ID && slot.to_u64() < vm.fibers.len() {
         vm.fibers[slot.to_u64()].current_ns_id = ns_id
+        if vm.env.ns_var_id != jolt.vm.value.NO_ID {
+            if jolt.vm.eval.set_var_in_fiber(mut vm, slot, vm.env.ns_var_id, ns_obj).is_ok() {
+                updated_dyn = true
+            }
+        }
+    }
+    if !updated_dyn && vm.env.ns_var_id != jolt.vm.value.NO_ID {
+        jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, ns_obj)
     }
     ns_obj
 }
@@ -1181,6 +1187,30 @@ priv fn eval_require_args_cli(
     .Ok(jolt.vm.value.JVal.nil())
 }
 
+priv fn read_binding_frame_var_cli(
+    heap: jolt.vm.heap.Heap,
+    bf_oid: u32,
+    var_id: u32
+) -> Option<jolt.vm.value.JVal> {
+    let bfu = bf_oid.to_u64()
+    if bfu >= heap.objs.len() || !heap.objs[bfu].alive {
+        return .None
+    }
+    if heap.objs[bfu].obj is .BindingFrame { var_ids, cell_objs, .. } {
+        for i in 0..var_ids.len() {
+            if var_ids[i] == var_id && i < cell_objs.len() {
+                let cu = cell_objs[i].to_u64()
+                if cu < heap.objs.len() && heap.objs[cu].alive {
+                    if heap.objs[cu].obj is .BindingCell { val, .. } {
+                        return .Some(val)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
 priv fn exec_proto_cli(
     cfg: CliLoaderConfig,
     mut vm: jolt.vm.eval.Vm,
@@ -1246,8 +1276,31 @@ priv fn exec_proto_cli(
         else { regs.push(nil_v) }
     }
     let su = slot.to_u64()
+    let top_warn_vid: Option<u32> = .None
+    let top_bf_oid: Option<u32> = .None
     if saved_cur != jolt.vm.value.NO_ID && saved_cur.to_u64() < vm.fibers.len() {
         vm.fibers[su].binding_frame_obj = vm.fibers[saved_cur.to_u64()].binding_frame_obj
+    } else {
+        let bind_pairs: Vec<(u32, jolt.vm.value.JVal)> = []
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*warn-on-reflection*") is .Some(wvid) {
+            if vm.env.vars[wvid.to_u64()].is_dynamic {
+                let wval = vm.env.vars[wvid.to_u64()].root
+                bind_pairs.push((wvid, wval))
+                top_warn_vid = .Some(wvid)
+            }
+        }
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*file*") is .Some(fvid) {
+            if vm.env.vars[fvid.to_u64()].is_dynamic {
+                let fval = vm.env.vars[fvid.to_u64()].root
+                bind_pairs.push((fvid, fval))
+            }
+        }
+        if !bind_pairs.is_empty() {
+            if jolt.vm.eval.push_binding_pairs(mut vm, slot, 0u32, bind_pairs.view_of()) is .Ok(bf_oid) {
+                jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(bf_oid))
+                top_bf_oid = .Some(bf_oid)
+            }
+        }
     }
     vm.fibers[su].regs = move regs
     vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
@@ -1282,6 +1335,13 @@ priv fn exec_proto_cli(
     let sq_len = vm.saved_ready_queues.len()
     if sq_len > 0 {
         vm.saved_ready_queues.truncate(sq_len - 1)
+    }
+    if top_warn_vid is .Some(wvid) {
+        if top_bf_oid is .Some(bf_oid) {
+            if read_binding_frame_var_cli(vm.heap, bf_oid, wvid) is .Some(new_warn) {
+                jolt.vm.var_ns.set_var_root(mut vm.env, wvid, new_warn)
+            }
+        }
     }
     let out: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
         .Done => .Ok(vm.fibers[su].result)
@@ -1362,8 +1422,31 @@ priv fn exec_proto_leaf(
         else { regs.push(nil_v) }
     }
     let su = slot.to_u64()
+    let top_warn_vid: Option<u32> = .None
+    let top_bf_oid: Option<u32> = .None
     if saved_cur != jolt.vm.value.NO_ID && saved_cur.to_u64() < vm.fibers.len() {
         vm.fibers[su].binding_frame_obj = vm.fibers[saved_cur.to_u64()].binding_frame_obj
+    } else {
+        let bind_pairs: Vec<(u32, jolt.vm.value.JVal)> = []
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*warn-on-reflection*") is .Some(wvid) {
+            if vm.env.vars[wvid.to_u64()].is_dynamic {
+                let wval = vm.env.vars[wvid.to_u64()].root
+                bind_pairs.push((wvid, wval))
+                top_warn_vid = .Some(wvid)
+            }
+        }
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*file*") is .Some(fvid) {
+            if vm.env.vars[fvid.to_u64()].is_dynamic {
+                let fval = vm.env.vars[fvid.to_u64()].root
+                bind_pairs.push((fvid, fval))
+            }
+        }
+        if !bind_pairs.is_empty() {
+            if jolt.vm.eval.push_binding_pairs(mut vm, slot, 0u32, bind_pairs.view_of()) is .Ok(bf_oid) {
+                jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(bf_oid))
+                top_bf_oid = .Some(bf_oid)
+            }
+        }
     }
     vm.fibers[su].regs = move regs
     vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
@@ -1399,6 +1482,13 @@ priv fn exec_proto_leaf(
     if sq_len > 0 {
         vm.saved_ready_queues.truncate(sq_len - 1)
     }
+    if top_warn_vid is .Some(wvid) {
+        if top_bf_oid is .Some(bf_oid) {
+            if read_binding_frame_var_cli(vm.heap, bf_oid, wvid) is .Some(new_warn) {
+                jolt.vm.var_ns.set_var_root(mut vm.env, wvid, new_warn)
+            }
+        }
+    }
     let out: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
         .Done => .Ok(vm.fibers[su].result)
         .Dead => .Err(vm.fibers[su].error)
@@ -1426,8 +1516,27 @@ priv fn eval_top_form_leaf(
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, form_in)
 
-    if jolt.comp.form.is_list(vm.heap, form_in) {
-        let items = jolt.comp.form.seq_items(vm.heap, form_in)
+    let form_cur = if jolt.comp.form.is_seq_form(vm.heap, form_in) {
+        let ns_id_r = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
+        vm.gc_inhibit += 1u32
+        let r_res = jolt.comp.expander.realize_list_spine(mut vm, ns_id_r, form_in) { mut vm2, hid, hargs =>
+            dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+        }
+        vm.gc_inhibit -= 1u32
+        match r_res {
+            .Ok(f) => f
+            .Err(msg) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(jolt.comp.compiler.CompileDiag { message: move msg, file: file.clone(), line: 0, col: 0 })
+            }
+        }
+    } else {
+        form_in
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form_cur)
+
+    if jolt.comp.form.is_list(vm.heap, form_cur) {
+        let items = jolt.comp.form.seq_items(vm.heap, form_cur)
         if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
@@ -1443,7 +1552,7 @@ priv fn eval_top_form_leaf(
             return .Ok(last_v)
         }
     }
-    let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_in)
+    let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_cur)
     match move dir1 {
         .Ok(.Some(v)) => {
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -1463,7 +1572,7 @@ priv fn eval_top_form_leaf(
 
     let exp_ctx = jolt.comp.expander.ExpandCtx.new(cur_ns)
     vm.gc_inhibit += 1u32
-    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_in) { mut vm2, hid, hargs =>
+    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_cur) { mut vm2, hid, hargs =>
         dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
     }
     vm.gc_inhibit -= 1u32
@@ -1475,7 +1584,7 @@ priv fn eval_top_form_leaf(
         }
     }
     jolt.vm.heap.push_root(mut vm.heap, form)
-    if form.word != form_in.word {
+    if form.word != form_cur.word {
         if jolt.comp.form.is_list(vm.heap, form) {
             let items = jolt.comp.form.seq_items(vm.heap, form)
             if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
@@ -1554,8 +1663,27 @@ priv fn eval_top_form_leaf_jval(
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, form_in)
 
-    if jolt.comp.form.is_list(vm.heap, form_in) {
-        let items = jolt.comp.form.seq_items(vm.heap, form_in)
+    let form_cur = if jolt.comp.form.is_seq_form(vm.heap, form_in) {
+        let ns_id_r = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
+        vm.gc_inhibit += 1u32
+        let r_res = jolt.comp.expander.realize_list_spine(mut vm, ns_id_r, form_in) { mut vm2, hid, hargs =>
+            dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+        }
+        vm.gc_inhibit -= 1u32
+        match r_res {
+            .Ok(f) => f
+            .Err(msg) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, msg))
+            }
+        }
+    } else {
+        form_in
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form_cur)
+
+    if jolt.comp.form.is_list(vm.heap, form_cur) {
+        let items = jolt.comp.form.seq_items(vm.heap, form_cur)
         if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
@@ -1571,7 +1699,7 @@ priv fn eval_top_form_leaf_jval(
             return .Ok(last_v)
         }
     }
-    let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_in)
+    let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_cur)
     match move dir1 {
         .Ok(.Some(v)) => {
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -1586,7 +1714,7 @@ priv fn eval_top_form_leaf_jval(
 
     let exp_ctx = jolt.comp.expander.ExpandCtx.new(cur_ns)
     vm.gc_inhibit += 1u32
-    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_in) { mut vm2, hid, hargs =>
+    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_cur) { mut vm2, hid, hargs =>
         dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
     }
     vm.gc_inhibit -= 1u32
@@ -1598,7 +1726,7 @@ priv fn eval_top_form_leaf_jval(
         }
     }
     jolt.vm.heap.push_root(mut vm.heap, form)
-    if form.word != form_in.word {
+    if form.word != form_cur.word {
         if jolt.comp.form.is_list(vm.heap, form) {
             let items = jolt.comp.form.seq_items(vm.heap, form)
             if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
@@ -1777,9 +1905,18 @@ pub fn dispatch_cli_host(
         } else {
             jolt.vm.value.JVal.nil()
         }
+        let saved_ns_dyn = if vm.env.ns_var_id != jolt.vm.value.NO_ID && saved_slot != jolt.vm.value.NO_ID {
+            jolt.vm.eval.resolve_var_value(vm, saved_slot, vm.env.ns_var_id)
+        } else {
+            saved_ns_root
+        }
         let res = eval_source_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, src, "<load-string>")
         if vm.env.ns_var_id != jolt.vm.value.NO_ID {
-            jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, saved_ns_root)
+            let restored_dyn = saved_slot != jolt.vm.value.NO_ID
+                && jolt.vm.eval.set_var_in_fiber(mut vm, saved_slot, vm.env.ns_var_id, saved_ns_dyn).is_ok()
+            if !restored_dyn {
+                jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, saved_ns_root)
+            }
         }
         if saved_slot != jolt.vm.value.NO_ID && saved_slot.to_u64() < vm.fibers.len() {
             vm.fibers[saved_slot.to_u64()].current_ns_id = saved_ns_id
@@ -1911,9 +2048,33 @@ priv fn eval_top_form_cli(
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, form_in)
 
+    let form_cur = if jolt.comp.form.is_seq_form(vm.heap, form_in) {
+        let ns_id_r = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
+        vm.gc_inhibit += 1u32
+        let r_res = jolt.comp.expander.realize_list_spine(mut vm, ns_id_r, form_in) { mut vm2, hid, hargs =>
+            dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+        }
+        vm.gc_inhibit -= 1u32
+        match r_res {
+            .Ok(f) => f
+            .Err(msg) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(jolt.comp.compiler.CompileDiag {
+                    message: move msg
+                    file: file.clone()
+                    line: 0
+                    col: 0
+                })
+            }
+        }
+    } else {
+        form_in
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form_cur)
+
     // Fast top-level directives handled on the primary loader (preserves BootTimingStats).
-    if jolt.comp.form.is_list(vm.heap, form_in) {
-        let items = jolt.comp.form.seq_items(vm.heap, form_in)
+    if jolt.comp.form.is_list(vm.heap, form_cur) {
+        let items = jolt.comp.form.seq_items(vm.heap, form_cur)
         if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
@@ -1929,7 +2090,7 @@ priv fn eval_top_form_cli(
             return .Ok(last_v)
         }
     }
-    let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_in)
+    let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_cur)
     match move dir1 {
         .Ok(.Some(v)) => {
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -1950,7 +2111,7 @@ priv fn eval_top_form_cli(
     // Macroexpand with auto-GC inhibited around AST expansion.
     let exp_ctx = jolt.comp.expander.ExpandCtx.new(cur_ns)
     vm.gc_inhibit += 1u32
-    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_in) { mut vm2, hid, hargs =>
+    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_cur) { mut vm2, hid, hargs =>
         dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
     }
     vm.gc_inhibit -= 1u32
@@ -1969,7 +2130,7 @@ priv fn eval_top_form_cli(
     jolt.vm.heap.push_root(mut vm.heap, form)
 
     // Macro output may be `(do ...)` or emit a loader directive.
-    if form.word != form_in.word {
+    if form.word != form_cur.word {
         if jolt.comp.form.is_list(vm.heap, form) {
             let items = jolt.comp.form.seq_items(vm.heap, form)
             if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {

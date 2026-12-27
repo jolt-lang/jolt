@@ -837,3 +837,30 @@ test "jolt_comp_form_sq_core_macros_and_inst" {
     let bad_inst = jolt.comp.form.read_one_form(mut heap, mut ctx, "#inst \"not-a-date\"")
     assert bad_inst.is_err()
 }
+
+test "jolt_comp_form_qw1_class_imports_and_cljc_conds" {
+    let heap = jolt.vm.heap.Heap.new()
+    let ctx = jolt.comp.form.ReadContext.with_ns("sq-dash.core")
+    ctx.class_imports.insert("Sqd", "sq_dash.core.Sqd")
+    ctx.class_imports.insert("Sqt", "user.Sqt")
+
+    // Bare class, trailing-dot ctor, and class-qualified static/factory symbol (#249/#253/#254)
+    let q_bare = must_read_one(mut heap, mut ctx, "`Sqd")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, q_bare)[1], .None, "sq_dash.core.Sqd")
+    let q_ctor = must_read_one(mut heap, mut ctx, "`Sqd.")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, q_ctor)[1], .None, "sq_dash.core.Sqd.")
+    let q_static = must_read_one(mut heap, mut ctx, "`Sqt/create")
+    assert sym_is(heap, jolt.comp.form.seq_items(heap, q_static)[1], .Some("user.Sqt"), "create")
+
+    // .cljc reader conditionals (#? and #?@) match :jolt / :clj / :default
+    let rc1 = must_read_one(mut heap, mut ctx, "#?(:cljd :dart :clj :jvm)")
+    assert jolt.comp.form.is_bare_kw_eq(heap, rc1, "jvm")
+    let rc2 = must_read_one(mut heap, mut ctx, "#?(:jolt :j :clj :jvm)")
+    assert jolt.comp.form.is_bare_kw_eq(heap, rc2, "j")
+    let rc3 = must_read_one(mut heap, mut ctx, "[1 #?@(:cljd [99]) #?@(:clj [2 3])]")
+    let ritems = jolt.comp.form.seq_items(heap, rc3)
+    assert ritems.len() == 3
+    assert ritems[0] == jolt.vm.value.JVal.fixnum(1)
+    assert ritems[1] == jolt.vm.value.JVal.fixnum(2)
+    assert ritems[2] == jolt.vm.value.JVal.fixnum(3)
+}

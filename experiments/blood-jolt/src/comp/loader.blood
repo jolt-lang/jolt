@@ -122,15 +122,13 @@ priv fn default_builtin_namespaces() -> Set<str> {
         "clojure.zip",
         "clojure.core.async",
         "clojure.core.protocols",
-        "clojure.core.reducers",
         "clojure.spec.alpha",
         "jolt.fibers",
         "jolt.continuations",
         "jolt.scheme",
         "jolt.comp",
         "jolt.host",
-        "babashka.fs",
-        "babashka.process"
+        "babashka.fs"
     ]
     for nm in names {
         let _ = s.insert(nm.clone())
@@ -358,6 +356,7 @@ priv fn refresh_read_ctx(
     if !need_refers {
         return
     }
+    jolt.comp.compiler.populate_read_ctx_imports(env, ns_name, mut rctx)
     rctx.refers.clear()
     if cur_nid_opt is .Some(nid) {
         let ns_obj = env.namespaces[nid.to_u64()]
@@ -516,10 +515,43 @@ priv fn sync_read_ctx_from_vm(
     move rctx
 }
 
+priv fn read_binding_frame_var(
+    heap: jolt.vm.heap.Heap,
+    bf_oid: u32,
+    var_id: u32
+) -> Option<jolt.vm.value.JVal> {
+    let bfu = bf_oid.to_u64()
+    if bfu >= heap.objs.len() || !heap.objs[bfu].alive {
+        return .None
+    }
+    if heap.objs[bfu].obj is .BindingFrame { var_ids, cell_objs, .. } {
+        for i in 0..var_ids.len() {
+            if var_ids[i] == var_id && i < cell_objs.len() {
+                let cu = cell_objs[i].to_u64()
+                if cu < heap.objs.len() && heap.objs[cu].alive {
+                    if heap.objs[cu].obj is .BindingCell { val, .. } {
+                        return .Some(val)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn current_warn_on_reflection(vm: jolt.vm.eval.Vm) -> jolt.vm.value.JVal {
+    if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*warn-on-reflection*") is .Some(vid) {
+        return jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid)
+    }
+    jolt.vm.value.JVal.false_val()
+}
+
 priv fn exec_proto_with_host(
     mut vm: jolt.vm.eval.Vm,
     proto_id: u32,
     cur_ns_id: u32,
+    file: str,
+    mut warn_on_reflection: jolt.vm.value.JVal,
     host_dispatch_gc: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     let nsu = cur_ns_id.to_u64()
@@ -561,6 +593,39 @@ priv fn exec_proto_with_host(
     )
     jolt.vm.heap.push_root(mut vm.heap, hval)
 
+    // Bind per-file dynamic vars (*file*, *warn-on-reflection*) on the loading fiber
+    // so `*file*` names the loading file (with `ever_bound = true`) and top-level
+    // `(set! *warn-on-reflection* ...)` works cleanly inside loaded files.
+    let bind_pairs: Vec<(u32, jolt.vm.value.JVal)> = []
+    let warn_vid_opt: Option<u32> = .None
+    if !file.is_empty() {
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*file*") is .Some(fvid) {
+            if vm.env.vars[fvid.to_u64()].is_dynamic {
+                let fval = jolt.vm.heap.alloc_string(mut vm.heap, file)
+                jolt.vm.heap.push_root(mut vm.heap, fval)
+                bind_pairs.push((fvid, fval))
+            }
+        }
+    }
+    if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*warn-on-reflection*") is .Some(wvid) {
+        if vm.env.vars[wvid.to_u64()].is_dynamic {
+            jolt.vm.heap.push_root(mut vm.heap, warn_on_reflection)
+            bind_pairs.push((wvid, warn_on_reflection))
+            warn_vid_opt = .Some(wvid)
+        }
+    }
+    let bf_oid_opt: Option<u32> = if !bind_pairs.is_empty() {
+        match jolt.vm.eval.push_binding_pairs(mut vm, slot, 0u32, bind_pairs.view_of()) {
+            .Ok(bf_oid) => {
+                jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(bf_oid))
+                .Some(bf_oid)
+            }
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+
     let ar = vm.protos[proto_id.to_u64()].arities[0]
     let max_r = vm.protos[proto_id.to_u64()].max_regs.to_u64()
     let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r)
@@ -582,6 +647,14 @@ priv fn exec_proto_with_host(
     }]
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
     jolt.vm.eval.run_scheduler_with_gc(mut vm, host_dispatch_gc)
+
+    if warn_vid_opt is .Some(wvid) {
+        if bf_oid_opt is .Some(bf_oid) {
+            if read_binding_frame_var(vm.heap, bf_oid, wvid) is .Some(wv) {
+                warn_on_reflection = wv
+            }
+        }
+    }
 
     if has_suspended {
         let sq_len = vm.saved_ready_queues.len()
@@ -1370,32 +1443,48 @@ priv fn wire_ns_spec(
 priv struct ParseRequest {
     ns_name: str
     file: str
+    is_embedded: bool
     cache_enabled: bool
     cache_dir: str
 }
 
 priv fn read_and_parse_request(req: ParseRequest) -> ParsedUnit needs { std.sys.Fs } {
-    let raw_bytes = std.sys.Fs.read(req.file) catch {
-        err => return ParsedUnit {
-            ns_name: req.ns_name.clone()
-            file: req.file.clone()
-            source: ""
-            source_hash: 0
-            static_requires: []
-            outcome: .IoFailed("failed to read ${err.path}")
+    let source = if req.is_embedded {
+        match jolt.comp.embedded_stdlib.lookup_embedded_resource(req.file) {
+            .Some(s) => move s
+            .None => return ParsedUnit {
+                ns_name: req.ns_name.clone()
+                file: req.file.clone()
+                source: ""
+                source_hash: 0
+                static_requires: []
+                outcome: .IoFailed("failed to read embedded resource ${req.file}")
+            }
+        }
+    } else {
+        let raw_bytes = std.sys.Fs.read(req.file) catch {
+            err => return ParsedUnit {
+                ns_name: req.ns_name.clone()
+                file: req.file.clone()
+                source: ""
+                source_hash: 0
+                static_requires: []
+                outcome: .IoFailed("failed to read ${err.path}")
+            }
+        }
+        std.text.from_utf8_slice(raw_bytes.view_of()) catch {
+            std.Malformed { .. } => return ParsedUnit {
+                ns_name: req.ns_name.clone()
+                file: req.file.clone()
+                source: ""
+                source_hash: 0
+                static_requires: []
+                outcome: .ParseFailed(mk_diag("invalid UTF-8 source file", req.file, 1, 1))
+            }
         }
     }
-    let source = std.text.from_utf8_slice(raw_bytes.view_of()) catch {
-        std.Malformed { .. } => return ParsedUnit {
-            ns_name: req.ns_name.clone()
-            file: req.file.clone()
-            source: ""
-            source_hash: 0
-            static_requires: []
-            outcome: .ParseFailed(mk_diag("invalid UTF-8 source file", req.file, 1, 1))
-        }
-    }
-    let source_hash = jolt.comp.cache.hash_source_bytes(raw_bytes.view_of())
+    let sbytes_hash: [u8] = source
+    let source_hash = jolt.comp.cache.hash_source_bytes(sbytes_hash)
 
     // Fast path: warm JBC1 cache hit skips parse_bytes and scan_ns_requires!
     if req.cache_enabled && !req.cache_dir.is_empty() {
@@ -1468,7 +1557,9 @@ priv fn is_preregistered_ns(
     }
     if jolt.vm.var_ns.find_ns(vm.env, ns_name) is .Some(nid) {
         if !vm.env.namespaces[nid.to_u64()].mappings.is_empty() {
-            if jolt.comp.deps.find_ns_file(loader.roots.view_of(), ns_name).is_none() {
+            if jolt.comp.deps.find_ns_file(loader.roots.view_of(), ns_name).is_none()
+                && jolt.comp.embedded_stdlib.find_embedded_ns_path(ns_name).is_none()
+            {
                 return true
             }
         }
@@ -1527,6 +1618,15 @@ priv fn discover_transitive(
                 batch.push(ParseRequest {
                     ns_name: ns_name.clone()
                     file: move file
+                    is_embedded: false
+                    cache_enabled: probe_cache
+                    cache_dir: loader.cache.dir.clone()
+                })
+            } else if jolt.comp.embedded_stdlib.find_embedded_ns_path(ns_name) is .Some(rel) {
+                batch.push(ParseRequest {
+                    ns_name: ns_name.clone()
+                    file: move rel
+                    is_embedded: true
                     cache_enabled: probe_cache
                     cache_dir: loader.cache.dir.clone()
                 })
@@ -1599,6 +1699,7 @@ priv struct EvalFrameState {
     extra_file_hashes: Vec<(str, u64)>
     ns_reloaded: Set<str>
     forms_evaled: u64
+    warn_on_reflection: jolt.vm.value.JVal
 }
 
 priv fn eval_require_directive(
@@ -2074,8 +2175,27 @@ priv fn eval_top_level_form(
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, form_in)
 
+    let form_cur = if jolt.comp.form.is_seq_form(vm.heap, form_in) {
+        vm.gc_inhibit += 1u32
+        let r_res = jolt.comp.expander.realize_list_spine(mut vm, st.cur_ns_id, form_in) { mut vm2, hid, hargs =>
+            host_dispatch_gc(mut vm2, false, hid, hargs)
+        }
+        vm.gc_inhibit -= 1u32
+        match r_res {
+            .Ok(f) => f
+            .Err(msg) => {
+                let d = mk_diag_from_form(vm.heap, form_in, st.file, msg)
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(d)
+            }
+        }
+    } else {
+        form_in
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form_cur)
+
     // 1. Direct loader directives (ns, require, use, alias, in-ns, load-file, load-string, requiring-resolve).
-    let dir1 = try_eval_loader_directive(mut loader, mut vm, mut st, form_in, mut reloaded_set, host_dispatch_gc)
+    let dir1 = try_eval_loader_directive(mut loader, mut vm, mut st, form_cur, mut reloaded_set, host_dispatch_gc)
     match move dir1 {
         .Ok(.Some(v)) => {
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -2089,9 +2209,9 @@ priv fn eval_top_level_form(
     }
 
     // 2. Top-level `(do ...)` before macroexpand.
-    if jolt.comp.form.list_first_head(vm.heap, form_in) is .Some(h1) {
+    if jolt.comp.form.list_first_head(vm.heap, form_cur) is .Some(h1) {
         if is_bare_sym(vm.heap, h1, "do") {
-            let items = jolt.comp.form.seq_items(vm.heap, form_in)
+            let items = jolt.comp.form.seq_items(vm.heap, form_cur)
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
                 match eval_top_level_form(mut loader, mut vm, mut st, items[i], mut reloaded_set, host_dispatch_gc) {
@@ -2112,7 +2232,7 @@ priv fn eval_top_level_form(
     let exp_ctx = jolt.comp.expander.ExpandCtx.new(st.cur_ns)
     exp_ctx.cur_ns_id = st.cur_ns_id
     vm.gc_inhibit += 1u32
-    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_in) { mut vm2, hid, hargs =>
+    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_cur) { mut vm2, hid, hargs =>
         host_dispatch_gc(mut vm2, false, hid, hargs)
     }
     vm.gc_inhibit -= 1u32
@@ -2120,7 +2240,7 @@ priv fn eval_top_level_form(
     let form = match exp_res {
         .Ok(f) => f
         .Err(msg) => {
-            let d = mk_diag_from_form(vm.heap, form_in, st.file, msg)
+            let d = mk_diag_from_form(vm.heap, form_cur, st.file, msg)
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             return .Err(d)
         }
@@ -2128,7 +2248,7 @@ priv fn eval_top_level_form(
     jolt.vm.heap.push_root(mut vm.heap, form)
 
     // 4. Macro output may be `(do ...)` or emit a loader directive.
-    if form.word != form_in.word {
+    if form.word != form_cur.word {
         let dir2 = try_eval_loader_directive(mut loader, mut vm, mut st, form, mut reloaded_set, host_dispatch_gc)
         match move dir2 {
             .Ok(.Some(v)) => {
@@ -2182,7 +2302,7 @@ priv fn eval_top_level_form(
 
     let cur_ns_id = st.cur_ns_id
     let t_init = std.perf.now_ns()
-    let exec_res = exec_proto_with_host(mut vm, pid, cur_ns_id, host_dispatch_gc)
+    let exec_res = exec_proto_with_host(mut vm, pid, cur_ns_id, st.file, mut st.warn_on_reflection, host_dispatch_gc)
     loader.stats.init_ns += (std.perf.now_ns() - t_init)
     loader.stats.init_ms = loader.stats.init_ns / 1_000_000u64
     let out = match exec_res {
@@ -2231,6 +2351,7 @@ priv fn compile_and_exec_tree(
         extra_file_hashes: []
         ns_reloaded: ns_reloaded.clone()
         forms_evaled: 0
+        warn_on_reflection: current_warn_on_reflection(vm)
     }
 
     jolt.comp.compiler.ensure_compiler_runtime(mut vm)
@@ -2357,8 +2478,9 @@ priv fn load_cached_entry_after_deps(
     let cur_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, entry.ns_spec.name)
     init_default_jvm_imports_loader(mut vm.env, cur_ns_id)
     let t_init = std.time.Timer.start()
+    let warn_v = current_warn_on_reflection(vm)
     for pid in entry_pids {
-        let exec_res = exec_proto_with_host(mut vm, pid, cur_ns_id, host_dispatch_gc)
+        let exec_res = exec_proto_with_host(mut vm, pid, cur_ns_id, file, mut warn_v, host_dispatch_gc)
         match exec_res {
             .Ok(_) => ()
             .Err(exc) => {
@@ -2741,6 +2863,7 @@ priv fn load_file_body(
         extra_file_hashes: []
         ns_reloaded: Set.new()
         forms_evaled: 0
+        warn_on_reflection: current_warn_on_reflection(vm)
     }
     let reloaded: Set<str> = Set.new()
     let last_v = jolt.vm.value.JVal.nil()

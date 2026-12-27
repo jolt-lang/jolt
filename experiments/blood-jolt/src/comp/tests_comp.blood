@@ -1583,3 +1583,66 @@ test "jolt_comp_reg4_m06_field_ic_overflow_fallback" {
         }
     }
 }
+
+test "jolt_comp_qw1_corpus_and_expander_regressions" {
+    let vm = make_vm_bootstrapped()
+
+    // #235: ^:dynamic defmulti can be rebound with binding
+    let src_mm = "(defmulti ^:dynamic dmm :type) (defmethod dmm :default [_] :default) [(binding [dmm (fn [_] :custom)] (dmm {:type :x})) (dmm {:type :x})]"
+    let r_mm = jolt.comp.compiler.eval_source_with(mut vm, "user", src_mm, "mm_dyn.clj", test_host_dispatch)
+    match r_mm {
+        .Ok(v) => {
+            assert jolt.rt.print_read.pr_str(vm.heap, v) == "[:custom :default]"
+        }
+        .Err(d) => { dbg(d.message); assert false }
+    }
+
+    // #247: macroexpand-1 of (.. x foo bar) leaves .. bare
+    let rctx_dd = jolt.comp.form.ReadContext.with_ns("user")
+    let f_dd = match jolt.comp.form.read_one_form(mut vm.heap, mut rctx_dd, "(.. x foo bar)") {
+        .Ok(.Some(f)) => f
+        _ => { assert false; jolt.vm.value.JVal.nil() }
+    }
+    let ectx_dd = jolt.comp.expander.ExpandCtx.new("user")
+    let (exp_dd, ch_dd) = jolt.comp.expander.macroexpand_1(mut vm, mut ectx_dd, f_dd).ok() ?? (jolt.vm.value.JVal.nil(), false)
+    assert ch_dd
+    assert jolt.rt.print_read.pr_str(vm.heap, exp_dd) == "(.. (. x foo) bar)"
+
+    // #265, #266, #276: defprotocol :sigs and :extend-via-metadata
+    let src_p = "(defprotocol Psig \"docs\" (msig [this] [this a] \"m doc\") (nsig [this])) (defprotocol Pevm :extend-via-metadata true (mevm [this])) [(:doc (:msig (:sigs Psig))) (:name (:msig (:sigs Psig))) (:arglists (:msig (:sigs Psig))) (:tag (:msig (:sigs Psig))) (:extend-via-metadata Pevm) (contains? Psig :extend-via-metadata)]"
+    let r_p = jolt.comp.compiler.eval_source_with(mut vm, "user", src_p, "proto_sigs.clj", test_host_dispatch)
+    match r_p {
+        .Ok(v) => {
+            assert jolt.rt.print_read.pr_str(vm.heap, v) == "[\"m doc\" msig ([this] [this a]) nil true false]"
+        }
+        .Err(d) => { dbg(d.message); assert false }
+    }
+
+    // #439, #440: defn macroexpand-1 name symbol metadata has no :line/:column leak
+    let rctx_dn = jolt.comp.form.ReadContext.for_file("user", "defn_meta.clj")
+    rctx_dn.set_source("(defn aq3 \"d\" {:k 1} [x] x)")
+    let f_dn = match jolt.comp.form.read_one_form(mut vm.heap, mut rctx_dn, "(defn aq3 \"d\" {:k 1} [x] x)") {
+        .Ok(.Some(f)) => f
+        _ => { assert false; jolt.vm.value.JVal.nil() }
+    }
+    let ectx_dn = jolt.comp.expander.ExpandCtx.new("user")
+    let (exp_dn, ch_dn) = jolt.comp.expander.macroexpand_1(mut vm, mut ectx_dn, f_dn).ok() ?? (jolt.vm.value.JVal.nil(), false)
+    assert ch_dn
+    let dn_items = jolt.comp.form.seq_items(vm.heap, exp_dn)
+    assert dn_items.len() == 3
+    let sym_m = jolt.vm.ops.coll_meta(vm.heap, dn_items[1])
+    let k_line = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "line")
+    let k_col = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "column")
+    assert !jolt.vm.ops.map_contains(vm.heap, sym_m, k_line)
+    assert !jolt.vm.ops.map_contains(vm.heap, sym_m, k_col)
+
+    // proxy [ThreadLocal] supports initialValue, .get, .set, .remove
+    let src_tl = "(let [tl (proxy [ThreadLocal] [] (initialValue [] :seed))] [(.get tl) (do (.set tl :next) (.get tl)) (do (.remove tl) (.get tl))])"
+    let r_tl = jolt.comp.compiler.eval_source_with(mut vm, "user", src_tl, "tl_proxy.clj", test_host_dispatch)
+    match r_tl {
+        .Ok(v) => {
+            assert jolt.rt.print_read.pr_str(vm.heap, v) == "[:seed :next :seed]"
+        }
+        .Err(d) => { dbg(d.message); assert false }
+    }
+}
