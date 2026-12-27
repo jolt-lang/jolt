@@ -992,6 +992,8 @@
                 ;; membership lookup, so (get an-ordered-set k) works.
                 ((find-method-any-protocol (jrec-rtag coll) "get")
                  => (lambda (m) (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
+                ;; an ILookup that does not define it
+                ((abstract-method? coll "valAt" 1) (abstract-method-throw coll "valAt"))
                 (else d)))
         v)))
 
@@ -1008,6 +1010,13 @@
 ;; mutate a deftype's mutable field in place: fields are mutable slots, so
 ;; jrec-field-set! updates the field. (set! field v) inside a method lowers to
 ;; this; returns v, as set! does.
+(define (no-field-to-set inst k)
+  (if (jolt-nil? inst)
+      (throw-jvm (quote NullPointerException) "Cannot invoke \"Object.getClass()\" because \"target\" is null")
+      (throw-jvm (quote IllegalArgumentException)
+        (string-append "No matching field found: "
+                       (class-munge-name (if (keyword-t? k) (keyword-t-name k) (jolt-final-str k)))
+                       " for class " (jolt-class-label inst)))))
 (define (jolt-set-field! inst k v)
   (if (jrec? inst)
       (let ((i (let ((k2 (and (keyword-t? k) (jrec-member-field inst k))))
@@ -1021,14 +1030,14 @@
         ;; slot 15 of the descriptor's derived vector caches the chez-record-prim-tbl entry
         (if i (let ((v2 (jrec-flag-coerce (vector-ref (jrdesc-ifc-of inst) 15) i v)))
                 (jrec-field-set! inst i v2) v2)
-            (throw-jvm (quote IllegalArgumentException) (string-append "set! of an unknown field: " (jolt-final-str k)))))
+            (no-field-to-set inst k)))
       ;; (set! (.__methodImplCache f) …) on a plain fn: jolt has no protocol-method
       ;; cache, so this is a harmless no-op (the paired read is nil). See the
       ;; __methodImplCache method arm — schema's fn instrumentation drives both.
       (if (let ((kn (cond ((string? k) k) ((keyword-t? k) (keyword-t-name k)) (else #f))))
             (and kn (string=? kn "__methodImplCache")))
           v
-          (throw-jvm (quote IllegalArgumentException) "set! of a field on a non-record"))))
+          (no-field-to-set inst k))))
 ;; (set! field v) with a per-site cache: the slot jolt-set-field! resolved, keyed
 ;; on the descriptor (its field keys never change; each deftype evaluation makes
 ;; a new one). The field's cast is still read per call. Any other receiver

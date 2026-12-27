@@ -2538,8 +2538,10 @@
 ;; canonical name — "Keyword", not "clojure.lang.Keyword"; "core$inc", not
 ;; "clojure.core$inc" (a fn class is top level, so only the package is stripped).
 ;; simple-class-name (java/records-interop.ss) is that rule, resolved at call time
-;; the way jolt-class-name below it already is.
+;; the way jolt-class-name below it already is. A type that declares the interface
+;; (Counted, Indexed) without the method WHO is called on it, abstract.
 (define (unsupported-on-type who coll)
+  (when (abstract-method? coll who (if (string=? who "count") 0 1)) (abstract-method-throw coll who))
   (throw-jvm (quote UnsupportedOperationException)
              (string-append who " not supported on this type: "
                             (simple-class-name (jolt-class-label coll)))))

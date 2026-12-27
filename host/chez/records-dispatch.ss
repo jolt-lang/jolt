@@ -867,7 +867,8 @@
       ((string? obj) (jolt-string-method method-name obj rest))
       ((jiterator? obj)
        (rd-iterator-method obj method-name rest))
-      ((string=? method-name "iterator") (rd-collection-iterator obj))
+      ((and (string=? method-name "iterator") (not (abstract-method? obj method-name (length rest))))
+       (rd-collection-iterator obj))
       ;; clojure.lang.Keyword interop: a Keyword carries an interned `sym` field
       ;; (the symbol form, ns + name) plus the Named methods. honeysql/reitit read
       ;; (.sym k) on their :clj branch to recover the symbol without the colon.
@@ -998,16 +999,18 @@
       ;; libraries that wrap protocol methods sync this cache (schema's fn
       ;; instrumentation) and a consistent nil makes that a safe no-op.
       ((string=? method-name "__methodImplCache") jolt-nil)
-      ;; Java interface default methods (isEmpty, size, contains, iterator, entrySet,
-      ;; seq, …) for a deftype that implements java.util.Map / java.util.Collection:
-      ;; dispatch through dot-coll-method, which delegates to the method-first
-      ;; jolt-empty?/jolt-count/jolt-seq — so the type answers from its OWN seq/count.
-      ;; A deftype that implements none of them still reaches the error below, via
+      ;; The collection methods (isEmpty, size, contains, iterator, entrySet, seq, …)
+      ;; of a deftype that does not declare them: dispatch through dot-coll-method,
+      ;; which delegates to the method-first jolt-empty?/jolt-count/jolt-seq — so the
+      ;; type answers from its OWN seq/count. One whose interface declares the method
+      ;; and that does not define it (java.util.Map's size) is a miss, abstract. A
+      ;; deftype that implements none of them still reaches the error below, via
       ;; the throw those dispatchers raise. dot-coll-method BOXES its result (so a
       ;; legitimate #f is distinguishable from "no such method"); unbox it, or every
       ;; caller gets a one-element list instead of the value.
       ((jrec? obj)
-       (let ((boxed (dot-coll-method obj method-name rest)))
+       (let ((boxed (and (not (abstract-method? obj method-name (length rest)))
+                         (dot-coll-method obj method-name rest))))
          (if boxed (car boxed) (dispatch-miss obj method-name rest))))
       (else (dispatch-miss obj method-name rest)))))
 
@@ -1089,6 +1092,7 @@
                     (record-method-dispatch obj method-name (apply jolt-vector args)))))
             ((and (not (jolt-nil? obj)) (object-method-fallback method-name))
              => (lambda (m) (apply m obj args)))
+            ((abstract-method? obj method-name (length args)) (abstract-method-throw obj method-name))
             (else (no-method-throw method-name obj (length args))))))))
 
 ;; The end of the dispatch chain. A method call on nil is the JVM's
@@ -1864,6 +1868,7 @@
              => (lambda (ck) (if (jolt-truthy? (ck coll k))
                                  (record-method-dispatch coll "get" (list->cseq (list k)))
                                  d)))
+            ((abstract-method? coll "valAt" 1) (abstract-method-throw coll "valAt"))
             (else d)))))
 ;; (get x k nil) is valAt(k, nil), where (get x k) is valAt(k). A get arm is
 ;; handed nil for both, so jolt-get asks here for the explicit one.

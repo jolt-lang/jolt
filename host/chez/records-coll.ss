@@ -436,7 +436,7 @@
 ;; declare the interface without implementing it — the JVM answers AbstractMethodError
 ;; there, so invoking #f (a cast error naming Boolean) must not be what happens.
 (define (jrec-charseq-length-method x)
-  (or (jrec-cl x "length") (jrec-abstract-method-error x "length")))
+  (or (jrec-cl x "length") (abstract-method-throw x "length")))
 ;; The characters of a CharSequence deftype, lazily, through length + charAt —
 ;; the pair the interface guarantees, and what StringSeq reads on the JVM. Not
 ;; via toString: a seq must not depend on a method seq does not use.
@@ -495,10 +495,6 @@
                  ((string=? (jch-last-segment (car ps)) "Sequential") #t)
                  (else (loop (cdr ps))))))))
 
-(define (jrec-abstract-method-error x method)
-  (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
-    (string-append "Method " (jrec-tag x) "/" method "() is abstract"))))
-
 ;; iface-method: the single deftype/reify interface-method lookup. Returns the
 ;; impl fn for METHOD declared by V (a deftype/record OR a reify), or #f. NARGS
 ;; (including `this`) selects the matching arity for a deftype; #f means any
@@ -541,7 +537,7 @@
            ;; seq. Any other declared interface (ILookup, Seqable) counts as
            ;; nothing below does.
            ((and (vector-ref ifc 4) (jrec-type-isa? coll "clojure.lang.Counted"))
-            (jrec-abstract-method-error coll "count"))
+            (abstract-method-throw coll "count"))
            ((and (vector-ref ifc 4) (jrec-type-isa? coll "clojure.lang.IPersistentCollection"))
             (jolt-count (if (self-iseq? coll) (jrec-iseq->cseq coll) (jolt-seq coll))))
            ;; RT.count reaches CharSequence.length once Counted and
@@ -553,7 +549,7 @@
            ((or (jrec-type-isa? coll "java.util.Collection")
                 (jrec-type-isa? coll "java.util.Map"))
             (let ((m (jrec-cl coll "size")))
-              (if m (jolt-invoke m coll) (jrec-abstract-method-error coll "size"))))
+              (if m (jolt-invoke m coll) (abstract-method-throw coll "size"))))
            ((jrec-type-isa? coll "java.util.Map$Entry") 2)
            ;; a deftype that is none of those has no count
            (else (throw-jvm 'UnsupportedOperationException
@@ -814,7 +810,7 @@
 ;; imply Seqable would beat CharSequence there; Counted or Indexed alone do not,
 ;; and jrec-coll-iface-names deliberately covers more than Seqable.
 (register-seq-arm! (lambda (x) (and (jrec? x) (jrec-declares-coll-iface? x)))
-  (lambda (x) (jrec-abstract-method-error x "seq")))
+  (lambda (x) (abstract-method-throw x "seq")))
 (register-seq-arm! (lambda (x) (jrec-charseq-method x "charAt"))
   (lambda (x) (jrec-charseq->seq x (jrec-charseq-length-method x) (jrec-cl x "charAt"))))
 (register-seq-arm! (lambda (x) (and (jrec-record? x) (not (jrec-plain? x))))
@@ -862,8 +858,7 @@
            (lambda (self . _)
              (if (jreify-proxy? self)
                  (throw-jvm 'UnsupportedOperationException name)
-                 (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
-                               (string-append "Method " (jolt-class-label self) "/" name "() is abstract"))))))))
+                 (abstract-method-throw self name))))))
 ;; RT.contains: an Associative, then a set, then a java.util.Map.
 (define (reify-contains-method x)
   (and (jreify? x)
@@ -871,14 +866,9 @@
            (reify-coll-method x "clojure.lang.IPersistentSet" "contains")
            (reify-coll-method x "java.util.Set" "contains")
            (reify-coll-method x "java.util.Map" "containsKey"))))
-(define (self-iseq-abstract-first x)
-  (if (jrec? x)
-      (jrec-abstract-method-error x "first")
-      (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
-                    (string-append "Method " (jolt-class-label x) "/first() is abstract")))))
 (define (self-iseq-first x)
   (let ((m (self-iseq-method x "first")))
-    (if m (jolt-invoke m x) (self-iseq-abstract-first x))))
+    (if m (jolt-invoke m x) (abstract-method-throw x "first"))))
 ;; more()/next(): prefer the type's own method, synthesize an empty rest / nil
 ;; from the other when only one is declared. An answer that is itself an ISeq
 ;; stays as it is (its class is observable); nil/() normalize for next.
@@ -922,7 +912,7 @@
   (let ((first-m (self-iseq-method x "first")))
     (if first-m
         (jolt-seq (step x first-m (self-iseq-method x "next") (self-iseq-method x "more")))
-        (self-iseq-abstract-first x))))
+        (abstract-method-throw x "first"))))
 ;; RT.seqFrom: one seq() call, then its answer as-is when it is already an
 ;; ISeq (a fresh view included); nil stays nil; any other seqable is coerced as
 ;; before. Asking jolt-seq on the answer here was the re-entry that hung #2385.

@@ -427,11 +427,13 @@
 (set! jolt-compare-miss
   (lambda (a b)
     (let ((ca (jolt-class-name a)))
-      (if (and (string? ca)
-               (equal? ca (jolt-class-name b))
-               (jch-isa? ca "java.lang.Comparable"))
-          (jnum->exact (record-method-dispatch a "compareTo" (jolt-list b)))
-          (jolt-compare-incomparable a b)))))
+      (cond
+        ((and (string? ca)
+              (equal? ca (jolt-class-name b))
+              (jch-isa? ca "java.lang.Comparable"))
+         (jnum->exact (record-method-dispatch a "compareTo" (jolt-list b))))
+        ((abstract-method? a "compareTo" 1) (abstract-method-throw a "compareTo"))
+        (else (jolt-compare-incomparable a b))))))
 
 ;; What the refusal names (converters.ss jolt-compare-incomparable).
 (set! comparable-class?
