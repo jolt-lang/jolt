@@ -224,6 +224,313 @@ pub fn components(p: str) -> Vec<str> {
     move out
 }
 
+pub fn unixify(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+pub fn relativize(base: str, target: str) -> str {
+    let nb = normalize(base)
+    let nt = normalize(target)
+    if nb == nt {
+        return ""
+    }
+    let b_segs: Vec<str> = []
+    for s in nb.split("/") {
+        if !s.is_empty() { b_segs.push(s.clone()) }
+    }
+    let t_segs: Vec<str> = []
+    for s in nt.split("/") {
+        if !s.is_empty() { t_segs.push(s.clone()) }
+    }
+    let common: u64 = 0
+    let min_len = if b_segs.len() < t_segs.len() { b_segs.len() } else { t_segs.len() }
+    while common < min_len && b_segs[common] == t_segs[common] {
+        common += 1
+    }
+    let out: Vec<str> = []
+    let i = common
+    while i < b_segs.len() {
+        out.push("..")
+        i += 1
+    }
+    let j = common
+    while j < t_segs.len() {
+        out.push(t_segs[j].clone())
+        j += 1
+    }
+    std.text.join(out, "/")
+}
+
+priv fn glob_expand_braces(pat: str) -> Vec<str> {
+    let bs = std.bytes.of_str(pat)
+    let n = bs.len()
+    let open_idx: Option<u64> = .None
+    let depth: u64 = 0
+    let close_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if bs[i] == '{' {
+            if depth == 0 && open_idx.is_none() {
+                open_idx = .Some(i)
+            }
+            depth += 1
+        } else if bs[i] == '}' && depth > 0 {
+            depth -= 1
+            if depth == 0 && open_idx.is_some() {
+                close_idx = .Some(i)
+                break
+            }
+        }
+        i += 1
+    }
+    let .Some(oi) = open_idx else { return [pat.clone()] }
+    let .Some(ci) = close_idx else { return [pat.clone()] }
+    let prefix_v: view str = pat[0..oi]
+    let suffix_v: view str = pat[(ci + 1)..n]
+    let alts: Vec<str> = []
+    let seg_start = oi + 1
+    let d2: u64 = 0
+    let k = oi + 1
+    while k < ci {
+        if bs[k] == '\\' && k + 1 < ci {
+            k += 2
+            continue
+        }
+        if bs[k] == '{' {
+            d2 += 1
+        } else if bs[k] == '}' && d2 > 0 {
+            d2 -= 1
+        } else if bs[k] == ',' && d2 == 0 {
+            let av: view str = pat[seg_start..k]
+            alts.push(av.to_owned())
+            seg_start = k + 1
+        }
+        k += 1
+    }
+    let last_v: view str = pat[seg_start..ci]
+    alts.push(last_v.to_owned())
+    let out: Vec<str> = []
+    for alt in alts {
+        let combined = "$prefix_v$alt$suffix_v"
+        let sub_exps = glob_expand_braces(combined)
+        for exp in sub_exps {
+            out.push(exp.clone())
+        }
+    }
+    move out
+}
+
+priv fn glob_match_simple(pb: [u8], pi: u64, tb: [u8], ti: u64) -> bool {
+    let pn = pb.len()
+    let tn = tb.len()
+    let p = pi
+    let t = ti
+    while p < pn {
+        if pb[p] == '*' {
+            if p + 1 < pn && pb[p + 1] == '*' {
+                let next_p = p + 2
+                // Handle `**/` matching zero or more directories
+                if next_p < pn && pb[next_p] == '/' {
+                    if glob_match_simple(pb, next_p + 1, tb, t) {
+                        return true
+                    }
+                    let k = t
+                    while k < tn {
+                        if tb[k] == '/' {
+                            if glob_match_simple(pb, next_p + 1, tb, k + 1) {
+                                return true
+                            }
+                        }
+                        k += 1
+                    }
+                    return false
+                }
+                // Bare `**` matches anything (including `/`)
+                let k = t
+                while k <= tn {
+                    if glob_match_simple(pb, next_p, tb, k) {
+                        return true
+                    }
+                    k += 1
+                }
+                return false
+            }
+            // Single `*` matches anything except `/`
+            let next_p = p + 1
+            let k = t
+            while k <= tn {
+                if glob_match_simple(pb, next_p, tb, k) {
+                    return true
+                }
+                if k < tn && tb[k] == '/' {
+                    break
+                }
+                k += 1
+            }
+            return false
+        }
+        if t >= tn {
+            return false
+        }
+        if pb[p] == '?' {
+            if tb[t] == '/' { return false }
+            p += 1
+            t += 1
+            continue
+        }
+        if pb[p] == '[' {
+            let neg = false
+            let q = p + 1
+            if q < pn && (pb[q] == '!' || pb[q] == '^') {
+                neg = true
+                q += 1
+            }
+            let matched = false
+            let ch = tb[t]
+            let closed = false
+            while q < pn {
+                if pb[q] == ']' {
+                    closed = true
+                    q += 1
+                    break
+                }
+                if q + 2 < pn && pb[q + 1] == '-' && pb[q + 2] != ']' {
+                    if ch >= pb[q] && ch <= pb[q + 2] {
+                        matched = true
+                    }
+                    q += 3
+                } else {
+                    if ch == pb[q] {
+                        matched = true
+                    }
+                    q += 1
+                }
+            }
+            if !closed {
+                if tb[t] != '[' { return false }
+                p += 1
+                t += 1
+                continue
+            }
+            if ch == '/' { return false }
+            let ok = if neg { !matched } else { matched }
+            if !ok { return false }
+            p = q
+            t += 1
+            continue
+        }
+        if pb[p] == '\\' && p + 1 < pn {
+            p += 1
+        }
+        if pb[p] != tb[t] {
+            return false
+        }
+        p += 1
+        t += 1
+    }
+    t == tn
+}
+
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let tb = std.bytes.of_str(text)
+    let alts = glob_expand_braces(pattern)
+    for alt in alts {
+        let pb = std.bytes.of_str(alt)
+        if glob_match_simple(pb, 0, tb, 0) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn posix_mode_to_str(mode: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(9)
+    let bits: [u32] = [0o400u32, 0o200u32, 0o100u32, 0o040u32, 0o020u32, 0o010u32, 0o004u32, 0o002u32, 0o001u32]
+    let chars: [u8] = ['r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x']
+    for i in 0..9 {
+        if (mode & bits[i]) != 0u32 {
+            out.push_byte(chars[i])
+        } else {
+            out.push_byte('-')
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "---------" }
+}
+
+pub fn str_to_posix_mode(s: str) -> Result<u32, str> {
+    let bs = std.bytes.of_str(s)
+    if bs.len() != 9 {
+        return .Err("IllegalArgumentException: Invalid mode '$s'")
+    }
+    let bits: [u32] = [0o400u32, 0o200u32, 0o100u32, 0o040u32, 0o020u32, 0o010u32, 0o004u32, 0o002u32, 0o001u32]
+    let chars: [u8] = ['r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x']
+    let mode: u32 = 0u32
+    for i in 0..9 {
+        if bs[i] == chars[i] {
+            mode = mode | bits[i]
+        } else if bs[i] != '-' {
+            return .Err("IllegalArgumentException: Invalid mode '$s'")
+        }
+    }
+    .Ok(mode)
+}
+
+pub fn posix_mode_to_jval_set(mut heap: jolt.vm.heap.Heap, mode: u32) -> jolt.vm.value.JVal {
+    let names: [str] = [
+        "OWNER_READ", "OWNER_WRITE", "OWNER_EXECUTE",
+        "GROUP_READ", "GROUP_WRITE", "GROUP_EXECUTE",
+        "OTHERS_READ", "OTHERS_WRITE", "OTHERS_EXECUTE"
+    ]
+    let bits: [u32] = [0o400u32, 0o200u32, 0o100u32, 0o040u32, 0o020u32, 0o010u32, 0o004u32, 0o002u32, 0o001u32]
+    let acc = heap.empty_set_val
+    for i in 0..9 {
+        if (mode & bits[i]) != 0u32 {
+            let kw = jolt.vm.heap.intern_keyword(mut heap, .None, names[i])
+            acc = jolt.vm.ops.set_conj(mut heap, acc, kw).ok() ?? acc
+        }
+    }
+    acc
+}
+
+pub fn jval_to_posix_mode(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u32, str> {
+    if v.is_string() {
+        return str_to_posix_mode(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
+    }
+    if jolt.vm.ops.as_i64_exact(heap, v) is .Some(n) {
+        return .Ok((n.to_u32()) & 0o777u32)
+    }
+    if jolt.rt.seq_transduce.is_set_val(heap, v) {
+        let mode: u32 = 0u32
+        for it in jolt.vm.ops.set_items_raw(heap, v) {
+            let nm = if it.is_keyword() {
+                let ki = it.as_keyword_id().to_u64()
+                if ki < heap.intern.keywords.entries.len() { heap.intern.keywords.entries[ki].name.clone() } else { "" }
+            } else if it.is_string() {
+                jolt.vm.intern.get_str(heap.intern.strings, it.as_string_id())
+            } else { "" }
+            let bit: u32 = match nm {
+                "OWNER_READ" => 0o400u32
+                "OWNER_WRITE" => 0o200u32
+                "OWNER_EXECUTE" => 0o100u32
+                "GROUP_READ" => 0o040u32
+                "GROUP_WRITE" => 0o020u32
+                "GROUP_EXECUTE" => 0o010u32
+                "OTHERS_READ" => 0o004u32
+                "OTHERS_WRITE" => 0o002u32
+                "OTHERS_EXECUTE" => 0o001u32
+                _ => 0u32
+            }
+            mode = mode | bit
+        }
+        return .Ok(mode)
+    }
+    .Err("IllegalArgumentException: expected POSIX permissions string, int, or set")
+}
+
 // ============================================================================
 // Filesystem queries (guarded with `needs { std.sys.Fs }`)
 // ============================================================================
@@ -236,7 +543,7 @@ pub fn exists(p: str) -> bool needs { std.sys.Fs } {
 
 pub fn is_directory(p: str) -> bool needs { std.sys.Fs } {
     try {
-        let st = std.sys.Fs.stat(p)?
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?
         st.kind is .Dir
     } catch {
         std.sys.IoError { .. } => false
@@ -245,7 +552,46 @@ pub fn is_directory(p: str) -> bool needs { std.sys.Fs } {
 
 pub fn is_regular_file(p: str) -> bool needs { std.sys.Fs } {
     try {
-        let st = std.sys.Fs.stat(p)?
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_symlink(p: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(p)?
+        st.kind is .Symlink
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn exists_opts(p: str, nofollow: bool) -> bool needs { std.sys.Fs } {
+    if nofollow {
+        return exists(p)
+    }
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_directory_opts(p: str, nofollow: bool) -> bool needs { std.sys.Fs } {
+    try {
+        let st = if nofollow { std.sys.Fs.lstat(p)? } else { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? }
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_regular_file_opts(p: str, nofollow: bool) -> bool needs { std.sys.Fs } {
+    try {
+        let st = if nofollow { std.sys.Fs.lstat(p)? } else { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? }
         st.kind is .File
     } catch {
         std.sys.IoError { .. } => false
@@ -302,11 +648,376 @@ pub fn delete_file(p: str) -> bool needs { std.sys.Fs } {
 
 pub fn file_size(p: str) -> Result<i64, str> needs { std.sys.Fs } {
     try {
-        let st = std.sys.Fs.stat(p)?
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?
         .Ok(st.len.to_i64())
     } catch {
-        std.sys.IoError { .. } => .Err("IOException: failed to stat '$p'")
+        std.sys.IoError { .. } => .Err("NoSuchFileException: $p")
     }
+}
+
+pub fn create_dirs_fs(p: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(p)?
+        .Ok(p.clone())
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to create directories '$p'")
+    }
+}
+
+pub fn create_file_fs(p: str) -> Result<str, str> needs { std.sys.Fs } {
+    if exists(p) {
+        return .Err("FileAlreadyExistsException: $p")
+    }
+    try {
+        let fd = std.sys.Fs.open(p, std.sys.OpenHow.CreateNew)?
+        std.sys.Fs.close(move fd)?
+        .Ok(p.clone())
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to create file '$p'")
+    }
+}
+
+pub fn create_sym_link(link: str, target: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.symlink(target, link)?
+        .Ok(link.clone())
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to create symlink '$link' -> '$target'")
+    }
+}
+
+pub fn read_link_fs(p: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        let t = std.sys.Fs.read_link(p)?
+        .Ok(move t)
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to read symlink '$p'")
+    }
+}
+
+pub fn absolutize_fs(p: str) -> Result<str, str> needs { std.sys.Fs } {
+    if p.is_empty() {
+        return cwd()
+    }
+    if is_absolute(p) {
+        return .Ok(p.clone())
+    }
+    let d = cwd()?
+    .Ok(join(d, p))
+}
+
+pub fn real_path_fs(p: str, nofollow: bool) -> Result<str, str> needs { std.sys.Fs } {
+    if nofollow {
+        if !exists(p) {
+            return .Err("NoSuchFileException: $p")
+        }
+        let abs = absolutize_fs(p)?
+        return .Ok(normalize(abs))
+    }
+    try {
+        let res = std.sys.Fs.resolve(p)?
+        .Ok(move res)
+    } catch {
+        std.sys.IoError { .. } => .Err("NoSuchFileException: $p")
+    }
+}
+
+pub fn delete_strict(p: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !exists(p) {
+        return .Err("NoSuchFileException: $p")
+    }
+    try {
+        std.sys.Fs.remove(p)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to delete '$p'")
+    }
+}
+
+pub fn delete_if_exists_fs(p: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !exists(p) {
+        return .Ok(false)
+    }
+    try {
+        std.sys.Fs.remove(p)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to delete '$p'")
+    }
+}
+
+pub fn delete_tree_fs(p: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(p)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to delete tree '$p'")
+    }
+}
+
+pub fn last_modified_millis(p: str, nofollow: bool) -> Result<i64, str> needs { std.sys.Fs } {
+    try {
+        let st = if nofollow { std.sys.Fs.lstat(p)? } else { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? }
+        .Ok(st.modified.ns / 1_000_000i64)
+    } catch {
+        std.sys.IoError { .. } => .Err("NoSuchFileException: $p")
+    }
+}
+
+pub fn set_last_modified_millis(p: str, millis: i64, nofollow: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let ts = std.time.Timestamp { ns: millis * 1_000_000i64 }
+    let mt = std.sys.FileTime.At { value: ts }
+    try {
+        if nofollow {
+            std.sys.Fs.set_times_nofollow(p, std.sys.FileTime.Omit, mt)?
+        } else {
+            std.sys.Fs.set_times(p, std.sys.FileTime.Omit, mt)?
+        }
+        .Ok(p.clone())
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to set last-modified-time on '$p'")
+    }
+}
+
+pub fn get_posix_mode(p: str, nofollow: bool) -> Result<u32, str> needs { std.sys.Fs } {
+    try {
+        let st = if nofollow { std.sys.Fs.lstat(p)? } else { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? }
+        .Ok((st.mode & 0o777u16).to_u32())
+    } catch {
+        std.sys.IoError { .. } => .Err("NoSuchFileException: $p")
+    }
+}
+
+pub fn copy_with_opts(from: str, to: str, replace_existing: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let dest = if is_directory(to) {
+        match file_name(from) {
+            .Some(fnm) => join(to, fnm)
+            .None => to.clone()
+        }
+    } else {
+        to.clone()
+    }
+    if exists(dest) && !replace_existing {
+        return .Err("FileAlreadyExistsException: $dest")
+    }
+    let data = read_bytes(from)?
+    write_bytes(dest, data)?
+    .Ok(move dest)
+}
+
+pub fn copy_tree_fs(from: str, to: str, replace_existing: bool) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_directory(from) {
+        return copy_with_opts(from, to, replace_existing)
+    }
+    let _ = create_dirs_fs(to)?
+    let entries = list_names(from)?
+    for nm in entries {
+        let src = join(from, nm)
+        let dst = join(to, nm)
+        if is_symlink(src) {
+            let target = read_link_fs(src)?
+            if exists(dst) {
+                if !replace_existing {
+                    return .Err("FileAlreadyExistsException: $dst")
+                }
+                let _ = delete_if_exists_fs(dst)?
+            }
+            let _ = create_sym_link(dst, target)?
+        } else if is_directory(src) {
+            let _ = copy_tree_fs(src, dst, replace_existing)?
+        } else {
+            let _ = copy_with_opts(src, dst, replace_existing)?
+        }
+    }
+    .Ok(to.clone())
+}
+
+pub fn move_with_opts(from: str, to: str, replace_existing: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let dest = if is_directory(to) && !is_directory(from) {
+        match file_name(from) {
+            .Some(fnm) => join(to, fnm)
+            .None => to.clone()
+        }
+    } else {
+        to.clone()
+    }
+    if exists(dest) && !replace_existing {
+        return .Err("FileAlreadyExistsException: $dest")
+    }
+    try {
+        std.sys.Fs.rename(from, dest)?
+        .Ok(move dest)
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to move '$from' to '$dest'")
+    }
+}
+
+pub fn list_dir_paths(dir: str, glob_opt: Option<str>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let entries = list_names(dir)?
+    let out: Vec<str> = []
+    for nm in entries {
+        if glob_opt is .Some(pat) {
+            if !glob_match(pat, nm) {
+                continue
+            }
+        }
+        out.push(join(dir, nm))
+    }
+    .Ok(move out)
+}
+
+priv fn walk_collect_glob(
+    root: str,
+    rel_prefix: str,
+    pattern: str,
+    is_regex: bool,
+    recursive: bool,
+    hidden: bool,
+    mut out: Vec<str>
+) -> Result<(), str> needs { std.sys.Fs } {
+    let cur_dir = if rel_prefix.is_empty() { root.clone() } else { join(root, rel_prefix) }
+    let entries = list_names(cur_dir)?
+    for nm in entries {
+        if !hidden && nm.starts_with(".") {
+            continue
+        }
+        let rel = if rel_prefix.is_empty() { nm.clone() } else { "$rel_prefix/$nm" }
+        let full = join(cur_dir, nm)
+        let matched = if is_regex {
+            let tmp_heap = jolt.vm.heap.Heap.new()
+            let tmp_cache = jolt.rt.regex.RegexCache.new()
+            match jolt.rt.regex.re_matches(mut tmp_heap, mut tmp_cache, pattern, rel) {
+                .Ok(mv) => !mv.is_nil()
+                .Err(_) => false
+            }
+        } else {
+            glob_match(pattern, rel) || (!pattern.contains("/") && !pattern.contains("**") && glob_match(pattern, nm))
+        }
+        if matched {
+            out.push(full.clone())
+        }
+        if recursive && is_directory_opts(full, true) {
+            walk_collect_glob(root, rel, pattern, is_regex, recursive, hidden, mut out)?
+        }
+    }
+    .Ok(())
+}
+
+pub fn glob_paths(root: str, pattern: str, recursive_opt: Option<bool>, hidden_opt: Option<bool>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let rec = recursive_opt ?? (pattern.contains("**") || pattern.contains("/"))
+    let hid = hidden_opt ?? pattern.starts_with(".")
+    let out: Vec<str> = []
+    walk_collect_glob(root, "", pattern, false, rec, hid, mut out)?
+    out.sort()
+    .Ok(move out)
+}
+
+priv fn match_paths(root: str, pattern: str, recursive: bool, hidden: bool) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let is_regex = pattern.starts_with("regex:")
+    let body = if pattern.starts_with("glob:") {
+        let v: view str = pattern[5..pattern.len()]
+        v.to_owned()
+    } else if is_regex {
+        let v: view str = pattern[6..pattern.len()]
+        v.to_owned()
+    } else {
+        pattern.clone()
+    }
+    let out: Vec<str> = []
+    walk_collect_glob(root, "", body, is_regex, recursive, hidden, mut out)?
+    out.sort()
+    .Ok(move out)
+}
+
+priv fn collect_regular_files_rec(p: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if is_symlink(p) { return }
+    if is_regular_file_opts(p, true) {
+        out.push(p.clone())
+        return
+    }
+    if is_directory_opts(p, true) {
+        if list_names(p) is .Ok(entries) {
+            for nm in entries {
+                collect_regular_files_rec(join(p, nm), mut out)
+            }
+        }
+    }
+}
+
+priv fn max_mtime_ns_rec(p: str) -> Option<i64> needs { std.sys.Fs } {
+    if is_directory_opts(p, false) {
+        let best: Option<i64> = try {
+            Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.modified.ns)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if list_names(p) is .Ok(entries) {
+            for nm in entries {
+                if max_mtime_ns_rec(join(p, nm)) is .Some(t) {
+                    best = match best {
+                        .Some(b) => .Some(if t > b { t } else { b })
+                        .None => .Some(t)
+                    }
+                }
+            }
+        }
+        return best
+    }
+    try {
+        Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.modified.ns)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+pub fn modified_since_paths(anchor: str, roots: [str]) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for r in roots {
+        collect_regular_files_rec(r, mut files)
+    }
+    let .Some(anchor_ns) = max_mtime_ns_rec(anchor) else {
+        return .Ok(move files)
+    }
+    let out: Vec<str> = []
+    for f in files {
+        let m_ns: i64 = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f))?.modified.ns
+        } catch {
+            std.sys.IoError { .. } => 0i64
+        }
+        if m_ns > anchor_ns {
+            out.push(f.clone())
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn which_in_path(prog: str, path_env: str) -> Option<str> needs { std.sys.Fs } {
+    if prog.is_empty() { return .None }
+    if prog.contains("/") {
+        let ok: bool = try {
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(prog))?
+            (st.kind is .File) && ((st.mode & 0o111u16) != 0u16)
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return if ok { .Some(prog.clone()) } else { .None }
+    }
+    let search = if path_env.is_empty() { "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" } else { path_env }
+    for dir in search.split(":") {
+        if dir.is_empty() { continue }
+        let cand = join(dir, prog)
+        let ok: bool = try {
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))?
+            (st.kind is .File) && ((st.mode & 0o111u16) != 0u16)
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            return .Some(move cand)
+        }
+    }
+    .None
 }
 
 pub fn read_bytes(p: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
@@ -580,7 +1291,38 @@ pub fn jval_to_path_str_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util
     .Err("IllegalArgumentException: expected path string")
 }
 
+priv fn opt_bool_kw(mut heap: jolt.vm.heap.Heap, opts_v: jolt.vm.value.JVal, key: str) -> Option<bool> {
+    if !jolt.comp.form.is_map(heap, opts_v) { return .None }
+    let kw = jolt.vm.heap.intern_keyword(mut heap, .None, key)
+    let nf = jolt.vm.value.JVal.not_found()
+    let v = jolt.vm.ops.map_get(heap, opts_v, kw, nf)
+    if v.word == nf.word { return .None }
+    .Some(jolt.vm.value.is_truthy(v))
+}
+
+priv fn extract_file_time_millis(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<i64, str> {
+    if jolt.vm.ops.as_i64_exact(heap, v) is .Some(ms) {
+        return .Ok(ms)
+    }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) is .Some((_, kind, pidx)) {
+        let u = pidx.to_u64()
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_INSTANT && u < store.instants.len() {
+            let inst = store.instants[u]
+            return .Ok(inst.epoch_sec * 1000i64 + (inst.nano.to_i64() / 1_000_000i64))
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_DATE && u < store.dates.len() {
+            return .Ok(store.dates[u].millis)
+        }
+    }
+    .Err("IllegalArgumentException: expected FileTime, Instant, or epoch millis")
+}
+
 pub fn dispatch_fs_pure_jvm(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, op: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if op == "file-time->millis" {
+        if args.len() != 1 { return .Err("ArityException: file-time->millis expects 1 arg") }
+        let ms = extract_file_time_millis(heap, store, args[0])?
+        return .Ok(jolt.vm.ops.make_long(mut heap, ms))
+    }
     let conv: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
     for a in args {
         if jolt.rt.jvm_nio_util.get_jvm_obj(heap, a) is .Some((_, kind, _)) {
@@ -611,6 +1353,101 @@ pub fn dispatch_fs_jvm(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_u
                 }
             }
         }
+    }
+    if op == "file" {
+        if args.is_empty() { return .Err("ArityException: file expects at least 1 arg") }
+        let parts: Vec<str> = Vec.with_capacity(args.len())
+        for a in args {
+            parts.push(jval_to_path_str_jvm(heap, store, a)?)
+        }
+        return .Ok(jolt.rt.jvm_nio_util.alloc_file_jvm_obj(mut heap, mut store, path(parts)))
+    }
+    if op == "millis->file-time" {
+        if args.len() != 1 { return .Err("ArityException: millis->file-time expects 1 arg") }
+        let ms = match jolt.vm.ops.as_i64_exact(heap, args[0]) {
+            .Some(n) => n
+            .None => return .Err("ClassCastException: millis->file-time expects integer millis")
+        }
+        return .Ok(jolt.rt.jvm_time_io.instant_of_epoch_milli(mut heap, mut store, ms))
+    }
+    if op == "file-time->millis" {
+        if args.len() != 1 { return .Err("ArityException: file-time->millis expects 1 arg") }
+        let ms = extract_file_time_millis(heap, store, args[0])?
+        return .Ok(jolt.vm.ops.make_long(mut heap, ms))
+    }
+    if op == "last-modified-time" {
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: last-modified-time expects 1 or 2 args") }
+        let p = jval_to_path_str_jvm(heap, store, args[0])?
+        let nofollow = if args.len() == 2 { opt_bool_kw(mut heap, args[1], "nofollow-links") ?? false } else { false }
+        let ms = last_modified_millis(p, nofollow)?
+        return .Ok(jolt.rt.jvm_time_io.instant_of_epoch_milli(mut heap, mut store, ms))
+    }
+    if op == "set-last-modified-time" {
+        if args.len() < 2 || args.len() > 3 { return .Err("ArityException: set-last-modified-time expects 2 or 3 args") }
+        let p = jval_to_path_str_jvm(heap, store, args[0])?
+        let ms = extract_file_time_millis(heap, store, args[1])?
+        let nofollow = if args.len() == 3 { opt_bool_kw(mut heap, args[2], "nofollow-links") ?? false } else { false }
+        let out_p = set_last_modified_millis(p, ms, nofollow)?
+        return .Ok(jolt.rt.jvm_nio_util.alloc_path_jvm_obj(mut heap, mut store, out_p, .None))
+    }
+    if op == "list-dir" {
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: list-dir expects 1 or 2 args") }
+        let dir = jval_to_path_str_jvm(heap, store, args[0])?
+        let glob_opt: Option<str> = if args.len() == 2 && !args[1].is_nil() {
+            if args[1].is_string() {
+                .Some(jolt.vm.intern.get_str(heap.intern.strings, args[1].as_string_id()))
+            } else { .None }
+        } else { .None }
+        let ps = list_dir_paths(dir, glob_opt)?
+        let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(ps.len())
+        for p in ps {
+            vals.push(jolt.rt.jvm_nio_util.alloc_path_jvm_obj(mut heap, mut store, p, .None))
+        }
+        return .Ok(jolt.vm.ops.vec_from_slice(mut heap, vals))
+    }
+    if op == "glob" {
+        if args.len() < 2 || args.len() > 3 { return .Err("ArityException: glob expects 2 or 3 args") }
+        let root = jval_to_path_str_jvm(heap, store, args[0])?
+        let pat = jval_to_path_str(heap, args[1])?
+        let rec_opt: Option<bool> = if args.len() == 3 { opt_bool_kw(mut heap, args[2], "recursive") } else { .None }
+        let hid_opt: Option<bool> = if args.len() == 3 { opt_bool_kw(mut heap, args[2], "hidden") } else { .None }
+        let ps = glob_paths(root, pat, rec_opt, hid_opt)?
+        let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(ps.len())
+        for p in ps {
+            vals.push(jolt.rt.jvm_nio_util.alloc_path_jvm_obj(mut heap, mut store, p, .None))
+        }
+        return .Ok(jolt.vm.ops.vec_from_slice(mut heap, vals))
+    }
+    if op == "match" {
+        if args.len() < 2 || args.len() > 3 { return .Err("ArityException: match expects 2 or 3 args") }
+        let root = jval_to_path_str_jvm(heap, store, args[0])?
+        let pat = jval_to_path_str(heap, args[1])?
+        let rec = if args.len() == 3 { opt_bool_kw(mut heap, args[2], "recursive") ?? false } else { false }
+        let hid = if args.len() == 3 { opt_bool_kw(mut heap, args[2], "hidden") ?? false } else { false }
+        let ps = match_paths(root, pat, rec, hid)?
+        let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(ps.len())
+        for p in ps {
+            vals.push(jolt.rt.jvm_nio_util.alloc_path_jvm_obj(mut heap, mut store, p, .None))
+        }
+        return .Ok(jolt.vm.ops.vec_from_slice(mut heap, vals))
+    }
+    if op == "modified-since" {
+        if args.len() != 2 { return .Err("ArityException: modified-since expects 2 args") }
+        let anchor = jval_to_path_str_jvm(heap, store, args[0])?
+        let roots: Vec<str> = []
+        if args[1].is_string() || jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[1]).is_some() {
+            roots.push(jval_to_path_str_jvm(heap, store, args[1])?)
+        } else {
+            for it in jolt.rt.seq_transduce.seq_items_pure(heap, args[1]) {
+                roots.push(jval_to_path_str_jvm(heap, store, it)?)
+            }
+        }
+        let ps = modified_since_paths(anchor, roots)?
+        let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(ps.len())
+        for p in ps {
+            vals.push(jolt.rt.jvm_nio_util.alloc_path_jvm_obj(mut heap, mut store, p, .None))
+        }
+        return .Ok(jolt.vm.ops.vec_from_slice(mut heap, vals))
     }
     if op == "create-temp-dir" {
         let pfx = "bb-fs-"
@@ -768,24 +1605,54 @@ pub fn dispatch_fs_pure(mut heap: jolt.vm.heap.Heap, op: str, args: [jolt.vm.val
         let p = jval_to_path_str(heap, args[0])?
         return .Ok(jolt.vm.value.JVal.bool_val(is_relative(p)))
     }
+    if op == "relativize" {
+        if args.len() != 2 { return .Err("ArityException: relativize expects 2 args") }
+        let a = jval_to_path_str(heap, args[0])?
+        let b = jval_to_path_str(heap, args[1])?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, relativize(a, b)))
+    }
+    if op == "unixify" {
+        if args.len() != 1 { return .Err("ArityException: unixify expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, unixify(p)))
+    }
+    if op == "posix->str" {
+        if args.len() != 1 { return .Err("ArityException: posix->str expects 1 arg") }
+        let mode = jval_to_posix_mode(heap, args[0])?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, posix_mode_to_str(mode)))
+    }
+    if op == "str->posix" {
+        if args.len() != 1 { return .Err("ArityException: str->posix expects 1 arg") }
+        let s = jval_to_path_str(heap, args[0])?
+        let mode = str_to_posix_mode(s)?
+        return .Ok(posix_mode_to_jval_set(mut heap, mode))
+    }
     .Err("UnsupportedOperationException: unknown babashka.fs op '$op'")
 }
 
 pub fn dispatch_fs(mut heap: jolt.vm.heap.Heap, op: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
     if op == "exists?" {
-        if args.len() != 1 { return .Err("ArityException: exists? expects 1 arg") }
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: exists? expects 1 or 2 args") }
         let p = jval_to_path_str(heap, args[0])?
-        return .Ok(jolt.vm.value.JVal.bool_val(exists(p)))
+        let nofollow = if args.len() == 2 { opt_bool_kw(mut heap, args[1], "nofollow-links") ?? false } else { false }
+        return .Ok(jolt.vm.value.JVal.bool_val(exists_opts(p, nofollow)))
     }
     if op == "directory?" {
-        if args.len() != 1 { return .Err("ArityException: directory? expects 1 arg") }
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: directory? expects 1 or 2 args") }
         let p = jval_to_path_str(heap, args[0])?
-        return .Ok(jolt.vm.value.JVal.bool_val(is_directory(p)))
+        let nofollow = if args.len() == 2 { opt_bool_kw(mut heap, args[1], "nofollow-links") ?? false } else { false }
+        return .Ok(jolt.vm.value.JVal.bool_val(is_directory_opts(p, nofollow)))
     }
     if op == "regular-file?" {
-        if args.len() != 1 { return .Err("ArityException: regular-file? expects 1 arg") }
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: regular-file? expects 1 or 2 args") }
         let p = jval_to_path_str(heap, args[0])?
-        return .Ok(jolt.vm.value.JVal.bool_val(is_regular_file(p)))
+        let nofollow = if args.len() == 2 { opt_bool_kw(mut heap, args[1], "nofollow-links") ?? false } else { false }
+        return .Ok(jolt.vm.value.JVal.bool_val(is_regular_file_opts(p, nofollow)))
+    }
+    if op == "sym-link?" {
+        if args.len() != 1 { return .Err("ArityException: sym-link? expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(is_symlink(p)))
     }
     if op == "cwd" {
         if !args.is_empty() { return .Err("ArityException: cwd expects 0 args") }
@@ -793,10 +1660,120 @@ pub fn dispatch_fs(mut heap: jolt.vm.heap.Heap, op: str, args: [jolt.vm.value.JV
         return .Ok(jolt.vm.heap.alloc_string(mut heap, d))
     }
     if op == "canonicalize" {
-        if args.len() != 1 { return .Err("ArityException: canonicalize expects 1 arg") }
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: canonicalize expects 1 or 2 args") }
         let p = jval_to_path_str(heap, args[0])?
         let res = canonicalize(p)?
         return .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+    }
+    if op == "absolutize" {
+        if args.len() != 1 { return .Err("ArityException: absolutize expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        let res = absolutize_fs(p)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+    }
+    if op == "real-path" {
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: real-path expects 1 or 2 args") }
+        let p = jval_to_path_str(heap, args[0])?
+        let nofollow = if args.len() == 2 { opt_bool_kw(mut heap, args[1], "nofollow-links") ?? false } else { false }
+        let res = real_path_fs(p, nofollow)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+    }
+    if op == "create-dirs" {
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: create-dirs expects 1 or 2 args") }
+        let p = jval_to_path_str(heap, args[0])?
+        let res = create_dirs_fs(p)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+    }
+    if op == "create-dir" {
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: create-dir expects 1 or 2 args") }
+        let p = jval_to_path_str(heap, args[0])?
+        create_dir(p)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, p))
+    }
+    if op == "create-file" {
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: create-file expects 1 or 2 args") }
+        let p = jval_to_path_str(heap, args[0])?
+        let res = create_file_fs(p)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+    }
+    if op == "size" {
+        if args.len() != 1 { return .Err("ArityException: size expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        let n = file_size(p)?
+        return .Ok(jolt.vm.ops.make_long(mut heap, n))
+    }
+    if op == "copy" {
+        if args.len() < 2 || args.len() > 3 { return .Err("ArityException: copy expects 2 or 3 args") }
+        let from = jval_to_path_str(heap, args[0])?
+        let to = jval_to_path_str(heap, args[1])?
+        let rep = if args.len() == 3 { opt_bool_kw(mut heap, args[2], "replace-existing") ?? false } else { false }
+        let res = copy_with_opts(from, to, rep)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+    }
+    if op == "copy-tree" {
+        if args.len() < 2 || args.len() > 3 { return .Err("ArityException: copy-tree expects 2 or 3 args") }
+        let from = jval_to_path_str(heap, args[0])?
+        let to = jval_to_path_str(heap, args[1])?
+        let rep = if args.len() == 3 { opt_bool_kw(mut heap, args[2], "replace-existing") ?? false } else { false }
+        let res = copy_tree_fs(from, to, rep)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+    }
+    if op == "move" {
+        if args.len() < 2 || args.len() > 3 { return .Err("ArityException: move expects 2 or 3 args") }
+        let from = jval_to_path_str(heap, args[0])?
+        let to = jval_to_path_str(heap, args[1])?
+        let rep = if args.len() == 3 { opt_bool_kw(mut heap, args[2], "replace-existing") ?? false } else { false }
+        let res = move_with_opts(from, to, rep)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+    }
+    if op == "delete" {
+        if args.len() != 1 { return .Err("ArityException: delete expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        delete_strict(p)?
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if op == "delete-if-exists" {
+        if args.len() != 1 { return .Err("ArityException: delete-if-exists expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        let deleted = delete_if_exists_fs(p)?
+        return .Ok(jolt.vm.value.JVal.bool_val(deleted))
+    }
+    if op == "delete-tree" {
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: delete-tree expects 1 or 2 args") }
+        let p = jval_to_path_str(heap, args[0])?
+        delete_tree_fs(p)?
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if op == "create-sym-link" {
+        if args.len() != 2 { return .Err("ArityException: create-sym-link expects 2 args") }
+        let link = jval_to_path_str(heap, args[0])?
+        let target = jval_to_path_str(heap, args[1])?
+        let res = create_sym_link(link, target)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+    }
+    if op == "read-link" {
+        if args.len() != 1 { return .Err("ArityException: read-link expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        let res = read_link_fs(p)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+    }
+    if op == "posix-file-permissions" {
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: posix-file-permissions expects 1 or 2 args") }
+        let p = jval_to_path_str(heap, args[0])?
+        let nofollow = if args.len() == 2 { opt_bool_kw(mut heap, args[1], "nofollow-links") ?? false } else { false }
+        let mode = get_posix_mode(p, nofollow)?
+        return .Ok(posix_mode_to_jval_set(mut heap, mode))
+    }
+    if op == "which" {
+        if args.is_empty() || args.len() > 2 { return .Err("ArityException: which expects 1 or 2 args") }
+        let prog = jval_to_path_str(heap, args[0])?
+        let path_env = if args.len() == 2 && args[1].is_string() {
+            jolt.vm.intern.get_str(heap.intern.strings, args[1].as_string_id())
+        } else { "" }
+        return match which_in_path(prog, path_env) {
+            .Some(res) => .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
     }
     dispatch_fs_pure(mut heap, op, args)
 }

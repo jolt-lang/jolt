@@ -2325,3 +2325,223 @@ test "jolt_rt_reg4p_cycles_detached_apply_record_disjoint_reversed" {
         assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(= [nil true] (let [m (java.util.LinkedHashMap.) k (lazy-seq [1])] (.put m :z 0) (.clear m) [(.get (.reversed m) k) (realized? k)]))"))
     }
 }
+
+priv fn expect_ok_jval(r: Result<jolt.vm.value.JVal, jolt.vm.value.JVal>) -> jolt.vm.value.JVal {
+    match r {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            jolt.vm.value.JVal.nil()
+        }
+    }
+}
+
+priv fn find_host_id_qw2(vm: jolt.vm.eval.Vm, name: str) -> u32 {
+    if vm.host_fn_by_name.get_cloned(name) is .Some(id) {
+        return id
+    }
+    assert false
+    0u32
+}
+
+test "jolt_rt_qw2_core_and_jolt_host_parity" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        // clojure.core/{simple-symbol?, distinct?, all-ns, Throwable->map}
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(= [true false false false] [(simple-symbol? (quote foo)) (simple-symbol? (quote a/b)) (simple-symbol? :foo) (simple-symbol? \"foo\")])"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(= [true true false true false] [(distinct? 1) (distinct? 1 2) (distinct? 1 1) (distinct? 1 2 3 4) (distinct? 1 2 3 1)])"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(try (distinct?) false (catch Exception _ true))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(boolean (some #(= (ns-name %) (quote clojure.core)) (all-ns)))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [m (Throwable->map (ex-info \"boom\" {:k 1}))] (and (contains? m :via) (contains? m :trace) (= (:cause m) \"boom\") (= (:data m) {:k 1}) (vector? (:via m)) (vector? (:trace m))))"))
+
+        // jolt.host/{throwable, register-enum!, set-instant-ctor!, compare-refuse, extension-*}
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(= \"hi\" (ex-message (jolt.host/throwable \"java.lang.RuntimeException\" \"hi\")))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(try (jolt.host/compare-refuse 1 \"a\") false (catch ClassCastException _ true))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(do (jolt.host/register-enum! (quote qw2.Color) [:RED :GREEN]) (jolt.host/set-instant-ctor! (fn [s] [:inst s])) (jolt.host/register-extension-point! :qw2/pt) (jolt.host/register-extension! :qw2/pt :k 99) (= [true 99 false] [(jolt.host/extension-has? :qw2/pt :k) (jolt.host/extension-value :qw2/pt :k) (jolt.host/extension-has? :qw2/pt :missing)]))"))
+    }
+}
+
+test "jolt_rt_qw2_data_json_and_pprint_parity" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        // clojure.data.json callback ordering and non-identical key strings
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [calls (atom []) kf (fn [k] (swap! calls conj [:key k]) (keyword k)) vf (fn [k v] (swap! calls conj [:value k v]) (if (= k :n) (inc v) v)) res (clojure.data.json/read-str \"[{\\\"outer\\\":[0,{\\\"n\\\":1},false],\\\"tail\\\":null}]\" :key-fn kf :value-fn vf)] (and (= [{:outer [0 {:n 2} false] :tail nil}] res) (= [[:key \"outer\"] [:key \"n\"] [:value :n 1] [:value :outer [0 {:n 2} false]] [:key \"tail\"] [:value :tail nil]] @calls)))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [ks (atom [])] (clojure.data.json/read-str \"[{\\\"a\\\":1},{\\\"a\\\":2}]\" :value-fn (fn [k v] (swap! ks conj k) v)) (and (= [\"a\" \"a\"] @ks) (not (apply identical? @ks))))"))
+
+        // omit sentinel, trailing comma after omitted entry vs empty entry error, callable colls
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [vf (fn omit [_ v] (if (= v 0) omit v))] (and (= {:a 2 :b false :c nil} (clojure.data.json/read-str \"{\\\"a\\\":1,\\\"a\\\":0,\\\"b\\\":false,\\\"c\\\":null,\\\"a\\\":2,\\\"d\\\":0}\" :key-fn keyword :value-fn vf)) (= {} (clojure.data.json/read-str \"{\\\"a\\\":0,}\" :value-fn vf)) (try (clojure.data.json/read-str \"{\\\"a\\\":1,}\" :value-fn vf) false (catch Exception e (boolean (re-find #\"empty entry\" (ex-message e)))))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (= {\"a\" 7 \"b\" 2} (clojure.data.json/read-str \"{\\\"a\\\":1,\\\"b\\\":2}\" :value-fn {\"a\" 7})) (= {} (clojure.data.json/read-str \"{\\\"outer\\\":{\\\"a\\\":1}}\" :value-fn {\"a\" 1})) (= {nil [nil 1]} (clojure.data.json/read-str \"{\\\"a\\\":1}\" :key-fn {} :value-fn vector)))"))
+
+        // missing colon before callbacks, expected true, ClassCastException for true key-fn, EOFException, extra-data-fn, bigdec
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [fail! (fn [& _] (throw (ex-info \"cb\" {}))) c (fn [s o] (try (clojure.data.json/read-str s o) (catch Exception e e)))] (and (= \"JSON error (missing `:` in object)\" (ex-message (c \"{\\\"a\\\" 1}\" {:key-fn fail! :value-fn fail!}))) (= \"JSON error (expected true)\" (ex-message (c \"{\\\"a\\\":tru}\" {:value-fn fail!}))) (instance? ClassCastException (c \"{\\\"a\\\":1}\" {:key-fn true}))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (try (clojure.data.json/read-str \" \\t\" :value-fn (fn [_ v] v)) false (catch java.io.EOFException e (boolean (re-find #\"end-of-file\" (ex-message e))))) (try (clojure.data.json/read-str \"{\\\"a\\\":1\" :value-fn (fn [_ v] v) :eof-error? false) false (catch java.io.EOFException e (boolean (re-find #\"EOF in object\" (ex-message e))))) (= :eof (clojure.data.json/read-str \" \\t\" {:value-fn (fn [_ v] v) :eof-error? false :eof-value :eof})) (= [\"  extra\" {:a 2}] (clojure.data.json/read-str \"{\\\"a\\\":1}  extra\" :key-fn keyword :value-fn (fn [_ v] (inc v)) :extra-data-fn (fn [v r] [(slurp r) v]))) (= {:n 1.25M} (clojure.data.json/read-str \"{\\\"n\\\":1.25}\" :key-fn keyword :bigdec true)))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(= \"{\\\"k\\\":4}\" (clojure.data.json/write-str (doto (java.util.HashMap.) (.put \"k\" 4))))"))
+
+        // clojure.pprint multimethods & *print-suppress-namespaces*
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (some? (get-method clojure.pprint/simple-dispatch (class [1]))) (some? (get-method clojure.pprint/code-dispatch (class (quote a/b)))) (= \"baz\\n\" (with-out-str (binding [clojure.pprint/*print-pprint-dispatch* clojure.pprint/code-dispatch clojure.pprint/*print-suppress-namespaces* true] (clojure.pprint/pprint (quote foo.bar/baz))))) (= \"foo.bar/baz\\n\" (with-out-str (binding [clojure.pprint/*print-pprint-dispatch* clojure.pprint/code-dispatch] (clojure.pprint/pprint (quote foo.bar/baz))))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(do (defrecord Qw2G [n]) (defmethod clojure.pprint/simple-dispatch (class (->Qw2G 0)) [x] (print (str \"G-\" (:n x)))) (= \"G-9\\n\" (with-out-str (clojure.pprint/pprint (->Qw2G 9)))))"))
+    }
+}
+
+test "jolt_rt_qw2_babashka_fs_surface_parity" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        // Pure surface & value vars
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (= \":\" babashka.fs/path-separator) (= \"/\" babashka.fs/file-separator) (= \"a/b/c\" (babashka.fs/unixify \"a\\\\b\\\\c\")) (= \"d1/one.clj\" (str (babashka.fs/relativize \"/tmp/r\" \"/tmp/r/d1/one.clj\"))) (= \"rwxr-x---\" (babashka.fs/posix->str (babashka.fs/str->posix \"rwxr-x---\"))))"))
+
+        // IO / JvmStore surface: file, millis->file-time, file-time->millis, create-dirs, create-dir, create-file, size, glob, copy, copy-tree, move, symlinks, mtime, posix perms, delete-tree
+        let h_file = find_host_id_qw2(vm, "babashka.fs/file")
+        let h_ms_ft = find_host_id_qw2(vm, "babashka.fs/millis->file-time")
+        let h_ft_ms_check = find_host_id_qw2(vm, "babashka.fs/file-time->millis")
+        let f_test = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_file, [jolt.vm.heap.alloc_string(mut vm.heap, "/tmp"), jolt.vm.heap.alloc_string(mut vm.heap, "x")]))
+        assert jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, f_test) == "/tmp/x"
+        let ft_test = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_ms_ft, [jolt.vm.value.JVal.fixnum(1_700_000_000_000)]))
+        let ft_back = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_ft_ms_check, [ft_test]))
+        assert (jolt.vm.ops.as_i64_exact(vm.heap, ft_back) ?? 0) == 1_700_000_000_000
+        let root = jolt.rt.babashka_fs.create_temp_dir("jolt-qw2-fs-", "/tmp", 123u64).ok() ?? ""
+        assert !root.is_empty()
+        let h_mkdirs = find_host_id_qw2(vm, "babashka.fs/create-dirs")
+        let h_mkdir = find_host_id_qw2(vm, "babashka.fs/create-dir")
+        let h_mkfile = find_host_id_qw2(vm, "babashka.fs/create-file")
+        let h_size = find_host_id_qw2(vm, "babashka.fs/size")
+        let h_glob = find_host_id_qw2(vm, "babashka.fs/glob")
+        let h_copy = find_host_id_qw2(vm, "babashka.fs/copy")
+        let h_copy_tree = find_host_id_qw2(vm, "babashka.fs/copy-tree")
+        let h_move = find_host_id_qw2(vm, "babashka.fs/move")
+        let h_symlink = find_host_id_qw2(vm, "babashka.fs/create-sym-link")
+        let h_is_sym = find_host_id_qw2(vm, "babashka.fs/sym-link?")
+        let h_read_link = find_host_id_qw2(vm, "babashka.fs/read-link")
+        let h_set_mt = find_host_id_qw2(vm, "babashka.fs/set-last-modified-time")
+        let h_get_mt = find_host_id_qw2(vm, "babashka.fs/last-modified-time")
+        let h_chmod = find_host_id_qw2(vm, "clojure.java.io/__fs-set-posix-perms")
+        let h_get_perms = find_host_id_qw2(vm, "babashka.fs/posix-file-permissions")
+        let h_del_tree = find_host_id_qw2(vm, "babashka.fs/delete-tree")
+        let h_del_if = find_host_id_qw2(vm, "babashka.fs/delete-if-exists")
+
+        let d12 = jolt.vm.heap.alloc_string(mut vm.heap, "$root/d1/d2")
+        let d3 = jolt.vm.heap.alloc_string(mut vm.heap, "$root/d3")
+        let f_empty = jolt.vm.heap.alloc_string(mut vm.heap, "$root/d3/empty.txt")
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_mkdirs, [d12]))
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_mkdir, [d3]))
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_mkfile, [f_empty]))
+        assert jolt.rt.babashka_fs.write_bytes("$root/d1/one.clj", std.bytes.of_str("12345")).is_ok()
+        assert jolt.rt.babashka_fs.write_bytes("$root/d1/d2/two.clj", std.bytes.of_str("abc")).is_ok()
+
+        let f_one = jolt.vm.heap.alloc_string(mut vm.heap, "$root/d1/one.clj")
+        let sz_v = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_size, [f_one]))
+        assert (jolt.vm.ops.as_i64_exact(vm.heap, sz_v) ?? -1) == 5
+
+        let root_v = jolt.vm.heap.alloc_string(mut vm.heap, root)
+        let pat_v = jolt.vm.heap.alloc_string(mut vm.heap, "**/*.clj")
+        let g_v = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_glob, [root_v, pat_v]))
+        assert jolt.rt.seq_transduce.seq_items_pure(vm.heap, g_v).len() == 2
+
+        let f_cp = jolt.vm.heap.alloc_string(mut vm.heap, "$root/d1/copy.clj")
+        let f_mv = jolt.vm.heap.alloc_string(mut vm.heap, "$root/d1/moved.clj")
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_copy, [f_one, f_cp]))
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_move, [f_cp, f_mv]))
+        assert jolt.rt.babashka_fs.exists("$root/d1/moved.clj") && !jolt.rt.babashka_fs.exists("$root/d1/copy.clj")
+
+        let d1_v = jolt.vm.heap.alloc_string(mut vm.heap, "$root/d1")
+        let d1_cp_v = jolt.vm.heap.alloc_string(mut vm.heap, "$root/d1-copy")
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_copy_tree, [d1_v, d1_cp_v]))
+        assert jolt.rt.babashka_fs.exists("$root/d1-copy/d2/two.clj")
+
+        let link_v = jolt.vm.heap.alloc_string(mut vm.heap, "$root/link.clj")
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_symlink, [link_v, f_one]))
+        assert expect_bool(expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_is_sym, [link_v])))
+        let rl_v = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_read_link, [link_v]))
+        assert jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, rl_v) == "$root/d1/one.clj"
+
+        let t_ms = jolt.vm.value.JVal.fixnum(1_700_000_000_000)
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_set_mt, [f_one, t_ms]))
+        let mt_v = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_get_mt, [f_one]))
+        let h_ft_ms = find_host_id_qw2(vm, "babashka.fs/file-time->millis")
+        let got_ms = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_ft_ms, [mt_v]))
+        assert (jolt.vm.ops.as_i64_exact(vm.heap, got_ms) ?? 0) == 1_700_000_000_000
+
+        let perm_s = jolt.vm.heap.alloc_string(mut vm.heap, "rwxr-x---")
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_chmod, [f_one, perm_s]))
+        let ps_v = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_get_perms, [f_one]))
+        let h_p2s = find_host_id_qw2(vm, "babashka.fs/posix->str")
+        let ps_str = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_p2s, [ps_v]))
+        assert jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, ps_str) == "rwxr-x---"
+
+        assert !expect_bool(expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_del_if, [jolt.vm.heap.alloc_string(mut vm.heap, "$root/nope")])))
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_del_tree, [root_v]))
+        assert !jolt.rt.babashka_fs.exists(root)
+    }
+}
+
+test "jolt_rt_qw2_java_io_and_bb_process_parity" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        let root = jolt.rt.babashka_fs.create_temp_dir("jolt-qw2-io-", "/tmp", 456u64).ok() ?? ""
+        assert !root.is_empty()
+        let p = "$root/t.txt"
+        let f_obj = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.io.File", [jolt.vm.heap.alloc_string(mut vm.heap, p)]))
+        let u_obj = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, f_obj, "toURL", []))
+        let http_u = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URL", [jolt.vm.heap.alloc_string(mut vm.heap, "http://example.com/x")]))
+
+        let h_spit = find_host_id_qw2(vm, "clojure.java.io/__spit")
+        let h_slurp = find_host_id_qw2(vm, "clojure.java.io/__slurp")
+        let h_writer = find_host_id_qw2(vm, "clojure.java.io/writer")
+        let h_reader = find_host_id_qw2(vm, "clojure.java.io/reader")
+        let k_append = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "append")
+        let k_enc = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "encoding")
+
+        // #496 & #498: file: URL spit, append, slurp
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_spit, [u_obj, jolt.vm.heap.alloc_string(mut vm.heap, "a")]))
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_spit, [u_obj, jolt.vm.heap.alloc_string(mut vm.heap, "b"), k_append, jolt.vm.value.JVal.true_val()]))
+        let got_ab = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_slurp, [u_obj]))
+        assert jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, got_ab) == "ab"
+
+        // #499: non-file URL refused
+        match jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_writer, [http_u]) {
+            .Err(e) => assert jolt.vm.eval.throwable_message(vm.heap, e) == "Can not write to non-file URL <http://example.com/x>"
+            .Ok(_) => assert false
+        }
+
+        // #501: io/writer truncates immediately when opened with :append false/omitted
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_writer, [f_obj]))
+        let after_open = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_slurp, [f_obj]))
+        assert jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, after_open) == ""
+
+        // #503 & #504: :encoding roundtrip (ISO-8859-1)
+        let enc_latin = jolt.vm.heap.alloc_string(mut vm.heap, "ISO-8859-1")
+        let _ = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_spit, [f_obj, jolt.vm.heap.alloc_string(mut vm.heap, "é"), k_enc, enc_latin]))
+        let raw_bytes = jolt.rt.babashka_fs.read_bytes(p).ok() ?? []
+        assert raw_bytes.len() == 1 && raw_bytes[0] == 233u8
+        let got_dec = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_slurp, [f_obj, k_enc, enc_latin]))
+        assert jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, got_dec) == "é"
+
+        // #505: odd option count throws IllegalArgumentException
+        match jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_reader, [f_obj, k_enc]) {
+            .Err(e) => assert jolt.vm.eval.throwable_message(vm.heap, e) == "No value supplied for key: :encoding"
+            .Ok(_) => assert false
+        }
+
+        // babashka.process/{tokenize, sh, shell, process, check}
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(= [\"echo\" \"hi world\" \"a b\"] (babashka.process/tokenize \"echo \\\"hi world\\\" 'a b'\"))"))
+        let h_bb_sh = find_host_id_qw2(vm, "clojure.java.shell/__bb-sh")
+        let sh_res = expect_ok_jval(jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, h_bb_sh, [jolt.vm.heap.alloc_string(mut vm.heap, "echo ok-qw2")]))
+        let k_exit = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "exit")
+        let k_out = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "out")
+        assert (jolt.vm.ops.as_i64_exact(vm.heap, jolt.vm.ops.map_get(vm.heap, sh_res, k_exit, jolt.vm.value.JVal.fixnum(-1))) ?? -1) == 0
+        assert jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, jolt.vm.ops.map_get(vm.heap, sh_res, k_out, jolt.vm.value.JVal.nil())).trim() == "ok-qw2"
+
+        let _ = jolt.rt.babashka_fs.delete_tree_fs(root)
+    }
+}
