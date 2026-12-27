@@ -272,6 +272,12 @@
 (define (sa-ios-device?)
   #f)
 
+;; (sa-machine-name) -> string | #f
+;; The machine as the OS spells it (uname -m), for naming only. Contract: that
+;; string or #f. Degradation: #f; the demo target does not probe the OS.
+(define (sa-machine-name)
+  #f)
+
 ;; (sa-endian) -> 'little | 'big | #f
 ;; Byte order of the host. Contract: the byte order. The gambit target's
 ;; double-to-raw-bits byte layout (hasheq.ss) assumes little-endian; both

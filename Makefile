@@ -184,7 +184,7 @@ install: build
 # naming the covered tree is written ONLY on a complete pass. `make gate-status`
 # answers "is this working tree gated?" — which is not something to remember.
 
-CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
+CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait exitteardown watchsmoke fifofallback completionssmoke depscpcache depsunit \
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke emitcachesmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer typeconstraint inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash stringloops opfacts instancemiss constinline \
@@ -1149,6 +1149,12 @@ scriptsmoke: testbin
 exitwait: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-wait-smoke.sh
 
+# How a process ends around native code: with the status it asked for while
+# another thread is inside a library whose C exit handler tears its state down
+# (OpenSSL's does) or holds a C stream, and with C stdio flushed on every path.
+exitteardown: testbin
+	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-native-teardown-smoke.sh
+
 # `jolt watch`: a running program picks up each edit to the project's sources
 # through jolt.reload, and survives a broken one.
 watchsmoke: testbin
@@ -2048,11 +2054,11 @@ adaptercheck:
 	@$(CHEZ) --script host/scheme-adapter/chez.ss
 
 # The derived host properties (sa-os-family / sa-arch / sa-endian, and
-# sa-ios-device? where iOS and a Mac differ) are all
-# host logic may ask about the platform, so one wrong row is a wrong SIGCHLD,
-# LC_TIME and struct-stat offset at once. The row that broke in #796 — a
-# portable-bytecode tag, which names no OS — is only reachable from a host we do
-# not build on, so the table is pinned per tag rather than per running machine.
+# sa-ios-device? where iOS and a Mac differ) are all host logic may ask about
+# the platform, so one wrong row is a wrong SIGCHLD, LC_TIME and struct-stat
+# offset at once. The row that broke in #796 — a portable-bytecode tag, which
+# names no OS — is only reachable from a host we do not build on, so the table is
+# pinned per tag rather than per running machine.
 hostprops:
 	@$(CHEZ) --script test/chez/host-derived-props-test.ss
 
