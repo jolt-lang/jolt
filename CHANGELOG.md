@@ -57,6 +57,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `:no-print` used to be accepted and are refused with the JVM's messages. A
   string, a vector, nil or a method where a protocol name belongs, and a method
   with no parameter vector, are named in the error, in `reify` too (#2477).
+- **`(.f ^T x)` of a `deftype` field with no primitive hint is a direct read**, as
+  it already was for a `^long` or `^double` field and for `(.-f x)`. It searched
+  for a method by name on every read, about 425 ns against 4. An unhinted
+  `(.f x)`, and one in `jolt script`, keeps the field's slot at the call site too
+  (#2478).
+- `(.toString x)` of a `deftype` with a field named `toString` read the field. It
+  calls the method, as on the JVM; `(.-toString x)` reads the field.
 
 ## [0.8.37] - 2026-12-25
 

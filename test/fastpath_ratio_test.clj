@@ -324,6 +324,9 @@
 ;;   deftype-field      (.-f ^T x) was a call into the runtime and the checked
 ;;                      per-arity accessor (~15 ns); the site's hit is open-coded
 ;;                      (rt.ss jrec-field-site-ref/i): ~6 ns, a plain call's cost.
+;;                      (.f ^T x) of an object field walked every dispatch arm by
+;;                      name (~425 ns, #2478) and is the same read now; unhinted,
+;;                      the call site keeps the field's slot.
 ;;
 ;;   record-with-meta   a record's metadata lived in the weak identity side
 ;;                      table, so with-meta was a copy plus a weak-table insert
@@ -1303,6 +1306,20 @@
           #(let [t gate-t] (dotimes [_ gate-n] (gate-fn1 t)))
           #(let [^GateT t gate-t] (dotimes [_ gate-n] (.-a t)))
           2.0)
+  ;; (.a t) is the same read (jolt.analyzer.hints/field-read-member). Only a
+  ;; primitive field was, and any other took a by-name walk of every dispatch arm
+  ;; on each read, ~425 ns (#2478).
+  (judge! "deftype-field-call"
+          #(let [t gate-t] (dotimes [_ gate-n] (gate-fn1 t)))
+          #(let [^GateT t gate-t] (dotimes [_ gate-n] (.a t)))
+          2.0)
+  ;; ...and with no hint the call site keeps the field's slot, as it keeps a
+  ;; declared method (host-static.ss jrec-site-miss). Reads ~2.7; the walk
+  ;; was ~125.
+  (judge! "deftype-field-unhinted"
+          #(let [t gate-t] (dotimes [_ gate-n] (gate-pm t)))
+          #(let [t gate-t] (dotimes [_ gate-n] (.a t)))
+          5.0)
   ;; A protocol call on a string costs about what one on a record does: the
   ;; protocol fn keys its cache by the host type (rt.ss jolt-pic-host-key/i),
   ;; where a string resolved on every call. Reads ~1.3.

@@ -813,6 +813,15 @@
                (and (jolt-truthy? (jolt-contains? o k))
                     (rd-util-equals? (jolt-nth e 1 jolt-nil) (jolt-get o k jolt-nil))
                     (loop (jolt-next s))))))))
+;; The declared field (.NAME obj) with no arguments reads when the type declares no
+;; such method, as its keyword, or #f. Declared slots only, under either spelling
+;; (jrec-member-field): a key assoc'd onto a record is in its extension map, not a
+;; field of its class. A no-arg method the class inherits, as Object.toString, is
+;; what the JVM calls, whatever the field; the compiler asks the same of a hinted
+;; read (java/records-interop.ss class-field-read, where class-nullary-method? is).
+(define (jrec-bare-field obj name)
+  (let ((k (jrec-member-field obj (keyword #f name))))
+    (and k (not (class-nullary-method? (jrec-rtag obj) name)) k)))
 (define (record-method-dispatch-base obj method-name rest-args)
   (let ((rest (method-rest-args->list rest-args)))
     (cond
@@ -838,10 +847,8 @@
        => (lambda (f) (invoke-declared-method f obj method-name rest)))
       ;; (.field inst): a deftype/record field read with no matching method.
       ;; Clojure reads the field for (.q x) just like (.-q x); a declared method
-      ;; (above) wins, this is the field-accessor fallback. Declared slots only,
-      ;; under either spelling (jrec-member-field): a key assoc'd onto a record
-      ;; is in its extension map, not a field of its class.
-      ((and (jrec? obj) (null? rest) (jrec-member-field obj (keyword #f method-name)))
+      ;; (above) wins, this is the field-accessor fallback.
+      ((and (jrec? obj) (null? rest) (jrec-bare-field obj method-name))
        => (lambda (k) (jrec-lookup obj k jolt-nil)))
       ;; a defrecord is Associative / ILookup / IPersistentMap / Seqable / Counted,
       ;; so its clojure.lang interface methods delegate to the map fns when not

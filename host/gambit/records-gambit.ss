@@ -589,14 +589,14 @@
     rec-tbl-mu
     (hashtable-ref chez-prim-field-names-tbl nm '())))
 
-(define (chez-field-read-prim cls member)
+(define (chez-field-read cls member)
   (let* ((dash? (and (fx>? (string-length member) 1)
                      (char=? (string-ref member 0) #\-)))
          (nm (if dash?
                  (substring member 1 (string-length member))
                  member))
          (e (chez-type-field cls nm)))
-    (and e (or dash? (not (caddr e))) (cadr e))))
+    (and e (or dash? (not (caddr e))) e)))
 
 (define (chez-final-field? cls nm)
   (let ((e (chez-type-field cls nm))) (and e (cadddr e))))
@@ -4577,6 +4577,12 @@
                       (jolt-get o k jolt-nil))
                     (loop (jolt-next s))))))))
 
+(define (jrec-bare-field obj name)
+  (let ((k (jrec-member-field obj (keyword #f name))))
+    (and k
+         (not (class-nullary-method? (jrec-rtag obj) name))
+         k)))
+
 (define (record-method-dispatch-base obj method-name
          rest-args)
   (let ((rest (method-rest-args->list rest-args)))
@@ -4592,7 +4598,7 @@
          (invoke-declared-method f obj method-name rest)))
       ((and (jrec? obj)
             (null? rest)
-            (jrec-member-field obj (keyword #f method-name))) =>
+            (jrec-bare-field obj method-name)) =>
        (lambda (k) (jrec-lookup obj k jolt-nil)))
       ((and (jrec-record? obj)
             (member

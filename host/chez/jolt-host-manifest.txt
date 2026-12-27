@@ -112,6 +112,7 @@ fiber-unmasked
 fiber-yield
 fiber?
 field-read-prim
+field-read?
 file-exists?
 file-mtime
 files-digest

@@ -10,7 +10,7 @@
                                resolve-class-hint method-return-class
                                method-param-classes method-overload-entry
                                method-instance-overload-entry method-sig-registered?
-                               field-read-prim final-field? deftype-var-class]]
+                               field-read-prim field-read? final-field? deftype-var-class]]
             [jolt.analyzer.diagnostics :refer [analysis-error analysis-error-iae]]
             [jolt.ir :refer [invoke const coerce-node]]))
 
@@ -1153,11 +1153,12 @@
     (cond (or (sb-tag? tag) (= :sb (:hint target))) :sb
           (or (sbuf-tag? tag) (= :sbuf (:hint target))) :sbuf)))
 
-;; The member (.m target) reads when it is a primitive field of the target's class
-;; CLS: "-m", so that it reads the field as the JVM's compiled read does, whatever
-;; a protocol was extended to the type since. Any other member as written.
+;; The member (.m target) reads when it is a field of the target's class CLS: "-m",
+;; so that it reads the field as the JVM's compiled read does, whatever a protocol
+;; was extended to the type since, and through the site's cached slot rather than a
+;; method call by name. Any other member as written.
 (defn field-read-member [cls member args]
-  (if (and cls (empty? args) (not= "-" (subs member 0 1)) (field-read-prim cls member))
+  (if (and cls (empty? args) (not= "-" (subs member 0 1)) (field-read? cls member))
     (str "-" member)
     member))
 ;; The :host-call node for (.m target args*), before stamp-prim-ret types it.
