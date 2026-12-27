@@ -354,13 +354,15 @@
 ;; the call's arg count (this + args); fall back to any same-named impl.
 (define (proc-accepts? f n)
   (and (procedure? f) (bitwise-bit-set? (procedure-arity-mask f) n)))
+;; #f when TYPE-TAG declares METHOD only at other arities: that is another method,
+;; and the class the type extends answers this one, as on the JVM. An impl that is
+;; no procedure (a keyword or a var, from an extend map) takes any call, and
+;; jolt-invoke is what calls it.
 (define (find-method-any-protocol-arity type-tag method nargs)
-  (let ((entries (tmi-entries type-tag method)))
-    (and (pair? entries)
-         (let loop ((es entries))
-           (cond ((null? es) (cdar entries))          ; no arity match — any impl
-                 ((proc-accepts? (cdar es) nargs) (cdar es))
-                 (else (loop (cdr es))))))))
+  (let loop ((es (tmi-entries type-tag method)))
+    (cond ((not (pair? es)) #f)
+          ((or (not (procedure? (cdar es))) (proc-accepts? (cdar es) nargs)) (cdar es))
+          (else (loop (cdr es))))))
 (define (type-satisfies? type-tag proto)
   (let ((ti (hashtable-ref type-registry type-tag #f)))
     (and ti (hashtable-ref ti proto #f) #t)))

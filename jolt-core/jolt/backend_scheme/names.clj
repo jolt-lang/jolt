@@ -174,7 +174,7 @@
                   "jolt-invoke-t0" "jolt-invoke-t1" "jolt-invoke-t2" "jolt-invoke-t3" "jolt-invoke-t4"
                   "jolt-var-fn" "jolt-site-kept" "jolt-guard-body" "jolt-caught?" "jolt-caught-val" "jolt-lex-bt" "jolt-sentinel-exception?" "call/1cc" "jolt-wind-inline"
                   "var-deref" "list->cseq" "cseq->list"
-                  "jolt-rest-seq" "jolt-register-variadic!"
+                  "jolt-rest-seq" "jolt-register-variadic!" "jolt-register-variadic-literal!"
                   "make-jrec" "jrec-field-at" "jrec-field-set!"
                   "devirt-resolve" "devirt-resolve-fl"
                   "register-clone*" "protocol-resolve"

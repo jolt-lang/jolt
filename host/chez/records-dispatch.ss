@@ -1689,8 +1689,10 @@
 
 ;; A deftype's or reify's own method, called with self. hashCode / hasheq go
 ;; through call-declared-hash (hasheq.ss): the JVM narrows their result to int.
+(define (declared-hash-method? name)
+  (or (string=? name "hashCode") (string=? name "hasheq")))
 (define (invoke-declared-method f obj name rest)
-  (if (and (null? rest) (or (string=? name "hashCode") (string=? name "hasheq")))
+  (if (and (null? rest) (declared-hash-method? name))
       (call-declared-hash f obj)
       (apply jolt-invoke f obj rest)))
 
@@ -1700,11 +1702,11 @@
 (set-str-tostring-hook!
   (lambda (v)
     (cond
-      ((and (jrec? v) (find-method-any-protocol-arity (jrec-rtag v) "toString" 1))
+      ((and (jrec? v) (methods-tostring (jrec-methods v)))
        => (lambda (f)
             (if (fx=? (caar method-dispatch-arms) arm-priority-user-override)
                 (record-method-dispatch v "toString" jolt-nil)
-                (jolt-invoke f v))))
+                (f v))))
       (else #f))))
 
 ;; reify: instance-local method table. obj is a jreify carrying a method ht +
@@ -2290,9 +2292,9 @@
 ;; used to be the record's print form with the # dropped.
 (register-str-render! jrec?
   (lambda (v)
-    (let ((f (find-method-any-protocol (jrec-rtag v) "toString")))
+    (let ((f (methods-tostring (jrec-methods v))))
       (if f
-          (jolt-invoke f v)
+          (f v)
           (string-append (jolt-class-label v) "@" (jolt-hex32 (jolt-java-hashcode v)))))))
 
 ;; a reify with a toString method renders through it, like the JVM.

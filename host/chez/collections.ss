@@ -1542,9 +1542,10 @@
 ;; interned, so identity is its equality and no other kind of key equals one;
 ;; a fixnum only equals a fixnum (5 and 5.0 differ, a bignum never normalizes
 ;; into fixnum range); a string only a string; a symbol only a symbol with the
-;; same name and namespace (the name first — it discriminates). Everything
-;; else takes jolt=2. n is passed rather than read so a transient's buffer,
-;; which carries spare capacity, scans only its used slots.
+;; same name and namespace (the name first — it discriminates). A record
+;; checks for keys with its own descriptor. Other pairs take jolt=2.
+;; n is passed rather than read so a transient's buffer, which carries
+;; spare capacity, scans only its used slots.
 ;;
 ;; The loops are unchecked (sa-u*): n <= the vector's length is the caller's
 ;; invariant — a map passes the length itself, a transient its used count,
@@ -1592,6 +1593,7 @@
                              (and (string? xns) (string? kns) (string=? xns kns))))))
                 i)
                (else (lp (sa-ufx+ i 2)))))))
+    ((jrec? k) (amap-jrec-index arr n k))
     (else
      (let lp ((i 0))
        (cond ((sa-ufx>=? i n) -1)
@@ -2283,9 +2285,7 @@
                        (cond ((rec-coll-method coll "cons") => (lambda (m) (jolt-invoke m coll x)))
                              ((reify-coll-method coll "clojure.lang.IPersistentCollection" "cons")
                               => (lambda (m) (jolt-invoke m coll x)))
-                             (else (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                                                (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
-                                                               " cannot be cast to class clojure.lang.IPersistentCollection"))))))
+                             (else (iface-refuse coll "clojure.lang.IPersistentCollection" "cons"))))
                       (((caar as) coll) ((cdar as) coll x))
                       (else (loop (cdr as))))))))
 ;; (conj) -> []; (conj nil a b ...) builds a list (conj prepending -> (b a)).
@@ -2534,6 +2534,14 @@
 (define (rec-coll-method coll name)
   (and (jrec? coll) (jrec-method coll name)))
 
+;; COLL has no METHOD of IFACE, which the op calls: a type that declares the
+;; interface left the method abstract, any other is a failed cast to it.
+(define (iface-refuse coll iface method)
+  (when (declares-iface? coll iface) (abstract-method-throw coll method))
+  (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
+                (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
+                               " cannot be cast to class " iface))))
+
 ;; RT.nth / RT.count word their refusal off getClass().getSimpleName(), not the
 ;; canonical name — "Keyword", not "clojure.lang.Keyword"; "core$inc", not
 ;; "clojure.core$inc" (a fn class is top level, so only the package is stripped).
@@ -2687,11 +2695,8 @@
   (cond ((pmap? coll) (pmap-assoc coll k v))
         ((pvec? coll) (pvec-assoc coll (pvec-key-index! k) v))
         ((jolt-nil? coll) (pmap-assoc empty-pmap k v))
-        ((rec-coll-method coll "assoc") => (lambda (m) (jolt-invoke m coll k v)))
         ((reify-coll-method coll "clojure.lang.Associative" "assoc") => (lambda (m) (jolt-invoke m coll k v)))
-        (else (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                           (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
-                                          " cannot be cast to class clojure.lang.Associative"))))))
+        (else (iface-refuse coll "clojure.lang.Associative" "assoc"))))
 (define (jolt-assoc-fb2 coll k1 v1 k2 v2)
   (meta-carry coll (jolt-assoc1 (jolt-assoc1 coll k1 v1) k2 v2)))
 (define (jolt-assoc-fb3 coll k1 v1 k2 v2 k3 v3)
@@ -3006,9 +3011,7 @@
                              (if (keyword-t? k) array-map-limit-kw array-map-limit))))))))
 
 (define (jolt-dissoc-throw coll)
-  (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
-                               " cannot be cast to class clojure.lang.IPersistentMap"))))
+  (iface-refuse coll "clojure.lang.IPersistentMap" "without"))
 ;; dissoc of a receiver that is no native map: a reify of IPersistentMap
 ;; answers through its own without, a key at a time, and the rest is the cast.
 (define (jolt-dissoc-other coll ks)
@@ -3140,12 +3143,14 @@
         (else (let loop ((as jolt-contains-arms))
                 (cond ((null? as)
                        (let ((m (reify-contains-method coll)))
-                         (if m
-                             (jolt-truthy? (jolt-invoke m coll k))
-                             (jolt-throw (jolt-host-throwable
-                               "java.lang.IllegalArgumentException"
-                               (string-append "contains? not supported on type: "
-                                              (guard (e (#t "?")) (jolt-class-label coll))))))))
+                         (cond (m (jolt-truthy? (jolt-invoke m coll k)))
+                               ((declares-iface? coll "clojure.lang.Associative")
+                                (abstract-method-throw coll "containsKey"))
+                               (else
+                                (jolt-throw (jolt-host-throwable
+                                  "java.lang.IllegalArgumentException"
+                                  (string-append "contains? not supported on type: "
+                                                 (guard (e (#t "?")) (jolt-class-label coll)))))))))
                       (((caar as) coll) ((cdar as) coll k))
                       (else (loop (cdr as))))))))
 
@@ -3197,15 +3202,16 @@
         ((and (jrec? coll) (jrec-plain? coll)) (jrec-plain-empty? coll))
         ;; arm dispatch before the general seq-based fallback
         (else (let loop ((as jolt-empty-arms))
-                (cond ((null? as) (jolt-nil? (jolt-seq coll)))
+                (cond ((null? as)
+                       ;; a Counted is asked its count, anything else its seq
+                       (if (if (jrec? coll)
+                               (jrec-type-isa? coll "clojure.lang.Counted")
+                               (jolt-counted? coll))
+                           (eqv? 0 (jolt-count coll))
+                           (jolt-nil? (jolt-seq coll))))
                       (((caar as) coll) ((cdar as) coll))
                       (else (loop (cdr as))))))))
 
-(define (jolt-stack-throw coll)
-  (jolt-throw (jolt-host-throwable
-               "java.lang.ClassCastException"
-               (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
-                              " cannot be cast to class clojure.lang.IPersistentStack"))))
 (define (jolt-peek coll)
   (cond ((pvec? coll) (pvec-peek coll))
         ;; list peek = first; a non-list seq (range, a rest chain) is not an
@@ -3214,7 +3220,7 @@
         ((empty-list-t? coll) (jolt-first coll))
         ((jolt-nil? coll) jolt-nil)
         ((reify-coll-method coll "clojure.lang.IPersistentStack" "peek") => (lambda (m) (jolt-invoke m coll)))
-        (else (jolt-stack-throw coll))))
+        (else (iface-refuse coll "clojure.lang.IPersistentStack" "peek"))))
 (define (jolt-pop coll)
   (cond ((jolt-nil? coll) jolt-nil)                                 ; RT.pop(nil) is nil
         ((pvec? coll) (meta-carry coll (pvec-pop coll)))
@@ -3225,7 +3231,7 @@
          (let ((r (jolt-rest coll))) (if (empty-list-t? r) (meta-carry coll r) r)))
         ((empty-list-t? coll) (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException" "Can't pop empty list")))
         ((reify-coll-method coll "clojure.lang.IPersistentStack" "pop") => (lambda (m) (jolt-invoke m coll)))
-        (else (jolt-stack-throw coll))))
+        (else (iface-refuse coll "clojure.lang.IPersistentStack" "pop"))))
 
 ;; O(log n) structural slice [start, end) whose result carries the kind `ent`
 ;; (#f for a plain vector; pvec-slice, by the RRB concat code, passes #f). The
