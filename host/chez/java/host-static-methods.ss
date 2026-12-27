@@ -2008,7 +2008,10 @@
 ;; does sys-win-profile-dir below. Android reads HOME first: bionic has no passwd database, and
 ;; its getpwuid makes up "/" or "/data" for an app's uid, so under Termux the
 ;; JVM rule would answer /data instead of the app's home. Bionic is told apart
-;; by __system_property_get, which no other libc exports.
+;; by __system_property_get, which no other libc exports. An iOS device reads HOME
+;; first too: every app runs as mobile, whose passwd entry says /var/mobile,
+;; where no app may write, and HOME is the app's own container. That is also
+;; what NSHomeDirectory answers there.
 ;;
 ;; getpwuid's struct passwd is read at measured offsets: pw_uid at 16 on both
 ;; LP64 layouts, pw_dir at 48 on Darwin (pw_change and pw_class come first) and
@@ -2111,7 +2114,7 @@
 (define (sys-user-home)
   (let ((home (let ((h (getenv "HOME"))) (and h (fx>? (string-length h) 0) h))))
     (cond ((eq? (sa-os-family) 'windows) (or (sys-win-profile-dir) home ""))
-          ((and sys-bionic? home) home)
+          ((and home (or sys-bionic? (sa-ios-device?))) home)
           (else
            (let ((d (sys-passwd-home)))
              (cond ((and d (fx>? (string-length d) 1)) d)
