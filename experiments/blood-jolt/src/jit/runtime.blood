@@ -1524,7 +1524,9 @@ priv fn fast_op_call_closure(
 
     vm.protos[pu].call_count += 1u64
     let cur_frame = vm.fibers[su].frames[fidx]
-    let can_ptc = is_tail && vm.fibers[su].extents.len() == cur_frame.extent_base.to_u64()
+    let can_ptc = is_tail
+        && vm.fibers[su].extents.len() == cur_frame.extent_base.to_u64()
+        && (cur_frame.flags & jolt.vm.stack.FRAME_DISCARD_RETURN) == 0u32
 
     if can_ptc {
         let total = cur_base + needed_regs
@@ -2113,7 +2115,7 @@ priv fn run_jit_fast_slice(
             }
             jolt.vm.bytecode.OP_RETURN => {
                 let popped = vm.fibers[su].frames[fidx]
-                if (popped.flags & (jolt.vm.stack.FRAME_TAIL_RETURN | jolt.vm.stack.FRAME_HOST_CALLBACK)) != 0u32
+                if (popped.flags & (jolt.vm.stack.FRAME_TAIL_RETURN | jolt.vm.stack.FRAME_HOST_CALLBACK | jolt.vm.stack.FRAME_DISCARD_RETURN)) != 0u32
                     || vm.fibers[su].extents.len() != popped.extent_base.to_u64()
                 {
                     sync_frame_pc(mut vm, su, fidx, pc)
