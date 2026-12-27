@@ -1,0 +1,503 @@
+namespace jolt.rt.jvm_classes
+
+// JVM and Clojure class/interface hierarchy registry for Blood Jolt.
+//
+// Pre-registers canonical IDs for core java.lang.*, java.math.*, java.nio.*,
+// java.util.*, java.time.*, java.io.*, clojure.lang.*, and primitive/object
+// array classes, with transitive assignability checks and JVal class lookup.
+
+pub const CLS_OBJECT: u32 = 0
+pub const CLS_CLASS: u32 = 1
+pub const CLS_STRING: u32 = 2
+pub const CLS_CHAR_SEQUENCE: u32 = 3
+pub const CLS_COMPARABLE: u32 = 4
+pub const CLS_ITERABLE: u32 = 5
+pub const CLS_COLLECTION: u32 = 6
+pub const CLS_LIST: u32 = 7
+pub const CLS_MAP: u32 = 8
+pub const CLS_SET: u32 = 9
+pub const CLS_NUMBER: u32 = 10
+pub const CLS_LONG: u32 = 11
+pub const CLS_DOUBLE: u32 = 12
+pub const CLS_FLOAT: u32 = 13
+pub const CLS_INTEGER: u32 = 14
+pub const CLS_SHORT: u32 = 15
+pub const CLS_BYTE: u32 = 16
+pub const CLS_CHARACTER: u32 = 17
+pub const CLS_BOOLEAN: u32 = 18
+pub const CLS_BIG_INTEGER: u32 = 19
+pub const CLS_BIG_DECIMAL: u32 = 20
+pub const CLS_MATH: u32 = 21
+pub const CLS_SYSTEM: u32 = 22
+pub const CLS_THREAD: u32 = 23
+pub const CLS_STRING_BUILDER: u32 = 24
+pub const CLS_STRING_BUFFER: u32 = 25
+
+// Throwable / Exception / Error hierarchy
+pub const CLS_THROWABLE: u32 = 26
+pub const CLS_ERROR: u32 = 27
+pub const CLS_ASSERTION_ERROR: u32 = 28
+pub const CLS_EXCEPTION: u32 = 29
+pub const CLS_RUNTIME_EXCEPTION: u32 = 30
+pub const CLS_ILLEGAL_STATE_EXCEPTION: u32 = 31
+pub const CLS_ILLEGAL_ARGUMENT_EXCEPTION: u32 = 32
+pub const CLS_NUMBER_FORMAT_EXCEPTION: u32 = 33
+pub const CLS_CLASS_CAST_EXCEPTION: u32 = 34
+pub const CLS_NULL_POINTER_EXCEPTION: u32 = 35
+pub const CLS_ARITHMETIC_EXCEPTION: u32 = 36
+pub const CLS_INDEX_OUT_OF_BOUNDS_EXCEPTION: u32 = 37
+pub const CLS_ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION: u32 = 38
+pub const CLS_STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION: u32 = 39
+pub const CLS_UNSUPPORTED_OPERATION_EXCEPTION: u32 = 40
+pub const CLS_ARRAY_STORE_EXCEPTION: u32 = 41
+pub const CLS_ILLEGAL_ACCESS_EXCEPTION: u32 = 42
+pub const CLS_IO_EXCEPTION: u32 = 43
+pub const CLS_PARSE_EXCEPTION: u32 = 44
+
+// Clojure runtime interfaces & classes
+pub const CLS_IFN: u32 = 45
+pub const CLS_ISEQ: u32 = 46
+pub const CLS_IPERSISTENT_VECTOR: u32 = 47
+pub const CLS_IPERSISTENT_MAP: u32 = 48
+pub const CLS_IPERSISTENT_SET: u32 = 49
+pub const CLS_IREDUCE_INIT: u32 = 50
+pub const CLS_IDEREF: u32 = 51
+pub const CLS_IATOM: u32 = 52
+pub const CLS_IRECORD: u32 = 53
+pub const CLS_EXCEPTION_INFO: u32 = 54
+pub const CLS_KEYWORD: u32 = 55
+pub const CLS_SYMBOL: u32 = 56
+pub const CLS_VAR: u32 = 57
+pub const CLS_CLJ_BIGINT: u32 = 58
+pub const CLS_RATIO: u32 = 59
+pub const CLS_ATOM: u32 = 60
+pub const CLS_PERSISTENT_LIST: u32 = 61
+pub const CLS_PERSISTENT_VECTOR: u32 = 62
+pub const CLS_PERSISTENT_MAP: u32 = 63
+pub const CLS_PERSISTENT_SET: u32 = 64
+pub const CLS_CONS: u32 = 65
+
+// java.nio / java.util / java.util.concurrent.atomic / java.util.zip
+pub const CLS_BYTE_BUFFER: u32 = 66
+pub const CLS_FLOAT_BUFFER: u32 = 67
+pub const CLS_BYTE_ORDER: u32 = 68
+pub const CLS_ARRAY_DEQUE: u32 = 69
+pub const CLS_ARRAY_LIST: u32 = 70
+pub const CLS_HASH_MAP: u32 = 71
+pub const CLS_HASH_SET: u32 = 72
+pub const CLS_UUID: u32 = 73
+pub const CLS_ATOMIC_LONG: u32 = 74
+pub const CLS_ATOMIC_INTEGER: u32 = 75
+pub const CLS_ATOMIC_REFERENCE: u32 = 76
+pub const CLS_ATOMIC_BOOLEAN: u32 = 77
+pub const CLS_CRC32: u32 = 78
+pub const CLS_ADLER32: u32 = 79
+pub const CLS_PATTERN: u32 = 80
+
+// java.time / java.io / java.nio.file
+pub const CLS_DURATION: u32 = 81
+pub const CLS_INSTANT: u32 = 82
+pub const CLS_LOCAL_DATE: u32 = 83
+pub const CLS_LOCAL_TIME: u32 = 84
+pub const CLS_ZONE_ID: u32 = 85
+pub const CLS_FILE: u32 = 86
+pub const CLS_WRITER: u32 = 87
+pub const CLS_STRING_WRITER: u32 = 88
+pub const CLS_READER: u32 = 89
+pub const CLS_PATH: u32 = 90
+
+// Primitive and object array classes
+pub const CLS_LONG_ARRAY: u32 = 91
+pub const CLS_INT_ARRAY: u32 = 92
+pub const CLS_SHORT_ARRAY: u32 = 93
+pub const CLS_BYTE_ARRAY: u32 = 94
+pub const CLS_DOUBLE_ARRAY: u32 = 95
+pub const CLS_FLOAT_ARRAY: u32 = 96
+pub const CLS_CHAR_ARRAY: u32 = 97
+pub const CLS_BOOL_ARRAY: u32 = 98
+pub const CLS_OBJECT_ARRAY: u32 = 99
+pub const CLS_STRING_ARRAY: u32 = 100
+
+pub struct ClassDesc {
+    pub id: u32
+    pub name: str
+    pub simple_name: str
+    pub is_interface: bool
+    pub parents: Vec<u32>
+    pub ancestors: Vec<u32>
+}
+
+pub struct ClassRegistry {
+    pub classes: Vec<ClassDesc>
+    pub by_name: Map<str, u32>
+    pub aliases: Map<str, u32>
+}
+
+priv fn extract_simple_name(name: str) -> str {
+    let bytes = std.bytes.of_str(name)
+    let last_dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '.' {
+            last_dot = .Some(i)
+        }
+        i += 1
+    }
+    match last_dot {
+        .Some(pos) => {
+            if pos + 1 < name.len() {
+                let tail: view str = name[(pos + 1)..name.len()]
+                tail.to_owned()
+            } else {
+                name.clone()
+            }
+        }
+        .None => name.clone()
+    }
+}
+
+priv fn push_unique_u32(mut xs: Vec<u32>, v: u32) {
+    for item in xs {
+        if item == v {
+            return
+        }
+    }
+    xs.push(v)
+}
+
+pub fn find_class(reg: ClassRegistry, name: str) -> Option<u32> {
+    if reg.by_name.get_view(name) is .Some(id) {
+        return .Some(id.to_owned())
+    }
+    .None
+}
+
+pub fn register_class(mut reg: ClassRegistry, name: str, is_interface: bool, move parents: Vec<u32>) -> u32 {
+    if reg.by_name.get_view(name) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let id = reg.classes.len().to_u32()
+    assert id != jolt.vm.value.NO_ID
+    let ancestors: Vec<u32> = [id]
+    for pid in parents {
+        push_unique_u32(mut ancestors, pid)
+        let pu = pid.to_u64()
+        if pu < reg.classes.len() {
+            for anc in reg.classes[pu].ancestors {
+                push_unique_u32(mut ancestors, anc)
+            }
+        }
+    }
+    if id != CLS_OBJECT && !is_interface && reg.classes.len() > 0 {
+        push_unique_u32(mut ancestors, CLS_OBJECT)
+    }
+    let simple_name = extract_simple_name(name)
+    reg.classes.push(ClassDesc {
+        id
+        name: name.clone()
+        simple_name: move simple_name
+        is_interface
+        parents: move parents
+        ancestors: move ancestors
+    })
+    reg.by_name.insert(name.clone(), id)
+    id
+}
+
+priv fn reg_pre(mut reg: ClassRegistry, expected_id: u32, name: str, is_interface: bool, move parents: Vec<u32>) {
+    let id = register_class(mut reg, name, is_interface, move parents)
+    assert id == expected_id
+}
+
+priv fn add_alias(mut reg: ClassRegistry, alias: str, id: u32) {
+    reg.aliases.insert(alias.clone(), id)
+}
+
+pub fn ClassRegistry.new() -> ClassRegistry {
+    let reg = ClassRegistry {
+        classes: []
+        by_name: Map.new()
+        aliases: Map.new()
+    }
+
+    // Core java.lang & java.util interfaces/types
+    reg_pre(mut reg, CLS_OBJECT, "java.lang.Object", false, [])
+    reg_pre(mut reg, CLS_CLASS, "java.lang.Class", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_STRING, "java.lang.String", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_CHAR_SEQUENCE, "java.lang.CharSequence", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_COMPARABLE, "java.lang.Comparable", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_ITERABLE, "java.lang.Iterable", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_COLLECTION, "java.util.Collection", true, [CLS_ITERABLE])
+    reg_pre(mut reg, CLS_LIST, "java.util.List", true, [CLS_COLLECTION])
+    reg_pre(mut reg, CLS_MAP, "java.util.Map", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_SET, "java.util.Set", true, [CLS_COLLECTION])
+
+    // Patch String's implemented interfaces (CharSequence, Comparable)
+    push_unique_u32(mut reg.classes[CLS_STRING.to_u64()].parents, CLS_CHAR_SEQUENCE)
+    push_unique_u32(mut reg.classes[CLS_STRING.to_u64()].parents, CLS_COMPARABLE)
+    push_unique_u32(mut reg.classes[CLS_STRING.to_u64()].ancestors, CLS_CHAR_SEQUENCE)
+    push_unique_u32(mut reg.classes[CLS_STRING.to_u64()].ancestors, CLS_COMPARABLE)
+
+    reg_pre(mut reg, CLS_NUMBER, "java.lang.Number", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_LONG, "java.lang.Long", false, [CLS_NUMBER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_DOUBLE, "java.lang.Double", false, [CLS_NUMBER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_FLOAT, "java.lang.Float", false, [CLS_NUMBER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_INTEGER, "java.lang.Integer", false, [CLS_NUMBER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_SHORT, "java.lang.Short", false, [CLS_NUMBER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_BYTE, "java.lang.Byte", false, [CLS_NUMBER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_CHARACTER, "java.lang.Character", false, [CLS_OBJECT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_BOOLEAN, "java.lang.Boolean", false, [CLS_OBJECT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_BIG_INTEGER, "java.math.BigInteger", false, [CLS_NUMBER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_BIG_DECIMAL, "java.math.BigDecimal", false, [CLS_NUMBER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_MATH, "java.lang.Math", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_SYSTEM, "java.lang.System", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_THREAD, "java.lang.Thread", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_STRING_BUILDER, "java.lang.StringBuilder", false, [CLS_OBJECT, CLS_CHAR_SEQUENCE])
+    reg_pre(mut reg, CLS_STRING_BUFFER, "java.lang.StringBuffer", false, [CLS_OBJECT, CLS_CHAR_SEQUENCE])
+
+    // Throwable hierarchy
+    reg_pre(mut reg, CLS_THROWABLE, "java.lang.Throwable", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_ERROR, "java.lang.Error", false, [CLS_THROWABLE])
+    reg_pre(mut reg, CLS_ASSERTION_ERROR, "java.lang.AssertionError", false, [CLS_ERROR])
+    reg_pre(mut reg, CLS_EXCEPTION, "java.lang.Exception", false, [CLS_THROWABLE])
+    reg_pre(mut reg, CLS_RUNTIME_EXCEPTION, "java.lang.RuntimeException", false, [CLS_EXCEPTION])
+    reg_pre(mut reg, CLS_ILLEGAL_STATE_EXCEPTION, "java.lang.IllegalStateException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_ILLEGAL_ARGUMENT_EXCEPTION, "java.lang.IllegalArgumentException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_NUMBER_FORMAT_EXCEPTION, "java.lang.NumberFormatException", false, [CLS_ILLEGAL_ARGUMENT_EXCEPTION])
+    reg_pre(mut reg, CLS_CLASS_CAST_EXCEPTION, "java.lang.ClassCastException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_NULL_POINTER_EXCEPTION, "java.lang.NullPointerException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_ARITHMETIC_EXCEPTION, "java.lang.ArithmeticException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_INDEX_OUT_OF_BOUNDS_EXCEPTION, "java.lang.IndexOutOfBoundsException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "java.lang.ArrayIndexOutOfBoundsException", false, [CLS_INDEX_OUT_OF_BOUNDS_EXCEPTION])
+    reg_pre(mut reg, CLS_STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION, "java.lang.StringIndexOutOfBoundsException", false, [CLS_INDEX_OUT_OF_BOUNDS_EXCEPTION])
+    reg_pre(mut reg, CLS_UNSUPPORTED_OPERATION_EXCEPTION, "java.lang.UnsupportedOperationException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_ARRAY_STORE_EXCEPTION, "java.lang.ArrayStoreException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_ILLEGAL_ACCESS_EXCEPTION, "java.lang.IllegalAccessException", false, [CLS_EXCEPTION])
+    reg_pre(mut reg, CLS_IO_EXCEPTION, "java.io.IOException", false, [CLS_EXCEPTION])
+    reg_pre(mut reg, CLS_PARSE_EXCEPTION, "java.text.ParseException", false, [CLS_EXCEPTION])
+
+    // Clojure runtime interfaces & classes
+    reg_pre(mut reg, CLS_IFN, "clojure.lang.IFn", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_ISEQ, "clojure.lang.ISeq", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_IPERSISTENT_VECTOR, "clojure.lang.IPersistentVector", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_IPERSISTENT_MAP, "clojure.lang.IPersistentMap", true, [CLS_ITERABLE])
+    reg_pre(mut reg, CLS_IPERSISTENT_SET, "clojure.lang.IPersistentSet", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_IREDUCE_INIT, "clojure.lang.IReduceInit", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_IDEREF, "clojure.lang.IDeref", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_IATOM, "clojure.lang.IAtom", true, [CLS_IDEREF])
+    reg_pre(mut reg, CLS_IRECORD, "clojure.lang.IRecord", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_EXCEPTION_INFO, "clojure.lang.ExceptionInfo", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_KEYWORD, "clojure.lang.Keyword", false, [CLS_OBJECT, CLS_IFN, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_SYMBOL, "clojure.lang.Symbol", false, [CLS_OBJECT, CLS_IFN, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_VAR, "clojure.lang.Var", false, [CLS_OBJECT, CLS_IFN, CLS_IDEREF])
+    reg_pre(mut reg, CLS_CLJ_BIGINT, "clojure.lang.BigInt", false, [CLS_NUMBER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_RATIO, "clojure.lang.Ratio", false, [CLS_NUMBER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_ATOM, "clojure.lang.Atom", false, [CLS_OBJECT, CLS_IATOM, CLS_IDEREF])
+    reg_pre(mut reg, CLS_PERSISTENT_LIST, "clojure.lang.PersistentList", false, [CLS_OBJECT, CLS_ISEQ, CLS_LIST, CLS_IREDUCE_INIT])
+    reg_pre(mut reg, CLS_PERSISTENT_VECTOR, "clojure.lang.PersistentVector", false, [CLS_OBJECT, CLS_IPERSISTENT_VECTOR, CLS_IFN, CLS_LIST, CLS_IREDUCE_INIT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_PERSISTENT_MAP, "clojure.lang.PersistentHashMap", false, [CLS_OBJECT, CLS_IPERSISTENT_MAP, CLS_IFN, CLS_MAP, CLS_IREDUCE_INIT])
+    reg_pre(mut reg, CLS_PERSISTENT_SET, "clojure.lang.PersistentHashSet", false, [CLS_OBJECT, CLS_IPERSISTENT_SET, CLS_IFN, CLS_SET])
+    reg_pre(mut reg, CLS_CONS, "clojure.lang.Cons", false, [CLS_OBJECT, CLS_ISEQ, CLS_LIST])
+
+    // java.nio, java.util, atomic, zip, regex
+    reg_pre(mut reg, CLS_BYTE_BUFFER, "java.nio.ByteBuffer", false, [CLS_OBJECT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_FLOAT_BUFFER, "java.nio.FloatBuffer", false, [CLS_OBJECT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_BYTE_ORDER, "java.nio.ByteOrder", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_ARRAY_DEQUE, "java.util.ArrayDeque", false, [CLS_OBJECT, CLS_COLLECTION])
+    reg_pre(mut reg, CLS_ARRAY_LIST, "java.util.ArrayList", false, [CLS_OBJECT, CLS_LIST])
+    reg_pre(mut reg, CLS_HASH_MAP, "java.util.HashMap", false, [CLS_OBJECT, CLS_MAP])
+    reg_pre(mut reg, CLS_HASH_SET, "java.util.HashSet", false, [CLS_OBJECT, CLS_SET])
+    reg_pre(mut reg, CLS_UUID, "java.util.UUID", false, [CLS_OBJECT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_ATOMIC_LONG, "java.util.concurrent.atomic.AtomicLong", false, [CLS_NUMBER])
+    reg_pre(mut reg, CLS_ATOMIC_INTEGER, "java.util.concurrent.atomic.AtomicInteger", false, [CLS_NUMBER])
+    reg_pre(mut reg, CLS_ATOMIC_REFERENCE, "java.util.concurrent.atomic.AtomicReference", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_ATOMIC_BOOLEAN, "java.util.concurrent.atomic.AtomicBoolean", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_CRC32, "java.util.zip.CRC32", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_ADLER32, "java.util.zip.Adler32", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_PATTERN, "java.util.regex.Pattern", false, [CLS_OBJECT])
+
+    // java.time, java.io, java.nio.file
+    reg_pre(mut reg, CLS_DURATION, "java.time.Duration", false, [CLS_OBJECT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_INSTANT, "java.time.Instant", false, [CLS_OBJECT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_LOCAL_DATE, "java.time.LocalDate", false, [CLS_OBJECT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_LOCAL_TIME, "java.time.LocalTime", false, [CLS_OBJECT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_ZONE_ID, "java.time.ZoneId", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_FILE, "java.io.File", false, [CLS_OBJECT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_WRITER, "java.io.Writer", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_STRING_WRITER, "java.io.StringWriter", false, [CLS_WRITER])
+    reg_pre(mut reg, CLS_READER, "java.io.Reader", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_PATH, "java.nio.file.Path", true, [CLS_OBJECT, CLS_COMPARABLE, CLS_ITERABLE])
+
+    // Array classes (JVM descriptor names as canonical, plus source-style aliases)
+    reg_pre(mut reg, CLS_LONG_ARRAY, "[J", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_INT_ARRAY, "[I", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_SHORT_ARRAY, "[S", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_BYTE_ARRAY, "[B", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_DOUBLE_ARRAY, "[D", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_FLOAT_ARRAY, "[F", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_CHAR_ARRAY, "[C", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_BOOL_ARRAY, "[Z", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_OBJECT_ARRAY, "[Ljava.lang.Object;", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_STRING_ARRAY, "[Ljava.lang.String;", false, [CLS_OBJECT_ARRAY])
+
+    // Short / convenience aliases
+    add_alias(mut reg, "BigInteger", CLS_BIG_INTEGER)
+    add_alias(mut reg, "BigDecimal", CLS_BIG_DECIMAL)
+    add_alias(mut reg, "Collection", CLS_COLLECTION)
+    add_alias(mut reg, "List", CLS_LIST)
+    add_alias(mut reg, "Map", CLS_MAP)
+    add_alias(mut reg, "Set", CLS_SET)
+    add_alias(mut reg, "ExceptionInfo", CLS_EXCEPTION_INFO)
+    add_alias(mut reg, "IFn", CLS_IFN)
+    add_alias(mut reg, "ISeq", CLS_ISEQ)
+    add_alias(mut reg, "IPersistentVector", CLS_IPERSISTENT_VECTOR)
+    add_alias(mut reg, "IPersistentMap", CLS_IPERSISTENT_MAP)
+    add_alias(mut reg, "IPersistentSet", CLS_IPERSISTENT_SET)
+    add_alias(mut reg, "IReduceInit", CLS_IREDUCE_INIT)
+    add_alias(mut reg, "IDeref", CLS_IDEREF)
+    add_alias(mut reg, "IAtom", CLS_IATOM)
+    add_alias(mut reg, "IRecord", CLS_IRECORD)
+    add_alias(mut reg, "long[]", CLS_LONG_ARRAY)
+    add_alias(mut reg, "int[]", CLS_INT_ARRAY)
+    add_alias(mut reg, "short[]", CLS_SHORT_ARRAY)
+    add_alias(mut reg, "byte[]", CLS_BYTE_ARRAY)
+    add_alias(mut reg, "double[]", CLS_DOUBLE_ARRAY)
+    add_alias(mut reg, "float[]", CLS_FLOAT_ARRAY)
+    add_alias(mut reg, "char[]", CLS_CHAR_ARRAY)
+    add_alias(mut reg, "boolean[]", CLS_BOOL_ARRAY)
+    add_alias(mut reg, "Object[]", CLS_OBJECT_ARRAY)
+    add_alias(mut reg, "String[]", CLS_STRING_ARRAY)
+    add_alias(mut reg, "longs", CLS_LONG_ARRAY)
+    add_alias(mut reg, "ints", CLS_INT_ARRAY)
+    add_alias(mut reg, "shorts", CLS_SHORT_ARRAY)
+    add_alias(mut reg, "bytes", CLS_BYTE_ARRAY)
+    add_alias(mut reg, "doubles", CLS_DOUBLE_ARRAY)
+    add_alias(mut reg, "floats", CLS_FLOAT_ARRAY)
+    add_alias(mut reg, "chars", CLS_CHAR_ARRAY)
+    add_alias(mut reg, "booleans", CLS_BOOL_ARRAY)
+    add_alias(mut reg, "objects", CLS_OBJECT_ARRAY)
+
+    move reg
+}
+
+pub fn resolve_class_name(reg: ClassRegistry, name: str) -> Option<u32> {
+    if reg.by_name.get_view(name) is .Some(id) {
+        return .Some(id.to_owned())
+    }
+    if reg.aliases.get_view(name) is .Some(id) {
+        return .Some(id.to_owned())
+    }
+    let jl = "java.lang.$name"
+    if reg.by_name.get_view(jl) is .Some(id) {
+        return .Some(id.to_owned())
+    }
+    let cl = "clojure.lang.$name"
+    if reg.by_name.get_view(cl) is .Some(id) {
+        return .Some(id.to_owned())
+    }
+    .None
+}
+
+pub fn class_name_by_id(reg: ClassRegistry, id: u32) -> Option<str> {
+    let u = id.to_u64()
+    if u < reg.classes.len() {
+        .Some(reg.classes[u].name.clone())
+    } else {
+        .None
+    }
+}
+
+pub fn is_assignable_from(reg: ClassRegistry, sub: u32, super_id: u32) -> bool {
+    if sub == jolt.vm.value.NO_ID || super_id == jolt.vm.value.NO_ID {
+        return false
+    }
+    if sub == super_id {
+        return true
+    }
+    let su = sub.to_u64()
+    if su >= reg.classes.len() {
+        return false
+    }
+    for anc in reg.classes[su].ancestors {
+        if anc == super_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn class_of_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
+    if v.is_nil() {
+        return jolt.vm.value.NO_ID
+    }
+    if v.is_inline_double() {
+        return CLS_DOUBLE
+    }
+    if v.is_fixnum() {
+        return CLS_LONG
+    }
+    if v.is_bool() {
+        return CLS_BOOLEAN
+    }
+    if v.is_char() {
+        return CLS_CHARACTER
+    }
+    if v.is_float32() {
+        return CLS_FLOAT
+    }
+    if v.is_string() {
+        return CLS_STRING
+    }
+    if v.is_keyword() {
+        return CLS_KEYWORD
+    }
+    if v.is_sym_spelling() {
+        return CLS_SYMBOL
+    }
+    if v.is_class() {
+        return CLS_CLASS
+    }
+    if v.is_var() {
+        return CLS_VAR
+    }
+    if v.is_host_fn() {
+        return CLS_IFN
+    }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive {
+            return CLS_OBJECT
+        }
+        return match heap.objs[u].obj {
+            .Long64(_) => CLS_LONG
+            .RawDouble { .. } => CLS_DOUBLE
+            .BigInt(_) => CLS_CLJ_BIGINT
+            .Ratio { .. } => CLS_RATIO
+            .BigDecimal { .. } => CLS_BIG_DECIMAL
+            .Symbol { .. } => CLS_SYMBOL
+            .EmptyList { .. } | .List { .. } => CLS_PERSISTENT_LIST
+            .Cons { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => CLS_CONS
+            .Vector { .. } | .SubVec { .. } => CLS_PERSISTENT_VECTOR
+            .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => CLS_PERSISTENT_MAP
+            .HashSet { .. } | .SortedSet { .. } => CLS_PERSISTENT_SET
+            .Closure { .. } => CLS_IFN
+            .Atom { .. } => CLS_ATOM
+            .Volatile { .. } | .Delay { .. } | .Promise { .. } => CLS_IDEREF
+            .RecordInstance { type_id, .. } => if type_id != jolt.vm.value.NO_ID { type_id } else { CLS_IRECORD }
+            .DeftypeInstance { type_id, .. } => if type_id != jolt.vm.value.NO_ID { type_id } else { CLS_OBJECT }
+            .Throwable { class_id, .. } => class_id
+            .JvmObj { class_id, .. } => class_id
+            .RegexObj { .. } => CLS_PATTERN
+            _ => CLS_OBJECT
+        }
+    }
+    CLS_OBJECT
+}
+
+pub fn is_instance(heap: jolt.vm.heap.Heap, reg: ClassRegistry, v: jolt.vm.value.JVal, class_id: u32) -> bool {
+    if v.is_nil() {
+        return false
+    }
+    let sub = class_of_val(heap, v)
+    is_assignable_from(reg, sub, class_id)
+}

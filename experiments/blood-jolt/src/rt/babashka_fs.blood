@@ -1,0 +1,406 @@
+namespace jolt.rt.babashka_fs
+
+// Pure path manipulation and Fs-effectful filesystem queries matching
+// babashka.fs semantics for Blood Jolt.
+//
+// Pure path functions require 0 effects; filesystem queries are guarded by
+// `needs { std.sys.Fs }`.
+
+priv fn strip_trailing_slashes(p: str) -> str {
+    let bytes = std.bytes.of_str(p)
+    let end = bytes.len()
+    while end > 1 && bytes[end - 1] == '/' {
+        end -= 1
+    }
+    if end == bytes.len() {
+        p.clone()
+    } else {
+        let v: view str = p[0..end]
+        v.to_owned()
+    }
+}
+
+priv fn last_slash_idx(s: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn last_dot_idx(s: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == '.' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Pure path operations (0 needs)
+// ============================================================================
+
+pub fn is_absolute(p: str) -> bool {
+    p.starts_with("/")
+}
+
+pub fn is_relative(p: str) -> bool {
+    !is_absolute(p)
+}
+
+pub fn file_name(p: str) -> Option<str> {
+    if p.is_empty() {
+        return .Some("")
+    }
+    let clean = strip_trailing_slashes(p)
+    if clean == "/" {
+        return .None
+    }
+    match last_slash_idx(clean) {
+        .Some(idx) => {
+            let tail: view str = clean[(idx + 1)..clean.len()]
+            .Some(tail.to_owned())
+        }
+        .None => .Some(move clean)
+    }
+}
+
+pub fn parent(p: str) -> Option<str> {
+    if p.is_empty() {
+        return .None
+    }
+    let clean = strip_trailing_slashes(p)
+    if clean == "/" {
+        return .None
+    }
+    match last_slash_idx(clean) {
+        .Some(0) => .Some("/")
+        .Some(idx) => {
+            let head: view str = clean[0..idx]
+            .Some(strip_trailing_slashes(head.to_owned()))
+        }
+        .None => .None
+    }
+}
+
+pub fn split_ext(p: str) -> (str, Option<str>) {
+    let .Some(fname) = file_name(p) else {
+        return (p.clone(), .None)
+    }
+    match last_dot_idx(fname) {
+        .Some(dot) => {
+            if dot == 0 {
+                // Hidden file like ".bashrc" has no extension.
+                return (p.clone(), .None)
+            }
+            let ext_v: view str = fname[(dot + 1)..fname.len()]
+            let ext_len = fname.len() - dot
+            let clean = strip_trailing_slashes(p)
+            let stem_end = clean.len() - ext_len
+            let stem_v: view str = clean[0..stem_end]
+            (stem_v.to_owned(), .Some(ext_v.to_owned()))
+        }
+        .None => (p.clone(), .None)
+    }
+}
+
+pub fn extension(p: str) -> Option<str> {
+    let (_, ext) = split_ext(p)
+    move ext
+}
+
+pub fn strip_ext(p: str) -> str {
+    let (stem, _) = split_ext(p)
+    move stem
+}
+
+pub fn strip_ext_with(p: str, ext: Option<str>) -> str {
+    match ext {
+        .None => strip_ext(p)
+        .Some(e) => {
+            let suffix = if e.starts_with(".") { e.clone() } else { ".$e" }
+            if p.ends_with(suffix) && p.len() > suffix.len() {
+                let end = p.len() - suffix.len()
+                let head: view str = p[0..end]
+                head.to_owned()
+            } else {
+                p.clone()
+            }
+        }
+    }
+}
+
+pub fn normalize(p: str) -> str {
+    if p.is_empty() {
+        return ""
+    }
+    let abs = is_absolute(p)
+    let raw_parts = p.split("/")
+    let stack: Vec<str> = []
+    for seg in raw_parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1] != ".." {
+                let new_len = stack.len() - 1
+                stack.truncate(new_len)
+            } else if !abs {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    if abs {
+        if stack.is_empty() {
+            return "/"
+        }
+        let out = ""
+        for seg in stack {
+            out.push("/")
+            out.push(seg)
+        }
+        move out
+    } else {
+        if stack.is_empty() {
+            return ""
+        }
+        std.text.join(stack, "/")
+    }
+}
+
+pub fn join(base: str, child: str) -> str {
+    if child.is_empty() {
+        return base.clone()
+    }
+    if is_absolute(child) || base.is_empty() {
+        return child.clone()
+    }
+    let clean_base = strip_trailing_slashes(base)
+    if clean_base == "/" {
+        "/$child"
+    } else {
+        "$clean_base/$child"
+    }
+}
+
+pub fn path(parts: [str]) -> str {
+    if parts.is_empty() {
+        return ""
+    }
+    let acc = parts[0].clone()
+    let i: u64 = 1
+    while i < parts.len() {
+        acc = join(acc, parts[i])
+        i += 1
+    }
+    move acc
+}
+
+pub fn components(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.is_empty() {
+        out.push("")
+        return move out
+    }
+    if is_absolute(p) {
+        out.push("/")
+    }
+    let parts = p.split("/")
+    for seg in parts {
+        if !seg.is_empty() {
+            out.push(seg.clone())
+        }
+    }
+    move out
+}
+
+// ============================================================================
+// Filesystem queries (guarded with `needs { std.sys.Fs }`)
+// ============================================================================
+
+pub fn exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_directory(p: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(p)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_regular_file(p: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(p)?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn cwd() -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        let p = std.sys.Fs.resolve(".")?
+        .Ok(move p)
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to resolve cwd")
+    }
+}
+
+pub fn canonicalize(p: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        let res = std.sys.Fs.resolve(p)?
+        .Ok(move res)
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to canonicalize path")
+    }
+}
+
+// ============================================================================
+// JVal dispatch helpers for babashka.fs namespace
+// ============================================================================
+
+priv fn jval_to_path_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<str, str> {
+    if v.is_string() {
+        return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
+    }
+    .Err("IllegalArgumentException: expected path string")
+}
+
+pub fn dispatch_fs_pure(mut heap: jolt.vm.heap.Heap, op: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if op == "file-name" {
+        if args.len() != 1 { return .Err("ArityException: file-name expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        return match file_name(p) {
+            .Some(s) => .Ok(jolt.vm.heap.alloc_string(mut heap, s))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if op == "parent" {
+        if args.len() != 1 { return .Err("ArityException: parent expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        return match parent(p) {
+            .Some(s) => .Ok(jolt.vm.heap.alloc_string(mut heap, s))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if op == "extension" {
+        if args.len() != 1 { return .Err("ArityException: extension expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        return match extension(p) {
+            .Some(s) => .Ok(jolt.vm.heap.alloc_string(mut heap, s))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if op == "strip-ext" {
+        if args.len() == 1 {
+            let p = jval_to_path_str(heap, args[0])?
+            return .Ok(jolt.vm.heap.alloc_string(mut heap, strip_ext(p)))
+        }
+        if args.len() == 2 {
+            let p = jval_to_path_str(heap, args[0])?
+            let ext_opt: Option<str> = if args[1].is_nil() {
+                .None
+            } else {
+                .Some(jval_to_path_str(heap, args[1])?)
+            }
+            return .Ok(jolt.vm.heap.alloc_string(mut heap, strip_ext_with(p, ext_opt)))
+        }
+        return .Err("ArityException: strip-ext expects 1 or 2 args")
+    }
+    if op == "split-ext" {
+        if args.len() != 1 { return .Err("ArityException: split-ext expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        let (stem, ext) = split_ext(p)
+        let stem_v = jolt.vm.heap.alloc_string(mut heap, stem)
+        let ext_v = match ext {
+            .Some(e) => jolt.vm.heap.alloc_string(mut heap, e)
+            .None => jolt.vm.value.JVal.nil()
+        }
+        let items: Vec<jolt.vm.value.JVal> = [stem_v, ext_v]
+        return .Ok(jolt.vm.ops.vec_from_slice(mut heap, items))
+    }
+    if op == "normalize" {
+        if args.len() != 1 { return .Err("ArityException: normalize expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, normalize(p)))
+    }
+    if op == "path" {
+        let parts: Vec<str> = []
+        for a in args {
+            parts.push(jval_to_path_str(heap, a)?)
+        }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, path(parts)))
+    }
+    if op == "join" {
+        if args.len() != 2 { return .Err("ArityException: join expects 2 args") }
+        let a = jval_to_path_str(heap, args[0])?
+        let b = jval_to_path_str(heap, args[1])?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, join(a, b)))
+    }
+    if op == "components" {
+        if args.len() != 1 { return .Err("ArityException: components expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        let cs = components(p)
+        let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cs.len())
+        for c in cs {
+            vals.push(jolt.vm.heap.alloc_string(mut heap, c))
+        }
+        return .Ok(jolt.vm.ops.vec_from_slice(mut heap, vals))
+    }
+    if op == "absolute?" {
+        if args.len() != 1 { return .Err("ArityException: absolute? expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(is_absolute(p)))
+    }
+    if op == "relative?" {
+        if args.len() != 1 { return .Err("ArityException: relative? expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(is_relative(p)))
+    }
+    .Err("UnsupportedOperationException: unknown babashka.fs op '$op'")
+}
+
+pub fn dispatch_fs(mut heap: jolt.vm.heap.Heap, op: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+    if op == "exists?" {
+        if args.len() != 1 { return .Err("ArityException: exists? expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(exists(p)))
+    }
+    if op == "directory?" {
+        if args.len() != 1 { return .Err("ArityException: directory? expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(is_directory(p)))
+    }
+    if op == "regular-file?" {
+        if args.len() != 1 { return .Err("ArityException: regular-file? expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(is_regular_file(p)))
+    }
+    if op == "cwd" {
+        if !args.is_empty() { return .Err("ArityException: cwd expects 0 args") }
+        let d = cwd()?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, d))
+    }
+    if op == "canonicalize" {
+        if args.len() != 1 { return .Err("ArityException: canonicalize expects 1 arg") }
+        let p = jval_to_path_str(heap, args[0])?
+        let res = canonicalize(p)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, res))
+    }
+    dispatch_fs_pure(mut heap, op, args)
+}
