@@ -2004,19 +2004,22 @@ pub fn dispatch_throwable_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt
     if method == "getCause" && args.is_empty() { return .Ok(cause) }
     if method == "getData" && args.is_empty() { return .Ok(data) }
     if method == "getInput" && args.is_empty() {
-        return match store.uri_syntax_map.get_view(oid) {
+        let skey = jolt.rt.jvm_nio_util.obj_gen_key(oid, heap.objs[u].gen)
+        return match store.uri_syntax_map.get_view(skey) {
             .Some(u) => .Ok(jolt.vm.heap.alloc_string(mut heap, u.input.clone()))
             .None => .Ok(jolt.vm.value.JVal.nil())
         }
     }
     if method == "getReason" && args.is_empty() {
-        return match store.uri_syntax_map.get_view(oid) {
+        let skey = jolt.rt.jvm_nio_util.obj_gen_key(oid, heap.objs[u].gen)
+        return match store.uri_syntax_map.get_view(skey) {
             .Some(u) => .Ok(jolt.vm.heap.alloc_string(mut heap, u.reason.clone()))
             .None => .Ok(message)
         }
     }
     if method == "getIndex" && args.is_empty() {
-        return match store.uri_syntax_map.get_view(oid) {
+        let skey = jolt.rt.jvm_nio_util.obj_gen_key(oid, heap.objs[u].gen)
+        return match store.uri_syntax_map.get_view(skey) {
             .Some(u) => .Ok(jolt.vm.value.JVal.fixnum(u.index.to_i64()))
             .None => .Ok(jolt.vm.value.JVal.fixnum(-1))
         }

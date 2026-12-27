@@ -752,7 +752,7 @@ pub struct JvmStore {
     pub ref_queues: Vec<RefQueueData>
     pub weak_refs: Vec<WeakRefData>
     pub cleanables: Vec<CleanableData>
-    pub uri_syntax_map: Map<u32, UriSyntaxExcData>
+    pub uri_syntax_map: Map<u64, UriSyntaxExcData>
     pub pending_uri_syntax: Option<UriSyntaxExcData>
     pub gc_count: u64
     pub max_mem_bytes: u64
@@ -1445,6 +1445,28 @@ pub fn gc_sweep_jvm_store(heap: jolt.vm.heap.Heap, mut store: JvmStore) {
         store.suppressed_map = move kept_sup
     }
 
+    // 1b. Prune uri_syntax_map entries whose (ObjId, gen) Throwable is no longer live.
+    if store.uri_syntax_map.len() > 0 {
+        let kept_us: Map<u64, UriSyntaxExcData> = Map.new()
+        let uks = store.uri_syntax_map.keys_view()
+        let keep_us: Vec<u64> = []
+        for i in 0..uks.len() {
+            let k = uks[i]
+            let oid = (k >> 32u64).to_u32()
+            let gen = (k & 0xffff_ffffu64).to_u32()
+            let ou = oid.to_u64()
+            if ou < heap.objs.len() && heap.objs[ou].alive && heap.objs[ou].gen == gen {
+                keep_us.push(k)
+            }
+        }
+        for k in keep_us {
+            if store.uri_syntax_map.remove(k) is .Some(v) {
+                kept_us.insert(k, move v)
+            }
+        }
+        store.uri_syntax_map = move kept_us
+    }
+
     // 2. Collect live JvmObj pool indices.
     let live_ba: Vec<bool> = Vec.with_capacity(store.byte_arrays.len())
     for _ in 0..store.byte_arrays.len() { live_ba.push(false) }
@@ -1725,6 +1747,124 @@ pub fn gc_sweep_jvm_store(heap: jolt.vm.heap.Heap, mut store: JvmStore) {
 // JVM Object.hashCode & Object.equals helpers (consistent with ops.jvm_equals)
 // ============================================================================
 
+priv fn uri_normalize_pct_hex_upper(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len() {
+            out.push('%')
+            let h1 = bytes[i + 1]
+            let h2 = bytes[i + 2]
+            out.push(if h1 >= 'a' && h1 <= 'f' { h1 - 32u8 } else { h1 })
+            out.push(if h2 >= 'a' && h2 <= 'f' { h2 - 32u8 } else { h2 })
+            i += 3
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn uri_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        out.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+@overflow(wrap)
+priv fn uri_hash_combine(h: i32, v: i32) -> i32 {
+    h * 31i32 + v
+}
+
+pub fn uri_data_equals(a: UriData, b: UriData) -> bool {
+    let sa = match a.scheme { .Some(s) => uri_lower_ascii(s), .None => "" }
+    let sb = match b.scheme { .Some(s) => uri_lower_ascii(s), .None => "" }
+    if sa != sb || a.opaque != b.opaque { return false }
+    if a.opaque {
+        let fa_eq = match (a.fragment, b.fragment) {
+            (.Some(fa), .Some(fb)) => uri_normalize_pct_hex_upper(fa) == uri_normalize_pct_hex_upper(fb)
+            (.None, .None) => true
+            _ => false
+        }
+        return fa_eq && uri_normalize_pct_hex_upper(a.ssp) == uri_normalize_pct_hex_upper(b.ssp)
+    }
+    let auth_ok = match (a.host, b.host) {
+        (.Some(ha), .Some(hb)) => {
+            let ui_eq = match (a.user_info, b.user_info) {
+                (.Some(ua), .Some(ub)) => uri_normalize_pct_hex_upper(ua) == uri_normalize_pct_hex_upper(ub)
+                (.None, .None) => true
+                _ => false
+            }
+            ui_eq && uri_lower_ascii(ha) == uri_lower_ascii(hb) && a.port == b.port
+        }
+        (.None, .None) => {
+            match (a.authority, b.authority) {
+                (.Some(aa), .Some(ab)) => uri_normalize_pct_hex_upper(aa) == uri_normalize_pct_hex_upper(ab)
+                (.None, .None) => true
+                _ => false
+            }
+        }
+        _ => false
+    }
+    if !auth_ok { return false }
+    if uri_normalize_pct_hex_upper(a.path) != uri_normalize_pct_hex_upper(b.path) { return false }
+    let q_eq = match (a.query, b.query) {
+        (.Some(qa), .Some(qb)) => uri_normalize_pct_hex_upper(qa) == uri_normalize_pct_hex_upper(qb)
+        (.None, .None) => true
+        _ => false
+    }
+    if !q_eq { return false }
+    match (a.fragment, b.fragment) {
+        (.Some(fa), .Some(fb)) => uri_normalize_pct_hex_upper(fa) == uri_normalize_pct_hex_upper(fb)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+pub fn uri_data_hash_code(d: UriData) -> i32 {
+    let s = match d.scheme { .Some(sc) => uri_lower_ascii(sc), .None => "" }
+    let h = jolt.vm.intern.hash_utf8_as_utf16_java(s)
+    if d.opaque {
+        h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(uri_normalize_pct_hex_upper(d.ssp)))
+    } else {
+        match d.host {
+            .Some(hv) => {
+                h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(uri_lower_ascii(hv)))
+                h = uri_hash_combine(h, d.port)
+                if d.user_info is .Some(ui) {
+                    h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(uri_normalize_pct_hex_upper(ui)))
+                }
+            }
+            .None => {
+                if d.authority is .Some(av) {
+                    h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(uri_normalize_pct_hex_upper(av)))
+                }
+            }
+        }
+        h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(uri_normalize_pct_hex_upper(d.path)))
+        match d.query {
+            .Some(qv) => {
+                h = uri_hash_combine(h, 17i32)
+                h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(uri_normalize_pct_hex_upper(qv)))
+            }
+            .None => {}
+        }
+    }
+    match d.fragment {
+        .Some(fv) => {
+            h = uri_hash_combine(h, 23i32)
+            h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(uri_normalize_pct_hex_upper(fv)))
+        }
+        .None => {}
+    }
+    h
+}
+
 @overflow(wrap)
 pub fn jvm_hash_code(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> i32 {
     if v.is_nil() {
@@ -1783,6 +1923,17 @@ pub fn jvm_hash_code(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.
             let sh = ((su ^ (su >> 32u64)) & 0xffff_ffffu64).to_u32()
             return (sh + (51u32 * ins.nano.to_u32())).to_i32()
         }
+        if kind == JVM_KIND_URI && pidx.to_u64() < store.uris.len() {
+            return uri_data_hash_code(store.uris[pidx.to_u64()])
+        }
+        if kind == JVM_KIND_FILE && pidx.to_u64() < store.files.len() {
+            return jolt.vm.intern.hash_utf8_as_utf16_java(store.files[pidx.to_u64()]) ^ 1234321i32
+        }
+        if kind == JVM_KIND_PATH && pidx.to_u64() < store.paths.len() {
+            let h = jolt.vm.intern.hash_utf8_as_utf16_java(store.paths[pidx.to_u64()])
+            let fs_tag = match store.path_fs_ids.lookup(pidx) { .Some(fid) => fid.to_i32(), .None => 0i32 }
+            return uri_hash_combine(h, fs_tag)
+        }
     }
     jolt.vm.ops.hasheq_ro(heap, v)
 }
@@ -1815,6 +1966,31 @@ pub fn jvm_obj_equals(heap: jolt.vm.heap.Heap, store: JvmStore, a: jolt.vm.value
                     let ia = store.instants[pa.to_u64()]
                     let ib = store.instants[pb.to_u64()]
                     return ia.epoch_sec == ib.epoch_sec && ia.nano == ib.nano
+                }
+            }
+            return false
+        }
+        if ka == JVM_KIND_URI && pa.to_u64() < store.uris.len() {
+            if get_jvm_obj(heap, b) is .Some((_, kb, pb)) {
+                if kb == JVM_KIND_URI && pb.to_u64() < store.uris.len() {
+                    return uri_data_equals(store.uris[pa.to_u64()], store.uris[pb.to_u64()])
+                }
+            }
+            return false
+        }
+        if ka == JVM_KIND_FILE && pa.to_u64() < store.files.len() {
+            if get_jvm_obj(heap, b) is .Some((_, kb, pb)) {
+                if kb == JVM_KIND_FILE && pb.to_u64() < store.files.len() {
+                    return store.files[pa.to_u64()] == store.files[pb.to_u64()]
+                }
+            }
+            return false
+        }
+        if ka == JVM_KIND_PATH && pa.to_u64() < store.paths.len() {
+            if get_jvm_obj(heap, b) is .Some((_, kb, pb)) {
+                if kb == JVM_KIND_PATH && pb.to_u64() < store.paths.len() {
+                    return store.path_fs_ids.lookup(pa) == store.path_fs_ids.lookup(pb)
+                        && store.paths[pa.to_u64()] == store.paths[pb.to_u64()]
                 }
             }
             return false

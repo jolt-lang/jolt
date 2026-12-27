@@ -3657,6 +3657,15 @@ priv fn fast_is_deftype(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool 
     u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .DeftypeInstance { .. })
 }
 
+priv fn both_jvm_objs(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
+    if !a.is_obj() || !b.is_obj() { return false }
+    let lu = a.as_obj_id().to_u64()
+    let ru = b.as_obj_id().to_u64()
+    if lu >= heap.objs.len() || ru >= heap.objs.len() { return false }
+    if !heap.objs[lu].alive || !heap.objs[ru].alive { return false }
+    (heap.objs[lu].obj is .JvmObj { .. }) && (heap.objs[ru].obj is .JvmObj { .. })
+}
+
 priv fn fast_eval_small(
     mut vm: Vm,
     hid: u32,
@@ -4268,6 +4277,7 @@ priv fn fast_eval_small(
         HFN_CORE_EQ => {
             if argc < 2u64 { return .Some(.Ok(b_t)) }
             if argc >= 2u64 {
+                if both_jvm_objs(vm.heap, a0, a1) { return .None }
                 match eval_equiv_lazy(mut vm, a0, a1) {
                     .True => ()
                     .False => return .Some(.Ok(b_f))
@@ -4275,6 +4285,7 @@ priv fn fast_eval_small(
                 }
             }
             if argc >= 3u64 {
+                if both_jvm_objs(vm.heap, a1, a2) { return .None }
                 match eval_equiv_lazy(mut vm, a1, a2) {
                     .True => ()
                     .False => return .Some(.Ok(b_f))
@@ -4282,6 +4293,7 @@ priv fn fast_eval_small(
                 }
             }
             if argc >= 4u64 {
+                if both_jvm_objs(vm.heap, a2, a3) { return .None }
                 match eval_equiv_lazy(mut vm, a2, a3) {
                     .True => ()
                     .False => return .Some(.Ok(b_f))
@@ -4293,6 +4305,7 @@ priv fn fast_eval_small(
         HFN_CORE_NOT_EQ => {
             if argc < 2u64 { return .Some(.Ok(b_f)) }
             if argc >= 2u64 {
+                if both_jvm_objs(vm.heap, a0, a1) { return .None }
                 match eval_equiv_lazy(mut vm, a0, a1) {
                     .True => ()
                     .False => return .Some(.Ok(b_t))
@@ -4300,6 +4313,7 @@ priv fn fast_eval_small(
                 }
             }
             if argc >= 3u64 {
+                if both_jvm_objs(vm.heap, a1, a2) { return .None }
                 match eval_equiv_lazy(mut vm, a1, a2) {
                     .True => ()
                     .False => return .Some(.Ok(b_t))
@@ -4307,6 +4321,7 @@ priv fn fast_eval_small(
                 }
             }
             if argc >= 4u64 {
+                if both_jvm_objs(vm.heap, a2, a3) { return .None }
                 match eval_equiv_lazy(mut vm, a2, a3) {
                     .True => ()
                     .False => return .Some(.Ok(b_t))
@@ -4437,6 +4452,14 @@ priv fn fast_eval_small(
         }
         HFN_CORE_HASH => {
             if argc != 1u64 { return .None }
+            if a0.is_obj() {
+                let u = a0.as_obj_id().to_u64()
+                if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                    if vm.heap.objs[u].obj is .JvmObj { .. } {
+                        return .None
+                    }
+                }
+            }
             .Some(.Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.hasheq(mut vm.heap, a0).to_i64())))
         }
         HFN_CORE_COMPARE => {
@@ -4663,6 +4686,12 @@ priv fn invoke_fast_builtin_regs(
                 2u64 => [(a0, a1)]
                 3u64 => [(a0, a1), (a1, a2)]
                 _ => [(a0, a1), (a1, a2), (a2, a3)]
+            }
+            let any_jvm = for p in pairs {
+                if both_jvm_objs(vm.heap, p.0, p.1) { break true }
+            } else { false }
+            if any_jvm {
+                return make_external_host_regs(vm.fibers[su].regs, arg_base, argc, host_fn_id, ret_reg, is_tail)
             }
             for p in pairs {
                 match eval_equiv_lazy(mut vm, p.0, p.1) {
@@ -5765,7 +5794,7 @@ priv fn streaming_hfn_is_supported(hid: u32) -> bool {
     match hid {
         HFN_CORE_ADD | HFN_CORE_SUB | HFN_CORE_MUL | HFN_CORE_MAX | HFN_CORE_MIN
         | HFN_CORE_LT | HFN_CORE_LE | HFN_CORE_GT | HFN_CORE_GE
-        | HFN_CORE_EQ | HFN_CORE_NOT_EQ | HFN_CORE_NUM_EQ
+        | HFN_CORE_NUM_EQ
         | HFN_CORE_BIT_AND | HFN_CORE_BIT_OR | HFN_CORE_BIT_XOR => true
         _ => false
     }
@@ -6747,6 +6776,11 @@ priv fn exec_inner_op(
             if lhs.word == rhs.word && !lhs.is_inline_double() && !lhs.is_float32() && !lhs.is_obj() {
                 vm.fibers[su].regs[au] = jolt.vm.value.JVal.true_val()
                 return .Continue
+            }
+            if both_jvm_objs(vm.heap, lhs, rhs) {
+                if vm.host_fn_by_name.get_view("clojure.core/=") is .Some(eq_hid) {
+                    return make_external_host_slice([lhs, rhs], eq_hid.to_owned(), a.to_u16(), false)
+                }
             }
             match eval_equiv_lazy(mut vm, lhs, rhs) {
                 .True => {

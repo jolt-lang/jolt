@@ -373,7 +373,9 @@ priv fn err_from_str_rt(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, msg: str) 
     let pending = std.mem.replace(mut rt.jvm.pending_uri_syntax, .None)
     if pending is .Some(ud) {
         if exc.is_obj() && jolt.vm.eval.throwable_class_id(vm.heap, exc) == jolt.vm.var_ns.CLASS_URI_SYNTAX {
-            rt.jvm.uri_syntax_map.insert(exc.as_obj_id(), move ud)
+            let oid = exc.as_obj_id()
+            let skey = jolt.rt.jvm_nio_util.obj_gen_key(oid, vm.heap.objs[oid.to_u64()].gen)
+            rt.jvm.uri_syntax_map.insert(skey, move ud)
         }
     }
     exc
@@ -1185,6 +1187,11 @@ priv fn equiv_with_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, a: jolt.vm
         let (f2, s2) = match vm.heap.objs[b.as_obj_id().to_u64()].obj { .DeftypeInstance { fields, .. } => (fields[0], fields[1]), _ => (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil()) }
         if s1.word != s2.word { return .Ok(false) }
         return equiv_with_host(mut vm, mut rt, f1, f2)
+    }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, a).is_some()
+        && jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, b).is_some()
+    {
+        return .Ok(jolt.rt.jvm_nio_util.jvm_obj_equals(vm.heap, rt.jvm, a, b))
     }
     let guard: u64 = 0
     while guard < 1_000_000 {
@@ -5956,7 +5963,12 @@ priv fn dispatch_clojure_core(
         return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.identical(args[0], args[1])))
     }
     if name == "not" { return .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && jolt.vm.value.is_falsy(args[0]))) }
-    if name == "hash" { return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.hasheq(mut vm.heap, args[0]).to_i64())) }
+    if name == "hash" {
+        if !args.is_empty() && jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]).is_some() {
+            return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.jvm_hash_code(vm.heap, rt.jvm, args[0]).to_i64()))
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.hasheq(mut vm.heap, args[0]).to_i64()))
+    }
 
     // --- Predicates ---
     if name == "nil?" { return .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && args[0].is_nil())) }

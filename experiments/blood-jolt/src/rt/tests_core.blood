@@ -2650,3 +2650,46 @@ test "jolt_rt_reg4h_uri_syntax_and_nfc_e2e" {
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_rt_reg4i_uri_clj_eq_hashmap_and_port_idx_e2e" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    let e2e_src = """
+    (let [u1A (java.net.URI. "http://1A/x")
+          u1a (java.net.URI. "http://1a/x")
+          ua1 (java.net.URI. "http://a:bad/x")
+          ua2 (java.net.URI. "http://a:bad/x")
+          ub  (java.net.URI. "http://b:bad/x")
+          uA  (java.net.URI. "http://A:bad/x")
+          u_big (java.net.URI. "http://4294967296.com/x")
+          hm (java.util.HashMap.)]
+      (.put hm u1A :one)
+      (.put hm ua1 :abad)
+      (.put hm ub :bbad)
+      [(= u1A u1a)
+       (.equals u1A u1a)
+       (= (hash u1A) (hash u1a))
+       (= (.hashCode u1A) (.hashCode u1a))
+       (= ua1 ua2)
+       (= ua1 ub)
+       (= ua1 uA)
+       (.get hm u1a)
+       (.get hm ua2)
+       (.get hm ub)
+       (.get hm uA)
+       (.getHost u_big)
+       (try (java.net.URI. "http://[::1]:80x/x")
+         (catch java.net.URISyntaxException e [(.getReason e) (.getIndex e)]))
+       (let [url (.toURL (java.net.URI. "http://[::1]:8080?x=1"))]
+         [(.getHost url) (.getPort url) (.getPath url) (.getQuery url)])])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, e2e_src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [res]),
+        "[true true true true true false false :one :abad :bbad nil \"4294967296.com\" [\"Illegal character in port number\" 15] [\"[::1]\" 8080 \"\" \"x=1\"]]"
+    )
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}

@@ -2609,7 +2609,7 @@ priv fn quote_authority_preserving_ipv6(auth: str) -> str {
 }
 
 priv fn quote_ssp_preserving_ipv6(ssp: str) -> str {
-    if ssp.starts_with("//") {
+    if ssp.starts_with("//[") {
         let bs = std.bytes.of_str(ssp)
         let auth_end = bs.len()
         let i: u64 = 2
@@ -2620,37 +2620,69 @@ priv fn quote_ssp_preserving_ipv6(ssp: str) -> str {
             }
             i += 1
         }
-        let at_opt: Option<u64> = .None
-        let j: u64 = 2
-        while j < auth_end {
-            if bs[j] == '@' { at_opt = .Some(j); break }
-            j += 1
-        }
-        if at_opt is .Some(ai) {
-            if ai + 1 < auth_end && bs[ai + 1] == '[' {
-                if find_char(ssp, ']', ai + 2) is .Some(end) {
-                    if end < auth_end {
-                        let ui_v: view str = ssp[2..ai]
-                        let ip_v: view str = ssp[(ai + 1)..(end + 1)]
-                        let tail_v: view str = ssp[(end + 1)..ssp.len()]
-                        let ui_q = quote_uri_component(ui_v.to_owned(), 2u8)
-                        let tail_q = quote_uri_component(tail_v.to_owned(), 1u8)
-                        return "//$ui_q@${ip_v.to_owned()}$tail_q"
-                    }
-                }
-            }
-        } else if 2 < auth_end && bs[2] == '[' {
-            if find_char(ssp, ']', 3) is .Some(end) {
-                if end < auth_end {
-                    let ip_v: view str = ssp[2..(end + 1)]
-                    let tail_v: view str = ssp[(end + 1)..ssp.len()]
-                    let tail_q = quote_uri_component(tail_v.to_owned(), 1u8)
-                    return "//${ip_v.to_owned()}$tail_q"
-                }
+        if find_char(ssp, ']', 3) is .Some(end) {
+            if end < auth_end {
+                let ip_v: view str = ssp[2..(end + 1)]
+                let tail_v: view str = ssp[(end + 1)..ssp.len()]
+                let tail_q = quote_uri_component(tail_v.to_owned(), 1u8)
+                return "//${ip_v.to_owned()}$tail_q"
             }
         }
     }
     quote_uri_component(ssp, 1u8)
+}
+
+priv fn hex_digit_opt(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn decode_pct_uri_preserving_brackets(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    let in_brackets = false
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b == '[' {
+            in_brackets = true
+            out.push(b)
+            i += 1
+            continue
+        }
+        if b == ']' {
+            in_brackets = false
+            out.push(b)
+            i += 1
+            continue
+        }
+        if !in_brackets && b == '%' && i + 2 < bs.len() {
+            if hex_digit_opt(bs[i + 1]) is .Some(hi) {
+                if hex_digit_opt(bs[i + 2]) is .Some(lo) {
+                    out.push((hi << 4u8) | lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn first_non_digit_byte(s: str) -> u64 {
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bs.len() {
+        if !is_ascii_digit(bs[i]) {
+            return i
+        }
+        i += 1
+    }
+    0
 }
 
 priv fn utf16_index_of_byte(s: str, byte_idx: u64) -> i32 {
@@ -2769,11 +2801,12 @@ priv fn is_valid_ipv4(s: str) -> bool {
         let val: u32 = 0u32
         while i < bs.len() && bs[i] != '.' {
             if !is_ascii_digit(bs[i]) { return false }
-            val = val * 10u32 + (bs[i] - '0').to_u32()
+            let d = (bs[i] - '0').to_u32()
+            if val > 25u32 || (val == 25u32 && d > 5u32) { return false }
+            val = val * 10u32 + d
             i += 1
         }
-        let dlen = i - start
-        if dlen == 0 || dlen > 3 || val > 255u32 { return false }
+        if i == start { return false }
         octets += 1
         if i == bs.len() { break }
         i += 1
@@ -2789,9 +2822,11 @@ priv fn is_valid_hostname(s: str) -> bool {
     if end == 0 { return false }
     let i: u64 = 0
     let last_label_start: u64 = 0
+    let label_count: u64 = 0
     while i < end {
         let label_start = i
         last_label_start = label_start
+        label_count += 1
         while i < end && bs[i] != '.' {
             let b = bs[i]
             if !(is_ascii_alnum(b) || b == '-') { return false }
@@ -2805,7 +2840,7 @@ priv fn is_valid_hostname(s: str) -> bool {
             if i == end { return false }
         }
     }
-    is_ascii_alpha(bs[last_label_start])
+    label_count == 1 || is_ascii_alpha(bs[last_label_start])
 }
 
 priv fn first_bad_hostname_byte(s: str) -> u64 {
@@ -2813,9 +2848,11 @@ priv fn first_bad_hostname_byte(s: str) -> u64 {
     let end = if !bs.is_empty() && bs[bs.len() - 1] == '.' { bs.len() - 1 } else { bs.len() }
     let i: u64 = 0
     let last_label_start: u64 = 0
+    let label_count: u64 = 0
     while i < end {
         let label_start = i
         last_label_start = label_start
+        label_count += 1
         if !is_ascii_alnum(bs[label_start]) { return label_start }
         while i < end && bs[i] != '.' {
             let b = bs[i]
@@ -2828,7 +2865,7 @@ priv fn first_bad_hostname_byte(s: str) -> u64 {
             if i == end { return i - 1 }
         }
     }
-    if last_label_start < bs.len() && !is_ascii_alpha(bs[last_label_start]) {
+    if label_count > 1 && last_label_start < bs.len() && !is_ascii_alpha(bs[last_label_start]) {
         return last_label_start
     }
     0
@@ -2895,7 +2932,7 @@ priv fn validate_ipv6_literal(raw_in: str, inside: str, base_byte: u64) -> Resul
         let si: u64 = 0
         while si < sbs.len() {
             let b = sbs[si]
-            if !(is_ascii_alnum(b) || b == '_') {
+            if !(is_ascii_alnum(b) || b == '_' || b == '.') {
                 return .Err(uri_syntax_data(raw_in, "Illegal character in scope id", utf16_index_of_byte(raw_in, base_byte + pi + 1 + si)))
             }
             si += 1
@@ -3154,16 +3191,17 @@ priv fn parse_uri_data(raw_in: str, require_server_auth: bool) -> Result<jolt.rt
                         return .Err(uri_syntax_data(raw_in, "Expected port number", utf16_index_of_byte(raw_in, hp_byte_off + bi + 1)))
                     } else {
                         let ptv: view str = hostport[(bi + 2)..hostport.len()]
-                        if ptv.is_empty() {
+                        let ptv_s = ptv.to_owned()
+                        if ptv_s.is_empty() {
                             host = .Some(hv.to_owned())
                             port = -1i32
                         } else {
-                            match parse_strict_port(ptv.to_owned()) {
+                            match parse_strict_port(ptv_s.clone()) {
                                 .Some(p) => {
                                     host = .Some(hv.to_owned())
                                     port = p
                                 }
-                                .None => return .Err(uri_syntax_data(raw_in, "Illegal character in port number", utf16_index_of_byte(raw_in, hp_byte_off + bi + 2)))
+                                .None => return .Err(uri_syntax_data(raw_in, "Illegal character in port number", utf16_index_of_byte(raw_in, hp_byte_off + bi + 2 + first_non_digit_byte(ptv_s))))
                             }
                         }
                     }
@@ -3201,7 +3239,14 @@ priv fn parse_uri_data(raw_in: str, require_server_auth: bool) -> Result<jolt.rt
                             return .Err(uri_syntax_data(raw_in, "Illegal character in hostname", utf16_index_of_byte(raw_in, hp_byte_off + bad_off)))
                         }
                         let port_off = match colon_opt { .Some(pci) => pci + 1, .None => 0 }
-                        return .Err(uri_syntax_data(raw_in, "Illegal character in port number", utf16_index_of_byte(raw_in, hp_byte_off + port_off)))
+                        let bad_p = match colon_opt {
+                            .Some(pci) => {
+                                let ptv: view str = hostport[(pci + 1)..hostport.len()]
+                                first_non_digit_byte(ptv.to_owned())
+                            }
+                            .None => 0
+                        }
+                        return .Err(uri_syntax_data(raw_in, "Illegal character in port number", utf16_index_of_byte(raw_in, hp_byte_off + port_off + bad_p)))
                     } else {
                         user_info = .None
                         host = .None
@@ -3317,56 +3362,6 @@ pub fn dispatch_uri_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
     .Err("NoSuchMethodError: URI.$member")
 }
 
-@overflow(wrap)
-priv fn uri_hash_combine(h: i32, v: i32) -> i32 {
-    h * 31i32 + v
-}
-
-priv fn uri_equal(a: jolt.rt.jvm_nio_util.UriData, b: jolt.rt.jvm_nio_util.UriData) -> bool {
-    let sa = match a.scheme { .Some(s) => lower_ascii(s), .None => "" }
-    let sb = match b.scheme { .Some(s) => lower_ascii(s), .None => "" }
-    if sa != sb || a.opaque != b.opaque { return false }
-    if a.opaque {
-        let fa_eq = match (a.fragment, b.fragment) {
-            (.Some(fa), .Some(fb)) => normalize_pct_hex_upper(fa) == normalize_pct_hex_upper(fb)
-            (.None, .None) => true
-            _ => false
-        }
-        return fa_eq && normalize_pct_hex_upper(a.ssp) == normalize_pct_hex_upper(b.ssp)
-    }
-    let auth_ok = match (a.host, b.host) {
-        (.Some(ha), .Some(hb)) => {
-            let ui_eq = match (a.user_info, b.user_info) {
-                (.Some(ua), .Some(ub)) => normalize_pct_hex_upper(ua) == normalize_pct_hex_upper(ub)
-                (.None, .None) => true
-                _ => false
-            }
-            ui_eq && lower_ascii(ha) == lower_ascii(hb) && a.port == b.port
-        }
-        (.None, .None) => {
-            match (a.authority, b.authority) {
-                (.Some(aa), .Some(ab)) => normalize_pct_hex_upper(aa) == normalize_pct_hex_upper(ab)
-                (.None, .None) => true
-                _ => false
-            }
-        }
-        _ => false
-    }
-    if !auth_ok { return false }
-    if normalize_pct_hex_upper(a.path) != normalize_pct_hex_upper(b.path) { return false }
-    let q_eq = match (a.query, b.query) {
-        (.Some(qa), .Some(qb)) => normalize_pct_hex_upper(qa) == normalize_pct_hex_upper(qb)
-        (.None, .None) => true
-        _ => false
-    }
-    if !q_eq { return false }
-    match (a.fragment, b.fragment) {
-        (.Some(fa), .Some(fb)) => normalize_pct_hex_upper(fa) == normalize_pct_hex_upper(fb)
-        (.None, .None) => true
-        _ => false
-    }
-}
-
 pub fn dispatch_uri_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     let u = pidx.to_u64()
     let d = store.uris[u]
@@ -3375,7 +3370,7 @@ pub fn dispatch_uri_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
     if method == "getScheme" && args.is_empty() { return .Ok(match d.scheme { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
     if (method == "getHost") && args.is_empty() { return .Ok(match d.host { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
     if method == "getRawAuthority" && args.is_empty() { return .Ok(match d.authority { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
-    if method == "getAuthority" && args.is_empty() { return .Ok(match d.authority { .Some(s) => jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.decode_pct_uri(s)), .None => jolt.vm.value.JVal.nil() }) }
+    if method == "getAuthority" && args.is_empty() { return .Ok(match d.authority { .Some(s) => jolt.vm.heap.alloc_string(mut heap, decode_pct_uri_preserving_brackets(s)), .None => jolt.vm.value.JVal.nil() }) }
     if method == "getRawUserInfo" && args.is_empty() { return .Ok(match d.user_info { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
     if method == "getUserInfo" && args.is_empty() { return .Ok(match d.user_info { .Some(s) => jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.decode_pct_uri(s)), .None => jolt.vm.value.JVal.nil() }) }
     if method == "getPort" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(d.port.to_i64())) }
@@ -3386,7 +3381,7 @@ pub fn dispatch_uri_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
     if method == "getRawFragment" && args.is_empty() { return .Ok(match d.fragment { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
     if method == "getFragment" && args.is_empty() { return .Ok(match d.fragment { .Some(s) => jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.decode_pct_uri(s)), .None => jolt.vm.value.JVal.nil() }) }
     if method == "getRawSchemeSpecificPart" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.ssp)) }
-    if method == "getSchemeSpecificPart" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.decode_pct_uri(d.ssp))) }
+    if method == "getSchemeSpecificPart" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, decode_pct_uri_preserving_brackets(d.ssp))) }
     if method == "isOpaque" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(d.opaque)) }
     if method == "isAbsolute" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(d.scheme.is_some())) }
     if method == "normalize" && args.is_empty() {
@@ -3401,48 +3396,13 @@ pub fn dispatch_uri_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
     if method == "equals" && args.len() == 1 {
         if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, op)) {
             if k == jolt.rt.jvm_nio_util.JVM_KIND_URI && op.to_u64() < store.uris.len() {
-                return .Ok(jolt.vm.value.JVal.bool_val(uri_equal(d, store.uris[op.to_u64()])))
+                return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_nio_util.uri_data_equals(d, store.uris[op.to_u64()])))
             }
         }
         return .Ok(jolt.vm.value.JVal.false_val())
     }
     if method == "hashCode" && args.is_empty() {
-        let s = match d.scheme { .Some(sc) => lower_ascii(sc), .None => "" }
-        let h = jolt.vm.intern.hash_utf8_as_utf16_java(s)
-        if d.opaque {
-            h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(normalize_pct_hex_upper(d.ssp)))
-        } else {
-            match d.host {
-                .Some(hv) => {
-                    h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(lower_ascii(hv)))
-                    h = uri_hash_combine(h, d.port)
-                    if d.user_info is .Some(ui) {
-                        h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(normalize_pct_hex_upper(ui)))
-                    }
-                }
-                .None => {
-                    if d.authority is .Some(av) {
-                        h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(normalize_pct_hex_upper(av)))
-                    }
-                }
-            }
-            h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(normalize_pct_hex_upper(d.path)))
-            match d.query {
-                .Some(qv) => {
-                    h = uri_hash_combine(h, 17i32)
-                    h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(normalize_pct_hex_upper(qv)))
-                }
-                .None => {}
-            }
-        }
-        match d.fragment {
-            .Some(fv) => {
-                h = uri_hash_combine(h, 23i32)
-                h = uri_hash_combine(h, jolt.vm.intern.hash_utf8_as_utf16_java(normalize_pct_hex_upper(fv)))
-            }
-            .None => {}
-        }
-        return .Ok(jolt.vm.value.JVal.fixnum(h.to_i64()))
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.uri_data_hash_code(d).to_i64()))
     }
     .Err("NoSuchMethodError: URI.$method")
 }
@@ -3470,7 +3430,13 @@ pub fn url_from_str(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util
     if rest.starts_with("//") {
         let after: view str = rest[2..rest.len()]
         let as_s = after.to_owned()
-        let (auth_raw, file_raw) = match find_char(as_s, '/', 0) {
+        let split_opt: Option<u64> = match (find_char(as_s, '/', 0), find_char(as_s, '?', 0)) {
+            (.Some(si), .Some(qi)) => .Some(if si < qi { si } else { qi })
+            (.Some(si), .None) => .Some(si)
+            (.None, .Some(qi)) => .Some(qi)
+            (.None, .None) => .None
+        }
+        let (auth_raw, file_raw) = match split_opt {
             .Some(si) => {
                 let av: view str = as_s[0..si]
                 let fv: view str = as_s[si..as_s.len()]
@@ -4252,7 +4218,8 @@ pub fn uri_syntax_exc_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_ni
         cause: jolt.vm.value.JVal.nil()
         stack_trace: jolt.vm.value.JVal.nil()
     })
-    store.uri_syntax_map.insert(oid, jolt.rt.jvm_nio_util.UriSyntaxExcData { input, reason, index })
+    let skey = jolt.rt.jvm_nio_util.obj_gen_key(oid, heap.objs[oid.to_u64()].gen)
+    store.uri_syntax_map.insert(skey, jolt.rt.jvm_nio_util.UriSyntaxExcData { input, reason, index })
     .Ok(jolt.vm.value.JVal.obj_id(oid))
 }
 
