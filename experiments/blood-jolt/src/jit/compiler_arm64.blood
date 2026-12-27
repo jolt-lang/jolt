@@ -363,6 +363,55 @@ priv fn emit_checked_arith(
     emit_store_reg(mut a, jolt.jit.arm64_asm.X3, dst, jolt.jit.arm64_asm.X15)
 }
 
+// op_kind: 0 = Quot, 1 = Rem, 2 = Mod (signed 48-bit Fixnum fast paths)
+priv fn emit_div_op(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    mut stubs: Vec<BailStub>,
+    pc: u32,
+    steps_delta: u64,
+    op_kind: u8,
+    dst: u16,
+    lhs: u16,
+    rhs: u16
+) {
+    let bail_type = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_TYPE_GUARD, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
+    let bail_div_zero = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_DIV_ZERO, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
+
+    emit_load_reg(mut a, jolt.jit.arm64_asm.X1, lhs, jolt.jit.arm64_asm.X15)
+    emit_load_reg(mut a, jolt.jit.arm64_asm.X2, rhs, jolt.jit.arm64_asm.X15)
+    a.emit_check_fixnum(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X9, bail_type)
+    a.emit_check_fixnum(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X9, bail_type)
+    a.emit_unbox_fixnum(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X1)
+    a.emit_unbox_fixnum(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X2)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X4, bail_div_zero)
+
+    if op_kind == 0 {
+        // FIXNUM_MIN / -1 == +2^47 overflows 48-bit Fixnum -> caught by emit_box_fixnum_checked.
+        let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
+        a.sdiv_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
+        a.emit_box_fixnum_checked(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X9, bail_ovf)
+    } else if op_kind == 1 {
+        // rem = lhs - quot * rhs; |rem| < |rhs| <= 2^47 so result always fits 48-bit Fixnum.
+        // Note: FIXNUM_MIN (-2^47) / -1 = +2^47 fits cleanly in i64, yielding rem == 0.
+        a.sdiv_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
+        a.msub_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
+        a.movk(jolt.jit.arm64_asm.X3, 0xFFF8, 48)
+    } else {
+        // Clojure floor mod: if rem != 0 && (rem ^ rhs) < 0 then rem + rhs else rem.
+        // Result always lies strictly in [FIXNUM_MIN + 1, FIXNUM_MAX - 1].
+        a.sdiv_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
+        a.msub_reg(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
+        a.add_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X4)
+        a.eor_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X4)
+        a.cmp_imm(jolt.jit.arm64_asm.X10, 0)
+        a.csel_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.COND_LT)
+        a.cmp_imm(jolt.jit.arm64_asm.X11, 0)
+        a.csel_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.COND_EQ)
+        a.movk(jolt.jit.arm64_asm.X3, 0xFFF8, 48)
+    }
+    emit_store_reg(mut a, jolt.jit.arm64_asm.X3, dst, jolt.jit.arm64_asm.X15)
+}
+
 // op_kind: 0 = UncheckedAdd, 1 = UncheckedSub, 2 = UncheckedMul
 priv fn emit_unchecked_arith(
     mut a: jolt.jit.arm64_asm.AsmBuf,
@@ -642,6 +691,18 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> Result<CompiledArm64, str> {
             }
             .Mul { dst, lhs, rhs } => {
                 emit_checked_arith(mut a, mut stubs, pc, off, 2, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .Quot { dst, lhs, rhs } => {
+                emit_div_op(mut a, mut stubs, pc, off, 0, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .Rem { dst, lhs, rhs } => {
+                emit_div_op(mut a, mut stubs, pc, off, 1, dst, lhs, rhs)
+                if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
+            }
+            .Mod { dst, lhs, rhs } => {
+                emit_div_op(mut a, mut stubs, pc, off, 2, dst, lhs, rhs)
                 if exit_len > 0 { emit_sub_steps(mut a, exit_len) }
             }
             .UncheckedAdd { dst, lhs, rhs } => {

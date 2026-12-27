@@ -1022,6 +1022,9 @@ test "jolt_jit_tier1_x64_emitter_verification" {
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 9u8, 4u8, 5u8),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SUB, 9u8, 9u8, 4u8),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MUL, 9u8, 9u8, 4u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_QUOT, 9u8, 9u8, 4u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_REM, 9u8, 9u8, 4u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOD, 9u8, 9u8, 4u8),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_UNCHECKED_ADD, 9u8, 9u8, 4u8),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_UNCHECKED_SUB, 9u8, 9u8, 4u8),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_UNCHECKED_MUL, 9u8, 9u8, 4u8),
@@ -1855,4 +1858,526 @@ test "jolt_jit_reg_l03_x64_instruction_encodings" {
     // Backedge counter inc (add r14, 1 => 49 83 C6 01) + step decrement by block length 3 (sub r13, 3 => 49 83 ED 03)
     assert contains_bytes(cx.code, [0x49u8, 0x83u8, 0xC6u8, 0x01u8])
     assert contains_bytes(cx.code, [0x49u8, 0x83u8, 0xEDu8, 0x03u8])
+}
+
+// ---------------------------------------------------------------------------
+// 11. Phase 5B-Prep: OP_QUOT, OP_REM, OP_MOD fast paths, (not x) parity,
+//     norm-loop benchmark, and x86-64/ARM64 div/mod encoding checks
+// ---------------------------------------------------------------------------
+
+priv fn build_div_prefix_proto(name: str, op: u8) -> jolt.vm.bytecode.FnProto {
+    // 0: OP_MOVE r3, r0  (mid-block prefix so bailout checks pc == 1 and steps_used == 1)
+    // 1: op r2, r3, r1   (leaves r2 untouched on bailout per C8)
+    // 2: OP_RETURN r2
+    make_proto(name, 2u16, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(op, 2u8, 3u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ], [])
+}
+
+priv fn build_wide_div_proto(name: str, op: u8) -> jolt.vm.bytecode.FnProto {
+    let code: Vec<u32> = []
+    jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_MOVE, 0u8, 260u16, 0u16, 0u32)
+    jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_MOVE, 0u8, 261u16, 1u16, 0u32)
+    jolt.vm.bytecode.push_wide_reg(mut code, op, 0u8, 262u16, 260u16, 261u32)
+    jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_RETURN, 0u8, 262u16, 0u16, 0u32)
+    make_proto(name, 2u16, 270u16, move code, [])
+}
+
+priv fn build_div_alias_proto(name: str, op: u8, mode: u8) -> jolt.vm.bytecode.FnProto {
+    let code: Vec<u32> = if mode == 0 {
+        // dst == lhs
+        [
+            jolt.vm.bytecode.enc_abc(op, 0u8, 0u8, 1u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+        ]
+    } else if mode == 1 {
+        // dst == rhs
+        [
+            jolt.vm.bytecode.enc_abc(op, 1u8, 0u8, 1u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+        ]
+    } else {
+        // lhs == rhs
+        [
+            jolt.vm.bytecode.enc_abc(op, 2u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+        ]
+    }
+    make_proto(name, 2u16, 3u16, move code, [])
+}
+
+priv fn build_mod_loop_proto(name: str, subtract_i: bool) -> jolt.vm.bytecode.FnProto {
+    // r0 = n, r1 = i, r2 = h
+    // 0: r3 = 31
+    // 1: r4 = const[0] (1000003)
+    // 2: r5 = r2 * r3
+    // 3: r5 = r5 +/- r1
+    // 4: r2 = mod(r5, r4)
+    // 5: r1 = r1 + 1
+    // 6: if r1 < r0 goto 2 (rel = 2 - 7 = -5)
+    // 7: return r2
+    let step_op = if subtract_i { jolt.vm.bytecode.OP_SUB } else { jolt.vm.bytecode.OP_ADD }
+    let code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 31i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 4u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MUL, 5u8, 2u8, 3u8),
+        jolt.vm.bytecode.enc_abc(step_op, 5u8, 5u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOD, 2u8, 5u8, 4u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 1u8, 0u8, (-5i8).to_u8()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ]
+    make_proto(name, 3u16, 6u16, move code, [jolt.vm.value.JVal.fixnum(1_000_003)])
+}
+
+priv fn assert_div_fast_pair(
+    mut engine: jolt.jit.runtime.JitEngine,
+    mut vm0: jolt.vm.eval.Vm,
+    pid0: u32,
+    mut vm1: jolt.vm.eval.Vm,
+    pid1: u32,
+    lhs: i64,
+    rhs: i64
+) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let args: Vec<jolt.vm.value.JVal> = [
+        jolt.vm.value.JVal.fixnum(lhs),
+        jolt.vm.value.JVal.fixnum(rhs)
+    ]
+    let s0_before = vm0.step_count
+    let s1_before = vm1.step_count
+    let r0 = jolt.vm.eval.exec_proto(mut vm0, pid0, args)
+    let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, pid1, args)
+    assert_result_eq(vm0, r0, vm1, r1)
+    assert vm1.step_count - s1_before == vm0.step_count - s0_before
+}
+
+priv fn assert_div_bail_and_parity(
+    mut engine: jolt.jit.runtime.JitEngine,
+    mut vm0: jolt.vm.eval.Vm,
+    pid0: u32,
+    mut vm1: jolt.vm.eval.Vm,
+    pid1: u32,
+    a0: jolt.vm.value.JVal,
+    b0: jolt.vm.value.JVal,
+    a1: jolt.vm.value.JVal,
+    b1: jolt.vm.value.JVal,
+    expected_reason: u64
+) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm1.protos[pid1.to_u64()])
+    let s_direct = setup_manual_frame(mut vm1, pid1, [a1, b1, jolt.vm.value.JVal.fixnum(777), jolt.vm.value.JVal.fixnum(0)])
+    let s_direct_steps = vm1.step_count
+    match jolt.jit.runtime.jit_execute_frame(mut engine, mut vm1, s_direct, 100) {
+        .Bailed { pc, reason, phase, steps_used } => {
+            assert pc == 1u32
+            assert reason == expected_reason
+            assert phase == jolt.jit.host.BAIL_PHASE_BEFORE_INSN
+            assert steps_used == 1u64
+        }
+        _ => assert false
+    }
+    assert vm1.step_count - s_direct_steps == 1u64
+    // C8: destination register r2 MUST remain uncorrupted on bailout.
+    assert vm1.fibers[s_direct.to_u64()].regs[2].as_fixnum() == 777
+    vm1.cur_fiber_slot = jolt.vm.value.NO_ID
+
+    let s0_before = vm0.step_count
+    let s1_before = vm1.step_count
+    let r0 = jolt.vm.eval.exec_proto(mut vm0, pid0, [a0, b0])
+    let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, pid1, [a1, b1])
+    assert_result_eq(vm0, r0, vm1, r1)
+    assert vm1.step_count - s1_before == vm0.step_count - s0_before
+}
+
+test "jolt_jit_tier1_quot_rem_mod_differential" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm0 = jolt.vm.eval.Vm.new()
+            let vm1 = jolt.vm.eval.Vm.new()
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            let q0 = jolt.vm.eval.register_proto(mut vm0, build_div_prefix_proto("quot_p", jolt.vm.bytecode.OP_QUOT)).ok() ?? 0u32
+            let q1 = jolt.vm.eval.register_proto(mut vm1, build_div_prefix_proto("quot_p", jolt.vm.bytecode.OP_QUOT)).ok() ?? 0u32
+            let r0_p = jolt.vm.eval.register_proto(mut vm0, build_div_prefix_proto("rem_p", jolt.vm.bytecode.OP_REM)).ok() ?? 0u32
+            let r1_p = jolt.vm.eval.register_proto(mut vm1, build_div_prefix_proto("rem_p", jolt.vm.bytecode.OP_REM)).ok() ?? 0u32
+            let m0 = jolt.vm.eval.register_proto(mut vm0, build_div_prefix_proto("mod_p", jolt.vm.bytecode.OP_MOD)).ok() ?? 0u32
+            let m1 = jolt.vm.eval.register_proto(mut vm1, build_div_prefix_proto("mod_p", jolt.vm.bytecode.OP_MOD)).ok() ?? 0u32
+
+            let fmin = jolt.vm.value.FIXNUM_MIN
+            let fmax = jolt.vm.value.FIXNUM_MAX
+
+            let lhs_cases: Vec<i64> = [
+                7, 7, -7, -7, -1, 1, -1, 1,
+                6, 6, -6, -6,
+                0, 0, 0, 0,
+                fmax, fmax, fmin, fmin, fmin, fmin, fmax, 1, -1, fmin, fmax
+            ]
+            let rhs_cases: Vec<i64> = [
+                3, -3, 3, -3, 5, -5, -5, 5,
+                3, -3, 3, -3,
+                7, -7, 1, -1,
+                1, -1, 1, 2, -2, fmax, fmin, fmin, fmax, fmin, fmax
+            ]
+            for i in 0..lhs_cases.len() {
+                assert_div_fast_pair(mut engine, mut vm0, q0, mut vm1, q1, lhs_cases[i], rhs_cases[i])
+                assert_div_fast_pair(mut engine, mut vm0, r0_p, mut vm1, r1_p, lhs_cases[i], rhs_cases[i])
+                assert_div_fast_pair(mut engine, mut vm0, m0, mut vm1, m1, lhs_cases[i], rhs_cases[i])
+            }
+            // FIXNUM_MIN rem -1 and FIXNUM_MIN mod -1 both succeed in fast path with result 0!
+            assert_div_fast_pair(mut engine, mut vm0, r0_p, mut vm1, r1_p, fmin, -1)
+            assert_div_fast_pair(mut engine, mut vm0, m0, mut vm1, m1, fmin, -1)
+            assert engine.stats.bailouts == 0
+
+            // Register aliasing (dst==lhs, dst==rhs, lhs==rhs) and OP_WIDE_REG forms.
+            let ops: Vec<u8> = [jolt.vm.bytecode.OP_QUOT, jolt.vm.bytecode.OP_REM, jolt.vm.bytecode.OP_MOD]
+            for oi in 0..ops.len() {
+                let op = ops[oi]
+                for mode in 0..3u8 {
+                    let a0 = jolt.vm.eval.register_proto(mut vm0, build_div_alias_proto("div_alias", op, mode)).ok() ?? 0u32
+                    let a1 = jolt.vm.eval.register_proto(mut vm1, build_div_alias_proto("div_alias", op, mode)).ok() ?? 0u32
+                    assert_div_fast_pair(mut engine, mut vm0, a0, mut vm1, a1, -17, 5)
+                    assert_div_fast_pair(mut engine, mut vm0, a0, mut vm1, a1, 17, -5)
+                }
+                let w0 = jolt.vm.eval.register_proto(mut vm0, build_wide_div_proto("wide_div", op)).ok() ?? 0u32
+                let w1 = jolt.vm.eval.register_proto(mut vm1, build_wide_div_proto("wide_div", op)).ok() ?? 0u32
+                assert_div_fast_pair(mut engine, mut vm0, w0, mut vm1, w1, -7, 3)
+                assert_div_fast_pair(mut engine, mut vm0, w0, mut vm1, w1, 7, -3)
+                assert_div_fast_pair(mut engine, mut vm0, w0, mut vm1, w1, -7, -3)
+                assert_div_fast_pair(mut engine, mut vm0, w0, mut vm1, w1, 7, 3)
+            }
+
+            // Negative-stepping OP_MOD loop: (mod (- (* h 31) i) 1000003)
+            let neg_m0 = jolt.vm.eval.register_proto(mut vm0, build_mod_loop_proto("neg_mod_loop", true)).ok() ?? 0u32
+            let neg_m1 = jolt.vm.eval.register_proto(mut vm1, build_mod_loop_proto("neg_mod_loop", true)).ok() ?? 0u32
+            let loop_args: Vec<jolt.vm.value.JVal> = [
+                jolt.vm.value.JVal.fixnum(100),
+                jolt.vm.value.JVal.fixnum(0),
+                jolt.vm.value.JVal.fixnum(17)
+            ]
+            let ns0 = vm0.step_count
+            let ns1 = vm1.step_count
+            let nr0 = jolt.vm.eval.exec_proto(mut vm0, neg_m0, loop_args)
+            let nr1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, neg_m1, loop_args)
+            assert_result_eq(vm0, nr0, vm1, nr1)
+            assert vm1.step_count - ns1 == vm0.step_count - ns0
+            assert engine.stats.bailouts == 0
+
+            // Bailout 1: FIXNUM_MIN quot -1 -> BAIL_OVERFLOW, then Tier 0 returns Long64(-FIXNUM_MIN).
+            assert_div_bail_and_parity(
+                mut engine,
+                mut vm0,
+                q0,
+                mut vm1,
+                q1,
+                jolt.vm.value.JVal.fixnum(fmin),
+                jolt.vm.value.JVal.fixnum(-1),
+                jolt.vm.value.JVal.fixnum(fmin),
+                jolt.vm.value.JVal.fixnum(-1),
+                jolt.jit.host.BAIL_OVERFLOW
+            )
+
+            // Bailout 2: divide by zero for all three ops (lhs = 7, 0, -7) -> BAIL_DIV_ZERO -> ArithmeticException.
+            let dz_lhs: Vec<i64> = [7, 0, -7]
+            for di in 0..dz_lhs.len() {
+                let lv = jolt.vm.value.JVal.fixnum(dz_lhs[di])
+                let zv = jolt.vm.value.JVal.fixnum(0)
+                assert_div_bail_and_parity(mut engine, mut vm0, q0, mut vm1, q1, lv, zv, lv, zv, jolt.jit.host.BAIL_DIV_ZERO)
+                assert_div_bail_and_parity(mut engine, mut vm0, r0_p, mut vm1, r1_p, lv, zv, lv, zv, jolt.jit.host.BAIL_DIV_ZERO)
+                assert_div_bail_and_parity(mut engine, mut vm0, m0, mut vm1, m1, lv, zv, lv, zv, jolt.jit.host.BAIL_DIV_ZERO)
+            }
+
+            // Bailout 3: non-Fixnum operands for all three ops -> BAIL_TYPE_GUARD -> exact Tier 0 parity.
+            let d7_5: f64 = 7.5
+            let dn7_5: f64 = -7.5
+            let d2_0: f64 = 2.0
+            let d7_0: f64 = 7.0
+            let d0_0: f64 = 0.0
+            let f7_5 = jolt.vm.value.JVal.from_inline_f64_bits(d7_5.to_bits())
+            let fn7_5 = jolt.vm.value.JVal.from_inline_f64_bits(dn7_5.to_bits())
+            let f2_0 = jolt.vm.value.JVal.from_inline_f64_bits(d2_0.to_bits())
+            let f7_0 = jolt.vm.value.JVal.from_inline_f64_bits(d7_0.to_bits())
+            let f0_0 = jolt.vm.value.JVal.from_inline_f64_bits(d0_0.to_bits())
+            let fx7 = jolt.vm.value.JVal.fixnum(7)
+            let l64_0 = jolt.vm.heap.alloc_obj(mut vm0.heap, .Long64(fmax + 100))
+            let l64_1 = jolt.vm.heap.alloc_obj(mut vm1.heap, .Long64(fmax + 100))
+            let s0 = jolt.vm.heap.alloc_string(mut vm0.heap, "")
+            let s1 = jolt.vm.heap.alloc_string(mut vm1.heap, "")
+            let nil_v = jolt.vm.value.JVal.nil()
+
+            let nf_a0: Vec<jolt.vm.value.JVal> = [f7_5, fn7_5, fx7, f7_0, l64_0, nil_v, s0]
+            let nf_b0: Vec<jolt.vm.value.JVal> = [f2_0, f2_0, f2_0, f0_0, fx7, fx7, fx7]
+            let nf_a1: Vec<jolt.vm.value.JVal> = [f7_5, fn7_5, fx7, f7_0, l64_1, nil_v, s1]
+            let nf_b1: Vec<jolt.vm.value.JVal> = [f2_0, f2_0, f2_0, f0_0, fx7, fx7, fx7]
+            for ni in 0..nf_a0.len() {
+                assert_div_bail_and_parity(mut engine, mut vm0, q0, mut vm1, q1, nf_a0[ni], nf_b0[ni], nf_a1[ni], nf_b1[ni], jolt.jit.host.BAIL_TYPE_GUARD)
+                assert_div_bail_and_parity(mut engine, mut vm0, r0_p, mut vm1, r1_p, nf_a0[ni], nf_b0[ni], nf_a1[ni], nf_b1[ni], jolt.jit.host.BAIL_TYPE_GUARD)
+                assert_div_bail_and_parity(mut engine, mut vm0, m0, mut vm1, m1, nf_a0[ni], nf_b0[ni], nf_a1[ni], nf_b1[ni], jolt.jit.host.BAIL_TYPE_GUARD)
+            }
+        }
+    }
+}
+
+priv fn build_not_proto_compact() -> jolt.vm.bytecode.FnProto {
+    // Matches `src/comp/compiler.blood` inline lowering of `(not x)`:
+    // 0: if falsy r0 goto 3
+    // 1: r1 = false
+    // 2: goto 4
+    // 3: r1 = true
+    // 4: return r1
+    make_proto("not_compact", 1u16, 2u16, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])
+}
+
+priv fn build_not_proto_wide() -> jolt.vm.bytecode.FnProto {
+    // Wide-jump form of `(not x)`:
+    // 0..1: WIDE_JUMP_IF_FALSY r0 -> 5
+    // 2:    LOAD_FALSE r1
+    // 3..4: WIDE_JUMP_UNCOND -> 6
+    // 5:    LOAD_TRUE r1
+    // 6:    RETURN r1
+    let code: Vec<u32> = []
+    jolt.vm.bytecode.push_wide_jump(mut code, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, 0u16, 5u32)
+    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 1u8, 0u8, 0u8))
+    jolt.vm.bytecode.push_wide_jump(mut code, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0u16, 6u32)
+    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 1u8, 0u8, 0u8))
+    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8))
+    make_proto("not_wide", 1u16, 2u16, move code, [])
+}
+
+test "jolt_jit_tier1_not_truthiness_parity" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm0 = jolt.vm.eval.Vm.new()
+            let vm1 = jolt.vm.eval.Vm.new()
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            let nc0 = jolt.vm.eval.register_proto(mut vm0, build_not_proto_compact()).ok() ?? 0u32
+            let nc1 = jolt.vm.eval.register_proto(mut vm1, build_not_proto_compact()).ok() ?? 0u32
+            let nw0 = jolt.vm.eval.register_proto(mut vm0, build_not_proto_wide()).ok() ?? 0u32
+            let nw1 = jolt.vm.eval.register_proto(mut vm1, build_not_proto_wide()).ok() ?? 0u32
+
+            let s0 = jolt.vm.heap.alloc_string(mut vm0.heap, "")
+            let s1 = jolt.vm.heap.alloc_string(mut vm1.heap, "")
+            let box_nan0 = jolt.vm.heap.alloc_obj(mut vm0.heap, .RawDouble { bits: 0xFFF8_0000_0000_0001, boxed: false })
+            let box_nan1 = jolt.vm.heap.alloc_obj(mut vm1.heap, .RawDouble { bits: 0xFFF8_0000_0000_0001, boxed: false })
+            let l0 = jolt.vm.heap.alloc_obj(mut vm0.heap, .Long64(jolt.vm.value.FIXNUM_MAX + 50))
+            let l1 = jolt.vm.heap.alloc_obj(mut vm1.heap, .Long64(jolt.vm.value.FIXNUM_MAX + 50))
+            let pos_qnan = jolt.vm.value.JVal.from_inline_f64_bits(0x7FF8_0000_0000_0001)
+
+            let cases0: Vec<jolt.vm.value.JVal> = [
+                jolt.vm.value.JVal.nil(),
+                jolt.vm.value.JVal.false_val(),
+                jolt.vm.value.JVal.true_val(),
+                jolt.vm.value.JVal.fixnum(0),
+                s0,
+                jolt.vm.value.JVal.fixnum(1),
+                jolt.vm.value.JVal.fixnum(-1),
+                jolt.vm.value.JVal.from_inline_f64_bits(0u64),
+                jolt.vm.value.JVal.from_inline_f64_bits(jolt.vm.value.F64_NEG_ZERO_BITS),
+                pos_qnan,
+                box_nan0,
+                l0
+            ]
+            let cases1: Vec<jolt.vm.value.JVal> = [
+                jolt.vm.value.JVal.nil(),
+                jolt.vm.value.JVal.false_val(),
+                jolt.vm.value.JVal.true_val(),
+                jolt.vm.value.JVal.fixnum(0),
+                s1,
+                jolt.vm.value.JVal.fixnum(1),
+                jolt.vm.value.JVal.fixnum(-1),
+                jolt.vm.value.JVal.from_inline_f64_bits(0u64),
+                jolt.vm.value.JVal.from_inline_f64_bits(jolt.vm.value.F64_NEG_ZERO_BITS),
+                pos_qnan,
+                box_nan1,
+                l1
+            ]
+            let exp_true: Vec<bool> = [true, true, false, false, false, false, false, false, false, false, false, false]
+
+            for i in 0..cases0.len() {
+                let s0_c = vm0.step_count
+                let s1_c = vm1.step_count
+                let rc0 = jolt.vm.eval.exec_proto(mut vm0, nc0, [cases0[i]])
+                let rc1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, nc1, [cases1[i]])
+                assert_result_eq(vm0, rc0, vm1, rc1)
+                assert vm1.step_count - s1_c == vm0.step_count - s0_c
+                let want = if exp_true[i] { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.false_val() }
+                assert (rc1.ok() ?? jolt.vm.value.JVal.nil()).word == want.word
+
+                let s0_w = vm0.step_count
+                let s1_w = vm1.step_count
+                let rw0 = jolt.vm.eval.exec_proto(mut vm0, nw0, [cases0[i]])
+                let rw1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, nw1, [cases1[i]])
+                assert_result_eq(vm0, rw0, vm1, rw1)
+                assert vm1.step_count - s1_w == vm0.step_count - s0_w
+                assert (rw1.ok() ?? jolt.vm.value.JVal.nil()).word == want.word
+            }
+            assert engine.stats.bailouts == 0
+        }
+    }
+}
+
+test "jolt_jit_tier1_norm_mod_loop_benchmark" {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { bbp.host.sys.BbpHostSys } {
+                let target = jolt.jit.host.detect_target()
+                if !target.is_supported() {
+                    return
+                }
+                let vm_interp = jolt.vm.eval.Vm.new()
+                vm_interp.preempt_quantum = 1_000_000
+                let pid0 = jolt.vm.eval.register_proto(mut vm_interp, build_mod_loop_proto("norm_mod_loop", false)).ok() ?? 0u32
+
+                let vm_jit = jolt.vm.eval.Vm.new()
+                vm_jit.preempt_quantum = 1_000_000
+                let pid1 = jolt.vm.eval.register_proto(mut vm_jit, build_mod_loop_proto("norm_mod_loop", false)).ok() ?? 0u32
+
+                let engine = jolt.jit.runtime.JitEngine.new()
+                defer { engine.destroy() }
+                assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm_jit.protos[pid1.to_u64()])
+
+                let args: Vec<jolt.vm.value.JVal> = [
+                    jolt.vm.value.JVal.fixnum(100_000),
+                    jolt.vm.value.JVal.fixnum(0),
+                    jolt.vm.value.JVal.fixnum(0)
+                ]
+
+                let t_interp = std.time.Timer.start()
+                let r0 = jolt.vm.eval.exec_proto(mut vm_interp, pid0, args)
+                let interp_ns = t_interp.elapsed_ns()
+
+                let t_jit = std.time.Timer.start()
+                let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm_jit, pid1, args)
+                let jit_ns = t_jit.elapsed_ns()
+
+                assert_result_eq(vm_interp, r0, vm_jit, r1)
+                assert engine.stats.entries == 1
+                assert engine.stats.bailouts == 0
+                assert engine.stats.native_steps == 500_003
+                assert vm_jit.step_count == vm_interp.step_count
+                assert engine.stats.native_backedges == 99_999
+                assert vm_jit.protos[pid1.to_u64()].backedge_count == 99_999
+
+                let ratio_x10 = if jit_ns > 0 { (interp_ns * 10) / jit_ns } else { 0 }
+                let ratio_whole = ratio_x10 / 10
+                let ratio_frac = ratio_x10 % 10
+                std.sys.Stdio.eprintln(
+                    "jolt_jit 100k norm_mod_loop: interp_ns=$interp_ns jit_ns=$jit_ns speedup=${ratio_whole}.${ratio_frac}x"
+                )
+                assert jit_ns < interp_ns
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn read_u32le_jit(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+test "jolt_jit_tier1_x64_div_mod_encodings" {
+    // 1. Direct x86-64 assembler checks for CQO, IDIV (low + extended r8..r15 REX.B), and CMOVcc.
+    let xa = jolt.jit.x64_asm.AsmBuf.new()
+    let o_cqo = xa.len()
+    xa.cqo()
+    assert xa.code[o_cqo] == 0x48u8 && xa.code[o_cqo + 1] == 0x99u8
+
+    let o_idiv_rcx = xa.len()
+    xa.idiv_r(jolt.jit.x64_asm.RCX)
+    assert xa.code[o_idiv_rcx] == 0x48u8 && xa.code[o_idiv_rcx + 1] == 0xF7u8 && xa.code[o_idiv_rcx + 2] == 0xF9u8
+
+    let o_idiv_r8 = xa.len()
+    xa.idiv_r(jolt.jit.x64_asm.R8)
+    assert xa.code[o_idiv_r8] == 0x49u8 && xa.code[o_idiv_r8 + 1] == 0xF7u8 && xa.code[o_idiv_r8 + 2] == 0xF8u8
+
+    let o_idiv_r9 = xa.len()
+    xa.idiv_r(jolt.jit.x64_asm.R9)
+    assert xa.code[o_idiv_r9] == 0x49u8 && xa.code[o_idiv_r9 + 1] == 0xF7u8 && xa.code[o_idiv_r9 + 2] == 0xF9u8
+
+    let o_idiv_r15 = xa.len()
+    xa.idiv_r(jolt.jit.x64_asm.R15)
+    assert xa.code[o_idiv_r15] == 0x49u8 && xa.code[o_idiv_r15 + 1] == 0xF7u8 && xa.code[o_idiv_r15 + 2] == 0xFFu8
+
+    let o_cmovns = xa.len()
+    xa.cmov_rr(jolt.jit.x64_asm.CC_NS, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.RDX)
+    assert xa.code[o_cmovns] == 0x4Cu8 && xa.code[o_cmovns + 1] == 0x0Fu8
+        && xa.code[o_cmovns + 2] == 0x49u8 && xa.code[o_cmovns + 3] == 0xD2u8
+
+    let o_cmovne = xa.len()
+    xa.cmov_rr(jolt.jit.x64_asm.CC_NE, jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.R10)
+    assert xa.code[o_cmovne] == 0x49u8 && xa.code[o_cmovne + 1] == 0x0Fu8
+        && xa.code[o_cmovne + 2] == 0x45u8 && xa.code[o_cmovne + 3] == 0xD2u8
+
+    // 2. Direct ARM64 assembler checks for SDIV, MSUB, and CSEL.
+    let aa = jolt.jit.arm64_asm.AsmBuf.new()
+    let o_sdiv = aa.len()
+    aa.sdiv_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
+    assert read_u32le_jit(aa.code, o_sdiv) == 0x9AC4_0C6Au32
+
+    let o_msub = aa.len()
+    aa.msub_reg(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
+    assert read_u32le_jit(aa.code, o_msub) == 0x9B04_8D4Bu32
+
+    let o_csel_lt = aa.len()
+    aa.csel_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.COND_LT)
+    assert read_u32le_jit(aa.code, o_csel_lt) == 0x9A8B_B129u32
+
+    let o_csel_eq = aa.len()
+    aa.csel_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.COND_EQ)
+    assert read_u32le_jit(aa.code, o_csel_eq) == 0x9A89_0163u32
+
+    // 3. Compiled x86-64 checks for OP_QUOT, OP_REM, OP_MOD (compact and OP_WIDE_REG).
+    let mod_seq: Vec<u8> = [
+        0x48u8, 0x99u8,
+        0x49u8, 0xF7u8, 0xF9u8,
+        0x49u8, 0x89u8, 0xD2u8,
+        0x4Du8, 0x01u8, 0xCAu8,
+        0x49u8, 0x89u8, 0xD3u8,
+        0x4Du8, 0x31u8, 0xCBu8,
+        0x4Cu8, 0x0Fu8, 0x49u8, 0xD2u8,
+        0x48u8, 0x85u8, 0xD2u8,
+        0x49u8, 0x0Fu8, 0x45u8, 0xD2u8
+    ]
+    let div_zero_seq: Vec<u8> = [0x4Du8, 0x85u8, 0xC9u8, 0x0Fu8, 0x84u8]
+    let cqo_idiv_seq: Vec<u8> = [0x48u8, 0x99u8, 0x49u8, 0xF7u8, 0xF9u8]
+
+    let ops: Vec<u8> = [jolt.vm.bytecode.OP_QUOT, jolt.vm.bytecode.OP_REM, jolt.vm.bytecode.OP_MOD]
+    for oi in 0..ops.len() {
+        let op = ops[oi]
+        let .Ok(plan_c) = jolt.jit.plan.build_plan(build_div_prefix_proto("enc_div", op)) else { assert false; return }
+        let .Ok(cx_c) = jolt.jit.compiler_x64.compile_plan(plan_c) else { assert false; return }
+        assert contains_bytes(cx_c.code, div_zero_seq)
+        assert contains_bytes(cx_c.code, cqo_idiv_seq)
+        if op == jolt.vm.bytecode.OP_MOD {
+            assert contains_bytes(cx_c.code, mod_seq)
+        }
+
+        let .Ok(plan_w) = jolt.jit.plan.build_plan(build_wide_div_proto("enc_wdiv", op)) else { assert false; return }
+        let .Ok(cx_w) = jolt.jit.compiler_x64.compile_plan(plan_w) else { assert false; return }
+        assert contains_bytes(cx_w.code, div_zero_seq)
+        assert contains_bytes(cx_w.code, cqo_idiv_seq)
+        if op == jolt.vm.bytecode.OP_MOD {
+            assert contains_bytes(cx_w.code, mod_seq)
+        }
+    }
 }

@@ -541,6 +541,21 @@ pub fn AsmBuf.msub_reg(mut a: AsmBuf, dst: u8, rn: u8, rm: u8, ra: u8) {
 }
 
 @overflow(wrap)
+pub fn AsmBuf.csel_reg(mut a: AsmBuf, dst: u8, rn: u8, rm: u8, cond: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(rn)
+    assert_valid_gp(rm)
+    assert cond <= 15
+    a.emit_u32(
+        0x9A80_0000u32
+            | (rm.to_u32() << 16)
+            | ((cond.to_u32() & 0xFu32) << 12)
+            | (rn.to_u32() << 5)
+            | dst.to_u32()
+    )
+}
+
+@overflow(wrap)
 pub fn AsmBuf.and_reg(mut a: AsmBuf, dst: u8, rn: u8, rm: u8) {
     assert_valid_gp(dst)
     assert_valid_gp(rn)

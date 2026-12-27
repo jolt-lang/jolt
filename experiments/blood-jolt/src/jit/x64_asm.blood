@@ -328,6 +328,28 @@ pub fn AsmBuf.imul_rr(mut a: AsmBuf, dst: u8, src: u8) {
     a.code.push(modrm_byte(3, dst, src))
 }
 
+pub fn AsmBuf.cqo(mut a: AsmBuf) {
+    a.code.push(0x48)
+    a.code.push(0x99)
+}
+
+pub fn AsmBuf.idiv_r(mut a: AsmBuf, divisor: u8) {
+    assert_valid_gp(divisor)
+    a.code.push(rex_byte(true, 0, 0, divisor))
+    a.code.push(0xF7)
+    a.code.push(modrm_byte(3, 7, divisor))
+}
+
+pub fn AsmBuf.cmov_rr(mut a: AsmBuf, cc: u8, dst: u8, src: u8) {
+    assert cc <= 15
+    assert_valid_gp(dst)
+    assert_valid_gp(src)
+    a.code.push(rex_byte(true, dst, 0, src))
+    a.code.push(0x0F)
+    a.code.push(0x40 | (cc & 0xF))
+    a.code.push(modrm_byte(3, dst, src))
+}
+
 pub fn AsmBuf.and_rr(mut a: AsmBuf, dst: u8, src: u8) {
     assert_valid_gp(dst)
     assert_valid_gp(src)
