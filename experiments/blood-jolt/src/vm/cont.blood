@@ -159,6 +159,31 @@ pub fn check_multishot_invoke(
             }
         }
     }
+    // Reject capturing or switching across non-multishot host continuation frames
+    // in either the target snapshot or the current fiber stack.
+    for i in 0..vm.conts[sid].frames.len() {
+        if (vm.conts[sid].frames[i].flags & jolt.vm.stack.FRAME_HOST_NON_MULTISHOT) != 0u32 {
+            return .Err("jolt.scheme/call-cc: cannot re-enter non-replayable host continuation frame")
+        }
+    }
+    for i in 0..vm.fibers[su].frames.len() {
+        if (vm.fibers[su].frames[i].flags & jolt.vm.stack.FRAME_HOST_NON_MULTISHOT) != 0u32 {
+            return .Err("jolt.scheme/call-cc: cannot jump across non-replayable host continuation frame")
+        }
+    }
     let prefix_len = jolt.vm.stack.common_extent_prefix_len(vm.fibers[su].extents, vm.conts[sid].extents)
     .Ok(prefix_len)
+}
+
+pub fn check_multishot_capture(vm: jolt.vm.eval.Vm, cur_slot: u32) -> Result<(), str> {
+    let su = cur_slot.to_u64()
+    if su >= vm.fibers.len() || !vm.fibers[su].alive {
+        return .Err("jolt.scheme/call-cc: continuation captured outside live fiber")
+    }
+    for i in 0..vm.fibers[su].frames.len() {
+        if (vm.fibers[su].frames[i].flags & jolt.vm.stack.FRAME_HOST_NON_MULTISHOT) != 0u32 {
+            return .Err("jolt.scheme/call-cc: cannot capture multi-shot continuation inside non-replayable host frame")
+        }
+    }
+    .Ok(())
 }

@@ -209,7 +209,16 @@ pub enum HeapObj {
         err: jolt.vm.value.JVal
         realized: bool
     }
-    Promise { val: jolt.vm.value.JVal, realized: bool, waiters: Vec<u64> }
+    Promise { val: jolt.vm.value.JVal, realized: bool, waiters: Vec<jolt.vm.stack.FiberWaiter> }
+    Future {
+        val: jolt.vm.value.JVal
+        err: jolt.vm.value.JVal
+        realized: bool
+        cancelled: bool
+        fiber_slot: u32
+        fiber_id: u64
+        waiters: Vec<jolt.vm.stack.FiberWaiter>
+    }
     Protocol {
         id: u32
         name: str

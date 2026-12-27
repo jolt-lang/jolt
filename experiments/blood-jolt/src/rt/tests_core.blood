@@ -2120,9 +2120,9 @@ test "jolt_phase6b4_compat_and_stdlib_regressions" {
            b (atom nil)
            c (atom nil)]
        (binding [*p6b4-dyn* :bound]
-         (let [t (Thread. (fn [] (reset! a *p6b4-dyn*)))] (.start t))
-         (Thread/startVirtualThread (fn [] (reset! b *p6b4-dyn*)))
-         (.start (Thread/ofVirtual) (fn [] (reset! c *p6b4-dyn*))))
+         (let [t (Thread. (fn [] (reset! a *p6b4-dyn*)))] (.start t) (.join t))
+         (.join (Thread/startVirtualThread (fn [] (reset! b *p6b4-dyn*))))
+         (.join (.start (Thread/ofVirtual) (fn [] (reset! c *p6b4-dyn*)))))
        [@a @b @c *p6b4-dyn*])]
     """
     let vt_res = core(mut vm, mut rt, "load-string", [sv(mut vm, var_thread_src)])
@@ -2314,6 +2314,7 @@ test "jolt_rt_reg4_h05_cleaner_batch_rooted_during_nested_gc" {
                                   (swap! ran conj :c2)))
                nil)))
           (System/gc)
+          (jolt.host/drain-cleaners!)
           [(count @ran) (contains? (set @ran) :c1) (contains? (set @ran) :c2)])
         """
         let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
@@ -2531,22 +2532,29 @@ test "jolt_rt_reg4d_h02_terminal_gc_cleaner_preserves_done_dead_state" {
             jolt.vm.fiber.enqueue_ready(mut vm, slot)
 
             let gc_calls: u64 = 0u64
-            jolt.vm.eval.run_scheduler_with_gc(mut vm) { mut vmg, is_gc, hid, _hargs =>
-                if is_gc {
+            jolt.vm.eval.run_scheduler_resumable(mut vm) { mut vmg, ev, hid, hargs, ri =>
+                if ev == jolt.vm.eval.DRIVER_EVENT_GC {
                     gc_calls += 1u64
                     let _ = jolt.rt.core_natives.gc_collect(mut vmg, mut rt)
-                    .Ok(jolt.vm.value.JVal.nil())
-                } else if hid == h_tail {
-                    if is_dead {
-                        .Err(jolt.vm.eval.make_throwable(mut vmg, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "reg4d_dead", jolt.vm.value.JVal.nil()))
+                    .Return(jolt.vm.value.JVal.nil())
+                } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+                    if hid == h_tail {
+                        if is_dead {
+                            .Throw(jolt.vm.eval.make_throwable(mut vmg, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "reg4d_dead", jolt.vm.value.JVal.nil()))
+                        } else {
+                            .Return(fx(777))
+                        }
                     } else {
-                        .Ok(fx(777))
+                        jolt.rt.core_natives.dispatch_host_resumable(mut vmg, mut rt, hid, hargs)
                     }
+                } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+                    jolt.rt.core_natives.resume_host_cont(mut vmg, mut rt, ri, hargs)
                 } else {
-                    .Err(jolt.vm.eval.make_throwable(mut vmg, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unexpected", jolt.vm.value.JVal.nil()))
+                    .Return(jolt.vm.value.JVal.nil())
                 }
             }
             assert gc_calls >= 1u64
+            jolt.rt.core_natives.drain_cleaners(mut vm, mut rt)
             assert core(mut vm, mut rt, "deref", [counter]) == fx(1)
             assert vm.fibers[su].mutator_state is .AtSafepoint
             if is_dead {
@@ -2689,6 +2697,318 @@ test "jolt_rt_reg4i_uri_clj_eq_hashmap_and_port_idx_e2e" {
         vm,
         core(mut vm, mut rt, "pr-str", [res]),
         "[true true true true true false false :one :abad :bbad nil \"4294967296.com\" [\"Illegal character in port number\" 15] [\"[::1]\" 8080 \"\" \"x=1\"]]"
+    )
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_rt_wave2_resumable_callbacks_and_swap_cas_retry" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    let src = """
+    (let [a (atom 0)
+          f1 (jolt.fibers/spawn (fn [] (swap! a (fn [x] (jolt.fibers/yield) (+ x 10)))))
+          f2 (jolt.fibers/spawn (fn [] (swap! a (fn [x] (jolt.fibers/yield) (+ x 100)))))
+          ;; Yielding callbacks inside clojure.walk, clojure.string/replace, clojure.set/select, clojure.data.json/read-str, ConcurrentHashMap
+          w (clojure.walk/postwalk (fn [x] (jolt.fibers/yield) (if (number? x) (inc x) x)) {:a [1 2]})
+          s (clojure.string/replace "a1b2" #"\\d" (fn [m] (jolt.fibers/yield) (str "[" m "]")))
+          st (clojure.set/select (fn [x] (jolt.fibers/yield) (even? x)) #{1 2 3 4})
+          js (clojure.data.json/read-str "{\\\"k\\\": 5}" :key-fn (fn [k] (jolt.fibers/yield) (keyword k)) :value-fn (fn [k v] (jolt.fibers/yield) (+ v 1)))
+          chm (java.util.concurrent.ConcurrentHashMap.)
+          v1 (.computeIfAbsent chm :x (fn [k] (jolt.fibers/yield) 42))
+          rec-err (try
+                    (.computeIfAbsent chm :y (fn [k] (.computeIfAbsent chm :y (fn [_] 99))))
+                    (catch IllegalStateException e (ex-message e)))
+          _ (jolt.fibers/join f1)
+          _ (jolt.fibers/join f2)]
+      [@a w s st js v1 rec-err])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [res]),
+        "[110 {:a [2 3]} \"a[1]b[2]\" #{2 4} {:k 6} 42 \"Recursive update\"]"
+    )
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_rt_wave3_resumable_eval_load_string_macroexpand" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    let src = """
+    (do
+      (defmacro w3-yield-mac [x]
+        (jolt.fibers/yield)
+        (list (quote +) x 1))
+      (let [sib-done (atom false)
+            f (jolt.fibers/spawn (fn [] (jolt.fibers/yield) (reset! sib-done true)))
+            e1 (eval (quote (do (jolt.fibers/yield) 123)))
+            l1 (load-string "(jolt.fibers/yield) 456")
+            m1 (macroexpand-1 (quote (w3-yield-mac 9)))
+            _ (jolt.fibers/join f)]
+        [@sib-done e1 l1 m1]))
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [res]),
+        "[true 123 456 (+ 9 1)]"
+    )
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_rt_wave4_promises_futures_threads_and_async_timers" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    let src = """
+    (do
+      (def ^:dynamic *w4-dyn* :root)
+      (let [;; 1. Promise park/deliver + timed deref + GC liveness across parked waiter
+            p1 (promise)
+            p2 (promise)
+            p3 (promise)
+            _ (future (System/gc) (Thread/sleep 10) (deliver p1 :delivered))
+            v1 @p1
+            _ (future (Thread/sleep 10) (deliver p2 :fast))
+            v2 (deref p2 50 :timeout)
+            _ (future (Thread/sleep 100) (deliver p3 :slow))
+            v3 (deref p3 20 :timeout)
+            v4 (deref p3 -5 :neg)
+
+            ;; 2. Future dynamic binding conveyance, throwable preservation, cancel, timed .get
+            f-dyn (binding [*w4-dyn* :conveyed] (future *w4-dyn*))
+            f-err (future (throw (ex-info "boom-w4" {:code 42})))
+            err-res (try @f-err (catch Exception e [(ex-message e) (:code (ex-data e))]))
+            f-can (future (Thread/sleep 500) :never)
+            can-waiter (jolt.fibers/spawn (fn [] (try @f-can (catch java.util.concurrent.CancellationException _ :cancelled))))
+            _ (jolt.fibers/yield)
+            can-ok (future-cancel f-can)
+            can-res (jolt.fibers/join can-waiter)
+            f-to (future (Thread/sleep 200) :late)
+            to-res (try (.get f-to 10 java.util.concurrent.TimeUnit/MILLISECONDS)
+                        (catch java.util.concurrent.TimeoutException _ :timed-out))
+
+            ;; 3. Thread.start / join / sleep / currentThread / interrupt
+            t-log (atom nil)
+            t1 (Thread. (fn []
+                          (Thread/sleep 15)
+                          (reset! t-log (.getName (Thread/currentThread))))
+                        "w4-worker")
+            _ (.start t1)
+            _ (.join t1)
+            t-int-log (atom nil)
+            t2 (Thread. (fn []
+                          (try
+                            (Thread/sleep 1000)
+                            (reset! t-int-log :slept)
+                            (catch InterruptedException _
+                              (reset! t-int-log :interrupted)))))
+            _ (.start t2)
+            _ (jolt.fibers/yield)
+            _ (.interrupt t2)
+            _ (.join t2)
+
+            ;; 4. core.async/go-thunk rendezvous & real core.async/timeout with GC
+            ch (clojure.core.async/chan)
+            g1 (clojure.core.async/go (clojure.core.async/>! ch :hello-go) :g1-done)
+            g2 (clojure.core.async/go (let [x (clojure.core.async/<! ch)] [x (clojure.core.async/<! g1)]))
+            go-res (clojure.core.async/<!! g2)
+            t-ord (atom [])
+            gt1 (clojure.core.async/go
+                  (let [tc (clojure.core.async/timeout 30)]
+                    (System/gc)
+                    (clojure.core.async/<! tc)
+                    (swap! t-ord conj :t30)))
+            gt2 (clojure.core.async/go
+                  (clojure.core.async/<! (clojure.core.async/timeout 10))
+                  (swap! t-ord conj :t10))
+            _ (clojure.core.async/<!! gt1)
+            _ (clojure.core.async/<!! gt2)]
+        [v1 v2 v3 v4 @f-dyn err-res can-ok (future-cancelled? f-can) can-res to-res @t-log @t-int-log go-res @t-ord]))
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [res]),
+        "[:delivered :fast :timeout :neg :conveyed [\"boom-w4\" 42] true true :cancelled :timed-out \"w4-worker\" :interrupted [:hello-go :g1-done] [:t10 :t30]]"
+    )
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_rt_wave4_async_agents_refqueue_and_nonreentrant_cleaners" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    let src = """
+    (let [;; 1. Real parking await-for & per-fiber release-pending-sends
+          a (agent 0)
+          b (agent 0)
+          _ (send a (fn [x]
+                      (send b + 10)
+                      (Thread/sleep 50)
+                      (+ x 1)))
+          af-early (await-for 10 a)
+          af-late (await-for 100 a)
+          _ (await b)
+
+          ;; 2. Parking ReferenceQueue.remove() woken post-GC
+          rq (java.lang.ref.ReferenceQueue.)
+          wr-box (atom nil)
+          waiter (jolt.fibers/spawn (fn [] (.remove rq)))
+          _ (jolt.fibers/yield)
+          _ ((fn []
+               (let [obj (Object.)]
+                 (reset! wr-box (java.lang.ref.WeakReference. obj rq))
+                 nil)))
+          _ (System/gc)
+          got-wr (jolt.fibers/join waiter)
+          rq-ok (identical? got-wr @wr-box)
+
+          ;; 3. Async Cleaner never runs synchronously inside System/gc; runs on drain-cleaners!
+          cl (java.lang.ref.Cleaner/create)
+          cleaned (atom 0)
+          _ ((fn []
+               (let [obj (Object.)]
+                 (.register cl obj (fn [] (swap! cleaned inc)))
+                 nil)))
+          _ (System/gc)
+          before-drain @cleaned
+          _ (jolt.host/drain-cleaners!)
+          after-drain @cleaned]
+      [af-early af-late @a @b rq-ok before-drain after-drain])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [res]),
+        "[false true 1 10 true 0 1]"
+    )
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_rt_wave5_monitors_reentrant_locks_2phase_condition_and_juc" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    let src = """
+    (let [;; 1. locking mutual exclusion, reentrancy, nil NPE, and kill handoff
+          mon (Object.)
+          log (atom [])
+          f1 (jolt.fibers/spawn (fn []
+                                  (locking mon
+                                    (locking mon
+                                      (swap! log conj :f1-in)
+                                      (System/gc)
+                                      (Thread/sleep 20)
+                                      (swap! log conj :f1-out)))))
+          _ (jolt.fibers/yield)
+          f2 (jolt.fibers/spawn (fn []
+                                  (locking mon
+                                    (swap! log conj :f2-in)
+                                    (swap! log conj :f2-out))))
+          _ (jolt.fibers/join f1)
+          _ (jolt.fibers/join f2)
+          npe-ok (try (locking nil :bad) (catch NullPointerException _ true))
+          ;; Kill fiber holding monitor -> waiter acquires cleanly
+          mon2 (Object.)
+          fk (jolt.fibers/spawn (fn [] (locking mon2 (Thread/sleep 500))))
+          _ (jolt.fibers/yield)
+          fw (jolt.fibers/spawn (fn [] (locking mon2 :acquired-after-kill)))
+          _ (jolt.fibers/yield)
+          _ (jolt.fibers/kill! fk (ex-info "boom" {}))
+          kill-handoff (jolt.fibers/join fw)
+
+          ;; 2. ReentrantLock + 2-phase Condition.await with interrupt during Phase 1
+          rl (java.util.concurrent.locks.ReentrantLock.)
+          cond (.newCondition rl)
+          cond-res (atom nil)
+          phase-log (atom [])
+          t-wait (Thread. (fn []
+                            (.lock rl)
+                            (.lock rl)
+                            (try
+                              (swap! phase-log conj :await-start)
+                              (.await cond)
+                              (reset! cond-res :unexpected)
+                              (catch InterruptedException _
+                                (swap! phase-log conj :caught)
+                                (reset! cond-res [(.isHeldByCurrentThread rl) (.getHoldCount rl)]))
+                              (finally
+                                (.unlock rl)
+                                (.unlock rl)))))
+          _ (.start t-wait)
+          _ (jolt.fibers/yield)
+          _ (.lock rl)
+          _ (.interrupt t-wait)
+          _ (Thread/sleep 15)
+          _ (swap! phase-log conj :holder-before-unlock)
+          _ (.unlock rl)
+          _ (.join t-wait)
+
+          ;; 3. ReentrantReadWriteLock per-fiber read holds & writer exclusion
+          rw (java.util.concurrent.locks.ReentrantReadWriteLock.)
+          rlk (.readLock rw)
+          wlk (.writeLock rw)
+          rw-log (atom [])
+          r1 (jolt.fibers/spawn (fn [] (.lock rlk) (let [hc (.getReadHoldCount rw)] (Thread/sleep 20) (.unlock rlk) hc)))
+          r2 (jolt.fibers/spawn (fn [] (.lock rlk) (let [hc (.getReadHoldCount rw)] (Thread/sleep 20) (.unlock rlk) hc)))
+          _ (jolt.fibers/yield)
+          w1 (jolt.fibers/spawn (fn [] (.lock wlk) (swap! rw-log conj (.isWriteLockedByCurrentThread rw)) (.unlock wlk)))
+          r1h (jolt.fibers/join r1)
+          r2h (jolt.fibers/join r2)
+          _ (jolt.fibers/join w1)
+
+          ;; 4. CountDownLatch, Semaphore, CyclicBarrier, LinkedBlockingQueue, CompletableFuture, ExecutorService
+          latch (java.util.concurrent.CountDownLatch. 2)
+          _ (future (Thread/sleep 10) (.countDown latch))
+          _ (future (Thread/sleep 15) (.countDown latch))
+          _ (.await latch)
+          latch-done (.getCount latch)
+
+          sem (java.util.concurrent.Semaphore. 1)
+          _ (.acquire sem)
+          sem-to (.tryAcquire sem 5 java.util.concurrent.TimeUnit/MILLISECONDS)
+          _ (future (Thread/sleep 10) (.release sem))
+          _ (.acquire sem)
+          _ (.release sem)
+
+          cb-act (atom 0)
+          cb (java.util.concurrent.CyclicBarrier. 2 (fn [] (swap! cb-act inc)))
+          cb1 (future (.await cb))
+          cb2 (future (.await cb))
+          cb-res (sort [@cb1 @cb2])
+
+          bq (java.util.concurrent.LinkedBlockingQueue. 1)
+          _ (.put bq :a)
+          bq-putter (future (.put bq :b) :put-done)
+          _ (jolt.fibers/yield)
+          bq1 (.take bq)
+          bq2 (.take bq)
+          bq-p @bq-putter
+
+          cf (java.util.concurrent.CompletableFuture.)
+          _ (future (Thread/sleep 10) (.complete cf 99))
+          cf-v (.get cf)
+
+          ex (java.util.concurrent.Executors/newFixedThreadPool 2)
+          ft (.submit ex (fn [] (Thread/sleep 10) (+ 40 2)))
+          ex-v (.get ft)
+          _ (.shutdown ex)
+          ex-term (.awaitTermination ex 100 java.util.concurrent.TimeUnit/MILLISECONDS)]
+      [@log npe-ok kill-handoff @phase-log @cond-res [r1h r2h @rw-log] latch-done sem-to [@cb-act cb-res] [bq1 bq2 bq-p] cf-v [ex-v ex-term]])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [res]),
+        "[[:f1-in :f1-out :f2-in :f2-out] true :acquired-after-kill [:await-start :holder-before-unlock :caught] [true 2] [1 1 [true]] 0 false [1 (0 1)] [:a :b :put-done] 99 [42 true]]"
     )
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)

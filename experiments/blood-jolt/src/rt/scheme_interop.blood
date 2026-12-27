@@ -1465,3 +1465,118 @@ pub fn dispatch_scheme_host(
     }
     .None
 }
+
+pub fn dispatch_scheme_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    full_name: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    if full_name == "jolt.scheme/call" {
+        if args.is_empty() || !args[0].is_string() {
+            return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "scheme/call expects string name")))
+        }
+        let nm = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
+        let proc = match scheme_proc(mut vm, mut rt, nm) {
+            .Ok(p) => p
+            .Err(e) => return .Some(.Throw(e))
+        }
+        let call_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() - 1)
+        for i in 1..args.len() { call_args.push(args[i]) }
+        return .Some(.TailCall { callee: proc, args: move call_args })
+    }
+    if full_name == "__scheme_proc/apply" {
+        if args.len() < 2 {
+            return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "apply expects proc and args")))
+        }
+        let call_args: Vec<jolt.vm.value.JVal> = []
+        for i in 1..(args.len() - 1) { call_args.push(args[i]) }
+        let tail = match scheme_list_to_vec(vm.heap, args[args.len() - 1]) {
+            .Ok(v) => move v
+            .Err(m) => return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m)))
+        }
+        for t in tail { call_args.push(t) }
+        return .Some(.TailCall { callee: args[0], args: move call_args })
+    }
+    if full_name == "__scheme_proc/map" {
+        if args.len() < 2 {
+            return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "map expects proc and list")))
+        }
+        let proc = args[0]
+        let lists: Vec<Vec<jolt.vm.value.JVal>> = []
+        let min_len: u64 = 1_000_000
+        for i in 1..args.len() {
+            let xs = match scheme_list_to_vec(vm.heap, args[i]) {
+                .Ok(v) => move v
+                .Err(m) => return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, m)))
+            }
+            if xs.len() < min_len { min_len = xs.len() }
+            lists.push(move xs)
+        }
+        if min_len == 0 {
+            return .Some(.Return(scheme_list_from_slice(mut vm.heap, [])))
+        }
+        let n_lists = lists.len()
+        let first_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n_lists)
+        for li in 0..n_lists { first_args.push(lists[li][0]) }
+        // state_regs = [proc, out_vec, row1_args..., row2_args..., ...]
+        let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(2 + (min_len - 1) * n_lists)
+        st.push(proc)
+        st.push(vm.heap.empty_vec_val)
+        for row in 1..min_len {
+            for li in 0..n_lists { st.push(lists[li][row]) }
+        }
+        return .Some(.CallAndResume {
+            cont_kind: jolt.rt.core_natives.RT_CONT_SCHEME_MAP
+            step: 0u32
+            meta0: n_lists
+            meta1: 0u64
+            state_regs: move st
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: true
+            callee: proc
+            args: move first_args
+        })
+    }
+    .None
+}
+
+pub fn resume_scheme_cont(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ri: jolt.vm.eval.HostResumeInfo,
+    state: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let _ = rt
+    if ri.cont_kind == jolt.rt.core_natives.RT_CONT_SCHEME_MAP {
+        let proc = state[0]
+        let out_vec = jolt.vm.ops.vec_conj(mut vm.heap, state[1], ri.val).ok() ?? state[1]
+        let n_lists = ri.meta0
+        let next_row = ri.meta1
+        let base_off = 2u64 + next_row * n_lists
+        if base_off + n_lists <= state.len() {
+            let call_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n_lists)
+            for li in 0..n_lists { call_args.push(state[base_off + li]) }
+            let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+            st.push(proc)
+            st.push(out_vec)
+            for k in 2..state.len() { st.push(state[k]) }
+            return .CallAndResume {
+                cont_kind: jolt.rt.core_natives.RT_CONT_SCHEME_MAP
+                step: 0u32
+                meta0: n_lists
+                meta1: next_row + 1u64
+                state_regs: move st
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: proc
+                args: move call_args
+            }
+        }
+        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, out_vec)
+        return .Return(scheme_list_from_slice(mut vm.heap, items))
+    }
+    .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown scheme continuation ${ri.cont_kind}"))
+}

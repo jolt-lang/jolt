@@ -118,6 +118,8 @@ pub const JVM_KIND_LIST_ITERATOR: u32 = 103
 pub const JVM_KIND_STRING_TOKENIZER: u32 = 104
 pub const JVM_KIND_VAR_UNBOUND: u32 = 105
 pub const JVM_KIND_VAR_TBOX: u32 = 106
+pub const JVM_KIND_CONDITION: u32 = 107
+pub const JVM_KIND_COUNT_DOWN_LATCH: u32 = 108
 
 pub const BYTE_ORDER_BIG_ENDIAN: u32 = 0
 pub const BYTE_ORDER_LITTLE_ENDIAN: u32 = 1
@@ -445,38 +447,39 @@ pub struct MatcherData {
     pub anchoring_bounds: bool
 }
 
-@derive(Copy)
 pub struct CompletableFutureData {
     pub done: bool
     pub cancelled: bool
     pub exceptional: bool
     pub val: jolt.vm.value.JVal
     pub exc: jolt.vm.value.JVal
+    pub waiters: Vec<jolt.vm.stack.FiberWaiter>
 }
 
-@derive(Copy)
 pub struct ExecutorData {
     pub kind: u8
     pub shutdown: bool
     pub terminated: bool
     pub pool_size: i32
+    pub active_tasks: u64
+    pub term_waiters: Vec<jolt.vm.stack.FiberWaiter>
 }
 
-@derive(Copy)
 pub struct CyclicBarrierData {
     pub parties: i32
     pub waiting: i32
     pub broken: bool
+    pub generation: u64
     pub action: jolt.vm.value.JVal
+    pub waiters: Vec<jolt.vm.stack.FiberWaiter>
 }
 
-@derive(Copy)
 pub struct SemaphoreData {
     pub permits: i32
     pub fair: bool
+    pub waiters: Vec<(jolt.vm.stack.FiberWaiter, i32)>
 }
 
-@derive(Copy)
 pub struct FutureTaskData {
     pub callable: jolt.vm.value.JVal
     pub result: jolt.vm.value.JVal
@@ -484,17 +487,22 @@ pub struct FutureTaskData {
     pub done: bool
     pub cancelled: bool
     pub has_exc: bool
+    pub waiters: Vec<jolt.vm.stack.FiberWaiter>
 }
 
 pub struct BlockingQueueData {
     pub items: Vec<jolt.vm.value.JVal>
     pub capacity: i32
+    pub take_waiters: Vec<jolt.vm.stack.FiberWaiter>
+    pub put_waiters: Vec<(jolt.vm.stack.FiberWaiter, jolt.vm.value.JVal)>
 }
 
 pub struct ReentrantLockData {
     pub hold_count: i32
     pub fair: bool
-    pub owner_name: str
+    pub owner_fiber_id: u64
+    pub owner_slot: u32
+    pub waiters: Vec<jolt.vm.stack.FiberWaiter>
 }
 
 pub struct RwLockData {
@@ -503,7 +511,23 @@ pub struct RwLockData {
     pub fair: bool
     pub read_lock_val: jolt.vm.value.JVal
     pub write_lock_val: jolt.vm.value.JVal
-    pub owner_name: str
+    pub write_owner_fiber_id: u64
+    pub write_owner_slot: u32
+    pub read_holders: Map<u64, i32>
+    pub read_waiters: Vec<jolt.vm.stack.FiberWaiter>
+    pub write_waiters: Vec<jolt.vm.stack.FiberWaiter>
+}
+
+pub struct ConditionData {
+    pub lock_kind: u32
+    pub lock_pidx: u32
+    pub lock_val: jolt.vm.value.JVal
+    pub waiters: Vec<jolt.vm.stack.FiberWaiter>
+}
+
+pub struct CountDownLatchData {
+    pub count: i64
+    pub waiters: Vec<jolt.vm.stack.FiberWaiter>
 }
 
 pub struct ThreadData {
@@ -517,6 +541,9 @@ pub struct ThreadData {
     pub alive: bool
     pub interrupted: bool
     pub state: u8
+    pub fiber_slot: u32
+    pub fiber_id: u64
+    pub join_waiters: Vec<jolt.vm.stack.FiberWaiter>
 }
 
 pub struct ThreadBuilderData {
@@ -633,6 +660,7 @@ pub struct ZipOutStreamData {
 
 pub struct RefQueueData {
     pub items: Vec<jolt.vm.value.JVal>
+    pub waiters: Vec<jolt.vm.stack.FiberWaiter>
 }
 
 @derive(Copy)
@@ -642,6 +670,7 @@ pub struct WeakRefData {
     pub referent: jolt.vm.value.JVal
     pub referent_gen: u32
     pub queue_idx: Option<u32>
+    pub queue_val: jolt.vm.value.JVal
     pub enqueued: bool
     pub cleared: bool
 }
@@ -732,6 +761,8 @@ pub struct JvmStore {
     pub blocking_queues: Vec<BlockingQueueData>
     pub reentrant_locks: Vec<ReentrantLockData>
     pub rw_locks: Vec<RwLockData>
+    pub conditions: Vec<ConditionData>
+    pub latches: Vec<CountDownLatchData>
     pub threads: Vec<ThreadData>
     pub thread_builders: Vec<ThreadBuilderData>
     pub thread_factories: Vec<ThreadBuilderData>
@@ -883,6 +914,8 @@ pub fn JvmStore.new() -> JvmStore {
         blocking_queues: []
         reentrant_locks: []
         rw_locks: []
+        conditions: []
+        latches: []
         threads: []
         thread_builders: []
         thread_factories: []
@@ -1178,7 +1211,14 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
         }
         return
     }
-    // WeakRefData.referent and CleanableData.referent are intentionally NOT strongly visited!
+    // WeakRefData.referent and CleanableData.referent are intentionally NOT strongly visited,
+    // but WeakRefData.queue_val IS strongly rooted while the WeakReference itself is live!
+    if kind == JVM_KIND_WEAK_REF && idx < store.weak_refs.len() {
+        if !store.weak_refs[idx].queue_val.is_nil() {
+            out_roots.push(store.weak_refs[idx].queue_val)
+        }
+        return
+    }
     if kind == JVM_KIND_CLEANABLE && idx < store.cleanables.len() {
         if !store.cleanables[idx].cleaned {
             out_roots.push(store.cleanables[idx].thunk)
@@ -1196,6 +1236,90 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
     if kind == JVM_KIND_VAR_TBOX && idx < store.tbox_items.len() {
         out_roots.push(store.tbox_items[idx].thread)
         out_roots.push(store.tbox_items[idx].val)
+        return
+    }
+    if kind == JVM_KIND_CONDITION && idx < store.conditions.len() {
+        out_roots.push(store.conditions[idx].lock_val)
+    }
+}
+
+priv fn prune_and_collect_waiters(
+    fibers: [jolt.vm.stack.Fiber],
+    ws: [jolt.vm.stack.FiberWaiter],
+    mut out_fibers: Vec<u32>
+) -> Vec<jolt.vm.stack.FiberWaiter> {
+    let kept: Vec<jolt.vm.stack.FiberWaiter> = []
+    for wi in 0..ws.len() {
+        let w = ws[wi]
+        if jolt.vm.fiber.is_fiber_waiter_live(fibers, w) {
+            kept.push(w)
+            out_fibers.push(w.fiber_slot)
+        }
+    }
+    move kept
+}
+
+pub fn gc_visit_jvm_obj_with_waiters(
+    fibers: [jolt.vm.stack.Fiber],
+    mut store: JvmStore,
+    kind: u32,
+    payload_idx: u32,
+    mut out_roots: Vec<jolt.vm.value.JVal>,
+    mut out_fibers: Vec<u32>
+) {
+    gc_visit_jvm_obj(store, kind, payload_idx, mut out_roots)
+    let idx = payload_idx.to_u64()
+    if kind == JVM_KIND_THREAD && idx < store.threads.len() && !store.threads[idx].join_waiters.is_empty() {
+        store.threads[idx].join_waiters = prune_and_collect_waiters(fibers, store.threads[idx].join_waiters, mut out_fibers)
+    } else if kind == JVM_KIND_REF_QUEUE && idx < store.ref_queues.len() && !store.ref_queues[idx].waiters.is_empty() {
+        store.ref_queues[idx].waiters = prune_and_collect_waiters(fibers, store.ref_queues[idx].waiters, mut out_fibers)
+    } else if kind == JVM_KIND_REENTRANT_LOCK && idx < store.reentrant_locks.len() && !store.reentrant_locks[idx].waiters.is_empty() {
+        store.reentrant_locks[idx].waiters = prune_and_collect_waiters(fibers, store.reentrant_locks[idx].waiters, mut out_fibers)
+    } else if (kind == JVM_KIND_RW_LOCK || kind == JVM_KIND_RW_READ_LOCK || kind == JVM_KIND_RW_WRITE_LOCK) && idx < store.rw_locks.len() {
+        if !store.rw_locks[idx].read_waiters.is_empty() {
+            store.rw_locks[idx].read_waiters = prune_and_collect_waiters(fibers, store.rw_locks[idx].read_waiters, mut out_fibers)
+        }
+        if !store.rw_locks[idx].write_waiters.is_empty() {
+            store.rw_locks[idx].write_waiters = prune_and_collect_waiters(fibers, store.rw_locks[idx].write_waiters, mut out_fibers)
+        }
+    } else if kind == JVM_KIND_CONDITION && idx < store.conditions.len() && !store.conditions[idx].waiters.is_empty() {
+        store.conditions[idx].waiters = prune_and_collect_waiters(fibers, store.conditions[idx].waiters, mut out_fibers)
+    } else if kind == JVM_KIND_COUNT_DOWN_LATCH && idx < store.latches.len() && !store.latches[idx].waiters.is_empty() {
+        store.latches[idx].waiters = prune_and_collect_waiters(fibers, store.latches[idx].waiters, mut out_fibers)
+    } else if kind == JVM_KIND_SEMAPHORE && idx < store.semaphores.len() && !store.semaphores[idx].waiters.is_empty() {
+        let kept: Vec<(jolt.vm.stack.FiberWaiter, i32)> = []
+        for wi in 0..store.semaphores[idx].waiters.len() {
+            let pair = store.semaphores[idx].waiters[wi]
+            if jolt.vm.fiber.is_fiber_waiter_live(fibers, pair.0) {
+                kept.push(pair)
+                out_fibers.push(pair.0.fiber_slot)
+            }
+        }
+        store.semaphores[idx].waiters = move kept
+    } else if kind == JVM_KIND_CYCLIC_BARRIER && idx < store.cyclic_barriers.len() && !store.cyclic_barriers[idx].waiters.is_empty() {
+        store.cyclic_barriers[idx].waiters = prune_and_collect_waiters(fibers, store.cyclic_barriers[idx].waiters, mut out_fibers)
+    } else if kind == JVM_KIND_BLOCKING_QUEUE && idx < store.blocking_queues.len() {
+        if !store.blocking_queues[idx].take_waiters.is_empty() {
+            store.blocking_queues[idx].take_waiters = prune_and_collect_waiters(fibers, store.blocking_queues[idx].take_waiters, mut out_fibers)
+        }
+        if !store.blocking_queues[idx].put_waiters.is_empty() {
+            let kept: Vec<(jolt.vm.stack.FiberWaiter, jolt.vm.value.JVal)> = []
+            for wi in 0..store.blocking_queues[idx].put_waiters.len() {
+                let pair = store.blocking_queues[idx].put_waiters[wi]
+                if jolt.vm.fiber.is_fiber_waiter_live(fibers, pair.0) {
+                    kept.push(pair)
+                    out_fibers.push(pair.0.fiber_slot)
+                    out_roots.push(pair.1)
+                }
+            }
+            store.blocking_queues[idx].put_waiters = move kept
+        }
+    } else if kind == JVM_KIND_COMPLETABLE_FUTURE && idx < store.completable_futures.len() && !store.completable_futures[idx].waiters.is_empty() {
+        store.completable_futures[idx].waiters = prune_and_collect_waiters(fibers, store.completable_futures[idx].waiters, mut out_fibers)
+    } else if kind == JVM_KIND_FUTURE_TASK && idx < store.future_tasks.len() && !store.future_tasks[idx].waiters.is_empty() {
+        store.future_tasks[idx].waiters = prune_and_collect_waiters(fibers, store.future_tasks[idx].waiters, mut out_fibers)
+    } else if kind == JVM_KIND_EXECUTOR && idx < store.executors.len() && !store.executors[idx].term_waiters.is_empty() {
+        store.executors[idx].term_waiters = prune_and_collect_waiters(fibers, store.executors[idx].term_waiters, mut out_fibers)
     }
 }
 
@@ -1719,7 +1843,10 @@ pub fn gc_sweep_jvm_store(heap: jolt.vm.heap.Heap, mut store: JvmStore) {
         }
     }
     for i in 0..live_th.len() {
-        if !live_th[i] { store.threads[i].target = nil_v }
+        if !live_th[i] {
+            store.threads[i].target = nil_v
+            if !store.threads[i].join_waiters.is_empty() { store.threads[i].join_waiters.clear() }
+        }
     }
     for i in 0..live_ul.len() {
         if !live_ul[i] && !store.unmod_lists[i].is_empty() { store.unmod_lists[i].clear() }
@@ -1746,7 +1873,10 @@ pub fn gc_sweep_jvm_store(heap: jolt.vm.heap.Heap, mut store: JvmStore) {
         }
     }
     for i in 0..live_rq.len() {
-        if !live_rq[i] && !store.ref_queues[i].items.is_empty() { store.ref_queues[i].items.clear() }
+        if !live_rq[i] {
+            if !store.ref_queues[i].items.is_empty() { store.ref_queues[i].items.clear() }
+            if !store.ref_queues[i].waiters.is_empty() { store.ref_queues[i].waiters.clear() }
+        }
     }
     for i in 0..live_ds.len() {
         if !live_ds[i] && !store.dir_streams[i].items.is_empty() { store.dir_streams[i].items.clear() }

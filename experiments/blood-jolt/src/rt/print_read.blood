@@ -1062,6 +1062,31 @@ priv fn write_obj(
                 out.push_str(" {:status :pending, :val nil}]")
             }
         }
+        .Future { val, err, realized, cancelled, .. } => {
+            out.push_str("#object[clojure.core$$future_call 0x")
+            push_hex_u32(mut out, oid)
+            if cancelled {
+                out.push_str(" {:status :cancelled, :val nil}]")
+            } else if realized && !err.is_nil() {
+                out.push_str(" {:status :failed, :val ")
+                if depth_exceeded(opts, depth + 1) {
+                    out.push_byte('#')
+                } else {
+                    write_val(mut out, heap, err, opts, depth + 1)
+                }
+                out.push_str("}]")
+            } else if realized {
+                out.push_str(" {:status :ready, :val ")
+                if depth_exceeded(opts, depth + 1) {
+                    out.push_byte('#')
+                } else {
+                    write_val(mut out, heap, val, opts, depth + 1)
+                }
+                out.push_str("}]")
+            } else {
+                out.push_str(" {:status :pending, :val nil}]")
+            }
+        }
         .Protocol { name, ns_name, .. } => {
             out.push_str("#object[jolt.Protocol ")
             if !ns_name.is_empty() {
@@ -1718,6 +1743,7 @@ pub fn str_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
                 .Volatile { .. } => return ideref_str("clojure.lang.Volatile", v.as_obj_id())
                 .Delay { .. } => return ideref_str("clojure.lang.Delay", v.as_obj_id())
                 .Promise { .. } => return ideref_str("clojure.core$$promise$$reify__1", v.as_obj_id())
+                .Future { .. } => return ideref_str("clojure.core$$future_call", v.as_obj_id())
                 .Reduced(_) => return ideref_str("clojure.lang.Reduced", v.as_obj_id())
                 .Throwable { class_id, message, data, .. } => {
                     let out = std.bytes.Bytes.new()

@@ -4477,3 +4477,73 @@ test "jolt_jit_reg4e_h02_single_fiber_yield_gc_park_stops" {
         }
     }
 }
+
+test "jolt_jit_wave1_tier1_across_resumable_host_cont" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let vm = jolt.vm.eval.Vm.new()
+            let h_repeat = jolt.vm.eval.register_host_fn(mut vm, "test.jit.w1/repeat")
+            // Inner hot JITted fn: f(x) = x + 5
+            let inner_p = make_proto("jit_w1_inner", 1u16, 2u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 5i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            let inner_pid = jolt.vm.eval.register_proto(mut vm, move inner_p).ok() ?? 0u32
+            let inner_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+                proto_id: inner_pid, upvalues: [], meta: jolt.vm.value.JVal.nil()
+            })
+
+            // Outer fn calls h_repeat(inner_cl) then adds 100
+            let outer_code: Vec<u32> = [
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16)
+            ]
+            jolt.vm.bytecode.push_wide_reg(mut outer_code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, 0u16, h_repeat.to_u16(), 1u32)
+            outer_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 100i16))
+            outer_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 1u8))
+            outer_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+            let outer_pid = jolt.vm.eval.register_proto(mut vm, make_proto("jit_w1_outer", 0u16, 3u16, move outer_code, [inner_cl])).ok() ?? 0u32
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            engine.hot_threshold = 1u64
+            let _ = jolt.jit.runtime.jit_compile_proto(mut engine, mut vm.protos[inner_pid.to_u64()])
+
+            let slot = setup_manual_frame(mut vm, outer_pid, [])
+            let su = slot.to_u64()
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.fibers[su].state = .Ready
+            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+            jolt.jit.runtime.jit_run_scheduler_resumable(mut engine, mut vm) { mut vm2, ev, hid, args, ri =>
+                if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+                    let _ = jolt.vm.eval.collect_vm_gc(mut vm2)
+                    .Return(jolt.vm.value.JVal.nil())
+                } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL && hid == h_repeat {
+                    .CallAndResume {
+                        cont_kind: 10u32, step: 0u32, meta0: 3u64, meta1: 0u64,
+                        state_regs: [args[0]], catch_throw: false, has_cleanup: false, replay_safe: true,
+                        callee: args[0], args: [jolt.vm.value.JVal.fixnum(1)]
+                    }
+                } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME && ri.cont_kind == 10u32 {
+                    let rem = ri.meta0 - 1u64
+                    let cur_v = ri.val.as_fixnum()
+                    if rem == 0u64 {
+                        .Return(jolt.vm.value.JVal.fixnum(cur_v))
+                    } else {
+                        .CallAndResume {
+                            cont_kind: 10u32, step: ri.step + 1u32, meta0: rem, meta1: 0u64,
+                            state_regs: [args[0]], catch_throw: false, has_cleanup: false, replay_safe: true,
+                            callee: args[0], args: [jolt.vm.value.JVal.fixnum(cur_v)]
+                        }
+                    }
+                } else {
+                    .Throw(jolt.vm.eval.make_throwable(mut vm2, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unexpected", jolt.vm.value.JVal.nil()))
+                }
+            }
+            assert vm.fibers[su].state is .Done
+            // 1 + 5 + 5 + 5 = 16, then + 100 = 116
+            assert vm.fibers[su].result.as_fixnum() == 116
+        }
+    }
+}

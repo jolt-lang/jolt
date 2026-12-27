@@ -34,6 +34,7 @@ pub struct Channel {
     pub alive: bool
     pub marked: bool
     pub id: u32
+    pub gen: u32
     pub buf_kind: BufferKind
     pub buf: Vec<jolt.vm.value.JVal>
     pub buf_head: u64
@@ -69,11 +70,12 @@ pub struct AltsOp {
     pub val: jolt.vm.value.JVal
 }
 
-pub fn Channel.new(id: u32, buf_kind: BufferKind) -> Channel {
+pub fn Channel.new_with_gen(id: u32, gen: u32, buf_kind: BufferKind) -> Channel {
     Channel {
         alive: true
         marked: false
         id
+        gen
         buf_kind
         buf: []
         buf_head: 0
@@ -83,6 +85,10 @@ pub fn Channel.new(id: u32, buf_kind: BufferKind) -> Channel {
         puts: []
         puts_head: 0
     }
+}
+
+pub fn Channel.new(id: u32, buf_kind: BufferKind) -> Channel {
+    Channel.new_with_gen(id, 1u32, buf_kind)
 }
 
 pub fn buf_len(ch: Channel) -> u64 {
@@ -467,6 +473,7 @@ pub fn chan_close(
 pub fn clear_dead_channel(mut ch: Channel) {
     ch.alive = false
     ch.marked = false
+    ch.gen = ch.gen.wrapping_add(1u32)
     ch.buf.clear()
     ch.buf_head = 0
     ch.takes.clear()

@@ -749,13 +749,13 @@ test "jolt_vm_image_rejections_header_integrity_and_truncation" {
 }
 
 test "jolt_vm_image_l05_rejects_heap_schema_v1" {
-    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 3u32
+    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 4u32
     let vm = jolt.vm.eval.Vm.new()
     let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else {
         assert false
         return
     }
-    assert bytes[16] == 3u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
+    assert bytes[16] == 4u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
     let old_v1 = bytes.clone()
     write_u32_le(mut old_v1, 16u64, 1u32)
     match jolt.vm.image.thaw_vm_default(old_v1, TEST_FP) {
@@ -866,7 +866,7 @@ test "jolt_vm_image_rejects_live_transient_and_runtime_handles" {
     let _ = jolt.vm.heap.alloc_obj(mut vm11.heap, .Promise {
         val: jolt.vm.value.JVal.nil()
         realized: false
-        waiters: [1u64]
+        waiters: [jolt.vm.stack.FiberWaiter { fiber_slot: 0u32, fiber_id: 1u64, wait_gen: 1u64, result_reg: 0u16, flags: 0u16 }]
     })
     assert jolt.vm.image.freeze_vm(vm11, TEST_FP).is_err()
 }

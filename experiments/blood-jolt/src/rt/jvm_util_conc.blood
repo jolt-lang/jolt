@@ -3257,7 +3257,7 @@ pub fn dispatch_time_unit_method(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm
 pub fn completable_future_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
     let p = store.completable_futures.len().to_u32()
     store.completable_futures.push(jolt.rt.jvm_nio_util.CompletableFutureData {
-        done: false, cancelled: false, exceptional: false, val: jolt.vm.value.JVal.nil(), exc: jolt.vm.value.JVal.nil()
+        done: false, cancelled: false, exceptional: false, val: jolt.vm.value.JVal.nil(), exc: jolt.vm.value.JVal.nil(), waiters: []
     })
     jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_COMPLETABLE_FUTURE, jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE, p)
 }
@@ -3266,7 +3266,7 @@ pub fn dispatch_completable_future_static(mut heap: jolt.vm.heap.Heap, mut store
     if member == "completedFuture" && args.len() == 1 {
         let p = store.completable_futures.len().to_u32()
         store.completable_futures.push(jolt.rt.jvm_nio_util.CompletableFutureData {
-            done: true, cancelled: false, exceptional: false, val: args[0], exc: jolt.vm.value.JVal.nil()
+            done: true, cancelled: false, exceptional: false, val: args[0], exc: jolt.vm.value.JVal.nil(), waiters: []
         })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_COMPLETABLE_FUTURE, jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE, p))
     }
@@ -3274,7 +3274,7 @@ pub fn dispatch_completable_future_static(mut heap: jolt.vm.heap.Heap, mut store
         if args[0].is_nil() { return .Err("NullPointerException") }
         let p = store.completable_futures.len().to_u32()
         store.completable_futures.push(jolt.rt.jvm_nio_util.CompletableFutureData {
-            done: true, cancelled: false, exceptional: true, val: jolt.vm.value.JVal.nil(), exc: args[0]
+            done: true, cancelled: false, exceptional: true, val: jolt.vm.value.JVal.nil(), exc: args[0], waiters: []
         })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_COMPLETABLE_FUTURE, jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE, p))
     }
@@ -3284,7 +3284,7 @@ pub fn dispatch_completable_future_static(mut heap: jolt.vm.heap.Heap, mut store
                 if k == jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE && store.completable_futures[fp.to_u64()].exceptional {
                     let p = store.completable_futures.len().to_u32()
                     store.completable_futures.push(jolt.rt.jvm_nio_util.CompletableFutureData {
-                        done: true, cancelled: false, exceptional: true, val: jolt.vm.value.JVal.nil(), exc: store.completable_futures[fp.to_u64()].exc
+                        done: true, cancelled: false, exceptional: true, val: jolt.vm.value.JVal.nil(), exc: store.completable_futures[fp.to_u64()].exc, waiters: []
                     })
                     return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_COMPLETABLE_FUTURE, jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE, p))
                 }
@@ -3292,17 +3292,24 @@ pub fn dispatch_completable_future_static(mut heap: jolt.vm.heap.Heap, mut store
         }
         let p = store.completable_futures.len().to_u32()
         store.completable_futures.push(jolt.rt.jvm_nio_util.CompletableFutureData {
-            done: true, cancelled: false, exceptional: false, val: jolt.vm.value.JVal.nil(), exc: jolt.vm.value.JVal.nil()
+            done: true, cancelled: false, exceptional: false, val: jolt.vm.value.JVal.nil(), exc: jolt.vm.value.JVal.nil(), waiters: []
         })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_COMPLETABLE_FUTURE, jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE, p))
     }
     if member == "anyOf" && !args.is_empty() {
         for a in args {
             if jolt.rt.jvm_nio_util.get_jvm_obj(heap, a) is .Some((_, k, fp)) {
-                if k == jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE && store.completable_futures[fp.to_u64()].done {
-                    let f = store.completable_futures[fp.to_u64()]
+                let fu = fp.to_u64()
+                if k == jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE && store.completable_futures[fu].done {
                     let p = store.completable_futures.len().to_u32()
-                    store.completable_futures.push(f)
+                    store.completable_futures.push(jolt.rt.jvm_nio_util.CompletableFutureData {
+                        done: store.completable_futures[fu].done
+                        cancelled: store.completable_futures[fu].cancelled
+                        exceptional: store.completable_futures[fu].exceptional
+                        val: store.completable_futures[fu].val
+                        exc: store.completable_futures[fu].exc
+                        waiters: []
+                    })
                     return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_COMPLETABLE_FUTURE, jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE, p))
                 }
             }
@@ -3314,20 +3321,24 @@ pub fn dispatch_completable_future_static(mut heap: jolt.vm.heap.Heap, mut store
 
 pub fn dispatch_completable_future_method(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, recv: jolt.vm.value.JVal, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     let u = pidx.to_u64()
-    let cf = store.completable_futures[u]
-    if method == "isDone" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(cf.done)) }
-    if method == "isCancelled" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(cf.cancelled)) }
-    if method == "isCompletedExceptionally" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(cf.exceptional)) }
+    let cf_done = store.completable_futures[u].done
+    let cf_cancelled = store.completable_futures[u].cancelled
+    let cf_exceptional = store.completable_futures[u].exceptional
+    let cf_val = store.completable_futures[u].val
+    let cf_exc = store.completable_futures[u].exc
+    if method == "isDone" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(cf_done)) }
+    if method == "isCancelled" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(cf_cancelled)) }
+    if method == "isCompletedExceptionally" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(cf_exceptional)) }
     if method == "toCompletableFuture" && args.is_empty() { return .Ok(recv) }
     if method == "complete" && args.len() == 1 {
-        if cf.done { return .Ok(jolt.vm.value.JVal.false_val()) }
+        if cf_done { return .Ok(jolt.vm.value.JVal.false_val()) }
         store.completable_futures[u].done = true
         store.completable_futures[u].val = args[0]
         return .Ok(jolt.vm.value.JVal.true_val())
     }
     if method == "completeExceptionally" && args.len() == 1 {
         if args[0].is_nil() { return .Err("NullPointerException") }
-        if cf.done { return .Ok(jolt.vm.value.JVal.false_val()) }
+        if cf_done { return .Ok(jolt.vm.value.JVal.false_val()) }
         store.completable_futures[u].done = true
         store.completable_futures[u].exceptional = true
         store.completable_futures[u].exc = args[0]
@@ -3348,29 +3359,29 @@ pub fn dispatch_completable_future_method(heap: jolt.vm.heap.Heap, mut store: jo
         return .Ok(jolt.vm.value.JVal.nil())
     }
     if method == "cancel" && args.len() == 1 {
-        if cf.done { return .Ok(jolt.vm.value.JVal.false_val()) }
+        if cf_done { return .Ok(jolt.vm.value.JVal.false_val()) }
         store.completable_futures[u].done = true
         store.completable_futures[u].cancelled = true
         store.completable_futures[u].exceptional = true
         return .Ok(jolt.vm.value.JVal.true_val())
     }
     if method == "get" && (args.is_empty() || args.len() == 2) {
-        if !cf.done { return .Err("TimeoutException: CompletableFuture not completed") }
-        if cf.cancelled { return .Err("CancellationException") }
-        if cf.exceptional { return .Err("ExecutionException: ${jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, cf.exc)}") }
-        return .Ok(cf.val)
+        if !cf_done { return .Err("TimeoutException: CompletableFuture not completed") }
+        if cf_cancelled { return .Err("CancellationException") }
+        if cf_exceptional { return .Err("ExecutionException: ${jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, cf_exc)}") }
+        return .Ok(cf_val)
     }
     if method == "join" && args.is_empty() {
-        if !cf.done { return .Err("IllegalStateException: CompletableFuture not completed") }
-        if cf.cancelled { return .Err("CancellationException") }
-        if cf.exceptional { return .Err("CompletionException: ${jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, cf.exc)}") }
-        return .Ok(cf.val)
+        if !cf_done { return .Err("IllegalStateException: CompletableFuture not completed") }
+        if cf_cancelled { return .Err("CancellationException") }
+        if cf_exceptional { return .Err("CompletionException: ${jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, cf_exc)}") }
+        return .Ok(cf_val)
     }
     if method == "getNow" && args.len() == 1 {
-        if !cf.done { return .Ok(args[0]) }
-        if cf.cancelled { return .Err("CancellationException") }
-        if cf.exceptional { return .Err("CompletionException: ${jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, cf.exc)}") }
-        return .Ok(cf.val)
+        if !cf_done { return .Ok(args[0]) }
+        if cf_cancelled { return .Err("CancellationException") }
+        if cf_exceptional { return .Err("CompletionException: ${jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, cf_exc)}") }
+        return .Ok(cf_val)
     }
     .Err("NoSuchMethodError: CompletableFuture.$method")
 }
@@ -3400,7 +3411,7 @@ pub fn dispatch_executors_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt
     }
     if kind_opt is .Some((kind, pool_size)) {
         let p = store.executors.len().to_u32()
-        store.executors.push(jolt.rt.jvm_nio_util.ExecutorData { kind, shutdown: false, terminated: false, pool_size })
+        store.executors.push(jolt.rt.jvm_nio_util.ExecutorData { kind, shutdown: false, terminated: false, pool_size, active_tasks: 0u64, term_waiters: [] })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_EXECUTOR_SERVICE, jolt.rt.jvm_nio_util.JVM_KIND_EXECUTOR, p))
     }
     .Err("NoSuchMethodError: Executors.$member")
@@ -3430,7 +3441,7 @@ pub fn dispatch_executor_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.
         let res = if args.len() == 2 { args[1] } else { jolt.vm.value.JVal.nil() }
         let p = store.future_tasks.len().to_u32()
         store.future_tasks.push(jolt.rt.jvm_nio_util.FutureTaskData {
-            callable: args[0], result: res, exc: jolt.vm.value.JVal.nil(), done: false, cancelled: false, has_exc: false
+            callable: args[0], result: res, exc: jolt.vm.value.JVal.nil(), done: false, cancelled: false, has_exc: false, waiters: []
         })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FUTURE_TASK, jolt.rt.jvm_nio_util.JVM_KIND_FUTURE_TASK, p))
     }
@@ -3443,7 +3454,7 @@ pub fn cyclic_barrier_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_ni
     if parties <= 0 { return .Err("IllegalArgumentException") }
     let action = if args.len() == 2 { args[1] } else { jolt.vm.value.JVal.nil() }
     let p = store.cyclic_barriers.len().to_u32()
-    store.cyclic_barriers.push(jolt.rt.jvm_nio_util.CyclicBarrierData { parties: parties.to_i32(), waiting: 0i32, broken: false, action })
+    store.cyclic_barriers.push(jolt.rt.jvm_nio_util.CyclicBarrierData { parties: parties.to_i32(), waiting: 0i32, broken: false, generation: 0u64, action, waiters: [] })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CYCLIC_BARRIER, jolt.rt.jvm_nio_util.JVM_KIND_CYCLIC_BARRIER, p))
 }
 
@@ -3474,7 +3485,7 @@ pub fn semaphore_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_uti
     let permits = arg_i64(heap, args[0])?.to_i32()
     let fair = if args.len() == 2 { jolt.vm.value.is_truthy(args[1]) } else { false }
     let p = store.semaphores.len().to_u32()
-    store.semaphores.push(jolt.rt.jvm_nio_util.SemaphoreData { permits, fair })
+    store.semaphores.push(jolt.rt.jvm_nio_util.SemaphoreData { permits, fair, waiters: [] })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_SEMAPHORE, jolt.rt.jvm_nio_util.JVM_KIND_SEMAPHORE, p))
 }
 
@@ -3523,7 +3534,7 @@ pub fn future_task_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_u
     let res = if args.len() == 2 { args[1] } else { jolt.vm.value.JVal.nil() }
     let p = store.future_tasks.len().to_u32()
     store.future_tasks.push(jolt.rt.jvm_nio_util.FutureTaskData {
-        callable: args[0], result: res, exc: jolt.vm.value.JVal.nil(), done: false, cancelled: false, has_exc: false
+        callable: args[0], result: res, exc: jolt.vm.value.JVal.nil(), done: false, cancelled: false, has_exc: false, waiters: []
     })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FUTURE_TASK, jolt.rt.jvm_nio_util.JVM_KIND_FUTURE_TASK, p))
 }
@@ -3564,7 +3575,7 @@ pub fn blocking_queue_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_ni
         }
     }
     let p = store.blocking_queues.len().to_u32()
-    store.blocking_queues.push(jolt.rt.jvm_nio_util.BlockingQueueData { items, capacity: cap })
+    store.blocking_queues.push(jolt.rt.jvm_nio_util.BlockingQueueData { items, capacity: cap, take_waiters: [], put_waiters: [] })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_LINKED_BLOCKING_QUEUE, jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE, p))
 }
 
@@ -3655,10 +3666,21 @@ pub fn dispatch_blocking_queue_method(mut heap: jolt.vm.heap.Heap, mut store: jo
     .Err("NoSuchMethodError: LinkedBlockingQueue.$method")
 }
 
+pub fn count_down_latch_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() != 1 { return .Err("ArityException: CountDownLatch expects 1 arg") }
+    let c = arg_i64(heap, args[0])?
+    if c < 0 { return .Err("IllegalArgumentException: count < 0") }
+    let p = store.latches.len().to_u32()
+    store.latches.push(jolt.rt.jvm_nio_util.CountDownLatchData { count: c, waiters: [] })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_COUNT_DOWN_LATCH, jolt.rt.jvm_nio_util.JVM_KIND_COUNT_DOWN_LATCH, p))
+}
+
 pub fn reentrant_lock_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
     let fair = if args.len() == 1 { jolt.vm.value.is_truthy(args[0]) } else { false }
     let p = store.reentrant_locks.len().to_u32()
-    store.reentrant_locks.push(jolt.rt.jvm_nio_util.ReentrantLockData { hold_count: 0i32, fair, owner_name: "" })
+    store.reentrant_locks.push(jolt.rt.jvm_nio_util.ReentrantLockData {
+        hold_count: 0i32, fair, owner_fiber_id: 0u64, owner_slot: jolt.vm.value.NO_ID, waiters: []
+    })
     jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_REENTRANT_LOCK, jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK, p)
 }
 
@@ -3666,18 +3688,19 @@ pub fn dispatch_reentrant_lock_method(mut store: jolt.rt.jvm_nio_util.JvmStore, 
     let u = pidx.to_u64()
     if method == "lock" && args.is_empty() {
         store.reentrant_locks[u].hold_count += 1i32
-        store.reentrant_locks[u].owner_name = "main"
         return .Ok(jolt.vm.value.JVal.nil())
     }
     if method == "tryLock" && (args.is_empty() || args.len() == 2) {
         store.reentrant_locks[u].hold_count += 1i32
-        store.reentrant_locks[u].owner_name = "main"
         return .Ok(jolt.vm.value.JVal.true_val())
     }
     if method == "unlock" && args.is_empty() {
         if store.reentrant_locks[u].hold_count <= 0i32 { return .Err("IllegalMonitorStateException") }
         store.reentrant_locks[u].hold_count -= 1i32
-        if store.reentrant_locks[u].hold_count == 0i32 { store.reentrant_locks[u].owner_name = "" }
+        if store.reentrant_locks[u].hold_count == 0i32 {
+            store.reentrant_locks[u].owner_fiber_id = 0u64
+            store.reentrant_locks[u].owner_slot = jolt.vm.value.NO_ID
+        }
         return .Ok(jolt.vm.value.JVal.nil())
     }
     if method == "isLocked" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(store.reentrant_locks[u].hold_count > 0i32)) }
@@ -3692,7 +3715,11 @@ pub fn rw_lock_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.
     let p = store.rw_locks.len().to_u32()
     let rl = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_LOCK, jolt.rt.jvm_nio_util.JVM_KIND_RW_READ_LOCK, p)
     let wl = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_LOCK, jolt.rt.jvm_nio_util.JVM_KIND_RW_WRITE_LOCK, p)
-    store.rw_locks.push(jolt.rt.jvm_nio_util.RwLockData { read_holds: 0i32, write_holds: 0i32, fair, read_lock_val: rl, write_lock_val: wl, owner_name: "" })
+    store.rw_locks.push(jolt.rt.jvm_nio_util.RwLockData {
+        read_holds: 0i32, write_holds: 0i32, fair, read_lock_val: rl, write_lock_val: wl,
+        write_owner_fiber_id: 0u64, write_owner_slot: jolt.vm.value.NO_ID,
+        read_holders: Map.new(), read_waiters: [], write_waiters: []
+    })
     jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_REENTRANT_READ_WRITE_LOCK, jolt.rt.jvm_nio_util.JVM_KIND_RW_LOCK, p)
 }
 
@@ -3725,7 +3752,6 @@ pub fn dispatch_rw_sublock_method(mut store: jolt.rt.jvm_nio_util.JvmStore, pidx
                 return .Err("IllegalMonitorStateException: cannot upgrade read lock to write lock")
             }
             store.rw_locks[u].write_holds += 1i32
-            store.rw_locks[u].owner_name = "main"
             return .Ok(jolt.vm.value.JVal.nil())
         }
         if method == "tryLock" && (args.is_empty() || args.len() == 2) {
@@ -3733,13 +3759,15 @@ pub fn dispatch_rw_sublock_method(mut store: jolt.rt.jvm_nio_util.JvmStore, pidx
                 return .Ok(jolt.vm.value.JVal.false_val())
             }
             store.rw_locks[u].write_holds += 1i32
-            store.rw_locks[u].owner_name = "main"
             return .Ok(jolt.vm.value.JVal.true_val())
         }
         if method == "unlock" && args.is_empty() {
             if store.rw_locks[u].write_holds <= 0i32 { return .Err("IllegalMonitorStateException") }
             store.rw_locks[u].write_holds -= 1i32
-            if store.rw_locks[u].write_holds == 0i32 { store.rw_locks[u].owner_name = "" }
+            if store.rw_locks[u].write_holds == 0i32 {
+                store.rw_locks[u].write_owner_fiber_id = 0u64
+                store.rw_locks[u].write_owner_slot = jolt.vm.value.NO_ID
+            }
             return .Ok(jolt.vm.value.JVal.nil())
         }
         if method == "isHeldByCurrentThread" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(store.rw_locks[u].write_holds > 0i32)) }
@@ -3752,14 +3780,15 @@ pub fn dispatch_rw_sublock_method(mut store: jolt.rt.jvm_nio_util.JvmStore, pidx
 // 10. java.lang.Thread & java.lang.management.ManagementFactory / ThreadMXBean
 // ============================================================================
 
-priv fn ensure_main_thread(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
+pub fn ensure_main_thread(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
     if !store.main_thread_val.is_nil() {
         return store.main_thread_val
     }
     let p = store.threads.len().to_u32()
     store.threads.push(jolt.rt.jvm_nio_util.ThreadData {
         id: 1, name: "main", target: jolt.vm.value.JVal.nil(), is_virtual: false, daemon: false,
-        priority: 5i32, started: true, alive: true, interrupted: false, state: 1u8
+        priority: 5i32, started: true, alive: true, interrupted: false, state: 1u8,
+        fiber_slot: jolt.vm.value.NO_ID, fiber_id: 0u64, join_waiters: []
     })
     let tv = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_THREAD, jolt.rt.jvm_nio_util.JVM_KIND_THREAD, p)
     store.main_thread_val = tv
@@ -3772,7 +3801,8 @@ pub fn alloc_thread(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util
     let p = store.threads.len().to_u32()
     store.threads.push(jolt.rt.jvm_nio_util.ThreadData {
         id, name: name.clone(), target, is_virtual, daemon: is_virtual, priority: 5i32,
-        started: false, alive: false, interrupted: false, state: 0u8
+        started: false, alive: false, interrupted: false, state: 0u8,
+        fiber_slot: jolt.vm.value.NO_ID, fiber_id: 0u64, join_waiters: []
     })
     jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_THREAD, jolt.rt.jvm_nio_util.JVM_KIND_THREAD, p)
 }
@@ -4037,7 +4067,7 @@ pub fn dispatch_thread_mx_bean_method(mut heap: jolt.vm.heap.Heap, mut store: jo
 pub fn ref_queue_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if !args.is_empty() { return .Err("ArityException: ReferenceQueue expects 0 args") }
     let pidx = store.ref_queues.len().to_u32()
-    store.ref_queues.push(jolt.rt.jvm_nio_util.RefQueueData { items: [] })
+    store.ref_queues.push(jolt.rt.jvm_nio_util.RefQueueData { items: [], waiters: [] })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_REFERENCE_QUEUE, jolt.rt.jvm_nio_util.JVM_KIND_REF_QUEUE, pidx))
 }
 
@@ -4064,8 +4094,9 @@ pub fn weak_ref_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util
     if args.is_empty() || args.len() > 2 {
         return .Err("ArityException: WeakReference expects 1 or 2 args")
     }
-    let queue_idx: Option<u32> = if args.len() == 2 && !args[1].is_nil() {
-        let .Some((_, k, qp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[1]) else {
+    let queue_val = if args.len() == 2 && !args[1].is_nil() { args[1] } else { jolt.vm.value.JVal.nil() }
+    let queue_idx: Option<u32> = if !queue_val.is_nil() {
+        let .Some((_, k, qp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, queue_val) else {
             return .Err("ClassCastException: expected ReferenceQueue")
         }
         if k != jolt.rt.jvm_nio_util.JVM_KIND_REF_QUEUE { return .Err("ClassCastException: expected ReferenceQueue") }
@@ -4078,7 +4109,7 @@ pub fn weak_ref_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util
     let self_gen = jolt.rt.jvm_nio_util.val_gc_gen(heap, wr)
     let referent_gen = jolt.rt.jvm_nio_util.val_gc_gen(heap, args[0])
     store.weak_refs.push(jolt.rt.jvm_nio_util.WeakRefData {
-        self_val: wr, self_gen, referent: args[0], referent_gen, queue_idx, enqueued: false, cleared: false
+        self_val: wr, self_gen, referent: args[0], referent_gen, queue_idx, queue_val, enqueued: false, cleared: false
     })
     .Ok(wr)
 }

@@ -1,0 +1,1495 @@
+namespace jolt.rt.juc_blocking
+
+// Wave 5.2: Real blocking & per-fiber JUC concurrency primitives:
+//   - ReentrantLock & ReentrantReadWriteLock (per-fiber ownership, read/write handoff)
+//   - 2-phase Condition.await (condition queue -> uninterruptible lock reacquisition)
+//   - CountDownLatch, Semaphore, CyclicBarrier (with resumable barrier action)
+//   - LinkedBlockingQueue (blocking put/take/timed offer/poll)
+//   - CompletableFuture, FutureTask, ExecutorService
+
+pub const RT_CONT_JUC_BASE: u32 = 300u32
+pub const RT_CONT_COND_AWAIT: u32 = 300u32
+pub const RT_CONT_BARRIER_ACTION: u32 = 301u32
+pub const RT_CONT_FUTURE_TASK_RUN: u32 = 302u32
+pub const RT_CONT_EXEC_RUNNABLE: u32 = 303u32
+pub const RT_CONT_JUC_TIMED_WAIT: u32 = 304u32
+pub const RT_CONT_JUC_END: u32 = 310u32
+
+const COND_FLAG_INTERRUPTIBLE: u64 = 1u64
+const COND_FLAG_TIMED: u64 = 2u64
+const COND_FLAG_INTERRUPTED: u64 = 4u64
+const COND_FLAG_TIMED_OUT: u64 = 8u64
+const COND_FLAG_NANOS: u64 = 16u64
+
+priv fn mk_err(mut vm: jolt.vm.eval.Vm, cid: u32, msg: str) -> jolt.vm.value.JVal {
+    jolt.vm.eval.make_throwable(mut vm, cid, msg, jolt.vm.value.JVal.nil())
+}
+
+priv fn cur_fiber_id(vm: jolt.vm.eval.Vm) -> u64 {
+    let slot = vm.cur_fiber_slot
+    if slot == jolt.vm.value.NO_ID { return 0u64 }
+    let su = slot.to_u64()
+    if su < vm.fibers.len() && vm.fibers[su].alive { vm.fibers[su].id } else { 0u64 }
+}
+
+priv fn check_and_clear_cur_interrupted(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost) -> bool {
+    let slot = vm.cur_fiber_slot
+    let tv = if slot != jolt.vm.value.NO_ID && slot.to_u64() < vm.fibers.len() && !vm.fibers[slot.to_u64()].thread_obj.is_nil() {
+        vm.fibers[slot.to_u64()].thread_obj
+    } else {
+        jolt.rt.jvm_util_conc.ensure_main_thread(mut vm.heap, mut rt.jvm)
+    }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, tv) is .Some((_, _, tp)) {
+        let tu = tp.to_u64()
+        if tu < rt.jvm.threads.len() && rt.jvm.threads[tu].interrupted {
+            rt.jvm.threads[tu].interrupted = false
+            return true
+        }
+    }
+    false
+}
+
+priv fn unit_to_ms(heap: jolt.vm.heap.Heap, unit_v: jolt.vm.value.JVal, amount: i64) -> i64 {
+    if amount <= 0i64 { return 0i64 }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, unit_v) is .Some((_, k, p)) {
+        if k == jolt.rt.jvm_nio_util.JVM_KIND_TIME_UNIT {
+            return match p {
+                0u32 => { let m = amount / 1_000_000i64; if m == 0i64 { 1i64 } else { m } }
+                1u32 => { let m = amount / 1_000i64; if m == 0i64 { 1i64 } else { m } }
+                2u32 => amount
+                3u32 => amount * 1_000i64
+                4u32 => amount * 60_000i64
+                5u32 => amount * 3_600_000i64
+                6u32 => amount * 86_400_000i64
+                _ => amount
+            }
+        }
+    }
+    amount
+}
+
+// ============================================================================
+// 1. ReentrantLock
+// ============================================================================
+
+priv fn rl_handoff_or_clear(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64) {
+    let wi: u64 = 0
+    while wi < store.reentrant_locks[u].waiters.len() {
+        let w = store.reentrant_locks[u].waiters[wi]
+        wi += 1
+        if jolt.vm.fiber.try_claim_fiber_wait(mut vm.fibers, w.fiber_slot, w.fiber_id, w.wait_gen) {
+            let rem: Vec<jolt.vm.stack.FiberWaiter> = []
+            for j in wi..store.reentrant_locks[u].waiters.len() {
+                rem.push(store.reentrant_locks[u].waiters[j])
+            }
+            store.reentrant_locks[u].waiters = move rem
+            let restores = if w.flags > 0u16 { w.flags.to_i32() } else { 1i32 }
+            store.reentrant_locks[u].owner_fiber_id = w.fiber_id
+            store.reentrant_locks[u].owner_slot = w.fiber_slot
+            store.reentrant_locks[u].hold_count = restores
+            let wake_v = if w.flags == 0xFFFFu16 {
+                store.reentrant_locks[u].hold_count = 1i32
+                jolt.vm.value.JVal.true_val()
+            } else {
+                jolt.vm.value.JVal.nil()
+            }
+            jolt.vm.fiber.wake_fiber_claimed(mut vm, w.fiber_slot, wake_v, w.result_reg)
+            return
+        }
+    }
+    store.reentrant_locks[u].waiters.clear()
+    store.reentrant_locks[u].owner_fiber_id = 0u64
+    store.reentrant_locks[u].owner_slot = jolt.vm.value.NO_ID
+    store.reentrant_locks[u].hold_count = 0i32
+}
+
+priv fn dispatch_reentrant_lock_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    recv: jolt.vm.value.JVal,
+    pidx: u32,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let u = pidx.to_u64()
+    if u >= rt.jvm.reentrant_locks.len() { return .None }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let fid = cur_fiber_id(vm)
+    let slot = vm.cur_fiber_slot
+
+    if (mname == "lock" || mname == "lockInterruptibly") && rest.is_empty() {
+        let interruptible = mname == "lockInterruptibly"
+        if interruptible && check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "lock interrupted")))
+        }
+        if rt.jvm.reentrant_locks[u].hold_count == 0i32 {
+            rt.jvm.reentrant_locks[u].owner_fiber_id = fid
+            rt.jvm.reentrant_locks[u].owner_slot = slot
+            rt.jvm.reentrant_locks[u].hold_count = 1i32
+            return .Some(.Return(nil_v))
+        }
+        if rt.jvm.reentrant_locks[u].owner_fiber_id == fid {
+            rt.jvm.reentrant_locks[u].hold_count += 1i32
+            return .Some(.Return(nil_v))
+        }
+        if slot == jolt.vm.value.NO_ID {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "cannot block without fiber")))
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        if !interruptible {
+            vm.fibers[slot.to_u64()].uninterruptible_park = true
+        }
+        rt.jvm.reentrant_locks[u].waiters.push(w)
+        return .Some(.Parked)
+    }
+    if mname == "tryLock" && (rest.is_empty() || rest.len() == 2) {
+        if rest.len() == 2 && check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "tryLock interrupted")))
+        }
+        if rt.jvm.reentrant_locks[u].hold_count == 0i32 {
+            rt.jvm.reentrant_locks[u].owner_fiber_id = fid
+            rt.jvm.reentrant_locks[u].owner_slot = slot
+            rt.jvm.reentrant_locks[u].hold_count = 1i32
+            return .Some(.Return(jolt.vm.value.JVal.true_val()))
+        }
+        if rt.jvm.reentrant_locks[u].owner_fiber_id == fid {
+            rt.jvm.reentrant_locks[u].hold_count += 1i32
+            return .Some(.Return(jolt.vm.value.JVal.true_val()))
+        }
+        if rest.is_empty() || slot == jolt.vm.value.NO_ID {
+            return .Some(.Return(jolt.vm.value.JVal.false_val()))
+        }
+        let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
+        let ms = unit_to_ms(vm.heap, rest[1], n)
+        if ms <= 0i64 {
+            return .Some(.Return(jolt.vm.value.JVal.false_val()))
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        w.flags = 0xFFFFu16 // sentinel: wake with true_val() on handoff
+        jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.false_val())
+        rt.jvm.reentrant_locks[u].waiters.push(w)
+        return .Some(.Parked)
+    }
+    if mname == "unlock" && rest.is_empty() {
+        if rt.jvm.reentrant_locks[u].hold_count <= 0i32 || rt.jvm.reentrant_locks[u].owner_fiber_id != fid {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE, "IllegalMonitorStateException")))
+        }
+        rt.jvm.reentrant_locks[u].hold_count -= 1i32
+        if rt.jvm.reentrant_locks[u].hold_count == 0i32 {
+            rl_handoff_or_clear(mut vm, mut rt.jvm, u)
+        }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "newCondition" && rest.is_empty() {
+        let cp = rt.jvm.conditions.len().to_u32()
+        rt.jvm.conditions.push(jolt.rt.jvm_nio_util.ConditionData {
+            lock_kind: jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK
+            lock_pidx: pidx
+            lock_val: recv
+            waiters: []
+        })
+        let cv = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_CONDITION, jolt.rt.jvm_nio_util.JVM_KIND_CONDITION, cp)
+        return .Some(.Return(cv))
+    }
+    if mname == "isLocked" && rest.is_empty() {
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(rt.jvm.reentrant_locks[u].hold_count > 0i32)))
+    }
+    if mname == "isHeldByCurrentThread" && rest.is_empty() {
+        let held = rt.jvm.reentrant_locks[u].hold_count > 0i32 && rt.jvm.reentrant_locks[u].owner_fiber_id == fid
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(held)))
+    }
+    if mname == "getHoldCount" && rest.is_empty() {
+        let hc = if rt.jvm.reentrant_locks[u].owner_fiber_id == fid { rt.jvm.reentrant_locks[u].hold_count } else { 0i32 }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(hc.to_i64())))
+    }
+    if mname == "isFair" && rest.is_empty() {
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(rt.jvm.reentrant_locks[u].fair)))
+    }
+    if mname == "hasQueuedThreads" && rest.is_empty() {
+        let has = for w in rt.jvm.reentrant_locks[u].waiters {
+            if jolt.vm.fiber.is_fiber_waiter_live(vm.fibers, w) { break true }
+        } else { false }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(has)))
+    }
+    if mname == "getQueueLength" && rest.is_empty() {
+        let cnt: i64 = 0i64
+        for w in rt.jvm.reentrant_locks[u].waiters {
+            if jolt.vm.fiber.is_fiber_waiter_live(vm.fibers, w) { cnt += 1i64 }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(cnt)))
+    }
+    .None
+}
+
+// ============================================================================
+// 2. ReentrantReadWriteLock (per-fiber read holds + write ownership)
+// ============================================================================
+
+priv fn rw_cur_read_holds(store: jolt.rt.jvm_nio_util.JvmStore, u: u64, fid: u64) -> i32 {
+    if store.rw_locks[u].read_holders.get_view(fid) is .Some(v) { v.to_owned() } else { 0i32 }
+}
+
+priv fn rw_add_read_hold(mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64, fid: u64, delta: i32) {
+    let cur = rw_cur_read_holds(store, u, fid)
+    let nxt = cur + delta
+    if nxt <= 0i32 {
+        let _ = store.rw_locks[u].read_holders.remove(fid)
+    } else {
+        store.rw_locks[u].read_holders.insert(fid, nxt)
+    }
+    store.rw_locks[u].read_holds += delta
+}
+
+priv fn rw_wake_waiters(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64) {
+    // If no write lock and no read locks, prefer write waiter if any, else wake all read waiters.
+    if store.rw_locks[u].write_holds == 0i32 && store.rw_locks[u].read_holds == 0i32 {
+        let wi: u64 = 0
+        while wi < store.rw_locks[u].write_waiters.len() {
+            let w = store.rw_locks[u].write_waiters[wi]
+            wi += 1
+            if jolt.vm.fiber.try_claim_fiber_wait(mut vm.fibers, w.fiber_slot, w.fiber_id, w.wait_gen) {
+                let rem: Vec<jolt.vm.stack.FiberWaiter> = []
+                for j in wi..store.rw_locks[u].write_waiters.len() { rem.push(store.rw_locks[u].write_waiters[j]) }
+                store.rw_locks[u].write_waiters = move rem
+                let is_try = w.flags == 0xFFFFu16
+                let restores = if !is_try && w.flags > 0u16 { w.flags.to_i32() } else { 1i32 }
+                store.rw_locks[u].write_owner_fiber_id = w.fiber_id
+                store.rw_locks[u].write_owner_slot = w.fiber_slot
+                store.rw_locks[u].write_holds = restores
+                let wv = if is_try { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
+                jolt.vm.fiber.wake_fiber_claimed(mut vm, w.fiber_slot, wv, w.result_reg)
+                return
+            }
+        }
+        store.rw_locks[u].write_waiters.clear()
+    }
+    // If no write lock (or reader can share), wake all pending read waiters!
+    if store.rw_locks[u].write_holds == 0i32 && !store.rw_locks[u].read_waiters.is_empty() {
+        let rws = std.mem.replace(mut store.rw_locks[u].read_waiters, [])
+        for w in rws {
+            if jolt.vm.fiber.try_claim_fiber_wait(mut vm.fibers, w.fiber_slot, w.fiber_id, w.wait_gen) {
+                rw_add_read_hold(mut store, u, w.fiber_id, 1i32)
+                let wv = if w.flags == 0xFFFFu16 { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
+                jolt.vm.fiber.wake_fiber_claimed(mut vm, w.fiber_slot, wv, w.result_reg)
+            }
+        }
+    }
+}
+
+priv fn dispatch_rw_lock_resumable(
+    vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost,
+    pidx: u32,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let u = pidx.to_u64()
+    if u >= rt.jvm.rw_locks.len() { return .None }
+    let fid = cur_fiber_id(vm)
+    if mname == "readLock" && rest.is_empty() { return .Some(.Return(rt.jvm.rw_locks[u].read_lock_val)) }
+    if mname == "writeLock" && rest.is_empty() { return .Some(.Return(rt.jvm.rw_locks[u].write_lock_val)) }
+    if mname == "isFair" && rest.is_empty() { return .Some(.Return(jolt.vm.value.JVal.bool_val(rt.jvm.rw_locks[u].fair))) }
+    if mname == "getReadLockCount" && rest.is_empty() { return .Some(.Return(jolt.vm.value.JVal.fixnum(rt.jvm.rw_locks[u].read_holds.to_i64()))) }
+    if mname == "getReadHoldCount" && rest.is_empty() {
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(rw_cur_read_holds(rt.jvm, u, fid).to_i64())))
+    }
+    if mname == "getWriteHoldCount" && rest.is_empty() {
+        let wc = if rt.jvm.rw_locks[u].write_owner_fiber_id == fid { rt.jvm.rw_locks[u].write_holds } else { 0i32 }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(wc.to_i64())))
+    }
+    if mname == "isWriteLocked" && rest.is_empty() {
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(rt.jvm.rw_locks[u].write_holds > 0i32)))
+    }
+    if mname == "isWriteLockedByCurrentThread" && rest.is_empty() {
+        let held = rt.jvm.rw_locks[u].write_holds > 0i32 && rt.jvm.rw_locks[u].write_owner_fiber_id == fid
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(held)))
+    }
+    .None
+}
+
+priv fn dispatch_rw_sublock_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    recv: jolt.vm.value.JVal,
+    pidx: u32,
+    is_write: bool,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let u = pidx.to_u64()
+    if u >= rt.jvm.rw_locks.len() { return .None }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let fid = cur_fiber_id(vm)
+    let slot = vm.cur_fiber_slot
+
+    if !is_write {
+        if (mname == "lock" || mname == "lockInterruptibly") && rest.is_empty() {
+            let interruptible = mname == "lockInterruptibly"
+            if interruptible && check_and_clear_cur_interrupted(mut vm, mut rt) {
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "readLock interrupted")))
+            }
+            if rt.jvm.rw_locks[u].write_holds == 0i32 || rt.jvm.rw_locks[u].write_owner_fiber_id == fid {
+                rw_add_read_hold(mut rt.jvm, u, fid, 1i32)
+                return .Some(.Return(nil_v))
+            }
+            if slot == jolt.vm.value.NO_ID {
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "cannot block without fiber")))
+            }
+            let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+            if !interruptible { vm.fibers[slot.to_u64()].uninterruptible_park = true }
+            rt.jvm.rw_locks[u].read_waiters.push(w)
+            return .Some(.Parked)
+        }
+        if mname == "tryLock" && (rest.is_empty() || rest.len() == 2) {
+            if rest.len() == 2 && check_and_clear_cur_interrupted(mut vm, mut rt) {
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "tryLock interrupted")))
+            }
+            if rt.jvm.rw_locks[u].write_holds == 0i32 || rt.jvm.rw_locks[u].write_owner_fiber_id == fid {
+                rw_add_read_hold(mut rt.jvm, u, fid, 1i32)
+                return .Some(.Return(jolt.vm.value.JVal.true_val()))
+            }
+            if rest.is_empty() || slot == jolt.vm.value.NO_ID {
+                return .Some(.Return(jolt.vm.value.JVal.false_val()))
+            }
+            let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
+            let ms = unit_to_ms(vm.heap, rest[1], n)
+            if ms <= 0i64 { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+            let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+            w.flags = 0xFFFFu16
+            jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.false_val())
+            rt.jvm.rw_locks[u].read_waiters.push(w)
+            return .Some(.Parked)
+        }
+        if mname == "unlock" && rest.is_empty() {
+            if rw_cur_read_holds(rt.jvm, u, fid) <= 0i32 {
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE, "IllegalMonitorStateException")))
+            }
+            rw_add_read_hold(mut rt.jvm, u, fid, -1i32)
+            if rt.jvm.rw_locks[u].read_holds == 0i32 {
+                rw_wake_waiters(mut vm, mut rt.jvm, u)
+            }
+            return .Some(.Return(nil_v))
+        }
+        return .None
+    }
+
+    // WriteLock
+    if (mname == "lock" || mname == "lockInterruptibly") && rest.is_empty() {
+        let interruptible = mname == "lockInterruptibly"
+        if interruptible && check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "writeLock interrupted")))
+        }
+        if rt.jvm.rw_locks[u].write_holds > 0i32 && rt.jvm.rw_locks[u].write_owner_fiber_id == fid {
+            rt.jvm.rw_locks[u].write_holds += 1i32
+            return .Some(.Return(nil_v))
+        }
+        if rw_cur_read_holds(rt.jvm, u, fid) > 0i32 {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE, "cannot upgrade read lock to write lock")))
+        }
+        if rt.jvm.rw_locks[u].write_holds == 0i32 && rt.jvm.rw_locks[u].read_holds == 0i32 {
+            rt.jvm.rw_locks[u].write_owner_fiber_id = fid
+            rt.jvm.rw_locks[u].write_owner_slot = slot
+            rt.jvm.rw_locks[u].write_holds = 1i32
+            return .Some(.Return(nil_v))
+        }
+        if slot == jolt.vm.value.NO_ID {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "cannot block without fiber")))
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        if !interruptible { vm.fibers[slot.to_u64()].uninterruptible_park = true }
+        rt.jvm.rw_locks[u].write_waiters.push(w)
+        return .Some(.Parked)
+    }
+    if mname == "tryLock" && (rest.is_empty() || rest.len() == 2) {
+        if rest.len() == 2 && check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "tryLock interrupted")))
+        }
+        if rt.jvm.rw_locks[u].write_holds > 0i32 && rt.jvm.rw_locks[u].write_owner_fiber_id == fid {
+            rt.jvm.rw_locks[u].write_holds += 1i32
+            return .Some(.Return(jolt.vm.value.JVal.true_val()))
+        }
+        if rw_cur_read_holds(rt.jvm, u, fid) > 0i32 {
+            return .Some(.Return(jolt.vm.value.JVal.false_val()))
+        }
+        if rt.jvm.rw_locks[u].write_holds == 0i32 && rt.jvm.rw_locks[u].read_holds == 0i32 {
+            rt.jvm.rw_locks[u].write_owner_fiber_id = fid
+            rt.jvm.rw_locks[u].write_owner_slot = slot
+            rt.jvm.rw_locks[u].write_holds = 1i32
+            return .Some(.Return(jolt.vm.value.JVal.true_val()))
+        }
+        if rest.is_empty() || slot == jolt.vm.value.NO_ID {
+            return .Some(.Return(jolt.vm.value.JVal.false_val()))
+        }
+        let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
+        let ms = unit_to_ms(vm.heap, rest[1], n)
+        if ms <= 0i64 { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        w.flags = 0xFFFFu16
+        jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.false_val())
+        rt.jvm.rw_locks[u].write_waiters.push(w)
+        return .Some(.Parked)
+    }
+    if mname == "unlock" && rest.is_empty() {
+        if rt.jvm.rw_locks[u].write_holds <= 0i32 || rt.jvm.rw_locks[u].write_owner_fiber_id != fid {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE, "IllegalMonitorStateException")))
+        }
+        rt.jvm.rw_locks[u].write_holds -= 1i32
+        if rt.jvm.rw_locks[u].write_holds == 0i32 {
+            rt.jvm.rw_locks[u].write_owner_fiber_id = 0u64
+            rt.jvm.rw_locks[u].write_owner_slot = jolt.vm.value.NO_ID
+            rw_wake_waiters(mut vm, mut rt.jvm, u)
+        }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "newCondition" && rest.is_empty() {
+        let cp = rt.jvm.conditions.len().to_u32()
+        rt.jvm.conditions.push(jolt.rt.jvm_nio_util.ConditionData {
+            lock_kind: jolt.rt.jvm_nio_util.JVM_KIND_RW_WRITE_LOCK
+            lock_pidx: pidx
+            lock_val: recv
+            waiters: []
+        })
+        let cv = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_CONDITION, jolt.rt.jvm_nio_util.JVM_KIND_CONDITION, cp)
+        return .Some(.Return(cv))
+    }
+    if mname == "isHeldByCurrentThread" && rest.is_empty() {
+        let held = rt.jvm.rw_locks[u].write_holds > 0i32 && rt.jvm.rw_locks[u].write_owner_fiber_id == fid
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(held)))
+    }
+    if mname == "getHoldCount" && rest.is_empty() {
+        let hc = if rt.jvm.rw_locks[u].write_owner_fiber_id == fid { rt.jvm.rw_locks[u].write_holds } else { 0i32 }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(hc.to_i64())))
+    }
+    .None
+}
+
+// ============================================================================
+// 3. 2-Phase Condition (await / awaitUninterruptibly / await(t,u) / signal / signalAll)
+// ============================================================================
+
+priv fn cond_check_owner_and_release(
+    mut vm: jolt.vm.eval.Vm,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    lk: u32,
+    lp: u32,
+    fid: u64
+) -> Option<i32> {
+    let lu = lp.to_u64()
+    if lk == jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK && lu < store.reentrant_locks.len() {
+        if store.reentrant_locks[lu].hold_count <= 0i32 || store.reentrant_locks[lu].owner_fiber_id != fid {
+            return .None
+        }
+        let saved = store.reentrant_locks[lu].hold_count
+        rl_handoff_or_clear(mut vm, mut store, lu)
+        return .Some(saved)
+    }
+    if lk == jolt.rt.jvm_nio_util.JVM_KIND_RW_WRITE_LOCK && lu < store.rw_locks.len() {
+        if store.rw_locks[lu].write_holds <= 0i32 || store.rw_locks[lu].write_owner_fiber_id != fid {
+            return .None
+        }
+        let saved = store.rw_locks[lu].write_holds
+        store.rw_locks[lu].write_holds = 0i32
+        store.rw_locks[lu].write_owner_fiber_id = 0u64
+        store.rw_locks[lu].write_owner_slot = jolt.vm.value.NO_ID
+        rw_wake_waiters(mut vm, mut store, lu)
+        return .Some(saved)
+    }
+    .None
+}
+
+priv fn cond_try_reacquire_now(
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    lk: u32,
+    lp: u32,
+    slot: u32,
+    fid: u64,
+    saved_holds: i32
+) -> bool {
+    let lu = lp.to_u64()
+    if lk == jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK && lu < store.reentrant_locks.len() {
+        if store.reentrant_locks[lu].hold_count == 0i32 {
+            store.reentrant_locks[lu].owner_fiber_id = fid
+            store.reentrant_locks[lu].owner_slot = slot
+            store.reentrant_locks[lu].hold_count = saved_holds
+            return true
+        }
+        if store.reentrant_locks[lu].owner_fiber_id == fid {
+            store.reentrant_locks[lu].hold_count += saved_holds
+            return true
+        }
+        return false
+    }
+    if lk == jolt.rt.jvm_nio_util.JVM_KIND_RW_WRITE_LOCK && lu < store.rw_locks.len() {
+        if store.rw_locks[lu].write_holds == 0i32 && store.rw_locks[lu].read_holds == 0i32 {
+            store.rw_locks[lu].write_owner_fiber_id = fid
+            store.rw_locks[lu].write_owner_slot = slot
+            store.rw_locks[lu].write_holds = saved_holds
+            return true
+        }
+        return false
+    }
+    true
+}
+
+priv fn cond_finish_after_reacquire(mut vm: jolt.vm.eval.Vm, flags: u64) -> jolt.vm.eval.HostStepResult {
+    if (flags & COND_FLAG_INTERRUPTED) != 0u64 {
+        return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "Condition.await interrupted"))
+    }
+    if (flags & COND_FLAG_NANOS) != 0u64 {
+        let rem = if (flags & COND_FLAG_TIMED_OUT) != 0u64 { 0i64 } else { 1i64 }
+        return .Return(jolt.vm.value.JVal.fixnum(rem))
+    }
+    if (flags & COND_FLAG_TIMED) != 0u64 {
+        return .Return(jolt.vm.value.JVal.bool_val((flags & COND_FLAG_TIMED_OUT) == 0u64))
+    }
+    .Return(jolt.vm.value.JVal.nil())
+}
+
+priv fn dispatch_condition_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    recv: jolt.vm.value.JVal,
+    pidx: u32,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let u = pidx.to_u64()
+    if u >= rt.jvm.conditions.len() { return .None }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let fid = cur_fiber_id(vm)
+    let slot = vm.cur_fiber_slot
+    let lk = rt.jvm.conditions[u].lock_kind
+    let lp = rt.jvm.conditions[u].lock_pidx
+    let lv = rt.jvm.conditions[u].lock_val
+
+    if mname == "signal" && rest.is_empty() {
+        let is_owner = if lk == jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK {
+            rt.jvm.reentrant_locks[lp.to_u64()].hold_count > 0i32 && rt.jvm.reentrant_locks[lp.to_u64()].owner_fiber_id == fid
+        } else {
+            rt.jvm.rw_locks[lp.to_u64()].write_holds > 0i32 && rt.jvm.rw_locks[lp.to_u64()].write_owner_fiber_id == fid
+        }
+        if !is_owner {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE, "IllegalMonitorStateException")))
+        }
+        let wi: u64 = 0
+        while wi < rt.jvm.conditions[u].waiters.len() {
+            let w = rt.jvm.conditions[u].waiters[wi]
+            wi += 1
+            if jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, jolt.vm.value.JVal.true_val(), w.result_reg) {
+                let rem: Vec<jolt.vm.stack.FiberWaiter> = []
+                for j in wi..rt.jvm.conditions[u].waiters.len() { rem.push(rt.jvm.conditions[u].waiters[j]) }
+                rt.jvm.conditions[u].waiters = move rem
+                return .Some(.Return(nil_v))
+            }
+        }
+        rt.jvm.conditions[u].waiters.clear()
+        return .Some(.Return(nil_v))
+    }
+    if mname == "signalAll" && rest.is_empty() {
+        let is_owner = if lk == jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK {
+            rt.jvm.reentrant_locks[lp.to_u64()].hold_count > 0i32 && rt.jvm.reentrant_locks[lp.to_u64()].owner_fiber_id == fid
+        } else {
+            rt.jvm.rw_locks[lp.to_u64()].write_holds > 0i32 && rt.jvm.rw_locks[lp.to_u64()].write_owner_fiber_id == fid
+        }
+        if !is_owner {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE, "IllegalMonitorStateException")))
+        }
+        let ws = std.mem.replace(mut rt.jvm.conditions[u].waiters, [])
+        for w in ws {
+            let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, jolt.vm.value.JVal.true_val(), w.result_reg)
+        }
+        return .Some(.Return(nil_v))
+    }
+    if (mname == "await" && (rest.is_empty() || rest.len() == 2))
+        || (mname == "awaitUninterruptibly" && rest.is_empty())
+        || (mname == "awaitNanos" && rest.len() == 1)
+    {
+        let interruptible = mname != "awaitUninterruptibly"
+        let is_timed = (mname == "await" && rest.len() == 2) || mname == "awaitNanos"
+        let is_nanos = mname == "awaitNanos"
+        if interruptible && check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "Condition.await interrupted")))
+        }
+        let .Some(saved_holds) = cond_check_owner_and_release(mut vm, mut rt.jvm, lk, lp, fid) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE, "IllegalMonitorStateException")))
+        }
+        let wait_ms: i64 = if mname == "await" && rest.len() == 2 {
+            let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
+            unit_to_ms(vm.heap, rest[1], n)
+        } else if is_nanos {
+            let ns = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
+            if ns <= 0i64 { 0i64 } else { let m = ns / 1_000_000i64; if m == 0i64 { 1i64 } else { m } }
+        } else {
+            0i64
+        }
+        let flags: u64 = (if interruptible { COND_FLAG_INTERRUPTIBLE } else { 0u64 })
+            | (if is_timed { COND_FLAG_TIMED } else { 0u64 })
+            | (if is_nanos { COND_FLAG_NANOS } else { 0u64 })
+
+        if is_timed && wait_ms <= 0i64 {
+            // Timed out immediately: still must reacquire lock (Phase 2)!
+            let to_flags = flags | COND_FLAG_TIMED_OUT
+            if cond_try_reacquire_now(mut rt.jvm, lk, lp, slot, fid, saved_holds) {
+                return .Some(cond_finish_after_reacquire(mut vm, to_flags))
+            }
+            let w = jolt.vm.eval.push_host_cont_frame_for_park(
+                mut vm, slot, RT_CONT_COND_AWAIT, 1u32, saved_holds.to_u64(), to_flags, [recv, lv], false, false, false
+            )
+            w.flags = saved_holds.to_u16()
+            vm.fibers[slot.to_u64()].uninterruptible_park = true
+            if lk == jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK {
+                rt.jvm.reentrant_locks[lp.to_u64()].waiters.push(w)
+            } else {
+                rt.jvm.rw_locks[lp.to_u64()].write_waiters.push(w)
+            }
+            return .Some(.Parked)
+        }
+
+        // Phase 1: park on Condition queue with catch_throw=true so InterruptedException
+        // enters Phase 2 lock reacquisition before re-throwing!
+        let w = jolt.vm.eval.push_host_cont_frame_for_park(
+            mut vm, slot, RT_CONT_COND_AWAIT, 0u32, saved_holds.to_u64(), flags, [recv, lv], true, false, false
+        )
+        if !interruptible {
+            vm.fibers[slot.to_u64()].uninterruptible_park = true
+        }
+        if is_timed {
+            jolt.vm.fiber.set_park_deadline(mut vm, slot, wait_ms.to_u64(), jolt.vm.value.JVal.false_val())
+        }
+        rt.jvm.conditions[u].waiters.push(w)
+        return .Some(.Parked)
+    }
+    .None
+}
+
+priv fn resume_cond_await_cont(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ri: jolt.vm.eval.HostResumeInfo,
+    state: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let saved_holds = ri.meta0.to_i32()
+    let flags = ri.meta1
+    if ri.step == 1u32 {
+        // Phase 2 completed: lock has been reacquired with saved_holds!
+        return cond_finish_after_reacquire(mut vm, flags)
+    }
+    // Woken from Phase 1 (condition queue): transition to Phase 2 (uninterruptible lock reacquisition).
+    if ri.mode is .CatchThrow {
+        flags = flags | COND_FLAG_INTERRUPTED
+    } else if (flags & COND_FLAG_TIMED) != 0u64 && ri.val == jolt.vm.value.JVal.false_val() {
+        flags = flags | COND_FLAG_TIMED_OUT
+    }
+    let recv = state[0]
+    let lv = state[1]
+    let .Some((_, _, cp)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, recv) else {
+        return cond_finish_after_reacquire(mut vm, flags)
+    }
+    let lk = rt.jvm.conditions[cp.to_u64()].lock_kind
+    let lp = rt.jvm.conditions[cp.to_u64()].lock_pidx
+    let slot = vm.cur_fiber_slot
+    let fid = cur_fiber_id(vm)
+    if cond_try_reacquire_now(mut rt.jvm, lk, lp, slot, fid, saved_holds) {
+        return cond_finish_after_reacquire(mut vm, flags)
+    }
+    // Must park uninterruptibly on lock's wait queue until ownership is handed over!
+    let w = jolt.vm.eval.update_top_host_frame_for_park(
+        mut vm, slot, 1u32, saved_holds.to_u64(), flags, [recv, lv]
+    )
+    w.flags = saved_holds.to_u16()
+    vm.fibers[slot.to_u64()].uninterruptible_park = true
+    if lk == jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK {
+        rt.jvm.reentrant_locks[lp.to_u64()].waiters.push(w)
+    } else {
+        rt.jvm.rw_locks[lp.to_u64()].write_waiters.push(w)
+    }
+    .Parked
+}
+
+// ============================================================================
+// 4. CountDownLatch & Semaphore & CyclicBarrier
+// ============================================================================
+
+priv fn dispatch_latch_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    pidx: u32,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let u = pidx.to_u64()
+    if u >= rt.jvm.latches.len() { return .None }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let slot = vm.cur_fiber_slot
+
+    if mname == "getCount" && rest.is_empty() {
+        return .Some(.Return(jolt.vm.ops.make_long(mut vm.heap, rt.jvm.latches[u].count)))
+    }
+    if mname == "countDown" && rest.is_empty() {
+        if rt.jvm.latches[u].count > 0i64 {
+            rt.jvm.latches[u].count -= 1i64
+            if rt.jvm.latches[u].count == 0i64 {
+                let ws = std.mem.replace(mut rt.jvm.latches[u].waiters, [])
+                for w in ws {
+                    let wv = if w.flags == 1u16 { jolt.vm.value.JVal.true_val() } else { nil_v }
+                    let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, wv, w.result_reg)
+                }
+            }
+        }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "await" && (rest.is_empty() || rest.len() == 2) {
+        if check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "CountDownLatch.await interrupted")))
+        }
+        let is_timed = rest.len() == 2
+        if rt.jvm.latches[u].count <= 0i64 {
+            return .Some(.Return(if is_timed { jolt.vm.value.JVal.true_val() } else { nil_v }))
+        }
+        if slot == jolt.vm.value.NO_ID {
+            return .Some(.Return(if is_timed { jolt.vm.value.JVal.false_val() } else { nil_v }))
+        }
+        if is_timed {
+            let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
+            let ms = unit_to_ms(vm.heap, rest[1], n)
+            if ms <= 0i64 { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+            let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+            w.flags = 1u16
+            jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.false_val())
+            rt.jvm.latches[u].waiters.push(w)
+            return .Some(.Parked)
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        rt.jvm.latches[u].waiters.push(w)
+        return .Some(.Parked)
+    }
+    .None
+}
+
+priv fn sem_wake_waiters(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64) {
+    let kept: Vec<(jolt.vm.stack.FiberWaiter, i32)> = []
+    let ws = std.mem.replace(mut store.semaphores[u].waiters, [])
+    for pair in ws {
+        let w = pair.0
+        let need = pair.1
+        if !jolt.vm.fiber.is_fiber_waiter_live(vm.fibers, w) {
+            continue
+        }
+        if store.semaphores[u].permits >= need {
+            if jolt.vm.fiber.try_claim_fiber_wait(mut vm.fibers, w.fiber_slot, w.fiber_id, w.wait_gen) {
+                store.semaphores[u].permits -= need
+                let wv = if w.flags == 1u16 { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
+                jolt.vm.fiber.wake_fiber_claimed(mut vm, w.fiber_slot, wv, w.result_reg)
+                continue
+            }
+        }
+        kept.push(pair)
+    }
+    store.semaphores[u].waiters = move kept
+}
+
+priv fn dispatch_semaphore_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    pidx: u32,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let u = pidx.to_u64()
+    if u >= rt.jvm.semaphores.len() { return .None }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let slot = vm.cur_fiber_slot
+
+    if (mname == "acquire" || mname == "acquireUninterruptibly") && (rest.is_empty() || rest.len() == 1) {
+        let interruptible = mname == "acquire"
+        if interruptible && check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "Semaphore.acquire interrupted")))
+        }
+        let n = if rest.len() == 1 { (jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64).to_i32() } else { 1i32 }
+        if n < 0i32 { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "negative permits"))) }
+        if rt.jvm.semaphores[u].permits >= n {
+            rt.jvm.semaphores[u].permits -= n
+            return .Some(.Return(nil_v))
+        }
+        if slot == jolt.vm.value.NO_ID {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "insufficient permits")))
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        if !interruptible { vm.fibers[slot.to_u64()].uninterruptible_park = true }
+        rt.jvm.semaphores[u].waiters.push((w, n))
+        return .Some(.Parked)
+    }
+    if mname == "tryAcquire" && (rest.len() == 2 || rest.len() == 3) {
+        if check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "Semaphore.tryAcquire interrupted")))
+        }
+        let n = if rest.len() == 3 { (jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64).to_i32() } else { 1i32 }
+        if n < 0i32 { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "negative permits"))) }
+        if rt.jvm.semaphores[u].permits >= n {
+            rt.jvm.semaphores[u].permits -= n
+            return .Some(.Return(jolt.vm.value.JVal.true_val()))
+        }
+        let amt = jolt.vm.ops.as_i64_exact(vm.heap, rest[if rest.len() == 3 { 1 } else { 0 }]) ?? 0i64
+        let ms = unit_to_ms(vm.heap, rest[if rest.len() == 3 { 2 } else { 1 }], amt)
+        if ms <= 0i64 || slot == jolt.vm.value.NO_ID {
+            return .Some(.Return(jolt.vm.value.JVal.false_val()))
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        w.flags = 1u16
+        jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.false_val())
+        rt.jvm.semaphores[u].waiters.push((w, n))
+        return .Some(.Parked)
+    }
+    if mname == "release" && (rest.is_empty() || rest.len() == 1) {
+        let n = if rest.len() == 1 { (jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64).to_i32() } else { 1i32 }
+        if n < 0i32 { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "negative permits"))) }
+        rt.jvm.semaphores[u].permits += n
+        sem_wake_waiters(mut vm, mut rt.jvm, u)
+        return .Some(.Return(nil_v))
+    }
+    if mname == "hasQueuedThreads" && rest.is_empty() {
+        let has = for p in rt.jvm.semaphores[u].waiters {
+            if jolt.vm.fiber.is_fiber_waiter_live(vm.fibers, p.0) { break true }
+        } else { false }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(has)))
+    }
+    if mname == "getQueueLength" && rest.is_empty() {
+        let cnt: i64 = 0i64
+        for p in rt.jvm.semaphores[u].waiters {
+            if jolt.vm.fiber.is_fiber_waiter_live(vm.fibers, p.0) { cnt += 1i64 }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(cnt)))
+    }
+    .None
+}
+
+priv fn break_cyclic_barrier(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64) {
+    store.cyclic_barriers[u].broken = true
+    store.cyclic_barriers[u].waiting = 0i32
+    let ws = std.mem.replace(mut store.cyclic_barriers[u].waiters, [])
+    let exc = mk_err(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "BrokenBarrierException")
+    for w in ws {
+        let _ = jolt.vm.fiber.wake_fiber_with_throw(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, exc)
+    }
+}
+
+priv fn release_cyclic_barrier_waiters(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64) {
+    store.cyclic_barriers[u].waiting = 0i32
+    store.cyclic_barriers[u].generation += 1u64
+    let ws = std.mem.replace(mut store.cyclic_barriers[u].waiters, [])
+    let parties = store.cyclic_barriers[u].parties
+    for i in 0..ws.len() {
+        let w = ws[i]
+        let idx = parties - 1i32 - i.to_i32()
+        let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, jolt.vm.value.JVal.fixnum(idx.to_i64()), w.result_reg)
+    }
+}
+
+priv fn dispatch_cyclic_barrier_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    recv: jolt.vm.value.JVal,
+    pidx: u32,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let u = pidx.to_u64()
+    if u >= rt.jvm.cyclic_barriers.len() { return .None }
+    let slot = vm.cur_fiber_slot
+    if mname == "reset" && rest.is_empty() {
+        break_cyclic_barrier(mut vm, mut rt.jvm, u)
+        rt.jvm.cyclic_barriers[u].broken = false
+        rt.jvm.cyclic_barriers[u].generation += 1u64
+        return .Some(.Return(jolt.vm.value.JVal.nil()))
+    }
+    if mname == "await" && (rest.is_empty() || rest.len() == 2) {
+        if check_and_clear_cur_interrupted(mut vm, mut rt) {
+            break_cyclic_barrier(mut vm, mut rt.jvm, u)
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "CyclicBarrier.await interrupted")))
+        }
+        if rt.jvm.cyclic_barriers[u].broken {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "BrokenBarrierException")))
+        }
+        let parties = rt.jvm.cyclic_barriers[u].parties
+        let arrival_idx = parties - 1i32 - rt.jvm.cyclic_barriers[u].waiting
+        if arrival_idx <= 0i32 {
+            let act = rt.jvm.cyclic_barriers[u].action
+            if !act.is_nil() {
+                return .Some(.CallAndResume {
+                    cont_kind: RT_CONT_BARRIER_ACTION
+                    step: 0u32
+                    meta0: pidx.to_u64()
+                    meta1: 0u64
+                    state_regs: [recv]
+                    catch_throw: true
+                    has_cleanup: true
+                    replay_safe: false
+                    callee: act
+                    args: []
+                })
+            }
+            release_cyclic_barrier_waiters(mut vm, mut rt.jvm, u)
+            return .Some(.Return(jolt.vm.value.JVal.fixnum(0)))
+        }
+        if slot == jolt.vm.value.NO_ID {
+            return .Some(.Return(jolt.vm.value.JVal.fixnum(arrival_idx.to_i64())))
+        }
+        if rest.len() == 2 {
+            let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
+            let ms = unit_to_ms(vm.heap, rest[1], n)
+            if ms <= 0i64 {
+                break_cyclic_barrier(mut vm, mut rt.jvm, u)
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_TIMEOUT, "CyclicBarrier.await timed out")))
+            }
+            let w = jolt.vm.eval.push_host_cont_frame_for_park(
+                mut vm, slot, RT_CONT_JUC_TIMED_WAIT, 1u32, pidx.to_u64(), 0u64, [recv], false, false, false
+            )
+            jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.unbound())
+            rt.jvm.cyclic_barriers[u].waiting += 1i32
+            rt.jvm.cyclic_barriers[u].waiters.push(w)
+            return .Some(.Parked)
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        rt.jvm.cyclic_barriers[u].waiting += 1i32
+        rt.jvm.cyclic_barriers[u].waiters.push(w)
+        return .Some(.Parked)
+    }
+    .None
+}
+
+priv fn resume_barrier_action_cont(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ri: jolt.vm.eval.HostResumeInfo
+) -> jolt.vm.eval.HostStepResult {
+    let u = ri.meta0
+    if ri.mode is .UnwindCleanup {
+        break_cyclic_barrier(mut vm, mut rt.jvm, u)
+        return .CleanupDone
+    }
+    if ri.mode is .CatchThrow {
+        break_cyclic_barrier(mut vm, mut rt.jvm, u)
+        return .Throw(ri.val)
+    }
+    release_cyclic_barrier_waiters(mut vm, mut rt.jvm, u)
+    .Return(jolt.vm.value.JVal.fixnum(0))
+}
+
+// ============================================================================
+// 5. LinkedBlockingQueue (blocking put/take & timed offer/poll)
+// ============================================================================
+
+priv fn bq_wake_putters(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64) {
+    while store.blocking_queues[u].items.len().to_i32() < store.blocking_queues[u].capacity
+        && !store.blocking_queues[u].put_waiters.is_empty()
+    {
+        let pair = store.blocking_queues[u].put_waiters[0]
+        let rem: Vec<(jolt.vm.stack.FiberWaiter, jolt.vm.value.JVal)> = []
+        for i in 1..store.blocking_queues[u].put_waiters.len() { rem.push(store.blocking_queues[u].put_waiters[i]) }
+        store.blocking_queues[u].put_waiters = move rem
+        let w = pair.0
+        if jolt.vm.fiber.try_claim_fiber_wait(mut vm.fibers, w.fiber_slot, w.fiber_id, w.wait_gen) {
+            store.blocking_queues[u].items.push(pair.1)
+            let wv = if w.flags == 1u16 { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
+            jolt.vm.fiber.wake_fiber_claimed(mut vm, w.fiber_slot, wv, w.result_reg)
+        }
+    }
+}
+
+priv fn bq_try_deliver_to_taker(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64, val: jolt.vm.value.JVal) -> bool {
+    while !store.blocking_queues[u].take_waiters.is_empty() {
+        let w = store.blocking_queues[u].take_waiters[0]
+        let rem: Vec<jolt.vm.stack.FiberWaiter> = []
+        for i in 1..store.blocking_queues[u].take_waiters.len() { rem.push(store.blocking_queues[u].take_waiters[i]) }
+        store.blocking_queues[u].take_waiters = move rem
+        if jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, val, w.result_reg) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dispatch_blocking_queue_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    pidx: u32,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let u = pidx.to_u64()
+    if u >= rt.jvm.blocking_queues.len() { return .None }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let slot = vm.cur_fiber_slot
+
+    if (mname == "put" && rest.len() == 1) || (mname == "offer" && (rest.len() == 1 || rest.len() == 3)) || (mname == "add" && rest.len() == 1) {
+        if rest[0].is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+        }
+        let is_put = mname == "put"
+        let is_timed_offer = mname == "offer" && rest.len() == 3
+        if (is_put || is_timed_offer) && check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "BlockingQueue put interrupted")))
+        }
+        if rt.jvm.blocking_queues[u].items.is_empty() && bq_try_deliver_to_taker(mut vm, mut rt.jvm, u, rest[0]) {
+            return .Some(.Return(if is_put { nil_v } else { jolt.vm.value.JVal.true_val() }))
+        }
+        if rt.jvm.blocking_queues[u].items.len().to_i32() < rt.jvm.blocking_queues[u].capacity {
+            rt.jvm.blocking_queues[u].items.push(rest[0])
+            return .Some(.Return(if is_put { nil_v } else { jolt.vm.value.JVal.true_val() }))
+        }
+        if mname == "add" {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Queue full")))
+        }
+        if mname == "offer" && rest.len() == 1 {
+            return .Some(.Return(jolt.vm.value.JVal.false_val()))
+        }
+        if slot == jolt.vm.value.NO_ID {
+            return .Some(.Return(if is_put { nil_v } else { jolt.vm.value.JVal.false_val() }))
+        }
+        if is_timed_offer {
+            let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[1]) ?? 0i64
+            let ms = unit_to_ms(vm.heap, rest[2], n)
+            if ms <= 0i64 { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+            let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+            w.flags = 1u16
+            jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.false_val())
+            rt.jvm.blocking_queues[u].put_waiters.push((w, rest[0]))
+            return .Some(.Parked)
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        rt.jvm.blocking_queues[u].put_waiters.push((w, rest[0]))
+        return .Some(.Parked)
+    }
+    if (mname == "take" && rest.is_empty()) || (mname == "poll" && (rest.is_empty() || rest.len() == 2)) {
+        let is_take = mname == "take"
+        let is_timed_poll = mname == "poll" && rest.len() == 2
+        if (is_take || is_timed_poll) && check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "BlockingQueue take interrupted")))
+        }
+        if !rt.jvm.blocking_queues[u].items.is_empty() {
+            let v = rt.jvm.blocking_queues[u].items[0]
+            let rem: Vec<jolt.vm.value.JVal> = []
+            for i in 1..rt.jvm.blocking_queues[u].items.len() { rem.push(rt.jvm.blocking_queues[u].items[i]) }
+            rt.jvm.blocking_queues[u].items = move rem
+            bq_wake_putters(mut vm, mut rt.jvm, u)
+            return .Some(.Return(v))
+        }
+        if mname == "poll" && rest.is_empty() {
+            return .Some(.Return(nil_v))
+        }
+        if slot == jolt.vm.value.NO_ID {
+            return .Some(.Return(nil_v))
+        }
+        if is_timed_poll {
+            let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
+            let ms = unit_to_ms(vm.heap, rest[1], n)
+            if ms <= 0i64 { return .Some(.Return(nil_v)) }
+            let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+            jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), nil_v)
+            rt.jvm.blocking_queues[u].take_waiters.push(w)
+            return .Some(.Parked)
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        rt.jvm.blocking_queues[u].take_waiters.push(w)
+        return .Some(.Parked)
+    }
+    if (mname == "clear" && rest.is_empty()) || (mname == "drainTo" && (rest.len() == 1 || rest.len() == 2)) || (mname == "remove" && rest.len() == 1) {
+        let r = jolt.rt.jvm_util_conc.dispatch_blocking_queue_method(mut vm.heap, mut rt.jvm, pidx, mname, rest)
+        bq_wake_putters(mut vm, mut rt.jvm, u)
+        return .Some(match r {
+            .Ok(v) => .Return(v)
+            .Err(msg) => .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, msg))
+        })
+    }
+    .None
+}
+
+// ============================================================================
+// 6. CompletableFuture, FutureTask, ExecutorService
+// ============================================================================
+
+priv fn wake_cf_waiters(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64) {
+    let ws = std.mem.replace(mut store.completable_futures[u].waiters, [])
+    let cancelled = store.completable_futures[u].cancelled
+    let exc_flag = store.completable_futures[u].exceptional
+    let val = store.completable_futures[u].val
+    let exc = store.completable_futures[u].exc
+    for w in ws {
+        if cancelled {
+            let ce = mk_err(mut vm, jolt.vm.var_ns.CLASS_CANCELLATION, "CancellationException")
+            let _ = jolt.vm.fiber.wake_fiber_with_throw(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, ce)
+        } else if exc_flag {
+            let ee = if exc.is_obj() && (vm.heap.objs[exc.as_obj_id().to_u64()].obj is .Throwable { .. }) {
+                exc
+            } else {
+                mk_err(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "ExecutionException")
+            }
+            let _ = jolt.vm.fiber.wake_fiber_with_throw(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, ee)
+        } else {
+            let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, val, w.result_reg)
+        }
+    }
+}
+
+priv fn dispatch_cf_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    pidx: u32,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let u = pidx.to_u64()
+    if u >= rt.jvm.completable_futures.len() { return .None }
+    let slot = vm.cur_fiber_slot
+
+    if (mname == "complete" || mname == "completeExceptionally" || mname == "cancel" || mname == "obtrudeValue" || mname == "obtrudeException") && rest.len() == 1 {
+        let r = jolt.rt.jvm_util_conc.dispatch_completable_future_method(vm.heap, mut rt.jvm, jolt.vm.value.JVal.nil(), pidx, mname, rest)
+        if r is .Ok(v) {
+            wake_cf_waiters(mut vm, mut rt.jvm, u)
+            return .Some(.Return(v))
+        }
+        return .None
+    }
+    if (mname == "get" && (rest.is_empty() || rest.len() == 2)) || (mname == "join" && rest.is_empty()) {
+        if rt.jvm.completable_futures[u].done { return .None }
+        if slot == jolt.vm.value.NO_ID { return .None }
+        if mname == "get" && rest.len() == 2 {
+            let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
+            let ms = unit_to_ms(vm.heap, rest[1], n)
+            if ms <= 0i64 {
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_TIMEOUT, "CompletableFuture.get timed out")))
+            }
+            let w = jolt.vm.eval.push_host_cont_frame_for_park(
+                mut vm, slot, RT_CONT_JUC_TIMED_WAIT, 0u32, 0u64, 0u64, [], false, false, false
+            )
+            jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.unbound())
+            rt.jvm.completable_futures[u].waiters.push(w)
+            return .Some(.Parked)
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        rt.jvm.completable_futures[u].waiters.push(w)
+        return .Some(.Parked)
+    }
+    .None
+}
+
+priv fn wake_ft_waiters(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64) {
+    let ws = std.mem.replace(mut store.future_tasks[u].waiters, [])
+    let cancelled = store.future_tasks[u].cancelled
+    let has_exc = store.future_tasks[u].has_exc
+    let res = store.future_tasks[u].result
+    let exc = store.future_tasks[u].exc
+    for w in ws {
+        if cancelled {
+            let ce = mk_err(mut vm, jolt.vm.var_ns.CLASS_CANCELLATION, "CancellationException")
+            let _ = jolt.vm.fiber.wake_fiber_with_throw(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, ce)
+        } else if has_exc {
+            let ee = if exc.is_obj() && (vm.heap.objs[exc.as_obj_id().to_u64()].obj is .Throwable { .. }) {
+                exc
+            } else {
+                mk_err(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "ExecutionException")
+            }
+            let _ = jolt.vm.fiber.wake_fiber_with_throw(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, ee)
+        } else {
+            let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, res, w.result_reg)
+        }
+    }
+}
+
+priv fn dispatch_ft_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    recv: jolt.vm.value.JVal,
+    pidx: u32,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let u = pidx.to_u64()
+    if u >= rt.jvm.future_tasks.len() { return .None }
+    let slot = vm.cur_fiber_slot
+
+    if mname == "run" && rest.is_empty() {
+        if rt.jvm.future_tasks[u].done || rt.jvm.future_tasks[u].cancelled {
+            return .Some(.Return(jolt.vm.value.JVal.nil()))
+        }
+        let cb = rt.jvm.future_tasks[u].callable
+        if cb.is_nil() {
+            rt.jvm.future_tasks[u].done = true
+            wake_ft_waiters(mut vm, mut rt.jvm, u)
+            return .Some(.Return(jolt.vm.value.JVal.nil()))
+        }
+        return .Some(.CallAndResume {
+            cont_kind: RT_CONT_FUTURE_TASK_RUN
+            step: 1u32
+            meta0: pidx.to_u64()
+            meta1: jolt.vm.value.NO_ID.to_u64()
+            state_regs: [recv]
+            catch_throw: true
+            has_cleanup: true
+            replay_safe: false
+            callee: cb
+            args: []
+        })
+    }
+    if mname == "cancel" && rest.len() == 1 {
+        if rt.jvm.future_tasks[u].done { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+        rt.jvm.future_tasks[u].done = true
+        rt.jvm.future_tasks[u].cancelled = true
+        wake_ft_waiters(mut vm, mut rt.jvm, u)
+        return .Some(.Return(jolt.vm.value.JVal.true_val()))
+    }
+    if mname == "get" && (rest.is_empty() || rest.len() == 2) {
+        if rt.jvm.future_tasks[u].done || rt.jvm.future_tasks[u].cancelled { return .None }
+        if slot == jolt.vm.value.NO_ID { return .None }
+        if rest.len() == 2 {
+            let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
+            let ms = unit_to_ms(vm.heap, rest[1], n)
+            if ms <= 0i64 {
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_TIMEOUT, "FutureTask.get timed out")))
+            }
+            let w = jolt.vm.eval.push_host_cont_frame_for_park(
+                mut vm, slot, RT_CONT_JUC_TIMED_WAIT, 0u32, 0u64, 0u64, [], false, false, false
+            )
+            jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.unbound())
+            rt.jvm.future_tasks[u].waiters.push(w)
+            return .Some(.Parked)
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        rt.jvm.future_tasks[u].waiters.push(w)
+        return .Some(.Parked)
+    }
+    .None
+}
+
+priv fn executor_task_finished(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, exec_pidx: u32) {
+    let eu = exec_pidx.to_u64()
+    if eu >= store.executors.len() { return }
+    if store.executors[eu].active_tasks > 0u64 {
+        store.executors[eu].active_tasks -= 1u64
+    }
+    if store.executors[eu].shutdown && store.executors[eu].active_tasks == 0u64 {
+        store.executors[eu].terminated = true
+        let ws = std.mem.replace(mut store.executors[eu].term_waiters, [])
+        for w in ws {
+            let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, jolt.vm.value.JVal.true_val(), w.result_reg)
+        }
+    }
+}
+
+priv fn dispatch_executor_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    recv: jolt.vm.value.JVal,
+    pidx: u32,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let u = pidx.to_u64()
+    if u >= rt.jvm.executors.len() { return .None }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let slot = vm.cur_fiber_slot
+
+    if (mname == "shutdown" || mname == "close") && rest.is_empty() {
+        rt.jvm.executors[u].shutdown = true
+        if rt.jvm.executors[u].active_tasks == 0u64 {
+            rt.jvm.executors[u].terminated = true
+            let ws = std.mem.replace(mut rt.jvm.executors[u].term_waiters, [])
+            for w in ws {
+                let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, jolt.vm.value.JVal.true_val(), w.result_reg)
+            }
+        }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "awaitTermination" && rest.len() == 2 {
+        if rt.jvm.executors[u].terminated { return .Some(.Return(jolt.vm.value.JVal.true_val())) }
+        let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
+        let ms = unit_to_ms(vm.heap, rest[1], n)
+        if ms <= 0i64 || slot == jolt.vm.value.NO_ID {
+            return .Some(.Return(jolt.vm.value.JVal.false_val()))
+        }
+        let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.false_val())
+        rt.jvm.executors[u].term_waiters.push(w)
+        return .Some(.Parked)
+    }
+    if mname == "execute" && rest.len() == 1 {
+        if rt.jvm.executors[u].shutdown {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "RejectedExecutionException")))
+        }
+        rt.jvm.executors[u].active_tasks += 1u64
+        let _ = jolt.vm.eval.spawn_host_cont_fiber(
+            mut vm, false, true, true, nil_v, RT_CONT_EXEC_RUNNABLE, pidx.to_u64(), 0u64, [recv, rest[0]], true, true
+        )
+        return .Some(.Return(nil_v))
+    }
+    if mname == "submit" && (rest.len() == 1 || rest.len() == 2) {
+        if rt.jvm.executors[u].shutdown {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "RejectedExecutionException")))
+        }
+        let has_fixed_res = rest.len() == 2
+        let fixed_res = if has_fixed_res { rest[1] } else { nil_v }
+        let fp = rt.jvm.future_tasks.len().to_u32()
+        rt.jvm.future_tasks.push(jolt.rt.jvm_nio_util.FutureTaskData {
+            callable: rest[0], result: fixed_res, exc: nil_v, done: false, cancelled: false, has_exc: false, waiters: []
+        })
+        let ftv = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_FUTURE_TASK, jolt.rt.jvm_nio_util.JVM_KIND_FUTURE_TASK, fp)
+        rt.jvm.executors[u].active_tasks += 1u64
+        let meta1 = (pidx.to_u64()) | (if has_fixed_res { 0x8000_0000_0000_0000u64 } else { 0u64 })
+        let _ = jolt.vm.eval.spawn_host_cont_fiber(
+            mut vm, false, true, true, nil_v, RT_CONT_FUTURE_TASK_RUN, fp.to_u64(), meta1, [ftv, rest[0]], true, true
+        )
+        return .Some(.Return(ftv))
+    }
+    .None
+}
+
+// ============================================================================
+// Public Entrypoints wired from core_natives
+// ============================================================================
+
+pub fn dispatch_juc_method_resumable(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    recv: jolt.vm.value.JVal,
+    kind: u32,
+    pidx: u32,
+    mname: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK {
+        return dispatch_reentrant_lock_resumable(mut vm, mut rt, recv, pidx, mname, rest)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_RW_LOCK {
+        return dispatch_rw_lock_resumable(vm, rt, pidx, mname, rest)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_RW_READ_LOCK {
+        return dispatch_rw_sublock_resumable(mut vm, mut rt, recv, pidx, false, mname, rest)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_RW_WRITE_LOCK {
+        return dispatch_rw_sublock_resumable(mut vm, mut rt, recv, pidx, true, mname, rest)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_CONDITION {
+        return dispatch_condition_resumable(mut vm, mut rt, recv, pidx, mname, rest)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_COUNT_DOWN_LATCH {
+        return dispatch_latch_resumable(mut vm, mut rt, pidx, mname, rest)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_SEMAPHORE {
+        return dispatch_semaphore_resumable(mut vm, mut rt, pidx, mname, rest)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_CYCLIC_BARRIER {
+        return dispatch_cyclic_barrier_resumable(mut vm, mut rt, recv, pidx, mname, rest)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE {
+        return dispatch_blocking_queue_resumable(mut vm, mut rt, pidx, mname, rest)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE {
+        return dispatch_cf_resumable(mut vm, mut rt, pidx, mname, rest)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_FUTURE_TASK {
+        return dispatch_ft_resumable(mut vm, mut rt, recv, pidx, mname, rest)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_EXECUTOR {
+        return dispatch_executor_resumable(mut vm, mut rt, recv, pidx, mname, rest)
+    }
+    .None
+}
+
+pub fn resume_juc_cont(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ri: jolt.vm.eval.HostResumeInfo,
+    state: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    match ri.cont_kind {
+        RT_CONT_COND_AWAIT => resume_cond_await_cont(mut vm, mut rt, ri, state)
+        RT_CONT_BARRIER_ACTION => resume_barrier_action_cont(mut vm, mut rt, ri)
+        RT_CONT_JUC_TIMED_WAIT => {
+            if ri.val.word == jolt.vm.value.JVal.unbound().word {
+                if ri.step == 1u32 {
+                    break_cyclic_barrier(mut vm, mut rt.jvm, ri.meta0)
+                }
+                return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_TIMEOUT, "TimeoutException"))
+            }
+            .Return(ri.val)
+        }
+        RT_CONT_FUTURE_TASK_RUN => {
+            let fp = ri.meta0.to_u32()
+            let fu = fp.to_u64()
+            let has_fixed = (ri.meta1 & 0x8000_0000_0000_0000u64) != 0u64
+            let exec_id = (ri.meta1 & 0x7FFF_FFFF_FFFF_FFFFu64).to_u32()
+            if ri.step == 0u32 {
+                if ri.mode is .UnwindCleanup {
+                    if fu < rt.jvm.future_tasks.len() && !rt.jvm.future_tasks[fu].done {
+                        rt.jvm.future_tasks[fu].done = true
+                        rt.jvm.future_tasks[fu].cancelled = true
+                        wake_ft_waiters(mut vm, mut rt.jvm, fu)
+                    }
+                    if exec_id != jolt.vm.value.NO_ID { executor_task_finished(mut vm, mut rt.jvm, exec_id) }
+                    return .CleanupDone
+                }
+                if fu < rt.jvm.future_tasks.len() && (rt.jvm.future_tasks[fu].done || rt.jvm.future_tasks[fu].cancelled) {
+                    if exec_id != jolt.vm.value.NO_ID { executor_task_finished(mut vm, mut rt.jvm, exec_id) }
+                    return .Return(nil_v)
+                }
+                return .CallAndResume {
+                    cont_kind: RT_CONT_FUTURE_TASK_RUN
+                    step: 1u32
+                    meta0: ri.meta0
+                    meta1: ri.meta1
+                    state_regs: [state[0]]
+                    catch_throw: true
+                    has_cleanup: true
+                    replay_safe: false
+                    callee: state[1]
+                    args: []
+                }
+            }
+            if fu < rt.jvm.future_tasks.len() && !rt.jvm.future_tasks[fu].done {
+                if ri.mode is .UnwindCleanup {
+                    rt.jvm.future_tasks[fu].done = true
+                    rt.jvm.future_tasks[fu].cancelled = true
+                } else if ri.mode is .CatchThrow {
+                    rt.jvm.future_tasks[fu].done = true
+                    rt.jvm.future_tasks[fu].has_exc = true
+                    rt.jvm.future_tasks[fu].exc = ri.val
+                } else {
+                    rt.jvm.future_tasks[fu].done = true
+                    if !has_fixed {
+                        rt.jvm.future_tasks[fu].result = ri.val
+                    }
+                }
+                wake_ft_waiters(mut vm, mut rt.jvm, fu)
+            }
+            if exec_id != jolt.vm.value.NO_ID {
+                executor_task_finished(mut vm, mut rt.jvm, exec_id)
+            }
+            if ri.mode is .UnwindCleanup { .CleanupDone } else { .Return(nil_v) }
+        }
+        RT_CONT_EXEC_RUNNABLE => {
+            let exec_id = ri.meta0.to_u32()
+            if ri.step == 0u32 {
+                if ri.mode is .UnwindCleanup {
+                    executor_task_finished(mut vm, mut rt.jvm, exec_id)
+                    return .CleanupDone
+                }
+                return .CallAndResume {
+                    cont_kind: RT_CONT_EXEC_RUNNABLE
+                    step: 1u32
+                    meta0: ri.meta0
+                    meta1: 0u64
+                    state_regs: [state[0]]
+                    catch_throw: true
+                    has_cleanup: true
+                    replay_safe: false
+                    callee: state[1]
+                    args: []
+                }
+            }
+            executor_task_finished(mut vm, mut rt.jvm, exec_id)
+            if ri.mode is .UnwindCleanup { .CleanupDone } else { .Return(nil_v) }
+        }
+        _ => .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled JUC continuation ${ri.cont_kind}"))
+    }
+}
