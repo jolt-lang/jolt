@@ -480,6 +480,62 @@ priv fn write_seq_tail(
                 }
                 cur = more
             }
+            .VecSeq { vec_val, idx, end, rev, .. } => {
+                if rev {
+                    let i = end
+                    while i > idx {
+                        i -= 1u32
+                        if length_exceeded(opts, shown) {
+                            if shown > 0 { out.push_byte(' ') }
+                            out.push_str("...")
+                            return
+                        }
+                        if shown > 0 { out.push_byte(' ') }
+                        let el = jolt.vm.ops.vec_nth(heap, vec_val, i).ok() ?? jolt.vm.value.JVal.nil()
+                        write_val(mut out, heap, el, opts, depth + 1)
+                        shown += 1
+                    }
+                } else {
+                    let i = idx
+                    while i < end {
+                        if length_exceeded(opts, shown) {
+                            if shown > 0 { out.push_byte(' ') }
+                            out.push_str("...")
+                            return
+                        }
+                        if shown > 0 { out.push_byte(' ') }
+                        let el = jolt.vm.ops.vec_nth(heap, vec_val, i).ok() ?? jolt.vm.value.JVal.nil()
+                        write_val(mut out, heap, el, opts, depth + 1)
+                        shown += 1
+                        i += 1u32
+                    }
+                }
+                return
+            }
+            .BTreeSeq { .. } => {
+                let elems = jolt.vm.ops.seq_to_elems(heap, cur)
+                for e in elems {
+                    if length_exceeded(opts, shown) {
+                        if shown > 0 { out.push_byte(' ') }
+                        out.push_str("...")
+                        return
+                    }
+                    if shown > 0 { out.push_byte(' ') }
+                    match e {
+                        .Val(ev) => write_val(mut out, heap, ev, opts, depth + 1)
+                        .LongVal(n) => out.push_i64(n)
+                        .Entry(k, v) => {
+                            out.push_byte('[')
+                            write_val(mut out, heap, k, opts, depth + 1)
+                            out.push_byte(' ')
+                            write_val(mut out, heap, v, opts, depth + 1)
+                            out.push_byte(']')
+                        }
+                    }
+                    shown += 1
+                }
+                return
+            }
             .Range { is_long, cur_i64, end_i64, step_i64, start, end, step, .. } => {
                 if is_long && step_i64 != 0 {
                     let v = cur_i64
@@ -775,7 +831,7 @@ priv fn write_obj(
             write_seq_tail(mut out, heap, v, opts, depth, mut shown)
             out.push_byte(')')
         }
-        .ChunkedSeq { meta, .. } => {
+        .ChunkedSeq { meta, .. } | .VecSeq { meta, .. } | .BTreeSeq { meta, .. } => {
             if depth_exceeded(opts, depth) {
                 out.push_byte('#')
                 return
@@ -926,12 +982,13 @@ priv fn write_obj(
             }
             out.push_byte(']')
         }
-        .SortedMap { entries, meta, .. } => {
+        .SortedMap { root, meta, .. } => {
             if depth_exceeded(opts, depth) {
                 out.push_byte('#')
                 return
             }
             maybe_print_meta(mut out, heap, meta, opts, depth)
+            let entries = jolt.vm.ops.btree_collect_entries(heap, root)
             write_map_pairs(mut out, heap, entries.view_of(), opts, depth)
         }
         .HashSet { map_val, meta } => {
@@ -948,7 +1005,7 @@ priv fn write_obj(
             push_hex_u32(mut out, oid)
             out.push_byte(']')
         }
-        .SortedSet { smap_val, meta } => {
+        .SortedSet { smap_val, meta, .. } => {
             if depth_exceeded(opts, depth) {
                 out.push_byte('#')
                 return
@@ -957,7 +1014,7 @@ priv fn write_obj(
             let pairs = jolt.vm.ops.map_entries_raw(heap, smap_val)
             write_set_keys(mut out, heap, pairs.view_of(), opts, depth)
         }
-        .Queue { front, rear, count, meta } => {
+        .Queue { front, rear, count, meta, .. } => {
             if depth_exceeded(opts, depth) {
                 out.push_byte('#')
                 return

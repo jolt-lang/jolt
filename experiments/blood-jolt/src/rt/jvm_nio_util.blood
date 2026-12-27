@@ -118,6 +118,18 @@ pub const JVM_KIND_LIST_ITERATOR: u32 = 103
 pub const JVM_KIND_STRING_TOKENIZER: u32 = 104
 pub const JVM_KIND_VAR_UNBOUND: u32 = 105
 pub const JVM_KIND_VAR_TBOX: u32 = 106
+pub const JVM_KIND_SEQ_ITERATOR: u32 = 107
+
+@derive(Copy)
+pub struct SeqIterData {
+    pub mode: u8
+    pub cur: jolt.vm.value.JVal
+    pub idx: u32
+    pub end: u32
+    pub has_peeked: bool
+    pub peeked_first: jolt.vm.value.JVal
+    pub peeked_rest: jolt.vm.value.JVal
+}
 
 pub const BYTE_ORDER_BIG_ENDIAN: u32 = 0
 pub const BYTE_ORDER_LITTLE_ENDIAN: u32 = 1
@@ -394,10 +406,27 @@ pub struct JvmLhmEntry {
     pub entry_id: u64
 }
 
+@derive(Copy)
+pub struct JvmLhmNode {
+    pub alive: bool
+    pub hash: i32
+    pub key: jolt.vm.value.JVal
+    pub val: jolt.vm.value.JVal
+    pub entry_id: u64
+    pub prev: u32
+    pub next: u32
+}
+
 pub struct LinkedHashMapData {
     pub entries: Vec<JvmLhmEntry>
     pub access_order: bool
     pub table_allocated: bool
+    pub buckets: Vec<Vec<u32>>
+    pub nodes: Vec<JvmLhmNode>
+    pub free_nodes: Vec<u32>
+    pub head: u32
+    pub tail: u32
+    pub count: u32
 }
 
 @derive(Copy)
@@ -527,17 +556,30 @@ pub struct ThreadBuilderData {
 }
 
 @derive(Copy)
+pub struct JvmOrderNode {
+    pub alive: bool
+    pub item: jolt.vm.value.JVal
+    pub prev: u32
+    pub next: u32
+}
+
+@derive(Copy)
 pub struct JvmMapEntry {
     pub hash: i32
     pub key: jolt.vm.value.JVal
     pub val: jolt.vm.value.JVal
     pub entry_id: u64
+    pub order_idx: u32
 }
 
 pub struct JvmHashMapData {
     pub buckets: Vec<Vec<JvmMapEntry>>
     pub count: u32
     pub table_allocated: bool
+    pub order_nodes: Vec<JvmOrderNode>
+    pub order_free: Vec<u32>
+    pub order_head: u32
+    pub order_tail: u32
 }
 
 @derive(Copy)
@@ -545,12 +587,17 @@ pub struct JvmSetEntry {
     pub hash: i32
     pub item: jolt.vm.value.JVal
     pub entry_id: u64
+    pub order_idx: u32
 }
 
 pub struct JvmHashSetData {
     pub buckets: Vec<Vec<JvmSetEntry>>
     pub count: u32
     pub table_allocated: bool
+    pub order_nodes: Vec<JvmOrderNode>
+    pub order_free: Vec<u32>
+    pub order_head: u32
+    pub order_tail: u32
 }
 
 @derive(Copy, Eq, Show)
@@ -781,6 +828,7 @@ pub struct JvmStore {
     pub string_tokenizers: Vec<StringTokenizerData>
     pub var_unbound_val: jolt.vm.value.JVal
     pub tbox_items: Vec<TBoxData>
+    pub seq_iters: Vec<SeqIterData>
     pub next_entry_id: u64
 }
 
@@ -930,6 +978,7 @@ pub fn JvmStore.new() -> JvmStore {
         string_tokenizers: []
         var_unbound_val: nil_v
         tbox_items: []
+        seq_iters: []
         next_entry_id: 0u64
     }
 }
@@ -1080,9 +1129,11 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
         return
     }
     if kind == JVM_KIND_LINKED_HASH_MAP && idx < store.linked_hash_maps.len() {
-        for pair in store.linked_hash_maps[idx].entries {
-            out_roots.push(pair.key)
-            out_roots.push(pair.val)
+        for n in store.linked_hash_maps[idx].nodes {
+            if n.alive {
+                out_roots.push(n.key)
+                out_roots.push(n.val)
+            }
         }
         return
     }
@@ -1196,6 +1247,12 @@ pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_ro
     if kind == JVM_KIND_VAR_TBOX && idx < store.tbox_items.len() {
         out_roots.push(store.tbox_items[idx].thread)
         out_roots.push(store.tbox_items[idx].val)
+        return
+    }
+    if kind == JVM_KIND_SEQ_ITERATOR && idx < store.seq_iters.len() {
+        out_roots.push(store.seq_iters[idx].cur)
+        out_roots.push(store.seq_iters[idx].peeked_first)
+        out_roots.push(store.seq_iters[idx].peeked_rest)
     }
 }
 
@@ -1286,9 +1343,11 @@ pub fn gc_visit_jvm_store(store: JvmStore, mut out_roots: Vec<jolt.vm.value.JVal
         for item in ll { out_roots.push(item) }
     }
     for lhm in store.linked_hash_maps {
-        for pair in lhm.entries {
-            out_roots.push(pair.key)
-            out_roots.push(pair.val)
+        for n in lhm.nodes {
+            if n.alive {
+                out_roots.push(n.key)
+                out_roots.push(n.val)
+            }
         }
     }
     for opt in store.optionals { out_roots.push(opt.val) }
@@ -1353,6 +1412,11 @@ pub fn gc_visit_jvm_store(store: JvmStore, mut out_roots: Vec<jolt.vm.value.JVal
     for tb in store.tbox_items {
         out_roots.push(tb.thread)
         out_roots.push(tb.val)
+    }
+    for si in store.seq_iters {
+        out_roots.push(si.cur)
+        out_roots.push(si.peeked_first)
+        out_roots.push(si.peeked_rest)
     }
 }
 
@@ -1549,6 +1613,8 @@ pub fn gc_sweep_jvm_store(heap: jolt.vm.heap.Heap, mut store: JvmStore) {
     for _ in 0..store.dir_streams.len() { live_ds.push(false) }
     let live_li: Vec<bool> = Vec.with_capacity(store.list_iters.len())
     for _ in 0..store.list_iters.len() { live_li.push(false) }
+    let live_si: Vec<bool> = Vec.with_capacity(store.seq_iters.len())
+    for _ in 0..store.seq_iters.len() { live_si.push(false) }
     let live_tb: Vec<bool> = Vec.with_capacity(store.tbox_items.len())
     for _ in 0..store.tbox_items.len() { live_tb.push(false) }
 
@@ -1591,6 +1657,7 @@ pub fn gc_sweep_jvm_store(heap: jolt.vm.heap.Heap, mut store: JvmStore) {
             else if kind == JVM_KIND_REF_QUEUE && idx < live_rq.len() { live_rq[idx] = true }
             else if kind == JVM_KIND_DIRECTORY_STREAM && idx < live_ds.len() { live_ds[idx] = true }
             else if kind == JVM_KIND_LIST_ITERATOR && idx < live_li.len() { live_li[idx] = true }
+            else if kind == JVM_KIND_SEQ_ITERATOR && idx < live_si.len() { live_si[idx] = true }
             else if kind == JVM_KIND_VAR_TBOX && idx < live_tb.len() { live_tb[idx] = true }
         }
     }
@@ -1635,12 +1702,20 @@ pub fn gc_sweep_jvm_store(heap: jolt.vm.heap.Heap, mut store: JvmStore) {
     for i in 0..live_hm.len() {
         if !live_hm[i] && !store.hash_maps[i].buckets.is_empty() {
             store.hash_maps[i].buckets.clear()
+            store.hash_maps[i].order_nodes.clear()
+            store.hash_maps[i].order_free.clear()
+            store.hash_maps[i].order_head = jolt.vm.value.NO_ID
+            store.hash_maps[i].order_tail = jolt.vm.value.NO_ID
             store.hash_maps[i].count = 0
         }
     }
     for i in 0..live_hs.len() {
         if !live_hs[i] && !store.hash_sets[i].buckets.is_empty() {
             store.hash_sets[i].buckets.clear()
+            store.hash_sets[i].order_nodes.clear()
+            store.hash_sets[i].order_free.clear()
+            store.hash_sets[i].order_head = jolt.vm.value.NO_ID
+            store.hash_sets[i].order_tail = jolt.vm.value.NO_ID
             store.hash_sets[i].count = 0
         }
     }
@@ -1666,7 +1741,15 @@ pub fn gc_sweep_jvm_store(heap: jolt.vm.heap.Heap, mut store: JvmStore) {
         if !live_ll[i] && !store.linked_lists[i].is_empty() { store.linked_lists[i].clear() }
     }
     for i in 0..live_lhm.len() {
-        if !live_lhm[i] && !store.linked_hash_maps[i].entries.is_empty() { store.linked_hash_maps[i].entries.clear() }
+        if !live_lhm[i] {
+            if !store.linked_hash_maps[i].entries.is_empty() { store.linked_hash_maps[i].entries.clear() }
+            if !store.linked_hash_maps[i].buckets.is_empty() { store.linked_hash_maps[i].buckets.clear() }
+            if !store.linked_hash_maps[i].nodes.is_empty() { store.linked_hash_maps[i].nodes.clear() }
+            if !store.linked_hash_maps[i].free_nodes.is_empty() { store.linked_hash_maps[i].free_nodes.clear() }
+            store.linked_hash_maps[i].head = jolt.vm.value.NO_ID
+            store.linked_hash_maps[i].tail = jolt.vm.value.NO_ID
+            store.linked_hash_maps[i].count = 0u32
+        }
     }
     for i in 0..live_opt.len() {
         if !live_opt[i] { store.optionals[i].val = nil_v }
@@ -1758,6 +1841,14 @@ pub fn gc_sweep_jvm_store(heap: jolt.vm.heap.Heap, mut store: JvmStore) {
         if !live_tb[i] {
             store.tbox_items[i].thread = nil_v
             store.tbox_items[i].val = nil_v
+        }
+    }
+    for i in 0..live_si.len() {
+        if !live_si[i] {
+            store.seq_iters[i].cur = nil_v
+            store.seq_iters[i].peeked_first = nil_v
+            store.seq_iters[i].peeked_rest = nil_v
+            store.seq_iters[i].has_peeked = false
         }
     }
 }
@@ -2053,9 +2144,12 @@ priv fn push_potential_cycle_children(
                     push_if_cycle_node(heap, item, mut out)
                 }
             } else if kind == JVM_KIND_LINKED_HASH_MAP && pu < store.linked_hash_maps.len() {
-                for pair in store.linked_hash_maps[pu].entries {
-                    push_if_cycle_node(heap, pair.key, mut out)
-                    push_if_cycle_node(heap, pair.val, mut out)
+                let cur = store.linked_hash_maps[pu].head
+                while cur != jolt.vm.value.NO_ID {
+                    let node = store.linked_hash_maps[pu].nodes[cur.to_u64()]
+                    push_if_cycle_node(heap, node.key, mut out)
+                    push_if_cycle_node(heap, node.val, mut out)
+                    cur = node.next
                 }
             } else if kind == JVM_KIND_TREE_MAP && pu < store.tree_maps.len() {
                 for pair in store.tree_maps[pu].entries {
@@ -2242,7 +2336,7 @@ pub fn classify_jvm_coll(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u8 {
         }
         .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. }
         | .ChunkedSeq { .. } | .StringSeq { .. } | .Range { .. } | .Queue { .. }
-        | .MapEntry { .. } | .LazySeq { .. } => 1u8
+        | .MapEntry { .. } | .LazySeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } => 1u8
         .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => 2u8
         .HashSet { .. } | .SortedSet { .. } => 3u8
         _ => 0u8
@@ -2318,6 +2412,8 @@ priv enum SeqCursorRo {
     LinkedListIdx { pidx: u32, idx: u64 }
     UnmodListIdx { pidx: u32, idx: u64 }
     VecIdx { vec_val: jolt.vm.value.JVal, idx: u32, end: u32 }
+    VecRevIdx { vec_val: jolt.vm.value.JVal, idx: u32, end: u32 }
+    BTreeCursor { nodes: Vec<u32>, idxs: Vec<u32>, ascending: bool, mode: u8 }
     Pair { a: jolt.vm.value.JVal, b: jolt.vm.value.JVal, idx: u8 }
     Chain { cur: jolt.vm.value.JVal, offset: u32, is_tail: bool }
     QueueCursor {
@@ -2370,6 +2466,7 @@ priv fn known_list_len(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.valu
         .EmptyList { .. } => .Some(0u64)
         .Vector { count, .. } => .Some(count.to_u64())
         .SubVec { start, end, .. } => .Some(if end > start { (end - start).to_u64() } else { 0u64 })
+        .VecSeq { idx, end, .. } => .Some(if end > idx { (end - idx).to_u64() } else { 0u64 })
         .MapEntry { .. } => .Some(2u64)
         .Queue { count, .. } => .Some(count.to_u64())
         .Range { is_long, cur_i64, end_i64, step_i64, .. } => {
@@ -2444,6 +2541,22 @@ priv fn seq_cursor_ro_init(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
         }
         .SubVec { vec_val, start, end, .. } => {
             if start >= end { .Done } else { .VecIdx { vec_val, idx: start, end } }
+        }
+        .VecSeq { vec_val, idx, end, rev, .. } => {
+            if idx >= end { .Done }
+            else if !rev { .VecIdx { vec_val, idx, end } }
+            else { .VecRevIdx { vec_val, idx, end } }
+        }
+        .BTreeSeq { nodes, idxs, ascending, mode, .. } => {
+            if nodes.is_empty() {
+                .Done
+            } else {
+                let cn: Vec<u32> = Vec.with_capacity(nodes.len())
+                let ci: Vec<u32> = Vec.with_capacity(idxs.len())
+                Vec.append_copy(mut cn, nodes)
+                Vec.append_copy(mut ci, idxs)
+                .BTreeCursor { nodes: move cn, idxs: move ci, ascending, mode }
+            }
         }
         .MapEntry { key, val } => .Pair { a: key, b: val, idx: 0u8 }
         .Queue { front, rear, .. } => {
@@ -2544,6 +2657,58 @@ priv fn seq_cursor_ro_next(
                 cursor = .VecIdx { vec_val, idx: idx + 1u32, end }
                 return .Elem(.Val(el))
             }
+            .VecRevIdx { vec_val, idx, end } => {
+                if idx >= end {
+                    cursor = .Done
+                    return .End
+                }
+                let el = jolt.vm.ops.vec_nth(heap, vec_val, end - 1u32).ok() ?? jolt.vm.value.JVal.nil()
+                cursor = .VecRevIdx { vec_val, idx, end: end - 1u32 }
+                return .Elem(.Val(el))
+            }
+            .BTreeCursor { nodes, idxs, ascending, mode } => {
+                if nodes.is_empty() {
+                    cursor = .Done
+                    return .End
+                }
+                let top = nodes.len() - 1
+                let leaf = nodes[top]
+                let lidx = idxs[top].to_u64()
+                let k = jolt.vm.ops.btree_node_key(heap, leaf, lidx)
+                let elem: SeqElemRo = if mode == 1u8 {
+                    .Val(k)
+                } else if mode == 2u8 {
+                    .Val(jolt.vm.ops.btree_node_val(heap, leaf, lidx))
+                } else {
+                    .Entry(k, jolt.vm.ops.btree_node_val(heap, leaf, lidx))
+                }
+                let leaf_sz = jolt.vm.ops.btree_node_size(heap, leaf)
+                let has_more = if ascending {
+                    if lidx + 1 < leaf_sz {
+                        idxs[top] = (lidx + 1).to_u32()
+                        true
+                    } else {
+                        nodes.truncate(top)
+                        idxs.truncate(top)
+                        jolt.vm.ops.btree_settle_upward(heap, true, mut nodes, mut idxs)
+                    }
+                } else {
+                    if lidx > 0 {
+                        idxs[top] = (lidx - 1).to_u32()
+                        true
+                    } else {
+                        nodes.truncate(top)
+                        idxs.truncate(top)
+                        jolt.vm.ops.btree_settle_upward(heap, false, mut nodes, mut idxs)
+                    }
+                }
+                if has_more {
+                    cursor = .BTreeCursor { nodes: move nodes, idxs: move idxs, ascending, mode }
+                } else {
+                    cursor = .Done
+                }
+                return .Elem(elem)
+            }
             .Pair { a, b, idx } => {
                 if idx == 0u8 {
                     cursor = .Pair { a, b, idx: 1u8 }
@@ -2635,6 +2800,17 @@ priv fn seq_cursor_ro_next(
                                         return .Elem(.Val(el))
                                     }
                                     cursor = .QueueCursor { front_cur: more, front_off: 0u32, front_is_tail: true, rear_val, rear_idx, rear_end, in_rear: false }
+                                    continue
+                                }
+                                .VecSeq { vec_val, idx, end, rev, .. } => {
+                                    let pos = idx + front_off
+                                    if pos < end {
+                                        let actual = if rev { end - 1u32 - front_off } else { pos }
+                                        let el = jolt.vm.ops.vec_nth(heap, vec_val, actual).ok() ?? jolt.vm.value.JVal.nil()
+                                        cursor = .QueueCursor { front_cur, front_off: front_off + 1u32, front_is_tail, rear_val, rear_idx, rear_end, in_rear: false }
+                                        return .Elem(.Val(el))
+                                    }
+                                    cursor = .QueueCursor { front_cur: jolt.vm.value.JVal.nil(), front_off: 0u32, front_is_tail: true, rear_val, rear_idx, rear_end, in_rear: true }
                                     continue
                                 }
                                 .LazySeq { seq_val, realized, .. } => {
@@ -3501,9 +3677,12 @@ pub fn collect_map_entries_any_with_types(
             return move out
         }
         if kind == JVM_KIND_LINKED_HASH_MAP && pu < store.linked_hash_maps.len() {
-            let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(store.linked_hash_maps[pu].entries.len())
-            for pair in store.linked_hash_maps[pu].entries {
-                out.push((pair.key, pair.val))
+            let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(store.linked_hash_maps[pu].count.to_u64())
+            let cur = store.linked_hash_maps[pu].head
+            while cur != jolt.vm.value.NO_ID {
+                let node = store.linked_hash_maps[pu].nodes[cur.to_u64()]
+                out.push((node.key, node.val))
+                cur = node.next
             }
             return move out
         }
@@ -7010,12 +7189,343 @@ pub fn bucket_index(h: i32, num_buckets: u64) -> u64 {
     spread & (num_buckets - 1)
 }
 
+pub fn make_empty_u32_buckets(cap: u64) -> Vec<Vec<u32>> {
+    let b: Vec<Vec<u32>> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        b.push([])
+    }
+    move b
+}
+
+pub fn lhm_data_new(access_order: bool) -> LinkedHashMapData {
+    LinkedHashMapData {
+        entries: []
+        access_order
+        table_allocated: false
+        buckets: make_empty_u32_buckets(16)
+        nodes: []
+        free_nodes: []
+        head: jolt.vm.value.NO_ID
+        tail: jolt.vm.value.NO_ID
+        count: 0u32
+    }
+}
+
+pub fn lhm_sync_compat_entries(mut lhm: LinkedHashMapData) {
+    if lhm.count == 0u32 {
+        lhm.entries.clear()
+        return
+    }
+    if lhm.count == 1u32 && lhm.head != jolt.vm.value.NO_ID {
+        let n = lhm.nodes[lhm.head.to_u64()]
+        if lhm.entries.len() == 1 {
+            lhm.entries[0] = JvmLhmEntry { key: n.key, val: n.val, entry_id: n.entry_id }
+        } else {
+            lhm.entries.clear()
+            lhm.entries.push(JvmLhmEntry { key: n.key, val: n.val, entry_id: n.entry_id })
+        }
+        return
+    }
+    if !lhm.entries.is_empty() {
+        lhm.entries.clear()
+    }
+}
+
+pub fn lhm_rehash(mut lhm: LinkedHashMapData) {
+    let new_cap = if lhm.buckets.is_empty() { 16 } else { lhm.buckets.len() * 2 }
+    let next = make_empty_u32_buckets(new_cap)
+    let cur = lhm.head
+    while cur != jolt.vm.value.NO_ID {
+        let h = lhm.nodes[cur.to_u64()].hash
+        let bidx = bucket_index(h, new_cap)
+        next[bidx].push(cur)
+        cur = lhm.nodes[cur.to_u64()].next
+    }
+    lhm.buckets = move next
+}
+
+pub fn lhm_insert_tail(mut lhm: LinkedHashMapData, hash: i32, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal, entry_id: u64) -> u32 {
+    if lhm.buckets.is_empty() {
+        lhm.buckets = make_empty_u32_buckets(16)
+    }
+    let no_id = jolt.vm.value.NO_ID
+    let prev_tail = lhm.tail
+    let nid = if !lhm.free_nodes.is_empty() {
+        let last = lhm.free_nodes.len() - 1
+        let reused = lhm.free_nodes[last]
+        lhm.free_nodes.truncate(last)
+        lhm.nodes[reused.to_u64()] = JvmLhmNode { alive: true, hash, key, val, entry_id, prev: prev_tail, next: no_id }
+        reused
+    } else {
+        let next_id = lhm.nodes.len().to_u32()
+        lhm.nodes.push(JvmLhmNode { alive: true, hash, key, val, entry_id, prev: prev_tail, next: no_id })
+        next_id
+    }
+    if prev_tail != no_id {
+        lhm.nodes[prev_tail.to_u64()].next = nid
+    } else {
+        lhm.head = nid
+    }
+    lhm.tail = nid
+    let nb = lhm.buckets.len()
+    let bidx = bucket_index(hash, nb)
+    lhm.buckets[bidx].push(nid)
+    lhm.count += 1u32
+    if lhm.count.to_u64() * 4 >= nb * 3 {
+        lhm_rehash(mut lhm)
+    }
+    lhm_sync_compat_entries(mut lhm)
+    nid
+}
+
+pub fn lhm_insert_head(mut lhm: LinkedHashMapData, hash: i32, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal, entry_id: u64) -> u32 {
+    if lhm.buckets.is_empty() {
+        lhm.buckets = make_empty_u32_buckets(16)
+    }
+    let no_id = jolt.vm.value.NO_ID
+    let prev_head = lhm.head
+    let nid = if !lhm.free_nodes.is_empty() {
+        let last = lhm.free_nodes.len() - 1
+        let reused = lhm.free_nodes[last]
+        lhm.free_nodes.truncate(last)
+        lhm.nodes[reused.to_u64()] = JvmLhmNode { alive: true, hash, key, val, entry_id, prev: no_id, next: prev_head }
+        reused
+    } else {
+        let next_id = lhm.nodes.len().to_u32()
+        lhm.nodes.push(JvmLhmNode { alive: true, hash, key, val, entry_id, prev: no_id, next: prev_head })
+        next_id
+    }
+    if prev_head != no_id {
+        lhm.nodes[prev_head.to_u64()].prev = nid
+    } else {
+        lhm.tail = nid
+    }
+    lhm.head = nid
+    let nb = lhm.buckets.len()
+    let bidx = bucket_index(hash, nb)
+    lhm.buckets[bidx].push(nid)
+    lhm.count += 1u32
+    if lhm.count.to_u64() * 4 >= nb * 3 {
+        lhm_rehash(mut lhm)
+    }
+    lhm_sync_compat_entries(mut lhm)
+    nid
+}
+
+pub fn lhm_unlink_node(mut lhm: LinkedHashMapData, nid: u32) {
+    let nu = nid.to_u64()
+    if nu >= lhm.nodes.len() || !lhm.nodes[nu].alive { return }
+    let no_id = jolt.vm.value.NO_ID
+    let node = lhm.nodes[nu]
+    // Unlink from doubly-linked list
+    if node.prev != no_id {
+        lhm.nodes[node.prev.to_u64()].next = node.next
+    } else {
+        lhm.head = node.next
+    }
+    if node.next != no_id {
+        lhm.nodes[node.next.to_u64()].prev = node.prev
+    } else {
+        lhm.tail = node.prev
+    }
+    // Remove from hash bucket via O(1) swap-remove
+    let nb = lhm.buckets.len()
+    if nb > 0 {
+        let bidx = bucket_index(node.hash, nb)
+        let blen = lhm.buckets[bidx].len()
+        let i: u64 = 0
+        while i < blen {
+            if lhm.buckets[bidx][i] == nid {
+                let last = blen - 1
+                if i != last {
+                    lhm.buckets[bidx][i] = lhm.buckets[bidx][last]
+                }
+                lhm.buckets[bidx].truncate(last)
+                break
+            }
+            i += 1
+        }
+    }
+    lhm.nodes[nu] = JvmLhmNode {
+        alive: false
+        hash: 0
+        key: jolt.vm.value.JVal.nil()
+        val: jolt.vm.value.JVal.nil()
+        entry_id: 0u64
+        prev: no_id
+        next: no_id
+    }
+    lhm.free_nodes.push(nid)
+    lhm.count -= 1u32
+    lhm_sync_compat_entries(mut lhm)
+}
+
+pub fn lhm_move_node_to_tail(mut lhm: LinkedHashMapData, nid: u32) {
+    let no_id = jolt.vm.value.NO_ID
+    if lhm.tail == nid || nid == no_id { return }
+    let nu = nid.to_u64()
+    if nu >= lhm.nodes.len() || !lhm.nodes[nu].alive { return }
+    let p = lhm.nodes[nu].prev
+    let nx = lhm.nodes[nu].next
+    if p != no_id { lhm.nodes[p.to_u64()].next = nx } else { lhm.head = nx }
+    if nx != no_id { lhm.nodes[nx.to_u64()].prev = p }
+    let old_tail = lhm.tail
+    lhm.nodes[nu].prev = old_tail
+    lhm.nodes[nu].next = no_id
+    if old_tail != no_id { lhm.nodes[old_tail.to_u64()].next = nid } else { lhm.head = nid }
+    lhm.tail = nid
+}
+
+pub fn lhm_move_node_to_head(mut lhm: LinkedHashMapData, nid: u32) {
+    let no_id = jolt.vm.value.NO_ID
+    if lhm.head == nid || nid == no_id { return }
+    let nu = nid.to_u64()
+    if nu >= lhm.nodes.len() || !lhm.nodes[nu].alive { return }
+    let p = lhm.nodes[nu].prev
+    let nx = lhm.nodes[nu].next
+    if p != no_id { lhm.nodes[p.to_u64()].next = nx }
+    if nx != no_id { lhm.nodes[nx.to_u64()].prev = p } else { lhm.tail = p }
+    let old_head = lhm.head
+    lhm.nodes[nu].prev = no_id
+    lhm.nodes[nu].next = old_head
+    if old_head != no_id { lhm.nodes[old_head.to_u64()].prev = nid } else { lhm.tail = nid }
+    lhm.head = nid
+}
+
+pub fn lhm_clear_data(mut lhm: LinkedHashMapData) {
+    lhm.entries.clear()
+    lhm.buckets = make_empty_u32_buckets(16)
+    lhm.nodes.clear()
+    lhm.free_nodes.clear()
+    lhm.head = jolt.vm.value.NO_ID
+    lhm.tail = jolt.vm.value.NO_ID
+    lhm.count = 0u32
+}
+
+pub fn lhm_entries_ordered(lhm: LinkedHashMapData) -> Vec<JvmLhmEntry> {
+    let out: Vec<JvmLhmEntry> = Vec.with_capacity(lhm.count.to_u64())
+    let cur = lhm.head
+    while cur != jolt.vm.value.NO_ID {
+        let n = lhm.nodes[cur.to_u64()]
+        out.push(JvmLhmEntry { key: n.key, val: n.val, entry_id: n.entry_id })
+        cur = n.next
+    }
+    move out
+}
+
+pub fn lhm_relocate_entry_id(lhm: LinkedHashMapData, hash: i32, entry_id: u64) -> Option<u32> {
+    let nb = lhm.buckets.len()
+    if nb == 0 { return .None }
+    let bidx = bucket_index(hash, nb)
+    for nid in lhm.buckets[bidx] {
+        let n = lhm.nodes[nid.to_u64()]
+        if n.alive && n.hash == hash && n.entry_id == entry_id {
+            return .Some(nid)
+        }
+    }
+    .None
+}
+
+pub fn hash_map_order_append(mut hm: JvmHashMapData, key: jolt.vm.value.JVal) -> u32 {
+    let no_id = jolt.vm.value.NO_ID
+    let prev_tail = hm.order_tail
+    let idx = if !hm.order_free.is_empty() {
+        let last = hm.order_free.len() - 1
+        let reused = hm.order_free[last]
+        hm.order_free.truncate(last)
+        hm.order_nodes[reused.to_u64()] = JvmOrderNode { alive: true, item: key, prev: prev_tail, next: no_id }
+        reused
+    } else {
+        let next_id = hm.order_nodes.len().to_u32()
+        hm.order_nodes.push(JvmOrderNode { alive: true, item: key, prev: prev_tail, next: no_id })
+        next_id
+    }
+    if prev_tail != no_id {
+        hm.order_nodes[prev_tail.to_u64()].next = idx
+    } else {
+        hm.order_head = idx
+    }
+    hm.order_tail = idx
+    idx
+}
+
+pub fn hash_map_order_unlink(mut hm: JvmHashMapData, idx: u32) {
+    let no_id = jolt.vm.value.NO_ID
+    let iu = idx.to_u64()
+    if idx == no_id || iu >= hm.order_nodes.len() || !hm.order_nodes[iu].alive { return }
+    let n = hm.order_nodes[iu]
+    if n.prev != no_id { hm.order_nodes[n.prev.to_u64()].next = n.next } else { hm.order_head = n.next }
+    if n.next != no_id { hm.order_nodes[n.next.to_u64()].prev = n.prev } else { hm.order_tail = n.prev }
+    hm.order_nodes[iu] = JvmOrderNode { alive: false, item: jolt.vm.value.JVal.nil(), prev: no_id, next: no_id }
+    hm.order_free.push(idx)
+}
+
+pub fn hash_map_keys_ordered(hm: JvmHashMapData) -> Vec<jolt.vm.value.JVal> {
+    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(hm.count.to_u64())
+    let cur = hm.order_head
+    while cur != jolt.vm.value.NO_ID {
+        let n = hm.order_nodes[cur.to_u64()]
+        out.push(n.item)
+        cur = n.next
+    }
+    move out
+}
+
+pub fn hash_set_order_append(mut hs: JvmHashSetData, item: jolt.vm.value.JVal) -> u32 {
+    let no_id = jolt.vm.value.NO_ID
+    let prev_tail = hs.order_tail
+    let idx = if !hs.order_free.is_empty() {
+        let last = hs.order_free.len() - 1
+        let reused = hs.order_free[last]
+        hs.order_free.truncate(last)
+        hs.order_nodes[reused.to_u64()] = JvmOrderNode { alive: true, item, prev: prev_tail, next: no_id }
+        reused
+    } else {
+        let next_id = hs.order_nodes.len().to_u32()
+        hs.order_nodes.push(JvmOrderNode { alive: true, item, prev: prev_tail, next: no_id })
+        next_id
+    }
+    if prev_tail != no_id {
+        hs.order_nodes[prev_tail.to_u64()].next = idx
+    } else {
+        hs.order_head = idx
+    }
+    hs.order_tail = idx
+    idx
+}
+
+pub fn hash_set_order_unlink(mut hs: JvmHashSetData, idx: u32) {
+    let no_id = jolt.vm.value.NO_ID
+    let iu = idx.to_u64()
+    if idx == no_id || iu >= hs.order_nodes.len() || !hs.order_nodes[iu].alive { return }
+    let n = hs.order_nodes[iu]
+    if n.prev != no_id { hs.order_nodes[n.prev.to_u64()].next = n.next } else { hs.order_head = n.next }
+    if n.next != no_id { hs.order_nodes[n.next.to_u64()].prev = n.prev } else { hs.order_tail = n.prev }
+    hs.order_nodes[iu] = JvmOrderNode { alive: false, item: jolt.vm.value.JVal.nil(), prev: no_id, next: no_id }
+    hs.order_free.push(idx)
+}
+
+pub fn hash_set_items_ordered(hs: JvmHashSetData) -> Vec<jolt.vm.value.JVal> {
+    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(hs.count.to_u64())
+    let cur = hs.order_head
+    while cur != jolt.vm.value.NO_ID {
+        let n = hs.order_nodes[cur.to_u64()]
+        out.push(n.item)
+        cur = n.next
+    }
+    move out
+}
+
 pub fn hash_map_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
     let pidx = store.hash_maps.len().to_u32()
     store.hash_maps.push(JvmHashMapData {
         buckets: make_empty_map_buckets(16)
         count: 0u32
         table_allocated: false
+        order_nodes: []
+        order_free: []
+        order_head: jolt.vm.value.NO_ID
+        order_tail: jolt.vm.value.NO_ID
     })
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_HASH_MAP, JVM_KIND_HASH_MAP, pidx)
 }
@@ -7036,7 +7546,7 @@ pub fn hash_map_rehash(mut hm: JvmHashMapData) {
     for bucket in hm.buckets {
         for entry in bucket {
             let bidx = bucket_index(entry.hash, new_cap)
-            next[bidx].push(JvmMapEntry { hash: entry.hash, key: entry.key, val: entry.val, entry_id: entry.entry_id })
+            next[bidx].push(JvmMapEntry { hash: entry.hash, key: entry.key, val: entry.val, entry_id: entry.entry_id, order_idx: entry.order_idx })
         }
     }
     hm.buckets = move next
@@ -7064,7 +7574,8 @@ pub fn hash_map_put(heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jolt.v
         return .Ok(prev)
     }
     let eid = next_jvm_entry_id(mut store)
-    store.hash_maps[u].buckets[bidx].push(JvmMapEntry { hash: h, key, val, entry_id: eid })
+    let oidx = hash_map_order_append(mut store.hash_maps[u], key)
+    store.hash_maps[u].buckets[bidx].push(JvmMapEntry { hash: h, key, val, entry_id: eid, order_idx: oidx })
     store.hash_maps[u].count += 1u32
     if store.hash_maps[u].count.to_u64() * 4 >= nb * 3 {
         hash_map_rehash(mut store.hash_maps[u])
@@ -7114,16 +7625,13 @@ pub fn hash_map_remove(heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jol
         return .Ok(jolt.vm.value.JVal.nil())
     }
     let prev = store.hash_maps[u].buckets[bidx][pos].val
-    let next_bucket: Vec<JvmMapEntry> = []
-    let j: u64 = 0
-    while j < store.hash_maps[u].buckets[bidx].len() {
-        if j != pos {
-            let e = store.hash_maps[u].buckets[bidx][j]
-            next_bucket.push(JvmMapEntry { hash: e.hash, key: e.key, val: e.val, entry_id: e.entry_id })
-        }
-        j += 1
+    let oidx = store.hash_maps[u].buckets[bidx][pos].order_idx
+    let last = store.hash_maps[u].buckets[bidx].len() - 1
+    if pos != last {
+        store.hash_maps[u].buckets[bidx][pos] = store.hash_maps[u].buckets[bidx][last]
     }
-    store.hash_maps[u].buckets[bidx] = move next_bucket
+    store.hash_maps[u].buckets[bidx].truncate(last)
+    hash_map_order_unlink(mut store.hash_maps[u], oidx)
     store.hash_maps[u].count -= 1u32
     .Ok(prev)
 }
@@ -7141,18 +7649,17 @@ pub fn hash_map_is_empty(heap: jolt.vm.heap.Heap, store: JvmStore, hm_val: jolt.
 pub fn hash_map_clear(heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = hash_map_get_idx(heap, store, hm_val)?
     store.hash_maps[u].buckets = make_empty_map_buckets(16)
+    store.hash_maps[u].order_nodes.clear()
+    store.hash_maps[u].order_free.clear()
+    store.hash_maps[u].order_head = jolt.vm.value.NO_ID
+    store.hash_maps[u].order_tail = jolt.vm.value.NO_ID
     store.hash_maps[u].count = 0u32
     .Ok(jolt.vm.value.JVal.nil())
 }
 
 pub fn hash_map_key_set(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = hash_map_get_idx(heap, store, hm_val)?
-    let keys: Vec<jolt.vm.value.JVal> = []
-    for bucket in store.hash_maps[u].buckets {
-        for entry in bucket {
-            keys.push(entry.key)
-        }
-    }
+    let keys = hash_map_keys_ordered(store.hash_maps[u])
     let hs = hash_set_new(mut heap, mut store)
     for k in keys {
         hash_set_add(heap, mut store, hs, k)?
@@ -7179,6 +7686,10 @@ pub fn hash_set_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm
         buckets: make_empty_set_buckets(16)
         count: 0u32
         table_allocated: false
+        order_nodes: []
+        order_free: []
+        order_head: jolt.vm.value.NO_ID
+        order_tail: jolt.vm.value.NO_ID
     })
     alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_HASH_SET, JVM_KIND_HASH_SET, pidx)
 }
@@ -7199,7 +7710,7 @@ pub fn hash_set_rehash(mut hs: JvmHashSetData) {
     for bucket in hs.buckets {
         for entry in bucket {
             let bidx = bucket_index(entry.hash, new_cap)
-            next[bidx].push(JvmSetEntry { hash: entry.hash, item: entry.item, entry_id: entry.entry_id })
+            next[bidx].push(JvmSetEntry { hash: entry.hash, item: entry.item, entry_id: entry.entry_id, order_idx: entry.order_idx })
         }
     }
     hs.buckets = move next
@@ -7217,7 +7728,8 @@ pub fn hash_set_add(heap: jolt.vm.heap.Heap, mut store: JvmStore, hs_val: jolt.v
         }
     }
     let eid = next_jvm_entry_id(mut store)
-    store.hash_sets[u].buckets[bidx].push(JvmSetEntry { hash: h, item, entry_id: eid })
+    let oidx = hash_set_order_append(mut store.hash_sets[u], item)
+    store.hash_sets[u].buckets[bidx].push(JvmSetEntry { hash: h, item, entry_id: eid, order_idx: oidx })
     store.hash_sets[u].count += 1u32
     if store.hash_sets[u].count.to_u64() * 4 >= nb * 3 {
         hash_set_rehash(mut store.hash_sets[u])
@@ -7254,16 +7766,13 @@ pub fn hash_set_remove(heap: jolt.vm.heap.Heap, mut store: JvmStore, hs_val: jol
     let .Some(pos) = found_pos else {
         return .Ok(jolt.vm.value.JVal.false_val())
     }
-    let next_bucket: Vec<JvmSetEntry> = []
-    let j: u64 = 0
-    while j < store.hash_sets[u].buckets[bidx].len() {
-        if j != pos {
-            let e = store.hash_sets[u].buckets[bidx][j]
-            next_bucket.push(JvmSetEntry { hash: e.hash, item: e.item, entry_id: e.entry_id })
-        }
-        j += 1
+    let oidx = store.hash_sets[u].buckets[bidx][pos].order_idx
+    let last = store.hash_sets[u].buckets[bidx].len() - 1
+    if pos != last {
+        store.hash_sets[u].buckets[bidx][pos] = store.hash_sets[u].buckets[bidx][last]
     }
-    store.hash_sets[u].buckets[bidx] = move next_bucket
+    store.hash_sets[u].buckets[bidx].truncate(last)
+    hash_set_order_unlink(mut store.hash_sets[u], oidx)
     store.hash_sets[u].count -= 1u32
     .Ok(jolt.vm.value.JVal.true_val())
 }
@@ -7281,6 +7790,10 @@ pub fn hash_set_is_empty(heap: jolt.vm.heap.Heap, store: JvmStore, hs_val: jolt.
 pub fn hash_set_clear(heap: jolt.vm.heap.Heap, mut store: JvmStore, hs_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = hash_set_get_idx(heap, store, hs_val)?
     store.hash_sets[u].buckets = make_empty_set_buckets(16)
+    store.hash_sets[u].order_nodes.clear()
+    store.hash_sets[u].order_free.clear()
+    store.hash_sets[u].order_head = jolt.vm.value.NO_ID
+    store.hash_sets[u].order_tail = jolt.vm.value.NO_ID
     store.hash_sets[u].count = 0u32
     .Ok(jolt.vm.value.JVal.nil())
 }

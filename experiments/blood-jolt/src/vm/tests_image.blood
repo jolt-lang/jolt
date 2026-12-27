@@ -749,13 +749,13 @@ test "jolt_vm_image_rejections_header_integrity_and_truncation" {
 }
 
 test "jolt_vm_image_l05_rejects_heap_schema_v1" {
-    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 3u32
+    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 4u32
     let vm = jolt.vm.eval.Vm.new()
     let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else {
         assert false
         return
     }
-    assert bytes[16] == 3u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
+    assert bytes[16] == 4u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
     let old_v1 = bytes.clone()
     write_u32_le(mut old_v1, 16u64, 1u32)
     match jolt.vm.image.thaw_vm_default(old_v1, TEST_FP) {
@@ -765,6 +765,12 @@ test "jolt_vm_image_l05_rejects_heap_schema_v1" {
     let old_v2 = bytes.clone()
     write_u32_le(mut old_v2, 16u64, 2u32)
     match jolt.vm.image.thaw_vm_default(old_v2, TEST_FP) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("heap_schema_version mismatch")
+    }
+    let old_v3 = bytes.clone()
+    write_u32_le(mut old_v3, 16u64, 3u32)
+    match jolt.vm.image.thaw_vm_default(old_v3, TEST_FP) {
         .Ok(_) => assert false
         .Err(msg) => assert msg.contains("heap_schema_version mismatch")
     }
@@ -1154,4 +1160,77 @@ test "jolt_vm_reg4b_m01_rejects_malformed_force_proto_arity" {
         .Ok(_) => assert false
         .Err(msg) => assert msg.contains("DELAY_FORCE_PROTO_ID")
     }
+}
+
+test "jolt_vm_image_qw3_btree_rrb_vecseq_queue_roundtrip" {
+    let vm = jolt.vm.eval.Vm.new()
+    // B+tree SortedMap (120 entries) & SortedSet (60 entries) & BTreeSeq
+    let sm = jolt.vm.ops.sorted_map_empty(mut vm.heap)
+    for i in 0..120 {
+        let .Ok(n) = jolt.vm.ops.map_assoc(mut vm.heap, sm, jolt.vm.value.JVal.fixnum(i.to_i64()), jolt.vm.value.JVal.fixnum((i * 3).to_i64())) else { assert false; return }
+        sm = n
+    }
+    let sm_hash = jolt.vm.ops.hasheq(mut vm.heap, sm)
+    let sm_root = match vm.heap.objs[sm.as_obj_id().to_u64()].obj { .SortedMap { root, .. } => root, _ => jolt.vm.value.NO_ID }
+    let bt_seq = jolt.vm.ops.btree_seq_new(mut vm.heap, sm_root, true, 1u8)
+
+    // RRB Vector (unaligned 200 + 300) & VecSeq
+    let va = vm.heap.empty_vec_val
+    for i in 0..200 {
+        let .Ok(n) = jolt.vm.ops.vec_conj(mut vm.heap, va, jolt.vm.value.JVal.fixnum(i.to_i64())) else { assert false; return }
+        va = n
+    }
+    let vb = vm.heap.empty_vec_val
+    for i in 200..500 {
+        let .Ok(n) = jolt.vm.ops.vec_conj(mut vm.heap, vb, jolt.vm.value.JVal.fixnum(i.to_i64())) else { assert false; return }
+        vb = n
+    }
+    let .Ok(v_rrb) = jolt.vm.ops.vec_catvec(mut vm.heap, va, vb) else { assert false; return }
+    let v_rseq = jolt.vm.ops.vec_rseq_new(mut vm.heap, v_rrb)
+
+    // PersistentQueue with cached hash
+    let q = jolt.vm.ops.queue_empty(mut vm.heap)
+    for i in 0..40 {
+        let .Ok(nq) = jolt.vm.ops.queue_conj(mut vm.heap, q, jolt.vm.value.JVal.fixnum(i.to_i64())) else { assert false; return }
+        q = nq
+    }
+    let q_hash = jolt.vm.ops.hasheq(mut vm.heap, q)
+
+    let v_sm = jolt.vm.var_ns.intern_var(mut vm.env, "user", "qw3-sm")
+    let v_bts = jolt.vm.var_ns.intern_var(mut vm.env, "user", "qw3-bts")
+    let v_vec = jolt.vm.var_ns.intern_var(mut vm.env, "user", "qw3-rrb")
+    let v_rs = jolt.vm.var_ns.intern_var(mut vm.env, "user", "qw3-rseq")
+    let v_q = jolt.vm.var_ns.intern_var(mut vm.env, "user", "qw3-q")
+    jolt.vm.var_ns.set_var_root(mut vm.env, v_sm, sm)
+    jolt.vm.var_ns.set_var_root(mut vm.env, v_bts, bt_seq)
+    jolt.vm.var_ns.set_var_root(mut vm.env, v_vec, v_rrb)
+    jolt.vm.var_ns.set_var_root(mut vm.env, v_rs, v_rseq)
+    jolt.vm.var_ns.set_var_root(mut vm.env, v_q, q)
+
+    let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else { assert false; return }
+    let .Ok(tv) = jolt.vm.image.thaw_vm(bytes, TEST_FP, vm.host_fn_by_name) else { assert false; return }
+
+    let t_sm = tv.env.vars[v_sm.to_u64()].root
+    let t_bts = tv.env.vars[v_bts.to_u64()].root
+    let t_vec = tv.env.vars[v_vec.to_u64()].root
+    let t_rs = tv.env.vars[v_rs.to_u64()].root
+    let t_q = tv.env.vars[v_q.to_u64()].root
+
+    assert jolt.vm.ops.map_count(tv.heap, t_sm) == 120u32
+    assert jolt.vm.ops.map_get(tv.heap, t_sm, jolt.vm.value.JVal.fixnum(119), jolt.vm.value.JVal.nil()) == jolt.vm.value.JVal.fixnum(357)
+    assert jolt.vm.ops.hasheq_ro(tv.heap, t_sm) == sm_hash
+    let t_root = match tv.heap.objs[t_sm.as_obj_id().to_u64()].obj { .SortedMap { root, .. } => root, _ => jolt.vm.value.NO_ID }
+    assert jolt.vm.ops.btree_check_invariants(tv.heap, t_root)
+    assert jolt.vm.ops.btree_seq_first(mut tv.heap, t_bts) == jolt.vm.value.JVal.fixnum(0)
+
+    assert jolt.vm.ops.vec_count(tv.heap, t_vec) == 500u32
+    assert jolt.vm.ops.vec_nth(tv.heap, t_vec, 0u32) == .Ok(jolt.vm.value.JVal.fixnum(0))
+    assert jolt.vm.ops.vec_nth(tv.heap, t_vec, 250u32) == .Ok(jolt.vm.value.JVal.fixnum(250))
+    assert jolt.vm.ops.vec_nth(tv.heap, t_vec, 499u32) == .Ok(jolt.vm.value.JVal.fixnum(499))
+    assert jolt.vm.ops.coll_count(tv.heap, t_rs) == 500u32
+    assert jolt.vm.ops.coll_nth(tv.heap, t_rs, 0u32) == .Ok(jolt.vm.value.JVal.fixnum(499))
+
+    assert jolt.vm.ops.coll_count(tv.heap, t_q) == 40u32
+    assert jolt.vm.ops.queue_peek(tv.heap, t_q) == jolt.vm.value.JVal.fixnum(0)
+    assert jolt.vm.ops.hasheq_ro(tv.heap, t_q) == q_hash
 }

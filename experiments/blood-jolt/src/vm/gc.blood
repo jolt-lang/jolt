@@ -17,10 +17,12 @@ pub struct GcStats {
     pub live_strings: u64
     pub live_vec_nodes: u64
     pub live_hamt_nodes: u64
+    pub live_btree_nodes: u64
     pub freed_objs: u64
     pub freed_strings: u64
     pub freed_vec_nodes: u64
     pub freed_hamt_nodes: u64
+    pub freed_btree_nodes: u64
     pub next_threshold: u64
 }
 
@@ -28,9 +30,11 @@ pub struct GcState {
     pub obj_worklist: Vec<u32>
     pub vec_node_worklist: Vec<u32>
     pub hamt_node_worklist: Vec<u32>
+    pub btree_node_worklist: Vec<u32>
     pub pending_vals: Vec<jolt.vm.value.JVal>
     pub pending_vec_nodes: Vec<u32>
     pub pending_hamt_nodes: Vec<u32>
+    pub pending_btree_nodes: Vec<u32>
 }
 
 pub fn GcState.new() -> GcState {
@@ -38,9 +42,11 @@ pub fn GcState.new() -> GcState {
         obj_worklist: Vec.with_capacity(1024)
         vec_node_worklist: Vec.with_capacity(256)
         hamt_node_worklist: Vec.with_capacity(256)
+        btree_node_worklist: Vec.with_capacity(256)
         pending_vals: Vec.with_capacity(64)
         pending_vec_nodes: Vec.with_capacity(32)
         pending_hamt_nodes: Vec.with_capacity(32)
+        pending_btree_nodes: Vec.with_capacity(32)
     }
 }
 
@@ -85,6 +91,17 @@ pub fn mark_hamt_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u32
     }
 }
 
+pub fn mark_btree_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u32) {
+    if node_id == jolt.vm.value.NO_ID {
+        return
+    }
+    let u = node_id.to_u64()
+    if u < heap.btree_nodes.len() && heap.btree_nodes[u].alive && !heap.btree_nodes[u].marked {
+        heap.btree_nodes[u].marked = true
+        gc.btree_node_worklist.push(node_id)
+    }
+}
+
 priv fn drain_pending(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
     let i: u64 = 0
     while i < gc.pending_vals.len() {
@@ -106,6 +123,13 @@ priv fn drain_pending(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
         k += 1
     }
     gc.pending_hamt_nodes.clear()
+
+    let b: u64 = 0
+    while b < gc.pending_btree_nodes.len() {
+        mark_btree_node(mut gc, mut heap, gc.pending_btree_nodes[b])
+        b += 1
+    }
+    gc.pending_btree_nodes.clear()
 }
 
 pub fn trace_heap_obj(mut gc: GcState, mut heap: jolt.vm.heap.Heap, obj_id: u32) {
@@ -184,12 +208,9 @@ pub fn trace_heap_obj(mut gc: GcState, mut heap: jolt.vm.heap.Heap, obj_id: u32)
             gc.pending_vals.push(key)
             gc.pending_vals.push(val)
         }
-        .SortedMap { comparator, entries, meta } => {
+        .SortedMap { comparator, root, meta, .. } => {
             gc.pending_vals.push(comparator)
-            for pair in entries {
-                gc.pending_vals.push(pair.0)
-                gc.pending_vals.push(pair.1)
-            }
+            gc.pending_btree_nodes.push(root)
             gc.pending_vals.push(meta)
         }
         .HashSet { map_val, meta } => {
@@ -199,8 +220,18 @@ pub fn trace_heap_obj(mut gc: GcState, mut heap: jolt.vm.heap.Heap, obj_id: u32)
         .TransientSet { tmap_val, .. } => {
             gc.pending_vals.push(tmap_val)
         }
-        .SortedSet { smap_val, meta } => {
+        .SortedSet { smap_val, meta, .. } => {
             gc.pending_vals.push(smap_val)
+            gc.pending_vals.push(meta)
+        }
+        .BTreeSeq { nodes, meta, .. } => {
+            for nid in nodes {
+                gc.pending_btree_nodes.push(nid)
+            }
+            gc.pending_vals.push(meta)
+        }
+        .VecSeq { vec_val, meta, .. } => {
+            gc.pending_vals.push(vec_val)
             gc.pending_vals.push(meta)
         }
         .Queue { front, rear, meta, .. } => {
@@ -326,7 +357,7 @@ priv fn trace_vec_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u3
     }
     match heap.vec_nodes[u].kind {
         .Free => ()
-        .Internal { children } => {
+        .Internal { children } | .RrbBranch { children, .. } => {
             for cid in children {
                 gc.pending_vec_nodes.push(cid)
             }
@@ -372,8 +403,38 @@ priv fn trace_hamt_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u
     drain_pending(mut gc, mut heap)
 }
 
+priv fn trace_btree_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u32) {
+    let u = node_id.to_u64()
+    if u >= heap.btree_nodes.len() || !heap.btree_nodes[u].alive {
+        return
+    }
+    match heap.btree_nodes[u].kind {
+        .Free => ()
+        .Leaf { keys, vals } => {
+            for kv in keys {
+                gc.pending_vals.push(kv)
+            }
+            for vv in vals {
+                gc.pending_vals.push(vv)
+            }
+        }
+        .Inner { max_keys, children } => {
+            for mk in max_keys {
+                gc.pending_vals.push(mk)
+            }
+            for cid in children {
+                gc.pending_btree_nodes.push(cid)
+            }
+        }
+    }
+    drain_pending(mut gc, mut heap)
+}
+
 pub fn drain_trie_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
-    while !gc.vec_node_worklist.is_empty() || !gc.hamt_node_worklist.is_empty() {
+    while !gc.vec_node_worklist.is_empty()
+        || !gc.hamt_node_worklist.is_empty()
+        || !gc.btree_node_worklist.is_empty()
+    {
         while !gc.vec_node_worklist.is_empty() {
             let last = gc.vec_node_worklist.len() - 1
             let vid = gc.vec_node_worklist[last]
@@ -386,6 +447,12 @@ pub fn drain_trie_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
             gc.hamt_node_worklist.truncate(last)
             trace_hamt_node(mut gc, mut heap, hid)
         }
+        while !gc.btree_node_worklist.is_empty() {
+            let last = gc.btree_node_worklist.len() - 1
+            let bid = gc.btree_node_worklist[last]
+            gc.btree_node_worklist.truncate(last)
+            trace_btree_node(mut gc, mut heap, bid)
+        }
     }
 }
 
@@ -393,6 +460,7 @@ priv fn drain_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
     while !gc.obj_worklist.is_empty()
         || !gc.vec_node_worklist.is_empty()
         || !gc.hamt_node_worklist.is_empty()
+        || !gc.btree_node_worklist.is_empty()
     {
         while !gc.obj_worklist.is_empty() {
             let last = gc.obj_worklist.len() - 1
@@ -482,6 +550,23 @@ pub fn sweep_heap(mut heap: jolt.vm.heap.Heap) -> GcStats {
         }
     }
 
+    let freed_btree_nodes: u64 = 0
+    for i in 0..heap.btree_nodes.len() {
+        if heap.btree_nodes[i].alive {
+            if heap.btree_nodes[i].marked {
+                heap.btree_nodes[i].marked = false
+            } else {
+                heap.btree_nodes[i].alive = false
+                heap.btree_nodes[i].marked = false
+                heap.btree_nodes[i].gen += 1u32
+                heap.btree_nodes[i].kind = .Free
+                heap.free_btree_nodes.push(i.to_u32())
+                heap.live_btree_nodes -= 1
+                freed_btree_nodes += 1
+            }
+        }
+    }
+
     let total_live = jolt.vm.heap.total_live_count(heap)
     let doubled = total_live * 2
     heap.next_gc_threshold = if doubled > jolt.vm.heap.GC_MIN_THRESHOLD {
@@ -496,10 +581,12 @@ pub fn sweep_heap(mut heap: jolt.vm.heap.Heap) -> GcStats {
         live_strings: heap.intern.strings.live_count
         live_vec_nodes: heap.live_vec_nodes
         live_hamt_nodes: heap.live_hamt_nodes
+        live_btree_nodes: heap.live_btree_nodes
         freed_objs
         freed_strings
         freed_vec_nodes
         freed_hamt_nodes
+        freed_btree_nodes
         next_threshold: heap.next_gc_threshold
     }
 }

@@ -159,9 +159,12 @@ pub const HFN_ST_ZIPMAP: u32 = 200
 pub const HFN_ST_KEYS: u32 = 201
 pub const HFN_ST_VALS: u32 = 202
 pub const HFN_ST_RSEQ: u32 = 203
+pub const HFN_ST_DROP_FAST: u32 = 204
 
 pub const LAZY_FORCE_PROTO_ID: u32 = 4u32
 pub const DELAY_FORCE_PROTO_ID: u32 = 5u32
+pub const HOST_FN_META_WRAP_PROTO_ID: u32 = 6u32
+pub const LAZY_COUNT_PROTO_ID: u32 = 7u32
 
 priv fn make_external_host_regs(
     regs: [jolt.vm.value.JVal],
@@ -244,6 +247,7 @@ pub struct Vm {
     pub min_gc_threshold: u64
     pub external_gc_driver: bool
     pub saved_ready_queues: Vec<Vec<u32>>
+    pub switch_caches: Map<u64, Map<i32, Vec<u32>>>
 }
 
 priv fn empty_gc_stats() -> jolt.vm.gc.GcStats {
@@ -252,10 +256,12 @@ priv fn empty_gc_stats() -> jolt.vm.gc.GcStats {
         live_strings: 0
         live_vec_nodes: 0
         live_hamt_nodes: 0
+        live_btree_nodes: 0
         freed_objs: 0
         freed_strings: 0
         freed_vec_nodes: 0
         freed_hamt_nodes: 0
+        freed_btree_nodes: 0
         next_threshold: jolt.vm.heap.GC_MIN_THRESHOLD
     }
 }
@@ -398,6 +404,73 @@ priv fn build_delay_force_proto(id: u32) -> jolt.vm.bytecode.FnProto {
     }
 }
 
+priv fn build_host_fn_meta_wrap_proto(id: u32) -> jolt.vm.bytecode.FnProto {
+    // Variadic wrapper for `(with-meta host-fn meta)`: upval 0 = host-fn, r0 = rest seq.
+    // Zero OP_CALL_HOST instructions so JIMG images thaw cleanly with any host lookup map.
+    let code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_APPLY, 3u8, 1u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    ]
+    jolt.vm.bytecode.FnProto {
+        id
+        name: "__host_fn_meta_wrap__"
+        ns_name: "jolt.vm"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: true, entry_pc: 0, max_regs: 4 }]
+        max_regs: 4
+        code: move code
+        consts: []
+        upvalues: [jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 }]
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0
+        backedge_count: 0
+        jit_entry: 0
+        jit_disabled: true
+    }
+}
+
+pub fn wrap_host_fn_with_meta(mut heap: jolt.vm.heap.Heap, hfn: jolt.vm.value.JVal, meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    jolt.vm.heap.alloc_obj(mut heap, .Closure {
+        proto_id: HOST_FN_META_WRAP_PROTO_ID
+        upvalues: [hfn]
+        meta
+    })
+}
+
+priv fn build_lazy_count_proto(id: u32) -> jolt.vm.bytecode.FnProto {
+    // O(n) iterative counter for unrealized lazy seqs: r0 = seq, r1 = acc.
+    // Advances r0 in place so OP_SEQ/OP_NEXT only ever force the head cell.
+    let code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SEQ, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8, 3i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NEXT, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, -5i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    jolt.vm.bytecode.FnProto {
+        id
+        name: "__lazy_count__"
+        ns_name: "jolt.vm"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 3 }]
+        max_regs: 3
+        code: move code
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0
+        backedge_count: 0
+        jit_entry: 0
+        jit_disabled: true
+    }
+}
+
 pub fn is_valid_force_proto(proto: jolt.vm.bytecode.FnProto, expected_id: u32, expected_name: str) -> bool {
     let expected_call = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 1u8, 0u8)
     let expected_ret = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
@@ -460,6 +533,7 @@ pub fn Vm.new() -> Vm {
         min_gc_threshold: 0u64
         external_gc_driver: false
         saved_ready_queues: []
+        switch_caches: Map.new()
     }
     vm.protos.push(build_boot_thunk_proto(0u32))
     vm.protos.push(build_boot_call1_proto(1u32))
@@ -467,6 +541,8 @@ pub fn Vm.new() -> Vm {
     vm.protos.push(build_mask_wrap_proto(3u32, 1u8, "__unmask_wrap__"))
     vm.protos.push(build_lazy_force_proto(LAZY_FORCE_PROTO_ID))
     vm.protos.push(build_delay_force_proto(DELAY_FORCE_PROTO_ID))
+    vm.protos.push(build_host_fn_meta_wrap_proto(HOST_FN_META_WRAP_PROTO_ID))
+    vm.protos.push(build_lazy_count_proto(LAZY_COUNT_PROTO_ID))
 
     reg_builtin_host(mut vm, jolt.vm.fiber.HFN_FIBER_SPAWN, "jolt.host/fiber-spawn")
     reg_builtin_host(mut vm, jolt.vm.fiber.HFN_FIBER_YIELD, "jolt.host/fiber-yield")
@@ -648,6 +724,7 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_ST_KEYS, "__st/keys")
     reg_builtin_host(mut vm, HFN_ST_VALS, "__st/vals")
     reg_builtin_host(mut vm, HFN_ST_RSEQ, "__st/rseq")
+    reg_builtin_host(mut vm, HFN_ST_DROP_FAST, "__st/drop-fast")
     move vm
 }
 
@@ -1094,6 +1171,23 @@ priv fn alloc_and_link_binding_frame(
     jolt.vm.heap.pop_roots(mut vm.heap, saved)
     vm.fibers[su].binding_frame_obj = new_bf
     (prev_bf, new_bf)
+}
+
+pub fn push_direct_binding(
+    mut vm: Vm,
+    fiber_slot: u32,
+    var_id: u32,
+    val: jolt.vm.value.JVal
+) -> u32 {
+    let (prev_bf, _) = alloc_and_link_binding_frame(mut vm, fiber_slot, [(var_id, val)])
+    prev_bf
+}
+
+pub fn pop_direct_binding(mut vm: Vm, fiber_slot: u32, prev_bf: u32) {
+    let su = fiber_slot.to_u64()
+    if su < vm.fibers.len() && vm.fibers[su].alive {
+        vm.fibers[su].binding_frame_obj = prev_bf
+    }
 }
 
 pub fn push_binding_pairs(
@@ -1921,12 +2015,18 @@ priv fn call_callable_from_regs(
     if callee.is_keyword() || callee.is_sym_spelling() {
         if argc == 1 {
             let target = vm.fibers[su].regs[arg_base]
+            if jolt.vm.ops.is_custom_sorted(vm.heap, target) {
+                return make_external_host_slice([target, callee], HFN_ST_GET, ret_reg, is_tail)
+            }
             let v = if vm_record_get(vm, target, callee, jolt.vm.value.JVal.nil()) is .Some(rv) { rv } else { jolt.vm.ops.coll_get(vm.heap, target, callee, jolt.vm.value.JVal.nil()) }
             return complete_call_with_value(mut vm, slot, ret_reg, v, is_tail)
         }
         if argc == 2 {
             let target = vm.fibers[su].regs[arg_base]
             let nf = vm.fibers[su].regs[arg_base + 1]
+            if jolt.vm.ops.is_custom_sorted(vm.heap, target) {
+                return make_external_host_slice([target, callee, nf], HFN_ST_GET, ret_reg, is_tail)
+            }
             let v = if vm_record_get(vm, target, callee, nf) is .Some(rv) { rv } else { jolt.vm.ops.coll_get(vm.heap, target, callee, nf) }
             return complete_call_with_value(mut vm, slot, ret_reg, v, is_tail)
         }
@@ -1964,6 +2064,14 @@ priv fn call_callable_from_regs(
                     return invoke_multishot_value(mut vm, slot, snap_id, args)
                 }
                 .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+                    if jolt.vm.ops.is_custom_sorted(vm.heap, callee) && (argc == 1 || argc == 2) {
+                        let cargs: Vec<jolt.vm.value.JVal> = if argc == 1 {
+                            [callee, vm.fibers[su].regs[arg_base]]
+                        } else {
+                            [callee, vm.fibers[su].regs[arg_base], vm.fibers[su].regs[arg_base + 1]]
+                        }
+                        return make_external_host_slice(cargs, HFN_ST_GET, ret_reg, is_tail)
+                    }
                     if argc == 1 {
                         let v = jolt.vm.ops.map_get(vm.heap, callee, vm.fibers[su].regs[arg_base], jolt.vm.value.JVal.nil())
                         return complete_call_with_value(mut vm, slot, ret_reg, v, is_tail)
@@ -1986,6 +2094,9 @@ priv fn call_callable_from_regs(
                 }
                 .HashSet { .. } | .SortedSet { .. } => {
                     if argc == 1 {
+                        if jolt.vm.ops.is_custom_sorted(vm.heap, callee) {
+                            return make_external_host_slice([callee, vm.fibers[su].regs[arg_base]], HFN_ST_GET, ret_reg, is_tail)
+                        }
                         let v = jolt.vm.ops.set_get(vm.heap, callee, vm.fibers[su].regs[arg_base], jolt.vm.value.JVal.nil())
                         return complete_call_with_value(mut vm, slot, ret_reg, v, is_tail)
                     }
@@ -2109,6 +2220,14 @@ priv fn call_callable(
                     return invoke_multishot_value(mut vm, slot, snap_id, args)
                 }
                 .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+                    if jolt.vm.ops.is_custom_sorted(vm.heap, callee) && (args.len() == 1 || args.len() == 2) {
+                        let cargs: Vec<jolt.vm.value.JVal> = if args.len() == 1 {
+                            [callee, args[0]]
+                        } else {
+                            [callee, args[0], args[1]]
+                        }
+                        return make_external_host_slice(cargs, HFN_ST_GET, ret_reg, is_tail)
+                    }
                     if args.len() == 1 {
                         let v = jolt.vm.ops.map_get(vm.heap, callee, args[0], jolt.vm.value.JVal.nil())
                         return complete_call_with_value(mut vm, slot, ret_reg, v, is_tail)
@@ -2131,6 +2250,9 @@ priv fn call_callable(
                 }
                 .HashSet { .. } | .SortedSet { .. } => {
                     if args.len() == 1 {
+                        if jolt.vm.ops.is_custom_sorted(vm.heap, callee) {
+                            return make_external_host_slice([callee, args[0]], HFN_ST_GET, ret_reg, is_tail)
+                        }
                         let v = jolt.vm.ops.set_get(vm.heap, callee, args[0], jolt.vm.value.JVal.nil())
                         return complete_call_with_value(mut vm, slot, ret_reg, v, is_tail)
                     }
@@ -3278,7 +3400,7 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
             .Cons { .. } => return 3
             .ArrayMap { keys, .. } => return if keys.is_empty() { 0 } else { 4 }
             .HashMap { count, .. } => return if count == 0u32 { 0 } else { 4 }
-            .SortedMap { entries, .. } => return if entries.is_empty() { 0 } else { 4 }
+            .SortedMap { count, .. } => return if count == 0u32 { 0 } else { 4 }
             .HashSet { map_val, .. } => return if jolt.vm.ops.map_count(heap, map_val) == 0u32 { 0 } else { 4 }
             .SortedSet { smap_val, .. } => return if jolt.vm.ops.map_count(heap, smap_val) == 0u32 { 0 } else { 4 }
             .RecordInstance { .. } => return 4
@@ -3287,6 +3409,8 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
                 let n = jolt.vm.intern.codepoint_len(heap.intern.strings, str_val.as_string_id())
                 return if idx >= n { 0 } else { 5 }
             }
+            .VecSeq { idx, end, .. } => return if idx >= end { 0 } else { 5 }
+            .BTreeSeq { nodes, .. } => return if nodes.is_empty() { 0 } else { 5 }
             .ChunkedSeq { chunk, offset, more, .. } => {
                 if offset.to_u64() < chunk.len() { return 5 }
                 if more.word == cur.word { return 0 }
@@ -3331,7 +3455,7 @@ priv fn fast_is_seq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. }
+    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. }
 }
 
 priv fn fast_is_record(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
@@ -3345,24 +3469,42 @@ priv fn fast_is_counted(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool 
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Vector { .. } | .SubVec { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Queue { .. } | .MapEntry { .. } | .RecordInstance { .. }
+    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Vector { .. } | .SubVec { .. } | .VecSeq { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Queue { .. } | .MapEntry { .. } | .RecordInstance { .. }
 }
 
 priv fn fast_is_sequential(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .Queue { .. } | .MapEntry { .. }
+    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .Queue { .. } | .MapEntry { .. }
 }
 
 priv fn fast_is_coll(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .Queue { .. } | .MapEntry { .. } | .RecordInstance { .. }
+    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .Queue { .. } | .MapEntry { .. } | .RecordInstance { .. }
 }
 
 priv fn fast_can_eager_into(heap: jolt.vm.heap.Heap, to: jolt.vm.value.JVal, from: jolt.vm.value.JVal) -> bool {
+    if to.is_obj() && from.is_obj() {
+        let tu = to.as_obj_id().to_u64()
+        let fu = from.as_obj_id().to_u64()
+        if tu < heap.objs.len() && heap.objs[tu].alive && fu < heap.objs.len() && heap.objs[fu].alive {
+            if heap.objs[tu].obj is .Vector { .. } {
+                if heap.objs[fu].obj is .Vector { .. } | .SubVec { .. } {
+                    return true
+                }
+            }
+            if heap.objs[tu].obj is .SortedSet { smap_val, .. } {
+                if heap.objs[fu].obj is .Range { is_long, step_i64, .. } {
+                    if is_long && step_i64 != 0 && jolt.vm.ops.map_count(heap, smap_val) == 0u32 && !jolt.vm.ops.is_custom_sorted(heap, to) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
     let to_ok = if to.is_nil() {
         true
     } else if !to.is_obj() {
@@ -3394,7 +3536,7 @@ priv fn fast_can_eager_into(heap: jolt.vm.heap.Heap, to: jolt.vm.value.JVal, fro
             .EmptyList { .. } | .Vector { .. } | .SubVec { .. }
             | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
             | .HashSet { .. } | .SortedSet { .. } | .Queue { .. }
-            | .StringSeq { .. } | .RecordInstance { .. } => return true
+            | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .RecordInstance { .. } => return true
             .Range { is_long, .. } => return is_long
             .List { rest, .. } => {
                 if rest.word == cur.word { return false }
@@ -3513,7 +3655,7 @@ priv fn fast_push_eager_items(mut vm: Vm, from: jolt.vm.value.JVal, mut out: Vec
                 }
                 return true
             }
-            .HashSet { .. } | .SortedSet { .. } | .Queue { .. } => {
+            .HashSet { .. } | .SortedSet { .. } | .Queue { .. } | .VecSeq { .. } | .BTreeSeq { .. } => {
                 let items = jolt.vm.ops.seq_to_vec_alloc(mut vm.heap, cur)
                 for item in items { out.push(item) }
                 return true
@@ -3539,6 +3681,67 @@ priv fn fast_coll_to_vec(mut vm: Vm, coll: jolt.vm.value.JVal) -> Result<jolt.vm
 }
 
 priv fn fast_eager_into(mut vm: Vm, to: jolt.vm.value.JVal, from: jolt.vm.value.JVal) -> Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> {
+    // O(log n) RRB catvec fast path for `(into vec1 vec2)` (preserves `to` metadata).
+    if to.is_obj() && from.is_obj() {
+        let tu = to.as_obj_id().to_u64()
+        let fu = from.as_obj_id().to_u64()
+        if tu < vm.heap.objs.len() && vm.heap.objs[tu].alive && fu < vm.heap.objs.len() && vm.heap.objs[fu].alive {
+            if vm.heap.objs[tu].obj is .Vector { meta: to_meta, .. } {
+                if vm.heap.objs[fu].obj is .Vector { .. } | .SubVec { .. } {
+                    match jolt.vm.ops.vec_catvec(mut vm.heap, to, from) {
+                        .Ok(cat) => {
+                            if !to_meta.is_nil() {
+                                return .Some(fast_map_err(mut vm, jolt.vm.ops.coll_with_meta(mut vm.heap, cat, to_meta)))
+                            }
+                            return .Some(.Ok(cat))
+                        }
+                        .Err(m) => return .Some(fast_map_err(mut vm, .Err(m)))
+                    }
+                }
+            }
+            // O(n) bulk-load fast path for `(into (sorted-set) (range ...))` on natural empty SortedSet.
+            if vm.heap.objs[tu].obj is .SortedSet { smap_val, meta: ss_meta, .. } {
+                if vm.heap.objs[fu].obj is .Range { is_long, cur_i64, end_i64, step_i64, .. } {
+                    if is_long && step_i64 != 0 && jolt.vm.ops.map_count(vm.heap, smap_val) == 0u32 && !jolt.vm.ops.is_custom_sorted(vm.heap, to) {
+                        let cnt = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
+                        if cnt == 0u64 { return .Some(.Ok(to)) }
+                        let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(cnt)
+                        if step_i64 > 0 {
+                            let v = cur_i64
+                            for _ in 0..cnt {
+                                let lv = jolt.vm.ops.make_long(mut vm.heap, v)
+                                entries.push((lv, lv))
+                                v = v.wrapping_add(step_i64)
+                            }
+                        } else {
+                            let last = cur_i64.wrapping_add(step_i64.wrapping_mul((cnt - 1u64).to_i64()))
+                            let v = last
+                            for _ in 0..cnt {
+                                let lv = jolt.vm.ops.make_long(mut vm.heap, v)
+                                entries.push((lv, lv))
+                                v = v.wrapping_sub(step_i64)
+                            }
+                        }
+                        let root = jolt.vm.ops.btree_bulk_load(mut vm.heap, entries)
+                        let sm = jolt.vm.heap.alloc_obj(mut vm.heap, .SortedMap {
+                            comparator: jolt.vm.value.JVal.nil()
+                            root
+                            count: cnt.to_u32()
+                            meta: jolt.vm.value.JVal.nil()
+                            hash_cache: 0
+                            has_hash: false
+                        })
+                        return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SortedSet {
+                            smap_val: sm
+                            meta: ss_meta
+                            hash_cache: 0
+                            has_hash: false
+                        })))
+                    }
+                }
+            }
+        }
+    }
     if !fast_can_eager_into(vm.heap, to, from) {
         return .None
     }
@@ -3754,7 +3957,7 @@ priv fn is_coll_for_jvm_eq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bo
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
     match heap.objs[u].obj {
         .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. }
-        | .ChunkedSeq { .. } | .StringSeq { .. } | .Range { .. } | .Queue { .. } | .MapEntry { .. }
+        | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } | .Range { .. } | .Queue { .. } | .MapEntry { .. }
         | .LazySeq { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
         | .HashSet { .. } | .SortedSet { .. } => true
         _ => false
@@ -3863,6 +4066,9 @@ priv fn fast_eval_small(
         }
         HFN_ST_VEC_CONCAT => {
             if argc != 2u64 { return .Some(.Ok(vm.heap.empty_vec_val)) }
+            if jolt.vm.ops.is_vector_or_subvec(vm.heap, a0) && jolt.vm.ops.is_vector_or_subvec(vm.heap, a1) {
+                return .Some(fast_map_err(mut vm, jolt.vm.ops.vec_catvec(mut vm.heap, a0, a1)))
+            }
             let items: Vec<jolt.vm.value.JVal> = []
             if !fast_push_eager_items(mut vm, a0, mut items) { return .None }
             if !fast_push_eager_items(mut vm, a1, mut items) { return .None }
@@ -3896,6 +4102,7 @@ priv fn fast_eval_small(
             if argc == 0u64 { return .Some(.Ok(vm.heap.empty_vec_val)) }
             if argc == 1u64 { return .Some(.Ok(a0)) }
             if fast_is_deftype(vm.heap, a0)
+                || jolt.vm.ops.is_custom_sorted(vm.heap, a0)
                 || (fast_is_map(vm.heap, a0)
                     && (fast_is_deftype(vm.heap, a1)
                         || (argc >= 3u64 && fast_is_deftype(vm.heap, a2))
@@ -3916,7 +4123,7 @@ priv fn fast_eval_small(
         }
         HFN_ST_ASSOC => {
             if argc == 3u64 {
-                if fast_is_deftype(vm.heap, a0) { return .None }
+                if fast_is_deftype(vm.heap, a0) || jolt.vm.ops.is_custom_sorted(vm.heap, a0) { return .None }
                 if vm_record_assoc(mut vm, a0, a1, a2) is .Some(r) {
                     return .Some(fast_map_err(mut vm, r))
                 }
@@ -3926,7 +4133,7 @@ priv fn fast_eval_small(
         }
         HFN_ST_DISSOC => {
             if argc == 0u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "dissoc expects at least 1 arg", nil_v))) }
-            if fast_is_deftype(vm.heap, a0) { return .None }
+            if fast_is_deftype(vm.heap, a0) || jolt.vm.ops.is_custom_sorted(vm.heap, a0) { return .None }
             let acc = a0
             if argc >= 2u64 {
                 match jolt.vm.ops.coll_dissoc(mut vm.heap, acc, a1) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) }
@@ -3942,6 +4149,7 @@ priv fn fast_eval_small(
         HFN_ST_DISJ => {
             if argc == 0u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "disj expects at least 1 arg", nil_v))) }
             if a0.is_nil() { return .Some(.Ok(nil_v)) }
+            if jolt.vm.ops.is_custom_sorted(vm.heap, a0) { return .None }
             let acc = a0
             if argc >= 2u64 {
                 match jolt.vm.ops.set_disj(mut vm.heap, acc, a1) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) }
@@ -3956,7 +4164,7 @@ priv fn fast_eval_small(
         }
         HFN_ST_GET => {
             if argc != 2u64 && argc != 3u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "get expects 2 or 3 args", nil_v))) }
-            if fast_is_deftype(vm.heap, a0) { return .None }
+            if fast_is_deftype(vm.heap, a0) || jolt.vm.ops.is_custom_sorted(vm.heap, a0) { return .None }
             let nf = if argc == 3u64 { a2 } else { nil_v }
             if a0.is_string() {
                 if jolt.vm.ops.as_i64_exact(vm.heap, a1) is .Some(idx) {
@@ -3974,7 +4182,7 @@ priv fn fast_eval_small(
         HFN_ST_CONTAINS_Q => {
             if argc != 2u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "contains? expects 2 args", nil_v))) }
             if a0.is_nil() { return .Some(.Ok(b_f)) }
-            if fast_is_deftype(vm.heap, a0) { return .None }
+            if fast_is_deftype(vm.heap, a0) || jolt.vm.ops.is_custom_sorted(vm.heap, a0) { return .None }
             if fast_is_record(vm.heap, a0) {
                 let pairs = vm_record_to_entries(vm, a0)
                 for p in pairs {
@@ -3994,7 +4202,7 @@ priv fn fast_eval_small(
         HFN_ST_FIND => {
             if argc != 2u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "find expects 2 args", nil_v))) }
             if a0.is_nil() { return .Some(.Ok(nil_v)) }
-            if fast_is_deftype(vm.heap, a0) { return .None }
+            if fast_is_deftype(vm.heap, a0) || jolt.vm.ops.is_custom_sorted(vm.heap, a0) { return .None }
             if fast_is_record(vm.heap, a0) {
                 let pairs = vm_record_to_entries(vm, a0)
                 for p in pairs {
@@ -4003,6 +4211,14 @@ priv fn fast_eval_small(
                     }
                 }
                 return .Some(.Ok(nil_v))
+            }
+            if a0.is_obj() {
+                if vm.heap.objs[a0.as_obj_id().to_u64()].obj is .SortedMap { root, .. } {
+                    if jolt.vm.ops.btree_get_entry_natural(vm.heap, root, a1) is .Some((ek, ev)) {
+                        return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: ek, val: ev })))
+                    }
+                    return .Some(.Ok(nil_v))
+                }
             }
             if jolt.vm.ops.is_map_val(vm.heap, a0) {
                 let pairs = jolt.vm.ops.map_entries_raw(vm.heap, a0)
@@ -4080,14 +4296,31 @@ priv fn fast_eval_small(
             if fast_is_deftype(vm.heap, a0) { return .None }
             if fast_is_vector(vm.heap, a0) { return .Some(.Ok(vm.heap.empty_vec_val)) }
             if fast_is_set(vm.heap, a0) {
-                if a0.is_obj() && (vm.heap.objs[a0.as_obj_id().to_u64()].obj is .SortedSet { .. }) {
-                    return .Some(.Ok(jolt.vm.ops.sorted_set_empty(mut vm.heap)))
+                if a0.is_obj() {
+                    if vm.heap.objs[a0.as_obj_id().to_u64()].obj is .SortedSet { smap_val, .. } {
+                        let cmp = if smap_val.is_obj() {
+                            match vm.heap.objs[smap_val.as_obj_id().to_u64()].obj {
+                                .SortedMap { comparator, .. } => comparator
+                                _ => nil_v
+                            }
+                        } else { nil_v }
+                        let sm = jolt.vm.heap.alloc_obj(mut vm.heap, .SortedMap {
+                            comparator: cmp, root: jolt.vm.value.NO_ID, count: 0u32, meta: nil_v, hash_cache: 0, has_hash: false
+                        })
+                        return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SortedSet {
+                            smap_val: sm, meta: nil_v, hash_cache: 0, has_hash: false
+                        })))
+                    }
                 }
                 return .Some(.Ok(vm.heap.empty_set_val))
             }
             if fast_is_map(vm.heap, a0) {
-                if a0.is_obj() && (vm.heap.objs[a0.as_obj_id().to_u64()].obj is .SortedMap { .. }) {
-                    return .Some(.Ok(jolt.vm.ops.sorted_map_empty(mut vm.heap)))
+                if a0.is_obj() {
+                    if vm.heap.objs[a0.as_obj_id().to_u64()].obj is .SortedMap { comparator, .. } {
+                        return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SortedMap {
+                            comparator, root: jolt.vm.value.NO_ID, count: 0u32, meta: nil_v, hash_cache: 0, has_hash: false
+                        })))
+                    }
                 }
                 return .Some(.Ok(vm.heap.empty_map_val))
             }
@@ -4580,6 +4813,7 @@ priv fn fast_eval_small(
                 }
                 return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, msg, nil_v)))
             }
+            jolt.vm.ops.set_hash_cache(mut vm.heap, a0, h)
             .Some(.Ok(jolt.vm.value.JVal.fixnum(h.to_i64())))
         }
         HFN_CORE_COMPARE => {
@@ -4663,6 +4897,12 @@ priv fn fast_eval_small(
         HFN_CORE_WITH_META => {
             if argc != 2u64 { return .None }
             if fast_is_deftype(vm.heap, a0) { return .None }
+            if a0.is_host_fn() {
+                if !a1.is_nil() && !fast_is_map(vm.heap, a1) {
+                    return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "Metadata must be a map or nil", nil_v)))
+                }
+                return .Some(.Ok(wrap_host_fn_with_meta(mut vm.heap, a0, a1)))
+            }
             .Some(fast_map_err(mut vm, jolt.vm.ops.coll_with_meta(mut vm.heap, a0, a1)))
         }
         HFN_ST_GET_IN => {
@@ -4673,7 +4913,7 @@ priv fn fast_eval_small(
             let sentinel = jolt.vm.value.JVal.not_found()
             let cur = a0
             for k in ks {
-                if fast_is_deftype(vm.heap, cur) { return .None }
+                if fast_is_deftype(vm.heap, cur) || jolt.vm.ops.is_custom_sorted(vm.heap, cur) { return .None }
                 let nxt = if vm_record_get(vm, cur, k, sentinel) is .Some(rv) { rv } else { jolt.vm.ops.coll_get(vm.heap, cur, k, sentinel) }
                 if nxt.word == sentinel.word { return .Some(.Ok(nf)) }
                 cur = nxt
@@ -4683,11 +4923,17 @@ priv fn fast_eval_small(
         HFN_ST_KEYS | HFN_ST_VALS => {
             if argc != 1u64 { return .None }
             if a0.is_nil() { return .Some(.Ok(nil_v)) }
+            let want_key = hid == HFN_ST_KEYS
+            if a0.is_obj() {
+                if vm.heap.objs[a0.as_obj_id().to_u64()].obj is .SortedMap { root, count, .. } {
+                    if count == 0u32 { return .Some(.Ok(nil_v)) }
+                    return .Some(.Ok(jolt.vm.ops.btree_seq_new(mut vm.heap, root, true, if want_key { 1u8 } else { 2u8 })))
+                }
+            }
             let items: Vec<jolt.vm.value.JVal> = []
             if !fast_push_eager_items(mut vm, a0, mut items) { return .None }
             if items.is_empty() { return .Some(.Ok(nil_v)) }
             let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
-            let want_key = hid == HFN_ST_KEYS
             for item in items {
                 if item.is_obj() && (vm.heap.objs[item.as_obj_id().to_u64()].obj is .MapEntry { key, val }) {
                     out.push(if want_key { key } else { val })
@@ -4702,7 +4948,7 @@ priv fn fast_eval_small(
             if argc == 1u64 { return .Some(.Ok(a0)) }
             let ms: Vec<jolt.vm.value.JVal> = match argc { 2u64 => [a0, a1], 3u64 => [a0, a1, a2], _ => [a0, a1, a2, a3] }
             for m in ms {
-                if fast_is_deftype(vm.heap, m) { return .None }
+                if fast_is_deftype(vm.heap, m) || jolt.vm.ops.is_custom_sorted(vm.heap, m) { return .None }
             }
             let acc = nil_v
             for m in ms {
@@ -4720,7 +4966,7 @@ priv fn fast_eval_small(
         }
         HFN_ST_SELECT_KEYS => {
             if argc != 2u64 { return .None }
-            if fast_is_deftype(vm.heap, a0) { return .None }
+            if fast_is_deftype(vm.heap, a0) || jolt.vm.ops.is_custom_sorted(vm.heap, a0) { return .None }
             let ks: Vec<jolt.vm.value.JVal> = []
             if !fast_push_eager_items(mut vm, a1, mut ks) { return .None }
             let sentinel = jolt.vm.value.JVal.not_found()
@@ -4748,13 +4994,41 @@ priv fn fast_eval_small(
         }
         HFN_ST_RSEQ => {
             if argc != 1u64 { return .None }
-            let items: Vec<jolt.vm.value.JVal> = []
-            if !fast_push_eager_items(mut vm, a0, mut items) { return .None }
-            if items.is_empty() { return .Some(.Ok(nil_v)) }
-            let rev: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
-            let i = items.len()
-            while i > 0 { i -= 1; rev.push(items[i]) }
-            .Some(.Ok(jolt.vm.ops.list_from_slice(mut vm.heap, rev)))
+            if fast_is_vector(vm.heap, a0) {
+                return .Some(.Ok(jolt.vm.ops.vec_rseq_new(mut vm.heap, a0)))
+            }
+            if a0.is_obj() {
+                let u = a0.as_obj_id().to_u64()
+                if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                    match vm.heap.objs[u].obj {
+                        .SortedMap { root, count, .. } => {
+                            if count == 0u32 { return .Some(.Ok(nil_v)) }
+                            return .Some(.Ok(jolt.vm.ops.btree_seq_new(mut vm.heap, root, false, 0u8)))
+                        }
+                        .SortedSet { smap_val, .. } => {
+                            if smap_val.is_obj() {
+                                if vm.heap.objs[smap_val.as_obj_id().to_u64()].obj is .SortedMap { root, count, .. } {
+                                    if count == 0u32 { return .Some(.Ok(nil_v)) }
+                                    return .Some(.Ok(jolt.vm.ops.btree_seq_new(mut vm.heap, root, false, 1u8)))
+                                }
+                            }
+                            return .Some(.Ok(nil_v))
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            .None
+        }
+        HFN_ST_DROP_FAST => {
+            if argc != 2u64 { return .Some(.Ok(jolt.vm.value.JVal.not_found())) }
+            let .Some(n) = jolt.vm.ops.as_i64_exact(vm.heap, a0) else {
+                return .Some(.Ok(jolt.vm.value.JVal.not_found()))
+            }
+            match jolt.vm.ops.coll_drop_fast(mut vm.heap, a1, n) {
+                .Some(res) => .Some(.Ok(res))
+                .None => .Some(.Ok(jolt.vm.value.JVal.not_found()))
+            }
         }
         _ => .None
     }
@@ -5921,7 +6195,7 @@ priv fn to_apply_rest_seq(mut vm: Vm, v: jolt.vm.value.JVal) -> jolt.vm.value.JV
         let u = cur.as_obj_id().to_u64()
         if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
             let keep = match vm.heap.objs[u].obj {
-                .List { .. } | .Cons { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => true
+                .List { .. } | .Cons { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .VecSeq { .. } | .BTreeSeq { .. } => true
                 _ => false
             }
             if keep {
@@ -5946,10 +6220,12 @@ pub fn is_realized_empty_seq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> 
         .SubVec { start, end, .. } => start >= end
         .ArrayMap { keys, .. } => keys.is_empty()
         .HashMap { count, .. } => count == 0u32
-        .SortedMap { entries, .. } => entries.is_empty()
+        .SortedMap { count, .. } => count == 0u32
         .HashSet { map_val, .. } => jolt.vm.ops.map_count(heap, map_val) == 0u32
         .SortedSet { smap_val, .. } => jolt.vm.ops.map_count(heap, smap_val) == 0u32
         .Queue { count, .. } => count == 0u32
+        .VecSeq { idx, end, .. } => idx >= end
+        .BTreeSeq { nodes, .. } => nodes.is_empty()
         .ChunkedSeq { chunk, offset, more, .. } => offset.to_u64() >= chunk.len() && is_realized_empty_seq(heap, more)
         .StringSeq { str_val, idx } => !str_val.is_string() || idx >= jolt.vm.intern.codepoint_len(heap.intern.strings, str_val.as_string_id())
         .Range { .. } => jolt.vm.ops.range_is_empty(heap, cur)
@@ -6462,22 +6738,54 @@ priv fn dense_switch_offset(n: i64, min_int: i64) -> u64 {
     n.to_u64() - min_int.to_u64()
 }
 
-priv fn lookup_switch_target(heap: jolt.vm.heap.Heap, sw: jolt.vm.bytecode.SwitchTableEntry, key: jolt.vm.value.JVal) -> u32 {
-    if sw.is_int_dense {
-        if jolt.vm.ops.as_i64_exact(heap, key) is .Some(n) {
-            let off = dense_switch_offset(n, sw.min_int)
-            if off < sw.dense_targets.len() {
-                return sw.dense_targets[off]
+priv fn lookup_switch_target(mut vm: Vm, proto_id: u32, sw_idx: u64, key: jolt.vm.value.JVal) -> u32 {
+    let pu = proto_id.to_u64()
+    if vm.protos[pu].switches[sw_idx].is_int_dense {
+        if jolt.vm.ops.as_i64_exact(vm.heap, key) is .Some(n) {
+            let off = dense_switch_offset(n, vm.protos[pu].switches[sw_idx].min_int)
+            if off < vm.protos[pu].switches[sw_idx].dense_targets.len() {
+                return vm.protos[pu].switches[sw_idx].dense_targets[off]
             }
         }
-        return sw.default_pc
+        return vm.protos[pu].switches[sw_idx].default_pc
     }
-    for i in 0..sw.keys.len() {
-        if jolt.vm.ops.equiv(heap, sw.keys[i], key) {
-            return sw.targets[i]
+    let key_len = vm.protos[pu].switches[sw_idx].keys.len()
+    if key_len >= 8u64 {
+        let cache_key: u64 = (proto_id.to_u64() << 32u64) | (sw_idx & 0xFFFF_FFFFu64)
+        if !vm.switch_caches.contains(cache_key) {
+            let tbl: Map<i32, Vec<u32>> = Map.new()
+            for i in 0..key_len {
+                let k = vm.protos[pu].switches[sw_idx].keys[i]
+                let h = jolt.vm.ops.hasheq(mut vm.heap, k)
+                if tbl.get_view(h).is_some() {
+                    let existing = tbl.remove(h) ?? []
+                    existing.push(i.to_u32())
+                    tbl.insert(h, move existing)
+                } else {
+                    tbl.insert(h, [i.to_u32()])
+                }
+            }
+            vm.switch_caches.insert(cache_key, move tbl)
+        }
+        let kh = jolt.vm.ops.hasheq(mut vm.heap, key)
+        if vm.switch_caches.get_view(cache_key) is .Some(tbl) {
+            if tbl.get_view(kh) is .Some(bucket) {
+                for j in 0..bucket.len() {
+                    let idx = bucket[j].to_u64()
+                    if jolt.vm.ops.equiv(vm.heap, vm.protos[pu].switches[sw_idx].keys[idx], key) {
+                        return vm.protos[pu].switches[sw_idx].targets[idx]
+                    }
+                }
+            }
+            return vm.protos[pu].switches[sw_idx].default_pc
         }
     }
-    sw.default_pc
+    for i in 0..key_len {
+        if jolt.vm.ops.equiv(vm.heap, vm.protos[pu].switches[sw_idx].keys[i], key) {
+            return vm.protos[pu].switches[sw_idx].targets[i]
+        }
+    }
+    vm.protos[pu].switches[sw_idx].default_pc
 }
 
 priv fn exec_recur(
@@ -7221,7 +7529,7 @@ priv fn exec_inner_op(
         }
         jolt.vm.bytecode.OP_SWITCH_TABLE => {
             let key = vm.fibers[su].regs[au]
-            let dest = lookup_switch_target(vm.heap, vm.protos[proto_id.to_u64()].switches[bx.to_u64()], key)
+            let dest = lookup_switch_target(mut vm, proto_id, bx.to_u64(), key)
             let cf = vm.fibers[su].frames[fidx]
             vm.fibers[su].frames[fidx] = jolt.vm.stack.CallFrame {
                 proto_id: cf.proto_id, closure_val: cf.closure_val, pc: dest, base: cf.base,
@@ -7376,8 +7684,8 @@ priv fn exec_inner_op(
             if fast_is_deftype(vm.heap, target) {
                 if try_deftype_op_1(mut vm, slot, target, "count", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
             }
-            if find_unrealized_lazy_spine(vm.heap, target) is .Some(lz) {
-                return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
+            if find_unrealized_lazy_spine(vm.heap, target).is_some() {
+                return do_call_closure(mut vm, slot, nil_v, LAZY_COUNT_PROTO_ID, [target], a.to_u16(), false, 0u64)
             }
             match jolt.vm.ops.coll_count_checked(vm.heap, target) {
                 .Ok(cnt) => {
@@ -7397,11 +7705,15 @@ priv fn exec_inner_op(
             }
         }
         jolt.vm.bytecode.OP_NTH => {
+            let target = vm.fibers[su].regs[bu]
+            if target.is_nil() {
+                vm.fibers[su].regs[au] = nil_v
+                return .Continue
+            }
             let idx = jolt.vm.ops.as_i64_exact(vm.heap, vm.fibers[su].regs[cu]) ?? -1
             if idx < 0 {
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "negative index", nil_v))
             }
-            let target = vm.fibers[su].regs[bu]
             if find_unrealized_lazy_up_to(vm.heap, target, idx.to_u64() + 1u64) is .Some(lz) {
                 return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
             }
@@ -7418,12 +7730,16 @@ priv fn exec_inner_op(
             }
         }
         jolt.vm.bytecode.OP_NTH_DEFAULT => {
-            let idx = jolt.vm.ops.as_i64_exact(vm.heap, vm.fibers[su].regs[cu]) ?? -1
+            let target = vm.fibers[su].regs[bu]
             let def_v = vm.fibers[su].regs[cu + 1]
+            if target.is_nil() {
+                vm.fibers[su].regs[au] = def_v
+                return .Continue
+            }
+            let idx = jolt.vm.ops.as_i64_exact(vm.heap, vm.fibers[su].regs[cu]) ?? -1
             let v = if idx < 0 {
                 def_v
             } else {
-                let target = vm.fibers[su].regs[bu]
                 if find_unrealized_lazy_up_to(vm.heap, target, idx.to_u64() + 1u64) is .Some(lz) {
                     return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
                 }
@@ -7446,6 +7762,9 @@ priv fn exec_inner_op(
             if fast_is_deftype(vm.heap, col) {
                 if try_deftype_op_2(mut vm, slot, col, key, "valAt", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
             }
+            if jolt.vm.ops.is_custom_sorted(vm.heap, col) {
+                return make_external_host_slice([col, key], HFN_ST_GET, a.to_u16(), false)
+            }
             if vm_record_get(vm, col, key, nil_v) is .Some(v) {
                 vm.fibers[su].regs[au] = v
                 return .Continue
@@ -7461,6 +7780,9 @@ priv fn exec_inner_op(
             let nf = vm.fibers[su].regs[cu + 1]
             if fast_is_deftype(vm.heap, col) {
                 if try_deftype_op_3(mut vm, slot, col, key, nf, "valAt", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
+            if jolt.vm.ops.is_custom_sorted(vm.heap, col) {
+                return make_external_host_slice([col, key, nf], HFN_ST_GET, a.to_u16(), false)
             }
             if vm_record_get(vm, col, key, nf) is .Some(v) {
                 vm.fibers[su].regs[au] = v
@@ -7512,6 +7834,9 @@ priv fn exec_inner_op(
                 vm.fibers[su].regs[au] = v
                 return .Continue
             }
+            if jolt.vm.ops.is_custom_sorted(vm.heap, obj) {
+                return make_external_host_slice([obj, kw], HFN_ST_GET, a.to_u16(), false)
+            }
             vm.fibers[su].regs[au] = jolt.vm.ops.coll_get(vm.heap, obj, kw, nil_v)
             .Continue
         }
@@ -7521,6 +7846,9 @@ priv fn exec_inner_op(
             let val = vm.fibers[su].regs[cu + 1]
             if fast_is_deftype(vm.heap, col) {
                 if try_deftype_op_3(mut vm, slot, col, key, val, "assoc", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
+            if jolt.vm.ops.is_custom_sorted(vm.heap, col) {
+                return make_external_host_slice([col, key, val], HFN_ST_ASSOC, a.to_u16(), false)
             }
             if vm_record_assoc(mut vm, col, key, val) is .Some(rres) {
                 return match rres {
@@ -7538,6 +7866,9 @@ priv fn exec_inner_op(
             let item = vm.fibers[su].regs[cu]
             if fast_is_deftype(vm.heap, col) {
                 if try_deftype_op_2(mut vm, slot, col, item, "cons", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+            }
+            if jolt.vm.ops.is_custom_sorted(vm.heap, col) {
+                return make_external_host_slice([col, item], HFN_ST_CONJ, a.to_u16(), false)
             }
             match vm_coll_conj(mut vm, col, item) {
                 .Ok(v) => { vm.fibers[su].regs[au] = v; .Continue }

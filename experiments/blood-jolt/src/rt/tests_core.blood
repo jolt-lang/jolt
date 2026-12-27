@@ -2693,3 +2693,70 @@ test "jolt_rt_reg4i_uri_clj_eq_hashmap_and_port_idx_e2e" {
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_rt_qw3_btree_rrb_hashmap_and_quickwins_e2e" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    let e2e_src = """
+    (let [sm (into (sorted-map-by >) (map (fn [i] [i (* i 10)]) (range 60)))
+          ss (into (sorted-set-by >) (range 60))
+          vcat (into (vec (range 500)) (vec (range 500 1200)))
+          hm (doto (java.util.HashMap.) (.put :a 1) (.put :b 2) (.put :c 3))
+          _ (do (.remove hm :a) (.put hm :a 1) (.remove hm :b) (.put hm :d 4) (.remove hm :c) (.put hm :c 3))
+          lhm (doto (java.util.LinkedHashMap.) (.put :x 1) (.put :y 2) (.put :z 3))
+          _ (do (.remove lhm :y) (.put lhm :w 4))
+          q (into clojure.lang.PersistentQueue/EMPTY (range 10))
+          wm (with-meta inc {:fast true})
+          it (.iterator [10 20 30])
+          a (agent nil)
+          _ (send a (fn [_] *agent*))
+          _ (await a)]
+      [(first sm)
+       (first (rseq sm))
+       (vec (take 3 (subseq sm >= 40 <= 30)))
+       (vec (take 3 (rsubseq ss >= 20 <= 10)))
+       (get sm 42)
+       (contains? sm 42)
+       (contains? (dissoc sm 42) 42)
+       (count vcat)
+       (nth vcat 0)
+       (nth vcat 500)
+       (nth vcat 1199)
+       (vec (.keySet hm))
+       (vec (.keySet lhm))
+       (first q)
+       (first (pop q))
+       (= (hash q) (hash (vec (range 10))))
+       (clojure.string/index-of "abcabc" "bc" 2)
+       (clojure.string/last-index-of "abcabc" "bc")
+       (clojure.string/last-index-of "abcabc" "bc" 3)
+       (clojure.string/index-of "abcabc" \\c 3)
+       (re-find #"^[ ,\\n\\r\\t]+" "(foo bar)")
+       (re-find #"^[ ,\\n\\r\\t]+" " , \\t(foo)")
+       (re-find #"^foo|bar" "xxxbar")
+       (nth nil 3)
+       (nth nil 3 :d)
+       (apply nth [nil 3])
+       (vec (clojure.walk/postwalk #(if (number? %) (inc %) %) (map identity [1 2 3])))
+       (read-string {:eof :end} "")
+       (try (read-string {} "") (catch Exception _ :eof-thrown))
+       (= (ns-name (.-ns #'clojure.core/inc)) 'clojure.core)
+       (= (.-sym #'clojure.core/inc) 'inc)
+       (= (ns-name (.ns #'clojure.core/inc)) 'clojure.core)
+       (= (.sym #'clojure.core/inc) 'inc)
+       (meta wm)
+       (wm 41)
+       (.lastIndexOf (map identity [1 2 3 2 4]) 2)
+       [(.hasNext it) (.next it) (vec (iterator-seq it))]
+       (= @a a)])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, e2e_src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [res]),
+        "[[59 590] [0 0] [[40 400] [39 390] [38 380]] [10 11 12] 420 true false 1200 0 500 1199 [:a :d :c] [:x :z :w] 0 1 true 4 4 1 5 nil \" , \\t\" \"bar\" nil :d nil [2 3 4] :end :eof-thrown true true true true {:fast true} 42 3 [true 10 [20 30]] true]"
+    )
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
