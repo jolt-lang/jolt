@@ -1,0 +1,621 @@
+namespace jolt.jit.x64_asm
+
+// Typed System V AMD64 (x86-64) assembler for Blood Jolt Tier 1 JIT & OSR.
+//
+// Register convention (System V AMD64, Linux & macOS x86-64):
+// - Entry argument `rdi` = `ctx_ptr`, copied into callee-saved `rbx` (`REG_CTX`).
+// - `r12` = `regs_ptr` (`REG_REGS`, loaded from `[rbx + CTX_REGS_PTR * 8]`).
+// - `r13` = `steps_remaining` (`REG_STEPS`, loaded from `[rbx + CTX_STEPS_REMAINING * 8]`).
+// - `r14` = spare callee-saved (`REG_SPARE`).
+// - `rbp` = frame pointer.
+// - Prologue pushes 5 registers (`rbp`, `rbx`, `r12`, `r13`, `r14` = 40 bytes) on top
+//   of the 8-byte return address, maintaining exact 16-byte stack alignment (`rsp % 16 == 0`).
+
+// General-purpose 64-bit registers
+pub const RAX: u8 = 0
+pub const RCX: u8 = 1
+pub const RDX: u8 = 2
+pub const RBX: u8 = 3
+pub const RSP: u8 = 4
+pub const RBP: u8 = 5
+pub const RSI: u8 = 6
+pub const RDI: u8 = 7
+pub const R8: u8 = 8
+pub const R9: u8 = 9
+pub const R10: u8 = 10
+pub const R11: u8 = 11
+pub const R12: u8 = 12
+pub const R13: u8 = 13
+pub const R14: u8 = 14
+pub const R15: u8 = 15
+
+// Jolt dedicated callee-saved registers
+pub const REG_CTX: u8 = RBX
+pub const REG_REGS: u8 = R12
+pub const REG_STEPS: u8 = R13
+pub const REG_SPARE: u8 = R14
+
+// SSE2 XMM registers
+pub const XMM0: u8 = 0
+pub const XMM1: u8 = 1
+pub const XMM2: u8 = 2
+pub const XMM3: u8 = 3
+pub const XMM4: u8 = 4
+pub const XMM5: u8 = 5
+pub const XMM6: u8 = 6
+pub const XMM7: u8 = 7
+
+// x86-64 condition codes (`0F 80+cc`)
+pub const CC_O: u8 = 0x0
+pub const CC_NO: u8 = 0x1
+pub const CC_B: u8 = 0x2
+pub const CC_AE: u8 = 0x3
+pub const CC_E: u8 = 0x4
+pub const CC_NE: u8 = 0x5
+pub const CC_BE: u8 = 0x6
+pub const CC_A: u8 = 0x7
+pub const CC_S: u8 = 0x8
+pub const CC_NS: u8 = 0x9
+pub const CC_P: u8 = 0xA
+pub const CC_NP: u8 = 0xB
+pub const CC_L: u8 = 0xC
+pub const CC_GE: u8 = 0xD
+pub const CC_LE: u8 = 0xE
+pub const CC_G: u8 = 0xF
+
+@derive(Copy, Eq, Show)
+priv struct Rel32Fixup {
+    disp_offset: u64
+    label: u64
+    patched: bool
+}
+
+pub struct AsmBuf {
+    pub code: Vec<u8>
+    labels: Vec<i64>
+    fixups: Vec<Rel32Fixup>
+}
+
+pub fn AsmBuf.new() -> AsmBuf {
+    AsmBuf {
+        code: []
+        labels: []
+        fixups: []
+    }
+}
+
+pub fn AsmBuf.len(a: AsmBuf) -> u64 {
+    a.code.len()
+}
+
+priv fn assert_valid_gp(r: u8) {
+    assert r <= 15
+}
+
+priv fn assert_valid_xmm(r: u8) {
+    assert r <= 15
+}
+
+@overflow(wrap)
+priv fn emit_u32le(mut code: Vec<u8>, v: u32) {
+    code.push((v & 0xFF).to_u8())
+    code.push(((v >> 8) & 0xFF).to_u8())
+    code.push(((v >> 16) & 0xFF).to_u8())
+    code.push(((v >> 24) & 0xFF).to_u8())
+}
+
+@overflow(wrap)
+priv fn emit_u64le(mut code: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        code.push(((v >> (i * 8)) & 0xFF).to_u8())
+    }
+}
+
+@overflow(wrap)
+priv fn write_i32_at(mut code: Vec<u8>, off: u64, v: i32) {
+    assert off + 4 <= code.len()
+    let u = v.to_u32()
+    code[off] = (u & 0xFF).to_u8()
+    code[off + 1] = ((u >> 8) & 0xFF).to_u8()
+    code[off + 2] = ((u >> 16) & 0xFF).to_u8()
+    code[off + 3] = ((u >> 24) & 0xFF).to_u8()
+}
+
+@overflow(wrap)
+priv fn rex_byte(w: bool, r: u8, x: u8, b: u8) -> u8 {
+    let base: u8 = 0x40
+    let w_bit: u8 = if w { 0x08 } else { 0 }
+    let r_bit: u8 = ((r >> 3) & 1) << 2
+    let x_bit: u8 = ((x >> 3) & 1) << 1
+    let b_bit: u8 = (b >> 3) & 1
+    base | w_bit | r_bit | x_bit | b_bit
+}
+
+@overflow(wrap)
+priv fn modrm_byte(mod_bits: u8, reg: u8, rm: u8) -> u8 {
+    ((mod_bits & 3) << 6) | ((reg & 7) << 3) | (rm & 7)
+}
+
+priv fn emit_mem_modrm(mut code: Vec<u8>, reg_field: u8, base: u8, disp: i32) {
+    let base_lo = base & 7
+    if disp == 0 && base_lo != 5 {
+        code.push(modrm_byte(0, reg_field, base_lo))
+        if base_lo == 4 {
+            // SIB: scale=0, index=4 (none), base=4 (RSP/R12)
+            code.push(0x24)
+        }
+    } else if disp >= -128 && disp <= 127 {
+        code.push(modrm_byte(1, reg_field, base_lo))
+        if base_lo == 4 {
+            code.push(0x24)
+        }
+        code.push(disp.to_u8())
+    } else {
+        code.push(modrm_byte(2, reg_field, base_lo))
+        if base_lo == 4 {
+            code.push(0x24)
+        }
+        emit_u32le(mut code, disp.to_u32())
+    }
+}
+
+pub fn AsmBuf.new_label(mut a: AsmBuf) -> u64 {
+    let id = a.labels.len()
+    a.labels.push(-1)
+    id
+}
+
+@overflow(wrap)
+pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
+    assert label < a.labels.len()
+    assert a.labels[label] < 0
+    let target = a.code.len().to_i64()
+    a.labels[label] = target
+    for i in 0..a.fixups.len() {
+        let f = a.fixups[i]
+        if !f.patched && f.label == label {
+            let rel = target - (f.disp_offset.to_i64() + 4)
+            assert rel >= -2_147_483_648 && rel <= 2_147_483_647
+            write_i32_at(mut a.code, f.disp_offset, rel.to_i32())
+            a.fixups[i] = Rel32Fixup {
+                disp_offset: f.disp_offset
+                label: f.label
+                patched: true
+            }
+        }
+    }
+}
+
+/// Patch a `rel32` displacement at `disp_offset` (returned by `jmp_placeholder` /
+/// `jcc_placeholder`) so the jump targets the current end of the buffer.
+@overflow(wrap)
+pub fn AsmBuf.patch_branch_here(mut a: AsmBuf, disp_offset: u64) {
+    assert disp_offset + 4 <= a.code.len()
+    let rel = a.code.len().to_i64() - (disp_offset.to_i64() + 4)
+    assert rel >= -2_147_483_648 && rel <= 2_147_483_647
+    write_i32_at(mut a.code, disp_offset, rel.to_i32())
+}
+
+pub fn AsmBuf.finish(mut a: AsmBuf) -> Vec<u8> {
+    for i in 0..a.fixups.len() {
+        assert a.fixups[i].patched
+    }
+    let out = a.code.clone()
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stack push/pop & Prologue/Epilogue
+// ---------------------------------------------------------------------------
+
+pub fn AsmBuf.push_r(mut a: AsmBuf, reg: u8) {
+    assert_valid_gp(reg)
+    if reg >= 8 {
+        a.code.push(0x41)
+    }
+    a.code.push(0x50 | (reg & 7))
+}
+
+pub fn AsmBuf.pop_r(mut a: AsmBuf, reg: u8) {
+    assert_valid_gp(reg)
+    if reg >= 8 {
+        a.code.push(0x41)
+    }
+    a.code.push(0x58 | (reg & 7))
+}
+
+/// Emit Jolt System V AMD64 uniform entry prologue for `fn(ctx_ptr: u64) -> i64`.
+/// Saves rbp, rbx, r12, r13, r14 (40 bytes + 8-byte return addr = 16-byte aligned),
+/// binds rbx = ctx_ptr, r12 = regs_ptr, r13 = steps_remaining.
+pub fn AsmBuf.emit_prologue(mut a: AsmBuf) {
+    a.push_r(RBP)
+    a.mov_rr(RBP, RSP)
+    a.push_r(RBX)
+    a.push_r(R12)
+    a.push_r(R13)
+    a.push_r(R14)
+    a.mov_rr(REG_CTX, RDI)
+    a.load_r_mem(REG_REGS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_REGS_PTR).to_i32())
+    a.load_r_mem(REG_STEPS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_STEPS_REMAINING).to_i32())
+}
+
+/// Emit Jolt System V AMD64 epilogue restoring r14, r13, r12, rbx, rbp and returning.
+pub fn AsmBuf.emit_epilogue(mut a: AsmBuf) {
+    a.pop_r(R14)
+    a.pop_r(R13)
+    a.pop_r(R12)
+    a.pop_r(RBX)
+    a.pop_r(RBP)
+    a.ret()
+}
+
+// ---------------------------------------------------------------------------
+// Core GPR moves, memory, ALU, shifts, comparisons
+// ---------------------------------------------------------------------------
+
+pub fn AsmBuf.mov_rr(mut a: AsmBuf, dst: u8, src: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(src)
+    a.code.push(rex_byte(true, src, 0, dst))
+    a.code.push(0x89)
+    a.code.push(modrm_byte(3, src, dst))
+}
+
+pub fn AsmBuf.mov_ri64(mut a: AsmBuf, dst: u8, imm: u64) {
+    assert_valid_gp(dst)
+    a.code.push(rex_byte(true, 0, 0, dst))
+    a.code.push(0xB8 | (dst & 7))
+    emit_u64le(mut a.code, imm)
+}
+
+pub fn AsmBuf.load_r_mem(mut a: AsmBuf, dst: u8, base: u8, disp: i32) {
+    assert_valid_gp(dst)
+    assert_valid_gp(base)
+    a.code.push(rex_byte(true, dst, 0, base))
+    a.code.push(0x8B)
+    emit_mem_modrm(mut a.code, dst, base, disp)
+}
+
+pub fn AsmBuf.store_mem_r(mut a: AsmBuf, base: u8, disp: i32, src: u8) {
+    assert_valid_gp(base)
+    assert_valid_gp(src)
+    a.code.push(rex_byte(true, src, 0, base))
+    a.code.push(0x89)
+    emit_mem_modrm(mut a.code, src, base, disp)
+}
+
+pub fn AsmBuf.add_rr(mut a: AsmBuf, dst: u8, src: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(src)
+    a.code.push(rex_byte(true, src, 0, dst))
+    a.code.push(0x01)
+    a.code.push(modrm_byte(3, src, dst))
+}
+
+pub fn AsmBuf.sub_rr(mut a: AsmBuf, dst: u8, src: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(src)
+    a.code.push(rex_byte(true, src, 0, dst))
+    a.code.push(0x29)
+    a.code.push(modrm_byte(3, src, dst))
+}
+
+pub fn AsmBuf.imul_rr(mut a: AsmBuf, dst: u8, src: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(src)
+    a.code.push(rex_byte(true, dst, 0, src))
+    a.code.push(0x0F)
+    a.code.push(0xAF)
+    a.code.push(modrm_byte(3, dst, src))
+}
+
+pub fn AsmBuf.and_rr(mut a: AsmBuf, dst: u8, src: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(src)
+    a.code.push(rex_byte(true, src, 0, dst))
+    a.code.push(0x21)
+    a.code.push(modrm_byte(3, src, dst))
+}
+
+pub fn AsmBuf.or_rr(mut a: AsmBuf, dst: u8, src: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(src)
+    a.code.push(rex_byte(true, src, 0, dst))
+    a.code.push(0x09)
+    a.code.push(modrm_byte(3, src, dst))
+}
+
+pub fn AsmBuf.xor_rr(mut a: AsmBuf, dst: u8, src: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(src)
+    a.code.push(rex_byte(true, src, 0, dst))
+    a.code.push(0x31)
+    a.code.push(modrm_byte(3, src, dst))
+}
+
+pub fn AsmBuf.shl_ri(mut a: AsmBuf, dst: u8, imm: u8) {
+    assert_valid_gp(dst)
+    assert imm < 64
+    a.code.push(rex_byte(true, 0, 0, dst))
+    a.code.push(0xC1)
+    a.code.push(modrm_byte(3, 4, dst))
+    a.code.push(imm)
+}
+
+pub fn AsmBuf.shr_ri(mut a: AsmBuf, dst: u8, imm: u8) {
+    assert_valid_gp(dst)
+    assert imm < 64
+    a.code.push(rex_byte(true, 0, 0, dst))
+    a.code.push(0xC1)
+    a.code.push(modrm_byte(3, 5, dst))
+    a.code.push(imm)
+}
+
+pub fn AsmBuf.sar_ri(mut a: AsmBuf, dst: u8, imm: u8) {
+    assert_valid_gp(dst)
+    assert imm < 64
+    a.code.push(rex_byte(true, 0, 0, dst))
+    a.code.push(0xC1)
+    a.code.push(modrm_byte(3, 7, dst))
+    a.code.push(imm)
+}
+
+pub fn AsmBuf.cmp_rr(mut a: AsmBuf, lhs: u8, rhs: u8) {
+    assert_valid_gp(lhs)
+    assert_valid_gp(rhs)
+    a.code.push(rex_byte(true, rhs, 0, lhs))
+    a.code.push(0x39)
+    a.code.push(modrm_byte(3, rhs, lhs))
+}
+
+pub fn AsmBuf.test_rr(mut a: AsmBuf, lhs: u8, rhs: u8) {
+    assert_valid_gp(lhs)
+    assert_valid_gp(rhs)
+    a.code.push(rex_byte(true, rhs, 0, lhs))
+    a.code.push(0x85)
+    a.code.push(modrm_byte(3, rhs, lhs))
+}
+
+pub fn AsmBuf.add_ri8(mut a: AsmBuf, dst: u8, imm: i8) {
+    assert_valid_gp(dst)
+    a.code.push(rex_byte(true, 0, 0, dst))
+    a.code.push(0x83)
+    a.code.push(modrm_byte(3, 0, dst))
+    a.code.push(imm.to_u8())
+}
+
+pub fn AsmBuf.sub_ri8(mut a: AsmBuf, dst: u8, imm: i8) {
+    assert_valid_gp(dst)
+    a.code.push(rex_byte(true, 0, 0, dst))
+    a.code.push(0x83)
+    a.code.push(modrm_byte(3, 5, dst))
+    a.code.push(imm.to_u8())
+}
+
+pub fn AsmBuf.or_ri8(mut a: AsmBuf, dst: u8, imm: i8) {
+    assert_valid_gp(dst)
+    a.code.push(rex_byte(true, 0, 0, dst))
+    a.code.push(0x83)
+    a.code.push(modrm_byte(3, 1, dst))
+    a.code.push(imm.to_u8())
+}
+
+pub fn AsmBuf.cmp_ri32(mut a: AsmBuf, lhs: u8, imm: i32) {
+    assert_valid_gp(lhs)
+    a.code.push(rex_byte(true, 0, 0, lhs))
+    a.code.push(0x81)
+    a.code.push(modrm_byte(3, 7, lhs))
+    emit_u32le(mut a.code, imm.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// SSE2 scalar double (f64)
+// ---------------------------------------------------------------------------
+
+pub fn AsmBuf.movq_xmm_r(mut a: AsmBuf, xmm_dst: u8, gp_src: u8) {
+    assert_valid_xmm(xmm_dst)
+    assert_valid_gp(gp_src)
+    a.code.push(0x66)
+    a.code.push(rex_byte(true, xmm_dst, 0, gp_src))
+    a.code.push(0x0F)
+    a.code.push(0x6E)
+    a.code.push(modrm_byte(3, xmm_dst, gp_src))
+}
+
+pub fn AsmBuf.movq_r_xmm(mut a: AsmBuf, gp_dst: u8, xmm_src: u8) {
+    assert_valid_gp(gp_dst)
+    assert_valid_xmm(xmm_src)
+    a.code.push(0x66)
+    a.code.push(rex_byte(true, xmm_src, 0, gp_dst))
+    a.code.push(0x0F)
+    a.code.push(0x7E)
+    a.code.push(modrm_byte(3, xmm_src, gp_dst))
+}
+
+priv fn emit_sse_sd(mut a: AsmBuf, prefix: u8, opcode: u8, dst: u8, src: u8) {
+    assert_valid_xmm(dst)
+    assert_valid_xmm(src)
+    a.code.push(prefix)
+    if dst >= 8 || src >= 8 {
+        a.code.push(rex_byte(false, dst, 0, src))
+    }
+    a.code.push(0x0F)
+    a.code.push(opcode)
+    a.code.push(modrm_byte(3, dst, src))
+}
+
+pub fn AsmBuf.addsd(mut a: AsmBuf, dst: u8, src: u8) {
+    emit_sse_sd(mut a, 0xF2, 0x58, dst, src)
+}
+
+pub fn AsmBuf.subsd(mut a: AsmBuf, dst: u8, src: u8) {
+    emit_sse_sd(mut a, 0xF2, 0x5C, dst, src)
+}
+
+pub fn AsmBuf.mulsd(mut a: AsmBuf, dst: u8, src: u8) {
+    emit_sse_sd(mut a, 0xF2, 0x59, dst, src)
+}
+
+pub fn AsmBuf.divsd(mut a: AsmBuf, dst: u8, src: u8) {
+    emit_sse_sd(mut a, 0xF2, 0x5E, dst, src)
+}
+
+pub fn AsmBuf.ucomisd(mut a: AsmBuf, lhs: u8, rhs: u8) {
+    emit_sse_sd(mut a, 0x66, 0x2E, lhs, rhs)
+}
+
+// ---------------------------------------------------------------------------
+// Branches & Calls
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn emit_rel32_to_label(mut a: AsmBuf, label: u64) -> u64 {
+    assert label < a.labels.len()
+    let disp_offset = a.code.len()
+    let target = a.labels[label]
+    if target >= 0 {
+        let rel = target - (disp_offset.to_i64() + 4)
+        assert rel >= -2_147_483_648 && rel <= 2_147_483_647
+        emit_u32le(mut a.code, rel.to_i32().to_u32())
+    } else {
+        emit_u32le(mut a.code, 0)
+        a.fixups.push(Rel32Fixup {
+            disp_offset
+            label
+            patched: false
+        })
+    }
+    disp_offset
+}
+
+pub fn AsmBuf.jmp(mut a: AsmBuf, label: u64) -> u64 {
+    a.code.push(0xE9)
+    emit_rel32_to_label(mut a, label)
+}
+
+pub fn AsmBuf.jcc(mut a: AsmBuf, cc: u8, label: u64) -> u64 {
+    assert cc <= 15
+    a.code.push(0x0F)
+    a.code.push(0x80 | (cc & 0xF))
+    emit_rel32_to_label(mut a, label)
+}
+
+/// Emit an unpatched `jmp rel32` placeholder and return its `disp_offset` for `patch_branch_here`.
+pub fn AsmBuf.jmp_placeholder(mut a: AsmBuf) -> u64 {
+    a.code.push(0xE9)
+    let disp_offset = a.code.len()
+    emit_u32le(mut a.code, 0)
+    disp_offset
+}
+
+/// Emit an unpatched `jcc rel32` placeholder and return its `disp_offset` for `patch_branch_here`.
+pub fn AsmBuf.jcc_placeholder(mut a: AsmBuf, cc: u8) -> u64 {
+    assert cc <= 15
+    a.code.push(0x0F)
+    a.code.push(0x80 | (cc & 0xF))
+    let disp_offset = a.code.len()
+    emit_u32le(mut a.code, 0)
+    disp_offset
+}
+
+pub fn AsmBuf.call_reg(mut a: AsmBuf, reg: u8) {
+    assert_valid_gp(reg)
+    if reg >= 8 {
+        a.code.push(rex_byte(false, 0, 0, reg))
+    }
+    a.code.push(0xFF)
+    a.code.push(modrm_byte(3, 2, reg))
+}
+
+pub fn AsmBuf.ret(mut a: AsmBuf) {
+    a.code.push(0xC3)
+}
+
+// ---------------------------------------------------------------------------
+// JVal NaN-boxing & Runtime Helper Sequences
+// ---------------------------------------------------------------------------
+
+/// Verify `(reg >> 48) == 0xFFF8` (JVal Fixnum tag), branching to `fail_label` otherwise.
+pub fn AsmBuf.emit_check_fixnum(mut a: AsmBuf, reg: u8, scratch: u8, fail_label: u64) {
+    assert scratch != reg
+    a.mov_rr(scratch, reg)
+    a.shr_ri(scratch, 48)
+    a.cmp_ri32(scratch, 0xFFF8)
+    let _ = a.jcc(CC_NE, fail_label)
+}
+
+/// Sign-extend the low 48-bit signed Fixnum payload into a 64-bit signed integer.
+pub fn AsmBuf.emit_unbox_fixnum(mut a: AsmBuf, dst: u8, src: u8) {
+    if dst != src {
+        a.mov_rr(dst, src)
+    }
+    a.shl_ri(dst, 16)
+    a.sar_ri(dst, 16)
+}
+
+/// Check that signed 64-bit integer `val_reg` fits in `[-2^47, 2^47 - 1]`;
+/// branch to `overflow_label` on overflow, else pack `0xFFF8_0000_0000_0000 | (val & 0xFFFF_FFFF_FFFF)`
+/// into `dst`.
+pub fn AsmBuf.emit_box_fixnum_checked(mut a: AsmBuf, dst: u8, val_reg: u8, scratch: u8, overflow_label: u64) {
+    assert scratch != val_reg && scratch != dst
+    a.mov_rr(scratch, val_reg)
+    a.shl_ri(scratch, 16)
+    a.sar_ri(scratch, 16)
+    a.cmp_rr(scratch, val_reg)
+    let _ = a.jcc(CC_NE, overflow_label)
+    if dst != val_reg {
+        a.mov_rr(dst, val_reg)
+    }
+    a.mov_ri64(scratch, jolt.jit.host.JVAL_PAYLOAD_MASK)
+    a.and_rr(dst, scratch)
+    a.mov_ri64(scratch, jolt.jit.host.JVAL_FIXNUM_PREFIX)
+    a.or_rr(dst, scratch)
+}
+
+/// Verify raw IEEE-754 `f64` bit pattern in `reg` satisfies `bits < 0xFFF8_0000_0000_0000`
+/// (Codex C1: colliding negative NaN bits must bail to boxed representation).
+pub fn AsmBuf.emit_check_inline_f64(mut a: AsmBuf, reg: u8, scratch: u8, bail_label: u64) {
+    assert scratch != reg
+    a.mov_ri64(scratch, jolt.jit.host.JVAL_INLINE_F64_LIMIT)
+    a.cmp_rr(reg, scratch)
+    let _ = a.jcc(CC_AE, bail_label)
+}
+
+/// Branch to `falsy_label` iff `reg` is Clojure falsy (`nil` or `false`),
+/// tested as `(reg | 1) == 0xFFF9_0000_0000_0001`.
+pub fn AsmBuf.emit_branch_if_falsy(mut a: AsmBuf, reg: u8, scratch: u8, scratch2: u8, falsy_label: u64) {
+    assert scratch != reg && scratch2 != reg && scratch != scratch2
+    a.mov_rr(scratch, reg)
+    a.or_ri8(scratch, 1)
+    a.mov_ri64(scratch2, jolt.jit.host.JVAL_FALSY_MASKED)
+    a.cmp_rr(scratch, scratch2)
+    let _ = a.jcc(CC_E, falsy_label)
+}
+
+/// Decrement `r13` (`REG_STEPS`) and branch to `poll_label` when `<= 0`.
+pub fn AsmBuf.emit_step_budget_check(mut a: AsmBuf, poll_label: u64) {
+    a.sub_ri8(REG_STEPS, 1)
+    let _ = a.jcc(CC_LE, poll_label)
+}
+
+/// Store bailout metadata (`CTX_BAIL_PC`, `CTX_BAIL_REASON`, `CTX_BAIL_PHASE`,
+/// `CTX_STEPS_REMAINING`), restore callee-saved registers, and return `reason` in `rax`.
+pub fn AsmBuf.emit_bail_return(mut a: AsmBuf, pc: u64, reason: u64, phase: u64) {
+    a.store_mem_r(REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_STEPS_REMAINING).to_i32(), REG_STEPS)
+    a.mov_ri64(R10, pc)
+    a.store_mem_r(REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_BAIL_PC).to_i32(), R10)
+    a.mov_ri64(R10, phase)
+    a.store_mem_r(REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_BAIL_PHASE).to_i32(), R10)
+    a.mov_ri64(RAX, reason)
+    a.store_mem_r(REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_BAIL_REASON).to_i32(), RAX)
+    a.emit_epilogue()
+}
+
+/// Store updated `CTX_STEPS_REMAINING`, clear `CTX_BAIL_REASON` to `BAIL_NONE`,
+/// restore callee-saved registers, and return `0` (`BAIL_NONE`) in `rax`.
+pub fn AsmBuf.emit_normal_return(mut a: AsmBuf) {
+    a.store_mem_r(REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_STEPS_REMAINING).to_i32(), REG_STEPS)
+    a.xor_rr(RAX, RAX)
+    a.store_mem_r(REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_BAIL_REASON).to_i32(), RAX)
+    a.emit_epilogue()
+}
