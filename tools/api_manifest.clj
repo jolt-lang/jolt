@@ -219,11 +219,12 @@
                             (= (count (:params official)) (count (:params %))))
                       official-members))))
 
-(defn- explicit-arity-signature? [official runtime-members]
+(defn- conservative-signature-evidence? [official runtime-members]
   (boolean
     (some (fn [member]
             (some (fn [signature]
-                    (and (= :arity (:support signature))
+                    (and (or (= :arity (:support signature))
+                             (nil? (:return signature)))
                          (= (mapv normalize-type (:params signature))
                             (:params official))
                          (or (nil? (:return signature))
@@ -238,7 +239,7 @@
     (cond
       (contains? exact-signatures (official-signature official)) :signature
       (not callable?) :missing
-      (explicit-arity-signature? official runtime-members) :arity
+      (conservative-signature-evidence? official runtime-members) :arity
       (unique-official-signature? official official-members) :signature
       :else :arity)))
 

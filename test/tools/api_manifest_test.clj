@@ -210,6 +210,18 @@
     (is (= :arity (:precision (first (:constructors
                                        (class-in manifest "java.util.ArrayList"))))))))
 
+(deftest incomplete-constructor-return-metadata-remains-arity-support
+  (let [signature {:declaring-class "java.util.ArrayList"
+                   :params []
+                   :return nil}
+        class (assoc (runtime-class "java.util.ArrayList" [])
+                     :constructors [(runtime-constructor [0] [signature])])
+        manifest (enriched [class])
+        rows (filter #(and (= "java.util.ArrayList" (:class %))
+                           (= :constructor (:kind %)))
+                     (:coverage manifest))]
+    (is (= :arity (:support (first (filter #(= [] (:params %)) rows)))))))
+
 (deftest unproven-constructor-metadata-remains-arity-only
   (let [signature {:declaring-class "java.util.ArrayList"
                    :params ["int"]
@@ -269,11 +281,10 @@
     (is (= :signature (:support (coverage-row manifest "java.lang.ProcessHandle"
                                               "toString" []))))))
 
-(deftest explicit-arity-evidence-is-preserved-for-a-unique-signature
+(deftest incomplete-return-metadata-remains-arity-support
   (let [signature {:declaring-class "java.lang.String"
                    :params ["java.lang.String"]
-                   :return nil
-                   :support :arity}
+                   :return nil}
         manifest (enriched [(runtime-class "java.lang.String"
                                            [(runtime-method "compareTo" false [1]
                                                             [signature])])])]
