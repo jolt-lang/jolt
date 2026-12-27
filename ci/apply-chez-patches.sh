@@ -27,7 +27,8 @@
 # roughly doubling a compiled namespace's heap and .so. It also writes nothing
 # when it hits a memory fault, and keeps none of the fault's frames: the error
 # is raised from a fresh stack, with a stack trace that has only the catch in it
-# (c/schsig.c, JOLT_FAULT).
+# (c/schsig.c, JOLT_FAULT). And a thread looks for a requested collection only
+# every 1000th call, so a collection or an exit can wait for as many foreign calls.
 set -eu
 
 src=${1:?usage: apply-chez-patches.sh <chez-src>}

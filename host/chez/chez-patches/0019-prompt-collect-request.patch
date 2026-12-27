@@ -1,0 +1,22 @@
+diff --git a/c/schsig.c b/c/schsig.c
+--- a/c/schsig.c
++++ b/c/schsig.c
+@@ -593,8 +593,16 @@
+       S_collect_requests += 1; /* for S_condition_wait */
+ #endif
+       S_set_symbol_value(crp_id, Strue);
+-      for (ls = S_threads; ls != Snil; ls = Scdr(ls))
+-        SOMETHINGPENDING(THREADTC(Scar(ls))) = Strue;
++      for (ls = S_threads; ls != Snil; ls = Scdr(ls)) {
++        ptr t_tc = (ptr)THREADTC(Scar(ls));
++        SOMETHINGPENDING(t_tc) = Strue;
++        /* jolt: at the thread's next trap check, not up to default_timer_ticks
++           of them later. A thread that makes a long foreign call between two
++           checks held every other thread up for as many calls. The thread
++           counts this down itself, without a lock. Where the two collide the
++           thread's own count stands, and it looks as late as it used to. */
++        TRAP(t_tc) = (ptr)1;
++      }
+     }
+     tc_mutex_release();
+   }

@@ -323,6 +323,9 @@
 ;; What a thread's end means to its java.lang.Thread object (io.ss): it is no
 ;; longer alive, join returns, and the id-keyed tables let it go.
 (define jolt-thread-exit-hook (lambda (id) (void)))
+;; The first thing a new thread does. concurrency.ss makes it the call that tells the
+;; C main about the thread, so that the exit can stop it (stub/jolt_exe.h).
+(define jolt-thread-start-hook (lambda () (void)))
 ;; The pools behind clojure.core's future/send-off (a cached pool: a worker idles
 ;; 60s after its last task before it exits) and send (a fixed pool: its workers
 ;; never exit). jolt runs that work on threads of its own, so the pool's idle
@@ -350,6 +353,7 @@
              (lambda ()
                (%ls-orig-fork-thread
                 (lambda ()
+                  (jolt-thread-start-hook)
                   (*txn* #f)
                   (rdr-default-modes!)
                   ;; Chez thread parameters are copied at fork, so a thread

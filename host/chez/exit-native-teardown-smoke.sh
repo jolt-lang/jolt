@@ -1,18 +1,15 @@
 #!/bin/sh
-# exit-native-teardown smoke: the process ends with the status it asked for
-# while another thread is inside a native library that tears its state down
-# from a C exit handler. OpenSSL is the library this came from: it registers an
-# atexit handler that frees its globals, and a thread still building an SSL_CTX
-# then read freed memory, so about one exit in ten during a TLS handshake died
-# with SIGSEGV instead of the status the program gave.
+# exit-native-teardown smoke: the end of the process runs a native library's C
+# exit handlers, whichever way it ends, and no jolt thread is inside the library
+# while they run. OpenSSL is the library this came from: its handler frees its
+# globals, and a thread still building an SSL_CTX then read freed memory, so about
+# one exit in ten during a TLS handshake died with SIGSEGV instead of the status
+# the program gave. Ending through _exit instead kept the status and lost every
+# library's cleanup. The JVM does both, on each of these paths.
 #
-# The fixture is that shape without the chance: its exit handler marks the
-# state gone and waits, and its worker aborts once it sees the mark. Ending
-# through C exit() therefore always dies with SIGABRT.
-#
-# Ending through _exit leaves C stdio to jolt (stub/jolt_exe.h), so the rest is
-# about that flush: every way a process ends does it, and it doesn't wait on a
-# stream that another thread holds.
+# The fixture is that shape without the chance: its handler marks the state gone,
+# waits, and then says it has finished, and its workers abort once they see the
+# mark. A run passes with its own status and the handler's line.
 set -eu
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
@@ -37,14 +34,52 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 cat > "$work/fx.c" <<'CEOF'
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
-static volatile int torn = 0;
-static void teardown(void) { torn = 1; usleep(300000); }
-void fx_init(void) { atexit(teardown); }
+static volatile int torn = 0, stop = 0;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t own;
+/* the library's own thread, which its teardown stops and joins */
+static void *own_loop(void *a) { while (!stop) usleep(1000); return a; }
+static void teardown(void) {
+  pthread_mutex_lock(&mu);
+  torn = 1;
+  usleep(300000);
+  stop = 1;
+  pthread_join(own, NULL);
+  printf("torn-down\n");
+  pthread_mutex_unlock(&mu);
+}
+void fx_init(void) {
+  if (pthread_create(&own, NULL, own_loop, NULL) != 0) abort();
+  atexit(teardown);
+}
+static void use(void) { if (torn) abort(); }
 /* a worker that never returns, and dies the way a use-after-free does */
-void fx_work(void) { for (;;) { if (torn) abort(); usleep(1000); } }
+void fx_work(void) { for (;;) { use(); usleep(1000); } }
+/* a short call that is always inside the library's lock, and is busy there */
+void fx_step(void) {
+  volatile int i;
+  pthread_mutex_lock(&mu);
+  use();
+  for (i = 0; i < 200000; i++) { }
+  use();
+  pthread_mutex_unlock(&mu);
+}
+/* sleeps with the library's lock, and lets go of it a second later */
+void fx_hog(void) {
+  pthread_mutex_lock(&mu);
+  sleep(1);
+  pthread_mutex_unlock(&mu);
+  for (;;) pause();
+}
+/* a teardown that never finishes */
+static void stuck(void) { for (;;) pause(); }
+void fx_stuck(void) { atexit(stuck); }
+/* an exit handler the program brings */
+void fx_atexit(void (*f)(void)) { atexit(f); }
 /* C stdio the program never flushes itself */
 void fx_say(void) { printf("from-c\n"); }
 /* waits for input that never comes, holding its stream's lock as fgets does */
@@ -57,16 +92,21 @@ void fx_read(void) {
 }
 CEOF
 # shellcheck disable=SC2086
-cc $shared "$work/fx.c" -o "$work/libfx.$soext"
+cc $shared "$work/fx.c" -pthread -o "$work/libfx.$soext"
 
-prelude="(require '[jolt.ffi :as ffi])
+setup="(require '[jolt.ffi :as ffi])
 (ffi/load-library \"$work/libfx.$soext\")
 (ffi/defcfn fx-init \"fx_init\" [] :void)
 (ffi/defcfn fx-work \"fx_work\" [] :void :blocking)
+(ffi/defcfn fx-step \"fx_step\" [] :void)
+(ffi/defcfn fx-hog \"fx_hog\" [] :void :blocking)
+(ffi/defcfn fx-stuck \"fx_stuck\" [] :void)
+(ffi/defcfn fx-atexit \"fx_atexit\" [:pointer] :void)
 (ffi/defcfn fx-say \"fx_say\" [] :void)
 (ffi/defcfn fx-read \"fx_read\" [] :void :blocking)
 (defn daemon [f] (doto (Thread. f) (.setDaemon true) (.start)))
-(fx-init)
+(fx-init)"
+prelude="$setup
 (daemon (fn [] (fx-work)))
 (Thread/sleep 100)"
 
@@ -88,14 +128,15 @@ verdict() {
     echo "FAIL: $1 — rc=$2 (want $3) out=[$(cat "$d/out.txt")] err=[$(head -3 "$d/err.txt")]" > "$d/fail"
   fi
 }
-# check LABEL WANT-RC WANT-OUT PROGRAM-TAIL
+# check LABEL WANT-RC WANT-OUT PROGRAM-TAIL: WANT-OUT "" is the handler's own line
 check() {
   case_begin
   printf '%s\n%s\n' "$prelude" "$4" > "$d/case.clj"
   (
     rc=0
     run "$jolt" "$d/case.clj" > "$d/out.txt" 2> "$d/err.txt" || rc=$?
-    verdict "$1" "$rc" "$2" "$3"
+    verdict "$1" "$rc" "$2" torn-down
+    [ -z "$3" ] || verdict "$1" "$rc" "$2" "$3"
   ) &
 }
 
@@ -105,23 +146,58 @@ check "the script's own end" 0 ":end" '(println :end)'
 check "an uncaught throw still exits 1" 1 "" '(throw (ex-info "boom" {}))'
 check "shutdown hooks still run" 0 ":hook" \
   '(.addShutdownHook (Runtime/getRuntime) (Thread. (fn [] (println :hook)))) (System/exit 0)'
+check "System/exit on another thread" 5 "" \
+  '(.start (Thread. (fn [] (System/exit 5)))) (Thread/sleep 30000)'
+check "Runtime.halt" 6 "" '(.halt (Runtime/getRuntime) 6)'
+check "a signal's exit" 143 "" \
+  '(.start (ProcessBuilder. ["kill" (str (.pid (java.lang.ProcessHandle/current)))])) (Thread/sleep 30000)'
+check "two threads exiting at once" 5 "" \
+  '(dotimes [_ 4] (daemon (fn [] (System/exit 5)))) (System/exit 5)'
 # stdout is a file here, so C stdio is fully buffered: the line is lost unless
 # the exit flushes it
 check "C stdio is flushed" 0 "from-c" '(fx-say) (System/exit 0)'
-check "System/exit on another thread" 5 "" \
-  '(.start (Thread. (fn [] (System/exit 5)))) (Thread/sleep 30000)'
-check "C stdio is flushed by System/exit on another thread" 5 "from-c" \
-  '(fx-say) (.start (Thread. (fn [] (System/exit 5)))) (Thread/sleep 30000)'
-check "C stdio is flushed by Runtime.halt" 6 "from-c" \
-  '(fx-say) (.halt (Runtime/getRuntime) 6)'
-check "C stdio is flushed by a signal's exit" 143 "from-c" \
-  '(fx-say) (.start (ProcessBuilder. ["kill" (str (.pid (java.lang.ProcessHandle/current)))])) (Thread/sleep 30000)'
-# The flush takes each stream's lock, and a thread waiting in fgets has one: the
-# process hung there for as long as the input took.
+
+# Threads that call into the library all the time: each has to finish the call it
+# is in, or the teardown waits for the lock it holds.
+check "threads busy in short calls" 7 "" \
+  '(dotimes [_ 4] (daemon (fn [] (loop [] (fx-step) (recur))))) (Thread/sleep 300) (System/exit 7)'
+check "threads busy in short calls, off the main thread" 5 "" \
+  '(dotimes [_ 4] (daemon (fn [] (loop [] (fx-step) (recur)))))
+   (daemon (fn [] (Thread/sleep 300) (System/exit 5))) (loop [] (fx-step) (recur))'
+check "a thread busy in Clojure" 7 "" '(daemon (fn [] (loop [] (recur)))) (System/exit 7)'
+# A thread stopped with the lock: the hold on it ends, and the teardown gets there.
+# Without the worker, which would be let go too and see the mark.
+with_worker="$prelude"
+prelude="$setup"
+check "a thread asleep with the library's lock" 7 "" \
+  '(daemon (fn [] (fx-hog))) (Thread/sleep 100) (System/exit 7)'
+prelude="$with_worker"
+# A handler that calls back into jolt doesn't wait for the threads that are stopped.
+handler='(fx-atexit (ffi/foreign-callable (fn [] (println (reduce + (range 100000))) (flush)) [] :void))
+  (daemon (fn [] (loop [] (vec (range 100)) (recur))))'
+check "a jolt function as an exit handler" 7 4999950000 "$handler (System/exit 7)"
+check "a jolt function as an exit handler, off the main thread" 5 4999950000 \
+  "$handler (daemon (fn [] (System/exit 5))) (Thread/sleep 30000)"
+# exit() leaves a stream alone that a thread waiting in fgets has the lock of.
 reader='(daemon (fn [] (fx-read))) (Thread/sleep 200) (fx-say)'
 check "a thread waiting on a C stream" 7 "from-c" "$reader (System/exit 7)"
 check "a thread waiting on a C stream, off the main thread" 5 "from-c" \
   "$reader (.start (Thread. (fn [] (System/exit 5)))) (Thread/sleep 30000)"
+
+# A teardown that never finishes can still be interrupted.
+case_begin
+printf '%s\n%s\n' "$prelude" '(fx-stuck) (println (.pid (java.lang.ProcessHandle/current))) (System/exit 0)' > "$d/case.clj"
+(
+  run "$jolt" "$d/case.clj" > "$d/out.txt" 2> "$d/err.txt" &
+  pid=$!
+  i=0
+  while [ ! -s "$d/out.txt" ] && [ $i -lt 100 ]; do i=$((i + 1)); sleep 0.2; done
+  sleep 1
+  kill "$(head -1 "$d/out.txt")" || true
+  rc=0
+  wait "$pid" || rc=$?
+  verdict "SIGTERM during a teardown that hangs" "$rc" 143 ""
+) &
 
 # A reader that has gone away doesn't replace the status: SIGPIPE has its default
 # action back by the time the flush writes.
@@ -160,7 +236,7 @@ built() {
     fi
     rc=0
     run "$d/bin" > "$d/out.txt" 2> "$d/err.txt" || rc=$?
-    verdict "built app ($1)" "$rc" 7 ""
+    verdict "built app ($1)" "$rc" 7 torn-down
   ) &
 }
 built default ""

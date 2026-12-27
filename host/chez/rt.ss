@@ -469,11 +469,11 @@
 ;; The boot thread keeps the normal path, exit handlers and all, including the
 ;; stdout/stderr flush cli-core installs as one. Any other thread flushes those
 ;; same two ports by hand and calls jolt-c-exit. In a built binary that is the
-;; jolt_exe_end every main ends in too (stub/jolt_exe.h): C stdio is flushed and
-;; the C exit handlers are not run. Where a binary has none (script mode,
-;; Windows, a library in a host's process) it is libc's _exit, which flushes
-;; nothing: jolt's own output is Chez's, not stdio's. Skipping the unwind is right
-;; on its own terms too — the JVM does not run finally blocks on System.exit either.
+;; jolt_exe_end every main ends in too (stub/jolt_exe.h): it stops jolt's threads
+;; and calls C's exit(), so a native library's exit handlers run whichever thread
+;; ends the process, as on the JVM. Where a binary has none (script mode, Windows,
+;; a library in a host's process) it is libc's _exit. Skipping the Scheme unwind is
+;; right on its own terms: the JVM does not run finally blocks on System.exit either.
 ;;
 ;; The shutdown hooks and deleteOnExit paths run first on that path too, as the
 ;; JVM runs them for System.exit from any thread: the boot thread's exit reaches

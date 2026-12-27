@@ -39,9 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
   memory the CPU caches. Kernels run at the same speed.
-- C exit handlers, a native library's `atexit` functions, no longer run when a jolt
-  process ends. They free state that a thread still running may be using. C stdio is
-  still flushed, and shutdown hooks run as before.
 
 ### Fixed
 
@@ -53,9 +50,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `riscv64` or `loongarch64` say. It was Chez's machine tag, and LoongArch was taken
   for x86-64, in `os.arch` and everywhere else the runtime asks.
 - A program that ended while another thread was inside OpenSSL could die with SIGSEGV
-  instead of its own status.
-- `System/exit` off the main thread, `Runtime.halt` and a signal's exit flush C stdio.
-  What a native library had written with `printf` was lost there.
+  instead of its own status. jolt's threads are stopped before the C exit handlers run,
+  as the JVM's are. A thread that is busy in a native call has 0.3 s to finish it, so an
+  exit can take that much longer.
+- `System/exit` off the main thread, `Runtime.halt` and a signal's exit run the C exit
+  handlers, a native library's `atexit` functions, and flush C stdio, as the JVM does.
+  The library's cleanup was skipped there, and what it had written with `printf` lost.
+- A garbage collection, which every thread has to stop for, waited for a thread to make
+  up to 1000 more native calls first. With a thread that made 1 ms calls the longest
+  pause was 339 ms, and is 3 ms.
 - `defmulti` puts its docstring and attr-map on the var, so `(:doc (meta #'m))` and
   `doc` answer them. Both were dropped. An unknown option, or a single stray one, is
   refused as on the JVM instead of being ignored.

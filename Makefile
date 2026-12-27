@@ -1149,9 +1149,9 @@ scriptsmoke: testbin
 exitwait: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-wait-smoke.sh
 
-# How a process ends around native code: with the status it asked for while
-# another thread is inside a library whose C exit handler tears its state down
-# (OpenSSL's does) or holds a C stream, and with C stdio flushed on every path.
+# How a process ends around native code: a library's C exit handlers run on every
+# path, as on the JVM, with the status the program asked for, while other threads
+# are inside the library the handler tears down (OpenSSL's does) or hold a C stream.
 exitteardown: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-native-teardown-smoke.sh
 
