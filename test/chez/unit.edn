@@ -5880,7 +5880,7 @@
   {:suite "qualified-pred" :label "qualified-keyword? and qualified-ident? match keywords, symbols, and non-idents"
    :expr "[(mapv qualified-keyword? [:a :ns/a 'a 'ns/a \"a\" nil 1]) (mapv qualified-ident? [:a :ns/a 'a 'ns/a \"a\" nil 1])]"
    :expected "[[false true false false false false false] [false true false true false false false]]"}
-  {:suite "checked-map" :label "createWithCheck detects duplicates across wide keyword maps (bloom path) and mixed-key promotion"
+  {:suite "checked-map" :label "createWithCheck detects duplicates across wide keyword maps and mixed-key promotion"
    :expr "(let [ks (mapv #(keyword (str \"f\" %)) (range 64)) dup-end (object-array (conj (vec (mapcat (fn [k] [k 1]) ks)) :f0 2)) dup-mid (object-array (mapcat (fn [i] [(keyword (str \"f\" (if (= i 33) 5 i))) i]) (range 40))) mixed-early (object-array (into [:a 1 :b 2 3 :c] (mapcat (fn [i] [(keyword (str \"k\" i)) i]) (range 10)))) mixed-late (object-array (into (vec (mapcat (fn [i] [(keyword (str \"k\" i)) i]) (range 9))) [99 :v]))] [(try (clojure.lang.PersistentArrayMap/createWithCheck dup-end) :ok (catch IllegalArgumentException e (ex-message e))) (try (clojure.lang.PersistentArrayMap/createWithCheck dup-mid) :ok (catch IllegalArgumentException e (ex-message e))) (count (clojure.lang.PersistentArrayMap/createWithCheck mixed-early)) (count (clojure.lang.PersistentArrayMap/createWithCheck mixed-late))])"
    :expected "[\"Duplicate key: :f0\" \"Duplicate key: :f5\" 13 10]"}
   {:suite "reify" :label "polymorphic instance? site caches 12+ distinct reify kinds and invalidates on protocol redefinition"
