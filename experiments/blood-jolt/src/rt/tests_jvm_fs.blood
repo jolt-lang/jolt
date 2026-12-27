@@ -1391,3 +1391,84 @@ test "jolt_rt_reg4e_h11_symlink_zip_uri_utf8_and_fis_fos_jar_uri" {
         let _ = jolt.rt.babashka_fs.delete_file(ds)
     }
 }
+
+test "jolt_rt_reg4f_h11_file_uri_validation_and_component_quoting" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        // 1. Reject invalid file URIs in Paths.get, Path.of, and babashka.fs/exists?.
+        let bad_cases: [(str, str)] = [
+            ("file://localhost/x", "URI has an authority component"),
+            ("http://example.com/x", "FileSystemNotFoundException: Provider \"http\" not installed"),
+            ("/abs/x", "Missing scheme"),
+            ("file:x", "URI is not hierarchical"),
+            ("file:///x?q=1", "URI has a query component"),
+            ("file:///x#f", "URI has a fragment component"),
+            ("file://", "URI path component is empty")
+        ]
+        for (raw_uri, expected_msg) in bad_cases {
+            let u = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, raw_uri)]))
+            expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Paths", "get", [u]), expected_msg)
+            expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Path", "of", [u]), expected_msg)
+            expect_err_contains(jolt.rt.babashka_fs.dispatch_fs_jvm(mut vm.heap, mut rt.jvm, "exists?", [u]), expected_msg)
+        }
+
+        // 2. Accept and normalize valid file URIs.
+        let ok_cases: [(str, str)] = [
+            ("file:///data/tmp/a%20b", "/data/tmp/a b"),
+            ("file:/data/tmp/a%20b", "/data/tmp/a b"),
+            ("file:///a/b/", "/a/b"),
+            ("file:///", "/")
+        ]
+        for (raw_uri, expected_path) in ok_cases {
+            let u = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", "create", [jolt.vm.heap.alloc_string(mut vm.heap, raw_uri)]))
+            let p = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Paths", "get", [u]))
+            assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, p, "toString", []))) == expected_path
+            assert (jolt.rt.babashka_fs.jval_to_path_str_jvm(vm.heap, rt.jvm, u).ok() ?? "") == expected_path
+        }
+
+        // 3. 4-arg component constructor quotes literal %20 so getPath preserves it.
+        let u_pct = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+            jolt.vm.heap.alloc_string(mut vm.heap, "file"),
+            jolt.vm.value.JVal.nil(),
+            jolt.vm.heap.alloc_string(mut vm.heap, "/tmp/a%20b"),
+            jolt.vm.value.JVal.nil()
+        ]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_pct, "getRawPath", []))) == "/tmp/a%2520b"
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_pct, "getPath", []))) == "/tmp/a%20b"
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_pct, "toString", []))) == "file:/tmp/a%2520b"
+        let p_pct = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Paths", "get", [u_pct]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, p_pct, "toString", []))) == "/tmp/a%20b"
+
+        // 4. 4-arg component constructor quotes UTF-8, spaces, ?, and # inside path.
+        let u_utf8 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+            jolt.vm.heap.alloc_string(mut vm.heap, "file"),
+            jolt.vm.value.JVal.nil(),
+            jolt.vm.heap.alloc_string(mut vm.heap, "/tmp/café dir/a?b#c"),
+            jolt.vm.value.JVal.nil()
+        ]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_utf8, "getRawPath", []))) == "/tmp/caf%C3%A9%20dir/a%3Fb%23c"
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_utf8, "getPath", []))) == "/tmp/café dir/a?b#c"
+        assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_utf8, "getQuery", [])).is_nil()
+        assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u_utf8, "getFragment", [])).is_nil()
+        let p_utf8 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static(mut vm.heap, mut rt.jvm, rt.classes, "java.nio.file.Paths", "get", [u_utf8]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, p_utf8, "toString", []))) == "/tmp/café dir/a?b#c"
+
+        // 5. 5-arg component constructor splits raw vs decoded accessors for path/query/fragment.
+        let u5 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, "java.net.URI", [
+            jolt.vm.heap.alloc_string(mut vm.heap, "https"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "example.com"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "/a%20b"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "k=1%202"),
+            jolt.vm.heap.alloc_string(mut vm.heap, "sec%201")
+        ]))
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u5, "getRawPath", []))) == "/a%2520b"
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u5, "getPath", []))) == "/a%20b"
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u5, "getRawQuery", []))) == "k=1%25202"
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u5, "getQuery", []))) == "k=1%202"
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u5, "getRawFragment", []))) == "sec%25201"
+        assert expect_str(vm.heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, u5, "getFragment", []))) == "sec%201"
+    }
+}

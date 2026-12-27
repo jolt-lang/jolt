@@ -435,6 +435,49 @@ pub fn decode_pct_uri(s: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
+priv fn eq_ascii_ci_str(s: str, target_lower: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let tb = std.bytes.of_str(target_lower)
+    if sb.len() != tb.len() { return false }
+    let i: u64 = 0
+    while i < tb.len() {
+        let b = sb[i]
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != tb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn file_uri_to_local_path(ud: jolt.rt.jvm_nio_util.UriData) -> Result<str, str> {
+    if is_jar_uri_data(ud) {
+        return .Err("UnsupportedOperationException: jar/ZipFileSystem URI is not supported on host filesystem")
+    }
+    let sch = match ud.scheme {
+        .Some(s) => s
+        .None => return .Err("IllegalArgumentException: Missing scheme")
+    }
+    if !eq_ascii_ci_str(sch, "file") {
+        return .Err("FileSystemNotFoundException: Provider \"$sch\" not installed")
+    }
+    if ud.opaque {
+        return .Err("IllegalArgumentException: URI is not hierarchical")
+    }
+    if ud.authority.is_some() {
+        return .Err("IllegalArgumentException: URI has an authority component")
+    }
+    if ud.query.is_some() {
+        return .Err("IllegalArgumentException: URI has a query component")
+    }
+    if ud.fragment.is_some() {
+        return .Err("IllegalArgumentException: URI has a fragment component")
+    }
+    if ud.path.is_empty() {
+        return .Err("IllegalArgumentException: URI path component is empty")
+    }
+    .Ok(strip_trailing_slashes(decode_pct_uri(ud.path)))
+}
+
 pub fn jval_to_path_str_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<str, str> {
     if v.is_string() {
         return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
@@ -451,10 +494,7 @@ pub fn jval_to_path_str_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util
             return .Ok(store.paths[u].clone())
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_URI && u < store.uris.len() {
-            if is_jar_uri_data(store.uris[u]) {
-                return .Err("UnsupportedOperationException: jar/ZipFileSystem URI is not supported on host filesystem")
-            }
-            return .Ok(decode_pct_uri(store.uris[u].path))
+            return file_uri_to_local_path(store.uris[u])
         }
     }
     .Err("IllegalArgumentException: expected path string")

@@ -1353,15 +1353,8 @@ pub fn dispatch_paths_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm
         if args.len() == 1 {
             if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, p)) {
                 if k == jolt.rt.jvm_nio_util.JVM_KIND_URI && p.to_u64() < store.uris.len() {
-                    if is_jar_uri(heap, store, args[0]) {
-                        return .Err("UnsupportedOperationException: jar URI is not supported for default Path construction")
-                    }
-                    let u = p.to_u64()
-                    if store.uris[u].scheme is .Some(sch) {
-                        if eq_ascii_ci(sch, "file") {
-                            return .Ok(path_alloc(mut heap, mut store, jolt.rt.babashka_fs.decode_pct_uri(store.uris[u].path)))
-                        }
-                    }
+                    let local_p = jolt.rt.babashka_fs.file_uri_to_local_path(store.uris[p.to_u64()])?
+                    return .Ok(path_alloc(mut heap, mut store, local_p))
                 }
             }
         }
@@ -2595,17 +2588,42 @@ pub fn uri_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmS
         return uri_from_str(mut heap, mut store, s)
     }
     if args.len() == 3 {
-        let sch = arg_str(heap, store, args[0])?
-        let ssp = arg_str(heap, store, args[1])?
-        let frag = if args[2].is_nil() { "" } else { "#${arg_str(heap, store, args[2])?}" }
-        return uri_from_str(mut heap, mut store, "$sch:$ssp$frag")
-    }
-    if args.len() >= 4 {
         let sch = if args[0].is_nil() { "" } else { "${arg_str(heap, store, args[0])?}:" }
-        let host = if args[1].is_nil() { "" } else { "//${arg_str(heap, store, args[1])?}" }
-        let path = if args[2].is_nil() { "" } else { arg_str(heap, store, args[2])? }
-        let frag = if args[args.len() - 1].is_nil() { "" } else { "#${arg_str(heap, store, args[args.len() - 1])?}" }
+        let ssp = if args[1].is_nil() { "" } else { encode_pct_uri_query_frag(arg_str(heap, store, args[1])?) }
+        let frag = if args[2].is_nil() { "" } else { "#${encode_pct_uri_query_frag(arg_str(heap, store, args[2])?)}" }
+        return uri_from_str(mut heap, mut store, "$sch$ssp$frag")
+    }
+    if args.len() == 4 {
+        let sch = if args[0].is_nil() { "" } else { "${arg_str(heap, store, args[0])?}:" }
+        let host = if args[1].is_nil() { "" } else { "//${encode_pct_uri_authority(arg_str(heap, store, args[1])?, false)}" }
+        let path = if args[2].is_nil() { "" } else { encode_pct_uri_path(arg_str(heap, store, args[2])?, false) }
+        let frag = if args[3].is_nil() { "" } else { "#${encode_pct_uri_query_frag(arg_str(heap, store, args[3])?)}" }
         return uri_from_str(mut heap, mut store, "$sch$host$path$frag")
+    }
+    if args.len() == 5 {
+        let sch = if args[0].is_nil() { "" } else { "${arg_str(heap, store, args[0])?}:" }
+        let auth = if args[1].is_nil() { "" } else { "//${encode_pct_uri_authority(arg_str(heap, store, args[1])?, true)}" }
+        let path = if args[2].is_nil() { "" } else { encode_pct_uri_path(arg_str(heap, store, args[2])?, false) }
+        let query = if args[3].is_nil() { "" } else { "?${encode_pct_uri_query_frag(arg_str(heap, store, args[3])?)}" }
+        let frag = if args[4].is_nil() { "" } else { "#${encode_pct_uri_query_frag(arg_str(heap, store, args[4])?)}" }
+        return uri_from_str(mut heap, mut store, "$sch$auth$path$query$frag")
+    }
+    if args.len() == 7 {
+        let sch = if args[0].is_nil() { "" } else { "${arg_str(heap, store, args[0])?}:" }
+        let port_n = if args[3].is_nil() { -1i64 } else { arg_i64(heap, args[3])? }
+        let has_auth = !args[1].is_nil() || !args[2].is_nil() || port_n >= 0
+        let auth = if has_auth {
+            let ui = if args[1].is_nil() { "" } else { "${encode_pct_uri_authority(arg_str(heap, store, args[1])?, false)}@" }
+            let h = if args[2].is_nil() { "" } else { encode_pct_uri_authority(arg_str(heap, store, args[2])?, false) }
+            let pt = if port_n >= 0 { ":$port_n" } else { "" }
+            "//$ui$h$pt"
+        } else {
+            ""
+        }
+        let path = if args[4].is_nil() { "" } else { encode_pct_uri_path(arg_str(heap, store, args[4])?, false) }
+        let query = if args[5].is_nil() { "" } else { "?${encode_pct_uri_query_frag(arg_str(heap, store, args[5])?)}" }
+        let frag = if args[6].is_nil() { "" } else { "#${encode_pct_uri_query_frag(arg_str(heap, store, args[6])?)}" }
+        return uri_from_str(mut heap, mut store, "$sch$auth$path$query$frag")
     }
     .Err("ArityException: unsupported URI constructor")
 }
@@ -2647,14 +2665,19 @@ pub fn dispatch_uri_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
     if (method == "toString" || method == "toASCIIString") && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.raw)) }
     if method == "getScheme" && args.is_empty() { return .Ok(match d.scheme { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
     if (method == "getHost") && args.is_empty() { return .Ok(match d.host { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
-    if (method == "getAuthority" || method == "getRawAuthority") && args.is_empty() { return .Ok(match d.authority { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
-    if (method == "getUserInfo" || method == "getRawUserInfo") && args.is_empty() { return .Ok(match d.user_info { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
+    if method == "getRawAuthority" && args.is_empty() { return .Ok(match d.authority { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
+    if method == "getAuthority" && args.is_empty() { return .Ok(match d.authority { .Some(s) => jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.decode_pct_uri(s)), .None => jolt.vm.value.JVal.nil() }) }
+    if method == "getRawUserInfo" && args.is_empty() { return .Ok(match d.user_info { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
+    if method == "getUserInfo" && args.is_empty() { return .Ok(match d.user_info { .Some(s) => jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.decode_pct_uri(s)), .None => jolt.vm.value.JVal.nil() }) }
     if method == "getPort" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(d.port.to_i64())) }
     if method == "getRawPath" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.path)) }
     if method == "getPath" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.decode_pct_uri(d.path))) }
-    if (method == "getQuery" || method == "getRawQuery") && args.is_empty() { return .Ok(match d.query { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
-    if (method == "getFragment" || method == "getRawFragment") && args.is_empty() { return .Ok(match d.fragment { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
-    if (method == "getSchemeSpecificPart" || method == "getRawSchemeSpecificPart") && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.ssp)) }
+    if method == "getRawQuery" && args.is_empty() { return .Ok(match d.query { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
+    if method == "getQuery" && args.is_empty() { return .Ok(match d.query { .Some(s) => jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.decode_pct_uri(s)), .None => jolt.vm.value.JVal.nil() }) }
+    if method == "getRawFragment" && args.is_empty() { return .Ok(match d.fragment { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
+    if method == "getFragment" && args.is_empty() { return .Ok(match d.fragment { .Some(s) => jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.decode_pct_uri(s)), .None => jolt.vm.value.JVal.nil() }) }
+    if method == "getRawSchemeSpecificPart" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.ssp)) }
+    if method == "getSchemeSpecificPart" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.decode_pct_uri(d.ssp))) }
     if method == "isOpaque" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(d.opaque)) }
     if method == "isAbsolute" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(d.scheme.is_some())) }
     if method == "normalize" && args.is_empty() {
@@ -3744,6 +3767,60 @@ priv fn encode_pct_uri_path(s: str, escape_bang: bool) -> str {
             || b == ',' || b == ';' || b == '\''
             || b == '(' || b == ')' || b == '*'
             || (!escape_bang && b == '!')
+        if is_safe && b < 128u8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            let hi = hex[((b >> 4u8) & 0x0fu8).to_u64()] & 127u8
+            let lo = hex[(b & 0x0fu8).to_u64()] & 127u8
+            std.text.push_byte(mut out, '%')
+            std.text.push_byte(mut out, hi)
+            std.text.push_byte(mut out, lo)
+        }
+    }
+    move out
+}
+
+priv fn encode_pct_uri_query_frag(s: str) -> str {
+    let hex = std.bytes.of_str("0123456789ABCDEF")
+    let bs = std.bytes.of_str(s)
+    let out = ""
+    for b in bs {
+        let is_safe = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~'
+            || b == '/' || b == ':' || b == '@'
+            || b == '&' || b == '=' || b == '+' || b == '$'
+            || b == ',' || b == ';' || b == '\''
+            || b == '(' || b == ')' || b == '*'
+            || b == '!' || b == '?'
+        if is_safe && b < 128u8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            let hi = hex[((b >> 4u8) & 0x0fu8).to_u64()] & 127u8
+            let lo = hex[(b & 0x0fu8).to_u64()] & 127u8
+            std.text.push_byte(mut out, '%')
+            std.text.push_byte(mut out, hi)
+            std.text.push_byte(mut out, lo)
+        }
+    }
+    move out
+}
+
+priv fn encode_pct_uri_authority(s: str, allow_at: bool) -> str {
+    let hex = std.bytes.of_str("0123456789ABCDEF")
+    let bs = std.bytes.of_str(s)
+    let out = ""
+    for b in bs {
+        let is_safe = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~'
+            || b == ':' || b == '&' || b == '=' || b == '+' || b == '$'
+            || b == ',' || b == ';' || b == '\''
+            || b == '(' || b == ')' || b == '*'
+            || b == '!'
+            || (allow_at && b == '@')
         if is_safe && b < 128u8 {
             std.text.push_byte(mut out, b)
         } else {
