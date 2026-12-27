@@ -221,7 +221,7 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.pool.destroy()
 }
 
-/// Return the backing `chunk_id` for `proto` if compiled in `engine`.
+/// Return the backing active `chunk_id` for `proto` if compiled and valid in `engine` (L-06).
 pub fn compiled_chunk_id(engine: JitEngine, proto: jolt.vm.bytecode.FnProto) -> Option<u64> {
     if proto.jit_entry == 0 {
         return .None
@@ -229,7 +229,12 @@ pub fn compiled_chunk_id(engine: JitEngine, proto: jolt.vm.bytecode.FnProto) -> 
     let .Some(cp) = engine.compiled.get_view(proto.jit_entry) else {
         return .None
     }
-    if cp.invalidated {
+    if cp.invalidated
+        || !engine.pool.is_chunk_active(cp.chunk_id)
+        || cp.proto_id != proto.id
+        || cp.entry_addr != proto.jit_entry
+        || cp.proto_fingerprint != fn_proto_fingerprint(proto)
+    {
         return .None
     }
     .Some(cp.chunk_id)
@@ -675,35 +680,29 @@ priv fn fiber_can_enter_jit(vm: jolt.vm.eval.Vm, slot: u32) -> bool {
     true
 }
 
-priv fn save_ready_queue(mut vm: jolt.vm.eval.Vm) {
-    let saved_q: Vec<u32> = []
-    for i in vm.ready_head..vm.ready_queue.len() {
-        saved_q.push(vm.ready_queue[i])
+priv fn prepend_ready_fiber(mut vm: jolt.vm.eval.Vm, cur: u32) {
+    let cu = cur.to_u64()
+    let remaining = if vm.ready_head < vm.ready_queue.len() {
+        vm.ready_queue.len() - vm.ready_head
+    } else {
+        0
     }
-    vm.ready_queue.clear()
-    vm.ready_head = 0
-    vm.saved_ready_queues.push(move saved_q)
-}
-
-priv fn restore_ready_queue(mut vm: jolt.vm.eval.Vm) {
-    if vm.saved_ready_queues.is_empty() {
-        return
+    let next: Vec<u32> = Vec.with_capacity(remaining + 1)
+    if cu < vm.fibers.len() && vm.fibers[cu].alive {
+        vm.fibers[cu].state = .Ready
+        next.push(cur)
     }
-    let last = vm.saved_ready_queues.len() - 1
-    let restored = std.mem.take(mut vm.saved_ready_queues[last])
-    vm.saved_ready_queues.truncate(last)
-    for i in 0..restored.len() {
-        let s = restored[i]
-        let su = s.to_u64()
-        if su < vm.fibers.len() && vm.fibers[su].alive && (vm.fibers[su].state is .Ready) {
-            jolt.vm.fiber.enqueue_ready(mut vm, s)
+    if vm.ready_head < vm.ready_queue.len() {
+        for i in vm.ready_head..vm.ready_queue.len() {
+            next.push(vm.ready_queue[i])
         }
     }
+    vm.ready_queue = move next
+    vm.ready_head = 0
 }
 
-priv fn run_tier0_single_fiber(mut vm: jolt.vm.eval.Vm, cur: u32) {
-    save_ready_queue(mut vm)
-    jolt.vm.fiber.enqueue_ready(mut vm, cur)
+priv fn run_tier0_cooperative(mut vm: jolt.vm.eval.Vm, cur: u32) {
+    prepend_ready_fiber(mut vm, cur)
     if vm.external_gc_driver {
         // Never invoke `safepoint_poll` when an external GC driver owns collection (H-04).
         jolt.vm.eval.run_scheduler_with_gc(mut vm) { mut vm2, is_gc, hid, _args =>
@@ -721,16 +720,14 @@ priv fn run_tier0_single_fiber(mut vm: jolt.vm.eval.Vm, cur: u32) {
     } else {
         jolt.vm.eval.run_scheduler(mut vm)
     }
-    restore_ready_queue(mut vm)
 }
 
-priv fn run_tier0_single_fiber_with_gc(
+priv fn run_tier0_cooperative_with_gc(
     mut vm: jolt.vm.eval.Vm,
     cur: u32,
     gc_driver: (mut jolt.vm.eval.Vm) -> ()
 ) {
-    save_ready_queue(mut vm)
-    jolt.vm.fiber.enqueue_ready(mut vm, cur)
+    prepend_ready_fiber(mut vm, cur)
     jolt.vm.eval.run_scheduler_with_gc(mut vm) { mut vm2, is_gc, hid, _args =>
         if is_gc {
             gc_driver(mut vm2)
@@ -744,7 +741,6 @@ priv fn run_tier0_single_fiber_with_gc(
             ))
         }
     }
-    restore_ready_queue(mut vm)
 }
 
 pub fn jit_run_to_completion(
@@ -762,9 +758,6 @@ pub fn jit_run_to_completion(
             jolt.vm.value.JVal.nil()
         ))
     }
-    if !engine.enabled {
-        return jolt.vm.eval.exec_proto(mut vm, proto_id, args)
-    }
     let pu = proto_id.to_u64()
     if pu >= vm.protos.len() {
         return .Err(jolt.vm.eval.make_throwable(
@@ -775,7 +768,9 @@ pub fn jit_run_to_completion(
         ))
     }
 
-    let _ = jit_compile_proto(mut engine, mut vm.protos[pu])
+    if engine.enabled {
+        let _ = jit_compile_proto(mut engine, mut vm.protos[pu])
+    }
 
     // H-07: root args AND temporary fiber handle until after result/error extraction.
     let saved = jolt.vm.heap.root_mark(vm.heap)
@@ -866,12 +861,12 @@ pub fn jit_run_to_completion(
                 }
                 .Bailed { .. } | .NotCompiled | .Disabled => {
                     vm.cur_fiber_slot = jolt.vm.value.NO_ID
-                    run_tier0_single_fiber(mut vm, cur)
+                    run_tier0_cooperative(mut vm, cur)
                 }
             }
         } else {
             vm.cur_fiber_slot = jolt.vm.value.NO_ID
-            run_tier0_single_fiber(mut vm, cur)
+            run_tier0_cooperative(mut vm, cur)
         }
         cur_opt = jolt.vm.fiber.pop_ready(mut vm)
     }
@@ -1015,12 +1010,12 @@ pub fn jit_run_to_completion_with_gc(
                 }
                 .Bailed { .. } | .NotCompiled | .Disabled => {
                     vm.cur_fiber_slot = jolt.vm.value.NO_ID
-                    run_tier0_single_fiber_with_gc(mut vm, cur, gc_driver)
+                    run_tier0_cooperative_with_gc(mut vm, cur, gc_driver)
                 }
             }
         } else {
             vm.cur_fiber_slot = jolt.vm.value.NO_ID
-            run_tier0_single_fiber_with_gc(mut vm, cur, gc_driver)
+            run_tier0_cooperative_with_gc(mut vm, cur, gc_driver)
         }
         cur_opt = jolt.vm.fiber.pop_ready(mut vm)
     }

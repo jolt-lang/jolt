@@ -1393,8 +1393,20 @@ test "jolt_jit_reg_h03_two_fiber_preemption_yields" {
             ], [])
             let wait_pid = jolt.vm.eval.register_proto(mut vm, wait_p).ok() ?? 0u32
 
-            // Fiber B: sets stop_var root = 42 via OP_DEF_VAR and returns 42.
-            let sig_p = make_proto("signal_stop", 0u16, 1u16, [
+            // Fiber B: runs a short JIT loop (> preempt_quantum) so both fibers interleave via
+            // JIT preemption + OSR, then sets stop_var root = 42 via OP_DEF_VAR and returns 42.
+            // 0: r0 = 0
+            // 1: r1 = 20
+            // 2: r0 = r0 + 1  (LoopHeader / OSR PC)
+            // 3: if r0 < r1 goto 2 (rel = 2 - 4 = -2)
+            // 4: r0 = 42
+            // 5: OP_DEF_VAR r0, stop_var
+            // 6: return r0
+            let sig_p = make_proto("signal_stop", 0u16, 2u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 0i16),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 20i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 0u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 0u8, 1u8, (-2i8).to_u8()),
                 jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 42i16),
                 jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_DEF_VAR, 0u8, stop_var.to_u16()),
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
@@ -1407,6 +1419,7 @@ test "jolt_jit_reg_h03_two_fiber_preemption_yields" {
 
             let engine = jolt.jit.runtime.JitEngine.new()
             defer { engine.destroy() }
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm.protos[sig_pid.to_u64()])
 
             let res = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm, wait_pid, [])
             assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 42
@@ -2378,6 +2391,290 @@ test "jolt_jit_tier1_x64_div_mod_encodings" {
         assert contains_bytes(cx_w.code, cqo_idiv_seq)
         if op == jolt.vm.bytecode.OP_MOD {
             assert contains_bytes(cx_w.code, mod_seq)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Codex Review #3b Regression Tests (H-02a, H-03a, H-04a, L-06)
+// ---------------------------------------------------------------------------
+
+priv fn build_large_block_nil_branch_proto(name: str, block_len: u64, jump_op: u8) -> jolt.vm.bytecode.FnProto {
+    let code: Vec<u32> = Vec.with_capacity(block_len + 4)
+    for _ in 0..(block_len - 1) {
+        code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8))
+    }
+    code.push(jolt.vm.bytecode.enc_asbx(jump_op, 0u8, 2i16))
+    code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 111i16))
+    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8))
+    code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 222i16))
+    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8))
+    make_proto(name, 1u16, 2u16, move code, [])
+}
+
+test "jolt_jit_reg_h02a_arm64_large_block_nil_branches" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm0 = jolt.vm.eval.Vm.new()
+            let vm1 = jolt.vm.eval.Vm.new()
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            let blocks: Vec<u64> = [4095u64, 4096u64]
+            let ops: Vec<u8> = [jolt.vm.bytecode.OP_JUMP_IF_NIL, jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL]
+            for bi in 0..blocks.len() {
+                let block_len = blocks[bi]
+                for oi in 0..ops.len() {
+                    let jump_op = ops[oi]
+                    let is_nil_jump = jump_op == jolt.vm.bytecode.OP_JUMP_IF_NIL
+                    let p0 = build_large_block_nil_branch_proto("h02a_nil_br", block_len, jump_op)
+                    let p1 = build_large_block_nil_branch_proto("h02a_nil_br", block_len, jump_op)
+                    let .Ok(plan) = jolt.jit.plan.build_plan(p1) else {
+                        assert false
+                        return
+                    }
+                    assert plan.block_exit_len[block_len - 1] == block_len.to_u32()
+
+                    let pid0 = jolt.vm.eval.register_proto(mut vm0, move p0).ok() ?? 0u32
+                    let pid1 = jolt.vm.eval.register_proto(mut vm1, move p1).ok() ?? 0u32
+
+                    let inputs: Vec<jolt.vm.value.JVal> = [
+                        jolt.vm.value.JVal.nil(),
+                        jolt.vm.value.JVal.fixnum(42),
+                        jolt.vm.value.JVal.from_inline_f64_bits(block_len)
+                    ]
+                    let expects: Vec<i64> = if is_nil_jump {
+                        [222, 111, 111]
+                    } else {
+                        [111, 222, 222]
+                    }
+
+                    for ii in 0..inputs.len() {
+                        let s0_before = vm0.step_count
+                        let s1_before = vm1.step_count
+                        let r0 = jolt.vm.eval.exec_proto(mut vm0, pid0, [inputs[ii]])
+                        let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm1, pid1, [inputs[ii]])
+                        assert_result_eq(vm0, r0, vm1, r1)
+                        assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == expects[ii]
+                        assert vm1.step_count - s1_before == vm0.step_count - s0_before
+                        assert vm1.step_count - s1_before == block_len + 2
+                    }
+                }
+            }
+            assert engine.stats.bailouts == 0
+        }
+    }
+}
+
+test "jolt_jit_reg_h03a_tier0_fallback_cooperative_no_starvation" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            // Subcase 1: jit_run_to_completion + explicit HFN_FIBER_YIELD bailout.
+            let vm = jolt.vm.eval.Vm.new()
+            vm.preempt_quantum = 16
+            let flag_var = jolt.vm.var_ns.intern_var(mut vm.env, "user", "h03a_flag")
+            jolt.vm.var_ns.set_var_root(mut vm.env, flag_var, jolt.vm.value.JVal.fixnum(0))
+
+            // 0: r1 = 0
+            // 1: r0 = @flag_var
+            // 2: if r0 == r1 goto 4
+            // 3: return r0
+            // 4: r2 = fiber-yield()   (BailoutBoundary -> Tier 0 yields to ready peer)
+            // 5: goto 1 (rel = 1 - 6 = -5)
+            let wait_yield_p = make_proto("h03a_wait_yield", 0u16, 3u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 0u8, flag_var.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 0u8, 1u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 2u8, jolt.vm.fiber.HFN_FIBER_YIELD.to_u8(), 0u8),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, -5i16)
+            ], [])
+            let sig_p = make_proto("h03a_sig_yield", 0u16, 1u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 77i16),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_DEF_VAR, 0u8, flag_var.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            let wait_pid = jolt.vm.eval.register_proto(mut vm, wait_yield_p).ok() ?? 0u32
+            let sig_pid = jolt.vm.eval.register_proto(mut vm, sig_p).ok() ?? 0u32
+
+            let slot_b = setup_manual_frame(mut vm, sig_pid, [])
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            jolt.vm.fiber.enqueue_ready(mut vm, slot_b)
+
+            let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm, wait_pid, [])
+            assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 77
+            assert vm.fibers[slot_b.to_u64()].state is .Done
+            assert vm.fibers[slot_b.to_u64()].result.as_fixnum() == 77
+            assert engine.stats.bailouts >= 1
+            assert vm.saved_ready_queues.is_empty()
+
+            // Subcase 2: jit_run_to_completion_with_gc + OP_DEF_VAR bailout into quantum-preempted Tier 0 spin loop.
+            let vm2 = jolt.vm.eval.Vm.new()
+            vm2.preempt_quantum = 16
+            vm2.heap.next_gc_threshold = 1
+            let flag_var2 = jolt.vm.var_ns.intern_var(mut vm2.env, "user", "h03a_flag2")
+            let bail_var2 = jolt.vm.var_ns.intern_var(mut vm2.env, "user", "h03a_bail2")
+            jolt.vm.var_ns.set_var_root(mut vm2.env, flag_var2, jolt.vm.value.JVal.fixnum(0))
+            jolt.vm.var_ns.set_var_root(mut vm2.env, bail_var2, jolt.vm.value.JVal.fixnum(0))
+
+            // 0: r2 = 1
+            // 1: OP_DEF_VAR r2, bail_var2   (bails to Tier 0)
+            // 2: r1 = 0
+            // 3: r0 = @flag_var2
+            // 4: if r0 == r1 goto 6
+            // 5: return r0
+            // 6: goto 3 (rel = 3 - 7 = -4; yields via preemption quantum)
+            let wait_spin_p = make_proto("h03a_wait_spin", 0u16, 3u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 1i16),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_DEF_VAR, 2u8, bail_var2.to_u16()),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 0u8, flag_var2.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 0u8, 1u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, -4i16)
+            ], [])
+            let sig_p2 = make_proto("h03a_sig_spin", 0u16, 1u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 99i16),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_DEF_VAR, 0u8, flag_var2.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            let wait_pid2 = jolt.vm.eval.register_proto(mut vm2, wait_spin_p).ok() ?? 0u32
+            let sig_pid2 = jolt.vm.eval.register_proto(mut vm2, sig_p2).ok() ?? 0u32
+
+            let slot_b2 = setup_manual_frame(mut vm2, sig_pid2, [])
+            vm2.cur_fiber_slot = jolt.vm.value.NO_ID
+            jolt.vm.fiber.enqueue_ready(mut vm2, slot_b2)
+
+            let driver_calls: u64 = 0
+            let r2 = jolt.jit.runtime.jit_run_to_completion_with_gc(
+                mut engine,
+                mut vm2,
+                wait_pid2,
+                []
+            ) { mut vmg =>
+                driver_calls += 1
+                let _ = jolt.vm.eval.collect_vm_gc(mut vmg)
+            }
+            assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 99
+            assert vm2.fibers[slot_b2.to_u64()].state is .Done
+            assert vm2.fibers[slot_b2.to_u64()].result.as_fixnum() == 99
+            assert driver_calls >= 1
+            assert engine.stats.bailouts >= 2
+            assert vm2.saved_ready_queues.is_empty()
+        }
+    }
+}
+
+test "jolt_jit_reg_h04a_disabled_jit_respects_external_gc_driver" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let vm = jolt.vm.eval.Vm.new()
+            vm.preempt_quantum = 16
+            let pid = jolt.vm.eval.register_proto(mut vm, build_backedge_loop_proto()).ok() ?? 0u32
+
+            let engine = jolt.jit.runtime.JitEngine.disabled()
+            defer { engine.destroy() }
+            assert !engine.enabled
+
+            let ext_str = jolt.vm.heap.alloc_string(mut vm.heap, "h04a-disabled-jit-ext-root")
+            let ext_sid = ext_str.as_string_id().to_u64()
+            vm.heap.next_gc_threshold = 1
+            vm.gc_inhibit = 0u32
+            vm.external_gc_driver = true
+            assert jolt.vm.heap.should_gc(vm.heap)
+            let gc_before = vm.heap.gc_collections
+
+            let r1 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm, pid, [jolt.vm.value.JVal.fixnum(101)])
+            assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 5050
+            assert vm.heap.gc_collections == gc_before
+            assert vm.heap.intern.strings.entries[ext_sid].alive
+            assert vm.external_gc_driver
+            assert engine.stats.compiled == 0
+            assert engine.stats.entries == 0
+
+            // Sanity check: with external_gc_driver = false, disabled JIT collects normally.
+            vm.external_gc_driver = false
+            let r2 = jolt.jit.runtime.jit_run_to_completion(mut engine, mut vm, pid, [jolt.vm.value.JVal.fixnum(101)])
+            assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 5050
+            assert vm.heap.gc_collections > gc_before
+        }
+    }
+}
+
+test "jolt_jit_reg_l06_compiled_chunk_id_validates_identity_and_liveness" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !target.is_supported() {
+                return
+            }
+            let vm_a = jolt.vm.eval.Vm.new()
+            let vm_b = jolt.vm.eval.Vm.new()
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+
+            let pid_a1 = jolt.vm.eval.register_proto(mut vm_a, make_simple_add_proto("l06_a1", 10i16)).ok() ?? 0u32
+            let pid_a2 = jolt.vm.eval.register_proto(mut vm_a, make_simple_add_proto("l06_a2", 10i16)).ok() ?? 0u32
+            let pid_b1 = jolt.vm.eval.register_proto(mut vm_b, make_simple_add_proto("l06_b1", 99i16)).ok() ?? 0u32
+            assert pid_a1 == pid_b1
+            assert pid_a1 != pid_a2
+
+            let pa1 = pid_a1.to_u64()
+            let pa2 = pid_a2.to_u64()
+            let pb1 = pid_b1.to_u64()
+
+            // Uncompiled proto returns .None.
+            assert jolt.jit.runtime.compiled_chunk_id(engine, vm_a.protos[pa1]).is_none()
+
+            assert jolt.jit.runtime.jit_compile_proto(mut engine, mut vm_a.protos[pa1])
+            let entry_a = vm_a.protos[pa1].jit_entry
+            assert entry_a != 0
+
+            // 1. Valid compiled proto returns .Some(cid1) with cid1 > 0.
+            let .Some(cid1) = jolt.jit.runtime.compiled_chunk_id(engine, vm_a.protos[pa1]) else {
+                assert false
+                return
+            }
+            assert cid1 > 0
+
+            // 2. Foreign proto with same proto_id, different fingerprint, forged jit_entry returns .None.
+            vm_b.protos[pb1].jit_entry = entry_a
+            assert jolt.jit.runtime.compiled_chunk_id(engine, vm_b.protos[pb1]).is_none()
+            vm_b.protos[pb1].jit_entry = 0
+
+            // 3. Different proto_id with identical bytecode and forged jit_entry returns .None.
+            vm_a.protos[pa2].jit_entry = entry_a
+            assert jolt.jit.runtime.compiled_chunk_id(engine, vm_a.protos[pa2]).is_none()
+            vm_a.protos[pa2].jit_entry = 0
+
+            // 4. Mutated bytecode on matching proto_id and jit_entry returns .None; restoring returns .Some(cid1).
+            let orig_w0 = vm_a.protos[pa1].code[0]
+            vm_a.protos[pa1].code[0] = jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 77i16)
+            assert jolt.jit.runtime.compiled_chunk_id(engine, vm_a.protos[pa1]).is_none()
+            vm_a.protos[pa1].code[0] = orig_w0
+            assert jolt.jit.runtime.compiled_chunk_id(engine, vm_a.protos[pa1]) == .Some(cid1)
+
+            // 5. Direct pool retirement leaves engine.compiled entry & proto.jit_entry intact, yet lookup returns .None.
+            assert engine.pool.retire_chunk_by_id(cid1, 1u64)
+            assert engine.compiled.contains(entry_a)
+            assert vm_a.protos[pa1].jit_entry == entry_a
+            assert jolt.jit.runtime.compiled_chunk_id(engine, vm_a.protos[pa1]).is_none()
+
+            // 6. Reclaim clears jit_entry and lookup remains .None.
+            assert jolt.jit.runtime.reclaim_retired(mut engine, mut vm_a, 1u64) == 1
+            assert vm_a.protos[pa1].jit_entry == 0
+            assert jolt.jit.runtime.compiled_chunk_id(engine, vm_a.protos[pa1]).is_none()
         }
     }
 }

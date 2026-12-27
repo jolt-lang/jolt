@@ -872,13 +872,14 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> Result<CompiledArm64, str> {
             .JumpIfNil { cond, target_pc, is_backedge } => {
                 let target_lbl = insn_labels[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
                 emit_load_reg(mut a, jolt.jit.arm64_asm.X1, cond, jolt.jit.arm64_asm.X15)
-                a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.host.JVAL_NIL)
                 if !is_backedge {
                     emit_sub_steps(mut a, exit_len)
+                    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.host.JVAL_NIL)
                     a.cmp_reg(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X9)
                     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, target_lbl)
                 } else {
                     let fall = a.new_label()
+                    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.host.JVAL_NIL)
                     a.cmp_reg(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X9)
                     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, fall)
                     emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true, exit_len)
@@ -889,13 +890,14 @@ pub fn compile_plan(plan: jolt.jit.plan.JitPlan) -> Result<CompiledArm64, str> {
             .JumpIfNotNil { cond, target_pc, is_backedge } => {
                 let target_lbl = insn_labels[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
                 emit_load_reg(mut a, jolt.jit.arm64_asm.X1, cond, jolt.jit.arm64_asm.X15)
-                a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.host.JVAL_NIL)
                 if !is_backedge {
                     emit_sub_steps(mut a, exit_len)
+                    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.host.JVAL_NIL)
                     a.cmp_reg(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X9)
                     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, target_lbl)
                 } else {
                     let fall = a.new_label()
+                    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.host.JVAL_NIL)
                     a.cmp_reg(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X9)
                     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, fall)
                     emit_jump_target(mut a, mut stubs, target_pc, target_lbl, true, exit_len)
