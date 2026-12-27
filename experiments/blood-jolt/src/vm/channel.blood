@@ -195,20 +195,50 @@ priv fn make_alts_pair(mut heap: jolt.vm.heap.Heap, val: jolt.vm.value.JVal, cha
     jolt.vm.ops.vec_from_slice(mut heap, [val, chan_val])
 }
 
+pub fn is_waiter_live(fibers: [jolt.vm.stack.Fiber], w: ChanWaiter) -> bool {
+    let su = w.fiber_slot.to_u64()
+    su < fibers.len()
+        && fibers[su].alive
+        && fibers[su].id == w.fiber_id
+        && fibers[su].wait_gen == w.wait_gen
+        && !fibers[su].wait_claimed
+        && (fibers[su].state is .Parked)
+}
+
+pub fn purge_stale_takers(mut ch: Channel, fibers: [jolt.vm.stack.Fiber]) {
+    while ch.takes_head < ch.takes.len() {
+        let w = ch.takes[ch.takes_head]
+        if is_waiter_live(fibers, w) {
+            break
+        }
+        ch.takes[ch.takes_head].val = jolt.vm.value.JVal.nil()
+        ch.takes[ch.takes_head].alts_chan_val = jolt.vm.value.JVal.nil()
+        ch.takes_head += 1
+    }
+    compact_takes_if_needed(mut ch)
+}
+
+pub fn purge_stale_putters(mut ch: Channel, fibers: [jolt.vm.stack.Fiber]) {
+    while ch.puts_head < ch.puts.len() {
+        let w = ch.puts[ch.puts_head]
+        if is_waiter_live(fibers, w) {
+            break
+        }
+        ch.puts[ch.puts_head].val = jolt.vm.value.JVal.nil()
+        ch.puts[ch.puts_head].alts_chan_val = jolt.vm.value.JVal.nil()
+        ch.puts_head += 1
+    }
+    compact_puts_if_needed(mut ch)
+}
+
 priv fn pop_live_taker(mut ch: Channel, mut fibers: Vec<jolt.vm.stack.Fiber>) -> Option<ChanWaiter> {
     while ch.takes_head < ch.takes.len() {
         let w = ch.takes[ch.takes_head]
         ch.takes[ch.takes_head].val = jolt.vm.value.JVal.nil()
         ch.takes[ch.takes_head].alts_chan_val = jolt.vm.value.JVal.nil()
         ch.takes_head += 1
-        let su = w.fiber_slot.to_u64()
-        if su < fibers.len()
-            && fibers[su].alive
-            && fibers[su].id == w.fiber_id
-            && fibers[su].wait_gen == w.wait_gen
-            && !fibers[su].wait_claimed
-            && (fibers[su].state is .Parked)
-        {
+        if is_waiter_live(fibers, w) {
+            let su = w.fiber_slot.to_u64()
             fibers[su].wait_claimed = true
             fibers[su].parked_chan_id = jolt.vm.value.NO_ID
             fibers[su].has_deadline = false
@@ -226,14 +256,8 @@ priv fn pop_live_putter(mut ch: Channel, mut fibers: Vec<jolt.vm.stack.Fiber>) -
         ch.puts[ch.puts_head].val = jolt.vm.value.JVal.nil()
         ch.puts[ch.puts_head].alts_chan_val = jolt.vm.value.JVal.nil()
         ch.puts_head += 1
-        let su = w.fiber_slot.to_u64()
-        if su < fibers.len()
-            && fibers[su].alive
-            && fibers[su].id == w.fiber_id
-            && fibers[su].wait_gen == w.wait_gen
-            && !fibers[su].wait_claimed
-            && (fibers[su].state is .Parked)
-        {
+        if is_waiter_live(fibers, w) {
+            let su = w.fiber_slot.to_u64()
             fibers[su].wait_claimed = true
             fibers[su].parked_chan_id = jolt.vm.value.NO_ID
             fibers[su].has_deadline = false
@@ -469,20 +493,26 @@ pub fn alts_try_nonblocking(
         alts_id: 0
         alts_chan_val: jolt.vm.value.JVal.nil()
     }
+    // Validate all ops before performing any nonblocking commit.
     for i in 0..ops.len() {
         let op = ops[i]
         let cu = op.chan_id.to_u64()
         if cu >= channels.len() || !channels[cu].alive {
             return .Err("invalid channel id ${op.chan_id}")
         }
+        if op.is_put && op.val.is_nil() {
+            return .Err("Can't put nil on channel")
+        }
+    }
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let cu = op.chan_id.to_u64()
         if op.is_put {
-            if op.val.is_nil() {
-                return .Err("Can't put nil on channel")
-            }
             if channels[cu].closed {
                 let pair = make_alts_pair(mut heap, jolt.vm.value.JVal.false_val(), op.chan_val)
                 return .Ok(.Some((pair, .None)))
             }
+            purge_stale_takers(mut channels[cu], fibers)
             let can_put = match channels[cu].buf_kind {
                 .Unbuffered => channels[cu].takes_head < channels[cu].takes.len()
                 .Fixed(cap) => buf_len(channels[cu]) < cap.to_u64() || channels[cu].takes_head < channels[cu].takes.len()
@@ -495,6 +525,7 @@ pub fn alts_try_nonblocking(
                 return .Ok(.Some((pair, wake_opt)))
             }
         } else {
+            purge_stale_putters(mut channels[cu], fibers)
             let can_take = buf_len(channels[cu]) > 0
                 || channels[cu].puts_head < channels[cu].puts.len()
                 || channels[cu].closed

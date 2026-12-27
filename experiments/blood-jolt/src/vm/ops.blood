@@ -530,6 +530,9 @@ priv fn exact_as_bigdec(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Resul
             let .Some(p) = as_bigint_copy(heap, nv) else { return .Err("invalid Ratio") }
             let .Some(q) = as_bigint_copy(heap, dv) else { return .Err("invalid Ratio") }
             let d = bigint_clone(q)
+            if bigint_is_zero(d) || d.negative {
+                return .Err("invalid Ratio")
+            }
             let c2: u64 = 0
             let c5: u64 = 0
             let two = bigint_from_i64(2)
@@ -555,6 +558,56 @@ priv fn exact_as_bigdec(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Resul
         }
         .None => .Err("ClassCastException: not a number")
     }
+}
+
+priv fn bigdec_div_exact(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let (ua, sa) = exact_as_bigdec(heap, a)?
+    let (ub, sb) = exact_as_bigdec(heap, b)?
+    if bigint_is_zero(ub) {
+        return .Err("Divide by zero")
+    }
+    let pref_scale = sa.to_i64() - sb.to_i64()
+    if bigint_is_zero(ua) {
+        if pref_scale < std.i32.MIN.to_i64() || pref_scale > std.i32.MAX.to_i64() {
+            return .Err("ArithmeticException: BigDecimal scale overflow")
+        }
+        return .Ok(make_bigdec_from_bigint(mut heap, bbp.vm.integer.BigInt.zero(), pref_scale.to_i32()))
+    }
+    let g = bigint_gcd(ua, ub)
+    let (p, _) = bigint_div_rem(ua, g)
+    let (q, _) = bigint_div_rem(ub, g)
+    if q.negative {
+        p.negative = !p.negative
+        q.negative = false
+    }
+    let d = bigint_clone(q)
+    let c2: u64 = 0
+    let c5: u64 = 0
+    let two = bigint_from_i64(2)
+    let five = bigint_from_i64(5)
+    while !bigint_is_one(d) {
+        let (q2, r2) = bigint_div_rem(d, two)
+        if bigint_is_zero(r2) {
+            bbp.vm.integer.copy_from(mut d, q2)
+            c2 += 1
+            continue
+        }
+        let (q5, r5) = bigint_div_rem(d, five)
+        if bigint_is_zero(r5) {
+            bbp.vm.integer.copy_from(mut d, q5)
+            c5 += 1
+            continue
+        }
+        return .Err("Non-terminating decimal expansion; no exact representable decimal result.")
+    }
+    let k = if c2 > c5 { c2 } else { c5 }
+    let (factor, _) = bigint_div_rem(bigint_pow10(k), q)
+    let u_res = bigint_mul(p, factor)
+    let final_scale = pref_scale + k.to_i64()
+    if final_scale < std.i32.MIN.to_i64() || final_scale > std.i32.MAX.to_i64() {
+        return .Err("ArithmeticException: BigDecimal scale overflow")
+    }
+    .Ok(make_bigdec_from_bigint(mut heap, move u_res, final_scale.to_i32()))
 }
 
 priv fn make_bigdec_from_bigint(mut heap: jolt.vm.heap.Heap, move u: bbp.vm.integer.BigInt, scale: i32) -> jolt.vm.value.JVal {
@@ -796,7 +849,14 @@ pub fn div_exact(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.
     if is_floating_val(heap, a) || is_floating_val(heap, b) {
         let .Some(af) = num_to_f64(heap, a) else { return .Err("ClassCastException: not a number") }
         let .Some(bf) = num_to_f64(heap, b) else { return .Err("ClassCastException: not a number") }
+        // Boxed Numbers.divide(Object, Object) raises on zero divisor unless dividend is NaN.
+        if bf == 0.0 && !af.is_nan() {
+            return .Err("Divide by zero")
+        }
         return .Ok(make_double(mut heap, af / bf))
+    }
+    if get_bigdec_parts(heap, a).is_some() || get_bigdec_parts(heap, b).is_some() {
+        return bigdec_div_exact(mut heap, a, b)
     }
     let .Some((na, da)) = exact_as_ratio(heap, a) else { return .Err("ClassCastException: not a number") }
     let .Some((nb, db)) = exact_as_ratio(heap, b) else { return .Err("ClassCastException: not a number") }
@@ -804,6 +864,15 @@ pub fn div_exact(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.
         return .Err("Divide by zero")
     }
     make_ratio_bigints(mut heap, bigint_mul(na, db), bigint_mul(da, nb))
+}
+
+pub fn div_prim(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if is_floating_val(heap, a) || is_floating_val(heap, b) {
+        let .Some(af) = num_to_f64(heap, a) else { return .Err("ClassCastException: not a number") }
+        let .Some(bf) = num_to_f64(heap, b) else { return .Err("ClassCastException: not a number") }
+        return .Ok(make_double(mut heap, af / bf))
+    }
+    div_exact(mut heap, a, b)
 }
 
 pub fn quot_op(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
@@ -814,6 +883,16 @@ pub fn quot_op(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.va
             return .Err("Divide by zero")
         }
         return .Ok(make_double(mut heap, std.f64.trunc(af / bf)))
+    }
+    if get_bigdec_parts(heap, a).is_some() || get_bigdec_parts(heap, b).is_some() {
+        let (ua, sa) = exact_as_bigdec(heap, a)?
+        let (ub, sb) = exact_as_bigdec(heap, b)?
+        if bigint_is_zero(ub) {
+            return .Err("Divide by zero")
+        }
+        let (xa, xb, _) = bigdec_align_bigints(ua, sa, ub, sb)
+        let (q, _) = bigint_div_rem(xa, xb)
+        return .Ok(make_bigdec_from_bigint(mut heap, move q, 0))
     }
     match (as_i64_exact(heap, a), as_i64_exact(heap, b)) {
         (.Some(ai), .Some(bi)) => {
@@ -844,6 +923,16 @@ pub fn rem_op(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.val
             return .Err("Divide by zero")
         }
         return .Ok(make_double(mut heap, af % bf))
+    }
+    if get_bigdec_parts(heap, a).is_some() || get_bigdec_parts(heap, b).is_some() {
+        let (ua, sa) = exact_as_bigdec(heap, a)?
+        let (ub, sb) = exact_as_bigdec(heap, b)?
+        if bigint_is_zero(ub) {
+            return .Err("Divide by zero")
+        }
+        let (xa, xb, sc) = bigdec_align_bigints(ua, sa, ub, sb)
+        let (_, r) = bigint_div_rem(xa, xb)
+        return .Ok(make_bigdec_from_bigint(mut heap, move r, sc))
     }
     match (as_i64_exact(heap, a), as_i64_exact(heap, b)) {
         (.Some(ai), .Some(bi)) => {
@@ -1035,9 +1124,24 @@ priv fn exact_truncate_bigint(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) ->
     }
 }
 
-priv fn checked_double_to_i64(d: f64, name: str, lo: f64, hi: f64, sat_max: bool) -> Result<i64, str> {
+priv fn is_boxed_double(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            if heap.objs[u].obj is .RawDouble { boxed, .. } {
+                return boxed
+            }
+        }
+    }
+    false
+}
+
+priv fn checked_double_to_i64(d: f64, name: str, lo: f64, hi: f64, sat_max: bool, allow_nan: bool) -> Result<i64, str> {
     if d.is_nan() {
-        return .Ok(0)
+        if allow_nan {
+            return .Ok(0)
+        }
+        return .Err("Value out of range for $name")
     }
     if d < lo || d > hi {
         return .Err("Value out of range for $name")
@@ -1055,7 +1159,7 @@ pub fn cast_long(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<j
     }
     match as_floating_f64(heap, v) {
         .Some(d) => {
-            let n = checked_double_to_i64(d, "long", NEG_TWO_POW_63_F64, TWO_POW_63_F64, true)?
+            let n = checked_double_to_i64(d, "long", NEG_TWO_POW_63_F64, TWO_POW_63_F64, true, true)?
             return .Ok(make_long(mut heap, n))
         }
         .None => ()
@@ -1071,10 +1175,79 @@ pub fn cast_long(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<j
     }
 }
 
-pub fn cast_int(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+pub fn cast_int_boxed(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let lv = cast_long(mut heap, v)?
+    let .Some(n) = as_i64_exact(heap, lv) else { return .Err("ClassCastException: cannot cast to int") }
+    if n >= -2147483648 && n <= 2147483647 {
+        .Ok(make_long(mut heap, n))
+    } else {
+        .Err("integer overflow")
+    }
+}
+
+pub fn cast_short_boxed(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let lv = cast_long(mut heap, v)?
+    let .Some(n) = as_i64_exact(heap, lv) else { return .Err("ClassCastException: cannot cast to short") }
+    if n >= -32768 && n <= 32767 {
+        .Ok(make_long(mut heap, n))
+    } else {
+        .Err("Value out of range for short")
+    }
+}
+
+pub fn cast_byte_boxed(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let lv = cast_long(mut heap, v)?
+    let .Some(n) = as_i64_exact(heap, lv) else { return .Err("ClassCastException: cannot cast to byte") }
+    if n >= -128 && n <= 127 {
+        .Ok(make_long(mut heap, n))
+    } else {
+        .Err("Value out of range for byte")
+    }
+}
+
+pub fn cast_char_boxed(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if v.is_char() {
+        return .Ok(v)
+    }
     match as_floating_f64(heap, v) {
         .Some(d) => {
-            let n = checked_double_to_i64(d, "int", -2147483648.0, 2147483647.0, false)?
+            if d.is_nan() {
+                return .Ok(jolt.vm.value.JVal.char_val(0u32))
+            }
+            if d > -1.0 && d < 0.0 {
+                return .Ok(jolt.vm.value.JVal.char_val(0u32))
+            }
+            if d < 0.0 || d > 1114111.0 {
+                return .Err("Value out of range for char")
+            }
+            return .Ok(jolt.vm.value.JVal.char_val(d.to_i64().to_u32()))
+        }
+        .None => ()
+    }
+    match exact_truncate_bigint(heap, v) {
+        .Some(b) => {
+            match bigint_to_i64(b) {
+                .Some(n) => {
+                    if n >= 0 && n <= 0x10_ffff {
+                        .Ok(jolt.vm.value.JVal.char_val(n.to_u32()))
+                    } else {
+                        .Err("Value out of range for char")
+                    }
+                }
+                .None => .Err("Value out of range for char")
+            }
+        }
+        .None => .Err("ClassCastException: cannot cast to char")
+    }
+}
+
+pub fn cast_int(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if is_boxed_double(heap, v) {
+        return cast_int_boxed(mut heap, v)
+    }
+    match as_floating_f64(heap, v) {
+        .Some(d) => {
+            let n = checked_double_to_i64(d, "int", -2147483648.0, 2147483647.0, false, true)?
             return .Ok(make_long(mut heap, n))
         }
         .None => ()
@@ -1097,9 +1270,12 @@ pub fn cast_int(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jo
 }
 
 pub fn cast_short(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if is_boxed_double(heap, v) {
+        return cast_short_boxed(mut heap, v)
+    }
     match as_floating_f64(heap, v) {
         .Some(d) => {
-            let n = checked_double_to_i64(d, "short", -32768.0, 32767.0, false)?
+            let n = checked_double_to_i64(d, "short", -32768.0, 32767.0, false, false)?
             return .Ok(make_long(mut heap, n))
         }
         .None => ()
@@ -1122,9 +1298,12 @@ pub fn cast_short(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<
 }
 
 pub fn cast_byte(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if is_boxed_double(heap, v) {
+        return cast_byte_boxed(mut heap, v)
+    }
     match as_floating_f64(heap, v) {
         .Some(d) => {
-            let n = checked_double_to_i64(d, "byte", -128.0, 127.0, false)?
+            let n = checked_double_to_i64(d, "byte", -128.0, 127.0, false, false)?
             return .Ok(make_long(mut heap, n))
         }
         .None => ()
@@ -1147,12 +1326,15 @@ pub fn cast_byte(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<j
 }
 
 pub fn cast_char(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if is_boxed_double(heap, v) {
+        return cast_char_boxed(heap, v)
+    }
     if v.is_char() {
         return .Ok(v)
     }
     match as_floating_f64(heap, v) {
         .Some(d) => {
-            let n = checked_double_to_i64(d, "char", 0.0, 1114111.0, false)?
+            let n = checked_double_to_i64(d, "char", 0.0, 1114111.0, false, false)?
             return .Ok(jolt.vm.value.JVal.char_val(n.to_u32()))
         }
         .None => ()
@@ -1305,6 +1487,10 @@ pub fn identical(a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
     a.word == b.word
 }
 
+priv fn key_matches(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
+    identical(a, b) || equiv(heap, a, b)
+}
+
 priv fn is_sequential_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() {
         return false
@@ -1315,6 +1501,7 @@ priv fn is_sequential_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> boo
     }
     heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Cons { .. }
         | .Vector { .. } | .SubVec { .. } | .MapEntry { .. } | .Queue { .. }
+        | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. }
 }
 
 priv fn is_map_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
@@ -1354,18 +1541,62 @@ priv fn is_symbol_obj(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<
     .None
 }
 
-priv fn exact_num_cmp(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> i32 {
+priv fn exact_num_cmp(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<i32, str> {
     if get_bigdec_parts(heap, a).is_some() || get_bigdec_parts(heap, b).is_some() {
-        if exact_as_bigdec(heap, a) is .Ok((ua, sa)) {
-            if exact_as_bigdec(heap, b) is .Ok((ub, sb)) {
-                let (xa, xb, _) = bigdec_align_bigints(ua, sa, ub, sb)
-                return bbp.vm.integer.compare(xa, xb).to_i32()
-            }
-        }
+        let (ua, sa) = exact_as_bigdec(heap, a)?
+        let (ub, sb) = exact_as_bigdec(heap, b)?
+        let (xa, xb, _) = bigdec_align_bigints(ua, sa, ub, sb)
+        return .Ok(bbp.vm.integer.compare(xa, xb).to_i32())
     }
-    let .Some((na, da)) = exact_as_ratio(heap, a) else { return 0 }
-    let .Some((nb, db)) = exact_as_ratio(heap, b) else { return 0 }
-    bbp.vm.integer.compare(bigint_mul(na, db), bigint_mul(nb, da)).to_i32()
+    let .Some((na, da)) = exact_as_ratio(heap, a) else { return .Err("ClassCastException: not a number") }
+    let .Some((nb, db)) = exact_as_ratio(heap, b) else { return .Err("ClassCastException: not a number") }
+    .Ok(bbp.vm.integer.compare(bigint_mul(na, db), bigint_mul(nb, da)).to_i32())
+}
+
+// IEEE relational comparison: returns Ok(None) when either operand is NaN.
+priv fn num_cmp_ieee(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<Option<i32>, str> {
+    if !is_number(heap, a) || !is_number(heap, b) {
+        return .Err("ClassCastException: not a number")
+    }
+    if is_floating_val(heap, a) || is_floating_val(heap, b) {
+        let .Some(af) = num_to_f64(heap, a) else { return .Err("ClassCastException: not a number") }
+        let .Some(bf) = num_to_f64(heap, b) else { return .Err("ClassCastException: not a number") }
+        if af.is_nan() || bf.is_nan() {
+            return .Ok(.None)
+        }
+        let ord: i32 = if af < bf { -1 } else if af > bf { 1 } else { 0 }
+        return .Ok(.Some(ord))
+    }
+    let ord = exact_num_cmp(heap, a, b)?
+    .Ok(.Some(ord))
+}
+
+pub fn num_lt(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<bool, str> {
+    match num_cmp_ieee(heap, a, b)? {
+        .Some(c) => .Ok(c < 0)
+        .None => .Ok(false)
+    }
+}
+
+pub fn num_le(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<bool, str> {
+    match num_cmp_ieee(heap, a, b)? {
+        .Some(c) => .Ok(c <= 0)
+        .None => .Ok(false)
+    }
+}
+
+pub fn num_gt(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<bool, str> {
+    match num_cmp_ieee(heap, a, b)? {
+        .Some(c) => .Ok(c > 0)
+        .None => .Ok(false)
+    }
+}
+
+pub fn num_ge(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<bool, str> {
+    match num_cmp_ieee(heap, a, b)? {
+        .Some(c) => .Ok(c >= 0)
+        .None => .Ok(false)
+    }
 }
 
 pub fn num_equiv(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
@@ -1380,7 +1611,145 @@ pub fn num_equiv(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.valu
     if a.is_fixnum() && b.is_fixnum() {
         return a.word == b.word
     }
-    exact_num_cmp(heap, a, b) == 0
+    match exact_num_cmp(heap, a, b) {
+        .Ok(c) => c == 0
+        .Err(_) => false
+    }
+}
+
+priv fn seq_elem_equiv(heap: jolt.vm.heap.Heap, a: SeqElem, b: SeqElem) -> bool {
+    match (a, b) {
+        (.Val(va), .Val(vb)) => equiv(heap, va, vb)
+        (.LongVal(na), .LongVal(nb)) => na == nb
+        (.LongVal(na), .Val(vb)) => {
+            match as_i64_exact(heap, vb) {
+                .Some(nb) => na == nb
+                .None => is_bigint_obj(heap, vb) && match as_bigint_copy(heap, vb) {
+                    .Some(bb) => bbp.vm.integer.compare(bigint_from_i64(na), bb) == 0
+                    .None => false
+                }
+            }
+        }
+        (.Val(_), .LongVal(_)) => seq_elem_equiv(heap, b, a)
+        (.Entry(ka, va), .Entry(kb, vb)) => equiv(heap, ka, kb) && equiv(heap, va, vb)
+        (.Entry(ka, va), .Val(vb)) => {
+            if !is_sequential_val(heap, vb) {
+                return false
+            }
+            let eb = seq_to_elems(heap, vb)
+            eb.len() == 2 && seq_elem_equiv(heap, .Val(ka), eb[0]) && seq_elem_equiv(heap, .Val(va), eb[1])
+        }
+        (.Val(_), .Entry(_, _)) => seq_elem_equiv(heap, b, a)
+        _ => false
+    }
+}
+
+priv fn seq_elem_jvm_equals(heap: jolt.vm.heap.Heap, a: SeqElem, b: SeqElem) -> bool {
+    match (a, b) {
+        (.Val(va), .Val(vb)) => jvm_equals(heap, va, vb)
+        (.LongVal(na), .LongVal(nb)) => na == nb
+        (.LongVal(na), .Val(vb)) => {
+            match as_i64_exact(heap, vb) {
+                .Some(nb) => na == nb
+                .None => false
+            }
+        }
+        (.Val(_), .LongVal(_)) => seq_elem_jvm_equals(heap, b, a)
+        (.Entry(ka, va), .Entry(kb, vb)) => jvm_equals(heap, ka, kb) && jvm_equals(heap, va, vb)
+        (.Entry(ka, va), .Val(vb)) => {
+            if !is_sequential_val(heap, vb) {
+                return false
+            }
+            let eb = seq_to_elems(heap, vb)
+            eb.len() == 2 && seq_elem_jvm_equals(heap, .Val(ka), eb[0]) && seq_elem_jvm_equals(heap, .Val(va), eb[1])
+        }
+        (.Val(_), .Entry(_, _)) => seq_elem_jvm_equals(heap, b, a)
+        _ => false
+    }
+}
+
+priv fn hamt_lookup_jvm(heap: jolt.vm.heap.Heap, node_id: u32, shift: u32, hash: i32, key: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if node_id == jolt.vm.value.NO_ID {
+        return .None
+    }
+    match heap.hamt_nodes[node_id.to_u64()].kind {
+        .Free => .None
+        .Bitmap { bitmap, entries } => {
+            let bit = hamt_bitpos(hash, shift)
+            if (bitmap & bit) == 0u32 {
+                return .None
+            }
+            let idx = hamt_index(bitmap, bit)
+            match entries[idx] {
+                .Kv { key: ek, val: ev } => {
+                    if jvm_equals(heap, ek, key) { .Some(ev) } else { .None }
+                }
+                .SubNode { node_id: cid } => hamt_lookup_jvm(heap, cid, shift + 5u32, hash, key)
+            }
+        }
+        .Collision { hash: ch, keys, vals } => {
+            if ch != hash {
+                return .None
+            }
+            for i in 0..keys.len() {
+                if jvm_equals(heap, keys[i], key) {
+                    return .Some(vals[i])
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn map_get_jvm_opt(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if !m.is_obj() {
+        return .None
+    }
+    let u = m.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .None
+    }
+    match heap.objs[u].obj {
+        .ArrayMap { keys, vals, .. } => {
+            for i in 0..keys.len() {
+                if jvm_equals(heap, keys[i], key) {
+                    return .Some(vals[i])
+                }
+            }
+            .None
+        }
+        .HashMap { root, has_null, null_val, .. } => {
+            if key.is_nil() {
+                return if has_null { .Some(null_val) } else { .None }
+            }
+            let h = hamt_key_hash(heap, key)
+            hamt_lookup_jvm(heap, root, 0u32, h, key)
+        }
+        .SortedMap { entries, .. } => {
+            for pair in entries {
+                if jvm_equals(heap, pair.0, key) {
+                    return .Some(pair.1)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn set_contains_jvm(heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> bool {
+    if !s.is_obj() {
+        return false
+    }
+    let u = s.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return false
+    }
+    match heap.objs[u].obj {
+        .HashSet { map_val, .. } => map_get_jvm_opt(heap, map_val, item).is_some()
+        .SortedSet { smap_val, .. } => map_get_jvm_opt(heap, smap_val, item).is_some()
+        _ => false
+    }
 }
 
 pub fn jvm_equals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
@@ -1401,7 +1770,7 @@ pub fn jvm_equals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.val
     }
     match (get_bigdec_parts(heap, a), get_bigdec_parts(heap, b)) {
         (.Some((ua, sa)), .Some((ub, sb))) => {
-            return sa == sb && equiv(heap, ua, ub)
+            return sa == sb && jvm_equals(heap, ua, ub)
         }
         (.Some(_), .None) | (.None, .Some(_)) => return false
         _ => ()
@@ -1419,10 +1788,83 @@ pub fn jvm_equals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.val
         let .Some(bb) = as_bigint_copy(heap, b) else { return false }
         return bbp.vm.integer.compare(ab, bb) == 0
     }
-    if is_number(heap, a) && is_number(heap, b) {
-        return equiv(heap, a, b)
+    if get_ratio_parts(heap, a).is_some() && get_ratio_parts(heap, b).is_some() {
+        let .Some((na, da)) = get_ratio_parts(heap, a) else { return false }
+        let .Some((nb, db)) = get_ratio_parts(heap, b) else { return false }
+        return jvm_equals(heap, na, nb) && jvm_equals(heap, da, db)
     }
-    equiv(heap, a, b)
+    if a.word == b.word {
+        return true
+    }
+    if a.is_string() && b.is_string() {
+        return jolt.vm.intern.get_str_view(heap.intern.strings, a.as_string_id())
+            == jolt.vm.intern.get_str_view(heap.intern.strings, b.as_string_id())
+    }
+    match (is_symbol_obj(heap, a), is_symbol_obj(heap, b)) {
+        (.Some(sa), .Some(sb)) => return sa == sb
+        (.Some(_), .None) | (.None, .Some(_)) => return false
+        _ => ()
+    }
+    if is_sequential_val(heap, a) && is_sequential_val(heap, b) {
+        let ea = seq_to_elems(heap, a)
+        let eb = seq_to_elems(heap, b)
+        if ea.len() != eb.len() {
+            return false
+        }
+        for i in 0..ea.len() {
+            if !seq_elem_jvm_equals(heap, ea[i], eb[i]) {
+                return false
+            }
+        }
+        return true
+    }
+    if is_map_val(heap, a) && is_map_val(heap, b) {
+        if map_count(heap, a) != map_count(heap, b) {
+            return false
+        }
+        let entries = map_entries_raw(heap, a)
+        for pair in entries {
+            match map_get_jvm_opt(heap, b, pair.0) {
+                .Some(bv) => if !jvm_equals(heap, pair.1, bv) { return false }
+                .None => return false
+            }
+        }
+        return true
+    }
+    if is_set_val(heap, a) && is_set_val(heap, b) {
+        if set_count(heap, a) != set_count(heap, b) {
+            return false
+        }
+        let items = set_items_raw(heap, a)
+        for item in items {
+            if !set_contains_jvm(heap, b, item) {
+                return false
+            }
+        }
+        return true
+    }
+    if a.is_obj() && b.is_obj() {
+        let ua = a.as_obj_id().to_u64()
+        let ub = b.as_obj_id().to_u64()
+        if ua < heap.objs.len() && ub < heap.objs.len() && heap.objs[ua].alive && heap.objs[ub].alive {
+            if heap.objs[ua].obj is .RecordInstance { type_id: ta, fields: fa, ext_map: ea, .. } {
+                if heap.objs[ub].obj is .RecordInstance { type_id: tb, fields: fb, ext_map: eb, .. } {
+                    if ta != tb || fa.len() != fb.len() {
+                        return false
+                    }
+                    for i in 0..fa.len() {
+                        if !jvm_equals(heap, fa[i], fb[i]) {
+                            return false
+                        }
+                    }
+                    return jvm_equals(heap, ea, eb)
+                        || (ea.is_nil() && is_map_val(heap, eb) && map_count(heap, eb) == 0)
+                        || (eb.is_nil() && is_map_val(heap, ea) && map_count(heap, ea) == 0)
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn equiv(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
@@ -1476,15 +1918,15 @@ pub fn equiv(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JV
         return equiv(heap, na, nb) && equiv(heap, da, db)
     }
 
-    // Sequential equality (Vector, SubVec, List, EmptyList, Cons, MapEntry, Queue).
+    // Sequential equality across all sequential & seqable tail forms.
     if is_sequential_val(heap, a) && is_sequential_val(heap, b) {
-        let ea = seq_to_vec(heap, a)
-        let eb = seq_to_vec(heap, b)
+        let ea = seq_to_elems(heap, a)
+        let eb = seq_to_elems(heap, b)
         if ea.len() != eb.len() {
             return false
         }
         for i in 0..ea.len() {
-            if !equiv(heap, ea[i], eb[i]) {
+            if !seq_elem_equiv(heap, ea[i], eb[i]) {
                 return false
             }
         }
@@ -1547,75 +1989,570 @@ pub fn equiv(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JV
     false
 }
 
+@derive(Copy, Eq, Show)
+priv enum SeqElem {
+    Val(jolt.vm.value.JVal)
+    Entry(jolt.vm.value.JVal, jolt.vm.value.JVal)
+    LongVal(i64)
+}
+
 @overflow(wrap)
-priv fn seq_to_vec(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
-    let out: Vec<jolt.vm.value.JVal> = []
+priv fn range_long_count(cur: i64, end: i64, step: i64) -> u64 {
+    if step == 0 {
+        return 0
+    }
+    if step > 0 {
+        if cur >= end {
+            return 0
+        }
+        let span = end.to_u64() - cur.to_u64()
+        let su = step.to_u64()
+        ((span - 1u64) / su) + 1u64
+    } else {
+        if cur <= end {
+            return 0
+        }
+        let span = cur.to_u64() - end.to_u64()
+        let su = (0u64 - step.to_u64())
+        ((span - 1u64) / su) + 1u64
+    }
+}
+
+priv fn range_is_empty(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() {
-        return move out
+        return true
     }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive {
-        return move out
+        return true
     }
     match heap.objs[u].obj {
-        .EmptyList { .. } => ()
-        .Vector { count, .. } => {
-            for i in 0..count {
-                if vec_nth(heap, v, i) is .Ok(item) {
-                    out.push(item)
+        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
+            if is_long {
+                return range_long_count(cur_i64, end_i64, step_i64) == 0
+            }
+            match (num_cmp_ieee(heap, step, jolt.vm.value.JVal.fixnum(0)), num_cmp_ieee(heap, start, end)) {
+                (.Ok(.Some(sdir)), .Ok(.Some(ord))) => {
+                    if sdir > 0 { ord >= 0 } else if sdir < 0 { ord <= 0 } else { true }
                 }
+                _ => true
             }
         }
-        .SubVec { vec_val, start, end, .. } => {
-            let i = start
-            while i < end {
-                if vec_nth(heap, vec_val, i) is .Ok(item) {
-                    out.push(item)
+        _ => true
+    }
+}
+
+priv fn range_nonlong_to_elems(heap: jolt.vm.heap.Heap, start: jolt.vm.value.JVal, end: jolt.vm.value.JVal, step: jolt.vm.value.JVal, mut out: Vec<SeqElem>) {
+    let sdir = match num_cmp_ieee(heap, step, jolt.vm.value.JVal.fixnum(0)) {
+        .Ok(.Some(d)) => d
+        _ => return
+    }
+    if sdir == 0 {
+        return
+    }
+    let .Some(sf) = num_to_f64(heap, step) else { return }
+    let .Some(ef) = num_to_f64(heap, end) else { return }
+    let .Some(cf) = num_to_f64(heap, start) else { return }
+    if sdir > 0 {
+        while cf < ef {
+            out.push(.Val(jolt.vm.value.JVal.from_inline_f64_bits(cf.to_bits())))
+            cf += sf
+        }
+    } else {
+        while cf > ef {
+            out.push(.Val(jolt.vm.value.JVal.from_inline_f64_bits(cf.to_bits())))
+            cf += sf
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqElem> {
+    let out: Vec<SeqElem> = []
+    let cur = v
+    loop {
+        if cur.is_nil() {
+            break
+        }
+        if cur.is_string() {
+            let sid = cur.as_string_id()
+            let n = jolt.vm.intern.codepoint_len(heap.intern.strings, sid)
+            for i in 0..n {
+                if jolt.vm.intern.nth_codepoint(heap.intern.strings, sid, i) is .Some(cp) {
+                    out.push(.Val(jolt.vm.value.JVal.char_val(cp)))
                 }
-                i += 1
             }
+            break
         }
-        .MapEntry { key, val } => {
-            out.push(key)
-            out.push(val)
+        if !cur.is_obj() {
+            break
         }
-        .List { .. } | .Cons { .. } => {
-            let cur = v
-            while cur.is_obj() {
-                let cu = cur.as_obj_id().to_u64()
-                if cu >= heap.objs.len() || !heap.objs[cu].alive {
+        let u = cur.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive {
+            break
+        }
+        match heap.objs[u].obj {
+            .EmptyList { .. } => break
+            .List { first, rest, .. } => {
+                out.push(.Val(first))
+                cur = rest
+            }
+            .Cons { first, more, .. } => {
+                out.push(.Val(first))
+                cur = more
+            }
+            .LazySeq { seq_val, realized, .. } => {
+                if !realized {
                     break
                 }
-                match heap.objs[cu].obj {
-                    .List { first, rest, .. } => {
-                        out.push(first)
-                        cur = rest
-                    }
-                    .Cons { first, more, .. } => {
-                        out.push(first)
-                        cur = more
-                    }
-                    _ => break
+                cur = seq_val
+            }
+            .ChunkedSeq { chunk, offset, more, .. } => {
+                let i = offset.to_u64()
+                while i < chunk.len() {
+                    out.push(.Val(chunk[i]))
+                    i += 1
                 }
+                cur = more
             }
+            .StringSeq { str_val, idx } => {
+                if str_val.is_string() {
+                    let sid = str_val.as_string_id()
+                    let n = jolt.vm.intern.codepoint_len(heap.intern.strings, sid)
+                    let i = idx
+                    while i < n {
+                        if jolt.vm.intern.nth_codepoint(heap.intern.strings, sid, i) is .Some(cp) {
+                            out.push(.Val(jolt.vm.value.JVal.char_val(cp)))
+                        }
+                        i += 1u32
+                    }
+                }
+                break
+            }
+            .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
+                if is_long {
+                    let n = range_long_count(cur_i64, end_i64, step_i64)
+                    let x = cur_i64
+                    for _ in 0..n {
+                        out.push(.LongVal(x))
+                        x += step_i64
+                    }
+                } else {
+                    range_nonlong_to_elems(heap, start, end, step, mut out)
+                }
+                break
+            }
+            .Vector { count, .. } => {
+                for i in 0..count {
+                    if vec_nth(heap, cur, i) is .Ok(item) {
+                        out.push(.Val(item))
+                    }
+                }
+                break
+            }
+            .SubVec { vec_val, start, end, .. } => {
+                let i = start
+                while i < end {
+                    if vec_nth(heap, vec_val, i) is .Ok(item) {
+                        out.push(.Val(item))
+                    }
+                    i += 1u32
+                }
+                break
+            }
+            .MapEntry { key, val } => {
+                out.push(.Val(key))
+                out.push(.Val(val))
+                break
+            }
+            .Queue { front, rear, .. } => {
+                let fv = seq_to_elems(heap, front)
+                for item in fv {
+                    out.push(item)
+                }
+                let rv = seq_to_elems(heap, rear)
+                for item in rv {
+                    out.push(item)
+                }
+                break
+            }
+            .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+                let entries = map_entries_raw(heap, cur)
+                for pair in entries {
+                    out.push(.Entry(pair.0, pair.1))
+                }
+                break
+            }
+            .HashSet { .. } | .SortedSet { .. } => {
+                let items = set_items_raw(heap, cur)
+                for item in items {
+                    out.push(.Val(item))
+                }
+                break
+            }
+            _ => break
         }
-        .Queue { front, rear, .. } => {
-            let fv = seq_to_vec(heap, front)
-            for item in fv {
-                out.push(item)
-            }
-            let rv = seq_to_vec(heap, rear)
-            for item in rv {
-                out.push(item)
-            }
-        }
-        _ => ()
     }
     move out
 }
 
+priv fn seq_to_vec(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
+    let elems = seq_to_elems(heap, v)
+    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(elems.len())
+    for e in elems {
+        match e {
+            .Val(item) => out.push(item)
+            .LongVal(n) => {
+                if jolt.vm.value.fits_fixnum(n) {
+                    out.push(jolt.vm.value.JVal.fixnum(n))
+                }
+            }
+            .Entry(k, _) => out.push(k)
+        }
+    }
+    move out
+}
+
+pub fn seq_to_vec_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
+    let elems = seq_to_elems(heap, v)
+    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(elems.len())
+    for e in elems {
+        match e {
+            .Val(item) => out.push(item)
+            .LongVal(n) => out.push(make_long(mut heap, n))
+            .Entry(k, val) => out.push(jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: k, val }))
+        }
+    }
+    move out
+}
+
+priv fn seq_elem_hasheq(heap: jolt.vm.heap.Heap, e: SeqElem, for_hamt_routing: bool) -> i32 {
+    match e {
+        .Val(item) => hasheq_impl(heap, item, for_hamt_routing)
+        .LongVal(n) => jolt.vm.intern.hash_int64(n)
+        .Entry(k, v) => jolt.vm.intern.hash_map_entry(hasheq_impl(heap, k, for_hamt_routing), hasheq_impl(heap, v, for_hamt_routing))
+    }
+}
+
+priv fn range_count_u32(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
+    let u = v.as_obj_id().to_u64()
+    match heap.objs[u].obj {
+        .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
+            if is_long {
+                range_long_count(cur_i64, end_i64, step_i64).to_u32()
+            } else {
+                let tmp: Vec<SeqElem> = []
+                range_nonlong_to_elems(heap, start, end, step, mut tmp)
+                tmp.len().to_u32()
+            }
+        }
+        _ => 0u32
+    }
+}
+
+pub fn seq_first(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let cur = v
+    loop {
+        if cur.is_nil() {
+            return jolt.vm.value.JVal.nil()
+        }
+        if cur.is_string() {
+            return match jolt.vm.intern.nth_codepoint(heap.intern.strings, cur.as_string_id(), 0u32) {
+                .Some(cp) => jolt.vm.value.JVal.char_val(cp)
+                .None => jolt.vm.value.JVal.nil()
+            }
+        }
+        if !cur.is_obj() {
+            return jolt.vm.value.JVal.nil()
+        }
+        let u = cur.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive {
+            return jolt.vm.value.JVal.nil()
+        }
+        match heap.objs[u].obj {
+            .EmptyList { .. } => return jolt.vm.value.JVal.nil()
+            .List { first, .. } => return first
+            .Cons { first, .. } => return first
+            .LazySeq { seq_val, realized, .. } => {
+                if !realized {
+                    return jolt.vm.value.JVal.nil()
+                }
+                cur = seq_val
+            }
+            .ChunkedSeq { chunk, offset, more, .. } => {
+                if offset.to_u64() < chunk.len() {
+                    return chunk[offset.to_u64()]
+                }
+                cur = more
+            }
+            .StringSeq { str_val, idx } => {
+                if !str_val.is_string() {
+                    return jolt.vm.value.JVal.nil()
+                }
+                return match jolt.vm.intern.nth_codepoint(heap.intern.strings, str_val.as_string_id(), idx) {
+                    .Some(cp) => jolt.vm.value.JVal.char_val(cp)
+                    .None => jolt.vm.value.JVal.nil()
+                }
+            }
+            .Range { start, is_long, cur_i64, .. } => {
+                if range_is_empty(heap, cur) {
+                    return jolt.vm.value.JVal.nil()
+                }
+                if is_long {
+                    return make_long(mut heap, cur_i64)
+                }
+                return start
+            }
+            .Vector { count, .. } => {
+                if count == 0u32 {
+                    return jolt.vm.value.JVal.nil()
+                }
+                return vec_nth(heap, cur, 0u32).ok() ?? jolt.vm.value.JVal.nil()
+            }
+            .SubVec { start, end, .. } => {
+                if start >= end {
+                    return jolt.vm.value.JVal.nil()
+                }
+                return vec_nth(heap, cur, 0u32).ok() ?? jolt.vm.value.JVal.nil()
+            }
+            .MapEntry { key, .. } => return key
+            .Queue { .. } => return queue_peek(heap, cur)
+            .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+                let entries = map_entries_raw(heap, cur)
+                if entries.is_empty() {
+                    return jolt.vm.value.JVal.nil()
+                }
+                return jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: entries[0].0, val: entries[0].1 })
+            }
+            .HashSet { .. } | .SortedSet { .. } => {
+                let items = set_items_raw(heap, cur)
+                if items.is_empty() {
+                    return jolt.vm.value.JVal.nil()
+                }
+                return items[0]
+            }
+            _ => return jolt.vm.value.JVal.nil()
+        }
+    }
+}
+
 @overflow(wrap)
-pub fn hasheq_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
+pub fn seq_rest(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let cur = v
+    loop {
+        if cur.is_nil() {
+            return heap.empty_list_val
+        }
+        if cur.is_string() {
+            let n = jolt.vm.intern.codepoint_len(heap.intern.strings, cur.as_string_id())
+            if n <= 1u32 {
+                return heap.empty_list_val
+            }
+            return jolt.vm.heap.alloc_obj(mut heap, .StringSeq { str_val: cur, idx: 1u32 })
+        }
+        if !cur.is_obj() {
+            return heap.empty_list_val
+        }
+        let u = cur.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive {
+            return heap.empty_list_val
+        }
+        match heap.objs[u].obj {
+            .EmptyList { .. } => return heap.empty_list_val
+            .List { rest, .. } => return rest
+            .Cons { more, .. } => return if more.is_nil() { heap.empty_list_val } else { more }
+            .LazySeq { seq_val, realized, .. } => {
+                if !realized {
+                    return heap.empty_list_val
+                }
+                cur = seq_val
+            }
+            .ChunkedSeq { chunk, offset, more, .. } => {
+                if offset.to_u64() + 1 < chunk.len() {
+                    let copied: Vec<jolt.vm.value.JVal> = []
+                    Vec.append_copy(mut copied, chunk)
+                    return jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq {
+                        chunk: move copied
+                        offset: offset + 1u32
+                        more
+                        meta: jolt.vm.value.JVal.nil()
+                    })
+                }
+                if more.is_nil() {
+                    return heap.empty_list_val
+                }
+                return more
+            }
+            .StringSeq { str_val, idx } => {
+                if !str_val.is_string() {
+                    return heap.empty_list_val
+                }
+                let n = jolt.vm.intern.codepoint_len(heap.intern.strings, str_val.as_string_id())
+                if idx + 1u32 >= n {
+                    return heap.empty_list_val
+                }
+                return jolt.vm.heap.alloc_obj(mut heap, .StringSeq { str_val, idx: idx + 1u32 })
+            }
+            .Range { start, end, step, is_long, cur_i64, end_i64, step_i64, .. } => {
+                if is_long {
+                    if range_long_count(cur_i64, end_i64, step_i64) <= 1 {
+                        return heap.empty_list_val
+                    }
+                    let next_i = cur_i64 + step_i64
+                    let next_start = make_long(mut heap, next_i)
+                    return jolt.vm.heap.alloc_obj(mut heap, .Range {
+                        start: next_start
+                        end
+                        step
+                        is_long: true
+                        cur_i64: next_i
+                        end_i64
+                        step_i64
+                        meta: jolt.vm.value.JVal.nil()
+                    })
+                }
+                if range_is_empty(heap, cur) {
+                    return heap.empty_list_val
+                }
+                let elems: Vec<SeqElem> = []
+                range_nonlong_to_elems(heap, start, end, step, mut elems)
+                if elems.len() <= 1 {
+                    return heap.empty_list_val
+                }
+                let tail_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(elems.len() - 1)
+                for i in 1..elems.len() {
+                    if elems[i] is .Val(ev) {
+                        tail_items.push(ev)
+                    }
+                }
+                return list_from_slice(mut heap, tail_items)
+            }
+            .Vector { count, .. } => {
+                if count <= 1u32 {
+                    return heap.empty_list_val
+                }
+                return vec_subvec(mut heap, cur, 1u32, count).ok() ?? heap.empty_list_val
+            }
+            .SubVec { start, end, .. } => {
+                let len = end - start
+                if len <= 1u32 {
+                    return heap.empty_list_val
+                }
+                return vec_subvec(mut heap, cur, 1u32, len).ok() ?? heap.empty_list_val
+            }
+            .MapEntry { val, .. } => {
+                return list_cons(mut heap, val, heap.empty_list_val)
+            }
+            .Queue { count, .. } => {
+                if count <= 1u32 {
+                    return heap.empty_list_val
+                }
+                return queue_pop(mut heap, cur).ok() ?? heap.empty_list_val
+            }
+            .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+                let entries = map_entries_raw(heap, cur)
+                if entries.len() <= 1 {
+                    return heap.empty_list_val
+                }
+                let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(entries.len() - 1)
+                for i in 1..entries.len() {
+                    items.push(jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: entries[i].0, val: entries[i].1 }))
+                }
+                return list_from_slice(mut heap, items)
+            }
+            .HashSet { .. } | .SortedSet { .. } => {
+                let items = set_items_raw(heap, cur)
+                if items.len() <= 1 {
+                    return heap.empty_list_val
+                }
+                let rest_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len() - 1)
+                for i in 1..items.len() {
+                    rest_items.push(items[i])
+                }
+                return list_from_slice(mut heap, rest_items)
+            }
+            _ => return heap.empty_list_val
+        }
+    }
+}
+
+pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let cur = v
+    loop {
+        if cur.is_nil() {
+            return jolt.vm.value.JVal.nil()
+        }
+        if cur.is_string() {
+            if jolt.vm.intern.codepoint_len(heap.intern.strings, cur.as_string_id()) == 0u32 {
+                return jolt.vm.value.JVal.nil()
+            }
+            return jolt.vm.heap.alloc_obj(mut heap, .StringSeq { str_val: cur, idx: 0u32 })
+        }
+        if !cur.is_obj() {
+            return jolt.vm.value.JVal.nil()
+        }
+        let u = cur.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive {
+            return jolt.vm.value.JVal.nil()
+        }
+        match heap.objs[u].obj {
+            .EmptyList { .. } => return jolt.vm.value.JVal.nil()
+            .LazySeq { seq_val, realized, .. } => {
+                if !realized {
+                    return jolt.vm.value.JVal.nil()
+                }
+                cur = seq_val
+            }
+            .List { count, .. } => return if count == 0u32 { jolt.vm.value.JVal.nil() } else { cur }
+            .Cons { .. } => return cur
+            .ChunkedSeq { chunk, offset, more, .. } => {
+                if offset.to_u64() < chunk.len() {
+                    return cur
+                }
+                cur = more
+            }
+            .StringSeq { str_val, idx } => {
+                if !str_val.is_string() {
+                    return jolt.vm.value.JVal.nil()
+                }
+                let n = jolt.vm.intern.codepoint_len(heap.intern.strings, str_val.as_string_id())
+                return if idx >= n { jolt.vm.value.JVal.nil() } else { cur }
+            }
+            .Range { .. } => return if range_is_empty(heap, cur) { jolt.vm.value.JVal.nil() } else { cur }
+            .Vector { count, .. } => return if count == 0u32 { jolt.vm.value.JVal.nil() } else { cur }
+            .SubVec { start, end, .. } => return if start >= end { jolt.vm.value.JVal.nil() } else { cur }
+            .MapEntry { .. } => return cur
+            .Queue { count, .. } => return if count == 0u32 { jolt.vm.value.JVal.nil() } else { cur }
+            .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+                if map_count(heap, cur) == 0u32 {
+                    return jolt.vm.value.JVal.nil()
+                }
+                let entries = map_entries_raw(heap, cur)
+                let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(entries.len())
+                for pair in entries {
+                    items.push(jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: pair.0, val: pair.1 }))
+                }
+                return list_from_slice(mut heap, items)
+            }
+            .HashSet { .. } | .SortedSet { .. } => {
+                if set_count(heap, cur) == 0u32 {
+                    return jolt.vm.value.JVal.nil()
+                }
+                let items = set_items_raw(heap, cur)
+                return list_from_slice(mut heap, items)
+            }
+            _ => return jolt.vm.value.JVal.nil()
+        }
+    }
+}
+
+pub fn seq_next(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let r = seq_rest(mut heap, v)
+    seq_of(mut heap, r)
+}
+
+@overflow(wrap)
+priv fn hasheq_impl(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, for_hamt_routing: bool) -> i32 {
     if v.is_nil() {
         return 0
     }
@@ -1629,6 +2566,9 @@ pub fn hasheq_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
         return v.as_char().to_i32()
     }
     if v.is_float32() {
+        if for_hamt_routing {
+            return jolt.vm.intern.hash_float32_as_double(v.as_float32_bits())
+        }
         return jolt.vm.intern.hash_float32(v.as_float32_bits())
     }
     if v.is_inline_double() {
@@ -1686,53 +2626,54 @@ pub fn hasheq_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
             }
             .EmptyList { .. } => return jolt.vm.intern.mix_coll_hash(1, 0u32)
             .List { hash_cache, has_hash, .. } => {
-                if has_hash {
+                if has_hash && !for_hamt_routing {
                     return hash_cache
                 }
-                let items = seq_to_vec(heap, v)
-                let hashes: Vec<i32> = Vec.with_capacity(items.len())
-                for item in items {
-                    hashes.push(hasheq_ro(heap, item))
+                let elems = seq_to_elems(heap, v)
+                let hashes: Vec<i32> = Vec.with_capacity(elems.len())
+                for e in elems {
+                    hashes.push(seq_elem_hasheq(heap, e, for_hamt_routing))
                 }
                 return jolt.vm.intern.hash_ordered(hashes)
             }
             .Vector { hash_cache, has_hash, .. } => {
-                if has_hash {
+                if has_hash && !for_hamt_routing {
                     return hash_cache
                 }
-                let items = seq_to_vec(heap, v)
-                let hashes: Vec<i32> = Vec.with_capacity(items.len())
-                for item in items {
-                    hashes.push(hasheq_ro(heap, item))
+                let elems = seq_to_elems(heap, v)
+                let hashes: Vec<i32> = Vec.with_capacity(elems.len())
+                for e in elems {
+                    hashes.push(seq_elem_hasheq(heap, e, for_hamt_routing))
                 }
                 return jolt.vm.intern.hash_ordered(hashes)
             }
-            .Cons { .. } | .SubVec { .. } | .Queue { .. } => {
-                let items = seq_to_vec(heap, v)
-                let hashes: Vec<i32> = Vec.with_capacity(items.len())
-                for item in items {
-                    hashes.push(hasheq_ro(heap, item))
+            .Cons { .. } | .SubVec { .. } | .Queue { .. }
+            | .Range { .. } | .LazySeq { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => {
+                let elems = seq_to_elems(heap, v)
+                let hashes: Vec<i32> = Vec.with_capacity(elems.len())
+                for e in elems {
+                    hashes.push(seq_elem_hasheq(heap, e, for_hamt_routing))
                 }
                 return jolt.vm.intern.hash_ordered(hashes)
             }
             .MapEntry { key, val } => {
-                return jolt.vm.intern.hash_map_entry(hasheq_ro(heap, key), hasheq_ro(heap, val))
+                return jolt.vm.intern.hash_map_entry(hasheq_impl(heap, key, for_hamt_routing), hasheq_impl(heap, val, for_hamt_routing))
             }
             .ArrayMap { hash_cache, has_hash, .. } | .HashMap { hash_cache, has_hash, .. } => {
-                if has_hash {
+                if has_hash && !for_hamt_routing {
                     return hash_cache
                 }
                 let entries = map_entries_raw(heap, v)
                 let hashes: Vec<i32> = Vec.with_capacity(entries.len())
                 for pair in entries {
-                    hashes.push(jolt.vm.intern.hash_map_entry(hasheq_ro(heap, pair.0), hasheq_ro(heap, pair.1)))
+                    hashes.push(jolt.vm.intern.hash_map_entry(hasheq_impl(heap, pair.0, for_hamt_routing), hasheq_impl(heap, pair.1, for_hamt_routing)))
                 }
                 return jolt.vm.intern.hash_unordered(hashes)
             }
             .SortedMap { entries, .. } => {
                 let hashes: Vec<i32> = Vec.with_capacity(entries.len())
                 for pair in entries {
-                    hashes.push(jolt.vm.intern.hash_map_entry(hasheq_ro(heap, pair.0), hasheq_ro(heap, pair.1)))
+                    hashes.push(jolt.vm.intern.hash_map_entry(hasheq_impl(heap, pair.0, for_hamt_routing), hasheq_impl(heap, pair.1, for_hamt_routing)))
                 }
                 return jolt.vm.intern.hash_unordered(hashes)
             }
@@ -1740,7 +2681,7 @@ pub fn hasheq_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
                 let entries = map_entries_raw(heap, map_val)
                 let hashes: Vec<i32> = Vec.with_capacity(entries.len())
                 for pair in entries {
-                    hashes.push(hasheq_ro(heap, pair.0))
+                    hashes.push(hasheq_impl(heap, pair.0, for_hamt_routing))
                 }
                 return jolt.vm.intern.hash_unordered(hashes)
             }
@@ -1748,9 +2689,23 @@ pub fn hasheq_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
                 let entries = map_entries_raw(heap, smap_val)
                 let hashes: Vec<i32> = Vec.with_capacity(entries.len())
                 for pair in entries {
-                    hashes.push(hasheq_ro(heap, pair.0))
+                    hashes.push(hasheq_impl(heap, pair.0, for_hamt_routing))
                 }
                 return jolt.vm.intern.hash_unordered(hashes)
+            }
+            .RecordInstance { type_id, fields, ext_map, .. } => {
+                let hashes: Vec<i32> = Vec.with_capacity(fields.len() + 1)
+                hashes.push(jolt.vm.intern.hash_int(type_id.to_i32()))
+                for fv in fields {
+                    hashes.push(hasheq_impl(heap, fv, for_hamt_routing))
+                }
+                let fh = jolt.vm.intern.hash_ordered(hashes)
+                let ext_h = if ext_map.is_nil() || (is_map_val(heap, ext_map) && map_count(heap, ext_map) == 0u32) {
+                    0
+                } else {
+                    hasheq_impl(heap, ext_map, for_hamt_routing)
+                }
+                return jolt.vm.intern.hash_combine(fh, ext_h)
             }
             _ => {
                 return jolt.vm.intern.hash_int64(u.to_i64()) & 0x7fff_ffff
@@ -1758,6 +2713,14 @@ pub fn hasheq_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
         }
     }
     0
+}
+
+pub fn hasheq_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
+    hasheq_impl(heap, v, false)
+}
+
+priv fn hamt_key_hash(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
+    hasheq_impl(heap, v, true)
 }
 
 priv fn obj_set_hash_cache(mut heap: jolt.vm.heap.Heap, u: u64, h: i32) {
@@ -1867,7 +2830,7 @@ pub fn compare_vals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.v
             }
             return .Ok(ord)
         }
-        return .Ok(exact_num_cmp(heap, a, b))
+        return exact_num_cmp(heap, a, b)
     }
     if is_vector_or_subvec(heap, a) && is_vector_or_subvec(heap, b) {
         let ca = vec_count(heap, a)
@@ -2119,7 +3082,7 @@ pub fn vec_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
     match heap.objs[u].obj {
         .Vector { count, .. } => count
         .SubVec { start, end, .. } => end - start
-        .TransientVector { count, .. } => count
+        .TransientVector { count, persisted, .. } => if persisted { 0u32 } else { count }
         .MapEntry { .. } => 2
         _ => 0
     }
@@ -2174,6 +3137,13 @@ pub fn vec_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Resu
     }
 }
 
+priv fn subvec_conj_with_meta(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: jolt.vm.value.JVal, meta: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let items = seq_to_vec(heap, v)
+    items.push(item)
+    let nv = vec_from_slice(mut heap, items)
+    coll_with_meta(mut heap, nv, meta)
+}
+
 @overflow(wrap)
 pub fn vec_conj(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     if !v.is_obj() {
@@ -2183,10 +3153,8 @@ pub fn vec_conj(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: jolt.v
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .Err("invalid vector")
     }
-    if heap.objs[u].obj is .SubVec { .. } {
-        let items = seq_to_vec(heap, v)
-        items.push(item)
-        return .Ok(vec_from_slice(mut heap, items))
+    if heap.objs[u].obj is .SubVec { meta, .. } {
+        return subvec_conj_with_meta(mut heap, v, item, meta)
     }
     let (count, shift, root, meta) = match heap.objs[u].obj {
         .Vector { count, shift, root, meta, .. } => (count, shift, root, meta)
@@ -2245,10 +3213,7 @@ pub fn vec_assoc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32, v
     if heap.objs[u].obj is .SubVec { vec_val, start, end, meta } {
         let len = end - start
         if idx == len {
-            let items = seq_to_vec(heap, v)
-            items.push(val)
-            let nv = vec_from_slice(mut heap, items)
-            return coll_with_meta(mut heap, nv, meta)
+            return subvec_conj_with_meta(mut heap, v, val, meta)
         }
         if idx > len {
             return .Err("IndexOutOfBoundsException")
@@ -2373,6 +3338,9 @@ pub fn vec_pop(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jol
 }
 
 pub fn vec_subvec(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, start: u32, end: u32) -> Result<jolt.vm.value.JVal, str> {
+    if !is_vector_or_subvec(heap, v) {
+        return .Err("ClassCastException: subvec requires persistent vector")
+    }
     let cnt = vec_count(heap, v)
     if start > end || end > cnt {
         return .Err("IndexOutOfBoundsException")
@@ -2394,26 +3362,42 @@ pub fn vec_subvec(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, start: u32
     }))
 }
 
-pub fn vec_transient(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
-    let edit_id = jolt.vm.heap.next_edit(mut heap)
+pub fn vec_transient_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !v.is_obj() {
+        return .Err("ClassCastException: collection is not editable")
+    }
     let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("ClassCastException: collection is not editable")
+    }
     let (count, shift, root) = match heap.objs[u].obj {
         .Vector { count, shift, root, .. } => (count, shift, root)
-        _ => (0u32, 5u8, jolt.vm.value.NO_ID)
+        _ => return .Err("ClassCastException: collection is not editable")
     }
+    let edit_id = jolt.vm.heap.next_edit(mut heap)
     let copied_tail: Vec<jolt.vm.value.JVal> = []
     match heap.objs[u].obj {
         .Vector { tail, .. } => Vec.append_copy(mut copied_tail, tail)
         _ => ()
     }
-    jolt.vm.heap.alloc_obj(mut heap, .TransientVector {
+    .Ok(jolt.vm.heap.alloc_obj(mut heap, .TransientVector {
         edit_id
         count
         shift
         root
         tail: move copied_tail
         persisted: false
-    })
+    }))
+}
+
+pub fn vec_transient(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    match vec_transient_checked(mut heap, v) {
+        .Ok(tv) => tv
+        .Err(_) => {
+            assert false
+            jolt.vm.value.JVal.nil()
+        }
+    }
 }
 
 priv fn tvec_push_tail_inplace(mut heap: jolt.vm.heap.Heap, u: u64, item: jolt.vm.value.JVal, next_count: u32) {
@@ -2461,7 +3445,13 @@ priv fn tvec_pop_tail_inplace(mut heap: jolt.vm.heap.Heap, u: u64, next_count: u
 
 @overflow(wrap)
 pub fn tvec_conj(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !tv.is_obj() {
+        return .Err("not a transient vector")
+    }
     let u = tv.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a transient vector")
+    }
     let (edit_id, count, shift, root, persisted) = match heap.objs[u].obj {
         .TransientVector { edit_id, count, shift, root, persisted, .. } => (edit_id, count, shift, root, persisted)
         _ => return .Err("not a transient vector")
@@ -2504,7 +3494,13 @@ pub fn tvec_conj(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, item: jolt
 }
 
 pub fn tvec_assoc(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, idx: u32, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !tv.is_obj() {
+        return .Err("not a transient vector")
+    }
     let u = tv.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a transient vector")
+    }
     let (edit_id, count, shift, root, persisted) = match heap.objs[u].obj {
         .TransientVector { edit_id, count, shift, root, persisted, .. } => (edit_id, count, shift, root, persisted)
         _ => return .Err("not a transient vector")
@@ -2529,7 +3525,13 @@ pub fn tvec_assoc(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, idx: u32,
 }
 
 pub fn tvec_pop(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !tv.is_obj() {
+        return .Err("not a transient vector")
+    }
     let u = tv.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a transient vector")
+    }
     let (edit_id, count, shift, root, persisted) = match heap.objs[u].obj {
         .TransientVector { edit_id, count, shift, root, persisted, .. } => (edit_id, count, shift, root, persisted)
         _ => return .Err("not a transient vector")
@@ -2586,7 +3588,13 @@ pub fn tvec_pop(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal) -> Result<j
 }
 
 pub fn tvec_persistent(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !tv.is_obj() {
+        return .Err("not a transient vector")
+    }
     let u = tv.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a transient vector")
+    }
     let (count, shift, root, persisted) = match heap.objs[u].obj {
         .TransientVector { count, shift, root, persisted, .. } => (count, shift, root, persisted)
         _ => return .Err("not a transient vector")
@@ -2676,7 +3684,7 @@ priv fn hamt_lookup(heap: jolt.vm.heap.Heap, node_id: u32, shift: u32, hash: i32
             let idx = hamt_index(bitmap, bit)
             match entries[idx] {
                 .Kv { key: ek, val: ev } => {
-                    if equiv(heap, ek, key) { .Some(ev) } else { .None }
+                    if key_matches(heap, ek, key) { .Some(ev) } else { .None }
                 }
                 .SubNode { node_id: cid } => hamt_lookup(heap, cid, shift + 5u32, hash, key)
             }
@@ -2686,7 +3694,7 @@ priv fn hamt_lookup(heap: jolt.vm.heap.Heap, node_id: u32, shift: u32, hash: i32
                 return .None
             }
             for i in 0..keys.len() {
-                if equiv(heap, keys[i], key) {
+                if key_matches(heap, keys[i], key) {
                     return .Some(vals[i])
                 }
             }
@@ -2814,7 +3822,7 @@ priv fn hamt_assoc(
         }
         match existing {
             .Kv { key: ek, val: ev } => {
-                if equiv(heap, ek, key) {
+                if key_matches(heap, ek, key) {
                     if identical(ev, val) {
                         return (node_id, false, false)
                     }
@@ -2822,7 +3830,7 @@ priv fn hamt_assoc(
                     hamt_bitmap_set_entry(mut heap, ret, idx, .Kv { key: ek, val })
                     return (ret, false, true)
                 }
-                let eh = hasheq_ro(heap, ek)
+                let eh = hamt_key_hash(heap, ek)
                 let child = hamt_make_two(mut heap, edit_id, shift + 5u32, eh, ek, ev, hash, key, val)
                 let ret = ensure_editable_hamt_node(mut heap, edit_id, node_id)
                 hamt_bitmap_set_entry(mut heap, ret, idx, .SubNode { node_id: child })
@@ -2850,7 +3858,7 @@ priv fn hamt_assoc(
         match heap.hamt_nodes[node_id.to_u64()].kind {
             .Collision { keys, vals, .. } => {
                 for i in 0..keys.len() {
-                    if equiv(heap, keys[i], key) {
+                    if key_matches(heap, keys[i], key) {
                         found = .Some(i)
                         same_val = identical(vals[i], val)
                         break
@@ -2910,7 +3918,7 @@ priv fn hamt_dissoc(
         }
         match existing {
             .Kv { key: ek, .. } => {
-                if !equiv(heap, ek, key) {
+                if !key_matches(heap, ek, key) {
                     return (node_id, false)
                 }
                 if entry_len == 1 {
@@ -2996,7 +4004,7 @@ priv fn hamt_dissoc(
             let fi: Option<u64> = .None
             if h == hash {
                 for i in 0..keys.len() {
-                    if equiv(heap, keys[i], key) {
+                    if key_matches(heap, keys[i], key) {
                         fi = .Some(i)
                         break
                     }
@@ -3094,7 +4102,7 @@ pub fn map_count(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> u32 {
     match heap.objs[u].obj {
         .ArrayMap { keys, .. } => keys.len().to_u32()
         .HashMap { count, .. } => count
-        .TransientMap { count, .. } => count
+        .TransientMap { count, persisted, .. } => if persisted { 0u32 } else { count }
         .SortedMap { entries, .. } => entries.len().to_u32()
         _ => 0
     }
@@ -3111,7 +4119,7 @@ priv fn map_get_opt(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm
     match heap.objs[u].obj {
         .ArrayMap { keys, vals, .. } => {
             for i in 0..keys.len() {
-                if equiv(heap, keys[i], key) {
+                if key_matches(heap, keys[i], key) {
                     return .Some(vals[i])
                 }
             }
@@ -3121,7 +4129,7 @@ priv fn map_get_opt(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm
             if key.is_nil() {
                 return if has_null { .Some(null_val) } else { .None }
             }
-            let h = hasheq_ro(heap, key)
+            let h = hamt_key_hash(heap, key)
             hamt_lookup(heap, root, 0u32, h, key)
         }
         .TransientMap { root, has_null, null_val, persisted, .. } => {
@@ -3131,7 +4139,7 @@ priv fn map_get_opt(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm
             if key.is_nil() {
                 return if has_null { .Some(null_val) } else { .None }
             }
-            let h = hasheq_ro(heap, key)
+            let h = hamt_key_hash(heap, key)
             hamt_lookup(heap, root, 0u32, h, key)
         }
         .SortedMap { entries, .. } => {
@@ -3150,6 +4158,20 @@ priv fn map_get_opt(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm
 
 pub fn map_get(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm.value.JVal, not_found: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     map_get_opt(heap, m, key) ?? not_found
+}
+
+pub fn map_get_checked(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm.value.JVal, not_found: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if m.is_obj() {
+        let u = m.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            if heap.objs[u].obj is .TransientMap { persisted, .. } {
+                if persisted {
+                    return .Err("Transient used after persistent! call")
+                }
+            }
+        }
+    }
+    .Ok(map_get(heap, m, key, not_found))
 }
 
 pub fn map_contains(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> bool {
@@ -3210,7 +4232,7 @@ pub fn map_assoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.v
                 let fi: Option<u64> = .None
                 let sv = false
                 for i in 0..keys.len() {
-                    if equiv(heap, keys[i], key) {
+                    if key_matches(heap, keys[i], key) {
                         fi = .Some(i)
                         sv = identical(vals[i], val)
                         break
@@ -3275,7 +4297,7 @@ pub fn map_assoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.v
                 null_val = pair.1
                 count += 1
             } else {
-                let h = hasheq_ro(heap, pair.0)
+                let h = hamt_key_hash(heap, pair.0)
                 let (nr, added, _) = hamt_assoc(mut heap, edit_id, root, 0u32, h, pair.0, pair.1)
                 root = nr
                 if added {
@@ -3290,7 +4312,7 @@ pub fn map_assoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.v
             has_null = true
             null_val = val
         } else {
-            let h = hasheq_ro(heap, key)
+            let h = hamt_key_hash(heap, key)
             let (nr, added, _) = hamt_assoc(mut heap, edit_id, root, 0u32, h, key, val)
             root = nr
             if added {
@@ -3323,7 +4345,7 @@ pub fn map_assoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.v
                 has_hash: false
             }))
         }
-        let h = hasheq_ro(heap, key)
+        let h = hamt_key_hash(heap, key)
         let (new_root, added, changed) = hamt_assoc(mut heap, 0, root, 0u32, h, key, val)
         if !changed {
             return .Ok(m)
@@ -3382,7 +4404,7 @@ pub fn map_dissoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.
             .ArrayMap { keys, meta, .. } => {
                 let fi: Option<u64> = .None
                 for i in 0..keys.len() {
-                    if equiv(heap, keys[i], key) {
+                    if key_matches(heap, keys[i], key) {
                         fi = .Some(i)
                         break
                     }
@@ -3436,7 +4458,7 @@ pub fn map_dissoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.
                 has_hash: false
             }))
         }
-        let h = hasheq_ro(heap, key)
+        let h = hamt_key_hash(heap, key)
         let (new_root, removed) = hamt_dissoc(mut heap, 0, root, 0u32, h, key)
         if !removed {
             return .Ok(m)
@@ -3477,19 +4499,29 @@ pub fn map_dissoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.
     .Err("not a map")
 }
 
-pub fn map_transient(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
-    let edit_id = jolt.vm.heap.next_edit(mut heap)
+pub fn map_transient_checked(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !m.is_obj() {
+        return .Err("ClassCastException: collection is not editable")
+    }
     let u = m.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("ClassCastException: collection is not editable")
+    }
     if heap.objs[u].obj is .HashMap { count, root, has_null, null_val, .. } {
-        return jolt.vm.heap.alloc_obj(mut heap, .TransientMap {
+        let edit_id = jolt.vm.heap.next_edit(mut heap)
+        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .TransientMap {
             edit_id
             persisted: false
             count
             root
             has_null
             null_val
-        })
+        }))
     }
+    if !(heap.objs[u].obj is .ArrayMap { .. }) {
+        return .Err("ClassCastException: collection is not editable")
+    }
+    let edit_id = jolt.vm.heap.next_edit(mut heap)
     let existing = map_entries_raw(heap, m)
     let tm = jolt.vm.heap.alloc_obj(mut heap, .TransientMap {
         edit_id
@@ -3500,13 +4532,29 @@ pub fn map_transient(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> jolt
         null_val: jolt.vm.value.JVal.nil()
     })
     for pair in existing {
-        let _ = tmap_assoc(mut heap, tm, pair.0, pair.1)
+        let _ = tmap_assoc(mut heap, tm, pair.0, pair.1)?
     }
-    tm
+    .Ok(tm)
+}
+
+pub fn map_transient(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    match map_transient_checked(mut heap, m) {
+        .Ok(tm) => tm
+        .Err(_) => {
+            assert false
+            jolt.vm.value.JVal.nil()
+        }
+    }
 }
 
 pub fn tmap_assoc(mut heap: jolt.vm.heap.Heap, tm: jolt.vm.value.JVal, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !tm.is_obj() {
+        return .Err("not a transient map")
+    }
     let u = tm.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a transient map")
+    }
     let (edit_id, persisted, count, root, has_null, null_val) = match heap.objs[u].obj {
         .TransientMap { edit_id, persisted, count, root, has_null, null_val } => (edit_id, persisted, count, root, has_null, null_val)
         _ => return .Err("not a transient map")
@@ -3526,7 +4574,7 @@ pub fn tmap_assoc(mut heap: jolt.vm.heap.Heap, tm: jolt.vm.value.JVal, key: jolt
         }
         return .Ok(tm)
     }
-    let h = hasheq_ro(heap, key)
+    let h = hamt_key_hash(heap, key)
     let (new_root, added, changed) = hamt_assoc(mut heap, edit_id, root, 0u32, h, key, val)
     if changed {
         let next_cnt = if added { count + 1u32 } else { count }
@@ -3543,7 +4591,13 @@ pub fn tmap_assoc(mut heap: jolt.vm.heap.Heap, tm: jolt.vm.value.JVal, key: jolt
 }
 
 pub fn tmap_dissoc(mut heap: jolt.vm.heap.Heap, tm: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !tm.is_obj() {
+        return .Err("not a transient map")
+    }
     let u = tm.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a transient map")
+    }
     let (edit_id, persisted, count, root, has_null, null_val) = match heap.objs[u].obj {
         .TransientMap { edit_id, persisted, count, root, has_null, null_val } => (edit_id, persisted, count, root, has_null, null_val)
         _ => return .Err("not a transient map")
@@ -3564,7 +4618,7 @@ pub fn tmap_dissoc(mut heap: jolt.vm.heap.Heap, tm: jolt.vm.value.JVal, key: jol
         }
         return .Ok(tm)
     }
-    let h = hasheq_ro(heap, key)
+    let h = hamt_key_hash(heap, key)
     let (new_root, removed) = hamt_dissoc(mut heap, edit_id, root, 0u32, h, key)
     if removed {
         heap.objs[u].obj = .TransientMap {
@@ -3580,7 +4634,13 @@ pub fn tmap_dissoc(mut heap: jolt.vm.heap.Heap, tm: jolt.vm.value.JVal, key: jol
 }
 
 pub fn tmap_persistent(mut heap: jolt.vm.heap.Heap, tm: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !tm.is_obj() {
+        return .Err("not a transient map")
+    }
     let u = tm.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a transient map")
+    }
     let (persisted, count, root, has_null, null_val) = match heap.objs[u].obj {
         .TransientMap { persisted, count, root, has_null, null_val, .. } => (persisted, count, root, has_null, null_val)
         _ => return .Err("not a transient map")
@@ -3649,7 +4709,7 @@ pub fn set_count(heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> u32 {
     }
     match heap.objs[u].obj {
         .HashSet { map_val, .. } => map_count(heap, map_val)
-        .TransientSet { tmap_val, .. } => map_count(heap, tmap_val)
+        .TransientSet { tmap_val, persisted } => if persisted { 0u32 } else { map_count(heap, tmap_val) }
         .SortedSet { smap_val, .. } => map_count(heap, smap_val)
         _ => 0
     }
@@ -3709,8 +4769,28 @@ pub fn set_get(heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: jolt.vm.val
     map_get(heap, mv, item, not_found)
 }
 
+pub fn set_get_checked(heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: jolt.vm.value.JVal, not_found: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if s.is_obj() {
+        let u = s.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            if heap.objs[u].obj is .TransientSet { persisted, .. } {
+                if persisted {
+                    return .Err("Transient used after persistent! call")
+                }
+            }
+        }
+    }
+    .Ok(set_get(heap, s, item, not_found))
+}
+
 pub fn set_conj(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !s.is_obj() {
+        return .Err("not a set")
+    }
     let u = s.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a set")
+    }
     match heap.objs[u].obj {
         .HashSet { map_val, meta } => {
             if map_contains(heap, map_val, item) {
@@ -3731,7 +4811,13 @@ pub fn set_conj(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: jolt.v
 }
 
 pub fn set_disj(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !s.is_obj() {
+        return .Err("not a set")
+    }
     let u = s.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a set")
+    }
     match heap.objs[u].obj {
         .HashSet { map_val, meta } => {
             let nm = map_dissoc(mut heap, map_val, item)?
@@ -3754,18 +4840,56 @@ pub fn set_disj(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: jolt.v
     }
 }
 
-pub fn set_transient(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+pub fn set_transient_checked(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !s.is_obj() {
+        return .Err("ClassCastException: collection is not editable")
+    }
     let u = s.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("ClassCastException: collection is not editable")
+    }
     let mv = match heap.objs[u].obj {
         .HashSet { map_val, .. } => map_val
-        _ => heap.empty_map_val
+        _ => return .Err("ClassCastException: collection is not editable")
     }
-    let tm = map_transient(mut heap, mv)
-    jolt.vm.heap.alloc_obj(mut heap, .TransientSet { tmap_val: tm, persisted: false })
+    let tm = map_transient_checked(mut heap, mv)?
+    .Ok(jolt.vm.heap.alloc_obj(mut heap, .TransientSet { tmap_val: tm, persisted: false }))
+}
+
+pub fn set_transient(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    match set_transient_checked(mut heap, s) {
+        .Ok(ts) => ts
+        .Err(_) => {
+            assert false
+            jolt.vm.value.JVal.nil()
+        }
+    }
+}
+
+pub fn coll_transient(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !v.is_obj() {
+        return .Err("ClassCastException: collection is not editable")
+    }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("ClassCastException: collection is not editable")
+    }
+    match heap.objs[u].obj {
+        .Vector { .. } => vec_transient_checked(mut heap, v)
+        .ArrayMap { .. } | .HashMap { .. } => map_transient_checked(mut heap, v)
+        .HashSet { .. } => set_transient_checked(mut heap, v)
+        _ => .Err("ClassCastException: collection is not editable")
+    }
 }
 
 pub fn tset_conj(mut heap: jolt.vm.heap.Heap, ts: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !ts.is_obj() {
+        return .Err("not a transient set")
+    }
     let u = ts.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a transient set")
+    }
     let (tm, persisted) = match heap.objs[u].obj {
         .TransientSet { tmap_val, persisted } => (tmap_val, persisted)
         _ => return .Err("not a transient set")
@@ -3778,7 +4902,13 @@ pub fn tset_conj(mut heap: jolt.vm.heap.Heap, ts: jolt.vm.value.JVal, item: jolt
 }
 
 pub fn tset_disj(mut heap: jolt.vm.heap.Heap, ts: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !ts.is_obj() {
+        return .Err("not a transient set")
+    }
     let u = ts.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a transient set")
+    }
     let (tm, persisted) = match heap.objs[u].obj {
         .TransientSet { tmap_val, persisted } => (tmap_val, persisted)
         _ => return .Err("not a transient set")
@@ -3791,7 +4921,13 @@ pub fn tset_disj(mut heap: jolt.vm.heap.Heap, ts: jolt.vm.value.JVal, item: jolt
 }
 
 pub fn tset_persistent(mut heap: jolt.vm.heap.Heap, ts: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !ts.is_obj() {
+        return .Err("not a transient set")
+    }
     let u = ts.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a transient set")
+    }
     let (tm, persisted) = match heap.objs[u].obj {
         .TransientSet { tmap_val, persisted } => (tmap_val, persisted)
         _ => return .Err("not a transient set")
@@ -3847,7 +4983,13 @@ pub fn queue_empty(mut heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
 }
 
 pub fn queue_conj(mut heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !q.is_obj() {
+        return .Err("not a queue")
+    }
     let u = q.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a queue")
+    }
     let (front, rear, count, meta) = match heap.objs[u].obj {
         .Queue { front, rear, count, meta } => (front, rear, count, meta)
         _ => return .Err("not a queue")
@@ -3861,7 +5003,13 @@ pub fn queue_conj(mut heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal, item: jolt
 }
 
 pub fn queue_peek(heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if !q.is_obj() {
+        return jolt.vm.value.JVal.nil()
+    }
     let u = q.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return jolt.vm.value.JVal.nil()
+    }
     match heap.objs[u].obj {
         .Queue { front, count, .. } => {
             if count == 0 || !front.is_obj() {
@@ -3877,7 +5025,13 @@ pub fn queue_peek(heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> jolt.vm.val
 }
 
 pub fn queue_pop(mut heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !q.is_obj() {
+        return .Err("not a queue")
+    }
     let u = q.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .Err("not a queue")
+    }
     let (front, rear, count, meta) = match heap.objs[u].obj {
         .Queue { front, rear, count, meta } => (front, rear, count, meta)
         _ => return .Err("not a queue")
@@ -3919,37 +5073,85 @@ pub fn queue_pop(mut heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> Result<j
 // Generic collection & metadata ops
 // ============================================================================
 
+pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u32, str> {
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            match heap.objs[u].obj {
+                .TransientVector { persisted, .. } => {
+                    if persisted { return .Err("Transient used after persistent! call") }
+                }
+                .TransientMap { persisted, .. } => {
+                    if persisted { return .Err("Transient used after persistent! call") }
+                }
+                .TransientSet { persisted, .. } => {
+                    if persisted { return .Err("Transient used after persistent! call") }
+                }
+                _ => ()
+            }
+        }
+    }
+    .Ok(coll_count(heap, v))
+}
+
 pub fn coll_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
-    if v.is_nil() {
-        return 0
-    }
-    if v.is_string() {
-        return jolt.vm.intern.codepoint_len(heap.intern.strings, v.as_string_id())
-    }
-    if !v.is_obj() {
-        return 0
-    }
-    let u = v.as_obj_id().to_u64()
-    if u >= heap.objs.len() || !heap.objs[u].alive {
-        return 0
-    }
-    match heap.objs[u].obj {
-        .EmptyList { .. } => 0
-        .List { count, .. } => count
-        .Vector { count, .. } => count
-        .SubVec { start, end, .. } => end - start
-        .TransientVector { count, .. } => count
-        .ArrayMap { keys, .. } => keys.len().to_u32()
-        .HashMap { count, .. } => count
-        .TransientMap { count, .. } => count
-        .SortedMap { entries, .. } => entries.len().to_u32()
-        .MapEntry { .. } => 2
-        .HashSet { map_val, .. } => map_count(heap, map_val)
-        .TransientSet { tmap_val, .. } => map_count(heap, tmap_val)
-        .SortedSet { smap_val, .. } => map_count(heap, smap_val)
-        .Queue { count, .. } => count
-        .Cons { .. } => seq_to_vec(heap, v).len().to_u32()
-        _ => 0
+    let cur = v
+    let acc: u32 = 0
+    loop {
+        if cur.is_nil() {
+            return acc
+        }
+        if cur.is_string() {
+            return acc + jolt.vm.intern.codepoint_len(heap.intern.strings, cur.as_string_id())
+        }
+        if !cur.is_obj() {
+            return acc
+        }
+        let u = cur.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive {
+            return acc
+        }
+        match heap.objs[u].obj {
+            .EmptyList { .. } => return acc
+            .List { count, .. } => return acc + count
+            .Vector { count, .. } => return acc + count
+            .SubVec { start, end, .. } => return acc + (end - start)
+            .TransientVector { count, persisted, .. } => return if persisted { acc } else { acc + count }
+            .ArrayMap { keys, .. } => return acc + keys.len().to_u32()
+            .HashMap { count, .. } => return acc + count
+            .TransientMap { count, persisted, .. } => return if persisted { acc } else { acc + count }
+            .SortedMap { entries, .. } => return acc + entries.len().to_u32()
+            .MapEntry { .. } => return acc + 2u32
+            .HashSet { map_val, .. } => return acc + map_count(heap, map_val)
+            .TransientSet { tmap_val, persisted } => return if persisted { acc } else { acc + map_count(heap, tmap_val) }
+            .SortedSet { smap_val, .. } => return acc + map_count(heap, smap_val)
+            .Queue { count, .. } => return acc + count
+            .Cons { more, .. } => {
+                acc += 1u32
+                cur = more
+            }
+            .ChunkedSeq { chunk, offset, more, .. } => {
+                if offset.to_u64() < chunk.len() {
+                    acc += (chunk.len() - offset.to_u64()).to_u32()
+                }
+                cur = more
+            }
+            .LazySeq { seq_val, realized, .. } => {
+                if !realized {
+                    return acc
+                }
+                cur = seq_val
+            }
+            .Range { .. } => return acc + range_count_u32(heap, cur)
+            .StringSeq { str_val, idx } => {
+                if !str_val.is_string() {
+                    return acc
+                }
+                let n = jolt.vm.intern.codepoint_len(heap.intern.strings, str_val.as_string_id())
+                return if idx >= n { acc } else { acc + (n - idx) }
+            }
+            _ => return acc
+        }
     }
 }
 
@@ -3970,6 +5172,64 @@ pub fn coll_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Res
     .Ok(items[idx.to_u64()])
 }
 
+pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Result<jolt.vm.value.JVal, str> {
+    if v.is_string() {
+        return match jolt.vm.intern.nth_codepoint(heap.intern.strings, v.as_string_id(), idx) {
+            .Some(cp) => .Ok(jolt.vm.value.JVal.char_val(cp))
+            .None => .Err("StringIndexOutOfBoundsException")
+        }
+    }
+    if is_vector_or_subvec(heap, v) {
+        return vec_nth(heap, v, idx)
+    }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            if heap.objs[u].obj is .Range { is_long: true, cur_i64, end_i64, step_i64, .. } {
+                let cnt = range_long_count(cur_i64, end_i64, step_i64)
+                if idx.to_u64() >= cnt {
+                    return .Err("IndexOutOfBoundsException")
+                }
+                let val = cur_i64 + (idx.to_i64() * step_i64)
+                return .Ok(make_long(mut heap, val))
+            }
+        }
+    }
+    let items = seq_to_vec_alloc(mut heap, v)
+    if idx.to_u64() >= items.len() {
+        return .Err("IndexOutOfBoundsException")
+    }
+    .Ok(items[idx.to_u64()])
+}
+
+pub fn coll_get_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, key: jolt.vm.value.JVal, not_found: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if v.is_nil() {
+        return .Ok(not_found)
+    }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            match heap.objs[u].obj {
+                .TransientVector { persisted, .. } => {
+                    if persisted {
+                        return .Err("Transient used after persistent! call")
+                    }
+                    if as_i64_exact(heap, key) is .Some(idx) {
+                        if idx >= 0 {
+                            return .Ok(vec_nth(heap, v, idx.to_u32()).ok() ?? not_found)
+                        }
+                    }
+                    return .Ok(not_found)
+                }
+                .TransientMap { .. } => return map_get_checked(heap, v, key, not_found)
+                .TransientSet { .. } => return set_get_checked(heap, v, key, not_found)
+                _ => ()
+            }
+        }
+    }
+    .Ok(coll_get(heap, v, key, not_found))
+}
+
 pub fn coll_get(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, key: jolt.vm.value.JVal, not_found: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     if v.is_nil() {
         return not_found
@@ -3979,6 +5239,27 @@ pub fn coll_get(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, key: jolt.vm.val
     }
     if is_set_val(heap, v) {
         return set_get(heap, v, key, not_found)
+    }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            match heap.objs[u].obj {
+                .TransientVector { persisted, .. } => {
+                    if persisted {
+                        return not_found
+                    }
+                    if as_i64_exact(heap, key) is .Some(idx) {
+                        if idx >= 0 {
+                            return vec_nth(heap, v, idx.to_u32()).ok() ?? not_found
+                        }
+                    }
+                    return not_found
+                }
+                .TransientMap { .. } => return map_get(heap, v, key, not_found)
+                .TransientSet { .. } => return set_get(heap, v, key, not_found)
+                _ => ()
+            }
+        }
     }
     if is_vector_or_subvec(heap, v) {
         if as_i64_exact(heap, key) is .Some(idx) {

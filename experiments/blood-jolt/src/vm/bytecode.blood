@@ -373,6 +373,7 @@ pub struct ProtocolCallIC {
     pub type_id: u32
     pub version: u64
     pub method_fn: jolt.vm.value.JVal
+    pub method_idx: u16
 }
 
 @derive(Copy, Eq, Show)
@@ -457,7 +458,7 @@ pub fn add_get_field_ic(mut ic: IcTable) -> u8 {
     slot.to_u8()
 }
 
-pub fn add_protocol_call_ic(mut ic: IcTable, proto_id: u32) -> u8 {
+pub fn add_protocol_call_method_ic(mut ic: IcTable, proto_id: u32, method_idx: u16) -> u8 {
     let slot = ic.protocol_call.len()
     assert slot <= 255
     ic.protocol_call.push(ProtocolCallIC {
@@ -465,8 +466,13 @@ pub fn add_protocol_call_ic(mut ic: IcTable, proto_id: u32) -> u8 {
         type_id: jolt.vm.value.NO_ID
         version: 0
         method_fn: jolt.vm.value.JVal.unbound()
+        method_idx
     })
     slot.to_u8()
+}
+
+pub fn add_protocol_call_ic(mut ic: IcTable, proto_id: u32) -> u8 {
+    add_protocol_call_method_ic(mut ic, proto_id, 0u16)
 }
 
 pub fn add_invoke_method_ic(mut ic: IcTable, method_sym: u32) -> u8 {
@@ -588,9 +594,14 @@ priv fn verify_inner_op(
             check_reg(b, max_regs, pc, "coll")?
             check_reg_range(c, 2u32, max_regs, pc, "key+extra")
         }
-        OP_GET_KEYWORD_IC | OP_GET_FIELD_IC | OP_SET_FIELD_IC | OP_INSTANCE_OF => {
+        OP_GET_KEYWORD_IC | OP_GET_FIELD_IC | OP_SET_FIELD_IC => {
             check_reg(a, max_regs, pc, "a")?
             check_reg(b, max_regs, pc, "b")
+        }
+        OP_INSTANCE_OF => {
+            check_reg(a, max_regs, pc, "dst")?
+            check_reg(b, max_regs, pc, "obj")?
+            check_reg(c, max_regs, pc, "cls")
         }
         OP_JUMP => {
             let dest = resolve_rel_target(pc, sbx, code_len)?
@@ -635,8 +646,14 @@ priv fn verify_inner_op(
             check_reg(a, max_regs, pc, "ret")?
             check_reg_range(b, c + 1u32, max_regs, pc, "apply")
         }
-        OP_CALL_DIRECT_IC | OP_PROTOCOL_CALL_IC | OP_CALL_HOST | OP_INVOKE_STATIC | OP_INVOKE_METHOD_IC => {
+        OP_CALL_DIRECT_IC | OP_CALL_HOST | OP_INVOKE_STATIC | OP_INVOKE_METHOD_IC => {
             check_reg_range(a, c + 1u32, max_regs, pc, "ic_call")
+        }
+        OP_PROTOCOL_CALL_IC => {
+            if c < 1u32 {
+                return .Err("verify_proto pc=$pc: ProtocolCallIC requires argc >= 1")
+            }
+            check_reg_range(a, c + 1u32, max_regs, pc, "protocol_call")
         }
         OP_NEW_RECORD | OP_NEW_DEFTYPE | OP_NEW_INSTANCE => {
             check_reg_range(a, c + 1u32, max_regs, pc, "ctor")
@@ -646,10 +663,12 @@ priv fn verify_inner_op(
                 return .Err("verify_proto pc=$pc: Recur arity idx $c out of bounds")
             }
             let ar = proto.arities[c.to_u64()]
-            if b != ar.param_count.to_u32() {
-                return .Err("verify_proto pc=$pc: Recur argc $b != arity param_count ${ar.param_count}")
+            let expected = ar.param_count.to_u32() + (if ar.is_variadic { 1u32 } else { 0u32 })
+            if b != expected {
+                return .Err("verify_proto pc=$pc: Recur argc $b != expected $expected")
             }
-            check_reg_range(a, b, max_regs, pc, "recur_src")
+            check_reg_range(a, b, max_regs, pc, "recur_src")?
+            check_reg_range(0u32, b, max_regs, pc, "recur_dst")
         }
         OP_MAKE_VEC | OP_MAKE_SET | OP_MAKE_LIST => {
             check_reg(a, max_regs, pc, "dst")?
@@ -663,6 +682,28 @@ priv fn verify_inner_op(
             check_reg_range(a, b * 2u32, max_regs, pc, "bindings")
         }
         _ => .Err("verify_proto pc=$pc: unknown opcode $op")
+    }
+}
+
+priv fn is_terminator_op(op: u8) -> bool {
+    match op {
+        OP_RETURN | OP_THROW | OP_JUMP | OP_SWITCH_TABLE
+        | OP_TAIL_CALL | OP_RECUR | OP_END_FINALLY => true
+        _ => false
+    }
+}
+
+priv fn is_terminator_at(code: [u32], pc: u64) -> bool {
+    let word = code[pc]
+    let op = dec_op(word)
+    match op {
+        OP_WIDE_JUMP => dec_a(word) == WIDE_JUMP_UNCOND
+        OP_WIDE_ARG => {
+            let kind = dec_a(word)
+            kind == WIDE_ARG_TAIL_CALL || kind == WIDE_ARG_RECUR
+        }
+        OP_WIDE_REG => is_terminator_op(dec_a(word))
+        _ => is_terminator_op(op)
     }
 }
 
@@ -682,6 +723,7 @@ pub fn verify_proto(proto: FnProto) -> Result<(), str> {
 
     // Pass 1: build instruction-start bitmap and check truncation / unknown ops.
     let pc: u64 = 0
+    let last_pc: u64 = 0
     while pc < code_len {
         let word = proto.code[pc]
         let op = dec_op(word)
@@ -693,6 +735,7 @@ pub fn verify_proto(proto: FnProto) -> Result<(), str> {
             return .Err("verify_proto pc=$pc: truncated wide instruction (need $step words, code_len=$code_len)")
         }
         valid_pc[pc] = true
+        last_pc = pc
         pc += step
     }
 
@@ -703,8 +746,9 @@ pub fn verify_proto(proto: FnProto) -> Result<(), str> {
         if ar.max_regs > proto.max_regs {
             return .Err("verify_proto: arity[$i].max_regs (${ar.max_regs}) exceeds proto.max_regs (${proto.max_regs})")
         }
-        if ar.param_count.to_u32() > max_regs {
-            return .Err("verify_proto: arity[$i].param_count (${ar.param_count}) exceeds proto.max_regs ($max_regs)")
+        let req = ar.param_count.to_u32() + (if ar.is_variadic { 1u32 } else { 0u32 })
+        if req > ar.max_regs.to_u32() || req > max_regs {
+            return .Err("verify_proto: arity[$i] requires $req regs (param_count=${ar.param_count}, variadic=${ar.is_variadic}), exceeds arity/proto max_regs")
         }
     }
 
@@ -804,7 +848,13 @@ pub fn verify_proto(proto: FnProto) -> Result<(), str> {
                         if ret_reg.to_u64() >= proto.arities.len() {
                             return .Err("verify_proto pc=$pc32: wide recur arity idx $ret_reg out of bounds")
                         }
+                        let ar = proto.arities[ret_reg.to_u64()]
+                        let expected = ar.param_count.to_u32() + (if ar.is_variadic { 1u32 } else { 0u32 })
+                        if argc != expected {
+                            return .Err("verify_proto pc=$pc32: wide recur argc $argc != expected $expected")
+                        }
                         check_reg_range(base_reg, argc, max_regs, pc32, "wide_recur")?
+                        check_reg_range(0u32, argc, max_regs, pc32, "wide_recur_dst")?
                     }
                     WIDE_ARG_MAKE_VEC | WIDE_ARG_MAKE_SET | WIDE_ARG_MAKE_LIST => {
                         check_reg(ret_reg, max_regs, pc32, "wide_coll.dst")?
@@ -834,6 +884,9 @@ pub fn verify_proto(proto: FnProto) -> Result<(), str> {
                 pc += 1
             }
         }
+    }
+    if !is_terminator_at(proto.code, last_pc) {
+        return .Err("verify_proto pc=$last_pc: bytecode can fall off end of code")
     }
     .Ok(())
 }

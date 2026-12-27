@@ -373,16 +373,7 @@ priv fn trace_hamt_node(mut gc: GcState, mut heap: jolt.vm.heap.Heap, node_id: u
 }
 
 pub fn drain_trie_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
-    while !gc.obj_worklist.is_empty()
-        || !gc.vec_node_worklist.is_empty()
-        || !gc.hamt_node_worklist.is_empty()
-    {
-        while !gc.obj_worklist.is_empty() {
-            let last = gc.obj_worklist.len() - 1
-            let oid = gc.obj_worklist[last]
-            gc.obj_worklist.truncate(last)
-            trace_heap_obj(mut gc, mut heap, oid)
-        }
+    while !gc.vec_node_worklist.is_empty() || !gc.hamt_node_worklist.is_empty() {
         while !gc.vec_node_worklist.is_empty() {
             let last = gc.vec_node_worklist.len() - 1
             let vid = gc.vec_node_worklist[last]
@@ -399,7 +390,18 @@ pub fn drain_trie_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
 }
 
 priv fn drain_worklists(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
-    drain_trie_worklists(mut gc, mut heap)
+    while !gc.obj_worklist.is_empty()
+        || !gc.vec_node_worklist.is_empty()
+        || !gc.hamt_node_worklist.is_empty()
+    {
+        while !gc.obj_worklist.is_empty() {
+            let last = gc.obj_worklist.len() - 1
+            let oid = gc.obj_worklist[last]
+            gc.obj_worklist.truncate(last)
+            trace_heap_obj(mut gc, mut heap, oid)
+        }
+        drain_trie_worklists(mut gc, mut heap)
+    }
 }
 
 @overflow(wrap)
