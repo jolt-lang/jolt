@@ -649,6 +649,8 @@
 ;; sa-arch probes past it.
 (define (sa-arch-for-tag m)
   (cond ((sa-tag-contains? m "arm64") 'arm64)
+        ;; LoongArch's la64le contains "a6", and was taken for x86-64
+        ((sa-tag-contains? m "la64") 'other)
         ((sa-tag-contains? m "a6") 'x86-64)
         ((sa-tag-contains? m "i3") 'i386)
         (else 'other)))
@@ -722,6 +724,13 @@
                             (loop (fx+ i 1) (cons (integer->char b) acc)))))))
              (lambda () (foreign-free buf)))))))
 (define (sa-uname-machine) (sa-uname-field 4))
+
+;; (sa-machine-name) -> string | #f
+;; The machine as the OS spells it, what `uname -m` prints: for a host sa-arch
+;; calls 'other, whose name is still worth reporting. Contract: that string, for
+;; naming only (no logic branches on it). Degradation: #f.
+(define (sa-machine-name)
+  (and (not (eq? (sa-os-family) 'windows)) (sa-uname-machine)))
 
 ;; (sa-ios-device?) -> boolean
 ;; Whether this Darwin process runs on an iOS device rather than a Mac, which

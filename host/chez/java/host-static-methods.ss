@@ -1990,14 +1990,20 @@
     ((windows) "Windows")
     (else "Linux")))
 ;; os.arch in the JVM's spelling — libraries parse these exact strings
-;; (aarch64/amd64), not Chez's. An unrecognized arch answers the host tag,
-;; which is at least truthful.
-(define sys-os-arch
-  (case (sa-arch)
+;; (aarch64/amd64), not Chez's. Off the architectures sa-arch names, the JVM's
+;; spelling is the kernel's own (riscv64, ppc64le, loongarch64, s390x), except
+;; that every 32-bit ARM is "arm". The host tag answers only where the OS names no
+;; machine: it is Chez's word, and a bytecode build's (tpb64l) isn't the machine's.
+(define (sys-os-arch-for arch machine tag)
+  (case arch
     ((arm64) "aarch64")
     ((x86-64) "amd64")
     ((i386) "x86")
-    (else (sa-host-tag))))
+    (else (cond ((not machine) tag)
+                ((and (fx>=? (string-length machine) 3)
+                      (string=? (substring machine 0 3) "arm")) "arm")
+                (else machine)))))
+(define sys-os-arch (sys-os-arch-for (sa-arch) (sa-machine-name) (sa-host-tag)))
 ;; user.home, by the JVM's rule (java_props_md.c on Linux, NSHomeDirectory on
 ;; macOS): the home directory in the user's passwd entry. HOME is read only when
 ;; that entry has no usable directory (missing, empty or one character, as "/"
