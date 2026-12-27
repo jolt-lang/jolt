@@ -1546,6 +1546,7 @@ test "jolt_phase6b4_rt_deftype_fallthrough_and_vector_import" {
         ns_name: "__jolt.rt"
         is_record: false
         fields: ["x"]
+        field_index: jolt.vm.var_ns.build_field_index(["x"])
         field_kw_ids: [0u32]
         mutable_fields: [false]
         class_id: jolt.vm.var_ns.CLASS_USER_BASE + tid

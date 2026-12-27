@@ -305,6 +305,7 @@ pub fn alloc_fiber_slot(
         slot_idx: slot
     }
     vm.live_fiber_slots.push((slot, fid))
+    vm.active_fiber_count += 1u64
     (slot, fid, jolt.vm.value.JVal.obj_id(handle_obj_id))
 }
 
@@ -715,6 +716,7 @@ pub fn live_fibers_vec(mut vm: jolt.vm.eval.Vm) -> jolt.vm.value.JVal {
         }
     }
     vm.live_fiber_slots = move kept
+    vm.active_fiber_count = vm.live_fiber_slots.len()
     jolt.vm.ops.vec_from_slice(mut vm.heap, handles)
 }
 
@@ -933,6 +935,9 @@ pub fn finish_fiber(mut vm: jolt.vm.eval.Vm, slot: u32, dead: bool, payload: jol
         vm.fibers[su].state = .Done
         vm.fibers[su].result = payload
     }
+    if vm.active_fiber_count > 0u64 {
+        vm.active_fiber_count -= 1u64
+    }
     vm.fibers[su].mutator_state = .AtSafepoint
     vm.fibers[su].wait_claimed = true
     vm.fibers[su].has_deadline = false
@@ -947,6 +952,7 @@ pub fn finish_fiber(mut vm: jolt.vm.eval.Vm, slot: u32, dead: bool, payload: jol
     vm.fibers[su].regs.clear()
     vm.fibers[su].frames.clear()
     vm.fibers[su].host_frames.clear()
+    vm.fibers[su].host_cb_stack.clear()
     vm.fibers[su].extents.clear()
     vm.fibers[su].unwind_stack.clear()
     vm.fibers[su].kill_unwinding = false

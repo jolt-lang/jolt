@@ -6304,23 +6304,11 @@ pub fn dispatch_host(
                 let u = args[0].as_obj_id().to_u64()
                 if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
                     match vm.heap.objs[u].obj {
-                        .RecordInstance { type_id, fields, .. } => {
+                        .RecordInstance { type_id, fields, .. } | .DeftypeInstance { type_id, fields } => {
                             let tu = type_id.to_u64()
                             if tu < vm.env.types.len() {
-                                for i in 0..vm.env.types[tu].fields.len() {
-                                    if vm.env.types[tu].fields[i] == fname_v {
-                                        return .Ok(fields[i])
-                                    }
-                                }
-                            }
-                        }
-                        .DeftypeInstance { type_id, fields } => {
-                            let tu = type_id.to_u64()
-                            if tu < vm.env.types.len() {
-                                for i in 0..vm.env.types[tu].fields.len() {
-                                    if vm.env.types[tu].fields[i] == fname_v {
-                                        return .Ok(fields[i])
-                                    }
+                                if vm.env.types[tu].field_index.get_view(fname_v) is .Some(fi) {
+                                    return .Ok(fields[fi.to_owned().to_u64()])
                                 }
                             }
                         }
@@ -12842,6 +12830,48 @@ priv fn dispatch_interop_resumable(
 ) -> Option<jolt.vm.eval.HostStepResult> {
     if args.len() < 2 { return .None }
     let recv = args[0]
+    if recv.is_nil() || recv.is_fixnum() || jolt.vm.value.is_inline_f64_bits(recv.word) || recv.is_float32() || recv.is_bool() || recv.is_char() || recv.is_string() {
+        return .None
+    }
+    if recv.is_obj() {
+        let ru = recv.as_obj_id().to_u64()
+        if ru < vm.heap.objs.len() && vm.heap.objs[ru].alive {
+            if vm.heap.objs[ru].obj is .JvmObj { kind, .. } {
+                if kind != jolt.rt.jvm_nio_util.JVM_KIND_THREAD
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_THREAD_BUILDER
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_REF_QUEUE
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_WEAK_REF
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_CLEANABLE
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_HASH_SET
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_RW_LOCK
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_RW_READ_LOCK
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_RW_WRITE_LOCK
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_CONDITION
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_COUNT_DOWN_LATCH
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_SEMAPHORE
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_CYCLIC_BARRIER
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_FUTURE_TASK
+                    && kind != jolt.rt.jvm_nio_util.JVM_KIND_EXECUTOR
+                {
+                    if jolt.rt.jvm_nio_util.classify_jvm_coll(vm.heap, recv) == 0u8 {
+                        return .None
+                    }
+                    if args[1].is_string() {
+                        let mv = jolt.vm.intern.get_str_view(vm.heap.intern.strings, args[1].as_string_id())
+                        if mv != "equals" && mv != "hashCode" {
+                            return .None
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mname = get_name_str(vm.heap, args[1]).ok() ?? ""
     let rest: Vec<jolt.vm.value.JVal> = []
     for i in 2..args.len() { rest.push(args[i]) }
@@ -13069,7 +13099,8 @@ pub fn is_resumable_host_name(full: view str) -> bool {
         || full == "clojure.walk/walk"
         || full == "clojure.walk/postwalk"
         || full == "clojure.walk/prewalk"
-        || full.starts_with("__st/")
+        || full == "__st/conj" || full == "__st/assoc" || full == "__st/get"
+        || full == "__st/contains?" || full == "__st/find"
         || full == "clojure.core/conj"
         || full == "clojure.core/assoc"
         || full == "clojure.core/get"
@@ -13087,6 +13118,30 @@ pub fn is_resumable_host_name(full: view str) -> bool {
         || full.starts_with("clojure.stacktrace/")
         || full.starts_with("clojure.repl/")
         || full.starts_with("__se/")
+}
+
+priv fn classify_resumable_host_tag(fv: view str) -> u8 {
+    match fv {
+        "jolt.interop/invoke-method" | "clojure.core/invoke-method" | "clojure.core/__jvm_method" => 2u8
+        "jolt.interop/invoke-static" | "clojure.core/invoke-static" | "clojure.core/__jvm_static" => 3u8
+        "__st/conj" | "clojure.core/conj" => 4u8
+        "__st/assoc" | "clojure.core/assoc" => 5u8
+        "__st/get" | "clojure.core/get" => 6u8
+        "__st/contains?" | "clojure.core/contains?" => 7u8
+        "__st/find" | "clojure.core/find" => 8u8
+        "clojure.string/replace" => 9u8
+        "clojure.string/replace-first" => 10u8
+        "clojure.string/join" => 11u8
+        _ => if is_resumable_host_name(fv) { 12u8 } else { 1u8 }
+    }
+}
+
+priv fn is_deftype_or_custom_sorted(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return false }
+    if heap.objs[u].obj is .DeftypeInstance { .. } { return true }
+    jolt.vm.ops.is_custom_sorted(heap, v)
 }
 
 pub fn dispatch_host_resumable(
@@ -13110,16 +13165,72 @@ pub fn dispatch_host_resumable(
         }
     }
     let rtag = rt.resumable_tag_cache[hu]
+    if rtag == 0u8 {
+        rtag = classify_resumable_host_tag(vm.host_fns[hu].name)
+        rt.resumable_tag_cache[hu] = rtag
+    }
     if rtag == 1u8 {
         return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
     }
-    if rtag == 0u8 {
-        let fv: view str = vm.host_fns[hu].name
-        if !is_resumable_host_name(fv) {
-            rt.resumable_tag_cache[hu] = 1u8
+    if rtag == 2u8 {
+        if dispatch_interop_resumable(mut vm, mut rt, args) is .Some(hs) {
+            return move hs
+        }
+        return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
+    }
+    if rtag == 3u8 {
+        if dispatch_static_resumable(mut vm, mut rt, args) is .Some(hs) {
+            return move hs
+        }
+        return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
+    }
+    if rtag == 4u8 {
+        if args.len() < 2 || !is_deftype_or_custom_sorted(vm.heap, args[0]) {
             return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
         }
-        rt.resumable_tag_cache[hu] = 2u8
+        if jolt.rt.seq_transduce.dispatch_seq_resumable(mut vm, mut rt, "conj", args) is .Some(hs) {
+            return move hs
+        }
+        return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
+    }
+    if rtag == 5u8 {
+        if args.len() < 3 || !is_deftype_or_custom_sorted(vm.heap, args[0]) {
+            return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
+        }
+        if jolt.rt.seq_transduce.dispatch_seq_resumable(mut vm, mut rt, "assoc", args) is .Some(hs) {
+            return move hs
+        }
+        return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
+    }
+    if rtag == 6u8 {
+        if (args.len() != 2 && args.len() != 3) || !args[0].is_obj() || !(vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { .. }) {
+            return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
+        }
+        if jolt.rt.seq_transduce.dispatch_seq_resumable(mut vm, mut rt, "get", args) is .Some(hs) {
+            return move hs
+        }
+        return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
+    }
+    if rtag == 7u8 {
+        if args.len() != 2 || !args[0].is_obj() || !(vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { .. }) {
+            return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
+        }
+        if jolt.rt.seq_transduce.dispatch_seq_resumable(mut vm, mut rt, "contains?", args) is .Some(hs) {
+            return move hs
+        }
+        return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
+    }
+    if rtag == 8u8 {
+        if args.len() != 2 || !args[0].is_obj() || !(vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { .. }) {
+            return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
+        }
+        if jolt.rt.seq_transduce.dispatch_seq_resumable(mut vm, mut rt, "find", args) is .Some(hs) {
+            return move hs
+        }
+        return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
+    }
+    if (rtag == 9u8 || rtag == 10u8) && (args.len() != 3 || args[2].is_string()) {
+        return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
     }
     let nil_v = jolt.vm.value.JVal.nil()
     let full = vm.host_fns[hu].name.clone()
@@ -13682,16 +13793,27 @@ pub fn dispatch_host_io_resumable(
         }
     }
     let rtag = rt.resumable_tag_cache[hu]
+    if rtag == 0u8 {
+        rtag = classify_resumable_host_tag(vm.host_fns[hu].name)
+        rt.resumable_tag_cache[hu] = rtag
+    }
     if rtag == 1u8 {
         return res_to_step(dispatch_host_io(mut vm, mut rt, host_fn_id, args))
     }
-    if rtag == 0u8 {
-        let fv: view str = vm.host_fns[hu].name
-        if !is_resumable_host_name(fv) {
-            rt.resumable_tag_cache[hu] = 1u8
-            return res_to_step(dispatch_host_io(mut vm, mut rt, host_fn_id, args))
+    if rtag == 2u8 {
+        if dispatch_interop_resumable(mut vm, mut rt, args) is .Some(hs) {
+            return move hs
         }
-        rt.resumable_tag_cache[hu] = 2u8
+        return res_to_step(dispatch_host_io(mut vm, mut rt, host_fn_id, args))
+    }
+    if rtag == 3u8 {
+        if dispatch_static_resumable(mut vm, mut rt, args) is .Some(hs) {
+            return move hs
+        }
+        return res_to_step(dispatch_host_io(mut vm, mut rt, host_fn_id, args))
+    }
+    if rtag >= 4u8 && rtag <= 11u8 {
+        return dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
     }
     let full = vm.host_fns[hu].name.clone()
     if full == "jolt.interop/invoke-method" || full == "clojure.core/invoke-method" || full == "clojure.core/__jvm_method" {
@@ -13735,7 +13857,8 @@ pub fn dispatch_host_io_resumable(
         || full == "clojure.walk/walk"
         || full == "clojure.walk/postwalk"
         || full == "clojure.walk/prewalk"
-        || full.starts_with("__st/")
+        || full == "__st/conj" || full == "__st/assoc" || full == "__st/get"
+        || full == "__st/contains?" || full == "__st/find"
         || full == "clojure.core/conj"
         || full == "clojure.core/assoc"
         || full == "clojure.core/get"
@@ -15411,6 +15534,18 @@ priv fn dispatch_static_resumable(
     args: [jolt.vm.value.JVal]
 ) -> Option<jolt.vm.eval.HostStepResult> {
     if args.len() < 2 { return .None }
+    if args[1].is_string() {
+        let mv = jolt.vm.intern.get_str_view(vm.heap.intern.strings, args[1].as_string_id())
+        if mv != "startVirtualThread" && mv != "currentThread" && mv != "interrupted" && mv != "yield" && mv != "sleep" {
+            return .None
+        }
+    }
+    if args[0].is_string() {
+        let sv = jolt.vm.intern.get_str_view(vm.heap.intern.strings, args[0].as_string_id())
+        if sv.contains(".") && sv != "java.lang.Thread" {
+            return .None
+        }
+    }
     let cname_raw = get_name_str(vm.heap, args[0]).ok() ?? ""
     let cname = resolve_ns_imported_class_name(vm, rt, cname_raw)
     let member = get_name_str(vm.heap, args[1]).ok() ?? ""

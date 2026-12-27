@@ -2294,21 +2294,42 @@ priv fn equiv_lazy_depth(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: 
             }
             if heap.objs[ua].obj is .RecordInstance { type_id: ta, fields: fa, ext_map: ea, .. } {
                 if heap.objs[ub].obj is .RecordInstance { type_id: tb, fields: fb, ext_map: eb, .. } {
-                    if ta != tb || fa.len() != fb.len() {
+                    let n = fa.len()
+                    if ta != tb || n != fb.len() {
                         return .False
                     }
-                    let cfa: Vec<jolt.vm.value.JVal> = []
-                    let cfb: Vec<jolt.vm.value.JVal> = []
-                    Vec.append_copy(mut cfa, fa)
-                    Vec.append_copy(mut cfb, fb)
-                    for i in 0..cfa.len() {
-                        match equiv_lazy_depth(mut heap, cfa[i], cfb[i], depth + 1u32) {
-                            .True => ()
-                            .False => return .False
-                            .NeedRealize(lz) => return .NeedRealize(lz)
-                            .NeedHost => return .NeedHost
-                            .Err(msg) => return .Err(msg)
+                    let slow_start = n
+                    for i in 0..n {
+                        let x = fa[i]
+                        let y = fb[i]
+                        if x.word == y.word && (x.is_fixnum() || x.is_nil() || x.is_bool() || x.is_char() || x.is_keyword() || x.is_string()) {
+                            continue
                         }
+                        if x.is_fixnum() && y.is_fixnum() {
+                            return .False
+                        }
+                        slow_start = i
+                        break
+                    }
+                    if slow_start < n {
+                        let cfa: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n - slow_start)
+                        let cfb: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n - slow_start)
+                        for i in slow_start..n {
+                            cfa.push(fa[i])
+                            cfb.push(fb[i])
+                        }
+                        for i in 0..cfa.len() {
+                            match equiv_lazy_depth(mut heap, cfa[i], cfb[i], depth + 1u32) {
+                                .True => ()
+                                .False => return .False
+                                .NeedRealize(lz) => return .NeedRealize(lz)
+                                .NeedHost => return .NeedHost
+                                .Err(msg) => return .Err(msg)
+                            }
+                        }
+                    }
+                    if ea.is_nil() && eb.is_nil() {
+                        return .True
                     }
                     if ea.is_nil() && is_map_val(heap, eb) && map_count(heap, eb) == 0 {
                         return .True
@@ -2433,9 +2454,20 @@ pub fn equiv(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JV
                         return false
                     }
                     for i in 0..fa.len() {
-                        if !equiv(heap, fa[i], fb[i]) {
+                        let x = fa[i]
+                        let y = fb[i]
+                        if x.word == y.word && (x.is_fixnum() || x.is_nil() || x.is_bool() || x.is_char() || x.is_keyword() || x.is_string()) {
+                            continue
+                        }
+                        if x.is_fixnum() && y.is_fixnum() {
                             return false
                         }
+                        if !equiv(heap, x, y) {
+                            return false
+                        }
+                    }
+                    if ea.is_nil() && eb.is_nil() {
+                        return true
                     }
                     let ext_eq = equiv(heap, ea, eb)
                         || (ea.is_nil() && is_map_val(heap, eb) && map_count(heap, eb) == 0)

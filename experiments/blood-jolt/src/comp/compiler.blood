@@ -1031,9 +1031,9 @@ pub fn dispatch_compiler_host(
             if args.len() < 2 || !args[1].is_string() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "invalid field lookup", nil_v))
             }
-            let fname = jolt.vm.intern.get_str(vm.heap.intern.strings, args[1].as_string_id())
-            let mreq = munge_name(fname)
+            let fname: view str = jolt.vm.intern.get_str_view(vm.heap.intern.strings, args[1].as_string_id())
             if args[0].is_nil() {
+                let mreq = munge_name(fname.to_owned())
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "Cannot read field \"$mreq\" because target is null", nil_v))
             }
             if args[0].is_obj() {
@@ -1042,26 +1042,29 @@ pub fn dispatch_compiler_host(
                     match vm.heap.objs[u].obj {
                         .RecordInstance { type_id, fields, .. } => {
                             let tu = type_id.to_u64()
-                            for i in 0..vm.env.types[tu].fields.len() {
-                                let df = vm.env.types[tu].fields[i]
-                                if df == fname || munge_name(df) == mreq {
-                                    return .Ok(fields[i])
-                                }
+                            if vm.env.types[tu].field_index.get_view(fname) is .Some(fi) {
+                                return .Ok(fields[fi.to_owned().to_u64()])
+                            }
+                            let mreq = munge_name(fname.to_owned())
+                            if vm.env.types[tu].field_index.get_view(mreq) is .Some(fi) {
+                                return .Ok(fields[fi.to_owned().to_u64()])
                             }
                         }
                         .DeftypeInstance { type_id, fields } => {
                             let tu = type_id.to_u64()
-                            for i in 0..vm.env.types[tu].fields.len() {
-                                let df = vm.env.types[tu].fields[i]
-                                if df == fname || munge_name(df) == mreq {
-                                    return .Ok(fields[i])
-                                }
+                            if vm.env.types[tu].field_index.get_view(fname) is .Some(fi) {
+                                return .Ok(fields[fi.to_owned().to_u64()])
+                            }
+                            let mreq = munge_name(fname.to_owned())
+                            if vm.env.types[tu].field_index.get_view(mreq) is .Some(fi) {
+                                return .Ok(fields[fi.to_owned().to_u64()])
                             }
                         }
                         _ => ()
                     }
                 }
             }
+            let mreq = munge_name(fname.to_owned())
             let cls = val_jvm_class_name(vm, args[0])
             .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "No matching field found: $mreq for class $cls", nil_v))
         }
@@ -1069,23 +1072,25 @@ pub fn dispatch_compiler_host(
             if args.len() < 3 || !args[1].is_string() || !args[0].is_obj() {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "invalid field set!", nil_v))
             }
-            let fname = jolt.vm.intern.get_str(vm.heap.intern.strings, args[1].as_string_id())
-            let mreq = munge_name(fname)
+            let fname: view str = jolt.vm.intern.get_str_view(vm.heap.intern.strings, args[1].as_string_id())
             let u = args[0].as_obj_id().to_u64()
             let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, args[0])
             if tid == jolt.vm.value.NO_ID {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "not a deftype/record instance", nil_v))
             }
             let tu = tid.to_u64()
-            let fidx: Option<u64> = .None
-            for i in 0..vm.env.types[tu].fields.len() {
-                let df = vm.env.types[tu].fields[i]
-                if df == fname || munge_name(df) == mreq {
-                    fidx = .Some(i)
-                    break
+            let fidx: Option<u64> = if vm.env.types[tu].field_index.get_view(fname) is .Some(fi) {
+                .Some(fi.to_owned().to_u64())
+            } else {
+                let mreq = munge_name(fname.to_owned())
+                if vm.env.types[tu].field_index.get_view(mreq) is .Some(fi) {
+                    .Some(fi.to_owned().to_u64())
+                } else {
+                    .None
                 }
             }
             let .Some(fi) = fidx else {
+                let mreq = munge_name(fname.to_owned())
                 let cls = val_jvm_class_name(vm, args[0])
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "No matching field found: $mreq for class $cls", nil_v))
             }
@@ -1164,11 +1169,11 @@ pub fn dispatch_compiler_host(
                 if tu < vm.env.types.len() && u < vm.heap.objs.len() && vm.heap.objs[u].alive {
                     match vm.heap.objs[u].obj {
                         .RecordInstance { fields, .. } | .DeftypeInstance { fields, .. } => {
-                            for i in 0..vm.env.types[tu].fields.len() {
-                                let df = vm.env.types[tu].fields[i]
-                                if df == mname || munge_name(df) == mreq {
-                                    return .Ok(fields[i])
-                                }
+                            if vm.env.types[tu].field_index.get_view(mname) is .Some(fi) {
+                                return .Ok(fields[fi.to_owned().to_u64()])
+                            }
+                            if vm.env.types[tu].field_index.get_view(mreq) is .Some(fi) {
+                                return .Ok(fields[fi.to_owned().to_u64()])
                             }
                         }
                         _ => ()

@@ -222,7 +222,8 @@ pub const CTX_HOST2_STUB_ADDR: u64 = 38
 pub const CTX_CALL_STUB_ADDR: u64 = 39
 pub const CTX_TAIL_CALL_STUB_ADDR: u64 = 40
 pub const CTX_RETURN_STUB_ADDR: u64 = 41
-pub const CTX_SLOT_COUNT: u64 = 42
+pub const CTX_MULTI_FIBER_LAZY: u64 = 42
+pub const CTX_SLOT_COUNT: u64 = 43
 
 // Bail phases (`CTX_BAIL_PHASE`)
 pub const BAIL_PHASE_BEFORE_INSN: u64 = 0

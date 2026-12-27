@@ -293,6 +293,7 @@ pub struct TypeDef {
     pub ns_name: str
     pub is_record: bool
     pub fields: Vec<str>
+    pub field_index: Map<str, u32>
     pub field_kw_ids: Vec<u32>
     pub mutable_fields: Vec<bool>
     pub class_id: u32
@@ -475,6 +476,58 @@ pub fn var_root_version(env: VmEnv, var_id: u32) -> u64 {
     env.vars[u].root_version
 }
 
+pub fn munge_field_name(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for ch in bs {
+        match ch {
+            '-' => out.push_byte('_')
+            ':' => out.push_str("_COLON_")
+            '+' => out.push_str("_PLUS_")
+            '>' => out.push_str("_GT_")
+            '<' => out.push_str("_LT_")
+            '=' => out.push_str("_EQ_")
+            '~' => out.push_str("_TILDE_")
+            '!' => out.push_str("_BANG_")
+            '@' => out.push_str("_CIRCA_")
+            '#' => out.push_str("_SHARP_")
+            '\'' => out.push_str("_SINGLEQUOTE_")
+            '"' => out.push_str("_DOUBLEQUOTE_")
+            '%' => out.push_str("_PERCENT_")
+            '^' => out.push_str("_CARET_")
+            '&' => out.push_str("_AMP_")
+            '*' => out.push_str("_STAR_")
+            '|' => out.push_str("_BAR_")
+            '{' => out.push_str("_LBRACE_")
+            '}' => out.push_str("_RBRACE_")
+            '[' => out.push_str("_LBRACK_")
+            ']' => out.push_str("_RBRACK_")
+            '/' => out.push_str("_SLASH_")
+            '\\' => out.push_str("_BSLASH_")
+            '?' => out.push_str("_QMARK_")
+            '.' => out.push_str("_DOT_")
+            _ => out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn build_field_index(fields: [str]) -> Map<str, u32> {
+    let idx: Map<str, u32> = Map.new()
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let iu = i.to_u32()
+        if !idx.contains(f) {
+            idx.insert(f.clone(), iu)
+        }
+        let mf = munge_field_name(f)
+        if !idx.contains(mf) {
+            idx.insert(move mf, iu)
+        }
+    }
+    move idx
+}
+
 pub fn define_type(
     mut env: VmEnv,
     mut heap: jolt.vm.heap.Heap,
@@ -496,6 +549,7 @@ pub fn define_type(
         kw_ids.push(kw_v.as_keyword_id())
         owned_mut.push(mutable_fields[i])
     }
+    let field_index = build_field_index(fields)
     let class_id = CLASS_USER_BASE + id
     let full = "$ns_name/$name"
     env.types.push(TypeDef {
@@ -504,6 +558,7 @@ pub fn define_type(
         ns_name: ns_name.clone()
         is_record
         fields: move owned_fields
+        field_index: move field_index
         field_kw_ids: move kw_ids
         mutable_fields: move owned_mut
         class_id

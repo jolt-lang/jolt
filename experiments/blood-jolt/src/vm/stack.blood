@@ -248,6 +248,7 @@ pub struct Fiber {
     pub regs: Vec<jolt.vm.value.JVal>
     pub frames: Vec<CallFrame>
     pub host_frames: Vec<HostFrameMeta>
+    pub host_cb_stack: Vec<u32>
     pub extents: Vec<ExtentEntry>
     pub unwind_stack: Vec<PendingUnwind>
     pub binding_frame_obj: u32
@@ -305,6 +306,7 @@ pub fn Fiber.new_empty(
         regs: []
         frames: []
         host_frames: []
+        host_cb_stack: []
         extents: []
         unwind_stack: []
         binding_frame_obj
@@ -367,6 +369,17 @@ pub fn truncate_host_frames_to(mut f: Fiber, max_frame_idx: u32) {
         let last = f.host_frames.len() - 1
         if f.host_frames[last].frame_idx > max_frame_idx {
             f.host_frames.truncate(last)
+        } else {
+            break
+        }
+    }
+}
+
+pub fn truncate_host_cb_stack_to(mut f: Fiber, max_frame_idx: u32) {
+    while !f.host_cb_stack.is_empty() {
+        let last = f.host_cb_stack.len() - 1
+        if f.host_cb_stack[last] > max_frame_idx {
+            f.host_cb_stack.truncate(last)
         } else {
             break
         }
@@ -463,6 +476,7 @@ pub fn clear_dead_fiber(mut f: Fiber) {
     f.regs.clear()
     f.frames.clear()
     f.host_frames.clear()
+    f.host_cb_stack.clear()
     f.extents.clear()
     f.unwind_stack.clear()
     f.binding_frame_obj = jolt.vm.value.NO_ID

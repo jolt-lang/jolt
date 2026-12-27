@@ -142,12 +142,12 @@ priv fn mk_record_types(mut heap: jolt.vm.heap.Heap) -> Vec<jolt.vm.var_ns.TypeD
     [
         jolt.vm.var_ns.TypeDef {
             id: 0u32, name: "RecA", ns_name: "user", is_record: true,
-            fields: ["x"], field_kw_ids: [kx], mutable_fields: [false],
+            fields: ["x"], field_index: jolt.vm.var_ns.build_field_index(["x"]), field_kw_ids: [kx], mutable_fields: [false],
             class_id: jolt.vm.var_ns.CLASS_USER_BASE, proto_impls: Map.new()
         },
         jolt.vm.var_ns.TypeDef {
             id: 1u32, name: "RecB", ns_name: "user", is_record: true,
-            fields: ["x"], field_kw_ids: [kx], mutable_fields: [false],
+            fields: ["x"], field_index: jolt.vm.var_ns.build_field_index(["x"]), field_kw_ids: [kx], mutable_fields: [false],
             class_id: jolt.vm.var_ns.CLASS_USER_BASE + 1u32, proto_impls: Map.new()
         }
     ]

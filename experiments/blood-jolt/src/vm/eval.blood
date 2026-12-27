@@ -289,6 +289,7 @@ pub struct Vm {
     pub fibers: Vec<jolt.vm.stack.Fiber>
     pub free_fiber_slots: Vec<u32>
     pub live_fiber_slots: Vec<(u32, u64)>
+    pub active_fiber_count: u64
     pub ready_queue: Vec<u32>
     pub ready_head: u64
     pub cur_fiber_slot: u32
@@ -587,6 +588,7 @@ pub fn Vm.new() -> Vm {
         fibers: []
         free_fiber_slots: []
         live_fiber_slots: []
+        active_fiber_count: 0u64
         ready_queue: []
         ready_head: 0
         cur_fiber_slot: jolt.vm.value.NO_ID
@@ -1877,8 +1879,10 @@ priv fn rollback_sync_cb(
     vm.fibers[su].frames.truncate(saved_frame_len)
     if saved_frame_len == 0 {
         vm.fibers[su].host_frames.clear()
+        vm.fibers[su].host_cb_stack.clear()
     } else {
         jolt.vm.stack.truncate_host_frames_to(mut vm.fibers[su], (saved_frame_len - 1).to_u32())
+        jolt.vm.stack.truncate_host_cb_stack_to(mut vm.fibers[su], (saved_frame_len - 1).to_u32())
     }
     if saved_regs_len < vm.fibers[su].regs.len() {
         jolt.vm.stack.clear_fiber_dead_regs(mut vm.fibers[su], saved_regs_len)
@@ -1939,6 +1943,7 @@ priv fn call_sync_small(mut vm: Vm, callee: jolt.vm.value.JVal, args: [jolt.vm.v
             extent_base: saved_extent_len.to_u32()
             flags: jolt.vm.stack.FRAME_HOST_CALLBACK
         })
+        vm.fibers[su].host_cb_stack.push(saved_frame_len.to_u32())
         vm.fibers[su].entry_epoch += 1
         let cb_frame_idx = saved_frame_len
 
@@ -3329,6 +3334,7 @@ priv fn truncate_fiber_frames_to(mut vm: Vm, slot: u32, fidx: u64) {
     if fidx < vm.fibers[su].frames.len() {
         vm.fibers[su].frames.truncate(fidx + 1)
         jolt.vm.stack.truncate_host_frames_to(mut vm.fibers[su], fidx.to_u32())
+        jolt.vm.stack.truncate_host_cb_stack_to(mut vm.fibers[su], fidx.to_u32())
         let f = vm.fibers[su].frames[fidx]
         let fmax = frame_reg_span(vm, f)
         let keep = f.base.to_u64() + fmax
@@ -3340,6 +3346,16 @@ priv fn truncate_fiber_frames_to(mut vm: Vm, slot: u32, fidx: u64) {
 
 priv fn host_cb_floor(vm: Vm, slot: u32) -> (u64, u64) {
     let su = slot.to_u64()
+    let cb_len = vm.fibers[su].host_cb_stack.len()
+    if cb_len == 0u64 {
+        return (0u64, 0u64)
+    }
+    let idx = vm.fibers[su].host_cb_stack[cb_len - 1u64].to_u64()
+    if idx < vm.fibers[su].frames.len()
+        && (vm.fibers[su].frames[idx].flags & jolt.vm.stack.FRAME_HOST_CALLBACK) != 0u32
+    {
+        return (idx + 1u64, vm.fibers[su].frames[idx].extent_base.to_u64())
+    }
     let i = vm.fibers[su].frames.len()
     while i > 0 {
         i -= 1
@@ -5917,7 +5933,7 @@ priv fn invoke_fast_builtin_regs(
             }
             return complete_call_with_value(mut vm, slot, ret_reg, jolt.vm.value.JVal.bool_val(eq_mode), is_tail)
         }
-        if host_fn_id == HFN_ST_LAZY_UNWRAP && argc >= 1u64 && (vm.live_fiber_slots.len() > 1u64 || !vm.lazy_in_flight.is_empty()) {
+        if host_fn_id == HFN_ST_LAZY_UNWRAP && argc >= 1u64 && (vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty()) {
             let unwrapped = fast_lazy_unwrap(vm.heap, a0)
             if unwrapped.is_obj() {
                 let uu = unwrapped.as_obj_id().to_u64()
@@ -7126,7 +7142,7 @@ priv fn push_lazy_force_and_retry(mut vm: Vm, slot: u32, cur_pc: u32, lz: jolt.v
         proto_id: cf.proto_id, closure_val: cf.closure_val, pc: cur_pc, base: cf.base,
         ret_reg: cf.ret_reg, argc: cf.argc, extent_base: cf.extent_base, flags: cf.flags
     }
-    if vm.live_fiber_slots.len() > 1u64 || !vm.lazy_in_flight.is_empty() {
+    if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() {
         vm.cur_host_ret_reg = 0u16
         vm.cur_host_is_tail = false
         return apply_host_step_result(mut vm, slot, false, 0u16, false, .None, start_lazy_force_vm_cont(mut vm, slot, lz, false, true), 0u64)
@@ -11154,6 +11170,7 @@ pub fn collect_vm_gc_with_hooks_and_dead(
         }
     }
     vm.live_fiber_slots = move kept_live
+    vm.active_fiber_count = vm.live_fiber_slots.len()
 
     for i in 0..vm.channels.len() {
         if vm.channels[i].alive {

@@ -2816,12 +2816,14 @@ priv fn decode_vm_env(sec: [u8]) -> Result<(jolt.vm.var_ns.VmEnv, u64), str> {
         }
         let full = "$ns_name/$name"
         type_by_name.insert(move full, i.to_u32())
+        let field_index = jolt.vm.var_ns.build_field_index(fields.view_of())
         types.push(jolt.vm.var_ns.TypeDef {
             id: i.to_u32()
             name: move name
             ns_name: move ns_name
             is_record
             fields: move fields
+            field_index: move field_index
             field_kw_ids: move field_kw_ids
             mutable_fields: move mutable_fields
             class_id
@@ -3971,6 +3973,7 @@ priv fn thaw_vm_inner(
         fibers: []
         free_fiber_slots: []
         live_fiber_slots: []
+        active_fiber_count: 0u64
         ready_queue: []
         ready_head: 0
         cur_fiber_slot: jolt.vm.value.NO_ID

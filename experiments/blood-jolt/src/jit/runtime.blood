@@ -175,7 +175,6 @@ pub struct JitEngine {
     pub str_join_hid: u32
     pub synced_heap_gen: u64
     pub synced_var_gen: u64
-    pub sp_multi_fiber_lazy: bool
     pub sparkplug_protos: Vec<SparkplugProto>
     pub sparkplug_proto_idx: Vec<u32>
     pub sparkplug_compiled_pids: Vec<u32>
@@ -439,7 +438,6 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         str_join_hid: jolt.vm.value.NO_ID
         synced_heap_gen: 0u64
         synced_var_gen: 0u64
-        sp_multi_fiber_lazy: false
         sparkplug_protos: []
         sparkplug_proto_idx: []
         sparkplug_compiled_pids: []
@@ -513,7 +511,6 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         str_join_hid: jolt.vm.value.NO_ID
         synced_heap_gen: 0u64
         synced_var_gen: 0u64
-        sp_multi_fiber_lazy: false
         sparkplug_protos: []
         sparkplug_proto_idx: []
         sparkplug_compiled_pids: []
@@ -4175,7 +4172,7 @@ priv fn run_jit_fast_slice(
                         } else if fast_unwrap_realized_lazy(vm.heap, v) is .Some(uv) {
                             rs[a] = uv
                             pc = next_pc
-                        } else if vm.live_fiber_slots.len() > 1u64 || !vm.lazy_in_flight.is_empty() {
+                        } else if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() {
                             exit_res = .FallbackOne
                             break
                         } else {
@@ -5091,15 +5088,10 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
         }
         .LazySeq { thunk, seq_val, realized, .. } => {
             if !realized {
-                if engine.sp_multi_fiber_lazy {
-                    meta = jolt.jit.compiler_arm64.SP_OBJ_LAZY_SLOW
-                        | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
-                } else {
-                    meta = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED
-                        | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
-                    w1 = thunk.word
-                    write_w = 1u8
-                }
+                meta = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED
+                    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+                w1 = thunk.word
+                write_w = 1u8
             } else {
                 let self_word = jolt.vm.value.JVal.obj_id(oid.to_u32()).word
                 if seq_val.word != self_word {
@@ -5315,12 +5307,6 @@ priv fn pack_variadic_rest_no_dirty_slice(
 priv fn sync_sparkplug_mirrors(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if engine.comp_deftype_get_field_hid == jolt.vm.value.NO_ID || engine.core_str_hid == jolt.vm.value.NO_ID {
         ensure_sparkplug_comp_hids(mut engine, vm)
-    }
-    let multi_lazy = vm.live_fiber_slots.len() > 1u64 || !vm.lazy_in_flight.is_empty()
-    if engine.sp_multi_fiber_lazy != multi_lazy {
-        engine.sp_multi_fiber_lazy = multi_lazy
-        vm.heap.mirror_gen += 1u64
-        vm.heap.dirty_objs.clear()
     }
     if vm.heap.mirror_tracking
         && engine.synced_heap_gen == vm.heap.mirror_gen
@@ -5788,6 +5774,7 @@ priv fn lookup_sparkplug_fresh_addr(
 priv fn refresh_sparkplug_ctx_mirrors(mut engine: JitEngine, vm: jolt.vm.eval.Vm, su: u64) {
     sync_sparkplug_ctx_static(mut engine, vm)
     engine.sp_ctx[jolt.jit.host.CTX_FIBER_EXTENT_LEN] = vm.fibers[su].extents.len()
+    engine.sp_ctx[jolt.jit.host.CTX_MULTI_FIBER_LAZY] = if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() { 1u64 } else { 0u64 }
 }
 
 @overflow(wrap)
@@ -5863,7 +5850,7 @@ priv fn try_sparkplug_host_builtin_small(
     }
     if hid >= jolt.vm.eval.HFN_FAST_BASE && hid < jolt.vm.fiber.HFN_USER_BASE {
         if (hid == jolt.vm.eval.HFN_ST_LAZY_UNWRAP || hid == jolt.vm.eval.HFN_ST_LAZY_THUNK || hid == jolt.vm.eval.HFN_ST_LAZY_COMMIT)
-            && (vm.live_fiber_slots.len() > 1u64 || !vm.lazy_in_flight.is_empty())
+            && (vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty())
         {
             return .None
         }
@@ -5922,7 +5909,7 @@ priv fn try_sparkplug_host_builtin(
     }
     if hid >= jolt.vm.eval.HFN_FAST_BASE && hid < jolt.vm.fiber.HFN_USER_BASE {
         if (hid == jolt.vm.eval.HFN_ST_LAZY_UNWRAP || hid == jolt.vm.eval.HFN_ST_LAZY_THUNK || hid == jolt.vm.eval.HFN_ST_LAZY_COMMIT)
-            && (vm.live_fiber_slots.len() > 1u64 || !vm.lazy_in_flight.is_empty())
+            && (vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty())
         {
             return .None
         }
@@ -5939,11 +5926,10 @@ priv fn sp_obj_is_deftype_or_lazy(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return false
     }
-    if jolt.vm.ops.is_custom_sorted(heap, v) {
-        return true
-    }
     match heap.objs[u].obj {
         .DeftypeInstance { .. } | .LazySeq { .. } => true
+        .SortedMap { comparator, .. } => !comparator.is_nil()
+        .SortedSet { smap_val, .. } => jolt.vm.ops.is_custom_sorted(heap, smap_val)
         _ => false
     }
 }
@@ -5956,11 +5942,10 @@ priv fn sp_obj_is_deftype_lazy_or_jvm(heap: jolt.vm.heap.Heap, v: jolt.vm.value.
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return false
     }
-    if jolt.vm.ops.is_custom_sorted(heap, v) {
-        return true
-    }
     match heap.objs[u].obj {
         .DeftypeInstance { .. } | .LazySeq { .. } | .JvmObj { .. } => true
+        .SortedMap { comparator, .. } => !comparator.is_nil()
+        .SortedSet { smap_val, .. } => jolt.vm.ops.is_custom_sorted(heap, smap_val)
         _ => false
     }
 }
@@ -5998,7 +5983,8 @@ priv fn sp_pure_host_flag(mut engine: JitEngine, vm: jolt.vm.eval.Vm, hid: u32) 
             | "babashka.fs/path" | "babashka.fs/join" | "babashka.fs/components"
             | "babashka.fs/absolute?" | "babashka.fs/relative?"
             | "__rt/delay-make" | "__rt/delay-check" | "__rt/delay-commit"
-            | "__rt/atom-parts" | "__rt/atom-set-val" | "__rt/atom-alloc"
+            | "__rt/atom-parts" | "__rt/atom-set-val" | "__rt/atom-cas-val" | "__rt/atom-alloc"
+            | "__rt/is-deref-ready"
             | "__rt/mm-parts" | "__rt/mm-resolve" | "__rt/ex-info" | "__rt/alts-extract-default"
             | "clojure.core/+" | "clojure.core/-" | "clojure.core/*" | "clojure.core//"
             | "clojure.core/+'" | "clojure.core/-'" | "clojure.core/*'"
@@ -6030,7 +6016,7 @@ priv fn sp_pure_host_flag(mut engine: JitEngine, vm: jolt.vm.eval.Vm, hid: u32) 
             | "clojure.core/ex-cause" | "clojure.core/ex-data" | "clojure.core/ex-message"
             | "clojure.core/class" | "clojure.core/type" | "clojure.core/isa?"
             | "clojure.core/parents" | "clojure.core/ancestors" | "clojure.core/descendants"
-            | "clojure.core/extends?" | "clojure.core/extenders"
+            | "clojure.core/extends?" | "clojure.core/extenders" | "clojure.core/satisfies?"
             | "clojure.core/special-symbol?" | "clojure.core/parse-boolean" | "clojure.core/parse-uuid"
             | "clojure.core/ns-name"
             | "__st/vec-conj" | "__st/list-from-vec" | "__st/set-from-vec"
@@ -6040,12 +6026,23 @@ priv fn sp_pure_host_flag(mut engine: JitEngine, vm: jolt.vm.eval.Vm, hid: u32) 
             | "__st/cons" | "__st/range" | "__st/subvec"
             | "__st/transient" | "__st/persistent!" | "__st/conj!" | "__st/assoc!"
             | "__st/dissoc!" | "__st/disj!" | "__st/pop!"
+            | "__st/seq?" | "__st/vector?" | "__st/map?" | "__st/set?" | "__st/list?"
+            | "__st/coll?" | "__st/counted?" | "__st/sequential?" | "__st/associative?"
+            | "__st/indexed?" | "__st/reversible?" | "__st/record?" | "__st/reduced?"
+            | "__st/sorted?" | "__st/map-entry?" | "__st/chunked-seq?"
+            | "__st/is-vector" | "__st/is-counted" | "__st/is-map" | "__st/is-set"
+            | "__st/is-list" | "__st/is-seq" | "__st/is-coll" | "__st/is-record" | "__st/is-sorted-map"
+            | "__st/sorted-comparator" | "__st/throw-arity" | "__st/throw-iae"
             | "__st/key" | "__st/val" => 1u8
             "__st/seq-step" | "__st/sort-default" | "__st/vec-slice-drop-last" | "__st/vec-slice-take-last"
             | "__st/seq-to-vec-pure" | "__st/seqable?" | "__st/conj" | "__st/assoc"
             | "__st/dissoc" | "__st/disj" | "__st/get" | "__st/select-keys"
             | "__st/merge" | "__st/keys" | "__st/vals"
             | "__st/contains?" | "__st/find" | "__st/peek" | "__st/pop" | "clojure.core/hash"
+            | "__st/reduce-kv-entries" | "__st/drop-fast" | "__st/sorted-map" | "__st/sorted-set"
+            | "__st/empty" | "__st/rseq" | "__st/vec-concat" | "__st/zipmap"
+            | "__st/get-in" | "__st/assoc-in" | "__st/list*" | "__st/map-vec-swap"
+            | "clojure.core/add-watch" | "clojure.core/remove-watch"
             | "clojure.core/compare"
             | "clojure.string/split" | "clojure.string/lower-case" | "clojure.string/upper-case"
             | "clojure.string/trim" | "clojure.string/starts-with?"
@@ -6383,7 +6380,7 @@ priv fn sp_invoke_pure_host(
         }
     }
     if flag == 6u8 {
-        if vm.live_fiber_slots.len() > 1u64 || !vm.lazy_in_flight.is_empty() {
+        if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() {
             return .None
         }
     }
@@ -6439,7 +6436,7 @@ priv fn sp_invoke_pure_host_small(
         if argc_u >= 4u64 && sp_obj_is_deftype_lazy_or_jvm(vm.heap, a3) { return .None }
     }
     if flag == 6u8 {
-        if vm.live_fiber_slots.len() > 1u64 || !vm.lazy_in_flight.is_empty() {
+        if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() {
             return .None
         }
     }
@@ -6705,19 +6702,15 @@ priv fn fast_sparkplug_leaf_helper(
                     let ou = oid.to_u64()
                     if ou < of_len {
                         let moff = ou * OF_WORDS
-                        if engine.sp_multi_fiber_lazy {
-                            engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LAZY_SLOW | v_flag
-                        } else {
-                            engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED | v_flag
-                            engine.obj_fast[moff + OF_WORD1] = thunk.word
-                        }
+                        engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED | v_flag
+                        engine.obj_fast[moff + OF_WORD1] = thunk.word
                         return 1u8
                     }
                     jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
                     return 2u8
                 }
                 jolt.vm.eval.HFN_ST_LAZY_COMMIT => {
-            if op_c < 2u64 || vm.live_fiber_slots.len() > 1u64 || !vm.lazy_in_flight.is_empty() { return 0u8 }
+            if op_c < 2u64 || vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() { return 0u8 }
             let lz = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
             let rv = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
             if !lz.is_obj() { return 0u8 }
@@ -6943,12 +6936,8 @@ priv fn fast_sparkplug_leaf_helper(
                             let ou = oid.to_u64()
                             if ou < of_len {
                                 let moff = ou * OF_WORDS
-                                if engine.sp_multi_fiber_lazy {
-                                    engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LAZY_SLOW | v_flag
-                                } else {
-                                    engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED | v_flag
-                                    engine.obj_fast[moff + OF_WORD1] = thunk.word
-                                }
+                                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED | v_flag
+                                engine.obj_fast[moff + OF_WORD1] = thunk.word
                                 return 1u8
                             }
                             jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
@@ -6963,25 +6952,12 @@ priv fn fast_sparkplug_leaf_helper(
                             if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return 0u8 }
                             let fname_v = jolt.vm.intern.get_str_view(vm.heap.intern.strings, a1.as_string_id())
                             match vm.heap.objs[u].obj {
-                                .RecordInstance { type_id, fields, .. } => {
+                                .RecordInstance { type_id, fields, .. } | .DeftypeInstance { type_id, fields } => {
                                     let tu = type_id.to_u64()
                                     if tu < vm.env.types.len() {
-                                        for i in 0..vm.env.types[tu].fields.len() {
-                                            if vm.env.types[tu].fields[i] == fname_v {
-                                                engine.burst_regs[cur_local_base + op_a] = fields[i].word
-                                                return 1u8
-                                            }
-                                        }
-                                    }
-                                }
-                                .DeftypeInstance { type_id, fields } => {
-                                    let tu = type_id.to_u64()
-                                    if tu < vm.env.types.len() {
-                                        for i in 0..vm.env.types[tu].fields.len() {
-                                            if vm.env.types[tu].fields[i] == fname_v {
-                                                engine.burst_regs[cur_local_base + op_a] = fields[i].word
-                                                return 1u8
-                                            }
+                                        if vm.env.types[tu].field_index.get_view(fname_v) is .Some(fi) {
+                                            engine.burst_regs[cur_local_base + op_a] = fields[fi.to_owned().to_u64()].word
+                                            return 1u8
                                         }
                                     }
                                 }
@@ -7032,11 +7008,9 @@ priv fn fast_sparkplug_leaf_helper(
                                     let fname_v = jolt.vm.intern.get_str_view(vm.heap.intern.strings, a1.as_string_id())
                                     match vm.heap.objs[u].obj {
                                         .RecordInstance { fields, .. } | .DeftypeInstance { fields, .. } => {
-                                            for i in 0..vm.env.types[tu].fields.len() {
-                                                if vm.env.types[tu].fields[i] == fname_v {
-                                                    engine.burst_regs[cur_local_base + op_a] = fields[i].word
-                                                    return 1u8
-                                                }
+                                            if vm.env.types[tu].field_index.get_view(fname_v) is .Some(fi) {
+                                                engine.burst_regs[cur_local_base + op_a] = fields[fi.to_owned().to_u64()].word
+                                                return 1u8
                                             }
                                         }
                                         _ => ()
@@ -8016,11 +7990,10 @@ priv fn sp_obj_is_special_slow(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return false
     }
-    if jolt.vm.ops.is_custom_sorted(heap, v) {
-        return true
-    }
     match heap.objs[u].obj {
         .DeftypeInstance { .. } | .LazySeq { .. } | .RecordInstance { .. } => true
+        .SortedMap { comparator, .. } => !comparator.is_nil()
+        .SortedSet { smap_val, .. } => jolt.vm.ops.is_custom_sorted(heap, smap_val)
         _ => false
     }
 }
@@ -8033,11 +8006,10 @@ priv fn sp_obj_is_cons_or_special_slow(heap: jolt.vm.heap.Heap, v: jolt.vm.value
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return false
     }
-    if jolt.vm.ops.is_custom_sorted(heap, v) {
-        return true
-    }
     match heap.objs[u].obj {
         .DeftypeInstance { .. } | .LazySeq { .. } | .RecordInstance { .. } | .Cons { .. } => true
+        .SortedMap { comparator, .. } => !comparator.is_nil()
+        .SortedSet { smap_val, .. } => jolt.vm.ops.is_custom_sorted(heap, smap_val)
         _ => false
     }
 }
@@ -9499,6 +9471,7 @@ priv fn sparkplug_run_seeded_burst(
     engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = entry_addr
     engine.sp_ctx[jolt.jit.host.CTX_FRAME_PTR] = frame_base_ptr
     engine.sp_ctx[jolt.jit.host.CTX_FIBER_EXTENT_LEN] = vm.fibers[su].extents.len()
+    engine.sp_ctx[jolt.jit.host.CTX_MULTI_FIBER_LAZY] = if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() { 1u64 } else { 0u64 }
     if !engine.ctx_sparkplug_static_ready {
         sync_sparkplug_ctx_static(mut engine, vm)
     }
@@ -9607,6 +9580,7 @@ priv fn sparkplug_run_seeded_burst(
             last_fc = new_fc
             drain_dirty_mirrors_in_burst(mut engine, mut vm)
             engine.sp_ctx[jolt.jit.host.CTX_FIBER_EXTENT_LEN] = vm.fibers[su].extents.len()
+    engine.sp_ctx[jolt.jit.host.CTX_MULTI_FIBER_LAZY] = if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() { 1u64 } else { 0u64 }
             if !engine.ctx_sparkplug_static_ready {
                 sync_sparkplug_ctx_static(mut engine, vm)
             }
