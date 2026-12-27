@@ -60,6 +60,8 @@ pub struct RuntimeHost {
     pub agents_shutdown: bool
     pub cur_agent_busy_ms: i64
     pub agent_busy_ms: i64
+    pub host_tag_cache: Vec<u8>
+    pub core_fast_cache: Vec<u8>
 }
 
 pub fn RuntimeHost.new() -> RuntimeHost {
@@ -107,6 +109,8 @@ pub fn RuntimeHost.new() -> RuntimeHost {
         agents_shutdown: false
         cur_agent_busy_ms: 0i64
         agent_busy_ms: 0i64
+        host_tag_cache: []
+        core_fast_cache: []
     }
 }
 
@@ -5740,9 +5744,20 @@ pub fn dispatch_host(
     if hu >= vm.host_fns.len() {
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
     }
-    let tag: u8 = {
+    if hu >= rt.host_tag_cache.len() {
+        let old_len = rt.host_tag_cache.len()
+        let new_len = vm.host_fns.len()
+        rt.host_tag_cache.reserve(new_len - old_len)
+        rt.core_fast_cache.reserve(new_len - old_len)
+        for _ in old_len..new_len {
+            rt.host_tag_cache.push(254u8)
+            rt.core_fast_cache.push(254u8)
+        }
+    }
+    let tag: u8 = rt.host_tag_cache[hu]
+    if tag == 254u8 {
         let fv: view str = vm.host_fns[hu].name
-        if fv.starts_with("clojure.core/") { 0u8 }
+        tag = if fv.starts_with("clojure.core/") { 0u8 }
         else if fv.starts_with("__st/") { 1u8 }
         else if fv.starts_with("__scheme") || fv.starts_with("jolt.scheme/") || fv.starts_with("jolt.host/scheme-") { 2u8 }
         else if fv.starts_with("clojure.string/") { 3u8 }
@@ -5756,12 +5771,14 @@ pub fn dispatch_host(
         else if fv.starts_with("clojure.math/") || fv.starts_with("clojure.test/") || fv.starts_with("clojure.pprint/") || fv.starts_with("clojure.java.io/") || fv.starts_with("clojure.core.protocols/") || fv.starts_with("clojure.data.json/") || fv.starts_with("clojure.data/") || fv.starts_with("clojure.java.shell/") || fv.starts_with("clojure.stacktrace/") || fv.starts_with("clojure.zip/") || fv.starts_with("clojure.template/") || fv.starts_with("clojure.repl/") || fv.starts_with("__se/") { 11u8 }
         else if fv.starts_with("jolt.host/") { 12u8 }
         else { 255u8 }
+        rt.host_tag_cache[hu] = tag
     }
     if tag == 0u8 {
-        let core_fast: u8 = {
+        let core_fast: u8 = rt.core_fast_cache[hu]
+        if core_fast == 254u8 {
             let fv: view str = vm.host_fns[hu].name
             let s: view str = fv[13..fv.len()]
-            if s == "+" { 1u8 }
+            core_fast = if s == "+" { 1u8 }
             else if s == "-" { 2u8 }
             else if s == "*" { 3u8 }
             else if s == "mod" { 4u8 }
@@ -5782,6 +5799,7 @@ pub fn dispatch_host(
             else if s == "neg?" { 19u8 }
             else if s == "compare" { 20u8 }
             else { 0u8 }
+            rt.core_fast_cache[hu] = core_fast
         }
         if core_fast == 1u8 {
             let acc = jolt.vm.value.JVal.fixnum(0)
@@ -6828,9 +6846,9 @@ priv fn lookup_user_type_method_any(vm: jolt.vm.eval.Vm, type_id: u32, mname: st
             if pu < vm.env.protocols.len() {
                 let pou = vm.env.protocols[pu].to_u64()
                 if pou < vm.heap.objs.len() && vm.heap.objs[pou].alive {
-                    if vm.heap.objs[pou].obj is .Protocol { method_names, .. } {
-                        for mi in 0..method_names.len() {
-                            let mn = method_names[mi]
+                    if vm.heap.objs[pou].obj is .Protocol(pb) {
+                        for mi in 0..pb.view().method_names.len() {
+                            let mn = pb.view().method_names[mi].clone()
                             if mn == mname || mn == clean || mn == unm || munge_clojure_name(mn) == clean {
                                 if jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, pid, type_id, mi.to_u16()) is .Some(f) {
                                     return .Some(f)
@@ -9627,10 +9645,10 @@ priv fn dispatch_clojure_core(
     if name == "satisfies?" {
         if args.len() != 2 || !args[0].is_obj() { return .Ok(b_f) }
         let pu = args[0].as_obj_id().to_u64()
-        if vm.heap.objs[pu].obj is .Protocol { impls, .. } {
+        if vm.heap.objs[pu].obj is .Protocol(pb) {
             let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, args[1])
             if tid == jolt.vm.value.NO_ID { return .Ok(b_f) }
-            return .Ok(jolt.vm.value.JVal.bool_val(impls.contains(tid)))
+            return .Ok(jolt.vm.value.JVal.bool_val(pb.view().impls.contains(tid)))
         }
         if vm.heap.objs[pu].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } {
             return .Ok(jolt.vm.value.JVal.bool_val(satisfies_rt(vm, rt, args[0], args[1])))
@@ -9640,9 +9658,9 @@ priv fn dispatch_clojure_core(
     if name == "extends?" {
         if args.len() != 2 || !args[0].is_obj() { return .Ok(b_f) }
         let pu = args[0].as_obj_id().to_u64()
-        if vm.heap.objs[pu].obj is .Protocol { impls, .. } {
+        if vm.heap.objs[pu].obj is .Protocol(pb) {
             let tid = (jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? -1).to_u32()
-            return .Ok(jolt.vm.value.JVal.bool_val(impls.contains(tid)))
+            return .Ok(jolt.vm.value.JVal.bool_val(pb.view().impls.contains(tid)))
         }
         if vm.heap.objs[pu].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } {
             let target_tag = if args[1].is_nil() {
@@ -9700,8 +9718,8 @@ priv fn dispatch_clojure_core(
         if args.len() != 1 || !args[0].is_obj() { return .Ok(nil_v) }
         let pu = args[0].as_obj_id().to_u64()
         let out: Vec<jolt.vm.value.JVal> = []
-        if vm.heap.objs[pu].obj is .Protocol { impls, .. } {
-            for tid in impls.keys_view() {
+        if vm.heap.objs[pu].obj is .Protocol(pb) {
+            for tid in pb.view().impls.keys_view() {
                 out.push(jolt.vm.value.JVal.fixnum(tid.to_i64()))
             }
         } else if vm.heap.objs[pu].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } {
@@ -9768,7 +9786,7 @@ priv fn dispatch_clojure_core(
     }
     if name == "__extend_protocol" {
         if args.len() < 3 || !args[0].is_obj() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "__extend_protocol expects proto, type-id, method-fns...")) }
-        let pid = match vm.heap.objs[args[0].as_obj_id().to_u64()].obj { .Protocol { id, .. } => id, _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected protocol")) }
+        let pid = match vm.heap.objs[args[0].as_obj_id().to_u64()].obj { .Protocol(pb) => pb.view().id, _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected protocol")) }
         let tid = (jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0).to_u32()
         let mfns: Vec<jolt.vm.value.JVal> = []
         for i in 2..args.len() { mfns.push(args[i]) }

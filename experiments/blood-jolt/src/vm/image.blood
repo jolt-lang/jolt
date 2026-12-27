@@ -654,8 +654,8 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
                 }
                 scan_jval_for_freeze(val, id_to_name, mut used)?
             }
-            .Protocol { impls, .. } => {
-                for mv in impls.values_view() {
+            .Protocol(pb) => {
+                for mv in pb.view().impls.values_view() {
                     scan_jval_slice_for_freeze(mv, id_to_name, mut used)?
                 }
             }
@@ -1204,24 +1204,25 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 push_jval(mut out, val)
                 push_bool(mut out, realized)
             }
-            .Protocol { id, name, ns_name, method_names, impls, version } => {
+            .Protocol(pb) => {
+                let p = pb.view()
                 out.push_byte(OBJ_PROTOCOL)
                 out.push_u32_le(slot.gen)
-                out.push_u32_le(id)
-                push_str(mut out, name)
-                push_str(mut out, ns_name)
-                out.push_u32_le(method_names.len().to_u32())
-                for mname in method_names {
+                out.push_u32_le(p.id)
+                push_str(mut out, p.name)
+                push_str(mut out, p.ns_name)
+                out.push_u32_le(p.method_names.len().to_u32())
+                for mname in p.method_names {
                     push_str(mut out, mname)
                 }
-                let iks = impls.keys_view()
-                let ivs = impls.values_view()
+                let iks = p.impls.keys_view()
+                let ivs = p.impls.values_view()
                 out.push_u32_le(iks.len().to_u32())
                 for j in 0..iks.len() {
                     out.push_u32_le(iks[j])
                     push_jval_slice(mut out, ivs[j])
                 }
-                out.push_u64_le(version)
+                out.push_u64_le(p.version)
             }
             .Multimethod { name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => {
                 out.push_byte(OBJ_MULTIMETHOD)
@@ -2325,14 +2326,14 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
                 impls.insert(tid, move fns)
             }
             let version = read_u64(sec, mut at, "Protocol.version")?
-            .Ok(.Protocol {
+            .Ok(.Protocol(std.Box.new(jolt.vm.heap.ProtocolData {
                 id
                 name: move name
                 ns_name: move ns_name
                 method_names: move method_names
                 impls: move impls
                 version
-            })
+            })))
         }
         OBJ_MULTIMETHOD => {
             let name = read_str(sec, mut at, "Multimethod.name")?
@@ -3327,12 +3328,13 @@ priv fn remap_one_heap_obj(
             let rv = validate_and_remap_val_fast(val, str_entries, obj_alive, bounds, host_remap, "Promise.val")?
             .Ok(.Promise { val: rv, realized, waiters: move waiters })
         }
-        .Protocol { id, name, ns_name, method_names, impls, version } => {
-            let vals_mut = impls.values_view_mut()
+        .Protocol(pb) => {
+            let p = pb.take()
+            let vals_mut = p.impls.values_view_mut()
             for mv in mut vals_mut {
                 remap_jval_vec_fast(mut mv, str_entries, obj_alive, bounds, host_remap, "Protocol.impls")?
             }
-            .Ok(.Protocol { id, name: move name, ns_name: move ns_name, method_names: move method_names, impls: move impls, version })
+            .Ok(.Protocol(std.Box.new(move p)))
         }
         .Multimethod { name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => {
             let rd = validate_and_remap_val_fast(dispatch_fn, str_entries, obj_alive, bounds, host_remap, "Multimethod.dispatch_fn")?
@@ -3832,7 +3834,7 @@ priv fn thaw_vm_inner(
 
     for i in 0..env.protocols.len() {
         let oid = env.protocols[i].to_u64()
-        if oid >= bounds.obj_len || !heap.objs[oid].alive || !(heap.objs[oid].obj is .Protocol { .. }) {
+        if oid >= bounds.obj_len || !heap.objs[oid].alive || !(heap.objs[oid].obj is .Protocol(_)) {
             return .Err("VmEnv.protocols[$i] obj_id $oid is not a live Protocol")
         }
     }

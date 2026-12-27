@@ -635,14 +635,14 @@ test "jolt_vm_gc_stress_and_full_reclamation" {
     })
     let proto_impls: Map<u32, Vec<jolt.vm.value.JVal>> = Map.new()
     proto_impls.insert(1u32, [jolt.vm.heap.alloc_string(mut heap, "impl_fn")])
-    let proto = jolt.vm.heap.alloc_obj(mut heap, .Protocol {
+    let proto = jolt.vm.heap.alloc_obj(mut heap, .Protocol(std.Box.new(jolt.vm.heap.ProtocolData {
         id: 1
         name: "IP"
         ns_name: "user"
         method_names: ["m"]
         impls: move proto_impls
         version: 1
-    })
+    })))
 
     let root_saved = jolt.vm.heap.root_mark(heap)
     jolt.vm.heap.push_root(mut heap, live_vec)

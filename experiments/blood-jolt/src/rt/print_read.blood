@@ -1119,13 +1119,14 @@ priv fn write_obj(
                 out.push_str(" {:status :pending, :val nil}]")
             }
         }
-        .Protocol { name, ns_name, .. } => {
+        .Protocol(pb) => {
+            let p = pb.view()
             out.push_str("#object[jolt.Protocol ")
-            if !ns_name.is_empty() {
-                out.push_str(ns_name)
+            if !p.ns_name.is_empty() {
+                out.push_str(p.ns_name)
                 out.push_byte('/')
             }
-            out.push_str(name)
+            out.push_str(p.name)
             out.push_byte(']')
         }
         .Multimethod { name, .. } => {

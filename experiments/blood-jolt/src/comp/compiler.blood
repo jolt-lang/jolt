@@ -1084,11 +1084,11 @@ pub fn dispatch_compiler_host(
                 if pu >= vm.env.protocols.len() { continue }
                 let pobj_id = vm.env.protocols[pu].to_u64()
                 if pobj_id >= vm.heap.objs.len() || !vm.heap.objs[pobj_id].alive { continue }
-                if vm.heap.objs[pobj_id].obj is .Protocol { method_names, .. } {
+                if vm.heap.objs[pobj_id].obj is .Protocol(pb) {
                     if vm.env.types[tu].proto_impls.get_view(pid) is .Some(fns_v) {
-                        for mi in 0..method_names.len() {
+                        for mi in 0..pb.view().method_names.len() {
                             if mi >= fns_v.len() { break }
-                            let mn_def = method_names[mi]
+                            let mn_def = pb.view().method_names[mi].clone()
                             if mn_def == mname || munge_name(mn_def) == mreq {
                                 let cl = fns_v[mi]
                                 if closure_supports_arity(vm, cl, needed_params) {
