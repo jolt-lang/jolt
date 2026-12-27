@@ -3143,3 +3143,147 @@ test "jolt_comp_loader_reg4_m05_warm_cache_interop_helpers_preregistered" {
         }
     }
 }
+
+priv fn run_qw1_embed(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src_dir = std.path.join(root, "src")
+    std.sys.Fs.make_dir_all(std.path.join(src_dir, "jolt/parser")) catch {
+        err => return .Err("mkdir failed: ${err.path}")
+    }
+
+    // 2. Fallback to embedded stdlib with empty roots
+    let vm1 = jolt.vm.eval.Vm.new()
+    let rt1 = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm1, mut rt1)
+    let rm1 = jolt.rt.core_natives.push_runtime_roots(mut vm1, rt1)
+    let l1 = jolt.comp.loader.Loader.new([], jolt.comp.cache.CacheConfig.disabled())
+    let r1 = jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "jolt.parser.position") { mut vm_b, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm_b, mut rt1)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm_b, mut rt1, hid, hargs)
+        }
+    }
+    if r1 is .Err(d) {
+        jolt.vm.heap.pop_roots(mut vm1.heap, rm1)
+        return .Err("embedded load failed: ${d.message}")
+    }
+    if jolt.vm.var_ns.find_var(vm1.env, "jolt.parser.position", "augment-location").is_none() {
+        jolt.vm.heap.pop_roots(mut vm1.heap, rm1)
+        return .Err("expected jolt.parser.position/augment-location")
+    }
+    jolt.vm.heap.pop_roots(mut vm1.heap, rm1)
+
+    // 3. Disk file overrides embedded stdlib when present in roots
+    let override_path = std.path.join(src_dir, "jolt/parser/position.clj")
+    std.sys.write_text(override_path, "(ns jolt.parser.position)\n(def disk-override-marker 777)\n") catch {
+        err => return .Err("write override failed: ${err.path}")
+    }
+    let vm2 = jolt.vm.eval.Vm.new()
+    let rt2 = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm2, mut rt2)
+    let rm2 = jolt.rt.core_natives.push_runtime_roots(mut vm2, rt2)
+    let l2 = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.disabled())
+    let r2 = jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "jolt.parser.position") { mut vm_b, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm_b, mut rt2)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm_b, mut rt2, hid, hargs)
+        }
+    }
+    if r2 is .Err(d) {
+        jolt.vm.heap.pop_roots(mut vm2.heap, rm2)
+        return .Err("disk override load failed: ${d.message}")
+    }
+    let .Some(mvid) = jolt.vm.var_ns.find_var(vm2.env, "jolt.parser.position", "disk-override-marker") else {
+        jolt.vm.heap.pop_roots(mut vm2.heap, rm2)
+        return .Err("disk override marker missing")
+    }
+    if vm2.env.vars[mvid.to_u64()].root != jolt.vm.value.JVal.fixnum(777) {
+        jolt.vm.heap.pop_roots(mut vm2.heap, rm2)
+        return .Err("disk override marker value mismatch")
+    }
+
+    // 4. load_file binds *file* (ever_bound = true) and allows top-level (set! *warn-on-reflection* true)
+    let probe_path = std.path.join(root, "probe_bindings.clj")
+    std.sys.write_text(probe_path, "(ns qw1.probe)\n(set! *warn-on-reflection* true)\n(def seen [*file* *warn-on-reflection*])\n") catch {
+        err => {
+            jolt.vm.heap.pop_roots(mut vm2.heap, rm2)
+            return .Err("write probe failed: ${err.path}")
+        }
+    }
+    let r3 = jolt.comp.loader.load_file_with_gc(mut l2, mut vm2, probe_path) { mut vm_b, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm_b, mut rt2)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm_b, mut rt2, hid, hargs)
+        }
+    }
+    if r3 is .Err(d) {
+        jolt.vm.heap.pop_roots(mut vm2.heap, rm2)
+        return .Err("probe load_file failed: ${d.message}")
+    }
+    if jolt.vm.var_ns.find_var(vm2.env, "clojure.core", "*file*") is .Some(fvid) {
+        if !vm2.env.vars[fvid.to_u64()].ever_bound {
+            jolt.vm.heap.pop_roots(mut vm2.heap, rm2)
+            return .Err("expected *file* ever_bound = true")
+        }
+    }
+    let .Some(svid) = jolt.vm.var_ns.find_var(vm2.env, "qw1.probe", "seen") else {
+        jolt.vm.heap.pop_roots(mut vm2.heap, rm2)
+        return .Err("expected qw1.probe/seen")
+    }
+    let sv = vm2.env.vars[svid.to_u64()].root
+    let s0 = jolt.vm.ops.vec_nth(vm2.heap, sv, 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let s1 = jolt.vm.ops.vec_nth(vm2.heap, sv, 1u32).ok() ?? jolt.vm.value.JVal.nil()
+    let fstr = jolt.rt.print_read.str_val(vm2.heap, s0)
+    jolt.vm.heap.pop_roots(mut vm2.heap, rm2)
+    if !fstr.contains("probe_bindings.clj") {
+        return .Err("expected *file* to contain probe_bindings.clj, got '$fstr'")
+    }
+    if !s1.is_true() {
+        return .Err("expected *warn-on-reflection* to be true inside probe")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_qw1_embedded_stdlib_and_file_bindings" {
+    // 1. Direct lookup_embedded_resource & lookup_embedded_ns checks
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("clojure/string.clj").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("/clojure/string.clj").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("clojure/set.clj").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("clojure/data.clj").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("clojure/pprint.clj").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("jolt/time/util.clj").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("babashka/process.cljc").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("babashka/cli.cljc").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("jolt/continuations.clj").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("jolt/fs.clj").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("clojure/datafy.clj").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("clojure/instant.clj").is_some()
+    assert jolt.comp.embedded_stdlib.lookup_embedded_resource("nonexistent/no_such_file.clj").is_none()
+
+    if jolt.comp.embedded_stdlib.lookup_embedded_ns("babashka.cli") is .Some((rp, src)) {
+        assert rp == "babashka/cli.cljc"
+        assert src.contains("(ns babashka.cli")
+    } else {
+        assert false
+    }
+    if jolt.comp.embedded_stdlib.lookup_embedded_ns("jolt.line-editor") is .Some((rp, _)) {
+        assert rp == "jolt/line_editor.clj"
+    } else {
+        assert false
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-qw1-embed")?
+        let r = run_qw1_embed(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}

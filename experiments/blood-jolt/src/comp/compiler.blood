@@ -59,6 +59,7 @@ pub fn ensure_compiler_runtime(mut vm: jolt.vm.eval.Vm) {
         && vm.host_fn_by_name.contains("jolt.comp/find-type-method")
         && jolt.vm.var_ns.find_var(vm.env, "jolt.comp", "make-error").is_some()
         && jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*global-hierarchy*").is_some()
+        && jolt.vm.var_ns.find_var(vm.env, "jolt.continuations", "letcc").is_some()
     {
         return
     }
@@ -112,6 +113,10 @@ pub fn ensure_compiler_runtime(mut vm: jolt.vm.eval.Vm) {
         let hfn = reg_host(mut vm, "jolt.comp/make-error")
         let vid = jolt.vm.var_ns.intern_var(mut vm.env, "jolt.comp", "make-error")
         jolt.vm.var_ns.set_var_root(mut vm.env, vid, jolt.vm.value.JVal.host_fn_id(hfn))
+    }
+    if jolt.vm.var_ns.find_var(vm.env, "jolt.continuations", "letcc").is_none() {
+        let lvid = jolt.vm.var_ns.intern_var(mut vm.env, "jolt.continuations", "letcc")
+        vm.env.vars[lvid.to_u64()].is_macro = true
     }
 }
 
@@ -390,6 +395,9 @@ priv fn satisfies_impl(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal, targe
             for pair in bentries {
                 if pair.0.is_string() {
                     let ks = jolt.vm.intern.get_str(vm.heap.intern.strings, pair.0.as_string_id())
+                    if ks == "__jolt_meta" {
+                        continue
+                    }
                     if ks == tag || ks == "Object" {
                         return true
                     }
@@ -2297,6 +2305,16 @@ priv fn resolve_user_type_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) 
         if env.type_by_name.get_view(key) is .Some(tid) {
             return .Some(tid.to_owned())
         }
+        let unmunged_ns = ns_p.to_owned().replace("_", "-")
+        let key2 = "$unmunged_ns/$nm_p"
+        if env.type_by_name.get_view(key2) is .Some(tid) {
+            return .Some(tid.to_owned())
+        }
+        for i in 0..env.types.len() {
+            if env.types[i].name == nm_p && env.types[i].ns_name.replace("-", "_") == ns_p {
+                return .Some(i.to_u32())
+            }
+        }
     }
     .None
 }
@@ -2397,13 +2415,170 @@ priv fn full_sym_name(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
 // Core expression compilation
 // ============================================================================
 
+priv fn extract_inst_literal_ms(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal) -> Option<i64> {
+    if !jolt.comp.form.is_list(heap, form) {
+        return .None
+    }
+    let m = jolt.vm.ops.coll_meta(heap, form)
+    if m.is_nil() {
+        return .None
+    }
+    let is_inst = for pair in jolt.vm.ops.map_entries_raw(heap, m) {
+        if jolt.comp.form.keyword_parts(heap, pair.0) is .Some((.Some("jolt"), "inst-literal")) {
+            if jolt.vm.value.is_truthy(pair.1) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !is_inst {
+        return .None
+    }
+    let items = jolt.comp.form.seq_items(heap, form)
+    if items.len() == 3 && items[2].is_string() {
+        let raw_s = jolt.vm.intern.get_str(heap.intern.strings, items[2].as_string_id())
+        return jolt.rt.print_read.parse_inst_rfc3339_to_epoch_ms(raw_s).ok()
+    }
+    .None
+}
+
+priv fn datum_has_inst_literal(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() {
+        return false
+    }
+    if extract_inst_literal_ms(heap, v).is_some() {
+        return true
+    }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return false
+    }
+    match heap.objs[u].obj {
+        .List { .. } | .Cons { .. } => {
+            let items = jolt.comp.form.seq_items(heap, v)
+            for it in items {
+                if datum_has_inst_literal(heap, it) {
+                    return true
+                }
+            }
+            false
+        }
+        .Vector { .. } | .SubVec { .. } => {
+            let items = jolt.comp.form.seq_items(heap, v)
+            for it in items {
+                if datum_has_inst_literal(heap, it) {
+                    return true
+                }
+            }
+            false
+        }
+        .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+            let entries = jolt.vm.ops.map_entries_raw(heap, v)
+            for p in entries {
+                if datum_has_inst_literal(heap, p.0) || datum_has_inst_literal(heap, p.1) {
+                    return true
+                }
+            }
+            false
+        }
+        .HashSet { .. } | .SortedSet { .. } => {
+            let items = jolt.vm.ops.set_items_raw(heap, v)
+            for it in items {
+                if datum_has_inst_literal(heap, it) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn emit_inst_date_ctor(
+    mut vm: jolt.vm.eval.Vm,
+    mut cs: CompState,
+    ms: i64,
+    dst: u16
+) {
+    let saved = saved_regs(cs)
+    let cls_r = alloc_reg(mut cs)
+    let ms_r = alloc_reg(mut cs)
+    emit_load_const(mut cs, cls_r, jolt.vm.heap.alloc_string(mut vm.heap, "java.util.Date"))
+    let ms_val = jolt.vm.ops.make_long(mut vm.heap, ms)
+    emit_load_const(mut cs, ms_r, ms_val)
+    emit_host_call(mut vm, mut cs, "clojure.core/__jvm_new", dst, [cls_r, ms_r])
+    reset_regs_to(mut cs, saved)
+}
+
+priv fn compile_quoted_datum(
+    mut vm: jolt.vm.eval.Vm,
+    mut cs: CompState,
+    datum: jolt.vm.value.JVal,
+    dst: u16
+) {
+    if extract_inst_literal_ms(vm.heap, datum) is .Some(ms) {
+        emit_inst_date_ctor(mut vm, mut cs, ms, dst)
+        return
+    }
+    if !datum_has_inst_literal(vm.heap, datum) {
+        emit_load_const(mut cs, dst, datum)
+        return
+    }
+    let meta = jolt.vm.ops.coll_meta(vm.heap, datum)
+    let saved = saved_regs(cs)
+    let u = datum.as_obj_id().to_u64()
+    match vm.heap.objs[u].obj {
+        .List { .. } | .Cons { .. } => {
+            let items = jolt.comp.form.seq_items(vm.heap, datum)
+            let base = alloc_reg_block(mut cs, items.len().to_u16())
+            for i in 0..items.len() {
+                compile_quoted_datum(mut vm, mut cs, items[i], base + i.to_u16())
+            }
+            emit_make_coll(mut cs, jolt.vm.bytecode.OP_MAKE_LIST, jolt.vm.bytecode.WIDE_ARG_MAKE_LIST, dst, base, items.len().to_u16())
+        }
+        .Vector { .. } | .SubVec { .. } => {
+            let items = jolt.comp.form.seq_items(vm.heap, datum)
+            let base = alloc_reg_block(mut cs, items.len().to_u16())
+            for i in 0..items.len() {
+                compile_quoted_datum(mut vm, mut cs, items[i], base + i.to_u16())
+            }
+            emit_make_coll(mut cs, jolt.vm.bytecode.OP_MAKE_VEC, jolt.vm.bytecode.WIDE_ARG_MAKE_VEC, dst, base, items.len().to_u16())
+        }
+        .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
+            let entries = jolt.vm.ops.map_entries_raw(vm.heap, datum)
+            let base = alloc_reg_block(mut cs, (entries.len() * 2).to_u16())
+            for i in 0..entries.len() {
+                compile_quoted_datum(mut vm, mut cs, entries[i].0, base + (i * 2).to_u16())
+                compile_quoted_datum(mut vm, mut cs, entries[i].1, base + (i * 2 + 1).to_u16())
+            }
+            emit_make_coll(mut cs, jolt.vm.bytecode.OP_MAKE_MAP, jolt.vm.bytecode.WIDE_ARG_MAKE_MAP, dst, base, entries.len().to_u16())
+        }
+        .HashSet { .. } | .SortedSet { .. } => {
+            let items = jolt.vm.ops.set_items_raw(vm.heap, datum)
+            let base = alloc_reg_block(mut cs, items.len().to_u16())
+            for i in 0..items.len() {
+                compile_quoted_datum(mut vm, mut cs, items[i], base + i.to_u16())
+            }
+            emit_make_coll(mut cs, jolt.vm.bytecode.OP_MAKE_SET, jolt.vm.bytecode.WIDE_ARG_MAKE_SET, dst, base, items.len().to_u16())
+        }
+        _ => emit_load_const(mut cs, dst, datum)
+    }
+    if !meta.is_nil() {
+        let mr = alloc_reg(mut cs)
+        emit_load_const(mut cs, mr, meta)
+        emit_host_call(mut vm, mut cs, "jolt.comp/with-meta", dst, [dst, mr])
+    }
+    reset_regs_to(mut cs, saved)
+}
+
 priv fn expand_form_step(
     mut vm: jolt.vm.eval.Vm,
     mut cs: CompState,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>,
     form: jolt.vm.value.JVal
 ) -> Result<jolt.vm.value.JVal, CompileDiag> {
-    if !jolt.comp.form.is_list(vm.heap, form) {
+    if !jolt.comp.form.is_seq_form(vm.heap, form) {
         return .Ok(form)
     }
     let res = if cs.use_host {
@@ -2442,7 +2617,7 @@ priv fn compile_expr(
         emit_load_const(mut cs, dst, form_in)
         return .Ok(())
     }
-    if !jolt.comp.form.is_list(vm.heap, form_in) {
+    if !jolt.comp.form.is_seq_form(vm.heap, form_in) {
         if is_const_literal(vm.heap, form_in) {
             emit_load_const(mut cs, dst, form_in)
             return .Ok(())
@@ -2461,6 +2636,12 @@ priv fn compile_expr(
         }
         emit_load_const(mut cs, dst, form_in)
         return .Ok(())
+    }
+    if vm.host_fn_by_name.contains("clojure.core/__jvm_new") {
+        if extract_inst_literal_ms(vm.heap, form_in) is .Some(ms) {
+            emit_inst_date_ctor(mut vm, mut cs, ms, dst)
+            return .Ok(())
+        }
     }
     let form = expand_form_step(mut vm, mut cs, host_dispatch, form_in)?
     if form.is_nil() {
@@ -2938,7 +3119,11 @@ priv fn compile_list(
                 if args.len() != 1 {
                     return .Err(mk_diag_from_form(vm.heap, form, cs.file, "quote requires 1 argument"))
                 }
-                emit_load_const(mut cs, dst, args[0])
+                if vm.host_fn_by_name.contains("clojure.core/__jvm_new") && datum_has_inst_literal(vm.heap, args[0]) {
+                    compile_quoted_datum(mut vm, mut cs, args[0], dst)
+                } else {
+                    emit_load_const(mut cs, dst, args[0])
+                }
                 return .Ok(())
             }
             11u8 => return compile_var(mut vm, mut cs, form, args, dst)
@@ -3259,6 +3444,19 @@ priv fn compile_def(
         let dk = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "doc")
         let base = if merged_meta.is_nil() { vm.heap.empty_map_val } else { merged_meta }
         merged_meta = jolt.vm.ops.map_assoc(mut vm.heap, base, dk, args[1]).ok() ?? base
+    }
+    // Preserve :line, :column, :file from the enclosing (def ...) form onto the var metadata (#708/#709).
+    let def_form_meta = jolt.vm.ops.coll_meta(vm.heap, form)
+    if !def_form_meta.is_nil() {
+        let fm_pairs = jolt.vm.ops.map_entries_raw(vm.heap, def_form_meta)
+        for pair in fm_pairs {
+            if jolt.comp.form.keyword_parts(vm.heap, pair.0) is .Some((ns_o, nm)) {
+                if ns_o.is_none() && (nm == "line" || nm == "column" || nm == "file") {
+                    let base = if merged_meta.is_nil() { vm.heap.empty_map_val } else { merged_meta }
+                    merged_meta = jolt.vm.ops.map_assoc(mut vm.heap, base, pair.0, pair.1).ok() ?? base
+                }
+            }
+        }
     }
     let init_opt: Option<jolt.vm.value.JVal> = if args.len() == 2 {
         .Some(args[1])
@@ -4589,6 +4787,18 @@ priv fn compile_new(
 // Protocols, records, deftypes, reify, extend-type, multimethods, ns
 // ============================================================================
 
+priv fn extract_tag_from_meta(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if m.is_nil() {
+        return jolt.vm.value.JVal.nil()
+    }
+    for pair in jolt.vm.ops.map_entries_raw(heap, m) {
+        if jolt.comp.form.is_bare_kw_eq(heap, pair.0, "tag") {
+            return pair.1
+        }
+    }
+    jolt.vm.value.JVal.nil()
+}
+
 priv fn compile_defprotocol(
     mut vm: jolt.vm.eval.Vm,
     mut cs: CompState,
@@ -4604,19 +4814,56 @@ priv fn compile_defprotocol(
     }
     let method_names: Vec<str> = []
     let method_arities: Vec<Vec<u16>> = []
+    let sig_pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    let has_evm_opt = false
+    let evm_val = jolt.vm.value.JVal.false_val()
+    let doc_opt: Option<jolt.vm.value.JVal> = .None
+
     let idx: u64 = 1
-    if idx < args.len() && args[idx].is_string() { idx += 1 }
+    if idx < args.len() && args[idx].is_string() {
+        doc_opt = .Some(args[idx])
+        idx += 1
+    }
     while idx < args.len() {
+        if jolt.comp.form.is_bare_kw_eq(vm.heap, args[idx], "extend-via-metadata") && idx + 1 < args.len() {
+            has_evm_opt = true
+            evm_val = args[idx + 1]
+            idx += 2
+            continue
+        }
+        if args[idx].is_keyword() && idx + 1 < args.len() {
+            idx += 2
+            continue
+        }
         if jolt.comp.form.is_list(vm.heap, args[idx]) {
             let sig = jolt.comp.form.seq_items(vm.heap, args[idx])
             if !sig.is_empty() {
                 if jolt.comp.form.symbol_name(vm.heap, sig[0]) is .Some(mn) {
                     let ar_list: Vec<u16> = []
+                    let arglist_vecs: Vec<jolt.vm.value.JVal> = []
+                    let mdoc = jolt.vm.value.JVal.nil()
                     for j in 1..sig.len() {
                         if jolt.comp.form.is_vector(vm.heap, sig[j]) {
                             ar_list.push(jolt.comp.form.seq_items(vm.heap, sig[j]).len().to_u16())
+                            arglist_vecs.push(sig[j])
+                        } else if sig[j].is_string() {
+                            mdoc = sig[j]
                         }
                     }
+                    let mtag = extract_tag_from_meta(vm.heap, jolt.vm.ops.coll_meta(vm.heap, sig[0]))
+                    if mtag.is_nil() {
+                        mtag = extract_tag_from_meta(vm.heap, jolt.vm.ops.coll_meta(vm.heap, args[idx]))
+                    }
+                    let bare_msym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, mn)
+                    let arglists_val = jolt.vm.ops.list_from_slice(mut vm.heap, arglist_vecs)
+                    let sig_entry = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "name"), bare_msym),
+                        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "arglists"), arglists_val),
+                        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "doc"), mdoc),
+                        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "tag"), mtag)
+                    ])
+                    let sig_kw = jolt.vm.heap.intern_keyword(mut vm.heap, .None, mn)
+                    sig_pairs.push((sig_kw, sig_entry))
                     method_names.push(move mn)
                     method_arities.push(move ar_list)
                 }
@@ -4636,20 +4883,42 @@ priv fn compile_defprotocol(
         mn_vals.push(ms)
         mp_pairs.push((ms, jolt.vm.value.JVal.fixnum(sp.to_i64())))
     }
+    let bi_init_val = if has_evm_opt && jolt.vm.value.is_truthy(evm_val) {
+        let meta_map = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+            (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "extend-via-metadata"), jolt.vm.value.JVal.true_val()),
+            (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "ns"), jolt.vm.heap.alloc_string(mut vm.heap, cs.exp.current_ns)),
+            (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "name"), jolt.vm.heap.alloc_string(mut vm.heap, pname))
+        ])
+        let key_v = jolt.vm.heap.alloc_string(mut vm.heap, "__jolt_meta")
+        jolt.vm.ops.map_from_pairs(mut vm.heap, [(key_v, meta_map)])
+    } else {
+        vm.heap.empty_map_val
+    }
     let bi_atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
-        val: vm.heap.empty_map_val
+        val: bi_init_val
         meta: jolt.vm.value.JVal.nil()
         validator: jolt.vm.value.JVal.nil()
         watches: jolt.vm.value.JVal.nil()
     })
-    let proto_map = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+    let sigs_map = jolt.vm.ops.map_from_pairs(mut vm.heap, sig_pairs)
+    let p_vid = jolt.vm.var_ns.intern_var(mut vm.env, cs.exp.current_ns, pname)
+    let proto_pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = [
         (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "proto-id"), jolt.vm.value.JVal.fixnum(main_pid.to_i64())),
         (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "name"), jolt.vm.heap.alloc_string(mut vm.heap, pname)),
         (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "method-names"), jolt.vm.ops.vec_from_slice(mut vm.heap, mn_vals)),
         (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "method-protos"), jolt.vm.ops.map_from_pairs(mut vm.heap, mp_pairs)),
-        (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "builtin-impls"), bi_atom)
-    ])
-    let p_vid = jolt.vm.var_ns.intern_var(mut vm.env, cs.exp.current_ns, pname)
+        (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "builtin-impls"), bi_atom),
+        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "sigs"), sigs_map),
+        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "on"), jolt.vm.heap.alloc_symbol(mut vm.heap, .None, pname)),
+        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "var"), jolt.vm.value.JVal.var_id(p_vid))
+    ]
+    if doc_opt is .Some(dv) {
+        proto_pairs.push((jolt.vm.heap.intern_keyword(mut vm.heap, .None, "doc"), dv))
+    }
+    if has_evm_opt {
+        proto_pairs.push((jolt.vm.heap.intern_keyword(mut vm.heap, .None, "extend-via-metadata"), evm_val))
+    }
+    let proto_map = jolt.vm.ops.map_from_pairs(mut vm.heap, proto_pairs)
     jolt.vm.var_ns.set_var_root(mut vm.env, p_vid, proto_map)
 
     // Register a multi-arity dispatcher closure for each protocol method!
@@ -5127,12 +5396,119 @@ priv fn compile_proxy(
             mspecs.push(args[i])
         }
     }
+    // Synthesize default ThreadLocal methods (`get`, `set`, `remove`) when proxying ThreadLocal.
+    let is_thread_local = for si in 0..supers.len() {
+        let sn = full_sym_name(vm.heap, supers[si])
+        if sn == "ThreadLocal" || sn == "java.lang.ThreadLocal" {
+            break true
+        }
+    } else {
+        false
+    }
+    let tl_saved_locals = cs.frames[cur_top(cs)].locals.len()
+    let tl_undo: Vec<(str, Option<bool>)> = []
+    if is_thread_local {
+        let has_get = false
+        let has_set = false
+        let has_remove = false
+        let has_init = false
+        for mi in 0..mspecs.len() {
+            let sitems = jolt.comp.form.seq_items(vm.heap, mspecs[mi])
+            if !sitems.is_empty() {
+                if jolt.comp.form.symbol_name(vm.heap, sitems[0]) is .Some(mn) {
+                    if mn == "get" { has_get = true }
+                    else if mn == "set" { has_set = true }
+                    else if mn == "remove" { has_remove = true }
+                    else if mn == "initialValue" { has_init = true }
+                }
+            }
+        }
+        let unset_kw = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "tl-unset")
+        let tl_atom_r = alloc_reg(mut cs)
+        let abase = alloc_reg_block(mut cs, 2u16)
+        emit_load_const(mut cs, abase + 1u16, unset_kw)
+        emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_CALL_HOST, abase, jolt.vm.fiber.HFN_ATOM_MAKE.to_u16(), 1u16)
+        emit_move(mut cs, tl_atom_r, abase)
+        let tl_local_name = "__jolt_tl_atom_${pid_num}__"
+        push_local_slot(mut cs, tl_local_name, LocalSlot {
+            reg: tl_atom_r
+            is_mut_cell: false
+            is_field: false
+            field_type_id: 0
+            field_idx: 0
+            field_mutable: false
+            self_reg: 0
+            expr_type: .Unknown
+        })
+        jolt.comp.expander.push_local_one(mut cs.exp, tl_local_name, mut tl_undo)
+        let tl_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, tl_local_name)
+        let this_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "this")
+        let deref_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .Some("clojure.core"), "deref")
+        let reset_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .Some("clojure.core"), "reset!")
+        let eq_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .Some("clojure.core"), "=")
+        if !has_get {
+            let v_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "__tl_v")
+            let iv_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "__tl_iv")
+            let init_expr = if has_init {
+                jolt.vm.ops.list_from_slice(mut vm.heap, [
+                    jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "."),
+                    this_sym,
+                    jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "initialValue")
+                ])
+            } else {
+                jolt.vm.value.JVal.nil()
+            }
+            let init_branch = jolt.vm.ops.list_from_slice(mut vm.heap, [
+                jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "let*"),
+                jolt.vm.ops.vec_from_slice(mut vm.heap, [iv_sym, init_expr]),
+                jolt.vm.ops.list_from_slice(mut vm.heap, [reset_sym, tl_sym, iv_sym]),
+                iv_sym
+            ])
+            let get_body = jolt.vm.ops.list_from_slice(mut vm.heap, [
+                jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "let*"),
+                jolt.vm.ops.vec_from_slice(mut vm.heap, [
+                    v_sym,
+                    jolt.vm.ops.list_from_slice(mut vm.heap, [deref_sym, tl_sym])
+                ]),
+                jolt.vm.ops.list_from_slice(mut vm.heap, [
+                    jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "if"),
+                    jolt.vm.ops.list_from_slice(mut vm.heap, [eq_sym, v_sym, unset_kw]),
+                    init_branch,
+                    v_sym
+                ])
+            ])
+            mspecs.push(jolt.vm.ops.list_from_slice(mut vm.heap, [
+                jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "get"),
+                jolt.vm.ops.vec_from_slice(mut vm.heap, [this_sym]),
+                get_body
+            ]))
+        }
+        if !has_set {
+            let val_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "__tl_new")
+            mspecs.push(jolt.vm.ops.list_from_slice(mut vm.heap, [
+                jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "set"),
+                jolt.vm.ops.vec_from_slice(mut vm.heap, [this_sym, val_sym]),
+                jolt.vm.ops.list_from_slice(mut vm.heap, [reset_sym, tl_sym, val_sym]),
+                jolt.vm.value.JVal.nil()
+            ]))
+        }
+        if !has_remove {
+            mspecs.push(jolt.vm.ops.list_from_slice(mut vm.heap, [
+                jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "remove"),
+                jolt.vm.ops.vec_from_slice(mut vm.heap, [this_sym]),
+                jolt.vm.ops.list_from_slice(mut vm.heap, [reset_sym, tl_sym, unset_kw]),
+                jolt.vm.value.JVal.nil()
+            ]))
+        }
+    }
     let closures: Vec<u16> = []
     if !mspecs.is_empty() {
         let groups = collect_method_groups(mut vm, mspecs)
         let tag_r = alloc_reg(mut cs)
         let tid_r = alloc_reg(mut cs)
         let tramp_base = alloc_reg_block(mut cs, (groups.len() * 2).to_u16())
+        let synth_names: Vec<str> = Vec.with_capacity(groups.len())
+        let synth_tramps: Vec<jolt.vm.value.JVal> = Vec.with_capacity(groups.len())
         emit_load_const(mut cs, tag_r, jolt.vm.heap.alloc_string(mut vm.heap, pname))
         emit_load_fixnum(mut cs, tid_r, tid.to_i64())
         for gi in 0..groups.len() {
@@ -5196,16 +5572,19 @@ priv fn compile_proxy(
             let tcl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
                 proto_id: tpid, upvalues: [], meta: jolt.vm.value.JVal.nil()
             })
+            synth_names.push(mn.clone())
+            synth_tramps.push(tcl)
             emit_load_const(mut cs, tramp_base + (gi * 2).to_u16(), jolt.vm.heap.alloc_string(mut vm.heap, mn))
             emit_load_const(mut cs, tramp_base + (gi * 2 + 1).to_u16(), tcl)
         }
+        // Register all proxy trampoline methods directly on a synthetic protocol on `tid`
+        // so `(.method p args...)` resolves them in both compiler-only and full runtime hosts.
+        let synth_pid = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "__proxy", "__proxy_${tid}_${vm.env.protocols.len()}", synth_names)
+        let _ = jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, synth_pid, tid, synth_tramps)
+
         let map_r = alloc_reg(mut cs)
         emit_make_coll(mut cs, jolt.vm.bytecode.OP_MAKE_MAP, jolt.vm.bytecode.WIDE_ARG_MAKE_MAP, map_r, tramp_base, groups.len().to_u16())
-        let nil_proto_r = alloc_reg(mut cs)
-        emit_load_nil(mut cs, nil_proto_r)
         let tmp_o = alloc_reg(mut cs)
-        // Always register all proxy methods on a synthetic protocol for `(.method p args...)`.
-        emit_host_call(mut vm, mut cs, "jolt.comp/extend-proto", tmp_o, [tag_r, tid_r, nil_proto_r, map_r])
         // Also extend any Clojure protocol listed in supers.
         for si in 0..supers.len() {
             let sup = supers[si]
@@ -5233,6 +5612,10 @@ priv fn compile_proxy(
     emit_move(mut cs, new_base + 1u16, vec_r)
     emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_NEW_DEFTYPE, new_base, tid.to_u16(), 1u16)
     emit_move(mut cs, dst, new_base)
+    if is_thread_local {
+        jolt.comp.expander.pop_locals(mut cs.exp, tl_undo)
+        cs.frames[cur_top(cs)].locals.truncate(tl_saved_locals)
+    }
     reset_regs_to(mut cs, saved)
     .Ok(())
 }
@@ -5305,8 +5688,24 @@ priv fn compile_defmulti(
     let .Some(mname) = jolt.comp.form.symbol_name(vm.heap, args[0]) else {
         return .Err(mk_diag_from_form(vm.heap, form, cs.file, "defmulti name must be a symbol"))
     }
+    let sym_meta = jolt.vm.ops.coll_meta(vm.heap, args[0])
+    let merged_meta = sym_meta
     let idx: u64 = 1
-    if idx < args.len() && args[idx].is_string() { idx += 1 }
+    if idx < args.len() && args[idx].is_string() {
+        let dk = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "doc")
+        let base = if merged_meta.is_nil() { vm.heap.empty_map_val } else { merged_meta }
+        merged_meta = jolt.vm.ops.map_assoc(mut vm.heap, base, dk, args[idx]).ok() ?? base
+        idx += 1
+    }
+    // Optional attr-map (only when another form follows as the dispatch-fn).
+    if idx + 1 < args.len() && jolt.comp.form.is_map(vm.heap, args[idx]) {
+        let base = if merged_meta.is_nil() { vm.heap.empty_map_val } else { merged_meta }
+        for pair in jolt.vm.ops.map_entries_raw(vm.heap, args[idx]) {
+            base = jolt.vm.ops.map_assoc(mut vm.heap, base, pair.0, pair.1).ok() ?? base
+        }
+        merged_meta = base
+        idx += 1
+    }
     if idx >= args.len() {
         return .Err(mk_diag_from_form(vm.heap, form, cs.file, "defmulti missing dispatch-fn"))
     }
@@ -5372,9 +5771,32 @@ priv fn compile_defmulti(
     emit_host_call(mut vm, mut cs, "jolt.comp/with-meta", cl_r, [cl_r, mr])
 
     let vid = jolt.vm.var_ns.intern_var(mut vm.env, cs.exp.current_ns, mname)
+    let is_dyn = false
+    let is_priv = false
+    if !merged_meta.is_nil() {
+        let snap_meta = jolt.vm.ops.map_empty(vm.heap)
+        for pair in jolt.vm.ops.map_entries_raw(vm.heap, merged_meta) {
+            let k = pair.0
+            let v = pair.1
+            if jolt.comp.form.is_bare_kw_eq(vm.heap, k, "dynamic") && jolt.vm.value.is_truthy(v) { is_dyn = true }
+            if jolt.comp.form.is_bare_kw_eq(vm.heap, k, "private") && jolt.vm.value.is_truthy(v) { is_priv = true }
+            snap_meta = jolt.vm.ops.map_assoc(mut vm.heap, snap_meta, k, v).ok() ?? snap_meta
+        }
+        vm.env.vars[vid.to_u64()].meta = snap_meta
+        if is_dyn { jolt.vm.var_ns.set_var_dynamic(mut vm.env, vid, true) }
+        if is_priv { vm.env.vars[vid.to_u64()].is_private = true }
+    }
     emit_abx_or_wide(mut cs, jolt.vm.bytecode.OP_DEF_VAR, cl_r, vid)
     reset_regs_to(mut cs, saved)
     emit_load_const(mut cs, dst, jolt.vm.value.JVal.var_id(vid))
+    if !merged_meta.is_nil() {
+        let m_saved = saved_regs(cs)
+        let mm_r = alloc_reg(mut cs)
+        let tr = alloc_reg(mut cs)
+        compile_map_lit(mut vm, mut cs, host_dispatch, merged_meta, mm_r)?
+        emit_host_call(mut vm, mut cs, "jolt.comp/def-meta!", tr, [dst, mm_r])
+        reset_regs_to(mut cs, m_saved)
+    }
     .Ok(())
 }
 
@@ -5797,6 +6219,37 @@ priv fn eval_form_inner(
     res
 }
 
+pub fn populate_read_ctx_imports(env: jolt.vm.var_ns.VmEnv, ns_name: str, mut rctx: jolt.comp.form.ReadContext) {
+    rctx.class_imports.clear()
+    let .Some(nid) = jolt.vm.var_ns.find_ns(env, ns_name) else {
+        return
+    }
+    let ns_obj = env.namespaces[nid.to_u64()]
+    let ikeys = ns_obj.imports.keys_view()
+    for i in 0..ikeys.len() {
+        let ik = ikeys[i].clone()
+        if ns_obj.imports.get_view(ik) is .Some(cid_v) {
+            let cid = cid_v.to_owned()
+            if cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+                let tid = cid - jolt.vm.var_ns.CLASS_USER_BASE
+                if tid.to_u64() < env.types.len() {
+                    let t = env.types[tid.to_u64()]
+                    let mns = t.ns_name.replace("-", "_")
+                    rctx.class_imports.insert(move ik, "$mns.${t.name}")
+                }
+            } else if cid >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+                let scid = cid - jolt.vm.var_ns.STD_JVM_IMPORT_BASE
+                if jolt.rt.jvm_classes.std_class_fqcn_by_id(scid) is .Some(fq) {
+                    rctx.class_imports.insert(move ik, move fq)
+                }
+            } else if cid < jolt.vm.var_ns.CLASS_SYSTEM_EXIT {
+                let fq = jolt.vm.var_ns.class_name(cid)
+                rctx.class_imports.insert(move ik, move fq)
+            }
+        }
+    }
+}
+
 pub fn sync_read_ctx_from_vm(env: jolt.vm.var_ns.VmEnv, ns_name: str, file: str) -> jolt.comp.form.ReadContext {
     let rctx = jolt.comp.form.ReadContext.for_file(ns_name, file)
     let cur_nid_opt = jolt.vm.var_ns.find_ns(env, ns_name)
@@ -5821,6 +6274,7 @@ pub fn sync_read_ctx_from_vm(env: jolt.vm.var_ns.VmEnv, ns_name: str, file: str)
             }
         }
     }
+    populate_read_ctx_imports(env, ns_name, mut rctx)
     if jolt.vm.var_ns.find_ns(env, "clojure.core") is .Some(core_nid) {
         let is_core_ns = match cur_nid_opt {
             .Some(nid) => nid == core_nid

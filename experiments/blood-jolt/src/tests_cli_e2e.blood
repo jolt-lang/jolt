@@ -703,3 +703,67 @@ test "jolt_cli_reg4_m04_ns_reopen_and_eval_clauses" {
     }
     } }
 }
+
+test "jolt_cli_qw1_embed_compiler_and_corpus_e2e" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_qw1_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // #118 quoted #inst literal constructs a Date value
+        let (c1, o1, e1) = run_captured(["-e", "(pr-str (quote (f #inst \"1939\")))"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0 && o1 == "\"(f #inst \\\"1939-01-01T00:00:00.000-00:00\\\")\"\n", "c1=$c1 o1='$o1' e1='$e1'")
+
+        // #249, #253, #254, #256 syntax-quote class/record qualification + dashed ns + lazy-seq eval
+        let (c2, o2, e2) = run_captured(
+            ["-e", "(load-string \"(ns sq-dash.core) (defrecord Sqd [a]) (pr-str [`Sqd `Sqd. `Sqd/create])\")"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c2 == 0 && o2 == "\"[sq_dash.core.Sqd sq_dash.core.Sqd. sq_dash.core.Sqd/create]\"\n", "c2=$c2 o2='$o2' e2='$e2'")
+
+        let (c3, o3, e3) = run_captured(
+            ["-e", "(load-string \"(ns user) (defrecord Sqm [a]) (defprotocol Psqm (psqm [x])) (defmacro mk-sqm [] `(extend-protocol Psqm Sqm (psqm [x#] :ok))) (mk-sqm) [(psqm (->Sqm 1)) (instance? Sqm (eval `(Sqm. 1))) (instance? Sqm (eval `(new Sqm 1)))]\")"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c3 == 0 && o3 == "[:ok true true]\n", "c3=$c3 o3='$o3' e3='$e3'")
+
+        // Lazy-seq fn eval (expand-preempt-test) + jolt.continuations/letcc (aliased & referred)
+        let (c4, o4, e4) = run_captured(
+            ["-e", "(do (require '[jolt.continuations :as k :refer [letcc]]) [((eval `(fn [~'n] (+ ~'n 1))) 41) (k/letcc [esc] (esc 7) 0) (letcc [esc] :a :b)])"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c4 == 0 && o4 == "[42 7 :b]\n", "c4=$c4 o4='$o4' e4='$e4'")
+
+        // proxy [ThreadLocal] + top-level (set! *warn-on-reflection* true) + embedded clojure.core.reducers
+        let (c5, o5, e5) = run_captured(
+            ["-e", "(set! *warn-on-reflection* true) (require '[clojure.core.reducers :as r]) (let [tl (proxy [ThreadLocal] [] (initialValue [] :init))] [*warn-on-reflection* (.get tl) (do (.set tl :v) (.get tl)) (do (.remove tl) (.get tl)) (into [] (r/map inc [1 2]))])"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c5 == 0 && o5 == "[true :init :v :init [2 3]]\n", "c5=$c5 o5='$o5' e5='$e5'")
+
+        // #439/#440 defn arglists meta without :line/:column leak + #265/#266/#276 defprotocol
+        let (c6, o6, e6) = run_captured(
+            ["-e", "(do (defprotocol Pq :extend-via-metadata true (mq [this] [this x] \"d\")) [(eval (meta (second (macroexpand-1 (quote (defn aq2 ([x] x) ([x y] y))))))) (:extend-via-metadata Pq) (-> Pq :sigs :mq :doc)])"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c6 == 0 && o6 == "[{:arglists ([x] [x y])} true \"d\"]\n", "c6=$c6 o6='$o6' e6='$e6'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
