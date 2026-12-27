@@ -506,7 +506,7 @@ priv fn fnv1a_update_u32(h: u64, v: u32) -> u64 {
 
 pub fn compute_core_fingerprint(host_fns: [jolt.vm.eval.HostFnEntry]) -> u64 {
     let h = 0xcbf2_9ce4_8422_2325u64
-    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v6"))
+    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v7"))
     h = fnv1a_update_u32(h, jolt.vm.image.FORMAT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.VALUE_LAYOUT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.OPCODE_VERSION)
@@ -1209,10 +1209,10 @@ priv fn exec_proto_cli(
 
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
-    let (slot, _fid, _hval) = jolt.vm.fiber.alloc_fiber_slot(
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
         mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true
     )
-    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
 
     let pu = proto_id.to_u64()
     let ar_opt: Option<u64> = .None
@@ -1227,6 +1227,7 @@ priv fn exec_proto_cli(
     }
     let chosen = if ar_opt.is_some() { ar_opt } else { var_opt }
     let .Some(arity_idx) = chosen else {
+        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
         vm.ready_queue = move saved_ready
         vm.ready_head = saved_head
         vm.cur_fiber_slot = saved_cur
@@ -1295,6 +1296,7 @@ priv fn exec_proto_cli(
         .Dead => .Err(vm.fibers[su].error)
         _ => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "fiber did not terminate"))
     }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
     vm.cur_fiber_slot = saved_cur
@@ -1319,10 +1321,10 @@ priv fn exec_proto_leaf(
 
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
-    let (slot, _fid, _hval) = jolt.vm.fiber.alloc_fiber_slot(
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
         mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true
     )
-    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
 
     let pu = proto_id.to_u64()
     let ar_opt: Option<u64> = .None
@@ -1337,6 +1339,7 @@ priv fn exec_proto_leaf(
     }
     let chosen = if ar_opt.is_some() { ar_opt } else { var_opt }
     let .Some(arity_idx) = chosen else {
+        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
         vm.ready_queue = move saved_ready
         vm.ready_head = saved_head
         vm.cur_fiber_slot = saved_cur
@@ -1405,6 +1408,7 @@ priv fn exec_proto_leaf(
         .Dead => .Err(vm.fibers[su].error)
         _ => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "fiber did not terminate"))
     }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
     vm.cur_fiber_slot = saved_cur
@@ -1674,14 +1678,16 @@ priv fn eval_source_leaf(
     let rctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, cur_ns, file)
     rctx.set_source(source)
     let prev_ns = cur_ns.clone()
+    let rctx_dirty = false
     for i in 0..tree.roots.len() {
-        if has_sq || cur_ns != prev_ns {
+        if has_sq || cur_ns != prev_ns || rctx_dirty {
             let line_starts = std.mem.take(mut rctx.line_starts)
             let source_bytes = std.mem.take(mut rctx.source_bytes)
             rctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, cur_ns, file)
             rctx.line_starts = move line_starts
             rctx.source_bytes = move source_bytes
             prev_ns = cur_ns.clone()
+            rctx_dirty = false
         }
         let root_id = tree.roots[i]
         let rr = jolt.comp.form.convert_root(mut vm.heap, mut rctx, tree, root_id, sbytes)
@@ -1691,6 +1697,14 @@ priv fn eval_source_leaf(
         }
         if rr.forms.is_empty() {
             continue
+        }
+        if jolt.comp.form.list_first_head(vm.heap, rr.forms[0]) is .Some(hd) {
+            if is_head_sym(vm.heap, hd, "ns") || is_head_sym(vm.heap, hd, "refer-clojure")
+                || is_head_sym(vm.heap, hd, "require") || is_head_sym(vm.heap, hd, "use")
+                || is_head_sym(vm.heap, hd, "alias") || is_head_sym(vm.heap, hd, "in-ns")
+            {
+                rctx_dirty = true
+            }
         }
         last_v = eval_top_form_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, rr.forms[0], file)?
         loader.stats.form_count += 1
@@ -1815,48 +1829,6 @@ pub fn dispatch_cli_host(
     dispatch_cli_host_leaf(cfg, mut vm, mut rt, host_fn_id, args)
 }
 
-priv fn apply_import_class_cli(mut env: jolt.vm.var_ns.VmEnv, ns_id: u32, fq: str, short_name: str) {
-    if jolt.rt.jvm_classes.std_class_id_by_name(fq) is .Some(scid) {
-        env.namespaces[ns_id.to_u64()].imports.insert(short_name.clone(), jolt.vm.var_ns.STD_JVM_IMPORT_BASE + scid)
-    } else if jolt.rt.jvm_classes.std_class_id_by_name(short_name) is .Some(scid) {
-        env.namespaces[ns_id.to_u64()].imports.insert(short_name.clone(), jolt.vm.var_ns.STD_JVM_IMPORT_BASE + scid)
-    }
-}
-
-priv fn apply_ns_imports_cli(mut vm: jolt.vm.eval.Vm, ns_id: u32, specs: [jolt.vm.value.JVal]) {
-    for si in 0..specs.len() {
-        let spec = specs[si]
-        if jolt.comp.form.symbol_parts(vm.heap, spec) is .Some((sn, nm)) {
-            let fq = if sn is .Some(s) { "$s/$nm" } else { nm.clone() }
-            let last_dot_opt: Option<u64> = .None
-            let fb: [u8] = fq
-            for k in 0..fb.len() {
-                if fb[k] == '.' { last_dot_opt = .Some(k) }
-            }
-            let short = if last_dot_opt is .Some(pos) {
-                let tail: view str = fq[(pos + 1)..fq.len()]
-                tail.to_owned()
-            } else {
-                fq.clone()
-            }
-            apply_import_class_cli(mut vm.env, ns_id, fq, short)
-        } else if jolt.comp.form.is_list(vm.heap, spec) || jolt.comp.form.is_vector(vm.heap, spec) {
-            let pitems = jolt.comp.form.seq_items(vm.heap, spec)
-            if pitems.len() >= 2 {
-                if jolt.comp.form.symbol_parts(vm.heap, pitems[0]) is .Some((pn, pnm)) {
-                    let pkg = if pn is .Some(s) { "$s/$pnm" } else { pnm.clone() }
-                    for ci in 1..pitems.len() {
-                        if jolt.comp.form.symbol_name(vm.heap, pitems[ci]) is .Some(cls) {
-                            let fq = "$pkg.$cls"
-                            apply_import_class_cli(mut vm.env, ns_id, fq, cls)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 priv fn try_eval_cli_directive(
     cfg: CliLoaderConfig,
     mut loader: jolt.comp.loader.Loader,
@@ -1873,35 +1845,22 @@ priv fn try_eval_cli_directive(
         return .Ok(.None)
     }
     if is_head_sym(vm.heap, items[0], "ns") && items.len() >= 2 {
-        if sym_or_str_name(vm.heap, items[1]) is .Some(ns_nm) {
-            let nid = jolt.vm.var_ns.intern_ns(mut vm.env, ns_nm)
-            jolt.rt.core_natives.init_default_java_lang_imports(mut vm.env, nid)
-            cur_ns = ns_nm.clone()
-            set_ns_var_root_cli(mut vm, rt, nid, ns_nm)
-            let ci: u64 = 2
-            while ci < items.len() {
-                let clause = items[ci]
-                if jolt.comp.form.is_list(vm.heap, clause) {
-                    let citems = jolt.comp.form.seq_items(vm.heap, clause)
-                    if !citems.is_empty() {
-                        if is_kw_named(vm.heap, citems[0], "require") || is_kw_named(vm.heap, citems[0], "use") {
-                            let is_use = is_kw_named(vm.heap, citems[0], "use")
-                            let specs: Vec<jolt.vm.value.JVal> = []
-                            for si in 1..citems.len() {
-                                specs.push(citems[si])
-                            }
-                            eval_require_args_cli(cfg, mut loader, mut vm, mut rt, cur_ns, specs.view_of(), is_use)?
-                        } else if is_kw_named(vm.heap, citems[0], "import") {
-                            apply_ns_imports_cli(mut vm, nid, citems[1..citems.len()])
-                        } else if is_kw_named(vm.heap, citems[0], "refer-clojure") {
-                            apply_refer_clojure_cli(mut vm.env, cur_ns, citems[1..citems.len()], vm.heap)
-                        }
-                    }
-                }
-                ci += 1
-            }
-            return .Ok(.Some(jolt.vm.value.JVal.nil()))
+        let spec = match jolt.comp.loader.parse_ns_form(vm.env, vm.heap, form_in) {
+            .Ok(s) => move s
+            .Err(msg) => return .Err(jolt.comp.compiler.CompileDiag { message: move msg, file: "<cli>", line: 0, col: 0 })
         }
+        for i in 0..spec.r#requires.len() {
+            let req = spec.r#requires[i]
+            if jolt.comp.loader.should_load_require(req) {
+                load_ns_leaf(cfg, mut loader, mut vm, mut rt, req.ns_name, req.reload, req.reload_all)?
+            }
+        }
+        let nid = jolt.comp.loader.apply_ns_spec_wiring(mut vm, spec, "<cli>")?
+        jolt.rt.core_natives.init_default_java_lang_imports(mut vm.env, nid)
+        let ns_name = vm.env.namespaces[nid.to_u64()].name.clone()
+        cur_ns = ns_name.clone()
+        set_ns_var_root_cli(mut vm, rt, nid, ns_name)
+        return .Ok(.Some(jolt.vm.value.JVal.nil()))
     }
     if is_head_sym(vm.heap, items[0], "require") || is_head_sym(vm.heap, items[0], "use") {
         let is_use = is_head_sym(vm.heap, items[0], "use")
@@ -2117,14 +2076,16 @@ pub fn eval_source_cli(
     let rctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, cur_ns, file)
     rctx.set_source(source)
     let prev_ns = cur_ns.clone()
+    let rctx_dirty = false
     for i in 0..tree.roots.len() {
-        if has_sq || cur_ns != prev_ns {
+        if has_sq || cur_ns != prev_ns || rctx_dirty {
             let line_starts = std.mem.take(mut rctx.line_starts)
             let source_bytes = std.mem.take(mut rctx.source_bytes)
             rctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, cur_ns, file)
             rctx.line_starts = move line_starts
             rctx.source_bytes = move source_bytes
             prev_ns = cur_ns.clone()
+            rctx_dirty = false
         }
         let root_id = tree.roots[i]
         let rr = jolt.comp.form.convert_root(mut vm.heap, mut rctx, tree, root_id, sbytes)
@@ -2139,6 +2100,14 @@ pub fn eval_source_cli(
         }
         if rr.forms.is_empty() {
             continue
+        }
+        if jolt.comp.form.list_first_head(vm.heap, rr.forms[0]) is .Some(hd) {
+            if is_head_sym(vm.heap, hd, "ns") || is_head_sym(vm.heap, hd, "refer-clojure")
+                || is_head_sym(vm.heap, hd, "require") || is_head_sym(vm.heap, hd, "use")
+                || is_head_sym(vm.heap, hd, "alias") || is_head_sym(vm.heap, hd, "in-ns")
+            {
+                rctx_dirty = true
+            }
         }
         last_v = eval_top_form_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, rr.forms[0], file)?
         loader.stats.form_count += 1

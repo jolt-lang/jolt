@@ -363,6 +363,7 @@ pub struct GetKeywordIC {
 
 @derive(Copy, Eq, Show)
 pub struct GetFieldIC {
+    pub field_name_id: u32
     pub type_id: u32
     pub field_idx: u16
 }
@@ -448,14 +449,19 @@ pub fn add_get_keyword_ic(mut ic: IcTable, kw_id: u32) -> u8 {
     slot.to_u8()
 }
 
-pub fn add_get_field_ic(mut ic: IcTable) -> u8 {
+pub fn add_get_field_ic_named(mut ic: IcTable, field_name_id: u32) -> u8 {
     let slot = ic.get_field.len()
     assert slot <= 255
     ic.get_field.push(GetFieldIC {
+        field_name_id
         type_id: jolt.vm.value.NO_ID
         field_idx: 0
     })
     slot.to_u8()
+}
+
+pub fn add_get_field_ic(mut ic: IcTable) -> u8 {
+    add_get_field_ic_named(mut ic, jolt.vm.value.NO_ID)
 }
 
 pub fn add_protocol_call_method_ic(mut ic: IcTable, proto_id: u32, method_idx: u16) -> u8 {

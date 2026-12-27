@@ -21,7 +21,7 @@ namespace jolt.vm.image
 pub const FORMAT_VERSION: u32 = 1
 pub const VALUE_LAYOUT_VERSION: u32 = 1
 pub const OPCODE_VERSION: u32 = 1
-pub const HEAP_SCHEMA_VERSION: u32 = 2
+pub const HEAP_SCHEMA_VERSION: u32 = 3
 pub const HOST_ABI_VERSION: u32 = 1
 pub const HEADER_SIZE: u64 = 48
 
@@ -216,11 +216,6 @@ priv fn read_u32(data: [u8], mut at: u64, ctx: str) -> Result<u32, str> {
     let v = le_u32(data, at)
     at += 4
     .Ok(v)
-}
-
-priv fn read_i32(data: [u8], mut at: u64, ctx: str) -> Result<i32, str> {
-    let v = read_u32(data, mut at, ctx)?
-    .Ok(v.to_i32())
 }
 
 priv fn read_u64(data: [u8], mut at: u64, ctx: str) -> Result<u64, str> {
@@ -1311,6 +1306,9 @@ priv fn encode_ics(ics: jolt.vm.bytecode.IcTable) -> std.bytes.Bytes {
         out.push_u32_le(ic.kw_id)
     }
     out.push_u32_le(ics.get_field.len().to_u32())
+    for ic in ics.get_field {
+        out.push_u32_le(ic.field_name_id)
+    }
     out.push_u32_le(ics.protocol_call.len().to_u32())
     for ic in ics.protocol_call {
         out.push_u32_le(ic.proto_id)
@@ -2416,7 +2414,7 @@ priv fn decode_ics(sec: [u8]) -> Result<jolt.vm.bytecode.IcTable, str> {
     let gv_ids = read_u32_vec(sec, mut at, "ics.get_var")?
     let cd_ids = read_u32_vec(sec, mut at, "ics.call_direct")?
     let gk_ids = read_u32_vec(sec, mut at, "ics.get_keyword")?
-    let gf_cnt = read_u32(sec, mut at, "ics.get_field")?.to_u64()
+    let gf_ids = read_u32_vec(sec, mut at, "ics.get_field")?
     let pc_cnt = read_u32(sec, mut at, "ics.protocol_call")?.to_u64()
     if pc_cnt > 1_000_000 {
         return .Err("excessive protocol_call IC count $pc_cnt")
@@ -2430,9 +2428,6 @@ priv fn decode_ics(sec: [u8]) -> Result<jolt.vm.bytecode.IcTable, str> {
     let im_ids = read_u32_vec(sec, mut at, "ics.invoke_method")?
     if at != sec.len() {
         return .Err("trailing bytes in ics section")
-    }
-    if gf_cnt > 1_000_000 {
-        return .Err("excessive get_field IC count $gf_cnt")
     }
 
     let unb = jolt.vm.value.JVal.unbound()
@@ -2449,9 +2444,9 @@ priv fn decode_ics(sec: [u8]) -> Result<jolt.vm.bytecode.IcTable, str> {
     for kid in gk_ids {
         get_keyword.push(jolt.vm.bytecode.GetKeywordIC { kw_id: kid, type_id: no_id, field_idx: 0 })
     }
-    let get_field: Vec<jolt.vm.bytecode.GetFieldIC> = Vec.with_capacity(gf_cnt)
-    for _ in 0..gf_cnt {
-        get_field.push(jolt.vm.bytecode.GetFieldIC { type_id: no_id, field_idx: 0 })
+    let get_field: Vec<jolt.vm.bytecode.GetFieldIC> = Vec.with_capacity(gf_ids.len())
+    for fid in gf_ids {
+        get_field.push(jolt.vm.bytecode.GetFieldIC { field_name_id: fid, type_id: no_id, field_idx: 0 })
     }
     let protocol_call: Vec<jolt.vm.bytecode.ProtocolCallIC> = Vec.with_capacity(pc_ids.len())
     for i in 0..pc_ids.len() {
@@ -3476,6 +3471,38 @@ priv fn thaw_vm_inner(
         return .Err("boot proto id out of bounds")
     }
 
+    // M-01: Validate bootstrap force-proto ABI identities & bytecode shape.
+    let expected_call = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 1u8, 0u8)
+    let expected_ret = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    let lfu = jolt.vm.eval.LAZY_FORCE_PROTO_ID.to_u64()
+    if lfu >= bounds.proto_len {
+        return .Err("missing LAZY_FORCE_PROTO_ID ($lfu)")
+    }
+    if protos[lfu].ns_name != "jolt.vm"
+        || protos[lfu].name != "__lazy_force__"
+        || protos[lfu].max_regs < 3u16
+        || protos[lfu].arities.is_empty()
+        || protos[lfu].code.len() != 2
+        || protos[lfu].code[0] != expected_call
+        || protos[lfu].code[1] != expected_ret
+    {
+        return .Err("invalid LAZY_FORCE_PROTO_ID ABI at proto $lfu")
+    }
+    let dfu = jolt.vm.eval.DELAY_FORCE_PROTO_ID.to_u64()
+    if dfu >= bounds.proto_len {
+        return .Err("missing DELAY_FORCE_PROTO_ID ($dfu)")
+    }
+    if protos[dfu].ns_name != "jolt.vm"
+        || protos[dfu].name != "__delay_force__"
+        || protos[dfu].max_regs < 3u16
+        || protos[dfu].arities.is_empty()
+        || protos[dfu].code.len() != 2
+        || protos[dfu].code[0] != expected_call
+        || protos[dfu].code[1] != expected_ret
+    {
+        return .Err("invalid DELAY_FORCE_PROTO_ID ABI at proto $dfu")
+    }
+
     // Validate IcTable site descriptors.
     for ic in ics.get_var {
         if ic.var_id.to_u64() >= bounds.var_len {
@@ -3490,6 +3517,11 @@ priv fn thaw_vm_inner(
     for ic in ics.get_keyword {
         if ic.kw_id.to_u64() >= bounds.kw_len {
             return .Err("GetKeywordIC kw_id ${ic.kw_id} out of bounds")
+        }
+    }
+    for ic in ics.get_field {
+        if ic.field_name_id != jolt.vm.value.NO_ID && ic.field_name_id.to_u64() >= bounds.sym_len {
+            return .Err("GetFieldIC field_name_id ${ic.field_name_id} out of bounds")
         }
     }
     for ic in ics.protocol_call {

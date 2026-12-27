@@ -1169,7 +1169,11 @@ pub fn dispatch_coll_method(mut heap: jolt.vm.heap.Heap, recv: jolt.vm.value.JVa
             .Atom { val, .. } => .Ok(val)
             .Volatile { val } => .Ok(val)
             .Promise { val, .. } => .Ok(val)
-            .Delay { realized, val, .. } => if realized { .Ok(val) } else { .Err("IllegalStateException: unrealized delay") }
+            .Delay { realized, val, err, .. } => {
+                if !realized { .Err("IllegalStateException: unrealized delay") }
+                else if !err.is_nil() { .Err(jolt.vm.eval.throwable_message(heap, err)) }
+                else { .Ok(val) }
+            }
             _ => .Err("ClassCastException: not IDeref")
         }
     }

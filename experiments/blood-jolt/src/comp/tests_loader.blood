@@ -2938,3 +2938,208 @@ test "jolt_comp_loader_reg_m11a_excluded_core_macros_and_reload_refresh" {
         }
     }
 }
+
+priv fn run_reg4_m02(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(root, "src")
+    let app = pjoin(src, "app")
+    let cache_dir = pjoin(root, "cache")
+    mkdir_all(app)
+    mkdir_all(cache_dir)
+
+    let helper_a = pjoin(root, "helper_a.clj")
+    let helper_b = pjoin(app, "helper_b.clj")
+    write_file(helper_b, "(ns app.helper-b)\n(defn val [] 10)\n")
+    write_file(helper_a, "(require 'app.helper-b)\n")
+    write_file(
+        pjoin(app, "mac.clj"),
+        "(ns app.mac)\n(load-file \"$helper_a\")\n(defmacro m [] (app.helper-b/val))\n"
+    )
+    write_file(
+        pjoin(app, "use.clj"),
+        "(ns app.use (:require [app.mac :as mac]))\n(def x (mac/m))\n"
+    )
+
+    let ccfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+    let vm1 = make_loader_vm()
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], ccfg)
+    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "app.use", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m02 cold load failed: ${d.message}")
+    }
+    if var_i64(vm1, "app.use", "x") != .Some(10) {
+        return .Err("m02 expected x=10 on cold load")
+    }
+
+    // Modify ONLY helper_b required indirectly through load-file helper_a.
+    write_file(helper_b, "(ns app.helper-b)\n(defn val [] 20)\n")
+    let vm2 = make_loader_vm()
+    let l2 = jolt.comp.loader.Loader.new([src], jolt.comp.cache.CacheConfig.at(cache_dir))
+    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.use", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m02 warm load failed: ${d.message}")
+    }
+    if var_i64(vm2, "app.use", "x") != .Some(20) {
+        return .Err("m02 expected x=20 after nested helper_b change, got ${var_i64(vm2, "app.use", "x")}")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg4_m02_nested_load_file_macro_invalidation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg4-m02")?
+        let r = run_reg4_m02(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+priv fn run_reg4_m03(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(root, "src")
+    let app = pjoin(src, "app")
+    let cache_dir = pjoin(root, "cache")
+    mkdir_all(app)
+    mkdir_all(cache_dir)
+
+    write_file(pjoin(app, "counter.clj"), "(ns app.counter)\n(defonce hits (atom 0))\n")
+    write_file(pjoin(app, "mac.clj"), "(ns app.mac (:require [app.counter :as c]))\n(swap! c/hits inc)\n(defmacro tag [] 1)\n")
+    write_file(pjoin(app, "parent.clj"), "(ns app.parent (:require [app.mac :as m :reload]))\n(def v (m/tag))\n")
+
+    // Cold load to populate cache for app.parent.
+    let vm1 = make_loader_vm()
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "app.parent", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m03 cold load failed: ${d.message}")
+    }
+    if var_i64(vm1, "app.parent", "v") != .Some(1) {
+        return .Err("m03 expected v=1 on cold load")
+    }
+
+    // Update app.mac macro while leaving app.parent source unchanged so app.parent hits .Cached then falls back to source.
+    write_file(pjoin(app, "mac.clj"), "(ns app.mac (:require [app.counter :as c]))\n(swap! c/hits inc)\n(defmacro tag [] 2)\n")
+    let vm2 = make_loader_vm()
+    let l2 = jolt.comp.loader.Loader.new([src], jolt.comp.cache.CacheConfig.at(cache_dir))
+    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.mac", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m03 preload app.mac failed: ${d.message}")
+    }
+    let before = atom_val_i64(vm2, "app.counter", "hits") ?? -1
+    if before != 1 {
+        return .Err("m03 expected hits=1 before parent load, got $before")
+    }
+    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.parent", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m03 parent fallback load failed: ${d.message}")
+    }
+    let after = atom_val_i64(vm2, "app.counter", "hits") ?? -1
+    if after != 2 {
+        return .Err("m03 expected app.mac to reload ONCE (hits=2), got $after")
+    }
+    if var_i64(vm2, "app.parent", "v") != .Some(2) {
+        return .Err("m03 expected v=2 after macro update")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg4_m03_cached_fallback_no_double_reload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg4-m03")?
+        let r = run_reg4_m03(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+priv fn run_reg4_m05(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(root, "src")
+    let app = pjoin(src, "app")
+    let cache_dir = pjoin(root, "cache")
+    mkdir_all(app)
+    mkdir_all(cache_dir)
+
+    write_file(
+        pjoin(app, "interop.clj"),
+        """
+        (ns app.interop)
+        (defn slen [s] (.length s))
+        (defn ^long add1 [^long x] (+ x 1))
+        (defn safe-div [a b] (try (/ a b) (catch Exception _ -1)))
+        """
+    )
+
+    // Cold run caches app.interop.
+    let vm1 = jolt.vm.eval.Vm.new()
+    let rt1 = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm1, mut rt1)
+    let rm1 = jolt.rt.core_natives.push_runtime_roots(mut vm1, rt1)
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r1 = jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "app.interop") { mut vm_a, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm_a, mut rt1)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm_a, mut rt1, hid, hargs)
+        }
+    }
+    jolt.vm.heap.pop_roots(mut vm1.heap, rm1)
+    match r1 {
+        .Ok(()) => ()
+        .Err(d) => return .Err("m05 cold load failed: ${d.message}")
+    }
+
+    // Warm run on a completely fresh VM (NO prior compilation or ensure_compiler_runtime call!).
+    let vm2 = jolt.vm.eval.Vm.new()
+    let rt2 = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm2, mut rt2)
+    let rm2 = jolt.rt.core_natives.push_runtime_roots(mut vm2, rt2)
+    let l2 = jolt.comp.loader.Loader.new([src], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r2 = jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "app.interop") { mut vm_b, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm_b, mut rt2)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm_b, mut rt2, hid, hargs)
+        }
+    }
+    match r2 {
+        .Ok(()) => ()
+        .Err(d) => { jolt.vm.heap.pop_roots(mut vm2.heap, rm2); return .Err("m05 warm load failed: ${d.message}") }
+    }
+    if l2.stats.cache_hits != 1 || l2.stats.cache_misses != 0 {
+        jolt.vm.heap.pop_roots(mut vm2.heap, rm2)
+        return .Err("m05 expected warm cache hit=1 miss=0, got hits=${l2.stats.cache_hits} misses=${l2.stats.cache_misses}")
+    }
+    let hello = jolt.vm.heap.alloc_string(mut vm2.heap, "hello")
+    let res_len = jolt.rt.core_natives.eval_var_call(mut vm2, mut rt2, "app.interop", "slen", [hello])
+    let res_add = jolt.rt.core_natives.eval_var_call(mut vm2, mut rt2, "app.interop", "add1", [jolt.vm.value.JVal.fixnum(41)])
+    let res_div = jolt.rt.core_natives.eval_var_call(mut vm2, mut rt2, "app.interop", "safe-div", [jolt.vm.value.JVal.fixnum(10), jolt.vm.value.JVal.fixnum(0)])
+    jolt.vm.heap.pop_roots(mut vm2.heap, rm2)
+    if res_len != .Ok(jolt.vm.value.JVal.fixnum(5)) {
+        return .Err("m05 slen expected 5")
+    }
+    if res_add != .Ok(jolt.vm.value.JVal.fixnum(42)) {
+        return .Err("m05 add1 expected 42")
+    }
+    if res_div != .Ok(jolt.vm.value.JVal.fixnum(-1)) {
+        return .Err("m05 safe-div expected -1")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_reg4_m05_warm_cache_interop_helpers_preregistered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reg4-m05")?
+        let r = run_reg4_m05(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}

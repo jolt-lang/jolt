@@ -4067,15 +4067,23 @@ pub fn weak_ref_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util
     }
     let pidx = store.weak_refs.len().to_u32()
     let wr = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_WEAK_REFERENCE, jolt.rt.jvm_nio_util.JVM_KIND_WEAK_REF, pidx)
+    let self_gen = jolt.rt.jvm_nio_util.val_gc_gen(heap, wr)
+    let referent_gen = jolt.rt.jvm_nio_util.val_gc_gen(heap, args[0])
     store.weak_refs.push(jolt.rt.jvm_nio_util.WeakRefData {
-        self_val: wr, referent: args[0], queue_idx, enqueued: false, cleared: false
+        self_val: wr, self_gen, referent: args[0], referent_gen, queue_idx, enqueued: false, cleared: false
     })
     .Ok(wr)
 }
 
-pub fn dispatch_weak_ref_method(mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+pub fn dispatch_weak_ref_method(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     let u = pidx.to_u64()
     if method == "get" && args.is_empty() {
+        if !store.weak_refs[u].cleared
+            && !jolt.rt.jvm_nio_util.is_weak_val_alive(heap, store.weak_refs[u].referent, store.weak_refs[u].referent_gen)
+        {
+            store.weak_refs[u].referent = jolt.vm.value.JVal.nil()
+            store.weak_refs[u].cleared = true
+        }
         return .Ok(store.weak_refs[u].referent)
     }
     if method == "clear" && args.is_empty() {
@@ -4085,6 +4093,9 @@ pub fn dispatch_weak_ref_method(mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: 
     }
     if method == "enqueue" && args.is_empty() {
         if store.weak_refs[u].enqueued { return .Ok(jolt.vm.value.JVal.false_val()) }
+        if !jolt.rt.jvm_nio_util.is_weak_val_alive(heap, store.weak_refs[u].self_val, store.weak_refs[u].self_gen) {
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
         let .Some(qi) = store.weak_refs[u].queue_idx else { return .Ok(jolt.vm.value.JVal.false_val()) }
         let sv = store.weak_refs[u].self_val
         store.ref_queues[qi.to_u64()].items.push(sv)
@@ -4095,6 +4106,12 @@ pub fn dispatch_weak_ref_method(mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: 
         return .Ok(jolt.vm.value.JVal.bool_val(store.weak_refs[u].enqueued))
     }
     if method == "refersTo" && args.len() == 1 {
+        if !store.weak_refs[u].cleared
+            && !jolt.rt.jvm_nio_util.is_weak_val_alive(heap, store.weak_refs[u].referent, store.weak_refs[u].referent_gen)
+        {
+            store.weak_refs[u].referent = jolt.vm.value.JVal.nil()
+            store.weak_refs[u].cleared = true
+        }
         return .Ok(jolt.vm.value.JVal.bool_val(store.weak_refs[u].referent.word == args[0].word))
     }
     .Err("NoSuchMethodError: WeakReference.$method")
@@ -4110,8 +4127,9 @@ pub fn dispatch_cleaner_static(mut heap: jolt.vm.heap.Heap, member: str, args: [
 pub fn dispatch_cleaner_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if method == "register" && args.len() == 2 {
         let pidx = store.cleanables.len().to_u32()
+        let referent_gen = jolt.rt.jvm_nio_util.val_gc_gen(heap, args[0])
         store.cleanables.push(jolt.rt.jvm_nio_util.CleanableData {
-            referent: args[0], thunk: args[1], cleaned: false
+            referent: args[0], referent_gen, thunk: args[1], cleaned: false
         })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CLEANER_CLEANABLE, jolt.rt.jvm_nio_util.JVM_KIND_CLEANABLE, pidx))
     }

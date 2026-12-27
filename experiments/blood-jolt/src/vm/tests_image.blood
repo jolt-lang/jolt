@@ -749,16 +749,22 @@ test "jolt_vm_image_rejections_header_integrity_and_truncation" {
 }
 
 test "jolt_vm_image_l05_rejects_heap_schema_v1" {
-    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 2u32
+    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 3u32
     let vm = jolt.vm.eval.Vm.new()
     let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else {
         assert false
         return
     }
-    assert bytes[16] == 2u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
+    assert bytes[16] == 3u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
     let old_v1 = bytes.clone()
     write_u32_le(mut old_v1, 16u64, 1u32)
     match jolt.vm.image.thaw_vm_default(old_v1, TEST_FP) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("heap_schema_version mismatch")
+    }
+    let old_v2 = bytes.clone()
+    write_u32_le(mut old_v2, 16u64, 2u32)
+    match jolt.vm.image.thaw_vm_default(old_v2, TEST_FP) {
         .Ok(_) => assert false
         .Err(msg) => assert msg.contains("heap_schema_version mismatch")
     }
@@ -960,4 +966,85 @@ test "jolt_vm_image_decode_speed_sanity" {
     }
     // Sanity bound: must decode well under 5 ms (target < 5 ms for large core image).
     assert elapsed_ms < 5u64
+}
+
+test "jolt_vm_reg4_h07_m01_jimg_field_ic_and_force_proto_roundtrip" {
+    let vm = jolt.vm.eval.Vm.new()
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    // Add 5 dummy field ICs so reify's field IC slot (>= 5) differs from field idx (0).
+    for _ in 0..5 {
+        let _ = jolt.vm.bytecode.add_get_field_ic(mut vm.ics)
+    }
+    let src = "(defprotocol P (greet [this])) (def r (reify P (greet [_] 777))) (def call-r (fn [] (greet r)))"
+    let r_ev = jolt.comp.compiler.eval_source_with(mut vm, "user", src, "reify_ic.clj", jolt.comp.compiler.dispatch_compiler_host)
+    assert r_ev.is_ok()
+    let call_var = jolt.vm.var_ns.find_var(vm.env, "user", "call-r") ?? 0u32
+    let call_fn = vm.env.vars[call_var.to_u64()].root
+    assert jolt.vm.eval.call_value(mut vm, call_fn, []) == .Ok(jolt.vm.value.JVal.fixnum(777))
+
+    // Confirm at least one GetFieldIC slot >= 5 carries a valid field_name_id.
+    let found_ic_slot: Option<u64> = .None
+    for i in 5..vm.ics.get_field.len() {
+        if vm.ics.get_field[i].field_name_id != jolt.vm.value.NO_ID {
+            found_ic_slot = .Some(i)
+            break
+        }
+    }
+    let .Some(ic_slot) = found_ic_slot else {
+        dbg("expected reify to allocate GetFieldIC slot >= 5")
+        assert false
+        return
+    }
+
+    // Collect terminal fiber handle left by call_value before freezing.
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else {
+        assert false
+        return
+    }
+
+    // Schema-2 image must be rejected cleanly.
+    let old_v2 = bytes.clone()
+    write_u32_le(mut old_v2, 16u64, 2u32)
+    match jolt.vm.image.thaw_vm(old_v2, TEST_FP, vm.host_fn_by_name) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("heap_schema_version mismatch")
+    }
+
+    // Thaw valid schema-3 image: cache fields reset cold while field_name_id persists.
+    let .Ok(tv) = jolt.vm.image.thaw_vm(bytes, TEST_FP, vm.host_fn_by_name) else {
+        assert false
+        return
+    }
+    assert tv.ics.get_field[ic_slot].type_id == jolt.vm.value.NO_ID
+    assert tv.ics.get_field[ic_slot].field_idx == 0u16
+    assert tv.ics.get_field[ic_slot].field_name_id != jolt.vm.value.NO_ID
+    let t_call_var = jolt.vm.var_ns.find_var(tv.env, "user", "call-r") ?? 0u32
+    let t_call_fn = tv.env.vars[t_call_var.to_u64()].root
+    assert jolt.vm.eval.call_value(mut tv, t_call_fn, []) == .Ok(jolt.vm.value.JVal.fixnum(777))
+
+    // M-01: Tampering with LAZY_FORCE_PROTO_ID name must be rejected on thaw.
+    let bad_fp = bytes.clone()
+    let needle = std.bytes.of_str("__lazy_force__")
+    let found_off: Option<u64> = .None
+    if bad_fp.len() >= needle.len() + jolt.vm.image.HEADER_SIZE {
+        let lim = bad_fp.len() - needle.len()
+        for off in jolt.vm.image.HEADER_SIZE..=lim {
+            let ok = true
+            for k in 0..needle.len() {
+                if bad_fp[off + k] != needle[k] { ok = false; break }
+            }
+            if ok { found_off = .Some(off); break }
+        }
+    }
+    let .Some(nm_off) = found_off else {
+        assert false
+        return
+    }
+    bad_fp[nm_off + 2] = 'x'
+    recompute_checksum(mut bad_fp)
+    match jolt.vm.image.thaw_vm(bad_fp, TEST_FP, vm.host_fn_by_name) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("LAZY_FORCE_PROTO_ID")
+    }
 }

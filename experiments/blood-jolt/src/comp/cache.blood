@@ -2957,6 +2957,7 @@ pub fn begin_install_tx(vm: jolt.vm.eval.Vm, entry: CachedNsEntry) -> EnvInstall
     }
     let needs_compiler_rt = !vm.host_fn_by_name.contains("jolt.interop/resolve-class")
         || !vm.host_fn_by_name.contains("jolt.comp/record-get")
+        || !vm.host_fn_by_name.contains("jolt.comp/find-type-method")
         || jolt.vm.var_ns.find_var(vm.env, "jolt.comp", "make-error").is_none()
         || jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*global-hierarchy*").is_none()
     if needs_compiler_rt {

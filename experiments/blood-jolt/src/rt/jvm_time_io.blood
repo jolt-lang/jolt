@@ -2907,7 +2907,7 @@ pub fn dispatch_jvm_method(
             return jolt.rt.jvm_util_conc.dispatch_ref_queue_method(mut store, pidx, method, args)
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_WEAK_REF {
-            return jolt.rt.jvm_util_conc.dispatch_weak_ref_method(mut store, pidx, method, args)
+            return jolt.rt.jvm_util_conc.dispatch_weak_ref_method(heap, mut store, pidx, method, args)
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_CLEANER {
             return jolt.rt.jvm_util_conc.dispatch_cleaner_method(mut heap, mut store, method, args)

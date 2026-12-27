@@ -2664,6 +2664,7 @@ pub fn eval_unwind(mut vm: Vm, uw_in: jolt.vm.stack.PendingUnwind) -> DispatchRe
                             finally_entered: false
                         }
                         let fidx = frame_idx.to_u64()
+                        commit_unwound_delay_throws(mut vm, slot, fidx + 1, uw.payload)
                         truncate_fiber_frames_to(mut vm, slot, fidx)
                         let f = vm.fibers[su].frames[fidx]
                         vm.fibers[su].frames[fidx] = jolt.vm.stack.CallFrame {
@@ -2709,6 +2710,9 @@ pub fn eval_unwind(mut vm: Vm, uw_in: jolt.vm.stack.PendingUnwind) -> DispatchRe
                         }
                         vm.fibers[su].unwind_stack.push(saved_uw)
                         let fidx = frame_idx.to_u64()
+                        if uw.kind is .Throw {
+                            commit_unwound_delay_throws(mut vm, slot, fidx + 1, uw.payload)
+                        }
                         truncate_fiber_frames_to(mut vm, slot, fidx)
                         let f = vm.fibers[su].frames[fidx]
                         vm.fibers[su].frames[fidx] = jolt.vm.stack.CallFrame {
@@ -2824,7 +2828,10 @@ pub fn eval_unwind(mut vm: Vm, uw_in: jolt.vm.stack.PendingUnwind) -> DispatchRe
             .Escape => {
                 return .FinishDead(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "escape target outside callback boundary", jolt.vm.value.JVal.nil()))
             }
-            .Throw => return .FinishDead(uw.payload)
+            .Throw => {
+                commit_unwound_delay_throws(mut vm, slot, cb_frame_floor, uw.payload)
+                return .FinishDead(uw.payload)
+            }
             .Kill => {
                 if cb_frame_floor == 0 {
                     vm.fibers[su].pending_kill = .None
@@ -2967,7 +2974,10 @@ priv fn fast_delay_commit(mut heap: jolt.vm.heap.Heap, dl: jolt.vm.value.JVal, r
     if dl.is_obj() {
         let u = dl.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
-            if heap.objs[u].obj is .Delay { .. } {
+            if heap.objs[u].obj is .Delay { val, realized, .. } {
+                if realized {
+                    return val
+                }
                 heap.objs[u].obj = .Delay {
                     fn_val: jolt.vm.value.JVal.nil()
                     val: realized_val
@@ -2978,6 +2988,43 @@ priv fn fast_delay_commit(mut heap: jolt.vm.heap.Heap, dl: jolt.vm.value.JVal, r
         }
     }
     realized_val
+}
+
+priv fn fast_delay_commit_err(mut heap: jolt.vm.heap.Heap, dl: jolt.vm.value.JVal, exc: jolt.vm.value.JVal) {
+    if dl.is_obj() {
+        let u = dl.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            if heap.objs[u].obj is .Delay { realized, .. } {
+                if !realized {
+                    heap.objs[u].obj = .Delay {
+                        fn_val: jolt.vm.value.JVal.nil()
+                        val: jolt.vm.value.JVal.nil()
+                        err: exc
+                        realized: true
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn commit_unwound_delay_throws(mut vm: Vm, slot: u32, target_frame_len: u64, exc: jolt.vm.value.JVal) {
+    let su = slot.to_u64()
+    if su >= vm.fibers.len() {
+        return
+    }
+    let i = vm.fibers[su].frames.len()
+    while i > target_frame_len {
+        i -= 1
+        let f = vm.fibers[su].frames[i]
+        if f.proto_id == DELAY_FORCE_PROTO_ID && (f.flags & jolt.vm.stack.FRAME_DISCARD_RETURN) != 0u32 {
+            let b = f.base.to_u64()
+            if b < vm.fibers[su].regs.len() {
+                let target = vm.fibers[su].regs[b]
+                fast_delay_commit_err(mut vm.heap, target, exc)
+            }
+        }
+    }
 }
 
 priv fn vm_conj_map_item(mut vm: Vm, m: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
@@ -3124,7 +3171,10 @@ priv fn fast_lazy_commit(mut heap: jolt.vm.heap.Heap, lz: jolt.vm.value.JVal, re
     if lz.is_obj() {
         let u = lz.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
-            if heap.objs[u].obj is .LazySeq { meta, .. } {
+            if heap.objs[u].obj is .LazySeq { seq_val, realized, meta, .. } {
+                if realized {
+                    return seq_val
+                }
                 heap.objs[u].obj = .LazySeq {
                     thunk: jolt.vm.value.JVal.nil()
                     seq_val: realized_val
@@ -5447,8 +5497,11 @@ priv fn deref_value(vm: Vm, slot: u32, target: jolt.vm.value.JVal) -> Result<jol
                 .Atom { val, .. } => return .Ok(val)
                 .Volatile { val } => return .Ok(val)
                 .MutCell { val } => return .Ok(val)
-                .Delay { val, realized, .. } => {
-                    if realized { return .Ok(val) }
+                .Delay { val, err, realized, .. } => {
+                    if realized {
+                        if !err.is_nil() { return .Err(throwable_message(vm.heap, err)) }
+                        return .Ok(val)
+                    }
                     return .Err("delay not yet realized")
                 }
                 .Promise { val, realized, .. } => {
@@ -7185,27 +7238,93 @@ priv fn exec_inner_op(
         jolt.vm.bytecode.OP_GET_FIELD_IC => {
             let obj = vm.fibers[su].regs[bu]
             let ic_idx = c.to_u64()
-            let fidx_val = if ic_idx < vm.ics.get_field.len() && vm.ics.get_field[ic_idx].type_id != jolt.vm.value.NO_ID {
-                vm.ics.get_field[ic_idx].field_idx.to_u64()
-            } else {
-                ic_idx
-            }
             let fv = if obj.is_obj() {
-                match vm.heap.objs[obj.as_obj_id().to_u64()].obj {
-                    .RecordInstance { type_id, fields, .. } => {
-                        if ic_idx < vm.ics.get_field.len() {
-                            vm.ics.get_field[ic_idx] = jolt.vm.bytecode.GetFieldIC { type_id, field_idx: fidx_val.to_u16() }
+                let ou = obj.as_obj_id().to_u64()
+                if ou < vm.heap.objs.len() && vm.heap.objs[ou].alive {
+                    match vm.heap.objs[ou].obj {
+                        .RecordInstance { type_id, fields, .. } => {
+                            if ic_idx < vm.ics.get_field.len() {
+                                let ic = vm.ics.get_field[ic_idx]
+                                if ic.type_id == type_id {
+                                    let fi = ic.field_idx.to_u64()
+                                    if fi < fields.len() { fields[fi] } else { nil_v }
+                                } else if ic.field_name_id != jolt.vm.value.NO_ID {
+                                    let fni = ic.field_name_id.to_u64()
+                                    let tu = type_id.to_u64()
+                                    let found: Option<u64> = .None
+                                    if fni < vm.heap.intern.sym_spellings.entries.len() && tu < vm.env.types.len() {
+                                        let want: view str = vm.heap.intern.sym_spellings.entries[fni].name
+                                        for i in 0..vm.env.types[tu].fields.len() {
+                                            if vm.env.types[tu].fields[i] == want {
+                                                found = .Some(i)
+                                                break
+                                            }
+                                        }
+                                    }
+                                    if found is .Some(fi) {
+                                        vm.ics.get_field[ic_idx] = jolt.vm.bytecode.GetFieldIC {
+                                            field_name_id: ic.field_name_id
+                                            type_id
+                                            field_idx: fi.to_u16()
+                                        }
+                                        if fi < fields.len() { fields[fi] } else { nil_v }
+                                    } else {
+                                        nil_v
+                                    }
+                                } else if ic_idx < fields.len() {
+                                    fields[ic_idx]
+                                } else {
+                                    nil_v
+                                }
+                            } else if ic_idx < fields.len() {
+                                fields[ic_idx]
+                            } else {
+                                nil_v
+                            }
                         }
-                        if fidx_val < fields.len() { fields[fidx_val] } else { nil_v }
-                    }
-                    .DeftypeInstance { type_id, fields } => {
-                        if ic_idx < vm.ics.get_field.len() {
-                            vm.ics.get_field[ic_idx] = jolt.vm.bytecode.GetFieldIC { type_id, field_idx: fidx_val.to_u16() }
+                        .DeftypeInstance { type_id, fields } => {
+                            if ic_idx < vm.ics.get_field.len() {
+                                let ic = vm.ics.get_field[ic_idx]
+                                if ic.type_id == type_id {
+                                    let fi = ic.field_idx.to_u64()
+                                    if fi < fields.len() { fields[fi] } else { nil_v }
+                                } else if ic.field_name_id != jolt.vm.value.NO_ID {
+                                    let fni = ic.field_name_id.to_u64()
+                                    let tu = type_id.to_u64()
+                                    let found: Option<u64> = .None
+                                    if fni < vm.heap.intern.sym_spellings.entries.len() && tu < vm.env.types.len() {
+                                        let want: view str = vm.heap.intern.sym_spellings.entries[fni].name
+                                        for i in 0..vm.env.types[tu].fields.len() {
+                                            if vm.env.types[tu].fields[i] == want {
+                                                found = .Some(i)
+                                                break
+                                            }
+                                        }
+                                    }
+                                    if found is .Some(fi) {
+                                        vm.ics.get_field[ic_idx] = jolt.vm.bytecode.GetFieldIC {
+                                            field_name_id: ic.field_name_id
+                                            type_id
+                                            field_idx: fi.to_u16()
+                                        }
+                                        if fi < fields.len() { fields[fi] } else { nil_v }
+                                    } else {
+                                        nil_v
+                                    }
+                                } else if ic_idx < fields.len() {
+                                    fields[ic_idx]
+                                } else {
+                                    nil_v
+                                }
+                            } else if ic_idx < fields.len() {
+                                fields[ic_idx]
+                            } else {
+                                nil_v
+                            }
                         }
-                        if fidx_val < fields.len() { fields[fidx_val] } else { nil_v }
+                        _ => nil_v
                     }
-                    _ => nil_v
-                }
+                } else { nil_v }
             } else { nil_v }
             vm.fibers[su].regs[au] = fv
             .Continue
@@ -7447,10 +7566,15 @@ priv fn exec_inner_op(
             if target.is_obj() {
                 let tu = target.as_obj_id().to_u64()
                 if tu < vm.heap.objs.len() && vm.heap.objs[tu].alive {
-                    if vm.heap.objs[tu].obj is .Delay { realized, .. } {
+                    if vm.heap.objs[tu].obj is .Delay { val, err, realized, .. } {
                         if !realized {
                             return push_delay_force_and_retry(mut vm, slot, cur_pc, target)
                         }
+                        if !err.is_nil() {
+                            return raise_exc(mut vm, slot, err)
+                        }
+                        vm.fibers[su].regs[au] = val
+                        return .Continue
                     }
                 }
             }
@@ -8132,7 +8256,10 @@ priv fn trace_snap_contents(
     }
 }
 
-pub fn collect_vm_gc(mut vm: Vm) -> jolt.vm.gc.GcStats {
+pub fn collect_vm_gc_with_hooks(
+    mut vm: Vm,
+    hook: (jolt.vm.heap.Heap, bool, u32, mut Vec<jolt.vm.value.JVal>) -> ()
+) -> jolt.vm.gc.GcStats {
     // 1. Invalidate stale GetVar / CallDirect / ProtocolCall IC entries before tracing.
     for i in 0..vm.ics.get_var.len() {
         let ic = vm.ics.get_var[i]
@@ -8259,6 +8386,7 @@ pub fn collect_vm_gc(mut vm: Vm) -> jolt.vm.gc.GcStats {
     }
 
     // 6. Unified fixpoint trace across HeapObjs, trie nodes, fibers, channels, and snapshots.
+    let extra_vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(32)
     while !gc.obj_worklist.is_empty()
         || !gc.vec_node_worklist.is_empty()
         || !gc.hamt_node_worklist.is_empty()
@@ -8266,7 +8394,7 @@ pub fn collect_vm_gc(mut vm: Vm) -> jolt.vm.gc.GcStats {
         || !chan_wl.is_empty()
         || !snap_wl.is_empty()
     {
-        // Intercept FiberHandle / ChannelHandle / MultiShotCont before draining heap objects.
+        // Intercept FiberHandle / ChannelHandle / MultiShotCont / JvmObj / Throwable before draining heap objects.
         while !gc.obj_worklist.is_empty() {
             let last = gc.obj_worklist.len() - 1
             let oid = gc.obj_worklist[last]
@@ -8285,6 +8413,21 @@ pub fn collect_vm_gc(mut vm: Vm) -> jolt.vm.gc.GcStats {
                     }
                     .MultiShotCont { snap_id } => {
                         mark_snap_id(mut snap_wl, mut vm.conts, snap_id)
+                    }
+                    .JvmObj { .. } => {
+                        hook(vm.heap, false, oid, mut extra_vals)
+                        for ev in extra_vals {
+                            jolt.vm.gc.mark_value(mut gc, mut vm.heap, ev)
+                        }
+                        extra_vals.clear()
+                    }
+                    .Throwable { .. } => {
+                        jolt.vm.gc.trace_heap_obj(mut gc, mut vm.heap, oid)
+                        hook(vm.heap, false, oid, mut extra_vals)
+                        for ev in extra_vals {
+                            jolt.vm.gc.mark_value(mut gc, mut vm.heap, ev)
+                        }
+                        extra_vals.clear()
                     }
                     _ => jolt.vm.gc.trace_heap_obj(mut gc, mut vm.heap, oid)
                 }
@@ -8366,6 +8509,10 @@ pub fn collect_vm_gc(mut vm: Vm) -> jolt.vm.gc.GcStats {
         }
     }
 
+    // 6b. Run weak-reference & cleanable processing while mark bits are intact (before sweep).
+    hook(vm.heap, true, 0u32, mut extra_vals)
+    extra_vals.clear()
+
     // 7. Sweep unmarked fibers, channels, snapshots, and heap pools!
     for i in 0..vm.fibers.len() {
         if vm.fibers[i].alive {
@@ -8418,4 +8565,11 @@ pub fn collect_vm_gc(mut vm: Vm) -> jolt.vm.gc.GcStats {
     }
     vm.gc_stats = stats.clone()
     stats
+}
+
+pub fn collect_vm_gc(mut vm: Vm) -> jolt.vm.gc.GcStats {
+    collect_vm_gc_with_hooks(
+        mut vm,
+        { _h, _pre, _oid, mut _out => () }
+    )
 }

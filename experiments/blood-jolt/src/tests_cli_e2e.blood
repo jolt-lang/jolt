@@ -654,3 +654,37 @@ test "jolt_phase6b3b_cli_system_shell_eval_deftype" {
     }
     } }
 }
+
+test "jolt_cli_reg4_m04_ns_reopen_and_eval_clauses" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_reg4_m04_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // CLI reopening ns clears obsolete :refer-clojure exclusions.
+        let (c1, o1, e1) = run_captured(
+            ["-e", "(ns demo (:refer-clojure :exclude [when first]))\n(ns demo)\n(println (when true (first [10 20])))"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c1 == 0 && o1 == "10\n", "reopen c=$c1 o='$o1' e='$e1'")
+
+        // Runtime eval ns supports :refer-clojure, :require, :import, and clears exclusions on reopen.
+        let (c2, o2, e2) = run_captured(
+            ["-e", "(do (eval '(ns ev.demo (:refer-clojure :exclude [inc]) (:require [clojure.string :as s]) (:import [java.util ArrayList]))) [(try (eval 'inc) :bad (catch Exception _ :excl)) (eval '(s/upper-case \"ok\")) (eval '(.getName (class (ArrayList.)))) (do (eval '(ns ev.demo)) (eval '(inc 4)))])"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c2 == 0 && o2 == "[:excl \"OK\" \"java.util.ArrayList\" 5]\n", "eval-ns c=$c2 o='$o2' e='$e2'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
