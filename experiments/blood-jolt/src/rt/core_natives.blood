@@ -1333,6 +1333,11 @@ pub fn stream_copy_bytes_io(
     src: jolt.vm.value.JVal,
     dst: jolt.vm.value.JVal
 ) -> Result<i64, jolt.vm.value.JVal> needs { std.sys.Fs } {
+    if jolt.rt.jvm_io_zip_net.is_jar_uri(vm.heap, rt.jvm, src)
+        || jolt.rt.jvm_io_zip_net.is_jar_uri(vm.heap, rt.jvm, dst)
+    {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, "stream copy does not support jar URI"))
+    }
     let src_is_jvm_stream = if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, src) is .Some((_, k, _)) { is_jvm_input_stream_kind(k) } else { false }
     let src_is_dt = !src_is_jvm_stream && src.is_obj() && src.as_obj_id().to_u64() < vm.heap.objs.len() && (vm.heap.objs[src.as_obj_id().to_u64()].obj is .DeftypeInstance { .. })
     let src_zip: Option<u32> = if !src_is_jvm_stream && !src_is_dt { jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, src) } else { .None }
@@ -2452,6 +2457,10 @@ pub fn exec_proto_with_host(
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     let saved_cur = vm.cur_fiber_slot
+    let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
+        && saved_cur.to_u64() < vm.fibers.len()
+        && vm.fibers[saved_cur.to_u64()].alive
+        && (vm.fibers[saved_cur.to_u64()].state is .Running)
     let saved_ready = std.mem.replace(mut vm.ready_queue, [])
     let saved_head = vm.ready_head
     vm.ready_head = 0
@@ -2528,7 +2537,7 @@ pub fn exec_proto_with_host(
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
     vm.cur_fiber_slot = saved_cur
-    if saved_cur != jolt.vm.value.NO_ID && vm.fibers[saved_cur.to_u64()].alive {
+    if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
     move out
@@ -2541,6 +2550,10 @@ pub fn exec_proto_with_host_io(
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
     let saved_cur = vm.cur_fiber_slot
+    let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
+        && saved_cur.to_u64() < vm.fibers.len()
+        && vm.fibers[saved_cur.to_u64()].alive
+        && (vm.fibers[saved_cur.to_u64()].state is .Running)
     let saved_ready = std.mem.replace(mut vm.ready_queue, [])
     let saved_head = vm.ready_head
     vm.ready_head = 0
@@ -2617,7 +2630,7 @@ pub fn exec_proto_with_host_io(
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
     vm.cur_fiber_slot = saved_cur
-    if saved_cur != jolt.vm.value.NO_ID && vm.fibers[saved_cur.to_u64()].alive {
+    if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
     move out
@@ -2724,6 +2737,10 @@ pub fn call_with_host(
     // Re-enter VM via pre-registered trampoline proto on a temporary fiber slot,
     // saving/restoring outer scheduler state so concurrent ready fibers are untouched.
     let saved_cur = vm.cur_fiber_slot
+    let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
+        && saved_cur.to_u64() < vm.fibers.len()
+        && vm.fibers[saved_cur.to_u64()].alive
+        && (vm.fibers[saved_cur.to_u64()].state is .Running)
     let saved_ready = std.mem.take(mut vm.ready_queue)
     let saved_head = vm.ready_head
     vm.ready_head = 0
@@ -2778,7 +2795,7 @@ pub fn call_with_host(
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
     vm.cur_fiber_slot = saved_cur
-    if saved_cur != jolt.vm.value.NO_ID && vm.fibers[saved_cur.to_u64()].alive {
+    if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
     out
@@ -4289,8 +4306,10 @@ pub fn dispatch_host_io(
                 return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_IO, "failed to read Base64InputStream"))
             }
         }
-        if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some() {
-            return .Err(err_from_str(mut vm, "UnsupportedOperationException: slurp does not support ZipFileSystem Path"))
+        if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some()
+            || jolt.rt.jvm_io_zip_net.is_jar_uri(vm.heap, rt.jvm, args[0])
+        {
+            return .Err(err_from_str(mut vm, "UnsupportedOperationException: slurp does not support ZipFileSystem Path/URI"))
         }
         let path = str_val_with_rt(vm.heap, rt, args[0])
         return try {
@@ -4324,8 +4343,10 @@ pub fn dispatch_host_io(
             }
             return .Ok(jolt.vm.value.JVal.nil())
         }
-        if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some() {
-            return .Err(err_from_str(mut vm, "UnsupportedOperationException: spit does not support ZipFileSystem Path"))
+        if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some()
+            || jolt.rt.jvm_io_zip_net.is_jar_uri(vm.heap, rt.jvm, args[0])
+        {
+            return .Err(err_from_str(mut vm, "UnsupportedOperationException: spit does not support ZipFileSystem Path/URI"))
         }
         let path = str_val_with_rt(vm.heap, rt, args[0])
         let final_txt = if append {
@@ -4454,8 +4475,10 @@ pub fn dispatch_host_io(
     }
     if full == "jolt.host/delete-file!" {
         if !args.is_empty() {
-            if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some() {
-                return .Err(err_from_str(mut vm, "UnsupportedOperationException: delete-file! does not support ZipFileSystem Path"))
+            if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some()
+                || jolt.rt.jvm_io_zip_net.is_jar_uri(vm.heap, rt.jvm, args[0])
+            {
+                return .Err(err_from_str(mut vm, "UnsupportedOperationException: delete-file! does not support ZipFileSystem Path/URI"))
             }
             let path = str_val_with_rt(vm.heap, rt, args[0])
             let _ok: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }

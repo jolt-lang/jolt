@@ -2429,3 +2429,134 @@ test "jolt_rt_reg4_m08_suppressed_exception_generation_and_jvm_store_gc" {
         jolt.vm.heap.pop_roots(mut vm.heap, rm)
     }
 }
+
+test "jolt_rt_reg4d_h02_terminal_gc_cleaner_preserves_done_dead_state" {
+    provide { std.sys.Host } {
+        for mode in 0..2 {
+            let is_dead = mode == 1
+            let (vm, rt) = boot_vm()
+            let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+            let counter = core(mut vm, mut rt, "atom", [fx(0)])
+            let reset_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "reset!") ?? 0u32
+            let reset_fn = vm.env.vars[reset_vid.to_u64()].root
+
+            // Cleaner thunk closure: (fn [] (reset! counter 1))
+            let th_proto = jolt.vm.bytecode.FnProto {
+                id: 0u32
+                name: "reg4d_h02_cleaner"
+                ns_name: "user"
+                arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 3u16 }]
+                max_regs: 3u16
+                code: [
+                    jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+                    jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 1u16),
+                    jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 2u16),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 0u8, 2u8),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+                ]
+                consts: [reset_fn, counter, fx(1)]
+                upvalues: []
+                switches: []
+                handlers: []
+                line_table: []
+                call_count: 0u64
+                backedge_count: 0u64
+                jit_entry: 0u64
+                jit_disabled: true
+            }
+            let th_pid = jolt.vm.eval.register_proto(mut vm, move th_proto).ok() ?? 0u32
+            let thunk = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+                proto_id: th_pid
+                upvalues: []
+                meta: jolt.vm.value.JVal.nil()
+            })
+
+            // Register a Cleanable with an unrooted referent so terminal gc_collect runs thunk via call_with_host.
+            let unrooted = vec_of(mut vm, [fx(42)])
+            let ref_gen = vm.heap.objs[unrooted.as_obj_id().to_u64()].gen
+            rt.jvm.cleanables.push(jolt.rt.jvm_nio_util.CleanableData {
+                referent: unrooted
+                referent_gen: ref_gen
+                thunk
+                cleaned: false
+            })
+
+            let h_tail = jolt.vm.eval.register_host_fn(mut vm, "reg4d_h02_term_tail")
+            let tail_proto = jolt.vm.bytecode.FnProto {
+                id: 0u32
+                name: "reg4d_h02_term_p"
+                ns_name: "user"
+                arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }]
+                max_regs: 2u16
+                code: [
+                    jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 0u8)
+                ]
+                consts: [jolt.vm.value.JVal.host_fn_id(h_tail)]
+                upvalues: []
+                switches: []
+                handlers: []
+                line_table: []
+                call_count: 0u64
+                backedge_count: 0u64
+                jit_entry: 0u64
+                jit_disabled: true
+            }
+            let tail_pid = jolt.vm.eval.register_proto(mut vm, move tail_proto).ok() ?? 0u32
+
+            let crm = jolt.vm.heap.root_mark(vm.heap)
+            jolt.vm.heap.push_root(mut vm.heap, counter)
+            jolt.vm.heap.push_root(mut vm.heap, thunk)
+
+            let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+            jolt.vm.heap.push_root(mut vm.heap, hval)
+            let su = slot.to_u64()
+            vm.fibers[su].regs = [jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil()]
+            vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+                proto_id: tail_pid
+                closure_val: jolt.vm.value.JVal.nil()
+                pc: 0u32
+                base: 0u32
+                ret_reg: 0u16
+                argc: 0u16
+                extent_base: 0u32
+                flags: jolt.vm.stack.FRAME_NONE
+            }]
+            vm.preempt_quantum = 2u64
+            vm.step_count = 0u64
+            vm.heap.next_gc_threshold = 1u64
+            vm.gc_inhibit = 0u32
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+            let gc_calls: u64 = 0u64
+            jolt.vm.eval.run_scheduler_with_gc(mut vm) { mut vmg, is_gc, hid, _hargs =>
+                if is_gc {
+                    gc_calls += 1u64
+                    let _ = jolt.rt.core_natives.gc_collect(mut vmg, mut rt)
+                    .Ok(jolt.vm.value.JVal.nil())
+                } else if hid == h_tail {
+                    if is_dead {
+                        .Err(jolt.vm.eval.make_throwable(mut vmg, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "reg4d_dead", jolt.vm.value.JVal.nil()))
+                    } else {
+                        .Ok(fx(777))
+                    }
+                } else {
+                    .Err(jolt.vm.eval.make_throwable(mut vmg, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unexpected", jolt.vm.value.JVal.nil()))
+                }
+            }
+            assert gc_calls >= 1u64
+            assert core(mut vm, mut rt, "deref", [counter]) == fx(1)
+            assert vm.fibers[su].mutator_state is .AtSafepoint
+            if is_dead {
+                assert vm.fibers[su].state is .Dead
+            } else {
+                assert vm.fibers[su].state is .Done
+                assert vm.fibers[su].result == fx(777)
+            }
+            jolt.vm.heap.pop_roots(mut vm.heap, crm)
+            jolt.vm.heap.pop_roots(mut vm.heap, rm)
+        }
+    }
+}

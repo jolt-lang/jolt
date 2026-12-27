@@ -1203,6 +1203,10 @@ priv fn exec_proto_cli(
     ns_id: u32
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let saved_cur = vm.cur_fiber_slot
+    let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
+        && saved_cur.to_u64() < vm.fibers.len()
+        && vm.fibers[saved_cur.to_u64()].alive
+        && (vm.fibers[saved_cur.to_u64()].state is .Running)
     let saved_ready = std.mem.take(mut vm.ready_queue)
     let saved_head = vm.ready_head
     vm.ready_head = 0
@@ -1300,7 +1304,7 @@ priv fn exec_proto_cli(
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
     vm.cur_fiber_slot = saved_cur
-    if saved_cur != jolt.vm.value.NO_ID && vm.fibers[saved_cur.to_u64()].alive {
+    if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
     move out
@@ -1315,6 +1319,10 @@ priv fn exec_proto_leaf(
     ns_id: u32
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
     let saved_cur = vm.cur_fiber_slot
+    let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
+        && saved_cur.to_u64() < vm.fibers.len()
+        && vm.fibers[saved_cur.to_u64()].alive
+        && (vm.fibers[saved_cur.to_u64()].state is .Running)
     let saved_ready = std.mem.take(mut vm.ready_queue)
     let saved_head = vm.ready_head
     vm.ready_head = 0
@@ -1412,7 +1420,7 @@ priv fn exec_proto_leaf(
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
     vm.cur_fiber_slot = saved_cur
-    if saved_cur != jolt.vm.value.NO_ID && vm.fibers[saved_cur.to_u64()].alive {
+    if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
     move out

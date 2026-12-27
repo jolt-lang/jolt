@@ -393,6 +393,21 @@ priv fn jval_to_path_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Resu
     .Err("IllegalArgumentException: expected path string")
 }
 
+priv fn is_jar_uri_data(ud: jolt.rt.jvm_nio_util.UriData) -> bool {
+    if ud.scheme is .Some(sch) {
+        let sb = std.bytes.of_str(sch)
+        if sb.len() == 3 && (sb[0] | 32u8) == 'j' && (sb[1] | 32u8) == 'a' && (sb[2] | 32u8) == 'r' {
+            return true
+        }
+    }
+    let rb = std.bytes.of_str(ud.raw)
+    rb.len() >= 4
+        && (rb[0] | 32u8) == 'j'
+        && (rb[1] | 32u8) == 'a'
+        && (rb[2] | 32u8) == 'r'
+        && rb[3] == ':'
+}
+
 pub fn jval_to_path_str_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<str, str> {
     if v.is_string() {
         return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
@@ -409,7 +424,7 @@ pub fn jval_to_path_str_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util
             return .Ok(store.paths[u].clone())
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_URI && u < store.uris.len() {
-            if store.uris[u].scheme == .Some("jar") || store.uris[u].raw.starts_with("jar:") {
+            if is_jar_uri_data(store.uris[u]) {
                 return .Err("UnsupportedOperationException: jar/ZipFileSystem URI is not supported on host filesystem")
             }
             let p = store.uris[u].path.clone()
@@ -445,7 +460,7 @@ pub fn dispatch_fs_jvm(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_u
             }
             if kind == jolt.rt.jvm_nio_util.JVM_KIND_URI && pidx.to_u64() < store.uris.len() {
                 let u = pidx.to_u64()
-                if store.uris[u].scheme == .Some("jar") || store.uris[u].raw.starts_with("jar:") {
+                if is_jar_uri_data(store.uris[u]) {
                     return .Err("UnsupportedOperationException: babashka.fs/$op does not support jar/ZipFileSystem URI")
                 }
             }
@@ -468,7 +483,7 @@ pub fn dispatch_fs_jvm(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_u
                         }
                         if kind == jolt.rt.jvm_nio_util.JVM_KIND_URI && pidx.to_u64() < store.uris.len() {
                             let u = pidx.to_u64()
-                            if store.uris[u].scheme == .Some("jar") || store.uris[u].raw.starts_with("jar:") {
+                            if is_jar_uri_data(store.uris[u]) {
                                 return .Err("UnsupportedOperationException: babashka.fs/$op does not support jar/ZipFileSystem URI")
                             }
                         }
@@ -483,7 +498,7 @@ pub fn dispatch_fs_jvm(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_u
                         }
                         if kind == jolt.rt.jvm_nio_util.JVM_KIND_URI && pidx.to_u64() < store.uris.len() {
                             let u = pidx.to_u64()
-                            if store.uris[u].scheme == .Some("jar") || store.uris[u].raw.starts_with("jar:") {
+                            if is_jar_uri_data(store.uris[u]) {
                                 return .Err("UnsupportedOperationException: babashka.fs/$op does not support jar/ZipFileSystem URI")
                             }
                         }

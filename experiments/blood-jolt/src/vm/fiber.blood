@@ -93,7 +93,7 @@ pub fn pop_ready(mut vm: jolt.vm.eval.Vm) -> Option<u32> {
 
 pub fn enqueue_ready(mut vm: jolt.vm.eval.Vm, slot: u32) {
     let su = slot.to_u64()
-    if su < vm.fibers.len() && vm.fibers[su].alive {
+    if su < vm.fibers.len() && vm.fibers[su].alive && !is_terminal_state(vm.fibers[su].state) {
         vm.fibers[su].state = .Ready
         vm.ready_queue.push(slot)
     }
@@ -101,6 +101,15 @@ pub fn enqueue_ready(mut vm: jolt.vm.eval.Vm, slot: u32) {
 
 pub fn is_terminal_state(st: jolt.vm.stack.FiberState) -> bool {
     st is .Done | .Dead
+}
+
+pub fn can_resume_fiber(vm: jolt.vm.eval.Vm, slot: u32) -> bool {
+    let su = slot.to_u64()
+    su < vm.fibers.len()
+        && vm.fibers[su].alive
+        && !is_terminal_state(vm.fibers[su].state)
+        && !(vm.fibers[su].state is .Parked)
+        && !(vm.fibers[su].mutator_state is .BlockedSafe)
 }
 
 pub fn fiber_state_keyword(mut heap: jolt.vm.heap.Heap, st: jolt.vm.stack.FiberState) -> jolt.vm.value.JVal {

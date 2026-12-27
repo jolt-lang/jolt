@@ -2710,14 +2710,7 @@ pub fn dispatch_jvm_method(
             return dispatch_string_tokenizer_method(mut heap, mut store, pidx, method, args)
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_SYSTEM {
-            let u = pidx.to_u64()
-            if method == "getSeparator" && args.is_empty() {
-                return .Ok(jolt.vm.heap.alloc_string(mut heap, store.file_systems[u].clone()))
-            }
-            if method == "getPath" && !args.is_empty() {
-                return jolt.rt.jvm_io_zip_net.dispatch_paths_static(mut heap, mut store, "get", args)
-            }
-            return .Err("NoSuchMethodError: FileSystem.$method")
+            return jolt.rt.jvm_io_zip_net.dispatch_file_system_method_pure(mut heap, mut store, pidx, method, args)
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_CHARSET {
             return jolt.rt.jvm_io_zip_net.dispatch_charset_method(mut heap, store, pidx, method, args)

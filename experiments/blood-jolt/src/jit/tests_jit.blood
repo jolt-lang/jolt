@@ -4336,3 +4336,91 @@ test "jolt_jit_reg4c_h02_terminal_native_and_tier0_budget_exhaustion" {
         }
     }
 }
+
+test "jolt_jit_reg4d_h02_safepoint_callback_terminal_and_parked_not_requeued" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            // 1. enqueue_ready is a no-op on terminal (.Done / .Dead) fibers.
+            for tmode in 0..2 {
+                let vmt = jolt.vm.eval.Vm.new()
+                let (st, _fid, _hv) = jolt.vm.fiber.alloc_fiber_slot(mut vmt, vmt.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+                jolt.vm.fiber.finish_fiber(mut vmt, st, tmode == 1, jolt.vm.value.JVal.fixnum(55i64))
+                let qlen_before = vmt.ready_queue.len()
+                jolt.vm.fiber.enqueue_ready(mut vmt, st)
+                assert vmt.ready_queue.len() == qlen_before
+                if tmode == 1 {
+                    assert vmt.fibers[st.to_u64()].state is .Dead
+                } else {
+                    assert vmt.fibers[st.to_u64()].state is .Done
+                }
+            }
+
+            // 2. When a GC safepoint callback finishes or parks a fiber on an exhausted quantum,
+            //    neither run_scheduler_with_gc nor jit_run_scheduler_with_gc restores .Running or requeues it.
+            for mode in 0..4 {
+                let do_park = (mode & 1) == 1
+                let use_jit = mode >= 2
+                let vm = jolt.vm.eval.Vm.new()
+                vm.preempt_quantum = 256u64
+                vm.step_count = 0u64
+                let lp = make_proto("reg4d_h02_sfpt_loop", 0u16, 2u16, [
+                    jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 0i16),
+                    jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 300i16),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 0u8, 0u8, 0u8),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 0u8, 1u8, (-2i8).to_u8()),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+                ], [])
+                let lpid = jolt.vm.eval.register_proto(mut vm, move lp).ok() ?? 0u32
+                let slot = setup_manual_frame(mut vm, lpid, [])
+                let su = slot.to_u64()
+                vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                vm.fibers[su].state = .Ready
+                jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                vm.heap.next_gc_threshold = 1u64
+                vm.gc_inhibit = 0u32
+
+                let gc_calls: u64 = 0u64
+                if use_jit {
+                    let engine = jolt.jit.runtime.JitEngine.new()
+                    engine.hot_threshold = 1000u64
+                    defer { engine.destroy() }
+                    jolt.jit.runtime.jit_run_scheduler_with_gc(mut engine, mut vm) { mut vmg, is_gc, _hid, _hargs =>
+                        if is_gc {
+                            gc_calls += 1u64
+                            if do_park {
+                                vmg.fibers[su].state = .Parked
+                                vmg.fibers[su].mutator_state = .BlockedSafe
+                            } else {
+                                jolt.vm.fiber.finish_fiber(mut vmg, slot, false, jolt.vm.value.JVal.fixnum(123i64))
+                            }
+                        }
+                        .Ok(jolt.vm.value.JVal.nil())
+                    }
+                } else {
+                    jolt.vm.eval.run_scheduler_with_gc(mut vm) { mut vmg, is_gc, _hid, _hargs =>
+                        if is_gc {
+                            gc_calls += 1u64
+                            if do_park {
+                                vmg.fibers[su].state = .Parked
+                                vmg.fibers[su].mutator_state = .BlockedSafe
+                            } else {
+                                jolt.vm.fiber.finish_fiber(mut vmg, slot, false, jolt.vm.value.JVal.fixnum(123i64))
+                            }
+                        }
+                        .Ok(jolt.vm.value.JVal.nil())
+                    }
+                }
+                assert gc_calls == 1u64
+                assert vm.ready_head == vm.ready_queue.len()
+                if do_park {
+                    assert vm.fibers[su].state is .Parked
+                    assert vm.fibers[su].mutator_state is .BlockedSafe
+                } else {
+                    assert vm.fibers[su].state is .Done
+                    assert vm.fibers[su].mutator_state is .AtSafepoint
+                    assert vm.fibers[su].result.as_fixnum() == 123i64
+                }
+            }
+        }
+    }
+}

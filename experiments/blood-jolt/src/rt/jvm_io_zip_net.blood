@@ -1433,10 +1433,12 @@ pub fn dispatch_path_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
                 return .Err("IOException: invalid FileSystem")
             }
             let zpath = store.zip_filesystems[(fid - 1u32).to_u64()].zip_path.clone()
-            let zabs = if jolt.rt.babashka_fs.is_absolute(zpath) { zpath } else { "/$zpath" }
-            return uri_from_str(mut heap, mut store, "jar:file:$zabs!$abs")
+            let zenc = encode_pct_uri_path(zpath, true)
+            let eenc = encode_pct_uri_path(abs, false)
+            return uri_from_str(mut heap, mut store, "jar:file:$zenc!$eenc")
         }
-        return uri_from_str(mut heap, mut store, "file:$abs")
+        let enc_abs = encode_pct_uri_path(abs, false)
+        return uri_from_str(mut heap, mut store, "file:$enc_abs")
     }
     if method == "toAbsolutePath" && args.is_empty() {
         let abs = if jolt.rt.babashka_fs.is_absolute(p) { p } else { "/$p" }
@@ -3710,6 +3712,33 @@ priv fn encode_zip_entries(crc_tbl: [u32], entries: Map<str, Vec<u8>>) -> Vec<u8
     move raw_buf
 }
 
+priv fn encode_pct_uri_path(s: str, escape_bang: bool) -> str {
+    let hex = std.bytes.of_str("0123456789ABCDEF")
+    let bs = std.bytes.of_str(s)
+    let out = ""
+    for b in bs {
+        let is_safe = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~'
+            || b == '/' || b == ':' || b == '@'
+            || b == '&' || b == '=' || b == '+' || b == '$'
+            || b == ',' || b == ';' || b == '\''
+            || b == '(' || b == ')' || b == '*'
+            || (!escape_bang && b == '!')
+        if is_safe && b < 128u8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            let hi = hex[((b >> 4u8) & 0x0fu8).to_u64()] & 127u8
+            let lo = hex[(b & 0x0fu8).to_u64()] & 127u8
+            std.text.push_byte(mut out, '%')
+            std.text.push_byte(mut out, hi)
+            std.text.push_byte(mut out, lo)
+        }
+    }
+    move out
+}
+
 priv fn extract_zip_fs_target_path(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<str, str> {
     if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) is .Some((_, k, p)) {
         let u = p.to_u64()
@@ -3727,16 +3756,18 @@ priv fn extract_zip_fs_target_path(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_n
                 return .Err("UnsupportedOperationException: ZipFileSystem entry URI not supported in FileSystems.newFileSystem")
             }
             let raw = store.uris[u].raw.clone()
-            let stripped = if raw.starts_with("jar:") {
+            let raw_lo = lower_ascii(raw)
+            let stripped = if raw_lo.starts_with("jar:") {
                 let s: view str = raw[4..raw.len()]
                 s.to_owned()
             } else {
                 raw
             }
-            let path_part = if stripped.starts_with("file://") {
+            let stripped_lo = lower_ascii(stripped)
+            let path_part = if stripped_lo.starts_with("file://") {
                 let s: view str = stripped[7..stripped.len()]
                 s.to_owned()
-            } else if stripped.starts_with("file:") {
+            } else if stripped_lo.starts_with("file:") {
                 let s: view str = stripped[5..stripped.len()]
                 s.to_owned()
             } else {
@@ -3754,9 +3785,20 @@ pub fn dispatch_file_systems_static_io(mut heap: jolt.vm.heap.Heap, mut store: j
             return .Err("UnsupportedOperationException: nested ZipFileSystem Path not supported")
         }
         let zpath = extract_zip_fs_target_path(heap, store, args[0])?
-        let exists_on_disk = try { std.sys.Fs.exists(zpath)? } catch { std.sys.IoError { .. } => false }
+        let stored_zpath = if jolt.rt.babashka_fs.is_absolute(zpath) {
+            zpath
+        } else if jolt.rt.babashka_fs.cwd() is .Ok(cw) {
+            if jolt.rt.babashka_fs.is_absolute(cw) {
+                jolt.rt.babashka_fs.normalize(jolt.rt.babashka_fs.join(cw, zpath))
+            } else {
+                zpath
+            }
+        } else {
+            zpath
+        }
+        let exists_on_disk = try { std.sys.Fs.exists(stored_zpath)? } catch { std.sys.IoError { .. } => false }
         let (entries, dirs) = if exists_on_disk {
-            let raw = jolt.rt.babashka_fs.read_bytes(zpath)?
+            let raw = jolt.rt.babashka_fs.read_bytes(stored_zpath)?
             parse_zip_bytes(raw)?
         } else {
             let em: Map<str, Vec<u8>> = Map.new()
@@ -3766,7 +3808,7 @@ pub fn dispatch_file_systems_static_io(mut heap: jolt.vm.heap.Heap, mut store: j
         }
         let zidx = store.zip_filesystems.len().to_u32()
         store.zip_filesystems.push(jolt.rt.jvm_nio_util.ZipFsData {
-            zip_path: zpath, entries: move entries, dirs: move dirs, dirty: false, closed: false
+            zip_path: stored_zpath, entries: move entries, dirs: move dirs, dirty: false, closed: false
         })
         // Reserve id offset >= 1 so default_fs_val uses file_systems[0] while zip fs uses 1 + zidx
         if store.file_systems.is_empty() {
@@ -3778,7 +3820,7 @@ pub fn dispatch_file_systems_static_io(mut heap: jolt.vm.heap.Heap, mut store: j
     dispatch_file_systems_static(mut heap, mut store, member, args)
 }
 
-pub fn dispatch_file_system_method_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+pub fn dispatch_file_system_method_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if pidx == 0u32 {
         if method == "getSeparator" && args.is_empty() {
             return .Ok(jolt.vm.heap.alloc_string(mut heap, "/"))
@@ -3809,6 +3851,23 @@ pub fn dispatch_file_system_method_io(mut heap: jolt.vm.heap.Heap, mut store: jo
     if method == "close" && args.is_empty() {
         if !store.zip_filesystems[zu].closed {
             if store.zip_filesystems[zu].dirty {
+                return .Err("UnsupportedOperationException: closing dirty ZipFileSystem requires IO host")
+            }
+            store.zip_filesystems[zu].closed = true
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    .Err("NoSuchMethodError: FileSystem.$method")
+}
+
+pub fn dispatch_file_system_method_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+    if pidx >= 1u32 && method == "close" && args.is_empty() {
+        let zu = (pidx - 1u32).to_u64()
+        if zu >= store.zip_filesystems.len() {
+            return .Err("IOException: invalid FileSystem")
+        }
+        if !store.zip_filesystems[zu].closed {
+            if store.zip_filesystems[zu].dirty {
                 let encoded = encode_zip_entries(store.crc32_table, store.zip_filesystems[zu].entries)
                 let zpath = store.zip_filesystems[zu].zip_path.clone()
                 jolt.rt.babashka_fs.write_bytes(zpath, encoded)?
@@ -3818,7 +3877,7 @@ pub fn dispatch_file_system_method_io(mut heap: jolt.vm.heap.Heap, mut store: jo
         }
         return .Ok(jolt.vm.value.JVal.nil())
     }
-    .Err("NoSuchMethodError: FileSystem.$method")
+    dispatch_file_system_method_pure(mut heap, mut store, pidx, method, args)
 }
 
 pub fn dispatch_dir_stream_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
@@ -3861,7 +3920,10 @@ pub fn is_jar_uri(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore,
     if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) is .Some((_, k, p)) {
         if k == jolt.rt.jvm_nio_util.JVM_KIND_URI && p.to_u64() < store.uris.len() {
             let u = p.to_u64()
-            return store.uris[u].scheme == .Some("jar") || store.uris[u].raw.starts_with("jar:")
+            if store.uris[u].scheme is .Some(sch) {
+                if lower_ascii(sch) == "jar" { return true }
+            }
+            return lower_ascii(store.uris[u].raw).starts_with("jar:")
         }
     }
     false
