@@ -633,21 +633,34 @@
     (baos-exclusive st
       (begin ((vector-ref st 1)) (vector-set! st 2 (make-bytevector 0)) (vector-set! st 10 0)))
     jolt-nil))
+;; A method only ByteArrayOutputStream has. Another stream has no lock for E to
+;; take, so it answers as for any method its class lacks: toString is Object's.
+(define-syntax baos-method
+  (syntax-rules ()
+    ((_ name (self arg ...) e)
+     (cons name (lambda (self arg ...)
+                  (if (vector-ref (jhost-state self) 1)
+                      e
+                      (dispatch-miss self name (list arg ...))))))))
 (register-host-methods! "out-stream"
   (list
    (cons "write" out-stream-write!)
    (cons "flush" out-stream-flush!)
    (cons "close" out-stream-close!)
    (cons "connect" (lambda (self other) (pipe-connect! self other) jolt-nil))
-   (cons "toByteArray" (lambda (self) (na-byte-array (bytevector-copy (baos-bytes self)))))
+   (baos-method "toByteArray" (self) (na-byte-array (bytevector-copy (baos-bytes self))))
    ;; ByteArrayOutputStream.writeTo: the buffered bytes, as one write(b, 0, n)
    ;; to OUT, and a nil OUT is the JDK's NullPointerException. Its writeBytes is
    ;; below, after DataOutputStream's writeBytes(String) shares the name.
-   (cons "writeTo" out-stream-write-to!)
+   (baos-method "writeTo" (self out) (out-stream-write-to! self out))
    (cons "size" out-stream-size)
-   (cons "reset" out-stream-reset!)
-   (cons "toString" (lambda (self . cs) (decode-bytevector (baos-bytes self)
-                                          (if (pair? cs) (list (jolt-str-piece (car cs))) '()))))))
+   (baos-method "reset" (self) (out-stream-reset! self))
+   (cons "toString"
+         (lambda (self . cs)
+           (if (vector-ref (jhost-state self) 1)
+               (decode-bytevector (baos-bytes self)
+                                  (if (pair? cs) (list (jolt-str-piece (car cs))) '()))
+               (dispatch-miss self "toString" cs))))))
 ;; (str baos) is its toString — the collected bytes as text — as str is on the
 ;; JVM. It rendered as #object[java.io.OutputStream]; transit clients read the
 ;; payload back with (str baos).

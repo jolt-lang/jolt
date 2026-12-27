@@ -247,6 +247,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused as on the JVM instead of being ignored.
 - `Files/probeContentType` looks for `.mime.types` under `user.home`, as the JDK
   does. It read `HOME`, so a `HOME` set elsewhere moved it and an unset one lost it.
+- `str`, `.toString` or `pr-str` of an output stream other than a
+  `ByteArrayOutputStream` answers its class and hash, as on the JVM. It threw
+  `box-cas!: false is not a mutable box` (`pr-str` hid it) and left the thread's
+  interrupts off, which stopped the sampler and could hang a later call.
+  `toByteArray`, `writeTo` and `reset` on such a stream did the same and are now
+  the JVM's "No matching ..." errors.
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
   base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
 - `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a
