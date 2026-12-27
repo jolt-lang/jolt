@@ -2,7 +2,8 @@
   "The Vulkan 1.2 device behind jolt.gpu on Linux (and elsewhere, asked for with
   JOLT_GPU=vulkan). See jolt.gpu/device for what a backend answers.
 
-  Needs the features shaderInt64 and bufferDeviceAddress. Buffers live in
+  Needs the features shaderInt64 and bufferDeviceAddress, and for kernels with
+  byte buffers storageBuffer8BitAccess. Buffers live in
   coherent memory the CPU has mapped, on the device's own heap where it offers
   such memory (integrated GPUs, and discrete ones with resizable BAR)."
   (:require [clojure.string :as str]
@@ -103,12 +104,16 @@
                        :u32 (count exts) :ptr (strings! a exts))
               0 %)))))
 
+;; VkPhysicalDevice8BitStorageFeatures: on? is storageBuffer8BitAccess
+(defn- byte-features! [a on?] (struct! a :u32 1000177000 :ptr 0 :u32 (if on? 1 0) :u32 0 :u32 0))
+
 (defn- describe
   "A physical device as data, with why it cannot be used when it cannot."
   [pd]
   (ffi/with-arena [a]
     (let [props (ffi/alloc a 824)
-          bda (struct! a :u32 1000257000 :ptr 0 :u32 0 :u32 0 :u32 0)
+          eight (byte-features! a false)
+          bda (struct! a :u32 1000257000 :ptr eight :u32 0 :u32 0 :u32 0)
           features (ffi/alloc a 240)
           ;; VkPhysicalDeviceFloatControlsProperties, 17 fields of 4 bytes after
           ;; the header, and the properties it is asked for through
@@ -137,6 +142,7 @@
            :type (ffi/read props :uint32 16)
            :max-groups (mapv #(ffi/read props :uint32 (+ 516 (* 4 %))) (range 3))
            :family family
+           :bytes? (pos? (ffi/read eight :uint32 16))
            :lacks (cond (not new?) "Vulkan 1.2"
                         (zero? (ffi/read features :uint32 (+ 16 160))) "shaderInt64"
                         (zero? (ffi/read bda :uint32 16)) "bufferDeviceAddress"
@@ -177,10 +183,10 @@
 ;; what a driver that is Vulkan over another API lists: MoltenVK
 (def ^:private portability "VK_KHR_portability_subset")
 
-(defn- logical-device [{:keys [pd family]}]
+(defn- logical-device [{:keys [pd family bytes?]}]
   (ffi/with-arena [a]
     (let [queue (struct! a :u32 2 :ptr 0 :u32 0 :u32 family :u32 1 :ptr (struct! a :f32 1.0))
-          bda (struct! a :u32 1000257000 :ptr 0 :u32 1 :u32 0 :u32 0)
+          bda (struct! a :u32 1000257000 :ptr (byte-features! a bytes?) :u32 1 :u32 0 :u32 0)
           features (ffi/alloc a 220)
           exts (filterv #(extension? pd %) [portability])]
       (ffi/write features :uint32 1 160)
@@ -412,6 +418,7 @@
                  :queue (ffi/with-out [q :pointer] (vk-get-queue dev family 0 q) (ffi/read q :pointer))}]
       {:name (:name chosen)
        :backend :vulkan
+       :lacks-bytes (when-not (:bytes? chosen) "storageBuffer8BitAccess")
        :alloc (fn [size] (alloc dev types size))
        :free (fn [m] (release! state m))
        :pipeline (fn [code] (pipeline dev layout code))

@@ -4,7 +4,7 @@
             [jolt.gpu.lower :as lower]))
 
 (def ^:private ctype {:i64 "long" :f32 "float" :bool "bool" :i32 "int" :u32 "uint" :ptr "ulong"
-                      :float "float" :int "int" :int64 "long"})
+                      :float "float" :int8 "char" :int "int" :int64 "long"})
 
 (defn- atom-str [a]
   (if (= :t (first a))
@@ -33,7 +33,7 @@
       :len (str "p.len" a)
       :stride (str "p.stride" a "_" b)
       :uadd (infix "+" a b) :umul (infix "*" a b)
-      :aload (if (= :int (elems a)) (str "(long)a" a "[" b "]") (str "a" a "[" b "]"))
+      :aload (str (when (#{:int8 :int} (elems a)) "(long)") "a" a "[" b "]")
       :iadd (wrap "+" a b) :isub (wrap "-" a b) :imul (wrap "*" a b)
       :idiv (infix "/" a b)
       :iand (infix "&" a b) :ior (infix "|" a b) :ixor (infix "^" a b)
@@ -70,7 +70,7 @@
        :break ["break;"]
        :continue ["continue;"]
        :fail [(str "FAIL(" a ", " (atom-str b) ", " (atom-str c) ")")]
-       :store [(str "a" a "[" (atom-str b) "] = " (when (= :int (elems a)) "(int)") (atom-str c) ";")]))
+       :store [(str "a" a "[" (atom-str b) "] = " ({:int8 "(char)" :int "(int)"} (elems a)) (atom-str c) ";")]))
    stmts))
 
 (defn emit

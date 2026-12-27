@@ -32,6 +32,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a triangle, with `trf` and `ptrf` for the LU and Cholesky factors, `trs` to solve
   with them, `det`, and `tri` for the inverse. All take buffers or plain vectors.
   On an M1 Max `sv` solves 1000 equations in 0.42 s, and in 7 s on plain vectors.
+- **`jolt.gpu` scans**: `(gpu/scan! + 0 [^longs xs] [i (alength xs)] (aget xs i) out)`
+  sets each element of `out` to the sum of those before it, and `:inclusive true`
+  takes the element itself in. `+` can be any associative function of two longs or
+  two floats, a `defnative` helper included, so a state machine of up to 16 states
+  runs over a text in parallel. `associates?` tries a function on examples.
+- **`gpu/keep-indices!`** packs the indexes that pass a test together, in order, and
+  answers how many there are. Both hold to the rules kernels do: each iteration
+  writes only cells its index gives it, and every index is checked.
+- **Byte buffers in `jolt.gpu`**: `(gpu/buffer :byte (.getBytes s))`, and `^bytes` in
+  a kernel. A Vulkan device needs `storageBuffer8BitAccess` for kernels with one, and
+  runs the others without it. `bench/gpu_json.clj` uses all three to find the
+  structural characters of a JSON text and how deep each is.
 
 ### Changed
 
@@ -65,6 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `jolt.gpu` kernel that stores an element of one `^ints` buffer in another no
+  longer raises "Value out of range for int" on Mesa's software Vulkan driver with
+  LLVM 15, which got the check wrong.
 - A deftype that declares `toString`, `hashCode` or `equals` only with other
   arguments than `java.lang.Object`'s keeps Object's own. `str`, `hash` and `=` threw
   ArityException.
