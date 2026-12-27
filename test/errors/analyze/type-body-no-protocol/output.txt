@@ -1,0 +1,8 @@
+error[analyze/invalid-type-body]: Expected a protocol or interface name in the type body, got: (norm [_] (+ x y))
+  --> ./test/errors/analyze/type-body-no-protocol/input.clj:3:1
+   |
+ 1 | (ns input)
+ 2 | 
+ 3 | (deftype Point [x y]
+   | ^
+exit: 1

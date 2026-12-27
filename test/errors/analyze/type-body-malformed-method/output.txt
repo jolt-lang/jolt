@@ -1,0 +1,8 @@
+error[analyze/invalid-type-body]: Expected a method (name [params*] body*) in the type body, got: (toString "a point")
+  --> ./test/errors/analyze/type-body-malformed-method/input.clj:3:1
+   |
+ 1 | (ns input)
+ 2 | 
+ 3 | (deftype Point [x y]
+   | ^
+exit: 1
