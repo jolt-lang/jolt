@@ -221,6 +221,16 @@ pub fn instant_of_epoch_milli(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
     instant_alloc(mut heap, mut store, secs, rem_ms * NANOS_PER_MILLI)
 }
 
+pub fn instant_parse(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, s: str) -> Result<jolt.vm.value.JVal, str> {
+    let res: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(s)
+    if res is .Ok(ts) {
+        let secs = std.i64.div_floor(ts.ns, NANOS_PER_SEC)
+        let rem_ns = std.i64.rem_floor(ts.ns, NANOS_PER_SEC)
+        return .Ok(instant_alloc(mut heap, mut store, secs, rem_ns))
+    }
+    .Err("DateTimeParseException: Text '$s' could not be parsed")
+}
+
 pub fn instant_now(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal needs { std.sys.Clock } {
     let ts = std.sys.Clock.wall()
     let secs = std.i64.div_floor(ts.ns, NANOS_PER_SEC)
@@ -1540,10 +1550,11 @@ pub fn system_get_property_static(key: str) -> Option<str> {
         "line.separator" => .Some("\n")
         "file.separator" => .Some("/")
         "path.separator" => .Some(":")
-        "java.version" => .Some("21.0.0")
         "java.specification.version" => .Some("21")
         "java.vm.name" => .Some("Blood Jolt")
-        "os.name" => .Some("Mac OS X")
+        "os.name" => .Some(if std.os.macos() { "Mac OS X" } else if std.os.linux() { "Linux" } else { "Windows" })
+        "os.arch" => .Some(if std.os.macos() { "aarch64" } else { "amd64" })
+        "os.version" => .Some("15.0")
         "file.encoding" => .Some("UTF-8")
         _ => .None
     }
@@ -1557,7 +1568,7 @@ pub fn system_get_property(key: str) -> Option<str> needs { std.sys.Env } {
         return std.sys.Env.var("HOME")
     }
     if key == "user.name" {
-        return std.sys.Env.var("USER")
+        return .Some(std.sys.Env.var("USER") ?? "?")
     }
     if key == "java.io.tmpdir" {
         return match std.sys.Env.var("TMPDIR") {
@@ -1797,6 +1808,21 @@ pub fn dispatch_jvm_static_pure(
     if cid == jolt.rt.jvm_classes.CLS_MANAGEMENT_FACTORY {
         return jolt.rt.jvm_util_conc.dispatch_management_factory_static(mut heap, mut store, member, args)
     }
+    if cid == jolt.rt.jvm_classes.CLS_RUNTIME {
+        return jolt.rt.jvm_lang_math.dispatch_runtime_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_CLEANER {
+        return jolt.rt.jvm_util_conc.dispatch_cleaner_static(mut heap, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_LINK_OPTION {
+        return jolt.rt.jvm_io_zip_net.dispatch_link_option_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_STANDARD_OPEN_OPTION {
+        return jolt.rt.jvm_io_zip_net.dispatch_std_open_option_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_FILE_CHANNEL_MAP_MODE {
+        return jolt.rt.jvm_io_zip_net.dispatch_map_mode_static(mut heap, mut store, member, args)
+    }
     if cid == jolt.rt.jvm_classes.CLS_MURMUR3 {
         return jolt.rt.jvm_clojure.dispatch_murmur3_static(heap, member, args)
     }
@@ -1809,11 +1835,11 @@ pub fn dispatch_jvm_static_pure(
     if cid == jolt.rt.jvm_classes.CLS_PERSISTENT_VECTOR && member == "EMPTY" && args.is_empty() {
         return .Ok(jolt.vm.ops.vec_empty(heap))
     }
-    if (cid == jolt.rt.jvm_classes.CLS_PERSISTENT_MAP || cid == jolt.rt.jvm_classes.CLS_PERSISTENT_ARRAY_MAP) && member == "EMPTY" && args.is_empty() {
-        return .Ok(jolt.vm.ops.map_empty(heap))
+    if cid == jolt.rt.jvm_classes.CLS_PERSISTENT_MAP || cid == jolt.rt.jvm_classes.CLS_PERSISTENT_ARRAY_MAP {
+        return jolt.rt.jvm_clojure.dispatch_persistent_map_static(mut heap, store, member, args)
     }
-    if cid == jolt.rt.jvm_classes.CLS_PERSISTENT_SET && member == "EMPTY" && args.is_empty() {
-        return .Ok(jolt.vm.ops.set_empty(heap))
+    if cid == jolt.rt.jvm_classes.CLS_PERSISTENT_SET {
+        return jolt.rt.jvm_clojure.dispatch_persistent_set_static(mut heap, store, member, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_PERSISTENT_TREE_MAP && member == "EMPTY" && args.is_empty() {
         return .Ok(jolt.vm.ops.sorted_map_empty(mut heap))
@@ -1870,6 +1896,10 @@ pub fn dispatch_jvm_static_pure(
             let ms = arg_i64(heap, args[0])?
             return .Ok(instant_of_epoch_milli(mut heap, mut store, ms))
         }
+        if member == "parse" && args.len() == 1 {
+            let s = arg_str(heap, args[0])?
+            return instant_parse(mut heap, mut store, s)
+        }
         return .Err("NoSuchMethodError: Instant.$member")
     }
     if cid == jolt.rt.jvm_classes.CLS_UUID {
@@ -1902,7 +1932,11 @@ pub fn dispatch_jvm_static_pure(
             return jolt.rt.jvm_lang_math.system_arraycopy(heap, mut store, args)
         }
         if member == "gc" && args.is_empty() {
+            store.gc_count += 1u64
             return .Ok(jolt.vm.value.JVal.nil())
+        }
+        if member == "setProperty" || member == "clearProperty" || member == "mapLibraryName" {
+            return jolt.rt.jvm_lang_math.dispatch_system_ext_static(mut heap, mut store, member, args)
         }
         if member == "getProperty" && (args.len() == 1 || args.len() == 2) {
             let key = arg_str(heap, args[0])?
@@ -1948,8 +1982,37 @@ pub fn dispatch_jvm_static(
                 .None => .Ok(jolt.vm.value.JVal.nil())
             }
         }
+        if member == "getProperties" && args.is_empty() {
+            let out = heap.empty_map_val
+            let bkeys: [str] = [
+                "line.separator", "file.separator", "path.separator",
+                "java.specification.version", "java.vm.name",
+                "os.name", "os.arch", "os.version",
+                "user.name", "user.home", "file.encoding", "java.io.tmpdir"
+            ]
+            for bk in bkeys {
+                if system_get_property(bk) is .Some(bv) {
+                    let kv = jolt.vm.heap.alloc_string(mut heap, bk)
+                    let vv = jolt.vm.heap.alloc_string(mut heap, bv)
+                    out = jolt.vm.ops.map_assoc(mut heap, out, kv, vv).ok() ?? out
+                }
+            }
+            let overrides: Vec<(str, str)> = []
+            store.system_props.for_each { k, v =>
+                overrides.push((k.clone(), v.clone()))
+            }
+            for ov in overrides {
+                let kv = jolt.vm.heap.alloc_string(mut heap, ov.0)
+                let vv = jolt.vm.heap.alloc_string(mut heap, ov.1)
+                out = jolt.vm.ops.map_assoc(mut heap, out, kv, vv).ok() ?? out
+            }
+            return .Ok(out)
+        }
         if member == "getProperty" && (args.len() == 1 || args.len() == 2) {
             let key = arg_str(heap, args[0])?
+            if store.system_props.get_view(key) is .Some(pv) {
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, pv.to_owned()))
+            }
             return match system_get_property(key) {
                 .Some(val) => .Ok(jolt.vm.heap.alloc_string(mut heap, val))
                 .None => if args.len() == 2 { .Ok(args[1]) } else { .Ok(jolt.vm.value.JVal.nil()) }
@@ -2054,6 +2117,33 @@ pub fn dispatch_jvm_new(
     }
     if cid == jolt.rt.jvm_classes.CLS_GZIP_OUTPUT_STREAM {
         return jolt.rt.jvm_io_zip_net.gzip_out_stream_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_PUSHBACK_READER {
+        return jolt.rt.jvm_io_zip_net.pushback_reader_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_PIPED_INPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.piped_in_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_PIPED_OUTPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.piped_out_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_ZIP_ENTRY {
+        return jolt.rt.jvm_io_zip_net.zip_entry_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_ZIP_OUTPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.zip_out_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_REFERENCE_QUEUE {
+        return jolt.rt.jvm_util_conc.ref_queue_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_WEAK_REFERENCE {
+        return jolt.rt.jvm_util_conc.weak_ref_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_CONCURRENT_HASH_MAP {
+        return .Ok(jolt.rt.jvm_util_conc.concurrent_map_new(mut heap, mut store, args))
+    }
+    if cid == jolt.rt.jvm_classes.CLS_URI_SYNTAX_EXCEPTION {
+        return jolt.rt.jvm_io_zip_net.uri_syntax_exc_new(mut heap, mut store, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_URI {
         return jolt.rt.jvm_io_zip_net.uri_new(mut heap, mut store, args)
@@ -2754,6 +2844,42 @@ pub fn dispatch_jvm_method(
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_MAP {
             return jolt.rt.jvm_util_conc.dispatch_unmod_map_method(mut heap, mut store, pidx, method, args)
         }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_RUNTIME {
+            return jolt.rt.jvm_lang_math.dispatch_runtime_method(mut heap, mut store, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_PUSHBACK_READER {
+            return jolt.rt.jvm_io_zip_net.dispatch_pushback_reader_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_PIPED_INPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_piped_in_method(mut heap, mut store, recv, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_PIPED_OUTPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_piped_out_method(mut heap, mut store, recv, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_ZIP_ENTRY {
+            return jolt.rt.jvm_io_zip_net.dispatch_zip_entry_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_ZIP_OUTPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_zip_out_method(heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_REF_QUEUE {
+            return jolt.rt.jvm_util_conc.dispatch_ref_queue_method(mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_WEAK_REF {
+            return jolt.rt.jvm_util_conc.dispatch_weak_ref_method(mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_CLEANER {
+            return jolt.rt.jvm_util_conc.dispatch_cleaner_method(mut heap, mut store, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP {
+            return jolt.rt.jvm_util_conc.dispatch_concurrent_map_method(mut heap, mut store, recv, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_LINK_OPTION
+            || kind == jolt.rt.jvm_nio_util.JVM_KIND_STANDARD_OPEN_OPTION
+            || kind == jolt.rt.jvm_nio_util.JVM_KIND_MAP_MODE
+        {
+            return jolt.rt.jvm_io_zip_net.dispatch_enum_opt_method(mut heap, kind, pidx, method, args)
+        }
         if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
             if method == "clone" && args.is_empty() {
                 return jolt.rt.jvm_nio_util.array_clone(mut heap, mut store, recv)
@@ -2828,6 +2954,25 @@ pub fn dispatch_jvm_method_io(
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD_MX_BEAN {
             let ns = std.sys.Clock.now().to_i64()
             return jolt.rt.jvm_util_conc.dispatch_thread_mx_bean_method(mut heap, mut store, method, args, .Some(ns))
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM && (method == "flush" || method == "close") && args.is_empty() {
+            let r = dispatch_jvm_method(mut heap, mut store, reg, recv, method, args)
+            if r is .Ok(_) {
+                jolt.rt.jvm_io_zip_net.flush_fos_io(store, pidx)?
+            }
+            return move r
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_ZIP_OUTPUT_STREAM && (method == "finish" || method == "close") && args.is_empty() {
+            let r = dispatch_jvm_method(mut heap, mut store, reg, recv, method, args)
+            if r is .Ok(_) && pidx.to_u64() < store.zip_out_streams.len() {
+                let dst = store.zip_out_streams[pidx.to_u64()].dst_val
+                if jolt.rt.jvm_nio_util.get_jvm_obj(heap, dst) is .Some((_, dk, dp)) {
+                    if dk == jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM {
+                        jolt.rt.jvm_io_zip_net.flush_fos_io(store, dp)?
+                    }
+                }
+            }
+            return move r
         }
     }
     dispatch_jvm_method(mut heap, mut store, reg, recv, method, args)

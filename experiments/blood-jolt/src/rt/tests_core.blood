@@ -1931,3 +1931,139 @@ test "jolt_rt_phase6b2a_staples_and_stdlibs" {
     assert jolt.vm.var_ns.find_ns(vm.env, "clojure.repl").is_some()
     jolt.vm.heap.pop_roots(mut vm.heap, rm_m)
 }
+
+test "jolt_phase6b3b_core_runtime_and_stdlib" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let nil_v = jolt.vm.value.JVal.nil()
+
+    // Var static & instance dispatch + meta on Var
+    let v_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "p6b3b-v")
+    let ns_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "user")
+    let var_v = core(mut vm, mut rt, "__jvm_static", [sv(mut vm, "clojure.lang.Var"), sv(mut vm, "intern"), ns_sym, v_sym, fx(41)])
+    assert var_v.is_var()
+    assert core(mut vm, mut rt, "__jvm_method", [var_v, sv(mut vm, "get")]) == fx(41)
+    assert core(mut vm, mut rt, "__jvm_method", [var_v, sv(mut vm, "deref")]) == fx(41)
+    let _ = core(mut vm, mut rt, "__jvm_method", [var_v, sv(mut vm, "setMacro")])
+    assert core(mut vm, mut rt, "__jvm_method", [var_v, sv(mut vm, "isMacro")]) == jolt.vm.value.JVal.true_val()
+    let inc_fn = vm.env.vars[(jolt.vm.var_ns.find_var(vm.env, "clojure.core", "inc") ?? 0u32).to_u64()].root
+    assert core(mut vm, mut rt, "__jvm_method", [var_v, sv(mut vm, "alterRoot"), inc_fn]) == fx(42)
+    let vm_meta = core(mut vm, mut rt, "meta", [var_v])
+    assert jolt.vm.ops.map_get(vm.heap, vm_meta, jolt.vm.heap.intern_keyword(mut vm.heap, .None, "macro"), nil_v) == jolt.vm.value.JVal.true_val()
+    let found_v = core(mut vm, mut rt, "__jvm_static", [sv(mut vm, "clojure.lang.Var"), sv(mut vm, "find"), jolt.vm.heap.alloc_symbol(mut vm.heap, .Some("user"), "p6b3b-v")])
+    assert found_v == var_v
+
+    // Missing member formatting (0-arg field vs N-arg method)
+    let e0 = call_err(mut vm, mut rt, "clojure.core", "__jvm_method", [sv(mut vm, "hi"), sv(mut vm, "no-such-field")])
+    let e0s = jolt.rt.print_read.str_val(vm.heap, e0)
+    assert e0s.contains("No matching field found: no_such_field for class java.lang.String")
+    let e1 = call_err(mut vm, mut rt, "clojure.core", "__jvm_method", [sv(mut vm, "hi"), sv(mut vm, "no-such-method"), fx(1)])
+    let e1s = jolt.rt.print_read.str_val(vm.heap, e1)
+    assert e1s.contains("No matching method no_such_method found taking 1 args for class java.lang.String")
+
+    // Core collection instance methods (.count, .valAt, .seq, .assoc)
+    let hm = jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.heap.intern_keyword(mut vm.heap, .None, "a"), fx(10))])
+    assert core(mut vm, mut rt, "__jvm_method", [hm, sv(mut vm, "count")]) == fx(1)
+    assert core(mut vm, mut rt, "__jvm_method", [hm, sv(mut vm, "valAt"), jolt.vm.heap.intern_keyword(mut vm.heap, .None, "a")]) == fx(10)
+    assert core(mut vm, mut rt, "__jvm_method", [vec_of(mut vm, [fx(5), fx(6)]), sv(mut vm, "nth"), fx(1)]) == fx(6)
+
+    // Live eval (top-level + load-string + read-string 2-arg opts)
+    let ev_form = core(mut vm, mut rt, "read-string", [sv(mut vm, "(+ 19 23)")])
+    assert core(mut vm, mut rt, "eval", [ev_form]) == fx(42)
+    let ls_res = core(mut vm, mut rt, "load-string", [sv(mut vm, "(def p6b3b-ls 7) (* p6b3b-ls 6)")])
+    assert ls_res == fx(42)
+    let rs_opts = jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.heap.intern_keyword(mut vm.heap, .None, "eof"), jolt.vm.heap.intern_keyword(mut vm.heap, .None, "my-eof"))])
+    assert core(mut vm, mut rt, "read-string", [rs_opts, sv(mut vm, "   ")]) == jolt.vm.heap.intern_keyword(mut vm.heap, .None, "my-eof")
+
+    // print-method is a real Multimethod with :jolt/multimethod meta
+    let pm_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "print-method") ?? 0u32
+    let pm_val = vm.env.vars[pm_vid.to_u64()].root
+    let pm_meta = core(mut vm, mut rt, "meta", [pm_val])
+    assert !jolt.vm.ops.map_get(vm.heap, pm_meta, jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "multimethod"), nil_v).is_nil()
+
+    // bean returns live BeanMap supporting get & assoc -> plain map
+    let tl = core(mut vm, mut rt, "tagged-literal", [jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "foo"), fx(12)])
+    let bm = core(mut vm, mut rt, "bean", [tl])
+    assert core(mut vm, mut rt, "get", [bm, jolt.vm.heap.intern_keyword(mut vm.heap, .None, "form")]) == fx(12)
+    let bm2 = core(mut vm, mut rt, "assoc", [bm, jolt.vm.heap.intern_keyword(mut vm.heap, .None, "extra"), fx(9)])
+    assert core(mut vm, mut rt, "get", [bm2, jolt.vm.heap.intern_keyword(mut vm.heap, .None, "extra")]) == fx(9)
+
+    // clojure.string/replace validation & casts
+    let _ = call_err(mut vm, mut rt, "clojure.string", "replace", [sv(mut vm, "abc"), fx(1), sv(mut vm, "x")])
+    let _ = call_err(mut vm, mut rt, "clojure.string", "replace", [sv(mut vm, "abc"), sv(mut vm, "a"), fx(1)])
+    let _ = call_err(mut vm, mut rt, "clojure.string", "replace", [sv(mut vm, "abc"), jolt.vm.value.JVal.char_val(97u32), sv(mut vm, "x")])
+
+    // inst?, aset-byte, remove-ns, refer, StackTraceElement->vec, infinite zipmap, tree-seq
+    let inst_v = core(mut vm, mut rt, "__jvm_static", [sv(mut vm, "java.time.Instant"), sv(mut vm, "ofEpochMilli"), fx(0)])
+    assert core(mut vm, mut rt, "inst?", [inst_v]) == jolt.vm.value.JVal.true_val()
+    assert core(mut vm, mut rt, "inst?", [fx(1)]) == jolt.vm.value.JVal.false_val()
+    let ba = core(mut vm, mut rt, "byte-array", [fx(3)])
+    let _ = core(mut vm, mut rt, "aset-byte", [ba, fx(1), fx(42)])
+    assert core(mut vm, mut rt, "aget", [ba, fx(1)]) == fx(42)
+    let tns = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "p6b3b-temp-ns")
+    let _ = core(mut vm, mut rt, "create-ns", [tns])
+    assert !core(mut vm, mut rt, "find-ns", [tns]).is_nil()
+    let _ = core(mut vm, mut rt, "remove-ns", [tns])
+    assert core(mut vm, mut rt, "find-ns", [tns]).is_nil()
+    let ste = core(mut vm, mut rt, "__jvm_new", [sv(mut vm, "java.lang.StackTraceElement"), sv(mut vm, "C"), sv(mut vm, "m"), sv(mut vm, "f.clj"), fx(12)])
+    let ste_vec = core(mut vm, mut rt, "StackTraceElement->vec", [ste])
+    assert core(mut vm, mut rt, "count", [ste_vec]) == fx(4)
+    let inf_r = core(mut vm, mut rt, "range", [])
+    let zm = core(mut vm, mut rt, "zipmap", [vec_of(mut vm, [jolt.vm.heap.intern_keyword(mut vm.heap, .None, "a"), jolt.vm.heap.intern_keyword(mut vm.heap, .None, "b")]), inf_r])
+    assert core(mut vm, mut rt, "count", [zm]) == fx(2)
+    assert core(mut vm, mut rt, "get", [zm, jolt.vm.heap.intern_keyword(mut vm.heap, .None, "b")]) == fx(1)
+
+    // clojure.data/diff returns seq for maps and vec for vectors/sets
+    let d_map = call_ok(mut vm, mut rt, "clojure.data", "diff", [
+        jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.heap.intern_keyword(mut vm.heap, .None, "a"), fx(1)), (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "b"), fx(2))]),
+        jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.heap.intern_keyword(mut vm.heap, .None, "a"), fx(1)), (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "c"), fx(3))])
+    ])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [d_map]), "({:b 2} {:c 3} {:a 1})")
+    let d_vec = call_ok(mut vm, mut rt, "clojure.data", "diff", [vec_of(mut vm, [fx(1), fx(2), fx(3)]), vec_of(mut vm, [fx(1), fx(9), fx(3)])])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [d_vec]), "[[nil 2] [nil 9] [1 nil 3]]")
+
+    // clojure.core.protocols/internal-reduce & :impls
+    let cp_cr_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core.protocols", "CollReduce") ?? 0u32
+    let cp_cr = vm.env.vars[cp_cr_vid.to_u64()].root
+    let cp_impls = core(mut vm, mut rt, "get", [cp_cr, jolt.vm.heap.intern_keyword(mut vm.heap, .None, "impls")])
+    assert !cp_impls.is_nil()
+    let plus_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "+") ?? 0u32
+    assert call_ok(mut vm, mut rt, "clojure.core.protocols", "internal-reduce", [vec_of(mut vm, [fx(1), fx(2), fx(3)]), vm.env.vars[plus_vid.to_u64()].root, fx(10)]) == fx(16)
+
+    // clojure.zip/xml-zip navigates :content maps
+    let xml_m = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "tag"), jolt.vm.heap.intern_keyword(mut vm.heap, .None, "a")),
+        (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "content"), vec_of(mut vm, [
+            jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.heap.intern_keyword(mut vm.heap, .None, "tag"), jolt.vm.heap.intern_keyword(mut vm.heap, .None, "b"))])
+        ]))
+    ])
+    let xz = call_ok(mut vm, mut rt, "clojure.zip", "xml-zip", [xml_m])
+    let xz_d = call_ok(mut vm, mut rt, "clojure.zip", "down", [xz])
+    let xz_n = call_ok(mut vm, mut rt, "clojure.zip", "node", [xz_d])
+    assert core(mut vm, mut rt, "get", [xz_n, jolt.vm.heap.intern_keyword(mut vm.heap, .None, "tag")]) == jolt.vm.heap.intern_keyword(mut vm.heap, .None, "b")
+
+    // clojure.test: *test-out*, dynamic report Multimethod, assert-expr, compose-fixtures/join-fixtures
+    let rep_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.test", "report") ?? 0u32
+    assert vm.env.vars[rep_vid.to_u64()].is_dynamic
+    let ae_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.test", "assert-expr") ?? 0u32
+    assert !jolt.vm.ops.map_get(vm.heap, core(mut vm, mut rt, "meta", [vm.env.vars[ae_vid.to_u64()].root]), jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "multimethod"), nil_v).is_nil()
+    let id_fix = call_ok(mut vm, mut rt, "clojure.test", "join-fixtures", [vec_of(mut vm, [])])
+    assert call_ok(mut vm, mut rt, "clojure.test", "function?", [id_fix]) == jolt.vm.value.JVal.true_val()
+
+    // clojure.java.shell/sh process execution helper under SystemProcess
+    let sh_r = provide { std.sys.SystemProcess } {
+        jolt.rt.stdlib_extra.dispatch_shell_process_io(mut vm, mut rt, [sv(mut vm, "/bin/echo"), sv(mut vm, "hi")])
+    }
+    let sh_map = sh_r.ok() ?? nil_v
+    assert !sh_map.is_nil()
+    expect_i64(vm, core(mut vm, mut rt, "get", [sh_map, jolt.vm.heap.intern_keyword(mut vm.heap, .None, "exit")]), 0)
+    expect_str(vm, core(mut vm, mut rt, "get", [sh_map, jolt.vm.heap.intern_keyword(mut vm.heap, .None, "out")]), "hi\n")
+
+    // Fake System namespace is gone
+    assert jolt.vm.var_ns.find_ns(vm.env, "System").is_none()
+    assert jolt.vm.var_ns.find_ns(vm.env, "jolt.host").is_some()
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}

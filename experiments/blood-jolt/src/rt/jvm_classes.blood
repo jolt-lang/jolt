@@ -290,6 +290,36 @@ pub const CLS_RW_WRITE_LOCK: u32 = 260
 pub const CLS_MANAGEMENT_FACTORY: u32 = 261
 pub const CLS_THREAD_MX_BEAN: u32 = 262
 pub const CLS_HOTSPOT_THREAD_IMPL: u32 = 263
+// Phase 6B-3B extensions (all < CLASS_USER_BASE = 1024)
+pub const CLS_VIRTUAL_MACHINE_ERROR: u32 = 264
+pub const CLS_STACK_OVERFLOW_ERROR: u32 = 265
+pub const CLS_OUT_OF_MEMORY_ERROR: u32 = 266
+pub const CLS_NO_SUCH_METHOD_ERROR: u32 = 267
+pub const CLS_NO_SUCH_FIELD_ERROR: u32 = 268
+pub const CLS_FILTER_READER: u32 = 269
+pub const CLS_PUSHBACK_READER: u32 = 270
+pub const CLS_PIPED_INPUT_STREAM: u32 = 271
+pub const CLS_PIPED_OUTPUT_STREAM: u32 = 272
+pub const CLS_ZIP_OUTPUT_STREAM: u32 = 273
+pub const CLS_ZIP_INPUT_STREAM: u32 = 274
+pub const CLS_ZIP_ENTRY: u32 = 275
+pub const CLS_REFERENCE_QUEUE: u32 = 276
+pub const CLS_REFERENCE: u32 = 277
+pub const CLS_WEAK_REFERENCE: u32 = 278
+pub const CLS_CLEANER: u32 = 279
+pub const CLS_CLEANER_CLEANABLE: u32 = 280
+pub const CLS_OPEN_OPTION: u32 = 281
+pub const CLS_LINK_OPTION: u32 = 282
+pub const CLS_STANDARD_OPEN_OPTION: u32 = 283
+pub const CLS_FILE_CHANNEL: u32 = 284
+pub const CLS_FILE_CHANNEL_MAP_MODE: u32 = 285
+pub const CLS_FUNCTION: u32 = 286
+pub const CLS_BI_FUNCTION: u32 = 287
+pub const CLS_PREDICATE: u32 = 288
+pub const CLS_CONSUMER: u32 = 289
+pub const CLS_SUPPLIER: u32 = 290
+pub const CLS_CONCURRENT_HASH_MAP: u32 = 291
+pub const CLS_MULTI_FN: u32 = 292
 
 pub struct ClassDesc {
     pub id: u32
@@ -702,6 +732,37 @@ pub fn ClassRegistry.new() -> ClassRegistry {
     reg_pre(mut reg, CLS_THREAD_MX_BEAN, "java.lang.management.ThreadMXBean", true, [CLS_OBJECT])
     reg_pre(mut reg, CLS_HOTSPOT_THREAD_IMPL, "com.sun.management.internal.HotSpotThreadImpl", false, [CLS_OBJECT, CLS_THREAD_MX_BEAN])
 
+    // Phase 6B-3B extensions
+    reg_pre(mut reg, CLS_VIRTUAL_MACHINE_ERROR, "java.lang.VirtualMachineError", false, [CLS_ERROR])
+    reg_pre(mut reg, CLS_STACK_OVERFLOW_ERROR, "java.lang.StackOverflowError", false, [CLS_VIRTUAL_MACHINE_ERROR])
+    reg_pre(mut reg, CLS_OUT_OF_MEMORY_ERROR, "java.lang.OutOfMemoryError", false, [CLS_VIRTUAL_MACHINE_ERROR])
+    reg_pre(mut reg, CLS_NO_SUCH_METHOD_ERROR, "java.lang.NoSuchMethodError", false, [CLS_ERROR])
+    reg_pre(mut reg, CLS_NO_SUCH_FIELD_ERROR, "java.lang.NoSuchFieldError", false, [CLS_ERROR])
+    reg_pre(mut reg, CLS_FILTER_READER, "java.io.FilterReader", false, [CLS_READER])
+    reg_pre(mut reg, CLS_PUSHBACK_READER, "java.io.PushbackReader", false, [CLS_FILTER_READER])
+    reg_pre(mut reg, CLS_PIPED_INPUT_STREAM, "java.io.PipedInputStream", false, [CLS_INPUT_STREAM])
+    reg_pre(mut reg, CLS_PIPED_OUTPUT_STREAM, "java.io.PipedOutputStream", false, [CLS_OUTPUT_STREAM])
+    reg_pre(mut reg, CLS_ZIP_OUTPUT_STREAM, "java.util.zip.ZipOutputStream", false, [CLS_FILTER_OUTPUT_STREAM])
+    reg_pre(mut reg, CLS_ZIP_INPUT_STREAM, "java.util.zip.ZipInputStream", false, [CLS_INFLATER_INPUT_STREAM])
+    reg_pre(mut reg, CLS_ZIP_ENTRY, "java.util.zip.ZipEntry", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_REFERENCE_QUEUE, "java.lang.ref.ReferenceQueue", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_REFERENCE, "java.lang.ref.Reference", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_WEAK_REFERENCE, "java.lang.ref.WeakReference", false, [CLS_REFERENCE])
+    reg_pre(mut reg, CLS_CLEANER, "java.lang.ref.Cleaner", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_CLEANER_CLEANABLE, "java.lang.ref.Cleaner$$Cleanable", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_OPEN_OPTION, "java.nio.file.OpenOption", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_LINK_OPTION, "java.nio.file.LinkOption", false, [CLS_OBJECT, CLS_OPEN_OPTION])
+    reg_pre(mut reg, CLS_STANDARD_OPEN_OPTION, "java.nio.file.StandardOpenOption", false, [CLS_OBJECT, CLS_OPEN_OPTION])
+    reg_pre(mut reg, CLS_FILE_CHANNEL, "java.nio.channels.FileChannel", false, [CLS_OBJECT, CLS_CLOSEABLE])
+    reg_pre(mut reg, CLS_FILE_CHANNEL_MAP_MODE, "java.nio.channels.FileChannel$$MapMode", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_FUNCTION, "java.util.function.Function", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_BI_FUNCTION, "java.util.function.BiFunction", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_PREDICATE, "java.util.function.Predicate", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_CONSUMER, "java.util.function.Consumer", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_SUPPLIER, "java.util.function.Supplier", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_CONCURRENT_HASH_MAP, "java.util.concurrent.ConcurrentHashMap", false, [CLS_OBJECT, CLS_MAP, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_MULTI_FN, "clojure.lang.MultiFn", false, [CLS_OBJECT, CLS_IFN, CLS_IREFERENCE])
+
     // Patch ancestry of pre-registered classes/interfaces (NOTE: ISeq does NOT extend Sequential!)
     add_parent_with_ancestors(mut reg, CLS_THREAD, CLS_RUNNABLE)
     add_parent_with_ancestors(mut reg, CLS_STRING_BUILDER, CLS_APPENDABLE)
@@ -787,6 +848,12 @@ pub fn ClassRegistry.new() -> ClassRegistry {
     add_alias(mut reg, "IRecord", CLS_IRECORD)
     add_alias(mut reg, "RT", CLS_RT)
     add_alias(mut reg, "Murmur3", CLS_MURMUR3)
+    add_alias(mut reg, "MultiFn", CLS_MULTI_FN)
+    add_alias(mut reg, "StackOverflowError", CLS_STACK_OVERFLOW_ERROR)
+    add_alias(mut reg, "OutOfMemoryError", CLS_OUT_OF_MEMORY_ERROR)
+    add_alias(mut reg, "VirtualMachineError", CLS_VIRTUAL_MACHINE_ERROR)
+    add_alias(mut reg, "NoSuchMethodError", CLS_NO_SUCH_METHOD_ERROR)
+    add_alias(mut reg, "NoSuchFieldError", CLS_NO_SUCH_FIELD_ERROR)
     add_alias(mut reg, "StackTraceElement[]", CLS_STACK_TRACE_ELEMENT_ARRAY)
     add_alias(mut reg, "Throwable[]", CLS_THROWABLE_ARRAY)
     add_alias(mut reg, "long[]", CLS_LONG_ARRAY)
@@ -919,10 +986,11 @@ pub fn class_of_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
             .LazySeq { .. } => CLS_LAZY_SEQ
             .MapEntry { .. } => CLS_MAP_ENTRY
             .Closure { .. } => CLS_IFN
+            .Multimethod { .. } => CLS_MULTI_FN
             .Atom { .. } => CLS_ATOM
             .Volatile { .. } | .Delay { .. } | .Promise { .. } => CLS_IDEREF
-            .RecordInstance { type_id, .. } => if type_id != jolt.vm.value.NO_ID { type_id } else { CLS_IRECORD }
-            .DeftypeInstance { type_id, .. } => if type_id != jolt.vm.value.NO_ID { type_id } else { CLS_OBJECT }
+            .RecordInstance { type_id, .. } => if type_id != jolt.vm.value.NO_ID { jolt.vm.var_ns.CLASS_USER_BASE + type_id } else { CLS_IRECORD }
+            .DeftypeInstance { type_id, .. } => if type_id != jolt.vm.value.NO_ID { jolt.vm.var_ns.CLASS_USER_BASE + type_id } else { CLS_OBJECT }
             .Throwable { class_id, .. } => from_var_ns_throwable_id(class_id)
             .JvmObj { class_id, .. } => class_id
             .RegexObj { .. } => CLS_PATTERN
@@ -1206,6 +1274,35 @@ pub fn std_class_fqcn_by_id(id: u32) -> Option<str> {
         CLS_MANAGEMENT_FACTORY => .Some("java.lang.management.ManagementFactory")
         CLS_THREAD_MX_BEAN => .Some("java.lang.management.ThreadMXBean")
         CLS_HOTSPOT_THREAD_IMPL => .Some("com.sun.management.internal.HotSpotThreadImpl")
+        CLS_VIRTUAL_MACHINE_ERROR => .Some("java.lang.VirtualMachineError")
+        CLS_STACK_OVERFLOW_ERROR => .Some("java.lang.StackOverflowError")
+        CLS_OUT_OF_MEMORY_ERROR => .Some("java.lang.OutOfMemoryError")
+        CLS_NO_SUCH_METHOD_ERROR => .Some("java.lang.NoSuchMethodError")
+        CLS_NO_SUCH_FIELD_ERROR => .Some("java.lang.NoSuchFieldError")
+        CLS_FILTER_READER => .Some("java.io.FilterReader")
+        CLS_PUSHBACK_READER => .Some("java.io.PushbackReader")
+        CLS_PIPED_INPUT_STREAM => .Some("java.io.PipedInputStream")
+        CLS_PIPED_OUTPUT_STREAM => .Some("java.io.PipedOutputStream")
+        CLS_ZIP_OUTPUT_STREAM => .Some("java.util.zip.ZipOutputStream")
+        CLS_ZIP_INPUT_STREAM => .Some("java.util.zip.ZipInputStream")
+        CLS_ZIP_ENTRY => .Some("java.util.zip.ZipEntry")
+        CLS_REFERENCE_QUEUE => .Some("java.lang.ref.ReferenceQueue")
+        CLS_REFERENCE => .Some("java.lang.ref.Reference")
+        CLS_WEAK_REFERENCE => .Some("java.lang.ref.WeakReference")
+        CLS_CLEANER => .Some("java.lang.ref.Cleaner")
+        CLS_CLEANER_CLEANABLE => .Some("java.lang.ref.Cleaner$$Cleanable")
+        CLS_OPEN_OPTION => .Some("java.nio.file.OpenOption")
+        CLS_LINK_OPTION => .Some("java.nio.file.LinkOption")
+        CLS_STANDARD_OPEN_OPTION => .Some("java.nio.file.StandardOpenOption")
+        CLS_FILE_CHANNEL => .Some("java.nio.channels.FileChannel")
+        CLS_FILE_CHANNEL_MAP_MODE => .Some("java.nio.channels.FileChannel$$MapMode")
+        CLS_FUNCTION => .Some("java.util.function.Function")
+        CLS_BI_FUNCTION => .Some("java.util.function.BiFunction")
+        CLS_PREDICATE => .Some("java.util.function.Predicate")
+        CLS_CONSUMER => .Some("java.util.function.Consumer")
+        CLS_SUPPLIER => .Some("java.util.function.Supplier")
+        CLS_CONCURRENT_HASH_MAP => .Some("java.util.concurrent.ConcurrentHashMap")
+        CLS_MULTI_FN => .Some("clojure.lang.MultiFn")
         _ => .None
     }
 }
@@ -1476,6 +1573,35 @@ pub fn std_class_id_by_name(name: str) -> Option<u32> {
         "java.lang.management.ManagementFactory" => .Some(CLS_MANAGEMENT_FACTORY)
         "java.lang.management.ThreadMXBean" => .Some(CLS_THREAD_MX_BEAN)
         "com.sun.management.internal.HotSpotThreadImpl" => .Some(CLS_HOTSPOT_THREAD_IMPL)
+        "VirtualMachineError" | "java.lang.VirtualMachineError" => .Some(CLS_VIRTUAL_MACHINE_ERROR)
+        "StackOverflowError" | "java.lang.StackOverflowError" => .Some(CLS_STACK_OVERFLOW_ERROR)
+        "OutOfMemoryError" | "java.lang.OutOfMemoryError" => .Some(CLS_OUT_OF_MEMORY_ERROR)
+        "NoSuchMethodError" | "java.lang.NoSuchMethodError" => .Some(CLS_NO_SUCH_METHOD_ERROR)
+        "NoSuchFieldError" | "java.lang.NoSuchFieldError" => .Some(CLS_NO_SUCH_FIELD_ERROR)
+        "java.io.FilterReader" => .Some(CLS_FILTER_READER)
+        "java.io.PushbackReader" => .Some(CLS_PUSHBACK_READER)
+        "java.io.PipedInputStream" => .Some(CLS_PIPED_INPUT_STREAM)
+        "java.io.PipedOutputStream" => .Some(CLS_PIPED_OUTPUT_STREAM)
+        "java.util.zip.ZipOutputStream" => .Some(CLS_ZIP_OUTPUT_STREAM)
+        "java.util.zip.ZipInputStream" => .Some(CLS_ZIP_INPUT_STREAM)
+        "java.util.zip.ZipEntry" => .Some(CLS_ZIP_ENTRY)
+        "java.lang.ref.ReferenceQueue" => .Some(CLS_REFERENCE_QUEUE)
+        "java.lang.ref.Reference" => .Some(CLS_REFERENCE)
+        "java.lang.ref.WeakReference" => .Some(CLS_WEAK_REFERENCE)
+        "java.lang.ref.Cleaner" => .Some(CLS_CLEANER)
+        "java.lang.ref.Cleaner$$Cleanable" => .Some(CLS_CLEANER_CLEANABLE)
+        "java.nio.file.OpenOption" => .Some(CLS_OPEN_OPTION)
+        "java.nio.file.LinkOption" => .Some(CLS_LINK_OPTION)
+        "java.nio.file.StandardOpenOption" => .Some(CLS_STANDARD_OPEN_OPTION)
+        "java.nio.channels.FileChannel" => .Some(CLS_FILE_CHANNEL)
+        "java.nio.channels.FileChannel$$MapMode" => .Some(CLS_FILE_CHANNEL_MAP_MODE)
+        "java.util.function.Function" => .Some(CLS_FUNCTION)
+        "java.util.function.BiFunction" => .Some(CLS_BI_FUNCTION)
+        "java.util.function.Predicate" => .Some(CLS_PREDICATE)
+        "java.util.function.Consumer" => .Some(CLS_CONSUMER)
+        "java.util.function.Supplier" => .Some(CLS_SUPPLIER)
+        "java.util.concurrent.ConcurrentHashMap" => .Some(CLS_CONCURRENT_HASH_MAP)
+        "MultiFn" | "clojure.lang.MultiFn" => .Some(CLS_MULTI_FN)
         _ => .None
     }
 }
@@ -1503,6 +1629,46 @@ pub fn from_var_ns_throwable_id(vm_cid: u32) -> u32 {
         jolt.vm.var_ns.CLASS_ASSERTION_ERROR => CLS_ASSERTION_ERROR
         jolt.vm.var_ns.CLASS_ERROR => CLS_ERROR
         jolt.vm.var_ns.CLASS_INTERRUPTED => CLS_INTERRUPTED_EXCEPTION
+        jolt.vm.var_ns.CLASS_NUMBER_FORMAT => CLS_NUMBER_FORMAT_EXCEPTION
+        jolt.vm.var_ns.CLASS_NULL_POINTER => CLS_NULL_POINTER_EXCEPTION
+        jolt.vm.var_ns.CLASS_ARRAY_INDEX_OUT_OF_BOUNDS => CLS_ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION
+        jolt.vm.var_ns.CLASS_STRING_INDEX_OUT_OF_BOUNDS => CLS_STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION
+        jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION => CLS_UNSUPPORTED_OPERATION_EXCEPTION
+        jolt.vm.var_ns.CLASS_ARRAY_STORE => CLS_ARRAY_STORE_EXCEPTION
+        jolt.vm.var_ns.CLASS_ILLEGAL_ACCESS => CLS_ILLEGAL_ACCESS_EXCEPTION
+        jolt.vm.var_ns.CLASS_IO => CLS_IO_EXCEPTION
+        jolt.vm.var_ns.CLASS_PARSE => CLS_PARSE_EXCEPTION
+        jolt.vm.var_ns.CLASS_NEGATIVE_ARRAY_SIZE => CLS_NEGATIVE_ARRAY_SIZE_EXCEPTION
+        jolt.vm.var_ns.CLASS_NO_SUCH_ELEMENT => CLS_NO_SUCH_ELEMENT_EXCEPTION
+        jolt.vm.var_ns.CLASS_INPUT_MISMATCH => CLS_INPUT_MISMATCH_EXCEPTION
+        jolt.vm.var_ns.CLASS_ILLEGAL_FORMAT => CLS_ILLEGAL_FORMAT_EXCEPTION
+        jolt.vm.var_ns.CLASS_FORMAT_FLAGS_CONVERSION_MISMATCH => CLS_FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION
+        jolt.vm.var_ns.CLASS_ILLEGAL_FORMAT_CONVERSION => CLS_ILLEGAL_FORMAT_CONVERSION_EXCEPTION
+        jolt.vm.var_ns.CLASS_UNKNOWN_FORMAT_CONVERSION => CLS_UNKNOWN_FORMAT_CONVERSION_EXCEPTION
+        jolt.vm.var_ns.CLASS_SQL => CLS_SQL_EXCEPTION
+        jolt.vm.var_ns.CLASS_URI_SYNTAX => CLS_URI_SYNTAX_EXCEPTION
+        jolt.vm.var_ns.CLASS_MALFORMED_URL => CLS_MALFORMED_URL_EXCEPTION
+        jolt.vm.var_ns.CLASS_FILE_NOT_FOUND => CLS_FILE_NOT_FOUND_EXCEPTION
+        jolt.vm.var_ns.CLASS_EOF => CLS_EOF_EXCEPTION
+        jolt.vm.var_ns.CLASS_ZIP => CLS_ZIP_EXCEPTION
+        jolt.vm.var_ns.CLASS_DATA_FORMAT => CLS_DATA_FORMAT_EXCEPTION
+        jolt.vm.var_ns.CLASS_BUFFER_UNDERFLOW => CLS_BUFFER_UNDERFLOW_EXCEPTION
+        jolt.vm.var_ns.CLASS_BUFFER_OVERFLOW => CLS_BUFFER_OVERFLOW_EXCEPTION
+        jolt.vm.var_ns.CLASS_READ_ONLY_BUFFER => CLS_READ_ONLY_BUFFER_EXCEPTION
+        jolt.vm.var_ns.CLASS_COMPLETION => CLS_COMPLETION_EXCEPTION
+        jolt.vm.var_ns.CLASS_EXECUTION => CLS_EXECUTION_EXCEPTION
+        jolt.vm.var_ns.CLASS_CANCELLATION => CLS_CANCELLATION_EXCEPTION
+        jolt.vm.var_ns.CLASS_TIMEOUT => CLS_TIMEOUT_EXCEPTION
+        jolt.vm.var_ns.CLASS_BROKEN_BARRIER => CLS_BROKEN_BARRIER_EXCEPTION
+        jolt.vm.var_ns.CLASS_CLASS_NOT_FOUND => CLS_CLASS_NOT_FOUND_EXCEPTION
+        jolt.vm.var_ns.CLASS_PATTERN_SYNTAX => CLS_PATTERN_SYNTAX_EXCEPTION
+        jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE => CLS_ILLEGAL_MONITOR_STATE_EXCEPTION
+        jolt.vm.var_ns.CLASS_ILLEGAL_THREAD_STATE => CLS_ILLEGAL_THREAD_STATE_EXCEPTION
+        jolt.vm.var_ns.CLASS_VIRTUAL_MACHINE_ERROR => CLS_VIRTUAL_MACHINE_ERROR
+        jolt.vm.var_ns.CLASS_STACK_OVERFLOW_ERROR => CLS_STACK_OVERFLOW_ERROR
+        jolt.vm.var_ns.CLASS_OUT_OF_MEMORY_ERROR => CLS_OUT_OF_MEMORY_ERROR
+        jolt.vm.var_ns.CLASS_NO_SUCH_METHOD_ERROR => CLS_NO_SUCH_METHOD_ERROR
+        jolt.vm.var_ns.CLASS_NO_SUCH_FIELD_ERROR => CLS_NO_SUCH_FIELD_ERROR
         _ => if vm_cid >= CLS_THROWABLE { vm_cid } else { CLS_RUNTIME_EXCEPTION }
     }
 }
@@ -1510,30 +1676,58 @@ pub fn from_var_ns_throwable_id(vm_cid: u32) -> u32 {
 pub fn to_var_ns_throwable_id(cls_id: u32) -> Option<u32> {
     match cls_id {
         CLS_THROWABLE => .Some(jolt.vm.var_ns.CLASS_THROWABLE)
-        CLS_ERROR => .Some(jolt.vm.var_ns.CLASS_ERROR)
-        CLS_ASSERTION_ERROR => .Some(jolt.vm.var_ns.CLASS_ASSERTION_ERROR)
-        CLS_INTERRUPTED_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_INTERRUPTED)
-        CLS_EXCEPTION | CLS_IO_EXCEPTION | CLS_PARSE_EXCEPTION | CLS_ILLEGAL_ACCESS_EXCEPTION
-            | CLS_SQL_EXCEPTION | CLS_URI_SYNTAX_EXCEPTION | CLS_MALFORMED_URL_EXCEPTION
-            | CLS_FILE_NOT_FOUND_EXCEPTION | CLS_EOF_EXCEPTION | CLS_ZIP_EXCEPTION
-            | CLS_DATA_FORMAT_EXCEPTION | CLS_EXECUTION_EXCEPTION | CLS_TIMEOUT_EXCEPTION
-            | CLS_BROKEN_BARRIER_EXCEPTION | CLS_CLASS_NOT_FOUND_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_EXCEPTION)
-        CLS_RUNTIME_EXCEPTION | CLS_NULL_POINTER_EXCEPTION | CLS_UNSUPPORTED_OPERATION_EXCEPTION
-            | CLS_ARRAY_STORE_EXCEPTION | CLS_NEGATIVE_ARRAY_SIZE_EXCEPTION
-            | CLS_NO_SUCH_ELEMENT_EXCEPTION | CLS_INPUT_MISMATCH_EXCEPTION
-            | CLS_BUFFER_UNDERFLOW_EXCEPTION | CLS_BUFFER_OVERFLOW_EXCEPTION
-            | CLS_READ_ONLY_BUFFER_EXCEPTION | CLS_COMPLETION_EXCEPTION
-            | CLS_ILLEGAL_MONITOR_STATE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION)
-        CLS_ILLEGAL_STATE_EXCEPTION | CLS_CANCELLATION_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_STATE)
-        CLS_ILLEGAL_ARGUMENT_EXCEPTION | CLS_NUMBER_FORMAT_EXCEPTION
-            | CLS_ILLEGAL_FORMAT_EXCEPTION | CLS_FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION
-            | CLS_ILLEGAL_FORMAT_CONVERSION_EXCEPTION | CLS_UNKNOWN_FORMAT_CONVERSION_EXCEPTION
-            | CLS_PATTERN_SYNTAX_EXCEPTION | CLS_ILLEGAL_THREAD_STATE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT)
-        CLS_CLASS_CAST_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_CLASS_CAST)
+        CLS_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_EXCEPTION)
+        CLS_RUNTIME_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION)
+        CLS_ILLEGAL_STATE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_STATE)
+        CLS_ILLEGAL_ARGUMENT_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT)
         CLS_ARITHMETIC_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ARITHMETIC)
-        CLS_INDEX_OUT_OF_BOUNDS_EXCEPTION | CLS_ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION | CLS_STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS)
+        CLS_CLASS_CAST_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_CLASS_CAST)
+        CLS_INDEX_OUT_OF_BOUNDS_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS)
         CLS_ARITY_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ARITY)
         CLS_EXCEPTION_INFO => .Some(jolt.vm.var_ns.CLASS_EXCEPTION_INFO)
+        CLS_ASSERTION_ERROR => .Some(jolt.vm.var_ns.CLASS_ASSERTION_ERROR)
+        CLS_ERROR => .Some(jolt.vm.var_ns.CLASS_ERROR)
+        CLS_INTERRUPTED_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_INTERRUPTED)
+        CLS_NUMBER_FORMAT_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_NUMBER_FORMAT)
+        CLS_NULL_POINTER_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_NULL_POINTER)
+        CLS_ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ARRAY_INDEX_OUT_OF_BOUNDS)
+        CLS_STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_STRING_INDEX_OUT_OF_BOUNDS)
+        CLS_UNSUPPORTED_OPERATION_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION)
+        CLS_ARRAY_STORE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ARRAY_STORE)
+        CLS_ILLEGAL_ACCESS_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_ACCESS)
+        CLS_IO_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_IO)
+        CLS_PARSE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_PARSE)
+        CLS_NEGATIVE_ARRAY_SIZE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_NEGATIVE_ARRAY_SIZE)
+        CLS_NO_SUCH_ELEMENT_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_NO_SUCH_ELEMENT)
+        CLS_INPUT_MISMATCH_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_INPUT_MISMATCH)
+        CLS_ILLEGAL_FORMAT_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_FORMAT)
+        CLS_FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_FORMAT_FLAGS_CONVERSION_MISMATCH)
+        CLS_ILLEGAL_FORMAT_CONVERSION_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_FORMAT_CONVERSION)
+        CLS_UNKNOWN_FORMAT_CONVERSION_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_UNKNOWN_FORMAT_CONVERSION)
+        CLS_SQL_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_SQL)
+        CLS_URI_SYNTAX_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_URI_SYNTAX)
+        CLS_MALFORMED_URL_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_MALFORMED_URL)
+        CLS_FILE_NOT_FOUND_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_FILE_NOT_FOUND)
+        CLS_EOF_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_EOF)
+        CLS_ZIP_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ZIP)
+        CLS_DATA_FORMAT_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_DATA_FORMAT)
+        CLS_BUFFER_UNDERFLOW_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_BUFFER_UNDERFLOW)
+        CLS_BUFFER_OVERFLOW_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_BUFFER_OVERFLOW)
+        CLS_READ_ONLY_BUFFER_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_READ_ONLY_BUFFER)
+        CLS_COMPLETION_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_COMPLETION)
+        CLS_EXECUTION_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_EXECUTION)
+        CLS_CANCELLATION_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_CANCELLATION)
+        CLS_TIMEOUT_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_TIMEOUT)
+        CLS_BROKEN_BARRIER_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_BROKEN_BARRIER)
+        CLS_CLASS_NOT_FOUND_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_CLASS_NOT_FOUND)
+        CLS_PATTERN_SYNTAX_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_PATTERN_SYNTAX)
+        CLS_ILLEGAL_MONITOR_STATE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE)
+        CLS_ILLEGAL_THREAD_STATE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_THREAD_STATE)
+        CLS_VIRTUAL_MACHINE_ERROR => .Some(jolt.vm.var_ns.CLASS_VIRTUAL_MACHINE_ERROR)
+        CLS_STACK_OVERFLOW_ERROR => .Some(jolt.vm.var_ns.CLASS_STACK_OVERFLOW_ERROR)
+        CLS_OUT_OF_MEMORY_ERROR => .Some(jolt.vm.var_ns.CLASS_OUT_OF_MEMORY_ERROR)
+        CLS_NO_SUCH_METHOD_ERROR => .Some(jolt.vm.var_ns.CLASS_NO_SUCH_METHOD_ERROR)
+        CLS_NO_SUCH_FIELD_ERROR => .Some(jolt.vm.var_ns.CLASS_NO_SUCH_FIELD_ERROR)
         _ => .None
     }
 }

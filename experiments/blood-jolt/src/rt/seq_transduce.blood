@@ -200,13 +200,13 @@ priv fn err_val(mut vm: jolt.vm.eval.Vm, class_id: u32, msg: str) -> jolt.vm.val
 // Pure type predicates & collection classification helpers
 // ============================================================================
 
-priv fn is_reduced(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+pub fn is_reduced(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .Reduced(_))
 }
 
-priv fn unreduced_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+pub fn unreduced_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     if !v.is_obj() { return v }
     let u = v.as_obj_id().to_u64()
     if u < heap.objs.len() && heap.objs[u].alive {
@@ -324,7 +324,7 @@ priv fn make_map_entry(mut heap: jolt.vm.heap.Heap, k: jolt.vm.value.JVal, v: jo
     jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: k, val: v })
 }
 
-priv fn record_to_entries(mut heap: jolt.vm.heap.Heap, env: jolt.vm.var_ns.VmEnv, v: jolt.vm.value.JVal) -> Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
+pub fn record_to_entries(mut heap: jolt.vm.heap.Heap, env: jolt.vm.var_ns.VmEnv, v: jolt.vm.value.JVal) -> Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
     let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
     let u = v.as_obj_id().to_u64()
     let (tid, fvals, ext_map) = match heap.objs[u].obj {
@@ -489,6 +489,16 @@ priv fn seq_items_with_jvm(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives
                 let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
                 for p in pairs { out.push(make_map_entry(mut vm.heap, p.0, p.1)) }
                 return move out
+            }
+            if jolt.rt.core_natives.is_deftype_of(vm.heap, v, rt.bean_map_type_id) {
+                let target_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[u].obj {
+                    .DeftypeInstance { fields, .. } => if !fields.is_empty() { .Some(fields[0]) } else { .None }
+                    _ => .None
+                }
+                if target_opt is .Some(target) {
+                    let m = jolt.rt.core_natives.bean_materialize_map(mut vm, mut rt, target)
+                    return jolt.vm.ops.map_entries(mut vm.heap, m)
+                }
             }
             if vm.heap.objs[u].obj is .JvmObj { kind, .. } {
                 if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
@@ -848,6 +858,20 @@ pub fn dispatch_seq_host(
             for p in pairs { out.push(jolt.vm.ops.vec_from_slice(mut vm.heap, [p.0, p.1])) }
             return .Some(.Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, out)))
         }
+        if jolt.rt.core_natives.is_deftype_of(vm.heap, c, rt.bean_map_type_id) {
+            let target_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[c.as_obj_id().to_u64()].obj {
+                .DeftypeInstance { fields, .. } => if !fields.is_empty() { .Some(fields[0]) } else { .None }
+                _ => .None
+            }
+            if target_opt is .Some(target) {
+                let m = jolt.rt.core_natives.bean_materialize_map(mut vm, mut rt, target)
+                let pairs = jolt.vm.ops.map_entries_raw(vm.heap, m)
+                let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
+                for p in pairs { out.push(jolt.vm.ops.vec_from_slice(mut vm.heap, [p.0, p.1])) }
+                return .Some(.Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, out)))
+            }
+            return .Some(.Ok(vm.heap.empty_vec_val))
+        }
         if is_map_val(vm.heap, c) {
             let pairs = jolt.vm.ops.map_entries_raw(vm.heap, c)
             let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
@@ -934,18 +958,65 @@ pub fn dispatch_seq_host(
     }
 
     // --- Collection predicates ---
-    if fn_name == "seqable?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_seqable_val(vm.heap, args[0])))) }
-    if fn_name == "counted?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_counted_val(vm.heap, args[0])))) }
-    if fn_name == "sequential?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_sequential_val(vm.heap, args[0])))) }
-    if fn_name == "coll?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_coll_val(vm.heap, args[0])))) }
-    if fn_name == "vector?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_vector_val(vm.heap, args[0])))) }
+    if fn_name == "seqable?" {
+        let ok = !args.is_empty() && (is_seqable_val(vm.heap, args[0])
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.Seqable")
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.ISeq")
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IndexedSeq")
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IPersistentMap")
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IPersistentVector"))
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if fn_name == "counted?" {
+        let ok = !args.is_empty() && (is_counted_val(vm.heap, args[0])
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.Counted"))
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if fn_name == "sequential?" {
+        let ok = !args.is_empty() && (is_sequential_val(vm.heap, args[0])
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.Sequential"))
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if fn_name == "coll?" {
+        let ok = !args.is_empty() && (is_coll_val(vm.heap, args[0])
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IPersistentCollection")
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.ISeq")
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IndexedSeq")
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IPersistentMap")
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IPersistentVector"))
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if fn_name == "vector?" {
+        let ok = !args.is_empty() && (is_vector_val(vm.heap, args[0])
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IPersistentVector"))
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
     if fn_name == "list?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_list_val(vm.heap, args[0])))) }
-    if fn_name == "map?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_map_val(vm.heap, args[0])))) }
+    if fn_name == "map?" {
+        let ok = !args.is_empty() && (is_map_val(vm.heap, args[0])
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IPersistentMap"))
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
     if fn_name == "set?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_set_val(vm.heap, args[0])))) }
-    if fn_name == "seq?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_seq_val(vm.heap, args[0])))) }
+    if fn_name == "seq?" {
+        let ok = !args.is_empty() && (is_seq_val(vm.heap, args[0])
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.ISeq")
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IndexedSeq"))
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
     if fn_name == "record?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_record_val(vm.heap, args[0])))) }
-    if fn_name == "associative?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_associative_val(vm.heap, args[0])))) }
-    if fn_name == "indexed?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_indexed_val(vm.heap, args[0])))) }
+    if fn_name == "associative?" {
+        let ok = !args.is_empty() && (is_associative_val(vm.heap, args[0])
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.Associative")
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IPersistentMap")
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IPersistentVector"))
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if fn_name == "indexed?" {
+        let ok = !args.is_empty() && (is_indexed_val(vm.heap, args[0])
+            || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.Indexed"))
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
+    }
     if fn_name == "reversible?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_reversible_val(vm.heap, args[0])))) }
     if fn_name == "reduced?" { return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_reduced(vm.heap, args[0])))) }
 
@@ -1042,6 +1113,27 @@ pub fn dispatch_seq_host(
                 }
                 continue
             }
+            if jolt.rt.core_natives.is_deftype_of(vm.heap, acc, rt.bean_map_type_id) {
+                let target_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[acc.as_obj_id().to_u64()].obj {
+                    .DeftypeInstance { fields, .. } => if !fields.is_empty() { .Some(fields[0]) } else { .None }
+                    _ => .None
+                }
+                if target_opt is .Some(target) {
+                    let m = jolt.rt.core_natives.bean_materialize_map(mut vm, mut rt, target)
+                    match jolt.vm.ops.coll_conj(mut vm.heap, m, item) {
+                        .Ok(nv) => { acc = nv; continue }
+                        .Err(msg) => return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg)))
+                    }
+                }
+            }
+            if acc.is_obj() && (vm.heap.objs[acc.as_obj_id().to_u64()].obj is .DeftypeInstance { type_id, .. }) {
+                if jolt.rt.core_natives.lookup_type_iface_method(vm, type_id, "cons") is .Some(cfn) {
+                    match jolt.rt.core_natives.call_with_host(mut vm, mut rt, cfn, [acc, item]) {
+                        .Ok(nv) => { acc = nv; continue }
+                        .Err(e) => return .Some(.Err(e))
+                    }
+                }
+            }
             match jolt.vm.ops.coll_conj(mut vm.heap, acc, item) {
                 .Ok(nv) => acc = nv
                 .Err(m) => {
@@ -1072,6 +1164,22 @@ pub fn dispatch_seq_host(
                 if jolt.vm.ops.equiv(vm.heap, p.0, args[1]) { return .Some(.Ok(p.1)) }
             }
             return .Some(.Ok(nf))
+        }
+        if jolt.rt.core_natives.is_deftype_of(vm.heap, c, rt.bean_map_type_id) {
+            let target_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[c.as_obj_id().to_u64()].obj {
+                .DeftypeInstance { fields, .. } => if !fields.is_empty() { .Some(fields[0]) } else { .None }
+                _ => .None
+            }
+            if target_opt is .Some(target) {
+                return .Some(.Ok(jolt.rt.core_natives.bean_get_prop(mut vm, mut rt, target, args[1], nf)))
+            }
+            return .Some(.Ok(nf))
+        }
+        if c.is_obj() && (vm.heap.objs[c.as_obj_id().to_u64()].obj is .DeftypeInstance { type_id, .. }) {
+            if jolt.rt.core_natives.lookup_type_iface_method(vm, type_id, "valAt") is .Some(vfn) {
+                let vargs: Vec<jolt.vm.value.JVal> = if args.len() == 3 { [c, args[1], nf] } else { [c, args[1]] }
+                return .Some(jolt.rt.core_natives.call_with_host(mut vm, mut rt, vfn, vargs))
+            }
         }
         return .Some(.Ok(jolt.vm.ops.coll_get(vm.heap, c, args[1], nf)))
     }
@@ -1111,6 +1219,23 @@ pub fn dispatch_seq_host(
             }
             return .Some(.Ok(b_false))
         }
+        if jolt.rt.core_natives.is_deftype_of(vm.heap, c, rt.bean_map_type_id) {
+            let target_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[c.as_obj_id().to_u64()].obj {
+                .DeftypeInstance { fields, .. } => if !fields.is_empty() { .Some(fields[0]) } else { .None }
+                _ => .None
+            }
+            if target_opt is .Some(target) {
+                let nf = jolt.vm.value.JVal.not_found()
+                let v = jolt.rt.core_natives.bean_get_prop(mut vm, mut rt, target, k, nf)
+                return .Some(.Ok(jolt.vm.value.JVal.bool_val(v.word != nf.word)))
+            }
+            return .Some(.Ok(b_false))
+        }
+        if c.is_obj() && (vm.heap.objs[c.as_obj_id().to_u64()].obj is .DeftypeInstance { type_id, .. }) {
+            if jolt.rt.core_natives.lookup_type_iface_method(vm, type_id, "containsKey") is .Some(cfn) {
+                return .Some(jolt.rt.core_natives.call_with_host(mut vm, mut rt, cfn, [c, k]))
+            }
+        }
         if is_map_val(vm.heap, c) { return .Some(.Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.map_contains(vm.heap, c, k)))) }
         if is_set_val(vm.heap, c) { return .Some(.Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.set_contains(vm.heap, c, k)))) }
         if is_vector_val(vm.heap, c) || c.is_string() {
@@ -1132,6 +1257,23 @@ pub fn dispatch_seq_host(
                 if jolt.vm.ops.equiv(vm.heap, p.0, k) { return .Some(.Ok(make_map_entry(mut vm.heap, p.0, p.1))) }
             }
             return .Some(.Ok(nil_v))
+        }
+        if jolt.rt.core_natives.is_deftype_of(vm.heap, c, rt.bean_map_type_id) {
+            let target_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[c.as_obj_id().to_u64()].obj {
+                .DeftypeInstance { fields, .. } => if !fields.is_empty() { .Some(fields[0]) } else { .None }
+                _ => .None
+            }
+            if target_opt is .Some(target) {
+                let nf = jolt.vm.value.JVal.not_found()
+                let v = jolt.rt.core_natives.bean_get_prop(mut vm, mut rt, target, k, nf)
+                if v.word != nf.word { return .Some(.Ok(make_map_entry(mut vm.heap, k, v))) }
+            }
+            return .Some(.Ok(nil_v))
+        }
+        if c.is_obj() && (vm.heap.objs[c.as_obj_id().to_u64()].obj is .DeftypeInstance { type_id, .. }) {
+            if jolt.rt.core_natives.lookup_type_iface_method(vm, type_id, "entryAt") is .Some(efn) {
+                return .Some(jolt.rt.core_natives.call_with_host(mut vm, mut rt, efn, [c, k]))
+            }
         }
         if is_map_val(vm.heap, c) {
             let pairs = jolt.vm.ops.map_entries_raw(vm.heap, c)
@@ -1285,6 +1427,27 @@ pub fn dispatch_seq_host(
                             type_id: tid, fields: move fvals, ext_map: next_ext, meta
                         })
                     }
+                }
+            } else if jolt.rt.core_natives.is_deftype_of(vm.heap, acc, rt.bean_map_type_id) {
+                let target_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[acc.as_obj_id().to_u64()].obj {
+                    .DeftypeInstance { fields, .. } => if !fields.is_empty() { .Some(fields[0]) } else { .None }
+                    _ => .None
+                }
+                if target_opt is .Some(target) {
+                    let m = jolt.rt.core_natives.bean_materialize_map(mut vm, mut rt, target)
+                    match jolt.vm.ops.map_assoc(mut vm.heap, m, k, v) {
+                        .Ok(nv) => acc = nv
+                        .Err(msg) => return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg)))
+                    }
+                }
+            } else if acc.is_obj() && (vm.heap.objs[acc.as_obj_id().to_u64()].obj is .DeftypeInstance { type_id, .. }) {
+                if jolt.rt.core_natives.lookup_type_iface_method(vm, type_id, "assoc") is .Some(afn) {
+                    match jolt.rt.core_natives.call_with_host(mut vm, mut rt, afn, [acc, k, v]) {
+                        .Ok(nv) => acc = nv
+                        .Err(e) => return .Some(.Err(e))
+                    }
+                } else {
+                    return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "assoc not supported on deftype")))
                 }
             } else {
                 match jolt.vm.ops.coll_assoc(mut vm.heap, acc, k, v) {
@@ -1691,7 +1854,8 @@ pub fn dispatch_seq_host(
     }
     if fn_name == "chunk-buffer" {
         if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chunk-buffer expects capacity"))) }
-        let items_cell = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: vm.heap.empty_vec_val })
+        let tv = jolt.vm.ops.vec_transient(mut vm.heap, vm.heap.empty_vec_val)
+        let items_cell = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: tv })
         let cb = jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
             type_id: rt.chunk_buf_type_id
             fields: [items_cell, args[0]]
@@ -1715,9 +1879,9 @@ pub fn dispatch_seq_host(
                     let cu = cid.to_u64()
                     let cur_v = match vm.heap.objs[cu].obj {
                         .MutCell { val } => val
-                        _ => vm.heap.empty_vec_val
+                        _ => jolt.vm.ops.vec_transient(mut vm.heap, vm.heap.empty_vec_val)
                     }
-                    let next_v = jolt.vm.ops.vec_conj(mut vm.heap, cur_v, args[1]).ok() ?? cur_v
+                    let next_v = jolt.vm.ops.tvec_conj(mut vm.heap, cur_v, args[1]).ok() ?? cur_v
                     vm.heap.objs[cu].obj = .MutCell { val: next_v }
                     return .Some(.Ok(nil_v))
                 }
@@ -1742,10 +1906,12 @@ pub fn dispatch_seq_host(
                     let cu = cid.to_u64()
                     let cur_v = match vm.heap.objs[cu].obj {
                         .MutCell { val } => val
-                        _ => vm.heap.empty_vec_val
+                        _ => jolt.vm.ops.vec_transient(mut vm.heap, vm.heap.empty_vec_val)
                     }
-                    vm.heap.objs[cu].obj = .MutCell { val: vm.heap.empty_vec_val }
-                    return .Some(.Ok(cur_v))
+                    let out_v = jolt.vm.ops.tvec_persistent(mut vm.heap, cur_v).ok() ?? vm.heap.empty_vec_val
+                    let fresh_tv = jolt.vm.ops.vec_transient(mut vm.heap, vm.heap.empty_vec_val)
+                    vm.heap.objs[cu].obj = .MutCell { val: fresh_tv }
+                    return .Some(.Ok(out_v))
                 }
             }
         }
@@ -1881,13 +2047,45 @@ pub fn dispatch_seq_host(
     }
     if fn_name == "proto-coll-reduce-fn" {
         if args.is_empty() { return .Some(.Ok(nil_v)) }
-        let m = jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.core.protocols", "CollReduce", "coll-reduce", args[0])
-        return .Some(.Ok(m ?? nil_v))
+        let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, args[0])
+        if tid != jolt.vm.value.NO_ID {
+            if jolt.rt.core_natives.lookup_type_iface_method(vm, tid, "reduce") is .Some(rm) {
+                return .Some(.Ok(rm))
+            }
+        }
+        if jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.core.protocols", "CollReduce", "coll-reduce", args[0]) is .Some(mfn) {
+            let is_def = mfn.is_host_fn()
+                && mfn.as_host_fn_id().to_u64() < vm.host_fns.len()
+                && vm.host_fns[mfn.as_host_fn_id().to_u64()].name == "__se/default-coll-reduce"
+            if !is_def {
+                return .Some(.Ok(mfn))
+            }
+        }
+        return .Some(.Ok(nil_v))
     }
     if fn_name == "proto-kv-reduce-fn" {
         if args.is_empty() { return .Some(.Ok(nil_v)) }
-        let m = jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.core.protocols", "IKVReduce", "kv-reduce", args[0])
-        return .Some(.Ok(m ?? nil_v))
+        if jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.core.protocols", "IKVReduce", "kv-reduce", args[0]) is .Some(mfn) {
+            let is_def = mfn.is_host_fn()
+                && mfn.as_host_fn_id().to_u64() < vm.host_fns.len()
+                && vm.host_fns[mfn.as_host_fn_id().to_u64()].name == "__se/default-kv-reduce"
+            if !is_def {
+                return .Some(.Ok(mfn))
+            }
+        }
+        if is_record_val(vm.heap, args[0]) {
+            if jolt.rt.core_natives.lookup_proto_method_for_rt(vm, rt, "clojure.core.protocols", "CollReduce", "coll-reduce", args[0]) is .Some(crm) {
+                let is_def_cr = crm.is_host_fn()
+                    && crm.as_host_fn_id().to_u64() < vm.host_fns.len()
+                    && vm.host_fns[crm.as_host_fn_id().to_u64()].name == "__se/default-coll-reduce"
+                if !is_def_cr {
+                    if jolt.vm.var_ns.find_var(vm.env, "clojure.core.protocols", "kv-reduce") is .Some(kv_vid) {
+                        return .Some(.Ok(vm.env.vars[kv_vid.to_u64()].root))
+                    }
+                }
+            }
+        }
+        return .Some(.Ok(nil_v))
     }
     .None
 }
@@ -2039,7 +2237,7 @@ priv fn build_seq_prim_protos(mut vm: jolt.vm.eval.Vm, h_seq_step: u32, h_lazy_e
     let seq_pid = pb_seq.finish(mut vm)
     let seq_vid = bind_var(mut vm, "clojure.core", "seq", make_proto_closure(mut vm, seq_pid))
 
-    // first(x): zero-alloc lazy unwrap + classify + OP_FIRST
+    // first(x): zero-alloc lazy unwrap + classify + OP_FIRST (cls==8 runs OP_SEQ first for Seqable deftypes)
     let pb_first = ProtoBuilder.new("first", "clojure.core", 8u16)
     pb_first.add_arity(1u16, false)
     let _ = emit_realize_head_to_cls(mut pb_first, 0u8, 1u8, h_lazy_unwrap, h_lazy_thunk, h_lazy_commit, h_seq_classify)
@@ -2049,6 +2247,14 @@ priv fn build_seq_prim_protos(mut vm: jolt.vm.eval.Vm, h_seq_step: u32, h_lazy_e
     pb_first.emit_load_fixnum(2u8, 7i16)
     pb_first.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3u8, 1u8, 2u8)
     let jf_ext = pb_first.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3u8)
+    pb_first.emit_load_fixnum(2u8, 8i16)
+    pb_first.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3u8, 1u8, 2u8)
+    let jf_dt = pb_first.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3u8)
+    pb_first.emit_abc(jolt.vm.bytecode.OP_FIRST, 0u8, 0u8, 0u8)
+    pb_first.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_first.patch_jump(jf_dt, pb_first.pc())
+    pb_first.emit_abc(jolt.vm.bytecode.OP_SEQ, 0u8, 0u8, 0u8)
+    let jf_dt_nil = pb_first.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
     pb_first.emit_abc(jolt.vm.bytecode.OP_FIRST, 0u8, 0u8, 0u8)
     pb_first.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     pb_first.patch_jump(jf_ext, pb_first.pc())
@@ -2059,13 +2265,14 @@ priv fn build_seq_prim_protos(mut vm: jolt.vm.eval.Vm, h_seq_step: u32, h_lazy_e
     pb_first.emit_abc(jolt.vm.bytecode.OP_NTH, 0u8, 1u8, 3u8)
     pb_first.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     pb_first.patch_jump(jf_empty, pb_first.pc())
+    pb_first.patch_jump(jf_dt_nil, pb_first.pc())
     pb_first.patch_jump(jf_e2, pb_first.pc())
     pb_first.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
     pb_first.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     let first_pid = pb_first.finish(mut vm)
     let first_vid = bind_var(mut vm, "clojure.core", "first", make_proto_closure(mut vm, first_pid))
 
-    // rest(x): zero-alloc lazy unwrap + classify + OP_REST
+    // rest(x): zero-alloc lazy unwrap + classify + OP_REST (cls==8 runs OP_SEQ first)
     let pb_rest = ProtoBuilder.new("rest", "clojure.core", 8u16)
     pb_rest.add_arity(1u16, false)
     let _ = emit_realize_head_to_cls(mut pb_rest, 0u8, 1u8, h_lazy_unwrap, h_lazy_thunk, h_lazy_commit, h_seq_classify)
@@ -2075,8 +2282,17 @@ priv fn build_seq_prim_protos(mut vm: jolt.vm.eval.Vm, h_seq_step: u32, h_lazy_e
     pb_rest.emit_load_fixnum(2u8, 7i16)
     pb_rest.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3u8, 1u8, 2u8)
     let jr_ext = pb_rest.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3u8)
+    pb_rest.emit_load_fixnum(2u8, 8i16)
+    pb_rest.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3u8, 1u8, 2u8)
+    let jr_dt = pb_rest.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3u8)
     pb_rest.emit_abc(jolt.vm.bytecode.OP_REST, 0u8, 0u8, 0u8)
     let jr_n1 = pb_rest.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_rest.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_rest.patch_jump(jr_dt, pb_rest.pc())
+    pb_rest.emit_abc(jolt.vm.bytecode.OP_SEQ, 0u8, 0u8, 0u8)
+    let jr_dt_nil = pb_rest.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_rest.emit_abc(jolt.vm.bytecode.OP_REST, 0u8, 0u8, 0u8)
+    let jr_dt_n2 = pb_rest.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
     pb_rest.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     pb_rest.patch_jump(jr_ext, pb_rest.pc())
     pb_rest.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
@@ -2087,6 +2303,8 @@ priv fn build_seq_prim_protos(mut vm: jolt.vm.eval.Vm, h_seq_step: u32, h_lazy_e
     let jr_n2 = pb_rest.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
     pb_rest.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     pb_rest.patch_jump(jr_empty, pb_rest.pc())
+    pb_rest.patch_jump(jr_dt_nil, pb_rest.pc())
+    pb_rest.patch_jump(jr_dt_n2, pb_rest.pc())
     pb_rest.patch_jump(jr_n1, pb_rest.pc())
     pb_rest.patch_jump(jr_e2, pb_rest.pc())
     pb_rest.patch_jump(jr_n2, pb_rest.pc())
@@ -2095,7 +2313,7 @@ priv fn build_seq_prim_protos(mut vm: jolt.vm.eval.Vm, h_seq_step: u32, h_lazy_e
     let rest_pid = pb_rest.finish(mut vm)
     let rest_vid = bind_var(mut vm, "clojure.core", "rest", make_proto_closure(mut vm, rest_pid))
 
-    // next(x): inline rest(x) + seq(r) with zero extra calls
+    // next(x): inline rest(x) + seq(r) with zero extra calls (cls==8 calls OP_SEQ then OP_NEXT)
     let pb_next = ProtoBuilder.new("next", "clojure.core", 8u16)
     pb_next.add_arity(1u16, false)
     let _ = emit_realize_head_to_cls(mut pb_next, 0u8, 1u8, h_lazy_unwrap, h_lazy_thunk, h_lazy_commit, h_seq_classify)
@@ -2105,8 +2323,16 @@ priv fn build_seq_prim_protos(mut vm: jolt.vm.eval.Vm, h_seq_step: u32, h_lazy_e
     pb_next.emit_load_fixnum(2u8, 7i16)
     pb_next.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3u8, 1u8, 2u8)
     let jn_ext = pb_next.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3u8)
+    pb_next.emit_load_fixnum(2u8, 8i16)
+    pb_next.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3u8, 1u8, 2u8)
+    let jn_dt = pb_next.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3u8)
     pb_next.emit_abc(jolt.vm.bytecode.OP_REST, 0u8, 0u8, 0u8)
     let jn_got_r = pb_next.emit_jump(jolt.vm.bytecode.OP_JUMP, 0u8)
+    pb_next.patch_jump(jn_dt, pb_next.pc())
+    pb_next.emit_abc(jolt.vm.bytecode.OP_SEQ, 0u8, 0u8, 0u8)
+    let jn_dt_nil = pb_next.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_next.emit_abc(jolt.vm.bytecode.OP_NEXT, 0u8, 0u8, 0u8)
+    pb_next.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     pb_next.patch_jump(jn_ext, pb_next.pc())
     pb_next.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
     pb_next.emit_call_host(1u16, h_seq_step, 1u8)
@@ -2129,6 +2355,7 @@ priv fn build_seq_prim_protos(mut vm: jolt.vm.eval.Vm, h_seq_step: u32, h_lazy_e
     let jn_e4 = pb_next.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
     pb_next.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     pb_next.patch_jump(jn_empty, pb_next.pc())
+    pb_next.patch_jump(jn_dt_nil, pb_next.pc())
     pb_next.patch_jump(jn_e2, pb_next.pc())
     pb_next.patch_jump(jn_e3, pb_next.pc())
     pb_next.patch_jump(jn_e4, pb_next.pc())
@@ -2496,10 +2723,14 @@ priv fn build_reduce_and_transduce(
     pb_red.patch_jump(jr2_rdone, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     pb_red.patch_jump(jr2_not2, pb_red.pc())
-    // cls == 7 -> check eduction, then CollReduce protocol, else fallback to seq/first/next
+    // cls == 7 or 8 -> check eduction, then CollReduce/IReduceInit protocol, else fallback to seq/first/next
     pb_red.emit_load_fixnum(4u8, 7i16)
     pb_red.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5u8, 3u8, 4u8)
+    let jr2_is7 = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 5u8)
+    pb_red.emit_load_fixnum(4u8, 8i16)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5u8, 3u8, 4u8)
     let jr2_not7 = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
+    pb_red.patch_jump(jr2_is7, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
     pb_red.emit_call_host(3u16, h_is_eduction, 1u8)
     let jr2_not_ed = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
@@ -2636,10 +2867,14 @@ priv fn build_reduce_and_transduce(
     pb_red.patch_jump(jr3_rdone, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     pb_red.patch_jump(jr3_not2, pb_red.pc())
-    // cls == 7 -> eduction check + CollReduce protocol + seq/first/next fallback
+    // cls == 7 or 8 -> eduction check + CollReduce/IReduceInit protocol + seq/first/next fallback
     pb_red.emit_load_fixnum(4u8, 7i16)
     pb_red.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5u8, 3u8, 4u8)
+    let jr3_is7 = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 5u8)
+    pb_red.emit_load_fixnum(4u8, 8i16)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5u8, 3u8, 4u8)
     let jr3_not7 = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
+    pb_red.patch_jump(jr3_is7, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
     pb_red.emit_call_host(3u16, h_is_eduction, 1u8)
     let jr3_not_ed = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
@@ -7432,6 +7667,93 @@ priv fn build_extra_staples(
     pb_its.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     jolt.vm.var_ns.set_var_root(mut vm.env, itseq_vid, make_proto_closure(mut vm, pb_its.finish(mut vm)))
 
+    // zipmap(keys, vals): lazy step-by-step iteration stopping when either ends (handles infinite seqs!)
+    let assoc_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "assoc") ?? 0u32
+    let pb_zm = ProtoBuilder.new("zipmap", "clojure.core", 10u16)
+    pb_zm.add_arity(2u16, false) // r0=ks, r1=vs, r2=acc
+    pb_zm.emit_load_const(2u8, vm.heap.empty_map_val)
+    pb_zm.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, seq_vid.to_u16())
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 3u8, 1u8)
+    pb_zm.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, seq_vid.to_u16())
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 3u8, 1u8)
+    let jzm_lp = pb_zm.pc()
+    let jzm_dk = pb_zm.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    let jzm_dv = pb_zm.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    pb_zm.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, first_vid.to_u16())
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 3u8, 1u8) // k
+    pb_zm.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, first_vid.to_u16())
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 3u8, 1u8) // v
+    pb_zm.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, assoc_vid.to_u16())
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 3u8, 3u8) // acc = assoc(acc, k, v)
+    pb_zm.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, next_vid.to_u16())
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 3u8, 1u8)
+    pb_zm.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, next_vid.to_u16())
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 3u8, 1u8)
+    pb_zm.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jzm_lp)
+    pb_zm.patch_jump(jzm_dk, pb_zm.pc())
+    pb_zm.patch_jump(jzm_dv, pb_zm.pc())
+    pb_zm.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    let _ = bind_var(mut vm, "clojure.core", "zipmap", make_proto_closure(mut vm, pb_zm.finish(mut vm)))
+
+    // tree-seq(branch?, children, root): lazy depth-first traversal
+    let mapcat_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "mapcat") ?? 0u32
+    let ts_walk_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__st", "tree-seq-walk")
+    // tree-seq-walk-lz closure: upvals = [branch?, children, node]
+    let pb_tsl = ProtoBuilder.new("tree-seq-lazy", "clojure.core", 10u16)
+    pb_tsl.add_upval(true, 0u16)
+    pb_tsl.add_upval(true, 1u16)
+    pb_tsl.add_upval(true, 2u16)
+    pb_tsl.add_arity(0u16, false)
+    pb_tsl.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16) // branch?
+    pb_tsl.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16) // children
+    pb_tsl.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 2u16) // node
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8) // r3 = branch?(node)
+    let jts_leaf = pb_tsl.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
+    // build partial walk fn capturing (branch?, children) via tree-seq-child-fn
+    let pb_tsc = ProtoBuilder.new("tree-seq-child", "clojure.core", 6u16)
+    pb_tsc.add_upval(true, 0u16) // branch?
+    pb_tsc.add_upval(true, 1u16) // children
+    pb_tsc.add_arity(1u16, false) // r0 = child
+    pb_tsc.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, ts_walk_vid.to_u16())
+    pb_tsc.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_tsc.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 1u16)
+    pb_tsc.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_tsc.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 3u8)
+    let tsc_pid = pb_tsc.finish(mut vm)
+    pb_tsl.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, tsc_pid.to_u16()) // captures r0=branch?, r1=children
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 5u8, 1u8) // r5 = children(node)
+    pb_tsl.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, mapcat_vid.to_u16())
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 3u8, 2u8) // r4 = mapcat(child_fn, children(node))
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_MOVE, 1u8, 2u8, 0u8)
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 4u8, 0u8)
+    pb_tsl.emit_call_host(0u16, h_make_cons, 2u8)
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_tsl.patch_jump(jts_leaf, pb_tsl.pc())
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_MOVE, 1u8, 2u8, 0u8)
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 2u8, 0u8, 0u8)
+    pb_tsl.emit_call_host(0u16, h_make_cons, 2u8)
+    pb_tsl.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let tsl_pid = pb_tsl.finish(mut vm)
+    let pb_ts = ProtoBuilder.new("tree-seq", "clojure.core", 6u16)
+    pb_ts.add_arity(3u16, false) // r0=branch?, r1=children, r2=root
+    pb_ts.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, tsl_pid.to_u16())
+    pb_ts.emit_call_host(3u16, h_make_lazy, 1u8)
+    pb_ts.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    let ts_cl = make_proto_closure(mut vm, pb_ts.finish(mut vm))
+    jolt.vm.var_ns.set_var_root(mut vm.env, ts_walk_vid, ts_cl)
+    let _ = bind_var(mut vm, "clojure.core", "tree-seq", ts_cl)
+
     let _ = vec_vid
 }
 
@@ -7503,7 +7825,6 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
     let _ = bind_st(mut vm, "disj")
     let _ = bind_st(mut vm, "select-keys")
     let _ = bind_st(mut vm, "merge")
-    let _ = bind_st(mut vm, "zipmap")
     let _ = bind_st(mut vm, "rseq")
     let _ = bind_st(mut vm, "subvec")
     let _ = bind_st(mut vm, "list")
