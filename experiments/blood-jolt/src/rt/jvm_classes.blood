@@ -118,6 +118,179 @@ pub const CLS_BOOL_ARRAY: u32 = 98
 pub const CLS_OBJECT_ARRAY: u32 = 99
 pub const CLS_STRING_ARRAY: u32 = 100
 
+// Primitive pseudo-classes & java.lang.* extensions
+pub const CLS_PRIM_LONG: u32 = 101
+pub const CLS_PRIM_INT: u32 = 102
+pub const CLS_PRIM_SHORT: u32 = 103
+pub const CLS_PRIM_BYTE: u32 = 104
+pub const CLS_PRIM_DOUBLE: u32 = 105
+pub const CLS_PRIM_FLOAT: u32 = 106
+pub const CLS_PRIM_CHAR: u32 = 107
+pub const CLS_PRIM_BOOLEAN: u32 = 108
+pub const CLS_PRIM_VOID: u32 = 109
+pub const CLS_VOID: u32 = 110
+pub const CLS_RUNNABLE: u32 = 111
+pub const CLS_AUTO_CLOSEABLE: u32 = 112
+pub const CLS_APPENDABLE: u32 = 113
+pub const CLS_STRICT_MATH: u32 = 114
+pub const CLS_RUNTIME: u32 = 115
+pub const CLS_STACK_TRACE_ELEMENT: u32 = 116
+pub const CLS_STACK_TRACE_ELEMENT_ARRAY: u32 = 117
+pub const CLS_THROWABLE_ARRAY: u32 = 118
+pub const CLS_THREAD_BUILDER_VIRTUAL: u32 = 119
+
+// Additional exception / error hierarchy
+pub const CLS_ARITY_EXCEPTION: u32 = 120
+pub const CLS_INTERRUPTED_EXCEPTION: u32 = 121
+pub const CLS_NEGATIVE_ARRAY_SIZE_EXCEPTION: u32 = 122
+pub const CLS_NO_SUCH_ELEMENT_EXCEPTION: u32 = 123
+pub const CLS_INPUT_MISMATCH_EXCEPTION: u32 = 124
+pub const CLS_ILLEGAL_FORMAT_EXCEPTION: u32 = 125
+pub const CLS_FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION: u32 = 126
+pub const CLS_ILLEGAL_FORMAT_CONVERSION_EXCEPTION: u32 = 127
+pub const CLS_UNKNOWN_FORMAT_CONVERSION_EXCEPTION: u32 = 128
+pub const CLS_SQL_EXCEPTION: u32 = 129
+pub const CLS_URI_SYNTAX_EXCEPTION: u32 = 130
+pub const CLS_MALFORMED_URL_EXCEPTION: u32 = 131
+pub const CLS_FILE_NOT_FOUND_EXCEPTION: u32 = 132
+pub const CLS_EOF_EXCEPTION: u32 = 133
+pub const CLS_ZIP_EXCEPTION: u32 = 134
+pub const CLS_DATA_FORMAT_EXCEPTION: u32 = 135
+pub const CLS_BUFFER_UNDERFLOW_EXCEPTION: u32 = 136
+pub const CLS_BUFFER_OVERFLOW_EXCEPTION: u32 = 137
+pub const CLS_READ_ONLY_BUFFER_EXCEPTION: u32 = 138
+pub const CLS_COMPLETION_EXCEPTION: u32 = 139
+pub const CLS_EXECUTION_EXCEPTION: u32 = 140
+pub const CLS_CANCELLATION_EXCEPTION: u32 = 141
+pub const CLS_TIMEOUT_EXCEPTION: u32 = 142
+pub const CLS_BROKEN_BARRIER_EXCEPTION: u32 = 143
+pub const CLS_CLASS_NOT_FOUND_EXCEPTION: u32 = 144
+pub const CLS_PATTERN_SYNTAX_EXCEPTION: u32 = 145
+pub const CLS_ILLEGAL_MONITOR_STATE_EXCEPTION: u32 = 146
+pub const CLS_ILLEGAL_THREAD_STATE_EXCEPTION: u32 = 147
+
+// Additional clojure.lang.* interfaces & classes
+pub const CLS_ILOOKUP: u32 = 148
+pub const CLS_IEXCEPTION_INFO: u32 = 149
+pub const CLS_SEQUENTIAL: u32 = 150
+pub const CLS_SEQABLE: u32 = 151
+pub const CLS_COUNTED: u32 = 152
+pub const CLS_IPERSISTENT_COLLECTION: u32 = 153
+pub const CLS_ASSOCIATIVE: u32 = 154
+pub const CLS_IPERSISTENT_STACK: u32 = 155
+pub const CLS_IPERSISTENT_LIST: u32 = 156
+pub const CLS_INDEXED: u32 = 157
+pub const CLS_INDEXED_SEQ: u32 = 158
+pub const CLS_REVERSIBLE: u32 = 159
+pub const CLS_IREDUCE: u32 = 160
+pub const CLS_IMETA: u32 = 161
+pub const CLS_IOBJ: u32 = 162
+pub const CLS_IREFERENCE: u32 = 163
+pub const CLS_IHASHEQ: u32 = 164
+pub const CLS_IPENDING: u32 = 165
+pub const CLS_IBLOCKING_DEREF: u32 = 166
+pub const CLS_FN: u32 = 167
+pub const CLS_APERSISTENT_MAP: u32 = 168
+pub const CLS_PERSISTENT_ARRAY_MAP: u32 = 169
+pub const CLS_PERSISTENT_TREE_MAP: u32 = 170
+pub const CLS_PERSISTENT_TREE_SET: u32 = 171
+pub const CLS_PERSISTENT_QUEUE: u32 = 172
+pub const CLS_LAZY_SEQ: u32 = 173
+pub const CLS_MAP_ENTRY: u32 = 174
+pub const CLS_NAMESPACE: u32 = 175
+pub const CLS_RT: u32 = 176
+pub const CLS_MURMUR3: u32 = 177
+pub const CLS_UTIL: u32 = 178
+
+// IO, NIO, Zip & Net
+pub const CLS_SERIALIZABLE: u32 = 179
+pub const CLS_CLOSEABLE: u32 = 180
+pub const CLS_FLUSHABLE: u32 = 181
+pub const CLS_INPUT_STREAM: u32 = 182
+pub const CLS_OUTPUT_STREAM: u32 = 183
+pub const CLS_FILTER_INPUT_STREAM: u32 = 184
+pub const CLS_FILTER_OUTPUT_STREAM: u32 = 185
+pub const CLS_BYTE_ARRAY_INPUT_STREAM: u32 = 186
+pub const CLS_BYTE_ARRAY_OUTPUT_STREAM: u32 = 187
+pub const CLS_FILE_INPUT_STREAM: u32 = 188
+pub const CLS_FILE_OUTPUT_STREAM: u32 = 189
+pub const CLS_STRING_READER: u32 = 190
+pub const CLS_PRINT_STREAM: u32 = 191
+pub const CLS_BUFFER: u32 = 192
+pub const CLS_INT_BUFFER: u32 = 193
+pub const CLS_SHORT_BUFFER: u32 = 194
+pub const CLS_LONG_BUFFER: u32 = 195
+pub const CLS_DOUBLE_BUFFER: u32 = 196
+pub const CLS_CHAR_BUFFER: u32 = 197
+pub const CLS_CHARSET: u32 = 198
+pub const CLS_STANDARD_CHARSETS: u32 = 199
+pub const CLS_FILES: u32 = 200
+pub const CLS_PATHS: u32 = 201
+pub const CLS_FILE_SYSTEMS: u32 = 202
+pub const CLS_FILE_SYSTEM: u32 = 203
+pub const CLS_FILE_ATTRIBUTE: u32 = 204
+pub const CLS_CHECKSUM: u32 = 205
+pub const CLS_DEFLATER: u32 = 206
+pub const CLS_INFLATER: u32 = 207
+pub const CLS_INFLATER_INPUT_STREAM: u32 = 208
+pub const CLS_GZIP_INPUT_STREAM: u32 = 209
+pub const CLS_GZIP_OUTPUT_STREAM: u32 = 210
+pub const CLS_URI: u32 = 211
+pub const CLS_URL: u32 = 212
+
+// Util, Regex, Concurrency & Management
+pub const CLS_COMPARATOR: u32 = 213
+pub const CLS_ITERATOR: u32 = 214
+pub const CLS_QUEUE: u32 = 215
+pub const CLS_DEQUE: u32 = 216
+pub const CLS_SORTED_MAP: u32 = 217
+pub const CLS_NAVIGABLE_MAP: u32 = 218
+pub const CLS_SORTED_SET: u32 = 219
+pub const CLS_NAVIGABLE_SET: u32 = 220
+pub const CLS_TIME_ZONE: u32 = 221
+pub const CLS_ARRAYS: u32 = 222
+pub const CLS_OBJECTS: u32 = 223
+pub const CLS_BASE64: u32 = 224
+pub const CLS_BASE64_ENCODER: u32 = 225
+pub const CLS_BASE64_DECODER: u32 = 226
+pub const CLS_COLLECTIONS: u32 = 227
+pub const CLS_RANDOM: u32 = 228
+pub const CLS_DATE: u32 = 229
+pub const CLS_SQL_DATE: u32 = 230
+pub const CLS_SQL_TIMESTAMP: u32 = 231
+pub const CLS_TREE_MAP: u32 = 232
+pub const CLS_TREE_SET: u32 = 233
+pub const CLS_LINKED_LIST: u32 = 234
+pub const CLS_LINKED_HASH_MAP: u32 = 235
+pub const CLS_PROPERTIES: u32 = 236
+pub const CLS_OPTIONAL: u32 = 237
+pub const CLS_STRING_JOINER: u32 = 238
+pub const CLS_SCANNER: u32 = 239
+pub const CLS_MATCHER: u32 = 240
+pub const CLS_EXECUTOR: u32 = 241
+pub const CLS_EXECUTOR_SERVICE: u32 = 242
+pub const CLS_SCHEDULED_EXECUTOR_SERVICE: u32 = 243
+pub const CLS_CALLABLE: u32 = 244
+pub const CLS_FUTURE: u32 = 245
+pub const CLS_THREAD_FACTORY: u32 = 246
+pub const CLS_BLOCKING_QUEUE: u32 = 247
+pub const CLS_EXECUTORS: u32 = 248
+pub const CLS_COMPLETABLE_FUTURE: u32 = 249
+pub const CLS_TIME_UNIT: u32 = 250
+pub const CLS_CYCLIC_BARRIER: u32 = 251
+pub const CLS_SEMAPHORE: u32 = 252
+pub const CLS_FUTURE_TASK: u32 = 253
+pub const CLS_LINKED_BLOCKING_QUEUE: u32 = 254
+pub const CLS_LOCK: u32 = 255
+pub const CLS_READ_WRITE_LOCK: u32 = 256
+pub const CLS_REENTRANT_LOCK: u32 = 257
+pub const CLS_REENTRANT_READ_WRITE_LOCK: u32 = 258
+pub const CLS_RW_READ_LOCK: u32 = 259
+pub const CLS_RW_WRITE_LOCK: u32 = 260
+pub const CLS_MANAGEMENT_FACTORY: u32 = 261
+pub const CLS_THREAD_MX_BEAN: u32 = 262
+pub const CLS_HOTSPOT_THREAD_IMPL: u32 = 263
+
 pub struct ClassDesc {
     pub id: u32
     pub name: str
@@ -163,6 +336,22 @@ priv fn push_unique_u32(mut xs: Vec<u32>, v: u32) {
         }
     }
     xs.push(v)
+}
+
+priv fn add_parent_with_ancestors(mut reg: ClassRegistry, sub_id: u32, parent_id: u32) {
+    let su = sub_id.to_u64()
+    let pu = parent_id.to_u64()
+    push_unique_u32(mut reg.classes[su].parents, parent_id)
+    push_unique_u32(mut reg.classes[su].ancestors, parent_id)
+    if pu < reg.classes.len() {
+        let ancs: Vec<u32> = []
+        for anc in reg.classes[pu].ancestors {
+            ancs.push(anc)
+        }
+        for anc in ancs {
+            push_unique_u32(mut reg.classes[su].ancestors, anc)
+        }
+    }
 }
 
 pub fn find_class(reg: ClassRegistry, name: str) -> Option<u32> {
@@ -340,6 +529,224 @@ pub fn ClassRegistry.new() -> ClassRegistry {
     reg_pre(mut reg, CLS_OBJECT_ARRAY, "[Ljava.lang.Object;", false, [CLS_OBJECT])
     reg_pre(mut reg, CLS_STRING_ARRAY, "[Ljava.lang.String;", false, [CLS_OBJECT_ARRAY])
 
+    // Primitive pseudo-classes & java.lang.* extensions
+    reg_pre(mut reg, CLS_PRIM_LONG, "long", false, [])
+    reg_pre(mut reg, CLS_PRIM_INT, "int", false, [])
+    reg_pre(mut reg, CLS_PRIM_SHORT, "short", false, [])
+    reg_pre(mut reg, CLS_PRIM_BYTE, "byte", false, [])
+    reg_pre(mut reg, CLS_PRIM_DOUBLE, "double", false, [])
+    reg_pre(mut reg, CLS_PRIM_FLOAT, "float", false, [])
+    reg_pre(mut reg, CLS_PRIM_CHAR, "char", false, [])
+    reg_pre(mut reg, CLS_PRIM_BOOLEAN, "boolean", false, [])
+    reg_pre(mut reg, CLS_PRIM_VOID, "void", false, [])
+    reg_pre(mut reg, CLS_VOID, "java.lang.Void", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_RUNNABLE, "java.lang.Runnable", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_AUTO_CLOSEABLE, "java.lang.AutoCloseable", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_APPENDABLE, "java.lang.Appendable", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_STRICT_MATH, "java.lang.StrictMath", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_RUNTIME, "java.lang.Runtime", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_STACK_TRACE_ELEMENT, "java.lang.StackTraceElement", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_STACK_TRACE_ELEMENT_ARRAY, "[Ljava.lang.StackTraceElement;", false, [CLS_OBJECT_ARRAY])
+    reg_pre(mut reg, CLS_THROWABLE_ARRAY, "[Ljava.lang.Throwable;", false, [CLS_OBJECT_ARRAY])
+    reg_pre(mut reg, CLS_THREAD_BUILDER_VIRTUAL, "java.lang.Thread$$Builder$$OfVirtual", true, [CLS_OBJECT])
+
+    // Additional exception / error hierarchy
+    reg_pre(mut reg, CLS_ARITY_EXCEPTION, "clojure.lang.ArityException", false, [CLS_ILLEGAL_ARGUMENT_EXCEPTION])
+    reg_pre(mut reg, CLS_INTERRUPTED_EXCEPTION, "java.lang.InterruptedException", false, [CLS_EXCEPTION])
+    reg_pre(mut reg, CLS_NEGATIVE_ARRAY_SIZE_EXCEPTION, "java.lang.NegativeArraySizeException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_NO_SUCH_ELEMENT_EXCEPTION, "java.util.NoSuchElementException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_INPUT_MISMATCH_EXCEPTION, "java.util.InputMismatchException", false, [CLS_NO_SUCH_ELEMENT_EXCEPTION])
+    reg_pre(mut reg, CLS_ILLEGAL_FORMAT_EXCEPTION, "java.util.IllegalFormatException", false, [CLS_ILLEGAL_ARGUMENT_EXCEPTION])
+    reg_pre(mut reg, CLS_FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION, "java.util.FormatFlagsConversionMismatchException", false, [CLS_ILLEGAL_FORMAT_EXCEPTION])
+    reg_pre(mut reg, CLS_ILLEGAL_FORMAT_CONVERSION_EXCEPTION, "java.util.IllegalFormatConversionException", false, [CLS_ILLEGAL_FORMAT_EXCEPTION])
+    reg_pre(mut reg, CLS_UNKNOWN_FORMAT_CONVERSION_EXCEPTION, "java.util.UnknownFormatConversionException", false, [CLS_ILLEGAL_FORMAT_EXCEPTION])
+    reg_pre(mut reg, CLS_SQL_EXCEPTION, "java.sql.SQLException", false, [CLS_EXCEPTION])
+    reg_pre(mut reg, CLS_URI_SYNTAX_EXCEPTION, "java.net.URISyntaxException", false, [CLS_EXCEPTION])
+    reg_pre(mut reg, CLS_MALFORMED_URL_EXCEPTION, "java.net.MalformedURLException", false, [CLS_IO_EXCEPTION])
+    reg_pre(mut reg, CLS_FILE_NOT_FOUND_EXCEPTION, "java.io.FileNotFoundException", false, [CLS_IO_EXCEPTION])
+    reg_pre(mut reg, CLS_EOF_EXCEPTION, "java.io.EOFException", false, [CLS_IO_EXCEPTION])
+    reg_pre(mut reg, CLS_ZIP_EXCEPTION, "java.util.zip.ZipException", false, [CLS_IO_EXCEPTION])
+    reg_pre(mut reg, CLS_DATA_FORMAT_EXCEPTION, "java.util.zip.DataFormatException", false, [CLS_EXCEPTION])
+    reg_pre(mut reg, CLS_BUFFER_UNDERFLOW_EXCEPTION, "java.nio.BufferUnderflowException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_BUFFER_OVERFLOW_EXCEPTION, "java.nio.BufferOverflowException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_READ_ONLY_BUFFER_EXCEPTION, "java.nio.ReadOnlyBufferException", false, [CLS_UNSUPPORTED_OPERATION_EXCEPTION])
+    reg_pre(mut reg, CLS_COMPLETION_EXCEPTION, "java.util.concurrent.CompletionException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_EXECUTION_EXCEPTION, "java.util.concurrent.ExecutionException", false, [CLS_EXCEPTION])
+    reg_pre(mut reg, CLS_CANCELLATION_EXCEPTION, "java.util.concurrent.CancellationException", false, [CLS_ILLEGAL_STATE_EXCEPTION])
+    reg_pre(mut reg, CLS_TIMEOUT_EXCEPTION, "java.util.concurrent.TimeoutException", false, [CLS_EXCEPTION])
+    reg_pre(mut reg, CLS_BROKEN_BARRIER_EXCEPTION, "java.util.concurrent.BrokenBarrierException", false, [CLS_EXCEPTION])
+    reg_pre(mut reg, CLS_CLASS_NOT_FOUND_EXCEPTION, "java.lang.ClassNotFoundException", false, [CLS_EXCEPTION])
+    reg_pre(mut reg, CLS_PATTERN_SYNTAX_EXCEPTION, "java.util.regex.PatternSyntaxException", false, [CLS_ILLEGAL_ARGUMENT_EXCEPTION])
+    reg_pre(mut reg, CLS_ILLEGAL_MONITOR_STATE_EXCEPTION, "java.lang.IllegalMonitorStateException", false, [CLS_RUNTIME_EXCEPTION])
+    reg_pre(mut reg, CLS_ILLEGAL_THREAD_STATE_EXCEPTION, "java.lang.IllegalThreadStateException", false, [CLS_ILLEGAL_ARGUMENT_EXCEPTION])
+
+    // Additional clojure.lang.* interfaces & classes
+    reg_pre(mut reg, CLS_ILOOKUP, "clojure.lang.ILookup", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_IEXCEPTION_INFO, "clojure.lang.IExceptionInfo", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_SEQUENTIAL, "clojure.lang.Sequential", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_SEQABLE, "clojure.lang.Seqable", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_COUNTED, "clojure.lang.Counted", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_IPERSISTENT_COLLECTION, "clojure.lang.IPersistentCollection", true, [CLS_SEQABLE])
+    reg_pre(mut reg, CLS_ASSOCIATIVE, "clojure.lang.Associative", true, [CLS_IPERSISTENT_COLLECTION, CLS_ILOOKUP])
+    reg_pre(mut reg, CLS_IPERSISTENT_STACK, "clojure.lang.IPersistentStack", true, [CLS_IPERSISTENT_COLLECTION])
+    reg_pre(mut reg, CLS_IPERSISTENT_LIST, "clojure.lang.IPersistentList", true, [CLS_SEQUENTIAL, CLS_IPERSISTENT_STACK])
+    reg_pre(mut reg, CLS_INDEXED, "clojure.lang.Indexed", true, [CLS_COUNTED])
+    reg_pre(mut reg, CLS_INDEXED_SEQ, "clojure.lang.IndexedSeq", true, [CLS_ISEQ, CLS_SEQUENTIAL, CLS_COUNTED])
+    reg_pre(mut reg, CLS_REVERSIBLE, "clojure.lang.Reversible", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_IREDUCE, "clojure.lang.IReduce", true, [CLS_IREDUCE_INIT])
+    reg_pre(mut reg, CLS_IMETA, "clojure.lang.IMeta", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_IOBJ, "clojure.lang.IObj", true, [CLS_IMETA])
+    reg_pre(mut reg, CLS_IREFERENCE, "clojure.lang.IReference", true, [CLS_IMETA])
+    reg_pre(mut reg, CLS_IHASHEQ, "clojure.lang.IHashEq", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_IPENDING, "clojure.lang.IPending", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_IBLOCKING_DEREF, "clojure.lang.IBlockingDeref", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_FN, "clojure.lang.Fn", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_APERSISTENT_MAP, "clojure.lang.APersistentMap", false, [CLS_OBJECT, CLS_IPERSISTENT_MAP, CLS_ASSOCIATIVE, CLS_COUNTED, CLS_MAP, CLS_ITERABLE, CLS_IFN, CLS_IHASHEQ])
+    reg_pre(mut reg, CLS_PERSISTENT_ARRAY_MAP, "clojure.lang.PersistentArrayMap", false, [CLS_APERSISTENT_MAP, CLS_IOBJ])
+    reg_pre(mut reg, CLS_PERSISTENT_TREE_MAP, "clojure.lang.PersistentTreeMap", false, [CLS_APERSISTENT_MAP, CLS_REVERSIBLE, CLS_IOBJ])
+    reg_pre(mut reg, CLS_PERSISTENT_TREE_SET, "clojure.lang.PersistentTreeSet", false, [CLS_OBJECT, CLS_IPERSISTENT_SET, CLS_IPERSISTENT_COLLECTION, CLS_COUNTED, CLS_REVERSIBLE, CLS_IOBJ, CLS_IHASHEQ, CLS_IFN, CLS_SET])
+    reg_pre(mut reg, CLS_PERSISTENT_QUEUE, "clojure.lang.PersistentQueue", false, [CLS_OBJECT, CLS_IPERSISTENT_STACK, CLS_SEQUENTIAL, CLS_COUNTED, CLS_SEQABLE, CLS_IOBJ, CLS_IHASHEQ])
+    reg_pre(mut reg, CLS_LAZY_SEQ, "clojure.lang.LazySeq", false, [CLS_OBJECT, CLS_ISEQ, CLS_IPERSISTENT_COLLECTION, CLS_SEQUENTIAL, CLS_LIST, CLS_IPENDING, CLS_IOBJ, CLS_IHASHEQ])
+    reg_pre(mut reg, CLS_MAP_ENTRY, "clojure.lang.MapEntry", false, [CLS_OBJECT, CLS_IPERSISTENT_VECTOR, CLS_ASSOCIATIVE, CLS_SEQUENTIAL, CLS_INDEXED, CLS_COUNTED, CLS_IOBJ, CLS_IHASHEQ])
+    reg_pre(mut reg, CLS_NAMESPACE, "clojure.lang.Namespace", false, [CLS_OBJECT, CLS_IREFERENCE])
+    reg_pre(mut reg, CLS_RT, "clojure.lang.RT", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_MURMUR3, "clojure.lang.Murmur3", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_UTIL, "clojure.lang.Util", false, [CLS_OBJECT])
+
+    // IO, NIO, Zip & Net
+    reg_pre(mut reg, CLS_SERIALIZABLE, "java.io.Serializable", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_CLOSEABLE, "java.io.Closeable", true, [CLS_AUTO_CLOSEABLE])
+    reg_pre(mut reg, CLS_FLUSHABLE, "java.io.Flushable", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_INPUT_STREAM, "java.io.InputStream", false, [CLS_OBJECT, CLS_CLOSEABLE])
+    reg_pre(mut reg, CLS_OUTPUT_STREAM, "java.io.OutputStream", false, [CLS_OBJECT, CLS_CLOSEABLE, CLS_FLUSHABLE])
+    reg_pre(mut reg, CLS_FILTER_INPUT_STREAM, "java.io.FilterInputStream", false, [CLS_INPUT_STREAM])
+    reg_pre(mut reg, CLS_FILTER_OUTPUT_STREAM, "java.io.FilterOutputStream", false, [CLS_OUTPUT_STREAM])
+    reg_pre(mut reg, CLS_BYTE_ARRAY_INPUT_STREAM, "java.io.ByteArrayInputStream", false, [CLS_INPUT_STREAM])
+    reg_pre(mut reg, CLS_BYTE_ARRAY_OUTPUT_STREAM, "java.io.ByteArrayOutputStream", false, [CLS_OUTPUT_STREAM])
+    reg_pre(mut reg, CLS_FILE_INPUT_STREAM, "java.io.FileInputStream", false, [CLS_INPUT_STREAM])
+    reg_pre(mut reg, CLS_FILE_OUTPUT_STREAM, "java.io.FileOutputStream", false, [CLS_OUTPUT_STREAM])
+    reg_pre(mut reg, CLS_STRING_READER, "java.io.StringReader", false, [CLS_READER])
+    reg_pre(mut reg, CLS_PRINT_STREAM, "java.io.PrintStream", false, [CLS_FILTER_OUTPUT_STREAM, CLS_APPENDABLE, CLS_CLOSEABLE])
+    reg_pre(mut reg, CLS_BUFFER, "java.nio.Buffer", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_INT_BUFFER, "java.nio.IntBuffer", false, [CLS_BUFFER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_SHORT_BUFFER, "java.nio.ShortBuffer", false, [CLS_BUFFER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_LONG_BUFFER, "java.nio.LongBuffer", false, [CLS_BUFFER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_DOUBLE_BUFFER, "java.nio.DoubleBuffer", false, [CLS_BUFFER, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_CHAR_BUFFER, "java.nio.CharBuffer", false, [CLS_BUFFER, CLS_CHAR_SEQUENCE, CLS_COMPARABLE, CLS_APPENDABLE])
+    reg_pre(mut reg, CLS_CHARSET, "java.nio.charset.Charset", false, [CLS_OBJECT, CLS_COMPARABLE])
+    reg_pre(mut reg, CLS_STANDARD_CHARSETS, "java.nio.charset.StandardCharsets", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_FILES, "java.nio.file.Files", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_PATHS, "java.nio.file.Paths", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_FILE_SYSTEMS, "java.nio.file.FileSystems", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_FILE_SYSTEM, "java.nio.file.FileSystem", false, [CLS_OBJECT, CLS_CLOSEABLE])
+    reg_pre(mut reg, CLS_FILE_ATTRIBUTE, "java.nio.file.attribute.FileAttribute", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_CHECKSUM, "java.util.zip.Checksum", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_DEFLATER, "java.util.zip.Deflater", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_INFLATER, "java.util.zip.Inflater", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_INFLATER_INPUT_STREAM, "java.util.zip.InflaterInputStream", false, [CLS_FILTER_INPUT_STREAM])
+    reg_pre(mut reg, CLS_GZIP_INPUT_STREAM, "java.util.zip.GZIPInputStream", false, [CLS_INFLATER_INPUT_STREAM])
+    reg_pre(mut reg, CLS_GZIP_OUTPUT_STREAM, "java.util.zip.GZIPOutputStream", false, [CLS_FILTER_OUTPUT_STREAM])
+    reg_pre(mut reg, CLS_URI, "java.net.URI", false, [CLS_OBJECT, CLS_COMPARABLE, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_URL, "java.net.URL", false, [CLS_OBJECT, CLS_SERIALIZABLE])
+
+    // Util, Regex, Concurrency & Management
+    reg_pre(mut reg, CLS_COMPARATOR, "java.util.Comparator", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_ITERATOR, "java.util.Iterator", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_QUEUE, "java.util.Queue", true, [CLS_COLLECTION])
+    reg_pre(mut reg, CLS_DEQUE, "java.util.Deque", true, [CLS_QUEUE])
+    reg_pre(mut reg, CLS_SORTED_MAP, "java.util.SortedMap", true, [CLS_MAP])
+    reg_pre(mut reg, CLS_NAVIGABLE_MAP, "java.util.NavigableMap", true, [CLS_SORTED_MAP])
+    reg_pre(mut reg, CLS_SORTED_SET, "java.util.SortedSet", true, [CLS_SET])
+    reg_pre(mut reg, CLS_NAVIGABLE_SET, "java.util.NavigableSet", true, [CLS_SORTED_SET])
+    reg_pre(mut reg, CLS_TIME_ZONE, "java.util.TimeZone", false, [CLS_OBJECT, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_ARRAYS, "java.util.Arrays", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_OBJECTS, "java.util.Objects", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_BASE64, "java.util.Base64", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_BASE64_ENCODER, "java.util.Base64$$Encoder", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_BASE64_DECODER, "java.util.Base64$$Decoder", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_COLLECTIONS, "java.util.Collections", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_RANDOM, "java.util.Random", false, [CLS_OBJECT, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_DATE, "java.util.Date", false, [CLS_OBJECT, CLS_COMPARABLE, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_SQL_DATE, "java.sql.Date", false, [CLS_DATE])
+    reg_pre(mut reg, CLS_SQL_TIMESTAMP, "java.sql.Timestamp", false, [CLS_DATE])
+    reg_pre(mut reg, CLS_TREE_MAP, "java.util.TreeMap", false, [CLS_OBJECT, CLS_NAVIGABLE_MAP, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_TREE_SET, "java.util.TreeSet", false, [CLS_OBJECT, CLS_NAVIGABLE_SET, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_LINKED_LIST, "java.util.LinkedList", false, [CLS_OBJECT, CLS_LIST, CLS_DEQUE, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_LINKED_HASH_MAP, "java.util.LinkedHashMap", false, [CLS_HASH_MAP])
+    reg_pre(mut reg, CLS_PROPERTIES, "java.util.Properties", false, [CLS_OBJECT, CLS_MAP, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_OPTIONAL, "java.util.Optional", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_STRING_JOINER, "java.util.StringJoiner", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_SCANNER, "java.util.Scanner", false, [CLS_OBJECT, CLS_ITERATOR, CLS_CLOSEABLE])
+    reg_pre(mut reg, CLS_MATCHER, "java.util.regex.Matcher", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_EXECUTOR, "java.util.concurrent.Executor", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_EXECUTOR_SERVICE, "java.util.concurrent.ExecutorService", true, [CLS_EXECUTOR, CLS_AUTO_CLOSEABLE])
+    reg_pre(mut reg, CLS_SCHEDULED_EXECUTOR_SERVICE, "java.util.concurrent.ScheduledExecutorService", true, [CLS_EXECUTOR_SERVICE])
+    reg_pre(mut reg, CLS_CALLABLE, "java.util.concurrent.Callable", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_FUTURE, "java.util.concurrent.Future", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_THREAD_FACTORY, "java.util.concurrent.ThreadFactory", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_BLOCKING_QUEUE, "java.util.concurrent.BlockingQueue", true, [CLS_QUEUE])
+    reg_pre(mut reg, CLS_EXECUTORS, "java.util.concurrent.Executors", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_COMPLETABLE_FUTURE, "java.util.concurrent.CompletableFuture", false, [CLS_OBJECT, CLS_FUTURE])
+    reg_pre(mut reg, CLS_TIME_UNIT, "java.util.concurrent.TimeUnit", false, [CLS_OBJECT, CLS_COMPARABLE, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_CYCLIC_BARRIER, "java.util.concurrent.CyclicBarrier", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_SEMAPHORE, "java.util.concurrent.Semaphore", false, [CLS_OBJECT, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_FUTURE_TASK, "java.util.concurrent.FutureTask", false, [CLS_OBJECT, CLS_FUTURE, CLS_RUNNABLE])
+    reg_pre(mut reg, CLS_LINKED_BLOCKING_QUEUE, "java.util.concurrent.LinkedBlockingQueue", false, [CLS_OBJECT, CLS_BLOCKING_QUEUE, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_LOCK, "java.util.concurrent.locks.Lock", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_READ_WRITE_LOCK, "java.util.concurrent.locks.ReadWriteLock", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_REENTRANT_LOCK, "java.util.concurrent.locks.ReentrantLock", false, [CLS_OBJECT, CLS_LOCK, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_REENTRANT_READ_WRITE_LOCK, "java.util.concurrent.locks.ReentrantReadWriteLock", false, [CLS_OBJECT, CLS_READ_WRITE_LOCK, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_RW_READ_LOCK, "java.util.concurrent.locks.ReentrantReadWriteLock$$ReadLock", false, [CLS_OBJECT, CLS_LOCK, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_RW_WRITE_LOCK, "java.util.concurrent.locks.ReentrantReadWriteLock$$WriteLock", false, [CLS_OBJECT, CLS_LOCK, CLS_SERIALIZABLE])
+    reg_pre(mut reg, CLS_MANAGEMENT_FACTORY, "java.lang.management.ManagementFactory", false, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_THREAD_MX_BEAN, "java.lang.management.ThreadMXBean", true, [CLS_OBJECT])
+    reg_pre(mut reg, CLS_HOTSPOT_THREAD_IMPL, "com.sun.management.internal.HotSpotThreadImpl", false, [CLS_OBJECT, CLS_THREAD_MX_BEAN])
+
+    // Patch ancestry of pre-registered classes/interfaces (NOTE: ISeq does NOT extend Sequential!)
+    add_parent_with_ancestors(mut reg, CLS_THREAD, CLS_RUNNABLE)
+    add_parent_with_ancestors(mut reg, CLS_STRING_BUILDER, CLS_APPENDABLE)
+    add_parent_with_ancestors(mut reg, CLS_STRING_BUILDER, CLS_COMPARABLE)
+    add_parent_with_ancestors(mut reg, CLS_STRING_BUFFER, CLS_APPENDABLE)
+    add_parent_with_ancestors(mut reg, CLS_STRING_BUFFER, CLS_COMPARABLE)
+    add_parent_with_ancestors(mut reg, CLS_ISEQ, CLS_IPERSISTENT_COLLECTION)
+    add_parent_with_ancestors(mut reg, CLS_IPERSISTENT_VECTOR, CLS_ASSOCIATIVE)
+    add_parent_with_ancestors(mut reg, CLS_IPERSISTENT_VECTOR, CLS_SEQUENTIAL)
+    add_parent_with_ancestors(mut reg, CLS_IPERSISTENT_VECTOR, CLS_IPERSISTENT_STACK)
+    add_parent_with_ancestors(mut reg, CLS_IPERSISTENT_VECTOR, CLS_REVERSIBLE)
+    add_parent_with_ancestors(mut reg, CLS_IPERSISTENT_VECTOR, CLS_INDEXED)
+    add_parent_with_ancestors(mut reg, CLS_IPERSISTENT_MAP, CLS_ASSOCIATIVE)
+    add_parent_with_ancestors(mut reg, CLS_IPERSISTENT_MAP, CLS_COUNTED)
+    add_parent_with_ancestors(mut reg, CLS_IPERSISTENT_SET, CLS_IPERSISTENT_COLLECTION)
+    add_parent_with_ancestors(mut reg, CLS_IPERSISTENT_SET, CLS_COUNTED)
+    add_parent_with_ancestors(mut reg, CLS_EXCEPTION_INFO, CLS_IEXCEPTION_INFO)
+    add_parent_with_ancestors(mut reg, CLS_PERSISTENT_LIST, CLS_IPERSISTENT_LIST)
+    add_parent_with_ancestors(mut reg, CLS_PERSISTENT_LIST, CLS_SEQUENTIAL)
+    add_parent_with_ancestors(mut reg, CLS_PERSISTENT_LIST, CLS_COUNTED)
+    add_parent_with_ancestors(mut reg, CLS_PERSISTENT_LIST, CLS_IOBJ)
+    add_parent_with_ancestors(mut reg, CLS_PERSISTENT_LIST, CLS_IHASHEQ)
+    add_parent_with_ancestors(mut reg, CLS_PERSISTENT_VECTOR, CLS_IOBJ)
+    add_parent_with_ancestors(mut reg, CLS_PERSISTENT_VECTOR, CLS_IHASHEQ)
+    add_parent_with_ancestors(mut reg, CLS_PERSISTENT_MAP, CLS_APERSISTENT_MAP)
+    add_parent_with_ancestors(mut reg, CLS_PERSISTENT_MAP, CLS_IOBJ)
+    add_parent_with_ancestors(mut reg, CLS_PERSISTENT_SET, CLS_IOBJ)
+    add_parent_with_ancestors(mut reg, CLS_PERSISTENT_SET, CLS_IHASHEQ)
+    add_parent_with_ancestors(mut reg, CLS_CONS, CLS_SEQUENTIAL)
+    add_parent_with_ancestors(mut reg, CLS_CONS, CLS_IOBJ)
+    add_parent_with_ancestors(mut reg, CLS_VAR, CLS_IREFERENCE)
+    add_parent_with_ancestors(mut reg, CLS_ATOM, CLS_IREFERENCE)
+    add_parent_with_ancestors(mut reg, CLS_CRC32, CLS_CHECKSUM)
+    add_parent_with_ancestors(mut reg, CLS_ADLER32, CLS_CHECKSUM)
+    add_parent_with_ancestors(mut reg, CLS_BYTE_BUFFER, CLS_BUFFER)
+    add_parent_with_ancestors(mut reg, CLS_FLOAT_BUFFER, CLS_BUFFER)
+    add_parent_with_ancestors(mut reg, CLS_WRITER, CLS_CLOSEABLE)
+    add_parent_with_ancestors(mut reg, CLS_READER, CLS_CLOSEABLE)
+    add_parent_with_ancestors(mut reg, CLS_FILE, CLS_SERIALIZABLE)
+    add_parent_with_ancestors(mut reg, CLS_ARRAY_DEQUE, CLS_DEQUE)
+    add_parent_with_ancestors(mut reg, CLS_HASH_MAP, CLS_SERIALIZABLE)
+    add_parent_with_ancestors(mut reg, CLS_HASH_SET, CLS_SERIALIZABLE)
+    add_parent_with_ancestors(mut reg, CLS_ARRAY_LIST, CLS_SERIALIZABLE)
+    add_parent_with_ancestors(mut reg, CLS_STACK_TRACE_ELEMENT, CLS_SERIALIZABLE)
+
     // Short / convenience aliases
     add_alias(mut reg, "BigInteger", CLS_BIG_INTEGER)
     add_alias(mut reg, "BigDecimal", CLS_BIG_DECIMAL)
@@ -349,7 +756,28 @@ pub fn ClassRegistry.new() -> ClassRegistry {
     add_alias(mut reg, "Set", CLS_SET)
     add_alias(mut reg, "ExceptionInfo", CLS_EXCEPTION_INFO)
     add_alias(mut reg, "IFn", CLS_IFN)
+    add_alias(mut reg, "Fn", CLS_FN)
     add_alias(mut reg, "ISeq", CLS_ISEQ)
+    add_alias(mut reg, "ILookup", CLS_ILOOKUP)
+    add_alias(mut reg, "IExceptionInfo", CLS_IEXCEPTION_INFO)
+    add_alias(mut reg, "Sequential", CLS_SEQUENTIAL)
+    add_alias(mut reg, "Seqable", CLS_SEQABLE)
+    add_alias(mut reg, "Counted", CLS_COUNTED)
+    add_alias(mut reg, "IPersistentCollection", CLS_IPERSISTENT_COLLECTION)
+    add_alias(mut reg, "Associative", CLS_ASSOCIATIVE)
+    add_alias(mut reg, "IPersistentStack", CLS_IPERSISTENT_STACK)
+    add_alias(mut reg, "IPersistentList", CLS_IPERSISTENT_LIST)
+    add_alias(mut reg, "Indexed", CLS_INDEXED)
+    add_alias(mut reg, "IndexedSeq", CLS_INDEXED_SEQ)
+    add_alias(mut reg, "Reversible", CLS_REVERSIBLE)
+    add_alias(mut reg, "IReduce", CLS_IREDUCE)
+    add_alias(mut reg, "IMeta", CLS_IMETA)
+    add_alias(mut reg, "IObj", CLS_IOBJ)
+    add_alias(mut reg, "IReference", CLS_IREFERENCE)
+    add_alias(mut reg, "IHashEq", CLS_IHASHEQ)
+    add_alias(mut reg, "IPending", CLS_IPENDING)
+    add_alias(mut reg, "IBlockingDeref", CLS_IBLOCKING_DEREF)
+    add_alias(mut reg, "APersistentMap", CLS_APERSISTENT_MAP)
     add_alias(mut reg, "IPersistentVector", CLS_IPERSISTENT_VECTOR)
     add_alias(mut reg, "IPersistentMap", CLS_IPERSISTENT_MAP)
     add_alias(mut reg, "IPersistentSet", CLS_IPERSISTENT_SET)
@@ -357,6 +785,10 @@ pub fn ClassRegistry.new() -> ClassRegistry {
     add_alias(mut reg, "IDeref", CLS_IDEREF)
     add_alias(mut reg, "IAtom", CLS_IATOM)
     add_alias(mut reg, "IRecord", CLS_IRECORD)
+    add_alias(mut reg, "RT", CLS_RT)
+    add_alias(mut reg, "Murmur3", CLS_MURMUR3)
+    add_alias(mut reg, "StackTraceElement[]", CLS_STACK_TRACE_ELEMENT_ARRAY)
+    add_alias(mut reg, "Throwable[]", CLS_THROWABLE_ARRAY)
     add_alias(mut reg, "long[]", CLS_LONG_ARRAY)
     add_alias(mut reg, "int[]", CLS_INT_ARRAY)
     add_alias(mut reg, "short[]", CLS_SHORT_ARRAY)
@@ -476,16 +908,22 @@ pub fn class_of_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
             .BigDecimal { .. } => CLS_BIG_DECIMAL
             .Symbol { .. } => CLS_SYMBOL
             .EmptyList { .. } | .List { .. } => CLS_PERSISTENT_LIST
-            .Cons { .. } | .LazySeq { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => CLS_CONS
+            .Cons { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } => CLS_CONS
             .Vector { .. } | .SubVec { .. } => CLS_PERSISTENT_VECTOR
-            .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => CLS_PERSISTENT_MAP
-            .HashSet { .. } | .SortedSet { .. } => CLS_PERSISTENT_SET
+            .ArrayMap { .. } => CLS_PERSISTENT_ARRAY_MAP
+            .HashMap { .. } => CLS_PERSISTENT_MAP
+            .SortedMap { .. } => CLS_PERSISTENT_TREE_MAP
+            .HashSet { .. } => CLS_PERSISTENT_SET
+            .SortedSet { .. } => CLS_PERSISTENT_TREE_SET
+            .Queue { .. } => CLS_PERSISTENT_QUEUE
+            .LazySeq { .. } => CLS_LAZY_SEQ
+            .MapEntry { .. } => CLS_MAP_ENTRY
             .Closure { .. } => CLS_IFN
             .Atom { .. } => CLS_ATOM
             .Volatile { .. } | .Delay { .. } | .Promise { .. } => CLS_IDEREF
             .RecordInstance { type_id, .. } => if type_id != jolt.vm.value.NO_ID { type_id } else { CLS_IRECORD }
             .DeftypeInstance { type_id, .. } => if type_id != jolt.vm.value.NO_ID { type_id } else { CLS_OBJECT }
-            .Throwable { class_id, .. } => class_id
+            .Throwable { class_id, .. } => from_var_ns_throwable_id(class_id)
             .JvmObj { class_id, .. } => class_id
             .RegexObj { .. } => CLS_PATTERN
             _ => CLS_OBJECT
@@ -605,6 +1043,169 @@ pub fn std_class_fqcn_by_id(id: u32) -> Option<str> {
         CLS_BOOL_ARRAY => .Some("[Z")
         CLS_OBJECT_ARRAY => .Some("[Ljava.lang.Object;")
         CLS_STRING_ARRAY => .Some("[Ljava.lang.String;")
+        CLS_PRIM_LONG => .Some("long")
+        CLS_PRIM_INT => .Some("int")
+        CLS_PRIM_SHORT => .Some("short")
+        CLS_PRIM_BYTE => .Some("byte")
+        CLS_PRIM_DOUBLE => .Some("double")
+        CLS_PRIM_FLOAT => .Some("float")
+        CLS_PRIM_CHAR => .Some("char")
+        CLS_PRIM_BOOLEAN => .Some("boolean")
+        CLS_PRIM_VOID => .Some("void")
+        CLS_VOID => .Some("java.lang.Void")
+        CLS_RUNNABLE => .Some("java.lang.Runnable")
+        CLS_AUTO_CLOSEABLE => .Some("java.lang.AutoCloseable")
+        CLS_APPENDABLE => .Some("java.lang.Appendable")
+        CLS_STRICT_MATH => .Some("java.lang.StrictMath")
+        CLS_RUNTIME => .Some("java.lang.Runtime")
+        CLS_STACK_TRACE_ELEMENT => .Some("java.lang.StackTraceElement")
+        CLS_STACK_TRACE_ELEMENT_ARRAY => .Some("[Ljava.lang.StackTraceElement;")
+        CLS_THROWABLE_ARRAY => .Some("[Ljava.lang.Throwable;")
+        CLS_THREAD_BUILDER_VIRTUAL => .Some("java.lang.Thread$$Builder$$OfVirtual")
+        CLS_ARITY_EXCEPTION => .Some("clojure.lang.ArityException")
+        CLS_INTERRUPTED_EXCEPTION => .Some("java.lang.InterruptedException")
+        CLS_NEGATIVE_ARRAY_SIZE_EXCEPTION => .Some("java.lang.NegativeArraySizeException")
+        CLS_NO_SUCH_ELEMENT_EXCEPTION => .Some("java.util.NoSuchElementException")
+        CLS_INPUT_MISMATCH_EXCEPTION => .Some("java.util.InputMismatchException")
+        CLS_ILLEGAL_FORMAT_EXCEPTION => .Some("java.util.IllegalFormatException")
+        CLS_FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION => .Some("java.util.FormatFlagsConversionMismatchException")
+        CLS_ILLEGAL_FORMAT_CONVERSION_EXCEPTION => .Some("java.util.IllegalFormatConversionException")
+        CLS_UNKNOWN_FORMAT_CONVERSION_EXCEPTION => .Some("java.util.UnknownFormatConversionException")
+        CLS_SQL_EXCEPTION => .Some("java.sql.SQLException")
+        CLS_URI_SYNTAX_EXCEPTION => .Some("java.net.URISyntaxException")
+        CLS_MALFORMED_URL_EXCEPTION => .Some("java.net.MalformedURLException")
+        CLS_FILE_NOT_FOUND_EXCEPTION => .Some("java.io.FileNotFoundException")
+        CLS_EOF_EXCEPTION => .Some("java.io.EOFException")
+        CLS_ZIP_EXCEPTION => .Some("java.util.zip.ZipException")
+        CLS_DATA_FORMAT_EXCEPTION => .Some("java.util.zip.DataFormatException")
+        CLS_BUFFER_UNDERFLOW_EXCEPTION => .Some("java.nio.BufferUnderflowException")
+        CLS_BUFFER_OVERFLOW_EXCEPTION => .Some("java.nio.BufferOverflowException")
+        CLS_READ_ONLY_BUFFER_EXCEPTION => .Some("java.nio.ReadOnlyBufferException")
+        CLS_COMPLETION_EXCEPTION => .Some("java.util.concurrent.CompletionException")
+        CLS_EXECUTION_EXCEPTION => .Some("java.util.concurrent.ExecutionException")
+        CLS_CANCELLATION_EXCEPTION => .Some("java.util.concurrent.CancellationException")
+        CLS_TIMEOUT_EXCEPTION => .Some("java.util.concurrent.TimeoutException")
+        CLS_BROKEN_BARRIER_EXCEPTION => .Some("java.util.concurrent.BrokenBarrierException")
+        CLS_CLASS_NOT_FOUND_EXCEPTION => .Some("java.lang.ClassNotFoundException")
+        CLS_PATTERN_SYNTAX_EXCEPTION => .Some("java.util.regex.PatternSyntaxException")
+        CLS_ILLEGAL_MONITOR_STATE_EXCEPTION => .Some("java.lang.IllegalMonitorStateException")
+        CLS_ILLEGAL_THREAD_STATE_EXCEPTION => .Some("java.lang.IllegalThreadStateException")
+        CLS_ILOOKUP => .Some("clojure.lang.ILookup")
+        CLS_IEXCEPTION_INFO => .Some("clojure.lang.IExceptionInfo")
+        CLS_SEQUENTIAL => .Some("clojure.lang.Sequential")
+        CLS_SEQABLE => .Some("clojure.lang.Seqable")
+        CLS_COUNTED => .Some("clojure.lang.Counted")
+        CLS_IPERSISTENT_COLLECTION => .Some("clojure.lang.IPersistentCollection")
+        CLS_ASSOCIATIVE => .Some("clojure.lang.Associative")
+        CLS_IPERSISTENT_STACK => .Some("clojure.lang.IPersistentStack")
+        CLS_IPERSISTENT_LIST => .Some("clojure.lang.IPersistentList")
+        CLS_INDEXED => .Some("clojure.lang.Indexed")
+        CLS_INDEXED_SEQ => .Some("clojure.lang.IndexedSeq")
+        CLS_REVERSIBLE => .Some("clojure.lang.Reversible")
+        CLS_IREDUCE => .Some("clojure.lang.IReduce")
+        CLS_IMETA => .Some("clojure.lang.IMeta")
+        CLS_IOBJ => .Some("clojure.lang.IObj")
+        CLS_IREFERENCE => .Some("clojure.lang.IReference")
+        CLS_IHASHEQ => .Some("clojure.lang.IHashEq")
+        CLS_IPENDING => .Some("clojure.lang.IPending")
+        CLS_IBLOCKING_DEREF => .Some("clojure.lang.IBlockingDeref")
+        CLS_FN => .Some("clojure.lang.Fn")
+        CLS_APERSISTENT_MAP => .Some("clojure.lang.APersistentMap")
+        CLS_PERSISTENT_ARRAY_MAP => .Some("clojure.lang.PersistentArrayMap")
+        CLS_PERSISTENT_TREE_MAP => .Some("clojure.lang.PersistentTreeMap")
+        CLS_PERSISTENT_TREE_SET => .Some("clojure.lang.PersistentTreeSet")
+        CLS_PERSISTENT_QUEUE => .Some("clojure.lang.PersistentQueue")
+        CLS_LAZY_SEQ => .Some("clojure.lang.LazySeq")
+        CLS_MAP_ENTRY => .Some("clojure.lang.MapEntry")
+        CLS_NAMESPACE => .Some("clojure.lang.Namespace")
+        CLS_RT => .Some("clojure.lang.RT")
+        CLS_MURMUR3 => .Some("clojure.lang.Murmur3")
+        CLS_UTIL => .Some("clojure.lang.Util")
+        CLS_SERIALIZABLE => .Some("java.io.Serializable")
+        CLS_CLOSEABLE => .Some("java.io.Closeable")
+        CLS_FLUSHABLE => .Some("java.io.Flushable")
+        CLS_INPUT_STREAM => .Some("java.io.InputStream")
+        CLS_OUTPUT_STREAM => .Some("java.io.OutputStream")
+        CLS_FILTER_INPUT_STREAM => .Some("java.io.FilterInputStream")
+        CLS_FILTER_OUTPUT_STREAM => .Some("java.io.FilterOutputStream")
+        CLS_BYTE_ARRAY_INPUT_STREAM => .Some("java.io.ByteArrayInputStream")
+        CLS_BYTE_ARRAY_OUTPUT_STREAM => .Some("java.io.ByteArrayOutputStream")
+        CLS_FILE_INPUT_STREAM => .Some("java.io.FileInputStream")
+        CLS_FILE_OUTPUT_STREAM => .Some("java.io.FileOutputStream")
+        CLS_STRING_READER => .Some("java.io.StringReader")
+        CLS_PRINT_STREAM => .Some("java.io.PrintStream")
+        CLS_BUFFER => .Some("java.nio.Buffer")
+        CLS_INT_BUFFER => .Some("java.nio.IntBuffer")
+        CLS_SHORT_BUFFER => .Some("java.nio.ShortBuffer")
+        CLS_LONG_BUFFER => .Some("java.nio.LongBuffer")
+        CLS_DOUBLE_BUFFER => .Some("java.nio.DoubleBuffer")
+        CLS_CHAR_BUFFER => .Some("java.nio.CharBuffer")
+        CLS_CHARSET => .Some("java.nio.charset.Charset")
+        CLS_STANDARD_CHARSETS => .Some("java.nio.charset.StandardCharsets")
+        CLS_FILES => .Some("java.nio.file.Files")
+        CLS_PATHS => .Some("java.nio.file.Paths")
+        CLS_FILE_SYSTEMS => .Some("java.nio.file.FileSystems")
+        CLS_FILE_SYSTEM => .Some("java.nio.file.FileSystem")
+        CLS_FILE_ATTRIBUTE => .Some("java.nio.file.attribute.FileAttribute")
+        CLS_CHECKSUM => .Some("java.util.zip.Checksum")
+        CLS_DEFLATER => .Some("java.util.zip.Deflater")
+        CLS_INFLATER => .Some("java.util.zip.Inflater")
+        CLS_INFLATER_INPUT_STREAM => .Some("java.util.zip.InflaterInputStream")
+        CLS_GZIP_INPUT_STREAM => .Some("java.util.zip.GZIPInputStream")
+        CLS_GZIP_OUTPUT_STREAM => .Some("java.util.zip.GZIPOutputStream")
+        CLS_URI => .Some("java.net.URI")
+        CLS_URL => .Some("java.net.URL")
+        CLS_COMPARATOR => .Some("java.util.Comparator")
+        CLS_ITERATOR => .Some("java.util.Iterator")
+        CLS_QUEUE => .Some("java.util.Queue")
+        CLS_DEQUE => .Some("java.util.Deque")
+        CLS_SORTED_MAP => .Some("java.util.SortedMap")
+        CLS_NAVIGABLE_MAP => .Some("java.util.NavigableMap")
+        CLS_SORTED_SET => .Some("java.util.SortedSet")
+        CLS_NAVIGABLE_SET => .Some("java.util.NavigableSet")
+        CLS_TIME_ZONE => .Some("java.util.TimeZone")
+        CLS_ARRAYS => .Some("java.util.Arrays")
+        CLS_OBJECTS => .Some("java.util.Objects")
+        CLS_BASE64 => .Some("java.util.Base64")
+        CLS_BASE64_ENCODER => .Some("java.util.Base64$$Encoder")
+        CLS_BASE64_DECODER => .Some("java.util.Base64$$Decoder")
+        CLS_COLLECTIONS => .Some("java.util.Collections")
+        CLS_RANDOM => .Some("java.util.Random")
+        CLS_DATE => .Some("java.util.Date")
+        CLS_SQL_DATE => .Some("java.sql.Date")
+        CLS_SQL_TIMESTAMP => .Some("java.sql.Timestamp")
+        CLS_TREE_MAP => .Some("java.util.TreeMap")
+        CLS_TREE_SET => .Some("java.util.TreeSet")
+        CLS_LINKED_LIST => .Some("java.util.LinkedList")
+        CLS_LINKED_HASH_MAP => .Some("java.util.LinkedHashMap")
+        CLS_PROPERTIES => .Some("java.util.Properties")
+        CLS_OPTIONAL => .Some("java.util.Optional")
+        CLS_STRING_JOINER => .Some("java.util.StringJoiner")
+        CLS_SCANNER => .Some("java.util.Scanner")
+        CLS_MATCHER => .Some("java.util.regex.Matcher")
+        CLS_EXECUTOR => .Some("java.util.concurrent.Executor")
+        CLS_EXECUTOR_SERVICE => .Some("java.util.concurrent.ExecutorService")
+        CLS_SCHEDULED_EXECUTOR_SERVICE => .Some("java.util.concurrent.ScheduledExecutorService")
+        CLS_CALLABLE => .Some("java.util.concurrent.Callable")
+        CLS_FUTURE => .Some("java.util.concurrent.Future")
+        CLS_THREAD_FACTORY => .Some("java.util.concurrent.ThreadFactory")
+        CLS_BLOCKING_QUEUE => .Some("java.util.concurrent.BlockingQueue")
+        CLS_EXECUTORS => .Some("java.util.concurrent.Executors")
+        CLS_COMPLETABLE_FUTURE => .Some("java.util.concurrent.CompletableFuture")
+        CLS_TIME_UNIT => .Some("java.util.concurrent.TimeUnit")
+        CLS_CYCLIC_BARRIER => .Some("java.util.concurrent.CyclicBarrier")
+        CLS_SEMAPHORE => .Some("java.util.concurrent.Semaphore")
+        CLS_FUTURE_TASK => .Some("java.util.concurrent.FutureTask")
+        CLS_LINKED_BLOCKING_QUEUE => .Some("java.util.concurrent.LinkedBlockingQueue")
+        CLS_LOCK => .Some("java.util.concurrent.locks.Lock")
+        CLS_READ_WRITE_LOCK => .Some("java.util.concurrent.locks.ReadWriteLock")
+        CLS_REENTRANT_LOCK => .Some("java.util.concurrent.locks.ReentrantLock")
+        CLS_REENTRANT_READ_WRITE_LOCK => .Some("java.util.concurrent.locks.ReentrantReadWriteLock")
+        CLS_RW_READ_LOCK => .Some("java.util.concurrent.locks.ReentrantReadWriteLock$$ReadLock")
+        CLS_RW_WRITE_LOCK => .Some("java.util.concurrent.locks.ReentrantReadWriteLock$$WriteLock")
+        CLS_MANAGEMENT_FACTORY => .Some("java.lang.management.ManagementFactory")
+        CLS_THREAD_MX_BEAN => .Some("java.lang.management.ThreadMXBean")
+        CLS_HOTSPOT_THREAD_IMPL => .Some("com.sun.management.internal.HotSpotThreadImpl")
         _ => .None
     }
 }
@@ -712,6 +1313,169 @@ pub fn std_class_id_by_name(name: str) -> Option<u32> {
         "[Z" | "boolean[]" | "booleans" => .Some(CLS_BOOL_ARRAY)
         "[Ljava.lang.Object;" | "Object[]" | "objects" => .Some(CLS_OBJECT_ARRAY)
         "[Ljava.lang.String;" | "String[]" => .Some(CLS_STRING_ARRAY)
+        "long" => .Some(CLS_PRIM_LONG)
+        "int" => .Some(CLS_PRIM_INT)
+        "short" => .Some(CLS_PRIM_SHORT)
+        "byte" => .Some(CLS_PRIM_BYTE)
+        "double" => .Some(CLS_PRIM_DOUBLE)
+        "float" => .Some(CLS_PRIM_FLOAT)
+        "char" => .Some(CLS_PRIM_CHAR)
+        "boolean" => .Some(CLS_PRIM_BOOLEAN)
+        "void" => .Some(CLS_PRIM_VOID)
+        "Void" | "java.lang.Void" => .Some(CLS_VOID)
+        "Runnable" | "java.lang.Runnable" => .Some(CLS_RUNNABLE)
+        "AutoCloseable" | "java.lang.AutoCloseable" => .Some(CLS_AUTO_CLOSEABLE)
+        "Appendable" | "java.lang.Appendable" => .Some(CLS_APPENDABLE)
+        "StrictMath" | "java.lang.StrictMath" => .Some(CLS_STRICT_MATH)
+        "Runtime" | "java.lang.Runtime" => .Some(CLS_RUNTIME)
+        "StackTraceElement" | "java.lang.StackTraceElement" => .Some(CLS_STACK_TRACE_ELEMENT)
+        "[Ljava.lang.StackTraceElement;" | "StackTraceElement[]" => .Some(CLS_STACK_TRACE_ELEMENT_ARRAY)
+        "[Ljava.lang.Throwable;" | "Throwable[]" => .Some(CLS_THROWABLE_ARRAY)
+        "java.lang.Thread$$Builder$$OfVirtual" => .Some(CLS_THREAD_BUILDER_VIRTUAL)
+        "ArityException" | "clojure.lang.ArityException" => .Some(CLS_ARITY_EXCEPTION)
+        "InterruptedException" | "java.lang.InterruptedException" => .Some(CLS_INTERRUPTED_EXCEPTION)
+        "NegativeArraySizeException" | "java.lang.NegativeArraySizeException" => .Some(CLS_NEGATIVE_ARRAY_SIZE_EXCEPTION)
+        "java.util.NoSuchElementException" => .Some(CLS_NO_SUCH_ELEMENT_EXCEPTION)
+        "java.util.InputMismatchException" => .Some(CLS_INPUT_MISMATCH_EXCEPTION)
+        "java.util.IllegalFormatException" => .Some(CLS_ILLEGAL_FORMAT_EXCEPTION)
+        "java.util.FormatFlagsConversionMismatchException" => .Some(CLS_FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION)
+        "java.util.IllegalFormatConversionException" => .Some(CLS_ILLEGAL_FORMAT_CONVERSION_EXCEPTION)
+        "java.util.UnknownFormatConversionException" => .Some(CLS_UNKNOWN_FORMAT_CONVERSION_EXCEPTION)
+        "java.sql.SQLException" => .Some(CLS_SQL_EXCEPTION)
+        "java.net.URISyntaxException" => .Some(CLS_URI_SYNTAX_EXCEPTION)
+        "java.net.MalformedURLException" => .Some(CLS_MALFORMED_URL_EXCEPTION)
+        "java.io.FileNotFoundException" => .Some(CLS_FILE_NOT_FOUND_EXCEPTION)
+        "java.io.EOFException" => .Some(CLS_EOF_EXCEPTION)
+        "java.util.zip.ZipException" => .Some(CLS_ZIP_EXCEPTION)
+        "java.util.zip.DataFormatException" => .Some(CLS_DATA_FORMAT_EXCEPTION)
+        "java.nio.BufferUnderflowException" => .Some(CLS_BUFFER_UNDERFLOW_EXCEPTION)
+        "java.nio.BufferOverflowException" => .Some(CLS_BUFFER_OVERFLOW_EXCEPTION)
+        "java.nio.ReadOnlyBufferException" => .Some(CLS_READ_ONLY_BUFFER_EXCEPTION)
+        "java.util.concurrent.CompletionException" => .Some(CLS_COMPLETION_EXCEPTION)
+        "java.util.concurrent.ExecutionException" => .Some(CLS_EXECUTION_EXCEPTION)
+        "java.util.concurrent.CancellationException" => .Some(CLS_CANCELLATION_EXCEPTION)
+        "java.util.concurrent.TimeoutException" => .Some(CLS_TIMEOUT_EXCEPTION)
+        "java.util.concurrent.BrokenBarrierException" => .Some(CLS_BROKEN_BARRIER_EXCEPTION)
+        "ClassNotFoundException" | "java.lang.ClassNotFoundException" => .Some(CLS_CLASS_NOT_FOUND_EXCEPTION)
+        "java.util.regex.PatternSyntaxException" => .Some(CLS_PATTERN_SYNTAX_EXCEPTION)
+        "IllegalMonitorStateException" | "java.lang.IllegalMonitorStateException" => .Some(CLS_ILLEGAL_MONITOR_STATE_EXCEPTION)
+        "IllegalThreadStateException" | "java.lang.IllegalThreadStateException" => .Some(CLS_ILLEGAL_THREAD_STATE_EXCEPTION)
+        "ILookup" | "clojure.lang.ILookup" => .Some(CLS_ILOOKUP)
+        "IExceptionInfo" | "clojure.lang.IExceptionInfo" => .Some(CLS_IEXCEPTION_INFO)
+        "Sequential" | "clojure.lang.Sequential" => .Some(CLS_SEQUENTIAL)
+        "Seqable" | "clojure.lang.Seqable" => .Some(CLS_SEQABLE)
+        "Counted" | "clojure.lang.Counted" => .Some(CLS_COUNTED)
+        "IPersistentCollection" | "clojure.lang.IPersistentCollection" => .Some(CLS_IPERSISTENT_COLLECTION)
+        "Associative" | "clojure.lang.Associative" => .Some(CLS_ASSOCIATIVE)
+        "IPersistentStack" | "clojure.lang.IPersistentStack" => .Some(CLS_IPERSISTENT_STACK)
+        "IPersistentList" | "clojure.lang.IPersistentList" => .Some(CLS_IPERSISTENT_LIST)
+        "Indexed" | "clojure.lang.Indexed" => .Some(CLS_INDEXED)
+        "IndexedSeq" | "clojure.lang.IndexedSeq" => .Some(CLS_INDEXED_SEQ)
+        "Reversible" | "clojure.lang.Reversible" => .Some(CLS_REVERSIBLE)
+        "IReduce" | "clojure.lang.IReduce" => .Some(CLS_IREDUCE)
+        "IMeta" | "clojure.lang.IMeta" => .Some(CLS_IMETA)
+        "IObj" | "clojure.lang.IObj" => .Some(CLS_IOBJ)
+        "IReference" | "clojure.lang.IReference" => .Some(CLS_IREFERENCE)
+        "IHashEq" | "clojure.lang.IHashEq" => .Some(CLS_IHASHEQ)
+        "IPending" | "clojure.lang.IPending" => .Some(CLS_IPENDING)
+        "IBlockingDeref" | "clojure.lang.IBlockingDeref" => .Some(CLS_IBLOCKING_DEREF)
+        "Fn" | "clojure.lang.Fn" => .Some(CLS_FN)
+        "APersistentMap" | "clojure.lang.APersistentMap" => .Some(CLS_APERSISTENT_MAP)
+        "PersistentArrayMap" | "clojure.lang.PersistentArrayMap" => .Some(CLS_PERSISTENT_ARRAY_MAP)
+        "PersistentTreeMap" | "clojure.lang.PersistentTreeMap" => .Some(CLS_PERSISTENT_TREE_MAP)
+        "PersistentTreeSet" | "clojure.lang.PersistentTreeSet" => .Some(CLS_PERSISTENT_TREE_SET)
+        "PersistentQueue" | "clojure.lang.PersistentQueue" => .Some(CLS_PERSISTENT_QUEUE)
+        "LazySeq" | "clojure.lang.LazySeq" => .Some(CLS_LAZY_SEQ)
+        "MapEntry" | "clojure.lang.MapEntry" => .Some(CLS_MAP_ENTRY)
+        "Namespace" | "clojure.lang.Namespace" => .Some(CLS_NAMESPACE)
+        "RT" | "clojure.lang.RT" => .Some(CLS_RT)
+        "Murmur3" | "clojure.lang.Murmur3" => .Some(CLS_MURMUR3)
+        "Util" | "clojure.lang.Util" => .Some(CLS_UTIL)
+        "java.io.Serializable" => .Some(CLS_SERIALIZABLE)
+        "java.io.Closeable" => .Some(CLS_CLOSEABLE)
+        "java.io.Flushable" => .Some(CLS_FLUSHABLE)
+        "java.io.InputStream" => .Some(CLS_INPUT_STREAM)
+        "java.io.OutputStream" => .Some(CLS_OUTPUT_STREAM)
+        "java.io.FilterInputStream" => .Some(CLS_FILTER_INPUT_STREAM)
+        "java.io.FilterOutputStream" => .Some(CLS_FILTER_OUTPUT_STREAM)
+        "java.io.ByteArrayInputStream" => .Some(CLS_BYTE_ARRAY_INPUT_STREAM)
+        "java.io.ByteArrayOutputStream" => .Some(CLS_BYTE_ARRAY_OUTPUT_STREAM)
+        "java.io.FileInputStream" => .Some(CLS_FILE_INPUT_STREAM)
+        "java.io.FileOutputStream" => .Some(CLS_FILE_OUTPUT_STREAM)
+        "java.io.StringReader" => .Some(CLS_STRING_READER)
+        "java.io.PrintStream" => .Some(CLS_PRINT_STREAM)
+        "java.nio.Buffer" => .Some(CLS_BUFFER)
+        "java.nio.IntBuffer" => .Some(CLS_INT_BUFFER)
+        "java.nio.ShortBuffer" => .Some(CLS_SHORT_BUFFER)
+        "java.nio.LongBuffer" => .Some(CLS_LONG_BUFFER)
+        "java.nio.DoubleBuffer" => .Some(CLS_DOUBLE_BUFFER)
+        "java.nio.CharBuffer" => .Some(CLS_CHAR_BUFFER)
+        "java.nio.charset.Charset" => .Some(CLS_CHARSET)
+        "java.nio.charset.StandardCharsets" => .Some(CLS_STANDARD_CHARSETS)
+        "java.nio.file.Files" => .Some(CLS_FILES)
+        "java.nio.file.Paths" => .Some(CLS_PATHS)
+        "java.nio.file.FileSystems" => .Some(CLS_FILE_SYSTEMS)
+        "java.nio.file.FileSystem" => .Some(CLS_FILE_SYSTEM)
+        "java.nio.file.attribute.FileAttribute" => .Some(CLS_FILE_ATTRIBUTE)
+        "java.util.zip.Checksum" => .Some(CLS_CHECKSUM)
+        "java.util.zip.Deflater" => .Some(CLS_DEFLATER)
+        "java.util.zip.Inflater" => .Some(CLS_INFLATER)
+        "java.util.zip.InflaterInputStream" => .Some(CLS_INFLATER_INPUT_STREAM)
+        "java.util.zip.GZIPInputStream" => .Some(CLS_GZIP_INPUT_STREAM)
+        "java.util.zip.GZIPOutputStream" => .Some(CLS_GZIP_OUTPUT_STREAM)
+        "java.net.URI" => .Some(CLS_URI)
+        "java.net.URL" => .Some(CLS_URL)
+        "java.util.Comparator" => .Some(CLS_COMPARATOR)
+        "java.util.Iterator" => .Some(CLS_ITERATOR)
+        "java.util.Queue" => .Some(CLS_QUEUE)
+        "java.util.Deque" => .Some(CLS_DEQUE)
+        "java.util.SortedMap" => .Some(CLS_SORTED_MAP)
+        "java.util.NavigableMap" => .Some(CLS_NAVIGABLE_MAP)
+        "java.util.SortedSet" => .Some(CLS_SORTED_SET)
+        "java.util.NavigableSet" => .Some(CLS_NAVIGABLE_SET)
+        "java.util.TimeZone" => .Some(CLS_TIME_ZONE)
+        "java.util.Arrays" => .Some(CLS_ARRAYS)
+        "java.util.Objects" => .Some(CLS_OBJECTS)
+        "java.util.Base64" => .Some(CLS_BASE64)
+        "java.util.Base64$$Encoder" => .Some(CLS_BASE64_ENCODER)
+        "java.util.Base64$$Decoder" => .Some(CLS_BASE64_DECODER)
+        "java.util.Collections" => .Some(CLS_COLLECTIONS)
+        "java.util.Random" => .Some(CLS_RANDOM)
+        "java.util.Date" => .Some(CLS_DATE)
+        "java.sql.Date" => .Some(CLS_SQL_DATE)
+        "java.sql.Timestamp" => .Some(CLS_SQL_TIMESTAMP)
+        "java.util.TreeMap" => .Some(CLS_TREE_MAP)
+        "java.util.TreeSet" => .Some(CLS_TREE_SET)
+        "java.util.LinkedList" => .Some(CLS_LINKED_LIST)
+        "java.util.LinkedHashMap" => .Some(CLS_LINKED_HASH_MAP)
+        "java.util.Properties" => .Some(CLS_PROPERTIES)
+        "java.util.Optional" => .Some(CLS_OPTIONAL)
+        "java.util.StringJoiner" => .Some(CLS_STRING_JOINER)
+        "java.util.Scanner" => .Some(CLS_SCANNER)
+        "java.util.regex.Matcher" => .Some(CLS_MATCHER)
+        "java.util.concurrent.Executor" => .Some(CLS_EXECUTOR)
+        "java.util.concurrent.ExecutorService" => .Some(CLS_EXECUTOR_SERVICE)
+        "java.util.concurrent.ScheduledExecutorService" => .Some(CLS_SCHEDULED_EXECUTOR_SERVICE)
+        "java.util.concurrent.Callable" => .Some(CLS_CALLABLE)
+        "java.util.concurrent.Future" => .Some(CLS_FUTURE)
+        "java.util.concurrent.ThreadFactory" => .Some(CLS_THREAD_FACTORY)
+        "java.util.concurrent.BlockingQueue" => .Some(CLS_BLOCKING_QUEUE)
+        "java.util.concurrent.Executors" => .Some(CLS_EXECUTORS)
+        "java.util.concurrent.CompletableFuture" => .Some(CLS_COMPLETABLE_FUTURE)
+        "java.util.concurrent.TimeUnit" => .Some(CLS_TIME_UNIT)
+        "java.util.concurrent.CyclicBarrier" => .Some(CLS_CYCLIC_BARRIER)
+        "java.util.concurrent.Semaphore" => .Some(CLS_SEMAPHORE)
+        "java.util.concurrent.FutureTask" => .Some(CLS_FUTURE_TASK)
+        "java.util.concurrent.LinkedBlockingQueue" => .Some(CLS_LINKED_BLOCKING_QUEUE)
+        "java.util.concurrent.locks.Lock" => .Some(CLS_LOCK)
+        "java.util.concurrent.locks.ReadWriteLock" => .Some(CLS_READ_WRITE_LOCK)
+        "java.util.concurrent.locks.ReentrantLock" => .Some(CLS_REENTRANT_LOCK)
+        "java.util.concurrent.locks.ReentrantReadWriteLock" => .Some(CLS_REENTRANT_READ_WRITE_LOCK)
+        "java.util.concurrent.locks.ReentrantReadWriteLock$$ReadLock" => .Some(CLS_RW_READ_LOCK)
+        "java.util.concurrent.locks.ReentrantReadWriteLock$$WriteLock" => .Some(CLS_RW_WRITE_LOCK)
+        "java.lang.management.ManagementFactory" => .Some(CLS_MANAGEMENT_FACTORY)
+        "java.lang.management.ThreadMXBean" => .Some(CLS_THREAD_MX_BEAN)
+        "com.sun.management.internal.HotSpotThreadImpl" => .Some(CLS_HOTSPOT_THREAD_IMPL)
         _ => .None
     }
 }
@@ -723,19 +1487,81 @@ pub fn std_class_fqcn_by_name(name: str) -> Option<str> {
     .None
 }
 
+pub fn from_var_ns_throwable_id(vm_cid: u32) -> u32 {
+    match vm_cid {
+        jolt.vm.var_ns.CLASS_OBJECT => CLS_OBJECT
+        jolt.vm.var_ns.CLASS_THROWABLE => CLS_THROWABLE
+        jolt.vm.var_ns.CLASS_EXCEPTION => CLS_EXCEPTION
+        jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION => CLS_RUNTIME_EXCEPTION
+        jolt.vm.var_ns.CLASS_ILLEGAL_STATE => CLS_ILLEGAL_STATE_EXCEPTION
+        jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT => CLS_ILLEGAL_ARGUMENT_EXCEPTION
+        jolt.vm.var_ns.CLASS_ARITHMETIC => CLS_ARITHMETIC_EXCEPTION
+        jolt.vm.var_ns.CLASS_CLASS_CAST => CLS_CLASS_CAST_EXCEPTION
+        jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS => CLS_INDEX_OUT_OF_BOUNDS_EXCEPTION
+        jolt.vm.var_ns.CLASS_ARITY => CLS_ARITY_EXCEPTION
+        jolt.vm.var_ns.CLASS_EXCEPTION_INFO => CLS_EXCEPTION_INFO
+        jolt.vm.var_ns.CLASS_ASSERTION_ERROR => CLS_ASSERTION_ERROR
+        jolt.vm.var_ns.CLASS_ERROR => CLS_ERROR
+        jolt.vm.var_ns.CLASS_INTERRUPTED => CLS_INTERRUPTED_EXCEPTION
+        _ => if vm_cid >= CLS_THROWABLE { vm_cid } else { CLS_RUNTIME_EXCEPTION }
+    }
+}
+
 pub fn to_var_ns_throwable_id(cls_id: u32) -> Option<u32> {
     match cls_id {
         CLS_THROWABLE => .Some(jolt.vm.var_ns.CLASS_THROWABLE)
         CLS_ERROR => .Some(jolt.vm.var_ns.CLASS_ERROR)
         CLS_ASSERTION_ERROR => .Some(jolt.vm.var_ns.CLASS_ASSERTION_ERROR)
-        CLS_EXCEPTION | CLS_IO_EXCEPTION | CLS_PARSE_EXCEPTION | CLS_ILLEGAL_ACCESS_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_EXCEPTION)
-        CLS_RUNTIME_EXCEPTION | CLS_NULL_POINTER_EXCEPTION | CLS_UNSUPPORTED_OPERATION_EXCEPTION | CLS_ARRAY_STORE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION)
-        CLS_ILLEGAL_STATE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_STATE)
-        CLS_ILLEGAL_ARGUMENT_EXCEPTION | CLS_NUMBER_FORMAT_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT)
+        CLS_INTERRUPTED_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_INTERRUPTED)
+        CLS_EXCEPTION | CLS_IO_EXCEPTION | CLS_PARSE_EXCEPTION | CLS_ILLEGAL_ACCESS_EXCEPTION
+            | CLS_SQL_EXCEPTION | CLS_URI_SYNTAX_EXCEPTION | CLS_MALFORMED_URL_EXCEPTION
+            | CLS_FILE_NOT_FOUND_EXCEPTION | CLS_EOF_EXCEPTION | CLS_ZIP_EXCEPTION
+            | CLS_DATA_FORMAT_EXCEPTION | CLS_EXECUTION_EXCEPTION | CLS_TIMEOUT_EXCEPTION
+            | CLS_BROKEN_BARRIER_EXCEPTION | CLS_CLASS_NOT_FOUND_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_EXCEPTION)
+        CLS_RUNTIME_EXCEPTION | CLS_NULL_POINTER_EXCEPTION | CLS_UNSUPPORTED_OPERATION_EXCEPTION
+            | CLS_ARRAY_STORE_EXCEPTION | CLS_NEGATIVE_ARRAY_SIZE_EXCEPTION
+            | CLS_NO_SUCH_ELEMENT_EXCEPTION | CLS_INPUT_MISMATCH_EXCEPTION
+            | CLS_BUFFER_UNDERFLOW_EXCEPTION | CLS_BUFFER_OVERFLOW_EXCEPTION
+            | CLS_READ_ONLY_BUFFER_EXCEPTION | CLS_COMPLETION_EXCEPTION
+            | CLS_ILLEGAL_MONITOR_STATE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION)
+        CLS_ILLEGAL_STATE_EXCEPTION | CLS_CANCELLATION_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_STATE)
+        CLS_ILLEGAL_ARGUMENT_EXCEPTION | CLS_NUMBER_FORMAT_EXCEPTION
+            | CLS_ILLEGAL_FORMAT_EXCEPTION | CLS_FORMAT_FLAGS_CONVERSION_MISMATCH_EXCEPTION
+            | CLS_ILLEGAL_FORMAT_CONVERSION_EXCEPTION | CLS_UNKNOWN_FORMAT_CONVERSION_EXCEPTION
+            | CLS_PATTERN_SYNTAX_EXCEPTION | CLS_ILLEGAL_THREAD_STATE_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT)
         CLS_CLASS_CAST_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_CLASS_CAST)
         CLS_ARITHMETIC_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ARITHMETIC)
         CLS_INDEX_OUT_OF_BOUNDS_EXCEPTION | CLS_ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION | CLS_STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS)
+        CLS_ARITY_EXCEPTION => .Some(jolt.vm.var_ns.CLASS_ARITY)
         CLS_EXCEPTION_INFO => .Some(jolt.vm.var_ns.CLASS_EXCEPTION_INFO)
+        _ => .None
+    }
+}
+
+pub fn is_primitive_class(id: u32) -> bool {
+    id >= CLS_PRIM_LONG && id <= CLS_PRIM_VOID
+}
+
+pub fn is_array_class(id: u32) -> bool {
+    (id >= CLS_LONG_ARRAY && id <= CLS_STRING_ARRAY)
+        || id == CLS_STACK_TRACE_ELEMENT_ARRAY
+        || id == CLS_THROWABLE_ARRAY
+}
+
+pub fn array_component_type(id: u32) -> Option<u32> {
+    match id {
+        CLS_LONG_ARRAY => .Some(CLS_PRIM_LONG)
+        CLS_INT_ARRAY => .Some(CLS_PRIM_INT)
+        CLS_SHORT_ARRAY => .Some(CLS_PRIM_SHORT)
+        CLS_BYTE_ARRAY => .Some(CLS_PRIM_BYTE)
+        CLS_DOUBLE_ARRAY => .Some(CLS_PRIM_DOUBLE)
+        CLS_FLOAT_ARRAY => .Some(CLS_PRIM_FLOAT)
+        CLS_CHAR_ARRAY => .Some(CLS_PRIM_CHAR)
+        CLS_BOOL_ARRAY => .Some(CLS_PRIM_BOOLEAN)
+        CLS_OBJECT_ARRAY => .Some(CLS_OBJECT)
+        CLS_STRING_ARRAY => .Some(CLS_STRING)
+        CLS_STACK_TRACE_ELEMENT_ARRAY => .Some(CLS_STACK_TRACE_ELEMENT)
+        CLS_THROWABLE_ARRAY => .Some(CLS_THROWABLE)
         _ => .None
     }
 }

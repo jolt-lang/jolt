@@ -1,0 +1,600 @@
+namespace jolt.rt.tests_jvm_fs
+
+// Permanent regression tests for Phase 6B-2B JVM Interop Expansion & babashka.fs helpers:
+//   - jolt_rt_jvm_class_hierarchy_expanded
+//   - jolt_rt_jvm_clojure_lang
+//   - jolt_rt_jvm_lang_and_math
+//   - jolt_rt_jvm_io_nio_zip_net
+//   - jolt_rt_jvm_util_regex_conc_mgmt
+//   - jolt_rt_fs_expanded
+
+priv fn expect_i64(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64 {
+    let .Some(n) = jolt.vm.ops.as_i64_exact(heap, v) else {
+        assert false
+        return 0
+    }
+    n
+}
+
+priv fn expect_bool(v: jolt.vm.value.JVal) -> bool {
+    assert v.is_bool()
+    v.as_bool()
+}
+
+priv fn expect_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    assert v.is_string()
+    jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id())
+}
+
+priv fn expect_ok(r: Result<jolt.vm.value.JVal, str>) -> jolt.vm.value.JVal {
+    match r {
+        .Ok(v) => v
+        .Err(e) => {
+            dbg("unexpected err: $e")
+            assert false
+            jolt.vm.value.JVal.nil()
+        }
+    }
+}
+
+priv fn expect_err_contains(r: Result<jolt.vm.value.JVal, str>, needle: str) {
+    match r {
+        .Ok(_) => {
+            dbg("expected error containing '$needle'")
+            assert false
+        }
+        .Err(e) => {
+            if !e.contains(needle) {
+                dbg("expected error containing '$needle', got '$e'")
+                assert false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 1. Class Hierarchy & class_of_val Throwable fix
+// ============================================================================
+
+test "jolt_rt_jvm_class_hierarchy_expanded" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    // Core clojure.lang interfaces & classes requested in Phase 6B-2B
+    let names: Vec<str> = [
+        "clojure.lang.ILookup", "clojure.lang.IExceptionInfo", "clojure.lang.ISeq",
+        "clojure.lang.Sequential", "clojure.lang.Seqable", "clojure.lang.IndexedSeq",
+        "clojure.lang.Counted", "clojure.lang.IReference", "clojure.lang.IReduceInit",
+        "clojure.lang.Associative", "clojure.lang.IPersistentVector", "clojure.lang.IPersistentMap",
+        "clojure.lang.APersistentMap", "clojure.lang.IPersistentSet", "clojure.lang.IPersistentCollection",
+        "clojure.lang.IFn", "clojure.lang.Fn", "clojure.lang.RT", "clojure.lang.Murmur3",
+        "clojure.lang.PersistentQueue", "clojure.lang.PersistentList", "clojure.lang.Symbol",
+        "clojure.lang.Keyword", "clojure.lang.Var", "clojure.lang.ExceptionInfo",
+        "java.lang.StackTraceElement", "java.util.FormatFlagsConversionMismatchException",
+        "java.util.IllegalFormatConversionException", "java.util.UnknownFormatConversionException",
+        "java.lang.NegativeArraySizeException", "java.lang.NumberFormatException",
+        "java.lang.ArrayIndexOutOfBoundsException", "java.lang.IndexOutOfBoundsException",
+        "java.lang.ArithmeticException", "java.lang.ClassCastException",
+        "java.lang.NullPointerException", "java.lang.IllegalArgumentException",
+        "java.lang.IllegalStateException", "java.lang.UnsupportedOperationException",
+        "java.sql.SQLException", "java.net.URISyntaxException",
+        "java.lang.management.ManagementFactory", "java.lang.management.ThreadMXBean"
+    ]
+    for nm in names {
+        if jolt.rt.jvm_classes.resolve_class_name(reg, nm).is_none() {
+            dbg("missing class $nm")
+            assert false
+        }
+    }
+
+    // Critical corpus #73: ISeq does NOT extend Sequential
+    assert !jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_ISEQ, jolt.rt.jvm_classes.CLS_SEQUENTIAL)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_INDEXED_SEQ, jolt.rt.jvm_classes.CLS_ISEQ)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_IPERSISTENT_VECTOR, jolt.rt.jvm_classes.CLS_ASSOCIATIVE)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_PERSISTENT_LIST, jolt.rt.jvm_classes.CLS_SEQUENTIAL)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_EXCEPTION_INFO, jolt.rt.jvm_classes.CLS_IEXCEPTION_INFO)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_APERSISTENT_MAP, jolt.rt.jvm_classes.CLS_IPERSISTENT_MAP)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_HOTSPOT_THREAD_IMPL, jolt.rt.jvm_classes.CLS_THREAD_MX_BEAN)
+
+    // class_of_val fix for .Throwable (no collision with CLS_OBJECT..CLS_FLOAT)
+    let iae = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "IllegalArgumentException", [jolt.vm.heap.alloc_string(mut heap, "boom")]))
+    let iae_cid = jolt.rt.jvm_classes.class_of_val(heap, iae)
+    assert iae_cid == jolt.rt.jvm_classes.CLS_ILLEGAL_ARGUMENT_EXCEPTION
+    assert jolt.rt.jvm_classes.class_name_by_id(reg, iae_cid) == .Some("java.lang.IllegalArgumentException")
+    let iae_cls = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, iae, "getClass", []))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, iae_cls, "getName", []))) == "java.lang.IllegalArgumentException"
+
+    // Class/forName & primitive TYPE
+    let str_cls = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Class", "forName", [jolt.vm.heap.alloc_string(mut heap, "java.lang.String")]))
+    assert str_cls.is_class() && str_cls.as_class_id() == jolt.rt.jvm_classes.CLS_STRING
+    expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Class", "forName", [jolt.vm.heap.alloc_string(mut heap, "no.such.Clazz")]), "ClassNotFoundException")
+
+    let int_type = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Integer", "TYPE", []))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, int_type, "getName", []))) == "int"
+    let long_type = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Long", "TYPE", []))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, long_type, "getName", []))) == "long"
+
+    // Array class name & getComponentType
+    let ia = expect_ok(jolt.rt.jvm_nio_util.make_int_array(mut heap, mut store, 3))
+    let ia_cls = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ia, "getClass", []))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ia_cls, "isArray", [])))
+    let comp = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ia_cls, "getComponentType", []))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, comp, "getName", []))) == "int"
+}
+
+// ============================================================================
+// 2. clojure.lang.* (Murmur3, Persistent*, Symbol, Keyword, ExceptionInfo, RT, Var)
+// ============================================================================
+
+test "jolt_rt_jvm_clojure_lang" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    // Murmur3
+    let h1 = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.Murmur3", "hashInt", [jolt.vm.value.JVal.fixnum(42)])))
+    let h2 = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.Murmur3", "hashInt", [jolt.vm.value.JVal.fixnum(42)])))
+    assert h1 == h2
+    let hs = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.Murmur3", "hashUnencodedChars", [jolt.vm.heap.alloc_string(mut heap, "abc")])))
+    assert hs != 0
+
+    // PersistentQueue/EMPTY & PersistentList/create
+    let q0 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.PersistentQueue", "EMPTY", []))
+    assert jolt.rt.jvm_classes.class_of_val(heap, q0) == jolt.rt.jvm_classes.CLS_PERSISTENT_QUEUE
+    let q1 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.RT", "conj", [q0, jolt.vm.value.JVal.fixnum(1)]))
+    let q2 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.RT", "conj", [q1, jolt.vm.value.JVal.fixnum(2)]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.RT", "peek", [q2]))) == 1
+    let q3 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.RT", "pop", [q2]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.RT", "peek", [q3]))) == 2
+
+    let v = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.RT", "vector", [jolt.vm.value.JVal.fixnum(10), jolt.vm.value.JVal.fixnum(20)]))
+    let lst = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.PersistentList", "create", [v]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.RT", "count", [lst]))) == 2
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.RT", "first", [lst]))) == 10
+
+    // Symbol/intern
+    let sym = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.Symbol", "intern", [jolt.vm.heap.alloc_string(mut heap, "my.ns/foo")]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sym, "getNamespace", []))) == "my.ns"
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sym, "getName", []))) == "foo"
+
+    // Keyword/intern & non-interning Keyword/find
+    let before_kw_len = heap.intern.keywords.entries.len()
+    let missing_kw = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.Keyword", "find", [jolt.vm.heap.alloc_string(mut heap, "never_interned_kw_xyz")]))
+    assert missing_kw.is_nil()
+    assert heap.intern.keywords.entries.len() == before_kw_len
+    let kw = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.Keyword", "intern", [jolt.vm.heap.alloc_string(mut heap, "my.ns"), jolt.vm.heap.alloc_string(mut heap, "bar")]))
+    let found_kw = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.Keyword", "find", [jolt.vm.heap.alloc_string(mut heap, "my.ns/bar")]))
+    assert found_kw.word == kw.word
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, kw, "toString", []))) == ":my.ns/bar"
+
+    // ExceptionInfo (rejects nil data)
+    let m0 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.PersistentArrayMap", "EMPTY", []))
+    let kw_a = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.Keyword", "intern", [jolt.vm.heap.alloc_string(mut heap, "a")]))
+    let m1 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.RT", "assoc", [m0, kw_a, jolt.vm.value.JVal.fixnum(99)]))
+    let ex = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "clojure.lang.ExceptionInfo", [jolt.vm.heap.alloc_string(mut heap, "oops"), m1]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ex, "getMessage", []))) == "oops"
+    let ex_data = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ex, "getData", []))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "clojure.lang.RT", "get", [ex_data, kw_a]))) == 99
+    expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "clojure.lang.ExceptionInfo", [jolt.vm.heap.alloc_string(mut heap, "bad"), jolt.vm.value.JVal.nil()]), "non-nil")
+
+    // Var (Vm-level helpers ready for Phase 6B-2A wiring)
+    let vm = jolt.vm.eval.Vm.new()
+    let ns_s = jolt.vm.heap.alloc_string(mut vm.heap, "user")
+    let nm_s = jolt.vm.heap.alloc_string(mut vm.heap, "phase6b2b-var")
+    let var_v = expect_ok(jolt.rt.jvm_clojure.dispatch_var_static(mut vm, "intern", [ns_s, nm_s, jolt.vm.value.JVal.fixnum(7)]))
+    assert expect_bool(expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "isBound", [])))
+    assert expect_bool(expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "isPublic", [])))
+    assert !expect_bool(expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "isDynamic", [])))
+    let _ = expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "setDynamic", []))
+    assert expect_bool(expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "isDynamic", [])))
+    let _ = expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "setMacro", []))
+    assert expect_bool(expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "isMacro", [])))
+    assert expect_i64(vm.heap, expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "deref", []))) == 7
+    let _ = expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "bindRoot", [jolt.vm.value.JVal.fixnum(42)]))
+    assert expect_i64(vm.heap, expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "deref", []))) == 42
+    assert expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "getThreadBinding", [])).is_nil()
+    let sym_q = expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "toSymbol", []))
+    let found_var = expect_ok(jolt.rt.jvm_clojure.dispatch_var_static(mut vm, "find", [sym_q]))
+    assert found_var.word == var_v.word
+    let _ = expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "unbindRoot", []))
+    assert !expect_bool(expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "isBound", [])))
+    let vsym = expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "sym", []))
+    assert vsym.is_sym_spelling()
+    assert !expect_ok(jolt.rt.jvm_clojure.dispatch_var_method(mut vm, var_v, "ns", [])).is_nil()
+}
+
+// ============================================================================
+// 3. java.lang.* & java.math.*
+// ============================================================================
+
+test "jolt_rt_jvm_lang_and_math" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    // Object ctor
+    let o1 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "Object", []))
+    let o2 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "Object", []))
+    assert o1.word != o2.word
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, o1, "equals", [o1])))
+    assert !expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, o1, "equals", [o2])))
+
+    // String ctors, getBytes, getChars, codePointAt, concat, replace, join, valueOf
+    let cs_utf8 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.nio.charset.Charset", "forName", [jolt.vm.heap.alloc_string(mut heap, "UTF-8")]))
+    let hello = jolt.vm.heap.alloc_string(mut heap, "hello")
+    let h_bytes = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, hello, "getBytes", [cs_utf8]))
+    let rebuilt = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "String", [h_bytes, cs_utf8]))
+    assert expect_str(heap, rebuilt) == "hello"
+    let ca = expect_ok(jolt.rt.jvm_nio_util.make_char_array(mut heap, mut store, 3))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, hello, "getChars", [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(4), ca, jolt.vm.value.JVal.fixnum(0)]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "String", "valueOf", [ca]))) == "ell"
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, hello, "codePointAt", [jolt.vm.value.JVal.fixnum(0)]))) == 104
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, hello, "concat", [jolt.vm.heap.alloc_string(mut heap, "!")]))) == "hello!"
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, hello, "replace", [jolt.vm.heap.alloc_string(mut heap, "l"), jolt.vm.heap.alloc_string(mut heap, "L")]))) == "heLLo"
+    let joined = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "String", "join", [jolt.vm.heap.alloc_string(mut heap, "-"), jolt.vm.heap.alloc_string(mut heap, "a"), jolt.vm.heap.alloc_string(mut heap, "b"), jolt.vm.heap.alloc_string(mut heap, "c")]))
+    assert expect_str(heap, joined) == "a-b-c"
+
+    // StringBuilder / StringBuffer
+    let sb = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "StringBuilder", [jolt.vm.value.JVal.fixnum(20)]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sb, "capacity", []))) == 20
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sb, "append", [jolt.vm.heap.alloc_string(mut heap, "acd")]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sb, "insert", [jolt.vm.value.JVal.fixnum(1), jolt.vm.heap.alloc_string(mut heap, "b")]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sb, "deleteCharAt", [jolt.vm.value.JVal.fixnum(2)]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sb, "setCharAt", [jolt.vm.value.JVal.fixnum(2), jolt.vm.value.JVal.char_val('z')]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sb, "length", []))) == 3
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sb, "toString", []))) == "abz"
+
+    // Integer / Short / Byte / Long / Float / Double (incl. hex float parsing)
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Integer", "decode", [jolt.vm.heap.alloc_string(mut heap, "0x10")]))) == 16
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Integer", "parseInt", [jolt.vm.heap.alloc_string(mut heap, "ff"), jolt.vm.value.JVal.fixnum(16)]))) == 255
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Integer", "toHexString", [jolt.vm.value.JVal.fixnum(255)]))) == "ff"
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Short", "parseShort", [jolt.vm.heap.alloc_string(mut heap, "-12")]))) == -12
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Byte", "parseByte", [jolt.vm.heap.alloc_string(mut heap, "127")]))) == 127
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Long", "signum", [jolt.vm.value.JVal.fixnum(-5)]))) == -1
+    let hf = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "parseDouble", [jolt.vm.heap.alloc_string(mut heap, "0x1.8p1")]))
+    assert jolt.vm.ops.num_to_f64(heap, hf) == .Some(3.0)
+
+    // Character
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Character", "getType", [jolt.vm.value.JVal.char_val('A')]))) == 1
+    let chs = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Character", "toChars", [jolt.vm.value.JVal.fixnum(0x1f600)]))
+    assert expect_i64(heap, jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.array_length(heap, store, chs).ok() ?? 0)) == 2
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Character", "isLetterOrDigit", [jolt.vm.value.JVal.char_val('7')])))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Character", "isJavaLetter", [jolt.vm.value.JVal.char_val('$')])))
+
+    // Math / StrictMath
+    let exp_val = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "getExponent", [jolt.vm.ops.make_double(mut heap, 8.0)])))
+    assert exp_val == 3
+    let nu = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "StrictMath", "nextUp", [jolt.vm.ops.make_double(mut heap, 1.0)]))
+    assert (jolt.vm.ops.num_to_f64(heap, nu) ?? 0.0) > 1.0
+    let na = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "nextAfter", [jolt.vm.ops.make_double(mut heap, 1.0), jolt.vm.ops.make_double(mut heap, 0.0)]))
+    assert (jolt.vm.ops.num_to_f64(heap, na) ?? 2.0) < 1.0
+
+    // System
+    let ih = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "System", "identityHashCode", [o1])))
+    assert ih == expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "System", "identityHashCode", [o1])))
+    let src_a = expect_ok(jolt.rt.jvm_nio_util.make_int_array(mut heap, mut store, 3))
+    let dst_a = expect_ok(jolt.rt.jvm_nio_util.make_int_array(mut heap, mut store, 3))
+    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(heap, mut store, src_a, 0, jolt.vm.value.JVal.fixnum(11)))
+    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(heap, mut store, src_a, 1, jolt.vm.value.JVal.fixnum(22)))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "System", "arraycopy", [src_a, jolt.vm.value.JVal.fixnum(0), dst_a, jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_nio_util.array_get(mut heap, store, dst_a, 2))) == 22
+    assert !expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "System", "getProperties", [])).is_nil()
+    assert !expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "System", "out", [])).is_nil()
+
+    // Throwable + StackTraceElement
+    let ex1 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "RuntimeException", [jolt.vm.heap.alloc_string(mut heap, "top")]))
+    let ex2 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "IllegalStateException", [jolt.vm.heap.alloc_string(mut heap, "sup")]))
+    let ste = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "StackTraceElement", [jolt.vm.heap.alloc_string(mut heap, "Foo"), jolt.vm.heap.alloc_string(mut heap, "bar"), jolt.vm.heap.alloc_string(mut heap, "Foo.java"), jolt.vm.value.JVal.fixnum(12)]))
+    let ste_arr = jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, [ste], jolt.rt.jvm_classes.CLS_STACK_TRACE_ELEMENT_ARRAY)
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ex1, "setStackTrace", [ste_arr]))
+    let got_st = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ex1, "getStackTrace", []))
+    assert (jolt.rt.jvm_nio_util.array_length(heap, store, got_st).ok() ?? 0) == 1
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ex1, "addSuppressed", [ex2]))
+    let got_sup = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ex1, "getSuppressed", []))
+    assert (jolt.rt.jvm_nio_util.array_length(heap, store, got_sup).ok() ?? 0) == 1
+
+    // BigInteger / BigDecimal
+    let bi = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.math.BigInteger", [jolt.vm.heap.alloc_string(mut heap, "12345678901234567890")]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bi, "signum", []))) == 1
+    let bd = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.math.BigDecimal", "valueOf", [jolt.vm.value.JVal.fixnum(12345), jolt.vm.value.JVal.fixnum(2)]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bd, "toString", []))) == "123.45"
+}
+
+// ============================================================================
+// 4. IO, NIO, Zip & Net
+// ============================================================================
+
+test "jolt_rt_jvm_io_nio_zip_net" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    // BAOS / BAIS / StringReader
+    let baos = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.io.ByteArrayOutputStream", []))
+    let payload_bs = jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, std.bytes.of_str("123456789"))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, baos, "write", [payload_bs]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, baos, "toString", []))) == "123456789"
+    let bais = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.io.ByteArrayInputStream", [payload_bs]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bais, "read", []))) == 49
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bais, "available", []))) == 8
+
+    let sr = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.io.StringReader", [jolt.vm.heap.alloc_string(mut heap, "xyz")]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sr, "read", []))) == 120
+
+    // File (pure VFS) + Paths / FileSystems / Files
+    let tmp = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.io.File", "createTempFile", [jolt.vm.heap.alloc_string(mut heap, "jolt"), jolt.vm.heap.alloc_string(mut heap, ".tmp")]))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, tmp, "exists", [])))
+    assert !expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, tmp, "getParentFile", [])).is_nil()
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, tmp, "delete", [])))
+    assert !expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, tmp, "exists", [])))
+
+    let p = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.nio.file.Paths", "get", [jolt.vm.heap.alloc_string(mut heap, "/tmp/demo"), jolt.vm.heap.alloc_string(mut heap, "a.txt")]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, p, "toString", []))) == "/tmp/demo/a.txt"
+    let fs = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.nio.file.FileSystems", "getDefault", []))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, fs, "getSeparator", []))) == "/"
+
+    // ByteBuffer direct / slice / asIntBuffer / nativeOrder / read-only exception
+    let bb = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.nio.ByteBuffer", "allocateDirect", [jolt.vm.value.JVal.fixnum(16)]))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb, "isDirect", [])))
+    let no = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.nio.ByteOrder", "nativeOrder", []))
+    assert !no.is_nil()
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb, "putInt", [jolt.vm.value.JVal.fixnum(0x11223344)]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb, "putInt", [jolt.vm.value.JVal.fixnum(0x55667788)]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb, "flip", []))
+    let ib = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb, "asIntBuffer", []))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ib, "get", [jolt.vm.value.JVal.fixnum(1)]))) == 0x55667788
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb, "position", [jolt.vm.value.JVal.fixnum(4)]))
+    let sl = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb, "slice", []))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sl, "getInt", [jolt.vm.value.JVal.fixnum(0)]))) == 0x55667788
+    let ro = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb, "asReadOnlyBuffer", []))
+    expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ro, "put", [jolt.vm.value.JVal.fixnum(1)]), "ReadOnlyBufferException")
+
+    // CharBuffer & StandardCharsets
+    let cb = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.nio.CharBuffer", "wrap", [jolt.vm.heap.alloc_string(mut heap, "abcd")]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, cb, "length", []))) == 4
+    let u8 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.nio.charset.StandardCharsets", "UTF_8", []))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, u8, "name", []))) == "UTF-8"
+
+    // CRC32 validation regression checks
+    let crc = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.zip.CRC32", []))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, crc, "update", [payload_bs]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, crc, "getValue", []))) == 0xcbf4_3926
+    expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, crc, "update", []), "No matching method update")
+    expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, crc, "update", [jolt.vm.value.JVal.nil()]), "NullPointerException")
+    expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, crc, "update", [payload_bs, jolt.vm.value.JVal.fixnum(5), jolt.vm.value.JVal.fixnum(10)]), "ArrayIndexOutOfBoundsException")
+    expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, crc, "update", [jolt.vm.ops.make_long(mut heap, 3_000_000_000)]), "ArithmeticException")
+
+    // Deflater / Inflater round-trip
+    let def = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.zip.Deflater", []))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, def, "setInput", [payload_bs]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, def, "finish", []))
+    let comp_buf = expect_ok(jolt.rt.jvm_nio_util.make_byte_array(mut heap, mut store, 128))
+    let comp_len = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, def, "deflate", [comp_buf])))
+    assert comp_len > 0
+
+    let inf = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.zip.Inflater", []))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, inf, "setInput", [comp_buf, jolt.vm.value.JVal.fixnum(0), jolt.vm.value.JVal.fixnum(comp_len)]))
+    let dec_buf = expect_ok(jolt.rt.jvm_nio_util.make_byte_array(mut heap, mut store, 64))
+    let dec_len = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, inf, "inflate", [dec_buf])))
+    assert dec_len == 9
+
+    // GZIPOutputStream / GZIPInputStream round-trip
+    let g_baos = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.io.ByteArrayOutputStream", []))
+    let gos = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.zip.GZIPOutputStream", [g_baos]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, gos, "write", [payload_bs]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, gos, "close", []))
+    let gz_bytes = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, g_baos, "toByteArray", []))
+    let g_bais = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.io.ByteArrayInputStream", [gz_bytes]))
+    let gis = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.zip.GZIPInputStream", [g_bais]))
+    let out_bs = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, gis, "readAllBytes", []))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "String", [out_bs]))) == "123456789"
+
+    // URI & URL
+    let uri = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.net.URI", [jolt.vm.heap.alloc_string(mut heap, "https://example.com:8443/a/b?x=1#top")]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, uri, "getHost", []))) == "example.com"
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, uri, "getPort", []))) == 8443
+    let url = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.net.URL", [jolt.vm.heap.alloc_string(mut heap, "https://example.com/p?q=1")]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, url, "getPath", []))) == "/p"
+}
+
+// ============================================================================
+// 5. Util, Regex (+ re-matcher bridge), Concurrency, ManagementFactory, GC
+// ============================================================================
+
+test "jolt_rt_jvm_util_regex_conc_mgmt" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    // TimeZone & Date
+    let tz = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.TimeZone", "getTimeZone", [jolt.vm.heap.alloc_string(mut heap, "GMT+05:30")]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, tz, "getRawOffset", []))) == 19_800_000
+    let dt = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.Date", [jolt.vm.value.JVal.fixnum(0)]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dt, "toString", []))) == "Thu Jan 01 00:00:00 UTC 1970"
+
+    // Arrays sort & toString
+    let arr = expect_ok(jolt.rt.jvm_nio_util.make_int_array(mut heap, mut store, 3))
+    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(heap, mut store, arr, 0, jolt.vm.value.JVal.fixnum(3)))
+    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(heap, mut store, arr, 1, jolt.vm.value.JVal.fixnum(1)))
+    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(heap, mut store, arr, 2, jolt.vm.value.JVal.fixnum(2)))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.Arrays", "sort", [arr]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.Arrays", "toString", [arr]))) == "[1, 2, 3]"
+
+    // Base64 encode/decode/wrap
+    let enc = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.Base64", "getEncoder", []))
+    let dec = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.Base64", "getDecoder", []))
+    let raw_hi = jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, std.bytes.of_str("hi"))
+    let b64_s = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, enc, "encodeToString", [raw_hi]))
+    assert expect_str(heap, b64_s) == "aGk="
+    let dec_bs = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dec, "decode", [b64_s]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "String", [dec_bs]))) == "hi"
+
+    // Collections unmodifiable throws UnsupportedOperationException
+    let sl = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.Collections", "singletonList", [jolt.vm.value.JVal.fixnum(7)]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sl, "size", []))) == 1
+    expect_err_contains(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sl, "add", [jolt.vm.value.JVal.fixnum(8)]), "UnsupportedOperationException")
+
+    // Random deterministic LCG
+    let rng = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.Random", [jolt.vm.value.JVal.fixnum(0)]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, rng, "nextInt", [jolt.vm.value.JVal.fixnum(100)]))) == 60
+
+    // TreeMap, TreeSet, LinkedList, LinkedHashMap (accessOrder)
+    let tm = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.TreeMap", []))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, tm, "put", [jolt.vm.value.JVal.fixnum(2), jolt.vm.heap.alloc_string(mut heap, "b")]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, tm, "put", [jolt.vm.value.JVal.fixnum(1), jolt.vm.heap.alloc_string(mut heap, "a")]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, tm, "firstKey", []))) == 1
+
+    let ts = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.TreeSet", []))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ts, "add", [jolt.vm.value.JVal.fixnum(5)]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ts, "add", [jolt.vm.value.JVal.fixnum(3)]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ts, "first", []))) == 3
+
+    let ll = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.LinkedList", []))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ll, "addFirst", [jolt.vm.value.JVal.fixnum(2)]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ll, "addFirst", [jolt.vm.value.JVal.fixnum(1)]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ll, "pollFirst", []))) == 1
+
+    let lhm = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.LinkedHashMap", [jolt.vm.value.JVal.fixnum(16), jolt.vm.ops.make_double(mut heap, 0.75), jolt.vm.value.JVal.true_val()]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, lhm, "put", [jolt.vm.heap.alloc_string(mut heap, "a"), jolt.vm.value.JVal.fixnum(1)]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, lhm, "put", [jolt.vm.heap.alloc_string(mut heap, "b"), jolt.vm.value.JVal.fixnum(2)]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, lhm, "get", [jolt.vm.heap.alloc_string(mut heap, "a")]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, lhm, "toString", []))) == "{b=2, a=1}"
+
+    // Optional, Comparator, StringJoiner, Scanner
+    let opt = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.Optional", "of", [jolt.vm.value.JVal.fixnum(9)]))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, opt, "isPresent", [])))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, opt, "get", []))) == 9
+    let rev_c = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.Comparator", "reverseOrder", []))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, rev_c, "compare", [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)]))) > 0
+
+    let sj = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.StringJoiner", [jolt.vm.heap.alloc_string(mut heap, ","), jolt.vm.heap.alloc_string(mut heap, "["), jolt.vm.heap.alloc_string(mut heap, "]")]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sj, "add", [jolt.vm.heap.alloc_string(mut heap, "x")]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sj, "add", [jolt.vm.heap.alloc_string(mut heap, "y")]))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sj, "toString", []))) == "[x,y]"
+
+    let sc = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.Scanner", [jolt.vm.heap.alloc_string(mut heap, "42 hi")]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sc, "nextInt", []))) == 42
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sc, "next", []))) == "hi"
+
+    // Pattern / Matcher + 4-field re-matcher DeftypeInstance bridge
+    let pat = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.regex.Pattern", "compile", [jolt.vm.heap.alloc_string(mut heap, "([a-z]+)([0-9]+)")]))
+    let mat = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, pat, "matcher", [jolt.vm.heap.alloc_string(mut heap, "xx ab12 yy")]))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mat, "find", [])))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mat, "group", [jolt.vm.value.JVal.fixnum(1)]))) == "ab"
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mat, "group", [jolt.vm.value.JVal.fixnum(2)]))) == "12"
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mat, "region", [jolt.vm.value.JVal.fixnum(3), jolt.vm.value.JVal.fixnum(7)]))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mat, "matches", [])))
+
+    let pos_c = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: jolt.vm.value.JVal.fixnum(0) })
+    let match_c = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: jolt.vm.value.JVal.nil() })
+    let dt_m = jolt.vm.heap.alloc_obj(mut heap, .DeftypeInstance {
+        type_id: 999u32
+        fields: [jolt.vm.heap.alloc_string(mut heap, "[0-9]+"), jolt.vm.heap.alloc_string(mut heap, "a1 b22"), pos_c, match_c]
+    })
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dt_m, "find", [])))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dt_m, "group", []))) == "1"
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dt_m, "find", [])))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dt_m, "group", []))) == "22"
+
+    // TimeUnit, CompletableFuture, Executors, CyclicBarrier, Semaphore, FutureTask, LBQ, Locks
+    let tu_s = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.concurrent.TimeUnit", "SECONDS", []))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, tu_s, "toMillis", [jolt.vm.value.JVal.fixnum(2)]))) == 2000
+
+    let cf = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.concurrent.CompletableFuture", []))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, cf, "complete", [jolt.vm.value.JVal.fixnum(55)]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, cf, "get", []))) == 55
+
+    let exec = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.concurrent.Executors", "newFixedThreadPool", [jolt.vm.value.JVal.fixnum(2)]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, exec, "shutdown", []))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, exec, "isShutdown", [])))
+
+    let cb = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.concurrent.CyclicBarrier", [jolt.vm.value.JVal.fixnum(3)]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, cb, "getParties", []))) == 3
+
+    let sem = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.concurrent.Semaphore", [jolt.vm.value.JVal.fixnum(2)]))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sem, "tryAcquire", [])))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sem, "availablePermits", []))) == 1
+
+    let lbq = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.concurrent.LinkedBlockingQueue", [jolt.vm.value.JVal.fixnum(2)]))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, lbq, "put", [jolt.vm.value.JVal.fixnum(9)]))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, lbq, "take", []))) == 9
+
+    let rlock = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.concurrent.locks.ReentrantLock", []))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, rlock, "lock", []))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, rlock, "getHoldCount", []))) == 1
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, rlock, "unlock", []))
+
+    let rw = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.concurrent.locks.ReentrantReadWriteLock", []))
+    let r_lk = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, rw, "readLock", []))
+    let w_lk = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, rw, "writeLock", []))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, r_lk, "lock", []))
+    assert !expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, w_lk, "tryLock", [])))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, r_lk, "unlock", []))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, w_lk, "tryLock", [])))
+
+    // Thread & ManagementFactory/getThreadMXBean
+    let cur = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Thread", "currentThread", []))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, cur, "getName", []))) == "main"
+    let vb = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Thread", "ofVirtual", []))
+    let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, vb, "name", [jolt.vm.heap.alloc_string(mut heap, "vt-")]))
+    let vt = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, vb, "unstarted", [jolt.vm.value.JVal.nil()]))
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, vt, "isVirtual", [])))
+    let traces = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Thread", "getAllStackTraces", []))
+    assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, traces, "size", []))) >= 1
+
+    let mx1 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.lang.management.ManagementFactory", "getThreadMXBean", []))
+    let mx2 = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.lang.management.ManagementFactory", "getThreadMXBean", []))
+    assert mx1.word == mx2.word
+    assert jolt.rt.jvm_classes.is_instance(heap, reg, mx1, jolt.rt.jvm_classes.CLS_THREAD_MX_BEAN)
+    let mx_cls = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mx1, "getClass", []))
+    assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mx_cls, "getName", []))) == "com.sun.management.internal.HotSpotThreadImpl"
+    assert expect_bool(expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mx1, "isCurrentThreadCpuTimeSupported", [])))
+    let t0 = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mx1, "getCurrentThreadCpuTime", [])))
+    let t1 = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mx1, "getCurrentThreadCpuTime", [])))
+    let ut = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mx1, "getCurrentThreadUserTime", [])))
+    assert t0 > 0 && t1 > t0 && ut <= t1
+
+    // GC visitor traces new JvmStore pools & singletons
+    let roots: Vec<jolt.vm.value.JVal> = []
+    jolt.rt.jvm_nio_util.gc_visit_jvm_store(store, mut roots)
+    assert !roots.is_empty()
+}
+
+// ============================================================================
+// 6. babashka_fs expanded helpers & dispatch_jvm_*_io under MemFs/Host
+// ============================================================================
+
+test "jolt_rt_fs_expanded" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    provide { std.sys.MemFs } {
+        assert jolt.rt.babashka_fs.mkdirs("/work/a/b")
+        assert jolt.rt.babashka_fs.is_directory("/work/a/b")
+        assert jolt.rt.babashka_fs.write_bytes("/work/a/b/f1.txt", std.bytes.of_str("hello")).is_ok()
+        assert (jolt.rt.babashka_fs.file_size("/work/a/b/f1.txt").ok() ?? -1) == 5
+        let rb = jolt.rt.babashka_fs.read_bytes("/work/a/b/f1.txt")
+        assert rb.is_ok()
+        assert jolt.rt.babashka_fs.copy_file_fs("/work/a/b/f1.txt", "/work/a/b/f2.txt").is_ok()
+        assert jolt.rt.babashka_fs.exists("/work/a/b/f2.txt")
+        assert jolt.rt.babashka_fs.move_file_fs("/work/a/b/f2.txt", "/work/a/b/f3.txt").is_ok()
+        assert !jolt.rt.babashka_fs.exists("/work/a/b/f2.txt")
+        assert jolt.rt.babashka_fs.exists("/work/a/b/f3.txt")
+        let names = jolt.rt.babashka_fs.list_names("/work/a/b")
+        assert names.is_ok()
+        assert jolt.rt.babashka_fs.delete_file("/work/a/b/f3.txt")
+        assert !jolt.rt.babashka_fs.exists("/work/a/b/f3.txt")
+
+        // FileInputStream via dispatch_jvm_new_io
+        let fis = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut heap, mut store, reg, "java.io.FileInputStream", [jolt.vm.heap.alloc_string(mut heap, "/work/a/b/f1.txt")]))
+        assert expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, fis, "read", []))) == 104
+    }
+
+    provide { std.sys.Host } {
+        let mx = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut heap, mut store, reg, "java.lang.management.ManagementFactory", "getThreadMXBean", []))
+        let t = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut heap, mut store, reg, mx, "getCurrentThreadCpuTime", [])))
+        assert t > 0
+    }
+}

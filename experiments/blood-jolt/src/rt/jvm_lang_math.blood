@@ -1,0 +1,2229 @@
+namespace jolt.rt.jvm_lang_math
+
+// Core java.lang.* & java.math.* runtime shims for Blood Jolt (Phase 6B-2B):
+//   - Integer, Long, Short, Byte (decode, parse* incl. range, toHexString, toString, signum, TYPE, bit ops)
+//   - Float & Double (IEEE-754 hex float parser, float16, toString, compare, TYPE)
+//   - Character (Unicode getType + constants, toChars, isLetterOrDigit, isJavaLetter, surrogates)
+//   - Math & StrictMath (nextUp, nextDown, nextAfter, getExponent, fma, clamp, absExact, toIntExact)
+//   - System (identityHashCode, arraycopy, getProperties, getenv, out, err, gc)
+//   - Class (forName, reflection queries)
+//   - Object constructor, StackTraceElement, Throwable (setStackTrace/getStackTrace/addSuppressed/getSuppressed)
+//   - BigInteger & BigDecimal constructors, statics, and instance methods
+
+// ============================================================================
+// Common helpers
+// ============================================================================
+
+priv fn arg_i64(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<i64, str> {
+    if v.is_nil() {
+        return .Err("NullPointerException")
+    }
+    match jolt.vm.ops.as_i64_exact(heap, v) {
+        .Some(n) => .Ok(n)
+        .None => .Err("ClassCastException: expected integer")
+    }
+}
+
+priv fn arg_i32_int_value(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<i32, str> {
+    if v.is_nil() {
+        return .Err("NullPointerException")
+    }
+    if jolt.vm.ops.as_i64_exact(heap, v) is .Some(n) {
+        return .Ok(n.to_i32())
+    }
+    if jolt.vm.ops.num_to_f64(heap, v) is .Some(f) {
+        if f.is_nan() { return .Ok(0i32) }
+        if f >= 2147483647.0 { return .Ok(2147483647i32) }
+        if f <= -2147483648.0 { return .Ok(-2147483648i32) }
+        return .Ok(f.to_i64().to_i32())
+    }
+    .Err("ClassCastException: expected integer")
+}
+
+priv fn arg_f64(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<f64, str> {
+    if v.is_nil() {
+        return .Err("NullPointerException")
+    }
+    match jolt.vm.ops.num_to_f64(heap, v) {
+        .Some(f) => .Ok(f)
+        .None => .Err("ClassCastException: expected number")
+    }
+}
+
+priv fn arg_double_bits(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u64, str> {
+    if v.is_nil() {
+        return .Err("NullPointerException")
+    }
+    if jolt.vm.ops.double_raw_bits(heap, v) is .Some(b) {
+        return .Ok(b)
+    }
+    if v.is_float32() {
+        return .Ok(jolt.vm.value.f32_bits_to_f64_bits(v.as_float32_bits()))
+    }
+    match jolt.vm.ops.num_to_f64(heap, v) {
+        .Some(f) => .Ok(f.to_bits())
+        .None => .Err("ClassCastException: expected number")
+    }
+}
+
+priv fn arg_float_bits(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u32, str> {
+    if v.is_nil() {
+        return .Err("NullPointerException")
+    }
+    if v.is_float32() {
+        return .Ok(v.as_float32_bits())
+    }
+    let fv = jolt.vm.ops.cast_float(heap, v)?
+    .Ok(fv.as_float32_bits())
+}
+
+priv fn arg_str(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<str, str> {
+    if v.is_nil() {
+        return .Err("NullPointerException")
+    }
+    if v.is_string() {
+        return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
+    }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) is .Some((_, kind, _)) {
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUILDER
+            || kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUFFER
+            || kind == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_BUFFER
+        {
+            return .Ok(jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, v))
+        }
+    }
+    .Err("ClassCastException: expected CharSequence/String")
+}
+
+priv fn arg_cp(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<i64, str> {
+    if v.is_nil() {
+        return .Err("NullPointerException")
+    }
+    if v.is_char() {
+        return .Ok(v.as_char().to_i64())
+    }
+    match jolt.vm.ops.as_i64_exact(heap, v) {
+        .Some(n) => .Ok(n)
+        .None => .Err("ClassCastException: expected char or int")
+    }
+}
+
+priv fn digit_of_byte(b: u8, radix: i64) -> i64 {
+    let v: i64 = if b >= '0' && b <= '9' {
+        (b - '0').to_i64()
+    } else if b >= 'a' && b <= 'z' {
+        (b - 'a').to_i64() + 10
+    } else if b >= 'A' && b <= 'Z' {
+        (b - 'A').to_i64() + 10
+    } else {
+        -1
+    }
+    if v >= 0 && v < radix { v } else { -1 }
+}
+
+// JDK-exact signed integer parsing with optional range and exact error messages.
+pub fn parse_signed_radix_range(
+    full_s: str,
+    begin_idx: i64,
+    end_idx: i64,
+    radix: i64,
+    min_val: i64,
+    max_val: i64,
+    is_range: bool
+) -> Result<i64, str> {
+    let bytes = std.bytes.of_str(full_s)
+    let total = bytes.len().to_i64()
+    if radix < 2 || radix > 36 {
+        return .Err("NumberFormatException: radix $radix out of range")
+    }
+    if begin_idx < 0 || begin_idx > end_idx || end_idx > total {
+        return .Err("IndexOutOfBoundsException: Range [$begin_idx, $end_idx) out of bounds for length $total")
+    }
+    let slice_v: view str = full_s[begin_idx.to_u64()..end_idx.to_u64()]
+    let s = slice_v.to_owned()
+    let sb = std.bytes.of_str(s)
+    let len = sb.len().to_i64()
+    if len == 0 {
+        return .Err("NumberFormatException: For input string: \"\"")
+    }
+    let i: i64 = 0
+    let neg = false
+    let first = sb[0]
+    if first == '-' || first == '+' {
+        if first == '-' {
+            neg = true
+        }
+        if len == 1 {
+            if is_range {
+                return .Err("NumberFormatException: Error at index 1 in: \"$s\"")
+            }
+            return .Err("NumberFormatException: For input string: \"$s\"")
+        }
+        i = 1
+    }
+    // Accumulate as negative so MIN_VALUE (-9223372036854775808) never overflows.
+    let limit: i64 = if neg { min_val } else { 0 - max_val }
+    let multmin = limit / radix
+    let result: i64 = 0
+    while i < len {
+        let d = digit_of_byte(sb[i.to_u64()], radix)
+        if d < 0 {
+            if is_range {
+                return .Err("NumberFormatException: Error at index $i in: \"$s\"")
+            }
+            return .Err("NumberFormatException: For input string: \"$s\"")
+        }
+        if result < multmin {
+            if is_range {
+                return .Err("NumberFormatException: Error at index $i in: \"$s\"")
+            }
+            return .Err("NumberFormatException: For input string: \"$s\"")
+        }
+        let shifted = result * radix
+        if shifted < limit + d {
+            if is_range {
+                return .Err("NumberFormatException: Error at index $i in: \"$s\"")
+            }
+            return .Err("NumberFormatException: For input string: \"$s\"")
+        }
+        result = shifted - d
+        i += 1
+    }
+    if neg {
+        .Ok(result)
+    } else {
+        .Ok(0 - result)
+    }
+}
+
+pub fn decode_signed(s: str, min_val: i64, max_val: i64) -> Result<i64, str> {
+    let bytes = std.bytes.of_str(s)
+    if bytes.is_empty() {
+        return .Err("NumberFormatException: Zero length string")
+    }
+    let idx: u64 = 0
+    let neg = false
+    if bytes[0] == '-' {
+        neg = true
+        idx = 1
+    } else if bytes[0] == '+' {
+        idx = 1
+    }
+    let radix: i64 = 10
+    if idx < bytes.len() {
+        if bytes[idx] == '0' && idx + 1 < bytes.len() {
+            if bytes[idx + 1] == 'x' || bytes[idx + 1] == 'X' {
+                radix = 16
+                idx += 2
+            } else {
+                radix = 8
+                idx += 1
+            }
+        } else if bytes[idx] == '#' {
+            radix = 16
+            idx += 1
+        }
+    }
+    if idx >= bytes.len() {
+        return .Err("NumberFormatException: For input string: \"$s\"")
+    }
+    if bytes[idx] == '-' || bytes[idx] == '+' {
+        return .Err("NumberFormatException: Sign character in wrong position")
+    }
+    let tail_v: view str = s[idx..s.len()]
+    let mag_s = if neg { "-$tail_v" } else { tail_v.to_owned() }
+    let r = parse_signed_radix_range(mag_s, 0, mag_s.len().to_i64(), radix, min_val, max_val, false)
+    match r {
+        .Ok(n) => .Ok(n)
+        .Err(_) => .Err("NumberFormatException: For input string: \"$s\"")
+    }
+}
+
+priv fn int_to_radix_str(n: i64, radix_in: i64) -> str {
+    let radix = if radix_in < 2 || radix_in > 36 { 10 } else { radix_in }
+    if n == 0 { return "0" }
+    let neg = n < 0
+    let mag: u64 = n.unsigned_abs()
+    let r = radix.to_u64()
+    let digits: Vec<u8> = []
+    while mag > 0u64 {
+        let rem = (mag % r).to_u8()
+        let ch = if rem < 10u8 { '0' + rem } else { 'a' + (rem - 10u8) }
+        digits.push(ch)
+        mag = mag / r
+    }
+    let out = if neg { "-" } else { "" }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        std.text.push_byte(mut out, digits[i] & 127u8)
+    }
+    move out
+}
+
+@overflow(wrap)
+priv fn u64_to_radix_str(val: u64, radix: u64) -> str {
+    if val == 0u64 { return "0" }
+    let digits: Vec<u8> = []
+    let mag = val
+    while mag > 0u64 {
+        let rem = (mag % radix).to_u8()
+        let ch = if rem < 10u8 { '0' + rem } else { 'a' + (rem - 10u8) }
+        digits.push(ch)
+        mag = mag / radix
+    }
+    let out = ""
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        std.text.push_byte(mut out, digits[i] & 127u8)
+    }
+    move out
+}
+
+// ============================================================================
+// IEEE-754 Hex & Java Floating-Point Parser (exact round-to-nearest-even)
+// ============================================================================
+
+priv fn trim_ascii_ctrl(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let start: u64 = 0
+    let end = bytes.len()
+    while start < end && bytes[start] <= 0x20u8 { start += 1 }
+    while end > start && bytes[end - 1] <= 0x20u8 { end -= 1 }
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+priv fn hex_val_u8(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { (b - '0').to_i64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_i64() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_i64() + 10 }
+    else { -1 }
+}
+
+// Convert exact (neg, sig_bits, sticky, bin_exp) where value = (-1)^neg * (sig_bits + sticky/2) * 2^bin_exp
+// into IEEE-754 binary64 (prec=53, emin=-1022, emax=1023, bias=1023) or binary32 (prec=24, emin=-126, emax=127, bias=127).
+@overflow(wrap)
+priv fn round_hex_float_to_ieee(neg: bool, digits_in: [u8], exp2_in: i64, prec: i64, emin: i64, emax: i64, bias: i64) -> u64 {
+    let sign_bit: u64 = if neg { 1u64 << (prec.to_u64() + (if prec == 53 { 10u64 } else { 7u64 })) } else { 0u64 }
+    let exp_mask: u64 = if prec == 53 { 0x7ffu64 } else { 0xffu64 }
+    let exp_shift: u64 = (prec - 1).to_u64()
+
+    // Extract bit array from hex digits
+    let first_nz: Option<u64> = .None
+    for i in 0..digits_in.len() {
+        if digits_in[i] != 0u8 {
+            first_nz = .Some(i)
+            break
+        }
+    }
+    let .Some(nz_idx) = first_nz else {
+        return sign_bit
+    }
+    // Find MSB position in digits_in[nz_idx] (0..3)
+    let lead_val = digits_in[nz_idx]
+    let lead_bit: i64 = if lead_val >= 8u8 { 3 } else if lead_val >= 4u8 { 2 } else if lead_val >= 2u8 { 1 } else { 0 }
+    let total_bits_after_nz = (digits_in.len() - 1 - nz_idx).to_i64() * 4
+    let msb_pos = total_bits_after_nz + lead_bit
+    // Effective IEEE exponent: value is 1.xxx * 2^eff_exp
+    // Guard against huge exp2_in without overflowing.
+    let eff_exp: i64 = if exp2_in > 1_000_000 {
+        return sign_bit | (exp_mask << exp_shift)
+    } else if exp2_in < -1_000_000 {
+        return sign_bit
+    } else {
+        exp2_in + msb_pos
+    }
+
+    if eff_exp > emax {
+        return sign_bit | (exp_mask << exp_shift)
+    }
+    let min_sub_exp = emin - (prec - 1)
+    if eff_exp < min_sub_exp - 1 {
+        return sign_bit
+    }
+
+    // Number of significand bits to keep:
+    // Normal: prec bits starting at msb_pos
+    // Subnormal: if eff_exp < emin, we keep (prec - (emin - eff_exp)) bits (can be 0 if eff_exp == min_sub_exp - 1)
+    let keep: i64 = if eff_exp >= emin { prec } else { prec - (emin - eff_exp) }
+    if keep < 0 {
+        return sign_bit
+    }
+
+    // Extract top `keep` bits, plus round bit and sticky bit from the bit stream.
+    let sig: u64 = 0u64
+    let round_bit = false
+    let sticky = false
+    let total_bit_idx: i64 = 0
+    let di = nz_idx
+    while di < digits_in.len() {
+        let hv = digits_in[di]
+        let bi: i64 = if di == nz_idx { lead_bit } else { 3 }
+        while bi >= 0 {
+            let bit = ((hv >> bi.to_u8()) & 1u8) != 0u8
+            if total_bit_idx < keep {
+                sig = (sig << 1u64) | (if bit { 1u64 } else { 0u64 })
+            } else if total_bit_idx == keep {
+                round_bit = bit
+            } else if bit {
+                sticky = true
+            }
+            total_bit_idx += 1
+            bi -= 1
+        }
+        di += 1
+    }
+    // If stream ended before `keep` bits, shift left by remaining zeros.
+    if total_bit_idx < keep {
+        sig = sig << (keep - total_bit_idx).to_u64()
+    }
+
+    // Round to nearest, ties to even.
+    let round_up = round_bit && (sticky || (sig & 1u64) != 0u64)
+    if round_up {
+        sig += 1u64
+    }
+
+    if eff_exp < emin {
+        let sub_max = 1u64 << (prec - 1).to_u64()
+        if sig >= sub_max {
+            // Promoted to smallest normal!
+            return sign_bit | (1u64 << exp_shift) | (sig - sub_max)
+        }
+        return sign_bit | sig
+    }
+
+    let final_exp = eff_exp + bias
+    let norm_overflow = 1u64 << prec.to_u64()
+    if sig >= norm_overflow {
+        sig = sig >> 1u64
+        final_exp += 1
+    }
+    if final_exp >= exp_mask.to_i64() {
+        return sign_bit | (exp_mask << exp_shift)
+    }
+    let mant_mask = (1u64 << exp_shift) - 1u64
+    sign_bit | (final_exp.to_u64() << exp_shift) | (sig & mant_mask)
+}
+
+priv fn parse_hex_float_bits(trimmed: str, orig: str, is_f32: bool) -> Result<u64, str> {
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let i: u64 = 0
+    let neg = false
+    if i < n && (bytes[i] == '-' || bytes[i] == '+') {
+        neg = bytes[i] == '-'
+        i += 1
+    }
+    if i + 2 > n || bytes[i] != '0' || (bytes[i + 1] != 'x' && bytes[i + 1] != 'X') {
+        return .Err("NumberFormatException: For input string: \"$orig\"")
+    }
+    i += 2
+    let digits: Vec<u8> = []
+    let seen_dot = false
+    let frac_hex_digits: i64 = 0
+    let seen_any_digit = false
+    while i < n {
+        let b = bytes[i]
+        if b == '.' {
+            if seen_dot {
+                return .Err("NumberFormatException: multiple points")
+            }
+            seen_dot = true
+            i += 1
+        } else if b == 'p' || b == 'P' {
+            break
+        } else {
+            let hv = hex_val_u8(b)
+            if hv < 0 {
+                return .Err("NumberFormatException: For input string: \"$trimmed\"")
+            }
+            digits.push(hv.to_u8())
+            seen_any_digit = true
+            if seen_dot {
+                frac_hex_digits += 1
+            }
+            i += 1
+        }
+    }
+    if !seen_any_digit || i >= n || (bytes[i] != 'p' && bytes[i] != 'P') {
+        return .Err("NumberFormatException: For input string: \"$trimmed\"")
+    }
+    i += 1
+    if i >= n {
+        return .Err("NumberFormatException: For input string: \"$trimmed\"")
+    }
+    let exp_neg = false
+    if bytes[i] == '-' || bytes[i] == '+' {
+        exp_neg = bytes[i] == '-'
+        i += 1
+    }
+    if i >= n || bytes[i] < '0' || bytes[i] > '9' {
+        return .Err("NumberFormatException: For input string: \"$trimmed\"")
+    }
+    let exp_mag: i64 = 0
+    let exp_sat = false
+    while i < n {
+        let b = bytes[i]
+        if b >= '0' && b <= '9' {
+            if !exp_sat {
+                if exp_mag > 1_000_000_000 {
+                    exp_sat = true
+                } else {
+                    exp_mag = exp_mag * 10 + (b - '0').to_i64()
+                }
+            }
+            i += 1
+        } else if (b == 'f' || b == 'F' || b == 'd' || b == 'D') && i + 1 == n {
+            i += 1
+            break
+        } else {
+            return .Err("NumberFormatException: For input string: \"$trimmed\"")
+        }
+    }
+    let bin_exp: i64 = if exp_sat {
+        if exp_neg { -10_000_000 } else { 10_000_000 }
+    } else if exp_neg {
+        0 - exp_mag - (frac_hex_digits * 4)
+    } else {
+        exp_mag - (frac_hex_digits * 4)
+    }
+    if is_f32 {
+        .Ok(round_hex_float_to_ieee(neg, digits, bin_exp, 24, -126, 127, 127))
+    } else {
+        .Ok(round_hex_float_to_ieee(neg, digits, bin_exp, 53, -1022, 1023, 1023))
+    }
+}
+
+pub fn parse_java_f64_bits(s: str) -> Result<u64, str> {
+    let trimmed = trim_ascii_ctrl(s)
+    if trimmed.is_empty() {
+        return .Err("NumberFormatException: empty String")
+    }
+    if trimmed == "NaN" || trimmed == "+NaN" || trimmed == "-NaN" {
+        return .Ok(jolt.vm.value.CANONICAL_F64_NAN_BITS)
+    }
+    if trimmed == "Infinity" || trimmed == "+Infinity" {
+        return .Ok(0x7ff0_0000_0000_0000u64)
+    }
+    if trimmed == "-Infinity" {
+        return .Ok(0xfff0_0000_0000_0000u64)
+    }
+    if trimmed.contains("0x") || trimmed.contains("0X") {
+        return parse_hex_float_bits(trimmed, s, false)
+    }
+    let tb = std.bytes.of_str(trimmed)
+    let dot_count: u64 = 0
+    for b in tb {
+        if b == '.' { dot_count += 1 }
+    }
+    if dot_count > 1 {
+        return .Err("NumberFormatException: multiple points")
+    }
+    // Strip optional trailing f/F/d/D suffix (Java allows it).
+    let last = tb[tb.len() - 1]
+    let nosuf = if tb.len() > 1 && (last == 'f' || last == 'F' || last == 'd' || last == 'D') {
+        let v: view str = trimmed[0..(trimmed.len() - 1)]
+        v.to_owned()
+    } else {
+        trimmed.clone()
+    }
+    let neg = nosuf.starts_with("-")
+    let unsigned_s = if nosuf.starts_with("-") || nosuf.starts_with("+") {
+        if nosuf.len() == 1 {
+            return .Err("NumberFormatException: For input string: \"$trimmed\"")
+        }
+        let v: view str = nosuf[1..nosuf.len()]
+        v.to_owned()
+    } else {
+        nosuf.clone()
+    }
+    // Normalize forms like ".0", "0.", "-0e10", "-0e-400" that std.num.parse_f64 may reject.
+    let ub = std.bytes.of_str(unsigned_s)
+    // Reject non-ASCII digits (e.g. Arabic-Indic).
+    for b in ub {
+        if b >= 0x80u8 {
+            return .Err("NumberFormatException: For input string: \"$trimmed\"")
+        }
+    }
+    let e_pos: Option<u64> = .None
+    for i in 0..ub.len() {
+        if ub[i] == 'e' || ub[i] == 'E' {
+            e_pos = .Some(i)
+            break
+        }
+    }
+    let mant_end = e_pos ?? ub.len()
+    let has_digit = false
+    let all_zero = true
+    for i in 0..mant_end {
+        let b = ub[i]
+        if b >= '0' && b <= '9' {
+            has_digit = true
+            if b != '0' { all_zero = false }
+        } else if b != '.' {
+            return .Err("NumberFormatException: For input string: \"$trimmed\"")
+        }
+    }
+    if !has_digit {
+        return .Err("NumberFormatException: For input string: \"$trimmed\"")
+    }
+    // Validate exponent syntax if present.
+    if e_pos is .Some(ep) {
+        let ei = ep + 1
+        if ei < ub.len() && (ub[ei] == '+' || ub[ei] == '-') {
+            ei += 1
+        }
+        if ei >= ub.len() {
+            return .Err("NumberFormatException: For input string: \"$trimmed\"")
+        }
+        for j in ei..ub.len() {
+            if ub[j] < '0' || ub[j] > '9' {
+                return .Err("NumberFormatException: For input string: \"$trimmed\"")
+            }
+        }
+    }
+    if all_zero {
+        return .Ok(if neg { jolt.vm.value.F64_NEG_ZERO_BITS } else { 0u64 })
+    }
+    // Build canonical decimal string for std.num.parse_f64 (handles leading/trailing dots).
+    let canon = if neg { "-" } else { "" }
+    let mant_v: view str = unsigned_s[0..mant_end]
+    if mant_v.starts_with(".") {
+        canon.push("0")
+    }
+    canon.push(mant_v)
+    if mant_v.ends_with(".") {
+        canon.push("0")
+    }
+    if e_pos is .Some(ep) {
+        let ev: view str = unsigned_s[ep..unsigned_s.len()]
+        canon.push(ev)
+    }
+    let r = try std.num.parse_f64(canon)
+    match r {
+        .Ok(f) => {
+            let bits = f.to_bits()
+            if bits == 0u64 && neg {
+                .Ok(jolt.vm.value.F64_NEG_ZERO_BITS)
+            } else {
+                .Ok(bits)
+            }
+        }
+        .Err(_) => .Err("NumberFormatException: For input string: \"$trimmed\"")
+    }
+}
+
+pub fn parse_java_f32_bits(s: str) -> Result<u32, str> {
+    let trimmed = trim_ascii_ctrl(s)
+    if trimmed.is_empty() {
+        return .Err("NumberFormatException: empty String")
+    }
+    if trimmed == "NaN" || trimmed == "+NaN" || trimmed == "-NaN" {
+        return .Ok(jolt.vm.value.CANONICAL_F32_NAN_BITS)
+    }
+    if trimmed == "Infinity" || trimmed == "+Infinity" {
+        return .Ok(0x7f80_0000u32)
+    }
+    if trimmed == "-Infinity" {
+        return .Ok(0xff80_0000u32)
+    }
+    if trimmed.contains("0x") || trimmed.contains("0X") {
+        let bits = parse_hex_float_bits(trimmed, s, true)?
+        return .Ok(bits.to_u32())
+    }
+    let dbits = parse_java_f64_bits(s)?
+    .Ok(jolt.vm.value.f64_bits_to_f32_bits(dbits))
+}
+
+// ============================================================================
+// Integer / Short / Byte / Long / Float / Double statics
+// ============================================================================
+
+@overflow(wrap)
+pub fn dispatch_integer_static(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "TYPE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_PRIM_INT)) }
+    if member == "MAX_VALUE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(2147483647)) }
+    if member == "MIN_VALUE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(-2147483648)) }
+    if member == "SIZE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(32)) }
+    if member == "BYTES" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(4)) }
+    if member == "decode" && args.len() == 1 {
+        let s = arg_str(heap, store, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(decode_signed(s, -2147483648, 2147483647)?))
+    }
+    if member == "parseInt" {
+        if args.len() == 1 {
+            let s = arg_str(heap, store, args[0])?
+            return .Ok(jolt.vm.value.JVal.fixnum(parse_signed_radix_range(s, 0, s.len().to_i64(), 10, -2147483648, 2147483647, false)?))
+        }
+        if args.len() == 2 {
+            let s = arg_str(heap, store, args[0])?
+            let rad = arg_i32_int_value(heap, args[1])?.to_i64()
+            return .Ok(jolt.vm.value.JVal.fixnum(parse_signed_radix_range(s, 0, s.len().to_i64(), rad, -2147483648, 2147483647, false)?))
+        }
+        if args.len() == 4 {
+            let s = arg_str(heap, store, args[0])?
+            let b = arg_i32_int_value(heap, args[1])?.to_i64()
+            let e = arg_i32_int_value(heap, args[2])?.to_i64()
+            let rad = arg_i32_int_value(heap, args[3])?.to_i64()
+            return .Ok(jolt.vm.value.JVal.fixnum(parse_signed_radix_range(s, b, e, rad, -2147483648, 2147483647, true)?))
+        }
+    }
+    if member == "valueOf" {
+        if args.len() == 1 {
+            if args[0].is_string() {
+                let s = arg_str(heap, store, args[0])?
+                return .Ok(jolt.vm.value.JVal.fixnum(parse_signed_radix_range(s, 0, s.len().to_i64(), 10, -2147483648, 2147483647, false)?))
+            }
+            return .Ok(jolt.vm.value.JVal.fixnum(arg_i32_int_value(heap, args[0])?.to_i64()))
+        }
+        if args.len() == 2 {
+            let s = arg_str(heap, store, args[0])?
+            let rad = arg_i32_int_value(heap, args[1])?.to_i64()
+            return .Ok(jolt.vm.value.JVal.fixnum(parse_signed_radix_range(s, 0, s.len().to_i64(), rad, -2147483648, 2147483647, false)?))
+        }
+    }
+    if member == "toHexString" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32().to_u64()
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, u64_to_radix_str(u, 16u64)))
+    }
+    if member == "toOctalString" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32().to_u64()
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, u64_to_radix_str(u, 8u64)))
+    }
+    if member == "toBinaryString" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32().to_u64()
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, u64_to_radix_str(u, 2u64)))
+    }
+    if member == "toString" {
+        if args.len() == 1 {
+            let n = arg_i32_int_value(heap, args[0])?.to_i64()
+            return .Ok(jolt.vm.heap.alloc_string(mut heap, "$n"))
+        }
+        if args.len() == 2 {
+            let n = arg_i32_int_value(heap, args[0])?.to_i64()
+            let r = arg_i32_int_value(heap, args[1])?.to_i64()
+            return .Ok(jolt.vm.heap.alloc_string(mut heap, int_to_radix_str(n, r)))
+        }
+    }
+    if member == "toUnsignedString" && (args.len() == 1 || args.len() == 2) {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32().to_u64()
+        let r: u64 = if args.len() == 2 {
+            let ri = arg_i32_int_value(heap, args[1])?.to_i64()
+            if ri < 2 || ri > 36 { 10u64 } else { ri.to_u64() }
+        } else { 10u64 }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, u64_to_radix_str(u, r)))
+    }
+    if member == "toUnsignedLong" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32().to_u64()
+        return .Ok(jolt.vm.ops.make_long(mut heap, u.to_i64()))
+    }
+    if member == "signum" && args.len() == 1 {
+        let n = arg_i32_int_value(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(if n < 0i32 { -1 } else if n > 0i32 { 1 } else { 0 }))
+    }
+    if member == "bitCount" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32().to_u64()
+        return .Ok(jolt.vm.value.JVal.fixnum(std.u64.popcount(u).to_i64()))
+    }
+    if member == "numberOfLeadingZeros" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32().to_u64()
+        return .Ok(jolt.vm.value.JVal.fixnum((std.u64.leading_zeros(u) - 32u64).to_i64()))
+    }
+    if member == "numberOfTrailingZeros" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32().to_u64()
+        let tz = if u == 0u64 { 32 } else { std.u64.trailing_zeros(u).to_i64() }
+        return .Ok(jolt.vm.value.JVal.fixnum(tz))
+    }
+    if member == "highestOneBit" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32()
+        if u == 0u32 { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+        let lz = std.u64.leading_zeros(u.to_u64()) - 32u64
+        let bit = (1u32 << (31u32 - lz.to_u32())).to_i32()
+        return .Ok(jolt.vm.value.JVal.fixnum(bit.to_i64()))
+    }
+    if member == "lowestOneBit" && args.len() == 1 {
+        let n = arg_i32_int_value(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum((n & (0i32 - n)).to_i64()))
+    }
+    if member == "reverseBytes" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32()
+        let r = ((u & 0xffu32) << 24u32)
+            | ((u & 0xff00u32) << 8u32)
+            | ((u & 0xff_0000u32) >> 8u32)
+            | ((u >> 24u32) & 0xffu32)
+        return .Ok(jolt.vm.value.JVal.fixnum(r.to_i32().to_i64()))
+    }
+    if member == "rotateLeft" && args.len() == 2 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32()
+        let d = (arg_i32_int_value(heap, args[1])?.to_u32()) & 31u32
+        let r = if d == 0u32 { u } else { (u << d) | (u >> (32u32 - d)) }
+        return .Ok(jolt.vm.value.JVal.fixnum(r.to_i32().to_i64()))
+    }
+    if member == "rotateRight" && args.len() == 2 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u32()
+        let d = (arg_i32_int_value(heap, args[1])?.to_u32()) & 31u32
+        let r = if d == 0u32 { u } else { (u >> d) | (u << (32u32 - d)) }
+        return .Ok(jolt.vm.value.JVal.fixnum(r.to_i32().to_i64()))
+    }
+    if member == "sum" && args.len() == 2 {
+        let a = arg_i32_int_value(heap, args[0])?
+        let b = arg_i32_int_value(heap, args[1])?
+        return .Ok(jolt.vm.value.JVal.fixnum((a + b).to_i64()))
+    }
+    if member == "min" && args.len() == 2 {
+        let a = arg_i32_int_value(heap, args[0])?
+        let b = arg_i32_int_value(heap, args[1])?
+        return .Ok(jolt.vm.value.JVal.fixnum((if a < b { a } else { b }).to_i64()))
+    }
+    if member == "max" && args.len() == 2 {
+        let a = arg_i32_int_value(heap, args[0])?
+        let b = arg_i32_int_value(heap, args[1])?
+        return .Ok(jolt.vm.value.JVal.fixnum((if a > b { a } else { b }).to_i64()))
+    }
+    if member == "compare" && args.len() == 2 {
+        let a = arg_i32_int_value(heap, args[0])?
+        let b = arg_i32_int_value(heap, args[1])?
+        return .Ok(jolt.vm.value.JVal.fixnum(if a < b { -1 } else if a > b { 1 } else { 0 }))
+    }
+    if member == "compareUnsigned" && args.len() == 2 {
+        let a = arg_i32_int_value(heap, args[0])?.to_u32()
+        let b = arg_i32_int_value(heap, args[1])?.to_u32()
+        return .Ok(jolt.vm.value.JVal.fixnum(if a < b { -1 } else if a > b { 1 } else { 0 }))
+    }
+    if member == "divideUnsigned" && args.len() == 2 {
+        let a = arg_i32_int_value(heap, args[0])?.to_u32()
+        let b = arg_i32_int_value(heap, args[1])?.to_u32()
+        if b == 0u32 { return .Err("ArithmeticException: / by zero") }
+        return .Ok(jolt.vm.value.JVal.fixnum((a / b).to_i32().to_i64()))
+    }
+    if member == "remainderUnsigned" && args.len() == 2 {
+        let a = arg_i32_int_value(heap, args[0])?.to_u32()
+        let b = arg_i32_int_value(heap, args[1])?.to_u32()
+        if b == 0u32 { return .Err("ArithmeticException: / by zero") }
+        return .Ok(jolt.vm.value.JVal.fixnum((a % b).to_i32().to_i64()))
+    }
+    if member == "hashCode" && args.len() == 1 {
+        let n = arg_i32_int_value(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(n.to_i64()))
+    }
+    .Err("NoSuchMethodError: Integer.$member")
+}
+
+pub fn dispatch_short_static(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "TYPE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_PRIM_SHORT)) }
+    if member == "MAX_VALUE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(32767)) }
+    if member == "MIN_VALUE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(-32768)) }
+    if member == "SIZE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(16)) }
+    if member == "BYTES" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(2)) }
+    if member == "decode" && args.len() == 1 {
+        let s = arg_str(heap, store, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(decode_signed(s, -32768, 32767)?))
+    }
+    if member == "parseShort" && (args.len() == 1 || args.len() == 2) {
+        let s = arg_str(heap, store, args[0])?
+        let rad = if args.len() == 2 { arg_i32_int_value(heap, args[1])?.to_i64() } else { 10 }
+        return .Ok(jolt.vm.value.JVal.fixnum(parse_signed_radix_range(s, 0, s.len().to_i64(), rad, -32768, 32767, false)?))
+    }
+    if member == "valueOf" {
+        if args.len() == 1 {
+            if args[0].is_string() {
+                let s = arg_str(heap, store, args[0])?
+                return .Ok(jolt.vm.value.JVal.fixnum(parse_signed_radix_range(s, 0, s.len().to_i64(), 10, -32768, 32767, false)?))
+            }
+            return .Ok(jolt.vm.value.JVal.fixnum(arg_i32_int_value(heap, args[0])?.to_i16().to_i64()))
+        }
+        if args.len() == 2 {
+            let s = arg_str(heap, store, args[0])?
+            let rad = arg_i32_int_value(heap, args[1])?.to_i64()
+            return .Ok(jolt.vm.value.JVal.fixnum(parse_signed_radix_range(s, 0, s.len().to_i64(), rad, -32768, 32767, false)?))
+        }
+    }
+    if member == "toString" && args.len() == 1 {
+        let n = arg_i32_int_value(heap, args[0])?.to_i16().to_i64()
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, "$n"))
+    }
+    if member == "toUnsignedInt" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u16().to_i64()
+        return .Ok(jolt.vm.value.JVal.fixnum(u))
+    }
+    if member == "toUnsignedLong" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u16().to_i64()
+        return .Ok(jolt.vm.value.JVal.fixnum(u))
+    }
+    if member == "reverseBytes" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u16()
+        let r = (((u & 0xffu16) << 8u16) | (u >> 8u16)).to_i16().to_i64()
+        return .Ok(jolt.vm.value.JVal.fixnum(r))
+    }
+    if member == "compare" && args.len() == 2 {
+        let a = arg_i32_int_value(heap, args[0])?.to_i16()
+        let b = arg_i32_int_value(heap, args[1])?.to_i16()
+        return .Ok(jolt.vm.value.JVal.fixnum(if a < b { -1 } else if a > b { 1 } else { 0 }))
+    }
+    .Err("NoSuchMethodError: Short.$member")
+}
+
+pub fn dispatch_byte_static(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "TYPE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_PRIM_BYTE)) }
+    if member == "MAX_VALUE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(127)) }
+    if member == "MIN_VALUE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(-128)) }
+    if member == "SIZE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(8)) }
+    if member == "BYTES" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(1)) }
+    if member == "decode" && args.len() == 1 {
+        let s = arg_str(heap, store, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(decode_signed(s, -128, 127)?))
+    }
+    if member == "parseByte" && (args.len() == 1 || args.len() == 2) {
+        let s = arg_str(heap, store, args[0])?
+        let rad = if args.len() == 2 { arg_i32_int_value(heap, args[1])?.to_i64() } else { 10 }
+        return .Ok(jolt.vm.value.JVal.fixnum(parse_signed_radix_range(s, 0, s.len().to_i64(), rad, -128, 127, false)?))
+    }
+    if member == "valueOf" {
+        if args.len() == 1 {
+            if args[0].is_string() {
+                let s = arg_str(heap, store, args[0])?
+                return .Ok(jolt.vm.value.JVal.fixnum(parse_signed_radix_range(s, 0, s.len().to_i64(), 10, -128, 127, false)?))
+            }
+            return .Ok(jolt.vm.value.JVal.fixnum(arg_i32_int_value(heap, args[0])?.to_u8().to_i8().to_i64()))
+        }
+        if args.len() == 2 {
+            let s = arg_str(heap, store, args[0])?
+            let rad = arg_i32_int_value(heap, args[1])?.to_i64()
+            return .Ok(jolt.vm.value.JVal.fixnum(parse_signed_radix_range(s, 0, s.len().to_i64(), rad, -128, 127, false)?))
+        }
+    }
+    if member == "toString" && args.len() == 1 {
+        let n = arg_i32_int_value(heap, args[0])?.to_u8().to_i8().to_i64()
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, "$n"))
+    }
+    if member == "toUnsignedInt" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u8().to_i64()
+        return .Ok(jolt.vm.value.JVal.fixnum(u))
+    }
+    if member == "toUnsignedLong" && args.len() == 1 {
+        let u = arg_i32_int_value(heap, args[0])?.to_u8().to_i64()
+        return .Ok(jolt.vm.value.JVal.fixnum(u))
+    }
+    if member == "compare" && args.len() == 2 {
+        let a = arg_i32_int_value(heap, args[0])?.to_u8().to_i8()
+        let b = arg_i32_int_value(heap, args[1])?.to_u8().to_i8()
+        return .Ok(jolt.vm.value.JVal.fixnum(if a < b { -1 } else if a > b { 1 } else { 0 }))
+    }
+    .Err("NoSuchMethodError: Byte.$member")
+}
+
+@overflow(wrap)
+pub fn dispatch_long_static_ext(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "TYPE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_PRIM_LONG)) }
+    if member == "SIZE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(64)) }
+    if member == "BYTES" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(8)) }
+    if member == "decode" && args.len() == 1 {
+        let s = arg_str(heap, store, args[0])?
+        return .Ok(jolt.vm.ops.make_long(mut heap, decode_signed(s, std.i64.MIN, std.i64.MAX)?))
+    }
+    if member == "parseLong" && args.len() == 4 {
+        let s = arg_str(heap, store, args[0])?
+        let b = arg_i32_int_value(heap, args[1])?.to_i64()
+        let e = arg_i32_int_value(heap, args[2])?.to_i64()
+        let rad = arg_i32_int_value(heap, args[3])?.to_i64()
+        return .Ok(jolt.vm.ops.make_long(mut heap, parse_signed_radix_range(s, b, e, rad, std.i64.MIN, std.i64.MAX, true)?))
+    }
+    if member == "signum" && args.len() == 1 {
+        let n = arg_i64(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(if n < 0 { -1 } else if n > 0 { 1 } else { 0 }))
+    }
+    if member == "toOctalString" && args.len() == 1 {
+        let u = arg_i64(heap, args[0])?.to_u64()
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, u64_to_radix_str(u, 8u64)))
+    }
+    if member == "toBinaryString" && args.len() == 1 {
+        let u = arg_i64(heap, args[0])?.to_u64()
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, u64_to_radix_str(u, 2u64)))
+    }
+    if member == "toUnsignedString" && (args.len() == 1 || args.len() == 2) {
+        let u = arg_i64(heap, args[0])?.to_u64()
+        let r: u64 = if args.len() == 2 {
+            let ri = arg_i32_int_value(heap, args[1])?.to_i64()
+            if ri < 2 || ri > 36 { 10u64 } else { ri.to_u64() }
+        } else { 10u64 }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, u64_to_radix_str(u, r)))
+    }
+    if member == "compareUnsigned" && args.len() == 2 {
+        let a = arg_i64(heap, args[0])?.to_u64()
+        let b = arg_i64(heap, args[1])?.to_u64()
+        return .Ok(jolt.vm.value.JVal.fixnum(if a < b { -1 } else if a > b { 1 } else { 0 }))
+    }
+    if member == "divideUnsigned" && args.len() == 2 {
+        let a = arg_i64(heap, args[0])?.to_u64()
+        let b = arg_i64(heap, args[1])?.to_u64()
+        if b == 0u64 { return .Err("ArithmeticException: / by zero") }
+        return .Ok(jolt.vm.ops.make_long(mut heap, (a / b).to_i64()))
+    }
+    if member == "remainderUnsigned" && args.len() == 2 {
+        let a = arg_i64(heap, args[0])?.to_u64()
+        let b = arg_i64(heap, args[1])?.to_u64()
+        if b == 0u64 { return .Err("ArithmeticException: / by zero") }
+        return .Ok(jolt.vm.ops.make_long(mut heap, (a % b).to_i64()))
+    }
+    if member == "rotateLeft" && args.len() == 2 {
+        let u = arg_i64(heap, args[0])?.to_u64()
+        let d = (arg_i32_int_value(heap, args[1])?.to_u64()) & 63u64
+        let r = if d == 0u64 { u } else { (u << d) | (u >> (64u64 - d)) }
+        return .Ok(jolt.vm.ops.make_long(mut heap, r.to_i64()))
+    }
+    if member == "rotateRight" && args.len() == 2 {
+        let u = arg_i64(heap, args[0])?.to_u64()
+        let d = (arg_i32_int_value(heap, args[1])?.to_u64()) & 63u64
+        let r = if d == 0u64 { u } else { (u >> d) | (u << (64u64 - d)) }
+        return .Ok(jolt.vm.ops.make_long(mut heap, r.to_i64()))
+    }
+    if member == "sum" && args.len() == 2 {
+        let a = arg_i64(heap, args[0])?
+        let b = arg_i64(heap, args[1])?
+        return .Ok(jolt.vm.ops.make_long(mut heap, a + b))
+    }
+    if member == "min" && args.len() == 2 {
+        let a = arg_i64(heap, args[0])?
+        let b = arg_i64(heap, args[1])?
+        return .Ok(jolt.vm.ops.make_long(mut heap, if a < b { a } else { b }))
+    }
+    if member == "max" && args.len() == 2 {
+        let a = arg_i64(heap, args[0])?
+        let b = arg_i64(heap, args[1])?
+        return .Ok(jolt.vm.ops.make_long(mut heap, if a > b { a } else { b }))
+    }
+    if member == "hashCode" && args.len() == 1 {
+        let u = arg_i64(heap, args[0])?.to_u64()
+        return .Ok(jolt.vm.value.JVal.fixnum(((u ^ (u >> 32u64)) & 0xffff_ffffu64).to_i32().to_i64()))
+    }
+    .Err("NoSuchMethodError: Long.$member")
+}
+
+@overflow(wrap)
+priv fn f16_to_f32_bits(h_in: i16) -> u32 {
+    let h = h_in.to_u16().to_u32()
+    let sign = (h & 0x8000u32) << 16u32
+    let exp = (h >> 10u32) & 0x1fu32
+    let mant = h & 0x3ffu32
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return sign
+        }
+        let e: u32 = 113u32
+        let m = mant
+        while (m & 0x400u32) == 0u32 {
+            m = m << 1u32
+            e -= 1u32
+        }
+        m = m & 0x3ffu32
+        return sign | (e << 23u32) | (m << 13u32)
+    }
+    if exp == 0x1fu32 {
+        if mant == 0u32 {
+            return sign | 0x7f80_0000u32
+        }
+        return sign | 0x7fc0_0000u32 | (mant << 13u32)
+    }
+    sign | ((exp + 112u32) << 23u32) | (mant << 13u32)
+}
+
+@overflow(wrap)
+priv fn f32_bits_to_f16(fbits: u32) -> i16 {
+    let sign = ((fbits >> 16u32) & 0x8000u32).to_u16()
+    let exp = ((fbits >> 23u32) & 0xffu32).to_i32() - 127i32
+    let mant = fbits & 0x7f_ffffu32
+    if exp == 128i32 {
+        if mant != 0u32 {
+            // Quiet NaN
+            return (sign | 0x7e00u16 | ((mant >> 13u32).to_u16())).to_i16()
+        }
+        return (sign | 0x7c00u16).to_i16()
+    }
+    if exp > 15i32 {
+        return (sign | 0x7c00u16).to_i16()
+    }
+    if exp >= -14i32 {
+        let he = (exp + 15i32).to_u16()
+        let hm = (mant >> 13u32).to_u16()
+        let rem = mant & 0x1fffu32
+        let round_up = rem > 0x1000u32 || (rem == 0x1000u32 && (hm & 1u16) != 0u16)
+        let res = (he << 10u16) | hm
+        if round_up { res += 1u16 }
+        return (sign | res).to_i16()
+    }
+    if exp >= -25i32 {
+        let full = mant | 0x80_0000u32
+        let shift = (-14i32 - exp).to_u32() + 13u32
+        let hm = (full >> shift).to_u16()
+        let half = 1u32 << (shift - 1u32)
+        let rem_mask = (1u32 << shift) - 1u32
+        let rem = full & rem_mask
+        let round_up = rem > half || (rem == half && (hm & 1u16) != 0u16)
+        if round_up { hm += 1u16 }
+        return (sign | hm).to_i16()
+    }
+    sign.to_i16()
+}
+
+pub fn dispatch_float_static_ext(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "TYPE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_PRIM_FLOAT)) }
+    if member == "SIZE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(32)) }
+    if member == "BYTES" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(4)) }
+    if member == "toString" && args.len() == 1 {
+        let fbits = arg_float_bits(heap, args[0])?
+        if jolt.vm.value.is_f32_nan_bits(fbits) { return .Ok(jolt.vm.heap.alloc_string(mut heap, "NaN")) }
+        if fbits == 0x7f80_0000u32 { return .Ok(jolt.vm.heap.alloc_string(mut heap, "Infinity")) }
+        if fbits == 0xff80_0000u32 { return .Ok(jolt.vm.heap.alloc_string(mut heap, "-Infinity")) }
+        if fbits == 0x8000_0000u32 { return .Ok(jolt.vm.heap.alloc_string(mut heap, "-0.0")) }
+        if fbits == 0u32 { return .Ok(jolt.vm.heap.alloc_string(mut heap, "0.0")) }
+        let fv = std.f32.from_bits(fbits)
+        let s = "$fv"
+        if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+            s.push(".0")
+        }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, s))
+    }
+    if (member == "parseFloat" || member == "valueOf") && args.len() == 1 {
+        if args[0].is_string() {
+            let s = arg_str(heap, store, args[0])?
+            return .Ok(jolt.vm.value.JVal.float32_bits(parse_java_f32_bits(s)?))
+        }
+        let fbits = arg_float_bits(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.float32_bits(fbits))
+    }
+    if member == "compare" && args.len() == 2 {
+        let ab = arg_float_bits(heap, args[0])?
+        let bb = arg_float_bits(heap, args[1])?
+        let an = jolt.vm.value.is_f32_nan_bits(ab)
+        let bn = jolt.vm.value.is_f32_nan_bits(bb)
+        if an && bn { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+        if an { return .Ok(jolt.vm.value.JVal.fixnum(1)) }
+        if bn { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        let a = std.f32.from_bits(ab)
+        let b = std.f32.from_bits(bb)
+        if a < b { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        if a > b { return .Ok(jolt.vm.value.JVal.fixnum(1)) }
+        let ac: i64 = if ab == 0x8000_0000u32 { -1 } else { 0 }
+        let bc: i64 = if bb == 0x8000_0000u32 { -1 } else { 0 }
+        return .Ok(jolt.vm.value.JVal.fixnum(if ac < bc { -1 } else if ac > bc { 1 } else { 0 }))
+    }
+    if member == "float16ToFloat" && args.len() == 1 {
+        let s = arg_i32_int_value(heap, args[0])?.to_i16()
+        return .Ok(jolt.vm.value.JVal.float32_bits(f16_to_f32_bits(s)))
+    }
+    if member == "floatToFloat16" && args.len() == 1 {
+        let fb = arg_float_bits(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(f32_bits_to_f16(fb).to_i64()))
+    }
+    if member == "sum" && args.len() == 2 {
+        let a = std.f32.from_bits(arg_float_bits(heap, args[0])?)
+        let b = std.f32.from_bits(arg_float_bits(heap, args[1])?)
+        return .Ok(jolt.vm.value.JVal.float32(a + b))
+    }
+    if member == "min" && args.len() == 2 {
+        let ab = arg_float_bits(heap, args[0])?
+        let bb = arg_float_bits(heap, args[1])?
+        if jolt.vm.value.is_f32_nan_bits(ab) || jolt.vm.value.is_f32_nan_bits(bb) {
+            return .Ok(jolt.vm.value.JVal.float32_bits(jolt.vm.value.CANONICAL_F32_NAN_BITS))
+        }
+        let a = std.f32.from_bits(ab)
+        let b = std.f32.from_bits(bb)
+        if a == 0.0f32 && b == 0.0f32 && (ab == 0x8000_0000u32 || bb == 0x8000_0000u32) {
+            return .Ok(jolt.vm.value.JVal.float32_bits(0x8000_0000u32))
+        }
+        return .Ok(jolt.vm.value.JVal.float32_bits(if a < b { ab } else { bb }))
+    }
+    if member == "max" && args.len() == 2 {
+        let ab = arg_float_bits(heap, args[0])?
+        let bb = arg_float_bits(heap, args[1])?
+        if jolt.vm.value.is_f32_nan_bits(ab) || jolt.vm.value.is_f32_nan_bits(bb) {
+            return .Ok(jolt.vm.value.JVal.float32_bits(jolt.vm.value.CANONICAL_F32_NAN_BITS))
+        }
+        let a = std.f32.from_bits(ab)
+        let b = std.f32.from_bits(bb)
+        if a == 0.0f32 && b == 0.0f32 && (ab == 0u32 || bb == 0u32) {
+            return .Ok(jolt.vm.value.JVal.float32_bits(0u32))
+        }
+        return .Ok(jolt.vm.value.JVal.float32_bits(if a > b { ab } else { bb }))
+    }
+    if member == "hashCode" && args.len() == 1 {
+        let fb = arg_float_bits(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.intern.hash_float32_bits_java(fb).to_i64()))
+    }
+    .Err("NoSuchMethodError: Float.$member")
+}
+
+pub fn dispatch_double_static_ext(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "TYPE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_PRIM_DOUBLE)) }
+    if member == "SIZE" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(64)) }
+    if member == "BYTES" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(8)) }
+    if member == "toString" && args.len() == 1 {
+        let db = arg_double_bits(heap, args[0])?
+        if jolt.vm.value.is_f64_nan_bits(db) { return .Ok(jolt.vm.heap.alloc_string(mut heap, "NaN")) }
+        if db == 0x7ff0_0000_0000_0000u64 { return .Ok(jolt.vm.heap.alloc_string(mut heap, "Infinity")) }
+        if db == 0xfff0_0000_0000_0000u64 { return .Ok(jolt.vm.heap.alloc_string(mut heap, "-Infinity")) }
+        if db == jolt.vm.value.F64_NEG_ZERO_BITS { return .Ok(jolt.vm.heap.alloc_string(mut heap, "-0.0")) }
+        if db == 0u64 { return .Ok(jolt.vm.heap.alloc_string(mut heap, "0.0")) }
+        let d = std.f64.from_bits(db)
+        let s = "$d"
+        if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+            s.push(".0")
+        }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, s))
+    }
+    if member == "compare" && args.len() == 2 {
+        let ab = arg_double_bits(heap, args[0])?
+        let bb = arg_double_bits(heap, args[1])?
+        let an = jolt.vm.value.is_f64_nan_bits(ab)
+        let bn = jolt.vm.value.is_f64_nan_bits(bb)
+        if an && bn { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+        if an { return .Ok(jolt.vm.value.JVal.fixnum(1)) }
+        if bn { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        let a = std.f64.from_bits(ab)
+        let b = std.f64.from_bits(bb)
+        if a < b { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        if a > b { return .Ok(jolt.vm.value.JVal.fixnum(1)) }
+        let ac: i64 = if ab == jolt.vm.value.F64_NEG_ZERO_BITS { -1 } else { 0 }
+        let bc: i64 = if bb == jolt.vm.value.F64_NEG_ZERO_BITS { -1 } else { 0 }
+        return .Ok(jolt.vm.value.JVal.fixnum(if ac < bc { -1 } else if ac > bc { 1 } else { 0 }))
+    }
+    if member == "parseDouble" && args.len() == 1 {
+        let s = arg_str(heap, store, args[0])?
+        return .Ok(jolt.vm.ops.make_double_raw(mut heap, parse_java_f64_bits(s)?, true))
+    }
+    if member == "valueOf" && args.len() == 1 {
+        if args[0].is_string() {
+            let s = arg_str(heap, store, args[0])?
+            return .Ok(jolt.vm.ops.make_double_raw(mut heap, parse_java_f64_bits(s)?, true))
+        }
+        return .Ok(jolt.vm.ops.make_double_raw(mut heap, arg_double_bits(heap, args[0])?, true))
+    }
+    if member == "sum" && args.len() == 2 {
+        let a = arg_f64(heap, args[0])?
+        let b = arg_f64(heap, args[1])?
+        return .Ok(jolt.vm.ops.make_double(mut heap, a + b))
+    }
+    if member == "hashCode" && args.len() == 1 {
+        let db = arg_double_bits(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.intern.hash_double_bits_java(db).to_i64()))
+    }
+    .Err("NoSuchMethodError: Double.$member")
+}
+
+// ============================================================================
+// Character (getType + all 30 constants, toChars, predicates)
+// ============================================================================
+
+priv fn char_general_category(cp: i64) -> i64 {
+    if cp < 0 || cp > 0x10_ffff { return 0 } // UNASSIGNED
+    if cp >= 0xd800 && cp <= 0xdfff { return 19 } // SURROGATE
+    if cp >= 0xe000 && cp <= 0xf8ff { return 18 } // PRIVATE_USE
+    if cp >= 0xf_0000 && cp <= 0x10_ffff { return 18 } // PRIVATE_USE
+    if cp >= 0 && cp <= 0x1f { return 15 } // CONTROL
+    if cp == 0x7f || (cp >= 0x80 && cp <= 0x9f) { return 15 } // CONTROL
+    if cp == 0x20 || cp == 0xa0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x202f || cp == 0x205f || cp == 0x3000 {
+        return 12 // SPACE_SEPARATOR
+    }
+    if cp == 0x2028 { return 13 } // LINE_SEPARATOR
+    if cp == 0x2029 { return 14 } // PARAGRAPH_SEPARATOR
+    if cp == 0x200b || cp == 0x200c || cp == 0x200d || cp == 0x200e || cp == 0x200f || cp == 0xfeff || cp == 0x00ad {
+        return 16 // FORMAT
+    }
+    if cp >= 0x41 && cp <= 0x5a { return 1 } // UPPERCASE_LETTER
+    if cp >= 0x61 && cp <= 0x7a { return 2 } // LOWERCASE_LETTER
+    if cp >= 0x30 && cp <= 0x39 { return 9 } // DECIMAL_DIGIT_NUMBER
+    if cp == 0x2d || cp == 0x2010 || cp == 0x2011 || cp == 0x2012 || cp == 0x2013 || cp == 0x2014 || cp == 0x2015 {
+        return 20 // DASH_PUNCTUATION
+    }
+    if cp == 0x28 || cp == 0x5b || cp == 0x7b { return 21 } // START_PUNCTUATION
+    if cp == 0x29 || cp == 0x5d || cp == 0x7d { return 22 } // END_PUNCTUATION
+    if cp == 0x5f { return 23 } // CONNECTOR_PUNCTUATION
+    if cp == 0x24 || cp == 0xa2 || cp == 0xa3 || cp == 0xa4 || cp == 0xa5 || cp == 0x20ac { return 26 } // CURRENCY_SYMBOL
+    if cp == 0x2b || cp == 0x3c || cp == 0x3d || cp == 0x3e || cp == 0x7c || cp == 0x7e { return 25 } // MATH_SYMBOL
+    if cp == 0x5e || cp == 0x60 { return 27 } // MODIFIER_SYMBOL
+    if cp == 0xa9 || cp == 0xae || cp == 0x00b0 || (cp >= 0x1f300 && cp <= 0x1faff) { return 28 } // OTHER_SYMBOL
+    if cp == 0x2018 || cp == 0x201c || cp == 0x00ab { return 29 } // INITIAL_QUOTE_PUNCTUATION
+    if cp == 0x2019 || cp == 0x201d || cp == 0x00bb { return 30 } // FINAL_QUOTE_PUNCTUATION
+    if cp < 128 { return 24 } // OTHER_PUNCTUATION (! " # % & ' * , . / : ; ? @ \)
+    if cp == 0x00bd || cp == 0x00bc || cp == 0x00be { return 11 } // OTHER_NUMBER
+    if cp >= 0x2160 && cp <= 0x2188 { return 10 } // LETTER_NUMBER
+    if cp == 0x01c5 || cp == 0x01c8 || cp == 0x01cb || cp == 0x01f2 { return 3 } // TITLECASE_LETTER
+    if cp >= 0x02b0 && cp <= 0x02ff { return 4 } // MODIFIER_LETTER
+    if (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0xfe00 && cp <= 0xfe0f) { return 6 } // NON_SPACING_MARK
+    if cp == 0x20dd || cp == 0x20de || cp == 0x20df || cp == 0x20e0 { return 7 } // ENCLOSING_MARK
+    if cp == 0x0903 || cp == 0x093b || (cp >= 0x093e && cp <= 0x0940) { return 8 } // COMBINING_SPACING_MARK
+    if cp == 0x0378 || cp == 0x0379 { return 0 } // UNASSIGNED
+    if (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0xac00 && cp <= 0xd7af) {
+        return 5 // OTHER_LETTER
+    }
+    if std.text.Char.check(cp.to_u32()) is .Some(ch) {
+        let lo: u32 = std.text.lower_char(ch)
+        let up: u32 = std.text.upper_char(ch)
+        if lo != cp.to_u32() { return 1 }
+        if up != cp.to_u32() { return 2 }
+        if std.text.is_alphabetic(ch) { return 5 }
+    }
+    0
+}
+
+pub fn dispatch_character_static_ext(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() {
+        return match member {
+            "TYPE" => .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_PRIM_CHAR))
+            "MIN_VALUE" => .Ok(jolt.vm.value.JVal.char_val(0u32))
+            "MAX_VALUE" => .Ok(jolt.vm.value.JVal.char_val(0xffffu32))
+            "MIN_RADIX" => .Ok(jolt.vm.value.JVal.fixnum(2))
+            "MAX_RADIX" => .Ok(jolt.vm.value.JVal.fixnum(36))
+            "UNASSIGNED" => .Ok(jolt.vm.value.JVal.fixnum(0))
+            "UPPERCASE_LETTER" => .Ok(jolt.vm.value.JVal.fixnum(1))
+            "LOWERCASE_LETTER" => .Ok(jolt.vm.value.JVal.fixnum(2))
+            "TITLECASE_LETTER" => .Ok(jolt.vm.value.JVal.fixnum(3))
+            "MODIFIER_LETTER" => .Ok(jolt.vm.value.JVal.fixnum(4))
+            "OTHER_LETTER" => .Ok(jolt.vm.value.JVal.fixnum(5))
+            "NON_SPACING_MARK" => .Ok(jolt.vm.value.JVal.fixnum(6))
+            "ENCLOSING_MARK" => .Ok(jolt.vm.value.JVal.fixnum(7))
+            "COMBINING_SPACING_MARK" => .Ok(jolt.vm.value.JVal.fixnum(8))
+            "DECIMAL_DIGIT_NUMBER" => .Ok(jolt.vm.value.JVal.fixnum(9))
+            "LETTER_NUMBER" => .Ok(jolt.vm.value.JVal.fixnum(10))
+            "OTHER_NUMBER" => .Ok(jolt.vm.value.JVal.fixnum(11))
+            "SPACE_SEPARATOR" => .Ok(jolt.vm.value.JVal.fixnum(12))
+            "LINE_SEPARATOR" => .Ok(jolt.vm.value.JVal.fixnum(13))
+            "PARAGRAPH_SEPARATOR" => .Ok(jolt.vm.value.JVal.fixnum(14))
+            "CONTROL" => .Ok(jolt.vm.value.JVal.fixnum(15))
+            "FORMAT" => .Ok(jolt.vm.value.JVal.fixnum(16))
+            "PRIVATE_USE" => .Ok(jolt.vm.value.JVal.fixnum(18))
+            "SURROGATE" => .Ok(jolt.vm.value.JVal.fixnum(19))
+            "DASH_PUNCTUATION" => .Ok(jolt.vm.value.JVal.fixnum(20))
+            "START_PUNCTUATION" => .Ok(jolt.vm.value.JVal.fixnum(21))
+            "END_PUNCTUATION" => .Ok(jolt.vm.value.JVal.fixnum(22))
+            "CONNECTOR_PUNCTUATION" => .Ok(jolt.vm.value.JVal.fixnum(23))
+            "OTHER_PUNCTUATION" => .Ok(jolt.vm.value.JVal.fixnum(24))
+            "MATH_SYMBOL" => .Ok(jolt.vm.value.JVal.fixnum(25))
+            "CURRENCY_SYMBOL" => .Ok(jolt.vm.value.JVal.fixnum(26))
+            "MODIFIER_SYMBOL" => .Ok(jolt.vm.value.JVal.fixnum(27))
+            "OTHER_SYMBOL" => .Ok(jolt.vm.value.JVal.fixnum(28))
+            "INITIAL_QUOTE_PUNCTUATION" => .Ok(jolt.vm.value.JVal.fixnum(29))
+            "FINAL_QUOTE_PUNCTUATION" => .Ok(jolt.vm.value.JVal.fixnum(30))
+            _ => .Err("NoSuchMethodError: Character.$member")
+        }
+    }
+    if member == "getType" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(char_general_category(cp)))
+    }
+    if member == "toChars" && (args.len() == 1 || args.len() == 3) {
+        let cp = arg_i32_int_value(heap, args[0])?.to_i64()
+        if cp < 0 || cp > 0x10_ffff {
+            return .Err("IllegalArgumentException: Not a valid Unicode code point: $cp")
+        }
+        let units: Vec<u32> = if cp < 0x1_0000 {
+            [cp.to_u32()]
+        } else {
+            let adj = (cp - 0x1_0000).to_u32()
+            [0xd800u32 | (adj >> 10u32), 0xdc00u32 | (adj & 0x3ffu32)]
+        }
+        if args.len() == 1 {
+            let pidx = store.char_arrays.len().to_u32()
+            store.char_arrays.push(move units)
+            return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CHAR_ARRAY, jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY, pidx))
+        }
+        let dst_idx = arg_i32_int_value(heap, args[2])?.to_i64()
+        let .Some((_, dk, dp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[1]) else {
+            return .Err("ClassCastException: expected char[]")
+        }
+        if dk != jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY || dp.to_u64() >= store.char_arrays.len() {
+            return .Err("ClassCastException: expected char[]")
+        }
+        let du = dp.to_u64()
+        if dst_idx < 0 || dst_idx + units.len().to_i64() > store.char_arrays[du].len().to_i64() {
+            return .Err("ArrayIndexOutOfBoundsException")
+        }
+        for i in 0..units.len() {
+            store.char_arrays[du][dst_idx.to_u64() + i] = units[i]
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(units.len().to_i64()))
+    }
+    if member == "isLetterOrDigit" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?
+        let is_d = cp >= 0x30 && cp <= 0x39
+        let is_l = if cp >= 0 && cp <= 0x10_ffff {
+            if std.text.Char.check(cp.to_u32()) is .Some(ch) { std.text.is_alphabetic(ch) } else { false }
+        } else { false }
+        return .Ok(jolt.vm.value.JVal.bool_val(is_d || is_l))
+    }
+    if member == "isJavaLetter" && args.len() == 1 {
+        if !args[0].is_char() { return .Err("IllegalArgumentException: No matching method isJavaLetter found") }
+        let cp = args[0].as_char().to_i64()
+        let ok = cp == 0x24 || cp == 0x5f || (if std.text.Char.check(cp.to_u32()) is .Some(ch) { std.text.is_alphabetic(ch) } else { false })
+        return .Ok(jolt.vm.value.JVal.bool_val(ok))
+    }
+    if member == "isJavaLetterOrDigit" && args.len() == 1 {
+        if !args[0].is_char() { return .Err("IllegalArgumentException: No matching method isJavaLetterOrDigit found") }
+        let cp = args[0].as_char().to_i64()
+        let ok = cp == 0x24 || cp == 0x5f || (cp >= 0x30 && cp <= 0x39) || (if std.text.Char.check(cp.to_u32()) is .Some(ch) { std.text.is_alphabetic(ch) } else { false })
+        return .Ok(jolt.vm.value.JVal.bool_val(ok))
+    }
+    if member == "isSpace" && args.len() == 1 {
+        if !args[0].is_char() { return .Err("IllegalArgumentException: No matching method isSpace found") }
+        let cp = args[0].as_char()
+        return .Ok(jolt.vm.value.JVal.bool_val(cp == 0x09u32 || cp == 0x0au32 || cp == 0x0cu32 || cp == 0x0du32 || cp == 0x20u32))
+    }
+    if member == "isAlphabetic" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?
+        let ok = cp >= 0 && cp <= 0x10_ffff && (if std.text.Char.check(cp.to_u32()) is .Some(ch) { std.text.is_alphabetic(ch) } else { false })
+        return .Ok(jolt.vm.value.JVal.bool_val(ok))
+    }
+    if member == "isDefined" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(char_general_category(cp) != 0))
+    }
+    if member == "isISOControl" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val((cp >= 0 && cp <= 0x1f) || (cp >= 0x7f && cp <= 0x9f)))
+    }
+    if member == "isHighSurrogate" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(cp >= 0xd800 && cp <= 0xdbff))
+    }
+    if member == "isLowSurrogate" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(cp >= 0xdc00 && cp <= 0xdfff))
+    }
+    if member == "isSurrogate" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(cp >= 0xd800 && cp <= 0xdfff))
+    }
+    if member == "isSurrogatePair" && args.len() == 2 {
+        let hi = arg_cp(heap, args[0])?
+        let lo = arg_cp(heap, args[1])?
+        return .Ok(jolt.vm.value.JVal.bool_val(hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff))
+    }
+    if member == "toCodePoint" && args.len() == 2 {
+        let hi = arg_cp(heap, args[0])?.to_u32()
+        let lo = arg_cp(heap, args[1])?.to_u32()
+        let cp = (((hi - 0xd800u32) << 10u32) | (lo - 0xdc00u32)) + 0x1_0000u32
+        return .Ok(jolt.vm.value.JVal.fixnum(cp.to_i64()))
+    }
+    if member == "highSurrogate" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?.to_u32()
+        let hi = ((cp - 0x1_0000u32) >> 10u32) + 0xd800u32
+        return .Ok(jolt.vm.value.JVal.char_val(hi))
+    }
+    if member == "lowSurrogate" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?.to_u32()
+        let lo = ((cp - 0x1_0000u32) & 0x3ffu32) + 0xdc00u32
+        return .Ok(jolt.vm.value.JVal.char_val(lo))
+    }
+    if member == "charCount" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(if cp >= 0x1_0000 { 2 } else { 1 }))
+    }
+    if member == "reverseBytes" && args.len() == 1 {
+        if !args[0].is_char() { return .Err("IllegalArgumentException: No matching method reverseBytes found") }
+        let u = args[0].as_char().to_u16()
+        let r = (((u & 0xffu16) << 8u16) | (u >> 8u16)).to_u32()
+        return .Ok(jolt.vm.value.JVal.char_val(r))
+    }
+    if member == "toString" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?
+        let out = ""
+        std.text.push_scalar(mut out, cp.to_u32())
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+    }
+    if member == "valueOf" && args.len() == 1 {
+        let cp = arg_cp(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.char_val(cp.to_u32()))
+    }
+    .Err("NoSuchMethodError: Character.$member")
+}
+
+// ============================================================================
+// Math & StrictMath extensions (nextUp, nextDown, nextAfter, getExponent, fma, clamp, absExact, toIntExact)
+// ============================================================================
+
+@overflow(wrap)
+priv fn f64_next_up(bits: u64) -> u64 {
+    if jolt.vm.value.is_f64_nan_bits(bits) || bits == 0x7ff0_0000_0000_0000u64 {
+        return bits
+    }
+    let d = std.f64.from_bits(bits)
+    if d == 0.0 {
+        return 1u64
+    }
+    if (bits >> 63u64) == 0u64 {
+        bits + 1u64
+    } else {
+        bits - 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn f64_next_down(bits: u64) -> u64 {
+    if jolt.vm.value.is_f64_nan_bits(bits) || bits == 0xfff0_0000_0000_0000u64 {
+        return bits
+    }
+    let d = std.f64.from_bits(bits)
+    if d == 0.0 {
+        return 0x8000_0000_0000_0001u64
+    }
+    if (bits >> 63u64) == 0u64 {
+        bits - 1u64
+    } else {
+        bits + 1u64
+    }
+}
+
+priv fn f64_next_after(start_bits: u64, dir_bits: u64) -> u64 {
+    if jolt.vm.value.is_f64_nan_bits(start_bits) || jolt.vm.value.is_f64_nan_bits(dir_bits) {
+        return jolt.vm.value.CANONICAL_F64_NAN_BITS
+    }
+    let s = std.f64.from_bits(start_bits)
+    let d = std.f64.from_bits(dir_bits)
+    if s == d {
+        return dir_bits
+    }
+    if d > s {
+        f64_next_up(start_bits)
+    } else {
+        f64_next_down(start_bits)
+    }
+}
+
+priv fn f64_get_exponent(bits: u64) -> i64 {
+    let raw = ((bits >> 52u64) & 0x7ffu64).to_i64()
+    raw - 1023
+}
+
+priv fn f32_get_exponent(bits: u32) -> i64 {
+    let raw = ((bits >> 23u32) & 0xffu32).to_i64()
+    raw - 127
+}
+
+@overflow(wrap)
+pub fn dispatch_math_static_ext(mut heap: jolt.vm.heap.Heap, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "TAU" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_double(mut heap, std.f64.TAU))
+    }
+    if member == "nextUp" && args.len() == 1 {
+        if args[0].is_float32() {
+            let fb = args[0].as_float32_bits()
+            if jolt.vm.value.is_f32_nan_bits(fb) || fb == 0x7f80_0000u32 { return .Ok(args[0]) }
+            let f = std.f32.from_bits(fb)
+            if f == 0.0f32 { return .Ok(jolt.vm.value.JVal.float32_bits(1u32)) }
+            let nb = if (fb >> 31u32) == 0u32 { fb + 1u32 } else { fb - 1u32 }
+            return .Ok(jolt.vm.value.JVal.float32_bits(nb))
+        }
+        return .Ok(jolt.vm.ops.make_double_raw(mut heap, f64_next_up(arg_double_bits(heap, args[0])?), false))
+    }
+    if member == "nextDown" && args.len() == 1 {
+        return .Ok(jolt.vm.ops.make_double_raw(mut heap, f64_next_down(arg_double_bits(heap, args[0])?), false))
+    }
+    if member == "nextAfter" && args.len() == 2 {
+        return .Ok(jolt.vm.ops.make_double_raw(mut heap, f64_next_after(arg_double_bits(heap, args[0])?, arg_double_bits(heap, args[1])?), false))
+    }
+    if member == "getExponent" && args.len() == 1 {
+        if args[0].is_float32() {
+            return .Ok(jolt.vm.value.JVal.fixnum(f32_get_exponent(args[0].as_float32_bits())))
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(f64_get_exponent(arg_double_bits(heap, args[0])?)))
+    }
+    if member == "fma" && args.len() == 3 {
+        if args[0].is_float32() && args[1].is_float32() && args[2].is_float32() {
+            return .Ok(jolt.vm.value.JVal.float32(std.f32.fma(args[0].as_float32(), args[1].as_float32(), args[2].as_float32())))
+        }
+        return .Ok(jolt.vm.ops.make_double(mut heap, std.f64.fma(arg_f64(heap, args[0])?, arg_f64(heap, args[1])?, arg_f64(heap, args[2])?)))
+    }
+    if member == "clamp" && args.len() == 3 {
+        match (jolt.vm.ops.as_i64_exact(heap, args[0]), jolt.vm.ops.as_i64_exact(heap, args[1]), jolt.vm.ops.as_i64_exact(heap, args[2])) {
+            (.Some(v), .Some(lo), .Some(hi)) => {
+                if lo > hi { return .Err("IllegalArgumentException: $lo > $hi") }
+                let r = if v < lo { lo } else if v > hi { hi } else { v }
+                return .Ok(jolt.vm.ops.make_long(mut heap, r))
+            }
+            _ => {
+                let v = arg_f64(heap, args[0])?
+                let lo = arg_f64(heap, args[1])?
+                let hi = arg_f64(heap, args[2])?
+                if lo > hi || lo.is_nan() || hi.is_nan() { return .Err("IllegalArgumentException: $lo > $hi") }
+                let r = if v.is_nan() { v } else if v < lo { lo } else if v > hi { hi } else { v }
+                return .Ok(jolt.vm.ops.make_double(mut heap, r))
+            }
+        }
+    }
+    if member == "absExact" && args.len() == 1 {
+        let n = arg_i64(heap, args[0])?
+        if n == std.i64.MIN { return .Err("ArithmeticException: Overflow to represent absolute value of Long.MIN_VALUE") }
+        return .Ok(jolt.vm.ops.make_long(mut heap, if n < 0 { 0 - n } else { n }))
+    }
+    if member == "toIntExact" && args.len() == 1 {
+        let n = arg_i64(heap, args[0])?
+        if n < -2147483648 || n > 2147483647 { return .Err("ArithmeticException: integer overflow") }
+        return .Ok(jolt.vm.value.JVal.fixnum(n))
+    }
+    if member == "ceilDiv" && args.len() == 2 {
+        let x = arg_i64(heap, args[0])?
+        let y = arg_i64(heap, args[1])?
+        if y == 0 { return .Err("ArithmeticException: / by zero") }
+        let q = x / y
+        let r = if (x ^ y) >= 0 && q * y != x { q + 1 } else { q }
+        return .Ok(jolt.vm.ops.make_long(mut heap, r))
+    }
+    if member == "ceilMod" && args.len() == 2 {
+        let x = arg_i64(heap, args[0])?
+        let y = arg_i64(heap, args[1])?
+        if y == 0 { return .Err("ArithmeticException: / by zero") }
+        let r = x % y
+        let m = if r != 0 && (x ^ y) >= 0 { r - y } else { r }
+        return .Ok(jolt.vm.ops.make_long(mut heap, m))
+    }
+    .Err("NoSuchMethodError: Math.$member")
+}
+
+// ============================================================================
+// System (identityHashCode, arraycopy, getProperties, getenv, out, err, gc)
+// ============================================================================
+
+@overflow(wrap)
+pub fn identity_hash_code(v: jolt.vm.value.JVal) -> i32 {
+    if v.is_nil() { return 0i32 }
+    let x = v.word
+    x = (x ^ (x >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    x = (x ^ (x >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    x = x ^ (x >> 31u64)
+    (x & 0xffff_ffffu64).to_i32()
+}
+
+pub fn system_arraycopy(
+    heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() != 5 {
+        return .Err("ArityException: System.arraycopy expects 5 args")
+    }
+    if args[0].is_nil() || args[2].is_nil() {
+        return .Err("NullPointerException")
+    }
+    let src_pos = arg_i32_int_value(heap, args[1])?.to_i64()
+    let dst_pos = arg_i32_int_value(heap, args[3])?.to_i64()
+    let len = arg_i32_int_value(heap, args[4])?.to_i64()
+    let .Some((_, sk, sp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
+        return .Err("ArrayStoreException: source is not an array")
+    }
+    let .Some((_, dk, dp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[2]) else {
+        return .Err("ArrayStoreException: destination is not an array")
+    }
+    if sk != dk {
+        return .Err("ArrayStoreException: incompatible array types")
+    }
+    let su = sp.to_u64()
+    let du = dp.to_u64()
+    if src_pos < 0 || dst_pos < 0 || len < 0 {
+        return .Err("ArrayIndexOutOfBoundsException")
+    }
+    let slen = jolt.rt.jvm_nio_util.array_length(heap, store, args[0])?
+    let dlen = jolt.rt.jvm_nio_util.array_length(heap, store, args[2])?
+    if src_pos + len > slen || dst_pos + len > dlen {
+        return .Err("ArrayIndexOutOfBoundsException")
+    }
+    let spu = src_pos.to_u64()
+    let dpu = dst_pos.to_u64()
+    let lu = len.to_u64()
+    match sk {
+        jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY => {
+            let tmp: Vec<i64> = Vec.with_capacity(lu)
+            for i in 0..lu { tmp.push(store.long_arrays[su][spu + i]) }
+            for i in 0..lu { store.long_arrays[du][dpu + i] = tmp[i] }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_INT_ARRAY => {
+            let tmp: Vec<i32> = Vec.with_capacity(lu)
+            for i in 0..lu { tmp.push(store.int_arrays[su][spu + i]) }
+            for i in 0..lu { store.int_arrays[du][dpu + i] = tmp[i] }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_SHORT_ARRAY => {
+            let tmp: Vec<i16> = Vec.with_capacity(lu)
+            for i in 0..lu { tmp.push(store.short_arrays[su][spu + i]) }
+            for i in 0..lu { store.short_arrays[du][dpu + i] = tmp[i] }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY => {
+            let tmp: Vec<u8> = Vec.with_capacity(lu)
+            for i in 0..lu { tmp.push(store.byte_arrays[su][spu + i]) }
+            for i in 0..lu { store.byte_arrays[du][dpu + i] = tmp[i] }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_DOUBLE_ARRAY => {
+            let tmp: Vec<u64> = Vec.with_capacity(lu)
+            for i in 0..lu { tmp.push(store.double_arrays[su][spu + i]) }
+            for i in 0..lu { store.double_arrays[du][dpu + i] = tmp[i] }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_FLOAT_ARRAY => {
+            let tmp: Vec<u32> = Vec.with_capacity(lu)
+            for i in 0..lu { tmp.push(store.float_arrays[su][spu + i]) }
+            for i in 0..lu { store.float_arrays[du][dpu + i] = tmp[i] }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY => {
+            let tmp: Vec<u32> = Vec.with_capacity(lu)
+            for i in 0..lu { tmp.push(store.char_arrays[su][spu + i]) }
+            for i in 0..lu { store.char_arrays[du][dpu + i] = tmp[i] }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_BOOL_ARRAY => {
+            let tmp: Vec<bool> = Vec.with_capacity(lu)
+            for i in 0..lu { tmp.push(store.bool_arrays[su][spu + i]) }
+            for i in 0..lu { store.bool_arrays[du][dpu + i] = tmp[i] }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY => {
+            let tmp: Vec<jolt.vm.value.JVal> = Vec.with_capacity(lu)
+            for i in 0..lu { tmp.push(store.obj_arrays[su][spu + i]) }
+            for i in 0..lu { store.obj_arrays[du][dpu + i] = tmp[i] }
+        }
+        _ => return .Err("ArrayStoreException: not an array")
+    }
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn get_sys_out(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
+    if store.sys_out_val.is_nil() {
+        let pidx = store.print_streams.len().to_u32()
+        store.print_streams.push(jolt.rt.jvm_nio_util.PrintStreamData { is_err: false, buf: "" })
+        store.sys_out_val = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PRINT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_PRINT_STREAM, pidx)
+    }
+    store.sys_out_val
+}
+
+pub fn get_sys_err(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
+    if store.sys_err_val.is_nil() {
+        let pidx = store.print_streams.len().to_u32()
+        store.print_streams.push(jolt.rt.jvm_nio_util.PrintStreamData { is_err: true, buf: "" })
+        store.sys_err_val = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PRINT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_PRINT_STREAM, pidx)
+    }
+    store.sys_err_val
+}
+
+pub fn get_properties_map(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
+    let hm = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
+    let pairs: Vec<(str, str)> = []
+    store.system_props.for_each { k, v =>
+        pairs.push((k.clone(), v.clone()))
+    }
+    for pair in pairs {
+        let kv = jolt.vm.heap.alloc_string(mut heap, pair.0)
+        let vv = jolt.vm.heap.alloc_string(mut heap, pair.1)
+        let _ = jolt.rt.jvm_nio_util.hash_map_put(heap, mut store, hm, kv, vv)
+    }
+    hm
+}
+
+// ============================================================================
+// Class methods
+// ============================================================================
+
+pub fn dispatch_class_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, reg: jolt.rt.jvm_classes.ClassRegistry, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let cid = recv.as_class_id()
+    let u = cid.to_u64()
+    if method == "getName" && args.is_empty() {
+        let nm = jolt.rt.jvm_classes.class_name_by_id(reg, cid) ?? "java.lang.Object"
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, nm))
+    }
+    if method == "getSimpleName" && args.is_empty() {
+        let sn = if u < reg.classes.len() { reg.classes[u].simple_name.clone() } else { "Object" }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, sn))
+    }
+    if (method == "getCanonicalName" || method == "getTypeName") && args.is_empty() {
+        let nm = jolt.rt.jvm_classes.class_name_by_id(reg, cid) ?? "java.lang.Object"
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, nm))
+    }
+    if method == "isInterface" && args.is_empty() {
+        let is_if = if u < reg.classes.len() { reg.classes[u].is_interface } else { false }
+        return .Ok(jolt.vm.value.JVal.bool_val(is_if))
+    }
+    if method == "isPrimitive" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_classes.is_primitive_class(cid)))
+    }
+    if method == "isArray" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_classes.is_array_class(cid)))
+    }
+    if method == "getComponentType" && args.is_empty() {
+        return match jolt.rt.jvm_classes.array_component_type(cid) {
+            .Some(ct) => .Ok(jolt.vm.value.JVal.class_id(ct))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "getSuperclass" && args.is_empty() {
+        if cid == jolt.rt.jvm_classes.CLS_OBJECT || jolt.rt.jvm_classes.is_primitive_class(cid) {
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        if u < reg.classes.len() && reg.classes[u].is_interface {
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        if u < reg.classes.len() && !reg.classes[u].parents.is_empty() {
+            for pid in reg.classes[u].parents {
+                let pu = pid.to_u64()
+                if pu < reg.classes.len() && !reg.classes[pu].is_interface {
+                    return .Ok(jolt.vm.value.JVal.class_id(pid))
+                }
+            }
+            return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_OBJECT))
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getInterfaces" && args.is_empty() {
+        let items: Vec<jolt.vm.value.JVal> = []
+        if u < reg.classes.len() {
+            for pid in reg.classes[u].parents {
+                let pu = pid.to_u64()
+                if pu < reg.classes.len() && reg.classes[pu].is_interface {
+                    items.push(jolt.vm.value.JVal.class_id(pid))
+                }
+            }
+        }
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, items, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY))
+    }
+    if method == "isAssignableFrom" && args.len() == 1 {
+        if args[0].is_nil() { return .Err("NullPointerException") }
+        if !args[0].is_class() { return .Err("ClassCastException: expected Class") }
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_classes.is_assignable_from(reg, args[0].as_class_id(), cid)))
+    }
+    if method == "isInstance" && args.len() == 1 {
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_classes.is_instance(heap, reg, args[0], cid)))
+    }
+    if method == "cast" && args.len() == 1 {
+        if args[0].is_nil() || jolt.rt.jvm_classes.is_instance(heap, reg, args[0], cid) {
+            return .Ok(args[0])
+        }
+        let nm = jolt.rt.jvm_classes.class_name_by_id(reg, cid) ?? "Object"
+        return .Err("ClassCastException: cannot cast to $nm")
+    }
+    if method == "toString" && args.is_empty() {
+        let nm = jolt.rt.jvm_classes.class_name_by_id(reg, cid) ?? "java.lang.Object"
+        let pfx = if jolt.rt.jvm_classes.is_primitive_class(cid) {
+            nm
+        } else if u < reg.classes.len() && reg.classes[u].is_interface {
+            "interface $nm"
+        } else {
+            "class $nm"
+        }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, pfx))
+    }
+    .Err("NoSuchMethodError: Class.$method")
+}
+
+// ============================================================================
+// StackTraceElement & Throwable (setStackTrace, getStackTrace, addSuppressed, getSuppressed)
+// ============================================================================
+
+pub fn ste_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let (cls_n, meth_n, file_opt, line) = if args.len() == 4 {
+        let cn = arg_str(heap, store, args[0])?
+        let mn = arg_str(heap, store, args[1])?
+        let fn_o: Option<str> = if args[2].is_nil() { .None } else { .Some(arg_str(heap, store, args[2])?) }
+        let ln = arg_i32_int_value(heap, args[3])?
+        (move cn, move mn, move fn_o, ln)
+    } else if args.len() == 7 {
+        let cn = arg_str(heap, store, args[3])?
+        let mn = arg_str(heap, store, args[4])?
+        let fn_o: Option<str> = if args[5].is_nil() { .None } else { .Some(arg_str(heap, store, args[5])?) }
+        let ln = arg_i32_int_value(heap, args[6])?
+        (move cn, move mn, move fn_o, ln)
+    } else {
+        return .Err("ArityException: StackTraceElement expects 4 or 7 args")
+    }
+    let pidx = store.stack_trace_elems.len().to_u32()
+    store.stack_trace_elems.push(jolt.rt.jvm_nio_util.StackTraceElemData {
+        class_name: move cls_n
+        method_name: move meth_n
+        file_name: move file_opt
+        line_number: line
+    })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_STACK_TRACE_ELEMENT, jolt.rt.jvm_nio_util.JVM_KIND_STACK_TRACE_ELEMENT, pidx))
+}
+
+pub fn dispatch_ste_method(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if u >= store.stack_trace_elems.len() { return .Err("IllegalStateException: invalid StackTraceElement") }
+    let st = store.stack_trace_elems[u]
+    if method == "getClassName" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, st.class_name)) }
+    if method == "getMethodName" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, st.method_name)) }
+    if method == "getFileName" && args.is_empty() {
+        return match st.file_name {
+            .Some(f) => .Ok(jolt.vm.heap.alloc_string(mut heap, f))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "getLineNumber" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(st.line_number.to_i64())) }
+    if method == "isNativeMethod" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(st.line_number == -2i32)) }
+    if method == "toString" && args.is_empty() {
+        let fn_s = st.file_name ?? "Unknown Source"
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, "${st.class_name}.${st.method_name}($fn_s:${st.line_number})"))
+    }
+    .Err("NoSuchMethodError: StackTraceElement.$method")
+}
+
+pub fn dispatch_throwable_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let oid = recv.as_obj_id()
+    let u = oid.to_u64()
+    let (class_id, message, data, cause, stack_trace) = match heap.objs[u].obj {
+        .Throwable { class_id, message, data, cause, stack_trace } => (class_id, message, data, cause, stack_trace)
+        _ => return .Err("ClassCastException: expected Throwable")
+    }
+    if (method == "getMessage" || method == "getLocalizedMessage") && args.is_empty() { return .Ok(message) }
+    if method == "getCause" && args.is_empty() { return .Ok(cause) }
+    if method == "getData" && args.is_empty() { return .Ok(data) }
+    if method == "initCause" && args.len() == 1 {
+        if !cause.is_nil() { return .Err("IllegalStateException: Can't overwrite cause") }
+        if args[0].word == recv.word { return .Err("IllegalArgumentException: Self-causation not permitted") }
+        heap.objs[u].obj = .Throwable { class_id, message, data, cause: args[0], stack_trace }
+        return .Ok(recv)
+    }
+    if method == "fillInStackTrace" && args.is_empty() { return .Ok(recv) }
+    if method == "setStackTrace" && args.len() == 1 {
+        if args[0].is_nil() { return .Err("NullPointerException") }
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
+            return .Err("ClassCastException: setStackTrace expects StackTraceElement[]")
+        }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY || ap.to_u64() >= store.obj_arrays.len() {
+            return .Err("ClassCastException: setStackTrace expects StackTraceElement[]")
+        }
+        let copy: Vec<jolt.vm.value.JVal> = []
+        for elem in store.obj_arrays[ap.to_u64()] {
+            if elem.is_nil() { return .Err("NullPointerException: stackTrace element is null") }
+            copy.push(elem)
+        }
+        let st_arr = jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, copy, jolt.rt.jvm_classes.CLS_STACK_TRACE_ELEMENT_ARRAY)
+        heap.objs[u].obj = .Throwable { class_id, message, data, cause, stack_trace: st_arr }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getStackTrace" && args.is_empty() {
+        if !stack_trace.is_nil() {
+            if jolt.rt.jvm_nio_util.get_jvm_obj(heap, stack_trace) is .Some((_, _, ap)) {
+                let copy: Vec<jolt.vm.value.JVal> = []
+                if ap.to_u64() < store.obj_arrays.len() {
+                    for elem in store.obj_arrays[ap.to_u64()] { copy.push(elem) }
+                }
+                return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, copy, jolt.rt.jvm_classes.CLS_STACK_TRACE_ELEMENT_ARRAY))
+            }
+        }
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, [], jolt.rt.jvm_classes.CLS_STACK_TRACE_ELEMENT_ARRAY))
+    }
+    if method == "addSuppressed" && args.len() == 1 {
+        if args[0].is_nil() { return .Err("NullPointerException: Cannot suppress a null exception.") }
+        if args[0].word == recv.word { return .Err("IllegalArgumentException: Self-suppression not permitted") }
+        let existing: Vec<jolt.vm.value.JVal> = match store.suppressed_map.lookup(oid) {
+            .Some(v) => move v
+            .None => []
+        }
+        existing.push(args[0])
+        store.suppressed_map.insert(oid, move existing)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getSuppressed" && args.is_empty() {
+        let items: Vec<jolt.vm.value.JVal> = match store.suppressed_map.lookup(oid) {
+            .Some(v) => {
+                let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(v.len())
+                for e in v { out.push(e) }
+                move out
+            }
+            .None => []
+        }
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, items, jolt.rt.jvm_classes.CLS_THROWABLE_ARRAY))
+    }
+    if method == "toString" && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, recv)))
+    }
+    .Err("NoSuchMethodError: Throwable.$method")
+}
+
+// ============================================================================
+// BigInteger & BigDecimal
+// ============================================================================
+
+priv fn bigint_from_radix_str(s_in: str, radix: i64) -> Result<bbp.vm.integer.BigInt, str> {
+    if radix < 2 || radix > 36 {
+        return .Err("NumberFormatException: Radix out of range")
+    }
+    let s = trim_ascii_ctrl(s_in)
+    let bytes = std.bytes.of_str(s)
+    if bytes.is_empty() {
+        return .Err("NumberFormatException: Zero length BigInteger")
+    }
+    let i: u64 = 0
+    let neg = false
+    if bytes[0] == '-' {
+        neg = true
+        i = 1
+    } else if bytes[0] == '+' {
+        i = 1
+    }
+    if i >= bytes.len() {
+        return .Err("NumberFormatException: Zero length BigInteger")
+    }
+    let acc = bbp.vm.integer.BigInt.zero()
+    while i < bytes.len() {
+        let d = digit_of_byte(bytes[i], radix)
+        if d < 0 {
+            return .Err("NumberFormatException: For input string: \"$s\"")
+        }
+        bbp.vm.integer.append_digit(mut acc, radix, d)
+        i += 1
+    }
+    acc.negative = neg && !acc.d.is_empty()
+    bbp.vm.integer.trim(mut acc)
+    .Ok(move acc)
+}
+
+priv fn bigint_from_be_unsigned(mag: [u8]) -> bbp.vm.integer.BigInt {
+    let acc = bbp.vm.integer.BigInt.zero()
+    for b in mag {
+        bbp.vm.integer.append_digit(mut acc, 256, b.to_i64())
+    }
+    bbp.vm.integer.trim(mut acc)
+    move acc
+}
+
+pub fn big_integer_new(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() == 1 {
+        if args[0].is_string() {
+            let s = arg_str(heap, store, args[0])?
+            let bi = bigint_from_radix_str(s, 10)?
+            return .Ok(jolt.vm.ops.alloc_bigint(mut heap, move bi))
+        }
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, ak, ap)) {
+            if ak == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && ap.to_u64() < store.byte_arrays.len() {
+                let bs = store.byte_arrays[ap.to_u64()]
+                if bs.is_empty() { return .Err("NumberFormatException: Zero length BigInteger") }
+                let neg = (bs[0] & 0x80u8) != 0u8
+                if !neg {
+                    return .Ok(jolt.vm.ops.alloc_bigint(mut heap, bigint_from_be_unsigned(bs)))
+                }
+                let inv: Vec<u8> = Vec.with_capacity(bs.len())
+                for b in bs { inv.push(b ^ 0xffu8) }
+                let acc = bigint_from_be_unsigned(inv)
+                let one = jolt.vm.ops.bigint_from_i64(1)
+                let res = bbp.vm.integer.BigInt.zero()
+                bbp.vm.integer.add(mut res, acc, one, false)
+                res.negative = true
+                return .Ok(jolt.vm.ops.alloc_bigint(mut heap, move res))
+            }
+        }
+    }
+    if args.len() == 2 {
+        if args[0].is_string() {
+            let s = arg_str(heap, store, args[0])?
+            let rad = arg_i32_int_value(heap, args[1])?.to_i64()
+            let bi = bigint_from_radix_str(s, rad)?
+            return .Ok(jolt.vm.ops.alloc_bigint(mut heap, move bi))
+        }
+        let signum = arg_i32_int_value(heap, args[0])?.to_i64()
+        if signum < -1 || signum > 1 {
+            return .Err("NumberFormatException: Invalid signum value")
+        }
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[1]) else {
+            return .Err("ClassCastException: expected byte[]")
+        }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() {
+            return .Err("ClassCastException: expected byte[]")
+        }
+        let mag = bigint_from_be_unsigned(store.byte_arrays[ap.to_u64()])
+        if signum == 0 {
+            if !mag.d.is_empty() {
+                return .Err("NumberFormatException: signum-magnitude mismatch")
+            }
+            return .Ok(jolt.vm.ops.alloc_bigint(mut heap, bbp.vm.integer.BigInt.zero()))
+        }
+        mag.negative = signum < 0 && !mag.d.is_empty()
+        return .Ok(jolt.vm.ops.alloc_bigint(mut heap, move mag))
+    }
+    .Err("ArityException: unsupported BigInteger constructor")
+}
+
+pub fn dispatch_big_integer_static(mut heap: jolt.vm.heap.Heap, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "ZERO" && args.is_empty() { return .Ok(jolt.vm.ops.alloc_bigint(mut heap, bbp.vm.integer.BigInt.zero())) }
+    if member == "ONE" && args.is_empty() { return .Ok(jolt.vm.ops.alloc_bigint(mut heap, jolt.vm.ops.bigint_from_i64(1))) }
+    if member == "TWO" && args.is_empty() { return .Ok(jolt.vm.ops.alloc_bigint(mut heap, jolt.vm.ops.bigint_from_i64(2))) }
+    if member == "TEN" && args.is_empty() { return .Ok(jolt.vm.ops.alloc_bigint(mut heap, jolt.vm.ops.bigint_from_i64(10))) }
+    if member == "valueOf" && args.len() == 1 {
+        let n = arg_i64(heap, args[0])?
+        return .Ok(jolt.vm.ops.alloc_bigint(mut heap, jolt.vm.ops.bigint_from_i64(n)))
+    }
+    .Err("NoSuchMethodError: BigInteger.$member")
+}
+
+pub fn dispatch_bigint_method(mut heap: jolt.vm.heap.Heap, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let .Some(a) = jolt.vm.ops.as_bigint_copy(heap, recv) else {
+        return .Err("ClassCastException: expected BigInteger")
+    }
+    if method == "toString" && (args.is_empty() || args.len() == 1) {
+        let rad: i64 = if args.len() == 1 { arg_i32_int_value(heap, args[0])?.to_i64() } else { 10 }
+        let buf = std.bytes.Bytes.new()
+        let ac = jolt.vm.ops.bigint_clone(a)
+        bbp.vm.integer.format_digits(mut ac, if rad < 2 || rad > 36 { 10 } else { rad }, mut buf)
+        let s = buf.to_str() catch { std.Malformed { .. } => "0" }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, s))
+    }
+    if method == "signum" && args.is_empty() {
+        let sg: i64 = if a.d.is_empty() { 0 } else if a.negative { -1 } else { 1 }
+        return .Ok(jolt.vm.value.JVal.fixnum(sg))
+    }
+    if method == "intValue" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum((jolt.vm.ops.bigint_to_i64(a) ?? 0).to_i32().to_i64()))
+    }
+    if method == "longValue" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_long(mut heap, jolt.vm.ops.bigint_to_i64(a) ?? 0))
+    }
+    if method == "doubleValue" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_double(mut heap, bbp.vm.integer.to_number(a)))
+    }
+    if method == "negate" && args.is_empty() {
+        let out = jolt.vm.ops.bigint_clone(a)
+        if !out.d.is_empty() { out.negative = !out.negative }
+        return .Ok(jolt.vm.ops.alloc_bigint(mut heap, move out))
+    }
+    if method == "abs" && args.is_empty() {
+        let out = jolt.vm.ops.bigint_clone(a)
+        out.negative = false
+        return .Ok(jolt.vm.ops.alloc_bigint(mut heap, move out))
+    }
+    if method == "add" && args.len() == 1 {
+        let .Some(b) = jolt.vm.ops.as_bigint_copy(heap, args[0]) else { return .Err("ClassCastException: expected BigInteger") }
+        let out = bbp.vm.integer.BigInt.zero()
+        bbp.vm.integer.add(mut out, a, b, false)
+        return .Ok(jolt.vm.ops.alloc_bigint(mut heap, move out))
+    }
+    if method == "subtract" && args.len() == 1 {
+        let .Some(b) = jolt.vm.ops.as_bigint_copy(heap, args[0]) else { return .Err("ClassCastException: expected BigInteger") }
+        let out = bbp.vm.integer.BigInt.zero()
+        bbp.vm.integer.add(mut out, a, b, true)
+        return .Ok(jolt.vm.ops.alloc_bigint(mut heap, move out))
+    }
+    if method == "multiply" && args.len() == 1 {
+        let .Some(b) = jolt.vm.ops.as_bigint_copy(heap, args[0]) else { return .Err("ClassCastException: expected BigInteger") }
+        let out = bbp.vm.integer.BigInt.zero()
+        bbp.vm.integer.multiply(mut out, a, b)
+        return .Ok(jolt.vm.ops.alloc_bigint(mut heap, move out))
+    }
+    if method == "compareTo" && args.len() == 1 {
+        let .Some(b) = jolt.vm.ops.as_bigint_copy(heap, args[0]) else { return .Err("ClassCastException: expected BigInteger") }
+        return .Ok(jolt.vm.value.JVal.fixnum(bbp.vm.integer.compare(a, b)))
+    }
+    .Err("NoSuchMethodError: BigInteger.$method")
+}
+
+priv fn parse_bigdec_str(mut heap: jolt.vm.heap.Heap, s_in: str) -> Result<jolt.vm.value.JVal, str> {
+    let s = trim_ascii_ctrl(s_in)
+    let bytes = std.bytes.of_str(s)
+    if bytes.is_empty() { return .Err("NumberFormatException: empty BigDecimal") }
+    let i: u64 = 0
+    let neg = false
+    if bytes[0] == '-' { neg = true; i = 1 } else if bytes[0] == '+' { i = 1 }
+    let digits = ""
+    let scale: i64 = 0
+    let seen_dot = false
+    let exp_idx: Option<u64> = .None
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '.' {
+            if seen_dot { return .Err("NumberFormatException: multiple points") }
+            seen_dot = true
+            i += 1
+        } else if b == 'e' || b == 'E' {
+            exp_idx = .Some(i)
+            break
+        } else if b >= '0' && b <= '9' {
+            std.text.push_byte(mut digits, b & 127u8)
+            if seen_dot { scale += 1 }
+            i += 1
+        } else {
+            return .Err("NumberFormatException: For input string: \"$s\"")
+        }
+    }
+    if digits.is_empty() { return .Err("NumberFormatException: For input string: \"$s\"") }
+    if exp_idx is .Some(ei) {
+        let ev: view str = s[(ei + 1)..s.len()]
+        let exp_val = parse_signed_radix_range(ev.to_owned(), 0, ev.len().to_i64(), 10, -2147483648, 2147483647, false)?
+        scale -= exp_val
+    }
+    let unscaled_s = if neg { "-$digits" } else { move digits }
+    let bi = bigint_from_radix_str(unscaled_s, 10)?
+    let uv = jolt.vm.ops.make_int_from_bigint(mut heap, move bi)
+    .Ok(jolt.vm.ops.make_bigdec(mut heap, uv, scale.to_i32()))
+}
+
+pub fn big_decimal_new(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() != 1 { return .Err("ArityException: BigDecimal constructor expects 1 arg") }
+    if args[0].is_string() {
+        let s = arg_str(heap, store, args[0])?
+        return parse_bigdec_str(mut heap, s)
+    }
+    if jolt.vm.ops.as_i64_exact(heap, args[0]) is .Some(n) {
+        return .Ok(jolt.vm.ops.make_bigdec(mut heap, jolt.vm.ops.make_long(mut heap, n), 0i32))
+    }
+    if jolt.vm.ops.as_bigint_copy(heap, args[0]) is .Some(bi) {
+        return .Ok(jolt.vm.ops.make_bigdec(mut heap, jolt.vm.ops.make_int_from_bigint(mut heap, move bi), 0i32))
+    }
+    if jolt.vm.ops.num_to_f64(heap, args[0]) is .Some(f) {
+        return parse_bigdec_str(mut heap, "$f")
+    }
+    .Err("IllegalArgumentException: unsupported BigDecimal arg")
+}
+
+pub fn dispatch_big_decimal_static(mut heap: jolt.vm.heap.Heap, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "ZERO" && args.is_empty() { return .Ok(jolt.vm.ops.make_bigdec(mut heap, jolt.vm.value.JVal.fixnum(0), 0i32)) }
+    if member == "ONE" && args.is_empty() { return .Ok(jolt.vm.ops.make_bigdec(mut heap, jolt.vm.value.JVal.fixnum(1), 0i32)) }
+    if member == "TEN" && args.is_empty() { return .Ok(jolt.vm.ops.make_bigdec(mut heap, jolt.vm.value.JVal.fixnum(10), 0i32)) }
+    if member == "valueOf" {
+        if args.len() == 1 {
+            if jolt.vm.ops.as_i64_exact(heap, args[0]) is .Some(n) {
+                return .Ok(jolt.vm.ops.make_bigdec(mut heap, jolt.vm.ops.make_long(mut heap, n), 0i32))
+            }
+            let f = arg_f64(heap, args[0])?
+            let s = "$f"
+            if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+                s.push(".0")
+            }
+            return parse_bigdec_str(mut heap, s)
+        }
+        if args.len() == 2 {
+            let unscaled = arg_i64(heap, args[0])?
+            let scale = arg_i32_int_value(heap, args[1])?
+            return .Ok(jolt.vm.ops.make_bigdec(mut heap, jolt.vm.ops.make_long(mut heap, unscaled), scale))
+        }
+    }
+    .Err("NoSuchMethodError: BigDecimal.$member")
+}
+
+pub fn dispatch_bigdec_method(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = recv.as_obj_id().to_u64()
+    let (unscaled, scale) = match heap.objs[u].obj {
+        .BigDecimal { unscaled, scale } => (unscaled, scale)
+        _ => return .Err("ClassCastException: expected BigDecimal")
+    }
+    if method == "scale" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(scale.to_i64())) }
+    if method == "unscaledValue" && args.is_empty() { return .Ok(unscaled) }
+    if method == "stripTrailingZeros" && args.is_empty() {
+        let (su, ssc) = jolt.vm.ops.bigdec_strip_trailing_zeros(mut heap, unscaled, scale)
+        return .Ok(jolt.vm.ops.make_bigdec(mut heap, su, ssc))
+    }
+    if method == "doubleValue" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_double(mut heap, jolt.vm.ops.bigdec_to_f64(heap, unscaled, scale)))
+    }
+    if method == "longValue" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_long(mut heap, jolt.vm.ops.bigdec_to_f64(heap, unscaled, scale).to_i64()))
+    }
+    if method == "intValue" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.bigdec_to_f64(heap, unscaled, scale).to_i64().to_i32().to_i64()))
+    }
+    if method == "compareTo" && args.len() == 1 {
+        let ou = args[0].as_obj_id().to_u64()
+        if args[0].is_obj() && ou < heap.objs.len() && heap.objs[ou].alive {
+            if heap.objs[ou].obj is .BigDecimal { unscaled: u2, scale: s2 } {
+                return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.bigdec_cmp(heap, unscaled, scale, u2, s2).to_i64()))
+            }
+        }
+        return .Err("ClassCastException: expected BigDecimal")
+    }
+    if (method == "toString" || method == "toPlainString") && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, recv)))
+    }
+    .Err("NoSuchMethodError: BigDecimal.$method")
+}

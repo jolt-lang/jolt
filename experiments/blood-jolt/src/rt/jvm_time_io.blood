@@ -1254,6 +1254,132 @@ pub fn dispatch_string_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
         let bytes = std.bytes.of_str(s)
         return .Ok(jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, bytes))
     }
+    if method == "getBytes" && args.len() == 1 {
+        let cs = jolt.rt.jvm_io_zip_net.charset_name_from_val(heap, store, args[0])?
+        let bytes = jolt.rt.jvm_io_zip_net.encode_str_charset(s, cs)
+        return .Ok(jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, bytes))
+    }
+    if method == "getChars" && args.len() == 4 {
+        let src_begin = arg_i64(heap, args[0])?
+        let src_end = arg_i64(heap, args[1])?
+        let dst_begin = arg_i64(heap, args[3])?
+        if src_begin < 0 || src_begin > src_end || src_end > cp_len {
+            return .Err("StringIndexOutOfBoundsException: Range [$src_begin, $src_end) out of bounds for length $cp_len")
+        }
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[2]) else {
+            return .Err("ClassCastException: expected char[]")
+        }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY {
+            return .Err("ClassCastException: expected char[]")
+        }
+        let count = src_end - src_begin
+        let dlen = store.char_arrays[ap.to_u64()].len().to_i64()
+        if dst_begin < 0 || dst_begin + count > dlen {
+            return .Err("ArrayIndexOutOfBoundsException: Range [$dst_begin, $dst_begin + $count) out of bounds for length $dlen")
+        }
+        let cps = str_to_cps(s)
+        for i in 0..count {
+            store.char_arrays[ap.to_u64()][(dst_begin + i).to_u64()] = cps[(src_begin + i).to_u64()]
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "codePointAt" && args.len() == 1 {
+        let idx = arg_i64(heap, args[0])?
+        if idx < 0 || idx >= cp_len { return .Err("StringIndexOutOfBoundsException: Index $idx out of bounds for length $cp_len") }
+        let cps = str_to_cps(s)
+        return .Ok(jolt.vm.value.JVal.fixnum(cps[idx.to_u64()].to_i64()))
+    }
+    if method == "codePointBefore" && args.len() == 1 {
+        let idx = arg_i64(heap, args[0])?
+        if idx < 1 || idx > cp_len { return .Err("StringIndexOutOfBoundsException: Index $idx out of bounds for length $cp_len") }
+        let cps = str_to_cps(s)
+        return .Ok(jolt.vm.value.JVal.fixnum(cps[(idx - 1).to_u64()].to_i64()))
+    }
+    if method == "codePointCount" && args.len() == 2 {
+        let a = arg_i64(heap, args[0])?
+        let b = arg_i64(heap, args[1])?
+        if a < 0 || b > cp_len || a > b { return .Err("IndexOutOfBoundsException") }
+        return .Ok(jolt.vm.value.JVal.fixnum(b - a))
+    }
+    if method == "toCharArray" && args.is_empty() {
+        let cps = str_to_cps(s)
+        let arr = jolt.rt.jvm_nio_util.make_char_array(mut heap, mut store, cps.len().to_i64())?
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, arr) is .Some((_, _, ap)) {
+            for i in 0..cps.len() { store.char_arrays[ap.to_u64()][i] = cps[i] }
+        }
+        return .Ok(arr)
+    }
+    if method == "subSequence" && args.len() == 2 {
+        let start = arg_i64(heap, args[0])?
+        let end = arg_i64(heap, args[1])?
+        if start < 0 || end > cp_len || start > end {
+            return .Err("StringIndexOutOfBoundsException")
+        }
+        let sub = jolt.vm.intern.subs_codepoints(heap.intern.strings, sid, start.to_u32(), end.to_u32())?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, sub))
+    }
+    if method == "compareToIgnoreCase" && args.len() == 1 {
+        let other = arg_str(heap, args[0])?
+        let a = str_to_cps(s)
+        let b = str_to_cps(other)
+        let mn = if a.len() < b.len() { a.len() } else { b.len() }
+        for i in 0..mn {
+            let ca = if std.text.Char.check(a[i]) is .Some(ch) {
+                let u: u32 = std.text.lower_char(ch)
+                u
+            } else {
+                a[i]
+            }
+            let cb = if std.text.Char.check(b[i]) is .Some(ch) {
+                let u: u32 = std.text.lower_char(ch)
+                u
+            } else {
+                b[i]
+            }
+            if ca != cb { return .Ok(jolt.vm.value.JVal.fixnum(ca.to_i64() - cb.to_i64())) }
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(a.len().to_i64() - b.len().to_i64()))
+    }
+    if method == "stripLeading" && args.is_empty() {
+        let cps = str_to_cps(s)
+        let start: u64 = 0
+        while start < cps.len() && is_unicode_ws(cps[start]) { start += 1 }
+        let out = ""
+        let i = start
+        while i < cps.len() {
+            std.text.push_scalar(mut out, cps[i])
+            i += 1
+        }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+    }
+    if method == "stripTrailing" && args.is_empty() {
+        let cps = str_to_cps(s)
+        let end = cps.len()
+        while end > 0 && is_unicode_ws(cps[end - 1]) { end -= 1 }
+        let out = ""
+        for i in 0..end { std.text.push_scalar(mut out, cps[i]) }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+    }
+    if method == "matches" && args.len() == 1 {
+        let pat = arg_str(heap, args[0])?
+        let mr = jolt.rt.regex.re_matches(mut heap, mut store.regex_cache, pat, s)?
+        return .Ok(jolt.vm.value.JVal.bool_val(!mr.is_nil()))
+    }
+    if method == "replaceAll" && args.len() == 2 {
+        let pat = arg_str(heap, args[0])?
+        let repl = arg_str(heap, args[1])?
+        let out = jolt.rt.regex.re_replace_all(mut store.regex_cache, pat, s, repl)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+    }
+    if method == "replaceFirst" && args.len() == 2 {
+        let pat = arg_str(heap, args[0])?
+        let repl = arg_str(heap, args[1])?
+        let out = jolt.rt.regex.re_replace_first(mut store.regex_cache, pat, s, repl)?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+    }
+    if method == "intern" && args.is_empty() {
+        return .Ok(recv)
+    }
     if method == "concat" && args.len() == 1 {
         let other = arg_str(heap, args[0])?
         return .Ok(jolt.vm.heap.alloc_string(mut heap, "$s$other"))
@@ -1462,33 +1588,125 @@ pub fn dispatch_jvm_static_pure(
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, str> {
     let cid = resolve_canonical_class_id(reg, class_name)?
-    if cid == jolt.rt.jvm_classes.CLS_MATH {
-        return dispatch_math_static(mut heap, member, args)
+    if cid == jolt.rt.jvm_classes.CLS_MATH || cid == jolt.rt.jvm_classes.CLS_STRICT_MATH {
+        let r = dispatch_math_static(mut heap, member, args)
+        if r is .Ok(_) { return move r }
+        return jolt.rt.jvm_lang_math.dispatch_math_static_ext(mut heap, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_INTEGER {
+        return jolt.rt.jvm_lang_math.dispatch_integer_static(mut heap, store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_SHORT {
+        return jolt.rt.jvm_lang_math.dispatch_short_static(mut heap, store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_BYTE {
+        return jolt.rt.jvm_lang_math.dispatch_byte_static(mut heap, store, member, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_LONG {
-        return dispatch_long_static(mut heap, member, args)
+        let r = dispatch_long_static(mut heap, member, args)
+        if r is .Ok(_) { return move r }
+        return jolt.rt.jvm_lang_math.dispatch_long_static_ext(mut heap, store, member, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_DOUBLE {
-        return dispatch_double_static(mut heap, member, args)
+        let r = dispatch_double_static(mut heap, member, args)
+        if r is .Ok(_) { return move r }
+        return jolt.rt.jvm_lang_math.dispatch_double_static_ext(mut heap, store, member, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_FLOAT {
-        return dispatch_float_static(heap, member, args)
+        let r = dispatch_float_static(heap, member, args)
+        if r is .Ok(_) { return move r }
+        return jolt.rt.jvm_lang_math.dispatch_float_static_ext(mut heap, store, member, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_CHARACTER {
-        return dispatch_character_static(heap, member, args)
+        let r = dispatch_character_static(heap, member, args)
+        if r is .Ok(_) { return move r }
+        return jolt.rt.jvm_lang_math.dispatch_character_static_ext(mut heap, mut store, member, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_STRING {
-        if member == "valueOf" && args.len() == 1 {
-            let s = jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, args[0])
-            return .Ok(jolt.vm.heap.alloc_string(mut heap, s))
+        if member == "valueOf" {
+            if args.len() == 1 {
+                if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, ak, ap)) {
+                    if ak == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY {
+                        let out = ""
+                        for cp in store.char_arrays[ap.to_u64()] { std.text.push_scalar(mut out, cp) }
+                        return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+                    }
+                }
+                let s = jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, args[0])
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, s))
+            }
+            if args.len() == 3 {
+                let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else { return .Err("ClassCastException: expected char[]") }
+                if ak != jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY { return .Err("ClassCastException: expected char[]") }
+                let off = arg_i64(heap, args[1])?
+                let cnt = arg_i64(heap, args[2])?
+                let total = store.char_arrays[ap.to_u64()].len().to_i64()
+                if off < 0 || cnt < 0 || off + cnt > total {
+                    return .Err("StringIndexOutOfBoundsException: Range [$off, $off + $cnt) out of bounds for length $total")
+                }
+                let out = ""
+                for i in 0..cnt { std.text.push_scalar(mut out, store.char_arrays[ap.to_u64()][(off + i).to_u64()]) }
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+            }
+        }
+        if member == "join" && args.len() >= 1 {
+            if args[0].is_nil() { return .Err("NullPointerException") }
+            let delim = jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, args[0])
+            let out = ""
+            if args.len() == 2 {
+                if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[1]) is .Some((_, k, p)) {
+                    let items_r = jolt.rt.jvm_clojure.jvm_coll_to_vec(heap, store, k, p)
+                    if items_r is .Ok(items) {
+                        for i in 0..items.len() {
+                            if i > 0 { out.push(delim) }
+                            out.push(jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, items[i]))
+                        }
+                        return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+                    }
+                }
+                if args[1].is_obj() && !args[1].is_string() {
+                    let n = jolt.vm.ops.coll_count(heap, args[1])
+                    for i in 0..n {
+                        if i > 0 { out.push(delim) }
+                        let nr = jolt.vm.ops.coll_nth(heap, args[1], i)
+                        let elem = match nr { .Ok(v) => v, .Err(_) => jolt.vm.value.JVal.nil() }
+                        out.push(jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, elem))
+                    }
+                    return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+                }
+            }
+            for i in 1..args.len() {
+                if i > 1 { out.push(delim) }
+                out.push(jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, args[i]))
+            }
+            return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
         }
         return .Err("NoSuchMethodError: String.$member")
+    }
+    if cid == jolt.rt.jvm_classes.CLS_CLASS {
+        if member == "forName" && (args.len() == 1 || args.len() == 3) {
+            let nm = arg_str(heap, args[0])?
+            return match jolt.rt.jvm_classes.resolve_class_name(reg, nm) {
+                .Some(target_cid) => .Ok(jolt.vm.value.JVal.class_id(target_cid))
+                .None => .Err("ClassNotFoundException: $nm")
+            }
+        }
+        return .Err("NoSuchMethodError: Class.$member")
+    }
+    if cid == jolt.rt.jvm_classes.CLS_BIG_INTEGER {
+        return jolt.rt.jvm_lang_math.dispatch_big_integer_static(mut heap, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_BIG_DECIMAL {
+        return jolt.rt.jvm_lang_math.dispatch_big_decimal_static(mut heap, member, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_BYTE_ORDER {
         if member == "BIG_ENDIAN" && args.is_empty() {
             return .Ok(jolt.rt.jvm_nio_util.byte_order_big_endian(mut heap, mut store))
         }
         if member == "LITTLE_ENDIAN" && args.is_empty() {
+            return .Ok(jolt.rt.jvm_nio_util.byte_order_little_endian(mut heap, mut store))
+        }
+        if member == "nativeOrder" && args.is_empty() {
             return .Ok(jolt.rt.jvm_nio_util.byte_order_little_endian(mut heap, mut store))
         }
         return .Err("NoSuchFieldError: ByteOrder.$member")
@@ -1498,10 +1716,125 @@ pub fn dispatch_jvm_static_pure(
             let cap = arg_i64(heap, args[0])?
             return jolt.rt.jvm_nio_util.bb_allocate(mut heap, mut store, cap)
         }
+        if member == "allocateDirect" && args.len() == 1 {
+            let cap = arg_i64(heap, args[0])?
+            return jolt.rt.jvm_nio_util.bb_allocate_direct(mut heap, mut store, cap)
+        }
         if member == "wrap" && args.len() == 1 {
             return jolt.rt.jvm_nio_util.bb_wrap_val(mut heap, mut store, args[0])
         }
+        if member == "wrap" && args.len() == 3 {
+            return jolt.rt.jvm_nio_util.bb_wrap_val_range(mut heap, mut store, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?)
+        }
         return .Err("NoSuchMethodError: ByteBuffer.$member")
+    }
+    if cid == jolt.rt.jvm_classes.CLS_CHAR_BUFFER {
+        if member == "allocate" && args.len() == 1 {
+            return jolt.rt.jvm_nio_util.cb_allocate(mut heap, mut store, arg_i64(heap, args[0])?)
+        }
+        if member == "wrap" && (args.len() == 1 || args.len() == 3) {
+            return jolt.rt.jvm_nio_util.cb_wrap_val(mut heap, mut store, args)
+        }
+        return .Err("NoSuchMethodError: CharBuffer.$member")
+    }
+    if cid == jolt.rt.jvm_classes.CLS_CHARSET {
+        return jolt.rt.jvm_io_zip_net.dispatch_charset_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_STANDARD_CHARSETS && args.is_empty() {
+        return jolt.rt.jvm_io_zip_net.dispatch_standard_charsets_static(mut heap, mut store, member)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_FILE {
+        return jolt.rt.jvm_io_zip_net.dispatch_file_static_pure(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_PATHS {
+        return jolt.rt.jvm_io_zip_net.dispatch_paths_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_FILE_SYSTEMS {
+        return jolt.rt.jvm_io_zip_net.dispatch_file_systems_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_FILES {
+        return jolt.rt.jvm_io_zip_net.dispatch_files_static_pure(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_DEFLATER && args.is_empty() {
+        return jolt.rt.jvm_io_zip_net.dispatch_deflater_static(member)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_URI {
+        return jolt.rt.jvm_io_zip_net.dispatch_uri_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_TIME_ZONE {
+        return jolt.rt.jvm_util_conc.dispatch_time_zone_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_ARRAYS {
+        return jolt.rt.jvm_util_conc.dispatch_arrays_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_BASE64 {
+        return jolt.rt.jvm_util_conc.dispatch_base64_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_COLLECTIONS {
+        return jolt.rt.jvm_util_conc.dispatch_collections_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_OPTIONAL {
+        return jolt.rt.jvm_util_conc.dispatch_optional_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_COMPARATOR {
+        return jolt.rt.jvm_util_conc.dispatch_comparator_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_PATTERN {
+        return jolt.rt.jvm_util_conc.dispatch_pattern_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_TIME_UNIT {
+        return jolt.rt.jvm_util_conc.dispatch_time_unit_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_COMPLETABLE_FUTURE {
+        return jolt.rt.jvm_util_conc.dispatch_completable_future_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_EXECUTORS {
+        return jolt.rt.jvm_util_conc.dispatch_executors_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_THREAD {
+        return jolt.rt.jvm_util_conc.dispatch_thread_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_MANAGEMENT_FACTORY {
+        return jolt.rt.jvm_util_conc.dispatch_management_factory_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_MURMUR3 {
+        return jolt.rt.jvm_clojure.dispatch_murmur3_static(heap, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_PERSISTENT_QUEUE {
+        return jolt.rt.jvm_clojure.dispatch_persistent_queue_static(mut heap, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_PERSISTENT_LIST {
+        return jolt.rt.jvm_clojure.dispatch_persistent_list_static(mut heap, store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_PERSISTENT_VECTOR && member == "EMPTY" && args.is_empty() {
+        return .Ok(jolt.vm.ops.vec_empty(heap))
+    }
+    if (cid == jolt.rt.jvm_classes.CLS_PERSISTENT_MAP || cid == jolt.rt.jvm_classes.CLS_PERSISTENT_ARRAY_MAP) && member == "EMPTY" && args.is_empty() {
+        return .Ok(jolt.vm.ops.map_empty(heap))
+    }
+    if cid == jolt.rt.jvm_classes.CLS_PERSISTENT_SET && member == "EMPTY" && args.is_empty() {
+        return .Ok(jolt.vm.ops.set_empty(heap))
+    }
+    if cid == jolt.rt.jvm_classes.CLS_PERSISTENT_TREE_MAP && member == "EMPTY" && args.is_empty() {
+        return .Ok(jolt.vm.ops.sorted_map_empty(mut heap))
+    }
+    if cid == jolt.rt.jvm_classes.CLS_PERSISTENT_TREE_SET && member == "EMPTY" && args.is_empty() {
+        return .Ok(jolt.vm.ops.sorted_set_empty(mut heap))
+    }
+    if cid == jolt.rt.jvm_classes.CLS_MAP_ENTRY {
+        return jolt.rt.jvm_clojure.dispatch_map_entry_static(mut heap, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_SYMBOL {
+        return jolt.rt.jvm_clojure.dispatch_symbol_static(mut heap, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_KEYWORD {
+        return jolt.rt.jvm_clojure.dispatch_keyword_static(mut heap, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_RT {
+        return jolt.rt.jvm_clojure.dispatch_rt_static(mut heap, mut store, member, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_UTIL {
+        return jolt.rt.jvm_clojure.dispatch_util_static(mut heap, member, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_DURATION {
         if member == "ofSeconds" && args.len() == 1 {
@@ -1550,15 +1883,39 @@ pub fn dispatch_jvm_static_pure(
         return .Err("NoSuchMethodError: UUID.$member")
     }
     if cid == jolt.rt.jvm_classes.CLS_SYSTEM {
+        if member == "out" && args.is_empty() {
+            return .Ok(jolt.rt.jvm_lang_math.get_sys_out(mut heap, mut store))
+        }
+        if member == "err" && args.is_empty() {
+            return .Ok(jolt.rt.jvm_lang_math.get_sys_err(mut heap, mut store))
+        }
         if member == "lineSeparator" && args.is_empty() {
             return .Ok(jolt.vm.heap.alloc_string(mut heap, system_line_separator()))
         }
+        if member == "getProperties" && args.is_empty() {
+            return .Ok(jolt.rt.jvm_lang_math.get_properties_map(mut heap, mut store))
+        }
+        if member == "identityHashCode" && args.len() == 1 {
+            return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_lang_math.identity_hash_code(args[0]).to_i64()))
+        }
+        if member == "arraycopy" && args.len() == 5 {
+            return jolt.rt.jvm_lang_math.system_arraycopy(heap, mut store, args)
+        }
+        if member == "gc" && args.is_empty() {
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
         if member == "getProperty" && (args.len() == 1 || args.len() == 2) {
             let key = arg_str(heap, args[0])?
+            if store.system_props.get_view(key) is .Some(pv) {
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, pv.to_owned()))
+            }
             return match system_get_property_static(key) {
                 .Some(val) => .Ok(jolt.vm.heap.alloc_string(mut heap, val))
                 .None => if args.len() == 2 { .Ok(args[1]) } else { .Ok(jolt.vm.value.JVal.nil()) }
             }
+        }
+        if member == "getenv" && args.is_empty() {
+            return .Ok(jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store))
         }
         return .Err("NoSuchMethodError: System.$member")
     }
@@ -1580,6 +1937,9 @@ pub fn dispatch_jvm_static(
         }
         if member == "currentTimeMillis" && args.is_empty() {
             return .Ok(jolt.vm.ops.make_long(mut heap, system_current_time_millis()))
+        }
+        if member == "getenv" && args.is_empty() {
+            return .Ok(jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store))
         }
         if member == "getenv" && args.len() == 1 {
             let name = arg_str(heap, args[0])?
@@ -1605,6 +1965,21 @@ pub fn dispatch_jvm_static(
     dispatch_jvm_static_pure(mut heap, mut store, reg, class_name, member, args)
 }
 
+pub fn dispatch_jvm_static_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    reg: jolt.rt.jvm_classes.ClassRegistry,
+    class_name: str,
+    member: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let cid = resolve_canonical_class_id(reg, class_name)?
+    if cid == jolt.rt.jvm_classes.CLS_FILE {
+        return jolt.rt.jvm_io_zip_net.dispatch_file_static_io(mut heap, mut store, member, args)
+    }
+    dispatch_jvm_static(mut heap, mut store, reg, class_name, member, args)
+}
+
 pub fn dispatch_jvm_new(
     mut heap: jolt.vm.heap.Heap,
     mut store: jolt.rt.jvm_nio_util.JvmStore,
@@ -1613,19 +1988,132 @@ pub fn dispatch_jvm_new(
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, str> {
     let cid = resolve_canonical_class_id(reg, class_name)?
+    if cid == jolt.rt.jvm_classes.CLS_OBJECT && args.is_empty() {
+        let id = store.object_counter
+        store.object_counter += 1u64
+        return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_OBJECT, jolt.rt.jvm_nio_util.JVM_KIND_OBJECT, id.to_u32()))
+    }
+    if cid == jolt.rt.jvm_classes.CLS_STRING {
+        return jolt.rt.jvm_io_zip_net.string_new(mut heap, store, args)
+    }
     if cid == jolt.rt.jvm_classes.CLS_STRING_BUILDER || cid == jolt.rt.jvm_classes.CLS_STRING_BUFFER {
         let is_buf = cid == jolt.rt.jvm_classes.CLS_STRING_BUFFER
         if args.is_empty() {
             return .Ok(jolt.rt.jvm_nio_util.sb_new(mut heap, mut store, "", is_buf))
         }
         if args.len() == 1 {
-            if jolt.vm.ops.as_i64_exact(heap, args[0]) is .Some(_) {
-                return .Ok(jolt.rt.jvm_nio_util.sb_new(mut heap, mut store, "", is_buf))
+            if jolt.vm.ops.as_i64_exact(heap, args[0]) is .Some(cap) {
+                return jolt.rt.jvm_nio_util.sb_new_with_cap(mut heap, mut store, cap, is_buf)
+            }
+            if args[0].is_nil() {
+                return .Err("NullPointerException")
             }
             let init = jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, args[0])
             return .Ok(jolt.rt.jvm_nio_util.sb_new(mut heap, mut store, init, is_buf))
         }
         return .Err("ArityException: StringBuilder constructor expects 0 or 1 args")
+    }
+    if cid == jolt.rt.jvm_classes.CLS_BIG_INTEGER {
+        return jolt.rt.jvm_lang_math.big_integer_new(mut heap, store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_BIG_DECIMAL {
+        return jolt.rt.jvm_lang_math.big_decimal_new(mut heap, store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_STACK_TRACE_ELEMENT {
+        return jolt.rt.jvm_lang_math.ste_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_EXCEPTION_INFO {
+        return jolt.rt.jvm_clojure.exception_info_new(mut heap, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_BYTE_ARRAY_INPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.bais_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_BYTE_ARRAY_OUTPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.baos_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_STRING_READER {
+        return jolt.rt.jvm_io_zip_net.string_reader_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_FILE_INPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.fis_new_pure(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_FILE_OUTPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.fos_new_pure(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_DEFLATER {
+        return jolt.rt.jvm_io_zip_net.deflater_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_INFLATER {
+        return jolt.rt.jvm_io_zip_net.inflater_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_INFLATER_INPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.inflater_stream_new(mut heap, mut store, args, false)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_GZIP_INPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.inflater_stream_new(mut heap, mut store, args, true)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_GZIP_OUTPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.gzip_out_stream_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_URI {
+        return jolt.rt.jvm_io_zip_net.uri_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_URL {
+        return jolt.rt.jvm_io_zip_net.url_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_DATE {
+        return jolt.rt.jvm_util_conc.date_new(mut heap, mut store, 0u8, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_SQL_DATE {
+        return jolt.rt.jvm_util_conc.date_new(mut heap, mut store, 1u8, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_SQL_TIMESTAMP {
+        return jolt.rt.jvm_util_conc.date_new(mut heap, mut store, 2u8, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_RANDOM {
+        return jolt.rt.jvm_util_conc.random_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_TREE_MAP {
+        return jolt.rt.jvm_util_conc.tree_map_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_TREE_SET {
+        return jolt.rt.jvm_util_conc.tree_set_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_LINKED_LIST {
+        return jolt.rt.jvm_util_conc.linked_list_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_LINKED_HASH_MAP {
+        return jolt.rt.jvm_util_conc.linked_hash_map_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_STRING_JOINER {
+        return jolt.rt.jvm_util_conc.string_joiner_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_SCANNER {
+        return jolt.rt.jvm_util_conc.scanner_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_COMPLETABLE_FUTURE && args.is_empty() {
+        return .Ok(jolt.rt.jvm_util_conc.completable_future_new(mut heap, mut store))
+    }
+    if cid == jolt.rt.jvm_classes.CLS_CYCLIC_BARRIER {
+        return jolt.rt.jvm_util_conc.cyclic_barrier_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_SEMAPHORE {
+        return jolt.rt.jvm_util_conc.semaphore_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_FUTURE_TASK {
+        return jolt.rt.jvm_util_conc.future_task_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_LINKED_BLOCKING_QUEUE {
+        return jolt.rt.jvm_util_conc.blocking_queue_new(mut heap, mut store, args)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_REENTRANT_LOCK {
+        return .Ok(jolt.rt.jvm_util_conc.reentrant_lock_new(mut heap, mut store, args))
+    }
+    if cid == jolt.rt.jvm_classes.CLS_REENTRANT_READ_WRITE_LOCK {
+        return .Ok(jolt.rt.jvm_util_conc.rw_lock_new(mut heap, mut store, args))
+    }
+    if cid == jolt.rt.jvm_classes.CLS_THREAD {
+        return jolt.rt.jvm_util_conc.thread_new(mut heap, mut store, args)
     }
     if cid == jolt.rt.jvm_classes.CLS_ARRAY_DEQUE {
         let dq = jolt.rt.jvm_nio_util.deque_new(mut heap, mut store)
@@ -1747,6 +2235,20 @@ pub fn dispatch_jvm_new(
     .Err("UnsupportedOperationException: cannot construct $class_name")
 }
 
+pub fn dispatch_jvm_new_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    reg: jolt.rt.jvm_classes.ClassRegistry,
+    class_name: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+    let cid = resolve_canonical_class_id(reg, class_name)?
+    if cid == jolt.rt.jvm_classes.CLS_FILE_INPUT_STREAM {
+        return jolt.rt.jvm_io_zip_net.fis_new_io(mut heap, mut store, args)
+    }
+    dispatch_jvm_new(mut heap, mut store, reg, class_name, args)
+}
+
 priv fn dispatch_byte_buffer_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if method == "order" {
         if args.is_empty() { return jolt.rt.jvm_nio_util.bb_order_get(mut heap, mut store, recv) }
@@ -1755,6 +2257,7 @@ priv fn dispatch_byte_buffer_method(mut heap: jolt.vm.heap.Heap, mut store: jolt
     if method == "put" || method == "putByte" {
         if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_put_byte_rel(heap, mut store, recv, args[0]) }
         if args.len() == 2 { return jolt.rt.jvm_nio_util.bb_put_byte_abs(heap, mut store, recv, arg_i64(heap, args[0])?, args[1]) }
+        if args.len() == 3 { return jolt.rt.jvm_nio_util.bb_bulk_put(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) }
     }
     if method == "putShort" {
         if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_put_short_rel(heap, mut store, recv, args[0]) }
@@ -1779,6 +2282,15 @@ priv fn dispatch_byte_buffer_method(mut heap: jolt.vm.heap.Heap, mut store: jolt
     if method == "get" || method == "getByte" {
         if args.is_empty() { return jolt.rt.jvm_nio_util.bb_get_byte_rel(heap, mut store, recv) }
         if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_get_byte_abs(heap, store, recv, arg_i64(heap, args[0])?) }
+        if args.len() == 3 { return jolt.rt.jvm_nio_util.bb_bulk_get(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) }
+    }
+    if method == "getChar" {
+        if args.is_empty() { return jolt.rt.jvm_nio_util.bb_get_char_rel(heap, mut store, recv) }
+        if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_get_char_abs(heap, store, recv, arg_i64(heap, args[0])?) }
+    }
+    if method == "putChar" {
+        if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_put_char_rel(heap, mut store, recv, args[0]) }
+        if args.len() == 2 { return jolt.rt.jvm_nio_util.bb_put_char_abs(heap, mut store, recv, arg_i64(heap, args[0])?, args[1]) }
     }
     if method == "getShort" {
         if args.is_empty() { return jolt.rt.jvm_nio_util.bb_get_short_rel(heap, mut store, recv) }
@@ -1815,7 +2327,25 @@ priv fn dispatch_byte_buffer_method(mut heap: jolt.vm.heap.Heap, mut store: jolt
     }
     if method == "capacity" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_capacity(heap, store, recv) }
     if method == "array" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_array(mut heap, mut store, recv) }
+    if method == "mark" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_mark(heap, mut store, recv) }
+    if method == "reset" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_reset(heap, mut store, recv) }
+    if method == "compact" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_compact(heap, mut store, recv) }
+    if method == "slice" {
+        if args.is_empty() { return jolt.rt.jvm_nio_util.bb_slice(mut heap, mut store, recv) }
+        if args.len() == 2 { return jolt.rt.jvm_nio_util.bb_slice_range(mut heap, mut store, recv, arg_i64(heap, args[0])?, arg_i64(heap, args[1])?) }
+    }
+    if method == "duplicate" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_duplicate(mut heap, mut store, recv) }
+    if method == "asReadOnlyBuffer" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_as_read_only(mut heap, mut store, recv) }
+    if method == "isReadOnly" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_is_read_only(heap, store, recv) }
+    if method == "isDirect" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_is_direct(heap, store, recv) }
+    if method == "hasArray" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_has_array(heap, store, recv) }
+    if method == "arrayOffset" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_array_offset(heap, store, recv) }
     if method == "asFloatBuffer" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_as_float_buffer(mut heap, mut store, recv) }
+    if method == "asIntBuffer" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_as_int_buffer(mut heap, mut store, recv) }
+    if method == "asShortBuffer" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_as_short_buffer(mut heap, mut store, recv) }
+    if method == "asLongBuffer" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_as_long_buffer(mut heap, mut store, recv) }
+    if method == "asDoubleBuffer" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_as_double_buffer(mut heap, mut store, recv) }
+    if method == "asCharBuffer" && args.is_empty() { return jolt.rt.jvm_nio_util.bb_as_char_buffer(mut heap, mut store, recv) }
     .Err("NoSuchMethodError: ByteBuffer.$method")
 }
 
@@ -1830,32 +2360,65 @@ pub fn dispatch_jvm_method(
     if recv.is_nil() {
         return .Err("NullPointerException: cannot invoke .$method on nil")
     }
+    if method == "getClass" && args.is_empty() {
+        let cid = jolt.rt.jvm_classes.class_of_val(heap, recv)
+        return .Ok(jolt.vm.value.JVal.class_id(cid))
+    }
     if recv.is_string() {
         return dispatch_string_method(mut heap, mut store, recv, method, args)
     }
     if recv.is_class() {
-        let cid = recv.as_class_id()
-        if method == "getName" && args.is_empty() {
-            let nm = jolt.rt.jvm_classes.class_name_by_id(reg, cid) ?? "java.lang.Object"
-            return .Ok(jolt.vm.heap.alloc_string(mut heap, nm))
-        }
-        if method == "getSimpleName" && args.is_empty() {
-            let u = cid.to_u64()
-            let sn = if u < reg.classes.len() { reg.classes[u].simple_name.clone() } else { "Object" }
-            return .Ok(jolt.vm.heap.alloc_string(mut heap, sn))
-        }
+        return jolt.rt.jvm_lang_math.dispatch_class_method(mut heap, mut store, reg, recv, method, args)
+    }
+    if recv.is_sym_spelling() {
+        return jolt.rt.jvm_clojure.dispatch_symbol_method(mut heap, recv, method, args)
+    }
+    if recv.is_keyword() {
+        return jolt.rt.jvm_clojure.dispatch_keyword_method(mut heap, recv, method, args)
     }
 
     if jolt.rt.jvm_nio_util.get_jvm_obj(heap, recv) is .Some((_, kind, pidx)) {
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUILDER || kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUFFER {
             if method == "append" && args.len() == 1 { return jolt.rt.jvm_nio_util.sb_append(heap, mut store, recv, args[0]) }
+            if method == "append" && args.len() == 3 { return jolt.rt.jvm_nio_util.sb_append_range(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) }
             if method == "reverse" && args.is_empty() { return jolt.rt.jvm_nio_util.sb_reverse(heap, mut store, recv) }
             if method == "toString" && args.is_empty() { return jolt.rt.jvm_nio_util.sb_to_string(mut heap, store, recv) }
             if method == "length" && args.is_empty() { return jolt.rt.jvm_nio_util.sb_length(heap, store, recv) }
+            if method == "isEmpty" && args.is_empty() {
+                let len = jolt.rt.jvm_nio_util.sb_length(heap, store, recv)?
+                return .Ok(jolt.vm.value.JVal.bool_val((jolt.vm.ops.as_i64_exact(heap, len) ?? 0) == 0))
+            }
+            if method == "capacity" && args.is_empty() { return jolt.rt.jvm_nio_util.sb_capacity(heap, store, recv) }
+            if method == "ensureCapacity" && args.len() == 1 { return jolt.rt.jvm_nio_util.sb_ensure_capacity(heap, mut store, recv, arg_i64(heap, args[0])?) }
+            if method == "trimToSize" && args.is_empty() { return jolt.rt.jvm_nio_util.sb_trim_to_size(heap, mut store, recv) }
             if method == "charAt" && args.len() == 1 { return jolt.rt.jvm_nio_util.sb_char_at(heap, store, recv, arg_i64(heap, args[0])?) }
+            if method == "setCharAt" && args.len() == 2 { return jolt.rt.jvm_nio_util.sb_set_char_at(heap, mut store, recv, arg_i64(heap, args[0])?, args[1]) }
+            if method == "codePointAt" && args.len() == 1 { return jolt.rt.jvm_nio_util.sb_code_point_at(heap, store, recv, arg_i64(heap, args[0])?) }
+            if method == "deleteCharAt" && args.len() == 1 { return jolt.rt.jvm_nio_util.sb_delete_char_at(heap, mut store, recv, arg_i64(heap, args[0])?) }
             if method == "delete" && args.len() == 2 { return jolt.rt.jvm_nio_util.sb_delete(heap, mut store, recv, arg_i64(heap, args[0])?, arg_i64(heap, args[1])?) }
+            if method == "replace" && args.len() == 3 { return jolt.rt.jvm_nio_util.sb_replace(heap, mut store, recv, arg_i64(heap, args[0])?, arg_i64(heap, args[1])?, args[2]) }
             if method == "insert" && args.len() == 2 { return jolt.rt.jvm_nio_util.sb_insert(heap, mut store, recv, arg_i64(heap, args[0])?, args[1]) }
+            if method == "insert" && args.len() == 4 { return jolt.rt.jvm_nio_util.sb_insert_range(heap, mut store, recv, arg_i64(heap, args[0])?, args[1], arg_i64(heap, args[2])?, arg_i64(heap, args[3])?) }
             if method == "setLength" && args.len() == 1 { return jolt.rt.jvm_nio_util.sb_set_length(heap, mut store, recv, arg_i64(heap, args[0])?) }
+            if (method == "substring" || method == "subSequence") && (args.len() == 1 || args.len() == 2) {
+                let end_o: Option<i64> = if args.len() == 2 { .Some(arg_i64(heap, args[1])?) } else { .None }
+                return jolt.rt.jvm_nio_util.sb_substring(mut heap, store, recv, arg_i64(heap, args[0])?, end_o)
+            }
+            if method == "indexOf" && (args.len() == 1 || args.len() == 2) {
+                let fi: i64 = if args.len() == 2 { arg_i64(heap, args[1])? } else { 0 }
+                return jolt.rt.jvm_nio_util.sb_index_of(heap, store, recv, args[0], fi)
+            }
+            if method == "lastIndexOf" && (args.len() == 1 || args.len() == 2) {
+                let fo: Option<i64> = if args.len() == 2 { .Some(arg_i64(heap, args[1])?) } else { .None }
+                return jolt.rt.jvm_nio_util.sb_last_index_of(heap, store, recv, args[0], fo)
+            }
+            if method == "getChars" && args.len() == 4 {
+                return jolt.rt.jvm_nio_util.sb_get_chars(heap, mut store, recv, arg_i64(heap, args[0])?, arg_i64(heap, args[1])?, args[2], arg_i64(heap, args[3])?)
+            }
+            if method == "getClass" && args.is_empty() {
+                let cid = jolt.rt.jvm_classes.class_of_val(heap, recv)
+                return .Ok(jolt.vm.value.JVal.class_id(cid))
+            }
             return .Err("NoSuchMethodError: StringBuilder.$method")
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_BUFFER {
@@ -1866,7 +2429,17 @@ pub fn dispatch_jvm_method(
             if method == "put" && args.len() == 2 { return jolt.rt.jvm_nio_util.fb_put_abs(heap, mut store, recv, arg_i64(heap, args[0])?, args[1]) }
             if method == "get" && args.is_empty() { return jolt.rt.jvm_nio_util.fb_get_rel(heap, mut store, recv) }
             if method == "get" && args.len() == 1 { return jolt.rt.jvm_nio_util.fb_get_abs(heap, store, recv, arg_i64(heap, args[0])?) }
-            return .Err("NoSuchMethodError: FloatBuffer.$method")
+            return jolt.rt.jvm_nio_util.dispatch_typed_buf_method(mut heap, mut store, kind, recv, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_INT_BUFFER
+            || kind == jolt.rt.jvm_nio_util.JVM_KIND_SHORT_BUFFER
+            || kind == jolt.rt.jvm_nio_util.JVM_KIND_LONG_BUFFER
+            || kind == jolt.rt.jvm_nio_util.JVM_KIND_DOUBLE_BUFFER
+        {
+            return jolt.rt.jvm_nio_util.dispatch_typed_buf_method(mut heap, mut store, kind, recv, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_BUFFER {
+            return jolt.rt.jvm_nio_util.dispatch_char_buf_method(mut heap, mut store, recv, method, args)
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE {
             if (method == "addFirst" || method == "push") && args.len() == 1 { return jolt.rt.jvm_nio_util.deque_add_first(heap, mut store, recv, args[0]) }
@@ -1953,8 +2526,11 @@ pub fn dispatch_jvm_method(
             return jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, recv, method, args)
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_CRC32 {
-            if method == "update" && args.len() == 1 { return jolt.rt.jvm_nio_util.crc32_update_val(heap, mut store, recv, args[0]) }
-            if method == "update" && args.len() == 3 { return jolt.rt.jvm_nio_util.crc32_update_slice(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) }
+            if method == "update" {
+                if args.len() == 1 { return jolt.rt.jvm_nio_util.crc32_update_val(heap, mut store, recv, args[0]) }
+                if args.len() == 3 { return jolt.rt.jvm_nio_util.crc32_update_slice_val(heap, mut store, recv, args[0], args[1], args[2]) }
+                return .Err("IllegalArgumentException: No matching method update found taking ${args.len()} args for class java.util.zip.CRC32")
+            }
             if method == "getValue" && args.is_empty() { return jolt.rt.jvm_nio_util.crc32_get_value(mut heap, store, recv) }
             if method == "reset" && args.is_empty() { return jolt.rt.jvm_nio_util.crc32_reset(heap, mut store, recv) }
             return .Err("NoSuchMethodError: CRC32.$method")
@@ -1990,25 +2566,193 @@ pub fn dispatch_jvm_method(
             return .Err("NoSuchMethodError: StringWriter.$method")
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE {
+            return jolt.rt.jvm_io_zip_net.dispatch_file_method_pure(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_PATH {
+            return jolt.rt.jvm_io_zip_net.dispatch_path_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_SYSTEM {
             let u = pidx.to_u64()
-            let p = store.files[u].clone()
-            if method == "getPath" || method == "toString" {
-                return .Ok(jolt.vm.heap.alloc_string(mut heap, p))
+            if method == "getSeparator" && args.is_empty() {
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, store.file_systems[u].clone()))
             }
-            if method == "getName" {
-                let nm = jolt.rt.babashka_fs.file_name(p) ?? ""
-                return .Ok(jolt.vm.heap.alloc_string(mut heap, nm))
+            if method == "getPath" && !args.is_empty() {
+                return jolt.rt.jvm_io_zip_net.dispatch_paths_static(mut heap, mut store, "get", args)
             }
-            if method == "getParent" {
-                return match jolt.rt.babashka_fs.parent(p) {
-                    .Some(par) => .Ok(jolt.vm.heap.alloc_string(mut heap, par))
-                    .None => .Ok(jolt.vm.value.JVal.nil())
+            return .Err("NoSuchMethodError: FileSystem.$method")
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_CHARSET {
+            return jolt.rt.jvm_io_zip_net.dispatch_charset_method(mut heap, store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_STACK_TRACE_ELEMENT {
+            return jolt.rt.jvm_lang_math.dispatch_ste_method(mut heap, store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_PRINT_STREAM {
+            let u = pidx.to_u64()
+            if (method == "print" || method == "println") && (args.is_empty() || args.len() == 1) {
+                if args.len() == 1 {
+                    let s = jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, args[0])
+                    store.print_streams[u].buf.push(s)
+                }
+                if method == "println" { store.print_streams[u].buf.push("\n") }
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+            if (method == "flush" || method == "close") && args.is_empty() {
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_bais_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_OUTPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_baos_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_READER {
+            return jolt.rt.jvm_io_zip_net.dispatch_string_reader_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_fis_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM {
+            let u = pidx.to_u64()
+            if method == "close" && args.is_empty() {
+                store.fos_list[u].closed = true
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+            if method == "flush" && args.is_empty() {
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+            if method == "write" && args.len() == 1 {
+                if store.fos_list[u].closed { return .Err("IOException: Stream Closed") }
+                if jolt.vm.ops.as_i64_exact(heap, args[0]) is .Some(b) {
+                    store.fos_list[u].bytes.push(b.to_u8())
+                    return .Ok(jolt.vm.value.JVal.nil())
+                }
+                if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, ak, ap)) {
+                    if ak == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY {
+                        for b in store.byte_arrays[ap.to_u64()] { store.fos_list[u].bytes.push(b) }
+                        return .Ok(jolt.vm.value.JVal.nil())
+                    }
                 }
             }
-            if method == "isAbsolute" {
-                return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.babashka_fs.is_absolute(p)))
-            }
-            return .Err("NoSuchMethodError: File.$method")
+            return .Err("NoSuchMethodError: FileOutputStream.$method")
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_DEFLATER {
+            return jolt.rt.jvm_io_zip_net.dispatch_deflater_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER {
+            return jolt.rt.jvm_io_zip_net.dispatch_inflater_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM || kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_inflater_stream_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_OUTPUT_STREAM {
+            return jolt.rt.jvm_io_zip_net.dispatch_gzip_out_method(heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_URI {
+            return jolt.rt.jvm_io_zip_net.dispatch_uri_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_URL {
+            return jolt.rt.jvm_io_zip_net.dispatch_url_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_TIME_ZONE {
+            return jolt.rt.jvm_util_conc.dispatch_time_zone_method(mut heap, store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_DATE {
+            return jolt.rt.jvm_util_conc.dispatch_date_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_BASE64_ENCODER {
+            return jolt.rt.jvm_util_conc.dispatch_base64_encoder_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_BASE64_DECODER {
+            return jolt.rt.jvm_util_conc.dispatch_base64_decoder_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_BASE64_INPUT_STREAM {
+            return jolt.rt.jvm_util_conc.dispatch_base64_in_stream_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_RANDOM {
+            return jolt.rt.jvm_util_conc.dispatch_random_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_TREE_MAP {
+            return jolt.rt.jvm_util_conc.dispatch_tree_map_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_TREE_SET {
+            return jolt.rt.jvm_util_conc.dispatch_tree_set_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_LIST {
+            return jolt.rt.jvm_util_conc.dispatch_linked_list_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP {
+            return jolt.rt.jvm_util_conc.dispatch_linked_hash_map_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_OPTIONAL {
+            return jolt.rt.jvm_util_conc.dispatch_optional_method(mut heap, store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_COMPARATOR {
+            return jolt.rt.jvm_util_conc.dispatch_comparator_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_JOINER {
+            return jolt.rt.jvm_util_conc.dispatch_string_joiner_method(mut heap, mut store, recv, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_SCANNER {
+            return jolt.rt.jvm_util_conc.dispatch_scanner_method(mut heap, mut store, recv, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_MATCHER {
+            return jolt.rt.jvm_util_conc.dispatch_matcher_method(mut heap, mut store, recv, .Some(pidx), method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_TIME_UNIT {
+            return jolt.rt.jvm_util_conc.dispatch_time_unit_method(mut heap, store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE {
+            return jolt.rt.jvm_util_conc.dispatch_completable_future_method(heap, mut store, recv, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_EXECUTOR {
+            return jolt.rt.jvm_util_conc.dispatch_executor_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_CYCLIC_BARRIER {
+            return jolt.rt.jvm_util_conc.dispatch_cyclic_barrier_method(mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_SEMAPHORE {
+            return jolt.rt.jvm_util_conc.dispatch_semaphore_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_FUTURE_TASK {
+            return jolt.rt.jvm_util_conc.dispatch_future_task_method(mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE {
+            return jolt.rt.jvm_util_conc.dispatch_blocking_queue_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK {
+            return jolt.rt.jvm_util_conc.dispatch_reentrant_lock_method(mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_RW_LOCK {
+            return jolt.rt.jvm_util_conc.dispatch_rw_lock_method(store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_RW_READ_LOCK {
+            return jolt.rt.jvm_util_conc.dispatch_rw_sublock_method(mut store, pidx, false, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_RW_WRITE_LOCK {
+            return jolt.rt.jvm_util_conc.dispatch_rw_sublock_method(mut store, pidx, true, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD {
+            return jolt.rt.jvm_util_conc.dispatch_thread_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD_BUILDER {
+            return jolt.rt.jvm_util_conc.dispatch_thread_builder_method(mut heap, mut store, recv, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD_FACTORY {
+            return jolt.rt.jvm_util_conc.dispatch_thread_factory_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD_MX_BEAN {
+            return jolt.rt.jvm_util_conc.dispatch_thread_mx_bean_method(mut heap, mut store, method, args, .None)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_LIST {
+            return jolt.rt.jvm_util_conc.dispatch_unmod_list_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_SET {
+            return jolt.rt.jvm_util_conc.dispatch_unmod_set_method(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_MAP {
+            return jolt.rt.jvm_util_conc.dispatch_unmod_map_method(mut heap, mut store, pidx, method, args)
         }
         if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
             if method == "clone" && args.is_empty() {
@@ -2021,17 +2765,31 @@ pub fn dispatch_jvm_method(
         }
     }
 
-    // Throwable methods
+    // Clojure heap objects: Symbol, BigInt, BigDecimal, RegexObj (Pattern), re-matcher, Throwable
     if recv.is_obj() {
         let u = recv.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
-            if heap.objs[u].obj is .Throwable { message, cause, .. } {
-                if method == "getMessage" && args.is_empty() {
-                    return .Ok(message)
-                }
-                if method == "getCause" && args.is_empty() {
-                    return .Ok(cause)
-                }
+            if heap.objs[u].obj is .Symbol { .. } {
+                return jolt.rt.jvm_clojure.dispatch_symbol_method(mut heap, recv, method, args)
+            }
+            if heap.objs[u].obj is .BigInt(_) {
+                let r = jolt.rt.jvm_lang_math.dispatch_bigint_method(mut heap, recv, method, args)
+                if r is .Ok(_) { return move r }
+            }
+            if heap.objs[u].obj is .BigDecimal { .. } {
+                let r = jolt.rt.jvm_lang_math.dispatch_bigdec_method(mut heap, store, recv, method, args)
+                if r is .Ok(_) { return move r }
+            }
+            if heap.objs[u].obj is .RegexObj { pattern, .. } {
+                let pat = pattern.clone()
+                return jolt.rt.jvm_util_conc.dispatch_pattern_method(mut heap, mut store, pat, method, args)
+            }
+            if jolt.rt.jvm_util_conc.is_re_matcher_deftype(heap, recv) {
+                return jolt.rt.jvm_util_conc.dispatch_matcher_method(mut heap, mut store, recv, .None, method, args)
+            }
+            if heap.objs[u].obj is .Throwable { .. } {
+                let r = jolt.rt.jvm_lang_math.dispatch_throwable_method(mut heap, mut store, recv, method, args)
+                if r is .Ok(_) { return move r }
             }
         }
     }
@@ -2053,4 +2811,24 @@ pub fn dispatch_jvm_method(
     }
 
     .Err("NoSuchMethodError: .$method")
+}
+
+pub fn dispatch_jvm_method_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    reg: jolt.rt.jvm_classes.ClassRegistry,
+    recv: jolt.vm.value.JVal,
+    method: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs, std.sys.Clock } {
+    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, recv) is .Some((_, kind, pidx)) {
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE {
+            return jolt.rt.jvm_io_zip_net.dispatch_file_method_io(mut heap, mut store, pidx, method, args)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD_MX_BEAN {
+            let ns = std.sys.Clock.now().to_i64()
+            return jolt.rt.jvm_util_conc.dispatch_thread_mx_bean_method(mut heap, mut store, method, args, .Some(ns))
+        }
+    }
+    dispatch_jvm_method(mut heap, mut store, reg, recv, method, args)
 }

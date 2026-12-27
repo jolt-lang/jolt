@@ -1,0 +1,1893 @@
+namespace jolt.rt.jvm_io_zip_net
+
+// IO, NIO, Zip & Net runtime shims for Blood Jolt (Phase 6B-2B):
+//   - java.nio.charset.{Charset, StandardCharsets} (aliases + encode/decode)
+//   - java.io.{ByteArrayInputStream, ByteArrayOutputStream, StringReader, FileInputStream, FileOutputStream}
+//   - java.io.File (VFS pure + real std.sys.Fs IO helpers)
+//   - java.nio.file.{Paths, Path, FileSystems, FileSystem, Files}
+//   - java.util.zip.{Deflater, Inflater, InflaterInputStream, GZIPInputStream, GZIPOutputStream}
+//   - java.net.{URI, URL}
+
+// ============================================================================
+// Common helpers
+// ============================================================================
+
+priv fn arg_i64(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<i64, str> {
+    if v.is_nil() { return .Err("NullPointerException") }
+    match jolt.vm.ops.as_i64_exact(heap, v) {
+        .Some(n) => .Ok(n)
+        .None => .Err("ClassCastException: expected integer")
+    }
+}
+
+priv fn arg_str(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<str, str> {
+    if v.is_nil() { return .Err("NullPointerException") }
+    if v.is_string() {
+        return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
+    }
+    .Ok(jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, v))
+}
+
+priv fn upper_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = ""
+    for b in bytes {
+        let nb = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        if nb < 128u8 {
+            std.text.push_byte(mut out, nb)
+        }
+    }
+    move out
+}
+
+// ============================================================================
+// 1. java.nio.charset.Charset & StandardCharsets
+// ============================================================================
+
+pub fn canonical_charset_name(name: str) -> Result<str, str> {
+    let u = upper_ascii(name)
+    match u {
+        "UTF-8" | "UTF8" | "UNICODE-1-1-UTF-8" => .Ok("UTF-8")
+        "US-ASCII" | "ASCII" | "ISO646-US" | "ANSI_X3.4-1968" => .Ok("US-ASCII")
+        "ISO-8859-1" | "ISO_8859-1" | "ISO8859_1" | "ISO8859-1" | "LATIN1" | "L1" | "8859_1" => .Ok("ISO-8859-1")
+        "UTF-16" | "UNICODE" | "UTF16" => .Ok("UTF-16")
+        "UTF-16BE" | "X-UTF-16BE" | "UNICODEBIGUNMARKED" => .Ok("UTF-16BE")
+        "UTF-16LE" | "X-UTF-16LE" | "UNICODELITTLEUNMARKED" => .Ok("UTF-16LE")
+        "UTF-32" | "UTF32" => .Ok("UTF-32")
+        "UTF-32BE" | "X-UTF-32BE" => .Ok("UTF-32BE")
+        "UTF-32LE" | "X-UTF-32LE" => .Ok("UTF-32LE")
+        _ => .Err("UnsupportedCharsetException: $name")
+    }
+}
+
+pub fn charset_alloc(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, name: str) -> Result<jolt.vm.value.JVal, str> {
+    let canon = canonical_charset_name(name)?
+    let pidx = store.charsets.len().to_u32()
+    store.charsets.push(move canon)
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CHARSET, jolt.rt.jvm_nio_util.JVM_KIND_CHARSET, pidx))
+}
+
+pub fn charset_name_from_val(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<str, str> {
+    if v.is_nil() { return .Err("NullPointerException") }
+    if v.is_string() {
+        return canonical_charset_name(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
+    }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) is .Some((_, kind, pidx)) {
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_CHARSET && pidx.to_u64() < store.charsets.len() {
+            return .Ok(store.charsets[pidx.to_u64()].clone())
+        }
+    }
+    .Err("ClassCastException: expected Charset or String")
+}
+
+@overflow(wrap)
+pub fn encode_str_charset(s: str, canon_cs: str) -> Vec<u8> {
+    if canon_cs == "UTF-8" {
+        let bs = std.bytes.of_str(s)
+        let out: Vec<u8> = Vec.with_capacity(bs.len())
+        for b in bs { out.push(b) }
+        return move out
+    }
+    if canon_cs == "US-ASCII" {
+        let out: Vec<u8> = []
+        for cp in s.chars() {
+            let u: u32 = cp
+            out.push(if u < 0x80u32 { u.to_u8() } else { '?' })
+        }
+        return move out
+    }
+    if canon_cs == "ISO-8859-1" {
+        let out: Vec<u8> = []
+        for cp in s.chars() {
+            let u: u32 = cp
+            out.push(if u < 0x100u32 { u.to_u8() } else { '?' })
+        }
+        return move out
+    }
+    if canon_cs == "UTF-16" || canon_cs == "UTF-16BE" || canon_cs == "UTF-16LE" {
+        let be = canon_cs != "UTF-16LE"
+        let out: Vec<u8> = []
+        if canon_cs == "UTF-16" {
+            out.push(0xfeu8)
+            out.push(0xffu8)
+        }
+        for cp in s.chars() {
+            let u: u32 = cp
+            if u < 0x1_0000u32 {
+                if be {
+                    out.push(((u >> 8u32) & 0xffu32).to_u8())
+                    out.push((u & 0xffu32).to_u8())
+                } else {
+                    out.push((u & 0xffu32).to_u8())
+                    out.push(((u >> 8u32) & 0xffu32).to_u8())
+                }
+            } else {
+                let adj = u - 0x1_0000u32
+                let hi = 0xd800u32 | (adj >> 10u32)
+                let lo = 0xdc00u32 | (adj & 0x3ffu32)
+                if be {
+                    out.push(((hi >> 8u32) & 0xffu32).to_u8())
+                    out.push((hi & 0xffu32).to_u8())
+                    out.push(((lo >> 8u32) & 0xffu32).to_u8())
+                    out.push((lo & 0xffu32).to_u8())
+                } else {
+                    out.push((hi & 0xffu32).to_u8())
+                    out.push(((hi >> 8u32) & 0xffu32).to_u8())
+                    out.push((lo & 0xffu32).to_u8())
+                    out.push(((lo >> 8u32) & 0xffu32).to_u8())
+                }
+            }
+        }
+        return move out
+    }
+    let be = canon_cs != "UTF-32LE"
+    let out: Vec<u8> = []
+    for cp in s.chars() {
+        let u: u32 = cp
+        if be {
+            out.push(((u >> 24u32) & 0xffu32).to_u8())
+            out.push(((u >> 16u32) & 0xffu32).to_u8())
+            out.push(((u >> 8u32) & 0xffu32).to_u8())
+            out.push((u & 0xffu32).to_u8())
+        } else {
+            out.push((u & 0xffu32).to_u8())
+            out.push(((u >> 8u32) & 0xffu32).to_u8())
+            out.push(((u >> 16u32) & 0xffu32).to_u8())
+            out.push(((u >> 24u32) & 0xffu32).to_u8())
+        }
+    }
+    move out
+}
+
+@overflow(wrap)
+pub fn decode_bytes_charset(bytes: [u8], canon_cs: str) -> str {
+    if canon_cs == "UTF-8" {
+        return std.text.from_utf8_lossy(bytes)
+    }
+    if canon_cs == "ISO-8859-1" {
+        let out = ""
+        for b in bytes {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+        return move out
+    }
+    if canon_cs == "US-ASCII" {
+        let out = ""
+        for b in bytes {
+            std.text.push_scalar(mut out, if b < 0x80u8 { b.to_u32() } else { 0xfffdu32 })
+        }
+        return move out
+    }
+    if canon_cs == "UTF-16" || canon_cs == "UTF-16BE" || canon_cs == "UTF-16LE" {
+        let start: u64 = 0
+        let be = canon_cs != "UTF-16LE"
+        if canon_cs == "UTF-16" && bytes.len() >= 2 {
+            if bytes[0] == 0xfeu8 && bytes[1] == 0xffu8 {
+                be = true
+                start = 2
+            } else if bytes[0] == 0xffu8 && bytes[1] == 0xfeu8 {
+                be = false
+                start = 2
+            }
+        }
+        let out = ""
+        let i = start
+        while i + 1 < bytes.len() {
+            let u1 = if be {
+                (bytes[i].to_u32() << 8u32) | bytes[i + 1].to_u32()
+            } else {
+                bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8u32)
+            }
+            i += 2
+            if u1 >= 0xd800u32 && u1 <= 0xdbffu32 && i + 1 < bytes.len() {
+                let u2 = if be {
+                    (bytes[i].to_u32() << 8u32) | bytes[i + 1].to_u32()
+                } else {
+                    bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8u32)
+                }
+                if u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                    let cp = (((u1 - 0xd800u32) << 10u32) | (u2 - 0xdc00u32)) + 0x1_0000u32
+                    std.text.push_scalar(mut out, cp)
+                    i += 2
+                    continue
+                }
+            }
+            std.text.push_scalar(mut out, if u1 >= 0xd800u32 && u1 <= 0xdfffu32 { 0xfffdu32 } else { u1 })
+        }
+        return move out
+    }
+    let be = canon_cs != "UTF-32LE"
+    let out = ""
+    let i: u64 = 0
+    while i + 3 < bytes.len() {
+        let cp = if be {
+            (bytes[i].to_u32() << 24u32) | (bytes[i + 1].to_u32() << 16u32) | (bytes[i + 2].to_u32() << 8u32) | bytes[i + 3].to_u32()
+        } else {
+            bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8u32) | (bytes[i + 2].to_u32() << 16u32) | (bytes[i + 3].to_u32() << 24u32)
+        }
+        std.text.push_scalar(mut out, if cp <= 0x10_ffffu32 && (cp < 0xd800u32 || cp > 0xdfffu32) { cp } else { 0xfffdu32 })
+        i += 4
+    }
+    move out
+}
+
+pub fn dispatch_charset_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "forName" && args.len() == 1 {
+        let s = arg_str(heap, store, args[0])?
+        return charset_alloc(mut heap, mut store, s)
+    }
+    if member == "defaultCharset" && args.is_empty() {
+        return charset_alloc(mut heap, mut store, "UTF-8")
+    }
+    if member == "isSupported" && args.len() == 1 {
+        let s = arg_str(heap, store, args[0])?
+        let r = canonical_charset_name(s)
+        return .Ok(jolt.vm.value.JVal.bool_val(r.is_ok()))
+    }
+    .Err("NoSuchMethodError: Charset.$member")
+}
+
+pub fn dispatch_standard_charsets_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str) -> Result<jolt.vm.value.JVal, str> {
+    match member {
+        "UTF_8" => charset_alloc(mut heap, mut store, "UTF-8")
+        "US_ASCII" => charset_alloc(mut heap, mut store, "US-ASCII")
+        "ISO_8859_1" => charset_alloc(mut heap, mut store, "ISO-8859-1")
+        "UTF_16" => charset_alloc(mut heap, mut store, "UTF-16")
+        "UTF_16BE" => charset_alloc(mut heap, mut store, "UTF-16BE")
+        "UTF_16LE" => charset_alloc(mut heap, mut store, "UTF-16LE")
+        _ => .Err("NoSuchFieldError: StandardCharsets.$member")
+    }
+}
+
+pub fn dispatch_charset_method(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if u >= store.charsets.len() { return .Err("IllegalStateException: invalid Charset") }
+    let nm = store.charsets[u].clone()
+    if (method == "name" || method == "displayName" || method == "toString") && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, nm))
+    }
+    if method == "equals" && args.len() == 1 {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, kind, oi)) {
+            if kind == jolt.rt.jvm_nio_util.JVM_KIND_CHARSET && oi.to_u64() < store.charsets.len() {
+                return .Ok(jolt.vm.value.JVal.bool_val(store.charsets[oi.to_u64()] == nm))
+            }
+        }
+        return .Ok(jolt.vm.value.JVal.false_val())
+    }
+    .Err("NoSuchMethodError: Charset.$method")
+}
+
+// String constructors (byte[], char[], hibyte, StringBuilder/StringBuffer)
+@overflow(wrap)
+pub fn string_new(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, "")) }
+    if args.len() == 1 {
+        if args[0].is_string() { return .Ok(args[0]) }
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, p)) {
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && p.to_u64() < store.byte_arrays.len() {
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, decode_bytes_charset(store.byte_arrays[p.to_u64()], "UTF-8")))
+            }
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY && p.to_u64() < store.char_arrays.len() {
+                let out = ""
+                for cp in store.char_arrays[p.to_u64()] { std.text.push_scalar(mut out, cp) }
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+            }
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUILDER || k == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUFFER {
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, args[0])))
+            }
+        }
+        return .Err("IllegalArgumentException: unsupported String constructor")
+    }
+    if args.len() == 2 {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, p)) {
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && p.to_u64() < store.byte_arrays.len() {
+                if jolt.vm.ops.as_i64_exact(heap, args[1]) is .Some(hibyte) {
+                    let hi = (hibyte.to_u32() & 0xffu32) << 8u32
+                    let out = ""
+                    for b in store.byte_arrays[p.to_u64()] {
+                        std.text.push_scalar(mut out, hi | b.to_u32())
+                    }
+                    return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+                }
+                let cs = charset_name_from_val(heap, store, args[1])?
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, decode_bytes_charset(store.byte_arrays[p.to_u64()], cs)))
+            }
+        }
+    }
+    if args.len() == 3 {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, p)) {
+            let off = arg_i64(heap, args[1])?
+            let count = arg_i64(heap, args[2])?
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY && p.to_u64() < store.char_arrays.len() {
+                let total = store.char_arrays[p.to_u64()].len().to_i64()
+                if off < 0 || count < 0 || off + count > total {
+                    return .Err("StringIndexOutOfBoundsException: Range [$off, $off + $count) out of bounds for length $total")
+                }
+                let out = ""
+                for i in 0..count { std.text.push_scalar(mut out, store.char_arrays[p.to_u64()][(off + i).to_u64()]) }
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+            }
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && p.to_u64() < store.byte_arrays.len() {
+                let total = store.byte_arrays[p.to_u64()].len().to_i64()
+                if off < 0 || count < 0 || off + count > total {
+                    return .Err("StringIndexOutOfBoundsException: Range [$off, $off + $count) out of bounds for length $total")
+                }
+                let sl: Vec<u8> = Vec.with_capacity(count.to_u64())
+                for i in 0..count { sl.push(store.byte_arrays[p.to_u64()][(off + i).to_u64()]) }
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, decode_bytes_charset(sl, "UTF-8")))
+            }
+        }
+    }
+    if args.len() == 4 {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, p)) {
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && p.to_u64() < store.byte_arrays.len() {
+                let total = store.byte_arrays[p.to_u64()].len().to_i64()
+                // Overload (byte[], hibyte, offset, count) vs (byte[], offset, length, charset)
+                if args[3].is_string() || (jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[3]) is .Some((_, ck, _)) && ck == jolt.rt.jvm_nio_util.JVM_KIND_CHARSET) {
+                    let off = arg_i64(heap, args[1])?
+                    let len = arg_i64(heap, args[2])?
+                    if off < 0 || len < 0 || off + len > total {
+                        return .Err("StringIndexOutOfBoundsException: Range [$off, $off + $len) out of bounds for length $total")
+                    }
+                    let cs = charset_name_from_val(heap, store, args[3])?
+                    let sl: Vec<u8> = Vec.with_capacity(len.to_u64())
+                    for i in 0..len { sl.push(store.byte_arrays[p.to_u64()][(off + i).to_u64()]) }
+                    return .Ok(jolt.vm.heap.alloc_string(mut heap, decode_bytes_charset(sl, cs)))
+                }
+                let hibyte = arg_i64(heap, args[1])?
+                let off = arg_i64(heap, args[2])?
+                let count = arg_i64(heap, args[3])?
+                if off < 0 || count < 0 || off + count > total {
+                    return .Err("StringIndexOutOfBoundsException: Range [$off, $off + $count) out of bounds for length $total")
+                }
+                let hi = (hibyte.to_u32() & 0xffu32) << 8u32
+                let out = ""
+                for i in 0..count {
+                    std.text.push_scalar(mut out, hi | store.byte_arrays[p.to_u64()][(off + i).to_u64()].to_u32())
+                }
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+            }
+        }
+    }
+    .Err("IllegalArgumentException: unsupported String constructor")
+}
+
+// ============================================================================
+// 2. Streams & Readers (BAIS, BAOS, StringReader, FileInputStream, FileOutputStream)
+// ============================================================================
+
+pub fn bais_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || args[0].is_nil() { return .Err("NullPointerException") }
+    let .Some((_, k, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
+        return .Err("ClassCastException: ByteArrayInputStream expects byte[]")
+    }
+    if k != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || p.to_u64() >= store.byte_arrays.len() {
+        return .Err("ClassCastException: ByteArrayInputStream expects byte[]")
+    }
+    let src = store.byte_arrays[p.to_u64()]
+    let copy: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src { copy.push(b) }
+    let (pos, count) = if args.len() == 3 {
+        let off = arg_i64(heap, args[1])?
+        let len = arg_i64(heap, args[2])?
+        let c = if off + len < copy.len().to_i64() { off + len } else { copy.len().to_i64() }
+        (if off < 0 { 0u32 } else { off.to_u32() }, if c < 0 { 0u32 } else { c.to_u32() })
+    } else {
+        (0u32, copy.len().to_u32())
+    }
+    let pidx = store.bais_list.len().to_u32()
+    store.bais_list.push(jolt.rt.jvm_nio_util.BaisData { bytes: move copy, pos, count, mark: pos, closed: false })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_INPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM, pidx))
+}
+
+pub fn baos_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() == 1 {
+        let cap = arg_i64(heap, args[0])?
+        if cap < 0 { return .Err("IllegalArgumentException: Negative initial size: $cap") }
+    }
+    let pidx = store.baos_list.len().to_u32()
+    store.baos_list.push(jolt.rt.jvm_nio_util.BaosData { bytes: [], closed: false })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_OUTPUT_STREAM, pidx))
+}
+
+pub fn string_reader_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() != 1 { return .Err("ArityException: StringReader expects 1 arg") }
+    let s = arg_str(heap, store, args[0])?
+    let cps: Vec<u32> = []
+    for cp in s.chars() { let u: u32 = cp; cps.push(u) }
+    let pidx = store.string_readers.len().to_u32()
+    store.string_readers.push(jolt.rt.jvm_nio_util.StringReaderData { chars: move cps, pos: 0u32, mark: 0u32, closed: false })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_STRING_READER, jolt.rt.jvm_nio_util.JVM_KIND_STRING_READER, pidx))
+}
+
+pub fn fis_new_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() != 1 { return .Err("ArityException: FileInputStream expects 1 arg") }
+    let path = arg_str(heap, store, args[0])?
+    let .Some(bytes) = store.vfs_files.lookup(path) else {
+        return .Err("FileNotFoundException: $path (No such file or directory)")
+    }
+    let pidx = store.fis_list.len().to_u32()
+    store.fis_list.push(jolt.rt.jvm_nio_util.FisData { path, bytes: move bytes, pos: 0, closed: false })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE_INPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM, pidx))
+}
+
+pub fn fis_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+    if args.len() != 1 { return .Err("ArityException: FileInputStream expects 1 arg") }
+    let path = arg_str(heap, store, args[0])?
+    let bytes = jolt.rt.babashka_fs.read_bytes(path)?
+    let pidx = store.fis_list.len().to_u32()
+    store.fis_list.push(jolt.rt.jvm_nio_util.FisData { path, bytes: move bytes, pos: 0, closed: false })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE_INPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM, pidx))
+}
+
+pub fn fos_new_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || args.len() > 2 { return .Err("ArityException: FileOutputStream expects 1 or 2 args") }
+    let path = arg_str(heap, store, args[0])?
+    let append = args.len() == 2 && jolt.vm.value.is_truthy(args[1])
+    let initial: Vec<u8> = if append {
+        store.vfs_files.lookup(path) ?? []
+    } else { [] }
+    let pidx = store.fos_list.len().to_u32()
+    store.fos_list.push(jolt.rt.jvm_nio_util.FosData { path, bytes: move initial, append, closed: false })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM, pidx))
+}
+
+// Drain all remaining bytes from any supported InputStream JVM object.
+pub fn read_all_bytes_from_stream(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, stream_val: jolt.vm.value.JVal) -> Result<Vec<u8>, str> {
+    let .Some((_, k, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, stream_val) else {
+        return .Err("ClassCastException: expected InputStream")
+    }
+    let u = p.to_u64()
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM && u < store.bais_list.len() {
+        let pos = store.bais_list[u].pos.to_u64()
+        let cnt = store.bais_list[u].count.to_u64()
+        let out: Vec<u8> = []
+        let i = pos
+        while i < cnt {
+            out.push(store.bais_list[u].bytes[i])
+            i += 1
+        }
+        store.bais_list[u].pos = store.bais_list[u].count
+        return .Ok(move out)
+    }
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM && u < store.fis_list.len() {
+        if store.fis_list[u].closed { return .Err("IOException: Stream Closed") }
+        let pos = store.fis_list[u].pos
+        let len = store.fis_list[u].bytes.len()
+        let out: Vec<u8> = []
+        let i = pos
+        while i < len {
+            out.push(store.fis_list[u].bytes[i])
+            i += 1
+        }
+        store.fis_list[u].pos = len
+        return .Ok(move out)
+    }
+    if (k == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM || k == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM) && u < store.inflater_streams.len() {
+        ensure_inflater_stream_loaded(heap, mut store, u)?
+        let pos = store.inflater_streams[u].pos
+        let len = store.inflater_streams[u].decoded.len()
+        let out: Vec<u8> = []
+        let i = pos
+        while i < len {
+            out.push(store.inflater_streams[u].decoded[i])
+            i += 1
+        }
+        store.inflater_streams[u].pos = len
+        return .Ok(move out)
+    }
+    .Err("ClassCastException: unsupported InputStream")
+}
+
+pub fn write_bytes_to_stream(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, stream_val: jolt.vm.value.JVal, data: [u8]) -> Result<(), str> {
+    let .Some((_, k, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, stream_val) else {
+        return .Err("ClassCastException: expected OutputStream")
+    }
+    let u = p.to_u64()
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_OUTPUT_STREAM && u < store.baos_list.len() {
+        for b in data { store.baos_list[u].bytes.push(b) }
+        return .Ok(())
+    }
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM && u < store.fos_list.len() {
+        for b in data { store.fos_list[u].bytes.push(b) }
+        return .Ok(())
+    }
+    .Err("ClassCastException: unsupported OutputStream")
+}
+
+pub fn dispatch_bais_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if method == "read" && args.is_empty() {
+        let pos = store.bais_list[u].pos
+        if pos >= store.bais_list[u].count { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        let b = store.bais_list[u].bytes[pos.to_u64()]
+        store.bais_list[u].pos += 1u32
+        return .Ok(jolt.vm.value.JVal.fixnum(b.to_i64()))
+    }
+    if method == "read" && (args.len() == 1 || args.len() == 3) {
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
+            return .Err("ClassCastException: expected byte[]")
+        }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() {
+            return .Err("ClassCastException: expected byte[]")
+        }
+        let au = ap.to_u64()
+        let alen = store.byte_arrays[au].len().to_i64()
+        let (off, len) = if args.len() == 3 { (arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) } else { (0i64, alen) }
+        if off < 0 || len < 0 || off + len > alen { return .Err("IndexOutOfBoundsException") }
+        if len == 0 { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+        let pos = store.bais_list[u].pos.to_i64()
+        let cnt = store.bais_list[u].count.to_i64()
+        if pos >= cnt { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        let avail = cnt - pos
+        let n = if len < avail { len } else { avail }
+        for i in 0..n {
+            store.byte_arrays[au][(off + i).to_u64()] = store.bais_list[u].bytes[(pos + i).to_u64()]
+        }
+        store.bais_list[u].pos = (pos + n).to_u32()
+        return .Ok(jolt.vm.value.JVal.fixnum(n))
+    }
+    if method == "readAllBytes" && args.is_empty() {
+        let pos = store.bais_list[u].pos.to_u64()
+        let cnt = store.bais_list[u].count.to_u64()
+        let out: Vec<u8> = []
+        let i = pos
+        while i < cnt { out.push(store.bais_list[u].bytes[i]); i += 1 }
+        store.bais_list[u].pos = store.bais_list[u].count
+        return .Ok(jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, out))
+    }
+    if method == "skip" && args.len() == 1 {
+        let k = arg_i64(heap, args[0])?
+        if k <= 0 { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+        let avail = store.bais_list[u].count.to_i64() - store.bais_list[u].pos.to_i64()
+        let n = if k < avail { k } else { avail }
+        store.bais_list[u].pos = (store.bais_list[u].pos.to_i64() + n).to_u32()
+        return .Ok(jolt.vm.ops.make_long(mut heap, n))
+    }
+    if method == "available" && args.is_empty() {
+        let rem = store.bais_list[u].count.to_i64() - store.bais_list[u].pos.to_i64()
+        return .Ok(jolt.vm.value.JVal.fixnum(if rem > 0 { rem } else { 0 }))
+    }
+    if method == "mark" && args.len() == 1 {
+        store.bais_list[u].mark = store.bais_list[u].pos
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "reset" && args.is_empty() {
+        store.bais_list[u].pos = store.bais_list[u].mark
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "markSupported" && args.is_empty() { return .Ok(jolt.vm.value.JVal.true_val()) }
+    if method == "close" && args.is_empty() {
+        store.bais_list[u].closed = true
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    .Err("NoSuchMethodError: ByteArrayInputStream.$method")
+}
+
+pub fn dispatch_baos_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if (method == "write" || method == "writeBytes") && args.len() == 1 {
+        if jolt.vm.ops.as_i64_exact(heap, args[0]) is .Some(b) {
+            store.baos_list[u].bytes.push(b.to_u8())
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
+            return .Err("ClassCastException: expected int or byte[]")
+        }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() {
+            return .Err("ClassCastException: expected byte[]")
+        }
+        for b in store.byte_arrays[ap.to_u64()] { store.baos_list[u].bytes.push(b) }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "write" && args.len() == 3 {
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
+            return .Err("ClassCastException: expected byte[]")
+        }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() {
+            return .Err("ClassCastException: expected byte[]")
+        }
+        let off = arg_i64(heap, args[1])?
+        let len = arg_i64(heap, args[2])?
+        let total = store.byte_arrays[ap.to_u64()].len().to_i64()
+        if off < 0 || len < 0 || off + len > total { return .Err("IndexOutOfBoundsException") }
+        for i in 0..len { store.baos_list[u].bytes.push(store.byte_arrays[ap.to_u64()][(off + i).to_u64()]) }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "toByteArray" && args.is_empty() {
+        let copy: Vec<u8> = Vec.with_capacity(store.baos_list[u].bytes.len())
+        for b in store.baos_list[u].bytes { copy.push(b) }
+        return .Ok(jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, copy))
+    }
+    if method == "toString" && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, decode_bytes_charset(store.baos_list[u].bytes, "UTF-8")))
+    }
+    if method == "toString" && args.len() == 1 {
+        let cs = charset_name_from_val(heap, store, args[0])?
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, decode_bytes_charset(store.baos_list[u].bytes, cs)))
+    }
+    if method == "size" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(store.baos_list[u].bytes.len().to_i64())) }
+    if method == "reset" && args.is_empty() {
+        store.baos_list[u].bytes.clear()
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "flush" && args.is_empty() { return .Ok(jolt.vm.value.JVal.nil()) }
+    if method == "close" && args.is_empty() {
+        store.baos_list[u].closed = true
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    .Err("NoSuchMethodError: ByteArrayOutputStream.$method")
+}
+
+pub fn dispatch_string_reader_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if method == "close" && args.is_empty() {
+        store.string_readers[u].closed = true
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if store.string_readers[u].closed {
+        return .Err("IOException: Stream closed")
+    }
+    if method == "read" && args.is_empty() {
+        let pos = store.string_readers[u].pos.to_u64()
+        if pos >= store.string_readers[u].chars.len() { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        let cp = store.string_readers[u].chars[pos]
+        store.string_readers[u].pos += 1u32
+        return .Ok(jolt.vm.value.JVal.fixnum(cp.to_i64()))
+    }
+    if method == "read" && (args.len() == 1 || args.len() == 3) {
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
+            return .Err("ClassCastException: expected char[]")
+        }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY || ap.to_u64() >= store.char_arrays.len() {
+            return .Err("ClassCastException: expected char[]")
+        }
+        let au = ap.to_u64()
+        let alen = store.char_arrays[au].len().to_i64()
+        let (off, len) = if args.len() == 3 { (arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) } else { (0i64, alen) }
+        if off < 0 || len < 0 || off + len > alen { return .Err("IndexOutOfBoundsException") }
+        if len == 0 { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+        let pos = store.string_readers[u].pos.to_i64()
+        let total = store.string_readers[u].chars.len().to_i64()
+        if pos >= total { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        let avail = total - pos
+        let n = if len < avail { len } else { avail }
+        for i in 0..n {
+            store.char_arrays[au][(off + i).to_u64()] = store.string_readers[u].chars[(pos + i).to_u64()]
+        }
+        store.string_readers[u].pos = (pos + n).to_u32()
+        return .Ok(jolt.vm.value.JVal.fixnum(n))
+    }
+    if method == "skip" && args.len() == 1 {
+        let ns = arg_i64(heap, args[0])?
+        let pos = store.string_readers[u].pos.to_i64()
+        let total = store.string_readers[u].chars.len().to_i64()
+        let n = if ns > 0 {
+            let avail = total - pos
+            if ns < avail { ns } else { avail }
+        } else {
+            let max_back = 0 - pos
+            if ns > max_back { ns } else { max_back }
+        }
+        store.string_readers[u].pos = (pos + n).to_u32()
+        return .Ok(jolt.vm.ops.make_long(mut heap, n))
+    }
+    if method == "ready" && args.is_empty() { return .Ok(jolt.vm.value.JVal.true_val()) }
+    if method == "markSupported" && args.is_empty() { return .Ok(jolt.vm.value.JVal.true_val()) }
+    if method == "mark" && args.len() == 1 {
+        let lim = arg_i64(heap, args[0])?
+        if lim < 0 { return .Err("IllegalArgumentException: Read-ahead limit < 0") }
+        store.string_readers[u].mark = store.string_readers[u].pos
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "reset" && args.is_empty() {
+        store.string_readers[u].pos = store.string_readers[u].mark
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    .Err("NoSuchMethodError: StringReader.$method")
+}
+
+pub fn dispatch_fis_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if method == "close" && args.is_empty() {
+        store.fis_list[u].closed = true
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if store.fis_list[u].closed { return .Err("IOException: Stream Closed") }
+    if method == "read" && args.is_empty() {
+        let pos = store.fis_list[u].pos
+        if pos >= store.fis_list[u].bytes.len() { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        let b = store.fis_list[u].bytes[pos]
+        store.fis_list[u].pos += 1
+        return .Ok(jolt.vm.value.JVal.fixnum(b.to_i64()))
+    }
+    if method == "read" && (args.len() == 1 || args.len() == 3) {
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
+            return .Err("ClassCastException: expected byte[]")
+        }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() {
+            return .Err("ClassCastException: expected byte[]")
+        }
+        let au = ap.to_u64()
+        let alen = store.byte_arrays[au].len().to_i64()
+        let (off, len) = if args.len() == 3 { (arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) } else { (0i64, alen) }
+        if off < 0 || len < 0 || off + len > alen { return .Err("IndexOutOfBoundsException") }
+        let pos = store.fis_list[u].pos.to_i64()
+        let total = store.fis_list[u].bytes.len().to_i64()
+        if pos >= total { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        let avail = total - pos
+        let n = if len < avail { len } else { avail }
+        for i in 0..n {
+            store.byte_arrays[au][(off + i).to_u64()] = store.fis_list[u].bytes[(pos + i).to_u64()]
+        }
+        store.fis_list[u].pos = (pos + n).to_u64()
+        return .Ok(jolt.vm.value.JVal.fixnum(n))
+    }
+    if method == "readAllBytes" && args.is_empty() {
+        let pos = store.fis_list[u].pos
+        let out: Vec<u8> = []
+        let i = pos
+        while i < store.fis_list[u].bytes.len() { out.push(store.fis_list[u].bytes[i]); i += 1 }
+        store.fis_list[u].pos = store.fis_list[u].bytes.len()
+        return .Ok(jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, out))
+    }
+    if method == "skip" && args.len() == 1 {
+        let k = arg_i64(heap, args[0])?
+        if k <= 0 { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+        let pos = store.fis_list[u].pos.to_i64()
+        let total = store.fis_list[u].bytes.len().to_i64()
+        let avail = total - pos
+        let n = if k < avail { k } else { avail }
+        store.fis_list[u].pos = (pos + n).to_u64()
+        return .Ok(jolt.vm.ops.make_long(mut heap, n))
+    }
+    if method == "available" && args.is_empty() {
+        let rem = store.fis_list[u].bytes.len().to_i64() - store.fis_list[u].pos.to_i64()
+        return .Ok(jolt.vm.value.JVal.fixnum(if rem > 0 { rem } else { 0 }))
+    }
+    .Err("NoSuchMethodError: FileInputStream.$method")
+}
+
+// ============================================================================
+// 3. File, Paths, Path, FileSystems, FileSystem, Files
+// ============================================================================
+
+priv fn path_alloc(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, p: str) -> jolt.vm.value.JVal {
+    let pidx = store.paths.len().to_u32()
+    store.paths.push(p.clone())
+    jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PATH, jolt.rt.jvm_nio_util.JVM_KIND_PATH, pidx)
+}
+
+priv fn file_alloc(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, p: str) -> jolt.vm.value.JVal {
+    let pidx = store.files.len().to_u32()
+    store.files.push(p.clone())
+    jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE, jolt.rt.jvm_nio_util.JVM_KIND_FILE, pidx)
+}
+
+priv fn join_path_args(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<str, str> {
+    if args.is_empty() { return .Err("ArityException: expected at least 1 path arg") }
+    let acc = arg_str(heap, store, args[0])?
+    let i: u64 = 1
+    while i < args.len() {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[i]) is .Some((_, ak, ap)) {
+            if ak == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && ap.to_u64() < store.obj_arrays.len() {
+                for sub in store.obj_arrays[ap.to_u64()] {
+                    acc = jolt.rt.babashka_fs.join(acc, arg_str(heap, store, sub)?)
+                }
+                i += 1
+                continue
+            }
+        }
+        acc = jolt.rt.babashka_fs.join(acc, arg_str(heap, store, args[i])?)
+        i += 1
+    }
+    .Ok(move acc)
+}
+
+pub fn dispatch_file_static_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "separator" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, "/")) }
+    if member == "pathSeparator" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, ":")) }
+    if member == "separatorChar" && args.is_empty() { return .Ok(jolt.vm.value.JVal.char_val('/')) }
+    if member == "pathSeparatorChar" && args.is_empty() { return .Ok(jolt.vm.value.JVal.char_val(':')) }
+    if member == "createTempFile" && (args.len() == 2 || args.len() == 3) {
+        let prefix = arg_str(heap, store, args[0])?
+        if prefix.len() < 3 { return .Err("IllegalArgumentException: Prefix string too short") }
+        let suffix = if args[1].is_nil() { ".tmp" } else { arg_str(heap, store, args[1])? }
+        let dir = if args.len() == 3 && !args[2].is_nil() { arg_str(heap, store, args[2])? } else { "/tmp" }
+        store.vfs_tmp_counter += 1u64
+        let full = jolt.rt.babashka_fs.join(dir, "$prefix${store.vfs_tmp_counter}$suffix")
+        store.vfs_files.insert(full.clone(), [])
+        return .Ok(file_alloc(mut heap, mut store, full))
+    }
+    .Err("NoSuchMethodError: File.$member")
+}
+
+pub fn dispatch_file_static_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+    if member == "createTempFile" && (args.len() == 2 || args.len() == 3) {
+        let prefix = arg_str(heap, store, args[0])?
+        let suffix = if args[1].is_nil() { ".tmp" } else { arg_str(heap, store, args[1])? }
+        let dir = if args.len() == 3 && !args[2].is_nil() { arg_str(heap, store, args[2])? } else { "/tmp" }
+        store.vfs_tmp_counter += 1u64
+        let full = jolt.rt.babashka_fs.create_temp_file(prefix, suffix, dir, store.vfs_tmp_counter)?
+        return .Ok(file_alloc(mut heap, mut store, full))
+    }
+    dispatch_file_static_pure(mut heap, mut store, member, args)
+}
+
+pub fn dispatch_file_method_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    let p = store.files[u].clone()
+    if (method == "getPath" || method == "toString") && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, p)) }
+    if method == "getName" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.file_name(p) ?? "")) }
+    if method == "getParent" && args.is_empty() {
+        return match jolt.rt.babashka_fs.parent(p) {
+            .Some(par) => .Ok(jolt.vm.heap.alloc_string(mut heap, par))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "getParentFile" && args.is_empty() {
+        return match jolt.rt.babashka_fs.parent(p) {
+            .Some(par) => .Ok(file_alloc(mut heap, mut store, par))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "isAbsolute" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.babashka_fs.is_absolute(p))) }
+    if (method == "getAbsolutePath" || method == "getCanonicalPath") && args.is_empty() {
+        let abs = if jolt.rt.babashka_fs.is_absolute(p) { jolt.rt.babashka_fs.normalize(p) } else { jolt.rt.babashka_fs.normalize("/$p") }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, abs))
+    }
+    if (method == "getAbsoluteFile" || method == "getCanonicalFile") && args.is_empty() {
+        let abs = if jolt.rt.babashka_fs.is_absolute(p) { jolt.rt.babashka_fs.normalize(p) } else { jolt.rt.babashka_fs.normalize("/$p") }
+        return .Ok(file_alloc(mut heap, mut store, abs))
+    }
+    if method == "toPath" && args.is_empty() { return .Ok(path_alloc(mut heap, mut store, p)) }
+    if method == "toURI" && args.is_empty() {
+        let abs = if jolt.rt.babashka_fs.is_absolute(p) { p } else { "/$p" }
+        return uri_from_str(mut heap, mut store, "file:$abs")
+    }
+    if method == "toURL" && args.is_empty() {
+        let abs = if jolt.rt.babashka_fs.is_absolute(p) { p } else { "/$p" }
+        return url_from_str(mut heap, mut store, "file:$abs")
+    }
+    if method == "exists" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(store.vfs_files.contains(p) || store.vfs_dirs.contains(p)))
+    }
+    if method == "isFile" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(store.vfs_files.contains(p))) }
+    if method == "isDirectory" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(store.vfs_dirs.contains(p))) }
+    if (method == "mkdir" || method == "mkdirs") && args.is_empty() {
+        let _ = store.vfs_dirs.insert(p)
+        return .Ok(jolt.vm.value.JVal.true_val())
+    }
+    if method == "createNewFile" && args.is_empty() {
+        if store.vfs_files.contains(p) { return .Ok(jolt.vm.value.JVal.false_val()) }
+        store.vfs_files.insert(p, [])
+        return .Ok(jolt.vm.value.JVal.true_val())
+    }
+    if method == "delete" && args.is_empty() {
+        let removed_f = store.vfs_files.remove(p).is_some()
+        let removed_d = store.vfs_dirs.remove(p)
+        return .Ok(jolt.vm.value.JVal.bool_val(removed_f || removed_d))
+    }
+    if method == "length" && args.is_empty() {
+        let sz = match store.vfs_files.lookup(p) { .Some(bs) => bs.len().to_i64(), .None => 0 }
+        return .Ok(jolt.vm.ops.make_long(mut heap, sz))
+    }
+    if method == "equals" && args.len() == 1 {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, op)) {
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_FILE && op.to_u64() < store.files.len() {
+                return .Ok(jolt.vm.value.JVal.bool_val(store.files[op.to_u64()] == p))
+            }
+        }
+        return .Ok(jolt.vm.value.JVal.false_val())
+    }
+    if method == "hashCode" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum((jolt.vm.intern.hash_utf8_as_utf16_java(p) ^ 1234321i32).to_i64()))
+    }
+    .Err("NoSuchMethodError: File.$method")
+}
+
+pub fn dispatch_file_method_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+    let p = store.files[pidx.to_u64()].clone()
+    if method == "exists" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.babashka_fs.exists(p))) }
+    if method == "isFile" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.babashka_fs.is_regular_file(p))) }
+    if method == "isDirectory" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.babashka_fs.is_directory(p))) }
+    if (method == "mkdir" || method == "mkdirs") && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.babashka_fs.mkdirs(p))) }
+    if method == "delete" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.babashka_fs.delete_file(p))) }
+    if method == "length" && args.is_empty() { return .Ok(jolt.vm.ops.make_long(mut heap, jolt.rt.babashka_fs.file_size(p).ok() ?? 0)) }
+    if method == "getCanonicalPath" && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, jolt.rt.babashka_fs.canonicalize(p)?))
+    }
+    dispatch_file_method_pure(mut heap, mut store, pidx, method, args)
+}
+
+pub fn dispatch_paths_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if (member == "get" || member == "of") && !args.is_empty() {
+        let joined = join_path_args(heap, store, args)?
+        return .Ok(path_alloc(mut heap, mut store, joined))
+    }
+    .Err("NoSuchMethodError: Paths.$member")
+}
+
+pub fn dispatch_file_systems_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "getDefault" && args.is_empty() {
+        if store.default_fs_val.is_nil() {
+            let pidx = store.file_systems.len().to_u32()
+            store.file_systems.push("/")
+            store.default_fs_val = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE_SYSTEM, jolt.rt.jvm_nio_util.JVM_KIND_FILE_SYSTEM, pidx)
+        }
+        return .Ok(store.default_fs_val)
+    }
+    .Err("NoSuchMethodError: FileSystems.$member")
+}
+
+pub fn dispatch_path_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let p = store.paths[pidx.to_u64()].clone()
+    if method == "toString" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, p)) }
+    if method == "normalize" && args.is_empty() { return .Ok(path_alloc(mut heap, mut store, jolt.rt.babashka_fs.normalize(p))) }
+    if method == "isAbsolute" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.babashka_fs.is_absolute(p))) }
+    if method == "getFileName" && args.is_empty() {
+        return match jolt.rt.babashka_fs.file_name(p) {
+            .Some(nm) => .Ok(path_alloc(mut heap, mut store, nm))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "getParent" && args.is_empty() {
+        return match jolt.rt.babashka_fs.parent(p) {
+            .Some(par) => .Ok(path_alloc(mut heap, mut store, par))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "getRoot" && args.is_empty() {
+        return if jolt.rt.babashka_fs.is_absolute(p) { .Ok(path_alloc(mut heap, mut store, "/")) } else { .Ok(jolt.vm.value.JVal.nil()) }
+    }
+    if method == "resolve" && args.len() == 1 {
+        let other = arg_str(heap, store, args[0])?
+        return .Ok(path_alloc(mut heap, mut store, jolt.rt.babashka_fs.join(p, other)))
+    }
+    if method == "relativize" && args.len() == 1 {
+        let other = arg_str(heap, store, args[0])?
+        let base_n = jolt.rt.babashka_fs.normalize(p)
+        let oth_n = jolt.rt.babashka_fs.normalize(other)
+        let prefix = if base_n == "/" { "/" } else { "$base_n/" }
+        if oth_n.starts_with(prefix) {
+            let tail: view str = oth_n[prefix.len()..oth_n.len()]
+            return .Ok(path_alloc(mut heap, mut store, tail.to_owned()))
+        }
+        return .Ok(path_alloc(mut heap, mut store, oth_n))
+    }
+    if method == "toFile" && args.is_empty() { return .Ok(file_alloc(mut heap, mut store, p)) }
+    if method == "toUri" && args.is_empty() {
+        let abs = if jolt.rt.babashka_fs.is_absolute(p) { p } else { "/$p" }
+        return uri_from_str(mut heap, mut store, "file:$abs")
+    }
+    if method == "toAbsolutePath" && args.is_empty() {
+        let abs = if jolt.rt.babashka_fs.is_absolute(p) { p } else { "/$p" }
+        return .Ok(path_alloc(mut heap, mut store, abs))
+    }
+    if method == "equals" && args.len() == 1 {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, op)) {
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_PATH && op.to_u64() < store.paths.len() {
+                return .Ok(jolt.vm.value.JVal.bool_val(store.paths[op.to_u64()] == p))
+            }
+        }
+        return .Ok(jolt.vm.value.JVal.false_val())
+    }
+    .Err("NoSuchMethodError: Path.$method")
+}
+
+pub fn dispatch_files_static_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "createTempDirectory" && !args.is_empty() {
+        let pfx = arg_str(heap, store, args[0])?
+        store.vfs_tmp_counter += 1u64
+        let dir = "/tmp/$pfx${store.vfs_tmp_counter}"
+        let _ = store.vfs_dirs.insert(dir.clone())
+        return .Ok(path_alloc(mut heap, mut store, dir))
+    }
+    if member == "createTempFile" && args.len() >= 2 {
+        let pfx = arg_str(heap, store, args[0])?
+        let sfx = if args[1].is_nil() { ".tmp" } else { arg_str(heap, store, args[1])? }
+        store.vfs_tmp_counter += 1u64
+        let f = "/tmp/$pfx${store.vfs_tmp_counter}$sfx"
+        store.vfs_files.insert(f.clone(), [])
+        return .Ok(path_alloc(mut heap, mut store, f))
+    }
+    if member == "createFile" && !args.is_empty() {
+        let p = arg_str(heap, store, args[0])?
+        store.vfs_files.insert(p.clone(), [])
+        return .Ok(path_alloc(mut heap, mut store, p))
+    }
+    if (member == "createDirectory" || member == "createDirectories") && !args.is_empty() {
+        let p = arg_str(heap, store, args[0])?
+        let _ = store.vfs_dirs.insert(p.clone())
+        return .Ok(path_alloc(mut heap, mut store, p))
+    }
+    if member == "write" && args.len() >= 2 {
+        let p = arg_str(heap, store, args[0])?
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[1]) else {
+            return .Err("ClassCastException: Files.write expects byte[]")
+        }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() {
+            return .Err("ClassCastException: Files.write expects byte[]")
+        }
+        let copy: Vec<u8> = []
+        for b in store.byte_arrays[ap.to_u64()] { copy.push(b) }
+        store.vfs_files.insert(p.clone(), move copy)
+        return .Ok(path_alloc(mut heap, mut store, p))
+    }
+    if member == "writeString" && args.len() >= 2 {
+        let p = arg_str(heap, store, args[0])?
+        let s = arg_str(heap, store, args[1])?
+        store.vfs_files.insert(p.clone(), encode_str_charset(s, "UTF-8"))
+        return .Ok(path_alloc(mut heap, mut store, p))
+    }
+    if member == "readAllBytes" && args.len() == 1 {
+        let p = arg_str(heap, store, args[0])?
+        let .Some(bs) = store.vfs_files.lookup(p) else {
+            return .Err("NoSuchFileException: $p")
+        }
+        return .Ok(jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, bs))
+    }
+    if member == "readString" && args.len() >= 1 {
+        let p = arg_str(heap, store, args[0])?
+        let cs = if args.len() >= 2 { charset_name_from_val(heap, store, args[1])? } else { "UTF-8" }
+        let .Some(bs) = store.vfs_files.lookup(p) else {
+            return .Err("NoSuchFileException: $p")
+        }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, decode_bytes_charset(bs, cs)))
+    }
+    if member == "exists" && args.len() >= 1 {
+        let p = arg_str(heap, store, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(store.vfs_files.contains(p) || store.vfs_dirs.contains(p)))
+    }
+    if member == "notExists" && args.len() >= 1 {
+        let p = arg_str(heap, store, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(!store.vfs_files.contains(p) && !store.vfs_dirs.contains(p)))
+    }
+    if member == "isDirectory" && args.len() >= 1 {
+        let p = arg_str(heap, store, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(store.vfs_dirs.contains(p)))
+    }
+    if member == "isRegularFile" && args.len() >= 1 {
+        let p = arg_str(heap, store, args[0])?
+        return .Ok(jolt.vm.value.JVal.bool_val(store.vfs_files.contains(p)))
+    }
+    if member == "size" && args.len() == 1 {
+        let p = arg_str(heap, store, args[0])?
+        let .Some(bs) = store.vfs_files.lookup(p) else {
+            return .Err("NoSuchFileException: $p")
+        }
+        return .Ok(jolt.vm.ops.make_long(mut heap, bs.len().to_i64()))
+    }
+    if (member == "delete" || member == "deleteIfExists") && args.len() == 1 {
+        let p = arg_str(heap, store, args[0])?
+        let rf = store.vfs_files.remove(p).is_some()
+        let rd = store.vfs_dirs.remove(p)
+        if member == "deleteIfExists" { return .Ok(jolt.vm.value.JVal.bool_val(rf || rd)) }
+        if !rf && !rd { return .Err("NoSuchFileException: $p") }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if member == "copy" && args.len() >= 2 {
+        let from = arg_str(heap, store, args[0])?
+        let to = arg_str(heap, store, args[1])?
+        let .Some(bs) = store.vfs_files.lookup(from) else {
+            return .Err("NoSuchFileException: $from")
+        }
+        store.vfs_files.insert(to.clone(), move bs)
+        return .Ok(path_alloc(mut heap, mut store, to))
+    }
+    if member == "move" && args.len() >= 2 {
+        let from = arg_str(heap, store, args[0])?
+        let to = arg_str(heap, store, args[1])?
+        let .Some(bs) = store.vfs_files.remove(from) else {
+            return .Err("NoSuchFileException: $from")
+        }
+        store.vfs_files.insert(to.clone(), move bs)
+        return .Ok(path_alloc(mut heap, mut store, to))
+    }
+    .Err("NoSuchMethodError: Files.$member")
+}
+
+// ============================================================================
+// 4. Zip (Deflater, Inflater, InflaterInputStream, GZIPInputStream, GZIPOutputStream)
+// ============================================================================
+
+pub fn deflater_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let level = if args.len() >= 1 { arg_i64(heap, args[0])?.to_i32() } else { -1i32 }
+    let nowrap = args.len() >= 2 && jolt.vm.value.is_truthy(args[1])
+    let pidx = store.deflaters.len().to_u32()
+    store.deflaters.push(jolt.rt.jvm_nio_util.DeflaterData {
+        level, strategy: 0i32, nowrap, input: [], out_buf: [], out_pos: 0,
+        compressed_once: false, finish_called: false, finished: false, ended: false,
+        bytes_read: 0, bytes_written: 0, adler: 1u32
+    })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_DEFLATER, jolt.rt.jvm_nio_util.JVM_KIND_DEFLATER, pidx))
+}
+
+pub fn dispatch_deflater_static(member: str) -> Result<jolt.vm.value.JVal, str> {
+    match member {
+        "DEFAULT_COMPRESSION" => .Ok(jolt.vm.value.JVal.fixnum(-1))
+        "NO_COMPRESSION" => .Ok(jolt.vm.value.JVal.fixnum(0))
+        "BEST_SPEED" => .Ok(jolt.vm.value.JVal.fixnum(1))
+        "BEST_COMPRESSION" => .Ok(jolt.vm.value.JVal.fixnum(9))
+        "DEFAULT_STRATEGY" => .Ok(jolt.vm.value.JVal.fixnum(0))
+        "FILTERED" => .Ok(jolt.vm.value.JVal.fixnum(1))
+        "HUFFMAN_ONLY" => .Ok(jolt.vm.value.JVal.fixnum(2))
+        "NO_FLUSH" => .Ok(jolt.vm.value.JVal.fixnum(0))
+        "SYNC_FLUSH" => .Ok(jolt.vm.value.JVal.fixnum(2))
+        "FULL_FLUSH" => .Ok(jolt.vm.value.JVal.fixnum(3))
+        _ => .Err("NoSuchFieldError: Deflater.$member")
+    }
+}
+
+pub fn dispatch_deflater_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if method == "setInput" && (args.len() == 1 || args.len() == 3) {
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else { return .Err("ClassCastException: expected byte[]") }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() { return .Err("ClassCastException: expected byte[]") }
+        let total = store.byte_arrays[ap.to_u64()].len().to_i64()
+        let (off, len) = if args.len() == 3 { (arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) } else { (0i64, total) }
+        if off < 0 || len < 0 || off + len > total { return .Err("ArrayIndexOutOfBoundsException") }
+        for i in 0..len { store.deflaters[u].input.push(store.byte_arrays[ap.to_u64()][(off + i).to_u64()]) }
+        store.deflaters[u].compressed_once = false
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "setLevel" && args.len() == 1 {
+        store.deflaters[u].level = arg_i64(heap, args[0])?.to_i32()
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "setStrategy" && args.len() == 1 {
+        store.deflaters[u].strategy = arg_i64(heap, args[0])?.to_i32()
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "finish" && args.is_empty() {
+        store.deflaters[u].finish_called = true
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "needsInput" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(store.deflaters[u].input.is_empty() && !store.deflaters[u].finished))
+    }
+    if method == "finished" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(store.deflaters[u].finished))
+    }
+    if method == "getAdler" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_long(mut heap, store.deflaters[u].adler.to_i64()))
+    }
+    if method == "getBytesRead" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_long(mut heap, store.deflaters[u].bytes_read.to_i64()))
+    }
+    if method == "getBytesWritten" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_long(mut heap, store.deflaters[u].bytes_written.to_i64()))
+    }
+    if method == "deflate" && (args.len() == 1 || args.len() == 3 || args.len() == 4) {
+        if !store.deflaters[u].finish_called && !store.deflaters[u].compressed_once {
+            return .Ok(jolt.vm.value.JVal.fixnum(0))
+        }
+        if !store.deflaters[u].compressed_once {
+            let lvl: u8 = if store.deflaters[u].level < 0i32 { 6u8 } else if store.deflaters[u].level > 9i32 { 9u8 } else { store.deflaters[u].level.to_u8() }
+            let in_len = store.deflaters[u].input.len()
+            store.deflaters[u].adler = std.compress.deflate.adler32(store.deflaters[u].input)
+            store.deflaters[u].bytes_read = in_len
+            let comp = if store.deflaters[u].nowrap {
+                std.compress.deflate.deflate_level(store.deflaters[u].input, lvl)
+            } else {
+                std.compress.deflate.deflate_zlib_level(store.deflaters[u].input, lvl)
+            }
+            store.deflaters[u].out_buf = move comp
+            store.deflaters[u].out_pos = 0
+            store.deflaters[u].compressed_once = true
+            store.deflaters[u].input.clear()
+        }
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else { return .Err("ClassCastException: expected byte[]") }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() { return .Err("ClassCastException: expected byte[]") }
+        let au = ap.to_u64()
+        let total = store.byte_arrays[au].len().to_i64()
+        let (off, len) = if args.len() >= 3 { (arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) } else { (0i64, total) }
+        if off < 0 || len < 0 || off + len > total { return .Err("ArrayIndexOutOfBoundsException") }
+        let avail = store.deflaters[u].out_buf.len().to_i64() - store.deflaters[u].out_pos.to_i64()
+        let n = if len < avail { len } else { avail }
+        if n <= 0 {
+            if store.deflaters[u].finish_called { store.deflaters[u].finished = true }
+            return .Ok(jolt.vm.value.JVal.fixnum(0))
+        }
+        let pos = store.deflaters[u].out_pos
+        for i in 0..n {
+            store.byte_arrays[au][(off + i).to_u64()] = store.deflaters[u].out_buf[pos + i.to_u64()]
+        }
+        store.deflaters[u].out_pos += n.to_u64()
+        store.deflaters[u].bytes_written += n.to_u64()
+        if store.deflaters[u].out_pos >= store.deflaters[u].out_buf.len() && store.deflaters[u].finish_called {
+            store.deflaters[u].finished = true
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(n))
+    }
+    if method == "reset" && args.is_empty() {
+        store.deflaters[u].input.clear()
+        store.deflaters[u].out_buf.clear()
+        store.deflaters[u].out_pos = 0
+        store.deflaters[u].compressed_once = false
+        store.deflaters[u].finish_called = false
+        store.deflaters[u].finished = false
+        store.deflaters[u].bytes_read = 0
+        store.deflaters[u].bytes_written = 0
+        store.deflaters[u].adler = 1u32
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "end" && args.is_empty() {
+        store.deflaters[u].ended = true
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    .Err("NoSuchMethodError: Deflater.$method")
+}
+
+pub fn inflater_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let nowrap = args.len() >= 1 && jolt.vm.value.is_truthy(args[0])
+    let pidx = store.inflaters.len().to_u32()
+    store.inflaters.push(jolt.rt.jvm_nio_util.InflaterData {
+        nowrap, input: [], in_pos: 0, out_buf: [], out_pos: 0,
+        inflated_once: false, finished: false, ended: false, needs_dict: false,
+        bytes_read: 0, bytes_written: 0, adler: 1u32
+    })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_INFLATER, jolt.rt.jvm_nio_util.JVM_KIND_INFLATER, pidx))
+}
+
+priv fn inflate_bytes_with_consumed(data: [u8], nowrap: bool) -> Result<(Vec<u8>, u64), str> {
+    let opts = std.compress.deflate.Options { max_out: 64 * 1024 * 1024, max_blocks: 1_000_000, size_hint: 0 }
+    if nowrap {
+        let r = try std.compress.deflate.inflate_consumed(data, opts, 32768)
+        return match r {
+            .Ok(res) => .Ok((move res.bytes, res.consumed))
+            .Err(_) => .Err("DataFormatException: incorrect header check")
+        }
+    }
+    let out: Vec<u8> = []
+    let r = try std.compress.deflate.inflate_zlib_consumed_into(data, opts, mut out)
+    match r {
+        .Ok(res) => .Ok((move out, res.consumed))
+        .Err(_) => .Err("DataFormatException: incorrect header check")
+    }
+}
+
+pub fn dispatch_inflater_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if method == "setInput" && (args.len() == 1 || args.len() == 3) {
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else { return .Err("ClassCastException: expected byte[]") }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() { return .Err("ClassCastException: expected byte[]") }
+        let total = store.byte_arrays[ap.to_u64()].len().to_i64()
+        let (off, len) = if args.len() == 3 { (arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) } else { (0i64, total) }
+        if off < 0 || len < 0 || off + len > total { return .Err("ArrayIndexOutOfBoundsException") }
+        store.inflaters[u].input.clear()
+        for i in 0..len { store.inflaters[u].input.push(store.byte_arrays[ap.to_u64()][(off + i).to_u64()]) }
+        store.inflaters[u].in_pos = 0
+        store.inflaters[u].inflated_once = false
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "needsInput" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(store.inflaters[u].in_pos >= store.inflaters[u].input.len() && !store.inflaters[u].finished))
+    }
+    if method == "needsDictionary" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(store.inflaters[u].needs_dict))
+    }
+    if method == "finished" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(store.inflaters[u].finished))
+    }
+    if method == "getRemaining" && args.is_empty() {
+        let rem = store.inflaters[u].input.len().to_i64() - store.inflaters[u].in_pos.to_i64()
+        return .Ok(jolt.vm.value.JVal.fixnum(if rem > 0 { rem } else { 0 }))
+    }
+    if method == "getAdler" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_long(mut heap, store.inflaters[u].adler.to_i64()))
+    }
+    if method == "getBytesRead" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_long(mut heap, store.inflaters[u].bytes_read.to_i64()))
+    }
+    if method == "getBytesWritten" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_long(mut heap, store.inflaters[u].bytes_written.to_i64()))
+    }
+    if method == "inflate" && (args.len() == 1 || args.len() == 3) {
+        if !store.inflaters[u].inflated_once {
+            if store.inflaters[u].input.is_empty() {
+                return .Ok(jolt.vm.value.JVal.fixnum(0))
+            }
+            let (dec, consumed) = inflate_bytes_with_consumed(store.inflaters[u].input, store.inflaters[u].nowrap)?
+            store.inflaters[u].adler = std.compress.deflate.adler32(dec)
+            store.inflaters[u].in_pos = consumed
+            store.inflaters[u].bytes_read = consumed
+            store.inflaters[u].out_buf = move dec
+            store.inflaters[u].out_pos = 0
+            store.inflaters[u].inflated_once = true
+        }
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else { return .Err("ClassCastException: expected byte[]") }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() { return .Err("ClassCastException: expected byte[]") }
+        let au = ap.to_u64()
+        let total = store.byte_arrays[au].len().to_i64()
+        let (off, len) = if args.len() == 3 { (arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) } else { (0i64, total) }
+        if off < 0 || len < 0 || off + len > total { return .Err("ArrayIndexOutOfBoundsException") }
+        let avail = store.inflaters[u].out_buf.len().to_i64() - store.inflaters[u].out_pos.to_i64()
+        let n = if len < avail { len } else { avail }
+        let pos = store.inflaters[u].out_pos
+        for i in 0..n {
+            store.byte_arrays[au][(off + i).to_u64()] = store.inflaters[u].out_buf[pos + i.to_u64()]
+        }
+        store.inflaters[u].out_pos += n.to_u64()
+        store.inflaters[u].bytes_written += n.to_u64()
+        if store.inflaters[u].out_pos >= store.inflaters[u].out_buf.len() {
+            store.inflaters[u].finished = true
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(n))
+    }
+    if method == "reset" && args.is_empty() {
+        store.inflaters[u].input.clear()
+        store.inflaters[u].in_pos = 0
+        store.inflaters[u].out_buf.clear()
+        store.inflaters[u].out_pos = 0
+        store.inflaters[u].inflated_once = false
+        store.inflaters[u].finished = false
+        store.inflaters[u].bytes_read = 0
+        store.inflaters[u].bytes_written = 0
+        store.inflaters[u].adler = 1u32
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "end" && args.is_empty() {
+        store.inflaters[u].ended = true
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    .Err("NoSuchMethodError: Inflater.$method")
+}
+
+pub fn inflater_stream_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal], is_gzip: bool) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || args[0].is_nil() { return .Err("NullPointerException") }
+    let nowrap = if !is_gzip && args.len() >= 2 {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[1]) is .Some((_, k, p)) {
+            k == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER && p.to_u64() < store.inflaters.len() && store.inflaters[p.to_u64()].nowrap
+        } else { false }
+    } else { false }
+    let pidx = store.inflater_streams.len().to_u32()
+    store.inflater_streams.push(jolt.rt.jvm_nio_util.InflaterStreamData {
+        src_val: args[0], raw_input: [], decoded: [], pos: 0, loaded: false, is_gzip, closed: false, nowrap
+    })
+    let cls = if is_gzip { jolt.rt.jvm_classes.CLS_GZIP_INPUT_STREAM } else { jolt.rt.jvm_classes.CLS_INFLATER_INPUT_STREAM }
+    let kind = if is_gzip { jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM } else { jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM }
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, cls, kind, pidx))
+}
+
+priv fn ensure_inflater_stream_loaded(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64) -> Result<(), str> {
+    if store.inflater_streams[u].loaded { return .Ok(()) }
+    let src = store.inflater_streams[u].src_val
+    let raw = read_all_bytes_from_stream(heap, mut store, src)?
+    let is_gz = store.inflater_streams[u].is_gzip
+    let decoded = if is_gz {
+        // Use streaming gzip Decoder to support concatenated members and ignore non-header trailing junk.
+        let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 64 * 1024 * 1024 })
+        let out: Vec<u8> = []
+        let r = try dec.push_bounded(raw, 64 * 1024 * 1024, mut out)
+        match r {
+            .Ok(_) => {
+                let fr = try dec.finish(mut out)
+                if fr is .Err(_) {
+                    return .Err("ZipException: corrupt GZIP stream")
+                }
+                move out
+            }
+            .Err(_) => {
+                // Retry first member only if trailing junk followed a valid member.
+                let gr = try std.compress.gzip.decompress(raw, 64 * 1024 * 1024)
+                match gr {
+                    .Ok(one) => move one
+                    .Err(_) => return .Err("ZipException: Not in GZIP format")
+                }
+            }
+        }
+    } else {
+        let ir = inflate_bytes_with_consumed(raw, store.inflater_streams[u].nowrap)
+        match ir {
+            .Ok((dec, _)) => move dec
+            .Err(_) => return .Err("ZipException: incorrect header check")
+        }
+    }
+    store.inflater_streams[u].raw_input = move raw
+    store.inflater_streams[u].decoded = move decoded
+    store.inflater_streams[u].pos = 0
+    store.inflater_streams[u].loaded = true
+    .Ok(())
+}
+
+pub fn dispatch_inflater_stream_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if method == "close" && args.is_empty() {
+        store.inflater_streams[u].closed = true
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "markSupported" && args.is_empty() { return .Ok(jolt.vm.value.JVal.false_val()) }
+    if method == "reset" && args.is_empty() { return .Err("IOException: mark/reset not supported") }
+    if method == "mark" && args.len() == 1 { return .Ok(jolt.vm.value.JVal.nil()) }
+    if store.inflater_streams[u].closed { return .Err("IOException: Stream closed") }
+    if method == "available" && args.is_empty() {
+        if !store.inflater_streams[u].loaded { return .Ok(jolt.vm.value.JVal.fixnum(1)) }
+        let rem = store.inflater_streams[u].pos < store.inflater_streams[u].decoded.len()
+        return .Ok(jolt.vm.value.JVal.fixnum(if rem { 1 } else { 0 }))
+    }
+    if method == "read" && args.is_empty() {
+        ensure_inflater_stream_loaded(heap, mut store, u)?
+        let pos = store.inflater_streams[u].pos
+        if pos >= store.inflater_streams[u].decoded.len() { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        let b = store.inflater_streams[u].decoded[pos]
+        store.inflater_streams[u].pos += 1
+        return .Ok(jolt.vm.value.JVal.fixnum(b.to_i64()))
+    }
+    if method == "read" && (args.len() == 1 || args.len() == 3) {
+        ensure_inflater_stream_loaded(heap, mut store, u)?
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else { return .Err("ClassCastException: expected byte[]") }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() { return .Err("ClassCastException: expected byte[]") }
+        let au = ap.to_u64()
+        let alen = store.byte_arrays[au].len().to_i64()
+        let (off, len) = if args.len() == 3 { (arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) } else { (0i64, alen) }
+        if off < 0 || len < 0 || off + len > alen { return .Err("IndexOutOfBoundsException") }
+        let pos = store.inflater_streams[u].pos.to_i64()
+        let total = store.inflater_streams[u].decoded.len().to_i64()
+        if pos >= total { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        let avail = total - pos
+        let n = if len < avail { len } else { avail }
+        for i in 0..n {
+            store.byte_arrays[au][(off + i).to_u64()] = store.inflater_streams[u].decoded[(pos + i).to_u64()]
+        }
+        store.inflater_streams[u].pos = (pos + n).to_u64()
+        return .Ok(jolt.vm.value.JVal.fixnum(n))
+    }
+    if method == "readAllBytes" && args.is_empty() {
+        ensure_inflater_stream_loaded(heap, mut store, u)?
+        let pos = store.inflater_streams[u].pos
+        let out: Vec<u8> = []
+        let i = pos
+        while i < store.inflater_streams[u].decoded.len() {
+            out.push(store.inflater_streams[u].decoded[i])
+            i += 1
+        }
+        store.inflater_streams[u].pos = store.inflater_streams[u].decoded.len()
+        return .Ok(jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, out))
+    }
+    if method == "skip" && args.len() == 1 {
+        let k = arg_i64(heap, args[0])?
+        if k < 0 { return .Err("IllegalArgumentException: negative skip length") }
+        ensure_inflater_stream_loaded(heap, mut store, u)?
+        let pos = store.inflater_streams[u].pos.to_i64()
+        let total = store.inflater_streams[u].decoded.len().to_i64()
+        let avail = total - pos
+        let n = if k < avail { k } else { avail }
+        store.inflater_streams[u].pos = (pos + n).to_u64()
+        return .Ok(jolt.vm.ops.make_long(mut heap, n))
+    }
+    .Err("NoSuchMethodError: InflaterInputStream.$method")
+}
+
+pub fn gzip_out_stream_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() || args[0].is_nil() { return .Err("NullPointerException") }
+    let pidx = store.gzip_out_streams.len().to_u32()
+    store.gzip_out_streams.push(jolt.rt.jvm_nio_util.GzipOutStreamData {
+        dst_val: args[0], buf: [], finished: false, closed: false
+    })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_GZIP_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_GZIP_OUTPUT_STREAM, pidx))
+}
+
+pub fn dispatch_gzip_out_method(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    if method == "write" && args.len() == 1 {
+        if jolt.vm.ops.as_i64_exact(heap, args[0]) is .Some(b) {
+            store.gzip_out_streams[u].buf.push(b.to_u8())
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else { return .Err("ClassCastException: expected byte[]") }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() { return .Err("ClassCastException: expected byte[]") }
+        for b in store.byte_arrays[ap.to_u64()] { store.gzip_out_streams[u].buf.push(b) }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "write" && args.len() == 3 {
+        let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else { return .Err("ClassCastException: expected byte[]") }
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || ap.to_u64() >= store.byte_arrays.len() { return .Err("ClassCastException: expected byte[]") }
+        let off = arg_i64(heap, args[1])?
+        let len = arg_i64(heap, args[2])?
+        let total = store.byte_arrays[ap.to_u64()].len().to_i64()
+        if off < 0 || len < 0 || off + len > total { return .Err("IndexOutOfBoundsException") }
+        for i in 0..len { store.gzip_out_streams[u].buf.push(store.byte_arrays[ap.to_u64()][(off + i).to_u64()]) }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if (method == "finish" || method == "close") && args.is_empty() {
+        if !store.gzip_out_streams[u].finished {
+            let gz = std.compress.gzip.compress(store.gzip_out_streams[u].buf)
+            let dst = store.gzip_out_streams[u].dst_val
+            write_bytes_to_stream(heap, mut store, dst, gz)?
+            store.gzip_out_streams[u].finished = true
+        }
+        if method == "close" { store.gzip_out_streams[u].closed = true }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "flush" && args.is_empty() { return .Ok(jolt.vm.value.JVal.nil()) }
+    .Err("NoSuchMethodError: GZIPOutputStream.$method")
+}
+
+// ============================================================================
+// 5. java.net.URI & java.net.URL
+// ============================================================================
+
+priv fn normalize_pct_hex_upper(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len() {
+            std.text.push_byte(mut out, '%')
+            let h1 = bytes[i + 1]
+            let h2 = bytes[i + 2]
+            std.text.push_byte(mut out, (if h1 >= 'a' && h1 <= 'f' { h1 - 32u8 } else { h1 }) & 127u8)
+            std.text.push_byte(mut out, (if h2 >= 'a' && h2 <= 'f' { h2 - 32u8 } else { h2 }) & 127u8)
+            i += 3
+        } else {
+            let b = bytes[i]
+            if b < 128u8 { std.text.push_byte(mut out, b) }
+            i += 1
+        }
+    }
+    move out
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = ""
+    for b in bytes {
+        let nb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if nb < 128u8 { std.text.push_byte(mut out, nb) }
+    }
+    move out
+}
+
+priv fn find_char(s: str, target: u8, start: u64) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let i = start
+    while i < bytes.len() {
+        if bytes[i] == target { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_port_str(s: str) -> i32 {
+    let r: Option<i64> = try std.num.parse_i64(s)
+    match r {
+        .Some(p) => p.to_i32()
+        .None => -1i32
+    }
+}
+
+priv fn parse_uri_data(raw_in: str) -> Result<jolt.rt.jvm_nio_util.UriData, str> {
+    let bytes = std.bytes.of_str(raw_in)
+    for i in 0..bytes.len() {
+        if bytes[i] <= 0x20u8 {
+            return .Err("URISyntaxException: Illegal character in authority at index $i: $raw_in")
+        }
+    }
+    let frag: Option<str> = .None
+    let without_frag = raw_in.clone()
+    if find_char(raw_in, '#', 0) is .Some(hi) {
+        let f_v: view str = raw_in[(hi + 1)..raw_in.len()]
+        frag = .Some(f_v.to_owned())
+        let h_v: view str = raw_in[0..hi]
+        without_frag = h_v.to_owned()
+    }
+    let scheme: Option<str> = .None
+    let rest = without_frag.clone()
+    if find_char(without_frag, ':', 0) is .Some(ci) {
+        let slash_opt = find_char(without_frag, '/', 0)
+        let q_opt = find_char(without_frag, '?', 0)
+        let before_delim = (match slash_opt { .Some(si) => ci < si, .None => true }) && (match q_opt { .Some(qi) => ci < qi, .None => true })
+        if before_delim && ci > 0 {
+            let sv: view str = without_frag[0..ci]
+            let rv: view str = without_frag[(ci + 1)..without_frag.len()]
+            scheme = .Some(sv.to_owned())
+            rest = rv.to_owned()
+        }
+    }
+    let ssp = rest.clone()
+    let opaque = scheme.is_some() && !rest.starts_with("/")
+    let query: Option<str> = .None
+    let authority: Option<str> = .None
+    let user_info: Option<str> = .None
+    let host: Option<str> = .None
+    let port: i32 = -1i32
+    let path = rest.clone()
+
+    if !opaque {
+        if find_char(rest, '?', 0) is .Some(qi) {
+            let qv: view str = rest[(qi + 1)..rest.len()]
+            query = .Some(qv.to_owned())
+            let pv: view str = rest[0..qi]
+            path = pv.to_owned()
+        }
+        if path.starts_with("//") {
+            let after_slashes: view str = path[2..path.len()]
+            let as_s = after_slashes.to_owned()
+            let (auth_raw, path_raw) = match find_char(as_s, '/', 0) {
+                .Some(si) => {
+                    let av: view str = as_s[0..si]
+                    let pv: view str = as_s[si..as_s.len()]
+                    (av.to_owned(), pv.to_owned())
+                }
+                .None => (as_s, "")
+            }
+            if !auth_raw.is_empty() {
+                authority = .Some(auth_raw.clone())
+                let hostport = auth_raw.clone()
+                if find_char(auth_raw, '@', 0) is .Some(ai) {
+                    let uiv: view str = auth_raw[0..ai]
+                    let hpv: view str = auth_raw[(ai + 1)..auth_raw.len()]
+                    user_info = .Some(uiv.to_owned())
+                    hostport = hpv.to_owned()
+                }
+                if find_char(hostport, ':', 0) is .Some(pci) {
+                    let hv: view str = hostport[0..pci]
+                    let ptv: view str = hostport[(pci + 1)..hostport.len()]
+                    host = .Some(hv.to_owned())
+                    port = parse_port_str(ptv.to_owned())
+                } else {
+                    host = .Some(hostport)
+                }
+            }
+            path = path_raw
+        }
+    }
+    .Ok(jolt.rt.jvm_nio_util.UriData {
+        raw: raw_in.clone(), scheme, authority, user_info, host, port, path, query, fragment: frag, ssp, opaque
+    })
+}
+
+pub fn uri_from_str(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, s: str) -> Result<jolt.vm.value.JVal, str> {
+    let data = parse_uri_data(s)?
+    let pidx = store.uris.len().to_u32()
+    store.uris.push(move data)
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_URI, jolt.rt.jvm_nio_util.JVM_KIND_URI, pidx))
+}
+
+pub fn uri_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() == 1 {
+        let s = arg_str(heap, store, args[0])?
+        return uri_from_str(mut heap, mut store, s)
+    }
+    if args.len() == 3 {
+        let sch = arg_str(heap, store, args[0])?
+        let ssp = arg_str(heap, store, args[1])?
+        let frag = if args[2].is_nil() { "" } else { "#${arg_str(heap, store, args[2])?}" }
+        return uri_from_str(mut heap, mut store, "$sch:$ssp$frag")
+    }
+    if args.len() >= 4 {
+        let sch = if args[0].is_nil() { "" } else { "${arg_str(heap, store, args[0])?}:" }
+        let host = if args[1].is_nil() { "" } else { "//${arg_str(heap, store, args[1])?}" }
+        let path = if args[2].is_nil() { "" } else { arg_str(heap, store, args[2])? }
+        let frag = if args[args.len() - 1].is_nil() { "" } else { "#${arg_str(heap, store, args[args.len() - 1])?}" }
+        return uri_from_str(mut heap, mut store, "$sch$host$path$frag")
+    }
+    .Err("ArityException: unsupported URI constructor")
+}
+
+pub fn dispatch_uri_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "create" && args.len() == 1 {
+        let s = arg_str(heap, store, args[0])?
+        let r = uri_from_str(mut heap, mut store, s)
+        return match r {
+            .Ok(v) => .Ok(v)
+            .Err(m) => .Err("IllegalArgumentException: $m")
+        }
+    }
+    .Err("NoSuchMethodError: URI.$member")
+}
+
+priv fn uri_equal(a: jolt.rt.jvm_nio_util.UriData, b: jolt.rt.jvm_nio_util.UriData) -> bool {
+    let sa = match a.scheme { .Some(s) => lower_ascii(s), .None => "" }
+    let sb = match b.scheme { .Some(s) => lower_ascii(s), .None => "" }
+    if sa != sb || a.opaque != b.opaque { return false }
+    if a.opaque {
+        return normalize_pct_hex_upper(a.ssp) == normalize_pct_hex_upper(b.ssp)
+    }
+    let ha = match a.host { .Some(h) => lower_ascii(h), .None => "" }
+    let hb = match b.host { .Some(h) => lower_ascii(h), .None => "" }
+    if ha != hb || a.port != b.port { return false }
+    if normalize_pct_hex_upper(a.path) != normalize_pct_hex_upper(b.path) { return false }
+    let qa = match a.query { .Some(q) => normalize_pct_hex_upper(q), .None => "" }
+    let qb = match b.query { .Some(q) => normalize_pct_hex_upper(q), .None => "" }
+    if qa != qb { return false }
+    let fa = match a.fragment { .Some(f) => normalize_pct_hex_upper(f), .None => "" }
+    let fb = match b.fragment { .Some(f) => normalize_pct_hex_upper(f), .None => "" }
+    fa == fb
+}
+
+pub fn dispatch_uri_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = pidx.to_u64()
+    let d = store.uris[u]
+    if (method == "toString" || method == "toASCIIString") && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.raw)) }
+    if method == "getScheme" && args.is_empty() { return .Ok(match d.scheme { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
+    if (method == "getHost") && args.is_empty() { return .Ok(match d.host { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
+    if (method == "getAuthority" || method == "getRawAuthority") && args.is_empty() { return .Ok(match d.authority { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
+    if (method == "getUserInfo" || method == "getRawUserInfo") && args.is_empty() { return .Ok(match d.user_info { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
+    if method == "getPort" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(d.port.to_i64())) }
+    if (method == "getPath" || method == "getRawPath") && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.path)) }
+    if (method == "getQuery" || method == "getRawQuery") && args.is_empty() { return .Ok(match d.query { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
+    if (method == "getFragment" || method == "getRawFragment") && args.is_empty() { return .Ok(match d.fragment { .Some(s) => jolt.vm.heap.alloc_string(mut heap, s), .None => jolt.vm.value.JVal.nil() }) }
+    if (method == "getSchemeSpecificPart" || method == "getRawSchemeSpecificPart") && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, d.ssp)) }
+    if method == "isOpaque" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(d.opaque)) }
+    if method == "isAbsolute" && args.is_empty() { return .Ok(jolt.vm.value.JVal.bool_val(d.scheme.is_some())) }
+    if method == "normalize" && args.is_empty() {
+        let np = jolt.rt.babashka_fs.normalize(d.path)
+        let sch = match d.scheme { .Some(s) => "$s:", .None => "" }
+        let auth = match d.authority { .Some(a) => "//$a", .None => "" }
+        let q = match d.query { .Some(qv) => "?$qv", .None => "" }
+        let f = match d.fragment { .Some(fv) => "#$fv", .None => "" }
+        return uri_from_str(mut heap, mut store, "$sch$auth$np$q$f")
+    }
+    if method == "toURL" && args.is_empty() { return url_from_str(mut heap, mut store, d.raw.clone()) }
+    if method == "equals" && args.len() == 1 {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, op)) {
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_URI && op.to_u64() < store.uris.len() {
+                return .Ok(jolt.vm.value.JVal.bool_val(uri_equal(d, store.uris[op.to_u64()])))
+            }
+        }
+        return .Ok(jolt.vm.value.JVal.false_val())
+    }
+    if method == "hashCode" && args.is_empty() {
+        let s = match d.scheme { .Some(sc) => lower_ascii(sc), .None => "" }
+        let h = jolt.vm.intern.hash_utf8_as_utf16_java(s)
+        let hp = normalize_pct_hex_upper(d.path)
+        h = h + jolt.vm.intern.hash_utf8_as_utf16_java(hp)
+        return .Ok(jolt.vm.value.JVal.fixnum(h.to_i64()))
+    }
+    .Err("NoSuchMethodError: URI.$method")
+}
+
+pub fn url_from_str(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, spec: str) -> Result<jolt.vm.value.JVal, str> {
+    let ci_opt = find_char(spec, ':', 0)
+    let .Some(ci) = ci_opt else { return .Err("MalformedURLException: no protocol: $spec") }
+    let proto_v: view str = spec[0..ci]
+    let protocol = lower_ascii(proto_v.to_owned())
+    let rest_v: view str = spec[(ci + 1)..spec.len()]
+    let rest = rest_v.to_owned()
+
+    let ref_part: Option<str> = .None
+    if find_char(rest, '#', 0) is .Some(hi) {
+        let rv: view str = rest[(hi + 1)..rest.len()]
+        ref_part = .Some(rv.to_owned())
+        let bv: view str = rest[0..hi]
+        rest = bv.to_owned()
+    }
+    let authority = ""
+    let user_info: Option<str> = .None
+    let host = ""
+    let port: i32 = -1i32
+    let file = rest.clone()
+    if rest.starts_with("//") {
+        let after: view str = rest[2..rest.len()]
+        let as_s = after.to_owned()
+        let (auth_raw, file_raw) = match find_char(as_s, '/', 0) {
+            .Some(si) => {
+                let av: view str = as_s[0..si]
+                let fv: view str = as_s[si..as_s.len()]
+                (av.to_owned(), fv.to_owned())
+            }
+            .None => (as_s, "")
+        }
+        // Empty authority (e.g., file:///a/b/ or http:///a) collapses!
+        if !auth_raw.is_empty() {
+            authority = auth_raw.clone()
+            let hp = auth_raw.clone()
+            if find_char(auth_raw, '@', 0) is .Some(ai) {
+                let uiv: view str = auth_raw[0..ai]
+                let hpv: view str = auth_raw[(ai + 1)..auth_raw.len()]
+                user_info = .Some(uiv.to_owned())
+                hp = hpv.to_owned()
+            }
+            if find_char(hp, ':', 0) is .Some(pci) {
+                let hv: view str = hp[0..pci]
+                let ptv: view str = hp[(pci + 1)..hp.len()]
+                host = hv.to_owned()
+                port = parse_port_str(ptv.to_owned())
+            } else {
+                host = hp
+            }
+        }
+        file = file_raw
+    }
+    let (path, query): (str, Option<str>) = match find_char(file, '?', 0) {
+        .Some(qi) => {
+            let pv: view str = file[0..qi]
+            let qv: view str = file[(qi + 1)..file.len()]
+            (pv.to_owned(), .Some(qv.to_owned()))
+        }
+        .None => (file.clone(), .None)
+    }
+    let pidx = store.urls.len().to_u32()
+    store.urls.push(jolt.rt.jvm_nio_util.UrlData { protocol, authority, user_info, host, port, path, query, ref_part, file })
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_URL, jolt.rt.jvm_nio_util.JVM_KIND_URL, pidx))
+}
+
+pub fn url_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() == 1 {
+        return url_from_str(mut heap, mut store, arg_str(heap, store, args[0])?)
+    }
+    if args.len() == 2 {
+        if args[0].is_nil() { return url_from_str(mut heap, mut store, arg_str(heap, store, args[1])?) }
+        let spec = arg_str(heap, store, args[1])?
+        if spec.contains("://") || spec.starts_with("http:") || spec.starts_with("https:") || spec.starts_with("file:") {
+            return url_from_str(mut heap, mut store, spec)
+        }
+        let base_s = jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, args[0])
+        return url_from_str(mut heap, mut store, jolt.rt.babashka_fs.join(base_s, spec))
+    }
+    if args.len() == 3 {
+        let proto = arg_str(heap, store, args[0])?
+        let host = arg_str(heap, store, args[1])?
+        let file = arg_str(heap, store, args[2])?
+        return url_from_str(mut heap, mut store, "$proto://$host$file")
+    }
+    if args.len() == 4 {
+        let proto = arg_str(heap, store, args[0])?
+        let host = arg_str(heap, store, args[1])?
+        let port = arg_i64(heap, args[2])?
+        let file = arg_str(heap, store, args[3])?
+        let pstr = if port >= 0 { ":$port" } else { "" }
+        return url_from_str(mut heap, mut store, "$proto://$host$pstr$file")
+    }
+    .Err("ArityException: unsupported URL constructor")
+}
+
+pub fn dispatch_url_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let u = store.urls[pidx.to_u64()]
+    if (method == "toString" || method == "toExternalForm") && args.is_empty() {
+        let out = "${u.protocol}:"
+        if !u.authority.is_empty() { out.push("//${u.authority}") }
+        out.push(u.file)
+        if u.ref_part is .Some(rf) { out.push("#$rf") }
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+    }
+    if method == "getProtocol" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, u.protocol)) }
+    if method == "getHost" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, u.host)) }
+    if method == "getAuthority" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, u.authority)) }
+    if method == "getUserInfo" && args.is_empty() {
+        return .Ok(match u.user_info { .Some(ui) => jolt.vm.heap.alloc_string(mut heap, ui), .None => jolt.vm.value.JVal.nil() })
+    }
+    if method == "getPort" && args.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(u.port.to_i64())) }
+    if method == "getDefaultPort" && args.is_empty() {
+        let dp: i64 = match u.protocol { "http" => 80, "https" => 443, "ftp" => 21, _ => -1 }
+        return .Ok(jolt.vm.value.JVal.fixnum(dp))
+    }
+    if method == "getPath" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, u.path)) }
+    if method == "getFile" && args.is_empty() { return .Ok(jolt.vm.heap.alloc_string(mut heap, u.file)) }
+    if method == "getQuery" && args.is_empty() {
+        return .Ok(match u.query { .Some(q) => jolt.vm.heap.alloc_string(mut heap, q), .None => jolt.vm.value.JVal.nil() })
+    }
+    if method == "getRef" && args.is_empty() {
+        return .Ok(match u.ref_part { .Some(r) => jolt.vm.heap.alloc_string(mut heap, r), .None => jolt.vm.value.JVal.nil() })
+    }
+    if method == "toURI" && args.is_empty() {
+        let out = "${u.protocol}:"
+        if !u.authority.is_empty() { out.push("//${u.authority}") }
+        out.push(u.file)
+        if u.ref_part is .Some(rf) { out.push("#$rf") }
+        return uri_from_str(mut heap, mut store, out)
+    }
+    .Err("NoSuchMethodError: URL.$method")
+}

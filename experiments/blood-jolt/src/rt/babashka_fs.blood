@@ -270,6 +270,118 @@ pub fn canonicalize(p: str) -> Result<str, str> needs { std.sys.Fs } {
     }
 }
 
+pub fn mkdirs(p: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn create_dir(p: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.create_dir(p)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to create directory '$p'")
+    }
+}
+
+pub fn delete_file(p: str) -> bool needs { std.sys.Fs } {
+    if !exists(p) {
+        return false
+    }
+    try {
+        std.sys.Fs.remove(p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn file_size(p: str) -> Result<i64, str> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(p)?
+        .Ok(st.len.to_i64())
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to stat '$p'")
+    }
+}
+
+pub fn read_bytes(p: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    try {
+        let bs = std.sys.Fs.read(p)?
+        .Ok(move bs)
+    } catch {
+        std.sys.IoError { .. } => .Err("FileNotFoundException: $p (No such file or directory)")
+    }
+}
+
+pub fn write_bytes(p: str, bytes: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let copy: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        copy.push(b)
+    }
+    try {
+        std.sys.Fs.write(p, copy)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to write '$p'")
+    }
+}
+
+pub fn list_names(p: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    try {
+        let entries = std.sys.Fs.list(p)?
+        let names: Vec<str> = Vec.with_capacity(entries.len())
+        for e in entries {
+            names.push(e.name.clone())
+        }
+        .Ok(move names)
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to list '$p'")
+    }
+}
+
+pub fn copy_file_fs(from: str, to: str) -> Result<u64, str> needs { std.sys.Fs } {
+    try {
+        let n = std.sys.Fs.copy_file(from, to)?
+        .Ok(n)
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to copy '$from' to '$to'")
+    }
+}
+
+pub fn move_file_fs(from: str, to: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to move '$from' to '$to'")
+    }
+}
+
+pub fn create_temp_file(prefix: str, suffix: str, dir: str, nonce: u64) -> Result<str, str> needs { std.sys.Fs } {
+    if prefix.len() < 3 {
+        return .Err("IllegalArgumentException: Prefix string too short")
+    }
+    let sfx = if suffix.is_empty() { ".tmp" } else { suffix }
+    let full = join(dir, "$prefix$nonce$sfx")
+    write_bytes(full, [])?
+    .Ok(move full)
+}
+
+pub fn create_temp_dir(prefix: str, dir: str, nonce: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let full = join(dir, "$prefix$nonce")
+    try {
+        std.sys.Fs.make_dir_all(full)?
+        .Ok(move full)
+    } catch {
+        std.sys.IoError { .. } => .Err("IOException: failed to create temp dir '$full'")
+    }
+}
+
 // ============================================================================
 // JVal dispatch helpers for babashka.fs namespace
 // ============================================================================

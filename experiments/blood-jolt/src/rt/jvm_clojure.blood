@@ -1,0 +1,940 @@
+namespace jolt.rt.jvm_clojure
+
+// clojure.lang.* JVM interop helpers for Blood Jolt:
+//   - Murmur3
+//   - PersistentQueue, PersistentList, PersistentVector, PersistentArrayMap,
+//     PersistentHashMap, PersistentHashSet, PersistentTreeMap, PersistentTreeSet, MapEntry
+//   - Symbol, Keyword (intern + non-interning find), ExceptionInfo
+//   - RT, Util
+//   - Var (Vm-level helpers ready for Phase 6B-2A wiring)
+
+priv fn arg_i64(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<i64, str> {
+    match jolt.vm.ops.as_i64_exact(heap, v) {
+        .Some(n) => .Ok(n)
+        .None => .Err("ClassCastException: expected integer")
+    }
+}
+
+priv fn arg_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<str, str> {
+    if v.is_string() {
+        return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
+    }
+    .Err("ClassCastException: expected String")
+}
+
+priv fn split_ns_name_str(s: str) -> (Option<str>, str) {
+    if s == "/" {
+        return (.None, "/")
+    }
+    let idx = try s.find("/")
+    match idx {
+        .Ok(pos) => {
+            if pos == 0 {
+                return (.None, s.clone())
+            }
+            let ns_v: view str = s[0..pos]
+            let nm_v: view str = s[(pos + 1)..s.len()]
+            (.Some(ns_v.to_owned()), nm_v.to_owned())
+        }
+        .Err(_) => (.None, s.clone())
+    }
+}
+
+// ============================================================================
+// 1. clojure.lang.Murmur3
+// ============================================================================
+
+pub fn dispatch_murmur3_static(heap: jolt.vm.heap.Heap, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "hashInt" && args.len() == 1 {
+        let n = arg_i64(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.intern.hash_int(n.to_i32()).to_i64()))
+    }
+    if member == "hashLong" && args.len() == 1 {
+        let n = arg_i64(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.intern.hash_int64(n).to_i64()))
+    }
+    if member == "hashUnencodedChars" && args.len() == 1 {
+        if args[0].is_nil() {
+            return .Err("NullPointerException")
+        }
+        let s = arg_str(heap, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.intern.hash_unencoded_chars(s).to_i64()))
+    }
+    if member == "mixCollHash" && args.len() == 2 {
+        let basis = arg_i64(heap, args[0])?.to_i32()
+        let count = arg_i64(heap, args[1])?.to_u32()
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.intern.mix_coll_hash(basis, count).to_i64()))
+    }
+    if member == "hashOrdered" && args.len() == 1 {
+        let xs = seq_to_vec_ro(heap, args[0])
+        let hs: Vec<i32> = Vec.with_capacity(xs.len())
+        for x in xs {
+            hs.push(jolt.vm.ops.hasheq_ro(heap, x))
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.intern.hash_ordered(hs).to_i64()))
+    }
+    if member == "hashUnordered" && args.len() == 1 {
+        let xs = seq_to_vec_ro(heap, args[0])
+        let hs: Vec<i32> = Vec.with_capacity(xs.len())
+        for x in xs {
+            hs.push(jolt.vm.ops.hasheq_ro(heap, x))
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.intern.hash_unordered(hs).to_i64()))
+    }
+    .Err("NoSuchMethodError: Murmur3.$member")
+}
+
+priv fn seq_to_vec_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
+    let out: Vec<jolt.vm.value.JVal> = []
+    if v.is_nil() {
+        return move out
+    }
+    let n = jolt.vm.ops.coll_count(heap, v)
+    for i in 0..n {
+        let nr = jolt.vm.ops.coll_nth(heap, v, i)
+        if nr is .Ok(item) {
+            out.push(item)
+        }
+    }
+    move out
+}
+
+// ============================================================================
+// 2. Persistent collections & MapEntry
+// ============================================================================
+
+pub fn dispatch_persistent_queue_static(mut heap: jolt.vm.heap.Heap, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "EMPTY" && args.is_empty() {
+        return .Ok(jolt.vm.ops.queue_empty(mut heap))
+    }
+    .Err("NoSuchFieldError: PersistentQueue.$member")
+}
+
+pub fn dispatch_persistent_list_static(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "EMPTY" && args.is_empty() {
+        return .Ok(jolt.vm.ops.list_empty(heap))
+    }
+    if member == "create" && args.len() == 1 {
+        let coll = args[0]
+        if coll.is_nil() {
+            return .Ok(jolt.vm.ops.list_empty(heap))
+        }
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, coll) is .Some((_, kind, pidx)) {
+            let items = jvm_coll_to_vec(heap, store, kind, pidx)?
+            return .Ok(jolt.vm.ops.list_from_slice(mut heap, items))
+        }
+        let items = jolt.vm.ops.seq_to_vec_alloc(mut heap, coll)
+        return .Ok(jolt.vm.ops.list_from_slice(mut heap, items))
+    }
+    .Err("NoSuchMethodError: PersistentList.$member")
+}
+
+pub fn jvm_coll_to_vec(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, kind: u32, pidx: u32) -> Result<Vec<jolt.vm.value.JVal>, str> {
+    let u = pidx.to_u64()
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST && u < store.array_lists.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.array_lists[u] { out.push(x) }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_LIST && u < store.linked_lists.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.linked_lists[u] { out.push(x) }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE && u < store.array_deques.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.array_deques[u] { out.push(x) }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE && u < store.blocking_queues.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.blocking_queues[u].items { out.push(x) }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_LIST && u < store.unmod_lists.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.unmod_lists[u] { out.push(x) }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && u < store.obj_arrays.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.obj_arrays[u] { out.push(x) }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_TREE_SET && u < store.tree_sets.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.tree_sets[u].items { out.push(x) }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_SET && u < store.unmod_sets.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.unmod_sets[u] { out.push(x) }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_SET && u < store.hash_sets.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for bucket in store.hash_sets[u].buckets {
+            for e in bucket {
+                out.push(e.item)
+            }
+        }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_INT_ARRAY && u < store.int_arrays.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.int_arrays[u] { out.push(jolt.vm.value.JVal.fixnum(x.to_i64())) }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && u < store.long_arrays.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.long_arrays[u] { out.push(jolt.vm.value.JVal.fixnum(x)) }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && u < store.byte_arrays.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.byte_arrays[u] { out.push(jolt.vm.value.JVal.fixnum(x.to_i8().to_i64())) }
+        return .Ok(move out)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY && u < store.char_arrays.len() {
+        let out: Vec<jolt.vm.value.JVal> = []
+        for x in store.char_arrays[u] { out.push(jolt.vm.value.JVal.char_val(x)) }
+        return .Ok(move out)
+    }
+    let _ = heap
+    .Err("IllegalArgumentException: cannot convert object to sequence")
+}
+
+pub fn dispatch_map_entry_static(mut heap: jolt.vm.heap.Heap, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "create" && args.len() == 2 {
+        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: args[0], val: args[1] }))
+    }
+    .Err("NoSuchMethodError: MapEntry.$member")
+}
+
+// ============================================================================
+// 3. clojure.lang.Symbol
+// ============================================================================
+
+priv fn make_sym_val(mut heap: jolt.vm.heap.Heap, ns: Option<str>, name: str) -> jolt.vm.value.JVal {
+    let sp = jolt.vm.intern.intern_sym_spelling(mut heap.intern.sym_spellings, ns, name)
+    jolt.vm.value.JVal.sym_spelling_id(sp)
+}
+
+pub fn dispatch_symbol_static(mut heap: jolt.vm.heap.Heap, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "intern" || member == "create" {
+        if args.len() == 1 {
+            if args[0].is_nil() {
+                return .Err("NullPointerException")
+            }
+            let s = arg_str(heap, args[0])?
+            let (ns_opt, nm) = split_ns_name_str(s)
+            return .Ok(make_sym_val(mut heap, ns_opt, nm))
+        }
+        if args.len() == 2 {
+            if args[1].is_nil() {
+                return .Err("NullPointerException")
+            }
+            let nm = arg_str(heap, args[1])?
+            let ns_opt: Option<str> = if args[0].is_nil() {
+                .None
+            } else {
+                .Some(arg_str(heap, args[0])?)
+            }
+            return .Ok(make_sym_val(mut heap, ns_opt, nm))
+        }
+        return .Err("ArityException: Symbol.$member expects 1 or 2 args")
+    }
+    .Err("NoSuchMethodError: Symbol.$member")
+}
+
+priv fn sym_parts(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(Option<str>, str, str, i32, jolt.vm.value.JVal)> {
+    if v.is_sym_spelling() {
+        let id = v.as_sym_spelling_id().to_u64()
+        if id < heap.intern.sym_spellings.entries.len() {
+            let ns_copy: Option<str> = match heap.intern.sym_spellings.entries[id].ns {
+                .Some(ns_s) => .Some(ns_s.clone())
+                .None => .None
+            }
+            return .Some((
+                move ns_copy,
+                heap.intern.sym_spellings.entries[id].name.clone(),
+                heap.intern.sym_spellings.entries[id].full.clone(),
+                heap.intern.sym_spellings.entries[id].hash,
+                jolt.vm.value.JVal.nil()
+            ))
+        }
+    }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            if heap.objs[u].obj is .Symbol { spelling_id, meta } {
+                let id = spelling_id.to_u64()
+                if id < heap.intern.sym_spellings.entries.len() {
+                    let ns_copy: Option<str> = match heap.intern.sym_spellings.entries[id].ns {
+                        .Some(ns_s) => .Some(ns_s.clone())
+                        .None => .None
+                    }
+                    return .Some((
+                        move ns_copy,
+                        heap.intern.sym_spellings.entries[id].name.clone(),
+                        heap.intern.sym_spellings.entries[id].full.clone(),
+                        heap.intern.sym_spellings.entries[id].hash,
+                        meta
+                    ))
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn dispatch_symbol_method(mut heap: jolt.vm.heap.Heap, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((ns_opt, name_s, full_s, h, meta_v)) = sym_parts(heap, recv) else {
+        return .Err("ClassCastException: expected Symbol")
+    }
+    if method == "getName" && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, name_s))
+    }
+    if method == "getNamespace" && args.is_empty() {
+        return match ns_opt {
+            .Some(ns_s) => .Ok(jolt.vm.heap.alloc_string(mut heap, ns_s))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "toString" && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, full_s))
+    }
+    if method == "hashCode" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum(h.to_i64()))
+    }
+    if method == "equals" && args.len() == 1 {
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.equiv(heap, recv, args[0])))
+    }
+    if method == "compareTo" && args.len() == 1 {
+        let c = jolt.vm.ops.compare_vals(heap, recv, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(c.to_i64()))
+    }
+    if method == "meta" && args.is_empty() {
+        return .Ok(meta_v)
+    }
+    if method == "withMeta" && args.len() == 1 {
+        return jolt.vm.ops.coll_with_meta(mut heap, recv, args[0])
+    }
+    .Err("NoSuchMethodError: Symbol.$method")
+}
+
+// ============================================================================
+// 4. clojure.lang.Keyword (intern + non-interning find)
+// ============================================================================
+
+priv fn find_keyword_id(tbl: jolt.vm.intern.KeywordTable, ns: Option<str>, name: str) -> Option<u32> {
+    match ns {
+        .None => {
+            if tbl.bare_index.get_view(name) is .Some(id) {
+                return .Some(id.to_owned())
+            }
+            .None
+        }
+        .Some(ns_s) => {
+            let key = "${ns_s.len()}:$ns_s/$name"
+            if tbl.qual_index.get_view(key) is .Some(id) {
+                return .Some(id.to_owned())
+            }
+            .None
+        }
+    }
+}
+
+pub fn dispatch_keyword_static(mut heap: jolt.vm.heap.Heap, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "intern" {
+        if args.len() == 1 {
+            if args[0].is_nil() {
+                return .Err("NullPointerException")
+            }
+            if sym_parts(heap, args[0]) is .Some((ns_opt, nm, _, _, _)) {
+                let id = jolt.vm.intern.intern_keyword(mut heap.intern.keywords, ns_opt, nm)
+                return .Ok(jolt.vm.value.JVal.keyword_id(id))
+            }
+            let s = arg_str(heap, args[0])?
+            let (ns_opt, nm) = split_ns_name_str(s)
+            let id = jolt.vm.intern.intern_keyword(mut heap.intern.keywords, ns_opt, nm)
+            return .Ok(jolt.vm.value.JVal.keyword_id(id))
+        }
+        if args.len() == 2 {
+            if args[1].is_nil() {
+                return .Err("NullPointerException")
+            }
+            let nm = arg_str(heap, args[1])?
+            let ns_opt: Option<str> = if args[0].is_nil() { .None } else { .Some(arg_str(heap, args[0])?) }
+            let id = jolt.vm.intern.intern_keyword(mut heap.intern.keywords, ns_opt, nm)
+            return .Ok(jolt.vm.value.JVal.keyword_id(id))
+        }
+        return .Err("ArityException: Keyword.intern expects 1 or 2 args")
+    }
+    if member == "find" {
+        if args.len() == 1 {
+            if args[0].is_nil() {
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+            if sym_parts(heap, args[0]) is .Some((ns_opt, nm, _, _, _)) {
+                return match find_keyword_id(heap.intern.keywords, ns_opt, nm) {
+                    .Some(id) => .Ok(jolt.vm.value.JVal.keyword_id(id))
+                    .None => .Ok(jolt.vm.value.JVal.nil())
+                }
+            }
+            let s = arg_str(heap, args[0])?
+            let (ns_opt, nm) = split_ns_name_str(s)
+            return match find_keyword_id(heap.intern.keywords, ns_opt, nm) {
+                .Some(id) => .Ok(jolt.vm.value.JVal.keyword_id(id))
+                .None => .Ok(jolt.vm.value.JVal.nil())
+            }
+        }
+        if args.len() == 2 {
+            if args[1].is_nil() {
+                return .Ok(jolt.vm.value.JVal.nil())
+            }
+            let nm = arg_str(heap, args[1])?
+            let ns_opt: Option<str> = if args[0].is_nil() { .None } else { .Some(arg_str(heap, args[0])?) }
+            return match find_keyword_id(heap.intern.keywords, ns_opt, nm) {
+                .Some(id) => .Ok(jolt.vm.value.JVal.keyword_id(id))
+                .None => .Ok(jolt.vm.value.JVal.nil())
+            }
+        }
+        return .Err("ArityException: Keyword.find expects 1 or 2 args")
+    }
+    .Err("NoSuchMethodError: Keyword.$member")
+}
+
+pub fn dispatch_keyword_method(mut heap: jolt.vm.heap.Heap, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if !recv.is_keyword() {
+        return .Err("ClassCastException: expected Keyword")
+    }
+    let id = recv.as_keyword_id().to_u64()
+    if id >= heap.intern.keywords.entries.len() {
+        return .Err("IllegalStateException: invalid keyword id")
+    }
+    let ns_opt: Option<str> = match heap.intern.keywords.entries[id].ns {
+        .Some(ns_s) => .Some(ns_s.clone())
+        .None => .None
+    }
+    let name_s = heap.intern.keywords.entries[id].name.clone()
+    let full_s = heap.intern.keywords.entries[id].full.clone()
+    let h = heap.intern.keywords.entries[id].hash
+    if method == "getName" && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, name_s))
+    }
+    if method == "getNamespace" && args.is_empty() {
+        return match ns_opt {
+            .Some(ns_s) => .Ok(jolt.vm.heap.alloc_string(mut heap, ns_s))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "getSymbol" && args.is_empty() {
+        return .Ok(make_sym_val(mut heap, ns_opt, name_s))
+    }
+    if method == "toString" && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, ":$full_s"))
+    }
+    if method == "hashCode" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum(h.to_i64()))
+    }
+    if method == "equals" && args.len() == 1 {
+        return .Ok(jolt.vm.value.JVal.bool_val(recv.word == args[0].word))
+    }
+    if method == "compareTo" && args.len() == 1 {
+        let c = jolt.vm.ops.compare_vals(heap, recv, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(c.to_i64()))
+    }
+    .Err("NoSuchMethodError: Keyword.$method")
+}
+
+// ============================================================================
+// 5. clojure.lang.ExceptionInfo
+// ============================================================================
+
+pub fn exception_info_new(mut heap: jolt.vm.heap.Heap, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() != 2 && args.len() != 3 {
+        return .Err("ArityException: ExceptionInfo expects 2 or 3 args")
+    }
+    let data = args[1]
+    if data.is_nil() {
+        return .Err("IllegalArgumentException: Additional data must be non-nil.")
+    }
+    let cause = if args.len() == 3 { args[2] } else { jolt.vm.value.JVal.nil() }
+    .Ok(jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION_INFO
+        message: args[0]
+        data
+        cause
+        stack_trace: jolt.vm.value.JVal.nil()
+    }))
+}
+
+// ============================================================================
+// 6. clojure.lang.RT
+// ============================================================================
+
+pub fn dispatch_rt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "EMPTY_ARRAY" && args.is_empty() {
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, [], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY))
+    }
+    if member == "count" && args.len() == 1 {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, kind, pidx)) {
+            if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+                let len = jolt.rt.jvm_nio_util.array_length(heap, store, args[0])?
+                return .Ok(jolt.vm.value.JVal.fixnum(len))
+            }
+            let xs = jvm_coll_to_vec(heap, store, kind, pidx)
+            if xs is .Ok(v) {
+                return .Ok(jolt.vm.value.JVal.fixnum(v.len().to_i64()))
+            }
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.coll_count_checked(heap, args[0])?.to_i64()))
+    }
+    if member == "nth" && (args.len() == 2 || args.len() == 3) {
+        let idx = arg_i64(heap, args[1])?
+        let coll = args[0]
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, coll) is .Some((_, kind, _)) {
+            if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+                let r = jolt.rt.jvm_nio_util.array_get(mut heap, store, coll, idx)
+                return match r {
+                    .Ok(v) => .Ok(v)
+                    .Err(e) => if args.len() == 3 { .Ok(args[2]) } else { .Err(move e) }
+                }
+            }
+        }
+        if idx < 0 {
+            return if args.len() == 3 { .Ok(args[2]) } else { .Err("IndexOutOfBoundsException") }
+        }
+        let r = jolt.vm.ops.coll_nth_alloc(mut heap, coll, idx.to_u32())
+        return match r {
+            .Ok(v) => .Ok(v)
+            .Err(e) => if args.len() == 3 { .Ok(args[2]) } else { .Err(move e) }
+        }
+    }
+    if member == "get" && (args.len() == 2 || args.len() == 3) {
+        let nf = if args.len() == 3 { args[2] } else { jolt.vm.value.JVal.nil() }
+        return .Ok(jolt.vm.ops.coll_get(heap, args[0], args[1], nf))
+    }
+    if member == "assoc" && args.len() == 3 {
+        return jolt.vm.ops.coll_assoc(mut heap, args[0], args[1], args[2])
+    }
+    if member == "dissoc" && args.len() == 2 {
+        return jolt.vm.ops.coll_dissoc(mut heap, args[0], args[1])
+    }
+    if member == "conj" && args.len() == 2 {
+        return jolt.vm.ops.coll_conj(mut heap, args[0], args[1])
+    }
+    if member == "cons" && args.len() == 2 {
+        return .Ok(jolt.vm.ops.list_cons(mut heap, args[0], args[1]))
+    }
+    if member == "seq" && args.len() == 1 {
+        return .Ok(jolt.vm.ops.seq_of(mut heap, args[0]))
+    }
+    if member == "first" && args.len() == 1 {
+        return .Ok(jolt.vm.ops.seq_first(mut heap, args[0]))
+    }
+    if member == "next" && args.len() == 1 {
+        return .Ok(jolt.vm.ops.seq_next(mut heap, args[0]))
+    }
+    if member == "more" && args.len() == 1 {
+        return .Ok(jolt.vm.ops.seq_rest(mut heap, args[0]))
+    }
+    if member == "peek" && args.len() == 1 {
+        let c = args[0]
+        if c.is_nil() { return .Ok(jolt.vm.value.JVal.nil()) }
+        if c.is_obj() {
+            let u = c.as_obj_id().to_u64()
+            if u < heap.objs.len() && heap.objs[u].alive {
+                if heap.objs[u].obj is .Queue { .. } {
+                    return .Ok(jolt.vm.ops.queue_peek(heap, c))
+                }
+                if heap.objs[u].obj is .Vector { .. } || heap.objs[u].obj is .SubVec { .. } {
+                    let n = jolt.vm.ops.vec_count(heap, c)
+                    if n == 0 { return .Ok(jolt.vm.value.JVal.nil()) }
+                    return jolt.vm.ops.vec_nth(heap, c, n - 1)
+                }
+                if heap.objs[u].obj is .List { first, .. } {
+                    return .Ok(first)
+                }
+                if heap.objs[u].obj is .EmptyList { .. } {
+                    return .Ok(jolt.vm.value.JVal.nil())
+                }
+            }
+        }
+        return .Err("ClassCastException: peek expects IPersistentStack")
+    }
+    if member == "pop" && args.len() == 1 {
+        let c = args[0]
+        if c.is_nil() { return .Ok(jolt.vm.value.JVal.nil()) }
+        if c.is_obj() {
+            let u = c.as_obj_id().to_u64()
+            if u < heap.objs.len() && heap.objs[u].alive {
+                if heap.objs[u].obj is .Queue { .. } {
+                    return jolt.vm.ops.queue_pop(mut heap, c)
+                }
+                if heap.objs[u].obj is .Vector { .. } || heap.objs[u].obj is .SubVec { .. } {
+                    return jolt.vm.ops.vec_pop(mut heap, c)
+                }
+                if heap.objs[u].obj is .List { rest, .. } {
+                    return .Ok(rest)
+                }
+                if heap.objs[u].obj is .EmptyList { .. } {
+                    return .Err("IllegalStateException: Can't pop empty list")
+                }
+            }
+        }
+        return .Err("ClassCastException: pop expects IPersistentStack")
+    }
+    if member == "find" && args.len() == 2 {
+        let m = args[0]
+        if m.is_nil() { return .Ok(jolt.vm.value.JVal.nil()) }
+        if jolt.vm.ops.is_map_val(heap, m) {
+            if jolt.vm.ops.map_contains(heap, m, args[1]) {
+                let v = jolt.vm.ops.map_get(heap, m, args[1], jolt.vm.value.JVal.nil())
+                return .Ok(jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: args[1], val: v }))
+            }
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        if jolt.vm.ops.is_vector_or_subvec(heap, m) {
+            let idx = arg_i64(heap, args[1])?
+            let cnt = jolt.vm.ops.vec_count(heap, m).to_i64()
+            if idx >= 0 && idx < cnt {
+                let v = jolt.vm.ops.vec_nth(heap, m, idx.to_u32())?
+                return .Ok(jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: args[1], val: v }))
+            }
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if member == "keys" && args.len() == 1 {
+        let pairs = jolt.vm.ops.map_entries_raw(heap, args[0])
+        let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
+        for (k, _) in pairs { ks.push(k) }
+        return if ks.is_empty() { .Ok(jolt.vm.value.JVal.nil()) } else { .Ok(jolt.vm.ops.list_from_slice(mut heap, ks)) }
+    }
+    if member == "vals" && args.len() == 1 {
+        let pairs = jolt.vm.ops.map_entries_raw(heap, args[0])
+        let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
+        for (_, v) in pairs { vs.push(v) }
+        return if vs.is_empty() { .Ok(jolt.vm.value.JVal.nil()) } else { .Ok(jolt.vm.ops.list_from_slice(mut heap, vs)) }
+    }
+    if member == "contains" && args.len() == 2 {
+        let c = args[0]
+        if c.is_nil() { return .Ok(jolt.vm.value.JVal.false_val()) }
+        if jolt.vm.ops.is_map_val(heap, c) {
+            return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.map_contains(heap, c, args[1])))
+        }
+        if jolt.vm.ops.is_set_val(heap, c) {
+            return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.set_contains(heap, c, args[1])))
+        }
+        if jolt.vm.ops.is_vector_or_subvec(heap, c) {
+            if jolt.vm.ops.as_i64_exact(heap, args[1]) is .Some(i) {
+                return .Ok(jolt.vm.value.JVal.bool_val(i >= 0 && i < jolt.vm.ops.vec_count(heap, c).to_i64()))
+            }
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        return .Ok(jolt.vm.value.JVal.false_val())
+    }
+    if member == "subvec" && args.len() == 3 {
+        let s = arg_i64(heap, args[1])?
+        let e = arg_i64(heap, args[2])?
+        if s < 0 || e < s { return .Err("IndexOutOfBoundsException") }
+        return jolt.vm.ops.vec_subvec(mut heap, args[0], s.to_u32(), e.to_u32())
+    }
+    if member == "list" {
+        return .Ok(jolt.vm.ops.list_from_slice(mut heap, args))
+    }
+    if member == "vector" {
+        return .Ok(jolt.vm.ops.vec_from_slice(mut heap, args))
+    }
+    if member == "set" && args.len() == 1 {
+        let xs = jolt.vm.ops.seq_to_vec_alloc(mut heap, args[0])
+        return .Ok(jolt.vm.ops.set_from_slice(mut heap, xs))
+    }
+    if member == "alength" && args.len() == 1 {
+        let len = jolt.rt.jvm_nio_util.array_length(heap, store, args[0])?
+        return .Ok(jolt.vm.value.JVal.fixnum(len))
+    }
+    if member == "aget" && args.len() == 2 {
+        let idx = arg_i64(heap, args[1])?
+        return jolt.rt.jvm_nio_util.array_get(mut heap, store, args[0], idx)
+    }
+    if member == "aset" && args.len() == 3 {
+        let idx = arg_i64(heap, args[1])?
+        return jolt.rt.jvm_nio_util.array_set(heap, mut store, args[0], idx, args[2])
+    }
+    if member == "aclone" && args.len() == 1 {
+        return jolt.rt.jvm_nio_util.array_clone(mut heap, mut store, args[0])
+    }
+    if member == "toArray" && args.len() == 1 {
+        if args[0].is_nil() {
+            return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, [], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY))
+        }
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, kind, pidx)) {
+            let items = jvm_coll_to_vec(heap, store, kind, pidx)?
+            return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, items, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY))
+        }
+        let items = jolt.vm.ops.seq_to_vec_alloc(mut heap, args[0])
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, items, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY))
+    }
+    if member == "isReduced" && args.len() == 1 {
+        let r = args[0]
+        if r.is_obj() {
+            let u = r.as_obj_id().to_u64()
+            if u < heap.objs.len() && heap.objs[u].alive {
+                return .Ok(jolt.vm.value.JVal.bool_val(heap.objs[u].obj is .Reduced(_)))
+            }
+        }
+        return .Ok(jolt.vm.value.JVal.false_val())
+    }
+    if member == "box" && args.len() == 1 {
+        return .Ok(args[0])
+    }
+    if member == "intCast" && args.len() == 1 {
+        return jolt.vm.ops.cast_int_boxed(mut heap, args[0])
+    }
+    if member == "longCast" && args.len() == 1 {
+        return jolt.vm.ops.cast_long(mut heap, args[0])
+    }
+    if member == "shortCast" && args.len() == 1 {
+        return jolt.vm.ops.cast_short_boxed(mut heap, args[0])
+    }
+    if member == "byteCast" && args.len() == 1 {
+        return jolt.vm.ops.cast_byte_boxed(mut heap, args[0])
+    }
+    if member == "doubleCast" && args.len() == 1 {
+        let f = jolt.vm.ops.num_to_f64(heap, args[0])
+        return match f {
+            .Some(d) => .Ok(jolt.vm.ops.make_double(mut heap, d))
+            .None => .Err("ClassCastException: cannot cast to double")
+        }
+    }
+    if member == "floatCast" && args.len() == 1 {
+        return jolt.vm.ops.cast_float(heap, args[0])
+    }
+    if member == "charCast" && args.len() == 1 {
+        if args[0].is_char() { return .Ok(args[0]) }
+        let n = arg_i64(heap, args[0])?
+        if n < 0 || n > 65535 { return .Err("IllegalArgumentException: Value out of range for char: $n") }
+        return .Ok(jolt.vm.value.JVal.char_val(n.to_u32()))
+    }
+    if member == "booleanCast" && args.len() == 1 {
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.value.is_truthy(args[0])))
+    }
+    .Err("NoSuchMethodError: RT.$member")
+}
+
+// ============================================================================
+// 7. clojure.lang.Util
+// ============================================================================
+
+pub fn dispatch_util_static(mut heap: jolt.vm.heap.Heap, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "equiv" && args.len() == 2 {
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.equiv(heap, args[0], args[1])))
+    }
+    if member == "identical" && args.len() == 2 {
+        return .Ok(jolt.vm.value.JVal.bool_val(args[0].word == args[1].word))
+    }
+    if member == "compare" && args.len() == 2 {
+        let c = jolt.vm.ops.compare_vals(heap, args[0], args[1])?
+        return .Ok(jolt.vm.value.JVal.fixnum(c.to_i64()))
+    }
+    if member == "hash" && args.len() == 1 {
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.hasheq(mut heap, args[0]).to_i64()))
+    }
+    if member == "hasheq" && args.len() == 1 {
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.hasheq(mut heap, args[0]).to_i64()))
+    }
+    if member == "ret1" && args.len() == 2 {
+        return .Ok(args[0])
+    }
+    .Err("NoSuchMethodError: Util.$member")
+}
+
+// ============================================================================
+// 8. clojure.lang.Var (Vm-level helpers ready for Phase 6B-2A wiring)
+// ============================================================================
+
+priv fn ns_name_from_arg(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<str, str> {
+    if v.is_string() {
+        return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
+    }
+    if sym_parts(heap, v) is .Some((_, _, full_s, _, _)) {
+        return .Ok(move full_s)
+    }
+    .Err("ClassCastException: expected Symbol or String for namespace")
+}
+
+pub fn dispatch_var_static(mut vm: jolt.vm.eval.Vm, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if member == "intern" {
+        if args.len() == 2 {
+            let ns_s = ns_name_from_arg(vm.heap, args[0])?
+            let nm_s = ns_name_from_arg(vm.heap, args[1])?
+            let vid = jolt.vm.var_ns.intern_var(mut vm.env, ns_s, nm_s)
+            return .Ok(jolt.vm.value.JVal.var_id(vid))
+        }
+        if args.len() == 3 {
+            let ns_s = ns_name_from_arg(vm.heap, args[0])?
+            let nm_s = ns_name_from_arg(vm.heap, args[1])?
+            let vid = jolt.vm.var_ns.intern_var(mut vm.env, ns_s, nm_s)
+            jolt.vm.var_ns.set_var_root(mut vm.env, vid, args[2])
+            return .Ok(jolt.vm.value.JVal.var_id(vid))
+        }
+        return .Err("ArityException: Var.intern expects 2 or 3 args")
+    }
+    if member == "find" && args.len() == 1 {
+        let .Some((ns_opt, nm_s, _, _, _)) = sym_parts(vm.heap, args[0]) else {
+            return .Err("ClassCastException: Var.find expects qualified Symbol")
+        }
+        let .Some(ns_s) = ns_opt else {
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        return match jolt.vm.var_ns.find_var(vm.env, ns_s, nm_s) {
+            .Some(vid) => .Ok(jolt.vm.value.JVal.var_id(vid))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if member == "create" {
+        let vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "__anon_var_${vm.env.vars.len()}")
+        if args.len() == 1 {
+            jolt.vm.var_ns.set_var_root(mut vm.env, vid, args[0])
+        }
+        return .Ok(jolt.vm.value.JVal.var_id(vid))
+    }
+    .Err("NoSuchMethodError: Var.$member")
+}
+
+pub fn dispatch_var_method(mut vm: jolt.vm.eval.Vm, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if !recv.is_var() {
+        return .Err("ClassCastException: expected Var")
+    }
+    let vid = recv.as_var_id()
+    let vu = vid.to_u64()
+    if vu >= vm.env.vars.len() {
+        return .Err("IllegalStateException: invalid var id")
+    }
+    if method == "sym" && args.is_empty() {
+        let nm = vm.env.vars[vu].name.clone()
+        return .Ok(make_sym_val(mut vm.heap, .None, nm))
+    }
+    if method == "ns" && args.is_empty() {
+        let nsid = vm.env.vars[vu].ns_id.to_u64()
+        if nsid < vm.env.namespaces.len() {
+            return .Ok(vm.env.namespaces[nsid].name_val)
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "toSymbol" && args.is_empty() {
+        let ns_s = vm.env.vars[vu].ns_name.clone()
+        let nm_s = vm.env.vars[vu].name.clone()
+        return .Ok(make_sym_val(mut vm.heap, .Some(ns_s), nm_s))
+    }
+    if method == "hasRoot" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(vm.env.vars[vu].is_bound))
+    }
+    if method == "isBound" && args.is_empty() {
+        if vm.env.vars[vu].is_bound {
+            return .Ok(jolt.vm.value.JVal.true_val())
+        }
+        let fsu = vm.cur_fiber_slot.to_u64()
+        if fsu >= vm.fibers.len() {
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        let bf = vm.fibers[fsu].binding_frame_obj
+        if bf == jolt.vm.value.NO_ID {
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        let bound = jolt.vm.eval.find_binding_cell(vm, bf, vid).is_some()
+        return .Ok(jolt.vm.value.JVal.bool_val(bound))
+    }
+    if method == "isDynamic" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(vm.env.vars[vu].is_dynamic))
+    }
+    if method == "setDynamic" {
+        let d = if args.len() == 1 { jolt.vm.value.is_truthy(args[0]) } else { true }
+        jolt.vm.var_ns.set_var_dynamic(mut vm.env, vid, d)
+        return .Ok(recv)
+    }
+    if method == "isPublic" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(!vm.env.vars[vu].is_private))
+    }
+    if method == "isMacro" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(vm.env.vars[vu].is_macro))
+    }
+    if method == "setMacro" && args.is_empty() {
+        vm.env.vars[vu].is_macro = true
+        return .Ok(recv)
+    }
+    if method == "bindRoot" && args.len() == 1 {
+        jolt.vm.var_ns.set_var_root(mut vm.env, vid, args[0])
+        return .Ok(recv)
+    }
+    if method == "unbindRoot" && args.is_empty() {
+        jolt.vm.var_ns.unbind_var_root(mut vm.env, vid)
+        return .Ok(recv)
+    }
+    if method == "getRawRoot" && args.is_empty() {
+        if !vm.env.vars[vu].is_bound {
+            return .Ok(jolt.vm.value.JVal.unbound())
+        }
+        return .Ok(vm.env.vars[vu].root)
+    }
+    if method == "getThreadBinding" && args.is_empty() {
+        let fsu = vm.cur_fiber_slot.to_u64()
+        if fsu < vm.fibers.len() {
+            let bf = vm.fibers[fsu].binding_frame_obj
+            if bf != jolt.vm.value.NO_ID {
+                if jolt.vm.eval.find_binding_cell(vm, bf, vid) is .Some((cell_idx, _)) {
+                    if vm.heap.objs[cell_idx].obj is .BindingCell { val, .. } {
+                        return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: recv, val }))
+                    }
+                }
+            }
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if (method == "deref" || method == "get") && args.is_empty() {
+        let fsu = vm.cur_fiber_slot.to_u64()
+        if fsu < vm.fibers.len() {
+            let bf = vm.fibers[fsu].binding_frame_obj
+            if bf != jolt.vm.value.NO_ID {
+                if jolt.vm.eval.find_binding_cell(vm, bf, vid) is .Some((cell_idx, _)) {
+                    if vm.heap.objs[cell_idx].obj is .BindingCell { val, .. } {
+                        return .Ok(val)
+                    }
+                }
+            }
+        }
+        if !vm.env.vars[vu].is_bound {
+            return .Ok(jolt.vm.value.JVal.unbound())
+        }
+        return .Ok(vm.env.vars[vu].root)
+    }
+    if method == "set" && args.len() == 1 {
+        let fsu = vm.cur_fiber_slot.to_u64()
+        if fsu < vm.fibers.len() {
+            let bf = vm.fibers[fsu].binding_frame_obj
+            if bf != jolt.vm.value.NO_ID {
+                if jolt.vm.eval.find_binding_cell(vm, bf, vid) is .Some((cell_idx, _)) {
+                    if vm.heap.objs[cell_idx].obj is .BindingCell { owner_id, .. } {
+                        vm.heap.objs[cell_idx].obj = .BindingCell { val: args[0], owner_id }
+                        return .Ok(args[0])
+                    }
+                }
+            }
+        }
+        let ns_s = vm.env.vars[vu].ns_name.clone()
+        let nm_s = vm.env.vars[vu].name.clone()
+        return .Err("IllegalStateException: Can't change/establish root binding of: $ns_s/$nm_s with set")
+    }
+    if method == "meta" && args.is_empty() {
+        return .Ok(vm.env.vars[vu].meta)
+    }
+    if method == "toString" && args.is_empty() {
+        let ns_s = vm.env.vars[vu].ns_name.clone()
+        let nm_s = vm.env.vars[vu].name.clone()
+        return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, "#'$ns_s/$nm_s"))
+    }
+    .Err("NoSuchMethodError: Var.$method")
+}
