@@ -2855,7 +2855,8 @@ pub fn install_cached_ns(
         relocated_protos.push(move rp)
     }
 
-    // 9. Commit staged ICs & register protos.
+    // 9. Commit staged ICs & protos together, then verify cross-proto links
+    //    (e.g. parent-before-child OP_MAKE_CLOSURE emitted by BFS) with rollback on error.
     for ic in staged_get_var_ics {
         vm.ics.get_var.push(ic)
     }
@@ -2885,8 +2886,18 @@ pub fn install_cached_ns(
             jit_disabled: true
         }
         let rp = std.mem.replace(mut relocated_protos[idx], move placeholder)
-        let _ = jolt.vm.eval.register_proto(mut vm, move rp)?
+        vm.protos.push(move rp)
         idx += 1
+    }
+    for i in 0..entry.protos.len() {
+        let p_idx = base_proto_id.to_u64() + i
+        if jolt.vm.eval.verify_proto_in_vm(vm, vm.protos[p_idx]) is .Err(msg) {
+            vm.protos.truncate(base_proto_id.to_u64())
+            vm.ics.get_var.truncate(base_get_var_ic)
+            vm.ics.call_direct.truncate(base_call_direct_ic)
+            vm.ics.get_keyword.truncate(base_get_keyword_ic)
+            return .Err(msg)
+        }
     }
 
     let entry_pids: Vec<u32> = Vec.with_capacity(entry.entry_proto_indices.len())

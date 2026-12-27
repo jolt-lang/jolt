@@ -1324,7 +1324,11 @@ priv fn eval_string_in_ns(
         if rr.forms.is_empty() {
             continue
         }
-        last_v = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], mut reloaded_set, host_dispatch)?
+        let form_roots = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, rr.forms[0])
+        let ev_res = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], mut reloaded_set, host_dispatch)
+        jolt.vm.heap.pop_roots(mut vm.heap, form_roots)
+        last_v = ev_res?
     }
     .Ok(last_v)
 }
@@ -1501,10 +1505,21 @@ priv fn eval_top_level_form(
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, form_in)
 
     // 1. Direct loader directives (ns, require, use, alias, in-ns, load-file, load-string, requiring-resolve).
-    if try_eval_loader_directive(mut loader, mut vm, mut st, form_in, mut reloaded_set, host_dispatch)? is .Some(v) {
-        return .Ok(v)
+    let dir1 = try_eval_loader_directive(mut loader, mut vm, mut st, form_in, mut reloaded_set, host_dispatch)
+    match move dir1 {
+        .Ok(.Some(v)) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(v)
+        }
+        .Ok(.None) => ()
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(mk_diag(d.message, d.file, d.line, d.col))
+        }
     }
 
     // 2. Top-level `(do ...)` before macroexpand.
@@ -1513,30 +1528,61 @@ priv fn eval_top_level_form(
         if !items.is_empty() && is_bare_sym(vm.heap, items[0], "do") {
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
-                last_v = eval_top_level_form(mut loader, mut vm, mut st, items[i], mut reloaded_set, host_dispatch)?
+                match eval_top_level_form(mut loader, mut vm, mut st, items[i], mut reloaded_set, host_dispatch) {
+                    .Ok(v) => last_v = v
+                    .Err(d) => {
+                        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                        return .Err(d)
+                    }
+                }
             }
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             return .Ok(last_v)
         }
     }
 
-    // 3. Macroexpand in current namespace.
+    // 3. Macroexpand in current namespace (inhibit auto-GC around AST expansion).
     let exp_ctx = jolt.comp.expander.ExpandCtx.new(st.cur_ns)
-    let form = match jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_in, host_dispatch) {
+    vm.gc_inhibit += 1u32
+    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_in, host_dispatch)
+    vm.gc_inhibit -= 1u32
+    let form = match exp_res {
         .Ok(f) => f
-        .Err(msg) => return .Err(mk_diag_from_form(vm.heap, form_in, st.file, msg))
+        .Err(msg) => {
+            let d = mk_diag_from_form(vm.heap, form_in, st.file, msg)
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(d)
+        }
     }
+    jolt.vm.heap.push_root(mut vm.heap, form)
 
     // 4. Macro output may be `(do ...)` or emit a loader directive.
-    if try_eval_loader_directive(mut loader, mut vm, mut st, form, mut reloaded_set, host_dispatch)? is .Some(v) {
-        return .Ok(v)
+    let dir2 = try_eval_loader_directive(mut loader, mut vm, mut st, form, mut reloaded_set, host_dispatch)
+    match move dir2 {
+        .Ok(.Some(v)) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(v)
+        }
+        .Ok(.None) => ()
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(mk_diag(d.message, d.file, d.line, d.col))
+        }
     }
     if jolt.comp.form.is_list(vm.heap, form) {
         let items = jolt.comp.form.seq_items(vm.heap, form)
         if !items.is_empty() && is_bare_sym(vm.heap, items[0], "do") {
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
-                last_v = eval_top_level_form(mut loader, mut vm, mut st, items[i], mut reloaded_set, host_dispatch)?
+                match eval_top_level_form(mut loader, mut vm, mut st, items[i], mut reloaded_set, host_dispatch) {
+                    .Ok(v) => last_v = v
+                    .Err(d) => {
+                        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                        return .Err(d)
+                    }
+                }
             }
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             return .Ok(last_v)
         }
     }
@@ -1548,6 +1594,7 @@ priv fn eval_top_level_form(
         .Err(d) => {
             loader.stats.compile_ms += t_comp.elapsed_ms()
             let err_file = if d.file.is_empty() { st.file.clone() } else { d.file.clone() }
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             return .Err(mk_diag(d.message, err_file, d.line, d.col))
         }
     }
@@ -1558,10 +1605,12 @@ priv fn eval_top_level_form(
     let t_init = std.time.Timer.start()
     let exec_res = exec_proto_with_host(mut vm, pid, host_dispatch)
     loader.stats.init_ms += t_init.elapsed_ms()
-    match exec_res {
+    let out = match exec_res {
         .Ok(v) => .Ok(v)
         .Err(exc) => .Err(mk_diag_from_form(vm.heap, form, st.file, jolt.vm.eval.throwable_message(vm.heap, exc)))
     }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    out
 }
 
 // ============================================================================
@@ -1613,7 +1662,11 @@ priv fn compile_and_exec_tree(
         if rr.forms.is_empty() {
             continue
         }
-        let _ = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], mut reloaded_set, host_dispatch)?
+        let form_roots = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, rr.forms[0])
+        let ev_res = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], mut reloaded_set, host_dispatch)
+        jolt.vm.heap.pop_roots(mut vm.heap, form_roots)
+        let _ = ev_res?
     }
 
     loader.stats.ns_count += 1
@@ -1984,7 +2037,11 @@ pub fn load_file_with(
         if rr.forms.is_empty() {
             continue
         }
-        last_v = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], mut reloaded, host_dispatch)?
+        let form_roots = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, rr.forms[0])
+        let ev_res = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], mut reloaded, host_dispatch)
+        jolt.vm.heap.pop_roots(mut vm.heap, form_roots)
+        last_v = ev_res?
     }
     loader.stats.ns_count += 1
     loader.stats.form_count += st.forms_evaled
