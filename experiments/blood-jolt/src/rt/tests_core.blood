@@ -1554,3 +1554,243 @@ test "jolt_phase4a_collection_builders_fast_paths" {
     assert jolt.vm.ops.set_contains(heap, st, fx(2))
     assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, st), meta)
 }
+
+priv fn run_c3_op_helper(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mode: u64,
+    op_vid: u32,
+    f_val: jolt.vm.value.JVal,
+    coll: jolt.vm.value.JVal,
+    k_atom: jolt.vm.value.JVal,
+    res_atom: jolt.vm.value.JVal,
+    swap_vid: u32,
+    conj_vid: u32,
+    v1: jolt.vm.value.JVal,
+    v2: jolt.vm.value.JVal
+) -> Vec<jolt.vm.value.JVal> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let empty_v = vm.heap.empty_vec_val
+    let _ = core(mut vm, mut rt, "reset!", [k_atom, nil_v])
+    let _ = core(mut vm, mut rt, "reset!", [res_atom, empty_v])
+    let pb = jolt.rt.seq_transduce.ProtoBuilder.new("p5b-drv", "test", 10u16)
+    pb.add_arity(0u16, false)
+    if mode == 0 || mode == 1 {
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, op_vid.to_u16())
+        pb.emit_load_const(2u8, f_val)
+        pb.emit_load_const(3u8, coll)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 2u8)
+    } else {
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, op_vid.to_u16())
+        pb.emit_load_const(2u8, f_val)
+        pb.emit_load_const(3u8, empty_v)
+        pb.emit_load_const(4u8, coll)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 3u8)
+    }
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, swap_vid.to_u16())
+    pb.emit_load_const(2u8, res_atom)
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, conj_vid.to_u16())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 1u8, 3u8)
+    pb.emit_load_const(1u8, res_atom)
+    pb.emit_abc(jolt.vm.bytecode.OP_DEREF, 1u8, 1u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_COUNT, 1u8, 1u8, 0u8)
+    pb.emit_load_fixnum(2u8, 1i16)
+    pb.emit_abc(jolt.vm.bytecode.OP_EQ, 3u8, 1u8, 2u8)
+    let j1 = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
+    pb.emit_load_const(4u8, k_atom)
+    pb.emit_abc(jolt.vm.bytecode.OP_DEREF, 4u8, 4u8, 0u8)
+    pb.emit_load_const(5u8, v1)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 4u8, 1u8)
+    pb.patch_jump(j1, pb.pc())
+    pb.emit_load_fixnum(2u8, 2i16)
+    pb.emit_abc(jolt.vm.bytecode.OP_EQ, 3u8, 1u8, 2u8)
+    let j2 = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
+    pb.emit_load_const(4u8, k_atom)
+    pb.emit_abc(jolt.vm.bytecode.OP_DEREF, 4u8, 4u8, 0u8)
+    pb.emit_load_const(5u8, v2)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 4u8, 1u8)
+    pb.patch_jump(j2, pb.pc())
+    pb.emit_load_const(0u8, res_atom)
+    pb.emit_abc(jolt.vm.bytecode.OP_DEREF, 0u8, 0u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let pid = pb.finish(mut vm)
+    let got = match jolt.rt.core_natives.exec_proto_with_host(mut vm, mut rt, pid, []) {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = jolt.vm.eval.throwable_message(vm.heap, e)
+            assert false
+            empty_v
+        }
+    }
+    jolt.rt.seq_transduce.seq_items_pure(vm.heap, got)
+}
+
+test "jolt_phase5b_seq_transduce_c3_and_into_edge_cases" {
+    let (vm, rt) = boot_vm()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let empty_v = vm.heap.empty_vec_val
+
+    // 1. (into nil ...) edge cases
+    assert core(mut vm, mut rt, "into", [nil_v, nil_v]).is_nil()
+    assert core(mut vm, mut rt, "into", [nil_v, empty_v]).is_nil()
+    let into_nil_vec = core(mut vm, mut rt, "into", [nil_v, vec_of(mut vm, [fx(1), fx(2)])])
+    expect_eq_vec_i64(mut vm, mut rt, into_nil_vec, [2, 1])
+
+    // 2. (into [] (range 5)), (vec (range 4)), (frequencies ...), (group-by ...)
+    let r5 = core(mut vm, mut rt, "range", [fx(5)])
+    let into_r5 = core(mut vm, mut rt, "into", [empty_v, r5])
+    expect_eq_vec_i64(mut vm, mut rt, into_r5, [0, 1, 2, 3, 4])
+    let r4 = core(mut vm, mut rt, "range", [fx(4)])
+    let vec_r4 = core(mut vm, mut rt, "vec", [r4])
+    expect_eq_vec_i64(mut vm, mut rt, vec_r4, [0, 1, 2, 3])
+    let freq = core(mut vm, mut rt, "frequencies", [vec_of(mut vm, [fx(1), fx(2), fx(1), fx(3), fx(1)])])
+    expect_i64(vm, jolt.vm.ops.map_get(vm.heap, freq, fx(1), nil_v), 3)
+    expect_i64(vm, jolt.vm.ops.map_get(vm.heap, freq, fx(2), nil_v), 1)
+    expect_i64(vm, jolt.vm.ops.map_get(vm.heap, freq, fx(3), nil_v), 1)
+    let even_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "even?") ?? 0u32
+    let even_fn = vm.env.vars[even_vid.to_u64()].root
+    let grp = core(mut vm, mut rt, "group-by", [even_fn, r4])
+    expect_eq_vec_i64(mut vm, mut rt, jolt.vm.ops.map_get(vm.heap, grp, jolt.vm.value.JVal.bool_val(true), nil_v), [0, 2])
+    expect_eq_vec_i64(mut vm, mut rt, jolt.vm.ops.map_get(vm.heap, grp, jolt.vm.value.JVal.bool_val(false), nil_v), [1, 3])
+
+    // 3. Lazy-seq realization inside reduce, into, mapv, filterv
+    let inc_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "inc") ?? 0u32
+    let inc_fn = vm.env.vars[inc_vid.to_u64()].root
+    let plus_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "+") ?? 0u32
+    let plus_fn = vm.env.vars[plus_vid.to_u64()].root
+    let lazy_inc = core(mut vm, mut rt, "map", [inc_fn, r4])
+    expect_i64(vm, core(mut vm, mut rt, "reduce", [plus_fn, fx(0), lazy_inc]), 10)
+    let into_lazy = core(mut vm, mut rt, "into", [empty_v, lazy_inc])
+    expect_eq_vec_i64(mut vm, mut rt, into_lazy, [1, 2, 3, 4])
+    let mapv_lazy = core(mut vm, mut rt, "mapv", [inc_fn, lazy_inc])
+    expect_eq_vec_i64(mut vm, mut rt, mapv_lazy, [2, 3, 4, 5])
+    let filterv_lazy = core(mut vm, mut rt, "filterv", [even_fn, lazy_inc])
+    expect_eq_vec_i64(mut vm, mut rt, filterv_lazy, [2, 4])
+
+    // 4. Multi-shot call/cc immutability on reduce, mapv, filterv over Vector and Range
+    let k_atom = core(mut vm, mut rt, "atom", [nil_v])
+    let res_atom = core(mut vm, mut rt, "atom", [empty_v])
+    let callcc = call_ok(mut vm, mut rt, "jolt.scheme", "proc", [sv(mut vm, "call/cc")])
+    let reset_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "reset!") ?? 0u32
+    let swap_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "swap!") ?? 0u32
+    let conj_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "conj") ?? 0u32
+    let reduce_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "reduce") ?? 0u32
+    let mapv_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "mapv") ?? 0u32
+    let filterv_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "filterv") ?? 0u32
+
+    let pb_cap = jolt.rt.seq_transduce.ProtoBuilder.new("p5b-cap", "test", 6u16)
+    pb_cap.add_arity(1u16, false)
+    pb_cap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, reset_vid.to_u16())
+    pb_cap.emit_load_const(2u8, k_atom)
+    pb_cap.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_cap.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 1u8, 2u8)
+    pb_cap.emit_load_fixnum(0u8, 12i16)
+    pb_cap.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let cap_fn = jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_cap.finish(mut vm))
+
+    let pb_f = jolt.rt.seq_transduce.ProtoBuilder.new("p5b-f", "test", 6u16)
+    pb_f.add_arity(1u16, false)
+    pb_f.emit_load_fixnum(1u8, 2i16)
+    pb_f.emit_abc(jolt.vm.bytecode.OP_EQ, 2u8, 0u8, 1u8)
+    let j_not2 = pb_f.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8)
+    pb_f.emit_load_const(1u8, callcc)
+    pb_f.emit_load_const(2u8, cap_fn)
+    pb_f.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    pb_f.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_f.patch_jump(j_not2, pb_f.pc())
+    pb_f.emit_load_fixnum(1u8, 10i16)
+    pb_f.emit_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 1u8)
+    pb_f.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let f_map = jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_f.finish(mut vm))
+
+    let pb_cap_t = jolt.rt.seq_transduce.ProtoBuilder.new("p5b-cap-t", "test", 6u16)
+    pb_cap_t.add_arity(1u16, false)
+    pb_cap_t.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, reset_vid.to_u16())
+    pb_cap_t.emit_load_const(2u8, k_atom)
+    pb_cap_t.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_cap_t.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 1u8, 2u8)
+    pb_cap_t.emit_load_const(0u8, jolt.vm.value.JVal.bool_val(true))
+    pb_cap_t.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let cap_t = jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_cap_t.finish(mut vm))
+
+    let pb_pred = jolt.rt.seq_transduce.ProtoBuilder.new("p5b-pred", "test", 6u16)
+    pb_pred.add_arity(1u16, false)
+    pb_pred.emit_load_fixnum(1u8, 2i16)
+    pb_pred.emit_abc(jolt.vm.bytecode.OP_EQ, 2u8, 0u8, 1u8)
+    let j_np = pb_pred.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8)
+    pb_pred.emit_load_const(1u8, callcc)
+    pb_pred.emit_load_const(2u8, cap_t)
+    pb_pred.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
+    pb_pred.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    pb_pred.patch_jump(j_np, pb_pred.pc())
+    pb_pred.emit_load_const(0u8, jolt.vm.value.JVal.bool_val(true))
+    pb_pred.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let f_pred = jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_pred.finish(mut vm))
+
+    let pb_rf = jolt.rt.seq_transduce.ProtoBuilder.new("p5b-rf", "test", 6u16)
+    pb_rf.add_arity(2u16, false) // r0 = acc, r1 = x
+    pb_rf.emit_load_fixnum(2u8, 2i16)
+    pb_rf.emit_abc(jolt.vm.bytecode.OP_EQ, 3u8, 1u8, 2u8)
+    let j_nr = pb_rf.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
+    pb_rf.emit_load_const(2u8, callcc)
+    pb_rf.emit_load_const(3u8, cap_fn)
+    pb_rf.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8)
+    pb_rf.patch_jump(j_nr, pb_rf.pc())
+    pb_rf.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, conj_vid.to_u16())
+    pb_rf.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_rf.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_rf.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 2u8, 2u8)
+    pb_rf.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let f_red = jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_rf.finish(mut vm))
+
+    let vec_in = vec_of(mut vm, [fx(1), fx(2), fx(3)])
+    let rng_in = core(mut vm, mut rt, "range", [fx(1), fx(4)])
+
+    // Root values held across multi-shot GC runs in host_roots.
+    let root_mark = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, k_atom)
+    jolt.vm.heap.push_root(mut vm.heap, res_atom)
+    jolt.vm.heap.push_root(mut vm.heap, callcc)
+    jolt.vm.heap.push_root(mut vm.heap, cap_fn)
+    jolt.vm.heap.push_root(mut vm.heap, f_map)
+    jolt.vm.heap.push_root(mut vm.heap, cap_t)
+    jolt.vm.heap.push_root(mut vm.heap, f_pred)
+    jolt.vm.heap.push_root(mut vm.heap, f_red)
+    jolt.vm.heap.push_root(mut vm.heap, vec_in)
+    jolt.vm.heap.push_root(mut vm.heap, rng_in)
+
+    // mapv over Range
+    let mr = run_c3_op_helper(mut vm, mut rt, 0, mapv_vid, f_map, rng_in, k_atom, res_atom, swap_vid, conj_vid, fx(200), fx(999))
+    assert mr.len() == 3
+    expect_eq_vec_i64(mut vm, mut rt, mr[0], [11, 12, 13])
+    expect_eq_vec_i64(mut vm, mut rt, mr[1], [11, 200, 13])
+    expect_eq_vec_i64(mut vm, mut rt, mr[2], [11, 999, 13])
+
+    // filterv over Vector and Range
+    let fv = run_c3_op_helper(mut vm, mut rt, 1, filterv_vid, f_pred, vec_in, k_atom, res_atom, swap_vid, conj_vid, jolt.vm.value.JVal.bool_val(false), jolt.vm.value.JVal.bool_val(true))
+    assert fv.len() == 3
+    expect_eq_vec_i64(mut vm, mut rt, fv[0], [1, 2, 3])
+    expect_eq_vec_i64(mut vm, mut rt, fv[1], [1, 3])
+    expect_eq_vec_i64(mut vm, mut rt, fv[2], [1, 2, 3])
+
+    let fr = run_c3_op_helper(mut vm, mut rt, 1, filterv_vid, f_pred, rng_in, k_atom, res_atom, swap_vid, conj_vid, jolt.vm.value.JVal.bool_val(false), jolt.vm.value.JVal.bool_val(true))
+    assert fr.len() == 3
+    expect_eq_vec_i64(mut vm, mut rt, fr[0], [1, 2, 3])
+    expect_eq_vec_i64(mut vm, mut rt, fr[1], [1, 3])
+    expect_eq_vec_i64(mut vm, mut rt, fr[2], [1, 2, 3])
+
+    // reduce over Vector and Range
+    let rv = run_c3_op_helper(mut vm, mut rt, 2, reduce_vid, f_red, vec_in, k_atom, res_atom, swap_vid, conj_vid, fx(200), fx(999))
+    assert rv.len() == 3
+    expect_eq_vec_i64(mut vm, mut rt, rv[0], [1, 12, 3])
+    expect_eq_vec_i64(mut vm, mut rt, rv[1], [1, 200, 3])
+    expect_eq_vec_i64(mut vm, mut rt, rv[2], [1, 999, 3])
+
+    let rr = run_c3_op_helper(mut vm, mut rt, 2, reduce_vid, f_red, rng_in, k_atom, res_atom, swap_vid, conj_vid, fx(200), fx(999))
+    assert rr.len() == 3
+    expect_eq_vec_i64(mut vm, mut rt, rr[0], [1, 12, 3])
+    expect_eq_vec_i64(mut vm, mut rt, rr[1], [1, 200, 3])
+    expect_eq_vec_i64(mut vm, mut rt, rr[2], [1, 999, 3])
+    jolt.vm.heap.pop_roots(mut vm.heap, root_mark)
+}

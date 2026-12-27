@@ -35,12 +35,12 @@ pub struct GcState {
 
 pub fn GcState.new() -> GcState {
     GcState {
-        obj_worklist: []
-        vec_node_worklist: []
-        hamt_node_worklist: []
-        pending_vals: []
-        pending_vec_nodes: []
-        pending_hamt_nodes: []
+        obj_worklist: Vec.with_capacity(1024)
+        vec_node_worklist: Vec.with_capacity(256)
+        hamt_node_worklist: Vec.with_capacity(256)
+        pending_vals: Vec.with_capacity(64)
+        pending_vec_nodes: Vec.with_capacity(32)
+        pending_hamt_nodes: Vec.with_capacity(32)
     }
 }
 

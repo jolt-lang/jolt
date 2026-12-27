@@ -494,6 +494,12 @@ pub fn call_with_host(
         if hid >= jolt.vm.fiber.HFN_USER_BASE {
             return dispatch_host(mut vm, mut rt, hid, args)
         }
+        if hid >= jolt.vm.eval.HFN_FAST_BASE {
+            if jolt.vm.eval.try_call_pure_builtin(mut vm, hid, args) is .Some(res) {
+                return move res
+            }
+            return dispatch_host(mut vm, mut rt, hid, args)
+        }
     }
     if callee.is_keyword() {
         if args.len() == 1 { return .Ok(jolt.vm.ops.coll_get(vm.heap, args[0], callee, nil_v)) }
