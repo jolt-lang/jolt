@@ -521,6 +521,36 @@ priv struct MacroLookup {
     from_core: bool
 }
 
+priv fn resolve_cur_ns_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, cur_ns_id: u32) -> Option<u32> {
+    if cur_ns_id != jolt.vm.value.NO_ID
+        && cur_ns_id.to_u64() < env.namespaces.len()
+        && env.namespaces[cur_ns_id.to_u64()].name == cur_ns
+    {
+        .Some(cur_ns_id)
+    } else {
+        jolt.vm.var_ns.find_ns(env, cur_ns)
+    }
+}
+
+priv fn is_core_excluded_in_cur_ns(
+    env: jolt.vm.var_ns.VmEnv,
+    cur_ns: str,
+    cur_ns_id: u32,
+    sym_name: str
+) -> bool {
+    if resolve_cur_ns_id(env, cur_ns, cur_ns_id) is .Some(cnid) {
+        if cnid == env.core_ns_id {
+            return false
+        }
+        let ns_obj = env.namespaces[cnid.to_u64()]
+        if ns_obj.mappings.contains(sym_name) || ns_obj.refers.contains(sym_name) {
+            return false
+        }
+        return ns_obj.exclusions.contains(sym_name)
+    }
+    false
+}
+
 priv fn lookup_var_for_macro_q(
     env: jolt.vm.var_ns.VmEnv,
     cur_ns: str,
@@ -536,11 +566,7 @@ priv fn lookup_var_for_macro_q(
         from_current_ns: false
         from_core: false
     }
-    let cnid_opt: Option<u32> = if cur_ns_id != jolt.vm.value.NO_ID && cur_ns_id.to_u64() < env.namespaces.len() {
-        .Some(cur_ns_id)
-    } else {
-        jolt.vm.var_ns.find_ns(env, cur_ns)
-    }
+    let cnid_opt = resolve_cur_ns_id(env, cur_ns, cur_ns_id)
     let target_id_opt: Option<u32> = if cnid_opt is .Some(cnid) {
         if env.namespaces[cnid.to_u64()].aliases.get_view(ns_raw) is .Some(aliased_id) {
             .Some(aliased_id.to_owned())
@@ -583,11 +609,7 @@ priv fn lookup_var_for_macro_unq(
         from_current_ns: false
         from_core: false
     }
-    let cnid_opt: Option<u32> = if cur_ns_id != jolt.vm.value.NO_ID && cur_ns_id.to_u64() < env.namespaces.len() {
-        .Some(cur_ns_id)
-    } else {
-        jolt.vm.var_ns.find_ns(env, cur_ns)
-    }
+    let cnid_opt = resolve_cur_ns_id(env, cur_ns, cur_ns_id)
     if cnid_opt is .Some(cnid) {
         let ns_obj = env.namespaces[cnid.to_u64()]
         if ns_obj.mappings.get_view(sym_name) is .Some(vid_v) {
@@ -613,6 +635,9 @@ priv fn lookup_var_for_macro_unq(
                 from_current_ns: false
                 from_core: vc.ns_name == "clojure.core"
             }
+        }
+        if cnid != env.core_ns_id && ns_obj.exclusions.contains(sym_name) {
+            return miss
         }
     }
     let core_u = env.core_ns_id.to_u64()
@@ -669,7 +694,7 @@ priv fn check_macro_fast_exit(
     }
     let delay_core_builtin = lookup.from_core && !lookup.from_current_ns && entry.name == "delay"
         && env.vars[lookup.var_id.to_u64()].root_version <= 2u64
-    if lookup.found_var && !lookup.is_macro && lookup.is_bound && (lookup.from_current_ns || lookup.from_core) && !delay_core_builtin {
+    if lookup.found_var && !lookup.is_macro && lookup.is_bound && !delay_core_builtin {
         return (true, lookup)
     }
     (false, lookup)
@@ -1908,29 +1933,49 @@ priv fn expand_interop_sugar(
 
 priv fn invoke_macro_with(
     mut vm: jolt.vm.eval.Vm,
+    cur_ns_id: u32,
     macro_fn: jolt.vm.value.JVal,
     args: [jolt.vm.value.JVal],
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let nsu = cur_ns_id.to_u64()
+    if nsu < vm.env.namespaces.len() && vm.env.namespaces[nsu].name_val.is_nil() {
+        let ns_name = vm.env.namespaces[nsu].name.clone()
+        vm.env.namespaces[nsu].name_val = jolt.vm.heap.alloc_string(mut vm.heap, ns_name)
+    }
+
     let saved_queue = std.mem.take(mut vm.ready_queue)
     let saved_head = vm.ready_head
     let saved_cur = vm.cur_fiber_slot
     vm.ready_head = 0
+    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+
+    let has_suspended = saved_cur != jolt.vm.value.NO_ID || saved_head < saved_queue.len()
+    if has_suspended {
+        let suspended_slots: Vec<u32> = []
+        if saved_cur != jolt.vm.value.NO_ID {
+            suspended_slots.push(saved_cur)
+        }
+        for i in saved_head..saved_queue.len() {
+            suspended_slots.push(saved_queue[i])
+        }
+        vm.saved_ready_queues.push(move suspended_slots)
+    }
 
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, macro_fn)
     for i in 0..args.len() {
         jolt.vm.heap.push_root(mut vm.heap, args[i])
     }
-    let (slot, _fid, _h) = jolt.vm.fiber.alloc_fiber_slot(
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
         mut vm,
-        vm.env.user_ns_id,
+        cur_ns_id,
         jolt.vm.value.NO_ID,
         0u32,
         1u64,
         true
     )
-    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
 
     let argc = args.len().to_u16()
     let max_r = (args.len() + 2).to_u16()
@@ -1987,17 +2032,25 @@ priv fn invoke_macro_with(
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
     jolt.vm.eval.run_scheduler_with(mut vm, host_dispatch)
 
+    if has_suspended {
+        let sq_len = vm.saved_ready_queues.len()
+        if sq_len > 0 {
+            vm.saved_ready_queues.truncate(sq_len - 1)
+        }
+    }
     vm.ready_queue = move saved_queue
     vm.ready_head = saved_head
     vm.cur_fiber_slot = saved_cur
     if saved_cur != jolt.vm.value.NO_ID && saved_cur.to_u64() < vm.fibers.len() && vm.fibers[saved_cur.to_u64()].alive {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
-    match vm.fibers[su].state {
+    let out = match vm.fibers[su].state {
         .Done => .Ok(vm.fibers[su].result)
         .Dead => .Err(vm.fibers[su].error)
         _ => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "macro did not terminate", jolt.vm.value.JVal.nil()))
     }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    out
 }
 
 // ============================================================================
@@ -2015,8 +2068,8 @@ priv fn noop_host(
 
 priv fn force_lazy_node(
     mut vm: jolt.vm.eval.Vm,
+    cur_ns_id: u32,
     v: jolt.vm.value.JVal,
-    use_host: bool,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<jolt.vm.value.JVal, str> {
     let cur = v
@@ -2033,11 +2086,7 @@ priv fn force_lazy_node(
                 steps += 1u32
                 continue
             }
-            let res = if use_host {
-                invoke_macro_with(mut vm, thunk, [], host_dispatch)
-            } else {
-                jolt.vm.eval.call_value(mut vm, thunk, [])
-            }
+            let res = invoke_macro_with(mut vm, cur_ns_id, thunk, [], host_dispatch)
             match res {
                 .Ok(next_v) => {
                     vm.heap.objs[u].obj = .LazySeq { thunk: nil_v, seq_val: next_v, realized: true, meta }
@@ -2058,15 +2107,15 @@ priv fn force_lazy_node(
 
 priv fn realize_macro_form(
     mut vm: jolt.vm.eval.Vm,
+    cur_ns_id: u32,
     form: jolt.vm.value.JVal,
-    use_host: bool,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>,
     depth: u32
 ) -> Result<jolt.vm.value.JVal, str> {
     if depth >= 128u32 || !form.is_obj() {
         return .Ok(form)
     }
-    let cur = force_lazy_node(mut vm, form, use_host, host_dispatch)?
+    let cur = force_lazy_node(mut vm, cur_ns_id, form, host_dispatch)?
     if !cur.is_obj() {
         return .Ok(cur)
     }
@@ -2081,7 +2130,7 @@ priv fn realize_macro_form(
             let spine = cur
             let count: u64 = 0
             while spine.is_obj() && count < 65536u64 {
-                let next_s = force_lazy_node(mut vm, spine, use_host, host_dispatch)?
+                let next_s = force_lazy_node(mut vm, cur_ns_id, spine, host_dispatch)?
                 if next_s.word != spine.word {
                     needs_rebuild = true
                 }
@@ -2114,7 +2163,7 @@ priv fn realize_macro_form(
             let out_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(raw_items.len())
             for i in 0..raw_items.len() {
                 let orig = raw_items[i]
-                let realized = realize_macro_form(mut vm, orig, use_host, host_dispatch, depth + 1u32)?
+                let realized = realize_macro_form(mut vm, cur_ns_id, orig, host_dispatch, depth + 1u32)?
                 if realized.word != orig.word {
                     needs_rebuild = true
                 }
@@ -2135,7 +2184,7 @@ priv fn realize_macro_form(
             let out_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n.to_u64())
             for i in 0..n {
                 if jolt.vm.ops.vec_nth(vm.heap, cur, i) is .Ok(el) {
-                    let realized = realize_macro_form(mut vm, el, use_host, host_dispatch, depth + 1u32)?
+                    let realized = realize_macro_form(mut vm, cur_ns_id, el, host_dispatch, depth + 1u32)?
                     if realized.word != el.word {
                         changed = true
                     }
@@ -2156,8 +2205,8 @@ priv fn realize_macro_form(
             let changed = false
             let out_pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(entries.len())
             for pair in entries {
-                let rk = realize_macro_form(mut vm, pair.0, use_host, host_dispatch, depth + 1u32)?
-                let rv = realize_macro_form(mut vm, pair.1, use_host, host_dispatch, depth + 1u32)?
+                let rk = realize_macro_form(mut vm, cur_ns_id, pair.0, host_dispatch, depth + 1u32)?
+                let rv = realize_macro_form(mut vm, cur_ns_id, pair.1, host_dispatch, depth + 1u32)?
                 if rk.word != pair.0.word || rv.word != pair.1.word {
                     changed = true
                 }
@@ -2180,7 +2229,6 @@ priv fn macroexpand_1_inner(
     mut vm: jolt.vm.eval.Vm,
     mut ctx: ExpandCtx,
     form: jolt.vm.value.JVal,
-    use_host: bool,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<(jolt.vm.value.JVal, bool), str> {
     let .Some(head) = jolt.comp.form.list_first_head(vm.heap, form) else {
@@ -2203,6 +2251,8 @@ priv fn macroexpand_1_inner(
     let args = items[1..items.len()]
     // 3. Bound macro Var -> invoke closure with (&form, &env, args...).
     if lookup.found_var && lookup.is_macro && lookup.is_bound {
+        let cur_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, ctx.current_ns)
+        ctx.cur_ns_id = cur_ns_id
         let macro_fn = vm.env.vars[lookup.var_id.to_u64()].root
         let env_map = build_env_map(mut vm.heap, ctx)
         let call_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() + 2)
@@ -2211,14 +2261,10 @@ priv fn macroexpand_1_inner(
         for i in 0..args.len() {
             call_args.push(args[i])
         }
-        let res = if use_host {
-            invoke_macro_with(mut vm, macro_fn, call_args, host_dispatch)
-        } else {
-            jolt.vm.eval.call_value(mut vm, macro_fn, call_args)
-        }
+        let res = invoke_macro_with(mut vm, cur_ns_id, macro_fn, call_args, host_dispatch)
         return match res {
             .Ok(expanded) => {
-                let materialized = realize_macro_form(mut vm, expanded, use_host, host_dispatch, 0u32)?
+                let materialized = realize_macro_form(mut vm, cur_ns_id, expanded, host_dispatch, 0u32)?
                 .Ok((materialized, true))
             }
             .Err(exc) => {
@@ -2233,8 +2279,14 @@ priv fn macroexpand_1_inner(
             return .Ok((sugar, true))
         }
     }
-    // 6. Pure-Blood fast-path for unmodified clojure.core macros.
-    if sym_ns.is_none() || (sym_ns is .Some(ns) && ns == "clojure.core") {
+    // 6. Pure-Blood fast-path for unmodified clojure.core macros (suppressed when excluded for bare symbols).
+    let core_fast_allowed = if sym_ns.is_none() {
+        (!lookup.found_var || lookup.from_core)
+            && !is_core_excluded_in_cur_ns(vm.env, ctx.current_ns, ctx.cur_ns_id, sym_name)
+    } else {
+        sym_ns is .Some(ns) && ns == "clojure.core" && (!lookup.found_var || lookup.from_core)
+    }
+    if core_fast_allowed {
         if expand_core_fast_path(mut vm, mut ctx, sym_name, args)? is .Some(expanded) {
             return .Ok((expanded, true))
         }
@@ -2247,7 +2299,7 @@ pub fn macroexpand_1(
     mut ctx: ExpandCtx,
     form: jolt.vm.value.JVal
 ) -> Result<(jolt.vm.value.JVal, bool), str> {
-    macroexpand_1_inner(mut vm, mut ctx, form, false, noop_host)
+    macroexpand_1_inner(mut vm, mut ctx, form, noop_host)
 }
 
 pub fn macroexpand_1_with(
@@ -2256,7 +2308,7 @@ pub fn macroexpand_1_with(
     form: jolt.vm.value.JVal,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<(jolt.vm.value.JVal, bool), str> {
-    macroexpand_1_inner(mut vm, mut ctx, form, true, host_dispatch)
+    macroexpand_1_inner(mut vm, mut ctx, form, host_dispatch)
 }
 
 pub fn macroexpand(

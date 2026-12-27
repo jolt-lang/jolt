@@ -2107,28 +2107,31 @@ priv fn is_cached_integer(const_objs: [CachedConstObj], limit: u64, v: jolt.vm.v
     const_objs[idx] is .Long64(_) | .BigInt { .. }
 }
 
-priv fn is_cached_integer_zero(const_objs: [CachedConstObj], limit: u64, v: jolt.vm.value.JVal) -> bool {
+priv fn cached_int_to_bigint(
+    const_objs: [CachedConstObj],
+    limit: u64,
+    v: jolt.vm.value.JVal
+) -> Option<bbp.vm.integer.BigInt> {
     if v.is_fixnum() {
-        return v.as_fixnum() == 0
+        return .Some(jolt.vm.ops.bigint_from_i64(v.as_fixnum()))
     }
     if !v.is_obj() {
-        return false
+        return .None
     }
     let idx = v.as_obj_id().to_u64()
     if idx >= limit {
-        return false
+        return .None
     }
     match const_objs[idx] {
-        .Long64(n) => n == 0
-        .BigInt { limbs, .. } => {
+        .Long64(n) => .Some(jolt.vm.ops.bigint_from_i64(n))
+        .BigInt { negative, limbs } => {
+            let d: Vec<u16> = Vec.with_capacity(limbs.len())
             for limb in limbs {
-                if limb != 0u16 {
-                    return false
-                }
+                d.push(limb)
             }
-            true
+            .Some(bbp.vm.integer.BigInt { negative, d: move d })
         }
-        _ => false
+        _ => .None
     }
 }
 
@@ -2229,14 +2232,24 @@ priv fn validate_cached_entry_parts(
             .Ratio { num, den } => {
                 validate_local_jval(num, b, "Ratio.num")?
                 validate_local_jval(den, b, "Ratio.den")?
-                if !is_cached_integer(const_objs, i, num) {
+                let .Some(num_bi) = cached_int_to_bigint(const_objs, i, num) else {
                     return .Err("JBC1 Ratio.num must be an integer")
                 }
-                if !is_cached_integer(const_objs, i, den) {
+                let .Some(den_bi) = cached_int_to_bigint(const_objs, i, den) else {
                     return .Err("JBC1 Ratio.den must be an integer")
                 }
-                if is_cached_integer_zero(const_objs, i, den) {
-                    return .Err("JBC1 Ratio.den must be non-zero")
+                if num_bi.d.is_empty() {
+                    return .Err("JBC1 Ratio.num must be non-zero")
+                }
+                if den_bi.d.is_empty() || den_bi.negative {
+                    return .Err("JBC1 Ratio.den must be strictly positive")
+                }
+                if den_bi.d.len() == 1 && den_bi.d[0] == 1u16 {
+                    return .Err("JBC1 Ratio.den must be > 1 (non-integer)")
+                }
+                let g = jolt.vm.ops.bigint_gcd(num_bi, den_bi)
+                if g.negative || g.d.len() != 1 || g.d[0] != 1u16 {
+                    return .Err("JBC1 Ratio must be reduced (gcd(|num|, den) == 1)")
                 }
             }
             .BigDecimal { unscaled, .. } => {
@@ -2818,8 +2831,34 @@ pub struct EnvInstallTx {
     pub orig_get_var_ic_len: u64
     pub orig_call_direct_ic_len: u64
     pub orig_get_keyword_ic_len: u64
+    pub orig_host_fns_len: u64
+    pub orig_keywords_len: u64
+    pub orig_sym_spellings_len: u64
+    pub orig_strings_len: u64
+    pub orig_strings_live: u64
+    pub orig_strings_free_ids: Vec<u32>
+    pub orig_objs_len: u64
+    pub orig_live_objs: u64
+    pub orig_free_objs: Vec<u32>
+    pub orig_vec_nodes_len: u64
+    pub orig_live_vec_nodes: u64
+    pub orig_free_vec_nodes: Vec<u32>
+    pub orig_hamt_nodes_len: u64
+    pub orig_live_hamt_nodes: u64
+    pub orig_free_hamt_nodes: Vec<u32>
+    pub orig_total_allocs: u64
+    pub orig_next_edit_id: u64
+    pub orig_host_roots_len: u64
     pub ns_snaps: Vec<NsSnapshot>
     pub var_snaps: Vec<VarSnapshot>
+}
+
+priv fn clone_u32_vec(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    move out
 }
 
 priv fn clone_str_u32_map(m: Map<str, u32>) -> Map<str, u32> {
@@ -2916,6 +2955,14 @@ pub fn begin_install_tx(vm: jolt.vm.eval.Vm, entry: CachedNsEntry) -> EnvInstall
     for i in 0..entry.def_vars.len() {
         maybe_snapshot_ns(vm.env, entry.def_vars[i].ns_name, mut seen_ns, mut ns_snaps)
     }
+    let needs_compiler_rt = !vm.host_fn_by_name.contains("jolt.interop/resolve-class")
+        || !vm.host_fn_by_name.contains("jolt.comp/record-get")
+        || jolt.vm.var_ns.find_var(vm.env, "jolt.comp", "make-error").is_none()
+        || jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*global-hierarchy*").is_none()
+    if needs_compiler_rt {
+        maybe_snapshot_ns(vm.env, "clojure.core", mut seen_ns, mut ns_snaps)
+        maybe_snapshot_ns(vm.env, "jolt.comp", mut seen_ns, mut ns_snaps)
+    }
 
     let seen_vars: Set<u32> = Set.new()
     let var_snaps: Vec<VarSnapshot> = []
@@ -2934,6 +2981,24 @@ pub fn begin_install_tx(vm: jolt.vm.eval.Vm, entry: CachedNsEntry) -> EnvInstall
         orig_get_var_ic_len: vm.ics.get_var.len()
         orig_call_direct_ic_len: vm.ics.call_direct.len()
         orig_get_keyword_ic_len: vm.ics.get_keyword.len()
+        orig_host_fns_len: vm.host_fns.len()
+        orig_keywords_len: vm.heap.intern.keywords.entries.len()
+        orig_sym_spellings_len: vm.heap.intern.sym_spellings.entries.len()
+        orig_strings_len: vm.heap.intern.strings.entries.len()
+        orig_strings_live: vm.heap.intern.strings.live_count
+        orig_strings_free_ids: clone_u32_vec(vm.heap.intern.strings.free_ids.view_of())
+        orig_objs_len: vm.heap.objs.len()
+        orig_live_objs: vm.heap.live_objs
+        orig_free_objs: clone_u32_vec(vm.heap.free_objs.view_of())
+        orig_vec_nodes_len: vm.heap.vec_nodes.len()
+        orig_live_vec_nodes: vm.heap.live_vec_nodes
+        orig_free_vec_nodes: clone_u32_vec(vm.heap.free_vec_nodes.view_of())
+        orig_hamt_nodes_len: vm.heap.hamt_nodes.len()
+        orig_live_hamt_nodes: vm.heap.live_hamt_nodes
+        orig_free_hamt_nodes: clone_u32_vec(vm.heap.free_hamt_nodes.view_of())
+        orig_total_allocs: vm.heap.total_allocs
+        orig_next_edit_id: vm.heap.next_edit_id
+        orig_host_roots_len: vm.heap.host_roots.len()
         ns_snaps: move ns_snaps
         var_snaps: move var_snaps
     }
@@ -2944,6 +3009,15 @@ pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
     vm.ics.get_var.truncate(tx.orig_get_var_ic_len)
     vm.ics.call_direct.truncate(tx.orig_call_direct_ic_len)
     vm.ics.get_keyword.truncate(tx.orig_get_keyword_ic_len)
+    let hfi = tx.orig_host_fns_len
+    while hfi < vm.host_fns.len() {
+        let hname = vm.host_fns[hfi].name.clone()
+        if !hname.is_empty() {
+            let _ = vm.host_fn_by_name.remove(hname)
+        }
+        hfi += 1
+    }
+    vm.host_fns.truncate(tx.orig_host_fns_len)
     for i in tx.orig_ns_len..vm.env.namespaces.len() {
         let _ = vm.env.ns_by_name.remove(vm.env.namespaces[i].name)
     }
@@ -2984,6 +3058,132 @@ pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
             vm.env.vars[vu].is_private = vs.is_private
             vm.env.vars[vu].meta = vs.meta
         }
+    }
+
+    // Roll back interned keywords and symbol spellings.
+    let kw_i = tx.orig_keywords_len
+    while kw_i < vm.heap.intern.keywords.entries.len() {
+        let rm_key: (bool, str) = match vm.heap.intern.keywords.entries[kw_i].ns {
+            .None => (true, vm.heap.intern.keywords.entries[kw_i].name.clone())
+            .Some(ns_s) => {
+                let nm = vm.heap.intern.keywords.entries[kw_i].name
+                (false, "${ns_s.len()}:$ns_s/$nm")
+            }
+        }
+        if rm_key.0 {
+            let _ = vm.heap.intern.keywords.bare_index.remove(rm_key.1)
+        } else {
+            let _ = vm.heap.intern.keywords.qual_index.remove(rm_key.1)
+        }
+        kw_i += 1
+    }
+    vm.heap.intern.keywords.entries.truncate(tx.orig_keywords_len)
+
+    let sp_i = tx.orig_sym_spellings_len
+    while sp_i < vm.heap.intern.sym_spellings.entries.len() {
+        let rm_key: (bool, str) = match vm.heap.intern.sym_spellings.entries[sp_i].ns {
+            .None => (true, vm.heap.intern.sym_spellings.entries[sp_i].name.clone())
+            .Some(ns_s) => {
+                let nm = vm.heap.intern.sym_spellings.entries[sp_i].name
+                (false, "${ns_s.len()}:$ns_s/$nm")
+            }
+        }
+        if rm_key.0 {
+            let _ = vm.heap.intern.sym_spellings.bare_index.remove(rm_key.1)
+        } else {
+            let _ = vm.heap.intern.sym_spellings.qual_index.remove(rm_key.1)
+        }
+        sp_i += 1
+    }
+    vm.heap.intern.sym_spellings.entries.truncate(tx.orig_sym_spellings_len)
+
+    // Roll back string pool allocations (including reused freelist slots).
+    let s_cur_free = vm.heap.intern.strings.free_ids.len()
+    let s_orig_free = tx.orig_strings_free_ids.len()
+    let s_scan_start: u64 = if s_cur_free <= s_orig_free { s_cur_free } else { 0 }
+    for fi in s_scan_start..s_orig_free {
+        let id = tx.orig_strings_free_ids[fi].to_u64()
+        if id < tx.orig_strings_len && id < vm.heap.intern.strings.entries.len() && vm.heap.intern.strings.entries[id].alive {
+            let prev_gen = vm.heap.intern.strings.entries[id].gen
+            vm.heap.intern.strings.entries[id] = jolt.vm.intern.StringEntry {
+                alive: false
+                marked: false
+                gen: prev_gen
+                text: ""
+                cp_len: 0u32
+                java_hash: 0i32
+                hasheq: 0i32
+            }
+        }
+    }
+    vm.heap.intern.strings.entries.truncate(tx.orig_strings_len)
+    vm.heap.intern.strings.free_ids = move tx.orig_strings_free_ids
+    vm.heap.intern.strings.live_count = tx.orig_strings_live
+
+    // Roll back heap objects, vector trie nodes, and HAMT nodes (including reused freelist slots).
+    let o_cur_free = vm.heap.free_objs.len()
+    let o_orig_free = tx.orig_free_objs.len()
+    let o_scan_start: u64 = if o_cur_free <= o_orig_free { o_cur_free } else { 0 }
+    for fi in o_scan_start..o_orig_free {
+        let id = tx.orig_free_objs[fi].to_u64()
+        if id < tx.orig_objs_len && id < vm.heap.objs.len() && vm.heap.objs[id].alive {
+            let prev_gen = vm.heap.objs[id].gen
+            vm.heap.objs[id] = jolt.vm.heap.HeapSlot {
+                alive: false
+                marked: false
+                gen: prev_gen
+                obj: .Free
+            }
+        }
+    }
+    vm.heap.objs.truncate(tx.orig_objs_len)
+    vm.heap.free_objs = move tx.orig_free_objs
+    vm.heap.live_objs = tx.orig_live_objs
+
+    let v_cur_free = vm.heap.free_vec_nodes.len()
+    let v_orig_free = tx.orig_free_vec_nodes.len()
+    let v_scan_start: u64 = if v_cur_free <= v_orig_free { v_cur_free } else { 0 }
+    for fi in v_scan_start..v_orig_free {
+        let id = tx.orig_free_vec_nodes[fi].to_u64()
+        if id < tx.orig_vec_nodes_len && id < vm.heap.vec_nodes.len() && vm.heap.vec_nodes[id].alive {
+            let prev_gen = vm.heap.vec_nodes[id].gen
+            vm.heap.vec_nodes[id] = jolt.vm.heap.VecNodeSlot {
+                alive: false
+                marked: false
+                gen: prev_gen
+                edit_id: 0u64
+                kind: .Free
+            }
+        }
+    }
+    vm.heap.vec_nodes.truncate(tx.orig_vec_nodes_len)
+    vm.heap.free_vec_nodes = move tx.orig_free_vec_nodes
+    vm.heap.live_vec_nodes = tx.orig_live_vec_nodes
+
+    let h_cur_free = vm.heap.free_hamt_nodes.len()
+    let h_orig_free = tx.orig_free_hamt_nodes.len()
+    let h_scan_start: u64 = if h_cur_free <= h_orig_free { h_cur_free } else { 0 }
+    for fi in h_scan_start..h_orig_free {
+        let id = tx.orig_free_hamt_nodes[fi].to_u64()
+        if id < tx.orig_hamt_nodes_len && id < vm.heap.hamt_nodes.len() && vm.heap.hamt_nodes[id].alive {
+            let prev_gen = vm.heap.hamt_nodes[id].gen
+            vm.heap.hamt_nodes[id] = jolt.vm.heap.HamtNodeSlot {
+                alive: false
+                marked: false
+                gen: prev_gen
+                edit_id: 0u64
+                kind: .Free
+            }
+        }
+    }
+    vm.heap.hamt_nodes.truncate(tx.orig_hamt_nodes_len)
+    vm.heap.free_hamt_nodes = move tx.orig_free_hamt_nodes
+    vm.heap.live_hamt_nodes = tx.orig_live_hamt_nodes
+
+    vm.heap.total_allocs = tx.orig_total_allocs
+    vm.heap.next_edit_id = tx.orig_next_edit_id
+    if tx.orig_host_roots_len <= vm.heap.host_roots.len() {
+        vm.heap.host_roots.truncate(tx.orig_host_roots_len)
     }
 }
 
@@ -3457,25 +3657,11 @@ priv fn install_cached_ns_body(
     .Ok(move entry_pids)
 }
 
-pub fn install_cached_ns(
+priv fn install_cached_ns_under_tx(
     mut vm: jolt.vm.eval.Vm,
     entry: CachedNsEntry
 ) -> Result<Vec<u32>, str> {
     jolt.comp.compiler.ensure_compiler_runtime(mut vm)
-
-    // Phase 1: Complete read-only validation BEFORE mutating vm.env / vm.heap / vm.protos / vm.ics.
-    validate_cached_entry_parts(
-        entry.class_refs,
-        entry.const_objs,
-        entry.def_vars,
-        entry.entry_proto_indices,
-        entry.protos,
-        entry.var_refs.len(),
-        entry.host_fn_refs.len(),
-        entry.kw_refs.len(),
-        entry.sym_spelling_refs.len(),
-        entry.str_refs.len()
-    )?
 
     let host_ids: Vec<u32> = Vec.with_capacity(entry.host_fn_refs.len())
     for i in 0..entry.host_fn_refs.len() {
@@ -3563,9 +3749,41 @@ pub fn install_cached_ns(
         )?
     }
 
-    // Phase 2: Transactional install with full rollback on any failure.
+    install_cached_ns_body(mut vm, entry, host_ids, class_ids, planned_def_var_ids, resolved_var_ids)
+}
+
+pub fn install_cached_ns(
+    mut vm: jolt.vm.eval.Vm,
+    entry: CachedNsEntry
+) -> Result<Vec<u32>, str> {
+    // Phase 1: Pure read-only validation BEFORE mutating vm or registering compiler runtime.
+    validate_cached_entry_parts(
+        entry.class_refs,
+        entry.const_objs,
+        entry.def_vars,
+        entry.entry_proto_indices,
+        entry.protos,
+        entry.var_refs.len(),
+        entry.host_fn_refs.len(),
+        entry.kw_refs.len(),
+        entry.sym_spelling_refs.len(),
+        entry.str_refs.len()
+    )?
+    for i in 0..entry.host_fn_refs.len() {
+        if entry.host_fn_refs[i] == "jolt.comp/extend-proto" {
+            return .Err("extend-proto uses non-relocatable type_id")
+        }
+    }
+    for i in 0..entry.class_refs.len() {
+        let cr = entry.class_refs[i]
+        if cr.is_builtin && !is_valid_builtin_class_id(cr.class_id) {
+            return .Err("JBC1 invalid builtin class_id ${cr.class_id}")
+        }
+    }
+
+    // Phase 2: Transactional install (including ensure_compiler_runtime) with full rollback on any failure.
     let tx = begin_install_tx(vm, entry)
-    let res = install_cached_ns_body(mut vm, entry, host_ids, class_ids, planned_def_var_ids, resolved_var_ids)
+    let res = install_cached_ns_under_tx(mut vm, entry)
     match move res {
         .Ok(pids) => .Ok(move pids)
         .Err(msg) => {

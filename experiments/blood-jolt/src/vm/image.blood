@@ -7,7 +7,7 @@ namespace jolt.vm.image
 //   [4..8]   format_version       : u32 = 1
 //   [8..12]  value_layout_version : u32 = 1
 //   [12..16] opcode_version       : u32 = 1
-//   [16..20] heap_schema_version  : u32 = 1
+//   [16..20] heap_schema_version  : u32 = 2
 //   [20..24] host_abi_version     : u32 = 1
 //   [24..32] build_fingerprint    : u64
 //   [32..40] payload_len          : u64
@@ -21,7 +21,7 @@ namespace jolt.vm.image
 pub const FORMAT_VERSION: u32 = 1
 pub const VALUE_LAYOUT_VERSION: u32 = 1
 pub const OPCODE_VERSION: u32 = 1
-pub const HEAP_SCHEMA_VERSION: u32 = 1
+pub const HEAP_SCHEMA_VERSION: u32 = 2
 pub const HOST_ABI_VERSION: u32 = 1
 pub const HEADER_SIZE: u64 = 48
 

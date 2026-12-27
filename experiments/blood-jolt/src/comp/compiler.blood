@@ -2035,7 +2035,10 @@ priv fn compile_symbol(
         return .Ok(())
     }
     if kind == 4u8 {
-        if vm.ics.get_var.len() < 65535 && !vm.env.vars[found_vid.to_u64()].ever_bound {
+        if vm.ics.get_var.len() < 65535
+            && !vm.env.vars[found_vid.to_u64()].ever_bound
+            && found_vid != vm.env.ns_var_id
+        {
             let ic = jolt.vm.bytecode.add_get_var_ic_u16(mut vm.ics, found_vid)
             emit_abx_or_wide(mut cs, jolt.vm.bytecode.OP_GET_VAR_IC, dst, ic.to_u32())
         } else {
@@ -4410,6 +4413,7 @@ priv fn compile_ns_star(
     cs.exp.cur_ns_id = ns_id
     cs.exp.current_ns = spec.name.clone()
     let nsu = ns_id.to_u64()
+    vm.env.namespaces[nsu].exclusions = Set.new()
     // Apply :refer-clojure exclusions/renames before wiring :require clauses so
     // explicit (:require [other :refer [name]]) can still refer a same-named var.
     let cidx: u64 = 1
@@ -4652,11 +4656,17 @@ priv fn compile_proto_inner_body(
 priv fn exec_proto_with_host(
     mut vm: jolt.vm.eval.Vm,
     proto_id: u32,
+    cur_ns_id: u32,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let nsu = cur_ns_id.to_u64()
+    if nsu < vm.env.namespaces.len() && vm.env.namespaces[nsu].name_val.is_nil() {
+        let ns_name = vm.env.namespaces[nsu].name.clone()
+        vm.env.namespaces[nsu].name_val = jolt.vm.heap.alloc_string(mut vm.heap, ns_name)
+    }
     let (slot, _fid, _h) = jolt.vm.fiber.alloc_fiber_slot(
         mut vm,
-        vm.env.user_ns_id,
+        cur_ns_id,
         jolt.vm.value.NO_ID,
         0u32,
         1u64,
@@ -4696,10 +4706,11 @@ priv fn eval_form_inner(
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<jolt.vm.value.JVal, CompileDiag> {
     ensure_compiler_runtime(mut vm)
-    let _ = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
+    let cur_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, form_in)
     let exp_ctx = jolt.comp.expander.ExpandCtx.new(ns_name)
+    exp_ctx.cur_ns_id = cur_ns_id
     vm.gc_inhibit += 1u32
     let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_in, host_dispatch)
     vm.gc_inhibit -= 1u32
@@ -4736,7 +4747,7 @@ priv fn eval_form_inner(
             return .Err(d)
         }
     }
-    let res = match exec_proto_with_host(mut vm, pid, host_dispatch) {
+    let res = match exec_proto_with_host(mut vm, pid, cur_ns_id, host_dispatch) {
         .Ok(v) => .Ok(v)
         .Err(exc) => .Err(mk_diag_from_form(vm.heap, form, file, jolt.vm.eval.throwable_message(vm.heap, exc)))
     }
