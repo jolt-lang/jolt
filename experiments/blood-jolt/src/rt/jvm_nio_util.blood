@@ -1,0 +1,2882 @@
+namespace jolt.rt.jvm_nio_util
+
+// Flat typed JVM runtime object pools and operations for Blood Jolt:
+//   - java.lang.StringBuilder / StringBuffer
+//   - java.nio.ByteBuffer / FloatBuffer / ByteOrder (exact IEEE-754 NaN bit preservation)
+//   - java.util.ArrayDeque, ArrayList, HashMap, HashSet (JVM Object.equals semantics)
+//   - java.util.UUID
+//   - java.util.concurrent.atomic.{AtomicLong, AtomicInteger, AtomicReference, AtomicBoolean}
+//   - java.util.zip.{CRC32, Adler32}
+//   - Primitive & Object arrays (long[], int[], short[], byte[], double[], float[], char[], boolean[], Object[])
+//   - Shared pool slots for java.time.{Duration, Instant} and java.io.{File, StringWriter} / java.nio.file.Path
+//   - GC root visitor `gc_visit_jvm_store` / `gc_visit_jvm_obj`.
+
+pub const JVM_KIND_STRING_BUILDER: u32 = 1
+pub const JVM_KIND_STRING_BUFFER: u32 = 2
+pub const JVM_KIND_BYTE_BUFFER: u32 = 3
+pub const JVM_KIND_FLOAT_BUFFER: u32 = 4
+pub const JVM_KIND_BYTE_ORDER: u32 = 5
+pub const JVM_KIND_ARRAY_DEQUE: u32 = 6
+pub const JVM_KIND_ARRAY_LIST: u32 = 7
+pub const JVM_KIND_HASH_MAP: u32 = 8
+pub const JVM_KIND_HASH_SET: u32 = 9
+pub const JVM_KIND_UUID: u32 = 10
+pub const JVM_KIND_ATOMIC_LONG: u32 = 11
+pub const JVM_KIND_ATOMIC_INT: u32 = 12
+pub const JVM_KIND_ATOMIC_REF: u32 = 13
+pub const JVM_KIND_ATOMIC_BOOL: u32 = 14
+pub const JVM_KIND_CRC32: u32 = 15
+pub const JVM_KIND_ADLER32: u32 = 16
+pub const JVM_KIND_LONG_ARRAY: u32 = 17
+pub const JVM_KIND_INT_ARRAY: u32 = 18
+pub const JVM_KIND_SHORT_ARRAY: u32 = 19
+pub const JVM_KIND_BYTE_ARRAY: u32 = 20
+pub const JVM_KIND_DOUBLE_ARRAY: u32 = 21
+pub const JVM_KIND_FLOAT_ARRAY: u32 = 22
+pub const JVM_KIND_CHAR_ARRAY: u32 = 23
+pub const JVM_KIND_BOOL_ARRAY: u32 = 24
+pub const JVM_KIND_OBJ_ARRAY: u32 = 25
+pub const JVM_KIND_DURATION: u32 = 26
+pub const JVM_KIND_INSTANT: u32 = 27
+pub const JVM_KIND_FILE: u32 = 28
+pub const JVM_KIND_PATH: u32 = 29
+pub const JVM_KIND_STRING_WRITER: u32 = 30
+
+pub const BYTE_ORDER_BIG_ENDIAN: u32 = 0
+pub const BYTE_ORDER_LITTLE_ENDIAN: u32 = 1
+
+const CRC32_POLY: u32 = 0xedb8_8320
+const ADLER32_MOD: u32 = 65521
+
+// ============================================================================
+// Payload structs
+// ============================================================================
+
+pub struct StringBuilderData {
+    pub chars: Vec<u32>
+}
+
+pub struct ByteBufData {
+    pub bytes: Vec<u8>
+    pub pos: u32
+    pub limit: u32
+    pub cap: u32
+    pub big_endian: bool
+}
+
+@derive(Copy)
+pub struct FloatBufView {
+    pub backing_bb_idx: u32
+    pub byte_offset: u32
+    pub pos: u32
+    pub limit: u32
+    pub cap: u32
+    pub big_endian: bool
+}
+
+@derive(Copy)
+pub struct JvmMapEntry {
+    pub hash: i32
+    pub key: jolt.vm.value.JVal
+    pub val: jolt.vm.value.JVal
+}
+
+pub struct JvmHashMapData {
+    pub buckets: Vec<Vec<JvmMapEntry>>
+    pub count: u32
+}
+
+@derive(Copy)
+pub struct JvmSetEntry {
+    pub hash: i32
+    pub item: jolt.vm.value.JVal
+}
+
+pub struct JvmHashSetData {
+    pub buckets: Vec<Vec<JvmSetEntry>>
+    pub count: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct UuidData {
+    pub msb: i64
+    pub lsb: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Crc32Data {
+    pub crc: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Adler32Data {
+    pub a: u32
+    pub b: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct DurationData {
+    pub secs: i64
+    pub nanos: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct InstantData {
+    pub epoch_sec: i64
+    pub nano: i32
+}
+
+pub struct JvmStore {
+    pub string_builders: Vec<StringBuilderData>
+    pub byte_buffers: Vec<ByteBufData>
+    pub float_buffers: Vec<FloatBufView>
+    pub array_deques: Vec<Vec<jolt.vm.value.JVal>>
+    pub array_lists: Vec<Vec<jolt.vm.value.JVal>>
+    pub hash_maps: Vec<JvmHashMapData>
+    pub hash_sets: Vec<JvmHashSetData>
+    pub uuids: Vec<UuidData>
+    pub atomic_longs: Vec<i64>
+    pub atomic_ints: Vec<i32>
+    pub atomic_refs: Vec<jolt.vm.value.JVal>
+    pub atomic_bools: Vec<bool>
+    pub crc32s: Vec<Crc32Data>
+    pub adler32s: Vec<Adler32Data>
+    pub long_arrays: Vec<Vec<i64>>
+    pub int_arrays: Vec<Vec<i32>>
+    pub short_arrays: Vec<Vec<i16>>
+    pub byte_arrays: Vec<Vec<u8>>
+    pub double_arrays: Vec<Vec<u64>>
+    pub float_arrays: Vec<Vec<u32>>
+    pub char_arrays: Vec<Vec<u32>>
+    pub bool_arrays: Vec<Vec<bool>>
+    pub obj_arrays: Vec<Vec<jolt.vm.value.JVal>>
+    pub durations: Vec<DurationData>
+    pub instants: Vec<InstantData>
+    pub files: Vec<str>
+    pub paths: Vec<str>
+    pub string_writers: Vec<str>
+    pub crc32_table: Vec<u32>
+    pub big_endian_val: jolt.vm.value.JVal
+    pub little_endian_val: jolt.vm.value.JVal
+    pub rng_state: u64
+}
+
+@overflow(wrap)
+priv fn build_crc32_table() -> Vec<u32> {
+    let tbl: Vec<u32> = Vec.with_capacity(256)
+    let i: u32 = 0
+    while i < 256u32 {
+        let c = i
+        let k: u32 = 0
+        while k < 8u32 {
+            if (c & 1u32) != 0u32 {
+                c = CRC32_POLY ^ (c >> 1u32)
+            } else {
+                c = c >> 1u32
+            }
+            k += 1u32
+        }
+        tbl.push(c)
+        i += 1u32
+    }
+    move tbl
+}
+
+pub fn JvmStore.new() -> JvmStore {
+    JvmStore {
+        string_builders: []
+        byte_buffers: []
+        float_buffers: []
+        array_deques: []
+        array_lists: []
+        hash_maps: []
+        hash_sets: []
+        uuids: []
+        atomic_longs: []
+        atomic_ints: []
+        atomic_refs: []
+        atomic_bools: []
+        crc32s: []
+        adler32s: []
+        long_arrays: []
+        int_arrays: []
+        short_arrays: []
+        byte_arrays: []
+        double_arrays: []
+        float_arrays: []
+        char_arrays: []
+        bool_arrays: []
+        obj_arrays: []
+        durations: []
+        instants: []
+        files: []
+        paths: []
+        string_writers: []
+        crc32_table: build_crc32_table()
+        big_endian_val: jolt.vm.value.JVal.nil()
+        little_endian_val: jolt.vm.value.JVal.nil()
+        rng_state: 0x9e37_79b9_7f4a_7c15u64
+    }
+}
+
+pub fn alloc_jvm_obj(mut heap: jolt.vm.heap.Heap, class_id: u32, kind: u32, payload_idx: u32) -> jolt.vm.value.JVal {
+    jolt.vm.heap.alloc_obj(mut heap, .JvmObj { class_id, kind, payload_idx })
+}
+
+pub fn get_jvm_obj(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(u32, u32, u32)> {
+    if !v.is_obj() {
+        return .None
+    }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .None
+    }
+    if heap.objs[u].obj is .JvmObj { class_id, kind, payload_idx } {
+        return .Some((class_id, kind, payload_idx))
+    }
+    .None
+}
+
+// ============================================================================
+// GC tracing helpers (Phase 1B/3 integration)
+// ============================================================================
+
+pub fn gc_visit_jvm_obj(store: JvmStore, kind: u32, payload_idx: u32, mut out_roots: Vec<jolt.vm.value.JVal>) {
+    let idx = payload_idx.to_u64()
+    if kind == JVM_KIND_ARRAY_DEQUE && idx < store.array_deques.len() {
+        for item in store.array_deques[idx] {
+            out_roots.push(item)
+        }
+        return
+    }
+    if kind == JVM_KIND_ARRAY_LIST && idx < store.array_lists.len() {
+        for item in store.array_lists[idx] {
+            out_roots.push(item)
+        }
+        return
+    }
+    if kind == JVM_KIND_HASH_MAP && idx < store.hash_maps.len() {
+        for bucket in store.hash_maps[idx].buckets {
+            for entry in bucket {
+                out_roots.push(entry.key)
+                out_roots.push(entry.val)
+            }
+        }
+        return
+    }
+    if kind == JVM_KIND_HASH_SET && idx < store.hash_sets.len() {
+        for bucket in store.hash_sets[idx].buckets {
+            for entry in bucket {
+                out_roots.push(entry.item)
+            }
+        }
+        return
+    }
+    if kind == JVM_KIND_ATOMIC_REF && idx < store.atomic_refs.len() {
+        out_roots.push(store.atomic_refs[idx])
+        return
+    }
+    if kind == JVM_KIND_OBJ_ARRAY && idx < store.obj_arrays.len() {
+        for item in store.obj_arrays[idx] {
+            out_roots.push(item)
+        }
+    }
+}
+
+pub fn gc_visit_jvm_store(store: JvmStore, mut out_roots: Vec<jolt.vm.value.JVal>) {
+    if !store.big_endian_val.is_nil() {
+        out_roots.push(store.big_endian_val)
+    }
+    if !store.little_endian_val.is_nil() {
+        out_roots.push(store.little_endian_val)
+    }
+    for dq in store.array_deques {
+        for item in dq {
+            out_roots.push(item)
+        }
+    }
+    for al in store.array_lists {
+        for item in al {
+            out_roots.push(item)
+        }
+    }
+    for hm in store.hash_maps {
+        for bucket in hm.buckets {
+            for entry in bucket {
+                out_roots.push(entry.key)
+                out_roots.push(entry.val)
+            }
+        }
+    }
+    for hs in store.hash_sets {
+        for bucket in hs.buckets {
+            for entry in bucket {
+                out_roots.push(entry.item)
+            }
+        }
+    }
+    for rv in store.atomic_refs {
+        out_roots.push(rv)
+    }
+    for arr in store.obj_arrays {
+        for item in arr {
+            out_roots.push(item)
+        }
+    }
+}
+
+// ============================================================================
+// JVM Object.hashCode & Object.equals helpers (consistent with ops.jvm_equals)
+// ============================================================================
+
+@overflow(wrap)
+pub fn jvm_hash_code(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> i32 {
+    if v.is_nil() {
+        return 0
+    }
+    if v.is_bool() {
+        return if v.as_bool() { 1231 } else { 1237 }
+    }
+    if v.is_char() {
+        return v.as_char().to_i32()
+    }
+    if v.is_float32() {
+        return jolt.vm.intern.hash_float32_bits_java(v.as_float32_bits())
+    }
+    match jolt.vm.ops.double_raw_bits(heap, v) {
+        .Some(bits) => return jolt.vm.intern.hash_double_bits_java(bits)
+        .None => ()
+    }
+    match jolt.vm.ops.as_i64_exact(heap, v) {
+        .Some(n) => {
+            let u = n.to_u64()
+            return ((u ^ (u >> 32u64)) & 0xffff_ffffu64).to_i32()
+        }
+        .None => ()
+    }
+    if v.is_string() {
+        let sid = v.as_string_id().to_u64()
+        if sid < heap.intern.strings.entries.len() && heap.intern.strings.entries[sid].alive {
+            return heap.intern.strings.entries[sid].java_hash
+        }
+        return 0
+    }
+    if get_jvm_obj(heap, v) is .Some((_, kind, pidx)) {
+        if kind == JVM_KIND_UUID && pidx.to_u64() < store.uuids.len() {
+            let u = store.uuids[pidx.to_u64()]
+            let hilo = u.msb ^ u.lsb
+            let hu = hilo.to_u64()
+            return ((hu ^ (hu >> 32u64)) & 0xffff_ffffu64).to_i32()
+        }
+        if kind == JVM_KIND_ARRAY_LIST && pidx.to_u64() < store.array_lists.len() {
+            let acc: u32 = 1
+            for item in store.array_lists[pidx.to_u64()] {
+                acc = (acc * 31u32) + jvm_hash_code(heap, store, item).to_u32()
+            }
+            return acc.to_i32()
+        }
+        if kind == JVM_KIND_DURATION && pidx.to_u64() < store.durations.len() {
+            let d = store.durations[pidx.to_u64()]
+            let su = d.secs.to_u64()
+            let sh = ((su ^ (su >> 32u64)) & 0xffff_ffffu64).to_u32()
+            return (sh + (51u32 * d.nanos.to_u32())).to_i32()
+        }
+        if kind == JVM_KIND_INSTANT && pidx.to_u64() < store.instants.len() {
+            let ins = store.instants[pidx.to_u64()]
+            let su = ins.epoch_sec.to_u64()
+            let sh = ((su ^ (su >> 32u64)) & 0xffff_ffffu64).to_u32()
+            return (sh + (51u32 * ins.nano.to_u32())).to_i32()
+        }
+    }
+    jolt.vm.ops.hasheq_ro(heap, v)
+}
+
+pub fn jvm_obj_equals(heap: jolt.vm.heap.Heap, store: JvmStore, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
+    if get_jvm_obj(heap, a) is .Some((_, ka, pa)) {
+        if ka == JVM_KIND_UUID && pa.to_u64() < store.uuids.len() {
+            if get_jvm_obj(heap, b) is .Some((_, kb, pb)) {
+                if kb == JVM_KIND_UUID && pb.to_u64() < store.uuids.len() {
+                    let ua = store.uuids[pa.to_u64()]
+                    let ub = store.uuids[pb.to_u64()]
+                    return ua.msb == ub.msb && ua.lsb == ub.lsb
+                }
+            }
+            return false
+        }
+        if ka == JVM_KIND_DURATION && pa.to_u64() < store.durations.len() {
+            if get_jvm_obj(heap, b) is .Some((_, kb, pb)) {
+                if kb == JVM_KIND_DURATION && pb.to_u64() < store.durations.len() {
+                    let da = store.durations[pa.to_u64()]
+                    let db = store.durations[pb.to_u64()]
+                    return da.secs == db.secs && da.nanos == db.nanos
+                }
+            }
+            return false
+        }
+        if ka == JVM_KIND_INSTANT && pa.to_u64() < store.instants.len() {
+            if get_jvm_obj(heap, b) is .Some((_, kb, pb)) {
+                if kb == JVM_KIND_INSTANT && pb.to_u64() < store.instants.len() {
+                    let ia = store.instants[pa.to_u64()]
+                    let ib = store.instants[pb.to_u64()]
+                    return ia.epoch_sec == ib.epoch_sec && ia.nano == ib.nano
+                }
+            }
+            return false
+        }
+        if ka == JVM_KIND_ARRAY_LIST && pa.to_u64() < store.array_lists.len() {
+            return array_list_equals(heap, store, pa, b)
+        }
+        if ka == JVM_KIND_HASH_MAP && pa.to_u64() < store.hash_maps.len() {
+            return hash_map_equals(heap, store, pa, b)
+        }
+        if ka == JVM_KIND_HASH_SET && pa.to_u64() < store.hash_sets.len() {
+            return hash_set_equals(heap, store, pa, b)
+        }
+        return a.word == b.word
+    }
+    if get_jvm_obj(heap, b) is .Some((_, kb, pb)) {
+        if kb == JVM_KIND_ARRAY_LIST && pb.to_u64() < store.array_lists.len() {
+            return array_list_equals(heap, store, pb, a)
+        }
+        if kb == JVM_KIND_HASH_MAP && pb.to_u64() < store.hash_maps.len() {
+            return hash_map_equals(heap, store, pb, a)
+        }
+        if kb == JVM_KIND_HASH_SET && pb.to_u64() < store.hash_sets.len() {
+            return hash_set_equals(heap, store, pb, a)
+        }
+        return a.word == b.word
+    }
+    jolt.vm.ops.jvm_equals(heap, a, b)
+}
+
+// ============================================================================
+// String / codepoint conversion helpers
+// ============================================================================
+
+priv fn push_str_codepoints(mut dst: Vec<u32>, s: str) {
+    for cp in s.chars() {
+        let u: u32 = cp
+        dst.push(u)
+    }
+}
+
+priv fn codepoints_to_str(cps: [u32]) -> str {
+    let out = ""
+    for cp in cps {
+        std.text.push_scalar(mut out, cp)
+    }
+    move out
+}
+
+pub fn jval_to_display_str(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> str {
+    if v.is_nil() {
+        return "null"
+    }
+    if v.is_bool() {
+        return if v.as_bool() { "true" } else { "false" }
+    }
+    if v.is_char() {
+        let out = ""
+        std.text.push_scalar(mut out, v.as_char())
+        return move out
+    }
+    if v.is_string() {
+        return jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id())
+    }
+    match jolt.vm.ops.as_i64_exact(heap, v) {
+        .Some(n) => return "$n"
+        .None => ()
+    }
+    if v.is_float32() {
+        let f = v.as_float32()
+        return "$f"
+    }
+    match jolt.vm.ops.double_raw_bits(heap, v) {
+        .Some(bits) => {
+            if jolt.vm.value.is_f64_nan_bits(bits) {
+                return "NaN"
+            }
+            if bits == 0x7ff0_0000_0000_0000u64 {
+                return "Infinity"
+            }
+            if bits == 0xfff0_0000_0000_0000u64 {
+                return "-Infinity"
+            }
+            if bits == jolt.vm.value.F64_NEG_ZERO_BITS {
+                return "-0.0"
+            }
+            let d = std.f64.from_bits(bits)
+            return "$d"
+        }
+        .None => ()
+    }
+    if get_jvm_obj(heap, v) is .Some((_, kind, pidx)) {
+        let u = pidx.to_u64()
+        if (kind == JVM_KIND_STRING_BUILDER || kind == JVM_KIND_STRING_BUFFER) && u < store.string_builders.len() {
+            return codepoints_to_str(store.string_builders[u].chars)
+        }
+        if kind == JVM_KIND_UUID && u < store.uuids.len() {
+            return format_uuid(store.uuids[u])
+        }
+        if kind == JVM_KIND_BYTE_ORDER {
+            return if pidx == BYTE_ORDER_LITTLE_ENDIAN { "LITTLE_ENDIAN" } else { "BIG_ENDIAN" }
+        }
+        if kind == JVM_KIND_FILE && u < store.files.len() {
+            return store.files[u].clone()
+        }
+        if kind == JVM_KIND_PATH && u < store.paths.len() {
+            return store.paths[u].clone()
+        }
+        if kind == JVM_KIND_STRING_WRITER && u < store.string_writers.len() {
+            return store.string_writers[u].clone()
+        }
+    }
+    "#object"
+}
+
+// ============================================================================
+// 1. java.lang.StringBuilder / StringBuffer
+// ============================================================================
+
+pub fn sb_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: str, is_buffer: bool) -> jolt.vm.value.JVal {
+    let chars: Vec<u32> = []
+    push_str_codepoints(mut chars, init)
+    let pidx = store.string_builders.len().to_u32()
+    store.string_builders.push(StringBuilderData { chars: move chars })
+    let cid = if is_buffer { jolt.rt.jvm_classes.CLS_STRING_BUFFER } else { jolt.rt.jvm_classes.CLS_STRING_BUILDER }
+    let kind = if is_buffer { JVM_KIND_STRING_BUFFER } else { JVM_KIND_STRING_BUILDER }
+    alloc_jvm_obj(mut heap, cid, kind, pidx)
+}
+
+pub fn sb_append(heap: jolt.vm.heap.Heap, mut store: JvmStore, sb_val: jolt.vm.value.JVal, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, sb_val) else {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    if kind != JVM_KIND_STRING_BUILDER && kind != JVM_KIND_STRING_BUFFER {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    let s = jval_to_display_str(heap, store, v)
+    let u = pidx.to_u64()
+    push_str_codepoints(mut store.string_builders[u].chars, s)
+    .Ok(sb_val)
+}
+
+pub fn sb_reverse(heap: jolt.vm.heap.Heap, mut store: JvmStore, sb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, sb_val) else {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    if kind != JVM_KIND_STRING_BUILDER && kind != JVM_KIND_STRING_BUFFER {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    let u = pidx.to_u64()
+    let n = store.string_builders[u].chars.len()
+    let i: u64 = 0
+    while i < n / 2 {
+        let j = n - 1 - i
+        let tmp = store.string_builders[u].chars[i]
+        store.string_builders[u].chars[i] = store.string_builders[u].chars[j]
+        store.string_builders[u].chars[j] = tmp
+        i += 1
+    }
+    .Ok(sb_val)
+}
+
+pub fn sb_to_string(mut heap: jolt.vm.heap.Heap, store: JvmStore, sb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, sb_val) else {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    if kind != JVM_KIND_STRING_BUILDER && kind != JVM_KIND_STRING_BUFFER {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    let s = codepoints_to_str(store.string_builders[pidx.to_u64()].chars)
+    .Ok(jolt.vm.heap.alloc_string(mut heap, s))
+}
+
+pub fn sb_length(heap: jolt.vm.heap.Heap, store: JvmStore, sb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, sb_val) else {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    if kind != JVM_KIND_STRING_BUILDER && kind != JVM_KIND_STRING_BUFFER {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    .Ok(jolt.vm.value.JVal.fixnum(store.string_builders[pidx.to_u64()].chars.len().to_i64()))
+}
+
+pub fn sb_char_at(heap: jolt.vm.heap.Heap, store: JvmStore, sb_val: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, sb_val) else {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    if kind != JVM_KIND_STRING_BUILDER && kind != JVM_KIND_STRING_BUFFER {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    let u = pidx.to_u64()
+    if idx < 0 || idx.to_u64() >= store.string_builders[u].chars.len() {
+        return .Err("StringIndexOutOfBoundsException")
+    }
+    .Ok(jolt.vm.value.JVal.char_val(store.string_builders[u].chars[idx.to_u64()]))
+}
+
+pub fn sb_delete(heap: jolt.vm.heap.Heap, mut store: JvmStore, sb_val: jolt.vm.value.JVal, start: i64, end_in: i64) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, sb_val) else {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    if kind != JVM_KIND_STRING_BUILDER && kind != JVM_KIND_STRING_BUFFER {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    let u = pidx.to_u64()
+    let len = store.string_builders[u].chars.len().to_i64()
+    let end = if end_in > len { len } else { end_in }
+    if start < 0 || start > len || start > end {
+        return .Err("StringIndexOutOfBoundsException")
+    }
+    let next: Vec<u32> = []
+    let i: i64 = 0
+    while i < len {
+        if i < start || i >= end {
+            next.push(store.string_builders[u].chars[i.to_u64()])
+        }
+        i += 1
+    }
+    store.string_builders[u].chars = move next
+    .Ok(sb_val)
+}
+
+pub fn sb_insert(heap: jolt.vm.heap.Heap, mut store: JvmStore, sb_val: jolt.vm.value.JVal, offset: i64, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, sb_val) else {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    if kind != JVM_KIND_STRING_BUILDER && kind != JVM_KIND_STRING_BUFFER {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    let u = pidx.to_u64()
+    let len = store.string_builders[u].chars.len().to_i64()
+    if offset < 0 || offset > len {
+        return .Err("StringIndexOutOfBoundsException")
+    }
+    let ins_str = jval_to_display_str(heap, store, v)
+    let next: Vec<u32> = []
+    let i: i64 = 0
+    while i < offset {
+        next.push(store.string_builders[u].chars[i.to_u64()])
+        i += 1
+    }
+    push_str_codepoints(mut next, ins_str)
+    while i < len {
+        next.push(store.string_builders[u].chars[i.to_u64()])
+        i += 1
+    }
+    store.string_builders[u].chars = move next
+    .Ok(sb_val)
+}
+
+pub fn sb_set_length(heap: jolt.vm.heap.Heap, mut store: JvmStore, sb_val: jolt.vm.value.JVal, new_len: i64) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, sb_val) else {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    if kind != JVM_KIND_STRING_BUILDER && kind != JVM_KIND_STRING_BUFFER {
+        return .Err("ClassCastException: expected StringBuilder")
+    }
+    if new_len < 0 {
+        return .Err("StringIndexOutOfBoundsException")
+    }
+    let u = pidx.to_u64()
+    let target = new_len.to_u64()
+    let cur = store.string_builders[u].chars.len()
+    if target < cur {
+        store.string_builders[u].chars.truncate(target)
+    } else {
+        while store.string_builders[u].chars.len() < target {
+            store.string_builders[u].chars.push(0u32)
+        }
+    }
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+// ============================================================================
+// 2. java.nio.ByteOrder, ByteBuffer, and FloatBuffer view
+// ============================================================================
+
+pub fn byte_order_big_endian(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
+    if store.big_endian_val.is_nil() {
+        store.big_endian_val = alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ORDER, JVM_KIND_BYTE_ORDER, BYTE_ORDER_BIG_ENDIAN)
+    }
+    store.big_endian_val
+}
+
+pub fn byte_order_little_endian(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
+    if store.little_endian_val.is_nil() {
+        store.little_endian_val = alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ORDER, JVM_KIND_BYTE_ORDER, BYTE_ORDER_LITTLE_ENDIAN)
+    }
+    store.little_endian_val
+}
+
+pub fn bb_allocate(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, cap: i64) -> Result<jolt.vm.value.JVal, str> {
+    if cap < 0 {
+        return .Err("IllegalArgumentException: negative ByteBuffer capacity")
+    }
+    let n = cap.to_u64()
+    let bytes: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        bytes.push(0u8)
+    }
+    let pidx = store.byte_buffers.len().to_u32()
+    store.byte_buffers.push(ByteBufData {
+        bytes: move bytes
+        pos: 0u32
+        limit: cap.to_u32()
+        cap: cap.to_u32()
+        big_endian: true
+    })
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_BUFFER, JVM_KIND_BYTE_BUFFER, pidx))
+}
+
+pub fn bb_wrap_bytes(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, src: [u8]) -> jolt.vm.value.JVal {
+    let bytes: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        bytes.push(b)
+    }
+    let cap = bytes.len().to_u32()
+    let pidx = store.byte_buffers.len().to_u32()
+    store.byte_buffers.push(ByteBufData {
+        bytes: move bytes
+        pos: 0u32
+        limit: cap
+        cap
+        big_endian: true
+    })
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_BUFFER, JVM_KIND_BYTE_BUFFER, pidx)
+}
+
+pub fn bb_wrap_val(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, arr_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, arr_val) else {
+        return .Err("ClassCastException: ByteBuffer.wrap expects byte[]")
+    }
+    if kind != JVM_KIND_BYTE_ARRAY || pidx.to_u64() >= store.byte_arrays.len() {
+        return .Err("ClassCastException: ByteBuffer.wrap expects byte[]")
+    }
+    let copy: Vec<u8> = Vec.with_capacity(store.byte_arrays[pidx.to_u64()].len())
+    for b in store.byte_arrays[pidx.to_u64()] {
+        copy.push(b)
+    }
+    .Ok(bb_wrap_bytes(mut heap, mut store, copy))
+}
+
+priv fn bb_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<u64, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, bb_val) else {
+        return .Err("ClassCastException: expected ByteBuffer")
+    }
+    if kind != JVM_KIND_BYTE_BUFFER || pidx.to_u64() >= store.byte_buffers.len() {
+        return .Err("ClassCastException: expected ByteBuffer")
+    }
+    .Ok(pidx.to_u64())
+}
+
+@overflow(wrap)
+priv fn bb_write_u16(mut buf: Vec<u8>, off: u64, v: u16, big_endian: bool) {
+    if big_endian {
+        buf[off] = ((v >> 8u16) & 0xffu16).to_u8()
+        buf[off + 1] = (v & 0xffu16).to_u8()
+    } else {
+        buf[off] = (v & 0xffu16).to_u8()
+        buf[off + 1] = ((v >> 8u16) & 0xffu16).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn bb_read_u16(buf: [u8], off: u64, big_endian: bool) -> u16 {
+    if big_endian {
+        (buf[off].to_u16() << 8u16) | buf[off + 1].to_u16()
+    } else {
+        buf[off].to_u16() | (buf[off + 1].to_u16() << 8u16)
+    }
+}
+
+@overflow(wrap)
+priv fn bb_write_u32(mut buf: Vec<u8>, off: u64, v: u32, big_endian: bool) {
+    if big_endian {
+        buf[off] = ((v >> 24u32) & 0xffu32).to_u8()
+        buf[off + 1] = ((v >> 16u32) & 0xffu32).to_u8()
+        buf[off + 2] = ((v >> 8u32) & 0xffu32).to_u8()
+        buf[off + 3] = (v & 0xffu32).to_u8()
+    } else {
+        buf[off] = (v & 0xffu32).to_u8()
+        buf[off + 1] = ((v >> 8u32) & 0xffu32).to_u8()
+        buf[off + 2] = ((v >> 16u32) & 0xffu32).to_u8()
+        buf[off + 3] = ((v >> 24u32) & 0xffu32).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn bb_read_u32(buf: [u8], off: u64, big_endian: bool) -> u32 {
+    if big_endian {
+        (buf[off].to_u32() << 24u32)
+            | (buf[off + 1].to_u32() << 16u32)
+            | (buf[off + 2].to_u32() << 8u32)
+            | buf[off + 3].to_u32()
+    } else {
+        buf[off].to_u32()
+            | (buf[off + 1].to_u32() << 8u32)
+            | (buf[off + 2].to_u32() << 16u32)
+            | (buf[off + 3].to_u32() << 24u32)
+    }
+}
+
+@overflow(wrap)
+priv fn bb_write_u64(mut buf: Vec<u8>, off: u64, v: u64, big_endian: bool) {
+    if big_endian {
+        buf[off] = ((v >> 56u64) & 0xffu64).to_u8()
+        buf[off + 1] = ((v >> 48u64) & 0xffu64).to_u8()
+        buf[off + 2] = ((v >> 40u64) & 0xffu64).to_u8()
+        buf[off + 3] = ((v >> 32u64) & 0xffu64).to_u8()
+        buf[off + 4] = ((v >> 24u64) & 0xffu64).to_u8()
+        buf[off + 5] = ((v >> 16u64) & 0xffu64).to_u8()
+        buf[off + 6] = ((v >> 8u64) & 0xffu64).to_u8()
+        buf[off + 7] = (v & 0xffu64).to_u8()
+    } else {
+        buf[off] = (v & 0xffu64).to_u8()
+        buf[off + 1] = ((v >> 8u64) & 0xffu64).to_u8()
+        buf[off + 2] = ((v >> 16u64) & 0xffu64).to_u8()
+        buf[off + 3] = ((v >> 24u64) & 0xffu64).to_u8()
+        buf[off + 4] = ((v >> 32u64) & 0xffu64).to_u8()
+        buf[off + 5] = ((v >> 40u64) & 0xffu64).to_u8()
+        buf[off + 6] = ((v >> 48u64) & 0xffu64).to_u8()
+        buf[off + 7] = ((v >> 56u64) & 0xffu64).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn bb_read_u64(buf: [u8], off: u64, big_endian: bool) -> u64 {
+    if big_endian {
+        (buf[off].to_u64() << 56u64)
+            | (buf[off + 1].to_u64() << 48u64)
+            | (buf[off + 2].to_u64() << 40u64)
+            | (buf[off + 3].to_u64() << 32u64)
+            | (buf[off + 4].to_u64() << 24u64)
+            | (buf[off + 5].to_u64() << 16u64)
+            | (buf[off + 6].to_u64() << 8u64)
+            | buf[off + 7].to_u64()
+    } else {
+        buf[off].to_u64()
+            | (buf[off + 1].to_u64() << 8u64)
+            | (buf[off + 2].to_u64() << 16u64)
+            | (buf[off + 3].to_u64() << 24u64)
+            | (buf[off + 4].to_u64() << 32u64)
+            | (buf[off + 5].to_u64() << 40u64)
+            | (buf[off + 6].to_u64() << 48u64)
+            | (buf[off + 7].to_u64() << 56u64)
+    }
+}
+
+// Convert a JVal to raw f32 bits for ByteBuffer.putFloat / FloatBuffer.put:
+// - If Float32: preserves exact raw u32 bits (including signaling NaNs!).
+// - If Double: narrows via JVM d2f (`f64_bits_to_f32_bits`), which quiets signaling double NaNs!
+// - Otherwise numeric: converts to f64 then narrows via d2f.
+priv fn jval_to_put_float_bits(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u32, str> {
+    if v.is_float32() {
+        return .Ok(v.as_float32_bits())
+    }
+    if jolt.vm.ops.double_raw_bits(heap, v) is .Some(dbits) {
+        return .Ok(jolt.vm.value.f64_bits_to_f32_bits(dbits))
+    }
+    match jolt.vm.ops.num_to_f64(heap, v) {
+        .Some(f) => .Ok(jolt.vm.value.f64_bits_to_f32_bits(f.to_bits()))
+        .None => .Err("ClassCastException: expected float/number for putFloat")
+    }
+}
+
+// Convert a JVal to raw f64 bits for ByteBuffer.putDouble:
+// - If Double: preserves exact raw u64 bits (including quiet & signaling NaNs!).
+// - If Float32: widens via JVM f2d (`f32_bits_to_f64_bits`).
+// - Otherwise numeric: converts to f64 bits.
+priv fn jval_to_put_double_bits(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u64, str> {
+    if jolt.vm.ops.double_raw_bits(heap, v) is .Some(dbits) {
+        return .Ok(dbits)
+    }
+    if v.is_float32() {
+        return .Ok(jolt.vm.value.f32_bits_to_f64_bits(v.as_float32_bits()))
+    }
+    match jolt.vm.ops.num_to_f64(heap, v) {
+        .Some(f) => .Ok(f.to_bits())
+        .None => .Err("ClassCastException: expected double/number for putDouble")
+    }
+}
+
+priv fn jval_to_i64(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<i64, str> {
+    match jolt.vm.ops.as_i64_exact(heap, v) {
+        .Some(n) => .Ok(n)
+        .None => .Err("ClassCastException: expected integer")
+    }
+}
+
+pub fn bb_order_get(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    if store.byte_buffers[u].big_endian {
+        .Ok(byte_order_big_endian(mut heap, mut store))
+    } else {
+        .Ok(byte_order_little_endian(mut heap, mut store))
+    }
+}
+
+pub fn bb_order_set(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, ord_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let .Some((_, okind, opidx)) = get_jvm_obj(heap, ord_val) else {
+        return .Err("ClassCastException: expected ByteOrder")
+    }
+    if okind != JVM_KIND_BYTE_ORDER {
+        return .Err("ClassCastException: expected ByteOrder")
+    }
+    store.byte_buffers[u].big_endian = opidx == BYTE_ORDER_BIG_ENDIAN
+    .Ok(bb_val)
+}
+
+pub fn bb_put_byte_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let n = jval_to_i64(heap, v)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 1 > lim { return .Err("BufferOverflowException") }
+    store.byte_buffers[u].bytes[pos] = n.to_u8()
+    store.byte_buffers[u].pos += 1u32
+    .Ok(bb_val)
+}
+
+pub fn bb_put_byte_abs(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let n = jval_to_i64(heap, v)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 1 > lim { return .Err("IndexOutOfBoundsException") }
+    store.byte_buffers[u].bytes[idx.to_u64()] = n.to_u8()
+    .Ok(bb_val)
+}
+
+pub fn bb_put_short_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let n = jval_to_i64(heap, v)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 2 > lim { return .Err("BufferOverflowException") }
+    let be = store.byte_buffers[u].big_endian
+    bb_write_u16(mut store.byte_buffers[u].bytes, pos, n.to_u16(), be)
+    store.byte_buffers[u].pos += 2u32
+    .Ok(bb_val)
+}
+
+pub fn bb_put_short_abs(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let n = jval_to_i64(heap, v)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 2 > lim { return .Err("IndexOutOfBoundsException") }
+    let be = store.byte_buffers[u].big_endian
+    bb_write_u16(mut store.byte_buffers[u].bytes, idx.to_u64(), n.to_u16(), be)
+    .Ok(bb_val)
+}
+
+pub fn bb_put_int_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let n = jval_to_i64(heap, v)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 4 > lim { return .Err("BufferOverflowException") }
+    let be = store.byte_buffers[u].big_endian
+    bb_write_u32(mut store.byte_buffers[u].bytes, pos, n.to_u32(), be)
+    store.byte_buffers[u].pos += 4u32
+    .Ok(bb_val)
+}
+
+pub fn bb_put_int_abs(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let n = jval_to_i64(heap, v)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 4 > lim { return .Err("IndexOutOfBoundsException") }
+    let be = store.byte_buffers[u].big_endian
+    bb_write_u32(mut store.byte_buffers[u].bytes, idx.to_u64(), n.to_u32(), be)
+    .Ok(bb_val)
+}
+
+pub fn bb_put_long_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let n = jval_to_i64(heap, v)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 8 > lim { return .Err("BufferOverflowException") }
+    let be = store.byte_buffers[u].big_endian
+    bb_write_u64(mut store.byte_buffers[u].bytes, pos, n.to_u64(), be)
+    store.byte_buffers[u].pos += 8u32
+    .Ok(bb_val)
+}
+
+pub fn bb_put_long_abs(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let n = jval_to_i64(heap, v)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 8 > lim { return .Err("IndexOutOfBoundsException") }
+    let be = store.byte_buffers[u].big_endian
+    bb_write_u64(mut store.byte_buffers[u].bytes, idx.to_u64(), n.to_u64(), be)
+    .Ok(bb_val)
+}
+
+pub fn bb_put_float_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let fbits = jval_to_put_float_bits(heap, v)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 4 > lim { return .Err("BufferOverflowException") }
+    let be = store.byte_buffers[u].big_endian
+    bb_write_u32(mut store.byte_buffers[u].bytes, pos, fbits, be)
+    store.byte_buffers[u].pos += 4u32
+    .Ok(bb_val)
+}
+
+pub fn bb_put_float_abs(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let fbits = jval_to_put_float_bits(heap, v)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 4 > lim { return .Err("IndexOutOfBoundsException") }
+    let be = store.byte_buffers[u].big_endian
+    bb_write_u32(mut store.byte_buffers[u].bytes, idx.to_u64(), fbits, be)
+    .Ok(bb_val)
+}
+
+pub fn bb_put_double_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let dbits = jval_to_put_double_bits(heap, v)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 8 > lim { return .Err("BufferOverflowException") }
+    let be = store.byte_buffers[u].big_endian
+    bb_write_u64(mut store.byte_buffers[u].bytes, pos, dbits, be)
+    store.byte_buffers[u].pos += 8u32
+    .Ok(bb_val)
+}
+
+pub fn bb_put_double_abs(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let dbits = jval_to_put_double_bits(heap, v)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 8 > lim { return .Err("IndexOutOfBoundsException") }
+    let be = store.byte_buffers[u].big_endian
+    bb_write_u64(mut store.byte_buffers[u].bytes, idx.to_u64(), dbits, be)
+    .Ok(bb_val)
+}
+
+pub fn bb_get_byte_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 1 > lim { return .Err("BufferUnderflowException") }
+    let b = store.byte_buffers[u].bytes[pos].to_i8().to_i64()
+    store.byte_buffers[u].pos += 1u32
+    .Ok(jolt.vm.value.JVal.fixnum(b))
+}
+
+pub fn bb_get_byte_abs(heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 1 > lim { return .Err("IndexOutOfBoundsException") }
+    let b = store.byte_buffers[u].bytes[idx.to_u64()].to_i8().to_i64()
+    .Ok(jolt.vm.value.JVal.fixnum(b))
+}
+
+pub fn bb_get_short_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 2 > lim { return .Err("BufferUnderflowException") }
+    let raw = bb_read_u16(store.byte_buffers[u].bytes, pos, store.byte_buffers[u].big_endian)
+    store.byte_buffers[u].pos += 2u32
+    .Ok(jolt.vm.value.JVal.fixnum(raw.to_i16().to_i64()))
+}
+
+pub fn bb_get_short_abs(heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 2 > lim { return .Err("IndexOutOfBoundsException") }
+    let raw = bb_read_u16(store.byte_buffers[u].bytes, idx.to_u64(), store.byte_buffers[u].big_endian)
+    .Ok(jolt.vm.value.JVal.fixnum(raw.to_i16().to_i64()))
+}
+
+pub fn bb_get_int_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 4 > lim { return .Err("BufferUnderflowException") }
+    let raw = bb_read_u32(store.byte_buffers[u].bytes, pos, store.byte_buffers[u].big_endian)
+    store.byte_buffers[u].pos += 4u32
+    .Ok(jolt.vm.value.JVal.fixnum(raw.to_i32().to_i64()))
+}
+
+pub fn bb_get_int_abs(heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 4 > lim { return .Err("IndexOutOfBoundsException") }
+    let raw = bb_read_u32(store.byte_buffers[u].bytes, idx.to_u64(), store.byte_buffers[u].big_endian)
+    .Ok(jolt.vm.value.JVal.fixnum(raw.to_i32().to_i64()))
+}
+
+pub fn bb_get_long_rel(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 8 > lim { return .Err("BufferUnderflowException") }
+    let raw = bb_read_u64(store.byte_buffers[u].bytes, pos, store.byte_buffers[u].big_endian)
+    store.byte_buffers[u].pos += 8u32
+    .Ok(jolt.vm.ops.make_long(mut heap, raw.to_i64()))
+}
+
+pub fn bb_get_long_abs(mut heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 8 > lim { return .Err("IndexOutOfBoundsException") }
+    let raw = bb_read_u64(store.byte_buffers[u].bytes, idx.to_u64(), store.byte_buffers[u].big_endian)
+    .Ok(jolt.vm.ops.make_long(mut heap, raw.to_i64()))
+}
+
+pub fn bb_get_float_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 4 > lim { return .Err("BufferUnderflowException") }
+    let raw = bb_read_u32(store.byte_buffers[u].bytes, pos, store.byte_buffers[u].big_endian)
+    store.byte_buffers[u].pos += 4u32
+    .Ok(jolt.vm.value.JVal.float32_bits(raw))
+}
+
+pub fn bb_get_float_abs(heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 4 > lim { return .Err("IndexOutOfBoundsException") }
+    let raw = bb_read_u32(store.byte_buffers[u].bytes, idx.to_u64(), store.byte_buffers[u].big_endian)
+    .Ok(jolt.vm.value.JVal.float32_bits(raw))
+}
+
+pub fn bb_get_double_rel(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let pos = store.byte_buffers[u].pos.to_u64()
+    let lim = store.byte_buffers[u].limit.to_u64()
+    if pos + 8 > lim { return .Err("BufferUnderflowException") }
+    let raw = bb_read_u64(store.byte_buffers[u].bytes, pos, store.byte_buffers[u].big_endian)
+    store.byte_buffers[u].pos += 8u32
+    .Ok(jolt.vm.ops.make_double_raw(mut heap, raw, false))
+}
+
+pub fn bb_get_double_abs(mut heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let lim = store.byte_buffers[u].limit.to_i64()
+    if idx < 0 || idx + 8 > lim { return .Err("IndexOutOfBoundsException") }
+    let raw = bb_read_u64(store.byte_buffers[u].bytes, idx.to_u64(), store.byte_buffers[u].big_endian)
+    .Ok(jolt.vm.ops.make_double_raw(mut heap, raw, false))
+}
+
+pub fn bb_flip(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    store.byte_buffers[u].limit = store.byte_buffers[u].pos
+    store.byte_buffers[u].pos = 0u32
+    .Ok(bb_val)
+}
+
+pub fn bb_clear(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    store.byte_buffers[u].pos = 0u32
+    store.byte_buffers[u].limit = store.byte_buffers[u].cap
+    .Ok(bb_val)
+}
+
+pub fn bb_rewind(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    store.byte_buffers[u].pos = 0u32
+    .Ok(bb_val)
+}
+
+pub fn bb_remaining(heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let rem = store.byte_buffers[u].limit.to_i64() - store.byte_buffers[u].pos.to_i64()
+    .Ok(jolt.vm.value.JVal.fixnum(if rem > 0 { rem } else { 0 }))
+}
+
+pub fn bb_has_remaining(heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    .Ok(jolt.vm.value.JVal.bool_val(store.byte_buffers[u].pos < store.byte_buffers[u].limit))
+}
+
+pub fn bb_position_get(heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    .Ok(jolt.vm.value.JVal.fixnum(store.byte_buffers[u].pos.to_i64()))
+}
+
+pub fn bb_position_set(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, new_pos: i64) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    if new_pos < 0 || new_pos > store.byte_buffers[u].limit.to_i64() {
+        return .Err("IllegalArgumentException: invalid ByteBuffer position")
+    }
+    store.byte_buffers[u].pos = new_pos.to_u32()
+    .Ok(bb_val)
+}
+
+pub fn bb_limit_get(heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    .Ok(jolt.vm.value.JVal.fixnum(store.byte_buffers[u].limit.to_i64()))
+}
+
+pub fn bb_limit_set(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, new_lim: i64) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    if new_lim < 0 || new_lim > store.byte_buffers[u].cap.to_i64() {
+        return .Err("IllegalArgumentException: invalid ByteBuffer limit")
+    }
+    let lim_u32 = new_lim.to_u32()
+    store.byte_buffers[u].limit = lim_u32
+    if store.byte_buffers[u].pos > lim_u32 {
+        store.byte_buffers[u].pos = lim_u32
+    }
+    .Ok(bb_val)
+}
+
+pub fn bb_capacity(heap: jolt.vm.heap.Heap, store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    .Ok(jolt.vm.value.JVal.fixnum(store.byte_buffers[u].cap.to_i64()))
+}
+
+pub fn bb_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let copy: Vec<u8> = Vec.with_capacity(store.byte_buffers[u].bytes.len())
+    for b in store.byte_buffers[u].bytes {
+        copy.push(b)
+    }
+    let pidx = store.byte_arrays.len().to_u32()
+    store.byte_arrays.push(move copy)
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY, JVM_KIND_BYTE_ARRAY, pidx))
+}
+
+pub fn bb_as_float_buffer(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = bb_get_idx(heap, store, bb_val)?
+    let byte_off = store.byte_buffers[u].pos
+    let rem_bytes = if store.byte_buffers[u].limit > byte_off {
+        store.byte_buffers[u].limit - byte_off
+    } else {
+        0u32
+    }
+    let fcap = rem_bytes / 4u32
+    let be = store.byte_buffers[u].big_endian
+    let pidx = store.float_buffers.len().to_u32()
+    store.float_buffers.push(FloatBufView {
+        backing_bb_idx: u.to_u32()
+        byte_offset: byte_off
+        pos: 0u32
+        limit: fcap
+        cap: fcap
+        big_endian: be
+    })
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FLOAT_BUFFER, JVM_KIND_FLOAT_BUFFER, pidx))
+}
+
+priv fn fb_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, fb_val: jolt.vm.value.JVal) -> Result<u64, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, fb_val) else {
+        return .Err("ClassCastException: expected FloatBuffer")
+    }
+    if kind != JVM_KIND_FLOAT_BUFFER || pidx.to_u64() >= store.float_buffers.len() {
+        return .Err("ClassCastException: expected FloatBuffer")
+    }
+    .Ok(pidx.to_u64())
+}
+
+pub fn fb_put_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, fb_val: jolt.vm.value.JVal, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = fb_get_idx(heap, store, fb_val)?
+    let fbits = jval_to_put_float_bits(heap, v)?
+    let pos = store.float_buffers[u].pos
+    let lim = store.float_buffers[u].limit
+    if pos >= lim { return .Err("BufferOverflowException") }
+    let bb_idx = store.float_buffers[u].backing_bb_idx.to_u64()
+    let boff = store.float_buffers[u].byte_offset.to_u64() + (pos.to_u64() * 4)
+    let be = store.float_buffers[u].big_endian
+    bb_write_u32(mut store.byte_buffers[bb_idx].bytes, boff, fbits, be)
+    store.float_buffers[u].pos += 1u32
+    .Ok(fb_val)
+}
+
+pub fn fb_put_abs(heap: jolt.vm.heap.Heap, mut store: JvmStore, fb_val: jolt.vm.value.JVal, idx: i64, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = fb_get_idx(heap, store, fb_val)?
+    let fbits = jval_to_put_float_bits(heap, v)?
+    let lim = store.float_buffers[u].limit.to_i64()
+    if idx < 0 || idx >= lim { return .Err("IndexOutOfBoundsException") }
+    let bb_idx = store.float_buffers[u].backing_bb_idx.to_u64()
+    let boff = store.float_buffers[u].byte_offset.to_u64() + (idx.to_u64() * 4)
+    let be = store.float_buffers[u].big_endian
+    bb_write_u32(mut store.byte_buffers[bb_idx].bytes, boff, fbits, be)
+    .Ok(fb_val)
+}
+
+pub fn fb_get_rel(heap: jolt.vm.heap.Heap, mut store: JvmStore, fb_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = fb_get_idx(heap, store, fb_val)?
+    let pos = store.float_buffers[u].pos
+    let lim = store.float_buffers[u].limit
+    if pos >= lim { return .Err("BufferUnderflowException") }
+    let bb_idx = store.float_buffers[u].backing_bb_idx.to_u64()
+    let boff = store.float_buffers[u].byte_offset.to_u64() + (pos.to_u64() * 4)
+    let be = store.float_buffers[u].big_endian
+    let raw = bb_read_u32(store.byte_buffers[bb_idx].bytes, boff, be)
+    store.float_buffers[u].pos += 1u32
+    .Ok(jolt.vm.value.JVal.float32_bits(raw))
+}
+
+pub fn fb_get_abs(heap: jolt.vm.heap.Heap, store: JvmStore, fb_val: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
+    let u = fb_get_idx(heap, store, fb_val)?
+    let lim = store.float_buffers[u].limit.to_i64()
+    if idx < 0 || idx >= lim { return .Err("IndexOutOfBoundsException") }
+    let bb_idx = store.float_buffers[u].backing_bb_idx.to_u64()
+    let boff = store.float_buffers[u].byte_offset.to_u64() + (idx.to_u64() * 4)
+    let be = store.float_buffers[u].big_endian
+    let raw = bb_read_u32(store.byte_buffers[bb_idx].bytes, boff, be)
+    .Ok(jolt.vm.value.JVal.float32_bits(raw))
+}
+
+// ============================================================================
+// 3. java.util.ArrayDeque
+// ============================================================================
+
+pub fn deque_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
+    let pidx = store.array_deques.len().to_u32()
+    store.array_deques.push([])
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ARRAY_DEQUE, JVM_KIND_ARRAY_DEQUE, pidx)
+}
+
+priv fn deque_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<u64, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, dq_val) else {
+        return .Err("ClassCastException: expected ArrayDeque")
+    }
+    if kind != JVM_KIND_ARRAY_DEQUE || pidx.to_u64() >= store.array_deques.len() {
+        return .Err("ClassCastException: expected ArrayDeque")
+    }
+    .Ok(pidx.to_u64())
+}
+
+pub fn deque_add_first(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if item.is_nil() {
+        return .Err("NullPointerException")
+    }
+    let u = deque_get_idx(heap, store, dq_val)?
+    let next: Vec<jolt.vm.value.JVal> = Vec.with_capacity(store.array_deques[u].len() + 1)
+    next.push(item)
+    for x in store.array_deques[u] {
+        next.push(x)
+    }
+    store.array_deques[u] = move next
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn deque_add_last(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if item.is_nil() {
+        return .Err("NullPointerException")
+    }
+    let u = deque_get_idx(heap, store, dq_val)?
+    store.array_deques[u].push(item)
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn deque_add(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    deque_add_last(heap, mut store, dq_val, item)?
+    .Ok(jolt.vm.value.JVal.true_val())
+}
+
+pub fn deque_remove_first(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = deque_get_idx(heap, store, dq_val)?
+    if store.array_deques[u].is_empty() {
+        return .Err("NoSuchElementException")
+    }
+    let first = store.array_deques[u][0]
+    let next: Vec<jolt.vm.value.JVal> = Vec.with_capacity(store.array_deques[u].len() - 1)
+    let i: u64 = 1
+    while i < store.array_deques[u].len() {
+        next.push(store.array_deques[u][i])
+        i += 1
+    }
+    store.array_deques[u] = move next
+    .Ok(first)
+}
+
+pub fn deque_remove_last(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = deque_get_idx(heap, store, dq_val)?
+    let n = store.array_deques[u].len()
+    if n == 0 {
+        return .Err("NoSuchElementException")
+    }
+    let last = store.array_deques[u][n - 1]
+    store.array_deques[u].truncate(n - 1)
+    .Ok(last)
+}
+
+pub fn deque_peek_first(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = deque_get_idx(heap, store, dq_val)?
+    if store.array_deques[u].is_empty() {
+        .Ok(jolt.vm.value.JVal.nil())
+    } else {
+        .Ok(store.array_deques[u][0])
+    }
+}
+
+pub fn deque_peek_last(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = deque_get_idx(heap, store, dq_val)?
+    let n = store.array_deques[u].len()
+    if n == 0 {
+        .Ok(jolt.vm.value.JVal.nil())
+    } else {
+        .Ok(store.array_deques[u][n - 1])
+    }
+}
+
+pub fn deque_poll_first(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = deque_get_idx(heap, store, dq_val)?
+    if store.array_deques[u].is_empty() {
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    deque_remove_first(heap, mut store, dq_val)
+}
+
+pub fn deque_poll_last(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = deque_get_idx(heap, store, dq_val)?
+    if store.array_deques[u].is_empty() {
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    deque_remove_last(heap, mut store, dq_val)
+}
+
+pub fn deque_size(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = deque_get_idx(heap, store, dq_val)?
+    .Ok(jolt.vm.value.JVal.fixnum(store.array_deques[u].len().to_i64()))
+}
+
+pub fn deque_is_empty(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = deque_get_idx(heap, store, dq_val)?
+    .Ok(jolt.vm.value.JVal.bool_val(store.array_deques[u].is_empty()))
+}
+
+pub fn deque_contains(heap: jolt.vm.heap.Heap, store: JvmStore, dq_val: jolt.vm.value.JVal, target: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = deque_get_idx(heap, store, dq_val)?
+    for x in store.array_deques[u] {
+        if jvm_obj_equals(heap, store, x, target) {
+            return .Ok(jolt.vm.value.JVal.true_val())
+        }
+    }
+    .Ok(jolt.vm.value.JVal.false_val())
+}
+
+pub fn deque_clear(heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = deque_get_idx(heap, store, dq_val)?
+    store.array_deques[u].clear()
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn deque_to_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = deque_get_idx(heap, store, dq_val)?
+    let copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(store.array_deques[u].len())
+    for x in store.array_deques[u] {
+        copy.push(x)
+    }
+    let pidx = store.obj_arrays.len().to_u32()
+    store.obj_arrays.push(move copy)
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY, JVM_KIND_OBJ_ARRAY, pidx))
+}
+
+// ============================================================================
+// 4. java.util.ArrayList
+// ============================================================================
+
+pub fn array_list_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
+    let pidx = store.array_lists.len().to_u32()
+    store.array_lists.push([])
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ARRAY_LIST, JVM_KIND_ARRAY_LIST, pidx)
+}
+
+pub fn array_list_from_slice(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    let copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+    for x in items {
+        copy.push(x)
+    }
+    let pidx = store.array_lists.len().to_u32()
+    store.array_lists.push(move copy)
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ARRAY_LIST, JVM_KIND_ARRAY_LIST, pidx)
+}
+
+priv fn array_list_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, al_val: jolt.vm.value.JVal) -> Result<u64, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, al_val) else {
+        return .Err("ClassCastException: expected ArrayList")
+    }
+    if kind != JVM_KIND_ARRAY_LIST || pidx.to_u64() >= store.array_lists.len() {
+        return .Err("ClassCastException: expected ArrayList")
+    }
+    .Ok(pidx.to_u64())
+}
+
+pub fn array_list_add(heap: jolt.vm.heap.Heap, mut store: JvmStore, al_val: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    store.array_lists[u].push(item)
+    .Ok(jolt.vm.value.JVal.true_val())
+}
+
+pub fn array_list_add_at(heap: jolt.vm.heap.Heap, mut store: JvmStore, al_val: jolt.vm.value.JVal, idx: i64, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    let len = store.array_lists[u].len().to_i64()
+    if idx < 0 || idx > len {
+        return .Err("IndexOutOfBoundsException")
+    }
+    let next: Vec<jolt.vm.value.JVal> = Vec.with_capacity((len + 1).to_u64())
+    let i: i64 = 0
+    while i < idx {
+        next.push(store.array_lists[u][i.to_u64()])
+        i += 1
+    }
+    next.push(item)
+    while i < len {
+        next.push(store.array_lists[u][i.to_u64()])
+        i += 1
+    }
+    store.array_lists[u] = move next
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn array_list_get(heap: jolt.vm.heap.Heap, store: JvmStore, al_val: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    if idx < 0 || idx.to_u64() >= store.array_lists[u].len() {
+        return .Err("IndexOutOfBoundsException")
+    }
+    .Ok(store.array_lists[u][idx.to_u64()])
+}
+
+pub fn array_list_set(heap: jolt.vm.heap.Heap, mut store: JvmStore, al_val: jolt.vm.value.JVal, idx: i64, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    if idx < 0 || idx.to_u64() >= store.array_lists[u].len() {
+        return .Err("IndexOutOfBoundsException")
+    }
+    let prev = store.array_lists[u][idx.to_u64()]
+    store.array_lists[u][idx.to_u64()] = item
+    .Ok(prev)
+}
+
+pub fn array_list_remove_at(heap: jolt.vm.heap.Heap, mut store: JvmStore, al_val: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    let len = store.array_lists[u].len().to_i64()
+    if idx < 0 || idx >= len {
+        return .Err("IndexOutOfBoundsException")
+    }
+    let removed = store.array_lists[u][idx.to_u64()]
+    let next: Vec<jolt.vm.value.JVal> = Vec.with_capacity((len - 1).to_u64())
+    let i: i64 = 0
+    while i < len {
+        if i != idx {
+            next.push(store.array_lists[u][i.to_u64()])
+        }
+        i += 1
+    }
+    store.array_lists[u] = move next
+    .Ok(removed)
+}
+
+pub fn array_list_remove_obj(heap: jolt.vm.heap.Heap, mut store: JvmStore, al_val: jolt.vm.value.JVal, target: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < store.array_lists[u].len() {
+        if jvm_obj_equals(heap, store, store.array_lists[u][i], target) {
+            found = .Some(i)
+            break
+        }
+        i += 1
+    }
+    match found {
+        .Some(pos) => {
+            array_list_remove_at(heap, mut store, al_val, pos.to_i64())?
+            .Ok(jolt.vm.value.JVal.true_val())
+        }
+        .None => .Ok(jolt.vm.value.JVal.false_val())
+    }
+}
+
+pub fn array_list_size(heap: jolt.vm.heap.Heap, store: JvmStore, al_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    .Ok(jolt.vm.value.JVal.fixnum(store.array_lists[u].len().to_i64()))
+}
+
+pub fn array_list_is_empty(heap: jolt.vm.heap.Heap, store: JvmStore, al_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    .Ok(jolt.vm.value.JVal.bool_val(store.array_lists[u].is_empty()))
+}
+
+pub fn array_list_index_of(heap: jolt.vm.heap.Heap, store: JvmStore, al_val: jolt.vm.value.JVal, target: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    let i: u64 = 0
+    while i < store.array_lists[u].len() {
+        if jvm_obj_equals(heap, store, store.array_lists[u][i], target) {
+            return .Ok(jolt.vm.value.JVal.fixnum(i.to_i64()))
+        }
+        i += 1
+    }
+    .Ok(jolt.vm.value.JVal.fixnum(-1))
+}
+
+pub fn array_list_last_index_of(heap: jolt.vm.heap.Heap, store: JvmStore, al_val: jolt.vm.value.JVal, target: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    let i = store.array_lists[u].len()
+    while i > 0 {
+        i -= 1
+        if jvm_obj_equals(heap, store, store.array_lists[u][i], target) {
+            return .Ok(jolt.vm.value.JVal.fixnum(i.to_i64()))
+        }
+    }
+    .Ok(jolt.vm.value.JVal.fixnum(-1))
+}
+
+pub fn array_list_contains(heap: jolt.vm.heap.Heap, store: JvmStore, al_val: jolt.vm.value.JVal, target: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let idx_v = array_list_index_of(heap, store, al_val, target)?
+    .Ok(jolt.vm.value.JVal.bool_val(idx_v.as_fixnum() >= 0))
+}
+
+pub fn array_list_clear(heap: jolt.vm.heap.Heap, mut store: JvmStore, al_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    store.array_lists[u].clear()
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn array_list_to_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, al_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = array_list_get_idx(heap, store, al_val)?
+    let copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(store.array_lists[u].len())
+    for x in store.array_lists[u] {
+        copy.push(x)
+    }
+    let pidx = store.obj_arrays.len().to_u32()
+    store.obj_arrays.push(move copy)
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY, JVM_KIND_OBJ_ARRAY, pidx))
+}
+
+priv fn array_list_equals(heap: jolt.vm.heap.Heap, store: JvmStore, al_idx: u32, other: jolt.vm.value.JVal) -> bool {
+    let u = al_idx.to_u64()
+    if get_jvm_obj(heap, other) is .Some((_, okind, opidx)) {
+        if okind == JVM_KIND_ARRAY_LIST && opidx.to_u64() < store.array_lists.len() {
+            let ou = opidx.to_u64()
+            if store.array_lists[u].len() != store.array_lists[ou].len() {
+                return false
+            }
+            for i in 0..store.array_lists[u].len() {
+                if !jvm_obj_equals(heap, store, store.array_lists[u][i], store.array_lists[ou][i]) {
+                    return false
+                }
+            }
+            return true
+        }
+        return false
+    }
+    // Java List.equals also succeeds against Clojure PersistentVector / PersistentList!
+    if other.is_obj() {
+        let ou = other.as_obj_id().to_u64()
+        if ou < heap.objs.len() && heap.objs[ou].alive {
+            if heap.objs[ou].obj is .Vector { .. } | .SubVec { .. } | .EmptyList { .. } | .List { .. } {
+                let n = jolt.vm.ops.coll_count(heap, other).to_u64()
+                if n != store.array_lists[u].len() {
+                    return false
+                }
+                for i in 0..n {
+                    let item = jolt.vm.ops.coll_nth(heap, other, i.to_u32()).ok() ?? jolt.vm.value.JVal.nil()
+                    if !jvm_obj_equals(heap, store, store.array_lists[u][i], item) {
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 5. java.util.HashMap & java.util.HashSet (uses ops.jvm_equals: 0.0 != -0.0, NaN == NaN)
+// ============================================================================
+
+priv fn make_empty_map_buckets(cap: u64) -> Vec<Vec<JvmMapEntry>> {
+    let b: Vec<Vec<JvmMapEntry>> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        b.push([])
+    }
+    move b
+}
+
+priv fn make_empty_set_buckets(cap: u64) -> Vec<Vec<JvmSetEntry>> {
+    let b: Vec<Vec<JvmSetEntry>> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        b.push([])
+    }
+    move b
+}
+
+@overflow(wrap)
+priv fn bucket_index(h: i32, num_buckets: u64) -> u64 {
+    let uh = h.to_u32()
+    let spread = (uh ^ (uh >> 16u32)).to_u64()
+    spread & (num_buckets - 1)
+}
+
+pub fn hash_map_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
+    let pidx = store.hash_maps.len().to_u32()
+    store.hash_maps.push(JvmHashMapData {
+        buckets: make_empty_map_buckets(16)
+        count: 0u32
+    })
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_HASH_MAP, JVM_KIND_HASH_MAP, pidx)
+}
+
+priv fn hash_map_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, hm_val: jolt.vm.value.JVal) -> Result<u64, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, hm_val) else {
+        return .Err("ClassCastException: expected HashMap")
+    }
+    if kind != JVM_KIND_HASH_MAP || pidx.to_u64() >= store.hash_maps.len() {
+        return .Err("ClassCastException: expected HashMap")
+    }
+    .Ok(pidx.to_u64())
+}
+
+priv fn hash_map_rehash(mut hm: JvmHashMapData) {
+    let new_cap = hm.buckets.len() * 2
+    let next = make_empty_map_buckets(new_cap)
+    for bucket in hm.buckets {
+        for entry in bucket {
+            let bidx = bucket_index(entry.hash, new_cap)
+            next[bidx].push(JvmMapEntry { hash: entry.hash, key: entry.key, val: entry.val })
+        }
+    }
+    hm.buckets = move next
+}
+
+pub fn hash_map_put(heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jolt.vm.value.JVal, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_map_get_idx(heap, store, hm_val)?
+    let h = jvm_hash_code(heap, store, key)
+    let nb = store.hash_maps[u].buckets.len()
+    let bidx = bucket_index(h, nb)
+    let found_pos: Option<u64> = .None
+    let i: u64 = 0
+    while i < store.hash_maps[u].buckets[bidx].len() {
+        let entry = store.hash_maps[u].buckets[bidx][i]
+        if entry.hash == h && jvm_obj_equals(heap, store, entry.key, key) {
+            found_pos = .Some(i)
+            break
+        }
+        i += 1
+    }
+    if found_pos is .Some(pos) {
+        let prev = store.hash_maps[u].buckets[bidx][pos].val
+        store.hash_maps[u].buckets[bidx][pos].val = val
+        return .Ok(prev)
+    }
+    store.hash_maps[u].buckets[bidx].push(JvmMapEntry { hash: h, key, val })
+    store.hash_maps[u].count += 1u32
+    if store.hash_maps[u].count.to_u64() * 4 >= nb * 3 {
+        hash_map_rehash(mut store.hash_maps[u])
+    }
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn hash_map_get(heap: jolt.vm.heap.Heap, store: JvmStore, hm_val: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_map_get_idx(heap, store, hm_val)?
+    let h = jvm_hash_code(heap, store, key)
+    let bidx = bucket_index(h, store.hash_maps[u].buckets.len())
+    for entry in store.hash_maps[u].buckets[bidx] {
+        if entry.hash == h && jvm_obj_equals(heap, store, entry.key, key) {
+            return .Ok(entry.val)
+        }
+    }
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn hash_map_contains_key(heap: jolt.vm.heap.Heap, store: JvmStore, hm_val: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_map_get_idx(heap, store, hm_val)?
+    let h = jvm_hash_code(heap, store, key)
+    let bidx = bucket_index(h, store.hash_maps[u].buckets.len())
+    for entry in store.hash_maps[u].buckets[bidx] {
+        if entry.hash == h && jvm_obj_equals(heap, store, entry.key, key) {
+            return .Ok(jolt.vm.value.JVal.true_val())
+        }
+    }
+    .Ok(jolt.vm.value.JVal.false_val())
+}
+
+pub fn hash_map_remove(heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_map_get_idx(heap, store, hm_val)?
+    let h = jvm_hash_code(heap, store, key)
+    let bidx = bucket_index(h, store.hash_maps[u].buckets.len())
+    let found_pos: Option<u64> = .None
+    let i: u64 = 0
+    while i < store.hash_maps[u].buckets[bidx].len() {
+        let entry = store.hash_maps[u].buckets[bidx][i]
+        if entry.hash == h && jvm_obj_equals(heap, store, entry.key, key) {
+            found_pos = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(pos) = found_pos else {
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    let prev = store.hash_maps[u].buckets[bidx][pos].val
+    let next_bucket: Vec<JvmMapEntry> = []
+    let j: u64 = 0
+    while j < store.hash_maps[u].buckets[bidx].len() {
+        if j != pos {
+            let e = store.hash_maps[u].buckets[bidx][j]
+            next_bucket.push(JvmMapEntry { hash: e.hash, key: e.key, val: e.val })
+        }
+        j += 1
+    }
+    store.hash_maps[u].buckets[bidx] = move next_bucket
+    store.hash_maps[u].count -= 1u32
+    .Ok(prev)
+}
+
+pub fn hash_map_size(heap: jolt.vm.heap.Heap, store: JvmStore, hm_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_map_get_idx(heap, store, hm_val)?
+    .Ok(jolt.vm.value.JVal.fixnum(store.hash_maps[u].count.to_i64()))
+}
+
+pub fn hash_map_is_empty(heap: jolt.vm.heap.Heap, store: JvmStore, hm_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_map_get_idx(heap, store, hm_val)?
+    .Ok(jolt.vm.value.JVal.bool_val(store.hash_maps[u].count == 0u32))
+}
+
+pub fn hash_map_clear(heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_map_get_idx(heap, store, hm_val)?
+    store.hash_maps[u].buckets = make_empty_map_buckets(16)
+    store.hash_maps[u].count = 0u32
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn hash_map_key_set(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_map_get_idx(heap, store, hm_val)?
+    let keys: Vec<jolt.vm.value.JVal> = []
+    for bucket in store.hash_maps[u].buckets {
+        for entry in bucket {
+            keys.push(entry.key)
+        }
+    }
+    let hs = hash_set_new(mut heap, mut store)
+    for k in keys {
+        hash_set_add(heap, mut store, hs, k)?
+    }
+    .Ok(hs)
+}
+
+pub fn hash_map_values(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_map_get_idx(heap, store, hm_val)?
+    let vals: Vec<jolt.vm.value.JVal> = []
+    for bucket in store.hash_maps[u].buckets {
+        for entry in bucket {
+            vals.push(entry.val)
+        }
+    }
+    .Ok(array_list_from_slice(mut heap, mut store, vals))
+}
+
+priv fn hash_map_equals(heap: jolt.vm.heap.Heap, store: JvmStore, hm_idx: u32, other: jolt.vm.value.JVal) -> bool {
+    let u = hm_idx.to_u64()
+    if get_jvm_obj(heap, other) is .Some((_, okind, opidx)) {
+        if okind == JVM_KIND_HASH_MAP && opidx.to_u64() < store.hash_maps.len() {
+            let ou = opidx.to_u64()
+            if store.hash_maps[u].count != store.hash_maps[ou].count {
+                return false
+            }
+            for bucket in store.hash_maps[u].buckets {
+                for entry in bucket {
+                    let bidx = bucket_index(entry.hash, store.hash_maps[ou].buckets.len())
+                    let matched = false
+                    for oe in store.hash_maps[ou].buckets[bidx] {
+                        if oe.hash == entry.hash && jvm_obj_equals(heap, store, oe.key, entry.key) {
+                            if jvm_obj_equals(heap, store, oe.val, entry.val) {
+                                matched = true
+                            }
+                            break
+                        }
+                    }
+                    if !matched {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+        return false
+    }
+    // Java Map.equals also compares against Clojure PersistentMap using Object.equals!
+    if other.is_obj() {
+        let ou = other.as_obj_id().to_u64()
+        if ou < heap.objs.len() && heap.objs[ou].alive {
+            if heap.objs[ou].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } {
+                if jolt.vm.ops.map_count(heap, other) != store.hash_maps[u].count {
+                    return false
+                }
+                let other_entries = jolt.vm.ops.map_entries_raw(heap, other)
+                for bucket in store.hash_maps[u].buckets {
+                    for entry in bucket {
+                        let matched = false
+                        for pair in other_entries {
+                            if jvm_obj_equals(heap, store, pair.0, entry.key) {
+                                if jvm_obj_equals(heap, store, pair.1, entry.val) {
+                                    matched = true
+                                }
+                                break
+                            }
+                        }
+                        if !matched {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn hash_set_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
+    let pidx = store.hash_sets.len().to_u32()
+    store.hash_sets.push(JvmHashSetData {
+        buckets: make_empty_set_buckets(16)
+        count: 0u32
+    })
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_HASH_SET, JVM_KIND_HASH_SET, pidx)
+}
+
+priv fn hash_set_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, hs_val: jolt.vm.value.JVal) -> Result<u64, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, hs_val) else {
+        return .Err("ClassCastException: expected HashSet")
+    }
+    if kind != JVM_KIND_HASH_SET || pidx.to_u64() >= store.hash_sets.len() {
+        return .Err("ClassCastException: expected HashSet")
+    }
+    .Ok(pidx.to_u64())
+}
+
+priv fn hash_set_rehash(mut hs: JvmHashSetData) {
+    let new_cap = hs.buckets.len() * 2
+    let next = make_empty_set_buckets(new_cap)
+    for bucket in hs.buckets {
+        for entry in bucket {
+            let bidx = bucket_index(entry.hash, new_cap)
+            next[bidx].push(JvmSetEntry { hash: entry.hash, item: entry.item })
+        }
+    }
+    hs.buckets = move next
+}
+
+pub fn hash_set_add(heap: jolt.vm.heap.Heap, mut store: JvmStore, hs_val: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_set_get_idx(heap, store, hs_val)?
+    let h = jvm_hash_code(heap, store, item)
+    let nb = store.hash_sets[u].buckets.len()
+    let bidx = bucket_index(h, nb)
+    for entry in store.hash_sets[u].buckets[bidx] {
+        if entry.hash == h && jvm_obj_equals(heap, store, entry.item, item) {
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+    }
+    store.hash_sets[u].buckets[bidx].push(JvmSetEntry { hash: h, item })
+    store.hash_sets[u].count += 1u32
+    if store.hash_sets[u].count.to_u64() * 4 >= nb * 3 {
+        hash_set_rehash(mut store.hash_sets[u])
+    }
+    .Ok(jolt.vm.value.JVal.true_val())
+}
+
+pub fn hash_set_contains(heap: jolt.vm.heap.Heap, store: JvmStore, hs_val: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_set_get_idx(heap, store, hs_val)?
+    let h = jvm_hash_code(heap, store, item)
+    let bidx = bucket_index(h, store.hash_sets[u].buckets.len())
+    for entry in store.hash_sets[u].buckets[bidx] {
+        if entry.hash == h && jvm_obj_equals(heap, store, entry.item, item) {
+            return .Ok(jolt.vm.value.JVal.true_val())
+        }
+    }
+    .Ok(jolt.vm.value.JVal.false_val())
+}
+
+pub fn hash_set_remove(heap: jolt.vm.heap.Heap, mut store: JvmStore, hs_val: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_set_get_idx(heap, store, hs_val)?
+    let h = jvm_hash_code(heap, store, item)
+    let bidx = bucket_index(h, store.hash_sets[u].buckets.len())
+    let found_pos: Option<u64> = .None
+    let i: u64 = 0
+    while i < store.hash_sets[u].buckets[bidx].len() {
+        let entry = store.hash_sets[u].buckets[bidx][i]
+        if entry.hash == h && jvm_obj_equals(heap, store, entry.item, item) {
+            found_pos = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(pos) = found_pos else {
+        return .Ok(jolt.vm.value.JVal.false_val())
+    }
+    let next_bucket: Vec<JvmSetEntry> = []
+    let j: u64 = 0
+    while j < store.hash_sets[u].buckets[bidx].len() {
+        if j != pos {
+            let e = store.hash_sets[u].buckets[bidx][j]
+            next_bucket.push(JvmSetEntry { hash: e.hash, item: e.item })
+        }
+        j += 1
+    }
+    store.hash_sets[u].buckets[bidx] = move next_bucket
+    store.hash_sets[u].count -= 1u32
+    .Ok(jolt.vm.value.JVal.true_val())
+}
+
+pub fn hash_set_size(heap: jolt.vm.heap.Heap, store: JvmStore, hs_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_set_get_idx(heap, store, hs_val)?
+    .Ok(jolt.vm.value.JVal.fixnum(store.hash_sets[u].count.to_i64()))
+}
+
+pub fn hash_set_is_empty(heap: jolt.vm.heap.Heap, store: JvmStore, hs_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_set_get_idx(heap, store, hs_val)?
+    .Ok(jolt.vm.value.JVal.bool_val(store.hash_sets[u].count == 0u32))
+}
+
+pub fn hash_set_clear(heap: jolt.vm.heap.Heap, mut store: JvmStore, hs_val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let u = hash_set_get_idx(heap, store, hs_val)?
+    store.hash_sets[u].buckets = make_empty_set_buckets(16)
+    store.hash_sets[u].count = 0u32
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+priv fn hash_set_equals(heap: jolt.vm.heap.Heap, store: JvmStore, hs_idx: u32, other: jolt.vm.value.JVal) -> bool {
+    let u = hs_idx.to_u64()
+    if get_jvm_obj(heap, other) is .Some((_, okind, opidx)) {
+        if okind == JVM_KIND_HASH_SET && opidx.to_u64() < store.hash_sets.len() {
+            let ou = opidx.to_u64()
+            if store.hash_sets[u].count != store.hash_sets[ou].count {
+                return false
+            }
+            for bucket in store.hash_sets[u].buckets {
+                for entry in bucket {
+                    let bidx = bucket_index(entry.hash, store.hash_sets[ou].buckets.len())
+                    let found = for oe in store.hash_sets[ou].buckets[bidx] {
+                        if oe.hash == entry.hash && jvm_obj_equals(heap, store, oe.item, entry.item) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !found {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 6. java.util.UUID
+// ============================================================================
+
+priv fn hex_nibble_char(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+@overflow(wrap)
+priv fn push_hex_u64(mut out: str, val: u64, digits: u64) {
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let shift = i * 4
+        let nib = ((val >> shift) & 0xfu64).to_u8()
+        std.text.push_byte(mut out, hex_nibble_char(nib) & 127u8)
+    }
+}
+
+@overflow(wrap)
+pub fn format_uuid(u: UuidData) -> str {
+    let m = u.msb.to_u64()
+    let l = u.lsb.to_u64()
+    let out = ""
+    push_hex_u64(mut out, (m >> 32u64) & 0xffff_ffffu64, 8)
+    out.push("-")
+    push_hex_u64(mut out, (m >> 16u64) & 0xffffu64, 4)
+    out.push("-")
+    push_hex_u64(mut out, m & 0xffffu64, 4)
+    out.push("-")
+    push_hex_u64(mut out, (l >> 48u64) & 0xffffu64, 4)
+    out.push("-")
+    push_hex_u64(mut out, l & 0x0000_ffff_ffff_ffffu64, 12)
+    move out
+}
+
+@overflow(wrap)
+priv fn parse_hex_field(s: str, max_digits: u64) -> Result<u64, str> {
+    let bytes = std.bytes.of_str(s)
+    if bytes.is_empty() || bytes.len() > max_digits {
+        return .Err("IllegalArgumentException: Invalid UUID string")
+    }
+    let acc: u64 = 0
+    for b in bytes {
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            return .Err("IllegalArgumentException: Invalid UUID string")
+        }
+        acc = (acc << 4u64) | d
+    }
+    .Ok(acc)
+}
+
+pub fn uuid_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, msb: i64, lsb: i64) -> jolt.vm.value.JVal {
+    let pidx = store.uuids.len().to_u32()
+    store.uuids.push(UuidData { msb, lsb })
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_UUID, JVM_KIND_UUID, pidx)
+}
+
+@overflow(wrap)
+pub fn uuid_from_string(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, s: str) -> Result<jolt.vm.value.JVal, str> {
+    let parts = s.split("-")
+    if parts.len() != 5 {
+        return .Err("IllegalArgumentException: Invalid UUID string: $s")
+    }
+    let p0 = parse_hex_field(parts[0], 8)?
+    let p1 = parse_hex_field(parts[1], 4)?
+    let p2 = parse_hex_field(parts[2], 4)?
+    let p3 = parse_hex_field(parts[3], 4)?
+    let p4 = parse_hex_field(parts[4], 12)?
+    let msb = ((p0 << 32u64) | (p1 << 16u64) | p2).to_i64()
+    let lsb = ((p3 << 48u64) | p4).to_i64()
+    .Ok(uuid_new(mut heap, mut store, msb, lsb))
+}
+
+@overflow(wrap)
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state += 0x9e37_79b9_7f4a_7c15u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+pub fn uuid_random_pure(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
+    let r1 = splitmix64_next(mut store.rng_state)
+    let r2 = splitmix64_next(mut store.rng_state)
+    let msb = ((r1 & 0xffff_ffff_ffff_0fffu64) | 0x0000_0000_0000_4000u64).to_i64()
+    let lsb = ((r2 & 0x3fff_ffff_ffff_ffffu64) | 0x8000_0000_0000_0000u64).to_i64()
+    uuid_new(mut heap, mut store, msb, lsb)
+}
+
+pub fn uuid_random(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => return uuid_random_pure(mut heap, mut store)
+    }
+    if bytes.len() < 16 {
+        return uuid_random_pure(mut heap, mut store)
+    }
+    let m = bb_read_u64(bytes, 0, true)
+    let l = bb_read_u64(bytes, 8, true)
+    let msb = ((m & 0xffff_ffff_ffff_0fffu64) | 0x0000_0000_0000_4000u64).to_i64()
+    let lsb = ((l & 0x3fff_ffff_ffff_ffffu64) | 0x8000_0000_0000_0000u64).to_i64()
+    uuid_new(mut heap, mut store, msb, lsb)
+}
+
+pub fn uuid_get_msb(mut heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, v) else {
+        return .Err("ClassCastException: expected UUID")
+    }
+    if kind != JVM_KIND_UUID || pidx.to_u64() >= store.uuids.len() {
+        return .Err("ClassCastException: expected UUID")
+    }
+    .Ok(jolt.vm.ops.make_long(mut heap, store.uuids[pidx.to_u64()].msb))
+}
+
+pub fn uuid_get_lsb(mut heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, v) else {
+        return .Err("ClassCastException: expected UUID")
+    }
+    if kind != JVM_KIND_UUID || pidx.to_u64() >= store.uuids.len() {
+        return .Err("ClassCastException: expected UUID")
+    }
+    .Ok(jolt.vm.ops.make_long(mut heap, store.uuids[pidx.to_u64()].lsb))
+}
+
+pub fn uuid_to_string(mut heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, v) else {
+        return .Err("ClassCastException: expected UUID")
+    }
+    if kind != JVM_KIND_UUID || pidx.to_u64() >= store.uuids.len() {
+        return .Err("ClassCastException: expected UUID")
+    }
+    .Ok(jolt.vm.heap.alloc_string(mut heap, format_uuid(store.uuids[pidx.to_u64()])))
+}
+
+// ============================================================================
+// 7. java.util.concurrent.atomic.{AtomicLong, AtomicInteger, AtomicReference, AtomicBoolean}
+// ============================================================================
+
+pub fn atomic_long_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: i64) -> jolt.vm.value.JVal {
+    let pidx = store.atomic_longs.len().to_u32()
+    store.atomic_longs.push(init)
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ATOMIC_LONG, JVM_KIND_ATOMIC_LONG, pidx)
+}
+
+pub fn atomic_int_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: i32) -> jolt.vm.value.JVal {
+    let pidx = store.atomic_ints.len().to_u32()
+    store.atomic_ints.push(init)
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ATOMIC_INTEGER, JVM_KIND_ATOMIC_INT, pidx)
+}
+
+pub fn atomic_ref_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let pidx = store.atomic_refs.len().to_u32()
+    store.atomic_refs.push(init)
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ATOMIC_REFERENCE, JVM_KIND_ATOMIC_REF, pidx)
+}
+
+pub fn atomic_bool_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: bool) -> jolt.vm.value.JVal {
+    let pidx = store.atomic_bools.len().to_u32()
+    store.atomic_bools.push(init)
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ATOMIC_BOOLEAN, JVM_KIND_ATOMIC_BOOL, pidx)
+}
+
+@overflow(wrap)
+pub fn atomic_dispatch(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, recv) else {
+        return .Err("ClassCastException: expected atomic object")
+    }
+    let u = pidx.to_u64()
+    if kind == JVM_KIND_ATOMIC_LONG && u < store.atomic_longs.len() {
+        if method == "get" && args.is_empty() {
+            return .Ok(jolt.vm.ops.make_long(mut heap, store.atomic_longs[u]))
+        }
+        if method == "set" && args.len() == 1 {
+            store.atomic_longs[u] = jval_to_i64(heap, args[0])?
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        if method == "getAndSet" && args.len() == 1 {
+            let prev = store.atomic_longs[u]
+            store.atomic_longs[u] = jval_to_i64(heap, args[0])?
+            return .Ok(jolt.vm.ops.make_long(mut heap, prev))
+        }
+        if method == "compareAndSet" && args.len() == 2 {
+            let expect = jval_to_i64(heap, args[0])?
+            let update = jval_to_i64(heap, args[1])?
+            if store.atomic_longs[u] == expect {
+                store.atomic_longs[u] = update
+                return .Ok(jolt.vm.value.JVal.true_val())
+            }
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        if method == "incrementAndGet" && args.is_empty() {
+            store.atomic_longs[u] = store.atomic_longs[u] + 1
+            return .Ok(jolt.vm.ops.make_long(mut heap, store.atomic_longs[u]))
+        }
+        if method == "decrementAndGet" && args.is_empty() {
+            store.atomic_longs[u] = store.atomic_longs[u] - 1
+            return .Ok(jolt.vm.ops.make_long(mut heap, store.atomic_longs[u]))
+        }
+        if method == "getAndIncrement" && args.is_empty() {
+            let prev = store.atomic_longs[u]
+            store.atomic_longs[u] = prev + 1
+            return .Ok(jolt.vm.ops.make_long(mut heap, prev))
+        }
+        if method == "getAndDecrement" && args.is_empty() {
+            let prev = store.atomic_longs[u]
+            store.atomic_longs[u] = prev - 1
+            return .Ok(jolt.vm.ops.make_long(mut heap, prev))
+        }
+        if method == "addAndGet" && args.len() == 1 {
+            let delta = jval_to_i64(heap, args[0])?
+            store.atomic_longs[u] = store.atomic_longs[u] + delta
+            return .Ok(jolt.vm.ops.make_long(mut heap, store.atomic_longs[u]))
+        }
+        if method == "getAndAdd" && args.len() == 1 {
+            let delta = jval_to_i64(heap, args[0])?
+            let prev = store.atomic_longs[u]
+            store.atomic_longs[u] = prev + delta
+            return .Ok(jolt.vm.ops.make_long(mut heap, prev))
+        }
+        return .Err("NoSuchMethodError: AtomicLong.$method")
+    }
+    if kind == JVM_KIND_ATOMIC_INT && u < store.atomic_ints.len() {
+        if method == "get" && args.is_empty() {
+            return .Ok(jolt.vm.value.JVal.fixnum(store.atomic_ints[u].to_i64()))
+        }
+        if method == "set" && args.len() == 1 {
+            store.atomic_ints[u] = jval_to_i64(heap, args[0])?.to_i32()
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        if method == "getAndSet" && args.len() == 1 {
+            let prev = store.atomic_ints[u]
+            store.atomic_ints[u] = jval_to_i64(heap, args[0])?.to_i32()
+            return .Ok(jolt.vm.value.JVal.fixnum(prev.to_i64()))
+        }
+        if method == "compareAndSet" && args.len() == 2 {
+            let expect = jval_to_i64(heap, args[0])?.to_i32()
+            let update = jval_to_i64(heap, args[1])?.to_i32()
+            if store.atomic_ints[u] == expect {
+                store.atomic_ints[u] = update
+                return .Ok(jolt.vm.value.JVal.true_val())
+            }
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        if method == "incrementAndGet" && args.is_empty() {
+            store.atomic_ints[u] = store.atomic_ints[u] + 1i32
+            return .Ok(jolt.vm.value.JVal.fixnum(store.atomic_ints[u].to_i64()))
+        }
+        if method == "decrementAndGet" && args.is_empty() {
+            store.atomic_ints[u] = store.atomic_ints[u] - 1i32
+            return .Ok(jolt.vm.value.JVal.fixnum(store.atomic_ints[u].to_i64()))
+        }
+        if method == "getAndIncrement" && args.is_empty() {
+            let prev = store.atomic_ints[u]
+            store.atomic_ints[u] = prev + 1i32
+            return .Ok(jolt.vm.value.JVal.fixnum(prev.to_i64()))
+        }
+        if method == "getAndDecrement" && args.is_empty() {
+            let prev = store.atomic_ints[u]
+            store.atomic_ints[u] = prev - 1i32
+            return .Ok(jolt.vm.value.JVal.fixnum(prev.to_i64()))
+        }
+        if method == "addAndGet" && args.len() == 1 {
+            let delta = jval_to_i64(heap, args[0])?.to_i32()
+            store.atomic_ints[u] = store.atomic_ints[u] + delta
+            return .Ok(jolt.vm.value.JVal.fixnum(store.atomic_ints[u].to_i64()))
+        }
+        if method == "getAndAdd" && args.len() == 1 {
+            let delta = jval_to_i64(heap, args[0])?.to_i32()
+            let prev = store.atomic_ints[u]
+            store.atomic_ints[u] = prev + delta
+            return .Ok(jolt.vm.value.JVal.fixnum(prev.to_i64()))
+        }
+        return .Err("NoSuchMethodError: AtomicInteger.$method")
+    }
+    if kind == JVM_KIND_ATOMIC_REF && u < store.atomic_refs.len() {
+        if method == "get" && args.is_empty() {
+            return .Ok(store.atomic_refs[u])
+        }
+        if method == "set" && args.len() == 1 {
+            store.atomic_refs[u] = args[0]
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        if method == "getAndSet" && args.len() == 1 {
+            let prev = store.atomic_refs[u]
+            store.atomic_refs[u] = args[0]
+            return .Ok(prev)
+        }
+        if method == "compareAndSet" && args.len() == 2 {
+            if store.atomic_refs[u].word == args[0].word {
+                store.atomic_refs[u] = args[1]
+                return .Ok(jolt.vm.value.JVal.true_val())
+            }
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        return .Err("NoSuchMethodError: AtomicReference.$method")
+    }
+    if kind == JVM_KIND_ATOMIC_BOOL && u < store.atomic_bools.len() {
+        if method == "get" && args.is_empty() {
+            return .Ok(jolt.vm.value.JVal.bool_val(store.atomic_bools[u]))
+        }
+        if method == "set" && args.len() == 1 {
+            store.atomic_bools[u] = jolt.vm.value.is_truthy(args[0])
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        if method == "getAndSet" && args.len() == 1 {
+            let prev = store.atomic_bools[u]
+            store.atomic_bools[u] = jolt.vm.value.is_truthy(args[0])
+            return .Ok(jolt.vm.value.JVal.bool_val(prev))
+        }
+        if method == "compareAndSet" && args.len() == 2 {
+            let expect = jolt.vm.value.is_truthy(args[0])
+            let update = jolt.vm.value.is_truthy(args[1])
+            if store.atomic_bools[u] == expect {
+                store.atomic_bools[u] = update
+                return .Ok(jolt.vm.value.JVal.true_val())
+            }
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        return .Err("NoSuchMethodError: AtomicBoolean.$method")
+    }
+    .Err("ClassCastException: invalid atomic object")
+}
+
+// ============================================================================
+// 8. java.util.zip.CRC32 & java.util.zip.Adler32
+// ============================================================================
+
+pub fn crc32_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
+    let pidx = store.crc32s.len().to_u32()
+    store.crc32s.push(Crc32Data { crc: 0u32 })
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CRC32, JVM_KIND_CRC32, pidx)
+}
+
+@overflow(wrap)
+priv fn crc32_step_byte(table: [u32], crc: u32, b: u8) -> u32 {
+    let c = crc ^ 0xffff_ffffu32
+    let idx = ((c ^ b.to_u32()) & 0xffu32).to_u64()
+    (table[idx] ^ (c >> 8u32)) ^ 0xffff_ffffu32
+}
+
+pub fn crc32_update_byte(heap: jolt.vm.heap.Heap, mut store: JvmStore, recv: jolt.vm.value.JVal, b: i64) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, recv) else {
+        return .Err("ClassCastException: expected CRC32")
+    }
+    if kind != JVM_KIND_CRC32 || pidx.to_u64() >= store.crc32s.len() {
+        return .Err("ClassCastException: expected CRC32")
+    }
+    let u = pidx.to_u64()
+    let next = crc32_step_byte(store.crc32_table, store.crc32s[u].crc, b.to_u8())
+    store.crc32s[u].crc = next
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn crc32_update_bytes(heap: jolt.vm.heap.Heap, mut store: JvmStore, recv: jolt.vm.value.JVal, bytes: [u8]) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, recv) else {
+        return .Err("ClassCastException: expected CRC32")
+    }
+    if kind != JVM_KIND_CRC32 || pidx.to_u64() >= store.crc32s.len() {
+        return .Err("ClassCastException: expected CRC32")
+    }
+    let u = pidx.to_u64()
+    let c = store.crc32s[u].crc
+    for b in bytes {
+        c = crc32_step_byte(store.crc32_table, c, b)
+    }
+    store.crc32s[u].crc = c
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn crc32_update_val(heap: jolt.vm.heap.Heap, mut store: JvmStore, recv: jolt.vm.value.JVal, arg: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if jolt.vm.ops.as_i64_exact(heap, arg) is .Some(n) {
+        return crc32_update_byte(heap, mut store, recv, n)
+    }
+    if get_jvm_obj(heap, arg) is .Some((_, akind, apidx)) {
+        if akind == JVM_KIND_BYTE_ARRAY && apidx.to_u64() < store.byte_arrays.len() {
+            let copy: Vec<u8> = Vec.with_capacity(store.byte_arrays[apidx.to_u64()].len())
+            for b in store.byte_arrays[apidx.to_u64()] {
+                copy.push(b)
+            }
+            return crc32_update_bytes(heap, mut store, recv, copy)
+        }
+    }
+    .Err("ClassCastException: CRC32.update expects int or byte[]")
+}
+
+pub fn crc32_update_slice(heap: jolt.vm.heap.Heap, mut store: JvmStore, recv: jolt.vm.value.JVal, arr: jolt.vm.value.JVal, off: i64, len: i64) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, akind, apidx)) = get_jvm_obj(heap, arr) else {
+        return .Err("ClassCastException: CRC32.update expects byte[]")
+    }
+    if akind != JVM_KIND_BYTE_ARRAY || apidx.to_u64() >= store.byte_arrays.len() {
+        return .Err("ClassCastException: CRC32.update expects byte[]")
+    }
+    let total = store.byte_arrays[apidx.to_u64()].len().to_i64()
+    if off < 0 || len < 0 || off + len > total {
+        return .Err("ArrayIndexOutOfBoundsException")
+    }
+    let slice: Vec<u8> = Vec.with_capacity(len.to_u64())
+    let i: i64 = 0
+    while i < len {
+        slice.push(store.byte_arrays[apidx.to_u64()][(off + i).to_u64()])
+        i += 1
+    }
+    crc32_update_bytes(heap, mut store, recv, slice)
+}
+
+pub fn crc32_get_value(mut heap: jolt.vm.heap.Heap, store: JvmStore, recv: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, recv) else {
+        return .Err("ClassCastException: expected CRC32")
+    }
+    if kind != JVM_KIND_CRC32 || pidx.to_u64() >= store.crc32s.len() {
+        return .Err("ClassCastException: expected CRC32")
+    }
+    .Ok(jolt.vm.ops.make_long(mut heap, store.crc32s[pidx.to_u64()].crc.to_i64()))
+}
+
+pub fn crc32_reset(heap: jolt.vm.heap.Heap, mut store: JvmStore, recv: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, recv) else {
+        return .Err("ClassCastException: expected CRC32")
+    }
+    if kind != JVM_KIND_CRC32 || pidx.to_u64() >= store.crc32s.len() {
+        return .Err("ClassCastException: expected CRC32")
+    }
+    store.crc32s[pidx.to_u64()].crc = 0u32
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn adler32_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
+    let pidx = store.adler32s.len().to_u32()
+    store.adler32s.push(Adler32Data { a: 1u32, b: 0u32 })
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ADLER32, JVM_KIND_ADLER32, pidx)
+}
+
+@overflow(wrap)
+pub fn adler32_update_bytes(heap: jolt.vm.heap.Heap, mut store: JvmStore, recv: jolt.vm.value.JVal, bytes: [u8]) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, recv) else {
+        return .Err("ClassCastException: expected Adler32")
+    }
+    if kind != JVM_KIND_ADLER32 || pidx.to_u64() >= store.adler32s.len() {
+        return .Err("ClassCastException: expected Adler32")
+    }
+    let u = pidx.to_u64()
+    let a = store.adler32s[u].a
+    let b = store.adler32s[u].b
+    for byte in bytes {
+        a = (a + byte.to_u32()) % ADLER32_MOD
+        b = (b + a) % ADLER32_MOD
+    }
+    store.adler32s[u].a = a
+    store.adler32s[u].b = b
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+pub fn adler32_update_val(heap: jolt.vm.heap.Heap, mut store: JvmStore, recv: jolt.vm.value.JVal, arg: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if jolt.vm.ops.as_i64_exact(heap, arg) is .Some(n) {
+        let one: Vec<u8> = [n.to_u8()]
+        return adler32_update_bytes(heap, mut store, recv, one)
+    }
+    if get_jvm_obj(heap, arg) is .Some((_, akind, apidx)) {
+        if akind == JVM_KIND_BYTE_ARRAY && apidx.to_u64() < store.byte_arrays.len() {
+            let copy: Vec<u8> = Vec.with_capacity(store.byte_arrays[apidx.to_u64()].len())
+            for byte in store.byte_arrays[apidx.to_u64()] {
+                copy.push(byte)
+            }
+            return adler32_update_bytes(heap, mut store, recv, copy)
+        }
+    }
+    .Err("ClassCastException: Adler32.update expects int or byte[]")
+}
+
+@overflow(wrap)
+pub fn adler32_get_value(mut heap: jolt.vm.heap.Heap, store: JvmStore, recv: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, recv) else {
+        return .Err("ClassCastException: expected Adler32")
+    }
+    if kind != JVM_KIND_ADLER32 || pidx.to_u64() >= store.adler32s.len() {
+        return .Err("ClassCastException: expected Adler32")
+    }
+    let st = store.adler32s[pidx.to_u64()]
+    let val = ((st.b.to_u64() << 16u64) | st.a.to_u64()).to_i64()
+    .Ok(jolt.vm.ops.make_long(mut heap, val))
+}
+
+pub fn adler32_reset(heap: jolt.vm.heap.Heap, mut store: JvmStore, recv: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, recv) else {
+        return .Err("ClassCastException: expected Adler32")
+    }
+    if kind != JVM_KIND_ADLER32 || pidx.to_u64() >= store.adler32s.len() {
+        return .Err("ClassCastException: expected Adler32")
+    }
+    store.adler32s[pidx.to_u64()].a = 1u32
+    store.adler32s[pidx.to_u64()].b = 0u32
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+// ============================================================================
+// 9. Primitive & Object arrays (length, aget, aset, clone)
+// ============================================================================
+
+pub fn make_long_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64) -> Result<jolt.vm.value.JVal, str> {
+    if len < 0 { return .Err("NegativeArraySizeException") }
+    let n = len.to_u64()
+    let data: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n { data.push(0) }
+    let pidx = store.long_arrays.len().to_u32()
+    store.long_arrays.push(move data)
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_LONG_ARRAY, JVM_KIND_LONG_ARRAY, pidx))
+}
+
+pub fn make_int_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64) -> Result<jolt.vm.value.JVal, str> {
+    if len < 0 { return .Err("NegativeArraySizeException") }
+    let n = len.to_u64()
+    let data: Vec<i32> = Vec.with_capacity(n)
+    for _ in 0..n { data.push(0i32) }
+    let pidx = store.int_arrays.len().to_u32()
+    store.int_arrays.push(move data)
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_INT_ARRAY, JVM_KIND_INT_ARRAY, pidx))
+}
+
+pub fn make_short_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64) -> Result<jolt.vm.value.JVal, str> {
+    if len < 0 { return .Err("NegativeArraySizeException") }
+    let n = len.to_u64()
+    let data: Vec<i16> = Vec.with_capacity(n)
+    for _ in 0..n { data.push(0i16) }
+    let pidx = store.short_arrays.len().to_u32()
+    store.short_arrays.push(move data)
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_SHORT_ARRAY, JVM_KIND_SHORT_ARRAY, pidx))
+}
+
+pub fn make_byte_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64) -> Result<jolt.vm.value.JVal, str> {
+    if len < 0 { return .Err("NegativeArraySizeException") }
+    let n = len.to_u64()
+    let data: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { data.push(0u8) }
+    let pidx = store.byte_arrays.len().to_u32()
+    store.byte_arrays.push(move data)
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY, JVM_KIND_BYTE_ARRAY, pidx))
+}
+
+pub fn make_byte_array_from(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, src: [u8]) -> jolt.vm.value.JVal {
+    let data: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src { data.push(b) }
+    let pidx = store.byte_arrays.len().to_u32()
+    store.byte_arrays.push(move data)
+    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY, JVM_KIND_BYTE_ARRAY, pidx)
+}
+
+pub fn make_double_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64) -> Result<jolt.vm.value.JVal, str> {
+    if len < 0 { return .Err("NegativeArraySizeException") }
+    let n = len.to_u64()
+    let data: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { data.push(0u64) }
+    let pidx = store.double_arrays.len().to_u32()
+    store.double_arrays.push(move data)
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_DOUBLE_ARRAY, JVM_KIND_DOUBLE_ARRAY, pidx))
+}
+
+pub fn make_float_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64) -> Result<jolt.vm.value.JVal, str> {
+    if len < 0 { return .Err("NegativeArraySizeException") }
+    let n = len.to_u64()
+    let data: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { data.push(0u32) }
+    let pidx = store.float_arrays.len().to_u32()
+    store.float_arrays.push(move data)
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FLOAT_ARRAY, JVM_KIND_FLOAT_ARRAY, pidx))
+}
+
+pub fn make_char_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64) -> Result<jolt.vm.value.JVal, str> {
+    if len < 0 { return .Err("NegativeArraySizeException") }
+    let n = len.to_u64()
+    let data: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { data.push(0u32) }
+    let pidx = store.char_arrays.len().to_u32()
+    store.char_arrays.push(move data)
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_CHAR_ARRAY, JVM_KIND_CHAR_ARRAY, pidx))
+}
+
+pub fn make_bool_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64) -> Result<jolt.vm.value.JVal, str> {
+    if len < 0 { return .Err("NegativeArraySizeException") }
+    let n = len.to_u64()
+    let data: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { data.push(false) }
+    let pidx = store.bool_arrays.len().to_u32()
+    store.bool_arrays.push(move data)
+    .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BOOL_ARRAY, JVM_KIND_BOOL_ARRAY, pidx))
+}
+
+pub fn make_object_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64, class_id: u32) -> Result<jolt.vm.value.JVal, str> {
+    if len < 0 { return .Err("NegativeArraySizeException") }
+    let n = len.to_u64()
+    let data: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
+    for _ in 0..n { data.push(jolt.vm.value.JVal.nil()) }
+    let pidx = store.obj_arrays.len().to_u32()
+    store.obj_arrays.push(move data)
+    .Ok(alloc_jvm_obj(mut heap, class_id, JVM_KIND_OBJ_ARRAY, pidx))
+}
+
+pub fn make_object_array_from(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, items: [jolt.vm.value.JVal], class_id: u32) -> jolt.vm.value.JVal {
+    let data: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+    for item in items { data.push(item) }
+    let pidx = store.obj_arrays.len().to_u32()
+    store.obj_arrays.push(move data)
+    alloc_jvm_obj(mut heap, class_id, JVM_KIND_OBJ_ARRAY, pidx)
+}
+
+pub fn array_length(heap: jolt.vm.heap.Heap, store: JvmStore, arr: jolt.vm.value.JVal) -> Result<i64, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, arr) else {
+        return .Err("ClassCastException: not an array")
+    }
+    let u = pidx.to_u64()
+    match kind {
+        JVM_KIND_LONG_ARRAY => .Ok(store.long_arrays[u].len().to_i64())
+        JVM_KIND_INT_ARRAY => .Ok(store.int_arrays[u].len().to_i64())
+        JVM_KIND_SHORT_ARRAY => .Ok(store.short_arrays[u].len().to_i64())
+        JVM_KIND_BYTE_ARRAY => .Ok(store.byte_arrays[u].len().to_i64())
+        JVM_KIND_DOUBLE_ARRAY => .Ok(store.double_arrays[u].len().to_i64())
+        JVM_KIND_FLOAT_ARRAY => .Ok(store.float_arrays[u].len().to_i64())
+        JVM_KIND_CHAR_ARRAY => .Ok(store.char_arrays[u].len().to_i64())
+        JVM_KIND_BOOL_ARRAY => .Ok(store.bool_arrays[u].len().to_i64())
+        JVM_KIND_OBJ_ARRAY => .Ok(store.obj_arrays[u].len().to_i64())
+        _ => .Err("ClassCastException: not an array")
+    }
+}
+
+pub fn array_get(mut heap: jolt.vm.heap.Heap, store: JvmStore, arr: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, arr) else {
+        return .Err("ClassCastException: not an array")
+    }
+    if idx < 0 { return .Err("ArrayIndexOutOfBoundsException") }
+    let u = pidx.to_u64()
+    let iu = idx.to_u64()
+    match kind {
+        JVM_KIND_LONG_ARRAY => {
+            if iu >= store.long_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            .Ok(jolt.vm.ops.make_long(mut heap, store.long_arrays[u][iu]))
+        }
+        JVM_KIND_INT_ARRAY => {
+            if iu >= store.int_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            .Ok(jolt.vm.value.JVal.fixnum(store.int_arrays[u][iu].to_i64()))
+        }
+        JVM_KIND_SHORT_ARRAY => {
+            if iu >= store.short_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            .Ok(jolt.vm.value.JVal.fixnum(store.short_arrays[u][iu].to_i64()))
+        }
+        JVM_KIND_BYTE_ARRAY => {
+            if iu >= store.byte_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            .Ok(jolt.vm.value.JVal.fixnum(store.byte_arrays[u][iu].to_i8().to_i64()))
+        }
+        JVM_KIND_DOUBLE_ARRAY => {
+            if iu >= store.double_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            .Ok(jolt.vm.ops.make_double_raw(mut heap, store.double_arrays[u][iu], false))
+        }
+        JVM_KIND_FLOAT_ARRAY => {
+            if iu >= store.float_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            .Ok(jolt.vm.value.JVal.float32_bits(store.float_arrays[u][iu]))
+        }
+        JVM_KIND_CHAR_ARRAY => {
+            if iu >= store.char_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            .Ok(jolt.vm.value.JVal.char_val(store.char_arrays[u][iu]))
+        }
+        JVM_KIND_BOOL_ARRAY => {
+            if iu >= store.bool_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            .Ok(jolt.vm.value.JVal.bool_val(store.bool_arrays[u][iu]))
+        }
+        JVM_KIND_OBJ_ARRAY => {
+            if iu >= store.obj_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            .Ok(store.obj_arrays[u][iu])
+        }
+        _ => .Err("ClassCastException: not an array")
+    }
+}
+
+pub fn array_set(heap: jolt.vm.heap.Heap, mut store: JvmStore, arr: jolt.vm.value.JVal, idx: i64, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, arr) else {
+        return .Err("ClassCastException: not an array")
+    }
+    if idx < 0 { return .Err("ArrayIndexOutOfBoundsException") }
+    let u = pidx.to_u64()
+    let iu = idx.to_u64()
+    match kind {
+        JVM_KIND_LONG_ARRAY => {
+            if iu >= store.long_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            store.long_arrays[u][iu] = jval_to_i64(heap, val)?
+            .Ok(val)
+        }
+        JVM_KIND_INT_ARRAY => {
+            if iu >= store.int_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            store.int_arrays[u][iu] = jval_to_i64(heap, val)?.to_i32()
+            .Ok(val)
+        }
+        JVM_KIND_SHORT_ARRAY => {
+            if iu >= store.short_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            store.short_arrays[u][iu] = jval_to_i64(heap, val)?.to_i16()
+            .Ok(val)
+        }
+        JVM_KIND_BYTE_ARRAY => {
+            if iu >= store.byte_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            store.byte_arrays[u][iu] = jval_to_i64(heap, val)?.to_u8()
+            .Ok(val)
+        }
+        JVM_KIND_DOUBLE_ARRAY => {
+            if iu >= store.double_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            store.double_arrays[u][iu] = jval_to_put_double_bits(heap, val)?
+            .Ok(val)
+        }
+        JVM_KIND_FLOAT_ARRAY => {
+            if iu >= store.float_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            store.float_arrays[u][iu] = jval_to_put_float_bits(heap, val)?
+            .Ok(val)
+        }
+        JVM_KIND_CHAR_ARRAY => {
+            if iu >= store.char_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            let cp = if val.is_char() {
+                val.as_char()
+            } else {
+                jval_to_i64(heap, val)?.to_u32()
+            }
+            store.char_arrays[u][iu] = cp
+            .Ok(val)
+        }
+        JVM_KIND_BOOL_ARRAY => {
+            if iu >= store.bool_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            store.bool_arrays[u][iu] = jolt.vm.value.is_truthy(val)
+            .Ok(val)
+        }
+        JVM_KIND_OBJ_ARRAY => {
+            if iu >= store.obj_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            store.obj_arrays[u][iu] = val
+            .Ok(val)
+        }
+        _ => .Err("ClassCastException: not an array")
+    }
+}
+
+pub fn array_clone(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, arr: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((cid, kind, pidx)) = get_jvm_obj(heap, arr) else {
+        return .Err("ClassCastException: not an array")
+    }
+    let u = pidx.to_u64()
+    match kind {
+        JVM_KIND_LONG_ARRAY => {
+            let copy: Vec<i64> = Vec.with_capacity(store.long_arrays[u].len())
+            for x in store.long_arrays[u] { copy.push(x) }
+            let np = store.long_arrays.len().to_u32()
+            store.long_arrays.push(move copy)
+            .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
+        }
+        JVM_KIND_INT_ARRAY => {
+            let copy: Vec<i32> = Vec.with_capacity(store.int_arrays[u].len())
+            for x in store.int_arrays[u] { copy.push(x) }
+            let np = store.int_arrays.len().to_u32()
+            store.int_arrays.push(move copy)
+            .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
+        }
+        JVM_KIND_SHORT_ARRAY => {
+            let copy: Vec<i16> = Vec.with_capacity(store.short_arrays[u].len())
+            for x in store.short_arrays[u] { copy.push(x) }
+            let np = store.short_arrays.len().to_u32()
+            store.short_arrays.push(move copy)
+            .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
+        }
+        JVM_KIND_BYTE_ARRAY => {
+            let copy: Vec<u8> = Vec.with_capacity(store.byte_arrays[u].len())
+            for x in store.byte_arrays[u] { copy.push(x) }
+            let np = store.byte_arrays.len().to_u32()
+            store.byte_arrays.push(move copy)
+            .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
+        }
+        JVM_KIND_DOUBLE_ARRAY => {
+            let copy: Vec<u64> = Vec.with_capacity(store.double_arrays[u].len())
+            for x in store.double_arrays[u] { copy.push(x) }
+            let np = store.double_arrays.len().to_u32()
+            store.double_arrays.push(move copy)
+            .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
+        }
+        JVM_KIND_FLOAT_ARRAY => {
+            let copy: Vec<u32> = Vec.with_capacity(store.float_arrays[u].len())
+            for x in store.float_arrays[u] { copy.push(x) }
+            let np = store.float_arrays.len().to_u32()
+            store.float_arrays.push(move copy)
+            .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
+        }
+        JVM_KIND_CHAR_ARRAY => {
+            let copy: Vec<u32> = Vec.with_capacity(store.char_arrays[u].len())
+            for x in store.char_arrays[u] { copy.push(x) }
+            let np = store.char_arrays.len().to_u32()
+            store.char_arrays.push(move copy)
+            .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
+        }
+        JVM_KIND_BOOL_ARRAY => {
+            let copy: Vec<bool> = Vec.with_capacity(store.bool_arrays[u].len())
+            for x in store.bool_arrays[u] { copy.push(x) }
+            let np = store.bool_arrays.len().to_u32()
+            store.bool_arrays.push(move copy)
+            .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
+        }
+        JVM_KIND_OBJ_ARRAY => {
+            let copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(store.obj_arrays[u].len())
+            for x in store.obj_arrays[u] { copy.push(x) }
+            let np = store.obj_arrays.len().to_u32()
+            store.obj_arrays.push(move copy)
+            .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
+        }
+        _ => .Err("ClassCastException: not an array")
+    }
+}

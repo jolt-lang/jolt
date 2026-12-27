@@ -1,0 +1,747 @@
+namespace jolt.rt.tests_jvm
+
+// Exhaustive tests for Blood Jolt JVM compatibility shims and babashka.fs runtime:
+//   - Class hierarchy & assignability
+//   - Every jvm/* and babashka/fs/* call from bench/clj200k/features.bb
+//   - ByteBuffer unaligned NaN raw-bit round-trip & putFloat/asFloatBuffer quiet-sNaN (corpus.edn:6354-6356)
+//   - HashMap / HashSet / ArrayList JVM Object.equals (0.0 != -0.0, NaN == NaN, corpus.edn:3006-3007)
+//   - Double/valueOf & (Double. ...) distinct identity boxes (corpus.edn:3010)
+//   - CRC32 ("123456789" -> 0xCBF43926), Adler32, UUID, Atomics, Arrays, GC tracing
+//   - Math, Long, Double, Float, String, StringBuilder, Character, Duration, Instant, System
+//   - babashka.fs pure path ops & std.sys.Fs queries
+
+priv fn text_code(s: str) -> i64 {
+    let h: i64 = 0
+    for cp in s.chars() {
+        h = (h * 31 + cp.to_i64()) % 1_000_003
+    }
+    h
+}
+
+priv fn expect_i64(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64 {
+    let .Some(n) = jolt.vm.ops.as_i64_exact(heap, v) else {
+        assert false
+        return 0
+    }
+    n
+}
+
+priv fn expect_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    assert v.is_string()
+    jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id())
+}
+
+// ============================================================================
+// 1. Class Hierarchy & Assignability
+// ============================================================================
+
+test "jolt_rt_jvm_class_hierarchy" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    // Exception hierarchy: ExceptionInfo <: RuntimeException <: Exception <: Throwable <: Object
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_EXCEPTION_INFO, jolt.rt.jvm_classes.CLS_RUNTIME_EXCEPTION)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_EXCEPTION_INFO, jolt.rt.jvm_classes.CLS_EXCEPTION)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_EXCEPTION_INFO, jolt.rt.jvm_classes.CLS_THROWABLE)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_EXCEPTION_INFO, jolt.rt.jvm_classes.CLS_OBJECT)
+    assert !jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_EXCEPTION_INFO, jolt.rt.jvm_classes.CLS_ERROR)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_ASSERTION_ERROR, jolt.rt.jvm_classes.CLS_ERROR)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_ASSERTION_ERROR, jolt.rt.jvm_classes.CLS_THROWABLE)
+    assert !jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_ASSERTION_ERROR, jolt.rt.jvm_classes.CLS_EXCEPTION)
+
+    // Number & String & Collections & Array hierarchies
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_LONG, jolt.rt.jvm_classes.CLS_NUMBER)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_LONG, jolt.rt.jvm_classes.CLS_COMPARABLE)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_LONG, jolt.rt.jvm_classes.CLS_OBJECT)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_STRING, jolt.rt.jvm_classes.CLS_CHAR_SEQUENCE)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_STRING, jolt.rt.jvm_classes.CLS_COMPARABLE)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_ARRAY_LIST, jolt.rt.jvm_classes.CLS_LIST)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_ARRAY_LIST, jolt.rt.jvm_classes.CLS_COLLECTION)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_ARRAY_LIST, jolt.rt.jvm_classes.CLS_ITERABLE)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_STRING_ARRAY, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, jolt.rt.jvm_classes.CLS_STRING_ARRAY, jolt.rt.jvm_classes.CLS_OBJECT)
+
+    // resolve_class_name handles java.lang.* unqualified, java.math.*, java.util.*, clojure.lang.*, arrays
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "String") == .Some(jolt.rt.jvm_classes.CLS_STRING)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "java.lang.String") == .Some(jolt.rt.jvm_classes.CLS_STRING)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "Math") == .Some(jolt.rt.jvm_classes.CLS_MATH)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "Long") == .Some(jolt.rt.jvm_classes.CLS_LONG)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "StringBuilder") == .Some(jolt.rt.jvm_classes.CLS_STRING_BUILDER)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "BigInteger") == .Some(jolt.rt.jvm_classes.CLS_BIG_INTEGER)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "BigDecimal") == .Some(jolt.rt.jvm_classes.CLS_BIG_DECIMAL)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "IFn") == .Some(jolt.rt.jvm_classes.CLS_IFN)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "clojure.lang.ExceptionInfo") == .Some(jolt.rt.jvm_classes.CLS_EXCEPTION_INFO)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "java.nio.ByteBuffer") == .Some(jolt.rt.jvm_classes.CLS_BYTE_BUFFER)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "java.nio.ByteOrder") == .Some(jolt.rt.jvm_classes.CLS_BYTE_ORDER)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "java.util.ArrayDeque") == .Some(jolt.rt.jvm_classes.CLS_ARRAY_DEQUE)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "java.util.concurrent.atomic.AtomicLong") == .Some(jolt.rt.jvm_classes.CLS_ATOMIC_LONG)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "java.util.zip.CRC32") == .Some(jolt.rt.jvm_classes.CLS_CRC32)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "java.time.Duration") == .Some(jolt.rt.jvm_classes.CLS_DURATION)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "java.nio.file.Path") == .Some(jolt.rt.jvm_classes.CLS_PATH)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "long[]") == .Some(jolt.rt.jvm_classes.CLS_LONG_ARRAY)
+    assert jolt.rt.jvm_classes.resolve_class_name(reg, "[Ljava.lang.Object;") == .Some(jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)
+    assert jolt.rt.jvm_classes.class_name_by_id(reg, jolt.rt.jvm_classes.CLS_EXCEPTION_INFO) == .Some("clojure.lang.ExceptionInfo")
+
+    // Custom dynamic class registration
+    let custom_id = jolt.rt.jvm_classes.register_class(mut reg, "user.CustomError", false, [jolt.rt.jvm_classes.CLS_ILLEGAL_STATE_EXCEPTION])
+    assert jolt.rt.jvm_classes.find_class(reg, "user.CustomError") == .Some(custom_id)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, custom_id, jolt.rt.jvm_classes.CLS_RUNTIME_EXCEPTION)
+    assert jolt.rt.jvm_classes.is_assignable_from(reg, custom_id, jolt.rt.jvm_classes.CLS_THROWABLE)
+
+    // class_of_val & is_instance
+    let s_val = jolt.vm.heap.alloc_string(mut heap, "hello")
+    let n_val = jolt.vm.value.JVal.fixnum(42)
+    let al_val = jolt.rt.jvm_nio_util.array_list_new(mut heap, mut store)
+    assert jolt.rt.jvm_classes.class_of_val(heap, s_val) == jolt.rt.jvm_classes.CLS_STRING
+    assert jolt.rt.jvm_classes.is_instance(heap, reg, s_val, jolt.rt.jvm_classes.CLS_CHAR_SEQUENCE)
+    assert jolt.rt.jvm_classes.is_instance(heap, reg, n_val, jolt.rt.jvm_classes.CLS_NUMBER)
+    assert jolt.rt.jvm_classes.is_instance(heap, reg, al_val, jolt.rt.jvm_classes.CLS_LIST)
+    assert !jolt.rt.jvm_classes.is_instance(heap, reg, jolt.vm.value.JVal.nil(), jolt.rt.jvm_classes.CLS_OBJECT)
+}
+
+// ============================================================================
+// 2. Every single jvm/* and babashka/fs/* call from bench/clj200k/features.bb
+// ============================================================================
+
+test "jolt_rt_jvm_features_bb_all" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    let x: i64 = 42
+    let salt: i64 = 7
+    let xv = jolt.vm.ops.make_long(mut heap, x)
+    let sv = jolt.vm.ops.make_long(mut heap, salt)
+
+    // jvm/math/abs: (Math/abs (long (- x salt)))
+    let diff = jolt.vm.ops.make_long(mut heap, x - salt)
+    let r_abs = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "abs", [diff]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, r_abs) == 35
+    let r_abs_neg = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "abs", [jolt.vm.ops.make_long(mut heap, salt - x)]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, r_abs_neg) == 35
+
+    // jvm/math/min & max
+    let r_min = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "min", [xv, sv]).ok() ?? jolt.vm.value.JVal.nil()
+    let r_max = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "max", [xv, sv]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, r_min) == 7
+    assert expect_i64(heap, r_max) == 42
+
+    // jvm/math/floor-mod: (Math/floorMod (long (- salt x)) (long (inc salt))) -> floorMod(-35, 8) = 5
+    let r_fm = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "floorMod", [
+        jolt.vm.ops.make_long(mut heap, salt - x),
+        jolt.vm.ops.make_long(mut heap, salt + 1)
+    ]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, r_fm) == 5
+
+    // jvm/long/bit-count: (Long/bitCount 42) = 3
+    let r_bc = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Long", "bitCount", [xv]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, r_bc) == 3
+
+    // jvm/long/parse-long: (Long/parseLong (str x salt)) -> 427
+    let s427 = jolt.vm.heap.alloc_string(mut heap, "427")
+    let r_pl = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Long", "parseLong", [s427]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, r_pl) == 427
+
+    // jvm/string/length, index-of, last-index-of, starts-with, ends-with
+    let r_slen = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, s427, "length", []).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, r_slen) == 3
+    let s42 = jolt.vm.heap.alloc_string(mut heap, "42")
+    let s7 = jolt.vm.heap.alloc_string(mut heap, "7")
+    let s4 = jolt.vm.heap.alloc_string(mut heap, "4")
+    let s2 = jolt.vm.heap.alloc_string(mut heap, "2")
+    let r_idx = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, s42, "indexOf", [s7]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, r_idx) == -1
+    let r_lidx = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, s427, "lastIndexOf", [s7]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, r_lidx) == 2
+    let r_sw = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, s42, "startsWith", [s4]).ok() ?? jolt.vm.value.JVal.nil()
+    assert r_sw.is_true()
+    let r_ew = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, s42, "endsWith", [s2]).ok() ?? jolt.vm.value.JVal.nil()
+    assert r_ew.is_true()
+
+    // jvm/string-builder/reverse: (.reverse (.append (StringBuilder. "42") "7")) -> "724"
+    let sb = jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "StringBuilder", [s42]).ok() ?? jolt.vm.value.JVal.nil()
+    let sb2 = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sb, "append", [s7]).ok() ?? jolt.vm.value.JVal.nil()
+    let sb3 = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sb2, "reverse", []).ok() ?? jolt.vm.value.JVal.nil()
+    let sb_s = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sb3, "toString", []).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_str(heap, sb_s) == "724"
+    assert text_code(expect_str(heap, sb_s)) == text_code("724")
+
+    // jvm/byte-buffer/get-short:
+    // (let [b (ByteBuffer/allocate 4)] (.putInt b 42) (.getShort b (mod 7 3)))
+    // Big-endian 42 = [0, 0, 0, 42]; index 1 => bytes [0, 0] => 0; index 2 => [0, 42] => 42!
+    let bb4 = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.nio.ByteBuffer", "allocate", [jolt.vm.value.JVal.fixnum(4)]).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb4, "putInt", [xv]).ok() ?? jolt.vm.value.JVal.nil()
+    let sh1 = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb4, "getShort", [jolt.vm.value.JVal.fixnum(1)]).ok() ?? jolt.vm.value.JVal.nil()
+    let sh2 = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb4, "getShort", [jolt.vm.value.JVal.fixnum(2)]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, sh1) == 0
+    assert expect_i64(heap, sh2) == 42
+
+    // jvm/byte-buffer/flip:
+    // (let [b (ByteBuffer/allocate 8)] (.putInt b 42) (.putShort b 7) (.flip b) (+ (.remaining b) (.getInt b) (.getShort b)))
+    let bb8 = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.nio.ByteBuffer", "allocate", [jolt.vm.value.JVal.fixnum(8)]).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb8, "putInt", [xv]).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb8, "putShort", [sv]).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb8, "flip", []).ok() ?? jolt.vm.value.JVal.nil()
+    let rem = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb8, "remaining", []).ok() ?? jolt.vm.value.JVal.nil())
+    let gi = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb8, "getInt", []).ok() ?? jolt.vm.value.JVal.nil())
+    let gs = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, bb8, "getShort", []).ok() ?? jolt.vm.value.JVal.nil())
+    assert rem == 6 && gi == 42 && gs == 7
+    assert rem + gi + gs == 55
+
+    // jvm/array-deque/remove-first:
+    // (let [d (ArrayDeque.)] (.addLast d 42) (.addFirst d 7) (+ (* 31 (.removeFirst d)) (.peekLast d)))
+    let dq = jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.ArrayDeque", []).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dq, "addLast", [xv]).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dq, "addFirst", [sv]).ok() ?? jolt.vm.value.JVal.nil()
+    let rf = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dq, "removeFirst", []).ok() ?? jolt.vm.value.JVal.nil())
+    let pl = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dq, "peekLast", []).ok() ?? jolt.vm.value.JVal.nil())
+    assert rf == 7 && pl == 42 && (31 * rf + pl) == 259
+
+    // jvm/array-list/get:
+    let al = jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.ArrayList", []).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, al, "add", [xv]).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, al, "add", [sv]).ok() ?? jolt.vm.value.JVal.nil()
+    let al0 = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, al, "get", [jolt.vm.value.JVal.fixnum(0)]).ok() ?? jolt.vm.value.JVal.nil())
+    let al1 = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, al, "get", [jolt.vm.value.JVal.fixnum(1)]).ok() ?? jolt.vm.value.JVal.nil())
+    assert al0 == 42 && al1 == 7
+
+    // jvm/duration/to-millis: (.toMillis (.plusMillis (Duration/ofSeconds 42) 7)) -> 42007
+    let dur0 = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.time.Duration", "ofSeconds", [xv]).ok() ?? jolt.vm.value.JVal.nil()
+    let dur1 = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dur0, "plusMillis", [sv]).ok() ?? jolt.vm.value.JVal.nil()
+    let dur_ms = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, dur1, "toMillis", []).ok() ?? jolt.vm.value.JVal.nil())
+    assert dur_ms == 42007
+
+    // jvm/instant/plus-seconds: (.getEpochSecond (.plusSeconds (Instant/ofEpochSecond 42) 7)) -> 49
+    let ins0 = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.time.Instant", "ofEpochSecond", [xv]).ok() ?? jolt.vm.value.JVal.nil()
+    let ins1 = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ins0, "plusSeconds", [sv]).ok() ?? jolt.vm.value.JVal.nil()
+    let ins_s = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, ins1, "getEpochSecond", []).ok() ?? jolt.vm.value.JVal.nil())
+    assert ins_s == 49
+
+    // jvm/uuid/least-significant-bits: (.getLeastSignificantBits (UUID. 42 35)) -> 35
+    let uuid = jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.UUID", [xv, jolt.vm.ops.make_long(mut heap, x - salt)]).ok() ?? jolt.vm.value.JVal.nil()
+    let lsb = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, uuid, "getLeastSignificantBits", []).ok() ?? jolt.vm.value.JVal.nil())
+    assert lsb == 35
+
+    // jvm/atomic-long/add-and-get: (.addAndGet (AtomicLong. 42) -7) -> 35
+    let alng = jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.concurrent.atomic.AtomicLong", [xv]).ok() ?? jolt.vm.value.JVal.nil()
+    let aag = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, alng, "addAndGet", [jolt.vm.ops.make_long(mut heap, -salt)]).ok() ?? jolt.vm.value.JVal.nil())
+    assert aag == 35
+
+    // jvm/crc32/update: (.update crc 42) (.update crc 7) (.getValue crc)
+    let crc = jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.zip.CRC32", []).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, crc, "update", [xv]).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, crc, "update", [sv]).ok() ?? jolt.vm.value.JVal.nil()
+    let crc_v = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, crc, "getValue", []).ok() ?? jolt.vm.value.JVal.nil())
+    assert crc_v > 0
+
+    // babashka/fs/* exact feature calls
+    assert jolt.rt.babashka_fs.file_name("dir/42-7") == .Some("42-7")
+    assert jolt.rt.babashka_fs.parent("dir42/7") == .Some("dir42")
+    assert jolt.rt.babashka_fs.extension("file.42-7") == .Some("42-7")
+    assert jolt.rt.babashka_fs.strip_ext("42-7.edn") == "42-7"
+    assert jolt.rt.babashka_fs.normalize("dir7/../p42") == "p42"
+}
+
+// ============================================================================
+// 3. ByteBuffer exact IEEE-754 NaN raw-bit round-trip & quiet-sNaN (corpus.edn:6354-6356)
+// ============================================================================
+
+test "jolt_rt_jvm_byte_buffer_nan_exact" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    // corpus.edn:6354 — ByteBuffer stores and loads a NaN's raw bits
+    let b12 = jolt.rt.jvm_nio_util.bb_allocate(mut heap, mut store, 12).ok() ?? jolt.vm.value.JVal.nil()
+    let d_nan = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "longBitsToDouble", [jolt.vm.ops.make_long(mut heap, 0x7ff8_0000_0000_0001u64.to_i64())]).ok() ?? jolt.vm.value.JVal.nil()
+    let f_nan = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Float", "intBitsToFloat", [jolt.vm.value.JVal.fixnum(0x7fc0_0001u32.to_i32().to_i64())]).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_nio_util.bb_put_double_abs(heap, mut store, b12, 0, d_nan).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_nio_util.bb_put_float_abs(heap, mut store, b12, 8, f_nan).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.bb_get_long_abs(mut heap, store, b12, 0).ok() ?? jolt.vm.value.JVal.nil()) == 9221120237041090561
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.bb_get_int_abs(heap, store, b12, 8).ok() ?? jolt.vm.value.JVal.nil()) == 2143289345
+    let gd0 = jolt.rt.jvm_nio_util.bb_get_double_abs(mut heap, store, b12, 0).ok() ?? jolt.vm.value.JVal.nil()
+    let gf8 = jolt.rt.jvm_nio_util.bb_get_float_abs(heap, store, b12, 8).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "doubleToRawLongBits", [gd0]).ok() ?? jolt.vm.value.JVal.nil()) == 9221120237041090561
+    assert expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Float", "floatToRawIntBits", [gf8]).ok() ?? jolt.vm.value.JVal.nil()) == 2143289345
+
+    // corpus.edn:6355 — ByteBuffer preserves quiet and signaling NaN payloads in both byte orders at unaligned offsets (3 and 11)
+    let d_bits: Vec<i64> = [
+        0x7ff8_0000_0000_0000u64.to_i64(),
+        0xfff8_0000_0000_0000u64.to_i64(),
+        0x7ff8_0000_0000_0001u64.to_i64(),
+        0xfff8_0000_1234_5678u64.to_i64(),
+        0x7ff0_0000_0000_0001u64.to_i64(),
+        0xfff0_0000_0000_0001u64.to_i64()
+    ]
+    let f_bits: Vec<i64> = [
+        0x7fc0_0000u32.to_i32().to_i64(),
+        0xffc0_0000u32.to_i32().to_i64(),
+        0x7fc0_0001u32.to_i32().to_i64(),
+        0xffc0_1234u32.to_i32().to_i64(),
+        0x7f80_0001u32.to_i32().to_i64(),
+        0xff80_0001u32.to_i32().to_i64()
+    ]
+    let be = jolt.rt.jvm_nio_util.byte_order_big_endian(mut heap, mut store)
+    let le = jolt.rt.jvm_nio_util.byte_order_little_endian(mut heap, mut store)
+    let orders: Vec<jolt.vm.value.JVal> = [be, le]
+    for ord in orders {
+        let b = jolt.rt.jvm_nio_util.bb_allocate(mut heap, mut store, 32).ok() ?? jolt.vm.value.JVal.nil()
+        jolt.rt.jvm_nio_util.bb_order_set(heap, mut store, b, ord).ok() ?? jolt.vm.value.JVal.nil()
+        for bits in d_bits {
+            let bv = jolt.vm.ops.make_long(mut heap, bits)
+            jolt.rt.jvm_nio_util.bb_put_long_abs(heap, mut store, b, 3, bv).ok() ?? jolt.vm.value.JVal.nil()
+            let d = jolt.rt.jvm_nio_util.bb_get_double_abs(mut heap, store, b, 3).ok() ?? jolt.vm.value.JVal.nil()
+            jolt.rt.jvm_nio_util.bb_put_double_abs(heap, mut store, b, 11, d).ok() ?? jolt.vm.value.JVal.nil()
+            let raw_d = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "doubleToRawLongBits", [d]).ok() ?? jolt.vm.value.JVal.nil())
+            let got_l = expect_i64(heap, jolt.rt.jvm_nio_util.bb_get_long_abs(mut heap, store, b, 11).ok() ?? jolt.vm.value.JVal.nil())
+            assert raw_d == bits
+            assert got_l == bits
+        }
+        for bits in f_bits {
+            let bv = jolt.vm.ops.make_long(mut heap, bits)
+            jolt.rt.jvm_nio_util.bb_put_int_abs(heap, mut store, b, 3, bv).ok() ?? jolt.vm.value.JVal.nil()
+            let f = jolt.rt.jvm_nio_util.bb_get_float_abs(heap, store, b, 3).ok() ?? jolt.vm.value.JVal.nil()
+            jolt.rt.jvm_nio_util.bb_put_float_abs(heap, mut store, b, 11, f).ok() ?? jolt.vm.value.JVal.nil()
+            let raw_f = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Float", "floatToRawIntBits", [f]).ok() ?? jolt.vm.value.JVal.nil())
+            let got_i = expect_i64(heap, jolt.rt.jvm_nio_util.bb_get_int_abs(heap, store, b, 11).ok() ?? jolt.vm.value.JVal.nil())
+            assert raw_f == bits
+            assert got_i == bits
+        }
+    }
+
+    // corpus.edn:6356 — ByteBuffer.putFloat and FloatBuffer view quiet a signaling double NaN in both byte orders
+    let snan_d = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "longBitsToDouble", [
+        jolt.vm.ops.make_long(mut heap, 0x7ff0_0000_2000_0000u64.to_i64())
+    ]).ok() ?? jolt.vm.value.JVal.nil()
+    for ord in orders {
+        let b1 = jolt.rt.jvm_nio_util.bb_allocate(mut heap, mut store, 4).ok() ?? jolt.vm.value.JVal.nil()
+        jolt.rt.jvm_nio_util.bb_order_set(heap, mut store, b1, ord).ok() ?? jolt.vm.value.JVal.nil()
+        jolt.rt.jvm_nio_util.bb_put_float_abs(heap, mut store, b1, 0, snan_d).ok() ?? jolt.vm.value.JVal.nil()
+        assert expect_i64(heap, jolt.rt.jvm_nio_util.bb_get_int_abs(heap, store, b1, 0).ok() ?? jolt.vm.value.JVal.nil()) == 2143289345
+
+        let b2 = jolt.rt.jvm_nio_util.bb_allocate(mut heap, mut store, 4).ok() ?? jolt.vm.value.JVal.nil()
+        jolt.rt.jvm_nio_util.bb_order_set(heap, mut store, b2, ord).ok() ?? jolt.vm.value.JVal.nil()
+        let fb = jolt.rt.jvm_nio_util.bb_as_float_buffer(mut heap, mut store, b2).ok() ?? jolt.vm.value.JVal.nil()
+        jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, fb, "put", [jolt.vm.value.JVal.fixnum(0), snan_d]).ok() ?? jolt.vm.value.JVal.nil()
+        assert expect_i64(heap, jolt.rt.jvm_nio_util.bb_get_int_abs(heap, store, b2, 0).ok() ?? jolt.vm.value.JVal.nil()) == 2143289345
+    }
+
+    // Also test wrap, clear, rewind, position, limit, capacity, hasRemaining, array
+    let ba = jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, [1u8, 2u8, 3u8, 4u8])
+    let wb = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.nio.ByteBuffer", "wrap", [ba]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.bb_capacity(heap, store, wb).ok() ?? jolt.vm.value.JVal.nil()) == 4
+    assert (jolt.rt.jvm_nio_util.bb_has_remaining(heap, store, wb).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.bb_get_byte_rel(heap, mut store, wb).ok() ?? jolt.vm.value.JVal.nil()) == 1
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.bb_position_get(heap, store, wb).ok() ?? jolt.vm.value.JVal.nil()) == 1
+    jolt.rt.jvm_nio_util.bb_rewind(heap, mut store, wb).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.bb_position_get(heap, store, wb).ok() ?? jolt.vm.value.JVal.nil()) == 0
+    let arr_out = jolt.rt.jvm_nio_util.bb_array(mut heap, mut store, wb).ok() ?? jolt.vm.value.JVal.nil()
+    assert (jolt.rt.jvm_nio_util.array_length(heap, store, arr_out).ok() ?? 0) == 4
+}
+
+// ============================================================================
+// 4. java.util.HashMap / HashSet / ArrayList / ArrayDeque (corpus.edn:3006-3007)
+// ============================================================================
+
+test "jolt_rt_jvm_collections_equality_and_nan" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    // corpus.edn:3006 — java.util maps, sets, lists keep 0.0 and -0.0 apart
+    let z = jolt.vm.ops.make_double(mut heap, 0.0)
+    let nz = jolt.vm.ops.make_double_raw(mut heap, jolt.vm.value.F64_NEG_ZERO_BITS, false)
+
+    let hs = jolt.rt.jvm_nio_util.hash_set_new(mut heap, mut store)
+    assert (jolt.rt.jvm_nio_util.hash_set_add(heap, mut store, hs, z).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert (jolt.rt.jvm_nio_util.hash_set_add(heap, mut store, hs, nz).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert (jolt.rt.jvm_nio_util.hash_set_add(heap, mut store, hs, z).ok() ?? jolt.vm.value.JVal.true_val()).is_false()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.hash_set_size(heap, store, hs).ok() ?? jolt.vm.value.JVal.nil()) == 2
+    assert (jolt.rt.jvm_nio_util.hash_set_contains(heap, store, hs, z).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert (jolt.rt.jvm_nio_util.hash_set_contains(heap, store, hs, nz).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+
+    let hm = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
+    jolt.rt.jvm_nio_util.hash_map_put(heap, mut store, hm, z, jolt.vm.value.JVal.fixnum(1)).ok() ?? jolt.vm.value.JVal.nil()
+    assert (jolt.rt.jvm_nio_util.hash_map_get(heap, store, hm, nz).ok() ?? jolt.vm.value.JVal.fixnum(99)).is_nil()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.hash_map_get(heap, store, hm, z).ok() ?? jolt.vm.value.JVal.nil()) == 1
+    assert (jolt.rt.jvm_nio_util.hash_map_contains_key(heap, store, hm, nz).ok() ?? jolt.vm.value.JVal.true_val()).is_false()
+
+    let al_z = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [z])
+    let al_nz = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [nz])
+    assert (jolt.rt.jvm_nio_util.array_list_contains(heap, store, al_z, nz).ok() ?? jolt.vm.value.JVal.true_val()).is_false()
+    assert !jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, al_z, al_nz)
+
+    // corpus.edn:3007 — ArrayList contains, indexOf, equals & HashMap equals agree on distinct NaN boxes
+    let nan_str = jolt.vm.heap.alloc_string(mut heap, "NaN")
+    let x = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "valueOf", [nan_str]).ok() ?? jolt.vm.value.JVal.nil()
+    let y = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "valueOf", [nan_str]).ok() ?? jolt.vm.value.JVal.nil()
+    assert !jolt.vm.ops.identical(x, y)
+
+    let a_x = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [x])
+    let a_y = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [y])
+    assert (jolt.rt.jvm_nio_util.array_list_contains(heap, store, a_x, y).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.array_list_index_of(heap, store, a_x, y).ok() ?? jolt.vm.value.JVal.nil()) == 0
+    assert jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, a_x, a_y)
+    let pvec_y = jolt.vm.ops.vec_from_slice(mut heap, [y])
+    assert jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, a_x, pvec_y)
+
+    let kw_a = jolt.vm.heap.intern_keyword(mut heap, .None, "a")
+    let hm_nan = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
+    jolt.rt.jvm_nio_util.hash_map_put(heap, mut store, hm_nan, kw_a, x).ok() ?? jolt.vm.value.JVal.nil()
+    let pmap_nan = jolt.vm.ops.map_from_pairs(mut heap, [(kw_a, y)])
+    assert jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, hm_nan, pmap_nan)
+
+    // NaN as HashMap/HashSet key: NaN == NaN finds the same entry!
+    let hm2 = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
+    jolt.rt.jvm_nio_util.hash_map_put(heap, mut store, hm2, x, jolt.vm.value.JVal.fixnum(100)).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.hash_map_get(heap, store, hm2, y).ok() ?? jolt.vm.value.JVal.nil()) == 100
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.hash_map_remove(heap, mut store, hm2, y).ok() ?? jolt.vm.value.JVal.nil()) == 100
+    assert (jolt.rt.jvm_nio_util.hash_map_is_empty(heap, store, hm2).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+
+    // Resize stress on HashMap + keySet + values
+    let hm3 = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
+    for i in 0..40 {
+        let k = jolt.vm.value.JVal.fixnum(i.to_i64())
+        let v = jolt.vm.value.JVal.fixnum(i.to_i64() * 10)
+        jolt.rt.jvm_nio_util.hash_map_put(heap, mut store, hm3, k, v).ok() ?? jolt.vm.value.JVal.nil()
+    }
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.hash_map_size(heap, store, hm3).ok() ?? jolt.vm.value.JVal.nil()) == 40
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.hash_map_get(heap, store, hm3, jolt.vm.value.JVal.fixnum(37)).ok() ?? jolt.vm.value.JVal.nil()) == 370
+    let ks = jolt.rt.jvm_nio_util.hash_map_key_set(mut heap, mut store, hm3).ok() ?? jolt.vm.value.JVal.nil()
+    let vs = jolt.rt.jvm_nio_util.hash_map_values(mut heap, mut store, hm3).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.hash_set_size(heap, store, ks).ok() ?? jolt.vm.value.JVal.nil()) == 40
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.array_list_size(heap, store, vs).ok() ?? jolt.vm.value.JVal.nil()) == 40
+
+    // ArrayDeque stack/queue ops
+    let dq = jolt.rt.jvm_nio_util.deque_new(mut heap, mut store)
+    jolt.rt.jvm_nio_util.deque_add_first(heap, mut store, dq, jolt.vm.value.JVal.fixnum(1)).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_nio_util.deque_add_last(heap, mut store, dq, jolt.vm.value.JVal.fixnum(2)).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_nio_util.deque_add_last(heap, mut store, dq, jolt.vm.value.JVal.fixnum(3)).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.deque_size(heap, store, dq).ok() ?? jolt.vm.value.JVal.nil()) == 3
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.deque_poll_first(heap, mut store, dq).ok() ?? jolt.vm.value.JVal.nil()) == 1
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.deque_poll_last(heap, mut store, dq).ok() ?? jolt.vm.value.JVal.nil()) == 3
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.deque_peek_first(heap, store, dq).ok() ?? jolt.vm.value.JVal.nil()) == 2
+    jolt.rt.jvm_nio_util.deque_clear(heap, mut store, dq).ok() ?? jolt.vm.value.JVal.nil()
+    assert (jolt.rt.jvm_nio_util.deque_is_empty(heap, store, dq).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert (jolt.rt.jvm_nio_util.deque_poll_first(heap, mut store, dq).ok() ?? jolt.vm.value.JVal.fixnum(1)).is_nil()
+}
+
+// ============================================================================
+// 5. CRC32 ("123456789" -> 0xCBF43926), Adler32, UUID, Atomics, Arrays, GC
+// ============================================================================
+
+test "jolt_rt_jvm_crc32_adler32_uuid_atomics_arrays_gc" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    // Standard IEEE 802.3 CRC-32 check vector: "123456789" -> 0xCBF43926 (3421780262)
+    let crc = jolt.rt.jvm_nio_util.crc32_new(mut heap, mut store)
+    let check_bytes = std.bytes.of_str("123456789")
+    for b in check_bytes {
+        jolt.rt.jvm_nio_util.crc32_update_byte(heap, mut store, crc, b.to_i64()).ok() ?? jolt.vm.value.JVal.nil()
+    }
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.crc32_get_value(mut heap, store, crc).ok() ?? jolt.vm.value.JVal.nil()) == 0xcbf4_3926u64.to_i64()
+
+    // Reset + byte[] update gives identical 0xCBF43926
+    jolt.rt.jvm_nio_util.crc32_reset(heap, mut store, crc).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.crc32_get_value(mut heap, store, crc).ok() ?? jolt.vm.value.JVal.nil()) == 0
+    let ba = jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, check_bytes)
+    jolt.rt.jvm_nio_util.crc32_update_val(heap, mut store, crc, ba).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.crc32_get_value(mut heap, store, crc).ok() ?? jolt.vm.value.JVal.nil()) == 0xcbf4_3926u64.to_i64()
+
+    // Adler32 standard check vector: "Wikipedia" -> 0x11E60398 (300286872)
+    let adler = jolt.rt.jvm_nio_util.adler32_new(mut heap, mut store)
+    let wiki = jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, std.bytes.of_str("Wikipedia"))
+    jolt.rt.jvm_nio_util.adler32_update_val(heap, mut store, adler, wiki).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.adler32_get_value(mut heap, store, adler).ok() ?? jolt.vm.value.JVal.nil()) == 0x11e6_0398u64.to_i64()
+
+    // UUID round-trip & randomUUID
+    let u_str = "550e8400-e29b-41d4-a716-446655440000"
+    let u1 = jolt.rt.jvm_nio_util.uuid_from_string(mut heap, mut store, u_str).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_str(heap, jolt.rt.jvm_nio_util.uuid_to_string(mut heap, store, u1).ok() ?? jolt.vm.value.JVal.nil()) == u_str
+    let msb = expect_i64(heap, jolt.rt.jvm_nio_util.uuid_get_msb(mut heap, store, u1).ok() ?? jolt.vm.value.JVal.nil())
+    let lsb = expect_i64(heap, jolt.rt.jvm_nio_util.uuid_get_lsb(mut heap, store, u1).ok() ?? jolt.vm.value.JVal.nil())
+    let u2 = jolt.rt.jvm_nio_util.uuid_new(mut heap, mut store, msb, lsb)
+    assert jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, u1, u2)
+    let ru = jolt.rt.jvm_nio_util.uuid_random_pure(mut heap, mut store)
+    let ru_s = expect_str(heap, jolt.rt.jvm_nio_util.uuid_to_string(mut heap, store, ru).ok() ?? jolt.vm.value.JVal.nil())
+    assert ru_s.len() == 36
+
+    // Atomics: AtomicLong, AtomicInteger, AtomicReference, AtomicBoolean
+    let al = jolt.rt.jvm_nio_util.atomic_long_new(mut heap, mut store, 10)
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, al, "incrementAndGet", []).ok() ?? jolt.vm.value.JVal.nil()) == 11
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, al, "getAndAdd", [jolt.vm.value.JVal.fixnum(5)]).ok() ?? jolt.vm.value.JVal.nil()) == 11
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, al, "get", []).ok() ?? jolt.vm.value.JVal.nil()) == 16
+    assert (jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, al, "compareAndSet", [jolt.vm.value.JVal.fixnum(16), jolt.vm.value.JVal.fixnum(99)]).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert (jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, al, "compareAndSet", [jolt.vm.value.JVal.fixnum(16), jolt.vm.value.JVal.fixnum(100)]).ok() ?? jolt.vm.value.JVal.true_val()).is_false()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, al, "decrementAndGet", []).ok() ?? jolt.vm.value.JVal.nil()) == 98
+
+    let ai = jolt.rt.jvm_nio_util.atomic_int_new(mut heap, mut store, 5i32)
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, ai, "getAndIncrement", []).ok() ?? jolt.vm.value.JVal.nil()) == 5
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, ai, "getAndDecrement", []).ok() ?? jolt.vm.value.JVal.nil()) == 6
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, ai, "get", []).ok() ?? jolt.vm.value.JVal.nil()) == 5
+
+    let ab = jolt.rt.jvm_nio_util.atomic_bool_new(mut heap, mut store, false)
+    assert (jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, ab, "compareAndSet", [jolt.vm.value.JVal.false_val(), jolt.vm.value.JVal.true_val()]).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert (jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, ab, "getAndSet", [jolt.vm.value.JVal.false_val()]).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert (jolt.rt.jvm_nio_util.atomic_dispatch(mut heap, mut store, ab, "get", []).ok() ?? jolt.vm.value.JVal.true_val()).is_false()
+
+    // Primitive & object arrays + NaN bit preservation in double[] + clone
+    let darr = jolt.rt.jvm_nio_util.make_double_array(mut heap, mut store, 2).ok() ?? jolt.vm.value.JVal.nil()
+    let raw_nan = jolt.vm.ops.make_double_raw(mut heap, 0xfff8_0000_1234_5678u64, false)
+    jolt.rt.jvm_nio_util.array_set(heap, mut store, darr, 1, raw_nan).ok() ?? jolt.vm.value.JVal.nil()
+    let got_nan = jolt.rt.jvm_nio_util.array_get(mut heap, store, darr, 1).ok() ?? jolt.vm.value.JVal.nil()
+    assert jolt.vm.ops.double_raw_bits(heap, got_nan) == .Some(0xfff8_0000_1234_5678u64)
+    let darr_clone = jolt.rt.jvm_nio_util.array_clone(mut heap, mut store, darr).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_nio_util.array_set(heap, mut store, darr_clone, 1, jolt.vm.ops.make_double(mut heap, 3.5)).ok() ?? jolt.vm.value.JVal.nil()
+    assert jolt.vm.ops.double_raw_bits(heap, jolt.rt.jvm_nio_util.array_get(mut heap, store, darr, 1).ok() ?? jolt.vm.value.JVal.nil()) == .Some(0xfff8_0000_1234_5678u64)
+
+    let larr = jolt.rt.jvm_nio_util.make_long_array(mut heap, mut store, 3).ok() ?? jolt.vm.value.JVal.nil()
+    jolt.rt.jvm_nio_util.array_set(heap, mut store, larr, 2, jolt.vm.ops.make_long(mut heap, std.i64.MAX)).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_i64(heap, jolt.rt.jvm_nio_util.array_get(mut heap, store, larr, 2).ok() ?? jolt.vm.value.JVal.nil()) == std.i64.MAX
+    assert (jolt.rt.jvm_nio_util.array_length(heap, store, larr).ok() ?? 0) == 3
+
+    // GC tracing test: strings inside ArrayList, ArrayDeque, HashMap, HashSet, AtomicReference, Object[] survive GC!
+    let s_al = jolt.vm.heap.alloc_string(mut heap, "keep-arraylist")
+    let s_dq = jolt.vm.heap.alloc_string(mut heap, "keep-deque")
+    let s_hm_k = jolt.vm.heap.alloc_string(mut heap, "keep-hm-k")
+    let s_hm_v = jolt.vm.heap.alloc_string(mut heap, "keep-hm-v")
+    let s_hs = jolt.vm.heap.alloc_string(mut heap, "keep-hs")
+    let s_ar = jolt.vm.heap.alloc_string(mut heap, "keep-atomic-ref")
+    let s_oa = jolt.vm.heap.alloc_string(mut heap, "keep-obj-arr")
+    let s_dead = jolt.vm.heap.alloc_string(mut heap, "collect-me")
+
+    let keep_al = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [s_al])
+    let keep_dq = jolt.rt.jvm_nio_util.deque_new(mut heap, mut store)
+    jolt.rt.jvm_nio_util.deque_add_last(heap, mut store, keep_dq, s_dq).ok() ?? jolt.vm.value.JVal.nil()
+    let keep_hm = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
+    jolt.rt.jvm_nio_util.hash_map_put(heap, mut store, keep_hm, s_hm_k, s_hm_v).ok() ?? jolt.vm.value.JVal.nil()
+    let keep_hs = jolt.rt.jvm_nio_util.hash_set_new(mut heap, mut store)
+    jolt.rt.jvm_nio_util.hash_set_add(heap, mut store, keep_hs, s_hs).ok() ?? jolt.vm.value.JVal.nil()
+    let keep_ar = jolt.rt.jvm_nio_util.atomic_ref_new(mut heap, mut store, s_ar)
+    let keep_oa = jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, [s_oa], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)
+
+    let roots: Vec<jolt.vm.value.JVal> = [keep_al, keep_dq, keep_hm, keep_hs, keep_ar, keep_oa]
+    jolt.rt.jvm_nio_util.gc_visit_jvm_store(store, mut roots)
+    let stats = jolt.vm.gc.collect_with_roots(mut heap, roots)
+    assert stats.freed_strings >= 1
+    assert !heap.intern.strings.entries[s_dead.as_string_id().to_u64()].alive
+    assert expect_str(heap, s_al) == "keep-arraylist"
+    assert expect_str(heap, s_dq) == "keep-deque"
+    assert expect_str(heap, s_hm_k) == "keep-hm-k"
+    assert expect_str(heap, s_hm_v) == "keep-hm-v"
+    assert expect_str(heap, s_hs) == "keep-hs"
+    assert expect_str(heap, s_ar) == "keep-atomic-ref"
+    assert expect_str(heap, s_oa) == "keep-obj-arr"
+    assert reg.classes.len() > 90
+}
+
+// ============================================================================
+// 6. Double identity boxes, Math, Long, String, StringBuilder, Character, Time, System
+// ============================================================================
+
+test "jolt_rt_jvm_double_identity_math_long_string_char_time_system" {
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+
+    // corpus.edn:3010 — Double/valueOf, parseDouble, and (Double. ...) make distinct identity boxes
+    let nan_s = jolt.vm.heap.alloc_string(mut heap, "NaN")
+    let d1 = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "valueOf", [nan_s]).ok() ?? jolt.vm.value.JVal.nil()
+    let d2 = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "valueOf", [nan_s]).ok() ?? jolt.vm.value.JVal.nil()
+    let d3 = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "valueOf", [jolt.vm.ops.make_double(mut heap, 1.5)]).ok() ?? jolt.vm.value.JVal.nil()
+    let d4 = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "valueOf", [jolt.vm.ops.make_double(mut heap, 1.5)]).ok() ?? jolt.vm.value.JVal.nil()
+    let d5 = jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "Double", [nan_s]).ok() ?? jolt.vm.value.JVal.nil()
+    let d6 = jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "Double", [nan_s]).ok() ?? jolt.vm.value.JVal.nil()
+    assert !jolt.vm.ops.identical(d1, d2)
+    assert !jolt.vm.ops.identical(d3, d4)
+    assert !jolt.vm.ops.identical(d5, d6)
+    assert jolt.vm.ops.identical(d1, d1)
+    assert jolt.vm.ops.jvm_equals(heap, d1, d2)
+    assert jolt.vm.ops.equiv(heap, d3, d4)
+    assert !jolt.vm.ops.equiv(heap, d1, d1)
+
+    // corpus.edn:6349 — Math/abs preserves NaN payload while clearing sign bit
+    let neg_nan = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "longBitsToDouble", [
+        jolt.vm.ops.make_long(mut heap, -0x0007_ffff_ffff_ffff)
+    ]).ok() ?? jolt.vm.value.JVal.nil()
+    let abs_nan = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "abs", [neg_nan]).ok() ?? jolt.vm.value.JVal.nil()
+    let abs_raw = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Double", "doubleToRawLongBits", [abs_nan]).ok() ?? jolt.vm.value.JVal.nil())
+    assert abs_raw == 9221120237041090561
+
+    // Math exact overflow checks & trig/exp/round
+    assert jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "addExact", [
+        jolt.vm.ops.make_long(mut heap, std.i64.MAX),
+        jolt.vm.value.JVal.fixnum(1)
+    ]).is_err()
+    assert jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "subtractExact", [
+        jolt.vm.ops.make_long(mut heap, std.i64.MIN),
+        jolt.vm.value.JVal.fixnum(1)
+    ]).is_err()
+    assert jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "multiplyExact", [
+        jolt.vm.ops.make_long(mut heap, std.i64.MIN),
+        jolt.vm.value.JVal.fixnum(-1)
+    ]).is_err()
+    assert jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "negateExact", [
+        jolt.vm.ops.make_long(mut heap, std.i64.MIN)
+    ]).is_err()
+    assert expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "floorDiv", [jolt.vm.value.JVal.fixnum(-7), jolt.vm.value.JVal.fixnum(2)]).ok() ?? jolt.vm.value.JVal.nil()) == -4
+    assert expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "round", [jolt.vm.ops.make_double(mut heap, 2.6)]).ok() ?? jolt.vm.value.JVal.nil()) == 3
+    let rint_v = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "rint", [jolt.vm.ops.make_double(mut heap, 2.5)]).ok() ?? jolt.vm.value.JVal.nil()
+    assert (jolt.vm.ops.num_to_f64(heap, rint_v) ?? 0.0) == 2.0
+    let hypot_v = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "hypot", [jolt.vm.ops.make_double(mut heap, 3.0), jolt.vm.ops.make_double(mut heap, 4.0)]).ok() ?? jolt.vm.value.JVal.nil()
+    assert (jolt.vm.ops.num_to_f64(heap, hypot_v) ?? 0.0) == 5.0
+    let cbrt_v = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "cbrt", [jolt.vm.ops.make_double(mut heap, 8.0)]).ok() ?? jolt.vm.value.JVal.nil()
+    assert (jolt.vm.ops.num_to_f64(heap, cbrt_v) ?? 0.0) == 2.0
+    let cs_v = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Math", "copySign", [
+        jolt.vm.ops.make_double(mut heap, 1.0),
+        jolt.vm.ops.make_double_raw(mut heap, jolt.vm.value.F64_NEG_ZERO_BITS, false)
+    ]).ok() ?? jolt.vm.value.JVal.nil()
+    assert (jolt.vm.ops.num_to_f64(heap, cs_v) ?? 0.0) == -1.0
+
+    // Long static methods
+    assert expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Long", "numberOfLeadingZeros", [jolt.vm.value.JVal.fixnum(1)]).ok() ?? jolt.vm.value.JVal.nil()) == 63
+    assert expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Long", "numberOfTrailingZeros", [jolt.vm.value.JVal.fixnum(8)]).ok() ?? jolt.vm.value.JVal.nil()) == 3
+    assert expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Long", "highestOneBit", [jolt.vm.value.JVal.fixnum(42)]).ok() ?? jolt.vm.value.JVal.nil()) == 32
+    assert expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Long", "lowestOneBit", [jolt.vm.value.JVal.fixnum(42)]).ok() ?? jolt.vm.value.JVal.nil()) == 2
+    assert expect_str(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Long", "toHexString", [jolt.vm.value.JVal.fixnum(255)]).ok() ?? jolt.vm.value.JVal.nil()) == "ff"
+    assert expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Long", "parseLong", [
+        jolt.vm.heap.alloc_string(mut heap, "ff"),
+        jolt.vm.value.JVal.fixnum(16)
+    ]).ok() ?? jolt.vm.value.JVal.nil()) == 255
+
+    // String instance & static methods
+    let hs = jolt.vm.heap.alloc_string(mut heap, "  Hello, World!  ")
+    let trimmed = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, hs, "trim", []).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_str(heap, trimmed) == "Hello, World!"
+    let up = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, trimmed, "toUpperCase", []).ok() ?? jolt.vm.value.JVal.nil()
+    let lo = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, trimmed, "toLowerCase", []).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_str(heap, up) == "HELLO, WORLD!"
+    assert expect_str(heap, lo) == "hello, world!"
+    assert (jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, up, "equalsIgnoreCase", [lo]).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    let sub = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, trimmed, "substring", [jolt.vm.value.JVal.fixnum(7), jolt.vm.value.JVal.fixnum(12)]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_str(heap, sub) == "World"
+    let rep = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, sub, "repeat", [jolt.vm.value.JVal.fixnum(2)]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_str(heap, rep) == "WorldWorld"
+    let split_arr = jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, jolt.vm.heap.alloc_string(mut heap, "a,b,c,,"), "split", [jolt.vm.heap.alloc_string(mut heap, ",")]).ok() ?? jolt.vm.value.JVal.nil()
+    assert (jolt.rt.jvm_nio_util.array_length(heap, store, split_arr).ok() ?? 0) == 3
+
+    // Character static methods
+    assert (jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Character", "isDigit", [jolt.vm.value.JVal.char_val('7')]).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert (jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Character", "isLetter", [jolt.vm.value.JVal.char_val('Z')]).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert (jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Character", "isWhitespace", [jolt.vm.value.JVal.char_val('\t')]).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Character", "digit", [jolt.vm.value.JVal.char_val('f'), jolt.vm.value.JVal.fixnum(16)]).ok() ?? jolt.vm.value.JVal.nil()) == 15
+    let cf: u32 = 'f'
+    assert (jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "Character", "forDigit", [jolt.vm.value.JVal.fixnum(15), jolt.vm.value.JVal.fixnum(16)]).ok() ?? jolt.vm.value.JVal.nil()).as_char() == cf
+
+    // StringBuilder insert/delete/setLength/charAt
+    let sb = jolt.rt.jvm_nio_util.sb_new(mut heap, mut store, "abcd", false)
+    jolt.rt.jvm_nio_util.sb_insert(heap, mut store, sb, 2, jolt.vm.heap.alloc_string(mut heap, "XY")).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_str(heap, jolt.rt.jvm_nio_util.sb_to_string(mut heap, store, sb).ok() ?? jolt.vm.value.JVal.nil()) == "abXYcd"
+    jolt.rt.jvm_nio_util.sb_delete(heap, mut store, sb, 1, 4).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_str(heap, jolt.rt.jvm_nio_util.sb_to_string(mut heap, store, sb).ok() ?? jolt.vm.value.JVal.nil()) == "acd"
+    let cc: u32 = 'c'
+    assert (jolt.rt.jvm_nio_util.sb_char_at(heap, store, sb, 1).ok() ?? jolt.vm.value.JVal.nil()).as_char() == cc
+    jolt.rt.jvm_nio_util.sb_set_length(heap, mut store, sb, 2).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_str(heap, jolt.rt.jvm_nio_util.sb_to_string(mut heap, store, sb).ok() ?? jolt.vm.value.JVal.nil()) == "ac"
+
+    // Duration & Instant methods + toString
+    let d_zero = jolt.rt.jvm_time_io.duration_of_seconds(mut heap, mut store, 0, 0)
+    assert (jolt.rt.jvm_time_io.dispatch_duration_method(mut heap, mut store, d_zero, "isZero", []).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert expect_str(heap, jolt.rt.jvm_time_io.dispatch_duration_method(mut heap, mut store, d_zero, "toString", []).ok() ?? jolt.vm.value.JVal.nil()) == "PT0S"
+    let d_pos = jolt.rt.jvm_time_io.duration_of_millis(mut heap, mut store, 1500)
+    assert expect_str(heap, jolt.rt.jvm_time_io.dispatch_duration_method(mut heap, mut store, d_pos, "toString", []).ok() ?? jolt.vm.value.JVal.nil()) == "PT1.5S"
+    let d_neg = jolt.rt.jvm_time_io.dispatch_duration_method(mut heap, mut store, d_zero, "minus", [d_pos]).ok() ?? jolt.vm.value.JVal.nil()
+    assert (jolt.rt.jvm_time_io.dispatch_duration_method(mut heap, mut store, d_neg, "isNegative", []).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert expect_i64(heap, jolt.rt.jvm_time_io.dispatch_duration_method(mut heap, mut store, d_neg, "toMillis", []).ok() ?? jolt.vm.value.JVal.nil()) == -1500
+
+    let i0 = jolt.rt.jvm_time_io.instant_of_epoch_second(mut heap, mut store, 0, 0)
+    let i1 = jolt.rt.jvm_time_io.instant_of_epoch_milli(mut heap, mut store, 1500)
+    assert expect_str(heap, jolt.rt.jvm_time_io.dispatch_instant_method(mut heap, mut store, i0, "toString", []).ok() ?? jolt.vm.value.JVal.nil()) == "1970-01-01T00:00:00Z"
+    assert expect_str(heap, jolt.rt.jvm_time_io.dispatch_instant_method(mut heap, mut store, i1, "toString", []).ok() ?? jolt.vm.value.JVal.nil()) == "1970-01-01T00:00:01.5Z"
+    assert (jolt.rt.jvm_time_io.dispatch_instant_method(mut heap, mut store, i0, "isBefore", [i1]).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+    assert (jolt.rt.jvm_time_io.dispatch_instant_method(mut heap, mut store, i1, "isAfter", [i0]).ok() ?? jolt.vm.value.JVal.false_val()).is_true()
+
+    // Effectful System & Instant/now & UUID/randomUUID under Host
+    provide { std.sys.Host } {
+        let nt = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static(mut heap, mut store, reg, "System", "nanoTime", []).ok() ?? jolt.vm.value.JVal.nil())
+        let ms = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_static(mut heap, mut store, reg, "System", "currentTimeMillis", []).ok() ?? jolt.vm.value.JVal.nil())
+        let now_i = jolt.rt.jvm_time_io.dispatch_jvm_static(mut heap, mut store, reg, "java.time.Instant", "now", []).ok() ?? jolt.vm.value.JVal.nil()
+        let now_s = expect_i64(heap, jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, now_i, "getEpochSecond", []).ok() ?? jolt.vm.value.JVal.nil())
+        let sep = expect_str(heap, jolt.rt.jvm_time_io.dispatch_jvm_static(mut heap, mut store, reg, "System", "lineSeparator", []).ok() ?? jolt.vm.value.JVal.nil())
+        assert nt >= 0
+        assert ms > 0
+        assert now_s > 0
+        assert sep == "\n"
+    }
+}
+
+// ============================================================================
+// 7. babashka.fs pure path ops & Fs-effectful queries
+// ============================================================================
+
+test "jolt_rt_jvm_babashka_fs" {
+    let heap = jolt.vm.heap.Heap.new()
+
+    // Pure path ops (0 needs)
+    assert jolt.rt.babashka_fs.file_name("dir/42-7") == .Some("42-7")
+    assert jolt.rt.babashka_fs.file_name("/a/b/c/") == .Some("c")
+    assert jolt.rt.babashka_fs.file_name("/") == .None
+    assert jolt.rt.babashka_fs.parent("dir42/7") == .Some("dir42")
+    assert jolt.rt.babashka_fs.parent("/a") == .Some("/")
+    assert jolt.rt.babashka_fs.parent("/") == .None
+    assert jolt.rt.babashka_fs.parent("single") == .None
+    assert jolt.rt.babashka_fs.extension("file.42-7") == .Some("42-7")
+    assert jolt.rt.babashka_fs.extension("dir.with.dot/noext") == .None
+    assert jolt.rt.babashka_fs.extension(".bashrc") == .None
+    assert jolt.rt.babashka_fs.strip_ext("42-7.edn") == "42-7"
+    assert jolt.rt.babashka_fs.strip_ext("dir/a.tar.gz") == "dir/a.tar"
+    assert jolt.rt.babashka_fs.strip_ext_with("dir/a.tar.gz", .Some("tar.gz")) == "dir/a"
+    let (stem, ext) = jolt.rt.babashka_fs.split_ext("dir/42-7.edn")
+    assert stem == "dir/42-7" && ext == .Some("edn")
+    assert jolt.rt.babashka_fs.normalize("dir7/../p42") == "p42"
+    assert jolt.rt.babashka_fs.normalize("/a/b/../c/./d") == "/a/c/d"
+    assert jolt.rt.babashka_fs.normalize("/../a") == "/a"
+    assert jolt.rt.babashka_fs.normalize("../a/b/..") == "../a"
+    assert jolt.rt.babashka_fs.join("a/b", "c") == "a/b/c"
+    assert jolt.rt.babashka_fs.join("a/b", "/c") == "/c"
+    assert jolt.rt.babashka_fs.path(["a", "b", "c.edn"]) == "a/b/c.edn"
+    assert jolt.rt.babashka_fs.is_absolute("/usr/bin")
+    assert jolt.rt.babashka_fs.is_relative("usr/bin")
+    let comps = jolt.rt.babashka_fs.components("/a/b/c")
+    assert comps.len() == 4 && comps[0] == "/" && comps[1] == "a" && comps[2] == "b" && comps[3] == "c"
+
+    // JVal dispatch pure
+    let r_fn = jolt.rt.babashka_fs.dispatch_fs_pure(mut heap, "file-name", [jolt.vm.heap.alloc_string(mut heap, "dir/42-7")]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_str(heap, r_fn) == "42-7"
+    let r_norm = jolt.rt.babashka_fs.dispatch_fs_pure(mut heap, "normalize", [jolt.vm.heap.alloc_string(mut heap, "dir7/../p42")]).ok() ?? jolt.vm.value.JVal.nil()
+    assert expect_str(heap, r_norm) == "p42"
+
+    // Effectful Fs queries inside isolated MemFs
+    provide { std.sys.MemFs } {
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all("/work/sub")?
+            std.sys.Fs.write("/work/sub/hello.edn", std.bytes.of_str("{:ok true}"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert mk_ok
+        assert jolt.rt.babashka_fs.exists("/work/sub/hello.edn")
+        assert !jolt.rt.babashka_fs.exists("/work/sub/missing.edn")
+        assert jolt.rt.babashka_fs.is_directory("/work/sub")
+        assert !jolt.rt.babashka_fs.is_directory("/work/sub/hello.edn")
+        assert jolt.rt.babashka_fs.is_regular_file("/work/sub/hello.edn")
+        assert !jolt.rt.babashka_fs.is_regular_file("/work/sub")
+    }
+
+    // Also test real cwd / canonicalize under Host
+    provide { std.sys.Host } {
+        let d = jolt.rt.babashka_fs.cwd()
+        assert d.is_ok()
+        let c = jolt.rt.babashka_fs.canonicalize(".")
+        assert c.is_ok()
+    }
+}
