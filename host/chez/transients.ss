@@ -553,9 +553,7 @@
         ((reify-coll-method s "clojure.lang.IPersistentSet" "disjoin")
          => (lambda (m) (fold-left (lambda (acc x) (jolt-disj acc x)) (jolt-invoke m s (car xs)) (cdr xs))))
         (else
-         (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                       (string-append "class " (guard (e (#t "?")) (jolt-class-label s))
-                                      " cannot be cast to class clojure.lang.IPersistentSet")))))))
+         (iface-refuse s "clojure.lang.IPersistentSet" "disjoin")))))
 
 ;; --- see-through accessors ---------------------------------------------------
 (define t-absent (list 'transient-absent))   ; unique missing-key sentinel
