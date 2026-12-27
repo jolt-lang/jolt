@@ -208,7 +208,15 @@ static int jolt_exe_settled(void) {
   return settled;
 }
 
+/* What Scheme has under the name of a C function of the kernel's, or NULL. */
+static void *jolt_exe_kernel_entry(const char *name) {
+  ptr s = Sstring(name);
+  if (Scall1(Stop_level_value(Sstring_to_symbol("foreign-entry?")), s) == Sfalse) return NULL;
+  return (void *)Sunsigned_value(Scall1(Stop_level_value(Sstring_to_symbol("foreign-entry")), s));
+}
+
 static void jolt_exe_stop_threads(void) {
+  void (*hurry)(void);
   struct jolt_exe_thread *t;
   struct sigaction act;
   struct timespec end;
@@ -218,7 +226,9 @@ static void jolt_exe_stop_threads(void) {
   /* This thread takes part in no collection from here on. A C exit handler that
      calls back into jolt would wait in one for the threads stopped here. */
   Scall0(Stop_level_value(Sstring_to_symbol("disable-interrupts")));
+  hurry = (void (*)(void))jolt_exe_kernel_entry("(cs)hurry_threads");
   S_fire_collector();
+  if (hurry != NULL) hurry();
 
   /* The list is locked throughout, so no thread on it can end meanwhile. */
   pthread_mutex_lock(&jolt_exe_threads_mu);
