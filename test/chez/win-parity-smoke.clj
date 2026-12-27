@@ -117,7 +117,9 @@
   (check "a git repository with a tag"
          (mapv #(apply git %) [["init" "-q"] ["commit" "-q" "--allow-empty" "-m" "one"] ["tag" "v1"]]) [0 0 0])
   (check "a :git/tag is listed"
-         (boolean (re-find #"refs/tags/v1" ((resolve 'jolt.deps.git/ls-remote-tag) repo "v1"))) true))
+         (boolean (re-find #"refs/tags/v1" ((resolve 'jolt.deps.git/ls-remote-tag) repo "v1"))) true)
+  ;; git makes its object files read-only, which Windows will not delete as is
+  (check "the repository deletes" (do (fs/delete-tree repo {:force true}) (gone? repo)) true))
 
 ;; --- #1109: PushbackReader.close closes the wrapped reader ---------------------
 (let [f (under "close-only.clj")]
