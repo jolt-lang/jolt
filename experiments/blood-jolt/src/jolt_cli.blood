@@ -494,7 +494,7 @@ priv fn fnv1a_update_u32(h: u64, v: u32) -> u64 {
 
 pub fn compute_core_fingerprint(host_fns: [jolt.vm.eval.HostFnEntry]) -> u64 {
     let h = 0xcbf2_9ce4_8422_2325u64
-    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v7"))
+    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v8"))
     h = fnv1a_update_u32(h, jolt.vm.image.FORMAT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.VALUE_LAYOUT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.OPCODE_VERSION)
@@ -2282,6 +2282,7 @@ pub fn run_jolt_cli_in_dir(
     jit_engine.profile_timing = env_cfg.profile_boot
     if !env_cfg.no_jit {
         jit_engine.hot_threshold = 32
+        jit_engine.immutable_protos = true
     }
     defer { jit_engine.destroy() }
 

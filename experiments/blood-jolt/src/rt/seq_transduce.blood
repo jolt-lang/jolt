@@ -109,6 +109,37 @@ pub fn ProtoBuilder.emit_jump_to(mut pb: ProtoBuilder, op: u8, a: u8, target_pc:
     pb.patch_jump(pos, target_pc)
 }
 
+pub fn ProtoBuilder.emit_dense_switch_placeholder(mut pb: ProtoBuilder, key_reg: u8) -> u64 {
+    let sw_idx = pb.switches.len()
+    pb.switches.push(jolt.vm.bytecode.SwitchTableEntry {
+        keys: []
+        targets: []
+        default_pc: 0u32
+        is_int_dense: true
+        min_int: 0i64
+        dense_targets: []
+    })
+    pb.emit_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, key_reg, sw_idx.to_u16())
+    sw_idx
+}
+
+pub fn ProtoBuilder.patch_dense_switch(
+    mut pb: ProtoBuilder,
+    sw_idx: u64,
+    min_int: i64,
+    move dense_targets: Vec<u32>,
+    default_pc: u32
+) {
+    pb.switches[sw_idx] = jolt.vm.bytecode.SwitchTableEntry {
+        keys: []
+        targets: []
+        default_pc
+        is_int_dense: true
+        min_int
+        dense_targets: move dense_targets
+    }
+}
+
 pub fn ProtoBuilder.emit_call_host(mut pb: ProtoBuilder, base_reg: u16, host_fn_id: u32, argc: u8) {
     if host_fn_id < 256u32 && base_reg < 256u16 {
         pb.emit_abc(jolt.vm.bytecode.OP_CALL_HOST, base_reg.to_u8(), host_fn_id.to_u8(), argc)
@@ -2835,16 +2866,31 @@ priv fn build_reduce_and_transduce(
     pb_red.patch_jump(jr3_not_red0, pb_red.pc())
     let jr3_slp = emit_realize_head_to_cls(mut pb_red, 2u8, 3u8, h_lazy_unwrap, h_lazy_thunk, h_lazy_commit, h_seq_classify)
     pb_red.patch_jump(jr2_to_r3, jr3_slp)
-    let jr3_empty = emit_jump_if_cls_eq(mut pb_red, 3u8, 0i16, 4u8, 5u8)
-    // cls == 4 -> eager map/set/record -> coll-to-vec -> cls == 1
-    let jr3_not4 = emit_jump_if_cls_ne(mut pb_red, 3u8, 4i16, 4u8, 5u8)
+    let sw3_idx = pb_red.emit_dense_switch_placeholder(3u8)
+
+    // cls == 3 -> fast List/Cons loop (avoids re-running lazy_unwrap/lazy_thunk/6-way checks)
+    let jr3_cons_lp = pb_red.pc()
+    pb_red.emit_abc(jolt.vm.bytecode.OP_FIRST, 6u8, 2u8, 0u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 4u8, 2u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_red.emit_call_host(4u16, h_is_reduced, 1u8)
+    let jr3_ccont = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 4u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb_red.emit_call_host(4u16, h_unreduced, 1u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    pb_red.patch_jump(jr3_ccont, pb_red.pc())
+    pb_red.emit_abc(jolt.vm.bytecode.OP_REST, 2u8, 2u8, 0u8)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
+    pb_red.emit_call_host(3u16, h_seq_classify, 1u8)
+    let sw3_cons_idx = pb_red.emit_dense_switch_placeholder(3u8)
+
+    // cls == 4 -> eager map/set/record -> coll-to-vec -> fallthrough to cls == 1
+    let jr3_cls4 = pb_red.pc()
     emit_coll_to_vec(mut pb_red, 2u8, 4u8, h_coll_to_vec)
-    pb_red.emit_load_fixnum(3u8, 1i16)
-    pb_red.patch_jump(jr3_not4, pb_red.pc())
     // cls == 1 -> Vector/SubVec indexed loop
-    pb_red.emit_load_fixnum(4u8, 1i16)
-    pb_red.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5u8, 3u8, 4u8)
-    let jr3_not1 = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
+    let jr3_cls1 = pb_red.pc()
     pb_red.emit_abc(jolt.vm.bytecode.OP_COUNT, 7u8, 2u8, 0u8)
     pb_red.emit_load_fixnum(8u8, 0i16)
     let jr3_vlp = pb_red.pc()
@@ -2865,11 +2911,9 @@ priv fn build_reduce_and_transduce(
     pb_red.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jr3_vlp)
     pb_red.patch_jump(jr3_vdone, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
-    pb_red.patch_jump(jr3_not1, pb_red.pc())
+
     // cls == 2 -> Long Range arithmetic loop
-    pb_red.emit_load_fixnum(4u8, 2i16)
-    pb_red.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5u8, 3u8, 4u8)
-    let jr3_not2 = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
+    let jr3_cls2 = pb_red.pc()
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 2u8, 0u8)
     pb_red.emit_call_host(7u16, h_range_count, 1u8)
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 10u8, 2u8, 0u8)
@@ -2899,15 +2943,9 @@ priv fn build_reduce_and_transduce(
     pb_red.patch_jump(jr3_rskip, pb_red.pc())
     pb_red.patch_jump(jr3_rdone, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
-    pb_red.patch_jump(jr3_not2, pb_red.pc())
+
     // cls == 7 or 8 -> eduction check + CollReduce/IReduceInit protocol + seq/first/next fallback
-    pb_red.emit_load_fixnum(4u8, 7i16)
-    pb_red.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5u8, 3u8, 4u8)
-    let jr3_is7 = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 5u8)
-    pb_red.emit_load_fixnum(4u8, 8i16)
-    pb_red.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5u8, 3u8, 4u8)
-    let jr3_not7 = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
-    pb_red.patch_jump(jr3_is7, pb_red.pc())
+    let jr3_cls78 = pb_red.pc()
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
     pb_red.emit_call_host(3u16, h_is_eduction, 1u8)
     let jr3_not_ed = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
@@ -2954,8 +2992,9 @@ priv fn build_reduce_and_transduce(
     pb_red.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jr3_flp)
     pb_red.patch_jump(jr3_fdone, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
-    // cls == 3 or 5 -> inline OP_FIRST/OP_REST with lazy realization
-    pb_red.patch_jump(jr3_not7, pb_red.pc())
+
+    // cls == 5 -> inline OP_FIRST/OP_REST then jump to jr3_slp
+    let jr3_cls5 = pb_red.pc()
     pb_red.emit_abc(jolt.vm.bytecode.OP_FIRST, 6u8, 2u8, 0u8)
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
@@ -2969,8 +3008,22 @@ priv fn build_reduce_and_transduce(
     pb_red.patch_jump(jr3_scont, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_REST, 2u8, 2u8, 0u8)
     pb_red.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jr3_slp)
-    pb_red.patch_jump(jr3_empty, pb_red.pc())
+
+    let jr3_empty = pb_red.pc()
     pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+
+    pb_red.patch_dense_switch(
+        sw3_idx,
+        0i64,
+        [jr3_empty, jr3_cls1, jr3_cls2, jr3_cons_lp, jr3_cls4, jr3_cls5, jr3_slp, jr3_cls78, jr3_cls78],
+        jr3_cls5
+    )
+    pb_red.patch_dense_switch(
+        sw3_cons_idx,
+        0i64,
+        [jr3_empty, jr3_slp, jr3_slp, jr3_cons_lp],
+        jr3_slp
+    )
     jolt.vm.var_ns.set_var_root(mut vm.env, reduce_vid, make_proto_closure(mut vm, pb_red.finish(mut vm)))
 
     // transduce(xform, f, coll) and transduce(xform, f, init, coll)

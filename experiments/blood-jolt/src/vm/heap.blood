@@ -66,6 +66,15 @@ pub struct HamtNodeSlot {
 // Native Jolt Heap Objects
 // ============================================================================
 
+pub struct ProtocolData {
+    pub id: u32
+    pub name: str
+    pub ns_name: str
+    pub method_names: Vec<str>
+    pub impls: Map<u32, Vec<jolt.vm.value.JVal>>
+    pub version: u64
+}
+
 pub enum HeapObj {
     Free
 
@@ -210,14 +219,7 @@ pub enum HeapObj {
         realized: bool
     }
     Promise { val: jolt.vm.value.JVal, realized: bool, waiters: Vec<u64> }
-    Protocol {
-        id: u32
-        name: str
-        ns_name: str
-        method_names: Vec<str>
-        impls: Map<u32, Vec<jolt.vm.value.JVal>>
-        version: u64
-    }
+    Protocol(std.Box<ProtocolData>)
     Multimethod {
         name: str
         dispatch_fn: jolt.vm.value.JVal

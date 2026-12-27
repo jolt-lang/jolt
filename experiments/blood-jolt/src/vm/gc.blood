@@ -274,8 +274,8 @@ pub fn trace_heap_obj(mut gc: GcState, mut heap: jolt.vm.heap.Heap, obj_id: u32)
         .Promise { val, .. } => {
             gc.pending_vals.push(val)
         }
-        .Protocol { impls, .. } => {
-            for method_vec in impls.values_view() {
+        .Protocol(pb) => {
+            for method_vec in pb.view().impls.values_view() {
                 for mv in method_vec {
                     gc.pending_vals.push(mv)
                 }
