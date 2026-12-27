@@ -2299,7 +2299,7 @@ pub fn equiv(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JV
 }
 
 @derive(Copy, Eq, Show)
-priv enum SeqElem {
+pub enum SeqElem {
     Val(jolt.vm.value.JVal)
     Entry(jolt.vm.value.JVal, jolt.vm.value.JVal)
     LongVal(i64)
@@ -2382,7 +2382,7 @@ priv fn range_nonlong_to_elems(heap: jolt.vm.heap.Heap, start: jolt.vm.value.JVa
 }
 
 @overflow(wrap)
-priv fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqElem> {
+pub fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqElem> {
     let out: Vec<SeqElem> = []
     let cur = v
     loop {

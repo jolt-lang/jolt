@@ -1175,6 +1175,40 @@ priv fn force_lazy_step_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, lz: j
     .Ok(res)
 }
 
+priv fn realize_lazy_spine_bounded(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    seq_v: jolt.vm.value.JVal,
+    max_elems: u64
+) -> Result<(), jolt.vm.value.JVal> {
+    let cur = seq_v
+    let steps: u64 = 0
+    while steps < max_elems && cur.is_obj() {
+        let u = cur.as_obj_id().to_u64()
+        if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { break }
+        match vm.heap.objs[u].obj {
+            .LazySeq { realized, seq_val, .. } => {
+                cur = if realized { seq_val } else { force_lazy_step_host(mut vm, mut rt, cur)? }
+            }
+            .Cons { more, .. } => {
+                cur = more
+                steps += 1
+            }
+            .List { rest, .. } => {
+                cur = rest
+                steps += 1
+            }
+            .ChunkedSeq { chunk, offset, more, .. } => {
+                let rem = if chunk.len() > offset.to_u64() { chunk.len() - offset.to_u64() } else { 0u64 }
+                steps += if rem > 0u64 { rem } else { 1u64 }
+                cur = more
+            }
+            _ => break
+        }
+    }
+    .Ok(())
+}
+
 priv fn equiv_with_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<bool, jolt.vm.value.JVal> {
     if is_deftype_of(vm.heap, a, rt.tagged_lit_type_id) && is_deftype_of(vm.heap, b, rt.tagged_lit_type_id) {
         let (t1, f1) = match vm.heap.objs[a.as_obj_id().to_u64()].obj { .DeftypeInstance { fields, .. } => (fields[0], fields[1]), _ => (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil()) }
@@ -1188,9 +1222,20 @@ priv fn equiv_with_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, a: jolt.vm
         if s1.word != s2.word { return .Ok(false) }
         return equiv_with_host(mut vm, mut rt, f1, f2)
     }
-    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, a).is_some()
-        && jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, b).is_some()
-    {
+    let ja = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, a)
+    let jb = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, b)
+    if ja.is_some() || jb.is_some() {
+        if ja is .Some((_, ka, pa)) {
+            if ka == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST && pa.to_u64() < rt.jvm.array_lists.len() && jb.is_none() {
+                let lim = rt.jvm.array_lists[pa.to_u64()].len() + 1
+                realize_lazy_spine_bounded(mut vm, mut rt, b, lim)?
+            }
+        } else if jb is .Some((_, kb, pb)) {
+            if kb == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST && pb.to_u64() < rt.jvm.array_lists.len() {
+                let lim = rt.jvm.array_lists[pb.to_u64()].len() + 1
+                realize_lazy_spine_bounded(mut vm, mut rt, a, lim)?
+            }
+        }
         return .Ok(jolt.rt.jvm_nio_util.jvm_obj_equals(vm.heap, rt.jvm, a, b))
     }
     let guard: u64 = 0

@@ -3657,25 +3657,36 @@ priv fn fast_is_deftype(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool 
     u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .DeftypeInstance { .. })
 }
 
-priv fn has_jvm_val_id(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+priv fn is_mutable_jvm_obj(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let oid = v.as_obj_id()
     let u = oid.to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
+    if !(heap.objs[u].obj is .JvmObj { .. }) { return false }
     let gk = jolt.vm.heap.heap_obj_gen_key(oid, heap.objs[u].gen)
-    heap.jvm_val_ids.get_view(gk).is_some()
+    heap.jvm_val_ids.get_view(gk).is_none()
+}
+
+priv fn is_coll_for_jvm_eq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return false }
+    match heap.objs[u].obj {
+        .EmptyList { .. } | .List { .. } | .Cons { .. } | .Vector { .. } | .SubVec { .. }
+        | .ChunkedSeq { .. } | .StringSeq { .. } | .Range { .. } | .Queue { .. } | .MapEntry { .. }
+        | .LazySeq { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
+        | .HashSet { .. } | .SortedSet { .. } => true
+        _ => false
+    }
 }
 
 priv fn needs_host_jvm_eq(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
     if a.word == b.word { return false }
-    if !a.is_obj() || !b.is_obj() { return false }
-    let lu = a.as_obj_id().to_u64()
-    let ru = b.as_obj_id().to_u64()
-    if lu >= heap.objs.len() || ru >= heap.objs.len() { return false }
-    if !heap.objs[lu].alive || !heap.objs[ru].alive { return false }
-    if (heap.objs[lu].obj is .JvmObj { .. }) && (heap.objs[ru].obj is .JvmObj { .. }) {
-        return !has_jvm_val_id(heap, a) && !has_jvm_val_id(heap, b)
-    }
+    let ma = is_mutable_jvm_obj(heap, a)
+    let mb = is_mutable_jvm_obj(heap, b)
+    if ma && mb { return true }
+    if ma && is_coll_for_jvm_eq(heap, b) { return true }
+    if mb && is_coll_for_jvm_eq(heap, a) { return true }
     false
 }
 

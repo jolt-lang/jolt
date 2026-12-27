@@ -1982,7 +1982,7 @@ test "jolt_rt_reg4j_uri_equality_lazy_apply_and_jvm_colls" {
         assert expect_bool(hs_check)
         let cyc_al_self = eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (java.util.ArrayList.)] (.add a a) (and (= a a) (.equals a a) (integer? (hash a)) (integer? (.hashCode a))))")
         assert expect_bool(cyc_al_self)
-        let cyc_al_pair = eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (java.util.ArrayList.) b (java.util.ArrayList.)] (.add a a) (.add b b) (and (= a b) (= (hash a) (hash b))))")
+        let cyc_al_pair = eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (java.util.ArrayList.) b (java.util.ArrayList.)] (.add a a) (.add b b) (and (= a a) (not (= a b)) (integer? (hash a)) (integer? (hash b))))")
         assert expect_bool(cyc_al_pair)
         let cyc_al_neq = eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (java.util.ArrayList.) b (java.util.ArrayList.)] (.add a a) (.add a 1) (.add b b) (.add b 2) (= a b))")
         assert !expect_bool(cyc_al_neq)
@@ -2039,5 +2039,38 @@ test "jolt_rt_reg4j_uri_equality_lazy_apply_and_jvm_colls" {
         assert expect_bool(psa_id)
         let uuid_hc = eval_clj_ok_reg4j(mut vm, mut rt, "(let [id (java.util.UUID/fromString \"00000000-0000-0000-0000-000000000001\")] (= (hash id) (.hashCode id)))")
         assert expect_bool(uuid_hc)
+    }
+}
+
+test "jolt_rt_reg4k_interop_hash_cycles_depth_and_hostname_idx" {
+    provide { std.sys.Host } {
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+        // 1. Finding #1: persistent collection interop hashCode / equals / HashMap lookup / mixed = / lazy apply =.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [m1 (doto (java.util.HashMap.) (.put \"k\" (java.util.ArrayList.))) m2 (doto (java.util.HashMap.) (.put \"k\" []))] (and (= m1 m2) (.equals m1 m2) (= (.hashCode m1) (.hashCode m2) (hash m1) (hash m2) 106)))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(= :v (.get (doto (java.util.HashMap.) (.put (java.util.ArrayList.) :v)) []))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(= :m (.get (doto (java.util.HashMap.) (.put (doto (java.util.HashMap.) (.put \"a\" 1)) :m)) {\"a\" 1}))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(= :s (.get (doto (java.util.HashMap.) (.put (doto (java.util.HashSet.) (.add \"a\")) :s)) #{\"a\"}))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (= (java.util.ArrayList.) []) (= [] (java.util.ArrayList.)) (= (doto (java.util.ArrayList.) (.add 1) (.add 2)) [1 2]) (= [1 2] (doto (java.util.ArrayList.) (.add 1) (.add 2))) (= (doto (java.util.ArrayList.) (.add 1) (.add 2)) (map inc [0 1])) (= (doto (java.util.ArrayList.) (.add 1) (.add 2)) (range 1 3)) (not (= (doto (java.util.ArrayList.) (.add 0) (.add 1)) (range))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (= (doto (java.util.HashMap.) (.put \"a\" 1)) {\"a\" 1}) (= {\"a\" 1} (doto (java.util.HashMap.) (.put \"a\" 1))) (= (doto (java.util.HashSet.) (.add \"a\")) #{\"a\"}) (= #{\"a\"} (doto (java.util.HashSet.) (.add \"a\"))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(not (apply = (java.util.ArrayList.) [] (cons [1] (lazy-seq (throw (Exception. \"tail\"))))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(not (apply = [] (java.util.ArrayList.) (cons [1] (lazy-seq (throw (Exception. \"tail\"))))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(and (not= (hash []) 1) (= (.hashCode []) 1) (= (.hashCode [1 2]) 994) (= (.hashCode {\"a\" 1 \"b\" 2}) 192) (= (.hashCode #{\"a\" \"b\"}) 195))"))
+
+        // 2. Finding #2: cycle-length hash/equality contract and shared cyclic child in acyclic wrappers.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (java.util.ArrayList.) b (java.util.ArrayList.) c (java.util.ArrayList.)] (.add a a) (.add b c) (.add c b) (and (= a a) (= b b) (not (= a b)) (not (.equals a b)) (not (= b c)) (integer? (.hashCode a)) (integer? (.hashCode b))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (java.util.ArrayList.)] (.add a a) (let [outer1 (doto (java.util.ArrayList.) (.add a)) outer2 (doto (java.util.ArrayList.) (.add a)) v-outer [a] outer-deep (doto (java.util.ArrayList.) (.add outer1))] (and (= outer1 outer2) (= outer1 v-outer) (= (.hashCode outer1) (.hashCode outer2) (.hashCode v-outer)) (not (= outer1 outer-deep)))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [a (java.util.ArrayList.) v [a]] (.add a v) (and (= a a) (= v v) (integer? (.hashCode a)) (integer? (.hashCode v))))"))
+
+        // 3. Finding #3: deep acyclic nesting past depth 64 has no false positives.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [wrap-al (fn [x] (loop [i 0 acc x] (if (= i 70) acc (recur (inc i) (doto (java.util.ArrayList.) (.add acc)))))) w1 (wrap-al (java.util.ArrayList.)) w2 (wrap-al 1) w3 (wrap-al 1)] (and (not (= w1 w2)) (not (.equals w1 w2)) (= w2 w3) (= (.hashCode w2) (.hashCode w3))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [wrap-hm (fn [x] (loop [i 0 acc x] (if (= i 70) acc (recur (inc i) (doto (java.util.HashMap.) (.put \"k\" acc)))))) w1 (wrap-hm 1) w2 (wrap-hm 2) w3 (wrap-hm 1)] (and (not (= w1 w2)) (= w1 w3) (= (.hashCode w1) (.hashCode w3))))"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(let [wrap-hs (fn [x] (loop [i 0 acc x] (if (= i 70) acc (recur (inc i) (doto (java.util.HashSet.) (.add acc)))))) w1 (wrap-hs 1) w2 (wrap-hs 2)] (not (= w1 w2)))"))
+
+        // 4. Finding #4: exact OpenJDK parseHostname indices via parseServerAuthority.
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(every? (fn [[s idx]] (try (.parseServerAuthority (java.net.URI. s)) false (catch java.net.URISyntaxException e (and (= \"Illegal character in hostname\" (.getReason e)) (= idx (.getIndex e)))))) [[\"http://a../x\" 9] [\"http://a..b/x\" 9] [\"http://a.b../x\" 11] [\"http://.a/x\" 7] [\"http://a-.b/x\" 8] [\"http://a.1-/x\" 10] [\"http://a.123./x\" 9] [\"http://256.1.1.1/x\" 15] [\"http://1.2.3/x\" 11] [\"http://user@a../x\" 14]])"))
+        assert expect_bool(eval_clj_ok_reg4j(mut vm, mut rt, "(every? (fn [s] (let [u (java.net.URI. s)] (identical? u (.parseServerAuthority u)))) [\"http://123./x\" \"http://a--b/x\"])"))
     }
 }

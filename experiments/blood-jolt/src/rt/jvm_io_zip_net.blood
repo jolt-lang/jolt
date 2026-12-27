@@ -2778,60 +2778,44 @@ priv fn is_valid_ipv4(s: str) -> bool {
     octets == 4
 }
 
-priv fn is_valid_hostname(s: str) -> bool {
+priv fn parse_hostname_bad_byte(s: str) -> Option<u64> {
     let bs = std.bytes.of_str(s)
-    if bs.is_empty() { return false }
-    let end = if bs[bs.len() - 1] == '.' { bs.len() - 1 } else { bs.len() }
-    if end == 0 { return false }
-    let i: u64 = 0
-    let last_label_start: u64 = 0
-    let label_count: u64 = 0
-    while i < end {
-        let label_start = i
-        last_label_start = label_start
-        label_count += 1
-        while i < end && bs[i] != '.' {
-            let b = bs[i]
-            if !(is_ascii_alnum(b) || b == '-') { return false }
-            i += 1
+    let n = bs.len()
+    if n == 0 { return .Some(0) }
+    let p: u64 = 0
+    let l: u64 = 0
+    loop {
+        if p >= n { break }
+        if !is_ascii_alnum(bs[p]) {
+            return .Some(p)
         }
-        let llen = i - label_start
-        if llen == 0 { return false }
-        if !is_ascii_alnum(bs[label_start]) || !is_ascii_alnum(bs[i - 1]) { return false }
-        if i < end {
-            i += 1
-            if i == end { return false }
+        l = p
+        p += 1
+        while p < n && (is_ascii_alnum(bs[p]) || bs[p] == '-') {
+            p += 1
         }
+        if bs[p - 1] == '-' {
+            return .Some(p - 1)
+        }
+        if p >= n { break }
+        if bs[p] != '.' {
+            return .Some(p)
+        }
+        p += 1
+        if p >= n { break }
     }
-    label_count == 1 || is_ascii_alpha(bs[last_label_start])
+    if l > 0 && !is_ascii_alpha(bs[l]) {
+        return .Some(l)
+    }
+    .None
+}
+
+priv fn is_valid_hostname(s: str) -> bool {
+    parse_hostname_bad_byte(s).is_none()
 }
 
 priv fn first_bad_hostname_byte(s: str) -> u64 {
-    let bs = std.bytes.of_str(s)
-    let end = if !bs.is_empty() && bs[bs.len() - 1] == '.' { bs.len() - 1 } else { bs.len() }
-    let i: u64 = 0
-    let last_label_start: u64 = 0
-    let label_count: u64 = 0
-    while i < end {
-        let label_start = i
-        last_label_start = label_start
-        label_count += 1
-        if !is_ascii_alnum(bs[label_start]) { return label_start }
-        while i < end && bs[i] != '.' {
-            let b = bs[i]
-            if !(is_ascii_alnum(b) || b == '-') { return i }
-            i += 1
-        }
-        if i > label_start && !is_ascii_alnum(bs[i - 1]) { return i - 1 }
-        if i < end {
-            i += 1
-            if i == end { return i - 1 }
-        }
-    }
-    if label_count > 1 && last_label_start < bs.len() && !is_ascii_alpha(bs[last_label_start]) {
-        return last_label_start
-    }
-    0
+    parse_hostname_bad_byte(s) ?? 0
 }
 
 priv fn validate_ipv6_side(raw_in: str, side: str, base_byte: u64, allow_ipv4: bool) -> Result<u64, jolt.rt.jvm_nio_util.UriSyntaxExcData> {
