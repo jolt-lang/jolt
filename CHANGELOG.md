@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `user.home` in an app on an iOS device is `HOME`, the app's own container. It was
   `/var/mobile` from the passwd entry, where no app may write.
+- `os.arch` in a portable-bytecode app on an iOS device is `aarch64`. It was the
+  build's own tag, `tpb64l`.
 - `defmulti` puts its docstring and attr-map on the var, so `(:doc (meta #'m))` and
   `doc` answer them. Both were dropped. An unknown option, or a single stray one, is
   refused as on the JVM instead of being ignored.

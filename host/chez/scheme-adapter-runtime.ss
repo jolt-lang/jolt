@@ -677,6 +677,8 @@
         ((or (string=? s "x86_64") (string=? s "amd64") (string=? s "AMD64")) 'x86-64)
         ((or (string=? s "aarch64") (string=? s "arm64") (string=? s "ARM64")) 'arm64)
         ((or (string=? s "i386") (string=? s "i686") (string=? s "x86")) 'i386)
+        ;; an iOS device answers its model, and every 64-bit one is arm64
+        ((sa-apple-model-name? s) 'arm64)
         (else #f)))
 
 (define (sa-probe-arch-name)

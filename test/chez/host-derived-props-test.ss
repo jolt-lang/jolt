@@ -120,6 +120,14 @@
   '(("iPhone18,1" . #t) ("iPad16,3" . #t) ("iPod9,1" . #t) ("AppleTV14,1" . #t)
     ("arm64" . #f) ("x86_64" . #f) ("" . #f) (#f . #f)))
 (ok "this host is not an iOS device" (not (sa-ios-device?)))
+;; Where a pb tag leaves the architecture to uname, a model name has to answer it
+;; too, or os.arch is the tag.
+(for-each
+  (lambda (r)
+    (ok (format "uname machine ~s -> arch ~a" (car r) (cdr r))
+        (eq? (sa-arch-name->symbol (car r)) (cdr r))))
+  '(("iPhone18,1" . arm64) ("iPad16,3" . arm64) ("arm64" . arm64)
+    ("x86_64" . x86-64) ("riscv64" . #f) (#f . #f)))
 
 ;; A pb build resolves all three, which is the end state #796 and #798 are
 ;; between them for: nothing about a bytecode tag may leave a property unknown
