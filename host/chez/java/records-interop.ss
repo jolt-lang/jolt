@@ -1068,9 +1068,16 @@
   (let ((m (method-sig-pick cls method (jolt-truthy? static?) arg-classes)))
     (if (and (vector? m) (vector-ref m 3)) (vector-ref m 3) jolt-nil)))
 (def-var! "jolt.host" "method-return-class" method-return-class)
+;; The universal Object surface, including the monitor overloads. The inventory
+;; adapter reads this table rather than treating Object methods as class-specific
+;; native registrations.
+(define object-method-arities
+  '(("getClass" 0) ("equals" 1) ("hashCode" 0) ("notify" 0) ("notifyAll" 0)
+    ("toString" 0) ("wait" 0 1 2)))
 ;; The public no-arg methods every class has, whether or not the signature table
 ;; lists them.
-(define object-nullary-methods '("getClass" "hashCode" "notify" "notifyAll" "toString" "wait"))
+(define object-nullary-methods
+  (map car (filter (lambda (row) (memv 0 (cdr row))) object-method-arities)))
 (define (class-nullary-method? cls nm)
   (or (and (member nm object-nullary-methods) #t)
       (method-sig-registered? cls nm #f 0)))
@@ -1477,6 +1484,11 @@
               (let causes ((c (throwable-cause e)) (acc (cons e acc)))
                 (if (jolt-nil? c) acc (causes (throwable-cause c) (cons c acc))))))))
 (register-seq-arm-last! sql-exception? (lambda (x) (list->cseq (sql-exception-throwables x))))
+
+(define throwable-method-arities
+  '(("getMessage" 0) ("getLocalizedMessage" 0) ("toString" 0) ("getCause" 0)
+    ("initCause" 1) ("getStackTrace" 0) ("setStackTrace" 1) ("getSuppressed" 0)
+    ("addSuppressed" 1) ("fillInStackTrace" 0) ("printStackTrace" 0 1)))
 
 (define (throwable-method obj name args)
   (cond

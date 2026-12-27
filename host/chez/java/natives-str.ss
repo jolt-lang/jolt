@@ -1243,25 +1243,30 @@
 ;; A name with no entry is unchecked, which is the behaviour every name had before
 ;; this table existed — a method added to the cond without one is no worse off than
 ;; it was, and the pairing is one screen away.
+;; Names accepted by the shared string receiver on behalf of another dispatch
+;; owner. They remain in the arity table, but the API inventory attributes them
+;; to Class or Throwable rather than presenting them as String methods.
+(define jolt-string-delegated-method-arities
+  '(("getMessage" 0) ("getLocalizedMessage" 0) ("getName" 0)
+    ("getCanonicalName" 0) ("getSimpleName" 0) ("isArray" 0)))
+
 (define jolt-string-method-arities
   (let ((h (make-hashtable string-hash string=?))
         (mask (lambda (ns) (fold-left (lambda (m n) (bitwise-ior m (bitwise-arithmetic-shift-left 1 n))) 0 ns))))
     (for-each (lambda (e) (hashtable-set! h (car e) (mask (cdr e))))
-      '(("length" 0) ("charAt" 1) ("toString" 0) ("indexOf" 1 2) ("startsWith" 1 2)
-        ("hashCode" 0) ("toLowerCase" 0 1) ("toUpperCase" 0 1) ("trim" 0)
-        ("isEmpty" 0) ("isBlank" 0) ("repeat" 1) ("formatted" 1) ("codePointAt" 1)
-        ("codePointBefore" 1) ("codePointCount" 2) ("offsetByCodePoints" 2)
-        ("chars" 0) ("codePoints" 0) ("lines" 0)
-        ("substring" 1 2) ("lastIndexOf" 1 2) ("endsWith" 1) ("contains" 1)
-        ("concat" 1) ("replace" 2) ("equalsIgnoreCase" 1) ("compareTo" 1)
-        ("compareToIgnoreCase" 1) ("contentEquals" 1) ("regionMatches" 4 5)
-        ("toCharArray" 0) ("strip" 0) ("stripLeading" 0) ("stripTrailing" 0)
-        ("getBytes" 0 1) ("matches" 1) ("replaceAll" 2) ("replaceFirst" 2)
-        ("split" 1 2) ("equals" 1) ("intern" 0) ("getChars" 4) ("subSequence" 2)
-        ;; the Class / Throwable methods that reach a string receiver: a class
-        ;; token is its name string, and a thrown string answers getMessage
-        ("getMessage" 0) ("getLocalizedMessage" 0) ("getName" 0)
-        ("getCanonicalName" 0) ("getSimpleName" 0) ("isArray" 0)))
+      (append
+        '(("length" 0) ("charAt" 1) ("toString" 0) ("indexOf" 1 2) ("startsWith" 1 2)
+          ("hashCode" 0) ("toLowerCase" 0 1) ("toUpperCase" 0 1) ("trim" 0)
+          ("isEmpty" 0) ("isBlank" 0) ("repeat" 1) ("formatted" 1) ("codePointAt" 1)
+          ("codePointBefore" 1) ("codePointCount" 2) ("offsetByCodePoints" 2)
+          ("chars" 0) ("codePoints" 0) ("lines" 0)
+          ("substring" 1 2) ("lastIndexOf" 1 2) ("endsWith" 1) ("contains" 1)
+          ("concat" 1) ("replace" 2) ("equalsIgnoreCase" 1) ("compareTo" 1)
+          ("compareToIgnoreCase" 1) ("contentEquals" 1) ("regionMatches" 4 5)
+          ("toCharArray" 0) ("strip" 0) ("stripLeading" 0) ("stripTrailing" 0)
+          ("getBytes" 0 1) ("matches" 1) ("replaceAll" 2) ("replaceFirst" 2)
+          ("split" 1 2) ("equals" 1) ("intern" 0) ("getChars" 4) ("subSequence" 2))
+        jolt-string-delegated-method-arities))
     h))
 
 (define (jolt-string-method method s rest)

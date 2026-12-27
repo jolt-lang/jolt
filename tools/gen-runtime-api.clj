@@ -130,7 +130,7 @@
   (or (non-empty-string (System/getenv "JOLT_REVISION"))
       (non-empty-string (System/getenv "GITHUB_SHA"))
       (non-empty-string (str/trim (jolt.host/sh-out "git rev-parse HEAD")))
-      "unknown"))
+      (throw (ex-info "Could not determine a full Jolt source revision" {}))))
 
 (defn runtime-manifest [target]
   (let [declarations (->> (namespace-declarations)

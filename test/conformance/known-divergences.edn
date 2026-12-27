@@ -755,7 +755,8 @@
   ;; the first loose element to a different parameter. The array form works
   ;; identically on both. These members are the `varargs` rows of host-static.ss;
   ;; every other host member answers only the JVM's arities (make hostarity).
-  {:category :permissive
+  {:id "java-varargs-loose-calls"
+   :category :permissive
    :behavior "(String/format \"%s-%s\" \"a\" \"b\")"
    :jvm "throws ClassCastException (\"a\" taken as the Locale of format(Locale, String, Object...))"
    :jolt "\"a-b\""

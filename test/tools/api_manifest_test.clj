@@ -58,7 +58,7 @@
    :target "test"
    :jolt {:build-id "test-build"
           :version "v0.0.0"
-          :revision "0123456789abcdef"}
+          :revision "0123456789abcdef0123456789abcdef01234567"}
    :namespaces []
    :classes classes})
 
@@ -128,8 +128,14 @@
         row (coverage-row manifest "java.util.ArrayList" "clone" [])]
     (is (= :signature (:support row)))
     (is (= :reviewed (:review row)))
-    (is (= :arity (:precision (method-in (class-in manifest "java.util.ArrayList")
-                                         "clone"))))))
+    (let [method (method-in (class-in manifest "java.util.ArrayList") "clone")]
+      (is (= :signature (:precision method)))
+      (is (= [{:declaring-class "java.util.ArrayList"
+               :params []
+               :return "java.lang.Object"
+               :support :signature
+               :targets :all}]
+             (:signatures method))))))
 
 (deftest same-arity-method-overloads-do-not-promote-from-callable-arity
   (let [policy {["java.util.ArrayList" :method "toArray"
@@ -173,10 +179,16 @@
                           ["java.util.function.IntFunction"])]
     (is (= :arity (:support row)))
     (is (= :candidate (:review row)))
-    (is (= :arity (:precision (method-in (class-in manifest "java.util.ArrayList")
+    (is (= :mixed (:precision (method-in (class-in manifest "java.util.ArrayList")
                                          "toArray"))))
-    (is (= [signature] (:signatures (method-in (class-in manifest "java.util.ArrayList")
-                                               "toArray"))))))
+    (is (= [{:declaring-class "java.util.ArrayList"
+             :params []
+             :return "java.lang.Object[]"
+             :support :signature
+             :targets :all}
+            (assoc signature :targets :all)]
+           (:signatures (method-in (class-in manifest "java.util.ArrayList")
+                                   "toArray"))))))
 
 (deftest constructor-signatures-join-independently
   (let [signature {:declaring-class "java.util.ArrayList"
@@ -207,8 +219,14 @@
     (is (= :arity (:support (first (filter #(= ["java.util.Collection"]
                                                  (:params %))
                                            rows)))))
-    (is (= :arity (:precision (first (:constructors
-                                       (class-in manifest "java.util.ArrayList"))))))))
+    (let [constructor (first (:constructors (class-in manifest "java.util.ArrayList")))]
+      (is (= :mixed (:precision constructor)))
+      (is (= [{:declaring-class "java.util.ArrayList"
+               :params []
+               :return "java.util.ArrayList"
+               :support :signature
+               :targets :all}]
+             (:signatures constructor))))))
 
 (deftest incomplete-constructor-return-metadata-remains-arity-support
   (let [signature {:declaring-class "java.util.ArrayList"
@@ -235,7 +253,7 @@
                            (= :constructor (:kind %)))
                      (:coverage manifest))]
     (is (= :arity (:precision constructor)))
-    (is (= [signature] (:signatures constructor)))
+    (is (= [(assoc signature :targets :all)] (:signatures constructor)))
     (is (= :arity (:support (first (filter #(= ["int"] (:params %)) rows)))))))
 
 (deftest invalid-constructor-signatures-are-rejected
@@ -366,8 +384,12 @@
       (is (some? (thrown-data #(api/validate-manifest! (assoc manifest :schema 2)))))
       (is (some? (thrown-data #(api/validate-manifest!
                                  (assoc-in manifest [:jolt :version] "")))))
-      (is (some? (thrown-data #(api/validate-manifest!
-                                 (assoc-in manifest [:jolt :revision] nil)))))
+      (doseq [revision [nil "unknown" "0123456789abcdef"
+                        "0123456789abcdef0123456789abcdef0123456g"]]
+        (is (= {:revision revision}
+               (select-keys (thrown-data #(api/validate-manifest!
+                                            (assoc-in manifest [:jolt :revision] revision)))
+                            [:revision]))))
       (is (some? (thrown-data #(api/validate-manifest!
                                  (assoc-in manifest [:jolt :jdk-baseline] 17))))))
     (testing "unique namespace identities"
@@ -506,8 +528,10 @@
         merge-result (merged fragments)
         method (method-in (class-in merge-result "java.util.HashMap") "remove")]
     (is (= [1 2] (:arities method)))
-    (is (= [one two] (:signatures method)))
-    (is (= :signature (:precision method)))
+    (is (= [(assoc one :targets #{"x86_64-linux"})
+            (assoc two :targets #{"aarch64-macos"})]
+           (:signatures method)))
+    (is (= :mixed (:precision method)))
     (is (= #{"x86_64-linux" "aarch64-macos" "x86_64-windows"}
            (:targets method)))
     (is (= merge-result (merged (reverse fragments))))
@@ -539,12 +563,23 @@
         method (method-in (class-in (merged fragments) "java.util.HashMap") "remove")
         manifest (api/enrich-fragments fragments {})]
     (is (= :mixed (:precision method)))
-    (is (= [proven unproven] (:signatures method)))
-    (is (= :signature (:support (coverage-row manifest "java.util.HashMap"
-                                              "remove" ["java.lang.Object"]))))
-    (is (= :arity (:support (coverage-row manifest "java.util.HashMap"
-                                          "remove" ["java.lang.Object"
-                                                    "java.lang.Object"]))))))
+    (is (= [(assoc proven :targets #{"x86_64-linux"})
+            (assoc unproven :targets #{"aarch64-macos"})]
+           (:signatures method)))
+    (is (= {:support :missing
+            :support-by-target {"aarch64-macos" :missing
+                                "x86_64-linux" :signature
+                                "x86_64-windows" :signature}}
+           (select-keys (coverage-row manifest "java.util.HashMap"
+                                      "remove" ["java.lang.Object"])
+                        [:support :support-by-target])))
+    (is (= {:support :missing
+            :support-by-target {"aarch64-macos" :arity
+                                "x86_64-linux" :missing
+                                "x86_64-windows" :signature}}
+           (select-keys (coverage-row manifest "java.util.HashMap"
+                                      "remove" ["java.lang.Object" "java.lang.Object"])
+                        [:support :support-by-target])))))
 
 (deftest multi-fragment-cli-emits-byte-identical-edn
   (let [parent (doto (io/file "target" "api-manifest-tests") .mkdirs)
@@ -735,6 +770,152 @@
                       (= params (:params %)))
                 (:methods (api/jdk-api class-name)))
           (pr-str key)))))
+
+(deftest pure-varargs-minimum-makes-official-overloads-callable
+  (let [format-method (assoc (runtime-method "format" true [] []) :varargs true :varargs-min 1)
+        as-list-method (assoc (runtime-method "asList" true [] []) :varargs true :varargs-min 0)
+        format-manifest (enriched [(runtime-class "java.lang.String" [format-method])])
+        arrays-manifest (enriched [(runtime-class "java.util.Arrays" [as-list-method])])]
+    (is (= :signature
+           (:support (coverage-row format-manifest "java.lang.String" "format"
+                                   ["java.lang.String" "java.lang.Object[]"]))))
+    (is (= :signature
+           (:support (coverage-row format-manifest "java.lang.String" "format"
+                                   ["java.util.Locale" "java.lang.String"
+                                    "java.lang.Object[]"]))))
+    (is (= :signature
+           (:support (coverage-row arrays-manifest "java.util.Arrays" "asList"
+                                   ["java.lang.Object[]"]))))))
+
+(deftest curated-member-divergences-carry-identity-documentation-and-links
+  (let [format-method (assoc (runtime-method "format" true [] []) :varargs true :varargs-min 1)
+        as-list-method (assoc (runtime-method "asList" true [] []) :varargs true :varargs-min 0)
+        format-manifest (enriched [(runtime-class "java.lang.String" [format-method])])
+        arrays-manifest (enriched [(runtime-class "java.util.Arrays" [as-list-method])])
+        format-row (coverage-row format-manifest "java.lang.String" "format"
+                                 ["java.lang.String" "java.lang.Object[]"])
+        divergence (first (:divergences format-row))]
+    (is (= "java-varargs-loose-calls" (:id divergence)))
+    (is (= "(String/format \"%s-%s\" \"a\" \"b\")" (:behavior divergence)))
+    (is (= "throws ClassCastException (\"a\" taken as the Locale of format(Locale, String, Object...))"
+           (:jvm divergence)))
+    (is (= "\"a-b\"" (:jolt divergence)))
+    (is (= (str "https://github.com/jolt-lang/jolt/blob/"
+                "0123456789abcdef0123456789abcdef01234567/"
+                "test/conformance/known-divergences.edn")
+           (:url divergence)))
+    (is (= [divergence]
+           (:divergences (method-in (class-in format-manifest "java.lang.String") "format"))))
+    (is (= ["java-varargs-loose-calls"]
+           (map :id (:divergences
+                      (coverage-row arrays-manifest "java.util.Arrays" "asList"
+                                    ["java.lang.Object[]"])))))
+    (let [mapping (edn/read-string (slurp "tools/api-divergences.edn"))
+          documented (:documented (edn/read-string
+                                    (slurp "test/conformance/known-divergences.edn")))
+          ids (set (keep :id documented))]
+      (is (contains? ids "java-varargs-loose-calls"))
+      (doseq [[member id] mapping]
+        (is (and (vector? member) (= 3 (count member))) (pr-str member))
+        (is (contains? ids id) (pr-str member))))))
+
+(deftest merge-preserves-build-ids-per-target
+  (let [linux (assoc-in (target-fragment "x86_64-linux" [] []) [:jolt :build-id] "linux-build")
+        mac (assoc-in (target-fragment "aarch64-macos" [] []) [:jolt :build-id] "mac-build")
+        merge-result (merged [linux mac])]
+    (is (= {"aarch64-macos" "mac-build" "x86_64-linux" "linux-build"}
+           (get-in merge-result [:jolt :build-ids])))
+    (is (= "v0.0.0" (get-in merge-result [:jolt :version])))
+    (is (= "0123456789abcdef0123456789abcdef01234567"
+           (get-in merge-result [:jolt :revision])))
+    (is (= merge-result (merged [mac linux])))
+    (is (some? (thrown-data #(merged [linux (assoc-in mac [:jolt :version] "v0.0.1")]))))))
+
+(deftest mixed-target-exactness-stays-per-target
+  (let [exact {:declaring-class "java.util.ArrayList"
+               :params ["java.lang.Object"]
+               :return "boolean"
+               :support :signature}
+        linux (target-fragment "x86_64-linux"
+                               [(runtime-class "java.util.ArrayList"
+                                               [(runtime-method "remove" false [1] [exact])])]
+                               [])
+        mac (target-fragment "aarch64-macos"
+                             [(runtime-class "java.util.ArrayList"
+                                             [(runtime-method "remove" [1])])]
+                             [])
+        fragments [linux mac]
+        manifest (api/enrich-fragments fragments {})
+        method (method-in (class-in manifest "java.util.ArrayList") "remove")
+        signature (first (:signatures method))
+        row (coverage-row manifest "java.util.ArrayList" "remove" ["java.lang.Object"])]
+    (is (= #{"x86_64-linux"} (:targets signature)))
+    (is (= :mixed (:precision method)))
+    (is (= {"aarch64-macos" :arity "x86_64-linux" :signature}
+           (:precision-by-target method)))
+    (is (= :arity (:support row)))
+    (is (= :all (:targets row)))
+    (is (= {"aarch64-macos" :arity "x86_64-linux" :signature}
+           (:support-by-target row)))
+    (is (= :arity (:support (coverage-row manifest "java.util.ArrayList"
+                                          "remove" ["int"]))))
+    (is (= (pr-str manifest) (pr-str (api/enrich-fragments (reverse fragments) {}))))))
+
+(deftest duplicate-runtime-vars-and-class-members-are-rejected-with-identity
+  (testing "namespace vars"
+    (let [namespace {:name "example.core"
+                     :vars [{:name "join"} {:name "join"}]}
+          error (thrown-data #(merged [(target-fragment "test" [] [namespace])]))]
+      (is (= {:namespace "example.core" :var "join" :name "join"}
+             (select-keys error [:namespace :var :name])))))
+  (testing "methods"
+    (let [class (runtime-class "java.lang.String"
+                               [(runtime-method "charAt" [1])
+                                (runtime-method "charAt" [1])])]
+      (is (= {:class "java.lang.String" :name "charAt"}
+             (select-keys (thrown-data #(enriched [class])) [:class :name])))))
+  (testing "fields"
+    (let [field {:name "CASE_INSENSITIVE_ORDER" :static? true :origin :registry}
+          class (assoc (runtime-class "java.lang.String" []) :fields [field field])]
+      (is (= {:class "java.lang.String" :name "CASE_INSENSITIVE_ORDER"}
+             (select-keys (thrown-data #(enriched [class])) [:class :name])))))
+  (testing "constructors"
+    (let [class (assoc (runtime-class "java.util.ArrayList" [])
+                       :constructors [(runtime-constructor [0])
+                                      (runtime-constructor [0])])]
+      (is (= {:class "java.util.ArrayList" :name "java.util.ArrayList"}
+             (select-keys (thrown-data #(enriched [class])) [:class :name]))))))
+
+(deftest undocumented-api-report-is-deterministic-and-does-not-filter-manifest-vars
+  (let [parent (doto (io/file "target" "api-manifest-tests") .mkdirs)
+        directory (.toFile (java.nio.file.Files/createTempDirectory
+                             (.toPath parent) "undocumented-"
+                             (make-array java.nio.file.attribute.FileAttribute 0)))
+        namespace {:name "example.core"
+                   :vars [{:name "zeta" :doc "Documented"}
+                          {:name "alpha"}
+                          {:name "middle" :doc nil}]}
+        runtime (target-fragment "test" [] [namespace])
+        fragment-file (io/file directory "runtime.edn")
+        output (io/file directory "jolt-api.edn")
+        report-file (io/file directory "undocumented-api.edn")]
+    (try
+      (spit fragment-file (str (pr-str runtime) "\n"))
+      (enrich/-main (.getPath output) (.getPath fragment-file))
+      (let [first-report (slurp report-file)
+            manifest (edn/read-string (slurp output))
+            report (edn/read-string first-report)]
+        (is (= ["alpha" "middle" "zeta"]
+               (mapv :name (get-in manifest [:namespaces 0 :vars]))))
+        (is (= {:schema 1
+                :vars [{:namespace "example.core" :var "alpha"}
+                       {:namespace "example.core" :var "middle"}]}
+               report))
+        (enrich/-main (.getPath output) (.getPath fragment-file))
+        (is (= first-report (slurp report-file))))
+      (finally
+        (doseq [file (reverse (file-seq directory))]
+          (.delete file))))))
 
 (let [{:keys [fail error]} (run-tests 'api-manifest-test)]
   (when (pos? (+ fail error))

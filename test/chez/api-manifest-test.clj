@@ -76,6 +76,35 @@
     (let [method (method-entry (class-entry inv "java.lang.String") "charAt" false)]
       (is (= :arity (:precision method)))
       (is (= [] (signature-arities method)))))
+  (testing "universal Object dispatch is inventoried at its ownership boundary"
+    (doseq [class-name ["java.lang.Object" "java.lang.String" "java.util.ArrayList"]]
+      (let [class (class-entry inv class-name)]
+        (is (= [0] (:arities (method-entry class "getClass" false))) class-name)
+        (is (= [0] (:arities (method-entry class "hashCode" false))) class-name)
+        (is (= [0] (:arities (method-entry class "toString" false))) class-name)
+        (is (= [1] (:arities (method-entry class "equals" false))) class-name)
+        (is (= [0 1 2] (:arities (method-entry class "wait" false))) class-name)
+        (is (= [0] (:arities (method-entry class "notify" false))) class-name)
+        (is (= [0] (:arities (method-entry class "notifyAll" false))) class-name))))
+  (testing "Class and Throwable methods are not misattributed to String"
+    (let [string-class (class-entry inv "java.lang.String")
+          class-class (class-entry inv "java.lang.Class")
+          throwable-class (class-entry inv "java.lang.Throwable")]
+      (is (= [0] (:arities (method-entry class-class "getName" false))))
+      (is (= [0] (:arities (method-entry class-class "isArray" false))))
+      (is (= [0] (:arities (method-entry throwable-class "getMessage" false))))
+      (is (= [0] (:arities (method-entry throwable-class "getLocalizedMessage" false))))
+      (is (= [0] (:arities (method-entry throwable-class "getCause" false))))
+      (is (= [0] (:arities (method-entry throwable-class "getStackTrace" false))))
+      (is (= [0 1] (:arities (method-entry throwable-class "printStackTrace" false))))
+      (doseq [method-name ["getName" "getCanonicalName" "getSimpleName" "isArray"
+                           "getMessage" "getLocalizedMessage"]]
+        (is (nil? (method-entry string-class method-name false)) method-name))))
+  (testing "pure varargs exports its minimum callable arity"
+    (is (= 1 (:varargs-min (method-entry (class-entry inv "java.lang.String") "format" true))))
+    (is (= 1 (:varargs-min (method-entry (class-entry inv "java.lang.String") "join" true))))
+    (is (= 0 (:varargs-min (method-entry (class-entry inv "java.util.Arrays") "asList" true))))
+    (is (= 0 (:varargs-min (method-entry (class-entry inv "java.util.List") "of" true)))))
   (testing "generation is deterministic"
     (is (= inv (jolt.host/java-api-inventory)))))
 

@@ -1,5 +1,6 @@
 (ns api-runtime-test
-  (:require [clojure.test :refer [deftest is run-tests testing]]))
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest is run-tests testing]]))
 
 (load-file "tools/gen-runtime-api.clj")
 
@@ -9,6 +10,16 @@
 (defn var-entry [manifest ns-name var-name]
   (first (filter #(= var-name (:name %))
                  (:vars (namespace-entry manifest ns-name)))))
+
+(defn class-entry [manifest class-name]
+  (first (filter #(= class-name (:name %)) (:classes manifest))))
+
+(def expected-host-vars
+  #{"add-shutdown-hook" "all-classes" "block-sigint" "build-id"
+    "call-on-main-thread" "call-on-main-thread-async" "class-names" "extend-class!"
+    "jolt-class-for" "park-until-interrupt" "ref-get" "ref-put!"
+    "register-class-supers!" "register-enum!" "run-main-pump" "stop-main-pump"
+    "table?" "tagged-table"})
 
 (deftest public-var-boundary
   (testing "ordinary namespaces retain their public vars"
@@ -59,7 +70,48 @@
     (is (nil? (namespace-entry manifest "jolt.analyzer")))
     (is (nil? (namespace-entry manifest "sci.impl.io")))
     (is (nil? (namespace-entry manifest "glojure.deps")))
+    (is (= expected-host-vars
+           (set (map :name (:vars (namespace-entry manifest "jolt.host"))))))
+    (let [canonical (jolt.host/java-api-inventory)]
+      (doseq [class-name ["java.lang.Math" "java.lang.String" "java.util.ArrayList"]]
+        (is (= (class-entry canonical class-name)
+               (class-entry manifest class-name))
+            class-name)))
     (is (= manifest (gen-runtime-api/runtime-manifest "test-target")))))
+
+(deftest source-precedence-uses-root-order-then-jolt-clj-cljc
+  (let [parent (io/file "target" "api-runtime-source-precedence")
+        root-one (io/file parent "one")
+        root-two (io/file parent "two")
+        roots [(str root-one) (str root-two)]
+        file-for (fn [root extension]
+                   (io/file root "api" (str "precedence_source" extension)))
+        declaration (fn []
+                      (first ((deref (var gen-runtime-api/namespace-declarations)))))]
+    (try
+      (doseq [root [root-one root-two]]
+        (.mkdirs (io/file root "api"))
+        (doseq [extension [".jolt" ".clj" ".cljc"]]
+          (spit (file-for root extension) "(ns api.precedence-source)\n")))
+      (with-redefs [jolt.host/source-roots (fn [] roots)
+                    jolt.host/install-root? (fn [root] (some #(= root %) roots))
+                    jolt.host/ns-source (fn [ns-symbol]
+                                          (when (= 'api.precedence-source ns-symbol)
+                                            "api/precedence_source.clj"))]
+        (is (= (str root-one) (:root (declaration))))
+        (is (.endsWith (:path (declaration)) ".jolt"))
+        (.delete (file-for root-one ".jolt"))
+        (is (= (str root-one) (:root (declaration))))
+        (is (.endsWith (:path (declaration)) ".clj"))
+        (.delete (file-for root-one ".clj"))
+        (is (= (str root-one) (:root (declaration))))
+        (is (.endsWith (:path (declaration)) ".cljc"))
+        (.delete (file-for root-one ".cljc"))
+        (is (= (str root-two) (:root (declaration))))
+        (is (.endsWith (:path (declaration)) ".jolt")))
+      (finally
+        (doseq [file (reverse (file-seq parent))]
+          (.delete file))))))
 
 (let [{:keys [fail error]} (run-tests 'api-runtime-test)]
   (when (pos? (+ fail error))

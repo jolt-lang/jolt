@@ -25,8 +25,9 @@
   (let ((missing (bitwise-not mask)))
     (let loop ((m missing) (n 0))
       (cond ((zero? m) n)
-            ((bitwise-bit-set? m 0) n)
-            (else (loop (bitwise-arithmetic-shift-right m 1) (fx+ n 1)))))))
+            ((bitwise-bit-set? m 0)
+             (loop (bitwise-arithmetic-shift-right m 1) (fx+ n 1)))
+            (else n)))))
 
 (define (api-mask-shape mask self?)
   (let* ((offset (if self? 1 0))
@@ -37,17 +38,18 @@
                            (loop (cdr xs) (cons (fx- (car xs) offset) acc)))
                           (else (loop (cdr xs) acc)))))))
     (if (fx>=? mask 0)
-        (cons (shift (api-mask-fixed-arities mask #f)) #f)
+        (list (shift (api-mask-fixed-arities mask #f)) #f #f)
         (let ((minimum (api-varargs-minimum mask)))
-          (cons (shift (api-mask-fixed-arities mask minimum)) #t)))))
+          (list (shift (api-mask-fixed-arities mask minimum)) #t
+                (max 0 (fx- minimum offset)))))))
 
 (define (api-procedure-shape f self?)
   (api-mask-shape (procedure-arity-mask f) self?))
 
 (define (api-declared-shape row)
   (if (and row (pair? row) (eq? (car row) 'varargs))
-      (cons '() #t)
-      (cons (or row '()) #f)))
+      (list '() #t #f)
+      (list (or row '()) #f #f)))
 
 (define (api-origin-rank origin)
   (case origin
@@ -62,7 +64,12 @@
         acc
         (loop (cdr xs) (if (memv (car xs) acc) acc (cons (car xs) acc))))))
 
-(define (api-method-add! methods name static? origin arities varargs)
+(define (api-varargs-minimum-merge a b)
+  (cond ((not a) b)
+        ((not b) a)
+        (else (min a b))))
+
+(define (api-method-add! methods name static? origin arities varargs varargs-min)
   (let* ((name (api-public-member-name name))
          (key (cons name static?))
          (current (hashtable-ref methods key #f)))
@@ -71,14 +78,17 @@
           (when (> (api-origin-rank origin) (api-origin-rank (vector-ref current 2)))
             (vector-set! current 2 origin))
           (vector-set! current 3 (api-union-numbers (vector-ref current 3) arities))
-          (vector-set! current 4 (or (vector-ref current 4) varargs)))
-        (hashtable-set! methods key (vector name static? origin arities varargs)))))
+          (vector-set! current 4 (or (vector-ref current 4) varargs))
+          (vector-set! current 5 (api-varargs-minimum-merge (vector-ref current 5)
+                                                            varargs-min)))
+        (hashtable-set! methods key (vector name static? origin arities varargs varargs-min)))))
+
+(define (api-add-shape! methods name static? origin shape)
+  (api-method-add! methods name static? origin (car shape) (cadr shape) (caddr shape)))
 
 (define (api-add-procedure! methods name static? origin f self? declared)
-  (let ((shape (api-procedure-shape f self?))
-        (declared-shape (api-declared-shape declared)))
-    (api-method-add! methods name static? origin (car shape) (cdr shape))
-    (api-method-add! methods name static? origin (car declared-shape) (cdr declared-shape))))
+  (api-add-shape! methods name static? origin (api-procedure-shape f self?))
+  (api-add-shape! methods name static? origin (api-declared-shape declared)))
 
 (define (api-static-member-table class)
   (lookup-class class-statics-tbl class))
@@ -113,9 +123,37 @@
     (lambda (owner)
       (for-each
         (lambda (entry)
-          (api-method-add! methods (car entry) #f 'shared-default (list (cadr entry)) #f))
+          (api-method-add! methods (car entry) #f 'shared-default (list (cadr entry)) #f #f))
         (hashtable-ref table owner '())))
     (cons class (jch-closure class))))
+
+(define (api-add-object-methods! methods class)
+  (when (not (jch-interface? class))
+    (for-each
+      (lambda (row)
+        (api-method-add! methods (car row) #f
+                         (if (string=? class "java.lang.Object") 'registry 'inherited)
+                         (cdr row) #f #f))
+      object-method-arities)))
+
+(define (api-add-class-methods! methods class)
+  (when (string=? class "java.lang.Class")
+    (for-each
+      (lambda (entry)
+        (let* ((name (car entry))
+               (declared (hashtable-ref host-method-arities
+                           (string-append "class/" (api-public-member-name name)) #f)))
+          (api-add-procedure! methods name #f 'registry (cdr entry) #t declared)))
+      (host-method-entries "class"))))
+
+(define (api-add-throwable-methods! methods class)
+  (when (jch-isa? class "java.lang.Throwable")
+    (for-each
+      (lambda (row)
+        (api-method-add! methods (car row) #f
+                         (if (string=? class "java.lang.Throwable") 'registry 'inherited)
+                         (cdr row) #f #f))
+      throwable-method-arities)))
 
 (define (api-add-native-methods! methods class)
   (cond
@@ -123,8 +161,8 @@
      (let-values (((names masks) (hashtable-entries jolt-string-method-arities)))
        (vector-for-each
          (lambda (name mask)
-           (let ((shape (api-mask-shape mask #f)))
-             (api-method-add! methods name #f 'native (car shape) (cdr shape))))
+           (when (not (assoc name jolt-string-delegated-method-arities))
+             (api-add-shape! methods name #f 'native (api-mask-shape mask #f))))
          names masks)))
     ((string=? class "java.math.BigDecimal")
      (let-values (((names procs) (hashtable-entries jbd-instance-tbl)))
@@ -176,19 +214,27 @@
          (precision (cond ((null? exact-arities) "arity")
                           ((for-all (lambda (arity) (memv arity exact-arities)) arities) "signature")
                           (else "mixed"))))
-    (api-map (api-kw "name") name
-             (api-kw "static?") static?
-             (api-kw "arities") (api-vec arities)
-             (api-kw "varargs") (vector-ref state 4)
-             (api-kw "precision") (api-kw precision)
-             (api-kw "signatures") (api-vec (map (lambda (row)
-                                                   (api-signature-map class name static? origin row))
-                                                 signatures))
-             (api-kw "origin") (api-kw (symbol->string origin))
-             (api-kw "targets") (api-kw "all"))))
+    (apply api-map
+      (append
+        (list (api-kw "name") name
+              (api-kw "static?") static?
+              (api-kw "arities") (api-vec arities)
+              (api-kw "varargs") (vector-ref state 4)
+              (api-kw "precision") (api-kw precision)
+              (api-kw "signatures") (api-vec (map (lambda (row)
+                                                    (api-signature-map class name static? origin row))
+                                                  signatures))
+              (api-kw "origin") (api-kw (symbol->string origin))
+              (api-kw "targets") (api-kw "all"))
+        (if (vector-ref state 5)
+            (list (api-kw "varargs-min") (vector-ref state 5))
+            '())))))
 
 (define (api-methods class)
   (let ((methods (make-hashtable equal-hash equal?)))
+    (api-add-object-methods! methods class)
+    (api-add-class-methods! methods class)
+    (api-add-throwable-methods! methods class)
     (api-add-static-members! methods class)
     (api-add-host-methods! methods class)
     (api-add-default-table! methods class cd-default-tbl)
@@ -229,11 +275,16 @@
     (if (procedure? ctor)
         (let ((shape (api-procedure-shape ctor #f)))
           (api-vec
-            (list (api-map (api-kw "arities") (api-vec (list-sort < (car shape)))
-                           (api-kw "varargs") (cdr shape)
-                           (api-kw "precision") (api-kw "arity")
-                           (api-kw "signatures") (api-vec '())
-                           (api-kw "targets") (api-kw "all")))))
+            (list (apply api-map
+                    (append
+                      (list (api-kw "arities") (api-vec (list-sort < (car shape)))
+                            (api-kw "varargs") (cadr shape)
+                            (api-kw "precision") (api-kw "arity")
+                            (api-kw "signatures") (api-vec '())
+                            (api-kw "targets") (api-kw "all"))
+                      (if (caddr shape)
+                          (list (api-kw "varargs-min") (caddr shape))
+                          '()))))))
         (api-vec '()))))
 
 (define (api-class-entry class)

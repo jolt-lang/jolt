@@ -14,4 +14,7 @@
         output (io/file output-edn)]
     (when-let [parent (.getParentFile output)]
       (.mkdirs parent))
-    (spit output (str (pr-str manifest) "\n"))))
+    (spit output (str (pr-str manifest) "\n"))
+    (let [parent (or (.getParentFile output) (io/file "."))
+          report (io/file parent "undocumented-api.edn")]
+      (spit report (str (pr-str (api/undocumented-report manifest)) "\n")))))
