@@ -3269,15 +3269,9 @@ priv fn emit_edit_root_guard(
         let root = args[2 * i + 1]
         if !id.is_fixnum() || id.as_fixnum() < 0 { return false }
         let vid = id.as_fixnum().to_u64()
-        if vid >= vm.env.vars.len() || vm.env.vars[vid].is_dynamic || vm.env.vars[vid].ever_bound
-            || vm.env.vars[vid].root.word != root.word { return false }
-        if !root.is_host_fn() {
-            if !root.is_obj() { return false }
-            let u = root.as_obj_id().to_u64()
-            if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive || !(vm.heap.objs[u].obj is .Closure { .. }) {
-                return false
-            }
-        }
+        if vid >= vm.env.vars.len() || vm.env.vars[vid].is_dynamic || vm.env.vars[vid].ever_bound { return false }
+        let .Some(original) = jolt.vm.var_ns.guarded_root(vm.env, vid.to_u32()) else { return false }
+        if root.word != original.word { return false }
     }
     let saved = saved_regs(cs)
     let actual = alloc_reg(mut cs)

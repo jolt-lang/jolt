@@ -229,13 +229,10 @@ priv fn resolve_core_fn(
         return .None
     }
     let vu = vid.to_u64()
-    if vu >= env.vars.len() || env.vars[vu].is_dynamic {
+    if vu >= env.vars.len() || env.vars[vu].is_dynamic || env.vars[vu].ever_bound {
         return .None
     }
-    let root = env.vars[vu].root
-    if root.is_sentinel() || root.is_nil() {
-        return .None
-    }
+    let .Some(root) = jolt.vm.var_ns.guarded_root(env, vid) else { return .None }
     .Some((vid, root))
 }
 

@@ -4,7 +4,7 @@ namespace jolt.comp.cache
 //
 // Header layout (56 bytes, little-endian):
 //   [0..4]   magic                : "JBC1" (4 bytes)
-//   [4..8]   cache_format_version : u32 = 7
+//   [4..8]   cache_format_version : u32 = 8
 //   [8..12]  opcode_version       : u32 (from jolt.vm.image.OPCODE_VERSION)
 //   [12..16] value_layout_version : u32 (from jolt.vm.image.VALUE_LAYOUT_VERSION)
 //   [16..20] heap_schema_version  : u32 (from jolt.vm.image.HEAP_SCHEMA_VERSION)
@@ -26,7 +26,8 @@ namespace jolt.comp.cache
 // Version 5 threads the remaining outer sequence through nested for iterators.
 // Version 6 keeps field, protocol and keyword ICs past the narrow operand limit.
 // Version 7 retains concrete numeric tags for protocol extensions and instance checks.
-pub const CACHE_FORMAT_VERSION: u32 = 7
+// Version 8 relocates compiler guard closures via their original core Vars.
+pub const CACHE_FORMAT_VERSION: u32 = 8
 pub const HEADER_SIZE: u64 = 56
 
 // Framed section tags
@@ -52,6 +53,7 @@ const COBJ_MAP: u8 = 12
 const COBJ_MAP_ENTRY: u8 = 13
 const COBJ_SET: u8 = 14
 const COBJ_REGEX: u8 = 15
+const COBJ_GUARDED_FN: u8 = 16
 
 // ============================================================================
 // Configuration & cache keys
@@ -324,6 +326,7 @@ pub enum CachedConstObj {
     MapEntry { key: jolt.vm.value.JVal, val: jolt.vm.value.JVal }
     Set { items: Vec<jolt.vm.value.JVal>, meta: jolt.vm.value.JVal }
     RegexObj { pattern: str, compiled_id: u32 }
+    GuardedFn { var_idx: u32 }
 }
 
 pub struct CachedNsEntry {
@@ -1004,6 +1007,17 @@ priv fn relocate_obj_encode(
         .RegexObj { pattern, compiled_id } => {
             .Ok(.RegexObj { pattern: pattern.clone(), compiled_id })
         }
+        .Closure { upvalues: .Empty, .. } => {
+            // Only the exact boot closure can be relocated by name. Another
+            // closure over the same prototype has a different identity.
+            let origin: Option<u32> = for pair in vm.env.guarded_roots {
+                if pair.1.word == orig_val.word { break .Some(pair.0) }
+            } else { .None }
+            match origin {
+                .Some(vid) => .Ok(.GuardedFn { var_idx: intern_var_ref(mut tab, vm, vid)? })
+                .None => .Err("non-cacheable closure in JBC1 constant pool (obj_id=$obj_id)")
+            }
+        }
         _ => .Err("non-cacheable heap object in JBC1 constant pool (obj_id=$obj_id)")
     }
 
@@ -1494,6 +1508,10 @@ priv fn encode_const_objs(objs: [CachedConstObj]) -> std.bytes.Bytes {
                 push_str(mut out, pattern)
                 out.push_u32_le(compiled_id)
             }
+            .GuardedFn { var_idx } => {
+                out.push_byte(COBJ_GUARDED_FN)
+                out.push_u32_le(var_idx)
+            }
         }
     }
     move out
@@ -1950,6 +1968,7 @@ priv fn decode_const_objs(sec: [u8]) -> Result<Vec<CachedConstObj>, str> {
                 let compiled_id = read_u32(sec, mut at, "const_obj.Regex.compiled_id")?
                 .RegexObj { pattern: move pattern, compiled_id }
             }
+            COBJ_GUARDED_FN => .GuardedFn { var_idx: read_u32(sec, mut at, "const_obj.GuardedFn.var_idx")? }
             _ => return .Err("unknown JBC1 const_obj tag $tag")
         }
         out.push(move obj)
@@ -2228,6 +2247,11 @@ priv fn validate_cached_entry_parts(
         }
         match const_objs[i] {
             .Long64(_) | .RawDouble { .. } | .RegexObj { .. } => ()
+            .GuardedFn { var_idx } => {
+                if var_idx.to_u64() >= var_len {
+                    return .Err("JBC1 guarded function Var ref out of bounds")
+                }
+            }
             .BigInt { negative, limbs } => {
                 if limbs.is_empty() && negative {
                     return .Err("JBC1 BigInt zero must not be negative")
@@ -3454,6 +3478,17 @@ priv fn install_cached_ns_body(
     let obj_vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(entry.const_objs.len())
     for i in 0..entry.const_objs.len() {
         let rebuilt: jolt.vm.value.JVal = match entry.const_objs[i] {
+            .GuardedFn { var_idx } => {
+                let vid = resolved_var_ids[var_idx.to_u64()]
+                let .Some(root) = jolt.vm.var_ns.guarded_root(vm.env, vid) else {
+                    return .Err("JBC1 references an unregistered guard function")
+                }
+                if !root.is_obj() { return .Err("JBC1 expected a guard closure") }
+                // Reuse the boot closure unchanged. It is not a fresh literal
+                // and the live Var may be rebound when this cache is linked.
+                obj_vals.push(root)
+                continue
+            }
             .Long64(n) => jolt.vm.heap.alloc_obj(mut vm.heap, .Long64(n))
             .RawDouble { bits, boxed } => jolt.vm.heap.alloc_obj(mut vm.heap, .RawDouble { bits, boxed })
             .BigInt { negative, limbs } => {

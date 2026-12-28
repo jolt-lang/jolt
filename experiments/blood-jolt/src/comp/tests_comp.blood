@@ -1746,6 +1746,21 @@ priv fn eval_rt_pr(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.Runtime
     }
 }
 
+test "jolt_edit_guard_compilation_inside_redefs" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    // load-string compiles the chain while the replacement is already live.
+    assert eval_rt_pr(mut vm, mut rt, """
+        (with-redefs [update (fn [m k f] (assoc m k 90))]
+          (load-string "(-> {:a 1 :b 3} (update :a inc) (update :b dec))"))
+    """) == "{:a 90, :b 90}"
+    assert eval_rt_pr(mut vm, mut rt, """
+        (with-redefs [assoc (fn [m k v] {:called true})]
+          (load-string "(-> {:a 1} (assoc :b 2) (assoc :c 3))"))
+    """) == "{:called true}"
+}
+
 test "jolt_comp_edit_chain_fusion_and_fallbacks" {
     let vm = jolt.vm.eval.Vm.new()
     let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()

@@ -2084,6 +2084,59 @@ test "jolt_comp_loader_reg_m07_warm_matches_cold_earliest_dfs_error" {
     }
 }
 
+test "jolt_edit_guard_relocates_original_closure_across_vms" {
+    let src = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut src, mut rt)
+    let ctx = jolt.comp.form.ReadContext.with_ns("user")
+    let .Ok(.Some(form)) = jolt.comp.form.read_one_form(mut src.heap, mut ctx,
+        "(:a (-> {:a 1 :b 3} (update :a inc) (update :b dec)))") else { assert false; return }
+    let .Ok(pid) = jolt.comp.compiler.compile_form_to_proto(mut src, "user", form, "edits") else { assert false; return }
+    let spec = make_empty_ns_spec("user")
+    let .Ok(bytes) = jolt.comp.cache.encode_cached_ns(src, spec, [pid], [], 1, 0) else { assert false; return }
+    let .Ok(entry) = jolt.comp.cache.decode_cached_ns(bytes, .Some(1), .Some(0)) else { assert false; return }
+    // Require the optimization to survive. An unfused expression also caches.
+    let .Some(idx) = (for obj in entry.const_objs {
+        if obj is .GuardedFn { var_idx } { break Option.Some(var_idx) }
+    } else { Option.None }) else { assert false; return }
+    assert entry.var_refs[idx.to_u64()] == ("clojure.core", "update")
+    let .Some(src_vid) = jolt.vm.var_ns.find_var(src.env, "clojure.core", "update") else { assert false; return }
+    let src_root = src.env.vars[src_vid.to_u64()].root
+    let .Closure { proto_id, .. } = src.heap.objs[src_root.as_obj_id().to_u64()].obj else { assert false; return }
+    let copy = jolt.rt.seq_transduce.make_proto_closure(mut src, proto_id)
+    src.protos[pid.to_u64()].consts.push(copy)
+    assert jolt.comp.cache.encode_cached_ns(src, spec, [pid], [], 1, 0).is_err()
+
+    // Shift both the Var and the heap index, then rebind before linking.
+    let dst = jolt.vm.eval.Vm.new()
+    let _ = jolt.vm.var_ns.intern_var(mut dst.env, "user", "padding")
+    let _ = jolt.vm.heap.alloc_symbol(mut dst.heap, .None, "padding")
+    let rt2 = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut dst, mut rt2)
+    let .Some(vid) = jolt.vm.var_ns.find_var(dst.env, "clojure.core", "update") else { assert false; return }
+    let original = dst.env.vars[vid.to_u64()].root
+    assert vid != src_vid && original.word != src_root.word
+    let text = jolt.vm.heap.alloc_string(mut dst.heap, "(fn [m k f] (assoc m k 90))")
+    let .Ok(replacement) = jolt.rt.core_natives.eval_var_call(mut dst, mut rt2, "clojure.core", "load-string", [text]) else {
+        assert false; return
+    }
+    jolt.vm.var_ns.set_var_root(mut dst.env, vid, replacement)
+    let _ = jolt.rt.core_natives.gc_collect(mut dst, mut rt2)
+    let .Ok(pids) = jolt.comp.cache.install_cached_ns(mut dst, entry) else { assert false; return }
+    assert jolt.rt.core_natives.exec_proto_with_host(mut dst, mut rt2, pids[0], []) == .Ok(jolt.vm.value.JVal.fixnum(90))
+    jolt.vm.var_ns.set_var_root(mut dst.env, vid, original)
+    assert jolt.rt.core_natives.exec_proto_with_host(mut dst, mut rt2, pids[0], []) == .Ok(jolt.vm.value.JVal.fixnum(2))
+
+    // An arbitrary Var reference cannot grant access to a closure.
+    let n = dst.protos.len()
+    entry.var_refs[idx.to_u64()] = ("clojure.core", "update-in")
+    assert jolt.comp.cache.install_cached_ns(mut dst, entry).is_err()
+    entry.var_refs[idx.to_u64()] = ("clojure.core", "update")
+    entry.const_objs.push(.GuardedFn { var_idx: jolt.vm.value.NO_ID })
+    assert jolt.comp.cache.install_cached_ns(mut dst, entry).is_err()
+    assert dst.protos.len() == n
+}
+
 // M-08: Distinct equal-text strings remain non-identical while shared StringIds stay identical.
 test "jolt_comp_loader_reg_m08_string_identity_preserved_across_jbc1" {
     let vm1 = make_loader_vm()

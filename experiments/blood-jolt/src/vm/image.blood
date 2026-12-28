@@ -7,7 +7,7 @@ namespace jolt.vm.image
 //   [4..8]   format_version       : u32 = 1
 //   [8..12]  value_layout_version : u32 = 1
 //   [12..16] opcode_version       : u32 = 1
-//   [16..20] heap_schema_version  : u32 = 8
+//   [16..20] heap_schema_version  : u32 = 9
 //   [20..24] host_abi_version     : u32 = 3
 //   [24..32] build_fingerprint    : u64
 //   [32..40] payload_len          : u64
@@ -27,7 +27,9 @@ pub const OPCODE_VERSION: u32 = 1
 // older inline chunk as a vector reference would misread the payload.
 // Version 8 pins restored collection storage as shared across worker
 // domains. Mutable objects keep their own mutability after thawing.
-pub const HEAP_SCHEMA_VERSION: u32 = 8
+// Version 9 retains the compiler's original function identities separately
+// from the current, possibly redefined, Var roots.
+pub const HEAP_SCHEMA_VERSION: u32 = 9
 // Version 2 passes relocatable JVals to multimethod host calls.
 // Version 3 reserves prototype 8 for lazy nth and moves the shared thunk
 // to 9. The VM calls these fixed slots directly after restoring an image.
@@ -768,6 +770,9 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
     }
 
     // VmEnv.
+    for pair in vm.env.guarded_roots {
+        scan_jval_for_freeze(pair.1, id_to_name, mut used)?
+    }
     for i in 0..vm.env.vars.len() {
         scan_jval_for_freeze(vm.env.vars[i].root, id_to_name, mut used)?
         scan_jval_for_freeze(vm.env.vars[i].meta, id_to_name, mut used)?
@@ -1544,6 +1549,11 @@ priv fn encode_vm_env(env: jolt.vm.var_ns.VmEnv, preempt_quantum: u64) -> std.by
     // Protocol & multimethod registries
     push_u32_slice(mut out, env.protocols)
     push_u32_slice(mut out, env.multimethods)
+    out.push_u32_le(env.guarded_roots.len().to_u32())
+    for pair in env.guarded_roots {
+        out.push_u32_le(pair.0)
+        out.push_u64_le(pair.1.word)
+    }
     move out
 }
 
@@ -2983,12 +2993,26 @@ priv fn decode_vm_env(sec: [u8]) -> Result<(jolt.vm.var_ns.VmEnv, u64), str> {
 
     let protocols = read_u32_vec(sec, mut at, "vm_env.protocols")?
     let multimethods = read_u32_vec(sec, mut at, "vm_env.multimethods")?
+    let nroots = read_u32(sec, mut at, "vm_env.guarded_roots.len")?.to_u64()
+    if nroots > vcnt || nroots > (sec.len() - at) / 12 {
+        return .Err("invalid guarded root count")
+    }
+    let guarded_roots: Vec<(u32, jolt.vm.value.JVal)> = Vec.with_capacity(nroots)
+    for _ in 0..nroots {
+        let vid = read_u32(sec, mut at, "guarded_root.var_id")?
+        let root = read_jval(sec, mut at, "guarded_root.function")?
+        if vid.to_u64() >= vcnt || vars[vid.to_u64()].ns_id != core_ns_id {
+            return .Err("invalid guarded core Var")
+        }
+        guarded_roots.push((vid, root))
+    }
     if at != sec.len() {
         return .Err("trailing bytes in vm_env section")
     }
 
     let env = jolt.vm.var_ns.VmEnv {
         vars: move vars
+        guarded_roots: move guarded_roots
         namespaces: move namespaces
         ns_by_name: move ns_by_name
         types: move types
@@ -4188,6 +4212,13 @@ priv fn thaw_vm_inner(
         return .Err("VmEnv ns_var_id out of bounds")
     }
 
+    for pair in mut env.guarded_roots {
+        let root = validate_and_remap_val(pair.1, heap.intern.strings.entries, heap.objs, bounds, host_remap, "guarded_root.function")?
+        if !root.is_host_fn() && !(root.is_obj() && heap.objs[root.as_obj_id().to_u64()].obj is .Closure { upvalues: .Empty, .. }) {
+            return .Err("invalid guarded core function")
+        }
+        pair.1 = root
+    }
     for i in 0..env.vars.len() {
         if env.vars[i].ns_id.to_u64() >= bounds.ns_len {
             return .Err("VarCell[$i] ns_id ${env.vars[i].ns_id} out of bounds")

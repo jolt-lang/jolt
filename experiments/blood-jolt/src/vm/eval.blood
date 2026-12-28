@@ -11770,6 +11770,9 @@ pub fn collect_vm_gc_with_hooks_and_dead(
     }
 
     // 3. Mark VmEnv roots (Vars, Namespaces, TypeDefs, Protocols, Multimethods).
+    for pair in vm.env.guarded_roots {
+        jolt.vm.gc.mark_root(mut gc, vm.heap, pair.1)
+    }
     for vr in vm.env.vars {
         jolt.vm.gc.mark_root(mut gc, vm.heap, vr.root)
         jolt.vm.gc.mark_root(mut gc, vm.heap, vr.meta)

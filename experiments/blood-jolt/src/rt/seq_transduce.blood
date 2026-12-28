@@ -223,6 +223,13 @@ priv fn bind_st(mut vm: jolt.vm.eval.Vm, name: str) -> u32 {
     hid
 }
 
+// Keep the implementation assumed by edit-chain fusion available to both
+// the compiler and JBC1 even if the public Var is subsequently rebound.
+priv fn bind_guarded_core(mut vm: jolt.vm.eval.Vm, name: str, root: jolt.vm.value.JVal) {
+    let vid = bind_var(mut vm, "clojure.core", name, root)
+    vm.env.guarded_roots.push((vid, root))
+}
+
 priv fn err_val(mut vm: jolt.vm.eval.Vm, class_id: u32, msg: str) -> jolt.vm.value.JVal {
     jolt.vm.eval.make_throwable(mut vm, class_id, msg, jolt.vm.value.JVal.nil())
 }
@@ -5406,7 +5413,7 @@ priv fn build_folds_and_preds(
         pb_upd.emit_abc(jolt.vm.bytecode.OP_ASSOC, 0u8, 0u8, 1u8)
         pb_upd.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     }
-    let update_vid = bind_var(mut vm, "clojure.core", "update", make_proto_closure(mut vm, pb_upd.finish(mut vm)))
+    bind_guarded_core(mut vm, "update", make_proto_closure(mut vm, pb_upd.finish(mut vm)))
 
     // update-in(m, ks, f, & args)
     let update_in_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "update-in")
@@ -5443,7 +5450,6 @@ priv fn build_folds_and_preds(
     pb_ui.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 8u8, 2u8)
     pb_ui.emit_abc(jolt.vm.bytecode.OP_ASSOC, 0u8, 0u8, 4u8) // Wait: OP_ASSOC reads key=r4, val=r5! Move val to r5!
     // Fix above: overwrite below before finish by using r5 for val? No, rewrite cleanly right here!
-    let _ = update_vid
     let _ = pb_ui
     let pb_ui2 = ProtoBuilder.new("update-in", "clojure.core", 13u16)
     pb_ui2.add_arity(3u16, true) // r0=m, r1=ks, r2=f, r3=args
@@ -10288,9 +10294,9 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
     let _ = bind_st(mut vm, "vals")
     let _ = bind_st(mut vm, "peek")
     let _ = bind_st(mut vm, "pop")
-    let _ = bind_st(mut vm, "assoc")
-    let _ = bind_st(mut vm, "assoc-in")
-    let _ = bind_st(mut vm, "dissoc")
+    for name in ["assoc", "assoc-in", "dissoc"] {
+        bind_guarded_core(mut vm, name, jolt.vm.value.JVal.host_fn_id(reg_st(mut vm, name)))
+    }
     let _ = bind_st(mut vm, "disj")
     let _ = bind_st(mut vm, "select-keys")
     let _ = bind_st(mut vm, "merge")

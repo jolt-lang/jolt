@@ -302,6 +302,9 @@ pub struct TypeDef {
 
 pub struct VmEnv {
     pub vars: Vec<VarCell>
+    // Original functions used by compiler identity guards. A Var's live
+    // root may already be rebound when compiling or linking a namespace.
+    pub guarded_roots: Vec<(u32, jolt.vm.value.JVal)>
     pub namespaces: Vec<Namespace>
     pub ns_by_name: Map<str, u32>
     pub types: Vec<TypeDef>
@@ -325,6 +328,7 @@ pub struct VmEnv {
 pub fn VmEnv.new(mut heap: jolt.vm.heap.Heap) -> VmEnv {
     let env = VmEnv {
         vars: []
+        guarded_roots: []
         namespaces: []
         ns_by_name: Map.new()
         types: []
@@ -447,6 +451,13 @@ pub fn set_var_validator(mut env: VmEnv, var_id: u32, validator: jolt.vm.value.J
     let u = var_id.to_u64()
     assert u < env.vars.len()
     env.vars[u].validator = validator
+}
+
+pub fn guarded_root(env: VmEnv, var_id: u32) -> Option<jolt.vm.value.JVal> {
+    for pair in env.guarded_roots {
+        if pair.0 == var_id { return .Some(pair.1) }
+    }
+    .None
 }
 
 pub fn set_var_root(mut env: VmEnv, var_id: u32, val: jolt.vm.value.JVal) {

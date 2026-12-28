@@ -817,6 +817,19 @@ pub fn check_cached_domain_source(src: str, expected: str) needs {
     assert closed is .Ok(_)
 }
 
+test "jolt_edit_guard_cached_update_redefs" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        check_cached_domain_source("""
+            (let [f (fn [n] (-> {:a n :b 3} (update :a inc) (update :b dec)))
+                  g (fn [m] (-> m (update :a inc) (assoc :b 4)))
+                  h (fn [m k f] (assoc m k 90))]
+              [(f 1) (with-redefs [update h] [(f 2) (g {:a 3})]) (g {:a 4})])
+        """, "[{:a 2, :b 2} [{:a 90, :b 90} {:a 90, :b 4}] {:a 5, :b 4}]")
+    }
+    } }
+}
+
 test "jolt_review_cli_cold_warm_domains_and_literal_ownership" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
