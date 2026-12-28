@@ -1769,6 +1769,36 @@ if [ "$got_pmb" != "member: pm:UTC 7 pq:UTC" ]; then
   echo "  FAIL: member-claim provider missing from the binary — want 'member: pm:UTC 7 pq:UTC', got \`$got_pmb\`"; exit 1
 fi
 
+# A class named only by a constructor call, (java.net.ServerSocket. 0), or only
+# inside a set literal: each claims a stdlib provider the binary has to carry. One
+# app each, since either spelling alone would pull it in for the other.
+echo "build smoke: provider of a class named by (Class. ...) and in a set literal"
+ctp_dir="$(mktemp -d)"
+for ctp in dot set; do
+  mkdir -p "$ctp_dir/$ctp/src/ctp"
+  echo '{:paths ["src"]}' > "$ctp_dir/$ctp/deps.edn"
+done
+cat > "$ctp_dir/dot/src/ctp/core.clj" <<'CTP_EOF'
+(ns ctp.core)
+(defn -main [& _]
+  (with-open [s (java.net.ServerSocket. 0)] (println "bound:" (pos? (.getLocalPort s)))))
+CTP_EOF
+cat > "$ctp_dir/set/src/ctp/core.clj" <<'CTP_EOF'
+(ns ctp.core)
+(defn -main [& _]
+  (println "bound:" (every? #(pos? (.getLocalPort %)) #{(new java.net.ServerSocket 0)})))
+CTP_EOF
+for ctp in dot set; do
+  if ! JOLT_PWD="$ctp_dir/$ctp" "$jolt" build -m ctp.core -o "$ctp_dir/$ctp-bin" >"$ctp_dir/$ctp.log" 2>&1; then
+    echo "  FAIL: constructor-call provider app ($ctp) build exited non-zero"; tail -5 "$ctp_dir/$ctp.log"; exit 1
+  fi
+  got_ctp="$(cd / && "$ctp_dir/$ctp-bin" 2>&1)"
+  if [ "$got_ctp" != "bound: true" ]; then
+    echo "  FAIL: provider of java.net.ServerSocket missing from the binary ($ctp) — want 'bound: true', got \`$got_ctp\`"; exit 1
+  fi
+done
+rm -rf "$ctp_dir"
+
 # A live VALUE a macro put in its expansion has to reach the BINARY. jolt rebuilds
 # one as code rather than stashing it in a process-local table (jolt-l7tq), and
 # only a built binary proves that: a table would satisfy every in-process check

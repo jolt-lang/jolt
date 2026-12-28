@@ -178,6 +178,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `(read r)` over `#_x )` answered end of input and threw away the rest of the
   stream. A closing delimiter where a form is required is "Unmatched delimiter" and
   the next read goes on past it, after `#_`, `^`, `'`, `@` and `#'` too.
+- `jolt build` carries the namespace behind a class the program names only in a
+  constructor call, `(java.net.ServerSocket. 0)`, or only inside a set literal. The binary
+  failed there with "No dependency provides java.net.ServerSocket", while `jolt -m` ran.
 - `(read)` from standard input takes a form of several lines. One that a line of
   input ended inside of failed with `EOF while reading`.
 - `slurp` and `.read` into a char array hand over a `LineNumberingPushbackReader`'s or
