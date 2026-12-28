@@ -644,12 +644,13 @@
 (set! jolt-nth
   (case-lambda
     ((coll i) (if (matcher-t? coll)
-                  (jolt-matcher-group coll (->idx i))
+                  (let ((i (->idx i))) (index-int-check! i) (jolt-matcher-group coll i))
                   (%rx-nth coll i)))
     ((coll i d) (if (matcher-t? coll)
                     (begin
                       (let ((i (->idx i)))
-                        (if (and (fixnum? i) (fx>=? i 0) (fx<=? i (jolt-matcher-group-count coll)))
+                        (index-int-check! i)
+                        (if (and (fx>=? i 0) (fx<=? i (jolt-matcher-group-count coll)))
                             (jolt-matcher-group coll i)
                             d)))
                     (%rx-nth coll i d)))))

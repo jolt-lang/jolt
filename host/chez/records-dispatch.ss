@@ -1422,6 +1422,10 @@
     ((or (string=? name "indexOf") (string=? name "lastIndexOf"))
      (and (dot-coll-builtin! obj name args dck-list)
           (list (or (dot-coll-index-of obj (car args) (string=? name "lastIndexOf")) -1))))
+    ;; List.subList: a vector's is RT.subvec, a seq's a window onto a copy
+    ((string=? name "subList")
+     (and (dot-coll-builtin! obj name args dck-list)
+          (list (dot-coll-core "subvec" (if (pvec? obj) obj (dot-coll-core "vec" obj)) (car args) (cadr args)))))
     ((string=? name "toArray")
      (and (dot-coll-builtin! obj name args dck-coll)
           (list (if (or (null? args) (not rd-to-array-into-hook))

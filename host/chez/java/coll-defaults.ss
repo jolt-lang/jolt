@@ -321,7 +321,7 @@
 (define-jhost-tag-pred (cd-sublist? t)
   (and (member t '("cd-arraylist-sublist" "cd-ra-sublist" "cd-sublist")) #t))
 (register-seq-arm-last! cd-sublist? (lambda (x) (let ((xs (cds-elems x))) (if (null? xs) jolt-nil (list->cseq xs)))))
-(register-count-arm-last! cd-sublist? (lambda (x) (cds-n x)))
+(register-count-arm-last! cd-sublist? (lambda (x) (cds-check! x) (cds-n x)))
 ;; a window's modCount is its root's: an iterator over it sees a change made
 ;; through the window or to the root
 (for-each (lambda (t) (register-modcount! t (lambda (s) (jutil-modcount (cds-parent s)))))
