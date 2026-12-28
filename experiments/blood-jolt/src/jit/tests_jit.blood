@@ -7735,6 +7735,68 @@ test "jolt_jit_gc_reuses_only_stable_mirrors_across_repacking_and_replacement" {
     }
 }
 
+test "jolt_jit_gc_reused_id_changes_type_after_stable_mirror_refresh" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            vm.proto_roots.enabled = true
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            engine.immutable_protos = true
+            engine.sparkplug_enabled = true
+            engine.hot_threshold = 1
+            let p = make_proto("read-key", 2, 3, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 2, 0, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+            ], [])
+            p.call_count = 5
+            let pid = jolt.vm.eval.register_proto(mut vm, p).ok() ?? jolt.vm.value.NO_ID
+            let nil = jolt.vm.value.JVal.nil()
+            let key = jolt.vm.value.JVal.fixnum(0)
+            let value = jolt.vm.value.JVal.fixnum(43)
+            let root = jolt.vm.ops.vec_from_slice(mut vm.heap, [key])
+            jolt.vm.heap.push_root(mut vm.heap, root)
+            let stable_map = jolt.vm.ops.map_from_pairs(mut vm.heap, [(key, root)])
+            jolt.vm.heap.push_root(mut vm.heap, stable_map)
+            for _ in 0..2 {
+                // Force a first full refresh and pack both stable slabs.
+                for _ in 0..5000 {
+                    let _ = jolt.vm.heap.alloc_jval_slice_1(mut vm.heap, key)
+                    let _ = jolt.vm.heap.alloc_pair_slice_1(mut vm.heap, key, key)
+                }
+                let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+            }
+
+            // Publish temporary maps, then let them die while keeping
+            // the stable graph and the compiled reader alive.
+            let first = vm.heap.objs.len()
+            for _ in 0..64 {
+                let _ = jolt.vm.ops.map_from_pairs(mut vm.heap, [(key, nil)])
+            }
+            let end = vm.heap.objs.len()
+            assert run_sp3_cl(mut vm, mut engine, pid, nil, [root, key]) == key
+            assert (engine.obj_fast[first * jolt.jit.runtime.OF_WORDS] & 255) == jolt.jit.compiler_arm64.SP_OBJ_ARRAY_MAP
+            let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+            assert jolt.vm.gc.mirrors_match(vm.proto_roots, vm.heap.mirror_gen, engine.synced_heap_gen)
+            assert run_sp3_cl(mut vm, mut engine, pid, nil, [root, key]) == key
+
+            // Allocation after resynchronization must publish
+            // the new vector before its first native read.
+            let v = nil
+            for _ in 0..end {
+                v = jolt.vm.ops.vec_from_slice(mut vm.heap, [value])
+                if v.as_obj_id().to_u64() >= first { break }
+            }
+            assert v.as_obj_id().to_u64() >= first && v.as_obj_id().to_u64() < end
+            assert run_sp3_cl(mut vm, mut engine, pid, nil, [v, key]) == value
+            let off = v.as_obj_id().to_u64() * jolt.jit.runtime.OF_WORDS
+            assert (engine.obj_fast[off] & 255) == jolt.jit.compiler_arm64.SP_OBJ_VECTOR
+            assert engine.obj_fast[off + 1] == value.word
+        }
+    }
+}
+
 test "jolt_jit_hash_map_flat_mirror_requires_reuse" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

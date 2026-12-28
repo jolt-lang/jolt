@@ -6544,34 +6544,7 @@ priv fn clear_object_mirrors(mut engine: JitEngine, begin: u64, old_end: u64) {
     // Each invalid entry owns all four words. Zero a contiguous slice
     // so the compiler can use a bulk clear, including the last old slot.
     let slots = engine.obj_fast.slice_mut(begin * OF_WORDS, end * OF_WORDS)
-    for i in 0..slots.len() { slots[i] = 0 }
-}
-
-// Group empty words into contiguous clears. Mixed words cover holes in
-// the stable prefix and need only a handful of individual slot clears.
-@overflow(wrap)
-priv fn clear_dynamic_mirrors(mut engine: JitEngine, roots: jolt.vm.gc.ProtoRoots, old_end: u64) {
-    let end = std.num.min(engine.obj_fast_len, std.num.max(old_end, engine.obj_fast_live_end))
-    let start = 0u64
-    for wi in 0..((end + 63) / 64) {
-        let keep = jolt.vm.gc.stable_mirrors(roots, wi)
-        if keep == 0 { continue }
-        let base = wi * 64
-        if start < base {
-            let slots = engine.obj_fast.slice_mut(start * OF_WORDS, base * OF_WORDS)
-            for i in 0..slots.len() { slots[i] = 0 }
-        }
-        let holes = keep ^ std.u64.MAX
-        while holes != 0 {
-            let oid = base + std.u64.trailing_zeros(holes)
-            if oid >= end { break }
-            let off = oid * OF_WORDS
-            for i in 0..OF_WORDS { engine.obj_fast[off + i] = 0 }
-            holes &= holes - 1
-        }
-        start = base + 64
-    }
-    clear_object_mirrors(mut engine, start, end)
+    for slot in mut slots { slot = 0 }
 }
 
 priv fn sync_sparkplug_mirrors(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
@@ -6648,13 +6621,15 @@ priv fn sync_sparkplug_mirrors(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) -
         }
         engine.vec_node_live_end = 0
         engine.mutable_deftype_oids.clear()
-        // After collection most slots can be dead. Clear the old mirror
-        // in one sequential pass and visit only set bits in the live map.
-        // On first use all slots are already zeroed.
+        // A matching root graph guarantees that all retained rows have
+        // stable backing data. Refresh every other live id, including
+        // transient links to speculative successors. Dead ids cannot be
+        // addressed by a live value. Before reuse, ordinary allocation
+        // queues the id in dirty_objs and native allocation writes its
+        // own tagged row. A graph change or arena rewind still clears
+        // stale rows before any ids or slab offsets can be recycled.
         let o_end = vm.heap.objs.len()
-        if reuse {
-            clear_dynamic_mirrors(mut engine, vm.proto_roots, o_end)
-        } else if !first_sync {
+        if !reuse && !first_sync {
             clear_object_mirrors(mut engine, 0, o_end)
         }
         for wi in 0..vm.heap.obj_alive_bits.len() {
