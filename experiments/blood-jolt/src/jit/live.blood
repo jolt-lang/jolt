@@ -1,0 +1,77 @@
+namespace jolt.jit.live
+
+// Value liveness for small Sparkplug frames. Unlike a use count this
+// includes both arms of a branch, loop-carried values and implicit reads
+// by a child's upvalue descriptors. Unknown instructions observe the
+// whole frame. No transformation can discard a value on that basis.
+priv fn bit(r: u16) -> u64 { 1u64 << r.to_u64() }
+
+priv fn call_mask(first: u16, argc: u16) -> u64 {
+    if first.to_u64() + argc.to_u64() >= 63 { return ~0u64 }
+    ((1u64 << (argc.to_u64() + 1)) - 1) << first.to_u64()
+}
+
+priv fn transfer(
+    plan: jolt.jit.plan.JitPlan, protos: [jolt.vm.bytecode.FnProto], live: [u64], i: u64
+) -> u64 {
+    let next = if i + 1 < live.len() { live[i + 1] } else { ~0u64 }
+    match plan.insns[i].op {
+        .Nop => next
+        .LoadNil { dst } | .LoadTrue { dst } | .LoadFalse { dst } | .LoadConst { dst, .. }
+        | .LoadFixnum { dst, .. } | .GetVarRaw { dst, .. } | .GetVarIcRaw { dst, .. }
+        | .GetUpval { dst, .. } => next & ~bit(dst)
+        .Move { dst, src } | .Inc { dst, src } | .Dec { dst, src } | .Neg { dst, src }
+        | .BitNot { dst, src } | .Count { dst, src } | .Deref { dst, src } =>
+            (next & ~bit(dst)) | bit(src)
+        .Add { dst, lhs, rhs } | .Sub { dst, lhs, rhs } | .Mul { dst, lhs, rhs }
+        | .Quot { dst, lhs, rhs } | .Rem { dst, lhs, rhs } | .Mod { dst, lhs, rhs }
+        | .Eq { dst, lhs, rhs } | .NumEq { dst, lhs, rhs } | .Identical { dst, lhs, rhs }
+        | .Lt { dst, lhs, rhs } | .Le { dst, lhs, rhs } | .Gt { dst, lhs, rhs } | .Ge { dst, lhs, rhs } =>
+            (next & ~bit(dst)) | bit(lhs) | bit(rhs)
+        .Jump { target_pc, .. } => live[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
+        .JumpIfTruthy { cond, target_pc, .. } | .JumpIfFalsy { cond, target_pc, .. }
+        | .JumpIfNil { cond, target_pc, .. } | .JumpIfNotNil { cond, target_pc, .. } =>
+            next | bit(cond) | live[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
+        .JumpIfEq { lhs, rhs, target_pc, .. } | .JumpIfLt { lhs, rhs, target_pc, .. } =>
+            next | bit(lhs) | bit(rhs) | live[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
+        .MakeClosure { dst, child_proto_id } => {
+            let pid = child_proto_id.to_u64()
+            if pid >= protos.len() { return ~0u64 }
+            let mask = next & ~bit(dst)
+            for up in protos[pid].upvalues {
+                if up.is_local {
+                    if up.index >= plan.max_regs { return ~0u64 }
+                    mask |= bit(up.index)
+                }
+            }
+            mask
+        }
+        .Call { ret_reg, fn_reg, argc } => (next & ~bit(ret_reg)) | call_mask(fn_reg, argc)
+        .TailCall { fn_reg, argc } => call_mask(fn_reg, argc)
+        .Return { src } => bit(src)
+        _ => ~0u64
+    }
+}
+
+pub fn at(plan: jolt.jit.plan.JitPlan, protos: [jolt.vm.bytecode.FnProto], pc: u32) -> u64 {
+    if plan.max_regs > 64 || !plan.handler_pcs.is_empty() || pc.to_u64() >= plan.pc_to_insn.len()
+        || plan.pc_to_insn[pc.to_u64()] < 0 { return ~0u64 }
+    let live: Vec<u64> = []
+    for _ in plan.insns { live.push(0) }
+    // Starting from the empty set, each pass only adds bits. Keep a
+    // conservative limit for pathological control flow.
+    for _ in 0..65 {
+        let changed = false
+        let i = live.len()
+        while i > 0 {
+            i -= 1
+            let mask = transfer(plan, protos, live, i)
+            if mask != live[i] {
+                live[i] = mask
+                changed = true
+            }
+        }
+        if !changed { return live[plan.pc_to_insn[pc.to_u64()].to_u64()] }
+    }
+    ~0u64
+}

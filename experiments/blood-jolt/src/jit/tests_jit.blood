@@ -9126,3 +9126,25 @@ test "jolt_jit_direct_slab_nth_and_array_map_get_across_growth_and_gc" {
         }
     }
 }
+
+test "jolt_jit_loop_liveness_accounts_for_both_successors_and_closure_captures" {
+    let child = make_proto("capture", 0, 1, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0, 0),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+    ], [])
+    child.upvalues.push(jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 1 })
+    let parent = make_proto("branch", 3, 4, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0, 3),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3, 0),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 0, 3, 0),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0, -4),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+    ], [])
+    let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(parent) else { assert false; return }
+    let protos: Vec<jolt.vm.bytecode.FnProto> = [move child]
+    assert jolt.jit.live.at(plan, protos, 0) == 7u64
+    assert jolt.jit.live.at(plan, protos, 1) == 6u64
+    assert jolt.jit.live.at(plan, protos, 2) == 14u64
+    assert jolt.jit.live.at(plan, protos, 4) == 4u64
+    assert jolt.jit.live.at(plan, [], 0) == ~0u64
+}
