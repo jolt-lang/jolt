@@ -8357,11 +8357,8 @@ priv fn fast_sp_user_host_leaf(
         }
         match vm.heap.objs[su].obj {
             .ChunkedSeq { more, .. } => {
-                if more.is_nil() {
-                    engine.burst_regs[dst_idx] = vm.heap.empty_list_val.word
-                    return 1u8
-                }
-                engine.burst_regs[dst_idx] = more.word
+                let .Some(tail) = jolt.vm.chunk.normalize_tail(vm.heap, more) else { return 0u8 }
+                engine.burst_regs[dst_idx] = if tail.is_nil() { vm.heap.empty_list_val.word } else { tail.word }
                 return 1u8
             }
             .LongRange { cur, end, step, .. } => {

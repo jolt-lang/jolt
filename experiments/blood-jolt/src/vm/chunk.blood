@@ -100,6 +100,18 @@ priv fn transform_leaf(
     true
 }
 
+// chunk-rest collapses any empty list, including one with metadata.
+// Keep all other tails untouched, especially unforced lazy sequences.
+// Invalid references leave optimized paths to their ordinary fallback.
+pub fn normalize_tail(heap: jolt.vm.heap.Heap, more: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if more.is_obj() {
+        let u = more.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+        if heap.objs[u].obj is .EmptyList { .. } { return .Some(jolt.vm.value.JVal.nil()) }
+    }
+    .Some(more)
+}
+
 // Keep the same lazy tail as the bytecode loop. False means that the
 // filter produced no items. Nil leaves the input for the normal loop.
 pub fn try_chunk(
@@ -116,15 +128,8 @@ pub fn try_chunk(
     if chunk.len == 0 { return jolt.vm.value.JVal.false_val() }
     let rest = match vm.heap.objs[input.as_obj_id().to_u64()].obj {
         .ChunkedSeq { more, .. } => {
-            // Leave metadata-bearing empty tails to chunk-rest's existing
-            // normalization, including when the tail was built by user code.
-            if more.is_obj() && more != vm.heap.empty_list_val {
-                let u = more.as_obj_id().to_u64()
-                if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive || vm.heap.objs[u].obj is .EmptyList { .. } {
-                    return nil_v
-                }
-            }
-            more
+            let .Some(tail) = normalize_tail(vm.heap, more) else { return nil_v }
+            tail
         }
         _ => {
             let .Some(tail) = jolt.vm.ops.coll_drop_fast(mut vm.heap, input, 32) else { return nil_v }

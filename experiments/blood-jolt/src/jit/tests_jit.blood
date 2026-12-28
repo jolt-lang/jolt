@@ -6867,6 +6867,44 @@ test "jolt_jit_multimethod_exact_dispatch_refreshes_after_replace_and_remove" {
     }
 }
 
+test "jolt_jit_chunk_rest_canonicalizes_empty_lists_without_forcing_more" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for mode in 0..4u64 {
+                let vm = jolt.vm.eval.Vm.new()
+                let hid = jolt.vm.eval.register_host_fn(mut vm, "__st/chunk-rest")
+                let nil_v = jolt.vm.value.JVal.nil()
+                let empty = vm.heap.empty_list_val
+                let meta = vm.heap.empty_map_val
+                let more = match mode {
+                    0 => nil_v
+                    1 => empty
+                    2 => jolt.vm.heap.alloc_obj(mut vm.heap, .EmptyList { meta })
+                    _ => jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq {
+                        thunk: nil_v, seq_val: nil_v, realized: false, meta
+                    })
+                }
+                let chunk = jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.fixnum(1)])
+                let input = jolt.vm.heap.chunked_seq_from_vec(mut vm.heap, chunk, 0, more, nil_v)
+                let code: Vec<u32> = []
+                jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_CALL_HOST, 0, 0, hid.to_u16(), 1)
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0))
+                let proto = make_proto("rest", 2, 2, code, [])
+                proto.call_count = 5
+                let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+                let (res, _, _, _) = run_sparkplug_test_vm_with_host(mut vm, pid, [nil_v, input], 1000, 1) { mut _, _, _ =>
+                    .Ok(nil_v)
+                }
+                assert (res.ok() ?? nil_v).word == (if mode == 3 { more } else { empty }).word
+                if mode == 3 {
+                    assert vm.heap.objs[more.as_obj_id().to_u64()].obj is .LazySeq { realized: false, .. }
+                }
+            }
+        }
+    }
+}
+
 test "jolt_jit_wave2b_pure_host_leaf_helpers" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

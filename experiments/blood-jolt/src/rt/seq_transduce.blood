@@ -1650,17 +1650,7 @@ priv fn chunk_rest_or_nil(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) ->
         _ => (0u8, nil_v, 0i64, 0i64, 0i64, 0u32, 0u32)
     }
     if kind_res.0 == 1u8 {
-        let more = kind_res.1
-        if more.is_nil() {
-            return nil_v
-        }
-        if more.is_obj() {
-            let mu = more.as_obj_id().to_u64()
-            if mu < heap.objs.len() && heap.objs[mu].alive && (heap.objs[mu].obj is .EmptyList { .. }) {
-                return nil_v
-            }
-        }
-        return more
+        return jolt.vm.chunk.normalize_tail(heap, kind_res.1) ?? kind_res.1
     }
     if kind_res.0 == 2u8 {
         let cur = kind_res.2
