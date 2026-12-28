@@ -310,10 +310,14 @@ pub fn extension_is_current(
         if !has_method(vm, tid, sub.as_fixnum().to_u32(), 1, 0, method) { return false }
         if jolt.vm.ops.map_get_opt(vm.heap, iface, key) != .Some(method) { return false }
     }
-    while cache.len() <= tu {
-        cache.push(Registration {
-            descriptor: 0, pairs: 0, iface_root: 0, protocol_version: 0, heap_gen: 0
-        })
+    if cache.len() <= tu {
+        let extra = tu + 1 - cache.len()
+        cache.reserve(extra)
+        for _ in 0..extra {
+            cache.push(Registration {
+                descriptor: 0, pairs: 0, iface_root: 0, protocol_version: 0, heap_gen: 0
+            })
+        }
     }
     cache[tu] = registration
     true

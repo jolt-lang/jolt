@@ -1032,7 +1032,6 @@ priv fn clear_slot(
     }
 }
 
-@overflow(wrap)
 pub fn sweep_heap_with_dead(
     mut heap: jolt.vm.heap.Heap,
     mut dead_out: SweepDeadList,
@@ -1045,6 +1044,7 @@ pub fn sweep_heap_with_dead(
 pub fn sweep_vm(
     mut heap: jolt.vm.heap.Heap, mut dead_out: SweepDeadList, collect_dead: bool, mut roots: ProtoRoots
 ) -> GcStats {
+    if !roots.enabled { return sweep_heap_with_dead(mut heap, mut dead_out, collect_dead) }
     sweep(mut heap, mut dead_out, collect_dead, mut roots.storage)
 }
 

@@ -1984,7 +1984,6 @@ priv fn decode_heap_objs(
 
     let objs: Vec<jolt.vm.heap.HeapSlot> = Vec.with_capacity(n)
     let free_objs = jolt.vm.heap.FreeSlots.new()
-    let live_objs: u64 = 0
     let pending_sorted_maps: Vec<PendingSortedMap> = []
     let pending_btree_seqs: Vec<PendingBTreeSeq> = []
 
@@ -2035,7 +2034,6 @@ priv fn decode_heap_objs(
                     has_hash
                 }
             })
-            live_objs += 1
             continue
         }
         if tag == OBJ_BTREE_SEQ {
@@ -2062,7 +2060,6 @@ priv fn decode_heap_objs(
                     meta: jolt.vm.value.JVal.nil()
                 }
             })
-            live_objs += 1
             continue
         }
         let obj = decode_one_heap_obj(tag, sec, mut at, i, mut jval_slab, mut pair_slab)?
@@ -2080,11 +2077,11 @@ priv fn decode_heap_objs(
             gen
             obj: move obj
         })
-        live_objs += 1
     }
     if at != sec.len() {
         return .Err("trailing bytes in heap_objs section")
     }
+    let live_objs = n - free_objs.len()
     .Ok(DecodedHeapMeta {
         empty_vec_val
         empty_map_val

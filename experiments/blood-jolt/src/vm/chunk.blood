@@ -128,16 +128,12 @@ pub fn try_append_steps(
             let .Ok(v) = jolt.vm.ops.vec_nth(vm.heap, coll, (first + i.to_i64()).to_u32()) else { return miss }
             v
         } else { jolt.vm.value.JVal.fixnum(first + i.to_i64() * stride) }
-        let keep = true
-        for step in mut steps {
+        let keep = for step in mut steps {
             let .Some(v) = apply_unary(vm.heap, mut step.plan, item) else { return miss }
             if step.filter {
-                if !jolt.vm.value.is_truthy(v) {
-                    keep = false
-                    break
-                }
+                if !jolt.vm.value.is_truthy(v) { break false }
             } else { item = v }
-        }
+        } else { true }
         if keep {
             if jolt.vm.ops.tvec_conj(mut vm.heap, out, item).is_err() { return miss }
             changed = true

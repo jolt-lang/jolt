@@ -6941,6 +6941,7 @@ priv fn write_proto_tbl_entry(
 
 // Read the prototype table while compiling, then update the target once
 // all borrows (including any child capture descriptors) have ended.
+@derive(Copy)
 priv enum Install {
     Skipped
     Disable

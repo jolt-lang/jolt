@@ -195,6 +195,7 @@ priv struct DetachedVecNode {
     pub kind: jolt.vm.heap.VecNodeKind
 }
 
+@derive(Copy)
 priv struct DetachedHamtNode {
     pub old_id: u32
     pub flags: u8
