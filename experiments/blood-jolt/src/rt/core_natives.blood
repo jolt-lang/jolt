@@ -5478,13 +5478,15 @@ priv fn dispatch_clojure_string(
         let v: view str = s[0..en]
         return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, v.to_owned()))
     }
-    if name == "lower-case" {
-        let sv = jolt.vm.heap.alloc_string(mut vm.heap, str_val_with_rt(vm.heap, rt, args[0]))
-        return map_str_err(mut vm, jolt.rt.jvm_time_io.dispatch_string_method(mut vm.heap, mut rt.jvm, sv, "toLowerCase", []))
-    }
-    if name == "upper-case" {
-        let sv = jolt.vm.heap.alloc_string(mut vm.heap, str_val_with_rt(vm.heap, rt, args[0]))
-        return map_str_err(mut vm, jolt.rt.jvm_time_io.dispatch_string_method(mut vm.heap, mut rt.jvm, sv, "toUpperCase", []))
+    if name == "lower-case" || name == "upper-case" {
+        let upper = name == "upper-case"
+        let out = if args[0].is_string() {
+            jolt.rt.jvm_time_io.string_case(vm.heap, args[0], upper)
+        } else {
+            let s = str_val_with_rt(vm.heap, rt, args[0])
+            if upper { std.text.upper(s) } else { std.text.lower(s) }
+        }
+        return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, out))
     }
     if name == "capitalize" {
         let s = str_val_with_rt(vm.heap, rt, args[0])

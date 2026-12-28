@@ -952,12 +952,10 @@ priv fn str_to_cps(s: str) -> Vec<u32> {
     move out
 }
 
-priv fn cps_to_str(cps: [u32]) -> str {
-    let out = ""
-    for cp in cps {
-        std.text.push_scalar(mut out, cp)
-    }
-    move out
+// Use the same single-scalar mapping as Character.toUpperCase/toLowerCase.
+pub fn string_case(heap: jolt.vm.heap.Heap, recv: jolt.vm.value.JVal, upper: bool) -> str {
+    let s: view str = jolt.vm.intern.get_str_view(heap.intern.strings, recv.as_string_id())
+    if upper { std.text.upper(s) } else { std.text.lower(s) }
 }
 
 priv fn cps_find_from(hay: [u32], needle: [u32], from_idx: i64) -> i64 {
@@ -1074,6 +1072,10 @@ priv fn java_strip(s: str) -> str {
 }
 
 pub fn dispatch_string_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, recv: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.is_empty() && (method == "toUpperCase" || method == "toLowerCase") {
+        let out = string_case(heap, recv, method == "toUpperCase")
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, out))
+    }
     let sid = recv.as_string_id()
     let s = jolt.vm.intern.get_str(heap.intern.strings, sid)
     let cp_len = jolt.vm.intern.codepoint_len(heap.intern.strings, sid).to_i64()
@@ -1164,32 +1166,6 @@ pub fn dispatch_string_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
     if method == "contains" && args.len() == 1 {
         let sub = arg_str(heap, args[0])?
         return .Ok(jolt.vm.value.JVal.bool_val(s.contains(sub)))
-    }
-    if method == "toUpperCase" && args.is_empty() {
-        let cps = str_to_cps(s)
-        let out: Vec<u32> = Vec.with_capacity(cps.len())
-        for cp in cps {
-            if std.text.Char.check(cp) is .Some(ch) {
-                let u: u32 = std.text.upper_char(ch)
-                out.push(u)
-            } else {
-                out.push(cp)
-            }
-        }
-        return .Ok(jolt.vm.heap.alloc_string(mut heap, cps_to_str(out)))
-    }
-    if method == "toLowerCase" && args.is_empty() {
-        let cps = str_to_cps(s)
-        let out: Vec<u32> = Vec.with_capacity(cps.len())
-        for cp in cps {
-            if std.text.Char.check(cp) is .Some(ch) {
-                let u: u32 = std.text.lower_char(ch)
-                out.push(u)
-            } else {
-                out.push(cp)
-            }
-        }
-        return .Ok(jolt.vm.heap.alloc_string(mut heap, cps_to_str(out)))
     }
     if method == "trim" && args.is_empty() {
         return .Ok(jolt.vm.heap.alloc_string(mut heap, java_trim(s)))
