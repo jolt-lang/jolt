@@ -751,6 +751,16 @@ pub fn set_jvm_val_identity(mut heap: Heap, v: jolt.vm.value.JVal, kind: u32, eq
 // Allocation helpers
 // ============================================================================
 
+// Peek only. The JIT can use this id until the next heap operation.
+@inline(always)
+pub fn next_obj_id(heap: Heap) -> u64 {
+    if heap.arena_depth == 0u32 && !heap.free_objs.is_empty() {
+        heap.free_objs[heap.free_objs.len() - 1].to_u64()
+    } else {
+        heap.objs.len()
+    }
+}
+
 pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
     let init_flags = if heap.arena_depth > 0u32 {
         match obj {

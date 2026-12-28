@@ -1,14 +1,16 @@
 namespace jolt.jit.cells
 
-// The native object mirror already has spare capacity. Its last slots
-// can hold immutable cells while the VM is suspended. Keep enough free
-// slots below them to publish every cell without overlapping the source.
-// A full window takes the ordinary host path and starts a fresh window.
-const WINDOW: u64 = 16384
+// A burst often constructs a single cons, then exits to call a helper.
+// Give that cell its final object id up front. While native code runs no
+// other allocation can consume the slot. Further cells use the last
+// WINDOW mirror slots, leaving space below them to copy out a whole graph.
+pub const WINDOW: u64 = 16384
 
-pub fn begin(limit: u64, used: u64, recording: bool) -> u64 {
-    if recording || used + 2 * WINDOW > limit || limit > jolt.vm.value.NO_ID.to_u64() { return 0 }
-    limit - WINDOW
+@inline(always)
+pub fn begin(limit: u64, heap: jolt.vm.heap.Heap) -> u64 {
+    if heap.tx_recording || heap.objs.len() + 1 + 2 * WINDOW > limit
+        || limit > jolt.vm.value.NO_ID.to_u64() { return 0 }
+    jolt.vm.heap.next_obj_id(heap)
 }
 
 priv fn mark(mut table: Vec<u64>, base: u64, end: u64, word: u64) {
@@ -40,12 +42,23 @@ priv fn active_regs(engine: jolt.jit.runtime.JitEngine, rc: u64) -> u64 {
     size
 }
 
-// Before *any* VM operation, materialize cells reachable from registers,
-// the result and pending stores. Cells only reference older cells. Two
-// linear passes preserve sharing without recursion or a forwarding map.
-pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.Heap, base: u64, rc: u64) {
+// Commit the first cell before *any* other VM operation. It can only
+// reference older heap objects, and no register needs to be relocated.
+pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.Heap, first: u64, rc: u64) {
     let end = engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT]
     engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT] = 0
+    let offset = first * jolt.jit.runtime.OF_WORDS
+    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Cons {
+        first: jolt.vm.value.JVal { word: engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1] }
+        more: jolt.vm.value.JVal { word: engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2] }
+        meta: jolt.vm.value.JVal.nil()
+    })
+    assert oid.to_u64() == first
+    let base = engine.obj_fast_len - WINDOW
+    if end == base { return }
+
+    // For the remaining cells, publish only the graph reachable from
+    // registers, the result and pending stores. Edges always point back.
     let regs = active_regs(engine, rc)
     let out = engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD]
     let atom = engine.sp_ctx[jolt.jit.host.CTX_PENDING_ATOM]

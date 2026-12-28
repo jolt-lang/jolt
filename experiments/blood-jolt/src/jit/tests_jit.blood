@@ -9308,6 +9308,48 @@ test "jolt_jit_sparkplug_metadata_projection_guards_calls_and_escaping_values" {
     }
 }
 
+test "jolt_jit_cons_cells_reuse_collected_slots_without_overwriting_live_neighbors" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let nil_v = jolt.vm.value.JVal.nil()
+            let pb = jolt.rt.seq_transduce.ProtoBuilder.new("cell-slots", "test", 6)
+            pb.add_arity(0, false)
+            pb.emit_load_fixnum(4, 77)
+            pb.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 5, 0, 0)
+            pb.emit_call_host(3, jolt.vm.eval.HFN_ST_CONS, 2)
+            pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 3, 0)
+            pb.emit_call_host(1, jolt.vm.eval.HFN_ST_CONS, 2)
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+            let pid = pb.finish(mut vm)
+            vm.protos[pid.to_u64()].call_count = 5
+            // Make holes separated by live objects. The first slot may
+            // be reused, but its successor is never safe for a bump.
+            for _ in 0..8u64 {
+                let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: nil_v })
+                let live = jolt.vm.heap.alloc_obj(mut vm.heap, .Cons {
+                    first: jolt.vm.value.JVal.fixnum(31), more: nil_v, meta: nil_v
+                })
+                vm.heap.host_roots.push(live)
+            }
+            let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+            assert vm.heap.free_objs.len() >= 8
+            let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [], 1000, 1)
+            let .Ok(pair) = res else { assert false; return }
+            assert yields == 0
+            let .Cons { first, more, .. } = vm.heap.objs[pair.as_obj_id().to_u64()].obj else { assert false; return }
+            assert first == more
+            let .Cons { first: n, .. } = vm.heap.objs[first.as_obj_id().to_u64()].obj else { assert false; return }
+            assert n == jolt.vm.value.JVal.fixnum(77)
+            for live in vm.heap.host_roots {
+                let .Cons { first: x, .. } = vm.heap.objs[live.as_obj_id().to_u64()].obj else { assert false; return }
+                assert x == jolt.vm.value.JVal.fixnum(31)
+            }
+        }
+    }
+}
+
 test "jolt_jit_cons_cells_publish_shared_values_across_steps" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

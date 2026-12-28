@@ -12992,11 +12992,11 @@ priv fn sparkplug_run_seeded_burst(
     let out: SparkplugBurstOutcome = .NotEntered
     let last_fc: u64 = 1u64
     loop {
-        let cons_base = jolt.jit.cells.begin(engine.obj_fast_len, vm.heap.objs.len(), vm.heap.tx_recording)
-        engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT] = cons_base
+        let cons_first = jolt.jit.cells.begin(engine.obj_fast_len, vm.heap)
+        engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT] = cons_first
         let rc = jolt.jit.host.call_native(engine.resume_stub_addr, engine.sp_ctx_addr)
-        if engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT] != cons_base {
-            jolt.jit.cells.publish(mut engine, mut vm.heap, cons_base, rc.to_u64())
+        if engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT] != cons_first {
+            jolt.jit.cells.publish(mut engine, mut vm.heap, cons_first, rc.to_u64())
         }
         // Only this fiber runs inside call_native. All native readers see
         // OF_WORD1. Publish before any helper, poll, GC, deopt or return.
