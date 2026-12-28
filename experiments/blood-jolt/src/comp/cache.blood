@@ -4,7 +4,7 @@ namespace jolt.comp.cache
 //
 // Header layout (56 bytes, little-endian):
 //   [0..4]   magic                : "JBC1" (4 bytes)
-//   [4..8]   cache_format_version : u32 = 10
+//   [4..8]   cache_format_version : u32 (CACHE_FORMAT_VERSION)
 //   [8..12]  opcode_version       : u32 (from jolt.vm.image.OPCODE_VERSION)
 //   [12..16] value_layout_version : u32 (from jolt.vm.image.VALUE_LAYOUT_VERSION)
 //   [16..20] heap_schema_version  : u32 (from jolt.vm.image.HEAP_SCHEMA_VERSION)
@@ -29,6 +29,8 @@ namespace jolt.comp.cache
 // Version 8 relocates compiler guard closures via their original core Vars.
 // Version 9 invalidates namespace code expanded with the old unchunked for macro.
 // Version 10 recompiles indexed update loops with guarded ownership checks.
+// Version 11 recognizes conditional, multi-value appends in loop bodies.
+// Version 12 guards borrowed get calls inside loop-carried assoc updates.
 pub const CACHE_FORMAT_VERSION: u32 = 12
 pub const HEADER_SIZE: u64 = 56
 
