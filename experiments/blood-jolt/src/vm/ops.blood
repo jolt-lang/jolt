@@ -9850,7 +9850,7 @@ pub fn mark_collection_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal)
     v
 }
 
-priv fn active_owned_edit_id(heap: jolt.vm.heap.Heap, oid: u32) -> Option<u64> {
+pub fn active_owned_edit_id(heap: jolt.vm.heap.Heap, oid: u32) -> Option<u64> {
     let u = oid.to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
     let f = heap.objs[u].flags
@@ -9868,6 +9868,36 @@ priv fn active_owned_edit_id(heap: jolt.vm.heap.Heap, oid: u32) -> Option<u64> {
         }
     }
     .None
+}
+
+// Fill a short tail in one copy when a guarded edit appends several
+// values. A full leaf still goes through the usual trie promotion path.
+pub fn vec_conj_multi_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, items: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if items.is_empty() { return .Ok(v) }
+    if !v.is_obj() { return .Err("not a vector") }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if active_owned_edit_id(heap, oid).is_none() {
+        heap.owned_fallback_count += 1
+        let res = vec_conj_multi(mut heap, v, items)?
+        if res != v { let _ = mark_collection_owned(mut heap, res) }
+        return .Ok(res)
+    }
+    if heap.objs[u].obj is .Vector { count, shift, root, tail_off, tail_len, meta, .. }
+        && tail_len.to_u64() + items.len() <= 32 {
+        if heap.arena_depth > 0 { jolt.vm.arena.arena_guard_outer_transient(mut heap, oid) }
+        let off = jolt.vm.heap.alloc_jval_slice_copy_append_slice(mut heap, tail_off, tail_len, items)
+        heap.objs[u].obj = .Vector {
+            count: count + items.len().to_u32(), shift, root, tail_off: off,
+            tail_len: tail_len + items.len().to_u8(), meta, hash_cache: 0, has_hash: false
+        }
+        jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+        heap.owned_edit_count += 1
+        return .Ok(v)
+    }
+    let acc = v
+    for item in items { acc = vec_conj_owned(mut heap, acc, item)? }
+    .Ok(acc)
 }
 
 @overflow(wrap)

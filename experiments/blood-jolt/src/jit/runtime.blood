@@ -9274,10 +9274,12 @@ priv fn fast_sparkplug_leaf_helper(
     // Route short vector appends through the intrinsic's mirror update.
     // A call crossing a leaf boundary still uses the ordinary dispatcher.
     let append_count = 1u64
+    let owned_append = false
     if op_c >= 2 && op_c <= 4 && (kind == jolt.jit.compiler_arm64.HLP_CALL_HOST || kind == jolt.jit.compiler_arm64.HLP_CALL) {
         let base = if kind == jolt.jit.compiler_arm64.HLP_CALL_HOST { op_a } else { op_b }
+        let owned = kind == jolt.jit.compiler_arm64.HLP_CALL_HOST && aux32 == jolt.vm.eval.HFN_ST_CONJ_OWNED
         let is_conj = if kind == jolt.jit.compiler_arm64.HLP_CALL_HOST {
-            aux32 == jolt.vm.eval.HFN_ST_CONJ
+            aux32 == jolt.vm.eval.HFN_ST_CONJ || (owned && op_c <= 3)
         } else {
             let callee = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + base] }
             callee.is_host_fn() && callee.as_host_fn_id() == jolt.vm.eval.HFN_ST_CONJ
@@ -9287,7 +9289,9 @@ priv fn fast_sparkplug_leaf_helper(
             if coll.is_obj() && coll.as_obj_id().to_u64() < vm.heap.objs.len()
                 && vm.heap.objs[coll.as_obj_id().to_u64()].alive
                 && vm.heap.objs[coll.as_obj_id().to_u64()].obj is .Vector { count, tail_len, .. }
-                && (op_c == 2 || (tail_len.to_u64() + op_c - 1 <= 32 && count.to_u64() + op_c - 1 <= std.u32.MAX_U64)) {
+                && ((op_c == 2 && !owned) || (tail_len.to_u64() + op_c - 1 <= 32 && count.to_u64() + op_c - 1 <= std.u32.MAX_U64))
+                && (!owned || (vm.heap.arena_depth == 0 && jolt.vm.ops.active_owned_edit_id(vm.heap, coll.as_obj_id()).is_some())) {
+                owned_append = owned
                 append_count = op_c - 1
                 kind = jolt.jit.compiler_arm64.HLP_CONJ
                 op_b = base + 1u64
@@ -9307,7 +9311,7 @@ priv fn fast_sparkplug_leaf_helper(
             fast_sp_seq_op_leaf(mut engine, mut vm, cur_local_base, op_a, op_b, op_c)
         }
         jolt.jit.compiler_arm64.HLP_CONJ => {
-            fast_sp_conj_leaf(mut engine, mut vm, cur_local_base, op_a, op_b, op_c, append_count)
+            fast_sp_conj_leaf(mut engine, mut vm, cur_local_base, op_a, op_b, op_c, append_count, owned_append)
         }
         _ => fast_sp_other_leaf(mut engine, mut vm, slot, base_frame_idx, cur_local_base, cur_fp_idx, h_op, h_arg)
     }
@@ -9717,6 +9721,18 @@ priv fn fast_sp_call_host_leaf(
             return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
         }
         jolt.vm.eval.HFN_ST_CONJ_OWNED => {
+            if op_c == 3 {
+                let base = cur_local_base + op_a
+                let v = jolt.vm.value.JVal { word: engine.burst_regs[base + 1] }
+                if !v.is_obj() { return 0u8 }
+                let u = v.as_obj_id().to_u64()
+                if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive || !(vm.heap.objs[u].obj is .Vector) { return 0u8 }
+                let items = [jolt.vm.value.JVal { word: engine.burst_regs[base + 2] },
+                    jolt.vm.value.JVal { word: engine.burst_regs[base + 3] }]
+                let .Ok(rv) = jolt.vm.ops.vec_conj_multi_owned(mut vm.heap, v, items) else { return 0u8 }
+                engine.burst_regs[base] = rv.word
+                return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+            }
             if op_c != 2u64 { return 0u8 }
             let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
             let item = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
@@ -10874,6 +10890,17 @@ priv fn append_vector_args(
     jolt.vm.heap.alloc_jval_slice_copy_append_slice(mut heap, off, len, items[0..n])
 }
 
+// A tail append does not change trie nodes. Once the ownership token
+// has been checked we can refresh the existing wrapper and its mirror
+// together. Promotion and arena writes stay on the general edit path.
+@inline(always)
+priv fn store_vector_append(mut heap: jolt.vm.heap.Heap, parent: u32, owned: bool, move value: jolt.vm.heap.HeapObj) -> u32 {
+    if !owned { return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, move value) }
+    heap.objs[parent.to_u64()].obj = move value
+    heap.owned_edit_count += 1
+    parent
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn fast_sp_conj_leaf(
@@ -10883,7 +10910,8 @@ priv fn fast_sp_conj_leaf(
     op_a: u64,
     op_b: u64,
     op_c: u64,
-    append_count: u64
+    append_count: u64,
+    owned: bool
 ) -> u8 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let of_len = engine.obj_fast_len
     let v_flag = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64
@@ -10967,7 +10995,7 @@ priv fn fast_sp_conj_leaf(
                         let w1 = vm.heap.jval_slab.get(new_base)
                         let w2 = if new_cnt >= 2u64 { vm.heap.jval_slab.get(new_base + 1u64) } else { 0u64 }
                         let w3: u64 = if new_cnt >= 3u64 { (new_base << 32u64) | new_cnt } else { 0u64 }
-                        let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Vector {
+                        let oid = store_vector_append(mut vm.heap, coll.as_obj_id(), owned, .Vector {
                             count: new_cnt.to_u32()
                             shift: 5u8
                             root: jolt.vm.value.NO_ID
@@ -11019,7 +11047,7 @@ priv fn fast_sp_conj_leaf(
                             let new_off = append_vector_args(mut vm.heap, tail_off, tail_len, item, engine.burst_regs.view_of(), cur_local_base + op_c, append_count)
                             let new_base = new_off.to_u64()
                             let w3: u64 = (new_base << 32u64) | new_tlen
-                            let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Vector {
+                            let oid = store_vector_append(mut vm.heap, coll.as_obj_id(), owned, .Vector {
                                 count: new_cnt.to_u32()
                                 shift
                                 root

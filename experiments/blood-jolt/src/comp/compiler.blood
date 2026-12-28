@@ -4185,33 +4185,40 @@ priv fn emit_guarded_owned_call(
     patch_jump(mut cs, done, cur_pc(cs))
 }
 
-// Keep an ordinary persistent collection throughout indexed updates.
+// Keep an ordinary persistent collection throughout conditional updates.
 // Continuation capture revokes edit tokens, so intervening calls can
 // suspend and resume with the old value, just as in source-proven loops.
-priv fn lower_indexed_edit(mut vm: jolt.vm.eval.Vm, mut cs: CompState, start: u32, param: u16, dst: u16, first_temp: u16) {
+priv fn lower_loop_edit(mut vm: jolt.vm.eval.Vm, mut cs: CompState, start: u32, param: u16, dst: u16, first_temp: u16) {
     let t = cur_top(cs)
     if cs.force_wide_jumps || cs.has_wide_jump_overflow || cs.frames[t].max_regs > 250 { return }
     let saved = saved_regs(cs)
     let end = cs.frames[t].code.len()
-    let .Some(plan) = jolt.comp.linear.indexed_edit(vm, cs.frames[t].code.view_of()[start.to_u64()..end], param, first_temp, dst) else { return }
+    let .Some(plan) = jolt.comp.linear.loop_edit(vm, cs.frames[t].code.view_of()[start.to_u64()..end], param, first_temp, dst) else { return }
     let body: Vec<u32> = Vec.with_capacity(end - start.to_u64())
     for pc in start.to_u64()..end { body.push(cs.frames[t].code[pc]) }
     cs.frames[t].code.truncate(start.to_u64())
     cs.frames[t].next_reg = cs.frames[t].max_regs
     emit_host_call(mut vm, mut cs, "__st/revoke-owned", param, [param])
     let header = cur_pc(cs)
-    for pc in 0..plan.branch { cs.frames[t].code.push(body[pc]) }
-    let cond = if plan.exit_first { jolt.vm.bytecode.WIDE_JUMP_IF_TRUTHY } else { jolt.vm.bytecode.WIDE_JUMP_IF_FALSY }
-    let exit = emit_jump_placeholder(mut cs, cond, jolt.vm.bytecode.dec_a(body[plan.branch]).to_u16())
-    let first = plan.branch + (if plan.exit_first { 3u64 } else { 1u64 })
-    for pc in first..plan.edit { cs.frames[t].code.push(body[pc]) }
+    for pc in 0..plan.edit { cs.frames[t].code.push(body[pc]) }
     let a = jolt.vm.bytecode.dec_a(body[plan.edit]).to_u16()
     let b = jolt.vm.bytecode.dec_b(body[plan.edit]).to_u16()
-    emit_guarded_owned_call(mut vm, mut cs, a, b, 3, jolt.vm.eval.HFN_ST_ASSOC, "__st/assoc-owned")
-    for pc in plan.edit + 1..plan.back { cs.frames[t].code.push(body[pc]) }
-    emit_jump_to(mut cs, header)
-    patch_jump(mut cs, exit, cur_pc(cs))
-    emit_host_call(mut vm, mut cs, "__st/revoke-owned", dst, [param])
+    let helper = if plan.callee == jolt.vm.eval.HFN_ST_CONJ { "__st/conj-owned" } else { "__st/assoc-owned" }
+    emit_guarded_owned_call(mut vm, mut cs, a, b, 3, plan.callee, helper)
+    let extra = cur_pc(cs) - header - plan.edit.to_u32() - 1
+    for pc in plan.edit + 1..body.len() { cs.frames[t].code.push(body[pc]) }
+    // Every accepted instruction is a single word. Only relative jumps
+    // across the expanded call need to change, including the back edge.
+    for pc in 0..body.len() {
+        let op = jolt.vm.bytecode.dec_op(body[pc])
+        if op == jolt.vm.bytecode.OP_JUMP || op == jolt.vm.bytecode.OP_JUMP_IF_FALSY {
+            let dest = (pc.to_i64() + 1 + jolt.vm.bytecode.dec_sbx(body[pc]).to_i64()).to_u32()
+            let from = header + pc.to_u32() + (if pc > plan.edit { extra } else { 0 })
+            let to = header + dest + (if dest > plan.edit.to_u32() { extra } else { 0 })
+            patch_jump(mut cs, from, to)
+        }
+    }
+    emit_host_call(mut vm, mut cs, "__st/revoke-owned", dst, [dst])
     reset_regs_to(mut cs, saved)
 }
 
@@ -4384,7 +4391,7 @@ priv fn compile_loop_star(
     if res is .Ok(_) {
         for r in builders {
             lower_private_builder(mut vm, mut cs, loop_pc, r.0, r.1)
-            lower_indexed_edit(mut vm, mut cs, loop_pc, r.0, dst, first_temp)
+            lower_loop_edit(mut vm, mut cs, loop_pc, r.0, dst, first_temp)
         }
     }
     let rlen = cs.frames[cur_top(cs)].recur_targets.len()

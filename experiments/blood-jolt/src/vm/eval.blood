@@ -5281,6 +5281,12 @@ priv fn fast_eval_small(
             .None
         }
         HFN_ST_CONJ_OWNED => {
+            if argc == 3 && a0.is_obj() {
+                let u = a0.as_obj_id().to_u64()
+                if u < vm.heap.objs.len() && vm.heap.objs[u].alive && vm.heap.objs[u].obj is .Vector {
+                    return .Some(fast_map_err(mut vm, jolt.vm.ops.vec_conj_multi_owned(mut vm.heap, a0, [a1, a2])))
+                }
+            }
             if argc == 2u64 {
                 if fast_is_deftype(vm.heap, a0)
                     || jolt.vm.ops.is_custom_sorted(vm.heap, a0)

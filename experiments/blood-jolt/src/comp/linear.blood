@@ -111,32 +111,48 @@ pub fn analyze(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, gu
     .None
 }
 
-// Prove a read/modify/write loop on resolved instructions. A read via
-// OP_NTH can expose the element but never the vector. A local named nth,
-// an alias passed to another call, a closure, or a sibling recur argument
-// must all keep the original persistent semantics.
+// A read can expose the element but never the collection. Either the edit
+// result or the unchanged value must flow directly through the parallel
+// recur moves to the same parameter. No other argument can see an alias.
 @derive(Copy)
-pub struct IndexedEdit {
-    pub branch: u64
-    pub exit_first: bool
+pub struct LoopEdit {
     pub edit: u64
-    pub back: u64
+    pub callee: u32
 }
 
-pub fn indexed_edit(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, dst: u16) -> Option<IndexedEdit> {
+priv fn transfers(code: [u32], param: u64, first_temp: u64, result: u64, receiver: u64) -> bool {
+    let returned = false
+    for word in code {
+        let a = jolt.vm.bytecode.dec_a(word).to_u64()
+        let b = jolt.vm.bytecode.dec_b(word).to_u64()
+        if jolt.vm.bytecode.dec_op(word) != jolt.vm.bytecode.OP_MOVE
+            || a >= first_temp || b < first_temp || b == receiver || ((a == param) != (b == result)) {
+            return false
+        }
+        if a == param { returned = true }
+    }
+    returned
+}
+
+priv fn target(pc: u64, word: u32) -> i64 {
+    pc.to_i64() + 1 + jolt.vm.bytecode.dec_sbx(word).to_i64()
+}
+
+pub fn loop_edit(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, dst: u16) -> Option<LoopEdit> {
     let n = code.len()
     if n < 8 || n > 32740 || param > 255 || dst > 255 { return .None }
     let p = param.to_u64()
+    let temp = first_temp.to_u64()
     let exit_first = jolt.vm.bytecode.dec_op(code[n - 1]) == jolt.vm.bytecode.OP_JUMP
     let back = if exit_first { n - 1 } else { n - 3 }
-    if jolt.vm.bytecode.dec_op(code[back]) != jolt.vm.bytecode.OP_JUMP
-        || jolt.vm.bytecode.dec_sbx(code[back]).to_i64() != -1 - back.to_i64() { return .None }
+    if jolt.vm.bytecode.dec_op(code[back]) != jolt.vm.bytecode.OP_JUMP || target(back, code[back]) != 0 { return .None }
     let branch = n
-    let edit = n
     let receiver = 256u64
-    let result = 256u64
+    let callee = 0u32
     let read = false
-    let returned = false
+    let forward = 0u64
+    let skip_result = 256u64
+    let skip_target = n
     let pc = 0u64
     while pc < back {
         let word = code[pc]
@@ -144,39 +160,65 @@ pub fn indexed_edit(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u1
         let a = jolt.vm.bytecode.dec_a(word).to_u64()
         let b = jolt.vm.bytecode.dec_b(word).to_u64()
         let c = jolt.vm.bytecode.dec_c(word).to_u64()
-        if edit != n {
-            // Only the parallel recur moves may follow the edit.
-            if op != jolt.vm.bytecode.OP_MOVE || a >= first_temp.to_u64() || b < first_temp.to_u64()
-                || b == receiver || ((a == p) != (b == result)) { return .None }
-            if a == p { returned = true }
-        } else if op == jolt.vm.bytecode.OP_JUMP_IF_FALSY {
-            if branch != n || a == p || pc + 3 >= n { return .None }
+        if op == jolt.vm.bytecode.OP_JUMP_IF_FALSY && branch == n {
+            if a == p || pc + 3 >= n { return .None }
             branch = pc
-            let target = if exit_first { pc + 3 } else { n - 1 }
-            if pc.to_i64() + 1 + jolt.vm.bytecode.dec_sbx(word).to_i64() != target.to_i64() { return .None }
+            let dest = if exit_first { pc + 3 } else { n - 1 }
+            if target(pc, word) != dest.to_i64() { return .None }
             let exit = if exit_first { pc + 1 } else { n - 1 }
             let jump = if exit_first { pc + 2 } else { n - 2 }
             if code[exit] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, dst.to_u8(), param.to_u8(), 0)
                 || jolt.vm.bytecode.dec_op(code[jump]) != jolt.vm.bytecode.OP_JUMP
-                || jump.to_i64() + 1 + jolt.vm.bytecode.dec_sbx(code[jump]).to_i64() != n.to_i64() { return .None }
+                || target(jump, code[jump]) != n.to_i64() { return .None }
             if exit_first { pc += 2 }
-        } else if a < first_temp.to_u64() || a == receiver {
+        } else if op == jolt.vm.bytecode.OP_JUMP_IF_FALSY || op == jolt.vm.bytecode.OP_JUMP {
+            // Conditions may branch before the edit, never into the call
+            // or its operands. The one permitted join is checked below.
+            let dest = target(pc, word)
+            if branch == n || receiver != 256 || (op != jolt.vm.bytecode.OP_JUMP && a == p)
+                || dest <= pc.to_i64() || dest >= back.to_i64() { return .None }
+            forward = std.num.max(forward, dest.to_u64())
+        } else if a < temp || a == receiver {
             return .None
         } else if op == jolt.vm.bytecode.OP_MOVE && b == p {
-            if branch == n || receiver != 256 || a <= first_temp.to_u64() || a > 253 { return .None }
+            if branch == n || receiver != 256 { return .None }
             let prev = code[pc - 1]
-            if jolt.vm.bytecode.dec_op(prev) != jolt.vm.bytecode.OP_GET_VAR_IC
-                || jolt.vm.bytecode.dec_a(prev).to_u64() + 1 != a { return .None }
-            let ic = jolt.vm.bytecode.dec_bx(prev).to_u64()
-            let vid = vm.ics.get_var[ic].var_id.to_u64()
-            if vm.env.vars[vid].root != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_ST_ASSOC) { return .None }
-            receiver = a
+            if jolt.vm.bytecode.dec_op(prev) == jolt.vm.bytecode.OP_GET_VAR_IC
+                && jolt.vm.bytecode.dec_a(prev).to_u64() + 1 == a {
+                if a <= temp || a > 253 || forward >= pc { return .None }
+                let ic = jolt.vm.bytecode.dec_bx(prev).to_u64()
+                let vid = vm.ics.get_var[ic].var_id.to_u64()
+                let f = vm.env.vars[vid].root
+                if !f.is_host_fn() { return .None }
+                callee = f.as_host_fn_id()
+                if callee != jolt.vm.eval.HFN_ST_ASSOC && callee != jolt.vm.eval.HFN_ST_CONJ { return .None }
+                receiver = a
+            } else if jolt.vm.bytecode.dec_op(code[pc + 1]) == jolt.vm.bytecode.OP_JUMP {
+                // (recur ... (if skip? acc (conj acc ...)))
+                if skip_result != 256 || target(pc + 1, code[pc + 1]) <= pc.to_i64() + 1 { return .None }
+                skip_result = a
+                skip_target = target(pc + 1, code[pc + 1]).to_u64()
+                pc += 1
+            } else {
+                // (if skip? (recur ... acc) (recur ... (conj acc ...)))
+                let first = pc + 1
+                while pc + 1 < back && jolt.vm.bytecode.dec_op(code[pc + 1]) == jolt.vm.bytecode.OP_MOVE { pc += 1 }
+                let jump = pc + 1
+                if jump + 1 >= back || !transfers(code[first..jump], p, temp, a, 256)
+                    || jolt.vm.bytecode.dec_op(code[jump]) != jolt.vm.bytecode.OP_JUMP || target(jump, code[jump]) != 0
+                    || jolt.vm.bytecode.dec_op(code[jump + 1]) != jolt.vm.bytecode.OP_JUMP
+                    || target(jump + 1, code[jump + 1]) != n.to_i64() { return .None }
+                pc = jump + 1
+            }
         } else if op == jolt.vm.bytecode.OP_CALL {
-            if b + c > 255 || b < first_temp.to_u64() || a >= b { return .None }
+            if b + c > 255 || b < temp || a >= b { return .None }
             if receiver < 256 && b + 1 == receiver && c == 3 {
-                edit = pc
-                result = a
-            } else if b <= receiver && b + c >= receiver { return .None }
+                if callee == jolt.vm.eval.HFN_ST_ASSOC && !read { return .None }
+                if skip_result != 256 && (skip_target != pc + 1 || skip_result != a) { return .None }
+                if !transfers(code[pc + 1..back], p, temp, a, receiver) { return .None }
+                return .Some(LoopEdit { edit: pc, callee })
+            }
+            if b <= receiver && b + c >= receiver { return .None }
         } else if op == jolt.vm.bytecode.OP_NTH || (op >= jolt.vm.bytecode.OP_ADD && op <= jolt.vm.bytecode.OP_GE) {
             if b == receiver || c == receiver || c == p { return .None }
             if b == p {
@@ -191,6 +233,5 @@ pub fn indexed_edit(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u1
         }
         pc += 1
     }
-    if !read || !returned { return .None }
-    .Some(IndexedEdit { branch, exit_first, edit, back })
+    .None
 }

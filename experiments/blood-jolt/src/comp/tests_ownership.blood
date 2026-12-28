@@ -519,3 +519,46 @@ test "jolt_owned_indexed_read_modify_write" {
     """) == "[[4] [3]]"
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_owned_conditional_appends_preserve_aliases_and_rebound_conj" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let before = vm.heap.owned_edit_count
+    let r = eval_str_with_vm(mut vm, mut rt, """
+      (defn offset [x] (+ x 100))
+      (defn append-pairs [seed n]
+        (loop [i 0 v seed]
+          (if (= i n) v
+            (let [x (inc i)]
+              (recur x (if (zero? (mod i 3)) v (conj v i (offset x))))))))
+      (let [seed [-1] v (append-pairs seed 100)]
+        [seed (count v) (nth v 1) (nth v 32) (last v)])
+    """)
+    assert r == "[[-1] 133 1 124 199]"
+    assert vm.heap.owned_edit_count - before >= 65
+    let second = vm.heap.owned_edit_count
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (loop [i 0 out []]
+        (if (= i 9) out
+          (let [v (inc i)]
+            (if (or (zero? (mod i 3)) (zero? (mod i 5)))
+              (recur v out)
+              (recur v (conj out i (offset v)))))))
+    """) == "[1 102 2 103 4 105 7 108 8 109]"
+    assert vm.heap.owned_edit_count - second >= 4
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [saved (atom []) original conj
+            result (with-redefs [conj (fn [v x y] (swap! saved original v) (original v y x))]
+                     (append-pairs [] 5))]
+        [result @saved])
+    """) == "[[102 1 103 2 105 4] [[] [102 1] [102 1 103 2]]]"
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [saved (atom []) remember (fn [v] (swap! saved conj v) (count v))]
+        [(loop [i 0 v []]
+           (if (= i 3) v (recur (inc i) (conj v i (remember v))))) @saved])
+    """) == "[[0 0 1 2 2 4] [[] [0 0] [0 0 1 2]]]"
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}

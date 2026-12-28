@@ -10393,13 +10393,21 @@ test "jolt_jit_short_vector_appends_preserve_prefix_and_tail_reads" {
         provide { bbp.host.sys.BbpHostSys } {
             if !jolt.jit.host.detect_target().is_supported() { return }
             for n in [0u32, 29, 31, 32, 33, 62, 64, 1025] {
-                for argc in [3u8, 4u8] {
+                for (argc, owned, revoke) in [(3u8, false, false), (4, false, false), (2, true, false), (3, true, false), (3, true, true)] {
                     let vm = jolt.vm.eval.Vm.new()
                     let meta = vm.heap.empty_map_val
                     let v = jolt.vm.ops.vec_from_slice_with_meta(mut vm.heap, [], meta)
                     for i in 0..n { v = jolt.vm.ops.vec_conj(mut vm.heap, v, jolt.vm.value.JVal.fixnum(i.to_i64())).ok() ?? v }
+                    let call = if owned {
+                        let _ = jolt.vm.ops.mark_collection_owned(mut vm.heap, v)
+                        if revoke { jolt.vm.heap.revoke_all_owned_edits(mut vm.heap) }
+                        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0, jolt.vm.eval.HFN_ST_CONJ_OWNED.to_u8(), argc)
+                    } else {
+                        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 5, 0, argc)
+                    }
                     let proto = make_proto("append", 5, 9, [
-                        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 5, 0, argc),
+                        call,
+                        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 5, if owned { 0 } else { 5 }, 0),
                         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_COUNT, 6, 5, 0),
                         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 6, 6, 0),
                         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 7, 5, 6),
@@ -10415,7 +10423,11 @@ test "jolt_jit_short_vector_appends_preserve_prefix_and_tail_reads" {
                     let .Ok(out) = res else { assert false; return }
                     let .Ok(appended) = jolt.vm.ops.vec_nth(vm.heap, out, 0) else { assert false; return }
                     let len = n + argc.to_u32() - 1
-                    assert jolt.vm.ops.vec_count(vm.heap, v) == n
+                    if owned && !revoke {
+                        assert appended == v
+                    } else {
+                        assert appended != v && jolt.vm.ops.vec_count(vm.heap, v) == n
+                    }
                     assert jolt.vm.ops.coll_meta(vm.heap, appended) == meta
                     assert jolt.vm.ops.vec_count(vm.heap, appended) == len
                     assert jolt.vm.ops.vec_nth(vm.heap, out, 1).ok() == .Some(jolt.vm.value.JVal.fixnum(len.to_i64() - 1))
