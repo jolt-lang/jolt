@@ -2027,3 +2027,26 @@ test "jolt_comp_private_vector_loop" {
     assert !loop_calls_host(mut vm, "(loop [i 0 v ^{:x 1} []] (if (< i 5) (recur (inc i) (conj v i)) (meta v)))", hid)
     assert !loop_calls_host(mut vm, "(loop [i 0 v []] (if (< i 5) (recur (inc i) (conj v (identity i))) v))", hid)
 }
+
+test "jolt_comp_private_map_loop" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    let hid = jolt.vm.eval.HFN_ST_TRY_BUILD_ASSOC
+    let small = "(loop [i 5 m {}] (if (> i 0) (recur (dec i) (assoc m i (* i 2))) (vec (keys m))))"
+    assert loop_calls_host(mut vm, small, hid)
+    assert eval_rt_pr(mut vm, mut rt, small) == "[5 4 3 2 1]"
+    let replace_keys = "(loop [i 0 m {}] (if (< i 1025) (recur (inc i) (assoc m (mod i 32) i)) [(count m) (get m 0) (get m 31)]))"
+    assert loop_calls_host(mut vm, replace_keys, hid)
+    assert eval_rt_pr(mut vm, mut rt, replace_keys) == "[32 1024 1023]"
+    // The key crosses the fixnum limit after promotion. A guard miss must
+    // publish all prior edits before continuing at the original call.
+    let wide = "(loop [i 0 k 0 m {}] (if (< i 60) (recur (inc i) (+ k 3000000000000) (assoc m k i)) [(count m) (get m 90000000000000) (get m 177000000000000)]))"
+    assert loop_calls_host(mut vm, wide, hid)
+    assert eval_rt_pr(mut vm, mut rt, wide) == "[60 30 59]"
+    let keep = "(loop [i 0 m {} old {}] (if (< i 70) (recur (inc i) (assoc m i i) m) [(count m) (count old) (get old 69)]))"
+    assert !loop_calls_host(mut vm, keep, hid)
+    assert eval_rt_pr(mut vm, mut rt, keep) == "[70 69 nil]"
+    let rebound = "(let [f (fn [n] (loop [i 0 m {}] (if (< i n) (recur (inc i) (assoc m i (* i 3))) m))) seen (atom [])] (with-redefs [assoc (fn [m k v] (swap! seen conj [k v]) (conj m [k k]))] (let [m (f 3)] [(get m 2) @seen])))"
+    assert eval_rt_pr(mut vm, mut rt, rebound) == "[2 [[0 0] [1 3] [2 6]]]"
+}

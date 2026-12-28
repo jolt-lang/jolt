@@ -233,6 +233,8 @@ pub const HFN_CORE_MUL_PROMOTE: u32 = 213
 pub const HFN_RT_ATOM_RESET_FAST: u32 = 214
 pub const HFN_RT_ATOM_CAS_FAST: u32 = 215
 pub const HFN_ST_TRY_FOLD: u32 = 216
+pub const HFN_ST_TRY_BUILD_ASSOC: u32 = 217
+pub const HFN_ST_FINISH_BUILD_MAP: u32 = 218
 pub const HFN_ST_TRY_CHUNK: u32 = 219
 pub const HFN_ST_DISTINCT_INDICES: u32 = 222
 pub const HFN_ST_DISTINCT_RESUME: u32 = 223
@@ -848,6 +850,8 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_RT_ATOM_RESET_FAST, "__rt/atom-reset-fast")
     reg_builtin_host(mut vm, HFN_RT_ATOM_CAS_FAST, "__rt/atom-cas-fast")
     reg_builtin_host(mut vm, HFN_ST_TRY_FOLD, "__st/try-fold")
+    reg_builtin_host(mut vm, HFN_ST_TRY_BUILD_ASSOC, "__st/try-build-assoc")
+    reg_builtin_host(mut vm, HFN_ST_FINISH_BUILD_MAP, "__st/finish-build-map")
     reg_builtin_host(mut vm, HFN_ST_TRY_CHUNK, "__st/try-chunk")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_INDICES, "__st/distinct-indices")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_RESUME, "__st/distinct-resume")
@@ -5983,6 +5987,25 @@ priv fn fast_eval_small(
                 }
             }
             .Some(.Ok(jolt.vm.value.JVal.fixnum(-1)))
+        }
+        HFN_ST_TRY_BUILD_ASSOC => {
+            if argc != 4 || a0.word != jolt.vm.value.JVal.host_fn_id(HFN_ST_ASSOC).word || !a1.is_obj()
+                || !jolt.vm.ops.is_stable_edit_key(a2) { return .Some(.Ok(nil_v)) }
+            // Keep array maps persistent until normal promotion, preserving
+            // their concrete type, iteration order, and duplicate-key rules.
+            let m = match vm.heap.objs[a1.as_obj_id().to_u64()].obj {
+                .ArrayMap { .. } => return .Some(fast_map_err(mut vm, jolt.vm.ops.map_assoc(mut vm.heap, a1, a2, a3)))
+                .HashMap { .. } => jolt.vm.ops.map_transient(mut vm.heap, a1)
+                .TransientMap { .. } => a1
+                _ => return .Some(.Ok(nil_v))
+            }
+            .Some(fast_map_err(mut vm, jolt.vm.ops.tmap_assoc(mut vm.heap, m, a2, a3)))
+        }
+        HFN_ST_FINISH_BUILD_MAP => {
+            if a0.is_obj() && vm.heap.objs[a0.as_obj_id().to_u64()].obj is .TransientMap { .. } {
+                return .Some(fast_map_err(mut vm, jolt.vm.ops.tmap_persistent(mut vm.heap, a0)))
+            }
+            .Some(.Ok(a0))
         }
         HFN_ST_TRY_CHUNK => {
             if argc != 3 { return .Some(.Ok(nil_v)) }
