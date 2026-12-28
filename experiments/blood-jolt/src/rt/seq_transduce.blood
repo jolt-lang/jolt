@@ -386,6 +386,21 @@ pub fn record_to_entries(mut heap: jolt.vm.heap.Heap, env: jolt.vm.var_ns.VmEnv,
     move out
 }
 
+// Use the stable standard-library merge sort. Equal keys (including
+// different numeric representations) must keep their input order.
+priv fn sort_default(heap: jolt.vm.heap.Heap, mut items: Vec<jolt.vm.value.JVal>) {
+    items.sort_by { a, b =>
+        if a.is_fixnum() && b.is_fixnum() {
+            let x = a.as_fixnum()
+            let y = b.as_fixnum()
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        } else {
+            let cmp = jolt.vm.ops.compare_vals(heap, a, b).ok() ?? 0
+            if cmp < 0 { .Less } else if cmp > 0 { .Greater } else { .Equal }
+        }
+    }
+}
+
 // Pure materializer for non-lazy seqables (used by `clojure.string/join`,
 // `clojure.set/*`, `apply`, and internal helpers).
 pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
@@ -1919,19 +1934,7 @@ pub fn dispatch_seq_host(
         if args.is_empty() { return .Some(.Ok(vm.heap.empty_list_val)) }
         let items = seq_items_pure(vm.heap, args[0])
         if items.is_empty() { return .Some(.Ok(vm.heap.empty_list_val)) }
-        // Simple insertion/merge sort using jolt.vm.ops.compare_vals
-        let n = items.len()
-        for i in 1..n {
-            let key = items[i]
-            let j = i
-            while j > 0 {
-                let cmp = jolt.vm.ops.compare_vals(vm.heap, items[j - 1], key).ok() ?? 0
-                if cmp <= 0 { break }
-                items[j] = items[j - 1]
-                j -= 1
-            }
-            items[j] = key
-        }
+        sort_default(vm.heap, mut items)
         return .Some(.Ok(jolt.vm.ops.list_from_slice(mut vm.heap, items)))
     }
     if fn_name == "throw-arity" {

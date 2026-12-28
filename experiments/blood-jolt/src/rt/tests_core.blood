@@ -1405,6 +1405,29 @@ test "jolt_rt_core_babashka_fs_and_jvm_dispatch" {
     expect_str(vm, core(mut vm, mut rt, "aget", [oa, fx(1)]), "mid")
 }
 
+test "jolt_rt_core_default_sort_stable" {
+    let (vm, rt) = boot_vm()
+    let neg = jolt.vm.ops.make_double(mut vm.heap, -2.0)
+    let pos = jolt.vm.ops.make_double(mut vm.heap, 1.0)
+    let xs = vec_of(mut vm, [fx(1), neg, fx(0), pos, fx(-2), jolt.vm.value.JVal.nil()])
+    let sorted = core(mut vm, mut rt, "sort", [xs])
+    let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, sorted)
+    assert items.len() == 6
+    assert items[0].is_nil()
+    assert items[1] == neg && items[2] == fx(-2)
+    assert items[3] == fx(0)
+    assert items[4] == fx(1) && items[5] == pos
+    // Cross the stack-sort threshold and multiple vector leaves.
+    let descending: Vec<jolt.vm.value.JVal> = []
+    for i in 0..513 { descending.push(fx(256 - i.to_i64())) }
+    let v = vec_of(mut vm, descending)
+    let result = core(mut vm, mut rt, "sort", [v])
+    let asc = jolt.rt.seq_transduce.seq_items_pure(vm.heap, result)
+    assert asc.len() == descending.len()
+    for i in 0..asc.len() { assert asc[i] == fx(i.to_i64() - 256) }
+    assert jolt.vm.ops.seq_first(mut vm.heap, v) == fx(256)
+}
+
 test "jolt_phase4a_compare_kw_sym_ordering" {
     let (vm, rt) = boot_vm()
     let k_z = kw(mut vm, "z")
