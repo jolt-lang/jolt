@@ -5244,6 +5244,54 @@ priv fn sp_flat_map_hash(key_word: u64, mask: u64) -> u64 {
 const MAP_SEEN_BIT: u64 = 16u64 << 8u64
 const MAP_TRIED_BIT: u64 = 32u64 << 8u64
 
+// Repeated read/replace loops otherwise never read an individual version
+// twice. Carry the first read across a value replacement and allow only
+// tables built from that signal to follow the edited version.
+const MAP_EDIT_BIT: u64 = 128u64 << 8
+
+@overflow(wrap)
+priv fn follow_map_replacement(
+    mut engine: JitEngine, before: jolt.vm.value.JVal, after: jolt.vm.value.JVal,
+    key: jolt.vm.value.JVal, value: jolt.vm.value.JVal
+) {
+    if before == after || !before.is_obj() || !after.is_obj() || !sp_is_flat_map_key(key) { return }
+    let src = before.as_obj_id().to_u64()
+    let dst = after.as_obj_id().to_u64()
+    if src >= engine.obj_fast_len || dst >= engine.obj_fast_len { return }
+    let a = src * OF_WORDS
+    let b = dst * OF_WORDS
+    let old = engine.obj_fast[a + OF_META]
+    let new_meta = engine.obj_fast[b + OF_META]
+    if (old & 0xFF) != jolt.jit.compiler_arm64.SP_OBJ_HASH_MAP || (old & MAP_SEEN_BIT) == 0
+        || (new_meta & 0xFF) != jolt.jit.compiler_arm64.SP_OBJ_HASH_MAP || (old >> 32) != (new_meta >> 32) { return }
+    let flat = jolt.jit.compiler_arm64.SP_OF_FLAG_MAP_FLAT << 8
+    if (old & (flat | MAP_TRIED_BIT)) == 0 {
+        engine.obj_fast[b + OF_META] = new_meta | MAP_SEEN_BIT | MAP_EDIT_BIT
+        return
+    }
+    if (old & (flat | MAP_EDIT_BIT)) != (flat | MAP_EDIT_BIT) { return }
+    let offset = engine.obj_fast[a + OF_WORD1]
+    let mask = engine.obj_fast[a + OF_WORD2]
+    let idx = sp_flat_map_hash(key.word, mask)
+    loop {
+        let slot = offset + idx * 2
+        let k = engine.map_pool[slot]
+        if k == 0 { return }
+        if k == key.word {
+            // This auxiliary index is private to one mirror. Invalidate
+            // the old probe before moving it. The persistent HAMT and any
+            // older references to it are never modified.
+            engine.obj_fast[a + OF_META] = old & ~(flat | MAP_EDIT_BIT | MAP_TRIED_BIT | MAP_SEEN_BIT)
+            engine.map_pool[slot + 1] = value.word
+            engine.obj_fast[b + OF_WORD1] = offset
+            engine.obj_fast[b + OF_WORD2] = mask
+            engine.obj_fast[b + OF_META] = new_meta | flat | MAP_EDIT_BIT | MAP_TRIED_BIT | MAP_SEEN_BIT
+            return
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
 @overflow(wrap)
 priv fn populate_map_flat_mirror(
     mut engine: JitEngine,
@@ -5293,7 +5341,7 @@ priv fn populate_map_flat_mirror(
                 engine.obj_fast[moff + OF_META] = cur_meta | MAP_SEEN_BIT
                 return false
             }
-            // The pool is append-only until a full refresh. Do not rescan
+            // Pool regions stay allocated until a full refresh. Do not rescan
             // mixed-key maps or retry a reservation that cannot fit.
             engine.obj_fast[moff + OF_META] = cur_meta | MAP_TRIED_BIT
             let cap: u64 = 16u64
@@ -8608,6 +8656,7 @@ priv fn fast_sp_user_host_leaf(
                             let doid = vm.heap.dirty_objs[di]
                             let _ = fast_sp_write_map_meta(mut engine, mut vm.heap, jolt.vm.value.JVal.obj_id(doid))
                         }
+                        if argc == 3 { follow_map_replacement(mut engine, m0, acc, k1, v1) }
                         vm.heap.dirty_objs.truncate(0u64)
                         return 1u8
                     }
@@ -9309,6 +9358,10 @@ priv fn fast_sp_call_leaf(
                 let a2 = if op_c >= 3u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 2u64] } } else { nil_v }
                 let a3 = if op_c >= 4u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 3u64] } } else { nil_v }
                 if try_sparkplug_host_builtin_small(mut vm, hid, op_c, a0, a1, a2, a3) is .Some(.Ok(rv)) {
+                    if (hid == jolt.vm.eval.HFN_ST_GET || hid == jolt.vm.eval.HFN_ST_CONTAINS_Q)
+                        && a0.is_obj() && sp_is_flat_map_key(a1) {
+                        let _ = populate_map_flat_mirror(mut engine, vm.heap, a0.as_obj_id().to_u64(), false)
+                    }
                     engine.burst_regs[cur_local_base + op_a] = rv.word
                     return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
                 }
@@ -10511,7 +10564,9 @@ priv fn fast_sp_other_leaf(
             let base_map = if coll.is_nil() { vm.heap.empty_map_val } else { coll }
             if jolt.vm.ops.map_assoc(mut vm.heap, base_map, key, val) is .Ok(rv) {
                 engine.burst_regs[cur_local_base + op_a] = rv.word
-                return fast_sp_write_map_meta(mut engine, mut vm.heap, rv)
+                let rc = fast_sp_write_map_meta(mut engine, mut vm.heap, rv)
+                if rc == 1 { follow_map_replacement(mut engine, base_map, rv, key, val) }
+                return rc
             }
             return 0u8
         }

@@ -7897,6 +7897,48 @@ test "jolt_jit_hash_map_flat_mirror_requires_reuse" {
     }
 }
 
+test "jolt_jit_hash_map_flat_mirror_follows_edits_without_changing_history" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let k = jolt.vm.value.JVal.fixnum(3)
+            let m = vm.heap.empty_map_val
+            for i in 0..16i64 {
+                let v = jolt.vm.value.JVal.fixnum(i)
+                m = jolt.vm.ops.map_assoc(mut vm.heap, m, v, v).ok() ?? m
+            }
+            let proto = make_proto("replace-and-read", 5, 11, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 5, 0, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ASSOC, 6, 0, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 5, 6, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ASSOC, 7, 6, 3),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 8, 7, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 8, 7, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 9, 6, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 10, 0, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 8, 8, 9),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 8, 8, 10),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 8, 0, 0)
+            ], [])
+            proto.call_count = 5
+            let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            engine.immutable_protos = true
+            engine.sparkplug_enabled = true
+            engine.hot_threshold = 1
+            let result = run_sp3_cl(mut vm, mut engine, pid, jolt.vm.value.JVal.nil(), [
+                m, k, jolt.vm.value.JVal.fixnum(99), k, jolt.vm.value.JVal.fixnum(111)
+            ])
+            assert result.as_fixnum() == 213
+            // Only the edited chain needs an index. Reading the original
+            // map again creates its own index, independent of that chain.
+            assert engine.map_pool_len == 128
+        }
+    }
+}
+
 test "jolt_jit_first_class_map_probes_distinguish_absence_from_falsy_values" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {
