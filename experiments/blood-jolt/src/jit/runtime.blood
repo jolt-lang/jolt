@@ -5551,6 +5551,26 @@ priv fn write_field_ic_slot(
     }
 }
 
+// Cache the complete object header and checked offset, never the field
+// value. Matching the receiver's live header verifies type and field layout
+// in one comparison. A zero header means the site has no record entry.
+priv fn cache_kw_field(
+    mut table: Vec<u64>, off: u64, type_id: u32, field_idx: u16, count: u64
+) {
+    let idx = field_idx.to_u64()
+    if type_id == jolt.vm.value.NO_ID || idx >= count || count > 256 {
+        table[off + 3] = 0
+        return
+    }
+    let layout = if count <= 3 { jolt.jit.compiler_arm64.SP_OF_FLAG_FIELDS_INLINE }
+        else { jolt.jit.compiler_arm64.SP_OF_FLAG_FIELDS_POOLED }
+    table[off + 1] = idx
+    table[off + 2] = if count <= 3 { idx + 1 } else { 0 }
+    table[off + 3] = jolt.jit.compiler_arm64.SP_OBJ_RECORD
+        | ((jolt.jit.compiler_arm64.SP_OF_FLAG_VALID | layout) << 8u64)
+        | (count << 16u64) | (type_id.to_u64() << 32u64)
+}
+
 @overflow(wrap)
 priv fn sync_kw_ic_table(mut engine: JitEngine, vm: jolt.vm.eval.Vm) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let n = vm.ics.get_keyword.len()
@@ -5571,15 +5591,9 @@ priv fn sync_kw_ic_table(mut engine: JitEngine, vm: jolt.vm.eval.Vm) needs { bbp
         let ic = vm.ics.get_keyword[i]
         let off = i * stride
         engine.kw_ic[off] = jolt.vm.value.JVal.keyword_id(ic.kw_id).word
-        if ic.type_id != jolt.vm.value.NO_ID {
-            engine.kw_ic[off + 1u64] = ic.type_id.to_u64()
-            engine.kw_ic[off + 2u64] = ic.field_idx.to_u64()
-            engine.kw_ic[off + 3u64] = 1u64
-        } else {
-            engine.kw_ic[off + 1u64] = 0xFFFF_FFFFu64
-            engine.kw_ic[off + 2u64] = 0u64
-            engine.kw_ic[off + 3u64] = 0u64
-        }
+        let tid = ic.type_id.to_u64()
+        let count = if tid < vm.env.types.len() { vm.env.types[tid].fields.len() } else { 0u64 }
+        cache_kw_field(mut engine.kw_ic, off, ic.type_id, ic.field_idx, count)
     }
     engine.kw_ic_synced_len = n
     if engine.sp_ctx.len() >= jolt.jit.host.CTX_SLOT_COUNT {
@@ -5594,7 +5608,8 @@ priv fn write_kw_ic_record(
     ic_idx: u64,
     kw_id: u32,
     type_id: u32,
-    field_idx: u16
+    field_idx: u16,
+    count: u64
 ) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let stub = engine.pool.ensure_ptr_stub()
     if stub == 0u64 {
@@ -5614,9 +5629,7 @@ priv fn write_kw_ic_record(
     if ic_idx < engine.kw_ic_len {
         let off = ic_idx * stride
         engine.kw_ic[off] = jolt.vm.value.JVal.keyword_id(kw_id).word
-        engine.kw_ic[off + 1u64] = type_id.to_u64()
-        engine.kw_ic[off + 2u64] = field_idx.to_u64()
-        engine.kw_ic[off + 3u64] = 1u64
+        cache_kw_field(mut engine.kw_ic, off, type_id, field_idx, count)
     }
 }
 
@@ -10152,7 +10165,7 @@ priv fn fast_sparkplug_leaf_helper(
                         if type_id == ic.type_id && ic.field_idx.to_u64() < fields.len() {
                             engine.burst_regs[cur_local_base + op_a] = fields[ic.field_idx.to_u64()].word
                             let _ = populate_obj_fields_mirror(mut engine, vm.heap, vm.env, ou)
-                            write_kw_ic_record(mut engine, icu, ic.kw_id, type_id, ic.field_idx)
+                            write_kw_ic_record(mut engine, icu, ic.kw_id, type_id, ic.field_idx, fields.len())
                             return 1u8
                         }
                         if jolt.vm.var_ns.find_field_idx(vm.env, type_id, ic.kw_id) is .Some(fi) {
@@ -10165,7 +10178,7 @@ priv fn fast_sparkplug_leaf_helper(
                                 }
                                 engine.burst_regs[cur_local_base + op_a] = fword
                                 let _ = populate_obj_fields_mirror(mut engine, vm.heap, vm.env, ou)
-                                write_kw_ic_record(mut engine, icu, ic.kw_id, type_id, fi)
+                                write_kw_ic_record(mut engine, icu, ic.kw_id, type_id, fi, fields.len())
                                 return 1u8
                             }
                         }
@@ -12142,7 +12155,7 @@ priv fn dispatch_sparkplug_helper(
                             if type_id == ic.type_id && ic.field_idx.to_u64() < fields.len() {
                                 engine.burst_regs[cur_local_base + op_a.to_u64()] = fields[ic.field_idx.to_u64()].word
                                 let _ = populate_obj_fields_mirror(mut engine, vm.heap, vm.env, ou)
-                                write_kw_ic_record(mut engine, icu, ic.kw_id, type_id, ic.field_idx)
+                                write_kw_ic_record(mut engine, icu, ic.kw_id, type_id, ic.field_idx, fields.len())
                                 return (.Completed, frame_count)
                             }
                             let kw = jolt.vm.value.JVal.keyword_id(ic.kw_id)
@@ -12155,7 +12168,7 @@ priv fn dispatch_sparkplug_helper(
                                         field_idx: fi
                                     }
                                     let _ = populate_obj_fields_mirror(mut engine, vm.heap, vm.env, ou)
-                                    write_kw_ic_record(mut engine, icu, ic.kw_id, type_id, fi)
+                                    write_kw_ic_record(mut engine, icu, ic.kw_id, type_id, fi, fields.len())
                                     engine.burst_regs[cur_local_base + op_a.to_u64()] = fval.word
                                     return (.Completed, frame_count)
                                 }

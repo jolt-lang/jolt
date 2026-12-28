@@ -7124,6 +7124,55 @@ test "jolt_jit_wave2b_field_ic_inline_pooled_and_invalidation" {
     }
 }
 
+test "jolt_jit_keyword_site_switches_layout_and_reads_live_fields" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let vm = jolt.vm.eval.Vm.new()
+            let tiny = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "Tiny", true, ["y", "x"], [false, false])
+            let large = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "Large", true, ["a", "b", "c", "x"], [false, false, false, false])
+            let key = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "x")
+            let ic = jolt.vm.bytecode.add_get_keyword_ic(mut vm.ics, key.as_keyword_id())
+            let zero = jolt.vm.value.JVal.fixnum(0)
+            let nil_v = jolt.vm.value.JVal.nil()
+            let args: Vec<jolt.vm.value.JVal> = []
+            // Two different values per type exercise a hot IC after each
+            // layout change. The same site also sees a map in between.
+            for i in 1..8u64 {
+                let x = jolt.vm.value.JVal.fixnum(i.to_i64())
+                if i == 3 {
+                    args.push(jolt.vm.ops.map_from_pairs(mut vm.heap, [(key, x)]))
+                } else if i == 4 || i == 5 {
+                    args.push(jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
+                        type_id: large, fields: [zero, zero, zero, x], ext_map: nil_v, meta: nil_v
+                    }))
+                } else {
+                    args.push(jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
+                        type_id: tiny, fields: [zero, x], ext_map: nil_v, meta: nil_v
+                    }))
+                }
+            }
+            let code: Vec<u32> = [jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 7, 0)]
+            for i in 0..args.len() {
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_KEYWORD_IC, 8, i.to_u8(), ic))
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 7, 7, 8))
+            }
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 7, 0, 0))
+            let proto = make_proto("keyword-layout", 7, 9, code, [])
+            let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(proto) else { assert false; return }
+            let no_id = jolt.vm.value.NO_ID
+            assert jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(plan, [], 0, no_id, 0).is_ok()
+            assert jolt.jit.compiler_x64.compile_sparkplug_x64_full(plan, [], 0, no_id, 0).is_ok()
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            proto.call_count = 5
+            let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+            let (res, steps, _, yields) = run_sparkplug_test_vm(mut vm, pid, args, 1000, 1)
+            assert (res.ok() ?? nil_v).word == jolt.vm.value.JVal.fixnum(28).word
+            assert steps == 16
+            assert yields <= 4
+        }
+    }
+}
+
 test "jolt_jit_wave2b_keyword_ic_and_flat_map_probe" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

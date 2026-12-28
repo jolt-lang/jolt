@@ -1417,7 +1417,8 @@ priv fn emit_sp_inc_proto_backedge(mut a: jolt.jit.arm64_asm.AsmBuf, proto_id: u
     }
 }
 
-priv fn emit_sp_load_obj_meta(
+// Callers comparing against an exact live header already guard the valid bit.
+priv fn emit_sp_load_obj_header(
     mut a: jolt.jit.arm64_asm.AsmBuf,
     val_x: u8,
     out_meta_x: u8,
@@ -1439,6 +1440,17 @@ priv fn emit_sp_load_obj_meta(
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, miss_lbl)
     a.add_reg_lsl(out_entry_x, jolt.jit.arm64_asm.REG_OBJ_FAST, scratch_x, 5)
     a.ldr_x_imm(out_meta_x, out_entry_x, 0)
+}
+
+priv fn emit_sp_load_obj_meta(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    val_x: u8,
+    out_meta_x: u8,
+    out_entry_x: u8,
+    scratch_x: u8,
+    miss_lbl: u64
+) {
+    emit_sp_load_obj_header(mut a, val_x, out_meta_x, out_entry_x, scratch_x, miss_lbl)
     a.ubfx(scratch_x, out_meta_x, 8, 1)
     let _ = a.cbz_label(scratch_x, miss_lbl)
 }
@@ -5922,6 +5934,7 @@ pub fn compile_sparkplug_arm64_full(
                 let slow_lbl = a.new_label()
                 let hit_lbl = a.new_label()
                 let try_map = a.new_label()
+                let pooled = a.new_label()
                 let resume_lbl = a.new_label()
                 a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_KW_IC_LEN))
                 a.mov_imm64(jolt.jit.arm64_asm.X10, ic_idx.to_u64())
@@ -5930,17 +5943,17 @@ pub fn compile_sparkplug_arm64_full(
                 a.ldr_x_imm(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_KW_IC_PTR))
                 a.add_reg_lsl(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.X10, 5)
                 emit_load_reg(mut a, jolt.jit.arm64_asm.X1, obj, jolt.jit.arm64_asm.X15)
-                a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X5, 24)
+                t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X5, 16)
                 let _ = a.cbz_label(jolt.jit.arm64_asm.X9, try_map)
-                emit_sp_load_obj_meta(mut a, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, try_map)
-                a.ubfx(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X13, 0, 8)
-                a.cmp_imm(jolt.jit.arm64_asm.X9, SP_OBJ_RECORD.to_u16())
+                emit_sp_load_obj_header(mut a, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, try_map)
+                a.cmp_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X9)
                 let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, try_map)
-                a.lsr_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X13, 32)
+                let _ = a.cbz_label(jolt.jit.arm64_asm.X10, pooled)
+                a.ldr_x_reg_scaled(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X10)
+                let _ = a.b_label(hit_lbl)
+
+                a.bind_label(pooled)
                 a.ldr_x_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X5, 8)
-                a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10)
-                let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, slow_lbl)
-                a.ldr_x_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X5, 16)
                 emit_sp_load_cached_field(mut a, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X15, slow_lbl)
                 let _ = a.b_label(hit_lbl)
 
