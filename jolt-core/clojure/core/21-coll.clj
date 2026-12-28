@@ -31,12 +31,7 @@
 ;; sort seam normalizes).
 (defn sort-by
   ([keyfn coll] (jolt.host/sort-by keyfn compare coll))
-  ([keyfn comp coll]
-   ;; a collection is never a Comparator (the JVM cast would fail); catching it
-   ;; here beats silently "sorting" through coll-as-fn lookups
-   (when (coll? comp)
-     (throw (new ClassCastException (str (class comp) " cannot be cast to java.util.Comparator"))))
-   (jolt.host/sort-by keyfn comp coll)))
+  ([keyfn comp coll] (jolt.host/sort-by keyfn comp coll)))
 
 ;; parse-uuid / random-uuid live in the host (natives-misc.ss) — a uuid is a Chez
 ;; record, not a tagged map, so post-prelude.ss re-asserts the native versions
