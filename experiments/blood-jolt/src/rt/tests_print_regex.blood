@@ -929,6 +929,7 @@ priv fn assert_fast_matches_general(
     }
     assert cache.compiled[gcid.to_u64()].plan is .General
 
+    let counts = jolt.rt.regex.CountCache.new()
     let limits: [i64] = [-1, 0, 1, 2, 5]
     let start_cps: [u64] = [0, 1, 2, 4, 8, 50]
 
@@ -937,6 +938,8 @@ priv fn assert_fast_matches_general(
         let fs = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, pat, text))
         let gs = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, gen_pat, text))
         assert jolt.rt.print_read.pr_str(heap, fs) == jolt.rt.print_read.pr_str(heap, gs)
+
+        assert jolt.rt.regex.fast_result_count(mut counts, pat, text, .None) == .Some(jolt.vm.ops.coll_count(heap, fs).to_u64())
 
         // re_find
         let ff = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, pat, text))
@@ -960,6 +963,8 @@ priv fn assert_fast_matches_general(
             let fsp = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, pat, text, lim))
             let gsp = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, gen_pat, text, lim))
             assert jolt.rt.print_read.pr_str(heap, fsp) == jolt.rt.print_read.pr_str(heap, gsp)
+            assert jolt.rt.regex.fast_result_count(mut counts, pat, text, .Some(lim))
+                == .Some(jolt.vm.ops.coll_count(heap, fsp).to_u64())
         }
 
         // re_replace_all: plain replacement, $0 + escapes, and error parity
@@ -1028,6 +1033,7 @@ test "jolt_rt_pr_regex_fast_plan_classification" {
     assert neg_single
 
     // Must fall back to .General
+    let counts = jolt.rt.regex.CountCache.new()
     let general_pats: [str] = [
         "(?i)[a-z]+",
         "([a-z]+)",
@@ -1044,6 +1050,8 @@ test "jolt_rt_pr_regex_fast_plan_classification" {
     for p in general_pats {
         let .Ok(cid) = jolt.rt.regex.re_compile(mut cache, p) else { assert false; return }
         assert cache.compiled[cid.to_u64()].plan is .General
+        assert jolt.rt.regex.fast_result_count(mut counts, p, "abc", .None) is .None
+        assert jolt.rt.regex.fast_result_count(mut counts, p, "abc", .Some(0)) is .None
     }
 }
 

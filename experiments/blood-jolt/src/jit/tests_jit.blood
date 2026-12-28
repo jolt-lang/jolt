@@ -8718,6 +8718,68 @@ test "jolt_jit_sparkplug_atom_allocator_forwards_with_exact_step_budget" {
     }
 }
 
+test "jolt_jit_sparkplug_regex_projection_guards_calls_liveness_and_steps" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let arch = jolt.jit.host.detect_target().arch
+            if !(arch is .Arm64 || arch is .X86_64) { return }
+            for mode in 0..10u64 {
+                let vm = jolt.vm.eval.Vm.new()
+                let nil_v = jolt.vm.value.JVal.nil()
+                let count_fn = make_proto("count", 1, 3, [
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2, 0, 0),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1, jolt.vm.eval.HFN_ST_IS_COUNTED.to_u8(), 1),
+                    jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 1, 2),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_COUNT, 0, 0, 0),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+                ], [])
+                if mode == 1 { count_fn.code[3] = jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0, 99) }
+                let fid = jolt.vm.eval.register_proto(mut vm, count_fn).ok() ?? 0u32
+                let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: [], meta: nil_v })
+                let split = mode == 8
+                let name = if mode == 2 { "test/other" } else if split { "clojure.string/split" } else { "clojure.core/re-seq" }
+                let host = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, name))
+                let pattern = if split { "," } else if mode == 5 { "(.)" } else if mode == 9 { "[" } else { "[a-z]+" }
+                let re = jolt.vm.heap.alloc_obj(mut vm.heap, .RegexObj { pattern, compiled_id: 0 })
+                let text = jolt.vm.heap.alloc_string(mut vm.heap, "a,b,,")
+                let code: Vec<u32> = [jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 1, 2, if split { 3u8 } else { 2u8 })]
+                if mode == 6 {
+                    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0, 0, 1))
+                } else {
+                    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 6, 0, 1))
+                }
+                if mode == 7 {
+                    // Reuse r1 as a fresh temporary after the first call pair.
+                    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 1, 2, 2))
+                    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 7, 0, 1))
+                    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 6, 6, 7))
+                }
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, if mode == 3 { 1u8 } else { 6u8 }, 0, 0))
+                let proto = make_proto("project", 6, 8, code, [])
+                proto.call_count = 5
+                let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+                let args = [f, nil_v, host, if split { text } else { re }, if split { re } else { text }, jolt.vm.value.JVal.fixnum(-1)]
+                let budget = if mode == 4 { 1u64 } else { 1000u64 }
+                // The host returns an empty vector so any fallback is visible.
+                let (res, steps, _, _) = run_sparkplug_test_vm_with_host(mut vm, pid, args, budget, 1) { mut v, _, _ =>
+                    .Ok(v.heap.empty_vec_val)
+                }
+                let .Ok(value) = res else { assert false; return }
+                let expected = match mode {
+                    0 | 6 => jolt.vm.value.JVal.fixnum(2)
+                    1 => jolt.vm.value.JVal.fixnum(99)
+                    3 => vm.heap.empty_vec_val
+                    7 | 8 => jolt.vm.value.JVal.fixnum(4)
+                    _ => jolt.vm.value.JVal.fixnum(0)
+                }
+                assert value.word == expected.word
+                assert steps == (if mode == 7 { 16u64 } else if mode == 6 { 7u64 } else { 8u64 })
+            }
+        }
+    }
+}
+
 test "jolt_jit_sparkplug_metadata_projection_guards_calls_and_escaping_values" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

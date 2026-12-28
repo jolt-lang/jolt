@@ -232,6 +232,9 @@ pub struct JitEngine {
     pub core_aget_hid: u32
     pub core_str_hid: u32
     pub str_join_hid: u32
+    pub re_seq_hid: u32
+    pub str_split_hid: u32
+    pub projection_regex_cache: jolt.rt.regex.CountCache
     pub synced_heap_gen: u64
     pub synced_var_gen: u64
     pub sparkplug_protos: Vec<SparkplugProto>
@@ -549,6 +552,9 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         core_aget_hid: jolt.vm.value.NO_ID
         core_str_hid: jolt.vm.value.NO_ID
         str_join_hid: jolt.vm.value.NO_ID
+        re_seq_hid: jolt.vm.value.NO_ID
+        str_split_hid: jolt.vm.value.NO_ID
+        projection_regex_cache: jolt.rt.regex.CountCache.new()
         synced_heap_gen: 0u64
         synced_var_gen: 0u64
         sparkplug_protos: []
@@ -676,6 +682,9 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         core_aget_hid: jolt.vm.value.NO_ID
         core_str_hid: jolt.vm.value.NO_ID
         str_join_hid: jolt.vm.value.NO_ID
+        re_seq_hid: jolt.vm.value.NO_ID
+        str_split_hid: jolt.vm.value.NO_ID
+        projection_regex_cache: jolt.rt.regex.CountCache.new()
         synced_heap_gen: 0u64
         synced_var_gen: 0u64
         sparkplug_protos: []
@@ -6188,6 +6197,12 @@ priv fn ensure_sparkplug_comp_hids(mut engine: JitEngine, vm: jolt.vm.eval.Vm) {
     }
     if engine.str_join_hid == jolt.vm.value.NO_ID {
         engine.str_join_hid = lookup_hid_opt(vm, "clojure.string/join")
+    }
+    if engine.re_seq_hid == jolt.vm.value.NO_ID {
+        engine.re_seq_hid = lookup_hid_opt(vm, "clojure.core/re-seq")
+    }
+    if engine.str_split_hid == jolt.vm.value.NO_ID {
+        engine.str_split_hid = lookup_hid_opt(vm, "clojure.string/split")
     }
 }
 
@@ -12490,7 +12505,9 @@ priv fn try_project(
     if vm.gc_inhibit == 0 && (vm.gc_requested || jolt.vm.heap.should_gc(vm.heap)) { return false }
     for proj in sp.projections {
         if proj.pc != pc || remaining <= proj.cost { continue }
-        let .Some(word) = jolt.jit.projection.evaluate(proj, vm, engine.burst_regs, base) else { return false }
+        let .Some(word) = jolt.jit.projection.evaluate(
+            proj, vm, engine.burst_regs, base, mut engine.projection_regex_cache
+        ) else { continue }
         engine.burst_regs[base + proj.dst.to_u64()] = word
         engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = remaining - proj.cost
         engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = proj.resume_addr
@@ -12642,8 +12659,13 @@ priv fn sparkplug_run_seeded_burst(
             let cur_local_base = (cur_regs_ptr - engine.burst_regs_addr) >> 3u64
             let cur_fp_idx = (cur_fp - frame_base_ptr) >> 3u64
             let may_project = h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_MAP
-                || (h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && (h_op >> 48) == 2
-                    && engine.burst_regs[cur_local_base + (h_op >> 32).to_u16().to_u64()] == jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_WITH_META).word)
+            if h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && ((h_op >> 48) == 2 || (h_op >> 48) == 3) {
+                let f = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + (h_op >> 32).to_u16().to_u64()] }
+                if f.is_host_fn() {
+                    let hid = f.as_host_fn_id()
+                    may_project = hid == jolt.vm.eval.HFN_CORE_WITH_META || hid == engine.re_seq_hid || hid == engine.str_split_hid
+                }
+            }
             if may_project && try_project(mut engine, vm, cur_fp_idx, cur_local_base, yield_pc, rem_steps) { continue }
             let fast_rc = fast_sparkplug_leaf_helper(mut engine, mut vm, slot, base_frame_idx, cur_local_base, cur_fp_idx, h_op, h_arg)
             if fast_rc != 0u8 {

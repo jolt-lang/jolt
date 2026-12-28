@@ -1769,6 +1769,49 @@ priv fn re_seq_fast(mut heap: jolt.vm.heap.Heap, plan: FastRegexPlan, text: str)
     jolt.vm.ops.list_from_slice(mut heap, results.view_of())
 }
 
+// Count projections run without a RuntimeHost. Keep their cache separate
+// and bounded so evictions never invalidate regular compiled pattern IDs.
+pub struct CountCache {
+    regex: RegexCache
+}
+
+pub fn CountCache.new() -> CountCache {
+    CountCache { regex: RegexCache.new() }
+}
+
+// Count without allocating strings, list cells or a result vector when
+// only the length is observed. The fast plans have no captures or zero-width
+// matches. All other patterns must keep the full matcher and its errors.
+// No limit means re-seq. A supplied limit selects split semantics.
+pub fn fast_result_count(
+    mut cache: CountCache, pattern: str, text: [u8], split_limit: Option<i64>
+) -> Option<u64> {
+    if cache.regex.by_pattern.get_view(pattern) is .None {
+        if analyze_fast_plan(pattern) is .General { return .None }
+        if cache.regex.compiled.len() >= 16 { cache.regex = RegexCache.new() }
+    }
+    // Validate through the same compiler as ordinary calls.
+    let .Ok(cid) = re_compile(mut cache.regex, pattern) else { return .None }
+    let plan = cache.regex.compiled[cid.to_u64()].plan
+    if plan is .General { return .None }
+    let limit = split_limit ?? 0
+    if limit == 1 { return .Some(1) }
+    let n: u64 = 0
+    let end: u64 = 0
+    let last_non_empty: u64 = 0
+    while end < text.len() {
+        let .Some((start, next)) = fast_find_bytes(plan, text, end) else { break }
+        n += 1
+        if limit > 0 && n == (limit - 1).to_u64() { return .Some(n + 1) }
+        if start != end { last_non_empty = n }
+        end = next
+    }
+    if split_limit is .None { return .Some(n) }
+    // With no matches even the empty input yields a single field.
+    if n == 0 || end < text.len() || limit != 0 { return .Some(n + 1) }
+    .Some(last_non_empty)
+}
+
 priv fn re_split_fast(
     mut heap: jolt.vm.heap.Heap,
     plan: FastRegexPlan,
