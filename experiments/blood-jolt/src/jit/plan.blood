@@ -187,6 +187,18 @@ pub struct JitPlan {
     pub may_suspend: bool
     pub restartable: bool
     pub proto_wrapper: ProtoWrapperInfo
+    // Populated when the plan is linked against this VM's host registry.
+    pub comp_mm_resolve_hid: u32
+    pub rt_mm_resolve_hid: u32
+}
+
+// The compiler entry takes a numeric object ID. The runtime entry takes
+// the object itself. Both emitters must agree on arity and receiver layout.
+pub fn multimethod_receiver_tag(plan: JitPlan, hid: u32, argc: u16) -> Option<u64> {
+    if argc != 2 || hid == jolt.vm.value.NO_ID { return .None }
+    if hid == plan.comp_mm_resolve_hid { return .Some(jolt.jit.host.JVAL_FIXNUM_TAG) }
+    if hid == plan.rt_mm_resolve_hid { return .Some(jolt.jit.host.JVAL_TAG16_OBJ) }
+    .None
 }
 
 priv fn intern_u32_slot(mut items: Vec<u32>, mut index: Map<u32, u32>, val: u32) -> u32 {
@@ -1151,6 +1163,8 @@ priv fn build_plan_impl(proto: jolt.vm.bytecode.FnProto, sparkplug_mode: bool) -
         may_suspend
         restartable
         proto_wrapper
+        comp_mm_resolve_hid: jolt.vm.value.NO_ID
+        rt_mm_resolve_hid: jolt.vm.value.NO_ID
     })
 }
 

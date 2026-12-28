@@ -6721,17 +6721,14 @@ pub fn jit_compile_sparkplug_proto_with_ics(
     }
     let plan_max_regs = plan.max_regs
     let plan_proto_wrapper = plan.proto_wrapper
-    let hosts = jolt.jit.host.SparkplugHostIds {
-        deftype_get_field: engine.comp_deftype_get_field_hid
-        mm_resolve: engine.comp_mm_resolve_hid
-        rt_mm_resolve: engine.rt_mm_resolve_hid
-    }
+    plan.comp_mm_resolve_hid = engine.comp_mm_resolve_hid
+    plan.rt_mm_resolve_hid = engine.rt_mm_resolve_hid
     let (code, fresh_rel, resume_rel, next_fic_seq): (Vec<u8>, Vec<(u16, bool, u32, u32)>, Vec<(u32, u32)>, u32) = if engine.target.arch is .Arm64 {
-        match jolt.jit.compiler_arm64.compile_sparkplug_arm64_with_hosts(
+        match jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(
             plan,
             get_var_ics,
             known_vars_len,
-            hosts,
+            engine.comp_deftype_get_field_hid,
             engine.next_sp_field_ic_seq
         ) {
             .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)
@@ -6743,11 +6740,11 @@ pub fn jit_compile_sparkplug_proto_with_ics(
             }
         }
     } else if engine.target.arch is .X86_64 {
-        match jolt.jit.compiler_x64.compile_sparkplug_x64_with_hosts(
+        match jolt.jit.compiler_x64.compile_sparkplug_x64_full(
             plan,
             get_var_ics,
             known_vars_len,
-            hosts,
+            engine.comp_deftype_get_field_hid,
             engine.next_sp_field_ic_seq
         ) {
             .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)

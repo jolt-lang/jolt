@@ -4825,26 +4825,12 @@ priv fn emit_tier2_self_rec_arm64(
     tier2_entry_off
 }
 
+@overflow(wrap)
 pub fn compile_sparkplug_arm64_full(
     plan: jolt.jit.plan.JitPlan,
     get_var_ics: [jolt.vm.bytecode.GetVarIC],
     known_vars_len: u64,
     deftype_get_field_hid: u32,
-    start_sp_field_ic_seq: u32
-) -> Result<CompiledSparkplugArm64, str> {
-    compile_sparkplug_arm64_with_hosts(plan, get_var_ics, known_vars_len, jolt.jit.host.SparkplugHostIds {
-        deftype_get_field: deftype_get_field_hid
-        mm_resolve: jolt.vm.value.NO_ID
-        rt_mm_resolve: jolt.vm.value.NO_ID
-    }, start_sp_field_ic_seq)
-}
-
-@overflow(wrap)
-pub fn compile_sparkplug_arm64_with_hosts(
-    plan: jolt.jit.plan.JitPlan,
-    get_var_ics: [jolt.vm.bytecode.GetVarIC],
-    known_vars_len: u64,
-    hosts: jolt.jit.host.SparkplugHostIds,
     start_sp_field_ic_seq: u32
 ) -> Result<CompiledSparkplugArm64, str> {
     let a = jolt.jit.arm64_asm.AsmBuf.new()
@@ -5663,13 +5649,9 @@ pub fn compile_sparkplug_arm64_with_hosts(
                     emit_sub_steps(mut a, exit_len)
                     let _ = a.b_label(resume_lbl)
                     a.bind_label(slow_lbl)
-                } else if argc == 2 && host_fn_id != jolt.vm.value.NO_ID
-                    && (host_fn_id == hosts.mm_resolve || host_fn_id == hosts.rt_mm_resolve)
-                {
+                } else if jolt.jit.plan.multimethod_receiver_tag(plan, host_fn_id, argc) is .Some(tag) {
                     // Only exact table hits. A miss still needs ordinary
                     // hierarchy, preference, default and error resolution.
-                    let tag = if host_fn_id == hosts.mm_resolve { jolt.jit.host.JVAL_FIXNUM_TAG }
-                        else { jolt.jit.host.JVAL_TAG16_OBJ }
                     emit_load_reg(mut a, jolt.jit.arm64_asm.X1, base_reg + 1, jolt.jit.arm64_asm.X15)
                     emit_sp_load_obj_header(mut a, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14,
                         jolt.jit.arm64_asm.X15, tag, slow_lbl)
@@ -5688,8 +5670,8 @@ pub fn compile_sparkplug_arm64_with_hosts(
                     let _ = a.b_label(resume_lbl)
                     a.bind_label(slow_lbl)
                 } else if argc == 2u16
-                    && hosts.deftype_get_field != jolt.vm.value.NO_ID
-                    && host_fn_id == hosts.deftype_get_field
+                    && deftype_get_field_hid != jolt.vm.value.NO_ID
+                    && host_fn_id == deftype_get_field_hid
                     && sp_field_ic_seq < 32_766u32
                 {
                     let slot_idx = sp_field_ic_seq.to_u64() * 2u64 + 1u64

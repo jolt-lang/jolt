@@ -176,15 +176,6 @@ pub fn jval_is_falsy(word: u64) -> bool {
     (word | 1) == JVAL_FALSY_MASKED
 }
 
-// VM-specific host IDs used by the native emitters. The compiler and
-// runtime multimethod entry points take a numeric ID and object respectively.
-@derive(Copy)
-pub struct SparkplugHostIds {
-    pub deftype_get_field: u32
-    pub mm_resolve: u32
-    pub rt_mm_resolve: u32
-}
-
 // ---------------------------------------------------------------------------
 // Uniform Native Entry Convention & JitCtx layout (M3)
 // ---------------------------------------------------------------------------
