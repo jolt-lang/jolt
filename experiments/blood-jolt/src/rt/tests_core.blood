@@ -619,6 +619,21 @@ test "jolt_rt_core_seq_and_transducers" {
     expect_i64(vm, jolt.rt.core_natives.call_with_host(mut vm, mut rt, cf, [fx(1), fx(2)]).ok() ?? fx(-1), 99)
 }
 
+test "jolt_rt_core_complement_fixed_and_rest_arguments" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [seen (atom [])
+          c (complement (fn [& xs] (swap! seen conj (vec xs)) (first xs)))]
+      (and (= [true true false true false false]
+              [(c) (c nil) (c 0 1) (c false 1 2) (c :a :b :c :d)
+               (apply c [1 2 3 4 5])])
+           (= [[] [nil] [0 1] [false 1 2] [:a :b :c :d] [1 2 3 4 5]] @seen)
+           (= :caught (try ((complement (fn [_] (throw (ex-info "x" {})))) 42)
+                           (catch Exception _ :caught)))))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
 test "jolt_rt_core_projected_assoc_in_preserves_rebind_and_replay" {
     let (vm, rt) = boot_vm()
     let src = """
