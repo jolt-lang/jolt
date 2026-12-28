@@ -6574,6 +6574,15 @@ pub fn populate_read_ctx_imports(env: jolt.vm.var_ns.VmEnv, ns_name: str, mut rc
 }
 
 pub fn sync_read_ctx_from_vm(env: jolt.vm.var_ns.VmEnv, ns_name: str, file: str) -> jolt.comp.form.ReadContext {
+    read_ctx_for_forms(env, ns_name, file, true)
+}
+
+// Plain symbols need no qualification at read time. Always resolve aliases
+// for ::keywords and #::maps, but only syntax-quote needs the namespace's
+// refers, imports, exclusions and all public clojure.core mappings.
+pub fn read_ctx_for_forms(
+    env: jolt.vm.var_ns.VmEnv, ns_name: str, file: str, has_syntax_quote: bool
+) -> jolt.comp.form.ReadContext {
     let rctx = jolt.comp.form.ReadContext.for_file(ns_name, file)
     let cur_nid_opt = jolt.vm.var_ns.find_ns(env, ns_name)
     if cur_nid_opt is .Some(nid) {
@@ -6587,6 +6596,12 @@ pub fn sync_read_ctx_from_vm(env: jolt.vm.var_ns.VmEnv, ns_name: str, file: str)
                 rctx.aliases.insert(move ak, move target_name)
             }
         }
+    }
+    if !has_syntax_quote {
+        return move rctx
+    }
+    if cur_nid_opt is .Some(nid) {
+        let ns_obj = env.namespaces[nid.to_u64()]
         let rkeys = ns_obj.refers.keys_view()
         for i in 0..rkeys.len() {
             let rk = rkeys[i].clone()
@@ -6763,9 +6778,10 @@ pub fn eval_source_with(
     }
     let cur_ns = ns_name.clone()
     let last_val = jolt.vm.value.JVal.nil()
+    let has_sq = jolt.comp.form.tree_has_syntax_quote(tree)
     for i in 0..tree.roots.len() {
         let root_id = tree.roots[i]
-        let rctx = sync_read_ctx_from_vm(vm.env, cur_ns, file)
+        let rctx = read_ctx_for_forms(vm.env, cur_ns, file, has_sq)
         rctx.set_source_bytes(bytes)
         let nodes_snap = std.mem.take(mut tree.nodes)
         let one_tree = jolt.parser.SyntaxTree { nodes: move nodes_snap, roots: [root_id] }

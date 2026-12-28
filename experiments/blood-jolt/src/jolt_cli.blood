@@ -2015,7 +2015,7 @@ priv fn eval_source_leaf(
     }
     let last_v = jolt.vm.value.JVal.nil()
     let has_sq = jolt.comp.form.tree_has_syntax_quote(tree)
-    let rctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, cur_ns, file)
+    let rctx = jolt.comp.compiler.read_ctx_for_forms(vm.env, cur_ns, file, has_sq)
     rctx.set_source(source)
     let prev_ns = cur_ns.clone()
     let rctx_dirty = false
@@ -2023,7 +2023,7 @@ priv fn eval_source_leaf(
         if has_sq || cur_ns != prev_ns || rctx_dirty {
             let line_starts = std.mem.take(mut rctx.line_starts)
             let source_bytes = std.mem.take(mut rctx.source_bytes)
-            rctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, cur_ns, file)
+            rctx = jolt.comp.compiler.read_ctx_for_forms(vm.env, cur_ns, file, has_sq)
             rctx.line_starts = move line_starts
             rctx.source_bytes = move source_bytes
             prev_ns = cur_ns.clone()
@@ -2450,7 +2450,7 @@ pub fn eval_source_cli(
     }
     let last_v = jolt.vm.value.JVal.nil()
     let has_sq = jolt.comp.form.tree_has_syntax_quote(tree)
-    let rctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, cur_ns, file)
+    let rctx = jolt.comp.compiler.read_ctx_for_forms(vm.env, cur_ns, file, has_sq)
     rctx.set_source(source)
     let prev_ns = cur_ns.clone()
     let rctx_dirty = false
@@ -2458,7 +2458,7 @@ pub fn eval_source_cli(
         if has_sq || cur_ns != prev_ns || rctx_dirty {
             let line_starts = std.mem.take(mut rctx.line_starts)
             let source_bytes = std.mem.take(mut rctx.source_bytes)
-            rctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, cur_ns, file)
+            rctx = jolt.comp.compiler.read_ctx_for_forms(vm.env, cur_ns, file, has_sq)
             rctx.line_starts = move line_starts
             rctx.source_bytes = move source_bytes
             prev_ns = cur_ns.clone()

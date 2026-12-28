@@ -3231,6 +3231,17 @@ priv fn resolve_ns_imported_class_name(vm: jolt.vm.eval.Vm, rt: RuntimeHost, cna
     cname.clone()
 }
 
+// Before parsing, a backtick also covers syntax-quote nested inside
+// collections. Backticks in comments or string literals are harmless.
+priv fn read_ctx_for_form(
+    vm: jolt.vm.eval.Vm,
+    rt: RuntimeHost,
+    file: str,
+    source: str
+) -> jolt.comp.form.ReadContext {
+    jolt.comp.compiler.read_ctx_for_forms(vm.env, active_ns_name(vm, rt), file, source.contains("`"))
+}
+
 priv fn apply_default_data_readers(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
@@ -9529,7 +9540,7 @@ priv fn dispatch_clojure_core(
         }
         if !str_v.is_string() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "read-string expects string")) }
         let src = jolt.vm.intern.get_str(vm.heap.intern.strings, str_v.as_string_id())
-        let ctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, active_ns_name(vm, rt), "<read-string>")
+        let ctx = read_ctx_for_form(vm, rt, "<read-string>", src)
         let eof_val = nil_v
         let has_eof = false
         if !opts_v.is_nil() && jolt.vm.ops.is_map_val(vm.heap, opts_v) {
@@ -10709,7 +10720,7 @@ priv fn dispatch_clojure_core(
                 rt.jvm.string_readers[pu].byte_pos = end_pos
                 sv.to_owned()
             }
-            let ctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, active_ns_name(vm, rt), "<read>")
+            let ctx = read_ctx_for_form(vm, rt, "<read>", slice_s)
             return match jolt.comp.form.read_one_form(mut vm.heap, mut ctx, slice_s) {
                 .Ok(.Some(v)) => apply_default_data_readers(mut vm, mut rt, v)
                 .Ok(.None) => {
@@ -10784,7 +10795,7 @@ priv fn dispatch_clojure_core(
         }
         let slice_v: view str = full_str[start_pos..end_pos]
         let slice_s = slice_v.to_owned()
-        let ctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, active_ns_name(vm, rt), "<read>")
+        let ctx = read_ctx_for_form(vm, rt, "<read>", slice_s)
         let rr = jolt.comp.form.read_one_form(mut vm.heap, mut ctx, slice_s)
         if rdr_kind == 0u8 {
             let u = rdr.as_obj_id().to_u64()
@@ -11510,7 +11521,7 @@ priv fn dispatch_clojure_core(
             let .Some(end_pos) = scan_one_form_end(src, pos) else { break }
             let slice_v: view str = src[pos..end_pos]
             let slice_s = slice_v.to_owned()
-            let ctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, active_ns_name(vm, rt), "<load-string>")
+            let ctx = read_ctx_for_form(vm, rt, "<load-string>", slice_s)
             match jolt.comp.form.read_one_form(mut vm.heap, mut ctx, slice_s) {
                 .Ok(.Some(raw_form)) => {
                     let form = match apply_default_data_readers(mut vm, mut rt, raw_form) {
@@ -15577,7 +15588,7 @@ priv fn step_load_string_resumable(
         let .Some(end_pos) = scan_one_form_end(src, pos) else { break }
         let slice_v: view str = src[pos..end_pos]
         let slice_s = slice_v.to_owned()
-        let ctx = jolt.comp.compiler.sync_read_ctx_from_vm(vm.env, active_ns_name(vm, rt), "<load-string>")
+        let ctx = read_ctx_for_form(vm, rt, "<load-string>", slice_s)
         match jolt.comp.form.read_one_form(mut vm.heap, mut ctx, slice_s) {
             .Ok(.Some(raw_form)) => {
                 let form = match apply_default_data_readers(mut vm, mut rt, raw_form) {

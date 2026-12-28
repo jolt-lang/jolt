@@ -989,6 +989,23 @@ test "jolt_rt_core_state_atoms_volatiles_delays_promises" {
 // 9. Vars, namespaces, print/read, format, parse-*, gensym, regex
 // ============================================================================
 
+test "jolt_rt_read_context_resolution" {
+    let (vm, rt) = boot_vm()
+    let current = jolt.rt.core_natives.active_ns_id(vm, rt).to_u64()
+    let target = jolt.vm.var_ns.intern_ns(mut vm.env, "demo.data")
+    vm.env.namespaces[current].aliases.insert("d", target)
+
+    let plain = call_ok(mut vm, mut rt, "clojure.edn", "read-string", [sv(mut vm, "[::d/key #::d{:x 1}]")])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [plain]), "[:demo.data/key {:demo.data/x 1}]")
+    let quoted = core(mut vm, mut rt, "read-string", [sv(mut vm, "[`inc `d/x]")])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [quoted]), "[(quote clojure.core/inc) (quote demo.data/x)]")
+
+    let form = core(mut vm, mut rt, "read-string", [sv(mut vm, "\n  (inc 1)")])
+    let meta = jolt.vm.ops.coll_meta(vm.heap, form)
+    expect_i64(vm, core(mut vm, mut rt, "get", [meta, kw(mut vm, "line")]), 2)
+    expect_i64(vm, core(mut vm, mut rt, "get", [meta, kw(mut vm, "column")]), 3)
+}
+
 test "jolt_rt_core_vars_ns_print_read_regex" {
     let (vm, rt) = boot_vm()
     let dyn_vid = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "user", "*dyn-x*", fx(10))
