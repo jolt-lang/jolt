@@ -10,6 +10,7 @@ pub struct Program {
     count: u64
     result: u64
     edit_index: u8
+    comparison: Option<(Comparison, u8)>
 }
 
 // Outside the fixnum range, hence unusable as a successful intermediate.
@@ -88,26 +89,71 @@ const VECTOR: u8 = 254
 const UNSET: u8 = 255
 
 pub fn Program.new() -> Program {
-    Program { regs: [0i64; 32], ops: [0u32; 32], count: 0, result: 0, edit_index: UNSET }
+    Program {
+        regs: [0i64; 32], ops: [0u32; 32], count: 0, result: 0,
+        edit_index: UNSET, comparison: .None
+    }
 }
 
 pub fn prepare(mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, arity: u16) -> bool {
     let lookup = jolt.vm.value.JVal.nil()
-    prepare_mapping(mut plan, vm, f, arity, mut lookup) && lookup.is_nil()
+    prepare_mapping(mut plan, vm, f, arity, mut lookup) && lookup.is_nil() && plan.comparison.is_none()
 }
 
-// Permit an immutable vector lookup as the *last* step of a mapping.
-// Its result can be non-numeric, so only the integer index is computed
-// by run(). Other callers of prepare() still require a fixnum result.
+// A final comparison or immutable vector lookup can return a non-numeric
+// result. Integer reducers still require a fixnum through prepare().
 pub fn prepare_mapping(
     mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, arity: u16,
     mut lookup: jolt.vm.value.JVal
 ) -> bool {
     plan.count = 0
+    plan.comparison = .None
     lookup = jolt.vm.value.JVal.nil()
     let next = 2u8
     let fuel = 64u8
     prepare_expr(mut plan, vm, f, arity, 0, 1, mut next, mut lookup, 0, mut fuel)
+}
+
+// Keep the final boolean separate from the integer registers. It can
+// never enter a later arithmetic instruction or become a reduction input.
+@derive(Copy)
+priv enum Comparison { Eq, Ne, Lt, Le, Gt, Ge }
+
+@inline(always)
+pub fn scalar_result(plan: Program, value: i64) -> jolt.vm.value.JVal {
+    let .Some((op, rhs)) = plan.comparison else { return jolt.vm.value.JVal.fixnum(value) }
+    let other = plan.regs[rhs.to_u64()]
+    jolt.vm.value.JVal.bool_val(match op {
+        .Eq => value == other
+        .Ne => value != other
+        .Lt => value < other
+        .Le => value <= other
+        .Gt => value > other
+        .Ge => value >= other
+    })
+}
+
+priv fn comparison(op: u8) -> Option<Comparison> {
+    match op {
+        jolt.vm.bytecode.OP_EQ | jolt.vm.bytecode.OP_NUM_EQ | jolt.vm.bytecode.OP_IDENTICAL => .Some(.Eq)
+        jolt.vm.bytecode.OP_LT => .Some(.Lt)
+        jolt.vm.bytecode.OP_LE => .Some(.Le)
+        jolt.vm.bytecode.OP_GT => .Some(.Gt)
+        jolt.vm.bytecode.OP_GE => .Some(.Ge)
+        _ => .None
+    }
+}
+
+priv fn host_comparison(hid: u32) -> Option<Comparison> {
+    match hid {
+        jolt.vm.eval.HFN_CORE_EQ | jolt.vm.eval.HFN_CORE_NUM_EQ => .Some(.Eq)
+        jolt.vm.eval.HFN_CORE_NOT_EQ => .Some(.Ne)
+        jolt.vm.eval.HFN_CORE_LT => .Some(.Lt)
+        jolt.vm.eval.HFN_CORE_LE => .Some(.Le)
+        jolt.vm.eval.HFN_CORE_GT => .Some(.Gt)
+        jolt.vm.eval.HFN_CORE_GE => .Some(.Ge)
+        _ => .None
+    }
 }
 
 // Inline small integer helpers into the same renumbered program. A call
@@ -180,9 +226,24 @@ priv fn prepare_expr(
             continue
         }
         // Runtime-built reducers encode tail calls as CALL followed by RETURN.
-        let tail = op == jolt.vm.bytecode.OP_TAIL_CALL || (op == jolt.vm.bytecode.OP_CALL
-            && pc + 1 < p.code.len() && jolt.vm.bytecode.dec_op(p.code[pc + 1]) == jolt.vm.bytecode.OP_RETURN
-            && jolt.vm.bytecode.dec_a(p.code[pc + 1]).to_u64() == a)
+        let returned = pc + 1 < p.code.len() && jolt.vm.bytecode.dec_op(p.code[pc + 1]) == jolt.vm.bytecode.OP_RETURN
+            && jolt.vm.bytecode.dec_a(p.code[pc + 1]).to_u64() == a
+        let tail = op == jolt.vm.bytecode.OP_TAIL_CALL || (op == jolt.vm.bytecode.OP_CALL && returned)
+        if depth == 0 && arity == 1 {
+            if returned && b < 32 && c < 32 && slots[b] < 32 && slots[c] < 32
+                && comparison(op) is .Some(cmp) {
+                plan.result = slots[b].to_u64()
+                plan.comparison = .Some((cmp, slots[c]))
+                return true
+            }
+            if tail && c == 2 && b + c < 32 && slots[b] == CALLEE
+                && slots[b + 1] < 32 && slots[b + 2] < 32 && callees[b].is_host_fn()
+                && host_comparison(callees[b].as_host_fn_id()) is .Some(cmp) {
+                plan.result = slots[b + 1].to_u64()
+                plan.comparison = .Some((cmp, slots[b + 2]))
+                return true
+            }
+        }
         // The accumulator cannot be returned, stored as a value, or
         // handed to opaque code. A final assoc or conj must supply the
         // next accumulator. A tail call can forward it to another verified
@@ -213,11 +274,7 @@ priv fn prepare_expr(
                 next += 1
                 continue
             }
-            if depth != 0 || b >= 32 || slots[b] != VECTOR || c >= 32 || slots[c] >= 32 || pc + 1 >= p.code.len() {
-                return false
-            }
-            let ret = p.code[pc + 1]
-            if jolt.vm.bytecode.dec_op(ret) != jolt.vm.bytecode.OP_RETURN || jolt.vm.bytecode.dec_a(ret).to_u64() != a {
+            if depth != 0 || b >= 32 || slots[b] != VECTOR || c >= 32 || slots[c] >= 32 || !returned {
                 return false
             }
             plan.result = slots[c].to_u64()

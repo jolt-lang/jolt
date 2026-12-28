@@ -52,7 +52,7 @@ pub fn apply_unary(
     if !x.is_fixnum() { return .None }
     let r = jolt.vm.chunk_math.run(mut plan.math, x.as_fixnum(), 0)
     if r == jolt.vm.chunk_math.MISS { return .None }
-    if plan.lookup.is_nil() { return .Some(jolt.vm.value.JVal.fixnum(r)) }
+    if plan.lookup.is_nil() { return .Some(jolt.vm.chunk_math.scalar_result(plan.math, r)) }
     if r < 0 || r >= jolt.vm.ops.vec_count(heap, plan.lookup).to_i64() { return .None }
     jolt.vm.ops.vec_nth(heap, plan.lookup, r.to_u32()).ok()
 }
