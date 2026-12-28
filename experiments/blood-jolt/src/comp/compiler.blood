@@ -3265,6 +3265,46 @@ priv fn classify_list_head(
     }
 }
 
+// The edit pass supplies literal pairs of (Var id, expected function).
+// Lower those guards into ordinary live Var loads and identity checks.
+// Keep the host implementation for dynamic Vars and arbitrary expressions.
+priv fn emit_edit_root_guard(
+    vm: jolt.vm.eval.Vm, mut cs: CompState, args: [jolt.vm.value.JVal], dst: u16
+) -> bool {
+    if args.is_empty() || args.len() % 2 != 0 { return false }
+    let n = args.len() / 2
+    for i in 0..n {
+        let id = args[2 * i]
+        let root = args[2 * i + 1]
+        if !id.is_fixnum() || id.as_fixnum() < 0 { return false }
+        let vid = id.as_fixnum().to_u64()
+        if vid >= vm.env.vars.len() || vm.env.vars[vid].is_dynamic || vm.env.vars[vid].ever_bound
+            || vm.env.vars[vid].root.word != root.word { return false }
+        if !root.is_host_fn() {
+            if !root.is_obj() { return false }
+            let u = root.as_obj_id().to_u64()
+            if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive || !(vm.heap.objs[u].obj is .Closure { .. }) {
+                return false
+            }
+        }
+    }
+    let saved = saved_regs(cs)
+    let actual = alloc_reg(mut cs)
+    let expected = alloc_reg(mut cs)
+    let misses: Vec<u32> = []
+    for i in 0..n {
+        emit_abx_or_wide(mut cs, jolt.vm.bytecode.OP_GET_VAR, actual, args[2 * i].as_fixnum().to_u32())
+        emit_load_const(mut cs, expected, args[2 * i + 1])
+        emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_IDENTICAL, dst, actual, expected)
+        if i + 1 < n {
+            misses.push(emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, dst))
+        }
+    }
+    for miss in misses { patch_jump(mut cs, miss, cur_pc(cs)) }
+    reset_regs_to(mut cs, saved)
+    true
+}
+
 priv fn compile_list(
     mut vm: jolt.vm.eval.Vm,
     mut cs: CompState,
@@ -3412,6 +3452,7 @@ priv fn compile_list(
     // Direct compiler-emitted host calls for edit-chain fusion primitives (`jolt.comp/*`).
     if jolt.comp.form.symbol_parts(vm.heap, head) is .Some((.Some(hns), hname)) {
         if hns == "jolt.comp" {
+            if hname == "core-var-root-eq?" && emit_edit_root_guard(vm, mut cs, args, dst) { return .Ok(()) }
             let is_ec_host = match hname {
                 "assoc-multi" | "dissoc-multi" | "assoc-when" | "dissoc-when"
                 | "edit-chain-safe?" | "edit-slot-safe?" | "edit-key-safe?"
