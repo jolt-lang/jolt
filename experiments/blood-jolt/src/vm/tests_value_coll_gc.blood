@@ -2298,6 +2298,39 @@ test "jolt_vm_sparse_slab_reuse_after_compaction" {
     }
 }
 
+test "jolt_vm_slab_compaction_shared_offsets_then_packed_prefix" {
+    let heap = jolt.vm.heap.Heap.new()
+    let x = jolt.vm.value.JVal.fixnum(42)
+    let nil = jolt.vm.value.JVal.nil()
+    let v = jolt.vm.ops.vec_from_slice(mut heap, [x])
+    let m = jolt.vm.ops.map_from_pairs(mut heap, [(x, v)])
+    let meta = heap.empty_map_val
+    // with-meta shares the data range. Two live owners at offset zero
+    // must disqualify the in-place packed-prefix shortcut on the first GC.
+    let v2 = jolt.vm.ops.coll_with_meta(mut heap, v, meta).ok() ?? nil
+    let m2 = jolt.vm.ops.coll_with_meta(mut heap, m, meta).ok() ?? nil
+    for pass in 0..3 {
+        heap.gc_byte_threshold = if pass == 2 { 4096u64 } else { 1_048_576u64 }
+        for _ in 0..5000 {
+            let _ = jolt.vm.heap.alloc_jval_slice_1(mut heap, x)
+            let _ = jolt.vm.heap.alloc_pair_slice_1(mut heap, v, nil)
+        }
+        let gen = heap.pair_slab_ptr_gen
+        let cap = heap.pair_slab_cap
+        let _ = jolt.vm.gc.collect_with_roots(mut heap, [m, m2, v2])
+        assert heap.jval_slab.len() == 2
+        assert heap.pair_slab.len() == 4
+        assert heap.pair_slab_ptr_gen != gen
+        assert (heap.pair_slab_cap == cap) == (pass != 2)
+        assert jolt.vm.ops.coll_meta(heap, v2) == meta
+        assert jolt.vm.ops.coll_meta(heap, m2) == meta
+        assert jolt.vm.ops.vec_nth(heap, v, 0) == .Ok(x)
+        assert jolt.vm.ops.vec_nth(heap, v2, 0) == .Ok(x)
+        assert jolt.vm.ops.map_get(heap, m, x, nil) == v
+        assert jolt.vm.ops.map_get(heap, m2, x, nil) == v
+    }
+}
+
 test "jolt_vm_fixnum_key_matches_and_slab_cap_ptr_gen" {
     let heap = jolt.vm.heap.Heap.new()
     let f1 = jolt.vm.value.JVal.fixnum(1)
