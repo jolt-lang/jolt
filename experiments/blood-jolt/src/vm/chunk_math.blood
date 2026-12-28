@@ -81,6 +81,7 @@ priv fn host_op(hid: u32) -> Option<u8> {
 }
 
 // Slot tags above the register range cannot be arithmetic operands.
+const APPEND: u8 = 251
 const ACCUMULATOR: u8 = 252
 const CALLEE: u8 = 253
 const VECTOR: u8 = 254
@@ -117,8 +118,25 @@ priv fn prepare_expr(
     x: u8, y: u8, mut next: u8, mut lookup: jolt.vm.value.JVal, depth: u8, mut fuel: u8
 ) -> bool {
     if depth > 4 || (arity != 1 && arity != 2) { return false }
-    if f.is_host_fn() && arity == 2 {
-        let .Some(op) = host_op(f.as_host_fn_id()) else { return false }
+    if f.is_host_fn() {
+        let hid = f.as_host_fn_id()
+        if x == ACCUMULATOR {
+            if arity != 2 || hid != jolt.vm.eval.HFN_ST_CONJ || y >= 32 { return false }
+            plan.edit_index = APPEND
+            plan.result = y.to_u64()
+            return true
+        }
+        let op = if arity == 1 {
+            match hid {
+                jolt.vm.eval.HFN_CORE_INC => jolt.vm.bytecode.OP_INC
+                jolt.vm.eval.HFN_CORE_DEC => jolt.vm.bytecode.OP_DEC
+                jolt.vm.eval.HFN_CORE_BIT_NOT => jolt.vm.bytecode.OP_BIT_NOT
+                _ => return false
+            }
+        } else {
+            let .Some(op) = host_op(hid) else { return false }
+            op
+        }
         if next >= 32 { return false }
         plan.ops[plan.count] = jolt.vm.bytecode.enc_abc(op, next, x, y)
         plan.count += 1
@@ -161,10 +179,15 @@ priv fn prepare_expr(
             if slots[a] == CALLEE { callees[a] = callees[b] }
             continue
         }
+        // Runtime-built reducers encode tail calls as CALL followed by RETURN.
+        let tail = op == jolt.vm.bytecode.OP_TAIL_CALL || (op == jolt.vm.bytecode.OP_CALL
+            && pc + 1 < p.code.len() && jolt.vm.bytecode.dec_op(p.code[pc + 1]) == jolt.vm.bytecode.OP_RETURN
+            && jolt.vm.bytecode.dec_a(p.code[pc + 1]).to_u64() == a)
         // The accumulator cannot be returned, stored as a value, or
-        // handed to user code. Its only consuming operation is a final
-        // assoc whose result becomes the next iteration's accumulator.
-        if op == jolt.vm.bytecode.OP_TAIL_CALL && c == 3 && b + c < 32
+        // handed to opaque code. A final assoc or conj must supply the
+        // next accumulator. A tail call can forward it to another verified
+        // reducer, as in a composition of mapping transducers.
+        if tail && c == 3 && b + c < 32
             && slots[b] == CALLEE && slots[b + 1] == ACCUMULATOR && slots[b + 2] < 32 && slots[b + 3] < 32
             && callees[b].is_host_fn() && callees[b].as_host_fn_id() == jolt.vm.eval.HFN_ST_ASSOC {
             plan.edit_index = slots[b + 2]
@@ -172,11 +195,13 @@ priv fn prepare_expr(
             return true
         }
         if op == jolt.vm.bytecode.OP_CALL || op == jolt.vm.bytecode.OP_TAIL_CALL {
-            if (c != 1 && c != 2) || b + c >= 32 || slots[b] != CALLEE
-                || slots[b + 1] >= 32 || slots[b + c] >= 32 { return false }
+            if (c != 1 && c != 2) || b + c >= 32 || slots[b] != CALLEE || slots[b + c] >= 32 { return false }
+            if slots[b + 1] >= 32 && !(slots[b + 1] == ACCUMULATOR && tail) {
+                return false
+            }
             if !prepare_expr(mut plan, vm, callees[b], c.to_u16(), slots[b + 1], slots[b + c],
                 mut next, mut lookup, depth + 1, mut fuel) { return false }
-            if op == jolt.vm.bytecode.OP_TAIL_CALL { return true }
+            if tail { return true }
             slots[a] = plan.result.to_u8()
             continue
         }
@@ -266,7 +291,7 @@ pub fn try_edit(
     coll: jolt.vm.value.JVal, start: i64
 ) -> jolt.vm.value.JVal {
     let miss = jolt.vm.value.JVal.nil()
-    if !init.is_obj() || !coll.is_obj() || !f.is_obj() || start < 0 { return miss }
+    if !init.is_obj() || !coll.is_obj() || start < 0 { return miss }
     let u = init.as_obj_id().to_u64()
     let v = coll.as_obj_id().to_u64()
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive
@@ -293,7 +318,7 @@ pub fn try_edit(
     let fuel = 64u8
     let lookup = miss
     if !prepare_expr(mut plan, vm, f, 2, ACCUMULATOR, 1, mut next, mut lookup, 0, mut fuel)
-        || plan.edit_index >= 32 { return miss }
+        || plan.edit_index == UNSET { return miss }
     let .Ok(out) = jolt.vm.ops.vec_transient_checked(mut vm.heap, init) else { return miss }
     for i in 0..n {
         plan.regs[1] = if stride == 0 {
@@ -313,10 +338,14 @@ pub fn try_edit(
             if result == MISS { return miss }
             plan.regs[jolt.vm.bytecode.dec_a(word).to_u64()] = result
         }
-        let key = plan.regs[plan.edit_index.to_u64()]
         let val = jolt.vm.value.JVal.fixnum(plan.regs[plan.result])
-        if key < 0 || key > std.u32.MAX_U64.to_i64()
-            || jolt.vm.ops.tvec_assoc(mut vm.heap, out, key.to_u32(), val).is_err() { return miss }
+        if plan.edit_index == APPEND {
+            if jolt.vm.ops.tvec_conj(mut vm.heap, out, val).is_err() { return miss }
+        } else {
+            let key = plan.regs[plan.edit_index.to_u64()]
+            if key < 0 || key > std.u32.MAX_U64.to_i64()
+                || jolt.vm.ops.tvec_assoc(mut vm.heap, out, key.to_u32(), val).is_err() { return miss }
+        }
     }
     jolt.vm.ops.tvec_persistent(mut vm.heap, out).ok() ?? miss
 }

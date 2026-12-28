@@ -3573,6 +3573,34 @@ test "jolt_rt_core_lazy_chunk_primitive_boundaries_and_fallback" {
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
 
+test "jolt_rt_core_vector_fold_pure_appends_and_escape" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (do
+      (defn mapped [x] (mod (+ (* x 7) 3) 997))
+      (def xf (comp (map mapped) (map inc)))
+      (def append-step (xf conj))
+      (def inputs (range -20 600))
+      (let [many (into [99] xf inputs)
+            mixed (reduce conj [] [1 2 3 4 :k 6 7 8 9 10])
+            seen (atom nil)
+            rebound (with-redefs [conj (fn ([m] m)
+                                          ([m v] (when (= v 4) (reset! seen m))
+                                                 (assoc m (count m) v)))]
+                      (into [] (map inc) (range 12)))]
+        (and (= 621 (count many)) (= 305877 (reduce + 0 many))
+             (= 99 (first many)) (= 209 (last many))
+             (= mixed [1 2 3 4 :k 6 7 8 9 10])
+             (= rebound (vec (range 1 13))) (= @seen [1 2 3]))))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+    let rf = var_val(vm, "user", "append-step")
+    let input = var_val(vm, "user", "inputs")
+    let out = jolt.vm.chunk_math.try_edit(mut vm, rf, vm.heap.empty_vec_val, input, 0)
+    assert out.is_obj() && jolt.vm.ops.vec_count(vm.heap, out) == 620
+    assert jolt.vm.ops.vec_nth(vm.heap, out, 619).ok() == .Some(fx(209))
+}
+
 test "jolt_rt_core_vector_edit_fold_persistence_and_fallback" {
     let (vm, rt) = boot_vm()
     let rm = jolt.vm.heap.root_mark(vm.heap)
