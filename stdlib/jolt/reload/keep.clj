@@ -168,10 +168,17 @@
 (defn patch-file [^String content patch-fn]
   (let [rdr     (util/string-reader content)
         starts  (line-starts content)
+        ;; a token ends by reading the character after it and pushing it back: a
+        ;; line break leaves column 0 of the next line, and the end of input the
+        ;; first of a line there is not
         mark    (fn []
-                  (min (count content)
-                    (+ (nth starts (dec (.getLineNumber rdr)))
-                      (dec (.getColumnNumber rdr)))))
+                  (let [i (min (count content)
+                            (+ (nth starts (dec (.getLineNumber rdr)) (count content))
+                              (dec (.getColumnNumber rdr))))]
+                    (if (and (< 0 i (count content))
+                          (= \return (.charAt content (dec i))) (= \newline (.charAt content i)))
+                      (dec i)
+                      i)))
         patched (StringBuilder.)
         *from   (volatile! 0)]
     (loop []
