@@ -9263,9 +9263,9 @@ test "jolt_jit_wave4a_atom_fast_leaves_and_slab_conj" {
             assert res.is_ok()
             // 1 + 25 + 1 + 40 + 0 - 1 + 33 + 34 = 133
             assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 133i64
-            // 3 atom misses + 1 empty make-vec + 35 conj = 39 yields
+            // 3 atom misses + 1 empty make-vec + 33 conj after the first two staged appends.
             // (OP_DEREF x2 and BOTH OP_NTH v[33] & v[34] hit direct jval_slab mirror with ZERO yields!)
-            assert yields == 39u64
+            assert yields == 37u64
         }
     }
 }
@@ -9509,6 +9509,42 @@ test "jolt_jit_sparkplug_metadata_projection_guards_calls_and_escaping_values" {
                 }
                 assert steps == 3
                 if mode == 0 { assert yields == 1 }
+            }
+        }
+    }
+}
+
+test "jolt_jit_small_vector_conj_preserves_prefix_and_metadata" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for tagged in [false, true] {
+                let vm = jolt.vm.eval.Vm.new()
+                let meta = if tagged { vm.heap.empty_map_val } else { jolt.vm.value.JVal.nil() }
+                let empty = jolt.vm.ops.vec_from_slice_with_meta(mut vm.heap, [], meta)
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("small-conj", "test", 4)
+                pb.add_arity(1, false)
+                pb.emit_load_fixnum(3, 31)
+                pb.emit_abc(jolt.vm.bytecode.OP_CONJ, 1, 0, 3)
+                pb.emit_load_fixnum(2, 42)
+                pb.emit_abc(jolt.vm.bytecode.OP_CONJ, 2, 1, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 0, 1, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [empty], 1000, 1)
+                let .Ok(out) = res else { assert false; return }
+                assert yields == (if tagged { 2u64 } else { 0u64 })
+                let .Ok(prefix) = jolt.vm.ops.vec_nth(vm.heap, out, 0) else { assert false; return }
+                let .Ok(pair) = jolt.vm.ops.vec_nth(vm.heap, out, 1) else { assert false; return }
+                assert jolt.vm.ops.vec_count(vm.heap, empty) == 0
+                assert jolt.vm.ops.vec_count(vm.heap, prefix) == 1
+                assert jolt.vm.ops.vec_count(vm.heap, pair) == 2
+                assert jolt.vm.ops.vec_nth(vm.heap, prefix, 0).ok() == .Some(jolt.vm.value.JVal.fixnum(31))
+                assert jolt.vm.ops.vec_nth(vm.heap, pair, 0).ok() == .Some(jolt.vm.value.JVal.fixnum(31))
+                assert jolt.vm.ops.vec_nth(vm.heap, pair, 1).ok() == .Some(jolt.vm.value.JVal.fixnum(42))
+                assert jolt.vm.ops.coll_meta(vm.heap, prefix) == meta
+                assert jolt.vm.ops.coll_meta(vm.heap, pair) == meta
             }
         }
     }
@@ -9934,9 +9970,9 @@ test "jolt_jit_direct_slab_nth_and_array_map_get_across_growth_and_gc" {
             // Direct slab reads never touch map_pool or vec_tail_cache!
             assert engine.map_pool_len == 0u64
             assert engine.vec_tail_cache_len == 0u64
-            // Exact yield count: 31000 OP_MAKE_MAP + 5200 OP_MAKE_VEC + 1 empty OP_MAKE_VEC + 40 OP_CONJ = 36241 yields.
+            // 31000 OP_MAKE_MAP + 5200 OP_MAKE_VEC + 1 empty OP_MAKE_VEC + 38 non-staged OP_CONJ.
             // ZERO yields from 62,000 OP_GETs and 10,401 OP_NTHs!
-            assert engine.sparkplug_helper_yields == 36241u64
+            assert engine.sparkplug_helper_yields == 36239u64
         }
     }
 }
