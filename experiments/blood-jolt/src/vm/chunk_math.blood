@@ -90,12 +90,28 @@ pub fn prepare_mapping(
     mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, arity: u16,
     mut lookup: jolt.vm.value.JVal
 ) -> bool {
-    if arity != 1 && arity != 2 { return false }
+    plan.count = 0
+    lookup = jolt.vm.value.JVal.nil()
+    let next = 2u8
+    let fuel = 64u8
+    prepare_expr(mut plan, vm, f, arity, 0, 1, mut next, mut lookup, 0, mut fuel)
+}
+
+// Inline small integer helpers into the same renumbered program. A call
+// must have a known callee and numeric arguments. Budget both recursion
+// and the total work (including calls which simply forward an argument).
+priv fn prepare_expr(
+    mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, arity: u16,
+    x: u8, y: u8, mut next: u8, mut lookup: jolt.vm.value.JVal, depth: u8, mut fuel: u8
+) -> bool {
+    if depth > 4 || (arity != 1 && arity != 2) { return false }
     if f.is_host_fn() && arity == 2 {
         let .Some(op) = host_op(f.as_host_fn_id()) else { return false }
-        plan.ops[0] = jolt.vm.bytecode.enc_abc(op, 2, 0, 1)
-        plan.count = 1
-        plan.result = 2
+        if next >= 32 { return false }
+        plan.ops[plan.count] = jolt.vm.bytecode.enc_abc(op, next, x, y)
+        plan.count += 1
+        plan.result = next.to_u64()
+        next += 1
         return true
     }
     if !f.is_obj() { return false }
@@ -104,18 +120,19 @@ pub fn prepare_mapping(
     let .Closure { proto_id, upvalues, .. } = vm.heap.objs[u].obj else { return false }
     if proto_id.to_u64() >= vm.protos.len() { return false }
     let p = vm.protos[proto_id.to_u64()]
-    if p.arities.len() != 1 || p.arities[0].param_count != arity || p.arities[0].is_variadic
-        || !p.handlers.is_empty() || p.code.len() > 30 || p.max_regs > 32 { return false }
+    let .Some(ai) = jolt.vm.eval.select_arity(p, arity) else { return false }
+    if p.arities[ai].is_variadic || !p.handlers.is_empty() || p.max_regs > 32 { return false }
 
-    // Two argument slots, then at most one new slot per instruction.
-    // 254 is an immutable vector and 255 an uninitialized register.
-    // Neither may be used as an arithmetic operand or result.
+    // 253 is a known callee, 254 a vector and 255 an uninitialized
+    // register. None may be used as an arithmetic operand or result.
+    let callees = [jolt.vm.value.JVal.nil(); 32]
     let vector = jolt.vm.value.JVal.nil()
     let slots: [u8; 32] = [255; 32]
-    slots[0] = 0
-    if arity == 2 { slots[1] = 1 }
-    let next = 2u8
-    for pc in p.arities[0].entry_pc.to_u64()..p.code.len() {
+    slots[0] = x
+    if arity == 2 { slots[1] = y }
+    for pc in p.arities[ai].entry_pc.to_u64()..p.code.len() {
+        if fuel == 0 { return false }
+        fuel -= 1
         let w = p.code[pc]
         let op = jolt.vm.bytecode.dec_op(w)
         let a = jolt.vm.bytecode.dec_a(w).to_u64()
@@ -131,10 +148,20 @@ pub fn prepare_mapping(
         if op == jolt.vm.bytecode.OP_MOVE {
             if b >= 32 || slots[b] == 255 { return false }
             slots[a] = slots[b]
+            if slots[a] == 253 { callees[a] = callees[b] }
+            continue
+        }
+        if op == jolt.vm.bytecode.OP_CALL || op == jolt.vm.bytecode.OP_TAIL_CALL {
+            if (c != 1 && c != 2) || b + c >= 32 || slots[b] != 253
+                || slots[b + 1] >= 32 || slots[b + c] >= 32 { return false }
+            if !prepare_expr(mut plan, vm, callees[b], c.to_u16(), slots[b + 1], slots[b + c],
+                mut next, mut lookup, depth + 1, mut fuel) { return false }
+            if op == jolt.vm.bytecode.OP_TAIL_CALL { return true }
+            slots[a] = plan.result.to_u8()
             continue
         }
         if op == jolt.vm.bytecode.OP_NTH {
-            if b >= 32 || slots[b] != 254 || c >= 32 || slots[c] >= 32 || pc + 1 >= p.code.len() {
+            if depth != 0 || b >= 32 || slots[b] != 254 || c >= 32 || slots[c] >= 32 || pc + 1 >= p.code.len() {
                 return false
             }
             let ret = p.code[pc + 1]
@@ -145,6 +172,7 @@ pub fn prepare_mapping(
             lookup = vector
             return true
         }
+        if next >= 32 { return false }
         let value = match op {
             jolt.vm.bytecode.OP_LOAD_FIXNUM => jolt.vm.value.JVal.fixnum(jolt.vm.bytecode.dec_sbx(w).to_i64())
             jolt.vm.bytecode.OP_LOAD_CONST => {
@@ -184,6 +212,12 @@ pub fn prepare_mapping(
             }
         }
         if !value.is_fixnum() {
+            let id = if value.is_obj() { value.as_obj_id().to_u64() } else { vm.heap.objs.len() }
+            if value.is_host_fn() || (id < vm.heap.objs.len() && vm.heap.objs[id].alive && vm.heap.objs[id].obj is .Closure { .. }) {
+                slots[a] = 253
+                callees[a] = value
+                continue
+            }
             if !vector.is_nil() || !jolt.vm.ops.is_vector_or_subvec(vm.heap, value) { return false }
             vector = value
             slots[a] = 254

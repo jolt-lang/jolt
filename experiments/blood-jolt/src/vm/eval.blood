@@ -2317,7 +2317,7 @@ priv fn complete_frame_value_landing(
     .Continue
 }
 
-priv fn select_arity(proto: jolt.vm.bytecode.FnProto, argc: u16) -> Option<u64> {
+pub fn select_arity(proto: jolt.vm.bytecode.FnProto, argc: u16) -> Option<u64> {
     let exact: Option<u64> = .None
     let variadic: Option<u64> = .None
     for i in 0..proto.arities.len() {

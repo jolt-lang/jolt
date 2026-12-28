@@ -3537,6 +3537,32 @@ test "jolt_rt_core_lazy_chunk_primitive_boundaries_and_fallback" {
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
 
+test "jolt_rt_core_lazy_chunk_integer_helpers" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+    let src = """
+    (do
+      (defn count-step ([x] (inc x)) ([x y] (+ x y)))
+      (defn pair [x] (count-step (count-step x) (count-step x 3)))
+      (defn recursive [x] (recursive x))
+      (let [calls (atom [])
+            data (map pair (range 70))]
+        [(first data)
+         (with-redefs [count-step (fn [& xs] (swap! calls conj xs) (apply + xs))]
+           (first (chunk-rest (seq data))))
+         (count @calls)
+         (last data)]))
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [res]), "[4 67 96 142]")
+    let plan = jolt.vm.chunk_math.Program.new()
+    assert jolt.vm.chunk_math.prepare(mut plan, vm, var_val(vm, "user", "pair"), 1)
+    assert jolt.vm.chunk_math.run(mut plan, 6, 0) == 16
+    let rec = jolt.vm.chunk_math.Program.new()
+    assert !jolt.vm.chunk_math.prepare(mut rec, vm, var_val(vm, "user", "recursive"), 1)
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
 test "jolt_rt_core_lazy_chunk_arithmetic_fallback_and_var_reads" {
     let (vm, rt) = boot_vm()
     let rm = jolt.vm.heap.root_mark(vm.heap)
