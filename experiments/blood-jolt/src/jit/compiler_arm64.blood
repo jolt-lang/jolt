@@ -1317,6 +1317,7 @@ pub const SP_INTR_FIRST: u64 = 2u64
 pub const SP_INTR_REST: u64 = 3u64
 pub const SP_INTR_NEXT: u64 = 4u64
 pub const SP_INTR_DEREF: u64 = 5
+pub const SP_INTR_ATOM_ALLOC: u64 = 6
 
 pub const SP_GV_FLAG_VALID: u64 = 1u64
 
@@ -3242,6 +3243,10 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_pw)
     a.ubfx(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, SP_PT_FLAG_INTRINSIC_SHIFT, 4)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X9, check_pw)
+    // Allocation still crosses the VM boundary. Let the leaf helper
+    // complete the forwarding call in the caller's frame.
+    a.cmp_imm(jolt.jit.arm64_asm.X9, SP_INTR_ATOM_ALLOC.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
     let try_seq = a.new_label()
     a.cmp_imm(jolt.jit.arm64_asm.X9, SP_INTR_DEREF.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, try_seq)

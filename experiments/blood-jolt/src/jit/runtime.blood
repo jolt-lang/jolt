@@ -6034,6 +6034,13 @@ priv fn proto_intrinsic_tag(engine: JitEngine, proto: jolt.vm.bytecode.FnProto) 
         {
             return jolt.jit.compiler_arm64.SP_INTR_DEREF
         }
+        if pc + 2 < proto.code.len()
+            && proto.code[pc] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2, 0, 0)
+            && proto.code[pc + 1] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1, jolt.vm.eval.HFN_RT_ATOM_ALLOC.to_u8(), 1)
+            && proto.code[pc + 2] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+        {
+            return jolt.jit.compiler_arm64.SP_INTR_ATOM_ALLOC
+        }
     }
     if pid == jolt.vm.value.NO_ID {
         return 0u64
@@ -8476,6 +8483,28 @@ priv fn fast_sp_vecseq_advance(
     sync
 }
 
+priv fn sp_alloc_atom(
+    mut engine: JitEngine, mut vm: jolt.vm.eval.Vm, dst: u64,
+    init_v: jolt.vm.value.JVal, meta: jolt.vm.value.JVal, validator: jolt.vm.value.JVal
+) -> u8 {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Atom { val: init_v, meta, validator, watches: nil_v })
+    engine.burst_regs[dst] = jolt.vm.value.JVal.obj_id(oid).word
+    let ou = oid.to_u64()
+    if ou < engine.obj_fast_len {
+        let moff = ou * OF_WORDS
+        engine.obj_fast[moff + OF_META] = sp_atom_meta(validator, nil_v)
+        engine.obj_fast[moff + OF_WORD1] = init_v.word
+        return 1u8
+    }
+    jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+    2u8
+}
+
+// Add this flag to the usual leaf result when the helper also completes a
+// three-instruction forwarding body (move argument, allocate, return).
+const SP_LEAF_FORWARDER: u8 = 4
+
 /// Ultra-fast inline leaf helper path for hot single-op yields (zero `Vec<JVal>`, direct `ObjFastTable` writes).
 /// Returns: `0u8` = unhandled (no state mutated), `1u8` = completed with mirrors up-to-date, `2u8` = completed needs drain.
 @overflow(wrap)
@@ -8573,6 +8602,20 @@ priv fn fast_sparkplug_leaf_helper(
             let cou = callee.as_obj_id().to_u64()
             if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
                 match vm.heap.objs[cou].obj {
+                    .Closure { proto_id, .. } if op_c == 1 && proto_id.to_u64() < engine.proto_tbl_len => {
+                        let off = proto_id.to_u64() * PT_WORDS
+                        let flags = engine.proto_tbl[off + PT_FLAGS]
+                        let tag = (flags >> jolt.jit.compiler_arm64.SP_PT_FLAG_INTRINSIC_SHIFT.to_u64()) & 15
+                        if tag != jolt.jit.compiler_arm64.SP_INTR_ATOM_ALLOC
+                            || (flags & jolt.jit.compiler_arm64.SP_PT_FLAG_VALID) == 0
+                            || engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING].to_i64() < 4
+                        { return 0u8 }
+                        let init_v = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
+                        let nil_v = jolt.vm.value.JVal.nil()
+                        let deltas = engine.proto_tbl[off + PT_DELTAS]
+                        engine.proto_tbl[off + PT_DELTAS] = (deltas & 0xFFFF_FFFF_0000_0000u64) | (deltas.to_u32() + 1u32).to_u64()
+                        return SP_LEAF_FORWARDER | sp_alloc_atom(mut engine, mut vm, cur_local_base + op_a, init_v, nil_v, nil_v)
+                    }
                     .ArrayMap { .. } | .HashMap { .. } | .HashSet { .. } | .SortedMap { .. } | .SortedSet { .. } => {
                         if jolt.vm.ops.is_custom_sorted(vm.heap, callee) {
                             return 0u8
@@ -8771,27 +8814,13 @@ priv fn fast_sparkplug_leaf_helper(
             return 0u8
         }
                 jolt.vm.eval.HFN_RT_ATOM_ALLOC => {
-            let nil_v = jolt.vm.value.JVal.nil()
-            let init_v = if op_c == 0u64 { nil_v } else { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] } }
-            let meta = if op_c >= 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] } } else { nil_v }
-            let validator = if op_c >= 3u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 3u64] } } else { nil_v }
-            let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Atom {
-                val: init_v
-                meta
-                validator
-                watches: nil_v
-            })
-            engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-            let ou = oid.to_u64()
-            if ou < of_len {
-                let moff = ou * OF_WORDS
-                engine.obj_fast[moff + OF_META] = sp_atom_meta(validator, nil_v)
-                engine.obj_fast[moff + OF_WORD1] = init_v.word
-                return 1u8
-            }
-            jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-            return 2u8
-        }
+                    let base = cur_local_base + op_a
+                    let nil_v = jolt.vm.value.JVal.nil()
+                    let init_v = if op_c == 0 { nil_v } else { jolt.vm.value.JVal { word: engine.burst_regs[base + 1] } }
+                    let meta = if op_c >= 2 { jolt.vm.value.JVal { word: engine.burst_regs[base + 2] } } else { nil_v }
+                    let validator = if op_c >= 3 { jolt.vm.value.JVal { word: engine.burst_regs[base + 3] } } else { nil_v }
+                    return sp_alloc_atom(mut engine, mut vm, base, init_v, meta, validator)
+                }
                 jolt.vm.eval.HFN_ST_REDUCED => {
             if op_c != 1u64 { return 0u8 }
             let inner = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
@@ -12518,14 +12547,15 @@ priv fn sparkplug_run_seeded_burst(
             let cur_fp_idx = (cur_fp - frame_base_ptr) >> 3u64
             let fast_rc = fast_sparkplug_leaf_helper(mut engine, mut vm, slot, cur_local_base, cur_fp_idx, h_op, h_arg)
             if fast_rc != 0u8 {
-                if fast_rc == 2u8 {
+                if (fast_rc & 2u8) != 0 {
                     drain_dirty_mirrors_in_burst(mut engine, mut vm)
                     if !engine.ctx_sparkplug_static_ready {
                         sync_sparkplug_ctx_static(mut engine, vm)
                     }
                 }
-                let next_rem = if rem_steps > 0u64 { rem_steps - 1u64 } else { 0u64 }
-                let used_now = steps_used + 1u64
+                let cost = if (fast_rc & SP_LEAF_FORWARDER) != 0 { 4u64 } else { 1u64 }
+                let next_rem = if rem_steps > cost { rem_steps - cost } else { 0u64 }
+                let used_now = steps_used + cost
                 let need_gc = vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested)
                 if need_gc || next_rem == 0u64 {
                     if !need_gc && next_rem == 0u64 {

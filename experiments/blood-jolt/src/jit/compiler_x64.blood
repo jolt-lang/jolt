@@ -3453,6 +3453,8 @@ pub fn compile_sparkplug_x64_full(
                     a.load_r_mem(jolt.jit.x64_asm.R11, jolt.jit.x64_asm.RCX, 32)
                     a.shl_ri(jolt.jit.x64_asm.R11, 56)
                     a.shr_ri(jolt.jit.x64_asm.R11, 60)
+                    a.cmp_ri32(jolt.jit.x64_asm.R11, jolt.jit.compiler_arm64.SP_INTR_ATOM_ALLOC.to_i32())
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, slow_lbl)
                     a.cmp_ri32(jolt.jit.x64_asm.R11, jolt.jit.compiler_arm64.SP_INTR_DEREF.to_i32())
                     let _ = a.jcc(jolt.jit.x64_asm.CC_NE, normal_call)
                     a.cmp_ri32(SP_X64_STEPS, (exit_len + 2).to_i32())
