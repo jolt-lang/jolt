@@ -592,7 +592,21 @@ pub fn sweep_heap_with_dead(
 ) -> GcStats {
     let has_jvm_ids = !heap.jvm_val_ids.is_empty()
     let freed_objs: u64 = 0
-    let w = heap.obj_alive_bits.len()
+    let dead_obj_est: u64 = 0u64
+    let obj_words = heap.obj_alive_bits.len()
+    let obj_marked_words = heap.obj_marked_bits.len()
+    for ew in 0..obj_words {
+        let aw = heap.obj_alive_bits[ew]
+        let mw = if ew < obj_marked_words { heap.obj_marked_bits[ew] } else { 0u64 }
+        let d = aw & (mw ^ std.u64.MAX)
+        if d != 0u64 {
+            dead_obj_est += std.u64.popcount(d)
+        }
+    }
+    if dead_obj_est > 0u64 {
+        heap.free_objs.reserve(dead_obj_est)
+    }
+    let w = obj_words
     while w > 0u64 {
         w -= 1u64
         let alive_w = heap.obj_alive_bits[w]
@@ -637,27 +651,37 @@ pub fn sweep_heap_with_dead(
                     }
                     heap.objs[i].alive = false
                     heap.objs[i].gen = old_gen + 1u32
-                    let dead_obj = std.mem.replace(mut heap.objs[i].obj, .Free)
-                    match move dead_obj {
-                        .Vector { tail, .. } => {
-                            if !tail.is_empty() && tail.len() <= 32u64 && heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+                    let jval_room = heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS
+                    let pair_room = heap.free_pair_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS
+                    let can_recycle = if jval_room || pair_room {
+                        match heap.objs[i].obj {
+                            .Vector { tail, .. } => jval_room && !tail.is_empty() && tail.len() <= 32u64
+                            .Closure { upvalues, .. } => jval_room && !upvalues.is_empty() && upvalues.len() <= 16u64
+                            .ArrayMap { entries, .. } => pair_room && !entries.is_empty() && entries.len() <= 16u64
+                            _ => false
+                        }
+                    } else {
+                        false
+                    }
+                    if can_recycle {
+                        let dead_obj = std.mem.replace(mut heap.objs[i].obj, .Free)
+                        match move dead_obj {
+                            .Vector { tail, .. } => {
                                 tail.clear()
                                 heap.free_jval_vecs.push(move tail)
                             }
-                        }
-                        .Closure { upvalues, .. } => {
-                            if !upvalues.is_empty() && upvalues.len() <= 16u64 && heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+                            .Closure { upvalues, .. } => {
                                 upvalues.clear()
                                 heap.free_jval_vecs.push(move upvalues)
                             }
-                        }
-                        .ArrayMap { entries, .. } => {
-                            if !entries.is_empty() && entries.len() <= 16u64 && heap.free_pair_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+                            .ArrayMap { entries, .. } => {
                                 entries.clear()
                                 heap.free_pair_vecs.push(move entries)
                             }
+                            _ => ()
                         }
-                        _ => ()
+                    } else {
+                        heap.objs[i].obj = .Free
                     }
                     heap.free_objs.push(i.to_u32())
                     heap.live_objs -= 1
@@ -726,15 +750,25 @@ pub fn sweep_heap_with_dead(
                     heap.vec_nodes[i].alive = false
                     heap.vec_nodes[i].gen += 1u32
                     heap.vec_nodes[i].edit_id = 0
-                    let dead_kind = std.mem.replace(mut heap.vec_nodes[i].kind, .Free)
-                    match move dead_kind {
-                        .Leaf { items } => {
-                            if !items.is_empty() && items.len() <= 32u64 && heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+                    let can_recycle_leaf = if heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+                        match heap.vec_nodes[i].kind {
+                            .Leaf { items } => !items.is_empty() && items.len() <= 32u64
+                            _ => false
+                        }
+                    } else {
+                        false
+                    }
+                    if can_recycle_leaf {
+                        let dead_kind = std.mem.replace(mut heap.vec_nodes[i].kind, .Free)
+                        match move dead_kind {
+                            .Leaf { items } => {
                                 items.clear()
                                 heap.free_jval_vecs.push(move items)
                             }
+                            _ => ()
                         }
-                        _ => ()
+                    } else {
+                        heap.vec_nodes[i].kind = .Free
                     }
                     heap.free_vec_nodes.push(i.to_u32())
                     heap.live_vec_nodes -= 1
@@ -768,15 +802,25 @@ pub fn sweep_heap_with_dead(
                     heap.hamt_nodes[i].alive = false
                     heap.hamt_nodes[i].gen += 1u32
                     heap.hamt_nodes[i].edit_id = 0
-                    let dead_kind = std.mem.replace(mut heap.hamt_nodes[i].kind, .Free)
-                    match move dead_kind {
-                        .Bitmap { entries, .. } => {
-                            if !entries.is_empty() && entries.len() <= 32u64 && heap.free_hamt_entry_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+                    let can_recycle_hamt = if heap.free_hamt_entry_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+                        match heap.hamt_nodes[i].kind {
+                            .Bitmap { entries, .. } => !entries.is_empty() && entries.len() <= 32u64
+                            _ => false
+                        }
+                    } else {
+                        false
+                    }
+                    if can_recycle_hamt {
+                        let dead_kind = std.mem.replace(mut heap.hamt_nodes[i].kind, .Free)
+                        match move dead_kind {
+                            .Bitmap { entries, .. } => {
                                 entries.clear()
                                 heap.free_hamt_entry_vecs.push(move entries)
                             }
+                            _ => ()
                         }
-                        _ => ()
+                    } else {
+                        heap.hamt_nodes[i].kind = .Free
                     }
                     heap.free_hamt_nodes.push(i.to_u32())
                     heap.live_hamt_nodes -= 1

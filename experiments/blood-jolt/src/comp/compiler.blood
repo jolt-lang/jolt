@@ -3602,6 +3602,41 @@ priv fn try_compile_core_intrinsic(
             return .Ok(true)
         }
     }
+    if args.len() >= 3 {
+        let fold_op: Option<u8> = match name {
+            "+" => .Some(jolt.vm.bytecode.OP_ADD)
+            "-" => .Some(jolt.vm.bytecode.OP_SUB)
+            "*" => .Some(jolt.vm.bytecode.OP_MUL)
+            "+'" => .Some(jolt.vm.bytecode.OP_ADD_PROMOTE)
+            "-'" => .Some(jolt.vm.bytecode.OP_SUB_PROMOTE)
+            "*'" => .Some(jolt.vm.bytecode.OP_MUL_PROMOTE)
+            "unchecked-add" => .Some(jolt.vm.bytecode.OP_UNCHECKED_ADD)
+            "unchecked-subtract" => .Some(jolt.vm.bytecode.OP_UNCHECKED_SUB)
+            "unchecked-multiply" => .Some(jolt.vm.bytecode.OP_UNCHECKED_MUL)
+            "bit-and" => .Some(jolt.vm.bytecode.OP_BIT_AND)
+            "bit-or" => .Some(jolt.vm.bytecode.OP_BIT_OR)
+            "bit-xor" => .Some(jolt.vm.bytecode.OP_BIT_XOR)
+            _ => .None
+        }
+        if fold_op is .Some(op) {
+            let saved = saved_regs(cs)
+            let n = args.len()
+            let arg_regs: Vec<u16> = Vec.with_capacity(n)
+            for i in 0..n {
+                let ar = alloc_reg(mut cs)
+                compile_expr(mut vm, mut cs, host_dispatch, args[i], ar, false, false)?
+                arg_regs.push(ar)
+            }
+            let acc_r = arg_regs[0]
+            let last_idx = n - 1
+            for i in 1..last_idx {
+                emit_abc_or_wide(mut cs, op, acc_r, acc_r, arg_regs[i])
+            }
+            emit_abc_or_wide(mut cs, op, dst, acc_r, arg_regs[last_idx])
+            reset_regs_to(mut cs, saved)
+            return .Ok(true)
+        }
+    }
     if name == "nth" && args.len() == 3 {
         let saved = saved_regs(cs)
         let coll_r = alloc_reg(mut cs)

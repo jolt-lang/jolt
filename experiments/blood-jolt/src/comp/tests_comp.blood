@@ -1768,3 +1768,100 @@ test "jolt_comp_2arg_keyword_call_and_fixed_arity_multimethods" {
         "[(assoc {:a 1} :b 2 :c 3 :d 4) (dissoc {:a 1 :b 2 :c 3 :d 4} :b :d) (conj [1 2] 3 4 5)]")
         == "[{:a 1, :b 2, :c 3, :d 4} {:a 1, :c 3} [1 2 3 4 5]]"
 }
+
+test "jolt_comp_multi_arg_arith_and_bitwise_intrinsics" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+    // 1. 3..6 arg +, -, *, +', -', *', unchecked-*, bit-and, bit-or, bit-xor + left-associativity
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(+ 1 2 3) (+ 1 2 3 4) (+ 1 2 3 4 5) (+ 1 2 3 4 5 6)]")
+        == "[6 10 15 21]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(- 10 3 2) (- 100 10 20 30) (- 100 10 20 30 5) (- 100 10 20 30 5 4)]")
+        == "[5 40 35 31]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(* 2 3 4) (* 2 3 4 5) (* 2 3 4 5 6) (* 1 2 3 4 5 6)]")
+        == "[24 120 720 720]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(+' 1 2 3) (+' 1 2 3 4 5 6) (-' 10 3 2) (-' 100 10 20 30 5) (*' 2 3 4) (*' 1 2 3 4 5 6)]")
+        == "[6 21 5 35 24 720]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(unchecked-add 1 2 3 4 5) (unchecked-subtract 10 3 2) (unchecked-subtract 50 10 5 3 2) (unchecked-multiply 2 3 4 5)]")
+        == "[15 5 30 120]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(bit-and 255 127 63) (bit-and 255 127 63 31 15 7) (bit-or 1 2 4) (bit-or 1 2 4 8 16 32) (bit-xor 15 5 3) (bit-xor 1 2 4 8 16 31)]")
+        == "[63 7 7 63 9 0]"
+
+    // 2. Left-to-right side-effect evaluation order (all args evaluated before folding)
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [log (atom []) r (+ (do (swap! log conj :a) 1) (do (swap! log conj :b) 2) (do (swap! log conj :c) 3) (do (swap! log conj :d) 4) (do (swap! log conj :e) 5))] [r @log])")
+        == "[15 [:a :b :c :d :e]]"
+    // Arg 3 side effect must execute BEFORE (+ Long/MAX_VALUE 1 ...) overflows!
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [log (atom []) err (try (+ 9223372036854775807 (do (swap! log conj :b) 1) (do (swap! log conj :c) 2)) (catch ArithmeticException e :ovf))] [err @log])")
+        == "[:ovf [:b :c]]"
+
+    // 3. Overflow throwing (+, -, *) vs promoting (+', -', *') vs wrapping (unchecked-*)
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(try (+ 9223372036854775807 1 2) (catch ArithmeticException _ :add-ovf)) (try (- -9223372036854775808 1 2) (catch ArithmeticException _ :sub-ovf)) (try (* 1000000000 1000000000 1000000000) (catch ArithmeticException _ :mul-ovf))]")
+        == "[:add-ovf :sub-ovf :mul-ovf]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(+' 9223372036854775807 1 2 3) (-' -9223372036854775808 1 2 3) (*' 1000000 1000000 1000000 10)]")
+        == "[9223372036854775813N -9223372036854775814N 10000000000000000000N]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(unchecked-add 9223372036854775807 1 1) (unchecked-subtract -9223372036854775808 1 1) (unchecked-multiply 4294967296 4294967296 3)]")
+        == "[-9223372036854775807 9223372036854775806 0]"
+
+    // 4. Mixed long / double / bigint
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(+ 1 2.5 3 4N) (+ 1 2 3N 4) (- 10.5 2 3 0.5) (* 2 3 0.5 4N) (+' 1 2 3N 4.0)]")
+        == "[10.5 10N 5.0 12.0 10.0]"
+
+    // 5. Shadowing guards preserved (local binding & qualified clojure.core/+)
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [+ (fn [& xs] [:shadowed (count xs)])] [(+ 1 2 3 4 5) (clojure.core/+ 1 2 3 4 5)])")
+        == "[[:shadowed 5] 15]"
+
+    // 6. First-class / variadic builtin calls with >= 5 args (exercises try_call_pure_builtin)
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [f + g - h * fp +' sp -' mp *' ba bit-and bo bit-or bx bit-xor] [(f 1 2 3 4 5 6) (g 100 10 20 30 5 1) (h 1 2 3 4 5) (fp 9223372036854775807 1 2 3 4) (sp -9223372036854775808 1 2 3 4) (mp 1000000 1000000 1000000 5 2) (ba 255 127 63 31 15) (bo 1 2 4 8 16) (bx 1 2 4 8 15)])")
+        == "[21 34 120 9223372036854775817N -9223372036854775818N 10000000000000000000N 15 31 0]"
+
+    // 7. Confirm bytecode for 5-arg `+` emits 4 inline OP_ADD ops and ZERO OP_CALL / OP_CALL_HOST
+    let rctx = jolt.comp.form.ReadContext.with_ns("user")
+    let fn_src = "(fn [acc kw-map] (+ acc (:a kw-map) (:h kw-map) (:p kw-map) (:z kw-map 0)))"
+    let fn_form = match jolt.comp.form.read_one_form(mut vm.heap, mut rctx, fn_src) {
+        .Ok(.Some(f)) => f
+        _ => { assert false; jolt.vm.value.JVal.nil() }
+    }
+    let protos_before = vm.protos.len()
+    let outer_pid = jolt.comp.compiler.compile_form_to_proto(mut vm, "user", fn_form, "five_arg_add_outer").ok() ?? 0u32
+    assert outer_pid.to_u64() >= protos_before
+    // Inner fn proto is created before the outer wrapper proto
+    let inner_pid = protos_before
+    assert inner_pid < outer_pid.to_u64()
+    let add_ops: u64 = 0u64
+    let call_ops: u64 = 0u64
+    let code = vm.protos[inner_pid].code
+    let pc: u64 = 0u64
+    while pc < code.len() {
+        let op = jolt.vm.bytecode.dec_op(code[pc])
+        if op == jolt.vm.bytecode.OP_ADD {
+            add_ops += 1u64
+        }
+        if op == jolt.vm.bytecode.OP_CALL || op == jolt.vm.bytecode.OP_TAIL_CALL || op == jolt.vm.bytecode.OP_CALL_HOST {
+            call_ops += 1u64
+        }
+        if op == jolt.vm.bytecode.OP_WIDE_REG || op == jolt.vm.bytecode.OP_WIDE_ARG {
+            pc += 3u64
+        } else if op == jolt.vm.bytecode.OP_WIDE_CONST || op == jolt.vm.bytecode.OP_WIDE_JUMP {
+            pc += 2u64
+        } else {
+            pc += 1u64
+        }
+    }
+    assert add_ops == 4u64
+    assert call_ops == 0u64
+}

@@ -22,7 +22,7 @@ pub const ESCAPE_SPENT: u8 = 1
 pub const ESCAPE_EXPIRED: u8 = 2
 
 pub const GC_MIN_THRESHOLD: u64 = 256
-pub const MAX_RECYCLED_VECS: u64 = 4096
+pub const MAX_RECYCLED_VECS: u64 = 16384
 
 // ============================================================================
 // Persistent 32-way Vector Trie Node Pool
