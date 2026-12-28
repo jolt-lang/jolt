@@ -81,7 +81,7 @@ test "jolt_jit_asm_target_detection" {
     assert jolt.jit.host.CTX_BAIL_PC == 7
     assert jolt.jit.host.CTX_BAIL_REASON == 8
     assert jolt.jit.host.CTX_BAIL_PHASE == 9
-    assert jolt.jit.host.CTX_SLOT_COUNT == 43
+    assert jolt.jit.host.CTX_SLOT_COUNT == 58
     assert jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_IC_PTR) == 104
 
     // JVal helper invariants.
