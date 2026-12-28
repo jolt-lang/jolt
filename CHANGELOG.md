@@ -48,8 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Java classes and members it answers, merged over every release target and compared
   with JDK 21. A Java method is listed by signature or by arity, as missing, or as
   unknown where a class answers methods the inventory cannot list.
-  The methods of 42 common classes, such as `File`, the boxed numbers, `Date`, `UUID`,
-  `Pattern` and the `java.io` streams, are listed in full.
+  The methods of 51 common classes, such as `File`, the boxed numbers, `Date`, `UUID`,
+  `Pattern`, `Duration` and the `java.io` streams, are listed in full. The `java.time`
+  classes that need no library, such as `LocalDate` and `Instant`, list what they answer.
 
 ### Changed
 

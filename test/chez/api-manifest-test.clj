@@ -16,9 +16,6 @@
   (vec (sort (distinct (map #(count (:params %))
                             (filter #(= :signature (:support %)) (:signatures method)))))))
 
-;; java.time loads at its first use and adds its classes, so it loads before the
-;; inventory that the last assertion compares with
-(.toInstant (java.util.Date. 0))
 (def inv (jolt.host/java-api-inventory))
 
 (deftest canonical-java-runtime-inventory
@@ -118,6 +115,9 @@
     (is (= :complete (:instance-dispatch (class-entry inv "java.lang.String"))))
     (is (= :complete (:instance-dispatch (class-entry inv "java.io.File"))))
     (is (= :partial (:instance-dispatch (class-entry inv "java.util.Calendar")))))
+  (testing "java.time loads for the inventory, which nothing here had asked for"
+    (is (= [3] (:arities (method-entry (class-entry inv "java.time.LocalDate") "of" true))))
+    (is (= [1] (:arities (method-entry (class-entry inv "java.time.LocalDate") "plusDays" false)))))
   (testing "generation is deterministic"
     (is (= inv (jolt.host/java-api-inventory)))))
 
@@ -173,6 +173,13 @@
    "java.net.URI" #(java.net.URI. "http://example.invalid/x")
    "java.net.URL" #(java.net.URL. "http://example.invalid/x")
    "java.sql.Timestamp" #(java.sql.Timestamp. 0)
+   "java.time.DayOfWeek" (constantly java.time.DayOfWeek/MONDAY)
+   "java.time.Duration" #(java.time.Duration/ofSeconds 5)
+   "java.time.Month" (constantly java.time.Month/MAY)
+   "java.time.Period" #(java.time.Period/ofDays 5)
+   "java.time.temporal.ChronoField" (constantly java.time.temporal.ChronoField/YEAR)
+   "java.time.temporal.ChronoUnit" (constantly java.time.temporal.ChronoUnit/DAYS)
+   "java.time.temporal.ValueRange" #(java.time.temporal.ValueRange/of 1 5)
    "java.util.Date" #(java.util.Date. 0)
    "java.util.Random" #(java.util.Random. 1)
    "java.util.UUID" #(java.util.UUID/randomUUID)
@@ -182,6 +189,17 @@
    "java.util.concurrent.atomic.AtomicReference" #(java.util.concurrent.atomic.AtomicReference. 1)
    "java.util.regex.Matcher" #(doto (re-matcher #"a" "aa") (.find))
    "java.util.regex.Pattern" (constantly #"a")})
+
+;; These list what jolt answers and stay :partial, as the jolt-lang/time library adds
+;; methods to them (format, atZone, atOffset).
+(def partial-samples
+  {"java.time.Instant" #(java.time.Instant/ofEpochSecond 0)
+   "java.time.LocalDate" #(java.time.LocalDate/of 2020 1 2)
+   "java.time.LocalDateTime" #(java.time.LocalDateTime/of 2020 1 2 3 4)
+   "java.time.LocalTime" #(java.time.LocalTime/of 1 2)
+   "java.time.MonthDay" #(java.time.MonthDay/of 1 2)
+   "java.time.Year" #(java.time.Year/of 2020)
+   "java.time.YearMonth" #(java.time.YearMonth/of 2020 1)})
 
 ;; JDK 21's instance methods these classes do not answer. One that jolt gains moves
 ;; from here to api-dispatch-method-rows, unless a registry table lists it already.
@@ -244,6 +262,20 @@
    [["clone" 0] ["setDate" 1] ["setHours" 1] ["setMinutes" 1] ["setMonth" 1]
     ["setNanos" 1] ["setSeconds" 1] ["setTime" 1] ["setYear" 1] ["toGMTString" 0]
     ["toLocalDateTime" 0] ["toLocaleString" 0]]
+   "java.time.DayOfWeek"
+   [["describeConstable" 0] ["query" 1]]
+   "java.time.Duration"
+   [["isPositive" 0] ["toDaysPart" 0] ["toHoursPart" 0] ["toMillisPart" 0]
+    ["toMinutesPart" 0] ["toNanosPart" 0] ["toSeconds" 0] ["toSecondsPart" 0]
+    ["truncatedTo" 1]]
+   "java.time.Month"
+   [["describeConstable" 0] ["query" 1]]
+   "java.time.Period"
+   [["getChronology" 0]]
+   "java.time.temporal.ChronoField"
+   [["describeConstable" 0] ["resolve" 3]]
+   "java.time.temporal.ChronoUnit"
+   [["describeConstable" 0]]
    "java.util.Date"
    [["clone" 0] ["setDate" 1] ["setHours" 1] ["setMinutes" 1] ["setMonth" 1]
     ["setSeconds" 1] ["setTime" 1] ["setYear" 1] ["toGMTString" 0] ["toLocaleString" 0]]
@@ -289,14 +321,21 @@
 (def object-methods #{"getClass" "hashCode" "toString" "equals" "wait" "notify" "notifyAll"})
 
 (defn answers?
-  "Whether a value of the class has the method. Any other failure is the method's own,
-  as every argument is nil."
+  "Whether a value of the class has the method at this arity. Any other failure is the
+  method's own, as every argument is nil."
   [make method-name arity]
   (let [value (make)]
     (try (clojure.lang.Reflector/invokeInstanceMethod value method-name (object-array arity))
          true
          (catch Throwable e
-           (not (re-find #"^No matching (method|field)" (str (ex-message e))))))))
+           (not (or (instance? clojure.lang.ArityException e)
+                    (re-find #"^No matching (method|field)" (str (ex-message e)))))))))
+
+(defn listed-methods [class-name]
+  (set (for [m (:methods (class-entry inv class-name))
+             :when (not (or (:static? m) (object-methods (:name m))))
+             n (:arities m)]
+         [(:name m) n])))
 
 (deftest complete-classes-list-what-they-answer
   (try
@@ -306,17 +345,23 @@
                    "java.lang.String" "java.math.BigDecimal"))))
     (testing "the probe tells a method from a missing one"
       (is (answers? scratch-file "getName" 0))
-      (is (not (answers? scratch-file "noSuchMethod" 0))))
+      (is (not (answers? scratch-file "noSuchMethod" 0)))
+      (is (not (answers? (samples "java.time.Period") "plusDays" 3))))
     (doseq [[class-name make] samples
-            :let [methods (remove #(or (:static? %) (object-methods (:name %)))
-                                  (:methods (class-entry inv class-name)))
-                  listed (set (for [m methods, n (:arities m)] [(:name m) n]))]]
+            :let [listed (listed-methods class-name)]]
       (doseq [[method-name arity] listed]
         (is (answers? make method-name arity)
             (str class-name " lists " method-name "/" arity " and does not answer it")))
       (doseq [[method-name & arities] (unanswered class-name), arity arities]
         (is (not (or (listed [method-name arity]) (answers? make method-name arity)))
             (str class-name " answers " method-name "/" arity ": list it"))))
+    (doseq [[class-name make] partial-samples
+            :let [listed (listed-methods class-name)]]
+      (is (= :partial (:instance-dispatch (class-entry inv class-name))) class-name)
+      (is (< 10 (count listed)) class-name)
+      (doseq [[method-name arity] listed]
+        (is (answers? make method-name arity)
+            (str class-name " lists " method-name "/" arity " and does not answer it"))))
     (finally
       (doseq [f (.listFiles scratch)] (.delete f))
       (.delete scratch))))
