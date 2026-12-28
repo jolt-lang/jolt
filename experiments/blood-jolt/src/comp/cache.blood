@@ -140,21 +140,58 @@ priv fn sanitize_ns_stem(ns_name: str) -> str {
     }
 }
 
+priv fn source_key(ns_name: str, source_hash: u64) -> str {
+    "${sanitize_ns_stem(ns_name)}__${hex_u64(source_hash)}"
+}
+
 pub fn cache_key(ns_name: str, source_hash: u64, dep_macro_hash: u64) -> str {
-    let stem = sanitize_ns_stem(ns_name)
-    let sh = hex_u64(source_hash)
-    let mh = hex_u64(dep_macro_hash)
-    "${stem}__${sh}__${mh}"
+    "${source_key(ns_name, source_hash)}__${hex_u64(dep_macro_hash)}"
 }
 
 pub fn cache_file_path(cfg: CacheConfig, key: str) -> str {
     std.path.join_in(std.path.host_flavor(), cfg.dir, "$key.jbc1")
 }
 
-priv fn source_ptr_path(cfg: CacheConfig, ns_name: str, source_hash: u64) -> str {
-    let stem = sanitize_ns_stem(ns_name)
-    let sh = hex_u64(source_hash)
-    std.path.join_in(std.path.host_flavor(), cfg.dir, "${stem}__${sh}.jbcptr")
+// One directory listing supplies the dependency hints for all parse workers.
+// Read each candidate through the normal header, namespace and checksum checks.
+// The loader verifies the actual macro fingerprint before installing code.
+pub struct CacheIndex {
+    cfg: CacheConfig
+    hints: Map<str, Vec<u64>>
+}
+
+priv fn dependency_suffix(bytes: [u8]) -> Option<u64> {
+    let h = 0u64
+    for b in bytes {
+        let digit = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 }
+            else { return .None }
+        h = (h << 4u64) | digit.to_u64()
+    }
+    .Some(h)
+}
+
+pub fn CacheIndex.discover(cfg: CacheConfig) -> CacheIndex needs { std.sys.Fs } {
+    let index = CacheIndex {
+        cfg: CacheConfig { enabled: cfg.enabled, dir: cfg.dir.clone() }
+        hints: Map.new()
+    }
+    if !cfg.enabled || cfg.dir.is_empty() { return move index }
+    let entries = std.sys.Fs.list(cfg.dir) catch { std.sys.IoError { .. } => return move index }
+    for e in entries {
+        if !e.name.ends_with(".jbc1") { continue }
+        let name: [u8] = e.name
+        // <source key>__<16 hex digits>.jbc1
+        if name.len() <= 23 { continue }
+        let key_end = name.len() - 23
+        if name[key_end] != '_' || name[key_end + 1] != '_' { continue }
+        let .Some(dep) = dependency_suffix(name[key_end + 2..name.len() - 5]) else { continue }
+        let key = std.text.from_utf8_slice(name[0..key_end]) catch { std.Malformed { .. } => continue }
+        let hashes = index.hints.remove(key) ?? []
+        hashes.push(dep)
+        index.hints.insert(move key, move hashes)
+    }
+    move index
 }
 
 // ============================================================================
@@ -3891,14 +3928,6 @@ pub fn write_cache_entry(
     std.sys.Fs.write_atomic(path, bytes) catch {
         err => return .Err("failed to write JBC1 cache ${err.path}")
     }
-    if dep_macro_hash != 0u64 {
-        let ptr_path = source_ptr_path(cfg, ns_name, source_hash)
-        let ptr_buf = std.bytes.Bytes.with_capacity(8)
-        ptr_buf.push_u64_le(dep_macro_hash)
-        std.sys.Fs.write_atomic(ptr_path, ptr_buf.view_of()) catch {
-            err => return .Err("failed to write JBC1 ptr ${err.path}")
-        }
-    }
     .Ok(move path)
 }
 
@@ -3923,27 +3952,25 @@ pub fn read_cache_entry(
     .Ok(move entry)
 }
 
+pub fn CacheIndex.try_read(
+    index: CacheIndex,
+    ns_name: str,
+    source_hash: u64
+) -> Option<CachedNsEntry> needs { std.sys.Fs } {
+    if index.hints.is_empty() { return .None }
+    let .Some(hashes) = index.hints.get_view(source_key(ns_name, source_hash)) else { return .None }
+    for i in 0..hashes.len() {
+        if read_cache_entry(index.cfg, ns_name, source_hash, hashes[i]) is .Ok(entry) {
+            return .Some(move entry)
+        }
+    }
+    .None
+}
+
 pub fn try_read_cached_for_source(
     cfg: CacheConfig,
     ns_name: str,
     source_hash: u64
 ) -> Option<CachedNsEntry> needs { std.sys.Fs } {
-    if !cfg.enabled || cfg.dir.is_empty() {
-        return .None
-    }
-    if read_cache_entry(cfg, ns_name, source_hash, 0u64) is .Ok(entry) {
-        return .Some(move entry)
-    }
-    let ptr_path = source_ptr_path(cfg, ns_name, source_hash)
-    let ptr_bytes = std.sys.Fs.read(ptr_path) catch {
-        std.sys.IoError { .. } => return .None
-    }
-    if ptr_bytes.len() != 8 {
-        return .None
-    }
-    let hint_dep_hash = le_u64(ptr_bytes.view_of(), 0)
-    match read_cache_entry(cfg, ns_name, source_hash, hint_dep_hash) {
-        .Ok(entry) => .Some(move entry)
-        .Err(_) => .None
-    }
+    CacheIndex.discover(cfg).try_read(ns_name, source_hash)
 }

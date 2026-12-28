@@ -1445,11 +1445,11 @@ priv struct ParseRequest {
     ns_name: str
     file: str
     is_embedded: bool
-    cache_enabled: bool
-    cache_dir: str
 }
 
-priv fn read_and_parse_request(req: ParseRequest) -> ParsedUnit needs { std.sys.Fs } {
+priv fn read_and_parse_request(
+    req: ParseRequest, index: jolt.comp.cache.CacheIndex
+) -> ParsedUnit needs { std.sys.Fs } {
     let source = if req.is_embedded {
         match jolt.comp.embedded_stdlib.lookup_embedded_resource(req.file) {
             .Some(s) => move s
@@ -1488,27 +1488,21 @@ priv fn read_and_parse_request(req: ParseRequest) -> ParsedUnit needs { std.sys.
     let source_hash = jolt.comp.cache.hash_source_bytes(sbytes_hash)
 
     // Fast path: warm JBC1 cache hit skips parse_bytes and scan_ns_requires!
-    if req.cache_enabled && !req.cache_dir.is_empty() {
-        let cfg = jolt.comp.cache.CacheConfig {
-            enabled: true
-            dir: req.cache_dir.clone()
+    if index.try_read(req.ns_name, source_hash) is .Some(entry) {
+        let reqs: Vec<str> = []
+        for i in 0..entry.ns_spec.r#requires.len() {
+            let r = entry.ns_spec.r#requires[i]
+            if should_load_require(r) {
+                push_unique(mut reqs, r.ns_name.clone())
+            }
         }
-        if jolt.comp.cache.try_read_cached_for_source(cfg, req.ns_name, source_hash) is .Some(entry) {
-            let reqs: Vec<str> = []
-            for i in 0..entry.ns_spec.r#requires.len() {
-                let r = entry.ns_spec.r#requires[i]
-                if should_load_require(r) {
-                    push_unique(mut reqs, r.ns_name.clone())
-                }
-            }
-            return ParsedUnit {
-                ns_name: req.ns_name.clone()
-                file: req.file.clone()
-                source: move source
-                source_hash
-                static_requires: move reqs
-                outcome: .Cached(move entry)
-            }
+        return ParsedUnit {
+            ns_name: req.ns_name.clone()
+            file: req.file.clone()
+            source: move source
+            source_hash
+            static_requires: move reqs
+            outcome: .Cached(move entry)
         }
     }
 
@@ -1568,29 +1562,12 @@ priv fn is_preregistered_ns(
     false
 }
 
-priv fn cache_dir_has_jbc1(dir: str) -> bool needs { std.sys.Fs } {
-    if dir.is_empty() {
-        return false
-    }
-    let entries = try {
-        std.sys.Fs.list(dir)?
-    } catch {
-        std.sys.IoError { .. } => return false
-    }
-    for e in entries {
-        if e.name.ends_with(".jbc1") {
-            return true
-        }
-    }
-    false
-}
-
 priv fn discover_transitive(
     mut loader: Loader,
     vm: jolt.vm.eval.Vm,
     seeds: [str]
 ) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let probe_cache = loader.cache.enabled && cache_dir_has_jbc1(loader.cache.dir)
+    let index = jolt.comp.cache.CacheIndex.discover(loader.cache)
     let frontier: Vec<str> = []
     let queued: Set<str> = Set.new()
     for s in seeds {
@@ -1620,16 +1597,12 @@ priv fn discover_transitive(
                     ns_name: ns_name.clone()
                     file: move file
                     is_embedded: false
-                    cache_enabled: probe_cache
-                    cache_dir: loader.cache.dir.clone()
                 })
             } else if jolt.comp.embedded_stdlib.find_embedded_ns_path(ns_name) is .Some(rel) {
                 batch.push(ParseRequest {
                     ns_name: ns_name.clone()
                     file: move rel
                     is_embedded: true
-                    cache_enabled: probe_cache
-                    cache_dir: loader.cache.dir.clone()
                 })
             }
         }
@@ -1640,11 +1613,11 @@ priv fn discover_transitive(
 
         let t_parse = std.time.Timer.start()
         let units: Vec<ParsedUnit> = if loader.parallel_enabled && batch.len() >= loader.parallel_threshold {
-            std.tasks.par_map(batch.view_of()) { req => read_and_parse_request(req) }
+            std.tasks.par_map(batch.view_of()) { req => read_and_parse_request(req, index) }
         } else {
             let seq_out: Vec<ParsedUnit> = Vec.with_capacity(batch.len())
             for i in 0..batch.len() {
-                seq_out.push(read_and_parse_request(batch[i]))
+                seq_out.push(read_and_parse_request(batch[i], index))
             }
             move seq_out
         }

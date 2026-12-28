@@ -939,13 +939,11 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
         (def factor 3)
         """
     )
-    write_file(
-        pjoin(app, "mac.clj"),
-        """
+    let original_macro = """
         (ns c.mac)
         (defmacro scale [x] (list '* x 2))
-        """
-    )
+    """
+    write_file(pjoin(app, "mac.clj"), original_macro)
     write_file(
         pjoin(app, "mid.clj"),
         """
@@ -979,6 +977,9 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
     }
     if var_i64(vm1, "c.main", "result") != .Some(21) {
         return .Err("cold result != 21")
+    }
+    if find_first_file_with_ext(cache_dir, ".jbcptr").is_some() {
+        return .Err("dependency hints should come from the bytecode filenames")
     }
 
     // 2. Warm run in fresh VM + fresh Loader hits cache for ALL 4 namespaces!
@@ -1094,6 +1095,22 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
     }
     if l6.stats.cache_hits != 4 || l6.stats.cache_misses != 0 {
         return .Err("expected healed hits=4 misses=0")
+    }
+    if var_i64(vm6, "c.main", "result") != .Some(37) {
+        return .Err("warm lookup selected stale macro expansion")
+    }
+
+    // Both expansions of c.mid have the same source hash. Directory order
+    // must not affect which one is installed, even when reverting an edit.
+    write_file(pjoin(app, "mac.clj"), original_macro)
+    let vm7 = make_loader_vm()
+    let l7 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with(mut l7, mut vm7, "c.main", loader_test_host) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("macro revert failed: ${d.message}")
+    }
+    if l7.stats.cache_hits != 4 || var_i64(vm7, "c.main", "result") != .Some(25) {
+        return .Err("macro revert did not reuse the original expansion")
     }
 
     // Also verify truncation & bad magic fail decode cleanly.
@@ -2278,10 +2295,16 @@ priv fn run_reg_m09(base: str) -> Result<(), str> needs { std.sys.Fs } {
             return .Err("m09 unexpected error: $msg")
         }
     }
+    if jolt.comp.cache.try_read_cached_for_source(cfg, "a_b", 123u64).is_some() {
+        return .Err("m09 cache index accepted mismatched namespace")
+    }
 
     // Both namespaces coexist cleanly with identical hashes.
     let _w1 = jolt.comp.cache.write_cache_entry(cfg, "a/b", 123u64, 0u64, bytes_ab.view_of()).ok() ?? ""
     let _w2 = jolt.comp.cache.write_cache_entry(cfg, "a_b", 123u64, 0u64, bytes_au.view_of()).ok() ?? ""
+    if jolt.comp.cache.try_read_cached_for_source(cfg, "a_b", 123u64).is_none() {
+        return .Err("m09 cache index missed repaired namespace")
+    }
     match jolt.comp.cache.read_cache_entry(cfg, "a/b", 123u64, 0u64) {
         .Ok(e) => if e.ns_spec.name != "a/b" { return .Err("m09 got wrong ns for a/b") }
         .Err(e) => return .Err("m09 read a/b failed: $e")
