@@ -1802,6 +1802,26 @@ test "jolt_rt_core_lazy_take_transducer_stops_when_already_exhausted" {
         "[9 1 [] 2 [] true [:x] [1] true []]")
 }
 
+test "jolt_rt_core_fixed_destructuring" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [calls (atom 0)
+          entry (first {:k 3})
+          [k v extra :as whole] (do (swap! calls inc) entry)
+          [a [b c]] [1 '(2)]
+          [d e & more] (list 1 2 3 4)
+          seen (atom [])
+          [f g] (map (fn [x] (swap! seen conj x) x) (iterate inc 0))
+          [x y] (cons 1 (cons 2 (lazy-seq (throw (ex-info "overrealized" {})))))
+          pair (fn [[p q]] [p q])]
+      [@calls k v extra (identical? whole entry) a b c d e more f g @seen
+       x y (pair nil) (pair [2]) (pair entry) (pair (rseq [1 2 3]))])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[1 :k 3 nil true 1 2 nil 1 2 (3 4) 0 1 [0 1] 1 2 [nil nil] [2 nil] [:k 3] [3 2]]")
+}
+
 test "jolt_rt_core_lazy_partition_windows" {
     let (vm, rt) = boot_vm()
     let src = """

@@ -539,6 +539,27 @@ test "jolt_comp_form_destructure_sequential" {
     assert sym_is(heap, p_simple[0].0, .None, "x")
     assert jolt.vm.ops.as_i64_exact(heap, p_simple[0].1) == .Some(10)
 
+    // Fixed positions share the source and supply a nil default to nth.
+    let b_fixed = must_read_one(mut heap, mut ctx, "[[a b :as all] xs]")
+    let .Ok(p_fixed) = jolt.comp.destructure.destructure_bindings(mut heap, mut ctx, b_fixed) else {
+        assert false
+        return
+    }
+    assert p_fixed.len() == 4
+    assert sym_is(heap, p_fixed[0].1, .None, "xs")
+    assert sym_is(heap, p_fixed[1].0, .None, "a")
+    assert sym_is(heap, p_fixed[2].0, .None, "b")
+    for i in 0..2 {
+        let nth = jolt.comp.form.seq_items(heap, p_fixed[i + 1].1)
+        assert nth.len() == 4
+        assert sym_is(heap, nth[0], .Some("clojure.core"), "nth")
+        assert jolt.vm.ops.equiv(heap, nth[1], p_fixed[0].0)
+        assert jolt.vm.ops.as_i64_exact(heap, nth[2]) == .Some(i.to_i64())
+        assert nth[3].is_nil()
+    }
+    assert sym_is(heap, p_fixed[3].0, .None, "all")
+    assert jolt.vm.ops.equiv(heap, p_fixed[3].1, p_fixed[0].0)
+
     // [a _ b & more :as all]
     let b_seq = must_read_one(mut heap, mut ctx, "[[a _ b & more :as all] xs]")
     let .Ok(p_seq) = jolt.comp.destructure.destructure_bindings(mut heap, mut ctx, b_seq) else {

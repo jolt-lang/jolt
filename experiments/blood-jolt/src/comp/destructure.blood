@@ -130,7 +130,15 @@ priv fn destructure_seq(
     out.push((gvec, init_expr))
 
     let has_rest = rest_target.is_some()
-    if !pos_targets.is_empty() || has_rest {
+    if !has_rest && !pos_targets.is_empty() {
+        // Fixed positions use nth with a nil default. Evaluate gvec once
+        // and avoid constructing an intermediate sequence for each slot.
+        let nth = core_sym(mut heap, "nth")
+        for i in 0..pos_targets.len() {
+            let item = call3(mut heap, nth, gvec, jolt.vm.value.JVal.fixnum(i.to_i64()), jolt.vm.value.JVal.nil())
+            destructure_pair_into(mut heap, mut ctx, pos_targets[i], item, mut out)?
+        }
+    } else if has_rest {
         let gseq = gensym(mut heap, mut ctx, "seq")
         let seq_fn = core_sym(mut heap, "seq")
         out.push((gseq, call1(mut heap, seq_fn, gvec)))
