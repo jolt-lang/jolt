@@ -340,14 +340,17 @@
     ((or (cseq? coll) (jolt-lazyseq? coll)) (runs->pvec (seq-gather-runs (jolt-seq coll))))
     ;; an Iterable that is no ISeq gives its iterator's elements
     ;; (records-dispatch.ss), as LazilyPersistentVector.create reads them
-    ((and (not (jolt-seq? coll)) (iterable->list coll)) => (lambda (xs) (make-pvec (list->vector xs))))
+    ((and (not (jolt-seq? coll)) (or (iterable->list coll) (type->array-list coll)))
+     => (lambda (xs) (make-pvec (list->vector xs))))
     (else (check-to-array coll) (make-pvec (list->vector (seq->list coll))))))
 ;; RT.toArray's refusal, which vec and to-array make of a value they cannot walk.
 (define (check-to-array coll)
   (unless (or (pvec? coll) (cseq? coll) (jolt-lazyseq? coll) (pmap? coll) (pset? coll) (string? coll)
               (jolt-nil? coll) (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "seqable?") coll)))
-    (throw-jvm (quote RuntimeException)
-               (string-append "Unable to convert: class " (jolt-class-label coll) " to Object[]"))))
+    (to-array-refuse coll)))
+(define (to-array-refuse coll)
+  (throw-jvm (quote RuntimeException)
+             (string-append "Unable to convert: class " (jolt-class-label coll) " to Object[]")))
 
 ;; The one-argument string spelling splits on the FIRST slash, except at
 ;; either end: this is that slash's index, or #f. A macro, and each caller

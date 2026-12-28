@@ -6056,6 +6056,21 @@
   (lambda (x)
     (jolt-seq (record-method-dispatch x "iterator" jolt-nil))))
 
+(define (declared-type-isa? x c)
+  (if (jrec? x) (jrec-type-isa? x c) (reify-isa? x c)))
+
+(define (iface-map-entries? v)
+  (and (or (jrec? v) (jreify? v))
+       (not (iface-prefers-seq? v))
+       (not (iface-method v "iterator" #f))
+       (iface-method v "entrySet" #f)
+       (declared-type-isa? v "java.util.Map")))
+
+(register-seq-arm!
+  iface-map-entries?
+  (lambda (x)
+    (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))))
+
 (define iterable-class-name "java.lang.Iterable")
 
 (define (iterable-type? x)
@@ -6110,6 +6125,18 @@
                  (reverse acc)
                  (loop (cons v acc))))))))
 
+(define (type->array-list x)
+  (and (or (and (jrec? x) (not (jrec-record? x))) (jreify? x))
+       (cond
+         ((declared-type-isa? x "java.util.Collection")
+          (seq->list
+            (jolt-seq (record-method-dispatch x "toArray" jolt-nil))))
+         ((iterable->list x))
+         ((declared-type-isa? x "java.util.Map")
+          (seq->list
+            (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))))
+         (else (to-array-refuse x)))))
+
 (define (seq-walk-source coll)
   (if (or (jrec? coll) (jreify? coll) (user-coll-reduce coll))
       (jolt-seq coll)
@@ -6128,7 +6155,8 @@
 (define (iface-seqable? v)
   (and (or (jrec? v) (jreify? v))
        (or (and (iface-method v "seq" #f) #t)
-           (and (iface-method v "iterator" #f) #t))))
+           (and (iface-method v "iterator" #f) #t)
+           (iface-map-entries? v))))
 
 (define (jolt-satisfies? proto obj)
   (if (and (jrec? obj) (pmap? proto))

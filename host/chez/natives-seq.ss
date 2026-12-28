@@ -635,11 +635,12 @@
             (let ((v (make-vector n)))
               (do ((i 0 (fx+ i 1))) ((fx=? i n) v)
                 (vector-set! v i (pmap-seq-pick 0 a (fx* i 2))))))))
-    ;; an Iterable type's elements are its iterator's (records-dispatch.ss)
-    ((iterable->list coll) => (lambda (xs) (and (pair? xs) (list->vector xs))))
     (else
      (let ((s (jolt-seq coll)))
-       (if (jolt-nil? s) #f (list->vector (seq->list s)))))))
+       (cond ((jolt-nil? s) #f)
+             ;; a type's elements are what its to-array gives (records-dispatch.ss)
+             ((type->array-list coll) => (lambda (xs) (and (pair? xs) (list->vector xs))))
+             (else (list->vector (seq->list s))))))))
 
 ;; A reference array is sorted where it stands: RT.sort's to-array hands back
 ;; an Object[] itself, so the JVM sorts the caller's array in place (a

@@ -2136,6 +2136,15 @@
                    (lambda (x) (jolt-seq (iterator-cursor->seq x))))
 (register-seq-arm! (lambda (x) (and (iface-iterator-obj x) (not (iface-iterator-cursor x))))
                    (lambda (x) (jolt-seq (record-method-dispatch x "iterator" jolt-nil))))
+;; RT.seqFrom's last arm: a java.util.Map that is neither is the seq of its entries
+(define (declared-type-isa? x c) (if (jrec? x) (jrec-type-isa? x c) (reify-isa? x c)))
+(define (iface-map-entries? v)
+  (and (or (jrec? v) (jreify? v))
+       (not (iface-prefers-seq? v)) (not (iface-method v "iterator" #f))
+       (iface-method v "entrySet" #f)
+       (declared-type-isa? v "java.util.Map")))
+(register-seq-arm! iface-map-entries?
+                   (lambda (x) (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))))
 
 ;; An Iterable is WALKED by its iterator, even where it is Seqable too and seq
 ;; asks its seq method: CollReduce's Iterable arm (reduce, and all that folds
@@ -2169,14 +2178,24 @@
            (let ((has? (iterator-seq-method it "hasNext")) (next (iterator-seq-method it "next")))
              (lambda () (if (jolt-truthy? (has? it)) (next it) reduce-iter-done)))))))
 (set! jolt-reduce-iter-hook iterable-stepper)
-;; ...and all of them, as RT.toArray reads them: a list, or #f for a value that
-;; is no such Iterable.
+;; ...and all of them: a list, or #f for a value that is no such Iterable.
 (define (iterable->list x)
   (let ((step (iterable-stepper x)))
     (and step
          (let loop ((acc '()))
            (let ((v (step)))
              (if (eq? v reduce-iter-done) (reverse acc) (loop (cons v acc))))))))
+;; RT.toArray of a deftype, reify or proxy: a Collection's own toArray, an Iterable's
+;; iterator, a Map's entrySet, and any other is refused, seq or no seq. A list, or #f
+;; for any other value and for a record, whose entries are its elements.
+(define (type->array-list x)
+  (and (or (and (jrec? x) (not (jrec-record? x))) (jreify? x))
+       (cond ((declared-type-isa? x "java.util.Collection")
+              (seq->list (jolt-seq (record-method-dispatch x "toArray" jolt-nil))))
+             ((iterable->list x))
+             ((declared-type-isa? x "java.util.Map")
+              (seq->list (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))))
+             (else (to-array-refuse x)))))
 ;; What reads a collection by its seq on the JVM, and folds here, folds this: the
 ;; seq of a type that reduces some other way (its own reduce, a CollReduce impl,
 ;; its iterator), and any other COLL as it is.
@@ -2210,7 +2229,8 @@
 (define (iface-seqable? v)
   (and (or (jrec? v) (jreify? v))
        (or (and (iface-method v "seq" #f) #t)
-           (and (iface-method v "iterator" #f) #t))))
+           (and (iface-method v "iterator" #f) #t)
+           (iface-map-entries? v))))
 
 
 ;; satisfies?: does obj's type implement the protocol? proto is a defprotocol

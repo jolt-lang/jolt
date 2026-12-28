@@ -1013,7 +1013,7 @@
 ;; one back uncopied; anything else is copied into a fresh Object[].
 (define (na-to-array coll)
   (cond ((and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll))) coll)
-        ((iterable->list coll) => (lambda (xs) (make-jolt-array (list->vector xs) 'object)))
+        ((type->array-list coll) => (lambda (xs) (make-jolt-array (list->vector xs) 'object)))
         (else (check-to-array coll) (na-from-seq coll 'object))))
 ;; vec copies from this backing, sort and sort-by write back to it.
 (set! ref-array-backing
