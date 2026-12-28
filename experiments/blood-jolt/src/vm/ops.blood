@@ -905,6 +905,36 @@ pub fn div_prim(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.v
     div_exact(mut heap, a, b)
 }
 
+// Integer quot/rem with at least one BigInt must return a BigInt even if
+// the result is zero or fits in a fixnum. No ratio construction or gcd.
+priv fn bigint_quot_or_rem(
+    heap: jolt.vm.heap.Heap,
+    a: jolt.vm.value.JVal,
+    b: jolt.vm.value.JVal,
+    quotient: bool
+) -> Result<bbp.vm.integer.BigInt, str> {
+    // A fixnum divisor leaves at most 47 bits in the carry. Append the next
+    // 16-bit limb without overflowing u64 or materializing a quotient.
+    if !quotient && b.is_fixnum() && a.is_obj() {
+        let divisor = b.as_fixnum().unsigned_abs()
+        if divisor == 0 { return .Err("Divide by zero") }
+        if heap.objs[a.as_obj_id().to_u64()].obj is .BigInt(n) {
+            let rem: u64 = 0
+            let i = n.d.len()
+            while i > 0 {
+                i -= 1
+                rem = ((rem << 16u64) | n.d[i].to_u64()) % divisor
+            }
+            return .Ok(bigint_from_i64(if n.negative { -rem.to_i64() } else { rem.to_i64() }))
+        }
+    }
+    let .Some(na) = as_bigint_copy(heap, a) else { return .Err("ClassCastException: not a number") }
+    let .Some(nb) = as_bigint_copy(heap, b) else { return .Err("ClassCastException: not a number") }
+    if bigint_is_zero(nb) { return .Err("Divide by zero") }
+    let (q, r) = bigint_div_rem(na, nb)
+    if quotient { .Ok(move q) } else { .Ok(move r) }
+}
+
 pub fn quot_op(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     if is_floating_val(heap, a) || is_floating_val(heap, b) {
         let .Some(af) = num_to_f64(heap, a) else { return .Err("ClassCastException: not a number") }
@@ -935,6 +965,10 @@ pub fn quot_op(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.va
             return .Ok(make_long(mut heap, ai / bi))
         }
         _ => ()
+    }
+    if is_exact_int(heap, a) && is_exact_int(heap, b) {
+        let result = bigint_quot_or_rem(heap, a, b, true)?
+        return .Ok(alloc_bigint(mut heap, move result))
     }
     let .Some((na, da)) = exact_as_ratio(heap, a) else { return .Err("ClassCastException: not a number") }
     let .Some((nb, db)) = exact_as_ratio(heap, b) else { return .Err("ClassCastException: not a number") }
@@ -976,6 +1010,10 @@ pub fn rem_op(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.val
         }
         _ => ()
     }
+    if is_exact_int(heap, a) && is_exact_int(heap, b) {
+        let result = bigint_quot_or_rem(heap, a, b, false)?
+        return .Ok(alloc_bigint(mut heap, move result))
+    }
     let .Some((na, da)) = exact_as_ratio(heap, a) else { return .Err("ClassCastException: not a number") }
     let .Some((nb, db)) = exact_as_ratio(heap, b) else { return .Err("ClassCastException: not a number") }
     if bigint_is_zero(nb) {
@@ -983,8 +1021,7 @@ pub fn rem_op(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.val
     }
     let num = bigint_mul(na, db)
     let den = bigint_mul(da, nb)
-    let (q, _) = bigint_div_rem(num, den)
-    let rem_num = bigint_sub(bigint_mul(na, db), bigint_mul(q, bigint_mul(da, nb)))
+    let (_, rem_num) = bigint_div_rem(num, den)
     let rem_den = bigint_mul(da, db)
     make_ratio_bigints_bigint(mut heap, rem_num, rem_den)
 }
@@ -1193,6 +1230,12 @@ pub fn cast_long(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<j
             return .Ok(make_long(mut heap, n))
         }
         .None => ()
+    }
+    // Read an integer in place. Truncation only needs a temporary BigInt
+    // for ratios and decimals.
+    if is_bigint_obj(heap, v) && heap.objs[v.as_obj_id().to_u64()].obj is .BigInt(b) {
+        let .Some(n) = bigint_to_i64(b) else { return .Err("Value out of range for long") }
+        return .Ok(make_long(mut heap, n))
     }
     match exact_truncate_bigint(heap, v) {
         .Some(b) => {

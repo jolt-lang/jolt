@@ -114,6 +114,42 @@ test "jolt_vm_nan_bits_and_float32_conversions" {
     assert jolt.vm.intern.hash_float32(0x8000_0000u32) == 0
 }
 
+test "jolt_vm_bigint_quot_rem_preserve_type_and_sign" {
+    let heap = jolt.vm.heap.Heap.new()
+    let zero = jolt.vm.value.JVal.fixnum(0)
+    let nil_v = jolt.vm.value.JVal.nil()
+    let big_zero = jolt.vm.ops.alloc_bigint(mut heap, bbp.vm.integer.BigInt.zero())
+    let divisors: Vec<i64> = [1, -7, 65535, -65536, jolt.vm.value.FIXNUM_MAX, jolt.vm.value.FIXNUM_MIN, std.i64.MIN]
+    for text in ["0", "6", "-123456789012345678901234567890", "18446744073709551617"] {
+        let n = test_bigint_from_str(text)
+        let a = jolt.vm.ops.alloc_bigint(mut heap, jolt.vm.ops.bigint_clone(n))
+        for d in divisors {
+            let b = jolt.vm.ops.make_long(mut heap, d)
+            let big_b = jolt.vm.ops.alloc_bigint(mut heap, jolt.vm.ops.bigint_from_i64(d))
+            let (q, r) = jolt.vm.ops.bigint_div_rem(n, jolt.vm.ops.bigint_from_i64(d))
+            for divisor in [b, big_b] {
+                let qv = jolt.vm.ops.quot_op(mut heap, a, divisor).ok() ?? nil_v
+                let rv = jolt.vm.ops.rem_op(mut heap, a, divisor).ok() ?? nil_v
+                assert jolt.vm.ops.is_bigint_obj(heap, qv) && jolt.vm.ops.is_bigint_obj(heap, rv)
+                assert jolt.vm.ops.as_bigint_copy(heap, qv) == .Some(jolt.vm.ops.bigint_clone(q))
+                assert jolt.vm.ops.as_bigint_copy(heap, rv) == .Some(jolt.vm.ops.bigint_clone(r))
+                let cast = jolt.vm.ops.cast_long(mut heap, rv).ok() ?? nil_v
+                assert jolt.vm.ops.as_i64_exact(heap, cast) == jolt.vm.ops.bigint_to_i64(r)
+            }
+        }
+        assert jolt.vm.ops.quot_op(mut heap, a, big_zero) == .Err("Divide by zero")
+        assert jolt.vm.ops.rem_op(mut heap, a, zero) == .Err("Divide by zero")
+    }
+    let big_seven = jolt.vm.ops.alloc_bigint(mut heap, jolt.vm.ops.bigint_from_i64(7))
+    let small = jolt.vm.ops.rem_op(mut heap, jolt.vm.value.JVal.fixnum(-10), big_seven).ok() ?? nil_v
+    assert jolt.vm.ops.is_bigint_obj(heap, small)
+    assert jolt.vm.ops.equiv(heap, small, jolt.vm.value.JVal.fixnum(-3))
+    let half = jolt.vm.ops.div_exact(mut heap, jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)).ok() ?? nil_v
+    let seven_halves = jolt.vm.ops.mul_checked(mut heap, half, big_seven).ok() ?? nil_v
+    let rem = jolt.vm.ops.rem_op(mut heap, seven_halves, jolt.vm.value.JVal.fixnum(-3)).ok() ?? nil_v
+    assert jolt.vm.ops.equiv(heap, rem, half)
+}
+
 test "jolt_vm_numeric_tower_and_arithmetic" {
     let heap = jolt.vm.heap.Heap.new()
     let max_long = jolt.vm.ops.make_long(mut heap, std.i64.MAX)
