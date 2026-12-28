@@ -36,6 +36,21 @@
     (is (not (gen-runtime-api/public-var? {:jolt.api/var-policy :opt-in}
                                           (with-meta 'scheme-eval-string {}))))))
 
+(deftest source-paths-are-spelled-as-in-the-repository
+  (is (= "jolt-core/clojure/core/00-kernel.clj"
+         (gen-runtime-api/repo-path "jolt-core\\clojure\\core\\00-kernel.clj")))
+  (is (= "stdlib/clojure/string.clj"
+         (gen-runtime-api/repo-path "stdlib/clojure/string.clj"))))
+
+(deftest a-namespace-loaded-by-path-names-its-file-under-the-root
+  (doseq [checkout ["/home/runner/work/jolt/jolt/" "D:\\a\\jolt\\jolt\\"]]
+    (is (= "jolt/host.clj"
+           (gen-runtime-api/root-relative-file (str checkout "stdlib/jolt/host.clj")
+                                               "stdlib" "stdlib/jolt/host.clj"))))
+  (is (= "clojure/string.clj"
+         (gen-runtime-api/root-relative-file "clojure/string.clj"
+                                             "stdlib" "stdlib/clojure/string.clj"))))
+
 (deftest runtime-fragment
   (let [manifest (gen-runtime-api/runtime-manifest "test-target")
         join (var-entry manifest "clojure.string" "join")
@@ -64,6 +79,15 @@
     (is (= "stdlib/clojure/string.clj" (get-in join [:source :repo-file])))
     (is (pos? (get-in join [:source :line])))
     (is (some? (var-entry manifest "jolt.host" "extend-class!")))
+    (is (= {:file "jolt/host.clj" :repo-file "stdlib/jolt/host.clj"}
+           (dissoc (:source (var-entry manifest "jolt.host" "extend-class!")) :line)))
+    (is (= [] (->> (:namespaces manifest)
+                   (mapcat :vars)
+                   (keep #(get-in % [:source :repo-file]))
+                   (distinct)
+                   (remove #(.isFile (io/file %)))
+                   (vec)))
+        "every source link names a file in the repository")
     (is (nil? (var-entry manifest "jolt.host" "scheme-eval-string")))
     (is (nil? (var-entry manifest "jolt.host" "java-api-inventory")))
     (is (nil? (namespace-entry manifest "jolt.native.ast")))

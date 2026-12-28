@@ -299,6 +299,26 @@
     (is (= :signature (:support (coverage-row manifest "java.lang.ProcessHandle"
                                               "toString" []))))))
 
+(deftest unlisted-methods-of-partial-dispatch-are-unknown
+  (let [file (assoc (runtime-class "java.io.File" []) :instance-dispatch :partial)
+        support (fn [manifest member params]
+                  (:support (coverage-row manifest "java.io.File" member params)))
+        manifest (enriched [file])]
+    (is (= :unknown (support manifest "getName" [])))
+    (is (= :missing (support manifest "listRoots" [])))
+    (is (= :missing (support (enriched [(assoc file :instance-dispatch :complete)])
+                             "getName" [])))
+    (testing "a target that lacks the class outweighs one that cannot say"
+      (let [both (api/enrich-fragments [(target-fragment "a" [file] [])
+                                        (target-fragment "b" [file] [])] {})
+            one (api/enrich-fragments [(target-fragment "a" [file] [])
+                                       (target-fragment "b" [] [])] {})]
+        (is (= :unknown (support both "getName" [])))
+        (is (= #{} (:targets (coverage-row both "java.io.File" "getName" []))))
+        (is (= :missing (support one "getName" [])))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown instance dispatch"
+                          (enriched [(assoc file :instance-dispatch :some)])))))
+
 (deftest incomplete-return-metadata-remains-arity-support
   (let [signature {:declaring-class "java.lang.String"
                    :params ["java.lang.String"]

@@ -2086,14 +2086,26 @@ apiinventory:
 apiruntime:
 	@bin/jolt run test/chez/api-runtime-test.clj
 
+# These two compare against the JDK, so they need the certify oracle, and skip
+# without it as certify does (the Termux shards have no JVM).
+API-ORACLE := command -v clojure >/dev/null 2>&1 && sh test/conformance/oracle-java.sh >/dev/null 2>&1
+
 apidocs:
-	@tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api.edn
+	@if $(API-ORACLE); then \
+		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api.edn; \
+	else \
+		echo "apidocs: clojure or the pinned JDK not found — skipped"; \
+	fi
 
 apidocscheck: apiinventory apiruntime
-	@tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-1.edn
-	@tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-2.edn
-	@cmp target/api/jolt-api-check-1.edn target/api/jolt-api-check-2.edn
-	@tools/test-api-manifest.sh
+	@if $(API-ORACLE); then \
+		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-1.edn && \
+		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-2.edn && \
+		cmp target/api/jolt-api-check-1.edn target/api/jolt-api-check-2.edn && \
+		tools/test-api-manifest.sh; \
+	else \
+		echo "apidocscheck: clojure or the pinned JDK not found — skipped"; \
+	fi
 
 # The side tables a namespace load writes (class-graph name tables, callsite
 # membership, def-ordinal stamps) answer as the slower structures they replaced.

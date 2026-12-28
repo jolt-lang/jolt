@@ -105,6 +105,15 @@
     (is (= 1 (:varargs-min (method-entry (class-entry inv "java.lang.String") "join" true))))
     (is (= 0 (:varargs-min (method-entry (class-entry inv "java.util.Arrays") "asList" true))))
     (is (= 0 (:varargs-min (method-entry (class-entry inv "java.util.List") "of" true)))))
+  (testing "an interface answers Object's methods, and they do not make it callable"
+    (doseq [class-name ["java.util.List" "java.util.Map"]
+            method-name ["getClass" "hashCode" "toString"]]
+      (is (= [0] (:arities (method-entry (class-entry inv class-name) method-name false)))
+          (str class-name " " method-name)))
+    (is (= [] (:methods (class-entry inv "java.io.Serializable")))))
+  (testing "a class whose dispatch arms are not listed says so"
+    (is (= :complete (:instance-dispatch (class-entry inv "java.lang.String"))))
+    (is (= :partial (:instance-dispatch (class-entry inv "java.io.File")))))
   (testing "generation is deterministic"
     (is (= inv (jolt.host/java-api-inventory)))))
 

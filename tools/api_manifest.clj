@@ -97,7 +97,10 @@
   #{:registry :native :shared-default :inherited})
 
 (def ^:private allowed-class-support #{:callable :type-only})
-(def ^:private allowed-coverage-support #{:signature :arity :missing})
+;; :unknown is an instance method the runtime inventory has no row for, on a class
+;; whose dispatch it cannot list in full (:instance-dispatch :partial).
+(def ^:private allowed-coverage-support #{:signature :arity :missing :unknown})
+(def ^:private allowed-instance-dispatch #{:complete :partial})
 (def ^:private allowed-reviews #{:reviewed :candidate :excluded :unreviewed})
 (def ^:private allowed-precisions #{:signature :arity :mixed})
 
@@ -147,6 +150,10 @@
     (when-not (contains? allowed-class-support (:support class))
       (fail! "Unknown class support" class-name class-name
              {:support (:support class)}))
+    (when (and (contains? class :instance-dispatch)
+               (not (contains? allowed-instance-dispatch (:instance-dispatch class))))
+      (fail! "Unknown instance dispatch" class-name class-name
+             {:instance-dispatch (:instance-dispatch class)}))
     (validate-unique! (:constructors class) (constantly :constructor)
                       (fn [_] {:class class-name :name class-name})
                       "Duplicate runtime constructor identity")
@@ -269,10 +276,15 @@
       (unique-official-signature? official official-members) :signature
       :else :arity)))
 
-(defn- method-support [official official-methods runtime-methods exact-signatures]
-  (callable-support official official-methods
-                    (matching-runtime-members official runtime-methods)
-                    exact-signatures))
+(defn- method-support [official official-methods class exact-signatures]
+  (let [support (callable-support official official-methods
+                                  (matching-runtime-members official (:methods class))
+                                  exact-signatures)]
+    (if (and (= :missing support)
+             (not (:static? official))
+             (= :partial (:instance-dispatch class)))
+      :unknown
+      support)))
 
 (defn- constructor-support [official official-constructors runtime-constructors
                             exact-signatures]
@@ -405,7 +417,7 @@
           constructor-exact-signatures (complete-exact-signatures
                                          class-name constructors)
           method-supports (mapv #(method-support % (:methods official)
-                                                 methods exact-signatures)
+                                                 class exact-signatures)
                                 (:methods official))
           constructor-supports (mapv #(constructor-support % (:constructors official)
                                                            constructors
@@ -638,6 +650,7 @@
     (every? #{:signature} supports) :signature
     (every? #{:missing} supports) :missing
     (some #{:missing} supports) :missing
+    (some #{:unknown} supports) :unknown
     :else :arity))
 
 (defn- combine-coverage-row [targets target-coverages official-row policy]
@@ -651,7 +664,7 @@
         support (combined-support (vals support-by-target))
         available (into #{}
                         (keep (fn [[target target-support]]
-                                (when-not (= :missing target-support) target)))
+                                (when-not (#{:missing :unknown} target-support) target)))
                         support-by-target)
         official (select-keys official-row [:kind :name :static? :params :return :type])]
     (assoc (coverage-row (:class official-row) official support policy)

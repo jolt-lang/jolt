@@ -22,6 +22,11 @@
     (str/ends-with? file-name ".cljc") 2
     :else nil))
 
+;; A source path as the repository spells it. File renders "\\" on Windows, and the
+;; fragments of every target have to name the same file to merge.
+(defn repo-path [path]
+  (str/replace path "\\" "/"))
+
 (defn- source-files [root-order root]
   (let [directory (io/file (if (= "jolt-core" root) "jolt-core/clojure" root))]
     (->> (file-seq directory)
@@ -32,7 +37,7 @@
                     :root-order root-order
                     :ext-order ext-order
                     :file file
-                    :path (.getPath file)})))
+                    :path (repo-path (.getPath file))})))
          (sort-by :path))))
 
 (defn- read-ns-form [file]
@@ -96,15 +101,25 @@
          (mapv (fn [[_ candidates]]
                  (first (sort-by (juxt :root-order :ext-order :path) candidates)))))))
 
-(defn- source-map [m root]
-  (cond-> {}
-    (:file m) (assoc :file (:file m))
-    (and root (:file m)) (assoc :repo-file (str root "/" (:file m)))
-    (:line m) (assoc :line (:line m))))
+;; A var's file is named by its place under a source root. An opt-in namespace is
+;; loaded by path (runtime-manifest), which names its vars by the checkout's
+;; absolute path; that differs per runner, and the fragments have to agree.
+(defn root-relative-file [file root path]
+  (let [file (repo-path file)]
+    (if (and root path (str/ends-with? file (str "/" path)))
+      (subs path (inc (count root)))
+      file)))
 
-(defn- var-entry [root [sym var]]
+(defn- source-map [m root path]
+  (let [file (some-> (:file m) (root-relative-file root path))]
+    (cond-> {}
+      file (assoc :file file)
+      (and root file) (assoc :repo-file (str root "/" file))
+      (:line m) (assoc :line (:line m)))))
+
+(defn- var-entry [root path [sym var]]
   (let [m (meta var)
-        source (source-map m root)]
+        source (source-map m root path)]
     (cond-> {:name (str sym)
              :macro (boolean (:macro m))
              :dynamic (boolean (:dynamic m))}
@@ -117,7 +132,7 @@
         vars (->> (ns-publics ns-symbol)
                   (filter #(public-var? m (val %)))
                   (sort-by (comp str key))
-                  (mapv #(var-entry root %)))]
+                  (mapv #(var-entry root path %)))]
     (cond-> {:name name :vars vars}
       (:doc m) (assoc :doc (:doc m))
       path (assoc :source (cond-> {:file path}

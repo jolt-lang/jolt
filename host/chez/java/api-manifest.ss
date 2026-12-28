@@ -128,13 +128,12 @@
     (cons class (jch-closure class))))
 
 (define (api-add-object-methods! methods class)
-  (when (not (jch-interface? class))
-    (for-each
-      (lambda (row)
-        (api-method-add! methods (car row) #f
-                         (if (string=? class "java.lang.Object") 'registry 'inherited)
-                         (cdr row) #f #f))
-      object-method-arities)))
+  (for-each
+    (lambda (row)
+      (api-method-add! methods (car row) #f
+                       (if (string=? class "java.lang.Object") 'registry 'inherited)
+                       (cdr row) #f #f))
+    object-method-arities))
 
 (define (api-add-class-methods! methods class)
   (when (string=? class "java.lang.Class")
@@ -232,7 +231,6 @@
 
 (define (api-methods class)
   (let ((methods (make-hashtable equal-hash equal?)))
-    (api-add-object-methods! methods class)
     (api-add-class-methods! methods class)
     (api-add-throwable-methods! methods class)
     (api-add-static-members! methods class)
@@ -240,6 +238,12 @@
     (api-add-default-table! methods class cd-default-tbl)
     (api-add-default-table! methods class fi-default-tbl)
     (api-add-native-methods! methods class)
+    ;; Every value answers Object's methods, whatever interface it is called
+    ;; through. An interface with no member of its own stays type-only: these are
+    ;; no evidence that jolt models it.
+    (when (or (not (jch-interface? class)) (fx>? (hashtable-size methods) 0)
+              (api-static-member-table class))
+      (api-add-object-methods! methods class))
     (let ((states (vector->list (hashtable-values methods))))
       (api-vec
         (map (lambda (state) (api-method-map class state))
@@ -287,6 +291,13 @@
                           '()))))))
         (api-vec '()))))
 
+;; The classes whose instance methods the tables above list in full. The rest can
+;; also answer one from a dispatch arm (register-method-arm!: File, the boxed
+;; numbers, Date, streams), and an arm is a procedure that names no methods, so for
+;; them a method with no row is unlisted, which is weaker than unsupported.
+(define api-complete-instance-dispatch
+  '("java.lang.String" "java.math.BigDecimal"))
+
 (define (api-class-entry class)
   (let* ((constructors (api-constructors class))
          (fields (api-fields class))
@@ -300,6 +311,8 @@
                                            ((jch-enum? class) "enum")
                                            (else "class")))
              (api-kw "support") (api-kw (if callable? "callable" "type-only"))
+             (api-kw "instance-dispatch")
+             (api-kw (if (member class api-complete-instance-dispatch) "complete" "partial"))
              (api-kw "supers") (api-vec (list-sort string<? (jch-direct-supers class)))
              (api-kw "constructors") constructors
              (api-kw "fields") fields

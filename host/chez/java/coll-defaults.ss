@@ -47,10 +47,7 @@
         ((fx>? from to) (throw-jvm 'IllegalArgumentException
                                    (string-append "fromIndex(" (number->string from) ") > toIndex(" (number->string to) ")")))))
 ;; toArray(), toArray(T[]) and Collection.toArray(IntFunction)
-(define (cd-to-array elems args)
-  (if (and (pair? args) (not (jolt-array? (car args))) (not (jolt-nil? (car args))))
-      (jcoll-to-array elems (list (jolt-fi-call (car args) "apply" (->num 0))))
-      (jcoll-to-array elems args)))
+(define cd-to-array jcoll-to-array)
 
 ;; ---- AbstractCollection -------------------------------------------------------------
 (define cd-collection-defaults
@@ -490,7 +487,13 @@
     ((or (rd-ifn? a) (rd-instance-of? "java.util.function.IntFunction" a))
      (cd-to-array-into obj (jolt-checkcast "[Ljava.lang.Object;" (jolt-fi-call a "apply" 0))))
     (else (no-method-throw "toArray" obj 1))))
-(def-var! "jolt.host" "collection-to-array" cd-to-array-into)
+;; Collection.toArray(IntFunction), the overload a call whose argument the compiler
+;; types an IntFunction resolves to (records-interop.ss registers it as that
+;; signature's entry). The receiver's own dispatch answers: a type that defines
+;; toArray keeps its own, and a nil receiver is a NullPointerException.
+(define (jolt-collection-to-array c f)
+  (record-method-dispatch c "toArray" (list->cseq (list f))))
+(def-var! "jolt.host" "collection-to-array" jolt-collection-to-array)
 (define (cd-map-default name argc)
   (let loop ((ds cd-map-defaults))
     (cond ((null? ds) #f)

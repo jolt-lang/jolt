@@ -189,10 +189,17 @@
 ;; over its live elements in iteration order. Written against a LIST rather than
 ;; against ArrayList's backing vector because toArray is a Collection method, not
 ;; a List one: HashSet inherits exactly this contract and shares the code below,
-;; and whatever is modeled next needs only its own element list.
+;; and whatever is modeled next needs only its own element list. An argument that
+;; is a function is Collection.toArray(IntFunction): toArray of the array it makes
+;; for a length of 0.
 (define (jcoll-to-array elems args)
   (let ((n (length elems)))
     (cond
+      ((and (pair? args) (null? (cdr args))
+            (or (rd-ifn? (car args))
+                (rd-instance-of? "java.util.function.IntFunction" (car args))))
+       (jcoll-to-array elems
+         (list (jolt-checkcast "[Ljava.lang.Object;" (jolt-fi-call (car args) "apply" (->num 0))))))
       ;; Collection.toArray() returns a new Object[], never a Clojure vector.
       ((null? args)
        (make-jolt-array (list->vector elems) 'object))
@@ -606,7 +613,7 @@
                                  (else (loop (fx+ k 1))))))))
     (cons "clear" (lambda (self) (al-clear! self) jolt-nil))
     (cons "contains" (lambda (self x) (and (memp (lambda (e) (objects-equals? x e)) (al->list self)) #t)))
-    (cons "toArray" (lambda (self . args) (cd-to-array (al->list self) args)))
+    (cons "toArray" (lambda (self . args) (jcoll-to-array (al->list self) args)))
     (cons "iterator" (lambda (self) (al-iterator self)))
     (cons "listIterator" (case-lambda ((self) (al-list-iterator self 0)) ((self i) (al-list-iterator self (jnum->exact i)))))))
 ;; ArrayList's capacity methods: trimToSize is always a structural change on the
