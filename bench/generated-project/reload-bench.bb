@@ -269,7 +269,7 @@
                                     (if (and (:expect-error step) (:ok r))
                                       "Expected syntax error, but run succeeded"
                                       (:error r)))}]
-                  (when observe! (observe! row))
+                  (when observe! (observe! (assoc row :rss-mb (:rss-mb r))))
                   (swap! rows conj row)))
               (let [all @rows
                     passed (count (filter :pass? all))
@@ -278,12 +278,13 @@
                     tiers (into (sorted-map)
                                 (for [[tier rs] (sort-by key (group-by :tier ok-rows))]
                                   [tier {:count (count rs) :median-ms (median (map :load-ms rs))}]))]
-                {:runtime label
-                 :initial-ms (:load-ms init-res)
-                 :steps (count all)
-                 :passed passed
-                 :failed failed
-                 :tiers tiers}))
+                (cond-> {:runtime label
+                         :initial-ms (:load-ms init-res)
+                         :steps (count all)
+                         :passed passed
+                         :failed failed
+                         :tiers tiers}
+                  observe! (assoc :initial-mb (:rss-mb init-res)))))
             (finally
               (delete-tree-safe! tmp))))))))
 

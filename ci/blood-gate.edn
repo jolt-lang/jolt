@@ -1,0 +1,60 @@
+;; See bench/blood-gate/README.md. No wall-clock samples belong in this file.
+{:baseline "382cd6d5c5826a3433142469a442dc7ed3f5e576"
+ :tree "7775a476ff123387b7da7a2946185566fd0cc465"
+ :compiler "0.0.22"
+ :accept []
+
+ ;; Minimum warm hits and total loaded namespaces for the recovered projects.
+ :cache {"20k/42/macro-hater" [48 50]
+         "20k/42/biz-maxxer" [47 49]
+         "20k/42/defmethod-maxxer" [52 54]
+         "20k/42/spa-reframe" [52 54]
+         "50k/7/macro-hater" [119 121]
+         "200k/13/biz-maxxer" [440 442]}
+
+ ;; The inventory is independent of the runner, so deleting a case also fails.
+ :checksums
+ {"trivial (+ 1 2)" 3
+  "lazy range 10k" 25005000
+  "group-by 10k" 17
+  "defn + fib 25" 75025
+  "regex re-seq 2k" 6000
+  "map build 10k" 10000
+  "loop/recur 500k" 375084213
+  "fib 32" 2178309
+  "tak 24 16 8" 9
+  "vec conj 200k" 200000
+  "vec transient 200k" 200000
+  "vec nth 500k" 2499750000
+  "map assoc 50k" 50000
+  "map kw-get 500k" 12500000
+  "lazy-seq pipe 200k" 999999517
+  "transduce pipe 200k" 999999517
+  "protocol dispatch 500k" 125020750000
+  "record field 500k" 21000000
+  "multimethod 200k" 9500000
+  "sorted-map 20k" 199990000
+  "regex+split 20k" 80000
+  "fiber+chan 2k" 5997000
+  "one-shot call-cc 50k" 1250325000
+  "multi-shot call/cc 2k" 6000
+  "dynamic binding 50k" 1250025000
+  "edit-chain assoc/dissoc 100k" 15001050000
+  "edit-chain update/cond-> 100k" 5001300000
+  "vector-reduce-add" 142080000
+  "vector-reduce-function" 142080000
+  "cons-chain" 2076672
+  "vector-equality" 5000
+  "map-reduce-kv" 53266500
+  "vector-pop" 102418500
+  "queue-drain" 28882500
+  "vector-rseq" 102418500
+  "persistent-set-disj" 130000
+  "vector-sort" 18420
+  "distinct-values" 109500
+  "string-case" 2055000
+  "edn-read" 300000
+  "long-array-scan" 142080000
+  "bigint-remainder" 50421037
+  "atom-swap" 20000500000
+  "metadata-roundtrip" 11249925000}}
