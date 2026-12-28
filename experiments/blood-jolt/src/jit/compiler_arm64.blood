@@ -3380,56 +3380,26 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     // The seq stub clobbered X0. Use the ordinary call path on a miss.
     let _ = a.b_label(check_a0)
 
-    // Protocol dispatch wrapper bypass (Wave 3C / tightened Wave 4B): when `PT_FLAGS` bit 9
-    // (`SP_PT_FLAG_PROTO_WRAPPER`) is set, reuse the object bound in `X0`
-    // across live `builtin_impls` atom count == 0, map check, and `arg0.type_id == cached_tid`,
-    // plus `proto_ver == cached_ver`, jumping directly to `have_callee` with the actual impl callee.
+    // Bypass a protocol wrapper only while the live builtin-impls atom
+    // holds the canonical empty map, the receiver type matches the cached
+    // method and the protocol version is unchanged.
     // Preserves `X1..X8, X11, X12` on any miss back to `check_a0`.
     a.bind_label(check_pw)
-    let pw_bi_ok = a.new_label()
-    let pw_bmap_ok = a.new_label()
     let pw_arg_ok = a.new_label()
     a.ubfx(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, 9, 1)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X9, check_a0)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X12, 48)
+    t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X12, 48)
     a.lsr_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X9, 32)
     a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X2)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
-    // Check live `builtin_impls` atom in `obj_fast`.
-    a.ldr_x_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X12, 56)
+    // Keep the live value in X13 until the IC is in hand. Other valid
+    // empty values fall back to the wrapper's regular count test.
     a.cmp_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X0)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, check_a0)
     a.add_reg_lsl(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.REG_OBJ_FAST, jolt.jit.arm64_asm.X13, 5)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X14, 0)
-    a.ubfx(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15, 0, 8)
-    a.cmp_imm(jolt.jit.arm64_asm.X10, SP_OBJ_ATOM.to_u16())
+    t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, 0)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_PLAIN_ATOM_META.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
-    a.ubfx(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15, 8, 1)
-    let _ = a.cbz_label(jolt.jit.arm64_asm.X10, check_a0)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X14, 8)
-    a.mov_imm64(jolt.jit.arm64_asm.X10, jolt.jit.host.JVAL_NIL)
-    a.cmp_reg(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X10)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, pw_bi_ok)
-    a.lsr_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15, 32)
-    a.mov_imm64(jolt.jit.arm64_asm.X14, jolt.jit.host.JVAL_TAG16_OBJ << 16u64)
-    a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X14)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
-    a.mov_w_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X15)
-    a.cmp_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X0)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, check_a0)
-    a.add_reg_lsl(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.REG_OBJ_FAST, jolt.jit.arm64_asm.X13, 5)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X14, 0)
-    a.ubfx(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15, 8, 1)
-    let _ = a.cbz_label(jolt.jit.arm64_asm.X10, check_a0)
-    a.ubfx(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15, 0, 8)
-    a.cmp_imm(jolt.jit.arm64_asm.X10, SP_OBJ_ARRAY_MAP.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, pw_bmap_ok)
-    a.cmp_imm(jolt.jit.arm64_asm.X10, SP_OBJ_HASH_MAP.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
-    a.bind_label(pw_bmap_ok)
-    a.lsr_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15, 32)
-    let _ = a.cbnz_label(jolt.jit.arm64_asm.X10, check_a0)
-    a.bind_label(pw_bi_ok)
     // Load 64B `proto_ic[ic_idx]` slot into X17.
     a.mov_w_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9)
     a.ldr_x_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PROTO_IC_LEN))
@@ -3437,8 +3407,10 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, check_a0)
     a.ldr_x_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PROTO_IC_PTR))
     a.add_reg_lsl(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X9, 6)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X17, 0)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X17, 8)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X17, 48)
+    a.cmp_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X10)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
+    t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X17, 0)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X14, check_a0)
     a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.X17, 24)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X16, check_a0)

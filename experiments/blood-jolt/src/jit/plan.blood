@@ -728,6 +728,9 @@ priv fn detect_proto_wrapper(
         .LoadConst { dst, const_word } => (dst, const_word)
         _ => return ProtoWrapperInfo.none()
     }
+    // The wrapper's temporaries must leave every original argument
+    // intact until it is copied into the protocol call.
+    if base < ac { return ProtoWrapperInfo.none() }
     if (atom_word >> 32u64) != (jolt.jit.host.JVAL_TAG16_OBJ << 16u64) {
         return ProtoWrapperInfo.none()
     }

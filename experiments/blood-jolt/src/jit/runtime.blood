@@ -5716,7 +5716,10 @@ priv fn write_proto_ic_slot(
             | (callee_max_r.to_u64() << 32u64)
             | (argc.to_u64() << 48u64)
         engine.proto_ic[off + 5u64] = callee_epc.to_u64()
-        engine.proto_ic[off + 6u64] = 0u64
+        // Protocol dispatchers start with the canonical, GC-rooted empty
+        // map. Compare identity against this root, never an arbitrary empty
+        // map whose object id could later be reused.
+        engine.proto_ic[off + 6u64] = vm.heap.empty_map_val.word
         engine.proto_ic[off + 7u64] = 0u64
     }
 }
