@@ -4482,8 +4482,9 @@ priv fn distinct_indices(
     let pos = start
     while pos < end {
         let .Some(chunk) = jolt.vm.ops.vec_chunk(heap, coll, pos) else { return .Err("missing vector leaf") }
-        for x in chunk {
+        for word in chunk {
             if pos == end { break }
+            let x = jolt.vm.value.JVal { word }
             if !(x.is_fixnum() || x.is_keyword() || x.is_nil() || x.is_bool() || x.is_char()) {
                 return .Ok(jolt.vm.value.JVal.not_found())
             }
@@ -9080,27 +9081,30 @@ priv fn exec_inner_op(
                 vm.fibers[su].regs[au] = vm.heap.empty_map_val
             } else if cnt <= jolt.vm.heap.ARRAY_MAP_THRESHOLD {
                 let base = vm.heap.pair_slab.len()
-                assert base <= std.u32.MAX_U64 - cnt
-                vm.heap.pair_slab.reserve(cnt)
+                let max_u64s = cnt * 2u64
+                assert base <= std.u32.MAX_U64 - max_u64s
+                vm.heap.pair_slab.reserve(max_u64s)
                 let cur_len: u64 = 0u64
                 for i in 0..cnt {
                     let k = vm.fibers[su].regs[bu + i * 2]
                     let v = vm.fibers[su].regs[bu + i * 2 + 1]
                     let found: Option<u64> = .None
                     for j in 0..cur_len {
-                        if jolt.vm.ops.key_matches(vm.heap, vm.heap.pair_slab[base + j].0, k) {
+                        let ek = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(base + j * 2u64) }
+                        if jolt.vm.ops.key_matches(vm.heap, ek, k) {
                             found = .Some(j)
                             break
                         }
                     }
                     if found is .Some(j) {
-                        vm.heap.pair_slab[base + j] = (vm.heap.pair_slab[base + j].0, v)
+                        vm.heap.pair_slab.set(base + j * 2u64 + 1u64, v.word)
                     } else {
-                        vm.heap.pair_slab.push((k, v))
+                        vm.heap.pair_slab.push(k.word)
+                        vm.heap.pair_slab.push(v.word)
                         cur_len += 1u64
                     }
                 }
-                if vm.heap.pair_slab.len() > 2_000_000u64 {
+                if vm.heap.pair_slab.len() > 4_000_000u64 {
                     vm.heap.alloc_bytes_since_gc += cur_len * 16u64
                 }
                 vm.fibers[su].regs[au] = jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayMap {

@@ -3611,8 +3611,8 @@ test "jolt_vm_variadic_pure_builtins_and_gc_sweep_pool" {
     let r_bxor = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_BIT_XOR, [w2_fx(1), w2_fx(2), w2_fx(4), w2_fx(8), w2_fx(15)])
     assert r_bxor is .Some(.Ok(v)) && v.as_fixnum() == 0
 
-    // GC sweep recycling pool cap (MAX_RECYCLED_VECS == 16384) & full-pool fast skip path
-    assert jolt.vm.heap.MAX_RECYCLED_VECS == 16384u64
+    // GC sweep recycling pool cap (MAX_RECYCLED_VECS == 4096) & full-pool fast skip path
+    assert jolt.vm.heap.MAX_RECYCLED_VECS == 4096u64
     let live_before = vm.heap.live_objs
     for i in 0..17000u64 {
         let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {

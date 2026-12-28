@@ -936,7 +936,9 @@ priv fn write_obj(
             let n = len.to_u64()
             let shown: u64 = 0
             for i in 0..n {
-                let pair = heap.pair_slab[base + i]
+                let slot = base + i * 2u64
+                let pk = jolt.vm.value.JVal { word: heap.pair_slab.get(slot) }
+                let pv = jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1u64) }
                 if length_exceeded(opts, shown) {
                     if shown > 0 {
                         out.push_str(", ")
@@ -947,9 +949,9 @@ priv fn write_obj(
                 if shown > 0 {
                     out.push_str(", ")
                 }
-                write_val(mut out, heap, pair.0, opts, depth + 1)
+                write_val(mut out, heap, pk, opts, depth + 1)
                 out.push_byte(' ')
-                write_val(mut out, heap, pair.1, opts, depth + 1)
+                write_val(mut out, heap, pv, opts, depth + 1)
                 shown += 1
             }
             out.push_byte('}')

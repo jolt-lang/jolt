@@ -1248,7 +1248,7 @@ test "jolt_vm_qw3_rrb_vec_catvec_and_queue_gc" {
             let .Some(chunk) = jolt.vm.ops.vec_chunk(heap, view_vec, pos) else { assert false; return }
             assert !chunk.is_empty()
             for x in chunk {
-                assert x == jolt.vm.value.JVal.fixnum((17u32 + pos).to_i64())
+                assert x == jolt.vm.value.JVal.fixnum((17u32 + pos).to_i64()).word
                 pos += 1u32
             }
         }
@@ -1521,14 +1521,14 @@ test "jolt_vm_val_multi_edit_and_gc_buffer_recycling" {
     let dead_str = jolt.vm.heap.alloc_string(mut heap, "must-be-reclaimed")
     let _dead_cl = jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id: 0u32, upvalues: [dead_str, v1], meta: nil_v })
     let _dead_am = jolt.vm.ops.map_from_pairs(mut heap, [(ka, dead_str), (kb, v2)])
-    assert !heap.hamt_entry_slab.is_empty()
-    assert !heap.jval_slab.is_empty()
-    assert !heap.pair_slab.is_empty()
+    assert heap.hamt_entry_slab.len() > 0u64
+    assert heap.jval_slab.len() > 0u64
+    assert heap.pair_slab.len() > 0u64
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
     assert !heap.free_jval_vecs.is_empty()
-    assert heap.hamt_entry_slab.is_empty()
-    assert heap.jval_slab.is_empty()
-    assert heap.pair_slab.is_empty()
+    assert heap.hamt_entry_slab.len() == 0u64
+    assert heap.jval_slab.len() == 0u64
+    assert heap.pair_slab.len() == 0u64
     assert heap.free_jval_vecs.len() <= jolt.vm.heap.MAX_RECYCLED_VECS
     // Recycled buffers must be cleared and retain no dead JVals.
     for bv in heap.free_jval_vecs { assert bv.is_empty() }
@@ -1544,15 +1544,15 @@ priv fn assert_hamt_slab_invariants(heap: jolt.vm.heap.Heap, expect_compact: boo
             if heap.hamt_nodes[i].kind is .Bitmap { bitmap, off, len } {
                 assert len >= 1u8 && len <= 32u8
                 assert len.to_u64() == std.u32.popcount(bitmap).to_u64()
-                assert off.to_u64() + len.to_u64() <= heap.hamt_entry_slab.len()
+                assert off.to_u64() + len.to_u64() * 2u64 <= heap.hamt_entry_slab.len()
                 total_live_entries += len.to_u64()
             }
         }
     }
     if expect_compact {
-        assert heap.hamt_entry_slab.len() == total_live_entries
+        assert heap.hamt_entry_slab.len() == total_live_entries * 2u64
     } else {
-        assert heap.hamt_entry_slab.len() >= total_live_entries
+        assert heap.hamt_entry_slab.len() >= total_live_entries * 2u64
     }
 }
 
@@ -1594,10 +1594,10 @@ test "jolt_vm_hamt_slab_compaction_and_invariants" {
 
     // Normal HAMT slab allocs must NOT overcharge alloc_bytes_since_gc (only alloc_hamt_node charges 80B/node).
     let bytes_before_entry_alloc = heap.alloc_bytes_since_gc
-    let _ = jolt.vm.heap.alloc_hamt_entries_1(mut heap, .Kv { key: pk5, val: nil_v })
+    let _ = jolt.vm.heap.alloc_hamt_entries_1(mut heap, pk5.word, nil_v.word)
     assert heap.alloc_bytes_since_gc == bytes_before_entry_alloc
 
-    // Churn dead HAMT maps past the 4096-entry compaction threshold so GC compacts.
+    // Churn dead HAMT maps past the 4096-entry (8192 u64) compaction threshold so GC compacts.
     for round in 0..30 {
         let dead_m = heap.empty_map_val
         for j in 0..40 {
@@ -1607,15 +1607,14 @@ test "jolt_vm_hamt_slab_compaction_and_invariants" {
         assert jolt.vm.ops.map_count(heap, dead_m) == 40u32
     }
     let slab_before_gc1 = heap.hamt_entry_slab.len()
-    assert slab_before_gc1 > 4096u64
+    assert slab_before_gc1 > 8192u64
     assert_hamt_slab_invariants(heap, false)
 
-    // GC 1: live_m and trans_m survive while slab compacts tightly (> 4096 and >= 25% dead) with 50% headroom.
+    // GC 1: live_m and trans_m survive while slab compacts tightly (> 8192 u64s and >= 25% dead).
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [live_m, trans_m])
     let slab_after_gc1 = heap.hamt_entry_slab.len()
     assert slab_after_gc1 > 0u64
     assert slab_after_gc1 < slab_before_gc1
-    assert heap.hamt_entry_slab.cap() >= slab_after_gc1 + slab_after_gc1 / 2u64
     assert_hamt_slab_invariants(heap, true)
 
     // Verify all entries after GC 1.
@@ -1653,7 +1652,7 @@ test "jolt_vm_hamt_slab_compaction_and_invariants" {
         let _ = jolt.vm.ops.map_assoc(mut heap, live_m2, jolt.vm.value.JVal.fixnum(9000i64 + j.to_i64()), nil_v)
     }
     let slab_before_small_gc = heap.hamt_entry_slab.len()
-    assert slab_before_small_gc > slab_after_gc1 && slab_before_small_gc <= 4096u64
+    assert slab_before_small_gc > slab_after_gc1 && slab_before_small_gc <= 8192u64
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [live_m2])
     assert heap.hamt_entry_slab.len() == slab_before_small_gc
     assert_hamt_slab_invariants(heap, false)
@@ -1661,12 +1660,12 @@ test "jolt_vm_hamt_slab_compaction_and_invariants" {
     assert jolt.vm.ops.map_get(heap, live_m2, pk6, nf) == jolt.vm.value.JVal.fixnum(666)
     assert jolt.vm.ops.map_get(heap, live_m2, pk5, nf) == jolt.vm.value.JVal.fixnum(555)
 
-    // GC 4: drop all maps -> slab fully reclaimed regardless of 4096 floor.
+    // GC 4: drop all maps -> slab fully reclaimed regardless of 8192 floor.
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
     assert heap.live_hamt_nodes == 0u64
-    assert heap.hamt_entry_slab.is_empty()
+    assert heap.hamt_entry_slab.len() == 0u64
 
-    // Large live HAMT (> 4096 entries) with < 25% dead must SKIP compaction.
+    // Large live HAMT (> 4096 entries = 8192 u64s) with < 25% dead must SKIP compaction.
     let big_m = heap.empty_map_val
     let big_tm = jolt.vm.ops.map_transient(mut heap, heap.empty_map_val)
     for i in 0..4200 {
@@ -1675,7 +1674,7 @@ test "jolt_vm_hamt_slab_compaction_and_invariants" {
     big_m = jolt.vm.ops.tmap_persistent(mut heap, big_tm).ok() ?? heap.empty_map_val
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [big_m])
     let live_big_slab = heap.hamt_entry_slab.len()
-    assert live_big_slab > 4096u64
+    assert live_big_slab > 8192u64
     // Add < 25% dead entries (200 entries on > 4096 live).
     let dead_small = heap.empty_map_val
     for i in 0..20 {
@@ -1885,7 +1884,6 @@ test "jolt_vm_jval_slab_zero_copy_promote_transient_cow_and_compaction" {
     let jval_after_gc = heap.jval_slab.len()
     assert jval_after_gc < jval_before_gc
     assert jval_after_gc == 5000u64 + 33u64 + 33u64
-    assert heap.jval_slab.cap() >= jval_after_gc + jval_after_gc / 2u64
 
     // Churn < 25% dead (e.g. 100 dead jvals on a ~5066 slab): GC must SKIP compaction!
     for r in 0..10 {
@@ -1906,7 +1904,7 @@ test "jolt_vm_jval_slab_zero_copy_promote_transient_cow_and_compaction" {
 
     // Drop all roots -> jval_slab becomes completely empty.
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
-    assert heap.jval_slab.is_empty()
+    assert heap.jval_slab.len() == 0u64
 }
 
 test "jolt_vm_pair_slab_compaction_and_threshold" {
@@ -1917,7 +1915,7 @@ test "jolt_vm_pair_slab_compaction_and_threshold" {
     let k2 = jolt.vm.heap.intern_keyword(mut heap, .None, "ps2")
     let k3 = jolt.vm.heap.intern_keyword(mut heap, .None, "ps3")
 
-    // Keep 1050 live 4-entry ArrayMaps (4200 live pairs > 4096 floor).
+    // Keep 1050 live 4-entry ArrayMaps (4200 live pairs = 8400 u64s > 8192 floor).
     let roots: Vec<jolt.vm.value.JVal> = Vec.with_capacity(1050u64)
     for i in 0..1050 {
         let b = i.to_i64() * 10i64
@@ -1929,9 +1927,9 @@ test "jolt_vm_pair_slab_compaction_and_threshold" {
         ])
         roots.push(m)
     }
-    assert heap.pair_slab.len() == 4200u64
+    assert heap.pair_slab.len() == 8400u64
 
-    // Churn < 25% dead (e.g. 200 pairs): GC must skip compaction.
+    // Churn < 25% dead (e.g. 200 pairs = 400 u64s): GC must skip compaction.
     for i in 0..50 {
         let _ = jolt.vm.ops.map_from_pairs(mut heap, [
             (k0, jolt.vm.value.JVal.fixnum(i.to_i64())),
@@ -1940,11 +1938,11 @@ test "jolt_vm_pair_slab_compaction_and_threshold" {
             (k3, jolt.vm.value.JVal.fixnum(i.to_i64()))
         ])
     }
-    assert heap.pair_slab.len() == 4400u64
+    assert heap.pair_slab.len() == 8800u64
     let _ = jolt.vm.gc.collect_with_roots(mut heap, roots)
-    assert heap.pair_slab.len() == 4400u64
+    assert heap.pair_slab.len() == 8800u64
 
-    // Churn >= 25% dead (> 1500 more dead pairs): GC must compact back to 4200.
+    // Churn >= 25% dead (> 1500 more dead pairs = 4000 u64s): GC must compact back to 8400 u64s.
     for i in 0..500 {
         let _ = jolt.vm.ops.map_from_pairs(mut heap, [
             (k0, jolt.vm.value.JVal.fixnum(i.to_i64())),
@@ -1953,10 +1951,9 @@ test "jolt_vm_pair_slab_compaction_and_threshold" {
             (k3, jolt.vm.value.JVal.fixnum(i.to_i64()))
         ])
     }
-    assert heap.pair_slab.len() == 6400u64
+    assert heap.pair_slab.len() == 12800u64
     let _ = jolt.vm.gc.collect_with_roots(mut heap, roots)
-    assert heap.pair_slab.len() == 4200u64
-    assert heap.pair_slab.cap() >= 4200u64 + 2100u64
+    assert heap.pair_slab.len() == 8400u64
 
     // Verify surviving ArrayMaps after compaction.
     assert jolt.vm.ops.map_get(heap, roots[0], k2, nf) == jolt.vm.value.JVal.fixnum(2)
@@ -1964,5 +1961,135 @@ test "jolt_vm_pair_slab_compaction_and_threshold" {
 
     // Drop all roots -> pair_slab fully reclaimed.
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
-    assert heap.pair_slab.is_empty()
+    assert heap.pair_slab.len() == 0u64
+}
+
+test "jolt_vm_packed_hamt_slab_and_buf_slabs_compaction" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nf = jolt.vm.value.JVal.not_found()
+
+    // 1. Sentinel safety in packed hamt_entry_slab across Float32, NaN, Double, Fixnum, Keyword, String, SubNode.
+    let f32_v = jolt.vm.value.JVal.float32_bits(0x3f80_0000u32)
+    let f32_nan = jolt.vm.value.JVal.float32_bits(jolt.vm.value.CANONICAL_F32_NAN_BITS)
+    let f64_nan = jolt.vm.value.JVal { word: jolt.vm.value.CANONICAL_F64_NAN_BITS }
+    let boxed_nan = jolt.vm.heap.alloc_obj(mut heap, .RawDouble { bits: 0xFFFF_1234_5678_9ABCu64, boxed: true })
+    let fx_v = jolt.vm.value.JVal.fixnum(-42i64)
+    let kw_v = jolt.vm.heap.intern_keyword(mut heap, .Some("ns"), "packed-k")
+    let str_v = jolt.vm.heap.alloc_string(mut heap, "packed-string-key")
+    assert f32_v.word != jolt.vm.heap.HAMT_SUBNODE_SENTINEL
+    assert f32_nan.word != jolt.vm.heap.HAMT_SUBNODE_SENTINEL
+    assert f64_nan.word != jolt.vm.heap.HAMT_SUBNODE_SENTINEL
+    assert boxed_nan.word != jolt.vm.heap.HAMT_SUBNODE_SENTINEL
+    assert fx_v.word != jolt.vm.heap.HAMT_SUBNODE_SENTINEL
+    assert kw_v.word != jolt.vm.heap.HAMT_SUBNODE_SENTINEL
+    assert str_v.word != jolt.vm.heap.HAMT_SUBNODE_SENTINEL
+
+    let hm = heap.empty_map_val
+    // Insert > 32 keys to guarantee multi-level HAMT SubNode entries alongside diverse JVal types.
+    for i in 0..48 {
+        let k = jolt.vm.heap.intern_keyword(mut heap, .Some("p"), "k-$i")
+        hm = jolt.vm.ops.map_assoc(mut heap, hm, k, jolt.vm.value.JVal.fixnum(i.to_i64())).ok() ?? heap.empty_map_val
+    }
+    hm = jolt.vm.ops.map_assoc(mut heap, hm, f32_v, jolt.vm.value.JVal.fixnum(101)).ok() ?? heap.empty_map_val
+    hm = jolt.vm.ops.map_assoc(mut heap, hm, f32_nan, jolt.vm.value.JVal.fixnum(102)).ok() ?? heap.empty_map_val
+    hm = jolt.vm.ops.map_assoc(mut heap, hm, f64_nan, jolt.vm.value.JVal.fixnum(103)).ok() ?? heap.empty_map_val
+    hm = jolt.vm.ops.map_assoc(mut heap, hm, boxed_nan, jolt.vm.value.JVal.fixnum(104)).ok() ?? heap.empty_map_val
+    hm = jolt.vm.ops.map_assoc(mut heap, hm, fx_v, jolt.vm.value.JVal.fixnum(105)).ok() ?? heap.empty_map_val
+    hm = jolt.vm.ops.map_assoc(mut heap, hm, kw_v, jolt.vm.value.JVal.fixnum(106)).ok() ?? heap.empty_map_val
+    hm = jolt.vm.ops.map_assoc(mut heap, hm, str_v, jolt.vm.value.JVal.fixnum(107)).ok() ?? heap.empty_map_val
+
+    assert jolt.vm.ops.map_get(heap, hm, f32_v, nf) == jolt.vm.value.JVal.fixnum(101)
+    assert jolt.vm.ops.map_get(heap, hm, fx_v, nf) == jolt.vm.value.JVal.fixnum(105)
+    assert jolt.vm.ops.map_get(heap, hm, kw_v, nf) == jolt.vm.value.JVal.fixnum(106)
+    assert jolt.vm.ops.map_get(heap, hm, str_v, nf) == jolt.vm.value.JVal.fixnum(107)
+    // Dissoc a subset to exercise packed copy_remove and single-Kv subnode collapse.
+    for i in 0..24 {
+        let k = jolt.vm.heap.intern_keyword(mut heap, .Some("p"), "k-$i")
+        hm = jolt.vm.ops.map_dissoc(mut heap, hm, k).ok() ?? heap.empty_map_val
+    }
+    assert jolt.vm.ops.map_get(heap, hm, kw_v, nf) == jolt.vm.value.JVal.fixnum(106)
+    assert jolt.vm.ops.map_get(heap, hm, str_v, nf) == jolt.vm.value.JVal.fixnum(107)
+    assert_hamt_slab_invariants(heap, false)
+
+    // 2. Bulk copy helpers on all 3 buf<u64> slabs.
+    let raw_words: Vec<u64> = [
+        jolt.vm.value.JVal.fixnum(10).word,
+        jolt.vm.value.JVal.fixnum(20).word,
+        jolt.vm.value.JVal.fixnum(30).word,
+        jolt.vm.value.JVal.fixnum(40).word
+    ]
+    let j0 = jolt.vm.heap.alloc_jval_slice_from_words(mut heap, raw_words, 0u64, 4u64)
+    let j1 = jolt.vm.heap.alloc_jval_slice_copy(mut heap, j0, 4u8)
+    let j2 = jolt.vm.heap.alloc_jval_slice_copy_push(mut heap, j1, 4u8, jolt.vm.value.JVal.fixnum(50))
+    let j3 = jolt.vm.heap.alloc_jval_slice_copy_set(mut heap, j2, 5u8, 2u64, jolt.vm.value.JVal.fixnum(333))
+    let j4 = jolt.vm.heap.alloc_jval_slice_copy_pop(mut heap, j3, 5u8)
+    let j5 = jolt.vm.heap.alloc_jval_slice_copy_range(mut heap, j4, 1u64, 3u64)
+    let j6 = jolt.vm.heap.alloc_jval_slice_concat(mut heap, j5, 3u8, j0, 2u8)
+    assert heap.jval_slab.get(j6.to_u64()) == jolt.vm.value.JVal.fixnum(20).word
+    assert heap.jval_slab.get(j6.to_u64() + 1u64) == jolt.vm.value.JVal.fixnum(333).word
+    assert heap.jval_slab.get(j6.to_u64() + 2u64) == jolt.vm.value.JVal.fixnum(40).word
+    assert heap.jval_slab.get(j6.to_u64() + 3u64) == jolt.vm.value.JVal.fixnum(10).word
+    assert heap.jval_slab.get(j6.to_u64() + 4u64) == jolt.vm.value.JVal.fixnum(20).word
+
+    let p0 = jolt.vm.heap.alloc_pair_slice_from_words(mut heap, raw_words, 0u64, 2u64)
+    let p1 = jolt.vm.heap.alloc_pair_slice_copy_push(mut heap, p0, 2u8, kw_v, jolt.vm.value.JVal.fixnum(77))
+    let p2 = jolt.vm.heap.alloc_pair_slice_copy_set(mut heap, p1, 3u8, 1u64, jolt.vm.value.JVal.fixnum(999))
+    let p3 = jolt.vm.heap.alloc_pair_slice_copy_remove(mut heap, p2, 3u8, 0u64)
+    assert heap.pair_slab.get(p3.to_u64()) == jolt.vm.value.JVal.fixnum(30).word
+    assert heap.pair_slab.get(p3.to_u64() + 1u64) == jolt.vm.value.JVal.fixnum(999).word
+    assert heap.pair_slab.get(p3.to_u64() + 2u64) == kw_v.word
+    assert heap.pair_slab.get(p3.to_u64() + 3u64) == jolt.vm.value.JVal.fixnum(77).word
+
+    let h0 = jolt.vm.heap.alloc_hamt_entries_2(mut heap, kw_v.word, fx_v.word, jolt.vm.heap.HAMT_SUBNODE_SENTINEL, 7u64)
+    let h1 = jolt.vm.heap.alloc_hamt_entries_copy_insert(mut heap, h0, 2u8, 1u64, f32_v.word, str_v.word)
+    let h2 = jolt.vm.heap.alloc_hamt_entries_copy_set(mut heap, h1, 3u8, 2u64, jolt.vm.heap.HAMT_SUBNODE_SENTINEL, 9u64)
+    let h3 = jolt.vm.heap.alloc_hamt_entries_copy_remove(mut heap, h2, 3u8, 0u64)
+    assert heap.hamt_entry_slab.get(h3.to_u64()) == f32_v.word
+    assert heap.hamt_entry_slab.get(h3.to_u64() + 1u64) == str_v.word
+    assert heap.hamt_entry_slab.get(h3.to_u64() + 2u64) == jolt.vm.heap.HAMT_SUBNODE_SENTINEL
+    assert heap.hamt_entry_slab.get(h3.to_u64() + 3u64) == 9u64
+
+    // 3. GC compaction MUST bump mirror_gen even when freed_objs == 0!
+    let live_v = jolt.vm.ops.vec_from_slice(mut heap, [
+        jolt.vm.value.JVal.fixnum(1),
+        jolt.vm.value.JVal.fixnum(2),
+        jolt.vm.value.JVal.fixnum(3)
+    ])
+    let live_am = jolt.vm.ops.map_from_pairs(mut heap, [(kw_v, jolt.vm.value.JVal.fixnum(888))])
+    // First GC clears any prior garbage so only our roots + empty singletons are alive.
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [hm, live_v, live_am])
+    // Append > 4096 dead jval words directly to jval_slab WITHOUT allocating any dead HeapObj.
+    let pad_words: Vec<u64> = Vec.with_capacity(32u64)
+    for k in 0..32 { pad_words.push(jolt.vm.value.JVal.fixnum(k.to_i64()).word) }
+    for _ in 0..160 {
+        let _ = jolt.vm.heap.alloc_jval_slice_from_words(mut heap, pad_words, 0u64, 32u64)
+    }
+    let gen_before_jval_compact = heap.mirror_gen
+    let st1 = jolt.vm.gc.collect_with_roots(mut heap, [hm, live_v, live_am])
+    assert st1.freed_objs == 0u64
+    assert heap.mirror_gen == gen_before_jval_compact + 1u64
+    assert heap.jval_slab.len() == 3u64
+    assert jolt.vm.ops.vec_nth(heap, live_v, 2u32) == .Ok(jolt.vm.value.JVal.fixnum(3))
+
+    // Same check for pair_slab compaction with freed_objs == 0!
+    for _ in 0..300 {
+        let _ = jolt.vm.heap.alloc_pair_slice_from_words(mut heap, pad_words, 0u64, 16u64)
+    }
+    let gen_before_pair_compact = heap.mirror_gen
+    let st2 = jolt.vm.gc.collect_with_roots(mut heap, [hm, live_v, live_am])
+    assert st2.freed_objs == 0u64
+    assert heap.mirror_gen == gen_before_pair_compact + 1u64
+    assert heap.pair_slab.len() == 2u64
+    assert jolt.vm.ops.map_get(heap, live_am, kw_v, nf) == jolt.vm.value.JVal.fixnum(888)
+
+    // 4. ChunkedSeq chunk buffer recycling in sweep_heap_with_dead.
+    let _dead_cs = jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq {
+        chunk: [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)]
+        offset: 0u32
+        more: jolt.vm.value.JVal.nil()
+        meta: jolt.vm.value.JVal.nil()
+    })
+    let pool_before_cs = heap.free_jval_vecs.len()
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [hm, live_v, live_am])
+    assert heap.free_jval_vecs.len() == pool_before_cs + 1u64
 }

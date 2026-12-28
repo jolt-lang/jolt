@@ -84,7 +84,7 @@ priv fn try_transform(
             let .Some(xs) = jolt.vm.ops.vec_chunk(vm.heap, vec_val, idx) else { return .None }
             if xs.len() < n { return .None }
             for i in 0..n {
-                if !append(mut out, hid, mut plan, filter, xs[i]) { return .None }
+                if !append(mut out, hid, mut plan, filter, jolt.vm.value.JVal { word: xs[i] }) { return .None }
             }
             .Some(move out)
         }

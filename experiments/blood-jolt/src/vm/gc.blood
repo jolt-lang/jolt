@@ -277,7 +277,7 @@ pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
             let base = tail_off.to_u64()
             let n = tail_len.to_u64()
             for i in 0..n {
-                mark_value(mut gc, heap, heap.jval_slab[base + i])
+                mark_value(mut gc, heap, jolt.vm.value.JVal { word: heap.jval_slab.get(base + i) })
             }
             mark_value(mut gc, heap, meta)
         }
@@ -295,9 +295,9 @@ pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
             let base = off.to_u64()
             let n = len.to_u64()
             for i in 0..n {
-                let pair = heap.pair_slab[base + i]
-                mark_value(mut gc, heap, pair.0)
-                mark_value(mut gc, heap, pair.1)
+                let slot = base + i * 2u64
+                mark_value(mut gc, heap, jolt.vm.value.JVal { word: heap.pair_slab.get(slot) })
+                mark_value(mut gc, heap, jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1u64) })
             }
             mark_value(mut gc, heap, meta)
         }
@@ -486,7 +486,7 @@ priv fn trace_vec_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) {
             let base = off.to_u64()
             let n = len.to_u64()
             for i in 0..n {
-                mark_value(mut gc, heap, heap.jval_slab[base + i])
+                mark_value(mut gc, heap, jolt.vm.value.JVal { word: heap.jval_slab.get(base + i) })
             }
         }
     }
@@ -503,14 +503,14 @@ priv fn trace_hamt_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) 
             let base = off.to_u64()
             let n = len.to_u64()
             for i in 0..n {
-                match heap.hamt_entry_slab[base + i] {
-                    .Kv { key, val } => {
-                        mark_value(mut gc, heap, key)
-                        mark_value(mut gc, heap, val)
-                    }
-                    .SubNode { node_id: cid } => {
-                        mark_hamt_node(mut gc, heap, cid)
-                    }
+                let slot = base + i * 2u64
+                let w0 = heap.hamt_entry_slab.get(slot)
+                let w1 = heap.hamt_entry_slab.get(slot + 1u64)
+                if w0 == jolt.vm.heap.HAMT_SUBNODE_SENTINEL {
+                    mark_hamt_node(mut gc, heap, w1.to_u32())
+                } else {
+                    mark_value(mut gc, heap, jolt.vm.value.JVal { word: w0 })
+                    mark_value(mut gc, heap, jolt.vm.value.JVal { word: w1 })
                 }
             }
         }
@@ -615,6 +615,7 @@ pub fn sweep_heap_with_dead(
     if dead_obj_est > 0u64 {
         heap.free_objs.reserve(dead_obj_est)
     }
+    let jval_pool_open = heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS
     let w = obj_words
     while w > 0u64 {
         w -= 1u64
@@ -660,9 +661,10 @@ pub fn sweep_heap_with_dead(
                     }
                     heap.objs[i].alive = false
                     heap.objs[i].gen = old_gen + 1u32
-                    let can_recycle = if heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+                    let can_recycle = if jval_pool_open {
                         match heap.objs[i].obj {
                             .Closure { upvalues, .. } => !upvalues.is_empty() && upvalues.len() <= 16u64
+                            .ChunkedSeq { chunk, .. } => !chunk.is_empty() && chunk.len() <= 32u64
                             _ => false
                         }
                     } else {
@@ -674,6 +676,12 @@ pub fn sweep_heap_with_dead(
                             .Closure { upvalues, .. } => {
                                 upvalues.clear()
                                 heap.free_jval_vecs.push(move upvalues)
+                                jval_pool_open = heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS
+                            }
+                            .ChunkedSeq { chunk, .. } => {
+                                chunk.clear()
+                                heap.free_jval_vecs.push(move chunk)
+                                jval_pool_open = heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS
                             }
                             _ => ()
                         }
@@ -756,8 +764,8 @@ pub fn sweep_heap_with_dead(
             heap.vec_alive_bits[vw] = alive_w
         }
     }
-    compact_jval_slab(mut heap)
-    compact_pair_slab(mut heap)
+    let jval_compacted = compact_jval_slab(mut heap)
+    let pair_compacted = compact_pair_slab(mut heap)
 
     let freed_hamt_nodes: u64 = 0
     let hw = heap.hamt_alive_bits.len()
@@ -791,7 +799,7 @@ pub fn sweep_heap_with_dead(
             heap.hamt_alive_bits[hw] = alive_w
         }
     }
-    compact_hamt_entry_slab(mut heap)
+    let _ = compact_hamt_entry_slab(mut heap)
 
     let freed_btree_nodes: u64 = 0
     let bw = heap.btree_alive_bits.len()
@@ -825,7 +833,7 @@ pub fn sweep_heap_with_dead(
         }
     }
 
-    if freed_objs > 0u64 {
+    if freed_objs > 0u64 || jval_compacted || pair_compacted {
         heap.mirror_gen += 1u64
         heap.dirty_objs.clear()
     }
@@ -867,13 +875,13 @@ pub fn sweep_heap_with_dead(
 }
 
 @overflow(wrap)
-priv fn compact_hamt_entry_slab(mut heap: jolt.vm.heap.Heap) {
-    if heap.hamt_entry_slab.is_empty() {
-        return
+priv fn compact_hamt_entry_slab(mut heap: jolt.vm.heap.Heap) -> bool {
+    if heap.hamt_entry_slab.len() == 0u64 {
+        return false
     }
     if heap.live_hamt_nodes == 0u64 {
-        heap.hamt_entry_slab = []
-        return
+        heap.hamt_entry_slab = std.buf.new<u64>()
+        return true
     }
     let hlen = heap.hamt_nodes.len()
     let live_entries: u64 = 0u64
@@ -893,16 +901,20 @@ priv fn compact_hamt_entry_slab(mut heap: jolt.vm.heap.Heap) {
             }
         }
     }
-    if live_entries == 0u64 {
-        heap.hamt_entry_slab = []
-        return
+    let live_u64s = live_entries * 2u64
+    if live_u64s == 0u64 {
+        heap.hamt_entry_slab = std.buf.new<u64>()
+        return true
     }
-    if heap.hamt_entry_slab.len() <= 4096u64 || live_entries * 4u64 >= heap.hamt_entry_slab.len() * 3u64 {
-        return
+    if heap.hamt_entry_slab.len() <= 8192u64 || live_u64s * 4u64 >= heap.hamt_entry_slab.len() * 3u64 {
+        return false
     }
-    let half = live_entries / 2u64
-    let headroom = if half < 65536u64 { half } else { 65536u64 }
-    let new_slab: Vec<jolt.vm.heap.HamtEntry> = Vec.with_capacity(live_entries + headroom)
+    let quarter = live_u64s / 4u64
+    let headroom = if quarter < 16_384u64 { quarter } else { 16_384u64 }
+    let new_slab: buf<u64> = std.buf.new<u64>()
+    new_slab.reserve(live_u64s + headroom)
+    let old_slab = std.mem.replace(mut heap.hamt_entry_slab, std.buf.new<u64>())
+    let old_view = old_slab.view_of()
     for aw_i in 0..heap.hamt_alive_bits.len() {
         let cur = heap.hamt_alive_bits[aw_i]
         if cur != 0u64 {
@@ -917,25 +929,27 @@ priv fn compact_hamt_entry_slab(mut heap: jolt.vm.heap.Heap) {
                         _ => .None
                     }
                     if bm_info is .Some((bitmap, off, len)) {
-                        let new_off = new_slab.len().to_u32()
-                        let src = off.to_u64()
-                        let n = len.to_u64()
-                        for j in 0..n {
-                            new_slab.push(heap.hamt_entry_slab[src + j])
+                        let n_u64s = len.to_u64() * 2u64
+                        if n_u64s > 0u64 {
+                            let new_off = new_slab.len()
+                            new_slab.copy_from_slice(new_off, old_view, off.to_u64(), n_u64s)
+                            heap.hamt_nodes[idx].kind = .Bitmap { bitmap, off: new_off.to_u32(), len }
+                        } else if off != 0u32 {
+                            heap.hamt_nodes[idx].kind = .Bitmap { bitmap, off: 0u32, len: 0u8 }
                         }
-                        heap.hamt_nodes[idx].kind = .Bitmap { bitmap, off: new_off, len }
                     }
                 }
             }
         }
     }
     heap.hamt_entry_slab = move new_slab
+    true
 }
 
 @overflow(wrap)
-priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap) {
-    if heap.jval_slab.is_empty() {
-        return
+priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap) -> bool {
+    if heap.jval_slab.len() == 0u64 {
+        return false
     }
     let olen = heap.objs.len()
     let vlen = heap.vec_nodes.len()
@@ -973,15 +987,18 @@ priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap) {
         }
     }
     if live_jvals == 0u64 {
-        heap.jval_slab = []
-        return
+        heap.jval_slab = std.buf.new<u64>()
+        return true
     }
     if heap.jval_slab.len() <= 4096u64 || live_jvals * 4u64 >= heap.jval_slab.len() * 3u64 {
-        return
+        return false
     }
-    let half = live_jvals / 2u64
-    let headroom = if half < 65536u64 { half } else { 65536u64 }
-    let new_slab: Vec<jolt.vm.value.JVal> = Vec.with_capacity(live_jvals + headroom)
+    let quarter = live_jvals / 4u64
+    let headroom = if quarter < 16_384u64 { quarter } else { 16_384u64 }
+    let new_slab: buf<u64> = std.buf.new<u64>()
+    new_slab.reserve(live_jvals + headroom)
+    let old_slab = std.mem.replace(mut heap.jval_slab, std.buf.new<u64>())
+    let old_view = old_slab.view_of()
     for aw_i in 0..heap.obj_alive_bits.len() {
         let cur = heap.obj_alive_bits[aw_i]
         if cur != 0u64 {
@@ -1000,16 +1017,13 @@ priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap) {
                     if vec_info is .Some((meta, count, root, tail_off, hash_cache, shift, tail_len, has_hash)) {
                         let n = tail_len.to_u64()
                         if n > 0u64 {
-                            let new_off = new_slab.len().to_u32()
-                            let src = tail_off.to_u64()
-                            for j in 0..n {
-                                new_slab.push(heap.jval_slab[src + j])
-                            }
+                            let new_off = new_slab.len()
+                            new_slab.copy_from_slice(new_off, old_view, tail_off.to_u64(), n)
                             heap.objs[idx].obj = .Vector {
                                 meta
                                 count
                                 root
-                                tail_off: new_off
+                                tail_off: new_off.to_u32()
                                 hash_cache
                                 shift
                                 tail_len
@@ -1048,12 +1062,9 @@ priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap) {
                     if leaf_info is .Some((off, len)) {
                         let n = len.to_u64()
                         if n > 0u64 {
-                            let new_off = new_slab.len().to_u32()
-                            let src = off.to_u64()
-                            for j in 0..n {
-                                new_slab.push(heap.jval_slab[src + j])
-                            }
-                            heap.vec_nodes[idx].kind = .Leaf { off: new_off, len }
+                            let new_off = new_slab.len()
+                            new_slab.copy_from_slice(new_off, old_view, off.to_u64(), n)
+                            heap.vec_nodes[idx].kind = .Leaf { off: new_off.to_u32(), len }
                         } else if off != 0u32 {
                             heap.vec_nodes[idx].kind = .Leaf { off: 0u32, len: 0u8 }
                         }
@@ -1063,12 +1074,13 @@ priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap) {
         }
     }
     heap.jval_slab = move new_slab
+    true
 }
 
 @overflow(wrap)
-priv fn compact_pair_slab(mut heap: jolt.vm.heap.Heap) {
-    if heap.pair_slab.is_empty() {
-        return
+priv fn compact_pair_slab(mut heap: jolt.vm.heap.Heap) -> bool {
+    if heap.pair_slab.len() == 0u64 {
+        return false
     }
     let olen = heap.objs.len()
     let live_pairs: u64 = 0u64
@@ -1088,16 +1100,20 @@ priv fn compact_pair_slab(mut heap: jolt.vm.heap.Heap) {
             }
         }
     }
-    if live_pairs == 0u64 {
-        heap.pair_slab = []
-        return
+    let live_u64s = live_pairs * 2u64
+    if live_u64s == 0u64 {
+        heap.pair_slab = std.buf.new<u64>()
+        return true
     }
-    if heap.pair_slab.len() <= 4096u64 || live_pairs * 4u64 >= heap.pair_slab.len() * 3u64 {
-        return
+    if heap.pair_slab.len() <= 8192u64 || live_u64s * 4u64 >= heap.pair_slab.len() * 3u64 {
+        return false
     }
-    let half = live_pairs / 2u64
-    let headroom = if half < 65536u64 { half } else { 65536u64 }
-    let new_slab: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(live_pairs + headroom)
+    let quarter = live_u64s / 4u64
+    let headroom = if quarter < 16_384u64 { quarter } else { 16_384u64 }
+    let new_slab: buf<u64> = std.buf.new<u64>()
+    new_slab.reserve(live_u64s + headroom)
+    let old_slab = std.mem.replace(mut heap.pair_slab, std.buf.new<u64>())
+    let old_view = old_slab.view_of()
     for aw_i in 0..heap.obj_alive_bits.len() {
         let cur = heap.obj_alive_bits[aw_i]
         if cur != 0u64 {
@@ -1114,16 +1130,13 @@ priv fn compact_pair_slab(mut heap: jolt.vm.heap.Heap) {
                         _ => .None
                     }
                     if am_info is .Some((meta, off, hash_cache, len, has_hash)) {
-                        let n = len.to_u64()
-                        if n > 0u64 {
-                            let new_off = new_slab.len().to_u32()
-                            let src = off.to_u64()
-                            for j in 0..n {
-                                new_slab.push(heap.pair_slab[src + j])
-                            }
+                        let n_u64s = len.to_u64() * 2u64
+                        if n_u64s > 0u64 {
+                            let new_off = new_slab.len()
+                            new_slab.copy_from_slice(new_off, old_view, off.to_u64(), n_u64s)
                             heap.objs[idx].obj = .ArrayMap {
                                 meta
-                                off: new_off
+                                off: new_off.to_u32()
                                 hash_cache
                                 len
                                 has_hash
@@ -1143,6 +1156,7 @@ priv fn compact_pair_slab(mut heap: jolt.vm.heap.Heap) {
         }
     }
     heap.pair_slab = move new_slab
+    true
 }
 
 pub fn sweep_heap(mut heap: jolt.vm.heap.Heap) -> GcStats {

@@ -6630,9 +6630,13 @@ priv fn run_sparkplug_test_vm_with_host(
 }
 
 test "jolt_jit_wave2b_ctx_layout_and_flags" {
-    assert jolt.jit.host.CTX_SLOT_COUNT == 197u64
+    assert jolt.jit.host.CTX_SLOT_COUNT == 201u64
     assert jolt.jit.host.CTX_PENDING_ATOM == 195u64
     assert jolt.jit.host.CTX_CONS_NEXT == 196u64
+    assert jolt.jit.host.CTX_JVAL_SLAB_PTR == 197u64
+    assert jolt.jit.host.CTX_JVAL_SLAB_LEN == 198u64
+    assert jolt.jit.host.CTX_PAIR_SLAB_PTR == 199u64
+    assert jolt.jit.host.CTX_PAIR_SLAB_LEN == 200u64
     assert jolt.jit.host.CTX_MAP_POOL_PTR == 43u64
     assert jolt.jit.host.CTX_MAP_POOL_LEN == 44u64
     assert jolt.jit.host.CTX_FIELD_IC_PTR == 45u64
@@ -8641,9 +8645,9 @@ test "jolt_jit_wave4a_atom_fast_leaves_and_slab_conj" {
             assert res.is_ok()
             // 1 + 25 + 1 + 40 + 0 - 1 + 33 + 34 = 133
             assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 133i64
-            // 3 atom misses + 1 empty make-vec + 35 conj + 1 first vec_tail_cache init = 40 yields
-            // (OP_DEREF x2 and the second OP_NTH v[34] hit inline mirror with ZERO yields!)
-            assert yields == 40u64
+            // 3 atom misses + 1 empty make-vec + 35 conj = 39 yields
+            // (OP_DEREF x2 and BOTH OP_NTH v[33] & v[34] hit direct jval_slab mirror with ZERO yields!)
+            assert yields == 39u64
         }
     }
 }
@@ -8850,6 +8854,159 @@ test "jolt_jit_sparkplug_literal_map_projections" {
                 // A duplicate key must invoke the VM's normal map construction.
                 if mode != 4 { assert vm.heap.pair_slab.len() == before }
             }
+        }
+    }
+}
+
+test "jolt_jit_direct_slab_nth_and_array_map_get_across_growth_and_gc" {
+    // 1. Verify ARM64 & x86-64 parity codegen for direct CTX_JVAL_SLAB_* and CTX_PAIR_SLAB_*.
+    let msa = jolt.jit.arm64_asm.AsmBuf.new()
+    jolt.jit.compiler_arm64.emit_sparkplug_map_get_stub(mut msa)
+    let .Ok(arm_stub) = msa.try_finish() else { assert false; return }
+    assert arm_stub.len() >= 32u64
+
+    let msx = jolt.jit.x64_asm.AsmBuf.new()
+    jolt.jit.compiler_x64.emit_sparkplug_map_get_stub_x64(mut msx)
+    let .Ok(x64_stub) = msx.try_finish() else { assert false; return }
+    assert x64_stub.len() >= 32u64
+
+    // 2. Live execution: allocate 31,000 4-entry ArrayMaps (248k+ u64s, exceeding old map_pool limits across growth & GC)
+    // and 5,200 32-element Vectors (166k+ u64s across growth & GC) + rooted 40-elem Vector tail.
+    // Every OP_GET on ArrayMap and every OP_NTH on rootless/rooted Vector tail must hit inline via direct slab pointers (0 yields!).
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let vm = jolt.vm.eval.Vm.new()
+            let k0 = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "ds0")
+            let k1 = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "ds1")
+            let k2 = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "ds2")
+            let k3 = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "ds3")
+            let consts: Vec<jolt.vm.value.JVal> = [
+                k0,
+                k1,
+                k2,
+                k3,
+                jolt.vm.value.JVal.fixnum(31000i64),
+                jolt.vm.value.JVal.fixnum(5200i64)
+            ]
+
+            // Register layout:
+            // r0 = acc
+            // r1 = i, r2 = limit, r3 = cond, r4 = map / vec, r5 = tmp / idx
+            // r6..r13 = k0, v0, k1, v1, k2, v2, k3, v3 (8 regs for 4-pair OP_MAKE_MAP)
+            // r16..r47 = 32 elements for OP_MAKE_VEC
+            let code: Vec<u32> = []
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 0i16))      // acc = 0
+
+            // Phase A: 31,000 iterations of OP_MAKE_MAP(4 pairs) + 2x OP_GET (k1, k3)
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 6u8, 0u16))       // r6 = k0
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 8u8, 1u16))       // r8 = k1
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 10u8, 2u16))      // r10 = k2
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 12u8, 3u16))      // r12 = k3
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16))     // i = 0
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 4u16))       // lim = 31000
+            let map_loop_pc = code.len()
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 3u8, 1u8, 2u8))
+            let map_exit_j = code.len()
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8, 0i16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8))         // v0 = i
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 9u8, 1u8, 0u8))          // v1 = i + 1
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 11u8, 9u8, 0u8))         // v2 = i + 2
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 13u8, 11u8, 0u8))        // v3 = i + 3
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_MAP, 4u8, 6u8, 4u8))     // r4 = {k0..k3}
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 5u8, 4u8, 8u8))          // r5 = (get r4 k1)
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 5u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 5u8, 4u8, 12u8))         // r5 = (get r4 k3)
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 5u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8))
+            let map_back = map_loop_pc.to_i64() - (code.len().to_i64() + 1i64)
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, map_back.to_i16()))
+            let map_after_pc = code.len()
+            code[map_exit_j] = jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8, (map_after_pc.to_i64() - map_exit_j.to_i64() - 1i64).to_i16())
+
+            // Phase B: 5,200 iterations of OP_MAKE_VEC(32 elems) + OP_NTH at idx 0, 1, 15, 31
+            for slot_i in 0..32 {
+                code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, (16 + slot_i).to_u8(), slot_i.to_i16()))
+            }
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16))     // i = 0
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 5u16))       // lim = 5200
+            let vec_loop_pc = code.len()
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 3u8, 1u8, 2u8))
+            let vec_exit_j = code.len()
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8, 0i16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 31u8, 1u8, 0u8))        // r31 (idx 15) = i
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 47u8, 1u8, 0u8))         // r47 (idx 31) = i + 1
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_VEC, 4u8, 16u8, 32u8))   // r4 = 32-elem vec
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 5u8, 15i16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 5u8, 4u8, 5u8))          // r4[15] == i
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 5u8))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 5u8, 31i16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 5u8, 4u8, 5u8))          // r4[31] == i + 1
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 5u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8))
+            let vec_back = vec_loop_pc.to_i64() - (code.len().to_i64() + 1i64)
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, vec_back.to_i16()))
+            let vec_after_pc = code.len()
+            code[vec_exit_j] = jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8, (vec_after_pc.to_i64() - vec_exit_j.to_i64() - 1i64).to_i16())
+
+            // Phase C: Build 40-element rooted vector via OP_CONJ and read rooted tail idx 39 via OP_NTH (0 yields!)
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_VEC, 4u8, 0u8, 0u8))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 40i16))
+            let conj_loop_pc = code.len()
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 3u8, 1u8, 2u8))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8, 3i16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CONJ, 4u8, 4u8, 1u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8))
+            let conj_back = conj_loop_pc.to_i64() - (code.len().to_i64() + 1i64)
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, conj_back.to_i16()))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 5u8, 39i16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 5u8, 4u8, 5u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 5u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+
+            let p = make_proto("w5_direct_slabs", 0u16, 48u16, code, consts)
+            assert jolt.vm.bytecode.verify_proto(p).is_ok()
+            let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(p) else { assert false; return }
+            let .Ok(ca) = jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(plan, vm.ics.get_var, vm.env.vars.len(), jolt.vm.value.NO_ID, 0u32) else { assert false; return }
+            let .Ok(cx) = jolt.jit.compiler_x64.compile_sparkplug_x64_full(plan, vm.ics.get_var, vm.env.vars.len(), jolt.vm.value.NO_ID, 0u32) else { assert false; return }
+            assert ca.code.len() > 0u64 && cx.code.len() > 0u64
+
+            let pid = jolt.vm.eval.register_proto(mut vm, p).ok() ?? 0u32
+            vm.protos[pid.to_u64()].call_count = 5u64
+            vm.heap.next_gc_threshold = 4096u64
+
+            let slot = setup_manual_frame(mut vm, pid, [])
+            let su = slot.to_u64()
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.fibers[su].state = .Ready
+            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            engine.immutable_protos = true
+            engine.sparkplug_enabled = true
+            engine.hot_threshold = 1u64
+            jolt.jit.runtime.jit_run_scheduler_with_gc(mut engine, mut vm) { mut vm2, is_gc, _hid, _hargs =>
+                if is_gc {
+                    let _ = jolt.vm.eval.collect_vm_gc(mut vm2)
+                }
+                .Ok(jolt.vm.value.JVal.nil())
+            }
+            assert vm.fibers[su].state is .Done
+            // Expected sum:
+            // Phase A: sum_{i=0..30999} ((i + 1) + (i + 3)) = 31000 * 30999 + 31000 * 4 = 961_093_000
+            // Phase B: sum_{i=0..5199} (i + (i + 1)) = 5200 * 5199 + 5200 = 27_040_000
+            // Phase C: 39
+            let want_sum: i64 = 961_093_000i64 + 27_040_000i64 + 39i64
+            assert vm.fibers[su].result.as_fixnum() == want_sum
+            // Must have crossed multiple GC cycles with slab compaction.
+            assert vm.heap.gc_collections > 0u64
+            // Direct slab reads never touch map_pool or vec_tail_cache!
+            assert engine.map_pool_len == 0u64
+            assert engine.vec_tail_cache_len == 0u64
+            // Exact yield count: 31000 OP_MAKE_MAP + 5200 OP_MAKE_VEC + 1 empty OP_MAKE_VEC + 40 OP_CONJ = 36241 yields.
+            // ZERO yields from 62,000 OP_GETs and 10,401 OP_NTHs!
+            assert engine.sparkplug_helper_yields == 36241u64
         }
     }
 }

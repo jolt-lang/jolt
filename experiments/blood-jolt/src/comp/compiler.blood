@@ -2546,7 +2546,7 @@ priv fn has_user_meta(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
                 let base = off.to_u64()
                 let n = len.to_u64()
                 for i in 0..n {
-                    let k = heap.pair_slab[base + i].0
+                    let k = jolt.vm.value.JVal { word: heap.pair_slab.get(base + i * 2u64) }
                     if jolt.comp.form.is_bare_kw_eq(heap, k, "line")
                         || jolt.comp.form.is_bare_kw_eq(heap, k, "column")
                         || jolt.comp.form.is_bare_kw_eq(heap, k, "file")

@@ -456,7 +456,7 @@ pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jol
                 let pos = 0u32
                 while pos < count {
                     let .Some(chunk) = jolt.vm.ops.vec_chunk(heap, cur, pos) else { break }
-                    out.items.copy_from_slice(out.len(), chunk, 0, chunk.len())
+                    for word in chunk { out.push(jolt.vm.value.JVal { word }) }
                     pos += chunk.len().to_u32()
                 }
                 break
@@ -1521,7 +1521,7 @@ priv fn chunk_vec_items(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<j
                     let n = tail_len.to_u64()
                     let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
                     for i in 0..n {
-                        out.push(heap.jval_slab[base + i])
+                        out.push(jolt.vm.value.JVal { word: heap.jval_slab.get(base + i) })
                     }
                     return move out
                 }

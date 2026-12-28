@@ -856,7 +856,7 @@ pub fn seq_items(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.
                 let n = tail_len.to_u64()
                 out.reserve(n)
                 for i in 0..n {
-                    out.push(heap.jval_slab[base + i])
+                    out.push(jolt.vm.value.JVal { word: heap.jval_slab.get(base + i) })
                 }
                 return out
             }

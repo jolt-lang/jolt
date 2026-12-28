@@ -3876,17 +3876,17 @@ pub fn emit_sparkplug_map_get_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.cmp_imm(jolt.jit.arm64_asm.X9, SP_OBJ_ARRAY_MAP.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, try_hm)
 
-    // ArrayMap flat probe.
+    // ArrayMap flat probe (direct zero-copy read from Heap.pair_slab).
     a.lsr_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X13, 32)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X10, hit_nf)
     a.ubfx(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X13, 11, 1)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X9, miss_lbl)
     a.ldr_x_imm(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X14, 8)
     a.add_reg_lsl(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X10, 1)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_MAP_POOL_LEN))
+    a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PAIR_SLAB_LEN))
     a.cmp_reg(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X9)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HI, miss_lbl)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_MAP_POOL_PTR))
+    a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PAIR_SLAB_PTR))
     a.add_reg_lsl(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, 3)
     a.add_reg_lsl(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X15, 3)
     a.bind_label(arr_loop)
@@ -5759,7 +5759,7 @@ pub fn compile_sparkplug_arm64_full(
                 let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, slow_lbl)
                 a.ubfx(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X13, 9, 1)
                 let _ = a.cbz_label(jolt.jit.arm64_asm.X10, try_std_trie)
-                // Rootless vector: idx == 0 -> OF_WORD1; idx == 1 -> OF_WORD2; idx >= 2 -> vec_tail_cache[coff + idx].
+                // Rootless vector: idx == 0 -> OF_WORD1; idx == 1 -> OF_WORD2; idx >= 2 -> jval_slab[tail_off + idx].
                 let _ = a.cbnz_label(jolt.jit.arm64_asm.X3, try_1)
                 a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, 8)
                 let _ = a.b_label(hit_lbl)
@@ -5775,10 +5775,10 @@ pub fn compile_sparkplug_arm64_full(
                 let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, slow_lbl)
                 a.lsr_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X9, 32)
                 a.add_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X3)
-                a.ldr_x_imm(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_VEC_CACHE_LEN))
+                a.ldr_x_imm(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_JVAL_SLAB_LEN))
                 a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X11)
                 let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, slow_lbl)
-                a.ldr_x_imm(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_VEC_CACHE_PTR))
+                a.ldr_x_imm(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_JVAL_SLAB_PTR))
                 a.ldr_x_reg_scaled(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X10)
                 let _ = a.b_label(hit_lbl)
 
@@ -5835,10 +5835,10 @@ pub fn compile_sparkplug_arm64_full(
                 let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, slow_lbl)
                 a.lsr_imm(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X9, 32)
                 a.add_reg(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X10)
-                a.ldr_x_imm(jolt.jit.arm64_asm.X12, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_VEC_CACHE_LEN))
+                a.ldr_x_imm(jolt.jit.arm64_asm.X12, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_JVAL_SLAB_LEN))
                 a.cmp_reg(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X12)
                 let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, slow_lbl)
-                a.ldr_x_imm(jolt.jit.arm64_asm.X12, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_VEC_CACHE_PTR))
+                a.ldr_x_imm(jolt.jit.arm64_asm.X12, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_JVAL_SLAB_PTR))
                 a.ldr_x_reg_scaled(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X12, jolt.jit.arm64_asm.X11)
 
                 a.bind_label(hit_lbl)

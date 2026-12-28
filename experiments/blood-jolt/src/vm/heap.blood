@@ -22,7 +22,7 @@ pub const ESCAPE_SPENT: u8 = 1
 pub const ESCAPE_EXPIRED: u8 = 2
 
 pub const GC_MIN_THRESHOLD: u64 = 256
-pub const MAX_RECYCLED_VECS: u64 = 16384
+pub const MAX_RECYCLED_VECS: u64 = 4096
 
 // ============================================================================
 // Persistent 32-way Vector Trie Node Pool
@@ -46,11 +46,11 @@ pub struct VecNodeSlot {
 // Persistent 32-way HAMT Node Pool
 // ============================================================================
 
-@derive(Copy, Eq, Show)
-pub enum HamtEntry {
-    Kv { key: jolt.vm.value.JVal, val: jolt.vm.value.JVal }
-    SubNode { node_id: u32 }
-}
+// Reserved NaN-box sentinel in 0xFFFC..=0xFFFF (never equal to any valid JVal word).
+// In `hamt_entry_slab`, each entry occupies 2 u64 words (w0, w1):
+//   w0 == HAMT_SUBNODE_SENTINEL => SubNode { node_id: w1.to_u32() }
+//   otherwise                   => Kv { key: JVal { word: w0 }, val: JVal { word: w1 } }
+pub const HAMT_SUBNODE_SENTINEL: u64 = 0xFFFF_0000_0000_0000u64
 
 pub enum HamtNodeKind {
     Free
@@ -346,15 +346,15 @@ pub struct Heap {
     pub live_vec_nodes: u64
     pub vec_alive_bits: Vec<u64>
     pub vec_marked_bits: Vec<u64>
-    pub jval_slab: Vec<jolt.vm.value.JVal>
-    pub pair_slab: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+    pub jval_slab: buf<u64>
+    pub pair_slab: buf<u64>
 
     pub hamt_nodes: Vec<HamtNodeSlot>
     pub free_hamt_nodes: Vec<u32>
     pub live_hamt_nodes: u64
     pub hamt_alive_bits: Vec<u64>
     pub hamt_marked_bits: Vec<u64>
-    pub hamt_entry_slab: Vec<HamtEntry>
+    pub hamt_entry_slab: buf<u64>
 
     pub btree_nodes: Vec<BTreeNodeSlot>
     pub free_btree_nodes: Vec<u32>
@@ -408,14 +408,14 @@ pub fn Heap.new() -> Heap {
         live_vec_nodes: 0
         vec_alive_bits: []
         vec_marked_bits: []
-        jval_slab: []
-        pair_slab: []
+        jval_slab: std.buf.new<u64>()
+        pair_slab: std.buf.new<u64>()
         hamt_nodes: []
         free_hamt_nodes: []
         live_hamt_nodes: 0
         hamt_alive_bits: []
         hamt_marked_bits: []
-        hamt_entry_slab: []
+        hamt_entry_slab: std.buf.new<u64>()
         btree_nodes: []
         free_btree_nodes: []
         live_btree_nodes: 0
@@ -701,7 +701,7 @@ pub fn alloc_jval_slice_empty() -> u32 {
 pub fn alloc_jval_slice_1(mut heap: Heap, v0: jolt.vm.value.JVal) -> u32 {
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - 1u64
-    heap.jval_slab.push(v0)
+    heap.jval_slab.push(v0.word)
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += 8u64
     }
@@ -712,8 +712,8 @@ pub fn alloc_jval_slice_2(mut heap: Heap, v0: jolt.vm.value.JVal, v1: jolt.vm.va
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - 2u64
     heap.jval_slab.reserve(2u64)
-    heap.jval_slab.push(v0)
-    heap.jval_slab.push(v1)
+    heap.jval_slab.push(v0.word)
+    heap.jval_slab.push(v1.word)
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += 16u64
     }
@@ -724,9 +724,9 @@ pub fn alloc_jval_slice_3(mut heap: Heap, v0: jolt.vm.value.JVal, v1: jolt.vm.va
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - 3u64
     heap.jval_slab.reserve(3u64)
-    heap.jval_slab.push(v0)
-    heap.jval_slab.push(v1)
-    heap.jval_slab.push(v2)
+    heap.jval_slab.push(v0.word)
+    heap.jval_slab.push(v1.word)
+    heap.jval_slab.push(v2.word)
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += 24u64
     }
@@ -743,10 +743,10 @@ pub fn alloc_jval_slice_4(
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - 4u64
     heap.jval_slab.reserve(4u64)
-    heap.jval_slab.push(v0)
-    heap.jval_slab.push(v1)
-    heap.jval_slab.push(v2)
-    heap.jval_slab.push(v3)
+    heap.jval_slab.push(v0.word)
+    heap.jval_slab.push(v1.word)
+    heap.jval_slab.push(v2.word)
+    heap.jval_slab.push(v3.word)
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += 32u64
     }
@@ -763,7 +763,7 @@ pub fn alloc_jval_slice_from_slice(mut heap: Heap, items: [jolt.vm.value.JVal]) 
     assert base <= std.u32.MAX_U64 - n
     heap.jval_slab.reserve(n)
     for item in items {
-        heap.jval_slab.push(item)
+        heap.jval_slab.push(item.word)
     }
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += n * 8u64
@@ -780,9 +780,7 @@ pub fn alloc_jval_slice_from_words(mut heap: Heap, words: [u64], start: u64, cnt
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - cnt
     heap.jval_slab.reserve(cnt)
-    for i in 0..cnt {
-        heap.jval_slab.push(jolt.vm.value.JVal { word: words[start + i] })
-    }
+    heap.jval_slab.copy_from_slice(base, words, start, cnt)
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += cnt * 8u64
     }
@@ -799,10 +797,7 @@ pub fn alloc_jval_slice_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
     assert n <= 32u64 && src + n <= base
     assert base <= std.u32.MAX_U64 - n
     heap.jval_slab.reserve(n)
-    for i in 0..n {
-        let v = heap.jval_slab[src + i]
-        heap.jval_slab.push(v)
-    }
+    heap.jval_slab.copy_within(base, src, n)
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += n * 8u64
     }
@@ -823,11 +818,10 @@ pub fn alloc_jval_slice_copy_push(
     assert src + n <= base
     assert base <= std.u32.MAX_U64 - new_len
     heap.jval_slab.reserve(new_len)
-    for i in 0..n {
-        let v = heap.jval_slab[src + i]
-        heap.jval_slab.push(v)
+    if n > 0u64 {
+        heap.jval_slab.copy_within(base, src, n)
     }
-    heap.jval_slab.push(item)
+    heap.jval_slab.push(item.word)
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += new_len * 8u64
     }
@@ -852,12 +846,11 @@ pub fn alloc_jval_slice_copy_append_slice(
     assert src + n <= base
     assert base <= std.u32.MAX_U64 - new_len
     heap.jval_slab.reserve(new_len)
-    for i in 0..n {
-        let v = heap.jval_slab[src + i]
-        heap.jval_slab.push(v)
+    if n > 0u64 {
+        heap.jval_slab.copy_within(base, src, n)
     }
     for item in extra {
-        heap.jval_slab.push(item)
+        heap.jval_slab.push(item.word)
     }
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += new_len * 8u64
@@ -879,15 +872,8 @@ pub fn alloc_jval_slice_copy_set(
     assert src + n <= base
     assert base <= std.u32.MAX_U64 - n
     heap.jval_slab.reserve(n)
-    for i in 0..idx {
-        let v = heap.jval_slab[src + i]
-        heap.jval_slab.push(v)
-    }
-    heap.jval_slab.push(val)
-    for i in (idx + 1u64)..n {
-        let v = heap.jval_slab[src + i]
-        heap.jval_slab.push(v)
-    }
+    heap.jval_slab.copy_within(base, src, n)
+    heap.jval_slab.set(base + idx, val.word)
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += n * 8u64
     }
@@ -905,10 +891,7 @@ pub fn alloc_jval_slice_copy_pop(mut heap: Heap, src_off: u32, src_len: u8) -> u
     assert n <= 32u64 && src + n <= base
     assert base <= std.u32.MAX_U64 - new_len
     heap.jval_slab.reserve(new_len)
-    for i in 0..new_len {
-        let v = heap.jval_slab[src + i]
-        heap.jval_slab.push(v)
-    }
+    heap.jval_slab.copy_within(base, src, new_len)
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += new_len * 8u64
     }
@@ -925,10 +908,7 @@ pub fn alloc_jval_slice_copy_range(mut heap: Heap, src_off: u32, start: u64, cou
     assert src + count <= base
     assert base <= std.u32.MAX_U64 - count
     heap.jval_slab.reserve(count)
-    for i in 0..count {
-        let v = heap.jval_slab[src + i]
-        heap.jval_slab.push(v)
-    }
+    heap.jval_slab.copy_within(base, src, count)
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += count * 8u64
     }
@@ -955,13 +935,11 @@ pub fn alloc_jval_slice_concat(
     assert sa + na <= base && sb + nb <= base
     assert base <= std.u32.MAX_U64 - tot
     heap.jval_slab.reserve(tot)
-    for i in 0..na {
-        let v = heap.jval_slab[sa + i]
-        heap.jval_slab.push(v)
+    if na > 0u64 {
+        heap.jval_slab.copy_within(base, sa, na)
     }
-    for i in 0..nb {
-        let v = heap.jval_slab[sb + i]
-        heap.jval_slab.push(v)
+    if nb > 0u64 {
+        heap.jval_slab.copy_within(base + na, sb, nb)
     }
     if heap.jval_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += tot * 8u64
@@ -971,6 +949,8 @@ pub fn alloc_jval_slice_concat(
 
 // ============================================================================
 // Flat compacting Pair slab helpers (HeapObj.ArrayMap)
+// Interleaved [k0.word, v0.word, k1.word, v1.word, ...] (2 u64 words per pair).
+// ArrayMap.off is the u64 word offset into pair_slab; ArrayMap.len is pair count.
 // ============================================================================
 
 pub fn alloc_pair_slice_empty() -> u32 {
@@ -983,9 +963,11 @@ pub fn alloc_pair_slice_1(
     v0: jolt.vm.value.JVal
 ) -> u32 {
     let base = heap.pair_slab.len()
-    assert base <= std.u32.MAX_U64 - 1u64
-    heap.pair_slab.push((k0, v0))
-    if heap.pair_slab.len() > 2_000_000u64 {
+    assert base <= std.u32.MAX_U64 - 2u64
+    heap.pair_slab.reserve(2u64)
+    heap.pair_slab.push(k0.word)
+    heap.pair_slab.push(v0.word)
+    if heap.pair_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += 16u64
     }
     base.to_u32()
@@ -999,11 +981,13 @@ pub fn alloc_pair_slice_2(
     v1: jolt.vm.value.JVal
 ) -> u32 {
     let base = heap.pair_slab.len()
-    assert base <= std.u32.MAX_U64 - 2u64
-    heap.pair_slab.reserve(2u64)
-    heap.pair_slab.push((k0, v0))
-    heap.pair_slab.push((k1, v1))
-    if heap.pair_slab.len() > 2_000_000u64 {
+    assert base <= std.u32.MAX_U64 - 4u64
+    heap.pair_slab.reserve(4u64)
+    heap.pair_slab.push(k0.word)
+    heap.pair_slab.push(v0.word)
+    heap.pair_slab.push(k1.word)
+    heap.pair_slab.push(v1.word)
+    if heap.pair_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += 32u64
     }
     base.to_u32()
@@ -1018,14 +1002,16 @@ pub fn alloc_pair_slice_from_slice(
         return 0u32
     }
     assert n <= 255u64
+    let need = n * 2u64
     let base = heap.pair_slab.len()
-    assert base <= std.u32.MAX_U64 - n
-    heap.pair_slab.reserve(n)
+    assert base <= std.u32.MAX_U64 - need
+    heap.pair_slab.reserve(need)
     for pair in pairs {
-        heap.pair_slab.push(pair)
+        heap.pair_slab.push(pair.0.word)
+        heap.pair_slab.push(pair.1.word)
     }
-    if heap.pair_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += n * 16u64
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
     }
     base.to_u32()
 }
@@ -1035,17 +1021,14 @@ pub fn alloc_pair_slice_from_words(mut heap: Heap, words: [u64], start: u64, cnt
         return 0u32
     }
     assert cnt <= 255u64
-    assert start + cnt * 2u64 <= words.len()
+    let need = cnt * 2u64
+    assert start + need <= words.len()
     let base = heap.pair_slab.len()
-    assert base <= std.u32.MAX_U64 - cnt
-    heap.pair_slab.reserve(cnt)
-    for i in 0..cnt {
-        let k = jolt.vm.value.JVal { word: words[start + i * 2u64] }
-        let v = jolt.vm.value.JVal { word: words[start + i * 2u64 + 1u64] }
-        heap.pair_slab.push((k, v))
-    }
-    if heap.pair_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += cnt * 16u64
+    assert base <= std.u32.MAX_U64 - need
+    heap.pair_slab.reserve(need)
+    heap.pair_slab.copy_from_slice(base, words, start, need)
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
     }
     base.to_u32()
 }
@@ -1055,17 +1038,15 @@ pub fn alloc_pair_slice_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
     if n == 0u64 {
         return 0u32
     }
+    let need = n * 2u64
     let src = src_off.to_u64()
     let base = heap.pair_slab.len()
-    assert src + n <= base
-    assert base <= std.u32.MAX_U64 - n
-    heap.pair_slab.reserve(n)
-    for i in 0..n {
-        let p = heap.pair_slab[src + i]
-        heap.pair_slab.push(p)
-    }
-    if heap.pair_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += n * 16u64
+    assert src + need <= base
+    assert base <= std.u32.MAX_U64 - need
+    heap.pair_slab.reserve(need)
+    heap.pair_slab.copy_within(base, src, need)
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
     }
     base.to_u32()
 }
@@ -1080,18 +1061,20 @@ pub fn alloc_pair_slice_copy_push(
     let n = src_len.to_u64()
     let new_len = n + 1u64
     assert new_len <= 255u64
+    let src_words = n * 2u64
+    let need = new_len * 2u64
     let src = src_off.to_u64()
     let base = heap.pair_slab.len()
-    assert src + n <= base
-    assert base <= std.u32.MAX_U64 - new_len
-    heap.pair_slab.reserve(new_len)
-    for i in 0..n {
-        let p = heap.pair_slab[src + i]
-        heap.pair_slab.push(p)
+    assert src + src_words <= base
+    assert base <= std.u32.MAX_U64 - need
+    heap.pair_slab.reserve(need)
+    if src_words > 0u64 {
+        heap.pair_slab.copy_within(base, src, src_words)
     }
-    heap.pair_slab.push((k, v))
-    if heap.pair_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += new_len * 16u64
+    heap.pair_slab.push(k.word)
+    heap.pair_slab.push(v.word)
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
     }
     base.to_u32()
 }
@@ -1105,23 +1088,16 @@ pub fn alloc_pair_slice_copy_set(
 ) -> u32 {
     let n = src_len.to_u64()
     assert idx < n
+    let need = n * 2u64
     let src = src_off.to_u64()
     let base = heap.pair_slab.len()
-    assert src + n <= base
-    assert base <= std.u32.MAX_U64 - n
-    heap.pair_slab.reserve(n)
-    for i in 0..idx {
-        let p = heap.pair_slab[src + i]
-        heap.pair_slab.push(p)
-    }
-    let old_k = heap.pair_slab[src + idx].0
-    heap.pair_slab.push((old_k, val))
-    for i in (idx + 1u64)..n {
-        let p = heap.pair_slab[src + i]
-        heap.pair_slab.push(p)
-    }
-    if heap.pair_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += n * 16u64
+    assert src + need <= base
+    assert base <= std.u32.MAX_U64 - need
+    heap.pair_slab.reserve(need)
+    heap.pair_slab.copy_within(base, src, need)
+    heap.pair_slab.set(base + idx * 2u64 + 1u64, val.word)
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
     }
     base.to_u32()
 }
@@ -1135,21 +1111,23 @@ pub fn alloc_pair_slice_copy_remove(
     let n = src_len.to_u64()
     assert idx < n && n > 1u64
     let new_len = n - 1u64
+    let src_words = n * 2u64
+    let need = new_len * 2u64
     let src = src_off.to_u64()
     let base = heap.pair_slab.len()
-    assert src + n <= base
-    assert base <= std.u32.MAX_U64 - new_len
-    heap.pair_slab.reserve(new_len)
-    for i in 0..idx {
-        let p = heap.pair_slab[src + i]
-        heap.pair_slab.push(p)
+    assert src + src_words <= base
+    assert base <= std.u32.MAX_U64 - need
+    heap.pair_slab.reserve(need)
+    let pre = idx * 2u64
+    if pre > 0u64 {
+        heap.pair_slab.copy_within(base, src, pre)
     }
-    for i in (idx + 1u64)..n {
-        let p = heap.pair_slab[src + i]
-        heap.pair_slab.push(p)
+    let suf = (n - idx - 1u64) * 2u64
+    if suf > 0u64 {
+        heap.pair_slab.copy_within(base + pre, src + pre + 2u64, suf)
     }
-    if heap.pair_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += new_len * 16u64
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
     }
     base.to_u32()
 }
@@ -1167,61 +1145,70 @@ pub fn alloc_pair_slice_copy_remove_mask(
     }
     let n = src_len.to_u64()
     let src = src_off.to_u64()
+    let need = keep_len * 2u64
     let base = heap.pair_slab.len()
-    assert n <= 64u64 && src + n <= base
-    assert base <= std.u32.MAX_U64 - keep_len
-    heap.pair_slab.reserve(keep_len)
+    assert n <= 64u64 && src + n * 2u64 <= base
+    assert base <= std.u32.MAX_U64 - need
+    heap.pair_slab.reserve(need)
     for i in 0..n {
         if (rm_mask & (1u64 << i)) == 0u64 {
-            let p = heap.pair_slab[src + i]
-            heap.pair_slab.push(p)
+            let slot = src + i * 2u64
+            let kw = heap.pair_slab.get(slot)
+            let vw = heap.pair_slab.get(slot + 1u64)
+            heap.pair_slab.push(kw)
+            heap.pair_slab.push(vw)
         }
     }
-    if heap.pair_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += keep_len * 16u64
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
     }
     base.to_u32()
 }
 
 // ============================================================================
-// Flat compacting HAMT entry slab helpers
+// Flat compacting HAMT entry slab helpers (packed 16B = 2 u64 words per entry)
 // ============================================================================
 
-pub fn alloc_hamt_entries_1(mut heap: Heap, e0: HamtEntry) -> u32 {
-    let base = heap.hamt_entry_slab.len()
-    assert base <= std.u32.MAX_U64 - 1u64
-    heap.hamt_entry_slab.push(e0)
-    if heap.hamt_entry_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += 24u64
-    }
-    base.to_u32()
-}
-
-pub fn alloc_hamt_entries_2(mut heap: Heap, e0: HamtEntry, e1: HamtEntry) -> u32 {
+pub fn alloc_hamt_entries_1(mut heap: Heap, w0: u64, w1: u64) -> u32 {
     let base = heap.hamt_entry_slab.len()
     assert base <= std.u32.MAX_U64 - 2u64
     heap.hamt_entry_slab.reserve(2u64)
-    heap.hamt_entry_slab.push(e0)
-    heap.hamt_entry_slab.push(e1)
-    if heap.hamt_entry_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += 48u64
+    heap.hamt_entry_slab.push(w0)
+    heap.hamt_entry_slab.push(w1)
+    if heap.hamt_entry_slab.len() > 8_000_000u64 {
+        heap.alloc_bytes_since_gc += 16u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_hamt_entries_2(mut heap: Heap, a0: u64, a1: u64, b0: u64, b1: u64) -> u32 {
+    let base = heap.hamt_entry_slab.len()
+    assert base <= std.u32.MAX_U64 - 4u64
+    heap.hamt_entry_slab.reserve(4u64)
+    heap.hamt_entry_slab.push(a0)
+    heap.hamt_entry_slab.push(a1)
+    heap.hamt_entry_slab.push(b0)
+    heap.hamt_entry_slab.push(b1)
+    if heap.hamt_entry_slab.len() > 8_000_000u64 {
+        heap.alloc_bytes_since_gc += 32u64
     }
     base.to_u32()
 }
 
 pub fn alloc_hamt_entries_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
     let n = src_len.to_u64()
+    if n == 0u64 {
+        return 0u32
+    }
+    let need = n * 2u64
     let src = src_off.to_u64()
     let base = heap.hamt_entry_slab.len()
-    assert src + n <= base
-    assert base <= std.u32.MAX_U64 - n
-    heap.hamt_entry_slab.reserve(n)
-    for i in 0..n {
-        let e = heap.hamt_entry_slab[src + i]
-        heap.hamt_entry_slab.push(e)
-    }
-    if heap.hamt_entry_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += n * 24u64
+    assert src + need <= base
+    assert base <= std.u32.MAX_U64 - need
+    heap.hamt_entry_slab.reserve(need)
+    heap.hamt_entry_slab.copy_within(base, src, need)
+    if heap.hamt_entry_slab.len() > 8_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
     }
     base.to_u32()
 }
@@ -1231,26 +1218,23 @@ pub fn alloc_hamt_entries_copy_set(
     src_off: u32,
     src_len: u8,
     idx: u64,
-    new_e: HamtEntry
+    w0: u64,
+    w1: u64
 ) -> u32 {
     let n = src_len.to_u64()
+    let need = n * 2u64
     let src = src_off.to_u64()
     let base = heap.hamt_entry_slab.len()
     assert idx < n
-    assert src + n <= base
-    assert base <= std.u32.MAX_U64 - n
-    heap.hamt_entry_slab.reserve(n)
-    for i in 0..idx {
-        let e = heap.hamt_entry_slab[src + i]
-        heap.hamt_entry_slab.push(e)
-    }
-    heap.hamt_entry_slab.push(new_e)
-    for i in (idx + 1u64)..n {
-        let e = heap.hamt_entry_slab[src + i]
-        heap.hamt_entry_slab.push(e)
-    }
-    if heap.hamt_entry_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += n * 24u64
+    assert src + need <= base
+    assert base <= std.u32.MAX_U64 - need
+    heap.hamt_entry_slab.reserve(need)
+    heap.hamt_entry_slab.copy_within(base, src, need)
+    let dst = base + idx * 2u64
+    heap.hamt_entry_slab.set(dst, w0)
+    heap.hamt_entry_slab.set(dst + 1u64, w1)
+    if heap.hamt_entry_slab.len() > 8_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
     }
     base.to_u32()
 }
@@ -1260,27 +1244,31 @@ pub fn alloc_hamt_entries_copy_insert(
     src_off: u32,
     src_len: u8,
     idx: u64,
-    new_e: HamtEntry
+    w0: u64,
+    w1: u64
 ) -> u32 {
     let n = src_len.to_u64()
     let new_len = n + 1u64
+    let src_words = n * 2u64
+    let need = new_len * 2u64
     let src = src_off.to_u64()
     let base = heap.hamt_entry_slab.len()
     assert idx <= n && new_len <= 32u64
-    assert src + n <= base
-    assert base <= std.u32.MAX_U64 - new_len
-    heap.hamt_entry_slab.reserve(new_len)
-    for i in 0..idx {
-        let e = heap.hamt_entry_slab[src + i]
-        heap.hamt_entry_slab.push(e)
+    assert src + src_words <= base
+    assert base <= std.u32.MAX_U64 - need
+    heap.hamt_entry_slab.reserve(need)
+    let pre = idx * 2u64
+    if pre > 0u64 {
+        heap.hamt_entry_slab.copy_within(base, src, pre)
     }
-    heap.hamt_entry_slab.push(new_e)
-    for i in idx..n {
-        let e = heap.hamt_entry_slab[src + i]
-        heap.hamt_entry_slab.push(e)
+    heap.hamt_entry_slab.push(w0)
+    heap.hamt_entry_slab.push(w1)
+    let suf = (n - idx) * 2u64
+    if suf > 0u64 {
+        heap.hamt_entry_slab.copy_within(base + pre + 2u64, src + pre, suf)
     }
-    if heap.hamt_entry_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += new_len * 24u64
+    if heap.hamt_entry_slab.len() > 8_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
     }
     base.to_u32()
 }
@@ -1294,21 +1282,23 @@ pub fn alloc_hamt_entries_copy_remove(
     let n = src_len.to_u64()
     assert idx < n && n > 1u64
     let new_len = n - 1u64
+    let src_words = n * 2u64
+    let need = new_len * 2u64
     let src = src_off.to_u64()
     let base = heap.hamt_entry_slab.len()
-    assert src + n <= base
-    assert base <= std.u32.MAX_U64 - new_len
-    heap.hamt_entry_slab.reserve(new_len)
-    for i in 0..idx {
-        let e = heap.hamt_entry_slab[src + i]
-        heap.hamt_entry_slab.push(e)
+    assert src + src_words <= base
+    assert base <= std.u32.MAX_U64 - need
+    heap.hamt_entry_slab.reserve(need)
+    let pre = idx * 2u64
+    if pre > 0u64 {
+        heap.hamt_entry_slab.copy_within(base, src, pre)
     }
-    for i in (idx + 1u64)..n {
-        let e = heap.hamt_entry_slab[src + i]
-        heap.hamt_entry_slab.push(e)
+    let suf = (n - idx - 1u64) * 2u64
+    if suf > 0u64 {
+        heap.hamt_entry_slab.copy_within(base + pre, src + pre + 2u64, suf)
     }
-    if heap.hamt_entry_slab.len() > 2_000_000u64 {
-        heap.alloc_bytes_since_gc += new_len * 24u64
+    if heap.hamt_entry_slab.len() > 8_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
     }
     base.to_u32()
 }

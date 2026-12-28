@@ -3666,7 +3666,7 @@ priv fn write_val_with_rt(
                 if i > 0 { buf.push_byte(' ') }
                 let el = if root == no_id {
                     match vm.heap.objs[u].obj {
-                        .Vector { tail_off, tail_len, .. } => if i < tail_len.to_u64() { vm.heap.jval_slab[tail_off.to_u64() + i] } else { jolt.vm.value.JVal.nil() }
+                        .Vector { tail_off, tail_len, .. } => if i < tail_len.to_u64() { jolt.vm.value.JVal { word: vm.heap.jval_slab.get(tail_off.to_u64() + i) } } else { jolt.vm.value.JVal.nil() }
                         _ => jolt.vm.value.JVal.nil()
                     }
                 } else {
@@ -3720,7 +3720,8 @@ priv fn write_val_with_rt(
                 let (k, val) = match vm.heap.objs[u].obj {
                     .ArrayMap { off, len: cur_len, .. } => {
                         if i < cur_len.to_u64() {
-                            vm.heap.pair_slab[off.to_u64() + i]
+                            let slot = off.to_u64() + i * 2u64
+                            (jolt.vm.value.JVal { word: vm.heap.pair_slab.get(slot) }, jolt.vm.value.JVal { word: vm.heap.pair_slab.get(slot + 1u64) })
                         } else {
                             (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil())
                         }

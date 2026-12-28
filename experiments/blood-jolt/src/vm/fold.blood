@@ -95,10 +95,14 @@ priv fn fold_hamt(heap: jolt.vm.heap.Heap, node_id: u32, op: Op, mut acc: i64) -
     if node_id == jolt.vm.value.NO_ID { return true }
     match heap.hamt_nodes[node_id.to_u64()].kind {
         .Bitmap { off, len, .. } => {
-            for i in off.to_u64()..off.to_u64() + len.to_u64() {
-                match heap.hamt_entry_slab[i] {
-                    .Kv { key, val } => if !step_pair(op, mut acc, key, val) { return false }
-                    .SubNode { node_id: child } => if !fold_hamt(heap, child, op, mut acc) { return false }
+            for i in 0..len.to_u64() {
+                let slot = off.to_u64() + 2 * i
+                let k = heap.hamt_entry_slab.get(slot)
+                let v = heap.hamt_entry_slab.get(slot + 1)
+                if k == jolt.vm.heap.HAMT_SUBNODE_SENTINEL {
+                    if !fold_hamt(heap, v.to_u32(), op, mut acc) { return false }
+                } else if !step_pair(op, mut acc, jolt.vm.value.JVal { word: k }, jolt.vm.value.JVal { word: v }) {
+                    return false
                 }
             }
         }
@@ -137,7 +141,7 @@ pub fn try_fold(
                 let .Some(chunk) = jolt.vm.ops.vec_chunk(vm.heap, coll, pos) else { return miss }
                 let size = std.num.min(chunk.len(), (end - pos).to_u64())
                 for i in 0..size {
-                    let item = chunk[i]
+                    let item = jolt.vm.value.JVal { word: chunk[i] }
                     if !item.is_fixnum() { return miss }
                     if kv { acc = combine(op, acc, pos.to_i64() + i.to_i64()) }
                     acc = combine(op, acc, item.as_fixnum())
@@ -147,9 +151,11 @@ pub fn try_fold(
         }
         .ArrayMap { off, len, .. } => {
             if !kv { return miss }
-            for i in off.to_u64()..off.to_u64() + len.to_u64() {
-                let pair = vm.heap.pair_slab[i]
-                if !step_pair(op, mut acc, pair.0, pair.1) { return miss }
+            for i in 0..len.to_u64() {
+                let slot = off.to_u64() + 2 * i
+                let k = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(slot) }
+                let v = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(slot + 1) }
+                if !step_pair(op, mut acc, k, v) { return miss }
             }
         }
         .HashMap { root, count, has_null, .. } => {
