@@ -38,6 +38,7 @@ priv fn initial_roots(vm: jolt.vm.eval.Vm, consts: [jolt.vm.value.JVal], first: 
 @derive(Copy)
 priv struct Thunk {
     pid: u32
+    arity: u64
     a: jolt.vm.value.JVal
     b: jolt.vm.value.JVal
 }
@@ -45,12 +46,12 @@ priv struct Thunk {
 priv fn pending(
     heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal, expected: jolt.vm.value.JVal
 ) -> Option<Thunk> {
-    let .Some(t) = pending_pair(heap, x) else { return .None }
-    if expected != jolt.vm.value.JVal.fixnum(t.pid.to_i64()) { return .None }
+    let .Some(t) = pending_thunk(heap, x) else { return .None }
+    if t.arity != 2 || expected != jolt.vm.value.JVal.fixnum(t.pid.to_i64()) { return .None }
     .Some(t)
 }
 
-priv fn pending_pair(heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal) -> Option<Thunk> {
+priv fn pending_thunk(heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal) -> Option<Thunk> {
     if !x.is_obj() { return .None }
     let u = x.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
@@ -59,8 +60,10 @@ priv fn pending_pair(heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal) -> Option<T
     let i = thunk.as_obj_id().to_u64()
     if i >= heap.objs.len() || !heap.objs[i].alive { return .None }
     let .Closure { proto_id, upvalues, .. } = heap.objs[i].obj else { return .None }
-    if upvalues.len() != 2 { return .None }
-    .Some(Thunk { pid: proto_id, a: upvalues.get(0), b: upvalues.get(1) })
+    let arity = upvalues.len()
+    if arity != 1 && arity != 2 { return .None }
+    let b = if arity == 2 { upvalues.get(1) } else { jolt.vm.value.JVal.nil() }
+    .Some(Thunk { pid: proto_id, arity, a: upvalues.get(0), b })
 }
 
 priv fn delay(
@@ -275,62 +278,149 @@ pub fn try_window(
 // source item is already available. Collect into the caller's temporary
 // buffer first. On a miss discard that buffer and leave all thunks pending.
 @derive(Copy)
-pub enum Spine {
+pub enum Shape {
     Take
     Interpose
+    Interleave { width: u64 }
 }
 
-pub fn collect_strict(
-    vm: jolt.vm.eval.Vm, coll: jolt.vm.value.JVal, mut out: Vec<jolt.vm.value.JVal>
-) -> Option<Spine> {
-    let .Some(t) = pending_pair(vm.heap, coll) else { return .None }
-    if vm.active_fiber_count > 1 || vm.multicore_active || !vm.lazy_in_flight.is_empty()
-        || vm.heap.arena_depth != 0 || t.pid.to_u64() >= vm.protos.len() { return .None }
+@derive(Copy)
+pub struct Spine {
+    shape: Shape
+    inner: jolt.vm.value.JVal
+}
+
+priv fn producer(vm: jolt.vm.eval.Vm, t: Thunk) -> Option<Shape> {
+    if t.pid.to_u64() >= vm.protos.len() { return .None }
     let p = vm.protos[t.pid.to_u64()]
-    if p.consts.len() != 5 || p.consts[0] != jolt.vm.value.JVal.fixnum(t.pid.to_i64())
-        || p.ns_name != "clojure.core" || p.upvalues.len() != 2 { return .None }
+    if p.consts.len() < 5 || p.consts[0] != jolt.vm.value.JVal.fixnum(t.pid.to_i64())
+        || p.upvalues.len() != t.arity { return .None }
     for i in 1..5 { if !p.consts[i].is_var() { return .None } }
     if !initial_roots(vm, p.consts, 1) { return .None }
-    let kind = match p.name {
-        "interpose-lazy" => Spine.Interpose
-        "take-lazy" if t.a.is_fixnum() => Spine.Take
-        _ => return .None
+    if t.arity == 1 && p.ns_name == "__jolt.rt" && p.name == "interleave-lazy"
+        && jolt.vm.ops.is_vector_or_subvec(vm.heap, t.a) {
+        let width = jolt.vm.ops.vec_count(vm.heap, t.a).to_u64()
+        if width >= 2 && width <= 8 { return .Some(.Interleave { width }) }
+    }
+    if t.arity != 2 || p.ns_name != "clojure.core" || p.consts.len() != 5 { return .None }
+    match p.name {
+        "interpose-lazy" => .Some(.Interpose)
+        "take-lazy" if t.a.is_fixnum() => .Some(.Take)
+        _ => .None
+    }
+}
+
+priv fn collect_one(
+    heap: jolt.vm.heap.Heap, t: Thunk, kind: Shape, mut out: Vec<jolt.vm.value.JVal>
+) -> bool {
+    if kind is .Interleave { width } {
+        let sources = [cursor(jolt.vm.value.JVal.nil()); 8]
+        for i in 0..width {
+            sources[i] = cursor(jolt.vm.ops.chunked_seq_nth(heap, t.a, i.to_u32()))
+        }
+        // Each force consumes one item from each source, left to right.
+        // Discard any incomplete final group, including its prefix.
+        let start = out.len()
+        loop {
+            let group = out.len()
+            for i in 0..width {
+                let c = sources[i]
+                match pull(heap, mut c) {
+                    .Ok(.Some(x)) => out.push(x)
+                    .Ok(.None) => {
+                        out.truncate(group)
+                        return true
+                    }
+                    .Err(_) => return false
+                }
+                sources[i] = c
+            }
+            if out.len() - start > LIMIT { return false }
+        }
     }
     let c = cursor(t.b)
     let n = 0u64
     loop {
         if (kind is .Take) && n.to_i64() >= t.a.as_fixnum() { break }
-        let item = match pull(vm.heap, mut c) {
+        let item = match pull(heap, mut c) {
             .Ok(.Some(x)) => x
             .Ok(.None) => break
-            .Err(_) => return .None
+            .Err(_) => return false
         }
-        if n == LIMIT { return .None }
+        if n == LIMIT { return false }
         if (kind is .Interpose) && n != 0 { out.push(t.a) }
         out.push(item)
         n += 1
     }
-    .Some(kind)
+    true
 }
 
-// Rest, realized? and identical? can observe every tail. Interpose pairs
-// each separator with its following item in a single realization, whereas
-// take creates one lazy node per item. Both end in a realized empty thunk.
-pub fn publish_strict(
+pub fn collect_strict(
+    vm: jolt.vm.eval.Vm, coll: jolt.vm.value.JVal, mut out: Vec<jolt.vm.value.JVal>
+) -> Option<Spine> {
+    let .Some(t) = pending_thunk(vm.heap, coll) else { return .None }
+    if vm.active_fiber_count > 1 || vm.multicore_active || !vm.lazy_in_flight.is_empty()
+        || vm.heap.arena_depth != 0 { return .None }
+    let .Some(kind) = producer(vm, t) else { return .None }
+    // A take that runs past its input forces the entire inner spine.
+    // At exactly its length, the inner empty tail must remain unforced.
+    if kind is .Take && t.a.as_fixnum() > 0 && pending_thunk(vm.heap, t.b) is .Some(src) {
+        let .Some(shape) = producer(vm, src) else { return .None }
+        let start = out.len()
+        if !collect_one(vm.heap, src, shape, mut out)
+            || out.len() - start >= t.a.as_fixnum().to_u64() { return .None }
+        return .Some(Spine { shape, inner: t.b })
+    }
+    if !collect_one(vm.heap, t, kind, mut out) { return .None }
+    .Some(Spine { shape: kind, inner: jolt.vm.value.JVal.nil() })
+}
+
+// Rest, realized? and identical? can observe every tail. Separate lazy
+// nodes only at the boundaries where the original thunk would suspend.
+priv fn publish_one(
     mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal,
-    items: [jolt.vm.value.JVal], kind: Spine
+    items: [jolt.vm.value.JVal], shape: Shape
 ) {
     let nil = jolt.vm.value.JVal.nil()
     let head = nil
     let i = items.len()
     while i > 0 {
         i -= 1
-        let more = if (kind is .Interpose) && (i & 1) != 0 {
-            head
-        } else {
-            jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk: nil, seq_val: head, realized: true, meta: nil })
+        let boundary = match shape {
+            .Take => true
+            .Interpose => (i & 1) == 0
+            .Interleave { width } => (i + 1) % width == 0
         }
+        let more = if boundary {
+            jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk: nil, seq_val: head, realized: true, meta: nil })
+        } else { head }
         head = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: items[i], more, meta: nil })
     }
     let _ = jolt.vm.eval.fast_lazy_commit(mut heap, coll, head)
+}
+
+pub fn publish_strict(
+    mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal,
+    items: [jolt.vm.value.JVal], kind: Spine
+) {
+    if kind.inner.is_nil() {
+        publish_one(mut heap, coll, items, kind.shape)
+    } else {
+        publish_one(mut heap, kind.inner, items, kind.shape)
+        publish_one(mut heap, coll, items, .Take)
+    }
+}
+
+pub fn try_conj(
+    mut vm: jolt.vm.eval.Vm, to: jolt.vm.value.JVal, coll: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !to.is_obj() { return miss }
+    let u = to.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive || !(vm.heap.objs[u].obj is .Vector { .. }) { return miss }
+    let items: Vec<jolt.vm.value.JVal> = []
+    let .Some(kind) = collect_strict(vm, coll, mut items) else { return miss }
+    let .Ok(result) = jolt.vm.ops.vec_conj_multi(mut vm.heap, to, items) else { return miss }
+    publish_strict(mut vm.heap, coll, items, kind)
+    result
 }

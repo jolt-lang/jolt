@@ -4078,8 +4078,8 @@ priv fn build_reduce_and_transduce(
     pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
     pb_red.patch_jump(jr3_not_red0, pb_red.pc())
     // Classify the initial collection once, unwrapping memoized lazy
-    // heads. Class 6 enters the ordinary VM loop to invoke a pending
-    // thunk. Never retry a complete list fold for every lazy Cons.
+    // heads. Attempt a complete fold only at the start of a list or a
+    // pending producer, never on every Cons returned by a lazy thunk.
     pb_red.patch_jump(jr2_to_r3, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 2, 0)
     pb_red.emit_call_host(3, h_lazy_unwrap, 1)
@@ -4087,6 +4087,18 @@ priv fn build_reduce_and_transduce(
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 2, 0)
     pb_red.emit_call_host(3, h_seq_classify, 1)
     let sw3_first = pb_red.emit_dense_switch_placeholder(3)
+    let jr3_lazy = pb_red.pc()
+    pb_red.emit_load_const(4, jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_ST_CONJ))
+    pb_red.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5, 0, 4)
+    let jr3_user = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 5, 0, 0)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 1, 0)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 2, 0)
+    pb_red.emit_call_host(4, jolt.vm.eval.HFN_ST_TRY_REDUCE_CHUNK, 3)
+    let jr3_miss = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 4)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 4, 0, 0)
+    pb_red.patch_jump(jr3_miss, pb_red.pc())
+    pb_red.patch_jump(jr3_user, pb_red.pc())
     let jr3_slp = emit_realize_head_to_cls(mut pb_red, 2u8, 3u8, h_lazy_unwrap, h_lazy_thunk, h_lazy_commit, h_seq_classify)
     let sw3_idx = pb_red.emit_dense_switch_placeholder(3u8)
 
@@ -4296,7 +4308,7 @@ priv fn build_reduce_and_transduce(
     pb_red.patch_dense_switch(
         sw3_first,
         0i64,
-        [jr3_empty, jr3_cls1, jr3_cls2, jr3_list, jr3_cls4, jr3_cls5, jr3_slp, jr3_cls78, jr3_cls78],
+        [jr3_empty, jr3_cls1, jr3_cls2, jr3_list, jr3_cls4, jr3_cls5, jr3_lazy, jr3_cls78, jr3_cls78],
         jr3_cls5
     )
     pb_red.patch_dense_switch(
@@ -9066,6 +9078,11 @@ priv fn build_more_seq_xforms(
     let pb_il_lz = ProtoBuilder.new("interleave-lazy", "__jolt.rt", 12u16)
     pb_il_lz.add_upval(true, 0u16) // colls vec
     pb_il_lz.add_arity(0u16, false)
+    // vm.window verifies the producer and every Var bypassed by strict reads.
+    let _ = pb_il_lz.add_const(jolt.vm.value.JVal.fixnum(vm.protos.len().to_i64()))
+    for vid in [seq_vid, first_vid, rest_vid, il_step_vid] {
+        let _ = pb_il_lz.add_const(jolt.vm.value.JVal.var_id(vid))
+    }
     pb_il_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16)
     pb_il_lz.emit_abc(jolt.vm.bytecode.OP_COUNT, 1u8, 0u8, 0u8)
     pb_il_lz.emit_load_fixnum(2u8, 0i16)

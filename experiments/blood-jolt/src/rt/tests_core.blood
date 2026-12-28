@@ -2008,6 +2008,37 @@ test "jolt_rt_core_apply_memoizes_only_strict_lazy_tails" {
         "[false \"prea--c\" true true [\"a\" \"-\" nil \"-\" \"c\"] [false nil \"y\"] true \"23\" \"\" [nil :between false true true] [1 false] :retry \"a.b\" 2 [\":changed:s:changed\" \":changed:changed\"]]")
 }
 
+test "jolt_rt_core_lazy_strict_vector_demand_and_aliases" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [s (interleave [1 2] [:a :b :c])
+          short (interleave [1 2] [:a :b :c])
+          exact (interleave [1 2] [:a :b :c])
+          xs (take 9 s)
+          prefix (with-meta [0] {:id 8})
+          three (interleave (rseq [false nil]) (range 3) (subvec [0 8 9] 1))
+          attempts (atom 0)
+          suffix (lazy-seq (if (= 1 (swap! attempts inc)) (throw (ex-info "retry" {})) [3]))
+          retry (interleave [1 2] (cons 8 suffix))
+          poison (lazy-seq (throw (ex-info "past-end" {})))
+          alt (interleave [1 2] [3 4])]
+      [(realized? s) (into prefix xs) (meta (into prefix xs)) (realized? xs)
+       (realized? (nthrest s 4)) (identical? (rest s) (rest s))
+       (vec (take 1 short)) (realized? (nthrest short 2))
+       (vec (take 4 exact)) (realized? (nthrest exact 4))
+       (apply vector three) (vec three)
+       (vec (take 6 (interpose :s [false nil 1])))
+       (vec (take 4 (take 2 [nil 1 2])))
+       (vec (interleave [] poison)) (realized? poison)
+       (try (vec retry) (catch Exception e :retry)) (vec retry) @attempts
+       (reduce (fn [a x] (reduced (conj a x))) [] (interleave [7 8] [11 12]))
+       (with-redefs [first (fn [_] :changed)] (vec alt))])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[false [0 1 :a 2 :b] {:id 8} true true true [1] false [1 :a 2 :b] false [nil 0 8 false 1 9] [nil 0 8 false 1 9] [false :s nil :s 1] [nil 1] [] false :retry [1 8 2 3] 2 [7] [:changed :changed :changed :changed]]")
+}
+
 test "jolt_rt_core_lazy_partition_windows" {
     let (vm, rt) = boot_vm()
     let src = """
