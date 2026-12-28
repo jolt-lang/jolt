@@ -348,7 +348,7 @@ pub struct ClassRegistry {
     pub aliases: Map<str, u32>
 }
 
-priv fn extract_simple_name(name: str) -> str {
+pub fn extract_simple_name(name: str) -> str {
     let bytes = std.bytes.of_str(name)
     let last_dot: Option<u64> = .None
     let i: u64 = 0

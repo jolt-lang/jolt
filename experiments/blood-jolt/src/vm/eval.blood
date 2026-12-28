@@ -265,12 +265,14 @@ pub const HFN_MC_FORCE_DONE: u32 = 241
 pub const HFN_ST_TRY_SORT_BY: u32 = 242
 pub const HFN_ST_TRY_FREQUENCIES: u32 = 250
 pub const HFN_ST_TRY_GROUP_BY: u32 = 251
-pub const SHARED_THUNK_PROTO_ID: u32 = 8u32
+pub const HFN_ST_NTH_EXTERNAL: u32 = 247
+pub const SHARED_THUNK_PROTO_ID: u32 = 9u32
 
 pub const LAZY_FORCE_PROTO_ID: u32 = 4u32
 pub const DELAY_FORCE_PROTO_ID: u32 = 5u32
 pub const HOST_FN_META_WRAP_PROTO_ID: u32 = 6u32
 pub const LAZY_COUNT_PROTO_ID: u32 = 7u32
+pub const LAZY_NTH_PROTO_ID: u32 = 8u32
 
 priv fn make_external_host_regs(
     regs: [jolt.vm.value.JVal],
@@ -638,6 +640,35 @@ priv fn build_lazy_count_proto(id: u32) -> jolt.vm.bytecode.FnProto {
     }
 }
 
+// Keep the remaining index in a VM frame. Forcing or suspending at a lazy
+// boundary resumes at the current cell instead of rescanning the whole prefix.
+priv fn build_lazy_nth_proto(id: u32) -> jolt.vm.bytecode.FnProto {
+    // Arguments: r0=source, r1=nonnegative index, r2=default, r3=has default.
+    jolt.vm.bytecode.FnProto {
+        id, name: "__lazy_nth__", ns_name: "jolt.vm"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 4, is_variadic: false, entry_pc: 0, max_regs: 6 }]
+        max_regs: 6
+        code: [
+            jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 4, 0),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SEQ, 0, 0, 0),
+            jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0, 7),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_EQ, 5, 1, 4),
+            jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 5, 3),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NEXT, 0, 0, 0),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 1, 1, 0),
+            jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0, -6),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_FIRST, 0, 0, 0),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0),
+            jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3, 2),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_VEC, 0, 0, 0),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 2, 0, 4), // index error
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+        ]
+        consts: [], upvalues: [], switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: true
+    }
+}
+
 pub fn is_valid_force_proto(proto: jolt.vm.bytecode.FnProto, expected_id: u32, expected_name: str) -> bool {
     let expected_call = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 1u8, 0u8)
     let expected_ret = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
@@ -728,6 +759,7 @@ pub fn Vm.new() -> Vm {
     vm.protos.push(build_delay_force_proto(DELAY_FORCE_PROTO_ID))
     vm.protos.push(build_host_fn_meta_wrap_proto(HOST_FN_META_WRAP_PROTO_ID))
     vm.protos.push(build_lazy_count_proto(LAZY_COUNT_PROTO_ID))
+    vm.protos.push(build_lazy_nth_proto(LAZY_NTH_PROTO_ID))
     // All lazy sequence paths, including compiled seq primitives, call the
     // thunk. Once shared, that thunk claims the canonical cell before running.
     vm.protos.push(jolt.vm.bytecode.FnProto {
@@ -949,6 +981,7 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_ST_TRY_WINDOW, "__st/try-window")
     reg_builtin_host(mut vm, HFN_ST_TRY_CHUNK, "__st/try-lazy-chunk")
     reg_builtin_host(mut vm, HFN_ST_TRY_REDUCE_CHUNK, "__st/try-reduce-chunk")
+    reg_builtin_host(mut vm, HFN_ST_NTH_EXTERNAL, "__st/nth-external")
     reg_builtin_host(mut vm, HFN_ST_TRY_FREQUENCIES, "__st/try-frequencies")
     reg_builtin_host(mut vm, HFN_ST_TRY_GROUP_BY, "__st/try-group-by")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_INDICES, "__st/distinct-indices")
@@ -9607,63 +9640,70 @@ priv fn exec_inner_op(
                 }
             }
         }
-        jolt.vm.bytecode.OP_NTH => {
+        jolt.vm.bytecode.OP_NTH | jolt.vm.bytecode.OP_NTH_DEFAULT => {
             let target = vm.fibers[su].regs[bu]
-            if target.is_nil() {
-                vm.fibers[su].regs[au] = nil_v
-                return .Continue
-            }
+            let has_default = op == jolt.vm.bytecode.OP_NTH_DEFAULT
+            let def_v = if has_default { vm.fibers[su].regs[cu + 1] } else { nil_v }
             let idx = jolt.vm.ops.as_i64_exact(vm.heap, vm.fibers[su].regs[cu]) ?? -1
             if idx < std.i32.MIN.to_i64() || idx > std.i32.MAX.to_i64() {
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, "integer overflow", nil_v))
             }
+            let index = jolt.vm.value.JVal.fixnum(idx)
+            let user_seq = false
+            if fast_is_deftype(vm.heap, target) {
+                if has_default {
+                    if try_deftype_op_3(mut vm, slot, target, index, def_v, "nth", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+                } else {
+                    if try_deftype_op_2(mut vm, slot, target, index, "nth", a.to_u16(), jit_hot_threshold) is .Some(res) { return res }
+                }
+                if vm.heap.objs[target.as_obj_id().to_u64()].obj is .DeftypeInstance { type_id, .. } {
+                    user_seq = vm_type_implements_iface(vm, type_id, "clojure.lang.Sequential")
+                        || vm_type_implements_iface(vm, type_id, "clojure.lang.ISeq")
+                        || vm_type_implements_iface(vm, type_id, "clojure.lang.IndexedSeq")
+                }
+            }
+            // A default answers an out-of-range index, including a negative
+            // one before realization. Unsupported positive reads still throw.
+            if target.is_nil() || (has_default && idx < 0) {
+                vm.fibers[su].regs[au] = def_v
+                return .Continue
+            }
+            let transient_vec = target.is_obj() && (vm.heap.objs[target.as_obj_id().to_u64()].obj is .TransientVector { .. })
+            if !target.is_string() && !fast_is_sequential(vm.heap, target) && !transient_vec && !user_seq {
+                if has_default { return make_external_host_slice([target, index, def_v], HFN_ST_NTH_EXTERNAL, a.to_u16(), false) }
+                return make_external_host_slice([target, index], HFN_ST_NTH_EXTERNAL, a.to_u16(), false)
+            }
             if idx < 0 {
-                return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "negative index", nil_v))
+                let cid = if target.is_string() { jolt.vm.var_ns.CLASS_STRING_INDEX_OUT_OF_BOUNDS } else { jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS }
+                return raise_exc(mut vm, slot, make_throwable(mut vm, cid, "negative index", nil_v))
             }
-            if find_unrealized_lazy_up_to(vm.heap, target, idx.to_u64() + 1u64) is .Some(lz) {
-                return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
+            if user_seq || find_unrealized_lazy_up_to(vm.heap, target, idx.to_u64() + 1u64).is_some() {
+                return do_call_closure(mut vm, slot, nil_v, LAZY_NTH_PROTO_ID,
+                    [target, index, def_v, jolt.vm.value.JVal.bool_val(has_default)], a.to_u16(), false, 0u64)
             }
-            match jolt.vm.ops.coll_nth_alloc(mut vm.heap, target, idx.to_u32()) {
+            let result = if transient_vec {
+                jolt.vm.ops.vec_nth(vm.heap, target, idx.to_u32())
+            } else {
+                jolt.vm.ops.coll_nth_alloc(mut vm.heap, target, idx.to_u32())
+            }
+            match result {
                 .Ok(v) => { vm.fibers[su].regs[au] = v; .Continue }
                 .Err(msg) => {
                     let cid = if msg.starts_with("ArithmeticException") || msg.contains("Non-terminating") || msg.contains("scale overflow") {
                         jolt.vm.var_ns.CLASS_ARITHMETIC
+                    } else if msg.starts_with("Transient used") {
+                        jolt.vm.var_ns.CLASS_ILLEGAL_STATE
+                    } else if has_default {
+                        vm.fibers[su].regs[au] = def_v
+                        return .Continue
+                    } else if msg == "StringIndexOutOfBoundsException" {
+                        jolt.vm.var_ns.CLASS_STRING_INDEX_OUT_OF_BOUNDS
                     } else {
                         jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS
                     }
                     raise_exc(mut vm, slot, make_throwable(mut vm, cid, msg, nil_v))
                 }
             }
-        }
-        jolt.vm.bytecode.OP_NTH_DEFAULT => {
-            let target = vm.fibers[su].regs[bu]
-            let def_v = vm.fibers[su].regs[cu + 1]
-            if target.is_nil() {
-                vm.fibers[su].regs[au] = def_v
-                return .Continue
-            }
-            let idx = jolt.vm.ops.as_i64_exact(vm.heap, vm.fibers[su].regs[cu]) ?? -1
-            if idx < std.i32.MIN.to_i64() || idx > std.i32.MAX.to_i64() {
-                return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, "integer overflow", nil_v))
-            }
-            let v = if idx < 0 {
-                def_v
-            } else {
-                if find_unrealized_lazy_up_to(vm.heap, target, idx.to_u64() + 1u64) is .Some(lz) {
-                    return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
-                }
-                match jolt.vm.ops.coll_nth_alloc(mut vm.heap, target, idx.to_u32()) {
-                    .Ok(rv) => rv
-                    .Err(msg) => {
-                        if msg.starts_with("ArithmeticException") || msg.contains("Non-terminating") || msg.contains("scale overflow") {
-                            return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, msg, nil_v))
-                        }
-                        def_v
-                    }
-                }
-            }
-            vm.fibers[su].regs[au] = v
-            .Continue
         }
         jolt.vm.bytecode.OP_GET => {
             let col = vm.fibers[su].regs[bu]

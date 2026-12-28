@@ -1870,6 +1870,36 @@ pub fn dispatch_seq_host(
     if fn_name == "is-record" {
         return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_record_val(vm.heap, args[0]))))
     }
+    if fn_name == "nth-external" && (args.len() == 2 || args.len() == 3) {
+        let c = args[0]
+        let index = jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? -1
+        let lookup: Option<Result<jolt.vm.value.JVal, str>> = .None
+        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, c) is .Some((_, kind, payload)) {
+            if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+                lookup = .Some(jolt.rt.jvm_nio_util.array_get(mut vm.heap, rt.jvm, c, index))
+            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST {
+                lookup = .Some(jolt.rt.jvm_nio_util.array_list_get(vm.heap, rt.jvm, c, index))
+            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_UNMODIFIABLE_LIST {
+                lookup = .Some(jolt.rt.jvm_util_conc.dispatch_unmod_list_method(mut vm.heap, mut rt.jvm, payload, "get", [args[1]]))
+            } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUILDER || kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUFFER {
+                lookup = .Some(jolt.rt.jvm_nio_util.sb_char_at(vm.heap, rt.jvm, c, index))
+            }
+        }
+        if lookup is .Some(.Ok(v)) { return .Some(.Ok(v)) }
+        if lookup is .Some(.Err(msg)) {
+            if args.len() == 3 { return .Some(.Ok(args[2])) }
+            let cid = if msg == "ArrayIndexOutOfBoundsException" { jolt.vm.var_ns.CLASS_ARRAY_INDEX_OUT_OF_BOUNDS }
+                else if msg == "StringIndexOutOfBoundsException" { jolt.vm.var_ns.CLASS_STRING_INDEX_OUT_OF_BOUNDS }
+                else { jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS }
+            return .Some(.Err(err_val(mut vm, cid, msg)))
+        }
+        let cls = if jolt.rt.core_natives.is_deftype_of(vm.heap, c, rt.matcher_type_id) {
+            "Matcher"
+        } else {
+            jolt.rt.jvm_classes.extract_simple_name(jolt.rt.core_natives.val_class_name_for_err(vm, rt, c))
+        }
+        return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, "nth not supported on this type: $cls")))
+    }
     if fn_name == "is-counted" {
         return .Some(.Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && is_counted_val(vm.heap, args[0]))))
     }
@@ -3785,71 +3815,15 @@ priv fn build_seq_helpers(mut vm: jolt.vm.eval.Vm, seq_vid: u32, first_vid: u32,
     pb_cnt.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     let count_vid = bind_var(mut vm, "clojure.core", "count", make_proto_closure(mut vm, pb_cnt.finish(mut vm)))
 
-    // nth(coll, idx) & nth(coll, idx, not-found): handles counted fast path + lazy seqs
-    let pb_nth = ProtoBuilder.new("nth", "clojure.core", 8u16)
-    // arity 2: r0=coll, r1=idx
+    // Direct calls and the first-class function share type dispatch,
+    // lazy realization, negative indices and unsupported receiver errors.
+    let pb_nth = ProtoBuilder.new("nth", "clojure.core", 3u16)
     pb_nth.add_arity(2u16, false)
-    let jn_nil2 = pb_nth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_nth.emit_call_host(2u16, h_is_counted, 1u8)
-    let jn_slow2 = pb_nth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8)
     pb_nth.emit_abc(jolt.vm.bytecode.OP_NTH, 0u8, 0u8, 1u8)
     pb_nth.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    pb_nth.patch_jump(jn_nil2, pb_nth.pc())
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    pb_nth.patch_jump(jn_slow2, pb_nth.pc())
-    pb_nth.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, seq_vid.to_u16())
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 3u8, 1u8)
-    let jn_lp2 = pb_nth.pc()
-    let jn_oob2 = pb_nth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
-    pb_nth.emit_load_fixnum(2u8, 0i16)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_EQ, 2u8, 1u8, 2u8)
-    let jn_not0 = pb_nth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8)
-    pb_nth.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, first_vid.to_u16())
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 1u8)
-    pb_nth.patch_jump(jn_not0, pb_nth.pc())
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_DEC, 1u8, 1u8, 0u8)
-    pb_nth.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, next_vid.to_u16())
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 3u8, 1u8)
-    pb_nth.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jn_lp2)
-    pb_nth.patch_jump(jn_oob2, pb_nth.pc())
-    pb_nth.emit_load_const(0u8, vm.heap.empty_vec_val)
-    pb_nth.emit_load_fixnum(1u8, 0i16)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_NTH, 0u8, 0u8, 1u8) // raises IndexOutOfBounds
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    // arity 3: r0=coll, r1=idx, r2=not_found
     pb_nth.add_arity(3u16, false)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
-    pb_nth.emit_call_host(3u16, h_is_counted, 1u8)
-    let jn_slow3 = pb_nth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
     pb_nth.emit_abc(jolt.vm.bytecode.OP_NTH_DEFAULT, 0u8, 0u8, 1u8)
     pb_nth.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    pb_nth.patch_jump(jn_slow3, pb_nth.pc())
-    pb_nth.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, seq_vid.to_u16())
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 0u8, 0u8)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 4u8, 1u8)
-    let jn_lp3 = pb_nth.pc()
-    let jn_nf3 = pb_nth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
-    pb_nth.emit_load_fixnum(3u8, 0i16)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_LT, 4u8, 1u8, 3u8)
-    let jn_neg3 = pb_nth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 4u8)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_EQ, 3u8, 1u8, 3u8)
-    let jn_not0_3 = pb_nth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
-    pb_nth.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, first_vid.to_u16())
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 0u8, 0u8)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 1u8)
-    pb_nth.patch_jump(jn_not0_3, pb_nth.pc())
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_DEC, 1u8, 1u8, 0u8)
-    pb_nth.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, next_vid.to_u16())
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 0u8, 0u8)
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 4u8, 1u8)
-    pb_nth.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jn_lp3)
-    pb_nth.patch_jump(jn_nf3, pb_nth.pc())
-    pb_nth.patch_jump(jn_neg3, pb_nth.pc())
-    pb_nth.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     let _ = bind_var(mut vm, "clojure.core", "nth", make_proto_closure(mut vm, pb_nth.finish(mut vm)))
 
     // butlast(coll): build vec via seq loop, drop last, return list or nil

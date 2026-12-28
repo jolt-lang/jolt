@@ -10219,7 +10219,7 @@ priv fn fast_sp_other_leaf(
         jolt.jit.compiler_arm64.HLP_NTH => {
             let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b] }
             let idx_v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_c] }
-            if sp_obj_is_cons_or_special_slow(vm.heap, coll) { return 0u8 }
+            if !sp_nth_direct(vm.heap, coll) { return 0u8 }
             let .Some(idx_i) = jolt.vm.ops.as_i64_exact(vm.heap, idx_v) else { return 0u8 }
             if idx_i < 0 || idx_i > std.i32.MAX.to_i64() { return 0u8 }
             if jolt.vm.ops.coll_nth_alloc(mut vm.heap, coll, idx_i.to_u32()) is .Ok(rv) {
@@ -10242,7 +10242,7 @@ priv fn fast_sp_other_leaf(
             let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b] }
             let idx_v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_c] }
             let nf = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_c + 1u64] }
-            if sp_obj_is_cons_or_special_slow(vm.heap, coll) { return 0u8 }
+            if !sp_nth_direct(vm.heap, coll) { return 0u8 }
             let .Some(idx_i) = jolt.vm.ops.as_i64_exact(vm.heap, idx_v) else { return 0u8 }
             if idx_i < std.i32.MIN.to_i64() || idx_i > std.i32.MAX.to_i64() { return 0u8 }
             if idx_i < 0 {
@@ -10893,6 +10893,17 @@ priv fn sp_obj_is_special_slow(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -
         .SortedSet { smap_val, .. } => jolt.vm.ops.is_custom_sorted(heap, smap_val)
         _ => false
     }
+}
+
+// Both helper dispatchers may answer an absent index directly only on
+// supported receivers with no pending user code, realization or range math.
+priv fn sp_nth_direct(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return v.is_string() || v.is_nil() }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return false }
+    heap.objs[u].obj is .Vector { .. } | .SubVec { .. } | .MapEntry { .. }
+        | .EmptyList { .. } | .List { .. } | .LongRange { .. } | .VecSeq { .. }
+        | .StringSeq { .. } | .Queue { .. } | .BTreeSeq { .. }
 }
 
 priv fn sp_obj_is_cons_or_special_slow(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
@@ -12469,7 +12480,7 @@ priv fn dispatch_sparkplug_helper(
         jolt.jit.compiler_arm64.HLP_NTH => {
             let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b.to_u64()] }
             let idx_v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_c.to_u64()] }
-            if sp_obj_is_cons_or_special_slow(vm.heap, coll) {
+            if !sp_nth_direct(vm.heap, coll) {
                 return (.UnsupportedBeforeEffect, frame_count)
             }
             let .Some(idx_i) = jolt.vm.ops.as_i64_exact(vm.heap, idx_v) else {
@@ -12490,7 +12501,7 @@ priv fn dispatch_sparkplug_helper(
             let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b.to_u64()] }
             let idx_v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_c.to_u64()] }
             let nf = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_c.to_u64() + 1u64] }
-            if sp_obj_is_cons_or_special_slow(vm.heap, coll) {
+            if !sp_nth_direct(vm.heap, coll) {
                 return (.UnsupportedBeforeEffect, frame_count)
             }
             let .Some(idx_i) = jolt.vm.ops.as_i64_exact(vm.heap, idx_v) else {

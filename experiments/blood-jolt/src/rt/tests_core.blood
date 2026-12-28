@@ -449,6 +449,56 @@ test "jolt_rt_core_nth_index_overflow" {
         "[[0 :ok] [:nf :oob] [:overflow :overflow] [:overflow :overflow] [:overflow :overflow]]")
 }
 
+test "jolt_rt_core_nth_receiver_dispatch" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (do
+      (deftype IndexedPair [] clojure.lang.Indexed
+        (nth [_ i] [:two i]) (nth [_ i nf] [:three i nf]))
+      (let [x (IndexedPair.)
+            [a b] x
+            touched (atom false)
+            only-seqable (reify clojure.lang.Seqable (seq [_] (reset! touched true) (seq [1 2])))
+            pair (fn [v] (try (let [[p q] v] [p q]) (catch UnsupportedOperationException _ :unsupported)))
+            al (doto (java.util.ArrayList.) (.add 1) (.add 2))]
+        [(mapv pair [:k {:a 1} #{1} only-seqable nil (object-array [false nil])
+                     (int-array [7 8]) (transient [4 5]) al (java.util.Collections/unmodifiableList al)])
+         @touched (nth x 0) (apply nth [x 1]) (nth x -1 :nf) (apply nth [x 1 :nf]) a b
+         (nth {:a 1} -1 :nf)
+         (try (nth :x 1) (catch UnsupportedOperationException e (.getMessage e)))
+         (try (apply nth [#{:x} 0 :d]) (catch UnsupportedOperationException e (.getMessage e)))]))
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[:unsupported :unsupported :unsupported :unsupported [nil nil] [false nil] [7 8] [4 5] [1 2] [1 2]] false [:two 0] [:two 1] [:three -1 :nf] [:three 1 :nf] [:three 0 nil] [:three 1 nil] :nf \"nth not supported on this type: Keyword\" \"nth not supported on this type: PersistentHashSet\"]")
+}
+
+test "jolt_rt_core_nth_lazy_resume_and_retry" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [cc (jolt.scheme/proc "call/cc")
+          saved (atom nil)
+          passes (atom 0)
+          seen (atom [])
+          xs (map (fn [x] (swap! seen conj x) (if (= 6 x) (cc (fn [k] (reset! saved k) x)) x)) (iterate inc 0))
+          item (nth xs 6 :nf)
+          _ (when (< @passes 2) (swap! passes inc) (@saved (+ 100 @passes)))
+          attempts (atom 0)
+          tail (lazy-seq (if (= 1 (swap! attempts inc)) (throw (ex-info "retry" {})) [4 5]))
+          ys (cons 1 (cons 2 (cons 3 tail)))
+          negative (lazy-seq (throw (ex-info "forced a negative index" {})))]
+      [item (nth xs 6) @seen @passes
+       (try (apply nth [ys 4 :nf]) (catch Exception _ :threw))
+       (nth ys 4 :nf) @attempts (vec ys)
+       (nth negative -1 :d) (apply nth [negative -1 :d])
+       (try (nth (lazy-seq nil) 0) (catch IndexOutOfBoundsException _ :oob))
+       (nth (map inc (iterate inc 0)) 1024)])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[6 6 [0 1 2 3 4 5 6] 2 :threw 5 2 [1 2 3 4 5] :d :d :oob 1025]")
+}
+
 test "jolt_rt_core_range_into_persistent_tail" {
     let (vm, rt) = boot_vm()
     let src = """
