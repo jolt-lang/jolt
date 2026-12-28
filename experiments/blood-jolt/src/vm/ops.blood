@@ -8906,6 +8906,47 @@ pub fn set_disj(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: jolt.v
     }
 }
 
+// Called only after a private builder has been proven by the compiler.
+// Preserve identity through no-op edits, and retain the ordinary array-map
+// representation and iteration order until it promotes to a hash trie.
+pub fn try_build_edit(
+    mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal, key: jolt.vm.value.JVal,
+    value: jolt.vm.value.JVal, assoc: bool, disj: bool
+) -> Result<jolt.vm.value.JVal, str> {
+    let u = coll.as_obj_id().to_u64()
+    let miss = jolt.vm.value.JVal.nil()
+    if disj {
+        let s = match heap.objs[u].obj {
+            .HashSet { map_val, .. } => {
+                if heap.objs[map_val.as_obj_id().to_u64()].obj is .ArrayMap { .. } {
+                    return set_disj(mut heap, coll, key)
+                }
+                if !map_contains(heap, map_val, key) { return .Ok(coll) }
+                set_transient_checked(mut heap, coll)?
+            }
+            .TransientSet { .. } => coll
+            _ => return .Ok(miss)
+        }
+        return tset_disj(mut heap, s, key)
+    }
+    let m = match heap.objs[u].obj {
+        .ArrayMap { .. } => {
+            if assoc { return map_assoc(mut heap, coll, key, value) }
+            return map_dissoc(mut heap, coll, key)
+        }
+        .HashMap { .. } => {
+            match map_get_opt(heap, coll, key) {
+                .Some(prev) => if assoc && identical(prev, value) { return .Ok(coll) }
+                .None => if !assoc { return .Ok(coll) }
+            }
+            map_transient_checked(mut heap, coll)?
+        }
+        .TransientMap { .. } => coll
+        _ => return .Ok(miss)
+    }
+    if assoc { tmap_assoc(mut heap, m, key, value) } else { tmap_dissoc(mut heap, m, key) }
+}
+
 pub fn set_transient_checked(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     if !s.is_obj() {
         return .Err("ClassCastException: collection is not editable")

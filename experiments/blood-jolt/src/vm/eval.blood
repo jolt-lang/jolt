@@ -233,11 +233,12 @@ pub const HFN_CORE_MUL_PROMOTE: u32 = 213
 pub const HFN_RT_ATOM_RESET_FAST: u32 = 214
 pub const HFN_RT_ATOM_CAS_FAST: u32 = 215
 pub const HFN_ST_TRY_FOLD: u32 = 216
-pub const HFN_ST_TRY_BUILD_ASSOC: u32 = 217
-pub const HFN_ST_FINISH_BUILD_MAP: u32 = 218
+pub const HFN_ST_TRY_BUILD_EDIT: u32 = 217
+pub const HFN_ST_FINISH_BUILD: u32 = 218
 pub const HFN_ST_TRY_CHUNK: u32 = 219
 pub const HFN_ST_DISTINCT_INDICES: u32 = 222
 pub const HFN_ST_DISTINCT_RESUME: u32 = 223
+pub const HFN_ST_CAN_BUILD: u32 = 225
 
 pub const LAZY_FORCE_PROTO_ID: u32 = 4u32
 pub const DELAY_FORCE_PROTO_ID: u32 = 5u32
@@ -850,11 +851,12 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_RT_ATOM_RESET_FAST, "__rt/atom-reset-fast")
     reg_builtin_host(mut vm, HFN_RT_ATOM_CAS_FAST, "__rt/atom-cas-fast")
     reg_builtin_host(mut vm, HFN_ST_TRY_FOLD, "__st/try-fold")
-    reg_builtin_host(mut vm, HFN_ST_TRY_BUILD_ASSOC, "__st/try-build-assoc")
-    reg_builtin_host(mut vm, HFN_ST_FINISH_BUILD_MAP, "__st/finish-build-map")
+    reg_builtin_host(mut vm, HFN_ST_TRY_BUILD_EDIT, "__st/try-build-edit")
+    reg_builtin_host(mut vm, HFN_ST_FINISH_BUILD, "__st/finish-build")
     reg_builtin_host(mut vm, HFN_ST_TRY_CHUNK, "__st/try-chunk")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_INDICES, "__st/distinct-indices")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_RESUME, "__st/distinct-resume")
+    reg_builtin_host(mut vm, HFN_ST_CAN_BUILD, "__st/can-build?")
     move vm
 }
 
@@ -5988,22 +5990,31 @@ priv fn fast_eval_small(
             }
             .Some(.Ok(jolt.vm.value.JVal.fixnum(-1)))
         }
-        HFN_ST_TRY_BUILD_ASSOC => {
-            if argc != 4 || a0.word != jolt.vm.value.JVal.host_fn_id(HFN_ST_ASSOC).word || !a1.is_obj()
-                || !jolt.vm.ops.is_stable_edit_key(a2) { return .Some(.Ok(nil_v)) }
-            // Keep array maps persistent until normal promotion, preserving
-            // their concrete type, iteration order, and duplicate-key rules.
-            let m = match vm.heap.objs[a1.as_obj_id().to_u64()].obj {
-                .ArrayMap { .. } => return .Some(fast_map_err(mut vm, jolt.vm.ops.map_assoc(mut vm.heap, a1, a2, a3)))
-                .HashMap { .. } => jolt.vm.ops.map_transient(mut vm.heap, a1)
-                .TransientMap { .. } => a1
-                _ => return .Some(.Ok(nil_v))
+        HFN_ST_CAN_BUILD => {
+            // Validate the initial value separately so a user transient
+            // can never be modified or frozen by a compiler-generated edit.
+            let valid = a0.is_obj() && match vm.heap.objs[a0.as_obj_id().to_u64()].obj {
+                .ArrayMap { meta, .. } | .HashMap { meta, .. } | .HashSet { meta, .. } => meta.is_nil()
+                _ => false
             }
-            .Some(fast_map_err(mut vm, jolt.vm.ops.tmap_assoc(mut vm.heap, m, a2, a3)))
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(valid)))
         }
-        HFN_ST_FINISH_BUILD_MAP => {
-            if a0.is_obj() && vm.heap.objs[a0.as_obj_id().to_u64()].obj is .TransientMap { .. } {
-                return .Some(fast_map_err(mut vm, jolt.vm.ops.tmap_persistent(mut vm.heap, a0)))
+        HFN_ST_TRY_BUILD_EDIT => {
+            if !a0.is_host_fn() || !a1.is_obj() || !jolt.vm.ops.is_stable_edit_key(a2) { return .Some(.Ok(nil_v)) }
+            let f = a0.as_host_fn_id()
+            let assoc = f == HFN_ST_ASSOC && argc == 4
+            let dissoc = f == HFN_ST_DISSOC && argc == 3
+            let disj = f == HFN_ST_DISJ && argc == 3
+            if !(assoc || dissoc || disj) { return .Some(.Ok(nil_v)) }
+            .Some(fast_map_err(mut vm, jolt.vm.ops.try_build_edit(mut vm.heap, a1, a2, a3, assoc, disj)))
+        }
+        HFN_ST_FINISH_BUILD => {
+            if a0.is_obj() {
+                match vm.heap.objs[a0.as_obj_id().to_u64()].obj {
+                    .TransientMap { .. } => return .Some(fast_map_err(mut vm, jolt.vm.ops.tmap_persistent(mut vm.heap, a0)))
+                    .TransientSet { .. } => return .Some(fast_map_err(mut vm, jolt.vm.ops.tset_persistent(mut vm.heap, a0)))
+                    _ => ()
+                }
             }
             .Some(.Ok(a0))
         }

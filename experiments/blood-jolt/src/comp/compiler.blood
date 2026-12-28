@@ -3974,25 +3974,36 @@ priv fn compile_letfn_star(
 
 // Substitute the private edit inside the cycle and freeze its result
 // before entering user code. All jumps in the exit move as a unit.
-priv fn lower_private_builder(mut vm: jolt.vm.eval.Vm, mut cs: CompState, start: u32, param: u16, is_map: bool) {
+priv fn lower_private_builder(mut vm: jolt.vm.eval.Vm, mut cs: CompState, start: u32, param: u16, guarded: bool) {
     let t = cur_top(cs)
     if cs.force_wide_jumps || cs.has_wide_jump_overflow || cs.frames[t].max_regs > 250 { return }
     let saved = saved_regs(cs)
     let end = cs.frames[t].code.len()
-    let .Some(plan) = jolt.comp.linear.analyze(vm, cs.frames[t].code.view_of()[start.to_u64()..end], param, saved, is_map) else { return }
+    let .Some(plan) = jolt.comp.linear.analyze(vm, cs.frames[t].code.view_of()[start.to_u64()..end], param, saved, guarded) else { return }
     let body: Vec<u32> = Vec.with_capacity(end - start.to_u64())
     for pc in start.to_u64()..end { body.push(cs.frames[t].code[pc]) }
     cs.frames[t].code.truncate(start.to_u64())
     cs.frames[t].next_reg = cs.frames[t].max_regs
-    if !is_map { emit_host_call(mut vm, mut cs, "__st/transient", param, [param]) }
+    let unsupported = if guarded {
+        let flag = alloc_reg(mut cs)
+        emit_host_call(mut vm, mut cs, "__st/can-build?", flag, [param])
+        emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, flag)
+    } else {
+        emit_host_call(mut vm, mut cs, "__st/transient", param, [param])
+        0u32
+    }
     let header = cur_pc(cs)
     for pc in 0..plan.edit { cs.frames[t].code.push(body[pc]) }
     let word = body[plan.edit]
     let dst = jolt.vm.bytecode.dec_a(word).to_u16()
     let b = jolt.vm.bytecode.dec_b(word).to_u16()
     let c = jolt.vm.bytecode.dec_c(word).to_u16()
-    let miss = if is_map {
-        emit_host_call(mut vm, mut cs, "__st/try-build-assoc", dst, [b, b + 1, b + 2, b + 3])
+    let miss = if guarded {
+        if c == 3 {
+            emit_host_call(mut vm, mut cs, "__st/try-build-edit", dst, [b, b + 1, b + 2, b + 3])
+        } else {
+            emit_host_call(mut vm, mut cs, "__st/try-build-edit", dst, [b, b + 1, b + 2])
+        }
         emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_NIL, dst)
     } else {
         emit_host_call(mut vm, mut cs, "__st/conj!", dst, [b, c])
@@ -4001,16 +4012,17 @@ priv fn lower_private_builder(mut vm: jolt.vm.eval.Vm, mut cs: CompState, start:
     for pc in plan.edit + 1..plan.back { cs.frames[t].code.push(body[pc]) }
     emit_jump_to(mut cs, header)
     patch_jump(mut cs, header + plan.branch_pc.to_u32(), cur_pc(cs))
-    if is_map {
-        emit_host_call(mut vm, mut cs, "__st/finish-build-map", param, [param])
+    if guarded {
+        emit_host_call(mut vm, mut cs, "__st/finish-build", param, [param])
         let done = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0)
         // Resume the ordinary call with the callee, key and value that
         // were already evaluated. This path stays persistent, even if a
-        // user replacement for assoc returns a transient of its own.
+        // user replacement for the edit returns a transient of its own.
         patch_jump(mut cs, miss, cur_pc(cs))
-        emit_host_call(mut vm, mut cs, "__st/finish-build-map", param, [param])
+        emit_host_call(mut vm, mut cs, "__st/finish-build", param, [param])
         emit_move(mut cs, b + 1, param)
         let slow = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0)
+        patch_jump(mut cs, unsupported, cur_pc(cs))
         patch_jump(mut cs, slow, cur_pc(cs) + plan.edit.to_u32())
         patch_jump(mut cs, done, cur_pc(cs) + plan.exit.to_u32())
         Vec.append_copy(mut cs.frames[t].code, body)
@@ -4063,8 +4075,7 @@ priv fn compile_loop_star(
         if jolt.comp.form.is_vector(vm.heap, binds[i + 1])
             && jolt.vm.ops.vec_count(vm.heap, binds[i + 1]) == 0 && !has_user_meta(vm.heap, binds[i + 1]) {
             builders.push((r, false))
-        } else if jolt.comp.form.is_map(vm.heap, binds[i + 1])
-            && jolt.vm.ops.map_count(vm.heap, binds[i + 1]) == 0 && !has_user_meta(vm.heap, binds[i + 1]) {
+        } else if binds[i + 1].is_obj() || jolt.comp.form.symbol_name(vm.heap, binds[i + 1]).is_some() {
             builders.push((r, true))
         }
         param_regs.push(r)

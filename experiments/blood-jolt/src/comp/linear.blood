@@ -27,7 +27,7 @@ priv fn relocatable_exit(code: [u32], start: u64) -> bool {
     true
 }
 
-pub fn analyze(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, is_map: bool) -> Option<Builder> {
+pub fn analyze(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, guarded: bool) -> Option<Builder> {
     if param > 255 || first_temp > 255 { return .None }
     // live is the unique permitted reader. A move transfers permission,
     // but leaves the source forbidden until that register is overwritten.
@@ -37,7 +37,8 @@ pub fn analyze(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, is
     let branch_pc = code.len()
     let exit = code.len()
     let edit = code.len()
-    let assoc_reg = 256u64
+    let edit_reg = 256u64
+    let arity = 0u64
     for pc in 0..code.len() {
         let word = code[pc]
         let op = jolt.vm.bytecode.dec_op(word)
@@ -57,22 +58,29 @@ pub fn analyze(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, is
             exit = pc + 1 + diff.to_u64()
             continue
         }
-        if op == jolt.vm.bytecode.OP_CALL && is_map {
+        if op == jolt.vm.bytecode.OP_CALL && guarded {
             // This is a profitability check. The generated code checks
             // the actual callee every iteration, including after a rebind.
-            if b != assoc_reg || c != 3 || b + 3 > 255 || a >= b || a < first_temp.to_u64()
-                || live != b + 1 || aliases[b] || aliases[b + 2] || aliases[b + 3]
+            if b != edit_reg || c != arity || b + c > 255 || a >= b || a < first_temp.to_u64()
+                || live != b + 1 || aliases[b] || aliases[b + 2] || (c == 3 && aliases[b + 3])
                 || pc < branch_pc || edit != code.len() { return .None }
             edit = pc
             aliases[a] = true
             live = a
             continue
         }
-        if assoc_reg == a { assoc_reg = 256 }
-        if op == jolt.vm.bytecode.OP_GET_VAR_IC && is_map {
+        if edit_reg == a { edit_reg = 256 }
+        if op == jolt.vm.bytecode.OP_GET_VAR_IC && guarded {
             let ic = jolt.vm.bytecode.dec_bx(word).to_u64()
             let vid = vm.ics.get_var[ic].var_id.to_u64()
-            if vm.env.vars[vid].root.word == jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_ST_ASSOC).word { assoc_reg = a }
+            let f = vm.env.vars[vid].root
+            if f.is_host_fn() {
+                match f.as_host_fn_id() {
+                    jolt.vm.eval.HFN_ST_ASSOC => { edit_reg = a; arity = 3 }
+                    jolt.vm.eval.HFN_ST_DISJ | jolt.vm.eval.HFN_ST_DISSOC => { edit_reg = a; arity = 2 }
+                    _ => ()
+                }
+            }
         }
         if op == jolt.vm.bytecode.OP_MOVE && aliases[b] {
             if b != live || pc < branch_pc || (a < first_temp.to_u64() && a != param.to_u64()) { return .None }
@@ -80,7 +88,7 @@ pub fn analyze(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, is
             live = a
             continue
         }
-        if op == jolt.vm.bytecode.OP_CONJ && !is_map {
+        if op == jolt.vm.bytecode.OP_CONJ && !guarded {
             if b != live || aliases[c] || pc < branch_pc || edit != code.len() { return .None }
             edit = pc
             live = a
