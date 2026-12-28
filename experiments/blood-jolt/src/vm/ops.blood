@@ -2392,6 +2392,9 @@ priv fn equiv_lazy_depth(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: 
         }
         let entries = map_entries_raw(heap, a)
         for pair in entries {
+            // A structural key can contain a mutable JVM collection. Raw
+            // lookup cannot request realization or route Java equality.
+            if pair.0.is_obj() { return .NeedHost }
             match map_get_opt(heap, b, pair.0) {
                 .Some(bv) => {
                     match equiv_lazy_depth(mut heap, pair.1, bv, depth + 1u32) {
@@ -2416,6 +2419,7 @@ priv fn equiv_lazy_depth(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: 
         }
         let items = set_items_raw(heap, a)
         for item in items {
+            if item.is_obj() { return .NeedHost }
             if !set_contains(heap, b, item) {
                 return .False
             }
