@@ -3250,7 +3250,8 @@ pub fn emit_sparkplug_host2_stub(mut a: jolt.jit.arm64_asm.AsmBuf) -> u64 {
     // Shared entry for immutable cells. X9 is the mirror header and
     // X3/X4 carry the two payload words.
     let cell_off = a.len()
-    a.ldr_x_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_NEXT))
+    a.ldr_w_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_NEXT))
+    a.ldr_w_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_NEXT) + 4)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X10, miss_lbl)
     a.ldr_x_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_OBJ_FAST_LEN))
     a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X13)
@@ -3258,13 +3259,14 @@ pub fn emit_sparkplug_host2_stub(mut a: jolt.jit.arm64_asm.AsmBuf) -> u64 {
     a.add_reg_lsl(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.REG_OBJ_FAST, jolt.jit.arm64_asm.X10, 5)
     a.stp_x_off(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, 0)
     a.stp_x_off(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.XZR, jolt.jit.arm64_asm.X14, 16)
-    // The first cell owns a heap slot. Advance to the staging window
-    // after it, then bump within the window until returning to the VM.
+    // Consume the second reserved id before advancing into the window.
     a.ldr_x_imm(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_OBJ_FAST_LEN))
     a.sub_imm_lsl12(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X14, (jolt.jit.cells.WINDOW >> 12).to_u16())
     a.add_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X10, 1)
     a.cmp_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14)
     a.csel_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.COND_HS)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, 0)
+    a.csel_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.COND_EQ)
     a.str_x_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_NEXT))
     a.movk(jolt.jit.arm64_asm.X10, jolt.jit.host.JVAL_TAG16_OBJ.to_u16(), 48)
     a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X10)

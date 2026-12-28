@@ -253,8 +253,8 @@ pub const CTX_AGET_WORDS: u64 = 67
 pub const AGET_WINDOW: u64 = 128
 // Private atom or mutable cell whose mirror has a newer value than the heap, or 0.
 pub const CTX_PENDING_STORE: u64 = CTX_AGET_WORDS + AGET_WINDOW
-// Next unused slot for immutable cells in the object mirror. Zero
-// disables staging, including stand-alone native calls outside a burst.
+// Low word is the next immutable cell slot. The high word supplies
+// the second reserved slot at entry. Zero disables staging.
 pub const CTX_CELL_NEXT: u64 = CTX_PENDING_STORE + 1
 pub const CTX_JVAL_SLAB_PTR: u64 = 197
 pub const CTX_JVAL_SLAB_LEN: u64 = 198

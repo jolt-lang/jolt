@@ -8998,11 +8998,13 @@ test "jolt_jit_mut_cell_publishes_staged_cons_to_outer_arena" {
             pb.add_arity(1, false)
             pb.emit_load_fixnum(4, 42)
             pb.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 5, 0, 0)
+            // Consume both reserved ids before allocating into the staging window.
+            pb.emit_call_host(3, jolt.vm.eval.HFN_ST_CONS, 2)
             pb.emit_call_host(3, jolt.vm.eval.HFN_ST_CONS, 2)
             pb.emit_load_fixnum(2, 41)
             pb.emit_call_host(1, jolt.vm.eval.HFN_ST_CONS, 2)
             pb.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0, 1, 0)
-            // Only the pending store can keep the second staged cons live.
+            // Only the pending store can keep the staged cons live.
             pb.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 1, 0, 0)
             pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
             let pid = pb.finish(mut vm)
@@ -9576,6 +9578,24 @@ test "jolt_jit_vector_cells_resume_after_staging_window_fills" {
             assert jolt.vm.ops.vec_nth(vm.heap, out, 0).ok() == .Some(jolt.vm.value.JVal.fixnum(n.to_i64()))
             assert jolt.vm.ops.vec_nth(vm.heap, out, 1).ok() == .Some(jolt.vm.value.JVal.fixnum(n.to_i64()))
         }
+    }
+}
+
+test "jolt_jit_cell_ids_follow_heap_reuse_then_append" {
+    for holes in [0u64, 1u64, 2u64] {
+        let heap = jolt.vm.heap.Heap.new()
+        let nil_v = jolt.vm.value.JVal.nil()
+        for _ in 0..holes {
+            let _ = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: nil_v })
+            let live = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: nil_v })
+            heap.host_roots.push(live)
+        }
+        let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+        assert heap.free_objs.len() == holes
+        let slots = jolt.jit.cells.begin(3 * jolt.jit.cells.WINDOW, heap)
+        assert slots != 0
+        assert jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .MutCell { val: nil_v }) == slots.to_u32()
+        assert jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .MutCell { val: nil_v }) == (slots >> 32).to_u32()
     }
 }
 

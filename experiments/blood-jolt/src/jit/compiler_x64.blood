@@ -1987,7 +1987,8 @@ pub fn emit_sparkplug_host2_stub_x64(mut a: jolt.jit.x64_asm.AsmBuf) -> u64 {
     // Shared entry for immutable cells. RAX is the mirror header and
     // RDI/RSI carry the two payload words.
     let cell_off = a.len()
-    a.load_r_mem(jolt.jit.x64_asm.RCX, SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_CELL_NEXT))
+    a.load_r_mem32(jolt.jit.x64_asm.RCX, SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_CELL_NEXT))
+    a.load_r_mem32(jolt.jit.x64_asm.R11, SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_CELL_NEXT) + 4)
     a.test_rr(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.RCX)
     let _ = a.jcc(jolt.jit.x64_asm.CC_E, miss_lbl)
     a.load_r_mem(jolt.jit.x64_asm.R8, SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_OBJ_FAST_LEN))
@@ -2002,13 +2003,15 @@ pub fn emit_sparkplug_host2_stub_x64(mut a: jolt.jit.x64_asm.AsmBuf) -> u64 {
     a.store_mem_r(jolt.jit.x64_asm.R8, 16, jolt.jit.x64_asm.RSI)
     a.xor_rr(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.R9)
     a.store_mem_r(jolt.jit.x64_asm.R8, 24, jolt.jit.x64_asm.R9)
-    // As on ARM64, skip from the reserved first id to the staging window.
+    // Consume the second reserved id before advancing into the window.
     a.load_r_mem(jolt.jit.x64_asm.R9, SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_OBJ_FAST_LEN))
     a.sub_ri32(jolt.jit.x64_asm.R9, jolt.jit.cells.WINDOW.to_i32())
     a.mov_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.RCX)
     a.add_ri8(jolt.jit.x64_asm.R8, 1)
     a.cmp_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R9)
     a.cmov_rr(jolt.jit.x64_asm.CC_B, jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R9)
+    a.test_rr(jolt.jit.x64_asm.R11, jolt.jit.x64_asm.R11)
+    a.cmov_rr(jolt.jit.x64_asm.CC_NE, jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R11)
     a.store_mem_r(SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_CELL_NEXT), jolt.jit.x64_asm.R8)
     a.mov_ri64(jolt.jit.x64_asm.R8, jolt.jit.host.JVAL_TAG16_OBJ << 48u64)
     a.or_rr(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.R8)
