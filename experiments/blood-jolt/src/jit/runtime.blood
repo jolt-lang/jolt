@@ -5408,6 +5408,8 @@ priv fn publish_pending_store(engine: JitEngine, mut heap: jolt.vm.heap.Heap, oi
     if heap.arena_depth > 0 { jolt.vm.arena.arena_guard_store(mut heap, .Some(oid), val) }
     if heap.objs[u].obj is .MutCell { .. } {
         heap.objs[u].obj = .MutCell { val }
+    } else if heap.objs[u].obj is .LazySeq { meta, .. } {
+        heap.objs[u].obj = .LazySeq { thunk: jolt.vm.value.JVal.nil(), seq_val: val, realized: true, meta }
     } else if heap.objs[u].obj is .Atom { meta, validator, watches, .. } {
         heap.objs[u].obj = .Atom { val, meta, validator, watches }
     }

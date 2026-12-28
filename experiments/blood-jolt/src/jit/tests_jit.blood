@@ -9836,6 +9836,79 @@ test "jolt_jit_closure_cells_preserve_escaping_captures_and_identity" {
     }
 }
 
+test "jolt_jit_lazy_cell_publishes_thunk_and_shared_identity" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for quantum in [1u64, 1000u64] {
+                let vm = jolt.vm.eval.Vm.new()
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("lazy-cell", "test", 4)
+                pb.add_arity(0, false)
+                pb.emit_load_fixnum(3, 77)
+                for _ in 0..jolt.jit.cells.RESERVED {
+                    pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 3, 3, 1)
+                }
+                pb.emit_call_host(2, jolt.vm.eval.HFN_ST_MAKE_LAZY, 1)
+                pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 1, 2, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 0, 1, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [], quantum, 1)
+                let .Ok(out) = res else { assert false; return }
+                if quantum == 1000 { assert yields == 0 }
+                let .Ok(left) = jolt.vm.ops.vec_nth(vm.heap, out, 0) else { assert false; return }
+                assert jolt.vm.ops.vec_nth(vm.heap, out, 1).ok() == .Some(left)
+                let .LazySeq { thunk, realized, .. } = vm.heap.objs[left.as_obj_id().to_u64()].obj else { assert false; return }
+                assert !realized
+                let x = thunk
+                for _ in 0..jolt.jit.cells.RESERVED {
+                    x = jolt.vm.ops.vec_nth(vm.heap, x, 0).ok() ?? jolt.vm.value.JVal.nil()
+                }
+                assert x == jolt.vm.value.JVal.fixnum(77)
+            }
+        }
+    }
+}
+
+test "jolt_jit_lazy_cell_commit_preserves_metadata_and_relocates_the_value" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for quantum in [1u64, 1000u64] {
+                let vm = jolt.vm.eval.Vm.new()
+                let nil = jolt.vm.value.JVal.nil()
+                let lazy = jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq {
+                    thunk: jolt.vm.value.JVal.fixnum(42), seq_val: nil, realized: false, meta: vm.heap.empty_map_val
+                })
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("realize", "test", 3)
+                pb.add_arity(0, false)
+                pb.emit_load_const(1, lazy)
+                pb.emit_load_fixnum(2, 21)
+                for _ in 0..(jolt.jit.cells.RESERVED + 1) {
+                    pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 2, 2, 1)
+                }
+                pb.emit_call_host(0, jolt.vm.eval.HFN_ST_LAZY_COMMIT, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [], quantum, 1)
+                let .Ok(out) = res else { assert false; return }
+                if quantum == 1000 { assert yields == 0 }
+                let .LazySeq { thunk, seq_val, realized, meta } = vm.heap.objs[lazy.as_obj_id().to_u64()].obj
+                    else { assert false; return }
+                assert realized && thunk.is_nil() && seq_val == out && meta == vm.heap.empty_map_val
+                assert jolt.vm.eval.fast_lazy_commit(mut vm.heap, lazy, nil) == out
+                let x = out
+                for _ in 0..(jolt.jit.cells.RESERVED + 1) {
+                    x = jolt.vm.ops.vec_nth(vm.heap, x, 0).ok() ?? nil
+                }
+                assert x == jolt.vm.value.JVal.fixnum(21)
+            }
+        }
+    }
+}
+
 test "jolt_jit_vector_cells_resume_after_staging_window_fills" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

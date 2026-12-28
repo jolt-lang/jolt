@@ -47,6 +47,9 @@ priv fn active_regs(engine: jolt.jit.runtime.JitEngine, n: u64) -> u64 {
     size
 }
 
+pub const LAZY_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
+
 // The first three words hold the mirror header and up to two references.
 // Leave the fourth word for marking and forwarding.
 @inline
@@ -86,6 +89,11 @@ priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64) -> u3
     if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CONS {
         return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Cons {
             first: a, more: b, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    if header == LAZY_META {
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .LazySeq {
+            thunk: a, seq_val: jolt.vm.value.JVal.nil(), realized: false, meta: jolt.vm.value.JVal.nil()
         })
     }
     if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CLOSURE {
