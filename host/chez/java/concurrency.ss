@@ -7122,6 +7122,9 @@
 (define (jolt-fork-with-shutdown-blocked fork)
   (jolt-with-sigmask jolt-sig-block-how (jolt-signal-sigset) fork))
 (set! jolt-fork-sigmask-guard jolt-fork-with-shutdown-blocked)
+;; The exit stops the threads that have said they are jolt's (rt.ss jolt-c-exit).
+(let ((enter (jolt-foreign-proc-safe "jolt_exe_thread" '() 'void)))
+  (when enter (set! jolt-thread-start-hook enter)))
 (define c-sigwait (jolt-foreign-proc-blocking "sigwait" '(void* void*) 'int))
 ;; What a sigwait answered: its signal when it is one of ours, else #f and the
 ;; watcher asks again. The answer is checked, not taken on a zero return: on

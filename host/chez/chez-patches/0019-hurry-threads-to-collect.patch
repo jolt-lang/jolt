@@ -1,0 +1,71 @@
+diff --git a/c/externs.h b/c/externs.h
+index f7cbb2c..c320ded 100644
+--- a/c/externs.h
++++ b/c/externs.h
+@@ -289,6 +289,7 @@ extern void S_thread_init(void);
+ extern ptr S_create_thread_object(const char *who, ptr p_tc);
+ extern iptr S_convert_native_threads(void);
+ #ifdef PTHREADS
++extern void S_hurry_threads(void);
+ extern uptr S_collections_done;
+ extern uptr S_collect_requests;
+ extern ptr S_fork_thread(ptr thunk);
+diff --git a/c/prim.c b/c/prim.c
+index b9c54f9..a91bb7e 100644
+--- a/c/prim.c
++++ b/c/prim.c
+@@ -197,6 +197,7 @@ void S_prim_init(void) {
+     Sforeign_symbol("(cs)do_gc", (void *)S_do_gc);
+ #ifdef PTHREADS
+     Sforeign_symbol("(cs)lockfree_activation", (void *)S_lockfree_activation);
++    Sforeign_symbol("(cs)hurry_threads", (void *)S_hurry_threads);
+ #endif
+     Sforeign_symbol("(cs)convert_native_threads", (void *)S_convert_native_threads);
+     Sforeign_symbol("(cs)check_heap_enabledp", (void *)s_check_heap_enabledp);
+diff --git a/c/thread.c b/c/thread.c
+index b20b993..ecb46a4 100644
+--- a/c/thread.c
++++ b/c/thread.c
+@@ -341,6 +341,29 @@ iptr S_convert_native_threads(void) {
+   return n;
+ }
+ 
++/* With the tc mutex held: have every other thread look for what is pending at
++   its next trap check. S_fire_collector sets something-pending, but a thread
++   reads it only when its trap counter runs out, up to default_timer_ticks
++   checks later, and one that makes a long foreign call between two checks held
++   a collection up for as many calls. The thread that asks for the collection
++   isn't hurried by asking: what it allocates until it looks goes into the same
++   collection. A thread counts its trap field down without a lock. Where that
++   collides with the store here the thread's count can stand, and it looks as
++   late as it used to; a thread in C never collides. */
++static void hurry_threads(ptr tc) {
++  ptr ls;
++  for (ls = S_threads; ls != Snil; ls = Scdr(ls)) {
++    ptr t_tc = (ptr)THREADTC(Scar(ls));
++    if (t_tc != tc) TRAP(t_tc) = (ptr)1;
++  }
++}
++
++void S_hurry_threads(void) {
++  tc_mutex_acquire();
++  hurry_threads(get_thread_context());
++  tc_mutex_release();
++}
++
+ /* S_do_gc counts collections. S_fire_collector counts collect requests, and
+    a collect waiter records the request it converted native threads for
+    (S_condition_wait): the request and not the collection, since a
+@@ -749,9 +772,11 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
+      wait for a thread that is not coming (see Sdeactivate_thread). Once per
+      request is enough: a thread that enters C after this walk sees the
+      request already pending and deactivates itself, so the other waiters
+-     (every thread in the process, in a rendezvous) skip the walk. */
++     (every thread in the process, in a rendezvous) skip the walk. From here
++     on a thread waits, so the ones it waits for are hurried. */
+   if (is_collect && collect_waiters_converted != S_collect_requests) {
+     collect_waiters_converted = S_collect_requests;
++    hurry_threads(tc);
+     if (S_convert_native_threads() > 0) return 1;
+   }
+ 
