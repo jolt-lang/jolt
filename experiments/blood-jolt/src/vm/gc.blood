@@ -530,23 +530,16 @@ priv fn trace_btree_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32)
     if u >= heap.btree_nodes.len() || !heap.btree_nodes[u].alive {
         return
     }
-    match heap.btree_nodes[u].kind {
-        .Free => ()
-        .Leaf { keys, vals } => {
-            for kv in keys {
-                mark_value(mut gc, heap, kv)
-            }
-            for vv in vals {
-                mark_value(mut gc, heap, vv)
-            }
-        }
-        .Inner { max_keys, children } => {
-            for mk in max_keys {
-                mark_value(mut gc, heap, mk)
-            }
-            for cid in children {
-                mark_btree_node(mut gc, heap, cid)
-            }
+    let node = heap.btree_nodes[u]
+    for i in 0..node.len.to_u64() {
+        let at = node.off.to_u64() + i * 2u64
+        let key = heap.btree_entry_slab.get(at)
+        let data = heap.btree_entry_slab.get(at + 1u64)
+        mark_value(mut gc, heap, jolt.vm.value.JVal { word: key })
+        if node.leaf {
+            mark_value(mut gc, heap, jolt.vm.value.JVal { word: data })
+        } else {
+            mark_btree_node(mut gc, heap, data.to_u32())
         }
     }
 }
@@ -823,7 +816,9 @@ pub fn sweep_heap_with_dead(
                 if i < heap.btree_nodes.len() && heap.btree_nodes[i].alive {
                     heap.btree_nodes[i].alive = false
                     heap.btree_nodes[i].gen += 1u32
-                    heap.btree_nodes[i].kind = .Free
+                    heap.btree_nodes[i].leaf = false
+                    heap.btree_nodes[i].off = 0u32
+                    heap.btree_nodes[i].len = 0u8
                     heap.free_btree_nodes.push(i.to_u32())
                     heap.live_btree_nodes -= 1
                     freed_btree_nodes += 1
@@ -832,6 +827,8 @@ pub fn sweep_heap_with_dead(
             heap.btree_alive_bits[bw] = alive_w
         }
     }
+
+    compact_btree_entries(mut heap)
 
     if freed_objs > 0u64 || jval_compacted || pair_compacted {
         heap.mirror_gen += 1u64
@@ -872,6 +869,44 @@ pub fn sweep_heap_with_dead(
         freed_btree_nodes
         next_threshold: heap.next_gc_threshold
     }
+}
+
+// BTreeSeq paths hold stable node IDs, so only the owning node slots
+// need updating when packed entries move.
+@overflow(wrap)
+priv fn compact_btree_entries(mut heap: jolt.vm.heap.Heap) {
+    let used = heap.btree_entry_slab.len()
+    if used == 0u64 { return }
+    if heap.live_btree_nodes == 0u64 {
+        heap.btree_entry_slab = std.buf.new<u64>()
+        return
+    }
+    if used <= 8192u64 { return }
+    let live = 0u64
+    for wi in 0..heap.btree_alive_bits.len() {
+        let bits = heap.btree_alive_bits[wi]
+        while bits != 0u64 {
+            let i = wi * 64u64 + std.u64.trailing_zeros(bits)
+            bits &= bits - 1u64
+            live += heap.btree_nodes[i].len.to_u64() * 2u64
+        }
+    }
+    if live * 4u64 >= used * 3u64 { return }
+    let packed = std.buf.new<u64>()
+    packed.reserve(live + std.num.min(live / 4u64, 16384u64))
+    let old = heap.btree_entry_slab.view_of()
+    for wi in 0..heap.btree_alive_bits.len() {
+        let bits = heap.btree_alive_bits[wi]
+        while bits != 0u64 {
+            let i = wi * 64u64 + std.u64.trailing_zeros(bits)
+            bits &= bits - 1u64
+            let node = heap.btree_nodes[i]
+            let dst = packed.len()
+            packed.copy_from_slice(dst, old, node.off.to_u64(), node.len.to_u64() * 2u64)
+            heap.btree_nodes[i].off = dst.to_u32()
+        }
+    }
+    heap.btree_entry_slab = move packed
 }
 
 @overflow(wrap)

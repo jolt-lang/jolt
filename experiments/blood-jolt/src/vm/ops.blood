@@ -7853,15 +7853,11 @@ priv enum BTreeInsResult {
 }
 
 pub fn btree_node_is_leaf(heap: jolt.vm.heap.Heap, nid: u32) -> bool {
-    heap.btree_nodes[nid.to_u64()].kind is .Leaf { .. }
+    heap.btree_nodes[nid.to_u64()].leaf
 }
 
 pub fn btree_node_size(heap: jolt.vm.heap.Heap, nid: u32) -> u64 {
-    match heap.btree_nodes[nid.to_u64()].kind {
-        .Leaf { keys, .. } => keys.len()
-        .Inner { children, .. } => children.len()
-        .Free => 0
-    }
+    heap.btree_nodes[nid.to_u64()].len.to_u64()
 }
 
 pub fn btree_node_cap(heap: jolt.vm.heap.Heap, nid: u32) -> u64 {
@@ -7873,25 +7869,21 @@ pub fn btree_node_floor(heap: jolt.vm.heap.Heap, nid: u32) -> u64 {
 }
 
 pub fn btree_node_key(heap: jolt.vm.heap.Heap, nid: u32, idx: u64) -> jolt.vm.value.JVal {
-    match heap.btree_nodes[nid.to_u64()].kind {
-        .Leaf { keys, .. } => keys[idx]
-        .Inner { max_keys, .. } => max_keys[idx]
-        .Free => jolt.vm.value.JVal.nil()
-    }
+    let node = heap.btree_nodes[nid.to_u64()]
+    if idx >= node.len.to_u64() { return jolt.vm.value.JVal.nil() }
+    jolt.vm.value.JVal { word: heap.btree_entry_slab.get(node.off.to_u64() + idx * 2u64) }
 }
 
 pub fn btree_node_val(heap: jolt.vm.heap.Heap, nid: u32, idx: u64) -> jolt.vm.value.JVal {
-    match heap.btree_nodes[nid.to_u64()].kind {
-        .Leaf { vals, .. } => vals[idx]
-        _ => jolt.vm.value.JVal.nil()
-    }
+    let node = heap.btree_nodes[nid.to_u64()]
+    if !node.leaf || idx >= node.len.to_u64() { return jolt.vm.value.JVal.nil() }
+    jolt.vm.value.JVal { word: heap.btree_entry_slab.get(node.off.to_u64() + idx * 2u64 + 1u64) }
 }
 
 pub fn btree_node_child(heap: jolt.vm.heap.Heap, nid: u32, idx: u64) -> u32 {
-    match heap.btree_nodes[nid.to_u64()].kind {
-        .Inner { children, .. } => children[idx]
-        _ => jolt.vm.value.NO_ID
-    }
+    let node = heap.btree_nodes[nid.to_u64()]
+    if node.leaf || idx >= node.len.to_u64() { return jolt.vm.value.NO_ID }
+    heap.btree_entry_slab.get(node.off.to_u64() + idx * 2u64 + 1u64).to_u32()
 }
 
 pub fn btree_max_key(heap: jolt.vm.heap.Heap, nid: u32) -> jolt.vm.value.JVal {
@@ -7937,217 +7929,111 @@ pub fn btree_child_edge(edge: u8, i: u64, sz: u64) -> u8 {
     l | r
 }
 
+// Reserve once for the entire edit. Even a split writes exactly one
+// new run of pairs, then gives disjoint slices to its two result nodes.
+priv fn btree_reserve(mut heap: jolt.vm.heap.Heap, entries: u64) -> u64 {
+    let base = heap.btree_entry_slab.len()
+    let words = 2u64 * entries
+    assert base <= std.u32.MAX_U64 - words
+    heap.btree_entry_slab.reserve(words)
+    base
+}
+
+pub fn btree_singleton(mut heap: jolt.vm.heap.Heap, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal) -> u32 {
+    let base = btree_reserve(mut heap, 1u64)
+    heap.btree_entry_slab.push(key.word)
+    heap.btree_entry_slab.push(val.word)
+    jolt.vm.heap.alloc_btree_node(mut heap, true, base.to_u32(), 1u64)
+}
+
+pub fn btree_new_root(mut heap: jolt.vm.heap.Heap, left: u32, right: u32) -> u32 {
+    let base = btree_reserve(mut heap, 2u64)
+    let lmk = btree_max_key(heap, left)
+    let rmk = btree_max_key(heap, right)
+    heap.btree_entry_slab.push(lmk.word)
+    heap.btree_entry_slab.push(left.to_u64())
+    heap.btree_entry_slab.push(rmk.word)
+    heap.btree_entry_slab.push(right.to_u64())
+    jolt.vm.heap.alloc_btree_node(mut heap, false, base.to_u32(), 2u64)
+}
+
+priv fn btree_copy(mut heap: jolt.vm.heap.Heap, node: jolt.vm.heap.BTreeNodeSlot) -> u64 {
+    let base = btree_reserve(mut heap, node.len.to_u64())
+    heap.btree_entry_slab.copy_within(base, node.off.to_u64(), node.len.to_u64() * 2u64)
+    base
+}
+
 pub fn btree_leaf_replace(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64, val: jolt.vm.value.JVal) -> u32 {
-    let ks: Vec<jolt.vm.value.JVal> = []
-    let vs: Vec<jolt.vm.value.JVal> = []
-    match heap.btree_nodes[nid.to_u64()].kind {
-        .Leaf { keys, vals } => {
-            Vec.append_copy(mut ks, keys)
-            Vec.append_copy(mut vs, vals)
-        }
-        _ => ()
-    }
-    vs[idx] = val
-    jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs })
+    let node = heap.btree_nodes[nid.to_u64()]
+    let base = btree_copy(mut heap, node)
+    heap.btree_entry_slab.set(base + idx * 2u64 + 1u64, val.word)
+    jolt.vm.heap.alloc_btree_node(mut heap, true, base.to_u32(), node.len.to_u64())
 }
 
 pub fn btree_inner_replace(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64, max_k: jolt.vm.value.JVal, child: u32) -> u32 {
-    let mks: Vec<jolt.vm.value.JVal> = []
-    let cs: Vec<u32> = []
-    match heap.btree_nodes[nid.to_u64()].kind {
-        .Inner { max_keys, children } => {
-            Vec.append_copy(mut mks, max_keys)
-            Vec.append_copy(mut cs, children)
-        }
-        _ => ()
-    }
-    mks[idx] = max_k
-    cs[idx] = child
-    jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs })
+    let node = heap.btree_nodes[nid.to_u64()]
+    let base = btree_copy(mut heap, node)
+    heap.btree_entry_slab.set(base + idx * 2u64, max_k.word)
+    heap.btree_entry_slab.set(base + idx * 2u64 + 1u64, child.to_u64())
+    jolt.vm.heap.alloc_btree_node(mut heap, false, base.to_u32(), node.len.to_u64())
 }
 
 pub fn btree_leaf_add(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64, k: jolt.vm.value.JVal, v: jolt.vm.value.JVal, added: i64, edge: u8) -> BTreeAddResult {
-    let sz = btree_node_size(heap, nid)
-    let cap = jolt.vm.heap.BT_LEAF_MAX
-    if sz < cap {
-        let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1)
-        let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1)
-        match heap.btree_nodes[nid.to_u64()].kind {
-            .Leaf { keys, vals } => {
-                for j in 0..idx { ks.push(keys[j]); vs.push(vals[j]) }
-                ks.push(k); vs.push(v)
-                for j in idx..sz { ks.push(keys[j]); vs.push(vals[j]) }
-            }
-            _ => ()
-        }
-        return .Single(jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs }))
-    }
-    let at: u64 = if (edge & 2u8) != 0u8 && added == sz.to_i64() {
-        cap
-    } else if (edge & 1u8) != 0u8 && added == 0i64 {
-        1u64
-    } else {
-        (sz + 1) >> 1
-    }
-    let lk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(at)
-    let lv: Vec<jolt.vm.value.JVal> = Vec.with_capacity(at)
-    let rk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1 - at)
-    let rv: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1 - at)
-    match heap.btree_nodes[nid.to_u64()].kind {
-        .Leaf { keys, vals } => {
-            if idx < at {
-                for j in 0..idx { lk.push(keys[j]); lv.push(vals[j]) }
-                lk.push(k); lv.push(v)
-                for j in idx..(at - 1) { lk.push(keys[j]); lv.push(vals[j]) }
-                for j in (at - 1)..sz { rk.push(keys[j]); rv.push(vals[j]) }
-            } else {
-                for j in 0..at { lk.push(keys[j]); lv.push(vals[j]) }
-                for j in at..idx { rk.push(keys[j]); rv.push(vals[j]) }
-                rk.push(k); rv.push(v)
-                for j in idx..sz { rk.push(keys[j]); rv.push(vals[j]) }
-            }
-        }
-        _ => ()
-    }
-    let left = jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move lk, vals: move lv })
-    let right = jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move rk, vals: move rv })
-    .Split { left, right }
+    btree_add(mut heap, nid, idx, k, v.word, added, edge)
 }
 
 pub fn btree_inner_add(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64, mk: jolt.vm.value.JVal, ch: u32, added: i64, edge: u8) -> BTreeAddResult {
-    let sz = btree_node_size(heap, nid)
-    let cap = jolt.vm.heap.BT_INNER_MAX
-    if sz < cap {
-        let mks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1)
-        let cs: Vec<u32> = Vec.with_capacity(sz + 1)
-        match heap.btree_nodes[nid.to_u64()].kind {
-            .Inner { max_keys, children } => {
-                for j in 0..idx { mks.push(max_keys[j]); cs.push(children[j]) }
-                mks.push(mk); cs.push(ch)
-                for j in idx..sz { mks.push(max_keys[j]); cs.push(children[j]) }
-            }
-            _ => ()
-        }
-        return .Single(jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs }))
+    btree_add(mut heap, nid, idx, mk, ch.to_u64(), added, edge)
+}
+
+priv fn btree_add(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64, key: jolt.vm.value.JVal, data: u64, added: i64, edge: u8) -> BTreeAddResult {
+    let node = heap.btree_nodes[nid.to_u64()]
+    let sz = node.len.to_u64()
+    let src = node.off.to_u64()
+    assert idx <= sz
+    let base = btree_reserve(mut heap, sz + 1u64)
+    let pre = idx * 2u64
+    if idx > 0u64 { heap.btree_entry_slab.copy_within(base, src, pre) }
+    heap.btree_entry_slab.push(key.word)
+    heap.btree_entry_slab.push(data)
+    if idx < sz {
+        heap.btree_entry_slab.copy_within(base + pre + 2u64, src + pre, (sz - idx) * 2u64)
     }
-    let at: u64 = if (edge & 2u8) != 0u8 && added == sz.to_i64() {
+    let cap = if node.leaf { jolt.vm.heap.BT_LEAF_MAX } else { jolt.vm.heap.BT_INNER_MAX }
+    if sz < cap {
+        return .Single(jolt.vm.heap.alloc_btree_node(mut heap, node.leaf, base.to_u32(), sz + 1u64))
+    }
+    // Keep the outer spines packed on monotone builds.
+    let at = if (edge & 2u8) != 0u8 && added == sz.to_i64() {
         cap
     } else if (edge & 1u8) != 0u8 && added == 0i64 {
         1u64
     } else {
-        (sz + 1) >> 1
+        (sz + 1u64) >> 1u64
     }
-    let lmk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(at)
-    let lc: Vec<u32> = Vec.with_capacity(at)
-    let rmk: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz + 1 - at)
-    let rc: Vec<u32> = Vec.with_capacity(sz + 1 - at)
-    match heap.btree_nodes[nid.to_u64()].kind {
-        .Inner { max_keys, children } => {
-            if idx < at {
-                for j in 0..idx { lmk.push(max_keys[j]); lc.push(children[j]) }
-                lmk.push(mk); lc.push(ch)
-                for j in idx..(at - 1) { lmk.push(max_keys[j]); lc.push(children[j]) }
-                for j in (at - 1)..sz { rmk.push(max_keys[j]); rc.push(children[j]) }
-            } else {
-                for j in 0..at { lmk.push(max_keys[j]); lc.push(children[j]) }
-                for j in at..idx { rmk.push(max_keys[j]); rc.push(children[j]) }
-                rmk.push(mk); rc.push(ch)
-                for j in idx..sz { rmk.push(max_keys[j]); rc.push(children[j]) }
-            }
-        }
-        _ => ()
-    }
-    let left = jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move lmk, children: move lc })
-    let right = jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move rmk, children: move rc })
+    let left = jolt.vm.heap.alloc_btree_node(mut heap, node.leaf, base.to_u32(), at)
+    let right = jolt.vm.heap.alloc_btree_node(mut heap, node.leaf, (base + 2u64 * at).to_u32(), sz + 1u64 - at)
     .Split { left, right }
 }
 
-pub fn btree_leaf_remove_at(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64) -> u32 {
-    let sz = btree_node_size(heap, nid)
-    let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(if sz > 0 { sz - 1 } else { 0 })
-    let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(if sz > 0 { sz - 1 } else { 0 })
-    match heap.btree_nodes[nid.to_u64()].kind {
-        .Leaf { keys, vals } => {
-            for j in 0..sz {
-                if j != idx { ks.push(keys[j]); vs.push(vals[j]) }
-            }
-        }
-        _ => ()
+pub fn btree_remove_at(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64) -> u32 {
+    let node = heap.btree_nodes[nid.to_u64()]
+    let sz = node.len.to_u64()
+    let src = node.off.to_u64()
+    assert idx < sz
+    let base = btree_reserve(mut heap, sz - 1u64)
+    let pre = idx * 2u64
+    if idx > 0u64 { heap.btree_entry_slab.copy_within(base, src, pre) }
+    if idx + 1u64 < sz {
+        heap.btree_entry_slab.copy_within(base + pre, src + pre + 2u64, (sz - idx - 1u64) * 2u64)
     }
-    jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs })
-}
-
-priv fn btree_inner_remove_at(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64) -> u32 {
-    let sz = btree_node_size(heap, nid)
-    let mks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(if sz > 0 { sz - 1 } else { 0 })
-    let cs: Vec<u32> = Vec.with_capacity(if sz > 0 { sz - 1 } else { 0 })
-    match heap.btree_nodes[nid.to_u64()].kind {
-        .Inner { max_keys, children } => {
-            for j in 0..sz {
-                if j != idx { mks.push(max_keys[j]); cs.push(children[j]) }
-            }
-        }
-        _ => ()
-    }
-    jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs })
-}
-
-priv fn btree_concat_nodes(mut heap: jolt.vm.heap.Heap, a: u32, b: u32) -> u32 {
-    if btree_node_is_leaf(heap, a) {
-        let ks: Vec<jolt.vm.value.JVal> = []
-        let vs: Vec<jolt.vm.value.JVal> = []
-        match heap.btree_nodes[a.to_u64()].kind {
-            .Leaf { keys, vals } => { Vec.append_copy(mut ks, keys); Vec.append_copy(mut vs, vals) }
-            _ => ()
-        }
-        match heap.btree_nodes[b.to_u64()].kind {
-            .Leaf { keys, vals } => { Vec.append_copy(mut ks, keys); Vec.append_copy(mut vs, vals) }
-            _ => ()
-        }
-        return jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs })
-    }
-    let mks: Vec<jolt.vm.value.JVal> = []
-    let cs: Vec<u32> = []
-    match heap.btree_nodes[a.to_u64()].kind {
-        .Inner { max_keys, children } => { Vec.append_copy(mut mks, max_keys); Vec.append_copy(mut cs, children) }
-        _ => ()
-    }
-    match heap.btree_nodes[b.to_u64()].kind {
-        .Inner { max_keys, children } => { Vec.append_copy(mut mks, max_keys); Vec.append_copy(mut cs, children) }
-        _ => ()
-    }
-    jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs })
-}
-
-priv fn btree_slice_node(mut heap: jolt.vm.heap.Heap, nid: u32, s: u64, e: u64) -> u32 {
-    if btree_node_is_leaf(heap, nid) {
-        let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(e - s)
-        let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(e - s)
-        match heap.btree_nodes[nid.to_u64()].kind {
-            .Leaf { keys, vals } => {
-                for j in s..e { ks.push(keys[j]); vs.push(vals[j]) }
-            }
-            _ => ()
-        }
-        return jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs })
-    }
-    let mks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(e - s)
-    let cs: Vec<u32> = Vec.with_capacity(e - s)
-    match heap.btree_nodes[nid.to_u64()].kind {
-        .Inner { max_keys, children } => {
-            for j in s..e { mks.push(max_keys[j]); cs.push(children[j]) }
-        }
-        _ => ()
-    }
-    jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs })
+    jolt.vm.heap.alloc_btree_node(mut heap, node.leaf, base.to_u32(), sz - 1u64)
 }
 
 pub fn btree_mend(mut heap: jolt.vm.heap.Heap, n: u32, i: u64, c: u32) -> u32 {
     let cs = btree_node_size(heap, c)
     let sz = btree_node_size(heap, n)
-    if cs == 0 {
-        return btree_inner_remove_at(mut heap, n, i)
-    }
+    if cs == 0 { return btree_remove_at(mut heap, n, i) }
     if cs >= btree_node_floor(heap, c) || sz == 1 {
         let mk = btree_max_key(heap, c)
         return btree_inner_replace(mut heap, n, i, mk, c)
@@ -8155,31 +8041,32 @@ pub fn btree_mend(mut heap: jolt.vm.heap.Heap, n: u32, i: u64, c: u32) -> u32 {
     let lo = if i > 0 { i - 1 } else { i }
     let a = if lo == i { c } else { btree_node_child(heap, n, lo) }
     let b = if lo == i { btree_node_child(heap, n, i + 1) } else { c }
-    let tot = btree_node_size(heap, a) + btree_node_size(heap, b)
+    let left = heap.btree_nodes[a.to_u64()]
+    let right = heap.btree_nodes[b.to_u64()]
+    let tot = left.len.to_u64() + right.len.to_u64()
+    let base = btree_reserve(mut heap, tot)
+    let mid = base + left.len.to_u64() * 2u64
+    heap.btree_entry_slab.copy_within(base, left.off.to_u64(), left.len.to_u64() * 2u64)
+    heap.btree_entry_slab.copy_within(mid, right.off.to_u64(), right.len.to_u64() * 2u64)
     if tot <= btree_node_cap(heap, c) {
-        let m = btree_concat_nodes(mut heap, a, b)
+        let m = jolt.vm.heap.alloc_btree_node(mut heap, left.leaf, base.to_u32(), tot)
         let mk = btree_max_key(heap, m)
-        let n_rem = btree_inner_remove_at(mut heap, n, lo + 1)
+        let n_rem = btree_remove_at(mut heap, n, lo + 1)
         return btree_inner_replace(mut heap, n_rem, lo, mk, m)
     }
     let h = tot >> 1
-    let all = btree_concat_nodes(mut heap, a, b)
-    let a2 = btree_slice_node(mut heap, all, 0, h)
-    let b2 = btree_slice_node(mut heap, all, h, tot)
+    let a2 = jolt.vm.heap.alloc_btree_node(mut heap, left.leaf, base.to_u32(), h)
+    let b2 = jolt.vm.heap.alloc_btree_node(mut heap, left.leaf, (base + 2u64 * h).to_u32(), tot - h)
     let mka = btree_max_key(heap, a2)
     let mkb = btree_max_key(heap, b2)
-    let mks: Vec<jolt.vm.value.JVal> = []
-    let kids: Vec<u32> = []
-    match heap.btree_nodes[n.to_u64()].kind {
-        .Inner { max_keys, children } => {
-            Vec.append_copy(mut mks, max_keys)
-            Vec.append_copy(mut kids, children)
-        }
-        _ => ()
-    }
-    mks[lo] = mka; kids[lo] = a2
-    mks[lo + 1] = mkb; kids[lo + 1] = b2
-    jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move kids })
+    let parent = heap.btree_nodes[n.to_u64()]
+    let parent_off = btree_copy(mut heap, parent)
+    let first = parent_off + lo * 2u64
+    heap.btree_entry_slab.set(first, mka.word)
+    heap.btree_entry_slab.set(first + 1u64, a2.to_u64())
+    heap.btree_entry_slab.set(first + 2u64, mkb.word)
+    heap.btree_entry_slab.set(first + 3u64, b2.to_u64())
+    jolt.vm.heap.alloc_btree_node(mut heap, false, parent_off.to_u32(), sz)
 }
 
 pub fn btree_trim(heap: jolt.vm.heap.Heap, root: u32) -> u32 {
@@ -8217,20 +8104,23 @@ pub fn btree_ins_last(mut heap: jolt.vm.heap.Heap, nid: u32, val: jolt.vm.value.
 pub fn btree_del_last(mut heap: jolt.vm.heap.Heap, nid: u32) -> u32 {
     let i = btree_node_size(heap, nid) - 1
     if btree_node_is_leaf(heap, nid) {
-        return btree_leaf_remove_at(mut heap, nid, i)
+        return btree_remove_at(mut heap, nid, i)
     }
     let nc = btree_del_last(mut heap, btree_node_child(heap, nid, i))
     btree_mend(mut heap, nid, i, nc)
 }
 
+@overflow(wrap)
 priv fn btree_search_natural(heap: jolt.vm.heap.Heap, nid: u32, key: jolt.vm.value.JVal) -> Result<(bool, u64), str> {
     let lo: u64 = 0
-    let hi = btree_node_size(heap, nid)
+    let node = heap.btree_nodes[nid.to_u64()]
+    let hi = node.len.to_u64()
+    let base = node.off.to_u64()
     if key.is_fixnum() {
         let kf = key.as_fixnum()
         while lo < hi {
             let m = (lo + hi) >> 1
-            let x = btree_node_key(heap, nid, m)
+            let x = jolt.vm.value.JVal { word: heap.btree_entry_slab.get(base + 2u64 * m) }
             if x.is_fixnum() {
                 let xf = x.as_fixnum()
                 if kf > xf { lo = m + 1 }
@@ -8247,7 +8137,7 @@ priv fn btree_search_natural(heap: jolt.vm.heap.Heap, nid: u32, key: jolt.vm.val
     }
     while lo < hi {
         let m = (lo + hi) >> 1
-        let x = btree_node_key(heap, nid, m)
+        let x = jolt.vm.value.JVal { word: heap.btree_entry_slab.get(base + 2u64 * m) }
         let c = compare_vals(heap, key, x)?
         if c > 0 { lo = m + 1 }
         else if c < 0 { hi = m }
@@ -8338,7 +8228,7 @@ priv fn btree_ins_natural(mut heap: jolt.vm.heap.Heap, nid: u32, key: jolt.vm.va
 
 pub fn btree_assoc_natural(mut heap: jolt.vm.heap.Heap, root: u32, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal) -> Result<(u32, bool, bool), str> {
     if root == jolt.vm.value.NO_ID {
-        let leaf = jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: [key], vals: [val] })
+        let leaf = btree_singleton(mut heap, key, val)
         return .Ok((leaf, true, true))
     }
     match btree_ins_natural(mut heap, root, key, val, 3u8)? {
@@ -8346,9 +8236,7 @@ pub fn btree_assoc_natural(mut heap: jolt.vm.heap.Heap, root: u32, key: jolt.vm.
         .Updated(nr) => .Ok((nr, false, true))
         .Inserted(nr) => .Ok((nr, true, true))
         .Split { left, right } => {
-            let lmk = btree_max_key(heap, left)
-            let rmk = btree_max_key(heap, right)
-            let new_root = jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: [lmk, rmk], children: [left, right] })
+            let new_root = btree_new_root(mut heap, left, right)
             .Ok((new_root, true, true))
         }
     }
@@ -8358,7 +8246,7 @@ priv fn btree_del_natural(mut heap: jolt.vm.heap.Heap, nid: u32, key: jolt.vm.va
     let (hit, i) = btree_search_natural(heap, nid, key)?
     if btree_node_is_leaf(heap, nid) {
         if hit {
-            return .Ok(.Some(btree_leaf_remove_at(mut heap, nid, i)))
+            return .Ok(.Some(btree_remove_at(mut heap, nid, i)))
         }
         return .Ok(.None)
     }
@@ -8389,19 +8277,12 @@ priv fn btree_collect_rec(heap: jolt.vm.heap.Heap, nid: u32, mut out: Vec<(jolt.
     if nid == jolt.vm.value.NO_ID { return }
     let u = nid.to_u64()
     if u >= heap.btree_nodes.len() || !heap.btree_nodes[u].alive { return }
-    match heap.btree_nodes[u].kind {
-        .Free => ()
-        .Leaf { keys, vals } => {
-            for i in 0..keys.len() {
-                out.push((keys[i], vals[i]))
-            }
-        }
-        .Inner { children, .. } => {
-            let cs: Vec<u32> = Vec.with_capacity(children.len())
-            Vec.append_copy(mut cs, children)
-            for c in cs {
-                btree_collect_rec(heap, c, mut out)
-            }
+    let node = heap.btree_nodes[u]
+    for i in 0..node.len.to_u64() {
+        if node.leaf {
+            out.push((btree_node_key(heap, nid, i), btree_node_val(heap, nid, i)))
+        } else {
+            btree_collect_rec(heap, btree_node_child(heap, nid, i), mut out)
         }
     }
 }
@@ -8427,14 +8308,13 @@ pub fn btree_bulk_load(mut heap: jolt.vm.heap.Heap, entries: [(jolt.vm.value.JVa
     let start: u64 = 0
     for j in 0..k {
         let sz = if j < extra { base + 1 } else { base }
-        let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz)
-        let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz)
+        let off = btree_reserve(mut heap, sz)
         for i in 0..sz {
-            ks.push(entries[start + i].0)
-            vs.push(entries[start + i].1)
+            heap.btree_entry_slab.push(entries[start + i].0.word)
+            heap.btree_entry_slab.push(entries[start + i].1.word)
         }
-        let mk = ks[sz - 1]
-        let nid = jolt.vm.heap.alloc_btree_node(mut heap, .Leaf { keys: move ks, vals: move vs })
+        let mk = entries[start + sz - 1].0
+        let nid = jolt.vm.heap.alloc_btree_node(mut heap, true, off.to_u32(), sz)
         level_keys.push(mk)
         level_nodes.push(nid)
         start += sz
@@ -8450,14 +8330,13 @@ pub fn btree_bulk_load(mut heap: jolt.vm.heap.Heap, entries: [(jolt.vm.value.JVa
         let st: u64 = 0
         for j in 0..nk {
             let sz = if j < ne { nb + 1 } else { nb }
-            let mks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sz)
-            let cs: Vec<u32> = Vec.with_capacity(sz)
+            let off = btree_reserve(mut heap, sz)
             for i in 0..sz {
-                mks.push(level_keys[st + i])
-                cs.push(level_nodes[st + i])
+                heap.btree_entry_slab.push(level_keys[st + i].word)
+                heap.btree_entry_slab.push(level_nodes[st + i].to_u64())
             }
-            let mk = mks[sz - 1]
-            let nid = jolt.vm.heap.alloc_btree_node(mut heap, .Inner { max_keys: move mks, children: move cs })
+            let mk = level_keys[st + sz - 1]
+            let nid = jolt.vm.heap.alloc_btree_node(mut heap, false, off.to_u32(), sz)
             next_keys.push(mk)
             next_nodes.push(nid)
             st += sz

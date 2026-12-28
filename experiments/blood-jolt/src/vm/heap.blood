@@ -69,16 +69,16 @@ pub struct HamtNodeSlot {
 // Persistent B+tree Node Pool (SortedMap / SortedSet)
 // ============================================================================
 
-pub enum BTreeNodeKind {
-    Free
-    Leaf { keys: Vec<jolt.vm.value.JVal>, vals: Vec<jolt.vm.value.JVal> }
-    Inner { max_keys: Vec<jolt.vm.value.JVal>, children: Vec<u32> }
-}
-
+// Each immutable node owns a contiguous slice of btree_entry_slab.
+// Leaves store (key, value) and inner nodes store (max key, child ID).
+// Offsets count u64 words, lengths count pairs. Node IDs survive GC.
+@derive(Copy)
 pub struct BTreeNodeSlot {
     pub alive: bool
+    pub leaf: bool
+    pub len: u8
     pub gen: u32
-    pub kind: BTreeNodeKind
+    pub off: u32
 }
 
 // ============================================================================
@@ -361,6 +361,7 @@ pub struct Heap {
     pub live_btree_nodes: u64
     pub btree_alive_bits: Vec<u64>
     pub btree_marked_bits: Vec<u64>
+    pub btree_entry_slab: buf<u64>
 
     pub intern: jolt.vm.intern.InternTables
     pub host_roots: Vec<jolt.vm.value.JVal>
@@ -421,6 +422,7 @@ pub fn Heap.new() -> Heap {
         live_btree_nodes: 0
         btree_alive_bits: []
         btree_marked_bits: []
+        btree_entry_slab: std.buf.new<u64>()
         intern: jolt.vm.intern.InternTables.new()
         host_roots: []
         jvm_val_ids: Map.new()
@@ -616,7 +618,8 @@ pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) ->
     id
 }
 
-pub fn alloc_btree_node(mut heap: Heap, move kind: BTreeNodeKind) -> u32 {
+pub fn alloc_btree_node(mut heap: Heap, leaf: bool, off: u32, len: u64) -> u32 {
+    assert len <= BT_INNER_MAX && off.to_u64() + 2u64 * len <= heap.btree_entry_slab.len()
     let id = if !heap.free_btree_nodes.is_empty() {
         let last = heap.free_btree_nodes.len() - 1
         let reused = heap.free_btree_nodes[last]
@@ -625,7 +628,9 @@ pub fn alloc_btree_node(mut heap: Heap, move kind: BTreeNodeKind) -> u32 {
         heap.btree_nodes[reused.to_u64()] = BTreeNodeSlot {
             alive: true
             gen: prev_gen
-            kind: move kind
+            leaf
+            off
+            len: len.to_u8()
         }
         reused
     } else {
@@ -634,14 +639,16 @@ pub fn alloc_btree_node(mut heap: Heap, move kind: BTreeNodeKind) -> u32 {
         heap.btree_nodes.push(BTreeNodeSlot {
             alive: true
             gen: 0
-            kind: move kind
+            leaf
+            off
+            len: len.to_u8()
         })
         next_id
     }
     jolt.vm.intern.bit_set(mut heap.btree_alive_bits, id.to_u64())
     heap.live_btree_nodes += 1
     heap.total_allocs += 1
-    heap.alloc_bytes_since_gc += 80u64
+    heap.alloc_bytes_since_gc += 16u64 + 16u64 * len
     id
 }
 

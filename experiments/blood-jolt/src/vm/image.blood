@@ -3884,6 +3884,7 @@ priv fn thaw_vm_inner(
         hamt_marked_bits: []
         hamt_entry_slab: move hamt_entry_slab
         btree_nodes: []
+        btree_entry_slab: std.buf.new<u64>()
         free_btree_nodes: []
         live_btree_nodes: 0
         btree_alive_bits: []

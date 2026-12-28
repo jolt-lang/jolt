@@ -1151,9 +1151,9 @@ test "jolt_vm_reg4b_m01_rejects_malformed_force_proto_arity" {
 
 test "jolt_vm_image_qw3_btree_rrb_vecseq_queue_roundtrip" {
     let vm = jolt.vm.eval.Vm.new()
-    // B+tree SortedMap (120 entries) & SortedSet (60 entries) & BTreeSeq
+    // B+tree SortedMap and BTreeSeq, compacted before encoding.
     let sm = jolt.vm.ops.sorted_map_empty(mut vm.heap)
-    for i in 0..120 {
+    for i in 0..420 {
         let .Ok(n) = jolt.vm.ops.map_assoc(mut vm.heap, sm, jolt.vm.value.JVal.fixnum(i.to_i64()), jolt.vm.value.JVal.fixnum((i * 3).to_i64())) else { assert false; return }
         sm = n
     }
@@ -1202,6 +1202,9 @@ test "jolt_vm_image_qw3_btree_rrb_vecseq_queue_roundtrip" {
     jolt.vm.var_ns.set_var_root(mut vm.env, v_rs, v_rseq)
     jolt.vm.var_ns.set_var_root(mut vm.env, v_q, q)
 
+    let old_words = vm.heap.btree_entry_slab.len()
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert vm.heap.btree_entry_slab.len() < old_words
     let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else { assert false; return }
     let .Ok(tv) = jolt.vm.image.thaw_vm(bytes, TEST_FP, vm.host_fn_by_name) else { assert false; return }
 
@@ -1211,8 +1214,8 @@ test "jolt_vm_image_qw3_btree_rrb_vecseq_queue_roundtrip" {
     let t_rs = tv.env.vars[v_rs.to_u64()].root
     let t_q = tv.env.vars[v_q.to_u64()].root
 
-    assert jolt.vm.ops.map_count(tv.heap, t_sm) == 120u32
-    assert jolt.vm.ops.map_get(tv.heap, t_sm, jolt.vm.value.JVal.fixnum(119), jolt.vm.value.JVal.nil()) == jolt.vm.value.JVal.fixnum(357)
+    assert jolt.vm.ops.map_count(tv.heap, t_sm) == 420u32
+    assert jolt.vm.ops.map_get(tv.heap, t_sm, jolt.vm.value.JVal.fixnum(419), jolt.vm.value.JVal.nil()) == jolt.vm.value.JVal.fixnum(1257)
     assert jolt.vm.ops.hasheq_ro(tv.heap, t_sm) == sm_hash
     let t_root = match tv.heap.objs[t_sm.as_obj_id().to_u64()].obj { .SortedMap { root, .. } => root, _ => jolt.vm.value.NO_ID }
     assert jolt.vm.ops.btree_check_invariants(tv.heap, t_root)

@@ -1091,7 +1091,7 @@ pub fn btree_assoc_with_cmp(
         }
     }
     if root == jolt.vm.value.NO_ID {
-        let leaf = jolt.vm.heap.alloc_btree_node(mut vm.heap, .Leaf { keys: [key], vals: [val] })
+        let leaf = jolt.vm.ops.btree_singleton(mut vm.heap, key, val)
         return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SortedMap {
             comparator: cmp
             root: leaf
@@ -1194,9 +1194,7 @@ pub fn btree_assoc_with_cmp(
     }
 
     let new_root = if tag == 3u8 {
-        let lmk = jolt.vm.ops.btree_max_key(vm.heap, res_n1)
-        let rmk = jolt.vm.ops.btree_max_key(vm.heap, res_n2)
-        jolt.vm.heap.alloc_btree_node(mut vm.heap, .Inner { max_keys: [lmk, rmk], children: [res_n1, res_n2] })
+        jolt.vm.ops.btree_new_root(mut vm.heap, res_n1, res_n2)
     } else {
         res_n1
     }
@@ -1275,7 +1273,7 @@ pub fn btree_dissoc_with_cmp(
         let ch = jolt.vm.ops.btree_del_last(mut vm.heap, jolt.vm.ops.btree_node_child(vm.heap, cur, term_idx))
         jolt.vm.ops.btree_mend(mut vm.heap, cur, term_idx, ch)
     } else {
-        jolt.vm.ops.btree_leaf_remove_at(mut vm.heap, cur, term_idx)
+        jolt.vm.ops.btree_remove_at(mut vm.heap, cur, term_idx)
     }
     let pi = path_nodes.len()
     while pi > 0 {

@@ -1108,6 +1108,58 @@ test "jolt_vm_phase6b2a_map_conj_strict_count_and_step_nth" {
     assert jolt.vm.ops.coll_nth_alloc(mut heap, lst, 9u32).is_err()
 }
 
+test "jolt_vm_btree_compaction_preserves_aliases_iterators_and_object_values" {
+    let heap = jolt.vm.heap.Heap.new()
+    let sm = jolt.vm.ops.sorted_map_empty(mut heap)
+    let snapshot = sm
+    for i in 0..1024u64 {
+        let key = jolt.vm.value.JVal.fixnum(((i * 313u64) % 1024u64).to_i64())
+        let val = jolt.vm.ops.vec_from_slice(mut heap, [key, jolt.vm.value.JVal.fixnum(i.to_i64())])
+        let .Ok(next) = jolt.vm.ops.map_assoc(mut heap, sm, key, val) else { assert false; return }
+        sm = next
+        if i == 511u64 { snapshot = sm }
+    }
+    let .SortedMap { root, .. } = heap.objs[sm.as_obj_id().to_u64()].obj else { assert false; return }
+    let cursor = jolt.vm.ops.btree_seq_new(mut heap, root, false, 2u8)
+    for i in 0..700u64 {
+        let .Ok(next) = jolt.vm.ops.map_dissoc(mut heap, sm, jolt.vm.value.JVal.fixnum(i.to_i64())) else { assert false; return }
+        sm = next
+    }
+
+    // The original map is dead. The cursor alone keeps its nodes alive.
+    let before = heap.btree_entry_slab.len()
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [snapshot, cursor, sm])
+    assert heap.btree_entry_slab.len() < before
+    let words = 0u64
+    for node in heap.btree_nodes {
+        if node.alive {
+            assert node.off.to_u64() + node.len.to_u64() * 2u64 <= heap.btree_entry_slab.len()
+            words += node.len.to_u64() * 2u64
+        }
+    }
+    assert words == heap.btree_entry_slab.len()
+    assert jolt.vm.ops.btree_check_invariants(heap, root)
+    let .SortedMap { root: shrunk, .. } = heap.objs[sm.as_obj_id().to_u64()].obj else { assert false; return }
+    assert jolt.vm.ops.btree_check_invariants(heap, shrunk)
+    let iter = cursor
+    for i in 0..1024u64 {
+        let key = jolt.vm.value.JVal.fixnum(1023i64 - i.to_i64())
+        let val = jolt.vm.ops.btree_seq_first(mut heap, iter)
+        assert jolt.vm.ops.vec_nth(heap, val, 0u32) == .Ok(key)
+        let present = jolt.vm.ops.map_get(heap, sm, key, jolt.vm.value.JVal.nil())
+        assert present == (if i < 324u64 { val } else { jolt.vm.value.JVal.nil() })
+        let k = jolt.vm.value.JVal.fixnum(((i * 313u64) % 1024u64).to_i64())
+        let old = jolt.vm.ops.map_get(heap, snapshot, k, jolt.vm.value.JVal.nil())
+        if i < 512u64 {
+            assert jolt.vm.ops.vec_nth(heap, old, 1u32) == .Ok(jolt.vm.value.JVal.fixnum(i.to_i64()))
+        } else { assert old.is_nil() }
+        iter = jolt.vm.ops.btree_seq_next(mut heap, iter)
+    }
+    assert iter.is_nil()
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.btree_entry_slab.len() == 0u64
+}
+
 test "jolt_vm_qw3_btree_sorted_map_and_set_invariants_and_gc" {
     let heap = jolt.vm.heap.Heap.new()
     // 1. Ascending inserts (outer-spine packing) + invariant checks
