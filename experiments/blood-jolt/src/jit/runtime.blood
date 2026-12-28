@@ -5517,6 +5517,10 @@ priv fn mirror_single_vec_node(
     }
 }
 
+// As for map mirrors, an immutable vector can be read once and then
+// replaced. Use a vector-only hint that is cleared by writes to OF_META.
+const VEC_TRIE_SEEN_BIT: u64 = 32u64 << 8u64
+
 @overflow(wrap)
 priv fn populate_vec_trie_path(
     mut engine: JitEngine,
@@ -5556,6 +5560,12 @@ priv fn populate_vec_trie_path(
         && heap.active_edit_tokens.contains(oid.to_u32()) {
         return
     }
+    let moff = oid * OF_WORDS
+    if engine.vec_trie_len + 32u64 > VEC_TRIE_MAX_U64S { return }
+    if (engine.obj_fast[moff + OF_META] & VEC_TRIE_SEEN_BIT) == 0 {
+        engine.obj_fast[moff + OF_META] |= VEC_TRIE_SEEN_BIT
+        return
+    }
     // Walk standard trie path, refusing any RRB node.
     let cur = root
     let lv = shift.to_u32()
@@ -5583,7 +5593,6 @@ priv fn populate_vec_trie_path(
     if !mirror_single_vec_node(mut engine, heap, cur) {
         return
     }
-    let moff = oid * OF_WORDS
     let std_bit = jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_STD_TRIE << 8u64
     engine.obj_fast[moff + OF_WORD2] = root.to_u64() | (shift.to_u64() << 32u64)
     engine.obj_fast[moff + OF_META] = engine.obj_fast[moff + OF_META] | std_bit

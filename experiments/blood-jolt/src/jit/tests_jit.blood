@@ -7661,7 +7661,7 @@ test "jolt_jit_wave2b_nth_std_trie_and_fallbacks" {
             })
 
             let consts: Vec<jolt.vm.value.JVal> = [v1, v2, v3, v_rrb, jolt.vm.value.JVal.fixnum(32800i64)]
-            // Loop 3 times: pass 0 populates lazy trie paths, passes 1..2 execute inline standard trie walk!
+            // The first pass records the lookup, the second builds the trie path and the third reads it inline.
             let code: Vec<u32> = [
                 jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 0i16), // sum
                 jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16), // i
