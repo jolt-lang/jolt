@@ -4924,31 +4924,10 @@ priv fn fast_get_namespace_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -
 }
 
 priv fn fast_make_range(mut vm: Vm, argc: u64, a0: jolt.vm.value.JVal, a1: jolt.vm.value.JVal, a2: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
-    let nil_v = jolt.vm.value.JVal.nil()
-    if argc == 0u64 {
-        return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-            start: jolt.vm.value.JVal.fixnum(0)
-            end: nil_v
-            step: jolt.vm.value.JVal.fixnum(1)
-            meta: nil_v
-        }))
-    }
-    let start = if argc == 1u64 { jolt.vm.value.JVal.fixnum(0) } else { a0 }
-    let end = if argc == 1u64 { a0 } else { a1 }
-    let step = if argc >= 3u64 { a2 } else { jolt.vm.value.JVal.fixnum(1) }
-    match (jolt.vm.ops.as_i64_exact(vm.heap, start), jolt.vm.ops.as_i64_exact(vm.heap, end), jolt.vm.ops.as_i64_exact(vm.heap, step)) {
-        (.Some(s), .Some(e), .Some(st)) => {
-            if st == 0 || (st > 0 && s >= e) || (st < 0 && s <= e) {
-                return .Ok(vm.heap.empty_list_val)
-            }
-            .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange {
-                cur: s, end: e, step: st, meta: nil_v
-            }))
-        }
-        _ => .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-            start, end, step, meta: nil_v
-        }))
-    }
+    let start = if argc < 2 { jolt.vm.value.JVal.fixnum(0) } else { a0 }
+    let end = if argc == 0 { jolt.vm.value.JVal.nil() } else if argc == 1 { a0 } else { a1 }
+    let step = if argc < 3 { jolt.vm.value.JVal.fixnum(1) } else { a2 }
+    .Ok(jolt.vm.ops.make_range(mut vm.heap, start, end, step))
 }
 
 priv fn fast_is_deftype(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {

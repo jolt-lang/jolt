@@ -796,7 +796,7 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
                     return .Ok(nil_v)
                 }
             }
-            let nxt = jolt.vm.ops.add_promote(mut vm.heap, start, step)?
+            let nxt = if step == jolt.vm.value.JVal.fixnum(0) { start } else { jolt.vm.ops.add_promote(mut vm.heap, start, step)? }
             let r = jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
                 start: nxt, end, step, meta
             })
@@ -3000,33 +3000,10 @@ pub fn dispatch_seq_host(
         }
     }
     if fn_name == "range" {
-        if args.is_empty() {
-            // Infinite range starting at 0
-            return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-                start: jolt.vm.value.JVal.fixnum(0)
-                end: nil_v
-                step: jolt.vm.value.JVal.fixnum(1)
-                meta: nil_v
-            })))
-        }
-        let start = if args.len() == 1 { jolt.vm.value.JVal.fixnum(0) } else { args[0] }
-        let end = if args.len() == 1 { args[0] } else { args[1] }
-        let step = if args.len() >= 3 { args[2] } else { jolt.vm.value.JVal.fixnum(1) }
-        match (jolt.vm.ops.as_i64_exact(vm.heap, start), jolt.vm.ops.as_i64_exact(vm.heap, end), jolt.vm.ops.as_i64_exact(vm.heap, step)) {
-            (.Some(s), .Some(e), .Some(st)) => {
-                if st == 0 || (st > 0 && s >= e) || (st < 0 && s <= e) {
-                    return .Some(.Ok(vm.heap.empty_list_val))
-                }
-                return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange {
-                    cur: s, end: e, step: st, meta: nil_v
-                })))
-            }
-            _ => {
-                return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Range {
-                    start, end, step, meta: nil_v
-                })))
-            }
-        }
+        let start = if args.len() < 2 { jolt.vm.value.JVal.fixnum(0) } else { args[0] }
+        let end = if args.is_empty() { nil_v } else if args.len() == 1 { args[0] } else { args[1] }
+        let step = if args.len() < 3 { jolt.vm.value.JVal.fixnum(1) } else { args[2] }
+        return .Some(.Ok(jolt.vm.ops.make_range(mut vm.heap, start, end, step)))
     }
     if fn_name == "flatten" {
         if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "flatten expects 1 arg"))) }

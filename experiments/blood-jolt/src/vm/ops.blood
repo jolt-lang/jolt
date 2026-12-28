@@ -2628,6 +2628,44 @@ pub enum SeqElem {
     LongVal(i64)
 }
 
+priv fn range_integer(heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal) -> Option<i64> {
+    if x.is_fixnum() { return .Some(x.as_fixnum()) }
+    if !x.is_obj() { return .None }
+    let u = x.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    match heap.objs[u].obj {
+        .Long64(n) => .Some(n)
+        .BigInt(b) => bigint_to_i64(b)
+        _ => .None
+    }
+}
+
+pub fn make_range(
+    mut heap: jolt.vm.heap.Heap,
+    start: jolt.vm.value.JVal, end: jolt.vm.value.JVal, step: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let nil_v = jolt.vm.value.JVal.nil()
+    // Chez normalizes integer inputs that fit in a long. Only bounded
+    // nonzero strides have a finite count and support the indexed path.
+    if range_integer(heap, start) is .Some(s) && range_integer(heap, end) is .Some(e)
+        && range_integer(heap, step) is .Some(st) {
+        if st == 0 {
+            let first = make_long(mut heap, s)
+            return jolt.vm.heap.alloc_obj(mut heap, .Range {
+                start: first, end: nil_v, step: jolt.vm.value.JVal.fixnum(0), meta: nil_v
+            })
+        }
+        if (st > 0 && s >= e) || (st < 0 && s <= e) { return heap.empty_list_val }
+        return jolt.vm.heap.alloc_obj(mut heap, .LongRange { cur: s, end: e, step: st, meta: nil_v })
+    }
+    if num_is_zero(heap, step) {
+        return jolt.vm.heap.alloc_obj(mut heap, .Range {
+            start, end: nil_v, step: jolt.vm.value.JVal.fixnum(0), meta: nil_v
+        })
+    }
+    jolt.vm.heap.alloc_obj(mut heap, .Range { start, end, step, meta: nil_v })
+}
+
 @overflow(wrap)
 pub fn range_long_count(cur: i64, end: i64, step: i64) -> u64 {
     if step == 0 {
@@ -2663,12 +2701,8 @@ pub fn range_is_empty(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
             return range_long_count(cur_i64, end_i64, step_i64) == 0
         }
         .Range { start, end, step, .. } => {
-            if end.is_nil() {
-                return match num_cmp_ieee(heap, step, jolt.vm.value.JVal.fixnum(0)) {
-                    .Ok(.Some(sdir)) => sdir == 0
-                    _ => true
-                }
-            }
+            // Unbounded ranges include an infinite repetition for step zero.
+            if end.is_nil() { return false }
             match (num_cmp_ieee(heap, step, jolt.vm.value.JVal.fixnum(0)), num_cmp_ieee(heap, start, end)) {
                 (.Ok(.Some(sdir)), .Ok(.Some(ord))) => {
                     if sdir > 0 { ord >= 0 } else if sdir < 0 { ord <= 0 } else { true }
@@ -3613,7 +3647,7 @@ pub fn seq_rest_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> R
                 if range_is_empty(heap, cur) {
                     return .Ok(heap.empty_list_val)
                 }
-                let next_start = add_promote(mut heap, start, step)?
+                let next_start = if step == jolt.vm.value.JVal.fixnum(0) { start } else { add_promote(mut heap, start, step)? }
                 let next_r = jolt.vm.heap.alloc_obj(mut heap, .Range {
                     start: next_start
                     end

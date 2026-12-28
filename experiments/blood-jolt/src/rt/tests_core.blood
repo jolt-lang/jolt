@@ -430,6 +430,19 @@ test "jolt_rt_core_nth_index_overflow" {
         "[[0 :ok] [:nf :oob] [:overflow :overflow] [:overflow :overflow] [:overflow :overflow]]")
 }
 
+test "jolt_rt_core_range_bounds_and_zero_step" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (mapv (fn [r] [(counted? r) (vec (take 3 r))])
+          [(range 5 10 0) (range 5 2 0) (range 2 2 0) (range 3.5 4 0)
+           (range 0N 5N 0N) (range 0 5 0.0) (range 0N 3N)
+           (range 100000000000000000000N 100000000000000000002N) (range)])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[false [5 5 5]] [false [5 5 5]] [false [2 2 2]] [false [3.5 3.5 3.5]] [false [0 0 0]] [false [0 0 0]] [true [0 1 2]] [false [100000000000000000000N 100000000000000000001N]] [false [0 1 2]]]")
+}
+
 test "jolt_rt_core_counted_integer_ranges" {
     let (vm, rt) = boot_vm()
     let src = """
