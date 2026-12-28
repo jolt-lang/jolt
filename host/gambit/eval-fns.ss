@@ -135,6 +135,7 @@
 ;; the back end emits them only for Chez, but they are call-position heads of
 ;; its tables, so they get twins with their macros' fallback answers.
 (%eval-fn (define (jolt-nth/i c k . d) (apply jolt-nth c k d)))
+(%eval-fn (define (jolt-nth-rest/i c k . d) (apply jolt-nth c k d)))
 (%eval-fn (define (jolt-neg?/i x) (jolt-neg? x)))
 
 ;; long ops: the range check calls the same unit globals the macro used

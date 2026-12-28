@@ -5312,6 +5312,14 @@
                   (car args)
                   (string=? name "lastIndexOf"))
                 -1))))
+    ((string=? name "subList")
+     (and (dot-coll-builtin! obj name args dck-list)
+          (list
+            (dot-coll-core
+              "subvec"
+              (if (pvec? obj) obj (dot-coll-core "vec" obj))
+              (car args)
+              (cadr args)))))
     ((string=? name "toArray")
      (and (dot-coll-builtin! obj name args dck-coll)
           (list

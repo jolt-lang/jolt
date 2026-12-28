@@ -55,13 +55,6 @@
 (set! jolt-reduce-elems-hook (lambda (x) (let ((el (jx-op x 2))) (and el (el x)))))
 (register-contains-arm-last! (lambda (x) (and (jx-op x 3) #t)) (lambda (x k) (and ((jx-op x 3) x k) #t)))
 (register-get-arm-last! (lambda (x) (and (jx-op x 4) #t)) (lambda (x k d) ((jx-op x 4) x k d)))
-;; nth over a RandomAccess one, as RT.nth reads a java.util.List by get
-(let ((prior shim-nth-target))
-  (set! shim-nth-target
-        (lambda (coll)
-          (if (memq (jx-kind coll) '(ralist list))
-              (list->cseq ((jx-op coll 2) coll))
-              (prior coll)))))
 
 (define (jx-uoe . _) (throw-jvm 'UnsupportedOperationException jolt-nil))
 (define (jx-npe) (throw-jvm 'NullPointerException jolt-nil))

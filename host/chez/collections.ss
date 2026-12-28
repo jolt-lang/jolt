@@ -256,8 +256,9 @@
         ((and (number? k) (exact? k) (integer? k)) (int32-low k))
         (else #f)))
 ;; A string's or array's key as an index (RT.getFrom/contains), or #f for a key
-;; that is not a Number. A double is Java's (int) cast: NaN is 0, and past the
-;; int range it saturates.
+;; that is not a Number: Number.intValue. A double's is Java's (int) cast, where
+;; NaN is 0 and past the int range it saturates; a Float's and a Ratio's go through
+;; the double; a BigDecimal's is the low 32 bits of its integer part.
 (define (num-key-index k)
   (cond ((vec-key-index k))
         ((flonum? k)
@@ -265,6 +266,9 @@
                ((fl>= k 2147483647.0) 2147483647)
                ((fl<= k -2147483648.0) -2147483648)
                (else (exact (fltruncate k)))))
+        ((number? k) (num-key-index (inexact k)))
+        ((jfloat? k) (num-key-index (jfloat-fl k)))
+        ((jolt-num-slow? k) (int32-low (jolt-cast-truncate-slow k)))
         (else #f)))
 (define (index-int-check! i)
   (cond ((fixnum? i)
@@ -2572,8 +2576,9 @@
 
 ;; RT.nth / RT.count word their refusal off getClass().getSimpleName(), not the
 ;; canonical name — "Keyword", not "clojure.lang.Keyword"; "core$inc", not
-;; "clojure.core$inc" (a fn class is top level, so only the package is stripped).
-;; simple-class-name (java/records-interop.ss) is that rule, resolved at call time
+;; "clojure.core$inc" (a fn class is top level, so only the package is stripped),
+;; and "SubList", not "AbstractList$SubList" (a nested class).
+;; hsc-simple-name (java/class-model.ss) is that rule, resolved at call time
 ;; the way jolt-class-name below it already is. A type that declares the interface
 ;; (Counted, Indexed) without the method WHO is called on it, abstract.
 (define (unsupported-on-type who coll)
@@ -2581,7 +2586,19 @@
     (abstract-method-throw coll who))
   (throw-jvm (quote UnsupportedOperationException)
              (string-append who " not supported on this type: "
-                            (simple-class-name (jolt-class-label coll)))))
+                            (hsc-simple-name (jolt-class-label coll)))))
+;; RT.nthFrom reads a RandomAccess List by the list's own get, whatever type it
+;; is: a deftype, a reify or a proxy that says it is one. (jolt's own java.util
+;; Lists never get this far: java/host-static-classes.ss.)
+(define (random-access? coll) (rd-instance-of? "java.util.RandomAccess" coll))
+;; A proxy that leaves get to the List it extends is read through its delegate.
+(define (list-get coll i)
+  (cond ((iface-method coll "get" #f) => (lambda (m) (jolt-invoke m coll i)))
+        ((reify-delegate coll) => (lambda (d) (jolt-nth d i)))
+        (else (abstract-method-throw coll "get"))))
+(define (list-size coll)
+  (cond ((iface-method coll "size" #f) => (lambda (m) (jnum->exact (jolt-invoke m coll))))
+        (else (jolt-count coll))))
 (define jolt-nth
   (case-lambda
      ((coll i0)
@@ -2609,6 +2626,7 @@
               ;; RT.nthFrom walks the seq of any other Sequential (a queue, an
               ;; eduction)
               ((or (jolt-sequential? coll) (self-sequential? coll)) (seq-nth coll i #f jolt-nil))
+              ((random-access? coll) (list-get coll i))
               (else (unsupported-on-type "nth" coll)))))
     ((coll i0 d)
      (let ((i (->idx i0)))
@@ -2629,6 +2647,7 @@
              ((jolt-host-entry coll)
               => (lambda (kv) (case i ((0) (car kv)) ((1) (cdr kv)) (else d))))
              ((or (jolt-sequential? coll) (self-sequential? coll)) (seq-nth coll i #t d))
+             ((random-access? coll) (if (fx<? i (list-size coll)) (list-get coll i) d))
              ;; NOT (else d). RT.nth's notFound answers an out-of-range INDEX on a
              ;; type that HAS nth; a type with no nth raises here exactly as it does
              ;; in the two-arity above. Returning d instead turned "you cannot index
@@ -3155,11 +3174,12 @@
         ;; Number key); any other key — or any unsupported type — is the JVM's
         ;; IllegalArgumentException.
         ((string? coll)
-         (if (number? k)
-             (let ((j (num-key-index k))) (and (fx>=? j 0) (fx<? j (string-length coll))))
-             (jolt-throw (jolt-host-throwable
-                          "java.lang.IllegalArgumentException"
-                          "contains? not supported on type: java.lang.String"))))
+         (let ((j (num-key-index k)))
+           (if j
+               (and (fx>=? j 0) (fx<? j (string-length coll)))
+               (jolt-throw (jolt-host-throwable
+                            "java.lang.IllegalArgumentException"
+                            "contains? not supported on type: java.lang.String")))))
         ((or (cseq? coll) (empty-list-t? coll) (number? coll) (boolean? coll)
              (keyword? coll) (jolt-symbol? coll) (char? coll))
          (jolt-throw (jolt-host-throwable

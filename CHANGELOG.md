@@ -78,6 +78,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An indexed `nth` in a loop, or on a vector destructured by position, compiled its
+  inline vector read twice, the second time where it could never succeed. Code with
+  many such reads compiles faster (`malli.impl.util/-every-pred`: about half the time).
+- `nth`, and so a destructure, reads a `subList` of an `ArrayList` and a `reify` or
+  `proxy` that is a `RandomAccess` `List`; it refused them. A `List` that is not
+  `RandomAccess` is refused through an unmodifiable or synchronized view too. An index
+  past the int range is ArithmeticException for every `java.util.List` and a `Matcher`,
+  and `(nth array-list i)` no longer copies the list to read one element.
+- `count` of a `subList` whose list has since changed is a
+  ConcurrentModificationException, as `.size` is.
+- `get` and `contains?` on a string or an array take a ratio, a `BigDecimal` or a
+  `Float` as the key, and the array constructors take a `BigDecimal` or a `Float` as
+  the size.
+- Vectors, lists and lazy seqs have `.subList`.
 - A `jolt.gpu` kernel that stores an element of one `^ints` buffer in another no
   longer raises "Value out of range for int" on Mesa's software Vulkan driver with
   LLVM 15, which got the check wrong.
