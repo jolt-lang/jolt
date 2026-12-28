@@ -443,6 +443,7 @@ pub struct ArenaFrame {
     pub hamt_slab_mark: u64
     pub btree_slab_mark: u64
     pub alloc_bytes_mark: u64
+    pub payload_bytes_mark: u64
     pub str_alloc_bytes_mark: u64
     pub owner_fiber_id: u64
     pub committed: bool
@@ -577,6 +578,8 @@ pub struct Heap {
     pub gc_collections: u64
     pub total_allocs: u64
     pub alloc_bytes_since_gc: u64
+    // Portion of alloc_bytes_since_gc owned by individual slots outside the slot array.
+    pub payload_bytes_since_gc: u64
     pub gc_byte_threshold: u64
     pub gc_adaptive: bool
     pub gc_headroom_min: u64
@@ -673,6 +676,7 @@ pub fn Heap.new() -> Heap {
         gc_collections: 0
         total_allocs: 0
         alloc_bytes_since_gc: 0u64
+        payload_bytes_since_gc: 0u64
         gc_byte_threshold: 0u64
         gc_adaptive: false
         gc_headroom_min: 0u64
@@ -918,7 +922,28 @@ pub fn ObjIdCursor.next(mut cursor: ObjIdCursor, heap: Heap) -> u64 {
     id
 }
 
+// Count the initialized words of fixed-length, separately stored buffers.
+// Inline captures fit in the slot. Persistent collection slabs can be
+// shared by many objects and already have their own allocation accounting.
+@inline(always)
+pub fn owned_payload_bytes(obj: HeapObj) -> u64 {
+    let words = match obj {
+        .DeftypeInstance { fields, .. } | .RecordInstance { fields, .. } => fields.len()
+        .Closure { upvalues: .Many(items), .. } => items.len()
+        .ArrayChunk { items, .. } | .SchemeVec { items } => items.len()
+        .BindingFrame { entries, .. } => entries.len()
+        .BTreeSeq { stack, .. } => stack.len()
+        _ => 0u64
+    }
+    words * 8u64
+}
+
 pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
+    let payload = owned_payload_bytes(obj)
+    if payload != 0u64 {
+        heap.payload_bytes_since_gc += payload
+        heap.alloc_bytes_since_gc += payload
+    }
     let init_flags = if heap.arena_depth > 0u32 {
         match obj {
             .JvmObj { .. } | .ChannelHandle { .. } | .Protocol(_) | .Multimethod(_) | .Future(_) => {
@@ -1893,7 +1918,10 @@ priv fn should_gc_in_arena(heap: Heap) -> bool {
 
 @inline(always)
 priv fn gc_threshold_reached(heap: Heap) -> bool {
-    total_live_count(heap) >= heap.next_gc_threshold
+    // The adaptive allowance is in slot equivalents. Keep live counts
+    // exact and retain the raw object limit for fixed-threshold embedders.
+    let extra = if heap.gc_adaptive { heap.payload_bytes_since_gc / std.mem.size_of<HeapSlot>() } else { 0u64 }
+    total_live_count(heap) + extra >= heap.next_gc_threshold
         || (heap.gc_byte_threshold > 0u64 && total_alloc_bytes_since_gc(heap) >= heap.gc_byte_threshold)
 }
 

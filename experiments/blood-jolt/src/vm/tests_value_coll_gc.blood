@@ -2345,6 +2345,38 @@ test "jolt_vm_gc_adaptive_slot_allowance_respects_the_byte_budget" {
     assert jolt.vm.heap.should_gc(heap)
 }
 
+test "jolt_vm_gc_charges_owned_payloads_without_inflating_live_counts" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil = jolt.vm.value.JVal.nil()
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    let base = jolt.vm.heap.total_live_count(heap)
+    heap.next_gc_threshold = base + 4
+    heap.gc_adaptive = true
+    let _ = jolt.vm.heap.alloc_obj(mut heap, .Closure {
+        proto_id: 0, upvalues: .Three(nil, nil, nil), meta: nil
+    })
+    assert heap.payload_bytes_since_gc == 0
+    let _ = jolt.vm.heap.alloc_obj(mut heap, .Closure {
+        proto_id: 0, upvalues: .Many([nil, nil, nil, nil]), meta: nil
+    })
+    assert heap.payload_bytes_since_gc == 32
+    assert !jolt.vm.heap.should_gc(heap)
+    let record = jolt.vm.heap.alloc_obj(mut heap, .RecordInstance {
+        type_id: 0, fields: [nil, nil, nil, nil], ext_map: nil, meta: nil
+    })
+    assert jolt.vm.heap.total_live_count(heap) == base + 3
+    assert heap.payload_bytes_since_gc == 64
+    assert heap.alloc_bytes_since_gc == 256
+    assert jolt.vm.heap.should_gc(heap)
+    heap.gc_adaptive = false
+    assert !jolt.vm.heap.should_gc(heap)
+    heap.gc_byte_threshold = 256
+    assert jolt.vm.heap.should_gc(heap)
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [record])
+    assert heap.payload_bytes_since_gc == 0 && heap.alloc_bytes_since_gc == 0
+    assert !jolt.vm.heap.should_gc(heap)
+}
+
 test "jolt_vm_sparse_slab_reuse_after_compaction" {
     let heap = jolt.vm.heap.Heap.new()
     heap.gc_byte_threshold = 1024u64 * 1024u64

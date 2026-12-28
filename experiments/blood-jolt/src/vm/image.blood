@@ -3995,6 +3995,7 @@ priv fn thaw_vm_inner(
         gc_collections: 0
         total_allocs: 0
         alloc_bytes_since_gc: 0u64
+        payload_bytes_since_gc: 0u64
         gc_byte_threshold: 0u64
         gc_adaptive: false
         gc_headroom_min: 0u64

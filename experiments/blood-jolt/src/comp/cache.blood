@@ -2871,6 +2871,7 @@ pub struct EnvInstallTx {
     pub orig_live_hamt_nodes: u64
     pub orig_tx_reused_hamt_len: u64
     pub orig_alloc_bytes_since_gc: u64
+    pub orig_payload_bytes_since_gc: u64
     pub orig_total_allocs: u64
     pub orig_next_edit_id: u64
     pub orig_host_roots_len: u64
@@ -3025,6 +3026,7 @@ pub fn begin_install_tx(mut vm: jolt.vm.eval.Vm, entry: CachedNsEntry) -> EnvIns
         orig_live_hamt_nodes: vm.heap.live_hamt_nodes
         orig_tx_reused_hamt_len
         orig_alloc_bytes_since_gc: vm.heap.alloc_bytes_since_gc
+        orig_payload_bytes_since_gc: vm.heap.payload_bytes_since_gc
         orig_total_allocs: vm.heap.total_allocs
         orig_next_edit_id: vm.heap.next_edit_id
         orig_host_roots_len: vm.heap.host_roots.len()
@@ -3264,6 +3266,7 @@ pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
     }
 
     vm.heap.alloc_bytes_since_gc = tx.orig_alloc_bytes_since_gc
+    vm.heap.payload_bytes_since_gc = tx.orig_payload_bytes_since_gc
     vm.heap.total_allocs = tx.orig_total_allocs
     vm.heap.next_edit_id = tx.orig_next_edit_id
     if tx.orig_host_roots_len <= vm.heap.host_roots.len() {

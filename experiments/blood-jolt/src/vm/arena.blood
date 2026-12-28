@@ -49,6 +49,7 @@ pub fn arena_enter_id(mut heap: jolt.vm.heap.Heap, owner_fiber_id: u64) -> u64 {
         hamt_slab_mark: heap.hamt_entry_slab.len()
         btree_slab_mark: heap.btree_entry_slab.len()
         alloc_bytes_mark: heap.alloc_bytes_since_gc
+        payload_bytes_mark: heap.payload_bytes_since_gc
         str_alloc_bytes_mark: heap.intern.strings.alloc_bytes_since_gc
         owner_fiber_id
         committed: false
@@ -1055,7 +1056,11 @@ pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JV
     // Phase 3: Re-install ONLY the small promoted delta cleanly at `[mark .. mark + K)`.
     let promoted_objs_cnt = st.objs.len() + st.strs.len() + st.vecs.len() + st.hamts.len() + st.btrees.len()
 
+    heap.payload_bytes_since_gc = frame.payload_bytes_mark
     for d in move st.objs {
+        let payload = jolt.vm.heap.owned_payload_bytes(d.obj)
+        heap.payload_bytes_since_gc += payload
+        st.promoted_obj_bytes += payload
         let new_id = heap.objs.len().to_u32()
         let keep_flags = (d.flags & clear_owned_and_arena) | parent_arena_flag
         heap.objs.push(jolt.vm.heap.HeapSlot {

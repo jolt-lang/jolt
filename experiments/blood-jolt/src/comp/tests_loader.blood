@@ -3532,13 +3532,19 @@ priv fn run_gc_tiny_loader(base: str) -> Result<(), str> needs { std.sys.Fs, std
         protos: []
         entry_proto_indices: []
     }
+    let bytes_before = vm.heap.alloc_bytes_since_gc
+    let payload_before = vm.heap.payload_bytes_since_gc
     let outer = jolt.comp.cache.begin_install_tx(mut vm, dummy)
     let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange { cur: 0, end: 3, step: 1, meta: jolt.vm.value.JVal.nil() })
     let inner = jolt.comp.cache.begin_install_tx(mut vm, dummy_inner)
     let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange { cur: 1, end: 4, step: 1, meta: jolt.vm.value.JVal.nil() })
+    let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .SchemeVec { items: [jolt.vm.value.JVal.nil()] })
     jolt.comp.cache.commit_install_tx(mut vm, move inner)
     assert vm.heap.tx_recording
+    assert vm.heap.payload_bytes_since_gc == payload_before + 8
     jolt.comp.cache.rollback_install_tx(mut vm, move outer)
+    assert vm.heap.payload_bytes_since_gc == payload_before
+    assert vm.heap.alloc_bytes_since_gc == bytes_before
     assert !vm.heap.tx_recording
     assert vm.heap.tx_depth == 0u32
     assert vm.heap.free_objs.len() == free_before

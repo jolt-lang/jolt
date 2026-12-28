@@ -548,6 +548,22 @@ test "jolt_review_arena_slot_accounting_and_nested_journals" {
     assert h.arena_frames.is_empty() && h.arena_depth == 0u32
 }
 
+test "jolt_vm_gc_owned_payload_credit_follows_nested_arena_promotion" {
+    let h = jolt.vm.heap.Heap.new()
+    let nil = jolt.vm.value.JVal.nil()
+    let _ = jolt.vm.heap.alloc_obj(mut h, .SchemeVec { items: [nil] })
+    let base = h.alloc_bytes_since_gc
+    let outer = jolt.vm.arena.arena_enter_id(mut h, 1u64)
+    let inner = jolt.vm.arena.arena_enter_id(mut h, 1u64)
+    let _ = jolt.vm.heap.alloc_obj(mut h, .SchemeVec { items: [nil, nil] })
+    let keep = jolt.vm.heap.alloc_obj(mut h, .SchemeVec { items: [nil, nil, nil] })
+    let (_, summary) = jolt.vm.arena.arena_exit_promote_id(mut h, inner, keep)
+    assert summary.promoted_bytes == 88 && summary.discarded_bytes == 80
+    assert h.payload_bytes_since_gc == 32 && h.alloc_bytes_since_gc == base + 88
+    let _ = jolt.vm.arena.arena_exit_promote_id(mut h, outer, nil)
+    assert h.payload_bytes_since_gc == 8 && h.alloc_bytes_since_gc == base
+}
+
 test "jolt_review_promoted_string_hash_and_reverse_representative" {
     let h = jolt.vm.heap.Heap.new()
     let w = jolt.vm.shared_world.SharedWorld.new()
