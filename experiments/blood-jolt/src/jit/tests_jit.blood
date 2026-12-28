@@ -7641,6 +7641,59 @@ test "jolt_jit_wave2b_keyword_ic_and_flat_map_probe" {
     }
 }
 
+test "jolt_jit_protocol_extension_rechecks_both_registries_and_interop" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "T", false, [], [])
+            let main = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "P", ["m", "n"])
+            let sub = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "P/m", ["m"])
+            let sub2 = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "P/n", ["n"])
+            let name = jolt.vm.heap.alloc_string(mut vm.heap, "m")
+            let name2 = jolt.vm.heap.alloc_string(mut vm.heap, "n")
+            let names = jolt.vm.ops.vec_from_slice(mut vm.heap, [name, name2])
+            let methods = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                (name, jolt.vm.value.JVal.fixnum(sub.to_i64())), (name2, jolt.vm.value.JVal.fixnum(sub2.to_i64()))
+            ])
+            let descriptor = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+                (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "proto-id"), jolt.vm.value.JVal.fixnum(main.to_i64())),
+                (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "method-names"), names),
+                (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "method-protos"), methods)
+            ])
+            let m = jolt.vm.value.JVal.fixnum(42)
+            let other = jolt.vm.value.JVal.fixnum(99)
+            let nil_v = jolt.vm.value.JVal.nil()
+            let pairs = jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.heap.alloc_string(mut vm.heap, "m"), m)])
+            let iface_id = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "*type-iface-methods*")
+            let root = jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.value.JVal.fixnum(tid.to_i64()), pairs)])
+            let hid = jolt.vm.eval.register_host_fn(mut vm, "jolt.comp/extend-proto")
+            let pb = jolt.rt.seq_transduce.ProtoBuilder.new("extend", "test", 5)
+            pb.add_arity(0, false)
+            pb.emit_load_const(1, jolt.vm.heap.alloc_string(mut vm.heap, "T"))
+            pb.emit_load_fixnum(2, tid.to_i16())
+            pb.emit_load_const(3, descriptor)
+            pb.emit_load_const(4, pairs)
+            pb.emit_call_host(0, hid, 4)
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+            let pid = pb.finish(mut vm)
+            vm.protos[pid.to_u64()].call_count = 5
+            for change in 0..4u64 {
+                let first = if change == 1 { other } else { m }
+                let second = if change == 2 { other } else { m }
+                assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, main, tid, [first, nil_v]).is_ok()
+                assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, sub, tid, [second]).is_ok()
+                jolt.vm.var_ns.set_var_root(mut vm.env, iface_id, if change == 3 { vm.heap.empty_map_val } else { root })
+                let (result, _, _, _) = run_sparkplug_test_vm_with_host(mut vm, pid, [], 1000, 1) { mut _vm2, id, args =>
+                    assert id == hid && args.len() == 4
+                    .Ok(other)
+                }
+                assert result.ok() == .Some(if change == 0 { nil_v } else { other })
+            }
+        }
+    }
+}
+
 test "jolt_jit_protocol_version_window" {
     let vm = jolt.vm.eval.Vm.new()
     let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "T", false, [], [])

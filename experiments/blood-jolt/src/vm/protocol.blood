@@ -1,0 +1,83 @@
+namespace jolt.vm.protocol
+
+// Protocol descriptors and multimethod metadata share the :jolt namespace.
+// Array maps are the common case. Inspect the interned spellings directly.
+@inline(always)
+priv fn matches_field(heap: jolt.vm.heap.Heap, key: jolt.vm.value.JVal, name: str) -> bool {
+    if !key.is_keyword() { return false }
+    let id = key.as_keyword_id().to_u64()
+    if id >= heap.intern.keywords.entries.len() { return false }
+    let kw = heap.intern.keywords.entries[id]
+    kw.name == name && kw.ns is .Some(ns) && ns == "jolt"
+}
+
+pub fn field(heap: jolt.vm.heap.Heap, descriptor: jolt.vm.value.JVal, name: str) -> jolt.vm.value.JVal {
+    if !descriptor.is_obj() { return jolt.vm.value.JVal.nil() }
+    let oid = descriptor.as_obj_id().to_u64()
+    if oid >= heap.objs.len() || !heap.objs[oid].alive { return jolt.vm.value.JVal.nil() }
+    if heap.objs[oid].obj is .ArrayMap { off, len, .. } {
+        for i in 0..len.to_u64() {
+            let slot = off.to_u64() + i * 2
+            let key = jolt.vm.value.JVal { word: heap.pair_slab.get(slot) }
+            if matches_field(heap, key, name) {
+                return jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1) }
+            }
+        }
+    } else {
+        for pair in jolt.vm.ops.map_entries_raw(heap, descriptor) {
+            if matches_field(heap, pair.0, name) { return pair.1 }
+        }
+    }
+    jolt.vm.value.JVal.nil()
+}
+
+// The registry and the per-type implementation table are both observable.
+// Check them against the exact method values rather than method names alone.
+priv fn has_method(
+    vm: jolt.vm.eval.Vm, tid: u32, pid: u32, count: u64, index: u64, expected: jolt.vm.value.JVal
+) -> bool {
+    let .Some(impls) = vm.env.types[tid.to_u64()].proto_impls.get_view(pid) else { return false }
+    if impls.len() != count || impls[index].word != expected.word { return false }
+    jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, pid, tid, index.to_u16()) == .Some(expected)
+}
+
+// A repeated reify registers the same static trampolines, while its captures
+// live in a fresh per-instance vector. A partial extension clears the missing
+// methods on the main protocol but leaves their individual registries alone.
+// A redefinition, changed method or JVM interface takes the normal host path.
+pub fn extension_is_current(
+    vm: jolt.vm.eval.Vm, tid: u32, descriptor: jolt.vm.value.JVal, pairs: jolt.vm.value.JVal
+) -> bool {
+    if vm.heap.arena_depth != 0 || tid.to_u64() >= vm.env.types.len() || !descriptor.is_obj() || !pairs.is_obj() { return false }
+    let ou = pairs.as_obj_id().to_u64()
+    if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive { return false }
+    let .ArrayMap { off, len, .. } = vm.heap.objs[ou].obj else { return false }
+    if len == 0 { return false }
+    let main = field(vm.heap, descriptor, "proto-id")
+    if !main.is_fixnum() || main.as_fixnum() < 0 || main.as_fixnum().to_u64() >= vm.env.protocols.len() { return false }
+    let names = field(vm.heap, descriptor, "method-names")
+    let methods = field(vm.heap, descriptor, "method-protos")
+    if !jolt.vm.ops.is_vector_or_subvec(vm.heap, names) || !jolt.vm.ops.is_map_val(vm.heap, methods) { return false }
+    let count = jolt.vm.ops.vec_count(vm.heap, names).to_u64()
+    if count < len.to_u64() || count > 16 || jolt.vm.ops.map_count(vm.heap, methods).to_u64() != count { return false }
+    for i in 0..count {
+        let .Ok(name) = jolt.vm.ops.vec_nth(vm.heap, names, i.to_u32()) else { return false }
+        if !name.is_string() { return false }
+        let method = jolt.vm.ops.map_get(vm.heap, pairs, name, jolt.vm.value.JVal.nil())
+        if !has_method(vm, tid, main.as_fixnum().to_u32(), count, i, method) { return false }
+    }
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*type-iface-methods*") else { return false }
+    let root = vm.env.vars[vid.to_u64()].root
+    let .Some(iface) = jolt.vm.ops.map_get_opt(vm.heap, root, jolt.vm.value.JVal.fixnum(tid.to_i64())) else { return false }
+    for i in 0..len.to_u64() {
+        let slot = off.to_u64() + i * 2
+        let key = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(slot) }
+        let method = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(slot + 1) }
+        if !key.is_string() { return false }
+        let .Some(sub) = jolt.vm.ops.map_get_opt(vm.heap, methods, key) else { return false }
+        if !sub.is_fixnum() || sub.as_fixnum() < 0 || sub.as_fixnum().to_u64() >= vm.env.protocols.len() { return false }
+        if !has_method(vm, tid, sub.as_fixnum().to_u32(), 1, 0, method) { return false }
+        if jolt.vm.ops.map_get_opt(vm.heap, iface, key) != .Some(method) { return false }
+    }
+    true
+}

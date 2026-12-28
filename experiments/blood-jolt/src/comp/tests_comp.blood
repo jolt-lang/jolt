@@ -958,6 +958,16 @@ test "jolt_comp_emit_protocols_records_deftype_reify_extend" {
     """
     expect_i64(mut vm, rf_src, 42)
 
+    // Static trampolines must read each receiver's own captured values.
+    expect_i64(mut vm, """
+    (defn captured [bias]
+      (reify ICalc
+        (score [_ d] (+ bias d))
+        (label [_] "captured")))
+    (let [a (captured 10) b (captured 20)]
+      (+ (score a 1) (score b 2) (score a 3)))
+    """, 46)
+
     // extend-protocol on built-in types
     let ext_src = """
     (extend-protocol ICalc

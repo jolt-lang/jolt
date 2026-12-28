@@ -421,18 +421,6 @@ priv fn satisfies_impl(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal, targe
     false
 }
 
-priv fn get_proto_map_field(heap: jolt.vm.heap.Heap, proto_map: jolt.vm.value.JVal, ns_name: str, name: str) -> jolt.vm.value.JVal {
-    let entries = jolt.vm.ops.map_entries_raw(heap, proto_map)
-    for pair in entries {
-        if jolt.comp.form.keyword_parts(heap, pair.0) is .Some((ns_o, nm)) {
-            if ns_o == .Some(ns_name.clone()) && nm == name {
-                return pair.1
-            }
-        }
-    }
-    jolt.vm.value.JVal.nil()
-}
-
 priv fn extend_proto_impl(
     mut vm: jolt.vm.eval.Vm,
     type_tag: str,
@@ -440,14 +428,14 @@ priv fn extend_proto_impl(
     proto_map: jolt.vm.value.JVal,
     method_pairs: jolt.vm.value.JVal
 ) -> Result<(), str> {
-    let main_pid_v = get_proto_map_field(vm.heap, proto_map, "jolt", "proto-id")
+    let main_pid_v = jolt.vm.protocol.field(vm.heap, proto_map, "proto-id")
     let main_pid_opt: Option<u32> = match jolt.vm.ops.as_i64_exact(vm.heap, main_pid_v) {
         .Some(n) => .Some(n.to_u32())
         .None => .None
     }
-    let mnames_v = get_proto_map_field(vm.heap, proto_map, "jolt", "method-names")
-    let mprotos_v = get_proto_map_field(vm.heap, proto_map, "jolt", "method-protos")
-    let bi_atom_v = get_proto_map_field(vm.heap, proto_map, "jolt", "builtin-impls")
+    let mnames_v = jolt.vm.protocol.field(vm.heap, proto_map, "method-names")
+    let mprotos_v = jolt.vm.protocol.field(vm.heap, proto_map, "method-protos")
+    let bi_atom_v = jolt.vm.protocol.field(vm.heap, proto_map, "builtin-impls")
 
     let pairs = jolt.vm.ops.map_entries_raw(vm.heap, method_pairs)
     if user_type_id is .Some(tid) {
@@ -525,7 +513,7 @@ priv fn extend_proto_impl(
 
 priv fn proto_lookup_v2(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal, mname_str: str, target: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
     let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target)
-    let mprotos_v = get_proto_map_field(vm.heap, proto_map, "jolt", "method-protos")
+    let mprotos_v = jolt.vm.protocol.field(vm.heap, proto_map, "method-protos")
     if tid != jolt.vm.value.NO_ID && !mprotos_v.is_nil() {
         let mpe = jolt.vm.ops.map_entries_raw(vm.heap, mprotos_v)
         for p in mpe {
@@ -538,7 +526,7 @@ priv fn proto_lookup_v2(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal, mnam
             }
         }
     }
-    let bi_atom_v = get_proto_map_field(vm.heap, proto_map, "jolt", "builtin-impls")
+    let bi_atom_v = jolt.vm.protocol.field(vm.heap, proto_map, "builtin-impls")
     if bi_atom_v.is_obj() {
         if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {
             let tag = builtin_type_tag(vm, target)
@@ -575,7 +563,7 @@ priv fn extract_mm_obj(vm: jolt.vm.eval.Vm, mm_val: jolt.vm.value.JVal) -> Optio
     if meta.is_nil() {
         return .None
     }
-    let id_v = get_proto_map_field(vm.heap, meta, "jolt", "multimethod")
+    let id_v = jolt.vm.protocol.field(vm.heap, meta, "multimethod")
     if id_v.is_obj() { .Some(id_v.as_obj_id()) } else { .None }
 }
 
@@ -5877,7 +5865,9 @@ priv fn compile_reify(
         try_emit_protocol_expr(mut vm, mut cs, host_dispatch, proto_sym, proto_r)?
         let tag_r = alloc_reg(mut cs)
         let tid_r = alloc_reg(mut cs)
-        let tramp_base = alloc_reg_block(mut cs, (groups.len() * 2).to_u16())
+        // Trampolines only read the receiver's method vector. The map is
+        // immutable and shared by every execution of this reify site.
+        let trampolines: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(groups.len())
         emit_load_const(mut cs, tag_r, jolt.vm.heap.alloc_string(mut vm.heap, rname))
         emit_load_fixnum(mut cs, tid_r, tid.to_i64())
         for gi in 0..groups.len() {
@@ -5943,11 +5933,10 @@ priv fn compile_reify(
             let tcl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
                 proto_id: tpid, upvalues: [], meta: jolt.vm.value.JVal.nil()
             })
-            emit_load_const(mut cs, tramp_base + (gi * 2).to_u16(), jolt.vm.heap.alloc_string(mut vm.heap, mn))
-            emit_load_const(mut cs, tramp_base + (gi * 2 + 1).to_u16(), tcl)
+            trampolines.push((jolt.vm.heap.alloc_string(mut vm.heap, mn), tcl))
         }
         let map_r = alloc_reg(mut cs)
-        emit_make_coll(mut cs, jolt.vm.bytecode.OP_MAKE_MAP, jolt.vm.bytecode.WIDE_ARG_MAKE_MAP, map_r, tramp_base, groups.len().to_u16())
+        emit_load_const(mut cs, map_r, jolt.vm.ops.map_from_pairs(mut vm.heap, trampolines))
         let tmp_o = alloc_reg(mut cs)
         emit_host_call(mut vm, mut cs, "jolt.comp/extend-proto", tmp_o, [tag_r, tid_r, proto_r, map_r])
     }
@@ -6193,7 +6182,7 @@ priv fn compile_proxy(
             if jolt.comp.form.symbol_parts(vm.heap, sup) is .Some((sns, snm)) {
                 if resolve_var_id(vm.env, cs.exp.current_ns, sns, snm) is .Some(vid) {
                     let root_v = vm.env.vars[vid.to_u64()].root
-                    let pid_f = get_proto_map_field(vm.heap, root_v, "jolt", "proto-id")
+                    let pid_f = jolt.vm.protocol.field(vm.heap, root_v, "proto-id")
                     if !pid_f.is_nil() {
                         let proto_r = alloc_reg(mut cs)
                         compile_expr(mut vm, mut cs, host_dispatch, sup, proto_r, false, false)?
