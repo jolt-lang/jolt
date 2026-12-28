@@ -6158,6 +6158,67 @@ priv fn make_mock_seq_proto(name: str, miss_val: jolt.vm.value.JVal) -> jolt.vm.
     }
 }
 
+test "jolt_jit_vecseq_forward_reverse_and_forks" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !(jolt.jit.host.detect_target().arch is .Arm64) { return }
+            for rev in [false, true] {
+                let vm = jolt.vm.eval.Vm.new()
+                let xs: Vec<jolt.vm.value.JVal> = []
+                for i in 0..140u64 { xs.push(jolt.vm.value.JVal.fixnum(i.to_i64())) }
+                let v = jolt.vm.ops.vec_from_slice(mut vm.heap, xs)
+                let seq = jolt.vm.ops.vec_seq_new(mut vm.heap, v, 3, 137, rev)
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("vecseq-walk", "test", 8)
+                pb.add_arity(1, false)
+                pb.emit_load_fixnum(1, if rev { 136 } else { 3 })
+                pb.emit_load_fixnum(2, 134)
+                let lp = pb.pc()
+                let failures: Vec<u32> = []
+                pb.emit_abc(jolt.vm.bytecode.OP_FIRST, 3, 0, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3, 3, 1)
+                failures.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3))
+                pb.emit_abc(jolt.vm.bytecode.OP_COUNT, 3, 0, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3, 3, 2)
+                failures.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3))
+                for pred in [jolt.vm.eval.HFN_ST_SEQ_Q, jolt.vm.eval.HFN_ST_COLL_Q,
+                             jolt.vm.eval.HFN_ST_SEQUENTIAL_Q, jolt.vm.eval.HFN_ST_COUNTED_Q] {
+                    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 0, 0)
+                    pb.emit_call_host(3, pred, 1)
+                    failures.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3))
+                }
+                // The two tails must be distinct objects. Walk one of them
+                // and verify the other still has the same first element.
+                pb.emit_abc(jolt.vm.bytecode.OP_NEXT, 4, 0, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_REST, 5, 0, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3, 4, 5)
+                failures.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3))
+                pb.emit_abc(jolt.vm.bytecode.OP_DEC, 2, 2, 0)
+                let done = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 4)
+                pb.emit_abc(if rev { jolt.vm.bytecode.OP_DEC } else { jolt.vm.bytecode.OP_INC }, 1, 1, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_FIRST, 3, 5, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3, 3, 1)
+                failures.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3))
+                pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 0, 4, 0)
+                pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0, lp)
+                pb.patch_jump(done, pb.pc())
+                pb.emit_load_const(3, vm.heap.empty_list_val)
+                pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3, 3, 5)
+                failures.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3))
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+                for j in failures { pb.patch_jump(j, pb.pc()) }
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 3, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [seq], 10000, 1)
+                assert res == .Ok(jolt.vm.value.JVal.fixnum(0))
+                // Each fork allocates a fresh alias. Sustained traversal
+                // should only refill the main chain a few times.
+                assert yields > 0 && yields < 160
+            }
+        }
+    }
+}
+
 test "jolt_jit_sparkplug_seq_intr_miss_and_host_preds" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

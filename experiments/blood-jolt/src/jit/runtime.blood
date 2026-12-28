@@ -5808,6 +5808,18 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
                 write_w = 1u8
             }
         }
+        .VecSeq { vec_val, idx, end, rev, .. } => {
+            if idx < end {
+                let pos = if rev { end - 1u32 } else { idx }
+                if jolt.vm.ops.vec_nth(heap, vec_val, pos) is .Ok(first) {
+                    meta = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
+                        | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+                        | ((end - idx).to_u64() << 32u64)
+                    w1 = first.word
+                    write_w = 3u8
+                }
+            }
+        }
         .List { first, rest, count, meta: lmeta, .. } => {
             let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
                 | (if !lmeta.is_nil() { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
@@ -8397,6 +8409,73 @@ priv fn fast_sp_user_host_leaf(
     0u8
 }
 
+// Serve a run of next/rest calls with one host transition per leaf.
+// Every view is an ordinary immutable VecSeq, even if it escapes. Word 2
+// holds an optional, single-use successor in the mirror only. GC discards
+// unconsumed views and resets these links when rebuilding the mirror.
+// Word 3 is a growth hint on the last view in each run. Double the length
+// on sustained traversal and reset it on a fork or an isolated call.
+@overflow(wrap)
+priv fn fast_sp_vecseq_advance(
+    mut engine: JitEngine, mut heap: jolt.vm.heap.Heap, src: u64, dst: u64, is_rest: bool,
+    vec_val: jolt.vm.value.JVal, idx: u32, end: u32, rev: bool
+) -> u8 {
+    if idx >= end || end - idx == 1u32 {
+        engine.burst_regs[dst] = if is_rest { heap.empty_list_val.word } else { jolt.vm.value.JVal.nil().word }
+        return 1u8
+    }
+    let tag = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+    let width = 1u32
+    let off = src * OF_WORDS
+    if engine.seq_intr_stub_addr != 0u64 && src < engine.obj_fast_len && (engine.obj_fast[off + OF_META] & 0xFFFFu64) == tag
+        && !heap.tx_recording {
+        width = std.num.max(engine.obj_fast[off + OF_WORD3], 1u64).to_u32()
+        engine.obj_fast[off + OF_WORD3] = 0u64
+    }
+    let limit = jolt.vm.heap.VEC_BRANCH_FACTOR
+    let n = std.num.min((end - idx - 1u32).to_u64(), width.to_u64()).to_u32()
+    let from = if rev { end - 1u32 - n } else { idx + 1u32 }
+    let words: [u64; 32] = [0u64; 32]
+    let pos = 0u32
+    while pos < n {
+        let .Some(leaf) = jolt.vm.ops.vec_chunk(heap, vec_val, from + pos) else { return 0u8 }
+        for x in leaf {
+            if pos == n { break }
+            words[pos.to_u64()] = x.word
+            pos += 1u32
+        }
+    }
+    // Allocate backwards so every link points at an initialized object.
+    let tail = 0u64
+    let sync = 1u8
+    while pos > 0u32 {
+        let next_idx = if rev { idx } else { idx + pos }
+        let next_end = if rev { end - pos } else { end }
+        let first = words[if rev { (n - pos).to_u64() } else { (pos - 1u32).to_u64() }]
+        let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .VecSeq {
+            vec_val
+            idx: next_idx
+            end: next_end
+            rev
+            meta: jolt.vm.value.JVal.nil()
+        })
+        if oid.to_u64() < engine.obj_fast_len {
+            let moff = oid.to_u64() * OF_WORDS
+            engine.obj_fast[moff + OF_META] = tag | ((next_end - next_idx).to_u64() << 32u64)
+            engine.obj_fast[moff + OF_WORD1] = first
+            engine.obj_fast[moff + OF_WORD2] = tail
+            engine.obj_fast[moff + OF_WORD3] = if pos == n { std.num.min(width.to_u64() * 2u64, limit) } else { 0u64 }
+        } else {
+            jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+            sync = 2u8
+        }
+        tail = jolt.vm.value.JVal.obj_id(oid).word
+        pos -= 1u32
+    }
+    engine.burst_regs[dst] = tail
+    sync
+}
+
 /// Ultra-fast inline leaf helper path for hot single-op yields (zero `Vec<JVal>`, direct `ObjFastTable` writes).
 /// Returns: `0u8` = unhandled (no state mutated), `1u8` = completed with mirrors up-to-date, `2u8` = completed needs drain.
 @overflow(wrap)
@@ -9456,6 +9535,11 @@ priv fn fast_sparkplug_leaf_helper(
             let sou = src.as_obj_id().to_u64()
             if sou < vm.heap.objs.len() && vm.heap.objs[sou].alive {
                 match vm.heap.objs[sou].obj {
+                    .VecSeq { vec_val, idx, end, rev, .. } => {
+                        return fast_sp_vecseq_advance(
+                            mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, vec_val, idx, end, rev
+                        )
+                    }
                     .Vector { count, root, tail_off, tail_len, .. } => {
                         if root == jolt.vm.value.NO_ID && count > 1u32 && tail_len >= 2u8 {
                             let w1 = vm.heap.jval_slab[tail_off.to_u64() + 1u64].word
