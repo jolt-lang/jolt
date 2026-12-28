@@ -1452,6 +1452,22 @@ test "jolt_rt_core_babashka_fs_and_jvm_dispatch" {
     expect_str(vm, core(mut vm, mut rt, "aget", [oa, fx(1)]), "mid")
 }
 
+test "jolt_rt_core_frequencies_vector_keys" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [xs (subvec [99 :b 1 nil :a false 1 nil true :b false 99] 1 11)
+          ys (vec (concat (range 400) (reverse (range 400)) (range 400)))]
+      [(vec (frequencies xs))
+       (= (frequencies ys) (zipmap (range 400) (repeat 400 3)))
+       (= (frequencies [1 1N 2 1N]) {1 3 2 1})
+       (= (frequencies (vec (concat (repeat 500 :x) [[1] [1] :x]))) {:x 501 [1] 2})
+       (frequencies [])])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[[:b 2] [1 2] [nil 2] [:a 1] [false 2] [true 1]] true true true {}]")
+}
+
 test "jolt_rt_core_distinct_vector_lazy_batches" {
     let (vm, rt) = boot_vm()
     let src = """

@@ -5083,6 +5083,11 @@ priv fn build_folds_and_preds(
     // frequencies(coll) — C3-SAFE persistent map with fast Vector/Range/Map/Set/List loops!
     let pb_freq = ProtoBuilder.new("frequencies", "clojure.core", 12u16)
     pb_freq.add_arity(1u16, false)
+    pb_freq.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 0, 0)
+    pb_freq.emit_call_host(1, jolt.vm.eval.HFN_ST_TRY_FREQUENCIES, 1)
+    let jfr_generic = pb_freq.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1)
+    pb_freq.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+    pb_freq.patch_jump(jfr_generic, pb_freq.pc())
     pb_freq.emit_load_const(1u8, vm.heap.empty_map_val)
     let jfr_slp = emit_realize_head_to_cls(mut pb_freq, 0u8, 2u8, h_lazy_unwrap, h_lazy_thunk, h_lazy_commit, h_seq_classify)
     let jfr_empty = emit_jump_if_cls_eq(mut pb_freq, 2u8, 0i16, 3u8, 4u8)

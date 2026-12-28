@@ -1,0 +1,40 @@
+namespace jolt.vm.aggregate
+
+// For these immediates, exact word equality agrees with map key equality
+// provided every key in the batch qualifies. In particular 1 and 1N must
+// be counted together, so encountering *any* boxed number aborts the pass.
+priv fn immediate_key(k: jolt.vm.value.JVal) -> bool {
+    k.is_fixnum() || k.is_keyword() || k.is_char() || k.is_nil() || k.is_bool()
+}
+
+// Count duplicates before allocating the persistent map. A miss is free
+// of VM effects and leaves the original vector for the bytecode loop.
+pub fn try_frequencies(mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !jolt.vm.ops.is_vector_or_subvec(heap, coll) { return miss }
+    let n = jolt.vm.ops.vec_count(heap, coll)
+    if n == 0 { return heap.empty_map_val }
+    if n > jolt.vm.fold.BATCH { return miss }
+    let keys: Map<u64, u64> = Map.with_capacity(std.num.min(n.to_u64(), 32u64))
+    let counts: Vec<i64> = []
+    let i = 0u32
+    while i < n {
+        let .Some(chunk) = jolt.vm.ops.vec_chunk(heap, coll, i) else { return miss }
+        for word in chunk {
+            if !immediate_key(jolt.vm.value.JVal { word }) { return miss }
+            if keys.lookup(word) is .Some(idx) {
+                counts[idx] += 1
+            } else {
+                keys.insert(word, counts.len())
+                counts.push(1)
+            }
+        }
+        i += chunk.len().to_u32()
+    }
+    // Retain encounter order for array maps and HAMT hash collisions.
+    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(counts.len())
+    for key in keys.keys_view() {
+        pairs.push((jolt.vm.value.JVal { word: key }, jolt.vm.value.JVal.fixnum(counts[pairs.len()])))
+    }
+    jolt.vm.ops.map_from_pairs(mut heap, pairs)
+}
