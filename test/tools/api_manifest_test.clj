@@ -422,7 +422,9 @@
     (testing "allowed support and review values"
       (is (some? (thrown-data
                    #(api/validate-manifest!
-                      (assoc-in manifest [:coverage 0 :support] :unknown)))))
+                      (assoc-in manifest [:coverage 0 :support] :mystery)))))
+      (let [unknown (assoc-in manifest [:coverage 0 :support] :unknown)]
+        (is (= unknown (api/validate-manifest! unknown))))
       (is (some? (thrown-data
                    #(api/validate-manifest!
                       (assoc-in manifest [:coverage 0 :review] :unknown))))))))
