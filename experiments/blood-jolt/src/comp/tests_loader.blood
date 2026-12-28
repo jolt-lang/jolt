@@ -2573,6 +2573,27 @@ test "jolt_comp_loader_reg_m11_refer_clojure_exclude" {
     }
 }
 
+test "jolt_comp_loader_cache_creates_missing_parents_and_replaces_entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-cache-parents")?
+        let dir = pjoin(pjoin(tmp.path(), "parent"), "cache")
+        let cfg = jolt.comp.cache.CacheConfig.at(dir)
+        let image = pjoin(dir, "core.jimg")
+        assert jolt.comp.cache.write_artifact(dir, image, [1u8, 2]).is_ok()
+        let first = jolt.comp.cache.write_cache_entry(cfg, "app.first", 1, 2, [3u8]).ok() ?? ""
+        let second = jolt.comp.cache.write_cache_entry(cfg, "app.second", 1, 2, [4u8]).ok() ?? ""
+        assert !first.is_empty() && !second.is_empty() && first != second
+        assert jolt.comp.cache.write_cache_entry(cfg, "app.first", 1, 2, [5u8, 6]).is_ok()
+        let a = std.sys.Fs.read(first) catch { std.sys.IoError { .. } => [] }
+        let b = std.sys.Fs.read(second) catch { std.sys.IoError { .. } => [] }
+        let c = std.sys.Fs.read(image) catch { std.sys.IoError { .. } => [] }
+        assert a.len() == 2 && a[0] == 5 && a[1] == 6
+        assert b.len() == 1 && b[0] == 4
+        assert c.len() == 2 && c[0] == 1 && c[1] == 2
+        tmp.close()?
+    }
+}
+
 // L-04: Cache write failures increment BootTimingStats.cache_write_errors and record diagnostic when verbose.
 priv fn run_reg_l04(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let src = pjoin(base, "src")

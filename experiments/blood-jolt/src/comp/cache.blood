@@ -3914,6 +3914,46 @@ pub fn install_cached_ns(
 // Filesystem persistence helpers (atomic writes + corrupt-safe reads)
 // ============================================================================
 
+// Create only the missing suffix of the directory tree. Some hosts can
+// access a parent but cannot classify it via make_dir_all's stat check.
+priv fn create_cache_parents(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let missing: Vec<str> = []
+    let part = dir.clone()
+    while !part.is_empty() {
+        let exists = std.sys.Fs.exists(part) catch { std.sys.IoError { .. } => false }
+        if exists { break }
+        missing.push(part.clone())
+        let parent = std.path.parent_in(std.path.host_flavor(), part) catch { NotFound { .. } => break }
+        part = move parent
+    }
+    loop {
+        let component = missing.pop() catch { NotFound { .. } => break }
+        std.sys.Fs.make_dir_all(component) catch {
+            err => {
+                // Concurrent loaders may race to create the same path.
+                // A regular file will still block the final atomic write.
+                if !(err.kind is .Exists) { return .Err("failed to create cache dir ${err.path}") }
+            }
+        }
+    }
+    .Ok(())
+}
+
+// The core image and all namespace entries share a directory. Avoid a
+// redundant mkdir for every write, retrying only for a missing parent.
+pub fn write_artifact(dir: str, path: str, bytes: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        failure => {
+            if !(failure.kind is .NotFound) { return .Err("failed to write cache file ${failure.path}") }
+            create_cache_parents(dir)?
+            std.sys.Fs.write_atomic(path, bytes) catch {
+                err => return .Err("failed to write cache file ${err.path}")
+            }
+        }
+    }
+    .Ok(())
+}
+
 pub fn write_cache_entry(
     cfg: CacheConfig,
     ns_name: str,
@@ -3924,14 +3964,9 @@ pub fn write_cache_entry(
     if !cfg.enabled || cfg.dir.is_empty() {
         return .Err("JBC1 cache is disabled")
     }
-    std.sys.Fs.make_dir_all(cfg.dir) catch {
-        err => return .Err("failed to create cache dir ${err.path}")
-    }
     let key = cache_key(ns_name, source_hash, dep_macro_hash)
     let path = cache_file_path(cfg, key)
-    std.sys.Fs.write_atomic(path, bytes) catch {
-        err => return .Err("failed to write JBC1 cache ${err.path}")
-    }
+    write_artifact(cfg.dir, path, bytes)?
     .Ok(move path)
 }
 

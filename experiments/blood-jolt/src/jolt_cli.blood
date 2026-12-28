@@ -575,15 +575,8 @@ pub fn boot_vm(env_cfg: CliEnvConfig) -> BootResult needs { std.sys.Fs, std.sys.
 
     let status = if env_cfg.core_image_enabled {
         let fp = compute_core_fingerprint(vm.host_fns.view_of())
-        let _mk: bool = try {
-            std.sys.Fs.make_dir_all(env_cfg.cache_dir)?
-            true
-        } catch { std.sys.IoError { .. } => false }
         if jolt.vm.image.freeze_vm(vm, fp) is .Ok(img_bytes) {
-            let _wr: bool = try {
-                std.sys.Fs.write_atomic(img_path, img_bytes.view_of())?
-                true
-            } catch { std.sys.IoError { .. } => false }
+            let _ = jolt.comp.cache.write_artifact(env_cfg.cache_dir, img_path, img_bytes.view_of())
         }
         "miss"
     } else {
