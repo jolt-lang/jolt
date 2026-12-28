@@ -1508,6 +1508,46 @@ test "jolt_rt_core_babashka_fs_and_jvm_dispatch" {
     expect_str(vm, core(mut vm, mut rt, "aget", [oa, fx(1)]), "mid")
 }
 
+test "jolt_rt_core_cat_nested_vector_reduction" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [seen (atom [])
+          rf (fn [acc x] (swap! seen conj x) (if (= x 3) (reduced acc) (+ acc x)))
+          step (cat rf)
+          answer (step 0 (subvec [99 1 2 3 4 99] 1 5))]
+      [(reduced? answer) @answer @seen
+       (step 42 []) (step (reduced 7) [1 2])
+       (with-redefs [reduce (fn [_ init _] (+ 100 init))] (step 1 [2 3]))
+       (into [] (comp cat cat (take 3)) [[[1 2] [3 4]] [[5]]])
+       (into [] cat [[1 2] '(3 4) (range 5 7) nil])
+       (into [] (comp (mapcat #(vector % (- %))) (take 3)) [1 2 3])])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[true 3 [1 2 3] 42 7 101 [1 2 3] [1 2 3 4 5 6] [1 -1 2]]")
+}
+
+test "jolt_rt_core_cat_multishot_replay" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [k (atom nil)
+          history (atom [])
+          cc (jolt.scheme/proc "call/cc")
+          result ((cat (fn [acc x]
+                         (conj acc (if (= x 2)
+                                     (cc (fn [resume] (reset! k resume) x))
+                                     x))))
+                  [] [1 2 3])]
+      (swap! history conj result)
+      (case (count @history)
+        1 (@k 42)
+        2 (@k 73)
+        @history))
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]), "[[1 2 3] [1 42 3] [1 73 3]]")
+}
+
 test "jolt_rt_core_frequencies_vector_keys" {
     let (vm, rt) = boot_vm()
     let src = """
