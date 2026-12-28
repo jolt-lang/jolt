@@ -2603,15 +2603,14 @@ priv fn rewrite_code_install(
     src_code: [u32],
     var_ids: [u32],
     host_ids: [u32],
-    kw_ids: [u32],
     base_proto_id: u32,
     proto_count: u64,
     base_get_var_ic: u64,
     mut staged_get_var_ics: Vec<jolt.vm.bytecode.GetVarIC>,
     base_call_direct_ic: u64,
     mut staged_call_direct_ics: Vec<jolt.vm.bytecode.CallDirectIC>,
-    base_get_keyword_ic: u64,
-    mut staged_get_keyword_ics: Vec<jolt.vm.bytecode.GetKeywordIC>
+    mut next_narrow_kw: u64,
+    mut next_wide_kw: u64
 ) -> Result<Vec<u32>, str> {
     let out: Vec<u32> = Vec.with_capacity(src_code.len())
     let pc: u64 = 0
@@ -2686,20 +2685,10 @@ priv fn rewrite_code_install(
                         out.push(w2)
                     }
                     jolt.vm.bytecode.OP_GET_KEYWORD_IC => {
-                        if w2.to_u64() >= kw_ids.len() { return .Err("JBC1 wide GET_KEYWORD_IC kw ref out of bounds") }
-                        let kw_id = kw_ids[w2.to_u64()]
-                        let slot = base_get_keyword_ic + staged_get_keyword_ics.len()
-                        if slot > 65535 {
-                            return .Err("JBC1 GetKeywordIC table overflow")
-                        }
-                        staged_get_keyword_ics.push(jolt.vm.bytecode.GetKeywordIC {
-                            kw_id
-                            type_id: jolt.vm.value.NO_ID
-                            field_idx: 0u16
-                        })
                         out.push(word)
                         out.push(w1)
-                        out.push(slot.to_u32())
+                        out.push(next_wide_kw.to_u32())
+                        next_wide_kw += 1
                     }
                     jolt.vm.bytecode.OP_MAKE_CLOSURE => {
                         if w2.to_u64() >= proto_count { return .Err("JBC1 wide MAKE_CLOSURE proto out of bounds") }
@@ -2780,19 +2769,8 @@ priv fn rewrite_code_install(
             jolt.vm.bytecode.OP_GET_KEYWORD_IC => {
                 let a = jolt.vm.bytecode.dec_a(word)
                 let b = jolt.vm.bytecode.dec_b(word)
-                let idx = jolt.vm.bytecode.dec_c(word).to_u64()
-                if idx >= kw_ids.len() { return .Err("JBC1 GET_KEYWORD_IC kw ref out of bounds") }
-                let kw_id = kw_ids[idx]
-                let slot = base_get_keyword_ic + staged_get_keyword_ics.len()
-                if slot > 255 {
-                    return .Err("JBC1 GetKeywordIC table exceeds narrow ABC limit")
-                }
-                staged_get_keyword_ics.push(jolt.vm.bytecode.GetKeywordIC {
-                    kw_id
-                    type_id: jolt.vm.value.NO_ID
-                    field_idx: 0u16
-                })
-                out.push(jolt.vm.bytecode.enc_abc(op, a, b, slot.to_u8()))
+                out.push(jolt.vm.bytecode.enc_abc(op, a, b, next_narrow_kw.to_u8()))
+                next_narrow_kw += 1
                 pc += 1
             }
             jolt.vm.bytecode.OP_MAKE_CLOSURE => {
@@ -3297,6 +3275,16 @@ priv fn check_closure_capture_bounds(
     .Ok(())
 }
 
+// Compilation can allocate a child's ICs before its parent's. Cache traversal
+// visits the parent first. Reserve the low slots for all single-word lookups
+// across the namespace before assigning any wide slots. Each group retains
+// traversal order, so rewriting never changes instruction sizes or jump PCs.
+priv struct KeywordIcPlan {
+    base: u64
+    narrow: Vec<u8>
+    wide: Vec<u32>
+}
+
 priv fn prevalidate_code_install(
     parent: jolt.vm.bytecode.FnProto,
     protos: [jolt.vm.bytecode.FnProto],
@@ -3306,7 +3294,7 @@ priv fn prevalidate_code_install(
     base_proto_id: u32,
     mut sim_get_var_ic: u64,
     mut sim_call_direct_ic: u64,
-    mut sim_get_keyword_ic: u64
+    mut keywords: KeywordIcPlan
 ) -> Result<(), str> {
     let src_code = parent.code.view_of()
     let pc: u64 = 0
@@ -3348,10 +3336,10 @@ priv fn prevalidate_code_install(
                     }
                     jolt.vm.bytecode.OP_GET_KEYWORD_IC => {
                         if w2.to_u64() >= kw_len { return .Err("JBC1 wide GET_KEYWORD_IC kw ref out of bounds") }
-                        if sim_get_keyword_ic > 65535 {
+                        if keywords.base + keywords.narrow.len() + keywords.wide.len() > 65535 {
                             return .Err("JBC1 GetKeywordIC table overflow")
                         }
-                        sim_get_keyword_ic += 1
+                        keywords.wide.push(w2)
                     }
                     jolt.vm.bytecode.OP_MAKE_CLOSURE => {
                         let lp = w2.to_u64()
@@ -3401,12 +3389,15 @@ priv fn prevalidate_code_install(
                 pc += 1
             }
             jolt.vm.bytecode.OP_GET_KEYWORD_IC => {
-                let idx = jolt.vm.bytecode.dec_c(word).to_u64()
-                if idx >= kw_len { return .Err("JBC1 GET_KEYWORD_IC kw ref out of bounds") }
-                if sim_get_keyword_ic > 255 {
+                let idx = jolt.vm.bytecode.dec_c(word)
+                if idx.to_u64() >= kw_len { return .Err("JBC1 GET_KEYWORD_IC kw ref out of bounds") }
+                if keywords.base + keywords.narrow.len() > 255 {
                     return .Err("JBC1 GetKeywordIC table exceeds narrow ABC limit")
                 }
-                sim_get_keyword_ic += 1
+                if keywords.base + keywords.narrow.len() + keywords.wide.len() > 65535 {
+                    return .Err("JBC1 GetKeywordIC table overflow")
+                }
+                keywords.narrow.push(idx)
                 pc += 1
             }
             jolt.vm.bytecode.OP_MAKE_CLOSURE => {
@@ -3445,7 +3436,8 @@ priv fn install_cached_ns_body(
     host_ids: [u32],
     class_ids: [u32],
     planned_def_var_ids: [u32],
-    resolved_var_ids: [u32]
+    resolved_var_ids: [u32],
+    keywords: KeywordIcPlan
 ) -> Result<Vec<u32>, str> {
     // 4. Intern declared vars (without overwriting existing root/is_bound!).
     let def_var_ids: Vec<u32> = Vec.with_capacity(entry.def_vars.len())
@@ -3626,10 +3618,10 @@ priv fn install_cached_ns_body(
     let base_proto_id = vm.protos.len().to_u32()
     let base_get_var_ic = vm.ics.get_var.len()
     let base_call_direct_ic = vm.ics.call_direct.len()
-    let base_get_keyword_ic = vm.ics.get_keyword.len()
+    let next_narrow_kw = keywords.base
+    let next_wide_kw = keywords.base + keywords.narrow.len()
     let staged_get_var_ics: Vec<jolt.vm.bytecode.GetVarIC> = []
     let staged_call_direct_ics: Vec<jolt.vm.bytecode.CallDirectIC> = []
-    let staged_get_keyword_ics: Vec<jolt.vm.bytecode.GetKeywordIC> = []
     let relocated_protos: Vec<jolt.vm.bytecode.FnProto> = Vec.with_capacity(entry.protos.len())
 
     for i in 0..entry.protos.len() {
@@ -3638,15 +3630,14 @@ priv fn install_cached_ns_body(
             p.code.view_of(),
             resolved_var_ids,
             host_ids,
-            kw_ids,
             base_proto_id,
             entry.protos.len(),
             base_get_var_ic,
             mut staged_get_var_ics,
             base_call_direct_ic,
             mut staged_call_direct_ics,
-            base_get_keyword_ic,
-            mut staged_get_keyword_ics
+            mut next_narrow_kw,
+            mut next_wide_kw
         )?
 
         let new_consts: Vec<jolt.vm.value.JVal> = Vec.with_capacity(p.consts.len())
@@ -3725,8 +3716,11 @@ priv fn install_cached_ns_body(
     for ic in staged_call_direct_ics {
         vm.ics.call_direct.push(ic)
     }
-    for ic in staged_get_keyword_ics {
-        vm.ics.get_keyword.push(ic)
+    for idx in keywords.narrow {
+        let _ = jolt.vm.bytecode.add_get_keyword_ic(mut vm.ics, kw_ids[idx.to_u64()])
+    }
+    for idx in keywords.wide {
+        let _ = jolt.vm.bytecode.add_get_keyword_ic_u16(mut vm.ics, kw_ids[idx.to_u64()])
     }
     let idx: u64 = 0
     while idx < relocated_protos.len() {
@@ -3840,7 +3834,7 @@ priv fn install_cached_ns_under_tx(
     let base_proto_id = vm.protos.len().to_u32()
     let sim_get_var_ic = vm.ics.get_var.len()
     let sim_call_direct_ic = vm.ics.call_direct.len()
-    let sim_get_keyword_ic = vm.ics.get_keyword.len()
+    let keywords = KeywordIcPlan { base: vm.ics.get_keyword.len(), narrow: [], wide: [] }
     for i in 0..entry.protos.len() {
         prevalidate_code_install(
             entry.protos[i],
@@ -3851,11 +3845,11 @@ priv fn install_cached_ns_under_tx(
             base_proto_id,
             mut sim_get_var_ic,
             mut sim_call_direct_ic,
-            mut sim_get_keyword_ic
+            mut keywords
         )?
     }
 
-    install_cached_ns_body(mut vm, entry, host_ids, class_ids, planned_def_var_ids, resolved_var_ids)
+    install_cached_ns_body(mut vm, entry, host_ids, class_ids, planned_def_var_ids, resolved_var_ids, keywords)
 }
 
 pub fn install_cached_ns(

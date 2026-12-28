@@ -2084,6 +2084,38 @@ test "jolt_comp_loader_reg_m07_warm_matches_cold_earliest_dfs_error" {
     }
 }
 
+test "jolt_jbc1_reserves_narrow_keyword_slots_across_protos" {
+    let src = make_loader_vm()
+    let pad = jolt.vm.intern.intern_keyword(mut src.heap.intern.keywords, .None, "padding")
+    while src.ics.get_keyword.len() < 255 {
+        let _ = jolt.vm.bytecode.add_get_keyword_ic(mut src.ics, pad)
+    }
+    // The child compiles first (slot 255), but JBC1 visits the parent
+    // first (slot 256). Its wide instruction must leave slot 255 free.
+    let ctx = jolt.comp.form.ReadContext.with_ns("user")
+    let .Ok(.Some(form)) = jolt.comp.form.read_one_form(mut src.heap, mut ctx,
+        "(let* [f (fn* [m] (:inner m))] (:outer (f {:inner {:outer 73}})))") else { assert false; return }
+    let .Ok(pid) = jolt.comp.compiler.compile_form_to_proto(mut src, "user", form, "lookups") else { assert false; return }
+    assert src.ics.get_keyword.len() == 257
+    let .Ok(bytes) = jolt.comp.cache.encode_cached_ns(src, make_empty_ns_spec("user"), [pid], [], 1, 0) else {
+        assert false; return
+    }
+    let .Ok(entry) = jolt.comp.cache.decode_cached_ns(bytes, .Some(1), .Some(0)) else { assert false; return }
+    let dst = make_loader_vm()
+    let other = jolt.vm.intern.intern_keyword(mut dst.heap.intern.keywords, .None, "other")
+    while dst.ics.get_keyword.len() < 255 {
+        let _ = jolt.vm.bytecode.add_get_keyword_ic(mut dst.ics, other)
+    }
+    let .Ok(pids) = jolt.comp.cache.install_cached_ns(mut dst, entry) else { assert false; return }
+    assert dst.ics.get_keyword.len() == 257
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    assert jolt.rt.core_natives.exec_proto_with_host(mut dst, mut rt, pids[0], []) == .Ok(jolt.vm.value.JVal.fixnum(73))
+    // A truly full narrow table still requires a clean source fallback.
+    let n = dst.protos.len()
+    assert jolt.comp.cache.install_cached_ns(mut dst, entry).is_err()
+    assert dst.protos.len() == n && dst.ics.get_keyword.len() == 257
+}
+
 test "jolt_edit_guard_relocates_original_closure_across_vms" {
     let src = jolt.vm.eval.Vm.new()
     let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
