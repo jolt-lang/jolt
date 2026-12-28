@@ -1484,6 +1484,40 @@ test "jolt_vm_exec_gc_collects_unreachable_parked_channel_fiber_cycle" {
 // 11. Inline caches: GetVarIC (root_version & ever_bound) & ProtocolCallIC
 // ============================================================================
 
+test "jolt_vm_gc_keeps_only_valid_inline_cache_roots" {
+    let vm = jolt.vm.eval.Vm.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let vid = jolt.vm.var_ns.intern_var(mut vm.env, "test", "cache-root")
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid, nil_v)
+    let pid = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "test", "Cache", ["run"])
+    let g = jolt.vm.bytecode.add_get_var_ic(mut vm.ics, vid).to_u64()
+    let c = jolt.vm.bytecode.add_call_direct_ic(mut vm.ics, vid).to_u64()
+    let p = jolt.vm.bytecode.add_protocol_call_ic(mut vm.ics, pid).to_u64()
+    let cached = jolt.vm.heap.alloc_string(mut vm.heap, "only-in-cache")
+    let callee = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: nil_v })
+    let method = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: nil_v })
+    vm.ics.get_var[g].root_version = vm.env.vars[vid.to_u64()].root_version
+    vm.ics.get_var[g].cached_val = cached
+    vm.ics.call_direct[c].root_version = vm.env.vars[vid.to_u64()].root_version
+    vm.ics.call_direct[c].callee = callee
+    vm.ics.protocol_call[p].version = jolt.vm.var_ns.protocol_version_of(vm.env, vm.heap, pid)
+    vm.ics.protocol_call[p].method_fn = method
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert vm.heap.intern.strings.entries[cached.as_string_id().to_u64()].alive
+    assert vm.heap.objs[callee.as_obj_id().to_u64()].alive
+    assert vm.heap.objs[method.as_obj_id().to_u64()].alive
+
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid, jolt.vm.value.JVal.fixnum(1))
+    let _ = jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, pid, 0, [nil_v])
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert !vm.heap.intern.strings.entries[cached.as_string_id().to_u64()].alive
+    assert !vm.heap.objs[callee.as_obj_id().to_u64()].alive
+    assert !vm.heap.objs[method.as_obj_id().to_u64()].alive
+    assert vm.ics.get_var[g].root_version == 0
+    assert vm.ics.call_direct[c].root_version == 0
+    assert vm.ics.protocol_call[p].version == 0
+}
+
 test "jolt_vm_exec_inline_caches_and_invalidation" {
     let vm = jolt.vm.eval.Vm.new()
     let v = jolt.vm.var_ns.intern_var(mut vm.env, "test", "ic-val")

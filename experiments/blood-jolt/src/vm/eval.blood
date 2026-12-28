@@ -11655,51 +11655,66 @@ pub fn collect_vm_gc_with_hooks_and_dead(
     }
     vm.gc_requested = false
     let prof = vm.gc_profile_enabled
+    let t_begin: u64 = if prof { std.perf.now_ns() } else { 0u64 }
+    let gc = jolt.vm.gc.GcState.new()
+    jolt.vm.gc.begin_mark(mut gc, mut vm.heap)
     let t_ic: u64 = if prof { std.perf.now_ns() } else { 0u64 }
-    // 1. Invalidate stale GetVar / CallDirect / ProtocolCall IC entries before tracing.
+
+    // 1. Validate and mark cached references in one pass. Pristine entries
+    // need neither a registry lookup nor another write of the invalid state.
+    // The Var scan below already covers any identical cached values.
+    let unbound = jolt.vm.value.JVal.unbound()
     for i in 0..vm.ics.get_var.len() {
         let ic = vm.ics.get_var[i]
+        if ic.root_version == 0 && ic.cached_val == unbound { continue }
         let vu = ic.var_id.to_u64()
         if vu >= vm.env.vars.len() || ic.var_id == vm.env.ns_var_id || vm.env.vars[vu].ever_bound || vm.env.vars[vu].root_version != ic.root_version {
             vm.ics.get_var[i] = jolt.vm.bytecode.GetVarIC {
                 var_id: ic.var_id
                 root_version: 0
-                cached_val: jolt.vm.value.JVal.unbound()
+                cached_val: unbound
             }
+        } else if ic.root_version != 0 && ic.cached_val != vm.env.vars[vu].root {
+            jolt.vm.gc.mark_root(mut gc, vm.heap, ic.cached_val)
         }
     }
     for i in 0..vm.ics.call_direct.len() {
         let ic = vm.ics.call_direct[i]
+        if ic.root_version == 0 && ic.callee == unbound { continue }
         let vu = ic.var_id.to_u64()
         if vu >= vm.env.vars.len() || ic.var_id == vm.env.ns_var_id || vm.env.vars[vu].ever_bound || vm.env.vars[vu].root_version != ic.root_version {
             vm.ics.call_direct[i] = jolt.vm.bytecode.CallDirectIC {
                 var_id: ic.var_id
                 root_version: 0
-                callee: jolt.vm.value.JVal.unbound()
+                callee: unbound
             }
+        } else if ic.root_version != 0 && ic.callee != vm.env.vars[vu].root {
+            jolt.vm.gc.mark_root(mut gc, vm.heap, ic.callee)
         }
     }
     for i in 0..vm.ics.protocol_call.len() {
         let ic = vm.ics.protocol_call[i]
+        if ic.version == 0 && ic.type_id == jolt.vm.value.NO_ID && ic.method_fn == unbound { continue }
         let pver = jolt.vm.var_ns.protocol_version_of(vm.env, vm.heap, ic.proto_id)
         if pver == 0 || pver != ic.version {
             vm.ics.protocol_call[i] = jolt.vm.bytecode.ProtocolCallIC {
                 proto_id: ic.proto_id
                 type_id: jolt.vm.value.NO_ID
                 version: 0
-                method_fn: jolt.vm.value.JVal.unbound()
+                method_fn: unbound
                 method_idx: ic.method_idx
             }
+        } else {
+            jolt.vm.gc.mark_root(mut gc, vm.heap, ic.method_fn)
         }
     }
 
-    if prof {
-        vm.gc_profile.ic_inval_ns += std.perf.now_ns() - t_ic
-    }
-    let t_root: u64 = if prof { std.perf.now_ns() } else { 0u64 }
-
-    let gc = jolt.vm.gc.GcState.new()
-    jolt.vm.gc.begin_mark(mut gc, mut vm.heap)
+    let t_root: u64 = if prof {
+        let now = std.perf.now_ns()
+        vm.gc_profile.root_mark_ns += t_ic - t_begin
+        vm.gc_profile.ic_inval_ns += now - t_ic
+        now
+    } else { 0u64 }
     let fiber_wl: Vec<u32> = []
     let chan_wl: Vec<u32> = []
     let snap_wl: Vec<u32> = []
@@ -11738,7 +11753,7 @@ pub fn collect_vm_gc_with_hooks_and_dead(
         jolt.vm.gc.mark_root(mut gc, vm.heap, jolt.vm.value.JVal.obj_id(mid))
     }
 
-    // 4. Mark FnProto constants & switch keys + valid IC cached values.
+    // 4. Mark FnProto constants, switch keys and handler classes.
     for proto in vm.protos {
         for value in proto.consts {
             jolt.vm.gc.mark_root(mut gc, vm.heap, value)
@@ -11750,21 +11765,6 @@ pub fn collect_vm_gc_with_hooks_and_dead(
         }
         for handler in proto.handlers {
             jolt.vm.gc.mark_root(mut gc, vm.heap, handler.catch_class)
-        }
-    }
-    for ic in vm.ics.get_var {
-        if ic.root_version != 0 {
-            jolt.vm.gc.mark_root(mut gc, vm.heap, ic.cached_val)
-        }
-    }
-    for ic in vm.ics.call_direct {
-        if ic.root_version != 0 {
-            jolt.vm.gc.mark_root(mut gc, vm.heap, ic.callee)
-        }
-    }
-    for ic in vm.ics.protocol_call {
-        if ic.version != 0 {
-            jolt.vm.gc.mark_root(mut gc, vm.heap, ic.method_fn)
         }
     }
     jolt.vm.gc.enqueue_roots(mut gc)
