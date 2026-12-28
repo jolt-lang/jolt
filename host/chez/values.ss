@@ -276,6 +276,10 @@
 ;;
 ;; The body is never reached for its value — a finally has no before-thunk — so
 ;; #f is arbitrary.
+;;
+;; A host dynamic-wind whose after-thunk frees or closes something its body still
+;; uses takes the mark too, whatever the body is: a time slice can end anywhere
+;; outside a counted lock, so any body can be left and resumed.
 (define jolt-finally-in (lambda () #f))
 
 ;; The older seam, still used by HOST dynamic-winds that want exit-only cleanup

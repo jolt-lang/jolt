@@ -235,7 +235,7 @@
 (define (zout-close self z)
   (unless (zout-closed z)
     (dynamic-wind
-      (lambda () #f)
+      jolt-finally-in
       (lambda () (zout-finish self))
       (lambda () (when (zout-owned z) (deflater-end! (zout-codec z)))))
     (zout-inner-call (zout-inner z) "close")

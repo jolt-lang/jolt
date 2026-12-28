@@ -205,7 +205,7 @@
                               (zip-throw "java.nio.file.NoSuchFileException" (or name path)))))
               (open-file-input-port path))))
     (dynamic-wind
-      (lambda () #f)
+      jolt-finally-in
       (lambda ()
         (let ((size (port-length in)))
           (when (= size 0) (zip-zerror "zip file is empty"))
@@ -361,8 +361,8 @@
 ;; same path is a new zipdir (zipdir-for), and an old descriptor would read the
 ;; old file.
 ;;
-;; The scope closes its readers on ANY exit, a fiber park included; a resumed
-;; load that reads again just opens a new one.
+;; The scope closes its readers on any exit but a fiber park: a preemption can
+;; land inside a read, which resumes on the same reader.
 ;;
 ;; The parameter holds (thread-id . readers) and a scope answers only on the
 ;; thread that opened it. A forked thread starts with its creator's parameter
@@ -378,7 +378,7 @@
       (thunk)
       (let ((readers (make-eq-hashtable)))
         (dynamic-wind
-          (lambda () #f)
+          jolt-finally-in
           (lambda () (parameterize ((zipdir-read-scope (cons (get-thread-id) readers))) (thunk)))
           (lambda ()
             (let-values (((ds rs) (hashtable-entries readers)))
@@ -402,7 +402,7 @@
         (zipdir-raw-bytes-via (car (zipdir-scoped-reader readers d)) ent)
         (let-values (((read-at! close!) (zipdir-file-reader (zipdir-path d))))
           (dynamic-wind
-            (lambda () #f)
+            jolt-finally-in
             (lambda () (zipdir-raw-bytes-via read-at! ent))
             close!)))))
 
@@ -417,7 +417,7 @@
   (let-values (((zs code msg) (zstream-open 'inflate -15 0 0)))
     (unless zs (zip-throw "java.lang.InternalError" (or msg "inflateInit2 failed")))
     (dynamic-wind
-      (lambda () #f)
+      jolt-finally-in
       (lambda ()
         (let ((len (bytevector-length bv)))
           (define (grown out need)

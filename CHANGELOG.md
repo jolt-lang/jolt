@@ -92,14 +92,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- An `AtomicLong` or `AtomicInteger` is a number: `nth`, `aget` and `subs` take one as
-  an index, and arithmetic, comparison, `=`, the casts and `Math` methods read its
-  value. They threw ClassCastException, and `number?` was false. Two atomics holding
-  the same value are still two keys of a map.
-- `take`, `drop`, `split-at`, `nthrest`, `nthnext` and `rand` take a `BigDecimal` or a
-  `Float` as the count.
-- `.remove` on a `Collections/synchronizedCollection` over a list removes the element
-  it is given. It took an integer for an index.
+- **A namespace that waits on a channel while it loads can be required from a `go`
+  block when it is in the compile cache.** The first run worked and later ones
+  failed with "error reading from ...", since v0.8.36.
+- **A fiber that parks, or whose time slice ends, inside a host operation no longer
+  loses the operation's file or buffers.** Decoding a long string in a charset such as
+  ISO-8859-2 on a fiber could abort the process ("double free or corruption"), and
+  `io/copy` and `Files/copy` with a stream that waits on a channel failed with "not
+  permitted on closed port". Reading zip entries, starting processes with redirects and
+  file attributes had the same fault.
 - An indexed `nth` in a loop, or on a vector destructured by position, compiled its
   inline vector read twice, the second time where it could never succeed. Code with
   many such reads compiles faster (`malli.impl.util/-every-pred`: about half the time).
@@ -113,6 +114,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `get` and `contains?` on a string or an array take a ratio, a `BigDecimal` or a
   `Float` as the key, and the array constructors take a `BigDecimal` or a `Float` as
   the size.
+- An `AtomicLong` or `AtomicInteger` is a number: `nth`, `aget` and `subs` take one as
+  an index, and arithmetic, comparison, `=`, the casts and `Math` methods read its
+  value. They threw ClassCastException, and `number?` was false. Two atomics holding
+  the same value are still two keys of a map.
+- `take`, `drop`, `split-at`, `nthrest`, `nthnext` and `rand` take a `BigDecimal` or a
+  `Float` as the count.
+- `.remove` on a `Collections/synchronizedCollection` over a list removes the element
+  it is given. It took an integer for an index.
 - Vectors, lists and lazy seqs have `.subList`.
 - A `jolt.gpu` kernel that stores an element of one `^ints` buffer in another no
   longer raises "Value out of range for int" on Mesa's software Vulkan driver with
