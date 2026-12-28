@@ -3089,6 +3089,12 @@
                  ((#\( #\[ #\{) (loop (fx+ k 1) (fx+ depth 1) 'code))
                  ((#\) #\] #\}) (loop (fx+ k 1) (fx- depth 1) 'code))
                  ((#\;) (loop (fx+ k 1) depth 'comment))
+                 ((#\#)      ; #! starts a comment too, but not inside a token
+                  (loop (fx+ k 1) depth
+                        (if (and (fx<? (fx+ k 1) end) (char=? (string-ref s (fx+ k 1)) #\!)
+                                 (or (fx=? k 0) (rdr-terminator? (string-ref s (fx- k 1)))))
+                            'comment
+                            'code)))
                  ((#\") (loop (fx+ k 1) depth 'string))
                  ((#\\) (loop (fx+ k 1) depth 'escape))
                  (else (loop (fx+ k 1) depth 'code))))

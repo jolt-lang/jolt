@@ -5796,6 +5796,9 @@
   {:suite "reader / positions", :label "...and a PushbackReader over one reads on from there"
    :expr "(let [px (fn [s] (let [q (java.io.StringReader. s)] (proxy [java.io.Reader] [] (read ([] (.read q)) ([b] (.read q ^chars b 0 (alength ^chars b))) ([b o l] (.read q ^chars b (int o) (int l)))) (close []))))] (let [r (java.io.PushbackReader. (px \"[1 {:a 1 :a 2}\\n\\n c\\n] d\") 1)] [(try (read r) (catch IllegalArgumentException e (.getMessage e))) (read r) (try (read r) (catch RuntimeException e (.getMessage e))) (read r)]))"
    :expected "[\"Duplicate key: :a\" c \"Unmatched delimiter: ]\" d]"}
+  {:suite "reader / arriving lines", :label "a long form is read once its last line is in, whatever its comments, strings and characters hold"
+   :expr "(let [pad (vec (repeat 600 \"123456789\\n\")) more (fn [first-line] (let [left (atom (conj (into [first-line] pad) \") z\\n\"))] (fn [] (if-let [l (first @left)] (do (swap! left subvec 1) l) (throw (Exception. \"waits for more\")))))) ask (fn [l] (try (count (nth (clojure.core/__parse-next-arriving \"(\\n\" 0 (clojure.core/__numbering) (fn [_ _]) (more l)) 2)) (catch Exception e (ex-message e))))] (mapv ask [\"1\\n\" \"; (\\n\" \"#! see (\\n\" \"  #! don\\\"t [\\n\" \"\\\\( \\\\\\\"\\n\" \"#\\\"[(]\\\"\\n\" \"a#!\\n\"]))"
+   :expected "[601 600 600 600 602 601 601]"}
   {:suite "to-array", :label "a type's elements are its toArray's if a Collection, else its iterator's, else a Map's entries"
    :expr "(do (deftype TaC [xs] java.util.Collection (toArray [_] (to-array xs)) (iterator [_] (.iterator ^Iterable [:it])) (size [_] 9)) (deftype TaM [m] java.util.Map (entrySet [_] (.entrySet ^java.util.Map m))) (let [c (TaC. [3 1 2]) m (TaM. {:b 1})] [(vec (to-array c)) (sort c) (sort-by - c) (vec c) (set (shuffle c)) (vec (to-array m)) (vec m) (seq m) (sort m) (map key m)]))"
    :expected "[[3 1 2] (1 2 3) (3 2 1) [:it] #{1 3 2} [[:b 1]] [[:b 1]] ([:b 1]) ([:b 1]) (:b)]"}
