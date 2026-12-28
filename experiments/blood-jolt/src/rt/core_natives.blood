@@ -10318,6 +10318,7 @@ priv fn dispatch_clojure_core(
             }
             other => move other
         }
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, mm_oid)
         vm.env.multimethod_version += 1
         return .Ok(args[0])
     }
@@ -10355,6 +10356,7 @@ priv fn dispatch_clojure_core(
             }
             other => move other
         }
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, mm_oid)
         return .Ok(args[0])
     }
     if name == "prefer-method" {

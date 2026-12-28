@@ -6722,6 +6722,74 @@ test "jolt_jit_wave2b_ctx_layout_and_flags" {
     assert jolt.jit.compiler_arm64.SP_PROTO_IC_WORDS == 8u64
 }
 
+test "jolt_jit_multimethod_exact_dispatch_refreshes_after_replace_and_remove" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            for use_compiler in [false, true] {
+                let vm = jolt.vm.eval.Vm.new()
+                let nil_v = jolt.vm.value.JVal.nil()
+                let resolve = jolt.vm.eval.register_host_fn(mut vm, "jolt.comp/mm-resolve")
+                let rt_resolve = jolt.vm.eval.register_host_fn(mut vm, "__rt/mm-resolve")
+                let install = jolt.vm.eval.register_host_fn(mut vm, if use_compiler { "jolt.comp/mm-add-method" } else { "clojure.core/__defmethod" })
+                let remove = jolt.vm.eval.register_host_fn(mut vm, "clojure.core/remove-method")
+                let key = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "exact")
+                let table = jolt.vm.ops.map_from_pairs(mut vm.heap, [(key, jolt.vm.value.JVal.fixnum(10))])
+                let oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+                    name: "lookup", dispatch_fn: nil_v, default_val: nil_v, hierarchy_var: nil_v, method_table: table,
+                    prefer_table: vm.heap.empty_map_val, cache_map: nil_v, cache_hier: nil_v, version: 1
+                })))
+                let mm = jolt.vm.value.JVal.obj_id(oid)
+                let id = jolt.vm.value.JVal.fixnum(oid.to_i64())
+                let k = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "multimethod")
+                let meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k, id)])
+                let wrapper = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: vm.boot_proto_id, upvalues: [], meta })
+                // Both resolver ABIs hit the same exact method. Replace that
+                // method and finally remove it so the host must resolve a miss.
+                let code: Vec<u32> = []
+                jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_CALL_HOST, 0, 0, resolve.to_u16(), 2)
+                for phase in 0..3u64 {
+                    if phase != 0 {
+                        let h = if phase == 1 { install } else { remove }
+                        jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_CALL_HOST, 0, 6, h.to_u16(), 0)
+                    }
+                    jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_CALL_HOST, 0, 3, rt_resolve.to_u16(), 2)
+                    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0, 0, 3))
+                }
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0))
+                let proto = make_proto("resolve", 6, 7, code, [])
+                let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(proto) else { assert false; return }
+                let hosts = jolt.jit.host.SparkplugHostIds {
+                    deftype_get_field: jolt.vm.value.NO_ID, mm_resolve: resolve, rt_mm_resolve: rt_resolve
+                }
+                assert jolt.jit.compiler_arm64.compile_sparkplug_arm64_with_hosts(plan, [], 0, hosts, 0).is_ok()
+                assert jolt.jit.compiler_x64.compile_sparkplug_x64_with_hosts(plan, [], 0, hosts, 0).is_ok()
+                if !jolt.jit.host.detect_target().is_supported() { return }
+                proto.call_count = 5
+                let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+                let args = [nil_v, id, key, nil_v, mm, key]
+                let (res, steps, _, yields) = run_sparkplug_test_vm_with_host(mut vm, pid, args, 1000, 1) { mut v, h, _ =>
+                    let rt = jolt.rt.core_natives.RuntimeHost.new()
+                    if h == install {
+                        let method = jolt.vm.value.JVal.fixnum(20)
+                        if use_compiler {
+                            jolt.comp.compiler.dispatch_compiler_host(mut v, h, [wrapper, key, method])
+                        } else {
+                            jolt.rt.core_natives.dispatch_host(mut v, mut rt, h, [mm, key, method])
+                        }
+                    } else if h == remove {
+                        jolt.rt.core_natives.dispatch_host(mut v, mut rt, h, [mm, key])
+                    } else {
+                        .Ok(jolt.vm.value.JVal.fixnum(9))
+                    }
+                }
+                assert (res.ok() ?? nil_v).word == jolt.vm.value.JVal.fixnum(49).word
+                assert steps == 10
+                assert yields == 3
+            }
+        }
+    }
+}
+
 test "jolt_jit_wave2b_pure_host_leaf_helpers" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

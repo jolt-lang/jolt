@@ -1360,6 +1360,7 @@ pub fn dispatch_compiler_host(
                 }
                 other => move other
             }
+            jolt.vm.heap.mark_obj_dirty(mut vm.heap, mm_oid)
             vm.env.multimethod_version += 1
             .Ok(args[0])
         }

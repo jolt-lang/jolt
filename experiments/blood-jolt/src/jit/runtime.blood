@@ -218,6 +218,7 @@ pub struct JitEngine {
     pub comp_map_to_record_hid: u32
     pub comp_delay_make_hid: u32
     pub comp_mm_resolve_hid: u32
+    pub rt_mm_resolve_hid: u32
     pub comp_assoc_multi_hid: u32
     pub comp_dissoc_multi_hid: u32
     pub comp_assoc_when_hid: u32
@@ -540,6 +541,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         comp_map_to_record_hid: jolt.vm.value.NO_ID
         comp_delay_make_hid: jolt.vm.value.NO_ID
         comp_mm_resolve_hid: jolt.vm.value.NO_ID
+        rt_mm_resolve_hid: jolt.vm.value.NO_ID
         comp_assoc_multi_hid: jolt.vm.value.NO_ID
         comp_dissoc_multi_hid: jolt.vm.value.NO_ID
         comp_assoc_when_hid: jolt.vm.value.NO_ID
@@ -672,6 +674,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         comp_map_to_record_hid: jolt.vm.value.NO_ID
         comp_delay_make_hid: jolt.vm.value.NO_ID
         comp_mm_resolve_hid: jolt.vm.value.NO_ID
+        rt_mm_resolve_hid: jolt.vm.value.NO_ID
         comp_assoc_multi_hid: jolt.vm.value.NO_ID
         comp_dissoc_multi_hid: jolt.vm.value.NO_ID
         comp_assoc_when_hid: jolt.vm.value.NO_ID
@@ -5946,6 +5949,13 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
             w1 = val.word
             write_w = 1u8
         }
+        .Multimethod(boxed) => {
+            // Exact methods take precedence over hierarchy, preference and
+            // default resolution. Method-table replacements dirty this entry.
+            meta = jolt.jit.compiler_arm64.SP_OBJ_MULTIMETHOD | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+            w1 = boxed.view().method_table.word
+            write_w = 1u8
+        }
         .Atom { val, validator, watches, .. } => {
             meta = sp_atom_meta(validator, watches)
             w1 = val.word
@@ -6173,6 +6183,9 @@ priv fn ensure_sparkplug_comp_hids(mut engine: JitEngine, vm: jolt.vm.eval.Vm) {
     }
     if engine.comp_mm_resolve_hid == jolt.vm.value.NO_ID {
         engine.comp_mm_resolve_hid = lookup_hid_opt(vm, "jolt.comp/mm-resolve")
+    }
+    if engine.rt_mm_resolve_hid == jolt.vm.value.NO_ID {
+        engine.rt_mm_resolve_hid = lookup_hid_opt(vm, "__rt/mm-resolve")
     }
     if engine.comp_assoc_multi_hid == jolt.vm.value.NO_ID {
         engine.comp_assoc_multi_hid = lookup_hid_opt(vm, "jolt.comp/assoc-multi")
@@ -6709,12 +6722,17 @@ pub fn jit_compile_sparkplug_proto_with_ics(
     }
     let plan_max_regs = plan.max_regs
     let plan_proto_wrapper = plan.proto_wrapper
+    let hosts = jolt.jit.host.SparkplugHostIds {
+        deftype_get_field: engine.comp_deftype_get_field_hid
+        mm_resolve: engine.comp_mm_resolve_hid
+        rt_mm_resolve: engine.rt_mm_resolve_hid
+    }
     let (code, fresh_rel, resume_rel, next_fic_seq): (Vec<u8>, Vec<(u16, bool, u32, u32)>, Vec<(u32, u32)>, u32) = if engine.target.arch is .Arm64 {
-        match jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(
+        match jolt.jit.compiler_arm64.compile_sparkplug_arm64_with_hosts(
             plan,
             get_var_ics,
             known_vars_len,
-            engine.comp_deftype_get_field_hid,
+            hosts,
             engine.next_sp_field_ic_seq
         ) {
             .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)
@@ -6726,11 +6744,11 @@ pub fn jit_compile_sparkplug_proto_with_ics(
             }
         }
     } else if engine.target.arch is .X86_64 {
-        match jolt.jit.compiler_x64.compile_sparkplug_x64_full(
+        match jolt.jit.compiler_x64.compile_sparkplug_x64_with_hosts(
             plan,
             get_var_ics,
             known_vars_len,
-            engine.comp_deftype_get_field_hid,
+            hosts,
             engine.next_sp_field_ic_seq
         ) {
             .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)

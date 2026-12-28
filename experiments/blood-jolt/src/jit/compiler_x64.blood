@@ -1678,6 +1678,7 @@ priv fn emit_sp_x64_lookup_closure_proto_ex(
     let _ = a.jcc(jolt.jit.x64_asm.CC_E, miss_lbl)
 }
 
+// The tag and high payload bits must describe a valid u32 object index.
 // Callers comparing against an exact live header already guard the valid bit.
 priv fn emit_sp_x64_load_obj_header(
     mut a: jolt.jit.x64_asm.AsmBuf,
@@ -1685,11 +1686,12 @@ priv fn emit_sp_x64_load_obj_header(
     out_meta_r: u8,
     out_entry_r: u8,
     scratch_r: u8,
+    tag: u64,
     miss_lbl: u64
 ) {
     a.mov_rr(scratch_r, val_r)
     a.shr_ri(scratch_r, 32)
-    a.mov_ri64(out_entry_r, jolt.jit.host.JVAL_TAG16_OBJ << 16u64)
+    a.mov_ri64(out_entry_r, tag << 16u64)
     a.cmp_rr(scratch_r, out_entry_r)
     let _ = a.jcc(jolt.jit.x64_asm.CC_NE, miss_lbl)
     a.mov_rr(scratch_r, val_r)
@@ -1712,7 +1714,7 @@ priv fn emit_sp_x64_load_obj_meta(
     scratch_r: u8,
     miss_lbl: u64
 ) {
-    emit_sp_x64_load_obj_header(mut a, val_r, out_meta_r, out_entry_r, scratch_r, miss_lbl)
+    emit_sp_x64_load_obj_header(mut a, val_r, out_meta_r, out_entry_r, scratch_r, jolt.jit.host.JVAL_TAG16_OBJ, miss_lbl)
     a.mov_rr(scratch_r, out_meta_r)
     a.shl_ri(scratch_r, 55)
     a.shr_ri(scratch_r, 63)
@@ -2712,12 +2714,26 @@ priv fn emit_tier2_self_rec_x64(
     tier2_entry_off
 }
 
-@overflow(wrap)
 pub fn compile_sparkplug_x64_full(
     plan: jolt.jit.plan.JitPlan,
     get_var_ics: [jolt.vm.bytecode.GetVarIC],
     known_vars_len: u64,
     deftype_get_field_hid: u32,
+    start_sp_field_ic_seq: u32
+) -> Result<CompiledSparkplugX64, str> {
+    compile_sparkplug_x64_with_hosts(plan, get_var_ics, known_vars_len, jolt.jit.host.SparkplugHostIds {
+        deftype_get_field: deftype_get_field_hid
+        mm_resolve: jolt.vm.value.NO_ID
+        rt_mm_resolve: jolt.vm.value.NO_ID
+    }, start_sp_field_ic_seq)
+}
+
+@overflow(wrap)
+pub fn compile_sparkplug_x64_with_hosts(
+    plan: jolt.jit.plan.JitPlan,
+    get_var_ics: [jolt.vm.bytecode.GetVarIC],
+    known_vars_len: u64,
+    hosts: jolt.jit.host.SparkplugHostIds,
     start_sp_field_ic_seq: u32
 ) -> Result<CompiledSparkplugX64, str> {
     let a = jolt.jit.x64_asm.AsmBuf.new()
@@ -3689,9 +3705,35 @@ pub fn compile_sparkplug_x64_full(
                     emit_sub_steps(mut a, exit_len)
                     let _ = a.jmp(resume_lbl)
                     a.bind_label(slow_lbl)
+                } else if argc == 2 && host_fn_id != jolt.vm.value.NO_ID
+                    && (host_fn_id == hosts.mm_resolve || host_fn_id == hosts.rt_mm_resolve)
+                {
+                    // Only exact table hits. A miss still needs ordinary
+                    // hierarchy, preference, default and error resolution.
+                    let tag = if host_fn_id == hosts.mm_resolve { jolt.jit.host.JVAL_FIXNUM_TAG }
+                        else { jolt.jit.host.JVAL_TAG16_OBJ }
+                    a.load_r_mem(jolt.jit.x64_asm.RDI, SP_X64_REGS, reg_disp(base_reg + 1))
+                    emit_sp_x64_load_obj_header(mut a, jolt.jit.x64_asm.RDI, jolt.jit.x64_asm.RSI, jolt.jit.x64_asm.RDX,
+                        jolt.jit.x64_asm.R10, tag, slow_lbl)
+                    let meta = jolt.jit.compiler_arm64.SP_OBJ_MULTIMETHOD | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+                    a.cmp_ri32(jolt.jit.x64_asm.RSI, meta.to_i32())
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, slow_lbl)
+                    a.load_r_mem(jolt.jit.x64_asm.RDI, jolt.jit.x64_asm.RDX, 8)
+                    a.load_r_mem(jolt.jit.x64_asm.RSI, SP_X64_REGS, reg_disp(base_reg + 2))
+                    a.mov_ri64(jolt.jit.x64_asm.RDX, jolt.vm.value.JVal.not_found().word)
+                    a.load_r_mem(jolt.jit.x64_asm.R10, SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_MAP_GET_STUB_ADDR))
+                    a.call_reg(jolt.jit.x64_asm.R10)
+                    a.test_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RAX)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, slow_lbl)
+                    a.cmp_rr(jolt.jit.x64_asm.RCX, jolt.jit.x64_asm.RDX)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, slow_lbl)
+                    a.store_mem_r(SP_X64_REGS, reg_disp(base_reg), jolt.jit.x64_asm.RCX)
+                    emit_sub_steps(mut a, exit_len)
+                    let _ = a.jmp(resume_lbl)
+                    a.bind_label(slow_lbl)
                 } else if argc == 2u16
-                    && deftype_get_field_hid != jolt.vm.value.NO_ID
-                    && host_fn_id == deftype_get_field_hid
+                    && hosts.deftype_get_field != jolt.vm.value.NO_ID
+                    && host_fn_id == hosts.deftype_get_field
                     && sp_field_ic_seq < 32_766u32
                 {
                     let slot_idx = sp_field_ic_seq.to_u64() * 2u64 + 1u64
@@ -4023,7 +4065,8 @@ pub fn compile_sparkplug_x64_full(
                 a.load_r_mem(jolt.jit.x64_asm.RSI, jolt.jit.x64_asm.R8, 24)
                 a.test_rr(jolt.jit.x64_asm.RSI, jolt.jit.x64_asm.RSI)
                 let _ = a.jcc(jolt.jit.x64_asm.CC_E, try_map)
-                emit_sp_x64_load_obj_header(mut a, jolt.jit.x64_asm.RDI, jolt.jit.x64_asm.R9, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11, try_map)
+                emit_sp_x64_load_obj_header(mut a, jolt.jit.x64_asm.RDI, jolt.jit.x64_asm.R9, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11,
+                    jolt.jit.host.JVAL_TAG16_OBJ, try_map)
                 a.cmp_rr(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.RSI)
                 let _ = a.jcc(jolt.jit.x64_asm.CC_NE, try_map)
                 a.load_r_mem(jolt.jit.x64_asm.RSI, jolt.jit.x64_asm.R8, 16)

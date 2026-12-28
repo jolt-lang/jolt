@@ -2793,6 +2793,7 @@ priv fn mm_add_direct(mut vm: jolt.vm.eval.Vm, mm_oid: u32, dval: jolt.vm.value.
         vm.heap.objs[mu].obj = .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
             name: move name, dispatch_fn, default_val, hierarchy_var, method_table: mt, prefer_table, cache_map: jolt.vm.value.JVal.nil(), cache_hier: jolt.vm.value.JVal.nil(), version: version + 1
         }))
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, mm_oid)
         vm.env.multimethod_version += 1
     }
 }
