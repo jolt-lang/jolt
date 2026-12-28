@@ -3541,6 +3541,44 @@ test "jolt_rt_core_lazy_chunk_primitive_boundaries_and_fallback" {
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
 
+test "jolt_rt_core_vector_edit_fold_persistence_and_fallback" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+    let src = """
+    (do
+      (defn bump-index [v i] (let [k (mod i 35)] (assoc v k (+ (nth v k) (* 2 i)))))
+      (def base-acc (vec (range 35)))
+      (def edits (range 150 -3 -2))
+      (let [plain (reduce bump-index base-acc edits)
+            copy (reduce bump-index base-acc (vec edits))
+            seen (atom [])
+            save assoc
+            rebound (with-redefs [assoc (fn [v k x] (swap! seen conj v) (save v k x))]
+                      (reduce bump-index base-acc (range 10)))
+            tagged (with-meta base-acc {:a 5})
+            mixed (assoc base-acc 4 1.5)
+            append (reduce (fn [v i] (assoc v i (* i 2))) [] (range 130))]
+        [(= plain copy) (reduce + 0 plain) (nth plain 10) (nth base-acc 10)
+         (count @seen) (nth (first @seen) 4) (nth rebound 4)
+         (meta (reduce bump-index tagged (range 20)))
+         (nth (reduce bump-index mixed (range 20)) 4)
+         (count append) (last append)
+         (try (reduce (fn [v i] (assoc v (* i 2) i)) [0 0 0] (range 30))
+              (catch Throwable e :bounds))
+         (count (reduce (fn [v i] (if (= i 3) (reduced v) (assoc v i i))) [] (range 20)))]))
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [res]), "[true 11991 490 10 10 4 12 {:a 5} 9.5 130 258 :bounds 3]")
+    let reducer = var_val(vm, "user", "bump-index")
+    let input = var_val(vm, "user", "base-acc")
+    let edits = var_val(vm, "user", "edits")
+    let out = jolt.vm.chunk_math.try_edit(mut vm, reducer, input, edits, 0)
+    assert out.is_obj() && out.word != input.word
+    assert jolt.vm.ops.vec_nth(vm.heap, out, 10).ok() == .Some(fx(490))
+    assert jolt.vm.ops.vec_nth(vm.heap, input, 10).ok() == .Some(fx(10))
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
 test "jolt_rt_core_lazy_chunk_integer_helpers" {
     let (vm, rt) = boot_vm()
     let rm = jolt.vm.heap.root_mark(vm.heap)

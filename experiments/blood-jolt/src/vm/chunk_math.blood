@@ -9,6 +9,7 @@ pub struct Program {
     ops: [u32; 32]
     count: u64
     result: u64
+    edit_index: u8
 }
 
 // Outside the fixnum range, hence unusable as a successful intermediate.
@@ -45,14 +46,19 @@ priv fn arithmetic(op: u8, x: i64, y: i64) -> i64 {
 }
 
 @inline(always)
+priv fn compute(p: Program, word: u32) -> i64 {
+    let u = p.regs[jolt.vm.bytecode.dec_b(word).to_u64()]
+    let v = p.regs[jolt.vm.bytecode.dec_c(word).to_u64()]
+    arithmetic(jolt.vm.bytecode.dec_op(word), u, v)
+}
+
+@inline(always)
 pub fn run(mut p: Program, x: i64, y: i64) -> i64 {
     p.regs[0] = x
     p.regs[1] = y
     for i in 0..p.count {
         let word = p.ops[i]
-        let u = p.regs[jolt.vm.bytecode.dec_b(word).to_u64()]
-        let v = p.regs[jolt.vm.bytecode.dec_c(word).to_u64()]
-        let r = arithmetic(jolt.vm.bytecode.dec_op(word), u, v)
+        let r = compute(p, word)
         if r == MISS { return MISS }
         p.regs[jolt.vm.bytecode.dec_a(word).to_u64()] = r
     }
@@ -74,8 +80,14 @@ priv fn host_op(hid: u32) -> Option<u8> {
     }
 }
 
+// Slot tags above the register range cannot be arithmetic operands.
+const ACCUMULATOR: u8 = 252
+const CALLEE: u8 = 253
+const VECTOR: u8 = 254
+const UNSET: u8 = 255
+
 pub fn Program.new() -> Program {
-    Program { regs: [0i64; 32], ops: [0u32; 32], count: 0, result: 0 }
+    Program { regs: [0i64; 32], ops: [0u32; 32], count: 0, result: 0, edit_index: UNSET }
 }
 
 pub fn prepare(mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, arity: u16) -> bool {
@@ -123,11 +135,9 @@ priv fn prepare_expr(
     let .Some(ai) = jolt.vm.eval.select_arity(p, arity) else { return false }
     if p.arities[ai].is_variadic || !p.handlers.is_empty() || p.max_regs > 32 { return false }
 
-    // 253 is a known callee, 254 a vector and 255 an uninitialized
-    // register. None may be used as an arithmetic operand or result.
     let callees = [jolt.vm.value.JVal.nil(); 32]
     let vector = jolt.vm.value.JVal.nil()
-    let slots: [u8; 32] = [255; 32]
+    let slots: [u8; 32] = [UNSET; 32]
     slots[0] = x
     if arity == 2 { slots[1] = y }
     for pc in p.arities[ai].entry_pc.to_u64()..p.code.len() {
@@ -146,13 +156,23 @@ priv fn prepare_expr(
             return true
         }
         if op == jolt.vm.bytecode.OP_MOVE {
-            if b >= 32 || slots[b] == 255 { return false }
+            if b >= 32 || slots[b] == UNSET { return false }
             slots[a] = slots[b]
-            if slots[a] == 253 { callees[a] = callees[b] }
+            if slots[a] == CALLEE { callees[a] = callees[b] }
             continue
         }
+        // The accumulator cannot be returned, stored as a value, or
+        // handed to user code. Its only consuming operation is a final
+        // assoc whose result becomes the next iteration's accumulator.
+        if op == jolt.vm.bytecode.OP_TAIL_CALL && c == 3 && b + c < 32
+            && slots[b] == CALLEE && slots[b + 1] == ACCUMULATOR && slots[b + 2] < 32 && slots[b + 3] < 32
+            && callees[b].is_host_fn() && callees[b].as_host_fn_id() == jolt.vm.eval.HFN_ST_ASSOC {
+            plan.edit_index = slots[b + 2]
+            plan.result = slots[b + 3].to_u64()
+            return true
+        }
         if op == jolt.vm.bytecode.OP_CALL || op == jolt.vm.bytecode.OP_TAIL_CALL {
-            if (c != 1 && c != 2) || b + c >= 32 || slots[b] != 253
+            if (c != 1 && c != 2) || b + c >= 32 || slots[b] != CALLEE
                 || slots[b + 1] >= 32 || slots[b + c] >= 32 { return false }
             if !prepare_expr(mut plan, vm, callees[b], c.to_u16(), slots[b + 1], slots[b + c],
                 mut next, mut lookup, depth + 1, mut fuel) { return false }
@@ -161,7 +181,14 @@ priv fn prepare_expr(
             continue
         }
         if op == jolt.vm.bytecode.OP_NTH {
-            if depth != 0 || b >= 32 || slots[b] != 254 || c >= 32 || slots[c] >= 32 || pc + 1 >= p.code.len() {
+            if b < 32 && slots[b] == ACCUMULATOR && c < 32 && slots[c] < 32 && next < 32 {
+                plan.ops[plan.count] = jolt.vm.bytecode.enc_abc(op, next, slots[c], 0)
+                plan.count += 1
+                slots[a] = next
+                next += 1
+                continue
+            }
+            if depth != 0 || b >= 32 || slots[b] != VECTOR || c >= 32 || slots[c] >= 32 || pc + 1 >= p.code.len() {
                 return false
             }
             let ret = p.code[pc + 1]
@@ -214,13 +241,13 @@ priv fn prepare_expr(
         if !value.is_fixnum() {
             let id = if value.is_obj() { value.as_obj_id().to_u64() } else { vm.heap.objs.len() }
             if value.is_host_fn() || (id < vm.heap.objs.len() && vm.heap.objs[id].alive && vm.heap.objs[id].obj is .Closure { .. }) {
-                slots[a] = 253
+                slots[a] = CALLEE
                 callees[a] = value
                 continue
             }
             if !vector.is_nil() || !jolt.vm.ops.is_vector_or_subvec(vm.heap, value) { return false }
             vector = value
-            slots[a] = 254
+            slots[a] = VECTOR
             continue
         }
         plan.regs[next.to_u64()] = value.as_fixnum()
@@ -228,6 +255,70 @@ priv fn prepare_expr(
         next += 1
     }
     false
+}
+
+// Reduce a bounded indexed input into a private vector. Any miss drops
+// the private transient and the original persistent arguments are replayed
+// by reduce. In particular a late non-fixnum or invalid index never exposes
+// partially updated data. Transients discard metadata, so skip it here.
+pub fn try_edit(
+    mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.value.JVal,
+    coll: jolt.vm.value.JVal, start: i64
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !init.is_obj() || !coll.is_obj() || !f.is_obj() || start < 0 { return miss }
+    let u = init.as_obj_id().to_u64()
+    let v = coll.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive
+        || v >= vm.heap.objs.len() || !vm.heap.objs[v].alive { return miss }
+    let .Vector { meta, .. } = vm.heap.objs[u].obj else { return miss }
+    if !meta.is_nil() { return miss }
+    let (n, first, stride) = match vm.heap.objs[v].obj {
+        .LongRange { cur, end, step, .. } => {
+            let n = jolt.vm.ops.range_long_count(cur, end, step)
+            if start != 0 || n > jolt.vm.fold.BATCH.to_u64() || !jolt.vm.value.fits_fixnum(cur)
+                || !jolt.vm.value.fits_fixnum(step) || !jolt.vm.value.fits_fixnum(cur + (n.to_i64() - 1) * step) { return miss }
+            (n, cur, step)
+        }
+        .Vector { .. } | .SubVec { .. } => {
+            let len = jolt.vm.ops.vec_count(vm.heap, coll).to_u64()
+            if start.to_u64() >= len { return miss }
+            (std.num.min(len - start.to_u64(), jolt.vm.fold.BATCH.to_u64()), start, 0i64)
+        }
+        _ => return miss
+    }
+    if n < 8 { return miss }
+    let plan = Program.new()
+    let next = 2u8
+    let fuel = 64u8
+    let lookup = miss
+    if !prepare_expr(mut plan, vm, f, 2, ACCUMULATOR, 1, mut next, mut lookup, 0, mut fuel)
+        || plan.edit_index >= 32 { return miss }
+    let .Ok(out) = jolt.vm.ops.vec_transient_checked(mut vm.heap, init) else { return miss }
+    for i in 0..n {
+        plan.regs[1] = if stride == 0 {
+            let .Ok(item) = jolt.vm.ops.vec_nth(vm.heap, coll, (first + i.to_i64()).to_u32()) else { return miss }
+            if !item.is_fixnum() { return miss }
+            item.as_fixnum()
+        } else { first + i.to_i64() * stride }
+        for j in 0..plan.count {
+            let word = plan.ops[j]
+            let result = if jolt.vm.bytecode.dec_op(word) == jolt.vm.bytecode.OP_NTH {
+                let idx = plan.regs[jolt.vm.bytecode.dec_b(word).to_u64()]
+                if idx < 0 || idx > std.u32.MAX_U64.to_i64() { return miss }
+                let .Ok(item) = jolt.vm.ops.vec_nth(vm.heap, out, idx.to_u32()) else { return miss }
+                if !item.is_fixnum() { return miss }
+                item.as_fixnum()
+            } else { compute(plan, word) }
+            if result == MISS { return miss }
+            plan.regs[jolt.vm.bytecode.dec_a(word).to_u64()] = result
+        }
+        let key = plan.regs[plan.edit_index.to_u64()]
+        let val = jolt.vm.value.JVal.fixnum(plan.regs[plan.result])
+        if key < 0 || key > std.u32.MAX_U64.to_i64()
+            || jolt.vm.ops.tvec_assoc(mut vm.heap, out, key.to_u32(), val).is_err() { return miss }
+    }
+    jolt.vm.ops.tvec_persistent(mut vm.heap, out).ok() ?? miss
 }
 
 // No callbacks, allocations, reduction markers or traversal of the tail.
