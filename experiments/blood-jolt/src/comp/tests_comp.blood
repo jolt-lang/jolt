@@ -858,6 +858,28 @@ test "jolt_comp_emit_binding_set_and_fiber_conveyance" {
 //     macro-generating defprotocol/defrecord/defmulti, local shadowing)
 // ============================================================================
 
+test "jolt_comp_macro_call_wrappers_reuse_code_only_by_arity" {
+    let vm = make_vm_bootstrapped()
+    let _ = must_eval(mut vm, "(defmacro echo [x] x) (defmacro n-args [& xs] (count xs))")
+    let reader = jolt.comp.form.ReadContext.with_ns("user")
+    let ctx = jolt.comp.expander.ExpandCtx.new("user")
+    // Exercise both CALL encodings and distinct callees sharing one arity.
+    let wide = "(n-args"
+    for _ in 0..260 { wide.push(" 1") }
+    wide.push(")")
+    let forms = ["(echo 77)", "(n-args 12)", "(echo 19)", "(n-args 12 34)", move wide]
+    let expected = [77i64, 1i64, 19i64, 2i64, 260i64]
+    let initial = vm.protos.len()
+    for _ in 0..4 {
+        for i in 0..forms.len() {
+            let .Ok(.Some(form)) = jolt.comp.form.read_one_form(mut vm.heap, mut reader, forms[i]) else { assert false; return }
+            let .Ok(result) = jolt.comp.expander.macroexpand_with(mut vm, mut ctx, form, test_host_dispatch) else { assert false; return }
+            assert jolt.vm.ops.as_i64_exact(vm.heap, result) == .Some(expected[i])
+        }
+    }
+    assert vm.protos.len() <= initial + 3
+}
+
 test "jolt_comp_emit_user_macros_teszu_and_shadowing" {
     let vm = make_vm_bootstrapped()
     let src = """

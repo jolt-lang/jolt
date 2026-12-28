@@ -2279,6 +2279,46 @@ priv fn expand_interop_sugar(
 // Macro closure invocation (standard & external-host-aware)
 // ============================================================================
 
+// The callee, &form, &env and arguments live in the fiber registers. Only
+// the operand width and argument count affect this code, even when an
+// expansion invokes another macro or forces many lazy nodes.
+priv fn macro_call_proto(mut vm: jolt.vm.eval.Vm, argc: u16) -> Result<u32, str> {
+    if vm.macro_call_protos.lookup(argc) is .Some(pid) { return .Ok(pid) }
+    let max_r = argc + 2u16
+    let code: Vec<u32> = []
+    if argc <= 255u16 {
+        code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 0u8, argc.to_u8()))
+    } else {
+        jolt.vm.bytecode.push_wide_arg(mut code, jolt.vm.bytecode.WIDE_ARG_CALL, 0u16, 0u16, argc)
+    }
+    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+    let proto = jolt.vm.bytecode.FnProto {
+        id: 0
+        name: "__macro_call__"
+        ns_name: "jolt.comp"
+        arities: [jolt.vm.bytecode.FnArity {
+            param_count: (argc + 1u16)
+            is_variadic: false
+            entry_pc: 0
+            max_regs: max_r
+        }]
+        max_regs: max_r
+        code: move code
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0
+        backedge_count: 0
+        jit_entry: 0
+        jit_disabled: true
+    }
+    let pid = jolt.vm.eval.register_proto(mut vm, move proto)?
+    vm.macro_call_protos.insert(argc, pid)
+    .Ok(pid)
+}
+
 priv fn invoke_macro_with(
     mut vm: jolt.vm.eval.Vm,
     cur_ns_id: u32,
@@ -2286,6 +2326,15 @@ priv fn invoke_macro_with(
     args: [jolt.vm.value.JVal],
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if args.len() > 65533 {
+        return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Too many macro arguments", jolt.vm.value.JVal.nil()))
+    }
+    let argc = args.len().to_u16()
+    let max_r = argc + 2u16
+    let pid = match macro_call_proto(mut vm, argc) {
+        .Ok(id) => id
+        .Err(msg) => return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, msg, jolt.vm.value.JVal.nil()))
+    }
     let nsu = cur_ns_id.to_u64()
     if nsu < vm.env.namespaces.len() && vm.env.namespaces[nsu].name_val.is_nil() {
         let ns_name = vm.env.namespaces[nsu].name.clone()
@@ -2333,39 +2382,6 @@ priv fn invoke_macro_with(
         true
     )
     jolt.vm.heap.push_root(mut vm.heap, hval)
-
-    let argc = args.len().to_u16()
-    let max_r = (args.len() + 2).to_u16()
-    let code: Vec<u32> = []
-    if argc <= 255u16 {
-        code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 0u8, argc.to_u8()))
-    } else {
-        jolt.vm.bytecode.push_wide_arg(mut code, jolt.vm.bytecode.WIDE_ARG_CALL, 0u16, 0u16, argc)
-    }
-    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
-    let tmp_proto = jolt.vm.bytecode.FnProto {
-        id: 0
-        name: "__macro_call__"
-        ns_name: "jolt.comp"
-        arities: [jolt.vm.bytecode.FnArity {
-            param_count: (argc + 1u16)
-            is_variadic: false
-            entry_pc: 0
-            max_regs: max_r
-        }]
-        max_regs: max_r
-        code: move code
-        consts: []
-        upvalues: []
-        switches: []
-        handlers: []
-        line_table: []
-        call_count: 0
-        backedge_count: 0
-        jit_entry: 0
-        jit_disabled: true
-    }
-    let pid = jolt.vm.eval.register_proto(mut vm, move tmp_proto).ok() ?? vm.boot_proto_id
 
     let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r.to_u64())
     regs.push(macro_fn)

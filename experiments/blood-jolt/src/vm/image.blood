@@ -4256,6 +4256,7 @@ priv fn thaw_vm_inner(
         heap: move heap
         env: move env
         protos: move protos
+        macro_call_protos: Map.new()
         ics: move ics
         fibers: []
         free_fiber_slots: []
