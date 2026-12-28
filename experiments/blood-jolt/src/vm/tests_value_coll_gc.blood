@@ -2317,6 +2317,34 @@ test "jolt_vm_packed_hamt_slab_and_buf_slabs_compaction" {
     assert jolt.vm.ops.coll_nth(heap, live_cs, 1u32) == .Ok(jolt.vm.value.JVal.fixnum(20))
 }
 
+test "jolt_vm_gc_adaptive_slot_allowance_respects_the_byte_budget" {
+    let heap = jolt.vm.heap.Heap.new()
+    for i in 0..256i64 {
+        jolt.vm.heap.push_root(mut heap, jolt.vm.heap.alloc_obj(mut heap, .Long64(i)))
+    }
+    let live = jolt.vm.heap.total_live_count(heap)
+    heap.gc_byte_threshold = 1024 * 1024
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.next_gc_threshold == 2 * live
+    heap.gc_adaptive = true
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.next_gc_threshold == 4 * live
+    heap.gc_byte_threshold = 128 * 400
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.next_gc_threshold == live + 400
+    heap.gc_byte_threshold = 0
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.next_gc_threshold == 2 * live
+    heap.gc_headroom_min = 1024
+    heap.gc_byte_threshold = 128
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.next_gc_threshold == live + 1024
+    let _ = jolt.vm.heap.alloc_obj(mut heap, .Long64(0))
+    assert !jolt.vm.heap.should_gc(heap)
+    let _ = jolt.vm.heap.alloc_obj(mut heap, .Long64(1))
+    assert jolt.vm.heap.should_gc(heap)
+}
+
 test "jolt_vm_sparse_slab_reuse_after_compaction" {
     let heap = jolt.vm.heap.Heap.new()
     heap.gc_byte_threshold = 1024u64 * 1024u64

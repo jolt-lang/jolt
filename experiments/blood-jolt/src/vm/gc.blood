@@ -1212,22 +1212,15 @@ priv fn sweep(
 
     storage.generation = heap.mirror_gen
     let total_live = jolt.vm.heap.total_live_count(heap)
-    heap.next_gc_threshold = if heap.gc_adaptive {
-        let headroom = if heap.gc_headroom_min > total_live {
-            heap.gc_headroom_min
-        } else {
-            total_live
-        }
-        let next = total_live + headroom
-        if next > jolt.vm.heap.GC_MIN_THRESHOLD { next } else { jolt.vm.heap.GC_MIN_THRESHOLD }
-    } else {
-        let doubled = total_live * 2
-        if doubled > jolt.vm.heap.GC_MIN_THRESHOLD {
-            doubled
-        } else {
-            jolt.vm.heap.GC_MIN_THRESHOLD
-        }
-    }
+    // Amortize large root scans over up to three live sets of allocations.
+    // Limit the extra allowance to half the byte budget at 64 bytes/slot,
+    // leaving room for backing slabs. The independent byte trigger still
+    // applies. Without a byte budget, retain the doubling policy.
+    let headroom = if heap.gc_adaptive {
+        let allowance = std.num.min(3 * total_live, heap.gc_byte_threshold / 128)
+        std.num.max(heap.gc_headroom_min, std.num.max(total_live, allowance))
+    } else { total_live }
+    heap.next_gc_threshold = std.num.max(jolt.vm.heap.GC_MIN_THRESHOLD, total_live + headroom)
     heap.alloc_bytes_since_gc = 0u64
     heap.intern.strings.alloc_bytes_since_gc = 0u64
     heap.gc_collections += 1
