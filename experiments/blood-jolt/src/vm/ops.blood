@@ -1888,6 +1888,7 @@ priv fn jvm_obj_val_equals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jo
 // materialized sequences. Scan borrowed leaves until an element needs full
 // equality. Return copies of that pair before recursive equality can mutate
 // the heap (e.g. when comparing a nested range or forcing a lazy sequence).
+@derive(Copy)
 priv enum VecCompareStep {
     Equal
     Unequal
@@ -8833,16 +8834,23 @@ pub fn set_disj(mut heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal, item: jolt.v
     }
 }
 
+@derive(Copy)
+pub enum BuilderEdit {
+    Assoc
+    Dissoc
+    Disj
+}
+
 // Called only after a private builder has been proven by the compiler.
 // Preserve identity through no-op edits, and retain the ordinary array-map
 // representation and iteration order until it promotes to a hash trie.
 pub fn try_build_edit(
     mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal, key: jolt.vm.value.JVal,
-    value: jolt.vm.value.JVal, assoc: bool, disj: bool
+    value: jolt.vm.value.JVal, op: BuilderEdit
 ) -> Result<jolt.vm.value.JVal, str> {
     let u = coll.as_obj_id().to_u64()
     let miss = jolt.vm.value.JVal.nil()
-    if disj {
+    if op is .Disj {
         let s = match heap.objs[u].obj {
             .HashSet { map_val, .. } => {
                 if heap.objs[map_val.as_obj_id().to_u64()].obj is .ArrayMap { .. } {
@@ -8856,6 +8864,7 @@ pub fn try_build_edit(
         }
         return tset_disj(mut heap, s, key)
     }
+    let assoc = op is .Assoc
     let m = match heap.objs[u].obj {
         .ArrayMap { .. } => {
             if assoc { return map_assoc(mut heap, coll, key, value) }

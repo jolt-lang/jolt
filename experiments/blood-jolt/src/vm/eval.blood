@@ -6009,11 +6009,11 @@ priv fn fast_eval_small(
         HFN_ST_TRY_BUILD_EDIT => {
             if !a0.is_host_fn() || !a1.is_obj() || !jolt.vm.ops.is_stable_edit_key(a2) { return .Some(.Ok(nil_v)) }
             let f = a0.as_host_fn_id()
-            let assoc = f == HFN_ST_ASSOC && argc == 4
-            let dissoc = f == HFN_ST_DISSOC && argc == 3
-            let disj = f == HFN_ST_DISJ && argc == 3
-            if !(assoc || dissoc || disj) { return .Some(.Ok(nil_v)) }
-            .Some(fast_map_err(mut vm, jolt.vm.ops.try_build_edit(mut vm.heap, a1, a2, a3, assoc, disj)))
+            let op: jolt.vm.ops.BuilderEdit = if f == HFN_ST_ASSOC && argc == 4 { .Assoc }
+                else if f == HFN_ST_DISSOC && argc == 3 { .Dissoc }
+                else if f == HFN_ST_DISJ && argc == 3 { .Disj }
+                else { return .Some(.Ok(nil_v)) }
+            .Some(fast_map_err(mut vm, jolt.vm.ops.try_build_edit(mut vm.heap, a1, a2, a3, op)))
         }
         HFN_ST_FINISH_BUILD => {
             if a0.is_obj() {
