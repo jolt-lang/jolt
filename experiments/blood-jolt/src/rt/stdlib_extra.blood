@@ -88,6 +88,80 @@ priv fn parse_kw_opts(heap: jolt.vm.heap.Heap, args: [jolt.vm.value.JVal], start
 // `future`, `dosync`, `with-precision`)
 // ============================================================================
 
+priv fn for_modifiers(
+    mut heap: jolt.vm.heap.Heap,
+    mods: [(str, jolt.vm.value.JVal)],
+    body: jolt.vm.value.JVal,
+    skip: jolt.vm.value.JVal,
+    stop: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let result = body
+    let i = mods.len()
+    while i > 0 {
+        i -= 1
+        let kind = mods[i].0
+        let value = mods[i].1
+        if kind == "let" {
+            result = mk_list(mut heap, [mk_sym(mut heap, .Some("clojure.core"), "let"), value, result])
+        } else if kind == "when" || kind == "while" {
+            result = mk_list(mut heap, [mk_sym(mut heap, .None, "if"), value, result,
+                if kind == "when" { skip } else { stop }])
+        }
+    }
+    result
+}
+
+priv fn core_form(mut heap: jolt.vm.heap.Heap, name: str, args: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(1 + args.len())
+    items.push(mk_sym(mut heap, .Some("clojure.core"), name))
+    for arg in args { items.push(arg) }
+    mk_list(mut heap, items)
+}
+
+// A single binding with modifiers still observes the source's chunk
+// boundaries. Emit the user's forms only once, including macros in the
+// body. Use an immutable accumulator so a captured continuation can
+// replay part of a chunk without appending to a shared mutable buffer.
+priv fn expand_for_step(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    pat: jolt.vm.value.JVal,
+    mods: [(str, jolt.vm.value.JVal)],
+    body: jolt.vm.value.JVal,
+    iter: jolt.vm.value.JVal,
+    s: jolt.vm.value.JVal,
+    rest_call: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let chunk = gensym_v(mut vm, mut rt, "for_chunk")
+    let size = gensym_v(mut vm, mut rt, "for_size")
+    let i = gensym_v(mut vm, mut rt, "for_i")
+    let out = gensym_v(mut vm, mut rt, "for_out")
+    let value = gensym_v(mut vm, mut rt, "for_value")
+    let branch = mk_sym(mut vm.heap, .None, "if")
+    let bind = mk_sym(mut vm.heap, .None, "let*")
+    let recur_sym = mk_sym(mut vm.heap, .None, "recur")
+    let nil = jolt.vm.value.JVal.nil()
+    let next_i = core_form(mut vm.heap, "inc", [i])
+    let skip = mk_list(mut vm.heap, [recur_sym, next_i, out])
+    let stop = mk_list(mut vm.heap, [branch, chunk, core_form(mut vm.heap, "chunk-cons", [out, nil]), nil])
+    let append = mk_list(mut vm.heap, [recur_sym, next_i, core_form(mut vm.heap, "conj", [out, value])])
+    let emit = mk_list(mut vm.heap, [bind, mk_vec(mut vm.heap, [value, body]),
+        mk_list(mut vm.heap, [branch, chunk, append, core_form(mut vm.heap, "cons", [value, rest_call])])])
+    let step = for_modifiers(mut vm.heap, mods, emit, skip, stop)
+    let item = mk_list(mut vm.heap, [branch, chunk,
+        core_form(mut vm.heap, "nth", [chunk, i]), core_form(mut vm.heap, "first", [s])])
+    let bind_item = core_form(mut vm.heap, "let", [mk_vec(mut vm.heap, [pat, item]), step])
+    let more = mk_list(mut vm.heap, [iter, core_form(mut vm.heap, "chunk-rest", [s])])
+    let end = mk_list(mut vm.heap, [branch, chunk, core_form(mut vm.heap, "chunk-cons", [out, more]), rest_call])
+    let run = mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "loop*"),
+        mk_vec(mut vm.heap, [i, jolt.vm.value.JVal.fixnum(0), out, vm.heap.empty_vec_val]),
+        mk_list(mut vm.heap, [branch, core_form(mut vm.heap, "<", [i, size]), bind_item, end])])
+    let head = mk_list(mut vm.heap, [branch, core_form(mut vm.heap, "chunked-seq?", [s]),
+        core_form(mut vm.heap, "chunk-first", [s]), nil])
+    let count = mk_list(mut vm.heap, [branch, chunk, core_form(mut vm.heap, "count", [chunk]), jolt.vm.value.JVal.fixnum(1)])
+    mk_list(mut vm.heap, [bind, mk_vec(mut vm.heap, [chunk, head, size, count]), run])
+}
+
 priv fn expand_for_nested(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
@@ -109,36 +183,18 @@ priv fn expand_for_nested(
     let s_sym = gensym_v(mut vm, mut rt, "for_s")
     let rest_call = mk_list(mut vm.heap, [iter_sym, mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("clojure.core"), "rest"), s_sym])])
 
-    let step_body = if idx + 1 >= pairs.len() {
-        mk_list(mut vm.heap, [
-            mk_sym(mut vm.heap, .Some("clojure.core"), "cons"),
-            body_expr,
-            rest_call
-        ])
+    let let_pat = if pairs.len() == 1 {
+        expand_for_step(mut vm, mut rt, pat, mods, body_expr, iter_sym, s_sym, rest_call)
     } else {
-        expand_for_nested(mut vm, mut rt, pairs, idx + 1, body_expr, rest_call)
-    }
-
-    // Wrap modifiers in reverse order (:let, :when, :while)
-    let mi = mods.len()
-    while mi > 0 {
-        mi -= 1
-        let mkind = mods[mi].0
-        let mval = mods[mi].1
-        if mkind == "let" {
-            step_body = mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("clojure.core"), "let"), mval, step_body])
-        } else if mkind == "when" {
-            step_body = mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "if"), mval, step_body, rest_call])
-        } else if mkind == "while" {
-            step_body = mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "if"), mval, step_body, tail])
+        let step_body = if idx + 1 >= pairs.len() {
+            core_form(mut vm.heap, "cons", [body_expr, rest_call])
+        } else {
+            expand_for_nested(mut vm, mut rt, pairs, idx + 1, body_expr, rest_call)
         }
+        let step = for_modifiers(mut vm.heap, mods, step_body, rest_call, tail)
+        let bindings = mk_vec(mut vm.heap, [pat, core_form(mut vm.heap, "first", [s_sym])])
+        core_form(mut vm.heap, "let", [bindings, step])
     }
-
-    let let_pat = mk_list(mut vm.heap, [
-        mk_sym(mut vm.heap, .Some("clojure.core"), "let"),
-        mk_vec(mut vm.heap, [pat, mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("clojure.core"), "first"), s_sym])]),
-        step_body
-    ])
     let if_seq = mk_list(mut vm.heap, [
         mk_sym(mut vm.heap, .None, "let*"),
         mk_vec(mut vm.heap, [s_sym, mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("clojure.core"), "seq"), xs_sym])]),

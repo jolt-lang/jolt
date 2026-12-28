@@ -2132,6 +2132,26 @@ test "jolt_rt_core_lazy_partition_windows" {
         "[false 32 (16 17 18 19 20 21 22 23) 32 (24 25 26 27 28 29 30 31) 64 (64 65) 96 true false false [(1 2 1) (2)] true true false (nil 1 2 :end :end) true false (0 1 2 3) true [(0 1 2) (2 3 4) (4 5)] [(3 2) (1)] [(0 1 2) (3 4)] [(1 2) (3 4) (5)]]")
 }
 
+test "jolt_rt_core_for_modifiers_keep_chunk_boundaries_and_nil_values" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [visits (atom [])
+          xs (for [i (range 96) :let [n (do (swap! visits conj i) i)]
+                   :when (odd? n) :while (< n 41)]
+               (case n 1 nil 3 false n))
+          ys (for [[x] [[0] [1] [2] [3]] :when (even? x)] x)
+          ticks (atom 0) zs (for [x '(1 2 3) :when (pos? (swap! ticks inc))] x)]
+      [@visits (first xs) (second xs) (count @visits)
+       (chunked-seq? (seq xs)) (count (chunk-first (seq xs))) (nth xs 16) (last xs)
+       (count @visits) (vec ys) (chunked-seq? (seq ys))
+       @ticks (first zs) @ticks (chunked-seq? (seq zs))
+       (vec (for [i (range 80) :when (>= i 73) :while (< i 76)] i))])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[] nil false 32 true 16 33 39 42 [0 2] true 0 1 1 false [73 74 75]]")
+}
+
 test "jolt_rt_core_nested_for_lazy_modifiers" {
     let (vm, rt) = boot_vm()
     let src = """
