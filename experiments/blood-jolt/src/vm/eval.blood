@@ -6352,6 +6352,9 @@ priv fn fast_eval_small(
         }
         HFN_ST_TRY_REDUCE_CHUNK => {
             if argc != 3 { return .Some(.Ok(nil_v)) }
+            if a0.is_host_fn() && a0.as_host_fn_id() == HFN_ST_CONJ {
+                return .Some(.Ok(jolt.vm.chunk.try_conj_chunk(mut vm.heap, a1, a2)))
+            }
             .Some(.Ok(jolt.vm.chunk_math.try_reduce(vm, a0, a1, a2)))
         }
         HFN_ST_TRY_CHUNK => {

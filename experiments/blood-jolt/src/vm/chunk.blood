@@ -146,6 +146,49 @@ priv fn transform_leaf(
     true
 }
 
+// The actual conj builtin on a vector cannot run user code or stop
+// early. Copy at most one source leaf to the stack before mutating the
+// heap, since extending the destination may move the value slab.
+pub fn append_vector(
+    mut heap: jolt.vm.heap.Heap, to: jolt.vm.value.JVal, source: jolt.vm.value.JVal, start: u32, count: u64
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    let items = [miss; 32]
+    let acc = to
+    let i = 0u64
+    while i < count {
+        let .Some(words) = jolt.vm.ops.vec_chunk(heap, source, start + i.to_u32()) else { return miss }
+        let n = std.num.min(words.len(), count - i)
+        if n == 0 || n > items.len() { return miss }
+        for j in 0..n { items[j] = jolt.vm.value.JVal { word: words[j] } }
+        let .Ok(out) = jolt.vm.ops.vec_conj_multi(mut heap, acc, items[0..n]) else { return miss }
+        acc = out
+        i += n
+    }
+    acc
+}
+
+// Consume exactly the elements that chunk-first would expose. The caller
+// still advances with chunk-rest, including a possibly lazy successor.
+pub fn try_conj_chunk(
+    mut heap: jolt.vm.heap.Heap, to: jolt.vm.value.JVal, seq: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !to.is_obj() || !seq.is_obj() { return miss }
+    let u = to.as_obj_id().to_u64()
+    let i = seq.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive || !(heap.objs[u].obj is .Vector { .. })
+        || i >= heap.objs.len() || !heap.objs[i].alive { return miss }
+    let (source, start, count) = match heap.objs[i].obj {
+        .ChunkedSeq { chunk_vec, offset, len, .. } if offset < len && len - offset <= 32 =>
+            (chunk_vec, offset, (len - offset).to_u64())
+        .VecSeq { vec_val, idx, end, rev: false, .. } if idx < end =>
+            (vec_val, idx, std.num.min(32u64, (end - idx).to_u64()))
+        _ => return miss
+    }
+    append_vector(mut heap, to, source, start, count)
+}
+
 // chunk-rest collapses any empty list, including one with metadata.
 // Keep all other tails untouched, especially unforced lazy sequences.
 // Invalid references leave optimized paths to their ordinary fallback.

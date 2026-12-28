@@ -3727,6 +3727,34 @@ test "jolt_rt_core_lazy_chunk_list_folds" {
         "[3 496 7 496 11.5 8386560 8390656 496 496 3 [0 1 2 3] 7 false :threw]")
 }
 
+test "jolt_rt_core_lazy_chunk_vector_conj" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [xs (vec (range 4200))
+          source (subvec xs 5 132)
+          tagged (with-meta [:a] {:m 7})
+          ys (reduce conj tagged (seq source))
+          calls (atom [])
+          opaque (lazy-seq (swap! calls conj :forced) [:inside])
+          mixed [nil false "foo" :bar opaque [3] true]
+          rows (reduce conj [] (map identity mixed))
+          f (fn [a x] (swap! calls conj x) (if (= 3 x) (reduced a) (conj a x)))
+          from-vec (reduce conj [] xs)]
+      [(= xs from-vec) (identical? xs from-vec)
+       (meta ys) (count ys) (first ys) (second ys) (last ys)
+       (= (drop 5 xs) (reduce conj [] (drop 5 xs)))
+       (count rows) (nth rows 0) (nth rows 1) (identical? opaque (nth rows 4)) @calls
+       (reduce conj [[:p] 4 5 6 7 8])
+       (reduce conj [] (rseq [1 2 3]))
+       (reduce f [] (map identity (range 70))) @calls
+       (try (reduce conj [] (map (fn [x] (if (= x 67) (throw (ex-info "boom" {})) x)) xs))
+            (catch Exception e :threw))])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[true false {:m 7} 128 :a 5 131 true 7 nil false true [] [:p 4 5 6 7 8] [3 2 1] [0 1 2] [0 1 2 3] :threw]")
+}
+
 test "jolt_rt_core_lazy_chunk_primitive_boundaries_and_fallback" {
     let (vm, rt) = boot_vm()
     let rm = jolt.vm.heap.root_mark(vm.heap)

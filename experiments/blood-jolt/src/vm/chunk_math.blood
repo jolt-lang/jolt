@@ -403,6 +403,9 @@ pub fn try_indexed(
         }
         _ => return miss
     }
+    if stride == 0 && init.is_obj() && f.is_host_fn() && f.as_host_fn_id() == jolt.vm.eval.HFN_ST_CONJ {
+        return jolt.vm.chunk.append_vector(mut vm.heap, init, coll, first.to_u32(), n)
+    }
     if n < 8 { return miss }
     let plan = Program.new()
     if init.is_fixnum() {
