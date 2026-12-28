@@ -6237,6 +6237,9 @@ priv fn fast_eval_small(
         }
         HFN_ST_ZIPMAP => {
             if argc != 2u64 { return .None }
+            if fast_is_vector(vm.heap, a0) && fast_is_vector(vm.heap, a1) {
+                return .Some(fast_map_err(mut vm, jolt.vm.ops.zip_vectors(mut vm.heap, a0, a1)))
+            }
             let ks: Vec<jolt.vm.value.JVal> = []
             let vs: Vec<jolt.vm.value.JVal> = []
             if !fast_push_eager_items(mut vm, a0, mut ks) { return .None }

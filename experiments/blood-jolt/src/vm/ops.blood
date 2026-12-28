@@ -6692,6 +6692,24 @@ pub fn map_from_pairs(mut heap: jolt.vm.heap.Heap, pairs: [(jolt.vm.value.JVal, 
     map_from_pairs_with_meta(mut heap, pairs, jolt.vm.value.JVal.nil())
 }
 
+// Read only the shared prefix. Batch the initial array map, then let
+// assoc promote it based on distinct keys, even with many duplicates.
+pub fn zip_vectors(mut heap: jolt.vm.heap.Heap, keys: jolt.vm.value.JVal, values: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    let n = std.num.min(vec_count(heap, keys), vec_count(heap, values)).to_u64()
+    let prefix = std.num.min(n, jolt.vm.heap.ARRAY_MAP_THRESHOLD)
+    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(prefix)
+    for i in 0..prefix {
+        pairs.push((vec_nth(heap, keys, i.to_u32())?, vec_nth(heap, values, i.to_u32())?))
+    }
+    let out = map_from_pairs(mut heap, pairs.view_of())
+    for i in prefix..n {
+        let k = vec_nth(heap, keys, i.to_u32())?
+        let v = vec_nth(heap, values, i.to_u32())?
+        out = map_assoc(mut heap, out, k, v)?
+    }
+    .Ok(out)
+}
+
 pub fn hash_map_from_pairs(mut heap: jolt.vm.heap.Heap, pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal)]) -> jolt.vm.value.JVal {
     let m = jolt.vm.heap.alloc_obj(mut heap, .HashMap {
         count: 0

@@ -2062,6 +2062,26 @@ test "jolt_rt_core_lazy_sequences_keep_their_private_cursors" {
         "[[0 1 2 3] [0 1 2] [4 6] [0 1 3 6]]")
 }
 
+test "jolt_rt_core_zipmap_vector_prefix_and_dynamic_vars" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [ks (subvec [:skip :a :b :a :c] 1)
+          vs (subvec [0 1 false nil 4] 1 4)
+          many (vec (range 72))
+          ks2 [:a :b :a :b :a :b :a :b :b :a]]
+      [(zipmap ks vs) (zipmap [] many) (zipmap [nil] [false 3])
+       (= (zipmap many many) (zipmap (range 72) (range 72)))
+       (vec (zipmap ks2 many)) (zipmap [:a :b] (iterate inc 7))
+       (with-redefs [assoc (fn [_ k v] [k v])] (zipmap [:a :b] [1 2]))
+       (with-redefs [first (fn [_] :x)] (zipmap [:a] [1]))
+       (with-redefs [next (fn [_] nil)] (zipmap [:a :b] [1 2]))
+       (with-redefs [seq (fn [_] nil)] (zipmap [:a :b] [1 2]))])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[{:a nil, :b false} {} {nil false} true [[:a 9] [:b 8]] {:a 7, :b 8} [:b 2] {:x :x} {:a 1} {}]")
+}
+
 test "jolt_rt_core_memoize_arguments_results_and_retries" {
     let (vm, rt) = boot_vm()
     let src = """
