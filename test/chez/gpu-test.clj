@@ -695,6 +695,9 @@
               [(thrown #(scan short)) (vec (gpu/read short))])
       (check= "scan into another kind, an array, nil" (repeat 3 'IllegalArgumentException) (mapv (comp first thrown) [#(scan fo) #(scan (long-array 200)) #(scan nil)]))
       (check= "scan from a fraction" 'IllegalArgumentException (first (thrown #(gpu/scan! + 0.5 [^longs ls] [i (alength ls)] (aget ls i) o))))
+      ;; in one chunk and in several
+      (check= "scan from what no long holds" (repeat 2 '[IllegalArgumentException "Value out of range for long: 9223372036854775808"])
+              (mapv (fn [n] (thrown #(gpu/scan! + 9223372036854775808 [^longs ls ^long n] [i n] (aget ls i) o))) [3 200]))
       (check= "scan into bytes that are too small" '[IllegalArgumentException "Value out of range for byte: 136"]
               (thrown #(gpu/scan! + 0 [] [i 18] i ^bytes b)))
       (check= "scan past its input" 'ArrayIndexOutOfBoundsException (first (thrown #(gpu/scan! + 0 [^longs ls] [i 200] (aget ls (+ i 100)) o))))
