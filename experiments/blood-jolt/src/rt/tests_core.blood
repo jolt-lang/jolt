@@ -1905,7 +1905,7 @@ test "jolt_phase4a_run_bang_and_seq_to_map_for_destructuring" {
         call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
     }
     let pid = jolt.vm.eval.register_proto(mut vm, move p_cb).ok() ?? 0u32
-    let cb = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+    let cb = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
     let r = core(mut vm, mut rt, "run!", [cb, vec_of(mut vm, [fx(10), fx(20), fx(30)])])
     assert r.is_nil()
     let deref_acc = core(mut vm, mut rt, "deref", [acc])
@@ -2913,7 +2913,7 @@ test "jolt_rt_reg4d_h02_terminal_gc_cleaner_preserves_done_dead_state" {
             let th_pid = jolt.vm.eval.register_proto(mut vm, move th_proto).ok() ?? 0u32
             let thunk = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
                 proto_id: th_pid
-                upvalues: []
+                upvalues: .Empty
                 meta: jolt.vm.value.JVal.nil()
             })
 

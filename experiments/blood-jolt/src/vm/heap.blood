@@ -148,6 +148,63 @@ pub struct MultimethodData {
     pub version: u64
 }
 
+// Up to three JVals fit in the same payload as a Vec. The tag uses
+// spare space in the 64-byte heap slot. Bytecode and images still see
+// the environment as an indexed sequence of values.
+pub enum Captures {
+    Empty
+    One(jolt.vm.value.JVal)
+    Two(jolt.vm.value.JVal, jolt.vm.value.JVal)
+    Three(jolt.vm.value.JVal, jolt.vm.value.JVal, jolt.vm.value.JVal)
+    Many(Vec<jolt.vm.value.JVal>)
+}
+
+pub fn Captures.with_capacity(n: u64) -> Captures {
+    if n <= 3 { .Empty } else { .Many(Vec.with_capacity(n)) }
+}
+
+@inline(always)
+pub fn Captures.len(env: Captures) -> u64 {
+    match env { .Empty => 0, .One(_) => 1, .Two(_, _) => 2, .Three(_, _, _) => 3, .Many(v) => v.len() }
+}
+
+pub fn Captures.is_empty(env: Captures) -> bool { env.len() == 0 }
+
+@inline(always)
+pub fn Captures.get(env: Captures, i: u64) -> jolt.vm.value.JVal {
+    assert i < env.len()
+    match env {
+        .Empty => jolt.vm.value.JVal.nil()
+        .One(a) => a
+        .Two(a, b) => if i == 0 { a } else { b }
+        .Three(a, b, c) => if i == 0 { a } else if i == 1 { b } else { c }
+        .Many(v) => v[i]
+    }
+}
+
+pub fn Captures.push(mut env: Captures, x: jolt.vm.value.JVal) {
+    let prev = std.mem.replace(mut env, .Empty)
+    env = match move prev {
+        .Empty => .One(x)
+        .One(a) => .Two(a, x)
+        .Two(a, b) => .Three(a, b, x)
+        .Three(a, b, c) => .Many([a, b, c, x])
+        .Many(v) => { v.push(x); .Many(move v) }
+    }
+}
+
+pub fn Captures.set(mut env: Captures, i: u64, x: jolt.vm.value.JVal) {
+    assert i < env.len()
+    let prev = std.mem.replace(mut env, .Empty)
+    env = match move prev {
+        .Empty => .Empty
+        .One(_) => .One(x)
+        .Two(a, b) => if i == 0 { .Two(x, b) } else { .Two(a, x) }
+        .Three(a, b, c) => if i == 0 { .Three(x, b, c) } else if i == 1 { .Three(a, x, c) } else { .Three(a, b, x) }
+        .Many(v) => { v[i] = x; .Many(move v) }
+    }
+}
+
 pub enum HeapObj {
     Free
 
@@ -296,7 +353,7 @@ pub enum HeapObj {
     Reduced(jolt.vm.value.JVal)
 
     // --- Functions, dynamic bindings, state, protocols, exceptions ---
-    Closure { proto_id: u32, upvalues: Vec<jolt.vm.value.JVal>, meta: jolt.vm.value.JVal }
+    Closure { proto_id: u32, upvalues: Captures, meta: jolt.vm.value.JVal }
     MutCell { val: jolt.vm.value.JVal }
     BindingCell { val: jolt.vm.value.JVal, owner_id: u64 }
     BindingFrame {

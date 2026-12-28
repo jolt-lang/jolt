@@ -183,7 +183,7 @@ priv fn make_loader_vm() -> jolt.vm.eval.Vm {
     }
     def_core_val(mut vm, "inc", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: jolt.vm.eval.register_proto(mut vm, move p_inc).ok() ?? 0u32
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     }))
 
@@ -200,7 +200,7 @@ priv fn make_loader_vm() -> jolt.vm.eval.Vm {
     }
     def_core_val(mut vm, "dec", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: jolt.vm.eval.register_proto(mut vm, move p_dec).ok() ?? 0u32
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     }))
 
@@ -217,7 +217,7 @@ priv fn make_loader_vm() -> jolt.vm.eval.Vm {
     }
     def_core_val(mut vm, "count", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: jolt.vm.eval.register_proto(mut vm, move p_count).ok() ?? 0u32
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     }))
 
@@ -234,7 +234,7 @@ priv fn make_loader_vm() -> jolt.vm.eval.Vm {
     }
     def_core_val(mut vm, "conj", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: jolt.vm.eval.register_proto(mut vm, move p_conj).ok() ?? 0u32
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     }))
 
@@ -251,7 +251,7 @@ priv fn make_loader_vm() -> jolt.vm.eval.Vm {
     }
     def_core_val(mut vm, "+", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: jolt.vm.eval.register_proto(mut vm, move p_add).ok() ?? 0u32
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     }))
 

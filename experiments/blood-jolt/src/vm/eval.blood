@@ -600,7 +600,7 @@ priv fn build_host_fn_meta_wrap_proto(id: u32) -> jolt.vm.bytecode.FnProto {
 pub fn wrap_host_fn_with_meta(mut heap: jolt.vm.heap.Heap, hfn: jolt.vm.value.JVal, meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     jolt.vm.heap.alloc_obj(mut heap, .Closure {
         proto_id: HOST_FN_META_WRAP_PROTO_ID
-        upvalues: [hfn]
+        upvalues: .One(hfn)
         meta
     })
 }
@@ -8903,7 +8903,7 @@ priv fn exec_inner_op(
                     if bx.to_u64() >= upvalues.len() {
                         return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "upvalue idx $bx out of bounds", nil_v))
                     }
-                    vm.fibers[su].regs[au] = upvalues[bx.to_u64()]
+                    vm.fibers[su].regs[au] = upvalues.get(bx.to_u64())
                     .Continue
                 }
                 _ => raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "GET_UPVAL requires closure", nil_v))
@@ -8927,7 +8927,7 @@ priv fn exec_inner_op(
             vm.heap.objs[cou].obj = match move old {
                 .Closure { proto_id: cpid, upvalues, meta } => {
                     if bx.to_u64() < upvalues.len() {
-                        upvalues[bx.to_u64()] = val
+                        upvalues.set(bx.to_u64(), val)
                         ok = true
                     }
                     .Closure { proto_id: cpid, upvalues: move upvalues, meta }
@@ -8952,12 +8952,12 @@ priv fn exec_inner_op(
             if up_specs_len == 0 {
                 vm.fibers[su].regs[au] = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
                     proto_id: child_pid
-                    upvalues: []
+                    upvalues: .Empty
                     meta: nil_v
                 })
                 return .Continue
             }
-            let uvs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(up_specs_len)
+            let uvs = jolt.vm.heap.Captures.with_capacity(up_specs_len)
             let parent_cl = vm.fibers[su].frames[fidx].closure_val
             for i in 0..up_specs_len {
                 let spec = vm.protos[child_pu].upvalues[i]
@@ -8974,7 +8974,7 @@ priv fn exec_inner_op(
                     let pv_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[parent_cl.as_obj_id().to_u64()].obj {
                         .Closure { upvalues, .. } => {
                             if spec.index.to_u64() < upvalues.len() {
-                                .Some(upvalues[spec.index.to_u64()])
+                                .Some(upvalues.get(spec.index.to_u64()))
                             } else { .None }
                         }
                         _ => .None

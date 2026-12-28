@@ -686,7 +686,7 @@ priv fn make_return_fn(mut vm: jolt.vm.eval.Vm, n: i16) -> jolt.vm.value.JVal {
     }
     let pid = jolt.vm.eval.register_proto(mut vm, move p).ok() ?? jolt.vm.value.NO_ID
     assert pid != jolt.vm.value.NO_ID
-    jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+    jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 }
 
 test "jolt_review_divergent_publishers_same_local_proto_id" {

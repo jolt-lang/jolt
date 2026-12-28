@@ -2757,7 +2757,7 @@ test "jolt_jit_m03a_vm_ic_ns_var_bypass" {
     ], [])).ok() ?? 0u32
     let poison_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: poison_pid
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     })
     let cd_idx = vm.ics.call_direct.len().to_u8()
@@ -2805,7 +2805,7 @@ priv fn run_sched_multiframe_one(use_jit: bool) -> (i64, u64, u64, u64) needs { 
     let callee_pid = jolt.vm.eval.register_proto(mut vm, build_backedge_loop_proto()).ok() ?? 0u32
     let callee_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: callee_pid
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     })
     // Caller: r0 = i (0), r1 = 12, r2 = total (0), r3 = callee, r4 = 51
@@ -3051,17 +3051,17 @@ test "jolt_jit_tier1_get_upval_and_x64_encoding" {
 
             let cl0 = jolt.vm.heap.alloc_obj(mut vm0.heap, .Closure {
                 proto_id: pid_r0
-                upvalues: [jolt.vm.value.JVal.fixnum(19i64), jolt.vm.value.JVal.fixnum(23i64)]
+                upvalues: .Two(jolt.vm.value.JVal.fixnum(19i64), jolt.vm.value.JVal.fixnum(23i64))
                 meta: jolt.vm.value.JVal.nil()
             })
             let cl1 = jolt.vm.heap.alloc_obj(mut vm1.heap, .Closure {
                 proto_id: pid_r1
-                upvalues: [jolt.vm.value.JVal.fixnum(19i64), jolt.vm.value.JVal.fixnum(23i64)]
+                upvalues: .Two(jolt.vm.value.JVal.fixnum(19i64), jolt.vm.value.JVal.fixnum(23i64))
                 meta: jolt.vm.value.JVal.nil()
             })
             let clw = jolt.vm.heap.alloc_obj(mut vm1.heap, .Closure {
                 proto_id: pid_w1
-                upvalues: [jolt.vm.value.JVal.fixnum(100i64), jolt.vm.value.JVal.fixnum(23i64)]
+                upvalues: .Two(jolt.vm.value.JVal.fixnum(100i64), jolt.vm.value.JVal.fixnum(23i64))
                 meta: jolt.vm.value.JVal.nil()
             })
 
@@ -3455,7 +3455,7 @@ priv fn run_phase5c_fast_slice_scenario(use_jit: bool) -> (i64, u64) needs { bbp
     let ptc_pid = jolt.vm.eval.register_proto(mut vm, move ptc_p).ok() ?? 0u32
     let ptc_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: ptc_pid
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     })
 
@@ -3587,7 +3587,7 @@ priv fn run_h01_quantum_case(quantum: u64) -> (i64, u64, u64) needs { bbp.host.s
     let callee_pid = jolt.vm.eval.register_proto(mut vm, build_straight_inc_callee("h01_callee", 38u64)).ok() ?? 0u32
     let callee_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: callee_pid
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     })
 
@@ -3679,7 +3679,7 @@ priv fn run_h02_hybrid_case(quantum: u64, gc_thresh: u64, gc_inhibit: u32, iters
     let callee_pid = jolt.vm.eval.register_proto(mut vm, build_straight_inc_callee("h02_callee", 8u64)).ok() ?? 0u32
     let callee_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: callee_pid
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     })
 
@@ -3784,7 +3784,7 @@ test "jolt_jit_reg4_h08_host_callback_proto_mutation_invalidates_fast_cache" {
             let callee_pu = callee_pid.to_u64()
             let callee_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
                 proto_id: callee_pid
-                upvalues: []
+                upvalues: .Empty
                 meta: jolt.vm.value.JVal.nil()
             })
 
@@ -3923,7 +3923,7 @@ test "jolt_jit_reg4_m09_cross_vm_backoff_isolation" {
 
             let cl2 = jolt.vm.heap.alloc_obj(mut vm2.heap, .Closure {
                 proto_id: pid2
-                upvalues: []
+                upvalues: .Empty
                 meta: jolt.vm.value.JVal.nil()
             })
             let caller2 = make_proto("m09_caller", 0u16, 6u16, [
@@ -4595,8 +4595,8 @@ test "jolt_jit_sparkplug_nested_calls_and_mutual_recursion" {
             ]
             let c_pid = jolt.vm.eval.register_proto(mut vm, make_proto("sp_c", 1u16, 4u16, c_code.clone(), [])).ok() ?? 0u32
             let _ = jolt.vm.eval.register_proto(mut vm0, make_proto("sp_c", 1u16, 4u16, c_code, [])).ok() ?? 0u32
-            let c_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: c_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
-            let c_fn0 = jolt.vm.heap.alloc_obj(mut vm0.heap, .Closure { proto_id: c_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let c_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: c_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+            let c_fn0 = jolt.vm.heap.alloc_obj(mut vm0.heap, .Closure { proto_id: c_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // B(x) = C(x) * 2
             let b_code: Vec<u32> = [
@@ -4609,8 +4609,8 @@ test "jolt_jit_sparkplug_nested_calls_and_mutual_recursion" {
             ]
             let b_pid = jolt.vm.eval.register_proto(mut vm, make_proto("sp_b", 1u16, 6u16, b_code.clone(), [c_fn])).ok() ?? 0u32
             let _ = jolt.vm.eval.register_proto(mut vm0, make_proto("sp_b", 1u16, 6u16, b_code, [c_fn0])).ok() ?? 0u32
-            let b_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: b_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
-            let b_fn0 = jolt.vm.heap.alloc_obj(mut vm0.heap, .Closure { proto_id: b_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let b_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: b_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+            let b_fn0 = jolt.vm.heap.alloc_obj(mut vm0.heap, .Closure { proto_id: b_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // A(n): loop i=0..n calling B(i) and summing
             let a_code: Vec<u32> = [
@@ -4679,8 +4679,8 @@ test "jolt_jit_sparkplug_nested_calls_and_mutual_recursion" {
             ]
             let ev_pid = jolt.vm.eval.register_proto(mut vm, make_proto("sp_even", 1u16, 6u16, ev_code, [])).ok() ?? 0u32
             let od_pid = jolt.vm.eval.register_proto(mut vm, make_proto("sp_odd", 1u16, 6u16, od_code, [])).ok() ?? 0u32
-            let ev_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: ev_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
-            let od_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: od_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let ev_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: ev_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+            let od_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: od_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             jolt.vm.var_ns.set_var_root(mut vm.env, ev_vid, ev_fn)
             jolt.vm.var_ns.set_var_root(mut vm.env, od_vid, od_fn)
             vm.protos[ev_pid.to_u64()].call_count = 5u64
@@ -4707,7 +4707,7 @@ test "jolt_jit_wave1_tier1_across_resumable_host_cont" {
             ], [])
             let inner_pid = jolt.vm.eval.register_proto(mut vm, move inner_p).ok() ?? 0u32
             let inner_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
-                proto_id: inner_pid, upvalues: [], meta: jolt.vm.value.JVal.nil()
+                proto_id: inner_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
             })
 
             // Outer fn calls h_repeat(inner_cl) then adds 100
@@ -4801,7 +4801,7 @@ test "jolt_jit_sparkplug_multi_arity_proto_table" {
                 jit_disabled: false
             }
             let mpid = jolt.vm.eval.register_proto(mut vm, move mp).ok() ?? 0u32
-            let mfn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: mpid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let mfn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: mpid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // Driver calls multi(10, 20) + multi(1, 2, 3) -> 36
             let d_code: Vec<u32> = [
@@ -4868,8 +4868,8 @@ test "jolt_jit_sparkplug_tail_call_alternating_max_regs" {
             ]
             let spid = jolt.vm.eval.register_proto(mut vm, make_proto("sp_tc_small", 2u16, 6u16, s_code, [])).ok() ?? 0u32
             let bpid = jolt.vm.eval.register_proto(mut vm, make_proto("sp_tc_big", 2u16, 24u16, b_code, [])).ok() ?? 0u32
-            let sfn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: spid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
-            let bfn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: bpid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let sfn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: spid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+            let bfn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: bpid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             jolt.vm.var_ns.set_var_root(mut vm.env, small_vid, sfn)
             jolt.vm.var_ns.set_var_root(mut vm.env, big_vid, bfn)
             vm.protos[spid.to_u64()].call_count = 5u64
@@ -4912,7 +4912,7 @@ test "jolt_jit_sparkplug_capacity_exhaustion_handoff" {
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
             ]
             let pid = jolt.vm.eval.register_proto(mut vm, make_proto("sp_deep", 1u16, 6u16, code, [])).ok() ?? 0u32
-            let fval = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let fval = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             jolt.vm.var_ns.set_var_root(mut vm.env, rvid, fval)
             vm.protos[pid.to_u64()].call_count = 5u64
             let (res, _steps, ncalls, _yields) = run_sparkplug_test_vm(mut vm, pid, [jolt.vm.value.JVal.fixnum(300i64)], 100_000u64, 1u64)
@@ -5048,7 +5048,7 @@ test "jolt_jit_sparkplug_step_budget_exact_parity" {
                     jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
                 ]
                 let ipid = jolt.vm.eval.register_proto(mut vm0, make_proto("sp_sb_inc", 1u16, 4u16, inc_code, [])).ok() ?? 0u32
-                let ifn = jolt.vm.heap.alloc_obj(mut vm0.heap, .Closure { proto_id: ipid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+                let ifn = jolt.vm.heap.alloc_obj(mut vm0.heap, .Closure { proto_id: ipid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
                 let d_code: Vec<u32> = [
                     jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16),
                     jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 0i16),
@@ -5081,7 +5081,7 @@ test "jolt_jit_sparkplug_step_budget_exact_parity" {
                     jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
                 ]
                 let ipid = jolt.vm.eval.register_proto(mut vm, make_proto("sp_sb_inc", 1u16, 4u16, inc_code, [])).ok() ?? 0u32
-                let ifn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: ipid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+                let ifn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: ipid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
                 let d_code: Vec<u32> = [
                     jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16),
                     jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 0i16),
@@ -5121,7 +5121,7 @@ test "jolt_jit_sparkplug_nested_call_cc" {
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
             ]
             let body_pid = jolt.vm.eval.register_proto(mut vm, make_proto("sp_cc_body", 1u16, 4u16, body_code, [])).ok() ?? 0u32
-            let body_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: body_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let body_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: body_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // inner(): call/cc oneshot body + 100
             let inner_code: Vec<u32> = [
@@ -5132,7 +5132,7 @@ test "jolt_jit_sparkplug_nested_call_cc" {
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
             ]
             let inner_pid = jolt.vm.eval.register_proto(mut vm, make_proto("sp_cc_inner", 0u16, 5u16, inner_code, [body_fn])).ok() ?? 0u32
-            let inner_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: inner_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let inner_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: inner_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // outer(): inner() + 1 -> 143
             let outer_code: Vec<u32> = [
@@ -5305,7 +5305,7 @@ test "jolt_jit_sparkplug_step3_set_upval_and_gc_objid_reuse" {
 
             let cl_val = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
                 proto_id: get_pid
-                upvalues: [jolt.vm.value.JVal.fixnum(11i64)]
+                upvalues: .One(jolt.vm.value.JVal.fixnum(11i64))
                 meta: jolt.vm.value.JVal.nil()
             })
             let cl_oid = cl_val.as_obj_id()
@@ -5337,7 +5337,7 @@ test "jolt_jit_sparkplug_step3_set_upval_and_gc_objid_reuse" {
             for _ in 0..16 {
                 let cand = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
                     proto_id: get_pid
-                    upvalues: [jolt.vm.value.JVal.fixnum(88i64)]
+                    upvalues: .One(jolt.vm.value.JVal.fixnum(88i64))
                     meta: jolt.vm.value.JVal.nil()
                 })
                 if cand.as_obj_id() == cl_oid {
@@ -5511,7 +5511,7 @@ test "jolt_jit_sparkplug_variadic_zero_rest_and_multi_rest" {
             let vpid = jolt.vm.eval.register_proto(mut vm, move vp).ok() ?? 0u32
             let vfn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
                 proto_id: vpid
-                upvalues: []
+                upvalues: .Empty
                 meta: jolt.vm.value.JVal.nil()
             })
 
@@ -5667,8 +5667,8 @@ test "jolt_jit_sparkplug_handlers_and_bindings_top_and_inline_reentry" {
             assert (r3.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 104i64
 
             // 4) Inline re-entry from an uncompiled Tier 0 outer proto (jit_disabled = true, base_frame_idx > 0).
-            let th_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: th_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
-            let b_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: b_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let th_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: th_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+            let b_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: b_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             let out_code: Vec<u32> = [
                 jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8),
@@ -5724,7 +5724,7 @@ test "jolt_jit_sparkplug_handlers_and_bindings_top_and_inline_reentry" {
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
             ], [calls])
             let vpid = jolt.vm.eval.register_proto(mut vm, move validator).ok() ?? 0u32
-            let reject = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: vpid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let reject = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: vpid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             jolt.vm.var_ns.set_var_validator(mut vm.env, dyn_vid, reject)
             let (r5, _, _, _) = run_sparkplug_test_vm(mut vm, b_pid, [], 10_000u64, 1u64)
             assert r5.is_err()
@@ -5930,13 +5930,13 @@ test "jolt_jit_sparkplug_step4_fast_leaf_ops_and_mut_cells" {
             let uv_pid = jolt.vm.eval.register_proto(mut vm, move uv_p).ok() ?? 0u32
             let uv_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
                 proto_id: uv_pid
-                upvalues: [
+                upvalues: .Many([
                     jolt.vm.value.JVal.fixnum(1i64),
                     jolt.vm.value.JVal.fixnum(2i64),
                     jolt.vm.value.JVal.fixnum(3i64),
                     jolt.vm.value.JVal.fixnum(4i64),
                     jolt.vm.value.JVal.fixnum(5i64)
-                ]
+                ])
                 meta: jolt.vm.value.JVal.nil()
             })
             assert run_sp3_cl(mut vm, mut engine, uv_pid, uv_cl, []).as_fixnum() == 15i64
@@ -5953,7 +5953,7 @@ test "jolt_jit_sparkplug_step4_fast_leaf_ops_and_mut_cells" {
             ]
             let add2_pid = jolt.vm.eval.register_proto(mut vm, make_proto("sp4_add2", 2u16, 4u16, add2_code, [])).ok() ?? 0u32
             vm.protos[add2_pid.to_u64()].call_count = 5u64
-            let add2_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: add2_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let add2_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: add2_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             let arg_list = jolt.vm.ops.list_from_slice(mut vm.heap, [jolt.vm.value.JVal.fixnum(7i64), jolt.vm.value.JVal.fixnum(8i64)])
 
             let div_int_code: Vec<u32> = [
@@ -6083,7 +6083,7 @@ test "jolt_jit_sparkplug_fibers_preemption_and_multishot_call_cc" {
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
             ]
             let cap_pid = jolt.vm.eval.register_proto(mut vm2, make_proto("sp_ms_cap", 1u16, 4u16, cap_code, [saved_k_cell])).ok() ?? 0u32
-            let cap_fn = jolt.vm.heap.alloc_obj(mut vm2.heap, .Closure { proto_id: cap_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let cap_fn = jolt.vm.heap.alloc_obj(mut vm2.heap, .Closure { proto_id: cap_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // inner(): (call/cc-multishot cap) + 1
             let in_code: Vec<u32> = [
@@ -6094,7 +6094,7 @@ test "jolt_jit_sparkplug_fibers_preemption_and_multishot_call_cc" {
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
             ]
             let in_pid = jolt.vm.eval.register_proto(mut vm2, make_proto("sp_ms_in", 0u16, 4u16, in_code, [cap_fn])).ok() ?? 0u32
-            let in_fn = jolt.vm.heap.alloc_obj(mut vm2.heap, .Closure { proto_id: in_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let in_fn = jolt.vm.heap.alloc_obj(mut vm2.heap, .Closure { proto_id: in_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // outer(): let r = inner(); total += r; count += 1;
             // if count == 1 -> k(10); if count == 2 -> k(20); else return total
@@ -6221,7 +6221,7 @@ test "jolt_jit_vector_sequence_values_and_branch_only_calls" {
             let callee = make_mock_seq_proto("seq", jolt.vm.value.JVal.fixnum(99))
             callee.code[8] = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SEQ, 0, 0, 0)
             let .Ok(sid) = jolt.vm.eval.register_proto(mut vm, move callee) else { assert false; return }
-            let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: sid, upvalues: [], meta: nil_v })
+            let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: sid, upvalues: .Empty, meta: nil_v })
             for expose in [true, false] {
                 let pb = jolt.rt.seq_transduce.ProtoBuilder.new("seq-predicate", "test", 4)
                 pb.add_arity(1, false)
@@ -6438,10 +6438,10 @@ test "jolt_jit_sparkplug_seq_intr_miss_and_host_preds" {
             let first_pid = jolt.vm.eval.register_proto(mut vm, make_mock_seq_proto("first", lazy_miss)).ok() ?? 0u32
             let rest_pid = jolt.vm.eval.register_proto(mut vm, make_mock_seq_proto("rest", lazy_miss)).ok() ?? 0u32
             let next_pid = jolt.vm.eval.register_proto(mut vm, make_mock_seq_proto("next", lazy_miss)).ok() ?? 0u32
-            let seq_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: seq_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
-            let first_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: first_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
-            let rest_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: rest_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
-            let next_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: next_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let seq_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: seq_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+            let first_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: first_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+            let rest_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: rest_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+            let next_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: next_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // Caller exercises seq/first/rest/next on List, Cons, Vector, nil, EmptyList, AND lazy_miss.
             let lst = jolt.vm.ops.list_from_slice(mut vm.heap, [jolt.vm.value.JVal.fixnum(10i64), jolt.vm.value.JVal.fixnum(20i64)])
@@ -6850,7 +6850,7 @@ test "jolt_jit_multimethod_exact_dispatch_refreshes_after_replace_and_remove" {
                 let mm = jolt.vm.value.JVal.obj_id(oid)
                 let k = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "multimethod")
                 let meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k, mm)])
-                let wrapper = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: vm.boot_proto_id, upvalues: [nil_v, mm], meta })
+                let wrapper = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: vm.boot_proto_id, upvalues: .Two(nil_v, mm), meta })
                 // Both resolver ABIs hit the same exact method. Replace that
                 // method and finally remove it so the host must resolve a miss.
                 let code: Vec<u32> = []
@@ -7747,7 +7747,7 @@ test "jolt_jit_wave2b_protocol_ic_tail_fusion_and_invalidation" {
             ]
             let m1_pid = jolt.vm.eval.register_proto(mut vm, make_proto("w2b_p_m1", 1u16, 3u16, m1_code, [])).ok() ?? 0u32
             vm.protos[m1_pid.to_u64()].call_count = 5u64
-            let m1_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: m1_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let m1_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: m1_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // impl2(x) -> 99
             let m2_code: Vec<u32> = [
@@ -7756,7 +7756,7 @@ test "jolt_jit_wave2b_protocol_ic_tail_fusion_and_invalidation" {
             ]
             let m2_pid = jolt.vm.eval.register_proto(mut vm, make_proto("w2b_p_m2", 1u16, 3u16, m2_code, [])).ok() ?? 0u32
             vm.protos[m2_pid.to_u64()].call_count = 5u64
-            let m2_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: m2_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let m2_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: m2_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, proto_id, ta, [m1_fn]).is_ok()
             let inst_a = jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
@@ -7776,7 +7776,7 @@ test "jolt_jit_wave2b_protocol_ic_tail_fusion_and_invalidation" {
             ]
             let wrap_pid = jolt.vm.eval.register_proto(mut vm, make_proto("w2b_p_wrap", 1u16, 4u16, wrap_code, [])).ok() ?? 0u32
             vm.protos[wrap_pid.to_u64()].call_count = 5u64
-            let wrap_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: wrap_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let wrap_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: wrap_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // Host fn that calls extend_protocol(ta -> m2_fn) mid-execution (bumping protocol_version!).
             let rext_hid = jolt.vm.eval.register_host_fn(mut vm, "test/re-extend")
@@ -7934,7 +7934,7 @@ test "jolt_jit_wave2b_inburst_call_cc_oneshot_and_multishot" {
             ]
             let esc_pid = jolt.vm.eval.register_proto(mut vm1, make_proto("w2b_os_esc", 1u16, 4u16, esc_code, [])).ok() ?? 0u32
             vm1.protos[esc_pid.to_u64()].call_count = 5u64
-            let esc_fn = jolt.vm.heap.alloc_obj(mut vm1.heap, .Closure { proto_id: esc_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let esc_fn = jolt.vm.heap.alloc_obj(mut vm1.heap, .Closure { proto_id: esc_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // norm_body(k): saves k into saved_tok, returns 10 normally (expires k in HLP_RETURN_SLOW!)
             let norm_code: Vec<u32> = [
@@ -7945,7 +7945,7 @@ test "jolt_jit_wave2b_inburst_call_cc_oneshot_and_multishot" {
             ]
             let norm_pid = jolt.vm.eval.register_proto(mut vm1, make_proto("w2b_os_norm", 1u16, 4u16, norm_code, [saved_tok])).ok() ?? 0u32
             vm1.protos[norm_pid.to_u64()].call_count = 5u64
-            let norm_fn = jolt.vm.heap.alloc_obj(mut vm1.heap, .Closure { proto_id: norm_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let norm_fn = jolt.vm.heap.alloc_obj(mut vm1.heap, .Closure { proto_id: norm_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // main1: a = call-cc(esc_fn) (42); b = call-cc(norm_fn) (10); return a + b (52)
             let m1_code: Vec<u32> = [
@@ -7998,7 +7998,7 @@ test "jolt_jit_wave2b_inburst_call_cc_oneshot_and_multishot" {
                 line_table: [], call_count: 5u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
             }
             let fbody_pid = jolt.vm.eval.register_proto(mut vm2, move fbody_p).ok() ?? 0u32
-            let fbody_fn = jolt.vm.heap.alloc_obj(mut vm2.heap, .Closure { proto_id: fbody_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let fbody_fn = jolt.vm.heap.alloc_obj(mut vm2.heap, .Closure { proto_id: fbody_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             let m2_code: Vec<u32> = [
                 jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_ONESHOT, 0u8, 1u8, 0u8),
@@ -8031,7 +8031,7 @@ test "jolt_jit_wave2b_inburst_call_cc_oneshot_and_multishot" {
             ]
             let cap3_pid = jolt.vm.eval.register_proto(mut vm3, make_proto("w2b_ms_cap3", 1u16, 4u16, cap3_code, [sk])).ok() ?? 0u32
             vm3.protos[cap3_pid.to_u64()].call_count = 5u64
-            let cap3_fn = jolt.vm.heap.alloc_obj(mut vm3.heap, .Closure { proto_id: cap3_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let cap3_fn = jolt.vm.heap.alloc_obj(mut vm3.heap, .Closure { proto_id: cap3_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // main3: x = call/cc-multishot(cap3); if jumped == 0 { jumped = 1; binding [*w2b-dyn* 999] (k 23) } else { return x + *w2b-dyn* }
             // Expected: 23 + 100 = 123 (binding of 999 must be unwound!).
@@ -8252,7 +8252,7 @@ test "jolt_jit_wave3c_inburst_hfn_call_cc" {
             ]
             let esc_pid = jolt.vm.eval.register_proto(mut vm1, make_proto("w3c_hfn_esc", 1u16, 4u16, esc_code, [])).ok() ?? 0u32
             vm1.protos[esc_pid.to_u64()].call_count = 5u64
-            let esc_fn = jolt.vm.heap.alloc_obj(mut vm1.heap, .Closure { proto_id: esc_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let esc_fn = jolt.vm.heap.alloc_obj(mut vm1.heap, .Closure { proto_id: esc_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             let hfn_os = jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_CALL_CC_ONESHOT)
 
             let main1_code: Vec<u32> = [
@@ -8303,7 +8303,7 @@ test "jolt_jit_wave3c_inburst_hfn_call_cc" {
             ]
             let cap_pid = jolt.vm.eval.register_proto(mut vm2, make_proto("w3c_hfn_ms_cap", 1u16, 4u16, cap_code, [saved_k])).ok() ?? 0u32
             vm2.protos[cap_pid.to_u64()].call_count = 5u64
-            let cap_fn = jolt.vm.heap.alloc_obj(mut vm2.heap, .Closure { proto_id: cap_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let cap_fn = jolt.vm.heap.alloc_obj(mut vm2.heap, .Closure { proto_id: cap_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // x = (HFN_CALL_CC_MULTISHOT cap_fn); c = count_cell++; if c < 3 -> (saved_k (+ x 5)) else return x
             // Runs: x=10 (c=0->1) -> k(15) (c=1->2) -> k(20) (c=2->3) -> k(25) (c=3) -> returns 25!
@@ -8438,12 +8438,12 @@ test "jolt_jit_wave3c_tier2_self_rec_fib_tak_and_fallbacks" {
             if !(probe.arch is .Arm64) && !(probe.arch is .X86_64) { return }
 
             let fib_pid = jolt.vm.eval.register_proto(mut vm, move fib_proto).ok() ?? 0u32
-            let fib_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fib_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let fib_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fib_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             jolt.vm.var_ns.set_var_root(mut vm.env, fib_vid, fib_fn)
             vm.protos[fib_pid.to_u64()].call_count = 5u64
 
             let tak_pid = jolt.vm.eval.register_proto(mut vm, move tak_proto).ok() ?? 0u32
-            let tak_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: tak_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let tak_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: tak_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             jolt.vm.var_ns.set_var_root(mut vm.env, tak_vid, tak_fn)
             vm.protos[tak_pid.to_u64()].call_count = 5u64
 
@@ -8485,7 +8485,7 @@ test "jolt_jit_wave3c_tier2_self_rec_fib_tak_and_fallbacks" {
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
             ]
             let big_pid = jolt.vm.eval.register_proto(mut vm, make_proto("w3c_big", 1u16, 6u16, big_code, [jolt.vm.value.JVal.fixnum(jolt.jit.host.FIXNUM_MAX)])).ok() ?? 0u32
-            let big_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: big_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let big_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: big_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             jolt.vm.var_ns.set_var_root(mut vm.env, big_vid, big_fn)
             vm.protos[big_pid.to_u64()].call_count = 5u64
             let (rbig, _, _, _) = run_sparkplug_test_vm(mut vm, big_pid, [jolt.vm.value.JVal.fixnum(5i64)], jolt.vm.fiber.DEFAULT_PREEMPT_TICKS, 1u64)
@@ -8508,7 +8508,7 @@ test "jolt_jit_wave3c_tier2_self_rec_fib_tak_and_fallbacks" {
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
             ]
             let sum_pid = jolt.vm.eval.register_proto(mut vm, make_proto("w3c_sum_deep", 1u16, 6u16, sum_code, [])).ok() ?? 0u32
-            let sum_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: sum_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let sum_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: sum_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             jolt.vm.var_ns.set_var_root(mut vm.env, sum_vid, sum_fn)
             vm.protos[sum_pid.to_u64()].call_count = 5u64
             let (rdeep, _, _, _) = run_sparkplug_test_vm(mut vm, sum_pid, [jolt.vm.value.JVal.fixnum(600i64)], jolt.vm.fiber.DEFAULT_PREEMPT_TICKS, 1u64)
@@ -8521,7 +8521,7 @@ test "jolt_jit_wave3c_tier2_self_rec_fib_tak_and_fallbacks" {
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
             ]
             let alt_pid = jolt.vm.eval.register_proto(mut vm, make_proto("w3c_fib_alt", 1u16, 3u16, alt_code, [])).ok() ?? 0u32
-            let alt_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: alt_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let alt_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: alt_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
             jolt.vm.var_ns.set_var_root(mut vm.env, fib_vid, alt_fn)
             let (rred, _, _, _) = run_sparkplug_test_vm(mut vm, fib_pid, [jolt.vm.value.JVal.fixnum(10i64)], jolt.vm.fiber.DEFAULT_PREEMPT_TICKS, 1u64)
             assert rred.is_ok()
@@ -8700,7 +8700,7 @@ test "jolt_jit_wave3c_direct_proto_ic_and_wrapper_bypass" {
             ]
             let m1_pid = jolt.vm.eval.register_proto(mut vm, make_proto("w3c_pm1", 1u16, 3u16, m1_code, [])).ok() ?? 0u32
             vm.protos[m1_pid.to_u64()].call_count = 5u64
-            let m1_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: m1_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let m1_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: m1_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             // impl2(x) -> 83
             let m2_code: Vec<u32> = [
@@ -8709,7 +8709,7 @@ test "jolt_jit_wave3c_direct_proto_ic_and_wrapper_bypass" {
             ]
             let m2_pid = jolt.vm.eval.register_proto(mut vm, make_proto("w3c_pm2", 1u16, 3u16, m2_code, [])).ok() ?? 0u32
             vm.protos[m2_pid.to_u64()].call_count = 5u64
-            let m2_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: m2_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let m2_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: m2_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, proto_id, ta, [m1_fn]).is_ok()
             let inst_a = jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
@@ -8769,7 +8769,7 @@ test "jolt_jit_wave3c_direct_proto_ic_and_wrapper_bypass" {
 
             let wrap_pid = jolt.vm.eval.register_proto(mut vm, move wrap_proto).ok() ?? 0u32
             vm.protos[wrap_pid.to_u64()].call_count = 5u64
-            let wrap_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: wrap_pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            let wrap_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: wrap_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
             let rext_hid = jolt.vm.eval.register_host_fn(mut vm, "test/w3c-rext")
             let mut_bi_hid = jolt.vm.eval.register_host_fn(mut vm, "test/w3c-mut-bi")
@@ -9486,7 +9486,7 @@ test "jolt_jit_sparkplug_deref_forwarder_uses_live_callee_and_exact_arity" {
                 proto.arities.push(jolt.vm.bytecode.FnArity { param_count: 2, is_variadic: false, entry_pc: 2, max_regs: 2 })
                 proto.call_count = 5
                 let fid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
-                let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: [], meta: nil_v })
+                let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: .Empty, meta: nil_v })
                 let caller = make_proto("call", 3, 5, [
                     jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 3, 0, 1),
                     jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 4, 0, 2),
@@ -9518,7 +9518,7 @@ test "jolt_jit_sparkplug_atom_allocator_forwards_with_exact_step_budget" {
                 ], [])
                 proto.call_count = 5
                 let fid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
-                let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+                let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
                 let caller = make_proto("call", 2, 4, [
                     jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2, 0, 1),
                     jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 3, 2, 0),
@@ -9546,7 +9546,7 @@ test "jolt_jit_sparkplug_name_count_projects_only_a_dead_temporary" {
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
     ]
     let .Ok(fid) = jolt.vm.eval.register_proto(mut vm, make_proto("count", 1, 3, code, [])) else { assert false; return }
-    let count = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+    let count = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
     let name = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_NAME)
     let key = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("ns"), "é文")
     let sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .Some("n"), "aλ")
@@ -9629,7 +9629,7 @@ test "jolt_jit_sparkplug_regex_projection_guards_calls_liveness_and_steps" {
                 ], [])
                 if mode == 1 { count_fn.code[3] = jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0, 99) }
                 let fid = jolt.vm.eval.register_proto(mut vm, count_fn).ok() ?? 0u32
-                let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: [], meta: nil_v })
+                let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: .Empty, meta: nil_v })
                 let split = mode == 8
                 let name = if mode == 2 { "test/other" } else if split { "clojure.string/split" } else { "clojure.core/re-seq" }
                 let host = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.register_host_fn(mut vm, name))
@@ -9827,8 +9827,8 @@ test "jolt_jit_closure_cells_preserve_escaping_captures_and_identity" {
                 let shared = jolt.vm.value.JVal.nil()
                 for f in [a, b] {
                     let .Closure { proto_id, upvalues, .. } = vm.heap.objs[f.as_obj_id().to_u64()].obj else { assert false; return }
-                    assert proto_id == child && upvalues.len() == 2 && upvalues[1] == jolt.vm.value.JVal.fixnum(37)
-                    if f == a { shared = upvalues[0] } else { assert shared == upvalues[0] }
+                    assert proto_id == child && upvalues.len() == 2 && upvalues.get(1) == jolt.vm.value.JVal.fixnum(37)
+                    if f == a { shared = upvalues.get(0) } else { assert shared == upvalues.get(0) }
                 }
                 assert jolt.vm.ops.vec_nth(vm.heap, shared, 0).ok() == .Some(jolt.vm.value.JVal.fixnum(37))
             }

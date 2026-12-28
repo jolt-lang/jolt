@@ -383,8 +383,8 @@ pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
             mark_value(mut gc, heap, v)
         }
         .Closure { upvalues, meta, .. } => {
-            for uv in upvalues {
-                mark_value(mut gc, heap, uv)
+            for i in 0..upvalues.len() {
+                mark_value(mut gc, heap, upvalues.get(i))
             }
             mark_value(mut gc, heap, meta)
         }
@@ -669,7 +669,7 @@ pub fn sweep_heap_with_dead(
                     clear_slot(mut heap, mut dead_out, i, old_gen, has_jvm_ids, collect_dead)
                     let can_recycle = if jval_pool_open {
                         match heap.objs[i].obj {
-                            .Closure { upvalues, .. } => !upvalues.is_empty() && upvalues.len() <= 16u64
+                            .Closure { upvalues: .Many(upvalues), .. } => !upvalues.is_empty() && upvalues.len() <= 16u64
                             _ => false
                         }
                     } else {
@@ -678,7 +678,7 @@ pub fn sweep_heap_with_dead(
                     if can_recycle {
                         let dead_obj = std.mem.replace(mut heap.objs[i].obj, .Free)
                         match move dead_obj {
-                            .Closure { upvalues, .. } => {
+                            .Closure { upvalues: .Many(upvalues), .. } => {
                                 upvalues.clear()
                                 heap.free_jval_vecs.push(move upvalues)
                                 jval_pool_open = heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS

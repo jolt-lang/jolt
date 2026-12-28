@@ -50,11 +50,11 @@ priv fn pending(
     if i >= heap.objs.len() || !heap.objs[i].alive { return .None }
     let .Closure { proto_id, upvalues, .. } = heap.objs[i].obj else { return .None }
     if upvalues.len() != 2 || expected != jolt.vm.value.JVal.fixnum(proto_id.to_i64()) { return .None }
-    .Some(Thunk { pid: proto_id, a: upvalues[0], b: upvalues[1] })
+    .Some(Thunk { pid: proto_id, a: upvalues.get(0), b: upvalues.get(1) })
 }
 
 priv fn delay(
-    mut heap: jolt.vm.heap.Heap, pid: u32, move args: Vec<jolt.vm.value.JVal>
+    mut heap: jolt.vm.heap.Heap, pid: u32, move args: jolt.vm.heap.Captures
 ) -> jolt.vm.value.JVal {
     let nil = jolt.vm.value.JVal.nil()
     let thunk = jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id: pid, upvalues: move args, meta: nil })
@@ -243,12 +243,12 @@ pub fn try_window(
         if src.cat != jolt.vm.value.NO_ID {
             let tail = residual(mut vm.heap, src.more)
             if src.left != LIMIT.to_u32() { tail = jolt.vm.ops.seq_of(mut vm.heap, tail) }
-            rest = delay(mut vm.heap, src.cat, [rest, tail])
+            rest = delay(mut vm.heap, src.cat, .Two(rest, tail))
             head = commit(mut vm.heap, cat_source, items[filled..count], rest)
         }
         if tk != jolt.vm.value.NO_ID {
             remain -= (count - filled).to_i64()
-            rest = delay(mut vm.heap, tk, [jolt.vm.value.JVal.fixnum(remain), rest])
+            rest = delay(mut vm.heap, tk, .Two(jolt.vm.value.JVal.fixnum(remain), rest))
             head = commit(mut vm.heap, coll, items[filled..count], rest)
         }
     }
@@ -256,7 +256,7 @@ pub fn try_window(
         let prefix = jolt.vm.ops.vec_from_slice(mut vm.heap, items[0..count])
         return jolt.vm.ops.vec_from_slice(mut vm.heap, [head, prefix, rest])
     }
-    let tail = delay(mut vm.heap, marker.as_fixnum().to_u32(), [n, n, rest])
+    let tail = delay(mut vm.heap, marker.as_fixnum().to_u32(), .Three(n, n, rest))
     let segment = jolt.vm.ops.list_from_slice(mut vm.heap, items[0..count])
     jolt.vm.heap.alloc_obj(mut vm.heap, .Cons { first: segment, more: tail, meta: miss })
 }

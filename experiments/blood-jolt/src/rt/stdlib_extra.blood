@@ -2819,7 +2819,7 @@ priv fn make_mm_closure(
     let meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k_jmm, jolt.vm.value.JVal.obj_id(mm_oid))])
     let cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: rt.mm_call_proto_id
-        upvalues: [jolt.vm.value.JVal.obj_id(mm_oid)]
+        upvalues: .One(jolt.vm.value.JVal.obj_id(mm_oid))
         meta
     })
     (mm_oid, cl)
@@ -4094,7 +4094,7 @@ priv fn dispatch_test(
                     pb_body.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 1u8)
                     let body_pid = pb_body.finish(mut vm)
                     let body_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
-                        proto_id: body_pid, upvalues: [mk_vec(mut vm.heap, vids)], meta: nil_v
+                        proto_id: body_pid, upvalues: .One(mk_vec(mut vm.heap, vids)), meta: nil_v
                     })
                     match dispatch_test(mut vm, mut rt, "join-fixtures", [mk_vec(mut vm.heap, once_fix)]) {
                         .Ok(joined) => {
@@ -4188,7 +4188,7 @@ priv fn dispatch_test(
         let outer_pid = pb_outer.finish(mut vm)
         return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
             proto_id: outer_pid
-            upvalues: [args[0], args[1]]
+            upvalues: .Two(args[0], args[1])
             meta: nil_v
         }))
     }
@@ -5629,7 +5629,7 @@ priv fn dispatch_core_protocols(
                 pb_ad.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
                 let ad_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
                     proto_id: pb_ad.finish(mut vm)
-                    upvalues: [args[1]]
+                    upvalues: .One(args[1])
                     meta: jolt.vm.value.JVal.nil()
                 })
                 return jolt.rt.core_natives.call_with_host(mut vm, mut rt, crm, [args[0], ad_cl, args[2]])
@@ -7005,7 +7005,7 @@ priv fn start_test_ns_resumable(
                 pb_body.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 1u8)
                 let body_pid = pb_body.finish(mut vm)
                 let body_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
-                    proto_id: body_pid, upvalues: [vids_vec], meta: nil_v
+                    proto_id: body_pid, upvalues: .One(vids_vec), meta: nil_v
                 })
                 match dispatch_test(mut vm, mut rt, "join-fixtures", [mk_vec(mut vm.heap, once_fix)]) {
                     .Ok(joined) => { body_callee = joined; body_arg = body_cl; has_body_arg = 1u64 }
@@ -7187,7 +7187,7 @@ pub fn dispatch_stdlib_resumable(
                     pb_ad.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
                     let ad_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
                         proto_id: pb_ad.finish(mut vm)
-                        upvalues: [args[1]]
+                        upvalues: .One(args[1])
                         meta: nil_v
                     })
                     return .Some(.TailCall { callee: crm, args: [args[0], ad_cl, args[2]] })

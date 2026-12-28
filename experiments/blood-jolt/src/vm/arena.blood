@@ -591,10 +591,12 @@ priv fn rewrite_detached_obj(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, 
             idx: sidx
         }
         .Reduced(v) => .Reduced(promote_visit_val(mut st, mut heap, v))
-        .Closure { proto_id, upvalues, meta } => .Closure {
-            proto_id
-            upvalues: rewrite_val_vec(mut st, mut heap, move upvalues)
-            meta: promote_visit_val(mut st, mut heap, meta)
+        .Closure { proto_id, upvalues, meta } => {
+            for i in 0..upvalues.len() {
+                let mapped = promote_visit_val(mut st, mut heap, upvalues.get(i))
+                upvalues.set(i, mapped)
+            }
+            .Closure { proto_id, upvalues: move upvalues, meta: promote_visit_val(mut st, mut heap, meta) }
         }
         .MutCell { val } => .MutCell { val: promote_visit_val(mut st, mut heap, val) }
         .BindingCell { val, owner_id } => .BindingCell {

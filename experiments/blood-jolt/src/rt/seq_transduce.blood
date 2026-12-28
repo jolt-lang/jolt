@@ -195,7 +195,7 @@ pub fn ProtoBuilder.finish(move pb: ProtoBuilder, mut vm: jolt.vm.eval.Vm) -> u3
 pub fn make_proto_closure(mut vm: jolt.vm.eval.Vm, proto_id: u32) -> jolt.vm.value.JVal {
     jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     })
 }
@@ -1698,10 +1698,10 @@ pub fn bounded_map_thunk(
         || vm.protos[step].name != "bounded-map" || vm.protos[step].ns_name != "__jolt.rt" { return thunk }
     if vm.heap.objs[t].obj is .Closure { proto_id, upvalues, .. }
         && proto_id.to_i64() == map_id.as_fixnum() && upvalues.len() == 2u64 {
-        let f = upvalues[0]
-        let coll = upvalues[1]
+        let f = upvalues.get(0)
+        let coll = upvalues.get(1)
         return jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
-            proto_id: step.to_u32(), upvalues: [f, coll], meta: jolt.vm.value.JVal.nil()
+            proto_id: step.to_u32(), upvalues: .Two(f, coll), meta: jolt.vm.value.JVal.nil()
         })
     }
     thunk

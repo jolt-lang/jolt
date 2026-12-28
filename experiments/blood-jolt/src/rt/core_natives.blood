@@ -5003,17 +5003,17 @@ priv fn get_mm_obj_id(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<
     match heap.objs[u].obj {
         .Multimethod(_) => .Some(v.as_obj_id())
         .Closure { upvalues, meta, .. } => {
-            if !upvalues.is_empty() && upvalues[0].is_obj() {
-                let u0 = upvalues[0].as_obj_id().to_u64()
+            if !upvalues.is_empty() && upvalues.get(0).is_obj() {
+                let u0 = upvalues.get(0).as_obj_id().to_u64()
                 if u0 < heap.objs.len() && heap.objs[u0].alive && (heap.objs[u0].obj is .Multimethod(_)) {
-                    return .Some(upvalues[0].as_obj_id())
+                    return .Some(upvalues.get(0).as_obj_id())
                 }
             }
-            if upvalues.len() >= 2 && upvalues[1].is_obj() && !meta.is_nil() {
-                let id = upvalues[1].as_obj_id()
+            if upvalues.len() >= 2 && upvalues.get(1).is_obj() && !meta.is_nil() {
+                let id = upvalues.get(1).as_obj_id()
                 let u1 = id.to_u64()
                 if u1 < heap.objs.len() && heap.objs[u1].alive && heap.objs[u1].obj is .Multimethod(_) {
-                    if jolt.vm.protocol.field(heap, meta, "multimethod").word == upvalues[1].word {
+                    if jolt.vm.protocol.field(heap, meta, "multimethod").word == upvalues.get(1).word {
                         return .Some(id)
                     }
                 }
@@ -10471,7 +10471,7 @@ priv fn dispatch_clojure_core(
         let mm_val = jolt.vm.value.JVal.obj_id(mm_oid)
         return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
             proto_id: rt.mm_call_proto_id
-            upvalues: [mm_val]
+            upvalues: .One(mm_val)
             meta: nil_v
         }))
     }
@@ -12565,7 +12565,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         let pm_meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k_jmm, jolt.vm.value.JVal.obj_id(pm_oid))])
         let pm_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
             proto_id: rt.mm_call_proto_id
-            upvalues: [jolt.vm.value.JVal.obj_id(pm_oid)]
+            upvalues: .One(jolt.vm.value.JVal.obj_id(pm_oid))
             meta: pm_meta
         })
         let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "print-method", pm_cl)
@@ -15909,7 +15909,7 @@ priv fn step_eval_form_resumable(
         .Ok(p) => p
         .Err(d) => return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
     }
-    let cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: [], meta: nil_v })
+    let cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: .Empty, meta: nil_v })
     .TailCall { callee: cl, args: [] }
 }
 

@@ -1447,7 +1447,7 @@ priv fn populate_upvals_buf(
             }
             let ptr = std.ffi.MutPtr.from_raw<u64>(upvals_buf.addr)
             for i in 0..need {
-                ptr.write_at(i, upvalues[i].word)
+                ptr.write_at(i, upvalues.get(i).word)
             }
             upvals_buf.addr
         }
@@ -2174,7 +2174,7 @@ priv fn fast_read_upval(vm: jolt.vm.eval.Vm, closure_val: jolt.vm.value.JVal, id
     match vm.heap.objs[cou].obj {
         .Closure { upvalues, .. } => {
             if idx < upvalues.len() {
-                .Some(upvalues[idx])
+                .Some(upvalues.get(idx))
             } else {
                 .None
             }
@@ -2404,12 +2404,12 @@ priv fn fast_make_closure(
     if up_specs_len == 0u64 {
         rs[dst_abs] = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
             proto_id: child_pid
-            upvalues: []
+            upvalues: .Empty
             meta: nil_v
         })
         return true
     }
-    let uvs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(up_specs_len)
+    let uvs = jolt.vm.heap.Captures.with_capacity(up_specs_len)
     let parent_cl = frames[fidx].closure_val
     for i in 0..up_specs_len {
         let spec = vm.protos[child_pu].upvalues[i]
@@ -5926,9 +5926,9 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
                 | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
                 | (u16_len << 16u64)
                 | (proto_id.to_u64() << 32u64)
-            if ulen >= 1u64 { w1 = upvalues[0].word }
-            if ulen >= 2u64 { w2 = upvalues[1].word }
-            if ulen >= 3u64 { w3 = upvalues[2].word }
+            if ulen >= 1u64 { w1 = upvalues.get(0).word }
+            if ulen >= 2u64 { w2 = upvalues.get(1).word }
+            if ulen >= 3u64 { w3 = upvalues.get(2).word }
             write_w = 3u8
         }
         .Vector { count, shift, root, tail_off, tail_len, meta: vmeta, .. } => {
@@ -9757,7 +9757,7 @@ priv fn fast_sparkplug_leaf_helper(
         if up_len == 0u64 {
             let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Closure {
                 proto_id: aux32
-                upvalues: []
+                upvalues: .Empty
                 meta: jolt.vm.value.JVal.nil()
             })
             engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
@@ -9772,7 +9772,7 @@ priv fn fast_sparkplug_leaf_helper(
         }
         let cur_closure = jolt.vm.value.JVal { word: engine.burst_frames[cur_fp_idx + NF_CLOSURE] }
         let cur_max_regs = (engine.burst_frames[cur_fp_idx + NF_REGS_META] >> 32u64) & 0xFFFFu64
-        let uvs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(up_len)
+        let uvs = jolt.vm.heap.Captures.with_capacity(up_len)
         for i in 0..up_len {
             let spec = vm.protos[child_pu].upvalues[i]
             if spec.is_local {
@@ -9785,7 +9785,7 @@ priv fn fast_sparkplug_leaf_helper(
                 if cou >= vm.heap.objs.len() || !vm.heap.objs[cou].alive { return 0u8 }
                 let pv_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[cou].obj {
                     .Closure { upvalues, .. } => {
-                        if spec.index.to_u64() < upvalues.len() { .Some(upvalues[spec.index.to_u64()]) } else { .None }
+                        if spec.index.to_u64() < upvalues.len() { .Some(upvalues.get(spec.index.to_u64())) } else { .None }
                     }
                     _ => .None
                 }
@@ -9793,9 +9793,9 @@ priv fn fast_sparkplug_leaf_helper(
                 uvs.push(pv)
             }
         }
-        let w1 = if up_len >= 1u64 { uvs[0].word } else { 0u64 }
-        let w2 = if up_len >= 2u64 { uvs[1].word } else { 0u64 }
-        let w3 = if up_len >= 3u64 { uvs[2].word } else { 0u64 }
+        let w1 = if up_len >= 1u64 { uvs.get(0).word } else { 0u64 }
+        let w2 = if up_len >= 2u64 { uvs.get(1).word } else { 0u64 }
+        let w3 = if up_len >= 3u64 { uvs.get(2).word } else { 0u64 }
         let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Closure {
             proto_id: aux32
             upvalues: move uvs
@@ -9926,7 +9926,7 @@ priv fn fast_sparkplug_leaf_helper(
             match vm.heap.objs[cou].obj {
                 .Closure { upvalues, .. } => {
                     if idx_u < upvalues.len() {
-                        engine.burst_regs[cur_local_base + op_a] = upvalues[idx_u].word
+                        engine.burst_regs[cur_local_base + op_a] = upvalues.get(idx_u).word
                         return 1u8
                     }
                     return 0u8
@@ -11445,7 +11445,7 @@ priv fn dispatch_sparkplug_helper(
             match vm.heap.objs[cou].obj {
                 .Closure { upvalues, .. } => {
                     if idx_u < upvalues.len() {
-                        engine.burst_regs[cur_local_base + op_a.to_u64()] = upvalues[idx_u].word
+                        engine.burst_regs[cur_local_base + op_a.to_u64()] = upvalues.get(idx_u).word
                         (.Completed, frame_count)
                     } else {
                         (.UnsupportedBeforeEffect, frame_count)
@@ -11460,7 +11460,7 @@ priv fn dispatch_sparkplug_helper(
                 return (.UnsupportedBeforeEffect, frame_count)
             }
             let up_len = vm.protos[child_pu].upvalues.len()
-            let uvs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(up_len)
+            let uvs = jolt.vm.heap.Captures.with_capacity(up_len)
             for i in 0..up_len {
                 let spec = vm.protos[child_pu].upvalues[i]
                 if spec.is_local {
@@ -11480,7 +11480,7 @@ priv fn dispatch_sparkplug_helper(
                     let pv_opt: Option<jolt.vm.value.JVal> = match vm.heap.objs[cou].obj {
                         .Closure { upvalues, .. } => {
                             if spec.index.to_u64() < upvalues.len() {
-                                .Some(upvalues[spec.index.to_u64()])
+                                .Some(upvalues.get(spec.index.to_u64()))
                             } else {
                                 .None
                             }

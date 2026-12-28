@@ -60,7 +60,7 @@ priv fn mk_proto(name: str, max_regs: u16, param_count: u16, move code: Vec<u32>
 priv fn mk_closure(mut vm: jolt.vm.eval.Vm, pid: u32) -> jolt.vm.value.JVal {
     jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: pid
-        upvalues: []
+        upvalues: .Empty
         meta: jolt.vm.value.JVal.nil()
     })
 }
@@ -3617,7 +3617,7 @@ test "jolt_vm_variadic_pure_builtins_and_gc_sweep_pool" {
     for i in 0..17000u64 {
         let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
             proto_id: 0u32
-            upvalues: [w2_fx(i.to_i64())]
+            upvalues: .Many([w2_fx(i.to_i64()), w2_fx(1), w2_fx(2), w2_fx(3)])
             meta: jolt.vm.value.JVal.nil()
         })
     }

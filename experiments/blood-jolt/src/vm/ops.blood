@@ -10198,8 +10198,7 @@ pub fn coll_with_meta(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, meta: 
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq { chunk_vec, offset, len, more, meta }))
         }
         .Closure { proto_id, upvalues, .. } => {
-            let cu: Vec<jolt.vm.value.JVal> = []
-            Vec.append_copy(mut cu, upvalues)
+            let cu = upvalues.clone()
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id, upvalues: move cu, meta }))
         }
         .RecordInstance { type_id, fields, ext_map, .. } => {

@@ -56,7 +56,7 @@ priv fn steps(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Plan> {
             let idx = jolt.vm.bytecode.dec_bx(get)
             if get != jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0, idx)
                 || idx.to_u64() >= upvalues.len() { return .None }
-            let .Some(step) = projection(upvalues[idx.to_u64()]) else { return .None }
+            let .Some(step) = projection(upvalues.get(idx.to_u64())) else { return .None }
             out.steps[out.len] = step
             out.len += 1
             pc += 3

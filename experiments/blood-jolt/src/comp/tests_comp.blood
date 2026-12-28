@@ -309,7 +309,7 @@ priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
         call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
     }
     let cid_cnt = jolt.vm.eval.register_proto(mut vm, move p_count).ok() ?? 0u32
-    def_core_val(mut vm, "count", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: cid_cnt, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+    def_core_val(mut vm, "count", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: cid_cnt, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() }))
 
     let p_first = jolt.vm.bytecode.FnProto {
         id: 0, name: "first", ns_name: "clojure.core"
@@ -322,7 +322,7 @@ priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
         consts: [], upvalues: [], switches: [], handlers: [], line_table: []
         call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
     }
-    def_core_val(mut vm, "first", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_first).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+    def_core_val(mut vm, "first", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_first).ok() ?? 0u32, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() }))
 
     let p_next = jolt.vm.bytecode.FnProto {
         id: 0, name: "next", ns_name: "clojure.core"
@@ -335,7 +335,7 @@ priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
         consts: [], upvalues: [], switches: [], handlers: [], line_table: []
         call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
     }
-    def_core_val(mut vm, "next", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_next).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+    def_core_val(mut vm, "next", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_next).ok() ?? 0u32, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() }))
 
     let p_rest = jolt.vm.bytecode.FnProto {
         id: 0, name: "rest", ns_name: "clojure.core"
@@ -348,7 +348,7 @@ priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
         consts: [], upvalues: [], switches: [], handlers: [], line_table: []
         call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
     }
-    def_core_val(mut vm, "rest", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_rest).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+    def_core_val(mut vm, "rest", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_rest).ok() ?? 0u32, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() }))
 
     let p_seq = jolt.vm.bytecode.FnProto {
         id: 0, name: "seq", ns_name: "clojure.core"
@@ -361,7 +361,7 @@ priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
         consts: [], upvalues: [], switches: [], handlers: [], line_table: []
         call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
     }
-    def_core_val(mut vm, "seq", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_seq).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+    def_core_val(mut vm, "seq", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_seq).ok() ?? 0u32, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() }))
 
     let p_inc = jolt.vm.bytecode.FnProto {
         id: 0, name: "inc", ns_name: "clojure.core"
@@ -374,7 +374,7 @@ priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
         consts: [], upvalues: [], switches: [], handlers: [], line_table: []
         call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
     }
-    def_core_val(mut vm, "inc", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_inc).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+    def_core_val(mut vm, "inc", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_inc).ok() ?? 0u32, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() }))
 
     let p_dec = jolt.vm.bytecode.FnProto {
         id: 0, name: "dec", ns_name: "clojure.core"
@@ -387,7 +387,7 @@ priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
         consts: [], upvalues: [], switches: [], handlers: [], line_table: []
         call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
     }
-    def_core_val(mut vm, "dec", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_dec).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+    def_core_val(mut vm, "dec", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_dec).ok() ?? 0u32, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() }))
 
     let p_conj = jolt.vm.bytecode.FnProto {
         id: 0, name: "conj", ns_name: "clojure.core"
@@ -400,7 +400,7 @@ priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
         consts: [], upvalues: [], switches: [], handlers: [], line_table: []
         call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
     }
-    def_core_val(mut vm, "conj", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_conj).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+    def_core_val(mut vm, "conj", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_conj).ok() ?? 0u32, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() }))
 
     let p_get = jolt.vm.bytecode.FnProto {
         id: 0, name: "get", ns_name: "clojure.core"
@@ -418,7 +418,7 @@ priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
         consts: [], upvalues: [], switches: [], handlers: [], line_table: []
         call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: false
     }
-    def_core_val(mut vm, "get", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_get).ok() ?? 0u32, upvalues: [], meta: jolt.vm.value.JVal.nil() }))
+    def_core_val(mut vm, "get", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: jolt.vm.eval.register_proto(mut vm, move p_get).ok() ?? 0u32, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() }))
 
     let assoc_vm_proto = jolt.vm.bytecode.FnProto {
         id: 0, name: "assoc-coll", ns_name: "clojure.core"
@@ -433,7 +433,7 @@ priv fn make_vm_bootstrapped() -> jolt.vm.eval.Vm {
     }
     def_core_val(mut vm, "assoc-coll", jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: jolt.vm.eval.register_proto(mut vm, move assoc_vm_proto).ok() ?? 0u32
-        upvalues: [], meta: jolt.vm.value.JVal.nil()
+        upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
     }))
 
     // Bootstrap remaining core functions in pure Clojure!

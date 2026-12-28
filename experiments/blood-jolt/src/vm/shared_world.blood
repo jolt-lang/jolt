@@ -996,7 +996,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
         .Reduced(iv) => .Reduced(export_jval(mut heap, w, iv, ref_type_id))
         .Closure { proto_id, upvalues, meta } => {
             let uvs_copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(upvalues.len())
-            Vec.append_copy(mut uvs_copy, upvalues)
+            for i in 0..upvalues.len() { uvs_copy.push(upvalues.get(i)) }
             .Closure {
                 proto_id: translated(heap.code_ids.protos, proto_id, true)
                 upvalues: export_val_vec(mut heap, w, uvs_copy, ref_type_id)
@@ -1736,7 +1736,7 @@ pub fn import_shared_val(mut heap: jolt.vm.heap.Heap, w: SharedWorld, sv: Shared
                 })
                 .Reduced(iv) => .Some(.Reduced(import_shared_val(mut heap, w, iv, ref_type_id)))
                 .Closure { proto_id, upvalues, meta } => {
-                    let uvs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(upvalues.len())
+                    let uvs = jolt.vm.heap.Captures.with_capacity(upvalues.len())
                     for uv in upvalues { uvs.push(import_shared_val(mut heap, w, uv, ref_type_id)) }
                     .Some(.Closure {
                         proto_id: translated(heap.code_ids.protos, proto_id, false)
@@ -2221,7 +2221,7 @@ pub fn shared_gc_reclaim_completed(w: SharedWorld) -> u64 {
 priv fn shared_lazy_thunk(mut heap: jolt.vm.heap.Heap, oid: u32) -> jolt.vm.value.JVal {
     jolt.vm.heap.alloc_obj(mut heap, .Closure {
         proto_id: jolt.vm.eval.SHARED_THUNK_PROTO_ID
-        upvalues: [jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_MC_FORCE), jolt.vm.value.JVal.obj_id(oid)]
+        upvalues: .Two(jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_MC_FORCE), jolt.vm.value.JVal.obj_id(oid))
         meta: jolt.vm.value.JVal.nil()
     })
 }

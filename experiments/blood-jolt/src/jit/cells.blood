@@ -91,7 +91,7 @@ priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64) -> u3
     if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CLOSURE {
         let n = (header >> 16).to_u16()
         assert n <= 2
-        let upvalues: Vec<jolt.vm.value.JVal> = if n == 0 { [] } else if n == 1 { [a] } else { [a, b] }
+        let upvalues: jolt.vm.heap.Captures = if n == 0 { .Empty } else if n == 1 { .One(a) } else { .Two(a, b) }
         return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Closure {
             proto_id: (header >> 32).to_u32(), upvalues: move upvalues, meta: jolt.vm.value.JVal.nil()
         })

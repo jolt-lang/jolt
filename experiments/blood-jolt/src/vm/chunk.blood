@@ -163,7 +163,7 @@ pub fn try_chunk(
     let tail = if rest.is_nil() || rest == vm.heap.empty_list_val { nil_v } else {
         let thunk = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
             proto_id: pid.to_u32()
-            upvalues: [f, rest]
+            upvalues: .Two(f, rest)
             meta: nil_v
         })
         jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq {

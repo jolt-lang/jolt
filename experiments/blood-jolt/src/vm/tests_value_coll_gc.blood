@@ -1351,6 +1351,38 @@ test "jolt_vm_qw3_rrb_vec_catvec_and_queue_gc" {
     assert st_end.live_vec_nodes == 0u64
 }
 
+test "jolt_vm_closure_capture_layout_promotion_and_collection" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil = jolt.vm.value.JVal.nil()
+    for n in 0..7u64 {
+        jolt.vm.arena.arena_enter(mut heap, 1)
+        let _ = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: nil })
+        let env = jolt.vm.heap.Captures.with_capacity(n)
+        for i in 0..n {
+            env.push(nil)
+            let child = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: jolt.vm.value.JVal.fixnum(i.to_i64()) })
+            env.set(i, child)
+        }
+        assert env.len() == n
+        assert (env is .Many(_)) == (n > 3)
+        let f = jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id: 0, upvalues: move env, meta: nil })
+        let (live, summary) = jolt.vm.arena.arena_exit_promote(mut heap, f)
+        assert !summary.committed && summary.promoted_objs == n + 1
+        let copy = jolt.vm.ops.coll_with_meta(mut heap, live, heap.empty_map_val).ok() ?? nil
+        assert copy.is_obj() && copy != live
+        let _ = jolt.vm.gc.collect_with_roots(mut heap, [copy])
+        assert heap.objs[copy.as_obj_id().to_u64()].obj is .Closure { .. }
+        if heap.objs[copy.as_obj_id().to_u64()].obj is .Closure { upvalues, .. } {
+            assert upvalues.len() == n
+            for i in 0..n {
+                let child = upvalues.get(i).as_obj_id().to_u64()
+                assert heap.objs[child].alive
+                assert heap.objs[child].obj is .MutCell { val } && val == jolt.vm.value.JVal.fixnum(i.to_i64())
+            }
+        }
+    }
+}
+
 test "jolt_vm_heap_slot_64b_and_new_variant_layouts" {
     assert std.mem.size_of<jolt.vm.heap.HeapSlot>() == 64u64
     // B+tree slots hold metadata and a word offset. Entries live in the packed slab.
@@ -1576,7 +1608,7 @@ test "jolt_vm_val_multi_edit_and_gc_buffer_recycling" {
 
     // 7. GC buffer recycling (Closures) + flat slab reclamation (jval_slab, pair_slab, hamt_entry_slab)
     let dead_str = jolt.vm.heap.alloc_string(mut heap, "must-be-reclaimed")
-    let _dead_cl = jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id: 0u32, upvalues: [dead_str, v1], meta: nil_v })
+    let _dead_cl = jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id: 0u32, upvalues: .Many([dead_str, v1, v2, v3]), meta: nil_v })
     let _dead_am = jolt.vm.ops.map_from_pairs(mut heap, [(ka, dead_str), (kb, v2)])
     assert heap.hamt_entry_slab.len() > 0u64
     assert heap.jval_slab.len() > 0u64
@@ -2197,9 +2229,12 @@ test "jolt_vm_packed_hamt_slab_and_buf_slabs_compaction" {
     assert jolt.vm.ops.map_get(heap, live_am, kw_v, nf) == jolt.vm.value.JVal.fixnum(888)
 
     // 4. Closure upvalues buffer recycling & zero-copy Vector-backed ChunkedSeq in sweep_heap_with_dead.
+    // Only a spilled environment has a buffer to recycle.
+    let x = jolt.vm.value.JVal.fixnum(1)
+    let _inline = jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id: 0, upvalues: .Two(x, x), meta: jolt.vm.value.JVal.nil() })
     let _dead_cl = jolt.vm.heap.alloc_obj(mut heap, .Closure {
         proto_id: 0u32
-        upvalues: [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)]
+        upvalues: .Many([x, x, x, x])
         meta: jolt.vm.value.JVal.nil()
     })
     let cs_vec = jolt.vm.ops.vec_from_slice(mut heap, [jolt.vm.value.JVal.fixnum(10), jolt.vm.value.JVal.fixnum(20)])

@@ -5490,7 +5490,7 @@ priv fn compile_defprotocol(
         let m_vid = jolt.vm.var_ns.intern_var(mut vm.env, cs.exp.current_ns, mn)
         let m_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
             proto_id: clean_pid
-            upvalues: []
+            upvalues: .Empty
             meta: jolt.vm.value.JVal.nil()
         })
         jolt.vm.var_ns.set_var_root(mut vm.env, m_vid, m_cl)
@@ -5744,7 +5744,7 @@ priv fn compile_defrecord_or_deftype(
     let ctor_pid = jolt.vm.eval.register_proto(mut vm, move ctor_proto).ok() ?? vm.boot_proto_id
     let ctor_vid = jolt.vm.var_ns.intern_var(mut vm.env, cs.exp.current_ns, "->$tname")
     jolt.vm.var_ns.set_var_root(mut vm.env, ctor_vid, jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
-        proto_id: ctor_pid, upvalues: [], meta: jolt.vm.value.JVal.nil()
+        proto_id: ctor_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
     }))
 
     // Register map->Record constructor closure for defrecord.
@@ -5765,7 +5765,7 @@ priv fn compile_defrecord_or_deftype(
         let m2r_pid = jolt.vm.eval.register_proto(mut vm, move m2r_proto).ok() ?? vm.boot_proto_id
         let m2r_vid = jolt.vm.var_ns.intern_var(mut vm.env, cs.exp.current_ns, "map->$tname")
         jolt.vm.var_ns.set_var_root(mut vm.env, m2r_vid, jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
-            proto_id: m2r_pid, upvalues: [], meta: jolt.vm.value.JVal.nil()
+            proto_id: m2r_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
         }))
     }
 
@@ -5900,7 +5900,7 @@ priv fn compile_reify(
             }
             let tpid = jolt.vm.eval.register_proto(mut vm, move tp).ok() ?? vm.boot_proto_id
             let tcl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
-                proto_id: tpid, upvalues: [], meta: jolt.vm.value.JVal.nil()
+                proto_id: tpid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
             })
             trampolines.push((jolt.vm.heap.alloc_string(mut vm.heap, mn), tcl))
         }
@@ -6130,7 +6130,7 @@ priv fn compile_proxy(
             }
             let tpid = jolt.vm.eval.register_proto(mut vm, move tp).ok() ?? vm.boot_proto_id
             let tcl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
-                proto_id: tpid, upvalues: [], meta: jolt.vm.value.JVal.nil()
+                proto_id: tpid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
             })
             synth_names.push(mn.clone())
             synth_tramps.push(tcl)

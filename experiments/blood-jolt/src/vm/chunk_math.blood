@@ -290,7 +290,7 @@ priv fn prepare_expr(
             }
             jolt.vm.bytecode.OP_GET_UPVAL => {
                 if bx >= upvalues.len() { return false }
-                upvalues[bx]
+                upvalues.get(bx)
             }
             jolt.vm.bytecode.OP_GET_VAR | jolt.vm.bytecode.OP_GET_VAR_IC => {
                 // Re-read the root for every batch. Only a single fiber and a

@@ -299,11 +299,17 @@ priv fn read_u32_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<u32>, str>
 }
 
 @overflow(wrap)
-priv fn read_jval_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<jolt.vm.value.JVal>, str> {
+priv fn read_jval_count(data: [u8], mut at: u64, ctx: str) -> Result<u64, str> {
     let n = read_u32(data, mut at, ctx)?.to_u64()
     if n > (data.len() - at) / 8 {
         return .Err("truncated JVal vec ($n items) in $ctx")
     }
+    .Ok(n)
+}
+
+@overflow(wrap)
+priv fn read_jval_vec(data: [u8], mut at: u64, ctx: str) -> Result<Vec<jolt.vm.value.JVal>, str> {
+    let n = read_jval_count(data, mut at, ctx)?
     let byte_len = n * 8
     let s = data[at..(at + byte_len)]
     let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
@@ -654,7 +660,7 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
                 scan_jval_for_freeze(v, id_to_name, mut used)?
             }
             .Closure { upvalues, meta, .. } => {
-                scan_jval_slice_for_freeze(upvalues, id_to_name, mut used)?
+                for i in 0..upvalues.len() { scan_jval_for_freeze(upvalues.get(i), id_to_name, mut used)? }
                 scan_jval_for_freeze(meta, id_to_name, mut used)?
             }
             .MutCell { val } => {
@@ -1232,7 +1238,8 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 out.push_byte(OBJ_CLOSURE)
                 out.push_u32_le(slot.gen)
                 out.push_u32_le(proto_id)
-                push_jval_slice(mut out, upvalues)
+                out.push_u32_le(upvalues.len().to_u32())
+                for i in 0..upvalues.len() { out.push_u64_le(upvalues.get(i).word) }
                 push_jval(mut out, meta)
             }
             .MutCell { val } => {
@@ -2420,7 +2427,12 @@ priv fn decode_one_heap_obj(
         }
         OBJ_CLOSURE => {
             let proto_id = read_u32(sec, mut at, "Closure.proto_id")?
-            let upvalues = read_jval_vec(sec, mut at, "Closure.upvalues")?
+            let n = read_jval_count(sec, mut at, "Closure.upvalues")?
+            let upvalues = jolt.vm.heap.Captures.with_capacity(n)
+            for _ in 0..n {
+                upvalues.push(jolt.vm.value.JVal { word: le_u64(sec, at) })
+                at += 8
+            }
             let meta = read_jval(sec, mut at, "Closure.meta")?
             .Ok(.Closure { proto_id, upvalues: move upvalues, meta })
         }
@@ -3581,7 +3593,10 @@ priv fn remap_one_heap_obj(
             if proto_id.to_u64() >= bounds.proto_len {
                 return .Err("Closure[$slot_idx] proto_id $proto_id out of bounds (${bounds.proto_len})")
             }
-            remap_jval_vec_fast(mut upvalues, str_entries, obj_alive, bounds, host_remap, "Closure.upvalues")?
+            for i in 0..upvalues.len() {
+                let val = validate_and_remap_val_fast(upvalues.get(i), str_entries, obj_alive, bounds, host_remap, "Closure.upvalues")?
+                upvalues.set(i, val)
+            }
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Closure.meta")?
             .Ok(.Closure { proto_id, upvalues: move upvalues, meta: rm })
         }

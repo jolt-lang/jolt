@@ -266,7 +266,7 @@ test "jolt_vm_image_full_round_trip_populated_vm" {
     }
     let closure_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: sw_pid
-        upvalues: [jolt.vm.value.JVal.fixnum(7)]
+        upvalues: .One(jolt.vm.value.JVal.fixnum(7))
         meta: nil_v
     })
 
@@ -587,7 +587,7 @@ test "jolt_vm_image_shuffled_host_fn_remapping" {
     let .Ok(pid) = jolt.vm.eval.register_proto(mut vm, move proto) else { assert false; return }
 
     // 5) Closure upvalues, Atom, Protocol impls, RecordInstance
-    let cl_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: [ha, hb, hc], meta: nil_v })
+    let cl_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: .Three(ha, hb, hc), meta: nil_v })
     let at_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: hc, meta: ha, validator: hb, watches: nil_v })
     let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "RecH", true, ["f"], [false])
     let rec_v = jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance { type_id: tid, fields: [hb], ext_map: nil_v, meta: hc })
@@ -662,9 +662,9 @@ test "jolt_vm_image_shuffled_host_fn_remapping" {
     let .Ok(t_rec) = jolt.vm.ops.vec_nth(tv.heap, t_holders, 2u32) else { assert false; return }
 
     if tv.heap.objs[t_cl.as_obj_id().to_u64()].obj is .Closure { upvalues, .. } {
-        assert upvalues[0] == na
-        assert upvalues[1] == nb
-        assert upvalues[2] == nc
+        assert upvalues.get(0) == na
+        assert upvalues.get(1) == nb
+        assert upvalues.get(2) == nc
     } else {
         assert false
     }
@@ -936,7 +936,7 @@ test "jolt_vm_image_decode_speed_sanity" {
             assert false
             return
         }
-        let cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+        let cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
         let cv = jolt.vm.var_ns.intern_var(mut vm.env, "bench.ns0", "fn-var-$p_i")
         jolt.vm.var_ns.set_var_root(mut vm.env, cv, cl)
     }

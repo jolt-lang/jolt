@@ -972,7 +972,7 @@ priv fn make_scheme_closure(
     })
     jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: rt.scheme_lambda_proto_id
-        upvalues: [jolt.vm.value.JVal.fixnum(cid.to_i64())]
+        upvalues: .One(jolt.vm.value.JVal.fixnum(cid.to_i64()))
         meta: jolt.vm.value.JVal.nil()
     })
 }
