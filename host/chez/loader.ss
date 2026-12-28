@@ -2475,11 +2475,12 @@
 
 ;; Check the length on the same open file we load, even if another process
 ;; replaces the path. A short file never runs, leaving the completion marker
-;; unset so the usual recovery path recompiles it once.
+;; unset so the usual recovery path recompiles it once. A form that parks comes
+;; back to read the next one, so a park must not close the port.
 (define (aot-load-compiled file so)
   (let ((in (open-file-input-port so)))
     (dynamic-wind
-      (lambda () #f)
+      jolt-finally-in
       (lambda ()
         (unless (equal? (get-bytevector-n in 4) #vu8(74 79 76 84))
           (error 'jolt "invalid namespace cache header" so))
