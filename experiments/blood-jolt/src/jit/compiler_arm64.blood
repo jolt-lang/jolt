@@ -1594,7 +1594,24 @@ priv fn emit_sp_take_successor(mut a: jolt.jit.arm64_asm.AsmBuf, hit_lbl: u64, m
     let _ = a.b_label(hit_lbl)
 }
 
-/// Pinned leaf stub: `X9 = skind (0=seq, 1=first, 2=rest, 3=next)`, `X3 = src`.
+// The caller may substitute a nil/truthy result only when the next
+// instruction branches on this register and neither successor reads it.
+// No child protos are available here, so closure creation is conservative.
+priv fn sp_seq_presence_only(plan: jolt.jit.plan.JitPlan, i: u64, dst: u16) -> bool {
+    if dst >= 64u16 || i + 2u64 >= plan.insns.len() { return false }
+    let (condition, target) = match plan.insns[i + 1u64].op {
+        .JumpIfNil { cond, target_pc, .. } | .JumpIfNotNil { cond, target_pc, .. }
+        | .JumpIfFalsy { cond, target_pc, .. } | .JumpIfTruthy { cond, target_pc, .. } => (cond, target_pc)
+        _ => return false
+    }
+    if condition != dst { return false }
+    let live = jolt.jit.live.at(plan, [], target) | jolt.jit.live.at(plan, [], plan.insns[i + 2u64].pc)
+    (live & (1u64 << dst.to_u64())) == 0u64
+}
+
+const SP_SEQ_PRESENCE: u16 = 4
+
+/// Pinned leaf stub: `X9 = skind (0=seq, 1=first, 2=rest, 3=next, 4=presence)`, `X3 = src`.
 /// Returns `X0 = 1, X4 = result` on hit; `X0 = 0` on miss.
 /// Preserves `X1, X2, X11, X12, X19..X26, X18, SP`.
 @overflow(wrap)
@@ -1648,10 +1665,10 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_label(hit_nil)
 
     a.bind_label(not_empty_list)
-    a.cmp_imm(jolt.jit.arm64_asm.X9, 0u16)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, is_first)
+    a.ubfx(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X9, 0, 2)
+    let _ = a.cbnz_label(jolt.jit.arm64_asm.X10, is_first)
 
-    // skind == 0 (seq)
+    // skind == 0 (seq) or SP_SEQ_PRESENCE
     let seq_ret_self = a.new_label()
     let seq_chk_cnt = a.new_label()
     let seq_chk_empty_only = a.new_label()
@@ -1667,9 +1684,9 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_cnt)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECTOR.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_cnt)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_empty_only)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_SUBVEC.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_cnt)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_empty_only)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_RANGE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_range)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_ARRAY_MAP.to_u16())
@@ -1695,6 +1712,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.bind_label(seq_chk_empty_only)
     a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X15, hit_nil)
+    // Nonempty vectors and maps need a real seq if the result escapes.
+    let _ = a.cbnz_label(jolt.jit.arm64_asm.X9, seq_ret_self)
     let _ = a.b_label(miss_lbl)
 
     // skind == 1 (first)
@@ -1843,10 +1862,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_tail_cnt)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_tail_cnt)
-    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECTOR.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_tail_cnt)
-    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_SUBVEC.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_tail_cnt)
+    // A vector tail must become a VecSeq before next can expose it.
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_RANGE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_tail_range)
     let _ = a.b_label(miss_lbl)
@@ -3316,7 +3332,7 @@ priv fn t2_arm64_ldp_x_off(mut a: jolt.jit.arm64_asm.AsmBuf, rt1: u8, rt2: u8, b
 pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     // RAS-safe stub entered via `BR X16` (NOT `BLR`).
     // Inputs: X1=callee, X2=argc, X3=arg_base, X8=ret_reg|(max_u<<16)|(next_pc<<32),
-    //         X5=resume_lbl, X6=exit_len, X7=slow_lbl.
+    //         X5=resume_lbl, X6=exit_len, X7=slow_lbl, X17=seq mode for unary calls.
     // Preserved across BLR to seq_intr/host1/host2 leaf stubs: X5, X6, X7, X8.
     let miss_lbl = a.new_label()
     let not_obj_lbl = a.new_label()
@@ -3383,6 +3399,9 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.sub_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9, 1u16)
     a.cmp_imm(jolt.jit.arm64_asm.X9, 3u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HI, check_pw)
+    // Apply the caller's presence hint only to the trusted seq intrinsic.
+    a.cmp_imm(jolt.jit.arm64_asm.X9, 0u16)
+    a.csel_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.COND_EQ)
     a.lsl_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X4, 32)
     a.orr_reg(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X3)
     a.ldr_x_reg_scaled(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X3)
@@ -5554,6 +5573,10 @@ pub fn compile_sparkplug_arm64_with_hosts(
                 emit_load_reg(mut a, jolt.jit.arm64_asm.X1, fn_reg, jolt.jit.arm64_asm.X15)
                 a.mov_imm64(jolt.jit.arm64_asm.X2, argc.to_u64())
                 a.mov_imm64(jolt.jit.arm64_asm.X3, fn_reg.to_u64() + 1u64)
+                if argc == 1u16 {
+                    let mode = if sp_seq_presence_only(plan, i, ret_reg) { SP_SEQ_PRESENCE } else { 0u16 }
+                    a.movz(jolt.jit.arm64_asm.X17, mode, 0u8)
+                }
                 a.mov_imm64(jolt.jit.arm64_asm.X8, call_meta)
                 let _ = a.adr_label(jolt.jit.arm64_asm.X5, resume_lbl)
                 a.mov_imm64(jolt.jit.arm64_asm.X6, exit_len)
@@ -5769,7 +5792,8 @@ pub fn compile_sparkplug_arm64_with_hosts(
                 let slow_lbl = a.new_label()
                 let resume_lbl = a.new_label()
                 emit_load_reg(mut a, jolt.jit.arm64_asm.X3, src, jolt.jit.arm64_asm.X15)
-                a.mov_imm64(jolt.jit.arm64_asm.X9, skind.to_u64())
+                let mode = if skind == 0u8 && sp_seq_presence_only(plan, i, dst) { SP_SEQ_PRESENCE } else { skind.to_u16() }
+                a.movz(jolt.jit.arm64_asm.X9, mode, 0u8)
                 a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_SEQ_INTR_STUB_ADDR))
                 a.blr_reg(jolt.jit.arm64_asm.X16)
                 let _ = a.cbz_label(jolt.jit.arm64_asm.X0, slow_lbl)

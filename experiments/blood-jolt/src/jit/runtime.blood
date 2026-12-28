@@ -2278,7 +2278,6 @@ priv fn fast_seq_prim_eval(
             if count == 0u32 {
                 return .Some(if kind == 2u8 { vm.heap.empty_list_val } else { nil_v })
             }
-            if kind == 0u8 { return .Some(cur) }
             if kind == 1u8 && root == jolt.vm.value.NO_ID && tail_len > 0u8 {
                 return .Some(jolt.vm.value.JVal { word: vm.heap.jval_slab.get(tail_off.to_u64()) })
             }
@@ -2287,7 +2286,6 @@ priv fn fast_seq_prim_eval(
             if start >= end {
                 return .Some(if kind == 2u8 { vm.heap.empty_list_val } else { nil_v })
             }
-            if kind == 0u8 { return .Some(cur) }
         }
         .MapEntry { key, val } => {
             if kind == 0u8 { return .Some(cur) }
@@ -9828,64 +9826,17 @@ priv fn fast_sparkplug_leaf_helper(
                         let rc = fast_sp_queue_advance(mut engine, mut vm.heap, src, cur_local_base + op_a)
                         if rc != 0u8 { return rc }
                     }
-                    .Vector { count, root, tail_off, tail_len, .. } => {
-                        if root == jolt.vm.value.NO_ID && count > 1u32 && tail_len >= 2u8 {
-                            let w1 = vm.heap.jval_slab.get(tail_off.to_u64() + 1u64)
-                            let sub_cnt = count - 1u32
-                            let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .SubVec {
-                                vec_val: src
-                                start: 1u32
-                                end: count
-                                meta: jolt.vm.value.JVal.nil()
-                            })
-                            engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-                            let ou = oid.to_u64()
-                            if ou < of_len {
-                                let moff = ou * OF_WORDS
-                                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_SUBVEC | v_flag | (sub_cnt.to_u64() << 32u64)
-                                engine.obj_fast[moff + OF_WORD1] = w1
-                                return 1u8
-                            }
-                            jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-                            return 2u8
-                        }
+                    // Both next and rest return seqs. A subvector has
+                    // different observable identity, predicates and conj.
+                    .Vector { count, .. } => {
+                        return fast_sp_vector_advance(
+                            mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, src, 0u32, count, false, .Seq
+                        )
                     }
                     .SubVec { vec_val, start, end, .. } => {
-                        if end > start + 1u32 && vec_val.is_obj() {
-                            let vu = vec_val.as_obj_id().to_u64()
-                            let next_start = start + 1u32
-                            if vu < vm.heap.objs.len() && vm.heap.objs[vu].alive {
-                                let w1_opt: Option<u64> = match vm.heap.objs[vu].obj {
-                                    .Vector { root, tail_off, tail_len, .. } => {
-                                        if root == jolt.vm.value.NO_ID && next_start.to_u64() < tail_len.to_u64() {
-                                            .Some(vm.heap.jval_slab.get(tail_off.to_u64() + next_start.to_u64()))
-                                        } else {
-                                            .None
-                                        }
-                                    }
-                                    _ => .None
-                                }
-                                if w1_opt is .Some(w1) {
-                                    let sub_cnt = end - next_start
-                                    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .SubVec {
-                                        vec_val
-                                        start: next_start
-                                        end
-                                        meta: jolt.vm.value.JVal.nil()
-                                    })
-                                    engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-                                    let ou = oid.to_u64()
-                                    if ou < of_len {
-                                        let moff = ou * OF_WORDS
-                                        engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_SUBVEC | v_flag | (sub_cnt.to_u64() << 32u64)
-                                        engine.obj_fast[moff + OF_WORD1] = w1
-                                        return 1u8
-                                    }
-                                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-                                    return 2u8
-                                }
-                            }
-                        }
+                        return fast_sp_vector_advance(
+                            mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, vec_val, start, end, false, .Seq
+                        )
                     }
                     .LongRange { cur, end, step, .. } => {
                         let cnt = jolt.vm.ops.range_long_count(cur, end, step)
