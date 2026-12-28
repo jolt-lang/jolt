@@ -707,7 +707,7 @@
                    ((fl>= d (inexact (- (expt 2 (- bits 1)) 1))) (- (expt 2 (- bits 1)) 1))
                    ((fl<= d (inexact (- (expt 2 (- bits 1))))) (- (expt 2 (- bits 1))))
                    (else (exact (truncate d)))))
-          ((jolt-num-slow? x) (jvm-wrap (jolt-cast-truncate-slow x) bits))
+          ((jolt-num-slow? x) (jvm-wrap (jolt-integral-value-slow x bits) bits))
           ((and (exact? x) (not (integer? x)))
            (if (= bits 32) (jvm-number-value (inexact x) 32) (jvm-wrap (truncate x) bits)))
           (else (jvm-wrap x bits)))))

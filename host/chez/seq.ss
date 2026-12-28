@@ -223,7 +223,7 @@
   (register-lazy-src! 'range-from (lambda (n _b) (range-from (+ n 1)))))
 (define lz-repeat
   (register-lazy-src! 'repeat
-    (lambda (n end+step) (range-chunked n (car end+step) (cdr end+step) sk-repeat))))
+    (lambda (n end+step) (range-repeat n end+step))))
 (define lz-iterate
   (register-lazy-src! 'iterate (lambda (f x) (jolt-iterate f (jolt-invoke1 f x)))))
 ;; (cycle coll): clojure.lang.Cycle — one lazy cell per element, walking the
@@ -283,7 +283,7 @@
 ;; by its value; a count that is not a number is jolt-need-num's cast failure.
 (define (take-drop-count n)
   (cond ((fixnum? n) (if (fx<=? n 0) 0 n))
-        ((not (real? n)) (take-drop-count (jolt-need-num n)))
+        ((not (real? n)) (take-drop-count (jolt-need-num (jolt-num-operand n))))
         ((not (> n 0)) 0)                       ; zero, negative, NaN
         ((and (flonum? n) (infinite? n)) 'all)
         (else (let ((k (exact (ceiling n)))) (if (fixnum? k) k 'all)))))
@@ -1243,6 +1243,9 @@
   (cond ((number? x) x)
         ((jfloat? x) (jfloat-fl x))
         (else (let ((n (jolt-num-unbox x))) (if (number? n) n (jolt-double-slow n))))))
+;; The number arithmetic makes of X: a Float its double, an AtomicLong its long. A
+;; BigDecimal, and what is no number, is itself.
+(define (jolt-num-operand x) (if (jolt-num-slow? x) (jolt-add2 x 0) x))
 ;; A number as a JVM long: the truncating coercion the host-method arms
 ;; (records-dispatch.ss compareTo) and compile-eval.ss read through. Here, in
 ;; the shared tier, because those files are shared — it used to sit in
@@ -1451,7 +1454,7 @@
 ;; the inlined native ops, not these.
 ;; recognizer for slow-path numeric types; numeric shims extend it.
 (define (jolt-num-slow? x) #f)
-;; the number inside a boxed one (register-boxed-number-arms! below); X otherwise
+;; the exact number an AtomicLong holds; X otherwise
 (define (jolt-num-unbox x) x)
 
 ;; The one sanctioned way for a numeric shim outside the core (java/bigdec.ss)
@@ -1493,13 +1496,16 @@
     ;; converters.ss
     ((double-slow)   (set! jolt-double-slow   (extend jolt-double-slow)))
     ((cast-truncate-slow) (set! jolt-cast-truncate-slow (extend jolt-cast-truncate-slow)))
+    ((integral-value-slow) (set! jolt-integral-value-slow (extend jolt-integral-value-slow)))
     (else (error 'register-num-arm!
                  "unknown numeric extension point (an op is its jolt- var minus the prefix)"
                  op))))
-;; The arms of a number that is a box around another one: a Float around its
-;; double (float.ss), an AtomicLong around its long (java/atomic-numbers.ss). Each
-;; hook unboxes both sides, once each, and asks the full op again. What is not the
-;; same for every box -- casts, =, compare, hash -- its own file registers.
+;; The arms of a number that is not Chez's own and does arithmetic as one that is: a
+;; Float as its double (float.ss), an AtomicLong as its long, a proxy of Number as
+;; its longValue or doubleValue (java/number-objects.ss). (UNBOX x other) answers that number, or X when it is
+;; not one of these; OTHER is the other operand, 0 where there is none. Each hook
+;; unboxes both sides, once each, and asks the full op again. What is not the same
+;; for every one -- casts, =, compare, hash -- its own file registers.
 ;; A macro so BOXED? and UNBOX inline where they are a record's own.
 (define-syntax register-boxed-number-arms!
   (syntax-rules ()
@@ -1508,9 +1514,9 @@
                       (register-num-arm! op
                         (lambda (prev)
                           (lambda (a b)
-                            (if (or (boxed? a) (boxed? b)) (redo (unbox a) (unbox b)) (prev a b)))))))
+                            (if (or (boxed? a) (boxed? b)) (redo (unbox a b) (unbox b a)) (prev a b)))))))
            (unary! (lambda (op)
-                     (register-num-arm! op (lambda (prev) (lambda (x) (prev (unbox x)))))))
+                     (register-num-arm! op (lambda (prev) (lambda (x) (prev (unbox x 0)))))))
            (claim! (lambda (op)
                      (register-num-arm! op (lambda (prev) (lambda (x) (or (boxed? x) (prev x))))))))
        (claim! 'num-slow?)
@@ -1526,7 +1532,7 @@
          (lambda (a b)
            (if (and (number? a) (number? b)) (jolt-cmp3 a b) (jolt-num-cmp-slow a b))))
        (binary! 'num-equiv-slow (lambda (a b) (jolt-num-equiv-slow a b)))
-       (for-each unary! '(num-unbox inc dec zero? pos? neg?))
+       (for-each unary! '(inc dec zero? pos? neg?))
        (def-var! "clojure.core" "number?" jolt-number?)
        (def-var! "clojure.core" "inc" jolt-inc)
        (def-var! "clojure.core" "dec" jolt-dec)
@@ -3357,35 +3363,64 @@
               (s (abs step))
               (k (min seq-chunk-size (quotient (+ left s -1) s))))
          (and (fixnum? (+ n (* k step))) k))))
+;; What Range.create and LongRange.create decide once: a range that is empty, one
+;; whose step is 0, or the first block.
+(define (range-create n end step kind)
+  (cond
+    ((range-fx-chunk n end step) => (lambda (k) (range-fx-block k n end step kind)))
+    ((or (and (jolt-pos? step) (jolt-gt2 n end))
+         (and (jolt-neg? step) (jolt-lt2 n end))
+         (jolt-num-equiv2 n end))
+     jolt-empty-list)
+    ((jolt-zero? step) (range-repeat n (cons end step)))
+    (else (range-block n end step kind))))
+;; (range start end 0) is Repeat.create(start) — it repeats start forever, and is a
+;; clojure.lang.Repeat, not a range class at all.
+(define (range-repeat n end+step)
+  (cseq-lazy/k n (make-lazy-src lz-repeat n end+step) sk-repeat))
+;; The rest of a range from N on, which may be past its end.
 (define (range-chunked n end step kind)
   (cond
-    ((= step 0)
-     ;; JVM: (range start end 0) is Repeat.create(start) — it repeats start
-     ;; forever, and is a clojure.lang.Repeat, not a range class at all.
-     (cseq-lazy/k n (make-lazy-src lz-repeat n (cons end step)) sk-repeat))
-    ;; all fixnums, and the chunk's last value one too: fill the chunk in place
-    ;; with fixnum arithmetic. The general loop below conses each value, reverses
-    ;; the list and copies it into a vector, all through generic arithmetic.
-    ((range-fx-chunk n end step)
-     => (lambda (k)
-          (let ((out (make-vector k)))
-            (let fill ((i 0) (v n))
-              (if (fx<? i k)
-                  (begin (vector-set! out i v) (fill (fx+ i 1) (fx+ v step)))
-                  (cseq-chunked/k (make-pvec out) 0
-                                  (jolt-make-lazy-src lz-range v (list end step kind))
-                                  kind))))))
-    ((if (> step 0.0) (< n end) (> n end))
-     (let loop ((i 0) (v n) (acc '()))
-       (if (and (fx<? i seq-chunk-size) (if (> step 0.0) (< v end) (> v end)))
-           (loop (fx+ i 1) (+ v step) (cons v acc))
-           ;; chunked in REPRESENTATION but a range class by name, which is exactly
-           ;; the JVM's own arrangement (both LongRange and Range implement
-           ;; IChunkedSeq).
-           (cseq-chunked/k (make-pvec (list->vector (reverse acc))) 0
-                           (jolt-make-lazy-src lz-range v (list end step kind))
-                           kind))))
-    (else jolt-empty-list)))
+    ((range-fx-chunk n end step) => (lambda (k) (range-fx-block k n end step kind)))
+    ((range-exceeded? n end step) jolt-empty-list)
+    (else (range-block n end step kind))))
+;; all fixnums, and the chunk's last value one too: fill the chunk in place with
+;; fixnum arithmetic. The general loop below conses each value, reverses the list
+;; and copies it into a vector, all through generic arithmetic.
+(define (range-fx-block k n end step kind)
+  (let ((out (make-vector k)))
+    (let fill ((i 0) (v n))
+      (if (fx<? i k)
+          (begin (vector-set! out i v) (fill (fx+ i 1) (fx+ v step)))
+          (cseq-chunked/k (make-pvec out) 0
+                          (jolt-make-lazy-src lz-range v (list end step kind))
+                          kind)))))
+;; Is V, a value STEP led to, past the range? Range's positiveStep and negativeStep,
+;; so a NaN end or value never is.
+(define (range-exceeded? v end step)
+  (if (jolt-pos? step) (jolt-ge2 v end) (jolt-le2 v end)))
+;; The block of a range that starts with N, which is in it. The arguments are the
+;; ones the caller gave: only a value the step makes is a sum, so (range 1M 4) is
+;; BigDecimals and (range 0 3 1M) starts with the long 0. Chez's own numbers take
+;; its own arithmetic, half the time of the ops that ask about the others.
+(define (range-block n end step kind)
+  (define-syntax fill
+    (syntax-rules ()
+      ((_ add exceeded?)
+       (let loop ((i 1) (v (add n step)) (acc (list n)))
+         (if (and (fx<? i seq-chunk-size) (not (exceeded? v)))
+             (loop (fx+ i 1) (add v step) (cons v acc))
+             ;; chunked in REPRESENTATION but a range class by name, which is
+             ;; exactly the JVM's own arrangement (both LongRange and Range
+             ;; implement IChunkedSeq).
+             (cseq-chunked/k (make-pvec (list->vector (reverse acc))) 0
+                             (jolt-make-lazy-src lz-range v (list end step kind))
+                             kind))))))
+  (cond ((not (and (number? n) (number? end) (number? step)))
+         (fill jolt-add2 (lambda (v) (range-exceeded? v end step))))
+        ((> step 0) (fill + (lambda (v) (>= v end))))
+        (else (fill + (lambda (v) (<= v end))))))
+(define (range-exact? x) (and (number? x) (exact? x)))
 ;; How many elements a range's not-yet-built continuation (a chunk's crest, the
 ;; lz-range node above) will produce, from its start/end/step alone -- LongRange's
 ;; count(). #f once the node has been forced (its answer is then the next chunk,
@@ -3398,7 +3433,7 @@
        (let ((t (jolt-lazyseq-thunk cr)))
          (and (lazy-src? t) (eq? (lazy-src-fn t) lz-range)
               (let ((v (lazy-src-a t)) (end (car (lazy-src-b t))) (step (cadr (lazy-src-b t))))
-                (and (exact? v) (exact? end) (exact? step)
+                (and (range-exact? v) (range-exact? end) (range-exact? step)
                      (cond ((> step 0) (if (< v end) (ceiling (/ (- end v) step)) 0))
                            ((< step 0) (if (> v end) (ceiling (/ (- v end) (- step))) 0))
                            (else #f))))))))
@@ -3426,13 +3461,15 @@
 (define jolt-range
   (case-lambda
     (() (range-from 0))
-    ((end) (let ((e (jolt-need-num end)))
-             (range-chunked 0 e 1 (range-kind e))))
-    ((start end) (let ((s (jolt-need-num start)) (e (jolt-need-num end)))
-                   (range-chunked s e 1 (range-kind s e))))
-    ((start end step) (let ((s (jolt-need-num start)) (e (jolt-need-num end))
-                            (p (jolt-need-num step)))
-                        (range-chunked s e p (range-kind s e p))))))
+    ((end) (let ((e (range-arg end)))
+             ;; a NaN end, which no value reaches, is an empty range here alone
+             (if (or (fixnum? e) (jolt-pos? e)) (range-create 0 e 1 (range-kind e)) jolt-empty-list)))
+    ((start end) (let ((s (range-arg start)) (e (range-arg end)))
+                   (range-create s e 1 (range-kind s e))))
+    ((start end step) (let ((s (range-arg start)) (e (range-arg end)) (p (range-arg step)))
+                        (range-create s e p (range-kind s e p))))))
+;; a number outside Chez's tower as it is; what is no number, jolt-need-num's refusal
+(define (range-arg x) (if (or (number? x) (jolt-num-slow? x)) x (jolt-need-num x)))
 
 ;; An empty take result is () (jolt-empty-list), NOT nil — (take 0 coll) and
 ;; (take n []) are empty seqs in Clojure, so (= () (take 0 [:a])) and printing
@@ -3510,7 +3547,7 @@
        (let ((t (jolt-lazyseq-thunk cr)))
          (and (lazy-src? t) (eq? (lazy-src-fn t) lz-range)
               (let ((v (lazy-src-a t)) (b (lazy-src-b t)))
-                (and (exact? v) (exact? (cadr b))
+                (and (range-exact? v) (range-exact? (car b)) (range-exact? (cadr b))
                      (let* ((step (cadr b))
                             (j (fxremainder n seq-chunk-size))
                             (c (range-chunked (+ v (* (fx- n j) step)) (car b) step (caddr b))))

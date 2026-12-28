@@ -698,6 +698,11 @@
                "java.lang.IllegalArgumentException"
                (string-append "Value out of range for " name ": " (jolt-str x)))))
 (define (jolt-cast-truncate-slow x) (jolt-num-cast-throw x))
+;; Number.longValue (BITS 64) or intValue (32) of a number outside the tower, which
+;; the unchecked casts, an array element and a string's key read; the caller keeps
+;; the low BITS. The checked casts are RT.longCast's, through doubleValue: the same
+;; number unless a proxy of Number answers the two apart.
+(define (jolt-integral-value-slow x bits) (jolt-cast-truncate-slow x))
 ;; A double that has passed its cast's own checks (not NaN, inside the type's
 ;; range) still has to become an exact integer, and `exact` of `truncate` is two
 ;; generic calls on a flonum: 23 of the 27 us a (long d) still cost on a 32-bit
@@ -927,7 +932,7 @@
         ;; Float.longValue() is the same clamp on the float's value; the
         ;; generic truncate below would wrap 2^64 (an infinity) to 0.
         ((jfloat? x) (jolt-unchecked-long-of-double (jfloat-fl x)))
-        (else (jolt-wrap64 (jolt-cast-truncate-slow x)))))
+        (else (jolt-wrap64 (jolt-integral-value-slow x 64)))))
 (define (jolt-unchecked-long-of-double x)
   (cond ((nan? x) 0)
         ((>= x 9223372036854775808.0) 9223372036854775807)
@@ -955,7 +960,8 @@
              (else (jolt-flonum->integer x)))))
     ((not (or (number? x) (jolt-num-slow? x))) (jolt-int-cast-throw x))
     (else
-     (let ((i (bitwise-and (jolt-unchecked-long x) #xffffffff)))
+     (let ((i (bitwise-and (if (number? x) (jolt-unchecked-long x) (jolt-integral-value-slow x 32))
+                           #xffffffff)))
        (if (>= i #x80000000) (- i #x100000000) i)))))
 (def-var! "clojure.core" "unchecked-long" jolt-unchecked-long)
 (def-var! "clojure.core" "unchecked-int" jolt-unchecked-int)

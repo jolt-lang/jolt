@@ -58,7 +58,7 @@
 ;; The count a stateful take or drop steps down from: a Float, a BigDecimal or an
 ;; AtomicLong by its value. One that is no number is refused at the first element,
 ;; as the reference's (dec n) is.
-(define (td-count n) (if (jolt-num-slow? n) (jolt-need-num n) n))
+(define (td-count n) (if (jolt-num-slow? n) (jolt-need-num (jolt-num-operand n)) n))
 (define (td-take n)
   (jvm-class-named clojure.core$take$fn__5993
     (lambda (rf)

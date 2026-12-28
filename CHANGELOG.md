@@ -118,6 +118,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an index, and arithmetic, comparison, `=`, the casts and `Math` methods read its
   value. They threw ClassCastException, and `number?` was false. The hash is still the
   object's own, as on the JVM, so use the value, not the atomic, as a map key.
+- A `proxy` of `java.lang.Number` is a number too: arithmetic, comparison, `=`, the
+  casts, an index and `Math` methods call its `longValue`, `doubleValue` or `intValue`.
+- `range` with a `BigDecimal` gives BigDecimals. `(range 1M 4)` answered doubles, and
+  `(count (range 0 1 0.1M))` was 11. A range whose start equals its end is empty whatever
+  its step: `(range 0M 0M 0M)` ran out of memory and `(range 0 0 0)` never ended.
 - `take`, `drop`, `split-at`, `nthrest`, `nthnext` and `rand` take a `BigDecimal` or a
   `Float` as the count.
 - `.remove` on a `Collections/synchronizedCollection` over a list removes the element

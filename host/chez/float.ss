@@ -20,18 +20,17 @@
 ;; --- numeric tower -----------------------------------------------------------
 ;; Arithmetic, comparison, == and the sign tests unbox to the double, which then
 ;; meets whatever the other side is (a bigdec included) by the ordinary rules.
-(register-boxed-number-arms! jfloat? jfloat-unbox)
+(register-boxed-number-arms! jfloat? (lambda (x other) (jfloat-unbox x)))
 ;; (long (float 2.7)) is 2: RT.longCast takes a Float through its doubleValue,
 ;; so a NaN is 0 and the narrow cast range-checks what is left.
 (register-num-arm! 'cast-truncate-slow
   (lambda (prev)
     (lambda (x)
-      (if (jfloat? x)
-          (let ((d (jfloat-fl x)))
-            (cond ((nan? d) 0)
-                  ((infinite? d) (if (> d 0.0) (expt 2 64) (- (expt 2 64))))
-                  (else (exact (truncate d)))))
-          (prev x)))))
+      (if (jfloat? x) (double-value->integer (jfloat-fl x)) (prev x)))))
+(define (double-value->integer d)
+  (cond ((nan? d) 0)
+        ((infinite? d) (if (> d 0.0) (expt 2 64) (- (expt 2 64))))
+        (else (exact (truncate d)))))
 
 ;; --- equality, ordering, hashing ---------------------------------------------
 (define (jfloat-either? a b) (or (jfloat? a) (jfloat? b)))

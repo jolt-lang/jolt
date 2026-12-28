@@ -860,7 +860,7 @@
         ((flonum? v) (na-double->integral v bits))
         ((jfloat? v) (na-double->integral (jfloat-fl v) bits))
         ;; BigDecimal.intValue/longValue: truncate, then the low bits
-        ((jolt-num-slow? v) (na-wrap (jolt-cast-truncate-slow v) bits))
+        ((jolt-num-slow? v) (na-wrap (jolt-integral-value-slow v (if (= bits 64) 64 32)) bits))
         (else (na-elem-refuse kind v))))
 
 ;; --- constructors -----------------------------------------------------------
