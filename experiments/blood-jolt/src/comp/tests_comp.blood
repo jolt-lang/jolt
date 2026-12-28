@@ -1627,6 +1627,35 @@ test "jolt_comp_reg4_m06_field_ic_overflow_fallback" {
     }
 }
 
+test "jolt_comp_wide_protocol_field_and_keyword_caches" {
+    let vm = make_vm_bootstrapped()
+    let _ = must_eval(mut vm, "(defprotocol Unrelated (other-method [this]))")
+    let old_pid = vm.ics.protocol_call[0].proto_id
+    let bad_kw = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "unrelated").as_keyword_id()
+    let bad_sym = jolt.vm.intern.intern_sym_spelling(mut vm.heap.intern.sym_spellings, .None, "unrelated")
+    while vm.ics.protocol_call.len() < 256 {
+        let _ = jolt.vm.bytecode.add_protocol_call_ic(mut vm.ics, old_pid)
+    }
+    while vm.ics.get_field.len() < 256 {
+        let _ = jolt.vm.bytecode.add_get_field_ic_named(mut vm.ics, bad_sym)
+    }
+    while vm.ics.get_keyword.len() < 256 {
+        let _ = jolt.vm.bytecode.add_get_keyword_ic(mut vm.ics, bad_kw)
+    }
+    // Truncating any operand to a byte would dispatch to the unrelated slot.
+    expect_i64(mut vm, """
+    (defprotocol Wide (total [this x]))
+    (defrecord Box [n] Wide (total [_ x] (+ n (:delta x))))
+    (defn compute [b] (total b {:unrelated -1 :delta 7}))
+    (compute (->Box 35))
+    """, 42)
+    assert vm.ics.protocol_call.len() > 256
+    assert vm.ics.get_field.len() > 256
+    assert vm.ics.get_keyword.len() > 256
+    expect_i64(mut vm, "(let [v 2] (compute (reify Wide (total [_ x] (+ v (:delta x))))))", 9)
+    expect_i64(mut vm, "(compute (->Box 15))", 22)
+}
+
 test "jolt_comp_qw1_corpus_and_expander_regressions" {
     let vm = make_vm_bootstrapped()
 
