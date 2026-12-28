@@ -1299,7 +1299,7 @@
   ;; whatever the spawn does: the child has its own copies once it exists.
   (let ((files (proc-open-redirect-files (proc-spec-files spec) (proc-spec-what spec))))
     (dynamic-wind
-      (lambda () #f)
+      jolt-finally-in
       (lambda () (proc-spawn-fd-level* spec files inherit-in? inherit-out? inherit-err?))
       (lambda () (for-each (lambda (p) (proc-c-close (cdr p))) files)))))
 (define (proc-spawn-fd-level* spec files inherit-in? inherit-out? inherit-err?)
@@ -3165,7 +3165,7 @@
               '()
               (let ((pe (sa-foreign-alloc proc-win-pe-size)))
                 (dynamic-wind
-                  (lambda () #f)
+                  jolt-finally-in
                   (lambda ()
                     (sa-foreign-set! 'unsigned-32 pe 0 proc-win-pe-size)
                     (let loop ((ok (first h pe)) (acc '()))
@@ -3182,7 +3182,7 @@
 (define (proc-win-times h)
   (let ((gt (proc-win-get-process-times)) (ft (sa-foreign-alloc 32)))
     (dynamic-wind
-      (lambda () #f)
+      jolt-finally-in
       (lambda ()
         (if (and gt (not (= 0 (gt h ft (+ ft 8) (+ ft 16) (+ ft 24)))))
             (let ((created (sa-foreign-ref 'unsigned-64 ft 0)))
@@ -3217,7 +3217,7 @@
                (and (not (= 0 (opt (car hs) proc-win-TOKEN-QUERY tokp)))
                     (let ((tok (proc-win-bv-ptr tokp)) (tu (sa-foreign-alloc 512)))
                       (dynamic-wind
-                        (lambda () #f)
+                        jolt-finally-in
                         (lambda ()
                           (and (not (= 0 (gti tok proc-win-TokenUser tu 512 (make-bytevector 4 0))))
                                (proc-win-sid-name look (sa-foreign-ref 'uptr tu 0))))

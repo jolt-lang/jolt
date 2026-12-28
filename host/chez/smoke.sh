@@ -1134,6 +1134,18 @@ else
   fails=$((fails + 1))
 fi
 
+# A fiber that parks, or whose time slice ends, inside a host operation resumes with
+# that operation's file and buffers intact. Unfixed the copies fail on a closed port
+# and the iconv decode aborts the process.
+fc_out="$($jolt run test/chez/fiber-cleanup.clj 2>&1)"
+if printf '%s' "$fc_out" | grep -q 'FIBER-CLEANUP OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: a park ran the cleanup of a host operation still in progress"
+  printf '%s\n' "$fc_out" | tail -5 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # The same shape one lock over: a namespace whose load PARKS, required at once by
 # fibers spread across eight carriers and by a thread (jolt-04ee). Here for the same
 # reason as the case above — a regression used to wedge the process, so the cap is

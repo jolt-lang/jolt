@@ -1306,7 +1306,7 @@
                    (let ((st (jhost-state self)) (inner (reader-adapter-inner self)))
                      (when (vector-ref st 2)
                        (dynamic-wind
-                         void
+                         jolt-finally-in
                          (lambda () (when (obj-has-method? inner "close" 0)
                                       (record-method-dispatch inner "close" jolt-nil)))
                          (lambda () (vector-set! st 2 #f)))))
@@ -4175,7 +4175,7 @@
 (define (copy-bytes-into! input sink! . enc)
   (let-values (((port release!) (stream-source-port input)))
     (if port
-        (dynamic-wind (lambda () #f)
+        (dynamic-wind jolt-finally-in
                       (lambda () (copy-port-chunks! port sink!))
                       release!)
         (let ((bv (or (input-bytes input)
@@ -4212,7 +4212,7 @@
      (let-values (((src release!) (if (string? input) (values #f #f) (stream-source-port input))))
        (cond
          (src
-          (dynamic-wind (lambda () #f)
+          (dynamic-wind jolt-finally-in
                         (lambda ()
                           (with-port (open-file-output-port (path-of output) (file-options no-fail) (buffer-mode block))
                             (lambda (port) (copy-port-chunks! src (lambda (bv) (put-bytevector port bv))))))

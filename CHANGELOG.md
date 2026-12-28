@@ -90,6 +90,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A namespace that waits on a channel while it loads can be required from a `go`
   block when it is in the compile cache.** The first run worked and later ones
   failed with "error reading from ...", since v0.8.36.
+- **A fiber that parks, or whose time slice ends, inside a host operation no longer
+  loses the operation's file or buffers.** Decoding a long string in a charset such as
+  ISO-8859-2 on a fiber could abort the process ("double free or corruption"), and
+  `io/copy` and `Files/copy` with a stream that waits on a channel failed with "not
+  permitted on closed port". Reading zip entries, starting processes with redirects and
+  file attributes had the same fault.
 - An indexed `nth` in a loop, or on a vector destructured by position, compiled its
   inline vector read twice, the second time where it could never succeed. Code with
   many such reads compiles faster (`malli.impl.util/-every-pred`: about half the time).

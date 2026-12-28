@@ -703,7 +703,7 @@
         (sa-foreign-set! 'unsigned-64 cells 24 outcap)))
     (define (replace!) (put-bytevector acc #vu8(#xEF #xBF #xBD)))
     (let ((r (dynamic-wind
-      void
+      jolt-finally-in
       (lambda ()
         (let ((slice (make-bytevector n)))
           (bytevector-copy! bv lo slice 0 n)
@@ -758,7 +758,7 @@
 (define (java-decode-all bv cs name)
   (let ((dec (or (make-java-decoder cs name) (unsupported-encoding-throw name))))
     (dynamic-wind
-      void
+      jolt-finally-in
       (lambda () (let-values (((s next) ((car dec) bv 0 (bytevector-length bv) #t))) s))
       (cdr dec))))
 
