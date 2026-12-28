@@ -227,6 +227,9 @@ pub const HFN_ST_REDUCE_KV_ENTRIES: u32 = 207
 pub const HFN_ST_MAP_VEC_SWAP: u32 = 208
 pub const HFN_ST_SORTED_MAP: u32 = 209
 pub const HFN_ST_DROP_FAST: u32 = 210
+pub const HFN_CORE_ADD_PROMOTE: u32 = 211
+pub const HFN_CORE_SUB_PROMOTE: u32 = 212
+pub const HFN_CORE_MUL_PROMOTE: u32 = 213
 
 pub const LAZY_FORCE_PROTO_ID: u32 = 4u32
 pub const DELAY_FORCE_PROTO_ID: u32 = 5u32
@@ -827,6 +830,9 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_ST_MAP_VEC_SWAP, "__st/map-vec-swap")
     reg_builtin_host(mut vm, HFN_ST_SORTED_MAP, "__st/sorted-map")
     reg_builtin_host(mut vm, HFN_ST_DROP_FAST, "__st/drop-fast")
+    reg_builtin_host(mut vm, HFN_CORE_ADD_PROMOTE, "clojure.core/+'")
+    reg_builtin_host(mut vm, HFN_CORE_SUB_PROMOTE, "clojure.core/-'")
+    reg_builtin_host(mut vm, HFN_CORE_MUL_PROMOTE, "clojure.core/*'")
     move vm
 }
 
@@ -3025,14 +3031,28 @@ priv fn enter_call_cc_multishot(mut vm: Vm, slot: u32, callee: jolt.vm.value.JVa
         return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, msg, jolt.vm.value.JVal.nil()))
     }
     let su = slot.to_u64()
-    if vm.external_gc_driver && !vm.fibers[su].frames.is_empty() {
-        let tf = vm.fibers[su].frames[vm.fibers[su].frames.len() - 1]
-        let keep = tf.base.to_u64() + frame_reg_span(vm, tf)
-        if keep < vm.fibers[su].regs.len() {
-            jolt.vm.stack.clear_fiber_dead_regs(mut vm.fibers[su], keep)
+    let keep: u64 = if !vm.fibers[su].frames.is_empty() {
+        let top = vm.fibers[su].frames.len() - 1
+        let tf = vm.fibers[su].frames[top]
+        let k = tf.base.to_u64() + frame_reg_span(vm, tf)
+        if !is_tail {
+            let ret_end = tf.base.to_u64() + ret_reg.to_u64() + 1u64
+            if ret_end > k {
+                k = ret_end
+            }
         }
+        for i in 0..top {
+            let fi = vm.fibers[su].frames[i]
+            let fi_end = fi.base.to_u64() + frame_reg_span(vm, fi)
+            if fi_end > k {
+                k = fi_end
+            }
+        }
+        k
+    } else {
+        0u64
     }
-    let snap = jolt.vm.stack.clone_snapshot_from_fiber_tail(vm.fibers[su], ret_reg, resume_pc, is_tail)
+    let snap = jolt.vm.stack.clone_snapshot_from_fiber_tail_bounded(vm.fibers[su], keep, ret_reg, resume_pc, is_tail)
     let snap_id = jolt.vm.cont.alloc_snapshot(mut vm, move snap)
     let cont_val = jolt.vm.heap.alloc_obj(mut vm.heap, .MultiShotCont { snap_id })
     call_callable(mut vm, slot, callee, [cont_val], ret_reg, is_tail, 0u64)
@@ -5285,6 +5305,53 @@ priv fn fast_eval_small(
             if argc >= 4u64 { match jolt.vm.ops.mul_checked(mut vm.heap, acc, a3) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) } }
             .Some(.Ok(acc))
         }
+        HFN_CORE_ADD_PROMOTE => {
+            if argc == 0u64 { return .Some(.Ok(jolt.vm.value.JVal.fixnum(0))) }
+            if argc == 1u64 {
+                if a0.is_fixnum() { return .Some(.Ok(a0)) }
+                return .Some(fast_map_err(mut vm, jolt.vm.ops.add_promote(mut vm.heap, jolt.vm.value.JVal.fixnum(0), a0)))
+            }
+            if argc == 2u64 && a0.is_fixnum() && a1.is_fixnum() {
+                return .Some(.Ok(jolt.vm.ops.make_long(mut vm.heap, a0.as_fixnum() + a1.as_fixnum())))
+            }
+            let acc = a0
+            if argc >= 2u64 { match jolt.vm.ops.add_promote(mut vm.heap, acc, a1) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) } }
+            if argc >= 3u64 { match jolt.vm.ops.add_promote(mut vm.heap, acc, a2) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) } }
+            if argc >= 4u64 { match jolt.vm.ops.add_promote(mut vm.heap, acc, a3) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) } }
+            .Some(.Ok(acc))
+        }
+        HFN_CORE_SUB_PROMOTE => {
+            if argc == 0u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "-' requires at least 1 arg", nil_v))) }
+            if argc == 1u64 { return .Some(fast_map_err(mut vm, jolt.vm.ops.neg_promote(mut vm.heap, a0))) }
+            if argc == 2u64 && a0.is_fixnum() && a1.is_fixnum() {
+                return .Some(.Ok(jolt.vm.ops.make_long(mut vm.heap, a0.as_fixnum() - a1.as_fixnum())))
+            }
+            let acc = a0
+            if argc >= 2u64 { match jolt.vm.ops.sub_promote(mut vm.heap, acc, a1) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) } }
+            if argc >= 3u64 { match jolt.vm.ops.sub_promote(mut vm.heap, acc, a2) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) } }
+            if argc >= 4u64 { match jolt.vm.ops.sub_promote(mut vm.heap, acc, a3) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) } }
+            .Some(.Ok(acc))
+        }
+        HFN_CORE_MUL_PROMOTE => {
+            if argc == 0u64 { return .Some(.Ok(jolt.vm.value.JVal.fixnum(1))) }
+            if argc == 1u64 {
+                if a0.is_fixnum() { return .Some(.Ok(a0)) }
+                return .Some(fast_map_err(mut vm, jolt.vm.ops.mul_promote(mut vm.heap, jolt.vm.value.JVal.fixnum(1), a0)))
+            }
+            if argc == 2u64 && a0.is_fixnum() && a1.is_fixnum() {
+                let lx = a0.as_fixnum()
+                let rx = a1.as_fixnum()
+                if lx == 0 || rx == 0 { return .Some(.Ok(jolt.vm.value.JVal.fixnum(0))) }
+                if lx >= -8388608 && lx <= 8388607 && rx >= -8388608 && rx <= 8388607 {
+                    return .Some(.Ok(jolt.vm.value.JVal.fixnum(lx * rx)))
+                }
+            }
+            let acc = a0
+            if argc >= 2u64 { match jolt.vm.ops.mul_promote(mut vm.heap, acc, a1) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) } }
+            if argc >= 3u64 { match jolt.vm.ops.mul_promote(mut vm.heap, acc, a2) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) } }
+            if argc >= 4u64 { match jolt.vm.ops.mul_promote(mut vm.heap, acc, a3) { .Ok(v) => acc = v, .Err(m) => return .Some(fast_map_err(mut vm, .Err(m))) } }
+            .Some(.Ok(acc))
+        }
         HFN_CORE_INC => {
             if argc != 1u64 { return .None }
             if a0.is_fixnum() { return .Some(.Ok(jolt.vm.ops.make_long(mut vm.heap, a0.as_fixnum() + 1))) }
@@ -5869,6 +5936,15 @@ pub fn try_call_pure_builtin_small(
     fast_eval_small(mut vm, host_fn_id, argc, a0, a1, a2, a3)
 }
 
+priv fn is_variadic_pure_arith_hfn(hid: u32) -> bool {
+    match hid {
+        HFN_CORE_ADD | HFN_CORE_SUB | HFN_CORE_MUL
+        | HFN_CORE_ADD_PROMOTE | HFN_CORE_SUB_PROMOTE | HFN_CORE_MUL_PROMOTE
+        | HFN_CORE_BIT_AND | HFN_CORE_BIT_OR | HFN_CORE_BIT_XOR => true
+        _ => false
+    }
+}
+
 pub fn try_call_pure_builtin(
     mut vm: Vm,
     host_fn_id: u32,
@@ -5886,7 +5962,136 @@ pub fn try_call_pure_builtin(
         let a3 = if argc >= 4 { args[3] } else { nil_v }
         return fast_eval_small(mut vm, host_fn_id, argc, a0, a1, a2, a3)
     }
-    .None
+    match host_fn_id {
+        HFN_CORE_ADD => {
+            let acc = args[0]
+            for i in 1..argc {
+                let rhs = args[i]
+                if acc.is_fixnum() && rhs.is_fixnum() {
+                    acc = jolt.vm.ops.make_long(mut vm.heap, acc.as_fixnum() + rhs.as_fixnum())
+                } else {
+                    match jolt.vm.ops.add_checked(mut vm.heap, acc, rhs) {
+                        .Ok(v) => acc = v
+                        .Err(m) => return .Some(fast_map_err(mut vm, .Err(m)))
+                    }
+                }
+            }
+            .Some(.Ok(acc))
+        }
+        HFN_CORE_SUB => {
+            let acc = args[0]
+            for i in 1..argc {
+                let rhs = args[i]
+                if acc.is_fixnum() && rhs.is_fixnum() {
+                    acc = jolt.vm.ops.make_long(mut vm.heap, acc.as_fixnum() - rhs.as_fixnum())
+                } else {
+                    match jolt.vm.ops.sub_checked(mut vm.heap, acc, rhs) {
+                        .Ok(v) => acc = v
+                        .Err(m) => return .Some(fast_map_err(mut vm, .Err(m)))
+                    }
+                }
+            }
+            .Some(.Ok(acc))
+        }
+        HFN_CORE_MUL => {
+            let acc = args[0]
+            for i in 1..argc {
+                let rhs = args[i]
+                if acc.is_fixnum() && rhs.is_fixnum() {
+                    let lx = acc.as_fixnum()
+                    let rx = rhs.as_fixnum()
+                    if lx == 0 || rx == 0 {
+                        acc = jolt.vm.value.JVal.fixnum(0)
+                        continue
+                    }
+                    if lx >= -8388608 && lx <= 8388607 && rx >= -8388608 && rx <= 8388607 {
+                        acc = jolt.vm.value.JVal.fixnum(lx * rx)
+                        continue
+                    }
+                }
+                match jolt.vm.ops.mul_checked(mut vm.heap, acc, rhs) {
+                    .Ok(v) => acc = v
+                    .Err(m) => return .Some(fast_map_err(mut vm, .Err(m)))
+                }
+            }
+            .Some(.Ok(acc))
+        }
+        HFN_CORE_ADD_PROMOTE => {
+            let acc = args[0]
+            for i in 1..argc {
+                let rhs = args[i]
+                if acc.is_fixnum() && rhs.is_fixnum() {
+                    acc = jolt.vm.ops.make_long(mut vm.heap, acc.as_fixnum() + rhs.as_fixnum())
+                } else {
+                    match jolt.vm.ops.add_promote(mut vm.heap, acc, rhs) {
+                        .Ok(v) => acc = v
+                        .Err(m) => return .Some(fast_map_err(mut vm, .Err(m)))
+                    }
+                }
+            }
+            .Some(.Ok(acc))
+        }
+        HFN_CORE_SUB_PROMOTE => {
+            let acc = args[0]
+            for i in 1..argc {
+                let rhs = args[i]
+                if acc.is_fixnum() && rhs.is_fixnum() {
+                    acc = jolt.vm.ops.make_long(mut vm.heap, acc.as_fixnum() - rhs.as_fixnum())
+                } else {
+                    match jolt.vm.ops.sub_promote(mut vm.heap, acc, rhs) {
+                        .Ok(v) => acc = v
+                        .Err(m) => return .Some(fast_map_err(mut vm, .Err(m)))
+                    }
+                }
+            }
+            .Some(.Ok(acc))
+        }
+        HFN_CORE_MUL_PROMOTE => {
+            let acc = args[0]
+            for i in 1..argc {
+                let rhs = args[i]
+                if acc.is_fixnum() && rhs.is_fixnum() {
+                    let lx = acc.as_fixnum()
+                    let rx = rhs.as_fixnum()
+                    if lx == 0 || rx == 0 {
+                        acc = jolt.vm.value.JVal.fixnum(0)
+                        continue
+                    }
+                    if lx >= -8388608 && lx <= 8388607 && rx >= -8388608 && rx <= 8388607 {
+                        acc = jolt.vm.value.JVal.fixnum(lx * rx)
+                        continue
+                    }
+                }
+                match jolt.vm.ops.mul_promote(mut vm.heap, acc, rhs) {
+                    .Ok(v) => acc = v
+                    .Err(m) => return .Some(fast_map_err(mut vm, .Err(m)))
+                }
+            }
+            .Some(.Ok(acc))
+        }
+        HFN_CORE_BIT_AND => {
+            let acc = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0
+            for i in 1..argc {
+                acc = jolt.vm.ops.bit_and(acc, jolt.vm.ops.as_i64_exact(vm.heap, args[i]) ?? 0)
+            }
+            .Some(.Ok(jolt.vm.ops.make_long(mut vm.heap, acc)))
+        }
+        HFN_CORE_BIT_OR => {
+            let acc = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0
+            for i in 1..argc {
+                acc = jolt.vm.ops.bit_or(acc, jolt.vm.ops.as_i64_exact(vm.heap, args[i]) ?? 0)
+            }
+            .Some(.Ok(jolt.vm.ops.make_long(mut vm.heap, acc)))
+        }
+        HFN_CORE_BIT_XOR => {
+            let acc = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0
+            for i in 1..argc {
+                acc = jolt.vm.ops.bit_xor(acc, jolt.vm.ops.as_i64_exact(vm.heap, args[i]) ?? 0)
+            }
+            .Some(.Ok(jolt.vm.ops.make_long(mut vm.heap, acc)))
+        }
+        _ => .None
+    }
 }
 
 priv fn invoke_fast_builtin_regs(
@@ -5945,6 +6150,17 @@ priv fn invoke_fast_builtin_regs(
             }
         }
         if fast_eval_small(mut vm, host_fn_id, argc, a0, a1, a2, a3) is .Some(res) {
+            return match res {
+                .Ok(v) => complete_call_with_value(mut vm, slot, ret_reg, v, is_tail)
+                .Err(exc) => raise_exc(mut vm, slot, exc)
+            }
+        }
+    } else if is_variadic_pure_arith_hfn(host_fn_id) {
+        let args_v: Vec<jolt.vm.value.JVal> = Vec.with_capacity(argc)
+        for i in 0..argc {
+            args_v.push(vm.fibers[su].regs[arg_base + i])
+        }
+        if try_call_pure_builtin(mut vm, host_fn_id, args_v) is .Some(res) {
             return match res {
                 .Ok(v) => complete_call_with_value(mut vm, slot, ret_reg, v, is_tail)
                 .Err(exc) => raise_exc(mut vm, slot, exc)

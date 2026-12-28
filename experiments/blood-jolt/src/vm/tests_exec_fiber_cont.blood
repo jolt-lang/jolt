@@ -3358,3 +3358,259 @@ test "jolt_vm_wave1_multishot_replay_inside_replay_safe_host_cont" {
     assert vm.fibers[slot.to_u64()].result.as_fixnum() == 326
     jolt.vm.heap.pop_roots(mut vm.heap, rmark)
 }
+
+test "jolt_vm_trimmed_multishot_snapshot_and_gc" {
+    // Verify enter_call_cc_multishot ALWAYS trims snapshot registers to the live window,
+    // does not copy high-water dead registers, preserves nested frames + ret_reg across
+    // multiple resumptions, and stays GC-safe.
+    let vm = jolt.vm.eval.Vm.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let h_inspect_gc = jolt.vm.eval.register_host_fn(mut vm, "w2_inspect_gc")
+
+    let saved_k = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: nil_v, meta: nil_v, validator: nil_v, watches: nil_v })
+    let out_log = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: vm.heap.empty_vec_val, meta: nil_v, validator: nil_v, watches: nil_v })
+    let live_tag = jolt.vm.heap.alloc_string(mut vm.heap, "live-outer-frame-val")
+    let rmark = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, saved_k)
+    jolt.vm.heap.push_root(mut vm.heap, out_log)
+
+    // bloat(): max_regs = 256; writes fixnum into r250 to force fiber.regs high-water >= 256, returns 1
+    let bloat_code: Vec<u32> = []
+    jolt.vm.bytecode.push_wide_const(mut bloat_code, 250u16, 0u32)
+    bloat_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 1i16))
+    bloat_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+    let bloat_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("w2_bloat", 256, 0, move bloat_code, [jolt.vm.value.JVal.fixnum(999)])).ok() ?? 0u32
+
+    // cap(k): (reset! saved_k k), return 5
+    let cap_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("w2_cap", 4, 1, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 5i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [saved_k])).ok() ?? 0u32
+
+    // inner(x): max_regs = 6
+    //   r0 = x (20)
+    //   r1 = cap_cl
+    //   r2 = (call/cc cap_cl)   ;; lands resumed value into ret_reg = 2
+    //   r3 = r0 + r2
+    //   return r3
+    let inner_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("w2_inner", 6, 1, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_MULTISHOT, 2u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 3u8, 0u8, 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    ], [mk_closure(mut vm, cap_pid)])).ok() ?? 0u32
+
+    // outer(): max_regs = 10
+    //   r0 = 100
+    //   r1 = live_tag (heap string surviving GC via snapshot!)
+    //   r2 = bloat_cl; call bloat() -> forces fiber.regs high-water >= 256
+    //   r3 = inner_cl; r4 = 20; r5 = inner(20)
+    //   r6 = r0 + r5             ;; 100 + (20 + resumed_val)
+    //   r7 = [r6, r1]
+    //   conj r7 onto out_log atom
+    //   call h_inspect_gc()      ;; verifies snapshot len & runs GC before resumes!
+    //   if count(@out_log) == 1 -> invoke @saved_k with 10
+    //   if count(@out_log) == 2 -> invoke @saved_k with 30
+    //   return r6
+    let outer_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 100i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 0u8),
+        // Call inner(20)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 3u8, 2u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 4u8, 20i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 5u8, 3u8, 1u8),
+        // r6 = r0 + r5
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 6u8, 0u8, 5u8),
+        // r7 = [r6 r1] via OP_MAKE_VEC
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 6u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_VEC, 7u8, 7u8, 2u8),
+        // r8 = conj(@out_log, r7); reset! out_log r8 (args in r10, r11 for A=9)
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 8u8, 3u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 8u8, 8u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CONJ, 8u8, 8u8, 7u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 10u8, 3u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 8u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 9u8, jolt.vm.fiber.HFN_ATOM_RESET.to_u8(), 2u8)
+    ]
+    jolt.vm.bytecode.push_wide_reg(mut outer_code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, 9u16, h_inspect_gc.to_u16(), 0u32)
+    // r9 = count(r8)
+    outer_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_COUNT, 9u8, 8u8, 0u8))
+    // if r9 == 1 -> call @saved_k(10)
+    outer_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 7u8, 1i16))
+    outer_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_EQ, 7u8, 9u8, 7u8))
+    outer_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 7u8, 4i16))
+    outer_code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 7u8, 4u16))
+    outer_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 7u8, 7u8, 0u8))
+    outer_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 8u8, 10i16))
+    outer_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 7u8, 7u8, 1u8))
+    // if r9 == 2 -> call @saved_k(30)
+    outer_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 7u8, 2i16))
+    outer_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_EQ, 7u8, 9u8, 7u8))
+    outer_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 7u8, 4i16))
+    outer_code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 7u8, 4u16))
+    outer_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 7u8, 7u8, 0u8))
+    outer_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 8u8, 30i16))
+    outer_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 7u8, 7u8, 1u8))
+    outer_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 6u8, 0u8, 0u8))
+
+    let outer_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("w2_outer", 12, 0, move outer_code, [
+        live_tag,
+        mk_closure(mut vm, bloat_pid),
+        mk_closure(mut vm, inner_pid),
+        out_log,
+        saved_k
+    ])).ok() ?? 0u32
+
+    let fh = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, outer_pid), 0u32).ok() ?? nil_v
+    let slot = jolt.vm.fiber.resolve_fiber_slot(vm, fh) ?? 0u32
+
+    let inspected_snap = false
+    jolt.vm.eval.run_scheduler_with(mut vm) { mut vm2, hid, _args =>
+        if hid == h_inspect_gc {
+            if !inspected_snap {
+                inspected_snap = true
+                assert !vm2.conts.is_empty() && vm2.conts[0].alive
+                // High-water fiber regs grew >= 256 from bloat(), while snapshot MUST be trimmed!
+                // Active frames at capture: boot(2) + outer(10) + inner(6) = 18 regs!
+                assert vm2.fibers[slot.to_u64()].regs.len() >= 256u64
+                let snap_regs_len = vm2.conts[0].regs.len()
+                assert snap_regs_len <= 20u64
+                let top_idx = vm2.conts[0].frames.len() - 1
+                let top_f = vm2.conts[0].frames[top_idx]
+                let expected_end = top_f.base.to_u64() + jolt.vm.eval.frame_reg_span(vm2, top_f)
+                assert snap_regs_len == expected_end
+            }
+            // Trigger GC between resumptions to confirm snapshot roots keep nested frame values alive.
+            let _ = jolt.vm.eval.collect_vm_gc(mut vm2)
+        }
+        .Ok(jolt.vm.value.JVal.nil())
+    }
+    assert inspected_snap
+    assert vm.fibers[slot.to_u64()].state is .Done
+    // Last visit: 100 + (20 + 30) = 150
+    assert vm.fibers[slot.to_u64()].result.as_fixnum() == 150
+
+    // Verify all 3 visits produced [125 "live-outer-frame-val"], [130 ...], [150 ...]
+    if vm.heap.objs[out_log.as_obj_id().to_u64()].obj is .Atom { val: log_vec, .. } {
+        assert jolt.vm.ops.vec_count(vm.heap, log_vec) == 3u32
+        let e0 = jolt.vm.ops.vec_nth(vm.heap, log_vec, 0u32).ok() ?? nil_v
+        let e1 = jolt.vm.ops.vec_nth(vm.heap, log_vec, 1u32).ok() ?? nil_v
+        let e2 = jolt.vm.ops.vec_nth(vm.heap, log_vec, 2u32).ok() ?? nil_v
+        assert (jolt.vm.ops.vec_nth(vm.heap, e0, 0u32).ok() ?? nil_v).as_fixnum() == 125
+        assert (jolt.vm.ops.vec_nth(vm.heap, e1, 0u32).ok() ?? nil_v).as_fixnum() == 130
+        assert (jolt.vm.ops.vec_nth(vm.heap, e2, 0u32).ok() ?? nil_v).as_fixnum() == 150
+        let s2 = jolt.vm.ops.vec_nth(vm.heap, e2, 1u32).ok() ?? nil_v
+        assert s2.is_string()
+        assert jolt.vm.intern.get_str(vm.heap.intern.strings, s2.as_string_id()) == "live-outer-frame-val"
+    } else {
+        assert false
+    }
+
+    // Also verify trimming when vm.external_gc_driver == false via direct fiber stepping:
+    assert !vm.external_gc_driver
+    let direct_cap_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("w2_direct_cap", 4, 1, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 77i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [])).ok() ?? 0u32
+    let direct_main_pid = jolt.vm.eval.register_proto(mut vm, mk_proto("w2_direct_main", 5, 0, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_CC_MULTISHOT, 2u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ], [mk_closure(mut vm, direct_cap_pid)])).ok() ?? 0u32
+    let conts_before = vm.conts.len()
+    let dfh = jolt.vm.fiber.spawn_fiber(mut vm, mk_closure(mut vm, direct_main_pid), 0u32).ok() ?? nil_v
+    let dslot = jolt.vm.fiber.resolve_fiber_slot(vm, dfh) ?? 0u32
+    jolt.vm.stack.ensure_regs(mut vm.fibers[dslot.to_u64()], 300u64)
+    vm.cur_fiber_slot = dslot
+    vm.fibers[dslot.to_u64()].state = .Running
+    vm.fibers[dslot.to_u64()].mutator_state = .Running
+    let direct_res = nil_v
+    loop {
+        match jolt.vm.eval.step_current_fiber_one(mut vm, 0u64) {
+            .Continue => ()
+            .FinishDone(v) => { direct_res = v; break }
+            _ => { assert false; break }
+        }
+    }
+    assert direct_res.as_fixnum() == 77
+    assert vm.conts.len() > conts_before
+    let dsnap = vm.conts[conts_before]
+    assert dsnap.regs.len() <= 10u64
+    let dtop = dsnap.frames[dsnap.frames.len() - 1]
+    assert dsnap.regs.len() == dtop.base.to_u64() + jolt.vm.eval.frame_reg_span(vm, dtop)
+
+    // Direct unit checks on clone_snapshot_from_fiber_tail_bounded clamping & 0-bound
+    let f_ref = vm.fibers[dslot.to_u64()]
+    let snap_zero = jolt.vm.stack.clone_snapshot_from_fiber_tail_bounded(f_ref, 0u64, 0u16, 0u32, false)
+    assert snap_zero.regs.is_empty()
+    let snap_clamp = jolt.vm.stack.clone_snapshot_from_fiber_tail_bounded(f_ref, 999999u64, 0u16, 0u32, false)
+    assert snap_clamp.regs.len() == f_ref.regs.len()
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+}
+
+priv fn w2_fx(n: i64) -> jolt.vm.value.JVal {
+    jolt.vm.value.JVal.fixnum(n)
+}
+
+test "jolt_vm_variadic_pure_builtins_and_gc_sweep_pool" {
+    let vm = jolt.vm.eval.Vm.new()
+
+    // Variadic >= 5 args for all 9 pure arithmetic/bitwise builtins
+    let r_add = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_ADD, [w2_fx(1), w2_fx(2), w2_fx(3), w2_fx(4), w2_fx(5), w2_fx(6)])
+    assert r_add is .Some(.Ok(v)) && v.as_fixnum() == 21
+
+    let r_sub = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_SUB, [w2_fx(100), w2_fx(10), w2_fx(20), w2_fx(30), w2_fx(5), w2_fx(1)])
+    assert r_sub is .Some(.Ok(v)) && v.as_fixnum() == 34
+
+    let r_mul = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_MUL, [w2_fx(1), w2_fx(2), w2_fx(3), w2_fx(4), w2_fx(5)])
+    assert r_mul is .Some(.Ok(v)) && v.as_fixnum() == 120
+
+    let max_l = jolt.vm.ops.make_long(mut vm.heap, 9223372036854775807)
+    let min_l = jolt.vm.ops.make_long(mut vm.heap, -9223372036854775808)
+
+    // Checked add overflows at 5 args; promoting add promotes to BigInt
+    let r_add_ovf = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_ADD, [max_l, w2_fx(0), w2_fx(0), w2_fx(0), w2_fx(1)])
+    assert r_add_ovf is .Some(.Err(e)) && jolt.vm.eval.throwable_class_id(vm.heap, e) == jolt.vm.var_ns.CLASS_ARITHMETIC
+
+    let r_addp = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_ADD_PROMOTE, [max_l, w2_fx(1), w2_fx(2), w2_fx(3), w2_fx(4)])
+    assert r_addp is .Some(.Ok(vp)) && jolt.vm.ops.is_bigint_obj(vm.heap, vp)
+
+    let r_subp = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_SUB_PROMOTE, [min_l, w2_fx(1), w2_fx(2), w2_fx(3), w2_fx(4)])
+    assert r_subp is .Some(.Ok(vp)) && jolt.vm.ops.is_bigint_obj(vm.heap, vp)
+
+    let r_mulp = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_MUL_PROMOTE, [w2_fx(1000000), w2_fx(1000000), w2_fx(1000000), w2_fx(5), w2_fx(2)])
+    assert r_mulp is .Some(.Ok(vp)) && jolt.vm.ops.is_bigint_obj(vm.heap, vp)
+
+    // Small arities for promote builtins (0, 1, 2, 3, 4 args)
+    assert jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_ADD_PROMOTE, []) is .Some(.Ok(v)) && v.as_fixnum() == 0
+    assert jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_MUL_PROMOTE, []) is .Some(.Ok(v)) && v.as_fixnum() == 1
+    assert jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_SUB_PROMOTE, []) is .Some(.Err(e)) && jolt.vm.eval.throwable_class_id(vm.heap, e) == jolt.vm.var_ns.CLASS_ARITY
+    assert jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_SUB_PROMOTE, [min_l]) is .Some(.Ok(vp)) && jolt.vm.ops.is_bigint_obj(vm.heap, vp)
+
+    let r_band = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_BIT_AND, [w2_fx(255), w2_fx(127), w2_fx(63), w2_fx(31), w2_fx(15)])
+    assert r_band is .Some(.Ok(v)) && v.as_fixnum() == 15
+
+    let r_bor = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_BIT_OR, [w2_fx(1), w2_fx(2), w2_fx(4), w2_fx(8), w2_fx(16)])
+    assert r_bor is .Some(.Ok(v)) && v.as_fixnum() == 31
+
+    let r_bxor = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_CORE_BIT_XOR, [w2_fx(1), w2_fx(2), w2_fx(4), w2_fx(8), w2_fx(15)])
+    assert r_bxor is .Some(.Ok(v)) && v.as_fixnum() == 0
+
+    // GC sweep recycling pool cap (MAX_RECYCLED_VECS == 16384) & full-pool fast skip path
+    assert jolt.vm.heap.MAX_RECYCLED_VECS == 16384u64
+    let live_before = vm.heap.live_objs
+    for i in 0..17000u64 {
+        let _ = jolt.vm.ops.vec_from_slice(mut vm.heap, [w2_fx(i.to_i64())])
+    }
+    let stats = jolt.vm.gc.collect_with_roots(mut vm.heap, [])
+    assert stats.freed_objs >= 17000u64
+    assert vm.heap.free_jval_vecs.len() == jolt.vm.heap.MAX_RECYCLED_VECS
+    assert vm.heap.live_objs <= live_before
+}

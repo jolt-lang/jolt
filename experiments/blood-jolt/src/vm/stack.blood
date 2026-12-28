@@ -386,9 +386,22 @@ pub fn truncate_host_cb_stack_to(mut f: Fiber, max_frame_idx: u32) {
     }
 }
 
-pub fn clone_snapshot_from_fiber_tail(f: Fiber, ret_reg: u16, resume_pc: u32, tail_return: bool) -> MultiShotSnapshot {
-    let r: Vec<jolt.vm.value.JVal> = Vec.with_capacity(f.regs.len())
-    Vec.append_copy(mut r, f.regs)
+pub fn clone_snapshot_from_fiber_tail_bounded(
+    f: Fiber,
+    max_regs: u64,
+    ret_reg: u16,
+    resume_pc: u32,
+    tail_return: bool
+) -> MultiShotSnapshot {
+    let copy_len = if max_regs < f.regs.len() { max_regs } else { f.regs.len() }
+    let r: Vec<jolt.vm.value.JVal> = Vec.with_capacity(copy_len)
+    if copy_len == f.regs.len() {
+        Vec.append_copy(mut r, f.regs)
+    } else {
+        for i in 0..copy_len {
+            r.push(f.regs[i])
+        }
+    }
     let fr: Vec<CallFrame> = Vec.with_capacity(f.frames.len())
     Vec.append_copy(mut fr, f.frames)
     if !fr.is_empty() {
@@ -433,6 +446,10 @@ pub fn clone_snapshot_from_fiber_tail(f: Fiber, ret_reg: u16, resume_pc: u32, ta
         entry_epoch: f.entry_epoch
         tail_return
     }
+}
+
+pub fn clone_snapshot_from_fiber_tail(f: Fiber, ret_reg: u16, resume_pc: u32, tail_return: bool) -> MultiShotSnapshot {
+    clone_snapshot_from_fiber_tail_bounded(f, f.regs.len(), ret_reg, resume_pc, tail_return)
 }
 
 pub fn clone_snapshot_from_fiber(f: Fiber, ret_reg: u16, resume_pc: u32) -> MultiShotSnapshot {
