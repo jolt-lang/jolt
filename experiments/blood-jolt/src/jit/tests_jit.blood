@@ -10436,6 +10436,46 @@ test "jolt_jit_closure_cells_trace_and_forward_the_third_capture" {
     }
 }
 
+test "jolt_jit_lazy_head_branches_preserve_steps_and_fallbacks" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !(jolt.jit.host.detect_target().arch is .Arm64) { return }
+            for quantum in [1u64, 6, 7, 8, 9, 10000] {
+                for kind in 0..4u64 {
+                    let vm = jolt.vm.eval.Vm.new()
+                    let nil = jolt.vm.value.JVal.nil()
+                    let head = jolt.vm.heap.alloc_obj(mut vm.heap, .Cons { first: nil, more: nil, meta: nil })
+                    let thunk = jolt.vm.value.JVal.fixnum(77)
+                    let input = if kind == 0 { head } else if kind == 1 { nil } else {
+                        jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq {
+                            thunk, seq_val: head, realized: kind == 2, meta: nil
+                        })
+                    }
+                    let pb = jolt.rt.seq_transduce.ProtoBuilder.new("probe-head", "test", 3)
+                    pb.add_arity(1, false)
+                    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 0, 0)
+                    pb.emit_call_host(1, jolt.vm.eval.HFN_ST_LAZY_UNWRAP, 1)
+                    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 0, 1, 0)
+                    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 0, 0)
+                    pb.emit_call_host(1, jolt.vm.eval.HFN_ST_LAZY_THUNK, 1)
+                    let ready = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1)
+                    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+                    pb.patch_jump(ready, pb.pc())
+                    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 0, 0)
+                    pb.emit_call_host(1, jolt.vm.eval.HFN_ST_SEQ_CLASSIFY, 1)
+                    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+                    let pid = pb.finish(mut vm)
+                    vm.protos[pid.to_u64()].call_count = 5
+                    let (res, steps, _, _) = run_sparkplug_test_vm(mut vm, pid, [input], quantum, 1)
+                    let want = if kind == 3 { thunk } else { jolt.vm.value.JVal.fixnum(if kind == 1 { 0 } else { 3 }) }
+                    assert res.ok() == .Some(want)
+                    assert steps == (if kind == 3 { 7u64 } else { 9u64 })
+                }
+            }
+        }
+    }
+}
+
 test "jolt_jit_lazy_cell_publishes_thunk_and_shared_identity" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

@@ -1716,6 +1716,67 @@ priv fn sp_seq_presence_only(plan: jolt.jit.plan.JitPlan, i: u64, dst: u16) -> b
     (live & (1u64 << dst.to_u64())) == 0u64
 }
 
+// Fuse the common branches of emit_realize_head_to_cls. A fresh lazy
+// proceeds to its normal thunk call, a cons to its ready continuation.
+// Never skip a call to user code or a poll. Keep all original entries for
+// misses, small quanta, shared realization and continuation resumption.
+priv fn emit_sp_lazy_head(
+    mut a: jolt.jit.arm64_asm.AsmBuf, plan: jolt.jit.plan.JitPlan,
+    labels: [u64], i: u64, base: u16
+) {
+    if i + 5 >= plan.insns.len() || plan.block_offset[i + 5] != 0 { return }
+    let .Move { dst: src, src: from } = plan.insns[i + 1].op else { return }
+    if src == base || from != base { return }
+    let arg = base + 1
+    let arg_move: jolt.jit.plan.PlanOp = .Move { dst: arg, src }
+    if plan.insns[i + 2].op != arg_move { return }
+    let thunk: jolt.jit.plan.PlanOp = .CallHost {
+        base_reg: base, host_fn_id: jolt.vm.eval.HFN_ST_LAZY_THUNK, argc: 1
+    }
+    if plan.insns[i + 3].op != thunk { return }
+    let .JumpIfNil { cond, target_pc, is_backedge: false } = plan.insns[i + 4].op else { return }
+    if cond != base || target_pc.to_u64() >= plan.pc_to_insn.len() { return }
+    let target = plan.pc_to_insn[target_pc.to_u64()]
+    if target < 0 { return }
+    let ready = target.to_u64()
+    if ready + 2 >= plan.insns.len() || plan.block_offset[ready + 2] != 0 { return }
+    if plan.insns[ready].op != arg_move { return }
+    let classify: jolt.jit.plan.PlanOp = .CallHost {
+        base_reg: base, host_fn_id: jolt.vm.eval.HFN_ST_SEQ_CLASSIFY, argc: 1
+    }
+    if plan.insns[ready + 1].op != classify { return }
+    let prefix = plan.block_offset[i].to_u64()
+    if prefix + 7 > 4095 { return }
+    let slow = a.new_label()
+    let cons = a.new_label()
+    a.cmp_imm(jolt.jit.arm64_asm.REG_STEPS, (prefix + 7).to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LT, slow)
+    emit_sp_load_obj_meta(mut a, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, slow)
+    a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 0, 8)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CONS.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, cons)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LAZY_UNREALIZED.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, slow)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_MULTI_FIBER_LAZY))
+    let _ = a.cbnz_label(jolt.jit.arm64_asm.X15, slow)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, 8)
+    a.mov_imm64(jolt.jit.arm64_asm.X15, jolt.jit.host.JVAL_NIL)
+    a.cmp_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X15)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, slow)
+    emit_store_reg(mut a, jolt.jit.arm64_asm.X3, src, jolt.jit.arm64_asm.X15)
+    emit_store_reg(mut a, jolt.jit.arm64_asm.X4, base, jolt.jit.arm64_asm.X15)
+    emit_sub_steps(mut a, prefix + 5)
+    let _ = a.b_label(labels[i + 5])
+
+    a.bind_label(cons)
+    a.mov_imm64(jolt.jit.arm64_asm.X4, jolt.jit.host.JVAL_FIXNUM_PREFIX | 3)
+    emit_store_reg(mut a, jolt.jit.arm64_asm.X3, src, jolt.jit.arm64_asm.X15)
+    emit_store_reg(mut a, jolt.jit.arm64_asm.X4, base, jolt.jit.arm64_asm.X15)
+    emit_sub_steps(mut a, prefix + 7)
+    let _ = a.b_label(labels[ready + 2])
+    a.bind_label(slow)
+}
+
 // Stage a view at X10 over X3 with tag X9 and tail X0. Only a rootless vector has
 // both inline elements and, above two items, a flat tail descriptor.
 // Stack, subvector and trie views continue through the helper.
@@ -6141,6 +6202,9 @@ pub fn compile_sparkplug_arm64_full(
                 {
                     direct = true
                     emit_load_reg(mut a, jolt.jit.arm64_asm.X3, base_reg + 1, jolt.jit.arm64_asm.X15)
+                    if argc == 1 && host_fn_id == jolt.vm.eval.HFN_ST_LAZY_UNWRAP {
+                        emit_sp_lazy_head(mut a, plan, insn_labels, i, base_reg)
+                    }
                     let stub = jolt.jit.host.CTX_HOST1_STUB_ADDR
                     if argc == 2 {
                         emit_load_reg(mut a, jolt.jit.arm64_asm.X4, base_reg + 2, jolt.jit.arm64_asm.X15)
