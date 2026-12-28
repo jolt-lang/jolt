@@ -13,6 +13,13 @@ pub struct Program {
     comparison: Option<(Comparison, u8)>
     pub width: u64
     fields: [u8; 4]
+    // One numeric reducer may be reused across successive small folds.
+    // These are guards only. They never keep any heap objects alive.
+    source: u64
+    generation: u64
+    guard_count: u64
+    var_ids: [u32; 4]
+    roots: [u64; 4]
 }
 
 // Outside the fixnum range, hence unusable as a successful intermediate.
@@ -93,6 +100,7 @@ const UNSET: u8 = 255
 pub fn Program.new() -> Program {
     Program {
         regs: [0i64; 32], ops: [0u32; 32], count: 0, result: 0,
+        source: 0, generation: 0, guard_count: 0, var_ids: [0; 4], roots: [0; 4],
         edit_index: UNSET, comparison: .None, width: 0, fields: [0; 4]
     }
 }
@@ -110,6 +118,7 @@ pub fn prepare_mapping(
     mut lookup: jolt.vm.value.JVal
 ) -> bool {
     plan.count = 0
+    plan.guard_count = 0
     plan.comparison = .None
     plan.width = 0
     lookup = jolt.vm.value.JVal.nil()
@@ -309,6 +318,8 @@ priv fn prepare_expr(
                 p.consts[bx]
             }
             jolt.vm.bytecode.OP_GET_UPVAL => {
+                // Captures can change without rebinding any Var.
+                plan.guard_count = plan.var_ids.len() + 1
                 if bx >= upvalues.len() { return false }
                 upvalues.get(bx)
             }
@@ -324,6 +335,11 @@ priv fn prepare_expr(
                 if id >= vm.env.vars.len() || id == vm.env.ns_var_id.to_u64() { return false }
                 let cell = vm.env.vars[id]
                 if cell.ever_bound || cell.is_dynamic || !cell.is_bound { return false }
+                if plan.guard_count < plan.var_ids.len() {
+                    plan.var_ids[plan.guard_count] = id.to_u32()
+                    plan.roots[plan.guard_count] = cell.root.word
+                    plan.guard_count += 1
+                } else { plan.guard_count = plan.var_ids.len() + 1 }
                 cell.root
             }
             _ => {
@@ -357,6 +373,40 @@ priv fn prepare_expr(
         next += 1
     }
     false
+}
+
+priv fn can_reuse(vm: jolt.vm.eval.Vm) -> bool {
+    vm.proto_roots.enabled && vm.active_fiber_count <= 1 && !vm.multicore_active
+        && !vm.heap.tx_recording && vm.heap.arena_depth == 0
+}
+
+// A reducer may read nested helpers and numeric literals from ordinary
+// Vars. Recheck each read and reject captured or dynamic environments.
+// Only VMs with append-only code and stable object ids can use the cache.
+priv fn reusable(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> bool {
+    if !can_reuse(vm) { return false }
+    let plan = vm.numeric_reducer
+    if plan.source == 0 || plan.source != f.word || plan.generation != vm.heap.mirror_gen
+        || plan.guard_count > plan.var_ids.len() { return false }
+    for i in 0..plan.guard_count {
+        let id = plan.var_ids[i].to_u64()
+        if id >= vm.env.vars.len() || id == vm.env.ns_var_id.to_u64() { return false }
+        let cell = vm.env.vars[id]
+        if cell.ever_bound || cell.is_dynamic || !cell.is_bound || cell.root.word != plan.roots[i] { return false }
+    }
+    true
+}
+
+priv fn prepare_reducer(mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> bool {
+    if reusable(vm, f) { return true }
+    let plan = Program.new()
+    if !prepare(mut plan, vm, f, 2) { return false }
+    if can_reuse(vm) {
+        plan.source = f.word
+        plan.generation = vm.heap.mirror_gen
+    }
+    vm.numeric_reducer = move plan
+    true
 }
 
 @inline(always)
@@ -406,10 +456,11 @@ pub fn try_indexed(
     if stride == 0 && init.is_obj() && f.is_host_fn() && f.as_host_fn_id() == jolt.vm.eval.HFN_ST_CONJ {
         return jolt.vm.chunk.append_vector(mut vm.heap, init, coll, first.to_u32(), n)
     }
-    if n < 8 { return miss }
-    let plan = Program.new()
+    // Keep short list and indexed arithmetic reductions on the same path.
+    // Building a transient only pays for itself on longer sequences.
+    if n < 3 || (n < 8 && !init.is_fixnum()) { return miss }
     if init.is_fixnum() {
-        if !prepare(mut plan, vm, f, 2) { return miss }
+        if !prepare_reducer(mut vm, f) { return miss }
         let acc = init.as_fixnum()
         if stride == 0 {
             let pos = first.to_u64()
@@ -418,18 +469,19 @@ pub fn try_indexed(
                 let .Some(words) = jolt.vm.ops.vec_chunk(vm.heap, coll, pos.to_u32()) else { return miss }
                 let size = std.num.min(end - pos, words.len())
                 if size == 0 { return miss }
-                acc = reduce_words(mut plan, acc, words[0..size])
+                acc = reduce_words(mut vm.numeric_reducer, acc, words[0..size])
                 if acc == MISS { return miss }
                 pos += size
             }
         } else {
             for i in 0..n {
-                acc = run(mut plan, acc, first + i.to_i64() * stride)
+                acc = run(mut vm.numeric_reducer, acc, first + i.to_i64() * stride)
                 if acc == MISS { return miss }
             }
         }
         return jolt.vm.value.JVal.fixnum(acc)
     }
+    let plan = Program.new()
     let next = 2u8
     let fuel = 64u8
     let lookup = miss
@@ -469,7 +521,7 @@ pub fn try_indexed(
 }
 
 // No callbacks, allocations, reduction markers or traversal of the tail.
-pub fn try_reduce(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.value.JVal, coll: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+pub fn try_reduce(mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.value.JVal, coll: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     let miss = jolt.vm.value.JVal.nil()
     if !init.is_fixnum() || !coll.is_obj() { return miss }
     let u = coll.as_obj_id().to_u64()
@@ -478,8 +530,7 @@ pub fn try_reduce(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.valu
         // Only consume a complete, bounded, proper list. Never speculate
         // through Cons cells, lazy tails or user seqables.
         if count < 3 || count > jolt.vm.fold.BATCH { return miss }
-        let plan = Program.new()
-        if !prepare(mut plan, vm, f, 2) { return miss }
+        if !prepare_reducer(mut vm, f) { return miss }
         let acc = init.as_fixnum()
         let cur = coll
         for _ in 0..count {
@@ -488,7 +539,7 @@ pub fn try_reduce(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.valu
             if i >= vm.heap.objs.len() || !vm.heap.objs[i].alive { return miss }
             let .List { first, rest, .. } = vm.heap.objs[i].obj else { return miss }
             if !first.is_fixnum() { return miss }
-            acc = run(mut plan, acc, first.as_fixnum())
+            acc = run(mut vm.numeric_reducer, acc, first.as_fixnum())
             if acc == MISS { return miss }
             cur = rest
         }
@@ -498,10 +549,9 @@ pub fn try_reduce(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.valu
     let .ChunkedSeq { chunk_vec, offset, len, .. } = vm.heap.objs[u].obj else { return miss }
     if offset >= len || len - offset > 32 { return miss }
     let n = (len - offset).to_u64()
+    if !prepare_reducer(mut vm, f) { return miss }
     let .Some(words) = jolt.vm.ops.vec_chunk(vm.heap, chunk_vec, offset) else { return miss }
     if words.len() < n { return miss }
-    let plan = Program.new()
-    if !prepare(mut plan, vm, f, 2) { return miss }
-    let acc = reduce_words(mut plan, init.as_fixnum(), words[0..n])
+    let acc = reduce_words(mut vm.numeric_reducer, init.as_fixnum(), words[0..n])
     if acc == MISS { miss } else { jolt.vm.value.JVal.fixnum(acc) }
 }

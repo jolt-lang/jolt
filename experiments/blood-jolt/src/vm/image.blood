@@ -4258,6 +4258,7 @@ priv fn thaw_vm_inner(
         env: move env
         protos: move protos
         proto_roots: jolt.vm.gc.ProtoRoots.new()
+        numeric_reducer: jolt.vm.chunk_math.Program.new()
         macro_call_protos: Map.new()
         ics: move ics
         fibers: []

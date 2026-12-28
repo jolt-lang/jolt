@@ -327,6 +327,7 @@ pub struct Vm {
     pub env: jolt.vm.var_ns.VmEnv
     pub protos: Vec<jolt.vm.bytecode.FnProto>
     pub proto_roots: jolt.vm.gc.ProtoRoots
+    pub numeric_reducer: jolt.vm.chunk_math.Program
     // Process-local CALL/RETURN wrappers, indexed by macro argument count.
     pub macro_call_protos: Map<u16, u32>
     pub ics: jolt.vm.bytecode.IcTable
@@ -699,6 +700,14 @@ pub fn is_valid_force_proto(proto: jolt.vm.bytecode.FnProto, expected_id: u32, e
         && ar.max_regs == 3u16
 }
 
+// Imports and aborted installs can replace prototypes without changing
+// their indices. Drop all derived state before reusing the slots.
+pub fn Vm.invalidate_proto_caches(mut vm: Vm) {
+    vm.proto_roots.invalidate()
+    vm.numeric_reducer = jolt.vm.chunk_math.Program.new()
+    vm.macro_call_protos.clear()
+}
+
 pub fn Vm.new() -> Vm {
     let heap = jolt.vm.heap.Heap.new()
     let env = jolt.vm.var_ns.VmEnv.new(mut heap)
@@ -707,6 +716,7 @@ pub fn Vm.new() -> Vm {
         env: move env
         protos: []
         proto_roots: jolt.vm.gc.ProtoRoots.new()
+        numeric_reducer: jolt.vm.chunk_math.Program.new()
         macro_call_protos: Map.new()
         ics: jolt.vm.bytecode.IcTable.new()
         fibers: []
@@ -6408,7 +6418,7 @@ priv fn fast_eval_small(
                 }
                 return .Some(.Ok(jolt.vm.chunk.try_conj_chunk(mut vm.heap, a1, a2)))
             }
-            .Some(.Ok(jolt.vm.chunk_math.try_reduce(vm, a0, a1, a2)))
+            .Some(.Ok(jolt.vm.chunk_math.try_reduce(mut vm, a0, a1, a2)))
         }
         HFN_ST_TRY_CHUNK => {
             if argc != 4 { return .Some(.Ok(nil_v)) }

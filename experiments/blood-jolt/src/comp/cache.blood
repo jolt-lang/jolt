@@ -3035,8 +3035,7 @@ pub fn commit_install_tx(mut vm: jolt.vm.eval.Vm, move _tx: EnvInstallTx) {
 }
 
 pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
-    vm.proto_roots.invalidate()
-    vm.macro_call_protos.clear()
+    vm.invalidate_proto_caches()
     vm.protos.truncate(tx.orig_protos_len)
     vm.ics.get_var.truncate(tx.orig_get_var_ic_len)
     vm.ics.call_direct.truncate(tx.orig_call_direct_ic_len)
