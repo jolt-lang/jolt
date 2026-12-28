@@ -2635,31 +2635,18 @@ pub enum SeqElem {
     LongVal(i64)
 }
 
-priv fn range_integer(heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal) -> Option<i64> {
-    if x.is_fixnum() { return .Some(x.as_fixnum()) }
-    if !x.is_obj() { return .None }
-    let u = x.as_obj_id().to_u64()
-    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
-    match heap.objs[u].obj {
-        .Long64(n) => .Some(n)
-        .BigInt(b) => bigint_to_i64(b)
-        _ => .None
-    }
-}
-
 pub fn make_range(
     mut heap: jolt.vm.heap.Heap,
     start: jolt.vm.value.JVal, end: jolt.vm.value.JVal, step: jolt.vm.value.JVal
 ) -> jolt.vm.value.JVal {
     let nil_v = jolt.vm.value.JVal.nil()
-    // Chez normalizes integer inputs that fit in a long. Only bounded
-    // nonzero strides have a finite count and support the indexed path.
-    if range_integer(heap, start) is .Some(s) && range_integer(heap, end) is .Some(e)
-        && range_integer(heap, step) is .Some(st) {
+    // Keep generic arithmetic and element classes for BigInt, decimal
+    // and ratio inputs. Java collection equality observes those classes.
+    if as_i64_exact(heap, start) is .Some(s) && as_i64_exact(heap, end) is .Some(e)
+        && as_i64_exact(heap, step) is .Some(st) {
         if st == 0 {
-            let first = make_long(mut heap, s)
             return jolt.vm.heap.alloc_obj(mut heap, .Range {
-                start: first, end: nil_v, step: jolt.vm.value.JVal.fixnum(0), meta: nil_v
+                start, end: nil_v, step, meta: nil_v
             })
         }
         if (st > 0 && s >= e) || (st < 0 && s <= e) { return heap.empty_list_val }

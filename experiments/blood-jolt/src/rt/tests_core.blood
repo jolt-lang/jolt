@@ -519,12 +519,12 @@ test "jolt_rt_core_range_bounds_and_zero_step" {
     let src = """
     (mapv (fn [r] [(counted? r) (vec (take 3 r))])
           [(range 5 10 0) (range 5 2 0) (range 2 2 0) (range 3.5 4 0)
-           (range 0N 5N 0N) (range 0 5 0.0) (range 0N 3N)
+           (range 0N 5N 0N) (range 0 5 0.0) (range 0N 3N) (range 0 3 1N)
            (range 100000000000000000000N 100000000000000000002N) (range)])
     """
     let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
     expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
-        "[[false [5 5 5]] [false [5 5 5]] [false [2 2 2]] [false [3.5 3.5 3.5]] [false [0 0 0]] [false [0 0 0]] [true [0 1 2]] [false [100000000000000000000N 100000000000000000001N]] [false [0 1 2]]]")
+        "[[false [5 5 5]] [false [5 5 5]] [false [2 2 2]] [false [3.5 3.5 3.5]] [false [0N 0N 0N]] [false [0 0 0]] [false [0N 1N 2N]] [false [0 1N 2N]] [false [100000000000000000000N 100000000000000000001N]] [false [0 1 2]]]")
 }
 
 test "jolt_rt_core_counted_integer_ranges" {
