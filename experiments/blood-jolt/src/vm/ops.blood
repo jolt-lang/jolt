@@ -6641,36 +6641,7 @@ pub fn map_from_pairs_with_meta(mut heap: jolt.vm.heap.Heap, pairs: [(jolt.vm.va
             has_hash: false
         })
     }
-    let root: u32 = jolt.vm.value.NO_ID
-    let count: u32 = 0
-    let has_null = false
-    let null_val = jolt.vm.value.JVal.nil()
-    let edit_id = jolt.vm.heap.next_edit(mut heap)
-    for pair in pairs {
-        if pair.0.is_nil() {
-            if !has_null {
-                count += 1u32
-            }
-            has_null = true
-            null_val = pair.1
-        } else {
-            let h = hamt_key_hash(heap, pair.0)
-            let (nr, added, _) = hamt_assoc(mut heap, edit_id, root, 0u32, h, pair.0, pair.1)
-            root = nr
-            if added {
-                count += 1u32
-            }
-        }
-    }
-    jolt.vm.heap.alloc_obj(mut heap, .HashMap {
-        count
-        root
-        has_null
-        null_val
-        meta
-        hash_cache: 0
-        has_hash: false
-    })
+    build_hashmap_from_pairs(mut heap, pairs, meta)
 }
 
 pub fn map_from_pairs(mut heap: jolt.vm.heap.Heap, pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal)]) -> jolt.vm.value.JVal {
@@ -8685,6 +8656,26 @@ pub fn sorted_set_from_sorted_keys(mut heap: jolt.vm.heap.Heap, comparator: jolt
 
 pub fn set_empty(heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
     heap.empty_set_val
+}
+
+// `into #{}` normally builds a transient HAMT. Fill that same kind of
+// map directly from a vector tail to preserve iteration order, nil handling
+// and the representative chosen for equivalent keys.
+pub fn try_set_from_vector_tail(mut heap: jolt.vm.heap.Heap, from: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if !from.is_obj() || heap.arena_depth != 0 { return .None }
+    let u = from.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    let .Vector { count, tail_off, tail_len, .. } = heap.objs[u].obj else { return .None }
+    if count != tail_len.to_u32() || count > 32 { return .None }
+    if count == 0 { return .Some(heap.empty_set_val) }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let pairs = [(nil_v, nil_v); 32]
+    for i in 0..count.to_u64() {
+        let item = jolt.vm.value.JVal { word: heap.jval_slab.get(tail_off.to_u64() + i) }
+        pairs[i] = (item, item)
+    }
+    let map_val = build_hashmap_from_pairs(mut heap, pairs[0..count.to_u64()], nil_v)
+    .Some(jolt.vm.heap.alloc_obj(mut heap, .HashSet { map_val, meta: nil_v }))
 }
 
 pub fn set_from_slice_with_meta(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal], meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {

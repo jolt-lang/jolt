@@ -4727,6 +4727,11 @@ priv fn fast_coll_to_vec(mut vm: Vm, coll: jolt.vm.value.JVal) -> Result<jolt.vm
 }
 
 priv fn fast_eager_into(mut vm: Vm, to: jolt.vm.value.JVal, from: jolt.vm.value.JVal) -> Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> {
+    if to.word == vm.heap.empty_set_val.word {
+        if jolt.vm.ops.try_set_from_vector_tail(mut vm.heap, from) is .Some(s) {
+            return .Some(.Ok(s))
+        }
+    }
     // O(log n) RRB catvec fast path for `(into vec1 vec2)` (preserves `to` metadata).
     if to.is_obj() && from.is_obj() {
         let tu = to.as_obj_id().to_u64()

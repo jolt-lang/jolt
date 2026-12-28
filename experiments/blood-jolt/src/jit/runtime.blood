@@ -9247,6 +9247,13 @@ priv fn fast_sp_call_host_leaf(
     let v_flag = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64
     if aux32 == jolt.vm.eval.HFN_ST_EAGER_INTO && op_c == 2 {
         let dst = cur_local_base + op_a
+        if engine.burst_regs[dst + 1] == vm.heap.empty_set_val.word {
+            let from = jolt.vm.value.JVal { word: engine.burst_regs[dst + 2] }
+            if jolt.vm.ops.try_set_from_vector_tail(mut vm.heap, from) is .Some(s) {
+                engine.burst_regs[dst] = s.word
+                return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+            }
+        }
         if engine.burst_regs[dst + 1] == vm.heap.empty_vec_val.word {
             let from = jolt.vm.value.JVal { word: engine.burst_regs[dst + 2] }
             if from.is_obj() {

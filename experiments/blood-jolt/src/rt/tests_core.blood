@@ -514,6 +514,24 @@ test "jolt_rt_core_range_into_persistent_tail" {
         "[[[true 2 nil true] [true 3 0 true] [true 32 29 true] [true 34 31 true] [true 35 32 true] [true 7 140737488355325 true]] [false nil] [-9223372036854775808 -1 9223372036854775806]]")
 }
 
+test "jolt_rt_core_into_set_vector_tails" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [a (with-meta [9] {:name :a})
+          b (with-meta [9] {:name :b})
+          check (fn [xs]
+                  (let [s (set xs)
+                        ref (persistent! (reduce conj! (transient #{}) xs))]
+                    (and (= s ref (into #{} xs))
+                         (= (vec s) (vec ref))
+                         (= (meta (get s a)) (meta (get ref a))))))]
+      (mapv check [[] [nil] [nil 3 2 2 -1 nil :k false a b]
+                   (vec (range 32)) (vec (range 33)) (subvec [8 nil nil 1] 1)]))
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]), "[true true true true true true]")
+}
+
 test "jolt_rt_core_range_bounds_and_zero_step" {
     let (vm, rt) = boot_vm()
     let src = """
