@@ -2594,7 +2594,7 @@
 ;; A proxy that leaves get to the List it extends is read through its delegate.
 (define (list-get coll i)
   (cond ((iface-method coll "get" #f) => (lambda (m) (jolt-invoke m coll i)))
-        ((and (jreify? coll) (jreify-delegate coll)) => (lambda (d) (jolt-nth d i)))
+        ((reify-delegate coll) => (lambda (d) (jolt-nth d i)))
         (else (abstract-method-throw coll "get"))))
 (define (list-size coll)
   (cond ((iface-method coll "size" #f) => (lambda (m) (jnum->exact (jolt-invoke m coll))))
