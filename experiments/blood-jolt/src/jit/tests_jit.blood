@@ -10706,6 +10706,32 @@ test "jolt_jit_cell_ids_follow_heap_reuse_then_append" {
     }
 }
 
+test "jolt_jit_cell_cursor_predicts_fragmented_reuse_and_fresh_appends" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    for n in [1u64, 7, 2, 1, 3] {
+        for _ in 0..n { let _ = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: nil_v }) }
+        let keep = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: nil_v })
+        heap.host_roots.push(keep)
+    }
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.free_objs.len() == 14
+    let first_append = heap.objs.len()
+    let cursor = jolt.vm.heap.ObjIdCursor.new(heap)
+    let ids: Vec<u64> = []
+    for _ in 0..3u64 { ids.push(cursor.next(heap)) }
+    // Discover references while consuming the queue. The lookahead
+    // crosses both free-list boundaries and the end of the heap.
+    for i in 0..20u64 {
+        if i < 17 { ids.push(cursor.next(heap)) }
+        let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .MutCell { val: nil_v })
+        assert ids[i] == oid.to_u64()
+        cursor.pending -= 1
+    }
+    assert cursor.pending == 0 && heap.free_objs.len() == 0
+    assert ids[14] == first_append && ids[19] == first_append + 5
+}
+
 test "jolt_jit_cons_cells_reuse_collected_slots_without_overwriting_live_neighbors" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

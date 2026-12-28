@@ -882,6 +882,41 @@ pub fn next_obj_span(heap: Heap, maximum: u64) -> (u64, u64) {
     }
 }
 
+// Look ahead along the allocator's free spans, then the append area.
+// Only valid while the caller consumes exactly these ids in order, with
+// no intervening GC, callbacks or other object allocations.
+pub struct ObjIdCursor {
+    first: u64
+    limit: u64
+    older: u64
+    pub pending: u64
+}
+
+pub fn ObjIdCursor.new(heap: Heap) -> ObjIdCursor {
+    let (first, limit) = next_obj_span(heap, jolt.vm.value.NO_ID.to_u64())
+    ObjIdCursor { first, limit, older: heap.free_objs.older.len(), pending: 0 }
+}
+
+@inline(always)
+pub fn ObjIdCursor.next(mut cursor: ObjIdCursor, heap: Heap) -> u64 {
+    let id = cursor.first
+    cursor.first += 1
+    cursor.pending += 1
+    // Advance before the allocator can pop this span.
+    if cursor.first == cursor.limit {
+        if cursor.older != 0 {
+            cursor.older -= 1
+            let span = heap.free_objs.older[cursor.older]
+            cursor.first = span.0.to_u64()
+            cursor.limit = span.1.to_u64()
+        } else {
+            cursor.first = heap.objs.len()
+            cursor.limit = jolt.vm.value.NO_ID.to_u64()
+        }
+    }
+    id
+}
+
 pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
     let init_flags = if heap.arena_depth > 0u32 {
         match obj {

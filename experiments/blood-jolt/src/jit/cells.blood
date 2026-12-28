@@ -15,32 +15,31 @@ pub fn begin(limit: u64, heap: jolt.vm.heap.Heap) -> u64 {
     first | (end << 32)
 }
 
-// Staged cells have no native readers after the burst. Temporarily use
-// a spare mirror flag to mark escaping values so all three data words
-// remain available until the cell has been copied to the heap.
+// The future mirror slots form a FIFO in allocation order. Each newly
+// reached cell stores a forwarding address immediately, so a cycle or a
+// forward edge needs neither a provisional heap object nor a fixup pass.
 const ESCAPES: u64 = 1u64 << 14
 
 @inline(always)
-priv fn mark(mut table: Vec<u64>, mut work: Vec<u64>, base: u64, end: u64, word: u64) {
-    let v = jolt.vm.value.JVal { word }
-    if !v.is_obj() { return }
-    let id = v.as_obj_id().to_u64()
-    if id >= base && id < end {
-        let offset = id * jolt.jit.runtime.OF_WORDS
-        if (table[offset] & ESCAPES) == 0 {
-            table[offset] |= ESCAPES
-            work.push(offset)
-        }
-    }
-}
-
-@inline(always)
-priv fn resolve(table: [u64], base: u64, end: u64, word: u64) -> u64 {
+priv fn forward(
+    mut table: Vec<u64>, mut cursor: jolt.vm.heap.ObjIdCursor, heap: jolt.vm.heap.Heap,
+    base: u64, end: u64, word: u64
+) -> u64 {
     let v = jolt.vm.value.JVal { word }
     if !v.is_obj() { return word }
     let id = v.as_obj_id().to_u64()
     if id < base || id >= end { return word }
-    table[id * jolt.jit.runtime.OF_WORDS + jolt.jit.runtime.OF_WORD3]
+    let offset = id * jolt.jit.runtime.OF_WORDS
+    let link = offset + jolt.jit.runtime.OF_WORD3
+    if (table[offset] & ESCAPES) == 0 {
+        let dest = cursor.next(heap)
+        let real = dest * jolt.jit.runtime.OF_WORDS
+        table[real] = offset
+        table[real + jolt.jit.runtime.OF_WORD3] = table[link]
+        table[offset] |= ESCAPES
+        table[link] = jolt.vm.value.JVal.obj_id(dest.to_u32()).word
+    }
+    table[link]
 }
 
 priv fn active_frame_count(engine: jolt.jit.runtime.JitEngine, rc: u64) -> u64 {
@@ -214,24 +213,29 @@ pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.He
     let base = engine.obj_fast_len - WINDOW
     if end <= base { return }
 
-    // For the remaining cells, publish only the graph reachable from
-    // registers, the result and pending stores. Lazy realization can now
-    // introduce forward edges and cycles, so trace each live cell once.
-    let work: Vec<u64> = []
-    let fixups: Vec<u64> = []
+    // The reserved prefix, pending stores and active VM state are roots.
+    let cursor = jolt.vm.heap.ObjIdCursor.new(heap)
     for id in first..limit {
         let off = id * jolt.jit.runtime.OF_WORDS
         if engine.obj_fast[off] == REALIZED_META {
-            let ref_word = engine.obj_fast[off + jolt.jit.runtime.OF_WORD1]
-            mark(mut engine.obj_fast, mut work, base, end, ref_word)
-            fixups.push(id)
+            let w = off + jolt.jit.runtime.OF_WORD1
+            let old = engine.obj_fast[w]
+            let v = forward(mut engine.obj_fast, mut cursor, heap, base, end, old)
+            if v != old {
+                engine.obj_fast[w] = v
+                heap.objs[id].obj = .LazySeq {
+                    thunk: jolt.vm.value.JVal.nil(), seq_val: jolt.vm.value.JVal { word: v },
+                    realized: true, meta: jolt.vm.value.JVal.nil()
+                }
+            }
         }
     }
     let lazy = engine.sp_ctx[jolt.jit.host.CTX_PENDING_LAZY]
     while lazy != 0 {
         let off = lazy.to_u32().to_u64() * jolt.jit.runtime.OF_WORDS
-        let value = engine.obj_fast[off + jolt.jit.runtime.OF_WORD1]
-        mark(mut engine.obj_fast, mut work, base, end, value)
+        let word = off + jolt.jit.runtime.OF_WORD1
+        let old = engine.obj_fast[word]
+        engine.obj_fast[word] = forward(mut engine.obj_fast, mut cursor, heap, base, end, old)
         lazy = engine.obj_fast[off + jolt.jit.runtime.OF_WORD2]
     }
     let frames = active_frame_count(engine, rc)
@@ -245,84 +249,43 @@ pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.He
             (engine.obj_fast[entry] >> 16) & 0xFFFF
         } else { 1u64 }
     let staged = engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN]
-    for i in 0..regs { mark(mut engine.obj_fast, mut work, base, end, engine.burst_regs[i]) }
+    for i in 0..regs {
+        engine.burst_regs[i] = forward(mut engine.obj_fast, mut cursor, heap, base, end, engine.burst_regs[i])
+    }
     // A tail call can overwrite the register that held its own closure.
     for i in 0..frames {
-        mark(mut engine.obj_fast, mut work, base, end, engine.burst_frames[i * jolt.jit.runtime.NF_WORDS + jolt.jit.runtime.NF_CLOSURE])
+        let f = i * jolt.jit.runtime.NF_WORDS + jolt.jit.runtime.NF_CLOSURE
+        engine.burst_frames[f] = forward(mut engine.obj_fast, mut cursor, heap, base, end, engine.burst_frames[f])
     }
-    mark(mut engine.obj_fast, mut work, base, end, out)
+    engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD] = forward(mut engine.obj_fast, mut cursor, heap, base, end, out)
     for i in values..values + count {
-        let v = engine.obj_fast[i]
-        mark(mut engine.obj_fast, mut work, base, end, v)
+        let old = engine.obj_fast[i]
+        engine.obj_fast[i] = forward(mut engine.obj_fast, mut cursor, heap, base, end, old)
     }
-    for i in 0..staged { mark(mut engine.obj_fast, mut work, base, end, engine.tvec_stage_buf[i]) }
-
-    while !work.is_empty() {
-        let offset = work.pop() ?? 0u64
-        let x = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1]
-        let y = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2]
-        mark(mut engine.obj_fast, mut work, base, end, x)
-        mark(mut engine.obj_fast, mut work, base, end, y)
-        if uses_third_word(engine.obj_fast[offset]) {
-            let z = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3]
-            mark(mut engine.obj_fast, mut work, base, end, z)
-        }
+    for i in 0..staged {
+        engine.tvec_stage_buf[i] = forward(mut engine.obj_fast, mut cursor, heap, base, end, engine.tvec_stage_buf[i])
     }
-    for id in base..end {
-        let offset = id * jolt.jit.runtime.OF_WORDS
-        let flags = engine.obj_fast[offset]
-        engine.obj_fast[offset] = 0
-        if (flags & ESCAPES) == 0 { continue }
-        let raw = flags ^ ESCAPES
+    while cursor.pending > 0 {
+        let (dest, _) = jolt.vm.heap.next_obj_span(heap, 1)
+        let real = dest * jolt.jit.runtime.OF_WORDS
+        let offset = engine.obj_fast[real]
+        let raw = engine.obj_fast[offset] ^ ESCAPES
         let meta = if raw == STAGED_LAZY_META { LAZY_META } else { raw }
-        let first_word = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1]
-        let x = if meta == REALIZED_META { first_word } else { resolve(engine.obj_fast, base, end, first_word) }
-        let y = resolve(engine.obj_fast, base, end, engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2])
+        let x0 = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1]
+        let y0 = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2]
+        let x = forward(mut engine.obj_fast, mut cursor, heap, base, end, x0)
+        let y = forward(mut engine.obj_fast, mut cursor, heap, base, end, y0)
         let z = if uses_third_word(meta) {
-            resolve(engine.obj_fast, base, end, engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3])
+            let z0 = engine.obj_fast[real + jolt.jit.runtime.OF_WORD3]
+            forward(mut engine.obj_fast, mut cursor, heap, base, end, z0)
         } else { 0u64 }
         let oid = allocate(mut heap, meta, x, y, z)
-        if meta == REALIZED_META { fixups.push(oid.to_u64()) }
-        let real = oid.to_u64() * jolt.jit.runtime.OF_WORDS
+        assert oid.to_u64() == dest
+        cursor.pending -= 1
         engine.obj_fast[real] = meta
         engine.obj_fast[real + jolt.jit.runtime.OF_WORD1] = x
         engine.obj_fast[real + jolt.jit.runtime.OF_WORD2] = y
         engine.obj_fast[real + jolt.jit.runtime.OF_WORD3] = z
-        engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3] = jolt.vm.value.JVal.obj_id(oid).word
     }
-    // All surviving targets now have real ids, including references back
-    // through an enclosing cons. No GC, callback or poll can observe a
-    // provisional value before the end of publication.
-    for id in fixups {
-        let word = id * jolt.jit.runtime.OF_WORDS + jolt.jit.runtime.OF_WORD1
-        let v = resolve(engine.obj_fast, base, end, engine.obj_fast[word])
-        if v != engine.obj_fast[word] {
-            engine.obj_fast[word] = v
-            heap.objs[id].obj = .LazySeq {
-                thunk: jolt.vm.value.JVal.nil(), seq_val: jolt.vm.value.JVal { word: v },
-                realized: true, meta: jolt.vm.value.JVal.nil()
-            }
-        }
-    }
-    lazy = engine.sp_ctx[jolt.jit.host.CTX_PENDING_LAZY]
-    while lazy != 0 {
-        let off = lazy.to_u32().to_u64() * jolt.jit.runtime.OF_WORDS
-        let word = off + jolt.jit.runtime.OF_WORD1
-        engine.obj_fast[word] = resolve(engine.obj_fast, base, end, engine.obj_fast[word])
-        lazy = engine.obj_fast[off + jolt.jit.runtime.OF_WORD2]
-    }
-    for i in 0..regs {
-        engine.burst_regs[i] = resolve(engine.obj_fast, base, end, engine.burst_regs[i])
-    }
-    for i in 0..frames {
-        let f = i * jolt.jit.runtime.NF_WORDS + jolt.jit.runtime.NF_CLOSURE
-        engine.burst_frames[f] = resolve(engine.obj_fast, base, end, engine.burst_frames[f])
-    }
-    engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD] = resolve(engine.obj_fast, base, end, out)
-    for i in values..values + count {
-        engine.obj_fast[i] = resolve(engine.obj_fast, base, end, engine.obj_fast[i])
-    }
-    for i in 0..staged {
-        engine.tvec_stage_buf[i] = resolve(engine.obj_fast, base, end, engine.tvec_stage_buf[i])
-    }
+    for id in base..end { engine.obj_fast[id * jolt.jit.runtime.OF_WORDS] = 0 }
 }
