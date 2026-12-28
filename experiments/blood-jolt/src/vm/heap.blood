@@ -1285,6 +1285,9 @@ pub fn alloc_jval_slice_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
     base.to_u32()
 }
 
+// Persistent tails are immutable. At the end of the slab we can append
+// directly and keep the old vector's shorter view of the same prefix.
+// An arena mark must never split a range, so copy normally in arenas.
 pub fn alloc_jval_slice_copy_push(
     mut heap: Heap,
     src_off: u32,
@@ -1297,6 +1300,10 @@ pub fn alloc_jval_slice_copy_push(
     let src = src_off.to_u64()
     let base = heap.jval_slab.len()
     assert src + n <= base
+    if src + n == base && heap.arena_depth == 0 {
+        let _ = alloc_jval_slice_1(mut heap, item)
+        return src_off
+    }
     assert base <= std.u32.MAX_U64 - new_len
     ensure_jval_slab_room(mut heap, new_len)
     if n > 0u64 {
@@ -1325,6 +1332,10 @@ pub fn alloc_jval_slice_copy_append_slice(
     let src = src_off.to_u64()
     let base = heap.jval_slab.len()
     assert src + n <= base
+    if src + n == base && heap.arena_depth == 0 {
+        let _ = alloc_jval_slice_from_slice(mut heap, extra)
+        return src_off
+    }
     assert base <= std.u32.MAX_U64 - new_len
     ensure_jval_slab_room(mut heap, new_len)
     if n > 0u64 {

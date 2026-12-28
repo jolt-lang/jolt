@@ -1988,6 +1988,33 @@ test "jolt_vm_vec_pop_shares_tail_prefix_without_changing_aliases" {
     }
 }
 
+test "jolt_vm_jval_slab_shared_tail_appends_preserve_snapshots" {
+    let heap = jolt.vm.heap.Heap.new()
+    let x = jolt.vm.value.JVal.fixnum(1)
+    let y = jolt.vm.value.JVal.fixnum(2)
+    let z = jolt.vm.value.JVal.fixnum(3)
+    let a = jolt.vm.ops.vec_from_slice(mut heap, [x])
+    let b = jolt.vm.ops.vec_conj(mut heap, a, y).ok() ?? a
+    let c = jolt.vm.ops.vec_conj_multi(mut heap, b, [x, y]).ok() ?? b
+    assert heap.jval_slab.len() == 4
+    let fork = jolt.vm.ops.vec_conj(mut heap, a, z).ok() ?? a
+    // The new suffix must survive rewinding to the arena's slab mark.
+    let id = jolt.vm.arena.arena_enter_id(mut heap, 1)
+    let inner = jolt.vm.ops.vec_conj(mut heap, fork, y).ok() ?? fork
+    let (outer, _) = jolt.vm.arena.arena_exit_promote_id(mut heap, id, inner)
+    let edited = jolt.vm.ops.vec_assoc(mut heap, c, 0, z).ok() ?? c
+    for _ in 0..5000 { let _ = jolt.vm.heap.alloc_jval_slice_1(mut heap, x) }
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [a, b, c, fork, outer, edited])
+    assert jolt.vm.ops.vec_count(heap, a) == 1 && jolt.vm.ops.vec_count(heap, b) == 2
+    assert jolt.vm.ops.vec_nth(heap, a, 0) == .Ok(x)
+    assert jolt.vm.ops.vec_nth(heap, b, 1) == .Ok(y)
+    assert jolt.vm.ops.vec_nth(heap, c, 0) == .Ok(x)
+    assert jolt.vm.ops.vec_nth(heap, c, 3) == .Ok(y)
+    assert jolt.vm.ops.vec_nth(heap, fork, 1) == .Ok(z)
+    assert jolt.vm.ops.vec_nth(heap, outer, 2) == .Ok(y)
+    assert jolt.vm.ops.vec_nth(heap, edited, 0) == .Ok(z)
+}
+
 test "jolt_vm_jval_slab_zero_copy_promote_transient_cow_and_compaction" {
     let heap = jolt.vm.heap.Heap.new()
 
@@ -2060,8 +2087,8 @@ test "jolt_vm_jval_slab_zero_copy_promote_transient_cow_and_compaction" {
         let _ = jolt.vm.ops.tvec_conj(mut heap, tv_big, jolt.vm.value.JVal.fixnum(i.to_i64()))
     }
     let v_big = jolt.vm.ops.tvec_persistent(mut heap, tv_big).ok() ?? heap.empty_vec_val
-    // Churn dead vectors so slab has > 25% dead entries.
-    for r in 0..100 {
+    // Each append now shares its prefix, so 200 dead tails supply 6400 words.
+    for r in 0..200 {
         let dv = heap.empty_vec_val
         for j in 0..32 {
             dv = jolt.vm.ops.vec_conj(mut heap, dv, jolt.vm.value.JVal.fixnum((r * 32 + j).to_i64())).ok() ?? heap.empty_vec_val
