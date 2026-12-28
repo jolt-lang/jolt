@@ -107,12 +107,10 @@ priv fn mk_map_lit(mut heap: jolt.vm.heap.Heap, pairs: [(jolt.vm.value.JVal, jol
     if pairs.is_empty() {
         return heap.empty_map_val
     }
-    let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(pairs.len())
-    for p in pairs {
-        entries.push(p)
-    }
+    let off = jolt.vm.heap.alloc_pair_slice_from_slice(mut heap, pairs)
     jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
-        entries: move entries
+        off
+        len: pairs.len().to_u8()
         meta: jolt.vm.value.JVal.nil()
         hash_cache: 0
         has_hash: false

@@ -1298,8 +1298,8 @@ test "jolt_vm_image_hamt_slab_roundtrip_after_gc" {
     }
     let .Ok(tm_persisted) = jolt.vm.ops.tmap_persistent(mut vm.heap, tm) else { assert false; return }
 
-    // Create dead HAMT maps so GC creates holes and compacts the slab before freezing.
-    for r in 0..5 {
+    // Create dead HAMT maps past 4096 entries so GC creates holes and compacts the slab before freezing.
+    for r in 0..35 {
         let dead = vm.heap.empty_map_val
         for j in 0..32 {
             let .Ok(nd) = jolt.vm.ops.map_assoc(mut vm.heap, dead, jolt.vm.value.JVal.fixnum((r * 100 + j).to_i64()), nil_v) else { assert false; return }
@@ -1359,4 +1359,103 @@ test "jolt_vm_image_hamt_slab_roundtrip_after_gc" {
     jolt.vm.var_ns.set_var_root(mut tv.env, v_pm, t_pm2)
     let _ = jolt.vm.eval.collect_vm_gc(mut tv)
     assert jolt.vm.ops.map_get(tv.heap, tv.env.vars[v_pm.to_u64()].root, extra_k, nf) == jolt.vm.value.JVal.fixnum(99)
+}
+
+test "jolt_vm_image_freeze_thaw_all_slabs_after_gc" {
+    let vm = jolt.vm.eval.Vm.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let nf = jolt.vm.value.JVal.not_found()
+
+    // Live rootless vector, rooted multi-leaf vector, ArrayMap, and HAMT HashMap.
+    let v_small = jolt.vm.ops.vec_from_slice(mut vm.heap, [
+        jolt.vm.value.JVal.fixnum(10),
+        jolt.vm.heap.alloc_string(mut vm.heap, "vec-str"),
+        jolt.vm.value.JVal.fixnum(30)
+    ])
+    let v_large = vm.heap.empty_vec_val
+    for i in 0..150 {
+        let .Ok(nv) = jolt.vm.ops.vec_conj(mut vm.heap, v_large, jolt.vm.value.JVal.fixnum(i.to_i64() * 3i64)) else { assert false; return }
+        v_large = nv
+    }
+    let ka = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "fa")
+    let kb = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "fb")
+    let kc = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "fc")
+    let am = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+        (ka, jolt.vm.heap.alloc_string(mut vm.heap, "am-val-a")),
+        (kb, v_small),
+        (kc, jolt.vm.value.JVal.fixnum(777))
+    ])
+    let hm = vm.heap.empty_map_val
+    for i in 0..40 {
+        let k = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("all"), "hk-$i")
+        let .Ok(nh) = jolt.vm.ops.map_assoc(mut vm.heap, hm, k, jolt.vm.value.JVal.fixnum(i.to_i64() + 100i64)) else { assert false; return }
+        hm = nh
+    }
+
+    // Churn dead vectors, ArrayMaps, and HAMTs past 4096 so GC compacts all three slabs before freeze.
+    for r in 0..160 {
+        let dv = vm.heap.empty_vec_val
+        for j in 0..32 {
+            let .Ok(ndv) = jolt.vm.ops.vec_conj(mut vm.heap, dv, jolt.vm.value.JVal.fixnum((r * 32 + j).to_i64())) else { assert false; return }
+            dv = ndv
+        }
+        let _ = jolt.vm.ops.map_from_pairs(mut vm.heap, [(ka, jolt.vm.value.JVal.fixnum(r.to_i64())), (kb, nil_v)])
+    }
+    for r in 0..1500 {
+        let _ = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+            (ka, jolt.vm.value.JVal.fixnum(r.to_i64())),
+            (kb, jolt.vm.value.JVal.fixnum(r.to_i64() + 1)),
+            (kc, jolt.vm.value.JVal.fixnum(r.to_i64() + 2))
+        ])
+    }
+    for r in 0..35 {
+        let dead = vm.heap.empty_map_val
+        for j in 0..32 {
+            let .Ok(nd) = jolt.vm.ops.map_assoc(mut vm.heap, dead, jolt.vm.value.JVal.fixnum((r * 100 + j).to_i64()), nil_v) else { assert false; return }
+            dead = nd
+        }
+    }
+
+    let r_vs = jolt.vm.var_ns.intern_var(mut vm.env, "user", "s-vs")
+    let r_vl = jolt.vm.var_ns.intern_var(mut vm.env, "user", "s-vl")
+    let r_am = jolt.vm.var_ns.intern_var(mut vm.env, "user", "s-am")
+    let r_hm = jolt.vm.var_ns.intern_var(mut vm.env, "user", "s-hm")
+    jolt.vm.var_ns.set_var_root(mut vm.env, r_vs, v_small)
+    jolt.vm.var_ns.set_var_root(mut vm.env, r_vl, v_large)
+    jolt.vm.var_ns.set_var_root(mut vm.env, r_am, am)
+    jolt.vm.var_ns.set_var_root(mut vm.env, r_hm, hm)
+
+    let jv_before = vm.heap.jval_slab.len()
+    let pr_before = vm.heap.pair_slab.len()
+    let hm_before = vm.heap.hamt_entry_slab.len()
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert vm.heap.jval_slab.len() < jv_before
+    assert vm.heap.pair_slab.len() < pr_before
+    assert vm.heap.hamt_entry_slab.len() < hm_before
+
+    let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else { assert false; return }
+    let .Ok(tv) = jolt.vm.image.thaw_vm_default(bytes, TEST_FP) else { assert false; return }
+
+    let t_vs = tv.env.vars[r_vs.to_u64()].root
+    let t_vl = tv.env.vars[r_vl.to_u64()].root
+    let t_am = tv.env.vars[r_am.to_u64()].root
+    let t_hm = tv.env.vars[r_hm.to_u64()].root
+
+    assert jolt.vm.ops.vec_count(tv.heap, t_vs) == 3u32
+    assert jolt.vm.ops.vec_nth(tv.heap, t_vs, 0u32) == .Ok(jolt.vm.value.JVal.fixnum(10))
+    let s1 = jolt.vm.ops.vec_nth(tv.heap, t_vs, 1u32).ok() ?? nil_v
+    assert s1.is_string() && jolt.vm.intern.get_str(tv.heap.intern.strings, s1.as_string_id()) == "vec-str"
+    assert jolt.vm.ops.vec_count(tv.heap, t_vl) == 150u32
+    for i in 0..150 {
+        assert jolt.vm.ops.vec_nth(tv.heap, t_vl, i.to_u32()) == .Ok(jolt.vm.value.JVal.fixnum(i.to_i64() * 3i64))
+    }
+    let t_ka = jolt.vm.heap.intern_keyword(mut tv.heap, .None, "fa")
+    let t_kc = jolt.vm.heap.intern_keyword(mut tv.heap, .None, "fc")
+    let am_a = jolt.vm.ops.map_get(tv.heap, t_am, t_ka, nf)
+    assert am_a.is_string() && jolt.vm.intern.get_str(tv.heap.intern.strings, am_a.as_string_id()) == "am-val-a"
+    assert jolt.vm.ops.map_get(tv.heap, t_am, t_kc, nf) == jolt.vm.value.JVal.fixnum(777)
+    for i in 0..40 {
+        let k = jolt.vm.heap.intern_keyword(mut tv.heap, .Some("all"), "hk-$i")
+        assert jolt.vm.ops.map_get(tv.heap, t_hm, k, nf) == jolt.vm.value.JVal.fixnum(i.to_i64() + 100i64)
+    }
 }

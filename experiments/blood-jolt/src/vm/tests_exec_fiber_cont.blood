@@ -3615,7 +3615,11 @@ test "jolt_vm_variadic_pure_builtins_and_gc_sweep_pool" {
     assert jolt.vm.heap.MAX_RECYCLED_VECS == 16384u64
     let live_before = vm.heap.live_objs
     for i in 0..17000u64 {
-        let _ = jolt.vm.ops.vec_from_slice(mut vm.heap, [w2_fx(i.to_i64())])
+        let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+            proto_id: 0u32
+            upvalues: [w2_fx(i.to_i64())]
+            meta: jolt.vm.value.JVal.nil()
+        })
     }
     let stats = jolt.vm.gc.collect_with_roots(mut vm.heap, [])
     assert stats.freed_objs >= 17000u64

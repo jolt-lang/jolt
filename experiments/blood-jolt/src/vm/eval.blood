@@ -4157,7 +4157,7 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
             }
             .List { count, .. } => return if count == 0u32 { 0 } else { 3 }
             .Cons { .. } => return 3
-            .ArrayMap { entries, .. } => return if entries.is_empty() { 0 } else { 4 }
+            .ArrayMap { len, .. } => return if len == 0u8 { 0 } else { 4 }
             .HashMap { count, .. } => return if count == 0u32 { 0 } else { 4 }
             .SortedMap { count, .. } => return if count == 0u32 { 0 } else { 4 }
             .HashSet { map_val, .. } => return if jolt.vm.ops.map_count(heap, map_val) == 0u32 { 0 } else { 4 }
@@ -5169,15 +5169,15 @@ priv fn fast_eval_small(
             .Some(fast_map_err(mut vm, jolt.vm.ops.vec_subvec(mut vm.heap, a0, s.to_u32(), e.to_u32())))
         }
         HFN_ST_VECTOR => {
-            let out: Vec<jolt.vm.value.JVal> = match argc {
+            let tail_off = match argc {
                 0u64 => return .Some(.Ok(vm.heap.empty_vec_val))
-                1u64 => [a0]
-                2u64 => [a0, a1]
-                3u64 => [a0, a1, a2]
-                _ => [a0, a1, a2, a3]
+                1u64 => jolt.vm.heap.alloc_jval_slice_1(mut vm.heap, a0)
+                2u64 => jolt.vm.heap.alloc_jval_slice_2(mut vm.heap, a0, a1)
+                3u64 => jolt.vm.heap.alloc_jval_slice_3(mut vm.heap, a0, a1, a2)
+                _ => jolt.vm.heap.alloc_jval_slice_4(mut vm.heap, a0, a1, a2, a3)
             }
             .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Vector {
-                count: argc.to_u32(), shift: 5u8, root: jolt.vm.value.NO_ID, tail: move out, meta: nil_v, hash_cache: 0, has_hash: false
+                count: argc.to_u32(), shift: 5u8, root: jolt.vm.value.NO_ID, tail_off, tail_len: argc.to_u8(), meta: nil_v, hash_cache: 0, has_hash: false
             })))
         }
         HFN_ST_LIST => {
@@ -5200,17 +5200,20 @@ priv fn fast_eval_small(
             if argc % 2u64 != 0u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "No value supplied for key", nil_v))) }
             if argc == 0u64 { return .Some(.Ok(vm.heap.empty_map_val)) }
             if argc == 2u64 {
+                let off = jolt.vm.heap.alloc_pair_slice_1(mut vm.heap, a0, a1)
                 return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayMap {
-                    entries: [(a0, a1)], meta: nil_v, hash_cache: 0, has_hash: false
+                    off, len: 1u8, meta: nil_v, hash_cache: 0, has_hash: false
                 })))
             }
             if jolt.vm.ops.key_matches(vm.heap, a0, a2) {
+                let off = jolt.vm.heap.alloc_pair_slice_1(mut vm.heap, a0, a3)
                 return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayMap {
-                    entries: [(a0, a3)], meta: nil_v, hash_cache: 0, has_hash: false
+                    off, len: 1u8, meta: nil_v, hash_cache: 0, has_hash: false
                 })))
             }
+            let off = jolt.vm.heap.alloc_pair_slice_2(mut vm.heap, a0, a1, a2, a3)
             .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayMap {
-                entries: [(a0, a1), (a2, a3)], meta: nil_v, hash_cache: 0, has_hash: false
+                off, len: 2u8, meta: nil_v, hash_cache: 0, has_hash: false
             })))
         }
         HFN_ST_HASH_SET => {
@@ -5984,7 +5987,7 @@ priv fn fast_eval_small(
         HFN_ST_TRY_CHUNK => {
             if argc != 3 { return .Some(.Ok(nil_v)) }
             let .Some(items) = jolt.vm.chunk.try_transform(mut vm.heap, a0, a1, a2.is_true()) else { return .Some(.Ok(nil_v)) }
-            .Some(.Ok(jolt.vm.ops.vec_from_owned(mut vm.heap, move items)))
+            .Some(.Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, items)))
         }
         HFN_ST_TRY_FOLD => {
             if argc != 4 { return .Some(.Ok(nil_v)) }
@@ -6057,7 +6060,7 @@ priv fn fast_eval_small(
     }
 }
 
-priv fn atom_watches_empty(heap: jolt.vm.heap.Heap, watches: jolt.vm.value.JVal) -> bool {
+pub fn atom_watches_empty(heap: jolt.vm.heap.Heap, watches: jolt.vm.value.JVal) -> bool {
     if watches.is_nil() {
         return true
     }
@@ -6069,7 +6072,7 @@ priv fn atom_watches_empty(heap: jolt.vm.heap.Heap, watches: jolt.vm.value.JVal)
         return false
     }
     match heap.objs[wu].obj {
-        .ArrayMap { entries, .. } => entries.is_empty()
+        .ArrayMap { len, .. } => len == 0u8
         .HashMap { count, .. } => count == 0u32
         .SortedMap { count, .. } => count == 0u32
         _ => false
@@ -7627,7 +7630,7 @@ pub fn is_realized_empty_seq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> 
         .EmptyList { .. } => true
         .Vector { count, .. } => count == 0u32
         .SubVec { start, end, .. } => start >= end
-        .ArrayMap { entries, .. } => entries.is_empty()
+        .ArrayMap { len, .. } => len == 0u8
         .HashMap { count, .. } => count == 0u32
         .SortedMap { count, .. } => count == 0u32
         .HashSet { map_val, .. } => jolt.vm.ops.map_count(heap, map_val) == 0u32
@@ -9012,15 +9015,13 @@ priv fn exec_inner_op(
             if cnt == 0 {
                 vm.fibers[su].regs[au] = vm.heap.empty_vec_val
             } else if cnt <= 32 {
-                let tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
-                for i in 0..cnt {
-                    tail.push(vm.fibers[su].regs[bu + i])
-                }
+                let tail_off = jolt.vm.heap.alloc_jval_slice_from_slice(mut vm.heap, vm.fibers[su].regs[bu..(bu + cnt)])
                 vm.fibers[su].regs[au] = jolt.vm.heap.alloc_obj(mut vm.heap, .Vector {
                     count: c
                     shift: 5u8
                     root: jolt.vm.value.NO_ID
-                    tail: move tail
+                    tail_off
+                    tail_len: cnt.to_u8()
                     meta: nil_v
                     hash_cache: 0
                     has_hash: false
@@ -9039,25 +9040,33 @@ priv fn exec_inner_op(
             if cnt == 0 {
                 vm.fibers[su].regs[au] = vm.heap.empty_map_val
             } else if cnt <= jolt.vm.heap.ARRAY_MAP_THRESHOLD {
-                let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(cnt)
+                let base = vm.heap.pair_slab.len()
+                assert base <= std.u32.MAX_U64 - cnt
+                vm.heap.pair_slab.reserve(cnt)
+                let cur_len: u64 = 0u64
                 for i in 0..cnt {
                     let k = vm.fibers[su].regs[bu + i * 2]
                     let v = vm.fibers[su].regs[bu + i * 2 + 1]
                     let found: Option<u64> = .None
-                    for j in 0..entries.len() {
-                        if jolt.vm.ops.key_matches(vm.heap, entries[j].0, k) {
+                    for j in 0..cur_len {
+                        if jolt.vm.ops.key_matches(vm.heap, vm.heap.pair_slab[base + j].0, k) {
                             found = .Some(j)
                             break
                         }
                     }
                     if found is .Some(j) {
-                        entries[j] = (entries[j].0, v)
+                        vm.heap.pair_slab[base + j] = (vm.heap.pair_slab[base + j].0, v)
                     } else {
-                        entries.push((k, v))
+                        vm.heap.pair_slab.push((k, v))
+                        cur_len += 1u64
                     }
                 }
+                if vm.heap.pair_slab.len() > 2_000_000u64 {
+                    vm.heap.alloc_bytes_since_gc += cur_len * 16u64
+                }
                 vm.fibers[su].regs[au] = jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayMap {
-                    entries: move entries
+                    off: base.to_u32()
+                    len: cur_len.to_u8()
                     meta: nil_v
                     hash_cache: 0
                     has_hash: false
@@ -9856,13 +9865,13 @@ priv fn step_one(mut vm: Vm, slot: u32, jit_hot_threshold: u64) -> DispatchResul
                     if argc == 0 {
                         vm.fibers[su].regs[abs_r] = vm.heap.empty_vec_val
                     } else if argc <= 32 {
-                        let tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity(argc)
-                        for i in 0..argc { tail.push(vm.fibers[su].regs[abs_b + i]) }
+                        let tail_off = jolt.vm.heap.alloc_jval_slice_from_slice(mut vm.heap, vm.fibers[su].regs[abs_b..(abs_b + argc)])
                         vm.fibers[su].regs[abs_r] = jolt.vm.heap.alloc_obj(mut vm.heap, .Vector {
                             count: argc.to_u32()
                             shift: 5u8
                             root: jolt.vm.value.NO_ID
-                            tail: move tail
+                            tail_off
+                            tail_len: argc.to_u8()
                             meta: jolt.vm.value.JVal.nil()
                             hash_cache: 0
                             has_hash: false

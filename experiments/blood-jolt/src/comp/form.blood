@@ -850,9 +850,14 @@ pub fn seq_items(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.
     let out: Vec<jolt.vm.value.JVal> = []
     if is_vector(heap, v) {
         let u = v.as_obj_id().to_u64()
-        if heap.objs[u].obj is .Vector { root, tail, .. } {
+        if heap.objs[u].obj is .Vector { root, tail_off, tail_len, .. } {
             if root == jolt.vm.value.NO_ID {
-                Vec.append_copy(mut out, tail)
+                let base = tail_off.to_u64()
+                let n = tail_len.to_u64()
+                out.reserve(n)
+                for i in 0..n {
+                    out.push(heap.jval_slab[base + i])
+                }
                 return out
             }
         }
@@ -1217,8 +1222,10 @@ priv fn make_source_meta(
     let v_line = jolt.vm.value.JVal.fixnum(line.to_i64())
     let v_col = jolt.vm.value.JVal.fixnum(col.to_i64())
     let nil_v = jolt.vm.value.JVal.nil()
+    let off = jolt.vm.heap.alloc_pair_slice_2(mut heap, ctx.k_line, v_line, ctx.k_col, v_col)
     jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
-        entries: [(ctx.k_line, v_line), (ctx.k_col, v_col)]
+        off
+        len: 2u8
         meta: nil_v
         hash_cache: 0
         has_hash: false

@@ -145,9 +145,10 @@ pub fn try_fold(
                 pos += size.to_u32()
             }
         }
-        .ArrayMap { entries, .. } => {
-            if !kv || entries.len() > BATCH.to_u64() { return miss }
-            for pair in entries {
+        .ArrayMap { off, len, .. } => {
+            if !kv { return miss }
+            for i in off.to_u64()..off.to_u64() + len.to_u64() {
+                let pair = vm.heap.pair_slab[i]
                 if !step_pair(op, mut acc, pair.0, pair.1) { return miss }
             }
         }

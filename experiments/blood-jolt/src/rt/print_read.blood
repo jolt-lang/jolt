@@ -925,15 +925,18 @@ priv fn write_obj(
             push_hex_u32(mut out, oid)
             out.push_byte(']')
         }
-        .ArrayMap { entries, meta, .. } => {
+        .ArrayMap { off, len, meta, .. } => {
             if depth_exceeded(opts, depth) {
                 out.push_byte('#')
                 return
             }
             maybe_print_meta(mut out, heap, meta, opts, depth)
             out.push_byte('{')
+            let base = off.to_u64()
+            let n = len.to_u64()
             let shown: u64 = 0
-            for pair in entries {
+            for i in 0..n {
+                let pair = heap.pair_slab[base + i]
                 if length_exceeded(opts, shown) {
                     if shown > 0 {
                         out.push_str(", ")

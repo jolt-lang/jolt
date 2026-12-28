@@ -2542,9 +2542,11 @@ priv fn has_user_meta(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if m.is_obj() {
         let u = m.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
-            if heap.objs[u].obj is .ArrayMap { entries, .. } {
-                for i in 0..entries.len() {
-                    let k = entries[i].0
+            if heap.objs[u].obj is .ArrayMap { off, len, .. } {
+                let base = off.to_u64()
+                let n = len.to_u64()
+                for i in 0..n {
+                    let k = heap.pair_slab[base + i].0
                     if jolt.comp.form.is_bare_kw_eq(heap, k, "line")
                         || jolt.comp.form.is_bare_kw_eq(heap, k, "column")
                         || jolt.comp.form.is_bare_kw_eq(heap, k, "file")

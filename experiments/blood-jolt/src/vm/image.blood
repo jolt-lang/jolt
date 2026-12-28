@@ -483,8 +483,12 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
     // VecNode pool.
     for i in 0..vm.heap.vec_nodes.len() {
         if vm.heap.vec_nodes[i].alive {
-            if vm.heap.vec_nodes[i].kind is .Leaf { items } {
-                scan_jval_slice_for_freeze(items, id_to_name, mut used)?
+            if vm.heap.vec_nodes[i].kind is .Leaf { off, len } {
+                let base = off.to_u64()
+                let n = len.to_u64()
+                for j in 0..n {
+                    scan_jval_for_freeze(vm.heap.jval_slab[base + j], id_to_name, mut used)?
+                }
             }
         }
     }
@@ -542,16 +546,23 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
                 scan_jval_for_freeze(more, id_to_name, mut used)?
                 scan_jval_for_freeze(meta, id_to_name, mut used)?
             }
-            .Vector { tail, meta, .. } => {
-                scan_jval_slice_for_freeze(tail, id_to_name, mut used)?
+            .Vector { tail_off, tail_len, meta, .. } => {
+                let base = tail_off.to_u64()
+                let n = tail_len.to_u64()
+                for j in 0..n {
+                    scan_jval_for_freeze(vm.heap.jval_slab[base + j], id_to_name, mut used)?
+                }
                 scan_jval_for_freeze(meta, id_to_name, mut used)?
             }
             .SubVec { vec_val, meta, .. } => {
                 scan_jval_for_freeze(vec_val, id_to_name, mut used)?
                 scan_jval_for_freeze(meta, id_to_name, mut used)?
             }
-            .ArrayMap { entries, meta, .. } => {
-                for pair in entries {
+            .ArrayMap { off, len, meta, .. } => {
+                let base = off.to_u64()
+                let n = len.to_u64()
+                for j in 0..n {
+                    let pair = vm.heap.pair_slab[base + j]
                     scan_jval_for_freeze(pair.0, id_to_name, mut used)?
                     scan_jval_for_freeze(pair.1, id_to_name, mut used)?
                 }
@@ -838,7 +849,7 @@ priv fn encode_host_fns(links: [(u32, str)]) -> std.bytes.Bytes {
     move out
 }
 
-priv fn encode_vec_nodes(nodes: [jolt.vm.heap.VecNodeSlot]) -> std.bytes.Bytes {
+priv fn encode_vec_nodes(nodes: [jolt.vm.heap.VecNodeSlot], jval_slab: [jolt.vm.value.JVal]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(nodes.len() * 48 + 4)
     out.push_u32_le(nodes.len().to_u32())
     for i in 0..nodes.len() {
@@ -866,11 +877,16 @@ priv fn encode_vec_nodes(nodes: [jolt.vm.heap.VecNodeSlot]) -> std.bytes.Bytes {
                 push_u32_slice(mut out, sizes)
                 push_u32_slice(mut out, children)
             }
-            .Leaf { items } => {
+            .Leaf { off, len } => {
                 out.push_byte(VEC_NODE_LEAF)
                 out.push_u32_le(slot.gen)
                 out.push_u64_le(slot.edit_id)
-                push_jval_slice(mut out, items)
+                let base = off.to_u64()
+                let n = len.to_u64()
+                out.push_u32_le(len.to_u32())
+                for j in 0..n {
+                    push_jval(mut out, jval_slab[base + j])
+                }
             }
         }
     }
@@ -1015,13 +1031,18 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 push_jval(mut out, more)
                 push_jval(mut out, meta)
             }
-            .Vector { count, shift, root, tail, meta, hash_cache, has_hash } => {
+            .Vector { count, shift, root, tail_off, tail_len, meta, hash_cache, has_hash } => {
                 out.push_byte(OBJ_VECTOR)
                 out.push_u32_le(slot.gen)
                 out.push_u32_le(count)
                 out.push_byte(shift)
                 out.push_u32_le(root)
-                push_jval_slice(mut out, tail)
+                let base = tail_off.to_u64()
+                let n = tail_len.to_u64()
+                out.push_u32_le(tail_len.to_u32())
+                for j in 0..n {
+                    push_jval(mut out, heap.jval_slab[base + j])
+                }
                 push_jval(mut out, meta)
                 out.push_u32_le(hash_cache.to_u32())
                 push_bool(mut out, has_hash)
@@ -1034,15 +1055,17 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 out.push_u32_le(end)
                 push_jval(mut out, meta)
             }
-            .ArrayMap { entries, meta, hash_cache, has_hash } => {
+            .ArrayMap { off, len, meta, hash_cache, has_hash } => {
                 out.push_byte(OBJ_ARRAY_MAP)
                 out.push_u32_le(slot.gen)
-                out.push_u32_le(entries.len().to_u32())
-                for pair in entries {
-                    push_jval(mut out, pair.0)
+                let base = off.to_u64()
+                let n = len.to_u64()
+                out.push_u32_le(len.to_u32())
+                for j in 0..n {
+                    push_jval(mut out, heap.pair_slab[base + j].0)
                 }
-                for pair in entries {
-                    push_jval(mut out, pair.1)
+                for j in 0..n {
+                    push_jval(mut out, heap.pair_slab[base + j].1)
                 }
                 push_jval(mut out, meta)
                 out.push_u32_le(hash_cache.to_u32())
@@ -1660,7 +1683,10 @@ priv fn decode_host_fn_remap(sec: [u8], host_lookup: Map<str, u32>) -> Result<Ma
     .Ok(move remap)
 }
 
-priv fn decode_vec_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.VecNodeSlot>, Vec<u32>, u64), str> {
+priv fn decode_vec_nodes(
+    sec: [u8],
+    mut jval_slab: Vec<jolt.vm.value.JVal>
+) -> Result<(Vec<jolt.vm.heap.VecNodeSlot>, Vec<u32>, u64), str> {
     let at: u64 = 0
     let n = read_u32(sec, mut at, "vec_nodes")?.to_u64()
     if n > (sec.len() - at) / 5 {
@@ -1714,12 +1740,28 @@ priv fn decode_vec_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.VecNodeSlot>, Ve
             }
             VEC_NODE_LEAF => {
                 let edit_id = read_u64(sec, mut at, "vec_nodes.leaf.edit_id")?
-                let items = read_jval_vec(sec, mut at, "vec_nodes.leaf.items")?
+                let item_len = read_u32(sec, mut at, "vec_nodes.leaf.items")?.to_u64()
+                if item_len > 32u64 {
+                    return .Err("vec_nodes.leaf.items length $item_len exceeds 32 at slot $i")
+                }
+                if item_len > (sec.len() - at) / 8 {
+                    return .Err("truncated vec_nodes.leaf.items ($item_len items) at slot $i")
+                }
+                let base = jval_slab.len()
+                if base > std.u32.MAX_U64 - item_len {
+                    return .Err("jval_slab overflow at vec_node slot $i")
+                }
+                jval_slab.reserve(item_len)
+                for _ in 0..item_len {
+                    jval_slab.push(jolt.vm.value.JVal { word: le_u64(sec, at) })
+                    at += 8
+                }
+                let off = if item_len == 0u64 { 0u32 } else { base.to_u32() }
                 slots.push(jolt.vm.heap.VecNodeSlot {
                     alive: true
                     gen
                     edit_id
-                    kind: .Leaf { items: move items }
+                    kind: .Leaf { off, len: item_len.to_u8() }
                 })
                 live_count += 1
             }
@@ -1882,7 +1924,11 @@ priv struct DecodedHeapMeta {
     pub pending_btree_seqs: Vec<PendingBTreeSeq>
 }
 
-priv fn decode_heap_objs(sec: [u8]) -> Result<DecodedHeapMeta, str> {
+priv fn decode_heap_objs(
+    sec: [u8],
+    mut jval_slab: Vec<jolt.vm.value.JVal>,
+    mut pair_slab: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+) -> Result<DecodedHeapMeta, str> {
     let at: u64 = 0
     if sec.len() < 48 {
         return .Err("truncated heap metadata header")
@@ -1977,7 +2023,7 @@ priv fn decode_heap_objs(sec: [u8]) -> Result<DecodedHeapMeta, str> {
             live_objs += 1
             continue
         }
-        let obj = decode_one_heap_obj(tag, sec, mut at, i)?
+        let obj = decode_one_heap_obj(tag, sec, mut at, i, mut jval_slab, mut pair_slab)?
         objs.push(jolt.vm.heap.HeapSlot {
             alive: true
             gen
@@ -2004,7 +2050,14 @@ priv fn decode_heap_objs(sec: [u8]) -> Result<DecodedHeapMeta, str> {
     })
 }
 
-priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> Result<jolt.vm.heap.HeapObj, str> {
+priv fn decode_one_heap_obj(
+    tag: u8,
+    sec: [u8],
+    mut at: u64,
+    slot_idx: u64,
+    mut jval_slab: Vec<jolt.vm.value.JVal>,
+    mut pair_slab: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+) -> Result<jolt.vm.heap.HeapObj, str> {
     match tag {
         OBJ_LONG64 => {
             let n = read_i64(sec, mut at, "Long64")?
@@ -2092,7 +2145,23 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
             let shift = sec[at + 4]
             let root = le_u32(sec, at + 5)
             at += 9
-            let tail = read_jval_vec(sec, mut at, "Vector.tail")?
+            let tlen = read_u32(sec, mut at, "Vector.tail")?.to_u64()
+            if tlen > 32u64 {
+                return .Err("Vector.tail length $tlen exceeds 32 at slot $slot_idx")
+            }
+            if tlen > (sec.len() - at) / 8 {
+                return .Err("truncated Vector.tail ($tlen items) at slot $slot_idx")
+            }
+            let base = jval_slab.len()
+            if base > std.u32.MAX_U64 - tlen {
+                return .Err("jval_slab overflow at Vector slot $slot_idx")
+            }
+            jval_slab.reserve(tlen)
+            for _ in 0..tlen {
+                jval_slab.push(jolt.vm.value.JVal { word: le_u64(sec, at) })
+                at += 8
+            }
+            let tail_off = if tlen == 0u64 { 0u32 } else { base.to_u32() }
             if sec.len() - at < 13 {
                 return .Err("truncated Vector footer at slot $slot_idx")
             }
@@ -2103,7 +2172,7 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
                 return .Err("invalid Vector has_hash at slot $slot_idx")
             }
             at += 13
-            .Ok(.Vector { count, shift, root, tail: move tail, meta, hash_cache, has_hash: hh == 1u8 })
+            .Ok(.Vector { count, shift, root, tail_off, tail_len: tlen.to_u8(), meta, hash_cache, has_hash: hh == 1u8 })
         }
         OBJ_SUBVEC => {
             if sec.len() - at < 24 {
@@ -2118,17 +2187,25 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
         }
         OBJ_ARRAY_MAP => {
             let n = read_u32(sec, mut at, "ArrayMap.len")?.to_u64()
+            if n > 255u64 {
+                return .Err("ArrayMap.len $n exceeds 255 at slot $slot_idx")
+            }
             if n > (sec.len() - at) / 16 {
                 return .Err("truncated ArrayMap ($n pairs) at slot $slot_idx")
             }
-            let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(n)
+            let base = pair_slab.len()
+            if base > std.u32.MAX_U64 - n {
+                return .Err("pair_slab overflow at ArrayMap slot $slot_idx")
+            }
+            pair_slab.reserve(n)
             let ks = sec[at..(at + n * 8)]
             let vs = sec[(at + n * 8)..(at + n * 16)]
-            let off: u64 = 0
+            let off_b: u64 = 0
             for _ in 0..n {
-                entries.push((jolt.vm.value.JVal { word: le_u64(ks, off) }, jolt.vm.value.JVal { word: le_u64(vs, off) }))
-                off += 8
+                pair_slab.push((jolt.vm.value.JVal { word: le_u64(ks, off_b) }, jolt.vm.value.JVal { word: le_u64(vs, off_b) }))
+                off_b += 8
             }
+            let pair_off = if n == 0u64 { 0u32 } else { base.to_u32() }
             at += n * 16
             if sec.len() - at < 13 {
                 return .Err("truncated ArrayMap footer at slot $slot_idx")
@@ -2140,7 +2217,7 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
                 return .Err("invalid ArrayMap has_hash at slot $slot_idx")
             }
             at += 13
-            .Ok(.ArrayMap { entries: move entries, meta, hash_cache, has_hash: hh == 1u8 })
+            .Ok(.ArrayMap { off: pair_off, len: n.to_u8(), meta, hash_cache, has_hash: hh == 1u8 })
         }
         OBJ_HASH_MAP => {
             if sec.len() - at < 30 {
@@ -3086,11 +3163,19 @@ priv fn validate_and_remap_heap_objs(
                 }
                 heap.vec_nodes[i].kind = .RrbBranch { sizes: move sizes, children: move children }
             }
-            .Leaf { items } => {
-                for j in 0..items.len() {
-                    items[j] = validate_and_remap_val_fast(items[j], heap.intern.strings.entries, obj_alive, bounds, host_remap, "VecNode.Leaf")?
+            .Leaf { off, len } => {
+                if len > 32u8 {
+                    return .Err("VecNode[$i].Leaf len $len exceeds 32")
                 }
-                heap.vec_nodes[i].kind = .Leaf { items: move items }
+                let base = off.to_u64()
+                let n = len.to_u64()
+                if base + n > heap.jval_slab.len() {
+                    return .Err("VecNode[$i].Leaf slice out of jval_slab bounds")
+                }
+                for j in 0..n {
+                    heap.jval_slab[base + j] = validate_and_remap_val_fast(heap.jval_slab[base + j], heap.intern.strings.entries, obj_alive, bounds, host_remap, "VecNode.Leaf")?
+                }
+                heap.vec_nodes[i].kind = .Leaf { off, len }
             }
         }
     }
@@ -3149,6 +3234,49 @@ priv fn validate_and_remap_heap_objs(
     // Pass 2C: HeapObj slots (using obj_alive snapshot so replace+match has zero aliasing conflicts!).
     for i in 0..heap.objs.len() {
         if !heap.objs[i].alive {
+            continue
+        }
+        let vec_info: Option<(u32, u8, u32, u32, u8, jolt.vm.value.JVal, i32, bool)> = match heap.objs[i].obj {
+            .Vector { count, shift, root, tail_off, tail_len, meta, hash_cache, has_hash } => {
+                .Some((count, shift, root, tail_off, tail_len, meta, hash_cache, has_hash))
+            }
+            _ => .None
+        }
+        if vec_info is .Some((count, shift, root, tail_off, tail_len, meta, hash_cache, has_hash)) {
+            validate_vec_node_id(root, heap.vec_nodes, "Vector.root")?
+            if tail_len > 32u8 {
+                return .Err("Vector[$i].tail_len $tail_len exceeds 32")
+            }
+            let base = tail_off.to_u64()
+            let n = tail_len.to_u64()
+            if base + n > heap.jval_slab.len() {
+                return .Err("Vector[$i].tail slice out of jval_slab bounds")
+            }
+            for j in 0..n {
+                heap.jval_slab[base + j] = validate_and_remap_val_fast(heap.jval_slab[base + j], heap.intern.strings.entries, obj_alive, bounds, host_remap, "Vector.tail")?
+            }
+            let rm = validate_and_remap_val_fast(meta, heap.intern.strings.entries, obj_alive, bounds, host_remap, "Vector.meta")?
+            heap.objs[i].obj = .Vector { count, shift, root, tail_off, tail_len, meta: rm, hash_cache, has_hash }
+            continue
+        }
+        let am_info: Option<(u32, u8, jolt.vm.value.JVal, i32, bool)> = match heap.objs[i].obj {
+            .ArrayMap { off, len, meta, hash_cache, has_hash } => .Some((off, len, meta, hash_cache, has_hash))
+            _ => .None
+        }
+        if am_info is .Some((off, len, meta, hash_cache, has_hash)) {
+            let base = off.to_u64()
+            let n = len.to_u64()
+            if base + n > heap.pair_slab.len() {
+                return .Err("ArrayMap[$i] slice out of pair_slab bounds")
+            }
+            for j in 0..n {
+                let pair = heap.pair_slab[base + j]
+                let rk = validate_and_remap_val_fast(pair.0, heap.intern.strings.entries, obj_alive, bounds, host_remap, "ArrayMap.key")?
+                let rv = validate_and_remap_val_fast(pair.1, heap.intern.strings.entries, obj_alive, bounds, host_remap, "ArrayMap.val")?
+                heap.pair_slab[base + j] = (rk, rv)
+            }
+            let rm = validate_and_remap_val_fast(meta, heap.intern.strings.entries, obj_alive, bounds, host_remap, "ArrayMap.meta")?
+            heap.objs[i].obj = .ArrayMap { off, len, meta: rm, hash_cache, has_hash }
             continue
         }
         let old = std.mem.replace(mut heap.objs[i].obj, .Free)
@@ -3287,25 +3415,19 @@ priv fn remap_one_heap_obj(
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Cons.meta")?
             .Ok(.Cons { first: rf, more: rmo, meta: rm })
         }
-        .Vector { count, shift, root, tail, meta, hash_cache, has_hash } => {
+        .Vector { count, shift, root, tail_off, tail_len, meta, hash_cache, has_hash } => {
             validate_vec_node_id(root, vec_nodes, "Vector.root")?
-            remap_jval_vec_fast(mut tail, str_entries, obj_alive, bounds, host_remap, "Vector.tail")?
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Vector.meta")?
-            .Ok(.Vector { count, shift, root, tail: move tail, meta: rm, hash_cache, has_hash })
+            .Ok(.Vector { count, shift, root, tail_off, tail_len, meta: rm, hash_cache, has_hash })
         }
         .SubVec { vec_val, start, end, meta } => {
             let rv = validate_and_remap_val_fast(vec_val, str_entries, obj_alive, bounds, host_remap, "SubVec.vec_val")?
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "SubVec.meta")?
             .Ok(.SubVec { vec_val: rv, start, end, meta: rm })
         }
-        .ArrayMap { entries, meta, hash_cache, has_hash } => {
-            for j in 0..entries.len() {
-                let rk = validate_and_remap_val_fast(entries[j].0, str_entries, obj_alive, bounds, host_remap, "ArrayMap.key")?
-                let rv = validate_and_remap_val_fast(entries[j].1, str_entries, obj_alive, bounds, host_remap, "ArrayMap.val")?
-                entries[j] = (rk, rv)
-            }
+        .ArrayMap { off, len, meta, hash_cache, has_hash } => {
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "ArrayMap.meta")?
-            .Ok(.ArrayMap { entries: move entries, meta: rm, hash_cache, has_hash })
+            .Ok(.ArrayMap { off, len, meta: rm, hash_cache, has_hash })
         }
         .HashMap { count, root, has_null, null_val, meta, hash_cache, has_hash } => {
             validate_hamt_node_id(root, hamt_nodes, "HashMap.root")?
@@ -3585,7 +3707,7 @@ pub fn freeze_vm(vm: jolt.vm.eval.Vm, build_fingerprint: u64) -> Result<Vec<u8>,
     let sec_sym = encode_sym_spellings(vm.heap.intern.sym_spellings)
     let sec_str = encode_strings(vm.heap.intern.strings)
     let sec_hfn = encode_host_fns(host_links)
-    let sec_vn = encode_vec_nodes(vm.heap.vec_nodes)
+    let sec_vn = encode_vec_nodes(vm.heap.vec_nodes, vm.heap.jval_slab)
     let sec_hn = encode_hamt_nodes(vm.heap.hamt_nodes, vm.heap.hamt_entry_slab)
     let sec_objs = encode_heap_objs(vm.heap)
     let sec_protos = encode_protos(vm)
@@ -3697,9 +3819,11 @@ priv fn thaw_vm_inner(
     let sym_spellings = decode_sym_spellings(payload[sym_s..sym_e])?
     let strings = decode_strings(payload[str_s..str_e])?
     let host_remap = decode_host_fn_remap(payload[hfn_s..hfn_e], host_lookup)?
-    let (vec_nodes, free_vec_nodes, live_vec_nodes) = decode_vec_nodes(payload[vn_s..vn_e])?
+    let jval_slab: Vec<jolt.vm.value.JVal> = []
+    let pair_slab: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    let (vec_nodes, free_vec_nodes, live_vec_nodes) = decode_vec_nodes(payload[vn_s..vn_e], mut jval_slab)?
     let (hamt_nodes, free_hamt_nodes, live_hamt_nodes, hamt_entry_slab) = decode_hamt_nodes(payload[hn_s..hn_e])?
-    let hm = decode_heap_objs(payload[obj_s..obj_e])?
+    let hm = decode_heap_objs(payload[obj_s..obj_e], mut jval_slab, mut pair_slab)?
     let dp = decode_protos(payload[pr_s..pr_e])?
     let ics = decode_ics(payload[ic_s..ic_e])?
     let (env, preempt_quantum) = decode_vm_env(payload[env_s..env_e])?
@@ -3728,6 +3852,8 @@ priv fn thaw_vm_inner(
         live_vec_nodes
         vec_alive_bits: move vec_alive_bits
         vec_marked_bits: []
+        jval_slab: move jval_slab
+        pair_slab: move pair_slab
         hamt_nodes: move hamt_nodes
         free_hamt_nodes: move free_hamt_nodes
         live_hamt_nodes
@@ -3768,7 +3894,6 @@ priv fn thaw_vm_inner(
         mirror_tracking: false
         dirty_objs: []
         free_jval_vecs: []
-        free_pair_vecs: []
     }
 
     let bounds = TableBounds {

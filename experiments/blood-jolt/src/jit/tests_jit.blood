@@ -7168,13 +7168,16 @@ test "jolt_jit_wave2b_nth_std_trie_and_fallbacks" {
             let v3 = jolt.vm.ops.vec_from_slice(mut vm.heap, v3_items)
 
             // RRB-branch vector (must NOT use SP_OF_FLAG_VEC_STD_TRIE and must fall back cleanly!).
-            let leaf_id = jolt.vm.heap.alloc_vec_node(mut vm.heap, 0u64, .Leaf { items: [jolt.vm.value.JVal.fixnum(500i64), jolt.vm.value.JVal.fixnum(501i64)] })
+            let leaf_off = jolt.vm.heap.alloc_jval_slice_2(mut vm.heap, jolt.vm.value.JVal.fixnum(500i64), jolt.vm.value.JVal.fixnum(501i64))
+            let leaf_id = jolt.vm.heap.alloc_vec_node(mut vm.heap, 0u64, .Leaf { off: leaf_off, len: 2u8 })
             let rrb_root = jolt.vm.heap.alloc_vec_node(mut vm.heap, 0u64, .RrbBranch { children: [leaf_id], sizes: [2u32] })
+            let rrb_tail_off = jolt.vm.heap.alloc_jval_slice_1(mut vm.heap, jolt.vm.value.JVal.fixnum(502i64))
             let v_rrb = jolt.vm.heap.alloc_obj(mut vm.heap, .Vector {
                 count: 3u32
                 shift: 5u8
                 root: rrb_root
-                tail: [jolt.vm.value.JVal.fixnum(502i64)]
+                tail_off: rrb_tail_off
+                tail_len: 1u8
                 meta: jolt.vm.value.JVal.nil()
                 hash_cache: 0
                 has_hash: false
@@ -8407,6 +8410,101 @@ test "jolt_jit_sparkplug_atom_stores_visible_to_aliases_and_across_exits" {
                 }
                 if quantum == 1000 { assert yields == 1 }
             }
+        }
+    }
+}
+
+test "jolt_jit_wave4a_atom_fast_leaves_and_slab_conj" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let probe = jolt.jit.host.detect_target()
+            if !(probe.arch is .Arm64) && !(probe.arch is .X86_64) { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let nil_v = jolt.vm.value.JVal.nil()
+            let a_plain = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+                val: jolt.vm.value.JVal.fixnum(10i64)
+                meta: nil_v
+                validator: nil_v
+                watches: nil_v
+            })
+            let a_guarded = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+                val: jolt.vm.value.JVal.fixnum(10i64)
+                meta: nil_v
+                validator: jolt.vm.value.JVal.fixnum(1i64)
+                watches: nil_v
+            })
+            let consts: Vec<jolt.vm.value.JVal> = [a_plain, a_guarded]
+            let code: Vec<u32> = []
+            // r0 = acc = 0
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 0i16))
+            // r1 = a_plain, r2 = 25 -> HFN_RT_ATOM_RESET_FAST(a_plain, 25) -> true
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 25i16))
+            jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, 1u16, jolt.vm.eval.HFN_RT_ATOM_RESET_FAST.to_u16(), 2u32)
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 1u8, 1i16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 0u8, 0u8, 0u8))      // acc += 1
+            // Inline OP_DEREF a_plain must immediately see 25 from in-place obj_fast mirror!
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 4u8, 2u8, 0u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 4u8))      // acc += 25
+            // HFN_RT_ATOM_CAS_FAST(a_plain, 25, 40) -> 1 (success)
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 25i16))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 4u8, 40i16))
+            jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, 1u16, jolt.vm.eval.HFN_RT_ATOM_CAS_FAST.to_u16(), 3u32)
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 1u8))      // acc += 1
+            // Inline OP_DEREF a_plain must immediately see 40!
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 4u8, 2u8, 0u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 4u8))      // acc += 40
+            // HFN_RT_ATOM_CAS_FAST(a_plain, 99, 50) -> 0 (mismatch, value stays 40)
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 0u16))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 99i16))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 4u8, 50i16))
+            jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, 1u16, jolt.vm.eval.HFN_RT_ATOM_CAS_FAST.to_u16(), 3u32)
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 1u8))      // acc += 0
+            // HFN_RT_ATOM_RESET_FAST(a_guarded, 99) -> false; CAS -> -1
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 1u16))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 99i16))
+            jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, 1u16, jolt.vm.eval.HFN_RT_ATOM_RESET_FAST.to_u16(), 2u32)
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 1u8, 1i16))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, -999i16))
+            code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2u8, 1u16))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 10i16))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 4u8, 99i16))
+            jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, 1u16, jolt.vm.eval.HFN_RT_ATOM_CAS_FAST.to_u16(), 3u32)
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 1u8))      // acc += -1
+            // Build 34-element vector via HLP_CONJ (exercises rootless + 32->Leaf promote + rooted jval_slab fast path)
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_VEC, 5u8, 0u8, 0u8))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 6u8, 0i16))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 7u8, 34i16))
+            let loop_pc = code.len()
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 8u8, 6u8, 7u8))
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 8u8, 3i16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 6u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 6u8, 6u8, 0u8))
+            let back_off = loop_pc.to_i64() - (code.len().to_i64() + 1i64)
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, back_off.to_i16()))
+            // Read v[33] == 33 via OP_NTH (1st tail read initializes vec_tail_cache) -> acc += 33
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 6u8, 33i16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 8u8, 5u8, 6u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 8u8))
+            // Conj 34 onto rooted v (populates vec_tail_cache directly from jval_slab) -> OP_NTH v[34] hits inline (0 yields!)
+            code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 6u8, 34i16))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 6u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 8u8, 5u8, 6u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 8u8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+
+            let pid = jolt.vm.eval.register_proto(mut vm, make_proto("w4a_atom_conj", 0u16, 10u16, code, consts)).ok() ?? 0u32
+            vm.protos[pid.to_u64()].call_count = 5u64
+            let (res, _steps, _nc, yields) = run_sparkplug_test_vm(mut vm, pid, [], jolt.vm.fiber.DEFAULT_PREEMPT_TICKS, 1u64)
+            assert res.is_ok()
+            // 1 + 25 + 1 + 40 + 0 - 1 + 33 + 34 = 133
+            assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 133i64
+            // 3 atom misses + 1 empty make-vec + 35 conj + 1 first vec_tail_cache init = 40 yields
+            // (OP_DEREF x2 and the second OP_NTH v[34] hit inline mirror with ZERO yields!)
+            assert yields == 40u64
         }
     }
 }

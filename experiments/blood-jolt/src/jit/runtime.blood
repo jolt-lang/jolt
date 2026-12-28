@@ -2229,13 +2229,13 @@ priv fn fast_seq_prim_eval(
             if kind == 2u8 { return .Some(r) }
             return fast_seq_prim_eval(mut vm, 0u8, r)
         }
-        .Vector { count, root, tail, .. } => {
+        .Vector { count, root, tail_off, tail_len, .. } => {
             if count == 0u32 {
                 return .Some(if kind == 2u8 { vm.heap.empty_list_val } else { nil_v })
             }
             if kind == 0u8 { return .Some(cur) }
-            if kind == 1u8 && root == jolt.vm.value.NO_ID {
-                return .Some(tail[0])
+            if kind == 1u8 && root == jolt.vm.value.NO_ID && tail_len > 0u8 {
+                return .Some(vm.heap.jval_slab[tail_off.to_u64()])
             }
         }
         .SubVec { start, end, .. } => {
@@ -2375,12 +2375,12 @@ priv fn fast_op_nth(
     }
     let idx_u32 = idx.to_u32()
     match vm.heap.objs[ou].obj {
-        .Vector { count, root, tail, .. } => {
+        .Vector { count, root, tail_off, .. } => {
             if idx_u32 >= count {
                 return .None
             }
             if root == jolt.vm.value.NO_ID {
-                return .Some(tail[idx.to_u64()])
+                return .Some(vm.heap.jval_slab[tail_off.to_u64() + idx.to_u64()])
             }
         }
         .SubVec { .. } => ()
@@ -2416,7 +2416,7 @@ priv fn fast_op_count(
         .List { count, .. } => count.to_i64()
         .Vector { count, .. } => count.to_i64()
         .SubVec { start, end, .. } => if end > start { (end - start).to_i64() } else { 0i64 }
-        .ArrayMap { entries, .. } => entries.len().to_i64()
+        .ArrayMap { len, .. } => len.to_i64()
         .HashMap { count, .. } => count.to_i64()
         .SortedMap { count, .. } => count.to_i64()
         .VecSeq { idx, end, .. } => if end > idx { (end - idx).to_i64() } else { 0i64 }
@@ -2494,15 +2494,13 @@ priv fn fast_op_make_vec(
     if cnt > 32u64 {
         return .None
     }
-    let tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
-    for i in 0..cnt {
-        tail.push(rs[src_base + i])
-    }
+    let tail_off = jolt.vm.heap.alloc_jval_slice_from_slice(mut vm.heap, rs[src_base..(src_base + cnt)])
     .Some(jolt.vm.heap.alloc_obj(mut vm.heap, .Vector {
         count: cnt.to_u32()
         shift: 5u8
         root: jolt.vm.value.NO_ID
-        tail: move tail
+        tail_off
+        tail_len: cnt.to_u8()
         meta: jolt.vm.value.JVal.nil()
         hash_cache: 0
         has_hash: false
@@ -2558,25 +2556,33 @@ priv fn fast_op_make_map(
     }
     let nil_v = jolt.vm.value.JVal.nil()
     if cnt <= jolt.vm.heap.ARRAY_MAP_THRESHOLD {
-        let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(cnt)
+        let base = vm.heap.pair_slab.len()
+        assert base <= std.u32.MAX_U64 - cnt
+        vm.heap.pair_slab.reserve(cnt)
+        let cur_len: u64 = 0u64
         for i in 0..cnt {
             let k = rs[src_base + i * 2u64]
             let v = rs[src_base + i * 2u64 + 1u64]
             let found: Option<u64> = .None
-            for j in 0..entries.len() {
-                if jolt.vm.ops.key_matches(vm.heap, entries[j].0, k) {
+            for j in 0..cur_len {
+                if jolt.vm.ops.key_matches(vm.heap, vm.heap.pair_slab[base + j].0, k) {
                     found = .Some(j)
                     break
                 }
             }
             if found is .Some(j) {
-                entries[j] = (entries[j].0, v)
+                vm.heap.pair_slab[base + j] = (vm.heap.pair_slab[base + j].0, v)
             } else {
-                entries.push((k, v))
+                vm.heap.pair_slab.push((k, v))
+                cur_len += 1u64
             }
         }
+        if vm.heap.pair_slab.len() > 2_000_000u64 {
+            vm.heap.alloc_bytes_since_gc += cur_len * 16u64
+        }
         return jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayMap {
-            entries: move entries
+            off: base.to_u32()
+            len: cur_len.to_u8()
             meta: nil_v
             hash_cache: 0
             has_hash: false
@@ -2896,13 +2902,15 @@ priv fn fast_op_apply_closure(
         }
         match vm.heap.objs[tu].obj {
             .EmptyList { .. } => ()
-            .Vector { count, root, tail, .. } => {
+            .Vector { count, root, tail_off, tail_len, .. } => {
                 if count == 0u32 {
                     ()
                 } else if root == jolt.vm.value.NO_ID {
-                    tail_items.reserve(tail.len())
-                    for i in 0..tail.len() {
-                        tail_items.push(tail[i])
+                    let base = tail_off.to_u64()
+                    let n = tail_len.to_u64()
+                    tail_items.reserve(n)
+                    for i in 0..n {
+                        tail_items.push(vm.heap.jval_slab[base + i])
                     }
                 } else {
                     return 0u8
@@ -4422,7 +4430,7 @@ priv fn run_jit_fast_slice(
                                 .Vector { count, .. } => .Some(if count == 0u32 { 0i64 } else { 1i64 })
                                 .SubVec { start, end, .. } => .Some(if start >= end { 0i64 } else { 1i64 })
                                 .LazySeq { realized, .. } => if !realized { .Some(6i64) } else { .None }
-                                .ArrayMap { entries, .. } => .Some(if entries.is_empty() { 0i64 } else { 4i64 })
+                                .ArrayMap { len, .. } => .Some(if len == 0u8 { 0i64 } else { 4i64 })
                                 .HashMap { count, .. } => .Some(if count == 0u32 { 0i64 } else { 4i64 })
                                 _ => .None
                             }
@@ -5129,15 +5137,16 @@ priv fn populate_map_flat_mirror(
         return false
     }
     match heap.objs[oid].obj {
-        .ArrayMap { entries, .. } => {
-            let n = entries.len()
+        .ArrayMap { off, len, .. } => {
+            let n = len.to_u64()
             if n == 0u64 {
                 engine.obj_fast[moff + OF_META] = cur_meta | flat_bit
                 engine.obj_fast[moff + OF_WORD1] = 0u64
                 return true
             }
+            let base = off.to_u64()
             for i in 0..n {
-                if !sp_is_flat_map_key(entries[i].0) {
+                if !sp_is_flat_map_key(heap.pair_slab[base + i].0) {
                     return false
                 }
             }
@@ -5150,8 +5159,9 @@ priv fn populate_map_flat_mirror(
                 engine.ctx_sparkplug_static_ready = false
             }
             for i in 0..n {
-                engine.map_pool[poff + i * 2u64] = entries[i].0.word
-                engine.map_pool[poff + i * 2u64 + 1u64] = entries[i].1.word
+                let pair = heap.pair_slab[base + i]
+                engine.map_pool[poff + i * 2u64] = pair.0.word
+                engine.map_pool[poff + i * 2u64 + 1u64] = pair.1.word
             }
             engine.map_pool_len = poff + need
             if engine.sp_ctx.len() >= jolt.jit.host.CTX_SLOT_COUNT {
@@ -5398,12 +5408,14 @@ priv fn mirror_single_vec_node(
             }
             true
         }
-        .Leaf { items } => {
+        .Leaf { off, len } => {
             if grow_u64_vec(mut engine.vec_trie, mut engine.vec_trie_addr, stub, base + 32u64, VEC_TRIE_INIT_U64S) {
                 engine.ctx_sparkplug_static_ready = false
             }
+            let src = off.to_u64()
+            let n = len.to_u64()
             for k in 0..32u64 {
-                engine.vec_trie[base + k] = if k < items.len() { items[k].word } else { jolt.jit.host.JVAL_NIL }
+                engine.vec_trie[base + k] = if k < n { heap.jval_slab[src + k].word } else { jolt.jit.host.JVAL_NIL }
             }
             engine.vec_trie_len = base + 32u64
             engine.vec_node_off[nu] = base
@@ -5429,8 +5441,8 @@ priv fn populate_vec_trie_path(
     if oid >= engine.obj_fast_len || oid >= heap.objs.len() || !heap.objs[oid].alive {
         return
     }
-    let (count, shift, root, tlen) = match heap.objs[oid].obj {
-        .Vector { count, shift, root, tail, .. } => (count, shift, root, tail.len())
+    let (count, shift, root, tail_slab_off, tlen) = match heap.objs[oid].obj {
+        .Vector { count, shift, root, tail_off, tail_len, .. } => (count, shift, root, tail_off.to_u64(), tail_len.to_u64())
         _ => return
     }
     if root == jolt.vm.value.NO_ID || idx >= count {
@@ -5448,10 +5460,8 @@ priv fn populate_vec_trie_path(
                     if grow_u64_vec(mut engine.vec_tail_cache, mut engine.vec_tail_cache_addr, stub, coff + tlen, VEC_TAIL_CACHE_INIT_SLOTS) {
                         engine.ctx_sparkplug_static_ready = false
                     }
-                    if heap.objs[oid].obj is .Vector { tail, .. } {
-                        for k in 0..tlen {
-                            engine.vec_tail_cache[coff + k] = tail[k].word
-                        }
+                    for k in 0..tlen {
+                        engine.vec_tail_cache[coff + k] = heap.jval_slab[tail_slab_off + k].word
                     }
                     engine.vec_tail_cache_len = coff + tlen
                     if engine.sp_ctx.len() >= jolt.jit.host.CTX_SLOT_COUNT {
@@ -5743,7 +5753,7 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
             if ulen >= 3u64 { w3 = upvalues[2].word }
             write_w = 3u8
         }
-        .Vector { count, shift, root, tail, meta: vmeta, .. } => {
+        .Vector { count, shift, root, tail_off, tail_len, meta: vmeta, .. } => {
             let is_rootless = root == jolt.vm.value.NO_ID
             let is_std_trie = !is_rootless
                 && root.to_u64() < heap.vec_nodes.len()
@@ -5752,15 +5762,16 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
             let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
                 | (if is_rootless { jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_ROOTLESS } else if is_std_trie { jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_STD_TRIE } else { 0u64 })
                 | (if !vmeta.is_nil() { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
-            let tlen = tail.len()
+            let tlen = tail_len.to_u64()
+            let tbase = tail_off.to_u64()
             let t16 = if tlen > 65535u64 { 65535u64 } else { tlen }
             meta = jolt.jit.compiler_arm64.SP_OBJ_VECTOR
                 | (flags << 8u64)
                 | (t16 << 16u64)
                 | (count.to_u64() << 32u64)
             if is_rootless {
-                if tlen >= 1u64 { w1 = tail[0].word }
-                if tlen >= 2u64 { w2 = tail[1].word }
+                if tlen >= 1u64 { w1 = heap.jval_slab[tbase].word }
+                if tlen >= 2u64 { w2 = heap.jval_slab[tbase + 1u64].word }
                 if tlen >= 3u64 && tlen <= 32u64 {
                     let coff = engine.vec_tail_cache_len
                     if coff + tlen <= VEC_TAIL_CACHE_MAX_SLOTS {
@@ -5770,7 +5781,7 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
                                 engine.ctx_sparkplug_static_ready = false
                             }
                             for k in 0..tlen {
-                                engine.vec_tail_cache[coff + k] = tail[k].word
+                                engine.vec_tail_cache[coff + k] = heap.jval_slab[tbase + k].word
                             }
                             engine.vec_tail_cache_len = coff + tlen
                             w3 = (coff << 32u64) | tlen
@@ -5820,12 +5831,12 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
             meta = jolt.jit.compiler_arm64.SP_OBJ_EMPTY_LIST
                 | (flags << 8u64)
         }
-        .ArrayMap { entries, meta: ameta, .. } => {
+        .ArrayMap { len, meta: ameta, .. } => {
             let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
                 | (if !ameta.is_nil() { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
             meta = jolt.jit.compiler_arm64.SP_OBJ_ARRAY_MAP
                 | (flags << 8u64)
-                | (entries.len() << 32u64)
+                | (len.to_u64() << 32u64)
         }
         .HashMap { count, meta: hmeta, .. } => {
             let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
@@ -7639,10 +7650,12 @@ priv fn sp_long_range_chunk_fits_fixnum(cur: i64, end: i64, step: i64) -> bool {
 @overflow(wrap)
 priv fn fast_sp_populate_small_array_map_flat(
     mut engine: JitEngine,
-    entries: [(jolt.vm.value.JVal, jolt.vm.value.JVal)],
+    pair_slab: [(jolt.vm.value.JVal, jolt.vm.value.JVal)],
+    off: u32,
+    len: u8,
     moff: u64
 ) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    let n = entries.len()
+    let n = len.to_u64()
     if n > 8u64 {
         return 0u64
     }
@@ -7650,8 +7663,9 @@ priv fn fast_sp_populate_small_array_map_flat(
         engine.obj_fast[moff + OF_WORD1] = 0u64
         return jolt.jit.compiler_arm64.SP_OF_FLAG_MAP_FLAT
     }
+    let base = off.to_u64()
     for i in 0..n {
-        if !sp_is_flat_map_key(entries[i].0) {
+        if !sp_is_flat_map_key(pair_slab[base + i].0) {
             return 0u64
         }
     }
@@ -7673,8 +7687,9 @@ priv fn fast_sp_populate_small_array_map_flat(
         }
     }
     for i in 0..n {
-        engine.map_pool[poff + i * 2u64] = entries[i].0.word
-        engine.map_pool[poff + i * 2u64 + 1u64] = entries[i].1.word
+        let pair = pair_slab[base + i]
+        engine.map_pool[poff + i * 2u64] = pair.0.word
+        engine.map_pool[poff + i * 2u64 + 1u64] = pair.1.word
     }
     engine.map_pool_len = poff + need
     if engine.sp_ctx.len() >= jolt.jit.host.CTX_SLOT_COUNT {
@@ -7698,14 +7713,14 @@ priv fn fast_sp_write_map_meta(
     if ou < engine.obj_fast_len && ou < heap.objs.len() && heap.objs[ou].alive {
         let moff = ou * OF_WORDS
         let ok = match heap.objs[ou].obj {
-            .ArrayMap { entries, meta, .. } => {
-                let flat_flag = fast_sp_populate_small_array_map_flat(mut engine, entries, moff)
+            .ArrayMap { off, len, meta, .. } => {
+                let flat_flag = fast_sp_populate_small_array_map_flat(mut engine, heap.pair_slab, off, len, moff)
                 let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
                     | flat_flag
                     | (if !meta.is_nil() { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
                 engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_ARRAY_MAP
                     | (flags << 8u64)
-                    | (entries.len() << 32u64)
+                    | (len.to_u64() << 32u64)
                 true
             }
             .HashMap { count, meta, .. } => {
@@ -7751,11 +7766,17 @@ priv fn fast_sp_alloc_rootless_vec_chunk(
             w3 = (coff << 32u64) | n
         }
     }
+    let tail_off = jolt.vm.heap.alloc_jval_slice_from_slice(mut heap, items)
+    if n <= 32u64 && heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+        items.clear()
+        heap.free_jval_vecs.push(move items)
+    }
     let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Vector {
         count: n.to_u32()
         shift: 5u8
         root: jolt.vm.value.NO_ID
-        tail: move items
+        tail_off
+        tail_len: n.to_u8()
         meta: jolt.vm.value.JVal.nil()
         hash_cache: 0
         has_hash: false
@@ -7955,9 +7976,10 @@ priv fn fast_sp_user_host_leaf(
                     if iu < vm.heap.objs.len() && vm.heap.objs[iu].alive {
                         let kv_opt: Option<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = match vm.heap.objs[iu].obj {
                             .MapEntry { key, val } => .Some((key, val))
-                            .Vector { count, root, tail, .. } => {
-                                if count == 2u32 && root == no_id && tail.len() == 2u64 {
-                                    .Some((tail[0], tail[1]))
+                            .Vector { count, root, tail_off, tail_len, .. } => {
+                                if count == 2u32 && root == no_id && tail_len == 2u8 {
+                                    let b = tail_off.to_u64()
+                                    .Some((vm.heap.jval_slab[b], vm.heap.jval_slab[b + 1u64]))
                                 } else { .None }
                             }
                             _ => .None
@@ -8221,10 +8243,14 @@ priv fn fast_sp_user_host_leaf(
         let cu = ch.as_obj_id().to_u64()
         if cu >= vm.heap.objs.len() || !vm.heap.objs[cu].alive { return 0u8 }
         let copied_opt: Option<Vec<jolt.vm.value.JVal>> = match vm.heap.objs[cu].obj {
-            .Vector { root, tail, .. } => {
+            .Vector { root, tail_off, tail_len, .. } => {
                 if root == no_id {
-                    let out = jolt.vm.heap.take_jval_vec(mut vm.heap, tail.len())
-                    Vec.append_copy(mut out, tail)
+                    let b = tail_off.to_u64()
+                    let n = tail_len.to_u64()
+                    let out = jolt.vm.heap.take_jval_vec(mut vm.heap, n)
+                    for k in 0..n {
+                        out.push(vm.heap.jval_slab[b + k])
+                    }
                     .Some(move out)
                 } else { .None }
             }
@@ -8574,9 +8600,13 @@ priv fn fast_sparkplug_leaf_helper(
                     let au = atm.as_obj_id().to_u64()
                     if au >= vm.heap.objs.len() || !vm.heap.objs[au].alive { return 0u8 }
                     let .Atom { val, meta, validator, watches } = vm.heap.objs[au].obj else { return 0u8 }
-                    // Leave validator/watch handling (including empty watch maps)
-                    // to the VM. SET_VAL is the already-validated store.
-                    if aux32 != jolt.vm.eval.HFN_RT_ATOM_SET_VAL && (!validator.is_nil() || !watches.is_nil()) { return 0u8 }
+                    // Callback-bearing atoms signal the slow path to the wrapper.
+                    // SET_VAL is the already-validated store.
+                    if aux32 != jolt.vm.eval.HFN_RT_ATOM_SET_VAL
+                        && (!validator.is_nil() || !jolt.vm.eval.atom_watches_empty(vm.heap, watches)) {
+                        engine.burst_regs[base] = if cas { jolt.vm.value.JVal.fixnum(-1).word } else { jolt.vm.value.JVal.false_val().word }
+                        return 1u8
+                    }
                     if cas && val.word != engine.burst_regs[base + 2] {
                         engine.burst_regs[base] = jolt.vm.value.JVal.fixnum(0).word
                         return 1u8
@@ -8605,11 +8635,13 @@ priv fn fast_sparkplug_leaf_helper(
             if au >= vm.heap.objs.len() || !vm.heap.objs[au].alive { return 0u8 }
             if vm.heap.objs[au].obj is .Atom { val, meta, validator, watches } {
                 let w = if watches.is_nil() { vm.heap.empty_map_val } else { watches }
+                let tail_off = jolt.vm.heap.alloc_jval_slice_4(mut vm.heap, val, validator, w, meta)
                 let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Vector {
                     count: 4u32
                     shift: 5u8
                     root: jolt.vm.value.NO_ID
-                    tail: [val, validator, w, meta]
+                    tail_off
+                    tail_len: 4u8
                     meta: jolt.vm.value.JVal.nil()
                     hash_cache: 0
                     has_hash: false
@@ -8824,16 +8856,18 @@ priv fn fast_sparkplug_leaf_helper(
                             if !m.is_obj() { return 0u8 }
                             let mu = m.as_obj_id().to_u64()
                             if mu >= vm.heap.objs.len() || !vm.heap.objs[mu].alive { return 0u8 }
-                            if vm.heap.objs[mu].obj is .ArrayMap { entries, .. } {
+                            if vm.heap.objs[mu].obj is .ArrayMap { off, len, .. } {
                                 let fcount = vm.env.types[tu].fields.len()
                                 let nil_v = jolt.vm.value.JVal.nil()
                                 let fields: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fcount)
                                 for _ in 0..fcount {
                                     fields.push(nil_v)
                                 }
-                                let has_ext = false
-                                for ki in 0..entries.len() {
-                                    let pk = entries[ki].0
+                                let pbase = off.to_u64()
+                                let plen = len.to_u64()
+                                let has_ext = for ki in 0..plen {
+                                    let pair = vm.heap.pair_slab[pbase + ki]
+                                    let pk = pair.0
                                     let found_i = fcount
                                     if pk.is_keyword() {
                                         let kid = pk.as_keyword_id()
@@ -8845,11 +8879,12 @@ priv fn fast_sparkplug_leaf_helper(
                                         }
                                     }
                                     if found_i < fcount {
-                                        fields[found_i] = entries[ki].1
+                                        fields[found_i] = pair.1
                                     } else {
-                                        has_ext = true
-                                        break
+                                        break true
                                     }
+                                } else {
+                                    false
                                 }
                                 if !has_ext {
                                     let w1 = if fcount >= 1u64 { fields[0].word } else { 0u64 }
@@ -9034,17 +9069,16 @@ priv fn fast_sparkplug_leaf_helper(
             return 1u8
         }
         if cnt > 32u64 { return 0u8 }
-        let tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
-        for i in 0..cnt {
-            tail.push(jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b + i] })
-        }
-        let w1 = tail[0].word
-        let w2 = if cnt >= 2u64 { tail[1].word } else { 0u64 }
+        let src_start = cur_local_base + op_b
+        let tail_off = jolt.vm.heap.alloc_jval_slice_from_words(mut vm.heap, engine.burst_regs, src_start, cnt)
+        let w1 = engine.burst_regs[src_start]
+        let w2 = if cnt >= 2u64 { engine.burst_regs[src_start + 1u64] } else { 0u64 }
         let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Vector {
             count: cnt.to_u32()
             shift: 5u8
             root: jolt.vm.value.NO_ID
-            tail: move tail
+            tail_off
+            tail_len: cnt.to_u8()
             meta: jolt.vm.value.JVal.nil()
             hash_cache: 0
             has_hash: false
@@ -9147,15 +9181,12 @@ priv fn fast_sparkplug_leaf_helper(
                     }
                 }
             }
-            let entries = jolt.vm.heap.take_pair_vec(mut vm.heap, op_c)
-            for i in 0..op_c {
-                entries.push((
-                    jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b + i * 2u64] },
-                    jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b + i * 2u64 + 1u64] }
-                ))
-            }
+            let src_start = cur_local_base + op_b
+            let pair_off = jolt.vm.heap.alloc_pair_slice_from_words(mut vm.heap, engine.burst_regs, src_start, op_c)
+            let pair_len = op_c.to_u8()
             let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .ArrayMap {
-                entries: move entries
+                off: pair_off
+                len: pair_len
                 meta: jolt.vm.value.JVal.nil()
                 hash_cache: 0
                 has_hash: false
@@ -9165,10 +9196,7 @@ priv fn fast_sparkplug_leaf_helper(
             if ou < of_len {
                 let moff = ou * OF_WORDS
                 let flat_flag: u64 = if all_flat_keys {
-                    match vm.heap.objs[ou].obj {
-                        .ArrayMap { entries: ref_e, .. } => fast_sp_populate_small_array_map_flat(mut engine, ref_e, moff)
-                        _ => 0u64
-                    }
+                    fast_sp_populate_small_array_map_flat(mut engine, vm.heap.pair_slab, pair_off, pair_len, moff)
                 } else {
                     0u64
                 }
@@ -9411,9 +9439,9 @@ priv fn fast_sparkplug_leaf_helper(
             let sou = src.as_obj_id().to_u64()
             if sou < vm.heap.objs.len() && vm.heap.objs[sou].alive {
                 match vm.heap.objs[sou].obj {
-                    .Vector { count, root, tail, .. } => {
-                        if root == jolt.vm.value.NO_ID && count > 1u32 && tail.len() >= 2u64 {
-                            let w1 = tail[1].word
+                    .Vector { count, root, tail_off, tail_len, .. } => {
+                        if root == jolt.vm.value.NO_ID && count > 1u32 && tail_len >= 2u8 {
+                            let w1 = vm.heap.jval_slab[tail_off.to_u64() + 1u64].word
                             let sub_cnt = count - 1u32
                             let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .SubVec {
                                 vec_val: src
@@ -9439,9 +9467,9 @@ priv fn fast_sparkplug_leaf_helper(
                             let next_start = start + 1u32
                             if vu < vm.heap.objs.len() && vm.heap.objs[vu].alive {
                                 let w1_opt: Option<u64> = match vm.heap.objs[vu].obj {
-                                    .Vector { root, tail, .. } => {
-                                        if root == jolt.vm.value.NO_ID && next_start.to_u64() < tail.len() {
-                                            .Some(tail[next_start.to_u64()].word)
+                                    .Vector { root, tail_off, tail_len, .. } => {
+                                        if root == jolt.vm.value.NO_ID && next_start.to_u64() < tail_len.to_u64() {
+                                            .Some(vm.heap.jval_slab[tail_off.to_u64() + next_start.to_u64()].word)
                                         } else {
                                             .None
                                         }
@@ -9612,21 +9640,20 @@ priv fn fast_sparkplug_leaf_helper(
                         jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
                         return 2u8
                     }
-                    .Vector { count, shift, root, tail, meta, .. } => {
-                        let tlen = tail.len()
+                    .Vector { count, shift, root, tail_off, tail_len, meta, .. } => {
+                        let tlen = tail_len.to_u64()
                         if root == jolt.vm.value.NO_ID && tlen < 32u64 && count.to_u64() == tlen {
                             let new_cnt = tlen + 1u64
-                            let new_tail = jolt.vm.heap.take_jval_vec(mut vm.heap, 32u64)
-                            Vec.append_copy(mut new_tail, tail)
-                            new_tail.push(item)
-                            let w1 = new_tail[0].word
-                            let w2 = if new_cnt >= 2u64 { new_tail[1].word } else { 0u64 }
+                            let new_off = jolt.vm.heap.alloc_jval_slice_copy_push(mut vm.heap, tail_off, tail_len, item)
+                            let new_base = new_off.to_u64()
+                            let w1 = vm.heap.jval_slab[new_base].word
+                            let w2 = if new_cnt >= 2u64 { vm.heap.jval_slab[new_base + 1u64].word } else { 0u64 }
                             let w3: u64 = 0u64
                             if new_cnt >= 3u64 {
                                 let coff = engine.vec_tail_cache_len
                                 if coff + new_cnt <= engine.vec_tail_cache.len() {
                                     for k in 0..new_cnt {
-                                        engine.vec_tail_cache[coff + k] = new_tail[k].word
+                                        engine.vec_tail_cache[coff + k] = vm.heap.jval_slab[new_base + k].word
                                     }
                                     let next_cl = coff + new_cnt
                                     engine.vec_tail_cache_len = next_cl
@@ -9638,7 +9665,8 @@ priv fn fast_sparkplug_leaf_helper(
                                 count: new_cnt.to_u32()
                                 shift: 5u8
                                 root: jolt.vm.value.NO_ID
-                                tail: move new_tail
+                                tail_off: new_off
+                                tail_len: new_cnt.to_u8()
                                 meta
                                 hash_cache: 0
                                 has_hash: false
@@ -9682,14 +9710,13 @@ priv fn fast_sparkplug_leaf_helper(
                             if have_w1 {
                                 let new_cnt = count.to_u64() + 1u64
                                 let new_tlen = tlen + 1u64
-                                let new_tail = jolt.vm.heap.take_jval_vec(mut vm.heap, 32u64)
-                                Vec.append_copy(mut new_tail, tail)
-                                new_tail.push(item)
+                                let new_off = jolt.vm.heap.alloc_jval_slice_copy_push(mut vm.heap, tail_off, tail_len, item)
+                                let new_base = new_off.to_u64()
                                 let w3: u64 = 0u64
                                 let coff = engine.vec_tail_cache_len
                                 if coff + new_tlen <= engine.vec_tail_cache.len() {
                                     for k in 0..new_tlen {
-                                        engine.vec_tail_cache[coff + k] = new_tail[k].word
+                                        engine.vec_tail_cache[coff + k] = vm.heap.jval_slab[new_base + k].word
                                     }
                                     let next_cl = coff + new_tlen
                                     engine.vec_tail_cache_len = next_cl
@@ -9700,7 +9727,8 @@ priv fn fast_sparkplug_leaf_helper(
                                     count: new_cnt.to_u32()
                                     shift
                                     root
-                                    tail: move new_tail
+                                    tail_off: new_off
+                                    tail_len: new_tlen.to_u8()
                                     meta
                                     hash_cache: 0
                                     has_hash: false
@@ -10247,12 +10275,27 @@ priv fn capture_sparkplug_multishot_snapshot(
     for i in 0..burst_copy {
         r.push(jolt.vm.value.JVal { word: engine.burst_regs[i] })
     }
-    let hf: Vec<jolt.vm.stack.HostFrameMeta> = Vec.with_capacity(f.host_frames.len())
-    Vec.append_copy(mut hf, f.host_frames)
-    let ex: Vec<jolt.vm.stack.ExtentEntry> = Vec.with_capacity(f.extents.len())
-    Vec.append_copy(mut ex, f.extents)
-    let uw: Vec<jolt.vm.stack.PendingUnwind> = Vec.with_capacity(f.unwind_stack.len())
-    Vec.append_copy(mut uw, f.unwind_stack)
+    let hf: Vec<jolt.vm.stack.HostFrameMeta> = if f.host_frames.is_empty() {
+        []
+    } else {
+        let v: Vec<jolt.vm.stack.HostFrameMeta> = Vec.with_capacity(f.host_frames.len())
+        Vec.append_copy(mut v, f.host_frames)
+        move v
+    }
+    let ex: Vec<jolt.vm.stack.ExtentEntry> = if f.extents.is_empty() {
+        []
+    } else {
+        let v: Vec<jolt.vm.stack.ExtentEntry> = Vec.with_capacity(f.extents.len())
+        Vec.append_copy(mut v, f.extents)
+        move v
+    }
+    let uw: Vec<jolt.vm.stack.PendingUnwind> = if f.unwind_stack.is_empty() {
+        []
+    } else {
+        let v: Vec<jolt.vm.stack.PendingUnwind> = Vec.with_capacity(f.unwind_stack.len())
+        Vec.append_copy(mut v, f.unwind_stack)
+        move v
+    }
     jolt.vm.stack.MultiShotSnapshot {
         alive: true
         marked: false
@@ -10312,28 +10355,53 @@ priv fn sp_enter_call_cc_oneshot(
     if callee_pu >= vm.protos.len() {
         return (.UnsupportedBeforeEffect, frame_count)
     }
-    let .Some(ai) = select_arity(vm.protos[callee_pu], 1u16) else {
-        return (.UnsupportedBeforeEffect, frame_count)
+    let entry_addr: u64 = 0u64
+    let callee_max_r: u64 = 0u64
+    let callee_fixed: u64 = 1u64
+    let callee_variadic = false
+    let callee_entry_pc: u32 = 0u32
+    if engine.immutable_protos && engine.pool.stats().retired_chunks == 0u64 && callee_pu < engine.proto_tbl_len {
+        let poff = callee_pu * PT_WORDS
+        let pflags = engine.proto_tbl[poff + PT_FLAGS]
+        let need_flags = jolt.jit.compiler_arm64.SP_PT_FLAG_VALID | jolt.jit.compiler_arm64.SP_PT_FLAG_HAS_ARITY0
+        if (pflags & need_flags) == need_flags {
+            let a0 = engine.proto_tbl[poff + PT_ARITY0]
+            let e0 = engine.proto_tbl[poff + PT_ENTRY0]
+            if (a0 & 0xFFFFu64) == 1u64 && e0 != 0u64 {
+                entry_addr = e0
+                callee_max_r = (a0 >> 16u64) & 0xFFFFu64
+                callee_entry_pc = (a0 >> 32u64).to_u32()
+            }
+        }
     }
-    let ar = vm.protos[callee_pu].arities[ai]
-    if !sp_has_proto(engine, callee_pid)
-        && !vm.protos[callee_pu].jit_disabled
-        && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
-    {
-        let _ = jit_compile_sparkplug_proto_with_ics(mut engine, mut vm.protos[callee_pu], vm.ics.get_var, vm.env.vars.len())
-    }
-    let (entry_addr, callee_max_r16) = lookup_sparkplug_fresh_addr(
-        engine,
-        vm,
-        callee_pid,
-        ar.param_count,
-        ar.is_variadic,
-        ar.entry_pc
-    )
     if entry_addr == 0u64 {
-        return (.UnsupportedBeforeEffect, frame_count)
+        let .Some(ai) = select_arity(vm.protos[callee_pu], 1u16) else {
+            return (.UnsupportedBeforeEffect, frame_count)
+        }
+        let ar = vm.protos[callee_pu].arities[ai]
+        if !sp_has_proto(engine, callee_pid)
+            && !vm.protos[callee_pu].jit_disabled
+            && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
+        {
+            let _ = jit_compile_sparkplug_proto_with_ics(mut engine, mut vm.protos[callee_pu], vm.ics.get_var, vm.env.vars.len())
+        }
+        let (addr, max_r16) = lookup_sparkplug_fresh_addr(
+            engine,
+            vm,
+            callee_pid,
+            ar.param_count,
+            ar.is_variadic,
+            ar.entry_pc
+        )
+        if addr == 0u64 {
+            return (.UnsupportedBeforeEffect, frame_count)
+        }
+        entry_addr = addr
+        callee_max_r = max_r16.to_u64()
+        callee_fixed = ar.param_count.to_u64()
+        callee_variadic = ar.is_variadic
+        callee_entry_pc = ar.entry_pc
     }
-    let callee_max_r = callee_max_r16.to_u64()
     let new_local_base = cur_local_base + cur_max_regs
     if new_local_base + callee_max_r < new_local_base
         || new_local_base + callee_max_r > engine.burst_regs.len()
@@ -10372,16 +10440,16 @@ priv fn sp_enter_call_cc_oneshot(
     let caller_argc_hi = cur_pc_argc & 0xFFFF_FFFF_0000_0000u64
     engine.burst_frames[top_off + NF_PC_ARGC] = caller_argc_hi | next_pc.to_u64()
     engine.burst_frames[top_off + NF_RET_ADDR] = resume_addr
-    let fixed = ar.param_count.to_u64()
+    let fixed = callee_fixed
     if fixed == 1u64 {
         engine.burst_regs[new_local_base] = token_val.word
-        if ar.is_variadic {
+        if callee_variadic {
             engine.burst_regs[new_local_base + 1u64] = jolt.jit.host.JVAL_NIL
         }
-    } else if ar.is_variadic {
+    } else if callee_variadic {
         engine.burst_regs[new_local_base] = pack_variadic_rest_no_dirty_slice(mut engine, mut vm.heap, [token_val], 0u64)
     }
-    let init_cnt = if ar.is_variadic { fixed + 1u64 } else { fixed }
+    let init_cnt = if callee_variadic { fixed + 1u64 } else { fixed }
     for k in init_cnt..callee_max_r {
         engine.burst_regs[new_local_base + k] = jolt.jit.host.JVAL_NIL
     }
@@ -10390,7 +10458,7 @@ priv fn sp_enter_call_cc_oneshot(
     engine.burst_frames[nf_off + NF_PROTO_FLAGS] = callee_pid.to_u64() | (jolt.vm.stack.FRAME_ESCAPE_MARKER.to_u64() << 32u64)
     engine.burst_frames[nf_off + NF_CLOSURE] = callee.word
     engine.burst_frames[nf_off + NF_REGS_META] = new_meta
-    engine.burst_frames[nf_off + NF_PC_ARGC] = ar.entry_pc.to_u64() | (1u64 << 32u64)
+    engine.burst_frames[nf_off + NF_PC_ARGC] = callee_entry_pc.to_u64() | (1u64 << 32u64)
     engine.burst_frames[nf_off + NF_EXTENT_BASE] = marker_extent_base.to_u64()
     engine.burst_frames[nf_off + NF_RET_ADDR] = 0u64
     engine.burst_frames[nf_off + NF_RESERVED6] = 0u64
@@ -10709,15 +10777,13 @@ priv fn dispatch_sparkplug_helper(
                 return (.Completed, frame_count)
             }
             if cnt <= 32u64 {
-                let tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
-                for i in 0..cnt {
-                    tail.push(jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + src_b + i] })
-                }
+                let tail_off = jolt.vm.heap.alloc_jval_slice_from_words(mut vm.heap, engine.burst_regs, cur_local_base + src_b, cnt)
                 let oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Vector {
                     count: cnt.to_u32()
                     shift: 5u8
                     root: jolt.vm.value.NO_ID
-                    tail: move tail
+                    tail_off
+                    tail_len: cnt.to_u8()
                     meta: jolt.vm.value.JVal.nil()
                     hash_cache: 0
                     has_hash: false

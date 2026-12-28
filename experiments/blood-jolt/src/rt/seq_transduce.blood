@@ -1516,10 +1516,14 @@ priv fn chunk_vec_items(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<j
     if v.is_obj() {
         let u = v.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
-            if heap.objs[u].obj is .Vector { root, tail, .. } {
+            if heap.objs[u].obj is .Vector { root, tail_off, tail_len, .. } {
                 if root == jolt.vm.value.NO_ID {
-                    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(tail.len())
-                    Vec.append_copy(mut out, tail)
+                    let base = tail_off.to_u64()
+                    let n = tail_len.to_u64()
+                    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
+                    for i in 0..n {
+                        out.push(heap.jval_slab[base + i])
+                    }
                     return move out
                 }
             }
@@ -1528,6 +1532,7 @@ priv fn chunk_vec_items(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<j
     seq_items_pure(heap, v)
 }
 
+@overflow(wrap)
 priv fn chunk_first_vec(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
     if !v.is_obj() {
         return .None
@@ -1585,7 +1590,7 @@ priv fn chunk_first_vec(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> O
         _ => .None
     }
     match items_opt {
-        .Some(items) => .Some(jolt.vm.ops.vec_from_owned(mut heap, move items))
+        .Some(items) => .Some(jolt.vm.ops.vec_from_slice(mut heap, items))
         .None => .None
     }
 }

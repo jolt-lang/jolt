@@ -3666,7 +3666,7 @@ priv fn write_val_with_rt(
                 if i > 0 { buf.push_byte(' ') }
                 let el = if root == no_id {
                     match vm.heap.objs[u].obj {
-                        .Vector { tail, .. } => if i < tail.len() { tail[i] } else { jolt.vm.value.JVal.nil() }
+                        .Vector { tail_off, tail_len, .. } => if i < tail_len.to_u64() { vm.heap.jval_slab[tail_off.to_u64() + i] } else { jolt.vm.value.JVal.nil() }
                         _ => jolt.vm.value.JVal.nil()
                     }
                 } else {
@@ -3701,8 +3701,8 @@ priv fn write_val_with_rt(
             buf.push_byte(']')
             return .Ok(())
         }
-        .ArrayMap { entries, meta, .. } => {
-            let n = entries.len()
+        .ArrayMap { len, meta, .. } => {
+            let n = len.to_u64()
             if mm_oid != no_id && (!meta.is_nil() || (pm_mask & (1u64 << 2u64)) != 0u64) {
                 if try_pm_dispatch(mut vm, mut rt, mm_oid, v, meta, mut buf)? {
                     return .Ok(())
@@ -3718,7 +3718,13 @@ priv fn write_val_with_rt(
             for i in 0..lim {
                 if i > 0 { buf.push_str(", ") }
                 let (k, val) = match vm.heap.objs[u].obj {
-                    .ArrayMap { entries, .. } => entries[i]
+                    .ArrayMap { off, len: cur_len, .. } => {
+                        if i < cur_len.to_u64() {
+                            vm.heap.pair_slab[off.to_u64() + i]
+                        } else {
+                            (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil())
+                        }
+                    }
                     _ => (jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil())
                 }
                 write_val_with_rt(mut vm, mut rt, k, opts, depth + 1, mm_oid, pm_mask, mut buf)?
