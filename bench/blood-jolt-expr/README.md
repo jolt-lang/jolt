@@ -4,6 +4,10 @@ Compares one-shot CLI `-e` latency (6 expressions) and in-process warm steady-st
 
 ## Combined Chez comparison
 
+For a regression check against pinned Blood as well as Chez, run
+`bb bench/blood-gate.bb quick --suite micro`. See the
+[gate guide](../blood-gate/README.md) for focused runs and raw samples.
+
 From the repository root, run the expression benchmarks together with the collection and runtime gap benchmarks:
 
 ```sh

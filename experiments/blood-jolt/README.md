@@ -13,4 +13,8 @@ blood --db ../../target/blood-jolt/store build jolt.cli.main --opt 3 --lto thin 
 ../../target/blood-jolt/jolt -e '(+ 1 (* 2 3))'
 ```
 
+From the repository root, run `bb bench/blood-gate.bb quick` to check
+performance against pinned Blood and Chez. The [performance gate guide](../../bench/blood-gate/README.md)
+covers targeted checks, full and stress runs, and baseline review.
+
 See [VERIFICATION.md](VERIFICATION.md) for bounded model checks and property tests, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party table licenses.

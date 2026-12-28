@@ -5,6 +5,10 @@ head-to-head benchmarking and differential correctness testing of **Blood Jolt**
 against **Chez Jolt**, adapted from `isaksky/light-cljs`'s
 `benchmarks/generated-project` suite plus Jolt-native runtime operations.
 
+Use [the Blood performance gate](../blood-gate/README.md) to check a change
+against both pinned Blood and Chez. The standalone sweep's `--strict` flag
+checks correctness and does not fail on timing ratios.
+
 ## Quick start
 
 ```sh
