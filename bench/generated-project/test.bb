@@ -17,6 +17,8 @@
 (alias 'prof 'generated-project.profiles)
 (load-file (str (fs/path kit "profile-sweep.bb")))
 (alias 'sweep 'generated-project.profile-sweep)
+(load-file (str (fs/path kit "reload-bench.bb")))
+(alias 'reload 'generated-project.reload-bench)
 
 (defn parse-args [args]
   (loop [[a & more] args opts {:chez nil :blood nil}]
@@ -84,6 +86,16 @@
         (delete-tree-safe! cdir)))))
 
 (defn check-reload-result [dir]
+  (doseq [error ["error[read/eof]: EOF while reading"
+                 "unexpected end of input; expected a closing delimiter"]]
+    (assert! (reload/expected-reader-error? {:exit-before-ready 1 :error error}) "reader failure")
+    (assert! (not (reload/expected-reader-error? {:exit-before-ready 139 :error error})) "reader crash"))
+  (doseq [result [{:ok true}
+                  {:error "Checksum mismatch"}
+                  {:error "Timed out after 5s"}
+                  {:exit-before-ready 1 :error "Unknown namespace"}
+                  {:error "EOF while reading the measurement response"}]]
+    (assert! (not (reload/expected-reader-error? result)) "unexpected watch failure"))
   (let [path (str (fs/path dir "summary.edn"))
         runtime {:tiers {:leaf-body {:count 1}} :errors []}
         summary {:runtimes {"blood" runtime "chez" runtime}}

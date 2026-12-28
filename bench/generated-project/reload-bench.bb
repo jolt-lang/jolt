@@ -55,6 +55,14 @@
     (when-let [[_ kb] (re-find #"Maximum resident set size \(kbytes\):\s+(\d+)" err)]
       (/ (double (parse-long kb)) 1024.0))))
 
+(defn expected-reader-error?
+  "The generated broken form ends inside an unclosed parameter vector.
+  A timeout, failed checksum, or crashed runtime is never a successful edit."
+  [{:keys [exit-before-ready error]}]
+  (and (= 1 exit-before-ready)
+       (boolean (re-find #"(?i)\b(?:read/eof|EOF while reading|unexpected end of (?:input|file))\b"
+                         (or error "")))))
+
 (defn run-load-and-verify
   "Launch Jolt in measure.clj mode with JOLT_AOT_CACHE=1, measure wall time
   through workload-ready, run each [input iters] check (verifying against
@@ -80,7 +88,8 @@
                     t-ready (System/nanoTime)]
                 (when-not (= "workload-ready" ready)
                   (throw (ex-info (str "Exited before workload-ready (got " (pr-str ready) ")")
-                                  {:ready ready})))
+                                  (cond-> {:ready ready}
+                                    (nil? ready) (assoc :exit-before-ready (.waitFor proc))))))
                 (let [res (into {}
                                 (for [[inp iters exp] checks]
                                   (do
@@ -109,6 +118,7 @@
               (.destroyForcibly proc)
               (let [err (try (deref err-fut 2000 "") (catch Exception _ ""))]
                 {:ok false
+                 :exit-before-ready (:exit-before-ready (ex-data e))
                  :error (str (ex-message e)
                              (when (seq (ex-data e)) (str " " (pr-str (ex-data e))))
                              (when-not (str/blank? err)
@@ -245,15 +255,13 @@
                   (apply-edit! dir (+ 2 (* 2 (inc idx))) ed))
                 (let [checks (mapv (fn [[i n]] [i n (get (:expected step) (str i "," n))]) inputs)
                       r (run-load-and-verify dir binary cache-dir checks timeout-sec)
-                      pass? (if (:expect-error step)
-                              (not (:ok r))
-                              (:ok r))]
+                      pass? (if (:expect-error step) (expected-reader-error? r) (:ok r))]
                   (swap! rows conj {:step idx :tier (:tier step) :desc (:desc step)
                                     :expect-error (:expect-error step)
                                     :pass? pass?
                                     :load-ms (:load-ms r)
                                     :error (when-not pass?
-                                             (if (:expect-error step)
+                                             (if (and (:expect-error step) (:ok r))
                                                "Expected syntax error, but run succeeded"
                                                (:error r)))})))
               (let [all @rows
