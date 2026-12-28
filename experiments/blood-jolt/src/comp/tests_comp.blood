@@ -795,6 +795,16 @@ test "jolt_comp_emit_control_threading_and_comprehensions" {
     // for / doseq / dotimes
     expect_i64(mut vm, "(reduce + 0 (for [x [1 2 3] y [10 20] :when (odd? x)] (+ x y)))", 68)
     expect_i64(mut vm, "(let [a (atom 0)] (doseq [x [1 2 3 4]] (swap! a + x)) @a)", 10)
+    expect_i64(mut vm, "(reduce + 0 (for [x [3 4 1] :while (< x 4)] x))", 3)
+    expect_i64(mut vm, "(let [a (atom 0)] (doseq [x [1 2 4 1] :while (< x 3)] (swap! a + x) nil) @a)", 3)
+    let nested_while = """
+    (let [a (atom 0)]
+      (doseq [x [1 2] y [2 1 3 5 1]
+              :when (odd? y) :let [z (* 10 x)] :while (< y 5) :when (< y 3)]
+        (swap! a + z))
+      @a)
+    """
+    expect_i64(mut vm, nested_while, 30)
     expect_i64(mut vm, "(let [a (atom 0)] (dotimes [i 5] (swap! a + i)) @a)", 10)
 }
 

@@ -21,7 +21,7 @@ namespace jolt.comp.cache
 
 // Also invalidate entries when a compiler change alters generated forms.
 // Version 2 uses indexed reads for fixed-position destructuring.
-pub const CACHE_FORMAT_VERSION: u32 = 2
+pub const CACHE_FORMAT_VERSION: u32 = 3
 pub const HEADER_SIZE: u64 = 56
 
 // Framed section tags

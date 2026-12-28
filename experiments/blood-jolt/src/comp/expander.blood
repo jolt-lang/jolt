@@ -1437,6 +1437,9 @@ priv fn expand_doseq_or_for(
     }
 
     // Build nested loops from right to left.
+    // A :while guard exits only its binding's loop. Preserve that decision
+    // through any preceding :when or :let without testing the body result.
+    let guarded = false
     let i = items.len()
     while i >= 2 {
         i -= 2
@@ -1447,17 +1450,27 @@ priv fn expand_doseq_or_for(
             continue
         }
         if is_bare_kw_eq(heap, k, "when") {
-            inner = mk_list(mut heap, [mk_sym(mut heap, "if"), v, inner, jolt.vm.value.JVal.nil()])
+            let skip = if guarded { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
+            inner = mk_list(mut heap, [mk_sym(mut heap, "if"), v, inner, skip])
             continue
         }
         if is_bare_kw_eq(heap, k, "while") {
+            if !guarded {
+                inner = mk_list(mut heap, [mk_sym(mut heap, "do"), inner, jolt.vm.value.JVal.true_val()])
+                guarded = true
+            }
             inner = mk_list(mut heap, [mk_sym(mut heap, "if"), v, inner, jolt.vm.value.JVal.nil()])
             continue
         }
         let gseq = next_gensym(mut heap, mut ctx, "seq")
         let gelem = next_gensym(mut heap, mut ctx, "elem")
         let recur_call = mk_list(mut heap, [mk_sym(mut heap, "recur"), mk_list(mut heap, [mk_core(mut heap, "next"), gseq])])
-        let step_body = mk_list(mut heap, [mk_sym(mut heap, "do"), inner, recur_call])
+        let step_body = if guarded {
+            mk_list(mut heap, [mk_sym(mut heap, "if"), inner, recur_call, jolt.vm.value.JVal.nil()])
+        } else {
+            mk_list(mut heap, [mk_sym(mut heap, "do"), inner, recur_call])
+        }
+        guarded = false
         let bind_pairs = run_destructure_pair(mut heap, mut ctx, k, gelem)?
         let lbinds: Vec<jolt.vm.value.JVal> = Vec.with_capacity(bind_pairs.len() * 2 + 2)
         lbinds.push(gelem)
