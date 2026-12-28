@@ -138,6 +138,11 @@
         t0 (System/nanoTime)
         proc (.start builder)
         err-fut (future (slurp (.getErrorStream proc)))
+        ;; /usr/bin/time is the parent. Stop its Jolt child on failure too,
+        ;; before the caller restores sources or removes the cache.
+        stop! (fn [] (when (.isAlive proc)
+                       (process/destroy-tree {:proc proc})
+                       (.destroyForcibly proc)))
         work-fut
         (future
           (try
@@ -172,18 +177,18 @@
                       {:ok false
                        :error (str "Exit " exit ": " (str/trim (subs err 0 (min 350 (count err)))))})))))
             (catch Exception e
-              (.destroyForcibly proc)
+              (stop!)
               (let [err (try (deref err-fut 2000 "") (catch Exception _ ""))]
                 {:ok false
                  :error (str (ex-message e)
                              (when (seq (ex-data e)) (str " " (pr-str (ex-data e))))
                              (when-not (str/blank? err)
-                               (str " | stderr: " (str/trim (subs err 0 (min 280 (count err)))))))}))))]
-    (let [res (deref work-fut (* 1000 timeout-sec) ::timeout)]
-      (if (= ::timeout res)
-        (do (.destroyForcibly proc) (.waitFor proc)
-            {:ok false :error (str "Timed out after " timeout-sec "s")})
-        res))))
+                               (str " | stderr: " (str/trim (subs err 0 (min 280 (count err)))))))}))))
+        res (deref work-fut (* 1000 timeout-sec) ::timeout)]
+    (if (= ::timeout res)
+      (do (stop!) (.waitFor proc)
+          {:ok false :error (str "Timed out after " timeout-sec "s")})
+      res)))
 
 (defn measure-one-runtime [dir binary opts oracle-exp cache-dir]
   (let [{:keys [warmup iters pipe-iters timeout profile-boot?]} opts

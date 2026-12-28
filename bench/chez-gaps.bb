@@ -3,6 +3,7 @@
 (ns chez-gaps
   (:require [babashka.fs :as fs]
             [babashka.process :as proc]
+            [clojure.java.io :as io]
             [clojure.string :as str]))
 
 (def vector-setup '(def input (vec (range 256))))
@@ -245,7 +246,7 @@
   (str (fs/path (fs/parent (fs/canonicalize *file*)) "blood-jolt-expr" "suite.clj")))
 
 (defn warm-labels []
-  (with-open [reader (java.io.PushbackReader. (clojure.java.io/reader suite-path))]
+  (with-open [reader (java.io.PushbackReader. (io/reader suite-path))]
     (vec (for [form (take-while #(not= ::end %) (repeatedly #(read {:eof ::end} reader)))
                :when (and (seq? form) (= 'bench (first form)))]
            (second form)))))
