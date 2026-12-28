@@ -4783,17 +4783,15 @@ priv fn fast_eager_into(mut vm: Vm, to: jolt.vm.value.JVal, from: jolt.vm.value.
             if vm.heap.objs[fu].obj is .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } {
                 let cnt = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
                 if cnt == 0u64 { return .Some(.Ok(to)) }
-                // A small range fits directly in the new tail. Avoid allocating
-                // an editable collection and a second persistent wrapper.
-                if cnt <= 32u64 && jolt.vm.ops.vec_count(vm.heap, to) == 0u32 {
-                    let meta = jolt.vm.ops.coll_meta(vm.heap, to)
-                    let tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
+                // A single leaf needs no growable buffer or transient owner.
+                if cnt <= 32u64 {
+                    let tail = [jolt.vm.value.JVal.nil(); 32]
                     let x = cur_i64
-                    for _ in 0..cnt {
-                        tail.push(jolt.vm.ops.make_long(mut vm.heap, x))
+                    for k in 0..cnt {
+                        tail[k] = jolt.vm.ops.make_long(mut vm.heap, x)
                         x = x.wrapping_add(step_i64)
                     }
-                    return .Some(.Ok(jolt.vm.ops.vec_from_slice_with_meta(mut vm.heap, tail, meta)))
+                    return .Some(fast_map_err(mut vm, jolt.vm.ops.vec_conj_multi(mut vm.heap, to, tail[0..cnt])))
                 }
                 let tv = jolt.vm.ops.vec_transient(mut vm.heap, to)
                 let v = cur_i64

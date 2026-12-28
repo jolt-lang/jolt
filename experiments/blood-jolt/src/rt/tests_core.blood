@@ -430,6 +430,21 @@ test "jolt_rt_core_nth_index_overflow" {
         "[[0 :ok] [:nf :oob] [:overflow :overflow] [:overflow :overflow] [:overflow :overflow]]")
 }
 
+test "jolt_rt_core_range_into_persistent_tail" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [prefix (with-meta [false nil] {:tag true})
+          check (fn [r] (let [v (into prefix r)]
+                          [(= (meta prefix) (meta v)) (count v) (last v) (= v (reduce conj prefix r))]))]
+      [(mapv check [(range 0) (range 1) (range 30) (range 32) (range 33)
+                    (range 140737488355329 140737488355324 -1)])
+       prefix (vec (range -9223372036854775808 9223372036854775807 9223372036854775807))])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[[true 2 nil true] [true 3 0 true] [true 32 29 true] [true 34 31 true] [true 35 32 true] [true 7 140737488355325 true]] [false nil] [-9223372036854775808 -1 9223372036854775806]]")
+}
+
 test "jolt_rt_core_range_bounds_and_zero_step" {
     let (vm, rt) = boot_vm()
     let src = """

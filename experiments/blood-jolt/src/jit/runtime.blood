@@ -8132,7 +8132,7 @@ priv fn fast_sp_write_map_meta(
 priv fn fast_sp_alloc_rootless_vec_chunk(
     mut engine: JitEngine,
     mut heap: jolt.vm.heap.Heap,
-    move items: Vec<jolt.vm.value.JVal>
+    items: [jolt.vm.value.JVal]
 ) -> (jolt.vm.value.JVal, u8) {
     let n = items.len()
     if n == 0u64 {
@@ -8142,10 +8142,6 @@ priv fn fast_sp_alloc_rootless_vec_chunk(
     let w2 = if n >= 2u64 { items[1].word } else { 0u64 }
     let tail_off = jolt.vm.heap.alloc_jval_slice_from_slice(mut heap, items)
     let w3: u64 = if n >= 3u64 && n <= 32u64 { (tail_off.to_u64() << 32u64) | n } else { 0u64 }
-    if n <= 32u64 && heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
-        items.clear()
-        heap.free_jval_vecs.push(move items)
-    }
     let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Vector {
         count: n.to_u32()
         shift: 5u8
@@ -8168,6 +8164,30 @@ priv fn fast_sp_alloc_rootless_vec_chunk(
     }
     jolt.vm.heap.mark_obj_dirty(mut heap, oid)
     (jolt.vm.value.JVal.obj_id(oid), 2u8)
+}
+
+// A monotone range whose endpoints fit has no boxed interior elements.
+// Keep the buffer local to this leaf, off the general helper's stack.
+@inline(never)
+@overflow(wrap)
+priv fn sp_range_leaf(
+    mut engine: JitEngine, mut heap: jolt.vm.heap.Heap, dst: u64,
+    cur: i64, end: i64, step: i64, require_all: bool
+) -> u8 {
+    let n = jolt.vm.ops.range_long_count(cur, end, step)
+    if n == 0 || (require_all && n > 32) { return 0 }
+    n = std.num.min(n, 32u64)
+    let last = cur + (n - 1).to_i64() * step
+    if !jolt.vm.value.fits_fixnum(cur) || !jolt.vm.value.fits_fixnum(last) { return 0 }
+    let items = [jolt.vm.value.JVal.nil(); 32]
+    let x = cur
+    for i in 0..n {
+        items[i] = jolt.vm.value.JVal.fixnum(x)
+        x += step
+    }
+    let (v, rc) = fast_sp_alloc_rootless_vec_chunk(mut engine, mut heap, items[0..n])
+    engine.burst_regs[dst] = v.word
+    rc
 }
 
 priv fn sp_mm_current_hierarchy(vm: jolt.vm.eval.Vm, hvar: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
@@ -8574,40 +8594,21 @@ priv fn fast_sp_user_host_leaf(
             }
             return 0u8
         }
-        let items_opt: Option<Vec<jolt.vm.value.JVal>> = match vm.heap.objs[su].obj {
-            .LongRange { cur, end, step, .. } => {
-                if sp_long_range_chunk_fits_fixnum(cur, end, step) {
-                    let rem = jolt.vm.ops.range_long_count(cur, end, step)
-                    let n = if rem < 32u64 { rem } else { 32u64 }
-                    let out = jolt.vm.heap.take_jval_vec(mut vm.heap, n)
-                    let c = cur
-                    for _ in 0..n {
-                        out.push(jolt.vm.value.JVal.fixnum(c))
-                        c += step
-                    }
-                    .Some(move out)
-                } else { .None }
+        match vm.heap.objs[su].obj {
+            .LongRange { cur, end, step, .. } =>
+                return sp_range_leaf(mut engine, mut vm.heap, dst_idx, cur, end, step, false)
+            .VecSeq { vec_val, idx, end, rev: false, .. } if idx < end => {
+                let n = std.num.min((end - idx).to_u64(), 32u64)
+                let items = [jolt.vm.value.JVal.nil(); 32]
+                for k in 0..n {
+                    let .Ok(v) = jolt.vm.ops.vec_nth(vm.heap, vec_val, idx + k.to_u32()) else { return 0 }
+                    items[k] = v
+                }
+                let (cv, rc) = fast_sp_alloc_rootless_vec_chunk(mut engine, mut vm.heap, items[0..n])
+                engine.burst_regs[dst_idx] = cv.word
+                return rc
             }
-            .VecSeq { vec_val, idx, end, rev, .. } => {
-                if !rev && idx < end {
-                    let rem = (end - idx).to_u64()
-                    let n = if rem < 32u64 { rem } else { 32u64 }
-                    let out = jolt.vm.heap.take_jval_vec(mut vm.heap, n)
-                    let ok = for k in 0..n {
-                        match jolt.vm.ops.vec_nth(vm.heap, vec_val, idx + k.to_u32()) {
-                            .Ok(v) => out.push(v)
-                            .Err(_) => break false
-                        }
-                    } else { true }
-                    if ok { .Some(move out) } else { .None }
-                } else { .None }
-            }
-            _ => .None
-        }
-        if items_opt is .Some(items) {
-            let (cv, rc) = fast_sp_alloc_rootless_vec_chunk(mut engine, mut vm.heap, move items)
-            engine.burst_regs[dst_idx] = cv.word
-            return rc
+            _ => ()
         }
         return 0u8
     }
@@ -9192,6 +9193,20 @@ priv fn fast_sparkplug_leaf_helper(
         return 0u8
         }
         jolt.jit.compiler_arm64.HLP_CALL_HOST => {
+            if aux32 == jolt.vm.eval.HFN_ST_EAGER_INTO && op_c == 2 {
+                let dst = cur_local_base + op_a
+                if engine.burst_regs[dst + 1] == vm.heap.empty_vec_val.word {
+                    let from = jolt.vm.value.JVal { word: engine.burst_regs[dst + 2] }
+                    if from.is_obj() {
+                        let u = from.as_obj_id().to_u64()
+                        if u < vm.heap.objs.len() && vm.heap.objs[u].alive
+                            && vm.heap.objs[u].obj is .LongRange { cur, end, step, .. } {
+                            let rc = sp_range_leaf(mut engine, mut vm.heap, dst, cur, end, step, true)
+                            if rc != 0 { return rc }
+                        }
+                    }
+                }
+            }
             match aux32 {
                 jolt.vm.eval.HFN_ST_MAKE_LAZY => {
                     if op_c < 1u64 { return 0u8 }
