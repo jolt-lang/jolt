@@ -1516,9 +1516,17 @@ test "jolt_vm_exec_inline_caches_and_invalidation" {
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     ]
     let bid = jolt.vm.eval.register_proto(mut vm, mk_proto("bindic", 3, 0, move bound_code, [jolt.vm.value.JVal.var_id(v)])).ok() ?? 0u32
+    vm.env.dirty_vars.clear()
     expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, bid, []), 99)
     assert vm.env.vars[v.to_u64()].ever_bound
     assert vm.ics.get_var[ic_slot.to_u64()].root_version == 0
+
+    // A second binding still resolves dynamically without invalidating the root mirror again.
+    assert vm.env.dirty_vars.len() == 1 && vm.env.dirty_vars[0] == v
+    vm.env.dirty_vars.clear()
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, bid, []), 99)
+    assert vm.env.dirty_vars.is_empty()
+    expect_ok_i64(vm, jolt.vm.eval.exec_proto(mut vm, gid, []), 25)
 
     // 4. ProtocolCallIC invalidation on extend_protocol version bump + GetKeywordIC on RecordInstance!
     let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "test", "Pt", true, ["x", "y"], [false, false])

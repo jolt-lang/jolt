@@ -12055,12 +12055,8 @@ priv fn dispatch_sparkplug_helper(
             }
             let frame_idx = (base_frame_idx + frame_count - 1u64).to_u32()
             match jolt.vm.eval.push_binding_pairs(mut vm, slot, frame_idx, pairs) {
-                .Ok(_) => {
-                    for i in 0..pairs.len() {
-                        write_global_var_entry(mut engine, vm.env, pairs[i].0.to_u64())
-                    }
-                    (.Completed, frame_count)
-                }
+                // The ordinary dirty Var drain publishes the first ever_bound transition.
+                .Ok(_) => (.Completed, frame_count)
                 .Err(_) => (.UnsupportedBeforeEffect, frame_count)
             }
         }

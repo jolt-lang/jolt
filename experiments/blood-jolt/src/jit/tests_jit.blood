@@ -5458,7 +5458,8 @@ test "jolt_jit_sparkplug_handlers_and_bindings_top_and_inline_reentry" {
             let dyn_vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "sp_hb_dyn")
             jolt.vm.var_ns.set_var_dynamic(mut vm.env, dyn_vid, true)
             jolt.vm.var_ns.set_var_root(mut vm.env, dyn_vid, jolt.vm.value.JVal.fixnum(5i64))
-            jolt.vm.var_ns.mark_var_ever_bound(mut vm.env, dyn_vid)
+            // First binding must invalidate the root mirror before the next GET_VAR.
+            assert !vm.env.vars[dyn_vid.to_u64()].ever_bound
             let dyn_var = jolt.vm.value.JVal.var_id(dyn_vid)
 
             // Protos use a MutCell in r0 to record finally execution count.

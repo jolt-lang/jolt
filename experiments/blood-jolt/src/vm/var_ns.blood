@@ -466,6 +466,9 @@ pub fn unbind_var_root(mut env: VmEnv, var_id: u32) {
 pub fn mark_var_ever_bound(mut env: VmEnv, var_id: u32) {
     let u = var_id.to_u64()
     assert u < env.vars.len()
+    // Only the first binding invalidates a cached root. Subsequent
+    // bindings affect the fiber's binding chain, not the global Var.
+    if env.vars[u].ever_bound { return }
     env.vars[u].ever_bound = true
     env.dirty_vars.push(var_id)
 }
