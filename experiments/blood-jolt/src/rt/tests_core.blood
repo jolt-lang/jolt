@@ -3084,3 +3084,109 @@ test "jolt_rt_wave5_monitors_reentrant_locks_2phase_condition_and_juc" {
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_rt_core_chunked_seqs_and_lazy_pipeline" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    let src = """
+    (let [;; 1. chunked-seq?, chunk-first, chunk-rest, chunk-next on LongRange, VecSeq, ChunkedSeq
+          r100 (range 100)
+          lr-q (chunked-seq? r100)
+          lr-cf (chunk-first r100)
+          lr-cr (chunk-rest r100)
+          lr-cn (chunk-next r100)
+          lr-tail (chunk-rest (chunk-rest (chunk-rest r100)))
+          lr-end-rest (chunk-rest lr-tail)
+          lr-end-next (chunk-next lr-tail)
+
+          vs (seq (vec (range 70)))
+          vs-q [(chunked-seq? [1 2 3]) (chunked-seq? vs) (chunked-seq? (rseq [1 2 3]))]
+          vs-cf (count (chunk-first vs))
+          vs-cn (first (chunk-next vs))
+
+          mseq (seq (map inc (range 70)))
+          cs-q (chunked-seq? mseq)
+          cs-cf-cnt (count (chunk-first mseq))
+          cs-cn-first (first (chunk-next mseq))
+          cs-off (rest mseq)
+          cs-off-info [(chunked-seq? cs-off) (count (chunk-first cs-off)) (first (chunk-first cs-off)) (first (chunk-next cs-off))]
+
+          ;; 2. Full chunked lazy pipeline (arity-3 and arity-2 reduce)
+          pipe-sum (->> (range 200) (map inc) (filter odd?) (map #(* % 7)) (reduce + 0))
+          pipe-sum-2 (->> (range 200) (map inc) (filter odd?) (map #(* % 7)) (reduce +))
+          vec-pipe (->> (vec (range 100)) (map inc) (filter odd?) (reduce + 0))
+
+          ;; 3. Early termination with reduced across chunk boundaries (arity-3 and arity-2)
+          early-3 (reduce (fn [a x] (if (> x 50) (reduced a) (+ a x))) 0 (map inc (range 1000)))
+          early-2 (reduce (fn [a x] (if (> x 50) (reduced a) (+ a x))) (map inc (range 1000)))
+
+          ;; 4. Empty chunks skipped cleanly in filter
+          all-false (filter (constantly false) (range 100))
+          all-false-res [(seq all-false) (empty? all-false) (vec all-false)]
+          late-hit (vec (filter #(= % 99) (range 100)))
+
+          ;; 5. Unchunked lazy-seq stays strictly 1-element lazy under map, filter, keep
+          map-calls (atom 0)
+          mk-map (fn step [n]
+                   (lazy-seq
+                     (swap! map-calls inc)
+                     (cons n (step (inc n)))))
+          map-first (first (map inc (mk-map 0)))
+          map-strict @map-calls
+
+          filt-calls (atom 0)
+          mk-filt (fn step [n]
+                    (lazy-seq
+                      (swap! filt-calls inc)
+                      (cons n (step (inc n)))))
+          filt-first (first (filter odd? (mk-filt 0)))
+          filt-strict @filt-calls
+
+          keep-calls (atom 0)
+          mk-keep (fn step [n]
+                    (lazy-seq
+                      (swap! keep-calls inc)
+                      (cons n (step (inc n)))))
+          keep-first (first (keep #(when (odd? %) (* % 10)) (mk-keep 0)))
+          keep-strict @keep-calls
+
+          ;; 6. keep over (range 100) with nil and false (false kept, nil dropped)
+          keep-res (vec (keep #(cond (= % 5) false (= % 40) :ok (= % 99) false :else nil) (range 100)))
+          keep-empty (seq (keep (constantly nil) (range 100)))
+
+          ;; 7. LongRange overflow boundaries (FIXNUM_MAX, Long/MAX_VALUE, Long/MIN_VALUE, negative step)
+          fx-max 140737488355327
+          r-fx-cross (range (- fx-max 2) (+ fx-max 3))
+          fx-cross-q (chunked-seq? r-fx-cross)
+          fx-cross-v (vec (map identity r-fx-cross))
+
+          r-max-1 (range (- Long/MAX_VALUE 3) Long/MAX_VALUE 1)
+          max-1-cnt (count (vec (map identity r-max-1)))
+          r-max-step (range (- Long/MAX_VALUE 5) Long/MAX_VALUE 10)
+          max-step-ok (= [(- Long/MAX_VALUE 5)] (vec (map identity r-max-step)))
+
+          r-min-neg (range (+ Long/MIN_VALUE 3) Long/MIN_VALUE -1)
+          min-neg-cnt (count (vec (map identity r-min-neg)))
+
+          r-neg-step (range 100 0 -3)
+          neg-step-info [(chunked-seq? r-neg-step) (count (chunk-first r-neg-step)) (first (chunk-rest r-neg-step)) (vec (chunk-rest (chunk-rest (chunk-rest r-neg-step))))]]
+      [[lr-q (count lr-cf) (first lr-cf) (nth lr-cf 31) (first lr-cr) (first lr-cn) (count (chunk-first lr-tail)) lr-end-rest lr-end-next]
+       [vs-q vs-cf vs-cn]
+       [cs-q cs-cf-cnt cs-cn-first cs-off-info]
+       [pipe-sum pipe-sum-2 vec-pipe]
+       [early-3 early-2]
+       [all-false-res late-hit]
+       [[map-first map-strict] [filt-first filt-strict] [keep-first keep-strict]]
+       [keep-res keep-empty]
+       [fx-cross-q (count fx-cross-v) (= (first fx-cross-v) (- fx-max 2)) (= (last fx-cross-v) (+ fx-max 2)) max-1-cnt max-step-ok min-neg-cnt neg-step-info]])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [res]),
+        "[[true 32 0 31 32 32 4 () nil] [[false true false] 32 32] [true 32 33 [true 31 2 33]] [70000 70000 2500] [1275 1275] [[nil true []] [99]] [[1 1] [1 2] [10 2]] [[false :ok false] nil] [false 5 true true 3 true 3 [true 32 4 []]]]"
+    )
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
