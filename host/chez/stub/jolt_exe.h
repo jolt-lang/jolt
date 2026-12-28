@@ -255,14 +255,17 @@ static void jolt_exe_stop_threads(void) {
   pthread_mutex_unlock(&jolt_exe_threads_mu);
 }
 
-/* exit() flushes every stream, and from glibc 2.39 takes each one's lock for it. A
-   thread waiting for input in fgets has its stream's, and the exit waited with it.
-   The older glibc, macOS and bionic take none there; so a stream that a stopped
-   thread has the lock of is told to do without. No other one is: a library's own
-   threads still run, and one that is writing would leave the lock taken, with the
-   next to write waiting for it for good. vdprintf's stream has no lock at all until
-   glibc 2.37. The list is glibc's own, exported but in no header, as is its lock,
-   which exit() takes too. */
+/* exit() flushes every stream, and takes each one's lock for it since glibc 2.38,
+   and in older ones with that change, as POSIX has it. A thread waiting for input in
+   fgets has its stream's, and the exit waited with it. The glibc before, macOS and
+   bionic take none there; so a stream that a stopped thread has the lock of is told to
+   do without. No other one is: a library's own threads still run, and one that is
+   writing would leave the lock taken, with the next to write waiting for it for good.
+   vdprintf's stream has no lock at all until glibc 2.37. The list is glibc's own,
+   exported but in no header, as is its lock, which exit() takes too. The lock's owner
+   is in no header either, and has been where it is since 2.17 at least. ftrylockfile,
+   asked of the stopped threads, can't replace it: one gets the lock too when a
+   library's thread has just let go. */
 static void jolt_exe_unlock_streams(void) {
 #ifdef __GLIBC__
   struct stream_lock { int lock, count; void *owner; } *l;   /* its _IO_lock_t */

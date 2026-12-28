@@ -229,6 +229,8 @@ reader='(daemon (fn [] (fx-read))) (Thread/sleep 200) (fx-say)'
 check "a thread waiting on a C stream" 7 "from-c" "$reader (System/exit 7)"
 check "a thread waiting on a C stream, off the main thread" 5 "from-c" \
   "$reader (.start (Thread. (fn [] (System/exit 5)))) (Thread/sleep 30000)"
+check "several threads, each waiting on a C stream" 7 "from-c" \
+  '(dotimes [_ 6] (daemon (fn [] (fx-read)))) (fx-log) (Thread/sleep 200) (fx-say) (System/exit 7)'
 check "a thread waiting in dprintf" 7 "" '(daemon (fn [] (fx-dprintf))) (Thread/sleep 200) (System/exit 7)'
 check "a library's own threads busy with one C stream" 7 "log-ended" \
   '(fx-log) (Thread/sleep 200) (System/exit 7)'
