@@ -331,6 +331,9 @@ pub struct Vm {
     pub macro_call_protos: Map<u16, u32>
     pub ics: jolt.vm.bytecode.IcTable
     pub fibers: Vec<jolt.vm.stack.Fiber>
+    // All allocated slots, including completed fibers still reachable
+    // via handles. The scheduler's weak live list omits completed fibers.
+    pub fiber_alive_bits: Vec<u64>
     pub free_fiber_slots: Vec<u32>
     pub live_fiber_slots: Vec<(u32, u64)>
     pub active_fiber_count: u64
@@ -706,6 +709,7 @@ pub fn Vm.new() -> Vm {
         macro_call_protos: Map.new()
         ics: jolt.vm.bytecode.IcTable.new()
         fibers: []
+        fiber_alive_bits: []
         free_fiber_slots: []
         live_fiber_slots: []
         active_fiber_count: 0u64
@@ -11769,9 +11773,14 @@ pub fn collect_vm_gc_with_hooks_and_dead(
             mark_fiber_slot(mut fiber_wl, mut vm.fibers, vm.saved_ready_queues[qi][si])
         }
     }
-    for i in 0..vm.fibers.len() {
-        if vm.fibers[i].alive && (vm.fibers[i].state is .Parked) && vm.fibers[i].has_deadline {
-            mark_fiber_slot(mut fiber_wl, mut vm.fibers, i.to_u32())
+    for wi in 0..vm.fiber_alive_bits.len() {
+        let bits = vm.fiber_alive_bits[wi]
+        while bits != 0 {
+            let i = wi * 64 + std.u64.trailing_zeros(bits)
+            bits &= bits - 1
+            if vm.fibers[i].has_deadline && (vm.fibers[i].state is .Parked) {
+                mark_fiber_slot(mut fiber_wl, mut vm.fibers, i.to_u32())
+            }
         }
     }
     // Prune stale timer_heap entries and root pending CloseChannel targets so
@@ -12078,13 +12087,17 @@ pub fn collect_vm_gc_with_hooks_and_dead(
     let t_side: u64 = if prof { std.perf.now_ns() } else { 0u64 }
 
     // 7. Sweep unmarked fibers, channels, snapshots, and heap pools!
-    for i in 0..vm.fibers.len() {
-        if vm.fibers[i].alive {
+    for wi in 0..vm.fiber_alive_bits.len() {
+        let bits = vm.fiber_alive_bits[wi]
+        while bits != 0 {
+            let i = wi * 64 + std.u64.trailing_zeros(bits)
+            bits &= bits - 1
             if vm.fibers[i].marked {
                 vm.fibers[i].marked = false
             } else {
                 jolt.vm.stack.clear_dead_fiber(mut vm.fibers[i])
                 vm.fibers[i].gen = vm.fibers[i].gen.wrapping_add(1u32)
+                jolt.vm.intern.bit_clear(mut vm.fiber_alive_bits, i)
                 vm.free_fiber_slots.push(i.to_u32())
             }
         }

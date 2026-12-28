@@ -325,6 +325,7 @@ pub fn alloc_fiber_slot(
         fiber_id: fid
         slot_idx: slot
     }
+    jolt.vm.intern.bit_set(mut vm.fiber_alive_bits, slot.to_u64())
     vm.live_fiber_slots.push((slot, fid))
     vm.active_fiber_count += 1u64
     (slot, fid, jolt.vm.value.JVal.obj_id(handle_obj_id))

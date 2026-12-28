@@ -4259,6 +4259,7 @@ priv fn thaw_vm_inner(
         macro_call_protos: Map.new()
         ics: move ics
         fibers: []
+        fiber_alive_bits: []
         free_fiber_slots: []
         live_fiber_slots: []
         active_fiber_count: 0u64

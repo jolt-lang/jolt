@@ -2407,6 +2407,7 @@ priv fn finalize_domain_task_slot(
     vm.fibers[su].result = jolt.vm.value.JVal.nil()
     vm.fibers[su].error = jolt.vm.value.JVal.nil()
     vm.fibers[su].alive = false
+    jolt.vm.intern.bit_clear(mut vm.fiber_alive_bits, su)
     vm.free_fiber_slots.push(slot)
     if !vm.live_fiber_slots.is_empty() {
         let kept_lf: Vec<(u32, u64)> = []
