@@ -890,6 +890,7 @@
     ;; until class-model.ss installs jclass? (values.ss).
     ((jolt-class-value? x) (i32 (jclass-hash x)))
     (else
+     (note-hashed! x)
      ;; New hasheq arms (jrec via records.ss, etc.)
      (let loop ((as jolt-hasheq-arms))
        (cond ((null? as) 

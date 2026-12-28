@@ -741,13 +741,13 @@
                   (and (not (jolt-nil? s))
                        (or (jolt-truthy? (jolt-fi-call (car rest) "test" (seq-first s)))
                            (loop (seq-step s))))))
-           (throw-jvm 'UnsupportedOperationException "")
+           (throw-jvm 'UnsupportedOperationException jolt-nil)
            #f))
-      ((not empty?) (throw-jvm 'UnsupportedOperationException ""))
+      ((not empty?) (throw-jvm 'UnsupportedOperationException jolt-nil))
       ((or (string=? method-name "removeFirst") (string=? method-name "removeLast"))
-       (throw-jvm 'NoSuchElementException ""))
+       (throw-jvm 'NoSuchElementException jolt-nil))
       ((or (string=? method-name "replaceAll") (string=? method-name "sort")) jolt-nil)
-      (else (throw-jvm 'UnsupportedOperationException "")))))
+      (else (throw-jvm 'UnsupportedOperationException jolt-nil)))))
 
 ;; x.equals(o) for a value with no equals of its own: the JVM's equals for a
 ;; Clojure collection, which is not =. Its elements are compared by Util.equals,
@@ -829,7 +829,7 @@
 (define (record-method-dispatch-base obj method-name rest-args)
   (let ((rest (method-rest-args->list rest-args)))
     (cond
-      ;; a deftype/defrecord TYPE token (its make-deftype-ctor closure) answers the
+      ;; a deftype/defrecord TYPE token (protocols.ss make-type-token) answers the
       ;; java.lang.Class reflection methods off the "ns.Name" tag it carries, so
       ;; (.getName Bar)/(.getSimpleName Bar) work when the type is held by value —
       ;; schema resolves class schemas by calling these on the record class.
@@ -962,9 +962,9 @@
       ;; immutable collection a copy is that view.
       ((and (string=? method-name "getFirst") (rd-java-list? obj))
        (let ((s (jolt-seq obj)))
-         (if (jolt-nil? s) (throw-jvm 'NoSuchElementException "") (seq-first s))))
+         (if (jolt-nil? s) (throw-jvm 'NoSuchElementException jolt-nil) (seq-first s))))
       ((and (string=? method-name "getLast") (rd-java-list? obj))
-       (if (jolt-nil? (jolt-seq obj)) (throw-jvm 'NoSuchElementException "") (rd-coll-last obj)))
+       (if (jolt-nil? (jolt-seq obj)) (throw-jvm 'NoSuchElementException jolt-nil) (rd-coll-last obj)))
       ((and (string=? method-name "reversed") (rd-java-list? obj))
        (let ((items (reverse (seq->list (jolt-seq obj)))))
          (if (pvec? obj) (apply jolt-vector items) (list->cseq items))))
@@ -2438,6 +2438,8 @@
 ;; yields (jolt-symbol #f (jrec-tag x)), the ns.Name class-name symbol.
 
 (def-var! "clojure.core" "make-deftype-ctor" make-deftype-ctor)
+(def-var! "clojure.core" "make-deftype-class" make-deftype-class)
+(def-var! "clojure.core" "deftype-factory" deftype-factory)
 
 ;; defrecord marks its type a record (deftype does not), keyed by the same
 ;; "ns.Name" tag make-deftype-ctor bakes — so jrec-record? distinguishes the two.
@@ -2494,6 +2496,10 @@
                       (lambda (m)
                         ;; declared fields positionally, anything else assoc'd on —
                         ;; a record keeps unknown keys in its extension map.
+                        (jolt-checkcast "clojure.lang.IPersistentMap" m)
+                        (when (jolt-nil? m)
+                          (throw-jvm 'NullPointerException
+                                     "Cannot invoke \"clojure.lang.IPersistentMap.valAt(Object, Object)\" because \"<parameter1>\" is null"))
                         (let ((kws (vector-ref shape 0)))
                           (let loop ((rec (apply ctor (map (lambda (k) (jolt-get m k)) kws)))
                                      (ks (seq->list (jolt-seq (jolt-keys m)))))

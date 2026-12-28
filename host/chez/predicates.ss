@@ -34,7 +34,10 @@
 ;; is false on the JVM (3.0 is a Double). float? = flonum (double). ratio? = exact
 ;; non-integer (= JVM Ratio). rational? = exact (integer or ratio; jolt has no
 ;; BigDecimal). decimal? is always false (no BigDecimal type).
-(define (jolt-integer? x) (and (number? x) (exact? x) (integer? x)))
+;; number-object-integer? is java/number-objects.ss's: a proxy of BigInteger is one.
+(define number-object-integer? (lambda (x) #f))
+(define (jolt-integer? x)
+  (if (number? x) (and (exact? x) (integer? x)) (number-object-integer? x)))
 ;; int? is a fixed-precision integer, Long/Integer/Short/Byte on the JVM, which
 ;; here is any integer in the signed 64-bit range: past it the value classes as
 ;; clojure.lang.BigInt. Its own procedure, not integer?'s — the JVM's two are
@@ -54,8 +57,12 @@
 ;; fn? is (instance? clojure.lang.Fn x) on the JVM, so a deftype or reify that
 ;; declares the Fn marker answers true too, as instance? already does here.
 ;; own-type-declares? is records-interop.ss's, loaded later; it is reached at
-;; call time, and only for a value that is not already a procedure.
-(define (jolt-fn? x) (or (procedure? x) (own-type-declares? "clojure.lang.Fn" x)))
+;; call time, and only for a value that is not already a procedure. A deftype's name
+;; holds a procedure standing for its class, which is no fn.
+(define (jolt-fn? x)
+  (if (procedure? x)
+      (not (deftype-ctor-tag x))
+      (own-type-declares? "clojure.lang.Fn" x)))
 (define (jolt-boolean-pred? x) (boolean? x))
 
 ;; (boolean x) coerces truthiness (nil/false -> false, else true). MUST stay native:

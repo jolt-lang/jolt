@@ -290,17 +290,15 @@
     ["weakCompareAndSetAcquire" 2] ["weakCompareAndSetPlain" 2]
     ["weakCompareAndSetRelease" 2] ["weakCompareAndSetVolatile" 2]]
    "java.util.concurrent.atomic.AtomicInteger"
-   [["byteValue" 0] ["compareAndExchange" 2] ["compareAndExchangeAcquire" 2]
-    ["compareAndExchangeRelease" 2] ["doubleValue" 0] ["floatValue" 0] ["getAcquire" 0]
-    ["getOpaque" 0] ["getPlain" 0] ["lazySet" 1] ["setOpaque" 1] ["setPlain" 1]
-    ["setRelease" 1] ["shortValue" 0] ["weakCompareAndSet" 2]
+   [["compareAndExchange" 2] ["compareAndExchangeAcquire" 2]
+    ["compareAndExchangeRelease" 2] ["getAcquire" 0] ["getOpaque" 0] ["getPlain" 0]
+    ["lazySet" 1] ["setOpaque" 1] ["setPlain" 1] ["setRelease" 1] ["weakCompareAndSet" 2]
     ["weakCompareAndSetAcquire" 2] ["weakCompareAndSetPlain" 2]
     ["weakCompareAndSetRelease" 2] ["weakCompareAndSetVolatile" 2]]
    "java.util.concurrent.atomic.AtomicLong"
-   [["byteValue" 0] ["compareAndExchange" 2] ["compareAndExchangeAcquire" 2]
-    ["compareAndExchangeRelease" 2] ["doubleValue" 0] ["floatValue" 0] ["getAcquire" 0]
-    ["getOpaque" 0] ["getPlain" 0] ["lazySet" 1] ["setOpaque" 1] ["setPlain" 1]
-    ["setRelease" 1] ["shortValue" 0] ["weakCompareAndSet" 2]
+   [["compareAndExchange" 2] ["compareAndExchangeAcquire" 2]
+    ["compareAndExchangeRelease" 2] ["getAcquire" 0] ["getOpaque" 0] ["getPlain" 0]
+    ["lazySet" 1] ["setOpaque" 1] ["setPlain" 1] ["setRelease" 1] ["weakCompareAndSet" 2]
     ["weakCompareAndSetAcquire" 2] ["weakCompareAndSetPlain" 2]
     ["weakCompareAndSetRelease" 2] ["weakCompareAndSetVolatile" 2]]
    "java.util.concurrent.atomic.AtomicReference"

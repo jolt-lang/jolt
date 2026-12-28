@@ -50,7 +50,10 @@
     map for-each filter
     ;; jutil-coll-views.ss: answers a toArray closure over its argument, touching
     ;; nothing until that closure is called
-    jxc-to-array))
+    jxc-to-array
+    ;; jutil-coll-views.ss: a one-row method list whose closure makes the view
+    ;; when called
+    jx-reversed-by))
 
 (define (lazy-paths)
   (call-with-input-file "host/chez/rt.ss"

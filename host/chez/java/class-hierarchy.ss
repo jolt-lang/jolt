@@ -1089,7 +1089,15 @@
 (jch-register-supers! "java.io.IOError" '("java.lang.Error"))
 ;; leaf/root classes with only Object as super
 (jch-register-supers! "java.lang.Object" '())
-(jch-register-supers! "java.lang.Class" '())
+(for-each (lambda (i) (jch-register-supers! i '()) (jch-mark-interface! i))
+          '("java.lang.reflect.Type" "java.lang.reflect.AnnotatedElement" "java.lang.invoke.TypeDescriptor"))
+(jch-register-supers! "java.lang.reflect.GenericDeclaration" '("java.lang.reflect.AnnotatedElement"))
+(jch-mark-interface! "java.lang.reflect.GenericDeclaration")
+(jch-register-supers! "java.lang.invoke.TypeDescriptor$OfField" '("java.lang.invoke.TypeDescriptor"))
+(jch-mark-interface! "java.lang.invoke.TypeDescriptor$OfField")
+(jch-register-supers! "java.lang.Class"
+  '("java.io.Serializable" "java.lang.reflect.GenericDeclaration" "java.lang.reflect.Type"
+    "java.lang.reflect.AnnotatedElement" "java.lang.invoke.TypeDescriptor$OfField" "java.lang.constant.Constable"))
 ;; Throwable implements Serializable, so every exception and error does
 (jch-register-supers! "java.lang.Throwable" '("java.io.Serializable"))
 ;; java.lang.reflect — the member objects Class.getDeclaredFields / getMethods /

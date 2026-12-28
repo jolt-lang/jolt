@@ -51,6 +51,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The methods of 51 common classes, such as `File`, the boxed numbers, `Date`, `UUID`,
   `Pattern`, `Duration` and the `java.io` streams, are listed in full. The `java.time`
   classes that need no library, such as `LocalDate` and `Instant`, list what they answer.
+- **`java.util.Collections/checkedList`** and the other eight `checked*` wrappers:
+  `checkedCollection`, `checkedQueue`, `checkedSet`, `checkedSortedSet`,
+  `checkedNavigableSet`, `checkedMap`, `checkedSortedMap` and `checkedNavigableMap`.
+  An element, key or value of the wrong class is refused with a ClassCastException
+  before anything is written, through sub-views, iterators and map entries too.
+- The rest of `java.util.Collections`: `addAll`, `binarySearch`, `copy`, `disjoint`,
+  `fill`, `indexOfSubList`, `lastIndexOfSubList`, `replaceAll`, `rotate`, `shuffle`,
+  `swap`, `singleton`, `singletonMap`, `asLifoQueue`, `newSequencedSetFromMap`, the empty
+  sorted and navigable collections, `emptyListIterator`, `emptyEnumeration`, and
+  `EMPTY_LIST`, `EMPTY_SET` and `EMPTY_MAP`.
 
 ### Changed
 
@@ -109,6 +119,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `get` and `contains?` on a string or an array take a ratio, a `BigDecimal` or a
   `Float` as the key, and the array constructors take a `BigDecimal` or a `Float` as
   the size.
+- An `AtomicLong` or `AtomicInteger` is a number: `nth`, `aget` and `subs` take one as
+  an index, and arithmetic, comparison, `=`, the casts and `Math` methods read its
+  value. They threw ClassCastException, and `number?` was false. The hash is still the
+  object's own, as on the JVM, so use the value, not the atomic, as a map key.
+- A `proxy` of `java.lang.Number` is a number too: arithmetic, comparison, `=`, the
+  casts, an index and `Math` methods call its `longValue`, `doubleValue` or `intValue`.
+- `range` with a `BigDecimal` gives BigDecimals. `(range 1M 4)` answered doubles, and
+  `(count (range 0 1 0.1M))` was 11. A range whose start equals its end is empty whatever
+  its step: `(range 0M 0M 0M)` ran out of memory and `(range 0 0 0)` never ended.
+- `take`, `drop`, `split-at`, `nthrest`, `nthnext` and `rand` take a `BigDecimal` or a
+  `Float` as the count.
+- `.remove` on a `Collections/synchronizedCollection` over a list removes the element
+  it is given. It took an integer for an index.
+- `=` of two collections no longer depends on whether they have been hashed. Two that
+  held equal elements with different hashes, such as a `Float` and a double or an
+  `ArrayList` and a vector, stopped being equal once `hash` had been called on both.
+- `(instance? Class MyRecord)` is true for the name of a record or a deftype, as is
+  `cast`, so such a class can be passed where a `Class` is asked for.
+- `->Rec` is a function and not the record's class: `(class? ->Rec)` and
+  `(= Rec ->Rec)` were true, and `(class ->Rec)` was `java.lang.Class`.
+- The name of a record or a deftype is a class and not a function: `fn?` and `ifn?` are
+  false for it, and calling it, as in `(Rec 1)` or `(map Rec xs)`, is a
+  `ClassCastException`. It built a record. Use `->Rec` or `(Rec. 1)`.
+- `->Rec` and `map->Rec` have `:arglists` and a `:doc`.
+- `map->Rec` pours a value that is no map into one, so `(map->Rec [[:a 1]])` sets `:a`.
+  It kept the pairs under their indexes. `Rec/create` refuses `nil` and anything but a map.
+- A `case` of ints finds an `AtomicLong`, an `AtomicInteger` or a proxy of `Number` by its
+  number. One of 16 clauses or more never did.
+- `integer?` is true for a proxy of `BigInteger`, and `decimal?` for one of `BigDecimal`,
+  and each does arithmetic beside a ratio or a `BigDecimal` with the value it was built with.
+- `Class` is a `Serializable`, a `java.lang.reflect.Type` and an `AnnotatedElement`.
+- `enumeration-seq` of an empty `Enumeration` is nil.
+- `.firstEntry` and the rest of a `Collections` wrapper that is sorted and not navigable
+  answer the JDK's own entry, whose `setValue` says "not supported".
+- `.reversed` of a synchronized sorted set or map is sorted, with `first`, `firstKey`
+  and the rest, and `.reversed` of an unmodifiable one works over any other wrapper.
+- `(take ##NaN)` as a transducer takes nothing. It took everything.
+- In an optimized build, a chain of `assoc`, `dissoc` or `update` with integer keys on a
+  map with an `AtomicLong` for a key reads the atomic at each step, not once at the end.
+- A `BigDecimal` past the long range is refused by `long`, `int`, `short`, `byte` and
+  `nth` with the JVM's message, and `(long 9223372036854775808M)` is `Long/MAX_VALUE`.
 - Vectors, lists and lazy seqs have `.subList`.
 - A `jolt.gpu` kernel that stores an element of one `^ints` buffer in another no
   longer raises "Value out of range for int" on Mesa's software Vulkan driver with

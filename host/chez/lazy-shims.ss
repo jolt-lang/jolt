@@ -309,6 +309,17 @@
                                        (string-append (short-class-name class) "#" member) #f))))
              (and p (lazy-shim-load! p (string-append class "/" member)))))))
 
+;; Every static that lazy files add to CLASS, for reflection, which lists them all.
+(define (lazy-shims-statics! class)
+  (unless (lazy-shims-all-seen?)
+    (let ((names (list class (short-class-name class))))
+      (vector-for-each
+        (lambda (path)
+          (when (exists (lambda (cm) (member (car cm) names))
+                        (lazy-shim-row-field (hashtable-ref lazy-shim-index-tbl path #f) 'statics))
+            (lazy-shim-load! path class)))
+        (hashtable-keys lazy-shim-index-tbl)))))
+
 ;; An instance method a lazy file adds to a tag another file owns. Every unit
 ;; that adds a member of that name loads: the miss does not say which tag asked.
 (define (lazy-shims-method! name)

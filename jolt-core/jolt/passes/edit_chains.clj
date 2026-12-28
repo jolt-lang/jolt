@@ -417,8 +417,12 @@
         ;; count can pass the array limit where the chain's never did, and
         ;; the result would be a hash map with another order. A proven map
         ;; of unknown size still needs the room test then. A local key needs
-        ;; its own test whatever the map.
-        sized? (and proven? (not local-key)
+        ;; its own test whatever the map. So does an integer, added or dropped:
+        ;; beside a boxed number its lookup reads that number's value, which an
+        ;; operand may change (collections.ss amap-index).
+        key-of? (fn [pred] (fn [[kind v]] (and (= :const kind) (pred v))))
+        kw? (every? (key-of? keyword?) (step-ids steps))
+        sized? (and proven? (not local-key) (not-any? (key-of? integer?) (step-ids steps))
                     (or (empty? added) (not-any? (fn [[_ _ {:keys [op]}]] (= op :dissoc)) steps)))]
     (lower head base (mapv chain-step steps)
            (when-not (and sized? (empty? roots))
@@ -430,7 +434,7 @@
                                                    [m (first (:keys (nth (first steps) 2)))])
                                 :else (runtime "edit-chain-safe?"
                                                [m (ir/const (count added))
-                                                (ir/const (every? (fn [[_ v]] (keyword? v)) added))]))]
+                                                (ir/const kw?)]))]
                  {:ok ok
                   ;; Every update step names the same var: one read suffices.
                   :binds [[ok (if-let [root (first roots)]

@@ -122,6 +122,13 @@
   (lambda (w) (vector (jhost-tag w) (list (jxw-inner w))))
   (lambda (tag) (let ((w (make-jhost tag (vector #f #f)))) (vector-set! (jhost-state w) 1 (object-monitor w)) w))
   (lambda (w items) (vector-set! (jhost-state w) 0 (car items))))
+;; a checked one (jutil-checked.ss) with the classes it checks against too
+(register-image-codec! "java.util.Collections$CheckedCollection"
+  '("jx-checked-coll" "jx-checked-queue" "jx-checked-set" "jx-checked-sortedset" "jx-checked-navset"
+    "jx-checked-list" "jx-checked-ralist" "jx-checked-map" "jx-checked-sortedmap" "jx-checked-navmap")
+  (lambda (w) (vector (jhost-tag w) (vector->list (jhost-state w))))
+  (lambda (tag) (make-jhost tag (vector #f #f #f)))
+  (lambda (w items) (jhost-state-set! w (list->vector items))))
 ;; ---- List.of / Set.of / Map.of and Map.entry ------------------------------------------
 (register-image-codec! "java.util.ImmutableCollections$ListN" '("jx-listn" "jx-list12" "jx-imm-sublist")
   (lambda (l) (vector (jhost-tag l) (jxl-list l)))
@@ -160,11 +167,13 @@
   (lambda (h) (make-jhost "jx-kvholder" (vector #f #f)))
   (lambda (e items) (vector-set! (jhost-state e) 0 (car items)) (vector-set! (jhost-state e) 1 (cadr items))))
 (register-image-refusal!
-  '("jx-unmod-entryset" "jx-unmod-entry" "jx-absmap-keyset" "jx-absmap-values" "jx-imm-mapn-entryset"
+  '("jx-unmod-entryset" "jx-unmod-entry" "jx-checked-entryset" "jx-checked-entry" "jx-checked-rev-sortedset" "jx-checked-rev-sortedmap"
+    "jx-absmap-keyset" "jx-absmap-values" "jx-imm-mapn-entryset"
     "cd-arraylist-sublist" "cd-ra-sublist" "cd-sublist")
   "it is a view of another collection, which the image would have to share; write the collection itself")
 (register-image-refusal!
-  '("jx-unmod-iter" "jx-unmod-entry-iter" "jx-unmod-listiter" "jx-imm-listitr" "jx-imm-setn-iter"
+  '("jx-unmod-iter" "jx-unmod-entry-iter" "jx-unmod-listiter" "jx-checked-iter" "jx-checked-entry-iter"
+    "jx-checked-listiter" "jx-imm-listitr" "jx-imm-setn-iter"
     "jx-imm-set12-iter" "jx-imm-mapn-iter" "jx-absmap-keys-iter" "jx-absmap-values-iter"
     "cd-arraylist-listitr" "cd-vector-listitr" "cd-abstractlist-listitr")
   "an iterator is a position in a walk this process is making; write the collection instead")
@@ -218,6 +227,7 @@
     "jx-cslm-subvalues" "jx-cslm-entryset" "jx-cslm-subentryset" "jx-cslm-dsubentryset"
     "jx-seq-keyset" "jx-seq-values" "jx-seq-entryset"
     "jx-reverse-linkedlist" "jx-cow-reversed" "jx-rev-sortedmap" "jx-rev-sortedset"
+    "jx-sync-rev-sortedmap" "jx-sync-rev-sortedset"
     "jx-hm-keyset" "jx-hm-values" "jx-hm-entryset" "jx-hm-node")
   "it is a view of another collection, which the image would have to share; write the collection itself")
 (register-image-refusal!

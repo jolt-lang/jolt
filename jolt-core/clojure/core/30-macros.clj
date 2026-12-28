@@ -663,6 +663,15 @@
 (defn- type-class-file [tname]
   (str (apply str (map (fn [c] (cond (= c \-) \_ (= c \.) \/ :else c)) (str *ns*)))
        "/" (name tname)))
+(defn- type-class-name [tname] (str (namespace-munge *ns*) "." (name tname)))
+
+;; ->Name and map->Name carry the :arglists and :doc of the reference's factories,
+;; whose fields past the twentieth are one rest parameter.
+(defn- factory-arglist [fields]
+  (let [ps (mapv (fn [f] (symbol (name f))) fields)]
+    (if (> (count ps) 20) (conj (subvec ps 0 20) '& 'overage) ps)))
+(defn- factory-name [sym arglist doc]
+  (with-meta sym {:arglists (list 'quote (list arglist)) :doc doc}))
 
 ;; The reference's validate-fields, plus the illegal and the duplicate field its
 ;; class loader refuses, with the JVM's messages. a/b and & get the illegal name's
@@ -1005,7 +1014,7 @@
                          names))))
           groups))
 
-;; deftype is sugar over make-deftype-ctor (a ctx-capturing clojure.core fn that
+;; deftype is sugar over make-deftype-class (a ctx-capturing clojure.core fn that
 ;; bakes the ns-qualified type tag at def time) plus extend-type for any inline
 ;; protocol methods — so it compiles as a plain (do …). Each method body sees the
 ;; type's fields, bound from the instance (the method's first param), matching
@@ -1054,9 +1063,11 @@
         _ (jolt.host/declare-type-fields! (str *ns* "." (name tname)) field-kws field-tags
                                           field-muts field-methods)]
     `(do
-       (def ~tname (make-deftype-ctor (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts] (quote ~(map meta fields))
+       (def ~tname (make-deftype-class (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts] (quote ~(map meta fields))
                                        ~@(when (seq field-methods) [field-methods])))
-       (def ~arrow ~tname)
+       (def ~(factory-name arrow (factory-arglist fields)
+                           (str "Positional factory function for class " (type-class-name tname) "."))
+         (deftype-factory ~tname))
        ~@(inline-impl-registrations tname by-name groups)
        ~tname)))
 
@@ -1556,16 +1567,20 @@
        ;; by identity: no dissoc copy of the map, and no separate test for
        ;; whether there are any (a count plus a contains? per field cost a map
        ;; that HAS extensions 1.2-1.3x what the copy did).
-       (def ~mapf (fn* [~m]
-                    ~(let [r (gensym "r") k (gensym "k") v (gensym "v")
-                           ctor `(~arrow ~@(map (fn [f] `(get ~m ~(keyword (name f)))) fields))]
-                       (if (seq fields)
-                         `(reduce-kv (fn* [~r ~k ~v]
-                                       (case ~k
-                                         ~(apply list (map (fn [f] (keyword (name f))) fields)) ~r
-                                         (assoc ~r ~k ~v)))
-                                     ~ctor ~m)
-                         `(reduce-kv assoc ~ctor ~m)))))
+       (def ~(factory-name mapf [m] (str "Factory function for class " (type-class-name name-sym)
+                                         ", taking a map of keywords to field values."))
+                  (fn* [~m]
+                    ;; anything but a map is poured into one, as (into {} m) reads it
+                    (let* [~m (if (map? ~m) ~m (into {} ~m))]
+                      ~(let [r (gensym "r") k (gensym "k") v (gensym "v")
+                             ctor `(~arrow ~@(map (fn [f] `(get ~m ~(keyword (name f)))) fields))]
+                         (if (seq fields)
+                           `(reduce-kv (fn* [~r ~k ~v]
+                                         (case ~k
+                                           ~(apply list (map (fn [f] (keyword (name f))) fields)) ~r
+                                           (assoc ~r ~k ~v)))
+                                       ~ctor ~m)
+                           `(reduce-kv assoc ~ctor ~m))))))
        ~@(mapcat (fn [g]
                    (let [proto (checked-protocol-key (first g))
                          names (distinct (map (fn [spec] (name (first spec))) (rest g)))]

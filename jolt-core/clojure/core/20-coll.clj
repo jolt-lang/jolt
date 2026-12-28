@@ -310,7 +310,7 @@
 (defn ratio? [x]
   (and (number? x) (jolt.host/exact? x) (jolt.host/rational-type? x) (not (integer? x))))
 (defn rational? [x]
-  (or (and (number? x) (jolt.host/exact? x)) (decimal? x)))
+  (or (and (number? x) (jolt.host/exact? x)) (integer? x) (decimal? x)))
 ;; A Class value is what (class x) returns — a host class object. Record/type
 ;; ctor fns and name strings are not classes.
 (defn class? [x] (if (jolt.host/class-object? x) true false))
@@ -372,11 +372,12 @@
   ([f cf] (fn ([] (f)) ([x] (cf x)) ([x y] (f x y)))))
 
 ;; A double or float is Math/abs of its double value, as the reference's
-;; DoubleOps answers: positive zero for -0.0, and a Double for a Float.
+;; DoubleOps answers: positive zero for -0.0, and a Double for a Float. The + makes
+;; an AtomicLong the number it holds.
 (defn abs [x]
   (if (float? x)
     (Math/abs (double x))
-    (if (neg? x) (- 0 x) x)))
+    (if (neg? x) (- 0 x) (+ x 0))))
 
 (defn NaN? [x]
   (if (number? x) (not (== x x)) (throw (ClassCastException. "NaN? requires a number"))))

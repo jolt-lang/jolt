@@ -230,7 +230,7 @@
   (cond ((flonum? i) (jolt-long-of-double i))
         ((number? i) (if (integer? i) i (truncate i)))
         ((jfloat? i) (jolt-long-of-double (jfloat-fl i)))
-        ((jolt-num-slow? i) (jolt-cast-truncate-slow i))
+        ((jolt-num-slow? i) (jolt-long-cast-slow i))
         (else (jolt-nth-index-throw i))))
 ;; An int-indexed op (nth, aget, aset, subs, subvec, .charAt) takes its index
 ;; through RT.intCast on the JVM before it looks at the collection: longCast
@@ -268,7 +268,7 @@
                (else (exact (fltruncate k)))))
         ((number? k) (num-key-index (inexact k)))
         ((jfloat? k) (num-key-index (jfloat-fl k)))
-        ((jolt-num-slow? k) (int32-low (jolt-cast-truncate-slow k)))
+        ((jolt-num-slow? k) (int32-low (jolt-integral-value-slow k 32)))
         (else #f)))
 (define (index-int-check! i)
   (cond ((fixnum? i)
@@ -1594,8 +1594,9 @@
 ;; Slot index of k among the first n slots of arr, or -1. The compare is chosen
 ;; ONCE from the probe key's kind (Util.equivPred), not per slot: a keyword is
 ;; interned, so identity is its equality and no other kind of key equals one;
-;; a fixnum only equals a fixnum (5 and 5.0 differ, a bignum never normalizes
-;; into fixnum range); a string only a string; a symbol only a symbol with the
+;; a fixnum equals a fixnum (5 and 5.0 differ, a bignum never normalizes
+;; into fixnum range) and a number outside Chez's tower that says so (an
+;; AtomicLong holding it); a string only a string; a symbol only a symbol with the
 ;; same name and namespace (the name first — it discriminates). A record
 ;; checks for keys with its own descriptor. Other pairs take jolt=2.
 ;; n is passed rather than read so a transient's buffer, which carries
@@ -1606,6 +1607,10 @@
 ;; which never exceeds the buffer — and i steps from 0 by 2, so every
 ;; vector-ref is in range and every fixnum op stays fixnum. Checked, the same
 ;; scan of a 64-keyword map costs 3x (92 -> 33ns at the last slot).
+;; the kinds a key usually is first: jolt-num-slow? walks an arm per number class
+(define-syntax amap-boxed-key?
+  (syntax-rules ()
+    ((_ x) (not (or (fixnum? x) (keyword-t? x) (string? x) (symbol-t? x) (not (jolt-num-slow? x)))))))
 (define (amap-index arr n k)
   (cond
     ((keyword-t? k)
@@ -1616,7 +1621,9 @@
     ((fixnum? k)
      (let lp ((i 0))
        (cond ((sa-ufx>=? i n) -1)
-             ((let ((x (sa-uvector-ref arr i))) (and (fixnum? x) (sa-ufx=? x k))) i)
+             ((let ((x (sa-uvector-ref arr i)))
+                (if (fixnum? x) (sa-ufx=? x k) (and (amap-boxed-key? x) (jolt=2 x k))))
+              i)
              (else (lp (sa-ufx+ i 2))))))
     ((string? k)
      (let lp ((i 0))
@@ -2784,6 +2791,16 @@
   (syntax-rules ()
     ((_) #t)
     ((_ k rest ...) (and (stable-hamt-key? k) (amap-all-stable? rest ...)))))
+;; Can the multi-key scans below find K ... in ROOT by eq?? Not an integer in a map
+;; with a boxed number for a key, which only amap-index compares by value.
+(define (amap-boxed-keys? root)
+  (let ((n (vector-length root)))
+    (let lp ((i 0))
+      (and (sa-ufx<? i n)
+           (or (let ((x (sa-uvector-ref root i))) (amap-boxed-key? x)) (lp (sa-ufx+ i 2)))))))
+(define-syntax amap-eq-keys?
+  (syntax-rules ()
+    ((_ root k ...) (not (and (or (fixnum? k) ...) (amap-boxed-keys? root))))))
 (define-syntax amap-assoc-counts
   (syntax-rules ()
     ((_ keep? c prev () fallback body) body)
@@ -2811,7 +2828,7 @@
      (cond
        ((pmap? coll)
         (let ((root (pmap-root coll)))
-          (if (and (not (hnode? root)) (stable-hamt-key? k) ...)
+          (if (and (not (hnode? root)) (stable-hamt-key? k) ... (amap-eq-keys? root k ...))
               (let ((n (vector-length root)) (cnt (pmap-cnt coll)))
                 (let lp ((idx 0) (i -1) ...)
                   (if (sa-ufx<? idx n)
@@ -3016,10 +3033,13 @@
 ;; runs all of its operands before its edits, which is unobservable only when
 ;; the edits run no user code: the receiver is nil, or an array-mode map that
 ;; N new stable keys can't push past the array limit. Lookups there compare
-;; stable keys by eq?, and promotion would hash every stored key.
+;; stable keys by eq?, but for an integer beside a boxed number, whose value it
+;; reads (amap-index): a proxy's longValue, or an atomic an operand has yet to
+;; change. Promotion would hash every stored key.
 (define (jolt-edit-chain-safe? m n kw?)
   (or (jolt-nil? m)
       (and (pmap? m) (not (hnode? (pmap-root m)))
+           (or kw? (not (amap-boxed-keys? (pmap-root m))))
            (fx<=? (fx+ (pmap-cnt m) n) (if kw? array-map-limit-kw array-map-limit)))))
 
 ;; The entry test of a fused chain of updates of one local key k (jolt.passes.
@@ -3067,8 +3087,9 @@
                 (let ((root (pmap-root m)))
                   (if (hnode? root)
                       (hnode-edit-safe? root 0 (key-hash k))
-                      (fx<=? (fx+ (pmap-cnt m) n)
-                             (if (keyword-t? k) array-map-limit-kw array-map-limit))))))))
+                      (and (fx<=? (fx+ (pmap-cnt m) n)
+                                  (if (keyword-t? k) array-map-limit-kw array-map-limit))
+                           (amap-eq-keys? root k))))))))
 
 (define (jolt-dissoc-throw coll)
   (iface-refuse coll "clojure.lang.IPersistentMap" "without"))
@@ -3097,7 +3118,7 @@
      (cond
        ((pmap? coll)
         (let ((root (pmap-root coll)))
-          (if (and (not (hnode? root)) (amap-all-stable? k ...))
+          (if (and (not (hnode? root)) (amap-all-stable? k ...) (amap-eq-keys? root k ...))
               (let ((n (vector-length root)) (cnt (pmap-cnt coll)))
                 (let lp ((i 0) (hits 0) (first -1) (last -1))
                   (if (sa-ufx<? i n)
@@ -3345,15 +3366,17 @@
 ;; equality / hash hooks called from values.ss (jolt=2 / jolt-hash)
 ;; ============================================================================
 (define (jolt-coll? x) (or (pvec? x) (pmap? x) (pset? x)))
-;; SPIKE: hash fast-REJECT. Two colls whose CACHED hasheqs differ cannot be =
-;; (hasheq is =-consistent, pinned by the hasheq gate), so answer #f without
-;; walking. Only ever consults hashes both sides already paid for — an unset
-;; side (0) skips straight to the structural walk, so nothing ever computes a
-;; hash just to compare. Equal hashes prove nothing and fall through.
+;; Hash fast-reject. Two colls whose CACHED hasheqs differ cannot be =, so answer
+;; #f without walking -- as long as no value has been hashed whose type lets two
+;; = values hash apart (hasheq-agrees?, values.ss). Only ever consults hashes both
+;; sides already paid for: an unset side (0) skips straight to the structural walk,
+;; so nothing ever computes a hash just to compare. Equal hashes prove nothing and
+;; fall through.
 (define (hasheq-rejects? ha hb)
   (and (fixnum? ha) (fixnum? hb)
        (not (fx=? ha 0)) (not (fx=? hb 0))
-       (not (fx=? ha hb))))
+       (not (fx=? ha hb))
+       hasheq-agrees?))
 
 ;; Compare tail-only vectors without two leaf lookups. Relaxed trees can
 ;; have partial leaves, so test the storage, not a count threshold.

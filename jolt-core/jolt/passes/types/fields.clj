@@ -95,7 +95,7 @@
       (contains? key-readers cn) (drop-kw-args args (constantly true))
       (contains? key-fn-takers cn) (drop-kw-args args zero?)
       ;; a record's own field list, in the def a defrecord expands to
-      (= cn "make-deftype-ctor") []
+      (= cn "make-deftype-class") []
       :else args)))
 
 (defn- note-key [fields acc k] (if (and (keyword? k) (contains? fields k)) (conj acc k) acc))

@@ -1326,6 +1326,7 @@
 
 (define (jrec-hasheq-slow x)
   (let ((ifc (jrdesc-ifc/i x)))
+    (unless (vector-ref ifc 14) (hasheq-may-disagree!))
     (cond
       ((methods-hash (vector-ref ifc 12)) =>
        (lambda (m) (declared-hash-int (jolt-site-kept (m x)))))
@@ -2599,7 +2600,7 @@
 (define vht-cache (cons -1 #f))
 
 (define (vht-refresh!)
-  (let ((epoch jch-graph-epoch) (v (make-vector 21 #f)))
+  (let ((epoch jch-graph-epoch) (v (make-vector 22 #f)))
     (vector-set! v 20 (make-vector sk-count #f))
     (jolt-with-mutex
       jch-cache-mutex
@@ -2693,9 +2694,9 @@
        (vht-slot bv 18 (jch-tags "clojure.lang.LazySeq")))
       ((var-cell? obj)
        (vht-slot bv 19 (jch-tags "clojure.lang.Var")))
-      ((jclass? obj) '("Class" "java.lang.Class" "Object"))
-      ((and (procedure? obj) (deftype-ctor-tag obj))
-       '("Class" "java.lang.Class" "Object"))
+      ((or (jclass? obj)
+           (and (procedure? obj) (deftype-ctor-tag obj)))
+       (vht-slot bv 21 (jch-tags "java.lang.Class")))
       ((and (procedure? obj)
             (or (procedure-class-name-hook obj)
                 (let ((p (hashtable-ref proc-name-tbl obj #f)))
@@ -2777,7 +2778,26 @@
                 (jrec-prim-coerce (vector-ref co i) a) ...)))
        (args (slow args))))))
 
-(define (make-deftype-ctor name-sym field-kws . rest-args)
+(define (make-type-token tag)
+  (lambda args
+    (throw-jvm
+      'ClassCastException
+      (string-append
+        "class java.lang.Class cannot be cast to class clojure.lang.IFn ("
+        tag
+        ")"))))
+
+(define (deftype-factory token)
+  (hashtable-ref class-ctors-tbl (deftype-ctor-tag token) #f))
+
+(define (make-deftype-class . args)
+  (apply define-deftype! #t args))
+
+(define (make-deftype-ctor . args)
+  (apply define-deftype! #f args))
+
+(define (define-deftype! token? name-sym field-kws .
+         rest-args)
   (let* ((tag (string-append
                 (chez-current-ns)
                 "."
@@ -2866,16 +2886,27 @@
                     (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
                  (else
                   (or (jrec-wide-ctor nf desc co slow)
-                      (lambda args (slow args)))))))
+                      (lambda args (slow args))))))
+         (token (if token? (make-type-token tag) ctor))
+         (simple (symbol-t-name name-sym))
+         (simple-free? (let ((cur (hashtable-ref
+                                    class-ctors-tbl
+                                    simple
+                                    #f))
+                             (t (hashtable-ref
+                                  chez-simple-name-tag
+                                  simple
+                                  #f)))
+                         (or (not cur)
+                             (and t
+                                  (eq? cur
+                                       (hashtable-ref
+                                         class-ctors-tbl
+                                         t
+                                         #f)))))))
     (class-ctor-set! tag ctor)
-    (when (and (not (lazy-shims-provides?
-                      (symbol-t-name name-sym)))
-               (let ((cur (hashtable-ref
-                            class-ctors-tbl
-                            (symbol-t-name name-sym)
-                            #f)))
-                 (or (not cur) (deftype-ctor-tag cur))))
-      (class-ctor-set! (symbol-t-name name-sym) ctor))
+    (when (and simple-free? (not (lazy-shims-provides? simple)))
+      (class-ctor-set! simple ctor))
     (jolt-with-mutex
       rec-tbl-mu
       (hashtable-set! chez-deftype-tag-set tag #t)
@@ -2884,7 +2915,7 @@
         (symbol-t-name name-sym)
         tag))
     (jch-set-supers! tag '("clojure.lang.IType"))
-    (deftype-ctor-tag-set! ctor tag)
+    (deftype-ctor-tag-set! token tag)
     (let* ((metas (if (and (pair? rest-args)
                            (pair? (cdr rest-args))
                            (pair? (cddr rest-args)))
@@ -2927,7 +2958,7 @@
                      (else (cons (car xs) (loop (cdr ks) (cdr xs)))))))))
       (declare-type-fields! tag kws (pad field-tags jolt-nil)
         (pad (arg 1) #t) (arg 3)))
-    ctor))
+    token))
 
 (define (make-protocol name-str methods . rest)
   (let* ((sigs (if (null? rest) (jolt-hash-map) (car rest)))
@@ -4722,16 +4753,18 @@
                                "test"
                                (seq-first s)))
                            (loop (seq-step s))))))
-           (throw-jvm 'UnsupportedOperationException "")
+           (throw-jvm 'UnsupportedOperationException jolt-nil)
            #f))
-      ((not empty?) (throw-jvm 'UnsupportedOperationException ""))
+      ((not empty?)
+       (throw-jvm 'UnsupportedOperationException jolt-nil))
       ((or (string=? method-name "removeFirst")
            (string=? method-name "removeLast"))
-       (throw-jvm 'NoSuchElementException ""))
+       (throw-jvm 'NoSuchElementException jolt-nil))
       ((or (string=? method-name "replaceAll")
            (string=? method-name "sort"))
        jolt-nil)
-      (else (throw-jvm 'UnsupportedOperationException "")))))
+      (else
+       (throw-jvm 'UnsupportedOperationException jolt-nil)))))
 
 (define (rd-util-equals? a b)
   (or (eq? a b) (objects-equals? a b)))
@@ -4882,11 +4915,11 @@
       ((and (string=? method-name "getFirst") (rd-java-list? obj))
        (let ((s (jolt-seq obj)))
          (if (jolt-nil? s)
-             (throw-jvm 'NoSuchElementException "")
+             (throw-jvm 'NoSuchElementException jolt-nil)
              (seq-first s))))
       ((and (string=? method-name "getLast") (rd-java-list? obj))
        (if (jolt-nil? (jolt-seq obj))
-           (throw-jvm 'NoSuchElementException "")
+           (throw-jvm 'NoSuchElementException jolt-nil)
            (rd-coll-last obj)))
       ((and (string=? method-name "reversed") (rd-java-list? obj))
        (let ((items (reverse (seq->list (jolt-seq obj)))))
@@ -6347,6 +6380,13 @@
   "make-deftype-ctor"
   make-deftype-ctor)
 
+(def-var!
+  "clojure.core"
+  "make-deftype-class"
+  make-deftype-class)
+
+(def-var! "clojure.core" "deftype-factory" deftype-factory)
+
 (define (register-record-tag! tag)
   (jolt-with-mutex
     rec-tbl-mu
@@ -6401,6 +6441,11 @@
             (cons
               "create"
               (lambda (m)
+                (jolt-checkcast "clojure.lang.IPersistentMap" m)
+                (when (jolt-nil? m)
+                  (throw-jvm
+                    'NullPointerException
+                    "Cannot invoke \"clojure.lang.IPersistentMap.valAt(Object, Object)\" because \"<parameter1>\" is null"))
                 (let ((kws (vector-ref shape 0)))
                   (let loop ((rec (apply
                                     ctor

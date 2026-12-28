@@ -166,6 +166,15 @@
     (and (string? c) (jch-isa? c "java.util.RandomAccess"))))
 (define (jx-list-family x) (if (or (pvec? x) (jx-random-access? x)) 'ralist 'list))
 
+;; Collection.remove(Object) on X through a view that is a Collection and no List:
+;; the element goes, even where X is itself a List, whose own one-argument remove
+;; takes an integer for an index.
+(define (jx-remove-object x o)
+  (if (memq (jutil-coll-kind x) '(list ralist))
+      (let ((i (jnum->exact (jx-call x "indexOf" (list o)))))
+        (and (fx>=? i 0) (begin (jx-call x "remove" (list (->num i))) #t)))
+      (jx-call x "remove" (list o))))
+
 ;; What a view hands back from METHOD, for the family it is: views of views are
 ;; wrapped the same way, iterators unmodifiably (an unmodifiable view) or not
 ;; at all (a synchronized one, whose iterators are the caller's to lock).
@@ -182,8 +191,7 @@
     ((descendingSet) 'navset)
     ((headMap tailMap subMap) self-family)
     ((descendingMap) 'navmap)
-    ((reversed) (case self-family ((list ralist) 'list) ((map seqmap sortedmap navmap) 'seqmap)
-                  ((set seqset sortedset navset) 'seqset) (else 'seqcoll)))
+    ((reversed) (if (eq? self-family 'ralist) 'list self-family))
     ((iterator descendingIterator) 'iter)
     ((listIterator) 'listiter)
     ((firstEntry lastEntry floorEntry ceilingEntry lowerEntry higherEntry) 'entry)
@@ -224,6 +232,48 @@
     (lambda (self . args)
       (let ((r (jolt-call-with-monitor (jxw-lock self) (lambda () (jx-call (jxw-inner self) name args)))))
         (jx-sync-result family name r (jxw-lock self))))))
+(define (jx-sync-remove-object self o)
+  (jolt-call-with-monitor (jxw-lock self) (lambda () (jx-remove-object (jxw-inner self) o))))
+
+;; SortedSet.reversed and SortedMap.reversed answer a ReverseOrderSortedSetView or
+;; SortedMapView: here TAG, a wrapper of FROM's own behaviour under that class, over
+;; the wrapped collection reversed (through its own reversed, for it may be another
+;; wrapper), and FROM again when that is reversed.
+(define (jx-reversed-under tag)
+  (list (cons "reversed" (lambda (self)
+                           (let ((st (vector-copy (jhost-state self))))
+                             (vector-set! st 0 (jx-call (jxw-inner self) "reversed" '()))
+                             (make-jhost tag st))))))
+(define (jx-register-reversed! from tag fqn iface)
+  (let ((o (hashtable-ref jx-ops-tbl from #f)))
+    (jx-class! tag fqn (list iface))
+    (jx-register! tag (vector-ref o 0) (vector-ref o 2) (vector-ref o 1) (vector-ref o 3) (vector-ref o 4))
+    (register-host-methods! tag (host-method-entries from))
+    (register-host-methods! tag (jx-reversed-under from))
+    (register-host-methods! from (jx-reversed-under tag))))
+
+;; SortedMap has SequencedMap's defaults for its first and last entries, and so do the
+;; wrappers that are no NavigableMap: a jdk.internal.util.NullableKeyValueHolder, a
+;; copy whose setValue refuses, over whatever the wrapped map answers. An unmodifiable
+;; one's poll finds nothing in an empty map, and otherwise fails to remove what it finds.
+(jx-class! "jx-nullable-entry" "jdk.internal.util.NullableKeyValueHolder" '("java.util.Map$Entry"))
+(register-jutil-entry! "jx-nullable-entry" (lambda (e) (cons (vector-ref (jhost-state e) 0) (vector-ref (jhost-state e) 1))))
+(register-host-methods! "jx-nullable-entry"
+  (list (cons "setValue" (lambda (self v) (throw-jvm 'UnsupportedOperationException "not supported")))))
+(define (jx-nullable-entry e)
+  (if (jolt-nil? e) e (make-jhost "jx-nullable-entry" (vector (jolt-nth e 0) (jolt-nth e 1)))))
+(define (jx-register-sequenced-entries! tag polls?)
+  (register-host-methods! tag
+    (append
+      (map (lambda (m)
+             (let ((f (host-method-ref tag m)))
+               (cons m (lambda (self) (jx-nullable-entry (f self))))))
+           (if polls? '("firstEntry" "lastEntry" "pollFirstEntry" "pollLastEntry") '("firstEntry" "lastEntry")))
+      (if polls?
+          '()
+          (map (lambda (m)
+                 (cons m (lambda (self) (if (jolt-truthy? (jx-call (jxw-inner self) "isEmpty" '())) jolt-nil (jx-uoe)))))
+               '("pollFirstEntry" "pollLastEntry"))))))
 
 ;; reads through the wrapped collection, for the jx arms and the registry
 (define (jxw-elems w) (jx-seq-list (jxw-inner w)))
@@ -255,6 +305,9 @@
         (jx-register! st kind jxw-sync-elems jxw-sync-count (and (or map? set?) jxw-sync-contains)
                       (and map? jxw-sync-get)))))
   jx-families)
+(register-host-methods! "jx-sync-coll" (list (cons "remove" jx-sync-remove-object)))
+(jx-register-sequenced-entries! "jx-unmod-sortedmap" #f)
+(jx-register-sequenced-entries! "jx-sync-sortedmap" #t)
 ;; the unmodifiable entry set's toArray and forEach hand out wrapped entries too
 (register-host-methods! "jx-unmod-entryset"
   (list (cons "toArray" (case-lambda ((self) (cd-to-array (jxw-entry-elems self) '()))
@@ -527,6 +580,9 @@
         (cons "emptySet" (lambda () jx-the-empty-set))
         (cons "emptyMap" (lambda () jx-the-empty-map))
         (cons "emptyIterator" (lambda () jx-the-empty-iter))
+        (cons "EMPTY_LIST" jx-the-empty-list)
+        (cons "EMPTY_SET" jx-the-empty-set)
+        (cons "EMPTY_MAP" jx-the-empty-map)
         (cons "singletonList" (lambda (x) (make-jhost "jx-singleton-list" (vector 1 x))))
         (cons "nCopies" (lambda (n x)
                           (let ((n (jnum->exact n)))

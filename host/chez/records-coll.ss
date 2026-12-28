@@ -143,8 +143,10 @@
 ;; hash is deterministic, and the identity table answers one id per object), so a
 ;; double store is benign. The slot never travels — the image dump starts it
 ;; unset (state-image.ss), the way the JVM marks __hasheq transient.
+;; Only a plain record's equality is sure to follow its hash (values.ss hasheq-agrees?).
 (define (jrec-hasheq-slow x)
   (let ((ifc (jrdesc-ifc/i x)))
+    (unless (vector-ref ifc 14) (hasheq-may-disagree!))
     (cond ((methods-hash (vector-ref ifc 12))
            => (lambda (m) (declared-hash-int (jolt-site-kept (m x)))))
           (else

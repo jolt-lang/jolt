@@ -2161,13 +2161,12 @@
 (define (make-atomic init kind)
   (make-jhost (atomic-tag-for kind) (vector (box init) (make-mutex) kind)))
 (define (atomic-box self) (vector-ref (jhost-state self) 0))
-;; AtomicInteger and AtomicLong are Numbers, and print-method writes a Number as
-;; its str under pr and print alike: 5, not #object[...]. AtomicBoolean and
-;; AtomicReference are not, and keep the #object form.
-(register-pr-arm! (lambda (x) (and (jhost? x)
-                                   (let ((t (jhost-tag x)))
-                                     (or (string=? t "atomic-long") (string=? t "atomic-integer")))))
-                  (lambda (x) (jolt-num->string (unbox (atomic-box x)))))
+;; AtomicInteger and AtomicLong are Numbers (number-objects.ss), and print-method
+;; writes a Number as its str under pr and print alike: 5, not #object[...].
+;; AtomicBoolean and AtomicReference are not, and keep the #object form.
+(define-jhost-tag-pred (atomic-number? t)
+  (or (string=? t "atomic-long") (string=? t "atomic-integer")))
+(register-pr-arm! atomic-number? (lambda (x) (jolt-num->string (unbox (atomic-box x)))))
 (define (atomic-lock self) (vector-ref (jhost-state self) 1))
 (define (atomic-kind self) (vector-ref (jhost-state self) 2))
 ;; Convert a modeled Java method argument at the signature boundary. Numeric
@@ -5901,12 +5900,13 @@
                (cn (jolt-class-name val)))
           (if (and (string? cn) (string=? cn q)) #t 'pass))
         'pass)))
-;; (instance? Class x) / (instance? java.lang.Class x): a jclass value IS a Class.
+;; (instance? Class x) / (instance? java.lang.Class x): a jclass value IS a Class, and
+;; so is a deftype's or defrecord's name, which evaluates to its constructor.
 (register-instance-check-arm!
   (lambda (type-sym val)
     (let ((tn (symbol-t-name type-sym)))
       (if (member tn '("Class" "java.lang.Class"))
-          (if (jclass? val) #t #f)
+          (if (or (jclass? val) (and (procedure? val) (deftype-ctor-tag val))) #t #f)
           'pass))))
 ;; nth over the java.util List shims and a StringBuilder, as RT.nthFrom reads
 ;; them once the index is cast to an int: a CharSequence by charAt, a RandomAccess
@@ -6122,7 +6122,7 @@
 (define (rsv-registration-class-name c)
   (let ((root (var-cell-root c)))
     (cond ((jclass? root) (jclass-name root))
-          ;; a deftype/defrecord NAME var holds its ctor, which carries the tag
+          ;; a deftype/defrecord NAME var holds its class token, which carries the tag
           ((procedure? root) (deftype-ctor-tag root))
           (else #f))))
 (define (rsv-registration-class c)

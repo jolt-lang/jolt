@@ -593,6 +593,7 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
     ;; deftype token's seeded hash (deftype-ctor-tag-set!) is read here.
     ((procedure? x) (procedure-hasheq x))
     (else
+     (note-hashed! x)
      ;; New hasheq arms (jrec via records.ss, etc.)
      (let loop ((as jolt-hasheq-arms))
        (cond ((null? as)

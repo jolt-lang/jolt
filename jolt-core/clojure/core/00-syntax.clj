@@ -843,10 +843,22 @@
   (if (case-ident-const? c)
     `(identical? ~g ~c)
     `(= ~g ~(case-const c))))
-(defn- case-test [g c]
-  (if (seq? c)
-    `(or ~@(map (fn [c] (case-const-test g c)) c))
-    (case-const-test g c)))
+;; A case whose constants are all ints switches on the value's intValue and then
+;; asks for equality, so jolt.host/case-int answers the number an AtomicLong or a
+;; proxy of Number is looked up by. An arm asks = first, as it does of any constant,
+;; and that only of a match which is not the integer itself.
+(defn- case-ints? [consts]
+  (if (empty? consts)
+    false
+    (reduce (fn [ok c] (if ok (if (integer? c) (if (<= -2147483648 c) (<= c 2147483647) false) false) false))
+            true consts)))
+(defn- case-int-test [g c]
+  `(if (= ~g ~c) (if (identical? ~g ~c) true (= ~c (jolt.host/case-int ~g))) false))
+(defn- case-test [g c ints?]
+  (let [test (if ints? case-int-test case-const-test)]
+    (if (seq? c)
+      `(or ~@(map (fn [c] (test g c)) c))
+      (test g c))))
 
 ;; Collect test constants pairwise (so a trailing unpaired default is
 ;; excluded), flattening list/or-group tests into individual constants.
@@ -924,29 +936,30 @@
          ~(case-bsearch ix bodies lo mid)
          ~(case-bsearch ix bodies (inc mid) hi)))))
 
-(defn- case-dispatch-table [g expr clauses]
+(defn- case-dispatch-table [g expr clauses ints?]
   (let [tb (case-table g clauses 0 {} [])
         bodies (nth tb 1)
         n (dec (count bodies))
         ix (fresh-sym)]
     `(let* [~g ~expr
-            ~ix (get (quote ~(nth tb 0)) ~g ~n)]
+            ~ix (get (quote ~(nth tb 0)) ~(if ints? `(jolt.host/case-int ~g) g) ~n)]
        ~(case-bsearch ix bodies 0 n))))
 
-(defn- case-chain [g cls]
+(defn- case-chain [g cls ints?]
   (cond
     (empty? cls) (case-no-match g)
     (empty? (rest cls)) (first cls)
-    :else `(if ~(case-test g (first cls)) ~(nth cls 1) ~(case-chain g (drop 2 cls)))))
+    :else `(if ~(case-test g (first cls) ints?) ~(nth cls 1) ~(case-chain g (drop 2 cls) ints?))))
 
 (defmacro case [expr & clauses]
   (let [g (fresh-sym)
         consts (case-constants clauses [])
-        dup (case-first-dup consts [])]
+        dup (case-first-dup consts [])
+        ints? (case-ints? consts)]
     (cond
       dup (throw (IllegalArgumentException. (str "Duplicate case test constant: " (first dup))))
-      (case-table? consts) (case-dispatch-table g expr clauses)
-      :else `(let* [~g ~expr] ~(case-chain g clauses)))))
+      (case-table? consts) (case-dispatch-table g expr clauses ints?)
+      :else `(let* [~g ~expr] ~(case-chain g clauses ints?)))))
 
 ;; for/doseq share these. for-parse-groups turns a binding vector into groups
 ;; [bind coll mods], mods a vector of [kw form] in SOURCE ORDER.

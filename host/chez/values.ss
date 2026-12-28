@@ -1048,6 +1048,21 @@
 ;; arms and an arm claiming one of those is legal.
 ;; Built on demand, not at load: interning a keyword needs hasheq.ss, which
 ;; rt.ss loads after this file. Every arm registers later still.
+;;
+;; Do two = values always hash alike? Among Chez's numbers, strings, keywords,
+;; symbols, chars, jolt's collections and plain defrecords they do. Elsewhere the
+;; JVM does not promise it: a Float and the Double it equals, an ArrayList and the
+;; vector it equals, an AtomicLong and its value, a deftype whose equals says more
+;; than its hashCode all hash apart. hasheq-agrees? is #t until a value of such a
+;; type is hashed; from then on = may not infer inequality from two hashes
+;; (hasheq-rejects?, collections.ss). A collection's cached hash was made by hashing
+;; its elements, so the flag is down before any cache it matters to is filled.
+(define hasheq-agrees? #t)
+(define (hasheq-may-disagree!) (when hasheq-agrees? (set! hasheq-agrees? #f)))
+;; what the arm walks of jolt-hash and jolt-hasheq are about to hash
+(define (note-hashed! x)
+  (unless (or (number? x) (jolt-symbol? x) (jolt-sequential? x) (jolt-coll? x) (jrec? x))
+    (hasheq-may-disagree!)))
 (define (hash-fast-probes)
   (append
    (list jolt-nil (keyword #f "k") (jolt-symbol #f "s") 0 "s" #\c #t #f
@@ -1120,7 +1135,8 @@
         ;; ~28 arms it used to sit behind (see the class clause in jolt=2). In
         ;; hash-fast-probes, so no arm may claim one.
         ((jolt-class-value? x) (jclass-hash x))
-        (else (let loop ((as jolt-hash-arms))
+        (else (note-hashed! x)
+              (let loop ((as jolt-hash-arms))
                 (cond ((null? as) (jolt-hash-base x))
                       (((caar as) x) ((cdar as) x))
                       (else (loop (cdr as))))))))

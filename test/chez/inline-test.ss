@@ -2018,6 +2018,35 @@
                        m {:a 1 :b 2}]
                    (identical? m (f m)))")))
 
+;; An integer key finds a boxed number by its value (collections.ss amap-index), so
+;; an edit beside one reads what an operand may have changed: such a chain is not
+;; fused, on a literal either.
+(define atomic-key-shapes
+  '("(fn [a m] (-> m (assoc 5 :x) (assoc 6 (do (.set a 6) :y))))"
+    "(fn [a m] (-> {a 1} (assoc 5 :x) (assoc 6 (do (.set a 6) :y))))"
+    "(fn [a m] (let [m {a 1} m1 (assoc m 5 :x) y (do (.set a 6) :y)] (assoc m1 6 y)))"
+    "(fn [a m] (-> m (assoc :b 1) (assoc :c (do (.set a 6) 2)) (dissoc 5)))"
+    "(fn [a m] (-> m (dissoc 5) (assoc :c (do (.set a 6) 2)) (assoc :d 3)))"
+    "(fn [a m] (-> {a 1} (dissoc 5) (assoc :c (do (.set a 6) 2)) (assoc :d 3)))"
+    "(fn [a m] (-> m (update 5 (fnil inc 100)) (update 6 (fnil inc 200)) (assoc 7 (do (.set a 7) 3))))"
+    "(fn [a m] (let [k (if (map? m) 5 6)] (-> m (update k (fnil inc 100)) (update k (fn [v] (.set a 6) (inc v))) (update k (fnil inc 200)))))"
+    "(fn [a m] (cond-> m (map? m) (assoc 5 :x) (= 5 (.get a)) (assoc 6 (do (.set a 6) :y))))"
+    "(fn [a m] (assoc-in (assoc-in {5 m} [5 5] :x) [5 6] (do (.set a 6) :y)))"))
+(define (atomic-key-run shape)
+  (ev (string-append "(let [f " shape " a (java.util.concurrent.atomic.AtomicLong. 5) r (f a {a 1})]
+                        [(count r) (mapv #(if (map? %) (vec (vals %)) %) (vals r))])")))
+(for-each
+  (lambda (shape)
+    (set-optimize! #t) (set-direct-link-flag! #t)
+    (let ((fused (atomic-key-run shape)))
+      (set-optimize! #f) (set-direct-link-flag! #f)
+      (let ((plain (atomic-key-run shape)))
+        (unless (clj= fused plain)
+          (printf "  fused: ~a\n  plain: ~a\n" (jolt-pr-str fused) (jolt-pr-str plain)))
+        (ok (string-append "a chain beside an atomic key matches the original: " shape) (clj= fused plain)))))
+  atomic-key-shapes)
+(set-optimize! #t) (set-direct-link-flag! #t)
+
 ;; assoc-in chains against the unfused original, with each receiver at the
 ;; root and one level down. A ChainMut answer is compared by its state, a
 ;; ChainKey by its number, and a record as a tagged map.

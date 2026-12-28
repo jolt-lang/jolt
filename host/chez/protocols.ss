@@ -551,11 +551,11 @@
 ;; (epoch . vector) pair so unlocked readers never observe a torn epoch/vector
 ;; on weakly-ordered CPUs. Slots 0..19 fill lazily on first use (so class-graph
 ;; updates during library loading never recompute unused entries); slot 20 holds
-;; a per-cseq-kind vector filled lazily from the same epoch.
+;; a per-cseq-kind vector filled lazily from the same epoch, and slot 21 a Class's.
 (define vht-cache (cons -1 #f))
 (define (vht-refresh!)
   (let ((epoch jch-graph-epoch)
-        (v (make-vector 21 #f)))
+        (v (make-vector 22 #f)))
     (vector-set! v 20 (make-vector sk-count #f))
     (jolt-with-mutex jch-cache-mutex
       (if (fx= epoch jch-graph-epoch)
@@ -645,12 +645,11 @@
       ;; extends to Var so a #'handler route dispatches.
       ((var-cell? obj) (vht-slot bv 19 (jch-tags "clojure.lang.Var")))
         ;; a Class VALUE — a modeled host Class (jhost "class") or a deftype/record
-        ;; type token (its make-deftype-ctor closure). Both are java.lang.Class on the
-        ;; JVM, so a protocol extended to Class dispatches on them (schema extends its
-        ;; Schema protocol to Class, then calls (spec SomeClass)).
-        ((jclass? obj) '("Class" "java.lang.Class" "Object"))
-        ((and (procedure? obj) (deftype-ctor-tag obj))
-         '("Class" "java.lang.Class" "Object"))
+        ;; type token (make-type-token). Both are java.lang.Class on the JVM, so a
+        ;; protocol extended to Class dispatches on them (schema extends its Schema
+        ;; protocol to Class, then calls (spec SomeClass)).
+        ((or (jclass? obj) (and (procedure? obj) (deftype-ctor-tag obj)))
+         (vht-slot bv 21 (jch-tags "java.lang.Class")))
         ;; a named fn reports its own JVM-style class "ns$munged-name" (the same
         ;; (class the-fn) yields) ahead of AFunction's ancestry from the class
         ;; graph, so a protocol extended to a SPECIFIC fn's class dispatches on
@@ -792,7 +791,23 @@
             (mk desc jolt-nil 0 jolt-nil a ...)
             (mk desc jolt-nil 0 jolt-nil (jrec-prim-coerce (vector-ref co i) a) ...)))
        (args (slow args))))))
-(define (make-deftype-ctor name-sym field-kws . rest-args)
+;; The value a deftype's name holds stands for its class (deftype-ctor-tag), so it
+;; constructs nothing: called, it is the ClassCastException a Class is. A closure
+;; of its own per type, being keyed by identity.
+(define (make-type-token tag)
+  (lambda args
+    (throw-jvm 'ClassCastException
+               (string-append "class java.lang.Class cannot be cast to class clojure.lang.IFn (" tag ")"))))
+;; the constructor of the type TOKEN names: what (Name. ...) calls and ->Name holds
+(define (deftype-factory token)
+  (hashtable-ref class-ctors-tbl (deftype-ctor-tag token) #f))
+;; make-deftype-class is what the deftype macro calls: the type, as the token its name
+;; holds. make-deftype-ctor makes the same type and answers its constructor, standing
+;; for the class too, which is what the macro called before Name and ->Name were two
+;; values: a seed minted then, as stage0 may be, still boots on this runtime.
+(define (make-deftype-class . args) (apply define-deftype! #t args))
+(define (make-deftype-ctor . args) (apply define-deftype! #f args))
+(define (define-deftype! token? name-sym field-kws . rest-args)
   (let* ((tag (string-append (chez-current-ns) "." (symbol-t-name name-sym)))
          (kws (seq->list field-kws))
          (field-tags (if (pair? rest-args) (seq->list (car rest-args)) '()))
@@ -864,7 +879,15 @@
                    ;; wider: the generated per-width positional ctor (records.ss
                    ;; jrec-wide-ctor), the variadic path past its bound
                    (else (or (jrec-wide-ctor nf desc co slow)
-                             (lambda args (slow args)))))))
+                             (lambda args (slow args))))))
+           (token (if token? (make-type-token tag) ctor))
+           ;; is the simple name's constructor a deftype's? Asked before this type's
+           ;; own goes in, which may replace the one it is compared with.
+           (simple (symbol-t-name name-sym))
+           (simple-free?
+             (let ((cur (hashtable-ref class-ctors-tbl simple #f))
+                   (t (hashtable-ref chez-simple-name-tag simple #f)))
+               (or (not cur) (and t (eq? cur (hashtable-ref class-ctors-tbl t #f)))))))
     ;; Register the ctor under its fully-qualified tag ("ns.Name") — a bare
     ;; (Name. …) in the DEFINING ns is qualified to this by the analyzer, so a
     ;; deftype whose simple name collides with a built-in host class (tools.reader's
@@ -873,18 +896,15 @@
     ;; Also register the simple name so (Name. …) resolves ns-agnostically across
     ;; files — BUT never clobber a built-in host class of the same simple name (an
     ;; unrelated ns's bare (Name. …) must still reach the built-in). An entry that is
-    ;; some deftype's ctor (deftype-ctor-tag) is fine to overwrite (last def wins,
-    ;; and a redefinition replaces its own). Asking the entry rather than
-    ;; chez-simple-name-tag matters: a deftype that left a host class's entry alone
-    ;; still records its tag there, so the tag alone let a second same-named
-    ;; deftype take java.io.IOException's bare ctor.
+    ;; some deftype's ctor is fine to overwrite (last def wins, and a redefinition
+    ;; replaces its own). simple-free? compares the entry itself: a deftype that left a
+    ;; host class's entry alone still records its tag in chez-simple-name-tag, so the
+    ;; tag alone let a second same-named deftype take java.io.IOException's bare ctor.
     ;; A host class whose shim loads on first reference (lazy-shims.ss) counts as
     ;; built in although its ctor is not in the table yet: babashka.process's
     ;; ProcessBuilder record must not take a bare (ProcessBuilder. cmd) elsewhere.
-    (when (and (not (lazy-shims-provides? (symbol-t-name name-sym)))
-               (let ((cur (hashtable-ref class-ctors-tbl (symbol-t-name name-sym) #f)))
-                 (or (not cur) (deftype-ctor-tag cur))))
-      (class-ctor-set! (symbol-t-name name-sym) ctor))
+    (when (and simple-free? (not (lazy-shims-provides? simple)))
+      (class-ctor-set! simple ctor))
     ;; index the tag so a cross-ns extend-protocol resolves the bare type name.
     (jolt-with-mutex rec-tbl-mu
       (hashtable-set! chez-deftype-tag-set tag #t)
@@ -893,7 +913,7 @@
     ;; bare deftype is an IType; defrecord (which runs register-record-type!
     ;; right after) replaces the row with the record interface set.
     (jch-set-supers! tag '("clojure.lang.IType"))
-    (deftype-ctor-tag-set! ctor tag)
+    (deftype-ctor-tag-set! token tag)
     ;; every deftype and defrecord class has a static getBasis on the JVM: its
     ;; field symbols, each carrying the metadata it was declared with (hints,
     ;; mutability). The macro hands that meta over as a 4th argument.
@@ -919,7 +939,7 @@
                                       ((null? xs) (cons d (loop (cdr ks) '())))
                                       (else (cons (car xs) (loop (cdr ks) (cdr xs)))))))))
       (declare-type-fields! tag kws (pad field-tags jolt-nil) (pad (arg 1) #t) (arg 3)))
-    ctor))
+    token))
 
 ;; make-protocol: a protocol value the overlay reads via (get p :name)/(get p :methods),
 ;; carrying the keys Clojure's protocol map carries for everyone else — :sigs,

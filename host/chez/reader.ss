@@ -2335,7 +2335,7 @@
 (define (jsq-class-symbol cell)
   ;; A var holding a Class object is jolt's model of an import — syntax-quote
   ;; renders it as the class's FQN (ns=nil), like the JVM. A deftype/defrecord
-  ;; name is the var of that name holding the type's constructor token, which
+  ;; name is the var of that name holding the type's class token, which
   ;; renders as its class name (munged, as (class x) reports it): the JVM maps
   ;; the name to the class itself.
   (and (var-cell? cell)

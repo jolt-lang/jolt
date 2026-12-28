@@ -451,7 +451,13 @@
 
 ;; The plain walk, which the memo must always agree with (the dispatch-caches
 ;; unit rows compare the two).
+;; a deftype's name is asked about as the Class it stands for, whose arms know what a
+;; Class is, and not as the procedure it is
 (define (instance-check-walk ts val)
+  (if (and (procedure? val) (deftype-ctor-tag val))
+      (instance-check-walk1 ts (jolt-class-for (deftype-ctor-tag val)))
+      (instance-check-walk1 ts val)))
+(define (instance-check-walk1 ts val)
   (let loop ((rs instance-check-registry))
     (if (or (null? rs) (and (symbol-t? ts) (retired-own-class? (symbol-t-name ts) val)))
         (instance-check-base ts val)
@@ -460,7 +466,7 @@
 
 (define (instance-check type-sym0 val)
   ;; a Class value as the type arg (instance? (class x) y) -> use its name string.
-  ;; A deftype/defrecord type token is its make-deftype-ctor closure; use the tag
+  ;; A deftype/defrecord type token is a procedure (protocols.ss make-type-token); use the tag
   ;; ("ns.Name") it carries so (instance? Bar x) works when Bar is passed by value
   ;; (schema's record*/class-schema hold the type as a value, not a literal symbol).
   (let ((ts (instance-type-arg type-sym0)))
@@ -521,7 +527,7 @@
 ;; calling isInstance on it, whatever the value. The instance? macro hands every
 ;; type argument it does not know to be a class through here (a class name it
 ;; resolved itself goes straight to instance-check). jolt's own class values: a
-;; Class token, and a deftype/defrecord's type token (its ctor).
+;; Class token, and a deftype/defrecord's type token.
 (define (jolt-class-arg t)
   (cond ((jclass? t) t)
         ((and (procedure? t) (deftype-ctor-tag t)) t)
@@ -678,7 +684,7 @@
                         (else (throw-jvm 'IllegalArgumentException
                                          (string-append "Value out of range for long: "
                                                         (jolt-str-piece x)))))))))
-        ((or (number? x) (jfloat? x) (jbigdec? x)) (jolt-int-cast x))
+        ((or (number? x) (jolt-num-slow? x)) (jolt-int-cast x))
         (else (jolt-checkcast-fail x "java.lang.Number"))))
 (define (jolt-unbox-char x)
   (cond ((or (char? x) (jsurr? x)) x)
@@ -692,7 +698,7 @@
          (throw-jvm 'NullPointerException
                     "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null"))
         ((jfloat? x) (jolt-long-cast (jfloat-fl x)))
-        ((or (number? x) (jbigdec? x)) (jolt-long-cast x))
+        ((or (number? x) (jolt-num-slow? x)) (jolt-long-cast x))
         (else (jolt-checkcast-fail x "java.lang.Number"))))
 (define (jvm-wrap n bits)
   (let* ((m (bitwise-arithmetic-shift-left 1 bits))
@@ -700,14 +706,14 @@
     (if (>= u (bitwise-arithmetic-shift-right m 1)) (- u m) u)))
 ;; Number.intValue / longValue: an integer wraps, a double saturates (NaN is
 ;; 0), a Ratio truncates (intValue through its double, longValue through its
-;; BigInteger), a BigDecimal wraps its integer part.
+;; BigInteger), a BigDecimal wraps its integer part, an AtomicLong its long.
 (define (jvm-number-value x bits)
   (let ((d (cond ((flonum? x) x) ((jfloat? x) (jfloat-fl x)) (else #f))))
     (cond (d (cond ((nan? d) 0)
                    ((fl>= d (inexact (- (expt 2 (- bits 1)) 1))) (- (expt 2 (- bits 1)) 1))
                    ((fl<= d (inexact (- (expt 2 (- bits 1))))) (- (expt 2 (- bits 1))))
                    (else (exact (truncate d)))))
-          ((jbigdec? x) (jvm-wrap (jbd->integer x) bits))
+          ((jolt-num-slow? x) (jvm-wrap (jolt-integral-value-slow x bits) bits))
           ((and (exact? x) (not (integer? x)))
            (if (= bits 32) (jvm-number-value (inexact x) 32) (jvm-wrap (truncate x) bits)))
           (else (jvm-wrap x bits)))))
@@ -716,7 +722,7 @@
         ((jolt-nil? x)
          (throw-jvm 'NullPointerException
                     "Cannot invoke \"Object.getClass()\" because \"arg\" is null"))
-        ((or (number? x) (jfloat? x) (jbigdec? x)) (jvm-number-value x bits))
+        ((or (number? x) (jolt-num-slow? x)) (jvm-number-value x bits))
         (else (throw-jvm 'IllegalArgumentException
                          (string-append "Unexpected param type, expected: " kind
                                         ", given: " (jolt-cast-class-label x))))))
@@ -932,7 +938,7 @@
   (cond ((flonum? x) x)
         ((jfloat? x) (jfloat-fl x))
         ((number? x) (exact->inexact x))
-        ((jbigdec? x) (jolt-double x))
+        ((jolt-num-slow? x) (jolt-double x))
         ((jolt-nil? x)
          (throw-jvm 'NullPointerException
                     "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null"))

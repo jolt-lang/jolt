@@ -19,7 +19,7 @@
 ;; result is a double like every other number.
 (define (jolt-rand . n)
   (let ((r (jolt-random 1.0)))
-    (if (null? n) r (* r (exact->inexact (car n))))))
+    (if (null? n) r (* r (exact->inexact (jolt-need-num (car n)))))))
 
 (def-var! "clojure.core" "hash-map" jolt-hash-map-fn)
 (def-var! "clojure.core" "hash-set" jolt-hash-set)

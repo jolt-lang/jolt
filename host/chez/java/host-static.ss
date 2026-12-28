@@ -3182,7 +3182,7 @@
       ;; and retry once before falling through to the var / no-ctor paths.
       ((and autoload? (lib-try-autoload! class)) (host-new* class args #f))
       ;; deftype/defrecord: the type name is bound as a VAR (the
-      ;; make-deftype-ctor closure) in its defining ns, not a registered host class.
+      ;; class token) in its defining ns, not a registered host class.
       ;; Resolve it in the current ns / clojure.core and invoke it — so (P. args)
       ;; works the same as the ->P factory.
       (else
@@ -3190,7 +3190,8 @@
                        (var-cell-lookup "clojure.core" class))))
          (cond
            ((and cell (var-cell-defined? cell) (procedure? (var-cell-root cell)))
-            (apply (var-cell-root cell) args))
+            (let ((f (var-cell-root cell)))
+              (apply (if (deftype-ctor-tag f) (deftype-factory f) f) args)))
            ;; (clojure.core$inc.): a named fn's class, which print-dup writes
            ;; for a fn as #=(clojure.core$inc. ). The JVM makes a fresh instance
            ;; of the class; a fn here is its own only instance.
