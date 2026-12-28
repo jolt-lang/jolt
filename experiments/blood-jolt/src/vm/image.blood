@@ -1712,14 +1712,14 @@ priv fn decode_host_fn_remap(sec: [u8], host_lookup: Map<str, u32>) -> Result<Ma
 priv fn decode_vec_nodes(
     sec: [u8],
     mut jval_slab: buf<u64>
-) -> Result<(Vec<jolt.vm.heap.VecNodeSlot>, Vec<u32>, u64), str> {
+) -> Result<(Vec<jolt.vm.heap.VecNodeSlot>, jolt.vm.heap.FreeSlots, u64), str> {
     let at: u64 = 0
     let n = read_u32(sec, mut at, "vec_nodes")?.to_u64()
     if n > (sec.len() - at) / 5 {
         return .Err("truncated vec_nodes section ($n slots)")
     }
     let slots: Vec<jolt.vm.heap.VecNodeSlot> = Vec.with_capacity(n)
-    let free_ids: Vec<u32> = []
+    let free_ids = jolt.vm.heap.FreeSlots.new()
     let live_count: u64 = 0
     for i in 0..n {
         if sec.len() - at < 5 {
@@ -1808,14 +1808,14 @@ priv fn decode_vec_nodes(
     .Ok((move slots, move free_ids, live_count))
 }
 
-priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, Vec<u32>, u64, buf<u64>), str> {
+priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, jolt.vm.heap.FreeSlots, u64, buf<u64>), str> {
     let at: u64 = 0
     let n = read_u32(sec, mut at, "hamt_nodes")?.to_u64()
     if n > (sec.len() - at) / 5 {
         return .Err("truncated hamt_nodes section ($n slots)")
     }
     let slots: Vec<jolt.vm.heap.HamtNodeSlot> = Vec.with_capacity(n)
-    let free_ids: Vec<u32> = []
+    let free_ids = jolt.vm.heap.FreeSlots.new()
     let slab: buf<u64> = std.buf.new<u64>()
     let live_count: u64 = 0
     for i in 0..n {

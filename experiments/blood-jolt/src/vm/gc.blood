@@ -1048,6 +1048,15 @@ pub fn sweep_vm(
     sweep(mut heap, mut dead_out, collect_dead, mut roots.storage)
 }
 
+// Return the highest contiguous run in a nonempty word, in slot order.
+// first is at most 63 even when the whole word is dead.
+@inline(always)
+priv fn dead_run(bits: u64) -> (u64, u64) {
+    let skip = std.u64.leading_zeros(bits)
+    let count = std.u64.leading_zeros((bits << skip) ^ std.u64.MAX)
+    (64 - skip - count, count)
+}
+
 @overflow(wrap)
 priv fn sweep(
     mut heap: jolt.vm.heap.Heap, mut dead_out: SweepDeadList, collect_dead: bool, mut storage: StableStorage
@@ -1078,9 +1087,7 @@ priv fn sweep(
             if untracked {
                 let rest = dead
                 while rest != 0 {
-                    let skip = std.u64.leading_zeros(rest)
-                    let count = std.u64.leading_zeros((rest << skip) ^ std.u64.MAX)
-                    let first = 64 - skip - count
+                    let (first, count) = dead_run(rest)
                     let end = base + first + count
                     let i = end
                     while i > base + first {
@@ -1194,26 +1201,26 @@ priv fn sweep(
         let dead = alive_w & (marked_w ^ std.u64.MAX)
         if dead != 0u64 {
             let base = vw * 64u64
-            let cur = dead
-            while cur != 0u64 {
-                let bit = 63u64 - std.u64.leading_zeros(cur)
-                let mask = 1u64 << bit
-                cur ^= mask
-                let i = base + bit
-                alive_w ^= mask
-                if i < heap.vec_nodes.len() && heap.vec_nodes[i].alive {
+            let rest = dead
+            while rest != 0 {
+                let (first, count) = dead_run(rest)
+                let end = base + first + count
+                let i = end
+                while i > base + first {
+                    i -= 1
                     heap.vec_nodes[i].alive = false
                     heap.vec_nodes[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
                     heap.vec_nodes[i].local_rc = jolt.vm.heap.RC_UNPROVED
                     heap.vec_nodes[i].gen += 1u32
                     heap.vec_nodes[i].edit_id = 0
                     heap.vec_nodes[i].kind = .Free
-                    heap.free_vec_nodes.push(i.to_u32())
-                    heap.live_vec_nodes -= 1
-                    freed_vec_nodes += 1
                 }
+                heap.free_vec_nodes.push_run((base + first).to_u32(), end.to_u32())
+                heap.live_vec_nodes -= count
+                freed_vec_nodes += count
+                rest &= (1u64 << first) - 1
             }
-            heap.vec_alive_bits[vw] = alive_w
+            heap.vec_alive_bits[vw] = alive_w & marked_w
         }
     }
     if storage.generation != heap.mirror_gen {
@@ -1239,26 +1246,26 @@ priv fn sweep(
         let dead = alive_w & (marked_w ^ std.u64.MAX)
         if dead != 0u64 {
             let base = hw * 64u64
-            let cur = dead
-            while cur != 0u64 {
-                let bit = 63u64 - std.u64.leading_zeros(cur)
-                let mask = 1u64 << bit
-                cur ^= mask
-                let i = base + bit
-                alive_w ^= mask
-                if i < heap.hamt_nodes.len() && heap.hamt_nodes[i].alive {
+            let rest = dead
+            while rest != 0 {
+                let (first, count) = dead_run(rest)
+                let end = base + first + count
+                let i = end
+                while i > base + first {
+                    i -= 1
                     heap.hamt_nodes[i].alive = false
                     heap.hamt_nodes[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
                     heap.hamt_nodes[i].local_rc = jolt.vm.heap.RC_UNPROVED
                     heap.hamt_nodes[i].gen += 1u32
                     heap.hamt_nodes[i].edit_id = 0
                     heap.hamt_nodes[i].kind = .Free
-                    heap.free_hamt_nodes.push(i.to_u32())
-                    heap.live_hamt_nodes -= 1
-                    freed_hamt_nodes += 1
                 }
+                heap.free_hamt_nodes.push_run((base + first).to_u32(), end.to_u32())
+                heap.live_hamt_nodes -= count
+                freed_hamt_nodes += count
+                rest &= (1u64 << first) - 1
             }
-            heap.hamt_alive_bits[hw] = alive_w
+            heap.hamt_alive_bits[hw] = alive_w & marked_w
         }
     }
     let _ = compact_hamt_entry_slab(mut heap)

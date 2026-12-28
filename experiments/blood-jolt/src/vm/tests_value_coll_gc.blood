@@ -2588,3 +2588,37 @@ test "jolt_vm_gc_full_blocks_preserve_generations_and_dead_notifications" {
     }
     assert heap.free_objs.len() == 0
 }
+
+test "jolt_vm_gc_node_runs_preserve_holes_generations_and_reuse_order" {
+    let heap = jolt.vm.heap.Heap.new()
+    let keep: Vec<u32> = [0, 63, 65, 194, 255, 259]
+    let expected: Vec<u32> = []
+    for i in 0..261u64 {
+        let vec = jolt.vm.heap.alloc_vec_node(mut heap, 7, .Internal { children: [] })
+        let trie = jolt.vm.heap.alloc_hamt_node(mut heap, 9, .Bitmap { bitmap: 0, off: 0, len: 0 })
+        assert vec == i.to_u32() && trie == vec
+        if !keep.contains(vec) { expected.push(vec) }
+    }
+    let gc = jolt.vm.gc.GcState.new()
+    jolt.vm.gc.begin_mark(mut gc, mut heap)
+    for id in keep {
+        jolt.vm.gc.mark_vec_node(mut gc, heap, id)
+        jolt.vm.gc.mark_hamt_node(mut gc, heap, id)
+    }
+    jolt.vm.gc.finish_mark(mut gc, mut heap)
+    let st = jolt.vm.gc.sweep_heap(mut heap)
+    assert st.freed_vec_nodes == expected.len() && st.freed_hamt_nodes == expected.len()
+    assert heap.free_vec_nodes.len() == expected.len() && heap.free_hamt_nodes.len() == expected.len()
+    for id in expected {
+        let i = id.to_u64()
+        assert heap.vec_nodes[i].gen == 1 && heap.hamt_nodes[i].gen == 1
+        assert heap.vec_nodes[i].edit_id == 0 && heap.hamt_nodes[i].edit_id == 0
+        let vec = jolt.vm.heap.alloc_vec_node(mut heap, 1, .Internal { children: [] })
+        let trie = jolt.vm.heap.alloc_hamt_node(mut heap, 2, .Bitmap { bitmap: 0, off: 0, len: 0 })
+        assert vec == id && trie == id
+    }
+    for id in keep {
+        assert heap.vec_nodes[id.to_u64()].edit_id == 7 && heap.hamt_nodes[id.to_u64()].edit_id == 9
+    }
+    assert heap.free_vec_nodes.len() == 0 && heap.free_hamt_nodes.len() == 0
+}

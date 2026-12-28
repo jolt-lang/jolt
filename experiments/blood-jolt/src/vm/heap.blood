@@ -542,7 +542,7 @@ pub struct Heap {
     pub obj_marked_bits: Vec<u64>
 
     pub vec_nodes: Vec<VecNodeSlot>
-    pub free_vec_nodes: Vec<u32>
+    pub free_vec_nodes: FreeSlots
     pub live_vec_nodes: u64
     pub vec_alive_bits: Vec<u64>
     pub vec_marked_bits: Vec<u64>
@@ -554,7 +554,7 @@ pub struct Heap {
     pub pair_slab_ptr_gen: u64
 
     pub hamt_nodes: Vec<HamtNodeSlot>
-    pub free_hamt_nodes: Vec<u32>
+    pub free_hamt_nodes: FreeSlots
     pub live_hamt_nodes: u64
     pub hamt_alive_bits: Vec<u64>
     pub hamt_marked_bits: Vec<u64>
@@ -642,7 +642,7 @@ pub fn Heap.new() -> Heap {
         obj_alive_bits: []
         obj_marked_bits: []
         vec_nodes: []
-        free_vec_nodes: []
+        free_vec_nodes: FreeSlots.new()
         live_vec_nodes: 0
         vec_alive_bits: []
         vec_marked_bits: []
@@ -653,7 +653,7 @@ pub fn Heap.new() -> Heap {
         pair_slab_cap: 0u64
         pair_slab_ptr_gen: 0u64
         hamt_nodes: []
-        free_hamt_nodes: []
+        free_hamt_nodes: FreeSlots.new()
         live_hamt_nodes: 0
         hamt_alive_bits: []
         hamt_marked_bits: []
@@ -989,10 +989,8 @@ pub fn mark_obj_dirty(mut heap: Heap, oid: u32) {
 
 pub fn alloc_vec_node(mut heap: Heap, edit_id: u64, move kind: VecNodeKind) -> u32 {
     let init_flags = if heap.arena_depth > 0u32 { SLOT_FLAG_ARENA } else { SLOT_FLAG_NONE }
-    let id = if heap.arena_depth == 0u32 && !heap.free_vec_nodes.is_empty() {
-        let last = heap.free_vec_nodes.len() - 1
-        let reused = heap.free_vec_nodes[last]
-        heap.free_vec_nodes.truncate(last)
+    let id = if heap.arena_depth == 0u32 && heap.free_vec_nodes.first < heap.free_vec_nodes.limit {
+        let reused = heap.free_vec_nodes.take()
         if heap.tx_recording {
             heap.tx_reused_vec_nodes.push(reused)
         }
@@ -1029,10 +1027,8 @@ pub fn alloc_vec_node(mut heap: Heap, edit_id: u64, move kind: VecNodeKind) -> u
 
 pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) -> u32 {
     let init_flags = if heap.arena_depth > 0u32 { SLOT_FLAG_ARENA } else { SLOT_FLAG_NONE }
-    let id = if heap.arena_depth == 0u32 && !heap.free_hamt_nodes.is_empty() {
-        let last = heap.free_hamt_nodes.len() - 1
-        let reused = heap.free_hamt_nodes[last]
-        heap.free_hamt_nodes.truncate(last)
+    let id = if heap.arena_depth == 0u32 && heap.free_hamt_nodes.first < heap.free_hamt_nodes.limit {
+        let reused = heap.free_hamt_nodes.take()
         if heap.tx_recording {
             heap.tx_reused_hamt_nodes.push(reused)
         }
