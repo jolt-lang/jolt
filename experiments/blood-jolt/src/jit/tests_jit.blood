@@ -5690,7 +5690,30 @@ test "jolt_jit_sparkplug_handlers_and_bindings_top_and_inline_reentry" {
                 _ => assert false
             }
 
-            // 5) A rejecting validator must run once, even on a JIT bailout.
+            // 5) A native caller and callee both bind the same Var. Pop
+            // restores the caller's value, then the root, even with yields.
+            let nested = make_proto("sp_nested_bind", 0, 6, [
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0, 0),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1, 37),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_PUSH_BINDING, 0, 1, 0),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 2, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 3, 2, 0),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 4, dyn_vid.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_BINDINGS, 0, 0, 0),
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 5, dyn_vid.to_u16()),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 3, 3, 4),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 3, 3, 5),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3, 0, 0)
+            ], [dyn_var, b_fn])
+            nested.call_count = 5
+            let npid = jolt.vm.eval.register_proto(mut vm, move nested).ok() ?? 0u32
+            for quantum in [3u64, 10_000u64] {
+                let (rn, _, nc, _) = run_sparkplug_test_vm(mut vm, npid, [], quantum, 1)
+                assert nc > 0
+                assert rn.ok() == .Some(jolt.vm.value.JVal.fixnum(99 + 37 + 37 + 5))
+            }
+
+            // 6) A rejecting validator must run once, even on a JIT bailout.
             let calls = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.fixnum(0) })
             let validator = make_proto("sp_reject", 1u16, 3u16, [
                 jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),

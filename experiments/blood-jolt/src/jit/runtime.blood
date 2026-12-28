@@ -8514,6 +8514,7 @@ priv fn fast_sparkplug_leaf_helper(
     mut engine: JitEngine,
     mut vm: jolt.vm.eval.Vm,
     slot: u32,
+    base_frame_idx: u64,
     cur_local_base: u64,
     cur_fp_idx: u64,
     h_op: u64,
@@ -9238,6 +9239,28 @@ priv fn fast_sparkplug_leaf_helper(
         return 2u8
     }
 
+        jolt.jit.compiler_arm64.HLP_PUSH_BINDING => {
+            // A single Var without a validator needs no temporary
+            // argument vector. Keep the real VM extent for unwinding,
+            // capture and conveyance, including in nested native frames.
+            if op_b != 1 { return 0u8 }
+            let var_v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a] }
+            if !var_v.is_var() { return 0u8 }
+            let vid = var_v.as_var_id()
+            let vu = vid.to_u64()
+            if vu >= vm.env.vars.len() || !vm.env.vars[vu].is_dynamic || !vm.env.vars[vu].validator.is_nil() { return 0u8 }
+            let val = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1] }
+            let frame_idx = (base_frame_idx + cur_fp_idx / NF_WORDS).to_u32()
+            if jolt.vm.eval.push_binding_pairs(mut vm, slot, frame_idx, [(vid, val)]).is_err() { return 0u8 }
+            engine.sp_ctx[jolt.jit.host.CTX_FIBER_EXTENT_LEN] = vm.fibers[slot.to_u64()].extents.len()
+            // Publish the newly allocated frame and any first-bound Var.
+            return 2u8
+        }
+        jolt.jit.compiler_arm64.HLP_POP_BINDINGS => {
+            if jolt.vm.eval.pop_binding_extent(mut vm, slot).is_err() { return 0u8 }
+            engine.sp_ctx[jolt.jit.host.CTX_FIBER_EXTENT_LEN] = vm.fibers[slot.to_u64()].extents.len()
+            return 1u8
+        }
         jolt.jit.compiler_arm64.HLP_GET_VAR => {
             let vu = aux32.to_u64()
             if vu >= vm.env.vars.len() { return 0u8 }
@@ -12574,7 +12597,7 @@ priv fn sparkplug_run_seeded_burst(
                 && engine.burst_regs[cur_local_base + (h_op >> 32).to_u16().to_u64()] == jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_WITH_META).word
                 && try_project(mut engine, vm, cur_fp_idx, cur_local_base, yield_pc, rem_steps)
             { continue }
-            let fast_rc = fast_sparkplug_leaf_helper(mut engine, mut vm, slot, cur_local_base, cur_fp_idx, h_op, h_arg)
+            let fast_rc = fast_sparkplug_leaf_helper(mut engine, mut vm, slot, base_frame_idx, cur_local_base, cur_fp_idx, h_op, h_arg)
             if fast_rc != 0u8 {
                 if (fast_rc & 2u8) != 0 {
                     drain_dirty_mirrors_in_burst(mut engine, mut vm)
