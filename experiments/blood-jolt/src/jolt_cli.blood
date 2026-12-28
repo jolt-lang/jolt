@@ -2705,8 +2705,9 @@ pub fn run_jolt_cli_in_dir(
     vm.gc_profile_enabled = env_cfg.profile_boot
     vm.min_gc_threshold = 0u64
     vm.heap.gc_adaptive = true
-    // Bound the amount of dead work swept in one interactive pause.
-    vm.heap.gc_headroom_min = 372_736u64
+    // Keep small interactive heaps to about 12 MiB of new 64-byte
+    // slots per sweep. Larger live sets still double the threshold.
+    vm.heap.gc_headroom_min = 192u64 * 1024u64
     let init_live = jolt.vm.heap.total_live_count(vm.heap)
     vm.heap.next_gc_threshold = init_live + vm.heap.gc_headroom_min
     vm.heap.gc_byte_threshold = 64u64 * 1024u64 * 1024u64
