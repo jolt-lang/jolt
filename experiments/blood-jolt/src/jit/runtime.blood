@@ -6560,20 +6560,19 @@ priv fn sync_sparkplug_mirrors(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) -
         }
         engine.vec_node_live_end = 0
         engine.mutable_deftype_oids.clear()
+        // After collection most slots can be dead. Clear the old mirror
+        // in one sequential pass and visit only set bits in the live map.
+        // On first use all slots are already zeroed.
         let o_end = vm.heap.objs.len()
-        for oid in 0..o_end {
-            if !vm.heap.objs[oid].alive {
-                if !first_sync && oid < engine.obj_fast_len {
-                    let moff = oid * OF_WORDS
-                    if engine.obj_fast[moff] != 0u64 {
-                        engine.obj_fast[moff] = 0u64
-                    }
-                }
-                continue
+        if !first_sync { clear_object_mirrors(mut engine, 0, o_end) }
+        for wi in 0..vm.heap.obj_alive_bits.len() {
+            let bits = vm.heap.obj_alive_bits[wi]
+            while bits != 0 {
+                let oid = wi * 64 + std.u64.trailing_zeros(bits)
+                write_obj_fast_entry(mut engine, vm.heap, oid)
+                bits &= bits - 1
             }
-            write_obj_fast_entry(mut engine, vm.heap, oid)
         }
-        clear_object_mirrors(mut engine, o_end, 0)
         jolt.vm.heap.clear_dirty(mut vm.heap)
         engine.synced_heap_gen = vm.heap.mirror_gen
         engine.ctx_sparkplug_static_ready = false
