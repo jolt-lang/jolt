@@ -3,10 +3,16 @@ namespace jolt.vm.sort
 // Sort a bounded immutable collection by a side-effect-free projection.
 // User callbacks, custom comparators and unsupported key domains must all
 // run in the ordinary resumable loop, including its comparison order.
+@derive(Copy)
 priv enum Step {
     Entry(u32)
     Field(jolt.vm.value.JVal)
     Name
+}
+
+priv struct Plan {
+    steps: [Step; 8]
+    len: u64
 }
 
 priv fn projection(f: jolt.vm.value.JVal) -> Option<Step> {
@@ -22,8 +28,13 @@ priv fn projection(f: jolt.vm.value.JVal) -> Option<Step> {
 
 // Accept a unary sequence of captured calls, as emitted by comp. Check
 // the actual code and each captured function. A name alone is insufficient.
-priv fn steps(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Vec<Step>> {
-    if projection(f) is .Some(step) { return .Some([step]) }
+priv fn steps(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Plan> {
+    let out = Plan { steps: [Step.Name; 8], len: 0 }
+    if projection(f) is .Some(step) {
+        out.steps[0] = step
+        out.len = 1
+        return .Some(move out)
+    }
     if !f.is_obj() { return .None }
     let u = f.as_obj_id().to_u64()
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
@@ -34,12 +45,11 @@ priv fn steps(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Vec<Step>> {
     for arity in p.arities {
         if arity.is_variadic || arity.param_count != 1 { continue }
         let pc = arity.entry_pc.to_u64()
-        let out: Vec<Step> = []
         while pc < p.code.len() {
             if p.code[pc] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0) {
                 return .Some(move out)
             }
-            if pc + 2 >= p.code.len() || out.len() >= 8
+            if pc + 2 >= p.code.len() || out.len >= out.steps.len()
                 || p.code[pc] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 1, 0, 0)
                 || p.code[pc + 2] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0, 0, 1) { return .None }
             let get = p.code[pc + 1]
@@ -47,7 +57,8 @@ priv fn steps(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Vec<Step>> {
             if get != jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0, idx)
                 || idx.to_u64() >= upvalues.len() { return .None }
             let .Some(step) = projection(upvalues[idx.to_u64()]) else { return .None }
-            out.push(move step)
+            out.steps[out.len] = step
+            out.len += 1
             pc += 3
         }
         break
@@ -55,14 +66,14 @@ priv fn steps(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Vec<Step>> {
     .None
 }
 
-priv fn project(heap: jolt.vm.heap.Heap, plan: [Step], item: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+priv fn project(heap: jolt.vm.heap.Heap, plan: Plan, item: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
     let v = item
-    for i in 0..plan.len() {
-        match plan[i] {
+    for i in 0..plan.len {
+        match plan.steps[i] {
             .Name => {
                 // Compare interned keyword names directly without allocating
                 // temporary strings. Only the final projection can do so.
-                if !v.is_keyword() || i + 1 != plan.len() { return .None }
+                if !v.is_keyword() || i + 1 != plan.len { return .None }
             }
             .Field(k) => {
                 if v.is_nil() { continue }
@@ -85,6 +96,59 @@ priv fn project(heap: jolt.vm.heap.Heap, plan: [Step], item: jolt.vm.value.JVal)
     .Some(v)
 }
 
+priv fn valid_key(mut tag: jolt.vm.value.ValTag, k: jolt.vm.value.JVal) -> bool {
+    if k.is_nil() { return true }
+    if !(k.is_fixnum() || k.is_string() || k.is_keyword() || k.is_char() || k.is_bool()) { return false }
+    let t = jolt.vm.value.val_tag(k)
+    if tag is .Nil { tag = t }
+    tag == t
+}
+
+priv fn compare_key(heap: jolt.vm.heap.Heap, names: bool, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> i32 {
+    if names {
+        return match std.text.cmp(heap.intern.keywords.entries[a.as_keyword_id().to_u64()].name,
+                                  heap.intern.keywords.entries[b.as_keyword_id().to_u64()].name) {
+            .Less => -1
+            .Greater => 1
+            .Equal => 0
+        }
+    }
+    jolt.vm.ops.compare_vals(heap, a, b).ok() ?? 0
+}
+
+// Keep the decorated items on the stack for small collections. Insertion
+// after equal keys preserves the source order, including ties across namespaces.
+priv fn sort_small(
+    mut heap: jolt.vm.heap.Heap, plan: Plan, names: bool,
+    coll: jolt.vm.value.JVal, map_off: Option<u64>, n: u64
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    let items = [miss; 8]
+    let keys = [miss; 8]
+    let tag = jolt.vm.value.ValTag.Nil
+    for i in 0..n {
+        let item = if map_off is .Some(off) {
+            let key = jolt.vm.value.JVal { word: heap.pair_slab.get(off + 2 * i) }
+            let val = jolt.vm.value.JVal { word: heap.pair_slab.get(off + 2 * i + 1) }
+            jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key, val })
+        } else {
+            let .Ok(v) = jolt.vm.ops.vec_nth(heap, coll, i.to_u32()) else { return miss }
+            v
+        }
+        let .Some(k) = project(heap, plan, item) else { return miss }
+        if !valid_key(mut tag, k) { return miss }
+        let j = i
+        while j > 0 && compare_key(heap, names, k, keys[j - 1]) < 0 {
+            items[j] = items[j - 1]
+            keys[j] = keys[j - 1]
+            j -= 1
+        }
+        items[j] = item
+        keys[j] = k
+    }
+    jolt.vm.ops.list_from_slice(mut heap, items[0..n])
+}
+
 pub fn try_sort_by(
     mut vm: jolt.vm.eval.Vm, key_fn: jolt.vm.value.JVal,
     cmp: jolt.vm.value.JVal, coll: jolt.vm.value.JVal
@@ -94,35 +158,31 @@ pub fn try_sort_by(
     let u = coll.as_obj_id().to_u64()
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return miss }
     let .Some(plan) = steps(vm, key_fn) else { return miss }
+    let names = plan.len > 0 && plan.steps[plan.len - 1] is .Name
     let items = match vm.heap.objs[u].obj {
+        .ArrayMap { off, len, .. } if len <= 8 =>
+            return sort_small(mut vm.heap, plan, names, coll, .Some(off.to_u64()), len.to_u64())
         .ArrayMap { .. } | .HashMap { .. } if jolt.vm.ops.map_count(vm.heap, coll) <= jolt.vm.fold.BATCH =>
             jolt.vm.ops.map_entries(mut vm.heap, coll)
-        .Vector { .. } | .SubVec { .. } if jolt.vm.ops.vec_count(vm.heap, coll) <= jolt.vm.fold.BATCH =>
+        .Vector { .. } | .SubVec { .. } => {
+            let n = jolt.vm.ops.vec_count(vm.heap, coll)
+            if n <= 8 { return sort_small(mut vm.heap, plan, names, coll, .None, n.to_u64()) }
+            if n > jolt.vm.fold.BATCH { return miss }
             jolt.vm.ops.seq_to_vec_alloc(mut vm.heap, coll)
+        }
         _ => return miss
     }
-    let keys: Vec<(jolt.vm.value.JVal, u64)> = Vec.with_capacity(items.len())
+    let keys: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(items.len())
     let tag = jolt.vm.value.ValTag.Nil
-    for i in 0..items.len() {
-        let .Some(k) = project(vm.heap, plan, items[i]) else { return miss }
-        if !k.is_nil() {
-            if !(k.is_fixnum() || k.is_string() || k.is_keyword() || k.is_char() || k.is_bool()) { return miss }
-            if tag is .Nil { tag = jolt.vm.value.val_tag(k) }
-            if tag != jolt.vm.value.val_tag(k) { return miss }
-        }
-        keys.push((k, i))
+    for item in items {
+        let .Some(k) = project(vm.heap, plan, item) else { return miss }
+        if !valid_key(mut tag, k) { return miss }
+        keys.push((k, item))
     }
-    let names = !plan.is_empty() && plan[plan.len() - 1] is .Name
     keys.sort_by { a, b =>
-        if names {
-            std.text.cmp(vm.heap.intern.keywords.entries[a.0.as_keyword_id().to_u64()].name,
-                         vm.heap.intern.keywords.entries[b.0.as_keyword_id().to_u64()].name)
-        } else {
-            let c = jolt.vm.ops.compare_vals(vm.heap, a.0, b.0).ok() ?? 0
-            if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
-        }
+        let c = compare_key(vm.heap, names, a.0, b.0)
+        if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
     }
-    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
-    for pair in keys { out.push(items[pair.1]) }
-    jolt.vm.ops.list_from_slice(mut vm.heap, out)
+    for i in 0..keys.len() { items[i] = keys[i].1 }
+    jolt.vm.ops.list_from_slice(mut vm.heap, items)
 }
