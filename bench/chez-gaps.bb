@@ -1,8 +1,9 @@
 #!/usr/bin/env bb
 ;; Blood Jolt vs Chez Jolt benchmarks. Run --help for selection and binaries.
-(require '[babashka.fs :as fs]
-         '[babashka.process :as proc]
-         '[clojure.string :as str])
+(ns chez-gaps
+  (:require [babashka.fs :as fs]
+            [babashka.process :as proc]
+            [clojure.string :as str]))
 
 (def vector-setup '(def input (vec (range 256))))
 (def reduction-setup
@@ -84,12 +85,15 @@
        " (let [start (System/nanoTime) answer (work) _ (System/gc)]"
        " (println \"TIMING\" (- (System/nanoTime) start) answer))) nil)"))
 
+(defn timing-samples [out]
+  (keep #(when-let [[_ ns checksum] (re-matches #"TIMING (\d+) (-?\d+)" %)]
+           [(parse-long ns) (parse-long checksum)])
+        (str/split-lines out)))
+
 (defn measurements [binary expression]
   (let [{:keys [exit out err]} (proc/shell {:out :string :err :string :continue true}
                                             binary "-e" expression)
-        samples (keep #(when-let [[_ ns checksum] (re-matches #"TIMING (\d+) (-?\d+)" %)]
-                         [(parse-long ns) (parse-long checksum)])
-                      (str/split-lines out))]
+        samples (timing-samples out)]
     (when (or (not (zero? exit)) (not= sample-count (count samples)))
       (throw (ex-info (str binary " exited " exit "\n" err "\n" out) {})))
     {:ms (/ (nth (sort (map first samples)) (quot sample-count 2)) 1e6)
@@ -246,13 +250,13 @@
                :when (and (seq? form) (= 'bench (first form)))]
            (second form)))))
 
-(let [[arg & extra] *command-line-args*
-      selection (or arg "all")]
+(defn -main [[arg & extra]]
   (try
     (when (seq extra) (throw (ex-info "Expected one selection. See --help." {})))
-    (if (= selection "--help")
+    (if (= arg "--help")
       (usage)
-      (let [groups [["cli" (mapv first cli-exprs)]
+      (let [selection (or arg "all")
+            groups [["cli" (mapv first cli-exprs)]
                     ["warm" (warm-labels)]
                     ["gaps" (mapv :id cases)]]]
         (if (= selection "--list")
@@ -275,3 +279,7 @@
     (catch Exception e
       (binding [*out* *err*] (println (ex-message e)))
       (System/exit 1))))
+
+(when (= (fs/absolutize *file*)
+         (some-> (System/getProperty "babashka.file") fs/absolutize))
+  (-main *command-line-args*))

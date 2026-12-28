@@ -123,8 +123,9 @@
 
 (defn run-session
   "Run one persistent measure.clj process with JOLT_AOT_CACHE=1, returning
-  load-ms, rss-mb, and per-command results."
-  [dir binary cache-dir commands timeout-sec]
+  load-ms, rss-mb, and per-command results. Untimed probes can also request
+  the runtime's boot counters on stderr."
+  [dir binary cache-dir commands timeout-sec & [profile-boot?]]
   (let [cmd (if mac?
               ["/usr/bin/time" "-l" binary "run" "measure.clj" "42" "1"]
               ["/usr/bin/time" "-v" binary "run" "measure.clj" "42" "1"])
@@ -133,6 +134,7 @@
         env (.environment builder)
         _ (.put env "JOLT_CACHE_DIR" (str cache-dir))
         _ (.put env "JOLT_AOT_CACHE" "1")
+        _ (when profile-boot? (.put env "JOLT_PROFILE_BOOT" "1"))
         t0 (System/nanoTime)
         proc (.start builder)
         err-fut (future (slurp (.getErrorStream proc)))
@@ -164,8 +166,9 @@
                   (let [exit (.waitFor proc)
                         err @err-fut]
                     (if (zero? exit)
-                      {:ok true :load-ms (/ (- t-ready t0) 1e6)
-                       :rss-mb (or (parse-rss-mb err) 0.0) :outputs outputs}
+                      (cond-> {:ok true :load-ms (/ (- t-ready t0) 1e6)
+                               :rss-mb (or (parse-rss-mb err) 0.0) :outputs outputs}
+                        profile-boot? (assoc :stderr err))
                       {:ok false
                        :error (str "Exit " exit ": " (str/trim (subs err 0 (min 350 (count err)))))})))))
             (catch Exception e
@@ -183,7 +186,7 @@
         res))))
 
 (defn measure-one-runtime [dir binary opts oracle-exp cache-dir]
-  (let [{:keys [warmup iters pipe-iters timeout]} opts
+  (let [{:keys [warmup iters pipe-iters timeout profile-boot?]} opts
         {:keys [exp-1 exp-N exp-work exp-pipe]} oracle-exp
         cold-cmds (concat
                    (repeat warmup {:send "run 42 1" :expect exp-1})
@@ -191,7 +194,7 @@
                     {:send (str "run 42 " iters) :expect exp-N}
                     {:send (str "workers 42 " iters) :expect exp-work}
                     {:send (str "pipelines 42 " pipe-iters) :expect exp-pipe}])
-        cold (run-session dir binary cache-dir cold-cmds timeout)]
+        cold (run-session dir binary cache-dir cold-cmds timeout profile-boot?)]
     (if-not (:ok cold)
       {:ok false :stage :cold :error (:error cold)}
       (let [outs (:outputs cold)
@@ -199,17 +202,18 @@
             exec-total-ms (:ms (nth outs (- n-out 3)))
             work-total-ms (:ms (nth outs (- n-out 2)))
             pipe-total-ms (:ms (nth outs (- n-out 1)))
-            warm (run-session dir binary cache-dir [{:send "run 42 1" :expect exp-1}] timeout)]
+            warm (run-session dir binary cache-dir [{:send "run 42 1" :expect exp-1}] timeout profile-boot?)]
         (if-not (:ok warm)
           {:ok false :stage :warm-cache :error (:error warm)}
-          {:ok true
-           :cold-ms (:load-ms cold)
-           :cold-rss-mb (:rss-mb cold)
-           :warm-cache-ms (:load-ms warm)
-           :warm-rss-mb (:rss-mb warm)
-           :exec-iter-ms (/ exec-total-ms (double iters))
-           :work-iter-ms (/ work-total-ms (double iters))
-           :pipe-iter-ms (/ pipe-total-ms (double pipe-iters))})))))
+          (cond-> {:ok true
+                   :cold-ms (:load-ms cold)
+                   :cold-rss-mb (:rss-mb cold)
+                   :warm-cache-ms (:load-ms warm)
+                   :warm-rss-mb (:rss-mb warm)
+                   :exec-iter-ms (/ exec-total-ms (double iters))
+                   :work-iter-ms (/ work-total-ms (double iters))
+                   :pipe-iter-ms (/ pipe-total-ms (double pipe-iters))}
+            profile-boot? (assoc :boot {:cold (:stderr cold) :warm (:stderr warm)})))))))
 
 (defn summarize-samples [samples]
   (let [fail (first (remove :ok samples))]

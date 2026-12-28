@@ -185,7 +185,10 @@
         (Thread/sleep 100)
         (recur (dec tries))))))
 
-(defn bench-reload-plan-for-bin [dir label binary plan rounds timeout-sec expected-42]
+;; An optional observer receives every edit before aggregation, including
+;; errors. It may throw to stop a run immediately. The original summary and
+;; file restoration semantics are the same with or without an observer.
+(defn bench-reload-plan-for-bin [dir label binary plan rounds timeout-sec expected-42 & [observe!]]
   (let [steps (:steps plan)
         paths (mapcat #(map :path (:edits %)) steps)]
     (with-restorable-files dir paths
@@ -213,11 +216,13 @@
                                 :replace (update ed :replace #(str/replace % "{{ROUND}}" (str rd)))
                                 ed)]
                       (apply-edit! dir (+ 2 idx (* 100 rd)) ed')))
-                  (let [m (run-load-and-verify dir binary cache-dir [[42 1 expected-42]] timeout-sec)]
-                    (if (:ok m)
-                      (swap! results conj {:tier (:tier step) :step idx :round rd
-                                           :ms (:load-ms m) :rss-mb (:rss-mb m)})
-                      (swap! errors conj {:tier (:tier step) :step idx :round rd :error (:error m)})))
+                  (let [m (run-load-and-verify dir binary cache-dir [[42 1 expected-42]] timeout-sec)
+                        row (merge {:tier (:tier step) :step idx :round rd}
+                                   (if (:ok m)
+                                     {:ms (:load-ms m) :rss-mb (:rss-mb m)}
+                                     {:error (:error m)}))]
+                    (when observe! (observe! row))
+                    (swap! (if (:ok m) results errors) conj row))
                   (restore!)))
               (let [tiers (into (sorted-map)
                                 (for [[tier rows] (sort-by key (group-by :tier @results))]
@@ -236,7 +241,7 @@
             (finally
               (delete-tree-safe! tmp))))))))
 
-(defn bench-watch-stream-for-bin [dir label binary stream timeout-sec]
+(defn bench-watch-stream-for-bin [dir label binary stream timeout-sec & [observe!]]
   (let [steps (:steps stream)
         paths (mapcat #(map :path (:edits %)) steps)
         inputs (:inputs stream)
@@ -255,15 +260,17 @@
                   (apply-edit! dir (+ 2 (* 2 (inc idx))) ed))
                 (let [checks (mapv (fn [[i n]] [i n (get (:expected step) (str i "," n))]) inputs)
                       r (run-load-and-verify dir binary cache-dir checks timeout-sec)
-                      pass? (if (:expect-error step) (expected-reader-error? r) (:ok r))]
-                  (swap! rows conj {:step idx :tier (:tier step) :desc (:desc step)
-                                    :expect-error (:expect-error step)
-                                    :pass? pass?
-                                    :load-ms (:load-ms r)
-                                    :error (when-not pass?
-                                             (if (and (:expect-error step) (:ok r))
-                                               "Expected syntax error, but run succeeded"
-                                               (:error r)))})))
+                      pass? (if (:expect-error step) (expected-reader-error? r) (:ok r))
+                      row {:step idx :tier (:tier step) :desc (:desc step)
+                           :expect-error (:expect-error step)
+                           :pass? pass?
+                           :load-ms (:load-ms r)
+                           :error (when-not pass?
+                                    (if (and (:expect-error step) (:ok r))
+                                      "Expected syntax error, but run succeeded"
+                                      (:error r)))}]
+                  (when observe! (observe! row))
+                  (swap! rows conj row)))
               (let [all @rows
                     passed (count (filter :pass? all))
                     failed (vec (remove :pass? all))

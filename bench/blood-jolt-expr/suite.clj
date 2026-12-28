@@ -6,23 +6,26 @@
 
 (def MOD 1000000007)
 (def capture (scheme/proc "call/cc"))
-(def filter-str (first *command-line-args*))
+(def samples? (= "--samples" (first *command-line-args*)))
+(def selected (if samples? (set (rest *command-line-args*))
+                  (when (seq *command-line-args*) #{(first *command-line-args*)})))
 
 (defn bench [label warmups runs f]
-  (when (or (nil? filter-str) (= label filter-str))
+  (when (or (empty? selected) (contains? selected label))
     (dotimes [_ warmups] (f))
-    (let [res (atom nil)
-          ts (mapv (fn [_]
-                     (let [t0 (System/nanoTime)
-                           v (f)
-                           ms (/ (- (System/nanoTime) t0) 1000000.0)]
-                       (reset! res v)
-                       ms))
-                   (range runs))
-          s (sort ts)
-          med (nth s (quot (count s) 2))
-          best (first s)]
-      (println (str "BENCH|" label "|" med "|" best "|" @res)))))
+    (let [samples (mapv (fn [_]
+                          (let [t0 (System/nanoTime)
+                                v (f)]
+                            [(- (System/nanoTime) t0) v]))
+                        (range runs))]
+      ;; The gate checks every answer and uses the original nanosecond counts.
+      ;; Keep printing outside the batch, including in this mode.
+      (if samples?
+        (doseq [[dt v] samples] (println (str "SAMPLE|" label "|" dt "|" v)))
+        (let [s (sort (map first samples))
+              med (nth s (quot (count s) 2))]
+          (println (str "BENCH|" label "|" (/ med 1e6) "|" (/ (first s) 1e6)
+                        "|" (second (last samples)))))))))
 
 ;; 1. Tight loop/recur arithmetic
 (defn sum-squares [n]
