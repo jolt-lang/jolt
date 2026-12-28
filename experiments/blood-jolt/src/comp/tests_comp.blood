@@ -1012,6 +1012,22 @@ test "jolt_comp_emit_protocols_records_deftype_reify_extend" {
     (+ (score 40 2) (score "abc" 1))
     """
     expect_i64(mut vm, ext_src, 46)
+
+    // A concrete extension must leave the numeric parent available to
+    // other receivers and to methods the concrete class omits.
+    expect_i64(mut vm, """
+    (defprotocol Numeric (amount [x]) (bonus [x]))
+    (extend-protocol Numeric
+      Number (amount [_] 1) (bonus [_] 2)
+      Long (amount [_] 10)
+      Double (amount [_] 20))
+    (+ (amount 1) (amount 1.5) (amount 1/2) (bonus 1) (bonus 1.5))
+    """, 35)
+    expect_bool(mut vm, """
+    (and (instance? Long 1) (instance? Integer 1) (instance? Double 1.5)
+         (instance? Number 1/2) (not (instance? Long 1.5))
+         (not (instance? Double 1)) (not (instance? Object nil)))
+    """, true)
 }
 
 // ============================================================================

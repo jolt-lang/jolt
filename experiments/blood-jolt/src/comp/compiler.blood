@@ -141,10 +141,21 @@ priv fn get_global_hierarchy_atom(vm: jolt.vm.eval.Vm) -> Option<u32> {
     if av.is_obj() { .Some(av.as_obj_id()) } else { .None }
 }
 
+priv fn numeric_tag(tag: str) -> bool {
+    tag == "Long" || tag == "Float" || tag == "Double" || tag == "BigInt" || tag == "BigDecimal" || tag == "Ratio"
+}
+
+priv fn matches_builtin(tag: str, want: str) -> bool {
+    tag == want || (want == "Object" && tag != "nil")
+        || (tag == "Long" && want == "Integer") || (want == "Number" && numeric_tag(tag))
+}
+
 priv fn builtin_type_tag(vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> str {
     if v.is_nil() { return "nil" }
     if v.is_bool() { return "Boolean" }
-    if v.is_fixnum() || v.is_inline_double() || v.is_float32() { return "Number" }
+    if v.is_fixnum() { return "Long" }
+    if v.is_inline_double() { return "Double" }
+    if v.is_float32() { return "Float" }
     if v.is_string() { return "String" }
     if v.is_char() { return "Character" }
     if v.is_keyword() { return "Keyword" }
@@ -153,7 +164,11 @@ priv fn builtin_type_tag(vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> str {
         let u = v.as_obj_id().to_u64()
         if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
             return match vm.heap.objs[u].obj {
-                .Long64(_) | .RawDouble { .. } | .BigInt(_) | .Ratio { .. } | .BigDecimal { .. } => "Number"
+                .Long64(_) => "Long"
+                .RawDouble { .. } => "Double"
+                .BigInt(_) => "BigInt"
+                .Ratio { .. } => "Ratio"
+                .BigDecimal { .. } => "BigDecimal"
                 .Symbol { .. } => "Symbol"
                 .Vector { .. } | .SubVec { .. } => "Vector"
                 .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => "Map"
@@ -411,7 +426,7 @@ priv fn satisfies_impl(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal, targe
                     if ks == "__jolt_meta" {
                         continue
                     }
-                    if ks == tag || ks == "Object" {
+                    if matches_builtin(tag, ks) {
                         return true
                     }
                 }
@@ -521,7 +536,13 @@ priv fn proto_lookup_v2(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal, mnam
     if jolt.vm.protocol.named(vm.heap, bmap, tag) is .Some(methods) {
         if jolt.vm.protocol.named(vm.heap, methods, mname_str) is .Some(f) { return .Some(f) }
     }
-    if tag != "Object" && jolt.vm.protocol.named(vm.heap, bmap, "Object") is .Some(methods) {
+    if tag == "Long" && jolt.vm.protocol.named(vm.heap, bmap, "Integer") is .Some(methods) {
+        if jolt.vm.protocol.named(vm.heap, methods, mname_str) is .Some(f) { return .Some(f) }
+    }
+    if numeric_tag(tag) && jolt.vm.protocol.named(vm.heap, bmap, "Number") is .Some(methods) {
+        if jolt.vm.protocol.named(vm.heap, methods, mname_str) is .Some(f) { return .Some(f) }
+    }
+    if tag != "nil" && tag != "Object" && jolt.vm.protocol.named(vm.heap, bmap, "Object") is .Some(methods) {
         return jolt.vm.protocol.named(vm.heap, methods, mname_str)
     }
     .None
@@ -1548,7 +1569,7 @@ pub fn dispatch_compiler_host(
             }
             let want = jolt.vm.intern.get_str(vm.heap.intern.strings, args[1].as_string_id())
             let got = builtin_type_tag(vm, args[0])
-            .Ok(jolt.vm.value.JVal.bool_val(want == "Object" || got == want))
+            .Ok(jolt.vm.value.JVal.bool_val(matches_builtin(got, want)))
         }
         35u8 => {
             if args.is_empty() || !args[0].is_string() {
@@ -2457,7 +2478,7 @@ priv fn is_builtin_type_name(name: str) -> bool {
     match name {
         "nil" | "Object" | "java.lang.Object" | "String" | "java.lang.String"
         | "Number" | "java.lang.Number" | "Long" | "java.lang.Long"
-        | "Double" | "java.lang.Double" | "Integer" | "java.lang.Integer"
+        | "Double" | "java.lang.Double" | "Integer" | "java.lang.Integer" | "Float" | "java.lang.Float"
         | "Boolean" | "java.lang.Boolean" | "Character" | "java.lang.Character"
         | "Vector" | "Map" | "Set" | "List" | "Keyword" | "Symbol" | "Fn" => true
         _ => false
@@ -2469,8 +2490,11 @@ priv fn normalize_builtin_tag(name: str) -> str {
         "nil" => "nil"
         "Object" | "java.lang.Object" => "Object"
         "String" | "java.lang.String" => "String"
-        "Number" | "java.lang.Number" | "Long" | "java.lang.Long"
-        | "Double" | "java.lang.Double" | "Integer" | "java.lang.Integer" => "Number"
+        "Number" | "java.lang.Number" => "Number"
+        "Long" | "java.lang.Long" => "Long"
+        "Integer" | "java.lang.Integer" => "Integer"
+        "Double" | "java.lang.Double" => "Double"
+        "Float" | "java.lang.Float" => "Float"
         "Boolean" | "java.lang.Boolean" => "Boolean"
         "Character" | "java.lang.Character" => "Character"
         "Vector" => "Vector"

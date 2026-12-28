@@ -1506,6 +1506,24 @@ test "jolt_rt_core_vars_ns_print_read_regex" {
 // 10. Exceptions, hierarchies, protocols & multimethods
 // ============================================================================
 
+test "jolt_rt_core_protocol_numeric_extensions_keep_parent_methods" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (defprotocol Size (size-id [x]) (size-unit [x]))
+    (extend-protocol Size
+      Number (size-id [_] :num) (size-unit [_] :base)
+      Integer (size-id [_] :int)
+      Double (size-id [_] :double))
+    (defn probe [] (mapv (fn [x] [(size-id x) (size-unit x)]) [3 1.5 1/2]))
+    (def before (probe))
+    (extend-protocol Size java.lang.Long (size-id [_] :long))
+    [before (probe) (satisfies? Size 2) (satisfies? Size nil)]
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[[:int :base] [:double :base] [:num :base]] [[:long :base] [:double :base] [:num :base]] true false]")
+}
+
 test "jolt_rt_core_ex_hierarchy_protocols_multimethods" {
     let (vm, rt) = boot_vm()
     let data = map_of(mut vm, [(kw(mut vm, "code"), fx(404))])

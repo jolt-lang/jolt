@@ -1132,7 +1132,7 @@ priv fn target_proto_tags(vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.
         let u = target.as_obj_id().to_u64()
         if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
             match vm.heap.objs[u].obj {
-                .Long64(_) => { out.push("Long"); out.push("Number"); out.push("Comparable") }
+                .Long64(_) => { out.push("Long"); out.push("Integer"); out.push("Number"); out.push("Comparable") }
                 .RawDouble { .. } => { out.push("Double"); out.push("Number"); out.push("Comparable") }
                 .BigInt(_) => { out.push("BigInt"); out.push("Number"); out.push("Comparable") }
                 .Ratio { .. } => { out.push("Ratio"); out.push("Number"); out.push("Comparable") }
@@ -1367,7 +1367,7 @@ priv fn lookup_builtin(
     // most-specific-first resolution, including a missing method on a child.
     if target.is_nil() { return lookup_tags(vm.heap, table, name, presence_only, ["nil"]) }
     if target.is_bool() { return lookup_tags(vm.heap, table, name, presence_only, ["Boolean", "Comparable", "Object"]) }
-    if target.is_fixnum() { return lookup_tags(vm.heap, table, name, presence_only, ["Long", "Number", "Comparable", "Object"]) }
+    if target.is_fixnum() { return lookup_tags(vm.heap, table, name, presence_only, ["Long", "Integer", "Number", "Comparable", "Object"]) }
     if target.is_inline_double() { return lookup_tags(vm.heap, table, name, presence_only, ["Double", "Number", "Comparable", "Object"]) }
     if target.is_float32() { return lookup_tags(vm.heap, table, name, presence_only, ["Float", "Number", "Comparable", "Object"]) }
     if target.is_string() { return lookup_tags(vm.heap, table, name, presence_only, ["String", "CharSequence", "Comparable", "Seqable", "Object"]) }
