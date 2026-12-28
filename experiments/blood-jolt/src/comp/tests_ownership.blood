@@ -469,3 +469,53 @@ test "jolt_owned_edits_preserve_redefined_functions_and_escaped_versions" {
     assert actual == "[[0 1 2] [0 1] [10 11] 1]"
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_owned_indexed_read_modify_write" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let before = vm.heap.owned_edit_count
+    let r = eval_str_with_vm(mut vm, mut rt, """
+      (defn norm [x] (mod x 1000))
+      (defn edit [seed]
+        (loop [i 0 v seed]
+          (if (= i 64) v
+            (let [k (mod (* 3 i) 4)]
+              (recur (inc i) (assoc v k (norm (+ (nth v k) 2))))))))
+      (let [seed [1 2 3 4]] [(edit seed) seed])
+    """)
+    assert r == "[[33 34 35 36] [1 2 3 4]]"
+    assert vm.heap.owned_edit_count - before >= 63
+    // The first edit must copy the seed. Both branch orders are eligible.
+    let second = vm.heap.owned_edit_count
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [source [1 2]]
+        [(loop [i 0 v source]
+           (if (< i 8) (recur (inc i) (assoc v 1 (inc (nth v 1)))) v)) source])
+    """) == "[[1 10] [1 2]]"
+    assert vm.heap.owned_edit_count - second >= 7
+    // A rebound operation may retain every version, and a shadowed nth
+    // must never qualify as the built-in indexed read.
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [saved (atom []) orig assoc
+            result (with-redefs [assoc (fn [v k val] (swap! saved conj v) (orig v k (inc val)))]
+                     (edit [1 2 3 4]))]
+        [result (count @saved) (first @saved) (second @saved)])
+    """) == "[[49 50 51 52] 64 [1 2 3 4] [4 2 3 4]]"
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [saved (atom [])
+            result (loop [i 0 v [1]]
+                     (if (= i 3) v
+                       (let [nth (fn [v k] (swap! saved conj v) (clojure.core/nth v k))]
+                         (recur (inc i) (assoc v 0 (inc (nth v 0)))))))]
+        [result @saved])
+    """) == "[[4] [[1] [2] [3]]]"
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (loop [i 0 v [1] previous nil]
+        (if (= i 3) [v previous]
+          (recur (inc i) (assoc v 0 (inc (nth v 0))) v)))
+    """) == "[[4] [3]]"
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}

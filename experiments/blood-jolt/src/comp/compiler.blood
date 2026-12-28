@@ -3681,21 +3681,7 @@ priv fn try_compile_core_intrinsic(
                 "conj" => (jolt.vm.eval.HFN_ST_CONJ, "__st/conj-owned")
                 _ => (jolt.vm.eval.HFN_ST_DISSOC, "__st/dissoc-owned")
             }
-            let guard = alloc_reg(mut cs)
-            emit_load_const(mut cs, guard, jolt.vm.value.JVal.host_fn_id(expected))
-            emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_IDENTICAL, guard, base, guard)
-            let rebound = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, guard)
-            if argc == 3u16 {
-                emit_host_call(mut vm, mut cs, helper, base, [recv_r, recv_r + 1u16, recv_r + 2u16])
-            } else {
-                emit_host_call(mut vm, mut cs, helper, base, [recv_r, recv_r + 1u16])
-            }
-            emit_move(mut cs, dst, base)
-            let done = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0u16)
-            patch_jump(mut cs, rebound, cur_pc(cs))
-            emit_host_call(mut vm, mut cs, "__st/revoke-owned", recv_r, [recv_r])
-            emit_call(mut cs, dst, base, argc, false)
-            patch_jump(mut cs, done, cur_pc(cs))
+            emit_guarded_owned_call(mut vm, mut cs, dst, base, argc, expected, helper)
             if !recv_is_owned_var && !saved_in_chain {
                 emit_host_call(mut vm, mut cs, "__st/revoke-owned", dst, [dst])
             }
@@ -4176,6 +4162,59 @@ priv fn compile_letfn_star(
     res
 }
 
+// Capture and check the actual callee, even if evaluating the operands
+// triggered another redefinition. A replacement may retain the receiver.
+priv fn emit_guarded_owned_call(
+    mut vm: jolt.vm.eval.Vm, mut cs: CompState, dst: u16, base: u16, argc: u16, expected: u32, helper: str
+) {
+    let recv_r = base + 1u16
+    let guard = alloc_reg(mut cs)
+    emit_load_const(mut cs, guard, jolt.vm.value.JVal.host_fn_id(expected))
+    emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_IDENTICAL, guard, base, guard)
+    let rebound = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, guard)
+    if argc == 3u16 {
+        emit_host_call(mut vm, mut cs, helper, base, [recv_r, recv_r + 1u16, recv_r + 2u16])
+    } else {
+        emit_host_call(mut vm, mut cs, helper, base, [recv_r, recv_r + 1u16])
+    }
+    emit_move(mut cs, dst, base)
+    let done = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0u16)
+    patch_jump(mut cs, rebound, cur_pc(cs))
+    emit_host_call(mut vm, mut cs, "__st/revoke-owned", recv_r, [recv_r])
+    emit_call(mut cs, dst, base, argc, false)
+    patch_jump(mut cs, done, cur_pc(cs))
+}
+
+// Keep an ordinary persistent collection throughout indexed updates.
+// Continuation capture revokes edit tokens, so intervening calls can
+// suspend and resume with the old value, just as in source-proven loops.
+priv fn lower_indexed_edit(mut vm: jolt.vm.eval.Vm, mut cs: CompState, start: u32, param: u16, dst: u16, first_temp: u16) {
+    let t = cur_top(cs)
+    if cs.force_wide_jumps || cs.has_wide_jump_overflow || cs.frames[t].max_regs > 250 { return }
+    let saved = saved_regs(cs)
+    let end = cs.frames[t].code.len()
+    let .Some(plan) = jolt.comp.linear.indexed_edit(vm, cs.frames[t].code.view_of()[start.to_u64()..end], param, first_temp, dst) else { return }
+    let body: Vec<u32> = Vec.with_capacity(end - start.to_u64())
+    for pc in start.to_u64()..end { body.push(cs.frames[t].code[pc]) }
+    cs.frames[t].code.truncate(start.to_u64())
+    cs.frames[t].next_reg = cs.frames[t].max_regs
+    emit_host_call(mut vm, mut cs, "__st/revoke-owned", param, [param])
+    let header = cur_pc(cs)
+    for pc in 0..plan.branch { cs.frames[t].code.push(body[pc]) }
+    let cond = if plan.exit_first { jolt.vm.bytecode.WIDE_JUMP_IF_TRUTHY } else { jolt.vm.bytecode.WIDE_JUMP_IF_FALSY }
+    let exit = emit_jump_placeholder(mut cs, cond, jolt.vm.bytecode.dec_a(body[plan.branch]).to_u16())
+    let first = plan.branch + (if plan.exit_first { 3u64 } else { 1u64 })
+    for pc in first..plan.edit { cs.frames[t].code.push(body[pc]) }
+    let a = jolt.vm.bytecode.dec_a(body[plan.edit]).to_u16()
+    let b = jolt.vm.bytecode.dec_b(body[plan.edit]).to_u16()
+    emit_guarded_owned_call(mut vm, mut cs, a, b, 3, jolt.vm.eval.HFN_ST_ASSOC, "__st/assoc-owned")
+    for pc in plan.edit + 1..plan.back { cs.frames[t].code.push(body[pc]) }
+    emit_jump_to(mut cs, header)
+    patch_jump(mut cs, exit, cur_pc(cs))
+    emit_host_call(mut vm, mut cs, "__st/revoke-owned", dst, [param])
+    reset_regs_to(mut cs, saved)
+}
+
 // Substitute the private edit inside the cycle and freeze its result
 // before entering user code. All jumps in the exit move as a unit.
 priv fn lower_private_builder(mut vm: jolt.vm.eval.Vm, mut cs: CompState, start: u32, param: u16, guarded: bool) {
@@ -4324,6 +4363,7 @@ priv fn compile_loop_star(
         if owned_slots[oi] { has_any_owned = true; break }
     }
     let loop_pc = cur_pc(cs)
+    let first_temp = saved_regs(cs)
     let cur_depth = cs.frames[cur_top(cs)].extent_depth
     cs.frames[cur_top(cs)].recur_targets.push(RecurTarget {
         is_loop: true
@@ -4342,7 +4382,10 @@ priv fn compile_loop_star(
         emit_host_call(mut vm, mut cs, "__st/revoke-owned", dst, [dst])
     }
     if res is .Ok(_) {
-        for r in builders { lower_private_builder(mut vm, mut cs, loop_pc, r.0, r.1) }
+        for r in builders {
+            lower_private_builder(mut vm, mut cs, loop_pc, r.0, r.1)
+            lower_indexed_edit(mut vm, mut cs, loop_pc, r.0, dst, first_temp)
+        }
     }
     let rlen = cs.frames[cur_top(cs)].recur_targets.len()
     cs.frames[cur_top(cs)].recur_targets.truncate(rlen - 1)
