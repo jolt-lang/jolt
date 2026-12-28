@@ -1151,6 +1151,67 @@ priv fn build_plan_impl(proto: jolt.vm.bytecode.FnProto, sparkplug_mode: bool) -
     })
 }
 
+@derive(Copy, Eq, Show)
+pub enum SelfRecCmpOp {
+    Lt
+    Le
+    Gt
+    Ge
+    Eq
+    Ne
+}
+
+pub fn self_rec_cmp_invert(op: SelfRecCmpOp) -> SelfRecCmpOp {
+    match op {
+        .Lt => .Ge
+        .Le => .Gt
+        .Gt => .Le
+        .Ge => .Lt
+        .Eq => .Ne
+        .Ne => .Eq
+    }
+}
+
+pub fn self_rec_cmp_swap(op: SelfRecCmpOp) -> SelfRecCmpOp {
+    match op {
+        .Lt => .Gt
+        .Le => .Ge
+        .Gt => .Lt
+        .Ge => .Le
+        .Eq => .Eq
+        .Ne => .Ne
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SelfRecLeafCheck {
+    pub has_leaf: bool
+    pub lhs_param: u16
+    pub rhs_is_const: bool
+    pub rhs_param: u16
+    pub rhs_const: i64
+    pub leaf_cond: SelfRecCmpOp
+    pub ret_is_const: bool
+    pub ret_param: u16
+    pub ret_const: i64
+    pub rec_start_idx: u32
+}
+
+pub fn SelfRecLeafCheck.none() -> SelfRecLeafCheck {
+    SelfRecLeafCheck {
+        has_leaf: false
+        lhs_param: 0u16
+        rhs_is_const: false
+        rhs_param: 0u16
+        rhs_const: 0i64
+        leaf_cond: .Lt
+        ret_is_const: false
+        ret_param: 0u16
+        ret_const: 0i64
+        rec_start_idx: 0u32
+    }
+}
+
 pub struct SelfRecInfo {
     pub is_self_rec: bool
     pub param_count: u16
@@ -1158,8 +1219,13 @@ pub struct SelfRecInfo {
     pub self_var_id: u32
     pub first_return_pc: u32
     pub call_count: u32
+    pub has_tail_rec: bool
     pub live_after_call: Vec<u16>
+    pub live_in: Vec<u16>
+    pub live_out: Vec<u16>
+    pub is_jump_target: Vec<bool>
     pub move_is_self_fn: Vec<bool>
+    pub leaf_check: SelfRecLeafCheck
 }
 
 pub fn SelfRecInfo.none() -> SelfRecInfo {
@@ -1170,9 +1236,311 @@ pub fn SelfRecInfo.none() -> SelfRecInfo {
         self_var_id: jolt.vm.value.NO_ID
         first_return_pc: 0u32
         call_count: 0u32
+        has_tail_rec: false
         live_after_call: []
+        live_in: []
+        live_out: []
+        is_jump_target: []
         move_is_self_fn: []
+        leaf_check: SelfRecLeafCheck.none()
     }
+}
+
+@overflow(wrap)
+priv fn self_rec_unbox_fixnum(word: u64) -> i64 {
+    (word << 16u64).to_i64() >> 16i64
+}
+
+priv fn self_rec_check_leaf_return(
+    plan: JitPlan,
+    start_idx: u64,
+    move_is_self_fn: [bool],
+    init_const_valid: [bool],
+    init_const_val: [i64],
+    init_param_alias: [i32]
+) -> Option<(bool, u16, i64)> {
+    let n = plan.insns.len()
+    let cvalid: Vec<bool> = Vec.with_capacity(16u64)
+    let cval: Vec<i64> = Vec.with_capacity(16u64)
+    let palias: Vec<i32> = Vec.with_capacity(16u64)
+    for r in 0..16u64 {
+        cvalid.push(init_const_valid[r])
+        cval.push(init_const_val[r])
+        palias.push(init_param_alias[r])
+    }
+    let cur = start_idx
+    let steps: u64 = 0u64
+    while cur < n && steps < 4u64 {
+        steps += 1u64
+        match plan.insns[cur].op {
+            .Nop => {
+                cur += 1u64
+            }
+            .LoadFixnum { dst, boxed_word } => {
+                let d = dst.to_u64()
+                cvalid[d] = true
+                cval[d] = self_rec_unbox_fixnum(boxed_word)
+                palias[d] = -1i32
+                cur += 1u64
+            }
+            .LoadConst { dst, const_word } => {
+                if !jolt.jit.host.jval_is_fixnum(const_word) {
+                    return .None
+                }
+                let d = dst.to_u64()
+                cvalid[d] = true
+                cval[d] = self_rec_unbox_fixnum(const_word)
+                palias[d] = -1i32
+                cur += 1u64
+            }
+            .Move { dst, src } => {
+                if move_is_self_fn[cur] {
+                    return .None
+                }
+                let d = dst.to_u64()
+                let s = src.to_u64()
+                cvalid[d] = cvalid[s]
+                cval[d] = cval[s]
+                palias[d] = palias[s]
+                cur += 1u64
+            }
+            .Return { src } => {
+                let s = src.to_u64()
+                if cvalid[s] {
+                    return .Some((true, 0u16, cval[s]))
+                }
+                if palias[s] >= 0i32 {
+                    return .Some((false, palias[s].to_u16(), 0i64))
+                }
+                return .None
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn self_rec_normalize_cmp_operands(
+    lhs: u16,
+    rhs: u16,
+    op: SelfRecCmpOp,
+    cvalid: [bool],
+    cval: [i64],
+    palias: [i32]
+) -> Option<(u16, bool, u16, i64, SelfRecCmpOp)> {
+    let lu = lhs.to_u64()
+    let ru = rhs.to_u64()
+    let lp = palias[lu]
+    let rp = palias[ru]
+    if lp >= 0i32 && rp >= 0i32 {
+        return .Some((lp.to_u16(), false, rp.to_u16(), 0i64, op))
+    }
+    if lp >= 0i32 && cvalid[ru] {
+        return .Some((lp.to_u16(), true, 0u16, cval[ru], op))
+    }
+    if cvalid[lu] && rp >= 0i32 {
+        return .Some((rp.to_u16(), true, 0u16, cval[lu], self_rec_cmp_swap(op)))
+    }
+    .None
+}
+
+priv fn detect_self_rec_leaf_check(
+    plan: JitPlan,
+    eidx: u64,
+    param_u: u64,
+    live_in: [u16],
+    move_is_self_fn: [bool]
+) -> SelfRecLeafCheck {
+    let n = plan.insns.len()
+    let cvalid: Vec<bool> = Vec.with_capacity(16u64)
+    let cval: Vec<i64> = Vec.with_capacity(16u64)
+    let palias: Vec<i32> = Vec.with_capacity(16u64)
+    for r in 0..16u64 {
+        cvalid.push(false)
+        cval.push(0i64)
+        palias.push(if r < param_u { r.to_i32() } else { -1i32 })
+    }
+
+    let i = eidx
+    let prep_steps: u64 = 0u64
+    let found_branch = false
+    let lhs_param: u16 = 0u16
+    let rhs_is_const = false
+    let rhs_param: u16 = 0u16
+    let rhs_const: i64 = 0i64
+    let taken_cond: SelfRecCmpOp = .Lt
+    let fall_cond: SelfRecCmpOp = .Ge
+    let taken_idx: u64 = 0u64
+    let fall_idx: u64 = 0u64
+
+    while i < n && prep_steps < 6u64 {
+        prep_steps += 1u64
+        match plan.insns[i].op {
+            .Nop => {
+                i += 1u64
+            }
+            .LoadFixnum { dst, boxed_word } => {
+                let d = dst.to_u64()
+                if d < param_u { return SelfRecLeafCheck.none() }
+                cvalid[d] = true
+                cval[d] = self_rec_unbox_fixnum(boxed_word)
+                palias[d] = -1i32
+                i += 1u64
+            }
+            .LoadConst { dst, const_word } => {
+                let d = dst.to_u64()
+                if d < param_u || !jolt.jit.host.jval_is_fixnum(const_word) {
+                    return SelfRecLeafCheck.none()
+                }
+                cvalid[d] = true
+                cval[d] = self_rec_unbox_fixnum(const_word)
+                palias[d] = -1i32
+                i += 1u64
+            }
+            .Move { dst, src } => {
+                let d = dst.to_u64()
+                if d < param_u || move_is_self_fn[i] {
+                    return SelfRecLeafCheck.none()
+                }
+                let s = src.to_u64()
+                cvalid[d] = cvalid[s]
+                cval[d] = cval[s]
+                palias[d] = palias[s]
+                i += 1u64
+            }
+            .Lt { dst, lhs, rhs } | .Le { dst, lhs, rhs } | .Gt { dst, lhs, rhs } | .Ge { dst, lhs, rhs }
+            | .Eq { dst, lhs, rhs } | .NumEq { dst, lhs, rhs } | .Identical { dst, lhs, rhs } => {
+                if dst.to_u64() < param_u || i + 1u64 >= n {
+                    return SelfRecLeafCheck.none()
+                }
+                let base_op: SelfRecCmpOp = match plan.insns[i].op {
+                    .Lt { .. } => .Lt
+                    .Le { .. } => .Le
+                    .Gt { .. } => .Gt
+                    .Ge { .. } => .Ge
+                    _ => .Eq
+                }
+                let .Some((lp, rc, rp, rv, norm_op)) = self_rec_normalize_cmp_operands(lhs, rhs, base_op, cvalid, cval, palias) else {
+                    return SelfRecLeafCheck.none()
+                }
+                match plan.insns[i + 1u64].op {
+                    .JumpIfFalsy { cond, target_pc, is_backedge } => {
+                        if cond != dst || is_backedge || i + 2u64 >= n {
+                            return SelfRecLeafCheck.none()
+                        }
+                        let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                        lhs_param = lp
+                        rhs_is_const = rc
+                        rhs_param = rp
+                        rhs_const = rv
+                        taken_cond = self_rec_cmp_invert(norm_op)
+                        fall_cond = norm_op
+                        taken_idx = tidx
+                        fall_idx = i + 2u64
+                        found_branch = true
+                    }
+                    .JumpIfTruthy { cond, target_pc, is_backedge } => {
+                        if cond != dst || is_backedge || i + 2u64 >= n {
+                            return SelfRecLeafCheck.none()
+                        }
+                        let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                        lhs_param = lp
+                        rhs_is_const = rc
+                        rhs_param = rp
+                        rhs_const = rv
+                        taken_cond = norm_op
+                        fall_cond = self_rec_cmp_invert(norm_op)
+                        taken_idx = tidx
+                        fall_idx = i + 2u64
+                        found_branch = true
+                    }
+                    _ => return SelfRecLeafCheck.none()
+                }
+                break
+            }
+            .JumpIfLt { lhs, rhs, target_pc, is_backedge } => {
+                if is_backedge || i + 1u64 >= n { return SelfRecLeafCheck.none() }
+                let .Some((lp, rc, rp, rv, norm_op)) = self_rec_normalize_cmp_operands(lhs, rhs, .Lt, cvalid, cval, palias) else {
+                    return SelfRecLeafCheck.none()
+                }
+                let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                lhs_param = lp
+                rhs_is_const = rc
+                rhs_param = rp
+                rhs_const = rv
+                taken_cond = norm_op
+                fall_cond = self_rec_cmp_invert(norm_op)
+                taken_idx = tidx
+                fall_idx = i + 1u64
+                found_branch = true
+                break
+            }
+            .JumpIfEq { lhs, rhs, target_pc, is_backedge } => {
+                if is_backedge || i + 1u64 >= n { return SelfRecLeafCheck.none() }
+                let .Some((lp, rc, rp, rv, norm_op)) = self_rec_normalize_cmp_operands(lhs, rhs, .Eq, cvalid, cval, palias) else {
+                    return SelfRecLeafCheck.none()
+                }
+                let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                lhs_param = lp
+                rhs_is_const = rc
+                rhs_param = rp
+                rhs_const = rv
+                taken_cond = norm_op
+                fall_cond = self_rec_cmp_invert(norm_op)
+                taken_idx = tidx
+                fall_idx = i + 1u64
+                found_branch = true
+                break
+            }
+            _ => return SelfRecLeafCheck.none()
+        }
+    }
+
+    if !found_branch || taken_idx == eidx || fall_idx == eidx || taken_idx >= n || fall_idx >= n {
+        return SelfRecLeafCheck.none()
+    }
+
+    let param_mask: u16 = ((1u64 << param_u) - 1u64).to_u16()
+    let non_param_mask: u16 = 0xFFFFu16 ^ param_mask
+
+    let fall_leaf = self_rec_check_leaf_return(plan, fall_idx, move_is_self_fn, cvalid, cval, palias)
+    let taken_leaf = self_rec_check_leaf_return(plan, taken_idx, move_is_self_fn, cvalid, cval, palias)
+
+    if fall_leaf is .Some((ret_is_const, ret_param, ret_const))
+        && taken_leaf.is_none()
+        && (live_in[taken_idx] & non_param_mask) == 0u16
+    {
+        return SelfRecLeafCheck {
+            has_leaf: true
+            lhs_param
+            rhs_is_const
+            rhs_param
+            rhs_const
+            leaf_cond: fall_cond
+            ret_is_const
+            ret_param
+            ret_const
+            rec_start_idx: taken_idx.to_u32()
+        }
+    }
+    if taken_leaf is .Some((ret_is_const, ret_param, ret_const))
+        && fall_leaf.is_none()
+        && (live_in[fall_idx] & non_param_mask) == 0u16
+    {
+        return SelfRecLeafCheck {
+            has_leaf: true
+            lhs_param
+            rhs_is_const
+            rhs_param
+            rhs_const
+            leaf_cond: taken_cond
+            ret_is_const
+            ret_param
+            ret_const
+            rec_start_idx: fall_idx.to_u32()
+        }
+    }
+    SelfRecLeafCheck.none()
 }
 
 priv fn self_rec_join_state(
@@ -1398,14 +1766,18 @@ pub fn analyze_self_rec_fixnum(
         return SelfRecInfo.none()
     }
 
-    // Final verification pass on stabilized states + record call_count, first_return_pc, move_is_self_fn.
+    // Final verification pass on stabilized states + record call_count, first_return_pc, move_is_self_fn, is_jump_target, has_tail_rec.
     let call_count: u32 = 0u32
     let has_return = false
+    let has_tail_rec = false
     let first_return_pc: u32 = 0u32
     let move_is_self_fn: Vec<bool> = Vec.with_capacity(n)
+    let is_jump_target: Vec<bool> = Vec.with_capacity(n)
     for _ in 0..n {
         move_is_self_fn.push(false)
+        is_jump_target.push(false)
     }
+    is_jump_target[eidx] = true
     for i in 0..n {
         if !reachable[i] {
             continue
@@ -1420,17 +1792,29 @@ pub fn analyze_self_rec_fixnum(
             .Add { lhs, rhs, .. } | .Sub { lhs, rhs, .. } | .Mul { lhs, rhs, .. }
             | .UncheckedAdd { lhs, rhs, .. } | .UncheckedSub { lhs, rhs, .. } | .UncheckedMul { lhs, rhs, .. }
             | .Lt { lhs, rhs, .. } | .Le { lhs, rhs, .. } | .Gt { lhs, rhs, .. } | .Ge { lhs, rhs, .. }
-            | .Eq { lhs, rhs, .. } | .NumEq { lhs, rhs, .. } | .Identical { lhs, rhs, .. }
-            | .JumpIfLt { lhs, rhs, .. } | .JumpIfEq { lhs, rhs, .. } => {
+            | .Eq { lhs, rhs, .. } | .NumEq { lhs, rhs, .. } | .Identical { lhs, rhs, .. } => {
                 if states[off + lhs.to_u64()] != 1u8 || states[off + rhs.to_u64()] != 1u8 {
                     return SelfRecInfo.none()
                 }
             }
+            .JumpIfLt { lhs, rhs, target_pc, .. } | .JumpIfEq { lhs, rhs, target_pc, .. } => {
+                if states[off + lhs.to_u64()] != 1u8 || states[off + rhs.to_u64()] != 1u8 {
+                    return SelfRecInfo.none()
+                }
+                let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                is_jump_target[tidx] = true
+            }
             .Inc { src, .. } | .Dec { src, .. } | .Neg { src, .. } => {
                 if states[off + src.to_u64()] != 1u8 { return SelfRecInfo.none() }
             }
-            .JumpIfFalsy { cond, .. } | .JumpIfTruthy { cond, .. } => {
+            .Jump { target_pc, .. } => {
+                let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                is_jump_target[tidx] = true
+            }
+            .JumpIfFalsy { cond, target_pc, .. } | .JumpIfTruthy { cond, target_pc, .. } => {
                 if states[off + cond.to_u64()] != 2u8 { return SelfRecInfo.none() }
+                let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                is_jump_target[tidx] = true
             }
             .Call { fn_reg, .. } => {
                 if states[off + fn_reg.to_u64()] != 3u8 { return SelfRecInfo.none() }
@@ -1444,11 +1828,13 @@ pub fn analyze_self_rec_fixnum(
                 for k in 0..param_u {
                     if states[off + fn_reg.to_u64() + 1u64 + k] != 1u8 { return SelfRecInfo.none() }
                 }
+                has_tail_rec = true
             }
             .Recur { src_base, .. } => {
                 for k in 0..param_u {
                     if states[off + src_base.to_u64() + k] != 1u8 { return SelfRecInfo.none() }
                 }
+                has_tail_rec = true
             }
             .Return { src } => {
                 if states[off + src.to_u64()] != 1u8 { return SelfRecInfo.none() }
@@ -1569,6 +1955,8 @@ pub fn analyze_self_rec_fixnum(
         live_after_call.push(mask)
     }
 
+    let leaf_check = detect_self_rec_leaf_check(plan, eidx, param_u, live_in, move_is_self_fn)
+
     SelfRecInfo {
         is_self_rec: true
         param_count: ar.param_count
@@ -1576,9 +1964,126 @@ pub fn analyze_self_rec_fixnum(
         self_var_id
         first_return_pc
         call_count
+        has_tail_rec
         live_after_call: move live_after_call
+        live_in: move live_in
+        live_out: move live_out
+        is_jump_target: move is_jump_target
         move_is_self_fn: move move_is_self_fn
+        leaf_check
     }
+}
+
+/// Check whether a basic-block-local `LoadFixnum`/`LoadConst` writing `val` into `dst`
+/// at instruction `start_i` can skip materializing into `dst` because every use before
+/// `dst` is overwritten or dead is folded directly into an immediate operand within the
+/// same basic block.
+pub fn self_rec_can_skip_const_mat(
+    plan: JitPlan,
+    sr: SelfRecInfo,
+    start_i: u64,
+    dst: u16,
+    val: i64,
+    is_arm64: bool
+) -> bool {
+    let arith_ok = if is_arm64 {
+        val >= -4095i64 && val <= 4095i64
+    } else {
+        val >= -2_147_483_648i64 && val <= 2_147_483_647i64
+    }
+    let cmp_ok = if is_arm64 {
+        val >= 0i64 && val <= 4095i64
+    } else {
+        val >= -2_147_483_648i64 && val <= 2_147_483_647i64
+    }
+    if !arith_ok && !cmp_ok {
+        return false
+    }
+    let bit: u16 = 1u16 << dst
+    if (sr.live_out[start_i] & bit) == 0u16 {
+        return true
+    }
+    let n = plan.insns.len()
+    let j = start_i + 1u64
+    while j < n {
+        if sr.is_jump_target[j] {
+            return (sr.live_in[j] & bit) == 0u16
+        }
+        match plan.insns[j].op {
+            .Nop => ()
+            .GetVarRaw { dst: d2, .. } | .GetVarIcRaw { dst: d2, .. }
+            | .LoadFixnum { dst: d2, .. } | .LoadConst { dst: d2, .. }
+            | .LoadTrue { dst: d2 } | .LoadFalse { dst: d2 } => {
+                if d2 == dst { return true }
+            }
+            .Move { dst: d2, src } => {
+                if !sr.move_is_self_fn[j] && src == dst { return false }
+                if d2 == dst { return true }
+            }
+            .Add { dst: d2, lhs, rhs } | .UncheckedAdd { dst: d2, lhs, rhs } => {
+                if (lhs == dst || rhs == dst) && !arith_ok { return false }
+                if d2 == dst { return true }
+            }
+            .Sub { dst: d2, lhs, rhs } | .UncheckedSub { dst: d2, lhs, rhs } => {
+                if lhs == dst { return false }
+                if rhs == dst && !arith_ok { return false }
+                if d2 == dst { return true }
+            }
+            .Mul { dst: d2, lhs, rhs } | .UncheckedMul { dst: d2, lhs, rhs } => {
+                if lhs == dst || rhs == dst { return false }
+                if d2 == dst { return true }
+            }
+            .Inc { dst: d2, src } | .Dec { dst: d2, src } | .Neg { dst: d2, src } => {
+                if src == dst { return false }
+                if d2 == dst { return true }
+            }
+            .Lt { dst: d2, lhs, rhs } | .Le { dst: d2, lhs, rhs } | .Gt { dst: d2, lhs, rhs }
+            | .Ge { dst: d2, lhs, rhs } | .Eq { dst: d2, lhs, rhs } | .NumEq { dst: d2, lhs, rhs }
+            | .Identical { dst: d2, lhs, rhs } => {
+                if (lhs == dst || rhs == dst) && !cmp_ok { return false }
+                if d2 == dst { return true }
+            }
+            .JumpIfLt { lhs, rhs, .. } | .JumpIfEq { lhs, rhs, .. } => {
+                if (lhs == dst || rhs == dst) && !cmp_ok { return false }
+                return (sr.live_out[j] & bit) == 0u16
+            }
+            .JumpIfFalsy { cond, .. } | .JumpIfTruthy { cond, .. } => {
+                if cond == dst { return false }
+                return (sr.live_out[j] & bit) == 0u16
+            }
+            .Jump { .. } => {
+                return (sr.live_out[j] & bit) == 0u16
+            }
+            .Call { ret_reg, fn_reg, argc } => {
+                for k in 0..argc.to_u64() {
+                    if (fn_reg.to_u64() + 1u64 + k).to_u16() == dst { return false }
+                }
+                if ret_reg == dst { return true }
+                return (sr.live_out[j] & bit) == 0u16
+            }
+            .TailCall { fn_reg, argc } => {
+                for k in 0..argc.to_u64() {
+                    if (fn_reg.to_u64() + 1u64 + k).to_u16() == dst { return false }
+                }
+                return true
+            }
+            .Recur { src_base, argc, .. } => {
+                for k in 0..argc.to_u64() {
+                    if (src_base.to_u64() + k).to_u16() == dst { return false }
+                }
+                return true
+            }
+            .Return { src } => {
+                return src != dst
+            }
+            _ => return false
+        }
+        if (sr.live_out[j] & bit) == 0u16 {
+            return true
+        }
+        j += 1u64
+    }
+    true
 }
 
 pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {

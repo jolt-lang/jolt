@@ -886,3 +886,549 @@ test "jolt_jit_asm_live_fp_ops" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 10. Wave 4B: Tier 2 self-rec peepholes & call/tail-call stub tightening
+// ---------------------------------------------------------------------------
+
+priv fn make_asm_test_proto(
+    name: str,
+    param_count: u16,
+    max_regs: u16,
+    code: Vec<u32>,
+    consts: Vec<jolt.vm.value.JVal>
+) -> jolt.vm.bytecode.FnProto {
+    jolt.vm.bytecode.FnProto {
+        id: 0u32
+        name: name.clone()
+        ns_name: "jolt.jit.tests_asm"
+        arities: [jolt.vm.bytecode.FnArity {
+            param_count
+            is_variadic: false
+            entry_pc: 0u32
+            max_regs
+        }]
+        max_regs
+        code: code.clone()
+        consts: consts.clone()
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 5u64
+        backedge_count: 0u64
+        jit_entry: 0u64
+        jit_disabled: false
+    }
+}
+
+@overflow(wrap)
+priv fn find_arm64_bl_target(code: [u8], start_off: u64, limit_off: u64) -> Option<u64> {
+    let off = start_off
+    while off + 4u64 <= limit_off && off + 4u64 <= code.len() {
+        let w = read_u32le(code, off)
+        if (w & 0xFC00_0000u32) == 0x9400_0000u32 {
+            let imm26 = w & 0x03FF_FFFFu32
+            let simm = ((imm26 << 6u32).to_i32() >> 6i32).to_i64()
+            return .Some((off.to_i64() + simm * 4i64).to_u64())
+        }
+        off += 4u64
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn find_x64_call_target(code: [u8], start_off: u64, limit_off: u64) -> Option<u64> {
+    // Tier 2 x64 entry loads R8 = 513 (`49 B8 01 02 00 00 00 00 00 00`) immediately before `E8 rel32`.
+    let off = start_off
+    while off + 15u64 <= limit_off && off + 15u64 <= code.len() {
+        if code[off] == 0x49u8
+            && code[off + 1u64] == 0xB8u8
+            && code[off + 2u64] == 0x01u8
+            && code[off + 3u64] == 0x02u8
+            && code[off + 10u64] == 0xE8u8
+        {
+            let call_off = off + 10u64
+            let rel = read_i32le(code, call_off + 1u64).to_i64()
+            return .Some((call_off.to_i64() + 5i64 + rel).to_u64())
+        }
+        off += 1u64
+    }
+    .None
+}
+
+priv fn bytes_contain_seq(haystack: [u8], start: u64, end: u64, needle: [u8]) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 || end < start || end > haystack.len() || end - start < nlen {
+        return false
+    }
+    let pos = start
+    while pos + nlen <= end {
+        let matched = for k in 0..nlen {
+            if haystack[pos + k] != needle[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+        pos += 1u64
+    }
+    false
+}
+
+test "jolt_jit_asm_wave4b_tier2_leaf_first_codegen" {
+    // 1. fib(n): if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))
+    let fib_vid: u32 = 7u32
+    let fib_ics: Vec<jolt.vm.bytecode.GetVarIC> = [
+        jolt.vm.bytecode.GetVarIC { var_id: fib_vid, root_version: 0u64, cached_val: jolt.vm.value.JVal.nil() }
+        jolt.vm.bytecode.GetVarIC { var_id: fib_vid, root_version: 0u64, cached_val: jolt.vm.value.JVal.nil() }
+    ]
+    let fib_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 2u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 2u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SUB, 3u8, 0u8, 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 3u8, 1u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 4u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SUB, 4u8, 0u8, 4u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 2u8, 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ]
+    let .Ok(fib_plan) = jolt.jit.plan.build_sparkplug_plan(make_asm_test_proto("w4b_fib", 1u16, 6u16, fib_code, [])) else {
+        assert false
+        return
+    }
+    let fib_sr = jolt.jit.plan.analyze_self_rec_fixnum(fib_plan, fib_ics)
+    assert fib_sr.is_self_rec
+    assert fib_sr.leaf_check.has_leaf
+    assert fib_sr.leaf_check.lhs_param == 0u16
+    assert fib_sr.leaf_check.rhs_is_const && fib_sr.leaf_check.rhs_const == 2i64
+    assert fib_sr.leaf_check.leaf_cond is .Lt
+    assert !fib_sr.leaf_check.ret_is_const && fib_sr.leaf_check.ret_param == 0u16
+    assert fib_sr.leaf_check.rec_start_idx == 4u32
+
+    let .Ok(fa) = jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(fib_plan, fib_ics, 16u64, jolt.vm.value.NO_ID, 0u32) else {
+        assert false
+        return
+    }
+    let .Ok(fx) = jolt.jit.compiler_x64.compile_sparkplug_x64_full(fib_plan, fib_ics, 16u64, jolt.vm.value.NO_ID, 0u32) else {
+        assert false
+        return
+    }
+
+    // ARM64 fib fast_body: `cmp x0, #2; b.ge rec; ret` — ZERO stack frame allocation before RET!
+    let fa_t2 = fa.fresh_arity_entries[0].3.to_u64()
+    let .Some(fa_body) = find_arm64_bl_target(fa.code, fa_t2, fa.code.len()) else {
+        assert false
+        return
+    }
+    assert read_u32le(fa.code, fa_body) == 0xF100_081Fu32
+    assert (read_u32le(fa.code, fa_body + 4u64) & 0xFF00_001Fu32) == 0x5400_000Au32
+    assert read_u32le(fa.code, fa_body + 8u64) == 0xD65F_03C0u32
+
+    // x86-64 fib fast_body: `cmp rdi, 2; jge rec; mov rax, rdi; ret` — ZERO `sub rsp` before RET!
+    let fx_t2 = fx.fresh_arity_entries[0].3.to_u64()
+    let .Some(fx_body) = find_x64_call_target(fx.code, fx_t2, fx.code.len()) else {
+        assert false
+        return
+    }
+    assert fx.code[fx_body] == 0x48u8 && fx.code[fx_body + 1u64] == 0x83u8
+        && fx.code[fx_body + 2u64] == 0xFFu8 && fx.code[fx_body + 3u64] == 0x02u8
+    assert fx.code[fx_body + 4u64] == 0x0Fu8 && fx.code[fx_body + 5u64] == 0x8Du8
+    assert fx.code[fx_body + 10u64] == 0x48u8 && fx.code[fx_body + 11u64] == 0x89u8
+        && fx.code[fx_body + 12u64] == 0xF8u8
+    assert fx.code[fx_body + 13u64] == 0xC3u8
+
+    // 2. tak(x, y, z): if (< y x) (tak (tak (dec x) y z) (tak (dec y) z x) (tak (dec z) x y)) z
+    let tak_vid: u32 = 8u32
+    let tak_ics: Vec<jolt.vm.bytecode.GetVarIC> = [
+        jolt.vm.bytecode.GetVarIC { var_id: tak_vid, root_version: 0u64, cached_val: jolt.vm.value.JVal.nil() }
+        jolt.vm.bytecode.GetVarIC { var_id: tak_vid, root_version: 0u64, cached_val: jolt.vm.value.JVal.nil() }
+        jolt.vm.bytecode.GetVarIC { var_id: tak_vid, root_version: 0u64, cached_val: jolt.vm.value.JVal.nil() }
+        jolt.vm.bytecode.GetVarIC { var_id: tak_vid, root_version: 0u64, cached_val: jolt.vm.value.JVal.nil() }
+    ]
+    let tak_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 3u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8, 17i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 3u8, 0u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 4u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 5u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 4u8, 4u8, 3u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 5u8, 2u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 6u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 5u8, 5u8, 3u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 6u8, 3u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 7u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 6u8, 6u8, 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ]
+    let .Ok(tak_plan) = jolt.jit.plan.build_sparkplug_plan(make_asm_test_proto("w4b_tak", 3u16, 11u16, tak_code, [])) else {
+        assert false
+        return
+    }
+    let tak_sr = jolt.jit.plan.analyze_self_rec_fixnum(tak_plan, tak_ics)
+    assert tak_sr.is_self_rec && tak_sr.has_tail_rec
+    assert tak_sr.leaf_check.has_leaf
+    assert tak_sr.leaf_check.lhs_param == 1u16 && !tak_sr.leaf_check.rhs_is_const && tak_sr.leaf_check.rhs_param == 0u16
+    assert tak_sr.leaf_check.leaf_cond is .Ge
+    assert !tak_sr.leaf_check.ret_is_const && tak_sr.leaf_check.ret_param == 2u16
+    assert tak_sr.leaf_check.rec_start_idx == 2u32
+
+    let .Ok(ta) = jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(tak_plan, tak_ics, 16u64, jolt.vm.value.NO_ID, 0u32) else {
+        assert false
+        return
+    }
+    let .Ok(tx) = jolt.jit.compiler_x64.compile_sparkplug_x64_full(tak_plan, tak_ics, 16u64, jolt.vm.value.NO_ID, 0u32) else {
+        assert false
+        return
+    }
+
+    // ARM64 tak fast_body: `cmp x1, x0; b.lt rec; mov x0, x2; ret` + STP/LDP pair saves/restores!
+    let ta_t2 = ta.fresh_arity_entries[0].3.to_u64()
+    let .Some(ta_body) = find_arm64_bl_target(ta.code, ta_t2, ta.code.len()) else {
+        assert false
+        return
+    }
+    assert read_u32le(ta.code, ta_body) == 0xEB00_003Fu32
+    assert (read_u32le(ta.code, ta_body + 4u64) & 0xFF00_001Fu32) == 0x5400_000Bu32
+    assert read_u32le(ta.code, ta_body + 8u64) == 0xAA02_03E0u32
+    assert read_u32le(ta.code, ta_body + 12u64) == 0xD65F_03C0u32
+    let saw_stp_x0_x1 = false
+    let saw_ldp_x0_x1 = false
+    let scan = ta_body
+    while scan + 4u64 <= ta.code.len() {
+        let w = read_u32le(ta.code, scan)
+        if w == 0xA900_87E0u32 { saw_stp_x0_x1 = true }
+        if w == 0xA940_87E0u32 { saw_ldp_x0_x1 = true }
+        scan += 4u64
+    }
+    assert saw_stp_x0_x1 && saw_ldp_x0_x1
+
+    // x86-64 tak fast_body: `cmp rsi, rdi; jl rec; mov rax, rdx; ret` — ZERO `sub rsp` before RET!
+    let tx_t2 = tx.fresh_arity_entries[0].3.to_u64()
+    let .Some(tx_body) = find_x64_call_target(tx.code, tx_t2, tx.code.len()) else {
+        assert false
+        return
+    }
+    assert tx.code[tx_body] == 0x48u8 && tx.code[tx_body + 1u64] == 0x39u8 && tx.code[tx_body + 2u64] == 0xFEu8
+    assert tx.code[tx_body + 3u64] == 0x0Fu8 && tx.code[tx_body + 4u64] == 0x8Cu8
+    assert tx.code[tx_body + 9u64] == 0x48u8 && tx.code[tx_body + 10u64] == 0x89u8 && tx.code[tx_body + 11u64] == 0xD0u8
+    assert tx.code[tx_body + 12u64] == 0xC3u8
+}
+
+test "jolt_jit_asm_wave4b_tier2_fused_cmp_and_imm_folding" {
+    // Self-recursive function with an interior `Lt` + `JumpIfFalsy` (dead cond) and constant folding
+    // into `Cmp` (#10), `Sub` (#1, #2), and `Add` (#7).
+    let vid: u32 = 9u32
+    let ics: Vec<jolt.vm.bytecode.GetVarIC> = [
+        jolt.vm.bytecode.GetVarIC { var_id: vid, root_version: 0u64, cached_val: jolt.vm.value.JVal.nil() }
+        jolt.vm.bytecode.GetVarIC { var_id: vid, root_version: 0u64, cached_val: jolt.vm.value.JVal.nil() }
+        jolt.vm.bytecode.GetVarIC { var_id: vid, root_version: 0u64, cached_val: jolt.vm.value.JVal.nil() }
+    ]
+    let code: Vec<u32> = [
+        // Entry base case: if (< n 2) return n
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 2i16),    // pc 0
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 2u8, 0u8, 1u8),          // pc 1
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8, 1i16),  // pc 2 -> pc 4
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),      // pc 3
+        // Interior fused cmp+branch: if (< n 10) return (+ 7 (f (- n 1)))
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 10i16),   // pc 4 (skipped!)
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 2u8, 0u8, 1u8),          // pc 5 (fused!)
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8, 6i16),  // pc 6 -> pc 13
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 2u8, 0u16),      // pc 7
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 1i16),    // pc 8 (skipped!)
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SUB, 3u8, 0u8, 3u8),         // pc 9 (sub #1!)
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8),        // pc 10
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 4u8, 7i16),    // pc 11 (skipped!)
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 2u8, 4u8),         // pc 12 (add #7!)
+        // Wait: pc 12 falls through if we don't return; put return at pc 13 and adjust jump!
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8),      // pc 13
+        // Else branch (pc 14): (+ (f (- n 1)) (f (- n 2)))
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 2u8, 1u16),      // pc 14
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 1i16),    // pc 15
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SUB, 3u8, 0u8, 3u8),         // pc 16
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8),        // pc 17
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 3u8, 2u16),      // pc 18
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 4u8, 2i16),    // pc 19
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SUB, 4u8, 0u8, 4u8),         // pc 20
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8),        // pc 21
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 2u8, 3u8),         // pc 22
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)       // pc 23
+    ]
+    // Fix pc 6 JumpIfFalsy target to pc 14: 14 - 7 = 7
+    code[6] = jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8, 7i16)
+
+    let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(make_asm_test_proto("w4b_peep", 1u16, 6u16, code, [])) else {
+        assert false
+        return
+    }
+    let sr = jolt.jit.plan.analyze_self_rec_fixnum(plan, ics)
+    assert sr.is_self_rec && sr.leaf_check.has_leaf
+
+    let .Ok(ca) = jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(plan, ics, 16u64, jolt.vm.value.NO_ID, 0u32) else {
+        assert false
+        return
+    }
+    let .Ok(cx) = jolt.jit.compiler_x64.compile_sparkplug_x64_full(plan, ics, 16u64, jolt.vm.value.NO_ID, 0u32) else {
+        assert false
+        return
+    }
+
+    // ARM64 checks: zero `csel` in Tier 2 body, folded `cmp x0, #10`, `sub x3, x0, #1`, `sub x4, x0, #2`, `add x2, x2, #7`,
+    // and NO materialized `movz x1, #10` / `movz x4, #7`!
+    let ca_t2 = ca.fresh_arity_entries[0].3.to_u64()
+    let ca_t2_end = ca.resume_entries[0].1.to_u64()
+    let .Some(ca_body) = find_arm64_bl_target(ca.code, ca_t2, ca_t2_end) else {
+        assert false
+        return
+    }
+    assert ca_body < ca_t2_end
+    let saw_csel = false
+    let saw_cmp_10 = false
+    let saw_sub_1 = false
+    let saw_sub_2 = false
+    let saw_add_7 = false
+    let saw_movz_10 = false
+    let saw_movz_7 = false
+    let off = ca_body
+    while off + 4u64 <= ca_t2_end {
+        let w = read_u32le(ca.code, off)
+        if (w & 0xFFE0_0C00u32) == 0x9A80_0000u32 { saw_csel = true }
+        if w == 0xF100_281Fu32 { saw_cmp_10 = true }
+        if w == 0xD100_0403u32 { saw_sub_1 = true }
+        if w == 0xD100_0804u32 { saw_sub_2 = true }
+        if w == 0x9100_1C42u32 { saw_add_7 = true }
+        if (w & 0xFFFF_FFE0u32) == 0xD280_0140u32 { saw_movz_10 = true }
+        if (w & 0xFFFF_FFE0u32) == 0xD280_00E0u32 { saw_movz_7 = true }
+        off += 4u64
+    }
+    assert !saw_csel
+    assert saw_cmp_10 && saw_sub_1 && saw_sub_2 && saw_add_7
+    assert !saw_movz_10 && !saw_movz_7
+
+    // x86-64 checks: zero `cmov` in Tier 2 body, folded `cmp rax, 10`, `sub rax, 1`, `sub rax, 2`, `add rax, 7`!
+    let cx_t2 = cx.fresh_arity_entries[0].3.to_u64()
+    let cx_t2_end = cx.resume_entries[0].1.to_u64()
+    let .Some(cx_body) = find_x64_call_target(cx.code, cx_t2, cx_t2_end) else {
+        assert false
+        return
+    }
+    assert cx_body < cx_t2_end
+    let cmp10: Vec<u8> = [0x48u8, 0x83u8, 0xF8u8, 0x0Au8]
+    let sub1: Vec<u8> = [0x48u8, 0x83u8, 0xE8u8, 0x01u8]
+    let sub2: Vec<u8> = [0x48u8, 0x83u8, 0xE8u8, 0x02u8]
+    let add7: Vec<u8> = [0x48u8, 0x83u8, 0xC0u8, 0x07u8]
+    let cmovl: Vec<u8> = [0x0Fu8, 0x4Cu8]
+    assert bytes_contain_seq(cx.code, cx_body, cx_t2_end, cmp10)
+    assert bytes_contain_seq(cx.code, cx_body, cx_t2_end, sub1)
+    assert bytes_contain_seq(cx.code, cx_body, cx_t2_end, sub2)
+    assert bytes_contain_seq(cx.code, cx_body, cx_t2_end, add7)
+    assert !bytes_contain_seq(cx.code, cx_body, cx_t2_end, cmovl)
+}
+
+test "jolt_jit_asm_wave4b_call_and_tail_call_stubs_and_overlap" {
+    // 1. ARM64 call stub: streamlined CTX_OBJ_FAST_LEN loads (<= 2 total) + unrolled 2-arg LDP/STP!
+    let cs = jolt.jit.arm64_asm.AsmBuf.new()
+    jolt.jit.compiler_arm64.emit_sparkplug_call_stub(mut cs)
+    let .Ok(cs_code) = cs.try_finish() else { assert false; return }
+    let obj_fast_len_ldr_pat = 0xF940_0000u32
+        | (jolt.jit.host.CTX_OBJ_FAST_LEN.to_u32() << 10u32)
+        | (jolt.jit.arm64_asm.REG_CTX.to_u32() << 5u32)
+    let obj_fast_len_loads: u64 = 0u64
+    let saw_call_ldp = false
+    let saw_call_stp = false
+    let off: u64 = 0u64
+    while off + 4u64 <= cs_code.len() {
+        let w = read_u32le(cs_code, off)
+        if (w & 0xFFFF_FFE0u32) == obj_fast_len_ldr_pat {
+            obj_fast_len_loads += 1u64
+        }
+        if w == 0xA940_01F1u32 { saw_call_ldp = true }
+        if w == 0xA900_0151u32 { saw_call_stp = true }
+        off += 4u64
+    }
+    // 1 load for callee closure check + 1 reused load for entire SP_PT_FLAG_PROTO_WRAPPER bypass!
+    assert obj_fast_len_loads == 2u64
+    assert saw_call_ldp && saw_call_stp
+
+    // 2. ARM64 tail-call stub: overlap-safe 2-arg `ldp x17, x0, [x15, #0]` immediately before `stp x17, x0, [x20, #0]`!
+    let ts = jolt.jit.arm64_asm.AsmBuf.new()
+    jolt.jit.compiler_arm64.emit_sparkplug_tail_call_stub(mut ts)
+    let .Ok(ts_code) = ts.try_finish() else { assert false; return }
+    let saw_tail_ldp_stp_pair = false
+    let toff: u64 = 0u64
+    while toff + 8u64 <= ts_code.len() {
+        if read_u32le(ts_code, toff) == 0xA940_01F1u32 && read_u32le(ts_code, toff + 4u64) == 0xA900_0291u32 {
+            saw_tail_ldp_stp_pair = true
+            break
+        }
+        toff += 4u64
+    }
+    assert saw_tail_ldp_stp_pair
+
+    // 3. x86-64 Call + TailCall (argc == 1 and argc == 2): unrolled copies + overlap-safe 2-arg tail copy!
+    let tc_x64_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 3u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 3u8, 0u8, 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 2u8)
+    ]
+    let .Ok(tc_plan) = jolt.jit.plan.build_sparkplug_plan(make_asm_test_proto("w4b_x64_tc", 3u16, 6u16, tc_x64_code, [])) else {
+        assert false
+        return
+    }
+    let .Ok(tc_x64) = jolt.jit.compiler_x64.compile_sparkplug_x64_full(tc_plan, [], 0u64, jolt.vm.value.NO_ID, 0u32) else {
+        assert false
+        return
+    }
+    // Exact overlap-safe 2-arg tail copy sequence for fn_reg=0 (arg0=[r12+8], arg1=[r12+16] -> [r12+0], [r12+8]):
+    //   mov r10, [r12+8]   -> 4D 8B 54 24 08
+    //   mov r11, [r12+16]  -> 4D 8B 5C 24 10
+    //   mov [r12+0], r10   -> 4D 89 14 24
+    //   mov [r12+8], r11   -> 4D 89 5C 24 08
+    let x64_tail2_seq: Vec<u8> = [
+        0x4Du8, 0x8Bu8, 0x54u8, 0x24u8, 0x08u8,
+        0x4Du8, 0x8Bu8, 0x5Cu8, 0x24u8, 0x10u8,
+        0x4Du8, 0x89u8, 0x14u8, 0x24u8,
+        0x4Du8, 0x89u8, 0x5Cu8, 0x24u8, 0x08u8
+    ]
+    assert bytes_contain_seq(tc_x64.code, 0u64, tc_x64.code.len(), x64_tail2_seq)
+
+    // 4. Live ARM64 execution of `emit_sparkplug_tail_call_stub` with overlapping 2-arg copy [r1, r2] -> [r0, r1]!
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() {
+                return
+            }
+            let pool = jolt.jit.host.CodePool.new()
+            defer { pool.destroy() }
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.jit.host.CTX_SLOT_COUNT) else { assert false; return }
+            defer { ctx.destroy() }
+            let .Some(regs) = jolt.jit.host.RawU64Buf.alloc(16) else { assert false; return }
+            defer { regs.destroy() }
+            let .Some(frames) = jolt.jit.host.RawU64Buf.alloc(32) else { assert false; return }
+            defer { frames.destroy() }
+            let .Some(obj_fast) = jolt.jit.host.RawU64Buf.alloc(16) else { assert false; return }
+            defer { obj_fast.destroy() }
+            let .Some(proto_tbl) = jolt.jit.host.RawU64Buf.alloc(16) else { assert false; return }
+            defer { proto_tbl.destroy() }
+
+            let resume_b = jolt.jit.arm64_asm.AsmBuf.new()
+            resume_b.emit_sparkplug_resume_stub()
+            let resume_addr = pool.publish_code(resume_b.finish())
+
+            let exit_b = jolt.jit.arm64_asm.AsmBuf.new()
+            exit_b.emit_sparkplug_exit_stub()
+            let exit_addr = pool.publish_code(exit_b.finish())
+
+            let tail_addr = pool.publish_code(ts_code)
+
+            // Fake callee target: immediately returns `BAIL_NONE` via exit_stub so we can inspect copied regs!
+            let callee_b = jolt.jit.arm64_asm.AsmBuf.new()
+            callee_b.movz(jolt.jit.arm64_asm.X0, 0u16, 0u8)
+            callee_b.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_EXIT_STUB_ADDR))
+            callee_b.br_reg(jolt.jit.arm64_asm.X16)
+            let callee_addr = pool.publish_code(callee_b.finish())
+
+            // Driver: loads inputs from regs[8..11], calls tail_call_stub with slow_lbl returning 99.
+            let drv = jolt.jit.arm64_asm.AsmBuf.new()
+            let slow_lbl = drv.new_label()
+            drv.ldr_x_imm(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.REG_REGS, 64)
+            drv.ldr_x_imm(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.REG_REGS, 72)
+            drv.ldr_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.REG_REGS, 80)
+            drv.movz(jolt.jit.arm64_asm.X8, 0u16, 0u8)
+            drv.movz(jolt.jit.arm64_asm.X6, 1u16, 0u8)
+            let _ = drv.adr_label(jolt.jit.arm64_asm.X7, slow_lbl)
+            drv.mov_imm64(jolt.jit.arm64_asm.X16, tail_addr)
+            drv.br_reg(jolt.jit.arm64_asm.X16)
+            drv.bind_label(slow_lbl)
+            drv.movz(jolt.jit.arm64_asm.X0, 99u16, 0u8)
+            drv.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_EXIT_STUB_ADDR))
+            drv.br_reg(jolt.jit.arm64_asm.X16)
+            let drv_addr = pool.publish_code(drv.finish())
+
+            // Setup obj_fast[0] = valid closure for proto 0.
+            let closure_meta = jolt.jit.compiler_arm64.SP_OBJ_CLOSURE | (1u64 << 8u64)
+            obj_fast.set(0, closure_meta)
+            // Setup proto_tbl[0] with arity 0 (argc=2), arity 1 (argc=1), arity 2 (argc=3).
+            proto_tbl.set(0, callee_addr)
+            proto_tbl.set(1, 2u64 | (6u64 << 16u64))
+            proto_tbl.set(2, callee_addr)
+            proto_tbl.set(3, 1u64 | (6u64 << 16u64))
+            proto_tbl.set(4, 1u64 | 2u64 | 4u64 | 256u64)
+            proto_tbl.set(5, 0u64)
+            proto_tbl.set(6, callee_addr)
+            proto_tbl.set(7, 3u64 | (6u64 << 16u64))
+
+            ctx.set(jolt.jit.host.CTX_REGS_PTR, regs.addr)
+            ctx.set(jolt.jit.host.CTX_STEPS_REMAINING, 1000u64)
+            ctx.set(jolt.jit.host.CTX_FRAME_PTR, frames.addr)
+            ctx.set(jolt.jit.host.CTX_FRAME_BASE_PTR, frames.addr)
+            ctx.set(jolt.jit.host.CTX_FRAME_LIMIT, frames.addr + 256u64)
+            ctx.set(jolt.jit.host.CTX_REGS_ARENA_PTR, regs.addr)
+            ctx.set(jolt.jit.host.CTX_REGS_ARENA_LIMIT, regs.addr + 128u64)
+            ctx.set(jolt.jit.host.CTX_OBJ_FAST_PTR, obj_fast.addr)
+            ctx.set(jolt.jit.host.CTX_OBJ_FAST_LEN, 4u64)
+            ctx.set(jolt.jit.host.CTX_PROTO_TBL_PTR, proto_tbl.addr)
+            ctx.set(jolt.jit.host.CTX_PROTO_TBL_LEN, 2u64)
+            ctx.set(jolt.jit.host.CTX_FIBER_EXTENT_LEN, 0u64)
+            ctx.set(jolt.jit.host.CTX_RESUME_ADDR, drv_addr)
+            ctx.set(jolt.jit.host.CTX_EXIT_STUB_ADDR, exit_addr)
+            frames.set(0, 0u64)
+            frames.set(4, 0u64)
+
+            let callee_word = (jolt.jit.host.JVAL_TAG16_OBJ << 48u64)
+            let v_a = box_fixnum_unwrap(1111)
+            let v_b = box_fixnum_unwrap(2222)
+            let v_c = box_fixnum_unwrap(3333)
+
+            // Test A: overlapping argc == 2 copy from [r1, r2] -> [r0, r1]!
+            regs.set(0, box_fixnum_unwrap(9999))
+            regs.set(1, v_a)
+            regs.set(2, v_b)
+            regs.set(8, callee_word)
+            regs.set(9, 2u64)
+            regs.set(10, 1u64)
+            assert jolt.jit.host.call_native(resume_addr, ctx.addr) == 0i64
+            assert regs.get(0) == v_a
+            assert regs.get(1) == v_b
+
+            // Test B: unrolled argc == 1 copy from [r1] -> [r0]!
+            regs.set(0, box_fixnum_unwrap(8888))
+            regs.set(1, v_c)
+            regs.set(8, callee_word)
+            regs.set(9, 1u64)
+            regs.set(10, 1u64)
+            assert jolt.jit.host.call_native(resume_addr, ctx.addr) == 0i64
+            assert regs.get(0) == v_c
+
+            // Test C: fallback loop argc == 3 overlapping copy from [r1, r2, r3] -> [r0, r1, r2]!
+            regs.set(0, box_fixnum_unwrap(7777))
+            regs.set(1, v_a)
+            regs.set(2, v_b)
+            regs.set(3, v_c)
+            regs.set(8, callee_word)
+            regs.set(9, 3u64)
+            regs.set(10, 1u64)
+            assert jolt.jit.host.call_native(resume_addr, ctx.addr) == 0i64
+            assert regs.get(0) == v_a
+            assert regs.get(1) == v_b
+            assert regs.get(2) == v_c
+        }
+    }
+}

@@ -3127,6 +3127,20 @@ priv fn emit_sp_get_var_fast(
 }
 
 @overflow(wrap)
+priv fn t2_arm64_ldp_x_off(mut a: jolt.jit.arm64_asm.AsmBuf, rt1: u8, rt2: u8, base: u8, offset_bytes: i64) {
+    assert rt1 <= 31 && rt1 != 18 && rt2 <= 31 && rt2 != 18 && base <= 31 && base != 18
+    assert (offset_bytes & 7) == 0 && offset_bytes >= -512 && offset_bytes <= 504
+    assert rt1 != rt2
+    let imm7 = ((offset_bytes >> 3).to_u32()) & 0x7Fu32
+    let word = 0xA940_0000u32
+        | (imm7 << 15)
+        | (rt2.to_u32() << 10)
+        | (base.to_u32() << 5)
+        | rt1.to_u32()
+    a.emit_u32(word)
+}
+
+@overflow(wrap)
 pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     // RAS-safe stub entered via `BR X16` (NOT `BLR`).
     // Inputs: X1=callee, X2=argc, X3=arg_base, X8=ret_reg|(max_u<<16)|(next_pc<<32),
@@ -3134,10 +3148,13 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     // Preserved across BLR to seq_intr/host1/host2 leaf stubs: X5, X6, X7, X8.
     let miss_lbl = a.new_label()
     let not_obj_lbl = a.new_label()
+    let check_pw = a.new_label()
     let check_a0 = a.new_label()
     let check_a1 = a.new_label()
     let check_a2 = a.new_label()
     let have_callee = a.new_label()
+    let copy_try2 = a.new_label()
+    let copy_loop_prep = a.new_label()
     let after_copy = a.new_label()
     let copy_loop = a.new_label()
     let host1_lbl = a.new_label()
@@ -3169,12 +3186,12 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
 
     // Trusted seq/first/rest/next intrinsic fast path for argc == 1.
     a.cmp_imm(jolt.jit.arm64_asm.X2, 1u16)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_pw)
     a.ubfx(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, SP_PT_FLAG_INTRINSIC_SHIFT, 4)
-    let _ = a.cbz_label(jolt.jit.arm64_asm.X9, check_a0)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X9, check_pw)
     a.sub_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9, 1u16)
     a.cmp_imm(jolt.jit.arm64_asm.X9, 3u16)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HI, check_a0)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HI, check_pw)
     a.lsl_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X4, 32)
     a.orr_reg(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X3)
     a.ldr_x_reg_scaled(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X3)
@@ -3184,10 +3201,12 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.mov_w_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X17)
     a.lsr_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X17, 32)
 
-    // Protocol dispatch wrapper bypass (Wave 3C): when `PT_FLAGS` bit 9 (`SP_PT_FLAG_PROTO_WRAPPER`)
-    // is set, verify live `builtin_impls` atom count == 0 + `arg0.type_id == cached_tid` +
-    // `proto_ver == cached_ver`, and jump directly to `have_callee` with the actual impl callee.
+    // Protocol dispatch wrapper bypass (Wave 3C / tightened Wave 4B): when `PT_FLAGS` bit 9
+    // (`SP_PT_FLAG_PROTO_WRAPPER`) is set, load `CTX_OBJ_FAST_LEN` once into `X0` and reuse
+    // across live `builtin_impls` atom count == 0, map check, and `arg0.type_id == cached_tid`,
+    // plus `proto_ver == cached_ver`, jumping directly to `have_callee` with the actual impl callee.
     // Preserves `X1..X8, X11, X12` on any miss back to `check_a0`.
+    a.bind_label(check_pw)
     let pw_bi_ok = a.new_label()
     let pw_bmap_ok = a.new_label()
     let pw_arg_ok = a.new_label()
@@ -3197,10 +3216,11 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.lsr_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X9, 32)
     a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X2)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
+    // Load `CTX_OBJ_FAST_LEN` once into `X0` and reuse across all 3 obj_fast lookups.
+    a.ldr_x_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_OBJ_FAST_LEN))
     // Check live `builtin_impls` atom in `obj_fast`.
     a.ldr_x_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X12, 56)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_OBJ_FAST_LEN))
-    a.cmp_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14)
+    a.cmp_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X0)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, check_a0)
     a.add_reg_lsl(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.REG_OBJ_FAST, jolt.jit.arm64_asm.X13, 5)
     a.ldr_x_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X14, 0)
@@ -3218,8 +3238,7 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X14)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
     a.mov_w_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X15)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_OBJ_FAST_LEN))
-    a.cmp_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14)
+    a.cmp_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X0)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, check_a0)
     a.add_reg_lsl(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.REG_OBJ_FAST, jolt.jit.arm64_asm.X13, 5)
     a.ldr_x_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X14, 0)
@@ -3246,19 +3265,14 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.cbz_label(jolt.jit.arm64_asm.X14, check_a0)
     a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.X17, 24)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X16, check_a0)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X17, 32)
-    a.lsr_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X0, 48)
-    a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X2)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
-    // Check `arg0` (`REG_REGS[X3]`) type_id matches cached `type_id` (`X13 >> 32`).
+    // Check `arg0` (`REG_REGS[X3]`) type_id matches cached `type_id` (`X13 >> 32`), reusing `X0` = `CTX_OBJ_FAST_LEN`.
     a.ldr_x_reg_scaled(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X3)
     a.lsr_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X9, 32)
     a.mov_imm64(jolt.jit.arm64_asm.X15, jolt.jit.host.JVAL_TAG16_OBJ << 16u64)
     a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
     a.mov_w_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_OBJ_FAST_LEN))
-    a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10)
+    a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X0)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, check_a0)
     a.add_reg_lsl(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_OBJ_FAST, jolt.jit.arm64_asm.X9, 5)
     a.ldr_x_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X10, 0)
@@ -3273,6 +3287,11 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.lsr_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X13, 32)
     a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 32)
     a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X15)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
+    // Load packed callee metadata and verify cached argc == X2.
+    a.ldr_x_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X17, 32)
+    a.lsr_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X0, 48)
+    a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X2)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
     // Check live `proto_ver[proto_id] == cached_ver`.
     a.mov_w_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X13)
@@ -3351,9 +3370,21 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.lsr_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X8, 32)
     a.str_w_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.REG_FP, 24)
     a.str_x_imm(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.REG_FP, 40)
-    // Copy argc args from REG_REGS + X3*8 -> X10.
+    // Copy argc args from REG_REGS + X3*8 -> X10 (unrolled for argc == 1 and argc == 2).
     let _ = a.cbz_label(jolt.jit.arm64_asm.X2, after_copy)
     a.add_reg_lsl(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X3, 3)
+    a.cmp_imm(jolt.jit.arm64_asm.X2, 1u16)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, copy_try2)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X15, 0)
+    a.str_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X10, 0)
+    let _ = a.b_label(after_copy)
+    a.bind_label(copy_try2)
+    a.cmp_imm(jolt.jit.arm64_asm.X2, 2u16)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, copy_loop_prep)
+    t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X15, 0)
+    a.stp_x_off(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X10, 0)
+    let _ = a.b_label(after_copy)
+    a.bind_label(copy_loop_prep)
     a.mov_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X10)
     a.mov_reg(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.X2)
     a.bind_label(copy_loop)
@@ -3432,6 +3463,8 @@ pub fn emit_sparkplug_tail_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let check_a1 = a.new_label()
     let check_a2 = a.new_label()
     let have_callee = a.new_label()
+    let copy_try2 = a.new_label()
+    let copy_loop_prep = a.new_label()
     let after_copy = a.new_label()
     let copy_loop = a.new_label()
     let host1_lbl = a.new_label()
@@ -3527,9 +3560,22 @@ pub fn emit_sparkplug_tail_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.ldr_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_REGS_ARENA_LIMIT))
     a.cmp_reg(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X17)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HI, miss_lbl)
-    // Ascending copy [arg_base .. +argc) -> [0 .. argc) (overlap-safe!).
+    // Overlap-safe copy [arg_base .. +argc) -> [0 .. argc) (unrolled for argc == 1 and argc == 2).
+    // For argc == 2, load BOTH arg0 & arg1 into X17, X0 BEFORE storing either into [REG_REGS+0..8]!
     let _ = a.cbz_label(jolt.jit.arm64_asm.X2, after_copy)
     a.add_reg_lsl(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X3, 3)
+    a.cmp_imm(jolt.jit.arm64_asm.X2, 1u16)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, copy_try2)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X15, 0)
+    a.str_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.REG_REGS, 0)
+    let _ = a.b_label(after_copy)
+    a.bind_label(copy_try2)
+    a.cmp_imm(jolt.jit.arm64_asm.X2, 2u16)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, copy_loop_prep)
+    t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X15, 0)
+    a.stp_x_off(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.REG_REGS, 0)
+    let _ = a.b_label(after_copy)
+    a.bind_label(copy_loop_prep)
     a.mov_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.REG_REGS)
     a.mov_reg(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.X2)
     a.bind_label(copy_loop)
@@ -3843,18 +3889,186 @@ priv fn t2_arm64_check_48bit(mut a: jolt.jit.arm64_asm.AsmBuf, val_x: u8, scratc
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, bail_lbl)
 }
 
-priv fn t2_arm64_move_args(
+priv fn t2_arm64_cmp_cond(op: jolt.jit.plan.SelfRecCmpOp) -> u8 {
+    match op {
+        .Lt => jolt.jit.arm64_asm.COND_LT
+        .Le => jolt.jit.arm64_asm.COND_LE
+        .Gt => jolt.jit.arm64_asm.COND_GT
+        .Ge => jolt.jit.arm64_asm.COND_GE
+        .Eq => jolt.jit.arm64_asm.COND_EQ
+        .Ne => jolt.jit.arm64_asm.COND_NE
+    }
+}
+
+priv fn t2_arm64_can_fold_arith(v: i64) -> bool {
+    v >= -4095i64 && v <= 4095i64
+}
+
+priv fn t2_arm64_can_fold_cmp(v: i64) -> bool {
+    v >= 0i64 && v <= 4095i64
+}
+
+priv fn t2_arm64_clear_bb_consts(mut cvalid: Vec<bool>, mut cmat: Vec<bool>) {
+    for r in 0..16u64 {
+        cvalid[r] = false
+        cmat[r] = true
+    }
+}
+
+priv fn t2_arm64_load_vreg_opt(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    vreg: u16,
+    scratch: u8,
+    vreg12_off: u64,
+    cvalid: [bool],
+    cmat: [bool],
+    cval: [i64]
+) -> u8 {
+    let vu = vreg.to_u64()
+    if cvalid[vu] && !cmat[vu] {
+        a.mov_imm64(scratch, cval[vu].to_u64())
+        return scratch
+    }
+    t2_arm64_load_vreg(mut a, vreg, scratch, vreg12_off)
+}
+
+priv fn t2_arm64_emit_cmp(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    lhs: u16,
+    rhs: u16,
+    op: jolt.jit.plan.SelfRecCmpOp,
+    vreg12_off: u64,
+    cvalid: [bool],
+    cmat: [bool],
+    cval: [i64]
+) -> jolt.jit.plan.SelfRecCmpOp {
+    let lu = lhs.to_u64()
+    let ru = rhs.to_u64()
+    if cvalid[ru] && t2_arm64_can_fold_cmp(cval[ru]) {
+        let rl = t2_arm64_load_vreg_opt(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off, cvalid, cmat, cval)
+        a.cmp_imm(rl, cval[ru].to_u16())
+        return op
+    }
+    if cvalid[lu] && t2_arm64_can_fold_cmp(cval[lu]) {
+        let rr = t2_arm64_load_vreg_opt(mut a, rhs, jolt.jit.arm64_asm.X12, vreg12_off, cvalid, cmat, cval)
+        a.cmp_imm(rr, cval[lu].to_u16())
+        return jolt.jit.plan.self_rec_cmp_swap(op)
+    }
+    let rl = t2_arm64_load_vreg_opt(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off, cvalid, cmat, cval)
+    let rr = t2_arm64_load_vreg_opt(mut a, rhs, jolt.jit.arm64_asm.X13, vreg12_off, cvalid, cmat, cval)
+    a.cmp_reg(rl, rr)
+    op
+}
+
+priv fn t2_arm64_emit_leaf_cmp(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    lc: jolt.jit.plan.SelfRecLeafCheck,
+    non_leaf_lbl: u64
+) {
+    let lhs_r = lc.lhs_param.to_u8()
+    if lc.rhs_is_const {
+        if t2_arm64_can_fold_cmp(lc.rhs_const) {
+            a.cmp_imm(lhs_r, lc.rhs_const.to_u16())
+        } else {
+            a.mov_imm64(jolt.jit.arm64_asm.X14, lc.rhs_const.to_u64())
+            a.cmp_reg(lhs_r, jolt.jit.arm64_asm.X14)
+        }
+    } else {
+        a.cmp_reg(lhs_r, lc.rhs_param.to_u8())
+    }
+    let not_leaf = jolt.jit.plan.self_rec_cmp_invert(lc.leaf_cond)
+    let _ = a.b_cond_label(t2_arm64_cmp_cond(not_leaf), non_leaf_lbl)
+}
+
+priv fn t2_arm64_emit_leaf_ret_val(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    lc: jolt.jit.plan.SelfRecLeafCheck
+) {
+    if lc.ret_is_const {
+        a.mov_imm64(jolt.jit.arm64_asm.X0, lc.ret_const.to_u64())
+    } else if lc.ret_param != 0u16 {
+        a.mov_reg(jolt.jit.arm64_asm.X0, lc.ret_param.to_u8())
+    }
+}
+
+priv fn t2_arm64_save_live_regs(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    lmask: u16,
+    hw_spill_off: [u64]
+) {
+    let regs: Vec<u64> = []
+    for r in 0..12u64 {
+        if (lmask & (1u16 << r.to_u16())) != 0u16 {
+            regs.push(r)
+        }
+    }
+    let k: u64 = 0u64
+    while k < regs.len() {
+        let r1 = regs[k]
+        let off1 = hw_spill_off[r1]
+        if k + 1u64 < regs.len() {
+            let r2 = regs[k + 1u64]
+            if hw_spill_off[r2] == off1 + 8u64 && off1 <= 496u64 {
+                a.stp_x_off(r1.to_u8(), r2.to_u8(), jolt.jit.arm64_asm.SP, off1.to_i64())
+                k += 2u64
+                continue
+            }
+        }
+        a.str_x_imm(r1.to_u8(), jolt.jit.arm64_asm.SP, off1)
+        k += 1u64
+    }
+}
+
+priv fn t2_arm64_restore_live_regs(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    lmask: u16,
+    hw_spill_off: [u64]
+) {
+    let regs: Vec<u64> = []
+    for r in 0..12u64 {
+        if (lmask & (1u16 << r.to_u16())) != 0u16 {
+            regs.push(r)
+        }
+    }
+    let k: u64 = 0u64
+    while k < regs.len() {
+        let r1 = regs[k]
+        let off1 = hw_spill_off[r1]
+        if k + 1u64 < regs.len() {
+            let r2 = regs[k + 1u64]
+            if hw_spill_off[r2] == off1 + 8u64 && off1 <= 496u64 {
+                t2_arm64_ldp_x_off(mut a, r1.to_u8(), r2.to_u8(), jolt.jit.arm64_asm.SP, off1.to_i64())
+                k += 2u64
+                continue
+            }
+        }
+        a.ldr_x_imm(r1.to_u8(), jolt.jit.arm64_asm.SP, off1)
+        k += 1u64
+    }
+}
+
+priv fn t2_arm64_move_args_opt(
     mut a: jolt.jit.arm64_asm.AsmBuf,
     arg_start: u16,
     argc: u16,
-    vreg12_off: u64
+    vreg12_off: u64,
+    cvalid: [bool],
+    cmat: [bool],
+    cval: [i64]
 ) {
+    if argc == 1u16 {
+        let r = t2_arm64_load_vreg_opt(mut a, arg_start, jolt.jit.arm64_asm.X0, vreg12_off, cvalid, cmat, cval)
+        if r != jolt.jit.arm64_asm.X0 {
+            a.mov_reg(jolt.jit.arm64_asm.X0, r)
+        }
+        return
+    }
     // Stage into X12..X(12+argc-1) first for 100% overlap-free parallel move into X0..X(argc-1).
     let scratches: [u8; 4] = [jolt.jit.arm64_asm.X12, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15]
     let arg_regs: [u8; 4] = [jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X3]
     for k in 0..argc.to_u64() {
         let src_v = (arg_start.to_u64() + k).to_u16()
-        let r = t2_arm64_load_vreg(mut a, src_v, scratches[k], vreg12_off)
+        let r = t2_arm64_load_vreg_opt(mut a, src_v, scratches[k], vreg12_off, cvalid, cmat, cval)
         if r != scratches[k] {
             a.mov_reg(scratches[k], r)
         }
@@ -3904,6 +4118,29 @@ priv fn emit_tier2_self_rec_arm64(
     let extra_vregs = if max_r > 12u64 { max_r - 12u64 } else { 0u64 }
     let raw_bytes = vreg12_off + extra_vregs * 8u64
     let frame_bytes = ((raw_bytes + 15u64) / 16u64) * 16u64
+
+    // Determine whether the entry prefix `0..rec_start_u` is dead when Peephole A is active.
+    let rec_start_u = if sr.leaf_check.has_leaf { sr.leaf_check.rec_start_idx.to_u64() } else { eidx }
+    let prefix_dead = false
+    if sr.leaf_check.has_leaf && rec_start_u > 0u64 {
+        let any_jump_in = false
+        for k in rec_start_u..insn_count {
+            match plan.insns[k].op {
+                .Jump { target_pc, .. }
+                | .JumpIfFalsy { target_pc, .. }
+                | .JumpIfTruthy { target_pc, .. }
+                | .JumpIfLt { target_pc, .. }
+                | .JumpIfEq { target_pc, .. } => {
+                    let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                    if tidx < rec_start_u {
+                        any_jump_in = true
+                    }
+                }
+                _ => ()
+            }
+        }
+        prefix_dead = !any_jump_in
+    }
 
     // --- Guarded fresh-call entry ---
     let tier2_entry_off = a.len().to_u32()
@@ -3956,6 +4193,10 @@ priv fn emit_tier2_self_rec_arm64(
     a.sub_imm(jolt.jit.arm64_asm.SP, jolt.jit.arm64_asm.SP, 16u16)
     a.stp_x_off(jolt.jit.arm64_asm.X27, jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.SP, 0)
     a.add_imm(jolt.jit.arm64_asm.X27, jolt.jit.arm64_asm.SP, 0u16)
+    if sr.leaf_check.has_leaf {
+        // Charge 1 step on top-level entry so immediate base-case calls still account steps.
+        a.sub_imm(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.REG_STEPS, 1u16)
+    }
     a.movz(jolt.jit.arm64_asm.X17, 513u16, 0u8)
     let top_bl_off = a.len()
     a.emit_u32(0x9400_0000u32)
@@ -3973,72 +4214,236 @@ priv fn emit_tier2_self_rec_arm64(
     // Clean O(1) bailout unwind back to entry SP & original REG_STEPS (0 side effects!).
     a.bind_label(fast_bail_lbl)
     a.add_imm(jolt.jit.arm64_asm.SP, jolt.jit.arm64_asm.X27, 0u16)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X27, jolt.jit.arm64_asm.SP, 0)
-    a.ldr_x_imm(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.SP, 8)
+    t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X27, jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.SP, 0)
     a.add_imm(jolt.jit.arm64_asm.SP, jolt.jit.arm64_asm.SP, 16u16)
     let _ = a.b_label(normal_fresh_lbl)
 
     // --- Recursive native hardware-call body ---
     let fast_body_off = a.len()
     patch_t2_arm64_bl(mut a, top_bl_off, fast_body_off)
-    a.subs_imm(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.REG_STEPS, 1u16)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
-    a.subs_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X17, 1u16)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
-    a.sub_imm(jolt.jit.arm64_asm.SP, jolt.jit.arm64_asm.SP, frame_bytes.to_u16())
-    a.str_x_imm(jolt.jit.arm64_asm.X30, jolt.jit.arm64_asm.SP, 0)
-    let _ = a.b_label(fast_labels[eidx])
+    if sr.leaf_check.has_leaf {
+        // Peephole A: Base-case leaf check BEFORE stack frame allocation, X30 save, depth, or step checks!
+        let rec_entry_lbl = a.new_label()
+        t2_arm64_emit_leaf_cmp(mut a, sr.leaf_check, rec_entry_lbl)
+        t2_arm64_emit_leaf_ret_val(mut a, sr.leaf_check)
+        a.ret()
 
-    a.bind_label(fast_body_tail_lbl)
-    a.subs_imm(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.REG_STEPS, 1u16)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
-    let _ = a.b_label(fast_labels[eidx])
+        a.bind_label(rec_entry_lbl)
+        a.subs_imm(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.REG_STEPS, 2u16)
+        let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
+        a.subs_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X17, 1u16)
+        let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
+        a.sub_imm(jolt.jit.arm64_asm.SP, jolt.jit.arm64_asm.SP, frame_bytes.to_u16())
+        a.str_x_imm(jolt.jit.arm64_asm.X30, jolt.jit.arm64_asm.SP, 0)
+        if !prefix_dead && rec_start_u != 0u64 {
+            let _ = a.b_label(fast_labels[rec_start_u])
+        }
+    } else {
+        a.subs_imm(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.REG_STEPS, 1u16)
+        let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
+        a.subs_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X17, 1u16)
+        let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
+        a.sub_imm(jolt.jit.arm64_asm.SP, jolt.jit.arm64_asm.SP, frame_bytes.to_u16())
+        a.str_x_imm(jolt.jit.arm64_asm.X30, jolt.jit.arm64_asm.SP, 0)
+        if eidx != 0u64 {
+            let _ = a.b_label(fast_labels[eidx])
+        }
+    }
 
-    for i in 0..insn_count {
+    // Basic-block local constant table for Peephole C.
+    let bb_const_valid: Vec<bool> = Vec.with_capacity(16u64)
+    let bb_const_mat: Vec<bool> = Vec.with_capacity(16u64)
+    let bb_const_val: Vec<i64> = Vec.with_capacity(16u64)
+    for _ in 0..16u64 {
+        bb_const_valid.push(false)
+        bb_const_mat.push(true)
+        bb_const_val.push(0i64)
+    }
+
+    let i: u64 = 0u64
+    if prefix_dead {
+        for p in 0..rec_start_u {
+            a.bind_label(fast_labels[p])
+        }
+        i = rec_start_u
+    }
+    while i < insn_count {
+        if sr.is_jump_target[i] {
+            t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
+        }
         a.bind_label(fast_labels[i])
+
+        // Peephole B: Fused Compare-and-Branch (`Cmp` + `JumpIfFalsy`/`JumpIfTruthy`).
+        let fused_cmp_op: Option<(u16, u16, u16, jolt.jit.plan.SelfRecCmpOp)> = match plan.insns[i].op {
+            .Lt { dst, lhs, rhs } => .Some((dst, lhs, rhs, .Lt))
+            .Le { dst, lhs, rhs } => .Some((dst, lhs, rhs, .Le))
+            .Gt { dst, lhs, rhs } => .Some((dst, lhs, rhs, .Gt))
+            .Ge { dst, lhs, rhs } => .Some((dst, lhs, rhs, .Ge))
+            .Eq { dst, lhs, rhs } | .NumEq { dst, lhs, rhs } | .Identical { dst, lhs, rhs } => .Some((dst, lhs, rhs, .Eq))
+            _ => .None
+        }
+        if fused_cmp_op is .Some((dst, lhs, rhs, base_op))
+            && i + 1u64 < insn_count
+            && !sr.is_jump_target[i + 1u64]
+            && (sr.live_out[i + 1u64] & (1u16 << dst)) == 0u16
+        {
+            let fused_br: Option<(bool, u32, bool)> = match plan.insns[i + 1u64].op {
+                .JumpIfFalsy { cond, target_pc, is_backedge } if cond == dst => .Some((false, target_pc, is_backedge))
+                .JumpIfTruthy { cond, target_pc, is_backedge } if cond == dst => .Some((true, target_pc, is_backedge))
+                _ => .None
+            }
+            if fused_br is .Some((branch_on_true, target_pc, is_backedge)) {
+                let eff_op = t2_arm64_emit_cmp(mut a, lhs, rhs, base_op, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                let take_op = if branch_on_true { eff_op } else { jolt.jit.plan.self_rec_cmp_invert(eff_op) }
+                let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                if !is_backedge {
+                    let _ = a.b_cond_label(t2_arm64_cmp_cond(take_op), fast_labels[tidx])
+                } else {
+                    let skip_lbl = a.new_label()
+                    let skip_op = jolt.jit.plan.self_rec_cmp_invert(take_op)
+                    let _ = a.b_cond_label(t2_arm64_cmp_cond(skip_op), skip_lbl)
+                    a.subs_imm(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.REG_STEPS, 1u16)
+                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
+                    let _ = a.b_label(fast_labels[tidx])
+                    a.bind_label(skip_lbl)
+                }
+                a.bind_label(fast_labels[i + 1u64])
+                t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
+                i += 2u64
+                continue
+            }
+        }
+
         match plan.insns[i].op {
-            .Nop | .GetVarRaw { .. } | .GetVarIcRaw { .. } => ()
+            .Nop => ()
+            .GetVarRaw { dst, .. } | .GetVarIcRaw { dst, .. } => {
+                bb_const_valid[dst.to_u64()] = false
+                bb_const_mat[dst.to_u64()] = true
+            }
             .LoadFixnum { dst, boxed_word } => {
-                let v = ((boxed_word << 16u64).to_i64() >> 16i64).to_u64()
-                a.mov_imm64(jolt.jit.arm64_asm.X14, v)
-                t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                let v_i64 = (boxed_word << 16u64).to_i64() >> 16i64
+                let du = dst.to_u64()
+                bb_const_valid[du] = true
+                bb_const_val[du] = v_i64
+                if jolt.jit.plan.self_rec_can_skip_const_mat(plan, sr, i, dst, v_i64, true) {
+                    bb_const_mat[du] = false
+                } else {
+                    bb_const_mat[du] = true
+                    if du < 12u64 {
+                        a.mov_imm64(du.to_u8(), v_i64.to_u64())
+                    } else {
+                        a.mov_imm64(jolt.jit.arm64_asm.X14, v_i64.to_u64())
+                        t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                    }
+                }
             }
             .LoadConst { dst, const_word } => {
-                let v = ((const_word << 16u64).to_i64() >> 16i64).to_u64()
-                a.mov_imm64(jolt.jit.arm64_asm.X14, v)
-                t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                let v_i64 = (const_word << 16u64).to_i64() >> 16i64
+                let du = dst.to_u64()
+                bb_const_valid[du] = true
+                bb_const_val[du] = v_i64
+                if jolt.jit.plan.self_rec_can_skip_const_mat(plan, sr, i, dst, v_i64, true) {
+                    bb_const_mat[du] = false
+                } else {
+                    bb_const_mat[du] = true
+                    if du < 12u64 {
+                        a.mov_imm64(du.to_u8(), v_i64.to_u64())
+                    } else {
+                        a.mov_imm64(jolt.jit.arm64_asm.X14, v_i64.to_u64())
+                        t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                    }
+                }
             }
             .LoadTrue { dst } => {
-                a.movz(jolt.jit.arm64_asm.X14, 1u16, 0u8)
-                t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                let du = dst.to_u64()
+                bb_const_valid[du] = false
+                bb_const_mat[du] = true
+                if du < 12u64 {
+                    a.movz(du.to_u8(), 1u16, 0u8)
+                } else {
+                    a.movz(jolt.jit.arm64_asm.X14, 1u16, 0u8)
+                    t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                }
             }
             .LoadFalse { dst } => {
-                a.movz(jolt.jit.arm64_asm.X14, 0u16, 0u8)
-                t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                let du = dst.to_u64()
+                bb_const_valid[du] = false
+                bb_const_mat[du] = true
+                if du < 12u64 {
+                    a.movz(du.to_u8(), 0u16, 0u8)
+                } else {
+                    a.movz(jolt.jit.arm64_asm.X14, 0u16, 0u8)
+                    t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                }
             }
             .Move { dst, src } => {
                 if !sr.move_is_self_fn[i] && dst != src {
-                    let rs = t2_arm64_load_vreg(mut a, src, jolt.jit.arm64_asm.X14, vreg12_off)
+                    let rs = t2_arm64_load_vreg_opt(mut a, src, jolt.jit.arm64_asm.X14, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
                     t2_arm64_store_vreg(mut a, dst, rs, vreg12_off)
                 }
+                bb_const_valid[dst.to_u64()] = false
+                bb_const_mat[dst.to_u64()] = true
             }
             .Add { dst, lhs, rhs } | .UncheckedAdd { dst, lhs, rhs } => {
-                let rl = t2_arm64_load_vreg(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off)
-                let rr = t2_arm64_load_vreg(mut a, rhs, jolt.jit.arm64_asm.X13, vreg12_off)
-                a.add_reg(jolt.jit.arm64_asm.X14, rl, rr)
-                t2_arm64_check_48bit(mut a, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, fast_bail_lbl)
-                t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                let du = dst.to_u64()
+                let out_r = if du < 12u64 { du.to_u8() } else { jolt.jit.arm64_asm.X14 }
+                let lu = lhs.to_u64()
+                let ru = rhs.to_u64()
+                if bb_const_valid[ru] && t2_arm64_can_fold_arith(bb_const_val[ru]) {
+                    let rl = t2_arm64_load_vreg_opt(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                    let imm = bb_const_val[ru]
+                    if imm >= 0i64 {
+                        a.add_imm(out_r, rl, imm.to_u16())
+                    } else {
+                        a.sub_imm(out_r, rl, (-imm).to_u16())
+                    }
+                } else if bb_const_valid[lu] && t2_arm64_can_fold_arith(bb_const_val[lu]) {
+                    let rr = t2_arm64_load_vreg_opt(mut a, rhs, jolt.jit.arm64_asm.X12, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                    let imm = bb_const_val[lu]
+                    if imm >= 0i64 {
+                        a.add_imm(out_r, rr, imm.to_u16())
+                    } else {
+                        a.sub_imm(out_r, rr, (-imm).to_u16())
+                    }
+                } else {
+                    let rl = t2_arm64_load_vreg_opt(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                    let rr = t2_arm64_load_vreg_opt(mut a, rhs, jolt.jit.arm64_asm.X13, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                    a.add_reg(out_r, rl, rr)
+                }
+                t2_arm64_check_48bit(mut a, out_r, jolt.jit.arm64_asm.X15, fast_bail_lbl)
+                if du >= 12u64 {
+                    t2_arm64_store_vreg(mut a, dst, out_r, vreg12_off)
+                }
+                bb_const_valid[du] = false
+                bb_const_mat[du] = true
             }
             .Sub { dst, lhs, rhs } | .UncheckedSub { dst, lhs, rhs } => {
-                let rl = t2_arm64_load_vreg(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off)
-                let rr = t2_arm64_load_vreg(mut a, rhs, jolt.jit.arm64_asm.X13, vreg12_off)
-                a.sub_reg(jolt.jit.arm64_asm.X14, rl, rr)
-                t2_arm64_check_48bit(mut a, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, fast_bail_lbl)
-                t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                let du = dst.to_u64()
+                let out_r = if du < 12u64 { du.to_u8() } else { jolt.jit.arm64_asm.X14 }
+                let ru = rhs.to_u64()
+                if bb_const_valid[ru] && t2_arm64_can_fold_arith(bb_const_val[ru]) {
+                    let rl = t2_arm64_load_vreg_opt(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                    let imm = bb_const_val[ru]
+                    if imm >= 0i64 {
+                        a.sub_imm(out_r, rl, imm.to_u16())
+                    } else {
+                        a.add_imm(out_r, rl, (-imm).to_u16())
+                    }
+                } else {
+                    let rl = t2_arm64_load_vreg_opt(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                    let rr = t2_arm64_load_vreg_opt(mut a, rhs, jolt.jit.arm64_asm.X13, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                    a.sub_reg(out_r, rl, rr)
+                }
+                t2_arm64_check_48bit(mut a, out_r, jolt.jit.arm64_asm.X15, fast_bail_lbl)
+                if du >= 12u64 {
+                    t2_arm64_store_vreg(mut a, dst, out_r, vreg12_off)
+                }
+                bb_const_valid[du] = false
+                bb_const_mat[du] = true
             }
             .Mul { dst, lhs, rhs } | .UncheckedMul { dst, lhs, rhs } => {
-                let rl = t2_arm64_load_vreg(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off)
-                let rr = t2_arm64_load_vreg(mut a, rhs, jolt.jit.arm64_asm.X13, vreg12_off)
+                let rl = t2_arm64_load_vreg_opt(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                let rr = t2_arm64_load_vreg_opt(mut a, rhs, jolt.jit.arm64_asm.X13, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
                 a.mul_reg(jolt.jit.arm64_asm.X14, rl, rr)
                 a.smulh_reg(jolt.jit.arm64_asm.X15, rl, rr)
                 a.asr_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.X14, 63)
@@ -4046,41 +4451,65 @@ priv fn emit_tier2_self_rec_arm64(
                 let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, fast_bail_lbl)
                 t2_arm64_check_48bit(mut a, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, fast_bail_lbl)
                 t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                bb_const_valid[dst.to_u64()] = false
+                bb_const_mat[dst.to_u64()] = true
             }
             .Inc { dst, src } => {
-                let rs = t2_arm64_load_vreg(mut a, src, jolt.jit.arm64_asm.X12, vreg12_off)
-                a.add_imm(jolt.jit.arm64_asm.X14, rs, 1u16)
-                t2_arm64_check_48bit(mut a, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, fast_bail_lbl)
-                t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                let du = dst.to_u64()
+                let out_r = if du < 12u64 { du.to_u8() } else { jolt.jit.arm64_asm.X14 }
+                let rs = t2_arm64_load_vreg_opt(mut a, src, jolt.jit.arm64_asm.X12, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                a.add_imm(out_r, rs, 1u16)
+                t2_arm64_check_48bit(mut a, out_r, jolt.jit.arm64_asm.X15, fast_bail_lbl)
+                if du >= 12u64 {
+                    t2_arm64_store_vreg(mut a, dst, out_r, vreg12_off)
+                }
+                bb_const_valid[du] = false
+                bb_const_mat[du] = true
             }
             .Dec { dst, src } => {
-                let rs = t2_arm64_load_vreg(mut a, src, jolt.jit.arm64_asm.X12, vreg12_off)
-                a.sub_imm(jolt.jit.arm64_asm.X14, rs, 1u16)
-                t2_arm64_check_48bit(mut a, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, fast_bail_lbl)
-                t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                let du = dst.to_u64()
+                let out_r = if du < 12u64 { du.to_u8() } else { jolt.jit.arm64_asm.X14 }
+                let rs = t2_arm64_load_vreg_opt(mut a, src, jolt.jit.arm64_asm.X12, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                a.sub_imm(out_r, rs, 1u16)
+                t2_arm64_check_48bit(mut a, out_r, jolt.jit.arm64_asm.X15, fast_bail_lbl)
+                if du >= 12u64 {
+                    t2_arm64_store_vreg(mut a, dst, out_r, vreg12_off)
+                }
+                bb_const_valid[du] = false
+                bb_const_mat[du] = true
             }
             .Neg { dst, src } => {
-                let rs = t2_arm64_load_vreg(mut a, src, jolt.jit.arm64_asm.X12, vreg12_off)
-                a.sub_reg(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.XZR, rs)
-                t2_arm64_check_48bit(mut a, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, fast_bail_lbl)
-                t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                let du = dst.to_u64()
+                let out_r = if du < 12u64 { du.to_u8() } else { jolt.jit.arm64_asm.X14 }
+                let rs = t2_arm64_load_vreg_opt(mut a, src, jolt.jit.arm64_asm.X12, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                a.sub_reg(out_r, jolt.jit.arm64_asm.XZR, rs)
+                t2_arm64_check_48bit(mut a, out_r, jolt.jit.arm64_asm.X15, fast_bail_lbl)
+                if du >= 12u64 {
+                    t2_arm64_store_vreg(mut a, dst, out_r, vreg12_off)
+                }
+                bb_const_valid[du] = false
+                bb_const_mat[du] = true
             }
             .Lt { dst, lhs, rhs } | .Le { dst, lhs, rhs } | .Gt { dst, lhs, rhs } | .Ge { dst, lhs, rhs }
             | .Eq { dst, lhs, rhs } | .NumEq { dst, lhs, rhs } | .Identical { dst, lhs, rhs } => {
-                let cond = match plan.insns[i].op {
-                    .Lt { .. } => jolt.jit.arm64_asm.COND_LT
-                    .Le { .. } => jolt.jit.arm64_asm.COND_LE
-                    .Gt { .. } => jolt.jit.arm64_asm.COND_GT
-                    .Ge { .. } => jolt.jit.arm64_asm.COND_GE
-                    _ => jolt.jit.arm64_asm.COND_EQ
+                let base_op: jolt.jit.plan.SelfRecCmpOp = match plan.insns[i].op {
+                    .Lt { .. } => .Lt
+                    .Le { .. } => .Le
+                    .Gt { .. } => .Gt
+                    .Ge { .. } => .Ge
+                    _ => .Eq
                 }
-                let rl = t2_arm64_load_vreg(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off)
-                let rr = t2_arm64_load_vreg(mut a, rhs, jolt.jit.arm64_asm.X13, vreg12_off)
-                a.cmp_reg(rl, rr)
+                let eff_op = t2_arm64_emit_cmp(mut a, lhs, rhs, base_op, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
+                let du = dst.to_u64()
+                let out_r = if du < 12u64 { du.to_u8() } else { jolt.jit.arm64_asm.X14 }
                 a.movz(jolt.jit.arm64_asm.X14, 1u16, 0u8)
                 a.movz(jolt.jit.arm64_asm.X15, 0u16, 0u8)
-                a.csel_reg(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, cond)
-                t2_arm64_store_vreg(mut a, dst, jolt.jit.arm64_asm.X14, vreg12_off)
+                a.csel_reg(out_r, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, t2_arm64_cmp_cond(eff_op))
+                if du >= 12u64 {
+                    t2_arm64_store_vreg(mut a, dst, out_r, vreg12_off)
+                }
+                bb_const_valid[du] = false
+                bb_const_mat[du] = true
             }
             .Jump { target_pc, is_backedge } => {
                 if is_backedge {
@@ -4088,10 +4517,13 @@ priv fn emit_tier2_self_rec_arm64(
                     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
                 }
                 let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
-                let _ = a.b_label(fast_labels[tidx])
+                if is_backedge || tidx != i + 1u64 {
+                    let _ = a.b_label(fast_labels[tidx])
+                }
+                t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
             }
             .JumpIfFalsy { cond, target_pc, is_backedge } => {
-                let rc = t2_arm64_load_vreg(mut a, cond, jolt.jit.arm64_asm.X12, vreg12_off)
+                let rc = t2_arm64_load_vreg_opt(mut a, cond, jolt.jit.arm64_asm.X12, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
                 let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
                 if !is_backedge {
                     let _ = a.cbz_label(rc, fast_labels[tidx])
@@ -4103,9 +4535,10 @@ priv fn emit_tier2_self_rec_arm64(
                     let _ = a.b_label(fast_labels[tidx])
                     a.bind_label(skip_lbl)
                 }
+                t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
             }
             .JumpIfTruthy { cond, target_pc, is_backedge } => {
-                let rc = t2_arm64_load_vreg(mut a, cond, jolt.jit.arm64_asm.X12, vreg12_off)
+                let rc = t2_arm64_load_vreg_opt(mut a, cond, jolt.jit.arm64_asm.X12, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
                 let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
                 if !is_backedge {
                     let _ = a.cbnz_label(rc, fast_labels[tidx])
@@ -4117,66 +4550,60 @@ priv fn emit_tier2_self_rec_arm64(
                     let _ = a.b_label(fast_labels[tidx])
                     a.bind_label(skip_lbl)
                 }
+                t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
             }
             .JumpIfLt { lhs, rhs, target_pc, is_backedge } => {
-                let rl = t2_arm64_load_vreg(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off)
-                let rr = t2_arm64_load_vreg(mut a, rhs, jolt.jit.arm64_asm.X13, vreg12_off)
+                let eff_op = t2_arm64_emit_cmp(mut a, lhs, rhs, .Lt, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
                 let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
-                a.cmp_reg(rl, rr)
                 if !is_backedge {
-                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LT, fast_labels[tidx])
+                    let _ = a.b_cond_label(t2_arm64_cmp_cond(eff_op), fast_labels[tidx])
                 } else {
                     let skip_lbl = a.new_label()
-                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_GE, skip_lbl)
+                    let _ = a.b_cond_label(t2_arm64_cmp_cond(jolt.jit.plan.self_rec_cmp_invert(eff_op)), skip_lbl)
                     a.subs_imm(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.REG_STEPS, 1u16)
                     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
                     let _ = a.b_label(fast_labels[tidx])
                     a.bind_label(skip_lbl)
                 }
+                t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
             }
             .JumpIfEq { lhs, rhs, target_pc, is_backedge } => {
-                let rl = t2_arm64_load_vreg(mut a, lhs, jolt.jit.arm64_asm.X12, vreg12_off)
-                let rr = t2_arm64_load_vreg(mut a, rhs, jolt.jit.arm64_asm.X13, vreg12_off)
+                let eff_op = t2_arm64_emit_cmp(mut a, lhs, rhs, .Eq, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
                 let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
-                a.cmp_reg(rl, rr)
                 if !is_backedge {
-                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, fast_labels[tidx])
+                    let _ = a.b_cond_label(t2_arm64_cmp_cond(eff_op), fast_labels[tidx])
                 } else {
                     let skip_lbl = a.new_label()
-                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, skip_lbl)
+                    let _ = a.b_cond_label(t2_arm64_cmp_cond(jolt.jit.plan.self_rec_cmp_invert(eff_op)), skip_lbl)
                     a.subs_imm(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.REG_STEPS, 1u16)
                     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
                     let _ = a.b_label(fast_labels[tidx])
                     a.bind_label(skip_lbl)
                 }
+                t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
             }
             .Call { ret_reg, fn_reg, argc } => {
                 let lmask = sr.live_after_call[i] & 0x0FFFu16
-                for r in 0..12u64 {
-                    if (lmask & (1u16 << r.to_u16())) != 0u16 {
-                        a.str_x_imm(r.to_u8(), jolt.jit.arm64_asm.SP, hw_spill_off[r])
-                    }
-                }
-                t2_arm64_move_args(mut a, (fn_reg.to_u64() + 1u64).to_u16(), argc, vreg12_off)
+                t2_arm64_save_live_regs(mut a, lmask, hw_spill_off)
+                t2_arm64_move_args_opt(mut a, (fn_reg.to_u64() + 1u64).to_u16(), argc, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
                 emit_t2_arm64_bl_rel(mut a, fast_body_off)
-                a.mov_reg(jolt.jit.arm64_asm.X12, jolt.jit.arm64_asm.X0)
-                for r in 0..12u64 {
-                    if (lmask & (1u16 << r.to_u16())) != 0u16 {
-                        a.ldr_x_imm(r.to_u8(), jolt.jit.arm64_asm.SP, hw_spill_off[r])
-                    }
-                }
-                t2_arm64_store_vreg(mut a, ret_reg, jolt.jit.arm64_asm.X12, vreg12_off)
+                // `ret_reg` is guaranteed absent from `lmask`, so store return value directly from `X0` before restoring live regs!
+                t2_arm64_store_vreg(mut a, ret_reg, jolt.jit.arm64_asm.X0, vreg12_off)
+                t2_arm64_restore_live_regs(mut a, lmask, hw_spill_off)
+                t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
             }
             .TailCall { fn_reg, argc } => {
-                t2_arm64_move_args(mut a, (fn_reg.to_u64() + 1u64).to_u16(), argc, vreg12_off)
+                t2_arm64_move_args_opt(mut a, (fn_reg.to_u64() + 1u64).to_u16(), argc, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
                 let _ = a.b_label(fast_body_tail_lbl)
+                t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
             }
             .Recur { src_base, argc, .. } => {
-                t2_arm64_move_args(mut a, src_base, argc, vreg12_off)
+                t2_arm64_move_args_opt(mut a, src_base, argc, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
                 let _ = a.b_label(fast_body_tail_lbl)
+                t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
             }
             .Return { src } => {
-                let rs = t2_arm64_load_vreg(mut a, src, jolt.jit.arm64_asm.X0, vreg12_off)
+                let rs = t2_arm64_load_vreg_opt(mut a, src, jolt.jit.arm64_asm.X0, vreg12_off, bb_const_valid, bb_const_mat, bb_const_val)
                 if rs != jolt.jit.arm64_asm.X0 {
                     a.mov_reg(jolt.jit.arm64_asm.X0, rs)
                 }
@@ -4184,10 +4611,31 @@ priv fn emit_tier2_self_rec_arm64(
                 a.ldr_x_imm(jolt.jit.arm64_asm.X30, jolt.jit.arm64_asm.SP, 0)
                 a.add_imm(jolt.jit.arm64_asm.SP, jolt.jit.arm64_asm.SP, frame_bytes.to_u16())
                 a.ret()
+                t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
             }
             _ => {
                 let _ = a.b_label(fast_bail_lbl)
+                t2_arm64_clear_bb_consts(mut bb_const_valid, mut bb_const_mat)
             }
+        }
+        i += 1u64
+    }
+
+    a.bind_label(fast_body_tail_lbl)
+    if sr.has_tail_rec {
+        if sr.leaf_check.has_leaf {
+            a.subs_imm(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.REG_STEPS, 2u16)
+            let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
+            t2_arm64_emit_leaf_cmp(mut a, sr.leaf_check, fast_labels[rec_start_u])
+            t2_arm64_emit_leaf_ret_val(mut a, sr.leaf_check)
+            a.add_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X17, 1u16)
+            a.ldr_x_imm(jolt.jit.arm64_asm.X30, jolt.jit.arm64_asm.SP, 0)
+            a.add_imm(jolt.jit.arm64_asm.SP, jolt.jit.arm64_asm.SP, frame_bytes.to_u16())
+            a.ret()
+        } else {
+            a.subs_imm(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.REG_STEPS, 1u16)
+            let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, fast_bail_lbl)
+            let _ = a.b_label(fast_labels[eidx])
         }
     }
 
@@ -5483,19 +5931,27 @@ pub fn compile_sparkplug_arm64_full(
                         a.ldr_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_REGS_ARENA_LIMIT))
                         a.cmp_reg(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X17)
                         let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HI, slow_lbl)
-                        // Ascending copy [base_reg+1 .. +argc) -> [0 .. argc) (overlap-safe).
-                        let copy_loop = a.new_label()
+                        // Overlap-safe copy [base_reg+1 .. +argc) -> [0 .. argc) (unrolled for argc == 1 and argc == 2).
                         a.mov_imm64(jolt.jit.arm64_asm.X9, base_reg.to_u64() + 1u64)
                         a.add_reg_lsl(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X9, 3)
-                        a.mov_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.REG_REGS)
-                        a.mov_imm64(jolt.jit.arm64_asm.X5, argc.to_u64())
-                        a.bind_label(copy_loop)
-                        a.ldr_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X15, 0)
-                        a.str_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, 0)
-                        a.add_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 8)
-                        a.add_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X0, 8)
-                        a.subs_imm(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.X5, 1)
-                        let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, copy_loop)
+                        if argc == 1u16 {
+                            a.ldr_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X15, 0)
+                            a.str_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.REG_REGS, 0)
+                        } else if argc == 2u16 {
+                            t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X15, 0)
+                            a.stp_x_off(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.REG_REGS, 0)
+                        } else {
+                            let copy_loop = a.new_label()
+                            a.mov_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.REG_REGS)
+                            a.mov_imm64(jolt.jit.arm64_asm.X5, argc.to_u64())
+                            a.bind_label(copy_loop)
+                            a.ldr_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X15, 0)
+                            a.str_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, 0)
+                            a.add_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 8)
+                            a.add_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X0, 8)
+                            a.subs_imm(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.X5, 1)
+                            let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, copy_loop)
+                        }
                         // Bump callee call_delta.
                         a.ldr_w_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X12, 40)
                         a.add_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X17, 1)
@@ -5529,19 +5985,27 @@ pub fn compile_sparkplug_arm64_full(
                         a.str_w_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.REG_FP, 24)
                         let _ = a.adr_label(jolt.jit.arm64_asm.X5, resume_lbl)
                         a.str_x_imm(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.REG_FP, 40)
-                        // Copy argc args from REG_REGS + (base_reg+1)*8 -> X10.
-                        let copy_loop = a.new_label()
+                        // Copy argc args from REG_REGS + (base_reg+1)*8 -> X10 (unrolled for argc == 1 and argc == 2).
                         a.mov_imm64(jolt.jit.arm64_asm.X17, base_reg.to_u64() + 1u64)
                         a.add_reg_lsl(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X17, 3)
-                        a.mov_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X10)
-                        a.mov_imm64(jolt.jit.arm64_asm.X5, argc.to_u64())
-                        a.bind_label(copy_loop)
-                        a.ldr_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X15, 0)
-                        a.str_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, 0)
-                        a.add_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 8)
-                        a.add_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X0, 8)
-                        a.subs_imm(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.X5, 1)
-                        let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, copy_loop)
+                        if argc == 1u16 {
+                            a.ldr_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X15, 0)
+                            a.str_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X10, 0)
+                        } else if argc == 2u16 {
+                            t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X15, 0)
+                            a.stp_x_off(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X10, 0)
+                        } else {
+                            let copy_loop = a.new_label()
+                            a.mov_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X10)
+                            a.mov_imm64(jolt.jit.arm64_asm.X5, argc.to_u64())
+                            a.bind_label(copy_loop)
+                            a.ldr_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X15, 0)
+                            a.str_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X0, 0)
+                            a.add_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 8)
+                            a.add_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X0, 8)
+                            a.subs_imm(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.X5, 1)
+                            let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, copy_loop)
+                        }
                         // Bump callee call_delta.
                         a.ldr_w_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X12, 40)
                         a.add_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X17, 1)
