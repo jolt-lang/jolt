@@ -34,7 +34,7 @@ priv fn transfer(
             next | bit(cond) | live[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
         .JumpIfEq { lhs, rhs, target_pc, .. } | .JumpIfLt { lhs, rhs, target_pc, .. } =>
             next | bit(lhs) | bit(rhs) | live[plan.pc_to_insn[target_pc.to_u64()].to_u64()]
-        .MakeClosure { dst, child_proto_id } => {
+        .MakeClosure { dst, child_proto_id, .. } => {
             let pid = child_proto_id.to_u64()
             if pid >= protos.len() { return ~0u64 }
             let mask = next & ~bit(dst)

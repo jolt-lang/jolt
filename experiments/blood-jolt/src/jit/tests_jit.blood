@@ -9554,6 +9554,53 @@ test "jolt_jit_vector_cells_publish_mixed_shared_graphs_across_steps" {
     }
 }
 
+test "jolt_jit_closure_cells_preserve_escaping_captures_and_identity" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for quantum in [2u64, 10000u64] {
+                let vm = jolt.vm.eval.Vm.new()
+                let inner = jolt.rt.seq_transduce.ProtoBuilder.new("read-capture", "test", 2)
+                inner.add_arity(0, false)
+                let _ = inner.add_upval(true, 1)
+                let _ = inner.add_upval(true, 0)
+                inner.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0, 0)
+                inner.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                let child = inner.finish(mut vm)
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("make-functions", "test", 6)
+                pb.add_arity(0, false)
+                pb.emit_load_fixnum(0, 37)
+                // Exhaust both reservations so the captures and functions
+                // below have to be relocated together at native return.
+                pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 1, 0, 1)
+                pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 1, 1, 1)
+                pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 1, 0, 1)
+                pb.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2, child.to_u16())
+                pb.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3, child.to_u16())
+                pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 0, 2, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [], quantum, 1)
+                let .Ok(out) = res else { assert false; return }
+                if quantum == 10000 { assert yields == 0 }
+                vm.heap.host_roots.push(out)
+                let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+                let .Ok(a) = jolt.vm.ops.vec_nth(vm.heap, out, 0) else { assert false; return }
+                let .Ok(b) = jolt.vm.ops.vec_nth(vm.heap, out, 1) else { assert false; return }
+                assert a != b
+                let shared = jolt.vm.value.JVal.nil()
+                for f in [a, b] {
+                    let .Closure { proto_id, upvalues, .. } = vm.heap.objs[f.as_obj_id().to_u64()].obj else { assert false; return }
+                    assert proto_id == child && upvalues.len() == 2 && upvalues[1] == jolt.vm.value.JVal.fixnum(37)
+                    if f == a { shared = upvalues[0] } else { assert shared == upvalues[0] }
+                }
+                assert jolt.vm.ops.vec_nth(vm.heap, shared, 0).ok() == .Some(jolt.vm.value.JVal.fixnum(37))
+            }
+        }
+    }
+}
+
 test "jolt_jit_vector_cells_resume_after_staging_window_fills" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

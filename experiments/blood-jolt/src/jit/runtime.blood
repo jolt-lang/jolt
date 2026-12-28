@@ -6805,22 +6805,57 @@ priv fn write_proto_tbl_entry(
     true
 }
 
+// Read the prototype table while compiling, then update the target once
+// all borrows (including any child capture descriptors) have ended.
+priv enum Install {
+    Skipped
+    Disable
+    Existing
+    Compiled(u64)
+}
+
+priv fn finish_compile(mut proto: jolt.vm.bytecode.FnProto, status: Install) -> bool {
+    match status {
+        .Skipped => false
+        .Disable => { proto.jit_disabled = true; false }
+        .Existing => true
+        .Compiled(addr) => { proto.jit_entry = addr; true }
+    }
+}
+
+priv fn compile_vm_sparkplug(
+    mut engine: JitEngine, mut vm: jolt.vm.eval.Vm, pu: u64
+) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let status = compile_sparkplug(mut engine, vm.protos[pu], vm.ics.get_var, vm.env.vars.len(), vm.protos)
+    finish_compile(mut vm.protos[pu], status)
+}
+
 pub fn jit_compile_sparkplug_proto_with_ics(
     mut engine: JitEngine,
     mut proto: jolt.vm.bytecode.FnProto,
     get_var_ics: [jolt.vm.bytecode.GetVarIC],
     known_vars_len: u64
 ) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let status = compile_sparkplug(mut engine, proto, get_var_ics, known_vars_len, [])
+    finish_compile(mut proto, status)
+}
+
+priv fn compile_sparkplug(
+    mut engine: JitEngine,
+    proto: jolt.vm.bytecode.FnProto,
+    get_var_ics: [jolt.vm.bytecode.GetVarIC],
+    known_vars_len: u64,
+    protos: [jolt.vm.bytecode.FnProto]
+) -> Install needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !engine.enabled || !engine.sparkplug_enabled || (!(engine.target.arch is .Arm64) && !(engine.target.arch is .X86_64)) || proto.jit_disabled {
-        return false
+        return .Skipped
     }
     if proto.code.len() > 2000u64 {
-        proto.jit_disabled = true
         engine.stats.skipped += 1
-        return false
+        return .Disable
     }
     if !ensure_sparkplug_stubs(mut engine) {
-        return false
+        return .Skipped
     }
     let t0 = std.perf.now_ns()
     let fp = if engine.immutable_protos { proto.id.to_u64() } else { fn_proto_fingerprint(proto) }
@@ -6831,24 +6866,26 @@ pub fn jit_compile_sparkplug_proto_with_ics(
         let ex_cid = engine.sparkplug_protos[eidx].chunk_id
         let ex_fp = engine.sparkplug_protos[eidx].proto_fingerprint
         if !ex_inv && engine.pool.is_chunk_active(ex_cid) && ex_fp == fp {
-            return true
+            return .Existing
         }
         engine.sparkplug_protos[eidx].invalidated = true
         engine.sparkplug_proto_idx[pu0] = jolt.vm.value.NO_ID
         clear_proto_tbl_entry(mut engine, proto.id)
     }
     let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(proto) else {
-        proto.jit_disabled = true
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
-        return false
+        return .Disable
     }
     let prof = jolt.jit.plan.compute_sparkplug_profitable_entry_pcs(plan)
     if prof.is_empty() {
-        proto.jit_disabled = true
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
-        return false
+        return .Disable
+    }
+    let local_pc = jolt.jit.local_state.candidate(plan)
+    if engine.immutable_protos && !protos.is_empty() && plan.may_allocate {
+        jolt.jit.cells.plan_closures(mut plan, protos, local_pc)
     }
     let plan_max_regs = plan.max_regs
     let plan_proto_wrapper = plan.proto_wrapper
@@ -6864,10 +6901,9 @@ pub fn jit_compile_sparkplug_proto_with_ics(
         ) {
             .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)
             .Err(_) => {
-                proto.jit_disabled = true
                 engine.stats.skipped += 1
                 engine.stats.jit_ns += (std.perf.now_ns() - t0)
-                return false
+                return .Disable
             }
         }
     } else if engine.target.arch is .X86_64 {
@@ -6880,26 +6916,23 @@ pub fn jit_compile_sparkplug_proto_with_ics(
         ) {
             .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)
             .Err(_) => {
-                proto.jit_disabled = true
                 engine.stats.skipped += 1
                 engine.stats.jit_ns += (std.perf.now_ns() - t0)
-                return false
+                return .Disable
             }
         }
     } else {
-        proto.jit_disabled = true
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
-        return false
+        return .Disable
     }
     engine.next_sp_field_ic_seq = next_fic_seq
     let code_bytes = code.len()
     let (base_addr, chunk_id) = engine.pool.publish_code_with_chunk(code)
     if base_addr == 0u64 || chunk_id == 0u64 {
-        proto.jit_disabled = true
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
-        return false
+        return .Disable
     }
     let fresh_abs: Vec<(u16, bool, u32, u64)> = Vec.with_capacity(fresh_rel.len())
     for i in 0..fresh_rel.len() {
@@ -6945,7 +6978,7 @@ pub fn jit_compile_sparkplug_proto_with_ics(
         fresh_arity_entries: move fresh_abs
         integer_chains: jolt.jit.wide_int.collect(plan, resume_abs)
         projections: jolt.jit.projection.collect(plan, resume_abs)
-        local_pc: jolt.jit.local_state.candidate(plan)
+        local_pc
         local_trace: .None
         local_resume: 0
         resume_entries: move resume_abs
@@ -6955,15 +6988,14 @@ pub fn jit_compile_sparkplug_proto_with_ics(
     if !ok {
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
-        return false
+        return .Skipped
     }
     let new_idx = engine.sparkplug_protos.len().to_u32()
     engine.sparkplug_protos.push(move sp)
     set_sp_proto_idx(mut engine, pid, new_idx)
-    proto.jit_entry = base_addr
     engine.stats.compiled += 1
     engine.stats.jit_ns += (std.perf.now_ns() - t0)
-    true
+    .Compiled(base_addr)
 }
 
 pub fn jit_compile_sparkplug_proto(
@@ -7870,7 +7902,7 @@ priv fn prepare_sparkplug_closure_call_from_regs(
         && !vm.protos[callee_pu].jit_disabled
         && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
     {
-        let _ = jit_compile_sparkplug_proto_with_ics(mut engine, mut vm.protos[callee_pu], vm.ics.get_var, vm.env.vars.len())
+        let _ = compile_vm_sparkplug(mut engine, mut vm, callee_pu)
     }
     let (entry_addr, callee_max_r16) = lookup_sparkplug_fresh_addr(
         engine,
@@ -10727,7 +10759,7 @@ priv fn prepare_sparkplug_closure_call(
         && !vm.protos[callee_pu].jit_disabled
         && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
     {
-        let _ = jit_compile_sparkplug_proto_with_ics(mut engine, mut vm.protos[callee_pu], vm.ics.get_var, vm.env.vars.len())
+        let _ = compile_vm_sparkplug(mut engine, mut vm, callee_pu)
     }
     let (entry_addr, callee_max_r16) = lookup_sparkplug_fresh_addr(
         engine,
@@ -10961,7 +10993,7 @@ priv fn sp_enter_call_cc_oneshot(
             && !vm.protos[callee_pu].jit_disabled
             && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
         {
-            let _ = jit_compile_sparkplug_proto_with_ics(mut engine, mut vm.protos[callee_pu], vm.ics.get_var, vm.env.vars.len())
+            let _ = compile_vm_sparkplug(mut engine, mut vm, callee_pu)
         }
         let (addr, max_r16) = lookup_sparkplug_fresh_addr(
             engine,
@@ -11103,7 +11135,7 @@ priv fn sp_enter_call_cc_multishot(
         && !vm.protos[callee_pu].jit_disabled
         && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
     {
-        let _ = jit_compile_sparkplug_proto_with_ics(mut engine, mut vm.protos[callee_pu], vm.ics.get_var, vm.env.vars.len())
+        let _ = compile_vm_sparkplug(mut engine, mut vm, callee_pu)
     }
     let (entry_addr, callee_max_r16) = lookup_sparkplug_fresh_addr(
         engine,
@@ -13621,18 +13653,12 @@ priv fn handle_sparkplug_burst_outcome(
 }
 
 priv fn try_compile_hot_proto(
-    mut engine: JitEngine,
-    mut proto: jolt.vm.bytecode.FnProto,
-    get_var_ics: [jolt.vm.bytecode.GetVarIC],
-    known_vars_len: u64
+    mut engine: JitEngine, mut vm: jolt.vm.eval.Vm, pu: u64
 ) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if engine.sparkplug_enabled && engine.immutable_protos && ((engine.target.arch is .Arm64) || (engine.target.arch is .X86_64)) {
-        if jit_compile_sparkplug_proto_with_ics(mut engine, mut proto, get_var_ics, known_vars_len) {
-            return true
-        }
-        return false
+        return compile_vm_sparkplug(mut engine, mut vm, pu)
     }
-    jit_compile_proto_auto(mut engine, mut proto)
+    jit_compile_proto_auto(mut engine, mut vm.protos[pu])
 }
 
 pub fn jit_run_scheduler_resumable(
@@ -13716,7 +13742,7 @@ pub fn jit_run_scheduler_resumable(
                         let pu = proto_id.to_u64()
                         if pu < vm.protos.len() && !vm.protos[pu].jit_disabled {
                             ensure_sparkplug_comp_hids(mut engine, vm)
-                            let _ = try_compile_hot_proto(mut engine, mut vm.protos[pu], vm.ics.get_var, vm.env.vars.len())
+                            let _ = try_compile_hot_proto(mut engine, mut vm, pu)
                         }
                         skip_jit_once = false
                         need_step = true
@@ -13858,7 +13884,7 @@ pub fn jit_run_scheduler_resumable(
                             || vm.protos[pu].backedge_count >= engine.hot_threshold)
                     {
                         ensure_sparkplug_comp_hids(mut engine, vm)
-                        let _ = jit_compile_sparkplug_proto_with_ics(mut engine, mut vm.protos[pu], vm.ics.get_var, vm.env.vars.len())
+                        let _ = compile_vm_sparkplug(mut engine, mut vm, pu)
                     }
                     if sp_has_proto(engine, pid) {
                         let spout = sparkplug_execute_burst(mut engine, mut vm, slot, slice_budget, driver)

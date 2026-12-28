@@ -32,10 +32,13 @@ priv fn resolve(table: [u64], base: u64, end: u64, word: u64) -> u64 {
     table[id * jolt.jit.runtime.OF_WORDS + jolt.jit.runtime.OF_WORD3]
 }
 
-priv fn active_regs(engine: jolt.jit.runtime.JitEngine, rc: u64) -> u64 {
+priv fn active_frame_count(engine: jolt.jit.runtime.JitEngine, rc: u64) -> u64 {
     if rc == jolt.jit.host.BAIL_NONE { return 0 }
     let fp = engine.sp_ctx[jolt.jit.host.CTX_FRAME_PTR]
-    let n = (fp - engine.burst_frames_addr) / jolt.jit.runtime.NF_BYTES + 1
+    (fp - engine.burst_frames_addr) / jolt.jit.runtime.NF_BYTES + 1
+}
+
+priv fn active_regs(engine: jolt.jit.runtime.JitEngine, n: u64) -> u64 {
     let size = 0u64
     for i in 0..n {
         let info = engine.burst_frames[i * jolt.jit.runtime.NF_WORDS + jolt.jit.runtime.NF_REGS_META]
@@ -44,12 +47,37 @@ priv fn active_regs(engine: jolt.jit.runtime.JitEngine, rc: u64) -> u64 {
     size
 }
 
-// The ordinary mirror fits a cons or a one/two-element vector in
-// the first three words, leaving the fourth for marking and forwarding.
+// The first three words hold the mirror header and up to two references.
+// Leave the fourth word for marking and forwarding.
 @inline
 pub fn rootless_vector_meta(count: u64) -> u64 {
     let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID | jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_ROOTLESS
     jolt.jit.compiler_arm64.SP_OBJ_VECTOR | (flags << 8) | (count << 16) | (count << 32)
+}
+
+pub fn closure_meta(pid: u32, count: u16) -> u64 {
+    jolt.jit.compiler_arm64.SP_OBJ_CLOSURE | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
+        | (count.to_u64() << 16) | (pid.to_u64() << 32)
+}
+
+// Capture descriptors are stable only for immutable prototypes. Keep
+// non-local or larger environments and the scalar replacement candidate
+// on their existing helper paths.
+pub fn plan_closures(
+    mut plan: jolt.jit.plan.JitPlan, protos: [jolt.vm.bytecode.FnProto], local_pc: u32
+) {
+    for i in 0..plan.insns.len() {
+        let .MakeClosure { dst, child_proto_id, .. } = plan.insns[i].op else { continue }
+        let pid = child_proto_id.to_u64()
+        if pid >= protos.len() || plan.insns[i].pc == local_pc { continue }
+        let captures = protos[pid].upvalues
+        let n = captures.len()
+        if n > 2 || (n >= 1 && (!captures[0].is_local || captures[0].index >= plan.max_regs))
+            || (n >= 2 && (!captures[1].is_local || captures[1].index >= plan.max_regs)) { continue }
+        let first = if n >= 1 { captures[0].index } else { 0u16 }
+        let second = if n >= 2 { captures[1].index } else { 0u16 }
+        plan.insns[i].op = .MakeClosure { dst, child_proto_id, locals: .Some((n.to_u16(), first, second)) }
+    }
 }
 
 priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64) -> u32 {
@@ -58,6 +86,14 @@ priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64) -> u3
     if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CONS {
         return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Cons {
             first: a, more: b, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CLOSURE {
+        let n = (header >> 16).to_u16()
+        assert n <= 2
+        let upvalues: Vec<jolt.vm.value.JVal> = if n == 0 { [] } else if n == 1 { [a] } else { [a, b] }
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Closure {
+            proto_id: (header >> 32).to_u32(), upvalues: move upvalues, meta: jolt.vm.value.JVal.nil()
         })
     }
     let count = (header >> 32).to_u32()
@@ -95,12 +131,17 @@ pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.He
 
     // For the remaining cells, publish only the graph reachable from
     // registers, the result and pending stores. Edges always point back.
-    let regs = active_regs(engine, rc)
+    let frames = active_frame_count(engine, rc)
+    let regs = active_regs(engine, frames)
     let out = engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD]
     let pending = engine.sp_ctx[jolt.jit.host.CTX_PENDING_STORE]
     let val_idx = pending.to_u32().to_u64() * jolt.jit.runtime.OF_WORDS + jolt.jit.runtime.OF_WORD1
     let staged = engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN]
     for i in 0..regs { mark(mut engine.obj_fast, base, end, engine.burst_regs[i]) }
+    // A tail call can overwrite the register that held its own closure.
+    for i in 0..frames {
+        mark(mut engine.obj_fast, base, end, engine.burst_frames[i * jolt.jit.runtime.NF_WORDS + jolt.jit.runtime.NF_CLOSURE])
+    }
     mark(mut engine.obj_fast, base, end, out)
     if pending != 0 {
         let v = engine.obj_fast[val_idx]
@@ -135,6 +176,10 @@ pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.He
     }
     for i in 0..regs {
         engine.burst_regs[i] = resolve(engine.obj_fast, base, end, engine.burst_regs[i])
+    }
+    for i in 0..frames {
+        let f = i * jolt.jit.runtime.NF_WORDS + jolt.jit.runtime.NF_CLOSURE
+        engine.burst_frames[f] = resolve(engine.obj_fast, base, end, engine.burst_frames[f])
     }
     engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD] = resolve(engine.obj_fast, base, end, out)
     if pending != 0 {

@@ -183,7 +183,7 @@ priv fn interpret(
                 if depth == 0 || env + idx.to_u64() >= b.captures.len() { return .Err(()) }
                 regs[dst.to_u64()] = b.captures[env + idx.to_u64()]
             }
-            .MakeClosure { dst, child_proto_id } => {
+            .MakeClosure { dst, child_proto_id, .. } => {
                 if child_proto_id.to_u64() >= vm.protos.len() { return .Err(()) }
                 let start = b.captures.len()
                 for up in vm.protos[child_proto_id.to_u64()].upvalues {
