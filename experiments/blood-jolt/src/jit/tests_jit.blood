@@ -6265,6 +6265,35 @@ test "jolt_jit_vector_sequence_values_and_branch_only_calls" {
                     assert idx == (if op == jolt.vm.bytecode.OP_SEQ || arg == cons { start } else { start + 1u32 })
                 }
             }
+            // The first advance from seq can use a growth hint. A fork
+            // must still see the same element through a fresh view,
+            // including after pop produced a stack mirror.
+            for popped in [false, true] {
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("fork-seq-start", "test", 6)
+                pb.add_arity(1, false)
+                if popped {
+                    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 1, 0, 0)
+                    pb.emit_call_host(0, jolt.vm.eval.HFN_ST_POP, 1)
+                }
+                pb.emit_abc(jolt.vm.bytecode.OP_SEQ, 1, 0, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_NEXT, 2, 1, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_REST, 3, 1, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 4, 2, 3)
+                let aliased = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 4)
+                pb.emit_abc(jolt.vm.bytecode.OP_FIRST, 4, 2, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_FIRST, 5, 3, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5, 4, 5)
+                let mismatch = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5)
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 4, 0, 0)
+                for j in [aliased, mismatch] { pb.patch_jump(j, pb.pc()) }
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                for arg in [v, sv] {
+                    let (res, _, _, _) = run_sparkplug_test_vm(mut vm, pid, [arg], 10000, 1)
+                    assert res == .Ok(jolt.vm.value.JVal.fixnum(if arg == v { 1 } else { 2 }))
+                }
+            }
             // A trusted seq call can test for presence without allocation.
             // As soon as either successor uses the returned value, it must
             // take the normal SeqOp path and expose a VecSeq instead.

@@ -8682,21 +8682,7 @@ priv fn fast_sp_user_host_leaf(
                     engine.burst_regs[dst_idx] = vm.heap.empty_list_val.word
                     return 1u8
                 }
-                let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .VecSeq {
-                    vec_val
-                    idx: idx + 32u32
-                    end
-                    rev: false
-                    meta: jolt.vm.value.JVal.nil()
-                })
-                engine.burst_regs[dst_idx] = jolt.vm.value.JVal.obj_id(oid).word
-                let ou = oid.to_u64()
-                if ou < of_len {
-                    engine.obj_fast[ou * OF_WORDS + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_OTHER_NON_LAZY | v_flag
-                    return 1u8
-                }
-                jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-                return 2u8
+                return fast_sp_single_vec_seq(mut engine, mut vm.heap, dst_idx, vec_val, idx + 32u32, end, false)
             }
             _ => {
                 engine.burst_regs[dst_idx] = vm.heap.empty_list_val.word
@@ -8933,6 +8919,40 @@ priv fn fast_sp_queue_advance(
         rev, .Queue { front, rear, count, meta })
 }
 
+// seq and chunk-rest create the same single view as an isolated
+// next/rest. Publish it directly and seed the ordinary walker's hint.
+// No successor is allocated until the first advance, and a second
+// traversal of the same view starts from width one again.
+@overflow(wrap)
+priv fn fast_sp_single_vec_seq(
+    mut engine: JitEngine, mut heap: jolt.vm.heap.Heap, dst: u64,
+    vec_val: jolt.vm.value.JVal, idx: u32, end: u32, rev: bool
+) -> u8 {
+    if idx >= end {
+        engine.burst_regs[dst] = jolt.vm.value.JVal.nil().word
+        return 1u8
+    }
+    let pos = if rev { end - 1u32 } else { idx }
+    let .Ok(first) = jolt.vm.ops.vec_nth(heap, vec_val, pos) else { return 0u8 }
+    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .VecSeq {
+        vec_val, idx, end, rev, meta: jolt.vm.value.JVal.nil()
+    })
+    engine.burst_regs[dst] = jolt.vm.value.JVal.obj_id(oid).word
+    let ou = oid.to_u64()
+    if ou >= engine.obj_fast_len {
+        jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+        return 2u8
+    }
+    let off = ou * OF_WORDS
+    engine.obj_fast[off + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
+        | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+        | (2u64 << WALK_HINT_SHIFT) | ((end - idx).to_u64() << 32u64)
+    engine.obj_fast[off + OF_WORD1] = first.word
+    engine.obj_fast[off + OF_WORD2] = 0u64
+    engine.obj_fast[off + OF_WORD3] = 0u64
+    1u8
+}
+
 // Serve a run of next/rest/pop calls with one host transition per leaf.
 // Every view is an ordinary immutable heap object. Word 2
 // holds an optional, single-use successor in the mirror only. GC discards
@@ -8976,6 +8996,10 @@ priv fn fast_sp_vector_advance(
     }
     let limit = jolt.vm.heap.VEC_BRANCH_FACTOR
     let n = std.num.min((end - idx - 1u32).to_u64(), std.num.min(width.to_u64(), limit)).to_u32()
+    if n == 1u32 && (walk is .Seq) {
+        return fast_sp_single_vec_seq(mut engine, mut heap, dst, vec_val,
+            if rev { idx } else { idx + 1u32 }, if rev { end - 1u32 } else { end }, rev)
+    }
     let from = if rev { end - 1u32 - n } else { idx + 1u32 }
     let words: [u64; 32] = [0u64; 32]
     let pos = 0u32
@@ -10546,32 +10570,38 @@ priv fn fast_sp_seq_op_leaf(
     let of_len = engine.obj_fast_len
     let v_flag = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64
     let src = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b] }
-    if (op_c == 2u64 || op_c == 3u64) && src.is_obj() {
+    if op_c != 1u64 && src.is_obj() {
         let sou = src.as_obj_id().to_u64()
         if sou < vm.heap.objs.len() && vm.heap.objs[sou].alive {
             match vm.heap.objs[sou].obj {
-                .VecSeq { vec_val, idx, end, rev, .. } => {
+                .VecSeq { vec_val, idx, end, rev, .. } if op_c != 0u64 => {
                     return fast_sp_vector_advance(
                         mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, vec_val, idx, end, rev, .Seq
                     )
                 }
-                .Queue { .. } => {
+                .Queue { .. } if op_c != 0u64 => {
                     let rc = fast_sp_queue_advance(mut engine, mut vm.heap, src, cur_local_base + op_a)
                     if rc != 0u8 { return rc }
                 }
-                // Both next and rest return seqs. A subvector has
+                // seq, next and rest return seqs. A subvector has
                 // different observable identity, predicates and conj.
                 .Vector { count, .. } => {
+                    if op_c == 0u64 {
+                        return fast_sp_single_vec_seq(mut engine, mut vm.heap, cur_local_base + op_a, src, 0u32, count, false)
+                    }
                     return fast_sp_vector_advance(
                         mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, src, 0u32, count, false, .Seq
                     )
                 }
                 .SubVec { vec_val, start, end, .. } => {
+                    if op_c == 0u64 {
+                        return fast_sp_single_vec_seq(mut engine, mut vm.heap, cur_local_base + op_a, vec_val, start, end, false)
+                    }
                     return fast_sp_vector_advance(
                         mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, vec_val, start, end, false, .Seq
                     )
                 }
-                .LongRange { cur, end, step, .. } => {
+                .LongRange { cur, end, step, .. } if op_c != 0u64 => {
                     let cnt = jolt.vm.ops.range_long_count(cur, end, step)
                     if cnt > 1u64 {
                         let no_ovf = (step > 0i64 && cur <= std.i64.MAX - step)
