@@ -9312,9 +9312,10 @@ test "jolt_jit_mut_cell_publishes_staged_cons_to_outer_arena" {
             pb.add_arity(1, false)
             pb.emit_load_fixnum(4, 42)
             pb.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 5, 0, 0)
-            // Consume both reserved ids before allocating into the staging window.
-            pb.emit_call_host(3, jolt.vm.eval.HFN_ST_CONS, 2)
-            pb.emit_call_host(3, jolt.vm.eval.HFN_ST_CONS, 2)
+            // Exhaust the real ids before allocating into the staging window.
+            for _ in 0..jolt.jit.cells.RESERVED {
+                pb.emit_call_host(3, jolt.vm.eval.HFN_ST_CONS, 2)
+            }
             pb.emit_load_fixnum(2, 41)
             pb.emit_call_host(1, jolt.vm.eval.HFN_ST_CONS, 2)
             pb.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0, 1, 0)
