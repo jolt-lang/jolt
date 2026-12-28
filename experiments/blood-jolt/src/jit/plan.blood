@@ -125,6 +125,8 @@ pub enum PlanOp {
     EndFinally
     PushBinding { base_reg: u16, count: u16 }
     PopBindings
+    CallCcOneshot { ret_reg: u16, fn_reg: u16 }
+    CallCcMultishot { ret_reg: u16, fn_reg: u16 }
     BailoutBoundary { orig_op: u8 }
 }
 
@@ -419,6 +421,8 @@ priv fn decode_inner_op(
         jolt.vm.bytecode.OP_END_FINALLY if sparkplug_mode => .Ok(.EndFinally)
         jolt.vm.bytecode.OP_PUSH_BINDING if sparkplug_mode => .Ok(.PushBinding { base_reg: a, count: b })
         jolt.vm.bytecode.OP_POP_BINDINGS if sparkplug_mode => .Ok(.PopBindings)
+        jolt.vm.bytecode.OP_CALL_CC_ONESHOT if sparkplug_mode => .Ok(.CallCcOneshot { ret_reg: a, fn_reg: b })
+        jolt.vm.bytecode.OP_CALL_CC_MULTISHOT if sparkplug_mode => .Ok(.CallCcMultishot { ret_reg: a, fn_reg: b })
         _ => .Ok(.BailoutBoundary { orig_op: op })
     }
 }
@@ -602,6 +606,10 @@ priv fn note_op_regs(
                 update_max_reg((base_reg.to_u64() + count.to_u64() * 2u64 - 1u64).to_u16(), mut max_seen, mut any_seen)
             }
         }
+        .CallCcOneshot { ret_reg, fn_reg } | .CallCcMultishot { ret_reg, fn_reg } => {
+            update_max_reg(ret_reg, mut max_seen, mut any_seen)
+            update_max_reg(fn_reg, mut max_seen, mut any_seen)
+        }
         _ => ()
     }
 }
@@ -624,7 +632,8 @@ priv fn plan_op_ends_block(op: PlanOp) -> bool {
         | .Deref { .. } | .MakeMutCell { .. } | .LoadMutCell { .. } | .StoreMutCell { .. }
         | .Eq { .. } | .Div { .. } | .SwitchSlow { .. }
         | .PushHandler { .. } | .PopHandler | .Throw { .. } | .EndFinally
-        | .PushBinding { .. } | .PopBindings => true
+        | .PushBinding { .. } | .PopBindings
+        | .CallCcOneshot { .. } | .CallCcMultishot { .. } => true
         _ => false
     }
 }
@@ -659,7 +668,8 @@ priv fn accumulate_effects(
         }
         .BailoutBoundary { .. }
         | .PushHandler { .. } | .PopHandler | .Throw { .. } | .EndFinally
-        | .PushBinding { .. } | .PopBindings => {
+        | .PushBinding { .. } | .PopBindings
+        | .CallCcOneshot { .. } | .CallCcMultishot { .. } => {
             may_call = true
             may_allocate = true
             may_mutate = true

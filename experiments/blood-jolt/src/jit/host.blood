@@ -223,7 +223,22 @@ pub const CTX_CALL_STUB_ADDR: u64 = 39
 pub const CTX_TAIL_CALL_STUB_ADDR: u64 = 40
 pub const CTX_RETURN_STUB_ADDR: u64 = 41
 pub const CTX_MULTI_FIBER_LAZY: u64 = 42
-pub const CTX_SLOT_COUNT: u64 = 43
+pub const CTX_MAP_POOL_PTR: u64 = 43
+pub const CTX_MAP_POOL_LEN: u64 = 44
+pub const CTX_FIELD_IC_PTR: u64 = 45
+pub const CTX_FIELD_IC_LEN: u64 = 46
+pub const CTX_KW_IC_PTR: u64 = 47
+pub const CTX_KW_IC_LEN: u64 = 48
+pub const CTX_PROTO_IC_PTR: u64 = 49
+pub const CTX_PROTO_IC_LEN: u64 = 50
+pub const CTX_PROTO_VER_PTR: u64 = 51
+pub const CTX_PROTO_VER_LEN: u64 = 52
+pub const CTX_MAP_GET_STUB_ADDR: u64 = 53
+pub const CTX_VEC_TRIE_PTR: u64 = 54
+pub const CTX_VEC_TRIE_LEN: u64 = 55
+pub const CTX_VEC_NODE_OFF_PTR: u64 = 56
+pub const CTX_VEC_NODE_OFF_LEN: u64 = 57
+pub const CTX_SLOT_COUNT: u64 = 58
 
 // Bail phases (`CTX_BAIL_PHASE`)
 pub const BAIL_PHASE_BEFORE_INSN: u64 = 0
