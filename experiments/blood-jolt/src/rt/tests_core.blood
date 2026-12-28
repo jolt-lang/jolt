@@ -3577,6 +3577,29 @@ test "jolt_rt_core_lazy_chunk_primitive_boundaries_and_fallback" {
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
 
+test "jolt_rt_core_numeric_fold_batches_rebind_and_promotion" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (do
+      (defn plus-sq [a b] (+ a (* b b)))
+      (defn combine [a b] (mod (plus-sq a b) -99991))
+      (def data (vec (range 4800)))
+      (let [src (range 100 -200 -3)
+            later (assoc data 4510 0.5)
+            calls (atom 0)]
+        (and (= -14760 (reduce combine 0 src) (reduce combine 0 (vec src)))
+             (= -2173 (reduce combine 5 data))
+             (= 36832140700.25 (reduce plus-sq 0 later))
+             (= -95141 (with-redefs [plus-sq (fn [x y] (swap! calls inc) (- x y))]
+                         (reduce combine 0 src)))
+             (= 100 @calls)
+             (= :zero (try (reduce (fn [a b] (+ a (quot 1 (- b 4510)))) 0 data)
+                           (catch Throwable _ :zero)))
+             (= 140737488355517 (reduce (fn [a x] (+ a x)) 140737488355327 (range 20))))))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
 test "jolt_rt_core_vector_fold_pure_appends_and_escape" {
     let (vm, rt) = boot_vm()
     let src = """
@@ -3600,7 +3623,7 @@ test "jolt_rt_core_vector_fold_pure_appends_and_escape" {
     assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
     let rf = var_val(vm, "user", "append-step")
     let input = var_val(vm, "user", "inputs")
-    let out = jolt.vm.chunk_math.try_edit(mut vm, rf, vm.heap.empty_vec_val, input, 0)
+    let out = jolt.vm.chunk_math.try_indexed(mut vm, rf, vm.heap.empty_vec_val, input, 0)
     assert out.is_obj() && jolt.vm.ops.vec_count(vm.heap, out) == 620
     assert jolt.vm.ops.vec_nth(vm.heap, out, 619).ok() == .Some(fx(209))
 }
@@ -3636,7 +3659,7 @@ test "jolt_rt_core_vector_edit_fold_persistence_and_fallback" {
     let reducer = var_val(vm, "user", "bump-index")
     let input = var_val(vm, "user", "base-acc")
     let edits = var_val(vm, "user", "edits")
-    let out = jolt.vm.chunk_math.try_edit(mut vm, reducer, input, edits, 0)
+    let out = jolt.vm.chunk_math.try_indexed(mut vm, reducer, input, edits, 0)
     assert out.is_obj() && out.word != input.word
     assert jolt.vm.ops.vec_nth(vm.heap, out, 10).ok() == .Some(fx(490))
     assert jolt.vm.ops.vec_nth(vm.heap, input, 10).ok() == .Some(fx(10))

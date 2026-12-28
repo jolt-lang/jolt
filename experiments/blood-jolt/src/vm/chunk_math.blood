@@ -282,22 +282,36 @@ priv fn prepare_expr(
     false
 }
 
-// Reduce a bounded indexed input into a private vector. Any miss drops
-// the private transient and the original persistent arguments are replayed
-// by reduce. In particular a late non-fixnum or invalid index never exposes
-// partially updated data. Transients discard metadata, so skip it here.
-pub fn try_edit(
+@inline(always)
+priv fn reduce_words(mut plan: Program, init: i64, words: [u64]) -> i64 {
+    let acc = init
+    for word in words {
+        let item = jolt.vm.value.JVal { word }
+        if !item.is_fixnum() { return MISS }
+        acc = run(mut plan, acc, item.as_fixnum())
+        if acc == MISS { return MISS }
+    }
+    acc
+}
+
+// Reduce a bounded indexed input into a numeric accumulator or a private
+// vector. Any miss drops the speculative result, so reduce can replay this
+// batch with the original arguments, including late errors or promotion.
+pub fn try_indexed(
     mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.value.JVal,
     coll: jolt.vm.value.JVal, start: i64
 ) -> jolt.vm.value.JVal {
     let miss = jolt.vm.value.JVal.nil()
-    if !init.is_obj() || !coll.is_obj() || start < 0 { return miss }
-    let u = init.as_obj_id().to_u64()
+    if !coll.is_obj() || start < 0 { return miss }
+    if !init.is_fixnum() {
+        if !init.is_obj() { return miss }
+        let u = init.as_obj_id().to_u64()
+        if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return miss }
+        let .Vector { meta, .. } = vm.heap.objs[u].obj else { return miss }
+        if !meta.is_nil() { return miss } // Transients discard metadata.
+    }
     let v = coll.as_obj_id().to_u64()
-    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive
-        || v >= vm.heap.objs.len() || !vm.heap.objs[v].alive { return miss }
-    let .Vector { meta, .. } = vm.heap.objs[u].obj else { return miss }
-    if !meta.is_nil() { return miss }
+    if v >= vm.heap.objs.len() || !vm.heap.objs[v].alive { return miss }
     let (n, first, stride) = match vm.heap.objs[v].obj {
         .LongRange { cur, end, step, .. } => {
             let n = jolt.vm.ops.range_long_count(cur, end, step)
@@ -314,6 +328,28 @@ pub fn try_edit(
     }
     if n < 8 { return miss }
     let plan = Program.new()
+    if init.is_fixnum() {
+        if !prepare(mut plan, vm, f, 2) { return miss }
+        let acc = init.as_fixnum()
+        if stride == 0 {
+            let pos = first.to_u64()
+            let end = pos + n
+            while pos < end {
+                let .Some(words) = jolt.vm.ops.vec_chunk(vm.heap, coll, pos.to_u32()) else { return miss }
+                let size = std.num.min(end - pos, words.len())
+                if size == 0 { return miss }
+                acc = reduce_words(mut plan, acc, words[0..size])
+                if acc == MISS { return miss }
+                pos += size
+            }
+        } else {
+            for i in 0..n {
+                acc = run(mut plan, acc, first + i.to_i64() * stride)
+                if acc == MISS { return miss }
+            }
+        }
+        return jolt.vm.value.JVal.fixnum(acc)
+    }
     let next = 2u8
     let fuel = 64u8
     let lookup = miss
@@ -363,12 +399,6 @@ pub fn try_reduce(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.valu
     if words.len() < n { return miss }
     let plan = Program.new()
     if !prepare(mut plan, vm, f, 2) { return miss }
-    let acc = init.as_fixnum()
-    for i in 0..n {
-        let item = jolt.vm.value.JVal { word: words[i] }
-        if !item.is_fixnum() { return miss }
-        acc = run(mut plan, acc, item.as_fixnum())
-        if acc == MISS { return miss }
-    }
-    jolt.vm.value.JVal.fixnum(acc)
+    let acc = reduce_words(mut plan, init.as_fixnum(), words[0..n])
+    if acc == MISS { miss } else { jolt.vm.value.JVal.fixnum(acc) }
 }

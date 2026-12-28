@@ -6336,10 +6336,9 @@ priv fn fast_eval_small(
         }
         HFN_ST_TRY_FOLD => {
             if argc != 4 { return .Some(.Ok(nil_v)) }
-            if a1.is_obj() && a3.is_fixnum() {
-                return .Some(.Ok(jolt.vm.chunk_math.try_edit(mut vm, a0, a1, a2, a3.as_fixnum())))
-            }
-            .Some(.Ok(jolt.vm.fold.try_fold(vm, a0, a1, a2, a3)))
+            let simple = jolt.vm.fold.try_fold(vm, a0, a1, a2, a3)
+            if !simple.is_nil() || !a3.is_fixnum() { return .Some(.Ok(simple)) }
+            .Some(.Ok(jolt.vm.chunk_math.try_indexed(mut vm, a0, a1, a2, a3.as_fixnum())))
         }
         HFN_ST_REDUCE_KV_ENTRIES => {
             if argc == 0u64 || a0.is_nil() {
