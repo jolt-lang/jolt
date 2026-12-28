@@ -93,16 +93,17 @@ priv fn expand_for_nested(
     mut rt: jolt.rt.core_natives.RuntimeHost,
     pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal, Vec<(str, jolt.vm.value.JVal)>)],
     idx: u64,
-    body_expr: jolt.vm.value.JVal
+    body_expr: jolt.vm.value.JVal,
+    outer_rest: jolt.vm.value.JVal
 ) -> jolt.vm.value.JVal {
-    if idx >= pairs.len() {
-        return mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "list"), body_expr])
-    }
     let pat = pairs[idx].0
     let seq_expr = pairs[idx].1
     let mods = pairs[idx].2
-    let inner_expr = expand_for_nested(mut vm, mut rt, pairs, idx + 1, body_expr)
 
+    // Nested iterators return the outer lazy tail on exhaustion or :while.
+    // This is the same order as (concat inner (iter (rest s))), without
+    // wrapping and copying every inner result once per enclosing binding.
+    let tail = if idx == 0 { jolt.vm.value.JVal.nil() } else { gensym_v(mut vm, mut rt, "for_tail") }
     let iter_sym = gensym_v(mut vm, mut rt, "for_iter")
     let xs_sym = gensym_v(mut vm, mut rt, "for_xs")
     let s_sym = gensym_v(mut vm, mut rt, "for_s")
@@ -115,11 +116,7 @@ priv fn expand_for_nested(
             rest_call
         ])
     } else {
-        mk_list(mut vm.heap, [
-            mk_sym(mut vm.heap, .Some("clojure.core"), "concat"),
-            inner_expr,
-            rest_call
-        ])
+        expand_for_nested(mut vm, mut rt, pairs, idx + 1, body_expr, rest_call)
     }
 
     // Wrap modifiers in reverse order (:let, :when, :while)
@@ -129,35 +126,43 @@ priv fn expand_for_nested(
         let mkind = mods[mi].0
         let mval = mods[mi].1
         if mkind == "let" {
-            step_body = mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "let"), mval, step_body])
+            step_body = mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("clojure.core"), "let"), mval, step_body])
         } else if mkind == "when" {
             step_body = mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "if"), mval, step_body, rest_call])
         } else if mkind == "while" {
-            step_body = mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "if"), mval, step_body, jolt.vm.value.JVal.nil()])
+            step_body = mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "if"), mval, step_body, tail])
         }
     }
 
     let let_pat = mk_list(mut vm.heap, [
-        mk_sym(mut vm.heap, .None, "let"),
+        mk_sym(mut vm.heap, .Some("clojure.core"), "let"),
         mk_vec(mut vm.heap, [pat, mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("clojure.core"), "first"), s_sym])]),
         step_body
     ])
     let if_seq = mk_list(mut vm.heap, [
-        mk_sym(mut vm.heap, .None, "let"),
+        mk_sym(mut vm.heap, .None, "let*"),
         mk_vec(mut vm.heap, [s_sym, mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("clojure.core"), "seq"), xs_sym])]),
-        mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "if"), s_sym, let_pat, jolt.vm.value.JVal.nil()])
+        mk_list(mut vm.heap, [mk_sym(mut vm.heap, .None, "if"), s_sym, let_pat, tail])
     ])
     let lazy_body = mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("clojure.core"), "lazy-seq"), if_seq])
     let fn_form = mk_list(mut vm.heap, [
-        mk_sym(mut vm.heap, .None, "fn"),
+        mk_sym(mut vm.heap, .None, "fn*"),
         iter_sym,
         mk_vec(mut vm.heap, [xs_sym]),
         lazy_body
     ])
+    // Evaluate the inner source once, before computing the outer rest.
+    // Keep the tail in the iterator closure, shared by all its lazy steps.
+    let source = if idx == 0 { seq_expr } else { gensym_v(mut vm, mut rt, "for_source") }
+    let bindings = if idx == 0 {
+        mk_vec(mut vm.heap, [iter_sym, fn_form])
+    } else {
+        mk_vec(mut vm.heap, [source, seq_expr, tail, outer_rest, iter_sym, fn_form])
+    }
     mk_list(mut vm.heap, [
-        mk_sym(mut vm.heap, .None, "let"),
-        mk_vec(mut vm.heap, [iter_sym, fn_form]),
-        mk_list(mut vm.heap, [iter_sym, seq_expr])
+        mk_sym(mut vm.heap, .None, "let*"),
+        bindings,
+        mk_list(mut vm.heap, [iter_sym, source])
     ])
 }
 
@@ -193,13 +198,13 @@ priv fn macro_for(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeH
     // Fast path (#1255): single binding with no modifiers -> (clojure.core/map (fn [pat] body) expr)
     if pairs.len() == 1 && pairs[0].2.is_empty() {
         let fn_form = mk_list(mut vm.heap, [
-            mk_sym(mut vm.heap, .None, "fn"),
+            mk_sym(mut vm.heap, .Some("clojure.core"), "fn"),
             mk_vec(mut vm.heap, [pairs[0].0]),
             body_expr
         ])
         return .Ok(mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("clojure.core"), "map"), fn_form, pairs[0].1]))
     }
-    .Ok(expand_for_nested(mut vm, mut rt, pairs.view_of(), 0, body_expr))
+    .Ok(expand_for_nested(mut vm, mut rt, pairs.view_of(), 0, body_expr, jolt.vm.value.JVal.nil()))
 }
 
 priv fn macro_io_bang(mut vm: jolt.vm.eval.Vm, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {

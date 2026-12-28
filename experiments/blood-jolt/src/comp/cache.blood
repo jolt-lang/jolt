@@ -4,7 +4,7 @@ namespace jolt.comp.cache
 //
 // Header layout (56 bytes, little-endian):
 //   [0..4]   magic                : "JBC1" (4 bytes)
-//   [4..8]   cache_format_version : u32 = 4
+//   [4..8]   cache_format_version : u32 = 5
 //   [8..12]  opcode_version       : u32 (from jolt.vm.image.OPCODE_VERSION)
 //   [12..16] value_layout_version : u32 (from jolt.vm.image.VALUE_LAYOUT_VERSION)
 //   [16..20] heap_schema_version  : u32 (from jolt.vm.image.HEAP_SCHEMA_VERSION)
@@ -23,7 +23,8 @@ namespace jolt.comp.cache
 // Version 2 uses indexed reads for fixed-position destructuring.
 // Version 3 stops doseq at the first failed :while guard at each level.
 // Version 4 lowers lazy-seq* to the builtin lazy cell constructor.
-pub const CACHE_FORMAT_VERSION: u32 = 4
+// Version 5 threads the remaining outer sequence through nested for iterators.
+pub const CACHE_FORMAT_VERSION: u32 = 5
 pub const HEADER_SIZE: u64 = 56
 
 // Framed section tags
