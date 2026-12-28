@@ -417,6 +417,25 @@ test "jolt_rt_core_collections_and_transients" {
 // 3. Sequences, combinators & transducers
 // ============================================================================
 
+test "jolt_rt_core_map_entry_vector_interface" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [e (first {:x 7})
+          s (seq e)
+          r (rest e)
+          n (next e)]
+      [(map-entry? e) (vector? e) (indexed? e) (reversible? e) (associative? e) (ifn? e)
+       (map-entry? (vec e)) (seq? e) (identical? s e) (chunked-seq? s)
+       s r n (list? r) (seq? n) (identical? n r) (next n) (rest r)
+       (get e 1) (get e 2 :nf) (contains? e 1) (find e 0) (e 0) (apply e [1])
+       (peek e) (pop e) (assoc e 1 4) (assoc e 2 8) (conj e 9) (rseq e)
+       (subvec e 0 1) (empty e) (mapv inc r) (first (next (cons :before e))) e])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[true true true true true true false false false true (:x 7) (7) (7) false true false nil () 7 :nf true [0 :x] :x 7 7 [:x] [:x 4] [:x 7 8] [:x 7 9] (7 :x) [:x] nil [8] :x [:x 7]]")
+}
+
 test "jolt_rt_core_nth_index_overflow" {
     let (vm, rt) = boot_vm()
     let src = """

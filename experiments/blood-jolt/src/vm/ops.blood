@@ -4446,6 +4446,15 @@ pub fn compare_vals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.v
 // Persistent & Transient 32-way Vector Trie
 // ============================================================================
 
+// Entries implement the public vector operations without a vector trie.
+// Keep storage checks (catvec, transient edits, vec identity) narrower.
+pub fn is_persistent_vector(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    u < heap.objs.len() && heap.objs[u].alive &&
+        (heap.objs[u].obj is .Vector { .. } | .SubVec { .. } | .MapEntry { .. })
+}
+
 pub fn is_vector_or_subvec(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() {
         return false
@@ -5597,6 +5606,9 @@ pub fn vec_conj(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: jolt.v
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .Err("invalid vector")
     }
+    if heap.objs[u].obj is .MapEntry { key, val } {
+        return .Ok(vec_from_slice(mut heap, [key, val, item]))
+    }
     if heap.objs[u].obj is .SubVec { meta, .. } {
         return subvec_conj_with_meta(mut heap, v, item, meta)
     }
@@ -5700,6 +5712,14 @@ pub fn vec_assoc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32, v
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .Err("invalid vector")
     }
+    if heap.objs[u].obj is .MapEntry { key, val: old } {
+        return match idx {
+            0 => .Ok(vec_from_slice(mut heap, [val, old]))
+            1 => .Ok(vec_from_slice(mut heap, [key, val]))
+            2 => .Ok(vec_from_slice(mut heap, [key, old, val]))
+            _ => .Err("IndexOutOfBoundsException")
+        }
+    }
     if heap.objs[u].obj is .SubVec { vec_val, start, end, meta } {
         let len = end - start
         if idx == len {
@@ -5755,6 +5775,9 @@ pub fn vec_pop(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jol
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .Err("invalid vector")
+    }
+    if heap.objs[u].obj is .MapEntry { key, .. } {
+        return .Ok(vec_from_slice(mut heap, [key]))
     }
     if heap.objs[u].obj is .SubVec { vec_val, start, end, meta } {
         if end == start {
@@ -5877,6 +5900,11 @@ pub fn vec_pop(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jol
 
 pub fn vec_subvec(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, start: u32, end: u32) -> Result<jolt.vm.value.JVal, str> {
     if !is_vector_or_subvec(heap, v) {
+        if is_persistent_vector(heap, v) && heap.objs[v.as_obj_id().to_u64()].obj is .MapEntry { key, val } {
+            if start > end || end > 2 { return .Err("IndexOutOfBoundsException") }
+            let pair = [key, val]
+            return .Ok(vec_from_slice(mut heap, pair[start.to_u64()..end.to_u64()]))
+        }
         return .Err("ClassCastException: subvec requires persistent vector")
     }
     let cnt = vec_count(heap, v)
@@ -9670,7 +9698,7 @@ pub fn coll_get(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, key: jolt.vm.val
             }
         }
     }
-    if is_vector_or_subvec(heap, v) {
+    if is_persistent_vector(heap, v) {
         if as_i64_exact(heap, key) is .Some(idx) {
             if idx >= 0 {
                 return vec_nth(heap, v, idx.to_u32()).ok() ?? not_found
@@ -9695,7 +9723,7 @@ pub fn coll_conj(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: jolt.
         .VecSeq { .. } => .Ok(jolt.vm.heap.alloc_obj(mut heap, .Cons {
             first: item, more: v, meta: jolt.vm.value.JVal.nil()
         }))
-        .Vector { .. } | .SubVec { .. } => vec_conj(mut heap, v, item)
+        .Vector { .. } | .SubVec { .. } | .MapEntry { .. } => vec_conj(mut heap, v, item)
         .HashSet { .. } | .SortedSet { .. } => set_conj(mut heap, v, item)
         .Queue { .. } => queue_conj(mut heap, v, item)
         .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
@@ -9731,7 +9759,7 @@ pub fn coll_assoc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, key: jolt.
     if is_map_val(heap, v) {
         return map_assoc(mut heap, v, key, val)
     }
-    if is_vector_or_subvec(heap, v) {
+    if is_persistent_vector(heap, v) {
         let .Some(idx) = as_i64_exact(heap, key) else {
             return .Err("IllegalArgumentException: Key must be integer")
         }
@@ -10132,7 +10160,7 @@ pub fn coll_assoc_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, key:
     if is_map_val(heap, v) {
         return map_assoc_owned(mut heap, v, key, val)
     }
-    if is_vector_or_subvec(heap, v) {
+    if is_persistent_vector(heap, v) {
         let .Some(idx) = as_i64_exact(heap, key) else {
             return .Err("IllegalArgumentException: Key must be integer")
         }

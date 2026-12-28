@@ -7696,7 +7696,7 @@ priv fn invoke_method_rt(
         if mname == "fn" && rest.is_empty() {
             let vval = jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid)
             let is_ifn = vval.is_host_fn() || vval.is_keyword() || vval.is_sym_spelling() || vval.is_var()
-                || (vval.is_obj() && (vm.heap.objs[vval.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod(_) | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. }))
+                || (vval.is_obj() && (vm.heap.objs[vval.as_obj_id().to_u64()].obj is .Closure { .. } | .Multimethod(_) | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. } | .MapEntry { .. }))
             if is_ifn { return .Ok(vval) }
             let cls = val_class_name_for_err(vm, rt, vval)
             return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "class $cls cannot be cast to class clojure.lang.IFn"))
@@ -9316,7 +9316,7 @@ priv fn dispatch_clojure_core(
     if name == "ifn?" {
         let v = if args.is_empty() { nil_v } else { args[0] }
         let ok = v.is_host_fn() || v.is_keyword() || v.is_sym_spelling() || v.is_var()
-            || (v.is_obj() && (vm.heap.objs[v.as_obj_id().to_u64()].obj is .Closure { .. } | .Symbol { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. } | .RecordInstance { .. } | .TransientVector { .. } | .TransientMap { .. } | .TransientSet { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod(_)))
+            || (v.is_obj() && (vm.heap.objs[v.as_obj_id().to_u64()].obj is .Closure { .. } | .Symbol { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Vector { .. } | .SubVec { .. } | .MapEntry { .. } | .RecordInstance { .. } | .TransientVector { .. } | .TransientMap { .. } | .TransientSet { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod(_)))
             || val_implements_iface(vm, v, "clojure.lang.IFn")
         return .Ok(jolt.vm.value.JVal.bool_val(ok))
     }

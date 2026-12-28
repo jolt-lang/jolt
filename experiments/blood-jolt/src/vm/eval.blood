@@ -2906,7 +2906,7 @@ priv fn call_callable_from_regs(
                     }
                     return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args passed to transient set", jolt.vm.value.JVal.nil()))
                 }
-                .Vector { .. } | .SubVec { .. } => {
+                .Vector { .. } | .SubVec { .. } | .MapEntry { .. } => {
                     if argc == 1 {
                         if jolt.vm.ops.as_i64_exact(vm.heap, vm.fibers[su].regs[arg_base]) is .Some(idx) {
                             if idx >= 0 {
@@ -3062,7 +3062,7 @@ priv fn call_callable(
                     }
                     return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args passed to transient set", jolt.vm.value.JVal.nil()))
                 }
-                .Vector { .. } | .SubVec { .. } => {
+                .Vector { .. } | .SubVec { .. } | .MapEntry { .. } => {
                     if args.len() == 1 {
                         if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(idx) {
                             if idx >= 0 {
@@ -5072,7 +5072,7 @@ priv fn fast_eval_small(
         HFN_ST_IS_VECTOR => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_vector(vm.heap, a0))))
         HFN_ST_VECTOR_Q => {
             if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
-            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_vector(vm.heap, a0))))
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && jolt.vm.ops.is_persistent_vector(vm.heap, a0))))
         }
         HFN_ST_IS_COUNTED | HFN_ST_COUNTED_Q => {
             let ok = if argc >= 1u64 {
@@ -5277,7 +5277,7 @@ priv fn fast_eval_small(
             }
             if jolt.vm.ops.is_map_val(vm.heap, a0) { return .Some(.Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.map_contains(vm.heap, a0, a1)))) }
             if jolt.vm.ops.is_set_val(vm.heap, a0) { return .Some(.Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.set_contains(vm.heap, a0, a1)))) }
-            if fast_is_vector(vm.heap, a0) || a0.is_string() {
+            if jolt.vm.ops.is_persistent_vector(vm.heap, a0) || a0.is_string() {
                 if jolt.vm.ops.as_i64_exact(vm.heap, a1) is .Some(idx) {
                     return .Some(.Ok(jolt.vm.value.JVal.bool_val(idx >= 0 && idx < jolt.vm.ops.coll_count(vm.heap, a0).to_i64())))
                 }
@@ -5314,7 +5314,7 @@ priv fn fast_eval_small(
                 }
                 return .Some(.Ok(nil_v))
             }
-            if fast_is_vector(vm.heap, a0) {
+            if jolt.vm.ops.is_persistent_vector(vm.heap, a0) {
                 if jolt.vm.ops.as_i64_exact(vm.heap, a1) is .Some(idx) {
                     if idx >= 0 && idx < jolt.vm.ops.vec_count(vm.heap, a0).to_i64() {
                         let v = jolt.vm.ops.vec_nth(vm.heap, a0, idx.to_u32()).ok() ?? nil_v
@@ -5348,7 +5348,7 @@ priv fn fast_eval_small(
             if argc != 1u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "peek expects 1 arg", nil_v))) }
             if a0.is_nil() { return .Some(.Ok(nil_v)) }
             if fast_is_deftype(vm.heap, a0) { return .None }
-            if fast_is_vector(vm.heap, a0) {
+            if jolt.vm.ops.is_persistent_vector(vm.heap, a0) {
                 let n = jolt.vm.ops.vec_count(vm.heap, a0)
                 return .Some(.Ok(if n == 0u32 { nil_v } else { jolt.vm.ops.vec_nth(vm.heap, a0, n - 1u32).ok() ?? nil_v }))
             }
@@ -5364,7 +5364,7 @@ priv fn fast_eval_small(
             if argc != 1u64 { return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "pop expects 1 arg", nil_v))) }
             if a0.is_nil() { return .Some(.Ok(nil_v)) }
             if fast_is_deftype(vm.heap, a0) { return .None }
-            if fast_is_vector(vm.heap, a0) { return .Some(fast_map_err(mut vm, jolt.vm.ops.vec_pop(mut vm.heap, a0))) }
+            if jolt.vm.ops.is_persistent_vector(vm.heap, a0) { return .Some(fast_map_err(mut vm, jolt.vm.ops.vec_pop(mut vm.heap, a0))) }
             if fast_is_list(vm.heap, a0) {
                 return match vm.heap.objs[a0.as_obj_id().to_u64()].obj {
                     .List { rest, .. } => .Some(.Ok(rest))
@@ -5512,15 +5512,15 @@ priv fn fast_eval_small(
         }
         HFN_ST_ASSOCIATIVE_Q => {
             if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
-            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && (fast_is_map(vm.heap, a0) || fast_is_vector(vm.heap, a0)))))
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && (fast_is_map(vm.heap, a0) || jolt.vm.ops.is_persistent_vector(vm.heap, a0)))))
         }
         HFN_ST_INDEXED_Q => {
             if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
-            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_vector(vm.heap, a0))))
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && jolt.vm.ops.is_persistent_vector(vm.heap, a0))))
         }
         HFN_ST_REVERSIBLE_Q => {
             if argc >= 1u64 && fast_is_deftype(vm.heap, a0) { return .None }
-            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && (fast_is_vector(vm.heap, a0) || (a0.is_obj() && (vm.heap.objs[a0.as_obj_id().to_u64()].obj is .SortedMap { .. } | .SortedSet { .. }))))))
+            .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && (jolt.vm.ops.is_persistent_vector(vm.heap, a0) || (a0.is_obj() && (vm.heap.objs[a0.as_obj_id().to_u64()].obj is .SortedMap { .. } | .SortedSet { .. }))))))
         }
         HFN_ST_RECORD_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_record(vm.heap, a0))))
         HFN_ST_TRANSIENT => {
@@ -6146,7 +6146,7 @@ priv fn fast_eval_small(
         }
         HFN_ST_RSEQ => {
             if argc != 1u64 { return .None }
-            if fast_is_vector(vm.heap, a0) {
+            if jolt.vm.ops.is_persistent_vector(vm.heap, a0) {
                 return .Some(.Ok(jolt.vm.ops.vec_rseq_new(mut vm.heap, a0)))
             }
             if a0.is_obj() {
@@ -6348,7 +6348,7 @@ priv fn fast_eval_small(
                 return .None
             }
             match vm.heap.objs[u].obj {
-                .Vector { .. } | .SubVec { .. } => {
+                .Vector { .. } | .SubVec { .. } | .MapEntry { .. } => {
                     let n = jolt.vm.ops.vec_count(vm.heap, a0)
                     let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n.to_u64())
                     for i in 0..n {

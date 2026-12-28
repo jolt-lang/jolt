@@ -325,18 +325,18 @@ pub fn is_seqable_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
 }
 
 pub fn is_associative_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
-    is_map_val(heap, v) || is_vector_val(heap, v)
+    is_map_val(heap, v) || jolt.vm.ops.is_persistent_vector(heap, v)
 }
 
 pub fn is_indexed_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
-    is_vector_val(heap, v)
+    jolt.vm.ops.is_persistent_vector(heap, v)
 }
 
 pub fn is_reversible_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .Vector { .. } | .SubVec { .. } | .SortedMap { .. } | .SortedSet { .. }
+    heap.objs[u].obj is .Vector { .. } | .SubVec { .. } | .MapEntry { .. } | .SortedMap { .. } | .SortedSet { .. }
 }
 
 pub fn is_eduction(heap: jolt.vm.heap.Heap, rt: jolt.rt.core_natives.RuntimeHost, v: jolt.vm.value.JVal) -> bool {
@@ -2045,7 +2045,7 @@ pub fn dispatch_seq_host(
         return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
     }
     if fn_name == "vector?" {
-        let ok = !args.is_empty() && (is_vector_val(vm.heap, args[0])
+        let ok = !args.is_empty() && (jolt.vm.ops.is_persistent_vector(vm.heap, args[0])
             || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.IPersistentVector"))
         return .Some(.Ok(jolt.vm.value.JVal.bool_val(ok)))
     }
@@ -2373,7 +2373,7 @@ pub fn dispatch_seq_host(
         }
         if is_map_val(vm.heap, c) { return .Some(.Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.map_contains(vm.heap, c, k)))) }
         if is_set_val(vm.heap, c) { return .Some(.Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.set_contains(vm.heap, c, k)))) }
-        if is_vector_val(vm.heap, c) || c.is_string() {
+        if jolt.vm.ops.is_persistent_vector(vm.heap, c) || c.is_string() {
             if jolt.vm.ops.as_i64_exact(vm.heap, k) is .Some(idx) {
                 return .Some(.Ok(jolt.vm.value.JVal.bool_val(idx >= 0 && idx < jolt.vm.ops.coll_count(vm.heap, c).to_i64())))
             }
@@ -2424,7 +2424,7 @@ pub fn dispatch_seq_host(
             }
             return .Some(.Ok(nil_v))
         }
-        if is_vector_val(vm.heap, c) {
+        if jolt.vm.ops.is_persistent_vector(vm.heap, c) {
             if jolt.vm.ops.as_i64_exact(vm.heap, k) is .Some(idx) {
                 if idx >= 0 && idx < jolt.vm.ops.vec_count(vm.heap, c).to_i64() {
                     let v = jolt.vm.ops.vec_nth(vm.heap, c, idx.to_u32()).ok() ?? nil_v
@@ -2502,7 +2502,7 @@ pub fn dispatch_seq_host(
         if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "peek expects 1 arg"))) }
         let c = args[0]
         if c.is_nil() { return .Some(.Ok(nil_v)) }
-        if is_vector_val(vm.heap, c) {
+        if jolt.vm.ops.is_persistent_vector(vm.heap, c) {
             let n = jolt.vm.ops.vec_count(vm.heap, c)
             if n == 0u32 { return .Some(.Ok(nil_v)) }
             return .Some(.Ok(jolt.vm.ops.vec_nth(vm.heap, c, n - 1u32).ok() ?? nil_v))
@@ -2523,7 +2523,7 @@ pub fn dispatch_seq_host(
         if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "pop expects 1 arg"))) }
         let c = args[0]
         if c.is_nil() { return .Some(.Ok(nil_v)) }
-        if is_vector_val(vm.heap, c) {
+        if jolt.vm.ops.is_persistent_vector(vm.heap, c) {
             return match jolt.vm.ops.vec_pop(mut vm.heap, c) {
                 .Ok(v) => .Some(.Ok(v))
                 .Err(m) => .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, m)))
@@ -2773,7 +2773,7 @@ pub fn dispatch_seq_host(
     }
     if fn_name == "rseq" {
         if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "rseq expects 1 arg"))) }
-        if is_vector_val(vm.heap, args[0]) {
+        if jolt.vm.ops.is_persistent_vector(vm.heap, args[0]) {
             return .Some(.Ok(jolt.vm.ops.vec_rseq_new(mut vm.heap, args[0])))
         }
         if args[0].is_obj() {
