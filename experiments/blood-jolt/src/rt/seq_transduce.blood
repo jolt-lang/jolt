@@ -4649,7 +4649,56 @@ priv fn emit_captured_fn(mut vm: jolt.vm.eval.Vm, mut ctor: ProtoBuilder, move p
     ctor.emit_abc(jolt.vm.bytecode.OP_RETURN, n.to_u8(), 0, 0)
 }
 
+// Each wrapper owns its cache. Run f outside the swap! retry loop, so a
+// parked or throwing call has exactly the same semantics as an ordinary call.
+priv fn build_memoize(mut vm: jolt.vm.eval.Vm, vec_vid: u32) {
+    let atom = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "atom")
+    let find = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "find")
+    let swap = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "swap!")
+    let assoc = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "assoc")
+    let inner = ProtoBuilder.new("memoized", "clojure.core", 8)
+    inner.add_upval(true, 0) // f
+    inner.add_upval(true, 1) // cache
+    inner.add_arity(0, true)
+    // Normalize both rest lists and apply tails into one immutable key.
+    inner.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1, vec_vid.to_u16())
+    inner.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 0, 0)
+    inner.emit_abc(jolt.vm.bytecode.OP_CALL, 0, 1, 1)
+    inner.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1, 1)
+    inner.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2, find.to_u16())
+    inner.emit_abc(jolt.vm.bytecode.OP_DEREF, 3, 1, 0)
+    inner.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 0, 0)
+    inner.emit_abc(jolt.vm.bytecode.OP_CALL, 2, 2, 2)
+    // The entry is present even when its value is nil or false.
+    let miss = inner.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2)
+    inner.emit_load_fixnum(3, 1)
+    inner.emit_abc(jolt.vm.bytecode.OP_NTH, 2, 2, 3)
+    inner.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+    inner.patch_jump(miss, inner.pc())
+    inner.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2, 0)
+    inner.emit_abc(jolt.vm.bytecode.OP_MOVE, 3, 0, 0)
+    inner.emit_abc(jolt.vm.bytecode.OP_APPLY, 2, 2, 1)
+    inner.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3, swap.to_u16())
+    inner.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 1, 0)
+    inner.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5, assoc.to_u16())
+    inner.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 0, 0)
+    inner.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 2, 0)
+    inner.emit_abc(jolt.vm.bytecode.OP_CALL, 3, 3, 4)
+    inner.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+    let pid = inner.finish(mut vm)
+
+    let ctor = ProtoBuilder.new("memoize", "clojure.core", 3)
+    ctor.add_arity(1, false)
+    ctor.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1, atom.to_u16())
+    ctor.emit_load_const(2, vm.heap.empty_map_val)
+    ctor.emit_abc(jolt.vm.bytecode.OP_CALL, 1, 1, 1)
+    ctor.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2, pid.to_u16())
+    ctor.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+    let _ = bind_var(mut vm, "clojure.core", "memoize", make_proto_closure(mut vm, ctor.finish(mut vm)))
+}
+
 priv fn build_combinators(mut vm: jolt.vm.eval.Vm, apply_vid: u32, vec_vid: u32, seq_vid: u32, h_vec_concat: u32) {
+    build_memoize(mut vm, vec_vid)
     // constantly(x) -> (fn [& _] x)
     let pb_const_i = ProtoBuilder.new("constantly-fn", "clojure.core", 2u16)
     pb_const_i.add_upval(true, 0u16)

@@ -2010,6 +2010,24 @@ test "jolt_rt_core_fixed_destructuring" {
         "[1 :k 3 nil true 1 2 nil 1 2 (3 4) 0 1 [0 1] 1 2 [nil nil] [2 nil] [:k 3] [3 2]]")
 }
 
+test "jolt_rt_core_memoize_arguments_results_and_retries" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [calls (atom 0)
+          f (fn [& xs] (swap! calls inc) (first xs))
+          a (memoize f) b (memoize f)
+          tries (atom 0)
+          retry (memoize (fn [x] (if (= 1 (swap! tries inc))
+                                   (throw (ex-info "retry" {})) x)))]
+      [(a) (a) (a nil) (a nil) (a false) (a false)
+       (a 7 8) (apply a '(7 8)) (a 7 9) (b 7 8) @calls
+       (try (retry 3) (catch Exception _ :caught)) (retry 3) (retry 3) @tries])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[nil nil nil nil false false 7 7 7 7 6 :caught 3 3 2]")
+}
+
 test "jolt_rt_core_apply_memoizes_only_strict_lazy_tails" {
     let (vm, rt) = boot_vm()
     let src = """
