@@ -379,8 +379,14 @@
     (Math/abs (double x))
     (if (neg? x) (- 0 x) (+ x 0))))
 
-(defn NaN? [x]
-  (if (number? x) (not (== x x)) (throw (ClassCastException. "NaN? requires a number"))))
+;; The ^double parameter of NaN? and infinite?: a Number's double value, and the
+;; cast's refusal of anything else. (double \a) is a number here, so it can't be asked.
+(defn- double-arg [x]
+  (cond (number? x) (double x)
+        (nil? x) (throw (NullPointerException. "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null"))
+        :else (throw (ClassCastException. (str "class " (.getName (class x)) " cannot be cast to class java.lang.Number")))))
+
+(defn NaN? [x] (let [d (double-arg x)] (not (== d d))))
 
 ;; No distinct host object / undefined types on Jolt.
 (defn object? [x] false)
@@ -574,7 +580,7 @@
 (defn boolean? [x] (or (identical? true x) (identical? false x)))
 (defn double? [x] (and (number? x) (not (integer? x))))
 (defn float? [x] (double? x))
-(defn infinite? [x] (and (number? x) (or (= x ##Inf) (= x ##-Inf))))
+(defn infinite? [x] (let [d (double-arg x)] (or (== d ##Inf) (== d ##-Inf))))
 
 ;; qualified-/simple- keyword?/symbol? moved above qualified-ident? (forward
 ;; references are analysis errors).

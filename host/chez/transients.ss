@@ -477,6 +477,8 @@
     (else (jolt-trans-check t "assoc!") t)))
 (define jolt-assoc!
   (case-lambda
+    ((t)
+     (throw-jvm (quote ArityException) "Wrong number of args (1) passed to: clojure.core/assoc!"))
     ((t k v) (jolt-assoc-one! t k v))
     ((t k1 v1 k2 v2) (jolt-assoc-one! (jolt-assoc-one! t k1 v1) k2 v2))
     ((t . kvs0)

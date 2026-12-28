@@ -1024,6 +1024,8 @@
 (define (jolt-remove-ns desig)
   (let* ((nm (ns-desig->name desig))
          (n  (jolt-find-ns desig)))            ; the removed Namespace (JVM returns it), or nil
+    (when (string=? nm "clojure.core")
+      (throw-jvm (quote IllegalArgumentException) "Cannot remove clojure namespace"))
     (jolt-with-mutex ns-registry-mu (hashtable-delete! ns-registry nm))
     ;; a qualified name into nm, from any namespace, would now resolve to a
     ;; fresh var: what was compiled against the old ones is not to be redone

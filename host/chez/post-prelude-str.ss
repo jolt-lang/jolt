@@ -52,17 +52,29 @@
 ;; join -> str-join varargs) and go straight to the direct-pvec splitters and
 ;; pre-sized join in natives-str.ss.
 ;; split takes a Pattern and nothing else; a string separator is the caller's bug.
+;; The reference casts the Pattern, then the CharSequence, then the limit, and
+;; only then calls split on the Pattern, so the first bad one is what it names.
 (define (str-split-checked s re limit)
-  (cond ((jolt-nil? s) jolt-nil)
-        ((jolt-regex? re) (str-split-pvec re s limit))
-        (else (jolt-cast-throw re "java.util.regex.Pattern"
-                               (jolt-null-invoke "java.util.regex.Pattern.split(java.lang.CharSequence)" "re")))))
+  (if (and (string? s) (jolt-regex? re) (fixnum? limit))
+      (str-split-pvec re s (jolt-int-cast limit))
+      (begin
+        (unless (or (jolt-nil? re) (jolt-regex? re)) (jolt-cast-throw re "java.util.regex.Pattern"))
+        (if (jolt-nil? s)
+            jolt-nil
+            (let* ((text (char-seq-cast s ""))
+                   (n (str-split-limit limit)))
+              (if (jolt-nil? re)
+                  (throw-jvm 'NullPointerException
+                             (jolt-null-invoke "java.util.regex.Pattern.split(java.lang.CharSequence)" "re"))
+                  (str-split-pvec re text n)))))))
+(define (str-split-limit n)
+  (if (or (jolt-nil? n) (number? n) (jolt-num-slow? n) (jfloat? n)) (jolt-int-cast n) (jolt-num-cast-throw n)))
 (def-var! "clojure.string" "split"
   (case-lambda
     ((s re) (str-split-checked s re 0))
-    ((s re limit) (str-split-checked s re (jolt-int-cast limit)))))
+    ((s re limit) (str-split-checked s re limit))))
 (def-var! "clojure.string" "split-lines"
-  (lambda (s) (if (jolt-nil? s) jolt-nil (str-split-crlf-pvec s 0))))
+  (lambda (s) (if (jolt-nil? s) jolt-nil (str-split-crlf-pvec (char-seq-cast s "") 0))))
 (def-var! "clojure.string" "join"
   (case-lambda
     ((coll) (str-join-2 coll ""))
