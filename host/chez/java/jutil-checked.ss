@@ -226,6 +226,7 @@
       ;; after the registry's own toString / equals / hashCode, which these replace
       (for-each (lambda (ms) (register-host-methods! tag ms)) (cddddr c))))
   jxk-classes)
+(jx-register-sequenced-entries! "jx-checked-sortedmap" #t)
 (jx-register-reversed! "jx-checked-sortedset" "jx-checked-rev-sortedset" "java.util.ReverseOrderSortedSetView" "java.util.SortedSet")
 (jx-register-reversed! "jx-checked-sortedmap" "jx-checked-rev-sortedmap" "java.util.ReverseOrderSortedMapView" "java.util.SortedMap")
 ;; a checked map's entry set: its members' setValue is checked, and it takes no

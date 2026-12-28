@@ -1987,6 +1987,7 @@
 ;; surfaces once per declaration, as it does on the JVM for two interfaces.
 (define (class-method-array cls)
   (lazy-shims-class! (jclass-name cls))
+  (lazy-shims-statics! (jclass-name cls))
   (let* ((nm (jclass-name cls))
          (fqn (jch-fqn-of-simple nm))
          (ti (or (hashtable-ref type-registry nm #f)

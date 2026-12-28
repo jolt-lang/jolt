@@ -4060,9 +4060,10 @@
 ;; ============================================================================
 ;; Parity over the full integer range (JVM even?/odd? accept any integer,
 ;; bignums included); a fixnum-only fxand crashes on a large value (e.g. a hash).
-(define (parity-int n) (if (flonum? n) (exact (floor n)) n))
+(define (parity-int n)
+  (cond ((flonum? n) (exact (floor n))) ((number? n) n) (else (jolt-integral-value-slow n 64))))
 (define (jolt-parity-check n)
-  (unless (and (number? n) (exact? n) (integer? n))
+  (unless (jolt-integer? n)
     (jolt-throw (jolt-host-throwable
                  "java.lang.IllegalArgumentException"
                  (string-append "Argument must be an integer: "

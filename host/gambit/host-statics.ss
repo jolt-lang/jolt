@@ -176,7 +176,9 @@
        (let ((cell (or (var-cell-lookup (chez-current-ns) class)
                        (var-cell-lookup "clojure.core" class))))
          (if (and cell (var-cell-defined? cell) (procedure? (var-cell-root cell)))
-             (apply (var-cell-root cell) args)
+             ;; a deftype's name holds its class, which is built through its factory
+             (let ((f (var-cell-root cell)))
+               (apply (if (deftype-ctor-tag f) (deftype-factory f) f) args))
              (jolt-throw
                (jolt-host-throwable
                  "java.lang.UnsupportedOperationException"

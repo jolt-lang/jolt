@@ -448,7 +448,7 @@
       (hashtable-set! t ctor tag)
       (set-box! chez-deftype-ctor-tag-box t))))
 ;; A deftype/defrecord name used as a multimethod DISPATCH VALUE evaluates to its
-;; ctor token (a procedure). A table files it under the type's Class, as the JVM
+;; class token (a procedure). A table files it under the type's Class, as the JVM
 ;; does: the class is = to the token with the same hash, so (get (methods f)
 ;; SomeType) finds it, and it stays apart from a string dispatch value spelled
 ;; like the class name. A (class x) or __type-tag dispatch value reaches it as an

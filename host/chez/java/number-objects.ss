@@ -9,7 +9,8 @@
 ;; Numbers and stay out.
 ;;
 ;; What they are NOT: an integer (integer? and int? are false, so one is no key of a
-;; vector, and even? and the bit operations refuse it), Comparable, or equal to
+;; vector, and even? and the bit operations refuse it) -- but for a proxy of
+;; BigInteger, as one of BigDecimal is decimal? --, Comparable, or equal to
 ;; their value under .equals or hash — each is its own object, since its value may
 ;; change. = to a number but hashed apart from it, one makes a poor map key, on the
 ;; JVM too: an array map takes two atomics holding 5 for one key, a hash map for two,
@@ -42,11 +43,25 @@
 
 ;; ---- both ---------------------------------------------------------------------------
 (define (number-object? x) (and (record? x) (or (atomic-number? x) (number-proxy? x))))
+;; A proxy of BigInteger or BigDecimal has the value it was built with, which the
+;; operations that ask instanceof use in place of longValue: any beside a ratio or a
+;; BigDecimal, and a BigInteger's beside an integer past a long.
+(define (number-proxy-of? x class) (and (record? x) (number-proxy? x) (reify-isa? x class)))
+(define (number-proxy-big-integer? x) (number-proxy-of? x "java.math.BigInteger"))
+(define (number-proxy-big-decimal? x) (number-proxy-of? x "java.math.BigDecimal"))
+(define (number-proxy-exact x other)
+  (cond ((jbigdec? other)
+         (and (or (number-proxy-big-integer? x) (number-proxy-big-decimal? x)) (reify-delegate x)))
+        ((not (and (number? other) (exact? other) (not (fixnum? other)))) #f)
+        ((number-proxy-big-integer? x) (reify-delegate x))
+        ((and (not (integer? other)) (number-proxy-big-decimal? x)) (jolt-rationalize (reify-delegate x)))
+        (else #f)))
 ;; the number X does arithmetic as, beside OTHER; X itself when it is no such object
 (define (number-object-operand x other)
   (cond ((atomic-number? x) (atomic-number-value x))
         ((not (number-proxy? x)) x)
         ((jolt-floating? other) (number-proxy-double x))
+        ((number-proxy-exact x other))
         (else (number-proxy-long x))))
 
 (register-boxed-number-arms! number-object? number-object-operand)
@@ -93,6 +108,11 @@
 ;; print-method writes a Number as its str; an atomic's arm is by its box
 ;; (host-static-classes.ss)
 (register-pr-arm! number-proxy? java-string-of)
+
+;; ---- integer? and decimal?, which ask the class ---------------------------------------
+(set! number-object-integer? number-proxy-big-integer?)
+(register-num-arm! 'decimal? (lambda (prev) (lambda (x) (or (prev x) (number-proxy-big-decimal? x)))))
+(def-var! "clojure.core" "decimal?" jolt-decimal?)
 
 ;; ---- Number's own methods -------------------------------------------------------------
 (define (int-low-bits n mask bits) (unsigned->signed (bitwise-and n mask) bits))

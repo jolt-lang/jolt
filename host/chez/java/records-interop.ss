@@ -451,7 +451,13 @@
 
 ;; The plain walk, which the memo must always agree with (the dispatch-caches
 ;; unit rows compare the two).
+;; a deftype's name is asked about as the Class it stands for, whose arms know what a
+;; Class is, and not as the procedure it is
 (define (instance-check-walk ts val)
+  (if (and (procedure? val) (deftype-ctor-tag val))
+      (instance-check-walk1 ts (jolt-class-for (deftype-ctor-tag val)))
+      (instance-check-walk1 ts val)))
+(define (instance-check-walk1 ts val)
   (let loop ((rs instance-check-registry))
     (if (or (null? rs) (and (symbol-t? ts) (retired-own-class? (symbol-t-name ts) val)))
         (instance-check-base ts val)
@@ -460,7 +466,7 @@
 
 (define (instance-check type-sym0 val)
   ;; a Class value as the type arg (instance? (class x) y) -> use its name string.
-  ;; A deftype/defrecord type token is its make-deftype-ctor closure; use the tag
+  ;; A deftype/defrecord type token is a procedure (protocols.ss make-type-token); use the tag
   ;; ("ns.Name") it carries so (instance? Bar x) works when Bar is passed by value
   ;; (schema's record*/class-schema hold the type as a value, not a literal symbol).
   (let ((ts (instance-type-arg type-sym0)))
@@ -521,7 +527,7 @@
 ;; calling isInstance on it, whatever the value. The instance? macro hands every
 ;; type argument it does not know to be a class through here (a class name it
 ;; resolved itself goes straight to instance-check). jolt's own class values: a
-;; Class token, and a deftype/defrecord's type token (its ctor).
+;; Class token, and a deftype/defrecord's type token.
 (define (jolt-class-arg t)
   (cond ((jclass? t) t)
         ((and (procedure? t) (deftype-ctor-tag t)) t)

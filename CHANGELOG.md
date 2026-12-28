@@ -56,6 +56,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `checkedNavigableSet`, `checkedMap`, `checkedSortedMap` and `checkedNavigableMap`.
   An element, key or value of the wrong class is refused with a ClassCastException
   before anything is written, through sub-views, iterators and map entries too.
+- The rest of `java.util.Collections`: `addAll`, `binarySearch`, `copy`, `disjoint`,
+  `fill`, `indexOfSubList`, `lastIndexOfSubList`, `replaceAll`, `rotate`, `shuffle`,
+  `swap`, `singleton`, `singletonMap`, `asLifoQueue`, `newSequencedSetFromMap`, the empty
+  sorted and navigable collections, `emptyListIterator`, `emptyEnumeration`, and
+  `EMPTY_LIST`, `EMPTY_SET` and `EMPTY_MAP`.
 
 ### Changed
 
@@ -132,6 +137,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ArrayList` and a vector, stopped being equal once `hash` had been called on both.
 - `(instance? Class MyRecord)` is true for the name of a record or a deftype, as is
   `cast`, so such a class can be passed where a `Class` is asked for.
+- `->Rec` is a function and not the record's class: `(class? ->Rec)` and
+  `(= Rec ->Rec)` were true, and `(class ->Rec)` was `java.lang.Class`.
+- The name of a record or a deftype is a class and not a function: `fn?` and `ifn?` are
+  false for it, and calling it, as in `(Rec 1)` or `(map Rec xs)`, is a
+  `ClassCastException`. It built a record. Use `->Rec` or `(Rec. 1)`.
+- `->Rec` and `map->Rec` have `:arglists` and a `:doc`.
+- `map->Rec` pours a value that is no map into one, so `(map->Rec [[:a 1]])` sets `:a`.
+  It kept the pairs under their indexes. `Rec/create` refuses `nil` and anything but a map.
+- A `case` of ints finds an `AtomicLong`, an `AtomicInteger` or a proxy of `Number` by its
+  number. One of 16 clauses or more never did.
+- `integer?` is true for a proxy of `BigInteger`, and `decimal?` for one of `BigDecimal`,
+  and each does arithmetic beside a ratio or a `BigDecimal` with the value it was built with.
+- `Class` is a `Serializable`, a `java.lang.reflect.Type` and an `AnnotatedElement`.
+- `enumeration-seq` of an empty `Enumeration` is nil.
+- `.firstEntry` and the rest of a `Collections` wrapper that is sorted and not navigable
+  answer the JDK's own entry, whose `setValue` says "not supported".
 - `.reversed` of a synchronized sorted set or map is sorted, with `first`, `firstKey`
   and the rest, and `.reversed` of an unmodifiable one works over any other wrapper.
 - `(take ##NaN)` as a transducer takes nothing. It took everything.

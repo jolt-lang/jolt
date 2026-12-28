@@ -6122,7 +6122,7 @@
 (define (rsv-registration-class-name c)
   (let ((root (var-cell-root c)))
     (cond ((jclass? root) (jclass-name root))
-          ;; a deftype/defrecord NAME var holds its ctor, which carries the tag
+          ;; a deftype/defrecord NAME var holds its class token, which carries the tag
           ((procedure? root) (deftype-ctor-tag root))
           (else #f))))
 (define (rsv-registration-class c)

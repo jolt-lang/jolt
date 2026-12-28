@@ -393,8 +393,10 @@
 (defn enumeration-seq [e]
   (if (or (nil? e) (seq? e) (sequential? e))
     (seq e)
-    (lazy-seq (when (.hasMoreElements e)
-                (cons (.nextElement e) (enumeration-seq e))))))
+    ;; nil at once when there is nothing; an element, and whether another follows,
+    ;; is asked for only as the seq reaches it
+    (when (.hasMoreElements e)
+      (lazy-seq (cons (.nextElement e) (lazy-seq (enumeration-seq e)))))))
 ;; iterator-seq is the host's (records-dispatch.ss): RT.chunkIteratorSeq.
 
 ;; jolt is single-threaded: a promise is an atom, deref never blocks

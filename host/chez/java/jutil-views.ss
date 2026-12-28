@@ -252,6 +252,29 @@
     (register-host-methods! tag (jx-reversed-under from))
     (register-host-methods! from (jx-reversed-under tag))))
 
+;; SortedMap has SequencedMap's defaults for its first and last entries, and so do the
+;; wrappers that are no NavigableMap: a jdk.internal.util.NullableKeyValueHolder, a
+;; copy whose setValue refuses, over whatever the wrapped map answers. An unmodifiable
+;; one's poll finds nothing in an empty map, and otherwise fails to remove what it finds.
+(jx-class! "jx-nullable-entry" "jdk.internal.util.NullableKeyValueHolder" '("java.util.Map$Entry"))
+(register-jutil-entry! "jx-nullable-entry" (lambda (e) (cons (vector-ref (jhost-state e) 0) (vector-ref (jhost-state e) 1))))
+(register-host-methods! "jx-nullable-entry"
+  (list (cons "setValue" (lambda (self v) (throw-jvm 'UnsupportedOperationException "not supported")))))
+(define (jx-nullable-entry e)
+  (if (jolt-nil? e) e (make-jhost "jx-nullable-entry" (vector (jolt-nth e 0) (jolt-nth e 1)))))
+(define (jx-register-sequenced-entries! tag polls?)
+  (register-host-methods! tag
+    (append
+      (map (lambda (m)
+             (let ((f (host-method-ref tag m)))
+               (cons m (lambda (self) (jx-nullable-entry (f self))))))
+           (if polls? '("firstEntry" "lastEntry" "pollFirstEntry" "pollLastEntry") '("firstEntry" "lastEntry")))
+      (if polls?
+          '()
+          (map (lambda (m)
+                 (cons m (lambda (self) (if (jolt-truthy? (jx-call (jxw-inner self) "isEmpty" '())) jolt-nil (jx-uoe)))))
+               '("pollFirstEntry" "pollLastEntry"))))))
+
 ;; reads through the wrapped collection, for the jx arms and the registry
 (define (jxw-elems w) (jx-seq-list (jxw-inner w)))
 (define (jxw-count w) (jolt-count (jxw-inner w)))
@@ -283,6 +306,8 @@
                       (and map? jxw-sync-get)))))
   jx-families)
 (register-host-methods! "jx-sync-coll" (list (cons "remove" jx-sync-remove-object)))
+(jx-register-sequenced-entries! "jx-unmod-sortedmap" #f)
+(jx-register-sequenced-entries! "jx-sync-sortedmap" #t)
 ;; the unmodifiable entry set's toArray and forEach hand out wrapped entries too
 (register-host-methods! "jx-unmod-entryset"
   (list (cons "toArray" (case-lambda ((self) (cd-to-array (jxw-entry-elems self) '()))
@@ -555,6 +580,9 @@
         (cons "emptySet" (lambda () jx-the-empty-set))
         (cons "emptyMap" (lambda () jx-the-empty-map))
         (cons "emptyIterator" (lambda () jx-the-empty-iter))
+        (cons "EMPTY_LIST" jx-the-empty-list)
+        (cons "EMPTY_SET" jx-the-empty-set)
+        (cons "EMPTY_MAP" jx-the-empty-map)
         (cons "singletonList" (lambda (x) (make-jhost "jx-singleton-list" (vector 1 x))))
         (cons "nCopies" (lambda (n x)
                           (let ((n (jnum->exact n)))

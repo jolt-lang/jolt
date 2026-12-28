@@ -310,7 +310,7 @@
 (defn ratio? [x]
   (and (number? x) (jolt.host/exact? x) (jolt.host/rational-type? x) (not (integer? x))))
 (defn rational? [x]
-  (or (and (number? x) (jolt.host/exact? x)) (decimal? x)))
+  (or (and (number? x) (jolt.host/exact? x)) (integer? x) (decimal? x)))
 ;; A Class value is what (class x) returns — a host class object. Record/type
 ;; ctor fns and name strings are not classes.
 (defn class? [x] (if (jolt.host/class-object? x) true false))

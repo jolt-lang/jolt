@@ -178,6 +178,23 @@
        ("java.util.concurrent.CopyOnWriteArrayList$COWSubList" "java.util.List" "java.util.RandomAccess")
        ("java.util.concurrent.CopyOnWriteArrayList$COWSubListIterator" "java.util.ListIterator")
        ("java.util.concurrent.CopyOnWriteArraySet" "java.util.AbstractSet" "java.io.Serializable")))
+    ("host/chez/java/jutil-statics.ss"
+     (deps)
+     (classes)
+     (statics ("Collections" "addAll") ("Collections" "asLifoQueue") ("Collections" "binarySearch") ("Collections" "copy") ("Collections" "disjoint") ("Collections" "emptyEnumeration") ("Collections" "emptyListIterator") ("Collections" "emptyNavigableMap") ("Collections" "emptyNavigableSet") ("Collections" "emptySortedMap") ("Collections" "emptySortedSet") ("Collections" "fill") ("Collections" "indexOfSubList") ("Collections" "lastIndexOfSubList") ("Collections" "newSequencedSetFromMap") ("Collections" "replaceAll") ("Collections" "rotate") ("Collections" "shuffle") ("Collections" "singleton") ("Collections" "singletonMap") ("Collections" "swap") ("java.util.Collections" "addAll") ("java.util.Collections" "asLifoQueue") ("java.util.Collections" "binarySearch") ("java.util.Collections" "copy") ("java.util.Collections" "disjoint") ("java.util.Collections" "emptyEnumeration") ("java.util.Collections" "emptyListIterator") ("java.util.Collections" "emptyNavigableMap") ("java.util.Collections" "emptyNavigableSet") ("java.util.Collections" "emptySortedMap") ("java.util.Collections" "emptySortedSet") ("java.util.Collections" "fill") ("java.util.Collections" "indexOfSubList") ("java.util.Collections" "lastIndexOfSubList") ("java.util.Collections" "newSequencedSetFromMap") ("java.util.Collections" "replaceAll") ("java.util.Collections" "rotate") ("java.util.Collections" "shuffle") ("java.util.Collections" "singleton") ("java.util.Collections" "singletonMap") ("java.util.Collections" "swap"))
+     (methods)
+     (tags "jx-empty-enum" "jx-empty-listiter" "jx-empty-navmap" "jx-empty-navset" "jx-lifo-queue" "jx-seqset-from-map" "jx-simple-imm-entry" "jx-singleton-iter" "jx-singleton-map" "jx-singleton-set")
+     (vars)
+     (supers
+       ("java.util.Collections$1" "java.util.Iterator")
+       ("java.util.Collections$AsLIFOQueue" "java.util.AbstractQueue" "java.io.Serializable")
+       ("java.util.Collections$EmptyEnumeration" "java.util.Enumeration")
+       ("java.util.Collections$EmptyListIterator" "java.util.Collections$EmptyIterator" "java.util.ListIterator")
+       ("java.util.Collections$SequencedSetFromMap" "java.util.Collections$SetFromMap" "java.util.SequencedSet")
+       ("java.util.Collections$SingletonMap" "java.util.AbstractMap" "java.io.Serializable")
+       ("java.util.Collections$SingletonSet" "java.util.AbstractSet" "java.io.Serializable")
+       ("java.util.Collections$UnmodifiableNavigableMap$EmptyNavigableMap" "java.util.Collections$UnmodifiableNavigableMap" "java.io.Serializable")
+       ("java.util.Collections$UnmodifiableNavigableSet$EmptyNavigableSet" "java.util.Collections$UnmodifiableNavigableSet" "java.io.Serializable")))
     ("host/chez/java/nio-watch.ss"
      (deps)
      (classes "SensitivityWatchEventModifier" "StandardWatchEventKinds" "com.sun.nio.file.SensitivityWatchEventModifier" "java.nio.file.StandardWatchEventKinds")

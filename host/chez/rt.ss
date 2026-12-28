@@ -4937,6 +4937,7 @@
 (lazy-load "host/chez/java/jutil-concurrent.ss")
 (lazy-load "host/chez/java/array-deque.ss")        ; java.util.ArrayDeque, a ring buffer
 (lazy-load "host/chez/java/jutil-checked.ss")      ; java.util.Collections.checked*
+(lazy-load "host/chez/java/jutil-statics.ss")      ; Collections.shuffle, singleton, asLifoQueue, ...
 (lazy-load "host/chez/java/hex-format.ss")         ; java.util.HexFormat
 
 ;; java.io byte/char streams (FileInputStream/…/ByteArrayOutputStream/Buffered*)

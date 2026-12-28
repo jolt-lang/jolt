@@ -703,6 +703,15 @@
 ;; the low BITS. The checked casts are RT.longCast's, through doubleValue: the same
 ;; number unless a proxy of Number answers the two apart.
 (define (jolt-integral-value-slow x bits) (jolt-cast-truncate-slow x))
+;; The number a case of int constants looks X up by (00-syntax.clj case-ints?): the
+;; intValue of an object that is a Number, where X is = to it, and nil where it is
+;; not; X itself for anything else.
+(define (jolt-case-int x)
+  (if (or (number? x) (not (jolt-number? x)))
+      x
+      (let ((i (jolt-unchecked-int x)))
+        (if (jolt=2 x i) i jolt-nil))))
+(def-var! "jolt.host" "case-int" jolt-case-int)
 ;; RT.longCast of such a number: past the long range it is its double's answer, the
 ;; refusal that names the double or, at 2^63, Long/MAX_VALUE.
 (define (jolt-long-cast-slow x)

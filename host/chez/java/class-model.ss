@@ -289,7 +289,7 @@
 (define (class-key x)
   (cond ((jclass? x) (jclass-name x))
         ((string? x) x)
-        ;; a deftype/defrecord NAME var holds its ctor; treat it as the class
+        ;; a deftype/defrecord NAME var holds its class token; treat it as the class
         ((procedure? x) (deftype-ctor-tag x))
         (else #f)))
 ;; = compares jclass values by name (stable interning makes this eq?-level);
@@ -339,7 +339,7 @@
 ;; (jclass-compare c x) — c a class, x anything not eq? to it: what the two eq
 ;; arms above answer for the pair, or 'walk when neither claims it and the walk
 ;; must decide. A class equals another class by jclass-equiv=?, and a deftype's
-;; ctor token of the same name unless c is retired (the second arm); a base
+;; class token of the same name unless c is retired (the second arm); a base
 ;; scalar or any other procedure never. jolt=2 calls this ahead of its walk for
 ;; a pair with a class on either side. Fressian's handler table scans keys AND
 ;; handler fns with =, so class-vs-fn is its hottest pair.
@@ -407,7 +407,7 @@
 (register-pr-arm! jclass? jclass-print-name)
 ;; print/println of a Class prints the bare name (getName), like pr — the JVM's
 ;; print-method for Class ignores *print-readably*. Only str is "class <name>".
-;; A deftype or defrecord name evaluates to its constructor token, which stands
+;; A deftype or defrecord name evaluates to its class token, which stands
 ;; for the class (= to it, same hash, (class SomeType) is Class), so it prints
 ;; as the class does rather than as an opaque fn.
 (define (deftype-token-class x)
@@ -626,10 +626,8 @@
 ;; which also admits deftype ctors and modeled name strings. The instance?
 ;; macro needs exactly this: evaluate a var-held Class, keep quoting record names.
 ;; class? is true for a modeled host Class value AND for a deftype/defrecord type
-;; token — jolt represents a record type by its make-deftype-ctor closure (the
-;; same value instance?/ancestors dispatch on), so (class? Bar) holds like the JVM.
-;; (jolt unifies Bar with ->Bar, so (class? ->Bar) also holds — a record's name and
-;; its positional ctor are one value here.)
+;; token (protocols.ss make-type-token, the value instance?/ancestors dispatch on),
+;; so (class? Bar) holds like the JVM. ->Bar is the constructor, a fn and no class.
 (def-var! "jolt.host" "class-object?"
   (lambda (x) (if (or (jclass? x)
                       (and (procedure? x) (deftype-ctor-tag x) #t))
