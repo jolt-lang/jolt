@@ -45,6 +45,18 @@ pub fn named(heap: jolt.vm.heap.Heap, table: jolt.vm.value.JVal, name: str) -> O
     get_named(heap, table, name, false)
 }
 
+// An explicit extension is sufficient for satisfies?, even when an
+// instance supplies metadata overrides. A miss still needs host dispatch.
+pub fn implements_type(
+    vm: jolt.vm.eval.Vm, descriptor: jolt.vm.value.JVal, target: jolt.vm.value.JVal
+) -> bool {
+    let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target).to_u64()
+    if tid >= vm.env.types.len() { return false }
+    let pid = field(vm.heap, descriptor, "proto-id")
+    let .Some(id) = jolt.vm.ops.as_i64_exact(vm.heap, pid) else { return false }
+    vm.env.types[tid].proto_impls.contains(id.to_u32())
+}
+
 // Callers check metadata overrides before looking up an explicit type.
 pub fn lookup_type(
     vm: jolt.vm.eval.Vm, descriptor: jolt.vm.value.JVal, name: str, tid: u32

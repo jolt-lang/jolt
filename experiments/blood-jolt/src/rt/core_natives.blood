@@ -1128,46 +1128,6 @@ priv fn normalize_proto_tag(raw: str) -> str {
 
 priv fn target_proto_tags(vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.value.JVal) -> Vec<str> {
     let out: Vec<str> = []
-    if target.is_nil() {
-        out.push("nil")
-        return move out
-    }
-    if target.is_bool() {
-        out.push("Boolean"); out.push("Comparable"); out.push("Object")
-        return move out
-    }
-    if target.is_fixnum() {
-        out.push("Long"); out.push("Number"); out.push("Comparable"); out.push("Object")
-        return move out
-    }
-    if target.is_inline_double() {
-        out.push("Double"); out.push("Number"); out.push("Comparable"); out.push("Object")
-        return move out
-    }
-    if target.is_float32() {
-        out.push("Float"); out.push("Number"); out.push("Comparable"); out.push("Object")
-        return move out
-    }
-    if target.is_string() {
-        out.push("String"); out.push("CharSequence"); out.push("Comparable"); out.push("Seqable"); out.push("Object")
-        return move out
-    }
-    if target.is_char() {
-        out.push("Character"); out.push("Comparable"); out.push("Object")
-        return move out
-    }
-    if target.is_keyword() {
-        out.push("Keyword"); out.push("Named"); out.push("IFn"); out.push("Comparable"); out.push("Object")
-        return move out
-    }
-    if target.is_sym_spelling() {
-        out.push("Symbol"); out.push("Named"); out.push("IFn"); out.push("Comparable"); out.push("Object")
-        return move out
-    }
-    if target.is_var() {
-        out.push("Var"); out.push("IDeref"); out.push("IMeta"); out.push("IFn"); out.push("Object")
-        return move out
-    }
     if target.is_obj() {
         let u = target.as_obj_id().to_u64()
         if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
@@ -1403,13 +1363,41 @@ priv fn lookup_builtin(
     table: jolt.vm.value.JVal, name: str, presence_only: bool
 ) -> Option<jolt.vm.value.JVal> {
     if jolt.vm.ops.map_count(vm.heap, table) == 0 { return .None }
-    let entries = jolt.vm.ops.map_entries_raw(vm.heap, table)
-    for tag in target_proto_tags(vm, rt, target) {
+    // Scalar tag chains are fixed. Keep them on the stack and preserve
+    // most-specific-first resolution, including a missing method on a child.
+    if target.is_nil() { return lookup_tags(vm.heap, table, name, presence_only, ["nil"]) }
+    if target.is_bool() { return lookup_tags(vm.heap, table, name, presence_only, ["Boolean", "Comparable", "Object"]) }
+    if target.is_fixnum() { return lookup_tags(vm.heap, table, name, presence_only, ["Long", "Number", "Comparable", "Object"]) }
+    if target.is_inline_double() { return lookup_tags(vm.heap, table, name, presence_only, ["Double", "Number", "Comparable", "Object"]) }
+    if target.is_float32() { return lookup_tags(vm.heap, table, name, presence_only, ["Float", "Number", "Comparable", "Object"]) }
+    if target.is_string() { return lookup_tags(vm.heap, table, name, presence_only, ["String", "CharSequence", "Comparable", "Seqable", "Object"]) }
+    if target.is_char() { return lookup_tags(vm.heap, table, name, presence_only, ["Character", "Comparable", "Object"]) }
+    if target.is_keyword() { return lookup_tags(vm.heap, table, name, presence_only, ["Keyword", "Named", "IFn", "Comparable", "Object"]) }
+    if target.is_sym_spelling() { return lookup_tags(vm.heap, table, name, presence_only, ["Symbol", "Named", "IFn", "Comparable", "Object"]) }
+    if target.is_var() { return lookup_tags(vm.heap, table, name, presence_only, ["Var", "IDeref", "IMeta", "IFn", "Object"]) }
+    lookup_tags(vm.heap, table, name, presence_only, target_proto_tags(vm, rt, target))
+}
+
+priv fn lookup_tags(
+    heap: jolt.vm.heap.Heap, table: jolt.vm.value.JVal, name: str, presence_only: bool, tags: [str]
+) -> Option<jolt.vm.value.JVal> {
+    if table.is_obj() && heap.objs[table.as_obj_id().to_u64()].obj is .ArrayMap { .. } {
+        for tag in tags {
+            if tag == "__jolt_meta" { continue }
+            if jolt.vm.protocol.named(heap, table, tag) is .Some(methods) {
+                if presence_only { return .Some(methods) }
+                if jolt.vm.protocol.named(heap, methods, name) is .Some(f) { return .Some(f) }
+            }
+        }
+        return .None
+    }
+    let entries = jolt.vm.ops.map_entries_raw(heap, table)
+    for tag in tags {
         if tag == "__jolt_meta" { continue }
         for pair in entries {
-            if pair.0.is_string() && jolt.vm.intern.get_str_view(vm.heap.intern.strings, pair.0.as_string_id()) == tag {
+            if pair.0.is_string() && jolt.vm.intern.get_str_view(heap.intern.strings, pair.0.as_string_id()) == tag {
                 if presence_only { return .Some(pair.1) }
-                if jolt.vm.protocol.named(vm.heap, pair.1, name) is .Some(f) { return .Some(f) }
+                if jolt.vm.protocol.named(heap, pair.1, name) is .Some(f) { return .Some(f) }
             }
         }
     }
@@ -1445,15 +1433,7 @@ priv fn satisfies_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm.va
             }
         }
     }
-    let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target)
-    let pid_v = jolt.vm.protocol.field(vm.heap, proto_map, "proto-id")
-    if tid != jolt.vm.value.NO_ID {
-        if jolt.vm.ops.as_i64_exact(vm.heap, pid_v) is .Some(pi) {
-            if vm.env.types[tid.to_u64()].proto_impls.contains(pi.to_u32()) {
-                return true
-            }
-        }
-    }
+    if jolt.vm.protocol.implements_type(vm, proto_map, target) { return true }
     let bi_atom_v = jolt.vm.protocol.field(vm.heap, proto_map, "builtin-impls")
     if bi_atom_v.is_obj() {
         if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {

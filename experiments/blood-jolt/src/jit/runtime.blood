@@ -217,6 +217,7 @@ pub struct JitEngine {
     pub comp_hids_synced_len: u64
     pub lazy_seq_make_hid: u32
     pub comp_proto_lookup_hid: u32
+    pub core_satisfies_hid: u32
     pub comp_extend_proto_hid: u32
     pub comp_deftype_get_field_hid: u32
     pub comp_deftype_set_field_hid: u32
@@ -547,6 +548,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         comp_hids_synced_len: 0u64
         lazy_seq_make_hid: jolt.vm.value.NO_ID
         comp_proto_lookup_hid: jolt.vm.value.NO_ID
+        core_satisfies_hid: jolt.vm.value.NO_ID
         comp_extend_proto_hid: jolt.vm.value.NO_ID
         comp_deftype_get_field_hid: jolt.vm.value.NO_ID
         comp_deftype_set_field_hid: jolt.vm.value.NO_ID
@@ -693,6 +695,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         comp_hids_synced_len: 0u64
         lazy_seq_make_hid: jolt.vm.value.NO_ID
         comp_proto_lookup_hid: jolt.vm.value.NO_ID
+        core_satisfies_hid: jolt.vm.value.NO_ID
         comp_extend_proto_hid: jolt.vm.value.NO_ID
         comp_deftype_get_field_hid: jolt.vm.value.NO_ID
         comp_deftype_set_field_hid: jolt.vm.value.NO_ID
@@ -6322,6 +6325,9 @@ priv fn ensure_sparkplug_comp_hids(mut engine: JitEngine, vm: jolt.vm.eval.Vm) {
     if engine.lazy_seq_make_hid == jolt.vm.value.NO_ID {
         engine.lazy_seq_make_hid = lookup_hid_opt(vm, "jolt.comp/lazy-seq-make")
     }
+    if engine.core_satisfies_hid == jolt.vm.value.NO_ID {
+        engine.core_satisfies_hid = lookup_hid_opt(vm, "clojure.core/satisfies?")
+    }
     if engine.comp_proto_lookup_hid == jolt.vm.value.NO_ID {
         engine.comp_proto_lookup_hid = lookup_hid_opt(vm, "jolt.comp/proto-lookup")
     }
@@ -8289,6 +8295,17 @@ priv fn fast_sp_user_host_leaf(
                     }
                 }
             }
+        }
+        return 0u8
+    }
+
+    if hid == engine.core_satisfies_hid && hid != no_id && argc == 2 {
+        let descriptor = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
+        let target = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1] }
+        if descriptor.is_obj() && vm.heap.objs[descriptor.as_obj_id().to_u64()].obj is .ArrayMap { .. }
+            && jolt.vm.protocol.implements_type(vm, descriptor, target) {
+            engine.burst_regs[dst_idx] = jolt.vm.value.JVal.true_val().word
+            return 1u8
         }
         return 0u8
     }
