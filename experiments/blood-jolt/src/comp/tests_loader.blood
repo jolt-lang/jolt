@@ -2084,6 +2084,36 @@ test "jolt_comp_loader_reg_m07_warm_matches_cold_earliest_dfs_error" {
     }
 }
 
+test "jolt_jbc1_interns_dense_and_sparse_hosts_by_id" {
+    let src = make_loader_vm()
+    let dense = jolt.vm.eval.register_host_fn(mut src, "test/dense")
+    // Custom image lookups can supply IDs beyond the dense host table.
+    let sparse = 70000u32
+    src.host_fn_by_name.insert("test/sparse", sparse)
+    let .Ok(pid) = jolt.comp.compiler.compile_form_to_proto(mut src, "user", jolt.vm.value.JVal.nil(), "hosts") else {
+        assert false; return
+    }
+    for id in [dense, sparse, sparse, dense] {
+        src.protos[pid.to_u64()].consts.push(jolt.vm.value.JVal.host_fn_id(id))
+    }
+    let spec = make_empty_ns_spec("user")
+    let .Ok(bytes) = jolt.comp.cache.encode_cached_ns(src, spec, [pid], [], 1, 0) else { assert false; return }
+    let .Ok(entry) = jolt.comp.cache.decode_cached_ns(bytes, .Some(1), .Some(0)) else { assert false; return }
+    assert entry.host_fn_refs.len() == 2
+    let dst = make_loader_vm()
+    let a = jolt.vm.eval.register_host_fn(mut dst, "test/sparse")
+    let b = jolt.vm.eval.register_host_fn(mut dst, "test/dense")
+    let .Ok(pids) = jolt.comp.cache.install_cached_ns(mut dst, entry) else { assert false; return }
+    let consts = dst.protos[pids[0].to_u64()].consts.view_of()
+    let offset = consts.len() - 4
+    let expected = [b, a, a, b]
+    for i in 0..4u64 {
+        assert consts[offset + i] == jolt.vm.value.JVal.host_fn_id(expected[i])
+    }
+    src.protos[pid.to_u64()].consts.push(jolt.vm.value.JVal.host_fn_id(sparse + 1))
+    assert jolt.comp.cache.encode_cached_ns(src, spec, [pid], [], 1, 0).is_err()
+}
+
 test "jolt_jbc1_reserves_narrow_keyword_slots_across_protos" {
     let src = make_loader_vm()
     let pad = jolt.vm.intern.intern_keyword(mut src.heap.intern.keywords, .None, "padding")

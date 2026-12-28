@@ -628,51 +628,32 @@ priv fn next_section_slice(payload: [u8], mut at: u64, expected_id: u8, name: st
 // Symbolic relocation table builder (encode path)
 // ============================================================================
 
+// During encoding the source VM is immutable. Deduplicate by its stable IDs,
+// and copy the symbolic names into the serialized tables only on first use.
 priv struct EncodeSymTab {
     var_refs: Vec<(str, str)>
-    var_map: Map<str, u32>
+    var_map: Map<u32, u32>
     host_fn_refs: Vec<str>
-    host_map: Map<str, u32>
-    host_id_to_name: Map<u32, str>
+    host_map: Map<u32, u32>
     kw_refs: Vec<(Option<str>, str)>
-    kw_map: Map<str, u32>
+    kw_map: Map<u32, u32>
     sym_spelling_refs: Vec<(Option<str>, str)>
-    sym_map: Map<str, u32>
+    sym_map: Map<u32, u32>
     str_refs: Vec<str>
     str_map: Map<u32, u32>
     class_refs: Vec<CachedClassRef>
-    class_map: Map<str, u32>
+    class_map: Map<u32, u32>
     const_objs: Vec<CachedConstObj>
     obj_map: Map<u32, u32>
     visiting: Set<u32>
 }
 
-priv fn build_host_id_to_name(vm: jolt.vm.eval.Vm) -> Map<u32, str> {
-    let m: Map<u32, str> = Map.new()
-    for i in 0..vm.host_fns.len() {
-        let entry = vm.host_fns[i]
-        if !entry.name.is_empty() {
-            m.insert(entry.id, entry.name.clone())
-        }
-    }
-    let ks = vm.host_fn_by_name.keys_view()
-    let vs = vm.host_fn_by_name.values_view()
-    for i in 0..ks.len() {
-        let hid = vs[i]
-        if !m.contains(hid) && !ks[i].is_empty() {
-            m.insert(hid, ks[i].clone())
-        }
-    }
-    move m
-}
-
-priv fn EncodeSymTab.new(vm: jolt.vm.eval.Vm) -> EncodeSymTab {
+priv fn EncodeSymTab.new() -> EncodeSymTab {
     EncodeSymTab {
         var_refs: []
         var_map: Map.new()
         host_fn_refs: []
         host_map: Map.new()
-        host_id_to_name: build_host_id_to_name(vm)
         kw_refs: []
         kw_map: Map.new()
         sym_spelling_refs: []
@@ -687,49 +668,54 @@ priv fn EncodeSymTab.new(vm: jolt.vm.eval.Vm) -> EncodeSymTab {
     }
 }
 
-priv fn opt_key(ns: Option<str>, name: str) -> str {
-    match ns {
-        .Some(s) => "1:${s.len()}:$s/$name"
-        .None => "0:$name"
-    }
-}
-
 priv fn intern_var_ref(mut tab: EncodeSymTab, vm: jolt.vm.eval.Vm, var_id: u32) -> Result<u32, str> {
     let vu = var_id.to_u64()
     if vu >= vm.env.vars.len() {
         return .Err("cannot cache JBC1 referencing out-of-bounds var_id $var_id")
     }
-    let vc = vm.env.vars[vu]
-    let key = "${vc.ns_name.len()}:${vc.ns_name}/${vc.name}"
-    if tab.var_map.get_view(key) is .Some(idx) {
+    if tab.var_map.get_view(var_id) is .Some(idx) {
         return .Ok(idx.to_owned())
     }
     let idx = tab.var_refs.len().to_u32()
     if idx == jolt.vm.value.NO_ID {
         return .Err("JBC1 var_refs overflow")
     }
+    let vc = vm.env.vars[vu]
     tab.var_refs.push((vc.ns_name.clone(), vc.name.clone()))
-    tab.var_map.insert(move key, idx)
+    tab.var_map.insert(var_id, idx)
     .Ok(idx)
 }
 
-priv fn intern_host_ref(mut tab: EncodeSymTab, host_id: u32) -> Result<u32, str> {
-    let .Some(name) = tab.host_id_to_name.get_view(host_id) else {
+priv fn host_ref_name(vm: jolt.vm.eval.Vm, host_id: u32) -> Option<str> {
+    let i = host_id.to_u64()
+    if i < vm.host_fns.len() && !vm.host_fns[i].name.is_empty() {
+        return .Some(vm.host_fns[i].name.clone())
+    }
+    // A custom image lookup can map sparse IDs outside the dense host table.
+    let ids = vm.host_fn_by_name.values_view()
+    let names = vm.host_fn_by_name.keys_view()
+    for j in 0..ids.len() {
+        if ids[j] == host_id && !names[j].is_empty() { return .Some(names[j].clone()) }
+    }
+    .None
+}
+
+priv fn intern_host_ref(mut tab: EncodeSymTab, vm: jolt.vm.eval.Vm, host_id: u32) -> Result<u32, str> {
+    if tab.host_map.get_view(host_id) is .Some(idx) {
+        return .Ok(idx.to_owned())
+    }
+    let .Some(hname) = host_ref_name(vm, host_id) else {
         return .Err("cannot cache JBC1 referencing unregistered host_fn_id $host_id")
     }
-    let hname = name.to_owned()
     if hname == "jolt.comp/extend-proto" {
         return .Err("extend-proto uses non-relocatable type_id")
-    }
-    if tab.host_map.get_view(hname) is .Some(idx) {
-        return .Ok(idx.to_owned())
     }
     let idx = tab.host_fn_refs.len().to_u32()
     if idx == jolt.vm.value.NO_ID {
         return .Err("JBC1 host_fn_refs overflow")
     }
-    tab.host_fn_refs.push(hname.clone())
-    tab.host_map.insert(move hname, idx)
+    tab.host_fn_refs.push(move hname)
+    tab.host_map.insert(host_id, idx)
     .Ok(idx)
 }
 
@@ -738,18 +724,17 @@ priv fn intern_kw_ref(mut tab: EncodeSymTab, heap: jolt.vm.heap.Heap, kw_id: u32
     if ku >= heap.intern.keywords.entries.len() {
         return .Err("cannot cache JBC1 referencing out-of-bounds keyword id $kw_id")
     }
-    let e = heap.intern.keywords.entries[ku]
-    let ns_copy: Option<str> = match e.ns { .Some(s) => .Some(s.clone()), .None => .None }
-    let key = opt_key(ns_copy, e.name)
-    if tab.kw_map.get_view(key) is .Some(idx) {
+    if tab.kw_map.get_view(kw_id) is .Some(idx) {
         return .Ok(idx.to_owned())
     }
     let idx = tab.kw_refs.len().to_u32()
     if idx == jolt.vm.value.NO_ID {
         return .Err("JBC1 kw_refs overflow")
     }
+    let e = heap.intern.keywords.entries[ku]
+    let ns_copy: Option<str> = match e.ns { .Some(s) => .Some(s.clone()), .None => .None }
     tab.kw_refs.push((move ns_copy, e.name.clone()))
-    tab.kw_map.insert(move key, idx)
+    tab.kw_map.insert(kw_id, idx)
     .Ok(idx)
 }
 
@@ -758,18 +743,17 @@ priv fn intern_sym_spelling_ref(mut tab: EncodeSymTab, heap: jolt.vm.heap.Heap, 
     if su >= heap.intern.sym_spellings.entries.len() {
         return .Err("cannot cache JBC1 referencing out-of-bounds sym_spelling id $sp_id")
     }
-    let e = heap.intern.sym_spellings.entries[su]
-    let ns_copy: Option<str> = match e.ns { .Some(s) => .Some(s.clone()), .None => .None }
-    let key = opt_key(ns_copy, e.name)
-    if tab.sym_map.get_view(key) is .Some(idx) {
+    if tab.sym_map.get_view(sp_id) is .Some(idx) {
         return .Ok(idx.to_owned())
     }
     let idx = tab.sym_spelling_refs.len().to_u32()
     if idx == jolt.vm.value.NO_ID {
         return .Err("JBC1 sym_spelling_refs overflow")
     }
+    let e = heap.intern.sym_spellings.entries[su]
+    let ns_copy: Option<str> = match e.ns { .Some(s) => .Some(s.clone()), .None => .None }
     tab.sym_spelling_refs.push((move ns_copy, e.name.clone()))
-    tab.sym_map.insert(move key, idx)
+    tab.sym_map.insert(sp_id, idx)
     .Ok(idx)
 }
 
@@ -796,38 +780,27 @@ priv fn is_valid_builtin_class_id(class_id: u32) -> bool {
 }
 
 priv fn intern_class_ref(mut tab: EncodeSymTab, env: jolt.vm.var_ns.VmEnv, class_id: u32) -> Result<u32, str> {
-    if class_id < jolt.vm.var_ns.CLASS_USER_BASE {
-        if !is_valid_builtin_class_id(class_id) {
-            return .Err("cannot cache JBC1 referencing invalid builtin class_id $class_id")
-        }
-        let key = "B:$class_id"
-        if tab.class_map.get_view(key) is .Some(idx) {
-            return .Ok(idx.to_owned())
-        }
-        let idx = tab.class_refs.len().to_u32()
-        if idx == jolt.vm.value.NO_ID {
-            return .Err("JBC1 class_refs overflow")
-        }
-        tab.class_refs.push(CachedClassRef { is_builtin: true, class_id, type_key: "" })
-        tab.class_map.insert(move key, idx)
-        return .Ok(idx)
-    }
-    let tid = (class_id - jolt.vm.var_ns.CLASS_USER_BASE).to_u64()
-    if tid >= env.types.len() {
-        return .Err("cannot cache JBC1 referencing unknown class_id $class_id")
-    }
-    let td = env.types[tid]
-    let tkey = "${td.ns_name}/${td.name}"
-    let key = "U:$tkey"
-    if tab.class_map.get_view(key) is .Some(idx) {
+    if tab.class_map.get_view(class_id) is .Some(idx) {
         return .Ok(idx.to_owned())
     }
     let idx = tab.class_refs.len().to_u32()
     if idx == jolt.vm.value.NO_ID {
         return .Err("JBC1 class_refs overflow")
     }
-    tab.class_refs.push(CachedClassRef { is_builtin: false, class_id: 0u32, type_key: move tkey })
-    tab.class_map.insert(move key, idx)
+    if class_id < jolt.vm.var_ns.CLASS_USER_BASE {
+        if !is_valid_builtin_class_id(class_id) {
+            return .Err("cannot cache JBC1 referencing invalid builtin class_id $class_id")
+        }
+        tab.class_refs.push(CachedClassRef { is_builtin: true, class_id, type_key: "" })
+    } else {
+        let tid = (class_id - jolt.vm.var_ns.CLASS_USER_BASE).to_u64()
+        if tid >= env.types.len() {
+            return .Err("cannot cache JBC1 referencing unknown class_id $class_id")
+        }
+        let td = env.types[tid]
+        tab.class_refs.push(CachedClassRef { is_builtin: false, class_id: 0u32, type_key: "${td.ns_name}/${td.name}" })
+    }
+    tab.class_map.insert(class_id, idx)
     .Ok(idx)
 }
 
@@ -1059,7 +1032,7 @@ priv fn relocate_jval_encode(
             .Ok(jolt.vm.value.JVal.var_id(idx))
         }
         .HostFn => {
-            let idx = intern_host_ref(mut tab, v.as_host_fn_id())?
+            let idx = intern_host_ref(mut tab, vm, v.as_host_fn_id())?
             .Ok(jolt.vm.value.JVal.host_fn_id(idx))
         }
         .Class => {
@@ -1223,7 +1196,7 @@ priv fn rewrite_code_encode(
                     }
                     jolt.vm.bytecode.OP_CALL_HOST | jolt.vm.bytecode.OP_NEW_INSTANCE
                     | jolt.vm.bytecode.OP_INVOKE_STATIC | jolt.vm.bytecode.OP_INVOKE_METHOD_IC => {
-                        let local_hid = intern_host_ref(mut tab, wb.to_u32())?
+                        let local_hid = intern_host_ref(mut tab, vm, wb.to_u32())?
                         if local_hid > 65535u32 {
                             return .Err("JBC1 local host_fn index overflow for wide call")
                         }
@@ -1317,7 +1290,7 @@ priv fn rewrite_code_encode(
                 let a = jolt.vm.bytecode.dec_a(word)
                 let hid = jolt.vm.bytecode.dec_b(word).to_u32()
                 let c = jolt.vm.bytecode.dec_c(word)
-                let local_hid = intern_host_ref(mut tab, hid)?
+                let local_hid = intern_host_ref(mut tab, vm, hid)?
                 if local_hid > 255u32 {
                     return .Err("JBC1 local host_fn index overflow for narrow call")
                 }
@@ -1585,7 +1558,7 @@ pub fn encode_cached_ns(
     dep_macro_hash: u64
 ) -> Result<Vec<u8>, str> {
     let (captured_pids, proto_map, entry_indices) = collect_reachable_protos(vm, entry_proto_ids)?
-    let tab = EncodeSymTab.new(vm)
+    let tab = EncodeSymTab.new()
 
     // Relocate declared vars and their metadata.
     let def_vars: Vec<CachedVarDecl> = Vec.with_capacity(def_var_ids.len())
