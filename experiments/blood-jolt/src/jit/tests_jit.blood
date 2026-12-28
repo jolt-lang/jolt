@@ -7646,6 +7646,45 @@ test "jolt_jit_hash_map_flat_mirror_requires_reuse" {
     }
 }
 
+test "jolt_jit_first_class_map_probes_distinguish_absence_from_falsy_values" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !(jolt.jit.host.detect_target().arch is .Arm64) { return }
+            for mode in 0..6u64 {
+                let vm = jolt.vm.eval.Vm.new()
+                let key = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "k")
+                let other = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "other")
+                let nil_v = jolt.vm.value.JVal.nil()
+                let no = jolt.vm.value.JVal.false_val()
+                let nf = jolt.vm.value.JVal.fixnum(99)
+                let m = jolt.vm.ops.map_from_pairs(mut vm.heap, [(key, nil_v), (other, no)])
+                let contains = mode >= 3
+                let hid = if contains { jolt.vm.eval.HFN_ST_CONTAINS_Q } else { jolt.vm.eval.HFN_ST_GET }
+                let argc = if contains || mode == 1 { 2u8 } else { 3u8 }
+                let query = match mode % 3 { 0 => key, 1 => other, _ => nf }
+                let expected = if contains { jolt.vm.value.JVal.bool_val(mode != 5) }
+                    else { match mode { 0 => nil_v, 1 => no, _ => nf } }
+                let caller = make_proto("call", 5, 6, [
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 5, 0, argc),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_IDENTICAL, 5, 5, 4),
+                    jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5, 1),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0, 0, argc),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3, 0, 0)
+                ], [])
+                caller.call_count = 5
+                let pid = jolt.vm.eval.register_proto(mut vm, caller).ok() ?? 0u32
+                let (res, steps, _, yields) = run_sparkplug_test_vm(mut vm, pid, [
+                    jolt.vm.value.JVal.host_fn_id(hid), m, query, nf, expected
+                ], 1000, 1)
+                assert res.ok() == .Some(expected)
+                assert vm.protos[pid.to_u64()].jit_entry != 0
+                assert yields == 0
+                assert steps == 4
+            }
+        }
+    }
+}
+
 test "jolt_jit_wave2b_keyword_ic_and_flat_map_probe" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

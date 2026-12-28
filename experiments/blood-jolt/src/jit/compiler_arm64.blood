@@ -3506,6 +3506,38 @@ priv fn try_numeric_leaf(mut a: jolt.jit.arm64_asm.AsmBuf, hit: u64) {
     a.bind_label(normal)
 }
 
+// At a first-class host call, X9 is the actual builtin id. Use the
+// existing guarded probe for maps. Unsupported collections, non-flat
+// keys and wrong arities still go through ordinary host dispatch.
+priv fn try_map_builtin(mut a: jolt.jit.arm64_asm.AsmBuf, hit: u64, miss: u64) {
+    let other = a.new_label()
+    let probe = a.new_label()
+    assert jolt.vm.eval.HFN_ST_CONTAINS_Q == jolt.vm.eval.HFN_ST_GET + 1
+    a.sub_imm(jolt.jit.arm64_asm.X12, jolt.jit.arm64_asm.X9, jolt.vm.eval.HFN_ST_GET.to_u16())
+    a.cmp_imm(jolt.jit.arm64_asm.X12, 1)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HI, other)
+    a.add_reg_lsl(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X3, 3)
+    a.mov_imm64(jolt.jit.arm64_asm.X3, jolt.jit.host.JVAL_NIL)
+    a.cmp_imm(jolt.jit.arm64_asm.X2, 2)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, probe)
+    let _ = a.cbnz_label(jolt.jit.arm64_asm.X12, miss)
+    a.cmp_imm(jolt.jit.arm64_asm.X2, 3)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, miss)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X15, 16)
+    a.bind_label(probe)
+    t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X15, 0)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_MAP_GET_STUB_ADDR))
+    a.blr_reg(jolt.jit.arm64_asm.X16)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X0, miss)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X12, hit)
+    a.cmp_imm(jolt.jit.arm64_asm.X0, 1)
+    a.mov_imm64(jolt.jit.arm64_asm.X4, jolt.jit.host.JVAL_TRUE)
+    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.host.JVAL_FALSE)
+    a.csel_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.COND_EQ)
+    let _ = a.b_label(hit)
+    a.bind_label(other)
+}
+
 @overflow(wrap)
 pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     // RAS-safe stub entered via `BR X16` (NOT `BLR`).
@@ -3784,7 +3816,7 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.sub_reg(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.X6)
     a.br_reg(jolt.jit.arm64_asm.X16)
 
-    // Non-obj TAG32_HOST_FN fast path (argc == 1 or 2).
+    // Non-obj TAG32_HOST_FN fast path.
     a.bind_label(not_obj_lbl)
     a.mov_imm64(jolt.jit.arm64_asm.X10, 0xFFF9_0008u64)
     a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10)
@@ -3792,6 +3824,7 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.mov_w_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X1)
     a.cmp_imm(jolt.jit.arm64_asm.X2, 1u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, host1_lbl)
+    try_map_builtin(mut a, host_hit_lbl, miss_lbl)
     a.cmp_imm(jolt.jit.arm64_asm.X2, 2u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, miss_lbl)
     a.add_reg_lsl(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X3, 3)
@@ -3969,6 +4002,7 @@ pub fn emit_sparkplug_tail_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.mov_w_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X1)
     a.cmp_imm(jolt.jit.arm64_asm.X2, 1u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, host1_lbl)
+    try_map_builtin(mut a, tail_ret_x4, miss_lbl)
     a.cmp_imm(jolt.jit.arm64_asm.X2, 2u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, miss_lbl)
     a.add_reg_lsl(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X3, 3)
@@ -4046,7 +4080,8 @@ pub fn emit_sparkplug_return_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
 
 /// Pinned leaf stub for flat map lookups (`CTX_MAP_GET_STUB_ADDR`).
 /// Inputs: `X1 = coll`, `X2 = key`, `X3 = not_found`.
-/// Returns: `X0 = 1, X4 = result` on hit/definite-not-found; `X0 = 0` on miss.
+/// X0 is 1 for a present key, 2 for a known absence and 0 for fallback.
+/// On either successful outcome X4 contains the value or supplied default.
 /// Preserves: `X1, X2, X3, X5..X8, X12, X18..X26, SP`.
 pub fn emit_sparkplug_map_get_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let miss_lbl = a.new_label()
@@ -4145,7 +4180,7 @@ pub fn emit_sparkplug_map_get_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
 
     a.bind_label(hit_nf)
     a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
-    a.movz(jolt.jit.arm64_asm.X0, 1u16, 0u8)
+    a.movz(jolt.jit.arm64_asm.X0, 2u16, 0u8)
     a.ret()
 
     a.bind_label(miss_lbl)
