@@ -180,11 +180,78 @@ priv fn mark_live(mut marked: Vec<u64>, alive: [u64], id: u32) {
 // so the object mark bitmap at that point is exactly the set of live roots.
 @inline(always)
 pub fn mark_root(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
+    mark_root_bits(mut gc.obj_marked_bits, mut gc.str_marked_bits, heap, v)
+}
+
+// The CLI only appends immutable prototypes. Index direct constant
+// references once, then merge them into each collection's root bitmap.
+// Descendants (including mutable contents and hook edges) are always
+// traced again. Embedders that edit prototypes in place keep the full scan.
+pub struct ProtoRoots {
+    pub enabled: bool
+    prefix: u64
+    objects: Vec<u64>
+    strings: Vec<u64>
+}
+
+pub fn ProtoRoots.new() -> ProtoRoots {
+    ProtoRoots { enabled: false, prefix: 0, objects: [], strings: [] }
+}
+
+pub fn ProtoRoots.invalidate(mut roots: ProtoRoots) {
+    roots.prefix = 0
+    roots.objects.clear()
+    roots.strings.clear()
+}
+
+@inline(always)
+priv fn mark_root_bits(
+    mut objects: Vec<u64>, mut strings: Vec<u64>, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal
+) {
     if v.is_obj() {
-        mark_live(mut gc.obj_marked_bits, heap.obj_alive_bits, v.as_obj_id())
+        mark_live(mut objects, heap.obj_alive_bits, v.as_obj_id())
     } else if v.is_string() {
-        mark_live(mut gc.str_marked_bits, heap.intern.strings.alive_bits, v.as_string_id())
+        mark_live(mut strings, heap.intern.strings.alive_bits, v.as_string_id())
     }
+}
+
+priv fn scan_protos(
+    mut objects: Vec<u64>, mut strings: Vec<u64>, heap: jolt.vm.heap.Heap,
+    protos: [jolt.vm.bytecode.FnProto]
+) {
+    for proto in protos {
+        for v in proto.consts { mark_root_bits(mut objects, mut strings, heap, v) }
+        for sw in proto.switches {
+            for key in sw.keys { mark_root_bits(mut objects, mut strings, heap, key) }
+        }
+        for handler in proto.handlers {
+            mark_root_bits(mut objects, mut strings, heap, handler.catch_class)
+        }
+    }
+}
+
+pub fn mark_protos(
+    mut gc: GcState, heap: jolt.vm.heap.Heap, protos: [jolt.vm.bytecode.FnProto],
+    mut roots: ProtoRoots
+) {
+    if !roots.enabled {
+        scan_protos(mut gc.obj_marked_bits, mut gc.str_marked_bits, heap, protos)
+        return
+    }
+    if roots.prefix > protos.len() { roots.invalidate() }
+    if roots.prefix < protos.len() {
+        jolt.vm.intern.bits_ensure_words(mut roots.objects, heap.objs.len())
+        jolt.vm.intern.bits_ensure_words(mut roots.strings, heap.intern.strings.entries.len())
+        scan_protos(mut roots.objects, mut roots.strings, heap, protos[roots.prefix..protos.len()])
+        roots.prefix = protos.len()
+    }
+    merge_roots(mut gc.obj_marked_bits, roots.objects, heap.obj_alive_bits)
+    merge_roots(mut gc.str_marked_bits, roots.strings, heap.intern.strings.alive_bits)
+}
+
+priv fn merge_roots(mut marked: Vec<u64>, roots: [u64], alive: [u64]) {
+    let n = std.num.min(marked.len(), std.num.min(roots.len(), alive.len()))
+    for i in 0..n { marked[i] |= roots[i] & alive[i] }
 }
 
 // Visit roots in heap order, keeping nearby definitions and constants together.

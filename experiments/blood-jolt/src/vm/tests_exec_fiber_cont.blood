@@ -1754,6 +1754,52 @@ test "jolt_vm_gc_duplicate_roots_hook_edges_and_replaced_constants" {
     assert !vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
 }
 
+test "jolt_vm_gc_cached_proto_roots_trace_changes_and_reused_indices" {
+    let vm = jolt.vm.eval.Vm.new()
+    vm.proto_roots.enabled = true
+    let old = jolt.vm.heap.alloc_string(mut vm.heap, "old payload")
+    let box = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: old })
+    let ret = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+    let first = jolt.vm.eval.register_proto(mut vm, mk_proto("first", 1, 0, [ret], [box, box])).ok() ?? jolt.vm.value.NO_ID
+    assert first != jolt.vm.value.NO_ID
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert vm.heap.intern.strings.entries[old.as_string_id().to_u64()].alive
+
+    // The cached direct reference never substitutes for tracing its children.
+    let next = jolt.vm.heap.alloc_string(mut vm.heap, "updated payload")
+    vm.heap.objs[box.as_obj_id().to_u64()].obj = .Volatile { val: next }
+    for _ in 0..130 { let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: old }) }
+    let handler = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: jolt.vm.value.JVal.nil() })
+    let key = jolt.vm.heap.alloc_string(mut vm.heap, "cached switch key")
+    let p = mk_proto("second", 1, 0, [ret], [])
+    p.switches.push(jolt.vm.bytecode.SwitchTableEntry {
+        keys: [key], targets: [0], default_pc: 0, is_int_dense: false, min_int: 0, dense_targets: []
+    })
+    p.handlers.push(jolt.vm.bytecode.HandlerSpec {
+        catch_class: handler, catch_pc: 0, finally_pc: 0, exc_reg: 0, has_catch: true, has_finally: false
+    })
+    let second = jolt.vm.eval.register_proto(mut vm, move p).ok() ?? jolt.vm.value.NO_ID
+    assert second == first + 1
+    for _ in 0..2 {
+        let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+        assert !vm.heap.intern.strings.entries[old.as_string_id().to_u64()].alive
+        assert vm.heap.intern.strings.entries[next.as_string_id().to_u64()].alive
+        assert vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
+        assert vm.heap.objs[handler.as_obj_id().to_u64()].alive
+    }
+
+    // An import can replace a prototype without changing the table length.
+    vm.proto_roots.invalidate()
+    vm.protos.truncate(second.to_u64())
+    let fresh = jolt.vm.heap.alloc_string(mut vm.heap, "replacement constant")
+    assert jolt.vm.eval.register_proto(mut vm, mk_proto("replacement", 1, 0, [ret], [fresh])).ok() == .Some(second)
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert !vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
+    assert !vm.heap.objs[handler.as_obj_id().to_u64()].alive
+    assert vm.heap.intern.strings.entries[fresh.as_string_id().to_u64()].alive
+    assert vm.heap.intern.strings.entries[next.as_string_id().to_u64()].alive
+}
+
 test "jolt_vm_gc_sparse_fiber_slots_keep_deadlines_and_completed_handles" {
     let vm = jolt.vm.eval.Vm.new()
     let roots = jolt.vm.heap.root_mark(vm.heap)

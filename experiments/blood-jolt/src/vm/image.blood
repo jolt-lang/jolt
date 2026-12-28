@@ -4257,6 +4257,7 @@ priv fn thaw_vm_inner(
         heap: move heap
         env: move env
         protos: move protos
+        proto_roots: jolt.vm.gc.ProtoRoots.new()
         macro_call_protos: Map.new()
         ics: move ics
         fibers: []

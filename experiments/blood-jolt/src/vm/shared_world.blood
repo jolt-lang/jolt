@@ -3759,6 +3759,7 @@ pub fn sync_worker_vm_code(mut vm: jolt.vm.eval.Vm, w: SharedWorld, mut synced_e
         if fp.id.to_u64() == vm.protos.len() {
             vm.protos.push(move fp)
         } else {
+            vm.proto_roots.invalidate()
             vm.macro_call_protos.clear()
             vm.protos[fp.id.to_u64()] = move fp
         }

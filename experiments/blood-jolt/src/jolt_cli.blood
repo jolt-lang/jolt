@@ -2723,6 +2723,7 @@ pub fn run_jolt_cli_in_dir(
     if !env_cfg.no_jit {
         jit_engine.hot_threshold = 1
         jit_engine.immutable_protos = true
+        vm.proto_roots.enabled = true
         jit_engine.sparkplug_enabled = true
     }
     defer {

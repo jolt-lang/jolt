@@ -326,6 +326,7 @@ pub struct Vm {
     pub heap: jolt.vm.heap.Heap
     pub env: jolt.vm.var_ns.VmEnv
     pub protos: Vec<jolt.vm.bytecode.FnProto>
+    pub proto_roots: jolt.vm.gc.ProtoRoots
     // Process-local CALL/RETURN wrappers, indexed by macro argument count.
     pub macro_call_protos: Map<u16, u32>
     pub ics: jolt.vm.bytecode.IcTable
@@ -705,6 +706,7 @@ pub fn Vm.new() -> Vm {
         heap: move heap
         env: move env
         protos: []
+        proto_roots: jolt.vm.gc.ProtoRoots.new()
         macro_call_protos: Map.new()
         ics: jolt.vm.bytecode.IcTable.new()
         fibers: []
@@ -11783,19 +11785,7 @@ pub fn collect_vm_gc_with_hooks_and_dead(
     }
 
     // 4. Mark FnProto constants, switch keys and handler classes.
-    for proto in vm.protos {
-        for value in proto.consts {
-            jolt.vm.gc.mark_root(mut gc, vm.heap, value)
-        }
-        for sw in proto.switches {
-            for key in sw.keys {
-                jolt.vm.gc.mark_root(mut gc, vm.heap, key)
-            }
-        }
-        for handler in proto.handlers {
-            jolt.vm.gc.mark_root(mut gc, vm.heap, handler.catch_class)
-        }
-    }
+    jolt.vm.gc.mark_protos(mut gc, vm.heap, vm.protos, mut vm.proto_roots)
     jolt.vm.gc.enqueue_roots(mut gc)
 
     // 5. Mark active scheduler roots: running fiber, ready queue, deadline-parked fibers.
