@@ -5932,7 +5932,7 @@
 (define (ralist-ref coll i)
   (if (al-family? coll)
       (begin (al-check-index! coll i) (al-ref coll i))
-      (list-get coll i)))
+      (jolt-invoke (host-method-ref (jhost-tag coll) "get") coll (->num i))))
 (set! jolt-nth
   (case-lambda
     ((coll i) (cond ((shim-nth-native? coll) (%shim-nth coll i))

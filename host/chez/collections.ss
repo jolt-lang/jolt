@@ -2591,8 +2591,14 @@
 ;; is: a deftype, a reify or a proxy that says it is one. (jolt's own java.util
 ;; Lists never get this far: java/host-static-classes.ss.)
 (define (random-access? coll) (rd-instance-of? "java.util.RandomAccess" coll))
-(define (list-get coll i) (record-method-dispatch coll "get" (list->cseq (list i))))
-(define (list-size coll) (jnum->exact (record-method-dispatch coll "size" jolt-nil)))
+;; A proxy that leaves get to the List it extends is read through its delegate.
+(define (list-get coll i)
+  (cond ((iface-method coll "get" #f) => (lambda (m) (jolt-invoke m coll i)))
+        ((and (jreify? coll) (jreify-delegate coll)) => (lambda (d) (jolt-nth d i)))
+        (else (abstract-method-throw coll "get"))))
+(define (list-size coll)
+  (cond ((iface-method coll "size" #f) => (lambda (m) (jnum->exact (jolt-invoke m coll))))
+        (else (jolt-count coll))))
 (define jolt-nth
   (case-lambda
      ((coll i0)
