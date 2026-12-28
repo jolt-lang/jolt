@@ -18,7 +18,15 @@ pub fn single_reads(plan: jolt.jit.plan.JitPlan) -> u64 {
             | .BitNot { src, .. } | .Return { src } => 1u64 << src.to_u64()
             .JumpIfTruthy { cond, .. } | .JumpIfFalsy { cond, .. }
             | .JumpIfNil { cond, .. } | .JumpIfNotNil { cond, .. } => 1u64 << cond.to_u64()
-            .Add { lhs, rhs, .. } | .Sub { lhs, rhs, .. } | .Mul { lhs, rhs, .. }
+            .GetDefault { coll, key_base, .. } => {
+                if key_base.to_u64() + 1 >= plan.max_regs.to_u64() { return 0 }
+                let pair = 3u64 << key_base.to_u64()
+                let obj = 1u64 << coll.to_u64()
+                repeated |= pair & obj
+                pair | obj
+            }
+            .Get { coll: lhs, key: rhs, .. }
+            | .Add { lhs, rhs, .. } | .Sub { lhs, rhs, .. } | .Mul { lhs, rhs, .. }
             | .Quot { lhs, rhs, .. } | .Rem { lhs, rhs, .. } | .Mod { lhs, rhs, .. }
             | .Lt { lhs, rhs, .. } | .Le { lhs, rhs, .. } | .Gt { lhs, rhs, .. }
             | .Ge { lhs, rhs, .. } | .Eq { lhs, rhs, .. } | .NumEq { lhs, rhs, .. }
@@ -28,11 +36,11 @@ pub fn single_reads(plan: jolt.jit.plan.JitPlan) -> u64 {
             }
             .MakeMap { src_base, cnt, .. } => {
                 let n = cnt.to_u64() * 2
-                if n >= 64 || src_base.to_u64() + n > plan.max_regs.to_u64() { return 0 }
+                if n >= 64 || src_base >= 64 || src_base.to_u64() + n > plan.max_regs.to_u64() { return 0 }
                 ((1u64 << n) - 1) << src_base.to_u64()
             }
             .Call { fn_reg, argc, .. } | .TailCall { fn_reg, argc } => {
-                if argc >= 63 { return 0 }
+                if argc >= 63 || fn_reg.to_u64() + argc.to_u64() >= plan.max_regs.to_u64() { return 0 }
                 ((1u64 << (argc.to_u64() + 1)) - 1) << fn_reg.to_u64()
             }
             _ => return 0

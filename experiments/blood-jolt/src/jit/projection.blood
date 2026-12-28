@@ -3,13 +3,33 @@ namespace jolt.jit.projection
 // Scalar replacement for projections of immutable temporary values. The
 // producer and consumer must be adjacent, with no other entry to the region
 // and no other read of the temporary. On a failed guard neither has run.
+@derive(Copy)
+priv struct Metadata {
+    producer: u16
+    consumer: u16
+}
+
+@derive(Copy)
+priv enum MapRead {
+    Keyword(u32)
+    Get(u16)
+    GetDefault(u16)
+    Count
+}
+
+@derive(Copy)
+priv enum Output {
+    Reg(u16)
+    LiteralMap { src: u16, count: u16, read: MapRead }
+}
+
 pub struct Projection {
     pub pc: u32
     pub resume_addr: u64
     pub cost: u64
     pub dst: u16
-    producer: u16
-    consumer: u16
+    metadata: Vec<Metadata>
+    output: Output
 }
 
 priv fn has_entry(plan: jolt.jit.plan.JitPlan, first: u32, last: u32) -> bool {
@@ -31,21 +51,60 @@ priv fn has_entry(plan: jolt.jit.plan.JitPlan, first: u32, last: u32) -> bool {
     false
 }
 
+// Each consecutive pair of live with-meta/meta calls forwards the value
+// unchanged. Combine these identities with a final read of a map literal
+// only if *all* the intermediate values have exactly one consumer.
 pub fn collect(plan: jolt.jit.plan.JitPlan, resumes: [(u32, u64)]) -> Vec<Projection> {
     let out: Vec<Projection> = []
-    if !plan.may_call { return move out }
+    if !plan.may_call && !plan.may_allocate { return move out }
     let single = jolt.jit.temps.single_reads(plan)
     if single == 0 { return move out }
-    for i in 1..plan.insns.len() {
-        let first = plan.insns[i - 1]
-        let last = plan.insns[i]
-        let .Call { ret_reg: tmp, fn_reg: producer, argc: 2 } = first.op else { continue }
-        let .Call { ret_reg: dst, fn_reg: consumer, argc: 1 } = last.op else { continue }
-        if consumer + 1 != tmp || (single & (1u64 << tmp.to_u64())) == 0 { continue }
+    for start in 0..plan.insns.len() {
+        let first = plan.insns[start]
+        let i = start
+        let current = match first.op {
+            .MakeMap { dst, cnt, .. } if cnt.to_u64() <= jolt.vm.heap.ARRAY_MAP_THRESHOLD => {
+                i += 1
+                dst
+            }
+            .Call { fn_reg, argc: 2, .. } => fn_reg + 2
+            _ => continue
+        }
+        let output: Output = .Reg(current)
+        let metadata: Vec<Metadata> = []
+        while i + 1 < plan.insns.len() {
+            let .Call { ret_reg: tmp, fn_reg: producer, argc: 2 } = plan.insns[i].op else { break }
+            let .Call { ret_reg: dst, fn_reg: consumer, argc: 1 } = plan.insns[i + 1].op else { break }
+            if producer + 2 != current || consumer + 1 != tmp { break }
+            if i != start && (single & (1u64 << current.to_u64())) == 0 { break }
+            if (single & (1u64 << tmp.to_u64())) == 0 { break }
+            metadata.push(Metadata { producer, consumer })
+            current = dst
+            i += 2
+        }
+        if first.op is .MakeMap { src_base, cnt, .. } {
+            if i >= plan.insns.len() || (single & (1u64 << current.to_u64())) == 0 { continue }
+            let (dst, read): (u16, MapRead) = match plan.insns[i].op {
+                .GetKeywordIc { dst, obj, ic_idx } if obj == current => (dst, .Keyword(ic_idx))
+                .Get { dst, coll, key } if coll == current => (dst, .Get(key))
+                .GetDefault { dst, coll, key_base } if coll == current => (dst, .GetDefault(key_base))
+                .Count { dst, src } if src == current => (dst, .Count)
+                _ => continue
+            }
+            output = .LiteralMap { src: src_base, count: cnt, read }
+            current = dst
+            i += 1
+        } else if metadata.is_empty() {
+            continue
+        }
+        let last = plan.insns[i - 1]
         if has_entry(plan, first.pc, last.pc) { continue }
         for entry in resumes {
             if entry.0 == last.pc + last.word_len {
-                out.push(Projection { pc: first.pc, resume_addr: entry.1, cost: 2, dst, producer, consumer })
+                out.push(Projection {
+                    pc: first.pc, resume_addr: entry.1, cost: i - start, dst: current,
+                    metadata: move metadata, output
+                })
                 break
             }
         }
@@ -70,12 +129,55 @@ priv fn copies_metadata(heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal) -> bool 
     }
 }
 
+// Use the same primitive-key restrictions as HLP_MAKE_MAP. A duplicate,
+// object key or nontrivial equality must still take the ordinary map path.
+priv fn simple_key(word: u64) -> bool {
+    let v = jolt.vm.value.JVal { word }
+    v.is_keyword() || v.is_fixnum() || v.is_nil() || v.is_bool() || v.is_char()
+}
+
+priv fn read_literal_map(
+    vm: jolt.vm.eval.Vm, regs: [u64], base: u64, start: u64, count: u64, read: MapRead
+) -> Option<u64> {
+    let result = jolt.jit.host.JVAL_NIL
+    let key = match read {
+        .Keyword(idx) => {
+            if idx.to_u64() >= vm.ics.get_keyword.len() { return .None }
+            let kid = vm.ics.get_keyword[idx.to_u64()].kw_id
+            if kid == jolt.vm.value.NO_ID { return .None }
+            jolt.vm.value.JVal.keyword_id(kid).word
+        }
+        .Get(src) => regs[base + src.to_u64()]
+        .GetDefault(src) => {
+            result = regs[base + src.to_u64() + 1]
+            regs[base + src.to_u64()]
+        }
+        .Count => jolt.jit.host.JVAL_NIL
+    }
+    if !simple_key(key) { return .None }
+    for i in 0..count {
+        let k = regs[start + 2 * i]
+        if !simple_key(k) { return .None }
+        for j in 0..i {
+            if regs[start + 2 * j] == k { return .None }
+        }
+        if k == key { result = regs[start + 2 * i + 1] }
+    }
+    if read is .Count { return .Some(jolt.vm.value.JVal.fixnum(count.to_i64()).word) }
+    .Some(result)
+}
+
 pub fn evaluate(proj: Projection, vm: jolt.vm.eval.Vm, regs: [u64], base: u64) -> Option<u64> {
-    let producer = base + proj.producer.to_u64()
-    let consumer = base + proj.consumer.to_u64()
-    if regs[producer] != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_WITH_META).word
-        || regs[consumer] != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_META).word
-        || !copies_metadata(vm.heap, jolt.vm.value.JVal { word: regs[producer + 1] })
-    { return .None }
-    .Some(regs[producer + 2])
+    for pair in proj.metadata {
+        let producer = base + pair.producer.to_u64()
+        let consumer = base + pair.consumer.to_u64()
+        if regs[producer] != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_WITH_META).word
+            || regs[consumer] != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_META).word
+            || !copies_metadata(vm.heap, jolt.vm.value.JVal { word: regs[producer + 1] })
+        { return .None }
+    }
+    match proj.output {
+        .Reg(r) => .Some(regs[base + r.to_u64()])
+        .LiteralMap { src, count, read } => read_literal_map(vm, regs, base, base + src.to_u64(), count.to_u64(), read)
+    }
 }

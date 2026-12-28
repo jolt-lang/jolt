@@ -8799,3 +8799,57 @@ test "jolt_jit_cons_cells_publish_shared_values_across_steps" {
         }
     }
 }
+
+test "jolt_jit_sparkplug_literal_map_projections" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let arch = jolt.jit.host.detect_target().arch
+            if !(arch is .Arm64 || arch is .X86_64) { return }
+            for mode in 0..6u64 {
+                let vm = jolt.vm.eval.Vm.new()
+                let k = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "x")
+                let k2 = if mode == 4 { k } else { jolt.vm.value.JVal.fixnum(17) }
+                let key = if mode == 2 { jolt.vm.value.JVal.nil() } else { k2 }
+                let fallback = jolt.vm.value.JVal.fixnum(88)
+                vm.ics.get_keyword.push(jolt.vm.bytecode.GetKeywordIC {
+                    kw_id: k.as_keyword_id(), type_id: jolt.vm.value.NO_ID, field_idx: 0
+                })
+                let args: Vec<jolt.vm.value.JVal> = [
+                    k, jolt.vm.value.JVal.false_val(), k2, jolt.vm.value.JVal.fixnum(33), key, fallback,
+                    jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_META), jolt.vm.value.JVal.nil(),
+                    jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_WITH_META), vm.heap.empty_vec_val
+                ]
+                let code: Vec<u32> = [jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_MAP, 10, 0, 2)]
+                if mode == 5 {
+                    // Read through a pair of metadata calls as well as directly.
+                    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 7, 8, 2))
+                    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 12, 6, 1))
+                }
+                code.push(match mode {
+                    1 => jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 11, 10, 4)
+                    2 => jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_DEFAULT, 11, 10, 4)
+                    3 | 4 => jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_COUNT, 11, 10, 0)
+                    _ => jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_KEYWORD_IC, 11, if mode == 5 { 12u8 } else { 10u8 }, 0)
+                })
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 11, 0, 0))
+                let proto = make_proto("read-map", 10, 13, code, [])
+                proto.call_count = 5
+                let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+                let before = vm.heap.pair_slab.len()
+                let (res, steps, _, _) = run_sparkplug_test_vm(mut vm, pid, args, 1000, 1)
+                let .Ok(value) = res else { assert false; return }
+                let expected = match mode {
+                    1 => jolt.vm.value.JVal.fixnum(33)
+                    2 => fallback
+                    3 => jolt.vm.value.JVal.fixnum(2)
+                    4 => jolt.vm.value.JVal.fixnum(1)
+                    _ => jolt.vm.value.JVal.false_val()
+                }
+                assert value.word == expected.word
+                assert steps == (if mode == 5 { 5u64 } else { 3u64 })
+                // A duplicate key must invoke the VM's normal map construction.
+                if mode != 4 { assert vm.heap.pair_slab.len() == before }
+            }
+        }
+    }
+}

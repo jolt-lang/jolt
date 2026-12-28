@@ -12484,7 +12484,7 @@ priv fn try_sp_single_fiber_continue(
 }
 
 // The native helper exit has charged the prefix. Only advance the PC
-// after checking both live callees, the receiver, and the full step budget.
+// after checking live inputs, operation guards and the full step budget.
 priv fn try_project(
     mut engine: JitEngine, vm: jolt.vm.eval.Vm, fp_idx: u64, base: u64, pc: u32, remaining: u64
 ) -> bool {
@@ -12647,10 +12647,10 @@ priv fn sparkplug_run_seeded_burst(
             let cur_regs_ptr = engine.sp_ctx[jolt.jit.host.CTX_REGS_PTR]
             let cur_local_base = (cur_regs_ptr - engine.burst_regs_addr) >> 3u64
             let cur_fp_idx = (cur_fp - frame_base_ptr) >> 3u64
-            if h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && (h_op >> 48) == 2
-                && engine.burst_regs[cur_local_base + (h_op >> 32).to_u16().to_u64()] == jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_WITH_META).word
-                && try_project(mut engine, vm, cur_fp_idx, cur_local_base, yield_pc, rem_steps)
-            { continue }
+            let may_project = h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_MAP
+                || (h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && (h_op >> 48) == 2
+                    && engine.burst_regs[cur_local_base + (h_op >> 32).to_u16().to_u64()] == jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_WITH_META).word)
+            if may_project && try_project(mut engine, vm, cur_fp_idx, cur_local_base, yield_pc, rem_steps) { continue }
             let fast_rc = fast_sparkplug_leaf_helper(mut engine, mut vm, slot, base_frame_idx, cur_local_base, cur_fp_idx, h_op, h_arg)
             if fast_rc != 0u8 {
                 if (fast_rc & 2u8) != 0 {
