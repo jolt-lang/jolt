@@ -5679,12 +5679,13 @@ pub fn vec_pop(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jol
         return coll_with_meta(mut heap, heap.empty_vec_val, meta)
     }
     if tail_len > 1u8 {
-        let new_tail_off = jolt.vm.heap.alloc_jval_slice_copy_pop(mut heap, tail_off, tail_len)
+        // Persistent tails are immutable. Like a promoted leaf, a prefix
+        // can keep its slab offset until GC relocates the live slice.
         return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Vector {
             count: count - 1u32
             shift
             root
-            tail_off: new_tail_off
+            tail_off
             tail_len: tail_len - 1u8
             meta
             hash_cache: 0

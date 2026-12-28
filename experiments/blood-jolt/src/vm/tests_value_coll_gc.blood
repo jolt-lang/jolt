@@ -1798,6 +1798,43 @@ test "jolt_vm_map_assoc_when_empty_and_multi" {
     assert jolt.vm.ops.map_get(heap, promoted, k8, nf) == v8
 }
 
+test "jolt_vm_vec_pop_shares_tail_prefix_without_changing_aliases" {
+    let heap = jolt.vm.heap.Heap.new()
+    let v = heap.empty_vec_val
+    for i in 0..67 {
+        v = jolt.vm.ops.vec_conj(mut heap, v, jolt.vm.value.JVal.fixnum(i.to_i64())).ok() ?? heap.empty_vec_val
+    }
+    let prefix = v
+    let before = heap.jval_slab.len()
+    for i in 0..40 {
+        prefix = jolt.vm.ops.vec_pop(mut heap, prefix).ok() ?? heap.empty_vec_val
+        assert jolt.vm.ops.vec_count(heap, prefix) == 66u32 - i.to_u32()
+        assert jolt.vm.ops.vec_nth(heap, prefix, 65u32 - i.to_u32()) == .Ok(jolt.vm.value.JVal.fixnum(65 - i.to_i64()))
+    }
+    assert heap.jval_slab.len() == before
+    let sentinel = jolt.vm.value.JVal.fixnum(899)
+    let extended = jolt.vm.ops.vec_conj(mut heap, prefix, sentinel).ok() ?? heap.empty_vec_val
+    let edited = jolt.vm.ops.vec_assoc(mut heap, prefix, 26u32, sentinel).ok() ?? heap.empty_vec_val
+    // Compact two live vectors whose distinct logical tails begin at
+    // the same offset. A transient derived from the prefix must detach.
+    let shorter = jolt.vm.ops.vec_pop(mut heap, prefix).ok() ?? heap.empty_vec_val
+    for i in 0..5000 { let _ = jolt.vm.heap.alloc_jval_slice_1(mut heap, sentinel) }
+    let churned = heap.jval_slab.len()
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [shorter, prefix, edited, extended, v])
+    assert heap.jval_slab.len() < churned
+    let tv = jolt.vm.ops.vec_transient(mut heap, shorter)
+    let _ = jolt.vm.ops.tvec_assoc(mut heap, tv, 25u32, sentinel)
+    assert jolt.vm.ops.vec_nth(heap, tv, 25u32) == .Ok(sentinel)
+    assert jolt.vm.ops.vec_nth(heap, shorter, 25u32) == .Ok(jolt.vm.value.JVal.fixnum(25))
+    assert jolt.vm.ops.vec_nth(heap, prefix, 25u32) == .Ok(jolt.vm.value.JVal.fixnum(25))
+    assert jolt.vm.ops.vec_nth(heap, edited, 26u32) == .Ok(sentinel)
+    assert jolt.vm.ops.vec_nth(heap, extended, 27u32) == .Ok(sentinel)
+    assert jolt.vm.ops.vec_nth(heap, prefix, 26u32) == .Ok(jolt.vm.value.JVal.fixnum(26))
+    for i in 0..67 {
+        assert jolt.vm.ops.vec_nth(heap, v, i.to_u32()) == .Ok(jolt.vm.value.JVal.fixnum(i.to_i64()))
+    }
+}
+
 test "jolt_vm_jval_slab_zero_copy_promote_transient_cow_and_compaction" {
     let heap = jolt.vm.heap.Heap.new()
 
@@ -2022,8 +2059,7 @@ test "jolt_vm_packed_hamt_slab_and_buf_slabs_compaction" {
     let j1 = jolt.vm.heap.alloc_jval_slice_copy(mut heap, j0, 4u8)
     let j2 = jolt.vm.heap.alloc_jval_slice_copy_push(mut heap, j1, 4u8, jolt.vm.value.JVal.fixnum(50))
     let j3 = jolt.vm.heap.alloc_jval_slice_copy_set(mut heap, j2, 5u8, 2u64, jolt.vm.value.JVal.fixnum(333))
-    let j4 = jolt.vm.heap.alloc_jval_slice_copy_pop(mut heap, j3, 5u8)
-    let j5 = jolt.vm.heap.alloc_jval_slice_copy_range(mut heap, j4, 1u64, 3u64)
+    let j5 = jolt.vm.heap.alloc_jval_slice_copy_range(mut heap, j3, 1u64, 3u64)
     let j6 = jolt.vm.heap.alloc_jval_slice_concat(mut heap, j5, 3u8, j0, 2u8)
     assert heap.jval_slab.get(j6.to_u64()) == jolt.vm.value.JVal.fixnum(20).word
     assert heap.jval_slab.get(j6.to_u64() + 1u64) == jolt.vm.value.JVal.fixnum(333).word

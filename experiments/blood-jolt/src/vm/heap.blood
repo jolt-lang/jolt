@@ -880,24 +880,6 @@ pub fn alloc_jval_slice_copy_set(
     base.to_u32()
 }
 
-pub fn alloc_jval_slice_copy_pop(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
-    let n = src_len.to_u64()
-    if n <= 1u64 {
-        return 0u32
-    }
-    let new_len = n - 1u64
-    let src = src_off.to_u64()
-    let base = heap.jval_slab.len()
-    assert n <= 32u64 && src + n <= base
-    assert base <= std.u32.MAX_U64 - new_len
-    heap.jval_slab.reserve(new_len)
-    heap.jval_slab.copy_within(base, src, new_len)
-    if heap.jval_slab.len() > 4_000_000u64 {
-        heap.alloc_bytes_since_gc += new_len * 8u64
-    }
-    base.to_u32()
-}
-
 pub fn alloc_jval_slice_copy_range(mut heap: Heap, src_off: u32, start: u64, count: u64) -> u32 {
     if count == 0u64 {
         return 0u32
