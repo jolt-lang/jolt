@@ -53,24 +53,28 @@ priv fn arithmetic(op: jolt.jit.plan.PlanOp) -> Option<(u16, u16, Step)> {
 
 pub fn collect(plan: jolt.jit.plan.JitPlan, resumes: [(u32, u64)]) -> Vec<Chain> {
     let chains: Vec<Chain> = []
-    if !plan.may_call { return move chains }
-    let single = jolt.jit.temps.single_reads(plan)
-    if single == 0 { return move chains }
+    if !plan.may_call || plan.max_regs > 64 || !plan.handler_pcs.is_empty() { return move chains }
     for end in 1..plan.insns.len() {
         let .Call { ret_reg, fn_reg, argc: 1 } = plan.insns[end].op else { continue }
-        // Walk one block backwards. No external entry may reach an elided read.
+        // Walk one block backwards. The only elided write is the current
+        // accumulator or an operand loaded specifically for that operation.
+        // Keep the live outputs, the callee and every residual input intact.
         let lower = end - plan.block_offset[end].to_u64()
+        if lower == end || arithmetic(plan.insns[end - 1].op).is_none() { continue }
+        let next_pc = plan.insns[end].pc + plan.insns[end].word_len
+        let live = jolt.jit.live.at(plan, [], next_pc)
+        let keep = (live & ~(1u64 << ret_reg.to_u64())) | (1u64 << fn_reg.to_u64())
         let i = end
         let reg = fn_reg + 1
         let steps: Vec<Step> = []
         let start = end
-        while i > lower && (single & (1u64 << reg.to_u64())) != 0 {
+        while i > lower && (keep & (1u64 << reg.to_u64())) == 0 {
             i -= 1
             let .Some((dst, lhs, step)) = arithmetic(plan.insns[i].op) else { break }
             if dst != reg { break }
             start = i
             reg = lhs
-            if i > lower && step.rhs is .Reg(r) && (single & (1u64 << r.to_u64())) != 0 {
+            if i > lower && step.rhs is .Reg(r) && r != lhs && (keep & (1u64 << r.to_u64())) == 0 {
                 match plan.insns[i - 1].op {
                     .LoadFixnum { dst: d, boxed_word } | .LoadConst { dst: d, const_word: boxed_word } if d == r => {
                         let v = jolt.vm.value.JVal { word: boxed_word }
@@ -86,10 +90,10 @@ pub fn collect(plan: jolt.jit.plan.JitPlan, resumes: [(u32, u64)]) -> Vec<Chain>
                     _ => ()
                 }
             }
+            if step.rhs is .Reg(r) { keep |= 1u64 << r.to_u64() }
             steps.push(step)
         }
         if steps.is_empty() { continue }
-        let next_pc = plan.insns[end].pc + plan.insns[end].word_len
         for entry in resumes {
             if entry.0 == next_pc {
                 chains.push(Chain {

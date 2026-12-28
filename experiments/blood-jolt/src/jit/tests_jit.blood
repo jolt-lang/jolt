@@ -9471,3 +9471,25 @@ test "jolt_jit_private_state_refuses_escaping_atoms_continuations_and_effects" {
         assert jolt.jit.local_state.build(vm, pid, pc, regs, 0).is_err()
     }
 }
+
+test "jolt_jit_wide_integer_liveness_distinguishes_temporaries_from_later_uses" {
+    // The numerator and the later divisor can share a register. The first
+    // add reads the original value before the literal overwrites that slot.
+    let p = wide_integer_proto(jolt.vm.bytecode.OP_REM, 7)
+    p.code[1] = jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0, 101)
+    p.code[2] = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_REM, 4, 5, 0)
+    let .Ok(reused) = jolt.jit.plan.build_sparkplug_plan(p) else { assert false; return }
+    let full = jolt.jit.wide_int.collect(reused, [(4, 123)])
+    assert full.len() == 1 && full[0].pc == 0 && full[0].cost == 4
+    // The divisor must be written when it remains live after the cast.
+    p.code[4] = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+    let .Ok(later) = jolt.jit.plan.build_sparkplug_plan(p) else { assert false; return }
+    let suffix = jolt.jit.wide_int.collect(later, [(4, 123)])
+    assert suffix.len() == 1 && suffix[0].pc == 2
+    // The divisor now reads the sum, so the add cannot be elided.
+    p.code[1] = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 0, 5, 0)
+    p.code[4] = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 7, 0, 0)
+    let .Ok(alias) = jolt.jit.plan.build_sparkplug_plan(p) else { assert false; return }
+    let split = jolt.jit.wide_int.collect(alias, [(4, 123)])
+    assert split.len() == 1 && split[0].pc == 2
+}
