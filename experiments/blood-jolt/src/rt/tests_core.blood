@@ -639,6 +639,31 @@ test "jolt_rt_core_assoc_in_persistent_map_paths" {
     assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
 }
 
+test "jolt_rt_core_sort_by_stable_projections_and_live_callbacks" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [m (array-map :a/q 1 :x/a 2 :y/a 3 :z/m 4)
+          v [{:a 4 :b :z/r} {:a 1 :b :y/s} {:a 2 :b :x/p} {:a 2 :b :w/q}]
+          calls (atom [])
+          effect (fn [x] (swap! calls conj x) x)]
+      (and (= (vec (sort-by (comp name key) m)) [[:x/a 2] [:y/a 3] [:z/m 4] [:a/q 1]])
+           (= (mapv :b (sort-by :a v)) [:y/s :x/p :w/q :z/r])
+           (= (mapv :a (sort-by (comp name :b) v)) [2 2 4 1])
+           (= (sort-by key [[2 :b] [2 :c] [1 :a]]) [[1 :a] [2 :b] [2 :c]])
+           (= (sort-by :k [{:k 1} {} {:k nil}]) [{} {:k nil} {:k 1}])
+           (= (sort-by (comp name effect) [:z :b :a]) [:a :b :z])
+           (= @calls [:b :z :a :z :a :b])
+           (= (mapv :a (sort-by :a > v)) [4 2 2 1])
+           (= (with-redefs [sort (fn [_ xs] xs)] (sort-by :a v)) v)
+           (= (with-redefs [compare (fn [x y] (- y x))] (mapv :a (sort-by :a v))) [4 2 2 1])
+           (= (with-redefs [vec (fn [_] [[:z true] [:a false]])]
+                (sort-by key [[:x 1] [:y 2]]))
+              [[:a false] [:z true]])
+           (try (sort-by name [:x 7]) false (catch Exception _ true))))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
 test "jolt_rt_core_combinators_forward_captured_and_rest_arguments" {
     let (vm, rt) = boot_vm()
     let src = """
