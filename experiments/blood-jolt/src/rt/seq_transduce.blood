@@ -7100,9 +7100,8 @@ priv fn build_lazy_and_xforms(
     pb_tk_s.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 2u8, 4u8, 0u8)
     pb_tk_s.emit_load_fixnum(5u8, 0i16)
     pb_tk_s.emit_abc(jolt.vm.bytecode.OP_LT, 5u8, 5u8, 3u8) // nv > 0?
-    let jtk_pos = pb_tk_s.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 5u8)
-    pb_tk_s.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    pb_tk_s.patch_jump(jtk_pos, pb_tk_s.pc())
+    // Even an initially exhausted take must stop its upstream reducer.
+    let jtk_empty = pb_tk_s.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
     pb_tk_s.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 5u8, 1u16)
     pb_tk_s.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8)
     pb_tk_s.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
@@ -7110,6 +7109,7 @@ priv fn build_lazy_and_xforms(
     pb_tk_s.emit_load_fixnum(5u8, 0i16)
     pb_tk_s.emit_abc(jolt.vm.bytecode.OP_LE, 5u8, 4u8, 5u8) // nnv <= 0?
     let jtk_more = pb_tk_s.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5u8)
+    pb_tk_s.patch_jump(jtk_empty, pb_tk_s.pc())
     pb_tk_s.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8)
     pb_tk_s.emit_call_host(5u16, ensure_red_hid, 1u8)
     pb_tk_s.emit_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8)

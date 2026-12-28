@@ -1748,6 +1748,26 @@ test "jolt_rt_core_distinct_vector_lazy_batches" {
         "[false 1 false false [1 2 3 3] [1 1 2 3 3] 1 false [nil false :x 1 1.0 [1]] [1 2 3 4] [1 2 [1]] true]")
 }
 
+test "jolt_rt_core_lazy_take_transducer_stops_when_already_exhausted" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [hits (atom 0)
+          source (cons 7 (lazy-seq (throw (ex-info "read past take" {}))))
+          xf (fn [n] (comp (map (fn [x] (swap! hits inc) x)) (take n)))
+          zero ((take 0) conj)
+          one ((take 1) conj)]
+      [(transduce (xf 0) + 9 (range 12)) @hits
+       (into [] (xf -1) (range 12)) @hits
+       (into [] (take 0) source)
+       (reduced? (zero [] 1)) (unreduced (zero [:x] 2))
+       (unreduced (one [] 1)) (reduced? (one [] 2))
+       (into [] (comp cat (take 0)) [[1 2] [3 4]])])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[9 1 [] 2 [] true [:x] [1] true []]")
+}
+
 test "jolt_rt_core_lazy_partition_windows" {
     let (vm, rt) = boot_vm()
     let src = """
