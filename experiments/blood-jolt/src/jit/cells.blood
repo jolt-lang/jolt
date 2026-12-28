@@ -47,6 +47,12 @@ priv fn active_regs(engine: jolt.jit.runtime.JitEngine, n: u64) -> u64 {
     size
 }
 
+// A map entry's sequence stores the backing entry in word 2 instead
+// of a speculative successor. The flag is private to VecSeq mirrors.
+pub const ENTRY_VIEW_BIT: u8 = 15
+pub const ENTRY_VIEW_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8) | (1u64 << ENTRY_VIEW_BIT.to_u64()) | (2u64 << 32)
+
 pub const ENTRY_TAIL_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
     | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8) | (1u64 << 32)
 
@@ -94,9 +100,10 @@ priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64) -> u3
             first: a, more: b, meta: jolt.vm.value.JVal.nil()
         })
     }
-    if header == ENTRY_TAIL_META {
+    if header == ENTRY_TAIL_META || header == ENTRY_VIEW_META {
+        let idx = if header == ENTRY_TAIL_META { 1u32 } else { 0u32 }
         return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .VecSeq {
-            vec_val: b, idx: 1, end: 2, rev: false, meta: jolt.vm.value.JVal.nil()
+            vec_val: b, idx, end: 2, rev: false, meta: jolt.vm.value.JVal.nil()
         })
     }
     if header == LAZY_META {

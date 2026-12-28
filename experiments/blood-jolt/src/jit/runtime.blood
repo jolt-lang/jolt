@@ -5990,6 +5990,11 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
                     meta = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
                         | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
                         | ((end - idx).to_u64() << 32u64)
+                    if !rev && idx == 0 && end == 2 && vec_val.is_obj()
+                        && heap.objs[vec_val.as_obj_id().to_u64()].obj is .MapEntry { .. } {
+                        meta = jolt.jit.cells.ENTRY_VIEW_META
+                        w2 = vec_val.word
+                    }
                     w1 = first.word
                     write_w = 3u8
                 }

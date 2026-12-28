@@ -1661,6 +1661,47 @@ priv fn sp_seq_presence_only(plan: jolt.jit.plan.JitPlan, i: u64, dst: u16) -> b
     (live & (1u64 << dst.to_u64())) == 0u64
 }
 
+priv fn emit_sp_entry_views_and_advance(
+    mut a: jolt.jit.arm64_asm.AsmBuf, entry_view: u64, entry_tail: u64, seq_ret_self: u64, seq_advance: u64,
+    hit_nil: u64, hit_empty_list: u64, hit_lbl: u64, miss_lbl: u64
+) {
+    let stage_view = a.new_label()
+    a.bind_label(entry_view)
+    let _ = a.cbnz_label(jolt.jit.arm64_asm.X9, seq_ret_self)
+    a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, 8)
+    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.cells.ENTRY_VIEW_META)
+    let _ = a.b_label(stage_view)
+
+    a.bind_label(entry_tail)
+    a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, 16)
+    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.cells.ENTRY_TAIL_META)
+    a.bind_label(stage_view)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_STUB_ADDR))
+    a.br_reg(jolt.jit.arm64_asm.X16)
+
+    a.bind_label(seq_advance)
+    a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, 1u16)
+    let have_more = a.new_label()
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HI, have_more)
+    a.cmp_imm(jolt.jit.arm64_asm.X9, 2u16)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_empty_list)
+    let _ = a.b_label(hit_nil)
+    a.bind_label(have_more)
+    // A full entry view can be advanced repeatedly. Its second word
+    // names the immutable entry and must never be consumed as a link.
+    let ordinary_view = a.new_label()
+    a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, jolt.jit.cells.ENTRY_VIEW_BIT, 1)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X15, ordinary_view)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, 16)
+    emit_sp_load_obj_meta(mut a, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, miss_lbl)
+    let _ = a.b_label(entry_tail)
+    a.bind_label(ordinary_view)
+    emit_sp_take_successor(mut a, hit_lbl, miss_lbl)
+}
+
 const SP_SEQ_PRESENCE: u16 = 4
 
 /// Pinned leaf stub: `X9 = skind (0=seq, 1=first, 2=rest, 3=next, 4=presence)`, `X3 = src`.
@@ -1677,6 +1718,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let is_first = a.new_label()
     let is_rest = a.new_label()
     let is_next = a.new_label()
+    let entry_view = a.new_label()
+    let entry_tail = a.new_label()
     let seq_advance = a.new_label()
 
     // Handle nil directly.
@@ -1729,6 +1772,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_ret_self)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_ret_self)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_MAP_ENTRY.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, entry_view)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_cnt)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
@@ -1805,18 +1850,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
 
     // skind == 2 (rest)
     a.bind_label(is_rest)
-    // Both rest and next expose the value as a one-element VecSeq.
-    // A singleton never uses the successor link, so it can retain the
-    // backing entry there until the staged view is published.
-    let not_entry = a.new_label()
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_MAP_ENTRY.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, not_entry)
-    a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, 16)
-    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.cells.ENTRY_TAIL_META)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_STUB_ADDR))
-    a.br_reg(jolt.jit.arm64_asm.X16)
-    a.bind_label(not_entry)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, entry_tail)
     a.cmp_imm(jolt.jit.arm64_asm.X9, 2u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, is_next)
     let rest_load = a.new_label()
@@ -1937,16 +1972,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_nil)
     let _ = a.b_label(hit_lbl)
 
-    a.bind_label(seq_advance)
-    a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
-    a.cmp_imm(jolt.jit.arm64_asm.X15, 1u16)
-    let have_more = a.new_label()
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HI, have_more)
-    a.cmp_imm(jolt.jit.arm64_asm.X9, 2u16)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_empty_list)
-    let _ = a.b_label(hit_nil)
-    a.bind_label(have_more)
-    emit_sp_take_successor(mut a, hit_lbl, miss_lbl)
+    emit_sp_entry_views_and_advance(mut a, entry_view, entry_tail, seq_ret_self, seq_advance,
+        hit_nil, hit_empty_list, hit_lbl, miss_lbl)
 
     a.bind_label(hit_empty_list)
     a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_EMPTY_LIST_WORD))

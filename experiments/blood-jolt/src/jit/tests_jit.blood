@@ -6188,6 +6188,28 @@ test "jolt_jit_entry_sequence_views_across_exits" {
             let vm = jolt.vm.eval.Vm.new()
             let nil_v = jolt.vm.value.JVal.nil()
             let e = jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: nil_v, val: vm.heap.empty_vec_val })
+            // Advancing the same view twice must not consume its backing
+            // entry as a speculative successor, even across publication.
+            let fork = jolt.rt.seq_transduce.ProtoBuilder.new("entry-fork", "test", 6)
+            fork.add_arity(1, false)
+            fork.emit_abc(jolt.vm.bytecode.OP_SEQ, 1, 0, 0)
+            fork.emit_abc(jolt.vm.bytecode.OP_REST, 2, 1, 0)
+            fork.emit_abc(jolt.vm.bytecode.OP_NEXT, 3, 1, 0)
+            fork.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 4, 2, 2)
+            fork.emit_abc(jolt.vm.bytecode.OP_RETURN, 4, 0, 0)
+            let fork_pid = fork.finish(mut vm)
+            vm.protos[fork_pid.to_u64()].call_count = 5
+            for steps in [1u64, 10000] {
+                let (res, _, _, _) = run_sparkplug_test_vm(mut vm, fork_pid, [e], steps, 1)
+                let .Ok(pair) = res else { assert false; return }
+                let .Ok(r) = jolt.vm.ops.vec_nth(vm.heap, pair, 0) else { assert false; return }
+                let .Ok(n) = jolt.vm.ops.vec_nth(vm.heap, pair, 1) else { assert false; return }
+                assert r != n && r != e && n != e
+                for v in [r, n] {
+                    assert jolt.vm.ops.coll_count(vm.heap, v) == 1
+                    assert jolt.vm.ops.seq_first(mut vm.heap, v) == vm.heap.empty_vec_val
+                }
+            }
             for op in [jolt.vm.bytecode.OP_SEQ, jolt.vm.bytecode.OP_REST, jolt.vm.bytecode.OP_NEXT] {
                 let pb = jolt.rt.seq_transduce.ProtoBuilder.new("entry-view", "test", 3)
                 pb.add_arity(1, false)
