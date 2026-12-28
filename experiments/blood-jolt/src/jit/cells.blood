@@ -1,6 +1,6 @@
 namespace jolt.jit.cells
 
-// A burst often constructs a single cons, then exits to call a helper.
+// A burst often constructs a single small object before calling a helper.
 // Give that cell its final object id up front. While native code runs no
 // other allocation can consume the slot. Further cells use the last
 // WINDOW mirror slots, leaving space below them to copy out a whole graph.
@@ -42,17 +42,43 @@ priv fn active_regs(engine: jolt.jit.runtime.JitEngine, rc: u64) -> u64 {
     size
 }
 
+// The ordinary mirror fits a cons or a one/two-element vector in
+// the first three words, leaving the fourth for marking and forwarding.
+@inline
+pub fn rootless_vector_meta(count: u64) -> u64 {
+    let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID | jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_ROOTLESS
+    jolt.jit.compiler_arm64.SP_OBJ_VECTOR | (flags << 8) | (count << 16) | (count << 32)
+}
+
+priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64) -> u32 {
+    let a = jolt.vm.value.JVal { word: x }
+    let b = jolt.vm.value.JVal { word: y }
+    if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CONS {
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Cons {
+            first: a, more: b, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    let count = (header >> 32).to_u32()
+    assert (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_VECTOR && (count == 1 || count == 2)
+    let tail_off = if count == 1 {
+        jolt.vm.heap.alloc_jval_slice_1(mut heap, a)
+    } else {
+        jolt.vm.heap.alloc_jval_slice_2(mut heap, a, b)
+    }
+    jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Vector {
+        count, shift: 5, root: jolt.vm.value.NO_ID, tail_off, tail_len: count.to_u8()
+        meta: jolt.vm.value.JVal.nil(), hash_cache: 0, has_hash: false
+    })
+}
+
 // Commit the first cell before *any* other VM operation. It can only
 // reference older heap objects, and no register needs to be relocated.
 pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.Heap, first: u64, rc: u64) {
-    let end = engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT]
-    engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT] = 0
+    let end = engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT]
+    engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT] = 0
     let offset = first * jolt.jit.runtime.OF_WORDS
-    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Cons {
-        first: jolt.vm.value.JVal { word: engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1] }
-        more: jolt.vm.value.JVal { word: engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2] }
-        meta: jolt.vm.value.JVal.nil()
-    })
+    let oid = allocate(mut heap, engine.obj_fast[offset], engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1],
+        engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2])
     assert oid.to_u64() == first
     let base = engine.obj_fast_len - WINDOW
     if end == base { return }
@@ -89,15 +115,12 @@ pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.He
         if engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3] == 0 { continue }
         let x = resolve(engine.obj_fast, base, end, engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1])
         let y = resolve(engine.obj_fast, base, end, engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2])
-        let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Cons {
-            first: jolt.vm.value.JVal { word: x }
-            more: jolt.vm.value.JVal { word: y }
-            meta: jolt.vm.value.JVal.nil()
-        })
+        let oid = allocate(mut heap, meta, x, y)
         let real = oid.to_u64() * jolt.jit.runtime.OF_WORDS
         engine.obj_fast[real] = meta
         engine.obj_fast[real + jolt.jit.runtime.OF_WORD1] = x
         engine.obj_fast[real + jolt.jit.runtime.OF_WORD2] = y
+        engine.obj_fast[real + jolt.jit.runtime.OF_WORD3] = 0
         engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3] = jolt.vm.value.JVal.obj_id(oid).word
     }
     for i in 0..regs {

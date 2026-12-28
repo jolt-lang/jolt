@@ -255,12 +255,13 @@ pub const AGET_WINDOW: u64 = 128
 pub const CTX_PENDING_STORE: u64 = CTX_AGET_WORDS + AGET_WINDOW
 // Next unused slot for immutable cells in the object mirror. Zero
 // disables staging, including stand-alone native calls outside a burst.
-pub const CTX_CONS_NEXT: u64 = CTX_PENDING_STORE + 1
+pub const CTX_CELL_NEXT: u64 = CTX_PENDING_STORE + 1
 pub const CTX_JVAL_SLAB_PTR: u64 = 197
 pub const CTX_JVAL_SLAB_LEN: u64 = 198
 pub const CTX_PAIR_SLAB_PTR: u64 = 199
 pub const CTX_PAIR_SLAB_LEN: u64 = 200
-pub const CTX_SLOT_COUNT: u64 = CTX_PAIR_SLAB_LEN + 1
+pub const CTX_CELL_STUB_ADDR: u64 = CTX_PAIR_SLAB_LEN + 1
+pub const CTX_SLOT_COUNT: u64 = CTX_CELL_STUB_ADDR + 1
 
 // Bail phases (`CTX_BAIL_PHASE`)
 pub const BAIL_PHASE_BEFORE_INSN: u64 = 0

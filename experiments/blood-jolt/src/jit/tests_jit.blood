@@ -6752,13 +6752,14 @@ priv fn run_sparkplug_test_vm_with_host(
 }
 
 test "jolt_jit_wave2b_ctx_layout_and_flags" {
-    assert jolt.jit.host.CTX_SLOT_COUNT == 201u64
+    assert jolt.jit.host.CTX_SLOT_COUNT == 202u64
     assert jolt.jit.host.CTX_PENDING_STORE == 195u64
-    assert jolt.jit.host.CTX_CONS_NEXT == 196u64
+    assert jolt.jit.host.CTX_CELL_NEXT == 196u64
     assert jolt.jit.host.CTX_JVAL_SLAB_PTR == 197u64
     assert jolt.jit.host.CTX_JVAL_SLAB_LEN == 198u64
     assert jolt.jit.host.CTX_PAIR_SLAB_PTR == 199u64
     assert jolt.jit.host.CTX_PAIR_SLAB_LEN == 200u64
+    assert jolt.jit.host.CTX_CELL_STUB_ADDR == 201u64
     assert jolt.jit.host.CTX_MAP_POOL_PTR == 43u64
     assert jolt.jit.host.CTX_MAP_POOL_LEN == 44u64
     assert jolt.jit.host.CTX_FIELD_IC_PTR == 45u64
@@ -8336,10 +8337,12 @@ test "jolt_jit_wave3c_tvec_conj_staging_buffer" {
         provide { bbp.host.sys.BbpHostSys } {
             // Verify ARM64 + x86-64 host2 stub codegen parity on ALL architectures!
             let h2a = jolt.jit.arm64_asm.AsmBuf.new()
-            jolt.jit.compiler_arm64.emit_sparkplug_host2_stub(mut h2a)
+            let h2a_cell = jolt.jit.compiler_arm64.emit_sparkplug_host2_stub(mut h2a)
+            assert h2a_cell > 0 && h2a_cell < h2a.len()
             assert h2a.try_finish().is_ok()
             let h2x = jolt.jit.x64_asm.AsmBuf.new()
-            jolt.jit.compiler_x64.emit_sparkplug_host2_stub_x64(mut h2x)
+            let h2x_cell = jolt.jit.compiler_x64.emit_sparkplug_host2_stub_x64(mut h2x)
+            assert h2x_cell > 0 && h2x_cell < h2x.len()
             assert h2x.try_finish().is_ok()
 
             let probe = jolt.jit.host.detect_target()
@@ -9505,6 +9508,73 @@ test "jolt_jit_sparkplug_metadata_projection_guards_calls_and_escaping_values" {
                 assert steps == 3
                 if mode == 0 { assert yields == 1 }
             }
+        }
+    }
+}
+
+test "jolt_jit_vector_cells_publish_mixed_shared_graphs_across_steps" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for quantum in [2u64, 10000u64] {
+                let vm = jolt.vm.eval.Vm.new()
+                let state = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.nil() })
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("stage-vectors", "test", 8)
+                pb.add_arity(1, false)
+                pb.emit_load_fixnum(7, 37)
+                pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 4, 7, 1)
+                pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 5, 4, 0)
+                pb.emit_call_host(3, jolt.vm.eval.HFN_ST_CONS, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 2, 3, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0, 2, 0)
+                pb.emit_load_fixnum(7, 1)
+                pb.emit_abc(jolt.vm.bytecode.OP_NTH, 3, 2, 7)
+                pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 2, 2, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [state], quantum, 1)
+                let .Ok(out) = res else { assert false; return }
+                if quantum == 10000 { assert yields == 0 }
+                vm.heap.host_roots.push(out)
+                vm.heap.host_roots.push(state)
+                let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+                let .MutCell { val } = vm.heap.objs[state.as_obj_id().to_u64()].obj else { assert false; return }
+                assert jolt.vm.ops.vec_nth(vm.heap, out, 0).ok() == .Some(val)
+                let .Ok(singleton) = jolt.vm.ops.vec_nth(vm.heap, out, 1) else { assert false; return }
+                assert jolt.vm.ops.vec_nth(vm.heap, val, 1).ok() == .Some(singleton)
+                let .Ok(pair) = jolt.vm.ops.vec_nth(vm.heap, val, 0) else { assert false; return }
+                let .Cons { first, more, .. } = vm.heap.objs[pair.as_obj_id().to_u64()].obj else { assert false; return }
+                assert first == singleton && more == singleton
+                assert jolt.vm.ops.vec_nth(vm.heap, singleton, 0).ok() == .Some(jolt.vm.value.JVal.fixnum(37))
+            }
+        }
+    }
+}
+
+test "jolt_jit_vector_cells_resume_after_staging_window_fills" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let n = jolt.jit.cells.WINDOW + 3
+            let pb = jolt.rt.seq_transduce.ProtoBuilder.new("full-window", "test", 4)
+            pb.add_arity(0, false)
+            pb.emit_load_fixnum(0, 0)
+            pb.emit_load_fixnum(1, n.to_i16())
+            let lp = pb.pc()
+            pb.emit_abc(jolt.vm.bytecode.OP_INC, 0, 0, 0)
+            pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 2, 0, 2)
+            pb.emit_abc(jolt.vm.bytecode.OP_LT, 3, 0, 1)
+            pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3, lp)
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+            let pid = pb.finish(mut vm)
+            vm.protos[pid.to_u64()].call_count = 5
+            let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [], 100000, 1)
+            let .Ok(out) = res else { assert false; return }
+            assert yields == 1
+            assert jolt.vm.ops.vec_nth(vm.heap, out, 0).ok() == .Some(jolt.vm.value.JVal.fixnum(n.to_i64()))
+            assert jolt.vm.ops.vec_nth(vm.heap, out, 1).ok() == .Some(jolt.vm.value.JVal.fixnum(n.to_i64()))
         }
     }
 }

@@ -144,6 +144,7 @@ pub struct JitEngine {
     pub seq_intr_stub_addr: u64
     pub host1_stub_addr: u64
     pub host2_stub_addr: u64
+    pub cell_stub_addr: u64
     pub call_stub_addr: u64
     pub tail_call_stub_addr: u64
     pub return_stub_addr: u64
@@ -473,6 +474,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         seq_intr_stub_addr: 0u64
         host1_stub_addr: 0u64
         host2_stub_addr: 0u64
+        cell_stub_addr: 0u64
         call_stub_addr: 0u64
         tail_call_stub_addr: 0u64
         return_stub_addr: 0u64
@@ -615,6 +617,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         seq_intr_stub_addr: 0u64
         host1_stub_addr: 0u64
         host2_stub_addr: 0u64
+        cell_stub_addr: 0u64
         call_stub_addr: 0u64
         tail_call_stub_addr: 0u64
         return_stub_addr: 0u64
@@ -797,6 +800,7 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.seq_intr_stub_addr = 0u64
     engine.host1_stub_addr = 0u64
     engine.host2_stub_addr = 0u64
+    engine.cell_stub_addr = 0u64
     engine.call_stub_addr = 0u64
     engine.tail_call_stub_addr = 0u64
     engine.return_stub_addr = 0u64
@@ -888,10 +892,12 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
     let stubs_ready = if is_arm {
         engine.resume_stub_addr != 0u64 && engine.exit_stub_addr != 0u64
             && engine.seq_intr_stub_addr != 0u64 && engine.host1_stub_addr != 0u64 && engine.host2_stub_addr != 0u64
+            && engine.cell_stub_addr != 0u64
             && engine.call_stub_addr != 0u64 && engine.tail_call_stub_addr != 0u64 && engine.return_stub_addr != 0u64
             && engine.map_get_stub_addr != 0u64
     } else {
-        engine.resume_stub_addr != 0u64 && engine.exit_stub_addr != 0u64 && engine.host2_stub_addr != 0u64 && engine.map_get_stub_addr != 0u64
+        engine.resume_stub_addr != 0u64 && engine.exit_stub_addr != 0u64 && engine.host2_stub_addr != 0u64
+            && engine.cell_stub_addr != 0u64 && engine.map_get_stub_addr != 0u64
     }
     if stubs_ready && engine.sp_ctx_addr != 0u64 && engine.burst_regs_addr != 0u64 && engine.burst_frames_addr != 0u64 && engine.tvec_stage_buf_addr != 0u64 {
         return true
@@ -908,7 +914,7 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
             let host1_off = a.len()
             jolt.jit.compiler_arm64.emit_sparkplug_host1_stub(mut a)
             let host2_off = a.len()
-            jolt.jit.compiler_arm64.emit_sparkplug_host2_stub(mut a)
+            let cell_off = jolt.jit.compiler_arm64.emit_sparkplug_host2_stub(mut a)
             let call_off = a.len()
             jolt.jit.compiler_arm64.emit_sparkplug_call_stub(mut a)
             let tail_call_off = a.len()
@@ -929,6 +935,7 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
             engine.seq_intr_stub_addr = base + seq_intr_off
             engine.host1_stub_addr = base + host1_off
             engine.host2_stub_addr = base + host2_off
+            engine.cell_stub_addr = base + cell_off
             engine.call_stub_addr = base + call_off
             engine.tail_call_stub_addr = base + tail_call_off
             engine.return_stub_addr = base + return_off
@@ -940,7 +947,7 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
             let exit_off = ax.len()
             jolt.jit.compiler_x64.emit_sparkplug_exit_stub_x64(mut ax)
             let host2_off = ax.len()
-            jolt.jit.compiler_x64.emit_sparkplug_host2_stub_x64(mut ax)
+            let cell_off = jolt.jit.compiler_x64.emit_sparkplug_host2_stub_x64(mut ax)
             let map_get_off = ax.len()
             jolt.jit.compiler_x64.emit_sparkplug_map_get_stub_x64(mut ax)
             let .Ok(code) = ax.try_finish() else {
@@ -955,6 +962,7 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
             engine.seq_intr_stub_addr = 0u64
             engine.host1_stub_addr = 0u64
             engine.host2_stub_addr = base + host2_off
+            engine.cell_stub_addr = base + cell_off
             engine.call_stub_addr = 0u64
             engine.tail_call_stub_addr = 0u64
             engine.return_stub_addr = 0u64
@@ -6589,6 +6597,7 @@ priv fn sync_sparkplug_ctx_static(mut engine: JitEngine, vm: jolt.vm.eval.Vm) ne
     engine.sp_ctx[jolt.jit.host.CTX_SEQ_INTR_STUB_ADDR] = engine.seq_intr_stub_addr
     engine.sp_ctx[jolt.jit.host.CTX_HOST1_STUB_ADDR] = engine.host1_stub_addr
     engine.sp_ctx[jolt.jit.host.CTX_HOST2_STUB_ADDR] = engine.host2_stub_addr
+    engine.sp_ctx[jolt.jit.host.CTX_CELL_STUB_ADDR] = engine.cell_stub_addr
     engine.sp_ctx[jolt.jit.host.CTX_CALL_STUB_ADDR] = engine.call_stub_addr
     engine.sp_ctx[jolt.jit.host.CTX_TAIL_CALL_STUB_ADDR] = engine.tail_call_stub_addr
     engine.sp_ctx[jolt.jit.host.CTX_RETURN_STUB_ADDR] = engine.return_stub_addr
@@ -9707,8 +9716,7 @@ priv fn fast_sparkplug_leaf_helper(
         let ou = oid.to_u64()
         if ou < of_len {
             let moff = ou * OF_WORDS
-            let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID | jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_ROOTLESS
-            engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_VECTOR | (flags << 8u64) | (cnt << 16u64) | (cnt << 32u64)
+            engine.obj_fast[moff + OF_META] = jolt.jit.cells.rootless_vector_meta(cnt)
             engine.obj_fast[moff + OF_WORD1] = w1
             engine.obj_fast[moff + OF_WORD2] = w2
             engine.obj_fast[moff + OF_WORD3] = if cnt >= 3u64 { (tail_off.to_u64() << 32u64) | cnt } else { 0u64 }
@@ -13011,11 +13019,15 @@ priv fn sparkplug_run_seeded_burst(
     let out: SparkplugBurstOutcome = .NotEntered
     let last_fc: u64 = 1u64
     loop {
-        let cons_first = jolt.jit.cells.begin(engine.obj_fast_len, vm.heap)
-        engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT] = cons_first
+        let cell_first = jolt.jit.cells.begin(engine.obj_fast_len, vm.heap)
+        engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT] = cell_first
         let rc = jolt.jit.host.call_native(engine.resume_stub_addr, engine.sp_ctx_addr)
-        if engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT] != cons_first {
-            jolt.jit.cells.publish(mut engine, mut vm.heap, cons_first, rc.to_u64())
+        if engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT] != cell_first {
+            jolt.jit.cells.publish(mut engine, mut vm.heap, cell_first, rc.to_u64())
+            // Published vectors can move the slab even on a direct resume.
+            if vm.heap.jval_slab.len() != engine.synced_jval_slab_len {
+                sync_sparkplug_slab_ptrs(mut engine, vm.heap)
+            }
         }
         // Only this fiber runs inside call_native. All native readers see
         // OF_WORD1. Publish before any helper, poll, GC, deopt or return.
