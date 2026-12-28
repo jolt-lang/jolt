@@ -63,6 +63,90 @@ pub fn apply_unary(
     jolt.vm.ops.vec_nth(heap, plan.lookup, r.to_u32()).ok()
 }
 
+// A state-free reducing step either passes f(x) on or passes x on when
+// f(x) is truthy. Match the selected two-argument code, including the
+// non-matching return, so a redefined transducer cannot bypass a callback.
+priv struct Step {
+    filter: bool
+    plan: Unary
+}
+
+priv fn append_step(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<(Step, jolt.vm.value.JVal)> {
+    if !f.is_obj() { return .None }
+    let u = f.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
+    let .Closure { proto_id, upvalues, .. } = vm.heap.objs[u].obj else { return .None }
+    if upvalues.len() != 2 || proto_id.to_u64() >= vm.protos.len() { return .None }
+    let p = vm.protos[proto_id.to_u64()]
+    let .Some(ai) = jolt.vm.eval.select_arity(p, 2) else { return .None }
+    if p.arities[ai].is_variadic || !p.handlers.is_empty() || p.max_regs < 5 { return .None }
+    let pc = p.arities[ai].entry_pc.to_u64()
+    if pc + 7 > p.code.len() { return .None }
+    let code = p.code[pc..p.code.len()]
+    if code[0] != jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2, 0)
+        || code[1] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3, 1, 0) { return .None }
+    let filter = code[2] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2, 2, 1)
+    if filter {
+        if code.len() < 10 || code[3] != jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 2, 1)
+            || code[4] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+            || code[7] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 4, 1, 0) { return .None }
+    } else if code[2] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 4, 2, 1) { return .None }
+    let pos = if filter { 5u64 } else { 3u64 }
+    // ProtoBuilder lowers a tail call into CALL followed by RETURN.
+    let tail = if filter { 8u64 } else { 5u64 }
+    if code[pos] != jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2, 1)
+        || code[pos + 1] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3, 0, 0)
+        || code[tail] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2, 2, 2)
+        || code[tail + 1] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0) {
+        return .None
+    }
+    let .Some(plan) = prepare_unary(vm, upvalues.get(0)) else { return .None }
+    .Some((Step { filter, plan: move plan }, upvalues.get(1)))
+}
+
+// Only a chain ending in the built-in conj can use a private builder.
+// No calls or VM-visible writes occur before every input succeeds. Leave
+// the completion arity to transduce, including when no element survived.
+pub fn try_append_steps(
+    mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.value.JVal,
+    coll: jolt.vm.value.JVal, first: i64, stride: i64, n: u64
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    let steps: Vec<Step> = []
+    let rf = f
+    while !rf.is_host_fn() {
+        if steps.len() >= 8 { return miss }
+        let .Some((step, next)) = append_step(vm, rf) else { return miss }
+        steps.push(move step)
+        rf = next
+    }
+    if steps.is_empty() || rf.as_host_fn_id() != jolt.vm.eval.HFN_ST_CONJ { return miss }
+    let .Ok(out) = jolt.vm.ops.vec_transient_checked(mut vm.heap, init) else { return miss }
+    let changed = false
+    for i in 0..n {
+        let item = if stride == 0 {
+            let .Ok(v) = jolt.vm.ops.vec_nth(vm.heap, coll, (first + i.to_i64()).to_u32()) else { return miss }
+            v
+        } else { jolt.vm.value.JVal.fixnum(first + i.to_i64() * stride) }
+        let keep = true
+        for step in mut steps {
+            let .Some(v) = apply_unary(vm.heap, mut step.plan, item) else { return miss }
+            if step.filter {
+                if !jolt.vm.value.is_truthy(v) {
+                    keep = false
+                    break
+                }
+            } else { item = v }
+        }
+        if keep {
+            if jolt.vm.ops.tvec_conj(mut vm.heap, out, item).is_err() { return miss }
+            changed = true
+        }
+    }
+    if !changed { return init }
+    jolt.vm.ops.tvec_persistent(mut vm.heap, out).ok() ?? miss
+}
+
 // Each chunk holds at most 32 inputs, with up to four projected fields
 // per result. Stage the values on the stack so a miss allocates nothing.
 priv struct Output {

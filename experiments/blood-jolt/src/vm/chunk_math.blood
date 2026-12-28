@@ -434,7 +434,9 @@ pub fn try_indexed(
     let fuel = 64u8
     let lookup = miss
     if !prepare_expr(mut plan, vm, f, 2, ACCUMULATOR, 1, mut next, mut lookup, 0, mut fuel)
-        || plan.edit_index == UNSET { return miss }
+        || plan.edit_index == UNSET {
+        return jolt.vm.chunk.try_append_steps(mut vm, f, init, coll, first, stride, n)
+    }
     let .Ok(out) = jolt.vm.ops.vec_transient_checked(mut vm.heap, init) else { return miss }
     for i in 0..n {
         plan.regs[1] = if stride == 0 {

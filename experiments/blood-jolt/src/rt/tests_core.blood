@@ -4294,6 +4294,42 @@ test "jolt_rt_core_vector_fold_pure_appends_and_escape" {
     assert jolt.vm.ops.vec_nth(vm.heap, out, 619).ok() == .Some(fx(209))
 }
 
+test "jolt_rt_core_vector_fold_filters_and_terminal_lookups" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (do
+      (def palette [:a nil :b :c])
+      (def xf (comp (map inc)
+                    (filter (fn [x] (not= (mod x 3) 0)))
+                    (map (fn [x] (nth palette (mod x 4))))))
+      (def pipeline (xf conj))
+      (def inputs (range 12))
+      (def base [:seed])
+      (def skip ((filter neg?) conj))
+      (let [calls (atom [])
+            log (fn [i] (swap! calls conj i) (even? i))
+            got (into base (comp (filter log) (map inc)) inputs)
+            mixed (into [] (comp (filter number?) (map inc)) [1 2 3 4 :s 6 7 8 9 10])
+            late (try (into base (comp (filter even?) (map (fn [i] (nth palette i)))) inputs)
+                      (catch Throwable _ :bounds))]
+        [(into base xf inputs)
+         (into base xf (subvec (vec (range -2 12)) 2))
+         (identical? base (reduce skip base inputs))
+         (= @calls (vec inputs)) got mixed late base]))
+    """
+    let out = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [out]),
+        "[[:seed nil :b :a nil :c :a :b :c] [:seed nil :b :a nil :c :a :b :c] true true [:seed 1 3 5 7 9 11] [2 3 4 5 7 8 9 10 11] :bounds [:seed]]")
+    let rf = var_val(vm, "user", "pipeline")
+    let skip = var_val(vm, "user", "skip")
+    let input = var_val(vm, "user", "inputs")
+    let base = var_val(vm, "user", "base")
+    let built = jolt.vm.chunk_math.try_indexed(mut vm, rf, base, input, 0)
+    assert built.is_obj() && jolt.vm.ops.vec_count(vm.heap, built) == 9
+    assert jolt.vm.ops.vec_nth(vm.heap, built, 1).ok() == .Some(jolt.vm.value.JVal.nil())
+    assert jolt.vm.chunk_math.try_indexed(mut vm, skip, base, input, 0) == base
+}
+
 test "jolt_rt_core_vector_edit_fold_persistence_and_fallback" {
     let (vm, rt) = boot_vm()
     let rm = jolt.vm.heap.root_mark(vm.heap)
