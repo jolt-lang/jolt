@@ -766,6 +766,21 @@ test "jolt_vm_image_l05_rejects_heap_schema_v1" {
     }
 }
 
+test "jolt_vm_image_rejects_pre_lazy_nth_boot_protos" {
+    let vm = jolt.vm.eval.Vm.new()
+    let .Ok(old) = jolt.vm.image.freeze_vm(vm, TEST_FP) else {
+        assert false
+        return
+    }
+    // Even a caller with an unchanged fingerprint must reject a snapshot
+    // in which prototype 8 is the shared thunk.
+    write_u32_le(mut old, 20u64, 2u32)
+    match jolt.vm.image.thaw_vm_default(old, TEST_FP) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("host_abi_version mismatch")
+    }
+}
+
 test "jolt_vm_image_rejects_missing_host_fn" {
     let vm = jolt.vm.eval.Vm.new()
     let hid = jolt.vm.eval.register_host_fn(mut vm, "custom.ns/secret-op")

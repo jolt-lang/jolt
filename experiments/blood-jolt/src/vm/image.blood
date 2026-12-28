@@ -8,7 +8,7 @@ namespace jolt.vm.image
 //   [8..12]  value_layout_version : u32 = 1
 //   [12..16] opcode_version       : u32 = 1
 //   [16..20] heap_schema_version  : u32 = 8
-//   [20..24] host_abi_version     : u32 = 2
+//   [20..24] host_abi_version     : u32 = 3
 //   [24..32] build_fingerprint    : u64
 //   [32..40] payload_len          : u64
 //   [40..48] checksum             : u64 (FNV-1a 64-bit over payload bytes)
@@ -28,9 +28,10 @@ pub const OPCODE_VERSION: u32 = 1
 // Version 8 pins restored collection storage as shared across worker
 // domains. Mutable objects keep their own mutability after thawing.
 pub const HEAP_SCHEMA_VERSION: u32 = 8
-// Multimethod host calls now carry a relocatable JVal, not a heap index.
-// Reject older JIMG and JBC1 code, including its unsafe ownership proofs.
-pub const HOST_ABI_VERSION: u32 = 2
+// Version 2 passes relocatable JVals to multimethod host calls.
+// Version 3 reserves prototype 8 for lazy nth and moves the shared thunk
+// to 9. The VM calls these fixed slots directly after restoring an image.
+pub const HOST_ABI_VERSION: u32 = 3
 pub const HEADER_SIZE: u64 = 48
 
 // Section tags

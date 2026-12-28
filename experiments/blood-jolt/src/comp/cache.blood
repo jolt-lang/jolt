@@ -4,7 +4,7 @@ namespace jolt.comp.cache
 //
 // Header layout (56 bytes, little-endian):
 //   [0..4]   magic                : "JBC1" (4 bytes)
-//   [4..8]   cache_format_version : u32 = 2
+//   [4..8]   cache_format_version : u32 = 3
 //   [8..12]  opcode_version       : u32 (from jolt.vm.image.OPCODE_VERSION)
 //   [12..16] value_layout_version : u32 (from jolt.vm.image.VALUE_LAYOUT_VERSION)
 //   [16..20] heap_schema_version  : u32 (from jolt.vm.image.HEAP_SCHEMA_VERSION)
@@ -21,6 +21,7 @@ namespace jolt.comp.cache
 
 // Also invalidate entries when a compiler change alters generated forms.
 // Version 2 uses indexed reads for fixed-position destructuring.
+// Version 3 stops doseq at the first failed :while guard at each level.
 pub const CACHE_FORMAT_VERSION: u32 = 3
 pub const HEADER_SIZE: u64 = 56
 
