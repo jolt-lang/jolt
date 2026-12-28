@@ -9453,11 +9453,21 @@ priv fn fast_sparkplug_leaf_helper(
                     }
                     return 0u8
                 }
-                jolt.vm.fiber.HFN_EX_DATA | jolt.vm.fiber.HFN_EX_MESSAGE | jolt.vm.fiber.HFN_EX_CLASS_NAME => {
-                    if op_c <= 4u64 {
+                // Bounded collection helpers cannot call user code or suspend.
+                // A nil result tells the caller to run its usual bytecode loop.
+                jolt.vm.eval.HFN_ST_TRY_FOLD | jolt.vm.eval.HFN_ST_TRY_REDUCE_CHUNK
+                | jolt.vm.eval.HFN_ST_TRY_CHUNK | jolt.vm.eval.HFN_ST_TRY_WINDOW
+                | jolt.vm.eval.HFN_ST_TRY_SORT_BY | jolt.vm.eval.HFN_ST_TRY_FREQUENCIES
+                | jolt.vm.eval.HFN_ST_TRY_GROUP_BY
+                | jolt.vm.fiber.HFN_EX_DATA | jolt.vm.fiber.HFN_EX_MESSAGE | jolt.vm.fiber.HFN_EX_CLASS_NAME => {
+                    if op_c <= 4 {
+                        let base = cur_local_base + op_a
                         let nil_v = jolt.vm.value.JVal.nil()
-                        let a0 = if op_c >= 1u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] } } else { nil_v }
-                        if try_sparkplug_host_builtin_small(mut vm, aux32, op_c, a0, nil_v, nil_v, nil_v) is .Some(.Ok(rv)) {
+                        let a0 = if op_c >= 1 { jolt.vm.value.JVal { word: engine.burst_regs[base + 1] } } else { nil_v }
+                        let a1 = if op_c >= 2 { jolt.vm.value.JVal { word: engine.burst_regs[base + 2] } } else { nil_v }
+                        let a2 = if op_c >= 3 { jolt.vm.value.JVal { word: engine.burst_regs[base + 3] } } else { nil_v }
+                        let a3 = if op_c >= 4 { jolt.vm.value.JVal { word: engine.burst_regs[base + 4] } } else { nil_v }
+                        if try_sparkplug_host_builtin_small(mut vm, aux32, op_c, a0, a1, a2, a3) is .Some(.Ok(rv)) {
                             engine.burst_regs[cur_local_base + op_a] = rv.word
                             return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
                         }
