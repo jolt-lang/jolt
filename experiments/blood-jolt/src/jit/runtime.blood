@@ -5952,7 +5952,8 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
             // default resolution. Method-table replacements dirty this entry.
             meta = jolt.jit.compiler_arm64.SP_OBJ_MULTIMETHOD | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
             w1 = boxed.view().method_table.word
-            write_w = 1u8
+            w2 = 0 // no attempt to populate a flat table yet
+            write_w = 2u8
         }
         .Atom { val, validator, watches, .. } => {
             meta = sp_atom_meta(validator, watches)
@@ -7974,13 +7975,18 @@ priv fn fast_sp_user_host_leaf(
         return fast_sp_pop(mut engine, mut vm.heap, arg, dst_idx)
     }
 
-    if hid == engine.comp_mm_resolve_hid && engine.comp_mm_resolve_hid != no_id {
+    if hid != no_id && (hid == engine.comp_mm_resolve_hid || hid == engine.rt_mm_resolve_hid) {
         if argc < 2u64 { return 0u8 }
-        let mm_id_v = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
+        let mm = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
         let dval = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1u64] }
-        let .Some(mm_i) = jolt.vm.ops.as_i64_exact(vm.heap, mm_id_v) else { return 0u8 }
-        if mm_i < 0i64 { return 0u8 }
-        let mu = mm_i.to_u64()
+        let mu = if hid == engine.rt_mm_resolve_hid {
+            if argc != 2 || !mm.is_obj() { return 0u8 }
+            mm.as_obj_id().to_u64()
+        } else {
+            let .Some(mm_i) = jolt.vm.ops.as_i64_exact(vm.heap, mm) else { return 0u8 }
+            if mm_i < 0 { return 0u8 }
+            mm_i.to_u64()
+        }
         if mu >= vm.heap.objs.len() || !vm.heap.objs[mu].alive { return 0u8 }
         let (mtbl, cmap, chier, hvar) = match vm.heap.objs[mu].obj {
             .Multimethod(mb) => {
@@ -7992,9 +7998,21 @@ priv fn fast_sp_user_host_leaf(
         let nf = jolt.vm.value.JVal.not_found()
         let exact = jolt.vm.ops.map_get(vm.heap, mtbl, dval, nf)
         if !exact.is_sentinel() {
+            // Small method tables are already flat. A larger map gets one
+            // lazy attempt per table version, even if mixed keys rule it out.
+            if mu < of_len && mtbl.is_obj() && sp_is_flat_map_key(dval) {
+                let off = mu * OF_WORDS
+                if engine.obj_fast[off + OF_META] == (jolt.jit.compiler_arm64.SP_OBJ_MULTIMETHOD | v_flag)
+                    && engine.obj_fast[off + OF_WORD2] == 0
+                {
+                    engine.obj_fast[off + OF_WORD2] = 1
+                    let _ = populate_map_flat_mirror(mut engine, vm.heap, mtbl.as_obj_id().to_u64())
+                }
+            }
             engine.burst_regs[dst_idx] = exact.word
             return 1u8
         }
+        if hid == engine.rt_mm_resolve_hid { return 0u8 }
         if !cmap.is_nil() {
             if sp_mm_current_hierarchy(vm, hvar) is .Some(cur_h) {
                 if cur_h.word == chier.word {
