@@ -205,6 +205,9 @@ pub fn try_window(
         src.xs = cursor(t.b)
     }
     if pending(vm.heap, src.xs.x, producers[CAT]) is .Some(t) {
+        // A final concat collection keeps its own seq, including its
+        // identity and chunking. Leave this passthrough to the thunk.
+        if t.b.is_nil() { return miss }
         src.cat = t.pid
         cat_source = src.xs.x
         src.xs = cursor(t.a)

@@ -1701,6 +1701,8 @@ test "jolt_rt_core_lazy_partition_windows" {
           shared (mapcat identity (repeat 6 [1 2]))
           from-local (let [mapcat (fn [_ _] shared)]
                        (fn [] (partition-all 3 (take 4 (mapcat inc [])))))
+          r (range 10)
+          last-cat (__jolt.rt/concat-cat r nil)
           final-source (mapcat identity (repeat 4 [:end]))
           parts (partition-all 5 (mapcat identity [[nil] [] [1] [2] final-source]))]
       [(realized? xs) @calls (nth xs 2) @calls (nth xs 3) @calls
@@ -1708,13 +1710,14 @@ test "jolt_rt_core_lazy_partition_windows" {
        (realized? shared) (vec (from-local)) (realized? shared)
        (realized? (nthrest shared 3)) (realized? (nthrest shared 4))
        (first parts) (realized? (rest final-source)) (realized? (nthrest final-source 2))
+       (first (partition-all 4 last-cat)) (identical? (seq r) (seq last-cat))
        (vec (partition-all 3 2 (range 6))) (vec (partition-all 2 (rseq [1 2 3])))
        (vec (partition-all 3 (take 5 (mapcat vector (iterate inc 0)))))
        (vec (partition-all 2 (concat [1] [2] [3] [4] [] [5])))])
     """
     let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
     expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
-        "[false 32 (16 17 18 19 20 21 22 23) 32 (24 25 26 27 28 29 30 31) 64 (64 65) 96 true false false [(1 2 1) (2)] true true false (nil 1 2 :end :end) true false [(0 1 2) (2 3 4) (4 5)] [(3 2) (1)] [(0 1 2) (3 4)] [(1 2) (3 4) (5)]]")
+        "[false 32 (16 17 18 19 20 21 22 23) 32 (24 25 26 27 28 29 30 31) 64 (64 65) 96 true false false [(1 2 1) (2)] true true false (nil 1 2 :end :end) true false (0 1 2 3) true [(0 1 2) (2 3 4) (4 5)] [(3 2) (1)] [(0 1 2) (3 4)] [(1 2) (3 4) (5)]]")
 }
 
 test "jolt_rt_core_lazy_partition_resume_and_retry" {
