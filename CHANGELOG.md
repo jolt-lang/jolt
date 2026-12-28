@@ -116,8 +116,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the size.
 - An `AtomicLong` or `AtomicInteger` is a number: `nth`, `aget` and `subs` take one as
   an index, and arithmetic, comparison, `=`, the casts and `Math` methods read its
-  value. They threw ClassCastException, and `number?` was false. Two atomics holding
-  the same value are still two keys of a map.
+  value. They threw ClassCastException, and `number?` was false. The hash is still the
+  object's own, as on the JVM, so use the value, not the atomic, as a map key.
 - `take`, `drop`, `split-at`, `nthrest`, `nthnext` and `rand` take a `BigDecimal` or a
   `Float` as the count.
 - `.remove` on a `Collections/synchronizedCollection` over a list removes the element

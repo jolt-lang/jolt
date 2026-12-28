@@ -11,7 +11,9 @@
 ;; What an atomic is NOT: an integer (integer? and int? are false, so it is no key
 ;; of a vector, and even? and the bit operations refuse it), Comparable, or equal
 ;; to its value under .equals or hash — each is its own object, since its value
-;; changes. So a hash map does not find the key 1 by an atomic holding 1.
+;; changes. = to a number but hashed apart from it, one makes a poor map key, on the
+;; JVM too: an array map takes two atomics holding 5 for one key, a hash map for two,
+;; but for the 1 time in 32 that their hashes share a slot.
 ;;
 ;; Every operation reads the atomic once. After bigdec.ss and float.ss, whose
 ;; numbers an unboxed atomic then meets by their own arms.
@@ -28,8 +30,8 @@
 (register-num-arm! 'double-slow
   (lambda (prev) (lambda (x) (if (atomic-number? x) (exact->inexact (atomic-number-unbox x)) (prev x)))))
 
-;; hash is Object.hashCode's: two atomics holding 0 are two keys of a map. Registered
-;; because a type with an = arm no longer hashes by identity on its own.
+;; hash is Object.hashCode's, so a hash map finds an atomic it holds after the value
+;; has changed. Registered because a type with an = arm no longer hashes by identity on its own.
 (register-hash-arm! atomic-number? jolt-identity-hasheq)
 ;; Numbers.equal, over the long; and Numbers.compare, which takes a pair of
 ;; Numbers only: an atomic against anything else is the core's refusal.
