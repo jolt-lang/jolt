@@ -1754,6 +1754,45 @@ test "jolt_vm_gc_duplicate_roots_hook_edges_and_replaced_constants" {
     assert !vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
 }
 
+test "jolt_vm_gc_cached_persistent_paths_keep_a_live_boundary_and_retire_removed_roots" {
+    let vm = jolt.vm.eval.Vm.new()
+    vm.proto_roots.enabled = true
+    let old = jolt.vm.heap.alloc_string(mut vm.heap, "mutable payload")
+    let box = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: old })
+    let key = jolt.vm.heap.alloc_string(mut vm.heap, "stable key")
+    let m = jolt.vm.ops.map_from_pairs(mut vm.heap, [(key, box)])
+    let v = jolt.vm.ops.vec_from_slice(mut vm.heap, [m])
+    for i in 0..80i64 {
+        m = jolt.vm.ops.map_assoc(mut vm.heap, m, jolt.vm.value.JVal.fixnum(i), box).ok() ?? m
+        v = jolt.vm.ops.vec_conj(mut vm.heap, v, m).ok() ?? v
+    }
+    let mark = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, v)
+    for _ in 0..3 { let _ = jolt.vm.eval.collect_vm_gc(mut vm) }
+    let vid = v.as_obj_id().to_u64()
+    assert (vm.heap.objs[vid].flags & jolt.vm.heap.SLOT_FLAG_SHARED) != 0
+    let _ = jolt.vm.ops.mark_collection_owned(mut vm.heap, v)
+    assert (vm.heap.objs[vid].flags & jolt.vm.heap.SLOT_FLAG_OWNED_EDIT) == 0
+    let next = jolt.vm.heap.alloc_string(mut vm.heap, "new value in nested box")
+    vm.heap.objs[box.as_obj_id().to_u64()].obj = .Volatile { val: next }
+    let other = jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.fixnum(1)])
+    jolt.vm.heap.push_root(mut vm.heap, other)
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert !vm.heap.intern.strings.entries[old.as_string_id().to_u64()].alive
+    assert vm.heap.intern.strings.entries[next.as_string_id().to_u64()].alive
+    assert vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
+    assert vm.heap.objs[other.as_obj_id().to_u64()].alive
+    assert jolt.vm.ops.vec_nth(vm.heap, v, 80).ok() == .Some(m)
+    assert jolt.vm.ops.map_get_opt(vm.heap, m, key) == .Some(box)
+    jolt.vm.heap.pop_roots(mut vm.heap, mark)
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert !vm.heap.objs[vid].alive
+    assert !vm.heap.objs[m.as_obj_id().to_u64()].alive
+    assert !vm.heap.objs[box.as_obj_id().to_u64()].alive
+    assert !vm.heap.intern.strings.entries[next.as_string_id().to_u64()].alive
+    assert !vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
+}
+
 test "jolt_vm_gc_cached_proto_roots_trace_changes_and_reused_indices" {
     let vm = jolt.vm.eval.Vm.new()
     vm.proto_roots.enabled = true

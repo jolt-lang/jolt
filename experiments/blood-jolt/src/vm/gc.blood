@@ -185,23 +185,26 @@ pub fn mark_root(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal
 
 // The CLI only appends immutable prototypes. Index direct constant
 // references once, then merge them into each collection's root bitmap.
-// Descendants (including mutable contents and hook edges) are always
-// traced again. Embedders that edit prototypes in place keep the full scan.
+// Embedders that edit prototypes in place keep the full scan.
 pub struct ProtoRoots {
     pub enabled: bool
     prefix: u64
     objects: Vec<u64>
     strings: Vec<u64>
+    anchors: Vec<u64>
+    graph: Option<GcState>
 }
 
 pub fn ProtoRoots.new() -> ProtoRoots {
-    ProtoRoots { enabled: false, prefix: 0, objects: [], strings: [] }
+    ProtoRoots { enabled: false, prefix: 0, objects: [], strings: [], anchors: [], graph: .None }
 }
 
 pub fn ProtoRoots.invalidate(mut roots: ProtoRoots) {
     roots.prefix = 0
     roots.objects.clear()
     roots.strings.clear()
+    roots.anchors.clear()
+    roots.graph = .None
 }
 
 @inline(always)
@@ -240,6 +243,8 @@ pub fn mark_protos(
     }
     if roots.prefix > protos.len() { roots.invalidate() }
     if roots.prefix < protos.len() {
+        roots.anchors.clear()
+        roots.graph = .None
         jolt.vm.intern.bits_ensure_words(mut roots.objects, heap.objs.len())
         jolt.vm.intern.bits_ensure_words(mut roots.strings, heap.intern.strings.entries.len())
         scan_protos(mut roots.objects, mut roots.strings, heap, protos[roots.prefix..protos.len()])
@@ -257,7 +262,7 @@ priv fn merge_roots(mut marked: Vec<u64>, roots: [u64], alive: [u64]) {
 // Visit roots in heap order, keeping nearby definitions and constants together.
 // Descendants still use the normal worklist and mark-once test.
 @overflow(wrap)
-pub fn enqueue_roots(mut gc: GcState) {
+priv fn enqueue_roots(mut gc: GcState) {
     let count: u64 = 0
     for word in gc.obj_marked_bits { count += std.u64.popcount(word) }
     gc.obj_worklist.reserve(count + 1024)
@@ -267,6 +272,108 @@ pub fn enqueue_roots(mut gc: GcState) {
             gc.obj_worklist.push((wi * 64 + std.u64.trailing_zeros(bits)).to_u32())
             bits &= bits - 1
         }
+    }
+}
+
+// The contents of published persistent collections cannot change.
+// Mutable objects, including closures with settable upvalues, end a
+// cached path. They and their descendants are traced at every collection.
+priv fn stable_edges(heap: jolt.vm.heap.Heap, i: u64) -> bool {
+    if i >= heap.objs.len() || !heap.objs[i].alive { return false }
+    match heap.objs[i].obj {
+        .Vector { .. } | .ArrayMap { .. } | .HashMap { .. } =>
+            (heap.objs[i].flags & jolt.vm.heap.SLOT_FLAG_OWNED_EDIT) == 0
+        .Symbol { .. } | .List { .. } | .HashSet { .. } | .Closure { upvalues: .Empty, .. } => true
+        _ => false
+    }
+}
+
+// Trace stable edges once using the ordinary tracer. Retain the worklist
+// at the boundary so hooks, fibers and mutable children still participate
+// in the usual fixpoint. Only ids are cached, never offsets into slabs.
+@overflow(wrap)
+priv fn trace_stable(mut heap: jolt.vm.heap.Heap, mut anchors: Vec<u64>, direct: [u64]) -> GcState {
+    let saved = GcState.new()
+    jolt.vm.intern.bits_ensure_words(mut saved.obj_marked_bits, heap.objs.len())
+    jolt.vm.intern.bits_ensure_words(mut saved.str_marked_bits, heap.intern.strings.entries.len())
+    jolt.vm.intern.bits_ensure_words(mut saved.vec_marked_bits, heap.vec_nodes.len())
+    jolt.vm.intern.bits_ensure_words(mut saved.hamt_marked_bits, heap.hamt_nodes.len())
+    for wi in 0..anchors.len() {
+        let bits = anchors[wi] & direct[wi]
+        let keep = 0u64
+        while bits != 0 {
+            let bit = std.u64.trailing_zeros(bits)
+            if stable_edges(heap, wi * 64 + bit) { keep |= 1u64 << bit }
+            bits &= bits - 1
+        }
+        anchors[wi] = keep
+        saved.obj_marked_bits[wi] = keep
+    }
+    enqueue_roots(mut saved)
+    let boundary: Vec<u32> = []
+    while !saved.obj_worklist.is_empty() {
+        while !saved.obj_worklist.is_empty() {
+            let last = saved.obj_worklist.len() - 1
+            let oid = saved.obj_worklist[last]
+            saved.obj_worklist.truncate(last)
+            let i = oid.to_u64()
+            if !stable_edges(heap, i) {
+                boundary.push(oid)
+                continue
+            }
+            // Prevent subsequent ownership claims on persistent storage.
+            match heap.objs[i].obj {
+                .Vector { .. } | .ArrayMap { .. } | .HashMap { .. } =>
+                    jolt.vm.heap.mark_obj_shared(mut heap, oid)
+                _ => ()
+            }
+            trace_heap_obj(mut saved, heap, oid)
+        }
+        drain_trie_worklists(mut saved, heap)
+    }
+    saved.obj_worklist = move boundary
+    move saved
+}
+
+// Only roots seen on two consecutive collections become anchors. A
+// disappearing root invalidates the whole graph before it can retain
+// anything. New roots take the normal path, even if prototypes are idle.
+@overflow(wrap)
+pub fn enqueue_vm_roots(mut gc: GcState, mut heap: jolt.vm.heap.Heap, mut roots: ProtoRoots) {
+    if !roots.enabled || heap.tx_recording {
+        roots.invalidate()
+        enqueue_roots(mut gc)
+        return
+    }
+    if roots.anchors.is_empty() || roots.anchors.len() > gc.obj_marked_bits.len() {
+        roots.anchors = gc.obj_marked_bits.clone()
+        roots.graph = .None
+        enqueue_roots(mut gc)
+        return
+    }
+    for i in 0..roots.anchors.len() {
+        if (roots.anchors[i] & gc.obj_marked_bits[i]) != roots.anchors[i] {
+            roots.graph = .None
+            break
+        }
+    }
+    if roots.graph is .None {
+        roots.graph = .Some(trace_stable(mut heap, mut roots.anchors, gc.obj_marked_bits))
+    }
+    if roots.graph is .Some(saved) {
+        for oid in saved.obj_worklist { gc.obj_worklist.push(oid) }
+        for wi in 0..gc.obj_marked_bits.len() {
+            let known = if wi < saved.obj_marked_bits.len() { saved.obj_marked_bits[wi] } else { 0u64 }
+            let bits = gc.obj_marked_bits[wi] & (known ^ std.u64.MAX)
+            gc.obj_marked_bits[wi] |= known
+            while bits != 0 {
+                gc.obj_worklist.push((wi * 64 + std.u64.trailing_zeros(bits)).to_u32())
+                bits &= bits - 1
+            }
+        }
+        merge_roots(mut gc.str_marked_bits, saved.str_marked_bits, heap.intern.strings.alive_bits)
+        merge_roots(mut gc.vec_marked_bits, saved.vec_marked_bits, heap.vec_alive_bits)
+        merge_roots(mut gc.hamt_marked_bits, saved.hamt_marked_bits, heap.hamt_alive_bits)
     }
 }
 
