@@ -469,6 +469,27 @@ pub fn try_reduce(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.valu
     if !init.is_fixnum() || !coll.is_obj() { return miss }
     let u = coll.as_obj_id().to_u64()
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return miss }
+    if vm.heap.objs[u].obj is .List { count, .. } {
+        // Only consume a complete, bounded, proper list. Never speculate
+        // through Cons cells, lazy tails or user seqables.
+        if count < 3 || count > jolt.vm.fold.BATCH { return miss }
+        let plan = Program.new()
+        if !prepare(mut plan, vm, f, 2) { return miss }
+        let acc = init.as_fixnum()
+        let cur = coll
+        for _ in 0..count {
+            if !cur.is_obj() { return miss }
+            let i = cur.as_obj_id().to_u64()
+            if i >= vm.heap.objs.len() || !vm.heap.objs[i].alive { return miss }
+            let .List { first, rest, .. } = vm.heap.objs[i].obj else { return miss }
+            if !first.is_fixnum() { return miss }
+            acc = run(mut plan, acc, first.as_fixnum())
+            if acc == MISS { return miss }
+            cur = rest
+        }
+        if cur != vm.heap.empty_list_val { return miss }
+        return jolt.vm.value.JVal.fixnum(acc)
+    }
     let .ChunkedSeq { chunk_vec, offset, len, .. } = vm.heap.objs[u].obj else { return miss }
     if offset >= len || len - offset > 32 { return miss }
     let n = (len - offset).to_u64()

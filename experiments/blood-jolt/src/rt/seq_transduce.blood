@@ -4160,9 +4160,29 @@ priv fn build_reduce_and_transduce(
     pb_red.emit_call_host(3u16, h_unreduced, 1u8)
     pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
     pb_red.patch_jump(jr3_not_red0, pb_red.pc())
+    // Classify the initial collection once, unwrapping memoized lazy
+    // heads. Class 6 enters the ordinary VM loop to invoke a pending
+    // thunk. Never retry a complete list fold for every lazy Cons.
+    pb_red.patch_jump(jr2_to_r3, pb_red.pc())
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 2, 0)
+    pb_red.emit_call_host(3, h_lazy_unwrap, 1)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 3, 0)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 2, 0)
+    pb_red.emit_call_host(3, h_seq_classify, 1)
+    let sw3_first = pb_red.emit_dense_switch_placeholder(3)
     let jr3_slp = emit_realize_head_to_cls(mut pb_red, 2u8, 3u8, h_lazy_unwrap, h_lazy_thunk, h_lazy_commit, h_seq_classify)
-    pb_red.patch_jump(jr2_to_r3, jr3_slp)
     let sw3_idx = pb_red.emit_dense_switch_placeholder(3u8)
+
+    // A counted List can be a complete batch, with no lazy successor.
+    // On a miss, the List/Cons loop below does not retry for its tail.
+    let jr3_list = pb_red.pc()
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 5, 0, 0)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 1, 0)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 2, 0)
+    pb_red.emit_call_host(4, jolt.vm.eval.HFN_ST_TRY_REDUCE_CHUNK, 3)
+    let jr3_slow = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 4)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 4, 0, 0)
+    pb_red.patch_jump(jr3_slow, pb_red.pc())
 
     // cls == 3 -> fast List/Cons loop (avoids re-running lazy_unwrap/lazy_thunk/6-way checks)
     let jr3_cons_lp = pb_red.pc()
@@ -4356,6 +4376,12 @@ priv fn build_reduce_and_transduce(
     let jr3_empty = pb_red.pc()
     pb_red.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
 
+    pb_red.patch_dense_switch(
+        sw3_first,
+        0i64,
+        [jr3_empty, jr3_cls1, jr3_cls2, jr3_list, jr3_cls4, jr3_cls5, jr3_slp, jr3_cls78, jr3_cls78],
+        jr3_cls5
+    )
     pb_red.patch_dense_switch(
         sw3_idx,
         0i64,

@@ -3704,6 +3704,29 @@ test "jolt_rt_core_chunked_seqs_and_lazy_pipeline" {
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
 
+test "jolt_rt_core_lazy_chunk_list_folds" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [items (apply list (range 32))
+          calls (atom [])
+          tracked (fn [a x] (swap! calls conj x) (if (= x 3) (reduced a) (+ a x)))
+          tail (lazy-seq (throw (ex-info "unused" {})))
+          memo (lazy-seq (lazy-seq items))
+          add (fn [a x] (mod (+ a x) 13))]
+      [(reduce add 1 items) (reduce + items) (reduce add (reduced 7) items)
+       (reduce + 0 (with-meta items {:m 1}))
+       (reduce + 1 '(1 2 3N 4.5))
+       (reduce + 0 (apply list (range 4096))) (reduce + 0 (apply list (range 4097)))
+       (reduce + 0 memo) (reduce + 0 memo)
+       (reduce tracked 0 items) @calls
+       (reduce (fn [a x] (reduced (+ a x))) 0 (cons 7 tail)) (realized? tail)
+       (try (reduce (fn [a x] (quot a x)) 10 '(2 5 0)) (catch Exception e :threw))])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[3 496 7 496 11.5 8386560 8390656 496 496 3 [0 1 2 3] 7 false :threw]")
+}
+
 test "jolt_rt_core_lazy_chunk_primitive_boundaries_and_fallback" {
     let (vm, rt) = boot_vm()
     let rm = jolt.vm.heap.root_mark(vm.heap)
