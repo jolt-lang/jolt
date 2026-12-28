@@ -1301,6 +1301,9 @@ pub const SP_OF_FLAG_FIELDS_INLINE: u64 = 8u64
 pub const SP_OF_FLAG_FIELDS_POOLED: u64 = 16u64
 pub const SP_OF_FLAG_MAP_FLAT: u64 = 8u64
 pub const SP_OF_FLAG_VEC_STD_TRIE: u64 = 8u64
+// Vector/SubVec prefixes can use word 2 for a single-use pop result
+// and word 3 for peek, instead of the indexed-access cache.
+pub const SP_OF_FLAG_VEC_STACK: u64 = 16u64
 pub const SP_OF_FLAG_PLAIN_ATOM: u64 = 2u64
 pub const SP_PLAIN_ATOM_META: u64 = SP_OBJ_ATOM | ((SP_OF_FLAG_VALID | SP_OF_FLAG_PLAIN_ATOM) << 8u64)
 pub const SP_FIELD_IC_WORDS: u64 = 2u64
@@ -1554,6 +1557,17 @@ priv fn emit_sp_box_hit(mut a: jolt.jit.arm64_asm.AsmBuf, val_x: u8, miss_lbl: u
     a.emit_box_fixnum_checked(jolt.jit.arm64_asm.X4, val_x, jolt.jit.arm64_asm.X15, miss_lbl)
     a.movz(jolt.jit.arm64_asm.X0, 1u16, 0u8)
     a.ret()
+}
+
+priv fn emit_sp_check_vec_stack(mut a: jolt.jit.arm64_asm.AsmBuf, miss_lbl: u64) {
+    let check_stack = a.new_label()
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECTOR.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, check_stack)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_SUBVEC.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, miss_lbl)
+    a.bind_label(check_stack)
+    a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 12, 1)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X15, miss_lbl)
 }
 
 // Each speculative successor is consumed once. Repeated rest/next/pop
@@ -2733,7 +2747,10 @@ pub fn emit_sparkplug_host1_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, peek_head)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, miss_lbl)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, peek_head)
+    emit_sp_check_vec_stack(mut a, miss_lbl)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, 24)
+    let _ = a.b_label(hit_lbl)
     a.bind_label(peek_head)
     a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, 8)
     let _ = a.b_label(hit_lbl)
@@ -2745,7 +2762,10 @@ pub fn emit_sparkplug_host1_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, pop_list)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, miss_lbl)
+    let pop_view = a.new_label()
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, pop_view)
+    emit_sp_check_vec_stack(mut a, miss_lbl)
+    a.bind_label(pop_view)
     emit_sp_take_successor(mut a, hit_lbl, miss_lbl)
     a.bind_label(pop_list)
     a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, 16)

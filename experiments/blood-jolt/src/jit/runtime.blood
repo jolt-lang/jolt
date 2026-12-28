@@ -5457,6 +5457,12 @@ priv fn populate_vec_trie_path(
     if oid >= engine.obj_fast_len || oid >= heap.objs.len() || !heap.objs[oid].alive {
         return
     }
+    // A stack prefix used for indexing trades its speculative successor
+    // for the ordinary tail/trie cache before writing words 2 and 3.
+    let flags = engine.obj_fast[oid * OF_WORDS + OF_META] >> 8u64
+    if (flags & jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_STACK) != 0u64 {
+        write_obj_fast_entry(mut engine, heap, oid)
+    }
     let (count, shift, root, tail_slab_off, tlen) = match heap.objs[oid].obj {
         .Vector { count, shift, root, tail_off, tail_len, .. } => (count, shift, root, tail_off.to_u64(), tail_len.to_u64())
         _ => return
@@ -7906,7 +7912,7 @@ priv fn fast_sp_user_host_leaf(
 
     if hid == jolt.vm.eval.HFN_ST_POP && argc == 1u64 {
         let arg = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
-        return fast_sp_queue_advance(mut engine, mut vm.heap, arg, dst_idx)
+        return fast_sp_pop(mut engine, mut vm.heap, arg, dst_idx)
     }
 
     if hid == engine.comp_mm_resolve_hid && engine.comp_mm_resolve_hid != no_id {
@@ -8482,10 +8488,60 @@ priv fn fast_sp_user_host_leaf(
     0u8
 }
 
+const WALK_HINT_SHIFT: u64 = 16
+const WALK_HINT_CLEAR: u64 = 0xFFFF_FFFF_FF00_FFFF
+
 @derive(Copy)
 priv enum VectorWalk {
     Seq
+    Stack { shift: u8, root: u32, tail_off: u32, meta: jolt.vm.value.JVal }
+    SubStack { meta: jolt.vm.value.JVal }
     Queue { front: jolt.vm.value.JVal, rear: jolt.vm.value.JVal, count: u32, meta: jolt.vm.value.JVal }
+}
+
+// Stay inside the immutable tail. The ordinary vec_pop handles trie
+// changes, canonical empty vectors and the empty-pop error.
+priv fn fast_sp_pop(
+    mut engine: JitEngine, mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, dst: u64
+) -> u8 {
+    if !v.is_obj() || engine.seq_intr_stub_addr == 0u64 { return 0u8 }
+    let src = v.as_obj_id().to_u64()
+    if src >= heap.objs.len() || !heap.objs[src].alive { return 0u8 }
+    match heap.objs[src].obj {
+        .Vector { count, shift, root, tail_off, tail_len, meta, .. } => {
+            if tail_len <= 1u8 {
+                // On a sustained walk, retain the growth hint across trie
+                // boundaries. vec_pop does the ordinary rebalancing.
+                if count <= 1u32 || src >= engine.obj_fast_len || heap.tx_recording { return 0u8 }
+                let old = src * OF_WORDS
+                let flags = engine.obj_fast[old + OF_META]
+                if (flags & (jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_STACK << 8u64)) == 0u64 { return 0u8 }
+                let .Ok(prefix) = jolt.vm.ops.vec_pop(mut heap, v) else { return 0u8 }
+                engine.burst_regs[dst] = prefix.word
+                let oid = prefix.as_obj_id().to_u64()
+                if oid >= engine.obj_fast_len || heap.dirty_objs.len() != 1u64 || heap.dirty_objs[0].to_u64() != oid {
+                    return 2u8
+                }
+                let .Ok(last) = jolt.vm.ops.vec_nth(heap, prefix, count - 2u32) else { return 2u8 }
+                let new = oid * OF_WORDS
+                engine.obj_fast[old + OF_META] = flags & WALK_HINT_CLEAR
+                engine.obj_fast[new + OF_META] = (flags & 0xFFFF_FFFFu64) | ((count - 1u32).to_u64() << 32u64)
+                engine.obj_fast[new + OF_WORD1] = engine.obj_fast[old + OF_WORD1]
+                engine.obj_fast[new + OF_WORD2] = 0u64
+                engine.obj_fast[new + OF_WORD3] = last.word
+                heap.dirty_objs.clear()
+                return 1u8
+            }
+            fast_sp_vector_advance(mut engine, mut heap, src, dst, false, v, count - tail_len.to_u32(), count,
+                true, .Stack { shift, root, tail_off, meta })
+        }
+        .SubVec { vec_val, start, end, meta } => {
+            if end <= start || end - start <= 1u32 { return 0u8 }
+            fast_sp_vector_advance(mut engine, mut heap, src, dst, false, vec_val, start, end, true, .SubStack { meta })
+        }
+        .Queue { .. } => fast_sp_queue_advance(mut engine, mut heap, v, dst)
+        _ => 0u8
+    }
 }
 
 // Reuse the vector walker while a queue has at least two items in
@@ -8512,7 +8568,7 @@ priv fn fast_sp_queue_advance(
 // Every view is an ordinary immutable heap object. Word 2
 // holds an optional, single-use successor in the mirror only. GC discards
 // unconsumed views and resets these links when rebuilding the mirror.
-// Word 3 is a growth hint on the last view in each run. Double the length
+// Bits 16–23 hold a growth hint on the last view. Double the length
 // on sustained traversal and reset it on a fork or an isolated call.
 @overflow(wrap)
 priv fn fast_sp_vector_advance(
@@ -8523,20 +8579,34 @@ priv fn fast_sp_vector_advance(
         engine.burst_regs[dst] = if is_rest { heap.empty_list_val.word } else { jolt.vm.value.JVal.nil().word }
         return 1u8
     }
-    let (kind, total) = match walk {
-        .Seq => (jolt.jit.compiler_arm64.SP_OBJ_VECSEQ, end - idx)
-        .Queue { count, .. } => (jolt.jit.compiler_arm64.SP_OBJ_QUEUE, count)
+    let (kind, total, stack, stack_meta) = match walk {
+        .Seq => (jolt.jit.compiler_arm64.SP_OBJ_VECSEQ, end - idx, false, false)
+        .Queue { count, .. } => (jolt.jit.compiler_arm64.SP_OBJ_QUEUE, count, false, false)
+        .Stack { meta, .. } => (jolt.jit.compiler_arm64.SP_OBJ_VECTOR, end, true, !meta.is_nil())
+        .SubStack { meta } => (jolt.jit.compiler_arm64.SP_OBJ_SUBVEC, end - idx, true, !meta.is_nil())
     }
-    let tag = kind | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+    let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
+        | (if stack { jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_STACK } else { 0u64 })
+        | (if stack_meta { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
+    let tag = kind | (flags << 8u64)
     let width = 1u32
     let off = src * OF_WORDS
-    if engine.seq_intr_stub_addr != 0u64 && src < engine.obj_fast_len && (engine.obj_fast[off + OF_META] & 0xFFFFu64) == tag
-        && !heap.tx_recording {
-        width = std.num.max(engine.obj_fast[off + OF_WORD3], 1u64).to_u32()
-        engine.obj_fast[off + OF_WORD3] = 0u64
+    let head = 0u64
+    if engine.seq_intr_stub_addr != 0u64 && src < engine.obj_fast_len {
+        let old_meta = engine.obj_fast[off + OF_META]
+        if stack {
+            if (old_meta & 0x1FFu64) != (kind | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)) { return 0u8 }
+            head = engine.obj_fast[off + OF_WORD1]
+        }
+        if (old_meta & 0xFFFFu64) == tag && !heap.tx_recording {
+            width = std.num.max((old_meta >> WALK_HINT_SHIFT) & 0xFFu64, 1u64).to_u32()
+            engine.obj_fast[off + OF_META] = old_meta & WALK_HINT_CLEAR
+        }
+    } else if stack {
+        return 0u8
     }
     let limit = jolt.vm.heap.VEC_BRANCH_FACTOR
-    let n = std.num.min((end - idx - 1u32).to_u64(), width.to_u64()).to_u32()
+    let n = std.num.min((end - idx - 1u32).to_u64(), std.num.min(width.to_u64(), limit)).to_u32()
     let from = if rev { end - 1u32 - n } else { idx + 1u32 }
     let words: [u64; 32] = [0u64; 32]
     let pos = 0u32
@@ -8561,16 +8631,24 @@ priv fn fast_sp_vector_advance(
                 rev
                 meta: jolt.vm.value.JVal.nil()
             })
+            .Stack { shift, root, tail_off, meta } => jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Vector {
+                count: end - pos, shift, root, tail_off, tail_len: (end - idx - pos).to_u8(),
+                meta, hash_cache: 0, has_hash: false
+            })
+            .SubStack { meta } => jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .SubVec {
+                vec_val, start: idx, end: end - pos, meta
+            })
             .Queue { front, rear, count, meta } => jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Queue {
                 front, rear, count: count - pos, meta, hash_cache: 0, has_hash: false
             })
         }
         if oid.to_u64() < engine.obj_fast_len {
             let moff = oid.to_u64() * OF_WORDS
-            engine.obj_fast[moff + OF_META] = tag | ((total - pos).to_u64() << 32u64)
-            engine.obj_fast[moff + OF_WORD1] = first
+            let hint = if pos == n { std.num.min(width.to_u64() * 2u64, limit) } else { 0u64 }
+            engine.obj_fast[moff + OF_META] = tag | (hint << WALK_HINT_SHIFT) | ((total - pos).to_u64() << 32u64)
+            engine.obj_fast[moff + OF_WORD1] = if stack { head } else { first }
             engine.obj_fast[moff + OF_WORD2] = tail
-            engine.obj_fast[moff + OF_WORD3] = if pos == n { std.num.min(width.to_u64() * 2u64, limit) } else { 0u64 }
+            engine.obj_fast[moff + OF_WORD3] = if stack { first } else { 0u64 }
         } else {
             jolt.vm.heap.mark_obj_dirty(mut heap, oid)
             sync = 2u8
