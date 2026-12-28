@@ -87,13 +87,22 @@
 (defn call-name [id] (symbol (str/replace id "/" "-")))
 
 (defn pool-for-level
-  "Select the Jolt/JVM API pool enabled at J-axis level 0..3."
-  [level]
-  (case level
-    0 []
-    1 all-methods
-    2 fiber-methods
-    3 all-methods))
+  "Select Jolt helpers without bypassing explicit restrictions on workers."
+  [level & [{:keys [C E F S]}]]
+  (let [pool (case level 0 [] 1 all-methods 2 fiber-methods 3 all-methods)]
+    (filterv (fn [id]
+               (not (or (and (or (= C 0) (= F 0)) (subtree? "jolt" id))
+                        (and (= C 0) (= id "jvm/atomic-long/add-and-get"))
+                        (and (= F 0) (or (subtree? "babashka/fs" id)
+                                         (= id "jvm/string-builder/reverse")))
+                        (and (#{0 1} E) (#{"jolt/fibers/binding" "jolt/fibers/throw"
+                                           "jolt/continuations/park-escape"} id))
+                        (and (= S 0) (or (subtree? "jvm/string" id)
+                                         (subtree? "jvm/string-builder" id)
+                                         (subtree? "babashka/fs" id)
+                                         (#{"jvm/long/parse-long" "jolt/continuations/multi-shot"
+                                            "jolt/fibers/throw"} id))))))
+             pool)))
 
 ;; These run inside live workers. Salt and x come from the seeded model, not
 ;; the host. The oracle computes the result without executing any of the forms.
@@ -170,6 +179,12 @@
       (+ (Long/parseLong (re-find digits s))
          (reduce + 0 (mapv (fn [n] (Long/parseLong n)) (re-seq digits s)))
          (if (and (= tag :qty) (re-matches (re-pattern "item-[0-9]+") (first parts))) 17 0)))
+   "text/captures"
+   '(let [s (str "item-" x ":qty-" salt)
+          parts (str/split s (re-pattern ":"))
+          [_ tag n] (re-matches (re-pattern "([a-z]+)-([0-9]+)") (second parts))
+          id (Long/parseLong (re-find (re-pattern "[0-9]+") (first parts)))]
+      (+ id id (Long/parseLong n) (if (= :qty (keyword tag)) 17 0)))
    "text/edn"
    '(loop [i 0 total 0]
       (if (= i 4) total
@@ -182,7 +197,7 @@
                 tag (name (get-in parsed [:lines 0 0]))
                 pat (re-pattern (str "item(" i ")"))
                 match (re-matches pat tag)]
-            (recur (inc i) (+ total (:id parsed) (get-in parsed [:lines 1 1])
+            (recur (inc i) (+ total (get parsed :id) (get-in parsed [:lines 1 1])
                               (Long/parseLong (second match)))))))
 
    "call/lambda"
@@ -212,7 +227,7 @@
    '(let [cleaned (volatile! 0)
           result (binding [*weight* salt]
                    (try (if (even? x) (+ x *weight*) (throw (ex-info "odd" {:id x})))
-                        (catch clojure.lang.ExceptionInfo e (- (:id (ex-data e)) *weight*))
+                        (catch clojure.lang.ExceptionInfo e (- (get (ex-data e) :id) *weight*))
                         (finally (vswap! cleaned + *weight*))))]
       (+ result @cleaned *weight*))
    "scope/unwind" '(unwind x salt)
@@ -234,23 +249,25 @@
       (+ (if (valid? order-schema order) x 0)
          (if (valid? order-schema (assoc-in order [:items 0 :qty] nil)) 0 salt)))
    "schema/coerce"
-   '(let [row {:id (str x) :items [{:qty (str salt)} {:qty (inc salt)}]}
+   '(let [row {:id (encode-int x) :items [{:qty (encode-int salt)} {:qty (inc salt)}]}
           ok (decode order-schema row [])
-          bad (decode order-schema (-> row (assoc :id nil) (assoc-in [:items 1 :qty] "bad")) [])
-          issues (:errors bad)]
+          bad (decode order-schema (-> row (assoc :id nil) (assoc-in [:items 1 :qty] :bad)) [])
+          issues (get bad :errors)
+          qty (get-in issues [:items 1 :qty])]
       (+ (get-in ok [:value :id]) (get-in ok [:value :items 0 :qty]) (get-in ok [:value :items 1 :qty])
-         (count issues) (count (get-in issues [1 :path]))
-         (if (= [:items 1 :qty] (get-in issues [1 :path])) 37 0)
-         (if (= :int (get-in issues [0 :expected])) 13 0)))})
+         (count issues) (count (get qty :path))
+         (if (= [:items 1 :qty] (get qty :path)) 37 0)
+         (if (= :int (get-in issues [:id :expected])) 13 0)))})
 
 (defn axis-methods [{:keys [T C S F E V P J]}]
-  (let [fibers? (and (not= C 0) (or (= C 3) (pos? J)))]
+  (let [fibers? (and (not= C 0) (or (= C 3) (and (not= F 0) (pos? J))))
+        regex (if (or (= T 0) (= F 0)) "text/captures" "text/regex")]
     (vec (remove nil?
                  [(case T 0 (if (= F 0) "seq/indexed" "seq/eager")
                         1 "seq/lazy" 2 "seq/chunks" 3 "seq/transducers" nil)
                   (case C 1 "state/local" 2 "state/buffers" 3 "state/swarm" nil)
-                  (case S 1 "text/slice" 2 "text/regex" 3 "text/edn" nil)
-                  (when (= S 3) "text/regex")
+                  (case S 1 "text/slice" 2 regex 3 "text/edn" nil)
+                  (when (= S 3) regex)
                   (case F 1 "call/lambda" 2 "call/compose" 3 "call/factory" nil)
                   (when (and (= F 3) (pos? P)) "call/record")
                   (case E 1 "scope/boundary" 2 "scope/check"
@@ -259,7 +276,7 @@
                                 :else "scope/unwind") nil)
                   (case V 1 "schema/contracts" 2 "schema/walk" 3 "schema/coerce" nil)]))))
 
-(defn axis-helpers [ids]
+(defn axis-helpers [ids segments]
   (let [enabled? (set ids)]
     (concat
      (when (enabled? "seq/chunks")
@@ -278,7 +295,7 @@
                                          (try (throw (ex-info "retry" {:id (+ i x)}))
                                               (finally (vswap! cleaned inc)))
                                          (catch clojure.lang.ExceptionInfo e
-                                           (+ *weight* (:id (ex-data e))))
+                                           (+ *weight* (get (ex-data e) :id)))
                                          (finally (vswap! cleaned + *weight*)))]
                                  (recur (inc i) (+ acc v))))))]
              (+ total @cleaned *weight*)))])
@@ -297,28 +314,31 @@
                  :vector (and (vector? value)
                               (every? (fn [item] (valid? (second schema) item)) value)))))])
      (when (enabled? "schema/coerce")
+       ;; Use boxed scalars when text processing is off or limited to slicing.
+       (if (#{0 1} (:S segments))
+         '[(defn- encode-int [x] [x])
+           (defn- decode-int [v] (when (and (vector? v) (= 1 (count v)) (integer? (first v))) (first v)))]
+         '[(defn- encode-int [x] (str x))
+           (defn- decode-int [v]
+             (when (and (string? v) (re-matches (re-pattern "[0-9]+") v)) (Long/parseLong v)))]))
+     (when (enabled? "schema/coerce")
        '[(defn- issue [schema value path]
-           {:value nil :errors [{:path path :expected schema :value value}]})
+           {:value nil :errors {:path path :expected schema :value value}})
          (defn- decode [schema value path]
-           (cond
-             (= schema :int)
-             (cond (integer? value) {:value value :errors []}
-                   (and (string? value) (re-matches (re-pattern "[0-9]+") value))
-                   {:value (Long/parseLong value) :errors []}
-                   :else (issue schema value path))
-             (and (= :map (first schema)) (map? value))
-             (reduce (fn [result [k sub]]
-                       (let [r (decode sub (get value k) (conj path k))]
-                         {:value (assoc (:value result) k (:value r))
-                          :errors (into (:errors result) (:errors r))}))
-                     {:value {} :errors []} (rest schema))
-             (and (= :vector (first schema)) (vector? value))
-             (reduce-kv (fn [result i item]
-                          (let [r (decode (second schema) item (conj path i))]
-                            {:value (conj (:value result) (:value r))
-                             :errors (into (:errors result) (:errors r))}))
-                        {:value [] :errors []} value)
-             :else (issue schema value path)))]))))
+           (if (= schema :int)
+             (if-some [n (if (integer? value) value (decode-int value))]
+               {:value n :errors {}} (issue schema value path))
+             (let [fields? (= :map (first schema))]
+               (if (if fields? (map? value) (vector? value))
+                 (loop [i 0 out (if fields? {} []) errors {}]
+                   (if (= i (if fields? (dec (count schema)) (count value)))
+                     {:value out :errors errors}
+                     (let [[k sub] (if fields? (nth schema (inc i)) [i (second schema)])
+                           r (decode sub (get value k) (conj path k))
+                           errors' (get r :errors)]
+                       (recur (inc i) (assoc out k (get r :value))
+                              (if (seq errors') (assoc errors k errors') errors)))))
+                 (issue schema value path)))))]))))
 
 (defn dynamic-weight? [ids]
   (some #{"jolt/fibers/binding" "scope/check" "scope/unwind" "scope/fiber" "scope/escape"} ids))
@@ -338,7 +358,7 @@
                multi? (conj '[jolt.scheme :as scheme])
                chan? (conj '[clojure.core.async :as async])
                fs? (conj '[babashka.fs :as fs])
-               (some #{"text/slice" "text/regex"} ids) (conj '[clojure.string :as str])
+               (some #{"text/slice" "text/regex" "text/captures"} ids) (conj '[clojure.string :as str])
                (some #{"text/edn"} ids) (conj '[clojure.edn :as edn]))]
     (concat [(if (seq reqs)
                (list 'ns 'workload.api (apply list :require reqs))
@@ -348,7 +368,7 @@
             (when text?
               ['(defn- text-code [s]
                   (reduce (fn [h c] (mod (+ (* h 31) (int c)) 1000003)) 0 s))])
-            (axis-helpers ids)
+            (axis-helpers ids segments)
             (for [id ids
                   :let [body (or (calls id) (axis-calls id))
                         go-on-fiber? (and (= id "state/swarm") (not= 0 (:E segments)))]]

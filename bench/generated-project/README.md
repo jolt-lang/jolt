@@ -25,10 +25,13 @@ bb bench/generated-project/profile-sweep.bb --lines 20k --runs 3 --iters 10
 # Exercise the eight new profiles without changing the original sweep or gate:
 bb bench/generated-project/profile-sweep.bb --presets expanded --lines 20k --runs 3 --iters 10 --strict
 
+# Isolate all four levels of a dimension or combine dimensions:
+bb bench/generated-project/profile-sweep.bb --codes T0,T1,T2,T3,T3C3 --lines 20k --runs 3 --iters 10 --strict
+
 # Sweep a targeted subset with incremental AOT-cache reload tiers:
 bb bench/generated-project/profile-sweep.bb \
-  --presets calibrated,macro-maxxer,data-maxxer,proto-maxxer,defmethod-maxxer,jolt-fibers \
-  --lines 20k --runs 3 --iters 10 --reload
+  --presets the-unspeakable,csp-sicko \
+  --lines 20k --runs 3 --iters 10 --reload --strict
 
 # Run the self-test suite (generation, oracle, AOT cache, and watch-stream invalidation):
 bb bench/generated-project/test.bb --chez jolt --blood target/blood-jolt/jolt
@@ -75,10 +78,44 @@ and eight-axis codes retain their original spelling after normalization.
 | `happy-path-bare-metal` | `M0D0B0P0U0G0R0J0T0C0S0F0E0V0` |
 | `the-unspeakable` | `M3D3B3P3U3G3R3J3T3C3S3F3E3V3` |
 
-Every profiled project also includes `workload.pipelines` (4 large-collection
-kernels: lazy `->>` seq chain, composed stateless+stateful `transduce`,
-`into`/`frequencies`/`group-by`/`reduce-kv` aggregation, and `assoc`/`update`/`assoc-in`
-mutation chain), independently verified by `oracle.bb`.
+### How the new dimensions interact
+
+Each selected operation runs on live worker results. The manifest records call
+sites by operation. The independent oracle uses arithmetic and ordered loops
+over the input and seed, so it never needs to schedule fibers, invoke macros
+or run the generated program. For example, the C3 consumer weights each value
+by its source channel and sums the contributions in any arrival order.
+
+* **T** progresses from eager vectors and indexed loops through light lazy
+  traversal to `for`, `mapcat`, `reductions` and an unbounded lazy source
+  zipped with a finite one. T3 composes stateless and stateful transducers,
+  including early termination and partial partitions.
+* **C** adds local state, then buffered fan-out and fan-in, then a group of
+  fibers and a `go` consumer using `alts!`. C0 excludes atom, channel and
+  fiber helpers even when J or R requests them.
+* **S** adds slicing and joining, then regexes and constructed keywords,
+  then repeated EDN round trips through a string builder. T0 uses regex
+  captures to avoid a lazy `re-seq`.
+* **F** controls calls in the generated graph, from fixed arities to
+  lambdas, composition, variadic calls, memoized closures and mutual
+  recursion. F3 also calls a record when P enables types.
+* **E** moves from no handlers or bindings to rare boundary catches,
+  validation and cleanup, then repeated unwinds. When enabled, fibers
+  and continuations exercise the same cleanup logic across suspension.
+* **V** adds contracts, recursive schema validation, then coercion and
+  a nested error tree with key and index paths. V3 normally parses
+  decimal strings. S0 and S1 use single-element vectors as boxed inputs.
+
+Zeroes constrain the generated workers and their support code. Macro
+expansion and the measurement CLI have their own scaffolding. An explicit
+operation keeps the callbacks its API requires, such as a reducing
+function in T3 or a fiber body in C3, even with F0.
+
+By default `workload.pipelines` covers a lazy sequence, a stateful transducer,
+grouped aggregation and a vector/map mutation chain. T0, T1 and F0 use indexed
+loops for the four large collections. T2 keeps the long lazy sequence and
+uses loops for the remaining three. All variants have the same independent
+reference result for a given pipeline configuration.
 
 ## Metrics reported by `profile-sweep.bb`
 

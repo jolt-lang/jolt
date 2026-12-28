@@ -51,6 +51,54 @@
   (doseq [f (fs/glob (fs/path dir "src") "**.clj")]
     (edamame/parse-string-all (slurp (str f)) {:all true :auto-resolve name})))
 
+(defn check-legacy []
+  ;; Fingerprints from the seven- and eight-axis generator before expansion.
+  ;; Include every generated namespace, independent of the test directory.
+  (doseq [[preset expected checksum]
+          [["calibrated" "6ef0ced302cab539c53f7e458ff6ebce96ec9430b03908e08169b272f33f7eac" 577478]
+           ["jolt-runtime-maxxer" "1b1cb78a4d35cee8b4eed9112fcf204a6fbc1b34c49bb21d97b69dfb03f21fc8" 192009]]]
+    (let [opts (gen/parse-options ["unused" "--preset" preset "--seed" "42" "--lines" "20k"])
+          {:keys [files model]} (gen/project opts)]
+      (assert! (= expected (gen/sha256 (pr-str (mapv (juxt :path :source) files))))
+               (str preset " legacy source changed"))
+      (assert! (= checksum (oracle/expected model 42 1)) (str preset " legacy checksum changed")))))
+
+(def forbidden-calls
+  {:T '#{lazy-seq range for map filter remove keep mapcat take drop reductions unfold iterate
+         distinct interleave partition-all map-indexed sequence transduce eduction re-seq}
+   :C '#{atom swap! volatile! delay chan spawn go alts! <!! >!!}
+   :S '#{str name keyword subs join split re-pattern re-seq re-find re-matches read-string pr-str}
+   :F '#{fn fn* letfn comp partial juxt apply memoize reduce reduce-kv mapv filterv update update-in}
+   :E '#{try catch finally binding}
+   :V '#{checked valid? decode}})
+
+(defn check-restrictions []
+  ;; Check actual emitted worker and support code, including the large pipelines.
+  ;; CLI argument validation and compile-time macro bodies are outside the graph.
+  (doseq [code ["T0" "C0E0J3R3" "S0D3" "F0U3P3" "T0C0S0F0E0V0" "T0S3" "S0V3"]]
+    (let [opts (gen/parse-options ["unused" "--code" code "--lines" "5k"])
+          zeros (for [[axis level] (get-in opts [:profile :extensions]) :when (zero? level)] axis)
+          forbidden (into #{} (mapcat forbidden-calls) zeros)]
+      (doseq [{:keys [source role path]} (:files (gen/project opts))
+              :when (not= role :macro)
+              form (edamame/parse-string-all source {:all true :auto-resolve name})
+              :when (not (and (= role :entry) (#{'arguments '-main} (second form))))
+              :let [nodes (tree-seq coll? seq form)
+                    calls (filter seq? nodes)]]
+        (doseq [call calls :let [op (first call)] :when (symbol? op)]
+          (assert! (not (forbidden (symbol (name op)))) (str code " emitted " op " in " path)))
+        (when (some #{:T} zeros)
+          (assert! (not-any? #(and (= 'into (first %)) (= 4 (count %))) calls)
+                   (str code " emitted transducing into in " path)))
+        (when (some #{:S} zeros)
+          (assert! (not-any? string? nodes) (str code " emitted text in " path)))
+        (when (some #{:F} zeros)
+          (when-not (= 'ns (first form))
+            (assert! (not-any? #(keyword? (first %)) calls) (str code " emitted a keyword call in " path)))
+          (when (#{'defn 'defn-} (first form))
+            (assert! (and (vector? (nth form 2)) (not-any? #{'&} (nth form 2)))
+                     (str code " emitted a non-fixed arity in " path))))))))
+
 (defn delete-tree-safe! [p]
   (loop [tries 8]
     (let [ok? (try (fs/delete-tree p) true
@@ -154,7 +202,9 @@
 
     (fs/with-temp-dir [tmp {:prefix "jolt-gen-test-"}]
       (check-reload-result tmp)
-      (println "2. Testing byte-for-byte determinism...")
+      (println "2. Testing legacy source compatibility, explicit zeroes and byte-for-byte determinism...")
+      (check-legacy)
+      (check-restrictions)
       (doseq [preset ["dsl-malli" "the-unspeakable"]
               :let [d1 (fs/path tmp (str preset "-a"))
                     d2 (fs/path tmp (str preset "-b"))]]
@@ -181,11 +231,16 @@
       (when (or chez blood)
         (check-kernels tmp (remove nil? [chez blood]))
         (let [test-presets (into ["calibrated" "macro-hater" "macro-maxxer" "data-maxxer"
-                            "compute-maxxer" "biz-maxxer" "proto-maxxer" "defmethod-maxxer"
-                            "spa-penpot" "dsl-malli" "engine-datascript"
-                            "jolt-fibers" "jolt-runtime-maxxer"] prof/expanded-presets)]
-          (println (format "4. End-to-end oracle + AOT-cache parity across %d presets..." (count test-presets)))
-          (doseq [preset test-presets]
+                                  "compute-maxxer" "biz-maxxer" "proto-maxxer" "defmethod-maxxer"
+                                  "spa-penpot" "dsl-malli" "engine-datascript"
+                                  "jolt-fibers" "jolt-runtime-maxxer"] prof/expanded-presets)
+              codes ["T1C1S1F1E1V1" "T2C2S2F2E2V2" "T3-C3" "C0E0J3R3" "T0C3S3E0" "S0F0V3U3"]]
+          (println (format "4. End-to-end oracle + AOT-cache parity across %d presets and %d mixed codes..."
+                           (count test-presets) (count codes)))
+          (doseq [code codes]
+            (sh-ok "bb" (str (fs/path kit "generate.bb")) (str (fs/path tmp (str "preset-" code)))
+                   "--seed" "7" "--lines" "3k" "--code" code))
+          (doseq [preset (concat test-presets codes)]
             (let [d (fs/path tmp (str "preset-" preset))
                   o1 (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "42" "1")))
                   o2 (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "7" "3")))
@@ -198,9 +253,10 @@
               (println (format "   OK %-20s (42,1=%d  7,3=%d  work=%d  pipe=%d)" preset o1 o2 ow op)))))
 
         (println "5. Testing watch-stream semantic mutations & AOT cache invalidation...")
-        (let [d (fs/path tmp "wstream-check")]
+        (doseq [[preset steps] [["watch-chaos" "8"] ["the-unspeakable" "12"]]
+                :let [d (fs/path tmp (str "wstream-" preset))]]
           (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d) "--seed" "42" "--lines" "3k"
-                 "--preset" "watch-chaos" "--watch-steps" "8")
+                 "--preset" preset "--watch-steps" steps "--watch-errors")
           (let [cmd (cond-> ["bb" (str (fs/path kit "reload-bench.bb")) (str d) "--watch-stream"]
                       blood (into ["--blood" blood])
                       chez (into ["--chez" chez]))]

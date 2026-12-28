@@ -17,13 +17,13 @@
 (defrecord Rec [type m])
 (defn kount [x] (if (instance? Rec x) (count (:m x)) (count x)))
 
-(defn tree-digest [x]
+(defn tree-digest [x numeric?]
   (cond
     (number? x) (norm x)
-    (keyword? x) (norm (count (name x)))
+    (keyword? x) (if numeric? 1 (norm (count (name x))))
     (string? x) (norm (count x))
-    (vector? x) (reduce (fn [h v] (norm (+ (* 31 h) (tree-digest v)))) (count x) x)
-    (map? x) (reduce (fn [h [k v]] (norm (+ (* 31 h) (tree-digest k) (tree-digest v))))
+    (vector? x) (reduce (fn [h v] (norm (+ (* 31 h) (tree-digest v numeric?)))) (count x) x)
+    (map? x) (reduce (fn [h [k v]] (norm (+ (* 31 h) (tree-digest k numeric?) (tree-digest v numeric?))))
                      (count x) (sort-by (comp name key) x))
     :else 1))
 
@@ -151,7 +151,7 @@
       "state/local" (inc (* 3 (+ x salt)))
       ("state/buffers" "state/swarm") (+ (* 12 x) (* 44 salt))
       "text/slice" (+ x (count digits) 1 (count suffix))
-      "text/regex" (+ x x salt 17)
+      ("text/regex" "text/captures") (+ x x salt 17)
       "text/edn" (+ (* 4 (+ x salt)) 18)
       ("call/lambda" "call/record" "schema/contracts" "schema/walk") (+ x salt)
       "call/compose" (+ (* 6 x) (* 4 salt) 2)
@@ -391,7 +391,7 @@
                            m (reduce (fn [m [lk lx]] (assoc-in m [p1 p2 (keyword lk)] (e lx)))
                                      {} (:leaves n))]
                        (get-in m [p1 p2 (keyword (:read-k n))] 0))
-      :hiccup (tree-digest (eval-hiccup (:tree n) env))
+      :hiccup (tree-digest (eval-hiccup (:tree n) env) (:numeric? n))
       :const-lookup (let [k (nth (:ks n) (mod (e (:i n)) (count (:ks n))))]
                       (get (get-in *model* [:const-tables (:tbl n)]) k (:d n)))
       :dyn-hashmap (let [m (into {} (map (fn [[k x]] [(keyword k) (e x)]) (:entries n)))]

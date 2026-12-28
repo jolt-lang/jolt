@@ -281,6 +281,9 @@ object number string run main tag api api-value" #"\s+"))))
 (defn dispatch? [gc] (and (:dispatch? gc) (iter? gc)))
 (defn fref-ok? [gc] (and (:dispatch? gc) (<= (+ 2 (:loops gc)) (:max-loops gc))))
 (defn mac [gc kind] (get-in gc [:macs kind]))
+(defn level [ctx axis] (get-in ctx [:profile :segments axis]))
+(defn direct? [ctx] (= 0 (level ctx :F)))
+(defn numeric? [ctx] (= 0 (level ctx :S)))
 
 (defn fn-arities [W ref]
   (let [ref (loop [r ref] (if-let [t (get-in W [:aliases r])] (recur t) r))]
@@ -304,6 +307,7 @@ object number string run main tag api api-value" #"\s+"))))
   (let [W (world gc)]
     (vec (for [P (get-in gc [:vis :protos])
                rt (receivers W P (rec-types gc))
+               :when (not (and (numeric? gc) (= rt :str)))
                {:keys [name arities]} (get-in W [:protocols P :methods])
                a arities]
            [P name a rt]))))
@@ -378,10 +382,36 @@ object number string run main tag api api-value" #"\s+"))))
 (def ^:private state-ops
   #{:watch :delay :binding})
 
+(def ^:private lazy-ops
+  #{:for :vfor :vmapcat :vkeep :vreductions :viterate :vunfold :vdistinct
+    :vinterleave :vpartition :vindexed :vtake :vdrop :when-let :mfreq})
+(def ^:private indirect-ops
+  #{:invoke :invoke2 :letfn :sum :reduce :reduce-kv :reduce-early :transduce :for
+    :some-> :when-let :watch :delay :rinvoke :set :acc :meta :vmap :vfilter
+    :vfor :vindexed :vtake :vdrop :vmapcat :vkeep :vreductions :viterate :vunfold :vpartition :vsort :vvals
+    :vjuxt :vtransient :mupdate :mupdate-in :mmerge :mfreq :mgroup :minto
+    :rupdate :hiccup :map-pipe :state-bump :reify-call :try})
+
+(defn- excluded-ops [{:keys [T C S F E]}]
+  ;; Restrict *all* generated trees, including helpers, protocol methods and
+  ;; dead code. An absent segment must not change the seeded choice table.
+  (cond-> #{}
+    (#{0 1 2} T) (into [:transduce :minto])
+    (#{0 1} T) (into lazy-ops)
+    (= T 0) (into [:vsort :vvals])
+    (= C 0) (into [:watch :delay :state-bump :try])
+    (= S 0) (into [:index-of :kmake :try])
+    (= S 1) (conj :kmake)
+    (= F 0) (into indirect-ops)
+    (= F 1) (into [:vjuxt :letfn])
+    (#{0 1} E) (into [:try :binding])))
+
 (defn profile-tables
   "Precomputes weighted op tables for a calibrated profile."
   [profile]
-  (let [{:keys [macro data behavior proto multi reload]} profile
+  (let [{:keys [macro data behavior proto multi reload extensions]} profile
+        {:keys [T E F]} extensions
+        exclude (excluded-ops extensions)
         adjust (fn [[op w req]]
                  (let [w (cond-> (double w)
                            (compute-ops op) (* (:compute-mult behavior))
@@ -391,7 +421,11 @@ object number string run main tag api api-value" #"\s+"))))
                            (macro-ops op) (* (:op-weight macro))
                            (proto-ops op) (* (:proto-call-mult proto))
                            (multi-ops op) (* (:op-mult multi))
-                           (state-ops op) (* (:state-mult reload)))
+                           (state-ops op) (* (:state-mult reload))
+                           (and (= T 2) (lazy-ops op)) (* 4)
+                           (and (= T 3) (= op :transduce)) (* 6)
+                           (and F (closure-ops op)) (* (case F 1 0.25 2 2 3 3 1))
+                           (and (= E 3) (#{:try :binding} op)) (* 3))
                        wi (long (Math/round w))
                        wi (if (= op :transduce) (max 2 wi) wi)]
                    (when (pos? wi) [op wi req])))
@@ -409,14 +443,15 @@ object number string run main tag api api-value" #"\s+"))))
                           [:unroll-chain (if (:extra-macros? macro) (* 2 (:op-weight macro)) 0) :mac-extra]
                           [:macro-tree (if (:heavy-macros? macro) (* 2 (:op-weight macro)) 0) :mac-heavy]
                           [:state-bump (if (:stateful? reload) (* 3 (:level reload)) 0) :state]]))]
-    (update base :int into extra-int)))
+    (update-vals (update base :int into extra-int)
+                 #(filterv (fn [[op]] (not (exclude op))) %))))
 
 (def ^:private hiccup-tags ["div" "section" "span" "ul" "li" "article" "header" "p" "button" "map" "tuple" "schema"])
 
 (defn gen-hiccup-tree [gc depth]
   (let [rng (rnd gc) k #(kd gc (min 2 depth))]
     (if (<= depth 1)
-      (case (rint rng 4)
+      (case (rint rng (if (numeric? gc) 2 4))
         0 {:h :expr :e (gx gc :int (k))}
         1 {:h :kw :k (a-key gc)}
         2 {:h :str :s (raw-word rng)}
@@ -427,7 +462,7 @@ object number string run main tag api api-value" #"\s+"))))
                    :entries (mapv (fn [pk]
                                     [pk (case (rint rng 3)
                                           0 {:h :expr :e (gx gc :int (k))}
-                                          1 {:h :str :s (raw-word rng)}
+                                          1 (if (numeric? gc) {:h :kw :k (a-key gc)} {:h :str :s (raw-word rng)})
                                           2 {:h :kw :k (a-key gc)})])
                                   prop-ks)}
             n-kids (between rng 1 3)
@@ -449,8 +484,8 @@ object number string run main tag api api-value" #"\s+"))))
         kind (weighted rng (cond-> [[:lambda 6] [:norm 1]]
                              (seq ls) (conj [:local 2])
                              (seq refs1) (conj [:fref 3])
-                             (seq refs2) (conj [:partial 2])
-                             (pos? d) (into [[:comp 1] [:juxtsum 1]])))]
+                             (and (seq refs2) (not= 1 (level gc :F))) (conj [:partial 2])
+                             (and (pos? d) (not= 1 (level gc :F))) (into [[:comp 1] [:juxtsum 1]])))]
     (case kind
       :lambda (let [p (fresh gc) self (when (chance rng 0.25) (fresh gc))]
                 {:op :lambda :p p :self self :body (gx (with-local (inner gc) :int p) :int d)})
@@ -495,13 +530,15 @@ object number string run main tag api api-value" #"\s+"))))
 
 (defn binding-type [gc]
   (let [rng (rnd gc) recs (rec-types gc)]
-    (weighted rng (cond-> [[:int 5] [:vec 3] [:map 2] [:str 2] [:kw 1]]
+    (weighted rng (cond-> [[:int 5] [:vec 3] [:map 2]]
+                    (not (numeric? gc)) (conj [:str 2])
+                    true (conj [:kw 1])
                     (seq recs) (conj [[:rec (pick rng recs)] 2])
-                    (iter? gc) (conj [:fn1 2])))))
+                    (and (iter? gc) (not (direct? gc))) (conj [:fn1 2])))))
 
 (defn gtest [gc d]
   (let [rng (rnd gc) e (max 0 (dec d)) I #(gx gc :int e) S #(gx gc :str e)]
-    (case (rint rng (if (pos? d) 15 6))
+    (case (rint rng (cond (not (pos? d)) 6 (numeric? gc) 8 :else 15))
       0 {:t :odd :x (I)} 1 {:t :even :x (I)} 2 {:t :lt :a (I) :b (I)} 3 {:t :eq :a (I) :b (lit gc)}
       4 {:t :zmod :x (I) :k (between rng 2 7)} 5 {:t :pos :x (I)}
       6 {:t :empty :v (gx gc :vec e)} 7 {:t :has :m (gx gc :map e) :k (a-key gc)}
@@ -532,7 +569,8 @@ object number string run main tag api api-value" #"\s+"))))
       :add {:op :add :xs (ints (between rng 2 4))}
       :sub {:op :sub :a (I) :b (I)}
       :mul {:op :mul :a (I) :b (I)}
-      :count {:op :count :x (gx gc (weighted rng (cond-> [[:vec 3] [:map 2] [:str 2]]
+      :count {:op :count :x (gx gc (weighted rng (cond-> [[:vec 3] [:map 2]]
+                                                   (not (numeric? gc)) (conj [:str 2])
                                                    (seq (rec-types gc)) (conj [[:rec (pick rng (rec-types gc))] 1])))
                                  (k))}
       :sum {:op :sum :v (V)}
@@ -553,7 +591,7 @@ object number string run main tag api api-value" #"\s+"))))
       :if {:op :if :test (T) :then (I) :else (I)}
       :cond {:op :cond :clauses (vec (repeatedly (between rng 2 3) #(vector (T) (I)))) :else (I)}
       :case (let [n (between rng 2 4)] {:op :case :x (I) :k (+ n (rint rng 2)) :branches (ints n) :else (I)})
-      :case-lit (let [kind (pick rng [:kw :str]) n (between rng 2 4)
+      :case-lit (let [kind (if (numeric? gc) :kw (pick rng [:kw :str])) n (between rng 2 4)
                       lits (if (= kind :kw) (keys-of n) (vec (distinct (repeatedly n #(raw-word rng)))))]
                   {:op :case-lit :kind kind :lits lits :i (I)
                    :branches (ints (if (chance rng 0.5) (count lits) (dec (count lits)))) :else (I)})
@@ -578,7 +616,8 @@ object number string run main tag api api-value" #"\s+"))))
       :letfn (let [[f g np vp] (names 4) bg (with-local in :int vp)]
                {:op :letfn :f f :g g :np np :vp vp :n (I) :init (I) :b1 (gx bg :int (k)) :b2 (gx bg :int (k))})
       :reduce (let [[acc x tmp] (names 3)]
-                {:op :reduce :v (V) :init (I) :acc acc :x x :tmp tmp :style (rint rng 4)
+                {:op :reduce :v (V) :init (I) :acc acc :x x :tmp tmp
+                 :style (if (= 0 (level gc :C)) (pick rng [0 3]) (rint rng 4))
                  :body (gx (-> in (with-local :int acc) (with-local :int x)) :int (k))})
       :reduce-early (let [[acc x] (names 2)]
                       {:op :reduce-early :v (V) :init (I) :limit (between rng 100 900000) :acc acc :x x
@@ -617,7 +656,8 @@ object number string run main tag api api-value" #"\s+"))))
               :a (I) :b (I) :v (V) :proj (pick rng [:count :total :step :missing]) :mk (a-key gc) :d (n997)})
       :rinvoke (let [R (pick rng (invocable gc))] {:op :rinvoke :r (gx gc [:rec R] (k)) :x (I)})
       :index-of {:op :index-of :s (S) :sub (pick rng (concat vowels ["k" "r" "n" "la" "or"])) :d (n997)}
-      :compare (let [kind (pick rng [:str :kw :int])] {:op :compare :a (gx gc kind (k)) :b (gx gc kind (k))})
+      :compare (let [kind (pick rng (if (numeric? gc) [:kw :int] [:str :kw :int]))]
+                 {:op :compare :a (gx gc kind (k)) :b (gx gc kind (k))})
       :blend {:op :blend :mac (mac gc :blend) :a (I) :b (I) :k (between rng 2 97)}
       :twice {:op :twice :mac (mac gc :twice) :e (I)}
       :chain {:op :chain :mac (mac gc :chain) :x (I) :steps (ints (between rng 1 3))}
@@ -717,7 +757,8 @@ object number string run main tag api api-value" #"\s+"))))
                            leaves (mapv (fn [lk] [lk (I)]) lks)]
                        {:op :assoc-in-trie :p1 p1 :p2 p2 :leaves leaves :read-k (pick rng lks)})
       :hiccup (let [max-d (max 2 (get-in gc [:profile :data :hiccup-depth] 3))]
-                {:op :hiccup :tree (gen-hiccup-tree gc (between rng 2 max-d))})
+                (cond-> {:op :hiccup :tree (gen-hiccup-tree gc (between rng 2 max-d))}
+                  (numeric? gc) (assoc :numeric? true)))
       :const-lookup (let [{:keys [ref ks nested?]} (pick rng (:const-tables gc))]
                       {:op :const-lookup :tbl ref :nested? nested?
                        :ks (sample rng (min (count ks) (between rng 3 6)) ks)
@@ -729,7 +770,7 @@ object number string run main tag api api-value" #"\s+"))))
                         ar (pick rng arities)
                         cap-nm (fresh gc)
                         params (vec (repeatedly ar #(fresh gc)))
-                        delay? (chance rng (get-in gc [:profile :proto :reify-delay-p] 0.25))]
+                        delay? (and (not= 0 (level gc :C)) (chance rng (get-in gc [:profile :proto :reify-delay-p] 0.25)))]
                     {:op :reify-call :p P :m name :cap-nm cap-nm :cap-e (I)
                      :params params :args (ints ar) :delay? delay?
                      :body (gx (-> (inner gc) (with-local :int cap-nm)
@@ -807,13 +848,15 @@ object number string run main tag api api-value" #"\s+"))))
 
 (defn rf [rc n]
   (let [r #(rf rc %) t #(rt rc %) s #(rint (:rng rc) %) y symbol
-        add (C rc "add")]
+        add (C rc "add")
+        T (level rc :T)
+        seq-only? (#{1 2} T)]
     (case (:op n)
       :lit (:v n)
       :local (y (:name n))
       :dyn (gref rc (:var n))
       :add (let [xs (mapv r (:xs n))]
-             (case (s 3)
+             (case (if (direct? rc) 0 (s 3))
                0 (norm-of rc (apply list '+ xs))
                1 (if (= 2 (count xs)) (apply list add xs) (L 'reduce add xs))
                2 (L '-> (first xs) (apply list '+ (rest xs)) (C rc "norm"))))
@@ -826,13 +869,13 @@ object number string run main tag api api-value" #"\s+"))))
       :nth (L (pick (:rng rc) '[nth get]) (r (:v n)) (L 'mod (r (:i n)) 6) (:d n))
       :last (L 'or (L (pick (:rng rc) '[peek last]) (r (:v n))) (:d n))
       :get (let [m (r (:m n)) kk (keyword (:k n))]
-             (if-let [p (:profile rc)]
-               (if (chance (:rng rc) (get-in p [:behavior :kw-as-fn-p]))
-                 (L kk m (:d n))
-                 (if (zero? (s 2)) (L 'get m kk (:d n)) (L m kk (:d n))))
-               (case (s 3) 0 (L 'get m kk (:d n)) 1 (L kk m (:d n)) 2 (L m kk (:d n)))))
+             (cond
+               (direct? rc) (L 'get m kk (:d n))
+               (chance (:rng rc) (get-in rc [:profile :behavior :kw-as-fn-p] 0.5)) (L kk m (:d n))
+               (zero? (s 2)) (L 'get m kk (:d n))
+               :else (L m kk (:d n))))
       :field (let [x (r (:x n))]
-               (if (zero? (s 2)) (L (keyword (:f n)) x) (L 'get x (keyword (:f n)))))
+               (if (or (direct? rc) (pos? (s 2))) (L 'get x (keyword (:f n))) (L (keyword (:f n)) x)))
       :api-call (let [v 'api-value]
                   (L 'let (bvec [[v (L add (y (:input n)) (r (:x n)))]])
                      (L add v (L (symbol "api" (str (features/call-name (:method n)))) v (:salt n)))))
@@ -910,7 +953,7 @@ object number string run main tag api api-value" #"\s+"))))
                             [res (L 'try
                                     (L 'if (t (:test n)) (L 'throw (L 'ex-info (:msg n) (mapf [[ek (r (:v n))]]))) (r (:then n)))
                                     (L 'catch 'Exception e
-                                       (L 'let (bvec [[nm (L ek (L 'ex-data e))]])
+                                       (L 'let (bvec [[nm (if (direct? rc) (L 'get (L 'ex-data e) ek) (L ek (L 'ex-data e)))]])
                                           (if (:msglen n) (L add cb (L 'count (L 'ex-message e))) cb)))
                                     (L 'finally (L 'vswap! hits 'inc)))]])
                 (L add res (at hits))))
@@ -966,12 +1009,15 @@ object number string run main tag api api-value" #"\s+"))))
               (L 'let (bvec [[pat (r (:m n))]]) (if as (norm-of rc (L '+ body (L 'count (y as)))) body)))
       ;; vectors
       :vlit (mapv r (:xs n))
-      :vrange (if (zero? (s 2)) (L 'vec (L 'range (:n n))) (L 'into [] (L 'range (:n n))))
+      :vrange (cond (= T 0) (vec (range (:n n)))
+                    (zero? (s 2)) (L 'vec (L 'range (:n n)))
+                    :else (L 'into [] (L 'range (:n n))))
       :vmap (let [f (r (:f n)) v (r (:v n))]
-              (case (s 3) 0 (L 'mapv f v) 1 (L 'vec (L 'map f v)) 2 (L 'into [] (L 'map f) v)))
+              (case (cond (= T 0) 0 seq-only? (s 2) :else (s 3))
+                0 (L 'mapv f v) 1 (L 'vec (L 'map f v)) 2 (L 'into [] (L 'map f) v)))
       :vfor (L 'vec (L 'for (bvec [[(y (:x n)) (r (:v n))]]) (r (:body n))))
       :vfilter (let [p (:p n) v (r (:v n)) c (t (:test n))]
-                 (case (s 4)
+                 (case (cond (= T 0) 0 seq-only? (s 2) :else (s 4))
                    0 (L 'filterv (lam rc [p] c nil) v)
                    1 (L 'vec (L 'filter (lam rc [p] c nil) v))
                    2 (L 'into [] (L 'filter (lam rc [p] c nil)) v)
@@ -980,8 +1026,8 @@ object number string run main tag api api-value" #"\s+"))))
       :vassoc (let [tmp (y (:tmp n))]
                 (L 'let (bvec [[tmp (r (:v n))]])
                    (L 'if (L 'seq tmp) (L 'assoc tmp (L 'mod (r (:i n)) (L 'count tmp)) (r (:x n))) [(r (:x n))])))
-      :vtake (if (zero? (s 2)) (L 'vec (L 'take (:n n) (r (:v n)))) (L 'into [] (L 'take (:n n)) (r (:v n))))
-      :vdrop (if (zero? (s 2)) (L 'vec (L 'drop (:n n) (r (:v n)))) (L 'into [] (L 'drop (:n n)) (r (:v n))))
+      :vtake (if (or seq-only? (zero? (s 2))) (L 'vec (L 'take (:n n) (r (:v n)))) (L 'into [] (L 'take (:n n)) (r (:v n))))
+      :vdrop (if (or seq-only? (zero? (s 2))) (L 'vec (L 'drop (:n n) (r (:v n)))) (L 'into [] (L 'drop (:n n)) (r (:v n))))
       :vsort (let [v (r (:v n))]
                (case (:kind n)
                  :asc (if (zero? (s 2)) (L 'vec (L 'sort v)) (L 'vec (L 'sort '< v)))
@@ -993,7 +1039,7 @@ object number string run main tag api api-value" #"\s+"))))
       :vreductions (L 'vec (L 'reductions (r (:f n)) (r (:init n)) (r (:v n))))
       :viterate (L 'vec (L 'take (:n n) (L 'iterate (r (:f n)) (r (:x n)))))
       :vunfold (L 'vec (L 'take (:n n) (L (C rc "unfold") (r (:f n)) (r (:x n)))))
-      :vdistinct (if (zero? (s 2)) (L 'vec (L 'distinct (r (:v n)))) (L 'into [] (L 'distinct) (r (:v n))))
+      :vdistinct (if (or seq-only? (zero? (s 2))) (L 'vec (L 'distinct (r (:v n)))) (L 'into [] (L 'distinct) (r (:v n))))
       :vinterleave (L 'vec (L 'take 32 (L 'interleave (r (:v n)) (r (:w n)))))
       :vpartition (let [part (y (:part n))]
                     (L 'mapv (L 'fn [part] (L 'reduce add 0 part)) (L 'partition-all (:n n) (r (:v n)))))
@@ -1025,7 +1071,7 @@ object number string run main tag api api-value" #"\s+"))))
       ;; strings and keywords
       :slit (:s n)
       :sstr (apply list 'str (map r (:parts n)))
-      :sjoin (if (zero? (s 2)) (L 'str/join (:sep n) (mapv r (:parts n)))
+      :sjoin (if (or (= T 0) (direct? rc) (zero? (s 2))) (L 'str/join (:sep n) (mapv r (:parts n)))
                  (L 'apply 'str (L 'interpose (:sep n) (mapv r (:parts n)))))
       :sfn (L ({:upper 'str/upper-case :lower 'str/lower-case :cap 'str/capitalize :rev 'str/reverse :trim 'str/trim} (:f n))
               (r (:s n)))
@@ -1139,7 +1185,10 @@ object number string run main tag api api-value" #"\s+"))))
                  :macro :compile-time
                  :orphan :never-loaded)]
     (swap! (:markers S) conj {:marker m :category category :expect expect :namespace (:ns b)})
-    m))
+    (if (numeric? S) (keyword m) m)))
+
+(defn marker-form [ctx & args]
+  (apply list (if (numeric? ctx) 'vector 'str) args))
 
 (defn gc-for [S b mode & {:keys [scope calls max-loops budget call-budget]}]
   (let [rng (:rng S)
@@ -1165,14 +1214,16 @@ object number string run main tag api api-value" #"\s+"))))
         wrap-p (get-in (:profile S) [:macro :def-wrap-p] 0.4)
         methods (vec (for [_ (range (if waste? 1 (between rng 1 3)))]
                        {:name (fresh! rng (:names b) :var)
-                        :arities (if waste? [(rint rng 2)] (vec (sort (sample rng (between rng 1 2) [0 1 2]))))}))]
+                        :arities (cond waste? [(rint rng 2)]
+                                       (direct? S) [(rint rng 3)]
+                                       :else (vec (sort (sample rng (between rng 1 2) [0 1 2]))))}))]
     (swap! (:W S) assoc-in [:protocols ref] {:methods methods})
     (emit! b (if (and (not waste?) (:macs b) (chance rng wrap-p))
                (apply list (gref (:rc b) (get-in b [:macs :defproto])) (symbol P) (sigs-of rng b methods))
                (apply list 'defprotocol (symbol P) (sigs-of rng b methods))))
     ref))
 
-(defn impl-methods! [S b P target this-scope extra-scope]
+(defn impl-methods! [S b P this-scope extra-scope]
   (let [rng (:rng S) W @(:W S)]
     (into {} (for [{:keys [name arities]} (get-in W [:protocols P :methods])]
                [name (into (sorted-map)
@@ -1198,7 +1249,7 @@ object number string run main tag api api-value" #"\s+"))))
         R (fresh! rng names :type) ref [(:ns b) R]
         fields (vec (repeatedly (between rng 1 4) #(fresh! rng names :var)))
         _ (swap! (:W S) assoc-in [:records ref] {:fields fields})
-        impls (vec (for [P protos] [P (impl-methods! S b P ref nil {:int fields})]))
+        impls (vec (for [P protos] [P (impl-methods! S b P nil {:int fields})]))
         invoke (when (chance rng 0.4)
                  (let [p (fresh! rng names :var)]
                    {:p p :body (int-body S b :impl (between rng 1 3) :scope {:int (conj fields p)} :budget (between rng 4 12))}))
@@ -1214,7 +1265,7 @@ object number string run main tag api api-value" #"\s+"))))
                 (when wm
                   [(gref rc waste-proto)
                    (L (symbol (:name wm)) (vec (cons '_ (repeatedly (first (:arities wm)) #(symbol (fresh! rng names :var)))))
-                      (L 'str (marker! S b :pimpl :protocol-impl) (symbol (first fields))))]))]
+                      (marker-form S (marker! S b :pimpl :protocol-impl) (symbol (first fields))))]))]
       (emit! b (apply list (if (and (:macs b) (chance rng wrap-p)) (gref rc (get-in b [:macs :defshape])) 'defrecord)
                       (symbol R) (mapv symbol fields) body)))
     ref))
@@ -1270,9 +1321,10 @@ object number string run main tag api api-value" #"\s+"))))
           rc (rc-of S b)]
       (swap! (:W S) assoc-in [:methods ref] methods)
       (let [wrap-p (get-in (:profile S) [:macro :def-wrap-p] 0.4)]
-        (emit! b (if (and (:macs b) (chance rng wrap-p))
-                   (L (gref rc (get-in b [:macs :defdispatch])) (symbol mm))
-                   (L 'defmulti (symbol mm) (L 'fn [(symbol dispatch) '_ '_] (symbol dispatch))))))
+        (emit! b (cond
+                   (direct? S) (L 'defmulti (symbol mm) (C rc "dispatch-key"))
+                   (and (:macs b) (chance rng wrap-p)) (L (gref rc (get-in b [:macs :defdispatch])) (symbol mm))
+                   :else (L 'defmulti (symbol mm) (L 'fn [(symbol dispatch) '_ '_] (symbol dispatch))))))
       (doseq [[c p] (sort parents)] (emit! b (L 'derive (tagf rc c) (tagf rc p))))
       (doseq [tag with-methods :let [m (methods tag)]]
         (emit! b (defmethod-form rc ref tag (:a m) (:b m) (:body m)))
@@ -1293,7 +1345,7 @@ object number string run main tag api api-value" #"\s+"))))
           (when (seq free)
             (let [targets (sample rng (between rng 1 (min 2 (count free))) free)
                   impls (vec (for [tg targets]
-                               [tg (impl-methods! S b P tg (case tg :number :int :string :str nil) {})]))]
+                               [tg (impl-methods! S b P (case tg :number :int :string :str nil) {})]))]
               (swap! (:W S) (fn [W] (reduce (fn [W [tg ms]] (assoc-in W [:impls [P tg]] {:inline false :methods ms})) W impls)))
               (let [rc (rc-of S b)
                     style (if (and (= 1 (count impls)) (chance rng 0.5)) :extend-type-builtin :extend-protocol)
@@ -1307,7 +1359,7 @@ object number string run main tag api api-value" #"\s+"))))
         (let [W @(:W S)
               free (filterv #(not (contains? (:impls W) [% R])) (concat own-protos (mapcat :protos dep-infos)))]
           (when (seq free)
-            (let [P (pick rng free) ms (impl-methods! S b P R [:rec R] {})]
+            (let [P (pick rng free) ms (impl-methods! S b P [:rec R] {})]
               (swap! (:W S) assoc-in [:impls [P R]] {:inline false :methods ms})
               (let [rc (rc-of S b)]
                 (emit! b (protocol-form rc P :extend-type-record [R] {R ms}))
@@ -1368,8 +1420,8 @@ object number string run main tag api api-value" #"\s+"))))
 (defn api! [S b helpers]
   (let [rng (:rng S) names (:names b) fresh #(fresh! rng names :var)
         p (:profile S)
-        multi-w (get-in p [:proto :multi-arity-w] 3)
-        var-w (get-in p [:proto :variadic-w] 1)
+        multi-w (if (direct? S) 0 (get-in p [:proto :multi-arity-w] 3))
+        var-w (if (direct? S) 0 (get-in p [:proto :variadic-w] 1))
         calc-w (long (Math/round (* 6.0 (get-in p [:macro :def-wrap-p] 0.3))))]
     (vec
      (for [_ (range (between rng 2 4))]
@@ -1389,7 +1441,7 @@ object number string run main tag api api-value" #"\s+"))))
              macro (when (= shape :calc) (get-in b [:macs :defcalc]))
              waste-arity (when (and (= shape :multi) (chance rng 0.5))
                            (let [ps (repeatedly (+ 2 (count (:params (peek arities)))) #(symbol (fresh)))]
-                             [(vec ps) (apply list 'str (marker! S b :arity :arity) ps)]))]
+                             [(vec ps) (apply marker-form S (marker! S b :arity :arity) ps)]))]
          (swap! (:W S) assoc-in [:fns ref] (cond-> {:arities arities} macro (assoc :macro macro)))
          (emit! b (fn-form (rc-of S b) nm arities :macro macro :waste-arity waste-arity))
          ref)))))
@@ -1424,12 +1476,20 @@ object number string run main tag api api-value" #"\s+"))))
 (defn worker-api-methods [S]
   (let [jolt-cfg (get-in (:profile S) [:jolt])]
     (if (and jolt-cfg (:enabled? jolt-cfg))
-      (let [pool (features/pool-for-level (:level jolt-cfg))
+      (let [pool (features/pool-for-level (:level jolt-cfg) (get-in S [:profile :segments]))
             [lo hi] (:methods-per-worker jolt-cfg)
             api-rng (:api-rng S)
             n (min (count pool) (between api-rng lo hi))]
         (vec (take n (shuffled api-rng pool))))
       [])))
+
+(defn- direct-fold [norm x kernels]
+  ;; Preserve the rolling hash, with each static function applied exactly once.
+  (let [v 'value]
+    (L 'let (bvec (cons [v x] (for [f kernels] [v (L norm (L '+ (L '* 31 v) (L f v)))]))) v)))
+
+(defn- pipeline-call [S x runners]
+  (if (direct? S) (apply list '-> x runners) (L 'c/pipeline x runners)))
 
 (defn worker! [S idx dep-ids macro-ns target & {:keys [macro-hub facade?]}]
   (let [rng (:rng S) api-rng (:api-rng S) W (:W S) p (:profile S)
@@ -1464,15 +1524,17 @@ object number string run main tag api api-value" #"\s+"))))
         multi-on? (get-in p [:multi :enabled?])
         hub-multi-ref (when (get-in p [:multi :hub-multi?]) [common-ns "dispatch-visit"])]
     (emit! b (L 'ns (y nsname)
-                (apply list :require '[clojure.string :as str] '[clojure.set :as set]
-                       (concat (when (seq methods) [['workload.api :as 'api]])
+                (apply list :require
+                       (concat (when-not (numeric? S) ['[clojure.string :as str]])
+                               ['[clojure.set :as set]]
+                               (when (seq methods) [['workload.api :as 'api]])
                                (map (fn [ns] [(y ns) :as (y (alias-of ns))])
                                     (concat [common-ns] macro-nss (map :ns dep-infos)))))))
     (reset! (:vis b) {:protos (vec (mapcat :protos dep-infos)) :records (vec (mapcat :records dep-infos))
                       :types (vec (mapcat :types dep-infos))
                       :multis (vec (concat (when hub-multi-ref [hub-multi-ref]) (mapcat :multis dep-infos)))
                       :dyns (vec (concat [[common-ns "*knob*"]] (mapcat :dyns dep-infos)))})
-    (let [state-reg (when (get-in p [:reload :stateful?])
+    (let [state-reg (when (and (not= 0 (level S :C)) (get-in p [:reload :stateful?]))
                       (let [rnm (fresh! rng (:names b) :var)]
                         (emit! b (L 'defonce (y rnm) (L 'atom 0)))
                         rnm))
@@ -1542,10 +1604,10 @@ object number string run main tag api api-value" #"\s+"))))
                     ps (repeatedly (first (:arities wm)) #(y (fresh! rng (:names b) :var)))
                     this (y (fresh! rng (:names b) :var))]
                 (emit! b (L 'extend-protocol (y (second waste-proto)) (extension-class :string)
-                            (L (y (:name wm)) (vec (cons this ps)) (L 'str (marker! S b :ext :extension) this))))))
+                            (L (y (:name wm)) (vec (cons this ps)) (marker-form S (marker! S b :ext :extension) this))))))
           helpers (helpers! S b)
           api (api! S b helpers)
-          arity-fams (if (and (get-in p [:macro :heavy-macros?]) (get-in b [:macs :def-arity-family]))
+          arity-fams (if (and (not (direct? S)) (get-in p [:macro :heavy-macros?]) (get-in b [:macs :def-arity-family]))
                        (let [af-mac (get-in b [:macs :def-arity-family])
                              msalt (get-in @W [:macros af-mac :salt])]
                          (vec (for [_ (range (between rng 1 2))]
@@ -1583,17 +1645,21 @@ object number string run main tag api api-value" #"\s+"))))
                                              :alias (:alias (:rc b)) :form-str (peek @(:forms b))})
                         (when (= 2 (mod (count ks) 3)) (waste-kernel! S b calls))
                         (recur (conj ks ref)))))
-          _ (let [x (y (fresh! rng (:names b) :var))]
-              (emit! b (L 'defn 'run [x] (L (C (:rc b) "fold") x (mapv (comp y second) kernels)))))
+          _ (let [x (y (fresh! rng (:names b) :var))
+                  fns (mapv (comp y second) kernels)]
+              (emit! b (L 'defn 'run [x]
+                          (if (direct? S)
+                            (direct-fold (C (:rc b) "norm") x fns)
+                            (L (C (:rc b) "fold") x fns)))))
           ;; Unused code retained in namespace for realistic load/compile cost.
           tbl (fresh! rng (:names b) :var)
           _ (emit! b (L 'def (y tbl) (mapf [[:marker (marker! S b :table :helper)] [:rows [[1 2 3] [4 5 (rint rng 997)]]]])))
           _ (let [x (y (fresh! rng (:names b) :var))]
-              (emit! b (L 'defn (y (fresh! rng (:names b) :var)) [x] (L 'str (marker! S b :helper :helper) (L :rows (y tbl)) x))))
+              (emit! b (L 'defn (y (fresh! rng (:names b) :var)) [x] (marker-form S (marker! S b :helper :helper) (if (direct? S) (L 'get (y tbl) :rows) (L :rows (y tbl))) x))))
           _ (when proto-on?
               (let [R (fresh! rng (:names b) :type) f (y (fresh! rng (:names b) :var)) z (y (fresh! rng (:names b) :var))]
                 (emit! b (L 'defrecord (y R) [f] (C (:rc b) "CallableRecord")
-                            (L 'call-record ['_ z] (L 'str (marker! S b :record :record) f z))))))
+                            (L 'call-record ['_ z] (marker-form S (marker! S b :record :record) f z))))))
           wo (let [nm (fresh! rng (:names b) :var) x (fresh! rng (:names b) :var)
                    body (int-body S b :kernel (between rng 2 4) :scope {:int [x]} :calls calls :budget (between rng 10 25))]
                (swap! (:waste-trees S) conj body)
@@ -1603,14 +1669,14 @@ object number string run main tag api api-value" #"\s+"))))
                       [fref ar] (let [f (pick rng api)] [f (first (fn-arities @W f))])
                       dep-chain (some->> (seq (keep :chain dep-infos)) (pick rng))]
                   (emit! b (L 'defn (y nm) [x]
-                              (apply list 'str (marker! S b :chain :chain) (L (y wo) x)
+                              (apply marker-form S (marker! S b :chain :chain) (L (y wo) x)
                                      (concat (when dep-chain [(L (gref (:rc b) dep-chain) x)])
                                              [(apply list (gref (:rc b) fref) (repeat (:n ar) x))]))))
                   [nsname nm])
           _ (when multi-on?
               (when-let [mm (some->> (seq (concat (when multi [multi]) (mapcat :multis dep-infos))) (pick rng))]
                 (let [tag (str nsname "/" (fresh! rng (:names b) :var)) a (y (fresh! rng (:names b) :var))]
-                  (emit! b (L 'defmethod (gref (:rc b) mm) (tagf (:rc b) tag) ['_ a '_] (L 'str (marker! S b :method :defmethod) a))))))]
+                  (emit! b (L 'defmethod (gref (:rc b) mm) (tagf (:rc b) tag) ['_ a '_] (marker-form S (marker! S b :method :defmethod) a))))))]
       (swap! W update :workers conj (cond-> {:ns nsname :kernels kernels}
                                       (seq methods) (assoc :api-methods methods)))
       (swap! (:infos S) conj {:ns nsname :protos own-protos :records records :types types
@@ -1707,15 +1773,30 @@ object number string run main tag api api-value" #"\s+"))))
     (emit! b '(ns workload.common))
     (emit! b (L 'def 'modulus modulus))
     (emit! b '(defn norm [x] (mod x modulus)))
-    (emit! b '(defn add ([a] a) ([a b] (norm (+ a b)))))
-    (emit! b '(defn clip [s n] (subs s 0 (min n (count s)))))
-    (emit! b '(defn unfold [f x] (lazy-seq (cons x (unfold f (f x))))))
-    (emit! b '(defn pipeline [x fs] (reduce (fn [v f] (f v)) x fs)))
-    (emit! b '(defn fold [x fs] (reduce (fn [v f] (norm (+ (* 31 v) (f v)))) x fs)))
+    (emit! b (if (direct? S) '(defn add [a b] (norm (+ a b))) '(defn add ([a] a) ([a b] (norm (+ a b))))))
+    (when-not (numeric? S)
+      (emit! b '(defn clip [s n] (subs s 0 (min n (count s))))))
+    (when-not (direct? S)
+      (when-not (#{0 1} (level S :T))
+        (emit! b '(defn unfold [f x] (lazy-seq (cons x (unfold f (f x)))))))
+      (emit! b '(defn pipeline [x fs] (reduce (fn [v f] (f v)) x fs)))
+      (emit! b '(defn fold [x fs] (reduce (fn [v f] (norm (+ (* 31 v) (f v)))) x fs))))
     (emit! b (L 'def (raw "^:dynamic") '*knob* 7))
-    (emit! b '(defprotocol CallableRecord (call-record [this x])))
-    (emit! b '(defprotocol Accumulator (advance [this x]) (acc-count [this]) (read-acc [this k nf])))
-    (emit! b '(defn tree-digest [x]
+    (when (or (empty? (:extensions p)) (get-in p [:proto :enabled?]))
+      (emit! b '(defprotocol CallableRecord (call-record [this x])))
+      (emit! b '(defprotocol Accumulator (advance [this x]) (acc-count [this]) (read-acc [this k nf]))))
+    (when (and (direct? S) (get-in p [:multi :enabled?]))
+      (emit! b '(defn dispatch-key [tag _ _] tag)))
+    (when-not (direct? S)
+      (emit! b (if (numeric? S)
+                 '(defn tree-digest [x]
+                    (cond
+                      (number? x) (norm x)
+                      (vector? x) (reduce (fn [h v] (norm (+ (* 31 h) (tree-digest v)))) (count x) x)
+                      (map? x) (reduce (fn [h [_ v]] (norm (+ (* 31 h) 1 (tree-digest v))))
+                                       (count x) (sort-by key x))
+                      :else 1))
+                 '(defn tree-digest [x]
                 (cond
                   (number? x) (norm x)
                   (keyword? x) (norm (count (name x)))
@@ -1723,7 +1804,7 @@ object number string run main tag api api-value" #"\s+"))))
                   (vector? x) (reduce (fn [h v] (norm (+ (* 31 h) (tree-digest v)))) (count x) x)
                   (map? x) (reduce (fn [h [k v]] (norm (+ (* 31 h) (tree-digest k) (tree-digest v))))
                                    (count x) (sort-by (comp name key) x))
-                  :else 1)))
+                  :else 1)))))
     (when (get-in p [:multi :hub-multi?])
       (let [ref [common-ns "dispatch-visit"]]
         (swap! (:W S) #(-> %
@@ -1731,11 +1812,13 @@ object number string run main tag api api-value" #"\s+"))))
                            (assoc-in [:methods ref "default"]
                                      {:a "a" :b "b"
                                       :body {:op :add :xs [{:op :local :name "a"} {:op :local :name "b"} {:op :lit :v 17}]}})))
-        (emit! b '(defmulti dispatch-visit (fn [tag _ _] tag)))
+        (emit! b (if (direct? S)
+                   '(defmulti dispatch-visit dispatch-key)
+                   '(defmulti dispatch-visit (fn [tag _ _] tag))))
         (emit! b '(defmethod dispatch-visit :default [_ a b] (norm (+ a b 17))))))
     (dotimes [_ 2]
       (let [nm (symbol (fresh! rng (:names b) :var))]
-        (emit! b (L 'defn nm '[x] (L 'str (marker! S b :common :common) (L 'norm 'x))))))
+        (emit! b (L 'defn nm '[x] (marker-form S (marker! S b :common :common) (L 'norm 'x))))))
     (file-entry-of b :support)))
 
 (defn side-ns! [S role]
@@ -1751,16 +1834,19 @@ object number string run main tag api api-value" #"\s+"))))
     (emit! b (L 'def tbl (mapf [[:marker (marker! S b :table cat)] [:values (vec (repeatedly 5 #(rint rng 997)))]])))
     (when proto-on?
       (emit! b (L 'defprotocol P (L m '[this])))
-      (emit! b (L 'defrecord R [fld] P (L m '[_] (L 'str (marker! S b :record cat) fld)))))
-    (emit! b (L 'defn f1 [x] (L 'reduce (symbol c "add") x (L :values tbl))))
+      (emit! b (L 'defrecord R [fld] P (L m '[_] (marker-form S (marker! S b :record cat) fld)))))
+    (emit! b (L 'defn f1 [x] (if (direct? S) (L 'get-in tbl [:values 0])
+                                (L 'reduce (symbol c "add") x (L :values tbl)))))
     (emit! b (if proto-on?
-               (L 'defn f2 [x] (L 'str (marker! S b :helper cat) (L f1 x) (L m (L (symbol (str "->" R)) x))))
-               (L 'defn f2 [x] (L 'str (marker! S b :helper cat) (L f1 x)))))
+               (L 'defn f2 [x] (marker-form S (marker! S b :helper cat) (L f1 x) (L m (L (symbol (str "->" R)) x))))
+               (L 'defn f2 [x] (marker-form S (marker! S b :helper cat) (L f1 x)))))
     (file-entry-of b role)))
 
-(defn boot-file []
+(defn boot-file [S]
   {:path "src/workload/boot.clj" :role :support :ns "workload.boot"
-   :source "(ns workload.boot)\n\n(defonce boot-count (atom 0))\n(swap! boot-count inc)\n"})
+   :source (if (= 0 (level S :C))
+             "(ns workload.boot)\n\n(defonce boot-count 0)\n(def boot-count (inc boot-count))\n"
+             "(ns workload.boot)\n\n(defonce boot-count (atom 0))\n(swap! boot-count inc)\n")})
 
 (defn api-file [methods segments]
   (let [[header & body] (features/api-forms methods segments)]
@@ -1772,7 +1858,84 @@ object number string run main tag api api-value" #"\s+"))))
                                     (map text body)))
                   "\n")}))
 
-(defn render-pipelines-source [{:keys [seq-cfg xf-cfg agg-cfg mut-cfg]}]
+;; The four pipeline answers stay identical to the oracle's sequence model.
+;; For T0/T1 or F0 use direct loops throughout. T2 keeps the full lazy first
+;; stage but does not use transducers in the other three stages.
+(defn- indexed-pipelines [{:keys [seq-cfg xf-cfg agg-cfg mut-cfg mode]}]
+  (let [constants (into {} (for [[prefix config] [["s" seq-cfg] ["x" xf-cfg] ["a" agg-cfg] ["m" mut-cfg]]
+                                 [k v] config :when (number? v)]
+                             [(symbol (str prefix "-" (name k))) v]))
+        render #(text (form-walk (fn [x] (get constants x x)) %))
+        stages
+        '[(defn seq-pipeline [seed-x]
+            (let [xs (loop [i 0 out []]
+                       (if (= i s-n) out
+                           (let [v (c/norm (+ (* i s-a) seed-x))]
+                             (recur (inc i) (if (zero? (mod v s-m1)) out
+                                                (conj out v (c/add v s-k1)))))))
+                  end (min (count xs) (+ s-d1 s-t1))]
+              (loop [i s-d1 total 0]
+                (if (< i end) (recur (inc i) (c/add total (nth xs i))) total))))
+          (defn xf-pipeline [seed-x]
+            (let [xs (loop [i 0 out []]
+                       (if (= i x-n) out
+                           (let [v (c/norm (+ (* i x-a) seed-x))]
+                             (if (or (zero? (mod v x-m1)) (zero? (mod v x-m2)))
+                               (recur (inc i) out)
+                               (let [w (c/norm (+ (* v x-k1) x-k2))]
+                                 (recur (inc i) (conj out w (c/add w x-k3))))))))]
+              (loop [i 0 prev -1 remaining (* x-p1 x-t1) total 0]
+                (if (or (= i (count xs)) (zero? remaining)) total
+                    (let [v (nth xs i)]
+                      (if (= prev v)
+                        (recur (inc i) prev remaining total)
+                        (recur (inc i) v (dec remaining) (c/add total v))))))))
+          (defn- sum-vector [xs]
+            (loop [i 0 total 0]
+              (if (< i (count xs)) (recur (inc i) (c/add total (nth xs i))) total)))
+          (defn agg-pipeline [seed-x]
+            (let [nk (count agg-keys)
+                  freqs (loop [i 0 m {}]
+                          (if (= i a-n) m
+                              (let [v (c/norm (+ (* i a-a) seed-x))
+                                    k (nth agg-keys (mod v nk))]
+                                (recur (inc i) (if (zero? (mod v a-m1)) m
+                                                   (assoc m k (inc (get m k 0))))))))
+                  grouped (loop [i 0 m {}]
+                            (if (= i a-n) m
+                                (let [k (nth agg-keys (mod (+ i seed-x) nk))]
+                                  (recur (inc i) (assoc m k (conj (get m k []) i))))))]
+              (loop [i 0 total 0]
+                (if (= i nk) total
+                    (let [k (nth agg-keys i)
+                          w (get agg-weights k)
+                          vs (get grouped k)
+                          v (+ (get freqs k 0) (sum-vector vs) (count vs))]
+                      (recur (inc i) (c/add total (* w w v))))))))
+          (defn mut-chain [seed-x]
+            (let [nk (count mut-keys)
+                  v0 (loop [i 0 v []]
+                       (if (= i m-n) v (recur (inc i) (conj v (c/norm (+ (* i m-a) seed-x))))))
+                  v1 (loop [i 0 v v0]
+                       (if (= i m-updates) v
+                           (let [idx (mod (+ (* i m-k1) seed-x) m-n)]
+                             (recur (inc i) (assoc v idx (c/norm (+ (nth v idx) i m-k2)))))))
+                  m0 (loop [i 0 m {}]
+                       (if (= i m-updates) m
+                           (let [k (nth mut-keys (mod i nk))]
+                             (recur (inc i)
+                                    (-> m
+                                        (assoc k (c/add (get m k 0) (nth v1 (mod i m-n))))
+                                        (assoc-in [:buckets k :last] (nth v1 (mod (inc i) m-n))))))))]
+              (loop [i 0 total (sum-vector v1)]
+                (if (= i nk) total
+                    (let [k (nth mut-keys i)]
+                      (recur (inc i) (c/norm (+ total (get m0 k 0) (get-in m0 [:buckets k :last] 0)))))))))]]
+    (str (str/join "\n\n" (map render (if (= mode :chunked) (rest stages) stages)))
+         "\n\n" (text (L 'defn 'run '[x] (direct-fold 'c/norm 'x '[seq-pipeline xf-pipeline agg-pipeline mut-chain])))
+         "\n")))
+
+(defn render-pipelines-source [{:keys [seq-cfg xf-cfg agg-cfg mut-cfg mode] :as cfg}]
   (let [{sn :n sa :a sm1 :m1 sk1 :k1 sd1 :d1 st1 :t1 sp1 :p1} seq-cfg
         {xn :n xa :a xm1 :m1 xm2 :m2 xk1 :k1 xk2 :k2 xk3 :k3 xp1 :p1 xt1 :t1} xf-cfg
         {an :n aa :a am1 :m1 akeys :keys} agg-cfg
@@ -1784,70 +1947,73 @@ object number string run main tag api api-value" #"\s+"))))
      "(def ^:const agg-keys " (kw-vec akeys) ")\n\n"
      "(def ^:const agg-weights {" (str/join " " (map-indexed (fn [i k] (str ":" k " " (+ 3 (* 2 i)))) akeys)) "})\n\n"
      "(def ^:const mut-keys " (kw-vec mkeys) ")\n\n"
-     "(defn seq-pipeline [seed-x]\n"
-     "  (->> (range " sn ")\n"
-     "       (map (fn [i] (c/norm (+ (* i " sa ") seed-x))))\n"
-     "       (filter (fn [v] (not= (mod v " sm1 ") 0)))\n"
-     "       (mapcat (fn [v] [v (c/norm (+ v " sk1 "))]))\n"
-     "       (drop " sd1 ")\n"
-     "       (take " st1 ")\n"
-     "       (partition-all " sp1 ")\n"
-     "       (map (fn [chunk] (reduce c/add 0 chunk)))\n"
-     "       (reduce c/add 0)))\n\n"
-     "(defn xf-pipeline [seed-x]\n"
-     "  (transduce\n"
-     "   (comp (map (fn [i] (c/norm (+ (* i " xa ") seed-x))))\n"
-     "         (filter (fn [v] (not= (mod v " xm1 ") 0)))\n"
-     "         (keep (fn [v] (when (not= (mod v " xm2 ") 0) (c/norm (+ (* v " xk1 ") " xk2 ")))))\n"
-     "         (mapcat (fn [v] [v (c/norm (+ v " xk3 "))]))\n"
-     "         (dedupe)\n"
-     "         (partition-all " xp1 ")\n"
-     "         (map (fn [chunk] (reduce c/add 0 chunk)))\n"
-     "         (take " xt1 "))\n"
-     "   c/add\n"
-     "   0\n"
-     "   (range " xn ")))\n\n"
-     "(defn agg-pipeline [seed-x]\n"
-     "  (let [nk (count agg-keys)\n"
-     "        xs (into []\n"
-     "                 (comp (map (fn [i] (c/norm (+ (* i " aa ") seed-x))))\n"
-     "                       (filter (fn [v] (not= (mod v " am1 ") 0)))\n"
-     "                       (map (fn [v] (nth agg-keys (mod v nk)))))\n"
-     "                 (range " an "))\n"
-     "        freqs (frequencies xs)\n"
-     "        grouped (group-by (fn [i] (nth agg-keys (mod (+ i seed-x) nk)))\n"
-     "                          (range " an "))\n"
-     "        updated (reduce-kv\n"
-     "                 (fn [m k vs]\n"
-     "                   (let [w (get agg-weights k 1)]\n"
-     "                     (-> m\n"
-     "                         (assoc k (c/norm (* w (+ (get freqs k 0) (reduce c/add 0 vs)))))\n"
-     "                         (update k (fn [v] (c/norm (+ v (* w (count vs)))))))))\n"
-     "                 {}\n"
-     "                 grouped)]\n"
-     "    (reduce-kv (fn [acc k v] (c/add acc (c/norm (* (get agg-weights k 1) v)))) 0 updated)))\n\n"
-     "(defn mut-chain [seed-x]\n"
-     "  (let [nk (count mut-keys)\n"
-     "        v0 (into [] (map (fn [i] (c/norm (+ (* i " ma ") seed-x)))) (range " mn "))\n"
-     "        v1 (reduce (fn [v i]\n"
-     "                     (let [idx (mod (+ (* i " mk1 ") seed-x) " mn ")]\n"
-     "                       (assoc v idx (c/norm (+ (nth v idx) i " mk2 ")))))\n"
-     "                   v0\n"
-     "                   (range " mupd "))\n"
-     "        m0 (reduce (fn [m i]\n"
-     "                     (let [k (nth mut-keys (mod i nk))]\n"
-     "                       (-> m\n"
-     "                           (update k (fnil c/add 0) (nth v1 (mod i " mn ")))\n"
-     "                           (assoc-in [:buckets k :last] (nth v1 (mod (inc i) " mn "))))))\n"
-     "                   {}\n"
-     "                   (range " mupd "))]\n"
-     "    (c/add (reduce c/add 0 v1)\n"
-     "           (reduce (fn [acc k]\n"
-     "                     (c/add acc (c/add (get m0 k 0) (get-in m0 [:buckets k :last] 0))))\n"
-     "                   0\n"
-     "                   mut-keys))))\n\n"
-     "(defn run [x]\n"
-     "  (c/fold x [seq-pipeline xf-pipeline agg-pipeline mut-chain]))\n")))
+     (when-not (= mode :indexed)
+       (str "(defn seq-pipeline [seed-x]\n"
+            "  (->> (range " sn ")\n"
+            "       (map (fn [i] (c/norm (+ (* i " sa ") seed-x))))\n"
+            "       (filter (fn [v] (not= (mod v " sm1 ") 0)))\n"
+            "       (mapcat (fn [v] [v (c/norm (+ v " sk1 "))]))\n"
+            "       (drop " sd1 ")\n"
+            "       (take " st1 ")\n"
+            "       (partition-all " sp1 ")\n"
+            "       (map (fn [chunk] (reduce c/add 0 chunk)))\n"
+            "       (reduce c/add 0)))\n\n"))
+     (if mode
+       (indexed-pipelines cfg)
+       (str "(defn xf-pipeline [seed-x]\n"
+            "  (transduce\n"
+            "   (comp (map (fn [i] (c/norm (+ (* i " xa ") seed-x))))\n"
+            "         (filter (fn [v] (not= (mod v " xm1 ") 0)))\n"
+            "         (keep (fn [v] (when (not= (mod v " xm2 ") 0) (c/norm (+ (* v " xk1 ") " xk2 ")))))\n"
+            "         (mapcat (fn [v] [v (c/norm (+ v " xk3 "))]))\n"
+            "         (dedupe)\n"
+            "         (partition-all " xp1 ")\n"
+            "         (map (fn [chunk] (reduce c/add 0 chunk)))\n"
+            "         (take " xt1 "))\n"
+            "   c/add\n"
+            "   0\n"
+            "   (range " xn ")))\n\n"
+            "(defn agg-pipeline [seed-x]\n"
+            "  (let [nk (count agg-keys)\n"
+            "        xs (into []\n"
+            "                 (comp (map (fn [i] (c/norm (+ (* i " aa ") seed-x))))\n"
+            "                       (filter (fn [v] (not= (mod v " am1 ") 0)))\n"
+            "                       (map (fn [v] (nth agg-keys (mod v nk)))))\n"
+            "                 (range " an "))\n"
+            "        freqs (frequencies xs)\n"
+            "        grouped (group-by (fn [i] (nth agg-keys (mod (+ i seed-x) nk)))\n"
+            "                          (range " an "))\n"
+            "        updated (reduce-kv\n"
+            "                 (fn [m k vs]\n"
+            "                   (let [w (get agg-weights k 1)]\n"
+            "                     (-> m\n"
+            "                         (assoc k (c/norm (* w (+ (get freqs k 0) (reduce c/add 0 vs)))))\n"
+            "                         (update k (fn [v] (c/norm (+ v (* w (count vs)))))))))\n"
+            "                 {}\n"
+            "                 grouped)]\n"
+            "    (reduce-kv (fn [acc k v] (c/add acc (c/norm (* (get agg-weights k 1) v)))) 0 updated)))\n\n"
+            "(defn mut-chain [seed-x]\n"
+            "  (let [nk (count mut-keys)\n"
+            "        v0 (into [] (map (fn [i] (c/norm (+ (* i " ma ") seed-x)))) (range " mn "))\n"
+            "        v1 (reduce (fn [v i]\n"
+            "                     (let [idx (mod (+ (* i " mk1 ") seed-x) " mn ")]\n"
+            "                       (assoc v idx (c/norm (+ (nth v idx) i " mk2 ")))))\n"
+            "                   v0\n"
+            "                   (range " mupd "))\n"
+            "        m0 (reduce (fn [m i]\n"
+            "                     (let [k (nth mut-keys (mod i nk))]\n"
+            "                       (-> m\n"
+            "                           (update k (fnil c/add 0) (nth v1 (mod i " mn ")))\n"
+            "                           (assoc-in [:buckets k :last] (nth v1 (mod (inc i) " mn "))))))\n"
+            "                   {}\n"
+            "                   (range " mupd "))]\n"
+            "    (c/add (reduce c/add 0 v1)\n"
+            "           (reduce (fn [acc k]\n"
+            "                     (c/add acc (c/add (get m0 k 0) (get-in m0 [:buckets k :last] 0))))\n"
+            "                   0\n"
+            "                   mut-keys))))\n\n"
+            "(defn run [x]\n"
+            "  (c/fold x [seq-pipeline xf-pipeline agg-pipeline mut-chain]))\n")))))
 
 (defn pipelines-file! [S]
   (let [rng (:rng S)
@@ -1861,7 +2027,11 @@ object number string run main tag api api-value" #"\s+"))))
              :agg-cfg {:n (between rng 900 1400) :a (between rng 3 31) :m1 (between rng 4 11)
                        :keys (mk-keys "ag" 16)}
              :mut-cfg {:n (between rng 900 1400) :updates (between rng 500 800) :a (between rng 5 37)
-                       :k1 (between rng 7 43) :k2 (between rng 11 97) :keys (mk-keys "mt" 16)}}]
+                       :k1 (between rng 7 43) :k2 (between rng 11 97) :keys (mk-keys "mt" 16)}}
+        cfg (cond
+              (or (direct? S) (#{0 1} (level S :T))) (assoc cfg :mode :indexed)
+              (= 2 (level S :T)) (assoc cfg :mode :chunked)
+              :else cfg)]
     (swap! (:W S) assoc :pipelines cfg)
     {:path "src/workload/pipelines.clj" :role :support :ns "workload.pipelines"
      :source (render-pipelines-source cfg)}))
@@ -1873,7 +2043,7 @@ object number string run main tag api api-value" #"\s+"))))
                 (apply list :require [(symbol common-ns) :as 'c]
                        (concat (map (fn [[ns a]] [(symbol ns) :as (symbol a)]) aliases)
                                [[(symbol idle) :as 'idle]]))))
-    (emit! b (L 'defn 'run '[x] (L 'c/pipeline 'x (mapv (fn [[_ a]] (symbol a "run")) aliases))))
+    (emit! b (L 'defn 'run '[x] (pipeline-call S 'x (mapv (fn [[_ a]] (symbol a "run")) aliases))))
     (file-entry-of b :group)))
 
 (defn main-file [S groups pipes?]
@@ -1890,8 +2060,9 @@ object number string run main tag api api-value" #"\s+"))))
                                (when pipes? [['workload.pipelines :as 'pipes]])
                                (map #(vector (symbol (str "workload." %)) :as (symbol %)) gs)))))
     (when boot-guard?
-      (emit! b '(when-not (= 1 @boot/boot-count)
-                  (throw (ex-info "workload.boot loaded more than once" {:boot-count @boot/boot-count})))))
+      (let [n (if (= 0 (level S :C)) 'boot/boot-count '@boot/boot-count)]
+        (emit! b (L 'when-not (L '= 1 n)
+                    (L 'throw (L 'ex-info "workload.boot loaded more than once" {:boot-count n}))))))
     (emit! b '(defn arguments [args]
                 (when (> (count args) 2)
                   (throw (ex-info "Expected at most INPUT and ITERATIONS" {:args args})))
@@ -1904,7 +2075,7 @@ object number string run main tag api api-value" #"\s+"))))
     (emit! b (L 'defn 'run-workers '[input iterations]
                 (L 'loop '[i 0 v input]
                    (L 'if '(< i iterations)
-                      (L 'recur '(inc i) (L 'c/pipeline '(c/norm (+ v i)) worker-runners))
+                      (L 'recur '(inc i) (pipeline-call S '(c/norm (+ v i)) worker-runners))
                       'v))))
     (emit! b (L 'defn 'run-pipelines '[input iterations]
                 (if pipes?
@@ -1916,7 +2087,7 @@ object number string run main tag api api-value" #"\s+"))))
     (emit! b (L 'defn 'run '[input iterations]
                 (L 'loop '[i 0 v input]
                    (L 'if '(< i iterations)
-                      (L 'recur '(inc i) (L 'c/pipeline '(c/norm (+ v i)) all-runners))
+                      (L 'recur '(inc i) (pipeline-call S '(c/norm (+ v i)) all-runners))
                       'v))))
     (emit! b '(defn -main [& args]
                 (let [[input iterations] (arguments args)]
@@ -2041,7 +2212,7 @@ object number string run main tag api api-value" #"\s+"))))
         init-files (cond-> [common]
                      pipes (conj pipes)
                      macro-hub (conj (:file macro-hub))
-                     (get-in profile [:reload :boot-guard?]) (conj (boot-file)))
+                     (get-in profile [:reload :boot-guard?]) (conj (boot-file S)))
         init-lines (reduce + (map #(code-lines (:source %)) init-files))
         macro-enabled? (get-in profile [:macro :enabled?])
         macro-every (get-in profile [:macro :ns-every])]
