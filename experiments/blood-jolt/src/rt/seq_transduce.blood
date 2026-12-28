@@ -450,16 +450,14 @@ pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jol
                     break
                 }
             }
-            .Vector { count, .. } => {
-                for i in 0..count {
-                    out.push(jolt.vm.ops.vec_nth(heap, cur, i).ok() ?? jolt.vm.value.JVal.nil())
-                }
-                break
-            }
-            .SubVec { start, end, .. } => {
-                let n = end - start
-                for i in 0..n {
-                    out.push(jolt.vm.ops.vec_nth(heap, cur, i).ok() ?? jolt.vm.value.JVal.nil())
+            .Vector { .. } | .SubVec { .. } => {
+                let count = jolt.vm.ops.vec_count(heap, cur)
+                out.reserve(count.to_u64())
+                let pos = 0u32
+                while pos < count {
+                    let .Some(chunk) = jolt.vm.ops.vec_chunk(heap, cur, pos) else { break }
+                    out.items.copy_from_slice(out.len(), chunk, 0, chunk.len())
+                    pos += chunk.len().to_u32()
                 }
                 break
             }

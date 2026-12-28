@@ -4533,8 +4533,10 @@ priv fn vec_pop_tail(mut heap: jolt.vm.heap.Heap, edit_id: u64, count: u32, leve
     ret
 }
 
+// Relaxed branches translate the original index to a leaf-relative offset.
+// Use that offset for both scalar lookups and contiguous vector reads.
 @overflow(wrap)
-priv fn vec_leaf_nth(heap: jolt.vm.heap.Heap, root: u32, shift: u8, count: u32, idx: u32) -> jolt.vm.value.JVal {
+priv fn vec_leaf_location(heap: jolt.vm.heap.Heap, root: u32, shift: u8, idx: u32) -> (u32, u64) {
     let cur = root
     let lv = shift.to_u32()
     let cur_idx = idx
@@ -4550,45 +4552,61 @@ priv fn vec_leaf_nth(heap: jolt.vm.heap.Heap, root: u32, shift: u8, count: u32, 
                 cur_idx = if k == 0 { rel } else { rel - sizes[k - 1] }
                 cur = children[k]
             }
-            _ => return jolt.vm.value.JVal.nil()
+            _ => return (jolt.vm.value.NO_ID, 0u64)
         }
         lv -= 5
     }
-    let _ = count
-    let slot = (cur_idx & jolt.vm.heap.VEC_BRANCH_MASK).to_u64()
-    match heap.vec_nodes[cur.to_u64()].kind {
+    (cur, (cur_idx & jolt.vm.heap.VEC_BRANCH_MASK).to_u64())
+}
+
+priv fn vec_leaf_nth(heap: jolt.vm.heap.Heap, root: u32, shift: u8, idx: u32) -> jolt.vm.value.JVal {
+    let (leaf, slot) = vec_leaf_location(heap, root, shift, idx)
+    if leaf == jolt.vm.value.NO_ID { return jolt.vm.value.JVal.nil() }
+    match heap.vec_nodes[leaf.to_u64()].kind {
         .Leaf { items } => items[slot]
         _ => jolt.vm.value.JVal.nil()
     }
 }
 
-@overflow(wrap)
 priv fn vec_leaf_copy(heap: jolt.vm.heap.Heap, root: u32, shift: u8, idx: u32) -> Vec<jolt.vm.value.JVal> {
-    let cur = root
-    let lv = shift.to_u32()
-    let cur_idx = idx
-    while lv > 0 {
-        match heap.vec_nodes[cur.to_u64()].kind {
-            .Internal { children } => {
-                let sub_idx = ((cur_idx >> lv) & jolt.vm.heap.VEC_BRANCH_MASK).to_u64()
-                cur = children[sub_idx]
-            }
-            .RrbBranch { sizes, children } => {
-                let rel = cur_idx & ((1u32 << (lv + 5u32)) - 1u32)
-                let k = rrb_find_child(sizes, rel)
-                cur_idx = if k == 0 { rel } else { rel - sizes[k - 1] }
-                cur = children[k]
-            }
-            _ => return []
-        }
-        lv -= 5
-    }
+    let (leaf, _) = vec_leaf_location(heap, root, shift, idx)
+    if leaf == jolt.vm.value.NO_ID { return [] }
     let out: Vec<jolt.vm.value.JVal> = []
-    match heap.vec_nodes[cur.to_u64()].kind {
+    match heap.vec_nodes[leaf.to_u64()].kind {
         .Leaf { items } => Vec.append_copy(mut out, items)
         _ => ()
     }
     move out
+}
+
+/// Borrow the contiguous run starting at idx, through the end of its leaf or
+/// subvector, whichever comes first. The next run starts at idx + run.len().
+pub fn vec_chunk(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Option<[jolt.vm.value.JVal]> {
+    if !v.is_obj() { return .None }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    match heap.objs[u].obj {
+        .Vector { count, shift, root, tail, .. } => {
+            if idx >= count { return .None }
+            let off = count - tail.len().to_u32()
+            if idx >= off {
+                return .Some(tail.view_of()[(idx - off).to_u64()..tail.len()])
+            }
+            let (leaf, slot) = vec_leaf_location(heap, root, shift, idx)
+            if leaf == jolt.vm.value.NO_ID { return .None }
+            match heap.vec_nodes[leaf.to_u64()].kind {
+                .Leaf { items } => .Some(items.view_of()[slot..items.len()])
+                _ => .None
+            }
+        }
+        .SubVec { vec_val, start, end, .. } => {
+            if idx >= end - start { return .None }
+            let .Some(xs) = vec_chunk(heap, vec_val, start + idx) else { return .None }
+            let len = std.num.min(xs.len(), (end - start - idx).to_u64())
+            .Some(xs[0..len])
+        }
+        _ => .None
+    }
 }
 
 // ============================================================================
@@ -5346,7 +5364,7 @@ pub fn vec_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Resu
             if idx >= off {
                 return .Ok(tail[(idx - off).to_u64()])
             }
-            .Ok(vec_leaf_nth(heap, root, shift, count, idx))
+            .Ok(vec_leaf_nth(heap, root, shift, idx))
         }
         .SubVec { vec_val, start, end, .. } => {
             if idx >= end - start {
@@ -5365,7 +5383,7 @@ pub fn vec_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Resu
             if idx >= off {
                 return .Ok(tail[(idx - off).to_u64()])
             }
-            .Ok(vec_leaf_nth(heap, root, shift, count, idx))
+            .Ok(vec_leaf_nth(heap, root, shift, idx))
         }
         .MapEntry { key, val } => {
             match idx {

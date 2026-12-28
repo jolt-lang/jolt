@@ -1162,6 +1162,22 @@ test "jolt_vm_qw3_rrb_vec_catvec_and_queue_gc" {
     for i in 0..1200 {
         assert jolt.vm.ops.vec_nth(heap, cat, i.to_u32()) == .Ok(jolt.vm.value.JVal.fixnum(i.to_i64()))
     }
+    // A run may begin or end partway through a regular leaf, a relaxed
+    // leaf or the tail. It must never expose a value outside the view.
+    for stop in [475u32, 510u32, 1197u32] {
+        let .Ok(view_vec) = jolt.vm.ops.vec_subvec(mut heap, cat, 17u32, stop) else { assert false; return }
+        let pos = 0u32
+        while pos < stop - 17u32 {
+            let .Some(chunk) = jolt.vm.ops.vec_chunk(heap, view_vec, pos) else { assert false; return }
+            assert !chunk.is_empty()
+            for x in chunk {
+                assert x == jolt.vm.value.JVal.fixnum((17u32 + pos).to_i64())
+                pos += 1u32
+            }
+        }
+        assert pos == stop - 17u32
+        assert jolt.vm.ops.vec_chunk(heap, view_vec, pos).is_none()
+    }
     // assoc, conj, pop, rseq, drop_fast on RRB vector
     let .Ok(cat_a) = jolt.vm.ops.vec_assoc(mut heap, cat, 615u32, jolt.vm.value.JVal.fixnum(99999)) else { assert false; return }
     assert jolt.vm.ops.vec_nth(heap, cat_a, 615u32) == .Ok(jolt.vm.value.JVal.fixnum(99999))
