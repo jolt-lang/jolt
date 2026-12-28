@@ -2212,6 +2212,39 @@ test "jolt_vm_packed_hamt_slab_and_buf_slabs_compaction" {
     assert jolt.vm.ops.coll_nth(heap, live_cs, 1u32) == .Ok(jolt.vm.value.JVal.fixnum(20))
 }
 
+test "jolt_vm_sparse_slab_reuse_after_compaction" {
+    let heap = jolt.vm.heap.Heap.new()
+    heap.gc_byte_threshold = 1024u64 * 1024u64
+    let x = jolt.vm.value.JVal.fixnum(42)
+    let v = jolt.vm.ops.vec_from_slice(mut heap, [x])
+    let m = jolt.vm.ops.map_from_pairs(mut heap, [(x, v)])
+    let h = heap.empty_map_val
+    for i in 0..16i64 {
+        h = jolt.vm.ops.map_assoc(mut heap, h, jolt.vm.value.JVal.fixnum(i), x).ok() ?? h
+    }
+    for pass in 0..2 {
+        for _ in 0..5000 {
+            let _ = jolt.vm.heap.alloc_jval_slice_1(mut heap, x)
+            let _ = jolt.vm.heap.alloc_pair_slice_1(mut heap, x, v)
+            let _ = jolt.vm.heap.alloc_hamt_entries_1(mut heap, x.word, v.word)
+        }
+        let j = heap.jval_slab_cap
+        let p = heap.pair_slab_cap
+        let t = heap.hamt_slab_cap
+        if pass == 1 { heap.gc_byte_threshold = 4096 }
+        let _ = jolt.vm.gc.collect_with_roots(mut heap, [m, h])
+        assert heap.jval_slab.len() == 1
+        assert heap.pair_slab.len() == 2
+        assert heap.hamt_entry_slab.len() < 100
+        assert (heap.jval_slab_cap == j) == (pass == 0)
+        assert (heap.pair_slab_cap == p) == (pass == 0)
+        assert (heap.hamt_slab_cap == t) == (pass == 0)
+        assert jolt.vm.ops.vec_nth(heap, v, 0) == .Ok(x)
+        assert jolt.vm.ops.map_get(heap, m, x, x) == v
+        assert jolt.vm.ops.map_get(heap, h, jolt.vm.value.JVal.fixnum(5), v) == x
+    }
+}
+
 test "jolt_vm_fixnum_key_matches_and_slab_cap_ptr_gen" {
     let heap = jolt.vm.heap.Heap.new()
     let f1 = jolt.vm.value.JVal.fixnum(1)

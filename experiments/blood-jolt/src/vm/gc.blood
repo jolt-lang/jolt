@@ -947,6 +947,29 @@ priv fn compact_btree_entries(mut heap: jolt.vm.heap.Heap) {
     heap.btree_entry_slab = move packed
 }
 
+// When almost every entry dies, repeated compactions otherwise have to
+// grow the slab again from a handful of words. Copy the small live prefix
+// back after packing if the slab was well used. Cap reuse at half the GC
+// byte budget per slab, up to 32 MiB. A zero budget disables reuse.
+priv fn finish_slab_compaction(
+    mut dest: buf<u64>,
+    mut capacity: u64,
+    move old: buf<u64>,
+    move packed: buf<u64>,
+    packed_cap: u64,
+    byte_limit: u64
+) {
+    if capacity <= std.num.min(byte_limit / 16u64, 4_194_304u64)
+        && old.len() >= capacity / 4u64 && packed.len() <= old.len() / 8u64 {
+        old.truncate(0)
+        old.copy_from_slice(0, packed.view_of(), 0, packed.len())
+        dest = move old
+    } else {
+        dest = move packed
+        capacity = packed_cap
+    }
+}
+
 @overflow(wrap)
 priv fn compact_hamt_entry_slab(mut heap: jolt.vm.heap.Heap) -> bool {
     if heap.hamt_entry_slab.len() == 0u64 {
@@ -1018,8 +1041,7 @@ priv fn compact_hamt_entry_slab(mut heap: jolt.vm.heap.Heap) -> bool {
             }
         }
     }
-    heap.hamt_entry_slab = move new_slab
-    heap.hamt_slab_cap = cap
+    finish_slab_compaction(mut heap.hamt_entry_slab, mut heap.hamt_slab_cap, move old_slab, move new_slab, cap, heap.gc_byte_threshold)
     true
 }
 
@@ -1153,8 +1175,7 @@ priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap) -> bool {
             }
         }
     }
-    heap.jval_slab = move new_slab
-    heap.jval_slab_cap = cap
+    finish_slab_compaction(mut heap.jval_slab, mut heap.jval_slab_cap, move old_slab, move new_slab, cap, heap.gc_byte_threshold)
     heap.jval_slab_ptr_gen += 1u64
     true
 }
@@ -1240,8 +1261,7 @@ priv fn compact_pair_slab(mut heap: jolt.vm.heap.Heap) -> bool {
             }
         }
     }
-    heap.pair_slab = move new_slab
-    heap.pair_slab_cap = cap
+    finish_slab_compaction(mut heap.pair_slab, mut heap.pair_slab_cap, move old_slab, move new_slab, cap, heap.gc_byte_threshold)
     heap.pair_slab_ptr_gen += 1u64
     true
 }
