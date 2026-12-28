@@ -9269,9 +9269,10 @@ priv fn fast_sparkplug_leaf_helper(
     let op_c = (h_op >> 48u64) & 0xFFFFu64
     let aux32 = (h_arg >> 32u64).to_u32()
 
-    // Use the same rootless vector append and mirror update for the
-    // intrinsic and for two-argument calls to the actual conj builtin.
-    if op_c == 2u64 && (kind == jolt.jit.compiler_arm64.HLP_CALL_HOST || kind == jolt.jit.compiler_arm64.HLP_CALL) {
+    // Route short vector appends through the intrinsic's mirror update.
+    // A call crossing a leaf boundary still uses the ordinary dispatcher.
+    let append_count = 1u64
+    if op_c >= 2 && op_c <= 4 && (kind == jolt.jit.compiler_arm64.HLP_CALL_HOST || kind == jolt.jit.compiler_arm64.HLP_CALL) {
         let base = if kind == jolt.jit.compiler_arm64.HLP_CALL_HOST { op_a } else { op_b }
         let is_conj = if kind == jolt.jit.compiler_arm64.HLP_CALL_HOST {
             aux32 == jolt.vm.eval.HFN_ST_CONJ
@@ -9282,7 +9283,10 @@ priv fn fast_sparkplug_leaf_helper(
         if is_conj {
             let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + base + 1u64] }
             if coll.is_obj() && coll.as_obj_id().to_u64() < vm.heap.objs.len()
-                && vm.heap.objs[coll.as_obj_id().to_u64()].obj is .Vector { .. } {
+                && vm.heap.objs[coll.as_obj_id().to_u64()].alive
+                && vm.heap.objs[coll.as_obj_id().to_u64()].obj is .Vector { count, tail_len, .. }
+                && (op_c == 2 || (tail_len.to_u64() + op_c - 1 <= 32 && count.to_u64() + op_c - 1 <= std.u32.MAX_U64)) {
+                append_count = op_c - 1
                 kind = jolt.jit.compiler_arm64.HLP_CONJ
                 op_b = base + 1u64
                 op_c = base + 2u64
@@ -9301,7 +9305,7 @@ priv fn fast_sparkplug_leaf_helper(
             fast_sp_seq_op_leaf(mut engine, mut vm, cur_local_base, op_a, op_b, op_c)
         }
         jolt.jit.compiler_arm64.HLP_CONJ => {
-            fast_sp_conj_leaf(mut engine, mut vm, cur_local_base, op_a, op_b, op_c)
+            fast_sp_conj_leaf(mut engine, mut vm, cur_local_base, op_a, op_b, op_c, append_count)
         }
         _ => fast_sp_other_leaf(mut engine, mut vm, slot, base_frame_idx, cur_local_base, cur_fp_idx, h_op, h_arg)
     }
@@ -10851,6 +10855,18 @@ priv fn fast_sp_seq_op_leaf(
     }
 }
 
+@inline(always)
+priv fn append_vector_args(
+    mut heap: jolt.vm.heap.Heap, off: u32, len: u8, first: jolt.vm.value.JVal,
+    regs: [u64], start: u64, n: u64
+) -> u32 {
+    if n == 1 { return jolt.vm.heap.alloc_jval_slice_copy_push(mut heap, off, len, first) }
+    let second = jolt.vm.value.JVal { word: regs[start + 1] }
+    let third = if n == 3 { jolt.vm.value.JVal { word: regs[start + 2] } } else { jolt.vm.value.JVal.nil() }
+    let items = [first, second, third]
+    jolt.vm.heap.alloc_jval_slice_copy_append_slice(mut heap, off, len, items[0..n])
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn fast_sp_conj_leaf(
@@ -10859,7 +10875,8 @@ priv fn fast_sp_conj_leaf(
     cur_local_base: u64,
     op_a: u64,
     op_b: u64,
-    op_c: u64
+    op_c: u64,
+    append_count: u64
 ) -> u8 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let of_len = engine.obj_fast_len
     let v_flag = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64
@@ -10937,8 +10954,8 @@ priv fn fast_sp_conj_leaf(
                 .Vector { count, shift, root, tail_off, tail_len, meta, .. } => {
                     let tlen = tail_len.to_u64()
                     if root == jolt.vm.value.NO_ID && tlen < 32u64 && count.to_u64() == tlen {
-                        let new_cnt = tlen + 1u64
-                        let new_off = jolt.vm.heap.alloc_jval_slice_copy_push(mut vm.heap, tail_off, tail_len, item)
+                        let new_cnt = tlen + append_count
+                        let new_off = append_vector_args(mut vm.heap, tail_off, tail_len, item, engine.burst_regs.view_of(), cur_local_base + op_c, append_count)
                         let new_base = new_off.to_u64()
                         let w1 = vm.heap.jval_slab.get(new_base)
                         let w2 = if new_cnt >= 2u64 { vm.heap.jval_slab.get(new_base + 1u64) } else { 0u64 }
@@ -10990,9 +11007,9 @@ priv fn fast_sp_conj_leaf(
                             is_std_trie = ru < vm.heap.vec_nodes.len() && (vm.heap.vec_nodes[ru].kind is .Internal)
                         }
                         if have_w1 {
-                            let new_cnt = count.to_u64() + 1u64
-                            let new_tlen = tlen + 1u64
-                            let new_off = jolt.vm.heap.alloc_jval_slice_copy_push(mut vm.heap, tail_off, tail_len, item)
+                            let new_cnt = count.to_u64() + append_count
+                            let new_tlen = tlen + append_count
+                            let new_off = append_vector_args(mut vm.heap, tail_off, tail_len, item, engine.burst_regs.view_of(), cur_local_base + op_c, append_count)
                             let new_base = new_off.to_u64()
                             let w3: u64 = (new_base << 32u64) | new_tlen
                             let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Vector {
@@ -11030,6 +11047,7 @@ priv fn fast_sp_conj_leaf(
             }
         }
     }
+    if append_count != 1 { return 0u8 }
     if sp_obj_is_deftype_or_lazy(vm.heap, coll) || sp_obj_is_deftype_or_lazy(vm.heap, item) {
         return 0u8
     }
