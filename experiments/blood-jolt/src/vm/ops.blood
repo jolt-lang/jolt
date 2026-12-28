@@ -1873,6 +1873,52 @@ priv fn jvm_obj_val_equals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jo
     false
 }
 
+// A finite vector pair needs neither the generic seq cycle guard nor two
+// materialized sequences. Scan borrowed leaves until an element needs full
+// equality. Return copies of that pair before recursive equality can mutate
+// the heap (e.g. when comparing a nested range or forcing a lazy sequence).
+priv enum VecCompareStep {
+    Equal
+    Unequal
+    Compare(jolt.vm.value.JVal, jolt.vm.value.JVal, u32)
+}
+
+priv fn vec_compare_step(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal, start: u32) -> VecCompareStep {
+    let count = vec_count(heap, a)
+    if count != vec_count(heap, b) { return .Unequal }
+    let pos = start
+    while pos < count {
+        let .Some(xs) = vec_chunk(heap, a, pos) else { return .Unequal }
+        let .Some(ys) = vec_chunk(heap, b, pos) else { return .Unequal }
+        let n = std.num.min(xs.len(), ys.len())
+        for i in 0..n {
+            let x = xs[i]
+            let y = ys[i]
+            // Identical floating-point values still need Clojure's NaN rule.
+            if x.word == y.word && !(as_floating_f64(heap, x) ?? 0.0).is_nan() { continue }
+            if x.is_fixnum() && y.is_fixnum() { return .Unequal }
+            return .Compare(x, y, pos + i.to_u32() + 1u32)
+        }
+        pos += n.to_u32()
+    }
+    .Equal
+}
+
+priv fn vec_equals_ro(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal, jvm: bool) -> bool {
+    let pos = 0u32
+    loop {
+        match vec_compare_step(heap, a, b, pos) {
+            .Equal => return true
+            .Unequal => return false
+            .Compare(x, y, next) => {
+                let same = if jvm { jvm_equals(heap, x, y) } else { equiv(heap, x, y) }
+                if !same { return false }
+                pos = next
+            }
+        }
+    }
+}
+
 pub fn jvm_equals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
     if a.is_float32() || b.is_float32() {
         if a.is_float32() && b.is_float32() {
@@ -1925,6 +1971,9 @@ pub fn jvm_equals(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.val
         (.Some(sa), .Some(sb)) => return sa == sb
         (.Some(_), .None) | (.None, .Some(_)) => return false
         _ => ()
+    }
+    if is_vector_or_subvec(heap, a) && is_vector_or_subvec(heap, b) {
+        return vec_equals_ro(heap, a, b, true)
     }
     if is_sequential_val(heap, a) && is_sequential_val(heap, b) {
         let ea = seq_to_elems(heap, a)
@@ -2275,6 +2324,20 @@ priv fn equiv_lazy_depth(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: 
         let .Some((nb, db)) = get_ratio_parts(heap, b) else { return .False }
         return if equiv(heap, na, nb) && equiv(heap, da, db) { .True } else { .False }
     }
+    if is_vector_or_subvec(heap, a) && is_vector_or_subvec(heap, b) {
+        let pos = 0u32
+        loop {
+            match vec_compare_step(heap, a, b, pos) {
+                .Equal => return .True
+                .Unequal => return .False
+                .Compare(x, y, next) => {
+                    let step = equiv_lazy_depth(mut heap, x, y, depth + 1u32)
+                    if !(step is .True) { return move step }
+                    pos = next
+                }
+            }
+        }
+    }
     if is_sequential_val(heap, a) && is_sequential_val(heap, b) {
         let ca = SeqCursor { val: a, idx: 0u64, done: false }
         let cb = SeqCursor { val: b, idx: 0u64, done: false }
@@ -2468,6 +2531,9 @@ pub fn equiv(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JV
     }
 
     // Sequential equality across all sequential & seqable tail forms.
+    if is_vector_or_subvec(heap, a) && is_vector_or_subvec(heap, b) {
+        return vec_equals_ro(heap, a, b, false)
+    }
     if is_sequential_val(heap, a) && is_sequential_val(heap, b) {
         let ea = seq_to_elems(heap, a)
         let eb = seq_to_elems(heap, b)

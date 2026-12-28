@@ -330,6 +330,41 @@ test "jolt_vm_equality_identity_matrix" {
     assert jolt.vm.ops.equiv(heap, v, l)
 }
 
+test "jolt_vm_vector_equality_across_leaves" {
+    let heap = jolt.vm.heap.Heap.new()
+    let xs: Vec<jolt.vm.value.JVal> = []
+    for i in 0..180 { xs.push(jolt.vm.value.JVal.fixnum(i.to_i64())) }
+    let whole = jolt.vm.ops.vec_from_slice(mut heap, xs)
+    let .Ok(a) = jolt.vm.ops.vec_subvec(mut heap, whole, 5, 175) else { assert false; return }
+    let b = jolt.vm.ops.vec_from_slice(mut heap, xs.view_of()[5..175])
+    assert jolt.vm.ops.equiv_lazy(mut heap, a, b) is .True
+    assert jolt.vm.ops.equiv(heap, a, b) && jolt.vm.ops.jvm_equals(heap, a, b)
+    assert jolt.vm.ops.equiv_lazy(mut heap, a, whole) is .False
+    let .Ok(miss) = jolt.vm.ops.vec_assoc(mut heap, b, 169, xs[0]) else { assert false; return }
+    assert jolt.vm.ops.equiv_lazy(mut heap, a, miss) is .False
+    assert !jolt.vm.ops.equiv(heap, a, miss) && !jolt.vm.ops.jvm_equals(heap, a, miss)
+
+    // Equal values need not have identical representations. The reverse
+    // also holds for boxed NaNs under Clojure equality.
+    let big = jolt.vm.ops.alloc_bigint(mut heap, jolt.vm.ops.bigint_from_i64(85))
+    let .Ok(mixed) = jolt.vm.ops.vec_assoc(mut heap, b, 80, big) else { assert false; return }
+    assert jolt.vm.ops.equiv_lazy(mut heap, a, mixed) is .True
+    assert jolt.vm.ops.equiv(heap, a, mixed) && !jolt.vm.ops.jvm_equals(heap, a, mixed)
+    let nan = jolt.vm.ops.make_double_raw(mut heap, std.f64.NAN.to_bits(), true)
+    let na = jolt.vm.ops.vec_from_slice(mut heap, [nan])
+    let nb = jolt.vm.ops.vec_from_slice(mut heap, [nan])
+    assert jolt.vm.ops.equiv_lazy(mut heap, na, nb) is .False
+    assert !jolt.vm.ops.equiv(heap, na, nb) && jolt.vm.ops.jvm_equals(heap, na, nb)
+
+    let nil_v = jolt.vm.value.JVal.nil()
+    let lz = jolt.vm.heap.alloc_obj(mut heap, .LazySeq {
+        thunk: nil_v, seq_val: nil_v, realized: false, meta: nil_v
+    })
+    let .Ok(pending) = jolt.vm.ops.vec_assoc(mut heap, b, 90, lz) else { assert false; return }
+    let .Ok(other) = jolt.vm.ops.vec_assoc(mut heap, b, 90, heap.empty_vec_val) else { assert false; return }
+    assert jolt.vm.ops.equiv_lazy(mut heap, pending, other) is .NeedRealize(_)
+}
+
 test "jolt_vm_hasheq_corpus_vectors_and_strings" {
     let heap = jolt.vm.heap.Heap.new()
     assert jolt.vm.ops.hasheq(mut heap, jolt.vm.value.JVal.nil()) == 0
