@@ -1519,12 +1519,22 @@ priv fn emit_sp_stage_cell(
     let _ = a.b_label(resume_lbl)
 }
 
-// A second target must yield to publish the first store. On a hit
+// A second mutable target must publish the first store. One-shot
+// lazy writes have their own list and can coexist. On a hit
 // X1 and X14 hold the private object and its mirror entry.
 priv fn emit_sp_guard_pending_store(mut a: jolt.jit.arm64_asm.AsmBuf, target: u16, expected_meta: u64, slow_lbl: u64) {
     emit_load_reg(mut a, jolt.jit.arm64_asm.X1, target, jolt.jit.arm64_asm.X15)
     emit_sp_load_obj_header(mut a, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15,
         jolt.jit.host.JVAL_TAG16_OBJ, slow_lbl)
+    let ready = a.new_label()
+    if expected_meta == jolt.jit.cells.LAZY_META {
+        a.cmp_imm(jolt.jit.arm64_asm.X13, jolt.jit.cells.STAGED_LAZY_META.to_u16())
+        let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, ready)
+        a.cmp_imm(jolt.jit.arm64_asm.X13, jolt.jit.cells.LAZY_META.to_u16())
+        let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, slow_lbl)
+        a.bind_label(ready)
+        return
+    }
     if (expected_meta & 0xFF) == SP_OBJ_DEFTYPE {
         a.mov_imm64(jolt.jit.arm64_asm.X9, expected_meta | 0xFF)
         a.and_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X9)
@@ -1535,7 +1545,6 @@ priv fn emit_sp_guard_pending_store(mut a: jolt.jit.arm64_asm.AsmBuf, target: u1
     }
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, slow_lbl)
     a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PENDING_STORE))
-    let ready = a.new_label()
     let _ = a.cbz_label(jolt.jit.arm64_asm.X9, ready)
     a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X1)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, slow_lbl)
@@ -6086,26 +6095,28 @@ pub fn compile_sparkplug_arm64_full(
                     emit_sp_helper_prefix(mut a, off)
                     emit_load_reg(mut a, jolt.jit.arm64_asm.X3, base_reg + 1, jolt.jit.arm64_asm.X15)
                     a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.XZR)
-                    emit_sp_stage_cell(mut a, jolt.jit.cells.LAZY_META, base_reg, slow_lbl, resume_lbl)
+                    emit_sp_stage_cell(mut a, jolt.jit.cells.STAGED_LAZY_META, base_reg, slow_lbl, resume_lbl)
                     a.bind_label(slow_lbl)
                 } else if argc == 2 && host_fn_id == jolt.vm.eval.HFN_ST_LAZY_COMMIT {
-                    // Only target an older heap cell. Updating a staged
-                    // lazy in place could introduce a forward edge or cycle.
+                    // Only older heap lazies need linking. Both paths switch
+                    // the mirror to realized, preventing a duplicate enqueue.
                     a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_MULTI_FIBER_LAZY))
                     let _ = a.cbnz_label(jolt.jit.arm64_asm.X9, slow_lbl)
                     emit_sp_guard_pending_store(mut a, base_reg + 1, jolt.jit.cells.LAZY_META, slow_lbl)
-                    a.ldr_w_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_NEXT) + 4)
-                    a.ubfx(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X1, 0, 32)
-                    a.add_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X13, jolt.jit.cells.RESERVED.to_u16())
-                    a.cmp_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X9)
-                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, slow_lbl)
                     emit_load_reg(mut a, jolt.jit.arm64_asm.X2, base_reg + 2, jolt.jit.arm64_asm.X15)
                     a.cmp_reg(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
                     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, slow_lbl)
                     emit_sp_helper_prefix(mut a, off)
-                    a.mov_imm64(jolt.jit.arm64_asm.X9, SP_OBJ_LAZY_REALIZED | (SP_OF_FLAG_VALID << 8))
+                    let local = a.new_label()
+                    a.cmp_imm(jolt.jit.arm64_asm.X13, jolt.jit.cells.STAGED_LAZY_META.to_u16())
+                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, local)
+                    let head = jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PENDING_LAZY)
+                    a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_CTX, head)
+                    a.str_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X14, 16)
+                    a.str_x_imm(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.REG_CTX, head)
+                    a.bind_label(local)
+                    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.cells.REALIZED_META)
                     a.stp_x_off(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X14, 0)
-                    a.str_x_imm(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PENDING_STORE))
                     emit_store_reg(mut a, jolt.jit.arm64_asm.X2, base_reg, jolt.jit.arm64_asm.X15)
                     emit_sub_steps(mut a, 1)
                     let _ = a.b_label(resume_lbl)

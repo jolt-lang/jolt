@@ -7052,7 +7052,7 @@ priv fn run_sparkplug_test_vm_with_host(
 }
 
 test "jolt_jit_wave2b_ctx_layout_and_flags" {
-    assert jolt.jit.host.CTX_SLOT_COUNT == 202u64
+    assert jolt.jit.host.CTX_SLOT_COUNT == 203u64
     assert jolt.jit.host.CTX_PENDING_STORE == 195u64
     assert jolt.jit.host.CTX_CELL_NEXT == 196u64
     assert jolt.jit.host.CTX_JVAL_SLAB_PTR == 197u64
@@ -7060,6 +7060,7 @@ test "jolt_jit_wave2b_ctx_layout_and_flags" {
     assert jolt.jit.host.CTX_PAIR_SLAB_PTR == 199u64
     assert jolt.jit.host.CTX_PAIR_SLAB_LEN == 200u64
     assert jolt.jit.host.CTX_CELL_STUB_ADDR == 201u64
+    assert jolt.jit.host.CTX_PENDING_LAZY == 202u64
     assert jolt.jit.host.CTX_MAP_POOL_PTR == 43u64
     assert jolt.jit.host.CTX_MAP_POOL_LEN == 44u64
     assert jolt.jit.host.CTX_FIELD_IC_PTR == 45u64
@@ -10503,6 +10504,69 @@ test "jolt_jit_lazy_cell_commit_preserves_metadata_and_relocates_the_value" {
                     x = jolt.vm.ops.vec_nth(vm.heap, x, 0).ok() ?? nil
                 }
                 assert x == jolt.vm.value.JVal.fixnum(21)
+            }
+        }
+    }
+}
+
+test "jolt_jit_lazy_cell_forward_edges_cycles_and_pending_root" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for prefix in [0u64, jolt.jit.cells.RESERVED] {
+                for quantum in [1u64, 1000u64] {
+                    let vm = jolt.vm.eval.Vm.new()
+                    let nil = jolt.vm.value.JVal.nil()
+                    let outer = jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq {
+                        thunk: jolt.vm.value.JVal.fixnum(1), seq_val: nil, realized: false, meta: nil
+                    })
+                    let other = jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq {
+                        thunk: jolt.vm.value.JVal.fixnum(2), seq_val: nil, realized: false, meta: vm.heap.empty_map_val
+                    })
+                    let pb = jolt.rt.seq_transduce.ProtoBuilder.new("cyclic-stream", "test", 7)
+                    pb.add_arity(0, false)
+                    pb.emit_load_fixnum(6, 77)
+                    for _ in 0..prefix { pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 6, 6, 1) }
+                    pb.emit_call_host(5, jolt.vm.eval.HFN_ST_MAKE_LAZY, 1)
+                    // Only the older lazy's pending write keeps the inner one alive.
+                    pb.emit_load_const(1, outer)
+                    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 5, 0)
+                    pb.emit_call_host(0, jolt.vm.eval.HFN_ST_LAZY_COMMIT, 2)
+                    for _ in 0..jolt.jit.cells.RESERVED { pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 6, 6, 1) }
+                    // More than one old lazy can be pending, with distinct values.
+                    pb.emit_load_const(1, other)
+                    pb.emit_load_fixnum(2, 99)
+                    pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 2, 2, 1)
+                    pb.emit_call_host(0, jolt.vm.eval.HFN_ST_LAZY_COMMIT, 2)
+                    // Inner points forward into the window, then back to itself.
+                    pb.emit_load_fixnum(3, 42)
+                    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 5, 0)
+                    pb.emit_call_host(2, jolt.vm.eval.HFN_ST_MAKE_CONS, 2)
+                    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 1, 5, 0)
+                    pb.emit_call_host(0, jolt.vm.eval.HFN_ST_LAZY_COMMIT, 2)
+                    pb.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0, 0, 0)
+                    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                    let pid = pb.finish(mut vm)
+                    vm.protos[pid.to_u64()].call_count = 5
+                    let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [], quantum, 1)
+                    assert res.ok() == .Some(nil)
+                    if quantum == 1000 { assert yields == 0 }
+                    jolt.vm.heap.push_root(mut vm.heap, outer)
+                    jolt.vm.heap.push_root(mut vm.heap, other)
+                    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+                    let .LazySeq { seq_val: vec, meta, realized: true, .. } = vm.heap.objs[other.as_obj_id().to_u64()].obj
+                        else { assert false; return }
+                    assert meta == vm.heap.empty_map_val
+                    assert jolt.vm.ops.vec_nth(vm.heap, vec, 0).ok() == .Some(jolt.vm.value.JVal.fixnum(99))
+                    let .LazySeq { seq_val: inner, realized: true, .. } = vm.heap.objs[outer.as_obj_id().to_u64()].obj
+                        else { assert false; return }
+                    let .LazySeq { seq_val: head, thunk, realized: true, .. } = vm.heap.objs[inner.as_obj_id().to_u64()].obj
+                        else { assert false; return }
+                    assert thunk.is_nil()
+                    let .Cons { first, more, .. } = vm.heap.objs[head.as_obj_id().to_u64()].obj
+                        else { assert false; return }
+                    assert first == jolt.vm.value.JVal.fixnum(42) && more == inner
+                }
             }
         }
     }

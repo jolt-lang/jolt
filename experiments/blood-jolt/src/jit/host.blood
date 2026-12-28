@@ -251,7 +251,7 @@ pub const CTX_AGET_FIRST: u64 = 65
 pub const CTX_AGET_LEN: u64 = 66
 pub const CTX_AGET_WORDS: u64 = 67
 pub const AGET_WINDOW: u64 = 128
-// Private atom, mutable cell, lazy seq or deftype whose mirror has pending writes, or 0.
+// Private atom, mutable cell or deftype whose mirror has pending writes, or 0.
 pub const CTX_PENDING_STORE: u64 = CTX_AGET_WORDS + AGET_WINDOW
 // Low word is the next immutable cell slot. The high word is the
 // exclusive end of the reserved span. Zero disables staging.
@@ -261,7 +261,10 @@ pub const CTX_JVAL_SLAB_LEN: u64 = 198
 pub const CTX_PAIR_SLAB_PTR: u64 = 199
 pub const CTX_PAIR_SLAB_LEN: u64 = 200
 pub const CTX_CELL_STUB_ADDR: u64 = CTX_PAIR_SLAB_LEN + 1
-pub const CTX_SLOT_COUNT: u64 = CTX_CELL_STUB_ADDR + 1
+// A lazy can only transition from unforced to forced once. Heap
+// lazies link their pending writes through unused mirror word 2.
+pub const CTX_PENDING_LAZY: u64 = CTX_CELL_STUB_ADDR + 1
+pub const CTX_SLOT_COUNT: u64 = CTX_PENDING_LAZY + 1
 
 // Bail phases (`CTX_BAIL_PHASE`)
 pub const BAIL_PHASE_BEFORE_INSN: u64 = 0

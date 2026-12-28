@@ -13474,6 +13474,7 @@ priv fn sparkplug_run_seeded_burst(
     engine.sp_ctx[jolt.jit.host.CTX_AGET_ARRAY] = jolt.jit.host.JVAL_NIL
     engine.sp_ctx[jolt.jit.host.CTX_AGET_LEN] = 0
     engine.sp_ctx[jolt.jit.host.CTX_PENDING_STORE] = 0
+    engine.sp_ctx[jolt.jit.host.CTX_PENDING_LAZY] = 0
     engine.stats.entries += 1
 
     engine.in_native_burst = true
@@ -13496,6 +13497,15 @@ priv fn sparkplug_run_seeded_burst(
         if pending != 0 {
             engine.sp_ctx[jolt.jit.host.CTX_PENDING_STORE] = 0
             publish_pending_store(engine, mut vm.heap, pending.to_u32())
+        }
+        let lazy = engine.sp_ctx[jolt.jit.host.CTX_PENDING_LAZY]
+        if lazy != 0 {
+            engine.sp_ctx[jolt.jit.host.CTX_PENDING_LAZY] = 0
+            while lazy != 0 {
+                let id = lazy.to_u32()
+                lazy = engine.obj_fast[id.to_u64() * OF_WORDS + OF_WORD2]
+                publish_pending_store(engine, mut vm.heap, id)
+            }
         }
         if engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] != jolt.vm.value.NO_ID.to_u64() || engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] != 0u64 {
             flush_sp_tvec_stage(mut engine, mut vm)
