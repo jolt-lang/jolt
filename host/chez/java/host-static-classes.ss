@@ -5900,12 +5900,13 @@
                (cn (jolt-class-name val)))
           (if (and (string? cn) (string=? cn q)) #t 'pass))
         'pass)))
-;; (instance? Class x) / (instance? java.lang.Class x): a jclass value IS a Class.
+;; (instance? Class x) / (instance? java.lang.Class x): a jclass value IS a Class, and
+;; so is a deftype's or defrecord's name, which evaluates to its constructor.
 (register-instance-check-arm!
   (lambda (type-sym val)
     (let ((tn (symbol-t-name type-sym)))
       (if (member tn '("Class" "java.lang.Class"))
-          (if (jclass? val) #t #f)
+          (if (or (jclass? val) (and (procedure? val) (deftype-ctor-tag val))) #t #f)
           'pass))))
 ;; nth over the java.util List shims and a StringBuilder, as RT.nthFrom reads
 ;; them once the index is cast to an int: a CharSequence by charAt, a RandomAccess

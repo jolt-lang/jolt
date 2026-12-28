@@ -127,6 +127,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Float` as the count.
 - `.remove` on a `Collections/synchronizedCollection` over a list removes the element
   it is given. It took an integer for an index.
+- `=` of two collections no longer depends on whether they have been hashed. Two that
+  held equal elements with different hashes, such as a `Float` and a double or an
+  `ArrayList` and a vector, stopped being equal once `hash` had been called on both.
+- `(instance? Class MyRecord)` is true for the name of a record or a deftype, as is
+  `cast`, so such a class can be passed where a `Class` is asked for.
+- `.reversed` of a synchronized sorted set or map is sorted, with `first`, `firstKey`
+  and the rest, and `.reversed` of an unmodifiable one works over any other wrapper.
+- `(take ##NaN)` as a transducer takes nothing. It took everything.
+- A `BigDecimal` past the long range is refused by `long`, `int`, `short`, `byte` and
+  `nth` with the JVM's message, and `(long 9223372036854775808M)` is `Long/MAX_VALUE`.
 - Vectors, lists and lazy seqs have `.subList`.
 - A `jolt.gpu` kernel that stores an element of one `^ints` buffer in another no
   longer raises "Value out of range for int" on Mesa's software Vulkan driver with

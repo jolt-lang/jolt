@@ -90,8 +90,9 @@
           (cons "addAll" (lambda (self c) (jxk-fwd self "addAll" (jxk-elems self c)))))))
 (define jxk-queue-methods
   (append
-    (jxk-forwards '(("peek" 0) ("poll" 0) ("element" 0) ("equals" 1) ("hashCode" 0)))
-    (list (cons "remove" (case-lambda ((self) (jxk-fwd self "remove"))
+    (jxk-forwards '(("peek" 0) ("poll" 0) ("element" 0) ("hashCode" 0)))
+    (list (cons "equals" (lambda (self x) (or (eq? self x) (jxk-fwd self "equals" x))))
+          (cons "remove" (case-lambda ((self) (jxk-fwd self "remove"))
                                       ((self x) (jx-remove-object (jxw-inner self) x))))
           (cons "offer" (lambda (self x) (jxk-fwd self "offer" (jxk-elem self x)))))))
 (define jxk-list-methods
@@ -114,21 +115,14 @@
                   (cd-non-nil! f)
                   (jxk-fwd self "replaceAll" (lambda (x) (jxk-elem self (jolt-fi-call f "apply" x)))))))))
 ;; SortedSet's SequencedCollection defaults: the ends of the set, which nothing
-;; can be put at. reversed is a ReverseOrderSortedSetView, a class of its own; here
-;; it is the checked view, under that class, of the backing set reversed.
+;; can be put at. reversed is jx-register-reversed!'s, below.
 (define jxk-ends-methods
   (append
     (jxk-forwards '(("comparator" 0) ("first" 0) ("last" 0) ("getFirst" 0) ("getLast" 0) ("removeFirst" 0) ("removeLast" 0)))
     (map (lambda (m) (cons m (lambda (self x) (jx-uoe)))) '("addFirst" "addLast"))))
-(define (jxk-reversed-under tag inner-method)
-  (list (cons "reversed" (lambda (self)
-                           (let ((st (vector-copy (jhost-state self))))
-                             (vector-set! st 0 (jxk-fwd self inner-method))
-                             (make-jhost tag st))))))
 (define jxk-sortedset-methods
   (append jxk-ends-methods
-          (jxk-wrapping jxk-same '(("headSet" 1) ("tailSet" 1) ("subSet" 2)))
-          (jxk-reversed-under "jx-checked-rev-sortedset" "descendingSet")))
+          (jxk-wrapping jxk-same '(("headSet" 1) ("tailSet" 1) ("subSet" 2)))))
 (define jxk-navset-methods
   (append
     jxk-ends-methods
@@ -188,8 +182,7 @@
 (define jxk-sortedmap-methods
   (append jxk-seqmap-methods
           (jxk-forwards '(("firstEntry" 0) ("lastEntry" 0) ("pollFirstEntry" 0) ("pollLastEntry" 0)))
-          (jxk-wrapping jxk-same-map '(("headMap" 1) ("tailMap" 1) ("subMap" 2)))
-          (jxk-reversed-under "jx-checked-rev-sortedmap" "descendingMap")))
+          (jxk-wrapping jxk-same-map '(("headMap" 1) ("tailMap" 1) ("subMap" 2)))))
 (define jxk-navmap-methods
   (append
     jxk-seqmap-methods
@@ -222,11 +215,7 @@
     ("jx-checked-sortedmap" map "CheckedSortedMap" ("CheckedMap" "java.util.SortedMap" "java.io.Serializable")
      ,jxk-map-methods ,jxk-sortedmap-methods)
     ("jx-checked-navmap" map "CheckedNavigableMap" ("CheckedSortedMap" "java.util.NavigableMap" "java.io.Serializable")
-     ,jxk-map-methods ,jxk-navmap-methods)
-    ("jx-checked-rev-sortedset" set "java.util.ReverseOrderSortedSetView" ("java.util.SortedSet")
-     ,jxk-coll-methods ,jxk-sortedset-methods ,(jxk-reversed-under "jx-checked-sortedset" "descendingSet"))
-    ("jx-checked-rev-sortedmap" map "java.util.ReverseOrderSortedMapView" ("java.util.SortedMap")
-     ,jxk-map-methods ,jxk-sortedmap-methods ,(jxk-reversed-under "jx-checked-sortedmap" "descendingMap"))))
+     ,jxk-map-methods ,jxk-navmap-methods)))
 (define (jxk-fqn n) (if (memv #\. (string->list n)) n (string-append "java.util.Collections$" n)))
 (for-each
   (lambda (c)
@@ -237,6 +226,8 @@
       ;; after the registry's own toString / equals / hashCode, which these replace
       (for-each (lambda (ms) (register-host-methods! tag ms)) (cddddr c))))
   jxk-classes)
+(jx-register-reversed! "jx-checked-sortedset" "jx-checked-rev-sortedset" "java.util.ReverseOrderSortedSetView" "java.util.SortedSet")
+(jx-register-reversed! "jx-checked-sortedmap" "jx-checked-rev-sortedmap" "java.util.ReverseOrderSortedMapView" "java.util.SortedMap")
 ;; a checked map's entry set: its members' setValue is checked, and it takes no
 ;; new ones. State #(entry-set value-type).
 (define (jxk-entryset-elems s) (jxk-entries (jxw-elems s) (jxk-type s)))

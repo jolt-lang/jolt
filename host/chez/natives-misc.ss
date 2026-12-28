@@ -246,15 +246,19 @@
 ;; through BigDecimal.valueOf, i.e. its shortest decimal string, not its binary
 ;; value: (bigint 1e30) is 10^30, not 1000000000000000019884624838656. Chez's
 ;; number->string is the shortest round-trip form, as Double.toString is.
+;; BigDecimal.valueOf(double) parses Double.toString, so NaN and the infinities fail
+;; on their first letter (or on the one after the sign).
+(define (jolt-bigdec-nonfinite-throw x)
+  (throw-jvm 'NumberFormatException
+             (string-append "Character " (if (nan? x) "N" "I")
+                            " is neither a decimal digit number, decimal point, nor \"e\" notation exponential mark.")))
 (define (jolt-bigint x)
   (cond ((string? x) (parse-int-or-throw x 10 "big"))
         ((jfloat? x) (jolt-bigint (jfloat-fl x)))
         ((flonum? x)
          (if (or (finite? x) (zero? x))
              (truncate (string->number (string-append "#e" (number->string x)) 10))
-             (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
-                           (string-append "For input string: \""
-                                          (jolt-str-render-one x) "\"")))))
+             (jolt-bigdec-nonfinite-throw x)))
         ((number? x) (inexact->exact (truncate x)))
         ;; a number outside the tower truncates toward zero, as
         ;; BigDecimal.toBigInteger does: (bigint -2.5M) is -2

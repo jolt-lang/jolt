@@ -227,6 +227,7 @@
     "jx-cslm-subvalues" "jx-cslm-entryset" "jx-cslm-subentryset" "jx-cslm-dsubentryset"
     "jx-seq-keyset" "jx-seq-values" "jx-seq-entryset"
     "jx-reverse-linkedlist" "jx-cow-reversed" "jx-rev-sortedmap" "jx-rev-sortedset"
+    "jx-sync-rev-sortedmap" "jx-sync-rev-sortedset"
     "jx-hm-keyset" "jx-hm-values" "jx-hm-entryset" "jx-hm-node")
   "it is a view of another collection, which the image would have to share; write the collection itself")
 (register-image-refusal!

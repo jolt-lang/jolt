@@ -183,6 +183,8 @@
     ("jx-reverse-linkedlist" . "(.reversed (java.util.LinkedList. [1 2]))")
     ("jx-cow-reversed" . "(.reversed (java.util.concurrent.CopyOnWriteArrayList. [1 2]))")
     ("jx-rev-sortedmap" . "(.reversed (java.util.Collections/unmodifiableSortedMap (java.util.TreeMap. {1 1})))")
+    ("jx-sync-rev-sortedmap" . "(.reversed (java.util.Collections/synchronizedSortedMap (java.util.TreeMap. {1 1})))")
+    ("jx-sync-rev-sortedset" . "(.reversed (java.util.Collections/synchronizedSortedSet (java.util.TreeSet. [1])))")
     ("jx-rev-sortedset" . "(.reversed (java.util.Collections/unmodifiableSortedSet (java.util.TreeSet. [1])))")
     ("jx-hm-keyset" . "(.keySet (doto (java.util.HashMap.) (.put :a 1)))")
     ("jx-hm-values" . "(.values (doto (java.util.HashMap.) (.put :a 1)))")

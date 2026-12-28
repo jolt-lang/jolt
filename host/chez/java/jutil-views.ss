@@ -191,8 +191,7 @@
     ((descendingSet) 'navset)
     ((headMap tailMap subMap) self-family)
     ((descendingMap) 'navmap)
-    ((reversed) (case self-family ((list ralist) 'list) ((map seqmap sortedmap navmap) 'seqmap)
-                  ((set seqset sortedset navset) 'seqset) (else 'seqcoll)))
+    ((reversed) (if (eq? self-family 'ralist) 'list self-family))
     ((iterator descendingIterator) 'iter)
     ((listIterator) 'listiter)
     ((firstEntry lastEntry floorEntry ceilingEntry lowerEntry higherEntry) 'entry)
@@ -235,6 +234,23 @@
         (jx-sync-result family name r (jxw-lock self))))))
 (define (jx-sync-remove-object self o)
   (jolt-call-with-monitor (jxw-lock self) (lambda () (jx-remove-object (jxw-inner self) o))))
+
+;; SortedSet.reversed and SortedMap.reversed answer a ReverseOrderSortedSetView or
+;; SortedMapView: here TAG, a wrapper of FROM's own behaviour under that class, over
+;; the wrapped collection reversed (through its own reversed, for it may be another
+;; wrapper), and FROM again when that is reversed.
+(define (jx-reversed-under tag)
+  (list (cons "reversed" (lambda (self)
+                           (let ((st (vector-copy (jhost-state self))))
+                             (vector-set! st 0 (jx-call (jxw-inner self) "reversed" '()))
+                             (make-jhost tag st))))))
+(define (jx-register-reversed! from tag fqn iface)
+  (let ((o (hashtable-ref jx-ops-tbl from #f)))
+    (jx-class! tag fqn (list iface))
+    (jx-register! tag (vector-ref o 0) (vector-ref o 2) (vector-ref o 1) (vector-ref o 3) (vector-ref o 4))
+    (register-host-methods! tag (host-method-entries from))
+    (register-host-methods! tag (jx-reversed-under from))
+    (register-host-methods! from (jx-reversed-under tag))))
 
 ;; reads through the wrapped collection, for the jx arms and the registry
 (define (jxw-elems w) (jx-seq-list (jxw-inner w)))

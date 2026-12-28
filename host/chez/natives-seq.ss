@@ -57,8 +57,12 @@
 (define (td-remove pred) (td-filter (lambda (x) (jolt-not (jolt-invoke1 pred x)))))
 ;; The count a stateful take or drop steps down from: a Float, a BigDecimal or an
 ;; AtomicLong by its value. One that is no number is refused at the first element,
-;; as the reference's (dec n) is.
-(define (td-count n) (if (jolt-num-slow? n) (jolt-need-num (jolt-num-operand n)) n))
+;; as the reference's (dec n) is. Both go on while the count is positive, which a NaN
+;; never is.
+(define (td-count n)
+  (cond ((jolt-num-slow? n) (jolt-need-num (jolt-num-operand n)))
+        ((and (flonum? n) (nan? n)) 0)
+        (else n)))
 (define (td-take n)
   (jvm-class-named clojure.core$take$fn__5993
     (lambda (rf)

@@ -703,6 +703,13 @@
 ;; the low BITS. The checked casts are RT.longCast's, through doubleValue: the same
 ;; number unless a proxy of Number answers the two apart.
 (define (jolt-integral-value-slow x bits) (jolt-cast-truncate-slow x))
+;; RT.longCast of such a number: past the long range it is its double's answer, the
+;; refusal that names the double or, at 2^63, Long/MAX_VALUE.
+(define (jolt-long-cast-slow x)
+  (let ((n (jolt-cast-truncate-slow x)))
+    (if (and (>= n -9223372036854775808) (<= n 9223372036854775807))
+        n
+        (jolt-long-of-double (jolt-double x)))))
 ;; A double that has passed its cast's own checks (not NaN, inside the type's
 ;; range) still has to become an exact integer, and `exact` of `truncate` is two
 ;; generic calls on a flonum: 23 of the 27 us a (long d) still cost on a 32-bit
@@ -791,7 +798,9 @@
                                                          "java.lang.Number.longValue()"
                                                          "java.lang.Number.doubleValue()")
                                                      "x")))
-                 (else (jolt-cast-truncate-slow x)))))
+                 ;; RT.charCast reads longValue, the others longCast
+                 ((string=? name "char") (jolt-integral-value-slow x 64))
+                 (else (jolt-long-cast-slow x)))))
     (cond ((and (>= n lo) (<= n hi)) n)
           ;; RT.longCast takes a Ratio through its BigInteger, so the refusal
           ;; names the truncation; byte and short name the ratio itself
@@ -846,7 +855,7 @@
                     ((and (number? x) (exact? x)) (truncate x))
                     ;; a number outside the tower has the hook; anything else is cast
                     ;; to Character
-                    ((jolt-num-slow? x) (jolt-cast-truncate-slow x))
+                    ((jolt-num-slow? x) (jolt-long-cast-slow x))
                     (else (jolt-int-cast-throw x)))))
        ;; RT.intCast(Object) narrows through longCast first, so a value past
        ;; the long range (a BigInt, a ratio truncating past it) is longCast's

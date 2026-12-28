@@ -158,24 +158,17 @@
 (register-host-methods! "linkedlist" (jx-reversed-by "jx-reverse-linkedlist"))
 (register-host-methods! "arraydeque" (jx-reversed-by "jx-reverse-deque"))
 ;; an unmodifiable navigable map or set reverses to its unmodifiable descending
-;; view; a merely sorted one to ReverseOrderSortedMapView / SetView, here the
-;; unmodifiable view of the backing descending map or set under that class
+;; view; a merely sorted wrapper to a ReverseOrderSortedMapView or SetView
+;; (jutil-views.ss jx-register-reversed!)
 (register-host-methods! "jx-unmod-navmap"
   (list (cons "reversed" (lambda (self) (jx-wrap-unmod 'navmap (jx-call (jxw-inner self) "descendingMap" '()))))))
 (register-host-methods! "jx-unmod-navset"
   (list (cons "reversed" (lambda (self) (jx-wrap-unmod 'navset (jx-call (jxw-inner self) "descendingSet" '()))))))
-(for-each (lambda (r)
-            (let ((tag (car r)) (from (cadr r)))
-              (jx-class! tag (caddr r) (list (cadddr r)))
-              (register-host-methods! tag (host-method-entries from))
-              (register-host-methods! tag
-                (list (cons "reversed" (lambda (self) (make-jhost from (vector (jx-call (jxw-inner self) (list-ref r 4) '())))))))
-              (jx-register! tag (list-ref r 5) (if (eq? (list-ref r 5) 'map) jxw-entry-elems jxw-elems) jxw-count jxw-contains
-                            (and (eq? (list-ref r 5) 'map) jxw-get))
-              (register-host-methods! from
-                (list (cons "reversed" (lambda (self) (make-jhost tag (vector (jx-call (jxw-inner self) (list-ref r 4) '())))))))))
-          '(("jx-rev-sortedmap" "jx-unmod-sortedmap" "java.util.ReverseOrderSortedMapView" "java.util.SortedMap" "descendingMap" map)
-            ("jx-rev-sortedset" "jx-unmod-sortedset" "java.util.ReverseOrderSortedSetView" "java.util.SortedSet" "descendingSet" set)))
+(for-each (lambda (r) (apply jx-register-reversed! r))
+          '(("jx-unmod-sortedmap" "jx-rev-sortedmap" "java.util.ReverseOrderSortedMapView" "java.util.SortedMap")
+            ("jx-unmod-sortedset" "jx-rev-sortedset" "java.util.ReverseOrderSortedSetView" "java.util.SortedSet")
+            ("jx-sync-sortedmap" "jx-sync-rev-sortedmap" "java.util.ReverseOrderSortedMapView" "java.util.SortedMap")
+            ("jx-sync-sortedset" "jx-sync-rev-sortedset" "java.util.ReverseOrderSortedSetView" "java.util.SortedSet")))
 
 ;; ======================================================================================
 ;; HashMap's views

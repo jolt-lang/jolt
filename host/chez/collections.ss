@@ -230,7 +230,7 @@
   (cond ((flonum? i) (jolt-long-of-double i))
         ((number? i) (if (integer? i) i (truncate i)))
         ((jfloat? i) (jolt-long-of-double (jfloat-fl i)))
-        ((jolt-num-slow? i) (jolt-cast-truncate-slow i))
+        ((jolt-num-slow? i) (jolt-long-cast-slow i))
         (else (jolt-nth-index-throw i))))
 ;; An int-indexed op (nth, aget, aset, subs, subvec, .charAt) takes its index
 ;; through RT.intCast on the JVM before it looks at the collection: longCast
@@ -3033,10 +3033,13 @@
 ;; runs all of its operands before its edits, which is unobservable only when
 ;; the edits run no user code: the receiver is nil, or an array-mode map that
 ;; N new stable keys can't push past the array limit. Lookups there compare
-;; stable keys by eq?, and promotion would hash every stored key.
+;; stable keys by eq?, but for an integer beside a boxed number, whose value it
+;; reads (amap-index): a proxy's longValue, or an atomic an operand has yet to
+;; change. Promotion would hash every stored key.
 (define (jolt-edit-chain-safe? m n kw?)
   (or (jolt-nil? m)
       (and (pmap? m) (not (hnode? (pmap-root m)))
+           (or kw? (not (amap-boxed-keys? (pmap-root m))))
            (fx<=? (fx+ (pmap-cnt m) n) (if kw? array-map-limit-kw array-map-limit)))))
 
 ;; The entry test of a fused chain of updates of one local key k (jolt.passes.
@@ -3084,8 +3087,9 @@
                 (let ((root (pmap-root m)))
                   (if (hnode? root)
                       (hnode-edit-safe? root 0 (key-hash k))
-                      (fx<=? (fx+ (pmap-cnt m) n)
-                             (if (keyword-t? k) array-map-limit-kw array-map-limit))))))))
+                      (and (fx<=? (fx+ (pmap-cnt m) n)
+                                  (if (keyword-t? k) array-map-limit-kw array-map-limit))
+                           (amap-eq-keys? root k))))))))
 
 (define (jolt-dissoc-throw coll)
   (iface-refuse coll "clojure.lang.IPersistentMap" "without"))
@@ -3362,15 +3366,17 @@
 ;; equality / hash hooks called from values.ss (jolt=2 / jolt-hash)
 ;; ============================================================================
 (define (jolt-coll? x) (or (pvec? x) (pmap? x) (pset? x)))
-;; SPIKE: hash fast-REJECT. Two colls whose CACHED hasheqs differ cannot be =
-;; (hasheq is =-consistent, pinned by the hasheq gate), so answer #f without
-;; walking. Only ever consults hashes both sides already paid for — an unset
-;; side (0) skips straight to the structural walk, so nothing ever computes a
-;; hash just to compare. Equal hashes prove nothing and fall through.
+;; Hash fast-reject. Two colls whose CACHED hasheqs differ cannot be =, so answer
+;; #f without walking -- as long as no value has been hashed whose type lets two
+;; = values hash apart (hasheq-agrees?, values.ss). Only ever consults hashes both
+;; sides already paid for: an unset side (0) skips straight to the structural walk,
+;; so nothing ever computes a hash just to compare. Equal hashes prove nothing and
+;; fall through.
 (define (hasheq-rejects? ha hb)
   (and (fixnum? ha) (fixnum? hb)
        (not (fx=? ha 0)) (not (fx=? hb 0))
-       (not (fx=? ha hb))))
+       (not (fx=? ha hb))
+       hasheq-agrees?))
 
 ;; Compare tail-only vectors without two leaf lookups. Relaxed trees can
 ;; have partial leaves, so test the storage, not a count threshold.

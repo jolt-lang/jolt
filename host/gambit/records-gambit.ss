@@ -1326,6 +1326,7 @@
 
 (define (jrec-hasheq-slow x)
   (let ((ifc (jrdesc-ifc/i x)))
+    (unless (vector-ref ifc 14) (hasheq-may-disagree!))
     (cond
       ((methods-hash (vector-ref ifc 12)) =>
        (lambda (m) (declared-hash-int (jolt-site-kept (m x)))))
