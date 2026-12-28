@@ -1,5 +1,6 @@
 (ns generated-project.features
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [clojure.walk :as walk]))
 
 ;; Jolt-native and JVM/Babashka-shaped runtime operations selectable via the
 ;; optional J axis (J0..J3). Each form takes a bounded nonnegative integer x
@@ -156,13 +157,14 @@
                      (if (zero? n) total
                          (let [[v port] (async/alts! [a b])]
                            (recur (dec n) (+ total (if (identical? port a) v (* 2 v))))))))
-          tasks (mapv (fn [i]
-                        (fib/spawn
-                         (fn []
-                           (fib/yield)
-                           (async/>!! (if (even? i) a b) (+ x (* i salt))))))
-                      [0 1 2 3 4 5 6 7])]
-      (run! fib/join tasks)
+          tasks (loop [i 0 out []]
+                  (if (= i 8) out
+                      (let [task (fib/spawn
+                                  (fn []
+                                    (fib/yield)
+                                    (async/>!! (if (even? i) a b) (+ x (* i salt)))))]
+                        (recur (inc i) (conj out task)))))]
+      (dotimes [i 8] (fib/join (nth tasks i)))
       (let [answer (async/<!! result)]
         (async/close! a)
         (async/close! b)
@@ -276,29 +278,72 @@
                                 :else "scope/unwind") nil)
                   (case V 1 "schema/contracts" 2 "schema/walk" 3 "schema/coerce" nil)]))))
 
+(def direct-streams
+  ;; Explicit streaming with F0 uses named fixed-arity operations. Move
+  ;; the seed and step into the source so no callbacks close over them.
+  {"seq/lazy"
+   '(sum-stream (filter odd? (range x (+ x (* salt 12)) salt)))
+   "seq/chunks"
+   '(let [ys (for [i (range 96) :let [v (+ x (* i salt))] :when (not= 0 (mod v 5))]
+               (mod v 4093))]
+      (->> ys (mapcat offset-pair (repeat salt)) (reductions + 0)
+           (map + (unfold salt)) sum-stream))
+   "seq/transducers"
+   '(let [xs (into [] (comp (filter accepted?) (take 96)) (range x (+ x (* 96 salt)) salt))
+          pairs (eduction (mapcat duplicate-value) xs)]
+      (transduce (comp (dedupe) (partition-all 5) (map sum-stream) (take 11))
+                 (completing add-bounded) 0 pairs))})
+
+(defn- scope-form [form {:keys [S C]}]
+  ;; E still needs an observable finally effect with concurrency off.
+  ;; Keep that counter local to the invocation, and let ex-data carry
+  ;; the diagnostics when the profile excludes text.
+  (let [substitutions
+        (merge (when (= S 0) {"boundary" nil "odd" nil "retry" nil})
+               (when (= C 0)
+                 '{(volatile! 0) (long-array 1)
+                   (clojure.core/deref cleaned) (aget cleaned 0)
+                   (vswap! cleaned inc) (aset cleaned 0 (inc (aget cleaned 0)))
+                   (vswap! cleaned + *weight*) (aset cleaned 0 (+ (aget cleaned 0) *weight*))}))]
+    (if (seq substitutions) (walk/postwalk-replace substitutions form) form)))
+
 (defn axis-helpers [ids segments]
   (let [enabled? (set ids)]
     (concat
      (when (enabled? "seq/chunks")
        '[(defn- unfold [n] (lazy-seq (cons n (unfold (inc n)))))])
+     (when (and (= 0 (:F segments)) (some enabled? (keys direct-streams)))
+       (concat
+        '[(defn- sum-stream [xs]
+            (loop [s (seq xs) acc 0]
+              (if s (recur (next s) (+ acc (first s))) acc)))]
+        (when (enabled? "seq/chunks")
+          '[(defn- offset-pair [delta v] [v (+ v delta)])])
+        (when (enabled? "seq/transducers")
+          '[(defn- accepted? [v] (not= 0 (mod v 5)))
+            (defn- duplicate-value [v] [v v])
+            (defn- add-bounded [a n]
+              (let [v (+ a n)] (if (> v 20000000) (reduced v) v)))])))
      (when (enabled? "call/compose")
        '[(defn- combine ([x] (* 2 x)) ([x y & more] (reduce + (+ x y) more)))])
      (when (enabled? "call/record")
        '[(defrecord Shift [offset] clojure.lang.IFn (invoke [_ v] (+ v offset)))])
      (when (some enabled? ["scope/fiber" "scope/escape" "scope/unwind"])
-       '[(defn- unwind [x salt]
-           (let [cleaned (volatile! 0)
-                 total (binding [*weight* salt]
-                         (loop [i 0 acc 0]
-                           (if (= i 6) acc
-                               (let [v (try
-                                         (try (throw (ex-info "retry" {:id (+ i x)}))
-                                              (finally (vswap! cleaned inc)))
-                                         (catch clojure.lang.ExceptionInfo e
-                                           (+ *weight* (get (ex-data e) :id)))
-                                         (finally (vswap! cleaned + *weight*)))]
-                                 (recur (inc i) (+ acc v))))))]
-             (+ total @cleaned *weight*)))])
+       [(scope-form
+         '(defn- unwind [x salt]
+            (let [cleaned (volatile! 0)
+                  total (binding [*weight* salt]
+                          (loop [i 0 acc 0]
+                            (if (= i 6) acc
+                                (let [v (try
+                                          (try (throw (ex-info "retry" {:id (+ i x)}))
+                                               (finally (vswap! cleaned inc)))
+                                          (catch clojure.lang.ExceptionInfo e
+                                            (+ *weight* (get (ex-data e) :id)))
+                                          (finally (vswap! cleaned + *weight*)))]
+                                  (recur (inc i) (+ acc v))))))]
+              (+ total @cleaned *weight*)))
+         segments)])
      (when (enabled? "schema/contracts")
        '[(defn- checked [x salt]
            {:pre [(integer? x) (pos? salt)] :post [(>= % x)]}
@@ -306,13 +351,22 @@
      (when (some enabled? ["schema/walk" "schema/coerce"])
        '[(def order-schema [:map [:id :int] [:items [:vector [:map [:qty :int]]]]])])
      (when (enabled? "schema/walk")
-       '[(defn- valid? [schema value]
-           (if (= schema :int) (integer? value)
-               (case (first schema)
-                 :map (and (map? value)
-                           (every? (fn [[k s]] (valid? s (get value k))) (rest schema)))
-                 :vector (and (vector? value)
-                              (every? (fn [item] (valid? (second schema) item)) value)))))])
+       (if (= 0 (:F segments))
+         '[(defn- valid? [schema value]
+             (if (= schema :int) (integer? value)
+                 (let [fields? (= :map (first schema))]
+                   (and (if fields? (map? value) (vector? value))
+                        (loop [i 0]
+                          (if (= i (if fields? (dec (count schema)) (count value))) true
+                              (let [[k sub] (if fields? (nth schema (inc i)) [i (second schema)])]
+                                (and (valid? sub (get value k)) (recur (inc i))))))))))]
+         '[(defn- valid? [schema value]
+             (if (= schema :int) (integer? value)
+                 (case (first schema)
+                   :map (and (map? value)
+                             (every? (fn [[k s]] (valid? s (get value k))) (rest schema)))
+                   :vector (and (vector? value)
+                                (every? (fn [item] (valid? (second schema) item)) value)))))]))
      (when (enabled? "schema/coerce")
        ;; Use boxed scalars when text processing is off or limited to slicing.
        (if (#{0 1} (:S segments))
@@ -370,7 +424,9 @@
                   (reduce (fn [h c] (mod (+ (* h 31) (int c)) 1000003)) 0 s))])
             (axis-helpers ids segments)
             (for [id ids
-                  :let [body (or (calls id) (axis-calls id))
+                  :let [body (or (when (= 0 (:F segments)) (direct-streams id))
+                                 (calls id) (axis-calls id))
+                        body (if (subtree? "scope" id) (scope-form body segments) body)
                         go-on-fiber? (and (= id "state/swarm") (not= 0 (:E segments)))]]
               (list 'defn (call-name id) '[x salt]
                     (if go-on-fiber? (list 'binding '[async/*go-backend* :fiber] body) body))))))

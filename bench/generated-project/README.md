@@ -92,7 +92,8 @@ by its source channel and sums the contributions in any arrival order.
   including early termination and partial partitions.
 * **C** adds local state, then buffered fan-out and fan-in, then a group of
   fibers and a `go` consumer using `alts!`. C0 excludes atom, channel and
-  fiber helpers even when J or R requests them.
+  fiber helpers even when J or R requests them. With C0, exception
+  handlers record cleanup in a local array.
 * **S** adds slicing and joining, then regexes and constructed keywords,
   then repeated EDN round trips through a string builder. T0 uses regex
   captures to avoid a lazy `re-seq`.
@@ -109,7 +110,8 @@ by its source channel and sums the contributions in any arrival order.
 Zeroes constrain the generated workers and their support code. Macro
 expansion and the measurement CLI have their own scaffolding. An explicit
 operation keeps the callbacks its API requires, such as a reducing
-function in T3 or a fiber body in C3, even with F0.
+function in T3 or a fiber body in C3. F0 uses named, fixed-arity
+functions for stream callbacks and indexed loops for schema traversal.
 
 By default `workload.pipelines` covers a lazy sequence, a stateful transducer,
 grouped aggregation and a vector/map mutation chain. T0, T1 and F0 use indexed

@@ -67,7 +67,7 @@
   {:T '#{lazy-seq range for map filter remove keep mapcat take drop reductions unfold iterate
          distinct interleave partition-all map-indexed sequence transduce eduction re-seq}
    :C '#{atom swap! volatile! delay chan spawn go alts! <!! >!!}
-   :S '#{str name keyword subs join split re-pattern re-seq re-find re-matches read-string pr-str}
+   :S '#{str name keyword subs str/join clojure.string/join split re-pattern re-seq re-find re-matches read-string pr-str}
    :F '#{fn fn* letfn comp partial juxt apply memoize reduce reduce-kv mapv filterv update update-in}
    :E '#{try catch finally binding}
    :V '#{checked valid? decode}})
@@ -75,7 +75,8 @@
 (defn check-restrictions []
   ;; Check actual emitted worker and support code, including the large pipelines.
   ;; CLI argument validation and compile-time macro bodies are outside the graph.
-  (doseq [code ["T0" "C0E0J3R3" "S0D3" "F0U3P3" "T0C0S0F0E0V0" "T0S3" "S0V3"]]
+  (doseq [code ["T0" "C0E0J3R3" "S0D3" "S0C3" "F0U3P3" "T0C0S0F0E0V0" "T0S3" "S0V3"
+                "C0S0E1" "C0S0E2" "C0S0E3J3" "F0V2" "F0T1" "F0T2"]]
     (let [opts (gen/parse-options ["unused" "--code" code "--lines" "5k"])
           zeros (for [[axis level] (get-in opts [:profile :extensions]) :when (zero? level)] axis)
           forbidden (into #{} (mapcat forbidden-calls) zeros)]
@@ -86,7 +87,8 @@
               :let [nodes (tree-seq coll? seq form)
                     calls (filter seq? nodes)]]
         (doseq [call calls :let [op (first call)] :when (symbol? op)]
-          (assert! (not (forbidden (symbol (name op)))) (str code " emitted " op " in " path)))
+          (assert! (not (or (forbidden op) (forbidden (symbol (name op)))))
+                   (str code " emitted " op " in " path)))
         (when (some #{:T} zeros)
           (assert! (not-any? #(and (= 'into (first %)) (= 4 (count %))) calls)
                    (str code " emitted transducing into in " path)))
@@ -245,7 +247,8 @@
                                   "compute-maxxer" "biz-maxxer" "proto-maxxer" "defmethod-maxxer"
                                   "spa-penpot" "dsl-malli" "engine-datascript"
                                   "jolt-fibers" "jolt-runtime-maxxer"] prof/expanded-presets)
-              codes ["T1C1S1F1E1V1" "T2C2S2F2E2V2" "T3-C3" "C0E0J3R3" "T0C3S3E0" "S0F0V3U3"]]
+              codes ["T1C1S1F1E1V1" "T2C2S2F2E2V2" "T3-C3" "C0E0J3R3" "T0C3S3E0" "S0F0V3U3"
+                     "C0S0E2F0V2" "C0S0E3J3" "T1F0" "T2F0" "T3F0C3"]]
           (println (format "4. End-to-end oracle + AOT-cache parity across %d presets and %d mixed codes..."
                            (count test-presets) (count codes)))
           (doseq [code codes]
