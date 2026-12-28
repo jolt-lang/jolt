@@ -605,3 +605,28 @@ test "jolt_owned_map_lookup_edits_guard_get_and_preserve_old_values" {
     """) == "[0 1 2 3]"
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_owned_append_resumption_reuses_only_the_private_suffix" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    // Capture after evaluating the receiver, before appending across
+    // a full leaf. Each resumption keeps exactly the original prefix.
+    let result = eval_str_with_vm(mut vm, mut rt, """
+      (let [resume (atom nil)
+            outputs (atom [])
+            cc (jolt.scheme/proc "call/cc")
+            value (fn [i] (if (= i 64) (cc (fn [k] (reset! resume k) 700)) i))
+            result (loop [i 0 v []]
+                     (if (= i 68) v
+                       (recur (inc i) (conj v i (value i)))))]
+        (swap! outputs conj result)
+        (if (< (count @outputs) 3)
+          (@resume (+ 700 (count @outputs)))
+          (mapv (fn [xs] [(count xs) (nth xs 127) (nth xs 128) (nth xs 129) (last xs)]) @outputs)))
+    """)
+    assert result == "[[136 63 64 700 67] [136 63 64 701 67] [136 63 64 702 67]]"
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}

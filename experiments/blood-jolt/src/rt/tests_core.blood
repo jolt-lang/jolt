@@ -2080,6 +2080,19 @@ test "jolt_rt_core_memoize_arguments_results_and_retries" {
         "[nil nil nil nil false false 7 7 7 7 6 :caught 3 3 2]")
 }
 
+test "jolt_rt_core_memoize_retains_interleaved_fiber_results" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [calls (atom 0)
+          f (memoize (fn [x] (swap! calls inc) (jolt.fibers/yield) (inc x)))
+          a (jolt.fibers/spawn (fn [] (f 14)))
+          b (jolt.fibers/spawn (fn [] (f 22)))]
+      [(jolt.fibers/join a) (jolt.fibers/join b) (f 14) (f 22) @calls])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]), "[15 23 15 23 2]")
+}
+
 test "jolt_rt_core_apply_memoizes_only_strict_lazy_tails" {
     let (vm, rt) = boot_vm()
     let src = """
