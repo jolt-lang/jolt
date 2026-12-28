@@ -4861,30 +4861,29 @@ priv fn build_combinators(mut vm: jolt.vm.eval.Vm, apply_vid: u32, vec_vid: u32,
     pb_juxt.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     let _ = bind_var(mut vm, "clojure.core", "juxt", make_proto_closure(mut vm, pb_juxt.finish(mut vm)))
 
-    // fnil captures f and three defaults. An omitted default is nil, so
-    // substituting it for nil preserves the argument without an arity check.
-    let pb_fnil_i = ProtoBuilder.new("fnil-fn", "clojure.core", 5u16)
-    for i in 0..4u64 { pb_fnil_i.add_upval(true, i.to_u16()) }
-    for n in 1..5u64 {
-        let variadic = n == 4
-        let fixed = if variadic { 3u64 } else { n }
-        pb_fnil_i.add_arity(fixed.to_u16(), variadic)
-        for i in 0..fixed {
-            let skip = pb_fnil_i.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, i.to_u8())
-            pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, i.to_u8(), (i + 1).to_u16())
-            pb_fnil_i.patch_jump(skip, pb_fnil_i.pc())
-        }
-        shift_args_right(mut pb_fnil_i, 0u8, n.to_u8())
-        pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16)
-        let op = if variadic { jolt.vm.bytecode.OP_APPLY } else { jolt.vm.bytecode.OP_CALL }
-        pb_fnil_i.emit_abc(op, 0u8, 0u8, n.to_u8())
-        pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    }
-    let fnil_i_pid = pb_fnil_i.finish(mut vm)
+    // Capture only the supplied defaults and avoid testing arguments
+    // with no substitution. Each wrapper accepts all the usual arities.
     let pb_fnil = ProtoBuilder.new("fnil", "clojure.core", 5u16)
-    for n in 2..5u64 {
-        pb_fnil.add_arity(n.to_u16(), false)
-        for i in n..4u64 { pb_fnil.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, i.to_u8(), 0u8, 0u8) }
+    for captures in 2..5u64 {
+        let pb_fnil_i = ProtoBuilder.new("fnil-fn", "clojure.core", 5u16)
+        for i in 0..captures { pb_fnil_i.add_upval(true, i.to_u16()) }
+        for n in 1..5u64 {
+            let variadic = n == 4
+            let fixed = if variadic { 3u64 } else { n }
+            pb_fnil_i.add_arity(fixed.to_u16(), variadic)
+            for i in 0..std.num.min(fixed, captures - 1) {
+                let skip = pb_fnil_i.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, i.to_u8())
+                pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, i.to_u8(), (i + 1).to_u16())
+                pb_fnil_i.patch_jump(skip, pb_fnil_i.pc())
+            }
+            shift_args_right(mut pb_fnil_i, 0u8, n.to_u8())
+            pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16)
+            let op = if variadic { jolt.vm.bytecode.OP_APPLY } else { jolt.vm.bytecode.OP_CALL }
+            pb_fnil_i.emit_abc(op, 0u8, 0u8, n.to_u8())
+            pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+        }
+        let fnil_i_pid = pb_fnil_i.finish(mut vm)
+        pb_fnil.add_arity(captures.to_u16(), false)
         pb_fnil.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, fnil_i_pid.to_u16())
         pb_fnil.emit_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
     }
