@@ -4670,6 +4670,10 @@ priv fn distinct_seen(
     if large { jolt.vm.ops.tset_persistent(mut heap, acc) } else { .Ok(acc) }
 }
 
+priv fn distinct_word(x: jolt.vm.value.JVal) -> bool {
+    x.is_fixnum() || x.is_keyword() || x.is_nil() || x.is_bool() || x.is_char()
+}
+
 priv fn distinct_indices(
     mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal, batch: jolt.vm.value.JVal
 ) -> Result<jolt.vm.value.JVal, str> {
@@ -4686,6 +4690,27 @@ priv fn distinct_indices(
     // recursive equality, or realization of nested sequences in this pass.
     let width = jolt.vm.heap.VEC_BRANCH_FACTOR * jolt.vm.heap.VEC_BRANCH_FACTOR
     let end = start + std.num.min((n - start).to_u64(), width).to_u32()
+    // The complete input fits in one short leaf. Keep source positions in
+    // the result buffer itself, avoiding both a hash set and a growable Vec.
+    if start == 0 && n <= 16 {
+        if jolt.vm.ops.vec_chunk(heap, coll, 0) is .Some(words) && words.len() == n.to_u64() {
+            let out = [jolt.vm.value.JVal.nil(); 18]
+            out[0] = jolt.vm.value.JVal.fixnum(n.to_i64())
+            out[1] = seen
+            let len = 2u64
+            for i in 0..words.len() {
+                let word = words[i]
+                if !distinct_word(jolt.vm.value.JVal { word }) { return .Ok(jolt.vm.value.JVal.not_found()) }
+                let j = 2u64
+                while j < len && words[out[j].as_fixnum().to_u64()] != word { j += 1 }
+                if j == len {
+                    out[len] = jolt.vm.value.JVal.fixnum(i.to_i64())
+                    len += 1
+                }
+            }
+            return .Ok(jolt.vm.ops.vec_from_slice(mut heap, out[0..len]))
+        }
+    }
     let local: Set<u64> = Set.with_capacity((end - start).to_u64())
     let indices: Vec<jolt.vm.value.JVal> = [jolt.vm.value.JVal.fixnum(end.to_i64()), seen]
     let pos = start
@@ -4694,7 +4719,7 @@ priv fn distinct_indices(
         for word in chunk {
             if pos == end { break }
             let x = jolt.vm.value.JVal { word }
-            if !(x.is_fixnum() || x.is_keyword() || x.is_nil() || x.is_bool() || x.is_char()) {
+            if !distinct_word(x) {
                 return .Ok(jolt.vm.value.JVal.not_found())
             }
             if local.insert(x.word) && (start == 0u32 || !jolt.vm.ops.set_contains(heap, seen, x)) {

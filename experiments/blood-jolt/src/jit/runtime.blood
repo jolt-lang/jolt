@@ -9616,6 +9616,7 @@ priv fn fast_sp_call_host_leaf(
         // Bounded helpers cannot call user code or suspend.
         // A nil result tells the caller to run its usual bytecode loop.
         jolt.vm.eval.HFN_ST_TRY_FOLD | jolt.vm.eval.HFN_ST_TRY_REDUCE_CHUNK
+        | jolt.vm.eval.HFN_ST_DISTINCT_INDICES
         | jolt.vm.eval.HFN_ST_TRY_CHUNK | jolt.vm.eval.HFN_ST_TRY_WINDOW
         | jolt.vm.eval.HFN_ST_TRY_SORT_BY | jolt.vm.eval.HFN_ST_TRY_FREQUENCIES
         | jolt.vm.eval.HFN_ST_TRY_GROUP_BY | jolt.vm.eval.HFN_RT_ATOM_TRY_CAS

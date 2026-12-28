@@ -1905,6 +1905,21 @@ test "jolt_rt_core_group_by_pure_keys_and_fallback" {
         "[true true true true true true [0 1 2 3] true true :threw [:a :b nil false :a :b] [0 1 4 5 8 9] 11]")
 }
 
+test "jolt_rt_core_distinct_short_tail_and_cross_leaf" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [xs (vec (range 65))]
+      (and (= (vec (distinct [nil 0 nil true false 0 false :a :a :b])) [nil 0 true false :a :b])
+           (= (vec (distinct (subvec xs 27 40))) (range 27 40))
+           (every? (fn [n]
+                     (let [v (vec (range n))]
+                       (and (= (vec (distinct v)) v)
+                            (= (vec (distinct (mapv #(mod % 3) v))) (range (min n 3))))))
+                   [0 1 2 3 4 15 16 17])))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
 test "jolt_rt_core_distinct_vector_lazy_batches" {
     let (vm, rt) = boot_vm()
     let src = """
