@@ -845,3 +845,19 @@ test "jolt_review_cli_cold_warm_domains_and_literal_ownership" {
     }
     } }
 }
+
+test "jolt_jit_tail_seq_primitive_resumes_request_arena" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_arena_return")?
+        let cfg = mk_env_cfg(tmp.path(), false, false, false)
+        let (code, out, err) = run_captured(["-e", """
+            (do (defn sample [x] (first (cons x nil)))
+                (let [[v s] (jolt.arena/call-with-arena-stats sample 42)]
+                  [v (:discarded-objs s) (:committed? s)]))
+        """], tmp.path(), cfg, "")
+        assert_msg(code == 0 && out == "[42 1 false]\n", "out=$out err=$err")
+        tmp.close()?
+    }
+    } }
+}

@@ -3226,6 +3226,17 @@ priv fn fast_op_call_closure(
     1u8
 }
 
+// A host continuation has no bytecode proto. Let the VM deliver the value
+// and run the continuation's cleanup before resuming the bytecode caller.
+@inline(always)
+priv fn can_inline_return(frames: Vec<jolt.vm.stack.CallFrame>, fidx: u64, extent_count: u64) -> bool {
+    let frame = frames[fidx]
+    let special = jolt.vm.stack.FRAME_TAIL_RETURN | jolt.vm.stack.FRAME_HOST_CALLBACK
+        | jolt.vm.stack.FRAME_DISCARD_RETURN | jolt.vm.stack.FRAME_HOST_CONT
+    (frame.flags & special) == 0u32 && extent_count == frame.extent_base.to_u64()
+        && (fidx == 0u64 || !jolt.vm.stack.is_host_cont_frame(frames[fidx - 1u64]))
+}
+
 // Compact, scalar-only hybrid bytecode loop avoiding `eval.exec_inner_op`'s 11 KB stack prologue.
 // Hoists `fiber.regs`, `fiber.frames`, and active `proto.code` into local `Vec`s, keeps `regs`
 // at high-water mark across calls/returns, batches step/GC-poll checks, inlines Tier 1 leaf
@@ -3891,11 +3902,7 @@ priv fn run_jit_fast_slice(
                 }
             }
             jolt.vm.bytecode.OP_RETURN => {
-                let popped = frames[fidx]
-                if (popped.flags & (jolt.vm.stack.FRAME_TAIL_RETURN | jolt.vm.stack.FRAME_HOST_CALLBACK | jolt.vm.stack.FRAME_DISCARD_RETURN | jolt.vm.stack.FRAME_HOST_CONT)) != 0u32
-                    || vm.fibers[su].extents.len() != popped.extent_base.to_u64()
-                    || (fidx > 0u64 && jolt.vm.stack.is_host_cont_frame(frames[fidx - 1u64]))
-                {
+                if !can_inline_return(frames, fidx, vm.fibers[su].extents.len()) {
                     exit_res = .FallbackOne
                     break
                 }
@@ -3950,29 +3957,28 @@ priv fn run_jit_fast_slice(
                             255u8
                         }
                         if skind != 255u8 {
+                            if is_tail && !can_inline_return(frames, fidx, vm.fibers[su].extents.len()) {
+                                exit_res = .FallbackOne
+                                break
+                            }
                             if fast_seq_prim_eval(mut vm, skind, rs[arg_base]) is .Some(sres) {
                                 if !is_tail {
                                     rs[a] = sres
                                     pc = next_pc
                                     handled_inline = true
                                 } else {
-                                    let popped = frames[fidx]
-                                    if (popped.flags & (jolt.vm.stack.FRAME_TAIL_RETURN | jolt.vm.stack.FRAME_HOST_CALLBACK | jolt.vm.stack.FRAME_DISCARD_RETURN)) == 0u32
-                                        && vm.fibers[su].extents.len() == popped.extent_base.to_u64()
-                                    {
-                                        if fidx == 0u64 {
-                                            frames.truncate(0u64)
-                                            ticks += 1u64
-                                            exit_res = .FinishDone(sres)
-                                            need_sync_pc = false
-                                            finished_done = true
-                                            break
-                                        }
-                                        pending_val = sres
-                                        inner_action = 1u8
+                                    if fidx == 0u64 {
+                                        frames.truncate(0u64)
                                         ticks += 1u64
+                                        exit_res = .FinishDone(sres)
+                                        need_sync_pc = false
+                                        finished_done = true
                                         break
                                     }
+                                    pending_val = sres
+                                    inner_action = 1u8
+                                    ticks += 1u64
+                                    break
                                 }
                             }
                         }
