@@ -44,8 +44,16 @@
 ;; contains one — which is why the JVM answers "Entry" for the first and
 ;; "core$inc", not "inc", for the second. Derive that from the class model: a `$`
 ;; is a nesting boundary only when the name before it is itself a class jolt
-;; knows. Scanning stops at the last dot, since a `$` can only appear in the
-;; final segment.
+;; knows, or the whole is one of the JDK's or clojure.lang's that jolt does: their
+;; names have no other `$`, and many an enclosing class (java.util.Arrays) has no
+;; use here but the name. Scanning stops at the last dot, since a `$` can only
+;; appear in the final segment.
+(define (hsc-java-nested? cn)
+  (define (prefix? p)
+    (let ((n (string-length p)))
+      (and (fx>? (string-length cn) n) (string=? (substring cn 0 n) p))))
+  (and (or (prefix? "clojure.lang.") (prefix? "java.") (prefix? "sun."))
+       (jch-known-exact? cn)))
 (define (hsc-nesting-dollar cn)
   (let loop ((i (- (string-length cn) 1)))
     (cond ((fx<? i 0) #f)
@@ -55,7 +63,8 @@
           ;; in a class whose last segment is Runnable)
           ((and (char=? (string-ref cn i) #\$)
                 (let ((outer (substring cn 0 i)))
-                  (if (memv #\. (string->list outer)) (jch-known-exact? outer) (jch-known? outer))))
+                  (or (hsc-java-nested? cn)
+                      (if (memv #\. (string->list outer)) (jch-known-exact? outer) (jch-known? outer)))))
            i)
           (else (loop (fx- i 1))))))
 ;; Class.getSimpleName drops the package and, for a nested class, the enclosing

@@ -93,6 +93,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `reduce`, and `into`, `vec`, `mapv`, `sort` and the rest that fold with it, walk the
   iterator of a type that is both `Iterable` and `Seqable`, and `every?`, `get-in` and
   `select-keys` its seq even if it is an `IReduce`, as on the JVM.
+- `.getSimpleName` and `.getCanonicalName` of a nested class whose enclosing class jolt
+  does not have left the `$` in: `LispReader$ReaderException`, and not `ReaderException`.
 - `extend` takes any function-like value for a method: a keyword, a map, a set, a var
   or a multimethod. Calling the method threw ClassCastException.
 - `:line` and `:column` metadata counts a lone carriage return as a line end, as
