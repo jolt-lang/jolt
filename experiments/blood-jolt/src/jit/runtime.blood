@@ -6011,8 +6011,7 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
         }
         .MutCell { val } => {
             if !sp_is_shared(heap, oid) {
-                meta = jolt.jit.compiler_arm64.SP_OBJ_MUT_CELL
-                    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+                meta = jolt.jit.compiler_arm64.SP_PRIVATE_MUT_CELL_META
                 w1 = val.word
                 write_w = 1u8
             }
@@ -9673,7 +9672,7 @@ priv fn fast_sparkplug_leaf_helper(
             vm.heap.objs[cou].obj = .MutCell { val }
             if cou < of_len {
                 let moff = cou * OF_WORDS
-                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_MUT_CELL | v_flag
+                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_PRIVATE_MUT_CELL_META
                 engine.obj_fast[moff + OF_WORD1] = val.word
                 return 1u8
             }
@@ -9783,7 +9782,7 @@ priv fn fast_sparkplug_leaf_helper(
             let ou = oid.to_u64()
             if ou < of_len {
                 let moff = ou * OF_WORDS
-                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_MUT_CELL | v_flag
+                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_PRIVATE_MUT_CELL_META
                 engine.obj_fast[moff + OF_WORD1] = val.word
                 return 1u8
             }
@@ -11348,7 +11347,7 @@ priv fn dispatch_sparkplug_helper(
                 vm.heap.objs[cou].obj = .MutCell { val }
                 if cou < engine.obj_fast_len {
                     let moff = cou * OF_WORDS
-                    engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_MUT_CELL | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+                    engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_PRIVATE_MUT_CELL_META
                     engine.obj_fast[moff + OF_WORD1] = val.word
                 } else {
                     jolt.vm.heap.mark_obj_dirty(mut vm.heap, cou.to_u32())
@@ -13005,7 +13004,7 @@ priv fn sparkplug_run_seeded_burst(
     engine.sp_ctx[jolt.jit.host.CTX_AGET_HID] = engine.core_aget_hid.to_u64()
     engine.sp_ctx[jolt.jit.host.CTX_AGET_ARRAY] = jolt.jit.host.JVAL_NIL
     engine.sp_ctx[jolt.jit.host.CTX_AGET_LEN] = 0
-    engine.sp_ctx[jolt.jit.host.CTX_PENDING_ATOM] = 0
+    engine.sp_ctx[jolt.jit.host.CTX_PENDING_STORE] = 0
     engine.stats.entries += 1
 
     engine.in_native_burst = true
@@ -13020,16 +13019,18 @@ priv fn sparkplug_run_seeded_burst(
         }
         // Only this fiber runs inside call_native. All native readers see
         // OF_WORD1. Publish before any helper, poll, GC, deopt or return.
-        let pending = engine.sp_ctx[jolt.jit.host.CTX_PENDING_ATOM]
+        let pending = engine.sp_ctx[jolt.jit.host.CTX_PENDING_STORE]
         if pending != 0 {
-            engine.sp_ctx[jolt.jit.host.CTX_PENDING_ATOM] = 0
-            let au = pending.to_u32().to_u64()
-            let nv = jolt.vm.value.JVal { word: engine.obj_fast[au * OF_WORDS + OF_WORD1] }
-            if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
-                if vm.heap.arena_depth > 0u32 {
-                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(au.to_u32()), nv)
-                }
-                vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
+            engine.sp_ctx[jolt.jit.host.CTX_PENDING_STORE] = 0
+            let oid = pending.to_u32()
+            let val = jolt.vm.value.JVal { word: engine.obj_fast[oid.to_u64() * OF_WORDS + OF_WORD1] }
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(oid), val)
+            }
+            if vm.heap.objs[oid.to_u64()].obj is .MutCell { .. } {
+                vm.heap.objs[oid.to_u64()].obj = .MutCell { val }
+            } else if vm.heap.objs[oid.to_u64()].obj is .Atom { meta, validator, watches, .. } {
+                vm.heap.objs[oid.to_u64()].obj = .Atom { val, meta, validator, watches }
             }
         }
         if engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] != jolt.vm.value.NO_ID.to_u64() || engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] != 0u64 {

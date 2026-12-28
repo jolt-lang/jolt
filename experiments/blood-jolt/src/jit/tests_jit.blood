@@ -6753,7 +6753,7 @@ priv fn run_sparkplug_test_vm_with_host(
 
 test "jolt_jit_wave2b_ctx_layout_and_flags" {
     assert jolt.jit.host.CTX_SLOT_COUNT == 201u64
-    assert jolt.jit.host.CTX_PENDING_ATOM == 195u64
+    assert jolt.jit.host.CTX_PENDING_STORE == 195u64
     assert jolt.jit.host.CTX_CONS_NEXT == 196u64
     assert jolt.jit.host.CTX_JVAL_SLAB_PTR == 197u64
     assert jolt.jit.host.CTX_JVAL_SLAB_LEN == 198u64
@@ -8944,6 +8944,117 @@ test "jolt_jit_multicore_shared_atoms_defer_to_the_vm" {
             assert jolt.vm.ops.vec_nth(vm.heap, out, 7).ok() == .Some(jolt.vm.value.JVal.fixnum(39))
             let .Atom { val, .. } = vm.heap.objs[atom.as_obj_id().to_u64()].obj else { assert false; return }
             assert val == initial
+        }
+    }
+}
+
+test "jolt_jit_mut_cell_stores_visible_to_aliases_and_across_exits" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for quantum in [3u64, 1000u64] {
+                let vm = jolt.vm.eval.Vm.new()
+                let nil_v = jolt.vm.value.JVal.nil()
+                let cell = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: nil_v })
+                let atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: nil_v, meta: nil_v, validator: nil_v, watches: nil_v })
+                // r0 and r1 alias. A store to the atom then forces publication
+                // of the pending cell before the caller resumes.
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("store-cell-and-atom", "test", 4)
+                pb.add_arity(3, false)
+                pb.emit_load_fixnum(3, 7)
+                pb.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0, 3, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 3, 1, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_INC, 3, 3, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 1, 3, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_DEREF, 3, 0, 0)
+                pb.emit_call_host(1, jolt.vm.eval.HFN_RT_ATOM_RESET_FAST, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 0, 0, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [cell, cell, atom], quantum, 1)
+                assert res.ok() == .Some(jolt.vm.value.JVal.fixnum(8))
+                let .MutCell { val } = vm.heap.objs[cell.as_obj_id().to_u64()].obj else { assert false; return }
+                assert val == jolt.vm.value.JVal.fixnum(8)
+                let .Atom { val: stored, .. } = vm.heap.objs[atom.as_obj_id().to_u64()].obj else { assert false; return }
+                assert stored == val
+                if quantum == 1000 { assert yields == 1 }
+            }
+        }
+    }
+}
+
+test "jolt_jit_mut_cell_publishes_staged_cons_to_outer_arena" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let nil_v = jolt.vm.value.JVal.nil()
+            let cell = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: nil_v })
+            let pb = jolt.rt.seq_transduce.ProtoBuilder.new("publish-cell", "test", 6)
+            pb.add_arity(1, false)
+            pb.emit_load_fixnum(4, 42)
+            pb.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 5, 0, 0)
+            pb.emit_call_host(3, jolt.vm.eval.HFN_ST_CONS, 2)
+            pb.emit_load_fixnum(2, 41)
+            pb.emit_call_host(1, jolt.vm.eval.HFN_ST_CONS, 2)
+            pb.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0, 1, 0)
+            // Only the pending store can keep the second staged cons live.
+            pb.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 1, 0, 0)
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+            let pid = pb.finish(mut vm)
+            vm.protos[pid.to_u64()].call_count = 5
+            let arena = jolt.vm.arena.arena_enter_id(mut vm.heap, vm.next_fiber_id)
+            let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [cell], 1000, 1)
+            assert res.ok() == .Some(nil_v)
+            assert yields == 0
+            let (_, summary) = jolt.vm.arena.arena_exit_promote_id(mut vm.heap, arena, nil_v)
+            assert summary.committed
+            let .MutCell { val } = vm.heap.objs[cell.as_obj_id().to_u64()].obj else { assert false; return }
+            let .Cons { first, more, .. } = vm.heap.objs[val.as_obj_id().to_u64()].obj else { assert false; return }
+            assert first == jolt.vm.value.JVal.fixnum(41)
+            let .Cons { first: last, .. } = vm.heap.objs[more.as_obj_id().to_u64()].obj else { assert false; return }
+            assert last == jolt.vm.value.JVal.fixnum(42)
+        }
+    }
+}
+
+test "jolt_jit_mut_cell_export_defers_reads_and_writes_to_domain" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            vm.multicore_active = true
+            let nil_v = jolt.vm.value.JVal.nil()
+            let cell = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: nil_v })
+            let shadow = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: nil_v })
+            let world = jolt.vm.shared_world.SharedWorld.new()
+            defer { jolt.vm.shared_world.SharedWorld.release(move world) }
+            let export_cell = jolt.vm.eval.register_host_fn(mut vm, "test/export-cell")
+            let pb = jolt.rt.seq_transduce.ProtoBuilder.new("export-cell", "test", 2)
+            pb.add_arity(1, false)
+            pb.emit_call_host(1, export_cell, 0)
+            pb.emit_load_fixnum(1, 17)
+            pb.emit_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0, 1, 0)
+            pb.emit_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 1, 0, 0)
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+            let pid = pb.finish(mut vm)
+            vm.protos[pid.to_u64()].call_count = 5
+            let (res, _, _, _) = run_sparkplug_test_vm_with_host(mut vm, pid, [cell], 1000, 1) { mut v, hid, vals =>
+                if hid == export_cell {
+                    let _ = jolt.vm.shared_world.export_jval(mut v.heap, world, cell, jolt.vm.value.NO_ID)
+                    .Ok(nil_v)
+                } else if hid == jolt.vm.eval.HFN_MC_MUT_CELL_SET && vals.len() == 2 && vals[0] == cell {
+                    v.heap.objs[shadow.as_obj_id().to_u64()].obj = .MutCell { val: vals[1] }
+                    .Ok(vals[1])
+                } else if hid == jolt.vm.eval.HFN_MC_DEREF && vals.len() == 1 && vals[0] == cell {
+                    let .MutCell { val } = v.heap.objs[shadow.as_obj_id().to_u64()].obj else { return .Err(nil_v) }
+                    .Ok(val)
+                } else { .Err(nil_v) }
+            }
+            assert res.ok() == .Some(jolt.vm.value.JVal.fixnum(17))
+            let .MutCell { val } = vm.heap.objs[cell.as_obj_id().to_u64()].obj else { assert false; return }
+            assert val == nil_v
         }
     }
 }
